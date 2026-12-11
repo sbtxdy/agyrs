@@ -1,8 +1,10 @@
-use super::clap_args::{CommonTimeoutArgs, MaxResultsArg, PathFlagsArgs, parse_subcommand_args};
+use super::clap_args::{
+    CommonTimeoutArgs, MaxResultsArg, PathFlagsArgs, ordered_paths, parse_subcommand_args_with,
+};
 use super::options::{CliOutcome, insert_opt, resolve_cli_cwd, try_forward_cli_ipc};
 use agyrs_lsp::LspManager;
 use agyrs_outline::TreeSitterAstAnalyzer;
-use clap::{Args, Parser};
+use clap::{Args, FromArgMatches, Parser};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
@@ -35,14 +37,17 @@ pub(super) async fn run_diagnostics_cli(
     args: &[String],
     stdin_override: Option<&str>,
 ) -> Result<CliOutcome, CliOutcome> {
-    let Some(cli) = parse_subcommand_args::<DiagnosticsCliArgs>("diagnostics", args)? else {
+    let Some((cli, paths)) =
+        parse_subcommand_args_with::<DiagnosticsCliArgs, _>("diagnostics", args, |matches| {
+            let paths = ordered_paths(matches, "paths", false);
+            Ok((DiagnosticsCliArgs::from_arg_matches_mut(matches)?, paths))
+        })?
+    else {
         return Ok(CliOutcome::ok(
             super::subcommand_help_text("diagnostics").unwrap_or_default(),
         ));
     };
 
-    let mut paths = cli.path_flags.path_flags;
-    paths.extend(cli.paths);
     let common = cli.common.into_common_flags();
 
     let (mut payload, json_cwd) = if common.wants_json(!paths.is_empty(), stdin_override) {

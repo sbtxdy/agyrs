@@ -496,6 +496,19 @@ mod tests {
     use agyrs_core::ToolOutput;
 
     #[tokio::test]
+    async fn oversized_open_frame_returns_protocol_error_without_fallback() {
+        use tokio::io::{AsyncReadExt, BufReader};
+
+        let (_writer, pending) = tokio::io::duplex(1);
+        let bytes = tokio::io::repeat(b'x').take(MAX_IPC_FRAME_BYTES as u64 + 1);
+        let mut reader = BufReader::new(bytes.chain(pending));
+        let error = timeout(Duration::from_secs(2), read_frame_with_timeout(&mut reader))
+            .await
+            .expect("must reject before the connection timeout")
+            .expect_err("oversized IPC frame");
+        assert_eq!(error, protocol_error("IPC frame exceeds 4 MiB limit"));
+    }
+    #[tokio::test]
     async fn dispatch_call_frame_forwards_roots_for_lsp_tools_and_analyze_lsp_actions() {
         let (_tx, roots_rx) =
             watch::channel(vec![PathBuf::from("C:/ws-a"), PathBuf::from("C:/ws-b")]);

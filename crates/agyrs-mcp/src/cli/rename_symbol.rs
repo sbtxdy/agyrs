@@ -47,7 +47,7 @@ fn parse_max_verify_chars(raw: &str) -> Result<usize, String> {
 
 #[derive(Debug, Parser)]
 struct RenameSymbolCliArgs {
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     path: Option<String>,
     #[command(flatten)]
     position: SemanticPositionArgs,
@@ -81,7 +81,7 @@ struct RenameSymbolCliArgs {
     syntax_check: Option<String>,
     #[arg(long)]
     verify: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     verify_cwd: Option<String>,
     #[arg(long)]
     verify_shell: Option<String>,

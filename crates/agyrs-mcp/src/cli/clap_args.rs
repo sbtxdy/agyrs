@@ -68,6 +68,25 @@ pub(crate) fn normalize_from_deps_args(args: &[String]) -> Vec<String> {
             out.extend_from_slice(&args[i..]);
             break;
         }
+        // Preserve the literal value of path/pattern options, even when it
+        // spells "--from-deps" or "--".
+        if matches!(
+            args[i].as_str(),
+            "-p" | "--path"
+                | "--include"
+                | "--exclude"
+                | "--focus"
+                | "--def-file"
+                | "--cwd"
+                | "--json-file"
+                | "-o"
+                | "--out"
+        ) && i + 1 < args.len()
+        {
+            out.extend_from_slice(&args[i..i + 2]);
+            i += 2;
+            continue;
+        }
         if args[i] == "--from-deps" {
             if let Some(next) = args.get(i + 1)
                 && !next.is_empty()
@@ -108,6 +127,14 @@ pub(crate) fn parse_subcommand_args<T: Parser>(
     subcmd: &'static str,
     args: &[String],
 ) -> Result<Option<T>, CliOutcome> {
+    parse_subcommand_args_with::<T, _>(subcmd, args, T::from_arg_matches_mut)
+}
+
+pub(super) fn parse_subcommand_args_with<T: Parser, V>(
+    subcmd: &'static str,
+    args: &[String],
+    parse: impl FnOnce(&mut clap::ArgMatches) -> Result<V, clap::Error>,
+) -> Result<Option<V>, CliOutcome> {
     let cmd = T::command()
         .name(subcmd)
         .color(ColorChoice::Never)
@@ -118,10 +145,31 @@ pub(crate) fn parse_subcommand_args<T: Parser>(
         Ok(m) => m,
         Err(err) => return map_clap_error(subcmd, err),
     };
-    match T::from_arg_matches_mut(&mut matches) {
+    match parse(&mut matches) {
         Ok(parsed) => Ok(Some(parsed)),
         Err(err) => map_clap_error(subcmd, err),
     }
+}
+
+/// Interleave named and positional paths by their clap value indices. The analyze
+/// dispatcher can reserve its first positional for the action.
+pub(super) fn ordered_paths(
+    matches: &clap::ArgMatches,
+    positional: &str,
+    skip_first: bool,
+) -> Vec<String> {
+    let indexed = |id: &str| {
+        matches
+            .indices_of(id)
+            .into_iter()
+            .flatten()
+            .zip(matches.get_many::<String>(id).into_iter().flatten())
+    };
+    let mut paths: Vec<_> = indexed("path_flags")
+        .chain(indexed(positional).skip(usize::from(skip_first)))
+        .collect();
+    paths.sort_unstable_by_key(|(index, _)| *index);
+    paths.into_iter().map(|(_, path)| path.clone()).collect()
 }
 
 pub(crate) enum JsonRequestLoad<T> {
@@ -155,11 +203,11 @@ where
 /// Base global flags shared by CLI subcommands (`--cwd`, `--max-bytes`, JSON input, `--no-ipc`).
 #[derive(Debug, Default, Args)]
 pub(crate) struct CommonBaseArgs {
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub cwd: Option<String>,
     #[arg(long, value_parser = parse_max_bytes)]
     pub max_bytes: Option<usize>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub json_file: Option<String>,
     #[arg(long)]
     pub json_stdin: bool,
@@ -245,7 +293,7 @@ impl CommonMaxCharsArgs {
 /// Repeatable `-p` / `--path` scope flags shared by analysis subcommands.
 #[derive(Debug, Default, Args)]
 pub(crate) struct PathFlagsArgs {
-    #[arg(short = 'p', long = "path")]
+    #[arg(short = 'p', long = "path", allow_hyphen_values = true)]
     pub path_flags: Vec<String>,
 }
 
@@ -342,7 +390,7 @@ pub(crate) struct MaxResultsArg {
 /// Shared `--def-file <FILE>` flag across `refs`, `semantic-refs`, and `analyze`.
 #[derive(Debug, Default, Args)]
 pub(crate) struct DefFileArg {
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub def_file: Option<String>,
 }
 

@@ -2,7 +2,8 @@
 
 use super::clap_args::{
     CommonClapArgs, DefFileArg, ExcludeTestsArg, GitDiffSeedArgs, MaxFilesArg, MaxResultsArg,
-    PathFlagsArgs, SemanticPositionArgs, normalize_from_deps_args, parse_subcommand_args,
+    PathFlagsArgs, SemanticPositionArgs, normalize_from_deps_args, ordered_paths,
+    parse_subcommand_args_with,
 };
 use super::dep_graph::DepGraphFlags;
 use super::diagnostics::DiagnosticsFlags;
@@ -17,7 +18,7 @@ use super::repo_map::RepoMapFlags;
 use super::semantic_refs::SemanticRefsFlags;
 use agyrs_analyze::run_analyze;
 use agyrs_outline::TreeSitterAstAnalyzer;
-use clap::Parser;
+use clap::{FromArgMatches, Parser};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
@@ -90,21 +91,23 @@ struct ParsedAnalyzeCli {
 
 fn parse_analyze_cli(args: &[String]) -> Result<Option<ParsedAnalyzeCli>, CliOutcome> {
     let normalized = normalize_from_deps_args(args);
-    let Some(cli) = parse_subcommand_args::<AnalyzeCliArgs>("analyze", &normalized)? else {
+    let Some((cli, paths)) =
+        parse_subcommand_args_with::<AnalyzeCliArgs, _>("analyze", &normalized, |matches| {
+            let paths = ordered_paths(matches, "positionals", !matches.contains_id("action"));
+            Ok((AnalyzeCliArgs::from_arg_matches_mut(matches)?, paths))
+        })?
+    else {
         return Ok(None);
     };
 
     let mut action = cli.action;
-    let mut paths = cli.path_flags.path_flags;
-    let mut pos_iter = cli.positionals.into_iter();
     if action.is_none()
-        && let Some(first) = pos_iter.next()
+        && let Some(first) = cli.positionals.first()
     {
         action = Some(
-            parse_action_flag(&first).map_err(|e| CliOutcome::usage_err(format!("Error: {e}")))?,
+            parse_action_flag(first).map_err(|e| CliOutcome::usage_err(format!("Error: {e}")))?,
         );
     }
-    paths.extend(pos_iter);
 
     let mut overrides = Map::new();
     cli.git.insert_into_payload(&mut overrides);

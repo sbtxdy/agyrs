@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
 struct OutlineCliArgs {
-    #[arg(short = 'f', long)]
+    #[arg(short = 'f', long, allow_hyphen_values = true)]
     filter: Option<String>,
     #[arg(short = 's', long = "symbol", alias = "symbols")]
     symbol_args: Vec<String>,

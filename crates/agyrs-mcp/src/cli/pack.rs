@@ -33,9 +33,9 @@ fn parse_from_deps(raw: &str) -> Result<usize, String> {
 
 #[derive(Debug, Default, Args)]
 pub(super) struct PackFlags {
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub include: Vec<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub exclude: Vec<String>,
     #[arg(long, require_equals = true, value_parser = parse_from_deps)]
     pub from_deps: Option<usize>,
@@ -98,7 +98,7 @@ struct PackCliArgs {
     exclude_tests: ExcludeTestsArg,
     #[command(flatten)]
     max_files: MaxFilesArg,
-    #[arg(short = 'o', long)]
+    #[arg(short = 'o', long, allow_hyphen_values = true)]
     out: Option<String>,
     #[command(flatten)]
     common: CommonClapArgs,

@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 #[derive(Debug, Default, Args)]
 pub(super) struct RepoMapFlags {
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     pub focus: Vec<String>,
     #[arg(short = 'm', long, value_parser = parse_repo_map_mode)]
     pub mode: Option<RepoMapMode>,

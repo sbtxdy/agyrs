@@ -127,6 +127,99 @@ fn require_or_skip_symlink(res: std::io::Result<()>, context: &str) -> bool {
 }
 
 #[test]
+fn diagnostics_preserves_path_order_and_hyphenated_values() {
+    let ws = TempDirGuard::new("diagnostic-order");
+    for name in ["first.toml", "-second.toml", "--from-deps"] {
+        std::fs::write(ws.path().join(name), "bad = [}\n").expect("seed invalid file");
+    }
+    for prefix in [
+        &["diagnostics"][..],
+        &["analyze", "diagnostics"],
+        &["analyze", "--action=diagnostics"],
+    ] {
+        for (paths, expected, excluded) in [
+            (
+                &["first.toml", "--path", "-second.toml"][..],
+                "first.toml",
+                "-second.toml",
+            ),
+            (
+                &["-p=-second.toml", "first.toml"],
+                "-second.toml",
+                "first.toml",
+            ),
+            (
+                &["--path", "-second.toml", "--", "first.toml"],
+                "-second.toml",
+                "first.toml",
+            ),
+        ] {
+            let args = [prefix, &["--no-ipc", "--max-results", "1"], paths].concat();
+            let out = run_bin_with_env(
+                &args,
+                Some(ws.path()),
+                None,
+                &[("AGYRS_LSP_DISABLE", "1")],
+                &[],
+            );
+            assert!(out.status.success(), "{args:?}: {}", stderr_str(&out));
+            let text = stdout_str(&out);
+            assert!(
+                text.contains(&format!("  {expected}:1:")),
+                "{args:?}: {text}"
+            );
+            assert!(
+                !text.contains(&format!("  {excluded}:1:")),
+                "{args:?}: {text}"
+            );
+        }
+    }
+
+    for (pattern, expected) in [("-*", "-second.toml"), ("--from-deps", "--from-deps")] {
+        let out = run_bin(
+            &["pack", "--no-ipc", "--include", pattern],
+            Some(ws.path()),
+            None,
+        );
+        assert!(out.status.success(), "{}", stderr_str(&out));
+        assert!(stdout_str(&out).contains(expected), "{}", stdout_str(&out));
+    }
+}
+
+#[test]
+fn startup_checkpoint_sweep_respects_workspace_storage_boundary() {
+    let fixture = TempDirGuard::new("startup-sweep");
+    let ws = fixture.path().join("ws");
+    std::fs::create_dir(&ws).expect("mkdir workspace");
+    for (data, explicit_workspace, expect_stamp) in [
+        (ws.join("private"), true, false),
+        (ws.join("private"), false, false),
+        (fixture.path().join("private"), true, true),
+    ] {
+        let checkpoints = data.join("checkpoints");
+        std::fs::create_dir_all(&checkpoints).expect("mkdir checkpoints");
+        let mut cmd = sandboxed_bin_cmd(fixture.path());
+        cmd.current_dir(&ws)
+            .env("AGYRS_PLUGIN_DATA", &data)
+            .env_remove("AGYRS_WORKSPACE");
+        if explicit_workspace {
+            cmd.arg("--workspace").arg(&ws);
+        }
+        let out = cmd
+            .arg("mcp")
+            .stdin(Stdio::null())
+            .output()
+            .expect("start MCP");
+        assert!(out.status.success(), "{}", stderr_str(&out));
+        assert_eq!(
+            checkpoints.join(".sweep-stamp").exists(),
+            expect_stamp,
+            "{data:?}"
+        );
+    }
+}
+
+#[test]
 fn help_version_and_unknown_subcommand_exit_codes() {
     let help = run_bin(&["--help"], None, None);
     assert_eq!(help.status.code(), Some(0));

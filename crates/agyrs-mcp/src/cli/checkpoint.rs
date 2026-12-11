@@ -5,7 +5,7 @@ use serde_json::{Map, json};
 
 #[derive(Debug, Parser)]
 struct CheckpointCliArgs {
-    #[arg(long = "path")]
+    #[arg(long = "path", allow_hyphen_values = true)]
     paths: Vec<String>,
     #[arg(
         long,

@@ -10,7 +10,7 @@ struct LspCliArgs {
     action: Option<String>,
     #[arg(long, alias = "lang")]
     language: Option<String>,
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     path: Option<String>,
     #[command(flatten)]
     common: CommonBaseArgs,

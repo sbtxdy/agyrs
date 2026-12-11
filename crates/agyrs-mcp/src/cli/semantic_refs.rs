@@ -29,7 +29,7 @@ impl SemanticRefsFlags {
 
 #[derive(Debug, Parser)]
 struct SemanticRefsCliArgs {
-    #[arg(long)]
+    #[arg(long, allow_hyphen_values = true)]
     path: Option<String>,
     #[command(flatten)]
     position: SemanticPositionArgs,
@@ -37,7 +37,7 @@ struct SemanticRefsCliArgs {
     flags: SemanticRefsFlags,
     #[command(flatten)]
     max_results: MaxResultsArg,
-    #[arg(long = "scope")]
+    #[arg(long = "scope", allow_hyphen_values = true)]
     scopes: Vec<String>,
     #[command(flatten)]
     def_file: DefFileArg,
