@@ -134,6 +134,28 @@ async fn dispatch_tool(
         "batch_search" => {
             run_batch_search_with_cancel(args, &cwd, cfg, ctx.analyzer, ctx.call.cancel).await
         }
+        "inspect" => {
+            crate::inspect::run_inspect_tool(
+                args,
+                &cwd,
+                cfg,
+                ctx.analyzer,
+                ctx.call.cancel,
+                &ctx.call.client_workspace_roots,
+            )
+            .await
+        }
+        "code_actions" => {
+            crate::code_actions::run_code_actions_tool(
+                args,
+                &cwd,
+                cfg,
+                ctx.analyzer,
+                ctx.edits,
+                ctx.call,
+            )
+            .await
+        }
         "apply_edits" => {
             let out = ctx
                 .edits
@@ -277,6 +299,20 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         build_definition: crate::lsp_rename::build_rename_symbol_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("rename_symbol", a),
     },
+    ToolSpec {
+        name: "inspect",
+        cli_subcommand: "inspect",
+        read_only: true,
+        build_definition: crate::inspect::build_inspect_definition,
+        extract_absolute_targets: |args| extract_abs_targets_for_tool("inspect", args),
+    },
+    ToolSpec {
+        name: "code_actions",
+        cli_subcommand: "code-actions",
+        read_only: false,
+        build_definition: crate::code_actions::build_code_actions_definition,
+        extract_absolute_targets: |args| extract_abs_targets_for_tool("code_actions", args),
+    },
 ];
 pub const IPC_ONLY_CODE_TOOL_SPECS: &[IpcCodeToolSpec] = &[
     IpcCodeToolSpec {
@@ -374,7 +410,10 @@ fn build_analyze_definition(inline_max_bytes: usize) -> Value {
             "paths",
             s_str_array(None, 200, "Target file or directory paths."),
         ),
-        ("path", s_str("Target file (diagnostics/semantic_refs).")),
+        (
+            "path",
+            s_str("Target file. Diagnostics default to Git dirty files."),
+        ),
         ("line", s_int(1, None, "1-based line (semantic_refs).")),
         (
             "character",
@@ -765,7 +804,7 @@ pub fn rejected_before_dispatch(
     message: String,
 ) -> ToolOutput {
     let output = ToolOutput::err(message);
-    if matches!(name, "apply_edits" | "rename_symbol") {
+    if matches!(name, "apply_edits" | "rename_symbol" | "code_actions") {
         let verify = ["verify", "verify_cwd"]
             .iter()
             .any(|key| args.get(*key).is_some_and(|value| !value.is_null()));

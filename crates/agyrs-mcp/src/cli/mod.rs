@@ -27,6 +27,7 @@ mod refs;
 mod rename_symbol;
 mod repo_map;
 mod search;
+mod semantic;
 mod semantic_refs;
 mod snapshot;
 mod verify;
@@ -152,6 +153,9 @@ pub async fn run_cli_subcommand(
         "outline" => unwrap_outcome(outline::run_outline_cli(args, stdin_override).await),
         "search" => unwrap_outcome(search::run_search_cli(args, stdin_override).await),
         "apply" => unwrap_outcome(apply::run_apply_cli(args, stdin_override).await),
+        "inspect" | "code-actions" => {
+            unwrap_outcome(semantic::run(subcmd == "inspect", args, stdin_override).await)
+        }
         "rename-symbol" => {
             unwrap_outcome(rename_symbol::run_rename_symbol_cli(args, stdin_override).await)
         }

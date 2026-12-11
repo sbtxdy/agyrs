@@ -32,7 +32,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $DefaultCodeTools = @(
-    "batch_search", "apply_edits", "quick_outline", "read_slices", "checkpoint", "analyze", "rename_symbol"
+    "batch_search", "apply_edits", "quick_outline", "read_slices", "checkpoint", "analyze", "rename_symbol", "inspect", "code_actions"
 )
 $DefaultCodeEagerTools = @("batch_search", "apply_edits", "quick_outline", "read_slices")
 $DefaultShellTools = @("exec", "exec_batch", "log_read")
@@ -498,7 +498,7 @@ function Get-ConfigField {
 }
 
 $CliOnlyTools = @("doctor", "port_listeners", "file_locks", "diff_impact", "dep_graph", "affected_tests", "symbol_refs", "repo_map", "pack_context", "diagnostics", "semantic_refs", "lsp_status")
-$ReadOnlyDeniedTools = @("apply_edits", "checkpoint", "rename_symbol", "exec", "exec_batch", "job_start", "job_kill")
+$ReadOnlyDeniedTools = @("apply_edits", "checkpoint", "rename_symbol", "code_actions", "exec", "exec_batch", "job_start", "job_kill")
 
 function Read-ToolSelection {
     param($Server, [string[]]$DefaultTools, [string[]]$DefaultEager)

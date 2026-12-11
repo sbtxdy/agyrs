@@ -240,7 +240,7 @@ fn format_lsp_path_for_edit(cwd: &Path, target: &Path) -> String {
     target.to_string_lossy().into_owned()
 }
 
-fn output_mutated_disk(out: &ToolOutput) -> bool {
+pub(crate) fn output_mutated_disk(out: &ToolOutput) -> bool {
     out.structured_content
         .as_ref()
         .and_then(|v| v.get("effects"))
@@ -258,7 +258,7 @@ fn resolve_changed_value_path(val: Option<&Value>, cwd: &Path) -> Option<PathBuf
     }
 }
 
-fn collect_plan_changed_paths(ops: &[LspWorkspaceFileOp]) -> Vec<PathBuf> {
+pub(crate) fn collect_plan_changed_paths(ops: &[LspWorkspaceFileOp]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for op in ops {
         match op {
@@ -276,7 +276,7 @@ fn collect_plan_changed_paths(ops: &[LspWorkspaceFileOp]) -> Vec<PathBuf> {
     paths
 }
 
-fn ops_to_edit_inputs(cwd: &Path, ops: Vec<LspWorkspaceFileOp>) -> Vec<FileEditInput> {
+pub(crate) fn ops_to_edit_inputs(cwd: &Path, ops: Vec<LspWorkspaceFileOp>) -> Vec<FileEditInput> {
     ops.into_iter()
         .map(|op| match op {
             LspWorkspaceFileOp::Modify {

@@ -36,7 +36,7 @@ pub(super) fn fallback_error(msg: &str) -> Value {
 }
 
 fn unavailable_tool(name: &str) -> Value {
-    if matches!(name, "apply_edits" | "rename_symbol") {
+    if matches!(name, "apply_edits" | "rename_symbol" | "code_actions") {
         protocol_error(&format!("{name} is disabled on this host. [effects: none]"))
     } else {
         fallback_error(&format!("Tool '{name}' is disabled on host server"))
@@ -469,7 +469,7 @@ pub(crate) async fn handle_ipc_connection_with_session_hook<S>(
             &mut write_half,
             &json!({
                 "v": IPC_PROTOCOL_VERSION, "ok": true,
-                "can_apply": server.has_tool("apply_edits"),
+                "can_apply": server.has_tool("apply_edits") || (first_obj.get("tool").and_then(Value::as_str) == Some("code_actions") && server.has_tool("code_actions")),
                 "can_verify": server.command_execution_allowed(),
             }),
         )

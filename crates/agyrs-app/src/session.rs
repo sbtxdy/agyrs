@@ -224,9 +224,9 @@ impl UnifiedSession {
 
 impl McpHandler for UnifiedSession {
     fn report_cancelled_tool(&self, name: &str) -> bool {
-        self.registry.find(name).is_some_and(|entry| {
-            matches!(entry.name, "apply_edits" | "checkpoint" | "rename_symbol")
-        })
+        self.registry
+            .find(name)
+            .is_some_and(|entry| matches!(entry.engine, Engine::Code(spec) if !spec.read_only))
     }
     fn server_name(&self) -> &'static str {
         "agyrs"
@@ -1324,7 +1324,7 @@ mod tests {
             .into_iter()
             .filter_map(|v| v["name"].as_str().map(str::to_owned))
             .collect();
-        assert_eq!(listed.len(), 10);
+        assert_eq!(listed.len(), 12);
         assert!(listed.contains(&"rename_symbol".to_string()));
         assert!(!listed.iter().any(|n| matches!(
             n.as_str(),
@@ -1375,7 +1375,9 @@ mod tests {
         all.shell.close().await;
 
         let (code_ro, _) = test_session_with_options(Profile::Code, true, false);
-        assert_eq!(code_ro.list_tools().len(), 4);
+        assert_eq!(code_ro.list_tools().len(), 5);
+        assert!(code_ro.code.has_tool("inspect"));
+        assert!(!code_ro.code.has_tool("code_actions"));
         assert!(code_ro.code.has_ipc_tool("diff_impact"));
         assert!(code_ro.code.has_ipc_tool("dep_graph"));
         assert!(code_ro.code.has_ipc_tool("affected_tests"));

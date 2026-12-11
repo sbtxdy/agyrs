@@ -92,15 +92,6 @@ async fn prepare_diagnostics_cli(
     insert_opt(&mut payload, "max_chars", common.max_chars);
     super::options::validate_lsp_budget(&payload)?;
 
-    if payload.get("path").is_none()
-        && payload.get("file").is_none()
-        && payload.get("paths").is_none()
-    {
-        return Err(CliOutcome::usage_err(
-            "Error: `diagnostics` requires at least one file path. Run `agyrs diagnostics --help`.",
-        ));
-    }
-
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let cfg = common.runtime_config();
     Ok(PrepareDiagnosticsOutcome::Ready(Box::new(

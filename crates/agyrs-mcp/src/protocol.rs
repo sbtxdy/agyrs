@@ -294,7 +294,10 @@ impl CodeTools {
         let elapsed = overrides
             .entered_at
             .map_or(Duration::ZERO, |start| start.elapsed());
-        if matches!(tool.name.as_str(), "apply_edits" | "rename_symbol") {
+        if matches!(
+            tool.name.as_str(),
+            "apply_edits" | "rename_symbol" | "code_actions"
+        ) {
             let mut call = overrides;
             let cancel = call.cancel.get_or_insert_default().clone();
             let future = (tool.handler)(args, default_root, call);
@@ -544,6 +547,8 @@ pub fn tool_needs_workspace_roots(name: &str, args: &Map<String, Value>) -> bool
         "apply_edits"
             | "checkpoint"
             | "rename_symbol"
+            | "inspect"
+            | "code_actions"
             | "diagnostics"
             | "semantic_refs"
             | "lsp_status"
@@ -631,7 +636,10 @@ impl McpHandler for McpServer {
     }
 
     fn report_cancelled_tool(&self, name: &str) -> bool {
-        matches!(name, "apply_edits" | "checkpoint" | "rename_symbol")
+        matches!(
+            name,
+            "apply_edits" | "checkpoint" | "rename_symbol" | "code_actions"
+        )
     }
 
     fn call_tool(

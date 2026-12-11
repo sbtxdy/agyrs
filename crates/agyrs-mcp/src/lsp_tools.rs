@@ -99,7 +99,7 @@ pub(crate) fn deserialize_lsp_args<T: DeserializeOwned>(
         .map_err(|err| ToolOutput::err(format!("Error: invalid {tool} arguments: {err}")))
 }
 
-fn read_text_for_lsp(path: &Path) -> Result<String, String> {
+pub(crate) fn read_text_for_lsp(path: &Path) -> Result<String, String> {
     match read_text_file_bounded_auto_gb_with_meta(
         path,
         MAX_READ_BYTES_FOR_LSP,
@@ -141,7 +141,7 @@ pub(crate) fn build_allowed_roots(cwd: &Path, client_workspace_roots: &[PathBuf]
     allowed_roots
 }
 
-fn resolve_path_in_allowed_roots<'a>(
+pub(crate) fn resolve_path_in_allowed_roots<'a>(
     raw: &str,
     cwd: &'a Path,
     allowed_roots: &'a [PathBuf],
@@ -222,7 +222,7 @@ fn clamp_max_chars(text: String, max_chars: Option<usize>) -> String {
     }
 }
 
-fn display_rel_path(cwd: &Path, abs_path: &Path) -> String {
+pub(crate) fn display_rel_path(cwd: &Path, abs_path: &Path) -> String {
     let canon_cwd = canonicalize_best_effort(cwd);
     let canon_file = canonicalize_best_effort(abs_path);
     rel_posix_under(&canon_cwd, &canon_file)
@@ -309,9 +309,6 @@ fn collect_diag_paths(
         if seen.insert(item.clone()) {
             unique.push(item);
         }
-    }
-    if unique.is_empty() {
-        return Err("Error: diagnostics requires 'path' or 'paths'.".to_string());
     }
     if unique.len() > MAX_DIAG_PATHS {
         return Err(format!(
@@ -443,7 +440,7 @@ async fn run_diagnostics_inner(
     manager: &LspManager,
 ) -> Result<ToolOutput, ToolOutput> {
     let ParsedDiagnosticsArgs {
-        paths,
+        mut paths,
         min_sev,
         max_results,
         max_chars,
@@ -456,6 +453,37 @@ async fn run_diagnostics_inner(
         ));
     }
 
+    let mut lines_out = Vec::new();
+    if paths.is_empty() {
+        let dirty = await_with_cancel(
+            agyrs_analyze::inspection::dirty_paths(cwd, std::time::Instant::now() + total_budget),
+            cancel.as_ref(),
+            "Cancelled while checking git dirty paths.",
+        )
+        .await?
+        .map_err(ToolOutput::err)?;
+        paths = dirty
+            .into_iter()
+            .filter(|path| {
+                LspLanguage::from_path(path).is_some() || analyzer.is_supported_path(path)
+            })
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        if paths.is_empty() {
+            return Ok(ToolOutput {
+                text: "[static] No supported git dirty files under cwd; no diagnostics run.".into(),
+                is_error: false,
+                structured_content: Some(json!({"total":0,"diagnostics":[],"checked":0})),
+            });
+        }
+        if paths.len() > MAX_DIAG_PATHS {
+            lines_out.push(format!(
+                "[partial] Checking first {MAX_DIAG_PATHS} of {} supported dirty files; specify paths for remaining files.",
+                paths.len()
+            ));
+            paths.truncate(MAX_DIAG_PATHS);
+        }
+    }
     let mut resolved = Vec::with_capacity(paths.len());
     for raw in &paths {
         let (abs, boundary_root) =
@@ -475,7 +503,6 @@ async fn run_diagnostics_inner(
     )
     .await?;
 
-    let mut lines_out = Vec::new();
     let mut json_items = Vec::new();
     let mut total_hits = 0usize;
     let mut succeeded = 0usize;
@@ -948,6 +975,45 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         dir
+    }
+
+    #[tokio::test]
+    async fn diagnostics_without_targets_scopes_dirty_files_to_cwd_and_reports_empty() {
+        let root = temp_test_dir("diag-dirty");
+        let dir = root.join("src");
+        std::fs::create_dir(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let result = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+        };
+        git(&["init", "--quiet"]);
+        let disabled = LspManager::with_overrides(1, Duration::from_secs(60), true, HashMap::new());
+        let diagnostics = || {
+            run_diagnostics_inner(
+                json!({}),
+                &dir,
+                (Duration::from_secs(5), Duration::from_secs(5)),
+                Arc::new(TreeSitterAstAnalyzer),
+                None,
+                &[],
+                &disabled,
+            )
+        };
+        let clean = diagnostics().await.expect("clean");
+        assert!(clean.text.contains("no diagnostics run"));
+        std::fs::write(root.join("outside.rs"), "fn broken( {\n").unwrap();
+        std::fs::write(dir.join("a b.rs"), "fn broken( {\n").unwrap();
+        git(&["add", "--", "src/a b.rs"]);
+        std::fs::write(dir.join("untracked.rs"), "fn broken( {\n").unwrap();
+        let result = diagnostics().await.expect("dirty");
+        assert!(result.text.contains("a b.rs"), "{}", result.text);
+        assert!(result.text.contains("untracked.rs"));
+        assert!(!result.text.contains("outside.rs"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

@@ -1,0 +1,249 @@
+use super::*;
+use agyrs_outline::TreeSitterAstAnalyzer;
+use std::collections::HashMap;
+use std::fs;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "agyrs-inspect-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&dir).expect("create inspection test directory");
+        fs::create_dir(dir.join("src")).expect("mkdir");
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[package]\nname = \"probe\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("src/lib.rs"),
+            "pub fn parse_id(input: u32) -> u32 {\r\n    input + 1\r\n}\r\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/use_id.rs"), "fn wrapper() {\n    let code = parse_id(1); // ignore()\n    parse_id(2);\n    let _callback = parse_id;\n}\nfn next() {\n    outer(parse_id(3));\n}\n").unwrap();
+        Self(dir)
+    }
+
+    fn ctx(&self) -> Context {
+        Context {
+            cwd: self.0.clone(),
+            roots: vec![self.0.clone()],
+            config: ToolRuntimeConfig::default(),
+            analyzer: Arc::new(TreeSitterAstAnalyzer),
+            limit: DEFAULT_RESULTS,
+            chars: 9800,
+            deadline: Instant::now() + Duration::from_secs(10),
+            cancel: None,
+        }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn disabled(ctx: Context, args: Value) -> Result<String, String> {
+    let manager = LspManager::with_overrides(1, Duration::from_secs(60), true, HashMap::new());
+    ctx.run(serde_json::from_value(args).unwrap(), &manager)
+        .await
+}
+
+#[tokio::test]
+async fn symbol_and_call_site_share_static_body_grouped_callers_and_tier_one() {
+    let fixture = Fixture::new();
+    let args = [
+        json!({"symbol":"parse_id"}),
+        json!({"path":"src/use_id.rs", "line":2}),
+    ];
+    for request in args {
+        let out = disabled(fixture.ctx(), request).await.unwrap();
+        assert!(out.starts_with("[static] parse_id"), "{out}");
+        assert!(out.contains("input + 1"), "{out}");
+        assert!(out.contains("src/use_id.rs:1 wrapper (L2,3)"), "{out}");
+        assert!(out.contains("src/use_id.rs:6 next (L7)"), "{out}");
+        assert!(out.contains("cargo test -p probe"), "{out}");
+        assert!(out.contains("Hover: unavailable"));
+        assert!(out.contains("Implementations: unavailable"));
+        assert!(!out.contains("[semantic]"));
+        let revision = content_rev("pub fn parse_id(input: u32) -> u32 {\n    input + 1\n}\n");
+        assert!(out.contains(&format!("[rev:{revision}]")));
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_call_site_and_workspace_require_disambiguation() {
+    let fixture = Fixture::new();
+    let sibling = Fixture::new();
+    let nested = json!({"path":"src/use_id.rs", "line":7});
+    assert!(
+        disabled(fixture.ctx(), nested)
+            .await
+            .unwrap_err()
+            .contains("ambiguous call")
+    );
+    let mut context = fixture.ctx();
+    context.roots.push(sibling.0.clone());
+    let err = disabled(context.clone(), json!({"symbol":"parse_id"}))
+        .await
+        .unwrap_err();
+    assert!(err.contains("Ambiguous symbol"), "{err}");
+    let explicit = json!({"path":sibling.0.join("src/lib.rs"), "symbol":"parse_id"});
+    assert!(
+        disabled(fixture.ctx(), explicit.clone())
+            .await
+            .unwrap_err()
+            .contains("outside workspace")
+    );
+    assert!(
+        disabled(context, explicit)
+            .await
+            .unwrap()
+            .contains("input + 1")
+    );
+}
+
+#[tokio::test]
+async fn cancellation_and_explicit_warmup_respect_disable() {
+    let fixture = Fixture::new();
+    let err = disabled(fixture.ctx(), json!({"path":"src/lib.rs","warmup":true}))
+        .await
+        .unwrap_err();
+    assert!(err.contains("disabled"), "{err}");
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let out = run_inspect_tool(
+        json!({"symbol":"parse_id"}),
+        &fixture.0,
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+        Some(cancellation),
+        &[],
+    )
+    .await;
+    assert!(out.is_error && out.text.contains("Cancelled"));
+}
+
+#[tokio::test]
+async fn constrained_inspection_preserves_all_sections_and_partial_notice() {
+    let fixture = Fixture::new();
+    let body = "    let _ = \"🦀\";\n".repeat(500);
+    fs::write(
+        fixture.0.join("src/lib.rs"),
+        format!("pub fn parse_id() {{\n{body}}}\n"),
+    )
+    .unwrap();
+    let mut context = fixture.ctx();
+    context.config.inline_max_bytes = 800;
+    context.chars = 700;
+    let out = disabled(context, json!({"path":"src/lib.rs","symbol":"parse_id"}))
+        .await
+        .unwrap();
+    assert!(out.len() <= 800 && out.chars().count() <= 700);
+    for section in [
+        "[partial]",
+        "Definition",
+        "Hover",
+        "Implementations",
+        "Callers",
+        "Tier-1 tests",
+    ] {
+        assert!(out.contains(section), "{out}");
+    }
+}
+
+#[test]
+fn partial_lsp_retains_hover_but_never_labels_static_fallback_as_semantic() {
+    use agyrs_lsp::{LspError, LspInspection};
+    let fixture = Fixture::new();
+    let ctx = fixture.ctx();
+    let target = ctx
+        .resolve(serde_json::from_value(json!({"path":"src/use_id.rs","line":2})).unwrap())
+        .unwrap();
+    let result = LspInspection {
+        server: "mock".into(),
+        definitions: Ok(None),
+        hover: Ok(Some("fn parse_id(input: u32) -> u32".into())),
+        implementations: Err(LspError::Rpc {
+            code: -32601,
+            message: "not supported".into(),
+        }),
+        references: Ok(None),
+    };
+    let out = ctx.report(target, Ok(result)).unwrap();
+    assert!(out.contains("[static] Definition"), "{out}");
+    assert!(out.contains("[semantic] Hover: fn parse_id"));
+    assert!(out.contains("[partial] Implementations: unavailable"));
+    assert!(out.contains("[static] Callers"));
+}
+
+#[test]
+fn empty_lsp_lists_are_authoritative_and_stale_cross_file_bodies_are_not_shown() {
+    use agyrs_lsp::{InspectionSite, LspInspection};
+    let fixture = Fixture::new();
+    let ctx = fixture.ctx();
+    let file = fixture.0.join("src/lib.rs");
+    let inspect = |column| {
+        let target = ctx
+            .resolve(serde_json::from_value(json!({"path":"src/use_id.rs","line":2})).unwrap())
+            .unwrap();
+        let site = InspectionSite::from_utf16(file.clone(), 0, column);
+        ctx.report(
+            target,
+            Ok(LspInspection {
+                server: "mock".into(),
+                definitions: Ok(Some(vec![site])),
+                hover: Ok(None),
+                implementations: Ok(Some(Vec::new())),
+                references: Ok(Some(Vec::new())),
+            }),
+        )
+        .unwrap()
+    };
+    let out = inspect(7);
+    assert!(out.contains("[semantic] Definition"), "{out}");
+    assert!(out.contains("[semantic] Implementations: 0"), "{out}");
+    assert!(out.contains("Callers (direct calls): 0"), "{out}");
+    assert!(!out.contains("wrapper"), "{out}");
+    assert!(inspect(2).contains("[partial] Cannot verify definition"));
+    fs::write(&file, "pub fn unrelated() { confidential(); }\n").unwrap();
+    let stale = inspect(7);
+    assert!(
+        stale.contains("[partial] Cannot verify definition"),
+        "{stale}"
+    );
+    assert!(!stale.contains("confidential"));
+    assert!(!stale.contains("[semantic] Definition"));
+}
+
+#[test]
+fn call_sites_reject_ambiguous_comments_and_half_utf16_units() {
+    let file = Path::new("test.ts");
+    let source = "// bogus()\nconst x = '🦀'; foo(); foo();";
+    let locate = |line, column, name| {
+        inspect_position(
+            file,
+            source,
+            Some(line),
+            column,
+            name,
+            &TreeSitterAstAnalyzer,
+        )
+    };
+    assert!(locate(1, None, None).is_err());
+    assert!(locate(1, Some(3), None).is_err());
+    assert!(locate(2, Some(12), None).unwrap_err().contains("UTF-16"));
+    assert!(
+        locate(2, None, Some("foo"))
+            .unwrap_err()
+            .contains("ambiguous")
+    );
+    assert_eq!(locate(2, Some(16), None).unwrap().1, "foo");
+}

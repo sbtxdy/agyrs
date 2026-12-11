@@ -39,7 +39,7 @@ pub enum Engine {
 
 const MCP_TOOL_PREFIX: &str = "agyrs_agyrs_";
 const EXECUTION_TOOLS: &[&str] = &["exec", "exec_batch", "job_start"];
-const EDIT_TOOLS: &[&str] = &["apply_edits", "checkpoint", "rename_symbol"];
+const EDIT_TOOLS: &[&str] = &["apply_edits", "checkpoint", "rename_symbol", "code_actions"];
 
 pub const DEFAULT_UNIFIED_SHELL_TOOLS: &[&str] = &["exec", "exec_batch", "log_read"];
 
@@ -554,6 +554,8 @@ mod tests {
             "checkpoint",
             "analyze",
             "rename_symbol",
+            "inspect",
+            "code_actions",
             "exec",
             "exec_batch",
             "log_read",
@@ -590,7 +592,7 @@ mod tests {
                 .expect("all")
                 .enabled
                 .len(),
-            14
+            16
         );
         let job_wait_only =
             Registry::select(Profile::All, Some("job_wait"), None, false).expect("job_wait");
@@ -814,9 +816,9 @@ mod tests {
 
         let all_names = Registry::all_tool_names().join(",");
         let all = Registry::select(Profile::All, Some(&all_names), None, false)
-            .expect("all 14 catalog tools");
+            .expect("all 16 catalog tools");
         let defs = all.definitions();
-        assert_eq!(defs.len(), 14);
+        assert_eq!(defs.len(), 16);
         for def in &defs {
             let name = def["name"].as_str().expect("tool name");
             assert!(

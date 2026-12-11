@@ -1,0 +1,404 @@
+use crate::edit_services::EditServices;
+use crate::lsp_rename::{collect_plan_changed_paths, ops_to_edit_inputs, output_mutated_disk};
+use crate::lsp_tools::{
+    LspTargetPos, MAX_LSP_CHARS, MIN_LSP_CHARS, await_with_cancel, build_allowed_roots,
+    check_range, deserialize_lsp_args, deserialize_trimmed_opt_string, resolve_lsp_target,
+};
+use crate::protocol::ToolCallOverrides;
+use agyrs_core::budget::{clamp_tool_output_to_wire_bytes, truncate_with_char_notice};
+use agyrs_core::rev::{content_rev, sha256_hex};
+use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
+use agyrs_edits::{ApplyEditsRequest, without_edits};
+use agyrs_lsp::{LspCodeAction, LspManager, LspWorkspaceFileOp};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::fmt::Write;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub fn build_code_actions_definition(inline_max_bytes: usize) -> Value {
+    json!({
+        "name":"code_actions",
+        "title":"LSP quick fixes and auto-imports",
+        "description": format!("Preview text-only fixes via lazy LSP. Repeat with action_id for strict CAS apply ({inline_max_bytes}B max). No commands."),
+        "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false},
+        "inputSchema":{
+            "type":"object","additionalProperties":false,"required":["path"],
+            "properties":{
+                "cwd":{"type":"string","description":"Workspace root."},
+                "path":{"type":"string","description":"Source file."},
+                "line":{"type":"integer","minimum":1,"description":"1-based line."},
+                "character":{"type":"integer","minimum":0,"description":"0-based UTF-16 column."},
+                "symbol":{"type":"string","description":"Symbol if line omitted."},
+                "action_id":{"type":"string","description":"Exact digest from preview at the same position."},
+                "dry_run":{"type":"boolean","description":"Never write, even with action_id."},
+                "max_chars":{"type":"integer","minimum":MIN_LSP_CHARS,"maximum":MAX_LSP_CHARS,"description":"Preview text limit."},
+                "session_id":{"type":"string","description":"Checkpoint session ID."}
+            }
+        }
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodeActionsArgs {
+    #[serde(rename = "cwd")]
+    _cwd: Option<String>,
+    path: String,
+    line: Option<usize>,
+    character: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    symbol: Option<String>,
+    action_id: Option<String>,
+    #[serde(default)]
+    dry_run: bool,
+    max_chars: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    session_id: Option<String>,
+}
+
+fn fingerprint(
+    action: &LspCodeAction,
+    file: &Path,
+    pos: (u32, u32),
+    rev: &str,
+) -> Result<String, ToolOutput> {
+    let payload = serde_json::to_vec(&(file, pos, rev, &action.title, &action.plan))
+        .map_err(|err| ToolOutput::err(format!("Error serializing code action: {err}")))?;
+    Ok(sha256_hex(&payload))
+}
+
+fn preview(actions: &[(String, LspCodeAction)], max_chars: usize, max_bytes: usize) -> ToolOutput {
+    let mut output = without_edits(
+        ToolOutput::ok(format!(
+            "[semantic] [effects: none] {} text fix(es). Repeat at the same position with action_id to apply.",
+            actions.len()
+        )),
+        false,
+    );
+    let mut shown = Vec::new();
+    for (action_id, action) in actions {
+        let title = action
+            .title
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut section = format!("\n{title} ({} file(s))\n", action.plan.file_count);
+        for op in &action.plan.ops {
+            if let LspWorkspaceFileOp::Modify {
+                path,
+                expected_rev,
+                patch,
+                ..
+            } = op
+            {
+                let _ = writeln!(section, "{} [rev:{expected_rev}]\n{patch}", path.display());
+            }
+        }
+        let _ = write!(section, "action_id: {action_id}");
+        if section.len() > max_bytes || section.chars().count() > max_chars {
+            continue;
+        }
+        let mut candidate = output.clone();
+        candidate.text.push_str(&section);
+        shown
+            .push(json!({"action_id":action_id,"title":title,"file_count":action.plan.file_count}));
+        candidate.structured_content.get_or_insert_default()["actions"] = json!(shown);
+        if candidate.text.chars().count() + 64 > max_chars
+            || clamp_tool_output_to_wire_bytes(candidate.clone(), max_bytes.saturating_sub(64)).text
+                != candidate.text
+        {
+            shown.pop();
+            continue;
+        }
+        output = candidate;
+    }
+    if shown.len() < actions.len() {
+        output
+            .text
+            .push_str("\n[partial] Some fixes exceed preview budget; raise the limit.");
+    }
+    output.text = truncate_with_char_notice(&output.text, max_chars);
+    output.structured_content.get_or_insert_default()["actions"] = json!(shown);
+    clamp_tool_output_to_wire_bytes(output, max_bytes)
+}
+
+struct ActionContext<'a> {
+    cwd: &'a Path,
+    cfg: ToolRuntimeConfig,
+    analyzer: Arc<dyn AstAnalyzer>,
+    edits: EditServices,
+    call: ToolCallOverrides,
+    notify_external: bool,
+}
+
+impl ActionContext<'_> {
+    async fn run(self, args: Value) -> Result<ToolOutput, ToolOutput> {
+        let parsed: CodeActionsArgs = deserialize_lsp_args(args, "code_actions")?;
+        check_range(parsed.max_chars, "max_chars", MIN_LSP_CHARS, MAX_LSP_CHARS)
+            .map_err(ToolOutput::err)?;
+        if parsed.character.is_some() && parsed.line.is_none() {
+            return Err(ToolOutput::err("Error: 'character' requires 'line'."));
+        }
+        if parsed
+            .action_id
+            .as_ref()
+            .is_some_and(|id| id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        {
+            return Err(ToolOutput::err(
+                "Error: action_id must be an exact digest from a preview.",
+            ));
+        }
+        let roots = build_allowed_roots(self.cwd, &self.call.client_workspace_roots);
+        let target = resolve_lsp_target(
+            &parsed.path,
+            self.cwd,
+            &roots,
+            LspTargetPos {
+                line: parsed.line,
+                character: parsed.character,
+                symbol: parsed.symbol.as_deref(),
+            },
+            self.analyzer.as_ref(),
+        )
+        .map_err(ToolOutput::err)?;
+        let source_rev = content_rev(&target.source_text);
+        let candidates = await_with_cancel(
+            LspManager::global().code_actions(
+                &target.abs_path,
+                (target.pos0, &source_rev),
+                &roots,
+                target.boundary_root,
+                Some(Duration::from_secs(self.cfg.call_timeout_secs.clamp(5, 60))),
+            ),
+            self.call.cancel.as_ref(),
+            "Cancelled while waiting for LSP code actions.",
+        )
+        .await?
+        .map_err(|err| ToolOutput::err(format!("Error: LSP code actions failed: {err}")))?;
+        let mut actions = Vec::with_capacity(candidates.len());
+        for action in candidates {
+            for path in collect_plan_changed_paths(&action.plan.ops) {
+                agyrs_edits::check_read_only_path(self.cwd, &path, &[]).map_err(ToolOutput::err)?;
+            }
+            let id = fingerprint(&action, &target.abs_path, target.pos0, &source_rev)?;
+            actions.push((id, action));
+        }
+        self.select(parsed, actions).await
+    }
+
+    async fn select(
+        self,
+        parsed: CodeActionsArgs,
+        actions: Vec<(String, LspCodeAction)>,
+    ) -> Result<ToolOutput, ToolOutput> {
+        let Some(action_id) = parsed.action_id else {
+            return Ok(preview(
+                &actions,
+                parsed.max_chars.unwrap_or(MAX_LSP_CHARS),
+                self.cfg.inline_max_bytes,
+            ));
+        };
+        let Some((_, action)) = actions.into_iter().find(|(id, _)| id == &action_id) else {
+            return Err(ToolOutput::err(
+                "Error: stale or unavailable action_id; preview again.",
+            ));
+        };
+        let paths = collect_plan_changed_paths(&action.plan.ops);
+        let request = ApplyEditsRequest {
+            edits: ops_to_edit_inputs(self.cwd, action.plan.ops),
+            strict_rev: true,
+            dry_run: parsed.dry_run,
+            show_diff: parsed.dry_run,
+            session_id: parsed.session_id,
+            ..Default::default()
+        };
+        let result = self
+            .edits
+            .apply_request_with_cancel(request, self.cwd, self.cfg, self.analyzer, &self.call)
+            .await;
+        if !parsed.dry_run && output_mutated_disk(&result) {
+            LspManager::global().notify_paths_changed(&paths).await;
+            if self.notify_external {
+                crate::ipc::client::notify_external_writes(self.cwd, &paths).await;
+            }
+        }
+        Ok(result)
+    }
+}
+
+pub async fn run_code_actions_tool(
+    args: Value,
+    cwd: &Path,
+    cfg: ToolRuntimeConfig,
+    analyzer: Arc<dyn AstAnalyzer>,
+    edits: EditServices,
+    call: ToolCallOverrides,
+) -> ToolOutput {
+    run_code_actions(args, cwd, cfg, analyzer, edits, call, false).await
+}
+
+pub(crate) async fn run_code_actions(
+    args: Value,
+    cwd: &Path,
+    cfg: ToolRuntimeConfig,
+    analyzer: Arc<dyn AstAnalyzer>,
+    edits: EditServices,
+    call: ToolCallOverrides,
+    notify_external: bool,
+) -> ToolOutput {
+    let context = ActionContext {
+        cwd,
+        cfg,
+        analyzer,
+        edits,
+        call,
+        notify_external,
+    };
+    context
+        .run(args)
+        .await
+        .unwrap_or_else(|err| without_edits(err, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agyrs_lsp::{LspLanguage, LspRenamePlan};
+    use agyrs_outline::TreeSitterAstAnalyzer;
+    use std::fs;
+
+    fn action(path: &Path) -> LspCodeAction {
+        LspCodeAction {
+            title: "Import greetUser".into(),
+            plan: LspRenamePlan {
+                server_name: "mock".into(),
+                language: LspLanguage::TypeScript,
+                ops: vec![LspWorkspaceFileOp::Modify {
+                    path: path.to_path_buf(),
+                    expected_rev: content_rev("greetUser();\n"),
+                    patch: "--- a/app.ts\n+++ b/app.ts\n@@ -1 +1,2 @@\n+import { greetUser } from './lib';\n greetUser();\n".into(),
+                    edit_count: 1,
+                }],
+                total_edits: 1,
+                file_count: 1,
+            },
+        }
+    }
+
+    #[test]
+    fn preview_id_is_bound_to_cursor_snapshot_and_exact_patch() {
+        let path = Path::new("app.ts");
+        let mut fix = action(path);
+        let id = fingerprint(&fix, path, (0, 0), "before").unwrap();
+        assert_ne!(id, fingerprint(&fix, path, (0, 1), "before").unwrap());
+        assert_ne!(id, fingerprint(&fix, path, (0, 0), "changed").unwrap());
+        if let LspWorkspaceFileOp::Modify { patch, .. } = &mut fix.plan.ops[0] {
+            patch.push_str("+unexpected\n");
+        }
+        assert_ne!(id, fingerprint(&fix, path, (0, 0), "before").unwrap());
+        let clipped = preview(&[(id, fix)], 64, 9800);
+        assert!(clipped.text.chars().count() <= 64);
+        assert_eq!(clipped.structured_content.unwrap()["actions"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn selected_fix_honors_dry_run_and_strict_cas_with_post_write_revision() {
+        let root = std::env::temp_dir().join(format!("agyrs-action-cas-{}", std::process::id()));
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("app.ts");
+        let original = b"\xef\xbb\xbfgreetUser();\r\n";
+        let changed = "import { greetUser } from './lib';\ngreetUser();\n";
+        fs::write(&source, original).unwrap();
+        let context = || ActionContext {
+            cwd: &root,
+            cfg: ToolRuntimeConfig::default(),
+            analyzer: Arc::new(TreeSitterAstAnalyzer),
+            edits: EditServices::default().with_command_execution(false),
+            call: ToolCallOverrides::default(),
+            notify_external: false,
+        };
+        let actions = || {
+            vec![(
+                fingerprint(&action(&source), &source, (0, 0), "before").unwrap(),
+                action(&source),
+            )]
+        };
+        let args = |id: Option<&str>, dry_run: bool| {
+            serde_json::from_value(json!({
+                "path":"app.ts", "line":1, "action_id":id, "dry_run":dry_run
+            }))
+            .unwrap()
+        };
+        let out = context()
+            .select(args(None, false), actions())
+            .await
+            .unwrap();
+        assert!(out.text.contains("+import { greetUser }"));
+        let receipt = out.structured_content.unwrap();
+        assert_eq!(receipt["write"], "none");
+        let id = receipt["actions"][0]["action_id"].as_str().unwrap();
+        let stale = context()
+            .select(args(Some(&"0".repeat(64)), false), actions())
+            .await
+            .unwrap_err();
+        assert!(stale.text.contains("stale"));
+        let dry = context()
+            .select(args(Some(id), true), actions())
+            .await
+            .unwrap();
+        assert!(!dry.is_error, "{}", dry.text);
+        assert_eq!(fs::read(&source).unwrap(), original);
+        fs::write(&source, "greetUser();\nmanualChange();\n").unwrap();
+        let mismatch = context()
+            .select(args(Some(id), false), actions())
+            .await
+            .unwrap();
+        assert!(
+            mismatch.is_error && mismatch.text.contains("strict_rev"),
+            "{}",
+            mismatch.text
+        );
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            "greetUser();\nmanualChange();\n"
+        );
+        fs::write(&source, original).unwrap();
+        let applied = context()
+            .select(args(Some(id), false), actions())
+            .await
+            .unwrap();
+        assert!(!applied.is_error, "{}", applied.text);
+        let receipt = applied.structured_content.unwrap();
+        assert_eq!(receipt["write"], "applied");
+        assert_eq!(receipt["revisions"]["app.ts"], content_rev(changed));
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            format!("\u{feff}{}", changed.replace('\n', "\r\n"))
+        );
+        fs::remove_file(&source).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn invalid_action_args_never_execute_commands() {
+        for args in [
+            json!({"path":"app.ts", "line":1,"command":"echo"}),
+            json!({"path":"app.ts", "line":1,"action_id":"bad"}),
+            json!({"path":"app.ts", "line":1,"strict_rev":false}),
+        ] {
+            let result = run_code_actions_tool(
+                args,
+                &std::env::temp_dir(),
+                ToolRuntimeConfig::default(),
+                Arc::new(TreeSitterAstAnalyzer),
+                EditServices::default(),
+                ToolCallOverrides::default(),
+            )
+            .await;
+            assert!(result.is_error);
+            assert_eq!(result.structured_content.unwrap()["write"], "none");
+        }
+    }
+}

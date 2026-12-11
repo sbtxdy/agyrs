@@ -28,7 +28,9 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs outline [OPTIONS] [PATHS...]                       Tree-sitter + lightweight AST outlines\n\
            agyrs apply [OPTIONS]                                    Atomic single- or multi-file CAS edits\n\
            agyrs rename-symbol [OPTIONS] <PATH> <NEW_NAME>          Semantic cross-file rename via lazy LSP + CAS\n\
-           agyrs diagnostics [OPTIONS] <PATHS...>                   LSP diagnostics (Tree-sitter fallback)\n\
+           agyrs inspect --symbol NAME | --path FILE --line N       Definition, type, implementations, callers and tests\n\
+           agyrs code-actions --json-stdin                          Preview or apply a bound LSP quick fix\n\
+           agyrs diagnostics [OPTIONS] [PATHS...]                   LSP diagnostics (defaults to Git dirty files)\n\
            agyrs semantic-refs [OPTIONS] <PATH> [SYMBOL]            LSP semantic references (AST fallback)\n\
            agyrs lsp [status|warmup|restart|stop] [LANG]            Inspect or control lazy LSP servers\n\
            agyrs verify [OPTIONS] [--] <COMMAND...>                 Run command with noise-compacted output\n\
@@ -550,11 +552,23 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --no-ipc                 Bypass optional resident MCP session IPC\n\
                -h, --help               Show this help",
         ),
+        "inspect" => Some(
+            "Usage: agyrs inspect --symbol NAME [--path FILE] | --path FILE --line N [--character COL]\n\
+             [--max-results N] [--max-chars N]. Explicit warmup: agyrs inspect --path FILE --warmup.\n\
+             Or pass --json-stdin / --json-file FILE. Use --cwd DIR to select the workspace.\n\
+             Definition, hover, implementations, callers and Tier-1 tests. Lines start at 1, UTF-16 columns at 0.",
+        ),
+        "code-actions" => Some(
+            "Usage: agyrs code-actions --path FILE (--line N [--character COL] | --symbol NAME) [--cwd DIR]\n\
+             [--action-id HEX] [--dry-run] [--max-chars N]\n\
+             Or pass --json-stdin / --json-file FILE. Preview first, then resubmit the same position\n\
+             and action_id as JSON to apply with strict revisions. Commands are never executed.",
+        ),
         "diagnostics" => Some(
-            "Usage: agyrs diagnostics [OPTIONS] <PATHS...>\n\
+            "Usage: agyrs diagnostics [OPTIONS] [PATHS...]\n\
                     agyrs diagnostics --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
-             Queries lazy LSP diagnostics for 1..=20 files (with Tree-sitter syntax fallback).\n\
+             Queries lazy LSP diagnostics (Git dirty files if omitted; Tree-sitter syntax fallback).\n\
              \n\
              Options:\n\
                -p, --path <FILE>        Target file (repeatable; or positional)\n\
@@ -602,7 +616,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              \n\
              Options:\n\
                --action <ACT>           status (default) | warmup | restart | stop\n\
-               --language <LANG>        rust | typescript | python | go\n\
+               --language <LANG>        rust | typescript | python | go | cpp (AGYRS_LSP_CPP_BIN)\n\
                --path <FILE>            Infer language from file extension\n\
                --cwd <DIR>              Workspace root\n\
                --no-ipc                 Bypass optional resident MCP session IPC\n\

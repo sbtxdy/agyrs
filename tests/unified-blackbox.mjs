@@ -21,7 +21,7 @@ const original = 'original\n'
 const edited = 'edited\n'
 const FULL_TOOLS_ARG = [
   '--tools',
-  'batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,rename_symbol,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill',
+  'batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,rename_symbol,inspect,code_actions,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill',
 ]
 
 async function connect(testContext, extraArgs = [], workspaceParent = tmpdir(), envOverrides = {}, clientName = 'unified-cross-engine') {
@@ -731,12 +731,12 @@ test('read-only shell guides advertise exactly the selected inspection tools', o
     }
   }
 })
-test('default profile exposes 10 model tools, 5 eager, and 2 guides; --profile code --read-only drops edit-shell guide', options, async t => {
+test('default profile exposes 12 model tools, 5 eager, and 2 guides; --profile code --read-only drops edit-shell guide', options, async t => {
   const { client: defaultClient } = await connect(t)
   const listed = (await defaultClient.listTools()).tools
   assert.deepEqual(
     listed.map(tool => tool.name),
-    ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'checkpoint', 'analyze', 'rename_symbol', 'exec', 'exec_batch', 'log_read'],
+    ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'checkpoint', 'analyze', 'rename_symbol', 'inspect', 'code_actions', 'exec', 'exec_batch', 'log_read'],
   )
   assert.deepEqual(
     listed.filter(tool => tool._meta?.['anthropic/alwaysLoad'] === true).map(tool => tool.name),
@@ -758,6 +758,8 @@ test('default profile exposes 10 model tools, 5 eager, and 2 guides; --profile c
   )
 
   const { client: roCodeClient } = await connect(t, ['--profile', 'code', '--read-only'])
+  const readOnlyTools = (await roCodeClient.listTools()).tools.map(tool => tool.name)
+  assert.ok(readOnlyTools.includes('inspect') && !readOnlyTools.includes('code_actions'))
   const prompts = await roCodeClient.listPrompts()
   assert.deepEqual(
     prompts.prompts.map(p => p.name),

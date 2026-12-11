@@ -397,6 +397,37 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
         ],
     );
 
+    assert_schema_props_documented_in_help(
+        "inspect",
+        "inspect",
+        &registered_schema_by_name("inspect"),
+        &[
+            ("cwd", "--cwd"),
+            ("symbol", "--symbol"),
+            ("path", "--path"),
+            ("line", "--line"),
+            ("character", "--character"),
+            ("max_results", "--max-results"),
+            ("max_chars", "--max-chars"),
+            ("warmup", "--warmup"),
+        ],
+    );
+    assert_schema_props_documented_in_help(
+        "code_actions",
+        "code-actions",
+        &registered_schema_by_name("code_actions"),
+        &[
+            ("cwd", "--cwd"),
+            ("symbol", "--symbol"),
+            ("path", "--path"),
+            ("line", "--line"),
+            ("character", "--character"),
+            ("action_id", "--action-id"),
+            ("max_chars", "--max-chars"),
+            ("dry_run", "--dry-run"),
+            ("session_id", "--json-stdin"),
+        ],
+    );
     let rename = registered_schema_by_name("rename_symbol");
     assert_schema_props_documented_in_help(
         "rename_symbol",
@@ -516,15 +547,17 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
 
     // Single absolute file target in lsp_status infers its parent directory safely.
     let lsp_file_args = json!({ "path": file_a });
-    let lsp_inferred = resolve_tool_cwd(
-        lsp_file_args.as_object().expect("obj"),
-        None,
-        &plugin_dir,
-        Some(&plugin_dir),
-        extractor_by("lsp_status"),
-    )
-    .expect("lsp_status with absolute file path should infer parent dir");
-    assert_eq!(lsp_inferred, sub_a);
+    for tool in ["lsp_status", "inspect", "code_actions"] {
+        let lsp_inferred = resolve_tool_cwd(
+            lsp_file_args.as_object().expect("obj"),
+            None,
+            &plugin_dir,
+            Some(&plugin_dir),
+            extractor_by(tool),
+        )
+        .expect("absolute file path should infer parent dir");
+        assert_eq!(lsp_inferred, sub_a);
+    }
 
     // Relative path in dep_graph must still require explicit cwd under unsafe process_cwd.
     let rel_args = json!({ "paths": ["pkg-a/a.rs"] });
@@ -567,6 +600,8 @@ fn tool_needs_workspace_roots_covers_every_root_consuming_tool_and_aligns_with_s
         "apply_edits",
         "checkpoint",
         "rename_symbol",
+        "inspect",
+        "code_actions",
         "diagnostics",
         "semantic_refs",
         "lsp_status",
@@ -632,7 +667,7 @@ fn tool_needs_workspace_roots_covers_every_root_consuming_tool_and_aligns_with_s
 #[test]
 fn mcp_schema_byte_budgets_stay_bounded() {
     let tools = register_default_tools(None, None);
-    assert_eq!(tools.len(), 7);
+    assert_eq!(tools.len(), 9);
     let expected_ceilings: &[(&str, usize)] = &[
         ("batch_search", 3_800),
         ("apply_edits", 4_700),
@@ -641,6 +676,8 @@ fn mcp_schema_byte_budgets_stay_bounded() {
         ("checkpoint", 1_300),
         ("analyze", 3_750),
         ("rename_symbol", 1_900),
+        ("inspect", 1_500),
+        ("code_actions", 1_500),
     ];
 
     let mut eager_total = 0usize;
@@ -672,8 +709,8 @@ fn mcp_schema_byte_budgets_stay_bounded() {
         "Eager tools total schema bytes bloated to {eager_total}B (ceiling 11500B)"
     );
     assert!(
-        lazy_total <= 6_800,
-        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 6800B)"
+        lazy_total <= 9_800,
+        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 9800B)"
     );
 }
 
@@ -720,7 +757,13 @@ fn mcp_tools_expose_complete_annotations_and_read_only_filter() {
     let ro_names: Vec<&str> = ro_tools.iter().map(|t| t.name.as_str()).collect();
     assert_eq!(
         ro_names,
-        vec!["batch_search", "quick_outline", "read_slices", "analyze"]
+        vec![
+            "batch_search",
+            "quick_outline",
+            "read_slices",
+            "analyze",
+            "inspect"
+        ]
     );
     assert!(!ro_names.contains(&"apply_edits"));
 

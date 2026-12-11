@@ -398,6 +398,93 @@ fn ok_pos(
     ))
 }
 
+pub(crate) fn masked_source(file: &Path, source: &str) -> Vec<String> {
+    let lines: Vec<_> = source.lines().collect();
+    mask_non_code_lines(file, &lines, lines.len())
+}
+
+pub(crate) fn call_tokens(line: &str) -> impl Iterator<Item = (usize, &str)> {
+    line.match_indices('(').filter_map(|(index, _)| {
+        let prefix = line[..index].trim_end();
+        let prefix = prefix.strip_suffix("?.").unwrap_or(prefix);
+        let prefix = prefix.strip_suffix('!').unwrap_or(prefix);
+        let before =
+            prefix.trim_end_matches(|ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '$'));
+        let name = &prefix[before.len()..];
+        if name.is_empty()
+            || matches!(
+                name,
+                "if" | "for"
+                    | "while"
+                    | "match"
+                    | "return"
+                    | "switch"
+                    | "catch"
+                    | "pub"
+                    | "fn"
+                    | "func"
+                    | "function"
+            )
+            || matches!(
+                before.split_whitespace().next_back(),
+                Some("fn" | "func" | "def" | "function" | "class")
+            )
+        {
+            return None;
+        }
+        Some((before.len(), name))
+    })
+}
+
+pub(crate) fn inspect_position(
+    file: &Path,
+    source: &str,
+    line: Option<usize>,
+    character: Option<usize>,
+    symbol: Option<&str>,
+    analyzer: &dyn AstAnalyzer,
+) -> Result<((u32, u32), String), String> {
+    if let Some(line1) = line {
+        let index = line1.checked_sub(1).ok_or("Error: line must be 1-based.")?;
+        let text = source
+            .lines()
+            .nth(index)
+            .ok_or_else(|| format!("Error: line {line1} out of range."))?;
+        let masked = masked_source(file, source);
+        let code = &masked[index];
+        if let Some(column) = character {
+            let byte = utf16_col_to_byte_col(text, column);
+            if text[..byte].encode_utf16().count() != column {
+                return Err(
+                    "Error: 'character' must be a valid UTF-16 boundary on the requested line."
+                        .into(),
+                );
+            }
+            if identifier_at(code, byte).is_none() {
+                return Err("Error: no code identifier at requested UTF-16 column.".into());
+            }
+        } else if code.trim().is_empty() {
+            return Err("Error: no code identifier on requested line.".into());
+        } else if symbol.is_none_or(|name| !name.contains([':', '.'])) {
+            let mut calls =
+                call_tokens(code).filter(|(_, name)| symbol.is_none_or(|want| want == *name));
+            if let Some((offset, name)) = calls.next() {
+                if calls.next().is_some() {
+                    return Err(
+                        "Error: ambiguous call site; specify 'character' or 'symbol'.".into(),
+                    );
+                }
+                return Ok(((index as u32, offset as u32), name.to_string()));
+            }
+        }
+    }
+    let (pos, detected) = resolve_pos0(file, source, line, character, symbol, analyzer)?;
+    let detected = detected.ok_or_else(|| {
+        "Error: no identifier at position; specify 'character' or 'symbol'.".to_string()
+    })?;
+    Ok((pos, detected))
+}
+
 pub(crate) fn resolve_pos0(
     file: &Path,
     content: &str,

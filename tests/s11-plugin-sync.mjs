@@ -763,7 +763,10 @@ export async function s11PluginPackagingAndSync({
         assert.equal(server.args.includes("--tools"), false, `Default unified install should omit redundant --tools list: ${JSON.stringify(server.args)}`);
         assert.equal(server.args.includes("--eager-tools"), false, `Default unified install should omit redundant --eager-tools list: ${JSON.stringify(server.args)}`);
         const defaultSchema = JSON.parse(execFileSync(unifiedCodeBin, ["schema"], { env: isolatedEnv, encoding: "utf8" }));
-        assert.equal(defaultSchema.tools.length, 10);
+        assert.equal(defaultSchema.tools.length, 12);
+        for (const name of ["inspect", "code_actions"]) {
+          assert.ok(defaultSchema.tools.some(tool => tool.name === name));
+        }
         assert.ok(server.args.includes("--hot-reload"), `Unified install must enable --hot-reload by default: ${JSON.stringify(server.args)}`);
         assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);
         assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec", "quick_outline", "read_slices"]);
@@ -948,6 +951,8 @@ export async function s11PluginPackagingAndSync({
         assert.ok(resyncedRo.mcpServers.agyrs.args.includes("--read-only"));
         const roTools = resyncedRo.mcpServers.agyrs.args[resyncedRo.mcpServers.agyrs.args.indexOf("--tools") + 1].split(",");
         assert.equal(roTools.includes("apply_edits"), false);
+        assert.equal(roTools.includes("code_actions"), false);
+        assert.ok(roTools.includes("inspect"));
         assert.equal(roTools.includes("exec"), false);
         assert.ok(roTools.includes("log_read"));
         assert.deepEqual(Object.keys(resyncedRo.mcpServers.agyrs.tools || {}), ["batch_search"]);

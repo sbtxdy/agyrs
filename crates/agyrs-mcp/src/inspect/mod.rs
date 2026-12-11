@@ -1,0 +1,288 @@
+mod report;
+#[cfg(test)]
+mod tests;
+
+use crate::lsp_pos::inspect_position;
+use crate::lsp_tools::{
+    MAX_LSP_CHARS, MAX_RESULTS_CEILING, MIN_LSP_CHARS, await_with_cancel, build_allowed_roots,
+    check_range, deserialize_lsp_args, deserialize_null_default_bool,
+    deserialize_trimmed_opt_string, display_rel_path, find_owning_root, read_text_for_lsp,
+    resolve_path_in_allowed_roots,
+};
+use agyrs_analyze::inspection;
+use agyrs_core::budget::enforce_char_and_byte_budget;
+use agyrs_core::paths::canonicalize_best_effort;
+use agyrs_core::rayon_bridge::spawn_rayon;
+use agyrs_core::rev::content_rev;
+use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
+use agyrs_lsp::{LspLanguage, LspManager};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+const DEFAULT_RESULTS: usize = 12;
+const CANCELLED: &str = "Cancelled while inspecting symbol.";
+
+pub(crate) fn build_inspect_definition(inline_max_bytes: usize) -> Value {
+    json!({
+        "name": "inspect",
+        "title": "Inspect symbol or call site",
+        "description": format!("Definition body, hover, implementations, grouped callers and Tier-1 tests via lazy LSP or labeled static fallback. Pass symbol or path + line ({inline_max_bytes}B max)."),
+        "annotations": {"readOnlyHint":true, "destructiveHint":false, "idempotentHint":true, "openWorldHint":false},
+        "inputSchema": {
+            "type":"object", "additionalProperties":false,
+            "properties": {
+                "cwd":{"type":"string","description":"Workspace root."},
+                "symbol":{"type":"string","description":"Exact name or Type::member; path narrows ambiguous definitions."},
+                "path":{"type":"string","description":"Source file."},
+                "line":{"type":"integer","minimum":1,"description":"1-based call site."},
+                "character":{"type":"integer","minimum":0,"description":"0-based UTF-16 column on line."},
+                "warmup":{"type":"boolean","description":"Only prewarm LSP for path; omit symbol and position."},
+                "max_results":{"type":"integer","minimum":1,"maximum":MAX_RESULTS_CEILING,"default":DEFAULT_RESULTS},
+                "max_chars":{"type":"integer","minimum":MIN_LSP_CHARS,"maximum":MAX_LSP_CHARS}
+            }
+        }
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectArgs {
+    #[serde(default, rename = "cwd")]
+    _cwd: Option<Value>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    symbol: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
+    path: Option<String>,
+    line: Option<usize>,
+    character: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_null_default_bool")]
+    warmup: bool,
+    max_results: Option<usize>,
+    max_chars: Option<usize>,
+}
+
+struct Target {
+    path: PathBuf,
+    symbol: String,
+    pos: (u32, u32),
+    source: String,
+}
+
+#[derive(Clone)]
+struct Context {
+    cwd: PathBuf,
+    roots: Vec<PathBuf>,
+    config: ToolRuntimeConfig,
+    analyzer: Arc<dyn AstAnalyzer>,
+    limit: usize,
+    chars: usize,
+    deadline: Instant,
+    cancel: Option<CancellationToken>,
+}
+
+impl Context {
+    fn check(&self) -> Result<(), String> {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancellationToken::is_cancelled)
+        {
+            return Err(CANCELLED.to_owned());
+        }
+        if Instant::now() >= self.deadline {
+            return Err("[partial] inspect timed out; narrow the target with path.".into());
+        }
+        Ok(())
+    }
+
+    fn root(&self, path: &Path) -> Result<&Path, String> {
+        find_owning_root(path, &self.roots).ok_or_else(|| "[partial] outside workspace".to_string())
+    }
+
+    fn unique_definition(&self, symbol: &str) -> Result<(PathBuf, usize), String> {
+        let mut found = Vec::new();
+        let mut incomplete = false;
+        for root in &self.roots {
+            self.check()?;
+            let (defs, partial) = inspection::definitions(
+                root,
+                symbol,
+                self.analyzer.as_ref(),
+                self.config.workspace_engine,
+                self.deadline,
+            )?;
+            incomplete |= partial;
+            for def in defs {
+                let path = canonicalize_best_effort(&root.join(def.rel_path));
+                if self.root(&path).is_ok() {
+                    found.push((path, def.start_line, def.kind));
+                }
+            }
+        }
+        if found
+            .iter()
+            .any(|(_, _, kind)| !matches!(kind.as_str(), "impl" | "reexport"))
+        {
+            found.retain(|(_, _, kind)| !matches!(kind.as_str(), "impl" | "reexport"));
+        }
+        found.sort();
+        found.dedup();
+        if incomplete {
+            return Err(
+                "[partial] Definition scan incomplete; specify a path to avoid ambiguity."
+                    .to_string(),
+            );
+        }
+        match found.as_slice() {
+            [] => Err(format!(
+                "[static] Definition of '{symbol}' not found; specify path and line."
+            )),
+            [(path, line, _)] => Ok((path.clone(), *line)),
+            _ => {
+                let choices = found
+                    .iter()
+                    .take(8)
+                    .map(|(path, line, _)| format!("{}:{line}", display_rel_path(&self.cwd, path)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(format!(
+                    "[static] Ambiguous symbol '{symbol}': {choices}. Specify path and line."
+                ))
+            }
+        }
+    }
+
+    fn resolve(&self, args: InspectArgs) -> Result<Target, String> {
+        let path = match args.path.as_deref() {
+            Some(raw) => resolve_path_in_allowed_roots(raw, &self.cwd, &self.roots)?.0,
+            None if args.line.is_some() => return Err("Error: 'line' requires 'path'.".to_string()),
+            None => {
+                self.unique_definition(
+                    args.symbol
+                        .as_deref()
+                        .ok_or("Error: provide 'symbol' or 'path' + 'line'.")?,
+                )?
+                .0
+            }
+        };
+        let path = canonicalize_best_effort(&path);
+        self.root(&path)?;
+        let source = read_text_for_lsp(&path)?;
+        let (pos, symbol) = inspect_position(
+            &path,
+            &source,
+            args.line,
+            args.character,
+            args.symbol.as_deref(),
+            self.analyzer.as_ref(),
+        )?;
+        Ok(Target {
+            path,
+            symbol,
+            pos,
+            source,
+        })
+    }
+
+    async fn run(self, args: InspectArgs, manager: &LspManager) -> Result<String, String> {
+        self.check()?;
+        if args.warmup {
+            if args.symbol.is_some() || args.line.is_some() || args.character.is_some() {
+                return Err("Error: 'warmup' accepts 'path' without a symbol or position.".into());
+            }
+            let file = args
+                .path
+                .as_deref()
+                .ok_or("Error: 'warmup' requires 'path'.")?;
+            let (path, root) = resolve_path_in_allowed_roots(file, &self.cwd, &self.roots)?;
+            let lang = LspLanguage::from_path(&path).ok_or("Error: unsupported LSP language.")?;
+            let state = manager
+                .warmup_at(&path, root, lang)
+                .await
+                .map_err(|err| format!("LSP warmup failed: {err}"))?;
+            return Ok(format!(
+                "LSP warmup: {} {:?} ({})",
+                state.server_name, state.state, state.project_root
+            ));
+        }
+        if args.line == Some(0)
+            || args.character.is_some() && (args.line.is_none() || args.symbol.is_some())
+        {
+            return Err(
+                "Error: use 1-based 'line' with at most one of 'character' and 'symbol'."
+                    .to_string(),
+            );
+        }
+        let context = self.clone();
+        let target = spawn_rayon(move || context.resolve(args))
+            .await
+            .ok_or("Target resolution failed.")??;
+        self.check()?;
+        let result = manager
+            .inspect_at(
+                &target.path,
+                (target.pos, &content_rev(&target.source)),
+                self.root(&target.path)?,
+                Some(
+                    self.deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_secs(30)),
+                ),
+            )
+            .await;
+        self.check()?;
+        spawn_rayon(move || self.report(target, result))
+            .await
+            .ok_or("Inspection worker failed.")?
+    }
+}
+
+pub(crate) async fn run_inspect_tool(
+    args: Value,
+    cwd: &Path,
+    cfg: ToolRuntimeConfig,
+    analyzer: Arc<dyn AstAnalyzer>,
+    cancel: Option<CancellationToken>,
+    client_workspace_roots: &[PathBuf],
+) -> ToolOutput {
+    let parsed: InspectArgs = match deserialize_lsp_args(args, "inspect") {
+        Ok(args) => args,
+        Err(err) => return err,
+    };
+    let limit = check_range(parsed.max_results, "max_results", 1, MAX_RESULTS_CEILING);
+    let chars = check_range(parsed.max_chars, "max_chars", MIN_LSP_CHARS, MAX_LSP_CHARS);
+    let (limit, chars) = match (limit, chars) {
+        (Ok(limit), Ok(chars)) => (
+            limit.unwrap_or(DEFAULT_RESULTS),
+            chars.unwrap_or(cfg.inline_max_bytes),
+        ),
+        (Err(err), _) | (_, Err(err)) => return ToolOutput::err(err),
+    };
+    let ctx = Context {
+        cwd: cwd.to_path_buf(),
+        roots: build_allowed_roots(cwd, client_workspace_roots),
+        config: cfg,
+        analyzer,
+        limit,
+        chars,
+        deadline: Instant::now() + Duration::from_secs(cfg.call_timeout_secs.clamp(5, 300)),
+        cancel: cancel.clone(),
+    };
+    let result = await_with_cancel(
+        ctx.run(parsed, LspManager::global()),
+        cancel.as_ref(),
+        CANCELLED,
+    )
+    .await;
+    let mut output = match result {
+        Ok(Ok(text)) => ToolOutput::ok(text),
+        Ok(Err(err)) => ToolOutput::err(err),
+        Err(out) => out,
+    };
+    output.text = enforce_char_and_byte_budget(&output.text, chars, cfg.inline_max_bytes);
+    output
+}

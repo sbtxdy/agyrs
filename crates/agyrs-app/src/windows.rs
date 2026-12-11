@@ -204,6 +204,7 @@ pub fn run(args: Vec<String>) -> ! {
         "repo_map" => sub = "repo-map".to_owned(),
         "pack_context" => sub = "pack".to_owned(),
         "rename_symbol" => sub = "rename-symbol".to_owned(),
+        "code_actions" => sub = "code-actions".to_owned(),
         "semantic_refs" => sub = "semantic-refs".to_owned(),
         "lsp_status" => sub = "lsp".to_owned(),
         _ => {}

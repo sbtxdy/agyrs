@@ -172,6 +172,7 @@ pub(crate) fn extract_abs_targets_for_tool(
             }
             (!out.is_empty()).then_some(out)
         }
+        "inspect" | "code_actions" => Some(vec![normalize_abs_target(args.get("path"))?]),
         "rename_symbol" => {
             let mut out = Vec::new();
             if args.get("path").is_some_and(|v| {

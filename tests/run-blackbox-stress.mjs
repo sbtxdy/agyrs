@@ -130,6 +130,8 @@ async function s1McpFramingAndConcurrency() {
       "checkpoint",
       "analyze",
       "rename_symbol",
+      "inspect",
+      "code_actions",
       "exec",
       "exec_batch",
       "log_read",
@@ -138,7 +140,7 @@ async function s1McpFramingAndConcurrency() {
     const fullCatalogClient = new McpClient(RUST_BIN, [
       "mcp",
       "--tools",
-      "batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,rename_symbol,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
+      "batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,rename_symbol,inspect,code_actions,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
     ]);
     try {
       await fullCatalogClient.init();
@@ -153,6 +155,8 @@ async function s1McpFramingAndConcurrency() {
           "checkpoint",
           "analyze",
           "rename_symbol",
+          "inspect",
+          "code_actions",
           "exec",
           "exec_batch",
           "job_start",

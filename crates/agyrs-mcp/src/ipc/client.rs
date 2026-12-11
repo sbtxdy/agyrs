@@ -409,7 +409,7 @@ pub async fn connect_named_pipe(
 }
 
 fn is_non_idempotent_write(tool_name: &str, args: &Map<String, Value>) -> bool {
-    (matches!(tool_name, "apply_edits" | "rename_symbol")
+    (matches!(tool_name, "apply_edits" | "rename_symbol" | "code_actions")
         || tool_name == "checkpoint"
             && args.get("action").and_then(Value::as_str) == Some("rollback"))
         && args.get("dry_run").and_then(Value::as_bool) != Some(true)
@@ -479,27 +479,30 @@ where
         }
         return CandidateAttempt::Fallback;
     }
-    if matches!(req.tool_name, "apply_edits" | "rename_symbol")
-        && ack_val.get("can_apply") == Some(&Value::Bool(false))
+    if matches!(
+        req.tool_name,
+        "apply_edits" | "rename_symbol" | "code_actions"
+    ) && ack_val.get("can_apply") == Some(&Value::Bool(false))
     {
         return CandidateAttempt::Handled(ToolOutput::err(format!(
             "{} is disabled on this host. [effects: none]",
             req.tool_name
         )));
     }
-    if matches!(req.tool_name, "apply_edits" | "rename_symbol")
-        && let Some(out) = agyrs_edits::check_execution_permission(
-            ack_val
-                .get("can_verify")
-                .and_then(Value::as_bool)
-                .unwrap_or(true),
-            req.args.get("dry_run").and_then(Value::as_bool) == Some(true),
-            ["verify", "verify_cwd"]
-                .iter()
-                .any(|key| req.args.get(*key).is_some_and(|v| !v.is_null())),
-            req.args.get("format").and_then(Value::as_bool) == Some(true),
-        )
-    {
+    if matches!(
+        req.tool_name,
+        "apply_edits" | "rename_symbol" | "code_actions"
+    ) && let Some(out) = agyrs_edits::check_execution_permission(
+        ack_val
+            .get("can_verify")
+            .and_then(Value::as_bool)
+            .unwrap_or(true),
+        req.args.get("dry_run").and_then(Value::as_bool) == Some(true),
+        ["verify", "verify_cwd"]
+            .iter()
+            .any(|key| req.args.get(*key).is_some_and(|v| !v.is_null())),
+        req.args.get("format").and_then(Value::as_bool) == Some(true),
+    ) {
         return CandidateAttempt::Handled(out);
     }
 
