@@ -5,7 +5,7 @@ use agyrs_core::ignore_rules::{
     ANTIGRAVITY_IGNORE_FILENAME, STANDARD_IGNORE_FILENAMES, path_has_default_ignored_segment,
     path_has_hidden_segment,
 };
-use agyrs_core::lang::is_lockfile_path;
+use agyrs_core::lang::{is_lockfile_path, is_minified_asset_path};
 use agyrs_core::paths::{
     DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, has_windows_ntfs_ads,
     is_windows_reserved_device_path, rel_posix_under, resolve_checked_path, strip_windows_verbatim,
@@ -200,7 +200,10 @@ fn try_walk_dir_from_workspace(
         if rel_under_dir.bytes().filter(|&b| b == b'/').count() >= MAX_DIR_OUTLINE_DEPTH {
             continue;
         }
-        if is_lockfile_path(&f.abs_path) || !analyzer.is_supported_path(&f.abs_path) {
+        if is_lockfile_path(&f.abs_path)
+            || is_minified_asset_path(&f.abs_path)
+            || !analyzer.is_supported_path(&f.abs_path)
+        {
             continue;
         }
         file_count += 1;
@@ -373,7 +376,10 @@ fn walk_supported_dir_with_candidate_cap(
         }
 
         let path = entry.path();
-        if is_lockfile_path(path) || !analyzer.is_supported_path(path) {
+        if is_lockfile_path(path)
+            || is_minified_asset_path(path)
+            || !analyzer.is_supported_path(path)
+        {
             continue;
         }
 

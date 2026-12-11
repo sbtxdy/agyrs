@@ -238,6 +238,7 @@ impl RepoHandle {
                     continue;
                 }
                 let old_bytes = file.text.as_ref().map_or(0, |t| t.len());
+                state.disk_cache_exclusions.insert(upd.file_id);
                 content_changed = true;
                 if is_manifest_rel_path(&upd.rel_posix) {
                     manifest_changed = true;
@@ -294,6 +295,7 @@ impl RepoHandle {
                 let mut remove_id_set: HashSet<u32> = HashSet::with_capacity(removals.len());
                 for rem in removals {
                     remove_id_set.insert(rem.file_id);
+                    state.disk_cache_exclusions.remove(&rem.file_id);
                     if is_manifest_rel_path(&rem.rel_posix) {
                         manifest_changed = true;
                     }

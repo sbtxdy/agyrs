@@ -19,6 +19,7 @@ fn directory_paths_expand_respect_ignores_and_deduplicate() {
     ws.write("src/sub/mod.rs", "pub enum Mode { Fast, Safe }\n");
     ws.write("src/ignored_dir/skip.rs", "pub fn should_not_appear() {}\n");
     ws.write("src/auto.gen.rs", "pub fn generated_skip() {}\n");
+    ws.write("src/bundle.min.js", "export function bundledSkip() {}\n");
     ws.write(
         "src/node_modules/pkg/index.ts",
         "export function depSkip() {}\n",
@@ -38,6 +39,7 @@ fn directory_paths_expand_respect_ignores_and_deduplicate() {
     ));
     assert!(!out.is_error, "unexpected error: {}", out.text);
     assert!(out.text.contains("Core"), "missing Core:\n{}", out.text);
+    assert!(!out.text.contains("bundledSkip"), "{}", out.text);
     assert!(out.text.contains("boot"), "missing boot:\n{}", out.text);
     assert!(out.text.contains("Mode"), "missing Mode:\n{}", out.text);
     assert!(

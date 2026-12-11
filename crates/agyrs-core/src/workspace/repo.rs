@@ -14,7 +14,7 @@ use super::{RepoRegistry, SearchContentScope};
 use crate::paths::{canonicalize_best_effort, find_git_root};
 use parking_lot::{Mutex, RwLock};
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -104,6 +104,7 @@ pub struct RepoState {
     /// True only for complete, repository-wide content coverage.
     pub content_loaded: bool,
     pub(super) search_scopes: Vec<SearchContentScope>,
+    pub(super) disk_cache_exclusions: HashSet<u32>,
     /// True when the repo exceeded the engine's memory budget so RAM content is incomplete.
     pub content_partial: bool,
     pub content_bytes: usize,
@@ -140,6 +141,7 @@ impl RepoState {
             non_utf8_auto_indices: Vec::new(),
             content_loaded: false,
             search_scopes: Vec::new(),
+            disk_cache_exclusions: HashSet::new(),
             content_partial: false,
             content_bytes: 0,
             trigrams: None,

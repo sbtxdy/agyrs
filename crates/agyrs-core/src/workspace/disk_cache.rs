@@ -423,6 +423,24 @@ mod tests {
         repo1.full_catalog_sync_with_cache_dir(false, true, &[], &HashMap::new(), Some(&cache_dir));
         assert_eq!(repo1.content_read_count(), 2);
 
+        let catalog = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            8 * 1024 * 1024,
+            Arc::clone(&ast_cache),
+            4,
+            None,
+        );
+        catalog.full_catalog_sync_with_cache_dir(
+            false,
+            false,
+            &[],
+            &HashMap::new(),
+            Some(&cache_dir),
+        );
+        catalog.populate_with_cache(&[], Some(&cache_dir));
+        assert_eq!(catalog.content_read_count(), 0);
+        assert!(catalog.read_state().has_full_healthy_content());
+
         // Second cold repo handle with identical files must skip reading disk files for content.
         let repo2 = RepoHandle::new(
             canonicalize_best_effort(&root),
@@ -456,8 +474,22 @@ mod tests {
             3,
             None,
         );
-        repo3.full_catalog_sync_with_cache_dir(false, true, &[], &HashMap::new(), Some(&cache_dir));
+        repo3.full_catalog_sync_with_cache_dir(
+            false,
+            false,
+            &[],
+            &HashMap::new(),
+            Some(&cache_dir),
+        );
+        repo3.populate_with_cache(&[], Some(&cache_dir));
         assert_eq!(repo3.content_read_count(), 1);
+        assert!(
+            load_repo_cache_in(&cache_dir, &canonicalize_best_effort(&root))["beta.rs"]
+                .text
+                .as_ref()
+                .unwrap()
+                .contains("beta_modified_fn")
+        );
         {
             let st = repo3.read_state();
             let tri = st.trigrams.as_ref().expect("trigrams rebuilt");
@@ -466,6 +498,39 @@ mod tests {
                 TrigramQueryResult::Candidates(ref v) if v.len() == 1
             ));
         }
+
+        let invalidated = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            8 * 1024 * 1024,
+            Arc::clone(&ast_cache),
+            5,
+            None,
+        );
+        invalidated.full_catalog_sync_with_cache_dir(
+            false,
+            false,
+            &[],
+            &HashMap::new(),
+            Some(&cache_dir),
+        );
+        let mtime = fs::metadata(&a_path).unwrap().modified().unwrap();
+        fs::write(&a_path, "pub fn alpha_edited_fn() -> u32 { 1 }\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&a_path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(!invalidated.apply_incremental_dirty_paths(
+            &[canonicalize_best_effort(&a_path)].into_iter().collect()
+        ));
+        invalidated.populate_with_cache(&[], Some(&cache_dir));
+        assert_eq!(invalidated.content_read_count(), 1);
+        assert!(invalidated.read_state().files.iter().any(|file| {
+            file.text
+                .as_ref()
+                .is_some_and(|text| text.contains("alpha_edited_fn"))
+        }));
 
         // Corrupted checksum must cause clean empty fallback without panicking.
         let cfile = cache_file_path(&cache_dir, &canonicalize_best_effort(&root));

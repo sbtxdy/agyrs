@@ -142,6 +142,59 @@ pub(super) fn load_targets_on_sync_pool(
     })
 }
 
+fn load_with_cache(
+    batch: Vec<LoadTarget>,
+    cache: &mut HashMap<String, DiskCacheEntry>,
+    reads: &std::sync::atomic::AtomicU64,
+) -> Vec<(usize, LoadedFileContent)> {
+    if cache.is_empty() {
+        reads.fetch_add(batch.len() as u64, Ordering::Relaxed);
+        return load_targets_on_sync_pool(batch);
+    }
+    let targets: Vec<_> = batch
+        .into_iter()
+        .map(|target| {
+            let cached = cache.remove(&target.2).filter(|entry| {
+                entry.fingerprint.len == target.3
+                    && (entry.text.is_some()
+                        || matches!(
+                            entry.decode_kind,
+                            IndexedDecodeKind::Binary | IndexedDecodeKind::TooLarge
+                        ))
+            });
+            (target, cached)
+        })
+        .collect();
+    let (loaded, count) = run_on_sync_pool(move || {
+        let count = std::sync::atomic::AtomicU64::new(0);
+        let loaded = targets
+            .into_par_iter()
+            .map(|((idx, abs, rel, len), cached)| {
+                let item = if let Some(entry) = cached
+                    && FileFingerprint::from_path(&abs) == Some(entry.fingerprint)
+                {
+                    LoadedFileContent {
+                        fingerprint: Some(entry.fingerprint),
+                        decode_kind: entry.decode_kind,
+                        trigrams: entry
+                            .text
+                            .as_ref()
+                            .and_then(|text| extract_unique_trigrams(text.as_bytes())),
+                        text: entry.text,
+                    }
+                } else {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    read_and_decode_for_index(&abs, &rel, len)
+                };
+                (idx, item)
+            })
+            .collect();
+        (loaded, count.into_inner())
+    });
+    reads.fetch_add(count, Ordering::Relaxed);
+    loaded
+}
+
 enum TrigramPlan {
     None,
     Built(TrigramIndex),
@@ -276,8 +329,12 @@ impl RepoHandle {
         } else {
             None
         };
+        let extending = was_initialized
+            && load_content
+            && scopes.is_empty()
+            && !self.state.read().content_loaded;
         let mut cached_by_rel: HashMap<String, DiskCacheEntry> =
-            if !was_initialized && load_content && scopes.is_empty() {
+            if (!was_initialized || extending) && load_content && scopes.is_empty() {
                 cache_dir
                     .as_deref()
                     .map(|dir| disk_cache::load_repo_cache_in(dir, &self.root))
@@ -287,6 +344,7 @@ impl RepoHandle {
             };
         let loaded_disk_cache_count = cached_by_rel.len();
 
+        let mut excluded = self.state.read().disk_cache_exclusions.clone();
         let mut prev_manifest_changed = !was_initialized;
         let mut prev_content_changed = !was_initialized;
         let mut prev_catalog_changed = !was_initialized;
@@ -301,6 +359,16 @@ impl RepoHandle {
 
         for wf in walked.files {
             let force_reload = forced_rehash.matches_path(&wf.abs_path);
+            if extending
+                && (force_reload
+                    || old_by_rel.get(&wf.rel_posix).is_none_or(|old| {
+                        excluded.contains(&old.id)
+                            || old.decode_kind != IndexedDecodeKind::Unloaded
+                            || old.fingerprint != wf.fingerprint
+                    }))
+            {
+                cached_by_rel.remove(&wf.rel_posix);
+            }
             if let Some(old) = old_by_rel.remove(&wf.rel_posix) {
                 if old.fingerprint == wf.fingerprint && !force_reload {
                     let (decode_kind, text) = if load_content {
@@ -332,6 +400,7 @@ impl RepoHandle {
                     });
                 } else {
                     self.ast_cache.invalidate_canonical_path(&wf.abs_path);
+                    excluded.insert(old.id);
                     prev_content_changed = true;
                     if is_manifest_rel_path(&wf.rel_posix) {
                         prev_manifest_changed = true;
@@ -357,6 +426,9 @@ impl RepoHandle {
                     prev_manifest_changed = true;
                 }
                 let id = next_file_id;
+                if was_initialized || force_reload {
+                    excluded.insert(id);
+                }
                 next_file_id = next_file_id.wrapping_add(1).max(1);
                 let idx = new_files.len();
                 let mut reused_from_disk = false;
@@ -411,6 +483,7 @@ impl RepoHandle {
                 prev_manifest_changed = true;
             }
             self.ast_cache.invalidate_canonical_path(&removed.abs_path);
+            excluded.remove(&removed.id);
             removed_ids.push(removed.id);
             resolved_paths.push(removed.abs_path);
         }
@@ -447,9 +520,8 @@ impl RepoHandle {
                     if content_partial {
                         break;
                     }
-                    self.content_read_count
-                        .fetch_add(batch.len() as u64, Ordering::Relaxed);
-                    let loaded = load_targets_on_sync_pool(batch);
+                    let loaded =
+                        load_with_cache(batch, &mut cached_by_rel, &self.content_read_count);
                     for (idx, item) in loaded {
                         let f = &mut new_files[idx];
                         if item.decode_kind == IndexedDecodeKind::Unreadable {
@@ -605,6 +677,7 @@ impl RepoHandle {
             state.skipped_errors = walked.skipped_errors;
             state.skipped_samples = walked.skipped_samples;
             state.next_file_id = next_file_id;
+            state.disk_cache_exclusions = excluded;
             state.files = new_files;
             state.dirs = walked.dirs;
             if !can_keep_lookups {
@@ -654,44 +727,57 @@ impl RepoHandle {
             let should_write = !all_matched_disk
                 && (prev_content_changed
                     || prev_catalog_changed
+                    || extending
                     || (!was_initialized && loaded_disk_cache_count == 0));
             if should_write {
-                let write_entries: Option<Vec<DiskCacheWriteEntry>> = {
-                    let state = self.state.read();
-                    if state.has_full_healthy_content() {
-                        Some(
-                            state
-                                .files
-                                .iter()
-                                .map(|f| DiskCacheWriteEntry {
-                                    rel_posix: f.rel_posix.clone(),
-                                    fingerprint: f.fingerprint,
-                                    decode_kind: f.decode_kind,
-                                    text: f.text.clone(),
-                                })
-                                .collect(),
-                        )
-                    } else {
-                        None
-                    }
-                };
-                if let Some(entries) = write_entries {
-                    let root = self.root.clone();
-                    let save_gen = disk_cache::next_save_generation(&root);
-                    if explicit_cache_dir.is_some() {
-                        disk_cache::save_repo_cache_with_gen(&dir, &root, entries, save_gen);
-                    } else {
-                        drop(std::thread::spawn(move || {
-                            disk_cache::save_repo_cache_with_gen(&dir, &root, entries, save_gen);
-                        }));
-                    }
-                }
+                self.save_healthy_cache(dir, explicit_cache_dir.is_some());
+            }
+        }
+    }
+
+    fn save_healthy_cache(&self, dir: PathBuf, synchronous: bool) {
+        let write_entries: Option<Vec<DiskCacheWriteEntry>> = {
+            let state = self.state.read();
+            if state.has_full_healthy_content() {
+                Some(
+                    state
+                        .files
+                        .iter()
+                        .map(|f| DiskCacheWriteEntry {
+                            rel_posix: f.rel_posix.clone(),
+                            fingerprint: f.fingerprint,
+                            decode_kind: f.decode_kind,
+                            text: f.text.clone(),
+                        })
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        };
+        if let Some(entries) = write_entries {
+            let root = self.root.clone();
+            let save_gen = disk_cache::next_save_generation(&root);
+            if synchronous {
+                disk_cache::save_repo_cache_with_gen(&dir, &root, entries, save_gen);
+            } else {
+                drop(std::thread::spawn(move || {
+                    disk_cache::save_repo_cache_with_gen(&dir, &root, entries, save_gen);
+                }));
             }
         }
     }
 
     /// Extends an initialized catalog's content index, retaining previously loaded files.
     pub(super) fn populate_content_and_trigrams(&self, scopes: &[SearchContentScope]) {
+        self.populate_with_cache(scopes, None);
+    }
+
+    pub(super) fn populate_with_cache(
+        &self,
+        scopes: &[SearchContentScope],
+        explicit_cache_dir: Option<&std::path::Path>,
+    ) {
         let (targets, ids_by_idx, paths_by_idx, previous_bytes, previous_index_bytes) = {
             let state = self.state.read();
             if state.is_content_ready_for(&[]) {
@@ -725,6 +811,29 @@ impl RepoHandle {
             )
         };
 
+        let cache_dir = if !scopes.is_empty() {
+            None
+        } else if let Some(dir) = explicit_cache_dir {
+            Some(dir.to_owned())
+        } else if is_disk_cache_enabled() {
+            resolve_disk_cache_dir(&self.root)
+        } else {
+            None
+        };
+        let mut cache = cache_dir
+            .as_deref()
+            .map(|dir| disk_cache::load_repo_cache_in(dir, &self.root))
+            .unwrap_or_default();
+        let cached_count = cache.len();
+        if !cache.is_empty() {
+            let state = self.state.read();
+            for id in &state.disk_cache_exclusions {
+                if let Some(&idx) = state.id_to_idx.get(id) {
+                    cache.remove(&state.files[idx].rel_posix);
+                }
+            }
+        }
+        let reads_before = self.content_read_count.load(Ordering::Relaxed);
         let target_count = targets.len();
         let mut total_bytes = previous_bytes;
         let mut estimated_budget_bytes =
@@ -739,9 +848,7 @@ impl RepoHandle {
             if partial {
                 break;
             }
-            self.content_read_count
-                .fetch_add(batch.len() as u64, Ordering::Relaxed);
-            let loaded = load_targets_on_sync_pool(batch);
+            let loaded = load_with_cache(batch, &mut cache, &self.content_read_count);
             for (idx, mut item) in loaded {
                 let id = ids_by_idx[idx];
                 if item.decode_kind == IndexedDecodeKind::Unreadable {
@@ -842,6 +949,13 @@ impl RepoHandle {
             &still_unreadable,
             &HashMap::new(),
         );
+        if let Some(dir) = cache_dir
+            && (cached_count != ids_by_idx.len()
+                || !cache.is_empty()
+                || self.content_read_count.load(Ordering::Relaxed) != reads_before)
+        {
+            self.save_healthy_cache(dir, explicit_cache_dir.is_some());
+        }
     }
 }
 

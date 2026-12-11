@@ -139,6 +139,7 @@ fn contains_unquoted_close_bracket(raw: &str) -> bool {
 
 /// Parses `[package].name`, `[lib].path`, `[workspace].members`, and `[workspace].exclude` from `Cargo.toml` text.
 pub fn parse_cargo_toml_str(raw: &str) -> CargoManifestInfo {
+    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     #[derive(Clone, Copy)]
     enum ActiveArray {
         Members,
@@ -230,6 +231,12 @@ mod tests {
 
     #[test]
     fn parses_cargo_manifest_package_lib_and_workspace_members() {
+        assert_eq!(
+            parse_cargo_toml_str("\u{feff}[package]\nname = 'demo'")
+                .package_name
+                .as_deref(),
+            Some("demo")
+        );
         let raw = r#"
 [package]
 name = "demo-crate" # inline comment

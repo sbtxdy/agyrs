@@ -47,6 +47,20 @@ pub fn find_git_root(dir: &Path) -> Option<PathBuf> {
 /// Computes a root-relative POSIX path if `target` lies inside `root`.
 /// Handles Windows drive-letter and case-insensitive prefix differences on UTF-8 boundaries.
 pub fn rel_posix_under(root: &Path, target: &Path) -> Option<String> {
+    let normalized_root;
+    let normalized_target;
+    let root = if root.components().any(|part| part == Component::ParentDir) {
+        normalized_root = normalize_lexical(root);
+        &normalized_root
+    } else {
+        root
+    };
+    let target = if target.components().any(|part| part == Component::ParentDir) {
+        normalized_target = normalize_lexical(target);
+        &normalized_target
+    } else {
+        target
+    };
     if let Ok(rel) = target.strip_prefix(root) {
         let posix = to_posix_path(&rel.to_string_lossy());
         return Some(posix.trim_start_matches('/').to_string());
@@ -1025,6 +1039,14 @@ mod tests {
 
     #[test]
     fn normalize_lexical_preserves_leading_parent_segments_for_relative_paths() {
+        assert_eq!(
+            rel_posix_under(Path::new("repo/sub/.."), Path::new("repo/src/main.rs")).as_deref(),
+            Some("src/main.rs")
+        );
+        assert_eq!(
+            rel_posix_under(Path::new("repo"), Path::new("repo/../outside")),
+            None
+        );
         assert_eq!(
             normalize_lexical(Path::new("../foo/bar")),
             PathBuf::from("../foo/bar")
