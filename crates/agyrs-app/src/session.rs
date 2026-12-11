@@ -167,7 +167,11 @@ impl UnifiedSession {
             .filter(|root| root.configured || root.fallback_reason.is_none())
             .map(|root| root.path);
         if let Some(ref root) = resolved {
-            self.sync_hook_policy_for_roots(std::slice::from_ref(root));
+            let mut roots = self.roots_rx.borrow().clone();
+            if !roots.contains(root) {
+                roots.push(root.clone());
+            }
+            self.sync_hook_policy_for_roots(&roots);
         }
         resolved
     }
@@ -402,8 +406,10 @@ impl McpHandler for UnifiedSession {
             };
             match entry.engine {
                 Engine::Shell => {
-                    self.sync_hook_policy_for_roots(&self.roots_rx.borrow());
-                    self.shell.call_tool(entry.name.to_owned(), args, ctx).await
+                    let result = self.shell.call_tool(entry.name.to_owned(), args, ctx).await;
+                    let roots = self.roots_rx.borrow().clone();
+                    self.sync_hook_policy_for_roots(&roots);
+                    result
                 }
                 Engine::Code(_) => {
                     let Value::Object(args) = args else {

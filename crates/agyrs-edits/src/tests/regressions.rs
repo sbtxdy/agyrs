@@ -152,6 +152,28 @@ async fn end_target_rejects_ambiguous_matches_until_disambiguated_by_end_line() 
     );
     assert_eq!(fs::read_to_string(&file).expect("unchanged"), orig);
 
+    let outer = run_apply_edits(json!({"dry_run": true, "edits": [{"path": "funcs.ts", "target": "function first() {", "end_target": "}", "end_line": 6, "replacement": "done"}]}), dir.path(), default_cfg()).await;
+    assert!(!outer.is_error, "{}", outer.text);
+    for flag in [
+        json!({"insert":"before"}),
+        json!({"regex":true}),
+        json!({"replace_all":true}),
+    ] {
+        let mut invalid =
+            json!({"target":"function first() {", "end_target":"}", "replacement":"done"});
+        invalid
+            .as_object_mut()
+            .unwrap()
+            .extend(flag.as_object().unwrap().clone());
+        let result = run_apply_edits(json!({"best_effort":true,"edits":[{"path":"untouched.txt","create":"must not write"},{"path":"funcs.ts","hunks":[invalid]}]}), dir.path(), default_cfg()).await;
+        assert!(
+            result.is_error && result.text.contains("'end_target' cannot be combined"),
+            "{}",
+            result.text
+        );
+        assert!(!dir.path().join("untouched.txt").exists());
+    }
+
     // Narrowing with end_line: 3 resolves ambiguity cleanly.
     let disambig = run_apply_edits(
         json!({

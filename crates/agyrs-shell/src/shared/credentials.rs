@@ -19,12 +19,17 @@ const SAFE_CLOUD_CONFIG: &[&str] = &[
     "OPENAI_BASE_URL",
     "ANTHROPIC_BASE_URL",
     "GEMINI_BASE_URL",
+    "DEEPSEEK_BASE_URL",
+    "AZURE_OPENAI_ENDPOINT",
     "AWS_ENDPOINT_URL",
     "OPENAI_MODEL",
     "ANTHROPIC_MODEL",
+    "GEMINI_MODEL",
+    "DEEPSEEK_MODEL",
     "MAX_TOKENS",
     "TOKEN_COUNT",
     "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_REGION",
     "GCP_PROJECT",
     "CLOUDSDK_CORE_PROJECT",
     "AZURE_DEFAULTS_GROUP",
@@ -143,6 +148,16 @@ mod tests {
         assert!(!is_credential_name("COOKIE_DOMAIN"));
         assert!(!is_credential_name("AWS_REGION"));
         assert!(!is_credential_name("OPENAI_MODEL"));
+        for name in [
+            "GEMINI_MODEL",
+            "DEEPSEEK_MODEL",
+            "DEEPSEEK_BASE_URL",
+            "AZURE_OPENAI_ENDPOINT",
+            "GOOGLE_CLOUD_REGION",
+        ] {
+            assert!(!is_credential_name(name));
+            assert!(is_credential_name(&format!("{name}_API_KEY")));
+        }
     }
 
     #[test]

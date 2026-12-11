@@ -106,6 +106,17 @@ pub(crate) fn normalize_edit_hunk(raw: &Map<String, Value>) -> Result<EditHunk, 
     if regex && ignore_indentation {
         errors.push("'regex: true' cannot be combined with 'ignore_indentation: true'".to_string());
     }
+    if end_target.is_some() {
+        for (invalid, flag) in [
+            (insert.is_some(), "'insert'"),
+            (regex, "'regex: true'"),
+            (replace_all, "'replace_all: true'"),
+        ] {
+            if invalid {
+                errors.push(format!("'end_target' cannot be combined with {flag}"));
+            }
+        }
+    }
 
     let symbol = match raw.get("symbol") {
         None | Some(Value::Null) => None,

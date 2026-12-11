@@ -40,7 +40,7 @@ const PRINT_OR_SEARCH: &[&str] = &[
     "findstr",
 ];
 const WRAPPERS: &[&str] = &[
-    "command", "env", "nohup", "time", "nice", "winpty", "call", "&",
+    "command", "env", "exec", "builtin", "nohup", "time", "nice", "winpty", "call", "&",
 ];
 const GIT_ARG_FLAGS: &[&str] = &[
     "-C",
@@ -102,10 +102,21 @@ fn check_segment_tokens(
         if WRAPPERS.contains(&stem.as_str()) {
             idx += 1;
             if stem == "env" {
-                idx = skip_env_prefix(tokens, idx);
+                idx = skip_env_prefix(tokens, idx)?;
             } else {
                 while idx < tokens.len() && tokens[idx].text.starts_with('-') {
-                    idx += 1;
+                    let flag = tokens[idx].text.as_str();
+                    idx += if matches!(
+                        (stem.as_str(), flag),
+                        ("nice", "-n" | "--adjustment") | ("exec", "-a")
+                    ) {
+                        2
+                    } else {
+                        1
+                    };
+                    if flag == "--" {
+                        break;
+                    }
                 }
             }
             continue;
@@ -270,7 +281,10 @@ fn scan_segments(input: &str, pwsh: bool) -> Vec<Segment> {
                 i += 1;
             }
             i = (i + 2).min(chars.len());
-        } else if ch == '>' && (tok.is_empty() || matches!(tok.as_str(), "1" | "2" | "&" | "*")) {
+        } else if ch == '>' {
+            if tok_q || !matches!(tok.as_str(), "1" | "2" | "&" | "*") {
+                push_tok(&mut seg, &mut tok, &mut tok_q);
+            }
             tok.clear();
             tok_q = false;
             i += 1 + usize::from(matches!(chars.get(i + 1), Some('>' | '|')));
@@ -366,13 +380,13 @@ fn is_env_assign(tok: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn skip_env_prefix(tokens: &[SegToken], mut idx: usize) -> usize {
+fn skip_env_prefix(tokens: &[SegToken], mut idx: usize) -> Result<usize, String> {
     while idx < tokens.len() {
         let t = &tokens[idx].text;
-        if matches!(
-            t.as_str(),
-            "-u" | "--unset" | "-C" | "--chdir" | "-S" | "--split-string"
-        ) {
+        if t.starts_with("-S") || t == "--split-string" || t.starts_with("--split-string=") {
+            return Err("env --split-string requires host approval".into());
+        }
+        if matches!(t.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
             idx += 2;
         } else if t.starts_with('-') || (!tokens[idx].quoted && is_env_assign(t)) {
             idx += 1;
@@ -380,7 +394,7 @@ fn skip_env_prefix(tokens: &[SegToken], mut idx: usize) -> usize {
             break;
         }
     }
-    idx
+    Ok(idx)
 }
 
 fn has_posix_flag(args: &[SegToken], short: char, long: &str) -> bool {
@@ -486,6 +500,30 @@ fn check_destructive_ops(cmd: &str, args: &[SegToken]) -> Result<(), String> {
     Ok(())
 }
 
+fn is_publish(cmd: &str, args: &[SegToken]) -> bool {
+    let mut tokens = args.iter().map(|token| token.text.as_str());
+    while let Some(arg) = tokens.next() {
+        match (cmd, arg) {
+            (
+                "npm",
+                "-w" | "--workspace" | "--registry" | "--prefix" | "--userconfig" | "--tag"
+                | "--access" | "--loglevel" | "--cache",
+            )
+            | (
+                "cargo",
+                "--manifest-path" | "--config" | "--color" | "--target-dir" | "--registry" | "-Z"
+                | "-C",
+            ) => {
+                tokens.next();
+            }
+            ("cargo", toolchain) if toolchain.starts_with('+') => {}
+            (_, flag) if flag.starts_with('-') => {}
+            _ => return arg == "publish",
+        }
+    }
+    false
+}
+
 fn check_system_and_publish(cmd: &str, args: &[SegToken]) -> Result<(), String> {
     let pos: Vec<&str> = args
         .iter()
@@ -507,15 +545,7 @@ fn check_system_and_publish(cmd: &str, args: &[SegToken]) -> Result<(), String> 
         {
             Err("sc delete".into())
         }
-        "npm" if pos.first().is_some_and(|s| *s == "publish") => Err("npm publish".into()),
-        "cargo"
-            if args
-                .iter()
-                .find(|t| !t.text.starts_with(['-', '+']))
-                .is_some_and(|t| t.text == "publish") =>
-        {
-            Err("cargo publish".into())
-        }
+        "npm" | "cargo" if is_publish(cmd, args) => Err(format!("{cmd} publish")),
         "twine" if pos.first().is_some_and(|s| *s == "upload") => Err("twine upload".into()),
         "gh" if matches!(
             pos.get(..2),

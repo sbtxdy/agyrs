@@ -288,17 +288,6 @@ pub(crate) fn match_anchored_range_hunk(
             "{label}: 'end_target' must be a non-empty string"
         ));
     }
-    for (bad, flag) in [
-        (ctx.hunk.insert.is_some(), "'insert'"),
-        (ctx.hunk.regex, "'regex: true'"),
-        (ctx.hunk.replace_all, "'replace_all: true'"),
-    ] {
-        if bad {
-            return SingleHunkOutcome::Error(format!(
-                "{label}: 'end_target' cannot be combined with {flag}"
-            ));
-        }
-    }
 
     let doc = AnchoredDoc {
         content: ctx.normalized_content,
@@ -400,6 +389,20 @@ pub(crate) fn match_anchored_range_hunk(
     };
     let start_end_line = s_line + s_len - 1;
     let min_end_block_start = start_end_line + 1;
+    if ctx.hunk.symbol.is_none()
+        && let Some(end) = ctx.hunk.end_line
+        && end <= doc.line_count
+        && end >= start_end_line + e_len
+        && matches_anchor_at_row(&doc, end + 1 - e_len, &end_anchor_lines)
+    {
+        return finish_anchored_range_match(
+            ctx,
+            s_line,
+            end,
+            &start_anchor_lines,
+            start_disambig_note,
+        );
+    }
     let end_matches = find_anchor_start_rows(&doc, min_end_block_start, win_end, &end_anchor_lines);
 
     if end_matches.is_empty() {
@@ -428,8 +431,15 @@ pub(crate) fn match_anchored_range_hunk(
             doc.line_starts,
             &end_matches,
         );
+        let advice = if ctx.hunk.symbol.is_some() {
+            "Provide a more specific end_target or omit 'symbol'."
+        } else if ctx.hunk.end_line.is_some() {
+            "Set end_line to the last line of the intended match or provide a more specific end_target."
+        } else {
+            "Provide end_line or a more specific end_target to disambiguate."
+        };
         return SingleHunkOutcome::Error(format!(
-            "{label}: end_target matched {} times after line {start_end_line} (lines: {lines}). Provide end_line or a more specific end_target to disambiguate.{snippets}",
+            "{label}: end_target matched {} times after line {start_end_line} (lines: {lines}). {advice}{snippets}",
             end_matches.len()
         ));
     }
