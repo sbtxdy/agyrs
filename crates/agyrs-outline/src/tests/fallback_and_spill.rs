@@ -273,7 +273,7 @@ fn read_slices_skeleton_fallback_preserves_explicit_encoding_and_replayability()
 fn read_slices_spills_truncated_output_with_full_content() {
     let ws = TempWorkspace::new("slices-spill");
     let content: String = (1..=80)
-        .map(|i| format!("// line_{i:03} padding content for slice spill check\n"))
+        .map(|i| format!("// line_{i:03} padding \"C:\\path\\item\" for slice spill check\n"))
         .collect();
     ws.write("big.rs", &content);
 
@@ -284,11 +284,17 @@ fn read_slices_spills_truncated_output_with_full_content() {
         ..ToolRuntimeConfig::default()
     };
     let out = block_on(run_read_slices(
-        json!({ "slices": [{ "path": "big.rs" }] }),
+        json!({ "slices": [{ "path": "big.rs" }], "max_chars": 650 }),
         &ws.dir,
         cfg,
     ));
+    let out = agyrs_core::budget::clamp_tool_output_to_wire_bytes(out, cfg.inline_max_bytes);
     assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.chars().count() <= 650 && out.text.contains("[resume slice:"),
+        "{}",
+        out.text
+    );
     assert!(
         out.text.len() <= cfg.inline_max_bytes,
         "inline {} > {}",
@@ -339,6 +345,8 @@ fn quick_outline_spills_when_truncated_or_signature_degraded() {
         &ws.dir,
         cfg,
     ));
+    let file_out =
+        agyrs_core::budget::clamp_tool_output_to_wire_bytes(file_out, cfg.inline_max_bytes);
     assert!(!file_out.is_error, "{}", file_out.text);
     assert!(
         file_out.text.len() <= cfg.inline_max_bytes,

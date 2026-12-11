@@ -1,7 +1,7 @@
 //! Unified `analyze` action router and large-result spill wrapper.
 
 use agyrs_core::paths::canonicalize_best_effort;
-use agyrs_core::spill::{attach_spill_footer_within_budget, spill_large_output};
+use agyrs_core::spill::{attach_spill_within_wire_budget, exceeds_wire_budget, spill_large_output};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -122,7 +122,7 @@ pub(crate) async fn execute_analyze(
         .and_then(Value::as_u64)
         .and_then(|v| usize::try_from(v).ok());
 
-    let inline_out = dispatch_action(
+    let mut inline_out = dispatch_action(
         action,
         Value::Object(forwarded_map.clone()),
         cwd,
@@ -131,9 +131,18 @@ pub(crate) async fn execute_analyze(
     )
     .await;
 
+    if let Some(limit) = user_max_chars
+        && inline_out.text.chars().count() > limit
+    {
+        inline_out.text = agyrs_core::budget::truncate_with_char_notice(&inline_out.text, limit);
+    }
+    let wire_overflow =
+        cfg.spill_enabled && exceeds_wire_budget(&inline_out.text, cfg.inline_max_bytes);
     if inline_out.is_error
         || !cfg.spill_enabled
-        || !has_analyze_budget_truncation(&inline_out.text, cfg.inline_max_bytes)
+        || (!wire_overflow && user_max_chars.is_some_and(|limit| limit < cfg.inline_max_bytes))
+        || (!wire_overflow
+            && !has_analyze_budget_truncation(&inline_out.text, cfg.inline_max_bytes))
     {
         return inline_out;
     }
@@ -145,20 +154,21 @@ pub(crate) async fn execute_analyze(
         ..cfg
     };
     let mut spill_map = forwarded_map;
-    if user_max_chars.is_none_or(|m| m >= cfg.inline_max_bytes) {
+    if user_max_chars.is_none_or(|limit| limit >= cfg.inline_max_bytes) {
         spill_map.insert("max_chars".to_string(), Value::from(spill_chars));
     }
 
     let full_out =
         dispatch_action(action, Value::Object(spill_map), cwd, spill_cfg, analyzer).await;
-    if full_out.is_error || full_out.text == inline_out.text {
+    if full_out.is_error || (!wire_overflow && full_out.text == inline_out.text) {
         return inline_out;
     }
 
     let ws_root = canonicalize_best_effort(cwd);
     if let Some(spilled) = spill_large_output("analyze", &ws_root, &full_out.text) {
-        return ToolOutput::ok(attach_spill_footer_within_budget(
+        return ToolOutput::ok(attach_spill_within_wire_budget(
             &inline_out.text,
+            user_max_chars.unwrap_or(cfg.inline_max_bytes),
             cfg.inline_max_bytes,
             &spilled,
         ));

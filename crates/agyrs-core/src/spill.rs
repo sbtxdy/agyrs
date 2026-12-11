@@ -1,6 +1,9 @@
 //! Large-result spill storage in `PLUGIN_DATA/results` for read-only inspection via `read_file`.
 
-use crate::budget::{slice_safe_chars, slice_utf8_bytes};
+use crate::budget::{
+    MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, fit_wire_tail, json_string_encoded_len,
+    slice_prefix_for_json_budget, slice_safe_chars, slice_utf8_bytes, split_truncation_tail,
+};
 use crate::paths::{is_safe_private_storage_dir, resolve_plugin_data_dir};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
@@ -232,35 +235,72 @@ fn slice_within_char_and_byte_budget(text: &str, max_chars: usize, max_bytes: us
     }
 }
 
-fn is_truncation_summary_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed.starts_with("[truncated")
-        || trimmed.starts_with("... [truncated")
-        || trimmed.starts_with("...[truncated")
+pub fn exceeds_wire_budget(text: &str, max_bytes: usize) -> bool {
+    json_string_encoded_len(text)
+        > max_bytes.saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES)
 }
 
-fn is_optional_trailing_note_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    trimmed.starts_with("... [tip:") || trimmed.starts_with("[partial:")
+fn compact_footer(spilled: &SpillResult, chars: usize, json_bytes: usize) -> String {
+    let marker = format_spill_footer(spilled);
+    let path = spilled.path.display().to_string();
+    [
+        marker.trim_start(),
+        &path,
+        "[truncated: increase max_chars or inline byte budget]",
+    ]
+    .into_iter()
+    .find(|text| text.chars().count() <= chars && json_string_encoded_len(text) <= json_bytes)
+    .unwrap_or_default()
+    .to_owned()
 }
 
-fn split_truncation_tail(body: &str) -> Option<(&str, &str)> {
-    let mut cur = body;
-    for _ in 0..3 {
-        match cur.rsplit_once('\n') {
-            Some((prefix, last)) if is_truncation_summary_line(last) => {
-                return Some((prefix, last));
-            }
-            Some((prefix, last)) if is_optional_trailing_note_line(last) => {
-                cur = prefix;
-            }
-            None if is_truncation_summary_line(cur) => {
-                return Some(("", cur));
-            }
-            _ => return None,
-        }
+pub fn attach_spill_within_wire_budget(
+    text: &str,
+    max_chars: usize,
+    max_bytes: usize,
+    spilled: &SpillResult,
+) -> String {
+    let budget = max_bytes.saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES);
+    let marker = format_spill_footer(spilled);
+    if marker.chars().count() > max_chars || json_string_encoded_len(&marker) > budget {
+        return compact_footer(spilled, max_chars, budget);
     }
-    None
+    let attached =
+        attach_spill_footer_within_char_and_byte_budget(text, max_chars, max_bytes, spilled);
+    if json_string_encoded_len(&attached) <= budget {
+        return attached;
+    }
+    fit_wire_tail(&attached, budget)
+        .unwrap_or_else(|| slice_prefix_for_json_budget(&attached, budget).to_owned())
+}
+
+pub fn pack_spilled_output(
+    max_chars: usize,
+    max_bytes: usize,
+    spilled: &SpillResult,
+    render: impl Fn(usize, usize) -> String,
+) -> String {
+    let footer = format_spill_footer(spilled);
+    let chars = max_chars.saturating_sub(footer.chars().count());
+    let json_budget = max_bytes.saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES);
+    let bytes = json_budget.saturating_sub(json_string_encoded_len(&footer));
+    if chars == 0 || bytes == 0 {
+        return compact_footer(spilled, max_chars, json_budget);
+    }
+    let mut raw = bytes;
+    for _ in 0..3 {
+        let body = render(chars, raw);
+        let body = body.trim_end_matches('\n');
+        let fitted = slice_prefix_for_json_budget(body, bytes + 2);
+        if fitted.len() == body.len() {
+            return attach_spill_footer_within_char_and_byte_budget(
+                body, max_chars, max_bytes, spilled,
+            );
+        }
+        raw = fitted.len();
+    }
+    let body = render(chars, bytes / 6);
+    attach_spill_within_wire_budget(&body, max_chars, max_bytes, spilled)
 }
 
 fn trim_prefix_to_budget(text: &str, max_chars: usize, max_bytes: usize) -> &str {
@@ -456,6 +496,34 @@ mod tests {
         // Clear manager entries by deleting via helper.
         remove_spill_dir_all(base.parent().expect("data parent"));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wire_clamp_preserves_metadata_after_escaping() {
+        let spilled = SpillResult {
+            path: PathBuf::from(r"C:\数据\results\read_slices.txt"),
+            bytes: 9000,
+            lines: 400,
+        };
+        for summary in [
+            "[src.rs truncated at L8/400] [resume slice: src.rs]",
+            "... [truncated: showed 8 of 45]",
+            "... (+25 more; use filter)",
+        ] {
+            let text = format!(
+                "{}{summary}{}",
+                "\"\\\n\x01中文\n".repeat(500),
+                format_spill_footer(&spilled)
+            );
+            let out =
+                crate::budget::clamp_tool_output_to_wire_bytes(crate::ToolOutput::ok(text), 700);
+            assert!(
+                out.text.contains(summary) && out.text.ends_with(&format_spill_footer(&spilled)),
+                "{}",
+                out.text
+            );
+            assert!(!exceeds_wire_budget(&out.text, 700));
+        }
     }
 
     #[test]

@@ -277,7 +277,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -C, --context <N>        Default context lines around symbol slices (0..=200)\n\
                --encoding <ENC>         auto | utf-8 | utf-16le | utf-16be | gb18030 | gbk\n\
                --skeleton-fallback      Return AST skeleton instead of truncated head when exceeding budget\n\
-               --max-chars <N>          Character budget within max-bytes\n\
+               --max-chars <N>          Character budget within max-bytes (minimum: 64)\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
                --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
                --json-file <FILE>       Read JSON payload ({slices,...} or array) from file\n\

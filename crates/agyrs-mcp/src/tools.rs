@@ -507,7 +507,7 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
             "properties": {
                 "cwd": s_str("Workspace root (optional for abs paths)."),
                 "encoding": s_str("Decoder: auto, utf-8, utf-16le, utf-16be, gb18030, or gbk."),
-                "max_chars": s_int(1, Some(inline_max_bytes), "Output character budget."),
+                "max_chars": s_int(agyrs_core::limits::MIN_SLICE_MAX_CHARS.min(inline_max_bytes), Some(inline_max_bytes), "Output character budget."),
                 "skeleton_fallback": s_bool("Return an AST skeleton instead of a truncated head when exceeding budget."),
                 "slices": {
                     "type": "array", "minItems": 1, "maxItems": 30,

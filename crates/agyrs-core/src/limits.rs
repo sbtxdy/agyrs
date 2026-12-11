@@ -25,6 +25,7 @@ pub const DEFAULT_VERIFY_MAX_CHARS: usize = 6_000;
 
 /// Minimum `max_chars` floors for `batch_search`, `quick_outline`, and `agyrs-analyze` tools.
 pub const DEFAULT_SEARCH_MIN_MAX_CHARS: usize = 500;
+pub const MIN_SLICE_MAX_CHARS: usize = 64;
 pub const DEFAULT_OUTLINE_MIN_MAX_CHARS: usize = 1_000;
 pub const DEFAULT_ANALYZE_MIN_MAX_CHARS: usize = 1_000;
 

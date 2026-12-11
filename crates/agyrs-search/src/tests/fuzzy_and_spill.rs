@@ -332,6 +332,7 @@ async fn batch_search_spills_oversized_results_and_respects_budget() {
         cfg.inline_max_bytes
     );
 
+    let out = agyrs_core::budget::clamp_tool_output_to_wire_bytes(out, cfg.inline_max_bytes);
     if resolve_plugin_data_dir().is_some() {
         assert!(
             out.text.contains("[full output spilled ("),

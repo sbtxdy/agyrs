@@ -358,7 +358,7 @@ fn render_detailed_section(
     parsed: &ParsedFileData,
     display_path: &str,
     flat: Vec<FlatSymbol>,
-    effective_mode: OutlineRenderMode,
+    signatures: bool,
     effective_exported_only: bool,
     allow_auto_fallback: bool,
     opts: &OutlineExecutionOpts,
@@ -376,8 +376,8 @@ fn render_detailed_section(
         opts.raw_filter.is_some() || opts.kind_filter.is_some() || effective_exported_only;
     let has_match_filter = opts.filter_matcher.is_some() || opts.kind_filter.is_some();
 
-    match effective_mode {
-        OutlineRenderMode::Standard | OutlineRenderMode::Names => {
+    match signatures {
+        false => {
             let body = flat
                 .iter()
                 .map(format_symbol_line)
@@ -393,7 +393,7 @@ fn render_detailed_section(
                 is_filtered,
             }
         }
-        OutlineRenderMode::Signatures => {
+        true => {
             let lang = detect_file_lang(&parsed.abs_path);
             let formatted_items: Vec<String> = {
                 let lines = split_normalized_lines(&parsed.normalized);
@@ -783,7 +783,7 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
                         &p,
                         display,
                         flat,
-                        effective_mode,
+                        effective_mode == OutlineRenderMode::Signatures,
                         effective_exported_only,
                         allow_auto_fallback,
                         &opts,
@@ -821,7 +821,13 @@ fn execute_quick_outline_sync(opts: OutlineExecutionOpts) -> ToolOutput {
         && let Some(full_body) = full_body
     {
         let full_text = format!("{full_prefix}{full_body}");
-        text = maybe_spill_outline(text, &full_text, &opts.base_cwd, opts.max_bytes);
+        text = maybe_spill_outline(
+            text,
+            &full_text,
+            &opts.base_cwd,
+            opts.max_chars,
+            opts.max_bytes,
+        );
     }
 
     ToolOutput {

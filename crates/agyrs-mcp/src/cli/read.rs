@@ -209,6 +209,16 @@ pub(super) async fn run_read_cli(
     };
     common.raise_default_max_bytes_for_json_max_chars(&payload);
     insert_opt(&mut payload, "max_chars", common.max_chars);
+    let minimum = agyrs_core::limits::MIN_SLICE_MAX_CHARS;
+    if payload
+        .get("max_chars")
+        .and_then(Value::as_u64)
+        .is_some_and(|limit| limit < minimum as u64)
+    {
+        return Err(CliOutcome::usage_err(format!(
+            "Error: max_chars must be at least {minimum}."
+        )));
+    }
     insert_opt(&mut payload, "encoding", encoding);
     insert_opt(&mut payload, "skeleton_fallback", cli.skeleton_fallback);
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;

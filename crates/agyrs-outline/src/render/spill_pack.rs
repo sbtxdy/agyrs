@@ -1,7 +1,7 @@
 //! Large-result spill helpers and MCP-escaped body re-packing for `quick_outline`.
 
 use agyrs_core::budget::{json_string_encoded_len, slice_prefix_for_json_budget};
-use agyrs_core::spill::{attach_spill_footer_within_budget, spill_large_output};
+use agyrs_core::spill::{attach_spill_within_wire_budget, spill_large_output};
 use std::path::Path;
 
 /// Repacks sections if JSON escaping would cause the transport to clip the rendered result.
@@ -27,12 +27,13 @@ pub(crate) fn maybe_spill_outline(
     inline_text: String,
     full_text: &str,
     base_cwd: &Path,
+    max_chars: usize,
     max_bytes: usize,
 ) -> String {
     if full_text != inline_text
         && let Some(spilled) = spill_large_output("quick_outline", base_cwd, full_text)
     {
-        return attach_spill_footer_within_budget(&inline_text, max_bytes, &spilled);
+        return attach_spill_within_wire_budget(&inline_text, max_chars, max_bytes, &spilled);
     }
     inline_text
 }

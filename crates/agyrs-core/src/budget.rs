@@ -645,6 +645,67 @@ pub fn slice_prefix_for_json_budget(text: &str, max_json_bytes: usize) -> &str {
     &text[..last_valid_end]
 }
 
+pub(crate) fn split_truncation_tail(body: &str) -> Option<(&str, &str)> {
+    let mut cursor = body;
+    for _ in 0..3 {
+        let (prefix, last) = cursor.rsplit_once('\n').unwrap_or(("", cursor));
+        let line = last.trim_start();
+        if line.starts_with("[truncated")
+            || line.starts_with("... [truncated")
+            || line.starts_with("...[truncated")
+            || line.starts_with("... (+")
+            || line.starts_with("[slices[")
+            || line.contains("[resume slice:")
+            || line.contains(" truncated at L")
+        {
+            return Some((prefix, last));
+        }
+        if !line.starts_with("... [tip:") && !line.starts_with("[partial:") {
+            break;
+        }
+        cursor = prefix;
+    }
+    None
+}
+
+pub(crate) fn fit_wire_tail(text: &str, json_budget: usize) -> Option<String> {
+    let text = text.trim_end_matches('\n');
+    let (body, marker) = match text.rsplit_once('\n') {
+        Some((body, marker)) if marker.starts_with("[full output spilled (") => (body, marker),
+        _ if text.starts_with("[full output spilled (") => ("", text),
+        _ => (text, ""),
+    };
+    let mut prefix = body;
+    let mut tail = marker.to_owned();
+    if let Some((before, summary)) = split_truncation_tail(body) {
+        let combined = if marker.is_empty() {
+            summary.to_owned()
+        } else {
+            format!("{summary}\n{marker}")
+        };
+        if json_string_encoded_len(&combined) <= json_budget {
+            prefix = before;
+            tail = combined;
+        }
+    }
+    if tail.is_empty() || json_string_encoded_len(&tail) > json_budget {
+        return None;
+    }
+    let available = json_budget - json_string_encoded_len(&tail);
+    let mut head = slice_prefix_for_json_budget(prefix, available);
+    if head.len() < prefix.len()
+        && let Some(last) = head.rfind('\n')
+        && last * 10 > head.len() * 6
+    {
+        head = &head[..last];
+    }
+    Some(if head.is_empty() {
+        tail
+    } else {
+        format!("{head}\n{tail}")
+    })
+}
+
 /// Clamps `out.text` so the serialized MCP JSON-RPC `tools/call` response stays within
 /// `max_wire_bytes` UTF-8 bytes even when source code contains dense quotes/backslashes/newlines.
 pub fn clamp_tool_output_to_wire_bytes(mut out: ToolOutput, max_wire_bytes: usize) -> ToolOutput {
@@ -666,7 +727,10 @@ pub fn clamp_tool_output_to_wire_bytes(mut out: ToolOutput, max_wire_bytes: usiz
 
     // If structuredContent alone consumes almost the entire wire budget, drop it so `out.text`
     // stays readable and the serialized JSON-RPC response still fits within `max_wire_bytes`.
-    if out.structured_content.is_some() && fixed_overhead.saturating_add(128) > max_wire_bytes {
+    if out.structured_content.is_some()
+        && (fixed_overhead.saturating_add(128) > max_wire_bytes
+            || out.text.contains("[full output spilled ("))
+    {
         out.structured_content = None;
         fixed_overhead = MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES;
         if current_encoded.saturating_add(fixed_overhead) <= max_wire_bytes {
@@ -680,6 +744,10 @@ pub fn clamp_tool_output_to_wire_bytes(mut out: ToolOutput, max_wire_bytes: usiz
         return out;
     }
 
+    if let Some(fitted) = fit_wire_tail(&out.text, text_json_budget) {
+        out.text = fitted;
+        return out;
+    }
     const WIRE_NOTICE: &str = "\n... [truncated for wire budget]";
     let notice_extra = json_string_encoded_len(WIRE_NOTICE).saturating_sub(2);
     if text_json_budget > notice_extra + 16 {

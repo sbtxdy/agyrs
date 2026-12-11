@@ -208,6 +208,7 @@ async fn run_analyze_spills_oversized_result_and_respects_smaller_user_max_chars
         Arc::clone(&ast),
     )
     .await;
+    let out = agyrs_core::budget::clamp_tool_output_to_wire_bytes(out, spill_cfg.inline_max_bytes);
     assert!(!out.is_error, "{}", out.text);
     assert!(
         out.text.len() <= spill_cfg.inline_max_bytes,
@@ -237,6 +238,18 @@ async fn run_analyze_spills_oversized_result_and_respects_smaller_user_max_chars
         spill_max_chars: 64_000,
         ..ToolRuntimeConfig::default()
     };
+    let tiny = run_analyze(
+        json!({"action":"repo_map", "max_chars":64}),
+        ws.path(),
+        bounded_cfg,
+        Arc::clone(&ast),
+    )
+    .await;
+    assert!(
+        !tiny.is_error && tiny.text.chars().count() <= 64,
+        "{}",
+        tiny.text
+    );
     let bounded_out = run_analyze(
         json!({ "action": "repo_map", "max_chars": 1_000 }),
         ws.path(),

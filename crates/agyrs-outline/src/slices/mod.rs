@@ -459,17 +459,23 @@ fn execute(
             .join("\n");
         return Err(combined);
     }
-    let (mut inline_text, was_truncated) = render::render_with_options(
-        &files,
-        &skeletons,
-        &errors,
-        &input_indices,
-        max_chars,
-        cfg.inline_max_bytes,
-        request.skeleton_fallback,
-    );
+    let render_inline = |chars, bytes| {
+        render::render_with_options(
+            &files,
+            &skeletons,
+            &errors,
+            &input_indices,
+            chars,
+            bytes,
+            request.skeleton_fallback,
+        )
+    };
+    let (mut inline_text, was_truncated) = render_inline(max_chars, cfg.inline_max_bytes);
+    let wire_overflow = cfg.spill_enabled
+        && agyrs_core::spill::exceeds_wire_budget(&inline_text, cfg.inline_max_bytes);
     if cfg.spill_enabled
         && (was_truncated
+            || wire_overflow
             || files
                 .iter()
                 .any(|f| f.windows.iter().any(Window::was_stopped)))
@@ -487,14 +493,15 @@ fn execute(
             spill_bytes,
             false,
         );
-        if full_text != inline_text
+        if (full_text != inline_text || wire_overflow)
             && let Some(spilled) =
                 agyrs_core::spill::spill_large_output("read_slices", &cwd, &full_text)
         {
-            inline_text = agyrs_core::spill::attach_spill_footer_within_budget(
-                &inline_text,
+            inline_text = agyrs_core::spill::pack_spilled_output(
+                max_chars,
                 cfg.inline_max_bytes,
                 &spilled,
+                |chars, bytes| render_inline(chars, bytes).0,
             );
         }
     }
@@ -507,8 +514,14 @@ pub(crate) async fn run_read_slices_request(
     cfg: ToolRuntimeConfig,
 ) -> ToolOutput {
     let cwd = cwd.to_owned();
-    let (_, default_chars) = agyrs_core::limits::compute_default_max_chars(cfg.inline_max_bytes, 1);
+    let (min_chars, default_chars) = agyrs_core::limits::compute_default_max_chars(
+        cfg.inline_max_bytes,
+        agyrs_core::limits::MIN_SLICE_MAX_CHARS,
+    );
     let max_chars = request.max_chars.unwrap_or(default_chars);
+    if cfg.spill_enabled && max_chars < min_chars {
+        return ToolOutput::err(format!("Error: max_chars must be at least {min_chars}."));
+    }
     match spawn_rayon(move || execute(request, &cwd, cfg, max_chars)).await {
         Some(Ok(text)) => ToolOutput::ok(text),
         Some(Err(error)) => ToolOutput::err(agyrs_core::budget::enforce_char_and_byte_budget(

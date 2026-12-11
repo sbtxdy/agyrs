@@ -801,40 +801,24 @@ async fn run_prepared_queries(
 
     let (mut text, all_failed, was_truncated) =
         format_batch_search_output_with_status(&final_executed, max_chars, inline_max_bytes);
-    if !all_failed && config.spill_enabled && was_truncated {
+    let wire_overflow =
+        config.spill_enabled && agyrs_core::spill::exceeds_wire_budget(&text, inline_max_bytes);
+    if !all_failed && config.spill_enabled && (was_truncated || wire_overflow) {
         let spill_chars = config.spill_max_chars.max(1);
         let spill_bytes = spill_chars.saturating_mul(4).max(inline_max_bytes);
         let (full_text, _, _) =
             format_batch_search_output_with_status(&final_executed, spill_chars, spill_bytes);
-        if full_text != text
+        if (full_text != text || wire_overflow)
             && let Some(spilled) =
                 agyrs_core::spill::spill_large_output("batch_search", &validated_cwd, &full_text)
         {
-            let footer = agyrs_core::spill::format_spill_footer(&spilled);
-            let footer_chars = footer.chars().count();
-            let footer_bytes = footer.len();
-            let trimmed_body = text.trim_end_matches('\n');
-            let needs_repack = trimmed_body.chars().count().saturating_add(footer_chars)
-                > max_chars
-                || trimmed_body.len().saturating_add(footer_bytes) > inline_max_bytes;
-            if needs_repack && max_chars > footer_chars && inline_max_bytes > footer_bytes {
-                let (repacked, _, _) = format_batch_search_output_with_status(
-                    &final_executed,
-                    max_chars - footer_chars,
-                    inline_max_bytes - footer_bytes,
-                );
-                if !repacked.is_empty()
-                    && repacked.chars().count().saturating_add(footer_chars) <= max_chars
-                    && repacked.len().saturating_add(footer_bytes) <= inline_max_bytes
-                {
-                    text = repacked;
-                }
-            }
-            text = agyrs_core::spill::attach_spill_footer_within_char_and_byte_budget(
-                &text,
+            text = agyrs_core::spill::pack_spilled_output(
                 max_chars,
                 inline_max_bytes,
                 &spilled,
+                |chars, bytes| {
+                    format_batch_search_output_with_status(&final_executed, chars, bytes).0
+                },
             );
         }
     }
