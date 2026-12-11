@@ -10,6 +10,6 @@ Default to Antigravity built-in tools (`read_file`, `edit_file`/`write_file`, `r
 ## Guardrails
 
 1. Read the injected `SessionStart` snapshot before running `ls` / `git status` (extract `CLI:` executable path for CLI calls).
-2. Omit `cwd` when a single workspace is active; pass absolute `cwd` for multi-root, shared-server multi-workspace, cross-dir, or explicit external targets.
+2. Omit `cwd` when a single workspace is active (if the host reports no roots and a call fails with `'cwd' is required`, retry with the absolute workspace root); pass absolute `cwd` for multi-root, shared-server multi-workspace, cross-dir, or explicit external targets.
 3. Never claim exhaustive coverage when `[incomplete scan: ...]` is reported.
 4. Load `agyrs-code-intel` / `agyrs-edit-shell` on demand for detailed schemas, options, and recovery tables.
