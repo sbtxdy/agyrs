@@ -18,7 +18,7 @@ Read-only reconnaissance, AST navigation, and static / lazy-LSP analysis via `mc
 
 Pack `1–20` independent queries into one `batch_search` call instead of sequential searches.
 
-- **Query types**: `"text"`, `"regex"`, `"glob"`, `"git"` (strictly read-only subcommands: `log`, `diff`, `show`, `status`, `branch -a`, `tag -l`), and `"fuzzy"` (typo-tolerant filename/symbol path ranking).
+- **Query types**: `"text"`, `"regex"`, `"glob"`, `"git"` (hardened read-only allowlist such as `log`, `diff`, `show`, `status`, `blame`, `ls-files`, `grep`, `rev-parse`; `branch`/`tag` listing forms only), and `"fuzzy"` (typo-tolerant filename/symbol path ranking).
 - **Widen then narrow**: Run wide scans with `output_mode: "summary"` or `"count"` (combine with `enclosing: true` for per-file symbol hit counts) before `"content"`.
 - **Noise filters**: Use `glob` (`"*.rs,!tests/"`), `file_type`, `max_depth`, `exclude_tests: true`, `exclude_comments: true`, `exclude_strings: true`, `word_boundary: true`, and `multiline: true`.
 - **AST-aware hits**: Set `enclosing: true` and `enclosing_role: "def" | "ref"` to group matches by enclosing symbol. Set `definition_body: true` on short definitions to receive the body plus a 12-hex CAS `rev` (or a `read_slices` locator when larger).
