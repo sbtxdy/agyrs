@@ -1090,7 +1090,12 @@ try {
                 throw "Neither Cargo.toml nor prebuilt sibling binary ($SiblingReleaseExe) was found in $RepoRoot. Pass -BinaryPath explicitly."
             }
             if (-not $SkipChecks) {
-                Write-Host "[DryRun] Would run cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace" -ForegroundColor Yellow
+                $testCmd = if (Get-Command "cargo-nextest" -ErrorAction SilentlyContinue) {
+                    "cargo nextest run --workspace --status-level fail --success-output final"
+                } else {
+                    "cargo test --workspace"
+                }
+                Write-Host "[DryRun] Would run cargo clippy --workspace --all-targets -- -D warnings && $testCmd" -ForegroundColor Yellow
             }
             $buildCmd = "cargo build --release -p agyrs-app"
             Write-Host "[DryRun] Would run $buildCmd" -ForegroundColor Yellow
@@ -1160,8 +1165,14 @@ try {
             Invoke-Step "cargo clippy --workspace --all-targets -- -D warnings" {
                 cargo clippy --workspace --all-targets -- -D warnings
             }
-            Invoke-Step "cargo test --workspace" {
-                cargo test --workspace
+            if (Get-Command "cargo-nextest" -ErrorAction SilentlyContinue) {
+                Invoke-Step "cargo nextest run --workspace" {
+                    cargo nextest run --workspace --status-level fail --success-output final
+                }
+            } else {
+                Invoke-Step "cargo test --workspace" {
+                    cargo test --workspace
+                }
             }
         }
 

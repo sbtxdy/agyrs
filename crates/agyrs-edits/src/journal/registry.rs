@@ -3,10 +3,12 @@
 use super::{Session, record_in_session};
 use crate::types::PlannedWrite;
 use agyrs_core::paths::{short_path_hash, short_str_hash};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 pub(crate) const ENV_SESSION_ID: &str = "AGYRS_SESSION_ID";
 
@@ -16,7 +18,44 @@ pub(crate) struct CheckpointScope {
     pub(crate) session_key: String,
 }
 
-static SESSIONS: LazyLock<Mutex<HashMap<CheckpointScope, Session>>> =
+struct SessionEntry {
+    session: Mutex<Session>,
+    persistent: bool,
+    has_active: AtomicBool,
+}
+
+impl SessionEntry {
+    fn new(session: Session) -> Self {
+        let persistent = session.persistent;
+        let has_active = AtomicBool::new(session.has_active_entries());
+        Self {
+            session: Mutex::new(session),
+            persistent,
+            has_active,
+        }
+    }
+
+    fn lock_synced(&self) -> ActiveSyncGuard<'_> {
+        ActiveSyncGuard {
+            session: self.session.lock(),
+            has_active: &self.has_active,
+        }
+    }
+}
+
+struct ActiveSyncGuard<'a> {
+    session: MutexGuard<'a, Session>,
+    has_active: &'a AtomicBool,
+}
+
+impl Drop for ActiveSyncGuard<'_> {
+    fn drop(&mut self) {
+        self.has_active
+            .store(self.session.has_active_entries(), Ordering::Release);
+    }
+}
+
+static SESSIONS: LazyLock<Mutex<HashMap<CheckpointScope, Arc<SessionEntry>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static WORKSPACE_SESSIONS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -64,45 +103,68 @@ pub(crate) fn resolve_scope(
     }
 }
 
+fn get_or_open_entry(
+    canon_root: &Path,
+    scope: &CheckpointScope,
+) -> Result<Arc<SessionEntry>, String> {
+    if let Some(existing) = SESSIONS.lock().get(scope).cloned() {
+        return Ok(existing);
+    }
+    // Open session storage and run any periodic sweep outside SESSIONS so unrelated
+    // scopes and drain/active probes never block on disk I/O or directory walks.
+    let opened = Session::open_for_scope(canon_root, scope).map_err(|e| e.to_string())?;
+    let candidate = Arc::new(SessionEntry::new(opened));
+    let (entry, _discarded) = {
+        let mut guard = SESSIONS.lock();
+        match guard.entry(scope.clone()) {
+            Entry::Occupied(occ) => (Arc::clone(occ.get()), Some(candidate)),
+            Entry::Vacant(vac) => (Arc::clone(vac.insert(candidate)), None),
+        }
+    };
+    Ok(entry)
+}
+
 pub(crate) fn with_session_for_scope<T>(
     canon_root: &Path,
     explicit_session_id: Option<&str>,
     f: impl FnOnce(&mut Session) -> Result<T, String>,
 ) -> Result<T, String> {
     let scope = resolve_scope(canon_root, explicit_session_id);
-    let mut guard = SESSIONS.lock();
-    if !guard.contains_key(&scope) {
-        let opened = Session::open_for_scope(canon_root, &scope).map_err(|e| e.to_string())?;
-        guard.insert(scope.clone(), opened);
-    }
-    let session = guard
-        .get_mut(&scope)
-        .ok_or("Checkpoint session is closed")?;
-    session.check_workspace(canon_root)?;
-    let _tx_lock = session.acquire_tx_lock().map_err(|e| e.to_string())?;
-    if session.persistent {
+    let entry = get_or_open_entry(canon_root, &scope)?;
+    let mut session = entry.lock_synced();
+    session.session.check_workspace(canon_root)?;
+    let _tx_lock = session
+        .session
+        .acquire_tx_lock()
+        .map_err(|e| e.to_string())?;
+    if session.session.persistent {
         session
+            .session
             .sync_persistent_locked()
             .map_err(|e| e.to_string())?;
     }
-    f(session)
+    f(&mut session.session)
 }
 
 pub(crate) fn with_existing_scope<T>(
     scope: &CheckpointScope,
     f: impl FnOnce(&mut Session) -> Result<T, String>,
 ) -> Result<T, String> {
-    let mut guard = SESSIONS.lock();
-    let Some(session) = guard.get_mut(scope) else {
+    let Some(entry) = SESSIONS.lock().get(scope).cloned() else {
         return Err("Checkpoint session is closed".to_string());
     };
-    let _tx_lock = session.acquire_tx_lock().map_err(|e| e.to_string())?;
-    if session.persistent {
+    let mut session = entry.lock_synced();
+    let _tx_lock = session
+        .session
+        .acquire_tx_lock()
+        .map_err(|e| e.to_string())?;
+    if session.session.persistent {
         session
+            .session
             .sync_persistent_locked()
             .map_err(|e| e.to_string())?;
     }
-    f(session)
+    f(&mut session.session)
 }
 
 pub(crate) fn record_rollback_for_scope(
@@ -113,26 +175,32 @@ pub(crate) fn record_rollback_for_scope(
     created_dirs: &[PathBuf],
     removed_dirs: &[PathBuf],
 ) -> String {
-    let mut guard = SESSIONS.lock();
-    let Some(session) = guard.get_mut(scope) else {
+    let Some(entry) = SESSIONS.lock().get(scope).cloned() else {
         return " [checkpoint unavailable: Checkpoint session is closed]".to_string();
     };
-    if session.dir != expected_dir {
+    let mut session = entry.lock_synced();
+    if session.session.dir != expected_dir {
         return " [checkpoint unavailable: Checkpoint session changed]".to_string();
     }
-    if let Err(err) = session.check_workspace(canon_root) {
+    if let Err(err) = session.session.check_workspace(canon_root) {
         return format!(" [checkpoint unavailable: {err}]");
     }
-    let _tx_lock = match session.acquire_tx_lock() {
+    let _tx_lock = match session.session.acquire_tx_lock() {
         Ok(lock) => lock,
         Err(err) => return format!(" [checkpoint unavailable: {err}]"),
     };
-    if session.persistent
-        && let Err(err) = session.sync_persistent_locked()
+    if session.session.persistent
+        && let Err(err) = session.session.sync_persistent_locked()
     {
         return format!(" [checkpoint unavailable: {err}]");
     }
-    match record_in_session(session, canon_root, plans, created_dirs, removed_dirs) {
+    match record_in_session(
+        &mut session.session,
+        canon_root,
+        plans,
+        created_dirs,
+        removed_dirs,
+    ) {
         Ok(id) => format!(" [tx: t{id:03}]"),
         Err(e) => format!(" [checkpoint unavailable: {e}]"),
     }
@@ -140,13 +208,17 @@ pub(crate) fn record_rollback_for_scope(
 
 /// Call after draining resident requests, before process::exit bypasses Rust destructors.
 pub fn close_checkpoint_session() {
-    SESSIONS.lock().clear();
+    let drained = std::mem::take(&mut *SESSIONS.lock());
     WORKSPACE_SESSIONS.lock().clear();
+    drop(drained);
 }
 
 #[cfg(test)]
 pub(crate) fn has_active_checkpoints() -> bool {
-    SESSIONS.lock().values().any(Session::has_active_entries)
+    SESSIONS
+        .lock()
+        .values()
+        .any(|entry| entry.has_active.load(Ordering::Acquire))
 }
 
 /// Returns true only when an ephemeral (`!persistent`) session holds active checkpoints.
@@ -154,13 +226,14 @@ pub fn has_ephemeral_checkpoints() -> bool {
     SESSIONS
         .lock()
         .values()
-        .any(|session| !session.persistent && session.has_active_entries())
+        .any(|entry| !entry.persistent && entry.has_active.load(Ordering::Acquire))
 }
 
 #[cfg(test)]
 pub(super) fn evict_scope_from_registry(canon_root: &Path, explicit_session_id: Option<&str>) {
     let scope = resolve_scope(canon_root, explicit_session_id);
-    SESSIONS.lock().remove(&scope);
+    let removed = SESSIONS.lock().remove(&scope);
+    drop(removed);
 }
 
 #[cfg(test)]

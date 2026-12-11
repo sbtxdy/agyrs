@@ -2,6 +2,7 @@ use super::registry::CheckpointScope;
 use super::{Record, digest, now_ms};
 use crate::commit::fs_ops::read_file_bytes_capped;
 use agyrs_core::paths::{is_safe_private_storage_dir, resolve_plugin_data_dir};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::hash_map::RandomState;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -9,8 +10,9 @@ use std::fs::{self, File, OpenOptions};
 use std::hash::BuildHasher;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::Session;
 
@@ -21,7 +23,38 @@ pub const MAX_CHECKPOINT_MAX_BYTES: usize = 1024 * 1024 * 1024;
 
 pub(super) const SESSION_META_VERSION: u32 = 1;
 const PERSISTENT_CHECKPOINT_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const PERIODIC_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 static META_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+static LAST_SWEEP_AT: LazyLock<Mutex<HashMap<PathBuf, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn claim_periodic_sweep_in(
+    state: &Mutex<HashMap<PathBuf, Instant>>,
+    root: &Path,
+    interval: Duration,
+    now: Instant,
+) -> bool {
+    let mut guard = state.lock();
+    if guard.len() > 256 {
+        guard.retain(|_, ts| now.saturating_duration_since(*ts) < interval);
+    }
+    match guard.get(root) {
+        Some(&prev) if now.saturating_duration_since(prev) < interval => false,
+        _ => {
+            guard.insert(root.to_path_buf(), now);
+            true
+        }
+    }
+}
+
+fn claim_periodic_sweep(root: &Path) -> bool {
+    claim_periodic_sweep_in(
+        &LAST_SWEEP_AT,
+        root,
+        PERIODIC_SWEEP_INTERVAL,
+        Instant::now(),
+    )
+}
 
 mod labels_serde {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -357,11 +390,13 @@ impl Session {
                 ));
             }
             let checkpoints_root = plugin_data.join("checkpoints");
-            sweep_expired_checkpoints_with_ttl(
-                &checkpoints_root,
-                PERSISTENT_CHECKPOINT_TTL,
-                Some(&session_dir),
-            );
+            if claim_periodic_sweep(&checkpoints_root) {
+                sweep_expired_checkpoints_with_ttl(
+                    &checkpoints_root,
+                    PERSISTENT_CHECKPOINT_TTL,
+                    Some(&session_dir),
+                );
+            }
             return Self::open_persistent_in(&session_dir, configured_checkpoint_max_bytes());
         }
 
@@ -413,7 +448,9 @@ impl Session {
             .ok_or_else(|| io::Error::other("invalid checkpoint directory"))?;
         private_dir(parent, true)?;
         private_dir(base, true)?;
-        collect_orphans(base);
+        if claim_periodic_sweep(base) {
+            collect_orphans(base);
+        }
         let salt = RandomState::new().hash_one((std::process::id(), now_ms()));
         let dir = base.join(format!("{}-{salt:016x}", std::process::id()));
         private_dir(&dir, false)?;
@@ -925,5 +962,34 @@ mod limit_tests {
 
         drop(live_lock);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn periodic_sweep_throttles_repeat_walks_per_root_until_interval_elapses() {
+        let state = Mutex::new(HashMap::new());
+        let root_a = PathBuf::from("root-a");
+        let root_b = PathBuf::from("root-b");
+        let t0 = Instant::now();
+        let interval = Duration::from_secs(60);
+
+        assert!(claim_periodic_sweep_in(&state, &root_a, interval, t0));
+        assert!(!claim_periodic_sweep_in(
+            &state,
+            &root_a,
+            interval,
+            t0 + Duration::from_secs(30)
+        ));
+        assert!(claim_periodic_sweep_in(
+            &state,
+            &root_b,
+            interval,
+            t0 + Duration::from_secs(30)
+        ));
+        assert!(claim_periodic_sweep_in(
+            &state,
+            &root_a,
+            interval,
+            t0 + Duration::from_secs(60)
+        ));
     }
 }

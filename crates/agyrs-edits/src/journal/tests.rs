@@ -3460,3 +3460,55 @@ fn external_commit_retains_pre_blob_when_evicting_sole_previous_holder() {
     assert!(rb.contains("Rolled back"), "{rb}");
     assert_eq!(fs::read(&target).expect("restored v1"), bytes1);
 }
+
+#[test]
+fn busy_scope_session_lock_does_not_block_other_scopes_or_active_probes() {
+    use std::sync::{Arc, Barrier, mpsc};
+    use std::time::Duration;
+
+    let dir_a = TestDir::new("scope-isolation-a");
+    let dir_b = TestDir::new("scope-isolation-b");
+    let (_, canon_a) = crate::commit::fs_ops::anchor_workspace_boundary(dir_a.path());
+    let (_, canon_b) = crate::commit::fs_ops::anchor_workspace_boundary(dir_b.path());
+
+    // Pre-open scope A so the worker holds scope A's per-session mutex inside its closure.
+    registry::with_session_for_scope(&canon_a, Some("iso-a"), |_| Ok(()))
+        .expect("pre-open scope A");
+
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let entered_bg = Arc::clone(&entered);
+    let release_bg = Arc::clone(&release);
+    let canon_a_bg = canon_a.clone();
+    let holder = std::thread::spawn(move || {
+        registry::with_session_for_scope(&canon_a_bg, Some("iso-a"), |_| {
+            entered_bg.wait();
+            release_bg.wait();
+            Ok(())
+        })
+        .expect("scope A holder")
+    });
+
+    entered.wait();
+
+    let (tx, rx) = mpsc::channel();
+    let canon_b_bg = canon_b.clone();
+    std::thread::spawn(move || {
+        let _ = crate::has_active_checkpoints();
+        let _ = crate::has_ephemeral_checkpoints();
+        let res = registry::with_session_for_scope(&canon_b_bg, Some("iso-b"), |s| {
+            Ok(s.list(&canon_b_bg))
+        });
+        let _ = tx.send(res);
+    });
+
+    let other_result = rx
+        .recv_timeout(Duration::from_millis(500))
+        .expect("unrelated scope and active probes must not block on another scope's lock");
+    assert!(other_result.is_ok(), "{other_result:?}");
+
+    release.wait();
+    holder.join().expect("join scope A holder");
+    cleanup_persistent_test_scope(&canon_a, Some("iso-a"));
+    cleanup_persistent_test_scope(&canon_b, Some("iso-b"));
+}
