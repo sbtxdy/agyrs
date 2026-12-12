@@ -105,16 +105,11 @@ impl ReadHintArgs {
     }
 }
 
-fn json_escaped_len(text: &str) -> usize {
-    let mut extra_bytes = 0usize;
-    for c in text.chars() {
-        extra_bytes += match c {
-            '"' | '\\' | '\n' | '\r' | '\t' | '\x08' | '\x0C' | '\u{FFFD}' => 1,
-            '\x00'..='\x1F' => 5,
-            _ => 0,
-        };
-    }
-    text.len() + extra_bytes
+fn estimated_json_content_bytes(text: &str) -> usize {
+    // Reserve one extra byte per replacement character in a lossy sample.
+    text.chars()
+        .map(|ch| agyrs_core::budget::json_char_escaped_len(ch) + usize::from(ch == '\u{FFFD}'))
+        .sum()
 }
 
 fn channel_expansion_ratio(
@@ -133,7 +128,7 @@ fn channel_expansion_ratio(
         }
         let decoded = decode_bytes(aligned, StreamEncoding::Utf16Le, true);
         let base = aligned.len() as u128;
-        let num = (json_escaped_len(&decoded) as u128) * ESCAPE_SAFETY_NUM;
+        let num = (estimated_json_content_bytes(&decoded) as u128) * ESCAPE_SAFETY_NUM;
         let den = base * ESCAPE_SAFETY_DEN;
         return if num <= den { (1, 1) } else { (num, den) };
     }
@@ -155,7 +150,7 @@ fn channel_expansion_ratio(
     }
 
     let base = text.len() as u128;
-    let escaped = json_escaped_len(text) as u128;
+    let escaped = estimated_json_content_bytes(text) as u128;
     if escaped == base {
         return (1, 1);
     }

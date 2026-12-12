@@ -627,15 +627,7 @@ pub fn slice_prefix_for_json_budget(text: &str, max_json_bytes: usize) -> &str {
     let mut encoded = 2usize;
     let mut last_valid_end = 0usize;
     for (idx, ch) in text.char_indices() {
-        let ch_encoded = if ch.is_ascii() {
-            match ch as u8 {
-                b'"' | b'\\' | b'\x08' | b'\x0c' | b'\n' | b'\r' | b'\t' => 2,
-                0x00..=0x1f => 6,
-                _ => 1,
-            }
-        } else {
-            ch.len_utf8()
-        };
+        let ch_encoded = json_char_escaped_len(ch);
         if encoded.saturating_add(ch_encoded) > max_json_bytes {
             break;
         }
