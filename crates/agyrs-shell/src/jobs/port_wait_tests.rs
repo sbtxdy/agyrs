@@ -517,6 +517,95 @@ async fn exited_branch_drains_large_buffered_output_to_catch_trailing_abort_on_t
     reg.kill_all_jobs().await;
 }
 
+const SPLIT_MARKER: &str = "FATAL_AFTER_RESUME";
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(8))]
+
+    #[test]
+    fn port_abort_resumes_split_marker_on_both_streams(
+        split in 1usize..SPLIT_MARKER.len(),
+        prefix in "[a-z]{32,96}",
+    ) {
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(check_split_abort(split, &prefix));
+    }
+}
+
+async fn check_split_abort(split: usize, prefix: &str) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let reg = JobRegistry::with_limits(RegistryLimits {
+        audit_target: AuditTarget::Disabled,
+        ..RegistryLimits::default()
+    });
+    // Keep the process quiet so its own output cannot interleave with the split marker.
+    let job = register_spawned(
+        &reg,
+        SpawnSpec {
+            executable: system_exe("cmd.exe"),
+            args: vec!["/d".into(), "/c".into(), "ping -n 30 127.0.0.1 >nul".into()],
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            has_stdin: false,
+            merge_stderr: false,
+            use_job: true,
+        },
+        Runtime::Bash,
+    );
+    let marker = SPLIT_MARKER;
+    let spec = ReadyPortSpec {
+        port: listener.local_addr().unwrap().port(),
+        abort_on_text: vec![marker.into()],
+        abort_on_error: false,
+        abort_stream: StreamSelection::Both,
+        case_insensitive: false,
+    };
+    let stdout = job.handle.stdout();
+    let stderr = job.handle.stderr();
+    for (stream, channel) in [("stdout", stdout), ("stderr", stderr)] {
+        for reason in ["timeout", "cancelled"] {
+            let mut opts = WaitOptions {
+                offset_bytes: Some(stdout.readable_bytes()),
+                stderr_offset_bytes: Some(stderr.readable_bytes()),
+                wait_ms: if reason == "timeout" { 0 } else { 2_000 },
+                ..WaitOptions::default()
+            };
+            let start = channel.readable_bytes();
+            let line = format!("{prefix} {marker}: bind failed\n");
+            let at = line.find(marker).unwrap();
+            let (before, after) = line.split_at(at + split);
+            channel.push(before.as_bytes());
+            let cancel = CancellationToken::new();
+            let (first, ()) = tokio::join!(
+                biased;
+                wait_for_port(&job, &spec, &opts, cancel.clone()),
+                async {
+                    if reason == "cancelled" {
+                        cancel.cancel();
+                    }
+                }
+            );
+            assert_eq!(first.wait_reason, reason);
+            let resume = first.search_resume.expect("missing resume cursors");
+            let out = resume.offset_bytes.unwrap();
+            let err = resume.stderr_offset_bytes.unwrap();
+            let cursor = if stream == "stdout" { out } else { err };
+            assert!(cursor > start && cursor <= start + at as u64);
+            opts.offset_bytes = Some(out);
+            opts.stderr_offset_bytes = Some(err);
+            opts.wait_ms = 500;
+            channel.push(after.as_bytes());
+            let resumed = wait_for_port(&job, &spec, &opts, CancellationToken::new()).await;
+            assert_eq!(resumed.wait_reason, "aborted_on_text");
+            let hit = resumed.matched.unwrap();
+            assert_eq!(hit.stream, stream);
+            assert_eq!(hit.text, marker);
+            assert_eq!(hit.next_offset, start + (at + marker.len()) as u64);
+        }
+    }
+    reg.kill_all_jobs().await;
+}
+
 #[tokio::test]
 async fn first_done_abort_timeout_race_preserves_search_resume_and_allows_resumed_abort() {
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
