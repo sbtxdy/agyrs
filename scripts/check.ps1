@@ -20,6 +20,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "build-snapshot.ps1")
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
 Push-Location $RepoRoot
 
@@ -49,24 +50,6 @@ function Get-ToolVersion([string]$Exe, [string[]]$ToolArgs) {
 
 function Has-Command([string]$Name) {
     return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
-}
-
-function Set-BuildSnapshot {
-    if (-not (Has-Command "git")) { return }
-    if ([string]::IsNullOrWhiteSpace($env:AGYRS_BUILD_GIT_SHA)) {
-        $sha = git --no-optional-locks rev-parse --short=12 HEAD 2>$null
-        if ($LASTEXITCODE -eq 0 -and $sha -match '^[0-9a-f]+$') {
-            $hostOverrides['AGYRS_BUILD_GIT_SHA'] = $env:AGYRS_BUILD_GIT_SHA
-            $env:AGYRS_BUILD_GIT_SHA = $sha
-        }
-    }
-    if ("$env:AGYRS_BUILD_GIT_DIRTY".Trim() -notmatch '^(0|1|true|false|yes|no|unknown)$') {
-        $changes = git --no-optional-locks status --porcelain 2>$null
-        if ($LASTEXITCODE -eq 0) {
-            $hostOverrides['AGYRS_BUILD_GIT_DIRTY'] = $env:AGYRS_BUILD_GIT_DIRTY
-            $env:AGYRS_BUILD_GIT_DIRTY = if ($changes) { 'true' } else { 'false' }
-        }
-    }
 }
 
 function Ensure-LogDir {
@@ -296,7 +279,7 @@ if (-not $Compact) {
 
 $hostOverrides = @{}
 try {
-    if ($Level -ne "hygiene") { Set-BuildSnapshot }
+    if ($Level -ne "hygiene") { Set-BuildSnapshot -RootDir $RepoRoot -Previous $hostOverrides }
     if ($Level -in @("l2", "l3")) {
         foreach ($key in @("AGYRS_HOST_PROFILE", "AGYRS_MAX_INLINE_BYTES", "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES")) {
             $hostOverrides[$key] = [Environment]::GetEnvironmentVariable($key)
@@ -432,8 +415,6 @@ try {
         Write-Host "SKIPPED: $($SkippedNotes -join '; ')" -ForegroundColor Yellow
     }
 } finally {
-    foreach ($key in $hostOverrides.Keys) {
-        [Environment]::SetEnvironmentVariable($key, $hostOverrides[$key])
-    }
+    Restore-EnvironmentOverrides $hostOverrides
     Pop-Location
 }

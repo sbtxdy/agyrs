@@ -35,6 +35,7 @@ param(
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "build-snapshot.ps1")
 
 if (-not $PSBoundParameters.ContainsKey('HostTarget') -and ($SkipShell -or $SkipSkills)) {
     $HostTarget = 'Antigravity'
@@ -386,47 +387,6 @@ function Try-GetBinaryBuildInfo {
     } finally {
         $ErrorActionPreference = $prevPref
     }
-}
-
-function Get-SourceGitInfo {
-    param(
-        [string]$RootDir,
-        [bool]$IsRepo,
-        [switch]$TrackedOnly
-    )
-    $info = [ordered]@{
-        kind = if ($IsRepo) { "repo" } else { "archive" }
-        git_sha = $null
-        git_dirty = $null
-    }
-    if (-not $IsRepo) {
-        return $info
-    }
-    $gitCmd = Get-Command git -ErrorAction SilentlyContinue
-    if (-not $gitCmd) {
-        return $info
-    }
-    $prevPref = $ErrorActionPreference
-    $ErrorActionPreference = "Continue"
-    try {
-        $sha = (& $gitCmd.Source -C $RootDir rev-parse --short=12 HEAD 2>$null)
-        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace(($sha -join ""))) {
-            $info["git_sha"] = ($sha -join "").Trim()
-        }
-        $porcelainArgs = @("-C", $RootDir, "status", "--porcelain")
-        if ($TrackedOnly) {
-            $porcelainArgs += "--untracked-files=no"
-        }
-        $porcelain = (& $gitCmd.Source @porcelainArgs 2>$null)
-        if ($LASTEXITCODE -eq 0) {
-            $info["git_dirty"] = -not [string]::IsNullOrWhiteSpace(($porcelain -join ""))
-        }
-    } catch {
-        # Keep null provenance outside git repositories.
-    } finally {
-        $ErrorActionPreference = $prevPref
-    }
-    return $info
 }
 
 function Read-RulesHashManifest {
@@ -1225,45 +1185,28 @@ try {
         if (-not $HasCargoToml) {
             throw "Neither Cargo.toml nor prebuilt sibling binary ($SiblingReleaseExe) was found in $RepoRoot. Pass -BinaryPath explicitly."
         }
-        if (-not $SkipChecks) {
-            Invoke-Step "cargo clippy --workspace --all-targets -- -D warnings" {
-                cargo clippy --workspace --all-targets -- -D warnings
-            }
-            if (Get-Command "cargo-nextest" -ErrorAction SilentlyContinue) {
-                Invoke-Step "cargo nextest run --workspace" {
-                    cargo nextest run --workspace --status-level fail --success-output final
-                }
-            } else {
-                Invoke-Step "cargo test --workspace" {
-                    cargo test --workspace
-                }
-            }
-        }
-
-        $buildGit = Get-SourceGitInfo -RootDir $RepoRoot -IsRepo $HasCargoToml -TrackedOnly
-        $prevBuildSha = $env:AGYRS_BUILD_GIT_SHA
-        $prevBuildDirty = $env:AGYRS_BUILD_GIT_DIRTY
-        $injectedBuildSha = $false
-        $injectedBuildDirty = $false
+        $buildOverrides = @{}
         try {
-            if (-not $prevBuildSha -and $buildGit.git_sha) {
-                $env:AGYRS_BUILD_GIT_SHA = $buildGit.git_sha
-                $injectedBuildSha = $true
-            }
-            if (-not $prevBuildDirty -and $null -ne $buildGit.git_dirty) {
-                $env:AGYRS_BUILD_GIT_DIRTY = if ($buildGit.git_dirty) { "true" } else { "false" }
-                $injectedBuildDirty = $true
+            Set-BuildSnapshot -RootDir $RepoRoot -Previous $buildOverrides -TrackedOnly
+            if (-not $SkipChecks) {
+                Invoke-Step "cargo clippy --workspace --all-targets -- -D warnings" {
+                    cargo clippy --workspace --all-targets -- -D warnings
+                }
+                if (Get-Command "cargo-nextest" -ErrorAction SilentlyContinue) {
+                    Invoke-Step "cargo nextest run --workspace" {
+                        cargo nextest run --workspace --status-level fail --success-output final
+                    }
+                } else {
+                    Invoke-Step "cargo test --workspace" {
+                        cargo test --workspace
+                    }
+                }
             }
             Invoke-Step "cargo build --release -p agyrs-app" {
                 cargo build --release -p agyrs-app
             }
         } finally {
-            if ($injectedBuildSha) {
-                Remove-Item Env:AGYRS_BUILD_GIT_SHA -ErrorAction SilentlyContinue
-            }
-            if ($injectedBuildDirty) {
-                Remove-Item Env:AGYRS_BUILD_GIT_DIRTY -ErrorAction SilentlyContinue
-            }
+            Restore-EnvironmentOverrides $buildOverrides
         }
     }
 

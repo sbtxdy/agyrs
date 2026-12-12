@@ -24,7 +24,7 @@ pwsh -File scripts/check.ps1 l3 -WithE2e
 
 For a quick feedback loop, `pwsh -File scripts/check.ps1 fast agyrs-edits -Compact` runs just the crate's unit tests (binary tests for bin-only crates). `l1 <crate>` adds `cargo check`; `l2 <crate>` runs lint, all crate tests, formatting and repository guards. Neither replaces the L3 delivery checks.
 
-Build steps in one check run share the starting Git SHA and dirty state. Explicit `AGYRS_BUILD_GIT_SHA` / `AGYRS_BUILD_GIT_DIRTY` overrides take precedence. With both values supplied, the build script no longer tracks mutable Git files as compiler inputs. Start another check after editing; plain Cargo builds still probe Git by default.
+`check.ps1` and source builds in `sync-plugin.ps1` capture the Git SHA and dirty state before the first Cargo step. Clippy, tests and the release build share that snapshot, so a Git index refresh cannot invalidate those compiler inputs mid-run. Checks include untracked files; sync builds count only tracked changes. Explicit `AGYRS_BUILD_GIT_SHA` / `AGYRS_BUILD_GIT_DIRTY` overrides take precedence. Start another run after editing; plain Cargo builds still probe Git by default.
 
 ## License
 

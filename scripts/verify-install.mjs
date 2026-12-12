@@ -394,13 +394,13 @@ function parseWorkspaceVersion(cargoToml) {
 function getRepoGitState(repoRoot) {
   const out = { git_sha: null, git_dirty: null };
   try {
-    const sha = execFileSync("git", ["-C", repoRoot, "rev-parse", "--short=12", "HEAD"], {
+    const sha = execFileSync("git", ["--no-optional-locks", "-C", repoRoot, "rev-parse", "--short=12", "HEAD"], {
       encoding: "utf8",
       timeout: 5_000,
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
     if (sha) out.git_sha = sha;
-    const status = execFileSync("git", ["-C", repoRoot, "status", "--porcelain"], {
+    const status = execFileSync("git", ["--no-optional-locks", "-C", repoRoot, "status", "--porcelain"], {
       encoding: "utf8",
       timeout: 5_000,
       stdio: ["ignore", "pipe", "ignore"],

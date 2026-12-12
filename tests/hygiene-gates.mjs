@@ -62,6 +62,7 @@ test("required Node steps reject skipped-only or missing summaries and report pa
   fs.mkdirSync(path.join(dir, "tests"));
   const runner = path.join(dir, "scripts", "check.ps1");
   fs.copyFileSync(path.join(REPO_ROOT, "scripts", "check.ps1"), runner);
+  fs.copyFileSync(path.join(REPO_ROOT, "scripts", "build-snapshot.ps1"), path.join(dir, "scripts", "build-snapshot.ps1"));
   fs.writeFileSync(path.join(dir, "scripts", "check-hygiene.mjs"), 'console.log("fixture hygiene")');
   const suite = path.join(dir, "tests", "hygiene-gates.mjs");
   fs.writeFileSync(suite, 'import test from "node:test";\ntest.skip("optional", () => {});\n');
@@ -97,7 +98,8 @@ test("required Node steps reject skipped-only or missing summaries and report pa
     $env:AGYRS_BUILD_GIT_DIRTY = $null
     function git {
       if ($args[0] -ne '--no-optional-locks') { throw 'unexpected Git write' }
-      if ($args[1] -eq 'rev-parse') { 'abcd1234abcd' } else { ' M fixture' }
+      if ($args -contains '--untracked-files=no') { throw 'check must include untracked files' }
+      if ($args -contains 'rev-parse') { 'abcd1234abcd' } else { ' M fixture' }
       $global:LASTEXITCODE = 0
     }
     function cargo-nextest {}
@@ -107,7 +109,7 @@ test("required Node steps reject skipped-only or missing summaries and report pa
       $global:LASTEXITCODE = 0
     }
     & ./scripts/check.ps1 fast fake-crate -Compact
-    if ($env:AGYRS_BUILD_GIT_SHA -or $env:AGYRS_BUILD_GIT_DIRTY) { throw 'snapshot leaked' }
+    if ($null -ne $env:AGYRS_BUILD_GIT_SHA -or $null -ne $env:AGYRS_BUILD_GIT_DIRTY) { throw 'snapshot leaked' }
     exit $LASTEXITCODE
   `], 0, /PASS check\.ps1 fast\(fake-crate\) \(1 steps,/);
 
@@ -134,6 +136,59 @@ test("required Node steps reject skipped-only or missing summaries and report pa
     "-Command",
     "function cargo-nextest {}; function cargo { $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
   ], 4, /missing Rust test summary/);
+});
+
+test("plugin sync shares one tracked Git snapshot across checks and build and restores the caller", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-sync-snapshot-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(dir, "scripts"));
+  fs.mkdirSync(path.join(dir, "plugin"));
+  for (const file of ["Cargo.toml", "plugin/mcp_config.template.json", "scripts/sync-plugin.ps1", "scripts/build-snapshot.ps1"]) {
+    fs.copyFileSync(path.join(REPO_ROOT, file), path.join(dir, file));
+  }
+  const run = spawnSync("pwsh", ["-NoProfile", "-Command", `
+    $ErrorActionPreference = 'Stop'
+    $env:AGYRS_BUILD_GIT_SHA = $null
+    $env:AGYRS_BUILD_GIT_DIRTY = $null
+    function git {
+      if ($args[0] -ne '--no-optional-locks') { throw 'Git may update the index' }
+      $global:LASTEXITCODE = 0
+      if ($args -contains 'rev-parse') { $calls.Add('sha'); return 'abcd1234abcd' }
+      if ($args -notcontains 'status' -or $args -notcontains '--untracked-files=no') { throw 'unexpected status' }
+      $calls.Add('dirty')
+    }
+    function cargo-nextest {}
+    function cargo {
+      $calls.Add($args[0])
+      if ($env:AGYRS_BUILD_GIT_SHA -ne $expectedSha -or $env:AGYRS_BUILD_GIT_DIRTY -ne $expectedDirty) {
+        throw "missing or changed snapshot at $($args[0])"
+      }
+      $global:LASTEXITCODE = if ($args[0] -eq $failAt) { 17 } else { 0 }
+    }
+    function Test-Sync($failAt, $expectedSha, $expectedDirty, $expectedCalls, [switch]$SkipChecks) {
+      $calls = [Collections.Generic.List[string]]::new()
+      $beforeSha = $env:AGYRS_BUILD_GIT_SHA
+      $beforeDirty = $env:AGYRS_BUILD_GIT_DIRTY
+      try {
+        & ./scripts/sync-plugin.ps1 -HostTarget Antigravity -PluginDir ./out -SkipChecks:$SkipChecks -NoReload
+        throw 'unexpected installation'
+      } catch {
+        $expectedError = if ($failAt) { "Step failed (17): cargo $failAt*" } else { 'Expected release binary not found:*' }
+        if ($_.Exception.Message -notlike $expectedError) { throw }
+      }
+      if (($calls -join ',') -ne $expectedCalls) { throw "unexpected calls: $calls" }
+      if ($beforeSha -cne $env:AGYRS_BUILD_GIT_SHA -or $beforeDirty -cne $env:AGYRS_BUILD_GIT_DIRTY) { throw 'snapshot leaked' }
+    }
+    Test-Sync '' 'abcd1234abcd' 'false' 'sha,dirty,clippy,nextest,build'
+    Test-Sync 'nextest' 'abcd1234abcd' 'false' 'sha,dirty,clippy,nextest'
+    Test-Sync '' 'abcd1234abcd' 'false' 'sha,dirty,build' -SkipChecks
+    $env:AGYRS_BUILD_GIT_SHA = 'custom-sha'
+    $env:AGYRS_BUILD_GIT_DIRTY = 'yes'
+    Test-Sync '' 'custom-sha' 'yes' 'build' -SkipChecks
+    exit 0
+  `], { cwd: dir, env: buildIsolatedEnv(path.join(dir, "state")), encoding: "utf8" });
+  if (run.error) throw run.error;
+  assert.equal(run.status, 0, run.stdout + run.stderr);
 });
 
 test("Inspect-StepSummary enforces RequirePattern when present", t => {
