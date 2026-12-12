@@ -141,6 +141,20 @@ struct SymbolQuery<'a> {
     raw_target: &'a str,
 }
 
+impl<'a> SymbolQuery<'a> {
+    fn new(raw_target: &'a str) -> Self {
+        let top_level = parse_top_level_target(raw_target);
+        let (parent, member) =
+            top_level.map_or_else(|| split_qualified_symbol(raw_target), |top| (None, top));
+        Self {
+            top_level,
+            parent,
+            member,
+            raw_target,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct OutlineMatch {
     ancestors: Vec<String>,
@@ -236,6 +250,12 @@ fn collect_best_outline_matches(
     matches
 }
 
+pub(crate) fn has_definition(symbols: &[OutlineSymbol], target: &str) -> bool {
+    collect_best_outline_matches(symbols, SymbolQuery::new(target))
+        .iter()
+        .any(|item| decl_kind_rank(&item.kind) == 2)
+}
+
 fn format_candidate_qualified_name(
     m: &OutlineMatch,
     sep: &str,
@@ -312,10 +332,12 @@ fn format_ambiguity_error(
     msg
 }
 
-fn outline_short_member(sym_name: &str) -> &str {
+pub(crate) fn outline_short_member(sym_name: &str) -> &str {
     split_go_receiver_method(sym_name)
         .map(|(_, m)| m)
-        .unwrap_or_else(|| strip_generics(split_qualified_symbol(sym_name).1))
+        .unwrap_or_else(|| {
+            strip_generics(split_qualified_symbol(sym_name.trim_start_matches("::")).1)
+        })
 }
 
 fn collect_symbols_for_line<'a>(
@@ -403,9 +425,31 @@ pub(crate) fn masked_source(file: &Path, source: &str) -> Vec<String> {
     mask_non_code_lines(file, &lines, lines.len())
 }
 
+fn before_type_arguments(prefix: &str) -> Option<&str> {
+    let Some(args) = prefix.strip_suffix('>') else {
+        return Some(prefix);
+    };
+    let mut depth = 1;
+    for (offset, ch) in args.char_indices().rev() {
+        match ch {
+            '>' if !args[..offset].ends_with(['-', '=']) => depth += 1,
+            '<' if depth == 1 => {
+                let callee = &args[..offset];
+                return Some(callee.strip_suffix("::").unwrap_or(callee));
+            }
+            '<' => depth -= 1,
+            ';' => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
 pub(crate) fn call_tokens(line: &str) -> impl Iterator<Item = (usize, &str)> {
     line.match_indices('(').filter_map(|(index, _)| {
         let prefix = line[..index].trim_end();
+        let prefix = prefix.strip_suffix("?.").unwrap_or(prefix);
+        let prefix = before_type_arguments(prefix)?;
         let prefix = prefix.strip_suffix("?.").unwrap_or(prefix);
         let prefix = prefix.strip_suffix('!').unwrap_or(prefix);
         let before =
@@ -541,18 +585,10 @@ pub(crate) fn resolve_pos0(
         "Error: provide either 1-based 'line' (with optional 0-based 'character') or 'symbol'."
             .to_string()
     })?;
-    let top_level = parse_top_level_target(sym);
-    let (parent, member) = top_level.map_or_else(|| split_qualified_symbol(sym), |top| (None, top));
+    let query = SymbolQuery::new(sym);
+    let (parent, member) = (query.parent, query.member);
     let ast_symbols = analyzer.extract_symbols_from_str(file, content);
-    let matches = collect_best_outline_matches(
-        &ast_symbols,
-        SymbolQuery {
-            top_level,
-            parent,
-            member,
-            raw_target: sym,
-        },
-    );
+    let matches = collect_best_outline_matches(&ast_symbols, query);
     let masked_lines = mask_non_code_lines(file, &lines, lines.len());
 
     if matches.len() > 1 {
@@ -572,7 +608,7 @@ pub(crate) fn resolve_pos0(
         }
     }
 
-    if top_level.is_some() && !ast_symbols.is_empty() {
+    if query.top_level.is_some() && !ast_symbols.is_empty() {
         return Err(format!(
             "Error: top-level symbol '{sym}' not found in '{}'; pass explicit 1-based 'line' and 0-based 'character'.",
             file.display()

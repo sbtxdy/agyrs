@@ -80,6 +80,7 @@ async fn verify_delta_binds_to_checkpoint_command_workspace_session_and_source()
         .await
         .expect("next");
     let expected = delta::Summary {
+        verify: "failed".into(),
         new: 1,
         resolved: 1,
         existing: 1,
@@ -4033,6 +4034,7 @@ async fn verify_delta_snapshot_respects_gitignore_hidden_subdirs_and_skips_symli
     assert_eq!(
         summary,
         delta::Summary {
+            verify: "passed".into(),
             new: 0,
             resolved: 1,
             existing: 0,

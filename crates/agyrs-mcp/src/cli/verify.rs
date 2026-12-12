@@ -16,6 +16,8 @@ use agyrs_verify::StandaloneVerifyConfig;
 #[derive(clap::Parser)]
 struct DeltaArgs {
     #[arg(long)]
+    no_ipc: bool,
+    #[arg(long)]
     cwd: Option<String>,
     #[arg(long)]
     session_id: Option<String>,
@@ -35,14 +37,37 @@ pub(super) async fn run_delta_cli(args: &[String]) -> Result<CliOutcome, CliOutc
         ));
     };
     let cwd = resolve_cli_cwd(cli.cwd.as_deref(), None)?;
-    let payload = serde_json::json!({"session_id":cli.session_id,"checkpoint":cli.checkpoint,"baseline":cli.baseline});
-    let mut out = crate::verify_delta::run(payload, &cwd, None).await;
+    let session = cli.session_id.or_else(environment_session);
+    let mut payload = serde_json::Map::new();
+    super::options::insert_opt(&mut payload, "session_id", session);
+    super::options::insert_opt(&mut payload, "checkpoint", cli.checkpoint);
+    super::options::insert_opt(&mut payload, "baseline", cli.baseline);
+    let cfg = agyrs_core::ToolRuntimeConfig::default();
+    let mut out = match crate::ipc::client::try_forward_tool(
+        "verify_delta",
+        &payload,
+        &cwd,
+        cfg.inline_max_bytes,
+        cfg.call_timeout_secs,
+        cli.no_ipc,
+    )
+    .await
+    {
+        Some(output) => output,
+        None => crate::verify_delta::run(payload.into(), &cwd, None).await,
+    };
     if cli.json
         && let Some(data) = &out.structured_content
     {
         out.text = data.to_string();
     }
     Ok(CliOutcome::from_tool_output(out))
+}
+
+fn environment_session() -> Option<String> {
+    std::env::var("AGYRS_SESSION_ID")
+        .ok()
+        .filter(|id| !id.trim().is_empty())
 }
 
 pub(crate) async fn run_verify_cli(args: &[String]) -> Result<CliOutcome, CliOutcome> {
@@ -55,6 +80,7 @@ pub(super) async fn run_verify_cli_with_services(
 ) -> Result<CliOutcome, CliOutcome> {
     let mut cwd: Option<String> = None;
     let mut record = false;
+    let mut no_ipc = false;
     let mut session_id = None;
     let mut timeout_sec = DEFAULT_VERIFY_TIMEOUT_SEC;
     let mut max_chars = DEFAULT_VERIFY_MAX_CHARS;
@@ -75,6 +101,7 @@ pub(super) async fn run_verify_cli_with_services(
             }
             "--cwd" => cwd = Some(take_value(args, &mut i, inline_val, "--cwd")?),
             "--record" if inline_val.is_none() => record = true,
+            "--no-ipc" if inline_val.is_none() => no_ipc = true,
             "--session-id" => session_id = Some(take_value(args, &mut i, inline_val, flag)?),
             "-t" | "--timeout" => {
                 timeout_sec = take_int_flag(args, &mut i, inline_val, flag, 1, 3_600)?;
@@ -135,6 +162,24 @@ pub(super) async fn run_verify_cli_with_services(
     }
     let command = join_shell_tokens(&cmd_parts);
     let base_cwd = resolve_cli_cwd(cwd.as_deref(), None)?;
+    if record && session_id.is_none() && environment_session().is_none() && !no_ipc {
+        let mut scope = serde_json::Map::new();
+        scope.insert("_recording_scope".into(), true.into());
+        if let Some(output) = crate::ipc::client::try_forward_tool(
+            "verify_delta",
+            &scope,
+            &base_cwd,
+            max_bytes,
+            2,
+            false,
+        )
+        .await
+            && !output.is_error
+            && !output.text.trim().is_empty()
+        {
+            session_id = Some(output.text);
+        }
+    }
     if !max_bytes_explicit {
         max_bytes = max_bytes
             .max(max_chars.saturating_add(512))

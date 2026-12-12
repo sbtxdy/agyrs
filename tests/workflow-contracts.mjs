@@ -11,6 +11,7 @@ import { NativeStdioMcpClient } from './shell-blackbox/client.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const executable = resolve(process.env.AGYRS_UNIFIED_BIN || join(root, 'target/release/agyrs.exe'))
+assert.ok(existsSync(executable), `Build the worktree binary or set AGYRS_UNIFIED_BIN: ${executable}`)
 const defaultBudget = 9800
 
 function scratch(parent) {
@@ -45,6 +46,7 @@ async function workspace(context, { wireLimit = defaultBudget, layout } = {}) {
   }
   if (layout) mkdirSync(join(cwd, '.git'))
   const env = buildIsolatedEnv(state.path, {
+    AGYRS_HOST_PROFILE: null,
     AGYRS_MAX_INLINE_BYTES: String(wireLimit), AGYRS_LSP_DISABLE: '1', AGYRS_HOT_RELOAD: '0',
     AGYRS_INDEX_DISK_CACHE: '1',
   })
@@ -131,6 +133,16 @@ test('read CLI and MCP agree on the documented minimum character budget', async 
   }
   assert.match(await call('read_slices', { slices, max_chars: 63 }, true), /max_chars.*64/)
   assert.match(cli(['read', 'a.txt', '--no-ipc', '--max-chars', '63'], 2), /max_chars.*64/)
+})
+
+test('semantic CLI rejects misplaced flags and invalid budgets as usage errors', async context => {
+  const { cli } = await workspace(context)
+  for (const command of ['inspect', 'trace', 'code-actions']) {
+    assert.match(cli([command, '--max-chars', '63'], 2), /max_chars.*64/)
+  }
+  assert.match(cli(['inspect', '--dry-run'], 2), /dry-run/)
+  assert.match(cli(['code-actions', '--warmup'], 2), /warmup/)
+  assert.match(cli(['code-actions', '--session-id', 'dev', '--max-chars', '63'], 2), /max_chars.*64/)
 })
 
 test('analysis defaults and bounds match real CLI, MCP, help and skill examples', async context => {

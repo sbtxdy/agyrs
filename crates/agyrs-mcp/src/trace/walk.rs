@@ -52,7 +52,7 @@ struct Evidence<'graph> {
     graph: &'graph Graph,
     files: HashMap<String, usize>,
     locations: HashMap<(usize, usize, usize, bool), usize>,
-    remaining: usize,
+    remaining: Option<usize>,
     issues: BTreeSet<&'static str>,
     semantic: bool,
 }
@@ -86,7 +86,7 @@ impl<'graph> Evidence<'graph> {
             graph,
             files,
             locations,
-            remaining: LSP_REQUESTS,
+            remaining: request.semantic.then_some(LSP_REQUESTS),
             issues,
             semantic: false,
         }
@@ -106,14 +106,13 @@ impl<'graph> Evidence<'graph> {
         manager: &LspManager,
     ) -> BTreeSet<usize> {
         let mut targets = BTreeSet::new();
-        if !request.semantic {
+        let Some(remaining) = self.remaining.take() else {
             return targets;
-        }
-        if self.remaining == 0 {
+        };
+        if remaining == 0 {
             self.issues.insert("Call Hierarchy budget exhausted");
             return targets;
         }
-        self.remaining -= 1;
         let function = &self.graph.functions[index];
         let source = &self.graph.sources[function.file];
         let def = &function.definition;
@@ -131,6 +130,7 @@ impl<'graph> Evidence<'graph> {
         );
         match tokio::time::timeout(timeout, query).await {
             Ok(Ok(hierarchy)) => {
+                self.remaining = Some(remaining - 1);
                 self.semantic = true;
                 if hierarchy.partial {
                     self.issues.insert("incomplete Call Hierarchy response");
@@ -147,13 +147,13 @@ impl<'graph> Evidence<'graph> {
             Ok(Err(LspError::Disabled)) => {
                 self.issues.insert("LSP disabled; static fallback");
             }
+            Ok(Err(LspError::Timeout { .. })) | Err(_) => {
+                self.issues
+                    .insert("Call Hierarchy timed out; static fallback");
+            }
             Ok(Err(_)) => {
                 self.issues
                     .insert("Call Hierarchy unavailable; static fallback");
-            }
-            Err(_) => {
-                self.issues
-                    .insert("Call Hierarchy timed out; static fallback");
             }
         }
         targets

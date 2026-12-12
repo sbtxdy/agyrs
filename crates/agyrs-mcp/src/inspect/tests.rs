@@ -79,6 +79,84 @@ async fn symbol_and_call_site_share_static_body_grouped_callers_and_tier_one() {
 }
 
 #[tokio::test]
+async fn go_receiver_method_resolves_locally_and_at_a_cross_file_site() {
+    use agyrs_lsp::{InspectionSite, LspInspection};
+
+    let fixture = Fixture::new();
+    let server = fixture.0.join("server.go");
+    fs::write(
+        &server,
+        "package demo\ntype Server struct{}\nfunc (s *Server) Start() {}\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.0.join("client.go"),
+        "package demo\ntype Client struct{}\nfunc (c *Client) Start() {}\nfunc run(s *Server) {\n s.Start()\n}\n",
+    )
+    .unwrap();
+    let out = disabled(fixture.ctx(), json!({"path":"server.go", "line":3}))
+        .await
+        .unwrap();
+    assert!(out.contains("[static] Definition server.go:3-3"), "{out}");
+
+    let context = fixture.ctx();
+    let target = context
+        .resolve(serde_json::from_value(json!({"path":"client.go", "line":5})).unwrap())
+        .unwrap();
+    let out = context
+        .report(
+            target,
+            Ok(LspInspection {
+                server: "mock".into(),
+                definitions: Ok(Some(vec![InspectionSite::from_utf16(server, 2, 17)])),
+                hover: Ok(None),
+                implementations: Ok(None),
+                references: Ok(None),
+            }),
+        )
+        .unwrap();
+    assert!(out.contains("[semantic] Definition server.go:3-3"), "{out}");
+}
+
+#[tokio::test]
+async fn turbofish_call_site_and_definition_share_callers() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("src/generic.rs"),
+        "pub fn parse<T>() {}\nfn wrapper() {\n    parse::<Vec<u32>>();\n}\n",
+    )
+    .unwrap();
+    for request in [
+        json!({"path":"src/generic.rs", "symbol":"parse"}),
+        json!({"path":"src/generic.rs", "line":3}),
+    ] {
+        let out = disabled(fixture.ctx(), request).await.unwrap();
+        assert!(
+            out.contains("[static] Definition src/generic.rs:1-1"),
+            "{out}"
+        );
+        assert!(out.contains("src/generic.rs:2 wrapper (L3)"), "{out}");
+    }
+}
+
+#[test]
+fn generic_calls_preserve_byte_columns_and_skip_declarations() {
+    use crate::lsp_pos::call_tokens;
+
+    for source in ["π.parse<T>()", "π.parse?.<Map<A, B>>()", "π.parse::<T>()"] {
+        assert_eq!(call_tokens(source).collect::<Vec<_>>(), [(3, "parse")]);
+    }
+    for source in [
+        "fn parse<T>()",
+        "function parse<T>()",
+        "a < b > (c)",
+        "x > (y)",
+    ] {
+        assert_eq!(call_tokens(source).next(), None, "{source}");
+    }
+}
+
+#[tokio::test]
 async fn ambiguous_call_site_and_workspace_require_disambiguation() {
     let fixture = Fixture::new();
     let sibling = Fixture::new();

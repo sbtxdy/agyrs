@@ -175,6 +175,9 @@ pub(crate) fn extract_abs_targets_for_tool(
         "trace" => ["path", "to_path"]
             .into_iter()
             .filter_map(|key| args.get(key))
+            .filter(|value| {
+                !value.is_null() && !matches!(value, Value::String(raw) if raw.trim().is_empty())
+            })
             .map(|value| normalize_abs_target(Some(value)))
             .collect::<Option<Vec<_>>>()
             .filter(|paths| !paths.is_empty()),
@@ -292,4 +295,24 @@ pub(crate) fn extract_candidate_roots_for_tool(
         out.push(root.to_path_buf());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn trace_root_keeps_absolute_source_when_destination_is_unset() {
+        let source = std::env::temp_dir().join("source.rs");
+        let extract = |destination: Value| {
+            let args = json!({"path": source, "to_path": destination});
+            extract_abs_targets_for_tool("trace", args.as_object().unwrap())
+        };
+        for destination in [Value::Null, json!("  ")] {
+            assert_eq!(extract(destination), Some(vec![source.clone()]));
+        }
+        assert_eq!(extract(json!("relative.rs")), None);
+        assert_eq!(extract(json!(false)), None);
+    }
 }

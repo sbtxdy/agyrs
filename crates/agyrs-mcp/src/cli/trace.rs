@@ -67,6 +67,7 @@ pub(super) async fn run_trace_cli(
     }
     common.raise_default_max_bytes_for_json_max_chars(&payload);
     insert_opt(&mut payload, "max_chars", common.max_chars);
+    super::options::validate_lsp_budget(&payload)?;
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let cfg = common.runtime_config();
     if let Some(out) = try_forward_cli_ipc("trace", &mut payload, &cwd, &cfg, common.no_ipc).await {

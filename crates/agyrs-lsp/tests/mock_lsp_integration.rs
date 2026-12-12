@@ -3959,10 +3959,31 @@ function handleMsg(msg) {
     const origin = { line: 0, character: 0 };
     if (uri.endsWith("/empty.ts")) {
       const doc = docs.get(uri);
+      const change = { range: { start: origin, end: origin }, newText: "bad" };
       send({
         jsonrpc: "2.0",
         id: msg.id,
         result: [
+          {
+            title: "Stale version",
+            kind: "quickfix",
+            edit: { documentChanges: [{ textDocument: { uri, version: doc.version + 1 }, edits: [change] }] },
+          },
+          {
+            title: "Only touches sibling",
+            kind: "quickfix",
+            edit: { changes: { [baseDirUri + "/bad.ts"]: [change] } },
+          },
+          {
+            title: "Missing sibling",
+            kind: "quickfix",
+            edit: { changes: { [uri]: [change], [baseDirUri + "/missing.ts"]: [change] } },
+          },
+          {
+            title: "Non-file URI",
+            kind: "quickfix",
+            edit: { changes: { "untitled:invalid": [change] } },
+          },
           {
             title: "Create sibling file",
             kind: "quickfix",

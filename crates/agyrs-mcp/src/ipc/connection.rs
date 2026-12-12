@@ -458,18 +458,23 @@ pub(crate) async fn handle_ipc_connection_with_session_hook<S>(
         }
         // Legacy v1 clients retry locally after *any* unsuccessful hello. A policy denial for a
         // write must reach the call response, where those clients honor fallback=false.
-        if let Some(tool_name) = first_obj.get("tool").and_then(Value::as_str)
+        let requested_tool = first_obj.get("tool").and_then(Value::as_str);
+        if let Some(tool_name) = requested_tool
             && tool_name != "apply_edits"
             && (!is_forwardable_tool(tool_name) || !server.has_ipc_tool(tool_name))
         {
             let _ = write_ndjson_value(&mut write_half, &unavailable_tool(tool_name)).await;
             return;
         }
+        let can_apply = match requested_tool {
+            Some(tool @ ("code_actions" | "rename_symbol")) => server.has_tool(tool),
+            _ => server.has_tool("apply_edits"),
+        };
         if write_ndjson_value(
             &mut write_half,
             &json!({
                 "v": IPC_PROTOCOL_VERSION, "ok": true,
-                "can_apply": server.has_tool("apply_edits") || (first_obj.get("tool").and_then(Value::as_str) == Some("code_actions") && server.has_tool("code_actions")),
+                "can_apply": can_apply,
                 "can_verify": server.command_execution_allowed(),
             }),
         )

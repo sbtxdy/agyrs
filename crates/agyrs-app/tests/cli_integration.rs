@@ -2175,6 +2175,64 @@ fn cli_json_max_chars_raises_default_max_bytes_across_read_tools() {
 }
 
 #[test]
+fn rename_only_ipc_accepts_rename_and_respects_cli_directory_policy() {
+    use std::time::{Duration, Instant};
+
+    let workspace = TempDirGuard::new("rename-only");
+    let state = TempDirGuard::new("rename-ipc");
+    let mut host = sandboxed_bin_cmd(state.path())
+        .args(["mcp", "--ipc", "--tools", "rename_symbol"])
+        .current_dir(workspace.path())
+        .env_remove("AGYRS_NO_IPC")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let discovery = state.path().join(format!("ipc/session-{}.json", host.id()));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !discovery.is_file() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(discovery.is_file());
+    let rename = |policy: Option<&str>| {
+        let mut command = sandboxed_bin_cmd(state.path());
+        command
+            .current_dir(workspace.path())
+            .env_remove("AGYRS_NO_IPC")
+            .env_remove("AGYRS_READ_ONLY_DIRS")
+            .env_remove("AGYRS_WRITABLE_DIRS")
+            .args([
+                "rename-symbol",
+                "missing.rs",
+                "new_name",
+                "--verify",
+                "echo skip",
+                "--verify-shell",
+                "invalid",
+            ]);
+        if let Some(key) = policy {
+            command.env(key, workspace.path());
+        }
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        format!("{}{}", stdout_str(&output), stderr_str(&output))
+    };
+    let forwarded = rename(None);
+    assert!(
+        forwarded.contains("Command execution is disabled"),
+        "{forwarded}"
+    );
+    for key in ["AGYRS_READ_ONLY_DIRS", "AGYRS_WRITABLE_DIRS"] {
+        let local = rename(Some(key));
+        assert!(local.contains("invalid verify_shell"), "{key}: {local}");
+    }
+    drop(host.stdin.take());
+    let output = host.wait_with_output().unwrap();
+    assert!(output.status.success(), "{}", stderr_str(&output));
+}
+
+#[test]
 fn local_apply_with_dir_policy_notifies_resident_ipc_cache() {
     use std::time::{Duration, Instant};
 
@@ -3735,6 +3793,28 @@ fn run_sandboxed_with_stdin(sandbox: &Path, args: &[&str], stdin_bytes: &[u8]) -
         .write_all(stdin_bytes)
         .expect("write stdin");
     child.wait_with_output().expect("wait child")
+}
+
+#[test]
+fn hook_relative_read_only_dirs_follow_nested_cwd() {
+    let workspace = TempDirGuard::new("hook-nested-cwd");
+    let repo = workspace.path().join("child");
+    let cwd = repo.join("src");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(cwd.join("generated")).unwrap();
+    let payload = json!({
+        "workspacePaths": [workspace.path()], "cwd": cwd,
+        "toolCall": {"name":"write_file", "args":{"path":"generated/file.txt"}}
+    });
+    let result = run_bin_with_env(
+        &["hook-pre-tool"],
+        Some(workspace.path()),
+        Some(payload.to_string().as_bytes()),
+        &[("AGYRS_READ_ONLY_DIRS", "generated")],
+        &[],
+    );
+    let reply: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(reply["decision"], "deny", "{reply}");
 }
 
 #[test]

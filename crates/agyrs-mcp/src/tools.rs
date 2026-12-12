@@ -68,9 +68,21 @@ impl ToolSpec {
                 "openWorldHint".to_string(),
                 Value::Bool(command_execution_allowed),
             );
-            if !command_execution_allowed && self.name == "apply_edits" {
-                def["inputSchema"]["properties"]["format"]["description"] =
-                    json!("Unavailable without command execution permission.");
+            if !command_execution_allowed {
+                if self.name == "apply_edits" {
+                    def["description"] = json!(format!(
+                        "Atomic CAS on one snapshot, disjoint hunks[] and symbol edits or patch. Format and verify unavailable. {inline_max_bytes}B max."
+                    ));
+                    def["inputSchema"]["properties"]["format"]["description"] =
+                        json!("Unavailable without command execution permission.");
+                }
+                if let Some(properties) = def["inputSchema"]["properties"].as_object_mut() {
+                    for (name, field) in properties {
+                        if name.contains("verify") {
+                            field["description"] = json!("Unavailable in this profile.");
+                        }
+                    }
+                }
             }
         }
         def
@@ -120,6 +132,10 @@ async fn dispatch_tool(
             run_batch_search_with_cancel(args, &cwd, cfg, ctx.analyzer, ctx.call.cancel).await
         }
         "verify_delta" => {
+            if !ctx.call.mcp_response && args.get("_recording_scope") == Some(&Value::Bool(true)) {
+                let root = agyrs_core::paths::canonicalize_best_effort(&cwd);
+                return ToolOutput::ok(agyrs_edits::resolve_session_id(&root, None));
+            }
             crate::verify_delta::run(args, &cwd, ctx.call.session_id.as_deref()).await
         }
         "trace" => {
@@ -171,6 +187,7 @@ async fn dispatch_tool(
                 ctx.analyzer,
                 ctx.edits,
                 ctx.call,
+                false,
             )
             .await
         }

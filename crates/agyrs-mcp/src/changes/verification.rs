@@ -47,6 +47,7 @@ pub(super) enum TestEvidence {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Summary {
+    pub verify: String,
     pub new: u64,
     pub resolved: u64,
     pub existing: u64,

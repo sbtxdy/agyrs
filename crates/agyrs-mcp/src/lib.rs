@@ -421,7 +421,6 @@ mod contract_snapshot_tests {
         std::fs::create_dir_all(&src_dir).expect("mkdir src");
         std::fs::write(&lib_rs, "pub fn cached_v1() -> i32 { 1 }\n").expect("write v1");
 
-        // Verify resolve_hook_post_tool_target resolves subrepo root when cwd is parent `work`.
         let hook_payload = json!({
             "cwd": work,
             "toolCall": { "args": { "file_path": lib_rs } }
@@ -429,7 +428,7 @@ mod contract_snapshot_tests {
         .to_string();
         let (resolved_ws, resolved_path) =
             resolve_hook_post_tool_target(&hook_payload).expect("resolve hook target");
-        assert_eq!(resolved_ws, repo_a);
+        assert_eq!(resolved_ws, work);
         assert_eq!(resolved_path, lib_rs);
 
         // Resident IPC server registers ONLY subrepo `work/repo-a`, NOT parent `work`.
@@ -498,7 +497,7 @@ mod contract_snapshot_tests {
 
         // Overwrite file on disk, then invalidate via parent `work` cwd.
         std::fs::write(&lib_rs, "pub fn updated_v2() -> i32 { 2 }\n").expect("write v2");
-        notify_external_writes_in_dir(&work, &[&lib_rs], Some(&ipc_dir)).await;
+        notify_external_writes_in_dir(&resolved_ws, &[&resolved_path], Some(&ipc_dir)).await;
 
         let fresh_read = try_forward_tool_in_dir(
             "read_slices",

@@ -356,6 +356,7 @@ impl Recording {
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
 pub struct Summary {
+    pub verify: String,
     pub new: usize,
     pub resolved: usize,
     pub existing: usize,
@@ -505,6 +506,7 @@ fn compare(
         baseline: Some(base.id.clone()),
         tests: current.tests.clone(),
         summary: Some(Summary {
+            verify: current.status.clone(),
             new: current.errors.len() - existing,
             resolved: base.errors.len() - existing,
             existing,

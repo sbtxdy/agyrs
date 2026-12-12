@@ -197,9 +197,6 @@ impl ActionContext<'_> {
         .map_err(|err| ToolOutput::err(format!("Error: LSP code actions failed: {err}")))?;
         let mut actions = Vec::with_capacity(candidates.len());
         for action in candidates {
-            for path in collect_plan_changed_paths(&action.plan.ops) {
-                agyrs_edits::check_read_only_path(self.cwd, &path, &[]).map_err(ToolOutput::err)?;
-            }
             let id = fingerprint(&action, &target.abs_path, target.pos0, &source_rev)?;
             actions.push((id, action));
         }
@@ -218,17 +215,26 @@ impl ActionContext<'_> {
                 self.cfg.inline_max_bytes,
             ));
         };
-        let Some((_, action)) = actions.into_iter().find(|(id, _)| id == &action_id) else {
+        let Some(selected) = actions.into_iter().find(|(id, _)| id == &action_id) else {
             return Err(ToolOutput::err(
                 "Error: stale or unavailable action_id; preview again.",
             ));
         };
+        if parsed.dry_run {
+            return Ok(preview(
+                &[selected],
+                parsed.max_chars.unwrap_or(MAX_LSP_CHARS),
+                self.cfg.inline_max_bytes,
+            ));
+        }
+        let (_, action) = selected;
         let paths = collect_plan_changed_paths(&action.plan.ops);
+        for path in &paths {
+            agyrs_edits::check_read_only_path(self.cwd, path, &[]).map_err(ToolOutput::err)?;
+        }
         let request = ApplyEditsRequest {
             edits: ops_to_edit_inputs(self.cwd, action.plan.ops),
             strict_rev: true,
-            dry_run: parsed.dry_run,
-            show_diff: parsed.dry_run,
             session_id: parsed.session_id,
             ..Default::default()
         };
@@ -236,7 +242,7 @@ impl ActionContext<'_> {
             .edits
             .apply_request_with_cancel(request, self.cwd, self.cfg, self.analyzer, &self.call)
             .await;
-        if !parsed.dry_run && output_mutated_disk(&result) {
+        if output_mutated_disk(&result) {
             LspManager::global().notify_paths_changed(&paths).await;
             if self.notify_external {
                 crate::ipc::client::notify_external_writes(self.cwd, &paths).await;
@@ -349,13 +355,29 @@ mod tests {
             }))
             .unwrap()
         };
-        let out = context()
-            .select(args(None, false), actions())
-            .await
-            .unwrap();
+        let blocked = root.join(".git/config");
+        let blocked_id = fingerprint(&action(&blocked), &source, (0, 0), "before").unwrap();
+        let mixed = || {
+            let mut candidates = actions();
+            candidates.push((blocked_id.clone(), action(&blocked)));
+            candidates
+        };
+        let out = context().select(args(None, false), mixed()).await.unwrap();
         assert!(out.text.contains("+import { greetUser }"));
         let receipt = out.structured_content.unwrap();
         assert_eq!(receipt["write"], "none");
+        assert_eq!(receipt["actions"].as_array().unwrap().len(), 2);
+        let preview_only = context()
+            .select(args(Some(&blocked_id), true), mixed())
+            .await
+            .unwrap();
+        assert_eq!(preview_only.structured_content.unwrap()["write"], "none");
+        let denied = context()
+            .select(args(Some(&blocked_id), false), mixed())
+            .await
+            .unwrap_err();
+        assert!(denied.text.contains(".git"), "{}", denied.text);
+        assert!(!blocked.exists());
         let id = receipt["actions"][0]["action_id"].as_str().unwrap();
         let stale = context()
             .select(args(Some(&"0".repeat(64)), false), actions())
@@ -384,7 +406,7 @@ mod tests {
         );
         fs::write(&source, original).unwrap();
         let applied = context()
-            .select(args(Some(id), false), actions())
+            .select(args(Some(id), false), mixed())
             .await
             .unwrap();
         assert!(!applied.is_error, "{}", applied.text);

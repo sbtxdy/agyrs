@@ -64,7 +64,7 @@ fn normalize_nextest_target(raw_target: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-pub(super) fn extract_nextest_normalized_target(raw: &str) -> Option<String> {
+pub(crate) fn extract_nextest_normalized_target(raw: &str) -> Option<String> {
     parse_nextest_fail_target(raw.trim()).map(normalize_nextest_target)
 }
 

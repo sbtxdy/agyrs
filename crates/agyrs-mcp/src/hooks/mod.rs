@@ -346,9 +346,11 @@ pub(crate) fn run_hook_pre_tool_sync(raw: &str, state_dir_override: Option<&Path
 
     let state_dir = resolve_safe_hook_state_dir(Some(&ctx.ws_root), state_dir_override);
     let extra_ro = if let Some(ref dir) = state_dir {
-        let mut policy_roots: Vec<&Path> = vec![ctx.ws_root.as_path()];
+        let mut policy_roots: Vec<&Path> = ctx.policy_roots.iter().map(PathBuf::as_path).collect();
         for r in &ctx.extra_roots {
-            policy_roots.push(r.as_path());
+            if !policy_roots.contains(&r.as_path()) {
+                policy_roots.push(r.as_path());
+            }
         }
         match policy::read_extra_read_only_dirs(dir, &policy_roots) {
             Ok(dirs) => dirs,
@@ -358,8 +360,10 @@ pub(crate) fn run_hook_pre_tool_sync(raw: &str, state_dir_override: Option<&Path
         Vec::new()
     };
 
-    if let Err(reason) = check_read_only_path(&ctx.ws_root, &ctx.target_path, &extra_ro) {
-        return json!({ "decision": "deny", "reason": reason }).to_string();
+    for root in &ctx.policy_roots {
+        if let Err(reason) = check_read_only_path(root, &ctx.target_path, &extra_ro) {
+            return json!({ "decision": "deny", "reason": reason }).to_string();
+        }
     }
 
     let Some(state_dir) = state_dir else {
@@ -963,6 +967,82 @@ mod tests {
         let pending = consume_truncated_pending(&state, &ctx).unwrap();
         assert_eq!(pending.conversation_id.as_deref(), Some("b"));
         assert!(consume_matching_pending(&state, Some("a"), Some("one"), &ws, &target).is_some());
+    }
+
+    #[tokio::test]
+    async fn nested_hook_uses_declared_workspace_for_notices_and_checkpoints() {
+        let sandbox = HookSandbox::new("nested");
+        let root = sandbox.0.join("work");
+        let repo = root.join("child");
+        let cwd = repo.join("src");
+        let state = sandbox.0.join("state");
+        let ipc = sandbox.0.join("no-server");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        let target = cwd.join("nested.rs");
+        fs::write(&target, "pub fn greet() {}\n").unwrap();
+        let payload = json!({
+            "workspacePaths": [root], "cwd": cwd, "conversationId": "nested",
+            "toolCall": {"name": "edit_file", "args": {"path": "nested.rs"}}
+        });
+        let truncated = format!(
+            r#"{{"workspacePaths":[{}],"cwd":{},"conversationId":"nested","toolCall":{{"args":{{"path":{},"body":"cut"#,
+            json!(root),
+            json!(cwd),
+            json!(target)
+        );
+        let context = payload::resolve_truncated_post_tool(&truncated).unwrap();
+        assert_eq!(context.ws_root, root);
+        assert_eq!(context.target_path, target);
+        assert_eq!(
+            run_hook_pre_tool_sync(&payload.to_string(), Some(&state)),
+            ALLOW_JSON
+        );
+        fs::write(&target, "pub fn greet(name: &str) {}\n").unwrap();
+        run_hook_post_tool_with(&truncated, Some(&ipc), Some(&state)).await;
+        let invocation = json!({"workspacePaths": [root], "conversationId": "nested"});
+        let notice =
+            run_hook_pre_invocation_with(&invocation.to_string(), Some(&ipc), Some(&state)).await;
+        assert!(notice.contains("greet [sig changed]"), "{notice}");
+        let checkpoint = agyrs_edits::run_checkpoint(
+            json!({"action": "diff", "target": "last", "session_id": "nested"}),
+            &root,
+            agyrs_core::ToolRuntimeConfig {
+                workspace_engine: Some(agyrs_core::workspace::WorkspaceEngine::global()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!checkpoint.is_error, "{}", checkpoint.text);
+        assert!(
+            checkpoint
+                .text
+                .replace('\\', "/")
+                .contains("child/src/nested.rs"),
+            "{}",
+            checkpoint.text
+        );
+
+        let mut nested = payload.clone();
+        nested["workspacePaths"] = json!([repo, root]);
+        let context = resolve_hook_context_from_value(&nested).unwrap();
+        assert_eq!(context.ws_root, repo);
+        assert_eq!(context.target_path, target);
+
+        let policy_path = state.join(format!("policy-{}.json", short_path_hash(&repo)));
+        write_json_atomic(&policy_path, &vec![cwd]).unwrap();
+        let relative: Value =
+            serde_json::from_str(&run_hook_pre_tool_sync(&payload.to_string(), Some(&state)))
+                .unwrap();
+        assert_eq!(relative["decision"], "deny");
+        let blocked = json!({
+            "workspacePaths": [root],
+            "toolCall": {"name": "edit_file", "args": {"path": target}}
+        });
+        let denied: Value =
+            serde_json::from_str(&run_hook_pre_tool_sync(&blocked.to_string(), Some(&state)))
+                .unwrap();
+        assert_eq!(denied["decision"], "deny");
     }
 
     #[tokio::test]

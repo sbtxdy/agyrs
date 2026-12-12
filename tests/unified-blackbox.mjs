@@ -863,6 +863,29 @@ test('resident function diffs and static call paths remain available in read-onl
   assert.doesNotMatch(text(diff), /fn start|fn end/)
 })
 
+test('record and verify-delta follow a registered workspace session without executing over IPC', options, async t => {
+  const { client, dir, state } = await trackedFixture(t, ['--ipc'])
+  const env = buildIsolatedEnv(state, { AGYRS_NO_IPC: '0', AGYRS_SESSION_ID: null })
+  const run = (args, input) => spawnSync(executable, args, { cwd: dir, env, input, encoding: 'utf8', windowsHide: true, timeout: 10000 })
+  await until(() => existsSync(join(state, 'ipc', `session-${client.proc.pid}.json`)), 5000, 'missing IPC discovery file')
+  const conversationId = 'verify-from-hooks'
+  const hook = run(['hook-pre-invocation'], JSON.stringify({ workspacePaths: [dir], conversationId, invocationNum: 0 }))
+  assert.equal(hook.status, 0, hook.stderr)
+  const record = () => run(['verify', '--record', '--', 'node', '--version'])
+  const first = record()
+  assert.equal(first.status, 0, first.stderr)
+  const initial = await call(client, 'verify_delta', { cwd: dir, session_id: conversationId })
+  assert.equal(initial.structuredContent?.state, 'first_run', text(initial))
+  assert.equal(record().status, 0)
+  const result = run(['verify-delta', '--json'])
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(JSON.parse(result.stdout).summary?.verify, 'passed')
+  const local = run(['verify-delta', '--json', '--no-ipc'])
+  assert.equal(JSON.parse(local.stdout).state, 'no_baseline')
+  const invalid = await call(client, 'verify_delta', { cwd: dir, _recording_scope: true })
+  assert.equal(invalid.isError, true)
+})
+
 test('verify_delta compares only recorded evidence across CLI and MCP, bound to session and checkpoint', options, async t => {
   const { client, dir, state } = await trackedFixture(t, ['--ipc'])
   const scope = { cwd: dir, session_id: 'delta-test' }
@@ -872,7 +895,7 @@ test('verify_delta compares only recorded evidence across CLI and MCP, bound to 
   writeFileSync(join(dir, 'check.cjs'), `
     const before = require('fs').readFileSync('subject.txt', 'utf8').startsWith('original')
     console.error('error[E01]: same\\n --> src/lib.rs:' + (before ? 1 : 2) + ':2')
-    console.error('error[E02]: ' + (before ? 'old' : 'new'))
+    console.error('FAIL [ 0.01s] (1/2) app tests::' + (before ? 'old' : 'new'))
     process.exit(1)
   `)
   const first = run('verify', '--record', '--session-id', scope.session_id, '--', command)
@@ -884,7 +907,7 @@ test('verify_delta compares only recorded evidence across CLI and MCP, bound to 
   const edited = await call(client, 'apply_edits', editRequest(dir, { ...scope, verify: command, verify_record: true }))
   assert.equal(edited.isError, false, text(edited))
   const delta = await call(client, 'verify_delta', { ...scope, checkpoint: 'start' })
-  assert.deepEqual(delta.structuredContent?.summary, { new: 1, resolved: 1, existing: 1, tests: 'unknown', complete: true }, text(delta))
+  assert.deepEqual(delta.structuredContent?.summary, { new: 1, resolved: 1, existing: 1, verify: 'failed', tests: 'unknown', complete: true }, text(delta))
   const changes = async () => (await call(client, 'changes', { ...scope, target: 'start' })).structuredContent
   assert.deepEqual((await changes()).verify_delta, delta.structuredContent.summary)
   for (const args of [['--profile', 'code'], ['--tools', 'changes'], ['--profile', 'code+verify']]) {
@@ -911,7 +934,12 @@ test('verify_delta compares only recorded evidence across CLI and MCP, bound to 
   assert.equal((await call(client, 'verify_delta', scope)).structuredContent.state, 'stale')
   assert.equal((await changes()).verify_delta, 'unavailable')
   const restricted = await connect(t, ['--profile', 'code+verify'], tmpdir(), {}, 'codex-mcp-client')
-  const names = (await restricted.client.listTools()).tools.map(tool => tool.name)
+  const restrictedTools = (await restricted.client.listTools()).tools
+  const names = restrictedTools.map(tool => tool.name)
+  for (const name of ['apply_edits', 'rename_symbol']) {
+    const properties = restrictedTools.find(tool => tool.name === name).inputSchema.properties
+    assert.match(properties.verify.description, /unavailable/i)
+  }
   assert.ok(names.includes('verify_delta') && !names.some(name => /^(exec|job_|verify$)/.test(name)))
   const rejected = await call(restricted.client, 'verify_delta', { cwd: restricted.dir, command: 'echo nope' })
   assert.equal(rejected.isError, true)

@@ -79,7 +79,11 @@ pub fn observe(executed: &ExecutedVerify, truncated: bool) -> Observation {
             {
                 continue;
             }
-            if let Some(name) = TEST
+            if let Some(target) = crate::root_cause::extract_nextest_normalized_target(line) {
+                result
+                    .fingerprints
+                    .insert(fingerprint(&format!("nextest {target}")));
+            } else if let Some(name) = TEST
                 .captures(line)
                 .and_then(|hits| hits.iter().skip(1).flatten().next().map(|hit| hit.as_str()))
             {
@@ -123,6 +127,29 @@ mod tests {
             20,
             1000,
         )
+    }
+
+    #[test]
+    fn nextest_tracks_targets_across_retries_and_recap_lines() {
+        let before = observe(
+            &failed(
+                "FAIL [ 0.01s] (1/3) app math::old\nFAIL [ 0.02s] (2/3) lib math::old\nFAIL [ 0.02s] app math::old",
+            ),
+            false,
+        );
+        let after = observe(
+            &failed("TRY 2 FAIL [ 0.03s] (1/2) lib math::old\nFAIL [ 0.01s] (2/2) app math::new"),
+            false,
+        );
+        assert_eq!(before.fingerprints.len(), 2);
+        assert_eq!(after.fingerprints.len(), 2);
+        assert_eq!(
+            before
+                .fingerprints
+                .intersection(&after.fingerprints)
+                .count(),
+            1
+        );
     }
 
     #[test]

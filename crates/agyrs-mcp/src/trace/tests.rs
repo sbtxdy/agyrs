@@ -223,6 +223,10 @@ async fn trace_budgets_cancellation_and_disabled_lsp() {
     assert!(
         out.contains("LSP disabled") && out.contains("[static]") && !out.contains("[semantic]")
     );
+    assert!(
+        out.contains("-> tail") && !out.contains("budget exhausted"),
+        "{out}"
+    );
 }
 
 #[tokio::test]
@@ -231,7 +235,7 @@ async fn trace_semantic_augments_static_with_both_call_hierarchy_methods() {
     fs::write(fixture.0.join("tsconfig.json"), "{}").unwrap();
     fs::write(
         fixture.0.join("main.ts"),
-        "function launch(){obj.run()}\n/*😀*/ function run(){}\n",
+        "function launch(){obj.run()}\n/*😀*/ function run(){}\nfunction failed(){launch()}\n",
     )
     .unwrap();
     let script = fixture.0.join("hierarchy.mjs");
@@ -254,6 +258,11 @@ process.stdin.on('data', chunk => {
         if (method === 'initialize') result = {capabilities:{positionEncoding:'utf-16',callHierarchyProvider:true}};
         if (method === 'textDocument/prepareCallHierarchy') {
             const {line,character} = params.position;
+            if (line === 2) {
+                const body = JSON.stringify({jsonrpc:'2.0',id,error:{code:-32601,message:'unsupported'}});
+                process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
+                continue;
+            }
             if (character === (line ? 16 : 9)) result = [item(params.textDocument.uri,line,character)];
         }
         if (params?.item?.data === 42) {
@@ -275,6 +284,12 @@ process.stdin.on('data', chunk => {
         .with_manager(json!({"symbol":"launch", "to":"run"}), &manager)
         .await;
     assert!(static_only.contains("No path established"));
+    let fallback = fixture
+        .with_manager(json!({"symbol":"failed", "semantic":true}), &manager)
+        .await;
+    assert!(fallback.contains("static fallback"), "{fallback}");
+    assert!(fallback.contains("-> launch"), "{fallback}");
+    assert!(!fallback.contains("[semantic]"), "{fallback}");
     for args in [
         json!({"symbol":"launch", "to":"run", "semantic":true}),
         json!({"symbol":"run", "direction":"reverse", "semantic":true, "max_depth":1}),

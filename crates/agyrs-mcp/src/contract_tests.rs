@@ -439,7 +439,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("action_id", "--action-id"),
             ("max_chars", "--max-chars"),
             ("dry_run", "--dry-run"),
-            ("session_id", "--json-stdin"),
+            ("session_id", "--session-id"),
         ],
     );
     let rename = registered_schema_by_name("rename_symbol");

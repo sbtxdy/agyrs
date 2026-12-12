@@ -23,7 +23,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs analyze [OPTIONS] [ACTION] [PATHS...]              Unified 8-action AST/LSP analysis\n\
            agyrs search [OPTIONS] [PATTERN]                         In-process text, path, Git and AST search\n\
            agyrs checkpoint [OPTIONS] <ACTION>                      Inspect or undo session edits\n\
-           agyrs changes [OPTIONS]                                  Read task changes without verification\n\
+           agyrs changes [OPTIONS]                                  Read changes without running verification\n\
            agyrs affected-tests [--base REF] [--staged] [PATHS...]  Suggest narrowly scoped tests\n\
            agyrs read [OPTIONS] <SLICES...>                         Read files, lines or symbols with edit revs\n\
            agyrs outline [OPTIONS] [PATHS...]                       Tree-sitter + lightweight AST outlines\n\
@@ -42,7 +42,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs refs [OPTIONS] <SYMBOL> [PATHS...]                 Zero-LSP definitions & import-ranked references\n\
            agyrs repo-map [OPTIONS] [PATHS...]                      PageRank-ranked repository AST skeleton map\n\
            agyrs pack [OPTIONS] [PATHS...]                          Pack filtered files & deps with token stats\n\
-           agyrs exec --command <CMD> | --stdin-json | <JSON|->     Execute command in Git Bash / pwsh / python\n\
+           agyrs exec --command <CMD> | --program EXE | --stdin-json | <JSON|->  Run shell or native argv\n\
            agyrs doctor | port-listeners | file-locks               Read-only Windows host diagnostics (--json)\n\
            agyrs audit [OPTIONS]                                    Query or inspect local execution audit logs\n\
            agyrs reload [OPTIONS]                                   Hot-reload an active --hot-reload MCP supervisor\n\
@@ -403,7 +403,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help",
         ),
         "verify-delta" => Some(
-            "Usage: agyrs verify-delta [--cwd DIR] [--session-id ID] [--checkpoint LABEL|TX] [--baseline ID] [--json]\n\
+            "Usage: agyrs verify-delta [--cwd DIR] [--session-id ID] [--checkpoint LABEL|TX] [--baseline ID] [--json] [--no-ipc]\n\
              Compares the latest recorded run with a prior matching run. No command execution.\n\
              Produce records with authorized verify --record or apply --verify CMD --verify-record.",
         ),
@@ -416,6 +416,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              \n\
              Options (must appear before <COMMAND>):\n\
                --record                 Record fingerprints for verify-delta\n\
+               --no-ipc                 Skip resident session lookup for --record\n\
                --session-id <ID>        Scope --record to this checkpoint session\n\
                --cwd <DIR>              Working directory (default: current dir)\n\
                -t, --timeout <SEC>      Timeout in seconds (1..=3600, default: 60)\n\
@@ -593,9 +594,9 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
         ),
         "code-actions" => Some(
             "Usage: agyrs code-actions --path FILE (--line N [--character COL] | --symbol NAME) [--cwd DIR]\n\
-             [--action-id HEX] [--dry-run] [--max-chars N]\n\
+             [--action-id HEX] [--dry-run] [--max-chars N] [--session-id ID]\n\
              Or pass --json-stdin / --json-file FILE. Preview first, then resubmit the same position\n\
-             and action_id as JSON to apply with strict revisions. Commands are never executed.",
+             and --action-id (JSON action_id) to apply with strict revisions. Commands are never executed.",
         ),
         "diagnostics" => Some(
             "Usage: agyrs diagnostics [OPTIONS] [PATHS...]\n\

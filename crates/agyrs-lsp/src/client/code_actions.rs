@@ -41,17 +41,10 @@ fn parse_actions(
         .as_array()
         .ok_or_else(|| rejected("expected an action array"))?;
     let mut actions = Vec::new();
-    let mut refused = false;
+    let mut refusal = None;
     for item in items {
-        if item.get("command").is_some_and(|value| !value.is_null())
-            || !item["disabled"].is_null()
-            || !item["edit"].is_object()
-        {
-            refused = true;
-            continue;
-        }
         let Some(kind) = item["kind"].as_str() else {
-            refused = true;
+            refusal = Some(rejected("refused action without kind"));
             continue;
         };
         if !["quickfix", "source.addMissingImports"].iter().any(|base| {
@@ -62,51 +55,63 @@ fn parse_actions(
         }) {
             continue;
         }
-        let title = item["title"]
-            .as_str()
-            .filter(|value| !value.trim().is_empty())
-            .ok_or_else(|| rejected("missing title"))?;
-        let edit = &item["edit"];
-        let only_text = match (
-            edit.get("changes").filter(|value| !value.is_null()),
-            edit.get("documentChanges").filter(|value| !value.is_null()),
-        ) {
-            (Some(Value::Object(_)), None) => true,
-            (None, Some(Value::Array(changes))) => changes.iter().all(|change| {
-                let version = &change["textDocument"]["version"];
-                change.get("kind").is_none() && (version.is_null() || version.is_i64())
-            }),
-            _ => false,
-        };
-        if !only_text || !edit["changeAnnotations"].is_null() {
-            refused = true;
-            continue;
-        }
-        let parsed = WorkspaceEdit::parse(edit, allowed_roots)?;
-        if !parsed.is_text_only() {
-            refused = true;
-            continue;
-        }
-        let paths = parsed.existing_inputs();
-        let mut seen = HashSet::new();
-        if paths.iter().any(|path| !seen.insert(*path)) {
-            return Err(rejected(
-                "duplicate document; chained edits are not allowed",
-            ));
-        }
-        if !paths.is_empty() {
-            actions.push((title.to_owned(), parsed));
+        match parse_text_action(item, allowed_roots) {
+            Ok(action) => actions.push(action),
+            Err(err) => refusal = Some(err),
         }
         if actions.len() > MAX_ACTIONS {
             return Err(rejected("too many code actions; narrow the target"));
         }
     }
-    if refused && actions.is_empty() {
+    if actions.is_empty()
+        && let Some(err) = refusal
+    {
+        return Err(err);
+    }
+    Ok(actions)
+}
+
+fn parse_text_action(
+    item: &Value,
+    allowed_roots: &[PathBuf],
+) -> Result<(String, WorkspaceEdit), LspError> {
+    let title = item["title"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| rejected("missing title"))?;
+    let edit = &item["edit"];
+    let only_text = match (
+        edit.get("changes").filter(|value| !value.is_null()),
+        edit.get("documentChanges").filter(|value| !value.is_null()),
+    ) {
+        (Some(Value::Object(_)), None) => true,
+        (None, Some(Value::Array(changes))) => changes.iter().all(|change| {
+            let version = &change["textDocument"]["version"];
+            change.get("kind").is_none() && (version.is_null() || version.is_i64())
+        }),
+        _ => false,
+    };
+    if !item["command"].is_null()
+        || !item["disabled"].is_null()
+        || !only_text
+        || !edit["changeAnnotations"].is_null()
+    {
         return Err(rejected(
             "refused command, disabled, unresolved, annotated or non-text action",
         ));
     }
-    Ok(actions)
+    let parsed = WorkspaceEdit::parse(edit, allowed_roots)?;
+    let paths = parsed.existing_inputs();
+    if !parsed.is_text_only() || paths.is_empty() {
+        return Err(rejected("refused action without an existing text target"));
+    }
+    let mut seen = HashSet::new();
+    if paths.iter().any(|path| !seen.insert(*path)) {
+        return Err(rejected(
+            "duplicate document; chained edits are not allowed",
+        ));
+    }
+    Ok((title.to_owned(), parsed))
 }
 
 fn text_fix_target_path(op: &LspWorkspaceFileOp) -> Option<&Path> {
@@ -241,15 +246,27 @@ impl LspClient {
                 .await?,
             allowed_roots,
         )?;
+        let mut refusal = None;
         for (_, edit) in &actions {
-            for input in edit.existing_inputs() {
+            let inputs = edit.existing_inputs();
+            if !inputs.contains(&&source) {
+                continue;
+            }
+            for input in inputs {
                 if revisions.contains_key(input) {
                     continue;
                 }
                 if revisions.len() >= MAX_DOCUMENTS {
-                    return Err(rejected("too many target documents"));
+                    refusal = Some(rejected("too many target documents"));
+                    break;
                 }
-                let (_, version, text, _) = self.sync_document_inner(input).await?;
+                let (_, version, text, _) = match self.sync_document_inner(input).await {
+                    Ok(doc) => doc,
+                    Err(err) => {
+                        refusal = Some(err);
+                        break;
+                    }
+                };
                 revisions.insert(
                     input.clone(),
                     DocumentRevision {
@@ -276,12 +293,23 @@ impl LspClient {
                 &revisions,
                 &self.detected.server_name,
                 self.detected.language,
-            )?;
-            if plan.ops.is_empty() {
-                continue;
+            )
+            .and_then(|plan| {
+                if !plan.ops.is_empty() {
+                    validate_text_fix_ops(&plan.ops, &source)?;
+                }
+                Ok(plan)
+            });
+            match plan {
+                Ok(plan) if plan.ops.is_empty() => {}
+                Ok(plan) => plans.push(LspCodeAction { title, plan }),
+                Err(err) => refusal = Some(err),
             }
-            validate_text_fix_ops(&plan.ops, &source)?;
-            plans.push(LspCodeAction { title, plan });
+        }
+        if plans.is_empty()
+            && let Some(err) = refusal
+        {
+            return Err(err);
         }
         Ok(plans)
     }
@@ -290,6 +318,15 @@ impl LspClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ignores_unrequested_refactors_before_examining_commands() {
+        let actions = json!([
+            {"kind":"refactor.extract", "command":{"command":"unrequested"}},
+            {"kind":"source.organizeImports", "disabled":{"reason":"irrelevant"}}
+        ]);
+        assert!(parse_actions(&actions, &[]).unwrap().is_empty());
+    }
 
     #[test]
     fn rejects_commands_resource_edits_and_unauthorized_documents() {

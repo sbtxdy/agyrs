@@ -2,7 +2,7 @@
 
 use agyrs_core::paths::{
     canonicalize_best_effort, detect_unsafe_fallback_cwd, find_git_root, normalize_abs_target,
-    normalize_lexical, normalize_msys_path, rel_posix_under,
+    normalize_lexical, normalize_msys_path, rel_posix_under, resolve_checked_path,
 };
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -114,14 +114,16 @@ fn extract_hook_tool_call_id(payload: &Value) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
+const WORKSPACE_KEYS: [&str; 4] = [
+    "workspacePaths",
+    "workspace_paths",
+    "workspaceRoots",
+    "workspace_roots",
+];
+
 fn extract_workspace_strings(payload: &Value) -> Vec<String> {
     let mut out = Vec::new();
-    for key in [
-        "workspacePaths",
-        "workspace_paths",
-        "workspaceRoots",
-        "workspace_roots",
-    ] {
+    for key in WORKSPACE_KEYS {
         let Some(items) = payload.get(key).and_then(Value::as_array) else {
             continue;
         };
@@ -275,7 +277,9 @@ fn scan_truncated_hook_payload(trimmed: &str) -> Option<TruncatedHookFields> {
                             }
                         }
                         pos = vend + 1;
-                    } else if depth == 1 && key == "workspacePaths" && bytes.get(pos) == Some(&b'[')
+                    } else if depth == 1
+                        && WORKSPACE_KEYS.contains(&key.as_str())
+                        && bytes.get(pos) == Some(&b'[')
                     {
                         pos += 1;
                         while pos < bytes.len() {
@@ -336,26 +340,24 @@ fn scan_truncated_hook_payload(trimmed: &str) -> Option<TruncatedHookFields> {
     })
 }
 
-fn hook_workspace_from_fields(
-    cwd: Option<&str>,
-    workspace_paths: &[&str],
-    path: &Path,
-) -> Option<PathBuf> {
-    let accepts = |root: &Path| {
-        root.is_absolute()
-            && (!path.is_absolute()
-                || rel_posix_under(root, path).is_some()
-                || rel_posix_under(
-                    &canonicalize_best_effort(root),
-                    &canonicalize_best_effort(path),
-                )
-                .is_some())
-    };
+fn contains_target(root: &Path, path: &Path) -> bool {
+    rel_posix_under(root, path).is_some()
+        || rel_posix_under(
+            &canonicalize_best_effort(root),
+            &canonicalize_best_effort(path),
+        )
+        .is_some()
+}
+
+fn probe_hook_base(cwd: Option<&str>, workspace_paths: &[String], path: &Path) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut push_candidate = |raw: &str| {
         let norm = normalize_msys_path(raw);
         let p = Path::new(norm.as_ref());
-        if accepts(p) && !candidates.iter().any(|existing| existing == p) {
+        if p.is_absolute()
+            && (!path.is_absolute() || contains_target(p, path))
+            && !candidates.iter().any(|existing| existing == p)
+        {
             candidates.push(p.to_path_buf());
         }
     };
@@ -392,7 +394,7 @@ fn hook_workspace_from_fields(
     candidates.into_iter().next()
 }
 
-fn refine_hook_workspace(ws: PathBuf, path: &Path) -> PathBuf {
+fn hook_policy_root(ws: PathBuf, path: &Path) -> PathBuf {
     if path.is_absolute()
         && let Some(git_root) = find_git_root(path.parent().unwrap_or(path))
     {
@@ -411,36 +413,78 @@ fn refine_hook_workspace(ws: PathBuf, path: &Path) -> PathBuf {
 
 pub(crate) struct ResolvedHookContext {
     pub(crate) ws_root: PathBuf,
+    pub(crate) policy_roots: Vec<PathBuf>,
     pub(crate) extra_roots: Vec<PathBuf>,
     pub(crate) target_path: PathBuf,
     pub(crate) conversation_id: Option<String>,
     pub(crate) tool_call_id: Option<String>,
 }
 
-pub(crate) fn resolve_hook_context_from_value(payload: &Value) -> Option<ResolvedHookContext> {
-    let raw_path = extract_hook_target_path(payload)?;
+fn resolve_hook_context(
+    raw_path: &str,
+    cwd: Option<&str>,
+    workspace_paths: &[String],
+    conversation_id: Option<String>,
+    tool_call_id: Option<String>,
+) -> Option<ResolvedHookContext> {
     let norm_path = normalize_msys_path(raw_path);
     let path = PathBuf::from(norm_path.as_ref());
-    let cwd = payload.get("cwd").and_then(Value::as_str);
-    let ws_strings = extract_workspace_strings(payload);
-    let ws_refs: Vec<&str> = ws_strings.iter().map(String::as_str).collect();
-    let ws = hook_workspace_from_fields(cwd, &ws_refs, &path)?;
-    let ws_root = refine_hook_workspace(ws, &path);
+    let base = probe_hook_base(cwd, workspace_paths, &path)?;
+    let absolute = resolve_checked_path(&norm_path, &base).ok();
     let mut extra_roots = Vec::new();
-    for raw in ws_strings.iter().chain(cwd.map(str::to_owned).iter()) {
+    for raw in workspace_paths {
         let norm = normalize_msys_path(raw);
         let candidate = PathBuf::from(norm.as_ref());
         if candidate.is_absolute() && candidate.is_dir() && !extra_roots.contains(&candidate) {
             extra_roots.push(candidate);
         }
     }
+    let ws_root = absolute
+        .as_ref()
+        .and_then(|target| {
+            extra_roots
+                .iter()
+                .filter(|root| contains_target(root, target))
+                .max_by_key(|root| root.components().count())
+        })
+        .unwrap_or(&base)
+        .clone();
+    if let Some(raw) = cwd {
+        let candidate = PathBuf::from(normalize_msys_path(raw).as_ref());
+        if candidate.is_absolute() && candidate.is_dir() && !extra_roots.contains(&candidate) {
+            extra_roots.push(candidate);
+        }
+    }
+    let policy_root = hook_policy_root(ws_root.clone(), absolute.as_deref().unwrap_or(&path));
+    let mut policy_roots = vec![ws_root.clone()];
+    for root in [policy_root, base] {
+        if !policy_roots.contains(&root) {
+            policy_roots.push(root);
+        }
+    }
+    let target_path = if policy_roots.len() > 1 {
+        absolute?
+    } else {
+        path
+    };
     Some(ResolvedHookContext {
         ws_root,
+        policy_roots,
         extra_roots,
-        target_path: path,
-        conversation_id: extract_hook_conversation_id(payload),
-        tool_call_id: extract_hook_tool_call_id(payload).map(str::to_owned),
+        target_path,
+        conversation_id,
+        tool_call_id,
     })
+}
+
+pub(crate) fn resolve_hook_context_from_value(payload: &Value) -> Option<ResolvedHookContext> {
+    resolve_hook_context(
+        extract_hook_target_path(payload)?,
+        payload.get("cwd").and_then(Value::as_str),
+        &extract_workspace_strings(payload),
+        extract_hook_conversation_id(payload),
+        extract_hook_tool_call_id(payload).map(str::to_owned),
+    )
 }
 
 #[cfg(test)]
@@ -461,17 +505,13 @@ pub(crate) fn resolve_hook_post_tool_target(input: &str) -> Option<(PathBuf, Pat
 
 pub(crate) fn resolve_truncated_post_tool(trimmed: &str) -> Option<ResolvedHookContext> {
     let scanned = scan_truncated_hook_payload(trimmed)?;
-    let norm_path = normalize_msys_path(&scanned.target_path);
-    let path = PathBuf::from(norm_path.as_ref());
-    let ws_refs: Vec<&str> = scanned.workspace_paths.iter().map(String::as_str).collect();
-    let ws = hook_workspace_from_fields(scanned.cwd.as_deref(), &ws_refs, &path)?;
-    Some(ResolvedHookContext {
-        ws_root: refine_hook_workspace(ws, &path),
-        target_path: path,
-        extra_roots: Vec::new(),
-        conversation_id: scanned.conversation_id,
-        tool_call_id: scanned.tool_call_id,
-    })
+    resolve_hook_context(
+        &scanned.target_path,
+        scanned.cwd.as_deref(),
+        &scanned.workspace_paths,
+        scanned.conversation_id,
+        scanned.tool_call_id,
+    )
 }
 
 pub(crate) fn collect_safe_session_roots(payload: &Value) -> Vec<PathBuf> {
@@ -499,12 +539,7 @@ pub(crate) fn collect_safe_session_roots(payload: &Value) -> Vec<PathBuf> {
         }
     };
 
-    for key in [
-        "workspacePaths",
-        "workspace_paths",
-        "workspaceRoots",
-        "workspace_roots",
-    ] {
+    for key in WORKSPACE_KEYS {
         if let Some(items) = payload.get(key).and_then(Value::as_array) {
             for item in items {
                 push_if_safe(item);

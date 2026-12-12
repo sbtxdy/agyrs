@@ -334,10 +334,11 @@ pub async fn run_rename_symbol_tool(
     analyzer: Arc<dyn AstAnalyzer>,
     edits: EditServices,
     call: ToolCallOverrides,
+    notify_external: bool,
 ) -> ToolOutput {
     let requested_verify = args.get("verify").is_some_and(|value| !value.is_null())
         || args.get("verify_cwd").is_some_and(|value| !value.is_null());
-    match run_rename_symbol_inner(args, cwd, cfg, analyzer, edits, call).await {
+    match run_rename_symbol_inner(args, cwd, cfg, analyzer, edits, call, notify_external).await {
         Ok(out) => out,
         Err(out) => without_edits(out, requested_verify),
     }
@@ -350,6 +351,7 @@ async fn run_rename_symbol_inner(
     analyzer: Arc<dyn AstAnalyzer>,
     edits: EditServices,
     call: ToolCallOverrides,
+    notify_external: bool,
 ) -> Result<ToolOutput, ToolOutput> {
     let parsed = parse_rename_symbol_args(args)?;
 
@@ -433,6 +435,9 @@ async fn run_rename_symbol_inner(
         LspManager::global()
             .notify_paths_changed(&changed_paths)
             .await;
+        if notify_external {
+            crate::ipc::client::notify_external_writes(cwd, &changed_paths).await;
+        }
     }
     let prefix = format!(
         "[lsp: {} ({}) | planned {} edit(s) across {} file(s)]\n",
@@ -586,6 +591,7 @@ mod tests {
             Arc::new(agyrs_outline::TreeSitterAstAnalyzer),
             EditServices::default(),
             ToolCallOverrides::default(),
+            false,
         )
         .await;
         assert!(out.is_error);

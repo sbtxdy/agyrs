@@ -168,6 +168,7 @@ impl DeltaSource for Provider {
         Some((
             self.0.clone(),
             Summary {
+                verify: "passed".into(),
                 new: 1,
                 resolved: 2,
                 existing: 3,
@@ -190,7 +191,7 @@ fn consumes_only_server_evidence_bound_to_workspace_session_mark_and_source() {
     };
     assert_eq!(
         read(&tx, "task", &start),
-        json!({"new":1,"resolved":2,"existing":3,"tests":"zero","complete":false})
+        json!({"new":1,"resolved":2,"existing":3,"verify":"passed","tests":"zero","complete":false})
     );
     assert_eq!(read(&tx, "other", &start), "unavailable");
     assert_eq!(
@@ -210,7 +211,7 @@ fn consumes_only_server_evidence_bound_to_workspace_session_mark_and_source() {
     other.partial = true;
     assert_eq!(read(&other, "task", &start), "unavailable");
     for tests in ["ran", "zero", "not_run", "unknown", "fake"] {
-        let summary = json!({"new":0,"resolved":0,"existing":0,"tests":tests,"complete":true});
+        let summary = json!({"new":0,"resolved":0,"existing":0,"verify":"passed","tests":tests,"complete":true});
         assert_eq!(
             serde_json::from_value::<Summary>(summary).is_ok(),
             tests != "fake"
@@ -218,7 +219,7 @@ fn consumes_only_server_evidence_bound_to_workspace_session_mark_and_source() {
     }
     assert!(
         serde_json::from_value::<Summary>(
-            json!({"new":-1,"resolved":0,"existing":0,"tests":"ran","complete":true})
+            json!({"new":-1,"resolved":0,"existing":0,"verify":"passed","tests":"ran","complete":true})
         )
         .is_err()
     );
@@ -594,6 +595,7 @@ async fn verify_delta_and_worktree_evidence_match_byte_for_byte_with_gitignore_d
     .structured_content
     .expect("verify_delta report");
     let expected_summary = json!({
+        "verify": "failed",
         "new": 0,
         "resolved": 1,
         "existing": 1,

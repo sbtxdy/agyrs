@@ -3,7 +3,7 @@
 
 mod hook;
 
-use crate::lsp_pos::resolve_pos0;
+use crate::lsp_pos::{has_definition, resolve_pos0};
 use crate::roots::{canonical_paths_eq, sibling_workspace_roots};
 use agyrs_analyze::run_symbol_refs;
 use agyrs_core::args::{HOST_TOP_LEVEL_EXTRA_KEYS, parse_maybe_json_array};
@@ -633,7 +633,17 @@ pub(crate) async fn run_semantic_refs_tool_with_roots(
     cancel: Option<CancellationToken>,
     client_workspace_roots: &[PathBuf],
 ) -> ToolOutput {
-    match run_semantic_refs_inner(args, cwd, cfg, analyzer, cancel, client_workspace_roots).await {
+    match run_semantic_refs_inner(
+        args,
+        cwd,
+        cfg,
+        analyzer,
+        cancel,
+        client_workspace_roots,
+        LspManager::global(),
+    )
+    .await
+    {
         Ok(out) | Err(out) => out,
     }
 }
@@ -686,6 +696,7 @@ async fn run_semantic_refs_inner(
     analyzer: Arc<dyn AstAnalyzer>,
     cancel: Option<CancellationToken>,
     client_workspace_roots: &[PathBuf],
+    manager: &LspManager,
 ) -> Result<ToolOutput, ToolOutput> {
     let parsed = parse_semantic_refs_args(args)?;
     let max_results = parsed.max_results.unwrap_or(DEFAULT_LSP_RESULTS);
@@ -717,6 +728,7 @@ async fn run_semantic_refs_inner(
 
     let mut fallback_reason = "provide 'path' for LSP semantic references".to_string();
     let mut resolved_symbol = parsed.symbol;
+    let mut def_file = parsed.def_file;
 
     if let Some(path_str) = effective_path {
         let target = resolve_lsp_target(
@@ -736,7 +748,7 @@ async fn run_semantic_refs_inner(
         }
         let timeout_budget = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 30));
         match await_with_cancel(
-            LspManager::global().references_at(
+            manager.references_at(
                 &target.abs_path,
                 target.pos0,
                 parsed.include_declaration,
@@ -757,9 +769,8 @@ async fn run_semantic_refs_inner(
                 let mut loc_items = Vec::new();
                 let mut file_cache: HashMap<PathBuf, Option<String>> = HashMap::new();
                 for loc in locs.iter().take(max_results) {
-                    let rel = display_rel_path(cwd, &loc.path);
-                    let snippet = if is_path_within_roots(&loc.path, &allowed_roots) {
-                        file_cache
+                    let (rel, snippet) = if is_path_within_roots(&loc.path, &allowed_roots) {
+                        let snippet = file_cache
                             .entry(loc.path.clone())
                             .or_insert_with(|| read_text_for_lsp(&loc.path).ok())
                             .as_deref()
@@ -768,9 +779,10 @@ async fn run_semantic_refs_inner(
                                     .nth(loc.line.saturating_sub(1) as usize)
                                     .map(|l| l.trim().to_string())
                             })
-                            .unwrap_or_default()
+                            .unwrap_or_default();
+                        (display_rel_path(cwd, &loc.path), snippet)
                     } else {
-                        "[external]".to_string()
+                        ("[external]".to_string(), "[external]".to_string())
                     };
                     lines_out.push(format!("  {rel}:{}:{}: {snippet}", loc.line, loc.column));
                     loc_items.push(json!({
@@ -791,7 +803,19 @@ async fn run_semantic_refs_inner(
                     })),
                 });
             }
-            Err(err) => fallback_reason = err.to_string(),
+            Err(err) => {
+                fallback_reason = err.to_string();
+                if def_file.is_none()
+                    && parsed.path.is_some()
+                    && let Some(symbol) = resolved_symbol.as_deref()
+                    && has_definition(
+                        &analyzer.extract_symbols_from_str(&target.abs_path, &target.source_text),
+                        symbol,
+                    )
+                {
+                    def_file = Some(Value::String(path_str.to_owned()));
+                }
+            }
         }
     }
 
@@ -808,11 +832,7 @@ async fn run_semantic_refs_inner(
     if let Some(v) = parsed.exclude_tests.filter(|v| !v.is_null()) {
         fallback_args.insert("exclude_tests".to_string(), v);
     }
-    if let Some(df) = parsed
-        .def_file
-        .filter(|v| !v.is_null())
-        .or_else(|| parsed.path.map(Value::String))
-    {
+    if let Some(df) = def_file {
         fallback_args.insert("def_file".to_string(), df);
     }
     if let Some(mc) = parsed.max_chars {
@@ -982,6 +1002,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("mkdir");
         dir
+    }
+
+    #[tokio::test]
+    async fn semantic_refs_fallback_only_infers_def_file_for_declarations() {
+        let root = temp_test_dir("refs-fallback");
+        std::fs::write(root.join("def.ts"), "export function ping() {}\n").unwrap();
+        std::fs::write(
+            root.join("caller.ts"),
+            "import { ping } from './def';\nping();\n",
+        )
+        .unwrap();
+        let manager = LspManager::with_overrides(1, Duration::from_secs(60), true, HashMap::new());
+        let query = |args| {
+            run_semantic_refs_inner(
+                args,
+                &root,
+                ToolRuntimeConfig::default(),
+                Arc::new(TreeSitterAstAnalyzer),
+                None,
+                &[],
+                &manager,
+            )
+        };
+        let caller = query(json!({"path":"caller.ts","line":2})).await.unwrap();
+        assert!(caller.text.starts_with("[static]"), "{}", caller.text);
+        assert!(caller.text.contains("Definitions (1)"), "{}", caller.text);
+        std::fs::write(root.join("other.ts"), "export function ping() {}\n").unwrap();
+        let definition = query(json!({"path":"def.ts","line":1})).await.unwrap();
+        assert!(
+            definition.text.contains("Definitions (1)"),
+            "{}",
+            definition.text
+        );
+        let explicit = query(json!({"path":"caller.ts","line":2,"def_file":"caller.ts"}))
+            .await
+            .unwrap();
+        assert!(
+            explicit.text.contains("Definitions (0)"),
+            "{}",
+            explicit.text
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -1528,6 +1590,9 @@ process.stdin.on("data", (chunk) => {{
           }},
         }},
       }});
+    }} else if (msg.method === "textDocument/references") {{
+      const range = {{ start: {{ line: 0, character: 0 }}, end: {{ line: 0, character: 6 }} }};
+      send({{ jsonrpc: "2.0", id: msg.id, result: [{{uri: SECRET_URI, range}}] }});
     }} else if (msg.method === "textDocument/diagnostic") {{
       const uri = msg.params.textDocument.uri;
       if (uri.endsWith("/z_first.ts")) {{
@@ -1659,6 +1724,22 @@ process.stdin.on("data", (chunk) => {{
             "empty related must be omitted from compact JSON: {}",
             diags[1]
         );
+
+        let refs = run_semantic_refs_inner(
+            json!({"path":"helper.ts", "symbol":"helper"}),
+            &repo,
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+            None,
+            &[],
+            &mgr,
+        )
+        .await
+        .unwrap();
+        assert!(!refs.text.contains("secret_outside.ts"), "{}", refs.text);
+        let locations = &refs.structured_content.unwrap()["locations"];
+        assert_eq!(locations[0]["path"], "[external]");
+        assert_eq!(locations[0]["snippet"], "[external]");
 
         mgr.shutdown_all().await;
         let _ = std::fs::remove_dir_all(&base);

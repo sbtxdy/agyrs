@@ -1,5 +1,5 @@
 use super::{Context, Target, display_rel_path, inspection, read_text_for_lsp};
-use crate::lsp_pos::{call_tokens, masked_source};
+use crate::lsp_pos::{call_tokens, masked_source, outline_short_member as short_name};
 use agyrs_core::OutlineSymbol;
 use agyrs_core::budget::{TruncateMode, fit_sections_to_byte_budget};
 use agyrs_core::encoding::normalize_crlf_cow;
@@ -29,11 +29,6 @@ fn enclosing<'a>(
             enclosing(&sym.children, line, predicate).or_else(|| predicate(sym).then_some(sym))
         })
         .min_by_key(|sym| sym.end_line.saturating_sub(sym.start_line))
-}
-
-fn short_name(name: &str) -> &str {
-    let name = name.rsplit([':', '.']).next().unwrap_or(name);
-    name.split('<').next().unwrap_or(name)
 }
 
 fn matches_site(site: &InspectionSite, source: &str, name: &str) -> bool {

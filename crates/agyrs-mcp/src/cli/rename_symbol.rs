@@ -192,8 +192,15 @@ pub(super) async fn run_rename_symbol_cli_with_services(
 
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let cfg = common.runtime_config();
-    if let Some(out) =
-        try_forward_cli_ipc("rename_symbol", &mut payload, &cwd, &cfg, common.no_ipc).await
+    let has_local_policy = [
+        agyrs_edits::ENV_READ_ONLY_DIRS,
+        agyrs_edits::ENV_WRITABLE_DIRS,
+    ]
+    .iter()
+    .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+    if !has_local_policy
+        && let Some(out) =
+            try_forward_cli_ipc("rename_symbol", &mut payload, &cwd, &cfg, common.no_ipc).await
     {
         return Ok(out);
     }
@@ -205,6 +212,7 @@ pub(super) async fn run_rename_symbol_cli_with_services(
         Arc::new(TreeSitterAstAnalyzer),
         services.clone(),
         crate::protocol::ToolCallOverrides::default(),
+        !common.no_ipc,
     )
     .await;
     LspManager::global().shutdown_all().await;
