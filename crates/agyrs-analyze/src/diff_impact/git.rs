@@ -1,5 +1,6 @@
 //! Git ref validation, subprocess execution, and blob/worktree file loading for `diff_impact`.
 
+use agyrs_core::args::parse_strict_optional_bool;
 #[cfg(test)]
 use agyrs_core::encoding::read_text_file;
 use agyrs_core::encoding::{DecodedText, RequestedEncoding, TextEncodingError, decode_text_buffer};
@@ -9,6 +10,7 @@ use agyrs_core::git::{
 };
 use agyrs_core::lang::LOCKFILE_NAMES;
 use agyrs_core::paths::canonicalize_best_effort;
+use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -19,6 +21,24 @@ pub(crate) const MAX_UNTRACKED_OUTPUT_BYTES: usize = 64 * 1024;
 pub(super) const MAX_AST_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const GIT_SHOW_TIMEOUT_MS: u64 = 10_000;
 pub(super) const GIT_DIFF_TIMEOUT_MS: u64 = 20_000;
+
+/// `repo_map` and `pack_context` infer diff mode from a nonblank base or staged changes.
+pub(crate) fn parse_optional_diff(
+    obj: &Map<String, Value>,
+) -> Result<(bool, Option<String>, bool), String> {
+    let explicit_diff = parse_strict_optional_bool(obj.get("diff"), "diff")?;
+    let base = match obj.get("base") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => (!s.trim().is_empty()).then(|| s.trim().to_string()),
+        Some(_) => return Err("Error: 'base' must be a git ref string.".into()),
+    };
+    let staged = parse_strict_optional_bool(obj.get("staged"), "staged")?.unwrap_or(false);
+    let implied_diff = base.is_some() || staged;
+    if explicit_diff == Some(false) && implied_diff {
+        return Err("Error: 'base'/'staged' cannot be combined with diff=false.".into());
+    }
+    Ok((explicit_diff.unwrap_or(implied_diff), base, staged))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum BaseRefSpec {

@@ -11,6 +11,52 @@ use std::process::Command;
 use std::sync::Arc;
 use tokio::runtime::Runtime;
 
+#[test]
+fn pack_and_repo_map_share_optional_diff_rules() {
+    for (args, diff, base, staged) in [
+        (json!({}), false, None, false),
+        (
+            json!({"diff": false, "base": " ", "staged": null}),
+            false,
+            None,
+            false,
+        ),
+        (json!({"diff": true}), true, None, false),
+        (json!({"base": " HEAD "}), true, Some("HEAD"), false),
+        (json!({"staged": "true"}), true, None, true),
+    ] {
+        let pack = parse_pack_from_json(&args).unwrap();
+        let map = crate::parse_repo_map_from_json(&args).unwrap();
+        let expected = (diff, base, staged);
+        assert_eq!((pack.diff, pack.base.as_deref(), pack.staged), expected);
+        assert_eq!((map.diff, map.base.as_deref(), map.staged), expected);
+    }
+
+    let conflict = "Error: 'base'/'staged' cannot be combined with diff=false.";
+    for (args, error) in [
+        (json!({"diff": false, "base": "HEAD"}), conflict),
+        (json!({"diff": false, "staged": true}), conflict),
+        (
+            json!({"diff": {}, "base": 1}),
+            "Error: 'diff' must be a boolean (got object).",
+        ),
+        (
+            json!({"base": 1, "staged": 1}),
+            "Error: 'base' must be a git ref string.",
+        ),
+        (
+            json!({"staged": {}}),
+            "Error: 'staged' must be a boolean (got object).",
+        ),
+    ] {
+        assert_eq!(parse_pack_from_json(&args).unwrap_err().text, error);
+        assert_eq!(
+            crate::parse_repo_map_from_json(&args).unwrap_err().text,
+            error
+        );
+    }
+}
+
 fn analyzer() -> Arc<dyn AstAnalyzer> {
     Arc::new(TreeSitterAstAnalyzer)
 }

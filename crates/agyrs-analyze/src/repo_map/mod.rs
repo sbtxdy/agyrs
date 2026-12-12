@@ -7,7 +7,7 @@ pub use format::RepoMapMode;
 
 use crate::dep_graph::{detect_dep_graph_root, infer_dep_graph_probe_start, load_full_dep_graph};
 use crate::diff_impact::git::{
-    list_changed_repo_files, resolve_repo_root, validate_base_and_staged_spec,
+    list_changed_repo_files, parse_optional_diff, resolve_repo_root, validate_base_and_staged_spec,
 };
 use crate::workspace_io::{
     compute_analyze_budget, is_posix_path_in_dir, read_current_text, reject_unknown_keys,
@@ -141,22 +141,7 @@ pub fn parse_repo_map_from_json(args: &Value) -> Result<RepoMapRequest, ToolOutp
         )
         .map_err(ToolOutput::err)?,
     };
-    let explicit_diff =
-        parse_strict_optional_bool(obj.get("diff"), "diff").map_err(ToolOutput::err)?;
-    let base = match obj.get("base") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => (!s.trim().is_empty()).then(|| s.trim().to_string()),
-        Some(_) => return Err(ToolOutput::err("Error: 'base' must be a git ref string.")),
-    };
-    let staged = parse_strict_optional_bool(obj.get("staged"), "staged")
-        .map_err(ToolOutput::err)?
-        .unwrap_or(false);
-    if explicit_diff == Some(false) && (base.is_some() || staged) {
-        return Err(ToolOutput::err(
-            "Error: 'base'/'staged' cannot be combined with diff=false.",
-        ));
-    }
-    let diff = explicit_diff.unwrap_or(false) || base.is_some() || staged;
+    let (diff, base, staged) = parse_optional_diff(obj).map_err(ToolOutput::err)?;
     let mode = match obj.get("mode") {
         None | Some(Value::Null) => RepoMapMode::Auto,
         Some(Value::String(s)) => parse_repo_map_mode(s).map_err(ToolOutput::err)?,
