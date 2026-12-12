@@ -61,28 +61,18 @@ impl ToolSpec {
         command_execution_allowed: bool,
     ) -> Value {
         let mut def = (self.build_definition)(inline_max_bytes);
-        if matches!(self.name, "apply_edits" | "rename_symbol")
-            && let Some(ann) = def.get_mut("annotations").and_then(Value::as_object_mut)
-        {
-            ann.insert(
-                "openWorldHint".to_string(),
-                Value::Bool(command_execution_allowed),
-            );
+        if matches!(self.name, "apply_edits" | "rename_symbol") {
+            def["annotations"]["openWorldHint"] = Value::Bool(command_execution_allowed);
             if !command_execution_allowed {
                 if self.name == "apply_edits" {
                     def["description"] = json!(format!(
-                        "Atomic CAS on one snapshot, disjoint hunks[] and symbol edits or patch. Format and verify unavailable. {inline_max_bytes}B max."
+                        "Atomic CAS on one snapshot, disjoint hunks[] and symbol edits or patch. {inline_max_bytes}B max."
                     ));
-                    def["inputSchema"]["properties"]["format"]["description"] =
-                        json!("Unavailable without command execution permission.");
                 }
-                if let Some(properties) = def["inputSchema"]["properties"].as_object_mut() {
-                    for (name, field) in properties {
-                        if name.contains("verify") {
-                            field["description"] = json!("Unavailable in this profile.");
-                        }
-                    }
-                }
+                def["inputSchema"]["properties"]
+                    .as_object_mut()
+                    .expect("edit tool schema properties")
+                    .retain(|name, _| name != "format" && !name.contains("verify"));
             }
         }
         def

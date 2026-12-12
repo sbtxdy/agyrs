@@ -1,0 +1,488 @@
+import assert from 'node:assert/strict'
+import { spawn, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
+import { createServer } from 'node:net'
+import { createInterface } from 'node:readline'
+import { createHash } from 'node:crypto'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { NativeStdioMcpClient } from '../shell-blackbox/client.mjs'
+import { buildIsolatedEnv } from '../sandbox-env.mjs'
+import {
+  root, executable, options, original, edited, connect, editRequest, call, text, until, trackedFixture,
+} from './support.mjs'
+
+test('structural search pages, rewrites atomically and exposes only journal evidence', options, async t => {
+  const { client, dir, state } = await connect(t, ['--ipc'], tmpdir(), { AGYRS_LSP_DISABLE: '1' })
+  const path = 'two.ts'
+  const file = join(dir, path)
+  const before = Buffer.from('\uFEFFconst 猫 = 1;\r\npair(猫, 猫); pair(2,2); pair(3,4);\r\n', 'utf16le')
+  writeFileSync(file, before)
+  const checked = async (name, args) => {
+    const result = await call(client, name, { cwd: dir, ...args })
+    assert.equal(Boolean(result.isError), false, text(result))
+    return result
+  }
+  const query = { type: 'ast', path, language: 'ts', pattern: 'pair($X,$X)', max_results: 1 }
+  const first = await checked('batch_search', { queries: [query] })
+  const row = JSON.parse(text(first).split('\n').find(line => line.startsWith('{')))
+  assert.equal(row.captures.X.text, '猫')
+  const second = await checked('batch_search', first.structuredContent.cursor.arguments)
+  assert.equal(second.structuredContent.complete, true)
+  assert.match(text(second), /"text":"2"/)
+  const cli = (args) => spawnSync(executable, [...args, '--cwd', dir], {
+    encoding: 'utf8', env: buildIsolatedEnv(state), windowsHide: true, timeout: 10_000,
+  })
+  const cold = cli(['search', '-t', 'ast', '--language', 'ts', '-p', path, query.pattern, '--no-ipc'])
+  assert.equal(cold.status, 0, cold.stderr)
+  assert.ok(cold.stdout.includes(row.rev))
+  await checked('checkpoint', { action: 'mark', label: 'prior' })
+  const ast = { language: query.language, pattern: query.pattern, replacement: 'single($X)' }
+  const edits = [{ path, expected_rev: row.rev, ast }, { path: 'subject.txt', target: 'original', replacement: 'edited' }]
+  const preview = await checked('apply_edits', { dry_run: true, edits })
+  assert.match(text(preview), /single\(猫\)/)
+  assert.deepEqual(readFileSync(file), before)
+  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
+  await checked('apply_edits', { edits })
+  assert.equal(readFileSync(file, 'utf16le'), '\uFEFFconst 猫 = 1;\r\nsingle(猫); single(2); pair(3,4);\r\n')
+  const stale = await call(client, 'apply_edits', { cwd: dir, edits: [edits[0]] })
+  assert.equal(stale.isError, true)
+  const view = await checked('changes', { target: 'prior' })
+  assert.match(text(view), /two\.ts/)
+  assert.match(text(view), /unavailable/)
+  const forged = await call(client, 'changes', { cwd: dir, target: 'prior', verify_delta: { new: 0 } })
+  assert.equal(forged.isError, true)
+  const status = cli(['changes', '--target', 'prior'])
+  assert.equal(status.status, 0, status.stderr)
+  assert.match(status.stdout, /two\.ts/)
+  await checked('checkpoint', { action: 'rollback', target: 'last' })
+  assert.deepEqual(readFileSync(file), before)
+  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
+})
+
+test('a checkpoint restores selected bytes and refuses a later manual edit', options, async t => {
+  const { client, dir, state } = await connect(t, ['--ipc'])
+  const checked = async (name, args) => {
+    const out = await call(client, name, { cwd: dir, ...args })
+    assert.equal(Boolean(out.isError), false, text(out))
+    return text(out)
+  }
+  const file = join(dir, 'subject.txt')
+  await checked('checkpoint', { action: 'mark', label: 'before', toolSummary:'Mark test fixture' })
+  const snippet = await checked('read_slices', { slices: [{ path: 'subject.txt', line: 1 }] })
+  const rev = snippet.match(/rev:([0-9a-f]{12})/)?.[1]
+  assert.equal(rev, createHash('sha256').update(original).digest('hex').slice(0,12))
+  const result = await checked('apply_edits', { edits: [
+    { path: 'subject.txt', expected_rev: rev, patch: '@@ -1 +1 @@\n-original\n+edited\n' },
+    { path: 'other.txt', create: 'keep\n' }
+  ] })
+  assert.match(result.split('\n')[0], /\[tx: t\d+\]/)
+  assert.match(await checked('checkpoint', { action: 'diff', target: 'before' }), /subject\.txt/)
+  const cli = spawnSync(executable, ['checkpoint', 'list', '--cwd', dir], {
+    encoding: 'utf8',
+    env: buildIsolatedEnv(state),
+    timeout: 5000,
+  })
+  assert.equal(cli.status, 0, cli.stderr)
+  assert.match(cli.stdout, /before/)
+  const rollback = { action: 'rollback', target: 'before', paths:['subject.txt'] }
+  await checked('checkpoint', { ...rollback, dry_run:true })
+  assert.equal(readFileSync(file,'utf8'), edited)
+  writeFileSync(file, 'manual\r\n')
+  const conflict = await call(client, 'checkpoint', { cwd:dir,...rollback })
+  assert.equal(conflict.isError,true,text(conflict))
+  assert.match(text(conflict), /subject\.txt/)
+  assert.equal(readFileSync(file,'utf8'), 'manual\r\n')
+  await checked('checkpoint', { ...rollback, force:true })
+  assert.equal(readFileSync(file,'utf8'), original)
+  assert.equal(readFileSync(join(dir,'other.txt'),'utf8'), 'keep\n')
+})
+
+test('resident search follows file name casing through edits and checkpoint rollback', options, async t => {
+  // The system temp directory uses a fresh catalog walk on each access. Exercise the watcher here.
+  const { client, dir, state } = await connect(t, [], join(root, 'target'))
+  mkdirSync(join(dir, '.git'))
+  const names = ['widget.ts', 'Widget.ts', 'WIDGET.ts']
+  const queries = [
+    ...names.map(pattern => ({ type: 'glob', pattern, case_sensitive: true })),
+    { type: 'text', pattern: 'widget-content-' },
+  ]
+  async function checked(session, name, args) {
+    const result = await call(session, name, { cwd: dir, ...args })
+    assert.equal(Boolean(result.isError), false, text(result))
+    return text(result)
+  }
+  async function compareWithFreshSession(name, content) {
+    const warm = await checked(client, 'batch_search', { queries })
+    const fresh = new NativeStdioMcpClient({ name: 'cold-search', version: '1' })
+    try {
+      await fresh.connect({
+        command: executable, args: ['mcp', '--workspace', dir], cwd: dir,
+        env: buildIsolatedEnv(state),
+      })
+      assert.equal(warm, await checked(fresh, 'batch_search', { queries }))
+    } finally {
+      await fresh.close()
+    }
+    if (name) {
+      assert.ok(warm.includes(`\n${name}\n  1: ${content}`), warm)
+    }
+  }
+  await compareWithFreshSession()
+  await checked(client, 'apply_edits', { edits: [{ path: names[0], create: 'widget-content-0\n' }] })
+  await compareWithFreshSession(names[0], 'widget-content-0')
+  await checked(client, 'checkpoint', { action: 'mark', label: 'before-case-renames' })
+  for (let i = 1; i < names.length; i++) {
+    const before = `widget-content-${i - 1}`
+    const after = `widget-content-${i}`
+    await checked(client, 'apply_edits', { edits: [{ path: names[i - 1], rename_to: names[i] }] })
+    await compareWithFreshSession(names[i], before)
+    await checked(client, 'apply_edits', { edits: [{ path: names[i], target: before, replacement: after }] })
+    await compareWithFreshSession(names[i], after)
+  }
+  await checked(client, 'checkpoint', { action: 'rollback', target: 'before-case-renames' })
+  await compareWithFreshSession(names[0], 'widget-content-0')
+})
+
+test('read then edit preserves mixed line endings and a newer manual edit', options, async t => {
+  const { client, dir, state } = await connect(t)
+  const path = '双语.txt'
+  const file = join(dir, path)
+  const encoded = body => Buffer.from('\uFEFF' + body, 'utf16le')
+  const initial = '备注\r\n名称=旧\r\n保留中文\n值=旧\r\n尾行'
+  writeFileSync(file, encoded(initial))
+
+  const cliRead = spawnSync(executable, ['read', '--no-ipc', path], {
+    cwd: dir, encoding: 'utf8', timeout: 5000, windowsHide: true,
+    env: buildIsolatedEnv(state),
+  })
+  assert.equal(cliRead.status, 0, cliRead.stderr)
+  const read = await call(client, 'read_slices', { cwd: dir, slices: [{ path }] })
+  assert.equal(Boolean(read.isError), false, text(read))
+  assert.ok(cliRead.stdout.includes('保留中文'), cliRead.stdout)
+  assert.ok(text(read).includes('保留中文'), text(read))
+  const rev = createHash('sha256').update(initial.replaceAll('\r\n', '\n')).digest('hex').slice(0, 12)
+  assert.ok(cliRead.stdout.includes('rev:' + rev), cliRead.stdout)
+  assert.ok(text(read).includes('rev:' + rev), text(read))
+
+  const manual = initial.replace('备注', '手工备注')
+  const target = '名称=旧\n保留中文\n值=旧'
+  const replacement = '名称=新\n保留中文\n值=新'
+  const request = { cwd: dir, edits: [{ path, expected_rev: rev, target, replacement }] }
+  const ambiguous = encoded(manual + '\n' + target)
+  writeFileSync(file, ambiguous)
+  const conflict = await call(client, 'apply_edits', request)
+  assert.equal(conflict.isError, true, text(conflict))
+  assert.match(text(conflict), /ambiguous/)
+  assert.deepEqual(readFileSync(file), ambiguous)
+
+  writeFileSync(file, encoded(manual))
+  const applied = await call(client, 'apply_edits', request)
+  assert.equal(Boolean(applied.isError), false, text(applied))
+  assert.deepEqual(readFileSync(file), encoded('手工备注\r\n名称=新\r\n保留中文\n值=新\r\n尾行'))
+})
+
+test('inline rollback guards manual edits when apply runs outside the journal', options, t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agyrs-inline-conflict-'))
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-inline-state-'))
+  t.after(() => {
+    rmSync(dir, { recursive:true, force:true })
+    rmSync(state, { recursive:true, force:true })
+  })
+  writeFileSync(join(dir, 'subject.txt'), original)
+  writeFileSync(join(dir, 'manual.cjs'), "require('node:fs').writeFileSync('subject.txt','manual\\n'); process.exitCode=1;\n")
+  const result = spawnSync(executable, ['apply','--no-ipc','--json-stdin'], {
+    cwd:dir, env: buildIsolatedEnv(state), input:JSON.stringify(editRequest(dir,{verify:'node manual.cjs',rollback_on_verify_fail:true})),encoding:'utf8',timeout:8000
+  })
+  assert.equal(result.status,1,result.stdout)
+  assert.match(result.stderr,/modified after commit/)
+  assert.equal(readFileSync(join(dir,'subject.txt'),'utf8'),'manual\n')
+})
+
+test('the post-write hook is fail-open without IPC or a usable path', options, t => {
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-hook-failopen-'))
+  t.after(() => rmSync(state, { recursive:true, force:true }))
+  for (const input of ['{bad','{}',JSON.stringify({cwd:root,toolCall:{args:{Path:'README.md'}}})]) {
+    const out = spawnSync(executable,['hook-post-tool'],{
+      input,encoding:'utf8',env: buildIsolatedEnv(state, {AGYRS_NO_IPC:'1'}),timeout:2000
+    })
+    assert.equal(out.status,0,out.stderr)
+    assert.equal(out.stderr,'')
+    assert.deepEqual(JSON.parse(out.stdout),{})
+  }
+})
+
+test('post-write invalidation reaches both sessions only after a successful edit', options, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agyrs-hook-windows-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const received = []
+  for (const id of [1, 2]) {
+    const token = createHash('sha256').update(dir + id).digest('hex').slice(0, 32)
+    const endpoint = '\\\\.\\pipe\\agyrs-hook-test-' + token
+    const server = createServer(socket => {
+      const input = createInterface({ input: socket })
+      input.once('line', line => {
+        received.push({ id, frame: JSON.parse(line) })
+        socket.end('{"ok":true}\n')
+      })
+    })
+    server.listen(endpoint)
+    await once(server, 'listening')
+    t.after(() => new Promise(resolve => server.close(resolve)))
+    writeFileSync(join(dir, 'session-' + id + '.json'), JSON.stringify({
+      version: 1, pid: process.pid, endpoint, token, roots: [dir],
+    }))
+  }
+  async function notify(error) {
+    const env = buildIsolatedEnv(dir, { AGYRS_IPC_DIR: dir, AGYRS_NO_IPC: '0' })
+    const child = spawn(executable, ['hook-post-tool'], { cwd: dir, env, windowsHide: true })
+    const finished = once(child, 'close')
+    child.stdin.end(JSON.stringify({ cwd: dir, error, toolCall: { args: { Path: 'subject.txt' } } }))
+    assert.equal((await finished)[0], 0)
+  }
+  await notify('write failed')
+  assert.deepEqual(received, [])
+  await notify(null)
+  assert.deepEqual(received.map(({ id }) => id).sort(), [1, 2])
+  for (const { frame } of received) {
+    assert.equal(frame.op, 'InvalidatePaths')
+    assert.deepEqual(frame.paths, ['subject.txt'])
+  }
+})
+
+test('resident function diffs and static call paths remain available in read-only code mode', options, async t => {
+  const { client, dir } = await connect(t, ['--profile', 'code', '--read-only'], tmpdir(), { AGYRS_LSP_DISABLE: '1' })
+  const path = 'entry.rs'
+  const request = { cwd: dir, session_id: 'reader', slices: [{ path }] }
+  const source = 'fn start() { mid(); }\nfn mid() { end(); }\nfn end() {}\n'
+  writeFileSync(join(dir, path), source)
+  const initial = await call(client, 'read_slices', request)
+  const since_rev = text(initial).match(/\[rev:([0-9a-f]{12})\b/)?.[1]
+  assert.ok(since_rev, text(initial))
+  assert.match(text(await call(client, 'read_slices', { ...request, since_rev })), /Unchanged/)
+  const isolated = await call(client, 'read_slices', { ...request, since_rev, session_id: 'other' })
+  assert.equal(isolated.isError, true, text(isolated))
+  const trace = await call(client, 'trace', { cwd: dir, symbol: 'start', to: 'end' })
+  assert.match(text(trace), /\[static\][\s\S]*-> mid[\s\S]*-> end/)
+  writeFileSync(join(dir, path), source.replace('end();', 'start();'))
+  const diff = await call(client, 'read_slices', { ...request, since_rev })
+  assert.match(text(diff), /-fn mid[\s\S]*\+fn mid/)
+  assert.doesNotMatch(text(diff), /fn start|fn end/)
+})
+
+test('record and verify-delta follow a registered workspace session without executing over IPC', options, async t => {
+  const { client, dir, state } = await trackedFixture(t, ['--ipc'])
+  const env = buildIsolatedEnv(state, { AGYRS_NO_IPC: '0', AGYRS_SESSION_ID: null })
+  const run = (args, input) => spawnSync(executable, args, { cwd: dir, env, input, encoding: 'utf8', windowsHide: true, timeout: 10000 })
+  await until(() => existsSync(join(state, 'ipc', `session-${client.proc.pid}.json`)), 5000, 'missing IPC discovery file')
+  const conversationId = 'verify-from-hooks'
+  const hook = run(['hook-pre-invocation'], JSON.stringify({ workspacePaths: [dir], conversationId, invocationNum: 0 }))
+  assert.equal(hook.status, 0, hook.stderr)
+  const record = () => run(['verify', '--record', '--', 'node', '--version'])
+  const first = record()
+  assert.equal(first.status, 0, first.stderr)
+  const initial = await call(client, 'verify_delta', { cwd: dir, session_id: conversationId })
+  assert.equal(initial.structuredContent?.state, 'first_run', text(initial))
+  assert.equal(record().status, 0)
+  const result = run(['verify-delta', '--json'])
+  assert.equal(result.status, 0, result.stderr)
+  assert.equal(JSON.parse(result.stdout).summary?.verify, 'passed')
+  const local = run(['verify-delta', '--json', '--no-ipc'])
+  assert.equal(JSON.parse(local.stdout).state, 'no_baseline')
+  const invalid = await call(client, 'verify_delta', { cwd: dir, _recording_scope: true })
+  assert.equal(invalid.isError, true)
+})
+
+test('verify_delta compares only recorded evidence across CLI and MCP, bound to session and checkpoint', options, async t => {
+  const { client, dir, state } = await trackedFixture(t, ['--ipc'])
+  const scope = { cwd: dir, session_id: 'delta-test' }
+  const env = buildIsolatedEnv(state)
+  const run = (...args) => spawnSync(executable, args, { cwd: dir, env, encoding: 'utf8', windowsHide: true })
+  const command = 'node check.cjs'
+  writeFileSync(join(dir, 'check.cjs'), `
+    const before = require('fs').readFileSync('subject.txt', 'utf8').startsWith('original')
+    console.error('error[E01]: same\\n --> src/lib.rs:' + (before ? 1 : 2) + ':2')
+    console.error('FAIL [ 0.01s] (1/2) app tests::' + (before ? 'old' : 'new'))
+    process.exit(1)
+  `)
+  const first = run('verify', '--record', '--session-id', scope.session_id, '--', command)
+  assert.equal(first.status, 1, first.stdout + first.stderr)
+  assert.match(first.stderr, /verify_delta: [a-f0-9]+ failed/)
+  const initial = await call(client, 'verify_delta', scope)
+  assert.equal(initial.structuredContent?.state, 'first_run', text(initial))
+  assert.equal((await call(client, 'checkpoint', { ...scope, action: 'mark', label: 'start' })).isError, false)
+  const edited = await call(client, 'apply_edits', editRequest(dir, { ...scope, verify: command, verify_record: true }))
+  assert.equal(edited.isError, false, text(edited))
+  const delta = await call(client, 'verify_delta', { ...scope, checkpoint: 'start' })
+  assert.deepEqual(delta.structuredContent?.summary, { new: 1, resolved: 1, existing: 1, verify: 'failed', tests: 'unknown', complete: true }, text(delta))
+  const changes = async () => (await call(client, 'changes', { ...scope, target: 'start' })).structuredContent
+  assert.deepEqual((await changes()).verify_delta, delta.structuredContent.summary)
+  for (const args of [['--profile', 'code'], ['--tools', 'changes'], ['--profile', 'code+verify']]) {
+    const expected = args.includes('code+verify') ? delta.structuredContent.summary : 'unavailable'
+    const cliView = run(...args, 'changes', '--target', 'start', '--session-id', scope.session_id)
+    assert.equal(cliView.status, 0, cliView.stderr)
+    assert.deepEqual(JSON.parse(cliView.stdout.slice(cliView.stdout.indexOf('{'))).verify_delta, expected)
+    const reader = new NativeStdioMcpClient({ name: 'changes-reader', version: '1' })
+    try {
+      await reader.connect({ command: executable, args: ['mcp', '--workspace', dir, ...args], cwd: dir, env })
+      const result = await call(reader, 'changes', { ...scope, target: 'start' })
+      assert.deepEqual(result.structuredContent?.verify_delta, expected, text(result))
+    } finally {
+      await reader.close()
+    }
+  }
+  const comparison = run('--profile', 'code+verify', 'verify-delta', '--baseline', initial.structuredContent.current, '--session-id', scope.session_id, '--json')
+  assert.equal(comparison.status, 0, comparison.stderr)
+  assert.deepEqual(JSON.parse(comparison.stdout).summary, delta.structuredContent.summary)
+  assert.equal((await call(client, 'verify_delta', { ...scope, session_id: 'different' })).structuredContent.summary, null)
+  writeFileSync(join(dir, '.hidden'), 'excluded by shared worktree inventory')
+  assert.deepEqual((await changes()).verify_delta, delta.structuredContent.summary)
+  writeFileSync(join(dir, 'subject.txt'), 'external')
+  assert.equal((await call(client, 'verify_delta', scope)).structuredContent.state, 'stale')
+  assert.equal((await changes()).verify_delta, 'unavailable')
+  const restricted = await connect(t, ['--profile', 'code+verify'], tmpdir(), {}, 'codex-mcp-client')
+  const restrictedTools = (await restricted.client.listTools()).tools
+  const names = restrictedTools.map(tool => tool.name)
+  for (const name of ['apply_edits', 'rename_symbol']) {
+    const properties = restrictedTools.find(tool => tool.name === name).inputSchema.properties
+    assert.deepEqual(Object.keys(properties).filter(key => key === 'format' || key.includes('verify')), [], name)
+  }
+  assert.ok(names.includes('verify_delta') && !names.some(name => /^(exec|job_|verify$)/.test(name)))
+  const rejected = await call(restricted.client, 'verify_delta', { cwd: restricted.dir, command: 'echo nope' })
+  assert.equal(rejected.isError, true)
+  const disabled = await call(restricted.client, 'apply_edits', editRequest(restricted.dir, { verify: command, verify_record: true }))
+  assert.equal(disabled.isError, true)
+  assert.equal(readFileSync(join(restricted.dir, 'subject.txt'), 'utf8'), original)
+})
+
+test('changes distinguishes pre-existing dirt, transaction paths, external drift and rollback', options, async t => {
+  const { client, dir } = await trackedFixture(t)
+  const scope = { cwd: dir, session_id: 'task-evidence' }
+  const checked = async (name, args) => {
+    const out = await call(client, name, { ...scope, ...args })
+    assert.equal(Boolean(out.isError), false, text(out))
+    return out.structuredContent
+  }
+  const snapshot = () => checked('changes', { target: 'before' })
+  const pending = join(dir, 'untracked.txt')
+  writeFileSync(pending, 'user-file')
+  await checked('checkpoint', { action: 'mark', label: 'before' })
+  const start = await snapshot()
+  assert.ok(start.pre_existing.some(row => row.path === 'src/core.rs' && row.status === 'modified_bytes'))
+  assert.ok(start.pre_existing.some(row => row.path === 'untracked.txt' && row.status === 'untracked_or_added'))
+  assert.deepEqual(start.transactions, [])
+  await checked('apply_edits', { edits: [
+    { path: 'subject.txt', rename_to: 'moved.txt' },
+    { path: 'untracked.txt', delete: true },
+    { path: 'src/core.rs', target: 'x + delta', replacement: 'x - delta' },
+  ] })
+  const applied = await snapshot()
+  assert.ok(applied.transactions.some(row => row.path === 'moved.txt' && row.renamed_from === 'subject.txt'))
+  assert.ok(applied.transactions.some(row => row.path === 'untracked.txt' && row.status === 'deleted'))
+  assert.deepEqual(applied.external, [])
+  assert.equal(applied.complete, false)
+  assert.ok(applied.unknown.some(row => row.path === 'src/core.rs'))
+  assert.equal(applied.verify_delta, 'unavailable')
+  writeFileSync(join(dir, 'side.txt'), 'outside the journal')
+  const drift = await snapshot()
+  assert.ok(drift.external.some(row => row.path === 'side.txt'))
+  const foreign = await call(client, 'changes', { ...scope, target: 'before', session_id: 'other' })
+  assert.equal(foreign.isError, true)
+  await checked('checkpoint', { action: 'rollback', target: 'before' })
+  const restored = await snapshot()
+  assert.ok(restored.transactions.some(row => row.source === 'rollback'))
+  assert.ok(restored.net.some(row => row.path === 'subject.txt' && row.status === 'unchanged'))
+  assert.equal(readFileSync(pending, 'utf8'), 'user-file')
+  assert.equal(readFileSync(join(dir, 'side.txt'), 'utf8'), 'outside the journal')
+})
+
+test('lazy analyze MCP tool runs all 6 repository analysis actions', options, async t => {
+  const { client, dir } = await trackedFixture(t)
+
+  const checks = [
+    [{ action: 'diff_impact', with_callers: true, with_tests: true }, /core_val/],
+    [{ action: 'dep_graph', paths: ['src/lib.rs'], direction: 'both' }, /core\.rs/],
+    [{ action: 'affected_tests', paths: ['src/core.rs'] }, /cargo test/],
+    [{ action: 'symbol_refs', symbol: 'core_val' }, /src\/lib\.rs/],
+    [{ action: 'repo_map', focus: ['src/lib.rs'] }, /run_app/],
+    [{ action: 'pack_context', paths: ['src/lib.rs', 'src/core.rs'] }, /core_val/],
+  ]
+  for (const [params, expectedRe] of checks) {
+    const out = await call(client, 'analyze', { cwd: dir, ...params })
+    assert.equal(Boolean(out.isError), false, `${params.action}: ${text(out)}`)
+    assert.match(text(out), expectedRe, `${params.action}: ${text(out)}`)
+  }
+  const bad = await call(client, 'analyze', { cwd: dir, action: 'bogus_action' })
+  assert.equal(bad.isError, true, text(bad))
+})
+
+test('oversized batch_search output spills to a read-only file under sandbox AGYRS_PLUGIN_DATA/results', options, async t => {
+  const { client, dir, pluginData } = await connect(t)
+  const makeRows = (start, end) =>
+    Array.from({ length: end - start }, (_, idx) => {
+      const tag = String(start + idx).padStart(3, '0')
+      return `// SPILL_ROW_${tag} ${'x'.repeat(90)}`
+    }).join('\n')
+  writeFileSync(join(dir, 'big_a.rs'), `${makeRows(0, 90)}\n`)
+  writeFileSync(join(dir, 'big_b.rs'), `${makeRows(90, 180)}\n`)
+
+  const out = await call(client, 'batch_search', {
+    cwd: dir,
+    queries: [{ type: 'text', pattern: 'SPILL_ROW_', max_results: 200 }],
+  })
+  assert.equal(Boolean(out.isError), false, text(out))
+  assert.ok(Buffer.byteLength(text(out), 'utf8') <= 9800, text(out))
+  const match = text(out).match(/\[full output spilled \([^)]+\): ([^\n]+?) — read_slices by line range\]/)
+  assert.ok(match, `expected spill footer in:\n${text(out)}`)
+  const spillPath = match[1].trim()
+  t.after(() => {
+    try { chmodSync(spillPath, 0o666) } catch {}
+  })
+
+  const normResultsDir = realpathSync.native(join(pluginData, 'results')).toLowerCase()
+  const normSpillPath = realpathSync.native(spillPath).toLowerCase()
+  assert.ok(normSpillPath.startsWith(normResultsDir), `${spillPath} not under ${normResultsDir}`)
+  assert.equal((statSync(spillPath).mode & 0o200), 0, `expected read-only mode on ${spillPath}`)
+  const fullSpill = readFileSync(spillPath, 'utf8')
+  assert.match(fullSpill, /SPILL_ROW_000/)
+  assert.match(fullSpill, /SPILL_ROW_179/)
+  const page = await call(client, 'read_slices', {
+    cwd: dir, slices: [{ path: spillPath, start_line: 1, end_line: 10 }],
+  })
+  assert.match(text(page), /SPILL_ROW_000/)
+})
+
+test('apply_edits supports replace_symbol and insert_symbol before/after while preserving CRLF', options, async t => {
+  const { client, dir } = await connect(t)
+  const file = join(dir, 'mod.rs')
+  writeFileSync(
+    file,
+    'pub fn alpha(x: i32) -> i32 {\r\n    x + 1\r\n}\r\n\r\npub fn beta(y: i32) -> i32 {\r\n    y * 2\r\n}\r\n',
+  )
+
+  const applied = await call(client, 'apply_edits', {
+    cwd: dir,
+    edits: [
+      { path: 'mod.rs', replace_symbol: 'alpha', replacement: 'pub fn alpha(x: i32) -> i32 {\n    x + 10\n}' },
+      { path: 'mod.rs', insert_symbol: 'beta', insert: 'before', replacement: '// before beta' },
+      { path: 'mod.rs', insert_symbol: 'beta', insert: 'after', replacement: 'pub fn gamma() -> i32 {\n    42\n}' },
+    ],
+  })
+  assert.equal(Boolean(applied.isError), false, text(applied))
+  assert.equal(
+    readFileSync(file, 'utf8'),
+    'pub fn alpha(x: i32) -> i32 {\r\n    x + 10\r\n}\r\n\r\n// before beta\r\npub fn beta(y: i32) -> i32 {\r\n    y * 2\r\n}\r\npub fn gamma() -> i32 {\r\n    42\r\n}\r\n',
+  )
+
+  const overlap = await call(client, 'apply_edits', {
+    cwd: dir,
+    edits: [
+      { path: 'mod.rs', replace_symbol: 'beta', replacement: 'pub fn beta() {}' },
+      { path: 'mod.rs', insert_symbol: 'beta', insert: 'before', replacement: '// nope' },
+    ],
+  })
+  assert.equal(overlap.isError, true, text(overlap))
+  assert.match(text(overlap), /\[effects: none\]/)
+})

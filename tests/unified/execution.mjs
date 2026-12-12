@@ -1,0 +1,496 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import test from 'node:test'
+import { NativeStdioMcpClient } from '../shell-blackbox/client.mjs'
+import { buildIsolatedEnv } from '../sandbox-env.mjs'
+import {
+  executable, options, original, edited, FULL_TOOLS_ARG, connect, editRequest, call, text, shell, until, readPids, pidAlive, createTreeFixture,
+} from './support.mjs'
+
+test('foreground handoff pages both Chinese output streams through the final error', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
+  const stdout = '标准输出😀\n'.repeat(19)
+  const stderr = '警告🌱\n'.repeat(11) + '最后一条错误\n'
+  writeFileSync(join(dir, 'produce.mjs'), [
+    "import { appendFileSync, existsSync } from 'node:fs'",
+    "import { setTimeout as delay } from 'node:timers/promises'",
+    "appendFileSync('launches.txt', 'once\\n')",
+    "while (!existsSync('continue')) await delay(10)",
+    'process.stdout.write(' + JSON.stringify(stdout) + ')',
+    'process.stderr.write(' + JSON.stringify(stderr) + ')',
+    'process.exitCode = 23',
+  ].join('\n'))
+
+  const started = await shell(client, 'exec', {
+    cwd: dir, command: 'node produce.mjs', foreground_wait_ms: 50, timeout_ms: 10000,
+  })
+  assert.ok(started.still_running && started.job_id, JSON.stringify(started))
+  writeFileSync(join(dir, 'continue'), '')
+  const finished = await shell(client, 'job_wait', { job_id: started.job_id, wait_ms: 5000 })
+  assert.equal(finished.exit_code, 23)
+  for (const [stream, expected] of [['stdout', stdout], ['stderr', stderr]]) {
+    const cursorKey = stream === 'stdout' ? 'offset_bytes' : 'stderr_offset_bytes'
+    const nextKey = stream === 'stdout' ? 'next_offset' : 'next_stderr_offset'
+    const bytes = Buffer.from(expected)
+    let cursor = 0
+    while (cursor < bytes.length) {
+      const page = await shell(client, 'log_read', {
+        job_id: started.job_id, stream, [cursorKey]: cursor,
+        options: { tail_bytes: 13, strip_ansi: false },
+      })
+      assert.equal(page.exit_code, 23)
+      assert.equal(page[stream + '_bytes'], bytes.length)
+      assert.equal(page[stream + '_offset'], cursor)
+      const next = page[nextKey]
+      assert.ok(next > cursor && next <= bytes.length, JSON.stringify(page))
+      assert.deepEqual(Buffer.from(page[stream]), bytes.subarray(cursor, next))
+      cursor = next
+    }
+  }
+  assert.equal(readFileSync(join(dir, 'launches.txt'), 'utf8'), 'once\n')
+})
+
+test('job_wait returns reusable offsets for every split of a readiness marker', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
+  const marker = 'READY'
+  for (const stream of ['stdout', 'stderr']) {
+    const cursor = stream === 'stdout' ? 'offset_bytes' : 'stderr_offset_bytes'
+    for (let split = 1; split < marker.length; split++) {
+      const gate = `continue-${stream}-${split}`
+      const prefix = 'service ' + marker.slice(0, split)
+      const command = [
+        'import pathlib, sys, time',
+        `print('${prefix}', file=sys.${stream}, end='', flush=True)`,
+        `while not pathlib.Path('${gate}').exists(): time.sleep(0.01)`,
+        `print('${marker.slice(split)}', file=sys.${stream}, flush=True)`,
+      ].join('\n')
+      const started = await shell(client, 'job_start', {
+        cwd: dir, shell: 'python', command, timeout_ms: 10000,
+        ready: { text: prefix, stream, line_end: false, wait_ms: 5000 },
+      })
+      assert.equal(started.wait_reason, 'matched')
+      const request = { job_id: started.job_id, ready: { text: marker, stream, line_end: false } }
+      const timeout = await call(client, 'job_wait', { ...request, wait_ms: 10, include_output: split % 2 === 0 })
+      assert.equal(Boolean(timeout.isError), false, text(timeout))
+      const partial = JSON.parse(text(timeout))
+      assert.equal(partial[cursor], timeout.structuredContent[cursor])
+      assert.equal(partial.wait_reason, 'timeout')
+      assert.ok(Number.isInteger(partial[cursor]) && partial[cursor] <= 'service '.length, JSON.stringify(partial))
+      writeFileSync(join(dir, gate), '')
+      const resumed = await shell(client, 'job_wait', { ...request, [cursor]: partial[cursor], wait_ms: 5000 })
+      assert.equal(resumed.wait_reason, 'matched')
+      assert.equal(resumed.match.text, marker)
+    }
+  }
+})
+
+test('a failed edit verification exposes all original bytes, one launch and the committed effects', options, async t => {
+  const { client, dir, audit } = await connect(t, FULL_TOOLS_ARG)
+  const logBytes = 8 * 1024 * 1024 + 37_111
+  const rootCause = '\nerror: original build failed on the final record\n'
+  writeFileSync(join(dir, 'produce.cjs'), [
+    "const fs = require('node:fs')",
+    "fs.appendFileSync('launches.txt', 'once\\n')",
+    'process.stdout.write(Buffer.alloc(' + logBytes + ', 120))',
+    'process.stdout.write(' + JSON.stringify(rootCause) + ')',
+    'process.exitCode = 23',
+  ].join('\n'))
+  createTreeFixture(dir)
+  const active = await shell(client, 'job_start', { command: 'node tree.cjs', cwd: dir })
+  assert.ok(active.job_id, JSON.stringify(active))
+  await until(() => readPids(dir), 8000, 'background job did not start')
+
+  const changed = await call(client, 'apply_edits', editRequest(dir, {
+    verify: 'node produce.cjs', rollback_on_verify_fail: false, max_verify_chars: 300,
+  }))
+  assert.equal(Boolean(changed.isError), false, text(changed))
+  assert.match(text(changed), /\[effects: applied — edits committed; do NOT re-apply, fix forward\]/)
+  assert.ok(Buffer.byteLength(text(changed)) <= 9800)
+  const logId = changed.structuredContent?.log_id
+  assert.match(logId || '', /^log-/)
+  assert.ok(text(changed).includes(logId))
+  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), edited)
+  assert.equal(readFileSync(join(dir, 'launches.txt'), 'utf8'), 'once\n')
+
+  const total = logBytes + Buffer.byteLength(rootCause)
+  const expected = createHash('sha256').update(Buffer.alloc(logBytes, 120)).update(rootCause).digest('hex')
+  const received = createHash('sha256')
+  let offset = 0
+  let finalPage
+  while (offset < total) {
+    const page = await shell(client, 'log_read', {
+      log_id: logId, stream: 'stdout', offset_bytes: offset,
+      options: { tail_bytes: 65_536, strip_ansi: false },
+    })
+    assert.equal(page.exit_code, 23)
+    assert.equal(page.stdout_bytes, total)
+    assert.equal(page.stdout_offset, offset)
+    assert.ok(page.next_offset > offset && page.next_offset <= total)
+    assert.equal(page.remaining, total - page.next_offset)
+    assert.equal(page.complete, page.next_offset === total)
+    if (page.complete) {
+      assert.equal(page.cursor, null)
+    } else {
+      assert.equal(page.cursor.tool, 'log_read')
+      assert.equal(page.cursor.arguments.offset_bytes, page.next_offset)
+      assert.equal(page.cursor.arguments.options.strip_ansi, false)
+    }
+    assert.equal(Buffer.byteLength(page.stdout), page.next_offset - offset)
+    received.update(page.stdout)
+    offset = page.next_offset
+    finalPage = page.stdout
+  }
+  assert.equal(received.digest('hex'), expected)
+  assert.ok(finalPage.endsWith(rootCause))
+  const background = await shell(client, 'job_list', { status: 'running' })
+  assert.ok(background.jobs.some(job => job.job_id === active.job_id))
+  await client.close()
+  const records = readFileSync(audit, 'utf8').trim().split(/\r?\n/).map(row => JSON.parse(row))
+  const launches = records.filter(row => row.tool === 'apply_edits.verify' && row.phase === 'start')
+  assert.equal(launches.length, 1, JSON.stringify(records))
+  assert.ok(records.some(row => row.audit_id === launches[0].audit_id && row.phase === 'finish' && row.exit_code === 23))
+})
+
+test('a clipped multi-file edit receipt preserves the verification job in both MCP outputs', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
+  const edits = Array.from({ length: 90 }, (_, i) => ({
+    path: i + '-' + 'long-name-'.repeat(12) + '.txt', create: 'ok\n',
+  }))
+  const result = await call(client, 'apply_edits', {
+    cwd: dir, edits, verify_shell: 'bash', verify: 'sleep 0.4 && echo verified',
+    verify_foreground_wait_ms: 5, verify_timeout_ms: 10000,
+  })
+  assert.equal(Boolean(result.isError), false, text(result))
+  const { effects, verify_status, job_id } = result.structuredContent
+  assert.equal(effects, 'applied')
+  assert.equal(verify_status, 'running')
+  assert.match(job_id, /^job-/)
+  assert.ok(text(result).split('\n')[0].includes(job_id), 'text-only host must see the handle on the first line')
+  const settled = await shell(client, 'job_wait', { job_id, wait_ms: 5000, verify_compact: false })
+  assert.equal(settled.exit_code, 0)
+})
+for (const reason of ['timeout', 'cancel']) {
+  for (const rollback of [true, false]) {
+    test(reason + ' kills the verification subtree and respects rollbackOnVerifyFail=' + rollback, options, async t => {
+      const { client, dir } = await connect(t)
+      createTreeFixture(dir)
+      const requestId = client.nextId
+      const started = performance.now()
+      const timeoutSec = reason === 'timeout' ? 3 : 30
+      const request = call(client, 'apply_edits', editRequest(dir, {
+        verify: 'node tree.cjs', verify_timeout_ms: timeoutSec * 1000, rollback_on_verify_fail: rollback,
+      }))
+      const pids = await until(() => readPids(dir), 8000, 'verification process tree did not launch')
+      assert.equal(pids.length, 2)
+      assert.ok(pids.every(pidAlive), 'both processes must exist before the termination event')
+      let stopAt = started + timeoutSec * 1000
+      if (reason === 'cancel') {
+        stopAt = performance.now()
+        await client.notification({ method: 'notifications/cancelled', params: { requestId, reason: 'cancel build' } })
+      }
+      const dead = until(() => pids.every(pid => !pidAlive(pid)), Math.max(1, stopAt + 2000 - performance.now()), 'tree survived two seconds past ' + reason)
+      const [, result] = await Promise.all([dead, request])
+      assert.equal(Boolean(result.isError), rollback, text(result))
+      assert.match(text(result), rollback ? /\[effects: none\]/ : /\[effects: applied/)
+      if (reason === 'timeout') assert.equal(result.structuredContent?.timed_out, true, text(result))
+      assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), rollback ? original : edited)
+    })
+  }
+}
+
+test('Windows sharing violation reports the owning descendant, its session job and the original effects', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
+  writeFileSync(join(dir, 'hold.ps1'), [
+    "$ErrorActionPreference = 'Stop'",
+    "$f = [IO.File]::Open((Join-Path $PWD 'subject.txt'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)",
+    "try { [IO.File]::WriteAllText((Join-Path $PWD 'owner.pid'), [string]$PID); Start-Sleep -Seconds 30 } finally { $f.Dispose() }",
+  ].join('\r\n'))
+  const job = await shell(client, 'job_start', {
+    cwd: dir, shell: 'bash',
+    command: 'powershell.exe -NoProfile -NonInteractive -File hold.ps1; exit "$?"',
+  })
+  const owner = await until(() => {
+    try { return Number(readFileSync(join(dir, 'owner.pid'), 'utf8')) } catch { return null }
+  }, 8000, 'file lock did not open')
+  const denied = await call(client, 'apply_edits', editRequest(dir))
+  assert.equal(denied.isError, true, text(denied))
+  assert.match(text(denied), /\[effects: none\]/)
+  const evidence = denied.structuredContent?.file_locks?.find(item => item.pid === owner)
+  assert.ok(evidence, text(denied))
+  assert.ok(evidence.process_name)
+  assert.equal(evidence.job_id, job.job_id)
+  assert.ok(text(denied).includes(evidence.process_name) && text(denied).includes(String(owner)) && text(denied).includes(job.job_id))
+  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
+})
+
+test('EOF reaps the live job subtree within two seconds and a fresh session has no running jobs', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
+  createTreeFixture(dir)
+  const job = await shell(client, 'job_start', { command: 'node tree.cjs', cwd: dir })
+  const pids = await until(() => readPids(dir), 8000, 'background processes did not start')
+  assert.ok(job.job_id && pids.every(pidAlive))
+  client.proc.stdin.end()
+  await until(() => pids.every(pid => !pidAlive(pid)), 2000, 'job survived MCP EOF')
+  await client.exitPromise
+  const fresh = await connect(t, FULL_TOOLS_ARG)
+  const list = await shell(fresh.client, 'job_list', { status: 'running' })
+  assert.equal(list.running_total, 0)
+  assert.deepEqual(list.jobs, [])
+})
+
+test('CLI exec --verify-compact compacts noisy build logs with the injected compactor', options, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agyrs-unified-cli-compact-'))
+  const state = join(dir, 'state')
+  mkdirSync(state)
+  mkdirSync(join(dir, 'src'))
+  t.after(() => rmSync(dir, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }))
+  writeFileSync(
+    join(dir, 'src', 'main.rs'),
+    'fn main() {\n    let ok = 1;\n    missing_fn();\n}\n',
+  )
+  writeFileSync(join(dir, 'noisy.cjs'), [
+    'for (let i = 0; i < 60; i++) process.stderr.write(`   Compiling dep-${i} v0.1.0\\n`)',
+    "process.stderr.write('error[E0425]: cannot find function `missing_fn`\\n --> src/main.rs:3:5\\n')",
+    'process.exitCode = 101',
+  ].join('\n'))
+
+  const proc = spawnSync(
+    executable,
+    ['exec', '--shell', 'bash', '--cwd', dir, '--verify-compact', '--command', 'node noisy.cjs'],
+    {
+      cwd: dir,
+      encoding: 'utf8',
+      windowsHide: true,
+      timeout: 20_000,
+      env: buildIsolatedEnv(state),
+    },
+  )
+  assert.equal(proc.error, undefined)
+  assert.equal(proc.status, 101, proc.stdout + proc.stderr)
+  const payload = JSON.parse(proc.stdout)
+  assert.equal(payload.ok, false)
+  assert.equal(payload.exit_code, 101)
+  assert.equal(typeof payload.verify_summary, 'string', proc.stdout)
+  assert.ok(payload.verify_summary.includes('missing_fn'), payload.verify_summary)
+  assert.ok(payload.verify_summary.includes('Source context (src/main.rs:3):'), payload.verify_summary)
+  assert.ok(!payload.verify_summary.includes('Compiling dep-30'), payload.verify_summary)
+  assert.equal(payload.stdout, '')
+  assert.equal(payload.stderr, '')
+  assert.ok(
+    !(payload.warnings || []).some(w => w.includes('verify_compact') || w.includes('unified agyrs')),
+    proc.stdout,
+  )
+})
+
+test('sandbox env helper redirects audit logs and ignores inherited IPC overrides', options, async t => {
+  const fakeHost = mkdtempSync(join(tmpdir(), 'agyrs-fake-host-'))
+  const ws = mkdtempSync(join(tmpdir(), 'agyrs-iso-ws-'))
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-iso-state-'))
+  const client = new NativeStdioMcpClient({ name: 'iso-verify', version: '1' })
+  t.after(async () => {
+    try { await client.close() } finally {
+      rmSync(fakeHost, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      rmSync(ws, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+    }
+  })
+  const sentinelAudit = join(fakeHost, 'agyrs-shell', 'audit.jsonl')
+  const sentinelIpc = join(fakeHost, 'ipc', 'session-999999.json')
+  mkdirSync(dirname(sentinelAudit), { recursive: true })
+  mkdirSync(dirname(sentinelIpc), { recursive: true })
+  const auditSentinelBytes = Buffer.from('{"sentinel":true}\n', 'utf8')
+  const ipcSentinelBytes = Buffer.from('{"version":1,"pid":999999,"endpoint":"\\\\.\\pipe\\bogus-sentinel","token":"deadbeef"}\n', 'utf8')
+  writeFileSync(sentinelAudit, auditSentinelBytes)
+  writeFileSync(sentinelIpc, ipcSentinelBytes)
+  writeFileSync(join(ws, 'subject.txt'), original)
+
+  const poisonedHostEnv = {
+    ...process.env,
+    LOCALAPPDATA: fakeHost,
+    XDG_STATE_HOME: fakeHost,
+    AGYRS_IPC_DIR: join(fakeHost, 'ipc'),
+    AGYRS_PLUGIN_DATA: join(fakeHost, 'plugin-data'),
+    PLUGIN_DATA: join(fakeHost, 'plugin-data'),
+    AGYRS_IPC_ENDPOINT: '\\\\.\\pipe\\nonexistent-host-pipe',
+    AGYRS_IPC_TOKEN: 'poisoned-host-token',
+  }
+  const isolatedEnv = buildIsolatedEnv(state, { AGYRS_SHELL_COMPACT_DEFAULT: '0' }, poisonedHostEnv)
+  assert.equal(isolatedEnv.AGYRS_IPC_ENDPOINT, undefined)
+  assert.equal(isolatedEnv.AGYRS_IPC_TOKEN, undefined)
+  assert.equal(isolatedEnv.AGYRS_PLUGIN_DATA, join(state, 'plugin-data'))
+  assert.equal(isolatedEnv.PLUGIN_DATA, join(state, 'plugin-data'))
+
+  await client.connect({
+    command: executable,
+    args: ['mcp', '--workspace', ws],
+    cwd: ws,
+    env: isolatedEnv,
+  })
+  const execRes = await call(client, 'exec', { cwd: ws, command: 'echo isolated-exec' })
+  assert.equal(Boolean(execRes.isError), false, text(execRes))
+  const editRes = await call(client, 'apply_edits', {
+    ...editRequest(ws),
+    verify: 'node -e "process.exit(0)"',
+  })
+  assert.equal(Boolean(editRes.isError), false, text(editRes))
+  assert.equal(editRes.structuredContent?.verify_status, 'passed', text(editRes))
+  await client.close()
+  assert.equal(client.proc.exitCode, 0, 'MCP must shut down cleanly before checking audit files')
+
+  assert.equal(readFileSync(join(ws, 'subject.txt'), 'utf8'), edited)
+  assert.ok(readFileSync(sentinelAudit).equals(auditSentinelBytes), 'simulated host audit.jsonl was modified')
+  assert.ok(readFileSync(sentinelIpc).equals(ipcSentinelBytes), 'simulated host IPC file was modified')
+  const sandboxAudit = join(state, 'agyrs-shell', 'audit.jsonl')
+  const records = readFileSync(sandboxAudit, 'utf8').trim().split(/\r?\n/).map(line => JSON.parse(line))
+  for (const [tool, command] of [['exec', 'echo isolated-exec'], ['apply_edits.verify', 'node -e "process.exit(0)"']]) {
+    assert.ok(records.some(row => row.tool === tool && row.command === command &&
+      row.phase === 'finish' && row.exit_code === 0), `missing successful ${tool} audit entry: ${JSON.stringify(records)}`)
+  }
+})
+
+// Phase 1 + Phase 2 black-box E2E tests
+
+test('default profile exec runs synchronously without handoff even with foreground_wait_ms', options, async t => {
+  const { client, dir } = await connect(t)
+  writeFileSync(join(dir, 'short.cjs'), "setTimeout(() => { console.log('sync-finished') }, 80)\n")
+  const res = await shell(client, 'exec', {
+    cwd: dir,
+    command: 'node short.cjs',
+    foreground_wait_ms: 10,
+    timeout_ms: 10_000,
+  })
+  assert.equal(res.exit_code, 0, JSON.stringify(res))
+  assert.equal(res.still_running, false, JSON.stringify(res))
+  assert.equal(res.job_id, undefined, JSON.stringify(res))
+  assert.match(res.stdout, /sync-finished/)
+})
+
+test('exec returns HOST_APPROVAL_REQUIRED for git push / rm -rf while allowing echo "git push"', options, async t => {
+  const { client, dir } = await connect(t)
+  mkdirSync(join(dir, 'some-dir'), { recursive: true })
+  writeFileSync(join(dir, 'some-dir', 'keep.txt'), 'keep\n')
+
+  for (const dangerous of ['git push origin main', 'rm -rf ./some-dir']) {
+    const blocked = await call(client, 'exec', { cwd: dir, command: dangerous })
+    assert.equal(blocked.isError, true, `${dangerous} must be blocked: ${text(blocked)}`)
+    const payload = blocked.structuredContent || JSON.parse(text(blocked))
+    assert.equal(payload.error_code, 'HOST_APPROVAL_REQUIRED', text(blocked))
+  }
+  assert.equal(readFileSync(join(dir, 'some-dir', 'keep.txt'), 'utf8'), 'keep\n')
+
+  const allowed = await shell(client, 'exec', { cwd: dir, command: 'echo "git push"' })
+  assert.equal(allowed.exit_code, 0)
+  assert.match(allowed.stdout, /git push/)
+})
+
+test('SessionStart IPC RegisterSession seeds omitted cwd for modern 2026 stateless exec', options, async t => {
+  const clientCwd = mkdtempSync(join(tmpdir(), 'agyrs-ss-decoy-'))
+  const ws = mkdtempSync(join(tmpdir(), 'agyrs-ss-ws-'))
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-ss-state-'))
+  writeFileSync(join(ws, 'README.md'), '# session start ws\n')
+  const client = new NativeStdioMcpClient({ name: 'session-start-2026', version: '1' })
+  t.after(async () => {
+    try { await client.close() } finally {
+      rmSync(clientCwd, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      rmSync(ws, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+      rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+    }
+  })
+
+  const isoEnv = buildIsolatedEnv(state, {
+    AGYRS_SHELL_REQUIRE_CWD: '1',
+    AGYRS_SHELL_STRUCTURED_CONTENT: '1',
+    AGYRS_SHELL_COMPACT_DEFAULT: '0',
+    AGYRS_NO_IPC: '0',
+  })
+  await client.connect({
+    command: executable,
+    args: ['mcp', '--ipc'],
+    cwd: clientCwd,
+    env: isoEnv,
+  })
+  const discPath = join(state, 'ipc', `session-${client.proc.pid}.json`)
+  await until(() => existsSync(discPath), 5000, 'missing IPC discovery file')
+
+  const meta2026 = { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' }
+  const before = await client.request('tools/call', {
+    name: 'exec',
+    arguments: { command: 'echo no-cwd' },
+    _meta: meta2026,
+  })
+  assert.equal(before.isError, true, text(before))
+  const beforeJson = before.structuredContent || JSON.parse(text(before))
+  assert.equal(beforeJson.error_code, 'CWD_REQUIRED', text(before))
+
+  const hookRes = spawnSync(executable, ['session-start'], {
+    cwd: ws,
+    input: JSON.stringify({ cwd: ws, workspacePaths: [ws], conversationId: 'conv-ss-2026' }),
+    env: isoEnv,
+    encoding: 'utf8',
+    windowsHide: true,
+    timeout: 10_000,
+  })
+  assert.equal(hookRes.status, 0, hookRes.stderr)
+
+  const after = await client.request('tools/call', {
+    name: 'exec',
+    arguments: { command: 'node -e "console.log(process.cwd())"' },
+    _meta: meta2026,
+  })
+  assert.equal(Boolean(after.isError), false, text(after))
+  const afterJson = after.structuredContent || JSON.parse(text(after))
+  assert.equal(afterJson.exit_code, 0)
+  const actualCwd = realpathSync.native(afterJson.stdout.trim()).toLowerCase()
+  const expectedCwd = realpathSync.native(ws).toLowerCase()
+  assert.equal(actualCwd, expectedCwd)
+})
+
+test('batch_search type fuzzy matches paths and rejects unsupported text-only options', options, async t => {
+  const { client, dir } = await connect(t)
+  mkdirSync(join(dir, 'src', 'auth'), { recursive: true })
+  mkdirSync(join(dir, 'src', 'billing'), { recursive: true })
+  writeFileSync(join(dir, 'src', 'auth', 'login_handler.ts'), 'export function handleUserLogin() {}\n')
+  writeFileSync(join(dir, 'src', 'billing', 'invoice_service.ts'), 'export function issueInvoice() {}\n')
+
+  const ok = await call(client, 'batch_search', {
+    cwd: dir,
+    queries: [{ type: 'fuzzy', pattern: 'lgn_hndlr' }],
+  })
+  assert.equal(Boolean(ok.isError), false, text(ok))
+  assert.match(text(ok), /src\/auth\/login_handler\.ts/)
+  assert.doesNotMatch(text(ok), /invoice_service\.ts/)
+
+  for (const invalidOpt of [{ context_lines: 2 }, { case_sensitive: true }]) {
+    const bad = await call(client, 'batch_search', {
+      cwd: dir,
+      queries: [{ type: 'fuzzy', pattern: 'lgn', ...invalidOpt }],
+    })
+    assert.equal(bad.isError, true, text(bad))
+    assert.match(text(bad), /Parameter\(s\) not supported for type: "fuzzy" queries/)
+  }
+})
+
+test('exec preserves source assignments and inherited fixture values in output', options, async t => {
+  const fixture = 'sample-output-marker'
+  const { client, dir } = await connect(t, [], tmpdir(), {
+    AGYRS_SHELL_SCRUB_ENV: '0',
+    AGYRS_SHELL_REDACT_OUTPUT: '1',
+    MY_API_TOKEN: fixture,
+  })
+  const source = 'let secret_key = config.key;'
+  writeFileSync(join(dir, 'emit-source.cjs'), [
+    `process.stdout.write(${JSON.stringify(source)})`,
+    'process.stderr.write(process.env.MY_API_TOKEN)',
+  ].join('\n'))
+  const res = await shell(client, 'exec', {
+    cwd: dir,
+    command: 'node emit-source.cjs',
+  })
+  assert.equal(res.exit_code, 0)
+  assert.equal(res.stdout, source)
+  assert.equal(res.stderr, fixture)
+})

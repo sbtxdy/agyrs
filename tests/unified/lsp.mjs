@@ -1,0 +1,154 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { NativeStdioMcpClient } from '../shell-blackbox/client.mjs'
+import { buildIsolatedEnv } from '../sandbox-env.mjs'
+import {
+  executable, options, call, text,
+} from './support.mjs'
+
+test('lazy LSP proxy CLI diagnostics/semantic-refs and atomic rename_symbol + checkpoint rollback work end-to-end', options, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agyrs-lsp-ws-'))
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-lsp-state-'))
+  const mcpClient = new NativeStdioMcpClient({ name: 'lsp-e2e', version: '1' })
+  t.after(async () => {
+    try { await mcpClient.close() } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+      rmSync(state, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    }
+  })
+  mkdirSync(join(dir, 'src'), { recursive: true })
+  const fileA = join(dir, 'src', 'a.ts')
+  const fileB = join(dir, 'src', 'b.ts')
+  writeFileSync(join(dir, 'tsconfig.json'), '{}')
+  writeFileSync(fileA, 'export function oldSym(): number {\n  return 1;\n}\n')
+  writeFileSync(fileB, 'import { oldSym } from "./a";\nexport const v = oldSym();\n')
+
+  const mockLsp = join(state, 'mock-ts-lsp.mjs')
+  writeFileSync(mockLsp, [
+    'import fs from "node:fs";',
+    'import path from "node:path";',
+    'import { fileURLToPath, pathToFileURL } from "node:url";',
+    'let buf = Buffer.alloc(0);',
+    'const docs = new Map();',
+    'let previewSeen = false;',
+    'const send = (msg) => {',
+    '  const p = Buffer.from(JSON.stringify(msg), "utf8");',
+    '  process.stdout.write(Buffer.concat([Buffer.from(`Content-Length: ${p.length}\\r\\n\\r\\n`), p]));',
+    '};',
+    'const uriToFs = (u) => fileURLToPath(u);',
+    'const handle = (m) => {',
+    '  if (JSON.stringify(m.params || {}).includes("virtualOnly")) previewSeen = true;',
+    '  if (previewSeen) process.exit(71);',
+    '  if (m.method === "initialize") {',
+    '    send({ jsonrpc: "2.0", id: m.id, result: { capabilities: { positionEncoding: "utf-16", textDocumentSync: 1, referencesProvider: true, renameProvider: { prepareProvider: true } } } });',
+    '  } else if (m.method === "textDocument/didOpen") {',
+    '    docs.set(m.params.textDocument.uri, m.params.textDocument.text);',
+    '    send({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri: m.params.textDocument.uri, diagnostics: [{ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 6 } }, severity: 2, code: "TS001", source: "mock-ts", message: "mock warn" }] } });',
+    '  } else if (m.method === "textDocument/references") {',
+    '    const curUri = m.params.textDocument.uri;',
+    '    const curDir = path.dirname(uriToFs(curUri));',
+    '    const bUri = pathToFileURL(path.join(curDir, "b.ts")).href;',
+    '    send({ jsonrpc: "2.0", id: m.id, result: [{ uri: curUri, range: { start: { line: 0, character: 16 }, end: { line: 0, character: 22 } } }, { uri: bUri, range: { start: { line: 1, character: 17 }, end: { line: 1, character: 23 } } }] });',
+    '  } else if (m.method === "textDocument/prepareRename") {',
+    '    send({ jsonrpc: "2.0", id: m.id, result: { range: { start: { line: 0, character: 16 }, end: { line: 0, character: 22 } }, placeholder: "oldSym" } });',
+    '  } else if (m.method === "textDocument/rename") {',
+    '    const curUri = m.params.textDocument.uri;',
+    '    const curDir = path.dirname(uriToFs(curUri));',
+    '    const bUri = pathToFileURL(path.join(curDir, "b.ts")).href;',
+    '    const newName = m.params.newName;',
+    '    if (newName === "raceSource") fs.writeFileSync(uriToFs(curUri), docs.get(curUri).replace("oldSym", "newVar"));',
+    '    if (newName === "raceSibling") fs.writeFileSync(uriToFs(bUri), fs.readFileSync(uriToFs(bUri), "utf8").replaceAll("oldSym", "newVar"));',
+    '    send({ jsonrpc: "2.0", id: m.id, result: { changes: {',
+    '      [curUri]: [{ range: { start: { line: 0, character: 16 }, end: { line: 0, character: 22 } }, newText: newName }],',
+    '      [bUri]: [{ range: { start: { line: 0, character: 9 }, end: { line: 0, character: 15 } }, newText: newName }, { range: { start: { line: 1, character: 17 }, end: { line: 1, character: 23 } }, newText: newName }]',
+    '    } } });',
+    '  } else if (m.method === "shutdown") {',
+    '    send({ jsonrpc: "2.0", id: m.id, result: null });',
+    '  } else if (m.method === "exit") { process.exit(0); }',
+    '};',
+    'process.stdin.on("data", (chunk) => {',
+    '  buf = Buffer.concat([buf, chunk]);',
+    '  for (;;) {',
+    '    const sep = buf.indexOf("\\r\\n\\r\\n");',
+    '    if (sep === -1) break;',
+    '    const m = /Content-Length:\\s*(\\d+)/i.exec(buf.slice(0, sep).toString("utf8"));',
+    '    if (!m) break;',
+    '    const len = Number(m[1]);',
+    '    if (buf.length < sep + 4 + len) break;',
+    '    const body = buf.slice(sep + 4, sep + 4 + len).toString("utf8");',
+    '    buf = buf.slice(sep + 4 + len);',
+    '    handle(JSON.parse(body));',
+    '  }',
+    '});',
+  ].join('\n'))
+
+  const lspEnv = buildIsolatedEnv(state, { AGYRS_LSP_TS_BIN: mockLsp, AGYRS_NO_IPC: '1' })
+  const lspCli = spawnSync(executable, ['lsp', '--cwd', dir], {
+    cwd: dir, env: lspEnv, encoding: 'utf8', windowsHide: true, timeout: 10_000,
+  })
+  assert.equal(lspCli.status, 0, lspCli.stderr)
+  assert.match(lspCli.stdout, /LSP proxy:.*servers=/)
+
+  const diagCli = spawnSync(executable, ['diagnostics', 'src/a.ts', '--cwd', dir], {
+    cwd: dir, env: lspEnv, encoding: 'utf8', windowsHide: true, timeout: 15_000,
+  })
+  assert.equal(diagCli.status, 0, diagCli.stderr)
+  assert.match(diagCli.stdout, /TS001/)
+
+  const refsCli = spawnSync(executable, ['semantic-refs', 'src/a.ts', '--line', '1', '--character', '16', '--cwd', dir], {
+    cwd: dir, env: lspEnv, encoding: 'utf8', windowsHide: true, timeout: 15_000,
+  })
+  assert.equal(refsCli.status, 0, refsCli.stderr)
+  assert.match(refsCli.stdout, /src\/b\.ts:2:18/)
+
+  await mcpClient.connect({
+    command: executable,
+    args: ['mcp', '--workspace', dir],
+    cwd: dir,
+    env: lspEnv,
+  })
+  const rejectUnsafePreview = async () => {
+    const previous = readFileSync(fileA)
+    const modified = statSync(fileA).mtimeMs
+    const result = await call(mcpClient, 'apply_edits', {
+      cwd: dir, dry_run: true, lsp_check: true,
+      edits: [{ path: 'src/a.ts', target: 'oldSym', replacement: 'virtualOnly' }],
+    })
+    assert.equal(result.isError, true, text(result))
+    assert.match(text(result), /lsp_check.*no isolated in-memory LSP session/)
+    assert.deepEqual(readFileSync(fileA), previous)
+    assert.equal(statSync(fileA).mtimeMs, modified)
+  }
+  await rejectUnsafePreview()
+  const renamed = await call(mcpClient, 'rename_symbol', {
+    cwd: dir, path: 'src/a.ts', line: 1, character: 16, new_name: 'newSym',
+  })
+  assert.equal(Boolean(renamed.isError), false, text(renamed))
+  assert.match(readFileSync(fileA, 'utf8'), /export function newSym/)
+  assert.match(readFileSync(fileB, 'utf8'), /import \{ newSym \} from "\.\/a";\nexport const v = newSym\(\);/)
+
+  const rolledBack = await call(mcpClient, 'checkpoint', {
+    cwd: dir, action: 'rollback', target: 'last',
+  })
+  assert.equal(Boolean(rolledBack.isError), false, text(rolledBack))
+  assert.match(readFileSync(fileA, 'utf8'), /export function oldSym/)
+  assert.match(readFileSync(fileB, 'utf8'), /import \{ oldSym \} from "\.\/a";\nexport const v = oldSym\(\);/)
+  const originalA = readFileSync(fileA, 'utf8')
+  const originalB = readFileSync(fileB, 'utf8')
+  await rejectUnsafePreview()
+  for (const newName of ['raceSource', 'raceSibling']) {
+    const rejected = await call(mcpClient, 'rename_symbol', {
+      cwd: dir, path: 'src/a.ts', line: 1, character: 16, new_name: newName, strict_rev: true,
+    })
+    assert.equal(rejected.isError, true, newName + ": " + text(rejected))
+    assert.match(text(rejected), /changed during rename/)
+    assert.equal(readFileSync(fileA, 'utf8'), newName === 'raceSource' ? originalA.replace('oldSym', 'newVar') : originalA)
+    assert.equal(readFileSync(fileB, 'utf8'), newName === 'raceSibling' ? originalB.replaceAll('oldSym', 'newVar') : originalB)
+    writeFileSync(fileA, originalA)
+    writeFileSync(fileB, originalB)
+  }
+})

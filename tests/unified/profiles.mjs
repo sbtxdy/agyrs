@@ -1,0 +1,350 @@
+import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { pathToFileURL } from 'node:url'
+import { NativeStdioMcpClient } from '../shell-blackbox/client.mjs'
+import { buildIsolatedEnv } from '../sandbox-env.mjs'
+import {
+  root, executable, options, original, connect, editRequest, call, text,
+} from './support.mjs'
+
+test('host profile aligns advertised and actual code and compact shell budgets', options, async t => {
+  for (const [name, limit, eager] of [['codex-mcp-client', 16384, 3], ['Antigravity', 10200, 5], ['other', 9800, 5]]) {
+    const { client, dir } = await connect(t, [], tmpdir(), {
+      AGYRS_MAX_INLINE_BYTES: null, AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: null,
+      AGYRS_SHELL_STRUCTURED_CONTENT: '0', AGYRS_SHELL_COMPACT_DEFAULT: '1',
+    }, name)
+    const { tools } = await client.listTools()
+    assert.equal(tools.find(tool => tool.name === 'read_slices').inputSchema.properties.max_chars.maximum, limit)
+    assert.equal(tools.filter(tool => tool._meta?.['anthropic/alwaysLoad']).length, eager)
+    const lines = 'abcdefghijklmnopqrstuvwxy\n'.repeat(405)
+    writeFileSync(join(dir, 'budget.txt'), lines)
+    const read = await call(client, 'read_slices', { cwd: dir, slices: [{ path: 'budget.txt' }] })
+    assert.equal(read.isError, false, text(read))
+    if (name === 'codex-mcp-client') {
+      assert.match(read.structuredContent.text, /405:abc/)
+      assert.equal(read.structuredContent.complete, true)
+      assert.match(text(read), /structuredContent\.text/)
+    } else {
+      assert.equal(read.structuredContent.text, undefined)
+      assert.equal(text(read).includes('405:abc'), false, name)
+    }
+    assert.ok(Buffer.byteLength(JSON.stringify(read)) <= limit)
+    const result = await call(client, 'exec', { cwd: dir, command: "printf '%012000d' 0" })
+    const payload = JSON.parse(text(result))
+    assert.equal(payload.exit_code, 0, name)
+    assert.equal(payload.stdout.length === 12000, limit > 12000, name)
+    assert.ok(Buffer.byteLength(text(result)) <= limit)
+    if (limit < 12000) assert.ok(payload.read_hint && payload.log_id, name)
+    const blocked = await call(client, 'exec', { cwd: dir, command: 'git push origin main' })
+    const approval = JSON.parse(text(blocked))
+    assert.equal(approval.error_code, 'HOST_APPROVAL_REQUIRED')
+    const expected = { 'codex-mcp-client': 'exec_command', Antigravity: 'run_command', other: 'host approval flow' }
+    assert.ok(approval.hint.includes(expected[name]), approval.hint)
+  }
+})
+
+test('Codex receives code text alongside cursors, trace evidence and edit receipts', options, async t => {
+  const { client, dir } = await connect(t, ['--profile', 'code'], tmpdir(), {
+    AGYRS_HOST_PROFILE: 'codex', AGYRS_LSP_DISABLE: '1',
+  })
+  const path = 'entry.rs'
+  writeFileSync(join(dir, path), 'fn start() { mid(); mid(); }\nfn mid() { end(); }\nfn end() {}\n')
+  const read = async (name, args) => {
+    const result = await call(client, name, { cwd: dir, ...args })
+    assert.equal(result.isError, false, text(result))
+    assert.equal(result.structuredContent.text, text(result), name)
+    return result.structuredContent
+  }
+  const slices = [{ path }]
+  const initial = await read('read_slices', { slices })
+  assert.match(initial.text, /fn start\(\)/)
+  const since_rev = initial.text.match(/\[rev:([a-f0-9]{12})/)?.[1]
+  assert.ok(since_rev)
+  assert.match((await read('read_slices', { slices, since_rev })).text, /Unchanged/)
+  const first = await read('batch_search', { queries: [{ type: 'ast', language: 'rs', pattern: 'mid()', path, max_results: 1 }] })
+  assert.match(first.text, /entry\.rs/)
+  assert.equal(first.complete, false)
+  const last = await read(first.cursor.tool, first.cursor.arguments)
+  assert.equal(last.complete, true)
+  assert.notEqual(last.text, first.text)
+  const trace = await read('trace', { symbol: 'start', to: 'end' })
+  assert.match(trace.text, /-> mid[\s\S]*-> end/)
+  assert.equal(typeof trace.complete, 'boolean')
+  const denied = await call(client, 'apply_edits', editRequest(dir, { format: true }))
+  assert.equal(denied.isError, true)
+  assert.equal(denied.structuredContent.write, 'none')
+  assert.equal(denied.structuredContent.text, text(denied))
+  assert.match(denied.structuredContent.text, /format/i)
+})
+
+test('Codex dense pages preserve every line across the wire limit', options, async t => {
+  const limit = 4096
+  const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_MAX_INLINE_BYTES: String(limit) }, 'codex')
+  const path = 'dense.txt'
+  const lines = Array.from({ length: 170 }, (_, index) => `line-${index} 猫🐾 "\\quoted\\"`)
+  writeFileSync(join(dir, path), lines.join('\n') + '\n')
+  const seen = []
+  let args = { slices: [{ path }] }
+  for (let page = 0; page < 10; page++) {
+    const result = await call(client, 'read_slices', { cwd: dir, ...args })
+    assert.equal(result.isError, false, text(result))
+    assert.ok(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: page, result })) <= limit)
+    const { text: body, cursor, complete } = result.structuredContent
+    for (const match of body.matchAll(/^\d+:(.+)$/gmu)) seen.push(match[1])
+    if (complete) break
+    assert.equal(cursor.tool, 'read_slices')
+    assert.match(cursor.arguments.slices[0].expected_rev, /^[a-f0-9]{12}$/)
+    args = cursor.arguments
+  }
+  assert.deepEqual(seen, lines)
+})
+
+test('explicit host, budget, eager and code permissions take precedence over client identity', options, async t => {
+  const { client, dir } = await connect(t, ['--profile', 'code', '--eager-tools', 'analyze'], tmpdir(), {
+    AGYRS_HOST_PROFILE: 'generic', AGYRS_MAX_INLINE_BYTES: '4096',
+  }, 'codex')
+  const { tools } = await client.listTools()
+  assert.equal(tools.find(tool => tool.name === 'read_slices').inputSchema.properties.max_chars.maximum, 4096)
+  assert.deepEqual(tools.filter(tool => tool._meta?.['anthropic/alwaysLoad']).map(tool => tool.name), ['analyze'])
+  assert.equal(tools.some(tool => tool.name === 'exec'), false)
+  const result = await call(client, 'apply_edits', editRequest(dir, { format: true }))
+  assert.equal(result.isError, true)
+  assert.equal(result.structuredContent.write, 'none')
+  assert.equal(result.structuredContent.text, undefined)
+  for (const name of ['apply_edits', 'rename_symbol']) {
+    const denied = await call(client, name, { cwd: 'C:relative', verify: 'echo not-run' })
+    assert.equal(denied.isError, true)
+    assert.equal(denied.structuredContent.write, 'none')
+    assert.equal(denied.structuredContent.verify, 'skipped')
+  }
+  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
+})
+
+test('search and analysis distinguish lexical, static and partial results', options, async t => {
+  const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_LSP_DISABLE: '1' })
+  writeFileSync(join(dir, 'input.rs'), 'pub fn original() {}\noriginal();\n')
+  const search = await call(client, 'batch_search', { cwd: dir, queries: [
+    { type: 'text', pattern: 'original', path: 'subject.txt', enclosing: true },
+    { type: 'text', pattern: 'original', path: 'input.rs', enclosing_role: 'def', definition_body: true },
+    { type: 'text', pattern: 'original', path: 'input.rs', max_results: 1 },
+  ] })
+  const sections = text(search).split(/^## Query /m).slice(1)
+  assert.match(sections[0], /\[lexical\]/)
+  assert.doesNotMatch(sections[0], /\[static\]/)
+  assert.match(sections[1], /\[static\]/)
+  assert.match(sections[2], /\[partial\]/)
+  const refs = await call(client, 'analyze', { cwd: dir, action: 'semantic_refs', symbol: 'original', paths: ['.'] })
+  assert.match(text(refs), /^\[static\] \[fallback:/)
+  assert.doesNotMatch(text(refs), /\[semantic\]/)
+})
+
+test('stateless MCP 2026 negotiates host from the first tools/list and keeps it stable', options, () => {
+  const frames = ['codex', 'other'].map((name, index) => JSON.stringify({
+    jsonrpc: '2.0', id: index + 1, method: 'tools/list', params: { _meta: {
+      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientInfo': { name, version: '1' },
+    } },
+  }))
+  const env = { ...process.env, AGYRS_SESSION_IPC: '0', AGYRS_HOT_RELOAD: '0' }
+  delete env.AGYRS_MAX_INLINE_BYTES
+  delete env.AGYRS_HOST_PROFILE
+  const child = spawnSync(executable, ['mcp', '--tools', 'read_slices'], {
+    cwd: root, windowsHide: true, env, input: frames.join('\n') + '\n', encoding: 'utf8', timeout: 15000,
+  })
+  assert.equal(child.status, 0, child.stderr)
+  const replies = child.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line))
+  assert.equal(replies.length, 2)
+  for (const { result } of replies) assert.equal(result.tools[0].inputSchema.properties.max_chars.maximum, 16384)
+})
+
+test('escaped MCP results preserve complete spill paths and continuation notes', options, async t => {
+  const { client, dir } = await connect(t)
+  const source = Array.from({ length: 400 }, (_, index) =>
+    `pub fn spill_item_${index}(input: &str, count: usize) -> &'static str { "C:\\\\src\\\\quoted\\\\file.rs" }\n`,
+  ).join('')
+  writeFileSync(join(dir, 'dense.rs'), source)
+  for (const [name, args, note] of [
+    ['read_slices', { slices: [{ path: 'dense.rs' }] }, /\[resume slice:/],
+    ['read_slices', { slices: [{ path: 'dense.rs' }], max_chars: 1500 }, /\[resume slice:/],
+    ['batch_search', { queries: [{ type: 'text', pattern: 'spill_item_', max_results: 200 }] }, /\[truncated:/],
+    ['quick_outline', { paths: ['dense.rs'], signatures: true, max_chars: 9800 }, /omitted|more|truncated/],
+  ]) {
+    const result = await call(client, name, args)
+    const body = text(result)
+    assert.equal(Boolean(result.isError), false, body)
+    assert.ok(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: 1, result })) <= 9800, name)
+    assert.ok([...body].length <= (args.max_chars ?? 9800), name)
+    assert.match(body, note)
+    const path = body.match(/\[full output spilled \([^)]+\): (.+) — read_slices by line range\]$/u)?.[1]
+    assert.ok(path && existsSync(path), `${name}: ${body.slice(-350)}`)
+    if (name === 'read_slices') {
+      const last = Number(body.match(/truncated at L(\d+)\//)?.[1])
+      assert.ok(last > 0 && body.includes(`fn spill_item_${last - 1}(`), body.slice(-450))
+    }
+  }
+  const tiny = await call(client, 'read_slices', { slices: [{ path: 'dense.rs' }], max_chars: 64 })
+  assert.ok([...text(tiny)].length <= 64 && (text(tiny).includes('max_chars') || existsSync(text(tiny))), text(tiny))
+})
+
+test('shell first call publishes hook policies for all client roots', options, async t => {
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-root-policy-'))
+  const roots = ['first', 'second'].map(name => join(state, name))
+  for (const dir of roots) mkdirSync(join(dir, 'protected'), { recursive: true })
+  const client = new NativeStdioMcpClient({ name: 'roots-policy', version: '1' }, { capabilities: { roots: { listChanged: true } } })
+  t.after(async () => {
+    try { await client.close() } finally {
+      rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+    }
+  })
+  client.setRequestHandler('roots/list', async () => ({ roots: roots.map(dir => ({ uri: pathToFileURL(dir).href })) }))
+  const args = ['mcp', ...roots.flatMap(dir => ['--read-only-dir', join(dir, 'protected')])]
+  await client.connect({ command: executable, args, cwd: state, env: buildIsolatedEnv(state) })
+  const result = await call(client, 'exec', { command: 'echo ready' })
+  assert.equal(Boolean(result.isError), false, text(result))
+  const policyDir = join(state, 'plugin-data', 'hook-state')
+  const policies = readdirSync(policyDir).filter(name => /^policy-.*\.json$/.test(name))
+  assert.equal(policies.length, 2)
+  const paths = policies.flatMap(name => JSON.parse(readFileSync(join(policyDir, name), 'utf8')).owners.flatMap(owner => owner.dirs))
+  for (const dir of roots) assert.ok(paths.some(path => path.endsWith(join(dir, 'protected'))), JSON.stringify(paths))
+})
+
+test('profile skills agree across CLI export, prompts and resource fingerprints', options, async t => {
+  for (const args of [
+    ['--profile', 'code'], ['--profile', 'code+verify'], ['--profile', 'shell'],
+    ['--tools', 'apply_edits,log_read,batch_search'], ['--tools', 'rename_symbol,exec'],
+  ]) {
+    const { client, dir, state } = await connect(t, args)
+    assert.match(client.instructions, /absolute cwd when the tool accepts it/)
+    const exported = spawnSync(executable, ['schema', '--skills', ...args], {
+      cwd: dir, env: buildIsolatedEnv(state), encoding: 'utf8',
+    })
+    assert.equal(exported.status, 0, exported.stderr)
+    const { skills } = JSON.parse(exported.stdout)
+    const { prompts } = await client.listPrompts()
+    const { resources } = await client.request('resources/list', {})
+    for (const [skill, { text: markdown }] of Object.entries(skills)) {
+      const uri = `skill://${skill}/SKILL.md`
+      const name = `${skill}-guide`
+      const entry = prompts.find(prompt => prompt.name === name)
+      const meta = resources.find(resource => resource.uri === uri)
+      assert.equal(Boolean(entry), markdown !== null)
+      assert.equal(Boolean(meta), markdown !== null)
+      if (!markdown) continue
+      const prompt = await client.getPrompt({ name })
+      assert.equal((await client.request('resources/read', { uri })).contents[0].text, markdown)
+      assert.equal(prompt.messages[0].content.text, markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '').trim())
+      assert.equal(meta.size, Buffer.byteLength(markdown))
+      assert.equal(meta._meta.sha256, createHash('sha256').update(markdown).digest('hex'))
+      assert.equal(meta.description, entry.description)
+      assert.equal(prompt.description, entry.description)
+      const all = `${entry.description}\n${markdown}`
+      if (args[1] === 'code') assert.doesNotMatch(all, /\bexec\b|exec_batch|job_|log_read|verify|format: true/i)
+      if (args[1] === 'code+verify') {
+        assert.match(all, /verify_delta/)
+        assert.doesNotMatch(all, /\bexec\b|exec_batch|job_|log_read|verify_cwd|format: true/)
+      }
+      if (args[1] === 'shell') assert.doesNotMatch(all, /apply_edits|rename_symbol|verify_delta/)
+    }
+  }
+})
+
+test('read-only shell guides advertise exactly the selected inspection tools', options, async t => {
+  const inspect = ['log_read', 'job_wait', 'job_list']
+  for (const enabled of [['job_list'], ['log_read', 'job_wait'], inspect, ['job_kill']]) {
+    const readOnly = !enabled.includes('job_kill')
+    const args = readOnly ? ['--read-only'] : []
+    const selection = [...args, '--tools', enabled.join(',')]
+    const { client, dir, state } = await connect(t, selection)
+    assert.deepEqual((await client.listTools()).tools.map(tool => tool.name), enabled)
+    const name = 'agyrs-edit-shell-guide'
+    const uri = 'skill://agyrs-edit-shell/SKILL.md'
+    const promptEntry = (await client.listPrompts()).prompts.find(p => p.name === name)
+    const prompt = await client.getPrompt({ name })
+    const metadata = (await client.request('resources/list', {})).resources.find(r => r.uri === uri)
+    const resource = (await client.request('resources/read', { uri })).contents[0]
+    const body = prompt.messages[0].content.text
+    const exported = spawnSync(executable, ['schema', '--skills', ...selection], {
+      cwd: dir, env: buildIsolatedEnv(state), encoding: 'utf8',
+    })
+    assert.equal(exported.status, 0, exported.stderr)
+    assert.equal(JSON.parse(exported.stdout).skills['agyrs-edit-shell'].text, resource.text)
+    assert.match(resource.text, /^---\nname: agyrs-edit-shell\n/)
+    assert.equal(body, resource.text.replace(/^---\n[\s\S]*?\n---\n/, '').trim())
+    assert.equal(metadata.size, Buffer.byteLength(resource.text))
+    assert.equal(metadata._meta.sha256, createHash('sha256').update(resource.text).digest('hex'))
+    if (!readOnly) {
+      assert.doesNotMatch(client.instructions, /read-only inspection mode/)
+      assert.doesNotMatch(body, /read-only mode/)
+    }
+    for (const tool of [...inspect, 'job_kill']) {
+      for (const field of [client.instructions, promptEntry.description, prompt.description, metadata.description, body]) {
+        assert.equal(field.includes(tool), enabled.includes(tool), `${enabled}: ${tool} in ${field}`)
+      }
+    }
+  }
+})
+
+test('default profile exposes 15 model tools, 5 eager, and 2 guides; --profile code --read-only drops edit-shell guide', options, async t => {
+  const { client: defaultClient } = await connect(t)
+  const listed = (await defaultClient.listTools()).tools
+  assert.deepEqual(
+    listed.map(tool => tool.name),
+    ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'checkpoint', 'analyze', 'rename_symbol', 'inspect', 'code_actions', 'trace', 'verify_delta', 'changes', 'exec', 'exec_batch', 'log_read'],
+  )
+  assert.deepEqual(
+    listed.filter(tool => tool._meta?.['anthropic/alwaysLoad'] === true).map(tool => tool.name),
+    ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'exec'],
+  )
+  assert.deepEqual(
+    (await defaultClient.listPrompts()).prompts.map(p => p.name),
+    ['agyrs-code-intel-guide', 'agyrs-edit-shell-guide'],
+  )
+  assert.deepEqual(
+    (await defaultClient.request('resources/list', {})).resources.map(r => r.uri),
+    ['skill://agyrs-code-intel/SKILL.md', 'skill://agyrs-edit-shell/SKILL.md'],
+  )
+
+  const { client: codeClient } = await connect(t, ['--profile', 'code'])
+  const codeTools = (await codeClient.listTools()).tools
+  for (const name of ['apply_edits', 'rename_symbol']) {
+    const full = listed.find(tool => tool.name === name).inputSchema.properties
+    const code = codeTools.find(tool => tool.name === name).inputSchema.properties
+    assert.equal(full.verify.type, 'string')
+    if (name === 'apply_edits') assert.equal(full.format.type, 'boolean')
+    assert.deepEqual(Object.keys(code), Object.keys(full).filter(key => key !== 'format' && !key.includes('verify')), name)
+  }
+  assert.deepEqual(
+    (await codeClient.listPrompts()).prompts.map(p => p.name),
+    ['agyrs-code-intel-guide', 'agyrs-edit-shell-guide'],
+  )
+
+  const { client: roCodeClient } = await connect(t, ['--profile', 'code', '--read-only'])
+  const readOnlyTools = (await roCodeClient.listTools()).tools.map(tool => tool.name)
+  assert.ok(readOnlyTools.includes('inspect') && !readOnlyTools.includes('code_actions'))
+  assert.ok(readOnlyTools.includes('changes'))
+  const prompts = await roCodeClient.listPrompts()
+  assert.deepEqual(
+    prompts.prompts.map(p => p.name),
+    ['agyrs-code-intel-guide'],
+  )
+  await assert.rejects(
+    () => roCodeClient.getPrompt({ name: 'agyrs-edit-shell-guide' }),
+    err => err.code === -32602,
+  )
+  const resList = await roCodeClient.request('resources/list', {})
+  assert.deepEqual(
+    resList.resources.map(r => r.uri),
+    ['skill://agyrs-code-intel/SKILL.md'],
+  )
+  const templates = await roCodeClient.request('resources/templates/list', {})
+  assert.deepEqual(templates.resourceTemplates, [])
+  await assert.rejects(
+    () => roCodeClient.request('resources/read', { uri: 'skill://agyrs-edit-shell/SKILL.md' }),
+    err => err.code === -32002,
+  )
+})

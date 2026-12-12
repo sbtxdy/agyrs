@@ -108,7 +108,7 @@ fn is_schema_help_tail(tail: &[String]) -> bool {
             HostFlagStep::Other => {}
         }
         let (flag, _) = split_flag(&tail[i]);
-        if flag == "--pretty" {
+        if flag == "--pretty" || tail[i] == "--skills" {
             i += 1;
         } else if matches!(tail[i].as_str(), "-h" | "--help") {
             return true;
@@ -478,6 +478,7 @@ mod tests {
             &["mcp", "--read-only", "--help"],
             &["schema", "--help"],
             &["schema", "--pretty", "--help"],
+            &["schema", "--skills", "--help"],
             &["schema", "--read-only", "search", "--help"],
             &["audit", "clean", "--help"],
             &["search", "--help"],

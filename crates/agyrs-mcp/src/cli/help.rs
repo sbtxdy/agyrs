@@ -46,7 +46,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs doctor | port-listeners | file-locks               Read-only Windows host diagnostics (--json)\n\
            agyrs audit [OPTIONS]                                    Query or inspect local execution audit logs\n\
            agyrs reload [OPTIONS]                                   Hot-reload an active --hot-reload MCP supervisor\n\
-           agyrs schema [TOOL] [--pretty]                           Print single-source MCP tool JSON schemas\n\
+           agyrs schema [TOOL|--skills] [--pretty]                  Print MCP tool schemas or rendered skills\n\
            agyrs --build-info                                       Print compile-time build provenance JSON\n\
            agyrs help [SUBCOMMAND]                                  Show help for a subcommand\n\
          \n\
@@ -661,13 +661,14 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help",
         ),
         "schema" => Some(
-            "Usage: agyrs schema [TOOL] [--pretty[=true|false]]\n\
+            "Usage: agyrs schema [TOOL|--skills] [--pretty[=true|false]]\n\
              \n\
              Prints single-source MCP tool JSON schemas without starting Tokio.\n\
              Accepts an MCP tool name (e.g. batch_search or agyrs_agyrs_batch_search) or a CLI subcommand name (e.g. search).\n\
              With no [TOOL], prints {\"tools\":[...]} for all enabled tools in registration order.\n\
              \n\
              Options:\n\
+               --skills                 Print skill source hashes and capability-scoped text instead of tools\n\
                --pretty[=true|false]    Pretty-print indented JSON (default: compact single-line JSON)\n\
                -h, --help               Show this help\n\
              \n\

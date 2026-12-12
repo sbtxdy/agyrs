@@ -415,7 +415,12 @@ impl Registry {
         )))
     }
 
+    #[cfg(test)]
     pub fn schema(&self, args: &[String]) -> CliOutcome {
+        self.schema_with_skills(args, crate::guides::skill_bundle)
+    }
+
+    pub fn schema_with_skills(&self, args: &[String], render: fn(&Self) -> Value) -> CliOutcome {
         let parsed = match parse_schema_args(args) {
             Ok(parsed) => parsed,
             Err(outcome) => return outcome,
@@ -438,6 +443,7 @@ impl Registry {
                 Ok(v) => v,
                 Err(outcome) => return outcome,
             },
+            None if parsed.skills => render(self),
             None => json!({"tools": self.enabled.iter().map(build).collect::<Vec<_>>()}),
         };
         if parsed.pretty {
@@ -450,11 +456,13 @@ impl Registry {
 
 struct SchemaArgs<'a> {
     pretty: bool,
+    skills: bool,
     target: Option<&'a str>,
 }
 
 fn parse_schema_args(args: &[String]) -> Result<SchemaArgs<'_>, CliOutcome> {
     let mut pretty = false;
+    let mut skills = false;
     let mut target = None;
     let mut literal = false;
     for arg in args {
@@ -473,6 +481,7 @@ fn parse_schema_args(args: &[String]) -> Result<SchemaArgs<'_>, CliOutcome> {
         }
         let (flag, inline) = agyrs_mcp::cli::split_flag(arg);
         match flag {
+            "--skills" if inline.is_none() => skills = true,
             "--pretty" => match inline {
                 None => pretty = true,
                 Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
@@ -488,7 +497,7 @@ fn parse_schema_args(args: &[String]) -> Result<SchemaArgs<'_>, CliOutcome> {
             "-h" | "--help" if inline.is_none() => {
                 return Err(CliOutcome::ok(
                     agyrs_mcp::cli::subcommand_help_text("schema")
-                        .unwrap_or("Usage: agyrs schema [TOOL] [--pretty]"),
+                        .unwrap_or("Usage: agyrs schema [TOOL | --skills] [--pretty]"),
                 ));
             }
             s if s.starts_with('-') => {
@@ -504,7 +513,16 @@ fn parse_schema_args(args: &[String]) -> Result<SchemaArgs<'_>, CliOutcome> {
             }
         }
     }
-    Ok(SchemaArgs { pretty, target })
+    if skills && target.is_some() {
+        return Err(CliOutcome::usage_err(
+            "Use schema --skills without a tool name.",
+        ));
+    }
+    Ok(SchemaArgs {
+        pretty,
+        skills,
+        target,
+    })
 }
 
 #[cfg(test)]

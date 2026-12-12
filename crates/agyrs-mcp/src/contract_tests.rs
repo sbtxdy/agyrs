@@ -800,24 +800,40 @@ fn mcp_tools_expose_complete_annotations_and_read_only_filter() {
         None,
         crate::edit_services::EditServices::default().with_command_execution(false),
     );
-    assert_eq!(
-        with_exec
+    for name in ["apply_edits", "rename_symbol"] {
+        let full = &with_exec
             .iter()
-            .find(|t| t.name == "apply_edits")
-            .unwrap()
-            .definition["annotations"]["openWorldHint"]
-            .as_bool(),
-        Some(true)
-    );
-    assert_eq!(
-        without_exec
+            .find(|tool| tool.name == name)
+            .expect("full edit tool")
+            .definition;
+        let restricted = &without_exec
             .iter()
-            .find(|t| t.name == "apply_edits")
-            .unwrap()
-            .definition["annotations"]["openWorldHint"]
-            .as_bool(),
-        Some(false)
-    );
+            .find(|tool| tool.name == name)
+            .expect("restricted edit tool")
+            .definition;
+        assert_eq!(full["annotations"]["openWorldHint"], true);
+        assert_eq!(restricted["annotations"]["openWorldHint"], false);
+        let mut expected = full["inputSchema"].clone();
+        let properties = expected["properties"].as_object_mut().unwrap();
+        for key in [
+            "verify",
+            "verify_cwd",
+            "verify_shell",
+            "verify_timeout_ms",
+            "verify_foreground_wait_ms",
+            "max_verify_chars",
+        ] {
+            assert!(properties.remove(key).is_some(), "{name}.{key}");
+        }
+        if name == "apply_edits" {
+            for key in ["format", "verify_record", "rollback_on_verify_fail"] {
+                assert!(properties.remove(key).is_some(), "{name}.{key}");
+            }
+        }
+        assert_eq!(restricted["inputSchema"], expected, "{name}");
+        let description = restricted["description"].as_str().unwrap();
+        assert!(!description.contains("verify"), "{description}");
+    }
 }
 
 #[test]
@@ -1344,7 +1360,6 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
             expected_max_inline.as_str(),
         ),
         ("AGYRS_SHELL_SCRUB_ENV", "0"),
-        ("AGYRS_SHELL_REDACT_OUTPUT", "1"),
     ] {
         assert_eq!(
             win_env.get(key).and_then(Value::as_str),
