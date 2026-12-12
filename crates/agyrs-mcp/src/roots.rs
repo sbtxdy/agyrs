@@ -53,14 +53,37 @@ pub fn sibling_workspace_roots(cwd: &Path, client_roots: &[PathBuf]) -> Vec<Path
         .collect()
 }
 
-fn extract_abs_targets_from_raw(raw: Option<&Value>) -> Option<Vec<PathBuf>> {
-    let items = parse_maybe_string_or_json_array(Some(raw?)).ok()?;
-    (!items.is_empty()).then(|| {
-        items
-            .iter()
-            .map(|v| normalize_abs_target(Some(v)))
-            .collect()
-    })?
+fn is_supplied(value: &Value) -> bool {
+    !value.is_null() && !matches!(value, Value::String(s) if s.trim().is_empty())
+}
+
+// Any invalid or relative target rules out cwd inference for the whole request.
+fn extract_path_fields(
+    args: &Map<String, Value>,
+    single_keys: &[&str],
+    list_keys: &[&str],
+) -> Option<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    for &key in single_keys {
+        if let Some(value) = args.get(key).filter(|v| is_supplied(v)) {
+            out.push(normalize_abs_target(Some(value))?);
+        }
+    }
+    for &key in list_keys {
+        let Some(raw) = args.get(key) else { continue };
+        // A literal [] is optional. A supplied string must decode to at least one target.
+        if raw.is_null() || matches!(raw, Value::Array(items) if items.is_empty()) {
+            continue;
+        }
+        let items = parse_maybe_string_or_json_array(Some(raw)).ok()?;
+        if items.is_empty() {
+            return None;
+        }
+        for item in &items {
+            out.push(normalize_abs_target(Some(item))?);
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 pub(crate) fn extract_abs_targets_for_tool(
@@ -109,141 +132,31 @@ pub(crate) fn extract_abs_targets_for_tool(
                         .or_else(|| args.get("verify_cwd")),
                     _ => return None,
                 };
-                if let Some(v) = cwd_val.filter(|v| {
-                    !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty())
-                }) {
+                if let Some(v) = cwd_val.filter(|v| is_supplied(v)) {
                     out.push(normalize_abs_target(Some(v))?);
                 }
             }
             Some(out)
         }
-        "quick_outline" => extract_abs_targets_from_raw(args.get("paths")),
-        "diff_impact" | "dep_graph" | "affected_tests" | "pack_context" | "checkpoint" => {
-            extract_abs_targets_from_raw(args.get("paths"))
-        }
-        "symbol_refs" => {
-            let mut out = Vec::new();
-            let has_def = args.get("def_file").is_some_and(|v| {
-                !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty())
-            });
-            if has_def {
-                out.push(normalize_abs_target(args.get("def_file"))?);
-            }
-            if let Some(paths_val) = args.get("paths")
-                && !paths_val.is_null()
-                && !matches!(paths_val, Value::Array(a) if a.is_empty())
-            {
-                out.extend(extract_abs_targets_from_raw(Some(paths_val))?);
-            }
-            (!out.is_empty()).then_some(out)
-        }
-        "repo_map" => {
-            let mut out = Vec::new();
-            if let Some(paths_val) = args.get("paths")
-                && !paths_val.is_null()
-                && !matches!(paths_val, Value::Array(a) if a.is_empty())
-            {
-                out.extend(extract_abs_targets_from_raw(Some(paths_val))?);
-            }
-            if let Some(focus_val) = args.get("focus")
-                && !focus_val.is_null()
-                && !matches!(focus_val, Value::Array(a) if a.is_empty())
-            {
-                out.extend(extract_abs_targets_from_raw(Some(focus_val))?);
-            }
-            (!out.is_empty()).then_some(out)
-        }
-        "analyze" => {
-            let mut out = Vec::new();
-            for key in ["def_file", "path"] {
-                if args.get(key).is_some_and(|v| {
-                    !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty())
-                }) {
-                    out.push(normalize_abs_target(args.get(key))?);
-                }
-            }
-            for key in ["paths", "focus"] {
-                if let Some(val) = args.get(key)
-                    && !val.is_null()
-                    && !matches!(val, Value::Array(a) if a.is_empty())
-                {
-                    out.extend(extract_abs_targets_from_raw(Some(val))?);
-                }
-            }
-            (!out.is_empty()).then_some(out)
-        }
-        "trace" => ["path", "to_path"]
-            .into_iter()
-            .filter_map(|key| args.get(key))
-            .filter(|value| {
-                !value.is_null() && !matches!(value, Value::String(raw) if raw.trim().is_empty())
-            })
-            .map(|value| normalize_abs_target(Some(value)))
-            .collect::<Option<Vec<_>>>()
-            .filter(|paths| !paths.is_empty()),
-        "inspect" | "code_actions" => Some(vec![normalize_abs_target(args.get("path"))?]),
+        "quick_outline" | "diff_impact" | "dep_graph" | "affected_tests" | "pack_context"
+        | "checkpoint" => extract_path_fields(args, &[], &["paths"]),
+        "symbol_refs" => extract_path_fields(args, &["def_file"], &["paths"]),
+        "repo_map" => extract_path_fields(args, &[], &["paths", "focus"]),
+        "analyze" => extract_path_fields(args, &["def_file", "path"], &["paths", "focus"]),
+        "trace" => extract_path_fields(args, &["path", "to_path"], &[]),
+        "inspect" | "code_actions" | "lsp_status" => extract_path_fields(args, &["path"], &[]),
         "rename_symbol" => {
-            let mut out = Vec::new();
-            if args.get("path").is_some_and(|v| {
-                !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty())
-            }) {
-                out.push(normalize_abs_target(args.get("path"))?);
-            }
-            if args.get("dry_run").and_then(Value::as_bool) != Some(true)
-                && args.get("verify").is_some_and(|v| {
-                    !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty())
-                })
-                && let Some(v) = args.get("verify_cwd").filter(|v| {
-                    !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty())
-                })
+            let keys: &[&str] = if args.get("dry_run").and_then(Value::as_bool) != Some(true)
+                && args.get("verify").is_some_and(is_supplied)
             {
-                out.push(normalize_abs_target(Some(v))?);
-            }
-            (!out.is_empty()).then_some(out)
-        }
-        "diagnostics" => {
-            let mut out = Vec::new();
-            for key in ["path", "file"] {
-                if args.get(key).is_some_and(|v| {
-                    !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty())
-                }) {
-                    out.push(normalize_abs_target(args.get(key))?);
-                }
-            }
-            if let Some(paths_val) = args.get("paths")
-                && !paths_val.is_null()
-                && !matches!(paths_val, Value::Array(a) if a.is_empty())
-            {
-                out.extend(extract_abs_targets_from_raw(Some(paths_val))?);
-            }
-            (!out.is_empty()).then_some(out)
-        }
-        "semantic_refs" => {
-            let mut out = Vec::new();
-            for key in ["path", "def_file"] {
-                if args.get(key).is_some_and(|v| {
-                    !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty())
-                }) {
-                    out.push(normalize_abs_target(args.get(key))?);
-                }
-            }
-            if let Some(paths_val) = args.get("paths")
-                && !paths_val.is_null()
-                && !matches!(paths_val, Value::Array(a) if a.is_empty())
-            {
-                out.extend(extract_abs_targets_from_raw(Some(paths_val))?);
-            }
-            (!out.is_empty()).then_some(out)
-        }
-        "lsp_status" => {
-            if args.get("path").is_some_and(|v| {
-                !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty())
-            }) {
-                Some(vec![normalize_abs_target(args.get("path"))?])
+                &["path", "verify_cwd"]
             } else {
-                None
-            }
+                &["path"]
+            };
+            extract_path_fields(args, keys, &[])
         }
+        "diagnostics" => extract_path_fields(args, &["path", "file"], &["paths"]),
+        "semantic_refs" => extract_path_fields(args, &["path", "def_file"], &["paths"]),
         _ => None,
     }
 }
@@ -301,6 +214,35 @@ pub(crate) fn extract_candidate_roots_for_tool(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn optional_targets_skip_empty_fields_but_reject_invalid_siblings() {
+        let source = std::env::temp_dir().join("source.rs");
+        for (tool, alias) in [("diagnostics", "file"), ("semantic_refs", "def_file")] {
+            let extract = |value: Value, paths: Value| {
+                let args = json!({"path": source, (alias): value, "paths": paths});
+                extract_abs_targets_for_tool(tool, args.as_object().unwrap())
+            };
+            assert_eq!(extract(json!(" "), json!([])), Some(vec![source.clone()]));
+            assert_eq!(extract(json!(false), json!([])), None);
+            assert_eq!(extract(Value::Null, json!([source, "relative.rs"])), None);
+            assert_eq!(extract(Value::Null, json!("[]")), None);
+        }
+    }
+
+    #[test]
+    fn rename_only_considers_verify_cwd_when_verifying() {
+        let source = std::env::temp_dir().join("source.rs");
+        let extract = |dry_run: bool, verify: &str| {
+            let args = json!({
+                "path": source, "dry_run": dry_run, "verify": verify, "verify_cwd": "relative"
+            });
+            extract_abs_targets_for_tool("rename_symbol", args.as_object().unwrap())
+        };
+        assert_eq!(extract(false, "cargo test"), None);
+        assert_eq!(extract(true, "cargo test"), Some(vec![source.clone()]));
+        assert_eq!(extract(false, " "), Some(vec![source]));
+    }
 
     #[test]
     fn trace_root_keeps_absolute_source_when_destination_is_unset() {
