@@ -1,4 +1,4 @@
-//! Parallel workspace catalog walking and bounded file decoding for the trigram index.
+//! Workspace walks and bounded file reads for snapshots and the trigram index.
 
 use super::ast_cache::FileFingerprint;
 use super::repo::{
@@ -10,11 +10,14 @@ use crate::encoding::{
     BoundedBytesRead, DetectedEncoding, RequestedEncoding, TextEncodingError, decode_text_vec_core,
     read_file_bytes_bounded,
 };
-use crate::ignore_rules::{RootIgnore, repo_walk_with_overrides};
-use crate::paths::to_posix_path;
+use crate::ignore_rules::{
+    RootIgnore, build_repo_walk_builder, path_has_default_ignored_segment, path_has_hidden_segment,
+    repo_walk_with_overrides,
+};
+use crate::paths::{canonicalize_best_effort, find_git_root, rel_posix_under, to_posix_path};
 use ignore::WalkState;
 use parking_lot::Mutex;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,6 +26,46 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 const MAX_WALK_DEPTH: usize = 32;
 /// Maximum sampled blind-spot / unreadable paths recorded per catalog walk (matching `agyrs-search`).
 const MAX_WALK_SKIP_SAMPLES: usize = 5;
+
+/// Walk a snapshot, including hidden paths only when the caller supplies them and their ancestors.
+pub fn walk_snapshot(
+    root: &Path,
+    max_depth: usize,
+    tracked_hidden: BTreeSet<PathBuf>,
+) -> ignore::Walk {
+    let workspace = root.to_owned();
+    build_repo_walk_builder(root, max_depth, find_git_root(root).is_some())
+        .hidden(false)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            if name.eq_ignore_ascii_case(".git")
+                || (entry.file_type().is_some_and(|kind| kind.is_dir())
+                    && path_has_default_ignored_segment(&name))
+            {
+                return false;
+            }
+            tracked_hidden.contains(entry.path())
+                || rel_posix_under(&workspace, entry.path())
+                    .is_some_and(|path| !path_has_hidden_segment(&path))
+        })
+        .build()
+}
+
+/// Return the relative POSIX path and complete file bytes for a snapshot under a canonical root.
+pub fn read_snapshot_file(root: &Path, path: &Path, limit: usize) -> Option<(String, Vec<u8>)> {
+    let relative = rel_posix_under(root, path).filter(|_| path.to_str().is_some())?;
+    if !canonicalize_best_effort(path).starts_with(root) {
+        return None;
+    }
+    let BoundedBytesRead::Ok(bytes, metadata) = read_file_bytes_bounded(path, limit as u64).ok()?
+    else {
+        return None;
+    };
+    (bytes.len() as u64 == metadata.len()).then_some((relative, bytes))
+}
 
 pub(super) struct LoadedFileContent {
     pub(super) fingerprint: Option<FileFingerprint>,

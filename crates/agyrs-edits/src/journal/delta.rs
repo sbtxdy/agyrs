@@ -1,9 +1,8 @@
 use super::{Session, now_ms, registry, storage};
-use agyrs_core::ignore_rules::{
-    build_repo_walk_builder, path_has_default_ignored_segment, path_has_hidden_segment,
-};
-use agyrs_core::paths::{canonicalize_best_effort, find_git_root, rel_posix_under};
+use agyrs_core::ignore_rules::path_has_default_ignored_segment;
+use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
 use agyrs_core::rev::sha256_hex;
+use agyrs_core::workspace::{read_snapshot_file, walk_snapshot};
 use agyrs_verify::delta::Observation;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -107,45 +106,12 @@ impl History {
     }
 }
 
-fn read_visible(root: &Path, path: &Path, budget: usize) -> Option<Vec<u8>> {
-    let limit = budget.min(MAX_SNAPSHOT_FILE_BYTES);
-    if !canonicalize_best_effort(path).starts_with(root) {
-        return None;
-    }
-    let file = fs::File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > limit as u64 {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() == metadata.len() as usize).then_some(bytes)
-}
-
 /// Scans visible regular files under `root` using the shared ignore, hidden-file, and symlink
 /// policy (used when no Git-HEAD-aware inventory provider is registered).
 pub fn scan_workspace_files(root: &Path) -> Option<BTreeMap<String, String>> {
     let root = canonicalize_best_effort(root);
     let started = Instant::now();
-    let in_git = find_git_root(&root).is_some();
-    let workspace = root.clone();
-    let walk = build_repo_walk_builder(&root, MAX_SNAPSHOT_DEPTH, in_git)
-        .hidden(false)
-        .filter_entry(move |entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            let name = entry.file_name().to_string_lossy();
-            if name.eq_ignore_ascii_case(".git")
-                || (entry.file_type().is_some_and(|kind| kind.is_dir())
-                    && path_has_default_ignored_segment(&name))
-            {
-                return false;
-            }
-            rel_posix_under(&workspace, entry.path())
-                .is_some_and(|path| !path_has_hidden_segment(&path))
-        })
-        .build();
+    let walk = walk_snapshot(&root, MAX_SNAPSHOT_DEPTH, BTreeSet::new());
     let mut budget = MAX_SNAPSHOT_TOTAL_BYTES;
     let mut files = BTreeMap::new();
     for item in walk {
@@ -164,9 +130,8 @@ pub fn scan_workspace_files(root: &Path) -> Option<BTreeMap<String, String>> {
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
-        let path = entry.path();
-        let relative = rel_posix_under(&root, path).filter(|_| path.to_str().is_some())?;
-        let bytes = read_visible(&root, path, budget)?;
+        let limit = budget.min(MAX_SNAPSHOT_FILE_BYTES);
+        let (relative, bytes) = read_snapshot_file(&root, entry.path(), limit)?;
         budget -= bytes.len();
         files.insert(relative, sha256_hex(&bytes));
     }

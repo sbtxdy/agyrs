@@ -17,7 +17,7 @@ pub use ast_cache::{
     CachedAstBundle, CachedOutlineEntry, FileAstCache, FileFingerprint, SymbolSearchIndex,
     SymbolSearchRow,
 };
-pub use catalog::collect_walk_errors;
+pub use catalog::{collect_walk_errors, read_snapshot_file, walk_snapshot};
 pub use content_scope::SearchContentScope;
 pub use repo::{
     IndexedDecodeKind, IndexedDir, IndexedFile, RepoHandle, RepoState, cmp_dfs_posix,

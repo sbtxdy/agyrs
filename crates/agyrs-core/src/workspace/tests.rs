@@ -15,6 +15,24 @@ fn make_local_test_dir(tag: &str) -> PathBuf {
 }
 
 #[test]
+fn snapshot_read_requires_a_complete_regular_file_within_root_and_budget() {
+    let root = canonicalize_best_effort(&make_local_test_dir("snapshot"));
+    let sub = root.join("src");
+    fs::create_dir(&sub).unwrap();
+    let file = sub.join("raw.bin");
+    let bytes = [0, 0xff, b'\r', b'\n'];
+    fs::write(&file, bytes).unwrap();
+    assert_eq!(
+        read_snapshot_file(&root, &file, bytes.len()),
+        Some(("src/raw.bin".into(), bytes.to_vec()))
+    );
+    assert!(read_snapshot_file(&root, &file, bytes.len() - 1).is_none());
+    assert!(read_snapshot_file(&root, &sub, 1024).is_none());
+    assert!(read_snapshot_file(&root.join("other"), &file, 1024).is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn scoped_index_updates_only_selected_files_and_obeys_budget_when_widened() {
     let root = make_local_test_dir("scoped-write-through");
     let files = ["a.rs", "b.md", "c.rs", "d.txt"];

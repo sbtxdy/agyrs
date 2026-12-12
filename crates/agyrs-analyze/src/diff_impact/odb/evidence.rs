@@ -2,17 +2,15 @@ use super::{
     MAX_AST_FILE_BYTES, is_full_hex_oid, may_have_replacements, read_small_text_file,
     resolve_git_dirs, resolve_ref_file_oid, try_fast_repo_root,
 };
-use agyrs_core::ignore_rules::{
-    build_repo_walk_builder, path_has_default_ignored_segment, path_has_hidden_segment,
-};
+use agyrs_core::ignore_rules::{path_has_default_ignored_segment, path_has_hidden_segment};
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
 use agyrs_core::rev::sha256_hex;
+use agyrs_core::workspace::{read_snapshot_file, walk_snapshot};
 use gix_hash::ObjectId;
 use gix_object::{Find, FindHeader, Kind, tree::EntryKind};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
-use std::io::Read;
+use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -128,21 +126,6 @@ fn head_tree(root: &Path, expired: &dyn Fn() -> bool) -> Option<HeadTree> {
     })
 }
 
-fn read_visible(root: &Path, path: &Path, budget: usize) -> Option<Vec<u8>> {
-    let limit = budget.min(MAX_AST_FILE_BYTES);
-    if !canonicalize_best_effort(path).starts_with(root) {
-        return None;
-    }
-    let file = File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > limit as u64 {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() == metadata.len() as usize).then_some(bytes)
-}
-
 pub fn capture_worktree_evidence(root: &Path, cancelled: &dyn Fn() -> bool) -> WorktreeEvidence {
     let deadline = Instant::now() + Duration::from_millis(750);
     let expired = || cancelled() || Instant::now() >= deadline;
@@ -153,7 +136,6 @@ pub fn capture_worktree_evidence(root: &Path, cancelled: &dyn Fn() -> bool) -> W
         ..Default::default()
     };
     let mut budget = MAX_TOTAL_BYTES;
-    let in_git = agyrs_core::paths::find_git_root(root).is_some();
     let hidden = head
         .as_ref()
         .into_iter()
@@ -165,25 +147,7 @@ pub fn capture_worktree_evidence(root: &Path, cancelled: &dyn Fn() -> bool) -> W
                 .map(|ancestor| root.join(ancestor))
         })
         .collect::<BTreeSet<_>>();
-    let workspace = root.to_owned();
-    let walk = build_repo_walk_builder(root, MAX_DEPTH, in_git)
-        .hidden(false)
-        .filter_entry(move |entry| {
-            if entry.depth() == 0 {
-                return true;
-            }
-            let name = entry.file_name().to_string_lossy();
-            if name.eq_ignore_ascii_case(".git")
-                || (entry.file_type().is_some_and(|kind| kind.is_dir())
-                    && path_has_default_ignored_segment(&name))
-            {
-                return false;
-            }
-            hidden.contains(entry.path())
-                || rel_posix_under(&workspace, entry.path())
-                    .is_some_and(|path| !path_has_hidden_segment(&path))
-        })
-        .build();
+    let walk = walk_snapshot(root, MAX_DEPTH, hidden);
     for item in walk {
         if expired() || result.files.len() >= MAX_FILES || budget == 0 {
             result.partial = true;
@@ -199,12 +163,8 @@ pub fn capture_worktree_evidence(root: &Path, cancelled: &dyn Fn() -> bool) -> W
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
-        let path = entry.path();
-        let Some(relative) = rel_posix_under(root, path).filter(|_| path.to_str().is_some()) else {
-            result.partial = true;
-            continue;
-        };
-        let Some(bytes) = read_visible(root, path, budget) else {
+        let limit = budget.min(MAX_AST_FILE_BYTES);
+        let Some((relative, bytes)) = read_snapshot_file(root, entry.path(), limit) else {
             result.partial = true;
             continue;
         };
