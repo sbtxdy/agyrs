@@ -2948,6 +2948,7 @@ function checkDocDriftAndOrphans(managedDocFiles) {
     ...managedDocFiles.filter((p) => toPosix(p) !== "CHANGELOG.md"),
     ...walkFiles(path.join(ROOT, "docs", "assets"), (_, n) => /\.svg$/i.test(n)),
     ...walkFiles(path.join(ROOT, "plugin"), (_, n) => /\.json$/i.test(n)),
+    ...walkFiles(path.join(ROOT, "codex"), (_, n) => /\.(?:json|md)$/i.test(n)),
     ...allScripts.filter((p) => toPosix(p) !== "scripts/check-hygiene.mjs"),
     ...walkFiles(path.join(ROOT, ".github", "ISSUE_TEMPLATE"), (_, n) => /\.ya?ml$/i.test(n)),
   ];
@@ -3247,7 +3248,7 @@ function checkUtf8NoBomAndLf() {
       candidateFiles.push(path.join(ROOT, ent.name));
     }
   }
-  for (const dirName of ["crates", "scripts", "specs", "docs", "plugin", "skills", "tests", ".github"]) {
+  for (const dirName of ["crates", "scripts", "specs", "docs", "plugin", "codex", "skills", "tests", ".github"]) {
     candidateFiles.push(...walkFiles(path.join(ROOT, dirName), isTarget));
   }
 
