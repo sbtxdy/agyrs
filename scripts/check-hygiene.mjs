@@ -3083,6 +3083,10 @@ const STALE_DOC_PATTERNS = [
     fix: "Default unified surface is 5 eager + 10 lazy (15 MCP tools, opt-in job_*).",
   },
   {
+    re: /\b5\s+(?:Eager|常驻)\s*\+\s*5\s+(?:Lazy|懒加载)|\b10\s+Default\b|默认\s*10\s*工具/i,
+    fix: "Use the current 15 default tools and host-specific eager split.",
+  },
+  {
     re: /\bAll\s+12\s+MCP\s+tools\b/i,
     only: new Set(["SECURITY.md"]),
     fix: "Catalog has 19 MCP tools (15 default + 4 opt-in job_*).",

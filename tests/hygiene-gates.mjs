@@ -513,6 +513,9 @@ test("STALE_DOC_REF catches drifted SVG counts, SECURITY.md defaults, and invali
   );
   assert.equal(staleSvgIssues.length, 1);
   assert.equal(staleSvgIssues[0].rule, "STALE_DOC_REF");
+  for (const label of ["5 Eager + 5 Lazy", "5 常驻 + 5 懒加载", "10 Default", "默认 10 工具"]) {
+    assert.equal(checkDocDriftPatterns("docs/assets/architecture-en-dark.svg", label).length, 1);
+  }
 
   // Historical v2.0.0 measured footnote in README remains explicitly allowed.
   assert.deepEqual(

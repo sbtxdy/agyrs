@@ -199,13 +199,15 @@ Tree-sitter 支持 `rs`、`js`、`ts`、`tsx`、`py` 的单条表达式或语句
 
 **任务证据**：编辑前用 `checkpoint mark` 命名标记，随后在同一工作区和会话给 `changes` 传 `target`。标记只在工作区外 `PLUGIN_DATA` 保存有界文件哈希清单；`initial`、过期清单、仅有事务号等情况不能完整还原任务起点。视图用普通文件与 HEAD 原始字节比较，含已跟踪的隐藏文件，不覆盖仅暂存区的改动、清理过滤器、忽略路径、未跟踪的隐藏文件和链接。分别列出原有脏改、记录的事务（含回滚）、净变化及外部漂移，混合或缺证据标注 unknown/partial，不将 Git 差异全部归为任务。
 
-要在 `changes` 查看 `verify_delta`，请在**标记前**记录获准的验证基线，修改后再用相同命令记录结果。调用方与驻留服务均须启用 `verify_delta`；工作区、会话、检查点及源码清单匹配时才返回 `{new,resolved,existing,tests,complete}`。证据缺失、不完整、过期或清单不匹配时返回 `unavailable`，不代表零错误。`changes` 不运行验证，也不采信调用方自报的结果。
+要在 `changes` 查看 `verify_delta`，请在**标记前**记录获准的验证基线，修改后用相同命令记录结果。调用方与驻留服务均须启用 `verify_delta`。省略会话 ID 时，CLI 优先使用 `AGYRS_SESSION_ID`，再尝试当前工作区的驻留会话，未命中则使用本地默认会话。`--no-ipc` 跳过驻留查询。多会话并行时建议显式指定 `--session-id`。
+
+工作区、会话、检查点及源码清单匹配时，摘要包含 `{new,resolved,existing,verify,tests,complete}`。`complete` 表示比对证据完整，`verify` 表示命令结果，`tests` 表示测试执行情况。缺失、过期或不匹配的证据返回 `unavailable`。`changes` 不执行命令。
 
 **续读**：代码工具的 MCP `structuredContent` 与日志 JSON 返回 `{cursor, remaining, complete}`。沿用原会话、`cwd`，将 `cursor.arguments` 传给 `cursor.tool`。`remaining` 分别是待续行数（含半行）、匹配数、从游标起可读的日志字节数，未知为 `null`。切片保留编码和 `expected_rev`，超长行用从 0 起的 Unicode 字符偏移 `start_char`。单条 `ast`、`symbol` 或单行 `text`/`regex` 内容查询可用 `result_offset` 和有序结果前缀的版本续查，最多 200 项。版本不符须重新查询。转存游标读只读结果快照而非实时源码；若另有 `next_results`，读完当前转存页再用它继续搜索。日志尾部预览可回到字节 0 正向读取。未完成却没有游标时应收窄查询或提高预算；旧范围提示和偏移仍可用。
 
 **复现七项编程任务**：先运行 `cargo build --locked --profile drill -p agyrs-app`，再运行 `node tests/phase1-workflows.mjs`（可用 `AGYRS_UNIFIED_BIN` 指定其他构建）。各任务使用独立 Git 临时目录和真实 MCP 调用，固定 9,800 字节、禁用 LSP。相同 Node 行为断言须修改前失败、首轮修改后通过且无参数重试。此处测脚本工作流，不是模型成功率。指标为首轮解决任务数/全部任务数、全部 `tools/call` 次数、任务内响应文本去行号前缀及首尾空白后重复非空整行的 UTF-8 字节占比（不含换行）、纠正参数后重试次数/全部调用次数、序列化 `{name,arguments}` 与结果或错误的 UTF-8 总字节数（不计协议帧、握手和外部验证）。
 
-**Codex 回包**：代码工具带有结构化元数据时，从 `structuredContent.text` 读取本页正文，同级字段保留游标或操作回执。若重复正文会超出传输预算，`content` 只放指引或为空。纯文本结果仍从 `content` 读取。其他宿主沿用原格式。
+在 **Codex** 中，代码工具带有结构化元数据时，从 `structuredContent.text` 读取本页正文，同级字段保留游标或操作回执。若重复正文会超出传输预算，`content` 只放指引或为空。纯文本结果仍从 `content` 读取。Shell 工具默认只在 `content` 返回一份紧凑 JSON。设置 `AGYRS_SHELL_STRUCTURED_CONTENT=1` 可同时获取 `structuredContent`。其他宿主沿用原格式。
 
 ## 双壳 CLI 速查
 

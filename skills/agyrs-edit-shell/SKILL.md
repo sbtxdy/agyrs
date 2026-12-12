@@ -1,6 +1,6 @@
 ---
 name: agyrs-edit-shell
-description: Atomic multi-file edits (apply_edits, rename_symbol, checkpoint) and Windows shell/diagnostics (exec, exec_batch DAG, log_read, job_*, HOST_APPROVAL_REQUIRED -> run_command, CLI doctor/port-listeners/file-locks/apply/verify).
+description: Atomic edits, rename_symbol, code_actions, checkpoint, changes, verify_delta, Windows exec, exec_batch, log_read, job_* and CLI diagnostics.
 ---
 
 # agyrs-edit-shell
@@ -38,7 +38,7 @@ Check `structuredContent.write`, `syntax`, `verify`, `rollback` and `tests` sepa
 | `[effects: unknown]` | Inspect disk / `git diff` / `checkpoint` before retrying. |
 | CAS conflict | Re-read from disk with `read_slices` first. Never patch via `sed`/`perl`/`python`. |
 
-## 2. Semantic Rename (`rename_symbol`) & Checkpoints (`checkpoint`)
+## 2. Semantic fixes, rename and checkpoints
 
 - **`code_actions`**: Preview local LSP Quick Fix / Auto-Import edits with `path` and `symbol` or `line` + `character`. Review the diff, then repeat the same selection with the exact `action_id` to apply via strict CAS and `checkpoint`. `dry_run: true` never writes. Re-preview stale actions. Never run LSP commands or apply resource operations manually.
 
@@ -53,7 +53,8 @@ Check `structuredContent.write`, `syntax`, `verify`, `rollback` and `tests` sepa
 
 - **Runtimes**: `bash` (Git Bash, default; `login: true`; `MSYS_NO_PATHCONV=1` default so `/flag` passes literally; use `cygpath -m`/`-w` for native args), `pwsh` (PowerShell 7), `python` (`-X utf8 -u`, `stdin` up to 1 MiB). Each invocation is a clean cold spawn; pass `cwd` for multi-root or external dirs.
 - **Compaction & digests (`exec`)**: Use `options.verify_compact` (`"always" | "on_fail" | "off"`) or `options.digest: true` for test/build/JSON/CSV summaries while retaining full output behind `log_id`. Also supports `filter_regex`, `tail_lines`, `tail_bytes`, `max_output_bytes`, `merge_stderr`, `strip_ansi`, and `encoding` (`auto`/`utf-16le`/`gb18030`).
-- **Parallel DAGs (`exec_batch`)**: Run `2–16` commands concurrently (`concurrency`, `fail_fast`) or chain dependencies via `id`, `after`, and `after_any`. Downstream steps read upstream results via `$OUT_<id>` (decoded UTF-8) or `$FILE_<id>` (exported on `raw_file: true` or when output spills >4 KiB / >24 KiB total; in `pwsh`, use `$env:OUT_<id>` / `$env:FILE_<id>`).
+- Treat `[REDACTED]` as a display placeholder. For ordinary source code, confirm the original line and `rev` with `read_slices` before choosing edit anchors. Keep output redaction enabled.
+- `exec_batch` runs commands concurrently (`concurrency`, `fail_fast`) or chains dependencies via `id`, `after`, and `after_any`. Downstream steps read `$OUT_<id>` or `$FILE_<id>` (exported on `raw_file: true` or when output spills >4 KiB / >24 KiB total). In `pwsh`, use `$env:OUT_<id>` / `$env:FILE_<id>`.
 - `after` requires success; `after_any` waits for termination, not captured output. Request data with `inputs: ["id"]` (complete stdout required; nonzero allowed). Omitted `inputs` infers direct legacy `OUT_`/`FILE_` references; `[]` requests no data. Use `finally: true` without `after` for cleanup after ordinary nodes despite `fail_fast`; cancellation, handoff, deadline or missing inputs can prevent cleanup.
 - In `exec`, replace `command` with `program` and literal `args` (use `[]` for none). Do not pass `shell`/`login` or use batch files or shell proxies. CLI: `agyrs exec --program node --arg --version`. Honor `HOST_APPROVAL_REQUIRED` exactly as for `command`.
 - To compare results, explicitly use `agyrs verify --record --session-id ID -- cargo test` or `verify_record: true` on an authorized synchronous inline verify. Call lazy `verify_delta` with the same `cwd`/`session_id` and optional `checkpoint` or `baseline` run ID. It only compares; `code+verify` does not grant execution. Missing summaries, incomplete captures and `0-test` are not passing tests.
@@ -71,5 +72,7 @@ Use the `CLI:` executable from `SessionStart` for read-only sanitized Windows di
 - `agyrs file-locks "<ABS_PATH>" --json` — diagnose `EBUSY`/`EPERM`/`EACCES` via Restart Manager.
 - `agyrs apply --dry-run --show-diff --syntax-check strict --json-file patch.json` (or `--json-stdin`).
 - `agyrs checkpoint mark|list|diff|rollback ...` — inspect or revert session checkpoints from CLI.
+- `agyrs code-actions --path FILE --line N [--session-id ID]` — preview fixes before repeating with `--action-id HEX`.
+- `agyrs changes --target LABEL` and `agyrs verify-delta --checkpoint LABEL` — check `verify` for the result and `complete` for evidence coverage.
 - `agyrs verify --timeout 120 <CMD...>` — standalone build/test compaction outside MCP.
 - `agyrs exec --stdin-json` / `agyrs schema <TOOL> --pretty` — inspect or run shell jobs directly.
