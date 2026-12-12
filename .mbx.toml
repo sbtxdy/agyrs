@@ -1,0 +1,3 @@
+# agyrs-mcp/build.rs injects AGYRS_BUILD_GIT_DIRTY via `git status --porcelain`,
+# which mbx's build-script execution cache does not key on working-tree dirtiness.
+build_script_execution = false
