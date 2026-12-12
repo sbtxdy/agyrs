@@ -1,31 +1,32 @@
 //! Lightweight TOML line/array helpers and `Cargo.toml` metadata parser shared across crates.
 
+fn find_unquoted(raw: &str, delimiter: char) -> Option<usize> {
+    enum State {
+        Outside,
+        Basic,
+        Escaped,
+        Literal,
+    }
+    use State::{Basic, Escaped, Literal, Outside};
+
+    let mut state = Outside;
+    for (idx, ch) in raw.char_indices() {
+        state = match (state, ch) {
+            (Outside, '"') => Basic,
+            (Outside, '\'') => Literal,
+            (Outside, _) if ch == delimiter => return Some(idx),
+            (Basic, '\\') => Escaped,
+            (Escaped, _) => Basic,
+            (Basic, '"') | (Literal, '\'') => Outside,
+            (state, _) => state,
+        };
+    }
+    None
+}
+
 /// Strips a trailing `# ...` TOML comment while respecting single- and double-quoted strings.
 pub fn strip_toml_comment(line: &str) -> &str {
-    let (mut in_double, mut in_single, mut escaped) = (false, false, false);
-    for (idx, ch) in line.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                '#' => return &line[..idx],
-                _ => {}
-            }
-        }
-    }
-    line
+    &line[..find_unquoted(line, '#').unwrap_or(line.len())]
 }
 
 /// Parses a single-line TOML basic (`"..."`) or literal (`'...'`) quoted string value.
@@ -109,34 +110,6 @@ pub struct CargoManifestInfo {
     pub workspace_exclude: Vec<String>,
 }
 
-/// Returns true if `raw` contains a closing `]` outside quoted TOML strings.
-fn contains_unquoted_close_bracket(raw: &str) -> bool {
-    let (mut in_double, mut in_single, mut escaped) = (false, false, false);
-    for ch in raw.chars() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                ']' => return true,
-                _ => {}
-            }
-        }
-    }
-    false
-}
-
 /// Parses `[package].name`, `[lib].path`, `[workspace].members`, and `[workspace].exclude` from `Cargo.toml` text.
 pub fn parse_cargo_toml_str(raw: &str) -> CargoManifestInfo {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
@@ -176,7 +149,7 @@ pub fn parse_cargo_toml_str(raw: &str) -> CargoManifestInfo {
             };
             buf.push(' ');
             buf.push_str(cleaned);
-            if contains_unquoted_close_bracket(cleaned) {
+            if find_unquoted(cleaned, ']').is_some() {
                 active_array = None;
             }
             continue;
@@ -199,7 +172,7 @@ pub fn parse_cargo_toml_str(raw: &str) -> CargoManifestInfo {
             ("workspace", "members") if members_buf.is_empty() => {
                 if let Some(after_bracket) = val.strip_prefix('[') {
                     members_buf.push_str(after_bracket);
-                    if !contains_unquoted_close_bracket(after_bracket) {
+                    if find_unquoted(after_bracket, ']').is_none() {
                         active_array = Some(ActiveArray::Members);
                     }
                 }
@@ -207,7 +180,7 @@ pub fn parse_cargo_toml_str(raw: &str) -> CargoManifestInfo {
             ("workspace", "exclude") if exclude_buf.is_empty() => {
                 if let Some(after_bracket) = val.strip_prefix('[') {
                     exclude_buf.push_str(after_bracket);
-                    if !contains_unquoted_close_bracket(after_bracket) {
+                    if find_unquoted(after_bracket, ']').is_none() {
                         active_array = Some(ActiveArray::Exclude);
                     }
                 }
@@ -255,6 +228,20 @@ members = [
         assert_eq!(info.lib_path.as_deref(), Some("src/custom_lib.rs"));
         assert!(info.is_workspace);
         assert_eq!(info.workspace_members, vec!["crates/a", "crates/b"]);
+    }
+
+    #[test]
+    fn workspace_array_ignores_quoted_delimiters_and_commented_brackets() {
+        let raw = r##"
+[workspace]
+members = ["甲\"#]", # ]
+  'b\#]', "c\\", # ]
+  "last"]
+exclude = ['next']
+"##;
+        let info = parse_cargo_toml_str(raw);
+        assert_eq!(info.workspace_members, ["甲\"#]", "b\\#]", "c\\", "last"]);
+        assert_eq!(info.workspace_exclude, ["next"]);
     }
 
     #[test]
