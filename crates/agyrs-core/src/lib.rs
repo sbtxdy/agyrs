@@ -18,6 +18,7 @@ pub mod process;
 mod process_win_env;
 pub mod rayon_bridge;
 pub mod rev;
+pub mod signature;
 pub mod spill;
 pub mod structural;
 pub mod terminal_norm;

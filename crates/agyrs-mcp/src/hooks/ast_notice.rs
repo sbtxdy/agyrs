@@ -3,9 +3,10 @@
 use agyrs_core::encoding::{
     RequestedEncoding, decode_text_buffer_with_gb_fallback, normalize_crlf_cow,
 };
-use agyrs_core::lang::{FileLang, detect_file_lang, is_code_file_for_callers};
+use agyrs_core::lang::{detect_file_lang, is_code_file_for_callers};
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, to_display_rel_path};
-use agyrs_core::{AstAnalyzer, OutlineSymbol, SyntaxIssue};
+use agyrs_core::signature::{SignatureSource, visit_exported_signatures};
+use agyrs_core::{AstAnalyzer, SyntaxIssue};
 use agyrs_outline::TreeSitterAstAnalyzer;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -38,161 +39,6 @@ fn read_capped_source_text(path: &Path) -> Option<String> {
     Some(normalize_crlf_cow(&decoded.raw_content).into_owned())
 }
 
-fn is_container_only_kind(kind: &str) -> bool {
-    matches!(
-        kind.to_ascii_lowercase().as_str(),
-        "mod" | "module" | "namespace" | "impl" | "package"
-    )
-}
-
-fn collapse_ws(input: &str) -> String {
-    input.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn build_exported_sig_fingerprint(
-    sym: &OutlineSymbol,
-    lines: &[&str],
-    lang: Option<FileLang>,
-) -> String {
-    let decl_idx = sym.decl_line_or_start().saturating_sub(1);
-    let end_idx = sym.end_line.max(sym.decl_line_or_start()).min(lines.len());
-    let max_idx = (decl_idx + 8).min(end_idx);
-    let mut header = String::new();
-    if decl_idx < max_idx {
-        let first_trimmed = lines[decl_idx].trim_start();
-        let is_python_decl = first_trimmed.starts_with("def ")
-            || first_trimmed.starts_with("async def ")
-            || first_trimmed.starts_with("class ");
-        let is_python = lang == Some(FileLang::Python) || is_python_decl;
-        let is_value_binding = matches!(
-            sym.kind.to_ascii_lowercase().as_str(),
-            "const" | "static" | "var" | "variable"
-        );
-        let mut paren_depth = 0usize;
-        let mut angle_depth = 0usize;
-        let mut bracket_depth = 0usize;
-        'outer: for &line in &lines[decl_idx..max_idx] {
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if !header.is_empty() {
-                header.push(' ');
-            }
-            let chars: Vec<char> = trimmed.chars().collect();
-            let mut in_quote: Option<char> = None;
-            let mut escaped = false;
-            let mut idx = 0usize;
-            while idx < chars.len() {
-                let ch = chars[idx];
-                if let Some(q) = in_quote {
-                    header.push(ch);
-                    if escaped {
-                        escaped = false;
-                    } else if ch == '\\' {
-                        escaped = true;
-                    } else if ch == q {
-                        in_quote = None;
-                    }
-                    idx += 1;
-                    continue;
-                }
-                if (is_python && ch == '#')
-                    || (!is_python && ch == '/' && chars.get(idx + 1) == Some(&'/'))
-                {
-                    break;
-                }
-                if ch == '"' || ch == '`' {
-                    in_quote = Some(ch);
-                    header.push(ch);
-                    idx += 1;
-                    continue;
-                }
-                let next = chars.get(idx + 1).copied();
-                let prev = idx.checked_sub(1).and_then(|p| chars.get(p).copied());
-                match ch {
-                    '(' => {
-                        paren_depth += 1;
-                        header.push(ch);
-                    }
-                    ')' => {
-                        paren_depth = paren_depth.saturating_sub(1);
-                        header.push(ch);
-                    }
-                    '<' if !matches!(next, Some('<' | '=')) => {
-                        angle_depth += 1;
-                        header.push(ch);
-                    }
-                    '>' if prev != Some('-') && !matches!(next, Some('>' | '=')) => {
-                        angle_depth = angle_depth.saturating_sub(1);
-                        header.push(ch);
-                    }
-                    '[' => {
-                        bracket_depth += 1;
-                        header.push(ch);
-                    }
-                    ']' => {
-                        bracket_depth = bracket_depth.saturating_sub(1);
-                        header.push(ch);
-                    }
-                    '=' if is_value_binding
-                        && next != Some('=')
-                        && prev != Some('!')
-                        && paren_depth == 0
-                        && angle_depth == 0
-                        && bracket_depth == 0 =>
-                    {
-                        break 'outer;
-                    }
-                    '{' | ';' if paren_depth == 0 && angle_depth == 0 && bracket_depth == 0 => {
-                        break 'outer;
-                    }
-                    ':' if is_python_decl
-                        && paren_depth == 0
-                        && angle_depth == 0
-                        && bracket_depth == 0 =>
-                    {
-                        break 'outer;
-                    }
-                    _ => header.push(ch),
-                }
-                idx += 1;
-            }
-        }
-    }
-    let normalized_header = collapse_ws(&header);
-    if sym.fields.is_empty() {
-        normalized_header
-    } else {
-        let fields: Vec<String> = sym.fields.iter().map(|f| collapse_ws(f)).collect();
-        format!("{normalized_header} | {}", fields.join("; "))
-    }
-}
-
-fn flatten_exported_sigs(
-    symbols: &[OutlineSymbol],
-    lines: &[&str],
-    lang: Option<FileLang>,
-    parent: Option<&str>,
-    out: &mut Vec<(String, String)>,
-) {
-    for sym in symbols {
-        let qualified = match parent {
-            Some(p) => format!("{p}::{}", sym.name),
-            None => sym.name.clone(),
-        };
-        if sym.exported && !is_container_only_kind(&sym.kind) {
-            out.push((
-                qualified.clone(),
-                build_exported_sig_fingerprint(sym, lines, lang),
-            ));
-        }
-        if !sym.children.is_empty() {
-            flatten_exported_sigs(&sym.children, lines, lang, Some(qualified.as_str()), out);
-        }
-    }
-}
-
 fn collect_exported_sigs_vec(
     path: &Path,
     text: &str,
@@ -202,10 +48,17 @@ fn collect_exported_sigs_vec(
         return Vec::new();
     }
     let syms = analyzer.extract_symbols_from_str(path, text);
-    let lines: Vec<&str> = text.lines().collect();
     let lang = detect_file_lang(path);
     let mut out = Vec::new();
-    flatten_exported_sigs(&syms, &lines, lang, None, &mut out);
+    visit_exported_signatures(
+        &syms,
+        text,
+        lang,
+        SignatureSource::Hook,
+        |name, _, signature| {
+            out.push((name, signature));
+        },
+    );
     out
 }
 
