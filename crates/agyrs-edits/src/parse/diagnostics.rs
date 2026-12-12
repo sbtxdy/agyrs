@@ -36,7 +36,27 @@ pub const AST_EDIT_KEYS: &[&str] = &["language", "pattern", "replacement"];
 
 pub(crate) const VERIFY_SPEC_FOLDED_HINTS: &[(&str, &str)] = &[("timeoutsec", "timeout_ms")];
 
-pub const EDIT_ENTRY_KEYS: &[&str] = &[
+macro_rules! with_hunk_keys {
+    ($($key:literal),* $(,)?) => {
+        &[
+            $($key,)*
+            "target",
+            "replacement",
+            "end_target",
+            "symbol",
+            "insert",
+            "start_line",
+            "end_line",
+            "replace_all",
+            "ignore_indentation",
+            "regex",
+            "regex_flags",
+        ]
+    };
+}
+
+pub const HUNK_KEYS: &[&str] = with_hunk_keys!();
+pub const EDIT_ENTRY_KEYS: &[&str] = with_hunk_keys!(
     "path",
     "expected_rev",
     "ast",
@@ -49,32 +69,7 @@ pub const EDIT_ENTRY_KEYS: &[&str] = &[
     "replace_symbol",
     "insert_symbol",
     "delete_symbol",
-    "target",
-    "replacement",
-    "end_target",
-    "symbol",
-    "insert",
-    "start_line",
-    "end_line",
-    "replace_all",
-    "ignore_indentation",
-    "regex",
-    "regex_flags",
-];
-
-pub const HUNK_KEYS: &[&str] = &[
-    "target",
-    "replacement",
-    "end_target",
-    "symbol",
-    "insert",
-    "start_line",
-    "end_line",
-    "replace_all",
-    "ignore_indentation",
-    "regex",
-    "regex_flags",
-];
+);
 
 const HUNK_ALIAS_FOLDED_HINTS: &[(&str, &str)] = &[
     ("oldtext", "target"),
