@@ -283,10 +283,7 @@ pub(crate) fn scan_workspace_entries(workspace_dir: &Path, deadline: Instant) ->
     }
 }
 
-pub(crate) fn collect_tree_subdir_names(scan: &WorkspaceDirScan) -> Vec<String> {
-    if !scan.read_ok || scan.timed_out_root {
-        return Vec::new();
-    }
+pub(crate) fn sorted_top_entries(scan: &WorkspaceDirScan) -> Vec<TopEntry> {
     let mut filtered_top: Vec<TopEntry> = Vec::new();
     for name in &scan.top_dirs {
         if !should_skip_top_entry(name, true) {
@@ -315,11 +312,14 @@ pub(crate) fn collect_tree_subdir_names(scan: &WorkspaceDirScan) -> Vec<String> 
             .then_with(|| cmp_names_lex(&a.name, &b.name))
     });
     filtered_top
-        .into_iter()
+}
+
+pub(crate) fn tree_subdir_names(entries: &[TopEntry]) -> impl Iterator<Item = String> {
+    entries
+        .iter()
         .take(MAX_TOP_ENTRIES)
         .filter(|e| e.is_dir)
-        .map(|e| e.name)
-        .collect()
+        .map(|e| e.name.clone())
 }
 
 pub(crate) fn prefetch_subdirs_parallel(
@@ -435,6 +435,7 @@ pub(crate) fn read_subdir_once(
 pub(crate) fn format_two_level_tree_from_scan(
     workspace_dir: &Path,
     scan: &WorkspaceDirScan,
+    filtered_top: &[TopEntry],
     deadline: Instant,
 ) -> Option<String> {
     if scan.timed_out_root {
@@ -443,39 +444,6 @@ pub(crate) fn format_two_level_tree_from_scan(
     if !scan.read_ok {
         return None;
     }
-
-    let mut filtered_top: Vec<TopEntry> = Vec::new();
-    for name in &scan.top_dirs {
-        if !should_skip_top_entry(name, true) {
-            filtered_top.push(TopEntry {
-                name: name.clone(),
-                is_dir: true,
-            });
-        }
-    }
-    for name in &scan.top_files {
-        if !should_skip_top_entry(name, false) {
-            filtered_top.push(TopEntry {
-                name: name.clone(),
-                is_dir: false,
-            });
-        }
-    }
-
-    if filtered_top.is_empty() {
-        return None;
-    }
-
-    filtered_top.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| {
-                let a_col = a.is_dir && is_collapse_dir(&a.name);
-                let b_col = b.is_dir && is_collapse_dir(&b.name);
-                a_col.cmp(&b_col)
-            })
-            .then_with(|| cmp_names_lex(&a.name, &b.name))
-    });
 
     let total_top = filtered_top.len();
     let shown_top = &filtered_top[..total_top.min(MAX_TOP_ENTRIES)];
