@@ -289,7 +289,7 @@ impl SpillSink {
         })
     }
 
-    fn open_spill_file(&self, path: &Path) -> Result<(File, Metadata), String> {
+    fn open_spill_file(path: &Path) -> Result<(File, Metadata), String> {
         const FILE_SHARE_READ: u32 = 0x0000_0001;
         const FILE_SHARE_WRITE: u32 = 0x0000_0002;
         const FILE_SHARE_DELETE: u32 = 0x0000_0004;
@@ -327,7 +327,7 @@ impl SpillSink {
             self.cached_reader = None;
         }
 
-        let (file, meta) = self.open_spill_file(&path)?;
+        let (file, meta) = Self::open_spill_file(&path)?;
         let len = meta.len();
         let shared = Arc::new(file);
         self.cached_reader = Some(CachedReadHandle {

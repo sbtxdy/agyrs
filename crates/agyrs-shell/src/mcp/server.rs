@@ -212,7 +212,7 @@ impl McpSession {
         }
     }
 
-    fn make_heartbeat(&self, ctx: &RequestContext) -> Option<McpHeartbeat> {
+    fn make_heartbeat(ctx: &RequestContext) -> Option<McpHeartbeat> {
         let sink = ctx.peer.notification_sink(ctx.cancel.clone());
         McpHeartbeat::from_token(ctx.progress_token.clone(), sink, ctx.cancel.clone())
     }
@@ -220,7 +220,7 @@ impl McpSession {
     async fn run_exec(&self, call: ExecCall, ctx: RequestContext) -> Result<Value, String> {
         let screen_budget = self.screen_budget();
         let allow_roots = !ctx.modern_2026;
-        let hb = self.make_heartbeat(&ctx);
+        let hb = Self::make_heartbeat(&ctx);
         let hb_ref = hb.as_ref().map(|h| h as &dyn Heartbeat);
         let payload = match call {
             ExecCall::Single(req) => {
@@ -250,7 +250,7 @@ impl McpSession {
     ) -> Result<Value, String> {
         let prepared = self.execution.prepare_read(&req)?;
         let screen_budget = self.screen_budget();
-        let hb = use_heartbeat.then(|| self.make_heartbeat(&ctx)).flatten();
+        let hb = use_heartbeat.then(|| Self::make_heartbeat(&ctx)).flatten();
         let hb_ref = hb.as_ref().map(|h| h as &dyn Heartbeat);
         let result = self
             .execution
