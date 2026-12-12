@@ -60,6 +60,26 @@ pub(crate) struct AbortHit {
     pub(crate) matched: TextMatch,
 }
 
+fn first_abort(literal: Option<TextMatch>, error: Option<TextMatch>) -> Option<AbortHit> {
+    match (literal, error) {
+        (Some(text), err)
+            if err
+                .as_ref()
+                .is_none_or(|e| text.next_offset <= e.next_offset) =>
+        {
+            Some(AbortHit {
+                reason: REASON_ABORTED_ON_TEXT,
+                matched: text,
+            })
+        }
+        (_, Some(matched)) => Some(AbortHit {
+            reason: REASON_ABORTED_ON_ERROR,
+            matched,
+        }),
+        _ => None,
+    }
+}
+
 /// Active abort matchers for a readiness/abort wait loop.
 #[derive(Clone, Copy)]
 pub(crate) struct AbortQuery<'a> {
@@ -123,25 +143,13 @@ impl<'a> AbortEngine<'a> {
         }
 
         if let Some(lm) = lit_hit {
-            if let (Some(err_state), Some(re)) = (&mut self.error, query.error_regex)
-                && let Some(em) = drain_regex_until(err_state, re, cfg.with_limit(lm.next_offset))
-                && em.next_offset < lm.next_offset
-            {
-                return (
-                    Some(AbortHit {
-                        reason: REASON_ABORTED_ON_ERROR,
-                        matched: em,
-                    }),
-                    false,
-                );
-            }
-            return (
-                Some(AbortHit {
-                    reason: REASON_ABORTED_ON_TEXT,
-                    matched: lm,
-                }),
-                false,
-            );
+            let error = match (&mut self.error, query.error_regex) {
+                (Some(state), Some(re)) => {
+                    drain_regex_until(state, re, cfg.with_limit(lm.next_offset))
+                }
+                _ => None,
+            };
+            return (first_abort(Some(lm), error), false);
         }
 
         let mut err_more = false;
@@ -149,25 +157,13 @@ impl<'a> AbortEngine<'a> {
             let (err_hit, more) = err_state.scan_page(re, cfg);
             err_more = more;
             if let Some(em) = err_hit {
-                if let (Some(lit_state), Some(af)) = (&mut self.literal, query.literals)
-                    && let Some(lm) = lit_state.drain_buffered(af, cfg.with_limit(em.next_offset))
-                    && lm.next_offset <= em.next_offset
-                {
-                    return (
-                        Some(AbortHit {
-                            reason: REASON_ABORTED_ON_TEXT,
-                            matched: lm,
-                        }),
-                        false,
-                    );
-                }
-                return (
-                    Some(AbortHit {
-                        reason: REASON_ABORTED_ON_ERROR,
-                        matched: em,
-                    }),
-                    false,
-                );
+                let literal = match (&mut self.literal, query.literals) {
+                    (Some(state), Some(af)) => {
+                        state.drain_buffered(af, cfg.with_limit(em.next_offset))
+                    }
+                    _ => None,
+                };
+                return (first_abort(literal, Some(em)), false);
             }
         }
 
@@ -209,21 +205,7 @@ impl<'a> AbortEngine<'a> {
             _ => None,
         };
 
-        match (lit_hit, err_hit) {
-            (Some(lm), Some(em)) if em.next_offset < lm.next_offset => Some(AbortHit {
-                reason: REASON_ABORTED_ON_ERROR,
-                matched: em,
-            }),
-            (Some(lm), _) => Some(AbortHit {
-                reason: REASON_ABORTED_ON_TEXT,
-                matched: lm,
-            }),
-            (None, Some(em)) => Some(AbortHit {
-                reason: REASON_ABORTED_ON_ERROR,
-                matched: em,
-            }),
-            (None, None) => None,
-        }
+        first_abort(lit_hit, err_hit)
     }
 
     pub(crate) fn drain_buffered(
@@ -243,21 +225,7 @@ impl<'a> AbortEngine<'a> {
             _ => None,
         };
 
-        match (lit_hit, err_hit) {
-            (Some(lm), Some(em)) if em.next_offset < lm.next_offset => Some(AbortHit {
-                reason: REASON_ABORTED_ON_ERROR,
-                matched: em,
-            }),
-            (Some(lm), _) => Some(AbortHit {
-                reason: REASON_ABORTED_ON_TEXT,
-                matched: lm,
-            }),
-            (None, Some(em)) => Some(AbortHit {
-                reason: REASON_ABORTED_ON_ERROR,
-                matched: em,
-            }),
-            (None, None) => None,
-        }
+        first_abort(lit_hit, err_hit)
     }
 }
 
