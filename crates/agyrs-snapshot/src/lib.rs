@@ -150,8 +150,16 @@ pub async fn build_workspace_snapshot_with_options(
     git_timeout_ms: u64,
     options: SnapshotOptions,
 ) -> Option<String> {
-    build_workspace_snapshot_inner(workspace_dir, &[], max_bytes, git_timeout_ms, options, None)
-        .await
+    build_workspace_snapshot_inner(
+        workspace_dir,
+        &[],
+        max_bytes,
+        git_timeout_ms,
+        options,
+        None,
+        None,
+    )
+    .await
 }
 
 fn resolve_cli_path() -> Option<String> {
@@ -273,6 +281,7 @@ async fn build_workspace_snapshot_inner(
     git_timeout_ms: u64,
     options: SnapshotOptions,
     lsp_summary: Option<&str>,
+    host_guidance: Option<&str>,
 ) -> Option<String> {
     if max_bytes == 0 {
         return None;
@@ -337,6 +346,11 @@ async fn build_workspace_snapshot_inner(
         header.push_str(&sanitize::sanitize_snapshot_text(summary, Some(100)));
     }
 
+    if let Some(guidance) = host_guidance {
+        header.push('\n');
+        header.push_str(guidance);
+    }
+
     // Emit static, high-reuse sections first and volatile Git state last to preserve KV-cache prefix.
     // Size the static prefix strictly from `max_bytes` alone (never inspecting `git_summary`) so
     // `full.starts_with(&stable)` always holds for any budget ceiling.
@@ -390,6 +404,12 @@ async fn run_session_start_with_env(
     };
 
     let options = resolve_snapshot_options(&payload, stable_env, subagent_env);
+    let host_guidance =
+        (payload.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart")).then_some(
+            "For each failed check, separate disk state, diagnostic and root cause. \
+             With only a receipt, say 'root cause unknown' and identify the evidence needed. \
+             Check the diff and baseline before suggesting a fix.",
+        );
 
     let Some(mut snapshot) = build_workspace_snapshot_inner(
         &resolved.primary,
@@ -398,6 +418,7 @@ async fn run_session_start_with_env(
         DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS,
         options,
         lsp_summary,
+        host_guidance,
     )
     .await
     else {
@@ -1143,6 +1164,26 @@ mod tests {
         assert!(
             !ctx.contains("hidden-svc"),
             "leaked ignored subdir manifest: {ctx}"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_failure_guidance_is_part_of_the_stable_prefix() {
+        let ws = TempDirGuard::new("codex-guidance");
+        std::fs::write(ws.path().join("README.md"), "# Sample").unwrap();
+        let input = json!({"cwd": ws.path(), "hook_event_name": "SessionStart"}).to_string();
+        let stable = run_session_start_with_env(&input, Some("1"), false, None).await;
+        let full = run_session_start_with_env(&input, Some("0"), false, None).await;
+        let prefix = extract_system_message(&stable).unwrap();
+        assert!(prefix.contains("root cause unknown"));
+        assert!(extract_system_message(&full).unwrap().starts_with(&prefix));
+
+        let other = json!({"workspacePaths": [ws.path()]}).to_string();
+        let raw = run_session_start_from_stdin(&other).await;
+        assert!(
+            !extract_system_message(&raw)
+                .unwrap()
+                .contains("root cause unknown")
         );
     }
 
