@@ -30,13 +30,13 @@ fn find_git_dir(start: &Path) -> Option<PathBuf> {
     }
 }
 
-fn emit_git_rerun_hints(git_dir: &Path) {
+fn emit_git_rerun_hints(git_dir: &Path, watch_index: bool) {
     let head = git_dir.join("HEAD");
     if head.is_file() {
         println!("cargo:rerun-if-changed={}", head.display());
     }
     let index = git_dir.join("index");
-    if index.is_file() {
+    if watch_index && index.is_file() {
         println!("cargo:rerun-if-changed={}", index.display());
     }
 
@@ -82,12 +82,6 @@ fn run_git(manifest_dir: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn resolve_git_sha(manifest_dir: &Path) -> String {
-    if let Ok(override_sha) = env::var("AGYRS_BUILD_GIT_SHA") {
-        let trimmed = override_sha.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_string();
-        }
-    }
     if let Some(out) = run_git(manifest_dir, &["rev-parse", "--short=12", "HEAD"]) {
         let trimmed = out.trim();
         if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -97,15 +91,17 @@ fn resolve_git_sha(manifest_dir: &Path) -> String {
     "unknown".to_string()
 }
 
-fn resolve_git_dirty(manifest_dir: &Path) -> &'static str {
-    if let Ok(override_dirty) = env::var("AGYRS_BUILD_GIT_DIRTY") {
-        match override_dirty.trim().to_ascii_lowercase().as_str() {
-            "1" | "true" | "yes" => return "true",
-            "0" | "false" | "no" => return "false",
-            "unknown" => return "unknown",
-            _ => {}
-        }
+fn dirty_override() -> Option<&'static str> {
+    let raw = env::var("AGYRS_BUILD_GIT_DIRTY").ok()?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Some("true"),
+        "0" | "false" | "no" => Some("false"),
+        "unknown" => Some("unknown"),
+        _ => None,
     }
+}
+
+fn resolve_git_dirty(manifest_dir: &Path) -> &'static str {
     match run_git(manifest_dir, &["status", "--porcelain"]) {
         Some(out) if out.trim().is_empty() => "false",
         Some(_) => "true",
@@ -121,12 +117,20 @@ fn main() {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
 
-    if let Some(git_dir) = find_git_dir(&manifest_dir) {
-        emit_git_rerun_hints(&git_dir);
+    let sha = env::var("AGYRS_BUILD_GIT_SHA")
+        .ok()
+        .map(|raw| raw.trim().to_owned())
+        .filter(|raw| !raw.is_empty());
+    let dirty = dirty_override();
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    if (sha.is_none() || dirty.is_none())
+        && let Some(git_dir) = find_git_dir(&manifest_dir)
+    {
+        emit_git_rerun_hints(&git_dir, dirty.is_none());
     }
 
-    let git_sha = resolve_git_sha(&manifest_dir);
-    let git_dirty = resolve_git_dirty(&manifest_dir);
+    let git_sha = sha.unwrap_or_else(|| resolve_git_sha(&manifest_dir));
+    let git_dirty = dirty.unwrap_or_else(|| resolve_git_dirty(&manifest_dir));
     let profile = env::var("PROFILE").unwrap_or_else(|_| "unknown".to_string());
     let target = env::var("TARGET").unwrap_or_else(|_| "unknown".to_string());
 

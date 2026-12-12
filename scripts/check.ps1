@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet("l1", "l2", "l3", "hygiene")]
+    [ValidateSet("fast", "l1", "l2", "l3", "hygiene")]
     [string]$Level = "l1",
 
     [Parameter(Position = 1)]
@@ -49,6 +49,24 @@ function Get-ToolVersion([string]$Exe, [string[]]$ToolArgs) {
 
 function Has-Command([string]$Name) {
     return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue)
+}
+
+function Set-BuildSnapshot {
+    if (-not (Has-Command "git")) { return }
+    if ([string]::IsNullOrWhiteSpace($env:AGYRS_BUILD_GIT_SHA)) {
+        $sha = git --no-optional-locks rev-parse --short=12 HEAD 2>$null
+        if ($LASTEXITCODE -eq 0 -and $sha -match '^[0-9a-f]+$') {
+            $hostOverrides['AGYRS_BUILD_GIT_SHA'] = $env:AGYRS_BUILD_GIT_SHA
+            $env:AGYRS_BUILD_GIT_SHA = $sha
+        }
+    }
+    if ("$env:AGYRS_BUILD_GIT_DIRTY".Trim() -notmatch '^(0|1|true|false|yes|no|unknown)$') {
+        $changes = git --no-optional-locks status --porcelain 2>$null
+        if ($LASTEXITCODE -eq 0) {
+            $hostOverrides['AGYRS_BUILD_GIT_DIRTY'] = $env:AGYRS_BUILD_GIT_DIRTY
+            $env:AGYRS_BUILD_GIT_DIRTY = if ($changes) { 'true' } else { 'false' }
+        }
+    }
 }
 
 function Ensure-LogDir {
@@ -278,6 +296,7 @@ if (-not $Compact) {
 
 $hostOverrides = @{}
 try {
+    if ($Level -ne "hygiene") { Set-BuildSnapshot }
     if ($Level -in @("l2", "l3")) {
         foreach ($key in @("AGYRS_HOST_PROFILE", "AGYRS_MAX_INLINE_BYTES", "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES")) {
             $hostOverrides[$key] = [Environment]::GetEnvironmentVariable($key)
@@ -289,6 +308,13 @@ try {
             Invoke-Step "Repository hygiene & boundary guard" { node scripts/check-hygiene.mjs } "node scripts/check-hygiene.mjs"
             Invoke-Step "PowerShell AST syntax preflight" { Test-PowerShellSyntax } "pwsh -File scripts/check.ps1 hygiene"
             Invoke-NodeTestStep "Offline hygiene gate self-tests" "tests/hygiene-gates.mjs"
+        }
+        "fast" {
+            if (-not $Crate -or $WithE2e) {
+                [Console]::Error.WriteLine("Usage: pwsh -File scripts/check.ps1 fast <crate-name> (unit tests only; use l3 for -WithE2e)")
+                exit 2
+            }
+            Invoke-Step "Fast unit tests ($Crate)" { Run-CrateTests $Crate -LibOnly } "pwsh -File scripts/check.ps1 fast $Crate" -RequireRustTestSummary
         }
         "l1" {
             if (-not $Crate) {

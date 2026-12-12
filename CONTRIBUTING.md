@@ -22,7 +22,9 @@ Run the full L3 + E2E gate before opening a pull request (append `-Compact` for 
 pwsh -File scripts/check.ps1 l3 -WithE2e
 ```
 
-For fast crate-scoped iteration during development, use `l1 <crate>` or `l2 <crate>`, e.g. `pwsh -File scripts/check.ps1 l2 agyrs-edits`.
+For a quick feedback loop, `pwsh -File scripts/check.ps1 fast agyrs-edits -Compact` runs just the crate's unit tests (binary tests for bin-only crates). `l1 <crate>` adds `cargo check`; `l2 <crate>` runs lint, all crate tests, formatting and repository guards. Neither replaces the L3 delivery checks.
+
+Build steps in one check run share the starting Git SHA and dirty state. Explicit `AGYRS_BUILD_GIT_SHA` / `AGYRS_BUILD_GIT_DIRTY` overrides take precedence. With both values supplied, the build script no longer tracks mutable Git files as compiler inputs. Start another check after editing; plain Cargo builds still probe Git by default.
 
 ## License
 

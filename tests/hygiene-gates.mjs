@@ -92,6 +92,25 @@ test("required Node steps reject skipped-only or missing summaries and report pa
   );
   check(["-File", runner, "hygiene", "-Compact"], 0, /SKIPPED: .*Repository hygiene & boundary guard: 1 env-skipped \(\[SKIP\]\)/);
 
+  check(["-Command", `
+    $env:AGYRS_BUILD_GIT_SHA = $null
+    $env:AGYRS_BUILD_GIT_DIRTY = $null
+    function git {
+      if ($args[0] -ne '--no-optional-locks') { throw 'unexpected Git write' }
+      if ($args[1] -eq 'rev-parse') { 'abcd1234abcd' } else { ' M fixture' }
+      $global:LASTEXITCODE = 0
+    }
+    function cargo-nextest {}
+    function cargo {
+      if ($args[0] -ne 'nextest' -or $env:AGYRS_BUILD_GIT_SHA -ne 'abcd1234abcd' -or $env:AGYRS_BUILD_GIT_DIRTY -ne 'true') { throw 'incorrect snapshot or extra build' }
+      'Summary [ 0.01s] 1 test run: 1 passed, 0 skipped'
+      $global:LASTEXITCODE = 0
+    }
+    & ./scripts/check.ps1 fast fake-crate -Compact
+    if ($env:AGYRS_BUILD_GIT_SHA -or $env:AGYRS_BUILD_GIT_DIRTY) { throw 'snapshot leaked' }
+    exit $LASTEXITCODE
+  `], 0, /PASS check\.ps1 fast\(fake-crate\) \(1 steps,/);
+
   // Singular `1 test run:` nextest summary must report partial skips when passing,
   // handle ANSI-colored output (CARGO_TERM_COLOR=always) and `passed (1 slow)` suffixes,
   // and reject zero-passing, zero-run, or missing-summary Rust test outputs.
