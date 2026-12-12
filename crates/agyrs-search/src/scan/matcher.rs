@@ -287,158 +287,30 @@ pub struct MultilineScanOutcome {
     pub cancelled: bool,
 }
 
-enum MultilineStep {
-    Break,
-    Skip,
-    Match(usize, usize),
-}
-
-fn classify_multiline_match(
-    content: &str,
-    (start, raw_end): (usize, usize),
-    previous_end: &mut Option<usize>,
-) -> MultilineStep {
-    if start == content.len() && (content.is_empty() || content.ends_with('\n')) {
-        return MultilineStep::Break;
-    }
-    let bytes = content.as_bytes();
-    if start == raw_end
-        && (*previous_end == Some(start)
-            || (start > 0 && bytes[start - 1] == b'\r' && bytes.get(start) == Some(&b'\n')))
-    {
-        return MultilineStep::Skip;
-    }
-    *previous_end = Some(raw_end);
-    MultilineStep::Match(start, raw_end)
-}
-
 pub fn scan_multiline_content(
     content: &str,
     regex: &SpanRegex,
     params: MultilineScanParams<'_>,
 ) -> MultilineScanOutcome {
     let bytes = content.as_bytes();
-    let mut previous_end: Option<usize> = None;
-
-    if !params.collect_lines && params.output_mode.is_summary_like() {
-        let mut count = 0usize;
-        for (idx, m) in regex.spans(content).enumerate() {
-            if (idx & 255) == 0 && params.cancel.is_some_and(CancellationToken::is_cancelled) {
-                return MultilineScanOutcome {
-                    lines: Vec::new(),
-                    count: 0,
-                    file_truncated: false,
-                    cancelled: true,
-                };
-            }
-            match classify_multiline_match(content, m, &mut previous_end) {
-                MultilineStep::Break => break,
-                MultilineStep::Skip => continue,
-                MultilineStep::Match(_, _) => {
-                    count += 1;
-                    if params.output_mode == OutputMode::FilesWithMatches {
-                        break;
-                    }
-                }
-            }
-        }
-        return MultilineScanOutcome {
-            lines: Vec::new(),
-            count,
-            file_truncated: false,
-            cancelled: false,
-        };
-    }
-
-    // In summary-like modes (`count`, `summary`, `files_with_matches`), emit one `SearchLine` per
-    // regex match so AST filtering and `enclosing` preserve true match counts rather than
-    // deduplicated physical line counts.
-    if params.collect_lines && params.output_mode.is_summary_like() {
-        let mut lines = Vec::new();
-        let mut line_idx = 0usize;
-        let mut line_start = 0usize;
-        let mut next_break = content.find('\n');
-
-        for (idx, m) in regex.spans(content).enumerate() {
-            if (idx & 255) == 0 && params.cancel.is_some_and(CancellationToken::is_cancelled) {
-                return MultilineScanOutcome {
-                    lines: Vec::new(),
-                    count: 0,
-                    file_truncated: false,
-                    cancelled: true,
-                };
-            }
-            let (start, raw_end) = match classify_multiline_match(content, m, &mut previous_end) {
-                MultilineStep::Break => break,
-                MultilineStep::Skip => continue,
-                MultilineStep::Match(s, e) => (s, e),
-            };
-
-            let end = start + raw_end.saturating_sub(start).saturating_sub(1);
-            while let Some(nb) = next_break
-                && nb < start
-            {
-                line_idx += 1;
-                line_start = nb + 1;
-                next_break = content[line_start..].find('\n').map(|o| line_start + o);
-            }
-
-            let mut chosen: Option<(usize, &str, usize, usize)> = None;
-            loop {
-                let raw_line_end = next_break.unwrap_or(content.len());
-                let line_end = if raw_line_end > line_start && bytes[raw_line_end - 1] == b'\r' {
-                    raw_line_end - 1
-                } else {
-                    raw_line_end
-                };
-                let line_len = line_end.saturating_sub(line_start);
-                let m_start = start.saturating_sub(line_start).min(line_len);
-                let m_end = raw_end.saturating_sub(line_start).clamp(m_start, line_len);
-                let line_str = &content[line_start..line_end];
-
-                if chosen.is_none() || m_end > m_start {
-                    chosen = Some((line_idx + 1, line_str, m_start, m_end));
-                }
-                if m_end > m_start {
-                    break;
-                }
-                let Some(nb) = next_break else {
-                    break;
-                };
-                if nb >= end {
-                    break;
-                }
-                line_idx += 1;
-                line_start = nb + 1;
-                next_break = content[line_start..].find('\n').map(|o| line_start + o);
-            }
-
-            if let Some((ln, text, m_start, m_end)) = chosen {
-                lines.push(SearchLine::matched(
-                    ln,
-                    text.to_string(),
-                    Some((m_start, m_end)),
-                    Vec::new(),
-                ));
-            }
-        }
-        let count = lines.len();
-        return MultilineScanOutcome {
-            lines,
-            count,
-            file_truncated: false,
-            cancelled: false,
-        };
-    }
-
+    let summary = params.output_mode.is_summary_like();
+    let mut summary_lines = Vec::new();
+    let mut match_count = 0;
     let mut matched_spans: Vec<MatchedLineSpans> = Vec::new();
-    let mut line_idx = 0usize;
-    let mut line_start = 0usize;
-    let mut next_break = content.find('\n');
     let mut file_truncated = false;
+    let mut previous_end = None;
+    let mut line_start = 0;
+    let mut line_ends = content
+        .match_indices('\n')
+        .map(|(offset, _)| offset)
+        .chain([content.len()])
+        .enumerate()
+        .peekable();
 
-    for (idx, m) in regex.spans(content).enumerate() {
-        if (idx & 255) == 0 && params.cancel.is_some_and(CancellationToken::is_cancelled) {
+    'matches: for (idx, (start, end)) in regex.spans(content).enumerate() {
+        if idx.is_multiple_of(SINK_CANCEL_CHECK_HITS)
+            && params.cancel.is_some_and(CancellationToken::is_cancelled)
+        {
             return MultilineScanOutcome {
                 lines: Vec::new(),
                 count: 0,
@@ -446,64 +318,80 @@ pub fn scan_multiline_content(
                 cancelled: true,
             };
         }
-        let (start, raw_end) = match classify_multiline_match(content, m, &mut previous_end) {
-            MultilineStep::Break => break,
-            MultilineStep::Skip => continue,
-            MultilineStep::Match(s, e) => (s, e),
-        };
-
-        let end = start + raw_end.saturating_sub(start).saturating_sub(1);
-        while let Some(nb) = next_break
-            && nb < start
-        {
-            line_idx += 1;
-            line_start = nb + 1;
-            next_break = content[line_start..].find('\n').map(|o| line_start + o);
+        if start == content.len() && (content.is_empty() || content.ends_with('\n')) {
+            break;
         }
+        if start == end
+            && (previous_end == Some(start)
+                || (start > 0 && bytes[start - 1] == b'\r' && bytes.get(start) == Some(&b'\n')))
+        {
+            continue;
+        }
+        previous_end = Some(end);
 
-        loop {
-            let raw_line_end = next_break.unwrap_or(content.len());
-            let line_end = if raw_line_end > line_start && bytes[raw_line_end - 1] == b'\r' {
-                raw_line_end - 1
-            } else {
-                raw_line_end
-            };
-            let line_len = line_end.saturating_sub(line_start);
-            let m_start = start.saturating_sub(line_start).min(line_len);
-            let m_end = raw_end.saturating_sub(line_start).clamp(m_start, line_len);
-            if let Some(last) = matched_spans.last_mut()
-                && last.line_index == line_idx
-            {
-                last.spans.push((m_start, m_end));
-            } else {
-                if matched_spans.len() >= params.limit {
-                    file_truncated = true;
+        if summary {
+            match_count += 1;
+            if !params.collect_lines {
+                if params.output_mode == OutputMode::FilesWithMatches {
                     break;
                 }
-                matched_spans.push(MatchedLineSpans {
-                    line_index: line_idx,
-                    spans: vec![(m_start, m_end)],
-                });
+                continue;
             }
-            let Some(nb) = next_break else {
-                break;
-            };
-            if nb >= end {
-                break;
-            }
-            line_idx += 1;
-            line_start = nb + 1;
-            next_break = content[line_start..].find('\n').map(|o| line_start + o);
         }
-        if file_truncated {
-            break;
+
+        let last_byte = end.saturating_sub(1).max(start);
+        let mut chosen = None;
+        while let Some(&(line_idx, line_end)) = line_ends.peek() {
+            if line_end >= start {
+                let raw_line = &content[line_start..line_end];
+                let text = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                let span = (
+                    start.saturating_sub(line_start).min(text.len()),
+                    end.saturating_sub(line_start).min(text.len()),
+                );
+                if summary {
+                    // AST filtering needs one line per match. Prefer the first nonempty span.
+                    let candidate = (line_idx + 1, text, span);
+                    if span.1 > span.0 {
+                        chosen = Some(candidate);
+                        break;
+                    }
+                    chosen.get_or_insert(candidate);
+                } else if let Some(last) = matched_spans.last_mut()
+                    && last.line_index == line_idx
+                {
+                    last.spans.push(span);
+                } else if matched_spans.len() >= params.limit {
+                    file_truncated = true;
+                    break 'matches;
+                } else {
+                    matched_spans.push(MatchedLineSpans {
+                        line_index: line_idx,
+                        spans: vec![span],
+                    });
+                }
+            }
+            // Keep the final line available for subsequent matches on the same line.
+            if line_end >= last_byte {
+                break;
+            }
+            line_start = line_end + 1;
+            line_ends.next();
+        }
+        if let Some((ln, text, span)) = chosen {
+            summary_lines.push(SearchLine::matched(
+                ln,
+                text.to_string(),
+                Some(span),
+                Vec::new(),
+            ));
         }
     }
 
     if matched_spans.is_empty() {
         return MultilineScanOutcome {
-            lines: Vec::new(),
-            count: 0,
+            lines: summary_lines,
+            count: match_count,
             file_truncated: false,
             cancelled: false,
         };
@@ -559,5 +447,74 @@ pub fn scan_multiline_content(
         count,
         file_truncated,
         cancelled: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multiline_summary_selects_text_per_match_and_content_groups_by_line() {
+        let content = "前\r\n甲乙甲甲\r\n后\r\n";
+        let regex = SpanRegex::Plain(regex::Regex::new(r"\r\n甲|甲").expect("valid regex"));
+        let mut params = MultilineScanParams {
+            output_mode: OutputMode::Summary,
+            collect_lines: true,
+            limit: 2,
+            context_lines: 0,
+            cancel: None,
+        };
+        let summary = scan_multiline_content(content, &regex, params);
+        assert_eq!(summary.count, 3);
+        assert_eq!(summary.lines.len(), 3);
+        for (line, start) in summary.lines.iter().zip([0, 6, 9]) {
+            assert_eq!((line.line_number, line.text.as_str()), (2, "甲乙甲甲"));
+            assert_eq!(line.match_start, Some(start));
+            assert_eq!(line.match_end, Some(start + 3));
+        }
+
+        params.output_mode = OutputMode::Content;
+        let grouped = scan_multiline_content(content, &regex, params);
+        assert_eq!(grouped.count, 2);
+        assert!(!grouped.file_truncated);
+        assert_eq!(grouped.lines[0].match_start, Some(3));
+        assert_eq!(grouped.lines[0].match_end, Some(3));
+        assert_eq!(grouped.lines[1].extra_match_spans, [(6, 9), (9, 12)]);
+
+        params.limit = 1;
+        let capped = scan_multiline_content(content, &regex, params);
+        assert!(capped.file_truncated);
+        assert_eq!(capped.count, 1);
+    }
+
+    #[test]
+    fn multiline_zero_width_skips_crlf_interior_and_trailing_empty_line() {
+        let content = "甲\r\n乙\r\n";
+        let regex = SpanRegex::Plain(regex::Regex::new("(?:)").expect("valid regex"));
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        for (output_mode, collect_lines, expected) in [
+            (OutputMode::Count, false, 4),
+            (OutputMode::FilesWithMatches, false, 1),
+            (OutputMode::Summary, true, 4),
+            (OutputMode::Content, true, 2),
+        ] {
+            let mut params = MultilineScanParams {
+                output_mode,
+                collect_lines,
+                limit: 2,
+                context_lines: 0,
+                cancel: None,
+            };
+            let result = scan_multiline_content(content, &regex, params);
+            assert_eq!(result.count, expected);
+            assert!(!result.file_truncated);
+            params.cancel = Some(&cancel);
+            let cancelled = scan_multiline_content(content, &regex, params);
+            assert!(cancelled.cancelled);
+            assert_eq!(cancelled.count, 0);
+            assert!(cancelled.lines.is_empty());
+        }
     }
 }
