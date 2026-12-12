@@ -5,28 +5,25 @@ description: Atomic edits, rename_symbol, code_actions, checkpoint, verify_delta
 
 # agyrs-edit-shell
 
-Always pass absolute `cwd` when the tool accepts it, even with one visible workspace. Other windows may share the server. In Codex, discover deferred tools as needed and use native `apply_patch` when required.
+Always pass absolute `cwd` when the tool accepts it. Host editor requirements take precedence, even for multi-file edits. Never mutate in Plan Mode.
+<!-- agyrs:host=codex -->
+In Codex, discover deferred tools as needed. When the host or task requires native `apply_patch`, do not call agyrs `apply_edits`, including for atomic multi-file edits or previews. Use one `apply_patch` call for a coordinated change. If a checkpoint is unavailable, confirm final values with `read_slices` and report available rollback evidence.
+<!-- agyrs:end -->
 
 ## `apply_edits` — Atomic edits
 
-Use host editors for quick single-file edits without CAS/rename/symbol gates. Use `apply_edits` for `>= 2` files, renames/deletes, symbol edits, `expected_rev` CAS guards, or `syntax_check: "strict"`.
+Skip this section when the host mandates its editor. Otherwise `apply_edits` supports atomic batches, renames/deletes, symbol edits, CAS and strict syntax checks.
 
-- **Modes** (flat `target`+`replacement` and `hunks[]` are mutually exclusive per file entry):
-  - **Structural edits**: After an AST search, preview `{"dry_run":true,"edits":[{"path":"a.ts","expected_rev":"0123456789ab","ast":{"language":"ts","pattern":"pair($X,$X)","replacement":"single($X)"}}]}` with the actual file revision. It rewrites **all** matching nodes per file (up to 1,000), not just one page. `$X` preserves the captured source, `$$` emits `$`. Strict syntax and revisions are mandatory. No overlapping/nested hits, `best_effort`, or live LSP preview.
-  - **Flat / `hunks[]`**: exact literal or `regex: true` (`$1`/`\1`), `end_target` whole-line range, `insert: "before" | "after"` whole lines, `start_line`/`end_line`, `ignore_indentation: true`.
-  - **Symbol edits**: `replace_symbol` + `replacement`, `insert_symbol` + `insert: "before" | "after"` + `replacement`, or `delete_symbol` alone. Mix one with ordinary `hunks[]` per entry; repeat the path for more operations. Resolve all anchors on the same original revision; no overlaps, sequential chains or line-only edits. Use `symbol: "Type::method"` only to scope literal hunks.
-  - **`patch`**: single-file diff (prefer count-free `@@` / `@@ <anchor>` / `@@ @@` headers; supports optional `ignore_indentation: true` for deterministic whitespace/indent fallback).
-  - **Lifecycle ops**: `create`, `overwrite: true` (emits a non-blocking warning when shrinking large files or adding truncation placeholders), `delete: true`, `rename_to`.
-- **Safety**:
-  - `expected_rev`: 12-hex source revision from a slice or search; unique stale hunks auto-rebase unless `strict_rev: true`.
-  - `dry_run: true` + `show_diff: true`: preview before committing `>= 3` files, renames/deletes, or structural refactors.
-  - `best_effort: false` (atomic default rollback across all files); set `true` only for independent batches.
-  - `syntax_check`: `"warn"` (default net-new Tree-sitter errors), `"strict"` (blocks new syntax errors), `"off"`.
-  - Watch for `[api-impact: ...]` hints on exported signature changes and check affected callers.
+- Resolve all anchors on the original snapshot. No overlaps, sequential chains or line-only edits. Choose flat `target` + `replacement` or `hunks[]`, never both. `insert` and `end_target` operate on whole lines. Mix at most one symbol operation per entry with ordinary hunks; repeat the path for more. `symbol` only scopes literal hunks.
+- Use the 12-hex source `rev` as `expected_rev`. Unique stale hunks can rebase unless `strict_rev:true`. `syntax_check:"strict"` blocks new syntax errors; the default warns. Inspect affected callers on `[api-impact: ...]`.
+- Preview with `dry_run:true` and `show_diff:true` before changing 3+ files, renaming, deleting or refactoring structurally. Keep atomic rollback (`best_effort:false`) unless changes are independent.
+- AST rewrites affect **all** matching nodes per file (up to 1,000), not just one search page. `$X` preserves captured source; `$$` emits `$`. Require strict syntax and revisions. No nested/overlapping hits, best effort or live LSP preview.
 
 ### Effect Receipt Recovery
 
-Check `structuredContent.write`, `syntax`, `rollback` and `tests` separately. `syntax` is not a build. `tests: "zero"` is not test coverage. For the next CAS edit, reuse `revisions[path]` or `revisions_by_index` (zero-based input edit index). Re-read omitted paths if `revisions_omitted` is nonzero. Preview and rolled-back revisions are not committed versions.
+Check `structuredContent.write`, `syntax` and `rollback` separately. `syntax` is not a build. For the next CAS edit, reuse `revisions[path]` or `revisions_by_index` (zero-based input edit index). Re-read omitted paths if `revisions_omitted` is nonzero. Preview and rolled-back revisions are not committed versions.
+
+For each failed check, report disk state and diagnostic. With receipts alone, state that the cause is unknown, even after rollback. Check the diff and baseline before blaming the patch.
 
 | Receipt | Meaning & Required Action |
 | :--- | :--- |
@@ -36,66 +33,73 @@ Check `structuredContent.write`, `syntax`, `rollback` and `tests` separately. `s
 | `[effects: unknown]` | Inspect disk / `git diff` before retrying. |
 | CAS conflict | Re-read from disk first. Never patch via `sed`/`perl`/`python`. |
 
-Never write in read-only Plan Mode. Sibling workspace roots in multi-root sessions are auto-authorized; other external writes require `--writable-dir` / `AGYRS_WRITABLE_DIRS` or `AGYRS_ALLOW_OUTSIDE_CWD=1`.
-
-CLI: `agyrs apply --dry-run --show-diff --syntax-check strict --json-file patch.json` (or `--json-stdin`).
+Declared sibling workspace roots are in scope. Other external writes require explicit authorization; do not broaden permissions to retry.
 
 ## `code_actions` — Semantic fixes
 
-Preview local LSP Quick Fix / Auto-Import edits with `path` and `symbol` or `line` + `character`. Review the diff, then repeat the same selection with the exact `action_id` to apply via strict CAS. `dry_run: true` never writes. Re-preview stale actions. Never run LSP commands or apply resource operations manually.
-
-CLI: `agyrs code-actions --path FILE --line N [--session-id ID]` — preview fixes before repeating with `--action-id HEX`.
+Preview LSP text edits and review the diff. Repeat the same selection with the exact `action_id` to apply via strict CAS. `dry_run:true` never writes. Re-preview stale actions. Never run LSP commands or apply resource operations manually.
 
 ## `rename_symbol` — Semantic rename
 
-Query an on-demand local LSP server (`rust-analyzer`, `typescript-language-server` / `tsgo` / TS 7, `pyright` / `basedpyright`, `gopls`, or opt-in C/C++ `clangd` via `AGYRS_LSP_CPP_BIN`). Preview with `dry_run: true`. CAS-guarded workspace edits participate in session rollback and resident IPC invalidation (`agyrs rename-symbol` in CLI).
+Preview cross-file renames with `dry_run:true`. A local LSP is required; do not substitute a blind text replacement. CAS-guarded edits participate in session rollback and index invalidation.
 
 ## `checkpoint` — Session rollback
 
-- `action: "mark" | "list" | "diff" | "rollback"`: Maintains a persistent `workspace + session` rollback journal stored in `PLUGIN_DATA` outside the repo (never writes `.agyrs` inside the repo) and survives `--hot-reload`.
-- `PreToolUse` (`hook-pre-tool`) captures pre-edit snapshots and AST baselines, and `PostToolUse` (`hook-post-tool`) commits external built-in editor mutations (`edit_file` / `write_file` in Antigravity, `apply_patch` in Codex) into the same session timeline (plus IPC invalidation and syntax/API notices) so `checkpoint` can diff or roll back both native and built-in edits together.
-- Roll back with `target: "<tx_id>"`, `<label>`, or `"last"`, optionally scoped via `paths[]`, `dry_run: true`, or `force: true`.
-- Never roll back in read-only Plan Mode. CLI: `agyrs checkpoint mark|list|diff|rollback ...`.
+- Mark before edits needing coordinated undo or attribution, not every small change. The journal is scoped to workspace + session, stored outside the repo in `PLUGIN_DATA`, and survives `--hot-reload`.
+<!-- agyrs:host=antigravity -->
+- With the plugin hooks enabled, `edit_file` / `write_file` changes join the same session timeline.
+<!-- agyrs:end -->
+<!-- agyrs:host=codex -->
+- With the plugin hooks enabled, `apply_patch` changes join the same session timeline.
+<!-- agyrs:end -->
+- Inspect `diff` and preview rollback with `dry_run:true`. Use a label, transaction ID or `last` as `target`; scope by `paths` to avoid unrelated edits. `force` can overwrite manual changes.
 
 ## `verify_delta` — Compare evidence
 
-Compare recorded runs with the same `cwd`/`session_id` and optional `checkpoint` or `baseline` run ID. `code+verify` permits comparison only. Missing summaries, incomplete captures and `0-test` are not passing tests. CLI: `agyrs verify-delta --checkpoint LABEL`.
+Compare recorded runs with the same `cwd`/`session_id` and optional `checkpoint` or `baseline`. `code+verify` permits comparison only. Missing summaries, incomplete captures and zero tests are not passes.
 
 ## Inline checks
 
-- `verify`: single deterministic `< 15s` post-commit check (`verify_shell: "bash" | "pwsh" | "python"`, `verify_cwd`, `verify_timeout_ms`, `max_verify_chars`, `verify_foreground_wait_ms`). Use only fields in the selected edit tool's schema.
-- Inline verification runs after the edit. Check `write`, `verify` and `rollback` before retrying.
+- Prefer inline `verify` for one deterministic check expected to take under 15s. This is a recommendation, not a timeout. See the selected tool's schema for `verify_cwd`, `verify_timeout_ms` defaults and supported options.
+- Checks run after the edit. Inspect `write`, `verify` and `rollback` before retrying.
 
 ## Atomic edit checks
 
+- Check `tests` separately: `tests: "zero"` is not test coverage.
 - `format: true`: permission-gated language formatter preserving BOM/encoding/EOL before file locks. Not for structural rewrites. `syntax` describes the pre-format edit check.
 - For `apply_edits`, request `rollback_on_verify_fail: true` to restore failed edits. To record a comparison baseline, use `verify_record: true` on an authorized synchronous check.
 
 ## Windows runtimes
 
-- `bash` (Git Bash, default; `login: true`; `MSYS_NO_PATHCONV=1` default so `/flag` passes literally; use `cygpath -m`/`-w` for native args), `pwsh` (PowerShell 7), `python` (`-X utf8 -u`, `stdin` up to 1 MiB). Each invocation is a clean cold spawn. In Codex read compact shell JSON from `content`.
-- Shell output, including retained logs and verification results, is not masked by agyrs. Avoid printing secrets and check host redaction before sharing output. Audit records, command previews and diagnostics are still masked.
-- **Safety gate & `HOST_APPROVAL_REQUIRED`**: Follow the host's native approval flow (Codex `exec_command`; Antigravity `run_command` for confirmation and `run_command` + `manage_task` for long-lived services). Windows shell verification uses the same approval checks.
-- **Child environment**: Codex sets `AGYRS_SHELL_SCRUB_ENV=1`; Antigravity defaults to `0` (opt in via `-ScrubEnv`). Use `AGYRS_SHELL_PRESERVE_ENV` for exceptions. Scrubbing filters inherited variables, not output. `ANTIGRAVITY_*` stays out of child environments regardless of the preserve list.
-- CLI: `agyrs verify --timeout 120 <CMD...>` — standalone build/test compaction. Use `agyrs verify --record --session-id ID -- cargo test` to retain an authorized result.
+- Use `bash` by default (Git Bash; MSYS path conversion off, use `cygpath -m` for native args), `pwsh` for PowerShell objects, `python` for data processing. Each invocation starts fresh.
+- Shell output, retained logs and check results are **not masked**. Avoid printing secrets and check redaction before sharing. Audit records, command previews and diagnostics remain masked.
+- On `HOST_APPROVAL_REQUIRED`, stop and follow native host approval. The same gate applies to verification.
+<!-- agyrs:host=codex -->
+- Use `exec_command` for native approval. Read compact shell JSON from `content`. Default: `AGYRS_SHELL_SCRUB_ENV=1`.
+<!-- agyrs:end -->
+<!-- agyrs:host=antigravity -->
+- Use `run_command` for confirmation, plus `manage_task` for long-lived services. Default: `AGYRS_SHELL_SCRUB_ENV=0`.
+<!-- agyrs:end -->
+- Scrubbing filters inherited variables, not output. `ANTIGRAVITY_*` stays out of children even with `AGYRS_SHELL_PRESERVE_ENV`.
+- To retain an authorized baseline: `agyrs verify --record --session-id ID -- cargo test`.
 
 ## `exec` — Short commands
 
-- **Compaction & digests (`exec`)**: Use `options.verify_compact` (`"always" | "on_fail" | "off"`) or `options.digest: true` for test/build/JSON/CSV summaries while retaining full output behind `log_id`. Also supports `filter_regex`, `tail_lines`, `tail_bytes`, `max_output_bytes`, `merge_stderr`, `strip_ansi`, and `encoding` (`auto`/`utf-16le`/`gb18030`).
-- Replace `command` with `program` and literal `args` (use `[]` for none). Do not pass `shell`/`login` or use batch files or shell proxies. CLI: `agyrs exec --program node --arg --version` or `agyrs exec --stdin-json`. Honor `HOST_APPROVAL_REQUIRED` exactly as for `command`.
+- Use `options.verify_compact` for builds/tests or `options.digest:true` for structured data. Keep `log_id` for the full output. Set `options.encoding` for UTF-16LE or GB18030 if needed.
+- For direct executables replace `command` with `program` and literal `args` (`[]` for none). No `shell`/`login`, batch files or shell proxies. The same approval gate applies.
 
 ## `exec_batch` — Dependencies and parallelism
 
-- `exec_batch` runs commands concurrently (`concurrency`, `fail_fast`) or chains dependencies via `id`, `after`, and `after_any`. Downstream steps read `$OUT_<id>` or `$FILE_<id>` (exported on `raw_file: true` or when output spills >4 KiB / >24 KiB total). In `pwsh`, use `$env:OUT_<id>` / `$env:FILE_<id>`.
+- Use `exec_batch` for 1-16 parallel or DAG commands. Read `$OUT_<id>` or `$FILE_<id>` (on `raw_file:true` or spill above 4 KiB / 24 KiB total). In `pwsh`, use `$env:OUT_<id>` / `$env:FILE_<id>`.
 - `after` requires success; `after_any` waits for termination, not captured output. Request data with `inputs: ["id"]` (complete stdout required; nonzero allowed). Omitted `inputs` infers direct legacy `OUT_`/`FILE_` references; `[]` requests no data. Use `finally: true` without `after` for cleanup after ordinary nodes despite `fail_fast`; cancellation, handoff, deadline or missing inputs can prevent cleanup.
 
 ## `log_read` — Log paging
 
-Page retained `log_id` streams (`stream: "stdout" | "stderr" | "both"`, `offset_bytes`, `options` including `max_matches` + `tail_lines` + `filter_regex`, `verify_compact`, `digest`, `encoding`). Follow `cursor.tool` with `cursor.arguments` until `complete`, or use legacy `read_hint`. `remaining` counts readable bytes from the cursor; a running job may produce more.
+Page a retained `log_id` rather than rerunning a command. Replay `cursor.tool` with `cursor.arguments` until `complete`, or use legacy `read_hint`. `remaining` counts readable bytes from the cursor; a running job may produce more.
 
 ## `job_start` — Background commands
 
-Keep the `job_id` and use the original MCP connection. Antigravity opts into job tools via `-ShellTools`.
+Keep the `job_id` and use the original MCP connection.
 
 ## `job_wait` — Continue a handoff
 
@@ -111,10 +115,4 @@ Stop only the intended job IDs on the original MCP connection.
 
 ## Windows diagnostics
 
-Use the `CLI:` executable from `SessionStart` for read-only sanitized Windows diagnostics (`--json`):
-
-- `agyrs doctor --json` — inspect host environment, plugin/binary versions, and shell readiness (`--cwd`, `--which`, `--which-shell bash|pwsh`).
-- `agyrs port-listeners <PORT> [--check-excluded] --json` — diagnose `EADDRINUSE` owning PIDs and excluded port ranges.
-- `agyrs file-locks "<ABS_PATH>" --json` — diagnose `EBUSY`/`EPERM`/`EACCES` via Restart Manager.
-- `agyrs audit [--last N | --failures | --id ID] [--json]` / `agyrs audit clean` — query local execution audit logs or prune expired spill files.
-- `agyrs schema <TOOL> --pretty` — inspect the active schema.
+Use the `CLI:` executable from `SessionStart`: `agyrs doctor --json` for readiness, `agyrs port-listeners <PORT> --json` for `EADDRINUSE`, `agyrs file-locks "<ABS_PATH>" --json` for file contention. These diagnostics are read-only and sanitized. Check options with `agyrs schema <TOOL> --pretty`.

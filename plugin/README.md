@@ -12,6 +12,12 @@ This directory holds the Antigravity plugin manifest (`plugin.json`), logo (`ass
 - **4 lifecycle hooks** (`hooks.template.json`): `SessionStart` (`session-start`), `PreToolUse` (`hook-pre-tool` on `edit_file|write_file`), `PostToolUse` (`hook-post-tool` on `edit_file|write_file`), and `PreInvocation` (`hook-pre-invocation`).
 - **Default Antigravity MCP `env`**: `AGYRS_MAX_INLINE_BYTES=10200`, `AGYRS_SHELL_COMPACT_DEFAULT=1`, `AGYRS_SHELL_STRUCTURED_CONTENT=0`, `AGYRS_SHELL_REQUIRE_CWD=0`, `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=10200`, and `AGYRS_SHELL_SCRUB_ENV=0` (opt in via `-ScrubEnv`). For client-specific defaults, omit both byte overrides. Neither host template masks command output; configure redaction in the host before sharing logs.
 
+## Maintaining skill guides
+
+Edit `skills/*/SKILL.md`, not an installed copy. Keep selection criteria and recovery steps in the guide, parameter lists in the tool schema, and setup flags here. Tool sections start with a level-two heading whose first word is the backtick-quoted tool name. Within a section, put host-specific lines between standalone `<!-- agyrs:host=codex -->` (or `antigravity` / `generic`) and `<!-- agyrs:end -->` markers. Do not nest blocks or span sections. Shared lines need no markers. The renderer filters by both host and enabled tools; `schema --skills`, MCP prompts/resources and installers share the result.
+
+After rebuilding, run `node scripts/prefix-budget.mjs --bin target/debug/agyrs.exe` from the repo root. It checks the Antigravity unified and code-only profiles plus the full Codex profile. Turn-0 counts the plugin rule template (none for Codex), rendered skill headers, initialization instructions, eager schemas and stable snapshot, not project/user rules or on-demand bodies. Body growth over the per-profile baseline warns without raising the budget or failing the check. `--json` exposes `report.profiles`; `--static-only` checks source files without rendering.
+
 ## Installing the Plugin
 
 Run the Windows installer from the repository root (or an extracted Release ZIP) to build once, install, and verify both Antigravity (`~/.gemini/config/plugins/agyrs/`) and Codex (`agyrs-codex` marketplace + installed plugin cache) by default (requires Node.js and Codex CLI; Codex hooks require Python 3 on PATH):

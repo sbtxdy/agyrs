@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url'
 import { NativeStdioMcpClient } from '../shell-blackbox/client.mjs'
 import { buildIsolatedEnv } from '../sandbox-env.mjs'
 import {
-  root, executable, options, original, connect, editRequest, call, text,
+  root, executable, options, original, FULL_TOOLS_ARG, connect, editRequest, call, text,
 } from './support.mjs'
 
 test('host profile aligns advertised and actual code and compact shell budgets', options, async t => {
@@ -213,6 +213,29 @@ test('shell first call publishes hook policies for all client roots', options, a
   for (const dir of roots) assert.ok(paths.some(path => path.endsWith(join(dir, 'protected'))), JSON.stringify(paths))
 })
 
+test('prefix budget counts rendered headers and instructions but excludes on-demand bodies', options, () => {
+  const result = spawnSync(process.execPath, ['scripts/prefix-budget.mjs', '--bin', executable, '--json'], {
+    cwd: root, encoding: 'utf8', timeout: 30_000,
+  })
+  assert.equal(result.status, 0, result.stderr)
+  const { report } = JSON.parse(result.stdout)
+  assert.deepEqual(report.turn0Summary, report.profiles.antigravity.turn0Summary)
+  for (const [name, count, rule] of [
+    ['antigravity', 15, 'plugin/rules/AGENTS.windows.md'],
+    ['antigravity-code', 11, 'plugin/rules/AGENTS.windows-code.md'],
+    ['codex', 19, null],
+  ]) {
+    const { mcp, skills, sessionStart, turn0Summary } = report.profiles[name]
+    assert.equal(mcp.toolCount, count)
+    assert.ok(mcp.deterministic && sessionStart.deterministic && mcp.instructionsBytes > 0)
+    const headers = Object.values(skills.files).reduce((sum, file) => sum + file.frontmatterBytes, 0)
+    assert.ok(headers > 0 && skills.bodyBytes > headers)
+    assert.equal(turn0Summary.skillFrontmatterBytes, headers)
+    assert.equal(turn0Summary.totalBytes, (rule ? report.rules[rule].bytes : 0) + headers +
+      mcp.instructionsBytes + mcp.eagerBytes + sessionStart.stableBytes)
+  }
+})
+
 test('profile skills agree across CLI export, prompts and resource fingerprints', options, async t => {
   for (const args of [
     ['--profile', 'code'], ['--profile', 'code+verify'], ['--profile', 'shell'],
@@ -221,7 +244,7 @@ test('profile skills agree across CLI export, prompts and resource fingerprints'
     const { client, dir, state } = await connect(t, args)
     assert.match(client.instructions, /absolute cwd when the tool accepts it/)
     const exported = spawnSync(executable, ['schema', '--skills', ...args], {
-      cwd: dir, env: buildIsolatedEnv(state), encoding: 'utf8',
+      cwd: dir, env: buildIsolatedEnv(state, { AGYRS_HOST_PROFILE: null }), encoding: 'utf8',
     })
     assert.equal(exported.status, 0, exported.stderr)
     const { skills } = JSON.parse(exported.stdout)
@@ -235,6 +258,8 @@ test('profile skills agree across CLI export, prompts and resource fingerprints'
       assert.equal(Boolean(entry), markdown !== null)
       assert.equal(Boolean(meta), markdown !== null)
       if (!markdown) continue
+      assert.doesNotMatch(markdown, /<!-- agyrs:/)
+      assert.equal(client.instructions.split(name).length - 1, 1, name)
       const prompt = await client.getPrompt({ name })
       assert.equal((await client.request('resources/read', { uri })).contents[0].text, markdown)
       assert.equal(prompt.messages[0].content.text, markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '').trim())
@@ -259,11 +284,12 @@ test('profile skills agree across CLI export, prompts and resource fingerprints'
 test('host profile scopes skill guides across CLI export, prompts and resources', options, async t => {
   for (const [clientName, hostEnv, args, required, forbidden] of [
     ['Antigravity', 'antigravity', ['--profile', 'code'], [/## Read-only CLI fallbacks/, /`edit_file` \/ `write_file`/], [/Codex/, /agyrs-codex/, /apply_patch/, /exec_command/, /tests: "zero"/]],
-    ['codex-mcp-client', 'codex', [], [/In Codex, discover deferred tools/, /`exec_command`/, /`apply_patch`/], [/Antigravity/, /`run_command`/, /`manage_task`/, /-ScrubEnv/, /-ShellTools/]],
+    ['Antigravity', 'antigravity', [], [/`run_command`/, /AGYRS_SHELL_SCRUB_ENV=0/, /tests: "zero"/], [/Codex/, /apply_patch/, /exec_command/]],
+    ['codex-mcp-client', 'codex', FULL_TOOLS_ARG, [/In Codex, discover deferred tools/, /`exec_command`/, /`apply_patch`/, /AGYRS_SHELL_SCRUB_ENV=1/, /`job_wait`/], [/Antigravity/, /`run_command`/, /`manage_task`/, /`read_file`/]],
   ]) {
     const { client, dir, state } = await connect(t, args, tmpdir(), {}, clientName)
     const exported = spawnSync(executable, ['schema', '--skills', ...args], {
-      cwd: dir, env: { ...buildIsolatedEnv(state), AGYRS_HOST_PROFILE: hostEnv }, encoding: 'utf8',
+      cwd: dir, env: buildIsolatedEnv(state, { AGYRS_HOST_PROFILE: hostEnv }), encoding: 'utf8',
     })
     assert.equal(exported.status, 0, exported.stderr)
     const { skills } = JSON.parse(exported.stdout)
@@ -275,6 +301,8 @@ test('host profile scopes skill guides across CLI export, prompts and resources'
       assert.equal(prompt, markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '').trim(), `${hostEnv}:${skill}`)
       combined += `\n${markdown}`
     }
+    assert.doesNotMatch(combined, /<!-- agyrs:|-ScrubEnv|-ShellTools/)
+    assert.equal(client.instructions.split('agyrs-edit-shell-guide').length - 1, 1)
     for (const pattern of required) assert.match(combined, pattern, hostEnv)
     for (const pattern of forbidden) assert.doesNotMatch(combined, pattern, hostEnv)
   }
@@ -296,7 +324,7 @@ test('read-only shell guides advertise exactly the selected inspection tools', o
     const resource = (await client.request('resources/read', { uri })).contents[0]
     const body = prompt.messages[0].content.text
     const exported = spawnSync(executable, ['schema', '--skills', ...selection], {
-      cwd: dir, env: buildIsolatedEnv(state), encoding: 'utf8',
+      cwd: dir, env: buildIsolatedEnv(state, { AGYRS_HOST_PROFILE: null }), encoding: 'utf8',
     })
     assert.equal(exported.status, 0, exported.stderr)
     assert.equal(JSON.parse(exported.stdout).skills['agyrs-edit-shell'].text, resource.text)

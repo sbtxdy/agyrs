@@ -258,46 +258,32 @@ impl McpHandler for UnifiedSession {
         Some(&self.tools_json_pair().1)
     }
     fn instructions(&self) -> Option<Cow<'_, str>> {
-        if !self.registry.has_code() {
-            return Some(crate::guides::shell_instructions_for(
+        let mut sections = Vec::new();
+        if self.registry.has_code() {
+            let tools = self
+                .registry
+                .tool_names()
+                .into_iter()
+                .filter(|name| !Registry::is_shell_name(name))
+                .collect::<Vec<_>>()
+                .join(", ");
+            sections.push(if self.registry.can_edit() {
+                format!("Inspect and edit workspace source (tools: {tools}).")
+            } else {
+                format!("Inspect workspace source (read-only; tools: {tools}).")
+            });
+        }
+        if self.registry.has_shell() {
+            sections.push(crate::guides::shell_instructions_for(
                 &self.registry.shell_filter(),
             ));
         }
-        let prompt_hint = {
-            let names = crate::guides::enabled_prompt_names(&self.registry);
-            if names.is_empty() {
-                String::new()
-            } else {
-                format!(" Guides (MCP prompts): {}.", names.join(", "))
-            }
-        };
-        let code_tools: Vec<&str> = self
-            .registry
-            .tool_names()
-            .into_iter()
-            .filter(|name| !Registry::is_shell_name(name))
-            .collect();
-        let mut code_prefix = if self.registry.can_edit() {
-            format!(
-                "Inspect and edit workspace source (tools: {}).",
-                code_tools.join(", ")
-            )
-        } else {
-            format!(
-                "Inspect workspace source (read-only; tools: {}).",
-                code_tools.join(", ")
-            )
-        };
-        if !self.registry.can_execute() {
-            code_prefix.push_str(" Always pass absolute cwd when the tool accepts it.");
+        sections.push("Always pass absolute cwd when the tool accepts it.".to_string());
+        let names = crate::guides::enabled_prompt_names(&self.registry);
+        if !names.is_empty() {
+            sections.push(format!("Guides (MCP prompts): {}.", names.join(", ")));
         }
-        if !self.registry.has_shell() {
-            return Some(Cow::Owned(format!("{code_prefix}{prompt_hint}")));
-        }
-        let shell_hint = crate::guides::shell_instructions_for(&self.registry.shell_filter());
-        Some(Cow::Owned(format!(
-            "{code_prefix} {shell_hint}{prompt_hint}"
-        )))
+        Some(Cow::Owned(sections.join(" ")))
     }
 
     fn initialize_capabilities(&self) -> Value {

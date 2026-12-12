@@ -1,5 +1,6 @@
 use super::*;
 use crate::registry::Profile;
+use agyrs_shell::shared::tools::TOOL_NAMES as SHELL_TOOL_NAMES;
 
 fn export(registry: &Registry) -> Value {
     let outcome = registry.schema(&["--skills".into(), "--pretty".into()]);
@@ -8,13 +9,22 @@ fn export(registry: &Registry) -> Value {
 }
 
 #[test]
-fn skill_export_matches_full_sources_and_rejects_schema_targets() {
+fn skill_export_hashes_sources_but_serves_rendered_guides() {
     let tools = Registry::all_tool_names().join(",");
     let full = Registry::select(Profile::All, Some(&tools), None, false).unwrap();
     let bundle = export(&full);
     for spec in GUIDES {
         let skill = &bundle["skills"][spec.name];
-        assert_eq!(skill["text"], spec.raw_markdown);
+        let text = skill["text"].as_str().unwrap();
+        assert!(text.starts_with(&format!("---\nname: {}\n", spec.name)));
+        assert!(!text.contains("<!-- agyrs:"));
+        for heading in spec
+            .raw_markdown
+            .lines()
+            .filter(|line| line.starts_with("## "))
+        {
+            assert!(text.contains(heading), "missing {heading}");
+        }
         assert_eq!(
             skill["source_sha256"],
             sha256_hex(spec.raw_markdown.replace("\r\n", "\n").as_bytes())
@@ -26,6 +36,48 @@ fn skill_export_matches_full_sources_and_rejects_schema_targets() {
         vec!["--skills=true".into()],
     ] {
         assert_eq!(full.schema(&args).exit_code, 2);
+    }
+}
+
+#[test]
+fn host_blocks_reject_malformed_templates_even_in_hidden_sections() {
+    let registry = Registry::select(Profile::Code, None, None, true).unwrap();
+    for raw_markdown in [
+        "<!-- agyrs:host=unknown -->\n<!-- agyrs:end -->",
+        "<!-- agyrs:end -->",
+        "## `exec`\n<!-- agyrs:host=codex -->\nunfinished",
+        "<!-- agyrs:host=codex -->\n## `exec`\n<!-- agyrs:end -->",
+        "<!-- agyrs:host=codex -->\n<!-- agyrs:host=generic -->\n<!-- agyrs:end -->\n<!-- agyrs:end -->",
+    ] {
+        let spec = GuideSpec {
+            raw_markdown,
+            ..GUIDES[0]
+        };
+        assert!(
+            render_template(spec, &registry, HostKind::Generic).is_err(),
+            "{raw_markdown}"
+        );
+    }
+}
+
+#[test]
+fn host_blocks_match_only_the_requested_host_and_enabled_tool() {
+    let spec = GuideSpec {
+        raw_markdown: "## `inspect`\r\nshared\r\n<!-- agyrs:host=generic -->\r\nother\r\n<!-- agyrs:end -->\r\n## `analyze`\r\n<!-- agyrs:host=codex -->\r\ncustom\r\n<!-- agyrs:end -->",
+        ..GUIDES[0]
+    };
+    for tools in ["inspect", "inspect,analyze"] {
+        let registry = Registry::select(Profile::Code, Some(tools), None, false).unwrap();
+        for host in [HostKind::Generic, HostKind::Antigravity, HostKind::Codex] {
+            let text = render(spec, &registry, host).text;
+            assert!(text.contains("shared"));
+            assert!(!text.contains("<!-- agyrs:"));
+            assert_eq!(text.contains("other"), host == HostKind::Generic);
+            assert_eq!(
+                text.contains("custom"),
+                host == HostKind::Codex && tools.contains("analyze")
+            );
+        }
     }
 }
 
@@ -56,7 +108,7 @@ fn code_guides_follow_edit_and_evidence_capabilities() {
                     continue;
                 }
                 let guide = render(spec, &registry, HostKind::Generic);
-                for value in [&guide.description, &guide.text] {
+                for value in [guide.description.as_ref(), guide.text.as_str()] {
                     assert_eq!(
                         value.contains("verify_delta"),
                         profile == Profile::CodeVerify
@@ -142,9 +194,11 @@ fn guides_scope_host_specific_instructions_to_target_host() {
             registry.can_execute()
         );
         assert_eq!(
-            edit_guide.text.contains("-ScrubEnv"),
+            edit_guide.text.contains("AGYRS_SHELL_SCRUB_ENV=0"),
             registry.can_execute()
         );
+        assert!(!edit_guide.text.contains("-ScrubEnv"));
+        assert!(!edit_guide.text.contains("-ShellTools"));
     }
 
     let codex_code = render(GUIDES[0], &full, HostKind::Codex);
@@ -154,14 +208,18 @@ fn guides_scope_host_specific_instructions_to_target_host() {
             .contains("In Codex, discover deferred tools")
     );
     assert!(!codex_code.text.contains("Antigravity"));
+    assert!(!codex_code.text.contains("`read_file`"));
 
     let codex_edit = render(GUIDES[1], &full, HostKind::Codex);
     assert!(codex_edit.text.contains("`exec_command`"));
     assert!(codex_edit.text.contains("`apply_patch`"));
+    assert!(codex_edit.text.contains("AGYRS_SHELL_SCRUB_ENV=1"));
+    assert!(codex_edit.text.contains("ANTIGRAVITY_*"));
+    assert!(codex_edit.text.contains("tests: \"zero\""));
     assert!(
         codex_edit
             .text
-            .contains("Sets `AGYRS_SHELL_SCRUB_ENV=1` by default.")
+            .contains("Host editor requirements take precedence")
     );
     for forbidden in [
         "Antigravity",

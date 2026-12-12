@@ -103,6 +103,15 @@ fn template_uris(val: &Value) -> Vec<&str> {
 async fn unified_session_scopes_prompts_and_resources_by_profile() {
     // 1. Profile::All exposes both consolidated skill guides, resources, and capabilities.
     let (all, all_ctx) = test_session(Profile::All);
+    let instructions = all.instructions().expect("unified instructions");
+    assert!(instructions.contains("exec_batch for 1-16 commands (parallel or DAG)"));
+    for hint in [
+        "agyrs-code-intel-guide",
+        "agyrs-edit-shell-guide",
+        "absolute cwd",
+    ] {
+        assert_eq!(instructions.matches(hint).count(), 1, "{instructions}");
+    }
     assert_eq!(
         prompt_names(&all.list_prompts()),
         vec!["agyrs-code-intel-guide", "agyrs-edit-shell-guide"]
@@ -189,6 +198,8 @@ async fn unified_session_scopes_prompts_and_resources_by_profile() {
     // 3. Profile::Shell exposes only agyrs-edit-shell-guide + skill://agyrs-edit-shell/SKILL.md.
     let (shell, shell_ctx) = test_session(Profile::Shell);
     let shell_instr = shell.instructions().expect("shell instructions");
+    assert_eq!(shell_instr.matches("agyrs-edit-shell-guide").count(), 1);
+    assert!(shell_instr.contains("exec_batch for 1-16 commands (parallel or DAG)"));
     assert!(
         shell_instr.contains("Always pass absolute cwd when the tool accepts it"),
         "{shell_instr}"

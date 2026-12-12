@@ -16,7 +16,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { withWindowsEnvOverrides } from "./child-env.mjs";
+import { buildRegistrationEnv, withWindowsEnvOverrides } from "./child-env.mjs";
+import { parsePsStringArray } from "./hygiene/contracts.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -31,13 +32,34 @@ const LIMITS = {
 };
 
 const EXPECTED_SKILLS = ["agyrs-code-intel", "agyrs-edit-shell"];
-const EXPECTED_EAGER_TOOLS = [
-  "apply_edits",
-  "batch_search",
-  "exec",
-  "quick_outline",
-  "read_slices",
-];
+const CODE_EAGER = ["apply_edits", "batch_search", "quick_outline", "read_slices"];
+
+function budgetProfiles() {
+  const syncPath = "scripts/sync-plugin.ps1";
+  const sync = fs.readFileSync(path.join(ROOT, syncPath), "utf8");
+  const codexTools = ["DefaultCodeTools", "ValidShellTools"].flatMap(name => {
+    const tools = parsePsStringArray(sync, name, syncPath);
+    if (!tools?.length) throw new Error(`Missing ${name} in ${syncPath}`);
+    return tools;
+  });
+  return [
+    {
+      name: "antigravity", host: "antigravity", args: [], rules: "plugin/rules/AGENTS.windows.md",
+      eager: [...CODE_EAGER, "exec"].sort(),
+      bodyBaseline: { "agyrs-code-intel": 5185, "agyrs-edit-shell": 6967 },
+    },
+    {
+      name: "antigravity-code", host: "antigravity", args: ["--profile", "code"], rules: "plugin/rules/AGENTS.windows-code.md",
+      eager: CODE_EAGER,
+      bodyBaseline: { "agyrs-code-intel": 5017, "agyrs-edit-shell": 3462 },
+    },
+    {
+      name: "codex", host: "codex", args: ["--tools", codexTools.join(",")], rules: null,
+      eager: ["batch_search", "exec", "read_slices"],
+      bodyBaseline: { "agyrs-code-intel": 5481, "agyrs-edit-shell": 7586 },
+    },
+  ];
+}
 
 function sha256(text) {
   return crypto.createHash("sha256").update(text, "utf8").digest("hex");
@@ -85,7 +107,21 @@ function resolveBinary(explicitBin) {
   return null;
 }
 
-function coldMcpToolsList(binPath) {
+function profileEnv(profile) {
+  const template = profile.host === "codex" ? "codex/mcp.json" : "plugin/mcp_config.template.json";
+  const { env } = JSON.parse(fs.readFileSync(path.join(ROOT, template), "utf8")).mcpServers.agyrs;
+  return buildRegistrationEnv({
+    AGYRS_TOOL_PROFILE: null,
+    AGYRS_TOOLS: null,
+    AGYRS_EAGER_TOOLS: null,
+    AGYRS_MAX_INLINE_BYTES: null,
+    AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: null,
+    ...env,
+    AGYRS_HOST_PROFILE: profile.host,
+  });
+}
+
+function coldMcpToolsList(binPath, profile, env) {
   const requests = [
     JSON.stringify({
       jsonrpc: "2.0",
@@ -101,16 +137,7 @@ function coldMcpToolsList(binPath) {
     JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
   ].join("\n") + "\n";
 
-  const env = withWindowsEnvOverrides(process.env, {
-    AGYRS_HOT_RELOAD: null,
-    AGYRS_TOOL_PROFILE: null,
-    AGYRS_HOST_PROFILE: "antigravity",
-    AGYRS_TOOLS: null,
-    AGYRS_EAGER_TOOLS: null,
-    AGYRS_MAX_INLINE_BYTES: null,
-    AGYRS_SESSION_IPC: "0",
-  });
-  const res = spawnSync(binPath, [], {
+  const res = spawnSync(binPath, profile.args, {
     cwd: ROOT,
     input: requests,
     encoding: "utf8",
@@ -126,32 +153,31 @@ function coldMcpToolsList(binPath) {
     .map((l) => l.trim())
     .filter(Boolean);
   let toolsResp = null;
+  let instructions;
   for (const line of lines) {
     try {
       const msg = JSON.parse(line);
-      if (msg.id === 2) {
-        toolsResp = msg.result;
-        break;
-      }
+      if (msg.id === 1) instructions = msg.result?.instructions;
+      if (msg.id === 2) toolsResp = msg.result;
     } catch {
       // ignore non-JSON lines if any (will be caught if toolsResp missing)
     }
   }
-  if (!toolsResp || !Array.isArray(toolsResp.tools)) {
+  if (res.status !== 0 || !instructions?.trim() || !Array.isArray(toolsResp?.tools)) {
     throw new Error(
-      `MCP tools/list failed (exit=${res.status}, stderr=${JSON.stringify(stderr)}, stdout=${JSON.stringify(res.stdout?.slice(0, 400))})`,
+      `MCP initialize or tools/list failed (exit=${res.status}, stderr=${JSON.stringify(stderr)})`,
     );
   }
   return {
     tools: toolsResp.tools,
+    instructions,
     canonical: canonicalJson(toolsResp),
     stderr,
-    exitCode: res.status,
   };
 }
 
-function runSessionStart(binPath, payloadObj) {
-  const env = withWindowsEnvOverrides(process.env, {
+function runSessionStart(binPath, payloadObj, baseEnv) {
+  const env = withWindowsEnvOverrides(baseEnv, {
     AGYRS_STABLE_PREFIX_ONLY: null,
     AGY_SUBAGENT: null,
   });
@@ -162,8 +188,8 @@ function runSessionStart(binPath, payloadObj) {
     timeout: 15_000,
     env,
   });
-  if (res.error) {
-    throw new Error(`session-start spawn failed: ${res.error.message}`);
+  if (res.error || res.status !== 0) {
+    throw new Error(`session-start failed: ${res.error?.message || res.stderr}`);
   }
   const stderr = (res.stderr || "").trim();
   const stdout = (res.stdout || "").trim();
@@ -173,7 +199,124 @@ function runSessionStart(binPath, payloadObj) {
   } catch (e) {
     throw new Error(`session-start emitted invalid JSON: ${e.message} (raw=${stdout.slice(0, 300)})`);
   }
-  return { raw: stdout, parsed, stderr, exitCode: res.status };
+  return { raw: stdout, parsed, stderr };
+}
+
+function measureMcp(binPath, profile, env, failures) {
+  const first = coldMcpToolsList(binPath, profile, env);
+  const second = coldMcpToolsList(binPath, profile, env);
+  const deterministic = first.canonical === second.canonical && first.instructions === second.instructions;
+  const cleanStderr = !first.stderr && !second.stderr;
+  if (!deterministic) failures.push("MCP instructions or tools/list changed between cold starts");
+  if (!cleanStderr) failures.push(`MCP handshake polluted stderr: ${first.stderr || second.stderr}`);
+  const eagerTools = [];
+  let eagerBytes = 0;
+  let allBytes = 0;
+  for (const tool of first.tools) {
+    const bytes = Buffer.byteLength(JSON.stringify(tool));
+    allBytes += bytes;
+    if (tool?._meta?.["anthropic/alwaysLoad"] === true) {
+      eagerBytes += bytes;
+      eagerTools.push(tool.name);
+    }
+  }
+  if ([...eagerTools].sort().join() !== profile.eager.join()) {
+    failures.push(`Expected eager MCP tools [${profile.eager}], got [${eagerTools}]`);
+  }
+  if (eagerBytes > LIMITS.eagerToolsSchemaBytes) {
+    failures.push(`Eager tools schema is ${eagerBytes} B (limit ${LIMITS.eagerToolsSchemaBytes} B)`);
+  }
+  return {
+    bin: path.relative(ROOT, binPath).split(path.sep).join("/"),
+    toolCount: first.tools.length, eagerTools, eagerBytes, allBytes,
+    instructionsBytes: Buffer.byteLength(first.instructions),
+    toolsListSha256: sha256(first.canonical), deterministic, cleanStderr,
+  };
+}
+
+function measureSkills(binPath, profile, env, failures, warnings) {
+  const result = spawnSync(binPath, [...profile.args, "schema", "--skills"], {
+    cwd: ROOT, env, encoding: "utf8", timeout: 15_000,
+  });
+  if (result.error || result.status !== 0 || result.stderr.trim()) {
+    throw new Error(`schema --skills failed: ${result.error?.message || result.stderr}`);
+  }
+  const { skills } = JSON.parse(result.stdout);
+  const files = {};
+  let frontmatterBytes = 0;
+  let bodyBytes = 0;
+  for (const name of EXPECTED_SKILLS) {
+    const source = fs.readFileSync(path.join(ROOT, "skills", name, "SKILL.md"), "utf8");
+    if (skills[name]?.source_sha256 !== sha256(source.replaceAll("\r\n", "\n"))) {
+      failures.push(`${name} source differs from embedded skill; rebuild the binary`);
+    }
+    const text = skills[name]?.text;
+    if (!text || text.includes("<!-- agyrs:")) {
+      failures.push(`Missing or unrendered skill: ${name}`);
+      continue;
+    }
+    const header = extractFrontmatter(text);
+    const headerSize = Buffer.byteLength(header);
+    const bodySize = Buffer.byteLength(text) - headerSize;
+    if (!header || !text.slice(header.length).trim()) failures.push(`Empty header or body: ${name}`);
+    const baseline = profile.bodyBaseline[name];
+    if (bodySize > baseline) warnings.push(`${profile.name}: ${name} body grew ${baseline} → ${bodySize} B`);
+    files[name] = { frontmatterBytes: headerSize, bodyBytes: bodySize, baselineBytes: baseline };
+    frontmatterBytes += headerSize;
+    bodyBytes += bodySize;
+  }
+  if (frontmatterBytes > LIMITS.skillFrontmattersTotalBytes) {
+    failures.push(`Rendered skill frontmatters are ${frontmatterBytes} B (limit ${LIMITS.skillFrontmattersTotalBytes} B)`);
+  }
+  return { files, frontmatterBytes, bodyBytes };
+}
+
+function measureSnapshot(binPath, host, env, failures) {
+  const main = host === "codex" ? { cwd: ROOT, hook_event_name: "SessionStart" } : { workspacePaths: [ROOT] };
+  const stable = { ...main, parent_session_id: "prefix-gate-parent" };
+  const first = runSessionStart(binPath, stable, env);
+  const second = runSessionStart(binPath, stable, env);
+  const full = runSessionStart(binPath, main, env);
+  const deterministic = first.raw === second.raw;
+  if (!deterministic) failures.push("Non-deterministic subagent SessionStart snapshot");
+  const stderr = first.stderr || second.stderr || full.stderr;
+  if (stderr) failures.push(`session-start polluted stderr: ${stderr}`);
+  const context = payload => (payload.parsed?.injectSteps || [])
+    .map(step => step?.systemMessage?.systemMessage).filter(Boolean).join("\n");
+  const stableText = context(first);
+  if (!stableText.includes("Project:") || !stableText.includes("Layout (2 levels):")) {
+    failures.push("Subagent SessionStart snapshot missing static Project/Layout sections");
+  }
+  if (stableText.includes("Git: branch")) failures.push("Subagent SessionStart leaked volatile Git section");
+  const stableBytes = Buffer.byteLength(stableText);
+  if (stableBytes > LIMITS.snapshotPayloadBytes) {
+    failures.push(`SessionStart snapshot text is ${stableBytes} B (limit ${LIMITS.snapshotPayloadBytes} B)`);
+  }
+  const mainText = context(full);
+  const project = mainText.indexOf("Project:");
+  const layout = mainText.indexOf("Layout (2 levels):");
+  const git = mainText.indexOf("Git: branch");
+  const staticBeforeGitOk = project >= 0 && layout > project && (git < 0 || git > layout);
+  if (!staticBeforeGitOk) failures.push("Expected Project then Layout before Git in main SessionStart injectSteps");
+  return { stableBytes, stableSha256: sha256(first.raw), deterministic, staticBeforeGitOk };
+}
+
+function measureProfile(binPath, profile, rules, failures, warnings) {
+  const env = profileEnv(profile);
+  const mcp = measureMcp(binPath, profile, env, failures);
+  const skills = measureSkills(binPath, profile, env, failures, warnings);
+  const sessionStart = measureSnapshot(binPath, profile.host, env, failures);
+  const ruleBytes = profile.rules ? rules[profile.rules].bytes : 0;
+  const totalBytes = ruleBytes + skills.frontmatterBytes + mcp.eagerBytes + mcp.instructionsBytes + sessionStart.stableBytes;
+  const turn0Summary = {
+    ruleBytes, skillFrontmatterBytes: skills.frontmatterBytes, eagerToolsBytes: mcp.eagerBytes,
+    instructionsBytes: mcp.instructionsBytes, stableSnapshotBytes: sessionStart.stableBytes,
+    totalBytes, approxTokens: approxTokens(totalBytes), limitBytes: LIMITS.turn0TotalBytes,
+  };
+  if (totalBytes > LIMITS.turn0TotalBytes) {
+    failures.push(`Turn-0 total prefix is ${totalBytes} B (limit ${LIMITS.turn0TotalBytes} B)`);
+  }
+  return { mcp, skills, sessionStart, turn0Summary };
 }
 
 function parseCliArgs(argv) {
@@ -205,9 +348,11 @@ function parseCliArgs(argv) {
 function main() {
   const args = parseCliArgs(process.argv.slice(2));
   const failures = [];
+  const warnings = [];
   const report = {
     rules: {},
     skills: { files: {}, totalBytes: 0 },
+    profiles: {},
     mcp: null,
     sessionStart: null,
     turn0Summary: null,
@@ -273,152 +418,42 @@ function main() {
         "No compiled agyrs binary found (run `cargo build` or pass `--bin <path>` or `--static-only`)",
       );
     } else {
-      const run1 = coldMcpToolsList(binPath);
-      const run2 = coldMcpToolsList(binPath);
-      const hash1 = sha256(run1.canonical);
-      const hash2 = sha256(run2.canonical);
-
-      if (hash1 !== hash2) {
-        failures.push(`Non-deterministic MCP tools/list across cold starts: ${hash1} != ${hash2}`);
-      }
-      if (run1.stderr || run2.stderr) {
-        failures.push(
-          `MCP cold handshake polluted stderr (run1=${JSON.stringify(run1.stderr)}, run2=${JSON.stringify(run2.stderr)})`,
-        );
-      }
-
-      let eagerBytes = 0;
-      let allBytes = 0;
-      const eagerNames = [];
-
-      for (const tool of run1.tools) {
-        const serialized = JSON.stringify(tool);
-        const bytes = Buffer.byteLength(serialized, "utf8");
-        allBytes += bytes;
-        if (tool?._meta?.["anthropic/alwaysLoad"] === true) {
-          eagerBytes += bytes;
-          eagerNames.push(tool.name);
+      for (const profile of budgetProfiles()) {
+        const issues = [];
+        try {
+          report.profiles[profile.name] = measureProfile(binPath, profile, report.rules, issues, warnings);
+        } catch (error) {
+          issues.push(error.message);
         }
+        failures.push(...issues.map(issue => `${profile.name}: ${issue}`));
       }
-      const actualEagerSorted = [...eagerNames].sort();
-      if (JSON.stringify(actualEagerSorted) !== JSON.stringify(EXPECTED_EAGER_TOOLS)) {
-        failures.push(
-          `Expected eager MCP tools [${EXPECTED_EAGER_TOOLS.join(", ")}], got [${actualEagerSorted.join(", ")}]`,
-        );
-      }
-      if (eagerBytes > LIMITS.eagerToolsSchemaBytes) {
-        failures.push(`Eager tools schema is ${eagerBytes} B (limit ${LIMITS.eagerToolsSchemaBytes} B)`);
-      }
-
-      report.mcp = {
-        bin: path.relative(ROOT, binPath).split(path.sep).join("/"),
-        toolCount: run1.tools.length,
-        eagerTools: eagerNames,
-        eagerBytes,
-        allBytes,
-        toolsListSha256: hash1,
-        deterministic: hash1 === hash2,
-        cleanStderr: !run1.stderr && !run2.stderr,
-      };
-
-      // Dual cold SessionStart (subagent -> stable prefix, byte-identical, no Git)
-      const subPayload = { workspacePaths: [ROOT], parent_session_id: "prefix-gate-parent" };
-      const ss1 = runSessionStart(binPath, subPayload);
-      const ss2 = runSessionStart(binPath, subPayload);
-      const ssHash1 = sha256(ss1.raw);
-      const ssHash2 = sha256(ss2.raw);
-      if (ssHash1 !== ssHash2) {
-        failures.push(`Non-deterministic subagent SessionStart snapshot: ${ssHash1} != ${ssHash2}`);
-      }
-      if (ss1.stderr || ss2.stderr) {
-        failures.push(`session-start polluted stderr: ${JSON.stringify(ss1.stderr || ss2.stderr)}`);
-      }
-      const ssText = ss1.parsed?.injectSteps?.[0]?.systemMessage?.systemMessage || "";
-      if (!ssText.includes("Project:") || !ssText.includes("Layout (2 levels):")) {
-        failures.push("Subagent SessionStart snapshot missing static Project/Layout sections");
-      }
-      if (ssText.includes("Git: branch")) {
-        failures.push("Subagent SessionStart snapshot leaked volatile Git section");
-      }
-      const ssBytes = Buffer.byteLength(ssText, "utf8");
-      if (ssBytes > LIMITS.snapshotPayloadBytes) {
-        failures.push(`SessionStart snapshot text is ${ssBytes} B (limit ${LIMITS.snapshotPayloadBytes} B)`);
-      }
-
-      // Main-session Antigravity SessionStart static-before-git ordering check
-      const mainSnap = runSessionStart(binPath, { workspacePaths: [ROOT] });
-      const mainCtx = mainSnap.parsed?.injectSteps?.[0]?.systemMessage?.systemMessage || "";
-      if (!mainCtx) {
-        failures.push("Main-session SessionStart payload did not emit injectSteps[0].systemMessage");
-      } else {
-        const projIdx = mainCtx.indexOf("Project:");
-        const layoutIdx = mainCtx.indexOf("Layout (2 levels):");
-        const gitIdx = mainCtx.indexOf("Git: branch");
-        if (projIdx < 0 || layoutIdx < 0 || projIdx > layoutIdx) {
-          failures.push("SessionStart static section ordering broken (expected Project before Layout)");
-        }
-        if (gitIdx >= 0 && layoutIdx > gitIdx) {
-          failures.push("SessionStart emitted volatile Git before static Layout (breaks KV-cache prefix)");
-        }
-      }
-
-      report.sessionStart = {
-        stableBytes: ssBytes,
-        stableSha256: ssHash1,
-        deterministic: ssHash1 === ssHash2,
-        staticBeforeGitOk: Boolean(mainCtx),
-      };
-
-      const activeRuleKey = "plugin/rules/AGENTS.windows.md";
-      const ruleBytes = report.rules[activeRuleKey]?.bytes || 0;
-      const totalTurn0Bytes = ruleBytes + report.skills.totalBytes + eagerBytes + ssBytes;
-      report.turn0Summary = {
-        ruleBytes,
-        skillFrontmatterBytes: report.skills.totalBytes,
-        eagerToolsBytes: eagerBytes,
-        stableSnapshotBytes: ssBytes,
-        totalBytes: totalTurn0Bytes,
-        approxTokens: approxTokens(totalTurn0Bytes),
-        limitBytes: LIMITS.turn0TotalBytes,
-      };
-      if (totalTurn0Bytes > LIMITS.turn0TotalBytes) {
-        failures.push(
-          `Turn-0 total prefix is ${totalTurn0Bytes} B (limit ${LIMITS.turn0TotalBytes} B)`,
-        );
+      const unified = report.profiles.antigravity;
+      if (unified) {
+        report.mcp = unified.mcp;
+        report.sessionStart = unified.sessionStart;
+        report.turn0Summary = unified.turn0Summary;
       }
     }
   }
 
   if (args.jsonOut) {
-    console.log(JSON.stringify({ ok: failures.length === 0, report, failures }, null, 2));
+    console.log(JSON.stringify({ ok: failures.length === 0, report, failures, warnings }, null, 2));
   } else {
     console.log("agyrs Turn-0 prefix determinism & budget report:");
     for (const [file, info] of Object.entries(report.rules)) {
       console.log(`  Rule  ${file.padEnd(38)} ${String(info.bytes).padStart(6)} B (~${info.approxTokens} tok)`);
     }
     console.log(
-      `  Skills frontmatters (${Object.keys(report.skills.files).length} files)`.padEnd(46) +
+      `  Source skill frontmatters (${Object.keys(report.skills.files).length} files)`.padEnd(46) +
         `${String(report.skills.totalBytes).padStart(6)} B (~${report.skills.approxTokens} tok)`,
     );
-    if (report.mcp) {
-      console.log(
-        `  MCP   tools/list (${report.mcp.toolCount} tools, ${report.mcp.eagerTools.length} eager)`.padEnd(46) +
-          `eager ${report.mcp.eagerBytes} B / all ${report.mcp.allBytes} B  sha256=${report.mcp.toolsListSha256.slice(0, 12)}`,
-      );
+    for (const [name, { mcp, skills, turn0Summary: summary }] of Object.entries(report.profiles)) {
+      console.log(`  ${name}: ${summary.totalBytes} / ${summary.limitBytes} B (~${summary.approxTokens} tok)`);
+      console.log(`    Rules ${summary.ruleBytes}, rendered headers ${skills.frontmatterBytes}, instructions ${mcp.instructionsBytes}, eager ${mcp.eagerBytes} (${mcp.eagerTools.length}/${mcp.toolCount} tools), snapshot ${summary.stableSnapshotBytes} B`);
+      const bodies = Object.entries(skills.files).map(([skill, file]) => `${skill} ${file.bodyBytes} B`);
+      console.log(`    On demand (excluded): ${bodies.join(", ")}`);
     }
-    if (report.sessionStart) {
-      console.log(
-        `  Hook  SessionStart (stable + main)`.padEnd(46) +
-          `${String(report.sessionStart.stableBytes).padStart(6)} B  sha256=${report.sessionStart.stableSha256.slice(0, 12)}`,
-      );
-    }
-    if (report.turn0Summary) {
-      const s = report.turn0Summary;
-      console.log(
-        `  TOTAL Turn-0 static prefix`.padEnd(46) +
-          `${String(s.totalBytes).padStart(6)} B (~${s.approxTokens} tok / limit ${s.limitBytes} B)`,
-      );
-    }
+    for (const warning of warnings) console.warn(`  Warning: ${warning}`);
   }
 
   if (failures.length > 0) {
