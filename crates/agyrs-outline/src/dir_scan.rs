@@ -313,13 +313,15 @@ fn walk_supported_dir_with_candidate_cap(
         }
     }
 
+    let overrides = agyrs_core::ignore_rules::RootIgnore::directory_overrides(base_cwd);
     builder.filter_entry(move |entry| {
         if entry.depth() == 0 {
             return true;
         }
         if entry.file_type().is_some_and(|ft| ft.is_dir()) {
             let name = entry.file_name().to_string_lossy();
-            if DEFAULT_IGNORE_DIRS.contains(&name.as_ref())
+            if (DEFAULT_IGNORE_DIRS.contains(&name.as_ref())
+                && !overrides.allows_default_dir(entry.path()))
                 || (explicit_hidden && name.starts_with('.'))
             {
                 return false;

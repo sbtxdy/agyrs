@@ -111,7 +111,8 @@ fn directory_paths_expand_respect_ignores_and_deduplicate() {
 #[test]
 fn directory_outline_respects_antigravityignore() {
     let ws = TempWorkspace::new("dir_agyignore");
-    ws.write(".antigravityignore", "generated/\n*.pb.rs\n");
+    ws.write(".antigravityignore", "generated/\n*.pb.rs\n!src/build/\n");
+    ws.write("src/build/tools.rs", "pub fn build_script() {}\n");
     ws.write("src/keep.rs", "pub fn kept_symbol() {}\n");
     ws.write("src/generated/skip.rs", "pub fn hidden_generated() {}\n");
     ws.write("src/model.pb.rs", "pub fn hidden_proto() {}\n");
@@ -122,6 +123,7 @@ fn directory_outline_respects_antigravityignore() {
         ToolRuntimeConfig::default(),
     ));
     assert!(!out.is_error, "unexpected error: {}", out.text);
+    assert!(out.text.contains("build_script"), "{}", out.text);
     assert!(
         out.text.contains("kept_symbol"),
         "missing kept_symbol:\n{}",

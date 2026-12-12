@@ -38,6 +38,9 @@ const ALIASES: &[(&str, &str)] = &[
     ("路径", "path"),
     ("依赖", "dependency|dependencies|deps"),
     ("上下文", "context"),
+    ("输出", "output|inline"),
+    ("预算", "budget"),
+    ("上限", "limit|cap|maximum"),
     ("索引", "index"),
     ("搜索", "search"),
     ("符号", "symbol"),
@@ -53,6 +56,7 @@ const ALIASES: &[(&str, &str)] = &[
 
 pub(super) struct Query {
     terms: RegexSet,
+    labels: Vec<String>,
     actions: RegexSet,
     first: Regex,
     literal: String,
@@ -80,7 +84,7 @@ impl Query {
                 .iter()
                 .chain(ALIASES)
                 .map(|&(phrase, _)| phrase)
-                .chain(["帮我", "修复", "的问题", "问题"])
+                .chain(["帮我", "修复", "调整", "的问题", "问题"])
             {
                 if tokenized.contains(phrase) {
                     tokenized = tokenized.replace(phrase, &format!(" {phrase} "));
@@ -94,7 +98,7 @@ impl Query {
         {
             if matches!(
                 word,
-                "帮我" | "修复" | "的" | "问题" | "please" | "fix" | "the"
+                "帮我" | "修复" | "调整" | "的" | "问题" | "please" | "fix" | "the"
             ) {
                 continue;
             }
@@ -110,15 +114,16 @@ impl Query {
                     if index < ACTIONS.len() {
                         actions.push(pattern.clone());
                     }
-                    terms.push(pattern);
+                    terms.push((pattern, word.to_owned()));
                 }
             }
             if terms.len() == before {
-                terms.push(regex::escape(word));
+                terms.push((regex::escape(word), word.to_owned()));
             }
         }
         terms.sort();
-        terms.dedup();
+        terms.dedup_by(|left, right| left.0 == right.0);
+        let (terms, labels): (Vec<_>, Vec<_>) = terms.into_iter().unzip();
         actions.sort();
         actions.dedup();
         if !(1..=16).contains(&terms.len()) {
@@ -136,6 +141,7 @@ impl Query {
                 .build()
                 .map_err(|error| error.to_string())?,
             literal: raw.to_lowercase(),
+            labels,
         })
     }
 
@@ -156,9 +162,10 @@ impl Query {
         };
         let path_terms = self.terms.matches(path);
         let file_terms = self.terms.matches(text);
-        if !(0..self.terms.len())
-            .all(|index| file_terms.matched(index) || path_terms.matched(index))
-        {
+        let mut absent = (0..self.terms.len())
+            .filter(|&index| !file_terms.matched(index) && !path_terms.matched(index));
+        let missing = absent.next();
+        if absent.next().is_some() || !file_terms.matched_any() {
             return Vec::new();
         }
         let mut best: [Option<(usize, usize, &str)>; 2] = [None, None];
@@ -196,7 +203,11 @@ impl Query {
             let name = declaration_name(line);
             let action = name.is_some_and(|name| self.actions.is_match(name));
             let mut score = coverage * 60 + count * 20 + path_terms.iter().count() * 12;
-            if coverage < self.terms.len() && self.terms.len() <= 3 && group != Group::Rule {
+            if missing.is_some() {
+                if coverage + 1 != self.terms.len() || (coverage == 1 && name.is_none()) {
+                    continue;
+                }
+            } else if coverage < self.terms.len() && self.terms.len() <= 3 && group != Group::Rule {
                 if !action && coverage < 2 {
                     continue;
                 }
@@ -269,6 +280,7 @@ impl Query {
                     line,
                     score,
                     group,
+                    missing: missing.map(|index| self.labels[index].clone()),
                     excerpt: self.excerpt(source)?,
                 })
             })
@@ -327,6 +339,7 @@ pub(super) struct Hit {
     pub line: usize,
     pub group: Group,
     score: usize,
+    missing: Option<String>,
     excerpt: String,
 }
 
@@ -335,7 +348,15 @@ impl Hit {
         let name = owner
             .map(|(name, line)| format!("{name} (L{line})  "))
             .unwrap_or_default();
-        format!("{}:{}  {name}{}", self.path, self.line, self.excerpt)
+        let confidence = self
+            .missing
+            .as_ref()
+            .map(|term| format!("[weak match; missing: {term}] "))
+            .unwrap_or_default();
+        format!(
+            "{confidence}{}:{}  {name}{}",
+            self.path, self.line, self.excerpt
+        )
     }
 }
 
@@ -376,6 +397,9 @@ pub(super) fn search(context: &mut Context<'_>, files: &[WalkedFile], query: &Qu
         .collect();
     context.incomplete |= results.iter().any(Option::is_none);
     let mut hits: Vec<_> = results.into_iter().flatten().flatten().collect();
+    if hits.iter().any(|hit| hit.missing.is_none()) {
+        hits.retain(|hit| hit.missing.is_none());
+    }
     hits.sort_by_key(|hit| Reverse(hit.score));
     if !query.actions.is_empty()
         && let Some(primary) = hits.iter().find(|hit| hit.group == Group::Code)

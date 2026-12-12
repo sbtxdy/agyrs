@@ -1364,7 +1364,10 @@ mod tests {
         fs::write(keep_dir.join("main.rs"), "pub fn keep() {}\n").unwrap();
         fs::write(ignored_dir.join("old.rs"), "pub fn hidden() {}\n").unwrap();
         let agignore = root.join(crate::ignore_rules::ANTIGRAVITY_IGNORE_FILENAME);
-        fs::write(&agignore, "archive/\n").unwrap();
+        fs::create_dir_all(root.join("vendor")).unwrap();
+        let vendor = root.join("vendor/tool.rs");
+        fs::write(&vendor, "fn initial() {}\n").unwrap();
+        fs::write(&agignore, "archive/\n!vendor/\n").unwrap();
 
         let repo = RepoHandle::new(
             canonicalize_best_effort(&root),
@@ -1378,7 +1381,13 @@ mod tests {
             let st = repo.read_state();
             assert!(st.path_to_idx.contains_key("src/main.rs"));
             assert!(!st.path_to_idx.contains_key("archive/old.rs"));
+            assert!(st.path_to_idx.contains_key("vendor/tool.rs"));
         }
+        repo.deliver_notify_event_for_test(
+            notify::Event::new(notify::EventKind::Modify(notify::event::ModifyKind::Any))
+                .add_path(vendor.clone()),
+        );
+        assert!(repo.dirty.lock().dirty_paths.contains(&vendor));
 
         // Modifying `.antigravityignore` triggers full rescan via write-through/watcher hook.
         fs::write(&agignore, "# allow archive now\n").unwrap();
@@ -1387,6 +1396,7 @@ mod tests {
         {
             let st = repo.read_state();
             assert!(st.path_to_idx.contains_key("archive/old.rs"));
+            assert!(!st.path_to_idx.contains_key("vendor/tool.rs"));
         }
         let _ = fs::remove_dir_all(&root);
     }

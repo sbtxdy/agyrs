@@ -760,7 +760,9 @@ impl FuzzyFileSearch<'_> {
                     None
                 };
                 if exclude_tests
-                    && agyrs_core::lang::is_test_path(Path::new(display_rel.as_deref().unwrap_or(rel)))
+                    && agyrs_core::lang::is_test_path(Path::new(
+                        display_rel.as_deref().unwrap_or(rel),
+                    ))
                 {
                     return false;
                 }

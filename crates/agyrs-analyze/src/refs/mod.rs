@@ -773,9 +773,8 @@ pub async fn run_symbol_refs_request(
             qualified_owner: query.owner.clone(),
         };
 
-        let file_filter = |rel: &str| {
-            scope.matches(rel) && (!exclude_tests || !is_test_path(Path::new(rel)))
-        };
+        let file_filter =
+            |rel: &str| scope.matches(rel) && (!exclude_tests || !is_test_path(Path::new(rel)));
         let crate::diff_impact::callers::CallerScanResult {
             mut reports,
             truncated: mut scan_truncated,

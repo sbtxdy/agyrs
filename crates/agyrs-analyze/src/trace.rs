@@ -8,7 +8,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const MAX_FILES: usize = 4096;
+const MAX_FILES: usize = crate::diff_impact::callers::MAX_CALLER_SCAN_FILES;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 150_000;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;

@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const MAX_FILES: usize = 4096;
+const MAX_FILES: usize = crate::diff_impact::callers::MAX_CALLER_SCAN_FILES;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 struct Context<'a> {

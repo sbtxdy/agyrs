@@ -21,8 +21,39 @@ use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 
 const DEFAULT_MAX_SERVERS: usize = 4;
 const DEFAULT_IDLE_TIMEOUT_SECS: u64 = 600;
-const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(20);
+const DEFAULT_START_TIMEOUT: Duration = Duration::from_secs(35);
 const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn configured_timeout(value: Option<&str>, limit: Option<Duration>, default: Duration) -> Duration {
+    let configured = value
+        .and_then(|raw| raw.trim().parse::<u64>().ok())
+        .filter(|&seconds| seconds > 0)
+        .map(|seconds| Duration::from_secs(seconds.min(120)));
+    match (configured, limit) {
+        (Some(duration), Some(cap)) => duration.min(cap),
+        _ => configured.or(limit).unwrap_or(default),
+    }
+}
+
+fn start_timeout() -> Duration {
+    configured_timeout(
+        std::env::var("AGYRS_LSP_START_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+        None,
+        DEFAULT_START_TIMEOUT,
+    )
+}
+
+fn query_timeout(limit: Option<Duration>) -> Duration {
+    configured_timeout(
+        std::env::var("AGYRS_LSP_QUERY_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+        limit,
+        DEFAULT_QUERY_TIMEOUT,
+    )
+}
 
 pub fn is_lsp_disabled() -> bool {
     env_var_is_truthy("AGYRS_LSP_DISABLE")
@@ -412,12 +443,10 @@ impl LspManager {
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let project_root = find_project_root(file, lang, boundary_root);
         let (client, _lease) = self
-            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
+            .get_or_start_client(&project_root, lang, start_timeout())
             .await?;
         let server_name = client.detected().server_name.clone();
-        let diags = client
-            .diagnostics(file, timeout.unwrap_or(DEFAULT_QUERY_TIMEOUT))
-            .await?;
+        let diags = client.diagnostics(file, query_timeout(timeout)).await?;
         Ok((server_name, diags))
     }
 
@@ -434,7 +463,7 @@ impl LspManager {
             return Vec::new();
         }
         let budget = BatchDiagBudget {
-            per_file_cap,
+            per_file_cap: query_timeout(Some(per_file_cap)),
             overall_deadline: tokio::time::Instant::now() + total_budget,
             total_budget,
         };
@@ -539,7 +568,7 @@ impl LspManager {
                 .collect();
         }
         let (client, _lease) = match self
-            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT.min(remaining))
+            .get_or_start_client(&project_root, lang, start_timeout().min(remaining))
             .await
         {
             Ok(pair) => pair,
@@ -579,9 +608,11 @@ impl LspManager {
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let project_root = find_project_root(file, lang, boundary_root);
         let (client, _lease) = self
-            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT.min(timeout))
+            .get_or_start_client(&project_root, lang, start_timeout().min(timeout))
             .await?;
-        client.call_hierarchy(file, cursor, incoming, timeout).await
+        client
+            .call_hierarchy(file, cursor, incoming, query_timeout(Some(timeout)))
+            .await
     }
 
     pub async fn inspect_at(
@@ -595,11 +626,9 @@ impl LspManager {
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let project_root = find_project_root(file, lang, boundary_root);
         let (client, _lease) = self
-            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
+            .get_or_start_client(&project_root, lang, start_timeout())
             .await?;
-        client
-            .inspect(file, cursor, timeout.unwrap_or(DEFAULT_QUERY_TIMEOUT))
-            .await
+        client.inspect(file, cursor, query_timeout(timeout)).await
     }
 
     /// Queries semantic references at 0-based `(line0, utf8_byte_col0)` returning `(server_name, locations)`.
@@ -615,7 +644,7 @@ impl LspManager {
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let project_root = find_project_root(file, lang, boundary_root);
         let (client, _lease) = self
-            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
+            .get_or_start_client(&project_root, lang, start_timeout())
             .await?;
         let server_name = client.detected().server_name.clone();
         let locs = client
@@ -624,7 +653,7 @@ impl LspManager {
                 pos0.0,
                 pos0.1,
                 include_declaration,
-                timeout.unwrap_or(DEFAULT_QUERY_TIMEOUT),
+                query_timeout(timeout),
             )
             .await?;
         Ok((server_name, locs))
@@ -665,7 +694,7 @@ impl LspManager {
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let project_root = find_project_root(file, lang, boundary_root);
         let (client, _lease) = self
-            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
+            .get_or_start_client(&project_root, lang, start_timeout())
             .await?;
         client
             .prepare_and_rename(
@@ -673,7 +702,7 @@ impl LspManager {
                 cursor,
                 new_name,
                 allowed_roots,
-                timeout.unwrap_or(DEFAULT_QUERY_TIMEOUT),
+                query_timeout(timeout),
             )
             .await
     }
@@ -690,15 +719,10 @@ impl LspManager {
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let project_root = find_project_root(file, lang, boundary_root);
         let (client, _lease) = self
-            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
+            .get_or_start_client(&project_root, lang, start_timeout())
             .await?;
         client
-            .code_actions(
-                file,
-                cursor,
-                allowed_roots,
-                timeout.unwrap_or(DEFAULT_QUERY_TIMEOUT),
-            )
+            .code_actions(file, cursor, allowed_roots, query_timeout(timeout))
             .await
     }
 
@@ -718,9 +742,9 @@ impl LspManager {
     ) -> Result<LspServerStatusSnapshot, LspError> {
         let project_root = find_project_root(target, lang, boundary_root);
         let (client, _lease) = self
-            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT)
+            .get_or_start_client(&project_root, lang, start_timeout())
             .await?;
-        let deadline = tokio::time::Instant::now() + DEFAULT_START_TIMEOUT;
+        let deadline = tokio::time::Instant::now() + start_timeout();
         let _ = client.wait_for_initial_ready(deadline).await?;
         Ok(self.snapshot_for_slot(&project_root, lang))
     }
@@ -961,6 +985,19 @@ fn build_slot_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn configured_timeouts_preserve_caller_caps_and_invalid_defaults() {
+        let cap = Duration::from_secs(40);
+        let parse = |value, limit| configured_timeout(value, limit, DEFAULT_QUERY_TIMEOUT);
+        for value in [None, Some("0"), Some("bad")] {
+            assert_eq!(parse(value, None), DEFAULT_QUERY_TIMEOUT);
+            assert_eq!(parse(value, Some(cap)), cap);
+        }
+        assert_eq!(parse(Some("999"), None), Duration::from_secs(120));
+        assert_eq!(parse(Some(" 30 "), Some(cap)), Duration::from_secs(30));
+        assert_eq!(parse(Some("75"), Some(cap)), cap);
+    }
 
     #[tokio::test]
     async fn shutdown_all_timeout_force_kills_unreaped_client_and_marks_reaped() {

@@ -795,6 +795,38 @@ async fn checked_path_rejects_drive_relative_and_control_char_paths() {
 }
 
 #[tokio::test]
+async fn explicit_default_directory_overrides_match_cold_and_indexed_search() {
+    let ws = TempWorkspace::new("whitelisted-default");
+    ws.write_file(".ignore", "!vendor/\n!target/\n");
+    ws.write_file(".antigravityignore", "!/build/\nvendor/skip.rs\n");
+    for path in [
+        "vendor/a.rs",
+        "vendor/skip.rs",
+        "build/b.rs",
+        "nested/build/c.rs",
+        "target/d.rs",
+        "dist/e.rs",
+    ] {
+        ws.write_file(path, "fn included_marker() {}\n");
+    }
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let query = json!({"queries":[{"type":"text", "pattern":"included_marker"}]});
+    for resident in [None, Some(engine)] {
+        let cfg = ToolRuntimeConfig::default().with_workspace_engine(resident);
+        let out = run_batch_search(query.clone(), &ws.root, cfg, Arc::new(NoopAstAnalyzer)).await;
+        assert!(
+            out.text.contains("vendor/a.rs") && out.text.contains("build/b.rs"),
+            "{}",
+            out.text
+        );
+        for excluded in ["skip.rs", "c.rs", "d.rs", "e.rs"] {
+            assert!(!out.text.contains(excluded), "{}", out.text);
+        }
+    }
+}
+
+#[tokio::test]
 async fn non_git_workspace_first_search_on_subdir_honors_root_ignore() {
     let ws = TempWorkspace::new("non-git-root-ignore");
     ws.write_file(".ignore", "sub/ignored.txt\nsub/ignored_dir/\n");

@@ -40,6 +40,7 @@ impl ForcedRehash {
 
 #[derive(Default)]
 pub(super) struct DirtyState {
+    pub(super) directory_overrides: Arc<crate::ignore_rules::RootIgnore>,
     pub(super) full_rescan: bool,
     pub(super) dirty_paths: HashSet<PathBuf>,
     /// Dirty paths from create/remove/rename or write-through events; a tracked directory in this
@@ -358,7 +359,16 @@ pub(super) fn handle_notify_event(
         // Ignore catalog churn under DEFAULT_IGNORE_DIRS (node_modules, target, dist, etc.).
         let ignored_dir_hit = rel_posix
             .split('/')
-            .any(|seg| DEFAULT_IGNORE_DIRS.contains(&seg));
+            .any(|seg| DEFAULT_IGNORE_DIRS.contains(&seg))
+            && path
+                .ancestors()
+                .take_while(|part| *part != root)
+                .any(|part| {
+                    part.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| DEFAULT_IGNORE_DIRS.contains(&name))
+                        && !d.directory_overrides.allows_default_dir(part)
+                });
         if ignored_dir_hit {
             continue;
         }

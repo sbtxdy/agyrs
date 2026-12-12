@@ -24,6 +24,22 @@ pub struct RootIgnore {
 }
 
 impl RootIgnore {
+    pub fn directory_overrides(root: &Path) -> Self {
+        Self::from_filenames(root, [".ignore", ANTIGRAVITY_IGNORE_FILENAME])
+    }
+
+    pub fn allows_default_dir(&self, path: &Path) -> bool {
+        let Some(name @ ("vendor" | "build")) = path.file_name().and_then(|name| name.to_str())
+        else {
+            return false;
+        };
+        let Some(matcher) = &self.matcher else {
+            return false;
+        };
+        matches!(matcher.matched(path, true), ignore::Match::Whitelist(glob)
+            if glob.original().trim_start_matches('!').trim_end_matches('/').rsplit('/').next() == Some(name))
+    }
+
     /// Loads only the root `.antigravityignore`.
     pub fn from_root(root: &Path) -> Self {
         Self::from_filenames(root, [ANTIGRAVITY_IGNORE_FILENAME])
@@ -110,6 +126,20 @@ pub fn default_walk_threads() -> usize {
 /// Builds a standard parallel repository [`WalkBuilder`] honoring `.gitignore`, `.ignore`,
 /// `.antigravityignore`, and pruning [`DEFAULT_IGNORE_DIRS`] directories.
 pub fn build_repo_walk_builder(root: &Path, max_depth: usize, in_git_repo: bool) -> WalkBuilder {
+    repo_walk_with_overrides(
+        root,
+        max_depth,
+        in_git_repo,
+        RootIgnore::directory_overrides(root).into(),
+    )
+}
+
+pub(crate) fn repo_walk_with_overrides(
+    root: &Path,
+    max_depth: usize,
+    in_git_repo: bool,
+    overrides: std::sync::Arc<RootIgnore>,
+) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     builder
         .threads(default_walk_threads())
@@ -123,14 +153,14 @@ pub fn build_repo_walk_builder(root: &Path, max_depth: usize, in_git_repo: bool)
         .git_exclude(in_git_repo)
         .parents(in_git_repo)
         .require_git(in_git_repo);
-    builder.filter_entry(|entry| {
+    builder.filter_entry(move |entry| {
         if entry.depth() == 0 {
             return true;
         }
         if entry.file_type().is_some_and(|ft| ft.is_dir()) {
             let name = entry.file_name().to_string_lossy();
             if DEFAULT_IGNORE_DIRS.contains(&name.as_ref()) {
-                return false;
+                return overrides.allows_default_dir(entry.path());
             }
         }
         true

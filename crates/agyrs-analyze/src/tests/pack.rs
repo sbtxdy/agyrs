@@ -424,6 +424,25 @@ proptest! {
 }
 
 #[test]
+fn pack_accepts_half_mib_and_reports_larger_files() {
+    let dir = TempDirGuard::new("pack_half_mib");
+    dir.write("limit.txt", &"a".repeat(512 * 1024));
+    dir.write("large.txt", &"b".repeat(512 * 1024 + 1));
+    let out = block_on(run_pack_context_request(
+        PackRequest {
+            paths: vec!["limit.txt".into(), "large.txt".into()],
+            ..PackRequest::default()
+        },
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    ));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("limit.txt"));
+    assert!(out.text.contains("exceeds 512 KiB limit"));
+}
+
+#[test]
 fn pack_budget_fallback_avoids_zero_files_and_skeleton_filters_exported() {
     let dir = TempDirGuard::new("pack_budget_fallback");
     let mut big_rs = String::from("pub fn api_entry(x: i32) -> i32 {\n    let mut sum = x;\n");

@@ -281,7 +281,11 @@ impl RepoHandle {
         } = opts;
         self.full_sync_count.fetch_add(1, Ordering::Relaxed);
         let in_git_repo = find_git_root(&self.root).is_some();
-        let walked = walk_workspace_catalog(&self.root, in_git_repo);
+        let overrides = Arc::new(crate::ignore_rules::RootIgnore::directory_overrides(
+            &self.root,
+        ));
+        self.dirty.lock().directory_overrides = Arc::clone(&overrides);
+        let walked = walk_workspace_catalog(&self.root, in_git_repo, overrides);
 
         struct PrevFileEntry {
             id: u32,

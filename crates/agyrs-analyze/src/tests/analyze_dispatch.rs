@@ -324,6 +324,28 @@ async fn task_context_matches_calls_per_occurrence_before_capping_sites() {
 }
 
 #[tokio::test]
+async fn task_context_falls_back_only_when_full_matches_are_absent() {
+    let ws = TempDirGuard::new("task-weak");
+    ws.write("output.rs", "pub fn inline_budget() {}\n");
+    ws.write("other.rs", "pub fn inline_only() {}\n");
+    for query in ["调整输出预算", "调整 inline budget", "inline budget 未知词"] {
+        let out = run_analyze(
+            json!({"action":"task_context","query":query}),
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            analyzer(),
+        )
+        .await;
+        assert!(out.text.contains("output.rs:1"), "{}", out.text);
+        assert!(!out.text.contains("other.rs:"), "{}", out.text);
+        assert_eq!(
+            out.text.contains("[weak match; missing: 未知词]"),
+            query.ends_with("未知词")
+        );
+    }
+}
+
+#[tokio::test]
 async fn task_context_keeps_unknown_terms_and_ranks_nearby_evidence() {
     let ws = TempDirGuard::new("task-phrases");
     ws.write("config.rs", "fn config() {}\n");

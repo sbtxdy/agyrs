@@ -288,6 +288,7 @@ where
     let filter_timed_out = Arc::clone(&timed_out_flag);
     let filter_cancelled = Arc::clone(&cancelled_flag);
     let filter_cancel_token = cancel_token.clone();
+    let overrides = agyrs_core::ignore_rules::RootIgnore::directory_overrides(opts.base_cwd);
 
     builder.filter_entry(move |entry| {
         if entry.depth() == 0 {
@@ -331,6 +332,7 @@ where
             }
         } else if DEFAULT_IGNORE_DIRS.contains(&name.as_ref())
             && !filter_unignored.contains(name.as_ref())
+            && !overrides.allows_default_dir(entry.path())
         {
             return false;
         }

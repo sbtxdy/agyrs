@@ -10,7 +10,7 @@ use crate::encoding::{
     BoundedBytesRead, DetectedEncoding, RequestedEncoding, TextEncodingError, decode_text_vec_core,
     read_file_bytes_bounded,
 };
-use crate::ignore_rules::build_repo_walk_builder;
+use crate::ignore_rules::{RootIgnore, repo_walk_with_overrides};
 use crate::paths::to_posix_path;
 use ignore::WalkState;
 use parking_lot::Mutex;
@@ -168,8 +168,12 @@ pub fn collect_walk_errors(err: &ignore::Error, search_root: &Path, out: &mut Ve
     }
 }
 
-pub(super) fn walk_workspace_catalog(root: &Path, in_git_repo: bool) -> WalkedCatalog {
-    let builder = build_repo_walk_builder(root, MAX_WALK_DEPTH, in_git_repo);
+pub(super) fn walk_workspace_catalog(
+    root: &Path,
+    in_git_repo: bool,
+    overrides: Arc<RootIgnore>,
+) -> WalkedCatalog {
+    let builder = repo_walk_with_overrides(root, MAX_WALK_DEPTH, in_git_repo, overrides);
 
     type WalkErrorBatch = Vec<(bool, String)>;
 

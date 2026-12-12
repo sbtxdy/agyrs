@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-pub(crate) const MAX_PACK_FILE_BYTES: u64 = 256 * 1024;
+pub(crate) const MAX_PACK_FILE_BYTES: u64 = 512 * 1024;
 const MAX_PACK_WALK_FILES: usize = 20_000;
 const MIN_FALLBACK_SKELETON_BODY_BYTES: usize = 200;
 
@@ -360,7 +360,7 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
             if meta.len() > MAX_PACK_FILE_BYTES {
                 skipped.push(SkippedFile {
                     rel_path: rel,
-                    reason: "exceeds 256 KiB limit",
+                    reason: "exceeds 512 KiB limit",
                 });
                 continue;
             }
@@ -375,7 +375,7 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
 
     let mut files = Vec::with_capacity(args.max_files.min(eligible.len()));
     let mut files_capped = false;
-    let batch_size = (args.max_files * 2).max(16);
+    let batch_size = args.max_files.clamp(16, 64);
     let mut iter = eligible.into_iter();
 
     loop {
