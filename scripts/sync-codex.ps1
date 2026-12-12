@@ -12,7 +12,10 @@ function Test-CodexDestination {
             throw "Use a dedicated agyrs-local marketplace directory: $CodexDir"
         }
     }
-    if ($InstallCodex -and -not $Verify) {
+    if ($InstallCodex) {
+        if (-not (Get-Command codex -ErrorAction SilentlyContinue)) {
+            throw 'Codex CLI is required. For Antigravity only, use -HostTarget Antigravity.'
+        }
         $marketOutput = codex plugin marketplace list --json
         if ($LASTEXITCODE -ne 0) { throw "Cannot list Codex marketplaces." }
         $markets = $marketOutput | ConvertFrom-Json
@@ -21,7 +24,32 @@ function Test-CodexDestination {
             throw "agyrs-local is registered at $($registered.root). Use -CodexDir to match."
         }
         $script:CodexRegistered = [bool]$registered
+        if ($Verify -and -not $registered) { throw 'Codex marketplace agyrs-local is not registered.' }
     }
+}
+
+function Test-CodexInstall {
+    param([string]$Package, [string]$PackageVersion, [string[]]$ManagedFiles, [switch]$Probe)
+    $output = codex plugin list --marketplace agyrs-local --json
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot list installed Codex plugins.' }
+    $installed = ($output | ConvertFrom-Json).installed | Where-Object name -eq 'agyrs'
+    if (-not $installed -or $installed.version -ne $PackageVersion -or $installed.source.path -ne $Package) {
+        if ($Probe) { return $false }
+        throw "Expected Codex plugin $PackageVersion from $Package."
+    }
+    $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.codex' }
+    $cache = Join-Path $codexHome "plugins\cache\agyrs-local\agyrs\$PackageVersion"
+    foreach ($path in $ManagedFiles) {
+        $cached = Join-Path $cache $path.Substring($Package.Length + 1)
+        if (-not (Test-Path -LiteralPath $cached -PathType Leaf) -or
+            (Get-FileHash -LiteralPath $cached).Hash -ne (Get-FileHash -LiteralPath $path).Hash) {
+            if ($Probe) { return $false }
+            throw "Missing or out of date Codex plugin cache file: $cached"
+        }
+    }
+    if (-not $installed.enabled) { Write-Warning 'The installed Codex plugin is disabled.' }
+    Write-Host "Codex install verify PASSED ($PackageVersion)"
+    if ($Probe) { return $true }
 }
 
 function Sync-CodexMarketplace {
@@ -43,10 +71,10 @@ function Sync-CodexMarketplace {
             $null = $dryRunSchema | ConvertFrom-Json
         }
         Write-Host "[DryRun] Would sync $ReleaseExe and shared skills to $package"
-        if ($InstallCodex) { Write-Host "[DryRun] Would install agyrs@agyrs-local from $CodexDir" }
+        if ($InstallCodex) { Write-Host "[DryRun] Would install and verify the Codex plugin from $CodexDir" }
         return
     }
-    $expectedBinary = if ($BinaryPath) { $BinaryPath } elseif (Test-Path -LiteralPath $ReleaseExe -PathType Leaf) { $ReleaseExe } elseif (Test-Path -LiteralPath $TargetExe -PathType Leaf) { $TargetExe } else { "" }
+    $expectedBinary = if ($BinaryPath) { $BinaryPath } elseif (Test-Path -LiteralPath $ReleaseExe -PathType Leaf) { $ReleaseExe } elseif ($HostTarget -eq 'All' -and (Test-Path -LiteralPath $TargetExe -PathType Leaf)) { $TargetExe } else { "" }
     if ($Verify -and $expectedBinary -and -not (Test-Path -LiteralPath $expectedBinary -PathType Leaf)) {
         throw "Codex verification binary not found: $expectedBinary"
     }
@@ -126,12 +154,18 @@ function Sync-CodexMarketplace {
         }
     }
     Write-Host "Codex marketplace $packageVersion at $CodexDir"
-    if ($InstallCodex -and -not $Verify) {
+    if (-not $InstallCodex) { return }
+    $managed = @($files.Keys | Where-Object { $_ -ne $market }) + @($generated.Keys)
+    if (-not $Verify) {
         if (-not $script:CodexRegistered) {
             codex plugin marketplace add $CodexDir
             if ($LASTEXITCODE -ne 0) { throw "Codex marketplace registration failed." }
+        } elseif (Test-CodexInstall -Package $package -PackageVersion $packageVersion -ManagedFiles $managed -Probe) {
+            Write-Host 'Codex cache matches. Skipping reinstall.'
+            return
         }
         codex plugin add agyrs@agyrs-local
         if ($LASTEXITCODE -ne 0) { throw "Codex plugin installation failed." }
     }
+    Test-CodexInstall -Package $package -PackageVersion $packageVersion -ManagedFiles $managed
 }

@@ -1,9 +1,10 @@
 <#
 .SYNOPSIS
-    Sync Antigravity, the local Codex marketplace, or both from one Windows build.
+    Build once, install and verify Antigravity and Codex by default.
 .DESCRIPTION
     Hot-swap bin/agyrs.exe, render mcp_config.json and hooks.json, and sync skills and routing rules.
-    -SkipShell selects the code profile. -Verify checks an existing install.
+    -HostTarget selects a single host. -InstallCodex:$false limits Codex to the marketplace.
+    -SkipShell selects Antigravity code-only. -Verify checks existing installs without writing.
     -ToolLoading lazy removes per-tool eager settings; -ToolLoading eager enables preloading.
 #>
 [CmdletBinding()]
@@ -27,13 +28,20 @@ param(
     [switch]$DryRun,
     [switch]$Verify,
     [ValidateSet("Antigravity", "Codex", "All")]
-    [string]$HostTarget = "Antigravity",
+    [string]$HostTarget = "All",
     [string]$CodexDir = "",
     [switch]$InstallCodex
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+if (-not $PSBoundParameters.ContainsKey('HostTarget') -and ($SkipShell -or $SkipSkills)) {
+    $HostTarget = 'Antigravity'
+}
+if (-not $PSBoundParameters.ContainsKey('InstallCodex')) {
+    $InstallCodex = $HostTarget -ne 'Antigravity'
+}
 
 $DefaultCodeTools = @(
     "batch_search", "apply_edits", "quick_outline", "read_slices", "checkpoint", "analyze", "rename_symbol", "inspect", "code_actions", "trace", "verify_delta", "changes"
@@ -150,13 +158,19 @@ if ($HostTarget -ne "Antigravity") {
     Test-CodexDestination
     if ($Verify -or $DryRun) {
         Sync-CodexMarketplace
-        if ($HostTarget -eq "Codex" -and $Verify) { return }
+        if ($HostTarget -eq "Codex") { return }
     }
 } elseif ($InstallCodex -or $CodexDir) {
     throw "Select -HostTarget Codex or All to use Codex options."
 }
 
-if ($Verify) {
+function Test-AntigravityInstall {
+    if ($HostTarget -eq 'All') {
+        $codexEngine = Join-Path $CodexDir 'plugins\agyrs\bin\agyrs.exe'
+        if ((Get-FileHash -LiteralPath $TargetExe).Hash -ne (Get-FileHash -LiteralPath $codexEngine).Hash) {
+            throw 'Antigravity and Codex have different engine binaries. Run sync-plugin.ps1 to update both.'
+        }
+    }
     if (-not (Test-Path -LiteralPath $VerifyScriptPath -PathType Leaf)) {
         throw "Install verification script not found: $VerifyScriptPath"
     }
@@ -172,7 +186,15 @@ if ($Verify) {
         $verifyArgs += @("--mode", "code-only")
     }
     & $nodeCmd.Source @verifyArgs
-    exit $LASTEXITCODE
+    if ($LASTEXITCODE -ne 0) { throw "Antigravity installation verification failed." }
+}
+
+if ($Verify) {
+    Test-AntigravityInstall
+    return
+}
+if ($HostTarget -eq 'All' -and -not $DryRun -and -not (Get-Command node -ErrorAction SilentlyContinue)) {
+    throw 'Node.js is required to verify the Antigravity installation.'
 }
 
 # Validate explicit binary and shell inputs upfront before mutating disk state.
@@ -1176,6 +1198,7 @@ try {
             }
         }
         Write-Host "[DryRun] Would write dual-fingerprint install manifest -> $TargetInstallManifest" -ForegroundColor Yellow
+        if ($HostTarget -eq 'All') { Write-Host '[DryRun] Would verify Antigravity and compare both engines' }
         return
     }
 
@@ -1476,7 +1499,10 @@ try {
         }
     }
 
-    if ($HostTarget -eq "All") { Sync-CodexMarketplace }
+    if ($HostTarget -eq "All") {
+        Sync-CodexMarketplace
+        Test-AntigravityInstall
+    }
     Write-Host "Plugin sync completed cleanly." -ForegroundColor Green
 } finally {
     Pop-Location

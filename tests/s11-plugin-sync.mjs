@@ -26,7 +26,8 @@ function runSyncScript({
   cwd = repoRoot,
   pluginDir,
   codexDir = "",
-  hostTarget = codexDir ? "All" : "Antigravity",
+  hostTarget = "Antigravity",
+  marketOnly = false,
   binPath = "",
   shellTools = "",
   shellEagerTools = "",
@@ -57,7 +58,8 @@ function runSyncScript({
   if (binPath) {
     args.push("-BinaryPath", binPath);
   }
-  if (hostTarget !== "Antigravity") args.push("-HostTarget", hostTarget);
+  if (hostTarget) args.push("-HostTarget", hostTarget);
+  if (marketOnly) args.push("-InstallCodex:$false");
   if (codexDir) args.push("-CodexDir", codexDir);
   if (shellTools) {
     args.push("-ShellTools", shellTools);
@@ -268,7 +270,8 @@ export async function s11PluginPackagingAndSync({
   const t0 = performance.now();
   const baseTmp = fs.realpathSync.native(makeTmpDir("s11-plugin"));
   const stateDir = path.join(baseTmp, "state");
-  const isolatedEnv = buildIsolatedEnv(stateDir);
+  const codexHome = path.join(stateDir, "codex-home");
+  const isolatedEnv = buildIsolatedEnv(stateDir, { CODEX_HOME: codexHome, PATH: `${stateDir};${process.env.PATH}` });
   const runSync = (opts) => runSyncScript({ ...opts, env: isolatedEnv });
   const verifyScript = path.join(repoRoot, "scripts", "verify-install.mjs");
   const runVerifyInstall = (verifyArgs) =>
@@ -394,7 +397,52 @@ export async function s11PluginPackagingAndSync({
     runSync({ repoRoot, pluginDir, binPath });
     assert.deepEqual(readJsonNoBom(mcpConfigPath).parsed.mcpServers.agyrs, lazy);
     const codexDir = path.join(baseTmp, "codex market");
-    runSync({ repoRoot, pluginDir, binPath, codexDir, toolLoading: "eager" });
+    fs.writeFileSync(path.join(stateDir, "codex.cmd"), '@echo off\r\nnode "%~dp0codex.cjs" %*\r\n');
+    fs.writeFileSync(path.join(stateDir, "codex.cjs"), `
+      const fs = require('node:fs');
+      const path = require('node:path');
+      const home = process.env.CODEX_HOME;
+      const marketFile = path.join(home, 'market.json');
+      const root = fs.existsSync(marketFile) && JSON.parse(fs.readFileSync(marketFile));
+      const args = process.argv.slice(2);
+      const source = root && path.join(root, 'plugins', 'agyrs');
+      const manifest = dir => JSON.parse(fs.readFileSync(path.join(dir, '.codex-plugin', 'plugin.json')));
+      if (args[1] === 'marketplace' && args[2] === 'list') {
+        console.log(JSON.stringify({ marketplaces: root ? [{ name: 'agyrs-local', root }] : [] }));
+      } else if (args[1] === 'marketplace' && args[2] === 'add') {
+        fs.mkdirSync(home, { recursive: true });
+        fs.writeFileSync(marketFile, JSON.stringify(args[3]));
+      } else if (args[1] === 'add') {
+        const version = manifest(source).version;
+        fs.cpSync(source, path.join(home, 'plugins/cache/agyrs-local/agyrs', version), { recursive: true });
+        fs.writeFileSync(path.join(home, 'version'), version);
+      } else if (args[1] === 'list') {
+        const version = fs.readFileSync(path.join(home, 'version'), 'utf8');
+        console.log(JSON.stringify({ installed: [{ name: 'agyrs', enabled: true, version, source: { path: source } }] }));
+      } else process.exit(1);
+    `);
+    const defaults = { repoRoot, pluginDir, binPath, codexDir, hostTarget: null };
+    assert.match(runSync({ ...defaults, dryRun: true }), /Would install and verify the Codex plugin/);
+    assert.equal(fs.existsSync(codexDir), false);
+    assert.equal(fs.existsSync(codexHome), false);
+    const synced = runSync({ ...defaults, toolLoading: "eager" });
+    assert.match(synced, /Codex install verify PASSED/);
+    assert.match(synced, /agyrs install verify PASSED/);
+    assert.match(runSync({ ...defaults, hostTarget: "Codex" }), /Skipping reinstall/);
+    const mismatch = path.join(baseTmp, "different engine");
+    fs.mkdirSync(path.join(mismatch, "bin"), { recursive: true });
+    fs.writeFileSync(path.join(mismatch, "bin", binName), "old engine");
+    assert.throws(() => runSync({ ...defaults, pluginDir: mismatch, verify: true }), /different engine binaries/);
+    const installedVersion = fs.readFileSync(path.join(codexHome, "version"), "utf8");
+    const cache = path.join(codexHome, "plugins/cache/agyrs-local/agyrs", installedVersion);
+    assert.equal(sha256File(path.join(cache, "bin", binName)), sha256File(targetBin));
+    fs.writeFileSync(path.join(cache, ".mcp.json"), "{}");
+    assert.throws(() => runSync({ ...defaults, verify: true }), /Codex plugin cache file/);
+    assert.match(runSync({ ...defaults, hostTarget: "Codex", marketOnly: true, verify: true }), /Codex marketplace/);
+    const codexOnly = runSync({ ...defaults, hostTarget: "Codex" });
+    assert.match(codexOnly, /Codex install verify PASSED/);
+    assert.doesNotMatch(codexOnly, /agyrs install verify PASSED/);
+    assert.match(runSync({ ...defaults, verify: true }), /agyrs install verify PASSED/);
     const codexPackage = path.join(codexDir, "plugins", "agyrs");
     assert.equal(sha256File(path.join(codexPackage, "bin", binName)), sha256File(targetBin));
     for (const skill of ["agyrs-code-intel", "agyrs-edit-shell"]) {
@@ -853,6 +901,8 @@ export async function s11PluginPackagingAndSync({
             ...(psExe === "powershell" ? ["-ExecutionPolicy", "Bypass"] : []),
             "-File",
             path.join(repoRoot, "scripts", "sync-plugin.ps1"),
+            "-HostTarget",
+            "Antigravity",
             "-Verify",
             "-PluginDir",
             unifiedDir,

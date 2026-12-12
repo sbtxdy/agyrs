@@ -39,11 +39,12 @@
 Run from the Windows checkout to build once and install both plugins.
 
 ```powershell
-pwsh -File scripts/sync-plugin.ps1 -HostTarget All -InstallCodex
-pwsh -File scripts/sync-plugin.ps1 -HostTarget All -Verify
+pwsh -File scripts/sync-plugin.ps1
 ```
 
-The default target remains Antigravity. Select `Codex` or `All` to generate the dedicated sibling `agyrs-codex` marketplace (override with `-CodexDir`). Add `-InstallCodex` to register and install through the Codex CLI. Open a new session and review `/hooks`. Codex hooks need Python 3 on PATH. Verification covers the Antigravity install and Codex marketplace files. Use `-DryRun` to preview or `-BinaryPath target/release/agyrs.exe` to reuse a build.
+The default sync requires Node.js and the Codex CLI. It installs both hosts, checks the Antigravity files, Codex marketplace and installed cache, and compares the two engine binaries. Use `-DryRun` to preview or `-Verify` to check existing installations without writing. Open a new Codex session and review `/hooks`. Codex hooks need Python 3 on PATH.
+
+Use `-HostTarget Antigravity` or `-HostTarget Codex` to install just one host. `-SkipShell` selects Antigravity code-only. To generate just the sibling `agyrs-codex` marketplace, use `-HostTarget Codex -InstallCodex:$false`. Override its path with `-CodexDir`. Use `-BinaryPath target/release/agyrs.exe` to reuse a build.
 
 Edit host templates in `plugin/` and `codex/`. Both hosts share the engine, `skills/`, logo and license. The Codex package version includes a content fingerprint for cache refreshes.
 

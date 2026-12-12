@@ -39,11 +39,12 @@
 在 Windows 仓库根目录执行，构建一次并安装到两个宿主。
 
 ```powershell
-pwsh -File scripts/sync-plugin.ps1 -HostTarget All -InstallCodex
-pwsh -File scripts/sync-plugin.ps1 -HostTarget All -Verify
+pwsh -File scripts/sync-plugin.ps1
 ```
 
-默认只同步 Antigravity。`-HostTarget Codex` 只生成 Codex 市场，`All` 同时同步两端。`-InstallCodex` 通过 Codex CLI 注册并安装本地插件，随后新开会话，在 `/hooks` 检查信任状态。Codex 钩子需要 PATH 中的 Python 3。`-Verify` 核对反重力安装目录和 Codex 市场文件，不检查运行中会话。
+默认同步需要 Node.js 和 Codex CLI。脚本安装两端后自动校验 Antigravity 安装文件、Codex 市场包与已安装缓存，并比对两端引擎。`-Verify` 只核对现有安装。更新后新开 Codex 会话，在 `/hooks` 检查信任状态。Codex 钩子需要 PATH 中的 Python 3。
+
+只装一端时加 `-HostTarget Antigravity` 或 `-HostTarget Codex`。`-SkipShell` 仅装 Antigravity 纯代码版。只生成 Codex 市场包时用 `-HostTarget Codex -InstallCodex:$false`。
 
 共用引擎、`skills/`、图标及许可证。宿主配置分别在 `plugin/` 和 `codex/`。`-PluginDir` 指定反重力目录，`-CodexDir` 指定专用市场，默认为仓库同级的 `agyrs-codex`。市场包版本由引擎版本和内容摘要生成，无需手改。可用 `-DryRun` 预览，或用 `-BinaryPath target/release/agyrs.exe` 复用已构建引擎。
 
