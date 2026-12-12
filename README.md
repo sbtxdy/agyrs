@@ -190,7 +190,7 @@ The unified surface exposes **15 MCP tools** (Generic: **5 eager**: `batch_searc
 `agyrs analyze task_context` has three modes:
 
 - Omit the target for a module map: source file counts, entries, descriptions, local dependencies and test hints. It uses `Cargo.toml` or `package.json` descriptions with a fallback to entry comments. Common production dependency declarations are matched by package name. Inline tests are sampled, not counted exhaustively.
-- Use `--query "cache invalidation"` or pass `{"action":"task_context","query":"缓存失效"}` to `analyze`. A local dictionary expands common English and Chinese actions. Declarations, nearby terms and paths help rank code alongside rules, tests and docs. The scan covers up to 4,096 code and Markdown files under `cwd`, up to 1 MiB each.
+- Use `--query "cache invalidation"` or pass `{"action":"task_context","query":"缓存失效"}` to `analyze`. A local dictionary expands common English and Chinese actions. Declarations, nearby terms and paths help rank code alongside rules, tests and docs. Only when no full match exists can candidates missing one term appear, labeled `[weak match; missing: …]`. The scan covers up to 10,000 code and Markdown files under `cwd`, up to 1 MiB each.
 - Before editing, use `--symbol WorkspaceEngine::invalidate_paths --def-file crates/agyrs-core/src/workspace/mod.rs` (MCP: `symbol` and optional `def_file`). No Git diff is needed. Qualify ambiguous symbols or pin a file. Both the top query result and a unique target show possible direct callers, related wrappers sharing a helper, test callers and suggested checks. Static matches can miss dynamic calls or include namesakes. No checks run automatically.
 
 For the same query, pass `view_rev` as `since_rev` (`--since-rev`) to get changed sections. `Unchanged` covers only the displayed evidence. Use `read_slices` for source revisions. Incomplete views omit the token.
@@ -225,6 +225,12 @@ Matching workspace, session, checkpoint and source inventories yield `{new,resol
 **Reproduce the seven coding tasks.** Build with `cargo build --locked --profile drill -p agyrs-app`, then run `node tests/phase1-workflows.mjs` (override `AGYRS_UNIFIED_BIN` for another build). Each isolated Git fixture uses real MCP calls, a 9,800-byte budget, LSP disabled and a Node behavior check that must fail before and pass after the first repair without parameter retries. This measures scripted workflows, not model success. The report counts all `tools/call` attempts; first-pass tasks / tasks; corrected parameter retries / calls; repeated UTF-8 bytes / all bytes of nonempty response text lines within each task after trimming and stripping line-number prefixes (no newlines); and serialized UTF-8 bytes of `{name,arguments}` plus results/errors, excluding protocol envelopes, handshake and external checks.
 
 **Codex results.** When a code tool returns structured metadata, read `structuredContent.text` for the page body and use the adjacent cursor or receipt fields. If a second copy would exceed the wire budget, `content` contains a reference or is empty. Text-only results still use `content`. Shell tools return one compact JSON copy in `content` by default. Set `AGYRS_SHELL_STRUCTURED_CONTENT=1` to also receive `structuredContent`. Other hosts keep the original response format.
+
+**Scan limits and timeouts**
+
+- `trace` scans up to 10,000 files subject to its 32 MiB total and deadline. `pack_context` accepts up to 512 KiB per file without raising the output budget. In the workspace root `.ignore` or `.antigravityignore`, use `!vendor/` for any `vendor` directory or `!/build/` for the top-level `build` only. Other default exclusions remain in place.
+- `AGYRS_LSP_START_TIMEOUT_SECS` sets the startup timeout (default 35 seconds). `AGYRS_LSP_QUERY_TIMEOUT_SECS` sets the query timeout (default 15 seconds if the caller supplies no cap). Positive integer values are capped at 120; zero or invalid values preserve existing budgets. Explicit query caps and overall deadlines still apply.
+- Windows Shell verification uses the same command checks and output redaction settings as `exec`. Children never inherit `ANTIGRAVITY_*`, even via the preserve list. Inline verification runs after edits: check `write` and `rollback` on `HOST_APPROVAL_REQUIRED` before retrying.
 
 ## Dual-Shell CLI Quickstart
 
@@ -279,7 +285,7 @@ Compact text-only shell output uses the smaller of the inline budget and `AGYRS_
 <details>
 <summary><b>Does <code>agyrs</code> replace built-in <code>read_file</code> or <code>edit_file</code>?</b></summary>
 
-Use `read_file` for a whole file when you need its full text and know it has at most 800 lines. For known line ranges, use `read_slices` or a ranged `read_file`. For files of unknown length, locate the symbol with search or outline first. Single-workspace calls may omit `cwd`. The bundled rules keep ordinary single-file edits (`edit_file` with `Edits[]`), trivial read-only `git` checks, host-token commands (`ANTIGRAVITY_*`), and high-risk remote/destructive commands (via `HOST_APPROVAL_REQUIRED` handoff) on built-in tools, while `PreToolUse`/`PostToolUse` hooks coordinate built-in `edit_file|write_file` with `checkpoint` and `--ipc` invalidation.
+Use `read_file` for a whole file when you need its full text and know it fits the host budget. For known line ranges, use `read_slices` or a ranged `read_file`. For files of unknown length, locate the symbol with search or outline first. Single-workspace calls may omit `cwd`. The bundled rules keep ordinary single-file edits (`edit_file` with `Edits[]`), trivial read-only `git` checks, host-token commands (`ANTIGRAVITY_*`), and high-risk remote/destructive commands (via `HOST_APPROVAL_REQUIRED` handoff) on built-in tools, while `PreToolUse`/`PostToolUse` hooks coordinate built-in `edit_file|write_file` with `checkpoint` and `--ipc` invalidation.
 
 </details>
 

@@ -16,7 +16,7 @@ const MAX_AGENTS_LINES = 150;
 const MAX_NON_GOALS_LINES = 120;
 const MAX_RULE_BYTES = 24_000;
 const MAX_PROD_LINES = 1_000;
-const MAX_SRC_DEPTH = 3;
+const MAX_SRC_DEPTH = 4;
 
 const ALLOWED_PRELUDE_GLOBS = new Set(["rayon::prelude::*"]);
 const CODE_ENGINE_CRATES = [
@@ -1242,7 +1242,7 @@ function checkCratesAndRustHygiene(members, rootCargoText) {
         addError(
           "SRC_DEPTH",
           `${rel} has src/ depth ${relInSrc.length} (limit ${MAX_SRC_DEPTH})`,
-          "Flatten nested module directories so every production file stays within 3 levels under src/."
+          `Keep production paths within ${MAX_SRC_DEPTH} components under src/, including the filename.`
         );
       }
 

@@ -190,7 +190,7 @@ node scripts/verify-install.mjs --check-source
 `agyrs analyze task_context` 有三种用法：
 
 - 不带参数查看模块地图：源码文件数、入口、职责、同仓包依赖和测试线索。优先读取 `Cargo.toml` 或 `package.json`，没有描述时尝试入口注释。依赖按常见生产依赖声明与包名匹配；内联测试只抽查，不代表完整依赖图或测试总数。
-- 加 `--query "帮我修复缓存失效的问题"` 或向 `analyze` 传 `{"action":"task_context","query":"缓存失效"}`。本地词表识别常用中英文动作词，结合声明、邻近代码和路径排序，并给出规则、测试和文档。最多查看 `cwd` 下 4,096 个代码和 Markdown 文件，每个最多 1 MiB。
+- 加 `--query "帮我修复缓存失效的问题"` 或向 `analyze` 传 `{"action":"task_context","query":"缓存失效"}`。本地词表识别常用中英文动作词，结合声明、邻近代码和路径排序。没有全词命中时才返回缺一个词的候选，标为 `[weak match; missing: …]`。最多查看 `cwd` 下 10,000 个代码和 Markdown 文件，每个最多 1 MiB。
 - 已知要改的函数时，用 `--symbol WorkspaceEngine::invalidate_paths --def-file crates/agyrs-core/src/workspace/mod.rs`（MCP：`symbol` 和可选的 `def_file`）。无需已有 Git 差异。重名时先限定文件或类型。查询首项和精确目标都会区分可能的直接调用方、共享内部实现的入口与测试调用方。静态结果可能遗漏动态调用或混入同名引用；建议命令不会自动执行。
 
 同一查询复查时把 `view_rev` 传给 `since_rev`（CLI 用 `--since-rev`），只返回变化的分组。`Unchanged` 仅指展示内容未变。源码版本请从 `read_slices` 获取。结果不完整时不提供增量标记。
@@ -225,6 +225,12 @@ Tree-sitter 支持 `rs`、`js`、`ts`、`tsx`、`py` 的单条表达式或语句
 **复现七项编程任务**：先运行 `cargo build --locked --profile drill -p agyrs-app`，再运行 `node tests/phase1-workflows.mjs`（可用 `AGYRS_UNIFIED_BIN` 指定其他构建）。各任务使用独立 Git 临时目录和真实 MCP 调用，固定 9,800 字节、禁用 LSP。相同 Node 行为断言须修改前失败、首轮修改后通过且无参数重试。此处测脚本工作流，不是模型成功率。指标为首轮解决任务数/全部任务数、全部 `tools/call` 次数、任务内响应文本去行号前缀及首尾空白后重复非空整行的 UTF-8 字节占比（不含换行）、纠正参数后重试次数/全部调用次数、序列化 `{name,arguments}` 与结果或错误的 UTF-8 总字节数（不计协议帧、握手和外部验证）。
 
 在 **Codex** 中，代码工具带有结构化元数据时，从 `structuredContent.text` 读取本页正文，同级字段保留游标或操作回执。若重复正文会超出传输预算，`content` 只放指引或为空。纯文本结果仍从 `content` 读取。Shell 工具默认只在 `content` 返回一份紧凑 JSON。设置 `AGYRS_SHELL_STRUCTURED_CONTENT=1` 可同时获取 `structuredContent`。其他宿主沿用原格式。
+
+**读取范围与等待时间**
+
+- `trace` 最多扫描 10,000 个文件，仍受 32 MiB 总量和截止时间约束。`pack_context` 单文件上限为 512 KiB，最终输出预算不变。可在工作区根目录 `.ignore` 或 `.antigravityignore` 中写 `!vendor/` 或 `!/build/`，分别放行各层 `vendor` 或仅根 `build`，不改变其他默认排除目录。
+- `AGYRS_LSP_START_TIMEOUT_SECS` 设置冷启动等待时间（默认 35 秒），`AGYRS_LSP_QUERY_TIMEOUT_SECS` 设置查询等待时间（调用方未指定时默认 15 秒）。两者接受 1–120 的整数，超上限取 120，零或无效值沿用原预算；不延长调用方显式的查询上限或总截止时间。
+- Windows Shell 的独立和内联验证与 `exec` 共用命令检查和输出脱敏设置。子进程不继承 `ANTIGRAVITY_*`，即使显式保留也不例外。内联验证在写入后运行，遇到 `HOST_APPROVAL_REQUIRED` 请先看 `write` 和 `rollback`，不要重复应用已成功的修改。
 
 ## 双壳 CLI 速查
 
@@ -279,7 +285,7 @@ Shell 紧凑纯文本首屏取内联预算和 `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES
 <details>
 <summary><b>装了 <code>agyrs</code> 后，还会用到内置 <code>read_file</code> / <code>edit_file</code> 吗？</b></summary>
 
-需要全文且已知文件不超过 800 行时，用 `read_file` 整读；已知行段用 `read_slices` 或 `read_file` 按范围读；长度未知时先搜索符号或取大纲。单根工作区可省略 `cwd`。普通单文件改写（支持 `Edits[]`）走 `edit_file`，单条只读 `git`、依赖 `ANTIGRAVITY_*` 宿主令牌的命令及高危远端/不可逆命令（经 `HOST_APPROVAL_REQUIRED` 移交）走原生 `run_command`；同时 `PreToolUse`/`PostToolUse` 钩子会将内置 `edit_file|write_file` 联动纳管到 `checkpoint` 与 `--ipc` 缓存失效中。
+需要全文且确认内容能放入宿主预算时，用 `read_file` 整读；已知行段用 `read_slices` 或 `read_file` 按范围读；长度未知时先搜索符号或取大纲。单根工作区可省略 `cwd`。普通单文件改写（支持 `Edits[]`）走 `edit_file`，单条只读 `git`、依赖 `ANTIGRAVITY_*` 宿主令牌的命令及高危远端/不可逆命令（经 `HOST_APPROVAL_REQUIRED` 移交）走原生 `run_command`；同时 `PreToolUse`/`PostToolUse` 钩子会将内置 `edit_file|write_file` 联动纳管到 `checkpoint` 与 `--ipc` 缓存失效中。
 
 </details>
 

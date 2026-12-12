@@ -1,6 +1,6 @@
 # Non-Goals & 不可退让契约
 
-> 仅保留无法由编译器、Clippy、`architecture.rs`、`contract_snapshot.rs` 或 `check-hygiene.mjs` 自动推导的故意取舍与跨模块边界。
+> 第 1–3 节为长期契约；第 4 节为可重评的取舍。第 5 节单列暂缓工作和已知缺陷，不能作为新增回归的豁免。
 
 ## 1. 代码引擎（Code Engine）
 
@@ -22,17 +22,18 @@
 ## 3. 插件同步与生命周期 Hooks（`plugin` / `scripts`）
 
 - **锁安全热替换与配置隔离**：通过同目录改名旧 `.exe` 安全替换；`--hot-reload` 继承并预置客户端 `roots/list`、`active_roots` 与 `session_default_root`（新 worker 就绪即可跨兄弟根操作），关闭宽限期覆盖 IPC 取消回滚（6s）与串联排空链路（40s），存在未完成前沿调用或运行中作业时延迟切换；不静默覆盖用户 `hooks.json` 与 `rules/AGENTS.md`。
-- **热重启检查点与暂缓项**：持久化 `PLUGIN_DATA` 检查点跨 `--hot-reload` 保留，仅临时内存/temp 测试检查点触发重置告警；Supervisor 独立写通道重构与冷建库异步取消暂缓。
-- **故意不兜底的窄竞态与 OS 边界**：
-  - 多工作区并发下全局检查点预算底线的跨工作区标签淘汰，以及 >7 天过期检查点清扫释放 `tx.lock` 到 `remove_dir_all` 的微秒重开并发窗口。
-  - 冷启动 `job_start` 与内嵌 `ExecutionService::close` 的并发关闭竞态。
-  - Windows 上并发 `job_kill(discard: true)` 与 `log_read` 触发的 `STATUS_DELETE_PENDING`，以及 `policy.rs` 无锁读与原子 `rename` 写盘的微秒共享冲突。
-  - Windows Restart Manager 查询文件锁（`file-locks`）时可能阻塞在内核或驱动持有的锁上。
-  - 独立进程 stdin EOF 后等待在途 `spawn_blocking` 排空、`apply_edits` 超 5s 取消宽限期后晚落盘漏发缓存通告，以及 MCP stdio 畸形截断超大 `Content-Length` 帧的流排空挂起。
-  - `plugin/hooks.template.json` matcher 锁定 Antigravity 内置工具 `edit_file|write_file`（与安装校验契约一致，不为兼容他家工具名改动模板）。
+- **热重启检查点**：持久化 `PLUGIN_DATA` 检查点跨 `--hot-reload` 保留，仅临时内存/temp 测试检查点触发重置告警。常驻引擎的写入任务即使晚于调用方退出才完成，也须通知缓存；超出取消宽限期仍报告 `effects: unknown`。
+- **宿主边界**：`plugin/hooks.template.json` matcher 锁定 Antigravity 内置工具 `edit_file|write_file`。截断的前置编辑请求复用路径检查，无法确认目标时拒绝。Windows Shell 的内联和独立验证沿用命令门禁和输出脱敏设置；`ANTIGRAVITY_*` 不传入 Shell 子进程。
 
 ## 4. 明确接受的低频与理论边界
 
 - **搜索与解码极限**：`TailRing` 超 64 MiB 跨页回绕且遇跨页未闭合 ANSI 与半截 UTF-8 序列、无扩展名普通文件与 `DEFAULT_IGNORE_DIRS` 同名、显式 `encoding: "utf8"` 遇损坏 UTF-8 BOM 时损失解码保留 `\u{FEFF}`、以及超大仓触发 5 万文件 `exclude_tests` 回落共享路径列表均属明确接受的低频取舍。
 - **Git / AST 极低频形态**：Git 纯 `reftable` 引用存储后端与跨行/嵌套构造器调用启发式识别暂不纳入静态索引范围（`use {}` 万层极端病态嵌套沿用第 1 节上限守卫）。
 - **直启词法取舍**：`direct_spawn` 在 `Runtime::Pwsh` 下有意保留未加引号的单横线含 `.` 参数（如 `-Dfoo.bar=1`、`-I.`、`-mhttp.server`）为单个完整 `argv`，不复刻 `pwsh.exe` 按 `.` 拆分的词法怪癖。
+
+## 5. 暂缓工作与已知问题（非永久契约）
+
+- **暂缓**：Supervisor 独立写通道重构与冷建库异步取消。
+- **已知竞态**：跨工作区检查点预算淘汰标签、过期清扫释放 `tx.lock` 后重开、冷启动 `job_start` 与 `ExecutionService::close` 并发关闭。
+- **Windows 限制**：并发 `job_kill(discard: true)` 与 `log_read` 可能触发 `STATUS_DELETE_PENDING`；`policy.rs` 无锁读与原子改名偶有共享冲突；Restart Manager 查询文件锁可能阻塞在内核或驱动中。
+- **排空等待**：独立进程 stdin EOF 后等待在途 `spawn_blocking` 排空；MCP stdio 畸形截断超大 `Content-Length` 帧可能导致流排空挂起。

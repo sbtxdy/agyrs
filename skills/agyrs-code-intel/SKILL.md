@@ -45,7 +45,7 @@ Pack `1–20` independent queries into one `batch_search` call instead of sequen
 - Use `read_slices` with `since_rev` and one plain path in the original session and resident server. Expired history requires a fresh read. CLI `agyrs read src/lib.rs --since-rev REV --session-id ID`.
 - For repeated symbol or range reads, pass `dedup:true` (`agyrs read src/lib.rs::run --dedup`). An `Unchanged` header replaces only ranges fully delivered in this resident session at the same revision. Omit it to recover the body. Keep cursors unchanged; do not mix `dedup` with `since_rev`.
 
-Use the host's range reader or `read_slices` for known files `<= 800` lines. For unfamiliar directories or `> 800`-line files:
+Use the host's reader for full text only when needed and known to fit its budget. Use `read_slices` for specific ranges. For unfamiliar directories or files of unknown or excessive size:
 
 1. **`quick_outline`**: Discover structure first (`view: "auto" | "names" | "standard"`, `kinds`, `exported_only: true`, `signatures: true`, `filter`, or exact `symbols[]`). Use `kinds: "fn,method"` to include methods; `fn` alone reports omitted methods. For imports, use `analyze` with `action: "dep_graph"`.
 2. **`read_slices`**: Fetch exact line ranges (`start_line`/`end_line`, `line` + `radius`), AST `symbol` / `symbols[]`, `kind`, `context_lines`, and `encoding`.
@@ -81,7 +81,7 @@ Start with `analyze` and `{"action":"task_context"}` for entries, responsibiliti
 
 - If output contains `[incomplete scan: ...; matches are a lower bound]` (e.g., `> 8 MiB` files, unreadable entries, non-UTF-8 encoding, or cap truncation), **never** claim exhaustive coverage or "no other callers".
 - Narrow `path` / `glob`, pass explicit `encoding` (`gbk`/`gb18030`/`utf-16le`), or inspect a large file directly by setting `path` to that exact file (50 MiB direct cap).
-- Never scan repo-wide with `output_mode: "content"` before triaging with `summary`/`count`, and never read `> 800`-line files in serial 200-line `read_file` chunks.
+- Treat `[weak match; missing: …]` as a search lead, not proof. Check the candidate before editing. Never scan repo-wide with `output_mode: "content"` before triaging with `summary`/`count`, and never read large files in serial 200-line `read_file` chunks.
 
 ## 6. Read-Only CLI Fallbacks
 
