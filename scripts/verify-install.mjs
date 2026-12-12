@@ -195,7 +195,7 @@ function collectInstalledManagedFiles(pluginDir) {
   return { files, bundle_sha256: sha256Utf8(bundleInput) };
 }
 
-function collectSourceManagedFiles(repoRoot, mode) {
+function collectSourceManagedFiles(repoRoot, mode, skills, errors) {
   const entries = [];
   const addFile = (rel, full) => {
     if (fs.existsSync(full) && fs.statSync(full).isFile()) {
@@ -223,10 +223,19 @@ function collectSourceManagedFiles(repoRoot, mode) {
   if (fs.existsSync(skillsDir)) {
     for (const ent of fs.readdirSync(skillsDir, { withFileTypes: true })) {
       if (!ent.isDirectory()) continue;
+      const skill = skills?.[ent.name];
+      if (skill) {
+        const source = path.join(skillsDir, ent.name, "SKILL.md");
+        if (!fs.existsSync(source) || sha256NormalizedFile(source) !== skill.source_sha256) {
+          errors.push(`Installed binary embeds different source: skills/${ent.name}/SKILL.md`);
+        }
+        if (skill.text === null) continue;
+      }
       const skillFiles = [];
       walkFilesRecursive(path.join(skillsDir, ent.name), skillsDir, skillFiles);
       for (const f of skillFiles) {
-        entries.push({ rel: `skills/${f.rel}`, full: f.full });
+        const text = f.rel === `${ent.name}/SKILL.md` ? skill?.text : undefined;
+        entries.push({ rel: `skills/${f.rel}`, full: f.full, text });
       }
     }
   }
@@ -235,7 +244,7 @@ function collectSourceManagedFiles(repoRoot, mode) {
   const files = {};
   let bundleInput = "";
   for (const item of entries) {
-    const h = sha256NormalizedFile(item.full);
+    const h = item.text ? sha256Utf8(item.text.replaceAll("\r\n", "\n")) : sha256NormalizedFile(item.full);
     files[item.rel] = h;
     bundleInput += `${item.rel}  ${h}\n`;
   }
@@ -369,6 +378,7 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
         throw new Error(`Configured tool '${name}' or its eager setting disagrees with tools/list`);
       }
     }
+    return tools.map((entry) => entry.name);
   } catch (err) {
     errors.push(`Configured MCP service failed its handshake or tool listing: ${String(err.stderr || err.message).trim()}`);
   }
@@ -622,6 +632,7 @@ function main() {
   }
 
   // 3. Validate mcp_config.json, hooks.json, and check stale .old.* binaries.
+  let skills;
   if (fs.existsSync(pluginDir)) {
     const mcpPath = path.join(pluginDir, "mcp_config.json");
     const mcp = readJsonNoBom(mcpPath, errors, "mcp_config.json");
@@ -636,14 +647,24 @@ function main() {
         normalizeComparePath(registration.command) !== normalizeComparePath(expectedBin) || !fs.existsSync(expectedBin)) {
       errors.push(`mcp_config.json must register mcpServers.${serverName} with the installed binary`);
     } else {
-      verifyToolRegistration(expectedBin, registration, errors, serverName);
-    }
-    if (resolvedMode === "unified" && registration?.env && typeof registration.env === "object") {
-      const redactVal = registration.env.AGYRS_SHELL_REDACT_OUTPUT;
-      if (redactVal === undefined || redactVal === null || String(redactVal).trim() === "") {
-        warnings.push("mcp_config.json is missing AGYRS_SHELL_REDACT_OUTPUT=1 (runtime defaults to enabled)");
-      } else if (String(redactVal).trim() !== "1") {
-        warnings.push(`mcp_config.json sets AGYRS_SHELL_REDACT_OUTPUT=${JSON.stringify(String(redactVal).trim())} (default is "1")`);
+      const tools = verifyToolRegistration(expectedBin, registration, errors, serverName);
+      if (tools) {
+        const probe = runBinaryCapture(expectedBin, ["schema", "--skills", `--tools=${tools.join(",")}`]);
+        try {
+          if (!probe.ok) throw new Error(probe.stderr || probe.message);
+          skills = JSON.parse(probe.stdout).skills;
+          for (const name of EXPECTED_SKILL_DIRS) {
+            const { text } = skills[name];
+            const rel = `skills/${name}/SKILL.md`;
+            if (text === null) {
+              if (fs.existsSync(path.join(pluginDir, "skills", name))) errors.push(`Inactive skill installed: ${rel}`);
+            } else if (!text || diskBundle?.files[rel] !== sha256Utf8(text.replaceAll("\r\n", "\n"))) {
+              errors.push(`Installed skill does not match enabled tools: ${rel}`);
+            }
+          }
+        } catch (err) {
+          errors.push(`Cannot check profile skills with schema --skills: ${err.message}`);
+        }
       }
     }
     if ("shell" in servers || "code" in servers) {
@@ -655,11 +676,6 @@ function main() {
     for (const retired of RETIRED_SKILL_DIRS) {
       if (fs.existsSync(path.join(pluginDir, "skills", retired))) {
         errors.push(`Retired skill directory still installed: skills/${retired}`);
-      }
-    }
-    for (const expectedSkill of EXPECTED_SKILL_DIRS) {
-      if (!fs.existsSync(path.join(pluginDir, "skills", expectedSkill, "SKILL.md"))) {
-        errors.push(`Missing consolidated skill: skills/${expectedSkill}/SKILL.md`);
       }
     }
     const rulesPath = path.join(pluginDir, "rules", "AGENTS.md");
@@ -696,7 +712,7 @@ function main() {
         errors.push(`Installed version '${expectedVersion}' != repo version '${wsVer}'`);
       }
 
-      const sourceBundle = collectSourceManagedFiles(REPO_ROOT, resolvedMode);
+      const sourceBundle = collectSourceManagedFiles(REPO_ROOT, resolvedMode, skills, errors);
       const customRules = manifest?.rules_customized === true;
       if (diskBundle) {
         const allKeys = new Set([

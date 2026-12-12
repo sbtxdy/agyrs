@@ -12,8 +12,7 @@
         "AGYRS_SHELL_STRUCTURED_CONTENT": "0",
         "AGYRS_SHELL_REQUIRE_CWD": "0",
         "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES": "10200",
-        "AGYRS_SHELL_SCRUB_ENV": "0",
-        "AGYRS_SHELL_REDACT_OUTPUT": "1"
+        "AGYRS_SHELL_SCRUB_ENV": "0"
       },
       "tools": {
         "batch_search": {

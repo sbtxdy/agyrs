@@ -150,6 +150,19 @@ $TargetRulesManifest = Join-Path $PluginDir ".rules-sha256"
 $TargetInstallManifest = Join-Path $PluginDir ".install-manifest.json"
 $VerifyScriptPath = Join-Path $PSScriptRoot "verify-install.mjs"
 
+function Read-CandidateSchema {
+    param([string]$Image, [string[]]$ProbeArgs)
+    $originalEncoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        $schema = (& $Image @ProbeArgs) -join ""
+        if ($LASTEXITCODE -ne 0 -or -not $schema) { throw "The candidate cannot serve the configured MCP tool selection. Rebuild the binary before syncing." }
+        return $schema | ConvertFrom-Json
+    } finally {
+        [Console]::OutputEncoding = $originalEncoding
+    }
+}
+
 if ($HostTarget -ne "Antigravity") {
     if (-not $CodexDir) { $CodexDir = Join-Path (Split-Path $RepoRoot -Parent) "agyrs-codex" }
     $CodexDir = Resolve-CallerAbsolutePath -InputPath $CodexDir -BaseDir $CallerCwd
@@ -462,7 +475,8 @@ function Write-RulesHashManifest {
 function Sync-DirectoryInPlace {
     param(
         [string]$SourceDir,
-        [string]$DestDir
+        [string]$DestDir,
+        [string]$SkillText
     )
     # Sync files in place without deleting existing directories that a running host
     # (e.g. Antigravity's ReadDirectoryChangesW watcher) may hold open on Windows.
@@ -480,7 +494,11 @@ function Sync-DirectoryInPlace {
             if ((Test-Path -LiteralPath $destChild -PathType Container)) {
                 Remove-Item -LiteralPath $destChild -Recurse -Force
             }
-            Copy-Item -LiteralPath $_.FullName -Destination $destChild -Force
+            if ($SkillText -and $_.Name -eq "SKILL.md") {
+                Write-Utf8NoBom -Path $destChild -Content $SkillText
+            } else {
+                Copy-Item -LiteralPath $_.FullName -Destination $destChild -Force
+            }
         }
     }
     Get-ChildItem -LiteralPath $DestDir -Force | ForEach-Object {
@@ -779,7 +797,6 @@ function Render-McpConfigJson {
         $envMap["AGYRS_SHELL_REQUIRE_CWD"] = "0"
         $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "10200"
         $envMap["AGYRS_SHELL_SCRUB_ENV"] = "0"
-        $envMap["AGYRS_SHELL_REDACT_OUTPUT"] = "1"
     }
     if ($null -ne (Get-ConfigField $base env)) {
         foreach ($property in $base.env.PSObject.Properties) {
@@ -1000,12 +1017,8 @@ function Get-PreservedMcpUpgradeHints {
         if ($null -eq $scrubRaw -or [string]::IsNullOrWhiteSpace([string]$scrubRaw)) {
             $hints += "missing AGYRS_SHELL_SCRUB_ENV=0"
         }
-        $redactRaw = Get-ConfigField $existingEnv AGYRS_SHELL_REDACT_OUTPUT
-        if ($null -eq $redactRaw -or [string]::IsNullOrWhiteSpace([string]$redactRaw)) {
-            $hints += "missing AGYRS_SHELL_REDACT_OUTPUT=1"
-        } elseif (([string]$redactRaw).Trim() -ne "1") {
-            $trimmedRedact = ([string]$redactRaw).Trim()
-            $hints += "AGYRS_SHELL_REDACT_OUTPUT=$trimmedRedact (default is 1)"
+        if ($null -ne (Get-ConfigField $existingEnv AGYRS_SHELL_REDACT_OUTPUT)) {
+            $hints += "AGYRS_SHELL_REDACT_OUTPUT is ignored; configure output redaction in the host"
         }
     }
     return $hints
@@ -1177,7 +1190,11 @@ try {
             Write-Host "[DryRun] Would sync $SourceSkillsDir -> $TargetSkillsDir" -ForegroundColor Yellow
             if ((Test-Path -LiteralPath $SourceSkillsDir -PathType Container) -and (Test-Path -LiteralPath $TargetSkillsDir -PathType Container)) {
                 $previewSourceSkills = @{}
-                Get-ChildItem -LiteralPath $SourceSkillsDir -Directory | ForEach-Object { $previewSourceSkills[$_.Name] = $true }
+                foreach ($tool in $candidateSelection.Enabled) {
+                    if ($tool -in $DefaultCodeTools) { $previewSourceSkills['agyrs-code-intel'] = $true }
+                    if ($tool -in $ValidShellTools -or $tool -in $ReadOnlyDeniedTools) { $previewSourceSkills['agyrs-edit-shell'] = $true }
+                }
+                if (-not $previewSourceSkills.Count) { throw "No active skills in the candidate profile." }
                 Get-ChildItem -LiteralPath $TargetSkillsDir -Directory | ForEach-Object {
                     if (-not $previewSourceSkills.ContainsKey($_.Name) -or ($RetiredSkillDirs -contains $_.Name)) {
                         Write-Host "[DryRun] Would remove stale skill: $($_.Name)"
@@ -1266,7 +1283,7 @@ try {
     }
     # The profile flag is specific to the unified host. An older code-only image must fail here.
     $probeArgs = @("--profile", $candidateSelection.Profile)
-    if ($candidateSelection.Enabled) { $probeArgs += @("--tools", ($candidateSelection.Enabled -join ",")) }
+    if ($candidateSelection.HasExplicitTools) { $probeArgs += @("--tools", ($candidateSelection.Enabled -join ",")) }
     if ($candidateSelection.Eager) {
         $probeArgs += @("--eager-tools", ($candidateSelection.Eager -join ","))
     } elseif ($candidateSelection.HasExplicitEager) {
@@ -1274,9 +1291,20 @@ try {
     }
     if ($candidateSelection.ReadOnly) { $probeArgs += "--read-only" }
     $probeArgs += "schema"
-    $candidateSchema = (& $ReleaseExe @probeArgs) -join ""
-    if ($LASTEXITCODE -ne 0 -or -not $candidateSchema) { throw "The candidate cannot serve the configured MCP tool selection." }
-    $null = $candidateSchema | ConvertFrom-Json
+    if (-not $SkipSkills) { $probeArgs += "--skills" }
+    $probe = Read-CandidateSchema $ReleaseExe $probeArgs
+    $sourceSkills = @{}
+    if (-not $SkipSkills) {
+        foreach ($name in @("agyrs-code-intel", "agyrs-edit-shell")) {
+            $skill = Get-ConfigField $probe.skills $name
+            $sourcePath = Join-Path (Join-Path $SourceSkillsDir $name) "SKILL.md"
+            if (-not $skill -or $skill.source_sha256 -ne (Get-NormalizedFileSha256Hex $sourcePath)) {
+                throw "Candidate skill source mismatch: $sourcePath. Rebuild the binary before syncing."
+            }
+            if ($null -ne $skill.text) { $sourceSkills[$name] = $skill.text }
+        }
+        if (-not $sourceSkills.Count) { throw "No active skills in the candidate profile." }
+    }
 
     [System.IO.Directory]::CreateDirectory($PluginBinDir) | Out-Null
 
@@ -1310,7 +1338,7 @@ try {
     if ($null -ne $existingConfig -and -not $ForceTemplates) {
         $upgradeHints = @(Get-PreservedMcpUpgradeHints -ConfigDoc $configDoc -ShellEnabled:$HasShell)
         if ($upgradeHints.Count -gt 0) {
-            Write-Host "NOTICE: Existing mcp_config.json was preserved without overwriting ($($upgradeHints -join '; ')). Pass -ForceTemplates or update mcp_config.json manually to enable." -ForegroundColor Yellow
+            Write-Host "NOTICE: Existing mcp_config.json was preserved without overwriting ($($upgradeHints -join '; ')). Review mcp_config.json manually or pass -ForceTemplates to restore defaults." -ForegroundColor Yellow
         }
     }
     if ($previousExe) { Remove-Item -LiteralPath $previousExe -Force -ErrorAction SilentlyContinue }
@@ -1341,14 +1369,12 @@ try {
     if (-not $SkipSkills -and (Test-Path -LiteralPath $SourceSkillsDir)) {
         Write-Host "==> Syncing skills/ -> $TargetSkillsDir" -ForegroundColor Cyan
         [System.IO.Directory]::CreateDirectory($TargetSkillsDir) | Out-Null
-        $sourceSkillNames = @{}
-        Get-ChildItem -LiteralPath $SourceSkillsDir -Directory | ForEach-Object {
-            $sourceSkillNames[$_.Name] = $true
-            $destSkill = Join-Path $TargetSkillsDir $_.Name
-            Sync-DirectoryInPlace -SourceDir $_.FullName -DestDir $destSkill
+        foreach ($name in $sourceSkills.Keys) {
+            $destSkill = Join-Path $TargetSkillsDir $name
+            Sync-DirectoryInPlace -SourceDir (Join-Path $SourceSkillsDir $name) -DestDir $destSkill -SkillText $sourceSkills[$name]
         }
         Get-ChildItem -LiteralPath $TargetSkillsDir -Directory | ForEach-Object {
-            if (-not $sourceSkillNames.ContainsKey($_.Name) -or ($RetiredSkillDirs -contains $_.Name)) {
+            if (-not $sourceSkills.ContainsKey($_.Name) -or ($RetiredSkillDirs -contains $_.Name)) {
                 Write-Host "    Removing stale skill: $($_.Name)" -ForegroundColor DarkYellow
                 Remove-Item -LiteralPath $_.FullName -Recurse -Force
             }

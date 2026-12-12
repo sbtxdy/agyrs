@@ -84,9 +84,15 @@ function Sync-CodexMarketplace {
     $image = if ($Verify) { $engine } else { $ReleaseExe }
     $actual = & $image --version
     if ($LASTEXITCODE -ne 0 -or $actual.Trim() -ne "agyrs $version") { throw "Unexpected Codex binary version: $actual" }
-    $schema = & $image --tools $tools schema
-    if ($LASTEXITCODE -ne 0 -or -not $schema) { throw "Unsupported Codex tool selection." }
-    $null = $schema | ConvertFrom-Json
+    $schema = Read-CandidateSchema $image @('--tools', $tools, 'schema', '--skills')
+    foreach ($name in @('agyrs-code-intel', 'agyrs-edit-shell')) {
+        $sourcePath = Join-Path (Join-Path $SourceSkillsDir $name) 'SKILL.md'
+        $expected = [IO.File]::ReadAllText($sourcePath).Replace("`r`n", "`n")
+        $rendered = [string]$schema.skills.$name.text
+        if (-not $expected.Equals($rendered.Replace("`r`n", "`n"), [StringComparison]::Ordinal)) {
+            throw "Codex skill source mismatch: $sourcePath. Rebuild the binary before syncing."
+        }
+    }
 
     $files = [ordered]@{
         $market = $marketSource
