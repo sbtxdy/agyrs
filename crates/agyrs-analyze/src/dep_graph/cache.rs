@@ -20,7 +20,7 @@ use super::{
     resolve_focus_paths,
 };
 use crate::workspace_io::{is_posix_path_in_dir, walk_repo_files};
-use agyrs_core::lang::test_base;
+use agyrs_core::lang::is_test_path;
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, ImportedModule, ToolOutput};
@@ -98,7 +98,7 @@ pub(super) fn execute_cached(
                 if matches.is_empty() && !dir_rel.is_empty() {
                     let dir_walk = walk_repo_files(canon, &opts.root, 1, opts.deadline, |p, _| {
                         is_dep_graph_source_path(p, ast_analyzer)
-                            && (!opts.exclude_tests || test_base(p).is_none())
+                            && (!opts.exclude_tests || !is_test_path(p))
                     });
                     if !dir_walk.files.is_empty() || dir_walk.truncated {
                         *outside_catalog = true;
@@ -502,7 +502,7 @@ pub(super) fn execute_cached(
                     if let Some(entry) = cache.files.get(&rel) {
                         for dst in &entry.edges.locals {
                             if !parsed.contains(dst)
-                                && (!opts.exclude_tests || test_base(Path::new(dst)).is_none())
+                                && (!opts.exclude_tests || !is_test_path(Path::new(dst)))
                             {
                                 next_frontier.push(dst.clone());
                             }

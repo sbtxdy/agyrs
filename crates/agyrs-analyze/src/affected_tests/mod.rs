@@ -6,7 +6,7 @@ use crate::workspace_io::{
     DualBudget, append_omitted_footer, compute_analyze_budget, read_bounded_text,
     resolve_canonical_paths, validate_checked_cwd, validate_request_paths, walk_repo_files,
 };
-use agyrs_core::lang::{named_js_test, test_base};
+use agyrs_core::lang::{is_test_path, named_js_test, test_base};
 use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::WorkspaceEngine;
@@ -328,7 +328,7 @@ fn ranked_checks(
             let mut files = Vec::new();
             let mut truncated = false;
             for f in &state.files {
-                if test_base(Path::new(&f.rel_posix)).is_some()
+                if is_test_path(Path::new(&f.rel_posix))
                     || dirs
                         .iter()
                         .any(|d| crate::workspace_io::is_posix_path_in_dir(&f.rel_posix, d))
@@ -352,7 +352,7 @@ fn ranked_checks(
                 crate::dep_graph::MAX_SCAN_FILES,
                 deadline,
                 |_, rel| {
-                    test_base(Path::new(rel)).is_some()
+                    is_test_path(Path::new(rel))
                         || dirs
                             .iter()
                             .any(|d| crate::workspace_io::is_posix_path_in_dir(rel, d))

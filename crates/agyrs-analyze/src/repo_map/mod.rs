@@ -18,7 +18,7 @@ use agyrs_core::args::{
     with_validation_example,
 };
 use agyrs_core::encoding::normalize_crlf_cow;
-use agyrs_core::lang::test_base;
+use agyrs_core::lang::is_test_path;
 use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
@@ -441,7 +441,7 @@ pub async fn run_repo_map_request(
             .all_files
             .iter()
             .filter(|f| scope.matches(f))
-            .filter(|f| !exclude_tests || test_base(Path::new(f.as_str())).is_none())
+            .filter(|f| !exclude_tests || !is_test_path(Path::new(f.as_str())))
             .cloned()
             .collect();
 

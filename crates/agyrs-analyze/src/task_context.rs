@@ -11,7 +11,7 @@ use crate::workspace_io::{
 use agyrs_core::args::parse_strict_optional_usize;
 use agyrs_core::budget::enforce_char_and_byte_budget;
 use agyrs_core::encoding::normalize_crlf_cow;
-use agyrs_core::lang::{is_code_file_for_callers, test_base};
+use agyrs_core::lang::{is_code_file_for_callers, is_test_path};
 use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::rev::content_rev;
@@ -127,7 +127,7 @@ impl Context<'_> {
     }
 
     fn owner(&mut self, path: &Path, line: usize) -> Option<Owner> {
-        let external_test = test_base(path.strip_prefix(self.root).unwrap_or(path)).is_some();
+        let external_test = is_test_path(path.strip_prefix(self.root).unwrap_or(path));
         let source = self.source(path)?;
         let (symbol, method) = enclosing(&source.symbols, line)?;
         let test = external_test

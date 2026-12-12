@@ -12,7 +12,7 @@ use crate::workspace_io::{
     compute_analyze_budget, is_posix_path_in_dir, read_bounded_text, resolve_canonical_paths,
     validate_checked_cwd, validate_request_paths, walk_repo_files,
 };
-use agyrs_core::lang::{detect_file_lang, is_lockfile_path, test_base};
+use agyrs_core::lang::{detect_file_lang, is_lockfile_path, is_test_path};
 use agyrs_core::paths::{
     canonicalize_best_effort, find_git_root, get_home_dir, infer_common_existing_dir,
     is_filesystem_root, is_full_abs_path, is_same_dir, rel_posix_under, resolve_checked_path,
@@ -499,7 +499,7 @@ pub(super) fn resolve_focus_paths<C>(
             };
             if rel.is_empty()
                 || !is_dep_graph_source_path(&canon, ast_analyzer)
-                || (opts.exclude_tests && test_base(Path::new(&rel)).is_some())
+                || (opts.exclude_tests && is_test_path(Path::new(&rel)))
             {
                 continue;
             }
@@ -523,7 +523,7 @@ pub(super) fn resolve_focus_paths<C>(
             let (mut dir_matches, dir_truncated) = on_dir(ctx, &dir_rel, &canon);
             focus_truncated |= dir_truncated;
             if opts.exclude_tests {
-                dir_matches.retain(|rel| test_base(Path::new(rel)).is_none());
+                dir_matches.retain(|rel| !is_test_path(Path::new(rel)));
             }
             dir_matches.sort_unstable();
             dir_matches.dedup();

@@ -3,7 +3,7 @@
 use crate::dep_graph::{DepDirection, expand_dep_closure, load_full_dep_graph};
 use crate::workspace_io::{is_posix_path_in_dir, read_current_text, walk_repo_files};
 use agyrs_core::encoding::normalize_crlf_cow;
-use agyrs_core::lang::{FileLang, detect_file_lang, is_lockfile_path, test_base};
+use agyrs_core::lang::{FileLang, detect_file_lang, is_lockfile_path, is_test_path};
 use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol, SkeletonMode};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
@@ -209,7 +209,7 @@ fn should_keep_discovered(
     exclude_globs: Option<&GlobSet>,
     exclude_tests: bool,
 ) -> bool {
-    if exclude_tests && test_base(Path::new(rel)).is_some() {
+    if exclude_tests && is_test_path(Path::new(rel)) {
         return false;
     }
     if let Some(exc) = exclude_globs
@@ -315,7 +315,7 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
         };
         let closure = expand_dep_closure(&seeds, direction, depth, &snapshot);
         for (dep_rel, hop) in closure {
-            if args.exclude_tests && test_base(Path::new(&dep_rel)).is_some() {
+            if args.exclude_tests && is_test_path(Path::new(&dep_rel)) {
                 continue;
             }
             if let Some(exc) = args.exclude_globs

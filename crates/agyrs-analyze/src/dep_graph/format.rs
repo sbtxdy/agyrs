@@ -8,7 +8,7 @@ use super::{DepDirection, DepGraphOpts};
 use crate::workspace_io::{
     DualBudget, append_omitted_footer, compact_display, pack_lines_with_footer,
 };
-use agyrs_core::lang::test_base;
+use agyrs_core::lang::is_test_path;
 use agyrs_core::paths::extract_common_base_dir;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt::Write as _;
@@ -414,7 +414,7 @@ fn pack_focus_nodes_section(
 }
 
 fn is_test_rel(rel: &str) -> bool {
-    test_base(Path::new(rel)).is_some()
+    is_test_path(Path::new(rel))
 }
 
 fn filter_edge_map(map: &BTreeMap<String, BTreeSet<String>>) -> BTreeMap<String, BTreeSet<String>> {

@@ -3,7 +3,7 @@
 use super::resolve::{ImportResolver, ResolvedImport};
 use super::{DepDirection, DepGraphOpts, MAX_SCAN_FILES};
 use crate::workspace_io::{read_bounded_text, rust_child_module_dir, rust_file_name_and_stem};
-use agyrs_core::lang::test_base;
+use agyrs_core::lang::is_test_path;
 use agyrs_core::paths::parent_posix;
 use agyrs_core::{AstAnalyzer, ImportedModule};
 use rayon::prelude::*;
@@ -214,7 +214,7 @@ pub(super) fn build_dependency_graph(
             for item in extracted {
                 for dst in &item.edges.locals {
                     if !parsed.contains(dst)
-                        && (!opts.exclude_tests || test_base(Path::new(dst)).is_none())
+                        && (!opts.exclude_tests || !is_test_path(Path::new(dst)))
                     {
                         next_frontier.push(dst.clone());
                     }

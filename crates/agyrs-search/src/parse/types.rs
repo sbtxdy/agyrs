@@ -239,7 +239,7 @@ impl SearchQuery {
     /// Path-only classification using workspace-relative paths; inline test modules remain
     /// in ordinary source files, and ancestor directories above `cwd` do not trigger exclusion.
     pub(crate) fn includes_test_path(&self, relative: &str) -> bool {
-        !self.exclude_tests || agyrs_core::lang::test_base(Path::new(relative)).is_none()
+        !self.exclude_tests || !agyrs_core::lang::is_test_path(Path::new(relative))
     }
 
     pub fn has_ast_filters(&self) -> bool {
@@ -755,7 +755,7 @@ pub(crate) fn is_non_prod_path(path: &str) -> bool {
     if path.is_empty() {
         return false;
     }
-    if agyrs_core::lang::test_base(Path::new(path)).is_some() {
+    if agyrs_core::lang::is_test_path(Path::new(path)) {
         return true;
     }
 

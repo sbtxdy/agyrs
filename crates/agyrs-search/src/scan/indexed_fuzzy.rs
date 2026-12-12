@@ -93,10 +93,9 @@ pub(crate) fn try_run_indexed_fuzzy(
             None
         };
         if query.exclude_tests
-            && agyrs_core::lang::test_base(Path::new(
+            && agyrs_core::lang::is_test_path(Path::new(
                 display_rel.as_deref().unwrap_or(rel_from_search),
             ))
-            .is_some()
         {
             continue;
         }

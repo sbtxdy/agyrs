@@ -35,6 +35,12 @@ pub fn test_base(path: &Path) -> Option<&str> {
     }
 }
 
+pub fn is_test_path(path: &Path) -> bool {
+    test_base(path).is_some()
+        || (path.extension().and_then(|ext| ext.to_str()) == Some("rs")
+            && path.file_stem().and_then(|stem| stem.to_str()) == Some("tests"))
+}
+
 /// Recognized file languages across `agyrs-outline`, `agyrs-search`, and `agyrs-analyze`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileLang {
@@ -377,7 +383,9 @@ mod tests {
 
     #[test]
     fn rust_tests_module_stem_is_not_a_named_test_file() {
-        assert_eq!(test_base(Path::new("crates/a/src/tests.rs")), None);
+        let rust_tests_module = Path::new("crates/a/src/tests.rs");
+        assert_eq!(test_base(rust_tests_module), None);
+        assert!(is_test_path(rust_tests_module));
         assert_eq!(
             test_base(Path::new("crates/a/tests/tests.rs")),
             Some("tests")

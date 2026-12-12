@@ -1,7 +1,7 @@
 use super::{Context, Owner, Sections};
 use crate::diff_impact::callers::{CallerMatchKind, CallerSource, CallerTarget, scan_callers};
 use crate::inspection::tier_one_checks;
-use agyrs_core::lang::{FileLang, detect_file_lang, test_base};
+use agyrs_core::lang::{FileLang, detect_file_lang, is_test_path};
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -139,7 +139,7 @@ impl Context<'_> {
                                 name: "<module>".into(),
                                 line: hit.line,
                                 free: false,
-                                test: test_base(hit.rel_path.as_ref()).is_some(),
+                                test: is_test_path(hit.rel_path.as_ref()),
                             }
                         }
                         None => continue,

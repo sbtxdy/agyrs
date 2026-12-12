@@ -1,7 +1,7 @@
 use super::{Context, MAX_FILE_BYTES, WalkedFile, read_current_text};
 use crate::affected_tests::rust_source_has_tests;
 use agyrs_core::budget::slice_safe_chars;
-use agyrs_core::lang::test_base;
+use agyrs_core::lang::is_test_path;
 use agyrs_core::toml::{parse_toml_string, strip_toml_comment};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -130,7 +130,7 @@ pub(super) fn modules(context: &mut Context<'_>, files: &[WalkedFile]) -> Vec<St
             .find(|dir| manifests.contains_key(dir))
             .unwrap_or_else(|| group(path));
         let module = groups.entry(directory).or_default();
-        if test_base(Path::new(path)).is_some() || path.starts_with("tests/") {
+        if is_test_path(Path::new(path)) || path.starts_with("tests/") {
             module.tests.push(path);
         } else {
             module.count += 1;

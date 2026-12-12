@@ -2,7 +2,7 @@ use super::{Context, MAX_FILE_BYTES, WalkedFile, read_current_text};
 use crate::diff_impact::callers::line_calls_symbol;
 use crate::diff_impact::callers_filter::is_rust_inline_test_attr;
 use agyrs_core::budget::{slice_safe_chars, slice_safe_chars_tail};
-use agyrs_core::lang::test_base;
+use agyrs_core::lang::is_test_path;
 use agyrs_core::workspace::FileFingerprint;
 use rayon::prelude::*;
 use regex::{Regex, RegexSet, RegexSetBuilder};
@@ -149,7 +149,7 @@ impl Query {
             } else {
                 Group::Doc
             }
-        } else if test_base(Path::new(path)).is_some() || path.starts_with("tests/") {
+        } else if is_test_path(Path::new(path)) || path.starts_with("tests/") {
             Group::Test
         } else {
             Group::Code

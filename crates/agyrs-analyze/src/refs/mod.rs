@@ -20,7 +20,7 @@ use agyrs_core::args::{
     with_validation_example,
 };
 use agyrs_core::encoding::normalize_crlf_cow;
-use agyrs_core::lang::{FileLang, detect_file_lang, is_code_file_for_callers, test_base};
+use agyrs_core::lang::{FileLang, detect_file_lang, is_code_file_for_callers, is_test_path};
 use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::{FileFingerprint, TrigramQueryResult, WorkspaceEngine};
@@ -468,7 +468,7 @@ pub(crate) fn discover_definitions_with_cap(
                 for (idx, f) in state.files.iter().enumerate() {
                     if ast_analyzer.is_supported_path(&f.abs_path)
                         && is_code_file_for_callers(&f.abs_path)
-                        && (!exclude_tests || test_base(Path::new(&f.rel_posix)).is_none())
+                        && (!exclude_tests || !is_test_path(Path::new(&f.rel_posix)))
                     {
                         if eligible.len() >= max_scan_files {
                             defs_truncated = true;
@@ -517,7 +517,7 @@ pub(crate) fn discover_definitions_with_cap(
         let walked = walk_repo_files(root, root, max_scan_files, deadline, |abs, rel| {
             ast_analyzer.is_supported_path(abs)
                 && is_code_file_for_callers(abs)
-                && (!exclude_tests || test_base(Path::new(rel)).is_none())
+                && (!exclude_tests || !is_test_path(Path::new(rel)))
         });
         defs_truncated |= walked.truncated;
         walked
@@ -774,7 +774,7 @@ pub async fn run_symbol_refs_request(
         };
 
         let file_filter = |rel: &str| {
-            scope.matches(rel) && (!exclude_tests || test_base(Path::new(rel)).is_none())
+            scope.matches(rel) && (!exclude_tests || !is_test_path(Path::new(rel)))
         };
         let crate::diff_impact::callers::CallerScanResult {
             mut reports,

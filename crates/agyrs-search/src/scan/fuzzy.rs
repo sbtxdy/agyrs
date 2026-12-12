@@ -702,7 +702,7 @@ impl FuzzyFileSearch<'_> {
                 .and_then(|n| n.to_str())
                 .unwrap_or(&display);
             let allowed = type_matcher.matches(&display)
-                && (!exclude_tests || agyrs_core::lang::test_base(Path::new(&display)).is_none())
+                && (!exclude_tests || !agyrs_core::lang::is_test_path(Path::new(&display)))
                 && glob_filter.as_ref().is_none_or(|gf| gf.matches(&display));
             return Ok(
                 if self.max_results > 0
@@ -760,8 +760,7 @@ impl FuzzyFileSearch<'_> {
                     None
                 };
                 if exclude_tests
-                    && agyrs_core::lang::test_base(Path::new(display_rel.as_deref().unwrap_or(rel)))
-                        .is_some()
+                    && agyrs_core::lang::is_test_path(Path::new(display_rel.as_deref().unwrap_or(rel)))
                 {
                     return false;
                 }
