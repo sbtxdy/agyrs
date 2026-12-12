@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -384,49 +384,32 @@ async fn wait_for_port_only(
 
     let last_owner: Arc<Mutex<Option<PortOwnerInfo>>> = Arc::new(Mutex::new(None));
     let mut finished_rx = job.subscribe_finished();
-    let deadline = Instant::now() + Duration::from_millis(wait_ms);
-    let sleep = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline));
-    tokio::pin!(sleep);
-
+    let start = tokio::time::Instant::now();
     let (first_probe_tx, mut first_probe_rx) = watch::channel(false);
     let probe = probe_dual_stack(job, port, Arc::clone(&last_owner), first_probe_tx);
-    tokio::pin!(probe);
-
-    let mut timed_out_waiting_probe = false;
-    let first_outcome = tokio::select! {
+    let timeout = async {
+        tokio::time::sleep_until(start + Duration::from_millis(wait_ms)).await;
+        // Short waits still get one chance at owner diagnostics. Charge queueing
+        // and probing to the same connect budget, measured from the start.
+        if wait_ms < CONNECT_TIMEOUT_MS {
+            let _ = tokio::time::timeout_at(
+                start + Duration::from_millis(CONNECT_TIMEOUT_MS),
+                first_probe_rx.wait_for(|done| *done),
+            )
+            .await;
+        }
+    };
+    let outcome = tokio::select! {
         biased;
         () = cancel.cancelled() => ("cancelled", None, None),
         _ = finished_rx.wait_for(|done| *done) => ("exited", None, None),
-        res = &mut probe => match res {
+        res = probe => match res {
             ProbeResult::Listening { host, owner } => {
                 ("listening", Some(host), Some(owner))
             }
             ProbeResult::Exited => ("exited", None, None),
         },
-        () = &mut sleep => {
-            if *first_probe_rx.borrow() {
-                ("timeout", None, None)
-            } else {
-                timed_out_waiting_probe = true;
-                ("timeout", None, None)
-            }
-        }
-    };
-    let outcome = if timed_out_waiting_probe {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => ("cancelled", None, None),
-            _ = finished_rx.wait_for(|done| *done) => ("exited", None, None),
-            res = &mut probe => match res {
-                ProbeResult::Listening { host, owner } => {
-                    ("listening", Some(host), Some(owner))
-                }
-                ProbeResult::Exited => ("exited", None, None),
-            },
-            _ = first_probe_rx.wait_for(|done| *done) => ("timeout", None, None),
-        }
-    } else {
-        first_outcome
+        () = timeout => ("timeout", None, None),
     };
 
     let owner_info = outcome.2.or_else(|| *last_owner.lock());
@@ -448,6 +431,7 @@ mod buffered_abort_tests {
     };
     use crate::output::StreamEncoding;
     use crate::win32::{SpawnSpec, spawn_process};
+    use std::time::Instant;
 
     fn spawn_bg_job(
         reg: &JobRegistry,
@@ -495,6 +479,40 @@ mod buffered_abort_tests {
             spawn_error: None,
         })
         .expect("register job")
+    }
+
+    #[test]
+    fn queued_first_probe_cannot_hold_a_short_wait_open() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let reg = JobRegistry::with_limits(RegistryLimits {
+                audit_target: AuditTarget::Disabled,
+                ..RegistryLimits::default()
+            });
+            let job = spawn_bg_job(
+                &reg,
+                crate::env::system_tool(&["ping.exe"]),
+                vec!["-n".into(), "30".into(), "127.0.0.1".into()],
+                "queued probe",
+                30_000,
+            );
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            let worker =
+                tokio::task::spawn_blocking(move || gate.recv_timeout(Duration::from_secs(5)));
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                wait_for_port_only(&job, 0, 1, CancellationToken::new()),
+            )
+            .await;
+            let _ = release.send(());
+            reg.kill_all_jobs().await;
+            worker.await.unwrap().expect("worker released by test");
+            assert_eq!(result.expect("first probe stalled").wait_reason, "timeout");
+        });
     }
 
     #[tokio::test]
