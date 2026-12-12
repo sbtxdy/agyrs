@@ -15,6 +15,8 @@ pub(crate) mod lsp_tools;
 pub mod protocol;
 pub(crate) mod roots;
 pub mod tools;
+mod trace;
+mod verify_delta;
 
 use crate::cli::{CliOutcome, subcommand_help_text};
 #[cfg(test)]
@@ -193,7 +195,7 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
                 .await;
                 let (ws_roots, conv_id) = hooks::parse_session_start_ipc_context(&raw_stdin);
                 let (out, ()) = tokio::join!(
-                    agyrs_snapshot::run_session_start_from_stdin(&raw_stdin),
+                    hooks::run_session_start(&raw_stdin, &ws_roots),
                     ipc::client::notify_session_start(&ws_roots, conv_id.as_deref()),
                 );
                 let mut stdout = tokio::io::stdout();
@@ -273,7 +275,9 @@ mod contract_snapshot_tests {
                 "analyze",
                 "rename_symbol",
                 "inspect",
-                "code_actions"
+                "code_actions",
+                "trace",
+                "verify_delta"
             ]
         );
 

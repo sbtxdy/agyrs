@@ -150,7 +150,8 @@ pub async fn build_workspace_snapshot_with_options(
     git_timeout_ms: u64,
     options: SnapshotOptions,
 ) -> Option<String> {
-    build_workspace_snapshot_inner(workspace_dir, &[], max_bytes, git_timeout_ms, options).await
+    build_workspace_snapshot_inner(workspace_dir, &[], max_bytes, git_timeout_ms, options, None)
+        .await
 }
 
 fn resolve_cli_path() -> Option<String> {
@@ -271,6 +272,7 @@ async fn build_workspace_snapshot_inner(
     max_bytes: usize,
     git_timeout_ms: u64,
     options: SnapshotOptions,
+    lsp_summary: Option<&str>,
 ) -> Option<String> {
     if max_bytes == 0 {
         return None;
@@ -330,6 +332,10 @@ async fn build_workspace_snapshot_inner(
         header.push_str("\nCLI: ");
         header.push_str(&cli_path);
     }
+    if let Some(summary) = lsp_summary {
+        header.push_str("\nLSP (lazy): ");
+        header.push_str(&sanitize::sanitize_snapshot_text(summary, Some(100)));
+    }
 
     // Emit static, high-reuse sections first and volatile Git state last to preserve KV-cache prefix.
     // Size the static prefix strictly from `max_bytes` alone (never inspecting `git_summary`) so
@@ -368,6 +374,7 @@ async fn run_session_start_with_env(
     raw_stdin: &str,
     stable_env: Option<&str>,
     subagent_env: bool,
+    lsp_summary: Option<&str>,
 ) -> String {
     let trimmed = raw_stdin.trim_start_matches('\u{feff}').trim();
     if trimmed.is_empty() {
@@ -390,6 +397,7 @@ async fn run_session_start_with_env(
         MAX_SNAPSHOT_BYTES,
         DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS,
         options,
+        lsp_summary,
     )
     .await
     else {
@@ -405,13 +413,17 @@ async fn run_session_start_with_env(
 
 /// Processes SessionStart hook stdin JSON and always returns valid fail-open Antigravity JSON (`{}` on failure).
 pub async fn run_session_start_from_stdin(raw_stdin: &str) -> String {
+    run_session_start_with_lsp(raw_stdin, None).await
+}
+
+pub async fn run_session_start_with_lsp(raw_stdin: &str, summary: Option<&str>) -> String {
     let stable_env = std::env::var("AGYRS_STABLE_PREFIX_ONLY").ok();
     let subagent_env = std::env::var("AGY_SUBAGENT")
         .ok()
         .as_deref()
         .and_then(|v| agyrs_core::env_flags::parse_env_bool("AGY_SUBAGENT", v).ok())
         == Some(true);
-    run_session_start_with_env(raw_stdin, stable_env.as_deref(), subagent_env).await
+    run_session_start_with_env(raw_stdin, stable_env.as_deref(), subagent_env, summary).await
 }
 
 #[cfg(test)]
@@ -930,7 +942,7 @@ mod tests {
             "parent_session_id": "parent-123"
         })
         .to_string();
-        let sub_raw = run_session_start_with_env(&subagent_payload, None, false).await;
+        let sub_raw = run_session_start_with_env(&subagent_payload, None, false, None).await;
         let sub_msg = extract_system_message(&sub_raw).expect("subagent snapshot");
         assert!(
             !sub_msg.contains("Git: branch"),
@@ -1121,7 +1133,7 @@ mod tests {
         .expect("write ignored subdir cargo");
 
         let agy_in = json!({ "workspacePaths": [root] }).to_string();
-        let agy_out = run_session_start_with_env(&agy_in, None, false).await;
+        let agy_out = run_session_start_with_env(&agy_in, None, false, None).await;
         let ctx = extract_system_message(&agy_out).expect("systemMessage");
         assert!(ctx.contains("apps/"), "missing apps: {ctx}");
         assert!(ctx.contains("services/"), "missing services: {ctx}");
@@ -1221,7 +1233,7 @@ mod tests {
         std::fs::write(root.join("src/lib.rs"), "pub fn v() -> i32 { 2 }\n").expect("dirty lib.rs");
 
         let main_in = json!({ "workspacePaths": [root] }).to_string();
-        let main_raw = run_session_start_with_env(&main_in, None, false).await;
+        let main_raw = run_session_start_with_env(&main_in, None, false, None).await;
         let main_msg = extract_system_message(&main_raw).expect("main snapshot");
         let cli_pos = main_msg.find("\nCLI: ").expect("CLI line in static header");
         let proj_pos = main_msg.find("Project:").expect("Project section");
@@ -1243,8 +1255,8 @@ mod tests {
             "parent_session_id": "parent-sub-1"
         })
         .to_string();
-        let sub_raw_1 = run_session_start_with_env(&sub_in, None, false).await;
-        let sub_raw_2 = run_session_start_with_env(&sub_in, None, false).await;
+        let sub_raw_1 = run_session_start_with_env(&sub_in, None, false, None).await;
+        let sub_raw_2 = run_session_start_with_env(&sub_in, None, false, None).await;
         let sub_msg_1 = extract_system_message(&sub_raw_1).expect("subagent snapshot 1");
         let sub_msg_2 = extract_system_message(&sub_raw_2).expect("subagent snapshot 2");
         assert_eq!(

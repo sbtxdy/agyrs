@@ -2,6 +2,7 @@
 //! Windows directory normalization, runtime detection, child environment assembly,
 //! Windows native switch advice, and unified session failure auditing.
 
+mod native;
 mod policy;
 mod policy_subshell;
 mod policy_targets;
@@ -37,6 +38,7 @@ use workspace::resolve_cwd_stage;
 #[derive(Debug, Clone)]
 pub struct AdmissionRequest {
     pub command: String,
+    pub native_args: Option<Vec<String>>,
     pub runtime: Runtime,
     pub cwd: Option<String>,
     pub timeout_ms: Option<u64>,
@@ -337,6 +339,7 @@ impl<'a> AdmissionAuditCtx<'a> {
             Runtime::Bash => ErrorCode::BashDetectionTimeout,
             Runtime::Pwsh => ErrorCode::PwshDetectionTimeout,
             Runtime::Python => ErrorCode::PythonDetectionTimeout,
+            Runtime::Native => ErrorCode::ExecQueueTimeout,
         };
         let hint = if self.req.runtime == Runtime::Bash {
             "Checking Bash candidate paths did not finish in time. Verify that the Git installation and PATH directories are accessible, then retry.".to_string()
@@ -461,6 +464,7 @@ async fn resolve_runtime_stage(
             let py_dir = exe.parent().map(Path::to_path_buf);
             (exe, None, py_dir)
         }
+        Runtime::Native => unreachable!("native target has its own admission stage"),
     };
 
     let built = build_child_env(
@@ -565,17 +569,20 @@ pub(crate) async fn admit_execution_with_policy(
         };
     ctx.cwd_display = Some(cwd_display.clone());
 
-    if let Err(reason) =
-        policy::check_command_policy(&req.command, req.runtime, &cwd_path, read_only_dirs)
-    {
-        return ctx.reject_host_approval_required(&reason);
-    }
-
-    let runtime_res =
-        match resolve_runtime_stage(&mut ctx, cwd_probe_timeout, &cancel, &shutdown).await {
-            Ok(resolved) => resolved,
-            Err(rejected) => return rejected,
-        };
+    let resolution = if req.runtime == Runtime::Native {
+        native::resolve_native_stage(&ctx, &cwd_path, read_only_dirs, &cancel, &shutdown).await
+    } else {
+        if let Err(reason) =
+            policy::check_command_policy(&req.command, req.runtime, &cwd_path, read_only_dirs)
+        {
+            return ctx.reject_host_approval_required(&reason);
+        }
+        resolve_runtime_stage(&mut ctx, cwd_probe_timeout, &cancel, &shutdown).await
+    };
+    let runtime_res = match resolution {
+        Ok(resolved) => resolved,
+        Err(rejected) => return rejected,
+    };
 
     // Background checks cwd immediately unless already freshly verified; foreground re-checks after queue wait.
     if req.run_in_background && !cwd_verified {

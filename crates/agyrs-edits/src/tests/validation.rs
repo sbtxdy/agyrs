@@ -220,6 +220,7 @@ async fn run_apply_edits_request_typed_entry_applies_edits_and_runs_verify() {
         show_diff: true,
         syntax_check: SyntaxCheckMode::Strict,
         verify: Some(VerifySpec {
+            record: false,
             shell: None,
             foreground_wait_ms: None,
             command: "echo typed-ok".to_string(),
@@ -325,6 +326,7 @@ async fn run_apply_edits_request_validates_limits_cwd_and_verify_cwd() {
                 ..Default::default()
             }],
             verify: Some(VerifySpec {
+                record: false,
                 shell: None,
                 foreground_wait_ms: None,
                 command: "echo ok".to_string(),
@@ -350,6 +352,7 @@ async fn run_apply_edits_request_validates_limits_cwd_and_verify_cwd() {
                 ..Default::default()
             }],
             verify: Some(VerifySpec {
+                record: false,
                 shell: None,
                 foreground_wait_ms: None,
                 command: "   ".to_string(),
@@ -1015,6 +1018,7 @@ async fn verify_timeout_ms_conflicts_with_mismatched_legacy_verify_timeout_ms() 
                 ..Default::default()
             }],
             verify: Some(VerifySpec {
+                record: false,
                 shell: None,
                 foreground_wait_ms: None,
                 command: "echo ok".to_string(),
@@ -1552,6 +1556,7 @@ async fn regex_flag_g_and_verify_foreground_wait_ms_validation_rules() {
             dry_run: true,
             rollback_on_verify_fail: true,
             verify: Some(VerifySpec {
+                record: false,
                 shell: None,
                 foreground_wait_ms: Some(500),
                 command: "echo ok".to_string(),

@@ -292,6 +292,7 @@ impl ExecutionService {
                     .await
                     .map(|path| (path, None, false))
                     .map_err(detection_failure),
+                Runtime::Native => Err(InlineVerifyOutput::failure("Native argv requires exec.")),
             }
         };
         let (executable, bash, cmd_fallback) = tokio::select! {
@@ -306,7 +307,7 @@ impl ExecutionService {
         };
         let known_python_dir = match runtime {
             Runtime::Python => executable.parent().map(std::path::Path::to_path_buf),
-            Runtime::Bash | Runtime::Pwsh => {
+            Runtime::Bash | Runtime::Pwsh | Runtime::Native => {
                 let probe_budget = req
                     .deadline
                     .saturating_duration_since(Instant::now())
@@ -369,7 +370,7 @@ impl ExecutionService {
             });
         }
         ensure_server_job_attached();
-        let handle = match launch_with_interpreter(launch, cmd_fallback).await {
+        let handle = match launch_with_interpreter(launch, cmd_fallback, None).await {
             Ok(handle) => handle,
             Err(error) => {
                 audit.phase = Some("error".into());

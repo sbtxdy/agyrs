@@ -85,7 +85,7 @@ pub fn register_workspace_session(workspace_root: &Path, session_id: &str) {
     }
 }
 
-pub(crate) fn resolve_session_id(canon_root: &Path, explicit_session_id: Option<&str>) -> String {
+pub fn resolve_session_id(canon_root: &Path, explicit_session_id: Option<&str>) -> String {
     if let Some(explicit) = explicit_session_id.map(str::trim).filter(|s| !s.is_empty()) {
         return explicit.to_owned();
     }

@@ -5,6 +5,7 @@ use uuid::Uuid;
 fn sample_req(command: &str, cwd: Option<&str>) -> AdmissionRequest {
     AdmissionRequest {
         command: command.to_string(),
+        native_args: None,
         runtime: Runtime::Bash,
         cwd: cwd.map(str::to_string),
         timeout_ms: None,

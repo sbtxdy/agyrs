@@ -385,6 +385,6 @@ pub fn is_long_standalone_sleep(command: &str, runtime: Runtime) -> bool {
                 .ok()
                 .is_some_and(|v| v.is_finite() && v * factor >= 20.0)
         }),
-        Runtime::Python => false,
+        Runtime::Python | Runtime::Native => false,
     }
 }

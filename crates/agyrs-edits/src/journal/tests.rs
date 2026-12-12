@@ -33,6 +33,140 @@ async fn apply(root: &Path, edits: Value) -> String {
 }
 
 #[tokio::test]
+async fn verify_delta_binds_to_checkpoint_command_workspace_session_and_source() {
+    use agyrs_verify::delta::Observation;
+    let dir = TestDir::new("delta-scope");
+    let other = TestDir::new("delta-scope-other");
+    let root = dir.path();
+    fs::write(root.join("file.rs"), "fn before() {}").expect("seed");
+    let start = || delta::Recording::begin(root, Some("scope"), "test", "bash", root);
+    let report = || delta::report(root, Some("scope"), None, None);
+    let observe = |errors: &[&str], status, tests| Observation {
+        fingerprints: errors
+            .iter()
+            .map(|error| agyrs_core::rev::sha256_hex(error.as_bytes()))
+            .collect(),
+        status,
+        tests,
+    };
+    assert_eq!(report().await.expect("empty").state, "no_baseline");
+    start()
+        .await
+        .expect("start")
+        .finish(observe(&["old", "same"], "failed", "ran"))
+        .await
+        .expect("base");
+    let first = report().await.expect("first");
+    assert_eq!(first.state, "first_run");
+    assert!(first.summary.is_none());
+    checkpoint(
+        root,
+        json!({"action":"mark","label":"start","session_id":"scope"}),
+    )
+    .await;
+    fs::write(root.join("file.rs"), "fn before() { external(); }").expect("external");
+    start()
+        .await
+        .expect("start")
+        .finish(observe(&["intervening"], "failed", "ran"))
+        .await
+        .expect("intervening");
+    let out = crate::run_apply_edits(json!({"session_id":"scope","edits":[{"path":"file.rs","target":"before","replacement":"after"}]}), root, cfg()).await;
+    assert!(!out.is_error, "{}", out.text);
+    start()
+        .await
+        .expect("start")
+        .finish(observe(&["new", "same"], "failed", "ran"))
+        .await
+        .expect("next");
+    let expected = delta::Summary {
+        new: 1,
+        resolved: 1,
+        existing: 1,
+        tests: "ran".into(),
+        complete: true,
+    };
+    let matched = delta::verified_summary(root, "scope", "start").await;
+    assert_eq!(matched, Some(expected));
+    assert!(
+        delta::verified_summary(root, "scope", "t000")
+            .await
+            .is_none()
+    );
+    assert_eq!(
+        delta::report(root, Some("scope"), None, first.current)
+            .await
+            .expect("pinned")
+            .summary,
+        matched
+    );
+    assert!(
+        delta::verified_summary(other.path(), "scope", "start")
+            .await
+            .is_none()
+    );
+    assert!(
+        delta::verified_summary(root, "other", "start")
+            .await
+            .is_none()
+    );
+    assert!(
+        delta::verified_summary(root, "scope", "unknown")
+            .await
+            .is_none()
+    );
+    fs::write(root.join("file.rs"), "fn external() {}").expect("external edit");
+    assert_eq!(report().await.expect("drift").state, "stale");
+    assert!(
+        delta::verified_summary(root, "scope", "start")
+            .await
+            .is_none()
+    );
+    for status in ["truncated", "timeout", "run_failed", "incomplete"] {
+        start()
+            .await
+            .expect("start")
+            .finish(observe(&[], status, "unknown"))
+            .await
+            .expect("partial");
+        let partial = report().await.expect("partial");
+        assert_eq!(partial.state, status);
+        assert!(partial.summary.is_none());
+    }
+    start()
+        .await
+        .expect("start")
+        .finish(observe(&[], "passed", "zero"))
+        .await
+        .expect("zero");
+    let zero = report().await.expect("zero");
+    assert_eq!(zero.state, "0-test");
+    assert!(zero.summary.is_none());
+    start()
+        .await
+        .expect("start")
+        .finish(observe(&[], "passed", "ran"))
+        .await
+        .expect("passed");
+    assert_eq!(
+        report()
+            .await
+            .expect("latest")
+            .summary
+            .expect("baseline survived incomplete runs")
+            .resolved,
+        2
+    );
+    delta::Recording::begin(root, Some("scope"), "other", "bash", root)
+        .await
+        .expect("start")
+        .finish(observe(&[], "passed", "unknown"))
+        .await
+        .expect("other");
+    assert_eq!(report().await.expect("other").state, "no_baseline");
+}
+
+#[tokio::test]
 async fn checkpoint_rollback_guards_entire_batch_and_preserves_bytes() {
     let dir = TestDir::new("checkpoint-conflict");
     let root = dir.path();

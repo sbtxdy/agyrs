@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
-import { verifyHostEvents } from '../scripts/verify-antigravity.mjs'
+import { isExecBatchEnabled, verifyHostEvents } from '../scripts/verify-antigravity.mjs'
 
 const workspace = resolve('workspace-源码')
 const definitionsDir = join(homedir(), '.gemini', 'antigravity-cli', 'mcp', 'agyrs_agyrs')
@@ -33,13 +33,19 @@ function successfulEvents() {
   ]
 }
 
-test('verifies the 5 eager and 7 lazy default tool outputs regardless of the final answer language', () => {
+test('comparison profiles never request exec_batch workflows', () => {
+  assert.equal(isExecBatchEnabled({ args: ['--profile', 'code+verify', '--tools', 'exec_batch,trace'] }), false)
+})
+
+test('verifies the 5 eager and 9 lazy default tool outputs regardless of the final answer language', () => {
   verifyHostEvents(successfulEvents(), workspace, expected)
   const remainingDefault = {
     apply_edits: { inputs: { dry_run: true, edits: [{ path: 'file.rs', target: 'x', replacement: 'y' }] }, output: '0 files modified' },
     exec: { inputs: { command: 'echo ok' }, output: '{"exit_code":0}' },
     checkpoint: { inputs: { action: 'list' }, output: '[]' },
     inspect: { inputs: { path: 'file.rs', symbol: 'main' }, output: '[static] main' },
+    trace: { inputs: { symbol: 'main' }, output: '[static] main' },
+    verify_delta: { inputs: {}, output: 'verify_delta [no_baseline] comparison unavailable' },
     code_actions: { inputs: { path: 'file.rs', line: 1 }, output: '[semantic] [effects: none] 0 text fix(es).' },
     rename_symbol: { inputs: { path: 'file.rs', symbol: 'main', new_name: 'entry', dry_run: true }, output: '[effects: none]' },
     exec_batch: { inputs: { commands: [{ command: 'echo ok' }] }, output: '{"ok":true}' },
@@ -48,7 +54,7 @@ test('verifies the 5 eager and 7 lazy default tool outputs regardless of the fin
   const remainingEvents = [
     event('mcp_agyrs_agyrs_apply_edits', { cwd: workspace, ...remainingDefault.apply_edits.inputs }, remainingDefault.apply_edits.output),
     event('mcp_agyrs_agyrs_exec', { cwd: workspace, ...remainingDefault.exec.inputs }, remainingDefault.exec.output),
-    ...['inspect', 'code_actions', 'rename_symbol'].flatMap(name => [
+    ...['inspect', 'trace', 'verify_delta', 'code_actions', 'rename_symbol'].flatMap(name => [
       event('read_file', { Path: join(definitionsDir, `${name}.json`) }, 'lazy schema'),
       event('call_mcp_tool', {
         ServerName: 'agyrs_agyrs', ToolName: name, Arguments: { cwd: workspace, ...remainingDefault[name].inputs },

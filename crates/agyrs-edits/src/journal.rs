@@ -1,6 +1,7 @@
 //! Session-scoped checkpoint history. Full byte hashes protect manual edits, including encoding changes.
 mod actions;
 mod capture;
+pub mod delta;
 mod external;
 mod recorded;
 mod registry;
@@ -34,6 +35,7 @@ pub(crate) use registry::{CheckpointScope, resolve_scope};
 pub(crate) use registry::{cleanup_test_workspace_checkpoints, has_active_checkpoints};
 pub use registry::{
     close_checkpoint_session, has_ephemeral_checkpoints, register_workspace_session,
+    resolve_session_id,
 };
 #[cfg(test)]
 pub(in crate::journal) use registry::{evict_scope_from_registry, with_session_in};

@@ -255,6 +255,16 @@ fn parse_verify_spec_json(
     max_bytes: usize,
 ) -> Result<Option<VerifySpec>, ToolOutput> {
     let top_verify_cwd = parse_opt_non_empty_cwd(obj, "verify_cwd", "verify_cwd", max_bytes)?;
+    let record = match obj.get("verify_record") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(record)) => *record,
+        _ => {
+            return Err(validation_example_err(
+                "'verify_record' must be a boolean.",
+                max_bytes,
+            ));
+        }
+    };
     let shell = match obj.get("verify_shell") {
         None | Some(Value::Null) => None,
         Some(v) => Some(match v.as_str() {
@@ -270,7 +280,7 @@ fn parse_verify_spec_json(
         }),
     };
     let parsed = match obj.get("verify") {
-        None | Some(Value::Null) if shell.is_some() || foreground_wait_ms.is_some() => {
+        None | Some(Value::Null) if shell.is_some() || foreground_wait_ms.is_some() || record => {
             return Err(validation_example_err(
                 "Verification options require a verify command.",
                 max_bytes,
@@ -284,6 +294,7 @@ fn parse_verify_spec_json(
             ));
         }
         Some(Value::String(s)) => Some(VerifySpec {
+            record,
             shell,
             foreground_wait_ms,
             command: s.clone(),
@@ -319,6 +330,7 @@ fn parse_verify_spec_json(
                 ),
             };
             Some(VerifySpec {
+                record,
                 shell,
                 foreground_wait_ms,
                 command: cmd,
@@ -594,6 +606,12 @@ pub(crate) fn prepare_request_batch(
         }
     }
     if let Some(ms) = request.verify.as_ref().and_then(|v| v.foreground_wait_ms) {
+        if request.verify.as_ref().is_some_and(|spec| spec.record) {
+            return Err(validation_example_err(
+                "verify_record requires synchronous verification.",
+                max_bytes,
+            ));
+        }
         if !(1..=MAX_VERIFY_TIMEOUT_MS).contains(&ms) {
             return Err(validation_example_err(
                 &format!(

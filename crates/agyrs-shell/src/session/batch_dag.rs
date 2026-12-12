@@ -27,7 +27,7 @@ pub(crate) const DAG_TOTAL_OUT_ENV_CAP_BYTES: usize = 24_576;
 pub(crate) struct ValidatedDag {
     pub(crate) after: Vec<Vec<usize>>,
     pub(crate) after_any: Vec<Vec<usize>>,
-    pub(crate) has_dependents: Vec<bool>,
+    pub(crate) inputs: Vec<Vec<usize>>,
 }
 
 /// Only small text stays in the scheduler after a producer settles.
@@ -188,9 +188,10 @@ fn resolve_dep_list(
     let Some(entries) = raw else {
         return Ok(Vec::new());
     };
-    if entries.is_empty() || entries.len() >= MAX_BATCH_COMMANDS {
+    let minimum = usize::from(field != "inputs");
+    if entries.len() < minimum || entries.len() >= MAX_BATCH_COMMANDS {
         return Err(format!(
-            "commands[{index}]: {field} must contain 1 to {} entries.",
+            "commands[{index}]: {field} must contain {minimum} to {} entries.",
             MAX_BATCH_COMMANDS - 1
         ));
     }
@@ -220,28 +221,24 @@ fn resolve_dep_list(
     Ok(resolved)
 }
 
-/// Validate `id`, `after`, `after_any`, and `raw_file` declarations across a batch and run Kahn cycle detection.
+fn legacy_input_referenced(item: &BatchCommandItem, id: &str) -> bool {
+    let output = format!("OUT_{id}");
+    let file = format!("FILE_{id}");
+    std::iter::once(item.command.as_str())
+        .chain(item.stdin.as_deref())
+        .flat_map(|text| text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_'))
+        .any(|word| word.eq_ignore_ascii_case(&output) || word.eq_ignore_ascii_case(&file))
+}
+
 pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<ValidatedDag, String> {
     let n = items.len();
     for (idx, item) in items.iter().enumerate() {
         if item.raw_file == Some(true) && item.id.is_none() {
             return Err(format!(
-                "commands[{idx}]: raw_file requires 'id' and at least one downstream dependent referencing it via 'after' or 'after_any'."
+                "commands[{idx}]: raw_file requires 'id' and at least one downstream dependent."
             ));
         }
     }
-    let has_dag = items
-        .iter()
-        .any(|it| it.id.is_some() || it.after.is_some() || it.after_any.is_some());
-
-    if !has_dag {
-        return Ok(ValidatedDag {
-            after: vec![Vec::new(); n],
-            after_any: vec![Vec::new(); n],
-            has_dependents: vec![false; n],
-        });
-    }
-
     let mut id_map: HashMap<String, (usize, String)> = HashMap::with_capacity(n);
     for (idx, item) in items.iter().enumerate() {
         let Some(ref id) = item.id else {
@@ -264,11 +261,11 @@ pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<Validated
     let mut after_any = Vec::with_capacity(n);
     let mut dependents = vec![Vec::new(); n];
     let mut in_degree = vec![0usize; n];
-    let mut has_dependents = vec![false; n];
+    let mut inputs = Vec::with_capacity(n);
 
     for (idx, item) in items.iter().enumerate() {
         let req_deps = resolve_dep_list(item.after.as_deref(), idx, "after", &id_map)?;
-        let any_deps = resolve_dep_list(item.after_any.as_deref(), idx, "after_any", &id_map)?;
+        let mut any_deps = resolve_dep_list(item.after_any.as_deref(), idx, "after_any", &id_map)?;
         for &u in &any_deps {
             if req_deps.contains(&u) {
                 let dep_name = items[u].id.as_deref().unwrap_or("?");
@@ -277,15 +274,51 @@ pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<Validated
                 ));
             }
         }
+        let sources = if item.inputs.is_some() {
+            resolve_dep_list(item.inputs.as_deref(), idx, "inputs", &id_map)?
+        } else {
+            req_deps
+                .iter()
+                .chain(&any_deps)
+                .copied()
+                .filter(|&source| {
+                    items[source]
+                        .id
+                        .as_deref()
+                        .is_some_and(|id| legacy_input_referenced(item, id))
+                })
+                .collect()
+        };
+        for &source in &sources {
+            if !req_deps.contains(&source) && !any_deps.contains(&source) {
+                any_deps.push(source);
+            }
+        }
+        if item.finally == Some(true) {
+            if !req_deps.is_empty() {
+                return Err(format!(
+                    "commands[{idx}]: finally cannot require success via after."
+                ));
+            }
+            for (source, upstream) in items.iter().enumerate() {
+                if upstream.finally != Some(true) && !any_deps.contains(&source) {
+                    any_deps.push(source);
+                }
+            }
+            if any_deps.is_empty() {
+                return Err(format!(
+                    "commands[{idx}]: finally requires a non-final node."
+                ));
+            }
+        }
         in_degree[idx] = req_deps.len() + any_deps.len();
-        for &u in &req_deps {
-            dependents[u].push(idx);
-            has_dependents[u] = true;
+        for &source in req_deps.iter().chain(&any_deps) {
+            if items[source].finally == Some(true) {
+                return Err(format!("commands[{idx}]: cannot depend on a finally node."));
+            }
+            dependents[source].push(idx);
         }
-        for &u in &any_deps {
-            dependents[u].push(idx);
-            has_dependents[u] = true;
-        }
+        inputs.push(sources);
         after.push(req_deps);
         after_any.push(any_deps);
     }
@@ -325,10 +358,10 @@ pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<Validated
     }
 
     for (idx, item) in items.iter().enumerate() {
-        if item.raw_file == Some(true) && !has_dependents[idx] {
+        if item.raw_file == Some(true) && dependents[idx].is_empty() {
             let id = item.id.as_deref().unwrap_or("?");
             return Err(format!(
-                "commands[{idx}]: raw_file has no effect because no downstream command depends on '{id}' via 'after' or 'after_any'."
+                "commands[{idx}]: raw_file has no effect because no downstream command depends on '{id}'."
             ));
         }
     }
@@ -336,7 +369,7 @@ pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<Validated
     Ok(ValidatedDag {
         after,
         after_any,
-        has_dependents,
+        inputs,
     })
 }
 
@@ -354,7 +387,7 @@ pub(crate) fn materialize_dep_env(
             continue;
         };
         let Some(ref out) = outputs[u] else {
-            continue;
+            return Err(format!("No complete stdout for dependency '{id}'."));
         };
         let out = out.as_ref().map_err(String::clone)?;
         let inline = out
@@ -460,19 +493,13 @@ impl DagScheduler {
 
     pub(crate) fn build_dep_env(&self, idx: usize) -> Result<Vec<(String, String)>, String> {
         let item = &self.items[idx];
-        let deps: Vec<usize> = item
-            .after
-            .iter()
-            .chain(item.after_any.iter())
-            .copied()
-            .collect();
         let outputs = self.state.lock().outputs.clone();
-        materialize_dep_env(&deps, &outputs, &self.items, &mut self.spill.lock())
+        materialize_dep_env(&item.inputs, &outputs, &self.items, &mut self.spill.lock())
     }
 
     pub(super) fn capture_for(&self, idx: usize) -> Option<DagCapture> {
         let item = &self.items[idx];
-        if !item.has_dependents {
+        if !item.capture_stdout {
             return None;
         }
         Some(DagCapture {
@@ -521,7 +548,7 @@ pub(crate) async fn build_node_dep_env(
         return Ok(Vec::new());
     };
     let item = &scheduler.items[idx];
-    if item.after.is_empty() && item.after_any.is_empty() {
+    if item.inputs.is_empty() {
         return Ok(Vec::new());
     }
     let scheduler = Arc::clone(scheduler);

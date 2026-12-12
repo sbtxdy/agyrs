@@ -127,6 +127,7 @@ fn take_edit_value(
                 | "--verify"
                 | "--verify-cwd"
                 | "--verify-shell"
+                | "--verify-record"
                 | "--verify-foreground-wait-ms"
                 | "--verify-timeout-ms"
                 | "--max-verify-chars"
@@ -161,6 +162,7 @@ async fn prepare_apply_cli(
     let mut verify_cmd: Option<String> = None;
     let mut verify_shell = None;
     let mut verify_foreground_wait_ms = None;
+    let mut verify_record = None;
     let mut verify_cwd: Option<String> = None;
     let mut verify_timeout_ms: Option<u64> = None;
     let mut max_verify_chars: Option<usize> = None;
@@ -246,6 +248,7 @@ async fn prepare_apply_cli(
                 verify_cwd = Some(raw);
             }
             "--verify-shell" => verify_shell = Some(take_value(args, &mut i, inline_val, flag)?),
+            "--verify-record" => verify_record = Some(parse_inline_bool_flag(flag, inline_val)?),
             "--verify-foreground-wait-ms" => {
                 verify_foreground_wait_ms = Some(take_int_flag(
                     args,
@@ -310,6 +313,9 @@ async fn prepare_apply_cli(
     }
     if let Some(ms) = verify_foreground_wait_ms {
         ipc_payload.insert("verify_foreground_wait_ms".into(), json!(ms));
+    }
+    if let Some(record) = verify_record {
+        ipc_payload.insert("verify_record".into(), json!(record));
     }
     let verify_present = verify_cmd.is_some()
         || verify_cwd.is_some()

@@ -126,6 +126,7 @@ pub enum VerifyShell {
 
 #[derive(Debug, Clone)]
 pub struct VerifySpec {
+    pub record: bool,
     pub shell: Option<VerifyShell>,
     pub foreground_wait_ms: Option<u64>,
     pub command: String,

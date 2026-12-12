@@ -24,7 +24,9 @@ fn prep_item(id: Option<&str>, after: Vec<usize>, after_any: Vec<usize>) -> Prep
         filter: None,
         after,
         after_any,
-        has_dependents: true,
+        capture_stdout: true,
+        inputs: vec![],
+        finally: false,
         raw_file: false,
     }
 }
@@ -102,7 +104,6 @@ fn validates_dag_ids_references_disjointness_and_cycles() {
     let cyc_err = validate_dag_graph(&cyc3).unwrap_err();
     assert!(cyc_err.contains("cycle") && cyc_err.contains("a"));
 
-    // 6. Valid diamond DAG deduplicates repeated entries & sets has_dependents
     let diamond = vec![
         cmd_item(Some("a"), None, None),
         cmd_item(Some("b"), Some(vec!["a", "a"]), None),
@@ -113,7 +114,7 @@ fn validates_dag_ids_references_disjointness_and_cycles() {
     assert_eq!(val.after[1], vec![0]);
     assert_eq!(val.after_any[2], vec![0]);
     assert_eq!(val.after[3], vec![1, 2]);
-    assert_eq!(val.has_dependents, vec![true, true, true, false]);
+    assert!(val.inputs.iter().all(Vec::is_empty));
 }
 
 proptest! {
@@ -242,7 +243,7 @@ fn materialize_dep_env_honors_inline_spill_total_cap_nul_strip_and_drop_cleanup(
 }
 
 #[test]
-fn dag_capture_rejects_incomplete_retention_for_after_and_after_any() {
+fn dag_capture_rejects_incomplete_retention_only_for_data_edges() {
     use crate::output::ChannelConfig;
     let ch = OutputChannel::with_config(ChannelConfig {
         memory_cap: 4,
@@ -257,8 +258,16 @@ fn dag_capture_rejects_incomplete_retention_for_after_and_after_any() {
         let request = crate::session::batch::BatchRequest {
             commands: vec![
                 producer,
-                cmd_item(None, Some(vec!["src"]), None),
+                BatchCommandItem {
+                    inputs: Some(vec!["src".to_owned()]),
+                    ..cmd_item(None, Some(vec!["src"]), None)
+                },
+                BatchCommandItem {
+                    command: "cat \"$FILE_src\"".to_owned(),
+                    ..cmd_item(None, None, Some(vec!["src"]))
+                },
                 cmd_item(None, None, Some(vec!["src"])),
+                cmd_item(None, Some(vec!["src"]), None),
             ],
             ..Default::default()
         };
@@ -276,8 +285,37 @@ fn dag_capture_rejects_incomplete_retention_for_after_and_after_any() {
                 "{err}"
             );
         }
+        for idx in [3, 4] {
+            assert!(scheduler.build_dep_env(idx).unwrap().is_empty());
+        }
         assert!(scheduler.spill.lock().dir_path().is_none());
     }
+}
+
+#[test]
+fn validates_data_and_cleanup_edges_before_dispatch() {
+    let request = |commands| {
+        let request = serde_json::from_value(serde_json::json!({"commands":commands})).unwrap();
+        crate::session::prepare_batch_items(&request)
+    };
+    for commands in [
+        serde_json::json!([{"command":"true","inputs":["absent"]}]),
+        serde_json::json!([{"command":"true","finally":true}]),
+        serde_json::json!([{"id":"one","command":"true","inputs":["two"]}, {"id":"two","command":"true","after":["one"]}]),
+        serde_json::json!([{"id":"one","command":"true","finally":true}, {"command":"true","after_any":["one"]}]),
+        serde_json::json!([{"id":"one","command":"true"}, {"command":"true","finally":true,"after":["one"]}]),
+    ] {
+        assert!(request(commands).is_err());
+    }
+    let items = request(serde_json::json!([
+        {"command":"true","finally":true},
+        {"id":"one","command":"true"},
+        {"command":"echo $OUT_one", "inputs":[], "after_any":["one"]}
+    ]))
+    .unwrap();
+    assert_eq!(items[0].after_any, [1, 2]);
+    assert!(!items[1].capture_stdout);
+    assert!(items[2].inputs.is_empty());
 }
 
 #[test]
@@ -444,7 +482,7 @@ proptest! {
         for v in 0..node_count {
             for &u in validated.after[v].iter().chain(validated.after_any[v].iter()) {
                 prop_assert!(u < v);
-                prop_assert!(validated.has_dependents[u]);
+                prop_assert!(validated.inputs[v].is_empty());
                 in_deg[v] += 1;
                 adj[u].push(v);
             }

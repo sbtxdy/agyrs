@@ -9,6 +9,92 @@ fn read(ws: &TempWorkspace, args: Value) -> ToolOutput {
 }
 
 #[test]
+fn since_rev_scopes_snapshots_and_guards_unchanged_and_non_function_edits() {
+    let first = TempWorkspace::new("since-a");
+    let second = TempWorkspace::new("since-b");
+    let source = "pub fn same() -> usize { 1 }\n";
+    let rev = content_rev(source);
+    first.write("lib.rs", &source.replace('\n', "\r\n"));
+    second.write("lib.rs", source);
+    let request = json!({"slices":[{"path":"lib.rs"}],"since_rev":rev,"session_id":"alpha"});
+    let missing = read(&first, request.clone());
+    assert!(missing.is_error && missing.text.contains("baseline unavailable"));
+    let initial = read(
+        &first,
+        json!({"slices":[{"path":"lib.rs","line":1}],"session_id":"alpha"}),
+    );
+    assert!(!initial.is_error, "{}", initial.text);
+    let unchanged = read(&first, request.clone());
+    assert!(unchanged.text.contains("Unchanged"), "{}", unchanged.text);
+    assert!(read(&second, request.clone()).is_error);
+    let mut other = request.clone();
+    other["session_id"] = json!("beta");
+    assert!(read(&first, other).is_error);
+    first.write("lib.rs", &format!("// comment\n{source}"));
+    let partial = read(&first, request);
+    assert!(
+        partial.text.contains("[partial]") && !partial.text.contains("Unchanged"),
+        "{}",
+        partial.text
+    );
+    assert_eq!(partial.structured_content.unwrap()["complete"], false);
+}
+
+#[test]
+fn since_rev_pages_only_changed_functions_and_rejects_stale_cursors() {
+    let ws = TempWorkspace::new("since-diff");
+    let source = "pub fn same() {}\npub fn gone() {}\npub fn changed() { old(); }\n";
+    ws.write("lib.rs", source);
+    let initial = read(
+        &ws,
+        json!({"slices":[{"path":"lib.rs","symbol":"same"}],"session_id":"alpha"}),
+    );
+    assert!(!initial.is_error, "{}", initial.text);
+    let updated = format!(
+        "pub fn added() {{}}\npub fn same() {{}}\npub fn changed() {{ println!(\"{}\"); }}\n",
+        "汉🚀".repeat(200)
+    );
+    ws.write("lib.rs", &updated);
+    let query =
+        json!({"slices":[{"path":"lib.rs","since_rev":content_rev(source)}],"session_id":"alpha"});
+    let full = read(&ws, query.clone());
+    assert!(
+        full.text.contains("-pub fn gone")
+            && full.text.contains("+pub fn added")
+            && full.text.contains("-pub fn changed")
+            && !full.text.contains("fn same"),
+        "{}",
+        full.text
+    );
+    let mut next = query;
+    let mut joined = String::new();
+    for _ in 0..16 {
+        next["max_chars"] = json!(100);
+        let page = read(&ws, next.clone());
+        assert!(!page.is_error, "{}", page.text);
+        joined.push_str(&page.text);
+        let metadata = page.structured_content.unwrap();
+        if metadata["complete"] == true {
+            break;
+        }
+        next = metadata["cursor"]["arguments"].clone();
+        assert_eq!(next["session_id"], "alpha");
+        assert_eq!(next["slices"][0]["expected_rev"], content_rev(&updated));
+    }
+    assert_eq!(joined, full.text);
+    ws.write("lib.rs", "fn now() {}\n");
+    let stale = read(&ws, next);
+    assert!(stale.is_error && stale.text.contains("stale cursor"));
+    for invalid in [
+        json!({"slices":[{"path":"lib.rs","since_rev":"invalid"}]}),
+        json!({"slices":[{"path":"lib.rs","since_rev":content_rev(source),"line":1}]}),
+        json!({"slices":[{"path":"lib.rs"},{"path":"lib.rs"}],"since_rev":content_rev(source)}),
+    ] {
+        assert!(parse_read_slices_from_json(&invalid).is_err());
+    }
+}
+
+#[test]
 fn cursor_guards_every_window_and_resumes_clipped_unicode() {
     let ws = TempWorkspace::new("read-continued");
     let long = "😀汉e".repeat(400);

@@ -52,6 +52,113 @@ async fn real_git_bash_guard() -> Option<tokio::sync::SemaphorePermit<'static>> 
 }
 
 #[tokio::test]
+async fn native_exec_blocks_risky_argv_before_lookup_and_audits_rejections() {
+    let audit = std::env::temp_dir().join(format!("agyrs-native-{}.jsonl", Uuid::new_v4()));
+    let service = ExecutionService::with_config(ExecutionServiceConfig {
+        workspace: Arc::new(StaticWorkspaceProvider::new(std::env::temp_dir())),
+        audit_target: AuditTarget::Path(audit.clone()),
+        read_only_dirs: vec![std::env::temp_dir().join("protected space")],
+        ..Default::default()
+    });
+    for (program, args) in [
+        ("git.exe", vec!["-C", "two words", "push", "audit-marker"]),
+        ("git.exe", vec!["reset", "--hard"]),
+        (r"git.exe\.", vec!["reset", "--hard"]),
+        ("rm.exe", vec!["-rf", "path"]),
+        ("cp.exe", vec!["file", "protected space/file"]),
+        ("cmd.exe", vec!["/c", "echo noop"]),
+        ("powershell.exe", vec!["-Command", "echo noop"]),
+    ] {
+        let request = OneShotExecInput {
+            program: Some(format!(r"C:\missing-agyrs-program\{program}")),
+            args: Some(args.into_iter().map(str::to_owned).collect()),
+            ..Default::default()
+        }
+        .into_execute_request()
+        .unwrap();
+        let out = service
+            .execute(request, CancellationToken::new(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(out["error_code"], "HOST_APPROVAL_REQUIRED", "{out}");
+        assert!(out["audit_id"].is_string());
+    }
+    service.close().await;
+    let text = std::fs::read_to_string(&audit).unwrap();
+    assert!(text.contains("native") && text.contains("HOST_APPROVAL_REQUIRED"));
+    assert!(!text.contains("audit-marker"));
+    std::fs::remove_file(audit).unwrap();
+}
+
+#[tokio::test]
+async fn native_exec_preserves_windows_argv_exit_logs_timeout_and_cancel() {
+    let Ok(executable) =
+        crate::env::detect_python(false, Duration::from_secs(3), CancellationToken::new()).await
+    else {
+        let _ = crate::shared::require_env_test("native argv test: Python unavailable");
+        return;
+    };
+    let service = test_service(std::env::temp_dir());
+    let request = |script: &str| {
+        OneShotExecInput {
+            program: Some(executable.to_string_lossy().into_owned()),
+            args: Some(vec!["-c".into(), script.into()]),
+            ..Default::default()
+        }
+        .into_execute_request()
+        .unwrap()
+    };
+    let values = ["", "a b", "汉字💡", r#"say \"x\""#, "a b\\", "|;$*%", "\t"];
+    let mut echo = request("import sys,json; print(json.dumps(sys.argv[1:])); sys.exit(7)");
+    echo.native_args
+        .as_mut()
+        .unwrap()
+        .extend(values.map(str::to_owned));
+    let run = |request| service.execute(request, CancellationToken::new(), None, None);
+    let output = run(echo).await.unwrap();
+    assert_eq!(output["exit_code"], 7, "{output}");
+    assert_eq!(
+        serde_json::from_str::<Value>(output["stdout"].as_str().unwrap()).unwrap(),
+        json!(values)
+    );
+    let mut long = request("print('z' * 4096)");
+    long.one_shot = false;
+    long.options.max_output_bytes = Some(128);
+    let logged = run(long).await.unwrap();
+    assert_eq!(logged["truncated"], true, "{logged}");
+    let log_id = logged["log_id"].as_str().unwrap();
+    assert!(service.jobs().get_log(log_id).is_some());
+    let sensitive = request("print('TOKEN=' + 'native-marker' * 3)");
+    let preview = run(sensitive).await.unwrap();
+    assert!(!preview.to_string().contains("native-marker"));
+    assert!(preview["stdout"].as_str().unwrap().contains("[REDACTED]"));
+    let mut slow = request("import time; time.sleep(15)");
+    slow.timeout_ms = Some(1_000);
+    let timed = run(slow.clone()).await.unwrap();
+    assert_eq!(timed["killed_by"], "timeout", "{timed}");
+    slow.timeout_ms = Some(10_000);
+    let cancel = CancellationToken::new();
+    let signal = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        cancel.cancel();
+    };
+    let (cancelled, ()) = tokio::join!(service.execute(slow, cancel.clone(), None, None), signal);
+    let cancelled = cancelled.unwrap();
+    assert_eq!(cancelled["killed_by"], "kill", "{cancelled}");
+    assert!(cancelled["job_id"].is_null());
+    let mut background = request("import time; time.sleep(15)");
+    background.one_shot = false;
+    background.foreground_wait_ms = Some(300);
+    let handed_off = run(background).await.unwrap();
+    assert_eq!(handed_off["still_running"], true, "{handed_off}");
+    let id = handed_off["job_id"].as_str().unwrap();
+    let job = service.jobs().get_job(id).unwrap();
+    assert_eq!(job.runtime, crate::exec::Runtime::Native);
+    assert!(!job.command.contains("time.sleep"));
+    service.close().await;
+}
+
+#[tokio::test]
 async fn real_git_bash_foreground_completion_and_timeout_handoff() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;
@@ -2432,6 +2539,11 @@ print(os.environ['OUT_{id}'])"
                     producer("b", "stderr"),
                     reader("a"),
                     reader("b"),
+                    BatchCommandItem {
+                        command: "print('still ran')".into(),
+                        after_any: Some(vec!["a".into()]),
+                        ..Default::default()
+                    },
                 ],
                 shell: Some(crate::exec::Runtime::Python),
                 ..Default::default()
@@ -2445,6 +2557,7 @@ print(os.environ['OUT_{id}'])"
     assert_eq!(batch["results"][0]["exit_code"], 0, "{batch}");
     assert_eq!(batch["results"][1]["exit_code"], 0, "{batch}");
     assert_eq!(batch["results"][2]["error_code"], "EXEC_FAILED", "{batch}");
+    assert_eq!(batch["results"][4]["exit_code"], 0, "{batch}");
     assert!(
         batch["results"][2]["hint"]
             .as_str()
@@ -2457,6 +2570,61 @@ print(os.environ['OUT_{id}'])"
         "{batch}"
     );
     svc.close().await;
+}
+
+#[tokio::test]
+async fn dag_inputs_require_complete_output_but_finally_survives_fail_fast() {
+    let Some(_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let service = test_service(std::env::temp_dir());
+    let request: BatchRequest = serde_json::from_value(json!({
+        "commands": [
+            {"command":"printf clean", "finally":true},
+            {"id":"source", "command":"printf partial; exit 3"},
+            {"command":"printf '%s' \"$OUT_source\"", "inputs":["source"]},
+            {"command":"printf skipped", "after":["source"]},
+            {"command":"printf '%s' \"$OUT_source\"", "inputs":["source"], "finally":true}
+        ],
+        "concurrency":1,
+        "fail_fast":true
+    }))
+    .unwrap();
+    let run = |request| service.execute_batch(request, CancellationToken::new(), None, None);
+    let fast = run(request.clone()).await.unwrap();
+    assert_eq!(fast["results"][0]["stdout"], "clean", "{fast}");
+    assert_eq!(
+        fast["results"][2]["error_code"], "BATCH_FAIL_FAST",
+        "{fast}"
+    );
+    assert_eq!(fast["results"][4]["stdout"], "partial", "{fast}");
+    let mut slow = request.clone();
+    slow.fail_fast = Some(false);
+    slow.commands[1].command = "printf partial; sleep 10".into();
+    slow.commands[1].timeout_ms = Some(1_000);
+    slow.commands[0].finally = None;
+    slow.commands[0].after_any = Some(vec!["source".into()]);
+    let timed = run(slow).await.unwrap();
+    assert_eq!(timed["results"][0]["stdout"], "clean", "{timed}");
+    assert_eq!(timed["results"][1]["timed_out"], true, "{timed}");
+    for index in [2, 4] {
+        assert_eq!(
+            timed["results"][index]["error_code"], "EXEC_FAILED",
+            "{timed}"
+        );
+    }
+    assert_eq!(
+        timed["results"][3]["error_code"], "BATCH_DEP_FAILED",
+        "{timed}"
+    );
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    let cancelled = service
+        .execute_batch(request, cancel, None, None)
+        .await
+        .unwrap();
+    assert_eq!(cancelled["not_started"], 5, "{cancelled}");
+    service.close().await;
 }
 
 #[tokio::test]

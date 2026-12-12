@@ -181,6 +181,8 @@ impl EditServices {
         &self,
         command: &str,
         cwd: &Path,
+        record: bool,
+        session_id: Option<&str>,
         config: agyrs_verify::StandaloneVerifyConfig,
     ) -> ToolOutput {
         if !self.command_execution_allowed {
@@ -189,13 +191,27 @@ impl EditServices {
                     .to_string(),
             );
         }
-        if let Some(bound) = &self.backend {
-            return agyrs_verify::runner::run_standalone_verify_with(
-                command,
-                cwd,
-                config,
-                async |command, cwd, timeout_ms, max_bytes| {
-                    bound
+        if !record && self.backend.is_none() {
+            return agyrs_verify::run_standalone_verify(command, cwd, config).await;
+        }
+        let mut receipt = None;
+        let mut out = agyrs_verify::runner::run_standalone_verify_with(
+            command,
+            cwd,
+            config,
+            async |command, cwd, timeout_ms, max_bytes| {
+                let capture = if record {
+                    Some(
+                        agyrs_edits::verify_delta::Recording::begin(
+                            cwd, session_id, command, "bash", cwd,
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                };
+                let (executed, truncated) = if let Some(bound) = &self.backend {
+                    let result = bound
                         .backend
                         .run_verify(
                             agyrs_edits::VerifyRequest {
@@ -211,13 +227,37 @@ impl EditServices {
                             true,
                             bound.cancel.clone(),
                         )
-                        .await
-                        .executed
-                },
-            )
-            .await;
+                        .await;
+                    (result.executed, result.capture_truncated)
+                } else {
+                    (
+                        agyrs_verify::execute_and_prepare_verify(
+                            command, cwd, timeout_ms, max_bytes,
+                        )
+                        .await,
+                        false,
+                    )
+                };
+                if let Some(capture) = capture {
+                    receipt = Some(match capture {
+                        Ok(handle) => {
+                            handle
+                                .finish(agyrs_verify::delta::observe(&executed, truncated))
+                                .await
+                        }
+                        Err(err) => Err(err),
+                    });
+                }
+                executed
+            },
+        )
+        .await;
+        if let Some(receipt) = receipt {
+            let status = receipt.unwrap_or_else(|_| "unavailable".to_owned());
+            out.text.insert_str(0, &format!("verify_delta: {status}\n"));
+            out = agyrs_core::budget::clamp_output_to_bytes(out, config.max_bytes);
         }
-        agyrs_verify::run_standalone_verify(command, cwd, config).await
+        out
     }
 
     pub(crate) async fn apply_request(
@@ -301,6 +341,8 @@ mod tests {
             .standalone_verify(
                 "echo should_not_run",
                 &std::env::temp_dir(),
+                false,
+                None,
                 agyrs_verify::StandaloneVerifyConfig::default(),
             )
             .await;

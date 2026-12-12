@@ -38,6 +38,8 @@ const DEFAULT_UNIFIED_TOOLS = [
   "quick_outline",
   "read_slices",
   "rename_symbol",
+  "trace",
+  "verify_delta",
 ];
 const DEFAULT_CODE_TOOLS = [
   "analyze",
@@ -49,6 +51,7 @@ const DEFAULT_CODE_TOOLS = [
   "quick_outline",
   "read_slices",
   "rename_symbol",
+  "trace",
 ];
 const LIFECYCLE_HOOKS = [
   ["agyrs-snapshot", "SessionStart", "session-start"],
@@ -352,7 +355,8 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
     if (!Array.isArray(tools) || !tools.length) throw new Error("tools/list returned no tools");
     if (!hasExplicitTools && !readOnly) {
       const actualNames = tools.map((entry) => entry.name).sort(ordinalCompare);
-      const expectedNames = profile === "code" ? DEFAULT_CODE_TOOLS : profile === "all" ? DEFAULT_UNIFIED_TOOLS : null;
+      const expectedNames = profile === "code+verify" ? [...DEFAULT_CODE_TOOLS, "verify_delta"]
+        : profile === "code" ? DEFAULT_CODE_TOOLS : profile === "all" ? DEFAULT_UNIFIED_TOOLS : null;
       if (expectedNames && JSON.stringify(actualNames) !== JSON.stringify(expectedNames)) {
         throw new Error(`Expected ${expectedNames.length} default ${profile} tools [${expectedNames.join(", ")}], got [${actualNames.join(", ")}]`);
       }

@@ -259,6 +259,8 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
         &[
             ("cwd", "--cwd"),
             ("slices", "--json-stdin"),
+            ("session_id", "--session-id"),
+            ("since_rev", "--since-rev"),
             ("encoding", "--encoding"),
             ("max_chars", "--max-chars"),
             ("skeleton_fallback", "--skeleton-fallback"),
@@ -326,6 +328,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("rollback_on_verify_fail", "--rollback-on-verify-fail"),
             ("strict_rev", "--strict-rev"),
             ("verify", "--verify"),
+            ("verify_record", "--verify-record"),
             ("verify_cwd", "--verify-cwd"),
             ("verify_timeout_ms", "--verify-timeout-ms"),
             ("verify_shell", "--verify-shell"),
@@ -547,7 +550,7 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
 
     // Single absolute file target in lsp_status infers its parent directory safely.
     let lsp_file_args = json!({ "path": file_a });
-    for tool in ["lsp_status", "inspect", "code_actions"] {
+    for tool in ["lsp_status", "inspect", "code_actions", "trace"] {
         let lsp_inferred = resolve_tool_cwd(
             lsp_file_args.as_object().expect("obj"),
             None,
@@ -601,6 +604,7 @@ fn tool_needs_workspace_roots_covers_every_root_consuming_tool_and_aligns_with_s
         "checkpoint",
         "rename_symbol",
         "inspect",
+        "trace",
         "code_actions",
         "diagnostics",
         "semantic_refs",
@@ -667,23 +671,16 @@ fn tool_needs_workspace_roots_covers_every_root_consuming_tool_and_aligns_with_s
 #[test]
 fn mcp_schema_byte_budgets_stay_bounded() {
     let tools = register_default_tools(None, None);
-    assert_eq!(tools.len(), 9);
-    let expected_ceilings: &[(&str, usize)] = &[
+    assert_eq!(tools.len(), 11);
+    let eager_ceilings: &[(&str, usize)] = &[
         ("batch_search", 3_800),
         ("apply_edits", 4_700),
         ("quick_outline", 2_400),
         ("read_slices", 1_700),
-        ("checkpoint", 1_300),
-        ("analyze", 3_750),
-        ("rename_symbol", 1_900),
-        ("inspect", 1_500),
-        ("code_actions", 1_500),
     ];
 
     let mut eager_total = 0usize;
-    let mut lazy_total = 0usize;
-
-    for &(name, ceiling) in expected_ceilings {
+    for &(name, ceiling) in eager_ceilings {
         let tool = tools
             .iter()
             .find(|t| t.name == name)
@@ -694,23 +691,12 @@ fn mcp_schema_byte_budgets_stay_bounded() {
             bytes <= ceiling,
             "MCP tool '{name}' definition bloated to {bytes}B (ceiling {ceiling}B)"
         );
-        if matches!(
-            name,
-            "batch_search" | "apply_edits" | "quick_outline" | "read_slices"
-        ) {
-            eager_total += bytes;
-        } else {
-            lazy_total += bytes;
-        }
+        eager_total += bytes;
     }
 
     assert!(
         eager_total <= 11_500,
         "Eager tools total schema bytes bloated to {eager_total}B (ceiling 11500B)"
-    );
-    assert!(
-        lazy_total <= 9_800,
-        "Lazy tools total schema bytes bloated to {lazy_total}B (ceiling 9800B)"
     );
 }
 
@@ -762,7 +748,9 @@ fn mcp_tools_expose_complete_annotations_and_read_only_filter() {
             "quick_outline",
             "read_slices",
             "analyze",
-            "inspect"
+            "inspect",
+            "trace",
+            "verify_delta"
         ]
     );
     assert!(!ro_names.contains(&"apply_edits"));

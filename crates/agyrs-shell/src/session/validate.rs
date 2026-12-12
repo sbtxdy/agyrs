@@ -22,27 +22,58 @@ pub struct JobStartReady {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OneShotExecInput {
-    pub command: String,
-    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
-    pub shell: Runtime,
+    pub command: Option<String>,
+    pub program: Option<String>,
+    pub args: Option<Vec<String>>,
+    pub shell: Option<Runtime>,
     pub cwd: Option<String>,
     pub stdin: Option<String>,
     pub timeout_ms: Option<u64>,
-    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
-    pub login: bool,
+    pub login: Option<bool>,
     #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     pub options: ExecOptions,
 }
 
 impl OneShotExecInput {
     /// Convert validated CLI stdin input into a unified [`ExecuteRequest`] with `one_shot: true`.
-    pub fn into_execute_request(self) -> ExecuteRequest {
-        ExecuteRequest {
-            command: self.command,
-            shell: self.shell,
+    pub fn into_execute_request(self) -> Result<ExecuteRequest, String> {
+        let (command, shell) = match (self.command, self.program, &self.args) {
+            (Some(command), None, None) => (command, self.shell.unwrap_or_default()),
+            (None, Some(program), Some(args)) => {
+                if self.shell.is_some() || self.login.is_some() {
+                    return Err("program/args cannot be combined with shell or login.".into());
+                }
+                if program.trim().is_empty()
+                    || program.contains('\0')
+                    || args.iter().any(|arg| arg.contains('\0'))
+                {
+                    return Err(
+                        "program must be nonempty; program/args must not contain NUL.".into(),
+                    );
+                }
+                let raw_units = program.encode_utf16().count()
+                    + args
+                        .iter()
+                        .map(|arg| 1 + arg.encode_utf16().count())
+                        .sum::<usize>();
+                if raw_units > crate::win32::MAX_WIN32_CMDLINE_UTF16 {
+                    return Err("program/args exceed the Windows command-line limit.".into());
+                }
+                (program, Runtime::Native)
+            }
+            _ => {
+                return Err(
+                    "Specify either command or program with args (use [] for none).".into(),
+                );
+            }
+        };
+        Ok(ExecuteRequest {
+            command,
+            native_args: self.args,
+            shell,
             cwd: self.cwd,
             stdin: self.stdin,
-            login: self.login,
+            login: self.login.unwrap_or_default(),
             timeout_ms: self.timeout_ms,
             foreground_wait_ms: None,
             options: self.options,
@@ -50,7 +81,7 @@ impl OneShotExecInput {
             ready: None,
             compact: None,
             one_shot: true,
-        }
+        })
     }
 }
 
@@ -59,6 +90,8 @@ impl OneShotExecInput {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ExecuteRequest {
     pub command: String,
+    #[serde(skip)]
+    pub(crate) native_args: Option<Vec<String>>,
     #[serde(default)]
     pub shell: Runtime,
     pub cwd: Option<String>,
@@ -103,6 +136,11 @@ pub(crate) fn validate_execute_request_with_cache(
     filter_cache: &mut HashMap<(String, bool), Regex>,
 ) -> Result<ValidatedExec, String> {
     validate_command_and_stdin(&req.command, req.stdin.as_deref())?;
+    if (req.shell == Runtime::Native) != req.native_args.is_some()
+        || (req.native_args.is_some() && req.effective_background())
+    {
+        return Err("Native argv requires foreground exec with program and args.".into());
+    }
     if req.login && !req.shell.supports_login() {
         return Err("login requires Bash.".to_string());
     }
@@ -200,6 +238,7 @@ mod tests {
             r#"{"command":"echo ok","shell":null,"cwd":null,"stdin":null,"timeout_ms":null,"login":null,"options":null}"#,
         )
         .expect("optional null fields must deserialize to defaults");
+        let with_nulls = with_nulls.into_execute_request().unwrap();
         assert_eq!(with_nulls.command, "echo ok");
         assert_eq!(with_nulls.shell, Runtime::Bash);
         assert_eq!(with_nulls.cwd, None);

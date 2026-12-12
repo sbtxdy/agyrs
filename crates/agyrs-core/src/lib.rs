@@ -246,6 +246,36 @@ pub struct AstBundle {
     pub imports: Vec<ImportedModule>,
 }
 
+#[derive(Debug, Default)]
+pub struct CallGraphFile {
+    pub functions: Vec<CallFunction>,
+    pub partial: bool,
+}
+
+#[derive(Debug)]
+pub struct CallFunction {
+    pub name: String,
+    pub owner: Option<String>,
+    pub line: usize,
+    pub byte_column0: usize,
+    pub calls: Vec<CallSite>,
+}
+
+#[derive(Debug)]
+pub struct CallSite {
+    pub name: String,
+    pub qualifier: Option<String>,
+    pub line: usize,
+    pub dispatch: CallDispatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallDispatch {
+    Direct,
+    Dynamic,
+    Macro,
+}
+
 /// Skeleton rendering style shared between `quick_outline`, `repo_map`, and `pack`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -261,6 +291,10 @@ pub enum SkeletonMode {
 pub trait AstAnalyzer: Send + Sync {
     fn is_supported_path(&self, path: &Path) -> bool;
     fn extract_symbols(&self, path: &Path, lines: &[&str]) -> Vec<OutlineSymbol>;
+
+    fn extract_call_graph(&self, _path: &Path, _source: &str) -> Option<CallGraphFile> {
+        None
+    }
 
     /// Extracts symbols directly from full file text without forcing a line-split + join round-trip.
     fn extract_symbols_from_str(&self, path: &Path, source: &str) -> Vec<OutlineSymbol> {

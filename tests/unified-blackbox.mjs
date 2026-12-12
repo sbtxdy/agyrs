@@ -21,7 +21,7 @@ const original = 'original\n'
 const edited = 'edited\n'
 const FULL_TOOLS_ARG = [
   '--tools',
-  'batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,rename_symbol,inspect,code_actions,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill',
+  'batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,rename_symbol,inspect,code_actions,trace,verify_delta,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill',
 ]
 
 async function connect(testContext, extraArgs = [], workspaceParent = tmpdir(), envOverrides = {}, clientName = 'unified-cross-engine') {
@@ -731,12 +731,70 @@ test('read-only shell guides advertise exactly the selected inspection tools', o
     }
   }
 })
-test('default profile exposes 12 model tools, 5 eager, and 2 guides; --profile code --read-only drops edit-shell guide', options, async t => {
+test('resident function diffs and static call paths remain available in read-only code mode', options, async t => {
+  const { client, dir } = await connect(t, ['--profile', 'code', '--read-only'], tmpdir(), { AGYRS_LSP_DISABLE: '1' })
+  const path = 'entry.rs'
+  const request = { cwd: dir, session_id: 'reader', slices: [{ path }] }
+  const source = 'fn start() { mid(); }\nfn mid() { end(); }\nfn end() {}\n'
+  writeFileSync(join(dir, path), source)
+  const initial = await call(client, 'read_slices', request)
+  const since_rev = text(initial).match(/\[rev:([0-9a-f]{12})\b/)?.[1]
+  assert.ok(since_rev, text(initial))
+  assert.match(text(await call(client, 'read_slices', { ...request, since_rev })), /Unchanged/)
+  const isolated = await call(client, 'read_slices', { ...request, since_rev, session_id: 'other' })
+  assert.equal(isolated.isError, true, text(isolated))
+  const trace = await call(client, 'trace', { cwd: dir, symbol: 'start', to: 'end' })
+  assert.match(text(trace), /\[static\][\s\S]*-> mid[\s\S]*-> end/)
+  writeFileSync(join(dir, path), source.replace('end();', 'start();'))
+  const diff = await call(client, 'read_slices', { ...request, since_rev })
+  assert.match(text(diff), /-fn mid[\s\S]*\+fn mid/)
+  assert.doesNotMatch(text(diff), /fn start|fn end/)
+})
+
+test('verify_delta compares only recorded evidence across CLI and MCP, bound to session and checkpoint', options, async t => {
+  const { client, dir, state } = await connect(t)
+  const scope = { cwd: dir, session_id: 'delta-test' }
+  const env = buildIsolatedEnv(state)
+  const run = (...args) => spawnSync(executable, args, { cwd: dir, env, encoding: 'utf8', windowsHide: true })
+  const command = 'node check.cjs'
+  writeFileSync(join(dir, 'check.cjs'), `
+    const before = require('fs').readFileSync('subject.txt', 'utf8').startsWith('original')
+    console.error('error[E01]: same\\n --> src/lib.rs:' + (before ? 1 : 2) + ':2')
+    console.error('error[E02]: ' + (before ? 'old' : 'new'))
+    process.exit(1)
+  `)
+  const first = run('verify', '--record', '--session-id', scope.session_id, '--', command)
+  assert.equal(first.status, 1, first.stdout + first.stderr)
+  assert.match(first.stderr, /verify_delta: [a-f0-9]+ failed/)
+  const initial = await call(client, 'verify_delta', scope)
+  assert.equal(initial.structuredContent?.state, 'first_run', text(initial))
+  assert.equal((await call(client, 'checkpoint', { ...scope, action: 'mark', label: 'start' })).isError, false)
+  const edited = await call(client, 'apply_edits', editRequest(dir, { ...scope, verify: command, verify_record: true }))
+  assert.equal(edited.isError, false, text(edited))
+  const delta = await call(client, 'verify_delta', { ...scope, checkpoint: 'start' })
+  assert.deepEqual(delta.structuredContent?.summary, { new: 1, resolved: 1, existing: 1, tests: 'unknown', complete: true }, text(delta))
+  const comparison = run('--profile', 'code+verify', 'verify-delta', '--baseline', initial.structuredContent.current, '--session-id', scope.session_id, '--json')
+  assert.equal(comparison.status, 0, comparison.stderr)
+  assert.deepEqual(JSON.parse(comparison.stdout).summary, delta.structuredContent.summary)
+  assert.equal((await call(client, 'verify_delta', { ...scope, session_id: 'different' })).structuredContent.summary, null)
+  writeFileSync(join(dir, 'subject.txt'), 'external')
+  assert.equal((await call(client, 'verify_delta', scope)).structuredContent.state, 'stale')
+  const restricted = await connect(t, ['--profile', 'code+verify'], tmpdir(), {}, 'codex-mcp-client')
+  const names = (await restricted.client.listTools()).tools.map(tool => tool.name)
+  assert.ok(names.includes('verify_delta') && !names.some(name => /^(exec|job_|verify$)/.test(name)))
+  const rejected = await call(restricted.client, 'verify_delta', { cwd: restricted.dir, command: 'echo nope' })
+  assert.equal(rejected.isError, true)
+  const disabled = await call(restricted.client, 'apply_edits', editRequest(restricted.dir, { verify: command, verify_record: true }))
+  assert.equal(disabled.isError, true)
+  assert.equal(readFileSync(join(restricted.dir, 'subject.txt'), 'utf8'), original)
+})
+
+test('default profile exposes 14 model tools, 5 eager, and 2 guides; --profile code --read-only drops edit-shell guide', options, async t => {
   const { client: defaultClient } = await connect(t)
   const listed = (await defaultClient.listTools()).tools
   assert.deepEqual(
     listed.map(tool => tool.name),
-    ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'checkpoint', 'analyze', 'rename_symbol', 'inspect', 'code_actions', 'exec', 'exec_batch', 'log_read'],
+    ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'checkpoint', 'analyze', 'rename_symbol', 'inspect', 'code_actions', 'trace', 'verify_delta', 'exec', 'exec_batch', 'log_read'],
   )
   assert.deepEqual(
     listed.filter(tool => tool._meta?.['anthropic/alwaysLoad'] === true).map(tool => tool.name),

@@ -18,6 +18,7 @@ fn wire_prefix(s: &str, content_budget: usize) -> &str {
 }
 
 pub(super) struct FileResult {
+    pub source: Option<std::sync::Arc<str>>,
     pub display: String,
     /// Absolute path and explicitly requested decoding for standalone continuations.
     pub encoded_source: Option<(String, String)>,

@@ -404,7 +404,7 @@ pub(super) fn write_new(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn write_atomic_file(dir: &Path, target_name: &str, bytes: &[u8]) -> io::Result<()> {
+pub(super) fn write_atomic_file(dir: &Path, target_name: &str, bytes: &[u8]) -> io::Result<()> {
     let seq = META_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!("{target_name}.tmp.{}-{seq}", std::process::id()));
     let mut file = OpenOptions::new().create_new(true).write(true).open(&tmp)?;

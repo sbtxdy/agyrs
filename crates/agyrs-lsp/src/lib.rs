@@ -12,6 +12,7 @@ mod transport;
 mod types;
 
 pub use client::code_actions::LspCodeAction;
+pub use client::hierarchy::{CallHierarchy, CallTarget};
 pub use client::inspection::{InspectionSite, LspInspection};
 pub use detect::{find_project_root, resolve_language_server};
 pub use manager::{LspManager, is_lsp_disabled};

@@ -1,0 +1,301 @@
+use super::{ReadSlicesRequest, TreeSitterAstAnalyzer, decode};
+use agyrs_core::budget::{
+    MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, slice_prefix_for_json_budget, slice_safe_chars,
+};
+use agyrs_core::encoding::RequestedEncoding;
+use agyrs_core::paths::{
+    canonicalize_best_effort, has_windows_ntfs_ads, resolve_checked_path, to_display_rel_path,
+};
+use agyrs_core::{AstAnalyzer, OutlineSymbol, ToolOutput, continuation, rev::content_rev};
+use parking_lot::Mutex;
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fmt::Write;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub(super) const FILE_CAP: usize = 512 * 1024;
+const CACHE_BYTES: usize = 16 * 1024 * 1024;
+const CACHE_ITEMS: usize = 128;
+const TTL: Duration = Duration::from_secs(30 * 60);
+
+struct Snapshot {
+    root: PathBuf,
+    session: String,
+    path: PathBuf,
+    rev: String,
+    source: Arc<str>,
+    created: Instant,
+}
+
+impl Snapshot {
+    fn matches(&self, root: &Path, session: &str, path: &Path, rev: &str) -> bool {
+        self.rev == rev && self.path == path && self.session == session && self.root == root
+    }
+}
+
+static RECENT: Mutex<VecDeque<Snapshot>> = Mutex::new(VecDeque::new());
+
+pub(super) fn remember(root: &Path, session: &str, path: &Path, rev: &str, source: Arc<str>) {
+    let mut history = RECENT.lock();
+    history
+        .retain(|entry| entry.created.elapsed() <= TTL && !entry.matches(root, session, path, rev));
+    let mut size = history
+        .iter()
+        .map(|entry| entry.source.len())
+        .sum::<usize>()
+        + source.len();
+    while size > CACHE_BYTES || history.len() >= CACHE_ITEMS {
+        let Some(expired) = history.pop_front() else {
+            return;
+        };
+        size -= expired.source.len();
+    }
+    history.push_back(Snapshot {
+        root: root.to_owned(),
+        session: session.to_owned(),
+        path: path.to_owned(),
+        rev: rev.to_owned(),
+        source,
+        created: Instant::now(),
+    });
+}
+
+fn baseline(root: &Path, session: &str, path: &Path, rev: &str) -> Result<Arc<str>, String> {
+    let history = RECENT.lock();
+    let Some(entry) = history
+        .iter()
+        .find(|item| item.matches(root, session, path, rev))
+    else {
+        return Err(format!(
+            "since_rev {rev}: baseline unavailable (missing or evicted). Read the file in this resident session first."
+        ));
+    };
+    if entry.created.elapsed() > TTL {
+        return Err(format!(
+            "since_rev {rev}: baseline expired. Read the file again."
+        ));
+    }
+    Ok(Arc::clone(&entry.source))
+}
+
+type Functions<'source> = BTreeMap<String, (usize, Vec<&'source str>)>;
+
+fn functions<'source>(path: &Path, text: &'source str) -> Result<Functions<'source>, String> {
+    let symbols = TreeSitterAstAnalyzer.extract_symbols_from_str(path, text);
+    let lines: Vec<_> = text.lines().collect();
+    let mut functions = BTreeMap::new();
+    let mut stack: Vec<(&OutlineSymbol, String)> =
+        symbols.iter().map(|sym| (sym, String::new())).collect();
+    let mut bytes = 0usize;
+    while let Some((symbol, prefix)) = stack.pop() {
+        let name = format!("{prefix}{}", symbol.name);
+        bytes = bytes.saturating_add(name.len());
+        if bytes > FILE_CAP * 4 || functions.len() > 4096 {
+            return Err(
+                "since_rev: function diff exceeds analysis budget; request a regular slice".into(),
+            );
+        }
+        if matches!(
+            symbol.kind.as_str(),
+            "fn" | "func" | "function" | "method" | "def" | "test" | "constructor" | "lambda"
+        ) {
+            let Some(body) = lines.get(symbol.start_line.saturating_sub(1)..symbol.end_line) else {
+                continue;
+            };
+            bytes = bytes.saturating_add(body.iter().map(|line| line.len() + 1).sum::<usize>());
+            if functions
+                .insert(name.clone(), (symbol.start_line, body.to_vec()))
+                .is_some()
+            {
+                return Err(format!(
+                    "since_rev: ambiguous function {name}; request a regular slice"
+                ));
+            }
+        } else {
+            for child in &symbol.children {
+                if name.len().saturating_mul(stack.len() + 1) > FILE_CAP * 4 {
+                    return Err("since_rev: symbol nesting exceeds analysis budget".into());
+                }
+                stack.push((child, format!("{name}::")));
+            }
+        }
+    }
+    Ok(functions)
+}
+
+fn diff(path: &Path, old: &str, new: &str) -> Result<(String, bool), String> {
+    let old = functions(path, old)?;
+    let new = functions(path, new)?;
+    let names: BTreeSet<_> = old.keys().chain(new.keys()).collect();
+    let mut output = String::new();
+    for name in names {
+        let (before, removed) = old
+            .get(name)
+            .map_or((0, &[][..]), |(line, body)| (*line, body.as_slice()));
+        let (after, added) = new
+            .get(name)
+            .map_or((0, &[][..]), |(line, body)| (*line, body.as_slice()));
+        if removed == added {
+            continue;
+        }
+        let prefix = removed
+            .iter()
+            .zip(added)
+            .take_while(|(left, right)| left == right)
+            .count();
+        let suffix = removed[prefix..]
+            .iter()
+            .rev()
+            .zip(added[prefix..].iter().rev())
+            .take_while(|(left, right)| left == right)
+            .count();
+        let removed = &removed[prefix..removed.len() - suffix];
+        let added = &added[prefix..added.len() - suffix];
+        let _ = writeln!(
+            output,
+            "@@ -{},{} +{},{} @@ {name}",
+            before + prefix,
+            removed.len(),
+            after + prefix,
+            added.len()
+        );
+        for line in removed {
+            let _ = writeln!(output, "-{line}");
+        }
+        for line in added {
+            let _ = writeln!(output, "+{line}");
+        }
+    }
+    if output.is_empty() {
+        Ok(("[partial] file changed; no changed function isolated by static outline. Read a regular slice.".into(), false))
+    } else {
+        Ok((output, true))
+    }
+}
+
+fn page(
+    request: &ReadSlicesRequest,
+    rev: &str,
+    text: &str,
+    complete: bool,
+    bytes: usize,
+    chars: usize,
+) -> Result<ToolOutput, String> {
+    let slice = &request.slices[0];
+    let offset = slice.start_char;
+    let start = slice_safe_chars(text, offset).len();
+    if start == text.len() {
+        return Err("since_rev: start_char outside diff".into());
+    }
+    let tail = &text[start..];
+    let total = tail.chars().count();
+    let mut metadata = continuation::end(complete);
+    let mut body = slice_safe_chars(tail, chars);
+    for _ in 0..3 {
+        let budget = bytes.saturating_sub(
+            MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES + continuation::overhead(&metadata),
+        );
+        let prefix = slice_prefix_for_json_budget(body, budget);
+        if prefix.is_empty() {
+            return Err("since_rev: insufficient cursor budget".into());
+        }
+        if prefix == tail || (prefix == body && metadata["cursor"].is_object()) {
+            break;
+        }
+        body = prefix;
+        let count = body.chars().count();
+        let mut args = json!({"slices":[{"path":slice.path,"since_rev":request.since_rev,"expected_rev":rev,"start_char":offset+count}]});
+        if let Some((_, label)) = &request.encoding {
+            args["encoding"] = json!(label);
+        }
+        if let Some(session) = &request.session_id {
+            args["session_id"] = json!(session);
+        }
+        metadata = continuation::page("read_slices", args, (total - count) as u64);
+    }
+    Ok(ToolOutput {
+        text: body.to_owned(),
+        is_error: false,
+        structured_content: Some(metadata),
+    })
+}
+
+pub(super) fn compare(
+    request: &ReadSlicesRequest,
+    root: &Path,
+    session: &str,
+    since: &str,
+    bytes: usize,
+    chars: usize,
+) -> Result<(ToolOutput, PathBuf, String), String> {
+    let slice = &request.slices[0];
+    let resolved = resolve_checked_path(&slice.path, root)?;
+    if has_windows_ntfs_ads(&resolved.to_string_lossy()) {
+        return Err("Refusing to read Windows NTFS alternate data stream path".into());
+    }
+    let path = canonicalize_best_effort(&resolved);
+    let old = baseline(root, session, &path, since)?;
+    let file = File::open(&path).map_err(|error| error.to_string())?;
+    let meta = file.metadata().map_err(|error| error.to_string())?;
+    if !meta.is_file() || meta.len() > FILE_CAP as u64 {
+        return Err("since_rev requires a regular file up to 512 KiB".into());
+    }
+    let encoding = request
+        .encoding
+        .as_ref()
+        .map_or(RequestedEncoding::Auto, |pair| pair.0);
+    let current = decode::read_normalized(file, encoding, String::new, |buffer, chunk| {
+        if buffer.len() + chunk.len() > FILE_CAP || chunk.contains('\0') {
+            return Err("since_rev requires text up to 512 KiB".into());
+        }
+        buffer.push_str(chunk);
+        Ok(())
+    })?;
+    let rev = content_rev(&current);
+    if slice
+        .expected_rev
+        .as_ref()
+        .is_some_and(|expected| expected != &rev)
+    {
+        return Err(format!("stale cursor: current rev {rev}. Read again."));
+    }
+    let display = to_display_rel_path(root, &path);
+    let (text, complete) = if old.as_ref() == current {
+        (format!("Unchanged {display} rev={rev}"), true)
+    } else {
+        let (delta, complete) = diff(&path, &old, &current)?;
+        (
+            format!("Changed {display} rev={rev} [static function diff since {since}]\n{delta}"),
+            complete,
+        )
+    };
+    let output = page(request, &rev, &text, complete, bytes, chars)?;
+    remember(root, session, &path, &rev, Arc::from(current));
+    Ok((output, path, rev))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn since_rev_expired_history_cannot_report_unchanged() {
+        let root = Path::new("expired-history-workspace");
+        let path = root.join("lib.rs");
+        let source = "fn previous() {}";
+        let rev = content_rev(source);
+        let session = "expired-session";
+        remember(root, session, &path, &rev, Arc::from(source));
+        let mut history = RECENT.lock();
+        let entry = history
+            .iter_mut()
+            .find(|item| item.matches(root, session, &path, &rev))
+            .unwrap();
+        entry.created = Instant::now() - TTL - Duration::from_secs(1);
+        drop(history);
+        assert!(baseline(root, session, &path, &rev).is_err());
+    }
+}

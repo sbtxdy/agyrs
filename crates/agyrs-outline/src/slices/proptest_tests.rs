@@ -146,6 +146,7 @@ fn make_file_result(
     scan.push(&text);
     let out = scan.finish();
     (!out.windows.is_empty()).then_some(FileResult {
+        source: None,
         display,
         encoded_source: None,
         rev: out.rev,

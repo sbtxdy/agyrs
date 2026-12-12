@@ -17,6 +17,7 @@ pub const TOP_LEVEL_KEYS: &[&str] = &[
     "verify",
     "verify_cwd",
     "verify_shell",
+    "verify_record",
     "verify_foreground_wait_ms",
     "verify_timeout_ms",
     "max_verify_chars",

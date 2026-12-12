@@ -433,6 +433,7 @@ pub(crate) fn build_initialize_params(detected: &LspDetectedServer, root_uri: &s
                 "didChangeWatchedFiles": { "dynamicRegistration": false }
             },
             "textDocument": {
+                "callHierarchy": { "dynamicRegistration": false },
                 "synchronization": {
                     "dynamicRegistration": false,
                     "willSave": false,

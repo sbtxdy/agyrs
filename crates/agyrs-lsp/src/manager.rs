@@ -1,11 +1,11 @@
+mod status;
+
 use crate::client::LspClient;
 use crate::client_ready::StartCancelToken;
-use crate::detect::{
-    detect_available_servers, find_project_root, resolve_explicit_path, resolve_language_server,
-};
+use crate::detect::{find_project_root, resolve_explicit_path, resolve_language_server};
 use crate::types::{
     LspDetectedServer, LspDiagnostic, LspError, LspLanguage, LspLocation, LspRenamePlan,
-    LspServerState, LspServerStatusSnapshot, LspStatusSnapshot,
+    LspServerState, LspServerStatusSnapshot,
 };
 use agyrs_core::env_flags::env_var_is_truthy;
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, to_posix_path};
@@ -567,6 +567,23 @@ impl LspManager {
             .collect()
     }
 
+    pub async fn call_hierarchy_at(
+        &self,
+        file: &Path,
+        cursor: ((u32, u32), &str),
+        boundary_root: &Path,
+        incoming: bool,
+        timeout: Duration,
+    ) -> Result<crate::CallHierarchy, LspError> {
+        let lang = LspLanguage::from_path(file)
+            .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
+        let project_root = find_project_root(file, lang, boundary_root);
+        let (client, _lease) = self
+            .get_or_start_client(&project_root, lang, DEFAULT_START_TIMEOUT.min(timeout))
+            .await?;
+        client.call_hierarchy(file, cursor, incoming, timeout).await
+    }
+
     pub async fn inspect_at(
         &self,
         file: &Path,
@@ -878,61 +895,6 @@ impl LspManager {
             if !client.is_reaped() {
                 client.force_kill_now();
             }
-        }
-    }
-
-    pub fn status_snapshot(&self, workspace_roots: &[PathBuf]) -> LspStatusSnapshot {
-        let disabled = self.is_disabled();
-        let mut servers: Vec<LspServerStatusSnapshot> = Vec::new();
-        let mut seen_keys: Vec<(PathBuf, LspLanguage)> = Vec::new();
-
-        {
-            let map = self.slots.lock();
-            for ((root, lang), slot) in map.iter() {
-                seen_keys.push((root.clone(), *lang));
-                servers.push(build_slot_snapshot(root, *lang, slot));
-            }
-        }
-
-        for ws_root in workspace_roots {
-            let canon_ws = canonicalize_best_effort(ws_root);
-            for (lang, detected_opt) in detect_available_servers(&canon_ws) {
-                let proj_root = detected_opt
-                    .as_ref()
-                    .map_or_else(|| canon_ws.clone(), |d| d.project_root.clone());
-                let already_listed = seen_keys.iter().any(|(r, l)| {
-                    *l == lang && (r == &proj_root || rel_posix_under(&canon_ws, r).is_some())
-                });
-                if already_listed {
-                    continue;
-                }
-                let server_name = detected_opt
-                    .as_ref()
-                    .map_or_else(|| lang.as_str().to_string(), |d| d.server_name.clone());
-                servers.push(LspServerStatusSnapshot {
-                    language: lang,
-                    server_name,
-                    project_root: to_posix_path(&proj_root.to_string_lossy()),
-                    installed: detected_opt.is_some(),
-                    state: LspServerState::Stopped,
-                    last_error: None,
-                    open_documents: 0,
-                    active_progress_tokens: 0,
-                    pid: None,
-                });
-            }
-        }
-
-        servers.sort_by(|a, b| {
-            a.project_root
-                .cmp(&b.project_root)
-                .then(a.language.cmp(&b.language))
-        });
-        LspStatusSnapshot {
-            disabled,
-            max_servers: self.max_servers,
-            idle_timeout_secs: self.idle_timeout.as_secs(),
-            servers,
         }
     }
 

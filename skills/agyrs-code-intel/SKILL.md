@@ -9,6 +9,10 @@ Read-only reconnaissance, AST navigation, and static / lazy-LSP analysis via `mc
 
 ## 1. SessionStart Snapshot First
 
+- Treat detected test commands and available LSPs as hints, not evidence. Hooks never start an LSP. In a named session, watch for external read drift and exported signature changes with up to three candidate callers and warm diagnostics.
+- `read_slices` accepts `since_rev` with one plain path or on a path-only slice. Reuse the original session and resident server. `Unchanged` is distinct from expired or missing history. CLI: `agyrs read src/lib.rs --since-rev REV --session-id ID`.
+- Use lazy `trace` with `symbol`, optional `path`/`line`, `direction: forward|reverse|path`, `to` and optional `to_path`/`to_line`. CLI: `agyrs trace parse --to emit --max-depth 4`. Pass `semantic: true` only for explicit LSP Call Hierarchy; static matches and partial paths are not proof of runtime dispatch.
+
 - Read the injected `[agyrs startup snapshot]` already in context before calling `ls`, `find`, or `git status`.
 - Extract `Workspace:`, `CLI:` (direct executable path), `Project:` manifests/scripts, `Layout (2 levels):`, and (in main sessions) `Git:` + `Diff:` summary.
 - Subagent sessions intentionally omit volatile `Git:`/`Diff:` lines so the static prefix stays byte-identical across KV caches.

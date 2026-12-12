@@ -11,6 +11,8 @@ pub enum Runtime {
     Bash,
     Pwsh,
     Python,
+    #[serde(skip_deserializing)]
+    Native,
 }
 
 impl Runtime {
@@ -20,6 +22,7 @@ impl Runtime {
             Self::Bash => "bash",
             Self::Pwsh => "pwsh",
             Self::Python => "python",
+            Self::Native => "native",
         }
     }
 
@@ -44,6 +47,7 @@ impl Runtime {
             Self::Bash => "Bash",
             Self::Pwsh => "pwsh",
             Self::Python => "python",
+            Self::Native => "native executable",
         }
     }
 
@@ -51,7 +55,7 @@ impl Runtime {
     pub const fn setting_name(self) -> &'static str {
         match self {
             Self::Bash => "AGYRS_BASH",
-            Self::Pwsh | Self::Python => "PATH",
+            Self::Pwsh | Self::Python | Self::Native => "PATH",
         }
     }
 }

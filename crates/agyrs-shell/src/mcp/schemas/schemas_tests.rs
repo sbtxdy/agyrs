@@ -113,6 +113,28 @@ fn removed_tool_arguments_are_absent_and_rejected() {
 }
 
 #[test]
+fn native_exec_requires_exactly_one_target_and_no_shell_settings() {
+    let native = parse_exec_args(json!({"program":"git", "args":[]})).unwrap();
+    assert!(native.native_args.unwrap().is_empty());
+    assert!(!native.one_shot);
+    for invalid in [
+        json!({}),
+        json!({"program":"git"}),
+        json!({"program":" ","args":[]}),
+        json!({"program":"git", "command":"", "args":[]}),
+        json!({"command":"git status", "args":[]}),
+        json!({"program":"git", "args":["x\0"]}),
+        json!({"program":"git", "args":[1]}),
+        json!({"program":"git", "args":[], "shell":"bash"}),
+        json!({"program":"git", "args":[], "login":false}),
+        json!({"command":"git", "shell":"native"}),
+    ] {
+        assert!(parse_exec_args(invalid.clone()).is_err(), "{invalid}");
+    }
+    assert!(parse_job_start_args(json!({"program":"git", "args":[]})).is_err());
+}
+
+#[test]
 fn parsers_reject_cross_operation_and_invalid_fields() {
     assert!(parse_exec_args(json!({ "command": "true", "run_in_background": true })).is_err());
     assert!(parse_exec_args(json!({ "command": "true", "ready": { "text": "OK" } })).is_err());
@@ -276,6 +298,13 @@ fn minimal_tool_bases(name: &str, schema: &Value) -> Vec<Map<String, Value>> {
         }
     }
     match name {
+        "exec" => {
+            let mut shell = base.clone();
+            shell.insert("command".into(), json!("echo ok"));
+            base.insert("program".into(), json!("git"));
+            base.insert("args".into(), json!(["status"]));
+            vec![shell, base]
+        }
         "log_read" => {
             let mut by_job = base.clone();
             by_job.insert("job_id".to_string(), json!("job-1"));
@@ -441,8 +470,8 @@ fn schema_parser_bidirectional_consistency_accepts_optional_nulls_and_rejects_un
     }))
     .unwrap();
     assert_eq!(
-        serde_json::to_value(one_shot_nulls.into_execute_request()).unwrap(),
-        serde_json::to_value(one_shot_omitted.into_execute_request()).unwrap(),
+        serde_json::to_value(one_shot_nulls.into_execute_request().unwrap()).unwrap(),
+        serde_json::to_value(one_shot_omitted.into_execute_request().unwrap()).unwrap(),
     );
     assert!(
         serde_json::from_value::<OneShotExecInput>(json!({

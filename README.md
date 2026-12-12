@@ -26,7 +26,7 @@
 
 | Warm Full-Text Search (p50) | 36-File Diff Impact Shrink | Fault-Injection Safety Net | MCP Cold Start & Footprint |
 | :---: | :---: | :---: | :---: |
-| **`1.6 ms`**<br><sub>**172×** faster than native `pwsh+rg` · **31.6×** faster than `agy-fast`</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB` (**30×** smaller) with cross-file callers</sub> | **`100%`**<br><sub>Tested with strict syntax checking and rollback on verification failure enabled</sub> | **`9.7 ms`**<br><sub>v2.0.0 measured · current default: 12 MCP tools with host-specific eager and inline budgets</sub> |
+| **`1.6 ms`**<br><sub>**172×** faster than native `pwsh+rg` · **31.6×** faster than `agy-fast`</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB` (**30×** smaller) with cross-file callers</sub> | **`100%`**<br><sub>Tested with strict syntax checking and rollback on verification failure enabled</sub> | **`9.7 ms`**<br><sub>v2.0.0 measured · current default: 14 MCP tools with host-specific eager and inline budgets</sub> |
 
 <p align="center">
   <img src="docs/assets/demo-benchmark-en.gif" alt="Native Tools vs agy-fast v0.3.4 vs agyrs v2.0.0 Benchmark: Latency, Context Compression, Fault Safety Net & Dual-Engine Extras" width="100%" />
@@ -108,7 +108,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 | Benchmark Scenario | Native Tools | `agy-fast v0.3.4` (Node) | `agyrs v2.0.0` (Rust) |
 | :--- | :--- | :--- | :--- |
 | **MCP Cold Start + Handshake** | No daemon (`pwsh` ~276 ms/call) | `42.0 ms` | **`9.7 ms`** (**4.3×** faster) |
-| **Eager Prompt Footprint** | `0 KB` | `11.8 KB` (5 eager `5.2 KB` + rules `6.6 KB`) | **`13.2 KB`** (`v2.0.0` snapshot: 3 eager + 9 lazy, only `+1.4 KB`; current Generic profile: 5 eager + 7 lazy = 12 default MCP tools + opt-in `job_*`) |
+| **Eager Prompt Footprint** | `0 KB` | `11.8 KB` (5 eager `5.2 KB` + rules `6.6 KB`) | **`13.2 KB`** (`v2.0.0` snapshot: 3 eager + 9 lazy, only `+1.4 KB`; current Generic profile: 5 eager + 9 lazy = 14 default MCP tools + opt-in `job_*`) |
 | **Single Text Search** (`crates/`) | `pwsh+rg` `275.8 ms` / `34.5 KB` | Cold `82.9 ms` / Warm `50.5 ms` / `3.2 KB` | Cold `29.1 ms` / Warm **`1.6 ms`** (AST filter **`2.7 ms`**) |
 | **4-Way Batch Search** (text+regex+glob+git) | 4×`pwsh` `1,291.8 ms` / `35.8 KB` | `71.7 ms` / `4.4 KB` (no AST) | **`42.8 ms`** / `~4.6–6.6 KB` (with AST filter) |
 | **1,643-Line File Outline** (`protocol.rs`) | `read_file` 3 turns / `57.3 KB` | Warm `4.9 ms` (regex names, no sigs) | Warm **`0.7–0.8 ms`** (full Tree-sitter sigs) |
@@ -140,7 +140,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 
 ## Tool Reference
 
-The unified surface exposes **12 MCP tools** (Generic: **5 eager**: `batch_search`, `apply_edits`, `quick_outline`, `read_slices`, `exec`; **7 lazy**: `analyze`, `checkpoint`, `rename_symbol`, `inspect`, `code_actions`, `exec_batch`, `log_read`), plus opt-in `job_*` via `-ShellTools`, **2 consolidated skills**, and **4 lifecycle hooks**. See `agyrs schema [TOOL] --pretty` and [`specs/NON_GOALS.md`](specs/NON_GOALS.md).
+The unified surface exposes **14 MCP tools** (Generic: **5 eager**: `batch_search`, `apply_edits`, `quick_outline`, `read_slices`, `exec`; **9 lazy**: `analyze`, `checkpoint`, `rename_symbol`, `inspect`, `code_actions`, `trace`, `verify_delta`, `exec_batch`, `log_read`), plus opt-in `job_*` via `-ShellTools`, **2 consolidated skills**, and **4 lifecycle hooks**. See `agyrs schema [TOOL] --pretty` and [`specs/NON_GOALS.md`](specs/NON_GOALS.md).
 
 ### Code Engine & Lifecycle Hooks (`mcpServers.agyrs`)
 
@@ -152,6 +152,8 @@ The unified surface exposes **12 MCP tools** (Generic: **5 eager**: `batch_searc
 | `apply_edits` / `agyrs apply` | MCP eager | Atomic multi-file edits, renames, creates & deletes; `replace_symbol` / `insert_symbol` / `delete_symbol`, `hunks[]`, `patch`, `end_target` & `insert`, regex `$1`/`\1`, `format`, `syntax_check`, `strict_rev`, inline `verify` (`verify_timeout_ms`) + `rollback_on_verify_fail`, `[api-impact]` hint |
 | `inspect` / `agyrs inspect` | MCP lazy | Definition with revision, hover, implementations, grouped direct callers and Tier-1 tests. Static fallback labels unavailable semantics. |
 | `code_actions` / `agyrs code-actions` | MCP lazy | Preview LSP Quick Fix / Auto-Import text edits; repeat with the exact `action_id` for a strict CAS transaction. No server commands or resource operations. |
+| `trace` / `agyrs trace` | MCP lazy | `agyrs trace parse --to emit` for two points, `agyrs trace emit --direction reverse` for callers, forward by default. Narrow by `path`/`line`. Depth 1–8, results 1–200. Static AST by default; `semantic:true` / `--semantic` requests LSP Call Hierarchy. Macros, dynamic dispatch and budget cuts can leave partial evidence. |
+| `verify_delta` / `agyrs verify-delta` | MCP lazy | Read-only comparison of recorded results in `all` and `code+verify`. Neither the tool nor the latter profile grants execution. |
 | `checkpoint` / `agyrs checkpoint` | MCP lazy | Persistent `PLUGIN_DATA` `workspace + session` undo journal (`mark`/`list`/`diff`/`rollback`), unified with built-in `edit_file\|write_file` via hooks, survives `--hot-reload`, conflict detection on manual edits |
 | `analyze` / `agyrs analyze` | MCP lazy | Unified intelligence across 8 actions: 6 static (`diff_impact`, `dep_graph`, `affected_tests`, `symbol_refs`, `repo_map`, `pack_context`) plus lazy-LSP `diagnostics` / `semantic_refs` (Tree-sitter/AST fallback), with standalone CLI subcommands (`diff-impact`, `dep-graph`, `affected-tests`, `refs`, `repo-map`, `pack`, `diagnostics`, `semantic-refs`) reusing warm `--ipc` cache |
 | `rename_symbol` / `agyrs rename-symbol` | MCP lazy | Semantic cross-file rename via on-demand local LSP (`rust-analyzer`, `typescript-language-server` / TS 7, `pyright` / `basedpyright`, `gopls`) committed as CAS `apply_edits` hunks (`dry_run`, optional `verify`), tracked by `checkpoint`; refuses blind edits without LSP. `agyrs lsp status\|warmup\|restart\|stop` manages warm servers (`AGYRS_LSP_DISABLE=1` opts out) |
@@ -167,6 +169,13 @@ The unified surface exposes **12 MCP tools** (Generic: **5 eager**: `batch_searc
 | `log_read` | MCP lazy | Spill-backed log paging, dynamic compact screen fit, RE2 `filter_regex`, `verify_compact` / `digest`, `read_hint` line-start jumps, bounded cross-page ANSI/GB18030 recovery |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | MCP opt-in (`-ShellTools`) | Managed background jobs (`ready.text` / `ready.port`, `abort_on_text` / `abort_on_error`, graceful `CTRL_BREAK_EVENT` & process-tree cleanup) |
 | `agyrs doctor` / `port-listeners` / `file-locks` | CLI-only | Read-only sanitized Windows diagnostics (`--json`) for host environment, TCP port owners, and Restart Manager file locks |
+
+### Comparing changes
+
+1. Use an authorized `agyrs verify --record --session-id dev -- cargo test` before editing. Then `agyrs checkpoint mark before --session-id dev` on the resident server pins that result. Repeat the same command after editing, or use synchronous `apply_edits` with `verify:"cargo test"`, `verify_record:true`, `session_id:"dev"`. Use the same workspace and private `PLUGIN_DATA` throughout.
+2. `agyrs verify-delta --checkpoint before --session-id dev --json` compares deduplicated error fingerprints ignoring source positions. Omit the checkpoint for the previous complete matching command, or pass `--baseline ID`. Only 16 runs are retained for up to seven days. A first run, missing baseline, failed launch, timeout, truncation, incomplete capture, stale source, expiry or `0-test` has no usable summary, not zero errors. Snapshots exclude default ignored directories and reject links or excess work (8,192 entries, 64 MiB, two seconds per pass).
+3. `agyrs read src/lib.rs --since-rev REV --session-id dev` or `read_slices` with `since_rev` and a plain path returns `Unchanged` or changed functions. Use the same resident process; missing history is not a match. Named sessions get external read drift notices and exported signature hints with up to three caller candidates and warm diagnostics only. SessionStart suggests test commands and available LSPs without running them.
+4. `exec` accepts either `command` or `{"program":"node","args":["--version"]}` (`agyrs exec --program node --arg --version`). Native argv requires a resolvable local executable, no `shell`/`login`, wrappers or batch files. Admission still applies; the audit identifies the program without logging argv. In `exec_batch`, `after` requires success; `after_any` waits for termination. `inputs:["id"]` requires complete stdout, allowing nonzero exit. Omission infers direct `OUT_`/`FILE_` references only; scripts reading them indirectly must declare `inputs`. Use `[]` for no data. `finally:true` waits for ordinary nodes despite `fail_fast`, subject to cancellation, deadlines, handoffs and missing inputs.
 
 ## Find, understand and change
 
@@ -219,7 +228,7 @@ Every cold `pwsh.exe` process incurs ~`260–350 ms` of .NET CLR startup overhea
 </details>
 
 <details>
-<summary><b>Do 12 default MCP tools bloat the model's context window?</b></summary>
+<summary><b>Do 14 default MCP tools bloat the model's context window?</b></summary>
 
 `scripts/prefix-budget.mjs` enforces rule templates `<= 3,000 B`, skill frontmatters `<= 1,000 B`, stable snapshot `<= 4,000 B`, eager schemas `<= 14,000 B`, and combined Turn-0 static prefix `<= 22,000 B`. Total tool count and lazy schema size are reported, not capped.
 

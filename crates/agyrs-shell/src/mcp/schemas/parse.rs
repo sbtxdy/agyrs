@@ -6,7 +6,7 @@ use crate::jobs::{
     StopJobsRequest, StreamSelection,
 };
 use crate::output::StreamEncoding;
-use crate::session::{BatchRequest, ExecuteRequest, JobStartReady};
+use crate::session::{BatchRequest, ExecuteRequest, JobStartReady, OneShotExecInput};
 use crate::shared::limits::{
     DEFAULT_JOB_WAIT_MS, MAX_BATCH_COMMANDS, MAX_GRACEFUL_MS, MAX_JOB_WAIT_MS,
 };
@@ -33,21 +33,6 @@ fn require_non_empty_opt(val: Option<&str>, field: &str) -> Result<(), String> {
         return Err(format!("{field} must be a non-empty string."));
     }
     Ok(())
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExecArgs {
-    command: String,
-    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
-    shell: Runtime,
-    cwd: Option<String>,
-    stdin: Option<String>,
-    timeout_ms: Option<u64>,
-    foreground_wait_ms: Option<u64>,
-    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
-    login: bool,
-    options: Option<ExecOptions>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -148,22 +133,14 @@ pub enum ParsedJobKill {
     Batch(StopJobsRequest),
 }
 
-pub fn parse_exec_args(args: Value) -> Result<ExecuteRequest, String> {
-    let parsed: ExecArgs = parse_strict(args)?;
-    let req = ExecuteRequest {
-        command: parsed.command,
-        shell: parsed.shell,
-        cwd: parsed.cwd,
-        stdin: parsed.stdin,
-        login: parsed.login,
-        timeout_ms: parsed.timeout_ms,
-        foreground_wait_ms: parsed.foreground_wait_ms,
-        options: parsed.options.unwrap_or_default(),
-        run_in_background: false,
-        ready: None,
-        compact: None,
-        one_shot: false,
-    };
+pub fn parse_exec_args(mut args: Value) -> Result<ExecuteRequest, String> {
+    let foreground_wait = args
+        .as_object_mut()
+        .and_then(|obj| obj.remove("foreground_wait_ms"));
+    let mut req = parse_strict::<OneShotExecInput>(args)?.into_execute_request()?;
+    req.foreground_wait_ms = serde_json::from_value(foreground_wait.unwrap_or_default())
+        .map_err(|err| format!("foreground_wait_ms: {err}"))?;
+    req.one_shot = false;
     Ok(req)
 }
 
@@ -193,6 +170,7 @@ pub fn parse_job_start_args(args: Value) -> Result<ExecuteRequest, String> {
     });
     let req = ExecuteRequest {
         command: parsed.command,
+        native_args: None,
         shell: parsed.shell,
         cwd: parsed.cwd,
         stdin: parsed.stdin,

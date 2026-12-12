@@ -167,6 +167,7 @@ fn parse_verify_fields(
         return Ok(None);
     };
     Ok(Some(VerifySpec {
+        record: false,
         shell: v_shell,
         foreground_wait_ms: wait_ms,
         command,

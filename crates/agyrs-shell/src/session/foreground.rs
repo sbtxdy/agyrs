@@ -2,8 +2,10 @@
 //! implemented on [`ExecutionService`]: process launch, foreground budget waiting, and
 //! completion or handoff settlement.
 
+#[cfg(test)]
+use crate::exec::launch;
 use crate::exec::{
-    ExitSnapshot, ForegroundOutcome, KillReason, ProcessHandle, launch,
+    ExitSnapshot, ForegroundOutcome, KillReason, ProcessHandle, launch_with_interpreter,
     run_with_foreground_budget_abortable,
 };
 use crate::jobs::JobMode;
@@ -184,10 +186,14 @@ struct ActiveForeground {
 
 async fn capture_dag_stdout_if_needed(
     handle: &ProcessHandle,
+    snapshot: &ExitSnapshot,
     req: &ExecuteRequest,
     fg_opts: &ForegroundRunOpts,
 ) -> Option<Result<DagNodeOutput, String>> {
     let capture = fg_opts.capture_dag_stdout.clone()?;
+    if snapshot.timed_out || snapshot.killed_by.is_some() || snapshot.kill_failed {
+        return None;
+    }
     let stdout = handle.stdout().clone();
     let options = req.options.clone();
     Some(
@@ -307,7 +313,8 @@ impl ExecutionService {
     ) -> Result<ActiveForeground, Value> {
         ensure_server_job_attached();
         let launch_req = self.build_launch_request(req, admitted, fg_opts.one_shot, extra_env);
-        let handle = match launch(launch_req).await {
+        let handle = match launch_with_interpreter(launch_req, false, req.native_args.clone()).await
+        {
             Ok(h) => h,
             Err(err) => {
                 drop(slot.permit);
@@ -410,7 +417,7 @@ impl ExecutionService {
             .finish_in_flight(handle_key, retain_descendant, &self.shutdown);
         drop(permit);
 
-        let dag_stdout = capture_dag_stdout_if_needed(&handle, req, fg_opts).await;
+        let dag_stdout = capture_dag_stdout_if_needed(&handle, &snapshot, req, fg_opts).await;
 
         let assembly = assemble_completed_result(
             &handle,
@@ -568,7 +575,7 @@ impl ExecutionService {
         drop(permit);
 
         if let Some(snap) = handle.snapshot() {
-            let dag_stdout = capture_dag_stdout_if_needed(&handle, req, fg_opts).await;
+            let dag_stdout = capture_dag_stdout_if_needed(&handle, &snap, req, fg_opts).await;
             let assembly = assemble_completed_result(
                 &handle,
                 &snap,

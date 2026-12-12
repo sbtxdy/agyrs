@@ -4,7 +4,9 @@ mod ast_notice;
 mod git_drift;
 mod payload;
 mod policy;
+mod reads;
 pub use policy::publish_hook_policy;
+pub(crate) use reads::read_slices;
 
 #[cfg(test)]
 pub(crate) use payload::resolve_hook_post_tool_target;
@@ -57,6 +59,35 @@ const PRE_TOOL_GUARDED_TOOLS: &[&str] = &[
 ];
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) async fn run_session_start(raw: &str, roots: &[PathBuf]) -> String {
+    let Some(root) = roots.first().cloned() else {
+        return agyrs_snapshot::run_session_start_from_stdin(raw).await;
+    };
+    let status = if agyrs_lsp::is_lsp_disabled() {
+        "disabled".to_owned()
+    } else {
+        let detection = tokio::task::spawn_blocking(move || {
+            let snapshot = agyrs_lsp::LspManager::new_ephemeral().status_snapshot(&[root]);
+            let languages: Vec<_> = snapshot
+                .servers
+                .iter()
+                .filter(|server| server.installed)
+                .map(|server| server.language.as_str())
+                .collect();
+            if languages.is_empty() {
+                "none detected".into()
+            } else {
+                languages.join(", ")
+            }
+        });
+        match tokio::time::timeout(Duration::from_millis(150), detection).await {
+            Ok(Ok(summary)) => summary,
+            _ => "detection incomplete".to_owned(),
+        }
+    };
+    agyrs_snapshot::run_session_start_with_lsp(raw, Some(&status)).await
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PendingHookState {
@@ -165,7 +196,8 @@ fn cleanup_stale_pending_files(state_dir: &Path) {
     for entry in entries.take(MAX_PENDING_SCAN_FILES).flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        let is_pending = name_str.starts_with("pending-") && name_str.ends_with(".json");
+        let is_pending = (name_str.starts_with("pending-") || name_str.starts_with("reads-"))
+            && name_str.ends_with(".json");
         let is_stale_tmp = name_str.contains(".tmp.") || name_str.contains(".claim.");
         if !is_pending && !is_stale_tmp {
             continue;
@@ -176,10 +208,12 @@ fn cleanup_stale_pending_files(state_dir: &Path) {
         let Ok(modified) = meta.modified() else {
             continue;
         };
-        if now
-            .duration_since(modified)
-            .is_ok_and(|age| age > PENDING_TTL)
-        {
+        let ttl = if name_str.starts_with("reads-") {
+            reads::TTL
+        } else {
+            PENDING_TTL
+        };
+        if now.duration_since(modified).is_ok_and(|age| age > ttl) {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -449,17 +483,28 @@ fn consume_truncated_pending(
     serde_json::from_str(&consume_file_atomic(&candidate?)?).ok()
 }
 
-fn finalize_pending_post_edit(dir: &Path, conv_override: Option<&str>, pending: PendingHookState) {
+fn scoped_notice_hash(root: &Path, conversation: Option<&str>) -> String {
+    short_str_hash(&format!(
+        "{}\0{}",
+        short_path_hash(root),
+        conversation.unwrap_or_default()
+    ))
+}
+
+async fn finalize_pending_post_edit(
+    dir: &Path,
+    conv_override: Option<&str>,
+    pending: PendingHookState,
+    ipc_dir: Option<&Path>,
+) {
     let eff_conv = conv_override.or(pending.conversation_id.as_deref());
-    let conv_hash = notice_conv_hash(eff_conv, Some(&pending.ws_root));
-    if let Some(notice) = evaluate_post_edit_notice(
+    let conv_hash = scoped_notice_hash(&pending.ws_root, eff_conv);
+    let notice = evaluate_post_edit_notice(
         &pending.ws_root,
         &pending.target_path,
         pending.before_syntax_issues.as_deref(),
         pending.before_exported_sigs.as_deref(),
-    ) {
-        append_notice_line(dir, &conv_hash, notice);
-    }
+    );
     if let Err(err) = commit_external_after_snapshot(
         &pending.ws_root,
         eff_conv,
@@ -467,6 +512,38 @@ fn finalize_pending_post_edit(dir: &Path, conv_override: Option<&str>, pending: 
         pending.before_snapshot,
     ) {
         log_hook_failure("commit external checkpoint", &pending.target_path, &err);
+    }
+    let Some(notice) = notice else { return };
+    append_notice_line(dir, &conv_hash, notice.message);
+    let (Some(rev), Some(session)) = (notice.changed_rev, eff_conv) else {
+        return;
+    };
+    if agyrs_lsp::is_lsp_disabled() || crate::ipc::ipc_disabled_by_env() {
+        return;
+    }
+    let args = serde_json::Map::from_iter([
+        ("action".into(), json!("hook_diagnostics")),
+        ("path".into(), json!(pending.target_path)),
+        ("hook_session".into(), json!(short_str_hash(session))),
+        ("hook_rev".into(), json!(rev)),
+    ]);
+    let request = crate::ipc::client::try_forward_tool_in_dir(
+        "lsp_status",
+        &args,
+        &pending.ws_root,
+        1024,
+        1,
+        ipc_dir,
+    );
+    if let Ok(Some(out)) = tokio::time::timeout(Duration::from_millis(500), request).await
+        && !out.is_error
+        && out.text.starts_with("[warm LSP]")
+    {
+        append_notice_line(
+            dir,
+            &conv_hash,
+            out.text.split_whitespace().collect::<Vec<_>>().join(" "),
+        );
     }
 }
 
@@ -512,7 +589,13 @@ pub(crate) async fn run_hook_post_tool_with(
                 &ctx.target_path,
             )
         {
-            finalize_pending_post_edit(dir, ctx.conversation_id.as_deref(), pending);
+            finalize_pending_post_edit(
+                dir,
+                ctx.conversation_id.as_deref(),
+                pending,
+                ipc_dir_override,
+            )
+            .await;
         }
         return "{}".to_string();
     }
@@ -527,7 +610,13 @@ pub(crate) async fn run_hook_post_tool_with(
         if let Some(dir) = resolve_safe_hook_state_dir(Some(&ctx.ws_root), state_dir_override)
             && let Some(pending) = consume_truncated_pending(&dir, &ctx)
         {
-            finalize_pending_post_edit(&dir, ctx.conversation_id.as_deref(), pending);
+            finalize_pending_post_edit(
+                &dir,
+                ctx.conversation_id.as_deref(),
+                pending,
+                ipc_dir_override,
+            )
+            .await;
         }
     }
     "{}".to_string()
@@ -653,7 +742,20 @@ pub(crate) async fn run_hook_pre_invocation_with(
         .await;
     }
 
-    let mut notices = drain_notices(&state_dir, &conv_hash);
+    let mut notices = Vec::new();
+    for root in &ws_roots {
+        notices.extend(drain_notices(
+            &state_dir,
+            &scoped_notice_hash(root, conv_id.as_deref()),
+        ));
+        if notices.len() >= MAX_NOTICE_LINES {
+            notices.truncate(MAX_NOTICE_LINES);
+            break;
+        }
+    }
+    if let Some(session) = conv_id.as_deref() {
+        reads::collect_changes(&state_dir, &ws_roots, session, &mut notices);
+    }
 
     if invocation_num == Some(0)
         && let Some(ref ws) = ws_root
@@ -676,6 +778,7 @@ pub(crate) async fn run_hook_pre_invocation_with(
                 {
                     log_hook_failure("write git drift fingerprint", &drift_path, &err);
                 }
+                notices.truncate(MAX_NOTICE_LINES - 1);
                 notices.push(
                     "[agyrs] External git/workspace state changed since the previous turn; re-check affected files before relying on prior reads."
                         .to_string(),
@@ -723,10 +826,10 @@ pub(crate) async fn run_hook_pre_invocation_cli() -> String {
 mod tests {
     use super::*;
 
-    struct HookSandbox(PathBuf);
+    pub(super) struct HookSandbox(pub(super) PathBuf);
 
     impl HookSandbox {
-        fn new(label: &str) -> Self {
+        pub(super) fn new(label: &str) -> Self {
             let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
             let dir = std::env::temp_dir()
                 .join(format!("agyrs-hook-{label}-{}-{seq}", std::process::id()));
@@ -860,6 +963,73 @@ mod tests {
         let pending = consume_truncated_pending(&state, &ctx).unwrap();
         assert_eq!(pending.conversation_id.as_deref(), Some("b"));
         assert!(consume_matching_pending(&state, Some("a"), Some("one"), &ws, &target).is_some());
+    }
+
+    #[tokio::test]
+    async fn signature_hook_reports_top_three_without_cross_workspace_or_cold_lsp() {
+        let sandbox = HookSandbox::new("callers");
+        let root = sandbox.0.join("repo");
+        let other = sandbox.0.join("other");
+        let state = sandbox.0.join("state");
+        let ipc = sandbox.0.join("no-server");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let target = root.join("lib.rs");
+        let calls = "fn first() { greet(); }\nfn second() { greet(); }\nfn third() { greet(); }\nfn fourth() { greet(); }\n";
+        fs::write(&target, format!("pub fn greet() {{}}\n{calls}")).unwrap();
+        let payload = json!({"workspacePaths":[root], "conversationId":"flow", "toolCall":{"id":"call-1", "name":"edit_file", "args":{"Path": target}}}).to_string();
+        assert_eq!(run_hook_pre_tool_sync(&payload, Some(&state)), ALLOW_JSON);
+        fs::write(&target, format!("pub fn greet(name: &str) {{}}\n{calls}")).unwrap();
+        assert_eq!(
+            run_hook_post_tool_with(&payload, Some(&ipc), Some(&state)).await,
+            "{}"
+        );
+        let invocation = |path: &Path| {
+            json!({"workspacePaths":[path],"conversationId":"flow","invocationNum":1}).to_string()
+        };
+        assert_eq!(
+            run_hook_pre_invocation_with(&invocation(&other), Some(&ipc), Some(&state)).await,
+            "{}"
+        );
+        let notice =
+            run_hook_pre_invocation_with(&invocation(&root), Some(&ipc), Some(&state)).await;
+        assert!(
+            notice.contains("greet [sig changed]")
+                && notice.contains("Top-3 callers")
+                && notice.contains("first")
+                && notice.contains("third")
+                && !notice.contains("fourth")
+                && !notice.contains("warm LSP"),
+            "{notice}"
+        );
+    }
+
+    #[tokio::test]
+    async fn session_start_includes_bounded_test_suggestions_and_lsp_discovery() {
+        let sandbox = HookSandbox::new("start-summary");
+        let root = sandbox.0.join("repo");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join("Cargo.toml"), "[package]\nname='demo'\n").unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"name":"demo","scripts":{"test":"do_not_interpolate"}}"#,
+        )
+        .unwrap();
+        let payload = json!({"workspacePaths":[root],"isSubagent":true}).to_string();
+        let output = run_session_start(&payload, std::slice::from_ref(&root)).await;
+        let data: Value = serde_json::from_str(&output).unwrap();
+        let message = data["injectSteps"][0]["systemMessage"]["systemMessage"]
+            .as_str()
+            .unwrap();
+        assert!(message.len() <= agyrs_core::limits::MAX_SNAPSHOT_BYTES);
+        assert!(
+            message.contains("LSP (lazy)")
+                && message.contains("npm test")
+                && message.contains("cargo test")
+                && !message.contains("do_not_interpolate"),
+            "{message}"
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
     }
 
     #[tokio::test]

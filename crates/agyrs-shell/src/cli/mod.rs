@@ -249,6 +249,23 @@ mod tests {
             other => panic!("unexpected for exec -: {other:?}"),
         }
 
+        let native = parse(&[
+            "exec",
+            "--program",
+            "node.exe",
+            "--arg",
+            "-e",
+            "--arg",
+            "--",
+            "--arg",
+            "",
+        ])
+        .unwrap();
+        let Some(CliCommand::Exec(native)) = native.command else {
+            panic!("missing exec subcommand");
+        };
+        assert_eq!(native.args, ["-e", "--", ""]);
+
         let c_pos = parse(&["exec", r#"{"command":"echo ok"}"#]).unwrap();
         match c_pos.command {
             Some(CliCommand::Exec(a)) => {

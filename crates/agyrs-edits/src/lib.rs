@@ -2,12 +2,14 @@
 
 mod commit;
 mod journal;
+pub use journal::delta as verify_delta;
 #[cfg(test)]
 pub(crate) use journal::has_active_checkpoints;
 pub use journal::{
     ExternalBeforeSnapshot, capture_external_before_blob, check_read_only_path,
     close_checkpoint_session, commit_external_after_snapshot, has_ephemeral_checkpoints,
-    register_workspace_session, run_checkpoint, run_checkpoint_with_services, sweep_orphan_tx_dirs,
+    register_workspace_session, resolve_session_id, run_checkpoint, run_checkpoint_with_services,
+    sweep_orphan_tx_dirs,
 };
 mod lock_diagnostics;
 mod parse;
@@ -821,6 +823,7 @@ async fn run_transaction(
             + std::time::Duration::from_millis(batch.verify_timeout_ms.min(safe_budget_cap_ms));
         return run_inline_verify(InlineVerifyContext {
             spec: verify_spec,
+            session_id: batch.session_id.as_deref(),
             norm_base: &batch.norm_base,
             writable_roots: (!allow_outside_cwd).then_some(batch.writable_roots.as_slice()),
             read_only_dirs: &batch.read_only_dirs,

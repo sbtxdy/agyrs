@@ -25,6 +25,19 @@ pub struct ExecArgs {
     /// Command source to execute (named mode)
     #[arg(long, value_name = "CMD")]
     pub command: Option<String>,
+    #[arg(
+        long,
+        value_name = "EXE",
+        help = "Native .exe instead of --command; no shell or login"
+    )]
+    pub program: Option<String>,
+    #[arg(
+        long = "arg",
+        value_name = "VALUE",
+        allow_hyphen_values = true,
+        help = "Literal program argument (repeat for each value)"
+    )]
+    pub args: Vec<String>,
     /// Target runtime: bash, pwsh, or python
     #[arg(long, value_name = "SHELL")]
     pub shell: Option<String>,
@@ -82,6 +95,8 @@ impl ExecArgs {
     /// Returns `true` if any flag belonging exclusively to named execution mode was supplied.
     pub fn has_named_exec_args(&self) -> bool {
         self.command.is_some()
+            || self.program.is_some()
+            || !self.args.is_empty()
             || self.shell.is_some()
             || self.cwd.is_some()
             || self.timeout_ms.is_some()
@@ -155,24 +170,27 @@ pub(crate) fn parse_request_bytes(
     }
     crate::shared::schemas::reject_v3_legacy_keys(&raw_val)?;
     let parsed: OneShotExecInput = serde_json::from_value(raw_val).map_err(|e| e.to_string())?;
-    let req = parsed.into_execute_request();
+    let req = parsed.into_execute_request()?;
     let _ = validate_execute_request(&req)?;
     Ok(req)
 }
 
 fn build_named_request(args: &ExecArgs) -> Result<ExecuteRequest, String> {
-    let Some(command) = args.command.clone() else {
-        return Err("Named execution mode requires --command <CMD>.".to_string());
-    };
-    let shell = match args.shell.as_deref() {
-        None => Runtime::Bash,
-        Some(raw) => Runtime::parse(raw).ok_or_else(|| {
-            format!(
-                "Invalid --shell `{raw}`. Expected one of: {}.",
-                RUNTIME_NAMES.join(", ")
-            )
-        })?,
-    };
+    if args.command.is_none() && args.program.is_none() {
+        return Err("Named execution mode requires --command <CMD> or --program <EXE>.".into());
+    }
+    let shell = args
+        .shell
+        .as_deref()
+        .map(|raw| {
+            Runtime::parse(raw).ok_or_else(|| {
+                format!(
+                    "Invalid --shell `{raw}`. Expected one of: {}.",
+                    RUNTIME_NAMES.join(", ")
+                )
+            })
+        })
+        .transpose()?;
     let encoding = args
         .encoding
         .as_deref()
@@ -205,20 +223,18 @@ fn build_named_request(args: &ExecArgs) -> Result<ExecuteRequest, String> {
         digest: args.digest.then_some(true),
     };
 
-    let req = ExecuteRequest {
-        command,
+    let req = OneShotExecInput {
+        command: args.command.clone(),
+        program: args.program.clone(),
+        args: (args.program.is_some() || !args.args.is_empty()).then(|| args.args.clone()),
         shell,
         cwd: args.cwd.clone(),
         stdin: args.stdin.clone(),
-        login: args.login,
+        login: args.login.then_some(true),
         timeout_ms: args.timeout_ms,
-        foreground_wait_ms: None,
         options,
-        run_in_background: false,
-        ready: None,
-        compact: None,
-        one_shot: true,
-    };
+    }
+    .into_execute_request()?;
     let _ = validate_execute_request(&req)?;
     Ok(req)
 }
@@ -234,7 +250,7 @@ pub(crate) fn resolve_exec_input(args: &ExecArgs) -> Result<ResolvedExecInput, S
         usize::from(has_stdin_flag) + usize::from(has_positional) + usize::from(has_named);
     if mode_count == 0 {
         return Err(
-            "Specify one input mode: --stdin-json (or positional '-'), a positional JSON request object, or --command <CMD>."
+            "Specify one input mode: --stdin-json (or positional '-'), positional JSON, --command <CMD>, or --program <EXE> [--arg <VALUE>]..."
                 .to_string(),
         );
     }

@@ -1,5 +1,6 @@
 pub(crate) mod code_actions;
 mod diagnostics;
+pub(crate) mod hierarchy;
 pub(crate) mod inspection;
 
 use crate::client_ready::{
@@ -78,6 +79,7 @@ impl Drop for InitializingTransport {
 
 #[derive(Debug, Default, Clone)]
 struct ServerCapabilitiesSummary {
+    supports_call_hierarchy: bool,
     supports_pull_diagnostics: bool,
     supports_prepare_rename: bool,
     position_encoding: PositionEncoding,
@@ -129,6 +131,9 @@ impl LspClient {
             server_caps.get("positionEncoding").and_then(|v| v.as_str()),
         );
 
+        let supports_call_hierarchy = server_caps
+            .get("callHierarchyProvider")
+            .is_some_and(|provider| provider == true || provider.is_object());
         let supports_pull_diagnostics = server_caps
             .get("diagnosticProvider")
             .is_some_and(|v| !v.is_null() && *v != Value::Bool(false));
@@ -150,6 +155,7 @@ impl LspClient {
             detected,
             transport,
             caps: ServerCapabilitiesSummary {
+                supports_call_hierarchy,
                 supports_pull_diagnostics,
                 supports_prepare_rename,
                 position_encoding,

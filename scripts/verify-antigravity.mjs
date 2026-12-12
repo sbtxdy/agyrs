@@ -107,7 +107,7 @@ export function isExecBatchEnabled(config) {
       readOnly = true
     }
   }
-  if (profile === 'code' || readOnly) return false
+  if (profile === 'code' || profile === 'code+verify' || readOnly) return false
   if (config?.tools?.exec_batch?.enabled === false) return false
   if (toolsCsv !== null) {
     const enabled = new Set(toolsCsv.split(',').map(s => s.trim()).filter(Boolean))

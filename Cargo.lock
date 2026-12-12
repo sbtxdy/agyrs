@@ -123,6 +123,7 @@ dependencies = [
  "agyrs-core",
  "encoding_rs",
  "ignore",
+ "parking_lot 0.13.0",
  "proptest",
  "rayon",
  "regex",

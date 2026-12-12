@@ -847,6 +847,51 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
   }
 })
 
+test('Native argv and DAG inputs traverse the CLI and MCP boundaries', async () => {
+  const values = ['', 'with spaces', '中文💡', 'quote"foo', 'trailing slash \\', '&|<>%*']
+  const args = ['-e', 'process.stdout.write(JSON.stringify(process.argv.slice(1)))', '--', ...values]
+  const request = { cwd: repoRoot, program: process.execPath, args }
+  const disabled = spawnSync(binPath, ['exec', JSON.stringify(request)], {
+    encoding: 'utf8', windowsHide: true, timeout: 15_000,
+    env: buildIsolatedEnv(auditHome, { AGYRS_SHELL_DIRECT_SPAWN: '0' }),
+  })
+  assert.equal(JSON.parse(disabled.stdout).error_code, 'EXEC_FAILED')
+  for (const flags of [
+    ['exec', JSON.stringify(request)],
+    ['exec', '--cwd', repoRoot, '--program', process.execPath, ...args.flatMap(arg => ['--arg', arg])],
+  ]) {
+    const result = spawnSync(binPath, flags, {
+      encoding: 'utf8', windowsHide: true, timeout: 15_000, env: buildIsolatedEnv(auditHome),
+    })
+    assert.equal(result.status, 0, result.stderr || result.stdout)
+    assert.deepEqual(JSON.parse(JSON.parse(result.stdout).stdout), values)
+  }
+  const session = await openClient()
+  try {
+    const result = await session.call('exec', request)
+    assert.deepEqual(JSON.parse(result.json.stdout), values)
+    const version = await session.call('exec', { cwd: repoRoot, program: 'git', args: ['--version'] })
+    assert.match(version.json.stdout, /^git version/)
+    for (const program of ['noop.cmd', 'noop.bat']) {
+      const rejected = await session.call('exec', { cwd: repoRoot, program, args: [] })
+      assert.equal(rejected.json.error_code, 'EXEC_FAILED')
+    }
+    const dag = await session.call('exec_batch', {
+      cwd: repoRoot,
+      commands: [
+        { id: 'first', command: 'printf data; exit 4' },
+        { command: 'printf "%s" "$OUT_first"', inputs: ['first'] },
+        { command: 'printf done', finally: true },
+      ],
+    })
+    assert.equal(dag.json.ok, false)
+    assert.equal(dag.json.results[1].stdout, 'data')
+    assert.equal(dag.json.results[2].stdout, 'done')
+  } finally {
+    await session.close()
+  }
+})
+
 test('17. MCP resources/list, empty resources/templates/list, and embedded skill resources/read', async () => {
   const session = await openClient({
     AGYRS_SHELL_COMPACT_DEFAULT: '1',

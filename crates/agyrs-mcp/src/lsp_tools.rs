@@ -1,6 +1,8 @@
 //! Lazy LSP-backed semantic tools (`rename_symbol`, `diagnostics`, `semantic_refs`, `lsp_status`)
 //! with Tree-sitter fallbacks and CAS-atomic write execution via `EditServices`.
 
+mod hook;
+
 use crate::lsp_pos::resolve_pos0;
 use crate::roots::{canonical_paths_eq, sibling_workspace_roots};
 use agyrs_analyze::run_symbol_refs;
@@ -832,6 +834,10 @@ async fn run_semantic_refs_inner(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LspStatusArgs {
+    #[serde(default)]
+    hook_session: Option<String>,
+    #[serde(default)]
+    hook_rev: Option<String>,
     #[serde(default, rename = "cwd")]
     _cwd: Option<Value>,
     #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
@@ -883,6 +889,7 @@ async fn run_lsp_status_inner(
 
     match action {
         "status" => {}
+        "hook_diagnostics" => return hook::diagnostics(mgr, cwd, abs_target, &parsed).await,
         "warmup" | "restart" => {
             let l = lang.ok_or_else(|| {
                 ToolOutput::err(format!(

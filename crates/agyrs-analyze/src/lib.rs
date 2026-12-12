@@ -8,6 +8,7 @@ pub mod inspection;
 mod pack;
 mod refs;
 mod repo_map;
+pub mod trace;
 mod workspace_io;
 
 #[cfg(test)]

@@ -55,6 +55,40 @@ const GIT_ARG_FLAGS: &[&str] = &[
 
 const MAX_SHELL_NESTING_DEPTH: usize = 3;
 
+pub(super) fn check_native_policy(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    read_only_dirs: &[PathBuf],
+) -> Result<(), String> {
+    let program = Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "native argv requires an executable name".to_owned())?;
+    let name = command_stem(program);
+    if WRAPPERS.contains(&name.as_str())
+        || matches!(
+            name.as_str(),
+            "bash" | "sh" | "zsh" | "dash" | "ash" | "pwsh" | "powershell" | "cmd" | "wsl"
+        )
+    {
+        return Err("native argv does not support shell interpreters or wrappers".into());
+    }
+    let tokens: Vec<_> = std::iter::once(program)
+        .chain(args.iter().map(String::as_str))
+        .map(|text| SegToken {
+            text: text.to_owned(),
+            quoted: true,
+        })
+        .collect();
+    check_segment_tokens(
+        &tokens,
+        cwd,
+        &collect_protected_roots(cwd, read_only_dirs),
+        0,
+    )
+}
+
 pub(super) fn check_command_policy(
     command: &str,
     runtime: Runtime,

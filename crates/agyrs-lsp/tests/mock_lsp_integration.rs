@@ -486,16 +486,36 @@ async fn mock_lsp_covers_push_pull_utf16_retry_rename_and_singleflight() {
     let mut pull_ov = HashMap::new();
     pull_ov.insert(LspLanguage::TypeScript, script_pull);
     let pull_mgr = LspManager::with_overrides(1, Duration::from_secs(60), false, pull_ov);
+    assert!(
+        pull_mgr
+            .diagnostics_if_warm(&pull_file, &pull_dir, Duration::from_millis(400))
+            .await
+            .is_none()
+    );
+    assert!(pull_mgr.status_snapshot(&[]).servers.is_empty());
     let (_, pull_diags) = pull_mgr
         .diagnostics_for_file(&pull_file, &pull_dir, Some(Duration::from_secs(5)))
         .await
         .expect("pull diags");
     assert_eq!(pull_diags.len(), 1);
+    assert_eq!(
+        pull_mgr
+            .diagnostics_if_warm(&pull_file, &pull_dir, Duration::from_millis(400))
+            .await
+            .unwrap(),
+        pull_diags
+    );
     pull_mgr.shutdown_all().await;
 
     // Disabled manager & global helper check
     let _ = is_lsp_disabled();
     let disabled_mgr = LspManager::with_overrides(1, Duration::from_secs(10), true, HashMap::new());
+    assert!(
+        disabled_mgr
+            .diagnostics_if_warm(&pull_file, &pull_dir, Duration::from_millis(400))
+            .await
+            .is_none()
+    );
     let disabled_err = disabled_mgr
         .diagnostics_for_file(&pull_file, &pull_dir, None)
         .await

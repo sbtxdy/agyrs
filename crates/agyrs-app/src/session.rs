@@ -1324,7 +1324,7 @@ mod tests {
             .into_iter()
             .filter_map(|v| v["name"].as_str().map(str::to_owned))
             .collect();
-        assert_eq!(listed.len(), 12);
+        assert_eq!(listed.len(), 14);
         assert!(listed.contains(&"rename_symbol".to_string()));
         assert!(!listed.iter().any(|n| matches!(
             n.as_str(),
@@ -1375,8 +1375,10 @@ mod tests {
         all.shell.close().await;
 
         let (code_ro, _) = test_session_with_options(Profile::Code, true, false);
-        assert_eq!(code_ro.list_tools().len(), 5);
+        assert_eq!(code_ro.list_tools().len(), 6);
         assert!(code_ro.code.has_tool("inspect"));
+        assert!(code_ro.code.has_tool("trace"));
+        assert!(!code_ro.code.has_tool("verify_delta"));
         assert!(!code_ro.code.has_tool("code_actions"));
         assert!(code_ro.code.has_ipc_tool("diff_impact"));
         assert!(code_ro.code.has_ipc_tool("dep_graph"));

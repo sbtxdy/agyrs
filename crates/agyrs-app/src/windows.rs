@@ -250,6 +250,7 @@ fn build_worker_args(options: &Options) -> Vec<String> {
     let profile = match options.profile {
         Profile::All => "all",
         Profile::Code => "code",
+        Profile::CodeVerify => "code+verify",
         Profile::Shell => "shell",
     };
     args.extend(["--profile".to_string(), profile.to_string()]);

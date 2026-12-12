@@ -32,7 +32,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $DefaultCodeTools = @(
-    "batch_search", "apply_edits", "quick_outline", "read_slices", "checkpoint", "analyze", "rename_symbol", "inspect", "code_actions"
+    "batch_search", "apply_edits", "quick_outline", "read_slices", "checkpoint", "analyze", "rename_symbol", "inspect", "code_actions", "trace", "verify_delta"
 )
 $DefaultCodeEagerTools = @("batch_search", "apply_edits", "quick_outline", "read_slices")
 $DefaultShellTools = @("exec", "exec_batch", "log_read")
@@ -546,8 +546,9 @@ function Read-ToolSelection {
     }
     $enabled = @($enabled | Where-Object { $_ -notin $CliOnlyTools })
     $eager = @($eager | Where-Object { $_ -notin $CliOnlyTools })
-    if ($profile -eq "code") {
+    if ($profile -in @("code", "code+verify")) {
         $enabled = @($enabled | Where-Object { $_ -notin $ValidShellTools })
+        if ($profile -eq "code") { $enabled = @($enabled | Where-Object { $_ -ne "verify_delta" }) }
     } elseif ($profile -eq "shell") {
         $enabled = @($enabled | Where-Object { $_ -in $ValidShellTools })
     }
@@ -706,7 +707,10 @@ function Render-McpConfigJson {
     }
     if ($ExplicitShellTools) { $shellChoice.Enabled = $ShellToolList }
     if ($ExplicitShellEager) { $shellChoice.Eager = $ShellEagerList }
-    if ($SkipShell) { $shellChoice.Enabled = @() }
+    if ($SkipShell) {
+        $shellChoice.Enabled = @()
+        $codeChoice.Enabled = @($codeChoice.Enabled | Where-Object { $_ -ne "verify_delta" })
+    }
     $enabled = @(@($codeChoice.Enabled) + @($shellChoice.Enabled) | Where-Object { $_ } | Select-Object -Unique)
     $extras = @()
     if (-not $Existing -or $ReplaceTemplates) {
@@ -723,11 +727,13 @@ function Render-McpConfigJson {
     if ($codeChoice.Workspace) { $extras += @("--workspace", $codeChoice.Workspace) }
     $hasEnabledShell = @($enabled | Where-Object { $_ -in $ValidShellTools }).Count -gt 0
     $hasEnabledCode = @($enabled | Where-Object { $_ -notin $ValidShellTools }).Count -gt 0
-    $profile = if ($SkipShell -or -not $hasEnabledShell) { "code" } elseif (-not $hasEnabledCode) { "shell" } else { "all" }
+    $profile = if (-not $hasEnabledShell) {
+        if ("verify_delta" -in $enabled) { "code+verify" } else { "code" }
+    } elseif (-not $hasEnabledCode) { "shell" } else { "all" }
     $eagerValue = if ($eager.Count) { $eager -join "," } else { "none" }
 
     $envMap = [ordered]@{}
-    if ($profile -ne "code") {
+    if ($hasEnabledShell) {
         $envMap["AGYRS_SHELL_COMPACT_DEFAULT"] = "1"
         $envMap["AGYRS_SHELL_STRUCTURED_CONTENT"] = "0"
         $envMap["AGYRS_SHELL_REQUIRE_CWD"] = "0"
@@ -737,7 +743,7 @@ function Render-McpConfigJson {
     }
     if ($null -ne (Get-ConfigField $base env)) {
         foreach ($property in $base.env.PSObject.Properties) {
-            if ($profile -eq "code" -and $property.Name.StartsWith("AGYRS_SHELL_", [System.StringComparison]::Ordinal)) {
+            if (-not $hasEnabledShell -and $property.Name.StartsWith("AGYRS_SHELL_", [System.StringComparison]::Ordinal)) {
                 continue
             }
             $envMap[$property.Name] = $property.Value
@@ -745,7 +751,7 @@ function Render-McpConfigJson {
     }
     if ($null -ne (Get-ConfigField $sourceEntry env)) {
         foreach ($property in $sourceEntry.env.PSObject.Properties) {
-            if ($profile -eq "code" -and $property.Name.StartsWith("AGYRS_SHELL_", [System.StringComparison]::Ordinal)) {
+            if (-not $hasEnabledShell -and $property.Name.StartsWith("AGYRS_SHELL_", [System.StringComparison]::Ordinal)) {
                 continue
             }
             $envMap[$property.Name] = $property.Value
@@ -756,10 +762,10 @@ function Render-McpConfigJson {
         if ($null -ne $existingDirs) { $envMap["AGYRS_READ_ONLY_DIRS"] = $existingDirs }
     }
     if ($ShellBashPath) { $envMap["AGYRS_BASH"] = $ShellBashPath }
-    elseif ($profile -ne "code" -and -not $envMap.Contains("AGYRS_BASH") -and (Test-Path -LiteralPath $DefaultGitBash -PathType Leaf)) {
+    elseif ($hasEnabledShell -and -not $envMap.Contains("AGYRS_BASH") -and (Test-Path -LiteralPath $DefaultGitBash -PathType Leaf)) {
         $envMap["AGYRS_BASH"] = $DefaultGitBash
     }
-    if ($profile -eq "code") {
+    if (-not $hasEnabledShell) {
         if ($ExplicitScrubEnv -or $ExplicitPreserveEnv) {
             throw "-ScrubEnv and -PreserveEnv require shell tools (active config uses --profile code; pass -ShellTools or -ForceTemplates to enable shell tools)."
         }
@@ -794,7 +800,7 @@ function Render-McpConfigJson {
         -and (Test-SameStringSet -A $enabled -B $allDefaultTools) `
         -and (Test-SameStringSet -A $eager -B $allDefaultEager)
     $isDefaultCode = ($profile -eq "code") -and (-not $readOnlyMerged) `
-        -and (Test-SameStringSet -A $enabled -B $DefaultCodeTools) `
+        -and (Test-SameStringSet -A $enabled -B @($DefaultCodeTools | Where-Object { $_ -ne "verify_delta" })) `
         -and (Test-SameStringSet -A $eager -B $DefaultCodeEagerTools)
     if ($isDefaultAll) {
         $coreArgs = @()

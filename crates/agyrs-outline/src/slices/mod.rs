@@ -1,6 +1,7 @@
 //! Mixed exact-line, hit-context, and qualified-symbol reads.
 mod decode;
 mod fallback;
+mod history;
 #[cfg(test)]
 mod proptest_tests;
 mod render;
@@ -150,7 +151,7 @@ fn read_group(
     }
 
     let mut symbol_load_error: Option<String> = None;
-    if wants_symbols && symbols.is_none() {
+    if (wants_symbols || fp.len <= history::FILE_CAP as u64) && symbols.is_none() {
         if text.is_none() {
             // The shared AST analyzer takes contiguous UTF-8. Line reads have no such limit.
             if fp.len > MAX_OUTLINE_FILE_BYTES {
@@ -195,7 +196,8 @@ fn read_group(
                 }
             }
         }
-        if symbol_load_error.is_none()
+        if wants_symbols
+            && symbol_load_error.is_none()
             && let Some(source) = &text
         {
             if source.contains('\0') {
@@ -341,6 +343,10 @@ fn read_group(
             }
         }
     }
+    let source = text
+        .as_ref()
+        .filter(|source| source.len() <= history::FILE_CAP)
+        .cloned();
     let skeleton = if keep_skeleton_source && wants_symbols {
         text.zip(symbols).map(|(source, symbols)| SkeletonSource {
             source,
@@ -351,6 +357,7 @@ fn read_group(
         None
     };
     let file = (!finished.windows.is_empty()).then_some(FileResult {
+        source,
         display: group.display.clone(),
         encoded_source: requested.map(|(_, label)| {
             (
@@ -374,9 +381,23 @@ fn execute(
     cwd: &Path,
     cfg: ToolRuntimeConfig,
     max_chars: usize,
+    session: &str,
+    observed: &mut Vec<(PathBuf, String)>,
 ) -> Result<ToolOutput, String> {
     validate_existing_dir(cwd, "cwd")?;
     let cwd = canonicalize_best_effort(cwd);
+    if let Some(since) = &request.since_rev {
+        let (output, path, rev) = history::compare(
+            &request,
+            &cwd,
+            session,
+            since,
+            cfg.inline_max_bytes,
+            max_chars,
+        )?;
+        observed.push((path, rev));
+        return Ok(output);
+    }
     let mut groups = BTreeMap::new();
     let mut errors = Vec::new();
     let input_indices: Vec<_> = request.slices.iter().map(|s| s.input_index).collect();
@@ -490,6 +511,7 @@ fn execute(
             if file.windows.iter().any(|window| window.skip_chars != 0) {
                 return Err(format!("{}: start_char outside line", file.display));
             }
+            observed.push((group.path.clone(), file.rev.clone()));
             files.push(file);
             skeletons.push(outcome.skeleton);
         }
@@ -518,7 +540,7 @@ fn execute(
     let encoding = request.encoding.as_ref().map(|(_, label)| label.as_str());
     let mut budget = cfg.inline_max_bytes;
     let (mut page, mut truncated) = render_inline(max_chars, budget);
-    let mut metadata = page.metadata(encoding, truncated);
+    let mut metadata = page.metadata(encoding, request.session_id.as_deref(), truncated);
     if cfg.spill_enabled {
         let reduced = budget.saturating_sub(agyrs_core::continuation::overhead(&metadata));
         if agyrs_core::spill::exceeds_wire_budget(&page.text, reduced) {
@@ -569,7 +591,7 @@ fn execute(
             );
             page = packed;
         }
-        metadata = page.metadata(encoding, truncated);
+        metadata = page.metadata(encoding, request.session_id.as_deref(), truncated);
         let available = cfg
             .inline_max_bytes
             .saturating_sub(agyrs_core::continuation::overhead(&metadata));
@@ -583,6 +605,11 @@ fn execute(
         budget = available.saturating_sub(32);
         (page, truncated) = render_inline(max_chars, budget);
     }
+    for (file, (path, rev)) in files.iter().zip(observed.iter()) {
+        if let Some(source) = &file.source {
+            history::remember(&cwd, session, path, rev, Arc::clone(source));
+        }
+    }
     Ok(ToolOutput {
         text: page.text,
         is_error: false,
@@ -590,11 +617,17 @@ fn execute(
     })
 }
 
-pub(crate) async fn run_read_slices_request(
-    request: ReadSlicesRequest,
+pub async fn run_read_slices_scoped(
+    args: Value,
     cwd: &Path,
     cfg: ToolRuntimeConfig,
-) -> ToolOutput {
+    session: String,
+) -> (ToolOutput, Vec<(PathBuf, String)>) {
+    let request = match parse_read_slices_from_json(&args) {
+        Ok(request) => request,
+        Err(error) => return (error, Vec::new()),
+    };
+    let session = request.session_id.clone().unwrap_or(session);
     let cwd = cwd.to_owned();
     let (min_chars, default_chars) = agyrs_core::limits::compute_default_max_chars(
         cfg.inline_max_bytes,
@@ -602,24 +635,33 @@ pub(crate) async fn run_read_slices_request(
     );
     let max_chars = request.max_chars.unwrap_or(default_chars);
     if cfg.spill_enabled && max_chars < min_chars {
-        return ToolOutput::err(format!("Error: max_chars must be at least {min_chars}."));
+        return (
+            ToolOutput::err(format!("Error: max_chars must be at least {min_chars}.")),
+            Vec::new(),
+        );
     }
-    match spawn_rayon(move || execute(request, &cwd, cfg, max_chars)).await {
-        Some(Ok(output)) => output,
+    let result = spawn_rayon(move || {
+        let mut observed = Vec::new();
+        execute(request, &cwd, cfg, max_chars, &session, &mut observed)
+            .map(|output| (output, observed))
+    })
+    .await;
+    let error = match result {
+        Some(Ok(output)) => return output,
         Some(Err(error)) => ToolOutput::err(agyrs_core::budget::enforce_char_and_byte_budget(
             &format!("Error: {error}"),
             max_chars,
             cfg.inline_max_bytes,
         )),
         None => ToolOutput::err("Internal error: read_slices worker panicked"),
-    }
+    };
+    (error, Vec::new())
 }
 
 pub async fn run_read_slices(args: Value, cwd: &Path, cfg: ToolRuntimeConfig) -> ToolOutput {
-    match parse_read_slices_from_json(&args) {
-        Ok(request) => run_read_slices_request(request, cwd, cfg).await,
-        Err(error) => error,
-    }
+    run_read_slices_scoped(args, cwd, cfg, "default".to_owned())
+        .await
+        .0
 }
 
 #[cfg(all(test, windows))]
@@ -665,9 +707,16 @@ mod long_path_tests {
             "encoding": "utf-8"
         }))
         .expect("parse read_slices request");
-        let text = execute(req, &long_ws, ToolRuntimeConfig::default(), 16_384)
-            .expect("read_slices failed in long workspace")
-            .text;
+        let text = execute(
+            req,
+            &long_ws,
+            ToolRuntimeConfig::default(),
+            16_384,
+            "default",
+            &mut Vec::new(),
+        )
+        .expect("read_slices failed in long workspace")
+        .text;
         assert!(text.contains("long_ws_ok"), "{text}");
         assert!(
             !text.contains("//?/") && !text.contains(r"\\?\"),

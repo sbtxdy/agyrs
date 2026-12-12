@@ -1,0 +1,302 @@
+use crate::ts::extract::parse_tree_for_lang;
+use crate::ts::walk::{MAX_AST_ANALYSIS_BYTES, WalkControl, walk_tree_preorder};
+use agyrs_core::lang::detect_file_lang;
+use agyrs_core::{CallDispatch, CallFunction, CallGraphFile, CallSite};
+use std::path::Path;
+use tree_sitter::Node;
+
+const MAX_ENTRIES: usize = 16_384;
+
+fn identifier(mut node: Node<'_>) -> Option<Node<'_>> {
+    for _ in 0..16 {
+        node = match node.kind() {
+            "identifier"
+            | "field_identifier"
+            | "property_identifier"
+            | "type_identifier"
+            | "private_property_identifier"
+            | "name"
+            | "constant" => return Some(node),
+            "field_expression" | "selector_expression" | "field_access" => {
+                node.child_by_field_name("field")?
+            }
+            "member_expression" => node.child_by_field_name("property")?,
+            "attribute" => node.child_by_field_name("attribute")?,
+            "generic_function" => node.child_by_field_name("function")?,
+            "generic_type" => node.child_by_field_name("type")?,
+            "generic_name" => node.named_child(0)?,
+            "scoped_identifier"
+            | "qualified_identifier"
+            | "member_access_expression"
+            | "template_function" => node.child_by_field_name("name")?,
+            "parenthesized_expression" => node.named_child(0)?,
+            _ => node.child_by_field_name("declarator")?,
+        };
+    }
+    None
+}
+
+fn name(node: Node<'_>, source: &str) -> Option<String> {
+    let token = identifier(node)?;
+    let text = source.get(token.byte_range())?;
+    (!text.is_empty() && text.len() <= 256).then(|| text.to_owned())
+}
+
+fn owner(mut node: Node<'_>, source: &str) -> Option<String> {
+    for _ in 0..16 {
+        node = node.parent()?;
+        let parent = match node.kind() {
+            "impl_item" => node.child_by_field_name("type"),
+            "class" | "class_declaration" | "class_definition" | "struct_declaration"
+            | "trait_item" | "mod_item" | "class_specifier" | "struct_specifier" => {
+                node.child_by_field_name("name")
+            }
+            _ => continue,
+        };
+        return name(parent?, source);
+    }
+    None
+}
+
+fn is_function(kind: &str) -> bool {
+    matches!(
+        kind,
+        "arrow_function"
+            | "function_expression"
+            | "closure_expression"
+            | "generator_function"
+            | "lambda"
+            | "lambda_expression"
+            | "anonymous_function"
+            | "anonymous_method_expression"
+            | "func_literal"
+            | "function_item"
+            | "function_definition"
+            | "function_declaration"
+            | "method_definition"
+            | "method_declaration"
+            | "constructor_declaration"
+            | "generator_function_declaration"
+            | "method"
+            | "singleton_method"
+            | "local_function_statement"
+    )
+}
+
+fn function_name(node: Node<'_>) -> Option<Node<'_>> {
+    let parent = node.parent()?;
+    let target = match parent.kind() {
+        "variable_declarator" => parent.child_by_field_name("name"),
+        "let_declaration" => parent.child_by_field_name("pattern"),
+        "pair" => parent.child_by_field_name("key"),
+        "assignment" if node.kind() == "lambda" => parent.child_by_field_name("left"),
+        _ => node
+            .child_by_field_name("name")
+            .or_else(|| node.child_by_field_name("declarator")),
+    }?;
+    identifier(target)
+}
+
+fn call_site(node: Node<'_>, source: &str) -> Option<CallSite> {
+    let line = node.start_position().row + 1;
+    let mut dispatch = CallDispatch::Direct;
+    let mut target = match node.kind() {
+        "macro_invocation" => {
+            dispatch = CallDispatch::Macro;
+            node.child_by_field_name("macro")
+        }
+        "method_invocation" if node.child_by_field_name("object").is_none() => {
+            node.child_by_field_name("name")
+        }
+        "method_invocation" | "member_call_expression" | "scoped_call_expression" => {
+            dispatch = CallDispatch::Dynamic;
+            node.child_by_field_name("name")
+        }
+        "call" if node.child_by_field_name("method").is_some() => {
+            if node.child_by_field_name("receiver").is_some() {
+                dispatch = CallDispatch::Dynamic;
+            }
+            node.child_by_field_name("method")
+        }
+        "call_expression" | "call" | "invocation_expression" | "function_call_expression" => {
+            node.child_by_field_name("function")
+        }
+        _ => return None,
+    };
+    if let Some(generic) = target.filter(|target| target.kind() == "generic_function") {
+        target = generic.child_by_field_name("function");
+    }
+    let mut qualifier = None;
+    if let Some(target) = target {
+        match target.kind() {
+            "member_expression"
+            | "field_expression"
+            | "attribute"
+            | "selector_expression"
+            | "member_access_expression" => dispatch = CallDispatch::Dynamic,
+            "scoped_identifier" | "qualified_identifier" => {
+                qualifier = target
+                    .child_by_field_name("path")
+                    .or_else(|| target.child_by_field_name("scope"))
+                    .and_then(|path| name(path, source));
+            }
+            _ => {}
+        }
+    }
+    let name = target
+        .and_then(|target| name(target, source))
+        .unwrap_or_else(|| {
+            dispatch = CallDispatch::Dynamic;
+            String::new()
+        });
+    Some(CallSite {
+        name,
+        qualifier,
+        line,
+        dispatch,
+    })
+}
+
+pub(crate) fn extract(path: &Path, source: &str) -> Option<CallGraphFile> {
+    let language = detect_file_lang(path)?;
+    if !language.is_executable_code() || source.len() > MAX_AST_ANALYSIS_BYTES {
+        return None;
+    }
+    let tree = parse_tree_for_lang(language, source)?;
+    let mut file = CallGraphFile {
+        partial: tree.root_node().has_error(),
+        ..Default::default()
+    };
+    let mut enclosing: Vec<(usize, usize)> = Vec::new();
+    let mut entries = 0;
+    walk_tree_preorder(tree.root_node(), |node| {
+        if entries >= MAX_ENTRIES {
+            file.partial = true;
+            return WalkControl::Stop;
+        }
+        if !node.is_named() {
+            return WalkControl::SkipChildren;
+        }
+        while enclosing
+            .last()
+            .is_some_and(|(end, _)| *end <= node.start_byte())
+        {
+            enclosing.pop();
+        }
+        if is_function(node.kind()) {
+            let Some(token) = function_name(node) else {
+                file.partial = true;
+                return WalkControl::SkipChildren;
+            };
+            let Some(name) = name(token, source) else {
+                file.partial = true;
+                return WalkControl::SkipChildren;
+            };
+            let pos = token.start_position();
+            enclosing.push((node.end_byte(), file.functions.len()));
+            file.functions.push(CallFunction {
+                name,
+                owner: owner(node, source),
+                line: pos.row + 1,
+                byte_column0: pos.column,
+                calls: Vec::new(),
+            });
+            entries += 1;
+        } else if let Some(&(_, index)) = enclosing.last()
+            && let Some(site) = call_site(node, source)
+        {
+            file.functions[index].calls.push(site);
+            entries += 1;
+        }
+        WalkControl::Continue
+    });
+    Some(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trace_excludes_strings_refs_comments_and_nested_bodies() {
+        let src = r#"fn outer() { fn inner() { call(); } let f = unused; let s="ignored()"; outer(); /* comment() */ println!("x"); x.run(); Foo::make(); }"#;
+        let file = extract(Path::new("lib.rs"), src).unwrap();
+        assert!(!file.partial);
+        let calls = &file.functions[0].calls;
+        assert_eq!(calls.len(), 4, "{file:?}");
+        assert_eq!(calls[0].name, "outer");
+        assert_eq!(calls[1].dispatch, CallDispatch::Macro);
+        assert_eq!(calls[2].dispatch, CallDispatch::Dynamic);
+        assert_eq!(calls[3].qualifier.as_deref(), Some("Foo"));
+        assert_eq!(file.functions[1].calls[0].name, "call");
+    }
+
+    #[test]
+    fn trace_skips_unowned_closures_without_losing_named_functions() {
+        for (path, source) in [
+            (
+                "demo.js",
+                "function outer(){ const named = () => local(); return () => leaf() }",
+            ),
+            (
+                "demo.js",
+                "function outer(){ const named = function(){ local() }; return function(){ leaf() } }",
+            ),
+            (
+                "demo.py",
+                "def outer():\n    named = lambda: local()\n    return lambda: leaf()",
+            ),
+            (
+                "demo.rs",
+                "fn outer() { let named = || local(); || leaf() }",
+            ),
+        ] {
+            let file = extract(Path::new(path), source).unwrap();
+            assert!(file.partial, "{path}: {file:?}");
+            assert_eq!(file.functions.len(), 2, "{path}: {file:?}");
+            assert!(file.functions[0].calls.is_empty(), "{path}: {file:?}");
+            assert_eq!(file.functions[1].name, "named");
+            assert_eq!(file.functions[1].calls[0].name, "local");
+        }
+    }
+
+    #[test]
+    fn trace_distinguishes_implicit_and_explicit_receivers() {
+        for (path, source) in [
+            (
+                "demo.java",
+                "class Main { void root() { next(); obj.next(); } }",
+            ),
+            ("demo.rb", "def root\n  next_fn()\n  obj.next_fn()\nend"),
+        ] {
+            let file = extract(Path::new(path), source).unwrap();
+            let calls = &file.functions[0].calls;
+            assert_eq!(calls[0].dispatch, CallDispatch::Direct, "{path}: {file:?}");
+            assert_eq!(calls[1].dispatch, CallDispatch::Dynamic, "{path}: {file:?}");
+        }
+    }
+
+    #[test]
+    fn trace_extracts_calls_across_grammars() {
+        for (path, source) in [
+            ("demo.ts", "const root = () => next();"),
+            ("demo.py", "def root():\n    next()"),
+            ("demo.c", "void root() { next(); }"),
+            ("demo.go", "package demo\nfunc root() { next() }\n"),
+            ("demo.java", "class Main { void root() { next(); } }"),
+            ("demo.cs", "class Main { void root() { next(); } }"),
+            ("demo.php", "<?php function root() { next(); }"),
+            ("demo.rb", "def root\n  next_fn()\nend"),
+        ] {
+            let file = extract(Path::new(path), source).unwrap();
+            assert_eq!(file.functions.len(), 1, "{path}: {file:?}");
+            let function = &file.functions[0];
+            assert_eq!(function.name, "root", "{path}: {file:?}");
+            assert_eq!(function.calls.len(), 1, "{path}: {file:?}");
+            assert!(
+                function.calls[0].name.starts_with("next"),
+                "{path}: {file:?}"
+            );
+        }
+    }
+}

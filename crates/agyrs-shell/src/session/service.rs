@@ -494,6 +494,7 @@ impl ExecutionService {
         }
         let admit_req = AdmissionRequest {
             command: req.command.clone(),
+            native_args: req.native_args.clone(),
             runtime: req.shell,
             cwd: req.cwd.clone(),
             timeout_ms: req.timeout_ms,

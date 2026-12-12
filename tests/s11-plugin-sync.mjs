@@ -763,8 +763,8 @@ export async function s11PluginPackagingAndSync({
         assert.equal(server.args.includes("--tools"), false, `Default unified install should omit redundant --tools list: ${JSON.stringify(server.args)}`);
         assert.equal(server.args.includes("--eager-tools"), false, `Default unified install should omit redundant --eager-tools list: ${JSON.stringify(server.args)}`);
         const defaultSchema = JSON.parse(execFileSync(unifiedCodeBin, ["schema"], { env: isolatedEnv, encoding: "utf8" }));
-        assert.equal(defaultSchema.tools.length, 12);
-        for (const name of ["inspect", "code_actions"]) {
+        assert.equal(defaultSchema.tools.length, 14);
+        for (const name of ["inspect", "code_actions", "trace", "verify_delta"]) {
           assert.ok(defaultSchema.tools.some(tool => tool.name === name));
         }
         assert.ok(server.args.includes("--hot-reload"), `Unified install must enable --hot-reload by default: ${JSON.stringify(server.args)}`);

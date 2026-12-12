@@ -29,6 +29,8 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs apply [OPTIONS]                                    Atomic single- or multi-file CAS edits\n\
            agyrs rename-symbol [OPTIONS] <PATH> <NEW_NAME>          Semantic cross-file rename via lazy LSP + CAS\n\
            agyrs inspect --symbol NAME | --path FILE --line N       Definition, type, implementations, callers and tests\n\
+           agyrs trace SYMBOL [--to SYMBOL]                         Static call graph; opt in to semantic evidence\n\
+           agyrs verify-delta [--checkpoint LABEL]                  Compare recorded runs without executing commands\n\
            agyrs code-actions --json-stdin                          Preview or apply a bound LSP quick fix\n\
            agyrs diagnostics [OPTIONS] [PATHS...]                   LSP diagnostics (defaults to Git dirty files)\n\
            agyrs semantic-refs [OPTIONS] <PATH> [SYMBOL]            LSP semantic references (AST fallback)\n\
@@ -48,7 +50,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs help [SUBCOMMAND]                                  Show help for a subcommand\n\
          \n\
          MCP server options:\n\
-           --profile all|code|shell  --tools CSV  --eager-tools CSV|none  --read-only\n\
+           --profile all|code|code+verify|shell  --tools CSV  --eager-tools CSV|none  --read-only\n\
            --read-only-dir DIR  --writable-dir DIR  --workspace DIR  --ipc  --hot-reload\n\
            Available --tools: {tools_csv}\n\
          \n\
@@ -67,7 +69,7 @@ pub fn root_help_text() -> String {
 pub fn mcp_help_text_for_tools(tool_names: &[&str]) -> String {
     let tools_csv = tool_names.join(",");
     format!(
-        "Usage: agyrs mcp [--profile all|code|shell] [--tools CSV] [--eager-tools CSV|none] [--read-only] [--read-only-dir DIR] [--writable-dir DIR] [--workspace DIR] [--ipc] [--hot-reload]\n\
+        "Usage: agyrs mcp [--profile all|code|code+verify|shell] [--tools CSV] [--eager-tools CSV|none] [--read-only] [--read-only-dir DIR] [--writable-dir DIR] [--workspace DIR] [--ipc] [--hot-reload]\n\
          \n\
          Runs the unified Windows MCP JSON-RPC stdio server (NDJSON + Content-Length framing).\n\
          Supports both MCP 2026-07-28 (`server/discover`) and 2025-era (`initialize`) clients.\n\
@@ -76,7 +78,7 @@ pub fn mcp_help_text_for_tools(tool_names: &[&str]) -> String {
          AGYRS_MAX_INLINE_BYTES overrides the host budget (Codex 16384, Antigravity 10200, generic 9800).\n\
          \n\
          Options:\n\
-           --profile <MODE>         Tool surface profile: all (default) | code | shell\n\
+           --profile <MODE>         all (default) | code | code+verify (comparison only) | shell\n\
            --tools <CSV>            Comma-separated subset of MCP tools to expose:\n\
                                     {tools_csv}\n\
            --eager-tools <CSV|none> Comma-separated subset of eager tools (or `none`)\n\
@@ -278,6 +280,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Options:\n\
                --cwd <DIR>              Workspace root (default: current dir)\n\
                --kind <KIND>            Filter positional symbol slices by kind\n\
+               --since-rev <REV>        Changed functions since resident read (one plain path)\n\
+               --session-id <ID>        Scope resident read history\n\
                -C, --context <N>        Default context lines around symbol slices (0..=200)\n\
                --encoding <ENC>         auto | utf-8 | utf-16le | utf-16be | gb18030 | gbk\n\
                --skeleton-fallback      Return AST skeleton instead of truncated head when exceeding budget\n\
@@ -371,6 +375,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --rollback-on-verify-fail Atomically roll back edits if inline --verify fails\n\
                --strict-rev             Reject stale expected_rev and keep literal edits inside the requested line range\n\
                --verify <CMD>           Run post-commit verify command (exit 0 once edits commit; check PASS/FAIL)\n\
+               --verify-record          Record synchronous verify for verify-delta\n\
                --verify-cwd <DIR>       Working directory for --verify (requires --verify; confined to --cwd / writable dirs)\n\
                --verify-shell <SHELL>   Verify using bash, pwsh, or python\n\
                --verify-foreground-wait-ms <MS> Return job_id after this wait with resident job_wait and rollback off\n\
@@ -382,6 +387,11 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",
         ),
+        "verify-delta" => Some(
+            "Usage: agyrs verify-delta [--cwd DIR] [--session-id ID] [--checkpoint LABEL|TX] [--baseline ID] [--json]\n\
+             Compares the latest recorded run with a prior matching run. No command execution.\n\
+             Produce records with authorized verify --record or apply --verify CMD --verify-record.",
+        ),
         "verify" => Some(
             "Usage: agyrs verify [OPTIONS] [--] <COMMAND...>\n\
              \n\
@@ -390,6 +400,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Returns exit 0 on PASS, exit 1 on FAIL/TIMEOUT/ERROR.\n\
              \n\
              Options (must appear before <COMMAND>):\n\
+               --record                 Record fingerprints for verify-delta\n\
+               --session-id <ID>        Scope --record to this checkpoint session\n\
                --cwd <DIR>              Working directory (default: current dir)\n\
                -t, --timeout <SEC>      Timeout in seconds (1..=3600, default: 60)\n\
                --max-chars <N>          Max compacted output chars (300..=1048576, default: 6000)\n\
@@ -551,6 +563,12 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC\n\
                -h, --help               Show this help",
+        ),
+        "trace" => Some(
+            "Usage: agyrs trace SYMBOL [--direction forward|reverse|path] [--to SYMBOL]\n\
+             [--path FILE] [--line N] [--to-path FILE] [--to-line N] [--max-depth 1..8]\n\
+             [--max-results 1..200] [--max-chars N] [--cwd DIR] [--semantic]\n\
+             Static by default; --semantic requests LSP Call Hierarchy when available.",
         ),
         "inspect" => Some(
             "Usage: agyrs inspect --symbol NAME [--path FILE] | --path FILE --line N [--character COL]\n\

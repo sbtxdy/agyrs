@@ -255,10 +255,24 @@ impl Request {
         let canon_root = scope.canon_root;
         let explicit_sid = self.session_id.as_deref().map(str::trim);
         let ckpt_scope = resolve_scope(canon_root, explicit_sid);
+        let mark = match &inputs {
+            PreparedInputs::Mark(Some(label)) => {
+                super::delta::Mark::prepare(canon_root, explicit_sid, label)
+            }
+            _ => None,
+        };
         // Extract the snapshot while briefly holding SESSIONS, then release locks before
         // waiting on cross-process file locks, reading disk files, or writing commits.
         let prepared = registry::with_session_for_scope(canon_root, explicit_sid, |s| {
-            inputs.into_work(s, canon_root)
+            let work = inputs.into_work(s, canon_root)?;
+            if let Some(mark) = mark
+                && mark.pin(s, canon_root).is_err()
+                && let PreparedCheckpointWork::Early(mut text) = work
+            {
+                text.push_str(" [verify_delta unavailable]");
+                return Ok(PreparedCheckpointWork::Early(text));
+            }
+            Ok(work)
         })?;
         self.finish_prepared(
             scope,

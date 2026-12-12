@@ -1197,6 +1197,7 @@ async fn strict_validation_rejects_regex_with_ignore_indentation_and_blank_verif
         ApplyEditsRequest {
             dry_run: true,
             verify: Some(VerifySpec {
+                record: false,
                 shell: None,
                 foreground_wait_ms: None,
                 command: "echo hi".to_string(),

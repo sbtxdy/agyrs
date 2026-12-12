@@ -60,6 +60,8 @@ pub struct BatchCommandItem {
     pub after: Option<Vec<String>>,
     #[serde(default)]
     pub after_any: Option<Vec<String>>,
+    pub inputs: Option<Vec<String>>,
+    pub finally: Option<bool>,
 }
 
 /// Request payload for `exec_batch`.
@@ -87,7 +89,9 @@ pub struct PreparedBatchItem {
     pub filter: Option<Regex>,
     pub(crate) after: Vec<usize>,
     pub(crate) after_any: Vec<usize>,
-    pub(crate) has_dependents: bool,
+    pub(crate) inputs: Vec<usize>,
+    pub(crate) capture_stdout: bool,
+    pub(crate) finally: bool,
     pub(crate) raw_file: bool,
 }
 
@@ -142,6 +146,7 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
         }
         let effective = ExecuteRequest {
             command: item.command.clone(),
+            native_args: None,
             shell: item.shell.or(req.shell).unwrap_or(Runtime::Bash),
             cwd: item.cwd.clone().or_else(|| req.cwd.clone()),
             stdin: item.stdin.clone(),
@@ -166,7 +171,9 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
             filter: validated.filter,
             after: dag.after[index].clone(),
             after_any: dag.after_any[index].clone(),
-            has_dependents: dag.has_dependents[index],
+            inputs: dag.inputs[index].clone(),
+            capture_stdout: dag.inputs.iter().any(|sources| sources.contains(&index)),
+            finally: item.finally.unwrap_or(false),
             raw_file: item.raw_file.unwrap_or(false),
         });
     }
@@ -339,6 +346,7 @@ struct BatchWorkerShared {
 fn compute_skip_reason(
     shared: &BatchWorkerShared,
     dep_skip: Option<(ErrorCode, &'static str)>,
+    fail_fast: bool,
 ) -> Option<(ErrorCode, &'static str)> {
     if shared.shutdown.is_cancelled() {
         Some((
@@ -361,7 +369,7 @@ fn compute_skip_reason(
             ErrorCode::BatchDeadline,
             "This item was not dispatched. It can be retried individually.",
         ))
-    } else if shared.fail_fast && shared.failed.load(Ordering::Acquire) {
+    } else if fail_fast && shared.failed.load(Ordering::Acquire) {
         Some((
             ErrorCode::BatchFailFast,
             "An earlier item failed before this item was dispatched.",
@@ -384,7 +392,8 @@ async fn dispatch_or_skip_item(
         name: item.name.as_deref(),
     };
 
-    if let Some((error_code, hint)) = compute_skip_reason(shared, dep_skip) {
+    let fail_fast = shared.fail_fast && !item.finally;
+    if let Some((error_code, hint)) = compute_skip_reason(shared, dep_skip, fail_fast) {
         let v = BatchNotStartedItem {
             index: idx,
             id: ident.id.map(str::to_string),
@@ -426,7 +435,7 @@ async fn dispatch_or_skip_item(
                 allow_roots: shared.allow_roots,
                 extra_env,
                 capture_dag_stdout: scheduler.and_then(|s| s.capture_for(idx)),
-                abort: shared.fail_fast.then(|| shared.fail_fast_abort.clone()),
+                abort: fail_fast.then(|| shared.fail_fast_abort.clone()),
             },
             shared.cancel.clone(),
         )
@@ -455,7 +464,7 @@ async fn dispatch_or_skip_item(
                 Some(c) if c == ErrorCode::ExecCancelled.as_str()
                     || c == ErrorCode::ServerClosed.as_str()
             );
-        let aborted_by_fail_fast = shared.fail_fast
+        let aborted_by_fail_fast = fail_fast
             && shared.fail_fast_abort.is_cancelled()
             && !cancel_or_shutdown
             && tagged.get("killed_by").and_then(Value::as_str) == Some("kill")

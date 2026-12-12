@@ -10,6 +10,7 @@ mod sfc;
 mod slices;
 mod tool;
 mod tool_notes;
+mod trace;
 mod ts;
 
 #[cfg(test)]
@@ -24,7 +25,9 @@ use std::path::Path;
 pub use dir_scan::MAX_DIR_OUTLINE_FILES;
 #[cfg(test)]
 pub(crate) use slices::parse_read_slices_from_json;
-pub use slices::{MAX_SLICE_CONTEXT_LINES, MAX_SLICE_RADIUS, run_read_slices};
+pub use slices::{
+    MAX_SLICE_CONTEXT_LINES, MAX_SLICE_RADIUS, run_read_slices, run_read_slices_scoped,
+};
 pub use tool::{
     MAX_OUTLINES, MAX_SYMBOLS_FILTER, OutlineRenderMode, QuickOutlineRequest,
     parse_quick_outline_from_json, run_quick_outline, run_quick_outline_request,
@@ -43,6 +46,10 @@ pub(crate) fn format_path_io_error(err: &std::io::Error, display: &str) -> Strin
 pub struct TreeSitterAstAnalyzer;
 
 impl AstAnalyzer for TreeSitterAstAnalyzer {
+    fn extract_call_graph(&self, path: &Path, source: &str) -> Option<agyrs_core::CallGraphFile> {
+        trace::extract(path, source)
+    }
+
     fn is_supported_path(&self, path: &Path) -> bool {
         lang::is_supported_outline_path(path)
     }

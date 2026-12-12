@@ -30,6 +30,7 @@ mod search;
 mod semantic;
 mod semantic_refs;
 mod snapshot;
+mod trace;
 mod verify;
 
 pub use help::{
@@ -153,6 +154,7 @@ pub async fn run_cli_subcommand(
         "outline" => unwrap_outcome(outline::run_outline_cli(args, stdin_override).await),
         "search" => unwrap_outcome(search::run_search_cli(args, stdin_override).await),
         "apply" => unwrap_outcome(apply::run_apply_cli(args, stdin_override).await),
+        "trace" => unwrap_outcome(trace::run_trace_cli(args, stdin_override).await),
         "inspect" | "code-actions" => {
             unwrap_outcome(semantic::run(subcmd == "inspect", args, stdin_override).await)
         }
@@ -167,6 +169,7 @@ pub async fn run_cli_subcommand(
         }
         "lsp" => unwrap_outcome(lsp::run_lsp_cli(args).await),
         "verify" => unwrap_outcome(verify::run_verify_cli(args).await),
+        "verify-delta" => unwrap_outcome(verify::run_delta_cli(args).await),
         "diff-impact" => {
             unwrap_outcome(diff_impact::run_diff_impact_cli(args, stdin_override).await)
         }

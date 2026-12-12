@@ -15,6 +15,7 @@ pub enum Profile {
     #[default]
     All,
     Code,
+    CodeVerify,
     Shell,
 }
 
@@ -23,9 +24,10 @@ impl Profile {
         match value {
             "all" => Ok(Self::All),
             "code" => Ok(Self::Code),
+            "code+verify" => Ok(Self::CodeVerify),
             "shell" => Ok(Self::Shell),
             _ => Err(format!(
-                "Unknown --profile '{value}'. Expected all, code or shell."
+                "Unknown --profile '{value}'. Expected all, code, code+verify or shell."
             )),
         }
     }
@@ -197,8 +199,11 @@ impl Entry {
 
     fn admitted(self, profile: Profile) -> bool {
         match self.engine {
+            Engine::Code(_) if self.name == "verify_delta" => {
+                matches!(profile, Profile::All | Profile::CodeVerify)
+            }
             Engine::Code(_) => profile != Profile::Shell,
-            Engine::Shell => profile != Profile::Code,
+            Engine::Shell => matches!(profile, Profile::All | Profile::Shell),
         }
     }
 }
@@ -543,6 +548,38 @@ mod tests {
     }
 
     #[test]
+    fn comparison_profile_never_grants_execution() {
+        for read_only in [true, false] {
+            let registry = Registry::select(
+                Profile::parse("code+verify").expect("profile"),
+                None,
+                None,
+                read_only,
+            )
+            .expect("selection");
+            assert!(registry.find("verify_delta").is_some());
+            assert!(!registry.can_execute());
+            assert!(registry.shell_filter().enabled_tools().is_empty());
+            for name in ["trace", "verify_delta"] {
+                assert!(!registry.is_eager_for(HostKind::Codex, name));
+                assert!(!registry.eager.contains(name));
+            }
+        }
+        for profile in [Profile::Code, Profile::Shell] {
+            assert!(Registry::select(profile, Some("verify_delta"), None, false).is_err());
+        }
+        assert!(
+            Registry::select(
+                Profile::CodeVerify,
+                Some("exec,exec_batch,job_start"),
+                None,
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn unified_catalog_preserves_full_schemas_and_filters_aliases() {
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
         assert_eq!(defaults.eager.len(), 5);
@@ -556,6 +593,8 @@ mod tests {
             "rename_symbol",
             "inspect",
             "code_actions",
+            "trace",
+            "verify_delta",
             "exec",
             "exec_batch",
             "log_read",
@@ -592,7 +631,7 @@ mod tests {
                 .expect("all")
                 .enabled
                 .len(),
-            16
+            18
         );
         let job_wait_only =
             Registry::select(Profile::All, Some("job_wait"), None, false).expect("job_wait");
@@ -816,9 +855,9 @@ mod tests {
 
         let all_names = Registry::all_tool_names().join(",");
         let all = Registry::select(Profile::All, Some(&all_names), None, false)
-            .expect("all 16 catalog tools");
+            .expect("all 18 catalog tools");
         let defs = all.definitions();
-        assert_eq!(defs.len(), 16);
+        assert_eq!(defs.len(), 18);
         for def in &defs {
             let name = def["name"].as_str().expect("tool name");
             assert!(

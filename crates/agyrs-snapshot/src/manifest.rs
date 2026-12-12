@@ -82,20 +82,41 @@ fn detect_manifests_in_dir(
         read_bounded_regular_file(&dir_path.join(name), DEFAULT_MAX_MANIFEST_BYTES)
     };
     let mut hints = Vec::new();
+    let mut tests = Vec::new();
 
     if let Some(raw) = read_if_present("package.json")
         && let Some(hint) = parse_package_json(&raw, &prefix)
     {
+        if is_root
+            && serde_json::from_str::<serde_json::Value>(&raw)
+                .is_ok_and(|package| package["scripts"]["test"].is_string())
+        {
+            tests.push(if has_file("pnpm-lock.yaml") {
+                "pnpm test"
+            } else if has_file("yarn.lock") {
+                "yarn test"
+            } else {
+                "npm test"
+            });
+        }
         hints.push(hint);
     }
     if let Some(raw) = read_if_present("Cargo.toml") {
+        tests.push("cargo test");
         hints.push(parse_cargo_toml(&raw, &prefix));
     }
     if let Some(raw) = read_if_present("pyproject.toml") {
+        if raw.contains("pytest") {
+            tests.push("python -m pytest");
+        }
         hints.push(parse_pyproject_toml(&raw, &prefix));
     }
     if let Some(raw) = read_if_present("go.mod") {
+        tests.push("go test ./...");
         hints.push(parse_go_mod(&raw, &prefix));
+    }
+    if is_root && !tests.is_empty() {
+        hints.push(format!("Test candidates (not run): {}", tests.join(", ")));
     }
 
     // Presence-only ecosystem markers: (root_only, candidate_filenames, optional_tag).

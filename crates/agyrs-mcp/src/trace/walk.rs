@@ -1,0 +1,312 @@
+use super::{Graph, Instant, LspManager, Request, ToolOutput, label};
+use crate::lsp_tools::read_text_for_lsp;
+use agyrs_core::paths::canonicalize_best_effort;
+use agyrs_core::rayon_bridge::spawn_rayon;
+use agyrs_core::rev::content_rev;
+use agyrs_lsp::{CallTarget, LspError};
+use serde_json::json;
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::path::Path;
+use std::time::Duration;
+
+const LSP_REQUESTS: usize = 12;
+
+#[derive(Clone, Copy)]
+struct Step {
+    source: usize,
+    target: usize,
+    line: Option<usize>,
+    depth: usize,
+}
+
+impl Step {
+    fn render(self, graph: &Graph, reverse: bool, suffix: &str) -> String {
+        let (from, to) = if reverse {
+            (self.target, self.source)
+        } else {
+            (self.source, self.target)
+        };
+        let evidence = match self.line {
+            Some(line) => format!("[static] L{line}"),
+            None => "[semantic]".into(),
+        };
+        format!(
+            "{} {evidence} {} -> {}{suffix}",
+            self.depth,
+            label(graph, from),
+            label(graph, to)
+        )
+    }
+}
+
+fn path_key(path: &Path) -> String {
+    let path = path.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        path.to_ascii_lowercase()
+    } else {
+        path
+    }
+}
+
+struct Evidence<'graph> {
+    graph: &'graph Graph,
+    files: HashMap<String, usize>,
+    locations: HashMap<(usize, usize, usize, bool), usize>,
+    remaining: usize,
+    issues: BTreeSet<&'static str>,
+    semantic: bool,
+}
+
+impl<'graph> Evidence<'graph> {
+    fn new(graph: &'graph Graph, request: &Request) -> Self {
+        let mut files = HashMap::new();
+        let mut locations = HashMap::new();
+        if request.semantic {
+            for (index, file) in graph.sources.iter().enumerate() {
+                files.insert(path_key(&file.path), index);
+            }
+            for (index, function) in graph.functions.iter().enumerate() {
+                let def = &function.definition;
+                locations.insert((function.file, def.line, def.byte_column0, false), index);
+                locations.insert(
+                    (function.file, def.line, function.utf16_column0, true),
+                    index,
+                );
+            }
+        }
+        let mut issues = BTreeSet::new();
+        if graph.partial {
+            issues
+                .insert("workspace scan incomplete (anonymous bodies, read, syntax or size limit)");
+        }
+        if request.reverse {
+            issues.extend(&graph.reverse_issues);
+        }
+        Self {
+            graph,
+            files,
+            locations,
+            remaining: LSP_REQUESTS,
+            issues,
+            semantic: false,
+        }
+    }
+
+    fn match_target(&self, target: &CallTarget) -> Option<usize> {
+        let file = *self.files.get(&path_key(&target.path))?;
+        self.locations
+            .get(&(file, target.line, target.column0, target.utf16))
+            .copied()
+    }
+
+    async fn hierarchy(
+        &mut self,
+        request: &Request,
+        index: usize,
+        manager: &LspManager,
+    ) -> BTreeSet<usize> {
+        let mut targets = BTreeSet::new();
+        if !request.semantic {
+            return targets;
+        }
+        if self.remaining == 0 {
+            self.issues.insert("Call Hierarchy budget exhausted");
+            return targets;
+        }
+        self.remaining -= 1;
+        let function = &self.graph.functions[index];
+        let source = &self.graph.sources[function.file];
+        let def = &function.definition;
+        let position = ((def.line - 1) as u32, def.byte_column0 as u32);
+        let timeout = request
+            .deadline
+            .saturating_duration_since(Instant::now())
+            .min(Duration::from_secs(15));
+        let query = manager.call_hierarchy_at(
+            &source.path,
+            (position, &source.revision),
+            &source.root,
+            request.reverse,
+            timeout,
+        );
+        match tokio::time::timeout(timeout, query).await {
+            Ok(Ok(hierarchy)) => {
+                self.semantic = true;
+                if hierarchy.partial {
+                    self.issues.insert("incomplete Call Hierarchy response");
+                }
+                for target in hierarchy.targets {
+                    if let Some(target) = self.match_target(&target) {
+                        targets.insert(target);
+                    } else {
+                        self.issues
+                            .insert("unmatched or external LSP calls skipped");
+                    }
+                }
+            }
+            Ok(Err(LspError::Disabled)) => {
+                self.issues.insert("LSP disabled; static fallback");
+            }
+            Ok(Err(_)) => {
+                self.issues
+                    .insert("Call Hierarchy unavailable; static fallback");
+            }
+            Err(_) => {
+                self.issues
+                    .insert("Call Hierarchy timed out; static fallback");
+            }
+        }
+        targets
+    }
+}
+
+fn ancestor(parents: &HashMap<usize, Step>, mut node: usize, target: usize) -> bool {
+    loop {
+        if node == target {
+            return true;
+        }
+        let Some(step) = parents.get(&node) else {
+            return false;
+        };
+        node = step.source;
+    }
+}
+
+pub(super) async fn trace(
+    graph: &Graph,
+    request: &Request,
+    start: usize,
+    target: Option<usize>,
+    manager: &LspManager,
+) -> Result<ToolOutput, String> {
+    let mut evidence = Evidence::new(graph, request);
+    let mut queue = VecDeque::from([(start, 0)]);
+    let mut visited = HashSet::from([start]);
+    let mut parents = HashMap::new();
+    let mut lines = Vec::new();
+    let mut examined = 0;
+    'walk: while let Some((current, depth)) = queue.pop_front() {
+        if target == Some(current) {
+            break;
+        }
+        if Instant::now() >= request.deadline {
+            evidence.issues.insert("trace timed out");
+            break;
+        }
+        let node = &graph.functions[current];
+        let edges = if request.reverse {
+            &node.incoming
+        } else {
+            &node.outgoing
+        };
+        if depth == request.depth {
+            if !edges.is_empty() || !node.issues.is_empty() || request.semantic {
+                evidence.issues.insert("max_depth reached");
+            }
+            continue;
+        }
+        if !request.reverse {
+            evidence.issues.extend(&node.issues);
+        }
+        let semantic = evidence.hierarchy(request, current, manager).await;
+        let static_edges = edges
+            .iter()
+            .filter(|edge| !semantic.contains(&edge.target))
+            .map(|edge| (edge.target, Some(edge.line)));
+        for (next, line) in semantic
+            .iter()
+            .map(|target| (*target, None))
+            .chain(static_edges)
+        {
+            if examined == request.limit {
+                evidence.issues.insert("max_results reached");
+                break 'walk;
+            }
+            examined += 1;
+            let step = Step {
+                source: current,
+                target: next,
+                depth: depth + 1,
+                line,
+            };
+            let suffix = if visited.insert(next) {
+                parents.insert(next, step);
+                queue.push_back((next, depth + 1));
+                ""
+            } else if ancestor(&parents, current, next) {
+                " [cycle]"
+            } else {
+                " [seen]"
+            };
+            if target.is_none() {
+                lines.push(step.render(graph, request.reverse, suffix));
+            } else if target == Some(next) {
+                break 'walk;
+            }
+        }
+    }
+    let mode = match target {
+        Some(end) => {
+            if visited.contains(&end) {
+                let mut cursor = end;
+                while let Some(step) = parents.get(&cursor) {
+                    lines.push(step.render(graph, false, ""));
+                    cursor = step.source;
+                }
+                lines.reverse();
+                if end == start {
+                    lines.push("Same function (zero hops).".into());
+                }
+            } else {
+                lines.push("No path established within the scanned graph and budgets.".into());
+            }
+            format!("path to {}", label(graph, end))
+        }
+        None if request.reverse => "reverse".to_owned(),
+        None => "forward".to_owned(),
+    };
+    if lines.is_empty() {
+        lines.push("No resolved calls in the scanned graph.".into());
+    }
+    let source = if evidence.semantic {
+        "[semantic] + [static]"
+    } else {
+        "[static]"
+    };
+    let complete = evidence.issues.is_empty();
+    let partial = if complete { "" } else { "[partial] " };
+    let mut text = format!(
+        "{partial}{source} {} | {mode} | static = AST name candidates, not runtime proof\n{}",
+        label(graph, start),
+        lines.join("\n")
+    );
+    if !complete {
+        text.push_str("\n[partial] ");
+        text.push_str(&evidence.issues.into_iter().collect::<Vec<_>>().join("; "));
+    }
+    let sources: BTreeSet<_> = visited
+        .into_iter()
+        .chain(target)
+        .map(|index| graph.functions[index].file)
+        .collect();
+    let revisions: Vec<_> = sources
+        .into_iter()
+        .map(|index| {
+            let file = &graph.sources[index];
+            (file.path.clone(), file.revision.clone())
+        })
+        .collect();
+    let fresh = spawn_rayon(move || {
+        revisions.into_iter().all(|(path, revision)| {
+            canonicalize_best_effort(&path) == path
+                && read_text_for_lsp(&path).is_ok_and(|source| content_rev(&source) == revision)
+        })
+    })
+    .await;
+    if fresh != Some(true) {
+        return Err("[partial] Source changed while tracing calls; retry.".into());
+    }
+    let mut out = ToolOutput::ok(text);
+    out.structured_content = Some(json!({"complete":complete}));
+    Ok(out)
+}

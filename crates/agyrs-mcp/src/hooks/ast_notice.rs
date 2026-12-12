@@ -4,12 +4,13 @@ use agyrs_core::encoding::{
     RequestedEncoding, decode_text_buffer_with_gb_fallback, normalize_crlf_cow,
 };
 use agyrs_core::lang::{FileLang, detect_file_lang, is_code_file_for_callers};
-use agyrs_core::paths::to_display_rel_path;
+use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, to_display_rel_path};
 use agyrs_core::{AstAnalyzer, OutlineSymbol, SyntaxIssue};
 use agyrs_outline::TreeSitterAstAnalyzer;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 const MAX_HOOK_AST_FILE_BYTES: usize = 512 * 1024;
 
@@ -301,18 +302,89 @@ fn collect_sig_delta_tags(
     deltas
 }
 
-pub(crate) fn evaluate_post_edit_notice(
+fn top_callers(root: &Path, target: &Path, deltas: &[(String, &'static str)]) -> String {
+    let analyzer = TreeSitterAstAnalyzer;
+    let deadline = Instant::now() + Duration::from_millis(250);
+    let rel = to_display_rel_path(root, target);
+    let mut callers = Vec::new();
+    let mut graphs = HashMap::new();
+    for (symbol, _) in deltas.iter().take(3) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        let Ok(uses) = agyrs_analyze::inspection::usage_lines(
+            root,
+            symbol,
+            (&rel, 0),
+            &analyzer,
+            None,
+            deadline,
+            24,
+        ) else {
+            continue;
+        };
+        let bare = symbol.rsplit("::").next().unwrap_or(symbol);
+        for (path, line) in uses.sites {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let path = canonicalize_best_effort(&path);
+            let Some(file) = rel_posix_under(root, &path) else {
+                continue;
+            };
+            let graph = graphs.entry(path.clone()).or_insert_with(|| {
+                let source = read_capped_source_text(&path)?;
+                analyzer.extract_call_graph(&path, &source)
+            });
+            if let Some((caller, dispatch)) = graph.as_ref().and_then(|graph| {
+                graph.functions.iter().find_map(|function| {
+                    function
+                        .calls
+                        .iter()
+                        .find(|call| call.name == bare && call.line == line)
+                        .map(|call| (function, call.dispatch))
+                })
+            }) {
+                let evidence = match dispatch {
+                    agyrs_core::CallDispatch::Direct => "",
+                    agyrs_core::CallDispatch::Dynamic => " [dynamic?]",
+                    agyrs_core::CallDispatch::Macro => " [macro]",
+                };
+                let location = format!("{file}:{} {}{evidence}", caller.line, caller.name);
+                if !callers.contains(&location) {
+                    callers.push(location);
+                }
+                if callers.len() == 3 {
+                    return callers.join(", ");
+                }
+            }
+        }
+    }
+    if callers.is_empty() {
+        "none confirmed within budget".to_owned()
+    } else {
+        callers.join(", ")
+    }
+}
+
+pub(super) struct PostEditNotice {
+    pub message: String,
+    pub changed_rev: Option<String>,
+}
+
+pub(super) fn evaluate_post_edit_notice(
     ws_root: &Path,
     target_path: &Path,
     old_issues: Option<&[SyntaxIssue]>,
     old_sigs: Option<&[(String, String)]>,
-) -> Option<String> {
+) -> Option<PostEditNotice> {
     let analyzer = TreeSitterAstAnalyzer;
     if !analyzer.is_supported_path(target_path) {
         return None;
     }
     let text = read_capped_source_text(target_path)?;
     let mut parts = Vec::new();
+    let mut changed_rev = None;
 
     if let Some(issues) = old_issues {
         let report = analyzer.check_syntax(target_path, &text);
@@ -334,11 +406,17 @@ pub(crate) fn evaluate_post_edit_notice(
         let deltas = collect_sig_delta_tags(sigs, &new_sigs);
         if !deltas.is_empty() {
             let summary: Vec<String> = deltas
-                .into_iter()
+                .iter()
                 .take(3)
                 .map(|(sym, tag)| format!("{sym} [{tag}]"))
                 .collect();
             parts.push(format!("exported API changed: {}", summary.join(", ")));
+            let callers = top_callers(ws_root, target_path, &deltas);
+            if read_capped_source_text(target_path).as_deref() != Some(&text) {
+                return None;
+            }
+            changed_rev = Some(agyrs_core::rev::content_rev(&text));
+            parts.push(format!("Top-3 callers [static, partial]: {callers}"));
         }
     }
 
@@ -346,5 +424,8 @@ pub(crate) fn evaluate_post_edit_notice(
         return None;
     }
     let rel = to_display_rel_path(ws_root, target_path);
-    Some(format!("[agyrs hook] {rel}: {}", parts.join("; ")))
+    Some(PostEditNotice {
+        message: format!("[agyrs hook] {rel}: {}", parts.join("; ")),
+        changed_rev,
+    })
 }

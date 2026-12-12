@@ -134,6 +134,20 @@ async fn dispatch_tool(
         "batch_search" => {
             run_batch_search_with_cancel(args, &cwd, cfg, ctx.analyzer, ctx.call.cancel).await
         }
+        "verify_delta" => {
+            crate::verify_delta::run(args, &cwd, ctx.call.session_id.as_deref()).await
+        }
+        "trace" => {
+            crate::trace::run_trace_tool(
+                args,
+                &cwd,
+                cfg,
+                ctx.analyzer,
+                ctx.call.cancel,
+                &ctx.call.client_workspace_roots,
+            )
+            .await
+        }
         "inspect" => {
             crate::inspect::run_inspect_tool(
                 args,
@@ -180,7 +194,9 @@ async fn dispatch_tool(
             crate::lsp_rename::notify_lsp_after_checkpoint(&mut out).await;
             out
         }
-        "read_slices" => agyrs_outline::run_read_slices(args, &cwd, cfg).await,
+        "read_slices" => {
+            crate::hooks::read_slices(args, &cwd, cfg, ctx.call.session_id.as_deref()).await
+        }
         "quick_outline" => {
             run_quick_outline_with_budget(args, &cwd, cfg, ctx.call.mcp_response).await
         }
@@ -312,6 +328,32 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         read_only: false,
         build_definition: crate::code_actions::build_code_actions_definition,
         extract_absolute_targets: |args| extract_abs_targets_for_tool("code_actions", args),
+    },
+    ToolSpec {
+        name: "trace",
+        cli_subcommand: "trace",
+        read_only: true,
+        build_definition: crate::trace::build_trace_definition,
+        extract_absolute_targets: |args| extract_abs_targets_for_tool("trace", args),
+    },
+    ToolSpec {
+        name: "verify_delta",
+        cli_subcommand: "verify-delta",
+        read_only: true,
+        build_definition: |inline_max_bytes| {
+            json!({
+                "name":"verify_delta", "title":"Compare verification results",
+                "description":format!("Compare recorded verification fingerprints; never runs commands. Defaults to previous matching run ({inline_max_bytes}B max)."),
+                "annotations": tool_annotations(true),
+                "inputSchema": {"type":"object", "additionalProperties":false, "properties":{
+                    "cwd": s_str("Workspace root."),
+                    "session_id": s_str("Checkpoint session scope."),
+                    "checkpoint": s_str("Baseline checkpoint label or transaction."),
+                    "baseline": s_str("Prior verification ID.")
+                }}
+            })
+        },
+        extract_absolute_targets: |_| None,
     },
 ];
 pub const IPC_ONLY_CODE_TOOL_SPECS: &[IpcCodeToolSpec] = &[
@@ -540,6 +582,20 @@ fn build_analyze_definition(inline_max_bytes: usize) -> Value {
 }
 
 fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
+    let slice_props = json!({
+        "path": {"type": "string"},
+        "expected_rev": s_str("Require this rev."),
+        "since_rev": s_str("Resident diff, path only."),
+        "start_char": {"type":"integer","minimum":0},
+        "start_line": {"type": "integer", "minimum": 1},
+        "end_line": {"type": "integer", "minimum": 1},
+        "line": {"type": "integer", "minimum": 1},
+        "radius": {"type": "integer", "minimum": 0, "maximum": MAX_SLICE_RADIUS, "default": 8},
+        "symbol": s_str("Exact name, Parent::member, or Parent.member."),
+        "symbols": s_str_array(Some(1), 30, "Symbols in one file."),
+        "kind": s_str("Symbol kind."),
+        "context_lines": {"type": "integer", "minimum": 0, "maximum": MAX_SLICE_CONTEXT_LINES}
+    });
     json!({
         "name": "read_slices",
         "title": "Read file slices",
@@ -548,28 +604,17 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
         "inputSchema": {
             "type": "object", "required": ["slices"], "additionalProperties": false,
             "properties": {
-                "cwd": s_str("Workspace root (optional for abs paths)."),
-                "encoding": s_str("Decoder: auto, utf-8, utf-16le, utf-16be, gb18030, or gbk."),
+                "cwd": s_str("Workspace root."),
+                "encoding": s_str("auto, utf-8, utf-16le/be, gb18030, gbk."),
+                "session_id": s_str("Read history scope."),
+                "since_rev": s_str("One file; resident function diff."),
                 "max_chars": s_int(agyrs_core::limits::MIN_SLICE_MAX_CHARS.min(inline_max_bytes), Some(inline_max_bytes), "Output character budget."),
                 "skeleton_fallback": s_bool("Summarize oversized symbols."),
                 "slices": {
                     "type": "array", "minItems": 1, "maxItems": 30,
                     "items": {
                         "type": "object", "required": ["path"], "additionalProperties": false,
-                        "description": "Path, range, line/radius or symbol/context_lines.",
-                        "properties": {
-                            "path": {"type": "string"},
-                            "expected_rev": s_str("Require this rev."),
-                            "start_char": {"type":"integer","minimum":0},
-                            "start_line": {"type": "integer", "minimum": 1},
-                            "end_line": {"type": "integer", "minimum": 1},
-                            "line": {"type": "integer", "minimum": 1},
-                            "radius": {"type": "integer", "minimum": 0, "maximum": MAX_SLICE_RADIUS, "default": 8},
-                            "symbol": s_str("Exact name, Parent::member, or Parent.member."),
-                            "symbols": s_str_array(Some(1), 30, "Multiple symbols in one file (30 slices max)."),
-                            "kind": s_str("Filter symbol by kind."),
-                            "context_lines": {"type": "integer", "minimum": 0, "maximum": MAX_SLICE_CONTEXT_LINES}
-                        }
+                        "properties": slice_props
                     }
                 }
             }
@@ -735,6 +780,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                 "rollback_on_verify_fail": s_bool("Restore edits if verify fails."),
                 "strict_rev": s_bool("Reject stale revs and range shifts."),
                 "verify": s_str("Post-commit command."),
+                "verify_record": s_bool("Record sync verify fingerprints."),
                 "verify_cwd": s_str("Working dir for verify."),
                 "verify_shell": s_enum(&["bash", "pwsh", "python"], "Verify shell."),
                 "verify_foreground_wait_ms": s_int(1, Some(MAX_VERIFY_TIMEOUT_MS as usize), "Wait ms before job_wait handoff."),

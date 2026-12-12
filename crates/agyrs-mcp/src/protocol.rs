@@ -548,6 +548,7 @@ pub fn tool_needs_workspace_roots(name: &str, args: &Map<String, Value>) -> bool
             | "checkpoint"
             | "rename_symbol"
             | "inspect"
+            | "trace"
             | "code_actions"
             | "diagnostics"
             | "semantic_refs"

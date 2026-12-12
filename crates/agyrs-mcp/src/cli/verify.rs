@@ -13,6 +13,38 @@ use agyrs_core::limits::{
 };
 use agyrs_verify::StandaloneVerifyConfig;
 
+#[derive(clap::Parser)]
+struct DeltaArgs {
+    #[arg(long)]
+    cwd: Option<String>,
+    #[arg(long)]
+    session_id: Option<String>,
+    #[arg(long)]
+    checkpoint: Option<String>,
+    #[arg(long)]
+    baseline: Option<String>,
+    #[arg(long)]
+    json: bool,
+}
+
+pub(super) async fn run_delta_cli(args: &[String]) -> Result<CliOutcome, CliOutcome> {
+    let Some(cli) = super::clap_args::parse_subcommand_args::<DeltaArgs>("verify-delta", args)?
+    else {
+        return Ok(CliOutcome::ok(
+            subcommand_help_text("verify-delta").unwrap_or_default(),
+        ));
+    };
+    let cwd = resolve_cli_cwd(cli.cwd.as_deref(), None)?;
+    let payload = serde_json::json!({"session_id":cli.session_id,"checkpoint":cli.checkpoint,"baseline":cli.baseline});
+    let mut out = crate::verify_delta::run(payload, &cwd, None).await;
+    if cli.json
+        && let Some(data) = &out.structured_content
+    {
+        out.text = data.to_string();
+    }
+    Ok(CliOutcome::from_tool_output(out))
+}
+
 pub(crate) async fn run_verify_cli(args: &[String]) -> Result<CliOutcome, CliOutcome> {
     run_verify_cli_with_services(args, &EditServices::default()).await
 }
@@ -22,6 +54,8 @@ pub(super) async fn run_verify_cli_with_services(
     services: &EditServices,
 ) -> Result<CliOutcome, CliOutcome> {
     let mut cwd: Option<String> = None;
+    let mut record = false;
+    let mut session_id = None;
     let mut timeout_sec = DEFAULT_VERIFY_TIMEOUT_SEC;
     let mut max_chars = DEFAULT_VERIFY_MAX_CHARS;
     let mut max_bytes = resolve_inline_max_bytes(None);
@@ -40,6 +74,8 @@ pub(super) async fn run_verify_cli_with_services(
                 return Ok(CliOutcome::ok(subcommand_help_text("verify").unwrap_or("")));
             }
             "--cwd" => cwd = Some(take_value(args, &mut i, inline_val, "--cwd")?),
+            "--record" if inline_val.is_none() => record = true,
+            "--session-id" => session_id = Some(take_value(args, &mut i, inline_val, flag)?),
             "-t" | "--timeout" => {
                 timeout_sec = take_int_flag(args, &mut i, inline_val, flag, 1, 3_600)?;
             }
@@ -90,6 +126,13 @@ pub(super) async fn run_verify_cli_with_services(
         ));
     }
 
+    if let Some(id) = &session_id
+        && (!record || id.trim().is_empty() || id.chars().any(char::is_control))
+    {
+        return Err(CliOutcome::usage_err(
+            "Use a nonempty --session-id with --record.",
+        ));
+    }
     let command = join_shell_tokens(&cmd_parts);
     let base_cwd = resolve_cli_cwd(cwd.as_deref(), None)?;
     if !max_bytes_explicit {
@@ -102,6 +145,8 @@ pub(super) async fn run_verify_cli_with_services(
         .standalone_verify(
             &command,
             &base_cwd,
+            record,
+            session_id.as_deref(),
             StandaloneVerifyConfig {
                 timeout_sec,
                 max_chars,

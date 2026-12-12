@@ -13,6 +13,10 @@ fn parse_context_lines(raw: &str) -> Result<usize, String> {
 #[derive(Debug, Parser)]
 struct ReadCliArgs {
     #[arg(long)]
+    since_rev: Option<String>,
+    #[arg(long)]
+    session_id: Option<String>,
+    #[arg(long)]
     kind: Option<String>,
     #[arg(long)]
     encoding: Option<String>,
@@ -220,6 +224,8 @@ pub(super) async fn run_read_cli(
         )));
     }
     insert_opt(&mut payload, "encoding", encoding);
+    insert_opt(&mut payload, "since_rev", cli.since_rev);
+    insert_opt(&mut payload, "session_id", cli.session_id);
     insert_opt(&mut payload, "skeleton_fallback", cli.skeleton_fallback);
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let cfg = common.runtime_config();
@@ -229,7 +235,7 @@ pub(super) async fn run_read_cli(
         return Ok(out);
     }
     Ok(CliOutcome::from_tool_output(
-        agyrs_outline::run_read_slices(Value::Object(payload), &cwd, cfg).await,
+        crate::hooks::read_slices(Value::Object(payload), &cwd, cfg, None).await,
     ))
 }
 
@@ -302,6 +308,30 @@ mod tests {
             let err = parse_locator(invalid).expect_err("invalid single-line locator");
             assert_eq!(err.exit_code, 2, "raw={invalid}");
         }
+    }
+
+    #[tokio::test]
+    async fn read_since_rev_cli_never_assumes_an_unseen_baseline() {
+        let source = std::fs::read_to_string("Cargo.toml").unwrap();
+        let rev = agyrs_core::rev::content_rev(&agyrs_core::encoding::normalize_crlf_cow(&source));
+        let output = run_read_cli(
+            &[
+                "--no-ipc".into(),
+                "--since-rev".into(),
+                rev,
+                "--session-id".into(),
+                "cli-unseen-history".into(),
+                "Cargo.toml".into(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+        assert_ne!(output.exit_code, 0);
+        assert!(
+            output.stderr.contains("baseline unavailable")
+                || output.stdout.contains("baseline unavailable")
+        );
     }
 
     #[tokio::test]

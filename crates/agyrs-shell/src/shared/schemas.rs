@@ -373,10 +373,15 @@ fn build_base_tool_definitions() -> Vec<Value> {
             prop_arr(
                 1,
                 MAX_BATCH_COMMANDS - 1,
-                node_id_item,
+                node_id_item.clone(),
                 "Wait for these node IDs to settle.",
             ),
         )
+        .p(
+            "inputs",
+            prop_arr(0, MAX_BATCH_COMMANDS - 1, node_id_item, "Require complete stdout by ID (nonzero OK); default: OUT_/FILE_ references in after/after_any. [] disables."),
+        )
+        .bool("finally", "Run after all ordinary nodes despite fail_fast; not on cancel, deadline or handoff. No after.")
         .build_req(&["command"]);
     let batch_commands = json!({
         "type": "array",
@@ -390,10 +395,12 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "exec",
             "Run foreground command",
-            "Run a command in a fresh shell. Use options.verify_compact for builds (keeps log_id); handoffs use job_wait/log_read.",
+            "Either shell command or native program + args. Use options.verify_compact for builds; handoffs use job_wait/log_read.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .exec_target(&fg_timeout_desc)
+                .nonempty("program", "Local .exe path or PATH name; no shell/login.")
+                .p("args", json!({"type":"array", "items":{"type":"string"}, "description":"Literal argv for program, [] if none."}))
                 .p("options", exec_options_schema())
                 .int(
                     "foreground_wait_ms",
@@ -401,7 +408,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                     FOREGROUND_MS,
                     "Max wait in ms before handing off as job_id.",
                 )
-                .build_req(&["command"]),
+                .build(),
         ),
         tool_entry(
             "exec_batch",
@@ -661,6 +668,12 @@ mod tests {
             item_props["after_any"]["items"]["pattern"],
             json!(EXPECTED_PATTERN)
         );
+        assert_eq!(
+            item_props["inputs"]["items"]["pattern"],
+            json!(EXPECTED_PATTERN)
+        );
+        assert_eq!(item_props["inputs"]["minItems"], 0);
+        assert_eq!(item_props["finally"]["type"], "boolean");
         let id_desc = item_props["id"]["description"]
             .as_str()
             .expect("id description");

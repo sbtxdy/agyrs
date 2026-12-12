@@ -29,6 +29,7 @@ use std::time::Instant;
 
 pub(crate) struct InlineVerifyContext<'a> {
     pub(crate) spec: &'a VerifySpec,
+    pub(crate) session_id: Option<&'a str>,
     pub(crate) norm_base: &'a Path,
     pub(crate) writable_roots: Option<&'a [(PathBuf, PathBuf)]>,
     pub(crate) read_only_dirs: &'a [(PathBuf, PathBuf)],
@@ -85,6 +86,27 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
             ctx.read_only_dirs,
         ),
         None => Ok(ctx.norm_base.to_path_buf()),
+    };
+    let recording = if ctx.spec.record
+        && let Ok(dir) = &verify_cwd_result
+    {
+        let shell = match ctx.spec.shell.unwrap_or(crate::VerifyShell::Bash) {
+            crate::VerifyShell::Bash => "bash",
+            crate::VerifyShell::Pwsh => "pwsh",
+            crate::VerifyShell::Python => "python",
+        };
+        Some(
+            crate::verify_delta::Recording::begin(
+                ctx.norm_base,
+                ctx.session_id,
+                &ctx.spec.command,
+                shell,
+                dir,
+            )
+            .await,
+        )
+    } else {
+        None
     };
     let mut result = match verify_cwd_result {
         Ok(verify_cwd) => {
@@ -301,6 +323,14 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
         let body =
             render_prepared_to_bytes(&result.executed.prepared, ctx.max_verify_chars, body_budget);
         let combined = format!("{rollback_header}{verify_prefix}{body}");
+        if let Some(Ok(recording)) = recording {
+            let mut observation =
+                agyrs_verify::delta::observe(&result.executed, result.capture_truncated);
+            if observation.status == "failed" {
+                observation.status = "stale";
+            }
+            let _ = recording.finish(observation).await;
+        }
         if ctx.log_read_enabled {
             let clipped = !result.executed.prepared.is_unclipped_render(&body)
                 || combined.len() > ctx.max_bytes;
@@ -326,6 +356,22 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
         return output;
     }
 
+    let recording = match recording {
+        Some(Ok(recording)) => Some(
+            recording
+                .finish(agyrs_verify::delta::observe(
+                    &result.executed,
+                    result.capture_truncated,
+                ))
+                .await,
+        ),
+        other => other.map(|_| Err("Recording unavailable".into())),
+    };
+    let verify_prefix = match recording {
+        Some(Ok(receipt)) => format!("{verify_prefix}verify_delta: {receipt}\n"),
+        Some(Err(_)) => format!("{verify_prefix}verify_delta: unavailable\n"),
+        None => verify_prefix,
+    };
     let (output, clipped) =
         render_forward_result(&ctx, &result.executed, &verify_prefix, ctx.max_bytes);
     if ctx.log_read_enabled {

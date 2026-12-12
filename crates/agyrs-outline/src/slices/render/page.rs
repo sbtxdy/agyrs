@@ -50,13 +50,21 @@ impl Page {
         Self::resume(text, entries, loc.entry_idx, line, 0)
     }
 
-    pub fn metadata(&self, encoding: Option<&str>, truncated: bool) -> Value {
+    pub fn metadata(
+        &self,
+        encoding: Option<&str>,
+        session_id: Option<&str>,
+        truncated: bool,
+    ) -> Value {
         if self.pending.is_empty() {
             return agyrs_core::continuation::end(!truncated);
         }
         let mut args = json!({"slices": self.pending});
         if let Some(label) = encoding {
             args["encoding"] = json!(label);
+        }
+        if let Some(session) = session_id {
+            args["session_id"] = json!(session);
         }
         let remaining = self
             .pending

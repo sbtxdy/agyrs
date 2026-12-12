@@ -48,6 +48,8 @@ pub(crate) struct ReadSlice {
 #[derive(Debug, Clone)]
 pub(crate) struct ReadSlicesRequest {
     pub(crate) slices: Vec<ReadSlice>,
+    pub(super) since_rev: Option<String>,
+    pub(super) session_id: Option<String>,
     pub(crate) encoding: Option<(RequestedEncoding, String)>,
     pub(crate) max_chars: Option<usize>,
     pub(crate) skeleton_fallback: bool,
@@ -70,6 +72,7 @@ fn parse_slice(obj: &Map<String, Value>, input_index: usize) -> Result<ReadSlice
         &[
             "path",
             "expected_rev",
+            "since_rev",
             "start_char",
             "start_line",
             "end_line",
@@ -102,7 +105,9 @@ fn parse_slice(obj: &Map<String, Value>, input_index: usize) -> Result<ReadSlice
         _ => return Err("expected_rev must be a 12-hex revision".into()),
     };
     let start_char = number(obj, "start_char")?.unwrap_or(0);
-    if start_char > 0 && (start.is_none() || expected_rev.is_none()) {
+    if start_char > 0
+        && ((start.is_none() && !obj.contains_key("since_rev")) || expected_rev.is_none())
+    {
         return Err("start_char requires start_line and expected_rev".into());
     }
     let end = number(obj, "end_line")?;
@@ -165,6 +170,8 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
         &[
             "cwd",
             "slices",
+            "since_rev",
+            "session_id",
             "encoding",
             "max_chars",
             "skeleton_fallback",
@@ -231,6 +238,48 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
     if !corrupted.is_empty() {
         return Err(corrupted_slices_err(&corrupted));
     }
+    let session_id = match obj.get("session_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.trim().is_empty() && id.len() <= 256 => {
+            Some(id.trim().to_owned())
+        }
+        _ => {
+            return Err(ToolOutput::err(
+                "Error: session_id must be a non-empty string (<=256 bytes)",
+            ));
+        }
+    };
+    let nested_rev = slice_objs
+        .iter()
+        .find_map(|(_, item)| item.get("since_rev"));
+    if nested_rev.is_some() && obj.contains_key("since_rev") {
+        return Err(ToolOutput::err("Error: pass since_rev only once"));
+    }
+    let since_rev = match nested_rev.or_else(|| obj.get("since_rev")) {
+        None => None,
+        Some(Value::String(rev))
+            if rev.len() == 12 && rev.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
+        {
+            if slice_objs.len() != 1
+                || slice_objs[0].1.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "path" | "since_rev" | "start_char" | "expected_rev"
+                    )
+                })
+            {
+                return Err(ToolOutput::err(
+                    "Error: since_rev requires one path and no line or symbol selector",
+                ));
+            }
+            Some(rev.to_ascii_lowercase())
+        }
+        _ => {
+            return Err(ToolOutput::err(
+                "Error: since_rev must be a 12-hex revision",
+            ));
+        }
+    };
     let mut slices = Vec::new();
     for (i, map) in slice_objs {
         let parse = |obj: &Map<String, Value>| {
@@ -293,6 +342,8 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
             .unwrap_or(false);
     Ok(ReadSlicesRequest {
         slices,
+        since_rev,
+        session_id,
         encoding,
         max_chars,
         skeleton_fallback,

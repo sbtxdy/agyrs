@@ -91,13 +91,14 @@ async fn spawn_failed(err: &std::io::Error, req: &LaunchRequest) -> LaunchError 
 /// Sole process-launching primitive shared by foreground `exec`, `exec_batch`, `job_start`,
 /// one-shot CLI `exec`, and runtime diagnostics.
 pub async fn launch(req: LaunchRequest) -> Result<Arc<ProcessHandle>, LaunchError> {
-    launch_with_interpreter(req, false).await
+    launch_with_interpreter(req, false, None).await
 }
 
 /// The cmd.exe fallback is private to inline verification when Git Bash is absent.
 pub(crate) async fn launch_with_interpreter(
     mut req: LaunchRequest,
     cmd_fallback: bool,
+    native_args: Option<Vec<String>>,
 ) -> Result<Arc<ProcessHandle>, LaunchError> {
     let spawn_invalid = |msg: String| LaunchError {
         code: ErrorCode::SpawnFailed,
@@ -105,6 +106,11 @@ pub(crate) async fn launch_with_interpreter(
         hint: Some(msg),
     };
     validate_command_and_stdin(&req.command, req.stdin.as_deref()).map_err(spawn_invalid)?;
+    if native_args.is_some() != (req.runtime == Runtime::Native)
+        || (native_args.is_some() && (cmd_fallback || req.login))
+    {
+        return Err(spawn_invalid("Invalid native launch mode.".into()));
+    }
     let encoding = req.options.encoding.unwrap_or_default();
     let merge_stderr = req.options.effective_merge_stderr();
     let strip_ansi = req.options.effective_strip_ansi();
@@ -112,7 +118,7 @@ pub(crate) async fn launch_with_interpreter(
     if !req.extra_env.is_empty() {
         merge_extra_env_case_insensitive(&mut req.env, &req.extra_env);
     }
-    let direct_spec = (!cmd_fallback)
+    let direct_spec = (!cmd_fallback && native_args.is_none())
         .then(|| try_prepare_direct_spawn(&req))
         .flatten();
     let has_stdin = req.stdin.is_some();
@@ -136,17 +142,22 @@ pub(crate) async fn launch_with_interpreter(
                 Err(failed_path) => invalidate_direct_exec_path(&failed_path),
             }
         }
-        if cmd_fallback {
+        if cmd_fallback || native_args.is_some() {
             let spec = SpawnSpec {
                 executable: exe,
-                args: Vec::new(),
+                args: native_args.unwrap_or_default(),
                 cwd: cwd_owned,
                 env,
                 has_stdin,
                 merge_stderr,
                 use_job: true,
             };
-            let proc = spawn_cmd_command(&spec, &cmd_owned)?;
+            let proc = if cmd_fallback {
+                spawn_cmd_command(&spec, &cmd_owned)?
+            } else {
+                spawn_process(&spec)
+                    .inspect_err(|_| invalidate_direct_exec_path(&spec.executable))?
+            };
             return Ok((proc, stdin_owned.map(String::into_bytes), None));
         }
         let prepared = match runtime {
@@ -165,6 +176,7 @@ pub(crate) async fn launch_with_interpreter(
             Runtime::Python => {
                 prepare_python_spawn(&exe, &cmd_owned, &cwd_owned, env, has_stdin, merge_stderr)
             }
+            Runtime::Native => unreachable!("native argv dispatched without a shell"),
         }?;
         match spawn_process(&prepared.spec) {
             Ok(proc) => Ok((
