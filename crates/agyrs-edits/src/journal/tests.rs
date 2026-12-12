@@ -243,6 +243,99 @@ async fn renames_restore_overwritten_destinations_and_checkpoint_history() {
     assert_eq!(fs::read(root.join("b")).expect("original b"), b"right");
 }
 
+#[tokio::test]
+async fn checkpoint_evidence_is_scope_bound_read_only_and_records_rename_and_rollback() {
+    let read_checkpoint_evidence = |cwd: &Path, session: Option<&str>, target: &str| {
+        super::read_checkpoint_evidence(cwd, session, target, false, |_| ()).map(|result| result.0)
+    };
+    let dir = TestDir::new("changes-scope");
+    let other = TestDir::new("changes-other");
+    let root = dir.path();
+    fs::write(root.join("a"), "before").expect("seed");
+    let out = run_checkpoint_with_evidence(
+        json!({"action":"mark", "label":"task", "session_id":"first"}),
+        root,
+        cfg(),
+        &[],
+        None,
+        Some(|_| b"proof".to_vec()),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    let apply = crate::run_apply_edits(
+        json!({"session_id":"first", "edits":[{"path":"a","rename_to":"b"}]}),
+        root,
+        cfg(),
+    )
+    .await;
+    assert!(!apply.is_error, "{}", apply.text);
+    let evidence = read_checkpoint_evidence(root, Some("first"), "task").expect("read");
+    assert_eq!(evidence.baseline.as_deref(), Some(&b"proof"[..]));
+    assert_eq!(evidence.events.len(), 2);
+    assert!(
+        evidence
+            .events
+            .iter()
+            .any(|item| item.path == "a" && item.after.is_none())
+    );
+    assert!(
+        evidence
+            .events
+            .iter()
+            .any(|item| item.path == "b" && item.renamed_from.as_deref() == Some("a"))
+    );
+    assert!(read_checkpoint_evidence(other.path(), Some("first"), "task").is_err());
+    assert!(read_checkpoint_evidence(root, Some("second"), "task").is_err());
+    checkpoint(
+        root,
+        json!({"action":"rollback", "target":"task", "session_id":"first"}),
+    )
+    .await;
+    let evidence = read_checkpoint_evidence(root, Some("first"), "task").expect("rolled back");
+    assert!(
+        evidence
+            .events
+            .iter()
+            .any(|item| item.source == JournalSource::Rollback)
+    );
+    let (_, canonical) = crate::commit::fs_ops::anchor_workspace_boundary(root);
+    if let Some(private) = agyrs_core::paths::resolve_plugin_data_dir() {
+        let scope = resolve_scope(&canonical, Some("first"));
+        let store = private
+            .join("checkpoints")
+            .join(scope.workspace_key)
+            .join(scope.session_key);
+        let meta = store.join("meta.json");
+        let original = fs::read(&meta).expect("stored metadata");
+        evict_scope_from_registry(&canonical, Some("first"));
+        let evidence = read_checkpoint_evidence(root, Some("first"), "task").expect("cold read");
+        assert_eq!(evidence.baseline.as_deref(), Some(&b"proof"[..]));
+        assert_eq!(fs::read(&meta).expect("unchanged metadata"), original);
+        let (changed, ()) =
+            super::read_checkpoint_evidence(root, Some("first"), "task", false, |_| {
+                let mut concurrent = original.clone();
+                concurrent.push(b' ');
+                fs::write(&meta, concurrent).expect("simulate concurrent metadata change");
+            })
+            .expect("overlapping read");
+        assert!(changed.partial);
+        let first = store.join("t001.json");
+        let hidden = store.join("missing");
+        fs::rename(&first, &hidden).expect("simulate missing transaction");
+        let missing =
+            read_checkpoint_evidence(root, Some("first"), "task").expect("partial evidence");
+        assert!(missing.partial);
+        fs::rename(&hidden, &first).expect("restore transaction fixture");
+        let mut data: Value = serde_json::from_slice(&original).expect("metadata");
+        data["updated_at_ms"] = 1.into();
+        let expired = data.to_string();
+        fs::write(&meta, &expired).expect("expire");
+        assert!(read_checkpoint_evidence(root, Some("first"), "task").is_err());
+        assert_eq!(fs::read_to_string(&meta).expect("not renewed"), expired);
+        assert!(store.join("t001.json").is_file());
+    }
+}
+
 #[test]
 fn blobs_deduplicate_and_oldest_eviction_invalidates_old_marks() {
     let dir = TestDir::new("checkpoint-storage");
@@ -1022,6 +1115,8 @@ async fn checkpoint_list_shows_t000_baseline_and_compact_path_summaries() {
         id: 1,
         root: ws.clone(),
         time_ms: 123,
+        source: JournalSource::Apply,
+        renames: Vec::new(),
         changes: vec![Change {
             before_path: ws.join("Old.rs"),
             after_path: ws.join("old.rs"),
@@ -1278,6 +1373,8 @@ fn checkpoint_list_empty_workspace_hints_other_recorded_roots() {
         id: 1,
         root: root_b.clone(),
         time_ms: 100,
+        source: JournalSource::Apply,
+        renames: Vec::new(),
         changes: Vec::new(),
         disk_bytes: 0,
     });
@@ -1285,6 +1382,8 @@ fn checkpoint_list_empty_workspace_hints_other_recorded_roots() {
         id: 2,
         root: root_b.clone(),
         time_ms: 200,
+        source: JournalSource::Apply,
+        renames: Vec::new(),
         changes: Vec::new(),
         disk_bytes: 0,
     });
@@ -3430,6 +3529,7 @@ async fn persistent_checkpoint_reopens_without_long_lock_recovers_corrupt_blob_a
     let stale_dir = ckpt_root.join("wskey").join("stale");
     fs::create_dir_all(&stale_dir).expect("mkdir stale");
     let stale_meta = storage::SessionMeta {
+        proofs: Vec::new(),
         version: 1,
         latest: 1,
         floor: 0,

@@ -36,6 +36,7 @@ pub enum SearchQueryType {
     Git,
     Fuzzy,
     Symbol,
+    Ast,
 }
 
 impl SearchQueryType {
@@ -47,6 +48,7 @@ impl SearchQueryType {
             Self::Git => "git",
             Self::Fuzzy => "fuzzy",
             Self::Symbol => "symbol",
+            Self::Ast => "ast",
         }
     }
 }
@@ -61,6 +63,7 @@ impl FromStr for SearchQueryType {
             "git" => Ok(Self::Git),
             "fuzzy" => Ok(Self::Fuzzy),
             "symbol" => Ok(Self::Symbol),
+            "ast" => Ok(Self::Ast),
             _ => Err(()),
         }
     }
@@ -166,6 +169,7 @@ impl FromStr for GlobKind {
 pub struct SearchQuery {
     pub query_type: SearchQueryType,
     pub pattern: String,
+    pub language: Option<String>,
     pub path: Option<String>,
     pub glob: Option<String>,
     pub file_type: Option<String>,
@@ -200,6 +204,7 @@ impl SearchQuery {
         Self {
             query_type,
             pattern: pattern.into(),
+            language: None,
             path: None,
             glob: None,
             file_type: None,

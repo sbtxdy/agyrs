@@ -1,5 +1,6 @@
 //! Code-engine library and hook/metadata entrypoints for `agyrs` (`--version`, `--build-info`, `session-start`, `hook-pre-tool`, `hook-post-tool`, and `hook-pre-invocation`).
 
+mod changes;
 pub mod cli;
 mod code_actions;
 #[cfg(test)]
@@ -14,6 +15,7 @@ pub(crate) mod lsp_rename;
 pub(crate) mod lsp_tools;
 pub mod protocol;
 pub(crate) mod roots;
+mod schema;
 pub mod tools;
 mod trace;
 mod verify_delta;
@@ -277,7 +279,8 @@ mod contract_snapshot_tests {
                 "inspect",
                 "code_actions",
                 "trace",
-                "verify_delta"
+                "verify_delta",
+                "changes"
             ]
         );
 

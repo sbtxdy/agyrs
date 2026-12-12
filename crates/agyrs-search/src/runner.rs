@@ -250,7 +250,10 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
                 }
             }
         }
-        SearchQueryType::Text | SearchQueryType::Regex | SearchQueryType::Symbol => {
+        SearchQueryType::Text
+        | SearchQueryType::Regex
+        | SearchQueryType::Symbol
+        | SearchQueryType::Ast => {
             let err_header = header.clone();
             match tokio::task::spawn_blocking(move || {
                 let params = TextSearchParams {
@@ -264,6 +267,9 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
                 };
                 if query.query_type == SearchQueryType::Symbol {
                     return run_symbol_search(&params).map(|body| body.into_section(header));
+                }
+                if query.query_type == SearchQueryType::Ast {
+                    return crate::scan::structural::search(&params, header);
                 }
                 let (res, ast_stats) = run_text_or_regex_search(&params)?;
                 Ok::<ExecutedQuerySection, String>(finalize_text_or_regex_section(
@@ -500,7 +506,7 @@ fn execute_indexed_batch(
                         })
                     }
                 }
-                SearchQueryType::Git => None,
+                SearchQueryType::Git | SearchQueryType::Ast => None,
             };
             match done {
                 Some(sec) => IndexedOutcome::Done(idx, Box::new(sec)),
@@ -582,7 +588,10 @@ async fn run_prepared_queries(
                 executed[idx] = Some(ExecutedQuerySection::err(header, &error));
             }
             PreparedQuery::Ready { mut header, query } => {
-                if query.query_type == SearchQueryType::Symbol {
+                if matches!(
+                    query.query_type,
+                    SearchQueryType::Symbol | SearchQueryType::Ast
+                ) {
                     header.push_str(" [static]");
                 } else if !matches!(
                     query.query_type,

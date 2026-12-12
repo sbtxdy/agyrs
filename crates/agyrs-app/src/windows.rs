@@ -219,7 +219,13 @@ pub fn run(args: Vec<String>) -> ! {
         emit_cli_outcome_sync(outcome);
     }
     let runtime = build_cli_runtime();
-    let result = if sub == "apply" || sub == "verify" || sub == "rename-symbol" {
+    let result = if sub == "changes" {
+        runtime.block_on(agyrs_mcp::cli::run_changes_with_scope(
+            &options.args,
+            None,
+            registry.find("verify_delta").is_some(),
+        ))
+    } else if sub == "apply" || sub == "verify" || sub == "rename-symbol" {
         runtime.block_on(async {
             // Delay constructing `ExecutionService` until local verify or lock inspection runs,
             // so IPC hits, dry-runs, non-verify edits, and usage errors pay zero shell startup.

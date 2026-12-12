@@ -145,6 +145,7 @@ fn parse_opt_enum<T: FromStr>(
 pub const QUERY_KEYS: &[&str] = &[
     "type",
     "pattern",
+    "language",
     "path",
     "glob",
     "kind",
@@ -215,11 +216,30 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         None => return Err(example_err("Unsupported query type: undefined")),
     };
 
-    if matches!(query_type, SearchQueryType::Fuzzy | SearchQueryType::Symbol) {
-        let disallowed = collect_ranked_disallowed_keys(raw);
+    let language = parse_opt_string(raw, "language", "language must be a string")?;
+    if query_type == SearchQueryType::Ast {
+        if language
+            .as_deref()
+            .is_none_or(|name| name.trim().is_empty())
+        {
+            return Err("ast requires an explicit language (rs, js, ts, tsx, py)".into());
+        }
+    } else if language.is_some() {
+        return Err("language is only supported for type: \"ast\"".into());
+    }
+    if matches!(
+        query_type,
+        SearchQueryType::Fuzzy | SearchQueryType::Symbol | SearchQueryType::Ast
+    ) {
+        let mut disallowed = collect_ranked_disallowed_keys(raw);
+        if query_type == SearchQueryType::Ast {
+            disallowed.retain(|key| *key != "encoding");
+        }
         if !disallowed.is_empty() {
             let hint = if query_type == SearchQueryType::Fuzzy {
                 "fuzzy only matches file paths/names"
+            } else if query_type == SearchQueryType::Ast {
+                "ast matches syntax nodes, not text"
             } else {
                 "symbol ranks AST declarations by name, path and docs"
             };
@@ -278,6 +298,7 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
     validate_and_normalize_query(SearchQuery {
         query_type,
         pattern,
+        language,
         path,
         glob,
         file_type,

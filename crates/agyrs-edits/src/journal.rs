@@ -2,6 +2,7 @@
 mod actions;
 mod capture;
 pub mod delta;
+mod evidence;
 mod external;
 mod recorded;
 mod registry;
@@ -24,7 +25,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(crate) use actions::run_checkpoint_with_outside_cwd;
 #[cfg(test)]
 pub(in crate::journal) use actions::{Action, Request};
-pub use actions::{run_checkpoint, run_checkpoint_with_services};
+pub use actions::{run_checkpoint, run_checkpoint_with_evidence, run_checkpoint_with_services};
+pub use evidence::{CheckpointEvidence, JournalEvent, JournalSource, read_checkpoint_evidence};
 pub use external::{
     ExternalBeforeSnapshot, capture_external_before_blob, check_read_only_path,
     commit_external_after_snapshot,
@@ -66,6 +68,7 @@ struct Session {
     pending_deletions: BTreeMap<String, usize>,
     pending: BTreeSet<u64>,
     labels: BTreeMap<(PathBuf, String), u64>,
+    proofs: Vec<evidence::MarkProof>,
     last_meta_bytes: Vec<u8>,
 }
 
@@ -131,6 +134,10 @@ pub(super) struct Record {
     root: PathBuf,
     time_ms: u128,
     changes: Vec<Change>,
+    #[serde(default)]
+    source: JournalSource,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    renames: Vec<(PathBuf, PathBuf)>,
     #[serde(skip)]
     disk_bytes: usize,
 }
@@ -155,7 +162,13 @@ fn record_in_session(
     created_dirs: &[PathBuf],
     removed_dirs: &[PathBuf],
 ) -> io::Result<u64> {
-    session.record(root, plans, created_dirs, removed_dirs)
+    session.record_as(
+        root,
+        plans,
+        created_dirs,
+        removed_dirs,
+        JournalSource::Rollback,
+    )
 }
 
 impl Session {
@@ -209,11 +222,31 @@ impl Session {
         created_dirs: &[PathBuf],
         removed_dirs: &[PathBuf],
     ) -> io::Result<u64> {
+        self.record_as(
+            root,
+            plans,
+            created_dirs,
+            removed_dirs,
+            JournalSource::Apply,
+        )
+    }
+
+    fn record_as(
+        &mut self,
+        root: &Path,
+        plans: &[PlannedWrite],
+        created_dirs: &[PathBuf],
+        removed_dirs: &[PathBuf],
+        source: JournalSource,
+    ) -> io::Result<u64> {
         self.latest += 1;
         let id = self.latest;
         let result =
             capture::Capture::from_plans(id, root.to_owned(), plans, created_dirs, removed_dirs)
-                .and_then(|batch| self.store(batch));
+                .and_then(|mut batch| {
+                    batch.record.source = source;
+                    self.store(batch)
+                });
         if let Err(err) = result {
             // No rollback may cross a lost transaction, even if its output later looks identical.
             self.expire_through(id);

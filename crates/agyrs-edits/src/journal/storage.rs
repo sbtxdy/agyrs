@@ -160,6 +160,8 @@ pub(crate) struct SessionMeta {
     pub discarded: BTreeSet<u64>,
     #[serde(with = "labels_serde")]
     pub labels: BTreeMap<(PathBuf, String), u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) proofs: Vec<super::evidence::MarkProof>,
     pub updated_at_ms: u128,
 }
 
@@ -174,7 +176,7 @@ pub(crate) fn parse_checkpoint_max_bytes(raw: Option<&str>) -> usize {
     }
 }
 
-fn configured_checkpoint_max_bytes() -> usize {
+pub(super) fn configured_checkpoint_max_bytes() -> usize {
     let raw = std::env::var(ENV_CHECKPOINT_MAX_BYTES).ok();
     parse_checkpoint_max_bytes(raw.as_deref())
 }
@@ -486,7 +488,14 @@ impl Session {
             .truncate(false)
             .open(dir.join("tx.lock"))?;
         tx_lock.lock()?;
-        let mut session = Session {
+        let mut session = Session::persistent_unopened(dir, limit);
+        session.reload_from_disk_locked()?;
+        drop(tx_lock);
+        Ok(session)
+    }
+
+    pub(super) fn persistent_unopened(dir: &Path, limit: usize) -> Self {
+        Session {
             dir: dir.to_path_buf(),
             owner: None,
             persistent: true,
@@ -499,11 +508,9 @@ impl Session {
             pending_deletions: Default::default(),
             pending: Default::default(),
             labels: Default::default(),
+            proofs: Vec::new(),
             last_meta_bytes: Vec::new(),
-        };
-        session.reload_from_disk_locked()?;
-        drop(tx_lock);
-        Ok(session)
+        }
     }
 
     pub fn open_in(base: &Path, limit: usize) -> io::Result<Self> {
@@ -537,6 +544,7 @@ impl Session {
             pending_deletions: Default::default(),
             pending: Default::default(),
             labels: Default::default(),
+            proofs: Vec::new(),
             last_meta_bytes: Vec::new(),
         })
     }
@@ -565,6 +573,7 @@ impl Session {
             floor: self.floor,
             discarded: self.discarded_ids(),
             labels: self.labels.clone(),
+            proofs: self.proofs.clone(),
             updated_at_ms: now_ms(),
         };
         let bytes = serde_json::to_vec(&meta)?;

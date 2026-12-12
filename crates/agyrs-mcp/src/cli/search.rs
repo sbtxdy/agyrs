@@ -22,6 +22,7 @@ struct QueryFlags {
     globs: Vec<String>,
     kind: Option<String>,
     file_type: Option<String>,
+    language: Option<String>,
     output_mode: Option<String>,
     sort_by: Option<String>,
     case_sensitive: Option<bool>,
@@ -128,6 +129,9 @@ fn parse_search_cli_args(args: &[String]) -> Result<SearchCliParseOutcome, CliOu
             "--kind" => parsed.query.kind = Some(take_value(args, &mut i, inline_val, "--kind")?),
             "--file-type" => {
                 parsed.query.file_type = Some(take_value(args, &mut i, inline_val, "--file-type")?);
+            }
+            "--language" => {
+                parsed.query.language = Some(take_value(args, &mut i, inline_val, flag)?);
             }
             "-m" | "--mode" | "--output-mode" => {
                 parsed.query.output_mode = Some(take_value(args, &mut i, inline_val, flag)?);
@@ -266,7 +270,7 @@ impl QueryFlags {
             self.query_type.as_deref(),
             "text",
             "query type",
-            "text, regex, glob, git, fuzzy, symbol",
+            "text, regex, glob, git, fuzzy, symbol, ast",
         )?;
         let pattern = if kind == "git" {
             join_git_tokens(positionals)
@@ -317,6 +321,7 @@ impl QueryFlags {
             query.insert("glob".into(), json!(self.globs.join(",")));
         }
         insert_opt(&mut query, "file_type", self.file_type);
+        insert_opt(&mut query, "language", self.language);
         insert_opt(&mut query, "encoding", encoding);
         insert_opt(&mut query, "case_sensitive", self.case_sensitive);
         insert_opt(&mut query, "max_results", self.max_results);

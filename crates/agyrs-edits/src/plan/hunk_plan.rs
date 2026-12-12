@@ -495,6 +495,7 @@ pub(crate) fn plan_hunks_for_content(
     stale_rev: Option<&str>,
     strict_rev: bool,
     symbol_spans: Vec<(MatchSpan, String)>,
+    ast_spans: Vec<MatchSpan>,
 ) -> HunkPlanResult {
     let line_starts = compute_line_starts(normalized_content);
     let mut planned_spans: Vec<PlannedSpan> = Vec::new();
@@ -686,12 +687,20 @@ pub(crate) fn plan_hunks_for_content(
         return HunkPlanResult::failed(normalized_content, errors);
     }
 
+    let ast_offset = hunks.len() + symbol_spans.len();
     for (span, note) in symbol_spans {
         planned_spans.push(PlannedSpan {
             span,
             patch_changes: None,
         });
         match_notes.push(note);
+    }
+    if !ast_spans.is_empty() {
+        match_notes.push(format!("AST: {} matches", ast_spans.len()));
+        planned_spans.extend(ast_spans.into_iter().map(|span| PlannedSpan {
+            span,
+            patch_changes: None,
+        }));
     }
     planned_spans.sort_by_key(|p| (p.span.start, p.span.end, p.span.hunk_index));
 
@@ -703,8 +712,10 @@ pub(crate) fn plan_hunks_for_content(
             let label = |index: usize| {
                 if index < hunks.len() {
                     format!("hunk #{}", index + 1)
-                } else {
+                } else if index < ast_offset {
                     format!("symbol operation #{}", index - hunks.len() + 1)
+                } else {
+                    format!("AST operation #{}", index - ast_offset + 1)
                 }
             };
             errors.push(format!(

@@ -1,5 +1,7 @@
 //! Fast pure-Rust Git ODB reader (`gix-odb`) with automatic `git cat-file --batch` fallback.
 
+pub(super) mod evidence;
+
 use super::git::{
     GIT_SHOW_TIMEOUT_MS, MAX_AST_FILE_BYTES, fetch_git_blob, hardened_git_command,
     map_decoded_text, remaining_timeout_ms,

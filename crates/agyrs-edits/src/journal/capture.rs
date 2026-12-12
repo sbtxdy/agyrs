@@ -58,6 +58,12 @@ impl<'a> Capture<'a> {
         }
         for p in plans.iter().filter(|p| !p.is_no_op) {
             let src = &p.write_target_path;
+            if p.is_rename() {
+                batch
+                    .record
+                    .renames
+                    .push((src.clone(), p.effective_path().to_owned()));
+            }
             paths
                 .entry(normalize_path_key(src))
                 .or_insert_with(|| Change::new(src, Image::Absent));

@@ -21,7 +21,7 @@ const original = 'original\n'
 const edited = 'edited\n'
 const FULL_TOOLS_ARG = [
   '--tools',
-  'batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,rename_symbol,inspect,code_actions,trace,verify_delta,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill',
+  'batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,rename_symbol,inspect,code_actions,trace,verify_delta,changes,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill',
 ]
 
 async function connect(testContext, extraArgs = [], workspaceParent = tmpdir(), envOverrides = {}, clientName = 'unified-cross-engine') {
@@ -237,6 +237,54 @@ function createTreeFixture(dir) {
     "setInterval(() => {}, 60000)",
   ].join('\n'))
 }
+
+test('structural search pages, rewrites atomically and exposes only journal evidence', options, async t => {
+  const { client, dir, state } = await connect(t, ['--ipc'], tmpdir(), { AGYRS_LSP_DISABLE: '1' })
+  const path = 'two.ts'
+  const file = join(dir, path)
+  const before = Buffer.from('\uFEFFconst 猫 = 1;\r\npair(猫, 猫); pair(2,2); pair(3,4);\r\n', 'utf16le')
+  writeFileSync(file, before)
+  const checked = async (name, args) => {
+    const result = await call(client, name, { cwd: dir, ...args })
+    assert.equal(Boolean(result.isError), false, text(result))
+    return result
+  }
+  const query = { type: 'ast', path, language: 'ts', pattern: 'pair($X,$X)', max_results: 1 }
+  const first = await checked('batch_search', { queries: [query] })
+  const row = JSON.parse(text(first).split('\n').find(line => line.startsWith('{')))
+  assert.equal(row.captures.X.text, '猫')
+  const second = await checked('batch_search', first.structuredContent.cursor.arguments)
+  assert.equal(second.structuredContent.complete, true)
+  assert.match(text(second), /"text":"2"/)
+  const cli = (args) => spawnSync(executable, [...args, '--cwd', dir], {
+    encoding: 'utf8', env: buildIsolatedEnv(state), windowsHide: true, timeout: 10_000,
+  })
+  const cold = cli(['search', '-t', 'ast', '--language', 'ts', '-p', path, query.pattern, '--no-ipc'])
+  assert.equal(cold.status, 0, cold.stderr)
+  assert.ok(cold.stdout.includes(row.rev))
+  await checked('checkpoint', { action: 'mark', label: 'prior' })
+  const ast = { language: query.language, pattern: query.pattern, replacement: 'single($X)' }
+  const edits = [{ path, expected_rev: row.rev, ast }, { path: 'subject.txt', target: 'original', replacement: 'edited' }]
+  const preview = await checked('apply_edits', { dry_run: true, edits })
+  assert.match(text(preview), /single\(猫\)/)
+  assert.deepEqual(readFileSync(file), before)
+  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
+  await checked('apply_edits', { edits })
+  assert.equal(readFileSync(file, 'utf16le'), '\uFEFFconst 猫 = 1;\r\nsingle(猫); single(2); pair(3,4);\r\n')
+  const stale = await call(client, 'apply_edits', { cwd: dir, edits: [edits[0]] })
+  assert.equal(stale.isError, true)
+  const view = await checked('changes', { target: 'prior' })
+  assert.match(text(view), /two\.ts/)
+  assert.match(text(view), /unavailable/)
+  const forged = await call(client, 'changes', { cwd: dir, target: 'prior', verify_delta: { new: 0 } })
+  assert.equal(forged.isError, true)
+  const status = cli(['changes', '--target', 'prior'])
+  assert.equal(status.status, 0, status.stderr)
+  assert.match(status.stdout, /two\.ts/)
+  await checked('checkpoint', { action: 'rollback', target: 'last' })
+  assert.deepEqual(readFileSync(file), before)
+  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
+})
 
 test('a checkpoint restores selected bytes and refuses a later manual edit', options, async t => {
   const { client, dir, state } = await connect(t, ['--ipc'])
@@ -752,7 +800,7 @@ test('resident function diffs and static call paths remain available in read-onl
 })
 
 test('verify_delta compares only recorded evidence across CLI and MCP, bound to session and checkpoint', options, async t => {
-  const { client, dir, state } = await connect(t)
+  const { client, dir, state } = await trackedFixture(t, ['--ipc'])
   const scope = { cwd: dir, session_id: 'delta-test' }
   const env = buildIsolatedEnv(state)
   const run = (...args) => spawnSync(executable, args, { cwd: dir, env, encoding: 'utf8', windowsHide: true })
@@ -773,12 +821,31 @@ test('verify_delta compares only recorded evidence across CLI and MCP, bound to 
   assert.equal(edited.isError, false, text(edited))
   const delta = await call(client, 'verify_delta', { ...scope, checkpoint: 'start' })
   assert.deepEqual(delta.structuredContent?.summary, { new: 1, resolved: 1, existing: 1, tests: 'unknown', complete: true }, text(delta))
+  const changes = async () => (await call(client, 'changes', { ...scope, target: 'start' })).structuredContent
+  assert.deepEqual((await changes()).verify_delta, delta.structuredContent.summary)
+  for (const args of [['--profile', 'code'], ['--tools', 'changes'], ['--profile', 'code+verify']]) {
+    const expected = args.includes('code+verify') ? delta.structuredContent.summary : 'unavailable'
+    const cliView = run(...args, 'changes', '--target', 'start', '--session-id', scope.session_id)
+    assert.equal(cliView.status, 0, cliView.stderr)
+    assert.deepEqual(JSON.parse(cliView.stdout.slice(cliView.stdout.indexOf('{'))).verify_delta, expected)
+    const reader = new NativeStdioMcpClient({ name: 'changes-reader', version: '1' })
+    try {
+      await reader.connect({ command: executable, args: ['mcp', '--workspace', dir, ...args], cwd: dir, env })
+      const result = await call(reader, 'changes', { ...scope, target: 'start' })
+      assert.deepEqual(result.structuredContent?.verify_delta, expected, text(result))
+    } finally {
+      await reader.close()
+    }
+  }
   const comparison = run('--profile', 'code+verify', 'verify-delta', '--baseline', initial.structuredContent.current, '--session-id', scope.session_id, '--json')
   assert.equal(comparison.status, 0, comparison.stderr)
   assert.deepEqual(JSON.parse(comparison.stdout).summary, delta.structuredContent.summary)
   assert.equal((await call(client, 'verify_delta', { ...scope, session_id: 'different' })).structuredContent.summary, null)
+  writeFileSync(join(dir, '.hidden'), 'not in changes inventory')
+  assert.equal((await changes()).verify_delta, 'unavailable')
   writeFileSync(join(dir, 'subject.txt'), 'external')
   assert.equal((await call(client, 'verify_delta', scope)).structuredContent.state, 'stale')
+  assert.equal((await changes()).verify_delta, 'unavailable')
   const restricted = await connect(t, ['--profile', 'code+verify'], tmpdir(), {}, 'codex-mcp-client')
   const names = (await restricted.client.listTools()).tools.map(tool => tool.name)
   assert.ok(names.includes('verify_delta') && !names.some(name => /^(exec|job_|verify$)/.test(name)))
@@ -789,12 +856,12 @@ test('verify_delta compares only recorded evidence across CLI and MCP, bound to 
   assert.equal(readFileSync(join(restricted.dir, 'subject.txt'), 'utf8'), original)
 })
 
-test('default profile exposes 14 model tools, 5 eager, and 2 guides; --profile code --read-only drops edit-shell guide', options, async t => {
+test('default profile exposes 15 model tools, 5 eager, and 2 guides; --profile code --read-only drops edit-shell guide', options, async t => {
   const { client: defaultClient } = await connect(t)
   const listed = (await defaultClient.listTools()).tools
   assert.deepEqual(
     listed.map(tool => tool.name),
-    ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'checkpoint', 'analyze', 'rename_symbol', 'inspect', 'code_actions', 'trace', 'verify_delta', 'exec', 'exec_batch', 'log_read'],
+    ['batch_search', 'apply_edits', 'quick_outline', 'read_slices', 'checkpoint', 'analyze', 'rename_symbol', 'inspect', 'code_actions', 'trace', 'verify_delta', 'changes', 'exec', 'exec_batch', 'log_read'],
   )
   assert.deepEqual(
     listed.filter(tool => tool._meta?.['anthropic/alwaysLoad'] === true).map(tool => tool.name),
@@ -818,6 +885,7 @@ test('default profile exposes 14 model tools, 5 eager, and 2 guides; --profile c
   const { client: roCodeClient } = await connect(t, ['--profile', 'code', '--read-only'])
   const readOnlyTools = (await roCodeClient.listTools()).tools.map(tool => tool.name)
   assert.ok(readOnlyTools.includes('inspect') && !readOnlyTools.includes('code_actions'))
+  assert.ok(readOnlyTools.includes('changes'))
   const prompts = await roCodeClient.listPrompts()
   assert.deepEqual(
     prompts.prompts.map(p => p.name),
@@ -1269,8 +1337,8 @@ test('batch_search type fuzzy matches paths and rejects unsupported text-only op
   }
 })
 
-test('lazy analyze MCP tool runs all 6 repository analysis actions', options, async t => {
-  const { client, dir } = await connect(t)
+async function trackedFixture(t, args = []) {
+  const { client, dir, state } = await connect(t, args)
   mkdirSync(join(dir, 'src'), { recursive: true })
   mkdirSync(join(dir, 'tests'), { recursive: true })
   writeFileSync(join(dir, 'Cargo.toml'), '[package]\nname = "analyze-demo"\nversion = "0.1.0"\n')
@@ -1289,6 +1357,52 @@ test('lazy analyze MCP tool runs all 6 repository analysis actions', options, as
     assert.equal(g.status, 0, g.stderr)
   }
   writeFileSync(join(dir, 'src', 'core.rs'), 'pub fn core_val(x: i32, delta: i32) -> i32 { x + delta }\n')
+  return { client, dir, state }
+}
+
+test('changes distinguishes pre-existing dirt, transaction paths, external drift and rollback', options, async t => {
+  const { client, dir } = await trackedFixture(t)
+  const scope = { cwd: dir, session_id: 'task-evidence' }
+  const checked = async (name, args) => {
+    const out = await call(client, name, { ...scope, ...args })
+    assert.equal(Boolean(out.isError), false, text(out))
+    return out.structuredContent
+  }
+  const snapshot = () => checked('changes', { target: 'before' })
+  const pending = join(dir, 'untracked.txt')
+  writeFileSync(pending, 'user-file')
+  await checked('checkpoint', { action: 'mark', label: 'before' })
+  const start = await snapshot()
+  assert.ok(start.pre_existing.some(row => row.path === 'src/core.rs' && row.status === 'modified_bytes'))
+  assert.ok(start.pre_existing.some(row => row.path === 'untracked.txt' && row.status === 'untracked_or_added'))
+  assert.deepEqual(start.transactions, [])
+  await checked('apply_edits', { edits: [
+    { path: 'subject.txt', rename_to: 'moved.txt' },
+    { path: 'untracked.txt', delete: true },
+    { path: 'src/core.rs', target: 'x + delta', replacement: 'x - delta' },
+  ] })
+  const applied = await snapshot()
+  assert.ok(applied.transactions.some(row => row.path === 'moved.txt' && row.renamed_from === 'subject.txt'))
+  assert.ok(applied.transactions.some(row => row.path === 'untracked.txt' && row.status === 'deleted'))
+  assert.deepEqual(applied.external, [])
+  assert.equal(applied.complete, false)
+  assert.ok(applied.unknown.some(row => row.path === 'src/core.rs'))
+  assert.equal(applied.verify_delta, 'unavailable')
+  writeFileSync(join(dir, 'side.txt'), 'outside the journal')
+  const drift = await snapshot()
+  assert.ok(drift.external.some(row => row.path === 'side.txt'))
+  const foreign = await call(client, 'changes', { ...scope, target: 'before', session_id: 'other' })
+  assert.equal(foreign.isError, true)
+  await checked('checkpoint', { action: 'rollback', target: 'before' })
+  const restored = await snapshot()
+  assert.ok(restored.transactions.some(row => row.source === 'rollback'))
+  assert.ok(restored.net.some(row => row.path === 'subject.txt' && row.status === 'unchanged'))
+  assert.equal(readFileSync(pending, 'utf8'), 'user-file')
+  assert.equal(readFileSync(join(dir, 'side.txt'), 'utf8'), 'outside the journal')
+})
+
+test('lazy analyze MCP tool runs all 6 repository analysis actions', options, async t => {
+  const { client, dir } = await trackedFixture(t)
 
   const checks = [
     [{ action: 'diff_impact', with_callers: true, with_tests: true }, /core_val/],
@@ -1684,12 +1798,15 @@ test('lazy LSP proxy CLI diagnostics/semantic-refs and atomic rename_symbol + ch
     'import { fileURLToPath, pathToFileURL } from "node:url";',
     'let buf = Buffer.alloc(0);',
     'const docs = new Map();',
+    'let previewSeen = false;',
     'const send = (msg) => {',
     '  const p = Buffer.from(JSON.stringify(msg), "utf8");',
     '  process.stdout.write(Buffer.concat([Buffer.from(`Content-Length: ${p.length}\\r\\n\\r\\n`), p]));',
     '};',
     'const uriToFs = (u) => fileURLToPath(u);',
     'const handle = (m) => {',
+    '  if (JSON.stringify(m.params || {}).includes("virtualOnly")) previewSeen = true;',
+    '  if (previewSeen) process.exit(71);',
     '  if (m.method === "initialize") {',
     '    send({ jsonrpc: "2.0", id: m.id, result: { capabilities: { positionEncoding: "utf-16", textDocumentSync: 1, referencesProvider: true, renameProvider: { prepareProvider: true } } } });',
     '  } else if (m.method === "textDocument/didOpen") {',
@@ -1758,6 +1875,19 @@ test('lazy LSP proxy CLI diagnostics/semantic-refs and atomic rename_symbol + ch
     cwd: dir,
     env: lspEnv,
   })
+  const rejectUnsafePreview = async () => {
+    const previous = readFileSync(fileA)
+    const modified = statSync(fileA).mtimeMs
+    const result = await call(mcpClient, 'apply_edits', {
+      cwd: dir, dry_run: true, lsp_check: true,
+      edits: [{ path: 'src/a.ts', target: 'oldSym', replacement: 'virtualOnly' }],
+    })
+    assert.equal(result.isError, true, text(result))
+    assert.match(text(result), /lsp_check.*no isolated in-memory LSP session/)
+    assert.deepEqual(readFileSync(fileA), previous)
+    assert.equal(statSync(fileA).mtimeMs, modified)
+  }
+  await rejectUnsafePreview()
   const renamed = await call(mcpClient, 'rename_symbol', {
     cwd: dir, path: 'src/a.ts', line: 1, character: 16, new_name: 'newSym',
   })
@@ -1773,6 +1903,7 @@ test('lazy LSP proxy CLI diagnostics/semantic-refs and atomic rename_symbol + ch
   assert.match(readFileSync(fileB, 'utf8'), /import \{ oldSym \} from "\.\/a";\nexport const v = oldSym\(\);/)
   const originalA = readFileSync(fileA, 'utf8')
   const originalB = readFileSync(fileB, 'utf8')
+  await rejectUnsafePreview()
   for (const newName of ['raceSource', 'raceSibling']) {
     const rejected = await call(mcpClient, 'rename_symbol', {
       cwd: dir, path: 'src/a.ts', line: 1, character: 16, new_name: newName, strict_rev: true,

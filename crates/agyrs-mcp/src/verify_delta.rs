@@ -1,7 +1,22 @@
+use crate::schema::{s_str, tool_annotations};
 use agyrs_core::ToolOutput;
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
+
+pub(crate) fn build_definition(inline_max_bytes: usize) -> Value {
+    serde_json::json!({
+        "name":"verify_delta", "title":"Compare verification results",
+        "description":format!("Compare recorded verification fingerprints; never runs commands. Defaults to previous matching run ({inline_max_bytes}B max)."),
+        "annotations": tool_annotations(true),
+        "inputSchema": {"type":"object", "additionalProperties":false, "properties":{
+            "cwd": s_str("Workspace root."),
+            "session_id": s_str("Checkpoint session scope."),
+            "checkpoint": s_str("Baseline checkpoint label or transaction."),
+            "baseline": s_str("Prior verification ID.")
+        }}
+    })
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

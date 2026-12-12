@@ -347,12 +347,12 @@ pub(crate) fn run_syntax_preflight(
     } else {
         "passed"
     };
-    let issues_per_plan = issues_per_plan.into_iter().map(Option::unwrap_or_default);
     match mode {
         SyntaxCheckMode::Off => unreachable!(),
         SyntaxCheckMode::Warn => {
             let mut warnings = Vec::new();
             for (plan, net_new) in plans.iter().zip(issues_per_plan) {
+                let Some(net_new) = net_new else { continue };
                 if net_new.is_empty() {
                     continue;
                 }
@@ -383,6 +383,14 @@ pub(crate) fn run_syntax_preflight(
             let mut dropped_vacator_keys: HashMap<String, String> = HashMap::new();
 
             for (plan, net_new) in plans.into_iter().zip(issues_per_plan) {
+                if plan.has_ast && !plan.is_no_op && net_new.is_none() {
+                    errors.push(format!(
+                        "{}: AST rewrite requires an available syntax check",
+                        plan.effective_rel_path()
+                    ));
+                    continue;
+                }
+                let net_new = net_new.unwrap_or_default();
                 if net_new.is_empty() {
                     valid_plans.push(plan);
                     continue;

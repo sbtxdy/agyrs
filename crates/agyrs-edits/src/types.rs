@@ -167,10 +167,18 @@ pub(crate) struct SymbolEditOp {
     pub(crate) replacement: String,
 }
 
+#[derive(Debug, Clone)]
+pub struct AstEdit {
+    pub language: String,
+    pub pattern: String,
+    pub replacement: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct FileEditInput {
     pub path: String,
     pub expected_rev: Option<String>,
+    pub ast: Option<AstEdit>,
     pub patch: Option<String>,
     pub ignore_indentation: bool,
     pub hunks: Vec<EditHunk>,
@@ -233,11 +241,12 @@ pub(crate) struct MergedEditEntry {
     pub(crate) rename_rel_path: Option<String>,
     pub(crate) hunks: Vec<EditHunk>,
     pub(crate) symbol_ops: Vec<SymbolEditOp>,
+    pub(crate) ast_ops: Vec<AstEdit>,
 }
 
 impl MergedEditEntry {
     pub(crate) fn has_text_edits(&self) -> bool {
-        !self.hunks.is_empty() || !self.symbol_ops.is_empty()
+        !self.hunks.is_empty() || !self.symbol_ops.is_empty() || !self.ast_ops.is_empty()
     }
 }
 
@@ -371,6 +380,7 @@ pub(crate) struct PlannedWrite {
     pub(crate) line_delta: isize,
     pub(crate) replace_symlink_entry: bool,
     pub(crate) is_no_op: bool,
+    pub(crate) has_ast: bool,
     pub(crate) match_notes: Vec<String>,
     pub(crate) diff_old_text: Option<String>,
     pub(crate) diff_new_text: Option<String>,
@@ -380,11 +390,16 @@ impl MergedEditEntry {
     pub(crate) fn new_plan(&self, op: PlanOp, path: PathBuf) -> PlannedWrite {
         let mut plan = PlannedWrite::new(op, path, self.rel_path.clone());
         plan.request_indices.clone_from(&self.request_indices);
+        plan.has_ast = !self.ast_ops.is_empty();
         plan
     }
 }
 
 impl PlannedWrite {
+    pub(crate) fn needs_snapshot_check(&self) -> bool {
+        !self.is_no_op || self.has_ast
+    }
+
     pub(crate) fn new(op: PlanOp, write_target_path: PathBuf, rel_path: String) -> Self {
         Self {
             request_indices: Vec::new(),
@@ -398,6 +413,7 @@ impl PlannedWrite {
             line_delta: 0,
             replace_symlink_entry: false,
             is_no_op: false,
+            has_ast: false,
             match_notes: Vec::new(),
             diff_old_text: None,
             diff_new_text: None,

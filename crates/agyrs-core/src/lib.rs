@@ -19,6 +19,7 @@ mod process_win_env;
 pub mod rayon_bridge;
 pub mod rev;
 pub mod spill;
+pub mod structural;
 pub mod terminal_norm;
 pub mod toml;
 pub mod workspace;
@@ -294,6 +295,14 @@ pub trait AstAnalyzer: Send + Sync {
 
     fn extract_call_graph(&self, _path: &Path, _source: &str) -> Option<CallGraphFile> {
         None
+    }
+
+    fn compile_ast(
+        &self,
+        _language: &str,
+        _pattern: &str,
+    ) -> Result<Box<dyn structural::StructuralPattern>, String> {
+        Err("structural matching is unavailable with this AST provider".into())
     }
 
     /// Extracts symbols directly from full file text without forcing a line-split + join round-trip.

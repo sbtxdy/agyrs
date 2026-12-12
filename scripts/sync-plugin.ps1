@@ -32,7 +32,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
 $DefaultCodeTools = @(
-    "batch_search", "apply_edits", "quick_outline", "read_slices", "checkpoint", "analyze", "rename_symbol", "inspect", "code_actions", "trace", "verify_delta"
+    "batch_search", "apply_edits", "quick_outline", "read_slices", "checkpoint", "analyze", "rename_symbol", "inspect", "code_actions", "trace", "verify_delta", "changes"
 )
 $DefaultCodeEagerTools = @("batch_search", "apply_edits", "quick_outline", "read_slices")
 $DefaultShellTools = @("exec", "exec_batch", "log_read")

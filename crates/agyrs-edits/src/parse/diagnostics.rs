@@ -32,11 +32,14 @@ pub(crate) const TOP_LEVEL_FOLDED_HINTS: &[(&str, &str)] =
 
 pub const VERIFY_SPEC_KEYS: &[&str] = &["command", "cwd", "timeout_ms"];
 
+pub const AST_EDIT_KEYS: &[&str] = &["language", "pattern", "replacement"];
+
 pub(crate) const VERIFY_SPEC_FOLDED_HINTS: &[(&str, &str)] = &[("timeoutsec", "timeout_ms")];
 
 pub const EDIT_ENTRY_KEYS: &[&str] = &[
     "path",
     "expected_rev",
+    "ast",
     "patch",
     "hunks",
     "create",

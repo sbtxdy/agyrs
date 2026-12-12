@@ -276,7 +276,14 @@ if (-not $Compact) {
     Write-Host "Toolchain: $RustcVer | node $NodeVer" -ForegroundColor DarkGray
 }
 
+$hostOverrides = @{}
 try {
+    if ($Level -in @("l2", "l3")) {
+        foreach ($key in @("AGYRS_HOST_PROFILE", "AGYRS_MAX_INLINE_BYTES", "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES")) {
+            $hostOverrides[$key] = [Environment]::GetEnvironmentVariable($key)
+            [Environment]::SetEnvironmentVariable($key, $null)
+        }
+    }
     switch ($Level) {
         "hygiene" {
             Invoke-Step "Repository hygiene & boundary guard" { node scripts/check-hygiene.mjs } "node scripts/check-hygiene.mjs"
@@ -399,5 +406,8 @@ try {
         Write-Host "SKIPPED: $($SkippedNotes -join '; ')" -ForegroundColor Yellow
     }
 } finally {
+    foreach ($key in $hostOverrides.Keys) {
+        [Environment]::SetEnvironmentVariable($key, $hostOverrides[$key])
+    }
     Pop-Location
 }

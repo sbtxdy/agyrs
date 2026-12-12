@@ -59,6 +59,7 @@ pub(crate) struct PlannedTextHunks {
 pub(crate) struct HunkOptions<'a> {
     pub(crate) strict_rev: bool,
     pub(crate) analyzer: Option<&'a dyn agyrs_core::AstAnalyzer>,
+    pub(crate) cancel: Option<&'a tokio_util::sync::CancellationToken>,
 }
 
 fn scoped_hunks<'a>(
@@ -302,7 +303,7 @@ pub(crate) fn read_and_plan_text_hunks(
         let actual = agyrs_core::rev::content_rev(&normalized_original);
         (actual != expected).then_some((expected, actual))
     });
-    if options.strict_rev
+    if (options.strict_rev || !item.ast_ops.is_empty())
         && let Some((expected, actual)) = stale
     {
         let (target_cow, near) =
@@ -337,6 +338,15 @@ pub(crate) fn read_and_plan_text_hunks(
         resolve_symbol_spans(src_path, &normalized_original, item, options)?
     };
     let hunks = scoped_hunks(src_path, &normalized_original, item, options)?;
+    let ast_spans =
+        super::structural::resolve_ast_spans(src_path, &normalized_original, item, options)
+            .map_err(|message| {
+                vec![format!(
+                    "{}: {message} [rev:{}]",
+                    item.rel_path,
+                    agyrs_core::rev::content_rev(&normalized_original)
+                )]
+            })?;
     let mut planned = plan_hunks_for_content(
         &normalized_original,
         &hunks,
@@ -344,6 +354,7 @@ pub(crate) fn read_and_plan_text_hunks(
         stale.as_ref().map(|(_, rev)| rev.as_str()),
         options.strict_rev,
         symbol_spans,
+        ast_spans,
     );
     if let Some((old, current)) = &stale {
         planned
@@ -378,6 +389,10 @@ pub(crate) fn read_and_plan_text_hunks(
             &item.rel_path,
         )
         .map_err(|err| vec![err])?;
+        if !item.ast_ops.is_empty() {
+            check_max_edit_file_size(&item.rel_path, encoded.len() as u64)
+                .map_err(|err| vec![err])?;
+        }
         let unchanged = encoded == raw_bytes;
         (encoded, unchanged)
     } else {
@@ -409,7 +424,8 @@ pub(crate) fn build_write_plan_from_hunks(
     planned: PlannedTextHunks,
 ) -> PlannedWrite {
     let mut plan = item.new_plan(PlanOp::Write { created: false }, write_target_path);
-    plan.source = DiskSnapshot::regular(planned.raw_bytes, Some(planned.meta));
+    let cas_meta = item.ast_ops.is_empty().then_some(planned.meta);
+    plan.source = DiskSnapshot::regular(planned.raw_bytes, cas_meta);
     plan.new_bytes = planned.new_bytes;
     plan.hunk_count = planned.applied_matches;
     plan.line_delta = planned.line_delta;

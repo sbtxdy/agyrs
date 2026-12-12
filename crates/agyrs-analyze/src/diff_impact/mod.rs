@@ -8,6 +8,7 @@ pub(crate) mod diff_parse;
 pub(crate) mod format;
 pub(crate) mod git;
 mod odb;
+pub use odb::evidence::{WorktreeEvidence, capture_worktree_evidence};
 pub(crate) mod signature;
 pub(crate) mod symbols;
 

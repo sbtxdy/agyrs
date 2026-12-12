@@ -169,6 +169,14 @@ fn existing_entry(scope: &CheckpointScope) -> Option<Arc<SessionEntry>> {
     SESSIONS.lock().get(scope).and_then(ready_entry).cloned()
 }
 
+pub(super) fn peek_session<T>(
+    scope: &CheckpointScope,
+    inspect: impl FnOnce(&Session) -> T,
+) -> Option<T> {
+    let entry = existing_entry(scope)?;
+    Some(inspect(&entry.session.lock()))
+}
+
 pub(crate) fn with_existing_scope<T>(
     scope: &CheckpointScope,
     f: impl FnOnce(&mut Session) -> Result<T, String>,

@@ -310,6 +310,67 @@ pub struct Summary {
     pub complete: bool,
 }
 
+pub struct ChangeVerification {
+    baseline: String,
+    current: String,
+    summary: Summary,
+}
+
+impl ChangeVerification {
+    pub(super) fn load(
+        session: &Session,
+        root: &Path,
+        session_id: &str,
+        target: &str,
+        anchor: u64,
+    ) -> Option<Self> {
+        let scope = Scope::new(root, Some(session_id));
+        let history = History::load(session, &scope.owner).ok()?;
+        let pin = history.marks.get(&sha256_hex(target.as_bytes()))?;
+        let baseline = history
+            .runs
+            .iter()
+            .find(|run| run.id == *pin)?
+            .source
+            .clone()?;
+        let current = history.runs.last()?.source.clone()?;
+        let summary = compare(
+            &history,
+            session.floor,
+            session.latest,
+            Some(&current),
+            Some(anchor),
+            Some(pin),
+        )
+        .summary?;
+        Some(Self {
+            baseline,
+            current,
+            summary,
+        })
+    }
+
+    pub fn matching_summary(
+        &self,
+        root: &Path,
+        before: &BTreeMap<String, String>,
+        now: &BTreeMap<String, String>,
+    ) -> Option<&Summary> {
+        let fingerprint = |files: &BTreeMap<String, String>| {
+            let mut entries: Vec<_> = files
+                .iter()
+                .map(|(path, digest)| (path.replace('/', std::path::MAIN_SEPARATOR_STR), digest))
+                .collect();
+            entries.sort_unstable();
+            Some(sha256_hex(&serde_json::to_vec(&entries).ok()?))
+        };
+        (fingerprint(before)? == self.baseline
+            && fingerprint(now)? == self.current
+            && snapshot(root)? == self.current)
+            .then_some(&self.summary)
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub state: &'static str,

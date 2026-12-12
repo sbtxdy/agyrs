@@ -425,6 +425,12 @@ pub fn parse_apply_edits_from_json(
         ));
     };
 
+    if obj.get("lsp_check") == Some(&Value::Bool(true)) {
+        return Err(validation_example_err(
+            "'lsp_check' unavailable: no isolated in-memory LSP session. Use dry_run with syntax_check: \"strict\" for a syntax-only preview.",
+            max_bytes,
+        ));
+    }
     let unknown_top = collect_unknown_key_errors(
         obj,
         TOP_LEVEL_KEYS,
@@ -478,6 +484,7 @@ pub fn parse_apply_edits_from_json(
         edits.push(FileEditInput {
             path: raw_path,
             expected_rev: entry.expected_rev,
+            ast: entry.ast,
             patch: entry.patch,
             ignore_indentation: entry.ignore_indentation,
             hunks: entry.hunks,
@@ -496,7 +503,7 @@ pub fn parse_apply_edits_from_json(
         ));
     }
 
-    Ok(ApplyEditsRequest {
+    let mut request = ApplyEditsRequest {
         edits,
         dry_run: opts.dry_run,
         best_effort: opts.best_effort,
@@ -509,11 +516,65 @@ pub fn parse_apply_edits_from_json(
         verify_timeout_ms: opts.verify_timeout_ms,
         max_verify_chars: opts.max_verify_chars,
         session_id: opts.session_id,
-    })
+    };
+    enforce_ast_policy(&mut request, Some(obj), max_bytes)?;
+    Ok(request)
+}
+
+fn enforce_ast_policy(
+    request: &mut ApplyEditsRequest,
+    raw: Option<&Map<String, Value>>,
+    max_bytes: usize,
+) -> Result<(), ToolOutput> {
+    let mut has_ast = false;
+    for entry in request.edits.iter().filter(|entry| entry.ast.is_some()) {
+        has_ast = true;
+        if entry.expected_rev.is_none() {
+            return Err(validation_example_err(
+                &format!("{}: 'ast' requires 'expected_rev'.", entry.path),
+                max_bytes,
+            ));
+        }
+        if entry.create.is_some()
+            || entry.delete
+            || entry.patch.is_some()
+            || entry.rename_to.is_some()
+        {
+            return Err(validation_example_err(
+                "'ast' cannot be combined with 'create', 'delete', 'patch', or 'rename_to'.",
+                max_bytes,
+            ));
+        }
+    }
+    if !has_ast {
+        return Ok(());
+    }
+    if request.best_effort || request.format {
+        return Err(validation_example_err(
+            "'ast' requires an atomic batch without best_effort or format.",
+            max_bytes,
+        ));
+    }
+    if let Some(obj) = raw
+        && (obj.get("strict_rev") == Some(&Value::Bool(false))
+            || (obj
+                .get("syntax_check")
+                .is_some_and(|value| !value.is_null())
+                && request.syntax_check != SyntaxCheckMode::Strict))
+    {
+        return Err(validation_example_err(
+            "'ast' requires strict_rev: true and syntax_check: \"strict\" (both implicit).",
+            max_bytes,
+        ));
+    }
+    request.syntax_check = SyntaxCheckMode::Strict;
+    request.strict_rev = true;
+    request.show_diff |= request.dry_run;
+    Ok(())
 }
 
 pub(crate) fn prepare_request_batch(
-    request: ApplyEditsRequest,
+    mut request: ApplyEditsRequest,
     base_cwd: &Path,
     config: ToolRuntimeConfig,
     allow_outside_cwd: bool,
@@ -521,6 +582,8 @@ pub(crate) fn prepare_request_batch(
     extra_writable_dirs: &[PathBuf],
 ) -> Result<PreparedBatch, ToolOutput> {
     let max_bytes = config.inline_max_bytes;
+
+    enforce_ast_policy(&mut request, None, max_bytes)?;
 
     if request.edits.is_empty() {
         return Err(example_error_result(

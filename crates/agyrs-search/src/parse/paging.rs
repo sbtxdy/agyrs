@@ -30,11 +30,20 @@ impl ResultPage {
         let expected_rev = args.get("expected_rev").filter(|value| !value.is_null());
         let supported = matches!(
             query.query_type,
-            SearchQueryType::Text | SearchQueryType::Regex | SearchQueryType::Symbol
+            SearchQueryType::Text
+                | SearchQueryType::Regex
+                | SearchQueryType::Symbol
+                | SearchQueryType::Ast
         ) && query.output_mode == OutputMode::Content
             && !query.multiline;
         let (offset, expected_rev) = match (offset, expected_rev) {
-            (None, None) if !supported || query.max_results == MAX_MAX_RESULTS => return Ok(()),
+            (None, None)
+                if !supported
+                    || (query.max_results == MAX_MAX_RESULTS
+                        && query.query_type != SearchQueryType::Ast) =>
+            {
+                return Ok(());
+            }
             (None, None) => (0, None),
             (Some(offset), Some(Value::String(rev)))
                 if supported
@@ -46,7 +55,7 @@ impl ResultPage {
             }
             _ => {
                 return Err(format!(
-                    "Use result_offset (1..{}) and expected_rev (12 hex digits) together for one symbol or single-line text/regex content query.",
+                    "Use result_offset (1..{}) and expected_rev (12 hex digits) together for one ast, symbol or single-line text/regex content query.",
                     MAX_MAX_RESULTS - 1
                 ));
             }
@@ -70,6 +79,10 @@ impl ResultPage {
 
     fn revision(&self, keys: &[ResultKey<'_>]) -> String {
         content_rev(&json!([self.arguments["cwd"], self.arguments["queries"], keys]).to_string())
+    }
+
+    pub fn cursor_budget(&self) -> usize {
+        self.arguments.to_string().len() + 160
     }
 
     pub fn cursor(

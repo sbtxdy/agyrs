@@ -14,4 +14,5 @@ pub(crate) mod reindent;
 pub(crate) mod rename_plan;
 pub(crate) mod sig_impact;
 pub(crate) mod strict_match;
+mod structural;
 pub(crate) mod syntax_check;

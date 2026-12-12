@@ -85,6 +85,14 @@ pub async fn run_verify_with_services(
     unwrap_outcome(verify::run_verify_cli_with_services(args, services).await)
 }
 
+pub async fn run_changes_with_scope(
+    args: &[String],
+    stdin_override: Option<&str>,
+    include_verification: bool,
+) -> CliOutcome {
+    unwrap_outcome(checkpoint::run_changes_cli(args, stdin_override, include_verification).await)
+}
+
 pub async fn run_rename_symbol_with_services(
     args: &[String],
     stdin_override: Option<&str>,
@@ -150,6 +158,7 @@ pub async fn run_cli_subcommand(
             unwrap_outcome(affected_tests::run_affected_tests_cli(args, stdin_override).await)
         }
         "checkpoint" => unwrap_outcome(checkpoint::run_checkpoint_cli(args, stdin_override).await),
+        "changes" => run_changes_with_scope(args, stdin_override, true).await,
         "read" => unwrap_outcome(read::run_read_cli(args, stdin_override).await),
         "outline" => unwrap_outcome(outline::run_outline_cli(args, stdin_override).await),
         "search" => unwrap_outcome(search::run_search_cli(args, stdin_override).await),

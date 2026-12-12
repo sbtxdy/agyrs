@@ -1,6 +1,7 @@
 use crate::edit_services::EditServices;
 use crate::protocol::{RegisteredTool, ToolCallOverrides};
 use crate::roots::extract_abs_targets_for_tool;
+use crate::schema::{s_str, tool_annotations, tool_annotations_with_open_world};
 use agyrs_analyze::{
     MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_PACK_FILES, MAX_REFS_RESULTS,
     MAX_REPO_MAP_FILES, MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES,
@@ -33,6 +34,7 @@ use std::sync::Arc;
 struct DispatchContext {
     analyzer: Arc<dyn AstAnalyzer>,
     edits: EditServices,
+    include_verification: bool,
     call: ToolCallOverrides,
 }
 
@@ -73,23 +75,6 @@ impl ToolSpec {
         }
         def
     }
-}
-
-fn tool_annotations(read_only: bool) -> Value {
-    tool_annotations_with_open_world(read_only, false)
-}
-
-fn tool_annotations_with_open_world(read_only: bool, open_world: bool) -> Value {
-    json!({
-        "readOnlyHint": read_only,
-        "destructiveHint": !read_only,
-        "idempotentHint": read_only,
-        "openWorldHint": open_world
-    })
-}
-
-fn s_str(desc: impl Into<String>) -> Value {
-    json!({ "type": "string", "description": desc.into() })
 }
 
 fn s_bool(desc: impl Into<String>) -> Value {
@@ -188,6 +173,9 @@ async fn dispatch_tool(
                 ctx.call,
             )
             .await
+        }
+        "changes" => {
+            crate::changes::run_changes(args, &cwd, cfg, ctx.call, ctx.include_verification).await
         }
         "checkpoint" => {
             let mut out = ctx.edits.checkpoint(args, &cwd, cfg, ctx.call).await;
@@ -340,19 +328,14 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         name: "verify_delta",
         cli_subcommand: "verify-delta",
         read_only: true,
-        build_definition: |inline_max_bytes| {
-            json!({
-                "name":"verify_delta", "title":"Compare verification results",
-                "description":format!("Compare recorded verification fingerprints; never runs commands. Defaults to previous matching run ({inline_max_bytes}B max)."),
-                "annotations": tool_annotations(true),
-                "inputSchema": {"type":"object", "additionalProperties":false, "properties":{
-                    "cwd": s_str("Workspace root."),
-                    "session_id": s_str("Checkpoint session scope."),
-                    "checkpoint": s_str("Baseline checkpoint label or transaction."),
-                    "baseline": s_str("Prior verification ID.")
-                }}
-            })
-        },
+        build_definition: crate::verify_delta::build_definition,
+        extract_absolute_targets: |_| None,
+    },
+    ToolSpec {
+        name: "changes",
+        cli_subcommand: "changes",
+        read_only: true,
+        build_definition: crate::changes::build_definition,
         extract_absolute_targets: |_| None,
     },
 ];
@@ -584,31 +567,31 @@ fn build_analyze_definition(inline_max_bytes: usize) -> Value {
 fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
     let slice_props = json!({
         "path": {"type": "string"},
-        "expected_rev": s_str("Require this rev."),
-        "since_rev": s_str("Resident diff, path only."),
+        "expected_rev": s_str("Require rev."),
+        "since_rev": s_str("Path-only diff."),
         "start_char": {"type":"integer","minimum":0},
         "start_line": {"type": "integer", "minimum": 1},
         "end_line": {"type": "integer", "minimum": 1},
         "line": {"type": "integer", "minimum": 1},
         "radius": {"type": "integer", "minimum": 0, "maximum": MAX_SLICE_RADIUS, "default": 8},
-        "symbol": s_str("Exact name, Parent::member, or Parent.member."),
-        "symbols": s_str_array(Some(1), 30, "Symbols in one file."),
-        "kind": s_str("Symbol kind."),
+        "symbol": s_str("Name, Parent::member or Parent.member."),
+        "symbols": s_str_array(Some(1), 30, "Same file."),
+        "kind": {"type":"string"},
         "context_lines": {"type": "integer", "minimum": 0, "maximum": MAX_SLICE_CONTEXT_LINES}
     });
     json!({
         "name": "read_slices",
         "title": "Read file slices",
-        "description": format!("Read lines or symbols with rev. Replay cursor.arguments for more ({inline_max_bytes}B max)."),
+        "description": format!("Lines or symbols + rev; replay cursor.arguments ({inline_max_bytes}B)."),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object", "required": ["slices"], "additionalProperties": false,
             "properties": {
                 "cwd": s_str("Workspace root."),
                 "encoding": s_str("auto, utf-8, utf-16le/be, gb18030, gbk."),
-                "session_id": s_str("Read history scope."),
+                "session_id": s_str("History scope."),
                 "since_rev": s_str("One file; resident function diff."),
-                "max_chars": s_int(agyrs_core::limits::MIN_SLICE_MAX_CHARS.min(inline_max_bytes), Some(inline_max_bytes), "Output character budget."),
+                "max_chars": s_int(agyrs_core::limits::MIN_SLICE_MAX_CHARS.min(inline_max_bytes), Some(inline_max_bytes), "Char budget."),
                 "skeleton_fallback": s_bool("Summarize oversized symbols."),
                 "slices": {
                     "type": "array", "minItems": 1, "maxItems": 30,
@@ -626,20 +609,21 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
     let (min_max_chars, default_search_max_chars) =
         compute_default_max_chars(inline_max_bytes, DEFAULT_SEARCH_MIN_MAX_CHARS);
     let query_props = json!({
-        "type": s_enum(&["text", "regex", "glob", "git", "fuzzy", "symbol"], "fuzzy: paths; symbol: name, path and doc terms."),
+        "type": s_enum(&["text", "regex", "glob", "git", "fuzzy", "symbol", "ast"], "fuzzy: paths; symbol: name, path and doc terms."),
+        "language": s_str("Required for ast ($X): rs/js/ts/tsx/py."),
         "pattern": s_str("Pattern, terms, or read-only git args."),
-        "path": s_str("File or subdirectory scope (relative or abs)."),
-        "glob": s_str("File glob filter (supports '!dir/' exclusions)."),
-        "kind": s_enum(&["file", "directory", "all"], "Entry kind for glob queries (default file)."),
-        "max_depth": s_int(MIN_MAX_DEPTH, Some(MAX_MAX_DEPTH), "Max directory depth (1-32)."),
-        "multiline": s_bool("Match regex across newlines."),
-        "output_mode": s_enum(&["content", "files_with_matches", "count", "summary"], "Output mode (default content)."),
-        "file_type": s_str("Language or extension filter (e.g. rs, ts, py)."),
-        "sort_by": s_enum(&["path", "mtime"], "Sort order (default path)."),
-        "case_sensitive": s_bool("Case sensitivity (text/regex true; glob false)."),
+        "path": s_str("File or directory."),
+        "glob": s_str("Glob; !dir/ excludes."),
+        "kind": s_enum(&["file", "directory", "all"], "Glob; default file."),
+        "max_depth": s_int(MIN_MAX_DEPTH, Some(MAX_MAX_DEPTH), "Directory depth."),
+        "multiline": s_bool("Multiline regex."),
+        "output_mode": s_enum(&["content", "files_with_matches", "count", "summary"], "Default content."),
+        "file_type": s_str("Language or extension."),
+        "sort_by": s_enum(&["path", "mtime"], "Default path."),
+        "case_sensitive": s_bool("Text/regex true; glob false."),
         "context_lines": s_int(0, None, format!("Context lines (default 0, max {MAX_CONTEXT_LINES}).")),
-        "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), "Max matches per query (default 40)."),
-        "max_line_chars": s_int(MIN_MAX_LINE_CHARS, Some(MAX_MAX_LINE_CHARS), "Max chars per line (default 240)."),
+        "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), "Per query; default 40."),
+        "max_line_chars": s_int(MIN_MAX_LINE_CHARS, Some(MAX_MAX_LINE_CHARS), "Default 240."),
         "include_ignored": s_bool("Include gitignored and hidden files."),
         "with_stats": s_bool("Include line/size stats for glob."),
         "encoding": s_str("Decoder: auto, utf-8, utf-16le, utf-16be, gb18030, or gbk."),
@@ -647,7 +631,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "enclosing": s_bool("Annotate enclosing AST symbol."),
         "definition_body": s_bool("Include definitions + rev if they fit; else use read_slices."),
         "exclude_tests": s_bool("Skip conventional test files."),
-        "enclosing_role": s_enum(&["all", "def", "ref"], "Filter AST matches to all, def, or ref."),
+        "enclosing_role": s_enum(&["all", "def", "ref"], "AST role."),
         "exclude_comments": s_bool("Skip matches in comments."),
         "exclude_strings": s_bool("Skip matches in string literals.")
     });
@@ -733,6 +717,19 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
         s_bool("Allow create to overwrite."),
     );
     edit_item_props.insert("expected_rev".into(), s_str("12-hex rev for CAS check."));
+    edit_item_props.insert(
+        "ast".into(),
+        json!({
+            "type":"object", "additionalProperties":false,
+            "description":"All AST hits; requires expected_rev. Preview first.",
+            "properties":{
+                "language":{"type":"string"},
+                "pattern":{"type":"string"},
+                "replacement":{"type":"string"}
+            },
+            "required":["language","pattern","replacement"]
+        }),
+    );
     edit_item_props.insert(
         "patch".into(),
         s_str("Single-file diff; prefer count-free @@ or @@ <anchor> headers."),
@@ -826,6 +823,7 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
 #[derive(Clone)]
 struct ToolRegisterEnv {
     inline_max_bytes: usize,
+    include_verification: bool,
     analyzer: Arc<dyn AstAnalyzer>,
     workspace_engine: &'static agyrs_core::workspace::WorkspaceEngine,
     plugin_root: Arc<Option<PathBuf>>,
@@ -836,6 +834,7 @@ impl ToolRegisterEnv {
     fn new(plugin_root: Option<PathBuf>, edits: EditServices) -> Self {
         Self {
             inline_max_bytes: resolve_inline_max_bytes(None),
+            include_verification: false,
             analyzer: Arc::new(TreeSitterAstAnalyzer),
             workspace_engine: agyrs_core::workspace::WorkspaceEngine::global(),
             plugin_root: Arc::new(plugin_root),
@@ -876,6 +875,7 @@ fn build_registered_tool(
     let analyzer = Arc::clone(&env.analyzer);
     let plugin_root = Arc::clone(&env.plugin_root);
     let edits = env.edits.clone();
+    let include_verification = env.include_verification;
     RegisteredTool {
         name: name.to_string(),
         definition,
@@ -909,6 +909,7 @@ fn build_registered_tool(
                     let context = DispatchContext {
                         analyzer,
                         edits,
+                        include_verification,
                         call: overrides,
                     };
                     dispatch_tool(
@@ -958,7 +959,8 @@ pub fn register_tools_with_services(
     plugin_root: Option<PathBuf>,
     edits: EditServices,
 ) -> Vec<RegisteredTool> {
-    let env = ToolRegisterEnv::new(plugin_root, edits);
+    let mut env = ToolRegisterEnv::new(plugin_root, edits);
+    env.include_verification = filter.is_none_or(|names| names.contains("verify_delta"));
     let command_execution_allowed = env.edits.command_execution_allowed();
 
     TOOL_SPECS

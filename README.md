@@ -26,7 +26,7 @@
 
 | Warm Full-Text Search (p50) | 36-File Diff Impact Shrink | Fault-Injection Safety Net | MCP Cold Start & Footprint |
 | :---: | :---: | :---: | :---: |
-| **`1.6 ms`**<br><sub>**172×** faster than native `pwsh+rg` · **31.6×** faster than `agy-fast`</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB` (**30×** smaller) with cross-file callers</sub> | **`100%`**<br><sub>Tested with strict syntax checking and rollback on verification failure enabled</sub> | **`9.7 ms`**<br><sub>v2.0.0 measured · current default: 14 MCP tools with host-specific eager and inline budgets</sub> |
+| **`1.6 ms`**<br><sub>**172×** faster than native `pwsh+rg` · **31.6×** faster than `agy-fast`</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB` (**30×** smaller) with cross-file callers</sub> | **`100%`**<br><sub>Tested with strict syntax checking and rollback on verification failure enabled</sub> | **`9.7 ms`**<br><sub>v2.0.0 measured · current default: 15 MCP tools with host-specific eager and inline budgets</sub> |
 
 <p align="center">
   <img src="docs/assets/demo-benchmark-en.gif" alt="Native Tools vs agy-fast v0.3.4 vs agyrs v2.0.0 Benchmark: Latency, Context Compression, Fault Safety Net & Dual-Engine Extras" width="100%" />
@@ -108,7 +108,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 | Benchmark Scenario | Native Tools | `agy-fast v0.3.4` (Node) | `agyrs v2.0.0` (Rust) |
 | :--- | :--- | :--- | :--- |
 | **MCP Cold Start + Handshake** | No daemon (`pwsh` ~276 ms/call) | `42.0 ms` | **`9.7 ms`** (**4.3×** faster) |
-| **Eager Prompt Footprint** | `0 KB` | `11.8 KB` (5 eager `5.2 KB` + rules `6.6 KB`) | **`13.2 KB`** (`v2.0.0` snapshot: 3 eager + 9 lazy, only `+1.4 KB`; current Generic profile: 5 eager + 9 lazy = 14 default MCP tools + opt-in `job_*`) |
+| **Eager Prompt Footprint** | `0 KB` | `11.8 KB` (5 eager `5.2 KB` + rules `6.6 KB`) | **`13.2 KB`** (`v2.0.0` snapshot: 3 eager + 9 lazy, only `+1.4 KB`; current Generic profile: 5 eager + 10 lazy = 15 default MCP tools + opt-in `job_*`) |
 | **Single Text Search** (`crates/`) | `pwsh+rg` `275.8 ms` / `34.5 KB` | Cold `82.9 ms` / Warm `50.5 ms` / `3.2 KB` | Cold `29.1 ms` / Warm **`1.6 ms`** (AST filter **`2.7 ms`**) |
 | **4-Way Batch Search** (text+regex+glob+git) | 4×`pwsh` `1,291.8 ms` / `35.8 KB` | `71.7 ms` / `4.4 KB` (no AST) | **`42.8 ms`** / `~4.6–6.6 KB` (with AST filter) |
 | **1,643-Line File Outline** (`protocol.rs`) | `read_file` 3 turns / `57.3 KB` | Warm `4.9 ms` (regex names, no sigs) | Warm **`0.7–0.8 ms`** (full Tree-sitter sigs) |
@@ -140,13 +140,14 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 
 ## Tool Reference
 
-The unified surface exposes **14 MCP tools** (Generic: **5 eager**: `batch_search`, `apply_edits`, `quick_outline`, `read_slices`, `exec`; **9 lazy**: `analyze`, `checkpoint`, `rename_symbol`, `inspect`, `code_actions`, `trace`, `verify_delta`, `exec_batch`, `log_read`), plus opt-in `job_*` via `-ShellTools`, **2 consolidated skills**, and **4 lifecycle hooks**. See `agyrs schema [TOOL] --pretty` and [`specs/NON_GOALS.md`](specs/NON_GOALS.md).
+The unified surface exposes **15 MCP tools** (Generic: **5 eager**: `batch_search`, `apply_edits`, `quick_outline`, `read_slices`, `exec`; **10 lazy**: `analyze`, `checkpoint`, `changes`, `rename_symbol`, `inspect`, `code_actions`, `trace`, `verify_delta`, `exec_batch`, `log_read`), plus opt-in `job_*` via `-ShellTools`, **2 consolidated skills**, and **4 lifecycle hooks**. See `agyrs schema [TOOL] --pretty` and [`specs/NON_GOALS.md`](specs/NON_GOALS.md).
 
 ### Code Engine & Lifecycle Hooks (`mcpServers.agyrs`)
 
 | Tool / Hook (MCP / CLI) | Surface | Capability & Key Features |
 | :--- | :--- | :--- |
-| `batch_search` / `agyrs search` | MCP eager | Parallel `text`, `regex`, `glob`, `fuzzy` paths, `symbol` definitions and read-only `git`; RAM trigram pruning (MCP) / fused scans (CLI), AST `enclosing` (`def`/`ref`, `definition_body`, comment/string exclusion), auto UTF-8/GB18030 fallback, `PLUGIN_DATA` spill files |
+| `batch_search` / `agyrs search` | MCP eager | Parallel `text`, `regex`, `glob`, `fuzzy` paths, `symbol` definitions, structural `ast` patterns and read-only `git`; RAM trigram pruning (MCP) / fused scans (CLI), AST `enclosing` (`def`/`ref`, `definition_body`, comment/string exclusion), auto UTF-8/GB18030 fallback, `PLUGIN_DATA` spill files |
+| `changes` / `agyrs changes --target LABEL` | MCP lazy | Read-only checkpoint attribution and verification evidence. CLI requires resident IPC; no command or verification runs. |
 | `quick_outline` / `agyrs outline` | MCP eager | 32-language Tree-sitter + lightweight symbol outlines, directory `names` maps, `filter` & exact `symbols[]`, `exported_only`, `signatures` |
 | `read_slices` / `agyrs read` | MCP eager | File paging, line ranges, matches, AST `symbol`/`symbols[]` with `rev` headers for guarded edits (`expected_rev` / `patch`); `skeleton_fallback` emits compact AST skeleton when exceeding budget |
 | `apply_edits` / `agyrs apply` | MCP eager | Atomic multi-file edits, renames, creates & deletes; `replace_symbol` / `insert_symbol` / `delete_symbol`, `hunks[]`, `patch`, `end_target` & `insert`, regex `$1`/`\1`, `format`, `syntax_check`, `strict_rev`, inline `verify` (`verify_timeout_ms`) + `rollback_on_verify_fail`, `[api-impact]` hint |
@@ -185,7 +186,22 @@ The unified surface exposes **14 MCP tools** (Generic: **5 eager**: `batch_searc
 
 LSP is lazy; `AGYRS_LSP_DISABLE=1` overrides warmup. To opt in, call `inspect` with `{"path":"src/main.rs","warmup":true}` or use `agyrs lsp warmup`. Set `AGYRS_LSP_CPP_BIN` to the absolute path of a trusted clangd executable for C/C++. With no `path` or `paths`, `analyze` action `diagnostics` checks up to 20 supported Git dirty files under `cwd`, marking partial coverage.
 
-**Continuation.** In the same workspace/session, call `cursor.tool` with `cursor.arguments` and the original `cwd`. MCP returns `{cursor, remaining, complete}` in `structuredContent` for code pages and in the log JSON. `remaining` counts pending lines (including a partial line), search matches or readable log bytes from the cursor; unknown counts are `null`. Slice cursors preserve the decoder, `expected_rev` and a zero-based Unicode `start_char` for long lines. A single `symbol` or single-line `text`/`regex` content query can resume with `result_offset` and a revision of the ordered prefix, up to the 200-result ceiling. Restart after a revision mismatch. Spill cursors read the immutable result file, not live source; save `next_results` if present and resume that search after the spilled page. A tail preview can restart forward log paging at byte 0. If incomplete without a cursor, narrow the query or increase the budget; legacy range hints and byte offsets remain supported.
+**Structural edits.** Try `agyrs search -t ast --language ts 'pair($X,$X)'` or send the first object to `batch_search`. Use the **file** `rev` in the second object for `apply_edits` (`agyrs apply --json-stdin`), not the cursor revision.
+
+```json
+{"queries":[{"type":"ast","language":"ts","pattern":"pair($X,$X)","path":"src/a.ts"}]}
+```
+```json
+{"dry_run":true,"edits":[{"path":"src/a.ts","expected_rev":"0123456789ab","ast":{"language":"ts","pattern":"pair($X,$X)","replacement":"single($X)"}}]}
+```
+
+Tree-sitter accepts one expression or statement (4 KiB) in `rs`, `js`, `ts`, `tsx` or `py` (source ≤2 MiB). `$X` occupies an identifier position, binds one named node and must recur with the same structure; no variadics, bare wildcard or interpolation in literals. Punctuation and comments matter. Results are JSON lines with path, 1-based line, `rev`, half-open UTF-8 byte ranges and captures on decoded BOM-free, CRLF-normalized text. Capture previews may truncate; the template always uses original slices (`$$` emits `$`). Review the preview: a write applies **all** matches in each specified file, not only the page. Each AST entry requires `expected_rev`; the batch uses strict CAS and syntax checks, rejects `best_effort`, `format`, stale/no/overlapping matches and >1,000 rewrites per file. Disjoint hunks and symbol edits share that snapshot and transaction. `lsp_check` is unsupported: live LSP synchronization cannot guarantee an isolated, write-free overlay.
+
+**Task evidence.** Mark a named checkpoint **before** editing, then call `changes` with that `target` and the same workspace/session. The mark stores a bounded file-hash inventory in external `PLUGIN_DATA`; without it (`initial`, an expired inventory or only a transaction ID), task-start attribution is incomplete. The view compares regular files against raw HEAD bytes, including tracked dotfiles but not index-only changes, clean filters, ignored paths, untracked hidden files or links. It separates pre-existing dirt, recorded transactions (including rollback), net effects and external drift; mixed or missing evidence is unknown/partial, not ownership of the whole Git diff.
+
+To see `verify_delta` in `changes`, record an authorized baseline **before marking**, then record the same verification after editing. Both the caller and resident server must enable `verify_delta`. Only matching workspace, session, checkpoint and source inventories yield `{new,resolved,existing,tests,complete}`. Missing, partial or stale evidence and differing inventory scopes (e.g. untracked hidden files) give `unavailable`, not zero errors. `changes` never runs verification or accepts caller-provided results.
+
+**Continuation.** In the same workspace/session, call `cursor.tool` with `cursor.arguments` and the original `cwd`. MCP returns `{cursor, remaining, complete}` in `structuredContent` for code pages and in the log JSON. `remaining` counts pending lines (including a partial line), search matches or readable log bytes from the cursor; unknown counts are `null`. Slice cursors preserve the decoder, `expected_rev` and a zero-based Unicode `start_char` for long lines. A single `ast`, `symbol` or single-line `text`/`regex` content query can resume with `result_offset` and a revision of the ordered prefix, up to the 200-result ceiling. Restart after a revision mismatch. Spill cursors read the immutable result file, not live source; save `next_results` if present and resume that search after the spilled page. A tail preview can restart forward log paging at byte 0. If incomplete without a cursor, narrow the query or increase the budget; legacy range hints and byte offsets remain supported.
 
 **Reproduce the seven coding tasks.** Build with `cargo build --locked --profile drill -p agyrs-app`, then run `node tests/phase1-workflows.mjs` (override `AGYRS_UNIFIED_BIN` for another build). Each isolated Git fixture uses real MCP calls, a 9,800-byte budget, LSP disabled and a Node behavior check that must fail before and pass after the first repair without parameter retries. This measures scripted workflows, not model success. The report counts all `tools/call` attempts; first-pass tasks / tasks; corrected parameter retries / calls; repeated UTF-8 bytes / all bytes of nonempty response text lines within each task after trimming and stripping line-number prefixes (no newlines); and serialized UTF-8 bytes of `{name,arguments}` plus results/errors, excluding protocol envelopes, handshake and external checks.
 
@@ -228,7 +244,7 @@ Every cold `pwsh.exe` process incurs ~`260–350 ms` of .NET CLR startup overhea
 </details>
 
 <details>
-<summary><b>Do 14 default MCP tools bloat the model's context window?</b></summary>
+<summary><b>Do 15 default MCP tools bloat the model's context window?</b></summary>
 
 `scripts/prefix-budget.mjs` enforces rule templates `<= 3,000 B`, skill frontmatters `<= 1,000 B`, stable snapshot `<= 4,000 B`, eager schemas `<= 14,000 B`, and combined Turn-0 static prefix `<= 22,000 B`. Total tool count and lazy schema size are reported, not capped.
 

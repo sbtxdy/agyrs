@@ -26,7 +26,7 @@
 
 | 热态全文搜索（p50） | 36 文件变更影响面瘦身 | 跨文件故障注入容错 | 常驻 MCP 冷启与开销 |
 | :---: | :---: | :---: | :---: |
-| **`1.6 ms`**<br><sub>比原生 `pwsh+rg` 快 **172×** · 比 `agy-fast` 快 **31.6×**</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB`（缩小 **30×**）· 含跨文件调用方</sub> | **`100%`**<br><sub>测试时显式启用了严格语法检查和校验失败回滚</sub> | **`9.7 ms`**<br><sub>v2.0.0 实测 · 当前默认：14 个 MCP 工具，常驻集合与内联预算按宿主选择</sub> |
+| **`1.6 ms`**<br><sub>比原生 `pwsh+rg` 快 **172×** · 比 `agy-fast` 快 **31.6×**</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB`（缩小 **30×**）· 含跨文件调用方</sub> | **`100%`**<br><sub>测试时显式启用了严格语法检查和校验失败回滚</sub> | **`9.7 ms`**<br><sub>v2.0.0 实测 · 当前默认：15 个 MCP 工具，常驻集合与内联预算按宿主选择</sub> |
 
 <p align="center">
   <img src="docs/assets/demo-benchmark-zh.gif" alt="原生工具 vs agy-fast v0.3.4 vs agyrs v2.0.0 实测对比：响应速度、上下文压缩、故障注入容错与双引擎能力" width="100%" />
@@ -108,7 +108,7 @@ node scripts/verify-install.mjs --check-source
 | 实测场景 | 原生工具 | `agy-fast v0.3.4`（Node） | `agyrs v2.0.0`（Rust） |
 | :--- | :--- | :--- | :--- |
 | **MCP 冷启 + 握手** | 无常驻（每次 `pwsh` ~276 ms） | `42.0 ms` | **`9.7 ms`**（快 **4.3×**） |
-| **常驻 Prompt 开销** | `0 KB` | `11.8 KB`（5 eager Schema `5.2 KB` + 规则 `6.6 KB`） | **`13.2 KB`**（`v2.0.0` 实测口径：3 eager + 9 lazy，仅多 `1.4 KB`；当前 Generic 默认为 5 常驻 + 9 懒加载 = 14 个 MCP 工具，另可通过 `-ShellTools` 选装 `job_*`） |
+| **常驻 Prompt 开销** | `0 KB` | `11.8 KB`（5 eager Schema `5.2 KB` + 规则 `6.6 KB`） | **`13.2 KB`**（`v2.0.0` 实测口径：3 eager + 9 lazy，仅多 `1.4 KB`；当前 Generic 默认为 5 常驻 + 10 懒加载 = 15 个 MCP 工具，另可通过 `-ShellTools` 选装 `job_*`） |
 | **单路全文搜索**（`crates/`） | `pwsh+rg` `275.8 ms` / `34.5 KB` | 冷 `82.9 ms` / 热 `50.5 ms` / `3.2 KB` | 冷 `29.1 ms` / 热 **`1.6 ms`**（AST 去噪 **`2.7 ms`**） |
 | **4 路复合搜索**（文本+正则+glob+git） | 4×`pwsh` `1,291.8 ms` / `35.8 KB` | `71.7 ms` / `4.4 KB`（无 AST） | **`42.8 ms`** / `~4.6–6.6 KB`（含 AST 去噪） |
 | **1,643 行大文件大纲**（`protocol.rs`） | `read_file` 需 3 轮 / `57.3 KB` | 热 `4.9 ms`（正则，仅名称无签名） | 热 **`0.7–0.8 ms`**（Tree-sitter 完整签名骨架） |
@@ -140,13 +140,14 @@ node scripts/verify-install.mjs --check-source
 
 ## 工具能力一览
 
-默认统一暴露 **14 个 MCP 工具**（Generic **5 常驻**：`batch_search`、`apply_edits`、`quick_outline`、`read_slices`、`exec`；**9 懒加载**：`analyze`、`checkpoint`、`rename_symbol`、`inspect`、`code_actions`、`trace`、`verify_delta`、`exec_batch`、`log_read`），可通过 `-ShellTools` 选装 `job_*`，配 **2 份整合技能**与 **4 项生命周期钩子**。完整参数、边界与 Schema 可运行 `agyrs schema [TOOL] --pretty` 查看，不可退让契约见 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
+默认统一暴露 **15 个 MCP 工具**（Generic **5 常驻**：`batch_search`、`apply_edits`、`quick_outline`、`read_slices`、`exec`；**10 懒加载**：`analyze`、`checkpoint`、`changes`、`rename_symbol`、`inspect`、`code_actions`、`trace`、`verify_delta`、`exec_batch`、`log_read`），可通过 `-ShellTools` 选装 `job_*`，配 **2 份整合技能**与 **4 项生命周期钩子**。完整参数、边界与 Schema 可运行 `agyrs schema [TOOL] --pretty` 查看，不可退让契约见 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
 
 ### 代码引擎与生命周期钩子（`mcpServers.agyrs`）
 
 | 工具 / 钩子（MCP / CLI） | 暴露形式 | 核心功能与关键特性 |
 | :--- | :--- | :--- |
-| `batch_search` / `agyrs search` | MCP 常驻 | `text`、正则、`glob`、`fuzzy` 路径、`symbol` 定义与只读 Git 并行检索；MCP 内存 Trigram 剪枝 / CLI 单遍融合扫盘、AST `enclosing`（`def`/`ref`、`definition_body`、注释/字符串去噪）、自动 UTF-8/GB18030 回退、超大结果转存 `PLUGIN_DATA/results` |
+| `batch_search` / `agyrs search` | MCP 常驻 | `text`、正则、`glob`、`fuzzy` 路径、`symbol` 定义、`ast` 结构模式与只读 Git 并行检索；MCP 内存 Trigram 剪枝 / CLI 单遍融合扫盘、AST `enclosing`（`def`/`ref`、`definition_body`、注释/字符串去噪）、自动 UTF-8/GB18030 回退、超大结果转存 `PLUGIN_DATA/results` |
+| `changes` / `agyrs changes --target LABEL` | MCP 懒加载 | 只读任务归因与验证证据，CLI 需要驻留 IPC；不执行命令或验证。 |
 | `quick_outline` / `agyrs outline` | MCP 常驻 | 32 语言 Tree-sitter + 轻量符号大纲、目录 `names` 视图、`filter` 与精确多符号 `symbols[]`、`exported_only`、`signatures` |
 | `read_slices` / `agyrs read` | MCP 常驻 | 按路径分页、行范围、命中行或 AST `symbol`/`symbols[]` 读取并附 `rev` 版本头（供 `expected_rev` / `patch`）；`skeleton_fallback` 超预算时返回紧凑 AST 骨架；支持大片段转存提示 |
 | `apply_edits` / `agyrs apply` | MCP 常驻 | 多文件原子批改、重命名、新建与删除；`replace_symbol` / `insert_symbol` / `delete_symbol`、`hunks[]`、`patch`、整行 `end_target` 与 `insert`、正则 `$1`/`\1`、`format`、`syntax_check`、`strict_rev`、内联 `verify`（`verify_timeout_ms`）+ `rollback_on_verify_fail`、`[api-impact]` 轻预警 |
@@ -185,7 +186,22 @@ node scripts/verify-install.mjs --check-source
 
 LSP 默认懒启，`AGYRS_LSP_DISABLE=1` 优先于显式预热。预热用 `inspect` 的 `{"path":"src/main.rs","warmup":true}` 或 `agyrs lsp warmup`。将 `AGYRS_LSP_CPP_BIN` 设置为可信 clangd 可执行文件的绝对路径可启用 C/C++。`analyze` 的 `diagnostics` 省略 `path` 和 `paths` 时检查 `cwd` 下 Git 脏文件中支持的前 20 个，超出时标注覆盖不完整。
 
-**续读**：代码工具的 MCP `structuredContent` 与日志 JSON 返回 `{cursor, remaining, complete}`。沿用原会话、`cwd`，将 `cursor.arguments` 传给 `cursor.tool`。`remaining` 分别是待续行数（含半行）、匹配数、从游标起可读的日志字节数，未知为 `null`。切片保留编码和 `expected_rev`，超长行用从 0 起的 Unicode 字符偏移 `start_char`。单条 `symbol` 或单行 `text`/`regex` 内容查询可用 `result_offset` 和有序结果前缀的版本续查，最多 200 项。版本不符须重新查询。转存游标读只读结果快照而非实时源码；若另有 `next_results`，读完当前转存页再用它继续搜索。日志尾部预览可回到字节 0 正向读取。未完成却没有游标时应收窄查询或提高预算；旧范围提示和偏移仍可用。
+**结构改写**：运行 `agyrs search -t ast --language ts 'pair($X,$X)'` 或将第一条请求传给 `batch_search`。取**源文件** `rev`，不要用游标版本，替换第二条示例版号后交给 `apply_edits`（`agyrs apply --json-stdin`）。
+
+```json
+{"queries":[{"type":"ast","language":"ts","pattern":"pair($X,$X)","path":"src/a.ts"}]}
+```
+```json
+{"dry_run":true,"edits":[{"path":"src/a.ts","expected_rev":"0123456789ab","ast":{"language":"ts","pattern":"pair($X,$X)","replacement":"single($X)"}}]}
+```
+
+Tree-sitter 支持 `rs`、`js`、`ts`、`tsx`、`py` 的单条表达式或语句（模式 4 KiB、源码 2 MiB）。`$X` 在标识符位置绑定一个命名节点，同名捕获结构必须一致；不支持可变长、整条通配或字面量内插值。标点与注释参与匹配。每条命中为一行 JSON，含文件、从 1 起的行号、`rev`、范围与捕获；范围是解码去 BOM、CRLF 转 LF 后的 UTF-8 字节左闭右开区间。捕获预览可能截短，模板始终取原文，`$$` 输出 `$`。预览后再写：改写指定文件内**全部**命中，不限当前页。每个 AST 项必须带 `expected_rev`，整批严格 CAS 和语法检查，拒绝 `best_effort`、`format`、过期、无命中、重叠及单文件超过 1,000 处的改写。可与不相交的 hunk、符号编辑共享同一原快照和事务。真实 LSP 文档同步无法保证隔离和零落盘，未开放 `lsp_check`。
+
+**任务证据**：编辑前用 `checkpoint mark` 命名标记，随后在同一工作区和会话给 `changes` 传 `target`。标记只在工作区外 `PLUGIN_DATA` 保存有界文件哈希清单；`initial`、过期清单、仅有事务号等情况不能完整还原任务起点。视图用普通文件与 HEAD 原始字节比较，含已跟踪的隐藏文件，不覆盖仅暂存区的改动、清理过滤器、忽略路径、未跟踪的隐藏文件和链接。分别列出原有脏改、记录的事务（含回滚）、净变化及外部漂移，混合或缺证据标注 unknown/partial，不将 Git 差异全部归为任务。
+
+要在 `changes` 查看 `verify_delta`，请在**标记前**记录获准的验证基线，修改后再用相同命令记录结果。调用方与驻留服务均须启用 `verify_delta`；工作区、会话、检查点及源码清单匹配时才返回 `{new,resolved,existing,tests,complete}`。证据缺失、不完整、过期或两份清单范围不一致（如有未跟踪的隐藏文件）时返回 `unavailable`，不代表零错误。`changes` 不运行验证，也不采信调用方自报的结果。
+
+**续读**：代码工具的 MCP `structuredContent` 与日志 JSON 返回 `{cursor, remaining, complete}`。沿用原会话、`cwd`，将 `cursor.arguments` 传给 `cursor.tool`。`remaining` 分别是待续行数（含半行）、匹配数、从游标起可读的日志字节数，未知为 `null`。切片保留编码和 `expected_rev`，超长行用从 0 起的 Unicode 字符偏移 `start_char`。单条 `ast`、`symbol` 或单行 `text`/`regex` 内容查询可用 `result_offset` 和有序结果前缀的版本续查，最多 200 项。版本不符须重新查询。转存游标读只读结果快照而非实时源码；若另有 `next_results`，读完当前转存页再用它继续搜索。日志尾部预览可回到字节 0 正向读取。未完成却没有游标时应收窄查询或提高预算；旧范围提示和偏移仍可用。
 
 **复现七项编程任务**：先运行 `cargo build --locked --profile drill -p agyrs-app`，再运行 `node tests/phase1-workflows.mjs`（可用 `AGYRS_UNIFIED_BIN` 指定其他构建）。各任务使用独立 Git 临时目录和真实 MCP 调用，固定 9,800 字节、禁用 LSP。相同 Node 行为断言须修改前失败、首轮修改后通过且无参数重试。此处测脚本工作流，不是模型成功率。指标为首轮解决任务数/全部任务数、全部 `tools/call` 次数、任务内响应文本去行号前缀及首尾空白后重复非空整行的 UTF-8 字节占比（不含换行）、纠正参数后重试次数/全部调用次数、序列化 `{name,arguments}` 与结果或错误的 UTF-8 总字节数（不计协议帧、握手和外部验证）。
 
@@ -228,7 +244,7 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 </details>
 
 <details>
-<summary><b>默认 14 个 MCP 工具会不会占用大量 Prompt 上下文？</b></summary>
+<summary><b>默认 15 个 MCP 工具会不会占用大量 Prompt 上下文？</b></summary>
 
 `scripts/prefix-budget.mjs` 限制规则模板 `3,000 B`、技能 frontmatter 合计 `1,000 B`、稳定快照 `4,000 B`、常驻工具 Schema 合计 `14,000 B`、Turn-0 静态前缀总计 `22,000 B`。工具总数和懒加载体积只统计，不设硬上限。
 
