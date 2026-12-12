@@ -123,9 +123,9 @@ node scripts/verify-install.mjs --check-source
 | **故障注入：语法破坏 & 编译失败** | 无拦截 / 无回滚（脏盘） | 未拦截 / 未回滚（`isError: false`） | **严格语法检查在落盘前拦截了错误。启用回滚后，编译校验失败会恢复原文件。** |
 | **51 个单测输出降噪**（`cargo test`） | 全量 `5.0 KB`（66 行） | `258 B`（误抓末尾 Doc-tests 报 `0 passed`） | **`425 B`**（准确聚合 `51 passed` + `log_read` 反查） |
 | **轻量命令 & 4 项并发检查** | `pwsh` `276 ms` / 4 次 `1,581 ms` | `run_checks` **`48.5 ms`** / **`474.5 ms`** | `exec(bash)` `49.1 ms` / `exec_batch(bash)` `504.7 ms` |
-| **后台作业、三壳与本机诊断** | 仅 `pwsh`，无文件锁排查 | 仅短同步 `run_checks` | **Bash/Pwsh/Py + 选装 `job_*` + 3 项诊断 + 输出脱敏** |
+| **后台作业、三壳与本机诊断** | 仅 `pwsh`，无文件锁排查 | 仅短同步 `run_checks` | **Bash/Pwsh/Py + 选装 `job_*` + 3 项诊断** |
 
-> **客观说明**：`agy-fast` 在**零编译纯 Node 部署**、**极薄 Schema（5.2 KB）**以及**纯同步短命令直跑（快约 30 ms）**上非常轻巧；`agyrs` 提供内存级搜索/大纲速度（6×–31×）、真正的 AST 精度（`batch_search` `type: "fuzzy"`、`read_slices` `skeleton_fallback`、`apply_edits` `replace_symbol`/`insert_symbol`）、原子容错安全网、架构级 `analyze`、工作区外 `PLUGIN_DATA` 持久化、4 项生命周期钩子与完整 Windows 终端输出脱敏治理。
+> **客观说明**：`agy-fast` 在**零编译纯 Node 部署**、**极薄 Schema（5.2 KB）**以及**纯同步短命令直跑（快约 30 ms）**上非常轻巧；`agyrs` 提供内存级搜索/大纲速度（6×–31×）、真正的 AST 精度（`batch_search` `type: "fuzzy"`、`read_slices` `skeleton_fallback`、`apply_edits` `replace_symbol`/`insert_symbol`）、原子容错安全网、架构级 `analyze`、工作区外 `PLUGIN_DATA` 持久化、4 项生命周期钩子与原生 Windows 终端执行能力。
 
 ## 双引擎混合架构
 
@@ -139,10 +139,10 @@ node scripts/verify-install.mjs --check-source
   </picture>
 </p>
 
-- **常驻内存与工作区外 `PLUGIN_DATA` 持久化引擎**：OS 文件监听（`notify`）+ 分片 Trigram 倒排索引 + LRU 内容与 AST 缓存，编辑提交/回滚时同步写穿失效。磁盘索引目录缓存（`AGYRS_INDEX_DISK_CACHE`，`PLUGIN_DATA/index-cache`）、`workspace + session` 回滚检查点（`PLUGIN_DATA`）与只读大结果转存文件（`PLUGIN_DATA/results`）均存于仓库外部，绝不向仓库写入 `.agyrs`。单根工作区调用可省略 `cwd`（仅多根工作区、跨目录或外部路径需传绝对 `cwd`）。
+- **常驻内存与工作区外 `PLUGIN_DATA` 持久化引擎**：OS 文件监听（`notify`）+ 分片 Trigram 倒排索引 + LRU 内容与 AST 缓存，编辑提交/回滚时同步写穿失效。磁盘索引目录缓存（`AGYRS_INDEX_DISK_CACHE`，`PLUGIN_DATA/index-cache`）、`workspace + session` 回滚检查点（`PLUGIN_DATA`）与只读大结果转存文件（`PLUGIN_DATA/results`）均存于仓库外部，绝不向仓库写入 `.agyrs`。支持 `cwd` 的工具始终传绝对路径：即便只看见一个窗口，服务端也可能与其他工作区共享。
 - **Tree-sitter 与按需启动的 LSP** 支持 32 种语言的符号大纲、模糊路径排序、按预算提取骨架和 AST 去噪。`analyze` 统一提供静态任务导航、仓库分析和按需启动的 `diagnostics`、`semantic_refs`。后两项在本机无可用语言服务器时降级至静态分析。`rename_symbol` 将 LSP 重命名结果转为 CAS `apply_edits` 原子提交。
 - **多文件原子事务编辑**：两阶段 CAS 提交（`expected_rev`）、`replace_symbol` 与 `insert_symbol` 符号级编辑、跨进程写锁、受执行权限门控的落盘前 `format: true` 格式化（保留原编码/BOM/行尾）、Tree-sitter 检查（`syntax_check` 默认 `warn`，`strict` 拦截新增语法错误）、逆序回滚、默认 `cwd` 写入与 `verify_cwd` 隔离（`--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1`）、跨 `--hot-reload` 保留的 `PLUGIN_DATA` 会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify`（`rollback_on_verify_fail: true` 校验失败时撤回编辑，默认 `false`）。
-- **原生 Windows 进程、钩子与脱敏治理**：三运行时干净冷启（`bash`、`pwsh`、`python`）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object、`HOST_APPROVAL_REQUIRED` 安全门禁（高危不可逆命令与 `ANTIGRAVITY_*` 宿主令牌命令交回宿主 `run_command` 确认）、默认输出凭据脱敏（`AGYRS_SHELL_REDACT_OUTPUT=1`，子进程环境变量清洗 `AGYRS_SHELL_SCRUB_ENV` 默认 `"0"`，可通过 `-ScrubEnv` 开启）、布尔环境变量失败即闭（fail-closed）校验、4 项生命周期钩子（`SessionStart`、`PreToolUse`、`PostToolUse`、`PreInvocation` 联动内置 `edit_file|write_file`）、按 profile 与只读权限作用域裁剪的 2 份整合 MCP Skill Prompt/Resource（`agyrs-code-intel`、`agyrs-edit-shell`；`skill://agyrs-*/SKILL.md`），以及亚毫秒级端口/文件锁 CLI 诊断。
+- **原生 Windows 进程、钩子与审计**：三运行时干净冷启（`bash`、`pwsh`、`python`）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object、`HOST_APPROVAL_REQUIRED` 安全门禁（高危不可逆命令与 `ANTIGRAVITY_*` 宿主令牌命令交回宿主确认）、审计日志脱敏、子进程环境清洗（`AGYRS_SHELL_SCRUB_ENV=1` / `-ScrubEnv`）、布尔环境变量失败即闭（fail-closed）校验、4 项生命周期钩子（`SessionStart`、`PreToolUse`、`PostToolUse`、`PreInvocation` 联动内置 `edit_file|write_file`）、按 profile 与只读权限作用域裁剪的 2 份整合 MCP Skill Prompt/Resource（`agyrs-code-intel`、`agyrs-edit-shell`；`skill://agyrs-*/SKILL.md`），以及亚毫秒级端口/文件锁 CLI 诊断。
 
 ## 工具能力一览
 
@@ -171,7 +171,7 @@ node scripts/verify-install.mjs --check-source
 
 | 工具（MCP / CLI） | 暴露形式 | 核心功能与关键特性 |
 | :--- | :--- | :--- |
-| `exec` / `agyrs exec` | MCP 常驻 | 三壳干净冷启（`bash`/`pwsh`/`python`）、`direct_spawn` 直启、UTF-8/GB18030/UTF-16LE 流式防乱码、`AGYRS_SHELL_REDACT_OUTPUT=1` 默认输出脱敏（`AGYRS_SHELL_SCRUB_ENV=0` 默认）、`HOST_APPROVAL_REQUIRED` 安全拦截、`options.verify_compact` 与 `options.digest`；`foreground_wait_ms` 到期移交后台（启用 `job_wait` 时）或 `timeout_ms` 整树终止 |
+| `exec` / `agyrs exec` | MCP 常驻 | 三壳干净冷启（`bash`/`pwsh`/`python`）、`direct_spawn` 直启、UTF-8/GB18030/UTF-16LE 流式防乱码、`HOST_APPROVAL_REQUIRED` 安全拦截、`options.verify_compact` 与 `options.digest`；`foreground_wait_ms` 到期移交后台（启用 `job_wait` 时）或 `timeout_ms` 整树终止 |
 | `exec_batch` | MCP 懒加载 | 并发执行或串行门禁（`concurrency`、`fail_fast`、`omit_passing_output`）、轻量 DAG 编排（`id`/`after`/`after_any`、`$OUT_<id>`/`$FILE_<id>`）、逐项 `options`（`verify_compact`、`digest`） |
 | `log_read` | MCP 懒加载 | 转存日志分页、动态紧凑首屏拟合、RE2 `filter_regex`、`verify_compact` / `digest`、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | MCP 选装（`-ShellTools`） | 托管后台作业生命周期（`ready.text` / `ready.port` 内核校验、`abort_on_text` / `abort_on_error`、`CTRL_BREAK_EVENT` 优雅停机与整树清理） |
@@ -190,7 +190,7 @@ node scripts/verify-install.mjs --check-source
 `agyrs analyze task_context` 有三种用法：
 
 - 不带参数查看模块地图：源码文件数、入口、职责、同仓包依赖和测试线索。优先读取 `Cargo.toml` 或 `package.json`，没有描述时尝试入口注释。依赖按常见生产依赖声明与包名匹配；内联测试只抽查，不代表完整依赖图或测试总数。
-- 加 `--query "帮我修复缓存失效的问题"` 或向 `analyze` 传 `{"action":"task_context","query":"缓存失效"}`。本地词表识别常用中英文动作词，结合声明、邻近代码和路径排序。没有全词命中时才返回缺一个词的候选，标为 `[weak match; missing: …]`。最多查看 `cwd` 下 10,000 个代码和 Markdown 文件，每个最多 1 MiB。
+- 加 `--query "帮我修复缓存失效的问题"` 或向 `analyze` 传 `{"action":"task_context","query":"缓存失效"}`。本地词表识别常用中英文动作词，结合声明、邻近代码和路径排序。如果没有全词命中的实现，即使文档或测试全词命中，也可保留缺一个词的代码候选，标为 `[weak match; missing: …]`。最多查看 `cwd` 下 10,000 个代码和 Markdown 文件，每个最多 1 MiB。
 - 已知要改的函数时，用 `--symbol WorkspaceEngine::invalidate_paths --def-file crates/agyrs-core/src/workspace/mod.rs`（MCP：`symbol` 和可选的 `def_file`）。无需已有 Git 差异。重名时先限定文件或类型。查询首项和精确目标都会区分可能的直接调用方、共享内部实现的入口与测试调用方。静态结果可能遗漏动态调用或混入同名引用；建议命令不会自动执行。
 
 同一查询复查时把 `view_rev` 传给 `since_rev`（CLI 用 `--since-rev`），只返回变化的分组。`Unchanged` 仅指展示内容未变。源码版本请从 `read_slices` 获取。结果不完整时不提供增量标记。
@@ -230,7 +230,8 @@ Tree-sitter 支持 `rs`、`js`、`ts`、`tsx`、`py` 的单条表达式或语句
 
 - `trace` 最多扫描 10,000 个文件，仍受 32 MiB 总量和截止时间约束。`pack_context` 单文件上限为 512 KiB，最终输出预算不变。可在工作区根目录 `.ignore` 或 `.antigravityignore` 中写 `!vendor/` 或 `!/build/`，分别放行各层 `vendor` 或仅根 `build`，不改变其他默认排除目录。
 - `AGYRS_LSP_START_TIMEOUT_SECS` 设置冷启动等待时间（默认 35 秒），`AGYRS_LSP_QUERY_TIMEOUT_SECS` 设置查询等待时间（调用方未指定时默认 15 秒）。两者接受 1–120 的整数，超上限取 120，零或无效值沿用原预算；不延长调用方显式的查询上限或总截止时间。
-- Windows Shell 的独立和内联验证与 `exec` 共用命令检查和输出脱敏设置。子进程不继承 `ANTIGRAVITY_*`，即使显式保留也不例外。内联验证在写入后运行，遇到 `HOST_APPROVAL_REQUIRED` 请先看 `write` 和 `rollback`，不要重复应用已成功的修改。
+- **Shell 输出不做凭据替换**，包括作业日志和验证结果。外发前请在宿主配置脱敏。审计记录、命令预览和诊断仍脱敏。`AGYRS_SHELL_SCRUB_ENV` 只过滤子进程继承的环境变量（Codex 默认 `1`，Antigravity 和 CLI 默认 `0`）。
+- Windows Shell 的独立和内联验证与 `exec` 共用命令检查。子进程不继承 `ANTIGRAVITY_*`，即使显式保留也不例外。内联验证在写入后运行，遇到 `HOST_APPROVAL_REQUIRED` 请先看 `write` 和 `rollback`，不要重复应用已成功的修改。
 
 ## 双壳 CLI 速查
 
@@ -253,6 +254,7 @@ agyrs repo-map --focus crates/agyrs-core/src --mode auto --max-files 30
 agyrs pack crates/agyrs-core/src --from-deps 1 --compress deps --out context.md
 agyrs verify --timeout 120 cargo test --workspace
 agyrs schema batch_search --pretty
+agyrs schema --profile code --skills --pretty
 
 # Windows 终端与诊断 CLI
 agyrs doctor --json
@@ -278,6 +280,8 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 
 MCP 按连接识别客户端，`AGYRS_HOST_PROFILE=codex|antigravity|generic` 可覆盖自动识别，也适用于 `agyrs schema`。Codex 默认 `16,384 B`，建议常驻 `batch_search`、`read_slices`、`exec`；Generic（`9,800 B`）和 Antigravity（`10,200 B`）另建议常驻 `apply_edits`、`quick_outline`。宿主决定是否采纳常驻提示。`--eager-tools` 和 `AGYRS_MAX_INLINE_BYTES` 显式设置优先，客户端身份不会授予执行权限或改变 `--profile`、`--tools`。
 
+没有执行权限时（如 `code`、`code+verify` 或不含执行能力的工具子集），编辑工具的 Schema 不再展示 `format`、`verify*` 等执行专用字段，服务端仍检查权限。`agyrs schema --skills` 可查看安装所用的技能正文与源码哈希。遇到 `HOST_APPROVAL_REQUIRED`，在 Codex 通过 `exec_command`、Antigravity 通过 `run_command` 请求批准，其他宿主走其原生审批流程。
+
 Shell 紧凑纯文本首屏取内联预算和 `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` 的较小值（后者默认 `16,384 B`，Antigravity 模板设为 `10,200 B`）。使用自动预算前先移除固定值。超限转存到 `PLUGIN_DATA/results` 的只读文件可用 `read_slices` 传绝对路径和行范围续读。
 
 </details>
@@ -285,14 +289,14 @@ Shell 紧凑纯文本首屏取内联预算和 `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES
 <details>
 <summary><b>装了 <code>agyrs</code> 后，还会用到内置 <code>read_file</code> / <code>edit_file</code> 吗？</b></summary>
 
-需要全文且确认内容能放入宿主预算时，用 `read_file` 整读；已知行段用 `read_slices` 或 `read_file` 按范围读；长度未知时先搜索符号或取大纲。单根工作区可省略 `cwd`。普通单文件改写（支持 `Edits[]`）走 `edit_file`，单条只读 `git`、依赖 `ANTIGRAVITY_*` 宿主令牌的命令及高危远端/不可逆命令（经 `HOST_APPROVAL_REQUIRED` 移交）走原生 `run_command`；同时 `PreToolUse`/`PostToolUse` 钩子会将内置 `edit_file|write_file` 联动纳管到 `checkpoint` 与 `--ipc` 缓存失效中。
+需要全文且确认内容能放入宿主预算时，用 `read_file` 整读；已知行段用 `read_slices` 或 `read_file` 按范围读；长度未知时先搜索符号或取大纲。始终传绝对 `cwd`，接口仍兼容单根推断。普通单文件改写（支持 `Edits[]`）走 `edit_file`，单条只读 `git`、依赖 `ANTIGRAVITY_*` 宿主令牌的命令及高危远端/不可逆命令（经 `HOST_APPROVAL_REQUIRED` 移交）走原生 `run_command`；同时 `PreToolUse`/`PostToolUse` 钩子会将内置 `edit_file|write_file` 联动纳管到 `checkpoint` 与 `--ipc` 缓存失效中。
 
 </details>
 
 <details>
 <summary><b>正在运行 MCP 服务时如何安全升级 <code>agyrs.exe</code>？</b></summary>
 
-运行 `pwsh -File scripts/sync-plugin.ps1` 即可完成双端升级并自动核对两端文件与二进制指纹（仅升级 Antigravity 时加 `-HostTarget Antigravity`，需要只读核对时再运行 `pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity -Verify`）。脚本通过同目录改名旧映像实现锁安全热替换，保留用户自定义规则与配置（若旧版 `mcp_config.json` 或 `hooks.json` 缺少 `AGYRS_SHELL_REDACT_OUTPUT=1` 或 `PreToolUse`/`PostToolUse`/`PreInvocation` 等新默认项会给出非破坏性 `NOTICE` 提示），自动清理已退役旧技能目录，并通知常驻 `--hot-reload` 代理在空闲时蓝绿切换新进程，而 `PLUGIN_DATA` 持久化检查点会跨重启保留（`-NoReload` 仅跳过本次信号，`AGYRS_HOT_RELOAD=0` 可关闭常驻代理，也可通过 `agyrs reload --status` / `agyrs reload` 手动控制）。
+运行 `pwsh -File scripts/sync-plugin.ps1` 即可完成双端升级并自动核对两端文件与二进制指纹（仅升级 Antigravity 时加 `-HostTarget Antigravity`，需要只读核对时再运行 `pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity -Verify`）。脚本通过同目录改名旧映像实现锁安全热替换，保留用户自定义规则与配置（若旧版 `mcp_config.json` 或 `hooks.json` 缺少 `--ipc` 或 `PreToolUse`/`PostToolUse`/`PreInvocation` 等新默认项会给出非破坏性 `NOTICE` 提示），自动清理已退役旧技能目录，并通知常驻 `--hot-reload` 代理在空闲时蓝绿切换新进程，而 `PLUGIN_DATA` 持久化检查点会跨重启保留（`-NoReload` 仅跳过本次信号，`AGYRS_HOT_RELOAD=0` 可关闭常驻代理，也可通过 `agyrs reload --status` / `agyrs reload` 手动控制）。
 
 </details>
 

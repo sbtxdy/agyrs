@@ -4,7 +4,7 @@
 
 ## 从任务找代码
 
-- `analyze` 传 `{"action":"task_context"}` 看模块职责、入口、依赖和测试。有具体任务直接加 `query`，如 `"缓存失效"`，看候选实现、约束与建议验证范围。
+- 支持 `cwd` 的工具始终传当前项目的绝对路径，即使只看到一个工作区。`analyze` 加 `{"action":"task_context"}` 看模块职责、入口、依赖和测试。有具体任务直接加 `query`，如 `"缓存失效"`，看候选实现、约束与建议验证范围。
 - 改动前预判影响时，用 `symbol` 代替 `query`，重名时加 `def_file`。区分直接调用方、共用内部实现的其他入口与测试调用方。读定义用 `inspect`。当前宿主未加载新版时，可用本地构建的 `agyrs analyze task_context --symbol WorkspaceEngine::invalidate_paths --def-file crates/agyrs-core/src/workspace/mod.rs --no-ipc`。
 - 同一任务复查把 `view_rev` 传给 `since_rev`，不作编辑版本。重复读符号或行段用 `read_slices` 顶层 `dedup:true`，缺原文时省略；不与单文件 `since_rev` 混用。
 
@@ -26,6 +26,7 @@
 
 ## 校验与同步
 
+- **迭代**：`pwsh -File scripts/check.ps1 fast <crate> -Compact` 只跑单元测试，不代替日常检查或终检。
 - **日常**：`pwsh -File scripts/check.ps1 l1|l2 <crate> -Compact` ｜ `pwsh -File scripts/check.ps1 hygiene -Compact`
 - **终检**：`pwsh -File scripts/check.ps1 l3 -WithE2e -Compact`（快速演练加 `-E2eProfile drill`，全工具加 `-StrictTools`）
 - **实机宿主**：`node scripts/verify-antigravity.mjs --workflows`（或 `--oracle`）｜ `node scripts/verify-install.mjs`
