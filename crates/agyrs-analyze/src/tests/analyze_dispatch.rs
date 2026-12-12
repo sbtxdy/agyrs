@@ -346,6 +346,86 @@ async fn task_context_falls_back_only_when_full_matches_are_absent() {
 }
 
 #[tokio::test]
+async fn task_context_distinguishes_change_intent_from_the_feature_being_changed() {
+    let ws = TempDirGuard::new("task-change-intent");
+    ws.write(
+        "src/output.rs",
+        &format!(
+            "pub fn redact_output_text() {{}}\n{}fn unrelated() {{ cache.remove(0); }}\n",
+            "\n".repeat(30)
+        ),
+    );
+    ws.write("src/other.rs", "pub fn remove_output_file() {}\n");
+    ws.write("src/log.rs", "pub fn redact_log() {}\n");
+    ws.write("tests/changes.rs", "fn remove_output_redaction() {}\n");
+    ws.write("README.md", "删除输出脱敏\n");
+    let cfg = ToolRuntimeConfig::default();
+    let mut args = json!({"action":"task_context", "query":"删除输出脱敏"});
+    let first = run_analyze(args.clone(), ws.path(), cfg, analyzer()).await;
+    for expected in [
+        "## Implementation\n[weak match; missing: 删除] src/output.rs:1  redact_output_text",
+        "## Related tests\ntests/changes.rs:1",
+        "## Docs\nREADME.md:1",
+    ] {
+        assert!(first.text.contains(expected), "{}", first.text);
+    }
+    assert!(!first.text.contains("src/other.rs:"), "{}", first.text);
+    assert!(!first.text.contains("src/log.rs:"), "{}", first.text);
+    let rev = first
+        .text
+        .split_once("[view_rev:")
+        .unwrap()
+        .1
+        .split(']')
+        .next()
+        .unwrap();
+    args["since_rev"] = json!(rev);
+    ws.write("src/change.rs", "pub fn delete_output_redaction() {}\n");
+    let delta = run_analyze(args, ws.path(), cfg, analyzer()).await;
+    assert!(delta.text.contains("Changed sections"), "{}", delta.text);
+    assert!(delta.text.contains("src/change.rs:1"), "{}", delta.text);
+    assert!(!delta.text.contains("weak match"), "{}", delta.text);
+    assert!(!delta.text.contains("## Docs"), "{}", delta.text);
+}
+
+#[tokio::test]
+async fn task_context_maps_chinese_technical_terms_and_preserves_unknown_topics() {
+    let ws = TempDirGuard::new("task-technical-terms");
+    ws.write("src/audit.rs", "pub fn redact_command() {}\n");
+    ws.write("src/env.rs", "pub fn scrub_credentials() {}\n");
+    ws.write("src/plugin.rs", "pub fn enable_workspace_hooks() {}\n");
+    ws.write("src/other.rs", "pub fn remove_file() {}\n");
+    ws.write("src/bitmask.rs", "pub fn set_mask() {}\n");
+    ws.write("src/requests.rs", "pub fn delete_请求() {}\n");
+    for (query, expected) in [
+        ("脱敏", "src/audit.rs:1  redact_command"),
+        ("审计命令脱敏", "src/audit.rs:1  redact_command"),
+        ("环境变量凭据清洗", "src/env.rs:1  scrub_credentials"),
+        ("启用工作区钩子", "src/plugin.rs:1  enable_workspace_hooks"),
+        (
+            "请开启工作区钩子",
+            "src/plugin.rs:1  enable_workspace_hooks",
+        ),
+        ("请去掉请求", "src/requests.rs:1  delete_请求"),
+        ("删除蓝莓", "(no matches)"),
+    ] {
+        let out = run_analyze(
+            json!({"action":"task_context", "query":query}),
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            analyzer(),
+        )
+        .await;
+        assert!(!out.text.contains("src/bitmask.rs:"), "{}", out.text);
+        assert!(
+            out.text.contains(&format!("## Implementation\n{expected}")),
+            "{query}: {}",
+            out.text
+        );
+    }
+}
+
+#[tokio::test]
 async fn task_context_keeps_unknown_terms_and_ranks_nearby_evidence() {
     let ws = TempDirGuard::new("task-phrases");
     ws.write("config.rs", "fn config() {}\n");

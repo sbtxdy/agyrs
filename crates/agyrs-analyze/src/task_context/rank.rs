@@ -25,6 +25,14 @@ const ACTIONS: &[(&str, &str)] = &[
     ("撤回", "rollback|undo"),
     ("取消", "cancel"),
     ("重命名", "rename"),
+    ("删除", "delete|deletion|remove|removal|移除|去掉"),
+    ("禁用", "disable|关闭"),
+    ("启用", "enable|开启"),
+    (
+        "脱敏",
+        "redact|mask_secret|mask_token|mask_credential|mask_sensitive",
+    ),
+    ("清洗", "scrub"),
 ];
 const ALIASES: &[(&str, &str)] = &[
     ("钩子", "hook"),
@@ -52,14 +60,33 @@ const ALIASES: &[(&str, &str)] = &[
     ("写入", "write"),
     ("命令", "command"),
     ("执行", "exec|run"),
+    ("审计", "audit"),
+    ("凭据", "credential|secret"),
+    ("环境变量", "env"),
+    ("作业", "job"),
+    ("工作区", "workspace"),
+    ("宿主", "host"),
+    ("插件", "plugin"),
+    ("工具", "tool"),
+    ("参数", "param|args"),
+    ("权限", "permission"),
+    ("构建", "build"),
 ];
 
 pub(super) struct Query {
     terms: RegexSet,
     labels: Vec<String>,
     actions: RegexSet,
+    change_verb: Option<usize>,
     first: Regex,
     literal: String,
+}
+
+struct RankedLine<'a> {
+    score: usize,
+    line: usize,
+    source: &'a str,
+    missing: Option<usize>,
 }
 
 impl Query {
@@ -70,6 +97,7 @@ impl Query {
         }
         let mut terms = Vec::new();
         let mut actions = Vec::new();
+        let mut change_verb = None;
         let mut tokenized = String::new();
         let mut ascii = false;
         for ch in raw.chars() {
@@ -83,7 +111,10 @@ impl Query {
             for phrase in ACTIONS
                 .iter()
                 .chain(ALIASES)
-                .map(|&(phrase, _)| phrase)
+                .flat_map(|&(phrase, aliases)| {
+                    std::iter::once(phrase)
+                        .chain(aliases.split('|').filter(|alias| !alias.is_ascii()))
+                })
                 .chain(["帮我", "修复", "调整", "的问题", "问题"])
             {
                 if tokenized.contains(phrase) {
@@ -98,7 +129,7 @@ impl Query {
         {
             if matches!(
                 word,
-                "帮我" | "修复" | "调整" | "的" | "问题" | "please" | "fix" | "the"
+                "请" | "帮我" | "修复" | "调整" | "的" | "问题" | "please" | "fix" | "the"
             ) {
                 continue;
             }
@@ -111,6 +142,9 @@ impl Query {
                             .any(|term| term.eq_ignore_ascii_case(word)))
                 {
                     let pattern = format!("{phrase}|{aliases}");
+                    if terms.is_empty() && matches!(phrase, "删除" | "禁用" | "启用") {
+                        change_verb = Some(pattern.clone());
+                    }
                     if index < ACTIONS.len() {
                         actions.push(pattern.clone());
                     }
@@ -130,6 +164,7 @@ impl Query {
             return Err("Expected 1..=16 distinct task keywords.".into());
         }
         Ok(Self {
+            change_verb: change_verb.and_then(|verb| terms.iter().position(|term| term == &verb)),
             actions: RegexSetBuilder::new(actions)
                 .case_insensitive(true)
                 .build()
@@ -168,7 +203,7 @@ impl Query {
         if absent.next().is_some() || !file_terms.matched_any() {
             return Vec::new();
         }
-        let mut best: [Option<(usize, usize, &str)>; 2] = [None, None];
+        let mut best: [Option<RankedLine<'_>>; 2] = [None, None];
         let mut test_module = false;
         let mut test_attr = false;
         let entry = matches!(
@@ -203,25 +238,36 @@ impl Query {
             let name = declaration_name(line);
             let action = name.is_some_and(|name| self.actions.is_match(name));
             let mut score = coverage * 60 + count * 20 + path_terms.iter().count() * 12;
-            if missing.is_some() {
-                if coverage + 1 != self.terms.len() || (coverage == 1 && name.is_none()) {
-                    continue;
-                }
-            } else if coverage < self.terms.len() && self.terms.len() <= 3 && group != Group::Rule {
-                if !action && coverage < 2 {
-                    continue;
-                }
+            let mut gap = missing;
+            if gap.is_none()
+                && coverage < self.terms.len()
+                && self.terms.len() <= 3
+                && group != Group::Rule
+            {
                 let nearby = &lines[index.saturating_sub(8)..lines.len().min(index + 16)];
-                if !(0..self.terms.len()).all(|term| {
-                    path_terms.matched(term)
-                        || matches.matched(term)
-                        || nearby
-                            .iter()
-                            .any(|line| self.terms.matches(line).matched(term))
-                }) {
+                if (action || coverage >= 2)
+                    && (0..self.terms.len()).all(|term| {
+                        path_terms.matched(term)
+                            || matches.matched(term)
+                            || nearby
+                                .iter()
+                                .any(|line| self.terms.matches(line).matched(term))
+                    })
+                {
+                    score += 35;
+                } else if group == Group::Code && !test_module && coverage + 1 == self.terms.len() {
+                    gap = (0..self.terms.len())
+                        .find(|&term| !path_terms.matched(term) && !matches.matched(term));
+                } else {
                     continue;
                 }
-                score += 35;
+            }
+            if let Some(term) = gap
+                && (coverage + 1 != self.terms.len()
+                    || self.change_verb.is_some_and(|verb| verb != term)
+                    || coverage == 1 && !name.is_some_and(|name| self.terms.is_match(name)))
+            {
+                continue;
             }
             if line.to_lowercase().contains(&self.literal) {
                 score += 25;
@@ -267,21 +313,28 @@ impl Query {
                 score = score.saturating_sub(45);
             }
             let slot = &mut best[usize::from(test_module)];
-            if slot.is_none_or(|(previous, ..)| score > previous) {
-                *slot = Some((score, index + 1, line));
+            if slot.as_ref().is_none_or(|previous| {
+                (gap.is_none(), score) > (previous.missing.is_none(), previous.score)
+            }) {
+                *slot = Some(RankedLine {
+                    score,
+                    line: index + 1,
+                    source: line,
+                    missing: gap,
+                });
             }
         }
         best.into_iter()
             .zip([group, Group::Test])
             .filter_map(|(candidate, group)| {
-                let (score, line, source) = candidate?;
+                let candidate = candidate?;
                 Some(Hit {
                     path: path.into(),
-                    line,
-                    score,
+                    line: candidate.line,
+                    score: candidate.score,
                     group,
-                    missing: missing.map(|index| self.labels[index].clone()),
-                    excerpt: self.excerpt(source)?,
+                    missing: candidate.missing.map(|index| self.labels[index].clone()),
+                    excerpt: self.excerpt(candidate.source)?,
                 })
             })
             .collect()
@@ -398,7 +451,10 @@ pub(super) fn search(context: &mut Context<'_>, files: &[WalkedFile], query: &Qu
     context.incomplete |= results.iter().any(Option::is_none);
     let mut hits: Vec<_> = results.into_iter().flatten().flatten().collect();
     if hits.iter().any(|hit| hit.missing.is_none()) {
-        hits.retain(|hit| hit.missing.is_none());
+        let strong_code = hits
+            .iter()
+            .any(|hit| hit.group == Group::Code && hit.missing.is_none());
+        hits.retain(|hit| hit.missing.is_none() || !strong_code && hit.group == Group::Code);
     }
     hits.sort_by_key(|hit| Reverse(hit.score));
     if !query.actions.is_empty()
