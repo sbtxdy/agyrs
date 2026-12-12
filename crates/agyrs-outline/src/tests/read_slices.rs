@@ -9,6 +9,64 @@ fn read(ws: &TempWorkspace, args: Value) -> ToolOutput {
 }
 
 #[test]
+fn dedup_suppresses_only_delivered_ranges_in_the_same_session_and_revision() {
+    let ws = TempWorkspace::new("slice-dedup");
+    let source = "pub fn old() { first(); }\npub fn new() { second(); }\n";
+    ws.write("lib.rs", source);
+    let mut args = json!({"session_id":"alpha", "slices":[{"path":"lib.rs","symbol":"old"}]});
+    assert!(read(&ws, args.clone()).text.contains("first()"));
+    args["dedup"] = json!(true);
+    args["slices"] = json!([{"path":"lib.rs","symbols":["old","new"]}]);
+    let mixed = read(&ws, args.clone());
+    assert!(
+        mixed.text.contains("Unchanged")
+            && !mixed.text.contains("first()")
+            && mixed.text.contains("second()"),
+        "{}",
+        mixed.text
+    );
+    let repeated = read(&ws, args.clone());
+    assert!(
+        !repeated.text.contains("second()") && repeated.text.contains(&content_rev(source)),
+        "{}",
+        repeated.text
+    );
+    args["session_id"] = json!("beta");
+    assert!(read(&ws, args.clone()).text.contains("first()"));
+    args["session_id"] = json!("alpha");
+    ws.write("lib.rs", &source.replace("first()", "third()"));
+    let changed = read(&ws, args.clone());
+    assert!(changed.text.contains("third()") && !changed.text.contains("Unchanged"));
+    args["dedup"] = json!(false);
+    assert!(read(&ws, args).text.contains("third()"));
+}
+
+#[test]
+fn dedup_does_not_hide_truncated_content_or_bypass_cursors() {
+    let ws = TempWorkspace::new("slice-dedup-partial");
+    let source = format!("{}\nlast line\n", "text".repeat(150));
+    ws.write("long", &source);
+    let args = json!({"dedup":true,"slices":[{"path":"long"}]});
+    let mut small = args.clone();
+    small["max_chars"] = json!(135);
+    let partial = read(&ws, small);
+    assert!(!partial.is_error && !partial.text.contains("last line"));
+    assert!(read(&ws, args.clone()).text.contains("last line"));
+    assert!(read(&ws, args).text.contains("Unchanged"));
+    let mut guarded = json!({"dedup":true,"slices":[{"path":"long","start_line":2,"expected_rev":content_rev(&source)}]});
+    assert!(read(&ws, guarded.clone()).text.contains("last line"));
+    guarded["slices"][0]["expected_rev"] = json!("000000000000");
+    assert!(read(&ws, guarded).is_error);
+    assert!(
+        read(
+            &ws,
+            json!({"dedup":true,"since_rev":content_rev(&source),"slices":[{"path":"long"}]})
+        )
+        .is_error
+    );
+}
+
+#[test]
 fn since_rev_scopes_snapshots_and_guards_unchanged_and_non_function_edits() {
     let first = TempWorkspace::new("since-a");
     let second = TempWorkspace::new("since-b");

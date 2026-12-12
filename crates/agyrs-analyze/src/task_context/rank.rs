@@ -1,0 +1,405 @@
+use super::{Context, MAX_FILE_BYTES, WalkedFile, read_current_text};
+use crate::diff_impact::callers::line_calls_symbol;
+use crate::diff_impact::callers_filter::is_rust_inline_test_attr;
+use agyrs_core::budget::{slice_safe_chars, slice_safe_chars_tail};
+use agyrs_core::lang::test_base;
+use agyrs_core::workspace::FileFingerprint;
+use rayon::prelude::*;
+use regex::{Regex, RegexSet, RegexSetBuilder};
+use std::cmp::Reverse;
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+const ACTIONS: &[(&str, &str)] = &[
+    ("失效", "invalidate|invalidation|invalidating"),
+    ("过期", "expire|expiry|stale"),
+    ("重建", "rebuild|reindex|rescan"),
+    ("刷新", "refresh|reload"),
+    ("清理", "clear|cleanup|evict"),
+    ("监听", "watch|listen"),
+    ("去重", "dedup|deduplicate"),
+    ("分页", "page|paging|pagination"),
+    ("回滚", "rollback|revert"),
+    ("撤回", "rollback|undo"),
+    ("取消", "cancel"),
+    ("重命名", "rename"),
+];
+const ALIASES: &[(&str, &str)] = &[
+    ("验证", "verify|validation"),
+    ("校验", "verify|validate"),
+    ("失败", "fail|error"),
+    ("日志", "log"),
+    ("缓存", "cache"),
+    ("文件", "file|path"),
+    ("路径", "path"),
+    ("依赖", "dependency|dependencies|deps"),
+    ("上下文", "context"),
+    ("索引", "index"),
+    ("搜索", "search"),
+    ("符号", "symbol"),
+    ("超时", "timeout"),
+    ("配置", "config"),
+    ("检查点", "checkpoint"),
+    ("编码", "encoding|encode"),
+    ("读取", "read"),
+    ("写入", "write"),
+    ("命令", "command"),
+    ("执行", "exec|run"),
+];
+
+pub(super) struct Query {
+    terms: RegexSet,
+    actions: RegexSet,
+    first: Regex,
+    literal: String,
+}
+
+impl Query {
+    pub(super) fn parse(raw: &str) -> Result<Self, String> {
+        let raw = raw.trim();
+        if raw.len() > 512 || raw.chars().any(char::is_control) {
+            return Err("Expected task keywords up to 512 bytes on one line.".into());
+        }
+        let mut terms = Vec::new();
+        let mut actions = Vec::new();
+        let mut tokenized = String::new();
+        let mut ascii = false;
+        for ch in raw.chars() {
+            if ch.is_ascii() != ascii {
+                tokenized.push(' ');
+                ascii = ch.is_ascii();
+            }
+            tokenized.push(ch);
+        }
+        for word in tokenized
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+        {
+            if matches!(
+                word,
+                "帮我" | "修复" | "的问题" | "问题" | "please" | "fix" | "the"
+            ) {
+                continue;
+            }
+            let before = terms.len();
+            for (index, &(phrase, aliases)) in ACTIONS.iter().chain(ALIASES).enumerate() {
+                if word.contains(phrase)
+                    || (index < ACTIONS.len()
+                        && aliases
+                            .split('|')
+                            .any(|term| term.eq_ignore_ascii_case(word)))
+                {
+                    let pattern = format!("{phrase}|{aliases}");
+                    if index < ACTIONS.len() {
+                        actions.push(pattern.clone());
+                    }
+                    terms.push(pattern);
+                }
+            }
+            if terms.len() == before {
+                terms.push(regex::escape(word));
+            }
+        }
+        terms.sort();
+        terms.dedup();
+        actions.sort();
+        actions.dedup();
+        if !(1..=16).contains(&terms.len()) {
+            return Err("Expected 1..=16 distinct task keywords.".into());
+        }
+        Ok(Self {
+            actions: RegexSetBuilder::new(actions)
+                .case_insensitive(true)
+                .build()
+                .map_err(|error| error.to_string())?,
+            first: Regex::new(&format!("(?i){}", terms.join("|")))
+                .map_err(|error| error.to_string())?,
+            terms: RegexSetBuilder::new(terms)
+                .case_insensitive(true)
+                .build()
+                .map_err(|error| error.to_string())?,
+            literal: raw.to_lowercase(),
+        })
+    }
+
+    fn best(&self, path: &str, text: &str) -> Vec<Hit> {
+        let group = if path.ends_with(".md") {
+            if path.starts_with("specs/")
+                || path.ends_with("AGENTS.md")
+                || path.ends_with("CONTRIBUTING.md")
+            {
+                Group::Rule
+            } else {
+                Group::Doc
+            }
+        } else if test_base(Path::new(path)).is_some() || path.starts_with("tests/") {
+            Group::Test
+        } else {
+            Group::Code
+        };
+        let path_terms = self.terms.matches(path);
+        let file_terms = self.terms.matches(text);
+        if !(0..self.terms.len())
+            .all(|index| file_terms.matched(index) || path_terms.matched(index))
+        {
+            return Vec::new();
+        }
+        let mut best: [Option<(usize, usize, &str)>; 2] = [None, None];
+        let mut test_module = false;
+        let mut test_attr = false;
+        let entry = matches!(
+            path.rsplit('/').next(),
+            Some("mod.rs" | "lib.rs" | "__init__.py" | "index.ts" | "index.js")
+        );
+        let lines: Vec<_> = text.lines().collect();
+        for (index, &raw) in lines.iter().enumerate() {
+            let line = raw.trim();
+            if group == Group::Code && path.ends_with(".rs") {
+                if raw.starts_with('}') {
+                    test_module = false;
+                }
+                if raw.starts_with("#[") {
+                    test_attr |= is_rust_inline_test_attr(raw);
+                } else if !raw.starts_with(char::is_whitespace)
+                    && !line.is_empty()
+                    && !line.starts_with("//")
+                {
+                    test_module = raw.starts_with("mod tests {") || test_attr;
+                    test_attr = false;
+                }
+            }
+            let matches = self.terms.matches(line);
+            if !matches.matched_any() {
+                continue;
+            }
+            let count = matches.iter().count();
+            let coverage = (0..self.terms.len())
+                .filter(|&term| matches.matched(term) || path_terms.matched(term))
+                .count();
+            let name = declaration_name(line);
+            let action = name.is_some_and(|name| self.actions.is_match(name));
+            let mut score = coverage * 60 + count * 20 + path_terms.iter().count() * 12;
+            if coverage < self.terms.len() && self.terms.len() <= 3 && group != Group::Rule {
+                if !action || self.terms.len() != 2 {
+                    continue;
+                }
+                let nearby = &lines[index.saturating_sub(8)..lines.len().min(index + 16)];
+                if !(0..self.terms.len()).all(|term| {
+                    path_terms.matched(term)
+                        || matches.matched(term)
+                        || nearby
+                            .iter()
+                            .any(|line| self.terms.matches(line).matched(term))
+                }) {
+                    continue;
+                }
+                score += 35;
+            }
+            if line.to_lowercase().contains(&self.literal) {
+                score += 25;
+            }
+            if let Some(name) = name {
+                score += 20;
+                if group == Group::Test || test_module {
+                    score += 45;
+                } else if group == Group::Code {
+                    let named = self.terms.matches(name).iter().count();
+                    score += named * 25;
+                    if name.eq_ignore_ascii_case(&self.literal) {
+                        score += 120;
+                    }
+                    if action {
+                        score += 35;
+                        if line.starts_with("pub ") || line.starts_with("export ") {
+                            score += 65;
+                            if entry {
+                                score += 55;
+                            }
+                        }
+                    }
+                }
+            }
+            if line.starts_with("&& ") || line.starts_with("|| ") {
+                score += 25;
+            }
+            if path.ends_with("CHANGELOG.md") {
+                score = score.saturating_sub(20);
+            }
+            if line.contains("&&")
+                || line.starts_with("if ")
+                || line.contains("::") && line.contains('(')
+            {
+                score += 10;
+            }
+            if line.starts_with("//")
+                || line.starts_with("use ")
+                || line.starts_with("import ")
+                || group == Group::Code && line.starts_with('"')
+            {
+                score = score.saturating_sub(45);
+            }
+            let slot = &mut best[usize::from(test_module)];
+            if slot.is_none_or(|(previous, ..)| score > previous) {
+                *slot = Some((score, index + 1, line));
+            }
+        }
+        best.into_iter()
+            .zip([group, Group::Test])
+            .filter_map(|(candidate, group)| {
+                let (score, line, source) = candidate?;
+                Some(Hit {
+                    path: path.into(),
+                    line,
+                    score,
+                    group,
+                    excerpt: self.excerpt(source)?,
+                })
+            })
+            .collect()
+    }
+
+    fn excerpt(&self, source: &str) -> Option<String> {
+        let start = self
+            .first
+            .find_iter(source)
+            .take(32)
+            .max_by_key(|found| {
+                let tail = slice_safe_chars(&source[found.start()..], 48);
+                (
+                    self.terms.matches(tail).iter().count(),
+                    Reverse(found.start()),
+                )
+            })?
+            .start();
+        let left = slice_safe_chars_tail(&source[..start], 40);
+        let fragment = &source[start - left.len()..];
+        let excerpt = slice_safe_chars(fragment, 200);
+        let prefix = if left.len() < start { "…" } else { "" };
+        let suffix = if fragment.len() > excerpt.len() {
+            "…"
+        } else {
+            ""
+        };
+        Some(format!("{prefix}{excerpt}{suffix}"))
+    }
+}
+
+fn declaration_name(line: &str) -> Option<&str> {
+    let mut words = line.split_whitespace();
+    for word in words.by_ref() {
+        match word {
+            "pub" | "export" | "default" | "async" | "const" | "unsafe" => continue,
+            "fn" | "function" | "def" | "func" => break,
+            _ if word.starts_with("pub(") => continue,
+            _ => return None,
+        }
+    }
+    words.next()?.split(['(', '<', ':']).next()
+}
+
+#[derive(PartialEq)]
+pub(super) enum Group {
+    Code,
+    Rule,
+    Test,
+    Doc,
+}
+
+pub(super) struct Hit {
+    pub path: String,
+    pub line: usize,
+    pub group: Group,
+    score: usize,
+    excerpt: String,
+}
+
+impl Hit {
+    pub fn render(&self, owner: Option<(String, usize)>) -> String {
+        let name = owner
+            .map(|(name, line)| format!("{name} (L{line})  "))
+            .unwrap_or_default();
+        format!("{}:{}  {name}{}", self.path, self.line, self.excerpt)
+    }
+}
+
+pub(super) fn search(context: &mut Context<'_>, files: &[WalkedFile], query: &Query) -> Vec<Hit> {
+    let mut cached: HashMap<String, (Arc<str>, FileFingerprint)> = HashMap::new();
+    if let Some(engine) = context.engine {
+        let repo = engine.get_or_create_repo(context.root);
+        if repo.root() == context.root {
+            repo.sync_if_needed(false);
+            let state = repo.read_state();
+            if state.has_healthy_catalog() {
+                for file in files {
+                    if let Some(index) = state.path_to_idx.get(&file.rel_path) {
+                        let indexed = &state.files[*index];
+                        if let Some(text) = &indexed.text {
+                            cached.insert(
+                                file.rel_path.clone(),
+                                (Arc::clone(text), indexed.fingerprint),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let results: Vec<_> = files
+        .par_iter()
+        .map(|file| {
+            if Instant::now() >= context.deadline {
+                return None;
+            }
+            let source = cached
+                .get(&file.rel_path)
+                .map(|(text, fp)| (text.as_ref(), *fp));
+            let (text, _) = read_current_text(&file.abs_path, MAX_FILE_BYTES, source)?;
+            Some(query.best(&file.rel_path, &text))
+        })
+        .collect();
+    context.incomplete |= results.iter().any(Option::is_none);
+    let mut hits: Vec<_> = results.into_iter().flatten().flatten().collect();
+    hits.sort_by_key(|hit| Reverse(hit.score));
+    if !query.actions.is_empty()
+        && let Some(primary) = hits.iter().find(|hit| hit.group == Group::Code)
+    {
+        let path = primary.path.clone();
+        let parent = Path::new(&path).parent();
+        let related: Vec<_> = hits
+            .iter()
+            .filter(|hit| hit.group == Group::Code && Path::new(&hit.path).parent() == parent)
+            .filter_map(|hit| declaration_name(&hit.excerpt))
+            .filter(|name| !name.is_empty() && query.actions.is_match(name))
+            .take(3)
+            .map(str::to_owned)
+            .collect();
+        hits.sort_by_key(|hit| {
+            let affinity = if hit.group == Group::Test && hit.path == path {
+                90
+            } else if hit.group == Group::Code && hit.path == path {
+                130
+            } else if Path::new(&hit.path).parent() == parent
+                && hit.group == Group::Code
+                && query.actions.is_match(&hit.excerpt)
+            {
+                if declaration_name(&hit.excerpt).is_none()
+                    && related
+                        .iter()
+                        .any(|name| line_calls_symbol(&hit.excerpt, name))
+                {
+                    130
+                } else {
+                    85
+                }
+            } else if hit.group == Group::Test && Path::new(&hit.path).parent() == parent {
+                40
+            } else {
+                0
+            };
+            Reverse(hit.score + affinity)
+        });
+    }
+    hits
+}

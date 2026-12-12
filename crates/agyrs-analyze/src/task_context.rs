@@ -1,0 +1,370 @@
+mod impact;
+mod overview;
+mod rank;
+
+use crate::diff_impact::callers_filter::collect_rust_inline_test_ranges;
+use crate::refs::{discover_definitions, parse_symbol_query};
+use crate::workspace_io::{
+    DualBudget, WalkedFile, compute_analyze_budget, read_current_text, reject_unknown_keys,
+    resolve_canonical_paths, validate_checked_cwd, walk_repo_files,
+};
+use agyrs_core::args::parse_strict_optional_usize;
+use agyrs_core::budget::enforce_char_and_byte_budget;
+use agyrs_core::encoding::normalize_crlf_cow;
+use agyrs_core::lang::{is_code_file_for_callers, test_base};
+use agyrs_core::paths::rel_posix_under;
+use agyrs_core::rayon_bridge::spawn_rayon;
+use agyrs_core::rev::content_rev;
+use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol, ToolOutput, ToolRuntimeConfig};
+use rank::{Group, Query};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+const MAX_FILES: usize = 4096;
+const MAX_FILE_BYTES: u64 = 1024 * 1024;
+
+struct Context<'a> {
+    root: &'a Path,
+    analyzer: &'a dyn AstAnalyzer,
+    engine: Option<&'a WorkspaceEngine>,
+    deadline: Instant,
+    incomplete: bool,
+    last_source: Option<Source>,
+}
+
+type Sections = Vec<(&'static str, Vec<String>)>;
+
+struct Owner {
+    name: String,
+    line: usize,
+    free: bool,
+    test: bool,
+}
+
+struct Source {
+    path: PathBuf,
+    text: String,
+    symbols: Arc<[OutlineSymbol]>,
+    inline_tests: Vec<(usize, usize)>,
+}
+
+fn enclosing(symbols: &[OutlineSymbol], line: usize) -> Option<(&OutlineSymbol, bool)> {
+    let symbol = symbols
+        .iter()
+        .find(|symbol| (symbol.start_line..=symbol.end_line).contains(&line))?;
+    if let Some((child, method)) = enclosing(&symbol.children, line) {
+        Some((
+            child,
+            method || matches!(symbol.kind.as_str(), "impl" | "trait"),
+        ))
+    } else {
+        Some((symbol, false))
+    }
+}
+
+impl Context<'_> {
+    fn symbols(
+        &self,
+        path: &Path,
+        fingerprint: FileFingerprint,
+        source: &str,
+    ) -> Option<Arc<[OutlineSymbol]>> {
+        if let Some(engine) = self.engine {
+            engine
+                .ast_cache()
+                .get_or_compute_bundle_canonical(
+                    path,
+                    fingerprint,
+                    source,
+                    self.analyzer,
+                    AstBundleRequest {
+                        symbols: true,
+                        ..Default::default()
+                    },
+                )
+                .symbols
+        } else {
+            Some(self.analyzer.extract_symbols_from_str(path, source).into())
+        }
+    }
+
+    fn source(&mut self, path: &Path) -> Option<&Source> {
+        if Instant::now() >= self.deadline {
+            self.incomplete = true;
+            return None;
+        }
+        if self
+            .last_source
+            .as_ref()
+            .is_none_or(|source| source.path != path)
+        {
+            let Some((text, fingerprint)) = read_current_text(path, MAX_FILE_BYTES, None) else {
+                self.incomplete = true;
+                return None;
+            };
+            let normalized = normalize_crlf_cow(&text);
+            let symbols = self.symbols(path, fingerprint, &normalized)?;
+            let inline_tests = if path.extension().is_some_and(|ext| ext == "rs") {
+                collect_rust_inline_test_ranges(&symbols, &normalized.lines().collect::<Vec<_>>())
+            } else {
+                Vec::new()
+            };
+            let text = match normalized {
+                std::borrow::Cow::Borrowed(_) => text.into_owned(),
+                std::borrow::Cow::Owned(source) => source,
+            };
+            self.last_source = Some(Source {
+                path: path.into(),
+                text,
+                symbols,
+                inline_tests,
+            });
+        }
+        self.last_source.as_ref()
+    }
+
+    fn owner(&mut self, path: &Path, line: usize) -> Option<Owner> {
+        let external_test = test_base(path.strip_prefix(self.root).unwrap_or(path)).is_some();
+        let source = self.source(path)?;
+        let (symbol, method) = enclosing(&source.symbols, line)?;
+        let test = external_test
+            || source
+                .inline_tests
+                .iter()
+                .any(|&(start, end)| (start..=end).contains(&line));
+        Some(Owner {
+            name: symbol.name.clone(),
+            line: symbol.decl_line_or_start(),
+            free: path.extension().is_some_and(|ext| ext == "rs") && symbol.kind == "fn" && !method,
+            test,
+        })
+    }
+
+    fn sections(&mut self, files: &[WalkedFile], query: &Query) -> Sections {
+        let hits = rank::search(self, files, query);
+        let mut code = Vec::new();
+        let mut impact = impact::Impact::default();
+        for hit in hits.iter().filter(|hit| hit.group == Group::Code).take(3) {
+            let owner = self.owner(&self.root.join(&hit.path), hit.line);
+            if code.is_empty() {
+                impact = self.impact(&hit.path, owner.as_ref());
+            }
+            code.push(hit.render(owner.map(|owner| (owner.name, owner.line))));
+        }
+        let group = |kind| {
+            hits.iter()
+                .filter(|hit| hit.group == kind)
+                .take(2)
+                .map(|hit| hit.render(None))
+                .collect()
+        };
+        let mut sections = impact.sections(code);
+        sections.extend([
+            ("Rules", group(Group::Rule)),
+            ("Related tests", group(Group::Test)),
+            ("Docs", group(Group::Doc)),
+        ]);
+        sections
+    }
+}
+
+fn render(
+    sections: Vec<(&str, Vec<String>)>,
+    scope: &str,
+    previous: Option<&str>,
+    incomplete: bool,
+    budget: DualBudget,
+) -> String {
+    let mut revs = vec![content_rev(scope)];
+    let mut body = String::new();
+    let mut prior = previous.unwrap_or_default().split('.');
+    let delta = !incomplete && prior.next() == Some(revs[0].as_str());
+    for (title, lines) in sections {
+        let section = format!(
+            "\n## {title}\n{}",
+            if lines.is_empty() {
+                "(no matches)".to_owned()
+            } else {
+                lines.join("\n")
+            }
+        );
+        let rev = content_rev(&section);
+        if !delta || prior.next() != Some(&rev) {
+            body.push_str(&section);
+        }
+        revs.push(rev);
+    }
+    let status = if body.is_empty() {
+        "Unchanged"
+    } else if delta {
+        "Changed sections"
+    } else {
+        "Task context"
+    };
+    let full = format!("{status} [view_rev:{}]{body}", revs.join("."));
+    let remaining = budget.sub("[static] [partial] ");
+    if !incomplete && remaining.fits(&full) {
+        return full;
+    }
+    let reason = if incomplete {
+        "incomplete scan"
+    } else {
+        "omitted by budget"
+    };
+    let text = format!("{status} [{reason}]{body}");
+    enforce_char_and_byte_budget(&text, remaining.chars, remaining.bytes)
+}
+
+pub(super) async fn run(
+    args: Value,
+    cwd: &Path,
+    config: ToolRuntimeConfig,
+    analyzer: Arc<dyn AstAnalyzer>,
+) -> ToolOutput {
+    let Some(map) = args.as_object() else {
+        return ToolOutput::err("Expected task_context arguments.");
+    };
+    if let Err(error) = reject_unknown_keys(
+        map,
+        &[
+            "cwd",
+            "query",
+            "symbol",
+            "def_file",
+            "since_rev",
+            "max_chars",
+        ],
+        "task_context",
+    ) {
+        return error;
+    }
+    let query = match map.get("query") {
+        None => None,
+        Some(Value::String(raw)) => match Query::parse(raw) {
+            Ok(query) => Some(query),
+            Err(error) => return ToolOutput::err(error),
+        },
+        _ => return ToolOutput::err("Expected a non-empty 'query' string."),
+    };
+    let previous = match map.get("since_rev") {
+        None => None,
+        Some(Value::String(rev)) if rev.len() <= 128 => Some(rev.clone()),
+        _ => return ToolOutput::err("Expected 'since_rev' from a task_context view_rev."),
+    };
+    let max_chars = match parse_strict_optional_usize(map.get("max_chars"), "max_chars") {
+        Ok(value) => value,
+        Err(error) => return ToolOutput::err(error),
+    };
+    let root = match validate_checked_cwd(cwd) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let symbol = match map.get("symbol") {
+        None => None,
+        Some(Value::String(raw)) if query.is_none() && raw.len() <= 512 => {
+            match parse_symbol_query(raw) {
+                Ok(symbol) => Some(symbol),
+                Err(error) => return ToolOutput::err(error),
+            }
+        }
+        _ => return ToolOutput::err("Use either 'query' or one 'symbol' (up to 512 bytes)."),
+    };
+    let explicit = match map.get("def_file") {
+        None => None,
+        Some(Value::String(file)) if symbol.is_some() && !file.trim().is_empty() => {
+            let mut paths = match resolve_canonical_paths(std::slice::from_ref(file), &root) {
+                Ok(paths) => paths,
+                Err(error) => return ToolOutput::err(error),
+            };
+            let Some(path) = paths.pop().filter(|path| path.is_file()) else {
+                return ToolOutput::err("Expected an existing 'def_file'.");
+            };
+            let Some(relative) = rel_posix_under(&root, &path) else {
+                return ToolOutput::err("'def_file' is outside the workspace.");
+            };
+            Some((path, relative))
+        }
+        _ => return ToolOutput::err("'def_file' requires 'symbol' and a file path."),
+    };
+    let (mut budget, deadline) = compute_analyze_budget(&config, max_chars);
+    budget.chars = budget.chars.min(max_chars.unwrap_or(usize::MAX));
+    spawn_rayon(move || {
+        let mut context = Context {
+            root: &root,
+            analyzer: analyzer.as_ref(),
+            engine: config.workspace_engine,
+            deadline,
+            incomplete: false,
+            last_source: None,
+        };
+        let sections = if let Some(symbol) = symbol {
+            let (defs, truncated) = discover_definitions(
+                &root,
+                explicit
+                    .as_ref()
+                    .map(|(path, rel)| (path.as_path(), rel.as_str())),
+                &symbol,
+                analyzer.as_ref(),
+                context.engine,
+                deadline,
+                true,
+            );
+            context.incomplete |= truncated;
+            let code = defs
+                .iter()
+                .take(8)
+                .map(|def| {
+                    format!(
+                        "{}:{}  {}",
+                        def.rel_path, def.start_line, def.qualified_name
+                    )
+                })
+                .collect();
+            match defs.as_slice() {
+                [def] if !truncated => {
+                    let owner = context.owner(&root.join(&def.rel_path), def.start_line);
+                    context.impact(&def.rel_path, owner.as_ref()).sections(code)
+                }
+                [] => vec![("No matching definition", code)],
+                _ => vec![("Ambiguous target: specify def_file or qualify symbol", code)],
+            }
+        } else {
+            let files = walk_repo_files(&root, &root, MAX_FILES, deadline, |path, rel| {
+                is_code_file_for_callers(path)
+                    || if query.is_some() {
+                        rel.ends_with(".md")
+                    } else {
+                        overview::is_manifest(rel)
+                    }
+            });
+            context.incomplete |= files.truncated;
+            if let Some(query) = query {
+                context.sections(&files.files, &query)
+            } else {
+                vec![(
+                    "Modules (source files), entries, local dependencies and test hints",
+                    overview::modules(&mut context, &files.files),
+                )]
+            }
+        };
+        let scope = format!(
+            "{}\0{}\0{}\0{}",
+            root.display(),
+            args["query"],
+            args["symbol"],
+            args["def_file"]
+        );
+        ToolOutput::ok(render(
+            sections,
+            &scope,
+            previous.as_deref(),
+            context.incomplete || Instant::now() >= deadline,
+            budget,
+        ))
+    })
+    .await
+    .unwrap_or_else(|| ToolOutput::err("Internal error: task_context worker panicked."))
+}

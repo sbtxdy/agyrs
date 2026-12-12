@@ -14,7 +14,7 @@ use super::matcher::FileTypeMatcher;
 use crate::ast::enclosing::{IndexedOutlineSymbol, flatten_outline_symbols};
 use crate::parse::types::{
     DIR_SEARCH_MAX_FILE_BYTES, ExecutedQuerySection, QueryBudget, SINGLE_FILE_SEARCH_MAX_BYTES,
-    SearchQuery, abs_posix_display, relative_prefix_with_index,
+    SearchQuery, abs_posix_display, is_non_prod_path, relative_prefix_with_index,
 };
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::encoding::{
@@ -226,6 +226,8 @@ fn score(row: &SymbolSearchRow, path_words: &str, pattern: &str, terms: &[&str])
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct Hit {
     score: Reverse<usize>,
+    non_prod: bool,
+    indirect: bool,
     path: String,
     line: usize,
     name: String,
@@ -317,6 +319,7 @@ fn rank(
                 alternate = words(&target.rel);
                 &alternate
             };
+            let non_prod = is_non_prod_path(&target.rel);
             for row in &index.rows {
                 if budget.is_cancelled() || budget.is_expired() {
                     ranked.timed_out = true;
@@ -327,6 +330,8 @@ fn rank(
                     ranked.insert(
                         Hit {
                             score: Reverse(score),
+                            non_prod,
+                            indirect: matches!(row.kind.as_str(), "reexport" | "mod"),
                             path: target.rel.clone(),
                             line: row.line,
                             name: row.name.clone(),

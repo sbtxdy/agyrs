@@ -63,12 +63,9 @@ static GUIDE_SHA256: LazyLock<[String; 2]> = LazyLock::new(|| {
 });
 
 fn is_enabled(spec: GuideSpec, registry: &Registry) -> bool {
-    let has_code = !registry.code_names().is_empty();
-    let has_shell = !registry.shell_filter().enabled_tools().is_empty();
-    let can_edit = registry.can_edit();
     match spec.scope {
-        GuideScope::CodeIntel => has_code,
-        GuideScope::EditShell => can_edit || has_shell,
+        GuideScope::CodeIntel => registry.has_code(),
+        GuideScope::EditShell => registry.can_edit() || registry.has_shell(),
     }
 }
 

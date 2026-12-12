@@ -34,6 +34,19 @@
 
 ## 快速开始
 
+### 从源码同步 Antigravity 和 Codex
+
+在 Windows 仓库根目录执行，构建一次并安装到两个宿主。
+
+```powershell
+pwsh -File scripts/sync-plugin.ps1 -HostTarget All -InstallCodex
+pwsh -File scripts/sync-plugin.ps1 -HostTarget All -Verify
+```
+
+默认只同步 Antigravity。`-HostTarget Codex` 只生成 Codex 市场，`All` 同时同步两端。`-InstallCodex` 通过 Codex CLI 注册并安装本地插件，随后新开会话，在 `/hooks` 检查信任状态。Codex 钩子需要 PATH 中的 Python 3。`-Verify` 核对反重力安装目录和 Codex 市场文件，不检查运行中会话。
+
+共用引擎、`skills/`、图标及许可证。宿主配置分别在 `plugin/` 和 `codex/`。`-PluginDir` 指定反重力目录，`-CodexDir` 指定专用市场，默认为仓库同级的 `agyrs-codex`。市场包版本由引擎版本和内容摘要生成，无需手改。可用 `-DryRun` 预览，或用 `-BinaryPath target/release/agyrs.exe` 复用已构建引擎。
+
 ### 方式一：下载预编译包（Windows 推荐，免 Rust 环境）
 
 前往 [GitHub Releases](https://github.com/sbtxdy/agyrs/releases) 下载最新 Windows `x86_64` 插件 ZIP（内含 `agyrs.exe`、`plugin/`、`skills/` 与同步脚本），解压后在目录内执行：
@@ -134,7 +147,7 @@ node scripts/verify-install.mjs --check-source
 </p>
 
 - **常驻内存与工作区外 `PLUGIN_DATA` 持久化引擎**：OS 文件监听（`notify`）+ 分片 Trigram 倒排索引 + LRU 内容与 AST 缓存，编辑提交/回滚时同步写穿失效。磁盘索引目录缓存（`AGYRS_INDEX_DISK_CACHE`，`PLUGIN_DATA/index-cache`）、`workspace + session` 回滚检查点（`PLUGIN_DATA`）与只读大结果转存文件（`PLUGIN_DATA/results`）均存于仓库外部，绝不向仓库写入 `.agyrs`。单根工作区调用可省略 `cwd`（仅多根工作区、跨目录或外部路径需传绝对 `cwd`）。
-- **Tree-sitter 代码理解 + 按需懒启 LSP**：内置 Tree-sitter 语法与轻量扫描器，提供 32 语言符号大纲、`batch_search` `type: "fuzzy"` 模糊路径排序、`read_slices` `skeleton_fallback` 预算骨架回退、注释/字符串 AST 去噪，并通过懒加载 MCP 工具 `analyze` 统一提供 6 项静态分析（`diff_impact`、`dep_graph`、`affected_tests`、`symbol_refs`、`repo_map`、`pack_context`）与 2 项懒启 LSP 分析（`diagnostics`、`semantic_refs`，本机无可用 LSP 时降级至 Tree-sitter/AST），同时保留同名 CLI 子命令与 `--ipc` 热缓存复用；`rename_symbol` 将本机 LSP 重命名结果转为 CAS `apply_edits` 原子提交。
+- **Tree-sitter 与按需启动的 LSP** 支持 32 种语言的符号大纲、模糊路径排序、按预算提取骨架和 AST 去噪。`analyze` 统一提供静态任务导航、仓库分析和按需启动的 `diagnostics`、`semantic_refs`。后两项在本机无可用语言服务器时降级至静态分析。`rename_symbol` 将 LSP 重命名结果转为 CAS `apply_edits` 原子提交。
 - **多文件原子事务编辑**：两阶段 CAS 提交（`expected_rev`）、`replace_symbol` 与 `insert_symbol` 符号级编辑、跨进程写锁、受执行权限门控的落盘前 `format: true` 格式化（保留原编码/BOM/行尾）、Tree-sitter 检查（`syntax_check` 默认 `warn`，`strict` 拦截新增语法错误）、逆序回滚、默认 `cwd` 写入与 `verify_cwd` 隔离（`--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1`）、跨 `--hot-reload` 保留的 `PLUGIN_DATA` 会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify`（`rollback_on_verify_fail: true` 校验失败时撤回编辑，默认 `false`）。
 - **原生 Windows 进程、钩子与脱敏治理**：三运行时干净冷启（`bash`、`pwsh`、`python`）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object、`HOST_APPROVAL_REQUIRED` 安全门禁（高危不可逆命令与 `ANTIGRAVITY_*` 宿主令牌命令交回宿主 `run_command` 确认）、默认输出凭据脱敏（`AGYRS_SHELL_REDACT_OUTPUT=1`，子进程环境变量清洗 `AGYRS_SHELL_SCRUB_ENV` 默认 `"0"`，可通过 `-ScrubEnv` 开启）、布尔环境变量失败即闭（fail-closed）校验、4 项生命周期钩子（`SessionStart`、`PreToolUse`、`PostToolUse`、`PreInvocation` 联动内置 `edit_file|write_file`）、按 profile 与只读权限作用域裁剪的 2 份整合 MCP Skill Prompt/Resource（`agyrs-code-intel`、`agyrs-edit-shell`；`skill://agyrs-*/SKILL.md`），以及亚毫秒级端口/文件锁 CLI 诊断。
 
@@ -156,7 +169,7 @@ node scripts/verify-install.mjs --check-source
 | `trace` / `agyrs trace` | MCP 懒加载 | `agyrs trace parse --to emit` 查两点路径，`agyrs trace emit --direction reverse` 查调用方，默认正向。重名用 `path`/`line` 限定。深度 1–8，结果 1–200。默认仅 AST；`semantic:true` / `--semantic` 才请求 LSP Call Hierarchy。宏、动态分发和预算截断会影响完整性。 |
 | `verify_delta` / `agyrs verify-delta` | MCP 懒加载 | 仅 `all` 和 `code+verify` 可见，只比较已记录结果。该工具和 `code+verify` 都不授予执行权限。 |
 | `checkpoint` / `agyrs checkpoint` | MCP 懒加载 | 存于 `PLUGIN_DATA` 的 `workspace + session` 持久化撤回流水（`mark`/`list`/`diff`/`rollback`），经钩子纳管内置 `edit_file\|write_file` 改写、跨 `--hot-reload` 保留、手改冲突检测 |
-| `analyze` / `agyrs analyze` | MCP 懒加载 | 统一 8 项只读分析：6 项静态分析（`diff_impact`、`dep_graph`、`affected_tests`、`symbol_refs`、`repo_map`、`pack_context`）与懒启 LSP 的 `diagnostics` / `semantic_refs`（无 LSP 时降级 Tree-sitter/AST），同时保留独立 CLI 子命令（`diff-impact`、`dep-graph`、`affected-tests`、`refs`、`repo-map`、`pack`、`diagnostics`、`semantic-refs`）自动复用常驻 `--ipc` 热缓存 |
+| `analyze` / `agyrs analyze` | MCP 懒加载 | 静态 `task_context`、`diff_impact`、`dep_graph`、`affected_tests`、`symbol_refs`、`repo_map`、`pack_context` 与懒启 LSP 的 `diagnostics`、`semantic_refs`。CLI 支持常驻 `--ipc` 热缓存复用。 |
 | `rename_symbol` / `agyrs rename-symbol` | MCP 懒加载 | 按需懒启本机 LSP（`rust-analyzer`、`typescript-language-server` / TS 7、`pyright` / `basedpyright`、`gopls`）做跨文件语义重命名，结果转为 CAS `apply_edits` 原子提交（支持 `dry_run` 与可选 `verify`），纳入 `checkpoint` 撤回；无 LSP 时拒绝盲改。`agyrs lsp status\|warmup\|restart\|stop` 管理常驻 LSP（`AGYRS_LSP_DISABLE=1` 关闭） |
 | `agyrs verify` | 仅 CLI | 压缩噪声的构建/测试校验器（受控 `CI=1 NO_COLOR=1` 捕获、Cargo 多目标汇总、按根因折叠并附多处源码上下文） |
 | `session-start` / `hook-pre-tool` / `hook-post-tool` / `hook-pre-invocation` | 4 项钩子 | `SessionStart` 快照、`PreToolUse` 只读目录拦截与 `edit_file\|write_file` 改前快照、`PostToolUse` `--ipc` 缓存失效、外部编辑记入 `checkpoint` 与 AST 提醒入队、`PreInvocation` 挂起提醒与 Git 漂移提示 |
@@ -179,6 +192,16 @@ node scripts/verify-install.mjs --check-source
 4. `exec` 二选一：`command` 或 `{"program":"node","args":["--version"]}`（`agyrs exec --program node --arg --version`）。原生参数要求可解析的本地可执行文件，拒绝 `shell`/`login`、包装器和批处理。仍经门禁，审计只记程序、不存 argv。`exec_batch` 用 `after` 等成功、`after_any` 等终结；`inputs:["id"]` 要求完整 stdout，允许非零退出。省略时只推断直接 `OUT_`/`FILE_` 引用，脚本间接读取须显式声明，`[]` 不传值。`finally:true` 等普通节点结束，忽略 `fail_fast`，但取消、截止时间、未终结交接和缺失输入仍可阻止收尾。
 
 ## 找 → 懂 → 改
+
+`agyrs analyze task_context` 有三种用法：
+
+- 不带参数查看模块地图：源码文件数、入口、职责、同仓包依赖和测试线索。优先读取 `Cargo.toml` 或 `package.json`，没有描述时尝试入口注释。依赖按常见生产依赖声明与包名匹配；内联测试只抽查，不代表完整依赖图或测试总数。
+- 加 `--query "帮我修复缓存失效的问题"` 或向 `analyze` 传 `{"action":"task_context","query":"缓存失效"}`。本地词表识别常用中英文动作词，结合声明、邻近代码和路径排序，并给出规则、测试和文档。最多查看 `cwd` 下 4,096 个代码和 Markdown 文件，每个最多 1 MiB。
+- 已知要改的函数时，用 `--symbol WorkspaceEngine::invalidate_paths --def-file crates/agyrs-core/src/workspace/mod.rs`（MCP：`symbol` 和可选的 `def_file`）。无需已有 Git 差异。重名时先限定文件或类型。查询首项和精确目标都会区分可能的直接调用方、共享内部实现的入口与测试调用方。静态结果可能遗漏动态调用或混入同名引用；建议命令不会自动执行。
+
+同一查询复查时把 `view_rev` 传给 `since_rev`（CLI 用 `--since-rev`），只返回变化的分组。`Unchanged` 仅指展示内容未变。源码版本请从 `read_slices` 获取。结果不完整时不提供增量标记。
+
+重复读代码时可传 `{"slices":[{"path":"src/lib.rs","symbol":"run"}],"dedup":true}`（CLI：`agyrs read src/lib.rs::run --dedup`）。同一驻留进程、工作区和会话内，只有当前文件版本下已完整返回过的范围才会省略正文，保留版本和 `Unchanged`。历史仅保留不超过 512 KiB 的文本；历史缺失、过期、内容变化或请求带 `expected_rev` 时按普通读取处理。省略 `dedup` 可强制重读，不与单文件 `since_rev` 混用。
 
 1. `agyrs search -t symbol "parse config"` 从内存 AST 缓存检索定义，综合 CamelCase、snake_case 分词、路径和文档首行排序。只找文件名用 `--fuzzy`。
 2. 调用 `inspect` 传 `{"symbol":"parse_config"}` 或 `{"path":"src/main.rs","line":20,"character":4}`。行号从 1 开始，UTF-16 列号从 0 开始；同名时用路径消歧。调用方按同一行可识别的直接调用聚合，不是完整调用图。语义不可用不代表没有结果。

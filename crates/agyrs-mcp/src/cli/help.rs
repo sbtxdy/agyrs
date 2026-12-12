@@ -95,6 +95,7 @@ pub fn mcp_help_text_for_tools(tool_names: &[&str]) -> String {
 
 pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
     static MCP_HELP: OnceLock<String> = OnceLock::new();
+    static ANALYZE_HELP: OnceLock<String> = OnceLock::new();
     match subcmd {
         "mcp" => Some(
             MCP_HELP
@@ -134,15 +135,17 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Options:\n\
                -h, --help               Show this help",
         ),
-        "analyze" => Some(
+        "analyze" => Some(ANALYZE_HELP.get_or_init(|| {
             "Usage: agyrs analyze --action <ACTION> [OPTIONS] [PATHS...]\n\
                     agyrs analyze --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
-             Unified static code and LSP analysis across 8 actions:\n\
-               diff_impact | dep_graph | affected_tests | symbol_refs | repo_map | pack_context | diagnostics | semantic_refs\n\
+             Unified static code and LSP analysis:\n\
+               <ACTIONS>\n\
              \n\
              Options:\n\
                --action <ACTION>        Analysis action (or pass as first positional argument)\n\
+               --query <TEXT>           Task keywords (task_context); omit query and symbol for module map\n\
+               --since-rev <REV>        Show changed task_context sections since view_rev\n\
                -p, --path <PATH>        Target file or directory scope (repeatable; or positional [PATHS...])\n\
                --line <N>               1-based line number (semantic_refs)\n\
                --character <N>          0-based UTF-16 character column (semantic_refs)\n\
@@ -160,8 +163,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --no-cycles              Disable cycle detection\n\
                --external[=bool]        Include external package imports (dep_graph)\n\
                --exclude-tests[=bool]   Skip conventional test files\n\
-               --symbol <SYMBOL>        Target symbol name (symbol_refs/semantic_refs)\n\
-               --def-file <FILE>        Defining file for symbol priority (symbol_refs)\n\
+               --symbol <SYMBOL>        Pre-edit impact (task_context) or target (symbol_refs/semantic_refs)\n\
+               --def-file <FILE>        Pin a definition (task_context/symbol_refs)\n\
                --imports[=bool]         Include import lines (symbol_refs)\n\
                --no-imports             Hide import-only lines\n\
                --max-results <N>        Max hits (1..=200; symbol_refs: 40, semantic_refs/diagnostics: 60)\n\
@@ -185,8 +188,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --json-file <FILE>       Read JSON payload ({action,...}) from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
-               -h, --help               Show this help",
-        ),
+               -h, --help               Show this help".replace("<ACTIONS>", &crate::tools::ANALYZE_ACTIONS.join(" | "))
+        })),
         "snapshot" => Some(
             "Usage: agyrs snapshot [DIR] [OPTIONS]\n\
              \n\
@@ -294,6 +297,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --cwd <DIR>              Workspace root (default: current dir)\n\
                --kind <KIND>            Filter positional symbol slices by kind\n\
                --since-rev <REV>        Changed functions since resident read (one plain path)\n\
+               --dedup[=bool]           Skip previously delivered ranges at the same revision in this session\n\
                --session-id <ID>        Scope resident read history\n\
                -C, --context <N>        Default context lines around symbol slices (0..=200)\n\
                --encoding <ENC>         auto | utf-8 | utf-16le | utf-16be | gb18030 | gbk\n\

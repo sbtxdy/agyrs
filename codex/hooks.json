@@ -1,0 +1,54 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -X utf8 -c \"import os, runpy; runpy.run_path(os.path.join(os.environ['PLUGIN_ROOT'], 'hooks', 'codex_hook.py'), run_name='__main__')\"",
+            "timeout": 5,
+            "statusMessage": "读取 agyrs 工作区快照"
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -X utf8 -c \"import os, runpy; runpy.run_path(os.path.join(os.environ['PLUGIN_ROOT'], 'hooks', 'codex_hook.py'), run_name='__main__')\"",
+            "timeout": 8,
+            "statusMessage": "检查 agyrs 已读文件与工作区变更"
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^apply_patch$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -X utf8 -c \"import os, runpy; runpy.run_path(os.path.join(os.environ['PLUGIN_ROOT'], 'hooks', 'codex_hook.py'), run_name='__main__')\"",
+            "timeout": 60,
+            "statusMessage": "记录补丁修改前的文件"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^apply_patch$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python -I -X utf8 -c \"import os, runpy; runpy.run_path(os.path.join(os.environ['PLUGIN_ROOT'], 'hooks', 'codex_hook.py'), run_name='__main__')\"",
+            "timeout": 60,
+            "statusMessage": "记录补丁修改并刷新 agyrs 索引"
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -2,6 +2,21 @@
 
 > 改动公共行为、跨 crate 契约、FFI/IOCP、并发锁/缓存、`PLUGIN_DATA`、Hook、`direct_spawn`/`.cmd`、`HOST_APPROVAL_REQUIRED`、懒启 LSP 或新增功能前，先核对 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)；禁止编写违背 Non-Goals 的实现。
 
+## 从任务找代码
+
+- `analyze` 传 `{"action":"task_context"}` 看模块职责、入口、依赖和测试。有具体任务直接加 `query`，如 `"缓存失效"`，看候选实现、约束与建议验证范围。
+- 改动前预判影响时，用 `symbol` 代替 `query`，重名时加 `def_file`。区分直接调用方、共用内部实现的其他入口与测试调用方。读定义用 `inspect`。当前宿主未加载新版时，可用本地构建的 `agyrs analyze task_context --symbol WorkspaceEngine::invalidate_paths --def-file crates/agyrs-core/src/workspace/mod.rs --no-ipc`。
+- 同一任务复查把 `view_rev` 传给 `since_rev`，不作编辑版本。重复读符号或行段用 `read_slices` 顶层 `dedup:true`，缺原文时省略；不与单文件 `since_rev` 混用。
+
+| 要找的内容 | 从这里开始 | 验证范围 |
+| --- | --- | --- |
+| 模块地图、任务排序、修改影响 | `crates/agyrs-analyze/src/task_context.rs` → `task_context/overview.rs`、`rank.rs`、`impact.rs` | `agyrs-analyze` |
+| 源码复读、版本与去重 | `crates/agyrs-outline/src/slices/` → `history.rs`、`render.rs` | `agyrs-outline` |
+| 符号排序、测试路径判定 | `crates/agyrs-search/src/scan/symbol.rs`、`crates/agyrs-core/src/lang.rs` | `agyrs-search`、`agyrs-core` |
+| MCP 参数与 CLI 参数 | `crates/agyrs-mcp/src/tools.rs`、`crates/agyrs-mcp/src/cli/` | `agyrs-mcp` 的 `contract_tests` |
+| 事务与验证失败回滚 | `crates/agyrs-edits/src/lib.rs` → `render/inline_verify.rs` | `agyrs-edits` 的 `tests/transactions.rs` |
+| 日志分页与续读 | `crates/agyrs-shell/src/jobs/read.rs` → `read_pages.rs` | `agyrs-shell` 的 `jobs/read_tests.rs` |
+
 ## 协作与熔断
 
 - **决策边界**：工程细节自主推进；遇功能取舍、数据/安全风险或外部阻塞时暂停，给 2–3 方案及推荐项。
@@ -13,4 +28,4 @@
 - **日常**：`pwsh -File scripts/check.ps1 l1|l2 <crate> -Compact` ｜ `pwsh -File scripts/check.ps1 hygiene -Compact`
 - **终检**：`pwsh -File scripts/check.ps1 l3 -WithE2e -Compact`（快速演练加 `-E2eProfile drill`，全工具加 `-StrictTools`）
 - **实机宿主**：`node scripts/verify-antigravity.mjs --workflows`（或 `--oracle`）｜ `node scripts/verify-install.mjs`
-- **同步**：`pwsh -File scripts/sync-plugin.ps1`（`-SkipShell` 纯代码）
+- **同步**：`pwsh -File scripts/sync-plugin.ps1` 默认 Antigravity（`-SkipShell` 纯代码）。`-HostTarget All -InstallCodex` 一次构建并安装两端，`-HostTarget Codex` 只生成本地市场，`-HostTarget All -Verify` 核对两端。维护 `plugin/`、`codex/` 和共用 `skills/`，不要手改生成的市场包。

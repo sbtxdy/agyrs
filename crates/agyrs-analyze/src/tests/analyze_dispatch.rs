@@ -90,8 +90,8 @@ async fn run_analyze_rejects_invalid_payloads_missing_or_unknown_actions() {
 }
 
 #[tokio::test]
-async fn run_analyze_dispatches_all_six_actions() {
-    let ws = TempDirGuard::new("analyze-six-actions");
+async fn run_analyze_dispatches_all_static_actions() {
+    let ws = TempDirGuard::new("analyze-static-actions");
     ws.write(
         "Cargo.toml",
         "[package]\nname = \"analyze-demo\"\nversion = \"0.1.0\"\n",
@@ -178,6 +178,232 @@ async fn run_analyze_dispatches_all_six_actions() {
     .await;
     assert!(!pack_out.is_error, "{}", pack_out.text);
     assert!(pack_out.text.contains("pub fn entry"), "{}", pack_out.text);
+    let overview = run_analyze(json!({"action":"task_context"}), ws.path(), cfg, analyzer()).await;
+    assert!(overview.text.contains("src/lib.rs"), "{}", overview.text);
+}
+
+#[tokio::test]
+async fn task_context_separates_evidence_and_returns_changed_sections() {
+    let ws = TempDirGuard::new("task-context");
+    ws.write(
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    ws.write(
+        "src/lib.rs",
+        "mod verify;\npub fn commit() { verify::apply_change(); }\n",
+    );
+    ws.write(
+        "src/verify.rs",
+        "pub fn apply_change() {\n    if options.rollback_on_verify_fail { restore(); }\n}\n",
+    );
+    ws.write("src/tests.rs", "#[test]\nfn rollback_on_verify_fail() {}\n");
+    ws.write("specs/NON_GOALS.md", "验证失败回滚 requires opt-in.\n");
+    ws.write("README.md", "Use rollback_on_verify_fail.\n");
+    ws.write(".gitignore", "generated.rs\n");
+    ws.write("generated.rs", "pub fn rollback_on_verify_fail() {}\n");
+    let mut args = json!({"action":"task_context", "query":"验证失败回滚"});
+    let cfg = ToolRuntimeConfig::default();
+    let first = run_analyze(args.clone(), ws.path(), cfg, analyzer()).await;
+    for expected in [
+        "src/verify.rs:2  apply_change",
+        "commit -> apply_change",
+        "src/tests.rs:2",
+        "specs/NON_GOALS.md:1",
+        "cargo test",
+        "README.md:1",
+    ] {
+        assert!(first.text.contains(expected), "{}", first.text);
+    }
+    assert!(!first.text.contains("generated.rs"), "{}", first.text);
+    let rev = first
+        .text
+        .split_once("[view_rev:")
+        .unwrap()
+        .1
+        .split(']')
+        .next()
+        .unwrap();
+    args["since_rev"] = json!(rev);
+    let warm = cfg.with_workspace_engine(Some(agyrs_core::workspace::WorkspaceEngine::global()));
+    let repeat = run_analyze(args.clone(), ws.path(), warm, analyzer()).await;
+    assert!(repeat.text.contains("Unchanged"), "{}", repeat.text);
+    assert!(!repeat.text.contains("## Implementation"));
+    ws.write("README.md", "Updated rollback_on_verify_fail.\n");
+    let delta = run_analyze(args.clone(), ws.path(), warm, analyzer()).await;
+    assert!(
+        delta.text.contains("Changed sections") && delta.text.contains("Updated"),
+        "{}",
+        delta.text
+    );
+    assert!(!delta.text.contains("## Implementation"));
+    args["query"] = json!("apply_change");
+    let changed_query = run_analyze(args, ws.path(), cfg, analyzer()).await;
+    assert!(changed_query.text.contains("## Implementation"));
+}
+
+#[tokio::test]
+async fn task_context_ranks_actions_and_separates_method_callers_from_tests() {
+    let ws = TempDirGuard::new("task-intent");
+    ws.write(
+        "src/cache.rs",
+        "pub fn cache() {}\npub fn cached_result() {}\n",
+    );
+    ws.write("src/ast_cache.rs", "pub fn invalidate_path() {}\n");
+    ws.write("src/lib.rs", "struct Engine;\nimpl Engine {\n    pub fn invalidate_paths(&self) { self.update(); }\n    pub fn committed(&self) { self.update(); }\n    fn update(&self) { self.cache.clear(); }\n}\nfn refresh(engine: Engine) { engine.invalidate_paths(); }\nfn rollback(engine: Engine) { engine.committed(); }\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn rescan() { engine.invalidate_paths(); }\n}\n");
+    let cfg = ToolRuntimeConfig::default();
+    for query in ["缓存失效", "帮我修复缓存失效的问题", "cache invalidation"] {
+        let out = run_analyze(
+            json!({"action":"task_context","query":query}),
+            ws.path(),
+            cfg,
+            analyzer(),
+        )
+        .await;
+        for expected in [
+            "## Implementation\nsrc/lib.rs:3  invalidate_paths",
+            "src/ast_cache.rs:1  invalidate_path",
+            "refresh -> invalidate_paths",
+            "rollback -> committed",
+            "## Test callers\nsrc/lib.rs:12  rescan",
+        ] {
+            assert!(out.text.contains(expected), "{query}: {}", out.text);
+        }
+        assert!(!out.text.contains("src/cache.rs:"));
+    }
+    let broad = run_analyze(
+        json!({"action":"task_context","query":"缓存"}),
+        ws.path(),
+        cfg,
+        analyzer(),
+    )
+    .await;
+    assert!(
+        broad.text.contains("## Implementation\nsrc/cache.rs:1"),
+        "{}",
+        broad.text
+    );
+}
+
+#[tokio::test]
+async fn task_context_previews_a_unique_target_without_git() {
+    let ws = TempDirGuard::new("task-pre-edit");
+    ws.write("Cargo.toml", "[package]\nname='preview'\nversion='0.1.0'\n");
+    ws.write(
+        "src/lib.rs",
+        "pub fn compute() {}\nfn work() { compute(); }\n",
+    );
+    ws.write("src/other.rs", "pub fn compute() {}\n");
+    ws.write("tests/check.rs", "fn check() { compute(); }\n");
+    let cfg = ToolRuntimeConfig::default();
+    let mut args = json!({"action":"task_context","symbol":"compute"});
+    let ambiguous = run_analyze(args.clone(), ws.path(), cfg, analyzer()).await;
+    assert!(
+        ambiguous.text.contains("Ambiguous target") && !ambiguous.text.contains("Possible callers"),
+        "{}",
+        ambiguous.text
+    );
+    args["def_file"] = json!("src/lib.rs");
+    let out = run_analyze(args, ws.path(), cfg, analyzer()).await;
+    for expected in ["work -> compute", "check -> compute", "cargo test"] {
+        assert!(out.text.contains(expected), "{}", out.text);
+    }
+    for invalid in [
+        json!({"symbol":"compute","query":"foo"}),
+        json!({"def_file":"src/lib.rs"}),
+        json!({"symbol":"compute","def_file":"missing.rs"}),
+    ] {
+        let mut args = invalid;
+        args["action"] = json!("task_context");
+        assert!(run_analyze(args, ws.path(), cfg, analyzer()).await.is_error);
+    }
+}
+
+#[tokio::test]
+async fn task_context_map_uses_package_metadata_and_local_production_dependencies() {
+    let ws = TempDirGuard::new("task-modules");
+    ws.write("crates/runner/Cargo.toml", "[package]\nname = 'runner'\ndescription = 'Runs jobs' # role\n[dependencies]\ncore.workspace = true\nexternal = '1'\n[dev-dependencies]\nmock.workspace = true\n");
+    ws.write("crates/runner/src/lib.rs", "pub mod jobs;\n");
+    ws.write("crates/runner/src/jobs.rs", "pub fn run() {}\n");
+    ws.write("crates/runner/src/jobs_tests.rs", "fn run_test() {}\n");
+    ws.write("crates/core/Cargo.toml", "[package]\nname='core'\n");
+    ws.write(
+        "crates/core/src/lib.rs",
+        "//! Shared types\n#[test]\nfn inline() {}\n",
+    );
+    ws.write("crates/mock/Cargo.toml", "[package]\nname='mock'\n");
+    ws.write(
+        "packages/web/package.json",
+        r#"{"name":"web","description":"Web client","dependencies":{"ui":"*","core":"*"}}"#,
+    );
+    ws.write("packages/ui/package.json", r#"{"name":"ui"}"#);
+    ws.write("packages/web/index.ts", "export function main() {}\n");
+    let out = run_analyze(
+        json!({"action":"task_context"}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    for expected in [
+        "crates/runner (2)  crates/runner/src/lib.rs  Runs jobs  deps: core  test files (1): crates/runner/src/jobs_tests.rs",
+        "Shared types  inline tests: crates/core/src/lib.rs",
+        "Web client  deps: ui",
+    ] {
+        assert!(out.text.contains(expected), "{}", out.text);
+    }
+}
+
+#[tokio::test]
+async fn task_context_handles_limits_and_ambiguous_references() {
+    let ws = TempDirGuard::new("task-limits");
+    ws.write("src/log.rs", "pub fn log_page() {}\nfn wrapped() { log_page(); }\nfn unrelated() { let callback = log_page; }\n");
+    let cfg = ToolRuntimeConfig::default();
+    let mut args = json!({"action":"task_context", "query":"日志分页"});
+    let result = run_analyze(args.clone(), ws.path(), cfg, analyzer()).await;
+    assert!(
+        result.text.contains("wrapped -> log_page"),
+        "{}",
+        result.text
+    );
+    assert!(!result.text.contains("unrelated -> log_page"));
+    ws.write("src/help.rs", "const HELP: &str = \"log paging\";\n");
+    ws.write("src/log.rs", "pub fn log_page() {}\n#[cfg(test)]\nmod tests {\n    fn log_paging_works() { log_page(); }\n}\n");
+    let english = run_analyze(
+        json!({"action":"task_context", "query":"log paging"}),
+        ws.path(),
+        cfg,
+        analyzer(),
+    )
+    .await;
+    assert!(
+        english.text.contains("## Implementation\nsrc/log.rs:1"),
+        "{}",
+        english.text
+    );
+    assert!(
+        english.text.contains("## Related tests\nsrc/log.rs:4"),
+        "{}",
+        english.text
+    );
+    args["max_chars"] = json!(90);
+    let small = run_analyze(args, ws.path(), cfg, analyzer()).await;
+    assert!(
+        small.text.chars().count() <= 90 && small.text.contains("[partial]"),
+        "{}",
+        small.text
+    );
+    assert!(!small.text.contains("view_rev"));
+    for invalid in [
+        json!({"query":"  "}),
+        json!({"query":false}),
+        json!({"paths":["src"]}),
+        json!({"since_rev":12}),
+    ] {
+        let mut args = invalid;
+        args["action"] = json!("task_context");
+        assert!(run_analyze(args, ws.path(), cfg, analyzer()).await.is_error);
+    }
 }
 
 #[tokio::test]

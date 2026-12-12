@@ -5,7 +5,9 @@ description: Atomic edits, rename_symbol, code_actions, checkpoint, changes, ver
 
 # agyrs-edit-shell
 
-Atomic multi-file refactoring, unified rollback checkpoints, Windows native shell execution (`exec`, `exec_batch`, `log_read`), and host diagnostics via `mcpServers.agyrs` (`agyrs_agyrs`) or the `CLI:` binary from `SessionStart`.
+Atomic multi-file refactoring, unified rollback checkpoints, Windows native shell execution (`exec`, `exec_batch`, `log_read`), and host diagnostics via `mcpServers.agyrs` or the `CLI:` binary from `SessionStart`.
+
+In Codex, pass absolute `cwd`, discover deferred tools, and use native `apply_patch` when required. The local plugin enables all four job tools and environment scrubbing. Read compact shell JSON from `content` and resume jobs on the same MCP connection.
 
 ## 1. Atomic Edits (`apply_edits`)
 
@@ -59,9 +61,9 @@ Check `structuredContent.write`, `syntax`, `verify`, `rollback` and `tests` sepa
 - In `exec`, replace `command` with `program` and literal `args` (use `[]` for none). Do not pass `shell`/`login` or use batch files or shell proxies. CLI: `agyrs exec --program node --arg --version`. Honor `HOST_APPROVAL_REQUIRED` exactly as for `command`.
 - To compare results, explicitly use `agyrs verify --record --session-id ID -- cargo test` or `verify_record: true` on an authorized synchronous inline verify. Call lazy `verify_delta` with the same `cwd`/`session_id` and optional `checkpoint` or `baseline` run ID. It only compares; `code+verify` does not grant execution. Missing summaries, incomplete captures and `0-test` are not passing tests.
 - **Log paging (`log_read`)**: Page retained `log_id` streams (`stream: "stdout" | "stderr" | "both"`, `offset_bytes`, `options` including `max_matches` + `tail_lines` + `filter_regex`, `verify_compact`, `digest`, `encoding`). Follow `cursor.tool` with `cursor.arguments` until `complete`, or use legacy `read_hint`. `remaining` counts readable bytes from the cursor; a running job may produce more.
-- **Safety gate & `HOST_APPROVAL_REQUIRED`**: High-risk/irreversible commands (`git push`, `reset --hard`, force deletes, protected/global config writes) or `ANTIGRAVITY_*` host-token commands return `HOST_APPROVAL_REQUIRED` — switch immediately to built-in `run_command` to trigger host confirmation. Long-lived background services/daemons also belong on `run_command` + `manage_task`.
+- **Safety gate & `HOST_APPROVAL_REQUIRED`**: Follow the host's native approval flow. In Antigravity use `run_command` for confirmation and `run_command` + `manage_task` for long-lived services.
 - **Output redaction & env**: `AGYRS_SHELL_REDACT_OUTPUT=1` is enabled by default to redact credentials/secrets in command output; `AGYRS_SHELL_SCRUB_ENV=0` by default (set `"1"` with `AGYRS_SHELL_PRESERVE_ENV` when scrubbed child env is required).
-- **Opt-in `job_*`**: `job_start`, `job_wait`, `job_list`, and `job_kill` are disabled unless enabled via `-ShellTools`. When present, continue handed-off `job_id`s with `job_wait` (never poll via `sleep`/`Start-Sleep`; explicit `timeout_ms` persists across handoff; retry `ready.text`/`ready.port` waits from the last safe byte offset).
+- **`job_*`**: Antigravity opts into `job_start`, `job_wait`, `job_list`, and `job_kill` via `-ShellTools`. When present, continue handed-off `job_id`s with `job_wait` (never poll via `sleep`/`Start-Sleep`; explicit `timeout_ms` persists across handoff; retry `ready.text`/`ready.port` waits from the last safe byte offset).
 
 ## 4. Windows Diagnostics & CLI Fallbacks
 

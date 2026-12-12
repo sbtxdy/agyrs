@@ -4,7 +4,7 @@ use agyrs_core::limits::{
 };
 use agyrs_mcp::cli::CliOutcome;
 use agyrs_mcp::protocol::CodeTools;
-use agyrs_mcp::tools::{TOOL_SPECS, ToolSpec};
+use agyrs_mcp::tools::{ANALYZE_ACTIONS, IPC_ONLY_CODE_TOOL_SPECS, TOOL_SPECS, ToolSpec};
 use agyrs_shell::shared::schemas::tool_definition_by_name;
 use agyrs_shell::shared::tools::{READ_ONLY_TOOLS, TOOL_NAMES, ToolFilter};
 use serde_json::{Value, json};
@@ -41,7 +41,6 @@ pub enum Engine {
 
 const MCP_TOOL_PREFIX: &str = "agyrs_agyrs_";
 const EXECUTION_TOOLS: &[&str] = &["exec", "exec_batch", "job_start"];
-const EDIT_TOOLS: &[&str] = &["apply_edits", "checkpoint", "rename_symbol", "code_actions"];
 
 pub const DEFAULT_UNIFIED_SHELL_TOOLS: &[&str] = &["exec", "exec_batch", "log_read"];
 
@@ -74,53 +73,36 @@ pub(crate) fn moved_tool_hint(name: &str, help: bool) -> Option<String> {
             cli: "lsp",
             args: " status",
         },
-        "diff_impact" => MovedHint::Analyze {
-            action: "diff_impact",
-            cli: "diff-impact",
-            args: " --base HEAD",
-        },
-        "dep_graph" => MovedHint::Analyze {
-            action: "dep_graph",
-            cli: "dep-graph",
-            args: " <PATHS...> --direction both",
-        },
-        "affected_tests" => MovedHint::Analyze {
-            action: "affected_tests",
-            cli: "affected-tests",
-            args: " --base HEAD",
-        },
-        "symbol_refs" | "refs" => MovedHint::Analyze {
-            action: "symbol_refs",
-            cli: "refs",
-            args: " <SYMBOL>",
-        },
-        "repo_map" => MovedHint::Analyze {
-            action: "repo_map",
-            cli: "repo-map",
-            args: "",
-        },
-        "pack_context" | "pack" => MovedHint::Analyze {
-            action: "pack_context",
-            cli: "pack",
-            args: " <PATHS...>",
-        },
-        "diagnostics" => MovedHint::Analyze {
-            action: "diagnostics",
-            cli: "diagnostics",
-            args: " <PATHS...>",
-        },
-        "semantic_refs" => MovedHint::Analyze {
-            action: "semantic_refs",
-            cli: "semantic-refs",
-            args: " <PATH> [SYMBOL]",
-        },
-        _ => return None,
+        _ => {
+            let spec = IPC_ONLY_CODE_TOOL_SPECS
+                .iter()
+                .find(|spec| spec.name == name || spec.cli_subcommand == name);
+            let canonical = spec.map_or(name, |spec| spec.name);
+            let &action = ANALYZE_ACTIONS
+                .iter()
+                .find(|&&action| action == canonical)?;
+            let cli = spec.map_or("analyze", |spec| spec.cli_subcommand);
+            let args = match action {
+                "diff_impact" | "affected_tests" => " --base HEAD",
+                "dep_graph" => " <PATHS...> --direction both",
+                "symbol_refs" => " <SYMBOL>",
+                "pack_context" | "diagnostics" => " <PATHS...>",
+                "semantic_refs" => " <PATH> [SYMBOL]",
+                _ => "",
+            };
+            MovedHint::Analyze { action, cli, args }
+        }
     };
     let (canonical, cli, example) = match moved {
         MovedHint::Analyze { action, cli, args } => (action, cli, args),
         MovedHint::CliOnly { cli, args } => {
             (if name == "lsp" { "lsp_status" } else { name }, cli, args)
         }
+    };
+    let example = if cli == "analyze" {
+        format!(" {canonical}")
+    } else {
+        example.into()
     };
     let mut msg = if help {
         format!("Tool '{name}' moved to CLI: run 'agyrs {cli} --help'")
@@ -322,16 +304,26 @@ impl Registry {
         })
     }
 
-    fn has_any_enabled(&self, names: &[&str]) -> bool {
-        names.iter().any(|name| self.find(name).is_some())
-    }
-
     pub fn can_execute(&self) -> bool {
-        self.has_any_enabled(EXECUTION_TOOLS)
+        EXECUTION_TOOLS.iter().any(|name| self.find(name).is_some())
     }
 
     pub fn can_edit(&self) -> bool {
-        self.has_any_enabled(EDIT_TOOLS)
+        self.enabled
+            .iter()
+            .any(|entry| matches!(entry.engine, Engine::Code(_)) && !entry.read_only)
+    }
+
+    pub fn has_code(&self) -> bool {
+        self.enabled
+            .iter()
+            .any(|entry| matches!(entry.engine, Engine::Code(_)))
+    }
+
+    pub fn has_shell(&self) -> bool {
+        self.enabled
+            .iter()
+            .any(|entry| matches!(entry.engine, Engine::Shell))
     }
 
     pub fn code_names(&self) -> HashSet<String> {
@@ -1019,6 +1011,7 @@ mod tests {
             ("symbol_refs", "refs", Some("symbol_refs")),
             ("refs", "refs", Some("symbol_refs")),
             ("repo_map", "repo-map", Some("repo_map")),
+            ("task_context", "analyze", Some("task_context")),
             ("pack_context", "pack", Some("pack_context")),
             ("pack", "pack", Some("pack_context")),
             ("diagnostics", "diagnostics", Some("diagnostics")),
@@ -1054,6 +1047,14 @@ mod tests {
                 ),
             }
         }
+    }
+
+    #[test]
+    fn shell_execution_does_not_grant_code_editing() {
+        let registry = Registry::select(Profile::All, Some("exec,inspect"), None, false)
+            .expect("mixed selection");
+        assert!(registry.can_execute());
+        assert!(!registry.can_edit());
     }
 
     #[test]

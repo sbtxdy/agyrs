@@ -499,7 +499,7 @@ fn execute(
     let mut files = Vec::with_capacity(outcomes.len());
     let mut skeletons = Vec::with_capacity(outcomes.len());
     for (group, outcome) in group_list.iter().zip(outcomes) {
-        if let Some(file) = outcome.file {
+        if let Some(mut file) = outcome.file {
             if let Some(expected) = &group.expected_rev
                 && expected != &file.rev
             {
@@ -510,6 +510,14 @@ fn execute(
             }
             if file.windows.iter().any(|window| window.skip_chars != 0) {
                 return Err(format!("{}: start_char outside line", file.display));
+            }
+            if request.dedup && !guarded && file.source.is_some() {
+                let delivered = history::delivered(&cwd, session, &group.path, &file.rev);
+                for window in &mut file.windows {
+                    window.unchanged = delivered
+                        .iter()
+                        .any(|&(start, end)| start <= window.start && window.end <= end);
+                }
             }
             observed.push((group.path.clone(), file.rev.clone()));
             files.push(file);
@@ -607,7 +615,20 @@ fn execute(
     }
     for (file, (path, rev)) in files.iter().zip(observed.iter()) {
         if let Some(source) = &file.source {
-            history::remember(&cwd, session, path, rev, Arc::clone(source));
+            let ranges = file
+                .windows
+                .iter()
+                .filter(|window| {
+                    !truncated
+                        && spill.is_none()
+                        && window.start_char == 0
+                        && !window.was_stopped()
+                        && !window.clipped_first
+                        && !window.unchanged
+                })
+                .map(|window| (window.start, window.end))
+                .collect();
+            history::remember(&cwd, session, path, rev, Arc::clone(source), ranges);
         }
     }
     Ok(ToolOutput {

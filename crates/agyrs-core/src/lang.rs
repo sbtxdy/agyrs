@@ -14,6 +14,7 @@ pub fn test_base(path: &Path) -> Option<&str> {
         "rs" => stem
             .strip_suffix("_tests")
             .or_else(|| stem.strip_suffix("_test"))
+            .or_else(|| (stem == "tests").then_some(stem))
             .or_else(|| {
                 path.components()
                     .any(|c| c.as_os_str() == "tests")

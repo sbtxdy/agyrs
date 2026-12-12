@@ -507,6 +507,7 @@ pub(super) fn render_with_options(
         }
         if skeleton_fallback
             && let Entry::Slice(file, w, input, file_idx) = entries[0]
+            && !w.unchanged
             && w.has_symbol()
         {
             let skel = file_skeletons.get(file_idx).and_then(Option::as_ref);
@@ -594,6 +595,7 @@ fn render_fair(
         let one = std::slice::from_ref(entry);
         let page = if skeleton_fallback
             && let Entry::Slice(file, w, input, file_idx) = *entry
+            && !w.unchanged
             && w.has_symbol()
         {
             if let Some(full) = render_whole_lines(one, char_cap, byte_cap, TruncationMode::None) {
@@ -714,6 +716,9 @@ fn render_first_prefix(
     };
     let (prefix, content, slice_line_meta, suffixes) = match first {
         Entry::Slice(file, window, input, _) => {
+            if window.unchanged {
+                return None;
+            }
             let line = window.start;
             let prefix = format!(
                 "{} [rev:{}, {}L]\n{}",
@@ -899,10 +904,16 @@ fn render_whole_lines(
                         ));
                     }
                 }
-                if !writer.append(&header, base_loc, file.lines > 0) {
+                if w.unchanged {
+                    header.push_str(" Unchanged");
+                }
+                if !writer.append(&header, base_loc, file.lines > 0 && !w.unchanged) {
                     return writer.truncate(entries, base_loc);
                 }
                 has_output = true;
+                if w.unchanged {
+                    continue;
+                }
                 for (index, row) in w.rows.iter().enumerate() {
                     let number = w.start + index;
                     let line = format!("\n{}{row}", row_prefix(w, number));

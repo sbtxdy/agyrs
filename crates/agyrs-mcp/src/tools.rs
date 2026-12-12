@@ -428,26 +428,27 @@ fn build_checkpoint_definition(inline_max_bytes: usize) -> Value {
     })
 }
 
+pub static ANALYZE_ACTIONS: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| {
+    [
+        agyrs_analyze::STATIC_ANALYZE_ACTIONS,
+        &["diagnostics", "semantic_refs"],
+    ]
+    .concat()
+});
+
 fn build_analyze_definition(inline_max_bytes: usize) -> Value {
     let mut props = Map::new();
     for (k, v) in [
         (
             "action",
-            s_enum(
-                &[
-                    "diff_impact",
-                    "dep_graph",
-                    "affected_tests",
-                    "symbol_refs",
-                    "repo_map",
-                    "pack_context",
-                    "diagnostics",
-                    "semantic_refs",
-                ],
-                "Analysis action to run.",
-            ),
+            s_enum(&ANALYZE_ACTIONS, "Analysis action to run."),
         ),
         ("cwd", s_str("Repository root.")),
+        (
+            "query",
+            s_str("Task keywords. Omit query and symbol for module map."),
+        ),
+        ("since_rev", s_str("Previous task_context view_rev.")),
         (
             "paths",
             s_str_array(None, 200, "Target file or directory paths."),
@@ -504,9 +505,12 @@ fn build_analyze_definition(inline_max_bytes: usize) -> Value {
         ("exclude_tests", s_bool("Skip test files.")),
         (
             "symbol",
-            s_str("Target symbol (symbol_refs/semantic_refs)."),
+            s_str("Target (task_context impact, symbol_refs, semantic_refs)."),
         ),
-        ("def_file", s_str("Defining file (symbol_refs).")),
+        (
+            "def_file",
+            s_str("Defining file (task_context/symbol_refs)."),
+        ),
         ("include_imports", s_bool("Include imports (symbol_refs).")),
         (
             "max_results",
@@ -570,7 +574,7 @@ fn build_analyze_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "analyze",
         "title": "Analyze repository",
-        "description": format!("Run repository-wide AST/LSP analysis across 8 actions: diff_impact, dep_graph, affected_tests, symbol_refs, repo_map, pack_context, diagnostics, or semantic_refs ({inline_max_bytes}B max)."),
+        "description": format!("Start with task_context: module map, query for code/rules/tests or symbol for pre-edit impact. Actions: {} ({inline_max_bytes}B max).", ANALYZE_ACTIONS.join(", ")),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object",
@@ -608,6 +612,7 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
                 "encoding": s_str("auto, utf-8, utf-16le/be, gb18030, gbk."),
                 "session_id": s_str("History scope."),
                 "since_rev": s_str("One file; resident function diff."),
+                "dedup": s_bool("Skip unchanged ranges already read in session."),
                 "max_chars": s_int(agyrs_core::limits::MIN_SLICE_MAX_CHARS.min(inline_max_bytes), Some(inline_max_bytes), "Char budget."),
                 "skeleton_fallback": s_bool("Summarize oversized symbols."),
                 "slices": {

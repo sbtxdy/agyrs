@@ -1,0 +1,25 @@
+{
+  "name": "agyrs",
+  "version": "__VERSION__",
+  "description": "为 Codex 提供任务检索、模块地图、修改影响预判、源码去重阅读、可回滚编辑、验证对比和 Windows 终端作业。",
+  "author": { "name": "sbtxdy", "url": "https://github.com/sbtxdy" },
+  "license": "MIT",
+  "repository": "https://github.com/sbtxdy/agyrs",
+  "hooks": "./hooks/hooks.json",
+  "interface": {
+    "displayName": "agyrs",
+    "developerName": "sbtxdy",
+    "shortDescription": "代码检索、可回滚编辑和 Windows 终端",
+    "longDescription": "按中英文任务查实现、约束与测试，查看模块地图，改动前预判调用方影响。检索符号和 AST 模式，追踪调用链，复读时跳过未变代码。按文件版本预演和应用编辑，核对检查点改动与验证结果，运行 Windows 命令和后台任务。",
+    "category": "Developer Tools",
+    "capabilities": ["Read", "Write"],
+    "logo": "./assets/logo.svg",
+    "defaultPrompt": [
+      "查找缓存失效的核心实现、可能受影响的调用方和相关测试",
+      "读取这些函数，并在测试失败时撤回修改",
+      "运行这组命令，保留失败日志"
+    ]
+  },
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

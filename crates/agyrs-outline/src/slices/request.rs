@@ -49,6 +49,7 @@ pub(crate) struct ReadSlice {
 pub(crate) struct ReadSlicesRequest {
     pub(crate) slices: Vec<ReadSlice>,
     pub(super) since_rev: Option<String>,
+    pub(super) dedup: bool,
     pub(super) session_id: Option<String>,
     pub(crate) encoding: Option<(RequestedEncoding, String)>,
     pub(crate) max_chars: Option<usize>,
@@ -173,6 +174,7 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
             "cwd",
             "slices",
             "since_rev",
+            "dedup",
             "session_id",
             "encoding",
             "max_chars",
@@ -286,6 +288,12 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
         }
     };
     let has_since_rev = since_rev.is_some();
+    let dedup = parse_strict_optional_bool(obj.get("dedup"), "dedup")
+        .map_err(ToolOutput::err)?
+        .unwrap_or(false);
+    if has_since_rev && dedup {
+        return Err(ToolOutput::err("Use dedup or since_rev, not both."));
+    }
     let mut slices = Vec::new();
     for (i, map) in slice_objs {
         let parse = |obj: &Map<String, Value>| {
@@ -350,6 +358,7 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
     Ok(ReadSlicesRequest {
         slices,
         since_rev,
+        dedup,
         session_id,
         encoding,
         max_chars,

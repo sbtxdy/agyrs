@@ -34,6 +34,19 @@
 
 ## Quick Start
 
+### Sync Antigravity and Codex from source
+
+Run from the Windows checkout to build once and install both plugins.
+
+```powershell
+pwsh -File scripts/sync-plugin.ps1 -HostTarget All -InstallCodex
+pwsh -File scripts/sync-plugin.ps1 -HostTarget All -Verify
+```
+
+The default target remains Antigravity. Select `Codex` or `All` to generate the dedicated sibling `agyrs-codex` marketplace (override with `-CodexDir`). Add `-InstallCodex` to register and install through the Codex CLI. Open a new session and review `/hooks`. Codex hooks need Python 3 on PATH. Verification covers the Antigravity install and Codex marketplace files. Use `-DryRun` to preview or `-BinaryPath target/release/agyrs.exe` to reuse a build.
+
+Edit host templates in `plugin/` and `codex/`. Both hosts share the engine, `skills/`, logo and license. The Codex package version includes a content fingerprint for cache refreshes.
+
 ### Option 1: Prebuilt Binary (Recommended on Windows — No Rust Required)
 
 Download the latest Windows `x86_64` plugin ZIP from [GitHub Releases](https://github.com/sbtxdy/agyrs/releases) (bundles `agyrs.exe`, `plugin/`, `skills/`, and sync scripts), extract it, and run:
@@ -134,7 +147,7 @@ Measured serially on this real repository (11 Rust crates / 386 source files) pl
 </p>
 
 - **Persistent RAM & External `PLUGIN_DATA` Engine**: OS file watcher (`notify`) + sharded trigram index + LRU content & AST caches with synchronous write-through invalidation on edits and rollbacks. Persistent disk index catalog cache (`AGYRS_INDEX_DISK_CACHE` under `PLUGIN_DATA/index-cache`), `workspace + session` rollback checkpoints (`PLUGIN_DATA`), and read-only large-result spill files (`PLUGIN_DATA/results`) live outside the repository (never writes `.agyrs` into repos). Single-workspace calls may omit `cwd` (pass absolute `cwd` only for multi-root, cross-dir, or external targets).
-- **Tree-sitter Code Intelligence + Optional Lazy LSP**: Bundled Tree-sitter grammars + lightweight scanners for 32-language symbol outlines, `batch_search` `type: "fuzzy"` path ranking, `read_slices` `skeleton_fallback` budget summaries, comment/string AST filtering, and the lazy `analyze` MCP tool unifying 6 static actions (`diff_impact`, `dep_graph`, `affected_tests`, `symbol_refs`, `repo_map`, `pack_context`) plus 2 lazy-LSP actions (`diagnostics`, `semantic_refs`, falling back to Tree-sitter/AST when no local server is available) alongside CLI + warm `--ipc` reuse; `rename_symbol` turns local LSP rename edits into CAS `apply_edits` commits.
+- **Tree-sitter and optional LSP** support symbol outlines in 32 languages, fuzzy path ranking, budgeted skeletons and AST filtering. `analyze` combines static task navigation and repository analysis with lazy `diagnostics` and `semantic_refs`. These two actions fall back to static analysis when a language server is unavailable. `rename_symbol` converts LSP edits into CAS `apply_edits` commits.
 - **Atomic Multi-File Transactions**: Two-phase CAS edits (`expected_rev`), `replace_symbol` & `insert_symbol` AST edits, cross-process write locks, permission-gated pre-commit `format: true` (preserving BOM/encoding/EOL), pre-commit Tree-sitter checks (`syntax_check` defaults to `warn`, `strict` blocks new syntax errors), reverse rollback, workspace `cwd` write & `verify_cwd` confinement (`--writable-dir`, `AGYRS_WRITABLE_DIRS`, multi-root sibling roots, or `AGYRS_ALLOW_OUTSIDE_CWD=1`), persistent `PLUGIN_DATA` session checkpoints (`128 MiB` default via `AGYRS_CHECKPOINT_MAX_BYTES`, preserved across `--hot-reload`), and inline `verify` (`rollback_on_verify_fail: true` restores committed edits on failure, default `false`).
 - **Native Windows Process, Hooks & Redaction Governance**: Clean cold-spawn execution across 3 runtimes (`bash`, `pwsh`, `python`), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` handle allowlisting, per-command + server-level Windows Job Objects, `HOST_APPROVAL_REQUIRED` safety gate (hands off high-risk/irreversible commands & `ANTIGRAVITY_*` host-token commands to host `run_command`), default output secret redaction (`AGYRS_SHELL_REDACT_OUTPUT=1`, opt-in child env scrubbing via `AGYRS_SHELL_SCRUB_ENV=1` / `-ScrubEnv`), fail-closed boolean env gates, 4 lifecycle hooks (`SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation` coordinating built-in `edit_file|write_file`), 2 consolidated profile-scoped MCP Skill Prompts & Resources (`agyrs-code-intel`, `agyrs-edit-shell`; `skill://agyrs-*/SKILL.md`), and sub-millisecond Win32 port/file-lock CLI diagnostics.
 
@@ -156,7 +169,7 @@ The unified surface exposes **15 MCP tools** (Generic: **5 eager**: `batch_searc
 | `trace` / `agyrs trace` | MCP lazy | `agyrs trace parse --to emit` for two points, `agyrs trace emit --direction reverse` for callers, forward by default. Narrow by `path`/`line`. Depth 1–8, results 1–200. Static AST by default; `semantic:true` / `--semantic` requests LSP Call Hierarchy. Macros, dynamic dispatch and budget cuts can leave partial evidence. |
 | `verify_delta` / `agyrs verify-delta` | MCP lazy | Read-only comparison of recorded results in `all` and `code+verify`. Neither the tool nor the latter profile grants execution. |
 | `checkpoint` / `agyrs checkpoint` | MCP lazy | Persistent `PLUGIN_DATA` `workspace + session` undo journal (`mark`/`list`/`diff`/`rollback`), unified with built-in `edit_file\|write_file` via hooks, survives `--hot-reload`, conflict detection on manual edits |
-| `analyze` / `agyrs analyze` | MCP lazy | Unified intelligence across 8 actions: 6 static (`diff_impact`, `dep_graph`, `affected_tests`, `symbol_refs`, `repo_map`, `pack_context`) plus lazy-LSP `diagnostics` / `semantic_refs` (Tree-sitter/AST fallback), with standalone CLI subcommands (`diff-impact`, `dep-graph`, `affected-tests`, `refs`, `repo-map`, `pack`, `diagnostics`, `semantic-refs`) reusing warm `--ipc` cache |
+| `analyze` / `agyrs analyze` | MCP lazy | Static `task_context`, `diff_impact`, `dep_graph`, `affected_tests`, `symbol_refs`, `repo_map`, `pack_context` and lazy-LSP `diagnostics` / `semantic_refs`. CLI supports warm `--ipc` reuse. |
 | `rename_symbol` / `agyrs rename-symbol` | MCP lazy | Semantic cross-file rename via on-demand local LSP (`rust-analyzer`, `typescript-language-server` / TS 7, `pyright` / `basedpyright`, `gopls`) committed as CAS `apply_edits` hunks (`dry_run`, optional `verify`), tracked by `checkpoint`; refuses blind edits without LSP. `agyrs lsp status\|warmup\|restart\|stop` manages warm servers (`AGYRS_LSP_DISABLE=1` opts out) |
 | `agyrs verify` | CLI-only | Noise-compacted build/test runner (`CI=1 NO_COLOR=1`, Cargo multi-target aggregation, grouped root causes with budgeted source excerpts) |
 | `session-start` / `hook-pre-tool` / `hook-post-tool` / `hook-pre-invocation` | 4 Hooks | `SessionStart` snapshot, `PreToolUse` read-only guard & pre-edit snapshot for `edit_file\|write_file`, `PostToolUse` `--ipc` cache invalidation, external `checkpoint` commit & AST notices, `PreInvocation` pending notices & git drift check |
@@ -179,6 +192,16 @@ The unified surface exposes **15 MCP tools** (Generic: **5 eager**: `batch_searc
 4. `exec` accepts either `command` or `{"program":"node","args":["--version"]}` (`agyrs exec --program node --arg --version`). Native argv requires a resolvable local executable, no `shell`/`login`, wrappers or batch files. Admission still applies; the audit identifies the program without logging argv. In `exec_batch`, `after` requires success; `after_any` waits for termination. `inputs:["id"]` requires complete stdout, allowing nonzero exit. Omission infers direct `OUT_`/`FILE_` references only; scripts reading them indirectly must declare `inputs`. Use `[]` for no data. `finally:true` waits for ordinary nodes despite `fail_fast`, subject to cancellation, deadlines, handoffs and missing inputs.
 
 ## Find, understand and change
+
+`agyrs analyze task_context` has three modes:
+
+- Omit the target for a module map: source file counts, entries, descriptions, local dependencies and test hints. It uses `Cargo.toml` or `package.json` descriptions with a fallback to entry comments. Common production dependency declarations are matched by package name. Inline tests are sampled, not counted exhaustively.
+- Use `--query "cache invalidation"` or pass `{"action":"task_context","query":"缓存失效"}` to `analyze`. A local dictionary expands common English and Chinese actions. Declarations, nearby terms and paths help rank code alongside rules, tests and docs. The scan covers up to 4,096 code and Markdown files under `cwd`, up to 1 MiB each.
+- Before editing, use `--symbol WorkspaceEngine::invalidate_paths --def-file crates/agyrs-core/src/workspace/mod.rs` (MCP: `symbol` and optional `def_file`). No Git diff is needed. Qualify ambiguous symbols or pin a file. Both the top query result and a unique target show possible direct callers, related wrappers sharing a helper, test callers and suggested checks. Static matches can miss dynamic calls or include namesakes. No checks run automatically.
+
+For the same query, pass `view_rev` as `since_rev` (`--since-rev`) to get changed sections. `Unchanged` covers only the displayed evidence. Use `read_slices` for source revisions. Incomplete views omit the token.
+
+For repeated reads, use `{"slices":[{"path":"src/lib.rs","symbol":"run"}],"dedup":true}` or `agyrs read src/lib.rs::run --dedup`. Only fully delivered ranges at the same file revision, in the same resident workspace and session, can return `Unchanged` with the revision instead of code. History retains text up to 512 KiB. Missing or expired history, changed files and requests with `expected_rev` use normal reads. Omit `dedup` to reread; do not combine it with single-file `since_rev`.
 
 1. Try `agyrs search -t symbol "parse config"`. The in-memory AST cache indexes CamelCase/snake_case words, paths and the first documentation line. This ranks definitions, not file names (`--fuzzy`).
 2. Call `inspect` with `{"symbol":"parse_config"}` or `{"path":"src/main.rs","line":20,"character":4}`. Lines start at 1, columns count UTF-16 units from 0. Narrow ambiguous names by path. Caller grouping recognizes direct calls on one line, not a complete call graph. Missing semantic data is not a negative finding.

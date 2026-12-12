@@ -5,7 +5,7 @@ description: Explore code with agyrs batch_search, quick_outline, read_slices, i
 
 # agyrs-code-intel
 
-Read-only reconnaissance, AST navigation, and static / lazy-LSP analysis via `mcpServers.agyrs` (`agyrs_agyrs`) or the `CLI:` binary path from `SessionStart`.
+Read-only code navigation, AST search, and static / lazy-LSP analysis via `mcpServers.agyrs` or the `CLI:` binary path from `SessionStart`.
 
 ## 1. SessionStart Snapshot First
 
@@ -14,7 +14,8 @@ Read-only reconnaissance, AST navigation, and static / lazy-LSP analysis via `mc
 - Read the injected `[agyrs startup snapshot]` already in context before calling `ls`, `find`, or `git status`.
 - Extract `Workspace:`, `CLI:` (direct executable path), `Project:` manifests/scripts, `Layout (2 levels):`, and (in main sessions) `Git:` + `Diff:` summary.
 - Subagent sessions intentionally omit volatile `Git:`/`Diff:` lines so the static prefix stays byte-identical across KV caches.
-- In single-workspace setups, omit `cwd` on tool calls; pass absolute `cwd` only for multi-root, cross-directory, or explicit external targets.
+- Pass absolute `cwd` in Codex and for multi-root, cross-directory, or external targets. Antigravity can infer a single workspace.
+- In Codex, discover deferred tools as needed. Read `structuredContent.text` when present, otherwise `content`. The default inline limit is 16,384 bytes. Use the plugin's `bin/agyrs.exe` with `AGYRS_IPC_DIR=%LOCALAPPDATA%\agyrs-codex\ipc` to reuse the Codex index.
 
 ## 2. Parallel & Fuzzy Search (`batch_search`)
 
@@ -42,6 +43,7 @@ Pack `1–20` independent queries into one `batch_search` call instead of sequen
 ## 3. Large-File AST Navigation (`quick_outline` → `read_slices`)
 
 - Use `read_slices` with `since_rev` and one plain path in the original session and resident server. Expired history requires a fresh read. CLI `agyrs read src/lib.rs --since-rev REV --session-id ID`.
+- For repeated symbol or range reads, pass `dedup:true` (`agyrs read src/lib.rs::run --dedup`). An `Unchanged` header replaces only ranges fully delivered in this resident session at the same revision. Omit it to recover the body. Keep cursors unchanged; do not mix `dedup` with `since_rev`.
 
 Use the host's range reader or `read_slices` for known files `<= 800` lines. For unfamiliar directories or `> 800`-line files:
 
@@ -59,10 +61,13 @@ Use the host's range reader or `read_slices` for known files `<= 800` lines. For
 
 For one definition, use the separate `inspect` tool first: `{"symbol":"parse_config"}` or `{"path":"src/main.rs","line":20,"character":4}`. Supply `path` for ambiguity; 1-based lines, 0-based UTF-16 columns. Check evidence per section: definition, hover, implementations, callers grouped by enclosing function and Tier-1 tests. Missing or partial information is not proof of absence. Optional `{"path":"src/main.rs","warmup":true}` starts the local server explicitly. `AGYRS_LSP_DISABLE=1` wins; `AGYRS_LSP_CPP_BIN` opts in to a trusted absolute clangd path.
 
-`analyze` is a lazy read-only MCP tool unifying 8 actions (6 Tree-sitter & import-graph actions plus 2 lazy-LSP actions); call it with `action` + `paths` / `path` / `symbol` / `focus` / options (strict closed schema with no `target` key):
+Start with `analyze` and `{"action":"task_context"}` for entries, responsibilities, local dependencies and test hints. Add `query` for a task such as `log paging` or `缓存失效`. For pre-edit impact use `symbol` instead, optionally with `def_file`. Distinguish direct callers, other wrappers sharing a helper and test callers. These are static candidates; suggested checks never execute. Reuse `view_rev` as `since_rev` for the same target to see changed sections. It tracks displayed evidence only and cannot serve as an edit revision.
+
+`analyze` is a lazy read-only MCP tool with a closed schema. Supply only the options for the selected action.
 
 | Action | Purpose & Key Parameters |
 | :--- | :--- |
+| `task_context` | Module map, ranked task or pre-edit impact (`query` or `symbol` with optional `def_file`, `since_rev`, `max_chars`) |
 | `diff_impact` | AST diff summary, `[SIG CHANGED]` alerts, caller lookup (`with_callers`), merge-base `base` (`main...WORKTREE`), `staged`, `with_tests` |
 | `dep_graph` | Static import/reverse-dep graph (`direction: "both" \| "deps" \| "rdeps"`, `depth`, `detect_cycles`), resolves TS/JS config `extends`/`references` |
 | `affected_tests` | Prioritizes owning packages and direct tests (T1), then modules (T2) and downstream checks (T3). Zero tests means compilation only. |

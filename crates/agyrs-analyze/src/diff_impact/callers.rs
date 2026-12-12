@@ -254,7 +254,7 @@ pub(super) fn collect_caller_targets(summaries: &[FileImpactSummary]) -> Collect
     }
 }
 
-fn line_calls_symbol(line: &str, symbol: &str) -> bool {
+pub(crate) fn line_calls_symbol(line: &str, symbol: &str) -> bool {
     let mut search = line;
     while let Some(pos) = search.find(symbol) {
         let rest = &search[pos + symbol.len()..];

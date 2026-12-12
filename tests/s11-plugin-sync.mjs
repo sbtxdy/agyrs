@@ -25,6 +25,7 @@ function runSyncScript({
   repoRoot,
   cwd = repoRoot,
   pluginDir,
+  codexDir = "",
   binPath = "",
   shellTools = "",
   shellEagerTools = "",
@@ -54,6 +55,7 @@ function runSyncScript({
   if (binPath) {
     args.push("-BinaryPath", binPath);
   }
+  if (codexDir) args.push("-HostTarget", "All", "-CodexDir", codexDir);
   if (shellTools) {
     args.push("-ShellTools", shellTools);
   }
@@ -387,7 +389,20 @@ export async function s11PluginPackagingAndSync({
     assert.deepEqual(lazy.env, codeOnlyEnv);
     runSync({ repoRoot, pluginDir, binPath });
     assert.deepEqual(readJsonNoBom(mcpConfigPath).parsed.mcpServers.agyrs, lazy);
-    runSync({ repoRoot, pluginDir, binPath, toolLoading: "eager" });
+    const codexDir = path.join(baseTmp, "codex market");
+    runSync({ repoRoot, pluginDir, binPath, codexDir, toolLoading: "eager" });
+    const codexPackage = path.join(codexDir, "plugins", "agyrs");
+    assert.equal(sha256File(path.join(codexPackage, "bin", binName)), sha256File(targetBin));
+    for (const skill of ["agyrs-code-intel", "agyrs-edit-shell"]) {
+      const relative = path.join("skills", skill, "SKILL.md");
+      assert.equal(sha256File(path.join(codexPackage, relative)), sha256File(path.join(pluginDir, relative)));
+    }
+    const codexServer = readJsonNoBom(path.join(codexPackage, ".mcp.json")).parsed.mcpServers.agyrs;
+    assert.equal(codexServer.env.AGYRS_HOST_PROFILE, "codex");
+    assert.equal(codexServer.env.AGYRS_SHELL_SCRUB_ENV, "1");
+    const codexHooks = readJsonNoBom(path.join(codexPackage, "hooks", "hooks.json")).parsed.hooks;
+    assert.equal(codexHooks.PreToolUse[0].matcher, "^apply_patch$");
+    assert.match(fs.readFileSync(path.join(codexPackage, "bin", "start-mcp.cmd"), "utf8"), /job_wait/);
     const eager = readJsonNoBom(mcpConfigPath).parsed.mcpServers.agyrs;
     assert.deepEqual(eager.tools, mcpJson.mcpServers.agyrs.tools);
     assert.equal(eager.args.includes("none"), false);

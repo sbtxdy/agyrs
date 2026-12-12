@@ -1,0 +1,113 @@
+function Test-CodexDestination {
+    $market = Join-Path $CodexDir ".agents\plugins\marketplace.json"
+    $hooks = Join-Path $CodexDir 'plugins\agyrs\hooks\hooks.json'
+    $template = Join-Path $RepoRoot 'codex\hooks.json'
+    if (-not $ForceTemplates -and (Test-Path -LiteralPath $hooks) -and
+        (Get-FileHash -LiteralPath $hooks).Hash -ne (Get-FileHash -LiteralPath $template).Hash) {
+        throw "Existing Codex hooks differ. Review $hooks before using -ForceTemplates."
+    }
+    if (Test-Path -LiteralPath $market) {
+        $existing = Get-Content -LiteralPath $market -Encoding UTF8 -Raw | ConvertFrom-Json
+        if ($existing.name -ne 'agyrs-local' -or $existing.plugins.Count -ne 1 -or $existing.plugins[0].name -ne 'agyrs') {
+            throw "Use a dedicated agyrs-local marketplace directory: $CodexDir"
+        }
+    }
+    if ($InstallCodex -and -not $Verify) {
+        $markets = codex plugin marketplace list --json | ConvertFrom-Json
+        if ($LASTEXITCODE -ne 0) { throw "Cannot list Codex marketplaces." }
+        $registered = $markets.marketplaces | Where-Object name -eq 'agyrs-local'
+        if ($registered -and $registered.root.TrimEnd('\') -ne $CodexDir.TrimEnd('\')) {
+            throw "agyrs-local is registered at $($registered.root). Use -CodexDir to match."
+        }
+        $script:CodexRegistered = [bool]$registered
+    }
+}
+
+function Sync-CodexMarketplace {
+    $source = Join-Path $RepoRoot "codex"
+    $package = Join-Path $CodexDir "plugins\agyrs"
+    $market = Join-Path $CodexDir ".agents\plugins\marketplace.json"
+    $marketSource = Join-Path $source "marketplace.json"
+    $manifest = Join-Path $package ".codex-plugin\plugin.json"
+    $engine = Join-Path $package "bin\agyrs.exe"
+    $tools = ($DefaultCodeTools + $ValidShellTools) -join ','
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    if ($DryRun -and -not $Verify) {
+        Write-Host "[DryRun] Would sync $ReleaseExe and shared skills to $package"
+        if ($InstallCodex) { Write-Host "[DryRun] Would install agyrs@agyrs-local from $CodexDir" }
+        return
+    }
+    $version = (Get-Content -LiteralPath $SourceManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
+    $image = if ($Verify -and -not $BinaryPath) { $engine } else { $ReleaseExe }
+    $actual = & $image --version
+    if ($LASTEXITCODE -ne 0 -or $actual.Trim() -ne "agyrs $version") { throw "Unexpected Codex binary version: $actual" }
+    $schema = & $image --tools $tools schema
+    if ($LASTEXITCODE -ne 0 -or -not $schema) { throw "Unsupported Codex tool selection." }
+    $null = $schema | ConvertFrom-Json
+
+    $files = [ordered]@{
+        $market = $marketSource
+        $engine = $image
+        (Join-Path $package 'LICENSE') = $SourceLicensePath
+        (Join-Path $package 'assets\logo.svg') = Join-Path $SourceAssetsDir 'logo.svg'
+        (Join-Path $package '.mcp.json') = Join-Path $source 'mcp.json'
+        (Join-Path $package 'hooks\hooks.json') = Join-Path $source 'hooks.json'
+        (Join-Path $package 'hooks\codex_hook.py') = Join-Path $source 'codex_hook.py'
+    }
+    foreach ($skill in (Get-ChildItem -LiteralPath $SourceSkillsDir -Recurse -File | Sort-Object FullName)) {
+        $relative = $skill.FullName.Substring($RepoRoot.Length + 1)
+        $files[(Join-Path $package $relative)] = $skill.FullName
+    }
+    $launcher = [IO.File]::ReadAllText((Join-Path $source 'start-mcp.cmd.in')).Replace('__TOOLS__', $tools) -replace '\r?\n', "`r`n"
+    $template = [IO.File]::ReadAllText((Join-Path $source 'plugin.json'))
+    $hashes = [ordered]@{}
+    foreach ($path in $files.Keys) {
+        $hashes[$path] = (Get-FileHash -LiteralPath $files[$path] -Algorithm SHA256).Hash
+    }
+    $identity = ($hashes.Values -join '') + $launcher + $template
+    $digest = [Security.Cryptography.SHA256]::Create().ComputeHash($utf8.GetBytes($identity))
+    $suffix = [BitConverter]::ToString($digest, 0, 6).Replace('-', '').ToLowerInvariant()
+    $engineVersion = [version]$version
+    $series = '{0}.{1}.{2}-local' -f $engineVersion.Major, $engineVersion.Minor, ($engineVersion.Build + 1)
+    $previous = if (Test-Path -LiteralPath $manifest) {
+        (Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).version
+    }
+    $revision = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+    if ($previous -match ('^' + [regex]::Escape($series) + '\.(\d+)\.h([a-f0-9]+)$')) {
+        $revision = if ($Matches[2] -eq $suffix) { [long]$Matches[1] } else { [Math]::Max($revision, [long]$Matches[1] + 1) }
+    }
+    $packageVersion = "$series.$revision.h$suffix"
+    $generated = [ordered]@{
+        (Join-Path $package 'bin\start-mcp.cmd') = $launcher
+        $manifest = $template.Replace('__VERSION__', $packageVersion)
+    }
+    $null = $generated[$manifest] | ConvertFrom-Json
+    foreach ($path in $files.Keys) {
+        if ((Test-Path -LiteralPath $path -PathType Leaf) -and (Get-FileHash -LiteralPath $path).Hash -eq $hashes[$path]) { continue }
+        if ($Verify) { throw "Missing or out of date: $path" }
+        $parent = Split-Path $path -Parent
+        [IO.Directory]::CreateDirectory($parent) | Out-Null
+        if ($path -eq $engine) {
+            $null = Install-BinaryWithHotSwap -SourceExe $image -TargetPath $engine -BinDir $parent
+        } else {
+            Copy-Item -LiteralPath $files[$path] -Destination $path -Force
+        }
+    }
+    foreach ($path in $generated.Keys) {
+        if ($Verify) {
+            if ([IO.File]::ReadAllText($path) -cne $generated[$path]) { throw "Out of date: $path" }
+        } else {
+            [IO.Directory]::CreateDirectory((Split-Path $path -Parent)) | Out-Null
+            [IO.File]::WriteAllText($path, $generated[$path], $utf8)
+        }
+    }
+    Write-Host "Codex marketplace $packageVersion at $CodexDir"
+    if ($InstallCodex -and -not $Verify) {
+        if (-not $script:CodexRegistered) {
+            codex plugin marketplace add $CodexDir
+            if ($LASTEXITCODE -ne 0) { throw "Codex marketplace registration failed." }
+        }
+        codex plugin add agyrs@agyrs-local
+        if ($LASTEXITCODE -ne 0) { throw "Codex plugin installation failed." }
+    }
+}

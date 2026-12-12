@@ -7,32 +7,39 @@ use serde_json::{Map, Value};
 use std::path::Path;
 use std::sync::Arc;
 
-#[derive(Clone, Copy)]
-enum AnalyzeAction {
-    DiffImpact,
-    DepGraph,
-    AffectedTests,
-    SymbolRefs,
-    RepoMap,
-    PackContext,
-}
+macro_rules! static_actions {
+    ($($variant:ident: $name:literal => $handler:path),+ $(,)?) => {
+        pub const STATIC_ANALYZE_ACTIONS: &[&str] = &[$($name),+];
 
-impl AnalyzeAction {
-    fn parse(raw: &str) -> Option<Self> {
-        match raw {
-            "diff_impact" => Some(Self::DiffImpact),
-            "dep_graph" => Some(Self::DepGraph),
-            "affected_tests" => Some(Self::AffectedTests),
-            "symbol_refs" => Some(Self::SymbolRefs),
-            "repo_map" => Some(Self::RepoMap),
-            "pack_context" => Some(Self::PackContext),
-            _ => None,
+        #[derive(Clone, Copy)]
+        enum AnalyzeAction { $($variant),+ }
+
+        impl AnalyzeAction {
+            fn parse(raw: &str) -> Option<Self> {
+                match raw {
+                    $($name => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+
+            async fn run(self, args: Value, cwd: &Path, cfg: ToolRuntimeConfig, analyzer: Arc<dyn AstAnalyzer>) -> ToolOutput {
+                match self {
+                    $(Self::$variant => $handler(args, cwd, cfg, analyzer).await,)+
+                }
+            }
         }
-    }
+    };
 }
 
-const ALLOWED_ACTIONS: &str =
-    "diff_impact, dep_graph, affected_tests, symbol_refs, repo_map, pack_context";
+static_actions! {
+    DiffImpact: "diff_impact" => crate::run_diff_impact,
+    DepGraph: "dep_graph" => crate::run_dep_graph,
+    AffectedTests: "affected_tests" => crate::run_affected_tests_json,
+    SymbolRefs: "symbol_refs" => crate::run_symbol_refs,
+    RepoMap: "repo_map" => crate::run_repo_map,
+    PackContext: "pack_context" => crate::run_pack_context,
+    TaskContext: "task_context" => crate::task_context::run,
+}
 
 async fn dispatch_action(
     action: AnalyzeAction,
@@ -41,16 +48,7 @@ async fn dispatch_action(
     cfg: ToolRuntimeConfig,
     analyzer: Arc<dyn AstAnalyzer>,
 ) -> ToolOutput {
-    let mut output = match action {
-        AnalyzeAction::DiffImpact => crate::run_diff_impact(args, cwd, cfg, analyzer).await,
-        AnalyzeAction::DepGraph => crate::run_dep_graph(args, cwd, cfg, analyzer).await,
-        AnalyzeAction::AffectedTests => {
-            crate::run_affected_tests_json(args, cwd, cfg, analyzer).await
-        }
-        AnalyzeAction::SymbolRefs => crate::run_symbol_refs(args, cwd, cfg, analyzer).await,
-        AnalyzeAction::RepoMap => crate::run_repo_map(args, cwd, cfg, analyzer).await,
-        AnalyzeAction::PackContext => crate::run_pack_context(args, cwd, cfg, analyzer).await,
-    };
+    let mut output = action.run(args, cwd, cfg, analyzer).await;
     if !output.is_error {
         let header = output.text.lines().next().unwrap_or_default();
         let partial = header.contains("capped at ")
@@ -105,25 +103,26 @@ fn has_analyze_budget_truncation(text: &str, inline_max_bytes: usize) -> bool {
 }
 
 fn parse_action_and_strip(args: Value) -> Result<(AnalyzeAction, Map<String, Value>), ToolOutput> {
+    let allowed = STATIC_ANALYZE_ACTIONS.join(", ");
     let Value::Object(mut map) = args else {
         return Err(ToolOutput::err(format!(
-            "Error: 'analyze' arguments must be a JSON object with 'action' ({ALLOWED_ACTIONS})."
+            "Error: 'analyze' arguments must be a JSON object with 'action' ({allowed})."
         )));
     };
     let action = match map.remove("action") {
         None | Some(Value::Null) => {
             return Err(ToolOutput::err(format!(
-                "Error: missing required 'action' string (allowed: {ALLOWED_ACTIONS})."
+                "Error: missing required 'action' string (allowed: {allowed})."
             )));
         }
         Some(Value::String(raw)) => AnalyzeAction::parse(&raw).ok_or_else(|| {
             ToolOutput::err(format!(
-                "Error: unsupported 'action' {raw:?} (allowed: {ALLOWED_ACTIONS})."
+                "Error: unsupported 'action' {raw:?} (allowed: {allowed})."
             ))
         })?,
         Some(other) => {
             return Err(ToolOutput::err(format!(
-                "Error: 'action' must be a string (allowed: {ALLOWED_ACTIONS}; got {other})."
+                "Error: 'action' must be a string (allowed: {allowed}; got {other})."
             )));
         }
     };

@@ -27,6 +27,7 @@ struct Snapshot {
     path: PathBuf,
     rev: String,
     source: Arc<str>,
+    delivered: Vec<(usize, usize)>,
     created: Instant,
 }
 
@@ -38,10 +39,46 @@ impl Snapshot {
 
 static RECENT: Mutex<VecDeque<Snapshot>> = Mutex::new(VecDeque::new());
 
-pub(super) fn remember(root: &Path, session: &str, path: &Path, rev: &str, source: Arc<str>) {
+pub(super) fn delivered(root: &Path, session: &str, path: &Path, rev: &str) -> Vec<(usize, usize)> {
+    RECENT
+        .lock()
+        .iter()
+        .find(|entry| entry.matches(root, session, path, rev) && entry.created.elapsed() <= TTL)
+        .map(|entry| entry.delivered.clone())
+        .unwrap_or_default()
+}
+
+pub(super) fn remember(
+    root: &Path,
+    session: &str,
+    path: &Path,
+    rev: &str,
+    source: Arc<str>,
+    mut ranges: Vec<(usize, usize)>,
+) {
     let mut history = RECENT.lock();
-    history
-        .retain(|entry| entry.created.elapsed() <= TTL && !entry.matches(root, session, path, rev));
+    history.retain(|entry| {
+        if entry.created.elapsed() > TTL {
+            return false;
+        }
+        if entry.matches(root, session, path, rev) {
+            ranges.extend_from_slice(&entry.delivered);
+            return false;
+        }
+        true
+    });
+    ranges.sort_unstable();
+    let mut delivered: Vec<(usize, usize)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = delivered.last_mut()
+            && start <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(end);
+        } else {
+            delivered.push((start, end));
+        }
+    }
+    delivered.truncate(128);
     let mut size = history
         .iter()
         .map(|entry| entry.source.len())
@@ -59,6 +96,7 @@ pub(super) fn remember(root: &Path, session: &str, path: &Path, rev: &str, sourc
         path: path.to_owned(),
         rev: rev.to_owned(),
         source,
+        delivered,
         created: Instant::now(),
     });
 }
@@ -277,7 +315,7 @@ pub(super) fn compare(
         )
     };
     let output = page(request, &rev, &text, complete, bytes, chars)?;
-    remember(root, session, &path, &rev, Arc::from(current));
+    remember(root, session, &path, &rev, Arc::from(current), Vec::new());
     Ok((output, path, rev))
 }
 
@@ -292,7 +330,7 @@ mod tests {
         let source = "fn previous() {}";
         let rev = content_rev(source);
         let session = "expired-session";
-        remember(root, session, &path, &rev, Arc::from(source));
+        remember(root, session, &path, &rev, Arc::from(source), Vec::new());
         let mut history = RECENT.lock();
         let entry = history
             .iter_mut()

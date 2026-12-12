@@ -14,6 +14,8 @@ fn parse_context_lines(raw: &str) -> Result<usize, String> {
 struct ReadCliArgs {
     #[arg(long)]
     since_rev: Option<String>,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_parser = parse_cli_bool)]
+    dedup: Option<bool>,
     #[arg(long)]
     session_id: Option<String>,
     #[arg(long)]
@@ -225,6 +227,7 @@ pub(super) async fn run_read_cli(
     }
     insert_opt(&mut payload, "encoding", encoding);
     insert_opt(&mut payload, "since_rev", cli.since_rev);
+    insert_opt(&mut payload, "dedup", cli.dedup);
     insert_opt(&mut payload, "session_id", cli.session_id);
     insert_opt(&mut payload, "skeleton_fallback", cli.skeleton_fallback);
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;

@@ -186,13 +186,6 @@ function parseWorkspaceMembers(cargoToml) {
   return [...m[1].matchAll(/"([^"]+)"/g)].map((x) => x[1]);
 }
 
-function parseWorkspaceVersion(cargoToml) {
-  const sec = cargoToml.match(/\[workspace\.package\]([\s\S]*?)(?:\n\[|$)/);
-  if (!sec) return null;
-  const vm = sec[1].match(/^\s*version\s*=\s*"([^"]+)"/m);
-  return vm ? vm[1] : null;
-}
-
 export function loadCargoMetadataDeps(rootDir = ROOT) {
   const raw = execFileSync(
     "cargo",
@@ -412,7 +405,7 @@ function parseTomlKeyValues(tomlText, sectionName) {
   for (const line of splitFileLines(tomlText)) {
     const trimmed = line.trim();
     if (!trimmed || trimmed.startsWith("#")) continue;
-    const header = trimmed.match(/^\[([^\]]+)\]$/);
+    const header = trimmed.match(/^\[([^\]]+)\]\s*(?:#.*)?$/);
     if (header) {
       inSection = header[1].trim() === sectionName;
       continue;
@@ -751,7 +744,7 @@ function extractProdEntriesFrom(rawText, strippedText) {
 // ---------------------------------------------------------------------------
 // 1. Root constitution, rule size limits, forbidden shadow docs, version sync
 // ---------------------------------------------------------------------------
-function checkDocsAndManifests(members) {
+function checkDocsAndManifests(rootCargo) {
   const agentsPath = path.join(ROOT, "AGENTS.md");
   if (!fs.existsSync(agentsPath)) {
     addError(
@@ -796,8 +789,8 @@ function checkDocsAndManifests(members) {
     }
   }
 
-  const rootCargo = readUtf8(path.join(ROOT, "Cargo.toml"));
-  const wsVersion = parseWorkspaceVersion(rootCargo);
+  const version = parseTomlKeyValues(rootCargo, "workspace.package").get("version");
+  const wsVersion = version?.match(/^"([^"]+)"$/)?.[1] ?? null;
   const pluginJson = JSON.parse(readUtf8(path.join(ROOT, "plugin", "plugin.json")));
   if (pluginJson.name !== "agyrs") {
     addError(
@@ -1792,6 +1785,20 @@ function assertExactStringSet(rule, location, actualIterable, expectedIterable, 
   }
 }
 
+export function parseAnalyzeActions(dispatchSrc, codeToolsSrc) {
+  const dispatch = stripRustLex(dispatchSrc, { maskStrings: false });
+  const tools = stripRustLex(codeToolsSrc, { maskStrings: false });
+  const rows = dispatch.match(/\bstatic_actions!\s*\{([^}]*)\}/)?.[1];
+  const adapters = tools.match(/\bstatic\s+ANALYZE_ACTIONS\b[^;]*?STATIC_ANALYZE_ACTIONS\s*,\s*&\[([^\]]*)\]/)?.[1];
+  if (!rows || !adapters || !/"action"\s*,\s*s_enum\s*\(\s*&ANALYZE_ACTIONS\s*,/.test(tools)) {
+    return [];
+  }
+  const actions = [...rows.matchAll(/:\s*"([a-z0-9_]+)"\s*=>/g)].map((match) => match[1]);
+  const extra = [...adapters.matchAll(/"([a-z0-9_]+)"/g)].map((match) => match[1]);
+  if (!actions.length || !extra.length || actions.length !== rows.split("=>").length - 1) return [];
+  return actions.concat(extra);
+}
+
 function loadRustSsot() {
   const coreLimitsRel = "crates/agyrs-core/src/limits.rs";
   const codeToolsRel = "crates/agyrs-mcp/src/tools.rs";
@@ -1863,20 +1870,6 @@ function loadRustSsot() {
     );
   }
 
-  const appEditMatch = appRegistrySrc.match(
-    /\bconst\s+EDIT_TOOLS:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/
-  );
-  const appEditTools = appEditMatch
-    ? [...appEditMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
-    : [];
-  if (appEditTools.length === 0) {
-    addError(
-      "SSOT_TOOLS_PARSE",
-      `Could not parse EDIT_TOOLS from ${appRegistryRel}`,
-      `Keep const EDIT_TOOLS in ${appRegistryRel} or update scripts/check-hygiene.mjs.`
-    );
-  }
-
   const codeEagerMatch = appRegistrySrc.match(/let\s+code\s*=\s*TOOL_SPECS[\s\S]*?default_eager:\s*([\s\S]*?)\n\s*\}\);/);
   const codeEager = codeEagerMatch
     ? [...codeEagerMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
@@ -1893,11 +1886,7 @@ function loadRustSsot() {
     );
   }
 
-  const defaultUnifiedShellTools = parseRustStringSlice(
-    appRegistrySrc,
-    "DEFAULT_UNIFIED_SHELL_TOOLS",
-    appRegistryRel
-  );
+  const defaultUnifiedShellTools = parseRustStringSlice(appRegistrySrc, "DEFAULT_UNIFIED_SHELL_TOOLS");
   if (!defaultUnifiedShellTools || defaultUnifiedShellTools.length === 0) {
     addError(
       "SSOT_TOOLS_PARSE",
@@ -1906,17 +1895,13 @@ function loadRustSsot() {
     );
   }
 
-  const analyzeActionMatch = stripRustLex(codeToolsSrc, { maskStrings: false }).match(
-    /fn\s+build_analyze_definition\b[\s\S]*?\(\s*"action"\s*,\s*s_enum\s*\(\s*&\[([\s\S]*?)\]/
-  );
-  const analyzeActions = analyzeActionMatch
-    ? [...analyzeActionMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
-    : [];
+  const dispatchSrc = getRsFile(path.join(ROOT, "crates", "agyrs-analyze", "src", "dispatch.rs")).raw;
+  const analyzeActions = parseAnalyzeActions(dispatchSrc, codeToolsSrc);
   if (analyzeActions.length === 0) {
     addError(
       "SSOT_TOOLS_PARSE",
       `Could not parse analyze action enum from ${codeToolsRel}`,
-      `Keep build_analyze_definition "action" s_enum(&[...]) in ${codeToolsRel} or update scripts/check-hygiene.mjs.`
+      `Keep static_actions! in dispatch.rs and s_enum(&ANALYZE_ACTIONS, ...) in ${codeToolsRel} or update parseAnalyzeActions.`
     );
   }
 
@@ -1928,14 +1913,13 @@ function loadRustSsot() {
     analyzeActions,
     shellTools,
     shellWriteTools,
-    appEditTools,
     defaultUnifiedShellTools: defaultUnifiedShellTools ?? [],
     codeEager,
     shellEager,
   };
 }
 
-function parseRustStringSlice(src, name, fileRel) {
+function parseRustStringSlice(src, name) {
   const re = new RegExp(`pub\\s+const\\s+${name}:\\s*&\\[&str\\]\\s*=\\s*&\\[([\\s\\S]*?)\\];`);
   const m = src.match(re);
   if (!m) return null;
@@ -1955,21 +1939,8 @@ export function checkCliOnlyToolsLockstep(ipcOnlyCodeTools, psCliOnlyTools) {
   ];
 }
 
-export function checkReadOnlyAndEditToolsLockstep(
-  codeWriteTools,
-  shellWriteTools,
-  appEditTools,
-  psReadOnlyDeniedTools
-) {
+export function checkReadOnlyToolsLockstep(codeWriteTools, shellWriteTools, psReadOnlyDeniedTools) {
   const issues = [];
-  const editDiff = diffSets(appEditTools, codeWriteTools);
-  if (!editDiff.ok) {
-    issues.push({
-      rule: "EDIT_TOOLS_DRIFT",
-      location: `crates/agyrs-app/src/registry.rs EDIT_TOOLS disagrees with TOOL_SPECS read_only == false (${formatSetDiff(editDiff)})`,
-      fix: "Align EDIT_TOOLS in crates/agyrs-app/src/registry.rs with every read_only == false tool in crates/agyrs-mcp/src/tools.rs TOOL_SPECS.",
-    });
-  }
   const expectedDenied = [...codeWriteTools, ...shellWriteTools];
   const deniedDiff = diffSets(psReadOnlyDeniedTools, expectedDenied);
   if (!deniedDiff.ok) {
@@ -2166,10 +2137,6 @@ export function checkWorkspaceRootsLockstep(protocolSrc, toolsSrc, sessionSrc = 
   return issues;
 }
 
-function escapeRegExp(text) {
-  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
 function extractBalancedBraceBlock(src, openBraceIdx) {
   const n = src.length;
   if (openBraceIdx < 0 || openBraceIdx >= n || src[openBraceIdx] !== "{") return null;
@@ -2200,7 +2167,7 @@ export function checkAnalyzeActionLockstep(analyzeActions, ruleEntries, registry
     issues.push({
       rule: "ANALYZE_ACTION_LOCKSTEP",
       location: "crates/agyrs-mcp/src/tools.rs analyze action list is empty",
-      fix: "Populate build_analyze_definition \"action\" s_enum(&[...]) in crates/agyrs-mcp/src/tools.rs.",
+      fix: "Check the static_actions! registry and the ANALYZE_ACTIONS schema binding.",
     });
     return issues;
   }
@@ -2211,22 +2178,12 @@ export function checkAnalyzeActionLockstep(analyzeActions, ruleEntries, registry
   for (const entry of ruleEntries ?? []) {
     const rel = entry?.rel ?? "<rule>";
     const text = entry?.text ?? "";
-    const analyzeScopes = [...text.matchAll(/`?analyze`?\s*\(([^)]+)\)/g)].map((m) => m[1]);
-    const analyzeScopeText = analyzeScopes.join("\n");
-
-    for (const action of analyzeActions) {
-      const escaped = escapeRegExp(action);
-      const inScope = analyzeScopeText
-        ? new RegExp(`\\b${escaped}\\b`).test(analyzeScopeText)
-        : false;
-      const inBackticks = new RegExp(`\`${escaped}\``).test(text);
-      if (!inScope && !inBackticks) {
-        issues.push({
-          rule: "ANALYZE_ACTION_LOCKSTEP",
-          location: `${rel} does not list analyze action '${action}'`,
-          fix: `List '${action}' under the \`analyze\` action summary in ${rel}.`,
-        });
-      }
+    if (!analyzeActions.includes("task_context") || !/`analyze`.*`task_context`/.test(text)) {
+      issues.push({
+        rule: "ANALYZE_ACTION_LOCKSTEP",
+        location: `${rel} needs a registered analyze action 'task_context' for navigation`,
+        fix: "Keep the default `analyze` action `task_context` in the schema and routing rules.",
+      });
     }
 
     const lines = splitFileLines(text);
@@ -2259,6 +2216,11 @@ export function checkAnalyzeActionLockstep(analyzeActions, ruleEntries, registry
     });
   } else {
     const analyzeKeyToAction = new Map();
+    const sharedLookup = /\blet\s+&action\s*=\s*ANALYZE_ACTIONS\s*\.iter\(\)\s*\.find\(\|&&action\|\s*action\s*==\s*canonical\)\?/.test(movedBlock)
+      && /MovedHint::Analyze\s*\{\s*action\s*,/.test(movedBlock);
+    if (sharedLookup) {
+      for (const action of analyzeActions) analyzeKeyToAction.set(action, action);
+    }
     const cliOnlyKeys = new Set();
     const cliOnlyCliNames = new Set();
     const armRe =
@@ -2294,7 +2256,7 @@ export function checkAnalyzeActionLockstep(analyzeActions, ruleEntries, registry
         issues.push({
           rule: "ANALYZE_ACTION_LOCKSTEP",
           location: `crates/agyrs-app/src/registry.rs is missing MovedHint::Analyze mapping for '${action}'`,
-          fix: `Add "${action}" => Some(MovedHint::Analyze { ..., action: "${action}" }) in crates/agyrs-app/src/registry.rs.`,
+          fix: `Route '${action}' through the shared ANALYZE_ACTIONS lookup in moved_tool_hint.`,
         });
       } else if (analyzeKeyToAction.get(action) !== action) {
         issues.push({
@@ -2335,8 +2297,8 @@ export function checkAnalyzeActionLockstep(analyzeActions, ruleEntries, registry
 
 export function checkAppBoolEnvLockstep(envFlagsSrc, prodSources) {
   const issues = [];
-  const appVars = parseRustStringSlice(envFlagsSrc, "APP_BOOL_ENV_VARS", "crates/agyrs-core/src/env_flags.rs");
-  const shellVars = parseRustStringSlice(envFlagsSrc, "SHELL_BOOL_ENV_VARS", "crates/agyrs-core/src/env_flags.rs");
+  const appVars = parseRustStringSlice(envFlagsSrc, "APP_BOOL_ENV_VARS");
+  const shellVars = parseRustStringSlice(envFlagsSrc, "SHELL_BOOL_ENV_VARS");
   if (!appVars || appVars.length === 0 || !shellVars || shellVars.length === 0) {
     issues.push({
       rule: "APP_BOOL_ENV_LOCKSTEP",
@@ -2840,12 +2802,7 @@ function checkReachableExitsAndProvenance(ssot) {
     );
     if (psReadOnlyDenied) {
       addIssues(
-        checkReadOnlyAndEditToolsLockstep(
-          ssot.codeWriteTools,
-          ssot.shellWriteTools,
-          ssot.appEditTools,
-          psReadOnlyDenied
-        )
+        checkReadOnlyToolsLockstep(ssot.codeWriteTools, ssot.shellWriteTools, psReadOnlyDenied)
       );
     }
 
@@ -3452,7 +3409,7 @@ function runCli() {
   const members = parseWorkspaceMembers(rootCargo);
   const managedDocFiles = getManagedDocFiles();
   const rustSsot = loadRustSsot();
-  checkDocsAndManifests(members);
+  checkDocsAndManifests(rootCargo);
   checkMarkdownLinksAndSpecs(managedDocFiles);
   checkCratesAndRustHygiene(members, rootCargo);
   checkWindowsScripts();

@@ -269,6 +269,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
         &[
             ("cwd", "--cwd"),
             ("slices", "--json-stdin"),
+            ("dedup", "--dedup"),
             ("session_id", "--session-id"),
             ("since_rev", "--since-rev"),
             ("encoding", "--encoding"),
@@ -356,6 +357,8 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
         &analyze,
         &[
             ("action", "--action"),
+            ("query", "--query"),
+            ("since_rev", "--since-rev"),
             ("cwd", "--cwd"),
             ("paths", "--path"),
             ("path", "--path"),
@@ -677,6 +680,23 @@ fn tool_needs_workspace_roots_covers_every_root_consuming_tool_and_aligns_with_s
                 spec.name
             );
         }
+    }
+}
+
+#[test]
+fn analyze_actions_match_the_static_dispatcher_and_lsp_adapters() {
+    let schema = registered_schema_by_name("analyze");
+    let actions = schema["properties"]["action"]["enum"].as_array().unwrap();
+    let help = subcommand_help_text("analyze").unwrap();
+    let expected = agyrs_analyze::STATIC_ANALYZE_ACTIONS
+        .iter()
+        .copied()
+        .chain(["diagnostics", "semantic_refs"])
+        .collect::<BTreeSet<_>>();
+    assert_eq!(actions.len(), expected.len());
+    for action in expected {
+        assert!(actions.iter().any(|name| name == action), "{action}");
+        assert!(help.contains(action), "{action}");
     }
 }
 

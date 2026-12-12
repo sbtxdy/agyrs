@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Install or sync the Windows agyrs Antigravity plugin.
+    Sync Antigravity, the local Codex marketplace, or both from one Windows build.
 .DESCRIPTION
     Hot-swap bin/agyrs.exe, render mcp_config.json and hooks.json, and sync skills and routing rules.
     -SkipShell selects the code profile. -Verify checks an existing install.
@@ -25,7 +25,11 @@ param(
     [switch]$ForceRules,
     [switch]$NoReload,
     [switch]$DryRun,
-    [switch]$Verify
+    [switch]$Verify,
+    [ValidateSet("Antigravity", "Codex", "All")]
+    [string]$HostTarget = "Antigravity",
+    [string]$CodexDir = "",
+    [switch]$InstallCodex
 )
 
 Set-StrictMode -Version Latest
@@ -137,6 +141,20 @@ $TargetRulesDir = Join-Path $PluginDir "rules"
 $TargetRulesManifest = Join-Path $PluginDir ".rules-sha256"
 $TargetInstallManifest = Join-Path $PluginDir ".install-manifest.json"
 $VerifyScriptPath = Join-Path $PSScriptRoot "verify-install.mjs"
+
+if ($HostTarget -ne "Antigravity") {
+    if (-not $CodexDir) { $CodexDir = Join-Path (Split-Path $RepoRoot -Parent) "agyrs-codex" }
+    $CodexDir = Resolve-CallerAbsolutePath -InputPath $CodexDir -BaseDir $CallerCwd
+    if ($SkipShell -or $SkipSkills) { throw "Codex requires the full plugin. Use -HostTarget Antigravity for partial sync." }
+    . (Join-Path $PSScriptRoot "sync-codex.ps1")
+    Test-CodexDestination
+    if ($Verify -or $DryRun) {
+        Sync-CodexMarketplace
+        if ($HostTarget -eq "Codex") { return }
+    }
+} elseif ($InstallCodex -or $CodexDir) {
+    throw "Select -HostTarget Codex or All to use Codex options."
+}
 
 if ($Verify) {
     if (-not (Test-Path -LiteralPath $VerifyScriptPath -PathType Leaf)) {
@@ -1032,7 +1050,7 @@ if ($SkipShell -and ($ExplicitScrubEnv -or $ExplicitPreserveEnv)) {
 }
 $DefaultGitBash = "C:\Program Files\Git\usr\bin\bash.exe"
 $template = Get-Content -LiteralPath $SourceMcpTemplate -Raw -Encoding UTF8 | ConvertFrom-Json
-$existingConfig = if (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf) {
+$existingConfig = if ($HostTarget -ne "Codex" -and (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf)) {
     $existingJson = Get-Content -LiteralPath $TargetMcpConfig -Raw -Encoding UTF8
     $existingJson | ConvertFrom-Json
 }
@@ -1218,6 +1236,10 @@ try {
     $pluginVersion = (Get-Content -LiteralPath $SourceManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
     if ($LASTEXITCODE -ne 0 -or $candidateVersion.Trim() -ne "agyrs $pluginVersion") {
         throw "The candidate binary version does not match plugin.json ($pluginVersion)."
+    }
+    if ($HostTarget -eq "Codex") {
+        Sync-CodexMarketplace
+        return
     }
     # The profile flag is specific to the unified host. An older code-only image must fail here.
     $probeArgs = @("--profile", $candidateSelection.Profile)
@@ -1454,6 +1476,7 @@ try {
         }
     }
 
+    if ($HostTarget -eq "All") { Sync-CodexMarketplace }
     Write-Host "Plugin sync completed cleanly." -ForegroundColor Green
 } finally {
     Pop-Location

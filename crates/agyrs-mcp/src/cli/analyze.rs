@@ -1,4 +1,4 @@
-//! `agyrs analyze` CLI subcommand adapter (unified 8-action AST/LSP analysis dispatcher).
+//! `agyrs analyze` CLI subcommand adapter.
 
 use super::clap_args::{
     CommonClapArgs, DefFileArg, ExcludeTestsArg, GitDiffSeedArgs, MaxFilesArg, MaxResultsArg,
@@ -16,31 +16,21 @@ use super::pack::PackFlags;
 use super::refs::RefsFlags;
 use super::repo_map::RepoMapFlags;
 use super::semantic_refs::SemanticRefsFlags;
+use crate::tools::ANALYZE_ACTIONS;
 use agyrs_analyze::run_analyze;
 use agyrs_outline::TreeSitterAstAnalyzer;
 use clap::{FromArgMatches, Parser};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
-const ALLOWED_ANALYZE_ACTIONS: &[&str] = &[
-    "diff_impact",
-    "dep_graph",
-    "affected_tests",
-    "symbol_refs",
-    "repo_map",
-    "pack_context",
-    "diagnostics",
-    "semantic_refs",
-];
-
 fn parse_action_flag(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
-    if ALLOWED_ANALYZE_ACTIONS.contains(&trimmed) {
+    if ANALYZE_ACTIONS.contains(&trimmed) {
         Ok(trimmed.to_owned())
     } else {
         Err(format!(
             "invalid action '{trimmed}' for `analyze` (supported: {}).",
-            ALLOWED_ANALYZE_ACTIONS.join(", ")
+            ANALYZE_ACTIONS.join(", ")
         ))
     }
 }
@@ -49,6 +39,10 @@ fn parse_action_flag(raw: &str) -> Result<String, String> {
 struct AnalyzeCliArgs {
     #[arg(long, value_parser = parse_action_flag)]
     action: Option<String>,
+    #[arg(long)]
+    query: Option<String>,
+    #[arg(long)]
+    since_rev: Option<String>,
     #[command(flatten)]
     path_flags: PathFlagsArgs,
     #[command(flatten)]
@@ -110,6 +104,8 @@ fn parse_analyze_cli(args: &[String]) -> Result<Option<ParsedAnalyzeCli>, CliOut
     }
 
     let mut overrides = Map::new();
+    insert_opt(&mut overrides, "query", cli.query);
+    insert_opt(&mut overrides, "since_rev", cli.since_rev);
     cli.git.insert_into_payload(&mut overrides);
     insert_opt(
         &mut overrides,
@@ -251,6 +247,24 @@ mod tests {
         .await
         .expect("json stdin ok");
         assert_eq!(json_out.exit_code, 0, "stderr={}", json_out.stderr);
+        let context = run_analyze_cli(
+            &vec_s(&[
+                "task_context",
+                "--query",
+                "helper",
+                "--no-ipc",
+                "--cwd",
+                &cwd,
+            ]),
+            None,
+        )
+        .await
+        .expect("task_context flag mode");
+        assert!(
+            context.stdout.contains("caller -> helper"),
+            "{}",
+            context.stdout
+        );
         assert!(
             json_out.stdout.contains("src/lib.rs"),
             "{}",

@@ -219,14 +219,6 @@ impl UnifiedSession {
         self.sync_hook_policy_for_roots(&restored);
         true
     }
-
-    fn has_code(&self) -> bool {
-        !self.registry.code_names().is_empty()
-    }
-
-    fn has_shell(&self) -> bool {
-        !self.registry.shell_filter().enabled_tools().is_empty()
-    }
 }
 
 impl McpHandler for UnifiedSession {
@@ -266,7 +258,7 @@ impl McpHandler for UnifiedSession {
         Some(&self.tools_json_pair().1)
     }
     fn instructions(&self) -> Option<Cow<'_, str>> {
-        if !self.has_code() {
+        if !self.registry.has_code() {
             return Some(crate::guides::shell_instructions_for(
                 &self.registry.shell_filter(),
             ));
@@ -296,7 +288,7 @@ impl McpHandler for UnifiedSession {
                 code_tools.join(", ")
             )
         };
-        if !self.has_shell() {
+        if !self.registry.has_shell() {
             return Some(Cow::Owned(format!("{code_prefix}{prompt_hint}")));
         }
         let shell_hint = crate::guides::shell_instructions_for(&self.registry.shell_filter());
@@ -308,6 +300,7 @@ impl McpHandler for UnifiedSession {
     fn initialize_capabilities(&self) -> Value {
         let has_guides = !crate::guides::enabled_prompt_names(&self.registry).is_empty();
         let shell_caps = self
+            .registry
             .has_shell()
             .then(|| self.shell.initialize_capabilities());
         build_unified_capabilities(has_guides, self.worker_mode, shell_caps)
@@ -587,7 +580,7 @@ where
         let initial_roots = session.roots_rx.borrow().clone();
         session.sync_hook_policy_for_roots(&initial_roots);
     }
-    let listener = if session.has_code()
+    let listener = if session.registry.has_code()
         && let Some(mut options) = ipc_options
     {
         if options.plugin_root.is_none() {

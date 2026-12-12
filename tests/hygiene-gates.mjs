@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   checkAnalyzeActionLockstep,
+  parseAnalyzeActions,
   checkAppBoolEnvLockstep,
   checkCliOnlyToolsLockstep,
   checkCrateDependencyBoundaries,
@@ -572,17 +573,16 @@ test("STALE_EMBEDDED_DOC catches broken help escapes, after-commit format docs, 
   assert.ok(issues.every((i) => i.rule === "STALE_EMBEDDED_DOC"));
 });
 
-test("ANALYZE_ACTION_LOCKSTEP passes on synced rules/sources and catches missing actions, legacy CLI hints, CliOnly registry arms, and missing session hints", () => {
-  const actions = [
-    "diff_impact",
-    "dep_graph",
-    "affected_tests",
-    "symbol_refs",
-    "repo_map",
-    "pack_context",
-    "diagnostics",
-    "semantic_refs",
-  ];
+test("analyze registry reads static and adapter actions only when bound to the schema", () => {
+  const dispatch = 'static_actions! { Task: "task_context" => crate::run, }';
+  const tools = 'pub static ANALYZE_ACTIONS: LazyLock<Vec<&str>> = LazyLock::new(|| [agyrs_analyze::STATIC_ANALYZE_ACTIONS, &["diagnostics"]].concat());\n("action", s_enum(&ANALYZE_ACTIONS, "Action"))';
+  assert.deepEqual(parseAnalyzeActions(dispatch, tools), ["task_context", "diagnostics"]);
+  assert.deepEqual(parseAnalyzeActions(dispatch, tools.replace("s_enum(&ANALYZE_ACTIONS", "s_enum(&OLD")), []);
+  assert.deepEqual(parseAnalyzeActions("", tools), []);
+});
+
+test("ANALYZE_ACTION_LOCKSTEP requires only the navigation route in rules and checks all registry and session hints", () => {
+  const actions = ["task_context", "diagnostics"];
   const realWinRule = fs.readFileSync(
     path.join(REPO_ROOT, "plugin", "rules", "AGENTS.windows.md"),
     "utf8"
@@ -617,12 +617,21 @@ test("ANALYZE_ACTION_LOCKSTEP passes on synced rules/sources and catches missing
     checkAnalyzeActionLockstep(actions, goodRules, goodRegistry, goodSessionHelpers),
     []
   );
+  const sharedRegistry = fs.readFileSync(
+    path.join(REPO_ROOT, "crates", "agyrs-app", "src", "registry.rs"), "utf8"
+  );
+  assert.deepEqual(checkAnalyzeActionLockstep(actions, goodRules, sharedRegistry, goodSessionHelpers), []);
+  const disconnected = sharedRegistry.replaceAll("ANALYZE_ACTIONS", "OTHER_ACTIONS");
+  assert.ok(checkAnalyzeActionLockstep(actions, goodRules, disconnected, goodSessionHelpers)
+    .some((issue) => issue.location.includes("task_context")));
 
-  // Rule missing an action (also ensures trailing "file-lock diagnostics." does not mask missing `diagnostics`).
+  assert.deepEqual(checkAnalyzeActionLockstep(
+    actions, [{ text: "Use `analyze` action `task_context`." }], goodRegistry, goodSessionHelpers
+  ), []);
   const missingActionIssues = checkAnalyzeActionLockstep(
     actions,
     [
-      { rel: "plugin/rules/AGENTS.windows.md", text: realWinRule.replace(", `diagnostics`", "") },
+      { rel: "plugin/rules/AGENTS.windows.md", text: realWinRule.replace("`task_context`", "`diagnostics`") },
       goodRules[1],
     ],
     goodRegistry,
@@ -633,7 +642,7 @@ test("ANALYZE_ACTION_LOCKSTEP passes on synced rules/sources and catches missing
       (i) =>
         i.rule === "ANALYZE_ACTION_LOCKSTEP" &&
         i.location.includes("AGENTS.windows.md") &&
-        i.location.includes("diagnostics")
+        i.location.includes("task_context")
     ),
     JSON.stringify(missingActionIssues)
   );
@@ -645,7 +654,7 @@ test("ANALYZE_ACTION_LOCKSTEP passes on synced rules/sources and catches missing
       goodRules[0],
       {
         rel: "plugin/rules/AGENTS.windows-code.md",
-        text: realCodeRule.replace("run `agyrs lsp`", "run `agyrs diagnostics|semantic-refs|lsp`"),
+        text: `${realCodeRule}\nRun \`agyrs diagnostics|semantic-refs|lsp\`.`,
       },
     ],
     goodRegistry,

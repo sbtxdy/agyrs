@@ -23,6 +23,35 @@ fn warm() -> ToolRuntimeConfig {
 }
 
 #[tokio::test]
+async fn symbol_prefers_implementation_but_preserves_exact_test_lookups() {
+    let workspace = TempWorkspace::new("symbol-implementation");
+    workspace.write_file("src/a/tests.rs", "fn log_read_paging() {}\n");
+    workspace.write_file("src/b.rs", "fn read_log_page() {}\n");
+    workspace.write_file("src/paging.rs", "fn flush() {}\n");
+    for config in [ToolRuntimeConfig::default(), warm()] {
+        for (pattern, exclude, expected) in [
+            ("log read", false, "read_log_page"),
+            ("paging", false, "log_read_paging"),
+            ("log_read_paging", false, "fn log_read_paging"),
+            ("log read", true, "read_log_page"),
+        ] {
+            let args =
+                json!({"queries":[{"type":"symbol","pattern":pattern,"exclude_tests":exclude}]});
+            let result = search(&workspace, args, config).await;
+            let top = result.text.lines().find(|line| line.contains(": fn "));
+            assert!(
+                top.is_some_and(|hit| hit.ends_with(expected)),
+                "{}",
+                result.text
+            );
+            if exclude {
+                assert!(!result.text.contains("tests.rs"), "{}", result.text);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn symbol_word_boundaries_docs_paths_and_ast_children_match_cold_and_warm() {
     let workspace = TempWorkspace::new("symbol-cold-warm");
     workspace.write_file(

@@ -1,4 +1,4 @@
-//! High-level static code analysis tools (`diff_impact`, `dep_graph`, `affected_tests`, `symbol_refs`, `repo_map`, and `pack_context`).
+//! High-level static code analysis tools.
 
 mod affected_tests;
 mod dep_graph;
@@ -8,6 +8,7 @@ pub mod inspection;
 mod pack;
 mod refs;
 mod repo_map;
+mod task_context;
 pub mod trace;
 mod workspace_io;
 
@@ -23,6 +24,7 @@ pub use diff_impact::{
     WorktreeEvidence, capture_worktree_evidence, parse_diff_impact_from_json, run_diff_impact,
     run_diff_impact_request,
 };
+pub use dispatch::STATIC_ANALYZE_ACTIONS;
 pub use pack::{
     DEFAULT_PACK_FILES, MAX_PACK_FILES, MIN_PACK_FILES, PackCompressMode, PackRequest,
     parse_pack_compress_mode, parse_pack_from_json, run_pack_context, run_pack_context_request,
@@ -155,7 +157,7 @@ pub async fn run_affected_tests_request_with_budget(
     .await
 }
 
-/// Unified `analyze` action entrypoint dispatching all 6 static analysis engines with optional large-result spill.
+/// Unified `analyze` action entrypoint with optional large-result spill.
 pub async fn run_analyze(
     args: serde_json::Value,
     cwd: &std::path::Path,
