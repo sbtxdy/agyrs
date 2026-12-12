@@ -1,0 +1,589 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+  ROOT,
+  addError,
+  addIssues,
+  toPosix,
+  readUtf8,
+  getRsFile,
+  getSrcRsFiles,
+  splitFileLines,
+  countLines,
+  walkFiles,
+} from "./source.mjs";
+import { parseTomlKeyValues } from "./rust.mjs";
+import { checkRequiredRegressionTests, checkEnforcedNonGoals } from "./regressions.mjs";
+
+const MAX_AGENTS_LINES = 150;
+const MAX_NON_GOALS_LINES = 120;
+const MAX_RULE_BYTES = 24_000;
+
+const ALLOWED_ROOT_DOCS = new Set([
+  "AGENTS.md",
+  "CHANGELOG.md",
+  "CONTRIBUTING.md",
+  "README.md",
+  "README.zh-CN.md",
+  "SECURITY.md",
+]);
+const FORBIDDEN_WORKSPACE_DIRS = ["plans", "archives", "specs/changes"];
+
+// ---------------------------------------------------------------------------
+// 1. Root constitution, rule size limits, forbidden shadow docs, version sync
+// ---------------------------------------------------------------------------
+export function checkDocsAndManifests(rootCargo) {
+  const agentsPath = path.join(ROOT, "AGENTS.md");
+  if (!fs.existsSync(agentsPath)) {
+    addError(
+      "CONSTITUTION",
+      "AGENTS.md missing",
+      "Create root AGENTS.md (<= 150 lines) with navigation table and core rules."
+    );
+  } else {
+    const text = readUtf8(agentsPath);
+    const lineCount = countLines(text);
+    const byteSize = Buffer.byteLength(text, "utf8");
+    if (lineCount > MAX_AGENTS_LINES) {
+      addError(
+        "CONSTITUTION_LINES",
+        `AGENTS.md has ${lineCount} lines (limit ${MAX_AGENTS_LINES})`,
+        "Keep AGENTS.md concise (<= 150 lines) by retaining only irreducible rules and spec links."
+      );
+    }
+    if (byteSize >= MAX_RULE_BYTES) {
+      addError(
+        "RULE_SIZE_CAP",
+        `AGENTS.md is ${byteSize} bytes (limit < ${MAX_RULE_BYTES})`,
+        "Trim AGENTS.md below 24,000 bytes to prevent host truncation."
+      );
+    }
+  }
+
+  addIssues(checkRootMarkdownAllowlist(ROOT));
+
+  addIssues(checkForbiddenPlanArchiveDirs(ROOT));
+
+  for (const dirName of ["plugin", "skills"]) {
+    for (const md of walkFiles(path.join(ROOT, dirName), (_, name) => name.endsWith(".md"))) {
+      const sz = fs.statSync(md).size;
+      if (sz >= MAX_RULE_BYTES) {
+        addError(
+          "RULE_SIZE_CAP",
+          `${toPosix(md)} is ${sz} bytes (limit < ${MAX_RULE_BYTES})`,
+          "Shorten or split reference details so each rule/skill file stays under 24,000 bytes."
+        );
+      }
+    }
+  }
+
+  const version = parseTomlKeyValues(rootCargo, "workspace.package").get("version");
+  const wsVersion = version?.match(/^"([^"]+)"$/)?.[1] ?? null;
+  const pluginJson = JSON.parse(readUtf8(path.join(ROOT, "plugin", "plugin.json")));
+  if (pluginJson.name !== "agyrs") {
+    addError(
+      "PLUGIN_NAME_LOCK",
+      `plugin/plugin.json name is "${pluginJson.name}" (expected "agyrs")`,
+      'Keep "name": "agyrs" in plugin/plugin.json.'
+    );
+  }
+  if (!wsVersion || wsVersion !== pluginJson.version) {
+    addError(
+      "VERSION_LOCKSTEP",
+      `Cargo.toml (${wsVersion}) != plugin/plugin.json (${pluginJson.version})`,
+      "Update [workspace.package].version in Cargo.toml and version in plugin/plugin.json to match."
+    );
+  }
+
+  const nonGoalsPath = path.join(ROOT, "specs", "NON_GOALS.md");
+  if (!fs.existsSync(nonGoalsPath)) {
+    addError(
+      "NON_GOALS_MISSING",
+      "specs/NON_GOALS.md is missing",
+      `Create specs/NON_GOALS.md (<= ${MAX_NON_GOALS_LINES} lines) capturing irreducible non-goals and cross-module invariants.`
+    );
+  } else {
+    const text = readUtf8(nonGoalsPath);
+    const lineCount = countLines(text);
+    const byteSize = Buffer.byteLength(text, "utf8");
+    if (lineCount > MAX_NON_GOALS_LINES) {
+      addError(
+        "NON_GOALS_LINES",
+        `specs/NON_GOALS.md has ${lineCount} lines (limit ${MAX_NON_GOALS_LINES})`,
+        `Trim specs/NON_GOALS.md to <= ${MAX_NON_GOALS_LINES} lines; keep prose minimal and let tests/guards enforce code rules.`
+      );
+    }
+    if (byteSize >= MAX_RULE_BYTES) {
+      addError(
+        "RULE_SIZE_CAP",
+        `specs/NON_GOALS.md is ${byteSize} bytes (limit < ${MAX_RULE_BYTES})`,
+        "Trim specs/NON_GOALS.md below 24,000 bytes."
+      );
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Relative markdown link integrity, HTML media/logo & spec test anchors
+// ---------------------------------------------------------------------------
+function checkRelativeAssetPath(fromDir, rawUrl, rule, sourceLabel) {
+  const clean = rawUrl.split("#")[0].split("?")[0].trim();
+  if (!clean || /^(https?:|mailto:|data:)/i.test(clean)) return;
+  const target = path.resolve(fromDir, clean);
+  if (!fs.existsSync(target)) {
+    addError(
+      rule,
+      `${sourceLabel} -> (${rawUrl})`,
+      `Update or remove the broken relative reference in ${sourceLabel}.`
+    );
+  }
+}
+
+export function checkMarkdownLinksAndSpecs(managedDocFiles) {
+  for (const md of managedDocFiles) {
+    const text = readUtf8(md);
+    const rel = toPosix(md);
+    const mdDir = path.dirname(md);
+
+    for (const m of text.matchAll(/\[[^\]]+\]\(([^)]+)\)/g)) {
+      checkRelativeAssetPath(mdDir, m[1], "BROKEN_LINK", rel);
+    }
+    for (const m of text.matchAll(/<img\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
+      checkRelativeAssetPath(mdDir, m[1] ?? m[2] ?? "", "BROKEN_MEDIA_LINK", rel);
+    }
+    for (const m of text.matchAll(/<source\b[^>]*\bsrcset\s*=\s*(?:"([^"]+)"|'([^']+)')/gi)) {
+      const srcset = m[1] ?? m[2] ?? "";
+      for (const candidate of srcset.split(",")) {
+        const url = candidate.trim().split(/\s+/)[0];
+        if (url) {
+          checkRelativeAssetPath(mdDir, url, "BROKEN_MEDIA_LINK", rel);
+        }
+      }
+    }
+  }
+
+  const pluginJsonPath = path.join(ROOT, "plugin", "plugin.json");
+  if (fs.existsSync(pluginJsonPath)) {
+    const pluginJson = JSON.parse(readUtf8(pluginJsonPath));
+    const logo = typeof pluginJson.logo === "string" ? pluginJson.logo.trim() : "";
+    if (!logo) {
+      addError(
+        "BROKEN_PLUGIN_LOGO",
+        "plugin/plugin.json is missing a non-empty `logo` path",
+        'Set "logo" in plugin/plugin.json to a valid relative asset path (e.g. "assets/logo.svg").'
+      );
+    } else if (!/^(https?:|data:)/i.test(logo)) {
+      const logoTarget = path.resolve(path.dirname(pluginJsonPath), logo);
+      if (!fs.existsSync(logoTarget) || !fs.statSync(logoTarget).isFile()) {
+        addError(
+          "BROKEN_PLUGIN_LOGO",
+          `plugin/plugin.json logo -> (${logo})`,
+          `Ensure ${toPosix(logoTarget)} exists or update "logo" in plugin/plugin.json.`
+        );
+      }
+    }
+  }
+
+  checkRequiredRegressionTests();
+  checkEnforcedNonGoals();
+}
+
+export function checkRootMarkdownAllowlist(rootDir = ROOT) {
+  const issues = [];
+  if (!fs.existsSync(rootDir)) return issues;
+  for (const ent of fs.readdirSync(rootDir, { withFileTypes: true })) {
+    if (!ent.isFile() || !/\.md$/i.test(ent.name)) continue;
+    if (!ALLOWED_ROOT_DOCS.has(ent.name)) {
+      issues.push({
+        rule: "SHADOW_DOC",
+        location: `Unregistered root Markdown file ${ent.name} exists`,
+        fix: "Keep root Markdown limited to AGENTS.md, README*.md, CHANGELOG.md, CONTRIBUTING.md, and SECURITY.md; merge irreducible notes into AGENTS.md or specs/NON_GOALS.md and delete this file.",
+      });
+    }
+  }
+  return issues;
+}
+
+export function checkForbiddenPlanArchiveDirs(rootDir = ROOT) {
+  const issues = [];
+  for (const relDir of FORBIDDEN_WORKSPACE_DIRS) {
+    const full = path.join(rootDir, ...relDir.split("/"));
+    if (fs.existsSync(full)) {
+      issues.push({
+        rule: "FORBIDDEN_PLAN_ARCHIVE_DIR",
+        location: `Forbidden plan/archive directory ${relDir}/ exists`,
+        fix: `Keep living plans and archives out of git (git history is the archive); merge irreducible decisions into AGENTS.md or specs/NON_GOALS.md and remove ${relDir}/.`,
+      });
+    }
+  }
+  return issues;
+}
+
+// ---------------------------------------------------------------------------
+// 6. Orphan docs/scripts and stale doc patterns
+// ---------------------------------------------------------------------------
+export function checkOrphanDocsAndSpecs(rootDir, indexCorpus, agentsText = indexCorpus) {
+  const issues = [];
+  for (const dirName of ["docs", "specs"]) {
+    for (const docFile of walkFiles(path.join(rootDir, dirName), (_, n) => n.endsWith(".md"))) {
+      const rel = path.relative(rootDir, docFile).split(path.sep).join("/");
+      if (dirName === "specs") {
+        if (!agentsText.includes(rel)) {
+          issues.push({
+            rule: "ORPHAN_DOC",
+            location: `${rel} is not linked directly from root AGENTS.md`,
+            fix: "Link this spec directly from root AGENTS.md with high-trigger routing keywords, or delete it if obsolete.",
+          });
+        }
+      } else if (!indexCorpus.includes(rel)) {
+        issues.push({
+          rule: "ORPHAN_DOC",
+          location: `${rel} is not indexed in root AGENTS.md / README*.md / CONTRIBUTING.md`,
+          fix: "Either index this evergreen doc/spec from AGENTS.md (or README.md), or move one-off records to commit/PR notes and delete the file.",
+        });
+      }
+    }
+  }
+  return issues;
+}
+
+export function checkDocDriftAndOrphans(managedDocFiles) {
+  const textCache = new Map();
+  const readCached = (p) => {
+    let text = textCache.get(p);
+    if (text === undefined) {
+      text = readUtf8(p);
+      textCache.set(p, text);
+    }
+    return text;
+  };
+  const agentsPath = path.join(ROOT, "AGENTS.md");
+  const agentsText = fs.existsSync(agentsPath) ? readCached(agentsPath) : "";
+  const indexDocs = ["AGENTS.md", "README.md", "README.zh-CN.md", "CONTRIBUTING.md"]
+    .map((rel) => path.join(ROOT, rel))
+    .filter((p) => fs.existsSync(p));
+  const indexCorpus = indexDocs.map(readCached).join("\n");
+
+  // 6a. Every specs/*.md must be linked directly from AGENTS.md; docs/*.md must be indexed from root docs.
+  addIssues(checkOrphanDocsAndSpecs(ROOT, indexCorpus, agentsText));
+
+  // 6b. Every non-test script under scripts/ must be referenced outside itself and its paired test.
+  const scriptExts = /\.(?:mjs|ps1|sh|bash)$/i;
+  const isTestScript = (name) => /\.(?:test|spec)\.[a-z0-9]+$/i.test(name);
+  const allScripts = walkFiles(path.join(ROOT, "scripts"), (_, n) => scriptExts.test(n));
+  const isGuard = rel => rel === "scripts/check-hygiene.mjs" || rel.startsWith("scripts/hygiene/");
+
+  const refSources = [
+    ...managedDocFiles,
+    ...walkFiles(path.join(ROOT, ".github", "workflows"), (_, n) => /\.ya?ml$/i.test(n)),
+    ...walkFiles(path.join(ROOT, "tests"), (_, n) => /\.(?:m?js|ps1|sh)$/i.test(n)),
+    ...allScripts,
+  ];
+  const refEntries = refSources.map((p) => ({ rel: toPosix(p), text: readCached(p) }));
+
+  for (const scriptFile of allScripts) {
+    const base = path.basename(scriptFile);
+    if (isTestScript(base)) continue;
+    const rel = toPosix(scriptFile);
+    const stem = base.replace(scriptExts, "");
+    const pairedTestPrefix = `scripts/${stem}.test.`;
+    const pairedSpecPrefix = `scripts/${stem}.spec.`;
+    const referenced = refEntries.some(
+      (src) =>
+        src.rel !== rel &&
+        (!isGuard(src.rel) || rel.startsWith("scripts/hygiene/")) &&
+        !src.rel.startsWith(pairedTestPrefix) &&
+        !src.rel.startsWith(pairedSpecPrefix) &&
+        src.text.includes(base)
+    );
+    if (!referenced) {
+      addError(
+        "ORPHAN_SCRIPT",
+        `${rel} is not referenced by any doc, workflow, test suite, or other script`,
+        "Document and wire this script into docs/CI, or delete it (along with any paired test) if deprecated."
+      );
+    }
+  }
+
+  // 6c. Ratchet stale command/path patterns out of evergreen docs, SVGs, templates, scripts & issue templates.
+  const staleDocTargets = [
+    ...managedDocFiles.filter((p) => toPosix(p) !== "CHANGELOG.md"),
+    ...walkFiles(path.join(ROOT, "docs", "assets"), (_, n) => /\.svg$/i.test(n)),
+    ...walkFiles(path.join(ROOT, "plugin"), (_, n) => /\.json$/i.test(n)),
+    ...walkFiles(path.join(ROOT, "codex"), (_, n) => /\.(?:json|md)$/i.test(n)),
+    ...allScripts.filter((p) => !isGuard(toPosix(p))),
+    ...walkFiles(path.join(ROOT, ".github", "ISSUE_TEMPLATE"), (_, n) => /\.ya?ml$/i.test(n)),
+  ];
+
+  for (const targetFile of staleDocTargets) {
+    addIssues(checkDocDriftPatterns(toPosix(targetFile), readCached(targetFile)));
+  }
+
+  // 6d. Ratchet stale wording and formatting slips in embedded CLI help, MCP schema, and crate metadata.
+  const helpPath = path.join(ROOT, "crates", "agyrs-mcp", "src", "cli", "help.rs");
+  const toolsPath = path.join(ROOT, "crates", "agyrs-mcp", "src", "tools.rs");
+  const outlineCargoPath = path.join(ROOT, "crates", "agyrs-outline", "Cargo.toml");
+  if (fs.existsSync(helpPath) && fs.existsSync(toolsPath) && fs.existsSync(outlineCargoPath)) {
+    addIssues(
+      checkEmbeddedHelpAndSchemaDocs(
+        getRsFile(helpPath).raw,
+        getRsFile(toolsPath).raw,
+        readUtf8(outlineCargoPath)
+      )
+    );
+  }
+
+  const shellDocEntries = [];
+  const shellCargoPath = path.join(ROOT, "crates", "agyrs-shell", "Cargo.toml");
+  if (fs.existsSync(shellCargoPath)) {
+    shellDocEntries.push({ rel: "crates/agyrs-shell/Cargo.toml", text: readUtf8(shellCargoPath) });
+  }
+  const shellArchPath = path.join(ROOT, "crates", "agyrs-shell", "tests", "architecture.rs");
+  if (fs.existsSync(shellArchPath)) {
+    shellDocEntries.push({ rel: "crates/agyrs-shell/tests/architecture.rs", text: getRsFile(shellArchPath).raw });
+  }
+  const shellSrcDir = path.join(ROOT, "crates", "agyrs-shell", "src");
+  for (const f of getSrcRsFiles(shellSrcDir)) {
+    if (f.testOnly) continue;
+    shellDocEntries.push({ rel: f.rel, text: getRsFile(f.abs).raw });
+  }
+  addIssues(checkRetiredShellCliDocs(shellDocEntries));
+}
+
+const STALE_DOC_PATTERNS = [
+  {
+    re: /\bcargo\s+test\s+--test\s+(?:architecture|contract_snapshot)\b/,
+    fix: "Pass `-p agyrs-shell` (e.g. `cargo test -p agyrs-shell --test architecture`) so the command works from workspace root.",
+  },
+  {
+    re: /\bcargo\s+test(?:\s+-p\s+agyrs-shell)?\s+win32::/,
+    fix: "Win32 FFI unit tests live in `agyrs-win32`; use `cargo test -p agyrs-win32`.",
+  },
+  {
+    re: /Windows Shell MCP server \(agyrs-shell\)/,
+    fix: "Windows uses the unified `agyrs` MCP service (`Unified Windows MCP server (agyrs)`).",
+  },
+  {
+    re: /(?<![A-Za-z0-9_/-])`src\/win32\/`/,
+    fix: "Win32 FFI lives in `crates/agyrs-win32/src/win32/`, not `src/win32/`.",
+  },
+  {
+    re: /diagnostics.*re-enabled on MCP/i,
+    fix: "Diagnostics are CLI-only (`agyrs doctor|port-listeners|file-locks`); `-ShellTools` only accepts the 7 stateful shell MCP tools.",
+  },
+  {
+    re: /\b(?:agyrs-code(?!-intel)|AGENTS\.unix\.md|mcp_config\.unix\.template\.json|install-plugin\.sh|check\.sh|Claude Code|hookSpecificOutput)\b|Unix pipe(?:line)?s|agyrs-shell:\/\/logs\//i,
+    fix: "Remove references to retired Unix/macOS cross-platform artifacts (`agyrs-code`, `AGENTS.unix.md`, `install-plugin.sh`, `check.sh`, `Unix pipelines`), retired Claude Code hooks, and removed `agyrs-shell://logs/` resource templates.",
+  },
+  {
+    re: /(?:skills\/agyrs-(?:recon|atomic-refactor|cli|shell)|skill:\/\/agyrs-(?:recon|atomic-refactor|cli|shell)|\bagyrs-(?:recon|atomic-refactor|cli|shell)-guide)\b/i,
+    fix: "Replace retired skill path/URI/guide references (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`, `agyrs-shell`) with `agyrs-code-intel` / `agyrs-edit-shell`.",
+  },
+  {
+    re: /\bagyrs-(?:recon|atomic-refactor|cli)\b/i,
+    exclude: new Set(["scripts/sync-plugin.ps1", "scripts/verify-install.mjs"]),
+    fix: "Replace retired skill names (`agyrs-recon`, `agyrs-atomic-refactor`, `agyrs-cli`) with `agyrs-code-intel` / `agyrs-edit-shell`.",
+  },
+  {
+    re: /\b(?:wsl[-_]doctor|WSL\s*2)\b|--check-wsl\b/i,
+    fix: "WSL 2 runtime and `wsl-doctor` were removed; describe only the 3 Windows runtimes (Git Bash, PowerShell 7, Python) and 3 CLI diagnostics (`doctor`, `port-listeners`, `file-locks`).",
+  },
+  {
+    re: /`(?:port_listeners|file_locks)`/,
+    only: new Set(["README.md", "README.zh-CN.md"]),
+    fix: "Use CLI hyphenated diagnostic subcommand names (`agyrs doctor`, `port-listeners`, `file-locks`) in README tool tables instead of legacy underscore MCP names.",
+  },
+  {
+    re: /\b(?:syntaxCheck|expectedRev|output_encoding|case_insensitive|timeoutSec|maxChars|wordBoundary|outputMode|caseSensitive|dryRun|bestEffort|showDiff|rollbackOnVerifyFail|verifyTimeoutMs|maxVerifyChars|renameTo|endTarget|exportedOnly|withTests|withCallers|detectCycles|verifyCompact|tailLines|filterRegex)\b|\bverify\.cwd\b/,
+    fix: "Use v4 snake_case parameter names (`syntax_check`, `expected_rev`, `encoding`, `case_sensitive`, `verify_cwd`, `timeout_ms`, etc.) instead of retired v3 names.",
+  },
+  {
+    re: /\b3\s+(?:Eager|常驻)\s*\+\s*9\s+(?:Lazy|懒加载)\b/i,
+    exclude: new Set(["README.md", "README.zh-CN.md"]),
+    fix: "Default unified surface is 5 eager + 10 lazy (15 MCP tools, opt-in job_*).",
+  },
+  {
+    re: /\b5\s+(?:Eager|常驻)\s*\+\s*5\s+(?:Lazy|懒加载)|\b10\s+Default\b|默认\s*10\s*工具/i,
+    fix: "Use the current 15 default tools and host-specific eager split.",
+  },
+  {
+    re: /\bAll\s+12\s+MCP\s+tools\b/i,
+    only: new Set(["SECURITY.md"]),
+    fix: "Catalog has 19 MCP tools (15 default + 4 opt-in job_*).",
+  },
+  {
+    re: /\bIn-memory\s+caches\s+only\b/i,
+    only: new Set(["SECURITY.md"]),
+    fix: "Document private external PLUGIN_DATA persistence (index-cache, checkpoints, spill files, hook-state) instead of claiming in-memory only.",
+  },
+  {
+    re: /enable\s+`?AGYRS_SHELL_SCRUB_ENV=1`?\s+by\s+default/i,
+    only: new Set(["SECURITY.md"]),
+    fix: "Antigravity defaults to AGYRS_SHELL_SCRUB_ENV=0 (opt-in via -ScrubEnv); Codex sets it to 1.",
+  },
+  {
+    re: /\bagyrs\s+read\b[^\n]*(?:--start\b|--end\b|--symbol\b)/,
+    fix: "Use slice locators (`agyrs read <FILE>:N-M` or `<FILE>::<SYMBOL>`); `--start`/`--end`/`--symbol` do not exist.",
+  },
+  {
+    re: /\bstream:\s*"stdout"\s*\|\s*"stderr"\s*\|\s*"combined"/,
+    fix: '`log_read` stream enum is `"stdout" | "stderr" | "both"`, not `"combined"`.',
+  },
+  {
+    re: /# rev:<12hex>/,
+    fix: "`read_slices` emits `[rev:<12hex>, <N>L]` headers, not `# rev:<12hex>`.",
+  },
+  {
+    re: /\(`action`\s*\+\s*`target`(?:\s*\/\s*options)?\)/,
+    fix: "`analyze` uses `paths`/`symbol`/`focus` (strict closed schema with no `target` parameter).",
+  },
+  {
+    re: /\binline\s+UI\s+preview\b/i,
+    fix: "Remove retired MCP Apps UI preview wording (use `unified diff preview` instead).",
+  },
+];
+
+export function checkDocDriftPatterns(rel, text) {
+  const issues = [];
+  const lines = splitFileLines(text);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    for (const rule of STALE_DOC_PATTERNS) {
+      if (rule.exclude?.has(rel)) continue;
+      if (rule.only && !rule.only.has(rel)) continue;
+      if (rule.re.test(line)) {
+        issues.push({
+          rule: "STALE_DOC_REF",
+          location: `${rel}:${i + 1}: ${line.trim()}`,
+          fix: rule.fix,
+        });
+      }
+    }
+  }
+  return issues;
+}
+
+export function checkEmbeddedHelpAndSchemaDocs(helpSrc, toolsSrc, outlineCargoSrc) {
+  const issues = [];
+  const helpLines = splitFileLines(helpSrc);
+  for (let i = 0; i < helpLines.length; i += 1) {
+    const line = helpLines[i];
+    if (/\\n\\\\$/.test(line)) {
+      issues.push({
+        rule: "STALE_EMBEDDED_DOC",
+        location: `crates/agyrs-mcp/src/cli/help.rs:${i + 1}: ${line.trim()}`,
+        fix: "Remove stray trailing backslash after `\\n\\` in `help.rs` string literal.",
+      });
+    }
+    if (/--fuzzy[^\n]*CLI only/i.test(line)) {
+      issues.push({
+        rule: "STALE_EMBEDDED_DOC",
+        location: `crates/agyrs-mcp/src/cli/help.rs:${i + 1}: ${line.trim()}`,
+        fix: "Update `agyrs search --fuzzy` help text to reflect MCP `type: \"fuzzy\"` support.",
+      });
+    }
+    if (/--format[^\n]*after commit/i.test(line)) {
+      issues.push({
+        rule: "STALE_EMBEDDED_DOC",
+        location: `crates/agyrs-mcp/src/cli/help.rs:${i + 1}: ${line.trim()}`,
+        fix: "`--format` runs before commit in `apply_edits`; update help wording to `before commit`.",
+      });
+    }
+    if (RETIRED_UI_PREVIEW_RE.test(line)) {
+      issues.push({
+        rule: "STALE_UI_PREVIEW_REF",
+        location: `crates/agyrs-mcp/src/cli/help.rs:${i + 1}: ${line.trim()}`,
+        fix: "Remove retired MCP Apps UI preview wording (use `unified diff preview` instead).",
+      });
+    }
+  }
+
+  const toolsLines = splitFileLines(toolsSrc);
+  for (let i = 0; i < toolsLines.length; i += 1) {
+    const line = toolsLines[i];
+    if (/"format"[^\n]*after commit/i.test(line)) {
+      issues.push({
+        rule: "STALE_EMBEDDED_DOC",
+        location: `crates/agyrs-mcp/src/tools.rs:${i + 1}: ${line.trim()}`,
+        fix: "`apply_edits.format` formats planned writes before commit; update schema description.",
+      });
+    }
+    if (RETIRED_UI_PREVIEW_RE.test(line)) {
+      issues.push({
+        rule: "STALE_UI_PREVIEW_REF",
+        location: `crates/agyrs-mcp/src/tools.rs:${i + 1}: ${line.trim()}`,
+        fix: "Remove retired MCP Apps UI preview wording (use `unified diff preview` instead).",
+      });
+    }
+  }
+
+  const cargoLines = splitFileLines(outlineCargoSrc);
+  for (let i = 0; i < cargoLines.length; i += 1) {
+    const line = cargoLines[i];
+    if (/lightweight \(12 formats\)/i.test(line)) {
+      issues.push({
+        rule: "STALE_EMBEDDED_DOC",
+        location: `crates/agyrs-outline/Cargo.toml:${i + 1}: ${line.trim()}`,
+        fix: "Update `agyrs-outline` package description to `lightweight (14 formats)` (32 total languages).",
+      });
+    }
+  }
+  return issues;
+}
+
+const RETIRED_UI_PREVIEW_RE = /\binline\s+UI\s+preview\b/i;
+
+export function checkRetiredUiPreviewWording(entries) {
+  const issues = [];
+  for (const { rel, text } of entries) {
+    const lines = splitFileLines(text);
+    for (let i = 0; i < lines.length; i += 1) {
+      if (RETIRED_UI_PREVIEW_RE.test(lines[i])) {
+        issues.push({
+          rule: "STALE_UI_PREVIEW_REF",
+          location: `${rel}:${i + 1}: ${lines[i].trim()}`,
+          fix: "Remove retired MCP Apps UI preview wording (use `unified diff preview` instead).",
+        });
+      }
+    }
+  }
+  return issues;
+}
+
+const RETIRED_SHELL_CLI_DOC_RE =
+  /`agyrs-shell\s+(?:audit|doctor|port-listeners|file-locks|exec|schema|--build-info|<version>)(?:\b|(?=`))/;
+
+export function checkRetiredShellCliDocs(entries) {
+  const issues = [];
+  for (const { rel, text } of entries) {
+    const lines = splitFileLines(text);
+    for (let i = 0; i < lines.length; i += 1) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (rel === "crates/agyrs-shell/Cargo.toml" && /^description\s*=.*MCP server and CLI/i.test(trimmed)) {
+        issues.push({
+          rule: "STALE_EMBEDDED_DOC",
+          location: `${rel}:${i + 1}: ${trimmed}`,
+          fix: "Update agyrs-shell package description to reflect that standalone MCP server/CLI binary was retired and merged into agyrs.",
+        });
+      } else if (rel === "crates/agyrs-shell/tests/architecture.rs" && /\bsrc\/main\.rs\b/.test(trimmed)) {
+        issues.push({
+          rule: "STALE_EMBEDDED_DOC",
+          location: `${rel}:${i + 1}: ${trimmed}`,
+          fix: "Remove stale reference to deleted `crates/agyrs-shell/src/main.rs`.",
+        });
+      } else if (
+        rel.startsWith("crates/agyrs-shell/src/") &&
+        (trimmed.startsWith("///") || trimmed.startsWith("//!")) &&
+        RETIRED_SHELL_CLI_DOC_RE.test(trimmed)
+      ) {
+        issues.push({
+          rule: "STALE_EMBEDDED_DOC",
+          location: `${rel}:${i + 1}: ${trimmed}`,
+          fix: "Reference unified `agyrs` CLI commands in doc comments instead of the retired standalone `agyrs-shell` binary.",
+        });
+      }
+    }
+  }
+  return issues;
+}
