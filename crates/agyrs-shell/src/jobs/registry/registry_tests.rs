@@ -163,7 +163,6 @@ async fn evicts_oldest_retained_jobs_logs_and_enforces_spill_budget() {
         failed: false,
         timed_out: false,
         killed_by: None,
-        runtime_secret_values: Arc::default(),
     });
     let l1_spill = l1.stdout.spill_path().expect("l1 should spill");
     assert!(l1_spill.exists());
@@ -179,7 +178,6 @@ async fn evicts_oldest_retained_jobs_logs_and_enforces_spill_budget() {
         failed: false,
         timed_out: false,
         killed_by: None,
-        runtime_secret_values: Arc::default(),
     });
     // Combined 160 > 120 spill budget -> l1 evicted and its spill file removed!
     assert!(reg.get_log(&l1.log_id).is_none());

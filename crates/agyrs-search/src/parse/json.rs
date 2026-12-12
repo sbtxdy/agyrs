@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use std::str::FromStr;
 
 const CORRUPTED_FALLBACK_ADVICE: &str =
-    "split into smaller queries or use a single compound read-only run_command.";
+    "split into smaller queries or use a single compound read-only command.";
 
 fn corrupted_queries_err(items: &[CorruptedItem]) -> String {
     format_corrupted_array_error(

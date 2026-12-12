@@ -16,6 +16,7 @@ fn enforces_non_interactive_overrides_defaults_and_omissions() {
         pair("AGYRS_SHELL_COMMAND_SCRIPT", "secret-internal"),
         pair("AGYRS_SHELL_COMMAND_SOURCE", "secret-source"),
         pair("AGYRS_SHELL_COMPACT_DEFAULT", "1"),
+        pair("AGYRS_SHELL_REDACT_OUTPUT", "1"),
         pair("AGYRS_SHELL_BASH", r"C:\Git\usr\bin\bash.exe"),
         pair("SystemRoot", r"C:\Windows"),
     ];
@@ -55,6 +56,7 @@ fn enforces_non_interactive_overrides_defaults_and_omissions() {
     assert_eq!(built.get("AGYRS_SHELL_COMMAND_SCRIPT"), None);
     assert_eq!(built.get("AGYRS_SHELL_COMMAND_SOURCE"), None);
     assert_eq!(built.get("AGYRS_SHELL_COMPACT_DEFAULT"), None);
+    assert_eq!(built.get("AGYRS_SHELL_REDACT_OUTPUT"), None);
     assert_eq!(
         built.get("AGYRS_SHELL_BASH"),
         Some(r"C:\Git\usr\bin\bash.exe")
@@ -497,7 +499,7 @@ async fn real_git_bash_sees_canonical_uppercase_lang_lc_all_and_ci() {
 
 proptest::proptest! {
     #[test]
-    fn child_env_scrubbing_and_output_masks_agree_on_retained_credentials(
+    fn child_env_scrubbing_respects_preserved_names_and_filters_url_credentials(
         generated in "[a-z0-9]{8,30}",
         scrub in proptest::bool::ANY,
         preserve in proptest::bool::ANY,
@@ -516,48 +518,5 @@ proptest::proptest! {
         proptest::prop_assert_eq!(built.get("BUILD_TOKEN"), (!scrub || preserve).then_some(generated.as_str()));
         proptest::prop_assert_eq!(built.get("REPOSITORY_URL"), (!scrub).then_some(url.as_str()));
         proptest::prop_assert_eq!(built.get("TOKEN_TYPE"), Some("Bearer"));
-        proptest::prop_assert_eq!(built.runtime_secret_values.contains(&generated), !scrub || preserve);
-        proptest::prop_assert_eq!(built.runtime_secret_values.contains(&url), !scrub);
-        if !scrub || preserve {
-            let masked = crate::audit::redact_output_text(&generated, &built.runtime_secret_values);
-            proptest::prop_assert_eq!(masked, "[REDACTED]");
-        }
     }
-}
-
-#[test]
-fn collects_runtime_secret_values_deduped_capped_and_min_len_8() {
-    let mut host = vec![
-        pair("SHORT_SECRET", "tiny7"),
-        pair("API_TOKEN", "secret-val-alpha"),
-        pair("DUP_TOKEN", "secret-val-alpha"),
-        pair("CUSTOM_URL", "https://user:pass1234@db.internal/app"),
-        pair("NORMAL_VAR", "ordinary_non_secret_value"),
-    ];
-    for idx in 0..70 {
-        host.push(pair(&format!("CRED_KEY_{idx}"), &format!("val_{idx:08}")));
-    }
-    let built = build_child_env_from(&host, None, None, false);
-    assert!(built.runtime_secret_values.len() <= 64);
-    assert!(!built.runtime_secret_values.iter().any(|v| v == "tiny7"));
-    assert!(
-        !built
-            .runtime_secret_values
-            .iter()
-            .any(|v| v == "ordinary_non_secret_value")
-    );
-    assert_eq!(
-        built
-            .runtime_secret_values
-            .iter()
-            .filter(|v| v.as_str() == "secret-val-alpha")
-            .count(),
-        1
-    );
-    assert!(
-        built
-            .runtime_secret_values
-            .iter()
-            .any(|v| v == "https://user:pass1234@db.internal/app")
-    );
 }

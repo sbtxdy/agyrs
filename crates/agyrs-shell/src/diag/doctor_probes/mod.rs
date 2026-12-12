@@ -503,7 +503,6 @@ pub(super) async fn run_bash_probe(
             spill_dir: None,
             stdout_tap: None,
             stderr_tap: None,
-            runtime_secret_values: std::sync::Arc::default(),
         };
 
         let (bash_res, git_res) = match (parallel_git, git_env_clone.as_deref()) {

@@ -412,21 +412,12 @@ pub struct McpServer {
     roots_timeout: Duration,
 }
 
-fn env_host_profile() -> Option<HostProfile> {
-    let raw = std::env::var("AGYRS_HOST_PROFILE").ok()?;
-    matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "codex" | "antigravity" | "generic"
-    )
-    .then(|| HostProfile::resolve(""))
-}
-
 impl McpServer {
     pub fn new(tools: Vec<RegisteredTool>) -> Self {
         let (roots_tx, _roots_rx) = watch::channel(Vec::new());
         Self {
             code: Arc::new(CodeTools::new(tools, true)),
-            host: SyncMutex::new(env_host_profile()),
+            host: SyncMutex::new(HostProfile::environment_override()),
             tools_json_cache: OnceLock::new(),
             modern_protocol: AtomicBool::new(false),
             roots_state: SyncMutex::new(RootsCache::default()),

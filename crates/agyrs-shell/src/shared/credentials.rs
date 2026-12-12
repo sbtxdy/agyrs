@@ -237,11 +237,6 @@ mod tests {
             "ag-session-secret-999".to_string(),
         )];
         let unscrubbed = crate::env::build_child_env_from(&host_unscrubbed, None, None, false);
-        assert!(
-            unscrubbed
-                .runtime_secret_values
-                .iter()
-                .any(|v| v == "ag-session-secret-999")
-        );
+        assert_eq!(unscrubbed.get("ANTIGRAVITY_SESSION"), None);
     }
 }

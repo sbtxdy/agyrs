@@ -35,7 +35,6 @@ async fn launch_reports_enoent_and_invalidates_missing_executable() {
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
-        runtime_secret_values: Arc::default(),
     };
     let err = launch(req).await.unwrap_err();
     assert_eq!(err.code, ErrorCode::SpawnFailed);
@@ -74,7 +73,6 @@ async fn real_bash_executes_short_long_backslashes_early_exit_1mib_stdin_and_tre
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
-        runtime_secret_values: Arc::default(),
     })
     .await
     .expect("long bash command should launch");
@@ -99,7 +97,6 @@ async fn real_bash_executes_short_long_backslashes_early_exit_1mib_stdin_and_tre
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
-        runtime_secret_values: Arc::default(),
     })
     .await
     .expect("early-exit 1 MiB stdin should launch");
@@ -121,7 +118,6 @@ async fn real_bash_executes_short_long_backslashes_early_exit_1mib_stdin_and_tre
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
-        runtime_secret_values: Arc::default(),
     })
     .await
     .expect("sleeper bash should launch");
@@ -177,7 +173,6 @@ async fn real_bash_executes_short_long_backslashes_early_exit_1mib_stdin_and_tre
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
-        runtime_secret_values: Arc::default(),
     })
     .await
     .expect("bounded bash should launch");
@@ -229,7 +224,6 @@ async fn real_pwsh_preserves_pipeline_stdin_raw_stdin_and_clean_block_exit_codes
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
-        runtime_secret_values: Arc::default(),
     })
     .await
     .expect("pwsh pipeline launch");
@@ -256,7 +250,6 @@ async fn real_pwsh_preserves_pipeline_stdin_raw_stdin_and_clean_block_exit_codes
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
-        runtime_secret_values: Arc::default(),
     })
     .await
     .expect("pwsh clean block launch");
@@ -281,7 +274,6 @@ async fn real_pwsh_preserves_pipeline_stdin_raw_stdin_and_clean_block_exit_codes
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
-        runtime_secret_values: Arc::default(),
     })
     .await
     .expect("pwsh raw stdin launch");
@@ -317,7 +309,6 @@ async fn foreground_cancel_keeps_explicit_timeout_and_shutdown_stops_immediately
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
-        runtime_secret_values: Arc::default(),
     })
     .await
     .expect("bash launch for cancel test");
@@ -366,7 +357,6 @@ async fn foreground_cancel_keeps_explicit_timeout_and_shutdown_stops_immediately
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
-        runtime_secret_values: Arc::default(),
     })
     .await
     .expect("bash launch for shutdown test");
@@ -424,7 +414,6 @@ async fn real_python_executes_inline_and_long_script_with_utf8_and_stdin() {
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
-        runtime_secret_values: Arc::default(),
     })
     .await
     .expect("python launch");
@@ -475,7 +464,6 @@ async fn direct_spawn_runs_native_tool_and_falls_back_when_cached_exe_disappears
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
-        runtime_secret_values: Arc::default(),
     })
     .await
     .expect("direct spawn should succeed without launching bash");
@@ -504,7 +492,6 @@ async fn direct_spawn_runs_native_tool_and_falls_back_when_cached_exe_disappears
             spill_dir: None,
             stdout_tap: None,
             stderr_tap: None,
-            runtime_secret_values: Arc::default(),
         })
         .await
         .expect("fallback to bash must succeed when direct spawn misses");
@@ -543,7 +530,6 @@ async fn run_with_foreground_budget_abortable_kills_process_tree_without_handoff
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
-        runtime_secret_values: Arc::default(),
     })
     .await
     .expect("bash launch for abortable test");
@@ -607,7 +593,6 @@ async fn run_with_foreground_budget_abortable_prefers_cancel_handoff_over_abort_
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
-        runtime_secret_values: Arc::default(),
     })
     .await
     .expect("bash launch for cancel vs abort precedence test");

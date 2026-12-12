@@ -34,7 +34,6 @@ async fn handle_captures_output_drains_and_cleans_up_script() {
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: Some(temp_script.clone()),
-        runtime_secret_values: Arc::default(),
     })
     .unwrap();
 
@@ -77,7 +76,6 @@ async fn handle_stops_long_running_tree_and_records_kill_reason() {
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        runtime_secret_values: Arc::default(),
     })
     .unwrap();
 
@@ -147,7 +145,6 @@ fn make_drain_test_handle_with(
         stop_in_flight_tx,
         stop_in_flight_rx,
         stop_mutex: tokio::sync::Mutex::new(()),
-        runtime_secret_values: Arc::default(),
     })
 }
 
@@ -319,7 +316,6 @@ async fn handle_captures_raw_tap_and_releases_iocp_registrations() {
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        runtime_secret_values: Arc::default(),
     })
     .unwrap();
 
@@ -365,7 +361,6 @@ async fn handle_falls_back_to_wait_thread_when_job_is_disabled() {
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        runtime_secret_values: Arc::default(),
     })
     .unwrap();
 
@@ -420,7 +415,6 @@ async fn handle_streams_over_memory_cap_into_spill_via_iocp_backpressure() {
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        runtime_secret_values: Arc::default(),
     })
     .unwrap();
 
@@ -482,7 +476,6 @@ async fn stray_grandchild_holding_pipes_past_drain_cap_releases_iocp_resources_w
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        runtime_secret_values: Arc::default(),
     })
     .unwrap();
 
@@ -537,7 +530,6 @@ async fn concurrent_iocp_handles_capture_all_outputs_and_release_registrations()
             stderr_tap: None,
             stdin_bytes: None,
             temp_script: None,
-            runtime_secret_values: Arc::default(),
         })
         .unwrap();
         handles.push((i, handle));
@@ -629,7 +621,6 @@ async fn large_spill_output_over_1mib_uses_backpressure_without_truncating_or_st
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        runtime_secret_values: Arc::default(),
     })
     .unwrap();
 
@@ -661,7 +652,6 @@ async fn large_spill_output_over_1mib_uses_backpressure_without_truncating_or_st
         stderr_tap: None,
         stdin_bytes: None,
         temp_script: None,
-        runtime_secret_values: Arc::default(),
     })
     .unwrap();
 
@@ -831,7 +821,6 @@ async fn slow_blocking_pipe_push_is_not_dropped_by_idle_drain_or_early_eof() {
         stop_in_flight_tx: watch::channel(false).0,
         stop_in_flight_rx: watch::channel(false).1,
         stop_mutex: tokio::sync::Mutex::new(()),
-        runtime_secret_values: Arc::default(),
     });
 
     let sink = super::iocp::ChannelPipeSink::new(

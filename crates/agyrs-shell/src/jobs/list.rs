@@ -268,7 +268,6 @@ mod tests {
             failed: false,
             timed_out: false,
             killed_by: None,
-            runtime_secret_values: Arc::default(),
         });
 
         // 1. CWD matching is Windows case-insensitive & trailing-separator tolerant.
@@ -361,7 +360,6 @@ mod tests {
             stderr_tap: None,
             stdin_bytes: None,
             temp_script: None,
-            runtime_secret_values: Arc::default(),
         })
         .unwrap();
         let job_win = reg_win

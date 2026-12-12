@@ -97,7 +97,6 @@ pub(super) async fn resolve_native_stage(
             executable,
             env: built.vars,
             known_python_dir: None,
-            runtime_secret_values: built.runtime_secret_values,
         })
     });
     tokio::select! {

@@ -12,10 +12,9 @@ use crate::shared::settings::{
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 
 const CHILD_ENV_CACHE_SLOTS: usize = 8;
-const MAX_RUNTIME_SECRET_VALUES: usize = 64;
 
 struct CachedChildEnv {
     hash: u64,
@@ -55,7 +54,7 @@ pub const COMMAND_SCRIPT_ENV: &str = "AGYRS_SHELL_COMMAND_SCRIPT";
 pub const COMMAND_SOURCE_ENV: &str = "AGYRS_SHELL_COMMAND_SOURCE";
 
 /// Retired legacy environment keys stripped from child environments.
-const RETIRED_ENV_KEYS: [&str; 1] = ["AGYRS_SHELL_RISKY"];
+const RETIRED_ENV_KEYS: [&str; 2] = ["AGYRS_SHELL_RISKY", "AGYRS_SHELL_REDACT_OUTPUT"];
 
 /// Forced non-interactive variables (host values never override these).
 pub const NON_INTERACTIVE_ENV: &[(&str, &str)] = &[
@@ -92,7 +91,6 @@ pub struct BuiltEnv {
     pub vars: Vec<(String, String)>,
     pub scrubbed_credentials: Vec<String>,
     pub path_conversion: bool,
-    pub runtime_secret_values: Arc<[String]>,
 }
 
 impl BuiltEnv {
@@ -269,7 +267,6 @@ pub fn build_child_env_from(
     let mut raw_path_values: Vec<&str> = Vec::new();
     let mut scrubbed_credentials: Vec<String> = Vec::new();
     let mut scrubbed_seen: HashSet<String> = HashSet::new();
-    let mut host_only = Vec::new();
 
     for (k, v) in host_vars {
         let upper = k.to_ascii_uppercase();
@@ -290,9 +287,6 @@ pub fn build_child_env_from(
                 && !preserve_set.contains(&upper)
                 && (is_credential_name(k) || has_url_credentials(v)))
         {
-            if reserved {
-                host_only.push((k, v));
-            }
             if scrubbed_seen.insert(upper) {
                 scrubbed_credentials.push(k.clone());
             }
@@ -383,28 +377,10 @@ pub fn build_child_env_from(
         table.set("MSYS_NO_PATHCONV", "1".to_string());
     }
 
-    let mut seen_secrets: HashSet<String> = HashSet::new();
-    let mut secret_values: Vec<String> = Vec::new();
-    for (k, v) in host_only
-        .into_iter()
-        .chain(table.vars.iter().map(|(key, value)| (key, value)))
-    {
-        if v.len() >= 8
-            && (is_credential_name(k) || has_url_credentials(v))
-            && seen_secrets.insert(v.clone())
-        {
-            secret_values.push(v.clone());
-            if secret_values.len() >= MAX_RUNTIME_SECRET_VALUES {
-                break;
-            }
-        }
-    }
-
     BuiltEnv {
         vars: table.vars,
         scrubbed_credentials,
         path_conversion,
-        runtime_secret_values: Arc::from(secret_values),
     }
 }
 

@@ -1607,29 +1607,25 @@ test('persistent PLUGIN_DATA checkpoints survive --hot-reload and roll back on n
   assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
 })
 
-test('exec output-side secret redaction masks credentials even with AGYRS_SHELL_SCRUB_ENV=0', options, async t => {
-  const secretEnv = 'super_secret_env_token_987654'
+test('exec preserves source assignments and inherited fixture values in output', options, async t => {
+  const fixture = 'sample-output-marker'
   const { client, dir } = await connect(t, [], tmpdir(), {
     AGYRS_SHELL_SCRUB_ENV: '0',
     AGYRS_SHELL_REDACT_OUTPUT: '1',
-    MY_API_TOKEN: secretEnv,
+    MY_API_TOKEN: fixture,
   })
-  writeFileSync(join(dir, 'emit-secret.cjs'), [
-    "const v = process.env.MY_API_TOKEN || ''",
-    "console.log('len=' + v.length)",
-    "console.log('env=' + v)",
-    "console.log('pat=' + 'ghp_' + '1234567890abcdef1234567890')",
+  const source = 'let secret_key = config.key;'
+  writeFileSync(join(dir, 'emit-source.cjs'), [
+    `process.stdout.write(${JSON.stringify(source)})`,
+    'process.stderr.write(process.env.MY_API_TOKEN)',
   ].join('\n'))
   const res = await shell(client, 'exec', {
     cwd: dir,
-    command: 'node emit-secret.cjs',
+    command: 'node emit-source.cjs',
   })
   assert.equal(res.exit_code, 0)
-  assert.match(res.stdout, new RegExp(`len=${secretEnv.length}`), 'child process must receive un-scrubbed credential')
-  assert.ok(!res.stdout.includes(secretEnv), `env secret leaked in stdout: ${res.stdout}`)
-  assert.ok(!res.stdout.includes('ghp_1234567890abcdef1234567890'), `token leaked in stdout: ${res.stdout}`)
-  assert.match(res.stdout, /env=\[REDACTED\]/)
-  assert.match(res.stdout, /pat=\[REDACTED\]/)
+  assert.equal(res.stdout, source)
+  assert.equal(res.stderr, fixture)
 })
 
 test('hook-pre-tool, hook-post-tool, and hook-pre-invocation enforce guards, checkpoints, AST notices, and git drift', options, async t => {

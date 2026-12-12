@@ -25,7 +25,6 @@ fn make_pwsh_request(command: String) -> LaunchRequest {
         spill_dir: None,
         stdout_tap: None,
         stderr_tap: None,
-        runtime_secret_values: std::sync::Arc::default(),
     }
 }
 

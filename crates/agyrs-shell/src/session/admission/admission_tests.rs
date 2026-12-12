@@ -352,6 +352,7 @@ async fn admit_execution_with_policy_blocks_high_risk_and_allows_quoted_echo() {
             &ws,
             &AuditTarget::Disabled,
             std::slice::from_ref(&ro),
+            HostKind::Antigravity,
             CancellationToken::new(),
             CancellationToken::new(),
         )
@@ -373,6 +374,7 @@ async fn admit_execution_with_policy_blocks_high_risk_and_allows_quoted_echo() {
         &ws,
         &AuditTarget::Disabled,
         std::slice::from_ref(&ro),
+        HostKind::Antigravity,
         CancellationToken::new(),
         CancellationToken::new(),
     )
@@ -794,6 +796,7 @@ async fn admit_execution_with_policy_enforces_python_and_antigravity_gate() {
         &ws,
         &AuditTarget::Disabled,
         &[],
+        HostKind::Codex,
         CancellationToken::new(),
         CancellationToken::new(),
     )
@@ -801,6 +804,7 @@ async fn admit_execution_with_policy_enforces_python_and_antigravity_gate() {
     match out_py {
         AdmissionOutcome::Rejected(val) => {
             assert_eq!(val["error_code"], "HOST_APPROVAL_REQUIRED", "{val}");
+            assert!(val["hint"].as_str().unwrap().contains("exec_command"));
         }
         AdmissionOutcome::Admitted(_) => {
             panic!("expected HOST_APPROVAL_REQUIRED for Runtime::Python")
@@ -813,6 +817,7 @@ async fn admit_execution_with_policy_enforces_python_and_antigravity_gate() {
         &ws,
         &AuditTarget::Disabled,
         &[],
+        HostKind::Generic,
         CancellationToken::new(),
         CancellationToken::new(),
     )
@@ -820,6 +825,12 @@ async fn admit_execution_with_policy_enforces_python_and_antigravity_gate() {
     match out_ag {
         AdmissionOutcome::Rejected(val) => {
             assert_eq!(val["error_code"], "HOST_APPROVAL_REQUIRED", "{val}");
+            assert!(
+                val["hint"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("Use the host approval flow.")
+            );
         }
         AdmissionOutcome::Admitted(_) => {
             panic!("expected HOST_APPROVAL_REQUIRED for ANTIGRAVITY_SESSION")

@@ -23,6 +23,15 @@ impl HostKind {
         }
     }
 
+    fn parse_override(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "codex" => Some(Self::Codex),
+            "antigravity" => Some(Self::Antigravity),
+            "generic" => Some(Self::Generic),
+            _ => None,
+        }
+    }
+
     fn identify(client: &str) -> Self {
         for word in client.split(|ch: char| !ch.is_ascii_alphanumeric()) {
             if word.eq_ignore_ascii_case("codex") {
@@ -43,6 +52,11 @@ pub struct HostProfile {
 }
 
 impl HostProfile {
+    pub fn environment_override() -> Option<Self> {
+        let kind = HostKind::parse_override(&std::env::var("AGYRS_HOST_PROFILE").ok()?)?;
+        Some(Self::from_kind(kind, read_env_inline_max_bytes()))
+    }
+
     pub fn resolve(client_name: &str) -> Self {
         Self::from_settings(
             client_name,
@@ -52,17 +66,13 @@ impl HostProfile {
     }
 
     fn from_settings(client: &str, profile: Option<&str>, limit: Option<usize>) -> Self {
-        let kind = match profile
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "codex" => HostKind::Codex,
-            "antigravity" => HostKind::Antigravity,
-            "generic" => HostKind::Generic,
-            _ => HostKind::identify(client),
-        };
+        let kind = profile
+            .and_then(HostKind::parse_override)
+            .unwrap_or_else(|| HostKind::identify(client));
+        Self::from_kind(kind, limit)
+    }
+
+    fn from_kind(kind: HostKind, limit: Option<usize>) -> Self {
         Self {
             kind,
             inline_max_bytes: clamp_inline_max_bytes(limit.unwrap_or(kind.inline_default())),

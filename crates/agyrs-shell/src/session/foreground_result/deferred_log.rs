@@ -172,7 +172,6 @@ pub(super) fn build_retained_log_reg(
         failed: snapshot.exit_code != 0 || snapshot.kill_failed || snapshot.timed_out,
         timed_out: snapshot.timed_out,
         killed_by: snapshot.killed_by,
-        runtime_secret_values: Arc::clone(handle.runtime_secret_values()),
     }
 }
 

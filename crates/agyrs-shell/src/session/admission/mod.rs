@@ -28,10 +28,10 @@ use crate::shared::limits::{
     CWD_PROBE_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, FOREGROUND_MS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
     QUEUE_FLOOR_MS,
 };
+use agyrs_core::limits::HostKind;
 use serde_json::Value;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use workspace::resolve_cwd_stage;
@@ -60,7 +60,6 @@ pub struct AdmittedLaunch {
     pub cwd_verified: bool,
     pub env: Vec<(String, String)>,
     pub known_python_dir: Option<PathBuf>,
-    pub runtime_secret_values: Arc<[String]>,
     pub warnings: Vec<String>,
     pub audit_id: String,
     pub requested_timeout_ms: u64,
@@ -217,6 +216,7 @@ where
 }
 
 pub(super) struct AdmissionAuditCtx<'a> {
+    host: HostKind,
     pub(super) req: &'a AdmissionRequest,
     audit_target: &'a AuditTarget,
     call_start: Instant,
@@ -266,7 +266,8 @@ impl<'a> AdmissionAuditCtx<'a> {
 
     pub(super) fn reject_host_approval_required(&self, reason: &str) -> AdmissionOutcome {
         let hint = format!(
-            "Blocked high-risk command ({reason}). Re-run via built-in run_command so the host can request user approval."
+            "Blocked high-risk command ({reason}). {}",
+            approval_guidance(self.host)
         );
         let out = ExecOutcome::failure(ErrorCode::HostApprovalRequired, hint)
             .with_audit_id(&self.req.audit_id);
@@ -389,7 +390,6 @@ struct ResolvedRuntime {
     executable: PathBuf,
     env: Vec<(String, String)>,
     known_python_dir: Option<PathBuf>,
-    runtime_secret_values: Arc<[String]>,
 }
 
 async fn detect_host_runtime<T, F>(
@@ -483,7 +483,6 @@ async fn resolve_runtime_stage(
         executable,
         env: built.vars,
         known_python_dir,
-        runtime_secret_values: built.runtime_secret_values,
     })
 }
 
@@ -509,6 +508,16 @@ pub(crate) async fn probe_real_python_dir_for_env(
     }
 }
 
+pub(super) fn approval_guidance(host: HostKind) -> &'static str {
+    match host {
+        HostKind::Codex => "Request user approval through Codex's built-in exec_command.",
+        HostKind::Antigravity => {
+            "Request user approval through Antigravity's built-in run_command."
+        }
+        HostKind::Generic => "Use the host approval flow.",
+    }
+}
+
 /// Admit an execution request before queuing or process launch.
 ///
 /// Resolves workspace/CWD, detects the target runtime, constructs the sanitized child
@@ -522,7 +531,16 @@ pub async fn admit_execution(
     cancel: CancellationToken,
     shutdown: CancellationToken,
 ) -> AdmissionOutcome {
-    admit_execution_with_policy(req, workspace, audit_target, &[], cancel, shutdown).await
+    admit_execution_with_policy(
+        req,
+        workspace,
+        audit_target,
+        &[],
+        HostKind::Generic,
+        cancel,
+        shutdown,
+    )
+    .await
 }
 
 pub(crate) async fn admit_execution_with_policy(
@@ -530,6 +548,7 @@ pub(crate) async fn admit_execution_with_policy(
     workspace: &dyn WorkspaceProvider,
     audit_target: &AuditTarget,
     read_only_dirs: &[PathBuf],
+    host: HostKind,
     cancel: CancellationToken,
     shutdown: CancellationToken,
 ) -> AdmissionOutcome {
@@ -542,6 +561,7 @@ pub(crate) async fn admit_execution_with_policy(
     }
 
     let mut ctx = AdmissionAuditCtx {
+        host,
         req,
         audit_target,
         call_start,
@@ -625,7 +645,6 @@ pub(crate) async fn admit_execution_with_policy(
         cwd_verified,
         env: runtime_res.env,
         known_python_dir: runtime_res.known_python_dir,
-        runtime_secret_values: runtime_res.runtime_secret_values,
         warnings: ctx.warnings,
         audit_id: req.audit_id.clone(),
         requested_timeout_ms,

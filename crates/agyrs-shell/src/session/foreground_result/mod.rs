@@ -4,12 +4,10 @@
 
 mod deferred_log;
 mod handoff_hint;
-mod redact;
 mod screen_fit;
 
 pub use deferred_log::DeferredScreenLog;
 pub(in crate::session) use deferred_log::{BatchRefitContext, build_fit_read_hint};
-pub(in crate::session) use redact::redact_exec_outcome;
 pub(in crate::session) use screen_fit::{render_head_tail_streams, search_head_tail_fit};
 
 use crate::exec::{
@@ -382,7 +380,6 @@ pub(crate) fn assemble_completed_result(
         outcome.warnings = ctx.admitted.warnings.clone();
     }
     outcome.hint = completed_hint(handle, snapshot, ctx);
-    redact::redact_exec_outcome(&mut outcome, handle.runtime_secret_values());
 
     let mut deferred_log = None;
     if !one_shot && !ctx.shutdown_cancelled {
@@ -636,7 +633,6 @@ pub(crate) fn assemble_handoff_result(
         silence_diag,
         verify_compact: req.options.verify_compact == Some(crate::exec::VerifyCompact::Always),
     }));
-    redact::redact_exec_outcome(&mut outcome, handle.runtime_secret_values());
     if !line_selection
         && req.compact != Some(false)
         && let Some(screen_budget) = compact_screen_budget
@@ -675,7 +671,6 @@ mod tests {
             cwd_verified: false,
             env: Vec::new(),
             known_python_dir: None,
-            runtime_secret_values: Arc::default(),
             warnings: Vec::new(),
             audit_id: "aud-test".to_string(),
             requested_timeout_ms: 5_000,
@@ -715,7 +710,6 @@ mod tests {
                     stdout_tap: None,
                     stderr_tap: None,
                     reachable_exits: crate::shared::tools::ReachableExits::all_mcp(),
-                    runtime_secret_values: Arc::default(),
                 })
                 .await
                 .unwrap()
@@ -955,7 +949,6 @@ mod tests {
                     stdout_tap: None,
                     stderr_tap: None,
                     reachable_exits: crate::shared::tools::ReachableExits::all_mcp(),
-                    runtime_secret_values: Arc::default(),
                 })
                 .await
                 .unwrap()

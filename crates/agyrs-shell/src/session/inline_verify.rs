@@ -1,18 +1,17 @@
 //! Deadline-bound verification on an independent slot, sharing the session's job objects and log registry.
 
-use crate::audit::{AuditRecord, redact_output_text};
+use crate::audit::AuditRecord;
 use crate::env::{DetectError, build_child_env, detect_bash, detect_pwsh, detect_python};
 use crate::exec::{ExecOptions, KillReason, LaunchRequest, Runtime, launch_with_interpreter};
 use crate::jobs::{JobMode, JobRegistration, JobRegistry, RetainedLogRegistration};
 use crate::output::{ChannelConfig, OutputChannel, StreamEncoding, decode_bytes};
 use crate::session::admission::policy::check_command_policy;
-use crate::session::admission::{build_exec_audit, spawn_session_audit};
+use crate::session::admission::{approval_guidance, build_exec_audit, spawn_session_audit};
 use crate::session::semaphore::AcquireError;
 use crate::session::service::{ExecutionService, ensure_server_job_attached, new_audit_id};
 use crate::shared::limits::{
     EXIT_DRAIN_HARD_CAP_MS, KILL_GRACE_MS, MAX_INLINE_VERIFY_STREAM_BYTES,
 };
-use crate::shared::settings::is_redact_output_enabled;
 use crate::shared::tools::ReachableExits;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -236,14 +235,7 @@ impl ExecutionService {
         })
         .await
         {
-            Ok(mut output) => {
-                if is_redact_output_enabled()
-                    && let Some(message) = &mut output.error
-                {
-                    *message = redact_output_text(message, &[]);
-                }
-                output
-            }
+            Ok(output) => output,
             Err(error) => InlineVerifyOutput::failure(error.to_string()),
         }
     }
@@ -275,7 +267,8 @@ impl ExecutionService {
             check_command_policy(&req.command, runtime, &req.cwd, &self.read_only_dirs)
         {
             return InlineVerifyOutput::failure(format!(
-                "HOST_APPROVAL_REQUIRED: Verification blocked ({reason}). Use the host approval flow."
+                "HOST_APPROVAL_REQUIRED: Verification blocked ({reason}). {}",
+                approval_guidance(self.host_profile().kind)
             ));
         }
         let timeout = req.deadline.saturating_duration_since(Instant::now());
@@ -344,7 +337,6 @@ impl ExecutionService {
         }
         let built = build_child_env(bash.as_ref(), known_python_dir.as_deref(), bash.is_some());
         let mut env = built.vars;
-        let runtime_secret_values = built.runtime_secret_values;
         sanitize_inline_verify_env(&mut env);
         let cap = req.capture_bytes.clamp(1, MAX_INLINE_VERIFY_STREAM_BYTES);
         let stdout = preview_channel(cap);
@@ -373,7 +365,6 @@ impl ExecutionService {
             spill_dir: self.spill_dir.clone(),
             stdout_tap: Some(stdout.capture_tap(self.stdout_tap.clone())),
             stderr_tap: Some(stderr.capture_tap(self.stderr_tap.clone())),
-            runtime_secret_values: Arc::clone(&runtime_secret_values),
         };
         if Instant::now() >= req.deadline {
             return InlineVerifyOutput::stopped(KillReason::Timeout);
@@ -520,12 +511,8 @@ impl ExecutionService {
         audit.reason = killed_by.map(|r| r.to_string());
         spawn_session_audit(&self.audit_target, audit);
 
-        let (mut stdout, stdout_truncated) = capture_text(&stdout, cap, decode);
-        let (mut stderr, stderr_truncated) = capture_text(&stderr, cap, decode);
-        if is_redact_output_enabled() {
-            stdout = redact_output_text(&stdout, &runtime_secret_values);
-            stderr = redact_output_text(&stderr, &runtime_secret_values);
-        }
+        let (stdout, stdout_truncated) = capture_text(&stdout, cap, decode);
+        let (stderr, stderr_truncated) = capture_text(&stderr, cap, decode);
         let pending_log = if req.retain_log {
             Some(PendingRetainedLog {
                 jobs: Arc::clone(&self.jobs),
@@ -540,7 +527,6 @@ impl ExecutionService {
                     failed: error.is_some() || killed_by.is_some() || exit_code != Some(0),
                     timed_out,
                     killed_by,
-                    runtime_secret_values,
                 }),
             })
         } else {

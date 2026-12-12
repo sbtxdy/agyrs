@@ -703,7 +703,6 @@ mod tests {
             stdout_tap: None,
             stderr_tap: None,
             reachable_exits: ReachableExits::all_mcp(),
-            runtime_secret_values: Arc::default(),
         })
         .await
         .expect("launch bash sleep handle")
@@ -808,7 +807,6 @@ mod tests {
             cwd_verified: true,
             env: Vec::new(),
             known_python_dir: None,
-            runtime_secret_values: Arc::default(),
             warnings: Vec::new(),
             audit_id: "aud-handoff-close-race".to_string(),
             requested_timeout_ms: 5_000,
@@ -901,7 +899,6 @@ mod tests {
             stdout_tap: None,
             stderr_tap: None,
             reachable_exits: ReachableExits::all_mcp(),
-            runtime_secret_values: Arc::default(),
         })
         .await
         .expect("launch fast bash handle");
@@ -929,7 +926,6 @@ mod tests {
             cwd_verified: true,
             env: Vec::new(),
             known_python_dir: None,
-            runtime_secret_values: Arc::default(),
             warnings: Vec::new(),
             audit_id: "aud-fast-close-race".to_string(),
             requested_timeout_ms: 5_000,

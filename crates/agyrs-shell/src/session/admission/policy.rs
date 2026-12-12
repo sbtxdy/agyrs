@@ -1,4 +1,4 @@
-//! Lexical command-policy gate blocking high-risk operations unless run via `run_command`.
+//! Lexical command-policy gate handing high-risk operations to the host for approval.
 
 use super::policy_inline::{
     ScriptLang, check_antigravity_env_ref, check_inline_script, contains_shell_word,

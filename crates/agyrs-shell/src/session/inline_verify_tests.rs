@@ -53,10 +53,7 @@ async fn verify_respects_read_only_dirs_before_launch_or_handoff() {
 }
 
 #[tokio::test]
-async fn verify_redacts_both_preview_streams() {
-    if !is_redact_output_enabled() {
-        return;
-    }
+async fn verify_preserves_assignments_in_both_preview_streams() {
     let dir = std::env::temp_dir();
     let svc = ExecutionService::with_config(ExecutionServiceConfig::default());
     let req = request(
@@ -69,8 +66,7 @@ async fn verify_redacts_both_preview_streams() {
         .await;
     assert_eq!(result.exit_code, Some(0), "{:?}", result.error);
     for text in [result.stdout, result.stderr] {
-        assert!(text.contains("[REDACTED]"), "{text}");
-        assert!(!text.contains("synthetic_test_value"));
+        assert_eq!(text.trim_end(), "API_TOKEN=synthetic_test_value_12345");
     }
 }
 

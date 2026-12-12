@@ -620,10 +620,8 @@ fn render_snapshot_value(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> FittedS
         );
         map.insert("read_hint".to_string(), json!(hint));
     }
-    let mut val = Value::Object(map);
-    crate::jobs::redact::redact_job_payload(&mut val, ctx.target);
     FittedSnapshot {
-        payload: val,
+        payload: Value::Object(map),
         resume,
     }
 }

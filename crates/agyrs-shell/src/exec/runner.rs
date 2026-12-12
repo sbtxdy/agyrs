@@ -42,7 +42,6 @@ pub struct LaunchRequest {
     pub spill_dir: Option<PathBuf>,
     pub stdout_tap: Option<RawByteTap>,
     pub stderr_tap: Option<RawByteTap>,
-    pub runtime_secret_values: Arc<[String]>,
 }
 
 /// Structured error returned when [`launch`] cannot start the requested process.
@@ -211,7 +210,6 @@ pub(crate) async fn launch_with_interpreter(
         stderr_tap: req.stderr_tap,
         stdin_bytes,
         temp_script,
-        runtime_secret_values: req.runtime_secret_values,
     })
     .map_err(|err| LaunchError {
         code: ErrorCode::SpawnFailed,

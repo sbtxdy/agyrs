@@ -205,7 +205,6 @@ fn try_fit_candidate(
     } else {
         None
     };
-    super::redact::redact_exec_outcome(&mut candidate, handle.runtime_secret_values());
 
     let wire_len = compact_screen_outcome_len(&candidate, &rendered.overlap);
     if wire_len > budget {
@@ -304,7 +303,6 @@ pub(super) fn tighten_handoff_to_compact_screen(
             }
         }
         cand.truncated = truncated;
-        super::redact::redact_exec_outcome(&mut cand, handle.runtime_secret_values());
         (compact_handoff_len(&cand) <= screen_budget).then_some(cand)
     };
 

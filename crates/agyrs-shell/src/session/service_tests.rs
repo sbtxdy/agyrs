@@ -130,8 +130,10 @@ async fn native_exec_preserves_windows_argv_exit_logs_timeout_and_cancel() {
     assert!(service.jobs().get_log(log_id).is_some());
     let sensitive = request("print('TOKEN=' + 'native-marker' * 3)");
     let preview = run(sensitive).await.unwrap();
-    assert!(!preview.to_string().contains("native-marker"));
-    assert!(preview["stdout"].as_str().unwrap().contains("[REDACTED]"));
+    assert_eq!(
+        preview["stdout"].as_str().unwrap().trim_end(),
+        format!("TOKEN={}", "native-marker".repeat(3))
+    );
     let mut slow = request("import time; time.sleep(15)");
     slow.timeout_ms = Some(1_000);
     let timed = run(slow.clone()).await.unwrap();
@@ -2981,7 +2983,6 @@ async fn disabled_job_wait_executes_synchronously_without_handoff_and_preserves_
     assert_eq!(to_res["still_running"], false, "{to_res}");
     assert!(to_res.get("job_id").is_none(), "{to_res}");
 
-    // 3. Batch DAG passes raw unredacted bytes via $OUT_<id> while redacting model output.
     let batch = svc
         .execute_batch(
             crate::session::BatchRequest {
@@ -3009,12 +3010,8 @@ async fn disabled_job_wait_executes_synchronously_without_handoff_and_preserves_
     assert_eq!(batch["ok"], true, "{batch}");
     let r0 = batch["results"][0]["stdout"].as_str().unwrap_or("");
     let r1 = batch["results"][1]["stdout"].as_str().unwrap_or("");
-    assert!(!r0.contains("ghp_1234567890abcdef1234567890"), "{batch}");
-    assert!(r0.contains("[REDACTED]"), "{batch}");
-    assert_eq!(
-        r1, "30",
-        "DAG $OUT_s1 must carry raw 30-byte secret: {batch}"
-    );
+    assert_eq!(r0, "ghp_1234567890abcdef1234567890", "{batch}");
+    assert_eq!(r1, r0.len().to_string(), "{batch}");
 
     svc.close().await;
     let _ = std::fs::remove_dir_all(&dir);

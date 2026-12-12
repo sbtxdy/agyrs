@@ -32,6 +32,7 @@ use crate::shared::limits::{
 };
 use crate::shared::tools::ReachableExits;
 use crate::win32::{ServerJob, suppress_wer_dialogs};
+use agyrs_core::limits::HostProfile;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -206,6 +207,7 @@ impl Default for ExecutionServiceConfig {
 /// Session-scoped execution orchestrator owning the foreground FIFO gate, job/log registry,
 /// workspace provider, and shutdown lifecycle.
 pub struct ExecutionService {
+    host: OnceLock<HostProfile>,
     pub(super) verify_slots: FifoSemaphore,
     pub(super) verify_in_flight: AtomicUsize,
     pub(super) verify_tracked_in_flight: AtomicUsize,
@@ -244,6 +246,20 @@ impl ExecutionService {
         })
     }
 
+    pub(crate) fn host_profile(&self) -> HostProfile {
+        self.host
+            .get()
+            .copied()
+            .unwrap_or_else(|| HostProfile::resolve(""))
+    }
+
+    pub(crate) fn on_client_info(&self, name: &str) {
+        let name = name.trim();
+        if !name.is_empty() {
+            self.host.get_or_init(|| HostProfile::resolve(name));
+        }
+    }
+
     /// Construct a new session execution service with explicit registries, limits and workspace.
     pub fn with_config(cfg: ExecutionServiceConfig) -> Arc<Self> {
         if cfg.spill_dir.is_none() && !cfg.one_shot {
@@ -253,6 +269,9 @@ impl ExecutionService {
             .reachable_exits
             .unwrap_or_else(|| ReachableExits::from_one_shot(cfg.one_shot));
         Arc::new(Self {
+            host: HostProfile::environment_override()
+                .map(OnceLock::from)
+                .unwrap_or_default(),
             verify_slots: FifoSemaphore::new(INLINE_VERIFY_CONCURRENCY),
             verify_in_flight: AtomicUsize::new(0),
             verify_tracked_in_flight: AtomicUsize::new(0),
@@ -518,6 +537,7 @@ impl ExecutionService {
                 self.workspace.as_ref(),
                 &self.audit_target,
                 &self.read_only_dirs,
+                self.host_profile().kind,
                 call.cancel.clone(),
                 self.shutdown.clone(),
             )) => res,
@@ -631,7 +651,6 @@ impl ExecutionService {
             spill_dir: self.spill_dir.clone(),
             stdout_tap: self.stdout_tap.clone(),
             stderr_tap: self.stderr_tap.clone(),
-            runtime_secret_values: Arc::clone(&admitted.runtime_secret_values),
         }
     }
 

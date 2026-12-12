@@ -7,7 +7,6 @@ mod outcomes;
 mod port_wait;
 mod read;
 mod read_pages;
-mod redact;
 mod registry;
 mod service;
 mod text_wait;

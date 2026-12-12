@@ -10,9 +10,7 @@ use crate::output::{
     screen_page_bytes_for_budget_with_encoding,
 };
 use crate::shared::limits::FAILURE_TAIL_BYTES;
-use crate::shared::settings::{
-    configured_preview_bytes, is_redact_output_enabled, is_strip_ansi_default,
-};
+use crate::shared::settings::{configured_preview_bytes, is_strip_ansi_default};
 use crate::shared::win_path::collapse_windows_path;
 use chrono::SecondsFormat;
 use serde::{Deserialize, Serialize};
@@ -222,7 +220,8 @@ pub(crate) fn job_payload_with_snapshot(
     let snap = job.state_snapshot();
     let running = snap.status == JobStatus::Running;
 
-    let redacted_command = (opts.include_command && is_redact_output_enabled())
+    let redacted_command = opts
+        .include_command
         .then(|| crate::audit::redact_command(&job.command, job.runtime.as_str()));
     let mut map = to_json_map(&JobMetadataPayload {
         job_id: &job.job_id,
@@ -230,9 +229,7 @@ pub(crate) fn job_payload_with_snapshot(
         still_running: running,
         mode: job.mode.as_str(),
         shell: job.runtime.as_str(),
-        command: redacted_command
-            .as_deref()
-            .or_else(|| opts.include_command.then_some(job.command.as_str())),
+        command: redacted_command.as_deref(),
         cwd: &job.cwd,
         pid: job.pid(),
         started_at: job
@@ -595,7 +592,6 @@ pub(crate) mod test_support {
     use crate::jobs::registry::{AuditTarget, JobRegistry, RegistryLimits};
 
     use std::path::PathBuf;
-    use std::sync::Arc;
 
     pub(crate) fn test_registry() -> JobRegistry {
         JobRegistry::with_limits(RegistryLimits {
@@ -638,7 +634,6 @@ pub(crate) mod test_support {
             stderr_tap: None,
             stdin_bytes: None,
             temp_script: None,
-            runtime_secret_values: Arc::default(),
         })
         .unwrap()
     }

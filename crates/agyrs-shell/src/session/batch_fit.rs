@@ -6,7 +6,7 @@ mod passing;
 use crate::exec::ProcessHandle;
 use crate::jobs::JobRegistry;
 use crate::session::foreground_result::{
-    BatchRefitContext, DeferredScreenLog, active_streams, build_fit_read_hint, redact_exec_outcome,
+    BatchRefitContext, DeferredScreenLog, active_streams, build_fit_read_hint,
     render_head_tail_streams, search_head_tail_fit,
 };
 use crate::session::outcomes::{BatchFailureRow, BatchOutcome, BatchSuccessLogRow, ExecOutcome};
@@ -231,7 +231,6 @@ fn render_head_tail_into_map(
         &mut temp,
         None,
     );
-    redact_exec_outcome(&mut temp, handle.runtime_secret_values());
     obj.insert("stdout".to_string(), json!(temp.stdout));
     obj.insert("stderr".to_string(), json!(temp.stderr));
     for (key, val) in [

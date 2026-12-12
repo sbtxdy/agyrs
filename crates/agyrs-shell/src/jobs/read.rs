@@ -370,7 +370,6 @@ pub async fn read_prepared_job(
                 map.extend(metadata);
             }
         }
-        crate::jobs::redact::redact_job_payload(&mut body.payload, &prepared.target);
     }
 
     body.payload

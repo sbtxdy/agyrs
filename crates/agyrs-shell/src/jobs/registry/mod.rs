@@ -96,7 +96,6 @@ pub struct RetainedLogRegistration {
     pub failed: bool,
     pub timed_out: bool,
     pub killed_by: Option<KillReason>,
-    pub runtime_secret_values: Arc<[String]>,
 }
 
 /// Per-session registry managing live jobs, completed history, evicted live process trees,
@@ -221,7 +220,6 @@ impl JobRegistry {
                 failed: reg.failed,
                 timed_out: reg.timed_out,
                 killed_by: reg.killed_by,
-                runtime_secret_values: reg.runtime_secret_values,
             });
             st.logs.insert(log_id.clone(), Arc::clone(&rec));
             st.log_order.push_back(log_id.clone());
