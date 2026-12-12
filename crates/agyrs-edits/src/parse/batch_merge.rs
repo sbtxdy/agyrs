@@ -5,7 +5,9 @@ use crate::commit::fs_ops::{
     is_git_internal_path, is_path_within_dir, resolve_windows_short_alias_path,
 };
 use crate::commit::identity::{PathIdentity, resolve_path_identity};
-use crate::types::{EditHunk, FileEditInput, MergedEditEntry, SymbolEditKind, SymbolEditOp};
+use crate::types::{
+    AstEdit, EditHunk, FileEditInput, MergedEditEntry, SymbolEditKind, SymbolEditOp,
+};
 use agyrs_core::paths::{
     has_windows_ntfs_ads, is_windows_reserved_device_path, is_windows_unc_path, normalize_lexical,
     rel_posix_under, resolve_checked_path, strip_windows_verbatim, to_posix_path,
@@ -242,6 +244,15 @@ fn collect_entries_and_check_collisions(
         if item.delete {
             continue;
         }
+        if !item.ast_ops.is_empty()
+            && (item.rename_target_path.is_some()
+                || item.hunks.iter().any(|hunk| hunk.patch_anchor.is_some()))
+        {
+            errors.push(format!(
+                "{}: 'ast' cannot be combined with 'rename_to' or 'patch' on the same file",
+                item.rel_path
+            ));
+        }
         let (final_dest, follow_symlinks) = match item.rename_target_path.as_deref() {
             Some(ren) => (ren, false),
             None => (item.write_target_path.as_path(), item.create.is_none()),
@@ -263,6 +274,7 @@ fn collect_entries_and_check_collisions(
 
 struct ValidatedEntry {
     expected_rev: Option<String>,
+    ast: Option<AstEdit>,
     abs_path: PathBuf,
     write_target_path: PathBuf,
     path_key: PathIdentity,
@@ -421,7 +433,7 @@ fn validate_single_entry(
     } else {
         (entry.hunks, Vec::new())
     };
-    let has_text_edits = !hunks.is_empty() || !symbol_ops.is_empty();
+    let has_text_edits = !hunks.is_empty() || !symbol_ops.is_empty() || entry.ast.is_some();
     let has_delete = entry.delete;
     let has_rename = resolved_rename_abs.is_some();
 
@@ -456,6 +468,7 @@ fn validate_single_entry(
     if has_create {
         return Ok(ValidatedEntry {
             expected_rev,
+            ast: None,
             abs_path,
             write_target_path,
             path_key,
@@ -491,6 +504,7 @@ fn validate_single_entry(
 
     Ok(ValidatedEntry {
         expected_rev,
+        ast: entry.ast,
         abs_path,
         write_target_path,
         path_key,
@@ -571,6 +585,7 @@ pub(crate) fn merge_and_validate_entries(
                     rename_rel_path: None,
                     hunks: Vec::new(),
                     symbol_ops: Vec::new(),
+                    ast_ops: Vec::new(),
                 },
             );
             continue;
@@ -632,6 +647,7 @@ pub(crate) fn merge_and_validate_entries(
                 existing.overwrite |= entry.overwrite;
             }
             existing.request_indices.push(idx);
+            existing.ast_ops.extend(entry.ast);
             if !entry.hunks.is_empty() {
                 existing.hunks.extend(entry.hunks);
             }
@@ -656,6 +672,7 @@ pub(crate) fn merge_and_validate_entries(
                     rename_rel_path: entry.rename_rel_path,
                     hunks: entry.hunks,
                     symbol_ops: entry.symbol_ops,
+                    ast_ops: entry.ast.into_iter().collect(),
                 },
             );
         }

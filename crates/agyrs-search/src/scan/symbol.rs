@@ -1,6 +1,6 @@
 use super::discover::{
-    DIR_DISCOVERY_MAX_FILES, DiscoveryParams, SingleFileDiscovery, TargetFile, TextFileMatch,
-    classify_text_file, discover_target_files, map_walked_display_path, prepare_single_file_target,
+    DIR_DISCOVERY_MAX_FILES, SingleFileDiscovery, TargetFile, TextFileMatch, classify_text_file,
+    discover_static_targets, map_walked_display_path,
 };
 use super::engine::TextSearchParams;
 use super::fuzzy::{clamp_fuzzy_line, is_subsequence, starts_word};
@@ -390,43 +390,23 @@ fn rank(
 
 pub(crate) fn run_symbol_search(params: &TextSearchParams<'_>) -> Result<SymbolResult, String> {
     let query = params.query;
-    let type_matcher = FileTypeMatcher::build(query.file_type.as_deref())?;
-    let glob = parse_glob_filter(query.glob.as_deref(), false)?;
     let single = params.target_meta.is_file();
-    let discovery = if single {
-        match prepare_single_file_target(
-            query,
-            params.search_root,
-            params.base_cwd,
-            params.target_meta,
-            &type_matcher,
-            glob.as_ref(),
-        )? {
-            SingleFileDiscovery::Ready(result) => result,
-            SingleFileDiscovery::EarlyReturn(result) => {
-                if query
-                    .result_page
-                    .as_ref()
-                    .is_some_and(|page| page.offset > 0)
-                {
-                    return Err(crate::parse::paging::STALE_PAGE.into());
-                }
-                let body = result.single_file_skip_note.map_or_else(
-                    || "(no symbols matched)".into(),
-                    |note| format!("[incomplete scan: {note}]"),
-                );
-                return Ok(SymbolResult { body, page: None });
+    let discovery = match discover_static_targets(params)? {
+        SingleFileDiscovery::Ready(result) => result,
+        SingleFileDiscovery::EarlyReturn(result) => {
+            if query
+                .result_page
+                .as_ref()
+                .is_some_and(|page| page.offset > 0)
+            {
+                return Err(crate::parse::paging::STALE_PAGE.into());
             }
+            let body = result.single_file_skip_note.map_or_else(
+                || "(no symbols matched)".into(),
+                |note| format!("[incomplete scan: {note}]"),
+            );
+            return Ok(SymbolResult { body, page: None });
         }
-    } else {
-        discover_target_files(&DiscoveryParams {
-            query,
-            search_root: params.search_root,
-            base_cwd: params.base_cwd,
-            type_matcher: &type_matcher,
-            glob_filter: glob.as_ref(),
-            budget: params.budget,
-        })
     };
     let scope = Scope {
         files: discovery.target_files,

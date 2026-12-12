@@ -31,6 +31,10 @@ fn read_journal_file(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
 
 impl Session {
     pub(crate) fn reload_from_disk_locked(&mut self) -> io::Result<()> {
+        self.load_records_locked(false)
+    }
+
+    pub(in crate::journal) fn load_records_locked(&mut self, read_only: bool) -> io::Result<()> {
         let meta_path = self.dir.join("meta.json");
         let (meta_opt, raw_meta_bytes) = match fs::read(&meta_path) {
             Ok(bytes) => match serde_json::from_slice::<SessionMeta>(&bytes) {
@@ -41,6 +45,20 @@ impl Session {
             Err(err) => return Err(err),
         };
 
+        if read_only
+            && meta_opt.as_ref().is_none_or(|meta| {
+                crate::journal::now_ms().saturating_sub(meta.updated_at_ms)
+                    > super::PERSISTENT_CHECKPOINT_TTL.as_millis()
+            })
+        {
+            return Err(io::Error::other(
+                "Checkpoint expired or metadata unavailable",
+            ));
+        }
+        let proofs = meta_opt
+            .as_ref()
+            .map(|meta| meta.proofs.clone())
+            .unwrap_or_default();
         let mut tx_files: Vec<(u64, PathBuf)> = Vec::new();
         for entry in fs::read_dir(&self.dir)? {
             let entry = entry?;
@@ -210,8 +228,13 @@ impl Session {
         self.records = surviving;
         self.blobs = blobs;
         self.labels = labels;
+        self.proofs = proofs;
         self.pending
             .retain(|id| self.records.iter().any(|r| r.id == *id));
+        if read_only {
+            self.last_meta_bytes = raw_meta_bytes.unwrap_or_default();
+            return Ok(());
+        }
         self.clean_pending_deletions();
 
         if meta_dirty || self.discarded_ids() != discarded {

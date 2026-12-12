@@ -5,9 +5,11 @@ mod journal;
 #[cfg(test)]
 pub(crate) use journal::has_active_checkpoints;
 pub use journal::{
-    ExternalBeforeSnapshot, capture_external_before_blob, check_read_only_path,
-    close_checkpoint_session, commit_external_after_snapshot, has_ephemeral_checkpoints,
-    register_workspace_session, run_checkpoint, run_checkpoint_with_services, sweep_orphan_tx_dirs,
+    CheckpointEvidence, ExternalBeforeSnapshot, JournalEvent, JournalSource,
+    capture_external_before_blob, check_read_only_path, close_checkpoint_session,
+    commit_external_after_snapshot, has_ephemeral_checkpoints, read_checkpoint_evidence,
+    register_workspace_session, run_checkpoint, run_checkpoint_with_evidence,
+    run_checkpoint_with_services, sweep_orphan_tx_dirs,
 };
 mod lock_diagnostics;
 mod parse;
@@ -54,15 +56,17 @@ pub use crate::commit::fs_ops::{
     register_platform_fs_backend, set_process_read_only_dirs, set_process_writable_dirs,
 };
 pub use crate::journal::CHECKPOINT_KEYS;
-pub use crate::parse::diagnostics::{EDIT_ENTRY_KEYS, HUNK_KEYS, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS};
+pub use crate::parse::diagnostics::{
+    AST_EDIT_KEYS, EDIT_ENTRY_KEYS, HUNK_KEYS, TOP_LEVEL_KEYS, VERIFY_SPEC_KEYS,
+};
 pub use crate::parse::validation::parse_apply_edits_from_json;
 pub use crate::services::{
     EditServices, LockDiagnostics, LockOwner, VerifyLogHandle, VerifyRequest, VerifyResult,
     VerifyRunner, check_execution_permission,
 };
 pub use crate::types::{
-    ApplyEditsRequest, EditHunk, FileEditInput, InsertMode, MAX_EDITS_PER_CALL, SyntaxCheckMode,
-    VerifyShell, VerifySpec, without_edits,
+    ApplyEditsRequest, AstEdit, EditHunk, FileEditInput, InsertMode, MAX_EDITS_PER_CALL,
+    SyntaxCheckMode, VerifyShell, VerifySpec, without_edits,
 };
 
 pub async fn run_apply_edits(
@@ -423,6 +427,7 @@ async fn run_transaction(
         plan::planner::HunkOptions {
             strict_rev: batch.strict_rev,
             analyzer: ast_analyzer.as_deref(),
+            cancel: services.cancel,
         },
         conflicts,
     );

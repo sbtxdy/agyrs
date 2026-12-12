@@ -51,6 +51,34 @@ pub(crate) enum SingleFileDiscovery {
     EarlyReturn(TextSearchResult),
 }
 
+pub(crate) fn discover_static_targets(
+    params: &super::engine::TextSearchParams<'_>,
+) -> Result<SingleFileDiscovery, String> {
+    let query = params.query;
+    let type_matcher = FileTypeMatcher::build(query.file_type.as_deref())?;
+    let glob = super::glob_filter::parse_glob_filter(query.glob.as_deref(), false)?;
+    if params.target_meta.is_file() {
+        return prepare_single_file_target(
+            query,
+            params.search_root,
+            params.base_cwd,
+            params.target_meta,
+            &type_matcher,
+            glob.as_ref(),
+        );
+    }
+    Ok(SingleFileDiscovery::Ready(discover_target_files(
+        &DiscoveryParams {
+            query,
+            search_root: params.search_root,
+            base_cwd: params.base_cwd,
+            type_matcher: &type_matcher,
+            glob_filter: glob.as_ref(),
+            budget: params.budget,
+        },
+    )))
+}
+
 pub(crate) fn build_walk_options<'a>(
     query: &SearchQuery,
     search_root: &'a Path,

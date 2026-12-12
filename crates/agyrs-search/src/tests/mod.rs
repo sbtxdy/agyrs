@@ -10,6 +10,7 @@ mod paging;
 mod paths_encoding_and_omitted;
 mod proptest_invariants;
 mod search_and_parse;
+mod structural;
 mod symbol;
 
 use agyrs_core::{AstAnalyzer, NoiseKind, NoiseSpan, OutlineSymbol};

@@ -237,6 +237,16 @@ fn assert_schema_props_documented_in_help(
 #[test]
 fn mcp_schema_fields_are_covered_by_cli_help() {
     assert_schema_props_documented_in_help(
+        "changes",
+        "changes",
+        &registered_schema_by_name("changes"),
+        &[
+            ("cwd", "--cwd"),
+            ("target", "--target"),
+            ("session_id", "--session-id"),
+        ],
+    );
+    assert_schema_props_documented_in_help(
         "checkpoint",
         "checkpoint",
         &registered_schema_by_name("checkpoint"),
@@ -285,6 +295,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
         &[
             ("type", "--type"),
             ("pattern", "<PATTERN>"),
+            ("language", "--language"),
             ("path", "--path"),
             ("glob", "--glob"),
             ("kind", "--kind"),
@@ -599,6 +610,7 @@ fn tool_needs_workspace_roots_covers_every_root_consuming_tool_and_aligns_with_s
     let expected_direct: BTreeSet<&str> = [
         "apply_edits",
         "checkpoint",
+        "changes",
         "rename_symbol",
         "inspect",
         "code_actions",
@@ -667,7 +679,7 @@ fn tool_needs_workspace_roots_covers_every_root_consuming_tool_and_aligns_with_s
 #[test]
 fn mcp_schema_byte_budgets_stay_bounded() {
     let tools = register_default_tools(None, None);
-    assert_eq!(tools.len(), 9);
+    assert_eq!(tools.len(), 10);
     let expected_ceilings: &[(&str, usize)] = &[
         ("batch_search", 3_800),
         ("apply_edits", 4_700),
@@ -678,6 +690,7 @@ fn mcp_schema_byte_budgets_stay_bounded() {
         ("rename_symbol", 1_900),
         ("inspect", 1_500),
         ("code_actions", 1_500),
+        ("changes", 650),
     ];
 
     let mut eager_total = 0usize;
@@ -762,7 +775,8 @@ fn mcp_tools_expose_complete_annotations_and_read_only_filter() {
             "quick_outline",
             "read_slices",
             "analyze",
-            "inspect"
+            "inspect",
+            "changes"
         ]
     );
     assert!(!ro_names.contains(&"apply_edits"));
@@ -1050,6 +1064,15 @@ fn apply_edits_schema_keys_match_validator_whitelists_exactly() {
     assert!(edit_schema_keys.contains("insert_symbol"));
     assert!(root_schema_keys.contains("format"));
     assert!(root_schema_keys.contains("session_id"));
+    let ast = &apply_schema["properties"]["edits"]["items"]["properties"]["ast"];
+    assert_eq!(
+        collect_props(ast),
+        agyrs_edits::AST_EDIT_KEYS.iter().copied().collect()
+    );
+    assert_eq!(
+        ast["required"],
+        serde_json::json!(agyrs_edits::AST_EDIT_KEYS)
+    );
 
     let hunk_schema_keys = collect_props(
         &apply_schema["properties"]["edits"]["items"]["properties"]["hunks"]["items"],
@@ -1113,6 +1136,11 @@ async fn batch_search_and_checkpoint_schema_keys_match_validator_whitelists_and_
         "checkpoint schema properties drifted from CHECKPOINT_KEYS"
     );
     assert!(checkpoint_schema["properties"].get("session_id").is_some());
+    assert_eq!(
+        collect_props(&registered_schema_by_name("changes")),
+        crate::changes::CHANGES_KEYS.iter().copied().collect()
+    );
+    assert!(search_types.contains(&json!("ast")));
 
     let apply_ok = agyrs_edits::parse_apply_edits_from_json(
         &json!({

@@ -3080,12 +3080,12 @@ const STALE_DOC_PATTERNS = [
   {
     re: /\b3\s+(?:Eager|常驻)\s*\+\s*9\s+(?:Lazy|懒加载)\b/i,
     exclude: new Set(["README.md", "README.zh-CN.md"]),
-    fix: "Default unified surface is 5 eager + 7 lazy (12 MCP tools, opt-in job_*).",
+    fix: "Default unified surface is 5 eager + 8 lazy (13 MCP tools, opt-in job_*).",
   },
   {
     re: /\bAll\s+12\s+MCP\s+tools\b/i,
     only: new Set(["SECURITY.md"]),
-    fix: "Catalog has 16 MCP tools (12 default + 4 opt-in job_*).",
+    fix: "Catalog has 17 MCP tools (13 default + 4 opt-in job_*).",
   },
   {
     re: /\bIn-memory\s+caches\s+only\b/i,

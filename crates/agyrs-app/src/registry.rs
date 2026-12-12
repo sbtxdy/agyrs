@@ -556,6 +556,7 @@ mod tests {
             "rename_symbol",
             "inspect",
             "code_actions",
+            "changes",
             "exec",
             "exec_batch",
             "log_read",
@@ -592,7 +593,7 @@ mod tests {
                 .expect("all")
                 .enabled
                 .len(),
-            16
+            17
         );
         let job_wait_only =
             Registry::select(Profile::All, Some("job_wait"), None, false).expect("job_wait");
@@ -816,9 +817,9 @@ mod tests {
 
         let all_names = Registry::all_tool_names().join(",");
         let all = Registry::select(Profile::All, Some(&all_names), None, false)
-            .expect("all 16 catalog tools");
+            .expect("all catalog tools");
         let defs = all.definitions();
-        assert_eq!(defs.len(), 16);
+        assert_eq!(defs.len(), 17);
         for def in &defs {
             let name = def["name"].as_str().expect("tool name");
             assert!(

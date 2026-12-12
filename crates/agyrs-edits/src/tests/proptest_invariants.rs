@@ -301,7 +301,7 @@ proptest! {
             .header("a/prop.txt", "b/prop.txt")
             .to_string();
         let hunks = parse_patch(&diff).expect("valid unified diff must parse");
-        let planned = plan_hunks_for_content(&old_text, &hunks, "prop.txt", None, false, Vec::new());
+        let planned = plan_hunks_for_content(&old_text, &hunks, "prop.txt", None, false, Vec::new(), Vec::new());
         prop_assert!(
             planned.errors.is_empty(),
             "patch roundtrip failed: {:?}\ndiff:\n{diff}",
@@ -1106,6 +1106,7 @@ proptest! {
                 rename_rel_path: Some(dst_rel),
                 hunks: Vec::new(),
                 symbol_ops: Vec::new(),
+                ast_ops: Vec::new(),
             });
         }
         prop_assume!(!entries.is_empty());
@@ -1238,7 +1239,7 @@ proptest! {
         for hunk in &mut hunks {
             hunk.ignore_indentation = true;
         }
-        let planned = plan_hunks_for_content(&file_content, &hunks, "demo.rs", None, false, Vec::new());
+        let planned = plan_hunks_for_content(&file_content, &hunks, "demo.rs", None, false, Vec::new(), Vec::new());
         prop_assert!(
             planned.errors.is_empty(),
             "anchored ignore_indentation patch failed: {:?}\nfile:\n{file_content}\npatch:\n{patch}",

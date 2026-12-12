@@ -167,12 +167,26 @@ impl EditServices {
             .backend
             .as_ref()
             .map(|b| b as &dyn agyrs_edits::LockDiagnostics);
-        agyrs_edits::run_checkpoint_with_services(
+        if args.get("action").and_then(Value::as_str) != Some("mark") {
+            return agyrs_edits::run_checkpoint_with_services(
+                args,
+                cwd,
+                config,
+                &writable_dirs,
+                lock_diagnostics,
+            )
+            .await;
+        }
+        agyrs_edits::run_checkpoint_with_evidence(
             args,
             cwd,
             config,
             &writable_dirs,
             lock_diagnostics,
+            Some(|root| {
+                serde_json::to_vec(&agyrs_analyze::capture_worktree_evidence(root, &|| false))
+                    .unwrap_or_default()
+            }),
         )
         .await
     }
@@ -281,7 +295,7 @@ impl EditServices {
     }
 }
 
-fn inject_session_id(args: &mut Value, session_id: Option<&str>) {
+pub(crate) fn inject_session_id(args: &mut Value, session_id: Option<&str>) {
     if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty())
         && let Some(obj) = args.as_object_mut()
         && obj.get("session_id").is_none_or(Value::is_null)

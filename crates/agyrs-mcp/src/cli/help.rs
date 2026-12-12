@@ -21,8 +21,9 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs hook-pre-invocation                                PreInvocation notice & git-drift hook (JSON stdin)\n\
            agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing\n\
            agyrs analyze [OPTIONS] [ACTION] [PATHS...]              Unified 8-action AST/LSP analysis\n\
-           agyrs search [OPTIONS] [PATTERN]                         In-process ripgrep/glob/git search\n\
+           agyrs search [OPTIONS] [PATTERN]                         In-process text, path, Git and AST search\n\
            agyrs checkpoint [OPTIONS] <ACTION>                      Inspect or undo session edits\n\
+           agyrs changes [OPTIONS]                                  Read task changes without verification\n\
            agyrs affected-tests [--base REF] [--staged] [PATHS...]  Suggest narrowly scoped tests\n\
            agyrs read [OPTIONS] <SLICES...>                         Read files, lines or symbols with edit revs\n\
            agyrs outline [OPTIONS] [PATHS...]                       Tree-sitter + lightweight AST outlines\n\
@@ -220,6 +221,18 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",
         ),
+        "changes" => Some(
+            "Usage: agyrs changes [--target LABEL] [--session-id ID] [--cwd DIR]\n\
+             Read task evidence from a resident `agyrs mcp --ipc` session. Never runs commands.\n\
+             --target LABEL           Checkpoint label, transaction ID, last or initial (default)\n\
+             --session-id ID          Optional checkpoint session scope ID\n\
+             --cwd DIR                Workspace root (default: current dir)\n\
+             --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
+             --json-stdin             Read JSON object from stdin\n\
+             --json-file <FILE>       Read JSON object from file\n\
+             --no-ipc                 Disable IPC (no local fallback)\n\
+             -h, --help               Show this help",
+        ),
         "checkpoint" => Some(
             "Usage: agyrs checkpoint [OPTIONS] mark LABEL | list | diff TARGET [--path FILE]... | rollback TARGET [--path FILE]... [--dry-run] [--force]\n\
              \n\
@@ -295,7 +308,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                     agyrs search -t git [OPTIONS] [--] <GIT_SUBCOMMAND...>\n\
                     agyrs search --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
-             In-process ripgrep text/regex/glob/read-only-git search. Supports 1..=20 parallel queries via JSON.\n\
+             Search text, paths, read-only Git, symbols or Tree-sitter patterns. Supports 1..=20 parallel queries via JSON.\n\
              Replay search cursor.arguments as JSON with result_offset and expected_rev.\n\
              For `-t git`, place options before <GIT_SUBCOMMAND> (or pass `--` to forward everything verbatim;\n\
              trailing `--cwd`/`--max-chars`/`--max-bytes`/`--timeout`/`--no-ipc` before `--` are also accepted).\n\
@@ -303,7 +316,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Options:\n\
                --fuzzy                  Rank file paths by basename, contiguous text and word initials (default top 5; MCP uses type: \"fuzzy\").\n\
                                         Supports --path, --max-results, --max-depth and --include-ignored.\n\
-               -t, --type <KIND>        text (default) | regex | glob | git | fuzzy | symbol (name, path, docs)\n\
+               -t, --type <KIND>        text (default) | regex | glob | git | fuzzy | symbol (name, path, docs) | ast\n\
+               --language <LANG>        Required for ast (rs/js/ts/tsx/py); e.g. 'pair($X,$X)'. Ranges are half-open UTF-8 bytes on LF text.\n\
                -p, --path <PATH>        Restrict search to file or subdirectory\n\
                -g, --glob <EXPR>        Glob filter (repeatable; supports !exclusions)\n\
                --kind <KIND>            Glob entry kind: file (default) | directory | all\n\
@@ -349,6 +363,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Single-hunk entries may flatten {path,target,replacement,...} in place of hunks[].\n\
              All hunks match against original file content; regex replacements support $1 and \\1.\n\
              Hunk modes: end_target replaces a whole-line range; insert=before|after inserts whole lines.\n\
+             JSON edits[].ast: language, pattern and replacement ($X). Requires expected_rev; all disjoint hits, strict syntax, no format/best_effort. Preview with --dry-run.\n\
              A unique exact literal replacement may auto-shift a missed line window by up to 50 lines.\n\
              For literal option names use the equals form, e.g. --target=--help or --replacement=--dry-run.\n\
              Writes and verify_cwd default to the workspace and configured writable directories.\n\

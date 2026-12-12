@@ -5,14 +5,17 @@ use crate::parse::diagnostics::{
 };
 use crate::parse::validation::{example_error_result, parse_bool_field, parse_positive_u64};
 use crate::render::format::corrupted_edits_error;
-use crate::types::{EditHunk, InsertMode, MAX_EDITS_PER_CALL};
+use crate::types::{AstEdit, EditHunk, InsertMode, MAX_EDITS_PER_CALL};
 use agyrs_core::ToolOutput;
-use agyrs_core::args::{ArrayParseError, CorruptedItem, parse_maybe_json_array};
+use agyrs_core::args::{
+    ArrayParseError, CorruptedItem, collect_unknown_key_errors, parse_maybe_json_array,
+};
 use serde_json::{Map, Value};
 
 pub(crate) struct ParsedJsonEdit {
     pub(crate) path: Option<String>,
     pub(crate) expected_rev: Option<String>,
+    pub(crate) ast: Option<AstEdit>,
     pub(crate) patch: Option<String>,
     pub(crate) ignore_indentation: bool,
     pub(crate) hunks: Vec<EditHunk>,
@@ -23,6 +26,28 @@ pub(crate) struct ParsedJsonEdit {
     pub(crate) replace_symbol: Option<String>,
     pub(crate) insert_symbol: Option<String>,
     pub(crate) entry_errors: Vec<String>,
+}
+
+fn parse_ast_edit(raw: &Value) -> Result<AstEdit, String> {
+    let obj = raw
+        .as_object()
+        .ok_or_else(|| "'ast' must be an object".to_owned())?;
+    let errors = collect_unknown_key_errors(obj, crate::AST_EDIT_KEYS, &[], &[], "ast.");
+    if !errors.is_empty() {
+        return Err(errors.join("; "));
+    }
+    let required = |key: &str| {
+        obj.get(key)
+            .and_then(Value::as_str)
+            .filter(|value| key == "replacement" || !value.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| format!("'ast.{key}' requires a string (only replacement may be empty)"))
+    };
+    Ok(AstEdit {
+        language: required("language")?,
+        pattern: required("pattern")?,
+        replacement: required("replacement")?,
+    })
 }
 
 fn parse_positive_line_number(val: &Value, field: &str) -> Result<usize, String> {
@@ -282,6 +307,14 @@ pub(crate) fn parse_and_normalize_input_edits(
         };
         let expected_rev = optional_string("expected_rev");
         let patch = optional_string("patch");
+        let ast_value = entry_obj.get("ast").filter(|value| !value.is_null());
+        let ast = match ast_value.map(parse_ast_edit).transpose() {
+            Ok(edit) => edit,
+            Err(err) => {
+                entry_errors.push(err);
+                None
+            }
+        };
         let mut symbol_keys = ["replace_symbol", "insert_symbol", "delete_symbol"]
             .into_iter()
             .filter(|key| entry_obj.get(*key).is_some_and(|value| !value.is_null()));
@@ -289,7 +322,8 @@ pub(crate) fn parse_and_normalize_input_edits(
         let has_symbol_op = symbol_key.is_some();
         let mut replace_symbol = None;
         let mut insert_symbol = None;
-        let has_other_op = patch.is_some()
+        let has_other_op = ast.is_some()
+            || patch.is_some()
             || create.is_some()
             || delete
             || rename_to.is_some()
@@ -490,6 +524,7 @@ pub(crate) fn parse_and_normalize_input_edits(
         parsed_edits.push(ParsedJsonEdit {
             path,
             patch,
+            ast,
             ignore_indentation: patch_ignore_indentation,
             expected_rev,
             hunks: normalized_hunks,

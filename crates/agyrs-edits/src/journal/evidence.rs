@@ -1,0 +1,231 @@
+use super::{Session, now_ms, registry, storage};
+use crate::commit::fs_ops::{
+    anchor_workspace_boundary, is_git_internal_path, read_file_bytes_capped,
+};
+use agyrs_core::paths::{is_safe_private_storage_dir, rel_posix_under, resolve_plugin_data_dir};
+use agyrs_core::rev::sha256_hex;
+use serde::{Deserialize, Serialize};
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+
+const MAX_PROOFS: usize = 4;
+const MAX_PROOF_BYTES: usize = 512 * 1024;
+const MAX_EVENTS: usize = 8192;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct MarkProof {
+    label: String,
+    anchor: u64,
+    timestamp: u128,
+    slot: u8,
+    digest: String,
+}
+
+impl MarkProof {
+    fn filename(&self) -> String {
+        format!("mark-{}.json", self.slot)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum JournalSource {
+    Apply,
+    Hook,
+    Rollback,
+    #[default]
+    Unknown,
+}
+
+pub struct JournalEvent {
+    pub transaction: u64,
+    pub source: JournalSource,
+    pub path: String,
+    pub renamed_from: Option<String>,
+    pub before: Option<String>,
+    pub after: Option<String>,
+}
+
+pub struct CheckpointEvidence {
+    pub root: PathBuf,
+    pub session_key: String,
+    pub anchor: u64,
+    pub timestamp: Option<u128>,
+    pub baseline: Option<Vec<u8>>,
+    pub events: Vec<JournalEvent>,
+    pub partial: bool,
+}
+
+impl Session {
+    pub(super) fn store_proof(&mut self, label: &str, anchor: u64, bytes: &[u8]) {
+        self.proofs.retain(|proof| proof.label != label);
+        if bytes.is_empty()
+            || bytes.len() > MAX_PROOF_BYTES
+            || !self.pending.is_empty()
+            || (!self.persistent && !cfg!(test))
+        {
+            return;
+        }
+        let slot = if self.proofs.len() >= MAX_PROOFS {
+            self.proofs.remove(0).slot
+        } else {
+            (0..MAX_PROOFS as u8)
+                .find(|slot| self.proofs.iter().all(|proof| proof.slot != *slot))
+                .unwrap_or_default()
+        };
+        let proof = MarkProof {
+            label: label.to_owned(),
+            anchor,
+            timestamp: now_ms(),
+            slot,
+            digest: sha256_hex(bytes),
+        };
+        if storage::write_atomic_file(&self.dir, &proof.filename(), bytes).is_ok() {
+            self.proofs.push(proof);
+        }
+    }
+
+    fn load_proof(&self, target: &str, anchor: u64) -> Option<(u128, Vec<u8>)> {
+        let proof = self
+            .proofs
+            .iter()
+            .find(|item| item.label == target && item.anchor == anchor)?;
+        let path = self.dir.join(proof.filename());
+        if !fs::symlink_metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        let (bytes, _) = read_file_bytes_capped(&path, MAX_PROOF_BYTES as u64).ok()?;
+        (sha256_hex(&bytes) == proof.digest).then_some((proof.timestamp, bytes))
+    }
+
+    fn evidence(
+        &self,
+        root: &Path,
+        target: &str,
+        session_key: String,
+    ) -> Result<CheckpointEvidence, String> {
+        let anchor = self.resolve(root, target)?;
+        let (timestamp, baseline) = self.load_proof(target, anchor).unzip();
+        let mut partial = !self.pending.is_empty();
+        let mut previous = anchor;
+        let mut events = Vec::new();
+        let relative = |path: &Path| {
+            rel_posix_under(root, path).filter(|rel| !rel.is_empty() && !is_git_internal_path(path))
+        };
+        let file = |image: &super::Image| match image {
+            super::Image::File(hash) => Some(Some(hash.clone())),
+            super::Image::Absent => Some(None),
+            _ => None,
+        };
+        for record in self
+            .records
+            .iter()
+            .filter(|record| record.root == root && record.id > anchor)
+        {
+            if previous.checked_add(1) != Some(record.id) {
+                partial = true;
+            }
+            previous = record.id;
+            for change in &record.changes {
+                if events.len() == MAX_EVENTS {
+                    partial = true;
+                    break;
+                }
+                let (Some(path), Some(before), Some(after)) = (
+                    relative(&change.after_path),
+                    file(&change.before),
+                    file(&change.after),
+                ) else {
+                    if !matches!(change.before, super::Image::Directory)
+                        && !matches!(change.after, super::Image::Directory)
+                    {
+                        partial = true;
+                    }
+                    continue;
+                };
+                let renamed_from = record
+                    .renames
+                    .iter()
+                    .find_map(|(from, to)| {
+                        (to == &change.after_path).then(|| relative(from)).flatten()
+                    })
+                    .or_else(|| {
+                        (change.before_path != change.after_path)
+                            .then(|| relative(&change.before_path))
+                            .flatten()
+                    });
+                events.push(JournalEvent {
+                    transaction: record.id,
+                    source: record.source,
+                    path,
+                    renamed_from,
+                    before,
+                    after,
+                });
+            }
+        }
+        Ok(CheckpointEvidence {
+            root: root.to_owned(),
+            session_key,
+            anchor,
+            timestamp,
+            baseline,
+            events,
+            partial: partial || previous != self.latest,
+        })
+    }
+}
+
+pub fn read_checkpoint_evidence<T>(
+    cwd: &Path,
+    session_id: Option<&str>,
+    target: &str,
+    observe: impl FnOnce(&Path) -> T,
+) -> Result<(CheckpointEvidence, T), String> {
+    let (_, root) = anchor_workspace_boundary(cwd);
+    let scope = registry::resolve_scope(&root, session_id);
+    let pending =
+        registry::peek_session(&scope, |session| session.pending.clone()).unwrap_or_default();
+    let Some(mut dir) = resolve_plugin_data_dir() else {
+        let (latest, mut evidence) = registry::peek_session(&scope, |session| {
+            session
+                .evidence(&root, target, scope.session_key.clone())
+                .map(|evidence| (session.latest, evidence))
+        })
+        .ok_or_else(|| "Checkpoint session unavailable".to_string())??;
+        let current = observe(&root);
+        evidence.partial |=
+            registry::peek_session(&scope, |session| session.latest) != Some(latest);
+        return Ok((evidence, current));
+    };
+    for component in ["", "checkpoints", &scope.workspace_key, &scope.session_key] {
+        dir.push(component);
+        if !is_safe_private_storage_dir(&dir, &root)
+            || !fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir())
+        {
+            return Err("Checkpoint unavailable or expired for this workspace/session".into());
+        }
+    }
+    let lock_path = dir.join("tx.lock");
+    if !fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.is_file()) {
+        return Err("Checkpoint lock unavailable".into());
+    }
+    let lock = File::open(lock_path).map_err(|error| error.to_string())?;
+    lock.try_lock_shared()
+        .map_err(|_| "Checkpoint is busy; retry after the edit completes")?;
+    let mut session =
+        Session::persistent_unopened(&dir, storage::configured_checkpoint_max_bytes());
+    session.pending = pending;
+    session
+        .load_records_locked(true)
+        .map_err(|error| error.to_string())?;
+    let mut evidence = session.evidence(&root, target, scope.session_key)?;
+    drop(lock);
+    let current = observe(&root);
+    let stable = File::open(dir.join("tx.lock")).is_ok_and(|lock| {
+        lock.try_lock_shared().is_ok()
+            && fs::read(dir.join("meta.json")).is_ok_and(|bytes| bytes == session.last_meta_bytes)
+    });
+    evidence.partial |= !stable;
+    Ok((evidence, current))
+}

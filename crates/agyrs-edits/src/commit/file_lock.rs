@@ -58,7 +58,7 @@ fn slot_for_path(path: &Path, parent_canon_map: &HashMap<&Path, PathBuf>) -> usi
 
 pub(crate) fn collect_plan_lock_paths(plans: &[PlannedWrite]) -> Vec<PathBuf> {
     let mut paths = Vec::with_capacity(plans.len());
-    for plan in plans.iter().filter(|p| !p.is_no_op) {
+    for plan in plans.iter().filter(|plan| plan.needs_snapshot_check()) {
         paths.push(plan.write_target_path.clone());
         if let Some(ren) = plan.rename_target_path() {
             paths.push(ren.to_path_buf());

@@ -74,6 +74,7 @@ pub const IPC_FORWARDABLE_TOOLS: &[&str] = &[
     "pack_context",
     "read_slices",
     "checkpoint",
+    "changes",
     "rename_symbol",
     "inspect",
     "code_actions",

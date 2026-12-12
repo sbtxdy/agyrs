@@ -11,6 +11,8 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+type MarkCapture = fn(&Path) -> Vec<u8>;
+
 #[cfg(test)]
 use super::registry::with_session_in;
 
@@ -46,10 +48,20 @@ pub(super) enum Action {
     Rollback,
 }
 
+#[cfg(test)]
 pub(super) fn mark_label_in_session(
     s: &mut Session,
     canon_root: &Path,
     label: Option<String>,
+) -> Result<String, String> {
+    mark_with_proof(s, canon_root, label, Vec::new())
+}
+
+fn mark_with_proof(
+    s: &mut Session,
+    canon_root: &Path,
+    label: Option<String>,
+    evidence: Vec<u8>,
 ) -> Result<String, String> {
     let label = label
         .filter(|s| {
@@ -77,6 +89,7 @@ pub(super) fn mark_label_in_session(
         .find(|r| r.root == canon_root && !s.pending.contains(&r.id))
         .map_or(s.floor, |r| r.id.max(s.floor));
     s.labels.insert(key, id);
+    s.store_proof(&label, id, &evidence);
     s.write_meta_locked().map_err(|e| e.to_string())?;
     Ok(format!("Marked {label} at t{id:03}"))
 }
@@ -87,7 +100,7 @@ enum PreparedCheckpointWork {
 }
 
 enum PreparedInputs {
-    Mark(Option<String>),
+    Mark(Option<String>, Vec<u8>),
     List,
     Inspect {
         target: String,
@@ -104,8 +117,8 @@ impl PreparedInputs {
         canon_root: &Path,
     ) -> Result<PreparedCheckpointWork, String> {
         match self {
-            Self::Mark(label) => {
-                mark_label_in_session(s, canon_root, label).map(PreparedCheckpointWork::Early)
+            Self::Mark(label, evidence) => {
+                mark_with_proof(s, canon_root, label, evidence).map(PreparedCheckpointWork::Early)
             }
             Self::List => Ok(PreparedCheckpointWork::Early(s.list(canon_root))),
             Self::Inspect {
@@ -179,7 +192,7 @@ impl Request {
     ) -> Result<PreparedInputs, String> {
         self.validate_shape()?;
         match self.action {
-            Action::Mark => Ok(PreparedInputs::Mark(self.label.take())),
+            Action::Mark => Ok(PreparedInputs::Mark(self.label.take(), Vec::new())),
             Action::List => Ok(PreparedInputs::List),
             Action::Rollback | Action::Diff => {
                 let target = self
@@ -250,14 +263,32 @@ impl Request {
         max_bytes: usize,
         config: ToolRuntimeConfig,
         locks: &LockConflicts,
+        capture: Option<MarkCapture>,
     ) -> Result<ToolOutput, String> {
-        let inputs = self.prepare_inputs(scope)?;
+        let mut commit = (self.action != Action::Mark).then(|| commit_mutex().blocking_lock());
+        let mut inputs = self.prepare_inputs(scope)?;
         let canon_root = scope.canon_root;
-        let explicit_sid = self.session_id.as_deref().map(str::trim);
+        let session_id = registry::resolve_session_id(canon_root, self.session_id.as_deref());
+        let explicit_sid = Some(session_id.as_str());
+        let mut starting_tx = None;
+        if let PreparedInputs::Mark(_, ref mut evidence) = inputs
+            && let Some(capture) = capture
+        {
+            starting_tx = registry::with_session_for_scope(canon_root, explicit_sid, |session| {
+                Ok(session.pending.is_empty().then_some(session.latest))
+            })?;
+            *evidence = capture(canon_root);
+        }
+        commit.get_or_insert_with(|| commit_mutex().blocking_lock());
         let ckpt_scope = resolve_scope(canon_root, explicit_sid);
         // Extract the snapshot while briefly holding SESSIONS, then release locks before
         // waiting on cross-process file locks, reading disk files, or writing commits.
         let prepared = registry::with_session_for_scope(canon_root, explicit_sid, |s| {
+            if let PreparedInputs::Mark(_, ref mut evidence) = inputs
+                && starting_tx != Some(s.latest)
+            {
+                evidence.clear();
+            }
             inputs.into_work(s, canon_root)
         })?;
         self.finish_prepared(
@@ -352,6 +383,25 @@ pub async fn run_checkpoint_with_services(
     extra_writable_dirs: &[PathBuf],
     lock_diagnostics: Option<&dyn LockDiagnostics>,
 ) -> ToolOutput {
+    run_checkpoint_with_evidence(
+        args,
+        base_cwd,
+        config,
+        extra_writable_dirs,
+        lock_diagnostics,
+        None,
+    )
+    .await
+}
+
+pub async fn run_checkpoint_with_evidence(
+    args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    extra_writable_dirs: &[PathBuf],
+    lock_diagnostics: Option<&dyn LockDiagnostics>,
+    capture: Option<MarkCapture>,
+) -> ToolOutput {
     run_checkpoint_inner(
         args,
         base_cwd,
@@ -359,6 +409,7 @@ pub async fn run_checkpoint_with_services(
         crate::commit::fs_ops::is_outside_cwd_write_allowed(),
         extra_writable_dirs.to_vec(),
         lock_diagnostics,
+        capture,
     )
     .await
 }
@@ -370,7 +421,16 @@ pub(crate) async fn run_checkpoint_with_outside_cwd(
     config: ToolRuntimeConfig,
     allow_outside_cwd: bool,
 ) -> ToolOutput {
-    run_checkpoint_inner(args, base_cwd, config, allow_outside_cwd, Vec::new(), None).await
+    run_checkpoint_inner(
+        args,
+        base_cwd,
+        config,
+        allow_outside_cwd,
+        Vec::new(),
+        None,
+        None,
+    )
+    .await
 }
 
 async fn run_checkpoint_inner(
@@ -380,6 +440,7 @@ async fn run_checkpoint_inner(
     allow_outside_cwd: bool,
     extra_writable_dirs: Vec<PathBuf>,
     lock_diagnostics: Option<&dyn LockDiagnostics>,
+    capture: Option<MarkCapture>,
 ) -> ToolOutput {
     if let Some(obj) = args.as_object_mut() {
         for key in agyrs_core::args::HOST_TOP_LEVEL_EXTRA_KEYS {
@@ -408,14 +469,13 @@ async fn run_checkpoint_inner(
     let conflicts = LockConflicts::default();
     let conflicts_bg = conflicts.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let _commit = commit_mutex().blocking_lock();
         let scope = restore::RestoreScope {
             norm_root: &norm_cwd,
             canon_root: &canon_cwd,
             allow_outside_cwd,
             extra_writable_dirs: &extra_writable_dirs,
         };
-        req.execute_detached(scope, max_bytes, config, &conflicts_bg)
+        req.execute_detached(scope, max_bytes, config, &conflicts_bg, capture)
     })
     .await;
     let out = match result {

@@ -33,12 +33,13 @@ function successfulEvents() {
   ]
 }
 
-test('verifies the 5 eager and 7 lazy default tool outputs regardless of the final answer language', () => {
+test('verifies the 5 eager and 8 lazy default tool outputs regardless of the final answer language', () => {
   verifyHostEvents(successfulEvents(), workspace, expected)
   const remainingDefault = {
     apply_edits: { inputs: { dry_run: true, edits: [{ path: 'file.rs', target: 'x', replacement: 'y' }] }, output: '0 files modified' },
     exec: { inputs: { command: 'echo ok' }, output: '{"exit_code":0}' },
     checkpoint: { inputs: { action: 'list' }, output: '[]' },
+    changes: { inputs: { target: 'initial' }, output: '{"verify_delta":"unavailable"}' },
     inspect: { inputs: { path: 'file.rs', symbol: 'main' }, output: '[static] main' },
     code_actions: { inputs: { path: 'file.rs', line: 1 }, output: '[semantic] [effects: none] 0 text fix(es).' },
     rename_symbol: { inputs: { path: 'file.rs', symbol: 'main', new_name: 'entry', dry_run: true }, output: '[effects: none]' },
@@ -48,7 +49,7 @@ test('verifies the 5 eager and 7 lazy default tool outputs regardless of the fin
   const remainingEvents = [
     event('mcp_agyrs_agyrs_apply_edits', { cwd: workspace, ...remainingDefault.apply_edits.inputs }, remainingDefault.apply_edits.output),
     event('mcp_agyrs_agyrs_exec', { cwd: workspace, ...remainingDefault.exec.inputs }, remainingDefault.exec.output),
-    ...['inspect', 'code_actions', 'rename_symbol'].flatMap(name => [
+    ...['inspect', 'code_actions', 'rename_symbol', 'changes'].flatMap(name => [
       event('read_file', { Path: join(definitionsDir, `${name}.json`) }, 'lazy schema'),
       event('call_mcp_tool', {
         ServerName: 'agyrs_agyrs', ToolName: name, Arguments: { cwd: workspace, ...remainingDefault[name].inputs },

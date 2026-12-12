@@ -175,6 +175,7 @@ async fn dispatch_tool(
             )
             .await
         }
+        "changes" => crate::changes::run_changes(args, &cwd, cfg, ctx.call).await,
         "checkpoint" => {
             let mut out = ctx.edits.checkpoint(args, &cwd, cfg, ctx.call).await;
             crate::lsp_rename::notify_lsp_after_checkpoint(&mut out).await;
@@ -313,6 +314,13 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         build_definition: crate::code_actions::build_code_actions_definition,
         extract_absolute_targets: |args| extract_abs_targets_for_tool("code_actions", args),
     },
+    ToolSpec {
+        name: "changes",
+        cli_subcommand: "changes",
+        read_only: true,
+        build_definition: build_changes_definition,
+        extract_absolute_targets: |_| None,
+    },
 ];
 pub const IPC_ONLY_CODE_TOOL_SPECS: &[IpcCodeToolSpec] = &[
     IpcCodeToolSpec {
@@ -361,6 +369,23 @@ pub const IPC_ONLY_CODE_TOOL_SPECS: &[IpcCodeToolSpec] = &[
         extract_absolute_targets: |a| extract_abs_targets_for_tool("lsp_status", a),
     },
 ];
+
+fn build_changes_definition(inline_max_bytes: usize) -> Value {
+    json!({
+        "name":"changes",
+        "title":"Task changes",
+        "description":format!("Read checkpoint evidence and verification status without running commands ({inline_max_bytes}B max)."),
+        "annotations":tool_annotations(true),
+        "inputSchema":{
+            "type":"object", "additionalProperties":false,
+            "properties":{
+                "cwd":s_str("Workspace root."),
+                "target":s_str("Checkpoint label, transaction ID, last or initial (default)."),
+                "session_id":s_str("Checkpoint scope.")
+            }
+        }
+    })
+}
 
 fn build_checkpoint_definition(inline_max_bytes: usize) -> Value {
     json!({
@@ -581,7 +606,8 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
     let (min_max_chars, default_search_max_chars) =
         compute_default_max_chars(inline_max_bytes, DEFAULT_SEARCH_MIN_MAX_CHARS);
     let query_props = json!({
-        "type": s_enum(&["text", "regex", "glob", "git", "fuzzy", "symbol"], "fuzzy: paths; symbol: name, path and doc terms."),
+        "type": s_enum(&["text", "regex", "glob", "git", "fuzzy", "symbol", "ast"], "fuzzy: paths; symbol: name, path and doc terms."),
+        "language": s_str("Required for ast ($X): rs/js/ts/tsx/py."),
         "pattern": s_str("Pattern, terms, or read-only git args."),
         "path": s_str("File or subdirectory scope (relative or abs)."),
         "glob": s_str("File glob filter (supports '!dir/' exclusions)."),
@@ -688,6 +714,19 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
         s_bool("Allow create to overwrite."),
     );
     edit_item_props.insert("expected_rev".into(), s_str("12-hex rev for CAS check."));
+    edit_item_props.insert(
+        "ast".into(),
+        json!({
+            "type":"object", "additionalProperties":false,
+            "description":"All AST hits; requires expected_rev. Preview first.",
+            "properties":{
+                "language":{"type":"string"},
+                "pattern":{"type":"string"},
+                "replacement":{"type":"string"}
+            },
+            "required":["language","pattern","replacement"]
+        }),
+    );
     edit_item_props.insert(
         "patch".into(),
         s_str("Single-file diff; prefer count-free @@ or @@ <anchor> headers."),

@@ -19,7 +19,8 @@ pub use dep_graph::{
 };
 pub use diff_impact::{
     DEFAULT_CALLERS_PER_SYMBOL, DiffImpactRequest, MAX_CALLERS_PER_SYMBOL, MIN_CALLERS_PER_SYMBOL,
-    parse_diff_impact_from_json, run_diff_impact, run_diff_impact_request,
+    WorktreeEvidence, capture_worktree_evidence, parse_diff_impact_from_json, run_diff_impact,
+    run_diff_impact_request,
 };
 pub use pack::{
     DEFAULT_PACK_FILES, MAX_PACK_FILES, MIN_PACK_FILES, PackCompressMode, PackRequest,

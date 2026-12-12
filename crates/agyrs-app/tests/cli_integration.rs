@@ -746,8 +746,8 @@ fn mcp_default_and_explicit_subcommand_remain_compatible() {
         .collect();
     assert_eq!(def_lines.len(), 2);
     let def_tools = def_lines[1]["result"]["tools"].as_array().expect("tools");
-    assert_eq!(def_tools.len(), 12);
-    for name in ["inspect", "code_actions"] {
+    assert_eq!(def_tools.len(), 13);
+    for name in ["inspect", "code_actions", "changes"] {
         let tool = def_tools.iter().find(|tool| tool["name"] == name).unwrap();
         assert_ne!(tool["_meta"]["anthropic/alwaysLoad"], true);
     }
@@ -1583,7 +1583,7 @@ fn schema_subcommand_end_to_end() {
     );
     let parsed_all: Value = serde_json::from_str(trimmed_all).expect("valid schema json");
     let tools = parsed_all["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 13);
     assert_eq!(tools[0]["name"], "batch_search");
     assert_eq!(tools[0]["cli_subcommand"], "search");
 
@@ -1638,6 +1638,7 @@ fn schema_subcommand_end_to_end() {
         "quick_outline",
         "read_slices",
         "checkpoint",
+        "changes",
         "analyze",
         "exec",
         "exec_batch",

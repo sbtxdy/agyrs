@@ -271,6 +271,8 @@ pub(super) fn commit_external_with_session(
     let id = session.latest;
     let record = Record {
         id,
+        source: super::JournalSource::Hook,
+        renames: Vec::new(),
         root: canon_ws.to_path_buf(),
         time_ms: now_ms(),
         changes: vec![Change {

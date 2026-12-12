@@ -1,5 +1,6 @@
 //! Code-engine library and hook/metadata entrypoints for `agyrs` (`--version`, `--build-info`, `session-start`, `hook-pre-tool`, `hook-post-tool`, and `hook-pre-invocation`).
 
+mod changes;
 pub mod cli;
 mod code_actions;
 #[cfg(test)]
@@ -273,7 +274,8 @@ mod contract_snapshot_tests {
                 "analyze",
                 "rename_symbol",
                 "inspect",
-                "code_actions"
+                "code_actions",
+                "changes"
             ]
         );
 

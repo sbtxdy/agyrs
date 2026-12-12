@@ -133,7 +133,7 @@ fn check_single_plan_cas(
     conflicts: &LockConflicts,
     now: SystemTime,
 ) -> Option<String> {
-    if plan.is_no_op {
+    if !plan.needs_snapshot_check() {
         return None;
     }
 
@@ -431,7 +431,7 @@ fn check_single_plan_boundary_under_lock(
     policy: &LockBoundaryPolicy<'_>,
     parent_canon_map: &HashMap<&Path, PathBuf>,
 ) -> Option<String> {
-    if plan.is_no_op {
+    if !plan.needs_snapshot_check() {
         return None;
     }
     let (operates_on_link, check_real) = plan_boundary_check_flags(plan);
@@ -470,7 +470,7 @@ pub(crate) fn verify_plans_boundaries_under_lock(
     let mut unique_parents: Vec<&Path> = Vec::new();
     let mut seen_parents: HashSet<&Path> = HashSet::new();
     for plan in &plans {
-        if plan.is_no_op {
+        if !plan.needs_snapshot_check() {
             continue;
         }
         if let Some(parent) = plan.write_target_path.parent()

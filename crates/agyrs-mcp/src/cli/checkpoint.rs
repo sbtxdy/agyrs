@@ -1,7 +1,41 @@
 use super::clap_args::{CommonBaseArgs, parse_cli_bool, parse_subcommand_args};
-use super::options::{CliOutcome, resolve_cli_cwd, try_forward_cli_ipc};
+use super::options::{
+    CliOutcome, CommonCliFlags, insert_opt, resolve_cli_cwd, try_forward_cli_ipc,
+};
 use clap::Parser;
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
+
+#[derive(Debug, Parser)]
+struct ChangesCliArgs {
+    #[arg(long)]
+    target: Option<String>,
+    #[arg(long)]
+    session_id: Option<String>,
+    #[command(flatten)]
+    common: CommonBaseArgs,
+}
+
+pub(super) async fn run_changes_cli(
+    args: &[String],
+    stdin: Option<&str>,
+) -> Result<CliOutcome, CliOutcome> {
+    let Some(cli) = parse_subcommand_args::<ChangesCliArgs>("changes", args)? else {
+        return Ok(CliOutcome::ok(
+            super::subcommand_help_text("changes").unwrap_or_default(),
+        ));
+    };
+    let common = cli.common.into_common_flags();
+    let (mut payload, json_cwd) = if common.wants_json(cli.target.is_some(), stdin) {
+        common
+            .load_json_object(stdin, "changes", None, None, "Expected a changes object.")
+            .await?
+    } else {
+        (Map::new(), None)
+    };
+    insert_opt(&mut payload, "target", cli.target);
+    insert_opt(&mut payload, "session_id", cli.session_id);
+    forward_session("changes", "Changes", payload, common, json_cwd.as_deref()).await
+}
 
 #[derive(Debug, Parser)]
 struct CheckpointCliArgs {
@@ -94,7 +128,24 @@ pub(super) async fn run_checkpoint_cli(
     if !cli.paths.is_empty() {
         payload.insert("paths".into(), json!(cli.paths));
     }
-    let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
+    forward_session(
+        "checkpoint",
+        "Checkpoint",
+        payload,
+        common,
+        json_cwd.as_deref(),
+    )
+    .await
+}
+
+async fn forward_session(
+    tool: &str,
+    title: &str,
+    mut payload: Map<String, Value>,
+    common: CommonCliFlags,
+    json_cwd: Option<&str>,
+) -> Result<CliOutcome, CliOutcome> {
+    let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd)?;
     let cfg = common.runtime_config();
     if common.no_ipc || crate::ipc::ipc_disabled_by_env() {
         let reason = if common.no_ipc {
@@ -103,11 +154,11 @@ pub(super) async fn run_checkpoint_cli(
             crate::ipc::ENV_NO_IPC
         };
         return Ok(CliOutcome::tool_err(format!(
-            "Checkpoint requires resident MCP session IPC, but IPC is disabled by {reason}. Omit --no-ipc (and unset AGYRS_NO_IPC) and run agyrs mcp --ipc with the workspace root."
+            "{title} requires resident MCP session IPC, but IPC is disabled by {reason}. Omit --no-ipc (and unset AGYRS_NO_IPC) and run agyrs mcp --ipc with the workspace root."
         )));
     }
     Ok(
-        try_forward_cli_ipc("checkpoint", &mut payload, &cwd, &cfg, false)
+        try_forward_cli_ipc(tool, &mut payload, &cwd, &cfg, false)
             .await
             .unwrap_or_else(|| {
                 CliOutcome::tool_err(

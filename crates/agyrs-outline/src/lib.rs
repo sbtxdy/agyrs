@@ -8,6 +8,7 @@ mod parse;
 mod render;
 mod sfc;
 mod slices;
+mod structural;
 mod tool;
 mod tool_notes;
 mod ts;
@@ -45,6 +46,14 @@ pub struct TreeSitterAstAnalyzer;
 impl AstAnalyzer for TreeSitterAstAnalyzer {
     fn is_supported_path(&self, path: &Path) -> bool {
         lang::is_supported_outline_path(path)
+    }
+
+    fn compile_ast(
+        &self,
+        language: &str,
+        pattern: &str,
+    ) -> Result<Box<dyn agyrs_core::structural::StructuralPattern>, String> {
+        structural::compile(language, pattern)
     }
 
     fn extract_symbols(&self, path: &Path, lines: &[&str]) -> Vec<OutlineSymbol> {

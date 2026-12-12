@@ -121,7 +121,7 @@ fn collect_inapplicable_params(query: &SearchQuery) -> Vec<&'static str> {
                 bad.push("with_stats");
             }
         }
-        SearchQueryType::Fuzzy | SearchQueryType::Symbol => {
+        SearchQueryType::Fuzzy | SearchQueryType::Symbol | SearchQueryType::Ast => {
             if query.multiline {
                 bad.push("multiline");
             }
@@ -146,7 +146,8 @@ fn collect_inapplicable_params(query: &SearchQuery) -> Vec<&'static str> {
             if query.exclude_strings {
                 bad.push("exclude_strings");
             }
-            if query.encoding != RequestedEncoding::Auto {
+            if query.query_type != SearchQueryType::Ast && query.encoding != RequestedEncoding::Auto
+            {
                 bad.push("encoding");
             }
             if query.with_stats {
@@ -229,6 +230,7 @@ pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuer
             }
             SearchQueryType::Fuzzy => "fuzzy only matches file paths/names",
             SearchQueryType::Symbol => "symbol ranks AST declarations by name, path and docs",
+            SearchQueryType::Ast => "ast matches syntax nodes, not text",
         };
         return Err(format!(
             "Parameter(s) not supported for type: \"{type_name}\" queries: {list} ({hint})"
