@@ -79,7 +79,14 @@ test('host profile aligns advertised and actual code and compact shell budgets',
     writeFileSync(join(dir, 'budget.txt'), lines)
     const read = await call(client, 'read_slices', { cwd: dir, slices: [{ path: 'budget.txt' }] })
     assert.equal(read.isError, false, text(read))
-    assert.equal(text(read).includes('405:abc'), limit > 12000, name)
+    if (name === 'codex-mcp-client') {
+      assert.match(read.structuredContent.text, /405:abc/)
+      assert.equal(read.structuredContent.complete, true)
+      assert.match(text(read), /structuredContent\.text/)
+    } else {
+      assert.equal(read.structuredContent.text, undefined)
+      assert.equal(text(read).includes('405:abc'), false, name)
+    }
     assert.ok(Buffer.byteLength(JSON.stringify(read)) <= limit)
     const result = await call(client, 'exec', { cwd: dir, command: "printf '%012000d' 0" })
     const payload = JSON.parse(text(result))
@@ -88,6 +95,62 @@ test('host profile aligns advertised and actual code and compact shell budgets',
     assert.ok(Buffer.byteLength(text(result)) <= limit)
     if (limit < 12000) assert.ok(payload.read_hint && payload.log_id, name)
   }
+})
+
+test('Codex receives code text alongside cursors, trace evidence and edit receipts', options, async t => {
+  const { client, dir } = await connect(t, ['--profile', 'code'], tmpdir(), {
+    AGYRS_HOST_PROFILE: 'codex', AGYRS_LSP_DISABLE: '1',
+  })
+  const path = 'entry.rs'
+  writeFileSync(join(dir, path), 'fn start() { mid(); mid(); }\nfn mid() { end(); }\nfn end() {}\n')
+  const read = async (name, args) => {
+    const result = await call(client, name, { cwd: dir, ...args })
+    assert.equal(result.isError, false, text(result))
+    assert.equal(result.structuredContent.text, text(result), name)
+    return result.structuredContent
+  }
+  const slices = [{ path }]
+  const initial = await read('read_slices', { slices })
+  assert.match(initial.text, /fn start\(\)/)
+  const since_rev = initial.text.match(/\[rev:([a-f0-9]{12})/)?.[1]
+  assert.ok(since_rev)
+  assert.match((await read('read_slices', { slices, since_rev })).text, /Unchanged/)
+  const first = await read('batch_search', { queries: [{ type: 'ast', language: 'rs', pattern: 'mid()', path, max_results: 1 }] })
+  assert.match(first.text, /entry\.rs/)
+  assert.equal(first.complete, false)
+  const last = await read(first.cursor.tool, first.cursor.arguments)
+  assert.equal(last.complete, true)
+  assert.notEqual(last.text, first.text)
+  const trace = await read('trace', { symbol: 'start', to: 'end' })
+  assert.match(trace.text, /-> mid[\s\S]*-> end/)
+  assert.equal(typeof trace.complete, 'boolean')
+  const denied = await call(client, 'apply_edits', editRequest(dir, { format: true }))
+  assert.equal(denied.isError, true)
+  assert.equal(denied.structuredContent.write, 'none')
+  assert.equal(denied.structuredContent.text, text(denied))
+  assert.match(denied.structuredContent.text, /format/i)
+})
+
+test('Codex dense pages preserve every line across the wire limit', options, async t => {
+  const limit = 4096
+  const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_MAX_INLINE_BYTES: String(limit) }, 'codex')
+  const path = 'dense.txt'
+  const lines = Array.from({ length: 170 }, (_, index) => `line-${index} 猫🐾 "\\quoted\\"`)
+  writeFileSync(join(dir, path), lines.join('\n') + '\n')
+  const seen = []
+  let args = { slices: [{ path }] }
+  for (let page = 0; page < 10; page++) {
+    const result = await call(client, 'read_slices', { cwd: dir, ...args })
+    assert.equal(result.isError, false, text(result))
+    assert.ok(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: page, result })) <= limit)
+    const { text: body, cursor, complete } = result.structuredContent
+    for (const match of body.matchAll(/^\d+:(.+)$/gmu)) seen.push(match[1])
+    if (complete) break
+    assert.equal(cursor.tool, 'read_slices')
+    assert.match(cursor.arguments.slices[0].expected_rev, /^[a-f0-9]{12}$/)
+    args = cursor.arguments
+  }
+  assert.deepEqual(seen, lines)
 })
 
 test('explicit host, budget, eager and code permissions take precedence over client identity', options, async t => {
@@ -101,6 +164,7 @@ test('explicit host, budget, eager and code permissions take precedence over cli
   const result = await call(client, 'apply_edits', editRequest(dir, { format: true }))
   assert.equal(result.isError, true)
   assert.equal(result.structuredContent.write, 'none')
+  assert.equal(result.structuredContent.text, undefined)
   for (const name of ['apply_edits', 'rename_symbol']) {
     const denied = await call(client, name, { cwd: 'C:relative', verify: 'echo not-run' })
     assert.equal(denied.isError, true)
@@ -841,8 +905,8 @@ test('verify_delta compares only recorded evidence across CLI and MCP, bound to 
   assert.equal(comparison.status, 0, comparison.stderr)
   assert.deepEqual(JSON.parse(comparison.stdout).summary, delta.structuredContent.summary)
   assert.equal((await call(client, 'verify_delta', { ...scope, session_id: 'different' })).structuredContent.summary, null)
-  writeFileSync(join(dir, '.hidden'), 'not in changes inventory')
-  assert.equal((await changes()).verify_delta, 'unavailable')
+  writeFileSync(join(dir, '.hidden'), 'excluded by shared worktree inventory')
+  assert.deepEqual((await changes()).verify_delta, delta.structuredContent.summary)
   writeFileSync(join(dir, 'subject.txt'), 'external')
   assert.equal((await call(client, 'verify_delta', scope)).structuredContent.state, 'stale')
   assert.equal((await changes()).verify_delta, 'unavailable')

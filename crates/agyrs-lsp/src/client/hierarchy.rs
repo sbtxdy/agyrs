@@ -1,6 +1,8 @@
-use super::{LspClient, LspError, PositionEncoding, content_rev, indexing_timeout, to_lsp_col};
+use super::{
+    LspClient, LspError, PositionEncoding, content_rev, indexing_timeout, open_doc_key, to_lsp_col,
+};
 use crate::diag_parse::parse_pos;
-use agyrs_core::paths::file_uri_to_path;
+use agyrs_core::paths::{canonicalize_best_effort, file_uri_to_path};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -29,6 +31,14 @@ fn invalid(message: &str) -> LspError {
     }
 }
 
+fn item_uri_matches_target(item_uri: &str, target_path: &Path) -> bool {
+    let Some(item_path) = file_uri_to_path(item_uri).filter(|path| path.is_absolute()) else {
+        return false;
+    };
+    open_doc_key(&canonicalize_best_effort(&item_path))
+        == open_doc_key(&canonicalize_best_effort(target_path))
+}
+
 fn parse_calls(
     result: &Value,
     incoming: bool,
@@ -44,7 +54,8 @@ fn parse_calls(
         let path = item["uri"]
             .as_str()
             .and_then(file_uri_to_path)
-            .filter(|path| path.is_absolute());
+            .filter(|path| path.is_absolute())
+            .map(|path| canonicalize_best_effort(&path));
         let start = parse_pos(item.pointer("/selectionRange/start"));
         if let (Some(path), Some((line0, column0))) = (path, start) {
             output.targets.push(CallTarget {
@@ -73,11 +84,12 @@ impl LspClient {
         }
         let deadline = tokio::time::Instant::now() + timeout;
         let _guard = self.doc_sync_lock.lock().await;
-        let (uri, _, source, _) = self.sync_document_inner(path).await?;
+        let target_path = canonicalize_best_effort(path);
+        let (uri, _, source, _) = self.sync_document_inner(&target_path).await?;
         if content_rev(&source) != expected_rev {
             return Err(invalid("source changed while tracing; retry"));
         }
-        self.resync_other_open_docs_inner(path).await;
+        self.resync_other_open_docs_inner(&target_path).await;
         if !self.wait_for_initial_ready(deadline).await? {
             return Err(indexing_timeout(PREPARE, timeout));
         }
@@ -93,7 +105,9 @@ impl LspClient {
         let Some([item]) = prepared.as_array().map(Vec::as_slice) else {
             return Err(invalid("missing or ambiguous declaration"));
         };
-        if item["uri"].as_str() != Some(uri.as_str())
+        if !item["uri"]
+            .as_str()
+            .is_some_and(|item_uri| item_uri_matches_target(item_uri, &target_path))
             || parse_pos(item.pointer("/selectionRange/start")) != Some(position)
         {
             return Err(invalid("Call Hierarchy returned a different declaration"));
@@ -132,5 +146,71 @@ mod tests {
         assert!(parse_calls(&Value::Null, false, PositionEncoding::Utf8).is_err());
         let empty = parse_calls(&json!([]), false, PositionEncoding::Utf8).unwrap();
         assert!(!empty.partial && empty.targets.is_empty());
+    }
+
+    #[test]
+    fn item_uri_matching_handles_vscode_encoded_windows_drive_and_rejects_other_files() {
+        let dir = std::env::temp_dir().join(format!("agyrs-hierarchy-uri-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let app = dir.join("app.ts");
+        let other = dir.join("other.ts");
+        std::fs::write(&app, "export function run() {}\n").unwrap();
+        std::fs::write(&other, "export function other() {}\n").unwrap();
+
+        let canon_app = canonicalize_best_effort(&app);
+        let canon_other = canonicalize_best_effort(&other);
+        let app_uri = path_to_file_uri(&canon_app).unwrap();
+        let other_uri = path_to_file_uri(&canon_other).unwrap();
+
+        assert!(item_uri_matches_target(&app_uri, &canon_app));
+        assert!(!item_uri_matches_target(&other_uri, &canon_app));
+        assert!(!item_uri_matches_target("", &canon_app));
+        assert!(!item_uri_matches_target(
+            "https://example.invalid/app.ts",
+            &canon_app
+        ));
+
+        let to_vscode_uri = |uri: &str, pct: &str| -> Option<String> {
+            let rest = uri.strip_prefix("file:///")?;
+            let bytes = rest.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0].is_ascii_alphabetic()
+                && bytes[1] == b':'
+                && bytes[2] == b'/'
+            {
+                let drive = (bytes[0] as char).to_ascii_lowercase();
+                Some(format!("file:///{drive}{pct}{}", &rest[2..]))
+            } else {
+                None
+            }
+        };
+
+        if let Some(vscode_upper) = to_vscode_uri(&app_uri, "%3A") {
+            assert_ne!(vscode_upper, app_uri);
+            assert!(item_uri_matches_target(&vscode_upper, &canon_app));
+            let vscode_lower = to_vscode_uri(&app_uri, "%3a").unwrap();
+            assert!(item_uri_matches_target(&vscode_lower, &canon_app));
+            let localhost_uri = vscode_upper.replacen("file:///", "file://localhost/", 1);
+            assert!(item_uri_matches_target(&localhost_uri, &canon_app));
+
+            let other_vscode = to_vscode_uri(&other_uri, "%3A").unwrap();
+            assert!(!item_uri_matches_target(&other_vscode, &canon_app));
+
+            let calls = json!([{
+                "from": {
+                    "uri": vscode_upper,
+                    "selectionRange": { "start": { "line": 0, "character": 16 } }
+                }
+            }]);
+            let parsed = parse_calls(&calls, true, PositionEncoding::Utf16).unwrap();
+            assert!(!parsed.partial);
+            assert_eq!(parsed.targets.len(), 1);
+            assert_eq!(parsed.targets[0].path, canon_app);
+        } else if cfg!(windows) {
+            panic!("expected Windows drive URI: {app_uri}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

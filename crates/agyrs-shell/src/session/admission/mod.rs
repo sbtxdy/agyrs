@@ -4,6 +4,8 @@
 
 mod native;
 mod policy;
+mod policy_inline;
+mod policy_rules;
 mod policy_subshell;
 mod policy_targets;
 mod workspace;

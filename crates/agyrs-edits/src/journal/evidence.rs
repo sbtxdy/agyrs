@@ -124,7 +124,7 @@ impl Session {
             .iter()
             .filter(|record| record.root == root && record.id > anchor)
         {
-            if previous.checked_add(1) != Some(record.id) {
+            if self.advance_discarded(previous).checked_add(1) != Some(record.id) {
                 partial = true;
             }
             previous = record.id;
@@ -178,7 +178,7 @@ impl Session {
             timestamp,
             baseline,
             events,
-            partial: partial || previous != self.latest,
+            partial: partial || self.advance_discarded(previous) != self.latest,
         })
     }
 }

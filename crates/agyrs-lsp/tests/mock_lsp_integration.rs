@@ -3698,3 +3698,416 @@ process.stdin.on("data", (chunk) => {
     mgr.shutdown_all().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn call_hierarchy_accepts_vscode_encoded_windows_uri_and_rejects_mismatched_file() {
+    let root = temp_dir("hierarchy-vscode-uri");
+    let src_dir = root.join("src");
+    fs::create_dir_all(&src_dir).expect("mkdir src");
+    fs::write(root.join("tsconfig.json"), "{}").expect("tsconfig");
+
+    let app_ts = src_dir.join("app.ts");
+    let caller_ts = src_dir.join("caller.ts");
+    let helper_ts = src_dir.join("helper.ts");
+    let other_ts = src_dir.join("other.ts");
+    let app_source = "export function targetFn() { return helperFn(); }\nexport function wrongDecl() { return 0; }\n";
+    fs::write(&app_ts, app_source).expect("write app.ts");
+    fs::write(
+        &caller_ts,
+        "import { targetFn } from './app';\nexport function run() { return targetFn(); }\n",
+    )
+    .expect("write caller.ts");
+    fs::write(&helper_ts, "export function helperFn() { return 1; }\n").expect("write helper.ts");
+    fs::write(&other_ts, "export function unrelated() {}\n").expect("write other.ts");
+
+    let script = root.join("mock_hierarchy_lsp.mjs");
+    fs::write(
+        &script,
+        r#"
+let buffer = Buffer.alloc(0);
+
+function send(msg) {
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${payload.length}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}
+
+function toVscodeUri(uri) {
+  return uri.replace(/^file:\/\/\/([A-Za-z]):\//, (_, drive) => `file:///${drive.toLowerCase()}%3A/`);
+}
+
+let srvReqId = 9000;
+function handleMsg(msg) {
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        capabilities: {
+          positionEncoding: "utf-16",
+          textDocumentSync: 1,
+          callHierarchyProvider: true,
+        },
+        serverInfo: { name: "mock-hierarchy-lsp", version: "1.0" },
+      },
+    });
+    return;
+  }
+  if (msg.method === "initialized") {
+    send({ jsonrpc: "2.0", id: srvReqId++, method: "window/workDoneProgress/create", params: { token: "idx-1" } });
+    send({ jsonrpc: "2.0", method: "$/progress", params: { token: "idx-1", value: { kind: "begin", title: "indexing" } } });
+    send({ jsonrpc: "2.0", method: "$/progress", params: { token: "idx-1", value: { kind: "end" } } });
+    return;
+  }
+  if (msg.method === "textDocument/prepareCallHierarchy") {
+    const uri = msg.params.textDocument.uri;
+    const pos = msg.params.position;
+    const baseDirUri = uri.substring(0, uri.lastIndexOf("/"));
+    const itemUri = pos.line === 0 ? toVscodeUri(uri) : toVscodeUri(baseDirUri + "/other.ts");
+    const range = { start: pos, end: { line: pos.line, character: pos.character + 8 } };
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: [{ name: "targetFn", kind: 12, uri: itemUri, range, selectionRange: range }],
+    });
+    return;
+  }
+  if (msg.method === "callHierarchy/incomingCalls") {
+    const uri = msg.params.item.uri;
+    const baseDirUri = uri.substring(0, uri.lastIndexOf("/"));
+    const range = { start: { line: 1, character: 16 }, end: { line: 1, character: 19 } };
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: [{
+        from: { name: "run", kind: 12, uri: toVscodeUri(baseDirUri + "/caller.ts"), range, selectionRange: range },
+        fromRanges: [range],
+      }],
+    });
+    return;
+  }
+  if (msg.method === "callHierarchy/outgoingCalls") {
+    const uri = msg.params.item.uri;
+    const baseDirUri = uri.substring(0, uri.lastIndexOf("/"));
+    const range = { start: { line: 0, character: 16 }, end: { line: 0, character: 24 } };
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: [{
+        to: { name: "helperFn", kind: 12, uri: toVscodeUri(baseDirUri + "/helper.ts"), range, selectionRange: range },
+        fromRanges: [range],
+      }],
+    });
+    return;
+  }
+  if (msg.method === "shutdown") {
+    send({ jsonrpc: "2.0", id: msg.id, result: null });
+    return;
+  }
+  if (msg.method === "exit") {
+    process.exit(0);
+  }
+}
+
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  while (true) {
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const header = buffer.slice(0, sep).toString("utf8");
+    const m = /Content-Length:\s*(\d+)/i.exec(header);
+    if (!m) break;
+    const len = Number(m[1]);
+    const total = sep + 4 + len;
+    if (buffer.length < total) break;
+    const body = buffer.slice(sep + 4, total).toString("utf8");
+    buffer = buffer.slice(total);
+    handleMsg(JSON.parse(body));
+  }
+});
+"#,
+    )
+    .expect("write mock hierarchy script");
+
+    let mut overrides = HashMap::new();
+    overrides.insert(LspLanguage::TypeScript, script);
+    let mgr = LspManager::with_overrides(2, Duration::from_secs(60), false, overrides);
+    let app_rev = agyrs_core::rev::content_rev(app_source);
+
+    let incoming = mgr
+        .call_hierarchy_at(
+            &app_ts,
+            ((0, 16), &app_rev),
+            &root,
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("incoming call hierarchy with vscode-uri");
+    assert!(!incoming.partial);
+    assert_eq!(incoming.targets.len(), 1);
+    assert_eq!(
+        incoming.targets[0].path,
+        agyrs_core::paths::canonicalize_best_effort(&caller_ts)
+    );
+    assert_eq!(incoming.targets[0].line, 2);
+    assert_eq!(incoming.targets[0].column0, 16);
+
+    let outgoing = mgr
+        .call_hierarchy_at(
+            &app_ts,
+            ((0, 16), &app_rev),
+            &root,
+            false,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("outgoing call hierarchy with vscode-uri");
+    assert!(!outgoing.partial);
+    assert_eq!(outgoing.targets.len(), 1);
+    assert_eq!(
+        outgoing.targets[0].path,
+        agyrs_core::paths::canonicalize_best_effort(&helper_ts)
+    );
+    assert_eq!(outgoing.targets[0].line, 1);
+    assert_eq!(outgoing.targets[0].column0, 16);
+
+    let mismatch_err = mgr
+        .call_hierarchy_at(
+            &app_ts,
+            ((1, 16), &app_rev),
+            &root,
+            true,
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("must reject different declaration file URI");
+    assert!(
+        mismatch_err.to_string().contains("different declaration"),
+        "unexpected error: {mismatch_err}"
+    );
+
+    mgr.shutdown_all().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn code_actions_allows_empty_file_text_edits_and_null_fields_rejecting_resource_ops() {
+    let root = temp_dir("code-actions-empty");
+    let src_dir = root.join("src");
+    fs::create_dir_all(&src_dir).expect("mkdir src");
+    fs::write(root.join("tsconfig.json"), "{}").expect("tsconfig");
+
+    let empty_ts = src_dir.join("empty.ts");
+    let bad_ts = src_dir.join("bad.ts");
+    fs::write(&empty_ts, "").expect("write empty.ts");
+    fs::write(&bad_ts, "export const x = 1;\n").expect("write bad.ts");
+
+    let script = root.join("mock_code_actions_lsp.mjs");
+    fs::write(
+        &script,
+        r#"
+let buffer = Buffer.alloc(0);
+const docs = new Map();
+
+function send(msg) {
+  const payload = Buffer.from(JSON.stringify(msg), "utf8");
+  const header = Buffer.from(`Content-Length: ${payload.length}\r\n\r\n`, "utf8");
+  process.stdout.write(Buffer.concat([header, payload]));
+}
+
+let srvReqId = 9000;
+function handleMsg(msg) {
+  if (msg.method === "initialize") {
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: {
+        capabilities: {
+          positionEncoding: "utf-16",
+          textDocumentSync: 1,
+          diagnosticProvider: { interFileDependencies: false, workspaceDiagnostics: false },
+        },
+        serverInfo: { name: "mock-code-actions-lsp", version: "1.0" },
+      },
+    });
+    return;
+  }
+  if (msg.method === "initialized") {
+    send({ jsonrpc: "2.0", id: srvReqId++, method: "window/workDoneProgress/create", params: { token: "idx-1" } });
+    send({ jsonrpc: "2.0", method: "$/progress", params: { token: "idx-1", value: { kind: "begin", title: "indexing" } } });
+    send({ jsonrpc: "2.0", method: "$/progress", params: { token: "idx-1", value: { kind: "end" } } });
+    return;
+  }
+  if (msg.method === "textDocument/didOpen") {
+    const td = msg.params.textDocument;
+    docs.set(td.uri, { version: td.version, text: td.text });
+    return;
+  }
+  if (msg.method === "textDocument/didChange") {
+    const td = msg.params.textDocument;
+    docs.set(td.uri, { version: td.version, text: msg.params.contentChanges[0].text });
+    return;
+  }
+  if (msg.method === "textDocument/diagnostic") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { kind: "full", items: [] } });
+    return;
+  }
+  if (msg.method === "textDocument/codeAction") {
+    const uri = msg.params.textDocument.uri;
+    const baseDirUri = uri.substring(0, uri.lastIndexOf("/"));
+    const origin = { line: 0, character: 0 };
+    if (uri.endsWith("/empty.ts")) {
+      const doc = docs.get(uri);
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        result: [
+          {
+            title: "Create sibling file",
+            kind: "quickfix",
+            edit: {
+              changes: null,
+              documentChanges: [{ kind: "create", uri: baseDirUri + "/created.ts" }],
+            },
+          },
+          {
+            title: "Seed empty file via changes",
+            kind: "quickfix",
+            edit: {
+              changes: {
+                [uri]: [{ range: { start: origin, end: origin }, newText: "export const seeded = 1;\n" }],
+              },
+              documentChanges: null,
+            },
+          },
+          {
+            title: "Import into empty file via documentChanges",
+            kind: "source.addMissingImports",
+            edit: {
+              changes: null,
+              documentChanges: [{
+                textDocument: { uri, version: doc.version },
+                edits: [{ range: { start: origin, end: origin }, newText: "import { helper } from './helper';\n" }],
+              }],
+            },
+          },
+        ],
+      });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      id: msg.id,
+      result: [
+        {
+          title: "Create forbidden",
+          kind: "quickfix",
+          edit: { documentChanges: [{ kind: "create", uri: baseDirUri + "/created.ts" }] },
+        },
+        {
+          title: "Delete forbidden",
+          kind: "quickfix",
+          edit: { documentChanges: [{ kind: "delete", uri }] },
+        },
+        {
+          title: "Rename forbidden",
+          kind: "quickfix",
+          edit: { documentChanges: [{ kind: "rename", oldUri: uri, newUri: baseDirUri + "/renamed.ts" }] },
+        },
+      ],
+    });
+    return;
+  }
+  if (msg.method === "shutdown") {
+    send({ jsonrpc: "2.0", id: msg.id, result: null });
+    return;
+  }
+  if (msg.method === "exit") {
+    process.exit(0);
+  }
+}
+
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  while (true) {
+    const sep = buffer.indexOf("\r\n\r\n");
+    if (sep === -1) break;
+    const header = buffer.slice(0, sep).toString("utf8");
+    const m = /Content-Length:\s*(\d+)/i.exec(header);
+    if (!m) break;
+    const len = Number(m[1]);
+    const total = sep + 4 + len;
+    if (buffer.length < total) break;
+    const body = buffer.slice(sep + 4, total).toString("utf8");
+    buffer = buffer.slice(total);
+    handleMsg(JSON.parse(body));
+  }
+});
+"#,
+    )
+    .expect("write mock code actions script");
+
+    let mut overrides = HashMap::new();
+    overrides.insert(LspLanguage::TypeScript, script);
+    let mgr = LspManager::with_overrides(2, Duration::from_secs(60), false, overrides);
+
+    let canon_empty = agyrs_core::paths::canonicalize_best_effort(&empty_ts);
+    let empty_rev = agyrs_core::rev::content_rev("");
+    let actions = mgr
+        .code_actions(
+            &empty_ts,
+            ((0, 0), &empty_rev),
+            std::slice::from_ref(&root),
+            &root,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect("empty file text code actions");
+    assert_eq!(actions.len(), 2);
+    assert_eq!(actions[0].title, "Seed empty file via changes");
+    assert!(matches!(
+        &actions[0].plan.ops[..],
+        [LspWorkspaceFileOp::Create {
+            path,
+            content,
+            overwrite: true,
+            expected_rev: Some(rev),
+        }] if path == &canon_empty && content == "export const seeded = 1;\n" && rev == &empty_rev
+    ));
+    assert_eq!(
+        actions[1].title,
+        "Import into empty file via documentChanges"
+    );
+    assert!(matches!(
+        &actions[1].plan.ops[..],
+        [LspWorkspaceFileOp::Create {
+            path,
+            content,
+            overwrite: true,
+            expected_rev: Some(rev),
+        }] if path == &canon_empty
+            && content == "import { helper } from './helper';\n"
+            && rev == &empty_rev
+    ));
+    assert!(fs::read(&empty_ts).expect("read empty.ts").is_empty());
+
+    let bad_rev = agyrs_core::rev::content_rev("export const x = 1;\n");
+    let bad_err = mgr
+        .code_actions(
+            &bad_ts,
+            ((0, 0), &bad_rev),
+            std::slice::from_ref(&root),
+            &root,
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect_err("resource-only code actions must be rejected");
+    assert!(
+        bad_err.to_string().contains("refused"),
+        "unexpected error: {bad_err}"
+    );
+
+    mgr.shutdown_all().await;
+    let _ = fs::remove_dir_all(&root);
+}

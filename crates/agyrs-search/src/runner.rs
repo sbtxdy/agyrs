@@ -6,7 +6,7 @@ use crate::parse::{
     EXAMPLE_BATCH_SEARCH, GlobKind, SearchQuery, SearchQueryType, format_query_header,
     parse_batch_queries, parse_single_query,
 };
-use crate::render::batch_budget::format_batch_search_output_with_status;
+use crate::render::batch_budget::finalize_batch_search_output;
 use crate::scan::engine::{
     TextSearchParams, finalize_text_or_regex_section, run_text_or_regex_search,
 };
@@ -565,8 +565,15 @@ async fn run_prepared_queries(
     let inline_max_bytes = config.inline_max_bytes.max(1);
     let mut budget = QueryBudget::from_timeout_secs(config.call_timeout_secs)
         .with_cancel(Some(work_token.clone()));
+    let cursor_reserve = if prepared.iter().any(
+        |item| matches!(item, PreparedQuery::Ready { query, .. } if query.result_page.is_some()),
+    ) {
+        crate::parse::paging::TEXT_CURSOR_BUDGET
+    } else {
+        0
+    };
     budget.preview_budget = TextCost {
-        chars: max_chars,
+        chars: max_chars.saturating_sub(cursor_reserve),
         bytes: inline_max_bytes,
     };
     let workspace_engine = config.workspace_engine;
@@ -840,70 +847,13 @@ async fn run_prepared_queries(
         })
         .collect();
 
-    let result_page = final_executed
-        .first()
-        .and_then(|section| section.result_page.clone());
-    let (text, all_failed, was_truncated) =
-        format_batch_search_output_with_status(&final_executed, max_chars, inline_max_bytes);
-    let metadata = result_page.unwrap_or_else(|| {
-        agyrs_core::continuation::end(
-            !was_truncated
-                && !final_executed
-                    .iter()
-                    .any(|section| section.is_error || section.header.ends_with(" [partial]")),
-        )
-    });
-    let wire_overflow = config.spill_enabled
-        && agyrs_core::spill::exceeds_wire_budget(
-            &text,
-            inline_max_bytes.saturating_sub(agyrs_core::continuation::overhead(&metadata)),
-        );
-    if !all_failed && config.spill_enabled && (was_truncated || wire_overflow) {
-        let spill_chars = config.spill_max_chars.max(1);
-        let spill_bytes = spill_chars.saturating_mul(4).max(inline_max_bytes);
-        let (full_text, _, _) =
-            format_batch_search_output_with_status(&final_executed, spill_chars, spill_bytes);
-        if (full_text != text || wire_overflow)
-            && let Some(spilled) =
-                agyrs_core::spill::spill_large_output("batch_search", &validated_cwd, &full_text)
-        {
-            let next_results =
-                metadata["cursor"].is_object() && full_text.starts_with(&final_executed[0].text);
-            let limit = if next_results {
-                inline_max_bytes.saturating_sub(agyrs_core::continuation::overhead(&metadata))
-            } else {
-                inline_max_bytes
-            };
-            let mut output = spilled.paged_output(&full_text, limit, |limit| {
-                agyrs_core::spill::pack_spilled_output(
-                    max_chars,
-                    limit,
-                    &spilled,
-                    |chars, bytes| {
-                        format_batch_search_output_with_status(&final_executed, chars, bytes).0
-                    },
-                )
-            });
-            if next_results && let Some(page) = &mut output.structured_content {
-                page["next_results"] = metadata;
-            }
-            return output;
-        }
-    }
-    if all_failed {
-        ToolOutput::err(text)
-    } else {
-        let clipped = metadata["cursor"].is_object() && !text.starts_with(&final_executed[0].text);
-        ToolOutput {
-            text,
-            is_error: false,
-            structured_content: Some(if wire_overflow || clipped {
-                agyrs_core::continuation::end(false)
-            } else {
-                metadata
-            }),
-        }
-    }
+    finalize_batch_search_output(
+        &final_executed,
+        &validated_cwd,
+        max_chars,
+        inline_max_bytes,
+        &config,
+    )
 }
 
 fn resolve_search_max_chars(

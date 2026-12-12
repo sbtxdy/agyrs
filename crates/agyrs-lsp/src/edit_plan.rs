@@ -78,6 +78,12 @@ impl WorkspaceEdit {
         extract_workspace_edit_ops(value, allowed_roots).map(Self)
     }
 
+    pub fn is_text_only(&self) -> bool {
+        self.0
+            .iter()
+            .all(|op| matches!(op, DocChangeOp::TextEdits { .. }))
+    }
+
     // Resource operations may introduce a new URI; only pre-existing files
     // supply text to an edit. Read them before asking for the final ranges.
     pub fn existing_inputs(&self) -> Vec<&PathBuf> {

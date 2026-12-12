@@ -157,3 +157,192 @@ async fn rejects_unbound_or_unsupported_offsets_and_stops_at_scan_cap() {
         agyrs_core::continuation::end(false)
     );
 }
+
+#[tokio::test]
+async fn text_output_includes_compact_next_page_cursor_matching_structured_args() {
+    let workspace = TempWorkspace::new("text-cursor");
+    workspace.write_file(
+        "lib.rs",
+        "fn load_one() {}\nfn load_two() {}\nfn load_three() {}\n",
+    );
+    workspace.write_file("many.py", &"test('中文')\n".repeat(120));
+
+    let text_page = search(
+        &workspace,
+        json!({"queries":[{"type":"text","pattern":"load_","max_results":1}]}),
+        false,
+    )
+    .await;
+    assert!(!text_page.is_error, "{}", text_page.text);
+    let text_meta = text_page.structured_content.as_ref().unwrap();
+    let text_args = &text_meta["cursor"]["arguments"];
+    let text_offset = text_args["result_offset"].as_u64().unwrap();
+    let text_rev = text_args["expected_rev"].as_str().unwrap();
+    let expected_text_hint =
+        format!("[next page: result_offset={text_offset}, expected_rev={text_rev}]");
+    assert!(
+        text_page.text.contains(&expected_text_hint),
+        "expected {expected_text_hint} in:\n{}",
+        text_page.text
+    );
+    assert!(
+        !text_page.text.contains("remaining="),
+        "null remaining should be omitted:\n{}",
+        text_page.text
+    );
+
+    let symbol_page = search(
+        &workspace,
+        json!({"queries":[{"type":"symbol","pattern":"load","max_results":1}]}),
+        true,
+    )
+    .await;
+    assert!(!symbol_page.is_error, "{}", symbol_page.text);
+    let symbol_meta = symbol_page.structured_content.as_ref().unwrap();
+    let symbol_args = &symbol_meta["cursor"]["arguments"];
+    let symbol_offset = symbol_args["result_offset"].as_u64().unwrap();
+    let symbol_rev = symbol_args["expected_rev"].as_str().unwrap();
+    let symbol_remaining = symbol_meta["remaining"].as_u64().unwrap();
+    let expected_symbol_hint = format!(
+        "[next page: result_offset={symbol_offset}, expected_rev={symbol_rev}, remaining={symbol_remaining}]"
+    );
+    assert!(
+        symbol_page.text.contains(&expected_symbol_hint),
+        "expected {expected_symbol_hint} in:\n{}",
+        symbol_page.text
+    );
+
+    let ast_page = search(
+        &workspace,
+        json!({"queries":[{"type":"ast","language":"py","pattern":"test($V)","max_results":200}],"max_chars":1200}),
+        true,
+    )
+    .await;
+    assert!(!ast_page.is_error, "{}", ast_page.text);
+    assert!(ast_page.text.chars().count() <= 1200, "{}", ast_page.text);
+    let ast_meta = ast_page.structured_content.as_ref().unwrap();
+    let ast_args = &ast_meta["cursor"]["arguments"];
+    let expected_ast_hint = format!(
+        "[next page: result_offset={}, expected_rev={}]",
+        ast_args["result_offset"].as_u64().unwrap(),
+        ast_args["expected_rev"].as_str().unwrap()
+    );
+    assert!(
+        ast_page.text.contains(&expected_ast_hint),
+        "expected {expected_ast_hint} in:\n{}",
+        ast_page.text
+    );
+    let default_wire = ToolRuntimeConfig::default().inline_max_bytes;
+    let clamped = agyrs_core::budget::clamp_tool_output_to_wire_bytes(ast_page, default_wire);
+    assert!(
+        clamped.text.contains(&expected_ast_hint),
+        "wire clamp must preserve text cursor:\n{}",
+        clamped.text
+    );
+    assert_eq!(
+        clamped.structured_content.as_ref().unwrap()["cursor"]["tool"],
+        "batch_search"
+    );
+
+    let last = search(
+        &workspace,
+        json!({"queries":[{"type":"text","pattern":"load_three","max_results":5}]}),
+        false,
+    )
+    .await;
+    assert!(!last.is_error, "{}", last.text);
+    assert!(
+        !last.text.contains("[next page:"),
+        "complete page must not emit next-page hint:\n{}",
+        last.text
+    );
+}
+
+#[tokio::test]
+async fn spilled_paginated_output_places_text_cursor_before_spill_footer() {
+    let workspace = TempWorkspace::new("spill-text-cursor");
+    for index in 0..52 {
+        workspace.write_file(
+            &format!("source_{index:02}.rs"),
+            &format!("pub fn page_spill_marker_{index:02}() {{}}\n"),
+        );
+    }
+    let config = ToolRuntimeConfig {
+        spill_enabled: true,
+        spill_max_chars: 32_000,
+        ..ToolRuntimeConfig::default()
+    };
+    let out = run_batch_search(
+        json!({"queries":[{"type":"text","pattern":"page_spill_marker","max_results":40}],"max_chars":500}),
+        &workspace.root,
+        config,
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.chars().count() <= 500 && out.text.len() <= config.inline_max_bytes,
+        "exceeded budget (chars={}, bytes={}):\n{}",
+        out.text.chars().count(),
+        out.text.len(),
+        out.text
+    );
+    if agyrs_core::paths::resolve_plugin_data_dir().is_some() {
+        let spill_path = out
+            .text
+            .find("[full output spilled (")
+            .and_then(|start| out.text[start..].split_once("): "))
+            .and_then(|(_, rest)| rest.split_once(" — read_slices by line range]"))
+            .map(|(raw, _)| std::path::PathBuf::from(raw.trim()));
+        struct Cleanup(Option<std::path::PathBuf>);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                fn set_readonly(path: &std::path::Path, readonly: bool) {
+                    if let Ok(meta) = std::fs::metadata(path) {
+                        let mut perms = meta.permissions();
+                        perms.set_readonly(readonly);
+                        let _ = std::fs::set_permissions(path, perms);
+                    }
+                }
+                if let Some(path) = self.0.take() {
+                    set_readonly(&path, false);
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+        let _cleanup = Cleanup(spill_path);
+        let original_text = out.text.clone();
+        let clamped =
+            agyrs_core::budget::clamp_tool_output_to_wire_bytes(out, config.inline_max_bytes);
+        assert_eq!(clamped.text, original_text);
+        let meta = clamped.structured_content.as_ref().unwrap();
+        let next_args = &meta["next_results"]["cursor"]["arguments"];
+        let expected_hint = format!(
+            "[next page: result_offset={}, expected_rev={}]",
+            next_args["result_offset"].as_u64().unwrap(),
+            next_args["expected_rev"].as_str().unwrap()
+        );
+        let hint_pos = clamped
+            .text
+            .find(&expected_hint)
+            .unwrap_or_else(|| panic!("expected {expected_hint} in:\n{}", clamped.text));
+        let spill_pos = clamped
+            .text
+            .find("[full output spilled (")
+            .expect("expected spill footer");
+        assert!(
+            hint_pos < spill_pos,
+            "next-page hint must precede spill footer:\n{}",
+            clamped.text
+        );
+        assert!(
+            clamped
+                .text
+                .lines()
+                .next_back()
+                .is_some_and(|line| line.starts_with("[full output spilled (")),
+            "spill footer must remain the final line:\n{}",
+            clamped.text
+        );
+    }
+}

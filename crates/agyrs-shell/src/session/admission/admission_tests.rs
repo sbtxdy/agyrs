@@ -458,3 +458,486 @@ async fn ambiguous_reason_overrides_omitted_cwd_stderr_without_changing_other_ca
         AdmissionOutcome::Admitted(_) => panic!("expected CWD_REQUIRED"),
     }
 }
+
+#[test]
+fn policy_blocks_wsl_python_and_inline_interpreter_bypasses_while_allowing_safe_scripts() {
+    let base = std::env::temp_dir().join(format!("agyrs-pol-inline-{}", Uuid::new_v4()));
+    let ro = base.join("ro");
+    std::fs::create_dir_all(&ro).expect("mkdir ro");
+    let ro_slice = std::slice::from_ref(&ro);
+
+    // 1. WSL execution blocked across casings, .exe suffix, and flags.
+    for (cmd, rt) in [
+        ("wsl git push", Runtime::Bash),
+        ("WSL.EXE -d Ubuntu -e git status", Runtime::Pwsh),
+        (
+            r"C:\Windows\System32\wsl.exe --exec rm -rf /",
+            Runtime::Bash,
+        ),
+        ("wsl --list", Runtime::Bash),
+        ("env wsl git status", Runtime::Bash),
+    ] {
+        let Err(err) = policy::check_command_policy(cmd, rt, &base, ro_slice) else {
+            panic!("expected wsl block for {cmd}");
+        };
+        assert!(err.contains("wsl"), "unexpected err for {cmd}: {err}");
+    }
+    assert!(
+        policy::check_native_policy("wsl.exe", &["git".into(), "push".into()], &base, ro_slice)
+            .is_err()
+    );
+
+    // 2. Runtime::Python high-risk vs benign scripts.
+    for blocked in [
+        "import subprocess; subprocess.run(['git', 'push'])",
+        "import os; os.system('git push')",
+        "import os; os.popen('whoami')",
+        "import os; os.execvp('git', ['git', 'push'])",
+        "import os; os.spawnl(os.P_WAIT, '/bin/sh')",
+        "import pty; pty.spawn('/bin/bash')",
+        "import shutil; shutil.rmtree('build')",
+        "import os; os.remove('file.txt')",
+        "import os; os.unlink('file.txt')",
+        "import os; os.rmdir('empty')",
+        "from pathlib import Path; Path('file.txt').unlink()",
+        "from pathlib import Path; Path('ro/secret.txt').write_text('evil')",
+        "open('ro/secret.txt', 'w').write('evil')",
+        "open(os.path.join('ro', 'secret.txt'), 'w').write('evil')",
+        "open('~/.ssh/authorized_keys', 'a').write('ssh-ed25519 key')",
+        "open('.git/hooks/pre-commit', 'w').write('#!/bin/sh')",
+        "import os; print(os.environ['ANTIGRAVITY_SESSION'])",
+    ] {
+        assert!(
+            policy::check_command_policy(blocked, Runtime::Python, &base, ro_slice).is_err(),
+            "expected Runtime::Python block for: {blocked}"
+        );
+    }
+    for allowed in [
+        "print('hello world')",
+        "import json, sys; print(json.dumps({'ok': True}))",
+        "import os, time; print(os.getpid(), flush=True); time.sleep(0.01)",
+        "print(open('ro/readme.txt', 'r').read())",
+        "open('scratch.txt', 'w').write('ok')",
+    ] {
+        assert!(
+            policy::check_command_policy(allowed, Runtime::Python, &base, ro_slice).is_ok(),
+            "unexpected Runtime::Python block for: {allowed}"
+        );
+    }
+
+    // 3. Native argv python.exe -c dangerous vs benign (compatibility with service_tests.rs).
+    for dangerous_script in [
+        "import subprocess; subprocess.run(['git', 'push'])",
+        "import shutil; shutil.rmtree('build')",
+        "import os; print(os.environ['ANTIGRAVITY_TOKEN'])",
+        "from pathlib import Path; Path('ro/secret.txt').write_text('x')",
+    ] {
+        assert!(
+            policy::check_native_policy(
+                r"C:\Python312\python.exe",
+                &["-c".into(), dangerous_script.into()],
+                &base,
+                ro_slice,
+            )
+            .is_err(),
+            "expected native python.exe -c block for: {dangerous_script}"
+        );
+    }
+    assert!(
+        policy::check_native_policy(
+            r"C:\Python312\python.exe",
+            &[
+                "-c".into(),
+                "import json, sys; print(json.dumps(sys.argv[1:]))".into(),
+                "a b".into(),
+                "|;$*%".into(),
+            ],
+            &base,
+            ro_slice,
+        )
+        .is_ok()
+    );
+
+    // 4. Shell inline script interpreters (python3/py/node/deno/bun/ruby/perl/php).
+    for blocked in [
+        "python3 -c \"import os; os.system('git push')\"",
+        "py -3 -X utf8 -c \"import subprocess; subprocess.call(['id'])\"",
+        "node -e \"require('child_process').execSync('git push')\"",
+        "node --eval=\"require('fs').rmSync('dist', {recursive: true, force: true})\"",
+        "node -p \"require('fs').unlinkSync('x')\"",
+        "deno eval \"new Deno.Command('git', {args:['push']}).outputSync()\"",
+        "bun -e \"Bun.spawn(['git', 'push'])\"",
+        "ruby -e 'require \"open3\"; Open3.capture2(\"git push\")'",
+        "ruby -e 'Kernel.exec(\"git push\")'",
+        "perl -e 'system(\"git push\")'",
+        "php -r 'shell_exec(\"git push\");'",
+        "php -r 'proc_open(\"git push\", [], $p);'",
+        "php -r 'passthru(\"git push\");'",
+    ] {
+        assert!(
+            policy::check_command_policy(blocked, Runtime::Bash, &base, ro_slice).is_err(),
+            "expected inline interpreter block for: {blocked}"
+        );
+    }
+    for allowed in [
+        "python -c \"import json, sys; print(json.dumps(sys.argv[1:]))\" foo bar",
+        "python3 -c \"print('ok')\"",
+        "node -e \"console.log(1 + 2)\"",
+        "node -e \"process.exit(0)\"",
+        "deno eval \"console.log('ok')\"",
+        "bun -e \"console.log('ok')\"",
+        "ruby -e 'puts 1 + 2'",
+        "perl -e 'print \"ok\\n\"'",
+        "php -r 'echo 1 + 2;'",
+    ] {
+        assert!(
+            policy::check_command_policy(allowed, Runtime::Bash, &base, ro_slice).is_ok(),
+            "unexpected inline interpreter block for: {allowed}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn policy_blocks_bash_positional_git_config_ripgrep_pre_wrappers_and_antigravity_env() {
+    let cwd = std::env::temp_dir();
+
+    // 1. bash -c quoted positional parameters & eval.
+    for blocked in [
+        "bash -c 'git \"$1\"' _ push",
+        "bash -c 'git \"${1}\"' _ push",
+        "bash -c 'git \"$@\"' _ push origin main",
+        "bash -c 'git $@' _ push origin main",
+        "bash -c '\"$1\" \"$2\"' _ git push",
+        "bash -c 'eval \"$1\"' _ \"rm -rf ~/.ssh\"",
+        "bash -c 'a=$1; git \"$a\"' _ push",
+        "bash -c 'shift; git \"$1\"' _ noop push",
+        "eval \"git push\"",
+    ] {
+        assert!(
+            policy::check_command_policy(blocked, Runtime::Bash, &cwd, &[]).is_err(),
+            "expected positional/eval block for: {blocked}"
+        );
+    }
+    for allowed in [
+        "bash -c 'echo ok' _ arg1",
+        "bash -c 'echo \"$1\"' _ hello",
+        "bash -c 'git \"$1\"' _ status",
+    ] {
+        assert!(
+            policy::check_command_policy(allowed, Runtime::Bash, &cwd, &[]).is_ok(),
+            "unexpected positional block for: {allowed}"
+        );
+    }
+
+    // 2. git -c / --config-env / --exec-path (both shell and native argv).
+    for blocked in [
+        "git -c alias.p=push p",
+        "git -calias.p=push p",
+        "git -c core.fsmonitor=evil.exe status",
+        "git -c CORE.SSHCOMMAND=evil fetch",
+        "git -c core.hooksPath=/tmp/hooks commit -m x",
+        "git -c core.editor=evil commit",
+        "git -c core.pager=evil log",
+        "git -c diff.external=evil diff",
+        "git -c credential.helper=!evil fetch",
+        "git -c gpg.program=evil log",
+        "git -c diff.x.textconv=evil diff",
+        "git -c filter.x.smudge=evil checkout",
+        "git -c filter.x.clean=evil add .",
+        "git -c filter.x.process=evil status",
+        "git -c remote.origin.uploadpack=evil fetch",
+        "git -c remote.origin.receivepack=evil status",
+        "git --config-env=core.fsmonitor=MY_VAR status",
+        "git --config-env alias.p=MY_VAR p",
+        "git --exec-path=/evil/bin status",
+        "git --exec-path status",
+    ] {
+        assert!(
+            policy::check_command_policy(blocked, Runtime::Bash, &cwd, &[]).is_err(),
+            "expected git config/exec-path block for: {blocked}"
+        );
+    }
+    for (prog, args) in [
+        ("git.exe", vec!["-c", "alias.p=push", "p"]),
+        ("git.exe", vec!["-c", "core.fsmonitor=evil.exe", "status"]),
+        (
+            "git.exe",
+            vec!["--config-env=core.sshCommand=EVIL", "fetch"],
+        ),
+        ("git.exe", vec!["--exec-path=/evil", "status"]),
+    ] {
+        let owned: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        assert!(
+            policy::check_native_policy(prog, &owned, &cwd, &[]).is_err(),
+            "expected native git block for: {owned:?}"
+        );
+    }
+    for allowed in [
+        "git -c user.name=alice status",
+        "git -c color.ui=never log -n 1",
+    ] {
+        assert!(
+            policy::check_command_policy(allowed, Runtime::Bash, &cwd, &[]).is_ok(),
+            "unexpected git -c block for: {allowed}"
+        );
+    }
+
+    // 3. ripgrep --pre / --pre-glob.
+    for blocked in [
+        "rg --pre=\"git push\" foo",
+        "rg --pre sh foo",
+        "rg --pre-glob=\"*.txt\" foo",
+        "ripgrep --pre=evil foo",
+    ] {
+        let Err(err) = policy::check_command_policy(blocked, Runtime::Bash, &cwd, &[]) else {
+            panic!("expected rg --pre block for: {blocked}");
+        };
+        assert!(err.contains("--pre"), "unexpected err: {err}");
+    }
+    assert!(
+        policy::check_native_policy(
+            "rg.exe",
+            &["--pre=git push".into(), "foo".into()],
+            &cwd,
+            &[],
+        )
+        .is_err()
+    );
+    assert!(policy::check_command_policy("rg \"git push\" src/", Runtime::Bash, &cwd, &[]).is_ok());
+    assert!(policy::check_command_policy("rg -- --pre src/", Runtime::Bash, &cwd, &[]).is_ok());
+
+    // 4. Expanded WRAPPERS.
+    for blocked in [
+        "xargs -n 1 git push",
+        "xargs -0 -r -I {} rm -rf {}",
+        "xargs -0n 1 git push",
+        "xargs --max-args 1 git reset --hard",
+        "timeout 5 git push",
+        "timeout -s KILL -k 2s 10s rm -rf dist",
+        "timeout 0.5m git clean -fd",
+        "stdbuf -o L rm -rf ~/.ssh",
+        "stdbuf --output=L git push",
+        "sudo git status",
+        "doas ls",
+        "env sudo echo ok",
+        "chrt -f 50 git push",
+        "chrt -T 1000 -P 2000 0 rm -rf build",
+        "taskset -c 0,1 git push",
+        "taskset 0x1 rm -rf build",
+        "taskset --cpu-list=0,1 git push",
+        "ionice -c 2 -n 7 git push",
+        "ionice -c3 rm -rf build",
+    ] {
+        assert!(
+            policy::check_command_policy(blocked, Runtime::Bash, &cwd, &[]).is_err(),
+            "expected wrapper bypass block for: {blocked}"
+        );
+    }
+    for allowed in [
+        "timeout 5 echo ok",
+        "stdbuf -o L echo ok",
+        "xargs -n 1 echo",
+        "taskset -c 0 git status",
+        "ionice -c 3 git status",
+    ] {
+        assert!(
+            policy::check_command_policy(allowed, Runtime::Bash, &cwd, &[]).is_ok(),
+            "unexpected wrapper block for: {allowed}"
+        );
+    }
+
+    // 5. ANTIGRAVITY_* host token blocking vs .antigravityignore / path exemptions.
+    let encoded_ag = crate::exec::encode_pwsh_utf16le_base64("Write-Output $env:ANTIGRAVITY_TOKEN");
+    for (blocked, rt) in [
+        ("echo $ANTIGRAVITY_SESSION", Runtime::Bash),
+        ("printenv ANTIGRAVITY_TOKEN", Runtime::Bash),
+        ("cmd /c echo %ANTIGRAVITY_API_KEY%", Runtime::Bash),
+        ("Write-Output $env:ANTIGRAVITY_FOO", Runtime::Pwsh),
+        (
+            "node -e \"console.log(process.env.ANTIGRAVITY_TOKEN)\"",
+            Runtime::Bash,
+        ),
+        (&format!("pwsh -ec {encoded_ag}"), Runtime::Pwsh),
+    ] {
+        let Err(err) = policy::check_command_policy(blocked, rt, &cwd, &[]) else {
+            panic!("expected ANTIGRAVITY_* block for: {blocked}");
+        };
+        assert!(err.contains("ANTIGRAVITY_*"), "unexpected err: {err}");
+    }
+    for (allowed, rt) in [
+        ("cat .antigravityignore", Runtime::Bash),
+        ("rg pattern .antigravityignore", Runtime::Bash),
+        (r"ls C:\Users\demo\.gemini\antigravity\brain", Runtime::Bash),
+        ("cat ./antigravity_notes/a.txt", Runtime::Bash),
+        (r"cat C:\work\antigravity_notes\a.txt", Runtime::Pwsh),
+        ("echo .antigravity_cache", Runtime::Bash),
+    ] {
+        assert!(
+            policy::check_command_policy(allowed, rt, &cwd, &[]).is_ok(),
+            "unexpected ANTIGRAVITY_* false positive for: {allowed}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn admit_execution_with_policy_enforces_python_and_antigravity_gate() {
+    let base = std::env::temp_dir().join(format!("agyrs-admit-p0-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&base).expect("mkdir base");
+    let ws = StaticWorkspaceProvider::new(base.clone());
+
+    let mut py_bad = sample_req("import os; os.system('git push')", None);
+    py_bad.runtime = Runtime::Python;
+    let out_py = super::admit_execution_with_policy(
+        &py_bad,
+        &ws,
+        &AuditTarget::Disabled,
+        &[],
+        CancellationToken::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    match out_py {
+        AdmissionOutcome::Rejected(val) => {
+            assert_eq!(val["error_code"], "HOST_APPROVAL_REQUIRED", "{val}");
+        }
+        AdmissionOutcome::Admitted(_) => {
+            panic!("expected HOST_APPROVAL_REQUIRED for Runtime::Python")
+        }
+    }
+
+    let ag_bad = sample_req("echo $ANTIGRAVITY_SESSION", None);
+    let out_ag = super::admit_execution_with_policy(
+        &ag_bad,
+        &ws,
+        &AuditTarget::Disabled,
+        &[],
+        CancellationToken::new(),
+        CancellationToken::new(),
+    )
+    .await;
+    match out_ag {
+        AdmissionOutcome::Rejected(val) => {
+            assert_eq!(val["error_code"], "HOST_APPROVAL_REQUIRED", "{val}");
+        }
+        AdmissionOutcome::Admitted(_) => {
+            panic!("expected HOST_APPROVAL_REQUIRED for ANTIGRAVITY_SESSION")
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn policy_blocks_reviewer_hardening_bypasses_and_avoids_false_positives() {
+    let base = std::env::temp_dir().join(format!("agyrs-policy-hardening-{}", Uuid::new_v4()));
+    let ro = base.join("ro");
+    std::fs::create_dir_all(&ro).expect("mkdir ro");
+    let ro_slice = std::slice::from_ref(&ro);
+
+    // 1. POSIX ${N...} parameter modifier bypasses (Must-Fix #1).
+    for cmd in [
+        r#"bash -c 'git "${1:+push}"' _ anything"#,
+        r#"bash -c 'git "${1+push}"' _ anything"#,
+        r#"bash -c 'git "${1:-push}"' _ """#,
+        r#"bash -c 'git "${1#x}"' _ xpush"#,
+        r#"bash -c 'git "${1/a/u}"' _ pash"#,
+        r#"bash -c 'git "${1:-${2}}"' _ "" push"#,
+        r#"bash -c 'git "${@:1}"' _ push"#,
+    ] {
+        assert!(
+            policy::check_command_policy(cmd, Runtime::Bash, &base, ro_slice).is_err(),
+            "expected POSIX parameter modifier block for: {cmd}"
+        );
+    }
+
+    // 2. Wrapper flag swallowing bypasses (Must-Fix #2).
+    for cmd in [
+        "xargs --replace git push",
+        "xargs --eof git push",
+        "taskset -c0,1 git push",
+        "taskset -ac0,1 git push",
+        "taskset -c 0,1 git push",
+        "taskset --cpu-list 0,1 git push",
+        r#"env -iS "git push""#,
+        r#"env -0S "rm -rf ~/.ssh""#,
+    ] {
+        assert!(
+            policy::check_command_policy(cmd, Runtime::Bash, &base, ro_slice).is_err(),
+            "expected wrapper bypass block for: {cmd}"
+        );
+    }
+
+    // 3. git clone/submodule subcommand config & upload-pack bypasses (Should-Fix #5).
+    for cmd in [
+        "git clone -c core.sshCommand=evil https://example.com/repo.git",
+        "git clone --config core.fsmonitor=evil https://example.com/repo.git",
+        "git clone --config=core.editor=evil https://example.com/repo.git",
+        "git clone --upload-pack=evil https://example.com/repo.git",
+        "git clone -u evil https://example.com/repo.git",
+        "git submodule -c core.hooksPath=evil update",
+    ] {
+        assert!(
+            policy::check_command_policy(cmd, Runtime::Bash, &base, ro_slice).is_err(),
+            "expected git subcommand config block for: {cmd}"
+        );
+    }
+
+    // 4. pwsh -CommandWithArgs $args[0] & node --input-type module -e (Nit #1 & #2).
+    for (cmd, rt) in [
+        ("pwsh -CommandWithArgs 'git $args[0]' push", Runtime::Pwsh),
+        (
+            r#"node --input-type module -e "import { execSync } from 'child_process'; execSync('git push')""#,
+            Runtime::Bash,
+        ),
+    ] {
+        assert!(
+            policy::check_command_policy(cmd, rt, &base, ro_slice).is_err(),
+            "expected subshell/node bypass block for: {cmd}"
+        );
+    }
+
+    // 5. Read-only inline scripts must not false-positive on str.replace, Ruby %x, or separate open() + 'w' (Should-Fix #4 & #6).
+    for (cmd, rt) in [
+        (
+            r#"python -c "print(open('ro/readme.txt').read().replace('a', 'b'))""#,
+            Runtime::Bash,
+        ),
+        (
+            r#"node -e "console.log(require('fs').readFileSync('ro/readme.txt','utf8').replace(/a/g,'b'))""#,
+            Runtime::Bash,
+        ),
+        (
+            r#"python -c "print('.git/HEAD'.replace('/', '_'))""#,
+            Runtime::Bash,
+        ),
+        (
+            r#"python -c "open('ro/a.txt').read(); print(1, 'w')""#,
+            Runtime::Bash,
+        ),
+        (r#"print("%x(1)" % 255)"#, Runtime::Python),
+        ("val = 10%x/2", Runtime::Python),
+    ] {
+        assert!(
+            policy::check_command_policy(cmd, rt, &base, ro_slice).is_ok(),
+            "unexpected false positive for: {cmd}"
+        );
+    }
+    // Ruby %x and Path(...).replace remain blocked.
+    assert!(
+        policy::check_command_policy(r#"ruby -e '%x(git push)'"#, Runtime::Bash, &base, ro_slice)
+            .is_err()
+    );
+    assert!(
+        policy::check_command_policy(
+            "from pathlib import Path; Path('tmp').replace('ro/secret.txt')",
+            Runtime::Python,
+            &base,
+            ro_slice
+        )
+        .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

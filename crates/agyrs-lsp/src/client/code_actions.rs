@@ -67,7 +67,10 @@ fn parse_actions(
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| rejected("missing title"))?;
         let edit = &item["edit"];
-        let only_text = match (edit.get("changes"), edit.get("documentChanges")) {
+        let only_text = match (
+            edit.get("changes").filter(|value| !value.is_null()),
+            edit.get("documentChanges").filter(|value| !value.is_null()),
+        ) {
             (Some(Value::Object(_)), None) => true,
             (None, Some(Value::Array(changes))) => changes.iter().all(|change| {
                 let version = &change["textDocument"]["version"];
@@ -80,6 +83,10 @@ fn parse_actions(
             continue;
         }
         let parsed = WorkspaceEdit::parse(edit, allowed_roots)?;
+        if !parsed.is_text_only() {
+            refused = true;
+            continue;
+        }
         let paths = parsed.existing_inputs();
         let mut seen = HashSet::new();
         if paths.iter().any(|path| !seen.insert(*path)) {
@@ -100,6 +107,43 @@ fn parse_actions(
         ));
     }
     Ok(actions)
+}
+
+fn text_fix_target_path(op: &LspWorkspaceFileOp) -> Option<&Path> {
+    match op {
+        LspWorkspaceFileOp::Modify { path, .. } => Some(path.as_path()),
+        // Existing 0-byte files cannot emit a unified diff, so workspace_edit_to_plan
+        // lowers pure TextEdits to a CAS-guarded overwrite Create with expected_rev.
+        LspWorkspaceFileOp::Create {
+            path,
+            overwrite: true,
+            expected_rev: Some(expected_rev),
+            ..
+        } if !expected_rev.is_empty() => Some(path.as_path()),
+        LspWorkspaceFileOp::Create { .. }
+        | LspWorkspaceFileOp::Rename { .. }
+        | LspWorkspaceFileOp::Delete { .. } => None,
+    }
+}
+
+fn validate_text_fix_ops(ops: &[LspWorkspaceFileOp], source: &Path) -> Result<(), LspError> {
+    let mut includes_source = false;
+    for op in ops {
+        let Some(path) = text_fix_target_path(op) else {
+            return Err(rejected(
+                "only text fixes including the source document are allowed",
+            ));
+        };
+        if path == source {
+            includes_source = true;
+        }
+    }
+    if !includes_source {
+        return Err(rejected(
+            "only text fixes including the source document are allowed",
+        ));
+    }
+    Ok(())
 }
 
 impl LspClient {
@@ -236,19 +280,7 @@ impl LspClient {
             if plan.ops.is_empty() {
                 continue;
             }
-            if !plan
-                .ops
-                .iter()
-                .any(|op| matches!(op, LspWorkspaceFileOp::Modify {path,..} if path == &source))
-                || plan
-                    .ops
-                    .iter()
-                    .any(|op| !matches!(op, LspWorkspaceFileOp::Modify { .. }))
-            {
-                return Err(rejected(
-                    "only text fixes including the source document are allowed",
-                ));
-            }
+            validate_text_fix_ops(&plan.ops, &source)?;
             plans.push(LspCodeAction { title, plan });
         }
         Ok(plans)
@@ -282,5 +314,210 @@ mod tests {
             item["kind"] = json!("quickfix");
             assert!(parse_actions(&json!([item]), roots).is_err(), "{item}");
         }
+    }
+
+    #[test]
+    fn parse_actions_accepts_explicit_null_edit_sibling_and_rejects_resource_ops() {
+        use agyrs_core::paths::path_to_file_uri;
+
+        let dir =
+            std::env::temp_dir().join(format!("agyrs-code-actions-null-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("app.ts");
+        std::fs::write(&file, "export const x = 1;\n").unwrap();
+
+        let canon_root = canonicalize_best_effort(&dir);
+        let canon_file = canonicalize_best_effort(&file);
+        let uri = path_to_file_uri(&canon_file).unwrap();
+        let uri_key = uri.as_str();
+        let roots = std::slice::from_ref(&canon_root);
+        let text_edit = json!({
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+            "newText": "// ok\n"
+        });
+
+        let via_changes = parse_actions(
+            &json!([{
+                "title": "Fix via changes",
+                "kind": "quickfix",
+                "edit": {
+                    "changes": { uri_key: [text_edit] },
+                    "documentChanges": null
+                }
+            }]),
+            roots,
+        )
+        .unwrap();
+        assert_eq!(via_changes.len(), 1);
+        assert!(via_changes[0].1.is_text_only());
+
+        let via_doc_changes = parse_actions(
+            &json!([{
+                "title": "Fix via documentChanges",
+                "kind": "source.addMissingImports",
+                "edit": {
+                    "changes": null,
+                    "documentChanges": [{
+                        "textDocument": { "uri": uri_key, "version": 1 },
+                        "edits": [text_edit]
+                    }]
+                }
+            }]),
+            roots,
+        )
+        .unwrap();
+        assert_eq!(via_doc_changes.len(), 1);
+        assert!(via_doc_changes[0].1.is_text_only());
+
+        for bad_edit in [
+            json!({"changes": null, "documentChanges": null}),
+            json!({"changes": null, "documentChanges": [{"kind": "create", "uri": uri_key}]}),
+            json!({"changes": null, "documentChanges": [{"kind": "delete", "uri": uri_key}]}),
+            json!({"changes": null, "documentChanges": [{"kind": "rename", "oldUri": uri_key, "newUri": uri_key}]}),
+        ] {
+            let item = json!({
+                "title": "Bad",
+                "kind": "quickfix",
+                "edit": bad_edit
+            });
+            assert!(parse_actions(&json!([item]), roots).is_err(), "{item}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validate_text_fix_ops_allows_cas_empty_file_overwrite_and_rejects_resource_ops() {
+        use crate::position::PositionEncoding;
+        use crate::types::LspLanguage;
+        use agyrs_core::paths::path_to_file_uri;
+
+        let dir =
+            std::env::temp_dir().join(format!("agyrs-code-actions-empty-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let empty_file = dir.join("empty.ts");
+        let other_file = dir.join("other.ts");
+        std::fs::write(&empty_file, "").unwrap();
+        std::fs::write(&other_file, "export const y = 2;\n").unwrap();
+
+        let canon_root = canonicalize_best_effort(&dir);
+        let source = canonicalize_best_effort(&empty_file);
+        let other = canonicalize_best_effort(&other_file);
+        let source_uri = path_to_file_uri(&source).unwrap();
+        let empty_rev = content_rev("");
+
+        let actions = parse_actions(
+            &json!([{
+                "title": "Add import to empty file",
+                "kind": "source.addMissingImports",
+                "edit": {
+                    "changes": {
+                        source_uri: [{
+                            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+                            "newText": "import { y } from './other';\n"
+                        }]
+                    }
+                }
+            }]),
+            std::slice::from_ref(&canon_root),
+        )
+        .unwrap();
+        assert_eq!(actions.len(), 1);
+        let (_, edit) = actions.into_iter().next().unwrap();
+        let revisions = HashMap::from([(
+            source.clone(),
+            DocumentRevision {
+                version: 1,
+                raw_rev: empty_rev.clone(),
+            },
+        )]);
+        let plan = workspace_edit_to_plan(
+            edit,
+            PositionEncoding::Utf16,
+            std::slice::from_ref(&canon_root),
+            &revisions,
+            "mock",
+            LspLanguage::TypeScript,
+        )
+        .unwrap();
+        assert!(matches!(
+            &plan.ops[..],
+            [LspWorkspaceFileOp::Create {
+                path,
+                content,
+                overwrite: true,
+                expected_rev: Some(rev),
+            }] if path == &source && content == "import { y } from './other';\n" && rev == &empty_rev
+        ));
+        assert!(validate_text_fix_ops(&plan.ops, &source).is_ok());
+
+        let mixed = vec![
+            LspWorkspaceFileOp::Modify {
+                path: other.clone(),
+                expected_rev: content_rev("export const y = 2;\n"),
+                patch: "--- a/other.ts\n+++ b/other.ts\n".into(),
+                edit_count: 1,
+            },
+            LspWorkspaceFileOp::Create {
+                path: source.clone(),
+                content: "import { y } from './other';\n".into(),
+                overwrite: true,
+                expected_rev: Some(empty_rev.clone()),
+            },
+        ];
+        assert!(validate_text_fix_ops(&mixed, &source).is_ok());
+
+        for bad_ops in [
+            vec![LspWorkspaceFileOp::Create {
+                path: source.clone(),
+                content: "x".into(),
+                overwrite: false,
+                expected_rev: None,
+            }],
+            vec![LspWorkspaceFileOp::Create {
+                path: source.clone(),
+                content: "x".into(),
+                overwrite: true,
+                expected_rev: None,
+            }],
+            vec![LspWorkspaceFileOp::Create {
+                path: source.clone(),
+                content: "x".into(),
+                overwrite: false,
+                expected_rev: Some(empty_rev.clone()),
+            }],
+            vec![LspWorkspaceFileOp::Create {
+                path: source.clone(),
+                content: "x".into(),
+                overwrite: true,
+                expected_rev: Some(String::new()),
+            }],
+            vec![LspWorkspaceFileOp::Create {
+                path: other.clone(),
+                content: "x".into(),
+                overwrite: true,
+                expected_rev: Some(empty_rev.clone()),
+            }],
+            vec![LspWorkspaceFileOp::Delete {
+                path: source.clone(),
+                expected_rev: Some(empty_rev.clone()),
+            }],
+            vec![LspWorkspaceFileOp::Rename {
+                path: source.clone(),
+                rename_to: other,
+                overwrite: false,
+                expected_rev: Some(empty_rev),
+                patch: None,
+            }],
+        ] {
+            assert!(
+                validate_text_fix_ops(&bad_ops, &source).is_err(),
+                "{bad_ops:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

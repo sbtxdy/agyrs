@@ -224,6 +224,11 @@ impl Session {
 
         self.latest = latest;
         self.floor = safe_floor;
+        self.discarded = discarded
+            .iter()
+            .copied()
+            .filter(|&id| id > safe_floor && id <= latest)
+            .collect();
         self.bytes = total_bytes;
         self.records = surviving;
         self.blobs = blobs;

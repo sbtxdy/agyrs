@@ -3782,3 +3782,361 @@ fn busy_scope_session_lock_does_not_block_other_scopes_or_active_probes() {
     cleanup_persistent_test_scope(&canon_a, Some("iso-a"));
     cleanup_persistent_test_scope(&canon_b, Some("iso-b"));
 }
+
+#[tokio::test]
+async fn rollback_on_verify_fail_preserves_evidence_continuity_before_and_after_followup_edit() {
+    use crate::{
+        EditServices, VerifyRequest, VerifyResult, VerifyRunner, run_apply_edits_with_services,
+    };
+    use agyrs_core::process::ExecOutput;
+    use agyrs_verify::prepare_executed_verify;
+    use std::future::Future;
+    use std::pin::Pin;
+
+    struct AlwaysFailRunner;
+    impl VerifyRunner for AlwaysFailRunner {
+        fn run<'a>(
+            &'a self,
+            request: VerifyRequest<'a>,
+        ) -> Pin<Box<dyn Future<Output = VerifyResult> + Send + 'a>> {
+            Box::pin(async move {
+                VerifyResult {
+                    executed: prepare_executed_verify(
+                        request.command,
+                        ExecOutput {
+                            exit_code: Some(1),
+                            stdout: String::new(),
+                            stderr: "verify failed".into(),
+                            timed_out: false,
+                            error: None,
+                        },
+                        5,
+                        request.max_bytes,
+                    ),
+                    job_id: None,
+                    log_id: None,
+                    pending_log: None,
+                    capture_truncated: false,
+                }
+            })
+        }
+    }
+
+    let dir = TestDir::new("rollback-evidence-continuity");
+    let root = dir.path();
+    let (_, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(root);
+    let sid = "rb-cont";
+    let file = root.join("a.txt");
+    fs::write(&file, "v0\n").expect("seed a.txt");
+
+    let mark = run_checkpoint_with_evidence(
+        json!({ "action": "mark", "label": "start", "session_id": sid }),
+        root,
+        cfg(),
+        &[],
+        None,
+        Some(|_| b"proof".to_vec()),
+    )
+    .await;
+    assert!(!mark.is_error, "{}", mark.text);
+
+    let failed = run_apply_edits_with_services(
+        json!({
+            "session_id": sid,
+            "edits": [{ "path": "a.txt", "target": "v0", "replacement": "v1" }],
+            "verify": "fail",
+            "rollback_on_verify_fail": true
+        }),
+        root,
+        cfg(),
+        None,
+        EditServices {
+            verify_runner: Some(&AlwaysFailRunner),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(failed.is_error, "expected rollback failure");
+    assert_eq!(fs::read_to_string(&file).expect("rolled back"), "v0\n");
+
+    let (ev_after_rb, ()) =
+        super::read_checkpoint_evidence(root, Some(sid), "start", false, |_| ())
+            .expect("evidence after rollback");
+    assert!(
+        !ev_after_rb.partial,
+        "clean rollback must not mark evidence partial"
+    );
+    assert!(ev_after_rb.events.is_empty());
+
+    // Cold reload after rollback must also preserve discarded IDs without marking partial.
+    if agyrs_core::paths::resolve_plugin_data_dir().is_some() {
+        evict_scope_from_registry(&canon_ws, Some(sid));
+        let (ev_cold_rb, ()) =
+            super::read_checkpoint_evidence(root, Some(sid), "start", false, |_| ())
+                .expect("cold evidence after rollback");
+        assert!(
+            !ev_cold_rb.partial,
+            "reloaded evidence after rollback must stay non-partial"
+        );
+    }
+
+    let list_after_rb = checkpoint(root, json!({ "action": "list", "session_id": sid })).await;
+    assert!(list_after_rb.contains("start -> t000"), "{list_after_rb}");
+
+    // Follow-up committed edit t002 crosses discarded t001 cleanly.
+    let ok_edit = crate::run_apply_edits(
+        json!({
+            "session_id": sid,
+            "edits": [{ "path": "a.txt", "target": "v0", "replacement": "v2" }]
+        }),
+        root,
+        cfg(),
+    )
+    .await;
+    assert!(!ok_edit.is_error, "{}", ok_edit.text);
+    assert!(ok_edit.text.contains("[tx: t002]"), "{}", ok_edit.text);
+
+    let (ev_after_t2, ()) =
+        super::read_checkpoint_evidence(root, Some(sid), "start", false, |_| ())
+            .expect("evidence after t002");
+    assert!(
+        !ev_after_t2.partial,
+        "evidence after t002 must stay complete"
+    );
+    assert_eq!(ev_after_t2.events.len(), 1);
+    assert_eq!(ev_after_t2.events[0].transaction, 2);
+    assert_eq!(ev_after_t2.events[0].path, "a.txt");
+    assert_eq!(
+        ev_after_t2.events[0].before.as_deref(),
+        Some(agyrs_core::rev::sha256_hex(b"v0\n").as_str())
+    );
+    assert_eq!(
+        ev_after_t2.events[0].after.as_deref(),
+        Some(agyrs_core::rev::sha256_hex(b"v2\n").as_str())
+    );
+
+    // Genuine missing non-discarded transaction file must still report partial = true.
+    if let Some(private) = agyrs_core::paths::resolve_plugin_data_dir() {
+        let scope = resolve_scope(&canon_ws, Some(sid));
+        let store = private
+            .join("checkpoints")
+            .join(scope.workspace_key)
+            .join(scope.session_key);
+        let t2_file = store.join("t002.json");
+        let hidden = store.join("t002.hidden");
+        fs::rename(&t2_file, &hidden).expect("hide t002.json");
+        let (ev_missing, ()) =
+            super::read_checkpoint_evidence(root, Some(sid), "start", false, |_| ())
+                .expect("evidence with missing non-discarded tx");
+        assert!(
+            ev_missing.partial,
+            "real missing non-discarded transaction must still mark partial"
+        );
+        fs::rename(&hidden, &t2_file).expect("restore t002.json");
+    }
+
+    cleanup_persistent_test_scope(&canon_ws, Some(sid));
+}
+
+#[tokio::test]
+async fn verify_delta_snapshot_respects_gitignore_hidden_subdirs_and_skips_symlinks() {
+    use agyrs_verify::delta::Observation;
+
+    let dir = TestDir::new("delta-snapshot-rules");
+    let root = dir.path();
+    let (_, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(root);
+    let sid = "snap-scope";
+
+    fs::create_dir_all(root.join("src")).expect("mkdir src");
+    fs::create_dir_all(root.join("out")).expect("mkdir out");
+    fs::create_dir_all(root.join("target")).expect("mkdir target");
+    fs::write(root.join(".gitignore"), "*.log\nout/\n").expect("write .gitignore");
+    fs::write(root.join("src/lib.rs"), "pub fn v() -> i32 { 1 }\n").expect("write src/lib.rs");
+    fs::write(root.join("debug.log"), "ignored log\n").expect("write debug.log");
+    fs::write(root.join("out/artifact.txt"), "ignored dir\n").expect("write out/artifact.txt");
+    fs::write(root.join(".env"), "SECRET=1\n").expect("write .env");
+    fs::write(root.join("target/generated.rs"), "ignored target\n").expect("write target");
+
+    // Best-effort symlink creation (Windows developer mode / privilege dependent).
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_file(root.join("src/lib.rs"), root.join("link.rs"));
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink(root.join("src/lib.rs"), root.join("link.rs"));
+
+    let scanned = delta::scan_workspace_files(root).expect("scan workspace files");
+    assert_eq!(
+        scanned.keys().cloned().collect::<Vec<_>>(),
+        vec!["src/lib.rs".to_string()],
+        "scanner must emit POSIX paths and skip gitignored, hidden, default-ignored, and symlink entries"
+    );
+
+    let observe = |errors: &[&str], status, tests| Observation {
+        fingerprints: errors
+            .iter()
+            .map(|error| agyrs_core::rev::sha256_hex(error.as_bytes()))
+            .collect(),
+        status,
+        tests,
+    };
+
+    let receipt = delta::Recording::begin(root, Some(sid), "check", "bash", root)
+        .await
+        .expect("begin baseline")
+        .finish(observe(&["old-err"], "failed", "ran"))
+        .await
+        .expect("finish baseline");
+    assert!(
+        receipt.ends_with(" failed"),
+        "verify --record must not degrade to incomplete: {receipt}"
+    );
+
+    // Mutating ignored or untracked hidden files must not make baseline stale.
+    fs::write(root.join("debug.log"), "mutated log\n").expect("mutate log");
+    fs::write(root.join("out/more.txt"), "extra ignored\n").expect("add ignored file");
+    fs::write(root.join(".env"), "SECRET=2\n").expect("mutate .env");
+    let first = delta::report(root, Some(sid), None, None)
+        .await
+        .expect("report after ignored/hidden edits");
+    assert_eq!(first.state, "first_run");
+
+    checkpoint(
+        root,
+        json!({ "action": "mark", "label": "start", "session_id": sid }),
+    )
+    .await;
+
+    let edit = crate::run_apply_edits(
+        json!({
+            "session_id": sid,
+            "edits": [{ "path": "src/lib.rs", "target": "1", "replacement": "2" }]
+        }),
+        root,
+        cfg(),
+    )
+    .await;
+    assert!(!edit.is_error, "{}", edit.text);
+
+    let receipt2 = delta::Recording::begin(root, Some(sid), "check", "bash", root)
+        .await
+        .expect("begin followup")
+        .finish(observe(&[], "passed", "ran"))
+        .await
+        .expect("finish followup");
+    assert!(
+        receipt2.ends_with(" passed"),
+        "follow-up verify must stay passed: {receipt2}"
+    );
+
+    let summary = delta::verified_summary(root, sid, "start")
+        .await
+        .expect("matched verify_delta summary");
+    assert_eq!(
+        summary,
+        delta::Summary {
+            new: 0,
+            resolved: 1,
+            existing: 0,
+            tests: "ran".into(),
+            complete: true,
+        }
+    );
+
+    cleanup_persistent_test_scope(&canon_ws, Some(sid));
+}
+
+#[test]
+fn ephemeral_external_hook_reuses_pre_blob_without_already_exists_or_history_loss() {
+    let dir = TestDir::new("ext-ephemeral-hook");
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).expect("mkdir ws");
+    let (norm_ws, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
+    let scope = restore::RestoreScope {
+        norm_root: &norm_ws,
+        canon_root: &canon_ws,
+        allow_outside_cwd: false,
+        extra_writable_dirs: &[],
+    };
+
+    let mut session =
+        Session::open_in(&dir.path().join("private/tx"), 64 * 1024).expect("open ephemeral");
+    assert!(!session.persistent, "expected non-persistent session");
+
+    // Seed prior t001 and mark label so we can verify external commit does not wipe history.
+    let seed_path = canon_ws.join("seed.txt");
+    fs::write(&seed_path, "seed-v1\n").expect("write seed");
+    let mut seed_plan = PlannedWrite::new_write(seed_path, "seed.txt".into(), false);
+    seed_plan.source = crate::types::DiskSnapshot::regular(b"seed-v0\n".to_vec(), None);
+    seed_plan.new_bytes = b"seed-v1\n".to_vec();
+    assert_eq!(
+        session
+            .record(&canon_ws, &[seed_plan], &[], &[])
+            .expect("record t001"),
+        1
+    );
+    mark_label_in_session(&mut session, &canon_ws, Some("before_hook".into()))
+        .expect("mark before_hook");
+
+    // Simulate external hook pre-capture writing pre-blob for an existing file not yet in `blobs`.
+    let ext_path = canon_ws.join("ext.txt");
+    let before_bytes = b"ext-v0\n".to_vec();
+    let after_bytes = b"ext-v1\n".to_vec();
+    let h_before = digest(&before_bytes).expect("hash before");
+    let h_after = digest(&after_bytes).expect("hash after");
+    fs::write(&ext_path, &before_bytes).expect("seed ext");
+    session
+        .write_blob_if_missing(&h_before, &before_bytes)
+        .expect("pre-hook write blob");
+    assert!(session.dir.join(&h_before).is_file());
+    assert!(!session.blobs.contains_key(&h_before));
+
+    fs::write(&ext_path, &after_bytes).expect("external write");
+    let tx2 = super::external::commit_external_with_session(
+        &canon_ws,
+        ext_path.clone(),
+        ext_path.clone(),
+        Image::File(h_before.clone()),
+        Image::File(h_after.clone()),
+        Some((h_after.clone(), after_bytes)),
+        &mut session,
+    )
+    .expect("ephemeral external commit must reuse verified pre-blob without AlreadyExists");
+    assert_eq!(tx2, 2);
+    assert_eq!(
+        session.floor, 0,
+        "prior checkpoint history must remain intact"
+    );
+    assert_eq!(session.records.len(), 2);
+    assert_eq!(session.resolve(&canon_ws, "before_hook"), Ok(1));
+    assert!(session.blobs.contains_key(&h_before));
+    assert!(session.blobs.contains_key(&h_after));
+
+    let rb = Request {
+        action: Action::Rollback,
+        _cwd: None,
+        label: None,
+        target: Some("before_hook".into()),
+        paths: None,
+        dry_run: false,
+        force: false,
+        session_id: None,
+    }
+    .execute(&mut session, scope, 8192, cfg(), &LockConflicts::default())
+    .expect("rollback external commit in ephemeral session");
+    assert!(rb.contains("Rolled back"), "{rb}");
+    assert_eq!(fs::read(&ext_path).expect("restored ext"), before_bytes);
+
+    // Mismatched existing blob on disk in non-persistent mode must still error rather than reuse.
+    let mut corrupt_session = Session::open_in(&dir.path().join("private/corrupt"), 64 * 1024)
+        .expect("open corrupt session");
+    let bad_bytes = b"expected-content\n".to_vec();
+    let bad_hash = digest(&bad_bytes).expect("hash expected");
+    fs::write(corrupt_session.dir.join(&bad_hash), b"tampered").expect("plant corrupt blob");
+    let mut bad_plan = PlannedWrite::new_write(canon_ws.join("bad.txt"), "bad.txt".into(), false);
+    bad_plan.new_bytes = bad_bytes;
+    assert!(
+        corrupt_session
+            .record(&canon_ws, &[bad_plan], &[], &[])
+            .is_err(),
+        "mismatched existing blob in ephemeral session must fail instead of silently reusing"
+    );
+}

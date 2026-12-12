@@ -29,6 +29,7 @@ struct Request {
 }
 
 pub(crate) async fn run(args: Value, cwd: &Path, session: Option<&str>) -> ToolOutput {
+    crate::edit_services::ensure_verify_delta_snapshot_provider();
     let Ok(request) = serde_json::from_value::<Request>(args) else {
         return ToolOutput::err(
             "verify_delta accepts only cwd, session_id, checkpoint and baseline. It cannot run commands or import results.",

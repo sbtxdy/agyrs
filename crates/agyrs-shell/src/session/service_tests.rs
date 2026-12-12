@@ -2494,33 +2494,44 @@ async fn real_git_bash_and_pwsh_exec_batch_dag_diamond_file_spill_and_failure_ga
 
 #[tokio::test]
 async fn dag_rejects_truncated_stdout_and_accepts_complete_stdout_with_open_stderr() {
-    if crate::env::detect_python(false, Duration::from_secs(3), CancellationToken::new())
-        .await
-        .is_err()
-    {
+    let Ok(python_exe) =
+        crate::env::detect_python(false, Duration::from_secs(3), CancellationToken::new()).await
+    else {
         let _ =
             crate::shared::require_env_test("DAG descendant pipe regression: Python unavailable");
         return;
-    }
-    let svc = test_service(std::env::temp_dir());
+    };
+    let dir = std::env::temp_dir().join(format!(
+        "agyrs-dag-descendant-pipe-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let script_path = dir.join("hold_pipe.py");
+    std::fs::write(
+        &script_path,
+        r#"import os, subprocess, sys
+fd = 1 if sys.argv[1] == "stdout" else 2
+os.write(1, b"prefix")
+subprocess.Popen(
+    [sys.executable, "-c", f"import os, time; time.sleep(5); os.write({fd}, b'late')"],
+    stdin=subprocess.DEVNULL,
+    stdout=sys.stdout if fd == 1 else subprocess.DEVNULL,
+    stderr=sys.stderr if fd == 2 else subprocess.DEVNULL,
+)
+"#,
+    )
+    .unwrap();
+    let svc = test_service(dir.clone());
+    let python_arg = python_exe.to_string_lossy().replace('\'', "''");
+    let script_arg = script_path.to_string_lossy().replace('\'', "''");
     let producer = |id: &str, stream: &str| BatchCommandItem {
         id: Some(id.into()),
-        command: format!(
-            r#"import os, subprocess, sys
-os.write(1, b'prefix')
-subprocess.Popen([sys.executable, '-c', "import os, time; time.sleep(5); os.write({}, b'late')"], stdin=subprocess.DEVNULL, stdout={}, stderr={})"#,
-            if stream == "stdout" { 1 } else { 2 },
-            if stream == "stdout" {
-                "sys.stdout"
-            } else {
-                "subprocess.DEVNULL"
-            },
-            if stream == "stderr" {
-                "sys.stderr"
-            } else {
-                "subprocess.DEVNULL"
-            },
-        ),
+        command: format!("& '{python_arg}' '{script_arg}' {stream}"),
+        shell: Some(crate::exec::Runtime::Pwsh),
         ..Default::default()
     };
     let reader = |id: &str| BatchCommandItem {
@@ -2570,6 +2581,7 @@ print(os.environ['OUT_{id}'])"
         "{batch}"
     );
     svc.close().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]

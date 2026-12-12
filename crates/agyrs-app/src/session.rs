@@ -6,11 +6,12 @@ use crate::session_helpers::{
     WorkerRestoreReader, build_execution_config, build_unified_capabilities, dedup_root_strings,
     format_unknown_tool_error, resolve_ambiguous_roots_guard, sync_hook_policy_for_roots,
 };
+use agyrs_core::limits::HostKind;
 use agyrs_core::mcp_proto::DEFAULT_CACHE_TTL_MS;
 use agyrs_core::paths::should_request_roots_for_args;
 use agyrs_mcp::ipc::server::{IpcServerOptions, start_ipc_server_for_tools};
 use agyrs_mcp::protocol::{
-    CodeTools, ToolCallOverrides, parse_tool_arguments_owned, tool_result_bounded,
+    CodeTools, ToolCallOverrides, parse_tool_arguments_owned, tool_result_for_host,
 };
 use agyrs_mcp::{detect_plugin_root_from_exe, tools::register_tools_with_services};
 use agyrs_shell::mcp::{
@@ -36,7 +37,7 @@ pub(crate) const SHUTDOWN_CLEANUP_TIMEOUT_SECS: u64 = 15;
 
 struct UnifiedSession {
     registry: Registry,
-    tools_json_cache: OnceLock<(String, String)>,
+    tools_json_cache: [OnceLock<(String, String)>; 3],
     shell: Arc<McpSession>,
     code: Arc<CodeTools>,
     roots_rx: watch::Receiver<Vec<PathBuf>>,
@@ -112,7 +113,7 @@ impl UnifiedSession {
             written_policy_hashes: Mutex::new(HashSet::new()),
             plugin_root,
             worker_mode,
-            tools_json_cache: OnceLock::new(),
+            tools_json_cache: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
             ipc_in_flight: OnceLock::new(),
             ipc_server_roots_sync: OnceLock::new(),
         }
@@ -127,8 +128,14 @@ impl UnifiedSession {
     }
 
     fn tools_json_pair(&self) -> &(String, String) {
-        self.tools_json_cache.get_or_init(|| {
-            let defs = self.list_tools();
+        let host = self.shell.host_profile();
+        let slot = match host.kind {
+            HostKind::Generic => 0,
+            HostKind::Antigravity => 1,
+            HostKind::Codex => 2,
+        };
+        self.tools_json_cache[slot].get_or_init(|| {
+            let defs = self.registry.definitions_reusing_code(&self.code, host);
             let legacy = json!({"tools": defs}).to_string();
             let modern = json!({
                 "tools": defs,
@@ -418,7 +425,7 @@ impl McpHandler for UnifiedSession {
                     result
                 }
                 Engine::Code(_) => {
-                    let inline_max_bytes = self.shell.host_profile().inline_max_bytes;
+                    let host = self.shell.host_profile();
                     let Value::Object(args) = args else {
                         return json!({"isError":true,"content":[{"type":"text","text":"Expected object arguments."}]});
                     };
@@ -447,7 +454,7 @@ impl McpHandler for UnifiedSession {
                                 let output = agyrs_mcp::tools::rejected_before_dispatch(
                                     entry.name, &args, msg,
                                 );
-                                return tool_result_bounded(output, inline_max_bytes);
+                                return tool_result_for_host(output, host);
                             }
                         }
                     }
@@ -457,7 +464,7 @@ impl McpHandler for UnifiedSession {
                         Vec::new()
                     };
                     let call = ToolCallOverrides {
-                        inline_max_bytes: Some(inline_max_bytes),
+                        inline_max_bytes: Some(host.inline_max_bytes),
                         entered_at: Some(ctx.entered_at),
                         client_workspace_roots,
                         cancel: Some(ctx.cancel),
@@ -469,12 +476,9 @@ impl McpHandler for UnifiedSession {
                         .await
                         .expect("registry and code dispatch share the same tool selection");
                     if self.registry.find("read_slices").is_none() {
-                        agyrs_core::spill::use_host_reader(
-                            &mut output,
-                            self.shell.host_profile().kind,
-                        );
+                        agyrs_core::spill::use_host_reader(&mut output, host.kind);
                     }
-                    tool_result_bounded(output, inline_max_bytes)
+                    tool_result_for_host(output, host)
                 }
             }
         })
@@ -1054,6 +1058,225 @@ mod tests {
             Some(session.registry.tool_names().len())
         );
         session.shell.close().await;
+    }
+
+    #[tokio::test]
+    async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_cache() {
+        use agyrs_core::limits::{
+            ANTIGRAVITY_INLINE_MAX_BYTES, CODEX_INLINE_MAX_BYTES, HostProfile,
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let env_profile_set = std::env::var("AGYRS_HOST_PROFILE").ok().is_some_and(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "codex" | "antigravity" | "generic"
+            )
+        });
+        let env_limit_set = std::env::var("AGYRS_MAX_INLINE_BYTES")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .is_some();
+
+        // 1. Direct session API: querying host_profile/tools_json_pair before clientInfo must not lock Generic.
+        let (session, _ctx) = test_session(Profile::All);
+        let initial_host = session.shell.host_profile();
+        let initial_modern: Value = serde_json::from_str(
+            session
+                .list_tools_raw_json_2026()
+                .expect("initial 2026 tools json"),
+        )
+        .expect("valid initial 2026 json");
+        if !env_profile_set {
+            assert_eq!(initial_host.kind, HostKind::Generic);
+        }
+
+        // Blank/whitespace clientInfo must remain unlocked.
+        session.on_client_info("");
+        session.on_client_info("   ");
+        if !env_profile_set {
+            assert_eq!(session.shell.host_profile().kind, HostKind::Generic);
+        }
+
+        // Delayed clientInfo="codex" must lock Codex and refresh cached tools JSON (budget, eager, _meta).
+        session.on_client_info("codex");
+        let expected_codex = HostProfile::resolve("codex");
+        assert_eq!(session.shell.host_profile().kind, expected_codex.kind);
+        assert_eq!(
+            session.shell.host_profile().inline_max_bytes,
+            expected_codex.inline_max_bytes
+        );
+        let codex_modern: Value = serde_json::from_str(
+            session
+                .list_tools_raw_json_2026()
+                .expect("refreshed codex 2026 tools json"),
+        )
+        .expect("valid codex 2026 json");
+        let codex_legacy: Value = serde_json::from_str(
+            session
+                .list_tools_raw_json()
+                .expect("refreshed codex legacy tools json"),
+        )
+        .expect("valid codex legacy json");
+        assert_eq!(codex_modern["tools"], codex_legacy["tools"]);
+
+        if !env_profile_set {
+            assert_ne!(initial_modern["tools"], codex_modern["tools"]);
+            let tools = codex_modern["tools"].as_array().expect("tools array");
+            let mut eager: Vec<&str> = tools
+                .iter()
+                .filter(|t| t["_meta"]["anthropic/alwaysLoad"] == json!(true))
+                .filter_map(|t| t["name"].as_str())
+                .collect();
+            eager.sort_unstable();
+            assert_eq!(eager, vec!["batch_search", "exec", "read_slices"]);
+            if !env_limit_set {
+                assert_eq!(
+                    session.shell.host_profile().inline_max_bytes,
+                    CODEX_INLINE_MAX_BYTES
+                );
+                assert!(
+                    tools.iter().all(|t| {
+                        t["_meta"]["anthropic/maxResultSizeChars"] == json!(CODEX_INLINE_MAX_BYTES)
+                    }),
+                    "expected Codex maxResultSizeChars on every tool"
+                );
+            }
+            // Once locked by the first non-empty clientInfo, subsequent clientInfo must not override it.
+            session.on_client_info("antigravity");
+            assert_eq!(session.shell.host_profile().kind, HostKind::Codex);
+        }
+        session.shell.close().await;
+
+        // 2. Delayed Antigravity clientInfo on a fresh session refreshes to Antigravity budget.
+        let (agy_session, _ctx2) = test_session(Profile::All);
+        let _ = agy_session.list_tools_raw_json_2026();
+        agy_session.on_client_info("Antigravity CLI");
+        if !env_profile_set {
+            assert_eq!(agy_session.shell.host_profile().kind, HostKind::Antigravity);
+            if !env_limit_set {
+                let agy_modern: Value = serde_json::from_str(
+                    agy_session
+                        .list_tools_raw_json_2026()
+                        .expect("antigravity 2026 tools json"),
+                )
+                .expect("valid antigravity json");
+                let tools = agy_modern["tools"].as_array().expect("tools array");
+                assert!(tools.iter().all(|t| {
+                    t["_meta"]["anthropic/maxResultSizeChars"]
+                        == json!(ANTIGRAVITY_INLINE_MAX_BYTES)
+                }));
+            }
+        }
+        agy_session.shell.close().await;
+
+        // 3. Wire-level Modern2026: server/discover + tools/list without clientInfo, then tools/list with codex clientInfo.
+        if !env_profile_set && !env_limit_set {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let (server_read, server_write) = tokio::io::split(server_io);
+            let (client_read, mut client_write) = tokio::io::split(client_io);
+            let mut client_reader = BufReader::new(client_read);
+            let registry =
+                Registry::select(Profile::All, None, None, false).expect("valid profile");
+            let exit = CancellationToken::new();
+            let serve_task = tokio::spawn(serve_io(
+                BufReader::new(server_read),
+                server_write,
+                registry,
+                Some(std::env::temp_dir()),
+                None,
+                false,
+                exit.clone(),
+            ));
+
+            let reqs = [
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "server/discover",
+                    "params": {
+                        "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/list",
+                    "params": {
+                        "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" }
+                    }
+                }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 3,
+                    "method": "tools/list",
+                    "params": {
+                        "_meta": {
+                            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientInfo": { "name": "codex", "version": "1.0" }
+                        }
+                    }
+                }),
+            ];
+            for req in reqs {
+                client_write
+                    .write_all(format!("{req}\n").as_bytes())
+                    .await
+                    .expect("write rpc");
+            }
+            client_write.flush().await.expect("flush");
+
+            let mut replies = Vec::new();
+            let mut line = String::new();
+            for _ in 0..3 {
+                line.clear();
+                let n = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    client_reader.read_line(&mut line),
+                )
+                .await
+                .expect("reply timeout")
+                .expect("read line");
+                assert!(n > 0, "unexpected EOF");
+                replies.push(serde_json::from_str::<Value>(line.trim()).expect("valid json"));
+            }
+
+            let list_before = replies
+                .iter()
+                .find(|m| m["id"] == 2)
+                .expect("first tools/list reply");
+            let list_after = replies
+                .iter()
+                .find(|m| m["id"] == 3)
+                .expect("second tools/list reply");
+            let before_tools = list_before["result"]["tools"]
+                .as_array()
+                .expect("before tools");
+            let after_tools = list_after["result"]["tools"]
+                .as_array()
+                .expect("after tools");
+            assert!(
+                before_tools
+                    .iter()
+                    .all(|t| t["_meta"].get("anthropic/maxResultSizeChars").is_none()),
+                "initial Generic tools/list must omit maxResultSizeChars"
+            );
+            assert!(
+                after_tools.iter().all(|t| {
+                    t["_meta"]["anthropic/maxResultSizeChars"] == json!(CODEX_INLINE_MAX_BYTES)
+                }),
+                "delayed Codex clientInfo must refresh tools/list maxResultSizeChars"
+            );
+
+            drop(client_write);
+            drop(client_reader);
+            exit.cancel();
+            let res = tokio::time::timeout(Duration::from_secs(5), serve_task)
+                .await
+                .expect("serve_io finish")
+                .expect("join");
+            assert!(res.is_ok(), "serve_io failed: {res:?}");
+        }
     }
 
     #[tokio::test]

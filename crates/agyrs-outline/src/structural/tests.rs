@@ -133,7 +133,8 @@ fn invalid_patterns_and_wrong_or_broken_sources_fail_closed() {
         "$X",
         "f($lower)",
         "f($Xyz)",
-        "f('$X')",
+        "f($1)",
+        "f(`${$X}`)",
         "f(name$X)",
         "f(); g();",
         "// endless",
@@ -177,4 +178,154 @@ fn invalid_patterns_and_wrong_or_broken_sources_fail_closed() {
         remaining: 0,
     };
     assert!(matcher.visit().unwrap_err().contains("budget"));
+}
+
+#[test]
+fn rust_semicolonless_statements_and_expressions_match_source() {
+    let source = "fn f<'a>(ok: i32, opt: Option<i32>) -> i32 {\n    let a = 1;\n    let s: &'a str = \"$1\";\n    let b = opt.unwrap();\n    opt.unwrap();\n    return ok;\n}\n";
+
+    let let_pat = compile("rs", "let $X = $Y");
+    let let_hits = find(&*let_pat, "lib.rs", source);
+    assert_eq!(let_hits.matches.len(), 2);
+    assert_eq!(&source[let_hits.matches[0].range.clone()], "let a = 1;");
+    assert_eq!(&source[let_hits.matches[0].captures["X"].clone()], "a");
+    assert_eq!(&source[let_hits.matches[0].captures["Y"].clone()], "1");
+    assert_eq!(
+        &source[let_hits.matches[1].range.clone()],
+        "let b = opt.unwrap();"
+    );
+    assert_eq!(&source[let_hits.matches[1].captures["X"].clone()], "b");
+    assert_eq!(
+        &source[let_hits.matches[1].captures["Y"].clone()],
+        "opt.unwrap()"
+    );
+
+    let ret_pat = compile("rs", "return $X");
+    let ret_hits = find(&*ret_pat, "lib.rs", source);
+    assert_eq!(ret_hits.matches.len(), 1);
+    assert_eq!(&source[ret_hits.matches[0].range.clone()], "return ok");
+    assert_eq!(&source[ret_hits.matches[0].captures["X"].clone()], "ok");
+
+    let expr_pat = compile("rs", "$X.unwrap()");
+    let expr_hits = find(&*expr_pat, "lib.rs", source);
+    assert_eq!(expr_hits.matches.len(), 2);
+    for hit in &expr_hits.matches {
+        assert_eq!(&source[hit.range.clone()], "opt.unwrap()");
+        assert_eq!(&source[hit.captures["X"].clone()], "opt");
+    }
+
+    let lifetime_pat = compile("rs", "let $X: &'a str = \"$1\"");
+    let lifetime_hits = find(&*lifetime_pat, "lib.rs", source);
+    assert_eq!(lifetime_hits.matches.len(), 1);
+    assert_eq!(&source[lifetime_hits.matches[0].captures["X"].clone()], "s");
+}
+
+#[test]
+fn dollars_in_literals_and_regex_match_verbatim_while_code_rejects_invalid() {
+    let js_log = compile("js", "console.log(\"$1\")");
+    let js_src = "console.log(\"$1\"); console.log(\"_1\");\n";
+    let js_hits = find(&*js_log, "app.js", js_src);
+    assert_eq!(js_hits.matches.len(), 1);
+    assert_eq!(
+        &js_src[js_hits.matches[0].range.clone()],
+        "console.log(\"$1\")"
+    );
+
+    let js_lit_var = compile("ts", "f('$X')");
+    let js_lit_src = "f('$X'); f('_X'); f('other');";
+    let js_lit_hits = find(&*js_lit_var, "app.ts", js_lit_src);
+    assert_eq!(js_lit_hits.matches.len(), 1);
+    assert_eq!(&js_lit_src[js_lit_hits.matches[0].range.clone()], "f('$X')");
+    assert!(js_lit_hits.matches[0].captures.is_empty());
+
+    let js_regex = compile("js", "s.replace(/$1/g, $X)");
+    let js_regex_src = "s.replace(/$1/g, out); s.replace(/_1/g, out);";
+    let js_regex_hits = find(&*js_regex, "app.js", js_regex_src);
+    assert_eq!(js_regex_hits.matches.len(), 1);
+    assert_eq!(
+        &js_regex_src[js_regex_hits.matches[0].captures["X"].clone()],
+        "out"
+    );
+
+    let js_div = compile("js", "$A / $B");
+    let js_div_hits = find(&*js_div, "app.js", "const q = num / den;");
+    assert_eq!(js_div_hits.matches.len(), 1);
+    assert_eq!(
+        &"const q = num / den;"[js_div_hits.matches[0].captures["A"].clone()],
+        "num"
+    );
+    assert_eq!(
+        &"const q = num / den;"[js_div_hits.matches[0].captures["B"].clone()],
+        "den"
+    );
+
+    let js_tpl = compile("js", "log(`$1 ${foo}`)");
+    let js_tpl_src = "log(`$1 ${foo}`); log(`_1 ${foo}`);";
+    let js_tpl_hits = find(&*js_tpl, "app.js", js_tpl_src);
+    assert_eq!(js_tpl_hits.matches.len(), 1);
+    assert_eq!(
+        &js_tpl_src[js_tpl_hits.matches[0].range.clone()],
+        "log(`$1 ${foo}`)"
+    );
+
+    let py_re = compile("py", "re.match(\"^a$\", $X)");
+    let py_src = "re.match(\"^a$\", line)\nre.match(\"^a_\", line)\n";
+    let py_hits = find(&*py_re, "main.py", py_src);
+    assert_eq!(py_hits.matches.len(), 1);
+    assert_eq!(
+        &py_src[py_hits.matches[0].range.clone()],
+        "re.match(\"^a$\", line)"
+    );
+    assert_eq!(&py_src[py_hits.matches[0].captures["X"].clone()], "line");
+
+    let py_triple = compile("py", "re.match(r\"\"\"^a$\"\"\", $X)");
+    let py_triple_src = "re.match(r\"\"\"^a$\"\"\", val)\nre.match(r\"\"\"^a_\"\"\", val)\n";
+    let py_triple_hits = find(&*py_triple, "main.py", py_triple_src);
+    assert_eq!(py_triple_hits.matches.len(), 1);
+    assert_eq!(
+        &py_triple_src[py_triple_hits.matches[0].captures["X"].clone()],
+        "val"
+    );
+
+    let rs_fmt = compile("rs", "format!(\"$1 {}\", $X)");
+    let rs_src = "fn f(v: i32) { let _ = format!(\"$1 {}\", v); let _ = format!(\"_1 {}\", v); }";
+    let rs_fmt_hits = find(&*rs_fmt, "lib.rs", rs_src);
+    assert_eq!(rs_fmt_hits.matches.len(), 1);
+    assert_eq!(
+        &rs_src[rs_fmt_hits.matches[0].range.clone()],
+        "format!(\"$1 {}\", v)"
+    );
+    assert_eq!(&rs_src[rs_fmt_hits.matches[0].captures["X"].clone()], "v");
+
+    let rs_raw = compile("rs", "let $X = r#\"$foo\"#");
+    let rs_raw_src = "fn f() { let a = r#\"$foo\"#; let b = r#\"_foo\"#; }";
+    let rs_raw_hits = find(&*rs_raw, "lib.rs", rs_raw_src);
+    assert_eq!(rs_raw_hits.matches.len(), 1);
+    assert_eq!(
+        &rs_raw_src[rs_raw_hits.matches[0].captures["X"].clone()],
+        "a"
+    );
+
+    let rs_char = compile("rs", "let $X = '$'");
+    let rs_char_src = "fn f() { let c = '$'; let d = '_'; }";
+    let rs_char_hits = find(&*rs_char, "lib.rs", rs_char_src);
+    assert_eq!(rs_char_hits.matches.len(), 1);
+    assert_eq!(
+        &rs_char_src[rs_char_hits.matches[0].captures["X"].clone()],
+        "c"
+    );
+
+    for (lang, bad) in [
+        ("js", "f($foo)"),
+        ("js", "f($1)"),
+        ("py", "f($foo)"),
+        ("py", "f($1)"),
+        ("rs", "let $foo = 1"),
+        ("rs", "let $1 = 1"),
+    ] {
+        assert!(
+            TreeSitterAstAnalyzer.compile_ast(lang, bad).is_err(),
+            "{lang}: {bad}"
+        );
+    }
 }

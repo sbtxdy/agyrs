@@ -24,12 +24,13 @@ use crate::shared::settings::use_compact;
 use crate::shared::tools::{ReachableExits, ToolFilter};
 use agyrs_core::limits::HostProfile;
 use agyrs_core::mcp_proto::{McpHandler, PeerHandle, RequestContext};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::OnceCell;
 
@@ -71,7 +72,7 @@ impl Default for McpSessionConfig {
 /// tool exposure filtering, and execution orchestration.
 pub struct McpSession {
     peer: PeerHandle,
-    host: OnceLock<HostProfile>,
+    host: Mutex<Option<HostProfile>>,
     tool_filter: ToolFilter,
     modern_2026: AtomicBool,
     workspace: McpWorkspaceResolver,
@@ -119,7 +120,7 @@ impl McpSession {
 
         Arc::new(Self {
             peer,
-            host: OnceLock::new(),
+            host: Mutex::new(env_host_profile()),
             tool_filter: cfg.tool_filter,
             modern_2026: AtomicBool::new(false),
             workspace,
@@ -129,7 +130,8 @@ impl McpSession {
     }
 
     pub fn host_profile(&self) -> HostProfile {
-        *self.host.get_or_init(|| HostProfile::resolve(""))
+        let locked = *self.host.lock();
+        locked.unwrap_or_else(|| HostProfile::resolve(""))
     }
 
     fn screen_budget(&self) -> Option<usize> {
@@ -270,7 +272,14 @@ impl McpSession {
 
 impl McpHandler for McpSession {
     fn on_client_info(&self, name: &str) {
-        self.host.get_or_init(|| HostProfile::resolve(name));
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self.host.lock();
+        if guard.is_none() {
+            *guard = Some(HostProfile::resolve(trimmed));
+        }
     }
 
     fn on_initialize(&self, client_supports_roots: bool, client_roots_list_changed: bool) {
@@ -309,6 +318,15 @@ impl McpHandler for McpSession {
     ) -> Pin<Box<dyn Future<Output = Value> + Send + '_>> {
         Box::pin(async move { self.dispatch_tool(&name, arguments, ctx).await })
     }
+}
+
+fn env_host_profile() -> Option<HostProfile> {
+    let raw = std::env::var("AGYRS_HOST_PROFILE").ok()?;
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "codex" | "antigravity" | "generic"
+    )
+    .then(|| HostProfile::resolve(""))
 }
 
 fn default_roots_fetcher(peer: PeerHandle) -> RootsFetcher {

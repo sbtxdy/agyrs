@@ -62,7 +62,7 @@ static SECRET_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static SECRET_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(AWS|OPENAI|ANTHROPIC|GEMINI|GOOGLE|GCP|AZURE|DEEPSEEK|COHERE|MISTRAL|GROQ|PERPLEXITY|REPLICATE|HF)_")
+    Regex::new(r"^(ANTIGRAVITY|AWS|OPENAI|ANTHROPIC|GEMINI|GOOGLE|GCP|AZURE|DEEPSEEK|COHERE|MISTRAL|GROQ|PERPLEXITY|REPLICATE|HF)_")
         .expect("valid static secret prefix regex")
 });
 
@@ -178,5 +178,70 @@ mod tests {
         ));
         assert!(!has_url_credentials("alice@example.com"));
         assert!(!has_url_credentials("mailto:alice@example.com"));
+    }
+
+    #[test]
+    fn filters_antigravity_host_env_without_touching_agyrs_vars() {
+        for secret in [
+            "ANTIGRAVITY_TOKEN",
+            "ANTIGRAVITY_SESSION",
+            "antigravity_api_key",
+            "Antigravity_Foo",
+            "antigravity-token",
+        ] {
+            assert!(
+                is_credential_name(secret),
+                "expected ANTIGRAVITY_* secret match: {secret}"
+            );
+        }
+        for safe in [
+            "AGYRS_SHELL_BASH",
+            "AGYRS_PLUGIN_DATA",
+            "AGYRS_HOST_PROFILE",
+            "AGYRS_CUSTOM_SETTING",
+        ] {
+            assert!(
+                !is_credential_name(safe),
+                "AGYRS_* config var must not be treated as credential: {safe}"
+            );
+        }
+
+        let host = vec![
+            ("AGYRS_SHELL_SCRUB_ENV".to_string(), "1".to_string()),
+            (
+                "ANTIGRAVITY_SESSION".to_string(),
+                "ag-session-secret-999".to_string(),
+            ),
+            (
+                "AGYRS_SHELL_BASH".to_string(),
+                r"C:\Git\usr\bin\bash.exe".to_string(),
+            ),
+            ("AGYRS_CUSTOM".to_string(), "keep".to_string()),
+        ];
+        let scrubbed = crate::env::build_child_env_from(&host, None, None, false);
+        assert_eq!(scrubbed.get("ANTIGRAVITY_SESSION"), None);
+        assert!(
+            scrubbed
+                .scrubbed_credentials
+                .iter()
+                .any(|k| k == "ANTIGRAVITY_SESSION")
+        );
+        assert_eq!(
+            scrubbed.get("AGYRS_SHELL_BASH"),
+            Some(r"C:\Git\usr\bin\bash.exe")
+        );
+        assert_eq!(scrubbed.get("AGYRS_CUSTOM"), Some("keep"));
+
+        let host_unscrubbed = vec![(
+            "ANTIGRAVITY_SESSION".to_string(),
+            "ag-session-secret-999".to_string(),
+        )];
+        let unscrubbed = crate::env::build_child_env_from(&host_unscrubbed, None, None, false);
+        assert!(
+            unscrubbed
+                .runtime_secret_values
+                .iter()
+                .any(|v| v == "ag-session-secret-999")
+        );
     }
 }

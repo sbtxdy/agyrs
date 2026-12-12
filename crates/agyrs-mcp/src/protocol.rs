@@ -4,7 +4,7 @@ pub use crate::roots::sibling_workspace_roots;
 use crate::roots::{MAX_ACTIVE_ROOTS, canonical_paths_eq, extract_candidate_roots_for_tool};
 use agyrs_core::ToolOutput;
 use agyrs_core::budget::clamp_tool_output_to_wire_bytes;
-use agyrs_core::limits::{MCP_CALL_BUDGET_SEC, resolve_inline_max_bytes};
+use agyrs_core::limits::{HostKind, HostProfile, MCP_CALL_BUDGET_SEC};
 pub use agyrs_core::mcp_proto::{
     ALL_SUPPORTED_PROTOCOL_VERSIONS, DEFAULT_CACHE_TTL_MS, DEFAULT_PROTOCOL_VERSION,
     JSONRPC_UNSUPPORTED_PROTOCOL_VERSION as UNSUPPORTED_PROTOCOL_VERSION_CODE,
@@ -403,6 +403,7 @@ struct RootsCache {
 /// Standalone code-engine MCP server backed by the shared `agyrs_core::mcp_proto` transport.
 pub struct McpServer {
     code: Arc<CodeTools>,
+    host: SyncMutex<Option<HostProfile>>,
     tools_json_cache: OnceLock<(String, String)>,
     modern_protocol: AtomicBool,
     roots_state: SyncMutex<RootsCache>,
@@ -411,11 +412,21 @@ pub struct McpServer {
     roots_timeout: Duration,
 }
 
+fn env_host_profile() -> Option<HostProfile> {
+    let raw = std::env::var("AGYRS_HOST_PROFILE").ok()?;
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "codex" | "antigravity" | "generic"
+    )
+    .then(|| HostProfile::resolve(""))
+}
+
 impl McpServer {
     pub fn new(tools: Vec<RegisteredTool>) -> Self {
         let (roots_tx, _roots_rx) = watch::channel(Vec::new());
         Self {
             code: Arc::new(CodeTools::new(tools, true)),
+            host: SyncMutex::new(env_host_profile()),
             tools_json_cache: OnceLock::new(),
             modern_protocol: AtomicBool::new(false),
             roots_state: SyncMutex::new(RootsCache::default()),
@@ -423,6 +434,11 @@ impl McpServer {
             roots_tx,
             roots_timeout: Duration::from_millis(1000),
         }
+    }
+
+    pub fn host_profile(&self) -> HostProfile {
+        let locked = *self.host.lock();
+        locked.unwrap_or_else(|| HostProfile::resolve(""))
     }
 
     pub fn with_workspace_root_sync(mut self, enabled: bool) -> Self {
@@ -562,6 +578,17 @@ pub fn tool_needs_workspace_roots(name: &str, args: &Map<String, Value>) -> bool
 }
 
 impl McpHandler for McpServer {
+    fn on_client_info(&self, name: &str) {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut guard = self.host.lock();
+        if guard.is_none() {
+            *guard = Some(HostProfile::resolve(trimmed));
+        }
+    }
+
     fn on_initialize(&self, client_supports_roots: bool, _client_roots_list_changed: bool) {
         let mut st = self.roots_state.lock();
         if st.workspace_locked {
@@ -666,7 +693,9 @@ impl McpHandler for McpServer {
             } else {
                 Vec::new()
             };
+            let host = self.host_profile();
             let overrides = ToolCallOverrides {
+                inline_max_bytes: Some(host.inline_max_bytes),
                 entered_at: Some(ctx.entered_at),
                 client_workspace_roots,
                 cancel: Some(ctx.cancel),
@@ -678,7 +707,7 @@ impl McpHandler for McpServer {
                     ToolOutput::err(format!("Unknown tool: {name}"))
                 }
             };
-            tool_result(out)
+            tool_result_for_host(out, host)
         })
     }
 }
@@ -694,11 +723,36 @@ where
 }
 
 pub fn tool_result_bounded(out: ToolOutput, max_wire_bytes: usize) -> Value {
-    let out = clamp_tool_output_to_wire_bytes(out, max_wire_bytes);
-    let mut value = json!({
-        "content": [{ "type": "text", "text": out.text }],
-        "isError": out.is_error,
-    });
+    tool_result_for_host(
+        out,
+        HostProfile {
+            kind: HostKind::Generic,
+            inline_max_bytes: max_wire_bytes,
+        },
+    )
+}
+
+pub fn tool_result_for_host(out: ToolOutput, host: HostProfile) -> Value {
+    let mut out = clamp_tool_output_to_wire_bytes(out, host.inline_max_bytes);
+    let mut fallback = Some(out.text.as_str());
+    if host.kind == HostKind::Codex
+        && let Some(data @ Value::Object(_)) = &mut out.structured_content
+        && data.get("text").is_none()
+    {
+        data["text"] = Value::String(out.text.clone());
+        let available = host
+            .inline_max_bytes
+            .saturating_sub(agyrs_core::continuation::overhead(data));
+        if agyrs_core::spill::exceeds_wire_budget(&out.text, available) {
+            const REFERENCE: &str = "See structuredContent.text";
+            fallback = (!agyrs_core::spill::exceeds_wire_budget(REFERENCE, available))
+                .then_some(REFERENCE);
+        }
+    }
+    let mut value = json!({"content": [], "isError": out.is_error});
+    if let Some(text) = fallback {
+        value["content"] = json!([{ "type": "text", "text": text }]);
+    }
     if let Some(content) = out.structured_content {
         value["structuredContent"] = content;
     }
@@ -706,7 +760,7 @@ pub fn tool_result_bounded(out: ToolOutput, max_wire_bytes: usize) -> Value {
 }
 
 pub fn tool_result(out: ToolOutput) -> Value {
-    tool_result_bounded(out, resolve_inline_max_bytes(None))
+    tool_result_for_host(out, HostProfile::resolve(""))
 }
 
 pub fn parse_tool_arguments_owned(name: &str, raw: Value) -> Result<Map<String, Value>, String> {
@@ -1521,6 +1575,37 @@ mod tests {
     }
 
     #[test]
+    fn codex_keeps_the_same_bounded_page_and_cursor_even_without_mirror_space() {
+        let cursor = agyrs_core::continuation::page(
+            "read_slices",
+            json!({"slices":[{"path":"文件.rs", "start_line":97,"expected_rev":"0123456789ab"}]}),
+            42,
+        );
+        let mut output = ToolOutput::ok("猫🐾\t\"\\\n".repeat(2000));
+        output.structured_content = Some(cursor.clone());
+        for limit in [1024, 4096, 16384] {
+            let legacy = tool_result_bounded(output.clone(), limit);
+            let mut result = tool_result_for_host(
+                output.clone(),
+                HostProfile {
+                    kind: HostKind::Codex,
+                    inline_max_bytes: limit,
+                },
+            );
+            assert_eq!(
+                result["structuredContent"]["text"],
+                legacy["content"][0]["text"]
+            );
+            assert_eq!(result["structuredContent"]["cursor"], cursor["cursor"]);
+            assert_eq!(result["structuredContent"]["remaining"], 42);
+            assert_eq!(result["structuredContent"]["complete"], false);
+            result["resultType"] = json!("complete");
+            let wire = json!({"jsonrpc":"2.0", "id":"a".repeat(64), "result":result});
+            assert!(wire.to_string().len() <= limit);
+        }
+    }
+
+    #[test]
     fn tool_result_enforces_json_rpc_wire_byte_cap_under_dense_escaping() {
         // Dense quotes, backslashes, and newlines double wire size under JSON encoding.
         let dense = "\"\\\"\n".repeat(2_400);
@@ -1729,5 +1814,21 @@ mod tests {
             .expect("obj")
             .clone();
         assert!(!tool_needs_workspace_roots("analyze", &non_lsp));
+    }
+
+    #[test]
+    fn mcp_server_delayed_client_info_resolves_host_profile() {
+        if std::env::var_os("AGYRS_HOST_PROFILE").is_some() {
+            return;
+        }
+        let server = McpServer::new(Vec::new());
+        assert_eq!(server.host_profile().kind, HostKind::Generic);
+        server.on_client_info("");
+        server.on_client_info("   ");
+        assert_eq!(server.host_profile().kind, HostKind::Generic);
+        server.on_client_info("codex-mcp-client");
+        assert_eq!(server.host_profile().kind, HostKind::Codex);
+        server.on_client_info("antigravity");
+        assert_eq!(server.host_profile().kind, HostKind::Codex);
     }
 }

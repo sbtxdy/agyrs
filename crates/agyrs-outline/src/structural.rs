@@ -61,6 +61,351 @@ fn pattern_node(tree: &Tree, length: usize) -> Result<Node<'_>, String> {
     Ok(node)
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii()
+}
+
+fn is_js_regex_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "return"
+            | "case"
+            | "throw"
+            | "in"
+            | "instanceof"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "new"
+            | "yield"
+            | "await"
+            | "of"
+            | "else"
+            | "do"
+    )
+}
+
+fn skip_line_comment(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn skip_c_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            return i + 2;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn skip_rust_block_comment(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    let mut depth = 1usize;
+    while i + 1 < bytes.len() && depth > 0 {
+        if bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            depth += 1;
+            i += 2;
+        } else if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if depth == 0 { i } else { bytes.len() }
+}
+
+fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else if bytes[i] == quote {
+            return i + 1;
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn skip_triple_quoted(bytes: &[u8], start: usize, quote: u8) -> usize {
+    let mut i = start + 3;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else if bytes.get(i..i + 3) == Some(&[quote, quote, quote]) {
+            return i + 3;
+        } else {
+            i += 1;
+        }
+    }
+    bytes.len()
+}
+
+fn skip_rust_raw_string(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut pos = match bytes[start] {
+        b'r' => start + 1,
+        b'b' | b'c' if bytes.get(start + 1) == Some(&b'r') => start + 2,
+        _ => return None,
+    };
+    let hashes = bytes[pos..].iter().take_while(|&&b| b == b'#').count();
+    pos += hashes;
+    if bytes.get(pos) != Some(&b'"') {
+        return None;
+    }
+    pos += 1;
+    while pos < bytes.len() {
+        if bytes[pos] == b'"'
+            && bytes
+                .get(pos + 1..pos + 1 + hashes)
+                .is_some_and(|slice| slice.iter().all(|&b| b == b'#'))
+        {
+            return Some(pos + 1 + hashes);
+        }
+        pos += 1;
+    }
+    Some(bytes.len())
+}
+
+fn skip_rust_char_literal(pattern: &str, start: usize) -> Option<usize> {
+    let bytes = pattern.as_bytes();
+    let rest = &pattern[start + 1..];
+    if rest.starts_with('\\') {
+        let mut j = start + 2;
+        if j >= bytes.len() || matches!(bytes[j], b'\n' | b'\r') {
+            return None;
+        }
+        j += pattern[j..].chars().next().map_or(1, char::len_utf8);
+        while j < bytes.len() && !matches!(bytes[j], b'\n' | b'\r') {
+            if bytes[j] == b'\'' {
+                return Some(j + 1);
+            }
+            j += 1;
+        }
+        return None;
+    }
+    let ch = rest.chars().next()?;
+    if matches!(ch, '\'' | '\n' | '\r') {
+        return None;
+    }
+    let end = start + 1 + ch.len_utf8();
+    (bytes.get(end) == Some(&b'\'')).then_some(end + 1)
+}
+
+fn skip_js_template_segment(bytes: &[u8], mut i: usize) -> (usize, bool) {
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+        } else if bytes[i] == b'`' {
+            return (i + 1, false);
+        } else if bytes[i] == b'$' && bytes.get(i + 1) == Some(&b'{') {
+            return (i + 2, true);
+        } else {
+            i += 1;
+        }
+    }
+    (bytes.len(), false)
+}
+
+fn try_skip_js_regex(bytes: &[u8], start: usize, is_tsx: bool) -> Option<usize> {
+    if is_tsx && start > 0 && bytes[start - 1] == b'<' {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' | b'\r' => return None,
+            b'\\' => {
+                if i + 1 >= bytes.len() || matches!(bytes[i + 1], b'\n' | b'\r') {
+                    return None;
+                }
+                i += 2;
+            }
+            b'[' => {
+                in_class = true;
+                i += 1;
+            }
+            b']' => {
+                in_class = false;
+                i += 1;
+            }
+            b'/' if !in_class => {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                    i += 1;
+                }
+                return Some(i);
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn scan_pattern_placeholders(
+    language: FileLang,
+    pattern: &str,
+) -> Result<Vec<(usize, &str)>, String> {
+    let bytes = pattern.as_bytes();
+    let js_like = matches!(
+        language,
+        FileLang::JavaScript | FileLang::TypeScript | FileLang::Tsx
+    );
+    let is_tsx = language == FileLang::Tsx;
+    let mut placeholders = Vec::new();
+    let mut template_braces: Vec<usize> = Vec::new();
+    let mut regex_allowed = true;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\n' | b'\r' => {
+                i += 1;
+            }
+            b'#' if language == FileLang::Python => {
+                i = skip_line_comment(bytes, i + 1);
+            }
+            b'/' if language != FileLang::Python && bytes.get(i + 1) == Some(&b'/') => {
+                i = skip_line_comment(bytes, i + 2);
+            }
+            b'/' if language != FileLang::Python && bytes.get(i + 1) == Some(&b'*') => {
+                i = if language == FileLang::Rust {
+                    skip_rust_block_comment(bytes, i)
+                } else {
+                    skip_c_block_comment(bytes, i)
+                };
+            }
+            b'/' if js_like && regex_allowed => {
+                if let Some(end) = try_skip_js_regex(bytes, i, is_tsx) {
+                    i = end;
+                    regex_allowed = false;
+                } else {
+                    i += 1;
+                    regex_allowed = true;
+                }
+            }
+            b'"' => {
+                i = if language == FileLang::Python && bytes[i..].starts_with(b"\"\"\"") {
+                    skip_triple_quoted(bytes, i, b'"')
+                } else {
+                    skip_quoted(bytes, i, b'"')
+                };
+                regex_allowed = false;
+            }
+            b'\'' => {
+                if language == FileLang::Rust {
+                    if let Some(end) = skip_rust_char_literal(pattern, i) {
+                        i = end;
+                    } else {
+                        i += 1;
+                    }
+                } else if language == FileLang::Python && bytes[i..].starts_with(b"'''") {
+                    i = skip_triple_quoted(bytes, i, b'\'');
+                } else {
+                    i = skip_quoted(bytes, i, b'\'');
+                }
+                regex_allowed = false;
+            }
+            b'`' if js_like => {
+                let (next, entered) = skip_js_template_segment(bytes, i + 1);
+                i = next;
+                if entered {
+                    template_braces.push(0);
+                    regex_allowed = true;
+                } else {
+                    regex_allowed = false;
+                }
+            }
+            b'{' => {
+                if let Some(depth) = template_braces.last_mut() {
+                    *depth += 1;
+                }
+                i += 1;
+                regex_allowed = true;
+            }
+            b'}' => {
+                i += 1;
+                if let Some(depth) = template_braces.last_mut() {
+                    if *depth == 0 {
+                        template_braces.pop();
+                        let (next, entered) = skip_js_template_segment(bytes, i);
+                        i = next;
+                        if entered {
+                            template_braces.push(0);
+                            regex_allowed = true;
+                        } else {
+                            regex_allowed = false;
+                        }
+                    } else {
+                        *depth -= 1;
+                        regex_allowed = false;
+                    }
+                } else {
+                    regex_allowed = false;
+                }
+            }
+            b'$' => {
+                if placeholders.len() == MAX_VARIABLES {
+                    return Err("AST pattern exceeds 32 metavariable occurrences".into());
+                }
+                let name = metavariable_name(&pattern[i + 1..])?;
+                placeholders.push((i, name));
+                i += 1 + name.len();
+                regex_allowed = false;
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                if language == FileLang::Rust
+                    && matches!(b, b'r' | b'b' | b'c')
+                    && (i == 0 || !is_ident_byte(bytes[i - 1]))
+                    && let Some(end) = skip_rust_raw_string(bytes, i)
+                {
+                    i = end;
+                    regex_allowed = false;
+                    continue;
+                }
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                regex_allowed = js_like && is_js_regex_keyword(&pattern[start..i]);
+            }
+            b'+' if bytes.get(i + 1) == Some(&b'+') => {
+                i += 2;
+                regex_allowed = false;
+            }
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                regex_allowed = false;
+            }
+            b'(' | b'[' | b',' | b';' | b':' | b'?' | b'=' | b'!' | b'&' | b'|' | b'^' | b'~'
+            | b'+' | b'-' | b'*' | b'%' | b'/' | b'<' | b'>' => {
+                i += 1;
+                regex_allowed = true;
+            }
+            b if !b.is_ascii() => {
+                i += pattern[i..].chars().next().map_or(1, char::len_utf8);
+                regex_allowed = false;
+            }
+            _ => {
+                i += 1;
+                regex_allowed = false;
+            }
+        }
+    }
+    Ok(placeholders)
+}
+
 pub(super) fn compile(language: &str, pattern: &str) -> Result<Box<dyn StructuralPattern>, String> {
     let language = match language {
         "rust" | "rs" => FileLang::Rust,
@@ -78,21 +423,35 @@ pub(super) fn compile(language: &str, pattern: &str) -> Result<Box<dyn Structura
         return Err("AST pattern must be nonempty, fit 4 KiB and contain no NUL".into());
     }
     let pattern = pattern.trim();
-    let mut placeholders = Vec::new();
-    for (start, _) in pattern.match_indices('$') {
-        if placeholders.len() == MAX_VARIABLES {
-            return Err("AST pattern exceeds 32 metavariable occurrences".into());
-        }
-        let name = metavariable_name(&pattern[start + 1..])?;
-        placeholders.push((start, name));
+    let placeholders = scan_pattern_placeholders(language, pattern)?;
+    let mut text = String::with_capacity(pattern.len());
+    let mut last = 0;
+    for &(start, _) in &placeholders {
+        text.push_str(&pattern[last..start]);
+        text.push('_');
+        last = start + 1;
     }
-    let text = pattern.replace('$', "_");
+    text.push_str(&pattern[last..]);
     let parse = |input: &str| parse_tree_for_lang(language, input).ok_or("AST grammar unavailable");
     let mut tree = parse(&text)?;
+    let mut with_semicolon = None;
     if language == FileLang::Rust && tree.root_node().has_error() && !text.ends_with(';') {
-        tree = parse(&format!("{text};"))?;
+        let candidate = format!("{text};");
+        tree = parse(&candidate)?;
+        with_semicolon = Some(candidate);
     }
-    let root = pattern_node(&tree, text.len())?;
+    let root = match (pattern_node(&tree, text.len()), with_semicolon) {
+        (Ok(node), _) => node,
+        (Err(err), Some(candidate)) => {
+            let node = pattern_node(&tree, candidate.len())?;
+            if node.kind() == "expression_statement" {
+                return Err(err);
+            }
+            text = candidate;
+            node
+        }
+        (Err(err), None) => return Err(err),
+    };
     let mut variables = BTreeMap::new();
     for (start, name) in placeholders {
         let end = start + 1 + name.len();

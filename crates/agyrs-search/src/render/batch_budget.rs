@@ -1,11 +1,16 @@
 //! Multi-query floored water-filling budget allocation, broad-scan tip, and hard UTF-8 ceiling.
 
 use super::budget_pack::format_budgeted_content_section;
+use crate::parse::paging::{
+    attach_text_cursor_if_fits, format_text_cursor, render_spilled_preview, text_cursor_overflows,
+};
 use crate::parse::types::{ExecutedQuerySection, measure_cost};
 use agyrs_core::budget::{
     TruncateMode, compute_floored_water_fill_budgets, fit_sections_to_byte_budget,
     truncate_with_byte_notice, truncate_with_char_notice,
 };
+use agyrs_core::{ToolOutput, ToolRuntimeConfig};
+use std::path::Path;
 
 const BROAD_SCAN_TIP: &str = "\n... [tip: for broad scans, use output_mode: \"summary\", \"files_with_matches\", or \"count\"]";
 const INLINE_OUTPUT_MODE_HINT: &str = "use output_mode: \"files_with_matches\"]";
@@ -237,4 +242,86 @@ pub fn format_batch_search_output_with_status(
         was_truncated = true;
     }
     (final_text, all_failed, was_truncated)
+}
+
+pub(crate) fn finalize_batch_search_output(
+    final_executed: &[ExecutedQuerySection],
+    validated_cwd: &Path,
+    max_chars: usize,
+    inline_max_bytes: usize,
+    config: &ToolRuntimeConfig,
+) -> ToolOutput {
+    let result_page = final_executed
+        .first()
+        .and_then(|section| section.result_page.clone());
+    let (text, all_failed, was_truncated) =
+        format_batch_search_output_with_status(final_executed, max_chars, inline_max_bytes);
+    let metadata = result_page.unwrap_or_else(|| {
+        agyrs_core::continuation::end(
+            !was_truncated
+                && !final_executed
+                    .iter()
+                    .any(|section| section.is_error || section.header.ends_with(" [partial]")),
+        )
+    });
+    let wire_overflow = config.spill_enabled
+        && agyrs_core::spill::exceeds_wire_budget(
+            &text,
+            inline_max_bytes.saturating_sub(agyrs_core::continuation::overhead(&metadata)),
+        );
+    let cursor_overflow = config.spill_enabled
+        && text_cursor_overflows(&text, &metadata, max_chars, inline_max_bytes);
+    if !all_failed && config.spill_enabled && (was_truncated || wire_overflow || cursor_overflow) {
+        let spill_chars = config.spill_max_chars.max(1);
+        let spill_bytes = spill_chars.saturating_mul(4).max(inline_max_bytes);
+        let (full_text, _, _) =
+            format_batch_search_output_with_status(final_executed, spill_chars, spill_bytes);
+        if (full_text != text || wire_overflow || cursor_overflow)
+            && let Some(spilled) =
+                agyrs_core::spill::spill_large_output("batch_search", validated_cwd, &full_text)
+        {
+            let next_results =
+                metadata["cursor"].is_object() && full_text.starts_with(&final_executed[0].text);
+            let hint = next_results
+                .then(|| format_text_cursor(&metadata))
+                .flatten();
+            let limit = if next_results {
+                inline_max_bytes.saturating_sub(agyrs_core::continuation::overhead(&metadata))
+            } else {
+                inline_max_bytes
+            };
+            let mut output = spilled.paged_output(&full_text, limit, |limit| {
+                agyrs_core::spill::pack_spilled_output(
+                    max_chars,
+                    limit,
+                    &spilled,
+                    |chars, bytes| {
+                        render_spilled_preview(hint.as_deref(), chars, bytes, |c, b| {
+                            format_batch_search_output_with_status(final_executed, c, b).0
+                        })
+                    },
+                )
+            });
+            if next_results && let Some(page) = &mut output.structured_content {
+                page["next_results"] = metadata;
+            }
+            return output;
+        }
+    }
+    if all_failed {
+        ToolOutput::err(text)
+    } else {
+        let clipped = metadata["cursor"].is_object() && !text.starts_with(&final_executed[0].text);
+        let structured = if wire_overflow || clipped {
+            agyrs_core::continuation::end(false)
+        } else {
+            metadata
+        };
+        let text = attach_text_cursor_if_fits(text, &structured, max_chars, inline_max_bytes);
+        ToolOutput {
+            text,
+            is_error: false,
+            structured_content: Some(structured),
+        }
+    }
 }

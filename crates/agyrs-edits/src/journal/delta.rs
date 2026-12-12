@@ -1,5 +1,8 @@
 use super::{Session, now_ms, registry, storage};
-use agyrs_core::paths::{DEFAULT_IGNORE_DIRS, canonicalize_best_effort};
+use agyrs_core::ignore_rules::{
+    build_repo_walk_builder, path_has_default_ignored_segment, path_has_hidden_segment,
+};
+use agyrs_core::paths::{canonicalize_best_effort, find_git_root, rel_posix_under};
 use agyrs_core::rev::sha256_hex;
 use agyrs_verify::delta::Observation;
 use serde::{Deserialize, Serialize};
@@ -7,12 +10,33 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const FILE_NAME: &str = "verify-delta-v1.json";
 const MAX_HISTORY: usize = 16;
 const MAX_STATE: u64 = 448 * 1024;
 const TTL_MS: u128 = 7 * 24 * 3600 * 1000;
+const MAX_SNAPSHOT_FILES: usize = 4096;
+const MAX_SNAPSHOT_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_SNAPSHOT_DEPTH: usize = 48;
+const MAX_SNAPSHOT_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+type SnapshotProvider = fn(&Path) -> Option<BTreeMap<String, String>>;
+
+static SNAPSHOT_PROVIDER: OnceLock<SnapshotProvider> = OnceLock::new();
+
+/// Registers a host workspace inventory callback (such as `capture_worktree_evidence`) so
+/// `verify_delta` shares the exact same tracked-hidden-file, ignore, and symlink rules as
+/// `changes` (idempotent; first registration wins).
+pub fn register_snapshot_provider(provider: SnapshotProvider) {
+    let _ = SNAPSHOT_PROVIDER.set(provider);
+}
+
+/// Computes the canonical SHA-256 fingerprint for a POSIX-relative file digest inventory.
+pub fn fingerprint_files(files: &BTreeMap<String, String>) -> Option<String> {
+    Some(sha256_hex(&serde_json::to_vec(files).ok()?))
+}
 
 #[derive(Serialize, Deserialize)]
 struct Run {
@@ -83,54 +107,80 @@ impl History {
     }
 }
 
-fn snapshot(root: &Path) -> Option<String> {
-    let started = Instant::now();
-    let mut remaining = 64 * 1024 * 1024_u64;
-    let mut entries = 8192usize;
-    let mut dirs = vec![root.to_owned()];
-    let mut files = Vec::new();
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir).ok()? {
-            entries = entries.checked_sub(1)?;
-            if started.elapsed() > Duration::from_secs(2) {
-                return None;
-            }
-            let entry = entry.ok()?;
-            let path = entry.path();
-            let meta = fs::symlink_metadata(&path).ok()?;
-            #[cfg(windows)]
-            if std::os::windows::fs::MetadataExt::file_attributes(&meta) & 0x400 != 0 {
-                return None;
-            }
-            if meta.is_dir() {
-                if !DEFAULT_IGNORE_DIRS.contains(&entry.file_name().to_str()?) {
-                    dirs.push(path);
-                }
-            } else if meta.is_file() {
-                if entry.file_name() == ".git" {
-                    continue;
-                }
-                remaining = remaining.checked_sub(meta.len())?;
-                let mut bytes = Vec::new();
-                fs::File::open(&path)
-                    .ok()?
-                    .take(meta.len() + 1)
-                    .read_to_end(&mut bytes)
-                    .ok()?;
-                if bytes.len() as u64 != meta.len() {
-                    return None;
-                }
-                files.push((
-                    path.strip_prefix(root).ok()?.to_str()?.to_owned(),
-                    sha256_hex(&bytes),
-                ));
-            } else {
-                return None;
-            }
-        }
+fn read_visible(root: &Path, path: &Path, budget: usize) -> Option<Vec<u8>> {
+    let limit = budget.min(MAX_SNAPSHOT_FILE_BYTES);
+    if !canonicalize_best_effort(path).starts_with(root) {
+        return None;
     }
-    files.sort_unstable();
-    Some(sha256_hex(&serde_json::to_vec(&files).ok()?))
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > limit as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() == metadata.len() as usize).then_some(bytes)
+}
+
+/// Scans visible regular files under `root` using the shared ignore, hidden-file, and symlink
+/// policy (used when no Git-HEAD-aware inventory provider is registered).
+pub fn scan_workspace_files(root: &Path) -> Option<BTreeMap<String, String>> {
+    let root = canonicalize_best_effort(root);
+    let started = Instant::now();
+    let in_git = find_git_root(&root).is_some();
+    let workspace = root.clone();
+    let walk = build_repo_walk_builder(&root, MAX_SNAPSHOT_DEPTH, in_git)
+        .hidden(false)
+        .filter_entry(move |entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            if name.eq_ignore_ascii_case(".git")
+                || (entry.file_type().is_some_and(|kind| kind.is_dir())
+                    && path_has_default_ignored_segment(&name))
+            {
+                return false;
+            }
+            rel_posix_under(&workspace, entry.path())
+                .is_some_and(|path| !path_has_hidden_segment(&path))
+        })
+        .build();
+    let mut budget = MAX_SNAPSHOT_TOTAL_BYTES;
+    let mut files = BTreeMap::new();
+    for item in walk {
+        if started.elapsed() > Duration::from_secs(2)
+            || files.len() >= MAX_SNAPSHOT_FILES
+            || budget == 0
+        {
+            return None;
+        }
+        let Ok(entry) = item else {
+            return None;
+        };
+        if entry.depth() == MAX_SNAPSHOT_DEPTH || entry.error().is_some() {
+            return None;
+        }
+        if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        let relative = rel_posix_under(&root, path).filter(|_| path.to_str().is_some())?;
+        let bytes = read_visible(&root, path, budget)?;
+        budget -= bytes.len();
+        files.insert(relative, sha256_hex(&bytes));
+    }
+    Some(files)
+}
+
+fn snapshot(root: &Path) -> Option<String> {
+    let root = canonicalize_best_effort(root);
+    let files = if let Some(provider) = SNAPSHOT_PROVIDER.get() {
+        provider(&root)?
+    } else {
+        scan_workspace_files(&root)?
+    };
+    fingerprint_files(&files)
 }
 
 struct Scope {
@@ -151,7 +201,9 @@ impl Mark {
         let has_baseline = scope
             .with_history(|session, history| {
                 Ok(history.runs.last().is_some_and(|run| {
-                    run.complete() && !run.expired(session.floor) && run.anchor == session.latest
+                    run.complete()
+                        && !run.expired(session.floor)
+                        && session.advance_discarded(run.anchor) == session.latest
                 }))
             })
             .ok()?;
@@ -161,7 +213,7 @@ impl Mark {
         Some(Self {
             owner: scope.owner,
             label: label.into(),
-            source: snapshot(cwd)?,
+            source: snapshot(&scope.root)?,
         })
     }
 
@@ -170,7 +222,9 @@ impl Mark {
         let anchor = session.labels.get(&(root.to_owned(), self.label.clone()));
         if let Some(run) = history.runs.last()
             && run.complete()
-            && anchor == Some(&run.anchor)
+            && anchor.is_some_and(|&a| {
+                session.advance_discarded(a) == session.advance_discarded(run.anchor)
+            })
             && run.source.as_ref() == Some(&self.source)
         {
             history
@@ -227,12 +281,8 @@ impl Recording {
     ) -> Result<Self, String> {
         let scope = Scope::new(cwd, session_id);
         let run_dir = canonicalize_best_effort(run_dir);
-        let covered = run_dir.strip_prefix(&scope.root).is_ok_and(|relative| {
-            relative.iter().all(|part| {
-                part.to_str()
-                    .is_some_and(|name| !DEFAULT_IGNORE_DIRS.contains(&name))
-            })
-        });
+        let covered = rel_posix_under(&scope.root, &run_dir)
+            .is_some_and(|relative| !path_has_default_ignored_segment(&relative));
         let command = sha256_hex(format!("{shell}\0{}\0{command}", run_dir.display()).as_bytes());
         blocking(move || {
             let source = if covered { snapshot(&scope.root) } else { None };
@@ -280,7 +330,10 @@ impl Recording {
                     .ok_or("Expired verify run")?;
                 run.tests = observation.tests.into();
                 run.status = observation.status.into();
-                if run.anchor != session.latest || source != run.source || source.is_none() {
+                if session.advance_discarded(run.anchor) != session.latest
+                    || source != run.source
+                    || source.is_none()
+                {
                     if matches!(observation.status, "passed" | "failed") {
                         run.status = if source.is_none() || run.source.is_none() {
                             "incomplete"
@@ -334,15 +387,7 @@ impl ChangeVerification {
             .source
             .clone()?;
         let current = history.runs.last()?.source.clone()?;
-        let summary = compare(
-            &history,
-            session.floor,
-            session.latest,
-            Some(&current),
-            Some(anchor),
-            Some(pin),
-        )
-        .summary?;
+        let summary = compare(&history, session, Some(&current), Some(anchor), Some(pin)).summary?;
         Some(Self {
             baseline,
             current,
@@ -356,16 +401,8 @@ impl ChangeVerification {
         before: &BTreeMap<String, String>,
         now: &BTreeMap<String, String>,
     ) -> Option<&Summary> {
-        let fingerprint = |files: &BTreeMap<String, String>| {
-            let mut entries: Vec<_> = files
-                .iter()
-                .map(|(path, digest)| (path.replace('/', std::path::MAIN_SEPARATOR_STR), digest))
-                .collect();
-            entries.sort_unstable();
-            Some(sha256_hex(&serde_json::to_vec(&entries).ok()?))
-        };
-        (fingerprint(before)? == self.baseline
-            && fingerprint(now)? == self.current
+        (fingerprint_files(before)? == self.baseline
+            && fingerprint_files(now)? == self.current
             && snapshot(root)? == self.current)
             .then_some(&self.summary)
     }
@@ -396,8 +433,7 @@ impl Report {
 
 fn compare(
     history: &History,
-    floor: u64,
-    latest: u64,
+    session: &Session,
     source: Option<&str>,
     checkpoint: Option<u64>,
     baseline: Option<&str>,
@@ -406,7 +442,7 @@ fn compare(
         return Report::unavailable("no_baseline", None);
     };
     let unavailable = |state| Report::unavailable(state, Some(current));
-    if current.expired(floor) {
+    if current.expired(session.floor) {
         return unavailable("expired");
     }
     if current.tests == "zero" && matches!(current.status.as_str(), "passed" | "failed") {
@@ -421,17 +457,20 @@ fn compare(
             _ => "incomplete",
         });
     }
-    if current.anchor != latest || current.source.as_deref() != source {
+    if session.advance_discarded(current.anchor) != session.latest
+        || current.source.as_deref() != source
+    {
         return unavailable(if source.is_none() {
             "incomplete"
         } else {
             "stale"
         });
     }
+    let target_anchor = checkpoint.map(|anchor| session.advance_discarded(anchor));
     let Some(base) = earlier.iter().rev().find(|item| {
         item.command == current.command
             && item.complete()
-            && checkpoint.is_none_or(|anchor| anchor == item.anchor)
+            && target_anchor.is_none_or(|anchor| anchor == session.advance_discarded(item.anchor))
             && baseline.is_none_or(|id| id == item.id)
     }) else {
         return unavailable(
@@ -442,16 +481,17 @@ fn compare(
             },
         );
     };
-    if base.expired(floor) {
+    if base.expired(session.floor) {
         return unavailable("expired");
     }
+    let base_anchor = session.advance_discarded(base.anchor);
     if checkpoint.is_some()
         && baseline.is_none()
         && earlier.iter().any(|run| {
-            run.anchor == base.anchor
+            session.advance_discarded(run.anchor) == base_anchor
                 && run.command == base.command
                 && run.complete()
-                && !run.expired(floor)
+                && !run.expired(session.floor)
                 && run.source != base.source
         })
     {
@@ -518,8 +558,7 @@ pub async fn report(
             };
             Ok(compare(
                 &history,
-                session.floor,
-                session.latest,
+                session,
                 source.as_deref(),
                 target,
                 selected,

@@ -1,13 +1,16 @@
 use super::types::{MAX_MAX_RESULTS, OutputMode, SearchQuery, SearchQueryType, TextSearchResult};
 use agyrs_core::args::parse_strict_optional_usize;
+use agyrs_core::budget::json_string_encoded_len;
 use agyrs_core::continuation;
 use agyrs_core::rev::content_rev;
+use agyrs_core::spill::exceeds_wire_budget;
 use serde_json::{Map, Value, json};
 use std::path::Path;
 use std::sync::Arc;
 
 pub(crate) const STALE_PAGE: &str =
     "Search cursor expected_rev mismatch or incomplete prefix; restart the original query.";
+pub(crate) const TEXT_CURSOR_BUDGET: usize = 80;
 
 #[derive(Debug)]
 pub(crate) struct ResultPage {
@@ -65,7 +68,9 @@ impl ResultPage {
             arguments["max_chars"] = max_chars.clone();
         }
         arguments.sort_all_objects();
-        if offset == 0 && arguments.to_string().len() + 160 > inline_max_bytes / 2 {
+        if offset == 0
+            && arguments.to_string().len() + 160 + TEXT_CURSOR_BUDGET > inline_max_bytes / 2
+        {
             return Ok(());
         }
         query.max_results = (query.max_results + offset).min(MAX_MAX_RESULTS);
@@ -82,7 +87,7 @@ impl ResultPage {
     }
 
     pub fn cursor_budget(&self) -> usize {
-        self.arguments.to_string().len() + 160
+        self.arguments.to_string().len() + 160 + TEXT_CURSOR_BUDGET
     }
 
     pub fn cursor(
@@ -182,4 +187,83 @@ impl ResultPage {
         result.total_matches -= self.offset;
         Ok(cursor)
     }
+}
+
+pub(crate) fn format_text_cursor(metadata: &Value) -> Option<String> {
+    let cursor = metadata.get("cursor")?;
+    if cursor.get("tool").and_then(Value::as_str) != Some("batch_search") {
+        return None;
+    }
+    let args = cursor.get("arguments")?;
+    let offset = args.get("result_offset").and_then(Value::as_u64)?;
+    let rev = args.get("expected_rev").and_then(Value::as_str)?;
+    if let Some(remaining) = metadata.get("remaining").and_then(Value::as_u64) {
+        Some(format!(
+            "\n[next page: result_offset={offset}, expected_rev={rev}, remaining={remaining}]"
+        ))
+    } else {
+        Some(format!(
+            "\n[next page: result_offset={offset}, expected_rev={rev}]"
+        ))
+    }
+}
+
+pub(crate) fn text_cursor_overflows(
+    text: &str,
+    metadata: &Value,
+    max_chars: usize,
+    inline_max_bytes: usize,
+) -> bool {
+    let Some(hint) = format_text_cursor(metadata) else {
+        return false;
+    };
+    let candidate = format!("{}{hint}", text.trim_end_matches('\n'));
+    let wire_limit = inline_max_bytes.saturating_sub(continuation::overhead(metadata));
+    candidate.chars().count() > max_chars
+        || candidate.len() > inline_max_bytes
+        || exceeds_wire_budget(&candidate, wire_limit)
+}
+
+pub(crate) fn attach_text_cursor_if_fits(
+    text: String,
+    metadata: &Value,
+    max_chars: usize,
+    inline_max_bytes: usize,
+) -> String {
+    let Some(hint) = format_text_cursor(metadata) else {
+        return text;
+    };
+    let candidate = format!("{}{hint}", text.trim_end_matches('\n'));
+    let wire_limit = inline_max_bytes.saturating_sub(continuation::overhead(metadata));
+    if candidate.chars().count() <= max_chars
+        && candidate.len() <= inline_max_bytes
+        && !exceeds_wire_budget(&candidate, wire_limit)
+    {
+        candidate
+    } else {
+        text
+    }
+}
+
+pub(crate) fn render_spilled_preview(
+    hint: Option<&str>,
+    chars: usize,
+    bytes: usize,
+    mut render: impl FnMut(usize, usize) -> String,
+) -> String {
+    if let Some(hint) = hint {
+        let hint_chars = hint.chars().count();
+        let hint_bytes = json_string_encoded_len(hint).saturating_sub(2);
+        if chars > hint_chars && bytes > hint_bytes {
+            let body = render(chars - hint_chars, bytes - hint_bytes);
+            let trimmed = body.trim_end_matches('\n');
+            if !trimmed.is_empty() {
+                let candidate = format!("{trimmed}{hint}");
+                if candidate.chars().count() <= chars && candidate.len() <= bytes {
+                    return candidate;
+                }
+            }
+        }
+    }
+    render(chars, bytes)
 }

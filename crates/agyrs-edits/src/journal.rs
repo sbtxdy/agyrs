@@ -66,6 +66,7 @@ struct Session {
     records: VecDeque<Record>,
     blobs: HashMap<String, (usize, usize)>,
     pending_deletions: BTreeMap<String, usize>,
+    discarded: BTreeSet<u64>,
     pending: BTreeSet<u64>,
     labels: BTreeMap<(PathBuf, String), u64>,
     proofs: Vec<evidence::MarkProof>,
@@ -188,8 +189,18 @@ impl Session {
         }
     }
 
+    pub(super) fn advance_discarded(&self, mut cursor: u64) -> u64 {
+        while let Some(next) = cursor.checked_add(1)
+            && self.discarded.contains(&next)
+        {
+            cursor = next;
+        }
+        cursor
+    }
+
     pub(super) fn expire_through_in_memory(&mut self, id: u64) {
         self.floor = self.floor.max(id);
+        self.discarded.retain(|&tx| tx > self.floor);
         self.labels.retain(|_, anchor| *anchor >= self.floor);
         let expired_ids: Vec<u64> = self
             .records

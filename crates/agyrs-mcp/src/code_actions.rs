@@ -86,14 +86,32 @@ fn preview(actions: &[(String, LspCodeAction)], max_chars: usize, max_bytes: usi
             .join(" ");
         let mut section = format!("\n{title} ({} file(s))\n", action.plan.file_count);
         for op in &action.plan.ops {
-            if let LspWorkspaceFileOp::Modify {
-                path,
-                expected_rev,
-                patch,
-                ..
-            } = op
-            {
-                let _ = writeln!(section, "{} [rev:{expected_rev}]\n{patch}", path.display());
+            match op {
+                LspWorkspaceFileOp::Modify {
+                    path,
+                    expected_rev,
+                    patch,
+                    ..
+                } => {
+                    let _ = writeln!(section, "{} [rev:{expected_rev}]\n{patch}", path.display());
+                }
+                LspWorkspaceFileOp::Create {
+                    path,
+                    content,
+                    overwrite: true,
+                    expected_rev: Some(expected_rev),
+                } => {
+                    let _ = writeln!(section, "{} [rev:{expected_rev}]", path.display());
+                    for line in content.lines() {
+                        let _ = writeln!(section, "+{line}");
+                    }
+                    if !content.is_empty() && !content.ends_with('\n') {
+                        let _ = writeln!(section, "\\ No newline at end of file");
+                    }
+                }
+                LspWorkspaceFileOp::Create { .. }
+                | LspWorkspaceFileOp::Rename { .. }
+                | LspWorkspaceFileOp::Delete { .. } => {}
             }
         }
         let _ = write!(section, "action_id: {action_id}");
@@ -400,5 +418,115 @@ mod tests {
             assert!(result.is_error);
             assert_eq!(result.structured_content.unwrap()["write"], "none");
         }
+    }
+
+    #[tokio::test]
+    async fn empty_file_text_fix_previews_and_applies_under_strict_cas() {
+        let root =
+            std::env::temp_dir().join(format!("agyrs-action-empty-cas-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let source = root.join("empty.ts");
+        fs::write(&source, "").unwrap();
+        let changed = "import { greetUser } from './lib';\nexport const ready = greetUser();\n";
+        let empty_rev = content_rev("");
+        let make_action = || LspCodeAction {
+            title: "Add missing import".into(),
+            plan: LspRenamePlan {
+                server_name: "mock".into(),
+                language: LspLanguage::TypeScript,
+                ops: vec![LspWorkspaceFileOp::Create {
+                    path: source.clone(),
+                    content: changed.into(),
+                    overwrite: true,
+                    expected_rev: Some(empty_rev.clone()),
+                }],
+                total_edits: 1,
+                file_count: 1,
+            },
+        };
+        let context = || ActionContext {
+            cwd: &root,
+            cfg: ToolRuntimeConfig::default(),
+            analyzer: Arc::new(TreeSitterAstAnalyzer),
+            edits: EditServices::default().with_command_execution(false),
+            call: ToolCallOverrides::default(),
+            notify_external: false,
+        };
+        let actions = || {
+            let fix = make_action();
+            vec![(fingerprint(&fix, &source, (0, 0), &empty_rev).unwrap(), fix)]
+        };
+        let args = |id: Option<&str>, dry_run: bool| {
+            serde_json::from_value(json!({
+                "path": "empty.ts",
+                "line": 1,
+                "action_id": id,
+                "dry_run": dry_run
+            }))
+            .unwrap()
+        };
+
+        let out = context()
+            .select(args(None, false), actions())
+            .await
+            .unwrap();
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            out.text.contains(&format!("[rev:{empty_rev}]")),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("+import { greetUser } from './lib';"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("+export const ready = greetUser();"),
+            "{}",
+            out.text
+        );
+        let receipt = out.structured_content.unwrap();
+        assert_eq!(receipt["write"], "none");
+        let id = receipt["actions"][0]["action_id"].as_str().unwrap();
+        assert_eq!(id.len(), 64);
+
+        let dry = context()
+            .select(args(Some(id), true), actions())
+            .await
+            .unwrap();
+        assert!(!dry.is_error, "{}", dry.text);
+        assert_eq!(fs::read(&source).unwrap(), b"");
+
+        fs::write(&source, "export const external = true;\n").unwrap();
+        let mismatch = context()
+            .select(args(Some(id), false), actions())
+            .await
+            .unwrap();
+        assert!(
+            mismatch.is_error
+                && mismatch.text.contains("expected_rev")
+                && mismatch.text.contains("mismatch"),
+            "{}",
+            mismatch.text
+        );
+        assert_eq!(
+            fs::read_to_string(&source).unwrap(),
+            "export const external = true;\n"
+        );
+
+        fs::write(&source, "").unwrap();
+        let applied = context()
+            .select(args(Some(id), false), actions())
+            .await
+            .unwrap();
+        assert!(!applied.is_error, "{}", applied.text);
+        let receipt = applied.structured_content.unwrap();
+        assert_eq!(receipt["write"], "applied");
+        assert_eq!(receipt["revisions"]["empty.ts"], content_rev(changed));
+        assert_eq!(fs::read_to_string(&source).unwrap(), changed);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

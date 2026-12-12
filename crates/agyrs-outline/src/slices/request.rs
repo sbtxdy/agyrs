@@ -66,7 +66,11 @@ fn number(obj: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> 
     }
 }
 
-fn parse_slice(obj: &Map<String, Value>, input_index: usize) -> Result<ReadSlice, String> {
+fn parse_slice(
+    obj: &Map<String, Value>,
+    input_index: usize,
+    has_since_rev: bool,
+) -> Result<ReadSlice, String> {
     let unknown = collect_unknown_key_errors(
         obj,
         &[
@@ -105,9 +109,7 @@ fn parse_slice(obj: &Map<String, Value>, input_index: usize) -> Result<ReadSlice
         _ => return Err("expected_rev must be a 12-hex revision".into()),
     };
     let start_char = number(obj, "start_char")?.unwrap_or(0);
-    if start_char > 0
-        && ((start.is_none() && !obj.contains_key("since_rev")) || expected_rev.is_none())
-    {
+    if start_char > 0 && ((start.is_none() && !has_since_rev) || expected_rev.is_none()) {
         return Err("start_char requires start_line and expected_rev".into());
     }
     let end = number(obj, "end_line")?;
@@ -249,23 +251,26 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
             ));
         }
     };
-    let nested_rev = slice_objs
+    let nested_revs: Vec<&Value> = slice_objs
         .iter()
-        .find_map(|(_, item)| item.get("since_rev"));
-    if nested_rev.is_some() && obj.contains_key("since_rev") {
+        .filter_map(|(_, item)| item.get("since_rev").filter(|v| !v.is_null()))
+        .collect();
+    let top_rev = obj.get("since_rev").filter(|v| !v.is_null());
+    if nested_revs.len() + usize::from(top_rev.is_some()) > 1 {
         return Err(ToolOutput::err("Error: pass since_rev only once"));
     }
-    let since_rev = match nested_rev.or_else(|| obj.get("since_rev")) {
+    let since_rev = match nested_revs.first().copied().or(top_rev) {
         None => None,
         Some(Value::String(rev))
             if rev.len() == 12 && rev.bytes().all(|byte| byte.is_ascii_hexdigit()) =>
         {
             if slice_objs.len() != 1
-                || slice_objs[0].1.keys().any(|key| {
-                    !matches!(
-                        key.as_str(),
-                        "path" | "since_rev" | "start_char" | "expected_rev"
-                    )
+                || slice_objs[0].1.iter().any(|(key, value)| {
+                    !value.is_null()
+                        && !matches!(
+                            key.as_str(),
+                            "path" | "since_rev" | "start_char" | "expected_rev"
+                        )
                 })
             {
                 return Err(ToolOutput::err(
@@ -280,10 +285,12 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
             ));
         }
     };
+    let has_since_rev = since_rev.is_some();
     let mut slices = Vec::new();
     for (i, map) in slice_objs {
         let parse = |obj: &Map<String, Value>| {
-            parse_slice(obj, i).map_err(|err| ToolOutput::err(format!("Error: slices[{i}]: {err}")))
+            parse_slice(obj, i, has_since_rev)
+                .map_err(|err| ToolOutput::err(format!("Error: slices[{i}]: {err}")))
         };
         if let Some(names) = map.get("symbols") {
             let names = names.as_array().filter(|v| !v.is_empty()).ok_or_else(|| {

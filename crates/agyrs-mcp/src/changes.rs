@@ -53,6 +53,7 @@ pub(crate) async fn run_changes(
     call: ToolCallOverrides,
     include_verification: bool,
 ) -> ToolOutput {
+    crate::edit_services::ensure_verify_delta_snapshot_provider();
     inject_session_id(&mut args, call.session_id.as_deref());
     let omit_verification = !call.mcp_response && args["_omit_verification"] == true;
     if let Some(object) = args.as_object_mut() {

@@ -251,3 +251,375 @@ async fn rejects_client_supplied_verification_and_cancellation_before_access() {
     .await;
     assert!(out.is_error && out.text.contains("cancelled"));
 }
+
+struct TempWorkspaceGuard {
+    dir: PathBuf,
+    canon: PathBuf,
+}
+
+impl TempWorkspaceGuard {
+    fn new(label: &str) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "agyrs-mcp-changes-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp workspace");
+        let canon = agyrs_core::paths::canonicalize_best_effort(&dir);
+        Self { dir, canon }
+    }
+
+    fn run_git(&self, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&self.dir)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn init_git(&self) {
+        self.run_git(&["init"]);
+        self.run_git(&["config", "user.name", "Tester"]);
+        self.run_git(&["config", "user.email", "tester@example.com"]);
+        self.run_git(&["config", "commit.gpgsign", "false"]);
+    }
+
+    fn commit_all(&self, msg: &str) {
+        self.run_git(&["add", "-A"]);
+        self.run_git(&["commit", "-m", msg]);
+    }
+}
+
+impl Drop for TempWorkspaceGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+        if let Some(plugin_data) = agyrs_core::paths::resolve_plugin_data_dir() {
+            let ws_key = agyrs_core::paths::short_path_hash(&self.canon);
+            let _ = std::fs::remove_dir_all(plugin_data.join("checkpoints").join(ws_key));
+        }
+    }
+}
+
+struct FailingEditBackend;
+
+impl crate::edit_services::EditSessionBackend for FailingEditBackend {
+    fn run_verify<'a>(
+        &'a self,
+        req: agyrs_edits::VerifyRequest<'a>,
+        _standalone: bool,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = agyrs_edits::VerifyResult> + Send + 'a>>
+    {
+        Box::pin(async move {
+            agyrs_edits::VerifyResult {
+                executed: agyrs_verify::prepare_executed_verify(
+                    req.command,
+                    agyrs_core::process::ExecOutput {
+                        exit_code: Some(1),
+                        stdout: String::new(),
+                        stderr: "verify failed".into(),
+                        timed_out: false,
+                        error: None,
+                    },
+                    5,
+                    req.max_bytes,
+                ),
+                job_id: None,
+                log_id: None,
+                pending_log: None,
+                capture_truncated: false,
+            }
+        })
+    }
+
+    fn lock_owners<'a>(
+        &'a self,
+        _path: &'a Path,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<agyrs_edits::LockOwner>> + Send + 'a>>
+    {
+        Box::pin(async { Vec::new() })
+    }
+}
+
+fn resident_config() -> ToolRuntimeConfig {
+    ToolRuntimeConfig {
+        workspace_engine: Some(agyrs_core::workspace::WorkspaceEngine::global()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn rollback_on_verify_fail_keeps_changes_complete_before_and_after_next_edit() {
+    let ws = TempWorkspaceGuard::new("rb-complete");
+    std::fs::create_dir_all(ws.dir.join("src")).expect("mkdir src");
+    std::fs::write(ws.dir.join("src/app.rs"), "fn main() { /* v0 */ }\n").expect("seed app.rs");
+    ws.init_git();
+    ws.commit_all("init");
+
+    let sid = "mcp-rb-cont";
+    let config = resident_config();
+    let services = crate::edit_services::EditServices::with_backend(
+        std::sync::Arc::new(FailingEditBackend),
+        true,
+        false,
+    );
+    let analyzer: std::sync::Arc<dyn agyrs_core::AstAnalyzer> =
+        std::sync::Arc::new(agyrs_outline::TreeSitterAstAnalyzer);
+
+    let mark = services
+        .checkpoint(
+            json!({ "action": "mark", "label": "start", "session_id": sid }),
+            &ws.dir,
+            config,
+            ToolCallOverrides::default(),
+        )
+        .await;
+    assert!(!mark.is_error, "{}", mark.text);
+
+    let failed = services
+        .apply(
+            json!({
+                "session_id": sid,
+                "edits": [{ "path": "src/app.rs", "target": "v0", "replacement": "v1" }],
+                "verify": "fail",
+                "rollback_on_verify_fail": true
+            }),
+            &ws.dir,
+            config,
+            std::sync::Arc::clone(&analyzer),
+            ToolCallOverrides::default(),
+        )
+        .await;
+    assert!(failed.is_error, "expected verify rollback failure");
+    assert_eq!(
+        std::fs::read_to_string(ws.dir.join("src/app.rs")).expect("read rolled back"),
+        "fn main() { /* v0 */ }\n"
+    );
+
+    let after_rb = run_changes(
+        json!({ "target": "start", "session_id": sid }),
+        &ws.dir,
+        config,
+        ToolCallOverrides::default(),
+        true,
+    )
+    .await
+    .structured_content
+    .expect("changes after rollback");
+    assert_eq!(after_rb["complete"], true, "{after_rb}");
+    assert_eq!(after_rb["unknown"], json!([]));
+    assert_eq!(after_rb["transactions"], json!([]));
+    assert_eq!(after_rb["external"], json!([]));
+
+    let ok = services
+        .apply(
+            json!({
+                "session_id": sid,
+                "edits": [{ "path": "src/app.rs", "target": "v0", "replacement": "v2" }]
+            }),
+            &ws.dir,
+            config,
+            analyzer,
+            ToolCallOverrides::default(),
+        )
+        .await;
+    assert!(!ok.is_error, "{}", ok.text);
+
+    let after_t2 = run_changes(
+        json!({ "target": "start", "session_id": sid }),
+        &ws.dir,
+        config,
+        ToolCallOverrides::default(),
+        true,
+    )
+    .await
+    .structured_content
+    .expect("changes after t002");
+    assert_eq!(after_t2["complete"], true, "{after_t2}");
+    assert_eq!(after_t2["unknown"], json!([]));
+    assert_eq!(after_t2["external"], json!([]));
+    let txs = after_t2["transactions"]
+        .as_array()
+        .expect("transactions array");
+    assert_eq!(txs.len(), 1, "{after_t2}");
+    assert_eq!(txs[0]["id"], "t002");
+    assert_eq!(txs[0]["path"], "src/app.rs");
+    assert_eq!(txs[0]["status"], "modified");
+    assert_eq!(
+        after_t2["net"],
+        json!([{ "path": "src/app.rs", "status": "modified" }])
+    );
+}
+
+#[tokio::test]
+async fn verify_delta_and_worktree_evidence_match_byte_for_byte_with_gitignore_dotfiles_subdirs_and_symlinks()
+ {
+    use agyrs_verify::delta::Observation;
+
+    // 1. Direct fallback vs capture_worktree_evidence parity on non-git workspace with subdirs,
+    //    .gitignore rules, untracked dotfiles, and best-effort symlink.
+    let plain = TempWorkspaceGuard::new("snapshot-parity-plain");
+    std::fs::create_dir_all(plain.dir.join("src/sub")).expect("mkdir src/sub");
+    std::fs::create_dir_all(plain.dir.join("out")).expect("mkdir out");
+    std::fs::write(plain.dir.join(".gitignore"), "*.log\nout/\n").expect("write .gitignore");
+    std::fs::write(plain.dir.join("src/sub/mod.rs"), "pub const X: i32 = 1;\n")
+        .expect("write mod.rs");
+    std::fs::write(plain.dir.join("temp.log"), "ignored\n").expect("write temp.log");
+    std::fs::write(plain.dir.join("out/gen.txt"), "ignored dir\n").expect("write gen.txt");
+    std::fs::write(plain.dir.join(".env"), "SECRET=1\n").expect("write .env");
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_file(
+        plain.dir.join("src/sub/mod.rs"),
+        plain.dir.join("link.rs"),
+    );
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink(plain.dir.join("src/sub/mod.rs"), plain.dir.join("link.rs"));
+
+    let plain_ev = capture_worktree_evidence(&plain.canon, &|| false);
+    assert!(!plain_ev.partial, "plain capture must be complete");
+    let scanned =
+        agyrs_edits::verify_delta::scan_workspace_files(&plain.canon).expect("fallback scan");
+    assert_eq!(scanned, plain_ev.files);
+    assert_eq!(
+        agyrs_edits::verify_delta::fingerprint_files(&scanned),
+        agyrs_edits::verify_delta::fingerprint_files(&plain_ev.files)
+    );
+    assert_eq!(
+        scanned.keys().cloned().collect::<Vec<_>>(),
+        vec!["src/sub/mod.rs".to_string()]
+    );
+
+    // 2. End-to-end Git repo with tracked dotfiles (.gitignore, .hidden), ignored files/dirs,
+    //    untracked .env, subdirs, and best-effort symlink: verify_delta + changes match cleanly.
+    let ws = TempWorkspaceGuard::new("snapshot-parity-git");
+    std::fs::create_dir_all(ws.dir.join("src")).expect("mkdir src");
+    std::fs::write(ws.dir.join(".gitignore"), "*.log\nout/\n").expect("write .gitignore");
+    std::fs::write(ws.dir.join(".hidden"), "tracked-dot\n").expect("write .hidden");
+    std::fs::write(ws.dir.join("src/lib.rs"), "fn f() { old(); }\n").expect("write src/lib.rs");
+    ws.init_git();
+    ws.commit_all("init");
+
+    std::fs::create_dir_all(ws.dir.join("out")).expect("mkdir out");
+    std::fs::write(ws.dir.join("debug.log"), "ignored log\n").expect("write debug.log");
+    std::fs::write(ws.dir.join("out/build.bin"), "ignored out\n").expect("write build.bin");
+    std::fs::write(ws.dir.join(".env"), "SECRET=1\n").expect("write .env");
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_file(ws.dir.join("src/lib.rs"), ws.dir.join("alias.rs"));
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink(ws.dir.join("src/lib.rs"), ws.dir.join("alias.rs"));
+
+    crate::edit_services::ensure_verify_delta_snapshot_provider();
+
+    let sid = "mcp-snap-align";
+    let config = resident_config();
+    let services = crate::edit_services::EditServices::default();
+    let analyzer: std::sync::Arc<dyn agyrs_core::AstAnalyzer> =
+        std::sync::Arc::new(agyrs_outline::TreeSitterAstAnalyzer);
+    let observe = |errors: &[&str], status, tests| Observation {
+        fingerprints: errors
+            .iter()
+            .map(|error| sha256_hex(error.as_bytes()))
+            .collect(),
+        status,
+        tests,
+    };
+
+    let base_receipt =
+        agyrs_edits::verify_delta::Recording::begin(&ws.dir, Some(sid), "check", "bash", &ws.dir)
+            .await
+            .expect("begin baseline")
+            .finish(observe(&["err-old", "err-same"], "failed", "ran"))
+            .await
+            .expect("finish baseline");
+    assert!(
+        base_receipt.ends_with(" failed"),
+        "baseline must not be incomplete: {base_receipt}"
+    );
+
+    let mark = services
+        .checkpoint(
+            json!({ "action": "mark", "label": "start", "session_id": sid }),
+            &ws.dir,
+            config,
+            ToolCallOverrides::default(),
+        )
+        .await;
+    assert!(!mark.is_error, "{}", mark.text);
+
+    // Mutate ignored and untracked hidden files between verify and edit.
+    std::fs::write(ws.dir.join("debug.log"), "updated log\n").expect("mutate debug.log");
+    std::fs::write(ws.dir.join(".env"), "SECRET=2\n").expect("mutate .env");
+
+    let applied = services
+        .apply(
+            json!({
+                "session_id": sid,
+                "edits": [{ "path": "src/lib.rs", "target": "old", "replacement": "new" }]
+            }),
+            &ws.dir,
+            config,
+            analyzer,
+            ToolCallOverrides::default(),
+        )
+        .await;
+    assert!(!applied.is_error, "{}", applied.text);
+
+    let next_receipt =
+        agyrs_edits::verify_delta::Recording::begin(&ws.dir, Some(sid), "check", "bash", &ws.dir)
+            .await
+            .expect("begin followup")
+            .finish(observe(&["err-same"], "failed", "ran"))
+            .await
+            .expect("finish followup");
+    assert!(
+        next_receipt.ends_with(" failed"),
+        "followup must not be incomplete: {next_receipt}"
+    );
+
+    let delta_out = crate::verify_delta::run(
+        json!({ "session_id": sid, "checkpoint": "start" }),
+        &ws.dir,
+        None,
+    )
+    .await
+    .structured_content
+    .expect("verify_delta report");
+    let expected_summary = json!({
+        "new": 0,
+        "resolved": 1,
+        "existing": 1,
+        "tests": "ran",
+        "complete": true
+    });
+    assert_eq!(delta_out["state"], "compared", "{delta_out}");
+    assert_eq!(delta_out["summary"], expected_summary, "{delta_out}");
+
+    let changes_out = run_changes(
+        json!({ "target": "start", "session_id": sid }),
+        &ws.dir,
+        config,
+        ToolCallOverrides::default(),
+        true,
+    )
+    .await
+    .structured_content
+    .expect("changes report");
+    assert_eq!(changes_out["complete"], true, "{changes_out}");
+    assert_eq!(
+        changes_out["verify_delta"], expected_summary,
+        "{changes_out}"
+    );
+    assert_eq!(
+        changes_out["net"],
+        json!([{ "path": "src/lib.rs", "status": "modified" }])
+    );
+}

@@ -95,6 +95,119 @@ fn since_rev_pages_only_changed_functions_and_rejects_stale_cursors() {
 }
 
 #[test]
+fn since_rev_null_is_omitted_and_top_level_since_rev_resumes_with_start_char() {
+    let ws = TempWorkspace::new("since-null-and-resume");
+    let original = "pub fn keep() {}\npub fn target() { old_call(); }\n";
+    ws.write("lib.rs", original);
+
+    for args in [
+        json!({"slices":[{"path":"lib.rs","start_line":1}],"since_rev":null}),
+        json!({"slices":[{"path":"lib.rs","start_line":1,"since_rev":null}]}),
+        json!({"slices":[{"path":"lib.rs","start_line":1,"since_rev":null}],"since_rev":null}),
+    ] {
+        let out = read(&ws, args.clone());
+        assert!(
+            !out.is_error && out.text.contains("1:pub fn keep() {}"),
+            "{args}: {}",
+            out.text
+        );
+    }
+
+    let rev_old = content_rev(original);
+    let unseen = read(
+        &ws,
+        json!({"slices":[{"path":"lib.rs"}],"since_rev":rev_old,"session_id":"unseen-same-rev"}),
+    );
+    assert!(
+        unseen.is_error && unseen.text.contains("baseline unavailable"),
+        "{}",
+        unseen.text
+    );
+
+    let seeded = read(
+        &ws,
+        json!({"slices":[{"path":"lib.rs","since_rev":null}],"since_rev":null,"session_id":"top-resume"}),
+    );
+    assert!(!seeded.is_error, "{}", seeded.text);
+
+    let unchanged_top = read(
+        &ws,
+        json!({"slices":[{"path":"lib.rs","since_rev":null}],"since_rev":rev_old,"session_id":"top-resume"}),
+    );
+    assert!(
+        !unchanged_top.is_error && unchanged_top.text.contains("Unchanged"),
+        "{}",
+        unchanged_top.text
+    );
+
+    let unchanged_nested = read(
+        &ws,
+        json!({"slices":[{"path":"lib.rs","since_rev":rev_old}],"since_rev":null,"session_id":"top-resume"}),
+    );
+    assert!(
+        !unchanged_nested.is_error && unchanged_nested.text.contains("Unchanged"),
+        "{}",
+        unchanged_nested.text
+    );
+
+    let updated = format!(
+        "pub fn keep() {{}}\npub fn target() {{ println!(\"{}\"); }}\n",
+        "汉🚀".repeat(120)
+    );
+    ws.write("lib.rs", &updated);
+    let rev_new = content_rev(&updated);
+
+    let full = read(
+        &ws,
+        json!({"slices":[{"path":"lib.rs"}],"since_rev":rev_old,"session_id":"top-resume"}),
+    );
+    assert!(!full.is_error, "{}", full.text);
+
+    let first = read(
+        &ws,
+        json!({"slices":[{"path":"lib.rs"}],"since_rev":rev_old,"session_id":"top-resume","max_chars":100}),
+    );
+    assert!(!first.is_error, "{}", first.text);
+    let first_meta = first.structured_content.as_ref().unwrap();
+    assert_eq!(first_meta["complete"], false, "{first_meta}");
+    let next_offset = first_meta["cursor"]["arguments"]["slices"][0]["start_char"]
+        .as_u64()
+        .unwrap();
+
+    let mut joined = first.text;
+    let mut offset = next_offset;
+    for _ in 0..16 {
+        let page = read(
+            &ws,
+            json!({
+                "slices": [{"path": "lib.rs", "expected_rev": rev_new, "start_char": offset}],
+                "since_rev": rev_old,
+                "session_id": "top-resume",
+                "max_chars": 100
+            }),
+        );
+        assert!(!page.is_error, "{}", page.text);
+        joined.push_str(&page.text);
+        let meta = page.structured_content.unwrap();
+        if meta["complete"] == true {
+            break;
+        }
+        offset = meta["cursor"]["arguments"]["slices"][0]["start_char"]
+            .as_u64()
+            .unwrap();
+    }
+    assert_eq!(joined, full.text);
+
+    for invalid in [
+        json!({"slices":[{"path":"lib.rs","since_rev":null,"expected_rev":rev_new,"start_char":10}]}),
+        json!({"slices":[{"path":"lib.rs","start_char":10}],"since_rev":rev_old}),
+        json!({"slices":[{"path":"lib.rs","since_rev":rev_old}],"since_rev":rev_old}),
+    ] {
+        assert!(parse_read_slices_from_json(&invalid).is_err(), "{invalid}");
+    }
+}
+
+#[test]
 fn cursor_guards_every_window_and_resumes_clipped_unicode() {
     let ws = TempWorkspace::new("read-continued");
     let long = "😀汉e".repeat(400);

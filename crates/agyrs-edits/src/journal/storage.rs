@@ -155,7 +155,7 @@ pub(crate) struct SessionMeta {
     pub version: u32,
     pub latest: u64,
     pub floor: u64,
-    // A discarded transaction can remain on disk while another Windows handle denies deletion.
+    // Discarded (cleanly rolled-back) transactions and locked retired indices waiting for unlink.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub discarded: BTreeSet<u64>,
     #[serde(with = "labels_serde")]
@@ -506,6 +506,7 @@ impl Session {
             records: Default::default(),
             blobs: Default::default(),
             pending_deletions: Default::default(),
+            discarded: Default::default(),
             pending: Default::default(),
             labels: Default::default(),
             proofs: Vec::new(),
@@ -542,6 +543,7 @@ impl Session {
             records: Default::default(),
             blobs: Default::default(),
             pending_deletions: Default::default(),
+            discarded: Default::default(),
             pending: Default::default(),
             labels: Default::default(),
             proofs: Vec::new(),
@@ -627,10 +629,19 @@ impl Session {
     }
 
     fn discarded_ids(&self) -> BTreeSet<u64> {
-        self.pending_deletions
-            .keys()
-            .filter_map(|name| parse_tx_filename(name))
-            .collect()
+        let mut ids: BTreeSet<u64> = self
+            .discarded
+            .iter()
+            .copied()
+            .filter(|&id| id > self.floor && id <= self.latest)
+            .collect();
+        ids.extend(
+            self.pending_deletions
+                .keys()
+                .filter_map(|name| parse_tx_filename(name))
+                .filter(|&id| id > self.floor && id <= self.latest),
+        );
+        ids
     }
 
     // A transaction index is the durable reference to its blobs. If any unlink is
@@ -673,6 +684,9 @@ impl Session {
         self.pending.remove(&id);
         if prune_labels {
             self.labels.retain(|_, v| *v != id);
+            if id > self.floor && id <= self.latest {
+                self.discarded.insert(id);
+            }
         }
         self.pending_deletions
             .insert(format!("t{id:03}.json"), record.disk_bytes);
@@ -764,14 +778,23 @@ impl Session {
                     let path = self.dir.join(hash);
                     if self.pending_deletions.contains_key(*hash) {
                         self.write_blob_if_missing(hash, bytes)?;
-                    } else if self.persistent && path.exists() {
+                    } else if path.exists() {
                         let reused = read_file_bytes_capped(&path, self.limit as u64)
                             .ok()
                             .is_some_and(|(existing, _)| {
                                 digest(&existing).ok().as_deref() == Some(*hash)
                             });
                         if !reused {
-                            write_atomic_file(&self.dir, hash, bytes)?;
+                            if self.persistent {
+                                write_atomic_file(&self.dir, hash, bytes)?;
+                            } else {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    format!(
+                                        "Checkpoint blob {hash} already exists with mismatched content"
+                                    ),
+                                ));
+                            }
                         }
                     } else {
                         write_new(&path, bytes)?;

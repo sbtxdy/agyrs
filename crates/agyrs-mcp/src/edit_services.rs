@@ -127,6 +127,7 @@ impl EditServices {
         analyzer: Arc<dyn AstAnalyzer>,
         call: ToolCallOverrides,
     ) -> ToolOutput {
+        ensure_verify_delta_snapshot_provider();
         inject_session_id(&mut args, call.session_id.as_deref());
         let cancel = call.cancel.clone();
         let services = {
@@ -160,6 +161,7 @@ impl EditServices {
         config: ToolRuntimeConfig,
         call: ToolCallOverrides,
     ) -> ToolOutput {
+        ensure_verify_delta_snapshot_provider();
         inject_session_id(&mut args, call.session_id.as_deref());
         let writable_dirs =
             crate::protocol::sibling_workspace_roots(cwd, &call.client_workspace_roots);
@@ -199,6 +201,7 @@ impl EditServices {
         session_id: Option<&str>,
         config: agyrs_verify::StandaloneVerifyConfig,
     ) -> ToolOutput {
+        ensure_verify_delta_snapshot_provider();
         if !self.command_execution_allowed {
             return ToolOutput::err(
                 "Standalone verify is disabled on this server (--profile code / read-only). [effects: none]"
@@ -283,6 +286,7 @@ impl EditServices {
         writable_dirs: &[PathBuf],
         entered_at: Instant,
     ) -> ToolOutput {
+        ensure_verify_delta_snapshot_provider();
         agyrs_edits::run_apply_edits_request_with_services(
             request,
             cwd,
@@ -301,6 +305,7 @@ impl EditServices {
         analyzer: Arc<dyn AstAnalyzer>,
         call: &ToolCallOverrides,
     ) -> ToolOutput {
+        ensure_verify_delta_snapshot_provider();
         if request
             .session_id
             .as_deref()
@@ -333,6 +338,15 @@ impl EditServices {
         )
         .await
     }
+}
+
+fn worktree_snapshot_files(root: &Path) -> Option<std::collections::BTreeMap<String, String>> {
+    let evidence = agyrs_analyze::capture_worktree_evidence(root, &|| false);
+    (!evidence.partial).then_some(evidence.files)
+}
+
+pub(crate) fn ensure_verify_delta_snapshot_provider() {
+    agyrs_edits::verify_delta::register_snapshot_provider(worktree_snapshot_files);
 }
 
 pub(crate) fn inject_session_id(args: &mut Value, session_id: Option<&str>) {
