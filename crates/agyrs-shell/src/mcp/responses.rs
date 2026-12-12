@@ -7,8 +7,9 @@ use crate::jobs::StreamSelection;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::present::{PresentOptions, present_value};
 use crate::shared::settings::{
-    configured_preview_bytes, is_structured_content_enabled, use_compact,
+    configured_preview_bytes, configured_structured_content, use_compact,
 };
+use agyrs_core::limits::{HostKind, HostProfile};
 use serde_json::{Map, Value, json};
 
 pub(crate) fn resolve_compact_text_budget(
@@ -20,12 +21,16 @@ pub(crate) fn resolve_compact_text_budget(
     (compact_enabled && !structured_enabled).then_some(preview_bytes.min(inline_max_bytes))
 }
 
-pub fn compact_text_budget(inline_max_bytes: usize) -> Option<usize> {
+fn include_structured(host: HostProfile) -> bool {
+    configured_structured_content().unwrap_or(host.kind != HostKind::Codex)
+}
+
+pub fn compact_text_budget(host: HostProfile) -> Option<usize> {
     resolve_compact_text_budget(
         use_compact(None),
-        is_structured_content_enabled(),
+        include_structured(host),
         configured_preview_bytes(),
-        inline_max_bytes,
+        host.inline_max_bytes,
     )
 }
 
@@ -79,25 +84,25 @@ fn wrap_tool_result(presented: Value, is_error: bool, include_structured: bool) 
 }
 
 /// Format a normal MCP JSON tool result, attaching `structuredContent` when enabled.
-pub fn tool_ok_json(payload: Value, compact: Option<bool>, omit_unselected_cursors: bool) -> Value {
-    tool_read_ok_json(payload, compact, omit_unselected_cursors, None)
+pub fn tool_ok_json(payload: Value, host: HostProfile) -> Value {
+    tool_read_ok_json(payload, host, false, None)
 }
 
 /// Variant of [`tool_ok_json`] used by `log_read` and `job_wait` so unselected empty streams
 /// can be omitted cleanly in compact terminal reads.
 pub(crate) fn tool_read_ok_json(
     payload: Value,
-    compact: Option<bool>,
+    host: HostProfile,
     omit_unselected_cursors: bool,
     selected_stream: Option<StreamSelection>,
 ) -> Value {
     let presented = present_mcp_payload(
         payload,
-        use_compact(compact),
+        use_compact(None),
         omit_unselected_cursors,
         selected_stream,
     );
-    wrap_tool_result(presented, false, is_structured_content_enabled())
+    wrap_tool_result(presented, false, include_structured(host))
 }
 
 fn tool_error_text(text: String) -> Value {

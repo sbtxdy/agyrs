@@ -17,6 +17,7 @@ pub use detect::{
     find_in_path, has_windowsapps_on_path, inspect_windowsapps_python_alias,
     invalidate_runtime_by_path, is_git_bin_bash_wrapper, is_windowsapps_dir, is_wsl_bash_path,
 };
+pub(crate) use path_cache::is_bare_versioned_name;
 pub use path_cache::{
     DirectResolveMode, DirectTarget, invalidate_direct_exec_path, resolve_direct_target,
 };

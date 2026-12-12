@@ -313,6 +313,15 @@ fn dir_mtime(dir: &Path) -> Option<SystemTime> {
     std::fs::metadata(dir).and_then(|m| m.modified()).ok()
 }
 
+pub(crate) fn is_bare_versioned_name(name: &str) -> bool {
+    !name.contains(['/', '\\', ':'])
+        && name.rsplit_once('.').is_some_and(|(stem, minor)| {
+            stem.as_bytes().last().is_some_and(u8::is_ascii_digit)
+                && !minor.is_empty()
+                && minor.bytes().all(|digit| digit.is_ascii_digit())
+        })
+}
+
 fn has_valid_ext(name: &str) -> Option<&str> {
     let dot = name.rfind('.')?;
     let ext = &name[dot..];
@@ -401,7 +410,7 @@ fn probe_local_path(
     pathext: &str,
     mode: DirectResolveMode,
 ) -> LookupOutcome {
-    let explicit_ext = has_valid_ext(name);
+    let explicit_ext = has_valid_ext(name).filter(|_| !is_bare_versioned_name(name));
     let explicit_kind = match explicit_ext {
         Some(ext) => match classify_ext(ext, mode) {
             Some(kind) => Some(kind),

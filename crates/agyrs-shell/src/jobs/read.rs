@@ -64,12 +64,13 @@ pub struct PreparedRead {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct ClippedLineStarts {
+pub(super) struct ReadResume {
     pub(super) stdout: Option<u64>,
     pub(super) stderr: Option<u64>,
+    pub(super) page_bytes: Option<usize>,
 }
 
-impl ClippedLineStarts {
+impl ReadResume {
     pub(super) fn is_empty(&self) -> bool {
         self.stdout.is_none() && self.stderr.is_none()
     }
@@ -377,7 +378,7 @@ pub async fn read_prepared_job(
 
 pub(super) struct ReadBody {
     pub(super) payload: Value,
-    pub(super) clipped_starts: ClippedLineStarts,
+    pub(super) resume: ReadResume,
     pub(super) render_opts: PayloadRenderOptions,
     pub(super) observation: Map<String, Value>,
     pub(super) pages_snapshot: Option<SelectedPagesSnapshot>,
@@ -389,7 +390,7 @@ impl ReadBody {
     fn missing(payload: Value) -> Self {
         Self {
             payload,
-            clipped_starts: ClippedLineStarts::default(),
+            resume: ReadResume::default(),
             render_opts: PayloadRenderOptions::default(),
             observation: Map::new(),
             pages_snapshot: None,
@@ -482,13 +483,13 @@ fn populate_raw_window(
         )
     };
 
-    let mut clipped_starts = ClippedLineStarts::default();
+    let mut resume = ReadResume::default();
     if let Some(ref selected) = pages {
         if let Some(ref out) = selected.stdout {
-            clipped_starts.stdout = out.clipped_line_start;
+            resume.stdout = out.clipped_line_start;
         }
         if let Some(ref err) = selected.stderr {
-            clipped_starts.stderr = err.clipped_line_start;
+            resume.stderr = err.clipped_line_start;
         }
     }
 
@@ -497,7 +498,7 @@ fn populate_raw_window(
         map.insert(k.clone(), v.clone());
     }
     body.payload = Value::Object(map);
-    body.clipped_starts = clipped_starts;
+    body.resume = resume;
     body.pages_snapshot = pages_snapshot;
     body.raw_window_skipped = false;
 }
@@ -647,7 +648,7 @@ async fn read_target_body(
         }
         return ReadBody {
             payload: Value::Object(map),
-            clipped_starts: ClippedLineStarts::default(),
+            resume: ReadResume::default(),
             render_opts,
             observation,
             pages_snapshot: None,
@@ -658,7 +659,7 @@ async fn read_target_body(
 
     let mut body = ReadBody {
         payload: Value::Null,
-        clipped_starts: ClippedLineStarts::default(),
+        resume: ReadResume::default(),
         render_opts,
         observation,
         pages_snapshot: None,

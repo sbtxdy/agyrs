@@ -249,6 +249,45 @@ fn parse_read_hint_json(hint: &str) -> Value {
 }
 
 #[tokio::test]
+async fn fitted_tail_lines_resume_at_the_clipped_stderr_line_start() {
+    let reg = test_registry();
+    let stderr = OutputChannel::new(StreamEncoding::Auto, true);
+    let prefix = b"previous line\n";
+    stderr.push(prefix);
+    stderr.push(&[b'X'; 9_000]);
+    stderr.finish();
+    let log = reg.register_log(finished_log(
+        "a-fitted-stderr",
+        OutputChannel::new(StreamEncoding::Auto, true),
+        stderr,
+        0,
+    ));
+    let snapshot = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            stream: Some(StreamSelection::Stderr),
+            compact: Some(true),
+            options: ReadOptions {
+                tail_lines: Some(1),
+                ..ReadOptions::default()
+            },
+            ..ReadJobRequest::default()
+        },
+        &reg,
+        CancellationToken::new(),
+        None,
+        Some(COMPACT_SCREEN_BYTES),
+    )
+    .await
+    .unwrap();
+    let hint = parse_read_hint_json(snapshot["read_hint"].as_str().unwrap());
+    assert_eq!(snapshot["cursor"]["arguments"], hint);
+    assert_eq!(hint["stderr_offset_bytes"], prefix.len());
+    assert_eq!(snapshot["remaining"], 9_000);
+    assert_eq!(snapshot["complete"], false);
+}
+
+#[tokio::test]
 async fn heterogeneous_ascii_then_dense_json_paging_shrinks_read_hint_and_reconstructs_losslessly()
 {
     let reg = test_registry();

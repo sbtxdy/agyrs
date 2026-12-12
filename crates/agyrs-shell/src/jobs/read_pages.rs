@@ -1,6 +1,6 @@
 //! Selected page rendering and compact default-snapshot screen fitting for `log_read` / `job_wait`.
 
-use crate::jobs::read::{PreparedRead, ReadBody, ReadJobRequest};
+use crate::jobs::read::{PreparedRead, ReadBody, ReadJobRequest, ReadResume};
 use crate::jobs::service::{
     PayloadRenderOptions, ReadTarget, SelectedPages, SelectedStreamPage, StreamSelection,
     build_target_payload, suggested_log_page_bytes_with_encoding,
@@ -38,13 +38,15 @@ pub(super) fn continuation(req: &ReadJobRequest, target: &ReadTarget, body: &Rea
         let start = payload[format!("{stream}_offset")]
             .as_u64()
             .unwrap_or_default();
-        let clipped = if stream == "stdout" {
-            body.clipped_starts.stdout
+        let resume = if stream == "stdout" {
+            body.resume.stdout
         } else {
-            body.clipped_starts.stderr
+            body.resume.stderr
         };
-        if let Some(original) = clipped {
+        if let Some(original) = resume {
             next = original;
+        } else if body.resume.page_bytes.is_some() {
+            return None;
         } else if requested.is_none() && start > 0 && req.options.filter_regex.is_none() {
             next = 0;
         }
@@ -62,12 +64,16 @@ pub(super) fn continuation(req: &ReadJobRequest, target: &ReadTarget, body: &Rea
         );
     }
     let options = &req.options;
+    let page_bytes = body
+        .resume
+        .page_bytes
+        .or_else(|| options.tail_bytes.filter(|_| body.resume.is_empty()));
     let mut arguments = ReadHintArgs::for_streams(
         handle,
         (stdout.is_some(), stderr.is_some()),
         (stdout, stderr),
         (None, None),
-        options.tail_bytes,
+        page_bytes,
         options.effective_strip_ansi(),
     )
     .with_encoding(options.encoding)
@@ -78,7 +84,7 @@ pub(super) fn continuation(req: &ReadJobRequest, target: &ReadTarget, body: &Rea
         options.max_matches,
     )
     .arguments();
-    if (options.tail_bytes.is_none() || !body.clipped_starts.is_empty())
+    if page_bytes.is_none()
         && let Some(map) = arguments["options"].as_object_mut()
     {
         map.shift_remove("tail_bytes");
@@ -247,7 +253,9 @@ fn forward_filter_next_offset(map: &Map<String, Value>, stream: &str) -> Option<
         .and_then(|v| v.get(stream))
         .and_then(Value::as_bool)
         == Some(true);
-    (next_off < readable && (sel_trunc || next_off > 0)).then_some(next_off)
+    let running = map.get("still_running") == Some(&Value::Bool(true))
+        || map.get("status").and_then(Value::as_str) == Some("running");
+    (running || (next_off < readable && (sel_trunc || next_off > 0))).then_some(next_off)
 }
 
 struct TruncatedFilterHint {
@@ -309,7 +317,7 @@ pub(super) fn attach_job_read_hint(
     body: &mut ReadBody,
     compact_screen_budget: Option<usize>,
 ) {
-    let clipped = &body.clipped_starts;
+    let clipped = &body.resume;
     let result = &mut body.payload;
     let handle = match target {
         ReadTarget::Job(job) => ReadHintHandle::JobId(job.job_id.clone()),
@@ -346,6 +354,17 @@ pub(super) fn attach_job_read_hint(
     };
 
     let mut cached_page_bytes: Option<(Vec<&'static str>, usize)> = None;
+    let mut page_size = |streams: &[&'static str], budget| {
+        if let Some((ref cached_streams, cached)) = cached_page_bytes
+            && cached_streams == streams
+        {
+            return cached;
+        }
+        let size =
+            suggested_log_page_bytes_with_encoding(target, streams, budget, req.options.encoding);
+        cached_page_bytes = Some((streams.to_vec(), size));
+        size
+    };
     if !clipped.is_empty() {
         let mut clipped_streams = Vec::new();
         if clipped.stdout.is_some() {
@@ -354,16 +373,7 @@ pub(super) fn attach_job_read_hint(
         if clipped.stderr.is_some() {
             clipped_streams.push("stderr");
         }
-        let page_bytes = compact_screen_budget.map(|screen_budget| {
-            let suggested = suggested_log_page_bytes_with_encoding(
-                target,
-                &clipped_streams,
-                screen_budget,
-                req.options.encoding,
-            );
-            cached_page_bytes = Some((clipped_streams.clone(), suggested));
-            suggested
-        });
+        let page_bytes = compact_screen_budget.map(|budget| page_size(&clipped_streams, budget));
         emit_hint(
             result,
             clipped.stdout.is_some(),
@@ -379,26 +389,8 @@ pub(super) fn attach_job_read_hint(
     {
         let page_bytes = match compact_screen_budget {
             Some(screen_budget) => {
-                let suggested = match cached_page_bytes {
-                    Some((ref cached_streams, cached)) if *cached_streams == trunc.streams => {
-                        cached
-                    }
-                    _ => {
-                        let s = suggested_log_page_bytes_with_encoding(
-                            target,
-                            &trunc.streams,
-                            screen_budget,
-                            req.options.encoding,
-                        );
-                        cached_page_bytes = Some((trunc.streams.clone(), s));
-                        s
-                    }
-                };
-                Some(
-                    req.options
-                        .tail_bytes
-                        .map_or(suggested, |tb| suggested.min(tb)),
-                )
+                let suggested = page_size(&trunc.streams, screen_budget);
+                Some(suggested.min(req.options.tail_bytes.unwrap_or(suggested)))
             }
             None => req.options.tail_bytes,
         };
@@ -451,7 +443,11 @@ pub(super) fn attach_job_read_hint(
             let Some(offset) = result.get(offset_key).and_then(Value::as_u64) else {
                 continue;
             };
-            if readable > 0 && !(paging && ch.is_finished() && offset >= readable) {
+            let pending = !ch.is_finished()
+                && (result["still_running"] == true || result["status"] == "running")
+                && req.stream.unwrap_or_default().includes_name(stream)
+                && !(stream == "stderr" && target.merge_stderr());
+            if pending || (readable > 0 && !(paging && ch.is_finished() && offset >= readable)) {
                 streams.push(stream);
             }
         }
@@ -460,15 +456,7 @@ pub(super) fn attach_job_read_hint(
         return;
     }
 
-    let page_bytes = match cached_page_bytes {
-        Some((ref cached_streams, cached)) if *cached_streams == streams => cached,
-        _ => suggested_log_page_bytes_with_encoding(
-            target,
-            &streams,
-            screen_budget,
-            req.options.encoding,
-        ),
-    };
+    let page_bytes = page_size(&streams, screen_budget);
     let scalable_page = req.ready.is_none()
         && !req.wait_for_output
         && req.options.tail_lines.is_none()
@@ -494,20 +482,13 @@ pub(super) fn attach_job_read_hint(
     let include_stdout = streams.contains(&"stdout");
     let include_stderr = streams.contains(&"stderr");
     if forward_filter {
-        let stdout_offset = include_stdout
-            .then(|| {
-                result
-                    .as_object()
-                    .and_then(|map| forward_filter_next_offset(map, "stdout"))
-            })
-            .flatten();
-        let stderr_offset = include_stderr
-            .then(|| {
-                result
-                    .as_object()
-                    .and_then(|map| forward_filter_next_offset(map, "stderr"))
-            })
-            .flatten();
+        let next = |stream| {
+            result
+                .as_object()
+                .and_then(|map| forward_filter_next_offset(map, stream))
+        };
+        let stdout_offset = include_stdout.then(|| next("stdout")).flatten();
+        let stderr_offset = include_stderr.then(|| next("stderr")).flatten();
         let hint_stdout = include_stdout && (stdout_offset.is_some() || clipped.stdout.is_some());
         let hint_stderr = include_stderr && (stderr_offset.is_some() || clipped.stderr.is_some());
         if hint_stdout || hint_stderr {
@@ -556,11 +537,16 @@ pub(super) fn attach_job_read_hint(
             screen_budget,
             forward_filter,
         };
-        fit_default_snapshot_in_place(&fit_ctx, result);
+        fit_default_snapshot_in_place(&fit_ctx, result, &mut body.resume);
     }
 }
 
-fn render_snapshot_value(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> Value {
+struct FittedSnapshot {
+    payload: Value,
+    resume: ReadResume,
+}
+
+fn render_snapshot_value(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> FittedSnapshot {
     let mut opts = ctx.render_opts.clone();
     opts.tail_bytes = Some(tail_bytes);
     let pages = match ctx.pages_snapshot {
@@ -608,14 +594,20 @@ fn render_snapshot_value(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> Value {
     } else {
         (include_stdout, include_stderr, Some(0), Some(0))
     };
+    let mut resume = ReadResume::default();
     if hint_stdout || hint_stderr {
+        resume = ReadResume {
+            stdout: stdout_clipped.or(stdout_offset).filter(|_| hint_stdout),
+            stderr: stderr_clipped.or(stderr_offset).filter(|_| hint_stderr),
+            page_bytes: Some(ctx.effective_page),
+        };
         let hint = build_read_hint(
             &ReadHintArgs::for_streams(
                 ctx.handle.clone(),
                 (hint_stdout, hint_stderr),
-                (stdout_offset, stderr_offset),
-                (stdout_clipped, stderr_clipped),
-                Some(ctx.effective_page),
+                (resume.stdout, resume.stderr),
+                (None, None),
+                resume.page_bytes,
                 opts.strip_ansi,
             )
             .with_filter(
@@ -630,13 +622,20 @@ fn render_snapshot_value(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> Value {
     }
     let mut val = Value::Object(map);
     crate::jobs::redact::redact_job_payload(&mut val, ctx.target);
-    val
+    FittedSnapshot {
+        payload: val,
+        resume,
+    }
 }
 
 /// Re-read and shrink a default-snapshot (`offset_bytes == None && stderr_offset_bytes == None`)
 /// `log_read` / `job_wait` response in place so the rendered payload (including `read_hint`)
 /// fits within `ctx.screen_budget`.
-fn fit_default_snapshot_in_place(ctx: &SnapshotFitCtx<'_>, result: &mut Value) {
+fn fit_default_snapshot_in_place(
+    ctx: &SnapshotFitCtx<'_>,
+    result: &mut Value,
+    resume: &mut ReadResume,
+) {
     let max_readable = ctx
         .streams
         .iter()
@@ -661,17 +660,17 @@ fn fit_default_snapshot_in_place(ctx: &SnapshotFitCtx<'_>, result: &mut Value) {
 
     let mut lo = 64.min(hi);
     let mut best = render_snapshot_value(ctx, lo);
-    let use_strict = if compact_wire_len(&best, false) <= ctx.screen_budget {
+    let use_strict = if compact_wire_len(&best.payload, false) <= ctx.screen_budget {
         true
-    } else if compact_wire_len(&best, true) <= ctx.screen_budget {
+    } else if compact_wire_len(&best.payload, true) <= ctx.screen_budget {
         false
     } else {
         lo = 1;
         let min_val = render_snapshot_value(ctx, lo);
-        if compact_wire_len(&min_val, false) <= ctx.screen_budget {
+        if compact_wire_len(&min_val.payload, false) <= ctx.screen_budget {
             best = min_val;
             true
-        } else if compact_wire_len(&min_val, true) <= ctx.screen_budget {
+        } else if compact_wire_len(&min_val.payload, true) <= ctx.screen_budget {
             best = min_val;
             false
         } else {
@@ -680,12 +679,14 @@ fn fit_default_snapshot_in_place(ctx: &SnapshotFitCtx<'_>, result: &mut Value) {
     };
 
     let omit_redundant = !use_strict;
-    let try_tail = |tail_bytes: usize| -> Option<Value> {
+    let try_tail = |tail_bytes: usize| {
         let val = render_snapshot_value(ctx, tail_bytes);
-        (compact_wire_len(&val, omit_redundant) <= ctx.screen_budget).then_some(val)
+        (compact_wire_len(&val.payload, omit_redundant) <= ctx.screen_budget).then_some(val)
     };
 
     let probe = (hi.saturating_sub(lo) > FIT_SEARCH_TOLERANCE)
         .then(|| ctx.effective_page.clamp(lo + 1, hi));
-    *result = binary_search_budget(&mut lo, &mut hi, best, probe, try_tail);
+    let fitted = binary_search_budget(&mut lo, &mut hi, best, probe, try_tail);
+    *result = fitted.payload;
+    *resume = fitted.resume;
 }

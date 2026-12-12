@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process'
 import { NativeStdioMcpClient } from './client.mjs'
 import { buildIsolatedEnv } from '../sandbox-env.mjs'
 import { createServer } from 'node:net'
-import { existsSync, mkdtempSync, openSync, closeSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, openSync, closeSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -291,6 +291,94 @@ test('5. 4 KiB compact screen retention, read_hint paging, and clippedLineStart 
     assert.match(tailHit.json.read_hint, /"offset_bytes":0/, `expected line-start offset 0 in ${tailHit.json.read_hint}`)
   } finally {
     await session.close()
+  }
+})
+
+test('Running compact snapshot retains late stderr on cursor replay', async () => {
+  const session = await openClient({
+    AGYRS_MAX_INLINE_BYTES: '4096', AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: '16384',
+    AGYRS_SHELL_COMPACT_DEFAULT: '1', AGYRS_SHELL_STRUCTURED_CONTENT: '0',
+  })
+  const signal = join(tempRoot, 'release-stderr')
+  try {
+    const job = await session.call('exec', {
+      foreground_wait_ms: 100, timeout_ms: 20000,
+      cwd: repoRoot, program: process.execPath, args: ['-e', `
+        process.stdout.write('X'.repeat(9000) + 'ready\\n')
+        const timer = setInterval(() => {
+          if (require('node:fs').existsSync(${JSON.stringify(signal)})) {
+            clearInterval(timer)
+            process.stderr.write('late error\\n')
+          }
+        }, 25)`],
+    })
+    assert.ok(job.json?.job_id, job.text)
+    const { job_id } = job.json
+    const ready = await session.call('job_wait', { job_id, wait_ms: 5000, ready: { text: 'ready' }, include_output: false })
+    assert.equal(ready.json.wait_reason, 'matched')
+    const snapshot = await session.call('log_read', { job_id, stream: 'both', options: { tail_bytes: 10000 } })
+    const { cursor, read_hint } = snapshot.json
+    assert.deepEqual(cursor.arguments, JSON.parse(read_hint.slice('log_read '.length)))
+    assert.equal(cursor.arguments.stderr_offset_bytes, 0)
+    writeFileSync(signal, '')
+    const ended = await session.call('job_wait', { job_id, wait_ms: 5000, include_output: false })
+    assert.equal(ended.json.exit_code, 0)
+    const replay = await session.call(cursor.tool, cursor.arguments)
+    assert.equal(replay.json.stderr, 'late error\n')
+  } finally {
+    await session.close()
+  }
+})
+
+test('Codex compact snapshots replay fitted tail lines and bytes through the advertised cursor', async () => {
+  const env = {
+    AGYRS_HOST_PROFILE: 'codex',
+    AGYRS_MAX_INLINE_BYTES: '4096',
+    AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: '16384',
+    AGYRS_SHELL_COMPACT_DEFAULT: '1',
+    AGYRS_SHELL_STRUCTURED_CONTENT: null,
+  }
+  const session = await openClient(env)
+  try {
+    const line = 'X'.repeat(99) + '\n'
+    const output = line.repeat(90)
+    const result = await session.call('exec', {
+      cwd: repoRoot, program: process.execPath, args: ['-e', `process.stdout.write(${JSON.stringify(line)}.repeat(90))`],
+    })
+    assert.equal(result.raw.structuredContent, undefined)
+    assert.ok(Buffer.byteLength(result.text) <= 4096)
+    assert.ok(result.json.log_id)
+    for (const options of [{ tail_lines: 90 }, { tail_bytes: 9000 }]) {
+      const snapshot = await session.call('log_read', { log_id: result.json.log_id, stream: 'stdout', options })
+      assert.ok(Buffer.byteLength(snapshot.text) <= 4096)
+      assert.equal(snapshot.json.complete, false)
+      const { cursor, read_hint, remaining } = snapshot.json
+      assert.equal(cursor.tool, 'log_read')
+      assert.deepEqual(cursor.arguments, JSON.parse(read_hint.slice('log_read '.length)))
+      assert.equal(cursor.arguments.offset_bytes, 0)
+      assert.ok(cursor.arguments.options.tail_bytes < 4096)
+      assert.equal(remaining, output.length)
+      let page = snapshot.json
+      let rebuilt = ''
+      for (let index = 0; page.cursor && index < 10; index++) {
+        const replay = await session.call(page.cursor.tool, page.cursor.arguments)
+        assert.ok(Buffer.byteLength(replay.text) <= 4096)
+        page = replay.json
+        rebuilt += page.stdout
+        assert.equal(page.remaining, output.length - rebuilt.length)
+      }
+      assert.equal(page.complete, true)
+      assert.equal(rebuilt, output)
+    }
+  } finally {
+    await session.close()
+  }
+  const structured = await openClient({ ...env, AGYRS_SHELL_STRUCTURED_CONTENT: '1' })
+  try {
+    const output = await structured.call('exec', { cwd: repoRoot, command: 'echo structured' })
+    assert.deepEqual(output.raw.structuredContent, output.json)
+  } finally {
+    await structured.close()
   }
 })
 
@@ -844,6 +932,26 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
       env: buildIsolatedEnv(auditHome),
     })
     assert.equal(res.status, 1, `expected exit 1 for ${JSON.stringify(badExec)}, got ${res.status}`)
+  }
+})
+
+test('Native argv resolves bare dotted versions through PATH while respecting script shadows', async () => {
+  const tools = mkdtempSync(join(tempRoot, 'versions-'))
+  copyFileSync(process.execPath, join(tools, 'tool3.12.exe'))
+  copyFileSync(process.execPath, join(tools, 'shadow-18.1.exe'))
+  writeFileSync(join(tools, 'shadow-18.1.ps1'), 'Write-Output shadow')
+  const session = await openClient({ PATH: `${tools};${process.env.PATH}`, PATHEXT: '.EXE;.CMD;.BAT' })
+  try {
+    const version = await session.call('exec', { cwd: repoRoot, program: 'tool3.12', args: ['--version'] })
+    assert.equal(version.json.stdout.trim(), process.version)
+    const shadow = await session.call('exec', { cwd: repoRoot, program: 'shadow-18.1', args: ['--version'] })
+    assert.equal(shadow.json.error_code, 'PROGRAM_NOT_FOUND')
+    for (const program of [join(tools, 'tool3.12'), 'tool3.12.ps1', 'tool3.12.cmd', 'tool3.12.bat']) {
+      const rejected = await session.call('exec', { cwd: repoRoot, program, args: [] })
+      assert.equal(rejected.json.error_code, 'EXEC_FAILED')
+    }
+  } finally {
+    await session.close()
   }
 })
 

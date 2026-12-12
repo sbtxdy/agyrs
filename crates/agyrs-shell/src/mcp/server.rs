@@ -135,7 +135,7 @@ impl McpSession {
     }
 
     fn screen_budget(&self) -> Option<usize> {
-        compact_text_budget(self.host_profile().inline_max_bytes)
+        compact_text_budget(self.host_profile())
     }
 
     pub fn workspace(&self) -> &McpWorkspaceResolver {
@@ -198,7 +198,7 @@ impl McpSession {
             "job_list" => {
                 let req = parse_job_list_args(arguments)?;
                 let payload = self.execution.list_jobs(&req, self.screen_budget());
-                Ok(tool_ok_json(payload, None, false))
+                Ok(tool_ok_json(payload, self.host_profile()))
             }
             "job_kill" => {
                 let parsed = parse_job_kill_args(arguments, !use_compact(None))?;
@@ -209,7 +209,7 @@ impl McpSession {
                 if is_tool_level_error_payload(&payload) {
                     Ok(tool_error_json(payload, None))
                 } else {
-                    Ok(tool_ok_json(payload, None, false))
+                    Ok(tool_ok_json(payload, self.host_profile()))
                 }
             }
             other => Ok(tool_not_found(other)),
@@ -242,7 +242,7 @@ impl McpSession {
         if is_tool_level_error_payload(&payload) {
             Ok(tool_error_json(payload, None))
         } else {
-            Ok(tool_ok_json(payload, None, false))
+            Ok(tool_ok_json(payload, self.host_profile()))
         }
     }
 
@@ -266,7 +266,12 @@ impl McpSession {
         }
         let omit_unselected =
             !req.wait_for_output && req.offset_bytes.is_none() && req.stderr_offset_bytes.is_none();
-        Ok(tool_read_ok_json(result, None, omit_unselected, req.stream))
+        Ok(tool_read_ok_json(
+            result,
+            self.host_profile(),
+            omit_unselected,
+            req.stream,
+        ))
     }
 }
 

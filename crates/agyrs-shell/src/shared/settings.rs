@@ -33,7 +33,7 @@ pub const SETTING_DESCRIPTIONS: [(&str, &str); 15] = [
     ),
     (
         "AGYRS_SHELL_STRUCTURED_CONTENT",
-        "0 or false omits duplicate structuredContent",
+        "0 or false omits duplicate structuredContent (default for Codex)",
     ),
     (
         "AGYRS_SHELL_STRIP_ANSI",
@@ -101,11 +101,22 @@ pub fn use_compact(explicit: Option<bool>) -> bool {
 }
 
 pub fn is_structured_content_enabled() -> bool {
+    configured_structured_content().unwrap_or(true)
+}
+
+pub(crate) fn configured_structured_content() -> Option<bool> {
+    let read = || {
+        std::env::var("AGYRS_SHELL_STRUCTURED_CONTENT")
+            .ok()
+            .and_then(|value| parse_bool_str(&value))
+    };
     #[cfg(not(test))]
-    static CACHE: OnceLock<bool> = OnceLock::new();
+    {
+        static CACHE: OnceLock<Option<bool>> = OnceLock::new();
+        *CACHE.get_or_init(read)
+    }
     #[cfg(test)]
-    const CACHE: () = ();
-    cached_bool_env(&CACHE, "AGYRS_SHELL_STRUCTURED_CONTENT", true)
+    read()
 }
 
 pub fn is_strip_ansi_default() -> bool {

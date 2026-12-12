@@ -1,7 +1,7 @@
 use super::{AdmissionAuditCtx, AdmissionOutcome, ResolvedRuntime, policy};
 use crate::env::{
-    DirectResolveMode, DirectTarget, build_child_env, is_network_path, is_windowsapps_dir,
-    resolve_direct_target,
+    DirectResolveMode, DirectTarget, build_child_env, is_bare_versioned_name, is_network_path,
+    is_windowsapps_dir, resolve_direct_target,
 };
 use crate::session::outcomes::ExecOutcome;
 use crate::shared::error_code::ErrorCode;
@@ -79,7 +79,7 @@ pub(super) async fn resolve_native_stage(
         || is_network_path(program)
         || Path::new(program)
             .extension()
-            .is_some_and(|ext| !ext.eq_ignore_ascii_case("exe"))
+            .is_some_and(|ext| !ext.eq_ignore_ascii_case("exe") && !is_bare_versioned_name(program))
     {
         return Err(reject(
             ErrorCode::ExecFailed,

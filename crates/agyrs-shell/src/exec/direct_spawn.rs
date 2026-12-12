@@ -5,7 +5,10 @@
 //! literal and no shell builtins, aliases, cmdlets, metacharacters, `login`, `BASH_ENV`, `CD`
 //! variable hazards, or MSYS2 POSIX path-conversion hazards are present.
 
-use crate::env::{DirectResolveMode, DirectTarget, cmd_executable_from, resolve_direct_target};
+use crate::env::{
+    DirectResolveMode, DirectTarget, cmd_executable_from, is_bare_versioned_name,
+    resolve_direct_target,
+};
 use crate::exec::bash_process::{MAX_DIRECT_COMMAND_BYTES, has_non_empty_env};
 use crate::exec::direct_keywords::{
     BASH_BUILTINS_AND_KEYWORDS, PWSH_ALIASES_AND_KEYWORDS, PWSH_CMDLET_VERBS,
@@ -162,6 +165,7 @@ fn is_valid_bare_command_name(cmd: &str) -> bool {
         && cmd.is_ascii()
         && !cmd.starts_with('.')
         && !cmd.starts_with('-')
+        && !is_bare_versioned_name(cmd)
         && cmd
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
