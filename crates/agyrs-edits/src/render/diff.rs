@@ -1,7 +1,7 @@
 //! Compact unified diff generation powered by `similar::TextDiff`.
 
 use crate::types::{PlanOp, PlannedWrite};
-use agyrs_core::budget::{TruncateMode, fit_sections_to_byte_budget};
+use agyrs_core::budget::fit_sections;
 use agyrs_core::encoding::normalize_crlf_cow;
 use rayon::prelude::*;
 use similar::TextDiff;
@@ -171,13 +171,7 @@ pub(crate) fn build_plans_diff_section(plans: &[PlannedWrite], max_diff_bytes: u
     if blocks.is_empty() {
         return String::new();
     }
-    let fitted = fit_sections_to_byte_budget(
-        &blocks,
-        body_budget,
-        body_budget,
-        "\n\n",
-        TruncateMode::Head,
-    );
+    let fitted = fit_sections(&blocks, body_budget, body_budget, "\n\n");
     if fitted.is_empty() {
         String::new()
     } else {

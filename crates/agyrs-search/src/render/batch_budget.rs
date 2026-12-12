@@ -6,8 +6,8 @@ use crate::parse::paging::{
 };
 use crate::parse::types::{ExecutedQuerySection, measure_cost};
 use agyrs_core::budget::{
-    TruncateMode, compute_floored_water_fill_budgets, fit_sections_to_byte_budget,
-    truncate_with_byte_notice, truncate_with_char_notice,
+    compute_floored_water_fill_budgets, fit_sections, truncate_with_byte_notice,
+    truncate_with_char_notice,
 };
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
 use std::path::Path;
@@ -220,13 +220,7 @@ pub fn format_batch_search_output_with_status(
         (body_max_chars, body_max_bytes)
     };
     let sections = apply_section_budgets(executed, target_chars, target_bytes, separator);
-    let mut body = fit_sections_to_byte_budget(
-        &sections,
-        target_chars,
-        target_bytes,
-        separator,
-        TruncateMode::Head,
-    );
+    let mut body = fit_sections(&sections, target_chars, target_bytes, separator);
     if reserve_tip
         && !body.contains(INLINE_OUTPUT_MODE_HINT)
         && body.chars().count() + tip.chars <= body_max_chars

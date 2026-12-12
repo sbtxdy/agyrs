@@ -7,10 +7,7 @@ use super::sample::{
 };
 use super::signatures::{format_compact_signature_item, format_signature_item};
 use crate::lang::split_normalized_lines;
-use agyrs_core::budget::{
-    TruncateMode, compute_water_fill_budgets, enforce_char_and_byte_budget,
-    fit_sections_to_byte_budget,
-};
+use agyrs_core::budget::{compute_water_fill_budgets, enforce_char_and_byte_budget, fit_sections};
 use agyrs_core::lang::FileLang;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
@@ -605,13 +602,7 @@ pub(crate) fn assemble_budgeted_sections_with_status(
             })
             .collect();
 
-        let body = fit_sections_to_byte_budget(
-            &sections,
-            body_max_chars,
-            body_max_bytes,
-            separator,
-            TruncateMode::Head,
-        );
+        let body = fit_sections(&sections, body_max_chars, body_max_bytes, separator);
         (body, omitted_files)
     };
     let (body, omitted_files) = pack(max_chars, max_bytes);

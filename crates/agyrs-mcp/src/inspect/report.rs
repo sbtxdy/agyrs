@@ -1,7 +1,7 @@
 use super::{Context, Target, display_rel_path, inspection, read_text_for_lsp};
 use crate::lsp_pos::{call_tokens, masked_source, outline_short_member as short_name};
 use agyrs_core::OutlineSymbol;
-use agyrs_core::budget::{TruncateMode, fit_sections_to_byte_budget};
+use agyrs_core::budget::fit_sections;
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::rev::content_rev;
@@ -349,12 +349,6 @@ impl Context {
             return Ok(format!("{status}\n{}", sections.join("\n")));
         }
         sections.insert(0, status);
-        Ok(fit_sections_to_byte_budget(
-            &sections,
-            self.chars,
-            bytes,
-            "\n",
-            TruncateMode::Head,
-        ))
+        Ok(fit_sections(&sections, self.chars, bytes, "\n"))
     }
 }

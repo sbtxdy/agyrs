@@ -530,12 +530,25 @@ fn fit_sections_to_budget(sections: &[String], max_chars: usize, separator: &str
     fit_sections_by_unit(sections, max_chars, separator, BudgetUnit::Chars).1
 }
 
+/// Compatibility entry point for callers supplying the original truncation mode.
 pub fn fit_sections_to_byte_budget(
     sections: &[String],
     max_chars: usize,
     max_bytes: usize,
     separator: &str,
-    _mode: TruncateMode,
+    mode: TruncateMode,
+) -> String {
+    match mode {
+        TruncateMode::Head => fit_sections(sections, max_chars, max_bytes, separator),
+    }
+}
+
+/// Fit joined sections within both the Unicode character and UTF-8 byte limits.
+pub fn fit_sections(
+    sections: &[String],
+    max_chars: usize,
+    max_bytes: usize,
+    separator: &str,
 ) -> String {
     if sections.is_empty() || max_chars == 0 || max_bytes == 0 {
         return String::new();

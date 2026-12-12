@@ -6,8 +6,8 @@ use crate::types::{EditEffects, PlanOp, PlannedWrite};
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{CorruptedItem, format_corrupted_array_error};
 use agyrs_core::budget::{
-    MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, TruncateMode, clamp_output_to_bytes,
-    fit_sections_to_byte_budget, json_string_encoded_len, truncate_with_byte_notice,
+    MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, clamp_output_to_bytes, fit_sections,
+    json_string_encoded_len, truncate_with_byte_notice,
 };
 
 pub(crate) fn corrupted_edits_error(items: &[CorruptedItem], max_bytes: usize) -> ToolOutput {
@@ -39,8 +39,7 @@ pub(crate) fn format_error_bullets_within_bytes(
         return truncate_with_byte_notice(&full, max_bytes);
     }
     let bullets: Vec<String> = errors.iter().map(|e| format!("- {e}")).collect();
-    let fitted =
-        fit_sections_to_byte_budget(&bullets, avail_bytes, avail_bytes, "\n", TruncateMode::Head);
+    let fitted = fit_sections(&bullets, avail_bytes, avail_bytes, "\n");
     let assembled = format!("{heading_prefix}{fitted}");
     if assembled.len() <= max_bytes {
         assembled
