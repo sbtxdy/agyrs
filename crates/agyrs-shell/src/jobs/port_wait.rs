@@ -101,57 +101,35 @@ pub async fn wait_for_port(
     tokio::pin!(port_fut);
     tokio::pin!(abort_fut);
 
-    enum FirstDone {
-        Port(PortWaitOutcome),
-        Abort(crate::jobs::text_wait::TextWaitOutcome),
-    }
-
-    let first = tokio::select! {
-        p = &mut port_fut => FirstDone::Port(p),
-        a = &mut abort_fut => FirstDone::Abort(a),
+    let (mut port_out, abort_out) = tokio::select! {
+        port = &mut port_fut => {
+            child_cancel.cancel();
+            (port, abort_fut.await)
+        }
+        abort = &mut abort_fut => {
+            // A timeout or truncated log still lets the port probe finish.
+            if abort.matched.is_some() {
+                child_cancel.cancel();
+            }
+            (port_fut.await, abort)
+        }
     };
 
-    match first {
-        FirstDone::Port(mut port_out) => {
-            child_cancel.cancel();
-            let abort_out = abort_fut.await;
-            if let Some(fail_match) = abort_out.matched {
-                return PortWaitOutcome::aborted(spec.port, fail_match, abort_out.wait_reason);
-            }
-            if matches!(port_out.wait_reason, "timeout" | "cancelled") {
-                port_out.search_resume = abort_out.search_resume;
-                return port_out;
-            }
-            if abort_out.wait_reason != "log_truncated"
-                && matches!(port_out.wait_reason, "listening" | "exited")
-                && let Some((fail_match, reason)) =
-                    drain_buffered_abort_after(job, spec, opts, abort_out.search_resume.as_ref())
-            {
-                return PortWaitOutcome::aborted(spec.port, fail_match, reason);
-            }
-            port_out
-        }
-        FirstDone::Abort(abort_out) => {
-            if let Some(fail_match) = abort_out.matched {
-                child_cancel.cancel();
-                let _ = port_fut.await;
-                return PortWaitOutcome::aborted(spec.port, fail_match, abort_out.wait_reason);
-            }
-            let mut port_out = port_fut.await;
-            if matches!(port_out.wait_reason, "timeout" | "cancelled") {
-                port_out.search_resume = abort_out.search_resume;
-                return port_out;
-            }
-            if abort_out.wait_reason != "log_truncated"
-                && matches!(port_out.wait_reason, "listening" | "exited")
-                && let Some((fail_match, reason)) =
-                    drain_buffered_abort_after(job, spec, opts, abort_out.search_resume.as_ref())
-            {
-                return PortWaitOutcome::aborted(spec.port, fail_match, reason);
-            }
-            port_out
-        }
+    if let Some(fail_match) = abort_out.matched {
+        return PortWaitOutcome::aborted(spec.port, fail_match, abort_out.wait_reason);
     }
+    if matches!(port_out.wait_reason, "timeout" | "cancelled") {
+        port_out.search_resume = abort_out.search_resume;
+        return port_out;
+    }
+    if abort_out.wait_reason != "log_truncated"
+        && matches!(port_out.wait_reason, "listening" | "exited")
+        && let Some((fail_match, reason)) =
+            drain_buffered_abort_after(job, spec, opts, abort_out.search_resume.as_ref())
+    {
+        return PortWaitOutcome::aborted(spec.port, fail_match, reason);
+    }
+    port_out
 }
 
 fn drain_buffered_abort_after(
