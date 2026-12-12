@@ -10,7 +10,9 @@
 //!
 //! Raw `OutputChannel` buffers are never mutated, so `strip_ansi: false` remains strictly lossless.
 
-use crate::output::ansi::{AnsiMode, AnsiState, has_ansi_introducer, strip_ansi_streaming};
+use crate::output::ansi::{
+    AnsiMode, AnsiState, find_ansi_introducer, has_ansi_introducer, scan_osc, strip_ansi_streaming,
+};
 use crate::output::sanitize::{collapse_bare_cr, has_bare_cr};
 use std::borrow::Cow;
 
@@ -267,73 +269,19 @@ fn render_single_cursor_line(line: &str, state: &mut AnsiState, out: &mut String
     while i < len {
         match mode {
             AnsiMode::Normal => {
-                let start = i;
-                while i < len {
-                    let b = bytes[i];
-                    if b == 0x1B {
-                        break;
-                    }
-                    if b == 0xC2 && matches!(bytes.get(i + 1), Some(0x9B | 0x9D)) {
-                        break;
-                    }
-                    i += 1;
+                let Some((start, next, next_mode)) = find_ansi_introducer(bytes, i) else {
+                    buf.write_str(&line[i..]);
+                    break;
+                };
+                buf.write_str(&line[i..start]);
+                if next_mode == AnsiMode::Csi {
+                    csi_params.clear();
                 }
-                if i > start {
-                    buf.write_str(&line[start..i]);
-                }
-                if i < len {
-                    if bytes[i] == 0x1B {
-                        mode = AnsiMode::Escape;
-                        i += 1;
-                    } else if bytes[i] == 0xC2 && bytes.get(i + 1) == Some(&0x9B) {
-                        mode = AnsiMode::Csi;
-                        csi_params.clear();
-                        i += 2;
-                    } else if bytes[i] == 0xC2 && bytes.get(i + 1) == Some(&0x9D) {
-                        mode = AnsiMode::Osc;
-                        i += 2;
-                    }
-                }
+                mode = next_mode;
+                i = next;
             }
-            AnsiMode::Osc => {
-                if let Some(rel) = memchr::memchr3(0x07, 0x1B, 0xC2, &bytes[i..]) {
-                    let idx = i + rel;
-                    match bytes[idx] {
-                        0x07 => {
-                            mode = AnsiMode::Normal;
-                            i = idx + 1;
-                        }
-                        0x1B => {
-                            mode = AnsiMode::OscEscape;
-                            i = idx + 1;
-                        }
-                        _ => {
-                            if bytes.get(idx + 1) == Some(&0x9C) {
-                                mode = AnsiMode::Normal;
-                                i = idx + 2;
-                            } else {
-                                i = idx + 1;
-                            }
-                        }
-                    }
-                } else {
-                    i = len;
-                }
-            }
-            AnsiMode::OscEscape => {
-                let b = bytes[i];
-                if b == b'\\' || b == 0x07 {
-                    mode = AnsiMode::Normal;
-                    i += 1;
-                } else if b == 0xC2 && bytes.get(i + 1) == Some(&0x9C) {
-                    mode = AnsiMode::Normal;
-                    i += 2;
-                } else if b == 0x1B {
-                    i += 1;
-                } else {
-                    mode = AnsiMode::Osc;
-                    i += 1;
-                }
+            AnsiMode::Osc | AnsiMode::OscEscape => {
+                (i, mode) = scan_osc(bytes, i, mode);
             }
             AnsiMode::Escape => {
                 let b = bytes[i];

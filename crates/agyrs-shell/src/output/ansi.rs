@@ -91,7 +91,10 @@ pub fn has_ansi_introducer(input: &str) -> bool {
 }
 
 #[inline]
-fn find_ansi_introducer(bytes: &[u8], mut pos: usize) -> Option<(usize, usize, AnsiMode)> {
+pub(super) fn find_ansi_introducer(
+    bytes: &[u8],
+    mut pos: usize,
+) -> Option<(usize, usize, AnsiMode)> {
     while pos < bytes.len() {
         let rel = memchr::memchr2(0x1B, 0xC2, &bytes[pos..])?;
         let idx = pos + rel;
@@ -127,6 +130,28 @@ fn introducer_at(bytes: &[u8], idx: usize) -> Option<(usize, AnsiMode)> {
     }
 }
 
+/// Consume an OSC through BEL, ESC + backslash, or C1 ST. A trailing ESC carries
+/// over to the next chunk so its first backslash can still close the sequence.
+pub(super) fn scan_osc(bytes: &[u8], mut i: usize, mut mode: AnsiMode) -> (usize, AnsiMode) {
+    while i < bytes.len() {
+        if mode == AnsiMode::Osc {
+            let Some(skip) = memchr::memchr3(0x07, 0x1B, 0xC2, &bytes[i..]) else {
+                return (bytes.len(), AnsiMode::Osc);
+            };
+            i += skip;
+        }
+        match bytes[i] {
+            0x07 => return (i + 1, AnsiMode::Normal),
+            b'\\' if mode == AnsiMode::OscEscape => return (i + 1, AnsiMode::Normal),
+            0xC2 if bytes.get(i + 1) == Some(&0x9C) => return (i + 2, AnsiMode::Normal),
+            0x1B => mode = AnsiMode::OscEscape,
+            _ => mode = AnsiMode::Osc,
+        }
+        i += 1;
+    }
+    (i, mode)
+}
+
 /// Scan `input`, updating `state` and invoking `append(start, end)` for each visible UTF-8 byte span.
 pub fn scan_ansi<F>(input: &str, state: &mut AnsiState, mut append: F)
 where
@@ -151,46 +176,8 @@ where
                     i = len;
                 }
             }
-            AnsiMode::Osc => {
-                // Skip straight to BEL (0x07), ESC (0x1B), or C1 ST lead byte (0xC2 followed by 0x9C).
-                if let Some(rel) = memchr::memchr3(0x07, 0x1B, 0xC2, &bytes[i..]) {
-                    let idx = i + rel;
-                    match bytes[idx] {
-                        0x07 => {
-                            mode = AnsiMode::Normal;
-                            i = idx + 1;
-                        }
-                        0x1B => {
-                            mode = AnsiMode::OscEscape;
-                            i = idx + 1;
-                        }
-                        _ => {
-                            if bytes.get(idx + 1) == Some(&0x9C) {
-                                mode = AnsiMode::Normal;
-                                i = idx + 2;
-                            } else {
-                                i = idx + 1;
-                            }
-                        }
-                    }
-                } else {
-                    i = len;
-                }
-            }
-            AnsiMode::OscEscape => {
-                let b = bytes[i];
-                if b == b'\\' || b == 0x07 {
-                    mode = AnsiMode::Normal;
-                    i += 1;
-                } else if b == 0xC2 && bytes.get(i + 1) == Some(&0x9C) {
-                    mode = AnsiMode::Normal;
-                    i += 2;
-                } else if b == 0x1B {
-                    i += 1;
-                } else {
-                    mode = AnsiMode::Osc;
-                    i += 1;
-                }
+            AnsiMode::Osc | AnsiMode::OscEscape => {
+                (i, mode) = scan_osc(bytes, i, mode);
             }
             AnsiMode::Escape | AnsiMode::Csi => {
                 let is_esc = mode == AnsiMode::Escape;
@@ -260,56 +247,11 @@ pub(crate) fn strip_ansi_block_line_aligned(input: &str, out: &mut String) -> bo
                     i = len;
                 }
             }
-            AnsiMode::Osc => {
-                if let Some(rel) = memchr::memchr3(0x07, 0x1B, 0xC2, &bytes[i..]) {
-                    let idx = i + rel;
-                    match bytes[idx] {
-                        0x07 => {
-                            if memchr::memchr(b'\n', &bytes[osc_start..idx]).is_some() {
-                                return false;
-                            }
-                            mode = AnsiMode::Normal;
-                            i = idx + 1;
-                        }
-                        0x1B => {
-                            mode = AnsiMode::OscEscape;
-                            i = idx + 1;
-                        }
-                        _ => {
-                            if bytes.get(idx + 1) == Some(&0x9C) {
-                                if memchr::memchr(b'\n', &bytes[osc_start..idx]).is_some() {
-                                    return false;
-                                }
-                                mode = AnsiMode::Normal;
-                                i = idx + 2;
-                            } else {
-                                i = idx + 1;
-                            }
-                        }
-                    }
-                } else {
+            AnsiMode::Osc | AnsiMode::OscEscape => {
+                (i, mode) = scan_osc(bytes, i, mode);
+                if mode != AnsiMode::Normal || memchr::memchr(b'\n', &bytes[osc_start..i]).is_some()
+                {
                     return false;
-                }
-            }
-            AnsiMode::OscEscape => {
-                let b = bytes[i];
-                if b == b'\\' || b == 0x07 {
-                    if memchr::memchr(b'\n', &bytes[osc_start..i]).is_some() {
-                        return false;
-                    }
-                    mode = AnsiMode::Normal;
-                    i += 1;
-                } else if b == 0xC2 && bytes.get(i + 1) == Some(&0x9C) {
-                    if memchr::memchr(b'\n', &bytes[osc_start..i]).is_some() {
-                        return false;
-                    }
-                    mode = AnsiMode::Normal;
-                    i += 2;
-                } else if b == 0x1B {
-                    i += 1;
-                } else {
-                    mode = AnsiMode::Osc;
-                    i += 1;
                 }
             }
             AnsiMode::Escape | AnsiMode::Csi => {
