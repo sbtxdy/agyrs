@@ -139,6 +139,7 @@ pub(super) async fn run_diagnostics_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agyrs_core::limits::resolve_inline_max_bytes;
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
@@ -169,7 +170,10 @@ mod tests {
             panic!("expected Ready");
         };
         assert_eq!(parsed.payload.get("max_chars"), Some(&json!(16000)));
-        assert_eq!(parsed.cfg.inline_max_bytes, 16_000);
+        assert_eq!(
+            parsed.cfg.inline_max_bytes,
+            resolve_inline_max_bytes(None).max(16_000)
+        );
         assert_eq!(parsed.payload.get("severity"), Some(&json!("error")));
 
         let PrepareDiagnosticsOutcome::Ready(explicit_bytes) = prepare_diagnostics_cli(
