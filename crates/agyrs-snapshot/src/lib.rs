@@ -109,7 +109,7 @@ async fn collect_project_and_tree(
         tokio::task::spawn_blocking(move || {
             let mut scan = tree::scan_workspace_entries(&dir, deadline);
             let entries = tree::sorted_top_entries(&scan);
-            if scan.read_ok && std::time::Instant::now() < deadline {
+            if scan.is_ready() && std::time::Instant::now() < deadline {
                 let mut subdirs = manifest::collect_manifest_subdir_names(&scan);
                 subdirs.extend(tree::tree_subdir_names(&entries));
                 tree::prefetch_subdirs_parallel(&dir, &mut scan, subdirs, deadline);

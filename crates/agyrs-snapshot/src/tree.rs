@@ -38,9 +38,17 @@ pub(crate) struct TopEntry {
     pub(crate) is_dir: bool,
 }
 
+#[derive(Default)]
+enum RootScanStatus {
+    Ready,
+    #[default]
+    Unreadable,
+    TimedOut,
+}
+
+#[derive(Default)]
 pub(crate) struct WorkspaceDirScan {
-    pub(crate) read_ok: bool,
-    pub(crate) timed_out_root: bool,
+    status: RootScanStatus,
     pub(crate) root_ignore: Option<RootIgnore>,
     pub(crate) top_files: Vec<String>,
     pub(crate) top_dirs: Vec<String>,
@@ -48,6 +56,12 @@ pub(crate) struct WorkspaceDirScan {
     pub(crate) subdir_files: HashMap<String, HashSet<String>>,
     pub(crate) subdir_entries: HashMap<String, Vec<TopEntry>>,
     pub(crate) unreadable_subdirs: HashSet<String>,
+}
+
+impl WorkspaceDirScan {
+    pub(crate) fn is_ready(&self) -> bool {
+        matches!(self.status, RootScanStatus::Ready)
+    }
 }
 
 struct ScannedTreeEntry {
@@ -209,30 +223,13 @@ fn build_child_tree_entry(
 pub(crate) fn scan_workspace_entries(workspace_dir: &Path, deadline: Instant) -> WorkspaceDirScan {
     if Instant::now() >= deadline {
         return WorkspaceDirScan {
-            read_ok: false,
-            timed_out_root: true,
-            root_ignore: None,
-            top_files: Vec::new(),
-            top_dirs: Vec::new(),
-            top_rule_file_sizes: HashMap::new(),
-            subdir_files: HashMap::new(),
-            subdir_entries: HashMap::new(),
-            unreadable_subdirs: HashSet::new(),
+            status: RootScanStatus::TimedOut,
+            ..Default::default()
         };
     }
 
     let Ok(read_dir) = std::fs::read_dir(workspace_dir) else {
-        return WorkspaceDirScan {
-            read_ok: false,
-            timed_out_root: false,
-            root_ignore: None,
-            top_files: Vec::new(),
-            top_dirs: Vec::new(),
-            top_rule_file_sizes: HashMap::new(),
-            subdir_files: HashMap::new(),
-            subdir_entries: HashMap::new(),
-            unreadable_subdirs: HashSet::new(),
-        };
+        return WorkspaceDirScan::default();
     };
 
     let mut top_files = Vec::new();
@@ -271,15 +268,12 @@ pub(crate) fn scan_workspace_entries(workspace_dir: &Path, deadline: Instant) ->
     }
 
     WorkspaceDirScan {
-        read_ok: true,
-        timed_out_root: false,
+        status: RootScanStatus::Ready,
         root_ignore,
         top_files,
         top_dirs,
         top_rule_file_sizes,
-        subdir_files: HashMap::new(),
-        subdir_entries: HashMap::new(),
-        unreadable_subdirs: HashSet::new(),
+        ..Default::default()
     }
 }
 
@@ -438,11 +432,12 @@ pub(crate) fn format_two_level_tree_from_scan(
     filtered_top: &[TopEntry],
     deadline: Instant,
 ) -> Option<String> {
-    if scan.timed_out_root {
-        return Some("Layout (2 levels):\n  ... (scan timed out)".to_string());
-    }
-    if !scan.read_ok {
-        return None;
+    match scan.status {
+        RootScanStatus::TimedOut => {
+            return Some("Layout (2 levels):\n  ... (scan timed out)".to_string());
+        }
+        RootScanStatus::Unreadable => return None,
+        RootScanStatus::Ready => {}
     }
 
     let total_top = filtered_top.len();
@@ -541,4 +536,24 @@ pub(crate) fn format_two_level_tree_from_scan(
     } else {
         Some(format!("Layout (2 levels):\n{}", lines.join("\n")))
     }
+}
+
+#[test]
+fn unreadable_root_omits_layout_but_expired_scan_reports_timeout() {
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    let unreadable = scan_workspace_entries(&file, deadline);
+    assert!(!unreadable.is_ready());
+    assert_eq!(
+        format_two_level_tree_from_scan(&file, &unreadable, &[], deadline),
+        None
+    );
+
+    let expired = Instant::now();
+    let timed_out = scan_workspace_entries(&file, expired);
+    assert!(!timed_out.is_ready());
+    assert_eq!(
+        format_two_level_tree_from_scan(&file, &timed_out, &[], expired).as_deref(),
+        Some("Layout (2 levels):\n  ... (scan timed out)")
+    );
 }

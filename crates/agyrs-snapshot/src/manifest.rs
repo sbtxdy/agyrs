@@ -209,7 +209,7 @@ fn collect_key_docs_summary(top_files: &[String]) -> Option<String> {
 }
 
 pub(crate) fn collect_manifest_subdir_names(scan: &WorkspaceDirScan) -> Vec<String> {
-    if !scan.read_ok || scan.top_dirs.is_empty() {
+    if !scan.is_ready() || scan.top_dirs.is_empty() {
         return Vec::new();
     }
     let mut subdirs: Vec<String> = scan
@@ -247,7 +247,7 @@ pub(crate) fn build_manifest_summary_from_scan(
     let mut root_hints = detect_manifests_in_dir(
         workspace_dir,
         "",
-        if scan.read_ok {
+        if scan.is_ready() {
             Some(&known_files)
         } else {
             None
