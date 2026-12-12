@@ -83,7 +83,7 @@ pub(super) fn check_native_policy(
     )
 }
 
-pub(super) fn check_command_policy(
+pub(in crate::session) fn check_command_policy(
     command: &str,
     runtime: Runtime,
     cwd: &Path,
@@ -222,6 +222,41 @@ fn check_segment_tokens(
     }
     let cmd = command_stem(&tokens[idx].text);
     let args = &tokens[idx + 1..];
+    if matches!(cmd.as_str(), "iex" | "invoke-expression") {
+        return Err("dynamic PowerShell Invoke-Expression".into());
+    }
+    if cmd == "find" {
+        let mut rest = args;
+        while let Some((flag, tail)) = rest.split_first() {
+            rest = tail;
+            match flag.text.as_str() {
+                "-delete" => return Err("find deletion".into()),
+                "-exec" | "-execdir" | "-ok" | "-okdir" => {
+                    let end = rest
+                        .iter()
+                        .position(|arg| matches!(arg.text.as_str(), ";" | "+"))
+                        .unwrap_or(rest.len());
+                    let nested = &rest[..end];
+                    if depth >= MAX_SHELL_NESTING_DEPTH
+                        || nested.first().is_none_or(|arg| arg.text.contains("{}"))
+                    {
+                        return Err("dynamic or deeply nested find command".into());
+                    }
+                    check_segment_tokens(nested, cwd, protected, depth + 1)?;
+                    if !PRINT_OR_SEARCH.contains(&command_stem(&nested[0].text).as_str()) {
+                        return Err("find command with dynamic targets".into());
+                    }
+                    rest = &rest[end..];
+                }
+                "-fprint" | "-fprint0" | "-fprintf" | "-fls" => {
+                    if let Some(path) = rest.first() {
+                        check_protected_target(&path.text, cwd, protected, "find")?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     if cmd == "eval" {
         if args
             .iter()

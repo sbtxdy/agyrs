@@ -14,6 +14,28 @@ use std::io;
 use std::path::Path;
 
 #[test]
+fn unclaimed_commit_result_still_invalidates_resident_cache_once() {
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::sync::OnceLock;
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let dir = TestDir::new("dropped-commit-notice");
+    let notice = || crate::MutationNotice {
+        engine,
+        paths: vec![dir.path().join("before.rs"), dir.path().join("after.rs")],
+    };
+    engine.put_diff_cache("commit".into(), "before".into());
+    drop(notice());
+    assert!(engine.get_diff_cache("commit").is_none());
+    let mut normal = notice();
+    assert_eq!(normal.notify().len(), 2);
+    engine.put_diff_cache("commit".into(), "after".into());
+    drop(normal);
+    assert!(engine.get_diff_cache("commit").is_some());
+}
+
+#[test]
 fn cas_conflict_detection_blocks_stale_disk_writes() {
     let dir = TestDir::new("cas");
     let file = dir.path().join("state.txt");

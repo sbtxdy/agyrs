@@ -269,6 +269,7 @@ pub fn build_child_env_from(
     let mut raw_path_values: Vec<&str> = Vec::new();
     let mut scrubbed_credentials: Vec<String> = Vec::new();
     let mut scrubbed_seen: HashSet<String> = HashSet::new();
+    let mut host_only = Vec::new();
 
     for (k, v) in host_vars {
         let upper = k.to_ascii_uppercase();
@@ -283,10 +284,15 @@ pub fn build_child_env_from(
         {
             continue;
         }
-        if scrub_enabled
-            && !preserve_set.contains(&upper)
-            && (is_credential_name(k) || has_url_credentials(v))
+        let reserved = upper.starts_with("ANTIGRAVITY_");
+        if reserved
+            || (scrub_enabled
+                && !preserve_set.contains(&upper)
+                && (is_credential_name(k) || has_url_credentials(v)))
         {
+            if reserved {
+                host_only.push((k, v));
+            }
             if scrubbed_seen.insert(upper) {
                 scrubbed_credentials.push(k.clone());
             }
@@ -379,7 +385,10 @@ pub fn build_child_env_from(
 
     let mut seen_secrets: HashSet<String> = HashSet::new();
     let mut secret_values: Vec<String> = Vec::new();
-    for (k, v) in &table.vars {
+    for (k, v) in host_only
+        .into_iter()
+        .chain(table.vars.iter().map(|(key, value)| (key, value)))
+    {
         if v.len() >= 8
             && (is_credential_name(k) || has_url_credentials(v))
             && seen_secrets.insert(v.clone())

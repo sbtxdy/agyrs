@@ -3,7 +3,7 @@
 //! Windows native switch advice, and unified session failure auditing.
 
 mod native;
-mod policy;
+pub(super) mod policy;
 mod policy_inline;
 mod policy_rules;
 mod policy_subshell;

@@ -157,15 +157,16 @@ fn find_json_string_end(bytes: &[u8], start_quote: usize) -> Option<usize> {
     None
 }
 
-struct TruncatedHookFields {
+pub(super) struct TruncatedHookFields {
+    pub(super) tool_name: Option<String>,
     conversation_id: Option<String>,
     tool_call_id: Option<String>,
     cwd: Option<String>,
     workspace_paths: Vec<String>,
-    target_path: String,
+    target_path: Option<String>,
 }
 
-fn scan_truncated_hook_payload(trimmed: &str) -> Option<TruncatedHookFields> {
+pub(super) fn scan_truncated_hook_payload(trimmed: &str) -> Option<TruncatedHookFields> {
     if !trimmed.starts_with('{') {
         return None;
     }
@@ -183,6 +184,7 @@ fn scan_truncated_hook_payload(trimmed: &str) -> Option<TruncatedHookFields> {
     let mut cwd: Option<String> = None;
     let mut workspace_paths: Vec<String> = Vec::new();
     let mut in_tool_call = false;
+    let mut tool_name = None;
     let mut conversation_id = None;
     let mut tool_call_id = None;
     let mut found_keys: [Option<String>; 6] = [None, None, None, None, None, None];
@@ -254,9 +256,11 @@ fn scan_truncated_hook_payload(trimmed: &str) -> Option<TruncatedHookFields> {
                         && ((depth == 1
                             && matches!(
                                 key.as_str(),
-                                "conversationId" | "conversation_id" | "cwd"
+                                "conversationId" | "conversation_id" | "cwd" | "tool_name"
                             ))
-                            || (in_tool_call && depth == 2 && key == "id"))
+                            || (in_tool_call
+                                && depth == 2
+                                && matches!(key.as_str(), "id" | "name")))
                     {
                         let Some(vend) = find_json_string_end(bytes, pos) else {
                             break;
@@ -266,6 +270,10 @@ fn scan_truncated_hook_payload(trimmed: &str) -> Option<TruncatedHookFields> {
                             && !decoded.trim().is_empty()
                         {
                             match key.as_str() {
+                                "name" => tool_name = Some(decoded.trim().to_owned()),
+                                "tool_name" => {
+                                    tool_name.get_or_insert_with(|| decoded.trim().to_owned());
+                                }
                                 "id" => tool_call_id = Some(decoded.trim().to_owned()),
                                 "cwd" => {
                                     cwd.get_or_insert(decoded);
@@ -330,13 +338,13 @@ fn scan_truncated_hook_payload(trimmed: &str) -> Option<TruncatedHookFields> {
         }
     }
 
-    let target_path = found_keys.into_iter().flatten().next()?;
     Some(TruncatedHookFields {
+        tool_name,
         conversation_id,
         tool_call_id,
         cwd,
         workspace_paths,
-        target_path,
+        target_path: found_keys.into_iter().flatten().next(),
     })
 }
 
@@ -504,9 +512,14 @@ pub(crate) fn resolve_hook_post_tool_target(input: &str) -> Option<(PathBuf, Pat
 }
 
 pub(crate) fn resolve_truncated_post_tool(trimmed: &str) -> Option<ResolvedHookContext> {
-    let scanned = scan_truncated_hook_payload(trimmed)?;
+    resolve_truncated_context(scan_truncated_hook_payload(trimmed)?)
+}
+
+pub(super) fn resolve_truncated_context(
+    scanned: TruncatedHookFields,
+) -> Option<ResolvedHookContext> {
     resolve_hook_context(
-        &scanned.target_path,
+        scanned.target_path.as_deref()?,
         scanned.cwd.as_deref(),
         &scanned.workspace_paths,
         scanned.conversation_id,
@@ -609,7 +622,8 @@ mod proptests {
             let scanned = scan_truncated_hook_payload(truncated)
                 .expect("truncated payload after Path must recover hook metadata");
             let parsed: Value = serde_json::from_str(&full_json).expect("valid full json");
-            prop_assert_eq!(Some(scanned.target_path.as_str()), extract_hook_target_path(&parsed));
+            prop_assert_eq!(scanned.target_path.as_deref(), extract_hook_target_path(&parsed));
+            prop_assert_eq!(scanned.tool_name.as_deref(), extract_hook_tool_name(&parsed));
             prop_assert_eq!(scanned.conversation_id, extract_hook_conversation_id(&parsed));
             prop_assert_eq!(scanned.tool_call_id.as_deref(), extract_hook_tool_call_id(&parsed));
         }

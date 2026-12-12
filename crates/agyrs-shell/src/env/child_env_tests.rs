@@ -75,6 +75,25 @@ fn enforces_non_interactive_overrides_defaults_and_omissions() {
 }
 
 #[test]
+fn host_only_variables_are_not_inherited_even_when_preserved() {
+    for scrub in ["0", "1"] {
+        let built = build_child_env_from(
+            &[
+                pair("AGYRS_SHELL_SCRUB_ENV", scrub),
+                pair("AGYRS_SHELL_PRESERVE_ENV", "ANTIGRAVITY_TEST"),
+                pair("Antigravity_Test", "host-only"),
+                pair("PROJECT_ANTIGRAVITY_TEST", "project"),
+            ],
+            None,
+            None,
+            false,
+        );
+        assert_eq!(built.get("ANTIGRAVITY_TEST"), None);
+        assert_eq!(built.get("PROJECT_ANTIGRAVITY_TEST"), Some("project"));
+    }
+}
+
+#[test]
 fn scrubs_credentials_only_when_enabled_and_honors_preserve_and_public_names() {
     let host = vec![
         pair("AGYRS_SHELL_SCRUB_ENV", "1"),

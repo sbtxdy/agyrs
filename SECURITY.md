@@ -22,6 +22,8 @@
 - **Audit redaction**: Rotating JSONL audit logs (`%LOCALAPPDATA%\agyrs-shell\audit.jsonl`, 5 MiB rotation) and diagnostic command previews automatically redact PEM private keys, known token prefixes, JWTs, Bearer/Basic headers, URL credentials, and credential-shaped assignments, and omit raw Python inline source.
 - **Process & handle isolation**: Windows child processes are launched via `CreateProcessW` with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (preventing MCP stdio handle leakage), per-command `Job Object` boundaries, and a server-level `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` safeguard. `unsafe` Rust is strictly confined to `crates/agyrs-win32/src/win32/` with RAII handle wrappers and enforced by workspace `unsafe_code = "forbid"` (`#![deny(unsafe_code)]` in `crates/agyrs-win32/src/lib.rs`) + automated `crates/agyrs-shell/tests/architecture.rs` elsewhere.
 
+Windows Shell verification, including post-edit verification, uses the command policy and output redaction settings of `exec`. The Shell environment builder always excludes `ANTIGRAVITY_*`, regardless of the scrub and preserve settings. A truncated pre-edit Hook checks the recovered path or rejects the request if no target can be established. These checks are not a sandbox.
+
 ## Supported Versions
 
 | Version | Supported |

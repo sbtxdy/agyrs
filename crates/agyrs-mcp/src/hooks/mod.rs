@@ -329,19 +329,42 @@ fn drain_notices(state_dir: &Path, conv_hash: &str) -> Vec<String> {
 
 pub(crate) fn run_hook_pre_tool_sync(raw: &str, state_dir_override: Option<&Path>) -> String {
     let trimmed = raw.trim_start_matches('\u{feff}').trim();
-    if trimmed.is_empty() {
-        return ALLOW_JSON.to_string();
-    }
-    let Ok(payload) = serde_json::from_str::<Value>(trimmed) else {
-        return ALLOW_JSON.to_string();
-    };
-    if let Some(tool_name) = extract_hook_tool_name(&payload)
-        && !PRE_TOOL_GUARDED_TOOLS.contains(&tool_name)
-    {
-        return ALLOW_JSON.to_string();
-    }
-    let Some(ctx) = resolve_hook_context_from_value(&payload) else {
-        return ALLOW_JSON.to_string();
+    let ctx = match serde_json::from_str::<Value>(trimmed) {
+        Ok(payload) => {
+            if let Some(tool_name) = extract_hook_tool_name(&payload)
+                && !PRE_TOOL_GUARDED_TOOLS.contains(&tool_name)
+            {
+                return ALLOW_JSON.to_string();
+            }
+            let Some(ctx) = resolve_hook_context_from_value(&payload) else {
+                return ALLOW_JSON.to_string();
+            };
+            ctx
+        }
+        Err(error) => {
+            let fields = payload::scan_truncated_hook_payload(trimmed);
+            let name = fields
+                .as_ref()
+                .and_then(|fields| fields.tool_name.as_deref());
+            if name.is_some_and(|name| !PRE_TOOL_GUARDED_TOOLS.contains(&name)) {
+                return ALLOW_JSON.to_string();
+            }
+            let guarded = name.is_some();
+            if let Some(ctx) = fields.and_then(payload::resolve_truncated_context) {
+                ctx
+            } else if guarded
+                || raw.len() >= HOOK_TOOL_STDIN_CAP
+                || (!trimmed.is_empty() && error.is_eof())
+            {
+                return json!({
+                    "decision": "deny",
+                    "reason": "Incomplete edit request: cannot verify the target. Retry with a smaller edit."
+                })
+                .to_string();
+            } else {
+                return ALLOW_JSON.to_string();
+            }
+        }
     };
 
     let state_dir = resolve_safe_hook_state_dir(Some(&ctx.ws_root), state_dir_override);
@@ -929,6 +952,50 @@ mod tests {
         assert_eq!(
             run_hook_pre_tool_sync("{bad json", Some(&state)),
             ALLOW_JSON
+        );
+    }
+
+    #[test]
+    fn truncated_pre_tool_applies_policy_and_rejects_missing_targets() {
+        let sb = HookSandbox::new("pre-truncated");
+        let state = sb.0.join("state");
+        let workspace = sb.0.join("repo");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&state).unwrap();
+        let frozen = workspace.join("frozen");
+        fs::create_dir_all(&frozen).unwrap();
+        let policy = state.join(format!("policy-{}.json", short_path_hash(&workspace)));
+        write_json_atomic(&policy, &vec![frozen]).unwrap();
+        for prefix in [
+            r#"{"toolCall":{"name":"read_file","args":{"Path":".git/config","text":""#,
+            r#"{"tool_name":"read_file","args":{"text":""#,
+        ] {
+            assert_eq!(run_hook_pre_tool_sync(prefix, Some(&state)), ALLOW_JSON);
+        }
+        for (path, decision) in [
+            (".git/config", "deny"),
+            ("frozen/spec.md", "deny"),
+            ("source.rs", "allow"),
+        ] {
+            let prefix = format!(
+                r#"{{"cwd":{},"toolCall":{{"name":"write_file","args":{{"path":"{path}","content":"unfinished"#,
+                json!(workspace)
+            );
+            let response = run_hook_pre_tool_sync(&prefix, Some(&state));
+            assert_eq!(
+                serde_json::from_str::<Value>(&response).unwrap()["decision"],
+                decision
+            );
+        }
+        let mut missing = String::from(r#"{"toolCall":{"name":"write_file","args":{"content":""#);
+        missing.extend(std::iter::repeat_n(
+            'a',
+            HOOK_TOOL_STDIN_CAP - missing.len(),
+        ));
+        let response = run_hook_pre_tool_sync(&missing, Some(&state));
+        assert_eq!(
+            serde_json::from_str::<Value>(&response).unwrap()["decision"],
+            "deny"
         );
     }
 

@@ -293,6 +293,34 @@ fn check_git_config_entry(entry: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn read_only_git_config(args: &[SegToken]) -> bool {
+    let mut operands = 0;
+    let mut read_mode = false;
+    let mut tokens = args.iter().enumerate();
+    while let Some((index, token)) = tokens.next() {
+        match token.text.as_str() {
+            "get" | "list" if index == 0 => read_mode = true,
+            "-f" | "--file" | "--blob" | "--type" | "--default" | "--value" => {
+                if tokens.next().is_none() {
+                    return false;
+                }
+            }
+            "--get" | "--get-all" | "--get-regexp" | "--get-urlmatch" | "--list" | "-l" => {
+                read_mode = true;
+            }
+            "--global" | "--system" | "--local" | "--worktree" | "--show-origin"
+            | "--show-scope" | "--name-only" | "--includes" | "--no-includes" | "-z" | "--null"
+            | "--bool" | "--int" | "--path" | "--all" | "--regexp" => {}
+            flag if ["--type=", "--file=", "--blob=", "--default=", "--value="]
+                .iter()
+                .any(|prefix| flag.starts_with(prefix)) => {}
+            flag if flag.starts_with('-') => return false,
+            _ => operands += 1,
+        }
+    }
+    read_mode || operands == 1
+}
+
 pub(super) fn check_git_rules(cmd: &str, args: &[SegToken]) -> Result<(), String> {
     if cmd != "git" {
         return Ok(());
@@ -333,6 +361,31 @@ pub(super) fn check_git_rules(cmd: &str, args: &[SegToken]) -> Result<(), String
     let rest = &args[i + 1..];
     match sub {
         "push" | "filter-branch" | "filter-repo" => Err(format!("git {sub}")),
+        "config" if !read_only_git_config(rest) => Err("git config mutation".into()),
+        "branch"
+            if rest.iter().any(|arg| arg.text == "-D")
+                || (has_posix_flag(rest, 'd', "--delete")
+                    && has_posix_flag(rest, 'f', "--force")) =>
+        {
+            Err("git branch force deletion".into())
+        }
+        "stash"
+            if rest
+                .first()
+                .is_some_and(|arg| matches!(arg.text.as_str(), "drop" | "clear")) =>
+        {
+            Err("git stash deletion".into())
+        }
+        "checkout" | "restore"
+            if rest
+                .iter()
+                .any(|arg| matches!(arg.text.as_str(), "." | "./" | ":/"))
+                && !(sub == "restore"
+                    && has_posix_flag(rest, 'S', "--staged")
+                    && !has_posix_flag(rest, 'W', "--worktree")) =>
+        {
+            Err(format!("git {sub} entire working tree"))
+        }
         "reset" if rest.iter().any(|t| t.text == "--hard") => Err("git reset --hard".into()),
         "clean" => {
             let mut j = 0usize;

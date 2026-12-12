@@ -1,16 +1,18 @@
 //! Deadline-bound verification on an independent slot, sharing the session's job objects and log registry.
 
-use crate::audit::AuditRecord;
+use crate::audit::{AuditRecord, redact_output_text};
 use crate::env::{DetectError, build_child_env, detect_bash, detect_pwsh, detect_python};
 use crate::exec::{ExecOptions, KillReason, LaunchRequest, Runtime, launch_with_interpreter};
 use crate::jobs::{JobMode, JobRegistration, JobRegistry, RetainedLogRegistration};
 use crate::output::{ChannelConfig, OutputChannel, StreamEncoding, decode_bytes};
+use crate::session::admission::policy::check_command_policy;
 use crate::session::admission::{build_exec_audit, spawn_session_audit};
 use crate::session::semaphore::AcquireError;
 use crate::session::service::{ExecutionService, ensure_server_job_attached, new_audit_id};
 use crate::shared::limits::{
     EXIT_DRAIN_HARD_CAP_MS, KILL_GRACE_MS, MAX_INLINE_VERIFY_STREAM_BYTES,
 };
+use crate::shared::settings::is_redact_output_enabled;
 use crate::shared::tools::ReachableExits;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -234,7 +236,14 @@ impl ExecutionService {
         })
         .await
         {
-            Ok(output) => output,
+            Ok(mut output) => {
+                if is_redact_output_enabled()
+                    && let Some(message) = &mut output.error
+                {
+                    *message = redact_output_text(message, &[]);
+                }
+                output
+            }
             Err(error) => InlineVerifyOutput::failure(error.to_string()),
         }
     }
@@ -262,6 +271,13 @@ impl ExecutionService {
         };
         let deadline = tokio::time::Instant::from_std(req.deadline);
         let runtime = req.runtime.unwrap_or(Runtime::Bash);
+        if let Err(reason) =
+            check_command_policy(&req.command, runtime, &req.cwd, &self.read_only_dirs)
+        {
+            return InlineVerifyOutput::failure(format!(
+                "HOST_APPROVAL_REQUIRED: Verification blocked ({reason}). Use the host approval flow."
+            ));
+        }
         let timeout = req.deadline.saturating_duration_since(Instant::now());
         let detect = async {
             match runtime {
@@ -504,8 +520,12 @@ impl ExecutionService {
         audit.reason = killed_by.map(|r| r.to_string());
         spawn_session_audit(&self.audit_target, audit);
 
-        let (stdout, stdout_truncated) = capture_text(&stdout, cap, decode);
-        let (stderr, stderr_truncated) = capture_text(&stderr, cap, decode);
+        let (mut stdout, stdout_truncated) = capture_text(&stdout, cap, decode);
+        let (mut stderr, stderr_truncated) = capture_text(&stderr, cap, decode);
+        if is_redact_output_enabled() {
+            stdout = redact_output_text(&stdout, &runtime_secret_values);
+            stderr = redact_output_text(&stderr, &runtime_secret_values);
+        }
         let pending_log = if req.retain_log {
             Some(PendingRetainedLog {
                 jobs: Arc::clone(&self.jobs),

@@ -219,7 +219,7 @@ pub struct ExecutionService {
     pub(super) stderr_tap: Option<RawByteTap>,
     one_shot_default: bool,
     reachable_exits: ReachableExits,
-    read_only_dirs: Vec<PathBuf>,
+    pub(super) read_only_dirs: Vec<PathBuf>,
     pub(super) output_compactor: Option<Arc<dyn BuildOutputCompactor>>,
     pub(super) tracked_handles: TrackedHandles,
 }

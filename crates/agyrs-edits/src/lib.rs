@@ -386,6 +386,27 @@ pub(crate) fn handle_commit_write_error(
     output
 }
 
+struct MutationNotice {
+    engine: &'static agyrs_core::workspace::WorkspaceEngine,
+    paths: Vec<std::path::PathBuf>,
+}
+
+impl MutationNotice {
+    fn notify(&mut self) -> Vec<std::path::PathBuf> {
+        let paths = std::mem::take(&mut self.paths);
+        if !paths.is_empty() {
+            self.engine.notify_paths_mutated(&paths);
+        }
+        paths
+    }
+}
+
+impl Drop for MutationNotice {
+    fn drop(&mut self) {
+        self.notify();
+    }
+}
+
 async fn run_transaction(
     request: ApplyEditsRequest,
     base_cwd: &Path,
@@ -538,6 +559,7 @@ async fn run_transaction(
     // parallel temp staging/cleanup, atomic swap, and reverse rollback — executed on a blocking
     // thread so synchronous disk I/O and Windows sharing retry sleeps never stall Tokio workers.
     let mut commit_receipt: Option<CommitReceipt> = None;
+    let mut mutation_notice = None;
     let mut tx = journal::Recorded::empty();
     if !batch.dry_run {
         let pending_verify =
@@ -612,6 +634,16 @@ async fn run_transaction(
                     )
                 })?;
 
+            let notice = workspace_engine.map(|engine| {
+                let mut paths = Vec::with_capacity(active_plans.len());
+                for plan in active_plans.iter().filter(|plan| !plan.is_no_op) {
+                    paths.push(plan.write_target_path.clone());
+                    if let Some(target) = plan.rename_target_path() {
+                        paths.push(target.to_path_buf());
+                    }
+                }
+                MutationNotice { engine, paths }
+            });
             let tx = journal::Recorded::capture_for_scope(
                 &active_plans,
                 &receipt.created_dirs(),
@@ -620,12 +652,13 @@ async fn run_transaction(
                 workspace_engine.is_some(),
                 pending_verify,
             );
-            Ok::<_, ToolOutput>((active_plans, errors, syntax_warnings, receipt, tx))
+            Ok::<_, ToolOutput>((active_plans, errors, syntax_warnings, receipt, tx, notice))
         })
         .await;
 
         match phase2_outcome {
-            Ok(Ok((plans_back, errors_back, warnings_back, receipt, recorded))) => {
+            Ok(Ok((plans_back, errors_back, warnings_back, receipt, recorded, notice))) => {
+                mutation_notice = notice;
                 tx = recorded;
                 active_plans = plans_back;
                 errors = errors_back;
@@ -663,25 +696,10 @@ async fn run_transaction(
         Vec::new()
     };
 
-    let mutated_paths: Vec<std::path::PathBuf> = if !batch.dry_run && workspace_engine.is_some() {
-        let mut paths = Vec::with_capacity(active_plans.len());
-        for plan in &active_plans {
-            if !plan.is_no_op {
-                paths.push(plan.write_target_path.clone());
-                if let Some(target) = plan.rename_target_path() {
-                    paths.push(target.to_path_buf());
-                }
-            }
-        }
-        paths
-    } else {
-        Vec::new()
-    };
-    if let Some(engine) = workspace_engine
-        && !mutated_paths.is_empty()
-    {
-        engine.notify_paths_mutated(&mutated_paths);
-    }
+    let mutated_paths = mutation_notice
+        .as_mut()
+        .map(MutationNotice::notify)
+        .unwrap_or_default();
 
     let summary_lines = format_plan_summary_lines(
         &active_plans,

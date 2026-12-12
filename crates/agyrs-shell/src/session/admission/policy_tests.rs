@@ -5,6 +5,57 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use uuid::Uuid;
 
 #[test]
+fn protects_configuration_and_bulk_operations_but_allows_inspection() {
+    let cwd = std::env::temp_dir();
+    for command in [
+        "iex 'Write-Output test'",
+        "Write-Output example | Invoke-Expression",
+        "Set-Content -Path nested/.GIT/config -Value test",
+        "Set-Content -Path ~/.codex/config.toml -Value test",
+    ] {
+        assert!(check_command_policy(command, Runtime::Pwsh, &cwd, &[]).is_err());
+    }
+    for command in [
+        "echo test > .git/config",
+        "echo test > ~/.aws/config",
+        "echo test > ~/.npmrc",
+        "echo test > ~/.cargo/credentials.toml",
+        "git config --global user.name example",
+        "git config set --system user.name example",
+        "git config --global --unset user.name",
+        "git branch -D example",
+        "git stash drop",
+        "git stash clear",
+        "git checkout -- .",
+        "git restore .",
+        "find . -delete",
+        "find . -execdir rm {} +",
+    ] {
+        assert!(
+            check_command_policy(command, Runtime::Bash, &cwd, &[]).is_err(),
+            "{command}"
+        );
+    }
+    for command in [
+        "git config --system --list",
+        "git config --global user.name",
+        "git config get --global user.name",
+        "git config --show-origin --get user.name",
+        "git config -f .gitmodules --get-regexp path",
+        "git config get --default=auto color.ui",
+        "git stash list",
+        "git restore --staged .",
+        "echo test > .gitignore",
+        "find . -exec echo {} +",
+    ] {
+        assert!(
+            check_command_policy(command, Runtime::Bash, &cwd, &[]).is_ok(),
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn blocks_git_destructive_commands_with_leading_flags_and_allows_safe_subcommands() {
     let cwd = std::env::temp_dir();
     for blocked in [

@@ -6,6 +6,17 @@ use agyrs_core::paths::{
 };
 use std::path::{Path, PathBuf};
 
+const PROTECTED_HOME_PATHS: &[&str] = &[
+    ".gemini/config",
+    ".ssh",
+    ".gitconfig",
+    ".codex",
+    ".aws",
+    ".npmrc",
+    ".cargo/credentials",
+    ".cargo/credentials.toml",
+];
+
 const CONTENT_FLAGS: &[&str] = &[
     "-value",
     "-inputobject",
@@ -120,7 +131,7 @@ pub(super) fn collect_protected_roots(
         }
     }
     if let Some(home) = get_home_dir() {
-        for rel in [".gemini/config", ".ssh", ".gitconfig"] {
+        for rel in PROTECTED_HOME_PATHS {
             let p = home.join(rel);
             roots.push((normalize_lexical(&p), canonicalize_best_effort(&p)));
         }
@@ -139,7 +150,7 @@ pub(super) fn check_protected_target(
         return Ok(());
     }
     let norm_raw = trimmed.replace('\\', "/").to_ascii_lowercase();
-    for pat in [".gemini/config", ".ssh", ".gitconfig"] {
+    for pat in PROTECTED_HOME_PATHS {
         for prefix in [
             "~/",
             "%userprofile%/",
@@ -176,11 +187,15 @@ pub(super) fn check_protected_target(
         normalize_lexical(&expanded),
         canonicalize_best_effort(&expanded),
     );
-    if protected.iter().any(|(nr, cr)| {
-        rel_posix_under(nr, &lex).is_some()
-            || rel_posix_under(cr, &canon).is_some()
-            || rel_posix_under(nr, &canon).is_some()
-    }) {
+    if [&lex, &canon]
+        .iter()
+        .any(|path| path.iter().any(|part| part.eq_ignore_ascii_case(".git")))
+        || protected.iter().any(|(nr, cr)| {
+            rel_posix_under(nr, &lex).is_some()
+                || rel_posix_under(cr, &canon).is_some()
+                || rel_posix_under(nr, &canon).is_some()
+        })
+    {
         return Err(format!("{op} targeting protected path '{trimmed}'"));
     }
     Ok(())

@@ -152,6 +152,7 @@ async fn run_verify_with_execution(
         retain_log: req.retain_log,
     };
     let decode = agyrs_core::process::decode_process_segment;
+    let runtime = launch.runtime.unwrap_or(agyrs_shell::exec::Runtime::Bash);
     let capture = if standalone {
         execution
             .execute_standalone_verify_with_decoder(launch, cancel, decode)
@@ -171,10 +172,11 @@ async fn run_verify_with_execution(
     let pending_log = capture
         .pending_log
         .map(|pending| Box::new(PendingShellLog(pending)) as Box<dyn VerifyLogHandle>);
+    let display = agyrs_shell::audit::redact_command(req.command, runtime.as_str());
     VerifyResult {
         job_id: capture.job_id,
         executed: agyrs_verify::prepare_executed_verify_in_dir(
-            req.command,
+            &display,
             Some(req.cwd),
             output,
             started.elapsed().as_millis(),
@@ -263,6 +265,31 @@ mod tests {
     use agyrs_edits::VerifyRequest;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn verify_display_omits_python_source_without_changing_execution() {
+        let service = ExecutionService::with_config(one_shot_execution_config());
+        let cwd = std::env::temp_dir();
+        let result = super::run_verify_with_execution(
+            Arc::clone(&service),
+            VerifyRequest {
+                shell: Some(agyrs_edits::VerifyShell::Python),
+                foreground_wait_ms: None,
+                command: "print(6 * 7)",
+                cwd: &cwd,
+                deadline: Instant::now() + Duration::from_secs(10),
+                max_bytes: 9_800,
+                retain_log: false,
+            },
+            false,
+            CancellationToken::new(),
+        )
+        .await;
+        service.close().await;
+        assert_eq!(result.executed.display_cmd, "[python source omitted]");
+        assert_eq!(result.executed.output.stdout.trim(), "42");
+        assert!(result.executed.passed);
+    }
 
     #[tokio::test]
     async fn windows_session_and_portable_verifier_render_the_same_capture() {

@@ -36,6 +36,45 @@ fn request(dir: &Path, command: &str, timeout: Duration) -> InlineVerifyRequest 
 }
 
 #[tokio::test]
+async fn verify_respects_read_only_dirs_before_launch_or_handoff() {
+    let dir = std::env::temp_dir().join(format!("agyrs-verify-policy-{}", Uuid::new_v4()));
+    let svc = ExecutionService::with_config(ExecutionServiceConfig {
+        read_only_dirs: vec![dir.join("protected")],
+        ..ExecutionServiceConfig::default()
+    });
+    let mut req = request(&dir, "echo test > protected/file", Duration::from_secs(5));
+    req.foreground_wait_ms = Some(1);
+    let result = svc
+        .execute_inline_verify(req, CancellationToken::new())
+        .await;
+    assert!(result.error.unwrap().contains("HOST_APPROVAL_REQUIRED"));
+    assert!(result.job_id.is_none() && result.exit_code.is_none());
+    assert_no_retained_handles(&svc);
+}
+
+#[tokio::test]
+async fn verify_redacts_both_preview_streams() {
+    if !is_redact_output_enabled() {
+        return;
+    }
+    let dir = std::env::temp_dir();
+    let svc = ExecutionService::with_config(ExecutionServiceConfig::default());
+    let req = request(
+        &dir,
+        "echo API_TOKEN=synthetic_test_value_12345; echo API_TOKEN=synthetic_test_value_12345 >&2",
+        Duration::from_secs(15),
+    );
+    let result = svc
+        .execute_inline_verify(req, CancellationToken::new())
+        .await;
+    assert_eq!(result.exit_code, Some(0), "{:?}", result.error);
+    for text in [result.stdout, result.stderr] {
+        assert!(text.contains("[REDACTED]"), "{text}");
+        assert!(!text.contains("synthetic_test_value"));
+    }
+}
+
+#[tokio::test]
 async fn verify_handoff_owns_the_same_process_and_preserves_the_hard_deadline() {
     let dir = std::env::temp_dir().join(format!("agyrs-verify-handoff-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
