@@ -152,14 +152,21 @@ $TargetInstallManifest = Join-Path $PluginDir ".install-manifest.json"
 $VerifyScriptPath = Join-Path $PSScriptRoot "verify-install.mjs"
 
 function Read-CandidateSchema {
-    param([string]$Image, [string[]]$ProbeArgs)
+    param([string]$Image, [string[]]$ProbeArgs, [string]$HostProfile = "")
     $originalEncoding = [Console]::OutputEncoding
+    $prevHostProfile = [Environment]::GetEnvironmentVariable("AGYRS_HOST_PROFILE")
     try {
         [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        if ($HostProfile) {
+            [Environment]::SetEnvironmentVariable("AGYRS_HOST_PROFILE", $HostProfile)
+        }
         $schema = (& $Image @ProbeArgs) -join ""
         if ($LASTEXITCODE -ne 0 -or -not $schema) { throw "The candidate cannot serve the configured MCP tool selection. Rebuild the binary before syncing." }
         return $schema | ConvertFrom-Json
     } finally {
+        if ($HostProfile) {
+            [Environment]::SetEnvironmentVariable("AGYRS_HOST_PROFILE", $prevHostProfile)
+        }
         [Console]::OutputEncoding = $originalEncoding
     }
 }
@@ -1235,7 +1242,11 @@ try {
     if ($candidateSelection.ReadOnly) { $probeArgs += "--read-only" }
     $probeArgs += "schema"
     if (-not $SkipSkills) { $probeArgs += "--skills" }
-    $probe = Read-CandidateSchema $ReleaseExe $probeArgs
+    $antigravityHostProfile = "antigravity"
+    $serverEnv = Get-ConfigField (Get-ConfigField (Get-ConfigField $configDoc "mcpServers") "agyrs") "env"
+    $configuredHost = Get-ConfigField $serverEnv "AGYRS_HOST_PROFILE"
+    if ($configuredHost) { $antigravityHostProfile = [string]$configuredHost }
+    $probe = Read-CandidateSchema $ReleaseExe $probeArgs -HostProfile $antigravityHostProfile
     $sourceSkills = @{}
     if (-not $SkipSkills) {
         foreach ($name in @("agyrs-code-intel", "agyrs-edit-shell")) {

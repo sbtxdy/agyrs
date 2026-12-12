@@ -369,12 +369,16 @@ export async function s11PluginPackagingAndSync({
       fs.existsSync(path.join(pluginDir, "skills", "agyrs-edit-shell", "SKILL.md")),
       "Missing synced agyrs-edit-shell skill (synced in both unified and -SkipShell modes)",
     );
+    const codeSkill = fs.readFileSync(path.join(pluginDir, "skills", "agyrs-code-intel", "SKILL.md"), "utf8");
+    assert.match(codeSkill, /## Read-only CLI fallbacks/);
+    assert.doesNotMatch(codeSkill, /In Codex|agyrs-codex/);
     const editSkill = fs.readFileSync(path.join(pluginDir, "skills", "agyrs-edit-shell", "SKILL.md"), "utf8");
     assert.match(editSkill, /Always pass absolute `cwd`/);
     assert.match(editSkill, /apply_edits/);
     assert.match(editSkill, /rename_symbol/);
     assert.match(editSkill, /\[effects: applied\]/);
     assert.doesNotMatch(editSkill, /\bexec\b|exec_batch|log_read|job_|verify|format: true/i);
+    assert.doesNotMatch(editSkill, /Codex|apply_patch|and `tests`|tests: "zero"/);
     for (const retiredSkill of ["agyrs-recon", "agyrs-atomic-refactor", "agyrs-cli", "agyrs-shell"]) {
       assert.equal(
         fs.existsSync(path.join(pluginDir, "skills", retiredSkill)),
@@ -451,10 +455,18 @@ export async function s11PluginPackagingAndSync({
     assert.match(runSync({ ...defaults, verify: true }), /agyrs install verify PASSED/);
     const codexPackage = path.join(codexDir, "plugins", "agyrs");
     assert.equal(sha256File(path.join(codexPackage, "bin", binName)), sha256File(targetBin));
+    const codexTools = fs.readFileSync(path.join(codexPackage, "bin", "start-mcp.cmd"), "utf8").match(/--tools\s+([^\s"]+)/)[1];
+    const codexSkills = JSON.parse(execFileSync(binPath, ["--tools", codexTools, "schema", "--skills"], {
+      env: { ...isolatedEnv, AGYRS_HOST_PROFILE: "codex" }, encoding: "utf8",
+    })).skills;
     for (const skill of ["agyrs-code-intel", "agyrs-edit-shell"]) {
       const relative = path.join("skills", skill, "SKILL.md");
-      assert.equal(sha256File(path.join(codexPackage, relative)), sha256File(path.join(repoRoot, relative)));
+      assert.equal(fs.readFileSync(path.join(codexPackage, relative), "utf8"), codexSkills[skill].text);
     }
+    const codexEditSkill = fs.readFileSync(path.join(codexPackage, "skills", "agyrs-edit-shell", "SKILL.md"), "utf8");
+    assert.match(codexEditSkill, /`exec_command`/);
+    assert.match(codexEditSkill, /`apply_patch`/);
+    assert.doesNotMatch(codexEditSkill, /Antigravity|`run_command`|`manage_task`|`edit_file`|`write_file`|-ScrubEnv|-ShellTools/);
     const codexServer = readJsonNoBom(path.join(codexPackage, ".mcp.json")).parsed.mcpServers.agyrs;
     assert.equal(codexServer.env.AGYRS_HOST_PROFILE, "codex");
     assert.equal(codexServer.env.AGYRS_SHELL_SCRUB_ENV, "1");
@@ -829,12 +841,8 @@ export async function s11PluginPackagingAndSync({
           path.join(repoRoot, "plugin", "rules", "AGENTS.windows.md"),
           "utf8",
         );
-        const repoCodeSkillRaw = fs.readFileSync(
-          path.join(repoRoot, "skills", "agyrs-code-intel", "SKILL.md"),
-          "utf8",
-        );
-        const expectedSkill = (skill, args = []) => JSON.parse(execFileSync(binPath, ["schema", "--skills", ...args], {
-          env: isolatedEnv, encoding: "utf8",
+        const expectedSkill = (skill, args = [], hostProfile = "antigravity") => JSON.parse(execFileSync(binPath, ["schema", "--skills", ...args], {
+          env: { ...isolatedEnv, AGYRS_HOST_PROFILE: hostProfile }, encoding: "utf8",
         })).skills[skill].text;
 
         const unifiedDir = path.join(baseTmp, "agyrs $& $$ unified dir");
@@ -855,8 +863,8 @@ export async function s11PluginPackagingAndSync({
         assert.equal(fs.existsSync(unifiedShellBin), false, "Only agyrs.exe is delivered");
         assert.equal(
           fs.readFileSync(unifiedCodeSkillPath, "utf8"),
-          repoCodeSkillRaw,
-          "Unified bundle should sync skills/agyrs-code-intel/SKILL.md",
+          expectedSkill("agyrs-code-intel"),
+          "Unified bundle should sync Antigravity-scoped skills/agyrs-code-intel/SKILL.md",
         );
         assert.equal(
           fs.readFileSync(unifiedEditShellSkillPath, "utf8"),

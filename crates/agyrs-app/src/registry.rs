@@ -420,7 +420,11 @@ impl Registry {
         self.schema_with_skills(args, crate::guides::skill_bundle)
     }
 
-    pub fn schema_with_skills(&self, args: &[String], render: fn(&Self) -> Value) -> CliOutcome {
+    pub fn schema_with_skills(
+        &self,
+        args: &[String],
+        render: fn(&Self, HostKind) -> Value,
+    ) -> CliOutcome {
         let parsed = match parse_schema_args(args) {
             Ok(parsed) => parsed,
             Err(outcome) => return outcome,
@@ -443,7 +447,7 @@ impl Registry {
                 Ok(v) => v,
                 Err(outcome) => return outcome,
             },
-            None if parsed.skills => render(self),
+            None if parsed.skills => render(self, host.kind),
             None => json!({"tools": self.enabled.iter().map(build).collect::<Vec<_>>()}),
         };
         if parsed.pretty {
@@ -1084,8 +1088,9 @@ mod tests {
             crate::guides::enabled_prompt_names(&only_rename),
             vec!["agyrs-code-intel-guide", "agyrs-edit-shell-guide"]
         );
-        let prompt = crate::guides::get_prompt(&only_rename, "agyrs-edit-shell-guide")
-            .expect("edit-shell guide enabled");
+        let prompt =
+            crate::guides::get_prompt(&only_rename, "agyrs-edit-shell-guide", HostKind::Generic)
+                .expect("edit-shell guide enabled");
         let text = prompt["messages"][0]["content"]["text"]
             .as_str()
             .expect("guide text");

@@ -35,18 +35,27 @@ fn code_guides_follow_edit_and_evidence_capabilities() {
         for read_only in [false, true] {
             let registry = Registry::select(profile, None, None, read_only).unwrap();
             let bundle = export(&registry);
+            let code = &bundle["skills"]["agyrs-code-intel"]["text"];
+            assert!(
+                code.as_str()
+                    .unwrap()
+                    .contains("## Read-only CLI fallbacks"),
+                "code profile must retain Read-only CLI fallbacks"
+            );
             let edit = &bundle["skills"]["agyrs-edit-shell"]["text"];
             assert_eq!(edit.is_null(), read_only);
             if !read_only {
                 let markdown = edit.as_str().unwrap();
                 assert!(markdown.contains("apply_edits"));
                 assert!(markdown.contains("[effects: applied]"));
+                assert!(!markdown.contains("and `tests`"));
+                assert!(!markdown.contains("tests: \"zero\""));
             }
             for spec in GUIDES {
                 if !is_enabled(spec, &registry) {
                     continue;
                 }
-                let guide = render(spec, &registry);
+                let guide = render(spec, &registry, HostKind::Generic);
                 for value in [&guide.description, &guide.text] {
                     assert_eq!(
                         value.contains("verify_delta"),
@@ -78,7 +87,7 @@ fn custom_selections_only_describe_available_edit_options() {
         "code_actions,exec",
     ] {
         let registry = Registry::select(Profile::All, Some(tools), None, false).unwrap();
-        let guide = render(GUIDES[1], &registry);
+        let guide = render(GUIDES[1], &registry, HostKind::Generic);
         for tool in [
             "apply_edits",
             "rename_symbol",
@@ -104,6 +113,68 @@ fn custom_selections_only_describe_available_edit_options() {
         assert_eq!(
             guide.text.contains("format: true"),
             registry.can_execute() && registry.find("apply_edits").is_some()
+        );
+    }
+}
+
+#[test]
+fn guides_scope_host_specific_instructions_to_target_host() {
+    let all_tools = Registry::all_tool_names().join(",");
+    let full = Registry::select(Profile::All, Some(&all_tools), None, false).unwrap();
+    let code = Registry::select(Profile::Code, None, None, false).unwrap();
+
+    for registry in [&code, &full] {
+        let code_guide = render(GUIDES[0], registry, HostKind::Antigravity);
+        assert!(code_guide.text.contains("## Read-only CLI fallbacks"));
+        assert!(!code_guide.text.contains("Codex"));
+        assert!(!code_guide.text.contains("agyrs-codex"));
+
+        let edit_guide = render(GUIDES[1], registry, HostKind::Antigravity);
+        for forbidden in ["Codex", "apply_patch", "exec_command"] {
+            assert!(
+                !edit_guide.text.contains(forbidden),
+                "Antigravity edit-shell guide must omit {forbidden}"
+            );
+        }
+        assert!(edit_guide.text.contains("`edit_file` / `write_file`"));
+        assert_eq!(
+            edit_guide.text.contains("`run_command`"),
+            registry.can_execute()
+        );
+        assert_eq!(
+            edit_guide.text.contains("-ScrubEnv"),
+            registry.can_execute()
+        );
+    }
+
+    let codex_code = render(GUIDES[0], &full, HostKind::Codex);
+    assert!(
+        codex_code
+            .text
+            .contains("In Codex, discover deferred tools")
+    );
+    assert!(!codex_code.text.contains("Antigravity"));
+
+    let codex_edit = render(GUIDES[1], &full, HostKind::Codex);
+    assert!(codex_edit.text.contains("`exec_command`"));
+    assert!(codex_edit.text.contains("`apply_patch`"));
+    assert!(
+        codex_edit
+            .text
+            .contains("Sets `AGYRS_SHELL_SCRUB_ENV=1` by default.")
+    );
+    for forbidden in [
+        "Antigravity",
+        "`run_command`",
+        "`manage_task`",
+        "`edit_file`",
+        "`write_file`",
+        "-ScrubEnv",
+        "-ShellTools",
+    ] {
+        assert!(
+            !codex_edit.text.contains(forbidden),
+            "Codex edit-shell guide must omit {forbidden}"
         );
     }
 }

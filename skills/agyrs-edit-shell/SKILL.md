@@ -53,7 +53,7 @@ Query an on-demand local LSP server (`rust-analyzer`, `typescript-language-serve
 ## `checkpoint` — Session rollback
 
 - `action: "mark" | "list" | "diff" | "rollback"`: Maintains a persistent `workspace + session` rollback journal stored in `PLUGIN_DATA` outside the repo (never writes `.agyrs` inside the repo) and survives `--hot-reload`.
-- `PreToolUse` (`hook-pre-tool`) captures pre-edit snapshots and AST baselines, and `PostToolUse` (`hook-post-tool`) commits external built-in `edit_file` / `write_file` mutations into the same session timeline (plus IPC invalidation and syntax/API notices) so `checkpoint` can diff or roll back both native and built-in edits together.
+- `PreToolUse` (`hook-pre-tool`) captures pre-edit snapshots and AST baselines, and `PostToolUse` (`hook-post-tool`) commits external built-in editor mutations (`edit_file` / `write_file` in Antigravity, `apply_patch` in Codex) into the same session timeline (plus IPC invalidation and syntax/API notices) so `checkpoint` can diff or roll back both native and built-in edits together.
 - Roll back with `target: "<tx_id>"`, `<label>`, or `"last"`, optionally scoped via `paths[]`, `dry_run: true`, or `force: true`.
 - Never roll back in read-only Plan Mode. CLI: `agyrs checkpoint mark|list|diff|rollback ...`.
 
@@ -75,7 +75,7 @@ Compare recorded runs with the same `cwd`/`session_id` and optional `checkpoint`
 
 - `bash` (Git Bash, default; `login: true`; `MSYS_NO_PATHCONV=1` default so `/flag` passes literally; use `cygpath -m`/`-w` for native args), `pwsh` (PowerShell 7), `python` (`-X utf8 -u`, `stdin` up to 1 MiB). Each invocation is a clean cold spawn. In Codex read compact shell JSON from `content`.
 - Shell output, including retained logs and verification results, is not masked by agyrs. Avoid printing secrets and check host redaction before sharing output. Audit records, command previews and diagnostics are still masked.
-- **Safety gate & `HOST_APPROVAL_REQUIRED`**: Follow the host's native approval flow. In Antigravity use `run_command` for confirmation and `run_command` + `manage_task` for long-lived services. Windows shell verification uses the same approval checks.
+- **Safety gate & `HOST_APPROVAL_REQUIRED`**: Follow the host's native approval flow (Codex `exec_command`; Antigravity `run_command` for confirmation and `run_command` + `manage_task` for long-lived services). Windows shell verification uses the same approval checks.
 - **Child environment**: Codex sets `AGYRS_SHELL_SCRUB_ENV=1`; Antigravity defaults to `0` (opt in via `-ScrubEnv`). Use `AGYRS_SHELL_PRESERVE_ENV` for exceptions. Scrubbing filters inherited variables, not output. `ANTIGRAVITY_*` stays out of child environments regardless of the preserve list.
 - CLI: `agyrs verify --timeout 120 <CMD...>` — standalone build/test compaction. Use `agyrs verify --record --session-id ID -- cargo test` to retain an authorized result.
 

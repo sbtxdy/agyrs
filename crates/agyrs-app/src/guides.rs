@@ -2,6 +2,7 @@
 //! scoped dynamically by active [`Registry`] profile and `--read-only` capability.
 
 use crate::registry::Registry;
+use agyrs_core::limits::HostKind;
 use agyrs_core::mcp_proto::RpcError;
 use agyrs_core::rev::sha256_hex;
 use agyrs_shell::shared::tools::{
@@ -64,7 +65,75 @@ fn skill_markdown(name: &str, description: &str, body: &str) -> String {
     )
 }
 
-fn render(spec: GuideSpec, registry: &Registry) -> Guide {
+fn rewrite_skill_line<'a>(
+    spec: GuideSpec,
+    line: &'a str,
+    registry: &Registry,
+    host: HostKind,
+) -> Option<Cow<'a, str>> {
+    match spec.scope {
+        GuideScope::CodeIntel => {
+            if host == HostKind::Antigravity && line.starts_with("- In Codex, ") {
+                return None;
+            }
+            Some(Cow::Borrowed(line))
+        }
+        GuideScope::EditShell => {
+            let mut out = Cow::Borrowed(line);
+            let mut replace = |from: &str, to: &str| {
+                if out.contains(from) {
+                    out = Cow::Owned(out.replace(from, to));
+                }
+            };
+            if !registry.can_execute() {
+                replace(
+                    "`structuredContent.write`, `syntax`, `rollback` and `tests` separately. `syntax` is not a build. `tests: \"zero\"` is not test coverage.",
+                    "`structuredContent.write`, `syntax` and `rollback` separately. `syntax` is not a build.",
+                );
+            }
+            match host {
+                HostKind::Antigravity => {
+                    replace(
+                        " In Codex, discover deferred tools as needed and use native `apply_patch` when required.",
+                        "",
+                    );
+                    replace(
+                        "external built-in editor mutations (`edit_file` / `write_file` in Antigravity, `apply_patch` in Codex)",
+                        "external built-in `edit_file` / `write_file` mutations",
+                    );
+                    replace(" In Codex read compact shell JSON from `content`.", "");
+                    replace(
+                        "Follow the host's native approval flow (Codex `exec_command`; Antigravity `run_command` for confirmation and `run_command` + `manage_task` for long-lived services).",
+                        "Follow Antigravity's native approval flow: use `run_command` for confirmation and `run_command` + `manage_task` for long-lived services.",
+                    );
+                    replace(
+                        "Codex sets `AGYRS_SHELL_SCRUB_ENV=1`; Antigravity defaults to `0` (opt in via `-ScrubEnv`).",
+                        "Defaults to `AGYRS_SHELL_SCRUB_ENV=0` (opt in via `-ScrubEnv`).",
+                    );
+                }
+                HostKind::Codex => {
+                    replace(
+                        "external built-in editor mutations (`edit_file` / `write_file` in Antigravity, `apply_patch` in Codex)",
+                        "external built-in `apply_patch` mutations",
+                    );
+                    replace(
+                        "Follow the host's native approval flow (Codex `exec_command`; Antigravity `run_command` for confirmation and `run_command` + `manage_task` for long-lived services).",
+                        "Follow Codex's native approval flow: use `exec_command` for confirmation and long-lived services.",
+                    );
+                    replace(
+                        "Codex sets `AGYRS_SHELL_SCRUB_ENV=1`; Antigravity defaults to `0` (opt in via `-ScrubEnv`).",
+                        "Sets `AGYRS_SHELL_SCRUB_ENV=1` by default.",
+                    );
+                    replace(" Antigravity opts into job tools via `-ShellTools`.", "");
+                }
+                HostKind::Generic => {}
+            }
+            Some(out)
+        }
+    }
+}
+
+fn render(spec: GuideSpec, registry: &Registry, host: HostKind) -> Guide {
     if matches!(spec.scope, GuideScope::EditShell)
         && !registry.can_edit()
         && !registry.can_execute()
@@ -81,11 +150,22 @@ fn render(spec: GuideSpec, registry: &Registry) -> Guide {
     let mut tools = Vec::new();
     let mut include = true;
     let mut complete = true;
+    let mut customized = false;
     for line in strip_frontmatter(spec.raw_markdown).split_inclusive('\n') {
         if let Some(heading) = line.trim_end().strip_prefix("## ") {
             include = match heading {
                 "SessionStart snapshot first" => true,
-                "Read-only CLI fallbacks" => complete,
+                "Read-only CLI fallbacks" => [
+                    "batch_search",
+                    "quick_outline",
+                    "read_slices",
+                    "trace",
+                    "changes",
+                    "inspect",
+                    "analyze",
+                ]
+                .into_iter()
+                .all(|name| registry.find(name).is_some()),
                 "Inline checks" => {
                     registry.can_execute()
                         && (registry.find("apply_edits").is_some()
@@ -110,7 +190,14 @@ fn render(spec: GuideSpec, registry: &Registry) -> Guide {
             complete &= include;
         }
         if include {
-            body.push_str(line);
+            match rewrite_skill_line(spec, line, registry, host) {
+                Some(Cow::Borrowed(same)) => body.push_str(same),
+                Some(Cow::Owned(rewritten)) => {
+                    customized = true;
+                    body.push_str(&rewritten);
+                }
+                None => customized = true,
+            }
         }
     }
     let description = if tools.is_empty() {
@@ -118,7 +205,7 @@ fn render(spec: GuideSpec, registry: &Registry) -> Guide {
     } else {
         Cow::Owned(format!("Usage and safety for {}.", tools.join(", ")))
     };
-    let text = if complete {
+    let text = if complete && !customized {
         Cow::Borrowed(spec.raw_markdown)
     } else {
         Cow::Owned(skill_markdown(spec.name, &description, &body))
@@ -126,10 +213,10 @@ fn render(spec: GuideSpec, registry: &Registry) -> Guide {
     Guide { description, text }
 }
 
-pub fn skill_bundle(registry: &Registry) -> Value {
+pub fn skill_bundle(registry: &Registry, host: HostKind) -> Value {
     let mut skills = json!({});
     for spec in GUIDES {
-        let text = is_enabled(spec, registry).then(|| render(spec, registry).text);
+        let text = is_enabled(spec, registry).then(|| render(spec, registry, host).text);
         skills[spec.name] = json!({
             "source_sha256": sha256_hex(spec.raw_markdown.replace("\r\n", "\n").as_bytes()),
             "text": text,
@@ -147,7 +234,7 @@ pub fn enabled_prompt_names(registry: &Registry) -> Vec<&'static str> {
         .collect()
 }
 
-pub fn list_prompts(registry: &Registry) -> Value {
+pub fn list_prompts(registry: &Registry, host: HostKind) -> Value {
     let prompts: Vec<Value> = GUIDES
         .iter()
         .copied()
@@ -156,14 +243,14 @@ pub fn list_prompts(registry: &Registry) -> Value {
             json!({
                 "name": spec.prompt_name,
                 "title": spec.name,
-                "description": render(spec, registry).description,
+                "description": render(spec, registry, host).description,
             })
         })
         .collect();
     json!({ "prompts": prompts })
 }
 
-pub fn get_prompt(registry: &Registry, name: &str) -> Result<Value, RpcError> {
+pub fn get_prompt(registry: &Registry, name: &str, host: HostKind) -> Result<Value, RpcError> {
     let Some(spec) = GUIDES
         .iter()
         .copied()
@@ -171,7 +258,7 @@ pub fn get_prompt(registry: &Registry, name: &str) -> Result<Value, RpcError> {
     else {
         return Err(RpcError::invalid_params(format!("Prompt {name} not found")));
     };
-    let guide = render(spec, registry);
+    let guide = render(spec, registry, host);
     Ok(json!({
         "description": guide.description,
         "messages": [{
@@ -184,13 +271,13 @@ pub fn get_prompt(registry: &Registry, name: &str) -> Result<Value, RpcError> {
     }))
 }
 
-pub fn list_resources(registry: &Registry) -> Value {
+pub fn list_resources(registry: &Registry, host: HostKind) -> Value {
     let resources: Vec<Value> = GUIDES
         .iter()
         .copied()
         .filter(|spec| is_enabled(*spec, registry))
         .map(|spec| {
-            let Guide { text, description } = render(spec, registry);
+            let Guide { text, description } = render(spec, registry, host);
             json!({
                 "uri": spec.uri,
                 "name": format!("{} SKILL.md", spec.name),
@@ -279,7 +366,7 @@ pub fn shell_instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
     Cow::Owned(lines.join("\n"))
 }
 
-pub fn read_resource(registry: &Registry, uri: &str) -> Result<Value, RpcError> {
+pub fn read_resource(registry: &Registry, uri: &str, host: HostKind) -> Result<Value, RpcError> {
     let Some(spec) = GUIDES
         .iter()
         .find(|spec| spec.uri == uri && is_enabled(**spec, registry))
@@ -300,7 +387,7 @@ pub fn read_resource(registry: &Registry, uri: &str) -> Result<Value, RpcError> 
             "Resource not found: {uri}{hint}"
         )));
     };
-    let text = render(*spec, registry).text;
+    let text = render(*spec, registry, host).text;
     Ok(json!({
         "contents": [{
             "uri": spec.uri,

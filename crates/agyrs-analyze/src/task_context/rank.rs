@@ -95,19 +95,28 @@ impl Query {
         if raw.len() > 512 || raw.chars().any(char::is_control) {
             return Err("Expected task keywords up to 512 bytes on one line.".into());
         }
+        enum ChangeVerb {
+            None,
+            One(String),
+            Multiple,
+        }
         let mut terms = Vec::new();
         let mut actions = Vec::new();
-        let mut change_verb = None;
+        let mut change_verb = ChangeVerb::None;
+        let scan = raw
+            .strip_prefix('请')
+            .filter(|rest| !rest.is_empty() && !rest.starts_with('求'))
+            .unwrap_or(raw);
         let mut tokenized = String::new();
         let mut ascii = false;
-        for ch in raw.chars() {
+        for ch in scan.chars() {
             if ch.is_ascii() != ascii {
                 tokenized.push(' ');
                 ascii = ch.is_ascii();
             }
             tokenized.push(ch);
         }
-        if !raw.is_ascii() {
+        if !scan.is_ascii() {
             for phrase in ACTIONS
                 .iter()
                 .chain(ALIASES)
@@ -142,8 +151,12 @@ impl Query {
                             .any(|term| term.eq_ignore_ascii_case(word)))
                 {
                     let pattern = format!("{phrase}|{aliases}");
-                    if terms.is_empty() && matches!(phrase, "删除" | "禁用" | "启用") {
-                        change_verb = Some(pattern.clone());
+                    if matches!(phrase, "删除" | "禁用" | "启用") {
+                        change_verb = match change_verb {
+                            ChangeVerb::None => ChangeVerb::One(pattern.clone()),
+                            ChangeVerb::One(prev) if prev == pattern => ChangeVerb::One(prev),
+                            ChangeVerb::One(_) | ChangeVerb::Multiple => ChangeVerb::Multiple,
+                        };
                     }
                     if index < ACTIONS.len() {
                         actions.push(pattern.clone());
@@ -163,8 +176,12 @@ impl Query {
         if !(1..=16).contains(&terms.len()) {
             return Err("Expected 1..=16 distinct task keywords.".into());
         }
+        let change_verb = match change_verb {
+            ChangeVerb::One(verb) => terms.iter().position(|term| term == &verb),
+            ChangeVerb::None | ChangeVerb::Multiple => None,
+        };
         Ok(Self {
-            change_verb: change_verb.and_then(|verb| terms.iter().position(|term| term == &verb)),
+            change_verb,
             actions: RegexSetBuilder::new(actions)
                 .case_insensitive(true)
                 .build()

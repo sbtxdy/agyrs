@@ -360,6 +360,24 @@ async fn task_context_distinguishes_change_intent_from_the_feature_being_changed
     ws.write("tests/changes.rs", "fn remove_output_redaction() {}\n");
     ws.write("README.md", "删除输出脱敏\n");
     let cfg = ToolRuntimeConfig::default();
+    for query in ["删除输出脱敏", "输出脱敏删除", "请删除输出脱敏"] {
+        let out = run_analyze(
+            json!({"action":"task_context", "query":query}),
+            ws.path(),
+            cfg,
+            analyzer(),
+        )
+        .await;
+        assert!(
+            out.text.contains(
+                "## Implementation\n[weak match; missing: 删除] src/output.rs:1  redact_output_text"
+            ),
+            "{query}: {}",
+            out.text
+        );
+        assert!(!out.text.contains("src/other.rs:"), "{query}: {}", out.text);
+        assert!(!out.text.contains("src/log.rs:"), "{query}: {}", out.text);
+    }
     let mut args = json!({"action":"task_context", "query":"删除输出脱敏"});
     let first = run_analyze(args.clone(), ws.path(), cfg, analyzer()).await;
     for expected in [
@@ -407,7 +425,9 @@ async fn task_context_maps_chinese_technical_terms_and_preserves_unknown_topics(
             "src/plugin.rs:1  enable_workspace_hooks",
         ),
         ("请去掉请求", "src/requests.rs:1  delete_请求"),
+        ("请求删除", "src/requests.rs:1  delete_请求"),
         ("删除蓝莓", "(no matches)"),
+        ("蓝莓删除", "(no matches)"),
     ] {
         let out = run_analyze(
             json!({"action":"task_context", "query":query}),
@@ -423,6 +443,25 @@ async fn task_context_maps_chinese_technical_terms_and_preserves_unknown_topics(
             out.text
         );
     }
+    ws.write("src/cache.rs", "pub fn invalidate_cache() {}\n");
+    let polite = run_analyze(
+        json!({"action":"task_context", "query":"请排查缓存失效"}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(
+        polite.text.contains("src/cache.rs:1  invalidate_cache"),
+        "{}",
+        polite.text
+    );
+    assert!(
+        polite.text.contains("[weak match; missing: 排查]"),
+        "{}",
+        polite.text
+    );
+    assert!(!polite.text.contains("请排查"), "{}", polite.text);
 }
 
 #[tokio::test]

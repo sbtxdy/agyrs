@@ -369,20 +369,20 @@ impl McpHandler for UnifiedSession {
     }
 
     fn list_prompts(&self) -> Value {
-        crate::guides::list_prompts(&self.registry)
+        crate::guides::list_prompts(&self.registry, self.shell.host_profile().kind)
     }
     fn get_prompt(&self, name: &str) -> Result<Value, RpcError> {
-        crate::guides::get_prompt(&self.registry, name)
+        crate::guides::get_prompt(&self.registry, name, self.shell.host_profile().kind)
     }
 
     fn list_resources(&self) -> Value {
-        crate::guides::list_resources(&self.registry)
+        crate::guides::list_resources(&self.registry, self.shell.host_profile().kind)
     }
     fn list_resource_templates(&self) -> Value {
         json!({ "resourceTemplates": [] })
     }
     fn read_resource(&self, uri: &str) -> Result<Value, RpcError> {
-        crate::guides::read_resource(&self.registry, uri)
+        crate::guides::read_resource(&self.registry, uri, self.shell.host_profile().kind)
     }
 
     fn prepare_arguments(&self, name: &str, args: Value) -> Result<Value, RpcError> {

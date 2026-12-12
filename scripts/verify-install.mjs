@@ -268,12 +268,13 @@ function readJsonNoBom(filePath, errors, label) {
   }
 }
 
-function runBinaryCapture(binPath, args) {
+function runBinaryCapture(binPath, args, env = undefined) {
   try {
     const stdout = execFileSync(binPath, args, {
       encoding: "utf8",
       timeout: 15_000,
       stdio: ["ignore", "pipe", "pipe"],
+      ...(env ? { env } : {}),
     });
     return { ok: true, stdout: stdout.trim(), stderr: "" };
   } catch (err) {
@@ -649,7 +650,11 @@ function main() {
     } else {
       const tools = verifyToolRegistration(expectedBin, registration, errors, serverName);
       if (tools) {
-        const probe = runBinaryCapture(expectedBin, ["schema", "--skills", `--tools=${tools.join(",")}`]);
+        const probe = runBinaryCapture(
+          expectedBin,
+          ["schema", "--skills", `--tools=${tools.join(",")}`],
+          buildRegistrationEnv({ AGYRS_HOST_PROFILE: "antigravity", ...registration.env }),
+        );
         try {
           if (!probe.ok) throw new Error(probe.stderr || probe.message);
           skills = JSON.parse(probe.stdout).skills;

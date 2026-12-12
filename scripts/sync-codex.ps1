@@ -84,14 +84,23 @@ function Sync-CodexMarketplace {
     $image = if ($Verify) { $engine } else { $ReleaseExe }
     $actual = & $image --version
     if ($LASTEXITCODE -ne 0 -or $actual.Trim() -ne "agyrs $version") { throw "Unexpected Codex binary version: $actual" }
-    $schema = Read-CandidateSchema $image @('--tools', $tools, 'schema', '--skills')
+    $schema = Read-CandidateSchema $image @('--tools', $tools, 'schema', '--skills') -HostProfile 'codex'
+    $renderedSkills = [ordered]@{}
     foreach ($name in @('agyrs-code-intel', 'agyrs-edit-shell')) {
         $sourcePath = Join-Path (Join-Path $SourceSkillsDir $name) 'SKILL.md'
-        $expected = [IO.File]::ReadAllText($sourcePath).Replace("`r`n", "`n")
-        $rendered = [string]$schema.skills.$name.text
-        if (-not $expected.Equals($rendered.Replace("`r`n", "`n"), [StringComparison]::Ordinal)) {
+        $sourceText = [IO.File]::ReadAllText($sourcePath).Replace("`r`n", "`n")
+        $sourceHash = [BitConverter]::ToString(
+            [Security.Cryptography.SHA256]::Create().ComputeHash($utf8.GetBytes($sourceText))
+        ).Replace('-', '').ToLowerInvariant()
+        $skill = if ($schema.skills -and $schema.skills.PSObject.Properties[$name]) {
+            $schema.skills.PSObject.Properties[$name].Value
+        } else {
+            $null
+        }
+        if (-not $skill -or $skill.source_sha256 -ne $sourceHash -or $null -eq $skill.text) {
             throw "Codex skill source mismatch: $sourcePath. Rebuild the binary before syncing."
         }
+        $renderedSkills[(Join-Path $package "skills\$name\SKILL.md")] = ([string]$skill.text).Replace("`r`n", "`n")
     }
 
     $files = [ordered]@{
@@ -110,7 +119,10 @@ function Sync-CodexMarketplace {
     $files[$engine] = $binarySource
     foreach ($skill in (Get-ChildItem -LiteralPath $SourceSkillsDir -Recurse -File | Sort-Object FullName)) {
         $relative = $skill.FullName.Substring($RepoRoot.Length + 1)
-        $files[(Join-Path $package $relative)] = $skill.FullName
+        $dest = Join-Path $package $relative
+        if (-not $renderedSkills.Contains($dest)) {
+            $files[$dest] = $skill.FullName
+        }
     }
     $launcher = [IO.File]::ReadAllText((Join-Path $source 'start-mcp.cmd.in')).Replace('__TOOLS__', $tools) -replace '\r?\n', "`r`n"
     $template = [IO.File]::ReadAllText((Join-Path $source 'plugin.json'))
@@ -118,7 +130,7 @@ function Sync-CodexMarketplace {
     foreach ($path in $files.Keys) {
         $hashes[$path] = (Get-FileHash -LiteralPath $files[$path] -Algorithm SHA256).Hash
     }
-    $identity = ($hashes.Values -join '') + $launcher + $template
+    $identity = ($hashes.Values -join '') + ($renderedSkills.Values -join '') + $launcher + $template
     $digest = [Security.Cryptography.SHA256]::Create().ComputeHash($utf8.GetBytes($identity))
     $suffix = [BitConverter]::ToString($digest, 0, 6).Replace('-', '').ToLowerInvariant()
     $versionMatch = [regex]::Match($version, '^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$')
@@ -139,6 +151,9 @@ function Sync-CodexMarketplace {
         (Join-Path $package 'bin\start-mcp.cmd') = $launcher
         $manifest = $template.Replace('__VERSION__', $packageVersion)
     }
+    foreach ($path in $renderedSkills.Keys) {
+        $generated[$path] = $renderedSkills[$path]
+    }
     $null = $generated[$manifest] | ConvertFrom-Json
     foreach ($path in $files.Keys) {
         if ((Test-Path -LiteralPath $path -PathType Leaf) -and (Get-FileHash -LiteralPath $path).Hash -eq $hashes[$path]) { continue }
@@ -153,7 +168,7 @@ function Sync-CodexMarketplace {
     }
     foreach ($path in $generated.Keys) {
         if ($Verify) {
-            if ([IO.File]::ReadAllText($path) -cne $generated[$path]) { throw "Out of date: $path" }
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or [IO.File]::ReadAllText($path) -cne $generated[$path]) { throw "Out of date: $path" }
         } else {
             [IO.Directory]::CreateDirectory((Split-Path $path -Parent)) | Out-Null
             [IO.File]::WriteAllText($path, $generated[$path], $utf8)

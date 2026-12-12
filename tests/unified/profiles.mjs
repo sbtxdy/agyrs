@@ -243,13 +243,40 @@ test('profile skills agree across CLI export, prompts and resource fingerprints'
       assert.equal(meta.description, entry.description)
       assert.equal(prompt.description, entry.description)
       const all = `${entry.description}\n${markdown}`
-      if (args[1] === 'code') assert.doesNotMatch(all, /\bexec\b|exec_batch|job_|log_read|verify|format: true/i)
+      if (args[1] === 'code') {
+        if (skill === 'agyrs-code-intel') assert.match(all, /## Read-only CLI fallbacks/)
+        assert.doesNotMatch(all, /\bexec\b|exec_batch|job_|log_read|verify|format: true|and `tests`|tests: "zero"/i)
+      }
       if (args[1] === 'code+verify') {
         assert.match(all, /verify_delta/)
         assert.doesNotMatch(all, /\bexec\b|exec_batch|job_|log_read|verify_cwd|format: true/)
       }
       if (args[1] === 'shell') assert.doesNotMatch(all, /apply_edits|rename_symbol|verify_delta/)
     }
+  }
+})
+
+test('host profile scopes skill guides across CLI export, prompts and resources', options, async t => {
+  for (const [clientName, hostEnv, args, required, forbidden] of [
+    ['Antigravity', 'antigravity', ['--profile', 'code'], [/## Read-only CLI fallbacks/, /`edit_file` \/ `write_file`/], [/Codex/, /agyrs-codex/, /apply_patch/, /exec_command/, /tests: "zero"/]],
+    ['codex-mcp-client', 'codex', [], [/In Codex, discover deferred tools/, /`exec_command`/, /`apply_patch`/], [/Antigravity/, /`run_command`/, /`manage_task`/, /-ScrubEnv/, /-ShellTools/]],
+  ]) {
+    const { client, dir, state } = await connect(t, args, tmpdir(), {}, clientName)
+    const exported = spawnSync(executable, ['schema', '--skills', ...args], {
+      cwd: dir, env: { ...buildIsolatedEnv(state), AGYRS_HOST_PROFILE: hostEnv }, encoding: 'utf8',
+    })
+    assert.equal(exported.status, 0, exported.stderr)
+    const { skills } = JSON.parse(exported.stdout)
+    let combined = ''
+    for (const [skill, { text: markdown }] of Object.entries(skills)) {
+      const resource = (await client.request('resources/read', { uri: `skill://${skill}/SKILL.md` })).contents[0].text
+      const prompt = (await client.getPrompt({ name: `${skill}-guide` })).messages[0].content.text
+      assert.equal(resource, markdown, `${hostEnv}:${skill}`)
+      assert.equal(prompt, markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '').trim(), `${hostEnv}:${skill}`)
+      combined += `\n${markdown}`
+    }
+    for (const pattern of required) assert.match(combined, pattern, hostEnv)
+    for (const pattern of forbidden) assert.doesNotMatch(combined, pattern, hostEnv)
   }
 })
 
