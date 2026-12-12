@@ -34,140 +34,111 @@ pub(crate) fn format_parsed_query_header(index: usize, query: &SearchQuery) -> S
     )
 }
 
-fn collect_inapplicable_params(query: &SearchQuery) -> Vec<&'static str> {
+// The order of these rules is the order of parameter names in diagnostics.
+type ParamRule = (&'static str, fn(&SearchQuery) -> bool);
+
+fn unsupported_params(query_type: SearchQueryType) -> &'static [ParamRule] {
+    const OUTPUT_MODE: ParamRule = ("output_mode", |q| q.output_mode != OutputMode::Content);
+    const SORT_BY: ParamRule = ("sort_by", |q| q.sort_by != SortBy::Path);
+    const CONTEXT_LINES: ParamRule = ("context_lines", |q| q.context_lines > 0);
+    const MULTILINE: ParamRule = ("multiline", |q| q.multiline);
+    const WORD_BOUNDARY: ParamRule = ("word_boundary", |q| q.word_boundary);
+    const ENCLOSING: ParamRule = ("enclosing", |q| q.enclosing);
+    const ENCLOSING_ROLE: ParamRule =
+        ("enclosing_role", |q| q.enclosing_role != EnclosingRole::All);
+    const EXCLUDE_COMMENTS: ParamRule = ("exclude_comments", |q| q.exclude_comments);
+    const EXCLUDE_STRINGS: ParamRule = ("exclude_strings", |q| q.exclude_strings);
+    const WITH_STATS: ParamRule = ("with_stats", |q| q.with_stats);
+    const ENCODING: ParamRule = ("encoding", |q| q.encoding != RequestedEncoding::Auto);
+    const MAX_LINE_CHARS: ParamRule = ("max_line_chars", |q| {
+        q.max_line_chars != DEFAULT_MAX_LINE_CHARS
+    });
+
+    match query_type {
+        SearchQueryType::Git => &[
+            ("glob", |q| q.glob.is_some()),
+            ("file_type", |q| q.file_type.is_some()),
+            OUTPUT_MODE,
+            SORT_BY,
+            ("case_sensitive", |q| !q.case_sensitive),
+            CONTEXT_LINES,
+            MULTILINE,
+            WORD_BOUNDARY,
+            ENCLOSING,
+            ENCLOSING_ROLE,
+            EXCLUDE_COMMENTS,
+            EXCLUDE_STRINGS,
+            ("include_ignored", |q| q.include_ignored),
+            WITH_STATS,
+            ENCODING,
+            MAX_LINE_CHARS,
+        ],
+        SearchQueryType::Glob => &[
+            ENCLOSING,
+            ENCLOSING_ROLE,
+            EXCLUDE_COMMENTS,
+            EXCLUDE_STRINGS,
+            CONTEXT_LINES,
+            MULTILINE,
+            WORD_BOUNDARY,
+            ENCODING,
+            MAX_LINE_CHARS,
+        ],
+        SearchQueryType::Text | SearchQueryType::Regex => &[WITH_STATS],
+        SearchQueryType::Fuzzy | SearchQueryType::Symbol | SearchQueryType::Ast => &[
+            MULTILINE,
+            CONTEXT_LINES,
+            WORD_BOUNDARY,
+            ENCLOSING,
+            ("definition_body", |q| q.definition_body),
+            ENCLOSING_ROLE,
+            EXCLUDE_COMMENTS,
+            EXCLUDE_STRINGS,
+            ENCODING,
+            WITH_STATS,
+            ("kind", |q| q.kind != GlobKind::File),
+            OUTPUT_MODE,
+            SORT_BY,
+            ("case_sensitive", |q| q.case_sensitive_explicit),
+        ],
+    }
+}
+
+fn check_param_support(
+    query_type: SearchQueryType,
+    is_set: impl Fn(ParamRule) -> bool,
+) -> Result<(), String> {
     let mut bad = Vec::new();
-    match query.query_type {
-        SearchQueryType::Git => {
-            if query.glob.is_some() {
-                bad.push("glob");
-            }
-            if query.file_type.is_some() {
-                bad.push("file_type");
-            }
-            if query.output_mode != OutputMode::Content {
-                bad.push("output_mode");
-            }
-            if query.sort_by != SortBy::Path {
-                bad.push("sort_by");
-            }
-            if !query.case_sensitive {
-                bad.push("case_sensitive");
-            }
-            if query.context_lines > 0 {
-                bad.push("context_lines");
-            }
-            if query.multiline {
-                bad.push("multiline");
-            }
-            if query.word_boundary {
-                bad.push("word_boundary");
-            }
-            if query.enclosing {
-                bad.push("enclosing");
-            }
-            if query.enclosing_role != EnclosingRole::All {
-                bad.push("enclosing_role");
-            }
-            if query.exclude_comments {
-                bad.push("exclude_comments");
-            }
-            if query.exclude_strings {
-                bad.push("exclude_strings");
-            }
-            if query.include_ignored {
-                bad.push("include_ignored");
-            }
-            if query.with_stats {
-                bad.push("with_stats");
-            }
-            if query.encoding != RequestedEncoding::Auto {
-                bad.push("encoding");
-            }
-            if query.max_line_chars != DEFAULT_MAX_LINE_CHARS {
-                bad.push("max_line_chars");
-            }
+    for &(name, active) in unsupported_params(query_type) {
+        if query_type == SearchQueryType::Ast && name == "encoding" {
+            continue;
         }
-        SearchQueryType::Glob => {
-            if query.enclosing {
-                bad.push("enclosing");
-            }
-            if query.enclosing_role != EnclosingRole::All {
-                bad.push("enclosing_role");
-            }
-            if query.exclude_comments {
-                bad.push("exclude_comments");
-            }
-            if query.exclude_strings {
-                bad.push("exclude_strings");
-            }
-            if query.context_lines > 0 {
-                bad.push("context_lines");
-            }
-            if query.multiline {
-                bad.push("multiline");
-            }
-            if query.word_boundary {
-                bad.push("word_boundary");
-            }
-            if query.encoding != RequestedEncoding::Auto {
-                bad.push("encoding");
-            }
-            if query.max_line_chars != DEFAULT_MAX_LINE_CHARS {
-                bad.push("max_line_chars");
-            }
-        }
-        SearchQueryType::Text | SearchQueryType::Regex => {
-            if query.with_stats {
-                bad.push("with_stats");
-            }
-        }
-        SearchQueryType::Fuzzy | SearchQueryType::Symbol | SearchQueryType::Ast => {
-            if query.multiline {
-                bad.push("multiline");
-            }
-            if query.context_lines > 0 {
-                bad.push("context_lines");
-            }
-            if query.word_boundary {
-                bad.push("word_boundary");
-            }
-            if query.enclosing {
-                bad.push("enclosing");
-            }
-            if query.definition_body {
-                bad.push("definition_body");
-            }
-            if query.enclosing_role != EnclosingRole::All {
-                bad.push("enclosing_role");
-            }
-            if query.exclude_comments {
-                bad.push("exclude_comments");
-            }
-            if query.exclude_strings {
-                bad.push("exclude_strings");
-            }
-            if query.query_type != SearchQueryType::Ast && query.encoding != RequestedEncoding::Auto
-            {
-                bad.push("encoding");
-            }
-            if query.with_stats {
-                bad.push("with_stats");
-            }
-            if query.kind != GlobKind::File {
-                bad.push("kind");
-            }
-            if query.output_mode != OutputMode::Content {
-                bad.push("output_mode");
-            }
-            if query.sort_by != SortBy::Path {
-                bad.push("sort_by");
-            }
-            if query.case_sensitive_explicit {
-                bad.push("case_sensitive");
-            }
+        if is_set((name, active)) {
+            bad.push(name);
         }
     }
-    bad
+    if bad.is_empty() {
+        return Ok(());
+    }
+    let hint = match query_type {
+        SearchQueryType::Git => {
+            "type: \"git\" only uses 'pattern', optional 'path', and 'max_results' — put git flags/paths inside 'pattern'"
+        }
+        SearchQueryType::Glob => {
+            "these are content-search parameters for type: \"text\" / \"regex\""
+        }
+        SearchQueryType::Text | SearchQueryType::Regex => {
+            "with_stats is only supported for type: \"glob\" queries"
+        }
+        SearchQueryType::Fuzzy => "fuzzy only matches file paths/names",
+        SearchQueryType::Symbol => "symbol ranks AST declarations by name, path and docs",
+        SearchQueryType::Ast => "ast matches syntax nodes, not text",
+    };
+    Err(format!(
+        "Parameter(s) not supported for type: \"{}\" queries: {} ({hint})",
+        query_type.as_str(),
+        bad.join(", ")
+    ))
 }
 
 pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuery, String> {
@@ -214,28 +185,7 @@ pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuer
             ));
         }
     }
-    let inapplicable = collect_inapplicable_params(&query);
-    if !inapplicable.is_empty() {
-        let list = inapplicable.join(", ");
-        let type_name = query.query_type.as_str();
-        let hint = match query.query_type {
-            SearchQueryType::Git => {
-                "type: \"git\" only uses 'pattern', optional 'path', and 'max_results' — put git flags/paths inside 'pattern'"
-            }
-            SearchQueryType::Glob => {
-                "these are content-search parameters for type: \"text\" / \"regex\""
-            }
-            SearchQueryType::Text | SearchQueryType::Regex => {
-                "with_stats is only supported for type: \"glob\" queries"
-            }
-            SearchQueryType::Fuzzy => "fuzzy only matches file paths/names",
-            SearchQueryType::Symbol => "symbol ranks AST declarations by name, path and docs",
-            SearchQueryType::Ast => "ast matches syntax nodes, not text",
-        };
-        return Err(format!(
-            "Parameter(s) not supported for type: \"{type_name}\" queries: {list} ({hint})"
-        ));
-    }
+    check_param_support(query.query_type, |(_, active)| active(&query))?;
     if query.encoding_label.is_none() && query.encoding != RequestedEncoding::Auto {
         query.encoding_label = Some(encoding_cache_key(query.encoding).to_string());
     }

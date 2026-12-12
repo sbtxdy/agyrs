@@ -4,7 +4,7 @@ use super::types::{
     DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_RESULTS, EnclosingRole, GlobKind, MAX_QUERIES_PER_CALL,
     OutputMode, SearchQuery, SearchQueryType, SortBy,
 };
-use super::{EXAMPLE_BATCH_SEARCH, validate_and_normalize_query};
+use super::{EXAMPLE_BATCH_SEARCH, check_param_support, validate_and_normalize_query};
 use agyrs_core::args::{
     ArrayParseError, CorruptedItem, collect_unknown_key_errors, format_corrupted_array_error,
     parse_maybe_json_array, parse_strict_optional_usize, with_validation_example,
@@ -172,31 +172,6 @@ pub const QUERY_KEYS: &[&str] = &[
 
 const QUERY_FOLDED_HINTS: &[(&str, &str)] = &[("caseinsensitive", "case_sensitive")];
 
-const RANKED_DISALLOWED_KEYS: &[&str] = &[
-    "multiline",
-    "context_lines",
-    "word_boundary",
-    "enclosing",
-    "definition_body",
-    "enclosing_role",
-    "exclude_comments",
-    "exclude_strings",
-    "encoding",
-    "with_stats",
-    "kind",
-    "output_mode",
-    "sort_by",
-    "case_sensitive",
-];
-
-fn collect_ranked_disallowed_keys(raw: &Map<String, Value>) -> Vec<&'static str> {
-    RANKED_DISALLOWED_KEYS
-        .iter()
-        .copied()
-        .filter(|&key| raw.get(key).is_some_and(|val| !val.is_null()))
-        .collect()
-}
-
 pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, String> {
     let unknown = collect_unknown_key_errors(raw, QUERY_KEYS, &[], QUERY_FOLDED_HINTS, "");
     if !unknown.is_empty() {
@@ -231,24 +206,10 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         query_type,
         SearchQueryType::Fuzzy | SearchQueryType::Symbol | SearchQueryType::Ast
     ) {
-        let mut disallowed = collect_ranked_disallowed_keys(raw);
-        if query_type == SearchQueryType::Ast {
-            disallowed.retain(|key| *key != "encoding");
-        }
-        if !disallowed.is_empty() {
-            let hint = if query_type == SearchQueryType::Fuzzy {
-                "fuzzy only matches file paths/names"
-            } else if query_type == SearchQueryType::Ast {
-                "ast matches syntax nodes, not text"
-            } else {
-                "symbol ranks AST declarations by name, path and docs"
-            };
-            return Err(format!(
-                "Parameter(s) not supported for type: \"{}\" queries: {} ({hint})",
-                query_type.as_str(),
-                disallowed.join(", ")
-            ));
-        }
+        // Ranked JSON queries reject explicit defaults before parsing field values.
+        check_param_support(query_type, |(name, _)| {
+            raw.get(name).is_some_and(|value| !value.is_null())
+        })?;
     }
 
     let output_mode: OutputMode = parse_opt_enum(
@@ -330,8 +291,56 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
 
 #[cfg(test)]
 mod strict_arg_tests {
-    use super::parse_single_query;
+    use super::{RequestedEncoding, SearchQuery, SearchQueryType, parse_single_query};
+    use crate::parse::validate_and_normalize_query;
     use serde_json::json;
+
+    #[test]
+    fn inapplicable_params_keep_mode_specific_order_on_both_input_paths() {
+        use SearchQueryType::{Ast, Fuzzy, Git, Glob, Regex, Symbol, Text};
+        let ranked = "multiline, context_lines, word_boundary, enclosing, definition_body, encoding, with_stats, case_sensitive";
+        for (mode, expected) in [
+            (
+                Git,
+                "case_sensitive, context_lines, multiline, word_boundary, enclosing, with_stats, encoding",
+            ),
+            (
+                Glob,
+                "enclosing, context_lines, multiline, word_boundary, encoding",
+            ),
+            (Text, "with_stats"),
+            (Regex, "with_stats"),
+            (Fuzzy, ranked),
+            (Symbol, ranked),
+            (
+                Ast,
+                "multiline, context_lines, word_boundary, enclosing, definition_body, with_stats, case_sensitive",
+            ),
+        ] {
+            let mut query = SearchQuery::new(mode, "foo");
+            query.multiline = true;
+            query.context_lines = 1;
+            query.word_boundary = true;
+            query.enclosing = true;
+            query.definition_body = true;
+            query.encoding = RequestedEncoding::Utf8;
+            query.with_stats = true;
+            query.case_sensitive = false;
+            query.case_sensitive_explicit = true;
+            let typed = validate_and_normalize_query(query).expect_err("unsupported parameters");
+            let mut raw = json!({
+                "type": mode.as_str(), "pattern": "foo", "multiline": true, "context_lines": 1,
+                "word_boundary": true, "enclosing": true, "definition_body": true,
+                "encoding": "utf-8", "with_stats": true, "case_sensitive": false
+            });
+            if mode == Ast {
+                raw["language"] = json!("rs");
+            }
+            let parsed = parse_single_query(raw.as_object().expect("query")).expect_err("invalid");
+            assert_eq!(typed, parsed);
+            assert!(typed.contains(&format!("queries: {expected} (")), "{typed}");
+        }
+    }
 
     #[test]
     fn batch_search_query_rejects_unknown_keys_with_suggestion_and_invalid_numeric_types() {
