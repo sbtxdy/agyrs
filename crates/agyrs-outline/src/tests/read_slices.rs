@@ -1321,6 +1321,17 @@ fn overlong_single_line_annotates_char_range_and_multi_slice_lists_next_targets(
         clipped.text
     );
 
+    let resumed = read(
+        &ws,
+        json!({"slices":[{"path":"bundle.min.js", "start_line":1,"end_line":1,"start_char":225,"expected_rev":content_rev(&minified)}],"max_chars":220}),
+    );
+    assert!(
+        resumed.text.contains("[L1: chars 226-")
+            && resumed.text.contains(&format!(" of {total_line1_chars};")),
+        "{}",
+        resumed.text
+    );
+
     // Later short slices receive enough budget to finish.
     ws.write(
         "first.rs",

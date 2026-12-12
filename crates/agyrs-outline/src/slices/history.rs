@@ -64,21 +64,25 @@ pub(super) fn remember(root: &Path, session: &str, path: &Path, rev: &str, sourc
 }
 
 fn baseline(root: &Path, session: &str, path: &Path, rev: &str) -> Result<Arc<str>, String> {
-    let history = RECENT.lock();
-    let Some(entry) = history
+    let mut history = RECENT.lock();
+    let Some(index) = history
         .iter()
-        .find(|item| item.matches(root, session, path, rev))
+        .position(|item| item.matches(root, session, path, rev))
     else {
         return Err(format!(
             "since_rev {rev}: baseline unavailable (missing or evicted). Read the file in this resident session first."
         ));
     };
-    if entry.created.elapsed() > TTL {
+    if history[index].created.elapsed() > TTL {
         return Err(format!(
             "since_rev {rev}: baseline expired. Read the file again."
         ));
     }
-    Ok(Arc::clone(&entry.source))
+    let source = Arc::clone(&history[index].source);
+    if let Some(entry) = history.remove(index) {
+        history.push_back(entry);
+    }
+    Ok(source)
 }
 
 type Functions<'source> = BTreeMap<String, (usize, Vec<&'source str>)>;

@@ -765,7 +765,12 @@ fn render_first_prefix(
             } else {
                 suffixes.push("]".to_string());
             }
-            (prefix, row, Some((line, total_chars)), suffixes)
+            (
+                prefix,
+                row,
+                Some((line, window.start_char, total_chars)),
+                suffixes,
+            )
         }
         Entry::Error(err, _) => {
             let prefix = format!("== {} ==\nERROR: ", err.display);
@@ -792,11 +797,16 @@ fn render_first_prefix(
         for suffix in &suffixes {
             let make_note = |shown_chars: usize| -> String {
                 match slice_line_meta {
-                    Some((line, total_chars)) => {
+                    Some((line, offset, remaining)) => {
+                        let total_chars = offset + remaining;
                         let range_label = if shown_chars == 0 {
                             format!("chars 0 of {total_chars}")
                         } else {
-                            format!("chars 1-{shown_chars} of {total_chars}")
+                            format!(
+                                "chars {}-{} of {total_chars}",
+                                offset + 1,
+                                offset + shown_chars
+                            )
                         };
                         format!(
                             "\n[L{line}: {range_label}; clipped to output budget ({bytes} bytes, {chars} chars){suffix}"
@@ -812,7 +822,7 @@ fn render_first_prefix(
                 }
             };
             // Reserve worst-case digit width for `shown_chars` using `total_chars`, then fit exact.
-            let max_note = make_note(slice_line_meta.map_or(0, |(_, total)| total));
+            let max_note = make_note(slice_line_meta.map_or(0, |(_, _, remaining)| remaining));
             let header_bytes = wire_bytes(&prefix) + wire_bytes(&max_note);
             let header_chars = prefix_chars + max_note.chars().count();
             if header_bytes <= bytes && header_chars <= chars {
@@ -820,8 +830,9 @@ fn render_first_prefix(
                     slice_safe_chars(wire_prefix(row, bytes - header_bytes), chars - header_chars);
                 let note = make_note(fitted_row.chars().count());
                 let taken = fitted_row.chars().count();
-                let line = slice_line_meta
-                    .map_or(0, |(number, total)| number + usize::from(taken == total));
+                let line = slice_line_meta.map_or(0, |(number, _, remaining)| {
+                    number + usize::from(taken == remaining)
+                });
                 return Some(Page::resume(
                     format!("{prefix}{fitted_row}{note}"),
                     entries,

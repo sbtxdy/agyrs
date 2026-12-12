@@ -623,7 +623,7 @@ fn lexical_ast_cache_key(path: &Path) -> PathBuf {
 }
 
 fn normalize_ast_cache_key(path: &Path) -> PathBuf {
-    super::repo::platform_path_key(crate::paths::canonicalize_best_effort(path))
+    lexical_ast_cache_key(&crate::paths::canonicalize_best_effort(path))
 }
 
 #[inline]

@@ -7,7 +7,7 @@ pub(super) use super::repo_watch::{DirtyState, handle_notify_event};
 use super::repo_watch::{ForcedRehash, RepoWatcher};
 pub(super) use super::repo_watch::{
     abs_lookup_key, is_ephemeral_temp_dir, is_manifest_rel_path, normalize_event_path,
-    path_is_under_dir, platform_path_key,
+    path_is_under_dir,
 };
 use super::trigram::TrigramIndex;
 use super::{RepoRegistry, SearchContentScope};

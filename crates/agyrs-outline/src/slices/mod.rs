@@ -265,15 +265,7 @@ fn read_group(
             message,
         });
     }
-    let mut windows = merged.windows;
-    for window in &mut windows {
-        window.start_char = group
-            .offsets
-            .get(&window.start)
-            .copied()
-            .unwrap_or_default();
-        window.skip_chars = window.start_char;
-    }
+    let windows = merged.windows;
     if windows.is_empty() {
         return GroupOutcome {
             file: None,
@@ -282,7 +274,15 @@ fn read_group(
         };
     }
 
-    let run_scan = |windows: Vec<Window>| -> Result<Scan, String> {
+    let run_scan = |mut windows: Vec<Window>| -> Result<Scan, String> {
+        for window in &mut windows {
+            window.start_char = group
+                .offsets
+                .get(&window.start)
+                .copied()
+                .unwrap_or_default();
+            window.skip_chars = window.start_char;
+        }
         if let Some(source) = text.as_deref() {
             if source.contains('\0') {
                 return Err("binary file contains NUL".into());
