@@ -34,33 +34,23 @@
 
 ## Quick Start
 
-### Sync Antigravity and Codex from source
-
-Run from the Windows checkout to build once and install both plugins.
-
-```powershell
-pwsh -File scripts/sync-plugin.ps1
-```
-
-The default sync requires Node.js and the Codex CLI. It installs both hosts, checks the Antigravity files, Codex marketplace and installed cache, and compares the two engine binaries. Use `-DryRun` to preview or `-Verify` to check existing installations without writing. Open a new Codex session and review `/hooks`. Codex hooks need Python 3 on PATH.
-
-Use `-HostTarget Antigravity` or `-HostTarget Codex` to install just one host. `-SkipShell` selects Antigravity code-only. To generate just the sibling `agyrs-codex` marketplace, use `-HostTarget Codex -InstallCodex:$false`. Override its path with `-CodexDir`. Use `-BinaryPath target/release/agyrs.exe` to reuse a build.
-
-Edit host templates in `plugin/` and `codex/`. Both hosts share the engine, `skills/`, logo and license. The Codex package version includes a content fingerprint for cache refreshes.
-
 ### Option 1: Prebuilt Binary (Recommended on Windows — No Rust Required)
 
-Download the latest Windows `x86_64` plugin ZIP from [GitHub Releases](https://github.com/sbtxdy/agyrs/releases) (bundles `agyrs.exe`, `plugin/`, `skills/`, and sync scripts), extract it, and run:
+Download the latest Windows `x86_64` plugin ZIP from [GitHub Releases](https://github.com/sbtxdy/agyrs/releases) (bundles `agyrs.exe`, `plugin/`, `codex/`, `skills/`, `docs/`, `specs/`, and sync scripts), extract it, and run:
 
 ```powershell
+# Default: install and verify both Antigravity and Codex (requires Node.js + Codex CLI)
 pwsh -File scripts/sync-plugin.ps1
+
+# Antigravity only (no Codex CLI required; pass -SkipShell for code-only profile)
+pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity
 ```
 
-The installer verifies versions, performs a lock-safe hot-swap of `agyrs.exe`, renders `mcp_config.json` / `hooks.json` (4 lifecycle hooks), and syncs rules & both consolidated skills (`agyrs-code-intel`, `agyrs-edit-shell`) into `~/.gemini/config/plugins/agyrs/`.
+The installer verifies versions, performs a lock-safe hot-swap of `agyrs.exe`, renders `mcp_config.json` / `hooks.json` (4 lifecycle hooks), and syncs rules & both consolidated skills (`agyrs-code-intel`, `agyrs-edit-shell`) into `~/.gemini/config/plugins/agyrs/`. When Codex is included (`-HostTarget All` or `-HostTarget Codex`), it also generates the sibling `agyrs-codex` marketplace, installs the Codex plugin, compares both engine binaries, and verifies both hosts; open a new Codex session and review `/hooks` (Codex hooks need Python 3 on PATH).
 
 ### Option 2: Build from Source (Windows)
 
-Requires **Rust 1.96+** (Edition 2024) and a C compiler (for bundled Tree-sitter grammars):
+Requires **Rust 1.96+** (Edition 2024) and a C compiler (for bundled Tree-sitter grammars). The default dual-host sync also requires **Node.js** and the **Codex CLI** (pass `-HostTarget Antigravity` or `-SkipShell` to install Antigravity only):
 
 ```bash
 git clone https://github.com/sbtxdy/agyrs.git
@@ -68,9 +58,11 @@ cd agyrs
 ```
 
 ```powershell
-# Windows (unified dual-engine agyrs.exe; pass -SkipShell for code-only profile)
+# Build once, install and verify both Antigravity and Codex
 pwsh -File scripts/sync-plugin.ps1
 ```
+
+Use `-HostTarget Antigravity` or `-HostTarget Codex` to install just one host (`-SkipShell` selects Antigravity code-only). To generate only the sibling `agyrs-codex` marketplace without installing into Codex, pass `-HostTarget Codex -InstallCodex:$false` (override its path with `-CodexDir`, or Antigravity's path with `-PluginDir`). Use `-BinaryPath target/release/agyrs.exe` to reuse a build, `-DryRun` to preview, or `-Verify` to check existing installations without writing. Edit host templates in `plugin/` and `codex/`; both hosts share the engine, `skills/`, logo, and license (the Codex package version embeds a content fingerprint for cache refreshes).
 
 > [!TIP]
 > **Activating in Antigravity**: Open **Customizations → Installed**, confirm `agyrs` is enabled, and start a **new session** to activate the `SessionStart` snapshot hook and MCP tools.
@@ -103,7 +95,7 @@ Full templates (including `"--hot-reload"` and default budget env vars) live in 
 ```
 
 - 4-hook lifecycle template (`SessionStart`, `PreToolUse`, `PostToolUse`, `PreInvocation`): [`plugin/hooks.template.json`](plugin/hooks.template.json)
-- All installer flags (`-SkipShell`, `-ShellTools`, `-ToolLoading`, `-ScrubEnv`, `-PreserveEnv`, `-DryRun`, `-ShellBashPath`, `-Verify`): [`plugin/README.md`](plugin/README.md)
+- All installer flags (`-HostTarget`, `-CodexDir`, `-InstallCodex`, `-SkipShell`, `-ShellTools`, `-ToolLoading`, `-ScrubEnv`, `-PreserveEnv`, `-DryRun`, `-ShellBashPath`, `-Verify`): [`plugin/README.md`](plugin/README.md)
 - Standalone installed-bundle & source-drift verification (source repo checkouts; for prebuilt Release ZIPs without `Cargo.toml`, omit `--check-source` or run `pwsh -File scripts/sync-plugin.ps1 -Verify`):
 
 ```bash
@@ -171,7 +163,7 @@ The unified surface exposes **15 MCP tools** (Generic: **5 eager**: `batch_searc
 | `verify_delta` / `agyrs verify-delta` | MCP lazy | Read-only comparison of recorded results in `all` and `code+verify`. Neither the tool nor the latter profile grants execution. |
 | `checkpoint` / `agyrs checkpoint` | MCP lazy | Persistent `PLUGIN_DATA` `workspace + session` undo journal (`mark`/`list`/`diff`/`rollback`), unified with built-in `edit_file\|write_file` via hooks, survives `--hot-reload`, conflict detection on manual edits |
 | `analyze` / `agyrs analyze` | MCP lazy | Static `task_context`, `diff_impact`, `dep_graph`, `affected_tests`, `symbol_refs`, `repo_map`, `pack_context` and lazy-LSP `diagnostics` / `semantic_refs`. CLI supports warm `--ipc` reuse. |
-| `rename_symbol` / `agyrs rename-symbol` | MCP lazy | Semantic cross-file rename via on-demand local LSP (`rust-analyzer`, `typescript-language-server` / TS 7, `pyright` / `basedpyright`, `gopls`) committed as CAS `apply_edits` hunks (`dry_run`, optional `verify`), tracked by `checkpoint`; refuses blind edits without LSP. `agyrs lsp status\|warmup\|restart\|stop` manages warm servers (`AGYRS_LSP_DISABLE=1` opts out) |
+| `rename_symbol` / `agyrs rename-symbol` | MCP lazy | Semantic cross-file rename via on-demand local LSP (`rust-analyzer`, `typescript-language-server` / `tsgo` / TS 7, `pyright` / `basedpyright`, `gopls`, plus opt-in C/C++ `clangd` via `AGYRS_LSP_CPP_BIN`) committed as CAS `apply_edits` hunks (`dry_run`, optional `verify`), tracked by `checkpoint`; refuses blind edits without LSP. `agyrs lsp status\|warmup\|restart\|stop` manages warm servers (`AGYRS_LSP_DISABLE=1` opts out) |
 | `agyrs verify` | CLI-only | Noise-compacted build/test runner (`CI=1 NO_COLOR=1`, Cargo multi-target aggregation, grouped root causes with budgeted source excerpts) |
 | `session-start` / `hook-pre-tool` / `hook-post-tool` / `hook-pre-invocation` | 4 Hooks | `SessionStart` snapshot, `PreToolUse` read-only guard & pre-edit snapshot for `edit_file\|write_file`, `PostToolUse` `--ipc` cache invalidation, external `checkpoint` commit & AST notices, `PreInvocation` pending notices & git drift check |
 
@@ -184,6 +176,7 @@ The unified surface exposes **15 MCP tools** (Generic: **5 eager**: `batch_searc
 | `log_read` | MCP lazy | Spill-backed log paging, dynamic compact screen fit, RE2 `filter_regex`, `verify_compact` / `digest`, `read_hint` line-start jumps, bounded cross-page ANSI/GB18030 recovery |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | MCP opt-in (`-ShellTools`) | Managed background jobs (`ready.text` / `ready.port`, `abort_on_text` / `abort_on_error`, graceful `CTRL_BREAK_EVENT` & process-tree cleanup) |
 | `agyrs doctor` / `port-listeners` / `file-locks` | CLI-only | Read-only sanitized Windows diagnostics (`--json`) for host environment, TCP port owners, and Restart Manager file locks |
+| `agyrs audit` | CLI-only | Query rotated local execution audit logs (`--last`, `--failures`, `--id`, `--json`) or prune expired temporary spill files (`agyrs audit clean`) |
 
 ### Comparing changes
 
@@ -259,6 +252,7 @@ agyrs schema batch_search --pretty
 agyrs doctor --json
 agyrs port-listeners 8080 --check-excluded --json
 agyrs file-locks "D:\path\to\file.lock" --json
+agyrs audit --last 10
 printf '%s' '{"command":"echo ok"}' | agyrs exec --stdin-json
 ```
 
@@ -292,7 +286,7 @@ Use `read_file` for a whole file when you need its full text and know it has at 
 <details>
 <summary><b>How do I safely upgrade <code>agyrs.exe</code> while an MCP session is running?</b></summary>
 
-Run `pwsh -File scripts/sync-plugin.ps1` to upgrade. After it finishes, run `pwsh -File scripts/sync-plugin.ps1 -Verify` to check the installed files and binary. The script performs a lock-safe rename hot-swap without killing live host processes, preserves customized rules and configs (emitting non-destructive `NOTICE` hints if preserved `mcp_config.json` or `hooks.json` lack new defaults like `AGYRS_SHELL_REDACT_OUTPUT=1` or `PreToolUse`/`PostToolUse`/`PreInvocation`), cleans up retired skill directories, and signals active `--hot-reload` supervisors (enabled by default on Windows; `-NoReload` skips only that run's signal, while `"AGYRS_HOT_RELOAD": "0"` disables the supervisor) to reload gracefully on idle while `PLUGIN_DATA` persistent checkpoints survive worker swaps (`agyrs reload --status` / `agyrs reload` for manual control).
+Run `pwsh -File scripts/sync-plugin.ps1` to upgrade and automatically verify both Antigravity and Codex installations (for Antigravity only, pass `-HostTarget Antigravity`, and run `pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity -Verify` whenever you want a read-only check). The script performs a lock-safe rename hot-swap without killing live host processes, preserves customized rules and configs (emitting non-destructive `NOTICE` hints if preserved `mcp_config.json` or `hooks.json` lack new defaults like `AGYRS_SHELL_REDACT_OUTPUT=1` or `PreToolUse`/`PostToolUse`/`PreInvocation`), cleans up retired skill directories, and signals active `--hot-reload` supervisors (enabled by default on Windows; `-NoReload` skips only that run's signal, while `"AGYRS_HOT_RELOAD": "0"` disables the supervisor) to reload gracefully on idle while `PLUGIN_DATA` persistent checkpoints survive worker swaps (`agyrs reload --status` / `agyrs reload` for manual control).
 
 </details>
 

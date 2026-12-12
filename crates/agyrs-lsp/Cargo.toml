@@ -1,6 +1,6 @@
 [package]
 name = "agyrs-lsp"
-description = "On-demand lazy multi-language LSP proxy (rust-analyzer, typescript-language-server, pyright/basedpyright, gopls) for agyrs"
+description = "On-demand lazy multi-language LSP proxy (rust-analyzer, typescript-language-server/tsgo/TS 7, pyright/basedpyright, gopls, opt-in clangd) for agyrs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

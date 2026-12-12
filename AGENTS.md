@@ -14,7 +14,7 @@
 | 源码复读、版本与去重 | `crates/agyrs-outline/src/slices/` → `history.rs`、`render.rs` | `agyrs-outline` |
 | 符号排序、测试路径判定 | `crates/agyrs-search/src/scan/symbol.rs`、`crates/agyrs-core/src/lang.rs` | `agyrs-search`、`agyrs-core` |
 | MCP 参数与 CLI 参数 | `crates/agyrs-mcp/src/tools.rs`、`crates/agyrs-mcp/src/cli/` | `agyrs-mcp` 的 `contract_tests` |
-| 事务与验证失败回滚 | `crates/agyrs-edits/src/lib.rs` → `render/inline_verify.rs` | `agyrs-edits` 的 `tests/transactions.rs` |
+| 事务与验证失败回滚 | `crates/agyrs-edits/src/lib.rs` → `render/inline_verify.rs` | `agyrs-edits` 的 `src/tests/transactions.rs` |
 | 日志分页与续读 | `crates/agyrs-shell/src/jobs/read.rs` → `read_pages.rs` | `agyrs-shell` 的 `jobs/read_tests.rs` |
 
 ## 协作与熔断

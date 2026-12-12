@@ -94,5 +94,5 @@ Use the `CLI:` binary from `SessionStart`. For commands supporting `--no-ipc`, p
 - `agyrs changes --target LABEL` — review task evidence.
 - `agyrs read <FILE>:N-M` (or `<FILE>::<SYMBOL>`) — emit sliced code + `rev`.
 - `agyrs analyze <ACTION>` (or `diff-impact`, `dep-graph`, `affected-tests`, `refs`, `repo-map`, `pack`) — run static impact & graph queries from shell.
-- `agyrs diagnostics <PATH...> [--severity <LEVEL>] [--max-chars <N>]` — lazy-start an installed LSP server (`rust-analyzer`, `typescript-language-server` / TS 7 `tsc.exe --lsp`, `pyright`, `gopls`) for live type diagnostics.
+- `agyrs diagnostics <PATH...> [--severity <LEVEL>] [--max-chars <N>]` — lazy-start an installed LSP server (`rust-analyzer`, `typescript-language-server` / `tsgo` / TS 7 `tsc.exe --lsp`, `pyright` / `basedpyright`, `gopls`, or opt-in C/C++ `clangd` via `AGYRS_LSP_CPP_BIN`) for live type diagnostics.
 - `agyrs semantic-refs <FILE> --line <N> --character <C>` or `agyrs semantic-refs --symbol <NAME> [--scope <PATH>]` — query LSP references or scoped AST fallback. `--character` is a 0-based UTF-16 column. Both commands accept `--max-chars` (64–200000) and default to 60 results. Manage servers via `agyrs lsp status|warmup|restart|stop`; disable via `AGYRS_LSP_DISABLE=1`.

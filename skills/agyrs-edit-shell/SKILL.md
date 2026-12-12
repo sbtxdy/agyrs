@@ -44,7 +44,7 @@ Check `structuredContent.write`, `syntax`, `verify`, `rollback` and `tests` sepa
 
 - **`code_actions`**: Preview local LSP Quick Fix / Auto-Import edits with `path` and `symbol` or `line` + `character`. Review the diff, then repeat the same selection with the exact `action_id` to apply via strict CAS and `checkpoint`. `dry_run: true` never writes. Re-preview stale actions. Never run LSP commands or apply resource operations manually.
 
-- **`rename_symbol`**: Queries an on-demand local LSP server (`rust-analyzer`, `typescript-language-server` / TS 7, `pyright`, `gopls`), maps its workspace edits into CAS-guarded `apply_edits` hunks (including `dry_run: true` preview and optional post-commit `verify` in unified mode), and participates in `checkpoint` rollback and resident IPC invalidation (`agyrs rename-symbol` in CLI).
+- **`rename_symbol`**: Queries an on-demand local LSP server (`rust-analyzer`, `typescript-language-server` / `tsgo` / TS 7, `pyright` / `basedpyright`, `gopls`, or opt-in C/C++ `clangd` via `AGYRS_LSP_CPP_BIN`), maps its workspace edits into CAS-guarded `apply_edits` hunks (including `dry_run: true` preview and optional post-commit `verify` in unified mode), and participates in `checkpoint` rollback and resident IPC invalidation (`agyrs rename-symbol` in CLI).
 - **`checkpoint`** (`action: "mark" | "list" | "diff" | "rollback"`): Maintains a persistent `workspace + session` rollback journal stored in `PLUGIN_DATA` outside the repo (never writes `.agyrs` inside the repo) and survives `--hot-reload`.
 
 - `PreToolUse` (`hook-pre-tool`) captures pre-edit snapshots and AST baselines, and `PostToolUse` (`hook-post-tool`) commits external built-in `edit_file` / `write_file` mutations into the same session timeline (plus IPC invalidation and syntax/API notices) so `checkpoint` can diff or roll back both `apply_edits` and built-in edits together.
@@ -72,6 +72,7 @@ Use the `CLI:` executable from `SessionStart` for read-only sanitized Windows di
 - `agyrs doctor --json` — inspect host environment, plugin/binary versions, and shell readiness (`--cwd`, `--which`, `--which-shell bash|pwsh`).
 - `agyrs port-listeners <PORT> [--check-excluded] --json` — diagnose `EADDRINUSE` owning PIDs and excluded port ranges.
 - `agyrs file-locks "<ABS_PATH>" --json` — diagnose `EBUSY`/`EPERM`/`EACCES` via Restart Manager.
+- `agyrs audit [--last N | --failures | --id ID] [--json]` / `agyrs audit clean` — query local execution audit logs or prune expired spill files.
 - `agyrs apply --dry-run --show-diff --syntax-check strict --json-file patch.json` (or `--json-stdin`).
 - `agyrs checkpoint mark|list|diff|rollback ...` — inspect or revert session checkpoints from CLI.
 - `agyrs code-actions --path FILE --line N [--session-id ID]` — preview fixes before repeating with `--action-id HEX`.

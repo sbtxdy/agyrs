@@ -32,7 +32,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs inspect --symbol NAME | --path FILE --line N       Definition, type, implementations, callers and tests\n\
            agyrs trace SYMBOL [--to SYMBOL]                         Static call graph; opt in to semantic evidence\n\
            agyrs verify-delta [--checkpoint LABEL]                  Compare recorded runs without executing commands\n\
-           agyrs code-actions --json-stdin                          Preview or apply a bound LSP quick fix\n\
+           agyrs code-actions --path FILE --line N | --symbol NAME  Preview or apply a bound LSP quick fix\n\
            agyrs diagnostics [OPTIONS] [PATHS...]                   LSP diagnostics (defaults to Git dirty files)\n\
            agyrs semantic-refs [OPTIONS] <PATH> [SYMBOL]            LSP semantic references (AST fallback)\n\
            agyrs lsp [status|warmup|restart|stop] [LANG]            Inspect or control lazy LSP servers\n\

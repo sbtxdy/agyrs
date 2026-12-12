@@ -34,33 +34,23 @@
 
 ## 快速开始
 
-### 从源码同步 Antigravity 和 Codex
-
-在 Windows 仓库根目录执行，构建一次并安装到两个宿主。
-
-```powershell
-pwsh -File scripts/sync-plugin.ps1
-```
-
-默认同步需要 Node.js 和 Codex CLI。脚本安装两端后自动校验 Antigravity 安装文件、Codex 市场包与已安装缓存，并比对两端引擎。`-Verify` 只核对现有安装。更新后新开 Codex 会话，在 `/hooks` 检查信任状态。Codex 钩子需要 PATH 中的 Python 3。
-
-只装一端时加 `-HostTarget Antigravity` 或 `-HostTarget Codex`。`-SkipShell` 仅装 Antigravity 纯代码版。只生成 Codex 市场包时用 `-HostTarget Codex -InstallCodex:$false`。
-
-共用引擎、`skills/`、图标及许可证。宿主配置分别在 `plugin/` 和 `codex/`。`-PluginDir` 指定反重力目录，`-CodexDir` 指定专用市场，默认为仓库同级的 `agyrs-codex`。市场包版本由引擎版本和内容摘要生成，无需手改。可用 `-DryRun` 预览，或用 `-BinaryPath target/release/agyrs.exe` 复用已构建引擎。
-
 ### 方式一：下载预编译包（Windows 推荐，免 Rust 环境）
 
-前往 [GitHub Releases](https://github.com/sbtxdy/agyrs/releases) 下载最新 Windows `x86_64` 插件 ZIP（内含 `agyrs.exe`、`plugin/`、`skills/` 与同步脚本），解压后在目录内执行：
+前往 [GitHub Releases](https://github.com/sbtxdy/agyrs/releases) 下载最新 Windows `x86_64` 插件 ZIP（内含 `agyrs.exe`、`plugin/`、`codex/`、`skills/`、`docs/`、`specs/` 与同步脚本），解压后在目录内执行：
 
 ```powershell
+# 默认：安装并校验 Antigravity 和 Codex 两端（需 Node.js + Codex CLI）
 pwsh -File scripts/sync-plugin.ps1
+
+# 仅安装 Antigravity（免 Codex CLI；纯代码版加 -SkipShell）
+pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity
 ```
 
-脚本会自动校验版本、锁安全热替换 `agyrs.exe`、渲染 `mcp_config.json` / `hooks.json`（4 项生命周期钩子）并同步规则与 2 份整合技能（`agyrs-code-intel`、`agyrs-edit-shell`）至 `~/.gemini/config/plugins/agyrs/`。
+脚本会自动校验版本、锁安全热替换 `agyrs.exe`、渲染 `mcp_config.json` / `hooks.json`（4 项生命周期钩子）并同步规则与 2 份整合技能（`agyrs-code-intel`、`agyrs-edit-shell`）至 `~/.gemini/config/plugins/agyrs/`。包含 Codex 时（`-HostTarget All` 或 `-HostTarget Codex`），还会同步生成同级 `agyrs-codex` 市场包、安装到 Codex 并校验两端安装与引擎二进制；更新后请新开 Codex 会话并在 `/hooks` 检查信任状态（Codex 钩子需要 PATH 中的 Python 3）。
 
-### 方式二：源码一键编译安装（Windows）
+### 方式二：从源码编译并同步（Windows）
 
-需 **Rust 1.96+**（Edition 2024）及 C 编译器（编译内置 Tree-sitter 语法）：
+需 **Rust 1.96+**（Edition 2024）及 C 编译器（编译内置 Tree-sitter 语法）。默认双端同步还需 **Node.js** 与 **Codex CLI**（仅装 Antigravity 可加 `-HostTarget Antigravity` 或 `-SkipShell`）：
 
 ```bash
 git clone https://github.com/sbtxdy/agyrs.git
@@ -68,9 +58,11 @@ cd agyrs
 ```
 
 ```powershell
-# Windows（统一双引擎 agyrs.exe，仅装代码引擎可加 -SkipShell）
+# 构建一次，安装并校验 Antigravity 和 Codex 两端
 pwsh -File scripts/sync-plugin.ps1
 ```
+
+只装一端时加 `-HostTarget Antigravity` 或 `-HostTarget Codex`（`-SkipShell` 仅装 Antigravity 纯代码版）。只生成同级 `agyrs-codex` 市场包而不安装到 Codex 时加 `-HostTarget Codex -InstallCodex:$false`；可用 `-PluginDir` / `-CodexDir` 覆盖安装路径，`-BinaryPath target/release/agyrs.exe` 复用已构建引擎，`-DryRun` 预览，`-Verify` 只核对现有安装不写入。宿主模板分别维护在 `plugin/` 与 `codex/`，两端共用引擎、`skills/`、图标与许可证（Codex 市场包版本自动嵌入内容摘要用于缓存刷新）。
 
 > [!TIP]
 > **Antigravity 启用提示**：安装完成后打开侧边栏 **Customizations → Installed** 确认 `agyrs` 已开启，开启一个**新会话**即可自动激活 `SessionStart` 快照钩子与 MCP 工具。
@@ -103,7 +95,7 @@ pwsh -File scripts/sync-plugin.ps1
 ```
 
 - 4 项生命周期钩子模板（`SessionStart`、`PreToolUse`、`PostToolUse`、`PreInvocation`）：[`plugin/hooks.template.json`](plugin/hooks.template.json)
-- 同步脚本全部参数（`-SkipShell`、`-ShellTools`、`-ToolLoading`、`-ScrubEnv`、`-PreserveEnv`、`-DryRun`、`-ShellBashPath`、`-Verify`）：[`plugin/README.md`](plugin/README.md)
+- 同步脚本全部参数（`-HostTarget`、`-CodexDir`、`-InstallCodex`、`-SkipShell`、`-ShellTools`、`-ToolLoading`、`-ScrubEnv`、`-PreserveEnv`、`-DryRun`、`-ShellBashPath`、`-Verify`）：[`plugin/README.md`](plugin/README.md)
 - 本地独立对账已装插件与源码指纹（仅适用于源码仓库；预编译 Release ZIP 不含 `Cargo.toml`，请去掉 `--check-source` 运行 `node scripts/verify-install.mjs` 或 `pwsh -File scripts/sync-plugin.ps1 -Verify`）：
 
 ```bash
@@ -171,7 +163,7 @@ node scripts/verify-install.mjs --check-source
 | `verify_delta` / `agyrs verify-delta` | MCP 懒加载 | 仅 `all` 和 `code+verify` 可见，只比较已记录结果。该工具和 `code+verify` 都不授予执行权限。 |
 | `checkpoint` / `agyrs checkpoint` | MCP 懒加载 | 存于 `PLUGIN_DATA` 的 `workspace + session` 持久化撤回流水（`mark`/`list`/`diff`/`rollback`），经钩子纳管内置 `edit_file\|write_file` 改写、跨 `--hot-reload` 保留、手改冲突检测 |
 | `analyze` / `agyrs analyze` | MCP 懒加载 | 静态 `task_context`、`diff_impact`、`dep_graph`、`affected_tests`、`symbol_refs`、`repo_map`、`pack_context` 与懒启 LSP 的 `diagnostics`、`semantic_refs`。CLI 支持常驻 `--ipc` 热缓存复用。 |
-| `rename_symbol` / `agyrs rename-symbol` | MCP 懒加载 | 按需懒启本机 LSP（`rust-analyzer`、`typescript-language-server` / TS 7、`pyright` / `basedpyright`、`gopls`）做跨文件语义重命名，结果转为 CAS `apply_edits` 原子提交（支持 `dry_run` 与可选 `verify`），纳入 `checkpoint` 撤回；无 LSP 时拒绝盲改。`agyrs lsp status\|warmup\|restart\|stop` 管理常驻 LSP（`AGYRS_LSP_DISABLE=1` 关闭） |
+| `rename_symbol` / `agyrs rename-symbol` | MCP 懒加载 | 按需懒启本机 LSP（`rust-analyzer`、`typescript-language-server` / `tsgo` / TS 7、`pyright` / `basedpyright`、`gopls`，以及通过 `AGYRS_LSP_CPP_BIN` 可选启用的 C/C++ `clangd`）做跨文件语义重命名，结果转为 CAS `apply_edits` 原子提交（支持 `dry_run` 与可选 `verify`），纳入 `checkpoint` 撤回；无 LSP 时拒绝盲改。`agyrs lsp status\|warmup\|restart\|stop` 管理常驻 LSP（`AGYRS_LSP_DISABLE=1` 关闭） |
 | `agyrs verify` | 仅 CLI | 压缩噪声的构建/测试校验器（受控 `CI=1 NO_COLOR=1` 捕获、Cargo 多目标汇总、按根因折叠并附多处源码上下文） |
 | `session-start` / `hook-pre-tool` / `hook-post-tool` / `hook-pre-invocation` | 4 项钩子 | `SessionStart` 快照、`PreToolUse` 只读目录拦截与 `edit_file\|write_file` 改前快照、`PostToolUse` `--ipc` 缓存失效、外部编辑记入 `checkpoint` 与 AST 提醒入队、`PreInvocation` 挂起提醒与 Git 漂移提示 |
 
@@ -184,6 +176,7 @@ node scripts/verify-install.mjs --check-source
 | `log_read` | MCP 懒加载 | 转存日志分页、动态紧凑首屏拟合、RE2 `filter_regex`、`verify_compact` / `digest`、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | MCP 选装（`-ShellTools`） | 托管后台作业生命周期（`ready.text` / `ready.port` 内核校验、`abort_on_text` / `abort_on_error`、`CTRL_BREAK_EVENT` 优雅停机与整树清理） |
 | `agyrs doctor` / `port-listeners` / `file-locks` | 仅 CLI | 原生只读脱敏 Windows 诊断（`--json`），覆盖宿主环境、TCP 端口占用与 Restart Manager 文件锁 |
+| `agyrs audit` | 仅 CLI | 查询本机轮转执行审计日志（`--last`、`--failures`、`--id`、`--json`）或清理过期临时转存文件（`agyrs audit clean`） |
 
 ### 比较改动
 
@@ -259,6 +252,7 @@ agyrs schema batch_search --pretty
 agyrs doctor --json
 agyrs port-listeners 8080 --check-excluded --json
 agyrs file-locks "D:\path\to\file.lock" --json
+agyrs audit --last 10
 printf '%s' '{"command":"echo ok"}' | agyrs exec --stdin-json
 ```
 
@@ -292,7 +286,7 @@ Shell 紧凑纯文本首屏取内联预算和 `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES
 <details>
 <summary><b>正在运行 MCP 服务时如何安全升级 <code>agyrs.exe</code>？</b></summary>
 
-运行 `pwsh -File scripts/sync-plugin.ps1` 完成升级，升级后运行 `pwsh -File scripts/sync-plugin.ps1 -Verify` 核对文件与二进制指纹。脚本通过同目录改名旧映像实现锁安全热替换，保留用户自定义规则与配置（若旧版 `mcp_config.json` 或 `hooks.json` 缺少 `AGYRS_SHELL_REDACT_OUTPUT=1` 或 `PreToolUse`/`PostToolUse`/`PreInvocation` 等新默认项会给出非破坏性 `NOTICE` 提示），自动清理已退役旧技能目录，并通知常驻 `--hot-reload` 代理在空闲时蓝绿切换新进程，而 `PLUGIN_DATA` 持久化检查点会跨重启保留（`-NoReload` 仅跳过本次信号，`AGYRS_HOT_RELOAD=0` 可关闭常驻代理，也可通过 `agyrs reload --status` / `agyrs reload` 手动控制）。
+运行 `pwsh -File scripts/sync-plugin.ps1` 即可完成双端升级并自动核对两端文件与二进制指纹（仅升级 Antigravity 时加 `-HostTarget Antigravity`，需要只读核对时再运行 `pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity -Verify`）。脚本通过同目录改名旧映像实现锁安全热替换，保留用户自定义规则与配置（若旧版 `mcp_config.json` 或 `hooks.json` 缺少 `AGYRS_SHELL_REDACT_OUTPUT=1` 或 `PreToolUse`/`PostToolUse`/`PreInvocation` 等新默认项会给出非破坏性 `NOTICE` 提示），自动清理已退役旧技能目录，并通知常驻 `--hot-reload` 代理在空闲时蓝绿切换新进程，而 `PLUGIN_DATA` 持久化检查点会跨重启保留（`-NoReload` 仅跳过本次信号，`AGYRS_HOT_RELOAD=0` 可关闭常驻代理，也可通过 `agyrs reload --status` / `agyrs reload` 手动控制）。
 
 </details>
 

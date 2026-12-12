@@ -37,7 +37,7 @@ const GUIDES: [GuideSpec; 2] = [
         scope: GuideScope::CodeIntel,
         prompt_name: "agyrs-code-intel-guide",
         prompt_title: "Code Intelligence & Static Analysis (agyrs)",
-        prompt_description: "Token-budgeted recon, AST navigation, and static/LSP analysis for SessionStart snapshot, batch_search, quick_outline, read_slices, analyze, and CLI fallbacks.",
+        prompt_description: "Token-budgeted recon, AST navigation, and static/LSP analysis for SessionStart snapshot, batch_search, quick_outline, read_slices, inspect, trace, changes, analyze, and CLI fallbacks.",
         uri: "skill://agyrs-code-intel/SKILL.md",
         resource_name: "agyrs-code-intel SKILL.md",
         resource_description: "Codebase recon, AST outlines/slices, and repository analysis playbook.",
@@ -178,7 +178,7 @@ const FULL_SHELL_INSTRUCTIONS: &str = concat!(
     "Windows native shell (Git Bash, PowerShell 7, Python) MCP server. Runs with full user permissions outside any sandbox.\n",
     "Omit cwd when a single workspace is active; pass absolute cwd for multi-root or external targets.\n",
     "Chain dependent commands in exec, use exec_batch for 2-16 independent commands, job_start/job_wait/job_kill for background tasks, and log_read for snapshots or paging.\n",
-    "MSYS path conversion is off by default (use cygpath -m for native programs). Follow hint and read_hint; run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-edit-shell-guide` or read `skill://agyrs-edit-shell/SKILL.md` for calling rules."
+    "MSYS path conversion is off by default (use cygpath -m for native programs). Follow cursor, hint, and read_hint; run CLI `agyrs doctor|port-listeners|file-locks --json` for diagnostics. Call prompt `agyrs-edit-shell-guide` or read `skill://agyrs-edit-shell/SKILL.md` for calling rules."
 );
 
 /// Builds handshake `instructions` for the enabled shell tool subset in `filter`.
@@ -205,7 +205,7 @@ pub fn shell_instructions_for(filter: &ToolFilter) -> Cow<'static, str> {
         workflow_clauses.push("log_read for snapshots or paging".to_string());
     }
     let follow_clause = if filter.is_enabled("log_read") {
-        "Follow hint and read_hint;"
+        "Follow cursor, hint, and read_hint;"
     } else {
         "Follow hint;"
     };
