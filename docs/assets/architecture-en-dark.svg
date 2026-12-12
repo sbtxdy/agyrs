@@ -107,7 +107,7 @@
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#0C121C" stroke="#1F2C3D" stroke-width="1"/>
       <rect x="6" y="5" width="166" height="24" rx="6" fill="rgba(249,115,22,0.18)" stroke="rgba(250,204,21,0.5)" stroke-width="1"/>
       <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#FDE047">analyze (MCP + CLI)</text>
-      <text x="184" y="21.5" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="12.5" fill="#F8FAFC">8 actions · 6 AST/graph + 2 lazy LSP</text>
+      <text x="184" y="21.5" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="12.5" fill="#F8FAFC">9 actions · 7 AST/graph + 2 lazy LSP</text>
     </g>
   </g>
 

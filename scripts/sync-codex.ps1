@@ -4,7 +4,7 @@ function Test-CodexDestination {
     $template = Join-Path $RepoRoot 'codex\hooks.json'
     if (-not $ForceTemplates -and (Test-Path -LiteralPath $hooks) -and
         (Get-FileHash -LiteralPath $hooks).Hash -ne (Get-FileHash -LiteralPath $template).Hash) {
-        throw "Existing Codex hooks differ. Review $hooks before using -ForceTemplates."
+        Write-Warning "Preserving existing Codex hooks at $hooks; pass -ForceTemplates to replace them."
     }
     if (Test-Path -LiteralPath $market) {
         $existing = Get-Content -LiteralPath $market -Encoding UTF8 -Raw | ConvertFrom-Json
@@ -13,8 +13,9 @@ function Test-CodexDestination {
         }
     }
     if ($InstallCodex -and -not $Verify) {
-        $markets = codex plugin marketplace list --json | ConvertFrom-Json
+        $marketOutput = codex plugin marketplace list --json
         if ($LASTEXITCODE -ne 0) { throw "Cannot list Codex marketplaces." }
+        $markets = $marketOutput | ConvertFrom-Json
         $registered = $markets.marketplaces | Where-Object name -eq 'agyrs-local'
         if ($registered -and $registered.root.TrimEnd('\') -ne $CodexDir.TrimEnd('\')) {
             throw "agyrs-local is registered at $($registered.root). Use -CodexDir to match."
@@ -32,13 +33,27 @@ function Sync-CodexMarketplace {
     $engine = Join-Path $package "bin\agyrs.exe"
     $tools = ($DefaultCodeTools + $ValidShellTools) -join ','
     $utf8 = [Text.UTF8Encoding]::new($false)
+    $version = (Get-Content -LiteralPath $SourceManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
     if ($DryRun -and -not $Verify) {
+        if (Test-Path -LiteralPath $ReleaseExe -PathType Leaf) {
+            $dryRunVersion = & $ReleaseExe --version
+            if ($LASTEXITCODE -ne 0 -or $dryRunVersion.Trim() -ne "agyrs $version") { throw "Unexpected Codex binary version: $dryRunVersion" }
+            $dryRunSchema = & $ReleaseExe --tools $tools schema
+            if ($LASTEXITCODE -ne 0 -or -not $dryRunSchema) { throw "Unsupported Codex tool selection." }
+            $null = $dryRunSchema | ConvertFrom-Json
+        }
         Write-Host "[DryRun] Would sync $ReleaseExe and shared skills to $package"
         if ($InstallCodex) { Write-Host "[DryRun] Would install agyrs@agyrs-local from $CodexDir" }
         return
     }
-    $version = (Get-Content -LiteralPath $SourceManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
-    $image = if ($Verify -and -not $BinaryPath) { $engine } else { $ReleaseExe }
+    $expectedBinary = if ($BinaryPath) { $BinaryPath } elseif (Test-Path -LiteralPath $ReleaseExe -PathType Leaf) { $ReleaseExe } elseif (Test-Path -LiteralPath $TargetExe -PathType Leaf) { $TargetExe } else { "" }
+    if ($Verify -and $expectedBinary -and -not (Test-Path -LiteralPath $expectedBinary -PathType Leaf)) {
+        throw "Codex verification binary not found: $expectedBinary"
+    }
+    if ($Verify -and -not $expectedBinary) {
+        Write-Warning "No external engine binary is available; verifying the installed version and package files only."
+    }
+    $image = if ($Verify) { $engine } else { $ReleaseExe }
     $actual = & $image --version
     if ($LASTEXITCODE -ne 0 -or $actual.Trim() -ne "agyrs $version") { throw "Unexpected Codex binary version: $actual" }
     $schema = & $image --tools $tools schema
@@ -47,13 +62,18 @@ function Sync-CodexMarketplace {
 
     $files = [ordered]@{
         $market = $marketSource
-        $engine = $image
         (Join-Path $package 'LICENSE') = $SourceLicensePath
         (Join-Path $package 'assets\logo.svg') = Join-Path $SourceAssetsDir 'logo.svg'
         (Join-Path $package '.mcp.json') = Join-Path $source 'mcp.json'
-        (Join-Path $package 'hooks\hooks.json') = Join-Path $source 'hooks.json'
         (Join-Path $package 'hooks\codex_hook.py') = Join-Path $source 'codex_hook.py'
     }
+    $codexHooks = Join-Path $package 'hooks\hooks.json'
+    $hookTemplate = Join-Path $source 'hooks.json'
+    $preserveHooks = -not $ForceTemplates -and (Test-Path -LiteralPath $codexHooks -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $codexHooks).Hash -ne (Get-FileHash -LiteralPath $hookTemplate).Hash
+    $files[$codexHooks] = if ($preserveHooks) { $codexHooks } else { $hookTemplate }
+    $binarySource = if ($Verify -and $expectedBinary) { $expectedBinary } elseif ($Verify) { $engine } else { $image }
+    $files[$engine] = $binarySource
     foreach ($skill in (Get-ChildItem -LiteralPath $SourceSkillsDir -Recurse -File | Sort-Object FullName)) {
         $relative = $skill.FullName.Substring($RepoRoot.Length + 1)
         $files[(Join-Path $package $relative)] = $skill.FullName
@@ -67,8 +87,12 @@ function Sync-CodexMarketplace {
     $identity = ($hashes.Values -join '') + $launcher + $template
     $digest = [Security.Cryptography.SHA256]::Create().ComputeHash($utf8.GetBytes($identity))
     $suffix = [BitConverter]::ToString($digest, 0, 6).Replace('-', '').ToLowerInvariant()
-    $engineVersion = [version]$version
-    $series = '{0}.{1}.{2}-local' -f $engineVersion.Major, $engineVersion.Minor, ($engineVersion.Build + 1)
+    $versionMatch = [regex]::Match($version, '^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$')
+    if (-not $versionMatch.Success) { throw "Unsupported engine SemVer: $version" }
+    $major = [int]$versionMatch.Groups[1].Value
+    $minor = [int]$versionMatch.Groups[2].Value
+    $patch = [int]$versionMatch.Groups[3].Value
+    $series = '{0}.{1}.{2}-local' -f $major, $minor, ($patch + 1)
     $previous = if (Test-Path -LiteralPath $manifest) {
         (Get-Content -LiteralPath $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).version
     }

@@ -150,7 +150,7 @@ if ($HostTarget -ne "Antigravity") {
     Test-CodexDestination
     if ($Verify -or $DryRun) {
         Sync-CodexMarketplace
-        if ($HostTarget -eq "Codex") { return }
+        if ($HostTarget -eq "Codex" -and $Verify) { return }
     }
 } elseif ($InstallCodex -or $CodexDir) {
     throw "Select -HostTarget Codex or All to use Codex options."

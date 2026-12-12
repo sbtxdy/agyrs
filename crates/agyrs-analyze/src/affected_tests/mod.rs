@@ -374,7 +374,8 @@ fn ranked_checks(
         .iter()
         .filter_map(|p| {
             let p = Path::new(p);
-            Some((family(p), p.file_stem()?.to_str()?))
+            let key = (family(p), p.file_stem()?.to_str()?);
+            (key != ("rs", "tests")).then_some(key)
         })
         .collect();
     let parents: HashSet<_> = changed

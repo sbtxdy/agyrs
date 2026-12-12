@@ -236,6 +236,7 @@ pub(super) async fn run_semantic_refs_cli(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agyrs_core::limits::resolve_inline_max_bytes;
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
@@ -304,7 +305,10 @@ mod tests {
         assert!(dotted.payload.get("path").is_none(), "{:?}", dotted.payload);
         assert_eq!(dotted.payload.get("symbol"), Some(&json!("Widget.render")));
         assert_eq!(dotted.payload.get("max_chars"), Some(&json!(15000)));
-        assert_eq!(dotted.cfg.inline_max_bytes, 15_000);
+        assert_eq!(
+            dotted.cfg.inline_max_bytes,
+            resolve_inline_max_bytes(None).max(15_000)
+        );
 
         // 2. Existing bare filename under --cwd resolves as path (even though not in process cwd).
         let PrepareSemanticRefsOutcome::Ready(existing_file) =

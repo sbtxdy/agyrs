@@ -27,6 +27,8 @@ const ACTIONS: &[(&str, &str)] = &[
     ("重命名", "rename"),
 ];
 const ALIASES: &[(&str, &str)] = &[
+    ("钩子", "hook"),
+    ("热重载", "hot[_-]?reload"),
     ("验证", "verify|validation"),
     ("校验", "verify|validate"),
     ("失败", "fail|error"),
@@ -73,19 +75,32 @@ impl Query {
             }
             tokenized.push(ch);
         }
+        if !raw.is_ascii() {
+            for phrase in ACTIONS
+                .iter()
+                .chain(ALIASES)
+                .map(|&(phrase, _)| phrase)
+                .chain(["帮我", "修复", "的问题", "问题"])
+            {
+                if tokenized.contains(phrase) {
+                    tokenized = tokenized.replace(phrase, &format!(" {phrase} "));
+                }
+            }
+        }
+        tokenized.make_ascii_lowercase();
         for word in tokenized
             .split(|ch: char| !ch.is_alphanumeric())
             .filter(|word| !word.is_empty())
         {
             if matches!(
                 word,
-                "帮我" | "修复" | "的问题" | "问题" | "please" | "fix" | "the"
+                "帮我" | "修复" | "的" | "问题" | "please" | "fix" | "the"
             ) {
                 continue;
             }
             let before = terms.len();
             for (index, &(phrase, aliases)) in ACTIONS.iter().chain(ALIASES).enumerate() {
-                if word.contains(phrase)
+                if word == phrase
                     || (index < ACTIONS.len()
                         && aliases
                             .split('|')
@@ -182,7 +197,7 @@ impl Query {
             let action = name.is_some_and(|name| self.actions.is_match(name));
             let mut score = coverage * 60 + count * 20 + path_terms.iter().count() * 12;
             if coverage < self.terms.len() && self.terms.len() <= 3 && group != Group::Rule {
-                if !action || self.terms.len() != 2 {
+                if !action && coverage < 2 {
                     continue;
                 }
                 let nearby = &lines[index.saturating_sub(8)..lines.len().min(index + 16)];

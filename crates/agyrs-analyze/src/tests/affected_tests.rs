@@ -7,6 +7,32 @@ use agyrs_outline::TreeSitterAstAnalyzer;
 use std::sync::Arc;
 
 #[tokio::test]
+async fn affected_tests_does_not_link_unrelated_rust_tests_modules_by_stem() {
+    let ws = TempDirGuard::new("affected-tests-stem");
+    for name in ["local", "unrelated"] {
+        ws.write(
+            &format!("crates/{name}/Cargo.toml"),
+            &format!("[package]\nname = '{name}'\n"),
+        );
+        ws.write(&format!("crates/{name}/src/lib.rs"), "mod tests;\n");
+        ws.write(
+            &format!("crates/{name}/src/tests.rs"),
+            "#[test]\nfn check() {}\n",
+        );
+    }
+    let out = run_affected_tests(
+        vec!["crates/local/src/tests.rs".into()],
+        None,
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(out.text.contains("-p local"), "{}", out.text);
+    assert!(!out.text.contains("unrelated"), "{}", out.text);
+}
+
+#[tokio::test]
 async fn owner_and_direct_tests_precede_module_candidates_and_transitive_dependents() {
     let ws = TempDirGuard::new("affected-tiers");
     ws.write("Cargo.toml", "[package]\nname = 'z-owner'\n");

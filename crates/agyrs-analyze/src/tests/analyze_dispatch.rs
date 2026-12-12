@@ -286,6 +286,70 @@ async fn task_context_ranks_actions_and_separates_method_callers_from_tests() {
 }
 
 #[tokio::test]
+async fn task_context_matches_calls_per_occurrence_before_capping_sites() {
+    let ws = TempDirGuard::new("task-call-sites");
+    ws.write("src/lib.rs", "pub fn parse<T>() {}\nfn both() { obj.parse(); parse::<Vec<u8>>(); }\nfn other() { obj.parse::<T>(); }\nstruct A;\nimpl A {\n    fn run() {}\n}\n");
+    ws.write(
+        "src/calls.rs",
+        &format!("{}fn right() {{ A::run(); }}\n", "B::run();\n".repeat(70)),
+    );
+    ws.write("app.ts", "parse<Map<string, number>>();\n");
+    ws.write("app.py", "parse()\n");
+    ws.write("app.go", "package app\nfunc work() { parse[[]int]() }\n");
+    let cfg = ToolRuntimeConfig::default();
+    let calls = run_analyze(
+        json!({"action":"task_context","symbol":"parse", "def_file":"src/lib.rs"}),
+        ws.path(),
+        cfg,
+        analyzer(),
+    )
+    .await;
+    for expected in ["both -> parse", "app.ts:1", "app.py:1", "work -> parse"] {
+        assert!(calls.text.contains(expected), "{}", calls.text);
+    }
+    assert!(!calls.text.contains("other -> parse"), "{}", calls.text);
+    let methods = run_analyze(
+        json!({"action":"task_context","symbol":"A::run"}),
+        ws.path(),
+        cfg,
+        analyzer(),
+    )
+    .await;
+    assert!(methods.text.contains("right -> run"), "{}", methods.text);
+    assert!(
+        !methods.text.contains("incomplete scan"),
+        "{}",
+        methods.text
+    );
+}
+
+#[tokio::test]
+async fn task_context_keeps_unknown_terms_and_ranks_nearby_evidence() {
+    let ws = TempDirGuard::new("task-phrases");
+    ws.write("config.rs", "fn config() {}\n");
+    ws.write("hooks.rs", "pub fn hook_config() {}\n");
+    ws.write("custom.rs", "// 热重载\n// 蓝莓配置\n");
+    ws.write("engine.rs", "pub fn rebuild() {\n    cache.index();\n}\n");
+    for (query, expected) in [
+        ("Please FIX the cache", "engine.rs:"),
+        ("帮我修复热重载的问题", "custom.rs:"),
+        ("钩子配置", "hooks.rs:"),
+        ("蓝莓配置", "custom.rs:"),
+        ("cache index rebuild", "engine.rs:1"),
+    ] {
+        let out = run_analyze(
+            json!({"action":"task_context","query":query}),
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            analyzer(),
+        )
+        .await;
+        assert!(out.text.contains(expected), "{query}: {}", out.text);
+        assert!(!out.text.contains("config.rs:"), "{query}: {}", out.text);
+    }
+}
+
+#[tokio::test]
 async fn task_context_previews_a_unique_target_without_git() {
     let ws = TempDirGuard::new("task-pre-edit");
     ws.write("Cargo.toml", "[package]\nname='preview'\nversion='0.1.0'\n");
@@ -333,6 +397,12 @@ async fn task_context_map_uses_package_metadata_and_local_production_dependencie
     );
     ws.write("crates/mock/Cargo.toml", "[package]\nname='mock'\n");
     ws.write(
+        "crates/client/Cargo.toml",
+        "[package]\nname='client'\n[dependencies]\ncore.path='../core'\nrunner.version='1'\n",
+    );
+    ws.write("crates/client/src/main.rs", "fn main() {}\n");
+    ws.write("scripts/main.py", "\"\"\"Module description.\"\"\"\n");
+    ws.write(
         "packages/web/package.json",
         r#"{"name":"web","description":"Web client","dependencies":{"ui":"*","core":"*"}}"#,
     );
@@ -349,9 +419,12 @@ async fn task_context_map_uses_package_metadata_and_local_production_dependencie
         "crates/runner (2)  crates/runner/src/lib.rs  Runs jobs  deps: core  test files (1): crates/runner/src/jobs_tests.rs",
         "Shared types  inline tests: crates/core/src/lib.rs",
         "Web client  deps: ui",
+        "deps: core, runner",
+        "scripts/main.py  Module description.",
     ] {
         assert!(out.text.contains(expected), "{}", out.text);
     }
+    assert!(!out.text.contains("\"\"\""), "{}", out.text);
 }
 
 #[tokio::test]

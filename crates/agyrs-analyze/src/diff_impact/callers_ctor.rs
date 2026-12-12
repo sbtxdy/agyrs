@@ -115,7 +115,9 @@ pub(crate) fn classify_constructor_target(
 
 pub(super) fn target_regex_pattern(target: &CallerTarget) -> String {
     match &target.match_kind {
-        CallerMatchKind::BareIdent => format!(r"\b{}\b", regex::escape(&target.bare_name)),
+        CallerMatchKind::BareIdent | CallerMatchKind::Call { .. } => {
+            format!(r"\b{}\b", regex::escape(&target.bare_name))
+        }
         CallerMatchKind::RustNew { type_name } => format!(
             r"\b{}(?:\s*::\s*<[^()\n]*?>)?\s*::\s*new(?:\s*::\s*<[^()\n]*?>)?\s*\(",
             regex::escape(type_name)
@@ -138,7 +140,7 @@ pub(super) fn is_target_lang_compatible(
     file_lang: Option<FileLang>,
 ) -> bool {
     match match_kind {
-        CallerMatchKind::BareIdent => true,
+        CallerMatchKind::BareIdent | CallerMatchKind::Call { .. } => true,
         CallerMatchKind::RustNew { .. } => matches!(file_lang, Some(FileLang::Rust)),
         CallerMatchKind::PythonInit { .. } => matches!(file_lang, Some(FileLang::Python)),
         CallerMatchKind::NewConstructor { .. } => is_js_ts_lang(file_lang),
@@ -154,7 +156,7 @@ fn secondary_ctor_eligible(
         CallerMatchKind::RustNew { type_name } => (type_name.as_str(), "Self"),
         CallerMatchKind::NewConstructor { class_name }
         | CallerMatchKind::PythonInit { class_name } => (class_name.as_str(), "super"),
-        CallerMatchKind::BareIdent => return false,
+        CallerMatchKind::BareIdent | CallerMatchKind::Call { .. } => return false,
     };
     is_target_lang_compatible(kind, file_lang)
         && raw_content.contains(owner)
@@ -232,7 +234,7 @@ pub(super) fn scan_secondary_ctor_callers(
                     }
                 }
             }
-            CallerMatchKind::BareIdent => {}
+            CallerMatchKind::BareIdent | CallerMatchKind::Call { .. } => {}
         }
     }
 }

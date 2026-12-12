@@ -34,7 +34,7 @@ def main():
         context["conversationId"] = session
         env["AGYRS_SESSION_ID"] = session
 
-    def call(command, payload, timeout=3):
+    def call(command, payload, timeout=45):
         return subprocess.run(
             [executable, command],
             input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -65,7 +65,8 @@ def main():
         return additional_context(call("hook-pre-invocation", {**context, "invocationNum": 0}, timeout=6))
     if (phase in ("PreToolUse", "PostToolUse") and event.get("tool_name") == "apply_patch"
             and not event.get("tool_target_is_remote") and not event.get("review_only")):
-        command = event.get("tool_input", {}).get("command")
+        tool_input = event.get("tool_input")
+        command = tool_input.get("command") if isinstance(tool_input, dict) else None
         cwd = event.get("cwd")
         if isinstance(command, str) and isinstance(cwd, str) and Path(cwd).is_absolute():
             call_id = event.get("tool_use_id")

@@ -706,7 +706,11 @@ fn render_first_prefix(
     bytes: usize,
     allow_compact: bool,
 ) -> Option<Page> {
-    let &first = entries.first()?;
+    let (first_index, &first) = entries
+        .iter()
+        .enumerate()
+        .find(|(_, entry)| !matches!(entry, Entry::Slice(_, window, _, _) if window.unchanged))?;
+    let entries = &entries[first_index..];
     let remaining = entries.len().saturating_sub(1);
     let more_suffix = if remaining > 0 {
         let plural = if remaining == 1 { "" } else { "s" };
@@ -716,9 +720,6 @@ fn render_first_prefix(
     };
     let (prefix, content, slice_line_meta, suffixes) = match first {
         Entry::Slice(file, window, input, _) => {
-            if window.unchanged {
-                return None;
-            }
             let line = window.start;
             let prefix = format!(
                 "{} [rev:{}, {}L]\n{}",

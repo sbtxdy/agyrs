@@ -67,6 +67,28 @@ fn dedup_does_not_hide_truncated_content_or_bypass_cursors() {
 }
 
 #[test]
+fn dedup_paging_skips_unchanged_first_window_and_preserves_next_resume() {
+    let ws = TempWorkspace::new("slice-dedup-paging");
+    let source = format!(
+        "pub fn old() {{ keep(); }}\npub fn new() {{ {} }}\n",
+        "long_expression(); ".repeat(80)
+    );
+    ws.write("lib.rs", &source);
+    let mut args = json!({"session_id":"alpha","slices":[{"path":"lib.rs","symbol":"old"}]});
+    assert!(read(&ws, args.clone()).text.contains("keep()"));
+    args["dedup"] = json!(true);
+    args["slices"] = json!([{"path":"lib.rs","symbols":["old","new"]}]);
+    args["max_chars"] = json!(135);
+    let page = read(&ws, args);
+    assert!(
+        !page.text.contains("Output budget too small"),
+        "{}",
+        page.text
+    );
+    assert!(page.text.contains("resume"), "{}", page.text);
+}
+
+#[test]
 fn since_rev_scopes_snapshots_and_guards_unchanged_and_non_function_edits() {
     let first = TempWorkspace::new("since-a");
     let second = TempWorkspace::new("since-b");

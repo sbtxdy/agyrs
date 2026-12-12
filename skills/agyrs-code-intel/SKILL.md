@@ -15,7 +15,7 @@ Read-only code navigation, AST search, and static / lazy-LSP analysis via `mcpSe
 - Extract `Workspace:`, `CLI:` (direct executable path), `Project:` manifests/scripts, `Layout (2 levels):`, and (in main sessions) `Git:` + `Diff:` summary.
 - Subagent sessions intentionally omit volatile `Git:`/`Diff:` lines so the static prefix stays byte-identical across KV caches.
 - Pass absolute `cwd` in Codex and for multi-root, cross-directory, or external targets. Antigravity can infer a single workspace.
-- In Codex, discover deferred tools as needed. Read `structuredContent.text` when present, otherwise `content`. The default inline limit is 16,384 bytes. Use the plugin's `bin/agyrs.exe` with `AGYRS_IPC_DIR=%LOCALAPPDATA%\agyrs-codex\ipc` to reuse the Codex index.
+- In Codex, discover deferred tools as needed. Read `structuredContent.text` when present, otherwise `content`. The default inline limit is 16,384 bytes. Use the plugin's `bin/agyrs.exe` with `AGYRS_IPC_DIR=%LOCALAPPDATA%\agyrs-codex\ipc` and `AGYRS_PLUGIN_DATA=%LOCALAPPDATA%\agyrs-codex\data` to reuse the Codex index and session data.
 
 ## 2. Parallel & Fuzzy Search (`batch_search`)
 

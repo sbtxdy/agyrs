@@ -89,7 +89,7 @@ jobs:
           mkdir -p "$PKG_DIR"
           cp "target/release/agyrs.exe" "$PKG_DIR/agyrs.exe"
           cp LICENSE AGENTS.md CHANGELOG.md CONTRIBUTING.md SECURITY.md "$PKG_DIR/"
-          cp -R docs plugin skills scripts specs "$PKG_DIR/"
+          cp -R codex docs plugin skills scripts specs "$PKG_DIR/"
 
           # Cargo.toml at the ZIP root would switch the installer into source-build mode.
           source_ref="$GITHUB_SHA"

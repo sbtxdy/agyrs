@@ -1,8 +1,7 @@
 use super::{Context, Owner, Sections};
-use crate::diff_impact::callers::{
-    CallerMatchKind, CallerSource, CallerTarget, line_calls_symbol, scan_callers,
-};
+use crate::diff_impact::callers::{CallerMatchKind, CallerSource, CallerTarget, scan_callers};
 use crate::inspection::tier_one_checks;
+use agyrs_core::lang::{FileLang, detect_file_lang, test_base};
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -33,20 +32,20 @@ impl Impact {
     }
 }
 
-fn target(path: &str, name: &str, line: usize) -> CallerTarget {
+fn target(path: &str, owner: &Owner, qualifier: Option<&str>) -> CallerTarget {
     CallerTarget {
-        display_name: name.into(),
-        bare_name: name.into(),
-        match_kind: CallerMatchKind::BareIdent,
+        display_name: owner.name.clone(),
+        bare_name: owner.name.clone(),
+        match_kind: CallerMatchKind::Call { free: owner.free },
         exported: true,
         source_paths: vec![path.into()],
-        def_exclusions: vec![(path.into(), line, line)],
-        qualified_owner: None,
+        def_exclusions: vec![(path.into(), owner.line, owner.line)],
+        qualified_owner: qualifier.map(str::to_owned),
     }
 }
 
 impl Context<'_> {
-    fn shared_entry(&mut self, path: &str, owner: &Owner) -> Option<(CallerTarget, String)> {
+    fn shared_entry(&mut self, path: &str, owner: &Owner) -> Option<(Owner, String)> {
         let absolute = self.root.join(path);
         let analyzer = self.analyzer;
         let graph = analyzer.extract_call_graph(&absolute, &self.source(&absolute)?.text)?;
@@ -62,31 +61,36 @@ impl Context<'_> {
                 && function.owner == entry.owner
                 && function.line != entry.line
         })?;
-        let sibling = graph.functions.iter().find(|function| {
-            function.name != entry.name
-                && function.owner == entry.owner
-                && function.calls.len() == 1
-                && function.calls[0].name == helper.name
-        })?;
-        if self.owner(&absolute, sibling.line)?.test {
-            return None;
-        }
-        Some((
-            target(path, &sibling.name, sibling.line),
-            format!(
-                "{path}:{}  {} and {} -> {}",
-                helper.line, entry.name, sibling.name, helper.name
-            ),
-        ))
+        let sibling = graph
+            .functions
+            .iter()
+            .filter(|function| {
+                function.name != entry.name
+                    && function.owner == entry.owner
+                    && function.calls.len() == 1
+                    && function.calls[0].name == helper.name
+            })
+            .filter_map(|function| self.owner(&absolute, function.line))
+            .find(|candidate| !candidate.test)?;
+        let note = format!(
+            "{path}:{}  {} and {} -> {}",
+            helper.line, entry.name, sibling.name, helper.name
+        );
+        Some((sibling, note))
     }
 
-    pub(super) fn impact(&mut self, path: &str, owner: Option<&Owner>) -> Impact {
+    pub(super) fn impact(
+        &mut self,
+        path: &str,
+        owner: Option<&Owner>,
+        qualifier: Option<&str>,
+    ) -> Impact {
         let mut impact = Impact::default();
         if let Some(owner) = owner.filter(|owner| !owner.test) {
-            let mut targets = vec![target(path, &owner.name, owner.line)];
+            let mut targets = vec![target(path, owner, qualifier)];
             if let Some((sibling, note)) = self.shared_entry(path, owner) {
                 impact.shared.push(note);
-                targets.push(sibling);
+                targets.push(target(path, &sibling, qualifier));
             }
             let results = scan_callers(
                 self.root,
@@ -108,9 +112,6 @@ impl Context<'_> {
                         self.incomplete = true;
                         break;
                     }
-                    if hit.priority >= 2 {
-                        continue;
-                    }
                     let absolute = self.root.join(&hit.rel_path);
                     let Some(raw) = self
                         .source(&absolute)
@@ -122,13 +123,26 @@ impl Context<'_> {
                         self.incomplete = true;
                         continue;
                     }
-                    if !line_calls_symbol(raw, &name)
-                        || owner.free && raw.contains(&format!(".{name}("))
-                    {
-                        continue;
-                    }
-                    let Some(caller) = self.owner(&absolute, hit.line) else {
-                        continue;
+                    let caller = match self.owner(&absolute, hit.line) {
+                        Some(caller) => caller,
+                        None if matches!(
+                            detect_file_lang(&absolute),
+                            Some(
+                                FileLang::JavaScript
+                                    | FileLang::TypeScript
+                                    | FileLang::Tsx
+                                    | FileLang::Python
+                            )
+                        ) =>
+                        {
+                            Owner {
+                                name: "<module>".into(),
+                                line: hit.line,
+                                free: false,
+                                test: test_base(hit.rel_path.as_ref()).is_some(),
+                            }
+                        }
+                        None => continue,
                     };
                     if caller.line == hit.line && caller.name == name
                         || !seen.insert((hit.rel_path.clone(), caller.line, name.clone()))

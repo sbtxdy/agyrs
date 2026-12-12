@@ -48,7 +48,9 @@ fn manifest(path: &str, text: &str) -> Option<Manifest> {
                 ("[package]", "name") => result.name = parse_toml_string(value),
                 ("[package]", "description") => result.description = parse_toml_string(value),
                 ("[dependencies]", name) => {
-                    let name = name.strip_suffix(".workspace").unwrap_or(name);
+                    let name = name
+                        .split_once('.')
+                        .map_or(name, |(name, _)| name.trim_end());
                     result
                         .dependencies
                         .insert(name.trim_matches(['\'', '"']).to_owned());
@@ -159,7 +161,12 @@ pub(super) fn modules(context: &mut Context<'_>, files: &[WalkedFile]) -> Vec<St
             description = text.lines().take(12).find_map(|line| {
                 line.strip_prefix("//!")
                     .or_else(|| line.strip_prefix("///"))
-                    .or_else(|| line.strip_prefix("\"\"\""))
+                    .or_else(|| {
+                        ["\"\"\"", "'''"].into_iter().find_map(|quote| {
+                            line.strip_prefix(quote)
+                                .map(|doc| doc.trim_end().trim_end_matches(quote))
+                        })
+                    })
                     .map(str::trim)
                     .filter(|line| !line.is_empty())
                     .map(str::to_owned)

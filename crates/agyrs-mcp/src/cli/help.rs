@@ -20,7 +20,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs hook-post-tool                                     PostToolUse cache-invalidation, checkpoint & notice hook (JSON stdin)\n\
            agyrs hook-pre-invocation                                PreInvocation notice & git-drift hook (JSON stdin)\n\
            agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing\n\
-           agyrs analyze [OPTIONS] [ACTION] [PATHS...]              Unified 8-action AST/LSP analysis\n\
+           agyrs analyze [OPTIONS] [ACTION] [PATHS...]              Unified 9-action AST/LSP analysis\n\
            agyrs search [OPTIONS] [PATTERN]                         In-process text, path, Git and AST search\n\
            agyrs checkpoint [OPTIONS] <ACTION>                      Inspect or undo session edits\n\
            agyrs changes [OPTIONS]                                  Read changes without running verification\n\

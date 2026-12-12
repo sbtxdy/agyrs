@@ -14,7 +14,6 @@ pub fn test_base(path: &Path) -> Option<&str> {
         "rs" => stem
             .strip_suffix("_tests")
             .or_else(|| stem.strip_suffix("_test"))
-            .or_else(|| (stem == "tests").then_some(stem))
             .or_else(|| {
                 path.components()
                     .any(|c| c.as_os_str() == "tests")
@@ -375,6 +374,19 @@ pub fn resolve_file_type_globs(file_type: Option<&str>) -> Result<Option<Vec<Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_tests_module_stem_is_not_a_named_test_file() {
+        assert_eq!(test_base(Path::new("crates/a/src/tests.rs")), None);
+        assert_eq!(
+            test_base(Path::new("crates/a/tests/tests.rs")),
+            Some("tests")
+        );
+        assert_eq!(
+            test_base(Path::new("crates/a/src/parser_tests.rs")),
+            Some("parser")
+        );
+    }
 
     #[test]
     fn detects_languages_lockfiles_and_dep_families() {

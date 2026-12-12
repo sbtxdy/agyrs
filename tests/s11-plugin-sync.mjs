@@ -26,6 +26,7 @@ function runSyncScript({
   cwd = repoRoot,
   pluginDir,
   codexDir = "",
+  hostTarget = codexDir ? "All" : "Antigravity",
   binPath = "",
   shellTools = "",
   shellEagerTools = "",
@@ -37,6 +38,7 @@ function runSyncScript({
   skipChecks = true,
   skipRules = false,
   dryRun = false,
+  verify = false,
   forceTemplates = false,
   forceRules = false,
   env,
@@ -55,7 +57,8 @@ function runSyncScript({
   if (binPath) {
     args.push("-BinaryPath", binPath);
   }
-  if (codexDir) args.push("-HostTarget", "All", "-CodexDir", codexDir);
+  if (hostTarget !== "Antigravity") args.push("-HostTarget", hostTarget);
+  if (codexDir) args.push("-CodexDir", codexDir);
   if (shellTools) {
     args.push("-ShellTools", shellTools);
   }
@@ -78,6 +81,7 @@ function runSyncScript({
   if (skipChecks) args.push("-SkipChecks");
   if (skipRules) args.push("-SkipRules");
   if (dryRun) args.push("-DryRun");
+  if (verify) args.push("-Verify");
   if (forceTemplates) args.push("-ForceTemplates");
   if (forceRules) args.push("-ForceRules");
   const stdout = execFileSync(shell, args, {
@@ -402,7 +406,35 @@ export async function s11PluginPackagingAndSync({
     assert.equal(codexServer.env.AGYRS_SHELL_SCRUB_ENV, "1");
     const codexHooks = readJsonNoBom(path.join(codexPackage, "hooks", "hooks.json")).parsed.hooks;
     assert.equal(codexHooks.PreToolUse[0].matcher, "^apply_patch$");
+    assert.equal("AGYRS_LSP_CPP_BIN" in codexServer.env, false);
+    const codexHooksPath = path.join(codexPackage, "hooks", "hooks.json");
+    const customizedCodexHooks = readJsonNoBom(codexHooksPath).parsed;
+    customizedCodexHooks.customSetting = true;
+    fs.writeFileSync(codexHooksPath, JSON.stringify(customizedCodexHooks), "utf8");
+    runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex" });
+    assert.equal(readJsonNoBom(codexHooksPath).parsed.customSetting, true);
+    runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex", verify: true });
+    runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex", forceTemplates: true });
+    assert.equal(readJsonNoBom(codexHooksPath).parsed.customSetting, undefined);
+    const codexHook = path.join(codexPackage, "hooks", "codex_hook.py");
+    const hookResult = execFileSync("python", [
+      "-I", "-X", "utf8", "-c",
+      "import os, runpy; runpy.run_path(os.environ['AGYRS_TEST_HOOK'], run_name='__main__')",
+    ], {
+      cwd: repoRoot,
+      env: { ...isolatedEnv, AGYRS_TEST_HOOK: codexHook },
+      input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "apply_patch", tool_input: null, cwd: repoRoot }),
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    assert.deepEqual(JSON.parse(hookResult), {});
     assert.match(fs.readFileSync(path.join(codexPackage, "bin", "start-mcp.cmd"), "utf8"), /job_wait/);
+    runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex", verify: true });
+    fs.writeFileSync(path.join(codexPackage, "bin", binName), "stale binary");
+    assert.throws(() => runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex", verify: true }));
+    runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex" });
+    const codexDryRun = runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex", dryRun: true });
+    assert.match(codexDryRun, /\[DryRun\] Would sync/);
     const eager = readJsonNoBom(mcpConfigPath).parsed.mcpServers.agyrs;
     assert.deepEqual(eager.tools, mcpJson.mcpServers.agyrs.tools);
     assert.equal(eager.args.includes("none"), false);
@@ -603,9 +635,10 @@ export async function s11PluginPackagingAndSync({
     const pkgSiblingBin = path.join(releasePkgDir, binName);
     fs.copyFileSync(binPath, pkgSiblingBin);
     fs.copyFileSync(path.join(repoRoot, "LICENSE"), path.join(releasePkgDir, "LICENSE"));
-    for (const dirName of ["plugin", "skills", "scripts"]) {
+    for (const dirName of ["codex", "plugin", "skills", "scripts"]) {
       fs.cpSync(path.join(repoRoot, dirName), path.join(releasePkgDir, dirName), { recursive: true });
     }
+    assert.ok(fs.existsSync(path.join(releasePkgDir, "codex", "hooks.json")));
     assert.equal(
       fs.existsSync(path.join(releasePkgDir, "Cargo.toml")),
       false,

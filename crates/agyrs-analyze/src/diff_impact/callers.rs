@@ -54,6 +54,7 @@ const NOISE_SYMBOL_NAMES: &[&str] = &[
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CallerMatchKind {
     BareIdent,
+    Call { free: bool },
     RustNew { type_name: String },
     PythonInit { class_name: String },
     NewConstructor { class_name: String },
@@ -73,7 +74,7 @@ pub(crate) struct CallerTarget {
 impl CallerTarget {
     pub(super) fn trigger_literal(&self) -> &str {
         match &self.match_kind {
-            CallerMatchKind::BareIdent => &self.bare_name,
+            CallerMatchKind::BareIdent | CallerMatchKind::Call { .. } => &self.bare_name,
             CallerMatchKind::RustNew { type_name } => type_name,
             CallerMatchKind::PythonInit { class_name }
             | CallerMatchKind::NewConstructor { class_name } => class_name,
@@ -254,20 +255,37 @@ pub(super) fn collect_caller_targets(summaries: &[FileImpactSummary]) -> Collect
     }
 }
 
-pub(crate) fn line_calls_symbol(line: &str, symbol: &str) -> bool {
-    let mut search = line;
-    while let Some(pos) = search.find(symbol) {
-        let rest = &search[pos + symbol.len()..];
-        let after_ident_ok = !rest.chars().next().is_some_and(is_ident_char);
-        if has_ident_boundary_before(&search[..pos])
-            && after_ident_ok
-            && rest.trim_start().starts_with('(')
+fn call_suffix(rest: &str) -> bool {
+    let rest = rest.trim_start();
+    if rest.starts_with('(') {
+        return true;
+    }
+    let args = rest.strip_prefix("::").map_or(rest, str::trim_start);
+    let (open, close) = match args.as_bytes().first() {
+        Some(b'<') => (b'<', b'>'),
+        Some(b'[') => (b'[', b']'),
+        _ => return false,
+    };
+    let mut depth = 0;
+    for (index, byte) in args.bytes().enumerate() {
+        if byte == open {
+            depth += 1;
+        } else if byte == close
+            && !(close == b'>' && matches!(args.as_bytes()[index - 1], b'-' | b'='))
         {
-            return true;
+            depth -= 1;
+            if depth == 0 {
+                return args[index + 1..].trim_start().starts_with('(');
+            }
         }
-        search = rest;
     }
     false
+}
+
+pub(crate) fn line_calls_symbol(line: &str, symbol: &str) -> bool {
+    line.match_indices(symbol).any(|(pos, _)| {
+        has_ident_boundary_before(&line[..pos]) && call_suffix(&line[pos + symbol.len()..])
+    })
 }
 
 fn is_python_class_def_at(line: &str, match_start: usize) -> bool {
@@ -416,7 +434,10 @@ pub(crate) fn scan_callers_with_filter_and_cap(
     let mut bare_index: HashMap<&str, usize> = HashMap::new();
     let mut special_targets: Vec<(usize, Regex)> = Vec::new();
     for (idx, target) in targets.iter().enumerate() {
-        if target.match_kind == CallerMatchKind::BareIdent {
+        if matches!(
+            target.match_kind,
+            CallerMatchKind::BareIdent | CallerMatchKind::Call { .. }
+        ) {
             bare_names.push(target.bare_name.as_str());
             bare_index.insert(target.bare_name.as_str(), idx);
         } else if let Ok(re) = Regex::new(&target_regex_pattern(target)) {
@@ -764,6 +785,12 @@ pub(crate) fn scan_callers_with_filter_and_cap(
                                 && let Some(&target_idx) = bare_index.get(m.as_str())
                             {
                                 let target = &targets[target_idx];
+                                if let CallerMatchKind::Call { free } = target.match_kind
+                                    && (free && line[..m.start()].trim_end().ends_with('.')
+                                        || !call_suffix(&line[m.end()..]))
+                                {
+                                    continue;
+                                }
                                 if let Some(ref expected_owner) = target.qualified_owner
                                     && is_qualified_match_rejected(
                                         line,

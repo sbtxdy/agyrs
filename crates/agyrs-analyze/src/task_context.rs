@@ -150,7 +150,7 @@ impl Context<'_> {
         for hit in hits.iter().filter(|hit| hit.group == Group::Code).take(3) {
             let owner = self.owner(&self.root.join(&hit.path), hit.line);
             if code.is_empty() {
-                impact = self.impact(&hit.path, owner.as_ref());
+                impact = self.impact(&hit.path, owner.as_ref(), None);
             }
             code.push(hit.render(owner.map(|owner| (owner.name, owner.line))));
         }
@@ -326,7 +326,9 @@ pub(super) async fn run(
             match defs.as_slice() {
                 [def] if !truncated => {
                     let owner = context.owner(&root.join(&def.rel_path), def.start_line);
-                    context.impact(&def.rel_path, owner.as_ref()).sections(code)
+                    context
+                        .impact(&def.rel_path, owner.as_ref(), symbol.owner.as_deref())
+                        .sections(code)
                 }
                 [] => vec![("No matching definition", code)],
                 _ => vec![("Ambiguous target: specify def_file or qualify symbol", code)],
