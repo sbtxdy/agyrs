@@ -1149,6 +1149,54 @@ fn snapshot_tree_and_dirs(
     (files, dirs, stray)
 }
 
+#[test]
+fn atomic_commit_fault_injection_covers_first_and_partial_writes_and_moves() {
+    let dir = TestDir::new("rollback-boundaries");
+    let root = dir.path();
+    fs::write(root.join("a.txt"), "a").unwrap();
+    fs::write(root.join("b.txt"), "b").unwrap();
+    let initial = snapshot_tree_and_dirs(root);
+    for (args, steps) in [
+        (
+            json!({"edits": [
+                {"path": "c.txt", "create": "c"},
+                {"path": "d.txt", "create": "d"}
+            ]}),
+            2,
+        ),
+        (
+            json!({"edits": [
+                {"path": "a.txt", "rename_to": "c.txt"},
+                {"path": "b.txt", "rename_to": "d.txt"}
+            ]}),
+            4,
+        ),
+    ] {
+        for inject_at in 0..steps {
+            let batch = prepare_batch_entries(&args, root, default_cfg()).expect("prepare");
+            let (plans, errors) =
+                plan_batch_entries(&batch.all_entries, Default::default(), &Default::default());
+            assert!(errors.is_empty(), "plan errors: {errors:?}");
+            let mut step = 0;
+            let err = commit_planned_writes_with_hook(&plans, |_| {
+                if step == inject_at {
+                    if step == steps - 1 {
+                        // The first destination must already be visible before the second fails.
+                        assert_ne!(root.join("c.txt").exists(), root.join("d.txt").exists());
+                    }
+                    return Err(io::Error::other("injected boundary fault"));
+                }
+                step += 1;
+                Ok(())
+            })
+            .expect_err("expected injected failure");
+            assert_eq!(err.primary_message, "injected boundary fault");
+            assert!(err.rollback_failures.is_empty(), "rollback failed: {err}");
+            assert_eq!(snapshot_tree_and_dirs(root), initial, "step {inject_at}");
+        }
+    }
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
 
@@ -1273,18 +1321,17 @@ proptest::proptest! {
         let (plans, errors) =
             plan_batch_entries(&batch.all_entries, Default::default(), &Default::default());
         proptest::prop_assert!(errors.is_empty(), "plan errors: {:?}", errors);
+        proptest::prop_assert_eq!(plans.len(), edits.len());
+        proptest::prop_assert!(plans.iter().all(|plan| !plan.is_no_op));
 
         let total_hook_steps: usize = plans
             .iter()
-            .filter(|p| !p.is_no_op)
             .map(|p| match p.op {
                 PlanOp::Delete | PlanOp::Write { .. } | PlanOp::CaseOnlyRename { .. } => 1,
                 PlanOp::MoveRename(_) => 2,
             })
             .sum();
-        if total_hook_steps == 0 {
-            return Ok(());
-        }
+        proptest::prop_assert!(total_hook_steps > 0);
         let inject_at = fail_step_seed % total_hook_steps;
         let mut step_counter = 0usize;
 
@@ -1302,6 +1349,8 @@ proptest::proptest! {
         })
         .expect_err("fault injection hook must abort commit");
 
+        proptest::prop_assert_eq!(step_counter, inject_at + 1);
+        proptest::prop_assert_eq!(commit_err.primary_message, format!("injected model fault at step {inject_at}"));
         proptest::prop_assert!(
             commit_err.rollback_failures.is_empty(),
             "unexpected rollback failures: {:?}",
