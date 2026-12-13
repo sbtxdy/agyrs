@@ -31,11 +31,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-pub(super) struct DrainedHandles {
-    pub(super) in_flight: Vec<(u64, Arc<ProcessHandle>)>,
-    pub(super) foreground_descendants: Vec<(u64, Arc<ProcessHandle>)>,
+struct DrainedHandles {
+    in_flight: Vec<(u64, Arc<ProcessHandle>)>,
+    foreground_descendants: Vec<(u64, Arc<ProcessHandle>)>,
 }
 
 #[derive(Default)]
@@ -151,13 +152,31 @@ impl TrackedHandles {
         }
     }
 
-    pub(super) fn drain_for_close(&self) -> DrainedHandles {
+    fn drain_for_close(&self) -> DrainedHandles {
         let mut st = self.lock();
         st.closed = true;
         DrainedHandles {
             in_flight: st.in_flight.drain().collect(),
             foreground_descendants: st.foreground_descendants.drain().collect(),
         }
+    }
+
+    pub(super) async fn close(&self) {
+        let drained = self.drain_for_close();
+        let mut stops = JoinSet::new();
+        for (_, handle) in drained.in_flight {
+            stops.spawn(async move {
+                ExecutionService::stop_for_shutdown(&handle).await;
+            });
+        }
+        for (_, handle) in drained.foreground_descendants {
+            if handle.has_live_descendants() {
+                stops.spawn(async move {
+                    let _ = handle.stop(KillReason::Shutdown, 0).await;
+                });
+            }
+        }
+        while stops.join_next().await.is_some() {}
     }
 }
 

@@ -3,7 +3,7 @@
 
 use crate::exec::{KillReason, launch};
 use crate::jobs::{
-    JobMode, PreparedRead, ReadJobRequest, ReadOptions, ReadTarget, read_prepared_job,
+    JobMode, JobRecord, PreparedRead, ReadJobRequest, ReadOptions, ReadTarget, read_prepared_job,
 };
 use crate::session::admission::{AdmittedLaunch, spawn_session_audit};
 use crate::session::outcomes::{BackgroundStartedOutcome, ExecOutcome};
@@ -16,18 +16,76 @@ use crate::shared::limits::DEFAULT_JOB_WAIT_MS;
 use chrono::SecondsFormat;
 use regex::Regex;
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Duration;
 
 impl ExecutionService {
     pub(super) async fn run_background(
-        &self,
+        self: &Arc<Self>,
         req: &ExecuteRequest,
-        admitted: &AdmittedLaunch,
+        admitted: Box<AdmittedLaunch>,
         ready_pattern: Option<Regex>,
         call: CallCtx<'_>,
     ) -> Value {
+        // Dropping the caller cannot cancel the blocking spawn. Keep ownership through
+        // registration or cleanup, but let the caller cancel its own readiness wait.
+        let service = Arc::clone(self);
+        let request = req.clone();
+        let audit_id = admitted.audit_id.clone();
+        let start =
+            tokio::spawn(async move { service.start_background(&request, &admitted).await });
+        let job = match start.await {
+            Ok(Ok(job)) => job,
+            Ok(Err(failure)) => return failure,
+            Err(err) => {
+                return ExecOutcome::failure(
+                    ErrorCode::ExecFailed,
+                    format!("Background launch task failed: {err}"),
+                )
+                .with_audit_id(audit_id)
+                .into_value();
+            }
+        };
+        if req.ready.is_some() {
+            return self
+                .observe_job_startup(req, &job.job_id, ready_pattern, &job.warnings, call)
+                .await;
+        }
+
+        BackgroundStartedOutcome {
+            job_id: job.job_id.clone(),
+            status: "running",
+            still_running: true,
+            pid: job.pid(),
+            started_at: job
+                .started_at()
+                .to_rfc3339_opts(SecondsFormat::Millis, true),
+            timeout_ms: job.timeout_ms(),
+            queued_ms: 0,
+            command: job.command.clone(),
+            shell: job.runtime.as_str(),
+            cwd: job.cwd.clone(),
+            audit_id,
+            warnings: job.warnings.clone(),
+        }
+        .into_value()
+    }
+
+    async fn start_background(
+        &self,
+        req: &ExecuteRequest,
+        admitted: &AdmittedLaunch,
+    ) -> Result<Arc<JobRecord>, Value> {
+        let _launch = self.background_launches.read().await;
+        if self.shutdown.is_cancelled() {
+            let out = ExecOutcome::server_closed(
+                &admitted.audit_id,
+                "The server session ended before launch.",
+            );
+            return Err(self.record_post_admit_failure(admitted, req, out, "session-closed"));
+        }
         if let Some(full) = self.capacity_failure(&admitted.audit_id, true) {
-            return self.record_post_admit_failure(admitted, req, full, "not-accepted");
+            return Err(self.record_post_admit_failure(admitted, req, full, "not-accepted"));
         }
 
         ensure_server_job_attached();
@@ -36,9 +94,28 @@ impl ExecutionService {
             Ok(h) => h,
             Err(err) => {
                 let out = ExecOutcome::launch_error(&admitted.audit_id, err);
-                return self.record_post_admit_failure(admitted, req, out, "error");
+                return Err(self.record_post_admit_failure(admitted, req, out, "error"));
             }
         };
+
+        #[cfg(test)]
+        if let Some((started, resume)) = self.before_background_registration.get() {
+            started.send(handle.pid()).await.unwrap();
+            resume.notified().await;
+        }
+
+        if self.shutdown.is_cancelled() {
+            let stopped = Self::stop_for_shutdown(&handle).await;
+            let mut out = ExecOutcome::server_closed(
+                &admitted.audit_id,
+                "The server session ended during background launch.",
+            );
+            if stopped.kill_failed {
+                out.kill_failed = true;
+                out.hint = stopped.hint.or(out.hint);
+            }
+            return Err(self.record_post_admit_failure(admitted, req, out, "session-closed"));
+        }
 
         // Explicit background jobs default to unlimited lifetime unless caller passed `timeout_ms`.
         let bg_timeout_ms = if admitted.explicit_timeout {
@@ -78,7 +155,7 @@ impl ExecutionService {
                         full.hint = Some(stop_hint);
                     }
                 }
-                return self.record_post_admit_failure(admitted, req, full, "not-accepted");
+                return Err(self.record_post_admit_failure(admitted, req, full, "not-accepted"));
             }
         };
 
@@ -87,29 +164,7 @@ impl ExecutionService {
         start_rec.pid = Some(job.pid());
         spawn_session_audit(&self.audit_target, start_rec);
 
-        if req.ready.is_some() {
-            return self
-                .observe_job_startup(req, &job.job_id, ready_pattern, &admitted.warnings, call)
-                .await;
-        }
-
-        BackgroundStartedOutcome {
-            job_id: job.job_id.clone(),
-            status: "running",
-            still_running: true,
-            pid: job.pid(),
-            started_at: job
-                .started_at()
-                .to_rfc3339_opts(SecondsFormat::Millis, true),
-            timeout_ms: job.timeout_ms(),
-            queued_ms: 0,
-            command: req.command.clone(),
-            shell: admitted.runtime.as_str(),
-            cwd: admitted.cwd_display.clone(),
-            audit_id: admitted.audit_id.clone(),
-            warnings: admitted.warnings.clone(),
-        }
-        .into_value()
+        Ok(job)
     }
 
     pub(super) async fn observe_job_startup(

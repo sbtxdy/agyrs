@@ -27,6 +27,8 @@ pub(super) const SESSION_META_VERSION: u32 = 1;
 const PERSISTENT_CHECKPOINT_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const PERIODIC_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const SWEEP_STAMP_FILE: &str = ".sweep-stamp";
+const DIRECTORY_LOCK: &str = ".directories.lock";
+const SESSION_LEASE: &str = "session.lock";
 static META_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 static LAST_SWEEP_AT: LazyLock<Mutex<HashMap<PathBuf, Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -223,14 +225,25 @@ fn ensure_real_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn ensure_safe_dir_chain(base: &Path, tail: &[&str]) -> io::Result<PathBuf> {
-    let mut cur = base.to_path_buf();
-    ensure_real_dir(&cur)?;
-    for seg in tail {
-        cur.push(seg);
-        ensure_real_dir(&cur)?;
+fn ensure_private_dir(path: &Path, canon_root: &Path) -> io::Result<()> {
+    if !is_safe_private_storage_dir(path, canon_root) {
+        return Err(io::Error::other(
+            "Private checkpoint storage would fall inside this workspace",
+        ));
     }
-    Ok(cur)
+    ensure_real_dir(path)
+}
+
+fn open_lock(path: &Path) -> io::Result<File> {
+    if fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(io::Error::other("invalid checkpoint lock file"));
+    }
+    OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
 }
 
 const ORPHAN_TX_GRACE: Duration = Duration::from_secs(60);
@@ -303,6 +316,27 @@ fn is_session_dir_expired(session_dir: &Path, dir_meta: &fs::Metadata, ttl: Dura
         .is_some_and(|elapsed| elapsed > ttl)
 }
 
+fn try_lock_existing(path: &Path) -> io::Result<Option<File>> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    file.try_lock()?;
+    Ok(Some(file))
+}
+
+// Windows may need both inner handles closed before removal. Return the outer
+// lock so an opener cannot reuse the session path until removal has finished.
+fn claim_expired_session(dir: &Path, ttl: Duration, lock_path: &Path) -> io::Result<Option<File>> {
+    let directories = open_lock(lock_path)?;
+    directories.try_lock()?;
+    let _lease = try_lock_existing(&dir.join(SESSION_LEASE))?;
+    let _tx = try_lock_existing(&dir.join("tx.lock"))?;
+    let meta = fs::symlink_metadata(dir)?;
+    Ok((meta.is_dir() && is_session_dir_expired(dir, &meta, ttl)).then_some(directories))
+}
+
 pub(crate) fn sweep_expired_checkpoints_with_ttl(
     checkpoints_root: &Path,
     ttl: Duration,
@@ -317,6 +351,7 @@ pub(crate) fn sweep_expired_checkpoints_with_ttl(
     let Ok(ws_entries) = fs::read_dir(checkpoints_root) else {
         return;
     };
+    let lock_path = checkpoints_root.join(DIRECTORY_LOCK);
     for ws_entry in ws_entries.flatten() {
         let ws_path = ws_entry.path();
         let Ok(ws_meta) = fs::symlink_metadata(&ws_path) else {
@@ -342,26 +377,15 @@ pub(crate) fn sweep_expired_checkpoints_with_ttl(
             {
                 continue;
             }
-            let lock_path = sess_path.join("tx.lock");
-            let lock_file = match File::open(&lock_path) {
-                Ok(file) => {
-                    if file.try_lock().is_err() {
-                        continue;
-                    }
-                    Some(file)
-                }
-                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-                Err(_) => continue,
-            };
-            let still_expired = fs::symlink_metadata(&sess_path)
-                .ok()
-                .is_some_and(|m| is_session_dir_expired(&sess_path, &m, ttl));
-            drop(lock_file);
-            if still_expired {
+            if let Ok(Some(_guard)) = claim_expired_session(&sess_path, ttl, &lock_path) {
                 let _ = fs::remove_dir_all(&sess_path);
             }
         }
-        let _ = fs::remove_dir(&ws_path);
+        if let Ok(directories) = open_lock(&lock_path)
+            && directories.try_lock().is_ok()
+        {
+            let _ = fs::remove_dir(&ws_path);
+        }
     }
 }
 
@@ -441,29 +465,21 @@ impl Session {
 
     pub(crate) fn open_for_scope(canon_root: &Path, scope: &CheckpointScope) -> io::Result<Self> {
         if let Some(plugin_data) = resolve_plugin_data_dir() {
-            if !is_safe_private_storage_dir(&plugin_data, canon_root) {
-                return Err(io::Error::other(
-                    "Private checkpoint storage would fall inside this workspace",
-                ));
-            }
-            let session_dir = ensure_safe_dir_chain(
-                &plugin_data,
-                &["checkpoints", &scope.workspace_key, &scope.session_key],
-            )?;
-            if !is_safe_private_storage_dir(&session_dir, canon_root) {
-                return Err(io::Error::other(
-                    "Private checkpoint storage would fall inside this workspace",
-                ));
-            }
+            ensure_private_dir(&plugin_data, canon_root)?;
             let checkpoints_root = plugin_data.join("checkpoints");
+            let dir = checkpoints_root
+                .join(&scope.workspace_key)
+                .join(&scope.session_key);
+            let session =
+                Self::open_persistent_in(&dir, canon_root, configured_checkpoint_max_bytes())?;
             if let Some(_guard) = claim_periodic_sweep(&checkpoints_root) {
                 sweep_expired_checkpoints_with_ttl(
                     &checkpoints_root,
                     PERSISTENT_CHECKPOINT_TTL,
-                    Some(&session_dir),
+                    Some(&session.dir),
                 );
             }
-            return Self::open_persistent_in(&session_dir, configured_checkpoint_max_bytes());
+            return Ok(session);
         }
 
         let store = resolve_tx_store_dir()
@@ -479,18 +495,30 @@ impl Session {
         Self::open_in(&store, configured_checkpoint_max_bytes())
     }
 
-    pub(crate) fn open_persistent_in(dir: &Path, limit: usize) -> io::Result<Self> {
-        ensure_real_dir(dir)?;
-        let tx_lock = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(dir.join("tx.lock"))?;
-        tx_lock.lock()?;
+    pub(super) fn open_persistent_in(
+        dir: &Path,
+        canon_root: &Path,
+        limit: usize,
+    ) -> io::Result<Self> {
+        let workspace = dir
+            .parent()
+            .ok_or_else(|| io::Error::other("missing checkpoint workspace"))?;
+        let root = workspace
+            .parent()
+            .ok_or_else(|| io::Error::other("missing checkpoint root"))?;
+        ensure_private_dir(root, canon_root)?;
+        let directories = open_lock(&root.join(DIRECTORY_LOCK))?;
+        directories.lock_shared()?;
+        ensure_private_dir(workspace, canon_root)?;
+        ensure_private_dir(dir, canon_root)?;
+        let lease = open_lock(&dir.join(SESSION_LEASE))?;
+        lease.lock_shared()?;
+        // A live session pins only its own directory, even while waiting for a writer.
+        drop(directories);
         let mut session = Session::persistent_unopened(dir, limit);
+        session.owner = Some(lease);
+        let _tx = session.acquire_tx_lock()?;
         session.reload_from_disk_locked()?;
-        drop(tx_lock);
         Ok(session)
     }
 
@@ -555,12 +583,7 @@ impl Session {
         if !self.persistent {
             return Ok(None);
         }
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(self.dir.join("tx.lock"))?;
+        let file = open_lock(&self.dir.join("tx.lock"))?;
         file.lock()?;
         Ok(Some(file))
     }
@@ -913,6 +936,67 @@ mod limit_tests {
 
         drop(live_lock);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ttl_sweep_claim_excludes_reopen_until_old_directory_is_gone() {
+        use crate::tests::TestDir;
+        use std::sync::mpsc;
+
+        let dir = TestDir::new("ttl-claim");
+        let root = dir.path().join("checkpoints");
+        let ws = dir.path().join("ws");
+        let session = root.join("workspace/session");
+        fs::create_dir(&ws).unwrap();
+        fs::create_dir_all(&session).unwrap();
+        let stale = SessionMeta {
+            version: SESSION_META_VERSION,
+            latest: 0,
+            floor: 0,
+            labels: BTreeMap::new(),
+            discarded: Default::default(),
+            proofs: Vec::new(),
+            updated_at_ms: 0,
+        };
+        fs::write(
+            session.join("meta.json"),
+            serde_json::to_vec(&stale).unwrap(),
+        )
+        .unwrap();
+        let path = root.join(DIRECTORY_LOCK);
+        let claim = || claim_expired_session(&session, PERSISTENT_CHECKPOINT_TTL, &path);
+        let reader = open_lock(&session.join("tx.lock")).unwrap();
+        reader.lock_shared().unwrap();
+        assert!(claim().is_err());
+        drop(reader);
+
+        let guard = claim().unwrap().expect("expired legacy session");
+        assert!(open_lock(&path).unwrap().try_lock_shared().is_err());
+        std::thread::scope(|scope| {
+            let (started, ready) = mpsc::channel();
+            let (opened, result) = mpsc::channel();
+            let reopen = || Session::open_persistent_in(&session, &ws, 64 * 1024).unwrap();
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                let mut new_session = reopen();
+                new_session.write_meta_locked().unwrap();
+                opened.send(new_session).unwrap();
+            });
+            ready.recv().unwrap();
+            assert!(matches!(
+                result.recv_timeout(Duration::from_millis(100)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ));
+            fs::remove_dir_all(&session).unwrap();
+            drop(guard);
+            let new_session = result.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                fs::read(session.join("meta.json")).unwrap(),
+                new_session.last_meta_bytes
+            );
+            assert!(session.join("tx.lock").is_file());
+        });
+        assert!(claim().unwrap().is_none(), "must recheck the new metadata");
     }
 
     #[test]
