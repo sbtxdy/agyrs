@@ -411,8 +411,8 @@ fn locked_discarded_transaction_keeps_checkpoint_history_on_reload() {
 
     let dir = TestDir::new("checkpoint-locked-index");
     let root = dir.path().join("workspace");
-    let store = dir.path().join("tx");
-    let mut session = Session::open_persistent_in(&store, 64 * 1024).expect("open");
+    let store = dir.path().join("checkpoints/ws/tx");
+    let mut session = Session::open_persistent_in(&store, &root, 64 * 1024).expect("open");
     let mut plan = PlannedWrite::new_write(root.join("a"), "a".into(), false);
     for i in 1..=5 {
         plan.new_bytes = vec![i; 128];
@@ -434,7 +434,7 @@ fn locked_discarded_transaction_keeps_checkpoint_history_on_reload() {
         "live index lost its blob"
     );
     drop(session);
-    let mut reopened = Session::open_persistent_in(&store, 64 * 1024).expect("reopen");
+    let mut reopened = Session::open_persistent_in(&store, &root, 64 * 1024).expect("reopen");
     assert_eq!(reopened.floor, 0);
     assert_eq!(reopened.resolve(&root, "earlier"), Ok(4));
     assert_eq!(
@@ -3432,6 +3432,119 @@ async fn workspace_and_session_id_isolate_checkpoints_without_env_mutation() {
 }
 
 #[tokio::test]
+async fn quota_eviction_preserves_same_session_label_in_other_workspace() {
+    let a = TestDir::new("quota-a");
+    let b = TestDir::new("quota-b");
+    let (_, canon_a) = crate::commit::fs_ops::anchor_workspace_boundary(a.path());
+    let (_, canon_b) = crate::commit::fs_ops::anchor_workspace_boundary(b.path());
+    let sid = "shared-quota-test";
+    let original = "a".repeat(4096);
+    for root in [a.path(), b.path()] {
+        fs::write(root.join("data.txt"), &original).unwrap();
+        checkpoint(
+            root,
+            json!({"action":"mark", "label":"base", "session_id":sid}),
+        )
+        .await;
+    }
+    registry::with_session_for_scope(&canon_a, Some(sid), |s| {
+        assert_eq!(s.resolve(&canon_a, "base"), Ok(0));
+        s.limit = 10 * 1024;
+        Ok(())
+    })
+    .unwrap();
+    let first = "b".repeat(4096);
+    let second = "c".repeat(4096);
+    for (root, before, after, tx) in [
+        (b.path(), &original, &first, "t001"),
+        (a.path(), &original, &first, "t001"),
+        (a.path(), &first, &second, "t002"),
+    ] {
+        let out = crate::run_apply_edits(
+            json!({"session_id":sid, "edits":[{
+                "path":"data.txt", "target":before, "replacement":after
+            }]}),
+            root,
+            cfg(),
+        )
+        .await;
+        assert!(!out.is_error && out.text.contains(tx), "{}", out.text);
+    }
+    registry::with_session_for_scope(&canon_a, Some(sid), |s| {
+        assert_eq!(s.floor, 1);
+        assert!(s.resolve(&canon_a, "base").is_err());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(
+        fs::read_to_string(b.path().join("data.txt")).unwrap(),
+        first
+    );
+    if registry::with_session_for_scope(&canon_b, Some(sid), |s| Ok(s.persistent)).unwrap() {
+        evict_scope_from_registry(&canon_b, Some(sid));
+    }
+    let rollback = checkpoint(
+        b.path(),
+        json!({"action":"rollback", "target":"base", "session_id":sid}),
+    )
+    .await;
+    assert!(rollback.contains("Rolled back"), "{rollback}");
+    assert_eq!(
+        fs::read_to_string(b.path().join("data.txt")).unwrap(),
+        original
+    );
+    assert_eq!(
+        fs::read_to_string(a.path().join("data.txt")).unwrap(),
+        second
+    );
+    cleanup_persistent_test_scope(&canon_a, Some(sid));
+    cleanup_persistent_test_scope(&canon_b, Some(sid));
+}
+
+#[test]
+fn ttl_sweep_protects_reopened_session_between_transactions() {
+    use std::time::Duration;
+
+    let dir = TestDir::new("ttl-reopen");
+    let root = dir.path().join("checkpoints");
+    let session = root.join("workspace").join("session");
+    let ws = dir.path().join("ws");
+    fs::create_dir(&ws).unwrap();
+    let open = || Session::open_persistent_in(&session, &ws, 64 * 1024).unwrap();
+    let sweep =
+        || storage::sweep_expired_checkpoints_with_ttl(&root, Duration::from_secs(60), None);
+    let expire = || {
+        let path = session.join("meta.json");
+        let mut meta: storage::SessionMeta =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        meta.updated_at_ms = 0;
+        fs::write(path, serde_json::to_vec(&meta).unwrap()).unwrap();
+    };
+    let mut plan = PlannedWrite::new_write(ws.join("data"), "data".into(), false);
+    plan.new_bytes = b"first".to_vec();
+    open()
+        .record(&ws, std::slice::from_ref(&plan), &[], &[])
+        .unwrap();
+    expire();
+    let first = open();
+    let mut second = open();
+    drop(first);
+    sweep();
+    assert!(session.join("t001.json").exists(), "swept a live session");
+    {
+        let _tx = second.acquire_tx_lock().unwrap();
+        plan.new_bytes = b"second".to_vec();
+        assert_eq!(second.record(&ws, &[plan], &[], &[]).unwrap(), 2);
+    }
+    drop(second);
+    assert_eq!(open().records.len(), 2);
+    expire();
+    sweep();
+    assert!(!session.exists(), "last close must allow expiry");
+    assert!(open().records.is_empty());
+}
+
+#[tokio::test]
 async fn persistent_checkpoint_reopens_without_long_lock_recovers_corrupt_blob_and_sweeps_ttl() {
     let dir = TestDir::new("persistent-ckpt");
     let ws = dir.path().join("ws");
@@ -3451,7 +3564,8 @@ async fn persistent_checkpoint_reopens_without_long_lock_recovers_corrupt_blob_a
 
     // 1. Record t001, t002, t003 and label "after_t1" in persistent session s1, then drop s1.
     let broken_hash = {
-        let mut s1 = Session::open_persistent_in(&ckpt_dir, 256 * 1024).expect("open s1");
+        let mut s1 =
+            Session::open_persistent_in(&ckpt_dir, &canon_ws, 256 * 1024).expect("open s1");
         assert!(
             !ckpt_dir.join("owner.lock").exists(),
             "persistent session must not create exclusive owner.lock"
@@ -3488,7 +3602,8 @@ async fn persistent_checkpoint_reopens_without_long_lock_recovers_corrupt_blob_a
         assert_eq!(s1.record(&canon_ws, &[p3], &[], &[]).expect("t3"), 3);
 
         // Concurrent reopen while s1 is still live must NOT block on any long lock.
-        let s_concurrent = Session::open_persistent_in(&ckpt_dir, 256 * 1024).expect("concurrent");
+        let s_concurrent =
+            Session::open_persistent_in(&ckpt_dir, &canon_ws, 256 * 1024).expect("concurrent");
         assert_eq!(s_concurrent.latest, 3);
         assert_eq!(s_concurrent.records.len(), 3);
         assert_eq!(s_concurrent.resolve(&canon_ws, "after_t1"), Ok(1));
@@ -3497,7 +3612,7 @@ async fn persistent_checkpoint_reopens_without_long_lock_recovers_corrupt_blob_a
     };
 
     // 2. Reopen s2 from disk and verify full history & label survive.
-    let s2 = Session::open_persistent_in(&ckpt_dir, 256 * 1024).expect("reopen s2");
+    let s2 = Session::open_persistent_in(&ckpt_dir, &canon_ws, 256 * 1024).expect("reopen s2");
     assert_eq!(s2.latest, 3);
     assert_eq!(s2.floor, 0);
     assert_eq!(s2.resolve(&canon_ws, "after_t1"), Ok(1));
@@ -3506,7 +3621,7 @@ async fn persistent_checkpoint_reopens_without_long_lock_recovers_corrupt_blob_a
     // 3. Corrupt/delete v1 blob (referenced by t001 and t002) -> reopen must advance floor >= 2
     //    and preserve t003 so rollback to t002 restores v2 without crossing broken t002.
     fs::remove_file(ckpt_dir.join(&broken_hash)).expect("remove broken blob");
-    let mut s3 = Session::open_persistent_in(&ckpt_dir, 256 * 1024).expect("reopen s3");
+    let mut s3 = Session::open_persistent_in(&ckpt_dir, &canon_ws, 256 * 1024).expect("reopen s3");
     assert!(s3.floor >= 2, "expected safe floor >= 2, got {}", s3.floor);
     assert_eq!(s3.records.len(), 1, "only t003 should survive");
     assert_eq!(s3.records[0].id, 3);
@@ -3647,7 +3762,7 @@ async fn external_before_after_snapshot_and_read_only_check_roundtrip_rollback()
 fn external_commit_retains_pre_blob_when_evicting_sole_previous_holder() {
     let dir = TestDir::new("ext-evict-preblob");
     let ws = dir.path().join("ws");
-    let ckpt_dir = dir.path().join("ckpt");
+    let ckpt_dir = dir.path().join("checkpoints/ws/ckpt");
     fs::create_dir_all(&ws).expect("mkdir ws");
     let (norm_ws, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
     let target = canon_ws.join("big.txt");
@@ -3663,7 +3778,7 @@ fn external_commit_retains_pre_blob_when_evicting_sole_previous_holder() {
     let h1 = digest(&bytes1).expect("hash1");
     let h2 = digest(&bytes2).expect("hash2");
 
-    let mut s1 = Session::open_persistent_in(&ckpt_dir, 64 * 1024).expect("open s1");
+    let mut s1 = Session::open_persistent_in(&ckpt_dir, &canon_ws, 64 * 1024).expect("open s1");
     let tx1 = super::external::commit_external_with_session(
         &canon_ws,
         target.clone(),
@@ -3711,7 +3826,8 @@ fn external_commit_retains_pre_blob_when_evicting_sole_previous_holder() {
     );
     drop(s1);
 
-    let mut s2 = Session::open_persistent_in(&ckpt_dir, eviction_limit).expect("reopen s2");
+    let mut s2 =
+        Session::open_persistent_in(&ckpt_dir, &canon_ws, eviction_limit).expect("reopen s2");
     assert!(
         s2.records.iter().any(|r| r.id == 2),
         "reloaded persistent session must retain t002 instead of bumping floor past missing h1"
