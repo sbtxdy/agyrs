@@ -2,11 +2,13 @@ function Test-CustomCodexHooks {
     param([string]$Hooks, [string]$Template)
     if ($ForceTemplates -or -not (Test-Path -LiteralPath $Hooks -PathType Leaf)) { return $false }
     $hash = (Get-FileHash -LiteralPath $Hooks -Algorithm SHA256).Hash
-    # Only the byte-exact v5.0 Python template (LF or CRLF) is an automatic upgrade.
+    # Upgrade only byte-exact managed Python and unphased Rust templates (LF or CRLF).
     $managed = @(
         (Get-FileHash -LiteralPath $Template -Algorithm SHA256).Hash
         'c2f29edc77e504348f228d1393dd65be60f3483af7fa00672c01d7e3d282ff22'
         '6e895b8b1083be73a55a0d303545ddaa5081887ed0193f1cfa93b17f7e158e5c'
+        '07a1366dce8c6df4c57705645fb7ff3a79612dd245c11aa87e3f329f97aeccdc'
+        '9ba1bf6f4175920abb81e28fce51da24a4ce8fa3c4c8fd6ec93593a56602bdc6'
     )
     return $hash -notin $managed
 }
@@ -127,8 +129,8 @@ function Sync-CodexMarketplace {
     $preserveHooks = Test-CustomCodexHooks $codexHooks $hookTemplate
     if (-not $preserveHooks) {
         $hookHelp = & $image hook-codex --help
-        if ($LASTEXITCODE -ne 0 -or $hookHelp -notcontains 'Usage: agyrs hook-codex') {
-            throw 'The managed Codex hooks require an agyrs binary with hook-codex support.'
+        if ($LASTEXITCODE -ne 0 -or $hookHelp -notcontains 'Usage: agyrs hook-codex [EVENT]') {
+            throw 'The managed Codex hooks require an agyrs binary with hook-codex event support.'
         }
     }
     $binarySource = if ($Verify -and $expectedBinary) { $expectedBinary } elseif ($Verify) { $engine } else { $image }

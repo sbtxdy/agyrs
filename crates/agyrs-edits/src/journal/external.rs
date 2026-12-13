@@ -21,6 +21,24 @@ pub struct ExternalBeforeSnapshot {
     pub blob_hash: Option<String>,
 }
 
+fn external_entry_path(resolved: &Path) -> PathBuf {
+    let path = canonicalize_link_path(resolved);
+    resolve_actual_disk_path(&path).unwrap_or(path)
+}
+
+impl ExternalBeforeSnapshot {
+    /// Group absolute hook paths by the directory entry captured by the journal.
+    /// Resolve ancestor junctions and short names, but keep leaf symlinks distinct.
+    pub fn path_key(path: &Path) -> String {
+        normalize_path_key(&external_entry_path(path))
+    }
+
+    /// Compare the current target with the captured path, without resolving the latter again.
+    pub fn matches_path(&self, path: &Path) -> bool {
+        normalize_path_key(&self.path) == Self::path_key(path)
+    }
+}
+
 /// Rejects `.git` internal paths and configured `--read-only-dir` / `AGYRS_READ_ONLY_DIRS` targets.
 pub fn check_read_only_path(
     workspace_root: &Path,
@@ -64,8 +82,7 @@ pub fn capture_external_before_blob(
 ) -> Result<ExternalBeforeSnapshot, String> {
     let (norm_ws, canon_ws) = anchor_workspace_boundary(workspace_root);
     let resolved = resolve_checked_path(&target_path.to_string_lossy(), &norm_ws)?;
-    let path = canonicalize_link_path(&resolved);
-    let path = resolve_actual_disk_path(&path).unwrap_or(path);
+    let path = external_entry_path(&resolved);
     let (image, bytes) = restore::read_entry(&path)?;
     with_session_for_scope(&canon_ws, session_id, |session| {
         if let (Image::File(hash), Some(bytes)) = (&image, bytes) {
@@ -122,8 +139,7 @@ fn read_external_change(
     before: &ExternalBeforeSnapshot,
 ) -> Result<(Change, Option<ExternalBlob>), String> {
     let resolved = resolve_checked_path(&target_path.to_string_lossy(), norm_ws)?;
-    let canonical_target = canonicalize_link_path(&resolved);
-    let canonical_target = resolve_actual_disk_path(&canonical_target).unwrap_or(canonical_target);
+    let canonical_target = external_entry_path(&resolved);
 
     let before_image = if !before.existed {
         Image::Absent
@@ -247,7 +263,7 @@ pub fn commit_external_batch(
     }
     // The patch spelling can differ from the actual entry's case or use a junction.
     let index = |path: &Path| {
-        let key = normalize_path_key(&canonicalize_link_path(path));
+        let key = ExternalBeforeSnapshot::path_key(path);
         paths
             .get(&key)
             .copied()

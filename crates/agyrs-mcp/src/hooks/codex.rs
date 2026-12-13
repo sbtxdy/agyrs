@@ -9,7 +9,7 @@ use super::{
 };
 use agyrs_core::paths::{canonicalize_best_effort, resolve_checked_path};
 use agyrs_core::rev::sha256_hex;
-use agyrs_edits::{commit_external_batch, external_batch_transaction};
+use agyrs_edits::{ExternalBeforeSnapshot, commit_external_batch, external_batch_transaction};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -49,6 +49,14 @@ fn deny(reason: &str) -> Value {
 struct Group {
     targets: Vec<ResolvedHookContext>,
     renames: Vec<(PathBuf, PathBuf)>,
+}
+
+impl Group {
+    fn deduplicate_snapshots(&mut self) {
+        let mut seen = HashSet::new();
+        self.targets
+            .retain(|target| seen.insert(ExternalBeforeSnapshot::path_key(&target.target_path)));
+    }
 }
 
 fn groups(
@@ -92,8 +100,8 @@ fn groups(
             group.renames.push((source_path, path.clone()));
         }
         update = (op == "*** Update File").then(|| (root, path.clone()));
-        // Match the journal's Windows identity for non-ASCII case-only renames.
-        if seen.insert(normalize_root_key(&path).to_lowercase()) {
+        // Keep each spelling for the policy check and cache invalidation.
+        if seen.insert(path) {
             group.targets.push(target);
         }
     }
@@ -119,8 +127,7 @@ impl Batch<'_> {
                 state.ws_root != self.root
                     || state.conversation_id.as_deref() != self.session
                     || state.target_path != state.before_snapshot.path
-                    || super::normalized_target_key(&state.target_path)
-                        != super::normalized_target_key(&target.target_path)
+                    || !state.before_snapshot.matches_path(&target.target_path)
                     || now_unix_ms().saturating_sub(state.created_at_ms)
                         > PENDING_TTL.as_millis() as u64
             })
@@ -174,7 +181,7 @@ impl Batch<'_> {
     }
 }
 
-async fn patch(event: &Value, session: Option<&str>, phase: &str) -> Value {
+async fn patch(event: &Value, session: Option<&str>, phase: &str, invalidate_only: bool) -> Value {
     if event["tool_name"] != "apply_patch"
         || event["tool_target_is_remote"] == true
         || event["review_only"] == true
@@ -193,7 +200,7 @@ async fn patch(event: &Value, session: Option<&str>, phase: &str) -> Value {
     let pre = phase == "PreToolUse";
     let failed = !pre
         && (payload::hook_failed(&event["error"]) || event["tool_response"]["success"] == false);
-    let groups = match groups(event, cwd, command, session) {
+    let mut groups = match groups(event, cwd, command, session) {
         Ok(groups) => groups,
         Err(err) if pre => return deny(&err),
         Err(err) => {
@@ -203,15 +210,26 @@ async fn patch(event: &Value, session: Option<&str>, phase: &str) -> Value {
             );
         }
     };
-    if pre {
-        for (root, group) in &groups {
+    for (root, group) in &groups {
+        if pre {
             let dir = resolve_safe_hook_state_dir(Some(root), None);
             for target in &group.targets {
                 if let Err(err) = check_hook_policy(target, dir.as_deref()) {
                     return deny(&err);
                 }
             }
+        } else {
+            let paths: Vec<_> = group
+                .targets
+                .iter()
+                .map(|target| &target.target_path)
+                .collect();
+            crate::ipc::client::notify_external_writes_in_dir(root, &paths, None).await;
         }
+    }
+    if invalidate_only {
+        // A complete redelivery can still use the original pre-edit snapshots.
+        return incomplete(Some(phase));
     }
     let call = event["tool_use_id"]
         .as_str()
@@ -220,15 +238,8 @@ async fn patch(event: &Value, session: Option<&str>, phase: &str) -> Value {
     let id = call.map(|s| sha256_hex(s.as_bytes()));
     let command_hash = sha256_hex(command.as_bytes());
     let mut report = Vec::new();
-    for (root, group) in &groups {
-        if !pre {
-            let paths: Vec<_> = group
-                .targets
-                .iter()
-                .map(|target| &target.target_path)
-                .collect();
-            crate::ipc::client::notify_external_writes_in_dir(root, &paths, None).await;
-        }
+    let multiple_roots = groups.len() > 1;
+    for (root, group) in &mut groups {
         let Some(dir) = resolve_safe_hook_state_dir(Some(root), None) else {
             report.push(format!(
                 "[agyrs] {}: partial checkpoint (storage unavailable)",
@@ -257,8 +268,9 @@ async fn patch(event: &Value, session: Option<&str>, phase: &str) -> Value {
             pending,
             id: id.as_deref(),
         };
+        group.deduplicate_snapshots();
         match batch.handle(group, pre).await {
-            Ok(Some(tx)) if !pre && groups.len() > 1 => {
+            Ok(Some(tx)) if !pre && multiple_roots => {
                 report.push(format!("[agyrs] {}: t{tx:03}", root.display()));
             }
             Ok(_) => {}
@@ -275,7 +287,7 @@ async fn patch(event: &Value, session: Option<&str>, phase: &str) -> Value {
     context(phase, report)
 }
 
-async fn run(mut event: Value) -> Value {
+async fn run(mut event: Value, invalidate_only: bool) -> Value {
     let session = event["session_id"]
         .as_str()
         .map(str::trim)
@@ -299,30 +311,126 @@ async fn run(mut event: Value) -> Value {
             let raw = run_hook_pre_invocation_with(&event.to_string(), None, None).await;
             context("UserPromptSubmit", messages(&raw))
         }
-        phase @ ("PreToolUse" | "PostToolUse") => patch(&event, session.as_deref(), phase).await,
+        phase @ ("PreToolUse" | "PostToolUse") => {
+            patch(&event, session.as_deref(), phase, invalidate_only).await
+        }
         _ => json!({}),
     }
 }
 
-pub(crate) async fn run_cli() -> String {
+// Only consume complete key/value pairs. A quoted string or nested object in patch
+// text must never supply a hook name, workspace, or call ID for the outer event.
+fn object_prefix(raw: &str) -> (Value, Option<(String, &str)>) {
+    let mut fields = json!({});
+    let mut rest = raw.strip_prefix('{').unwrap_or_default();
+    loop {
+        let mut keys = serde_json::Deserializer::from_str(rest).into_iter::<String>();
+        let Some(Ok(key)) = keys.next() else { break };
+        let Some(value) = rest[keys.byte_offset()..].trim_start().strip_prefix(':') else {
+            break;
+        };
+        let mut values = serde_json::Deserializer::from_str(value).into_iter::<Value>();
+        let Some(Ok(field)) = values.next() else {
+            return (fields, Some((key, value.trim_start())));
+        };
+        fields[key] = field;
+        let Some(next) = value[values.byte_offset()..].trim_start().strip_prefix(',') else {
+            break;
+        };
+        rest = next;
+    }
+    (fields, None)
+}
+
+fn incomplete(phase: Option<&str>) -> Value {
+    match phase {
+        Some("PreToolUse") => deny("Incomplete Codex hook event. Retry with a smaller patch."),
+        Some("PostToolUse") => context(
+            "PostToolUse",
+            vec!["[agyrs] partial patch checkpoint (awaiting complete PostToolUse)".into()],
+        ),
+        _ => json!({}),
+    }
+}
+
+async fn run_input(raw: &str, expected: Option<&str>) -> Value {
+    let raw = raw.trim_start_matches('\u{feff}').trim();
+    let error = match serde_json::from_str::<Value>(raw) {
+        Ok(event) => {
+            if expected.is_some_and(|phase| event["hook_event_name"] != phase) {
+                return incomplete(expected);
+            }
+            return run(event, false).await;
+        }
+        Err(error) => error,
+    };
+    let (mut event, unfinished) = object_prefix(raw);
+    let name = event["hook_event_name"].as_str();
+    let phase = expected.or(name);
+    if !error.is_eof()
+        || phase != Some("PostToolUse")
+        || name.is_some_and(|name| name != "PostToolUse")
+        || !event["tool_input"]["command"].is_string()
+        || !event["tool_name"].is_string()
+        || !event["cwd"].is_string()
+    {
+        return incomplete(phase);
+    }
+    // The response can dwarf the patch. Only trust an explicit outcome if the
+    // response was cut short, e.g. after `success` and inside a large output.
+    let mut incomplete_metadata = false;
+    if let Some((key, value)) = unfinished {
+        match key.as_str() {
+            "tool_response" => event["tool_response"] = object_prefix(value).0,
+            "error" | "tool_use_id" | "session_id" => incomplete_metadata = true,
+            _ => {}
+        }
+    }
+    let unknown =
+        !event["tool_response"]["success"].is_boolean() && !payload::hook_failed(&event["error"]);
+    event["hook_event_name"] = json!("PostToolUse");
+    run(event, incomplete_metadata || unknown).await
+}
+
+pub(crate) async fn run_cli(expected: Option<&str>) -> String {
     let raw =
         payload::read_hook_stdin(Duration::from_millis(1500), payload::HOOK_TOOL_STDIN_CAP).await;
-    match serde_json::from_str(raw.trim_start_matches('\u{feff}').trim()) {
-        Ok(event) => run(event).await.to_string(),
-        Err(_) => deny("Incomplete Codex hook event. Retry with a smaller patch.").to_string(),
-    }
+    run_input(&raw, expected).await.to_string()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn truncated_events_only_deny_pre_tool_use() {
+        for phase in ["SessionStart", "UserPromptSubmit"] {
+            let raw = format!(r#"{{"hook_event_name":"{phase}","text":"..."#);
+            assert_eq!(run_input(&raw, None).await, json!({}));
+        }
+        let nested = r#"{"tool_input":{"hook_event_name":"PreToolUse"},"note":"..."#;
+        assert_eq!(run_input(nested, None).await, json!({}));
+        for (raw, phase) in [
+            (r#"{"hook_event_name":"PreToolUse","tool_input":{"#, None),
+            ("", Some("PreToolUse")),
+            (r#"{"hook_event_name":"PostToolUse"}"#, Some("PreToolUse")),
+        ] {
+            let result = run_input(raw, phase).await;
+            assert_eq!(result["hookSpecificOutput"]["permissionDecision"], "deny");
+        }
+        let post = run_input(nested, Some("PostToolUse")).await;
+        let output = &post["hookSpecificOutput"];
+        assert_eq!(output["hookEventName"], "PostToolUse");
+        assert!(output.get("permissionDecision").is_none());
+    }
+
     #[test]
     fn case_only_moves_and_repeated_headers_share_one_target() {
         let root = std::env::current_dir().unwrap();
         let patch = "*** Update File: Ä.txt\n*** Move to: ä.txt\n*** Update File: ./Ä.txt\n";
-        let result = groups(&json!({}), &root, patch, None).unwrap();
-        let group = result.values().next().unwrap();
+        let mut result = groups(&json!({}), &root, patch, None).unwrap();
+        let group = result.values_mut().next().unwrap();
+        group.deduplicate_snapshots();
         assert_eq!(group.targets.len(), 1);
         assert_eq!(group.renames, [(root.join("Ä.txt"), root.join("ä.txt"))]);
     }

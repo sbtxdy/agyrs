@@ -9,5 +9,5 @@ exit /b %errorlevel%
 
 :hook
 set "AGYRS_HOST_PROFILE=codex"
-"%~dp0agyrs.exe" hook-codex
+"%~dp0agyrs.exe" hook-codex "%~2"
 exit /b %errorlevel%

@@ -1,5 +1,20 @@
 use super::*;
 
+fn create_junction(link: &Path, target: &Path) {
+    let out = Command::new("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("spawn mklink /J");
+    assert!(
+        out.status.success(),
+        "mklink /J failed: {} {}",
+        stdout_str(&out),
+        stderr_str(&out)
+    );
+}
+
 #[test]
 fn hook_post_tool_handles_multi_root_oversized_payload_and_junction_subdir() {
     use std::io::{BufRead, BufReader};
@@ -15,20 +30,7 @@ fn hook_post_tool_handles_multi_root_oversized_payload_and_junction_subdir() {
     std::fs::create_dir_all(&ext).expect("mkdir ext");
 
     let junc = root_b.join("junc_sub");
-    {
-        let out = Command::new("cmd")
-            .args(["/c", "mklink", "/J"])
-            .arg(&junc)
-            .arg(&ext)
-            .output()
-            .expect("spawn mklink /J");
-        assert!(
-            out.status.success(),
-            "mklink /J failed: {} {}",
-            stdout_str(&out),
-            stderr_str(&out)
-        );
-    }
+    create_junction(&junc, &ext);
 
     std::fs::write(
         root_a.join("src/only_a.rs"),
@@ -326,11 +328,16 @@ fn hook_codex_replays_a_multifile_patch_once_per_root_and_rolls_back() {
     let root = ws.path();
     let nested = root.join("nested");
     std::fs::create_dir(&nested).unwrap();
+    let real = root.join("real");
+    std::fs::create_dir(&real).unwrap();
+    create_junction(&root.join("linked"), &real);
     let original = b"\xef\xbb\xbfold\r\n";
     std::fs::write(root.join("A.txt"), original).unwrap();
     std::fs::write(root.join("B.txt"), b"\xff\xfeB\0").unwrap();
     let command = concat!(
         "*** Begin Patch\n*** Update File: A.txt\n@@\n-old\n+new\n",
+        "*** Update File: A.txt.\n@@\n-new\n+newer\n",
+        "*** Add File: real/F.txt\n+one\n*** Update File: linked/F.txt\n@@\n-one\n+two\n",
         "*** Update File: b.txt\n*** Move to: c.txt\n@@\n-B\n+C\n",
         "*** Add File: D.txt\n+d\n*** Add File: nested/sibling.txt\n+s\n*** End Patch\n",
     );
@@ -352,7 +359,8 @@ fn hook_codex_replays_a_multifile_patch_once_per_root_and_rolls_back() {
         serde_json::from_slice::<Value>(&out.stdout).unwrap()
     };
     assert_eq!(hook("PreToolUse", "patch-1"), json!({}));
-    std::fs::write(root.join("A.txt"), b"new\n").unwrap();
+    std::fs::write(root.join("A.txt"), b"newer\n").unwrap();
+    std::fs::write(real.join("F.txt"), b"two\n").unwrap();
     // A repeated pre event must not replace the initial snapshot even after a partial write.
     assert_eq!(hook("PreToolUse", "patch-1"), json!({}));
     std::fs::rename(root.join("B.txt"), root.join("C.txt")).unwrap();
@@ -412,7 +420,7 @@ fn hook_codex_replays_a_multifile_patch_once_per_root_and_rolls_back() {
         "{listed}"
     );
     let diff = checkpoint(&["diff", "last"]);
-    for path in ["A.txt", "B.txt", "C.txt", "D.txt"] {
+    for path in ["A.txt", "B.txt", "C.txt", "D.txt", "F.txt"] {
         assert!(diff.contains(path), "{diff}");
     }
     assert!(
@@ -433,7 +441,97 @@ fn hook_codex_replays_a_multifile_patch_once_per_root_and_rolls_back() {
     assert_eq!(std::fs::read(root.join("B.txt")).unwrap(), b"\xff\xfeB\0");
     assert!(!root.join("C.txt").exists());
     assert!(!root.join("D.txt").exists());
+    assert!(!real.join("F.txt").exists());
+    std::fs::remove_dir(root.join("linked")).unwrap();
     assert_eq!(std::fs::read(nested.join("sibling.txt")).unwrap(), b"s\n");
+}
+
+#[test]
+fn hook_codex_truncated_response_uses_complete_patch_metadata() {
+    let ws = TempDirGuard::new("codex-large-response");
+    let state = TempDirGuard::new("codex-large-response-state");
+    let root = ws.path();
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let mut event = json!({
+        "cwd": root, "workspace_roots": [root, nested], "session_id": "codex-large",
+        "hook_event_name": "PreToolUse", "tool_name": "apply_patch", "tool_use_id": "large",
+        "tool_input": {"command": "*** Begin Patch\n*** Add File: A.txt\n+a\n*** Add File: nested/B.txt\n+b\n*** End Patch\n"}
+    });
+    let run = |raw: &str| {
+        let out = run_sandboxed_with_stdin(state.path(), &["hook-codex"], raw.as_bytes());
+        assert!(out.status.success(), "{}", stderr_str(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(run(&event.to_string()), json!({}));
+    std::fs::write(root.join("A.txt"), b"a\n").unwrap();
+    std::fs::write(nested.join("B.txt"), b"b\n").unwrap();
+    event["hook_event_name"] = json!("PostToolUse");
+    let mut raw = event.to_string();
+    raw.pop();
+    for partial in [r#"{"output":"unfinished"#, r#"{"success":fal"#] {
+        let result = run(&format!("{raw},\"tool_response\":{partial}"));
+        let output = &result["hookSpecificOutput"];
+        assert_eq!(output["hookEventName"], "PostToolUse", "{result}");
+        let report = output["additionalContext"].as_str().unwrap();
+        assert!(
+            report.contains("partial") && !report.contains("t001"),
+            "{report}"
+        );
+    }
+    raw.push_str(",\"tool_response\":{\"success\":true,\"output\":\"");
+    raw.extend(std::iter::repeat_n('x', 8 * 1024 * 1024 - raw.len()));
+    let result = run(&raw);
+    let output = &result["hookSpecificOutput"];
+    assert_eq!(output["hookEventName"], "PostToolUse", "{result}");
+    let report = output["additionalContext"].as_str().unwrap();
+    assert_eq!(report.matches("t001").count(), 2, "{report}");
+    let retry = run(&event.to_string());
+    assert_eq!(retry["hookSpecificOutput"]["additionalContext"], report);
+}
+
+#[test]
+fn hook_codex_retains_pending_on_unconfirmed_post_and_rejects_retargeted_junction() {
+    let ws = TempDirGuard::new("codex-retarget");
+    let state = TempDirGuard::new("codex-retarget-state");
+    let root = ws.path();
+    let link = root.join("linked");
+    let original = root.join("original");
+    let other = root.join("other");
+    std::fs::create_dir(&original).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    create_junction(&link, &original);
+    let run = |raw: &str| {
+        let out = run_sandboxed_with_stdin(state.path(), &["hook-codex"], raw.as_bytes());
+        assert!(out.status.success(), "{}", stderr_str(&out));
+        stdout_str(&out)
+    };
+    let mut event = json!({
+        "cwd": root, "session_id": "retarget", "tool_name": "apply_patch",
+        "hook_event_name": "PreToolUse", "tool_use_id": "replay",
+        "tool_input": {"command":"*** Begin Patch\n*** Add File: linked/A.txt\n+a\n*** End Patch\n"}
+    });
+    assert_eq!(run(&event.to_string()).trim(), "{}");
+    event["hook_event_name"] = json!("PostToolUse");
+    let mut prefix = event.to_string();
+    prefix.pop();
+    prefix.push_str(",\"tool_response\":{\"output\":\"unfinished");
+    assert!(run(&prefix).contains("partial"));
+    std::fs::remove_dir(&link).unwrap();
+    create_junction(&link, &other);
+    std::fs::write(other.join("A.txt"), b"a\n").unwrap();
+    event["tool_response"] = json!({"success": true});
+    let retargeted = run(&event.to_string());
+    assert!(
+        retargeted.contains("incomplete pre-edit snapshots"),
+        "{retargeted}"
+    );
+    std::fs::remove_dir(&link).unwrap();
+    create_junction(&link, &original);
+    std::fs::write(original.join("A.txt"), b"a\n").unwrap();
+    let confirmed = run(&event.to_string());
+    assert!(!confirmed.contains("partial"), "{confirmed}");
+    std::fs::remove_dir(&link).unwrap();
 }
 
 #[test]
@@ -503,6 +601,17 @@ fn hook_codex_preserves_skip_rules_policy_and_context_format() {
             .to_string()
             .contains("missing pre-edit snapshot")
     );
+    failed["hook_event_name"] = json!("PreToolUse");
+    failed["tool_use_id"] = json!("truncated-failure");
+    failed.as_object_mut().unwrap().remove("tool_response");
+    assert_eq!(run(&failed), json!({}));
+    failed["hook_event_name"] = json!("PostToolUse");
+    let mut raw = failed.to_string();
+    raw.pop();
+    raw.push_str(",\"tool_response\":{\"success\":false,\"output\":\"unfinished");
+    let out = run_sandboxed_with_stdin(state.path(), &["hook-codex"], raw.as_bytes());
+    assert!(out.status.success(), "{}", stderr_str(&out));
+    assert!(stdout_str(&out).contains("host reported failure"));
 }
 
 #[test]

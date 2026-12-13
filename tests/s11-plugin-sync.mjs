@@ -473,15 +473,37 @@ export async function s11PluginPackagingAndSync({
     assert.equal("AGYRS_SHELL_REDACT_OUTPUT" in codexServer.env, false);
     const codexHooks = readJsonNoBom(path.join(codexPackage, "hooks", "hooks.json")).parsed.hooks;
     assert.equal(codexHooks.PreToolUse[0].matcher, "^apply_patch$");
+    assert.equal(codexHooks.PostToolUse[0].matcher, "^apply_patch$");
     assert.equal("AGYRS_LSP_CPP_BIN" in codexServer.env, false);
     const codexHooksPath = path.join(codexPackage, "hooks", "hooks.json");
     const command = codexHooks.PreToolUse[0].hooks[0].command;
-    assert.match(command, /start-mcp\.cmd.*hook-codex/);
+    const managed = fs.readFileSync(codexHooksPath, "utf8");
+    const unphasedCommand = command.replace("hook-codex PreToolUse", "hook-codex");
+    let unphased = managed;
+    for (const event of ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"]) {
+      const current = codexHooks[event][0].hooks[0].command;
+      assert.match(current, /start-mcp\.cmd.*hook-codex/);
+      assert.ok(current.endsWith(`hook-codex ${event}"`), current);
+      unphased = unphased.replace(JSON.stringify(current), JSON.stringify(unphasedCommand));
+    }
     const legacyCommand = `python -I -X utf8 -c "import os, runpy; runpy.run_path(os.path.join(os.environ['PLUGIN_ROOT'], 'hooks', 'codex_hook.py'), run_name='__main__')"`;
-    const legacy = fs.readFileSync(codexHooksPath, "utf8").replaceAll(JSON.stringify(command), JSON.stringify(legacyCommand));
-    fs.writeFileSync(codexHooksPath, legacy);
-    runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex" });
-    assert.equal(readJsonNoBom(codexHooksPath).parsed.hooks.PreToolUse[0].hooks[0].command, command);
+    const legacy = unphased.replaceAll(JSON.stringify(unphasedCommand), JSON.stringify(legacyCommand));
+    for (const previous of [legacy, unphased]) {
+      fs.writeFileSync(codexHooksPath, previous);
+      runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex" });
+      assert.equal(fs.readFileSync(codexHooksPath, "utf8"), managed);
+    }
+    for (const event of ["PreToolUse", "PostToolUse"]) {
+      const truncated = execFileSync("pwsh", ["-NoProfile", "-Command", codexHooks[event][0].hooks[0].command], {
+        cwd: repoRoot,
+        env: { ...isolatedEnv, PLUGIN_ROOT: codexPackage },
+        input: '{"hook_event_name":',
+        encoding: "utf8",
+      });
+      const output = JSON.parse(truncated).hookSpecificOutput;
+      assert.equal(output.hookEventName, event);
+      assert.equal(output.permissionDecision, event === "PreToolUse" ? "deny" : undefined);
+    }
     const nativeHook = execFileSync("pwsh", ["-NoProfile", "-Command", command], {
       cwd: repoRoot,
       env: { ...isolatedEnv, PLUGIN_ROOT: codexPackage },

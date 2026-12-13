@@ -16,7 +16,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs [MCP_OPTIONS]                                      Start unified MCP stdio server\n\
            agyrs mcp [MCP_OPTIONS]                                  Start unified MCP stdio server explicitly\n\
            agyrs session-start                                      SessionStart hook (JSON stdin)\n\
-           agyrs hook-codex                                         Codex lifecycle hook (JSON stdin)\n\
+           agyrs hook-codex [EVENT]                                 Codex lifecycle hook (JSON stdin)\n\
            agyrs hook-pre-tool                                      PreToolUse read-only guard & snapshot hook (JSON stdin)\n\
            agyrs hook-post-tool                                     PostToolUse cache-invalidation, checkpoint & notice hook (JSON stdin)\n\
            agyrs hook-pre-invocation                                PreInvocation notice & git-drift hook (JSON stdin)\n\
@@ -109,8 +109,9 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Reads SessionStart hook JSON from stdin and writes fail-open Antigravity (`injectSteps`) JSON to stdout.",
         ),
         "hook-codex" => Some(
-            "Usage: agyrs hook-codex\n\
+            "Usage: agyrs hook-codex [EVENT]\n\
              Reads a Codex SessionStart, UserPromptSubmit, PreToolUse or PostToolUse event from stdin.\n\
+             Pass the registered EVENT to identify the phase even if stdin is truncated.\n\
              Records one apply_patch transaction per workspace root; returns Codex hook JSON.",
         ),
         "hook-pre-tool" => Some(

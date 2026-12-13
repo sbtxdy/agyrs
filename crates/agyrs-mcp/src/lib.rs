@@ -165,7 +165,8 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
                 emit_cli_outcome_sync(outcome);
             }
             let rt = build_cli_runtime();
-            let out = rt.block_on(hooks::codex::run_cli());
+            let event = args.get(1).map(String::as_str).filter(|s| !s.is_empty());
+            let out = rt.block_on(hooks::codex::run_cli(event));
             emit_cli_outcome_sync(CliOutcome::ok(out));
         }
         Some("hook-pre-tool") => {
