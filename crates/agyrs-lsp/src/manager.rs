@@ -804,15 +804,16 @@ impl LspManager {
                 .cloned()
                 .collect();
             if !matching.is_empty() {
-                let _lease = SlotUseGuard::acquire(self, Arc::clone(&slot));
-                if !slot
-                    .client
-                    .lock()
-                    .as_ref()
-                    .is_some_and(|active| Arc::ptr_eq(active, &client))
-                {
-                    continue;
-                }
+                let _lease = {
+                    let current = slot.client.lock();
+                    if !current
+                        .as_ref()
+                        .is_some_and(|active| Arc::ptr_eq(active, &client))
+                    {
+                        continue;
+                    }
+                    SlotUseGuard::acquire(self, Arc::clone(&slot))
+                };
                 client.notify_files_changed(&matching).await;
             }
         }

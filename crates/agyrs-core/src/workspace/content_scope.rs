@@ -169,27 +169,30 @@ impl RepoState {
             return;
         }
         scopes.sort_by_cached_key(|s| (pinned(s), s.last_used.load(Ordering::Relaxed)));
+        // Only removing the last covering scope frees a file's text and postings.
+        let mut freed = vec![0usize; scopes.len()];
+        if projected > max_bytes {
+            for file in &self.files {
+                if let Some(text) = &file.text
+                    && let Some(last) = scopes.iter().rposition(|s| s.matches(&file.rel_posix))
+                {
+                    let cost = estimate_file_index_bytes(
+                        text.len(),
+                        Some(index.file_trigram_count(file.id)),
+                    );
+                    freed[last] = freed[last].saturating_add(cost);
+                }
+            }
+        }
         let mut remove = 0;
-        for scope in scopes.iter() {
+        for (scope, bytes) in scopes.iter().zip(freed) {
             if pinned(scope)
                 || (scopes.len() - remove <= MAX_TRACKED_SCOPES && projected <= max_bytes)
             {
                 break;
             }
             remove += 1;
-            if projected > max_bytes {
-                for file in &self.files {
-                    if let Some(text) = &file.text
-                        && scope.matches(&file.rel_posix)
-                    {
-                        let cost = estimate_file_index_bytes(
-                            text.len(),
-                            Some(index.file_trigram_count(file.id)),
-                        );
-                        projected = projected.saturating_sub(cost);
-                    }
-                }
-            }
+            projected = projected.saturating_sub(bytes);
         }
         if remove == 0 {
             return;

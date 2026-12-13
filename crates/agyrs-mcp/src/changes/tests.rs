@@ -205,6 +205,37 @@ fn changes_pages_prioritize_anomalies_and_reject_stale_evidence() {
 }
 
 #[test]
+fn resume_marks_incomplete_evidence_and_points_to_the_first_detail_page() {
+    let state = evidence(&[("file", "seed")]);
+    let mut tx = journal(&state);
+    let request = Request {
+        resume: true,
+        ..Default::default()
+    };
+    let complete = render_page(&tx, "task", &state, None, 4096, &request, false);
+    assert!(!complete.text.contains("[partial]"));
+    tx.events = (3..9).map(|id| event(id, "file", "seed", "seed")).collect();
+    for (limit, mcp) in [(1024, true), (4096, true), (4096, false)] {
+        let out = render_page(&tx, "task", &state, None, limit, &request, mcp);
+        let data = out.structured_content.as_ref().unwrap();
+        assert_eq!(data["complete"], false);
+        let cursor = &data["cursor"]["arguments"];
+        assert_eq!(cursor["result_offset"], 0);
+        assert!(out.text.contains("[resume] [partial]"), "{}", out.text);
+        assert!(out.text.contains(cursor["expected_rev"].as_str().unwrap()));
+        if limit == 1024 {
+            assert!(out.text.contains("result_offset=0"));
+        }
+        if mcp {
+            assert_eq!(
+                out,
+                agyrs_core::budget::clamp_tool_output_to_wire_bytes(out.clone(), limit)
+            );
+        }
+    }
+}
+
+#[test]
 fn large_result_stays_inside_wire_budget_with_explicit_omission_count() {
     let state = evidence(&[("file", "seed")]);
     let mut tx = journal(&state);

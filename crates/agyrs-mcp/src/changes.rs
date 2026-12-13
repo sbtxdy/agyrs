@@ -474,16 +474,24 @@ fn render_page(
             }
         }
         data["omitted"] = json!(total - sampled);
-        data["complete"] = json!(evidence_complete && total == sampled);
+        let complete = evidence_complete && total == sampled;
+        data["complete"] = json!(complete);
         if sampled < total {
             data["cursor"]["arguments"]["result_offset"] = json!(0);
         } else {
             data["cursor"] = Value::Null;
         }
-        let text = if compact {
-            summary
+        let status = if complete {
+            "[resume]"
         } else {
-            ordered_text("[static] [resume]", &data)
+            "[resume] [partial]"
+        };
+        let text = if compact && sampled < total {
+            format!("{summary} {status} result_offset=0 expected_rev={revision}")
+        } else if compact {
+            format!("{summary} {status}")
+        } else {
+            ordered_text(&format!("[static] {status}"), &data)
         };
         return ToolOutput {
             text,

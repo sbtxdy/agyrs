@@ -120,6 +120,37 @@ fn sixty_fifth_scope_evicts_cold_postings_and_retains_recent_hits() {
 }
 
 #[test]
+fn trimming_overlapping_scopes_only_credits_files_that_will_be_unloaded() {
+    let root = make_local_test_dir("scope-overlap");
+    for path in ["shared/a.rs", "cold/b.txt"] {
+        let file = root.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "some text to index").unwrap();
+    }
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(&root);
+    repo.sync_search_scopes(&[
+        SearchContentScope::new("shared", None).unwrap(),
+        SearchContentScope::new("cold", None).unwrap(),
+    ]);
+    let mut state = repo.state.write();
+    let used = state.content_bytes + state.trigrams.as_ref().unwrap().approx_bytes();
+    let rust = SearchContentScope::new("", Some("rust")).unwrap();
+    let retained = state.extended_search_scopes(&[rust], used - 1);
+    assert_eq!(retained.len(), 1);
+    assert!(retained[0].covers("", Some("rust")));
+    assert!(state.files[state.path_to_idx["shared/a.rs"]].text.is_some());
+    let cold = &state.files[state.path_to_idx["cold/b.txt"]];
+    assert!(cold.text.is_none());
+    assert_eq!(
+        state.trigrams.as_ref().unwrap().file_trigram_count(cold.id),
+        0
+    );
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn scoped_index_updates_only_selected_files_and_obeys_budget_when_widened() {
     let root = make_local_test_dir("scoped-write-through");
     let files = ["a.rs", "b.md", "c.rs", "d.txt"];

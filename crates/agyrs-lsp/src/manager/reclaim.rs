@@ -58,10 +58,11 @@ impl LspManager {
             let map = self.slots.lock();
             let mut out = Vec::new();
             for slot in map.values() {
+                let mut current = slot.client.lock();
                 let expired = slot.in_use.load(Ordering::Acquire) == 0
                     && now.saturating_duration_since(*slot.last_used_at.lock())
                         >= self.idle_timeout;
-                if expired && let Some(client) = slot.client.lock().take() {
+                if expired && let Some(client) = current.take() {
                     *slot.state.lock() = LspServerState::Stopped;
                     out.push(client);
                 }
@@ -97,12 +98,17 @@ impl LspManager {
         idle.sort_by_key(|slot| slot.last_used_tick.load(Ordering::Relaxed));
         let victims: Vec<_> = idle
             .into_iter()
-            .take(active.saturating_sub(self.max_servers))
             .filter_map(|slot| {
-                let client = slot.client.lock().take()?;
+                let mut current = slot.client.lock();
+                // Notifications can lease a candidate after the LRU snapshot.
+                if slot.in_use.load(Ordering::Acquire) != 0 {
+                    return None;
+                }
+                let client = current.take()?;
                 *slot.state.lock() = LspServerState::Stopped;
                 Some(client)
             })
+            .take(active.saturating_sub(self.max_servers))
             .collect();
         self.track_retiring(&victims);
         victims

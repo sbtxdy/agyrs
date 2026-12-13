@@ -911,7 +911,9 @@ async fn run_lsp_status_inner(
 
     match action {
         "status" => {}
-        "hook_diagnostics" => return hook::diagnostics(mgr, cwd, abs_target, &parsed).await,
+        "hook_diagnostics" => {
+            return hook::diagnostics(mgr, boundary_root, abs_target, &parsed).await;
+        }
         "warmup" | "restart" => {
             let l = lang.ok_or_else(|| {
                 ToolOutput::err(format!(
@@ -1236,6 +1238,17 @@ mod tests {
             Ok(out) | Err(out) => out,
         };
         assert!(!ok_out.is_error, "{}", ok_out.text);
+
+        // A valid sibling target reaches the hook's session check without starting a server.
+        let hook_error = run_lsp_status_inner(
+            json!({"action": "hook_diagnostics", "path": file_b}),
+            &root_a,
+            &roots,
+            &disabled_mgr,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(hook_error.text, "Hook session unavailable");
 
         let err_out = match run_lsp_status_inner(
             json!({ "action": "status", "path": ext_file.to_string_lossy() }),
