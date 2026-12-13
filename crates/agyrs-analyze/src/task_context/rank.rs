@@ -17,7 +17,7 @@ const ACTIONS: &[(&str, &str)] = &[
     ("过期", "expire|expiry|stale"),
     ("重建", "rebuild|reindex|rescan"),
     ("刷新", "refresh|reload"),
-    ("清理", "clear|cleanup|evict"),
+    ("清理", "clear|cleanup|evict|sweep"),
     ("监听", "watch|listen"),
     ("去重", "dedup|deduplicate"),
     ("分页", "page|paging|pagination"),
@@ -52,6 +52,8 @@ const ALIASES: &[(&str, &str)] = &[
     ("索引", "index"),
     ("搜索", "search"),
     ("符号", "symbol"),
+    ("端口", "port"),
+    ("等待", "wait"),
     ("超时", "timeout"),
     ("配置", "config"),
     ("检查点", "checkpoint"),
@@ -144,12 +146,17 @@ impl Query {
             }
             let before = terms.len();
             for (index, &(phrase, aliases)) in ACTIONS.iter().chain(ALIASES).enumerate() {
+                // Mixed queries can repeat a tool-name component in Chinese.
                 if word == phrase
-                    || (index < ACTIONS.len()
-                        && aliases
-                            .split('|')
-                            .any(|term| term.eq_ignore_ascii_case(word)))
+                    || (aliases.split('|').any(|term| term == word)
+                        && (index < ACTIONS.len() || scan.contains(phrase)))
                 {
+                    // Match identifier starts and CamelCase, avoiding report, import and await.
+                    let aliases = match aliases {
+                        "port" => r"(?:^|[^a-z])port|(?-i:Port)",
+                        "wait" => r"(?:^|[^a-z])wait|(?-i:Wait)",
+                        _ => aliases,
+                    };
                     let pattern = format!("{phrase}|{aliases}");
                     if matches!(phrase, "删除" | "禁用" | "启用") {
                         change_verb = match change_verb {
@@ -254,14 +261,18 @@ impl Query {
                 .count();
             let name = declaration_name(line);
             let action = name.is_some_and(|name| self.actions.is_match(name));
+            let condition =
+                line.starts_with("if ") || line.starts_with("&& ") || line.starts_with("|| ");
             let mut score = coverage * 60 + count * 20 + path_terms.iter().count() * 12;
             let mut gap = missing;
-            if gap.is_none()
-                && coverage < self.terms.len()
-                && self.terms.len() <= 3
-                && group != Group::Rule
-            {
-                let nearby = &lines[index.saturating_sub(8)..lines.len().min(index + 16)];
+            if gap.is_none() && coverage < self.terms.len() && group != Group::Rule {
+                let nearby = if self.terms.len() <= 2 || group == Group::Doc {
+                    &lines[index.saturating_sub(8)..lines.len().min(index + 16)]
+                } else if name.is_some() || condition && coverage + 1 == self.terms.len() {
+                    local_context(&lines, index, name.is_some())
+                } else {
+                    &[][..]
+                };
                 if (action || coverage >= 2)
                     && (0..self.terms.len()).all(|term| {
                         path_terms.matched(term)
@@ -271,7 +282,9 @@ impl Query {
                                 .any(|line| self.terms.matches(line).matched(term))
                     })
                 {
-                    score += 35;
+                    if self.terms.len() <= 2 {
+                        score += 35;
+                    }
                 } else if group == Group::Code && !test_module && coverage + 1 == self.terms.len() {
                     gap = (0..self.terms.len())
                         .find(|&term| !path_terms.matched(term) && !matches.matched(term));
@@ -383,6 +396,27 @@ impl Query {
     }
 }
 
+// Longer queries can use a declaration's body or a branch's setup, but must
+// not collect missing terms from a neighboring function.
+fn local_context<'a>(lines: &'a [&str], index: usize, declaration: bool) -> &'a [&'a str] {
+    let start = if declaration {
+        if lines[index].trim_end().ends_with(['}', ';']) {
+            return &[];
+        }
+        index
+    } else {
+        let start = index.saturating_sub(8);
+        (start..index)
+            .rev()
+            .find(|&i| declaration_name(lines[i]).is_some())
+            .unwrap_or(start)
+    };
+    let end = lines.len().min(index + 33);
+    let stop =
+        (index + 1..end).find(|&i| lines[i].trim() == "}" || declaration_name(lines[i]).is_some());
+    &lines[start..stop.unwrap_or(end)]
+}
+
 fn declaration_name(line: &str) -> Option<&str> {
     let mut words = line.split_whitespace();
     for word in words.by_ref() {
@@ -479,6 +513,13 @@ pub(super) fn search(context: &mut Context<'_>, files: &[WalkedFile], query: &Qu
     {
         let path = primary.path.clone();
         let parent = Path::new(&path).parent();
+        let identifier = primary
+            .excerpt
+            .split(|ch: char| !ch.is_alphanumeric() && ch != '_')
+            .filter(|word| !word.is_empty())
+            .max_by_key(|word| query.terms.matches(word).iter().count())
+            .filter(|word| query.terms.matches(word).iter().count() >= 2)
+            .map(str::to_owned);
         let related: Vec<_> = hits
             .iter()
             .filter(|hit| hit.group == Group::Code && Path::new(&hit.path).parent() == parent)
@@ -488,7 +529,12 @@ pub(super) fn search(context: &mut Context<'_>, files: &[WalkedFile], query: &Qu
             .map(str::to_owned)
             .collect();
         hits.sort_by_key(|hit| {
-            let affinity = if hit.group == Group::Test && hit.path == path {
+            let affinity = if hit.group == Group::Test
+                && identifier.as_deref().is_some_and(|word| {
+                    declaration_name(&hit.excerpt).is_some_and(|name| name.contains(word))
+                }) {
+                130
+            } else if hit.group == Group::Test && hit.path == path {
                 90
             } else if hit.group == Group::Code && hit.path == path {
                 130
