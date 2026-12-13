@@ -105,6 +105,8 @@ pub struct RepoState {
     pub content_loaded: bool,
     pub(super) search_scopes: Vec<SearchContentScope>,
     pub(super) disk_cache_exclusions: HashSet<u32>,
+    /// Incremental edits and failed publications need a fresh full snapshot.
+    pub(super) disk_snapshot_dirty: Arc<AtomicBool>,
     /// True when the repo exceeded the engine's memory budget so RAM content is incomplete.
     pub content_partial: bool,
     pub content_bytes: usize,
@@ -142,6 +144,7 @@ impl RepoState {
             content_loaded: false,
             search_scopes: Vec::new(),
             disk_cache_exclusions: HashSet::new(),
+            disk_snapshot_dirty: Arc::default(),
             content_partial: false,
             content_bytes: 0,
             trigrams: None,

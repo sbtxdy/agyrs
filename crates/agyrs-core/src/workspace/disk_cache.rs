@@ -11,13 +11,13 @@ use crate::paths::{
     canonicalize_best_effort, is_safe_private_storage_dir, resolve_plugin_data_dir, short_path_hash,
 };
 use parking_lot::Mutex;
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::hash::BuildHasher;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -33,9 +33,8 @@ static NEXT_SAVE_GEN: AtomicU64 = AtomicU64::new(1);
 static LATEST_SAVE_GEN: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
 static CACHE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
-pub(super) fn next_save_generation(workspace_root: &Path) -> u64 {
+fn next_save_generation(key: PathBuf) -> u64 {
     let save_gen = NEXT_SAVE_GEN.fetch_add(1, Ordering::Relaxed);
-    let key = canonicalize_best_effort(workspace_root);
     LATEST_SAVE_GEN
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -48,7 +47,7 @@ fn is_latest_save_generation(canon_root: &Path, save_gen: u64) -> bool {
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .get(canon_root)
-        .is_none_or(|&latest| latest == save_gen)
+        .is_some_and(|&latest| latest == save_gen)
 }
 
 #[derive(Debug, Clone)]
@@ -331,34 +330,162 @@ fn enforce_total_cache_cap(cache_dir: &Path, keep_file: &Path) {
     }
 }
 
-pub(super) fn save_repo_cache_with_gen(
-    cache_dir: &Path,
+struct Snapshot {
+    dir: PathBuf,
+    root: PathBuf,
+    entries: Vec<DiskCacheWriteEntry>,
+    generation: u64,
+    retry: Option<Arc<AtomicBool>>,
+}
+
+enum SaveOutcome {
+    Published,
+    Uncacheable,
+    Retry,
+}
+
+impl Snapshot {
+    fn save(mut self) {
+        let outcome =
+            save_repo_cache_with_gen(&self.dir, &self.root, &self.entries, self.generation);
+        if !matches!(outcome, SaveOutcome::Retry) {
+            self.retry = None;
+        }
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        let mut latest = LATEST_SAVE_GEN.get_or_init(Default::default).lock();
+        if latest.get(&self.root) == Some(&self.generation) {
+            if let Some(dirty) = &self.retry {
+                dirty.store(true, Ordering::Release);
+            }
+            latest.remove(&self.root);
+        }
+    }
+}
+
+#[derive(Default)]
+struct SaveQueue {
+    running: bool,
+    pending: VecDeque<Snapshot>,
+}
+
+impl SaveQueue {
+    const MAX_PENDING_ROOTS: usize = MAX_TOTAL_CACHE_BYTES / MAX_REPO_CACHE_BYTES;
+
+    fn enqueue(&mut self, snapshot: Snapshot) -> Result<Option<Snapshot>, Snapshot> {
+        if let Some(slot) = self.pending.iter_mut().find(|s| s.root == snapshot.root) {
+            return Ok(Some(std::mem::replace(slot, snapshot)));
+        }
+        // Preserve FIFO progress for admitted roots under sustained multi-root load.
+        if self.pending.len() == Self::MAX_PENDING_ROOTS {
+            return Err(snapshot);
+        }
+        self.pending.push_back(snapshot);
+        Ok(None)
+    }
+
+    fn take_next(&mut self) -> Option<Snapshot> {
+        let next = self.pending.pop_front();
+        self.running = next.is_some();
+        next
+    }
+}
+
+pub(super) fn save_repo_cache(
+    dir: PathBuf,
     workspace_root: &Path,
     entries: Vec<DiskCacheWriteEntry>,
-    save_gen: u64,
+    synchronous: bool,
+    dirty: Arc<AtomicBool>,
 ) {
+    static QUEUE: OnceLock<Mutex<SaveQueue>> = OnceLock::new();
+    let root = canonicalize_best_effort(workspace_root);
+    let queue = QUEUE.get_or_init(Default::default);
+    // Assign generations and replace pending work in the same order. Keep large
+    // snapshot drops and disk IO outside the queue lock.
+    let mut state = queue.lock();
+    // The repo sync lock serializes submissions. A later edit can set this
+    // flag again while IO is in flight, so completion must never clear it.
+    dirty.store(false, Ordering::Release);
+    let snapshot = Snapshot {
+        generation: next_save_generation(root.clone()),
+        retry: Some(dirty),
+        root,
+        dir,
+        entries,
+    };
+    if synchronous {
+        drop(state);
+        snapshot.save();
+        return;
+    }
+    let replaced = match state.enqueue(snapshot) {
+        Ok(replaced) => replaced,
+        // Apply backpressure rather than discarding a corrective refresh.
+        Err(overflow) => {
+            drop(state);
+            overflow.save();
+            return;
+        }
+    };
+    if state.running {
+        drop(state);
+        return;
+    }
+    state.running = true;
+    drop(state);
+    drop(replaced);
+    let result = std::thread::Builder::new()
+        .name("agyrs-cache".into())
+        .spawn(move || {
+            loop {
+                let Some(next) = queue.lock().take_next() else {
+                    break;
+                };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| next.save()));
+            }
+        });
+    if result.is_err() {
+        // Drain outside the lock if the OS could not start a worker.
+        let backlog = std::mem::take(&mut *queue.lock());
+        for snapshot in backlog.pending {
+            snapshot.save();
+        }
+    }
+}
+
+fn save_repo_cache_with_gen(
+    cache_dir: &Path,
+    workspace_root: &Path,
+    entries: &[DiskCacheWriteEntry],
+    save_gen: u64,
+) -> SaveOutcome {
     if !is_safe_private_storage_dir(cache_dir, workspace_root) {
-        return;
+        return SaveOutcome::Retry;
     }
-    let canon_root = canonicalize_best_effort(workspace_root);
-    if !is_latest_save_generation(&canon_root, save_gen) {
-        return;
+    if !is_latest_save_generation(workspace_root, save_gen) {
+        return SaveOutcome::Uncacheable;
     }
-    let Some(encoded) = serialize_repo_cache(&entries) else {
-        return;
+    let Some(encoded) = serialize_repo_cache(entries) else {
+        // Path and metadata overhead also count toward the serialized limit.
+        // Only a changed snapshot can become eligible again.
+        return SaveOutcome::Uncacheable;
     };
     let _write_guard = CACHE_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
-    if !is_latest_save_generation(&canon_root, save_gen) {
-        return;
+    if !is_latest_save_generation(workspace_root, save_gen) {
+        return SaveOutcome::Uncacheable;
     }
     if fs::create_dir_all(cache_dir).is_err() {
-        return;
+        return SaveOutcome::Retry;
     }
     let Ok(dir_meta) = fs::symlink_metadata(cache_dir) else {
-        return;
+        return SaveOutcome::Retry;
     };
     if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
-        return;
+        return SaveOutcome::Retry;
     }
 
     let final_path = cache_file_path(cache_dir, workspace_root);
@@ -372,7 +499,7 @@ pub(super) fn save_repo_cache_with_gen(
         f.write_all(&encoded)?;
         f.flush()?;
         drop(f);
-        if !is_latest_save_generation(&canon_root, save_gen) {
+        if !is_latest_save_generation(workspace_root, save_gen) {
             return Err(std::io::Error::other("superseded disk cache generation"));
         }
         fs::rename(&tmp_path, &final_path)?;
@@ -380,16 +507,106 @@ pub(super) fn save_repo_cache_with_gen(
     })();
     if write_ok.is_err() {
         let _ = fs::remove_file(&tmp_path);
-        return;
+        return SaveOutcome::Retry;
     }
     enforce_total_cache_cap(cache_dir, &final_path);
+    SaveOutcome::Published
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::paths::canonicalize_best_effort;
-    use crate::workspace::{FileAstCache, RepoHandle, TrigramQueryResult};
+    use crate::workspace::{FileAstCache, RepoHandle, SearchContentScope, TrigramQueryResult};
+
+    #[test]
+    fn pending_snapshots_coalesce_without_starving_other_roots() {
+        let mut queue = SaveQueue::default();
+        let snapshot = |root: &str, generation| Snapshot {
+            retry: None,
+            dir: "data".into(),
+            root: root.into(),
+            entries: Vec::new(),
+            generation,
+        };
+        assert!(queue.enqueue(snapshot("a", 1)).is_ok());
+        assert_eq!(queue.take_next().unwrap().generation, 1);
+        assert!(queue.running);
+        assert!(queue.enqueue(snapshot("a", 2)).is_ok());
+        assert!(queue.enqueue(snapshot("b", 3)).is_ok());
+        assert!(matches!(queue.enqueue(snapshot("a", 4)), Ok(Some(old)) if old.generation == 2));
+        assert_eq!(queue.take_next().unwrap().generation, 4);
+        assert_eq!(queue.take_next().unwrap().generation, 3);
+        assert!(queue.take_next().is_none());
+        assert!(!queue.running);
+
+        for id in 0..SaveQueue::MAX_PENDING_ROOTS {
+            assert!(queue.enqueue(snapshot(&id.to_string(), 1)).is_ok());
+        }
+        let mut overflow = snapshot("extra", 2);
+        let text: Arc<str> = Arc::from("retained");
+        let weak = Arc::downgrade(&text);
+        overflow.entries.push(DiskCacheWriteEntry {
+            rel_posix: "extra.rs".into(),
+            fingerprint: FileFingerprint::INVALID,
+            decode_kind: IndexedDecodeKind::Utf8,
+            text: Some(text),
+        });
+        assert!(queue.enqueue(overflow).is_err());
+        assert!(weak.upgrade().is_none());
+        assert_eq!(queue.pending.len(), SaveQueue::MAX_PENDING_ROOTS);
+    }
+
+    #[test]
+    fn full_queue_returns_corrective_write_for_immediate_publication() {
+        let mut queue = SaveQueue::default();
+        for id in 0..SaveQueue::MAX_PENDING_ROOTS {
+            queue.pending.push_back(Snapshot {
+                retry: None,
+                root: id.to_string().into(),
+                dir: "data".into(),
+                entries: Vec::new(),
+                generation: 1,
+            });
+        }
+        let root = canonicalize_best_effort(&make_temp_dir("overflow"));
+        let dir = make_temp_dir("overflow-cache");
+        let file = root.join("entry.rs");
+        fs::write(&file, "fresh").unwrap();
+        let fp = FileFingerprint::from_path(&file).unwrap();
+        let entries = |text: &str| {
+            vec![DiskCacheWriteEntry {
+                rel_posix: "entry.rs".into(),
+                fingerprint: fp,
+                decode_kind: IndexedDecodeKind::Utf8,
+                text: Some(Arc::from(text)),
+            }]
+        };
+        save_repo_cache(dir.clone(), &root, entries("stale"), true, Arc::default());
+        let correction = Snapshot {
+            retry: None,
+            root: root.clone(),
+            dir: dir.clone(),
+            entries: entries("fresh"),
+            generation: next_save_generation(root.clone()),
+        };
+        let Err(overflow) = queue.enqueue(correction) else {
+            panic!("expected backpressure")
+        };
+        overflow.save();
+        let cold = RepoHandle::new(
+            root.clone(),
+            1024 * 1024,
+            Arc::new(FileAstCache::new(1024)),
+            1,
+            None,
+        );
+        cold.full_catalog_sync_with_cache_dir(false, true, &[], &HashMap::new(), Some(&dir));
+        assert_eq!(cold.content_read_count(), 0);
+        assert_eq!(cold.read_state().files[0].text.as_deref(), Some("fresh"));
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn make_temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -401,6 +618,265 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn idle_reuse_refreshes_disk_after_incremental_edit_with_restored_mtime() {
+        let root = make_temp_dir("idle");
+        let dir = make_temp_dir("idle-cache");
+        let file = root.join("entry.rs");
+        fs::write(&file, "fn first() {}").unwrap();
+        let mtime = fs::metadata(&file).unwrap().modified().unwrap();
+        let open = || {
+            RepoHandle::new(
+                canonicalize_best_effort(&root),
+                1024 * 1024,
+                Arc::new(FileAstCache::new(1024)),
+                1,
+                None,
+            )
+        };
+        let sync = |repo: &RepoHandle| {
+            repo.full_catalog_sync_with_cache_dir(true, true, &[], &HashMap::new(), Some(&dir));
+        };
+        let repo = open();
+        sync(&repo);
+        fs::write(&file, "fn later() {}").unwrap();
+        assert!(!repo.apply_incremental_dirty_paths(
+            &[canonicalize_best_effort(&file)].into_iter().collect()
+        ));
+        let retained = repo.read_state().files[0].text.clone().unwrap();
+        assert_eq!(&*retained, "fn later() {}");
+        {
+            let mut state = repo.state.write();
+            state.watcher_active = false;
+            state.files[0].fingerprint = FileFingerprint::INVALID;
+        }
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        sync(&repo);
+        assert!(Arc::ptr_eq(
+            &retained,
+            repo.read_state().files[0].text.as_ref().unwrap()
+        ));
+        let cold = open();
+        sync(&cold);
+        assert_eq!(cold.content_read_count(), 0);
+        assert_eq!(
+            cold.read_state().files[0].text.as_deref(),
+            Some("fn later() {}")
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn metadata_overflow_does_not_schedule_an_unchanged_retry() {
+        let root = make_temp_dir("overflow-retry");
+        let dir = make_temp_dir("overflow-retry-cache");
+        let dirty = Arc::new(AtomicBool::new(true));
+        let entry = DiskCacheWriteEntry {
+            rel_posix: "entry.rs".into(),
+            fingerprint: FileFingerprint::INVALID,
+            decode_kind: IndexedDecodeKind::Utf8,
+            text: Some(Arc::from("a".repeat(MAX_REPO_CACHE_BYTES / 128 - 1))),
+        };
+        save_repo_cache(
+            dir.clone(),
+            &root,
+            vec![entry; 128],
+            true,
+            Arc::clone(&dirty),
+        );
+        assert!(!dirty.load(Ordering::Acquire));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_publication_retries_on_unchanged_sync() {
+        let root = make_temp_dir("retry");
+        let parent = make_temp_dir("retry-cache");
+        let dir = parent.join("blocked");
+        fs::write(&dir, "occupied").unwrap();
+        fs::write(root.join("entry.rs"), "fn fresh() {}").unwrap();
+        let repo = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            1024 * 1024,
+            Arc::new(FileAstCache::new(1024)),
+            1,
+            None,
+        );
+        let sync =
+            || repo.full_catalog_sync_with_cache_dir(false, true, &[], &HashMap::new(), Some(&dir));
+        sync();
+        assert!(
+            repo.read_state()
+                .disk_snapshot_dirty
+                .load(Ordering::Acquire)
+        );
+        fs::remove_file(&dir).unwrap();
+        sync();
+        assert!(
+            !repo
+                .read_state()
+                .disk_snapshot_dirty
+                .load(Ordering::Acquire)
+        );
+        assert_eq!(
+            load_repo_cache_in(&dir, repo.root())["entry.rs"]
+                .text
+                .as_deref(),
+            Some("fn fresh() {}")
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn unchanged_sync_keeps_published_snapshot_after_edit_and_idle_restart() {
+        let root = make_temp_dir("unchanged");
+        let dir = make_temp_dir("unchanged-cache");
+        let file = root.join("entry.rs");
+        fs::write(&file, "fn first() {}").unwrap();
+        let repo = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            1024 * 1024,
+            Arc::new(FileAstCache::new(1024)),
+            1,
+            None,
+        );
+        let sync = |watched| {
+            repo.full_catalog_sync_with_cache_dir(watched, true, &[], &HashMap::new(), Some(&dir))
+        };
+        sync(false);
+        fs::write(&file, "fn updated() {}").unwrap();
+        sync(false);
+        let cache = cache_file_path(&dir, repo.root());
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&cache)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        for watched in [false, false, true, true] {
+            if watched {
+                let mut state = repo.state.write();
+                state.watcher_active = false;
+                state.files[0].fingerprint = FileFingerprint::INVALID;
+            }
+            sync(watched);
+            assert_eq!(fs::metadata(&cache).unwrap().modified().unwrap(), stamp);
+        }
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn populate_refreshes_disk_after_scoped_incremental_edit() {
+        let root = make_temp_dir("scoped-populate");
+        let dir = make_temp_dir("scoped-populate-cache");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        let src_file = root.join("src/a.rs");
+        let test_file = root.join("tests/b.rs");
+        fs::write(&src_file, "fn old() {}").unwrap();
+        fs::write(&test_file, "fn stable() {}").unwrap();
+        let orig_mtime = fs::metadata(&src_file).unwrap().modified().unwrap();
+        let open = || {
+            RepoHandle::new(
+                canonicalize_best_effort(&root),
+                1024 * 1024,
+                Arc::new(FileAstCache::new(1024)),
+                1,
+                None,
+            )
+        };
+
+        let seed = open();
+        seed.full_catalog_sync_with_cache_dir(true, true, &[], &HashMap::new(), Some(&dir));
+
+        let repo = open();
+        let src_scope = SearchContentScope::new("src", None).unwrap();
+        repo.full_catalog_sync_with_cache_dir(
+            true,
+            true,
+            &[src_scope],
+            &HashMap::new(),
+            Some(&dir),
+        );
+        assert!(!repo.read_state().content_loaded);
+
+        fs::write(&src_file, "fn new() {}").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&src_file)
+            .unwrap()
+            .set_modified(orig_mtime)
+            .unwrap();
+        assert!(!repo.apply_incremental_dirty_paths(
+            &[canonicalize_best_effort(&src_file)].into_iter().collect()
+        ));
+        assert!(
+            repo.read_state()
+                .disk_snapshot_dirty
+                .load(Ordering::Acquire)
+        );
+        repo.populate_with_cache(&[], Some(&dir));
+        assert!(
+            !repo
+                .read_state()
+                .disk_snapshot_dirty
+                .load(Ordering::Acquire)
+        );
+
+        let cold = open();
+        cold.full_catalog_sync_with_cache_dir(false, true, &[], &HashMap::new(), Some(&dir));
+        assert_eq!(cold.content_read_count(), 0);
+        let state = cold.read_state();
+        assert_eq!(
+            state.files[state.path_to_idx["src/a.rs"]].text.as_deref(),
+            Some("fn new() {}")
+        );
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn async_cache_publishes_latest_snapshot_and_releases_generation() {
+        let root = make_temp_dir("async");
+        let dir = make_temp_dir("async-cache");
+        let key = canonicalize_best_effort(&root);
+        let file = root.join("entry.rs");
+        fs::write(&file, "latest").unwrap();
+        let fp = FileFingerprint::from_path(&file).unwrap();
+        for text in ["oldest", "middle", "latest"] {
+            let entries = vec![DiskCacheWriteEntry {
+                rel_posix: "entry.rs".to_owned(),
+                fingerprint: fp,
+                decode_kind: IndexedDecodeKind::Utf8,
+                text: Some(Arc::from(text)),
+            }];
+            save_repo_cache(dir.clone(), &root, entries, false, Arc::default());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while LATEST_SAVE_GEN.get().unwrap().lock().contains_key(&key) {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            load_repo_cache_in(&dir, &key)["entry.rs"].text.as_deref(),
+            Some("latest")
+        );
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

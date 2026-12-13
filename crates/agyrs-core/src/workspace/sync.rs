@@ -297,8 +297,10 @@ impl RepoHandle {
         }
 
         // Phase 1: read-only snapshot (cloning lightweight metadata & `Arc<str>` handles only).
+        let had_watcher;
         let (was_initialized, mut next_file_id, prev_file_count, has_old_trigrams, mut old_by_rel) = {
             let state = self.state.read();
+            had_watcher = state.watcher_active;
             let mut map: HashMap<String, PrevFileEntry> = HashMap::with_capacity(state.files.len());
             for f in &state.files {
                 let tri_count = state
@@ -351,15 +353,16 @@ impl RepoHandle {
         // A temporary or unwatched root has no event stream to invalidate a
         // replacement preserving both length and mtime. Verify retained entries
         // before reusing postings. Never load files outside the cached scopes.
-        if !watcher_active && load_content && has_old_trigrams {
+        if (!had_watcher || !watcher_active) && load_content && has_old_trigrams {
             let (checked, files, reads) = run_on_sync_pool(move || {
                 let reads = std::sync::atomic::AtomicU64::new(0);
-                let changed: Vec<_> = walked
+                let updates: Vec<_> = walked
                     .files
                     .par_iter()
                     .filter_map(|file| {
                         let old = old_by_rel.get(&file.rel_posix)?;
-                        if old.fingerprint != file.fingerprint
+                        if (old.fingerprint != FileFingerprint::INVALID
+                            && old.fingerprint != file.fingerprint)
                             || (old.text.is_none() && old.decode_kind != IndexedDecodeKind::Binary)
                         {
                             return None;
@@ -370,15 +373,22 @@ impl RepoHandle {
                             &file.rel_posix,
                             file.fingerprint.len,
                         );
-                        (current.fingerprint != Some(old.fingerprint)
-                            || current.decode_kind != old.decode_kind
-                            || current.text != old.text)
-                            .then_some(&file.rel_posix)
+                        // Idle release poisons fingerprints. Only a fresh handle and equal
+                        // decoded bytes can restore one without rebuilding the postings.
+                        let verified = current.fingerprint == Some(file.fingerprint)
+                            && current.decode_kind == old.decode_kind
+                            && current.text == old.text;
+                        let fingerprint = if verified {
+                            file.fingerprint
+                        } else {
+                            FileFingerprint::INVALID
+                        };
+                        (fingerprint != old.fingerprint).then_some((&file.rel_posix, fingerprint))
                     })
                     .collect();
-                for rel in changed {
+                for (rel, fingerprint) in updates {
                     if let Some(old) = old_by_rel.get_mut(rel) {
-                        old.fingerprint = FileFingerprint::INVALID;
+                        old.fingerprint = fingerprint;
                     }
                 }
                 (old_by_rel, walked.files, reads.into_inner())
@@ -769,7 +779,12 @@ impl RepoHandle {
                 && cached_by_rel.is_empty()
                 && disk_cache_hits == self.state.read().files.len();
             let should_write = !all_matched_disk
-                && (prev_content_changed
+                && (self
+                    .state
+                    .read()
+                    .disk_snapshot_dirty
+                    .load(Ordering::Acquire)
+                    || prev_content_changed
                     || prev_catalog_changed
                     || extending
                     || (!was_initialized && loaded_disk_cache_count == 0));
@@ -780,9 +795,13 @@ impl RepoHandle {
     }
 
     fn save_healthy_cache(&self, dir: PathBuf, synchronous: bool) {
+        let dirty;
         let write_entries: Option<Vec<DiskCacheWriteEntry>> = {
             let state = self.state.read();
-            if state.has_full_healthy_content() {
+            dirty = Arc::clone(&state.disk_snapshot_dirty);
+            if state.has_full_healthy_content()
+                && state.content_bytes <= disk_cache::MAX_REPO_CACHE_BYTES
+            {
                 Some(
                     state
                         .files
@@ -800,15 +819,7 @@ impl RepoHandle {
             }
         };
         if let Some(entries) = write_entries {
-            let root = self.root.clone();
-            let save_gen = disk_cache::next_save_generation(&root);
-            if synchronous {
-                disk_cache::save_repo_cache_with_gen(&dir, &root, entries, save_gen);
-            } else {
-                drop(std::thread::spawn(move || {
-                    disk_cache::save_repo_cache_with_gen(&dir, &root, entries, save_gen);
-                }));
-            }
+            disk_cache::save_repo_cache(dir, &self.root, entries, synchronous, dirty);
         }
     }
 
@@ -994,7 +1005,12 @@ impl RepoHandle {
             &HashMap::new(),
         );
         if let Some(dir) = cache_dir
-            && (cached_count != ids_by_idx.len()
+            && (self
+                .state
+                .read()
+                .disk_snapshot_dirty
+                .load(Ordering::Acquire)
+                || cached_count != ids_by_idx.len()
                 || !cache.is_empty()
                 || self.content_read_count.load(Ordering::Relaxed) != reads_before)
         {

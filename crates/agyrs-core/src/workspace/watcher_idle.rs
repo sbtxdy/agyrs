@@ -66,7 +66,9 @@ impl RepoRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::{DEFAULT_MAX_ENGINE_BYTES, FileFingerprint, WorkspaceEngine};
+    use crate::workspace::{
+        DEFAULT_MAX_ENGINE_BYTES, FileFingerprint, TrigramQueryResult, WorkspaceEngine,
+    };
     use std::fs;
     use std::path::Path;
     use std::time::Instant;
@@ -84,6 +86,7 @@ mod tests {
         fs::create_dir_all(root.join(".git")).expect("create fixture root");
         let file = root.join("alpha.rs");
         fs::write(&file, "fn alpha() {}").expect("write");
+        fs::write(root.join("stable.rs"), "fn stable() {}").expect("write stable");
         let original_time = fs::metadata(&file)
             .expect("stat")
             .modified()
@@ -93,6 +96,13 @@ mod tests {
         let repo = engine.get_or_create_repo(&root);
         repo.sync_if_needed(true);
         assert!(repo.read_state().watcher_active);
+        let stable = {
+            let state = repo.read_state();
+            state.files[state.path_to_idx["stable.rs"]]
+                .text
+                .clone()
+                .unwrap()
+        };
         let fp = FileFingerprint::from_path(&file).expect("fingerprint");
         engine
             .ast_cache()
@@ -126,7 +136,20 @@ mod tests {
         repo.sync_if_needed(true);
         let state = repo.read_state();
         assert!(state.watcher_active);
-        assert_eq!(state.files[0].text.as_deref(), Some("fn bravo() {}"));
+        let changed = &state.files[state.path_to_idx["alpha.rs"]];
+        let unchanged = &state.files[state.path_to_idx["stable.rs"]];
+        assert_eq!(changed.text.as_deref(), Some("fn bravo() {}"));
+        assert!(Arc::ptr_eq(&stable, unchanged.text.as_ref().unwrap()));
+        let index = state.trigrams.as_ref().unwrap();
+        for (term, expected) in [
+            ("alpha", vec![]),
+            ("bravo", vec![changed.id]),
+            ("stable", vec![unchanged.id]),
+        ] {
+            assert!(
+                matches!(index.query_literal(term, true), TrigramQueryResult::Candidates(ids) if ids == expected)
+            );
+        }
         assert!(engine.ast_cache().get_outline(&file, fp).is_none());
         drop(state);
         repo.stop_watcher();

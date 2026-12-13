@@ -356,6 +356,7 @@ impl RepoHandle {
                 state.manifest_generation += 1;
             }
             if content_changed || removed_any {
+                state.disk_snapshot_dirty.store(true, Ordering::Release);
                 self.incremental_sync_count.fetch_add(1, Ordering::Relaxed);
             }
             #[cfg(debug_assertions)]
