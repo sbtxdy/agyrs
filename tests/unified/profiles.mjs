@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -254,7 +254,9 @@ test('shell first call publishes hook policies for all client roots', options, a
   const policies = readdirSync(policyDir).filter(name => /^policy-.*\.json$/.test(name))
   assert.equal(policies.length, 2)
   const paths = policies.flatMap(name => JSON.parse(readFileSync(join(policyDir, name), 'utf8')).owners.flatMap(owner => owner.dirs))
-  for (const dir of roots) assert.ok(paths.some(path => path.endsWith(join(dir, 'protected'))), JSON.stringify(paths))
+  const norm = p => realpathSync.native(p).toLowerCase()
+  const normPaths = paths.map(norm)
+  for (const dir of roots) assert.ok(normPaths.includes(norm(join(dir, 'protected'))), JSON.stringify(paths))
 })
 
 test('prefix budget counts rendered headers and instructions but excludes on-demand bodies', options, () => {
