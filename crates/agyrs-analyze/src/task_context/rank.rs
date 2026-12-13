@@ -151,12 +151,7 @@ impl Query {
                     || (aliases.split('|').any(|term| term == word)
                         && (index < ACTIONS.len() || scan.contains(phrase)))
                 {
-                    // Match identifier starts and CamelCase, avoiding report, import and await.
-                    let aliases = match aliases {
-                        "port" => r"(?:^|[^a-z])port|(?-i:Port)",
-                        "wait" => r"(?:^|[^a-z])wait|(?-i:Wait)",
-                        _ => aliases,
-                    };
+                    let aliases = bounded_term_pattern(aliases).unwrap_or(aliases);
                     let pattern = format!("{phrase}|{aliases}");
                     if matches!(phrase, "删除" | "禁用" | "启用") {
                         change_verb = match change_verb {
@@ -172,7 +167,10 @@ impl Query {
                 }
             }
             if terms.len() == before {
-                terms.push((regex::escape(word), word.to_owned()));
+                let pattern = bounded_term_pattern(word)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| regex::escape(word));
+                terms.push((pattern, word.to_owned()));
             }
         }
         terms.sort();
@@ -396,24 +394,46 @@ impl Query {
     }
 }
 
+fn bounded_term_pattern(word: &str) -> Option<&'static str> {
+    // Match identifier starts and CamelCase, avoiding report, import and await.
+    match word {
+        "port" => Some(r"(?:^|[^a-z])port|(?-i:Port)"),
+        "wait" => Some(r"(?:^|[^a-z])wait|(?-i:Wait)"),
+        _ => None,
+    }
+}
+
+fn indent_width(line: &str) -> usize {
+    line.bytes()
+        .take_while(|b| matches!(b, b' ' | b'\t'))
+        .map(|b| if b == b'\t' { 4 } else { 1 })
+        .sum()
+}
+
 // Longer queries can use a declaration's body or a branch's setup, but must
 // not collect missing terms from a neighboring function.
 fn local_context<'a>(lines: &'a [&str], index: usize, declaration: bool) -> &'a [&'a str] {
-    let start = if declaration {
+    let (start, stop_indent) = if declaration {
         if lines[index].trim_end().ends_with(['}', ';']) {
             return &[];
         }
-        index
+        (index, indent_width(lines[index]))
     } else {
-        let start = index.saturating_sub(8);
-        (start..index)
+        let fallback = index.saturating_sub(8);
+        if let Some(decl) = (fallback..index)
             .rev()
             .find(|&i| declaration_name(lines[i]).is_some())
-            .unwrap_or(start)
+        {
+            (decl, indent_width(lines[decl]))
+        } else {
+            (fallback, indent_width(lines[index]).saturating_sub(1))
+        }
     };
     let end = lines.len().min(index + 33);
-    let stop =
-        (index + 1..end).find(|&i| lines[i].trim() == "}" || declaration_name(lines[i]).is_some());
+    let stop = (index + 1..end).find(|&i| {
+        (lines[i].trim() == "}" && indent_width(lines[i]) <= stop_indent)
+            || declaration_name(lines[i]).is_some()
+    });
     &lines[start..stop.unwrap_or(end)]
 }
 

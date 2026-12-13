@@ -379,14 +379,26 @@ async fn task_context_keeps_the_action_inside_a_branch_alongside_the_parser() {
 #[tokio::test]
 async fn task_context_matches_port_and_wait_at_identifier_boundaries() {
     let ws = TempDirGuard::new("task-boundaries");
-    ws.write("src/report.rs", "pub fn report_imports() {}\n");
+    ws.write(
+        "src/report.rs",
+        "pub fn report_imports() {}\npub struct DoctorReport {}\n",
+    );
     ws.write(
         "src/transport.rs",
         "fn send() { transport.send().await; }\n",
     );
     ws.write("src/task.rs", "pub fn wait_for_port() {}\n");
     ws.write("src/job.ts", "export function startPortWait() {}\n");
-    for query in ["端口", "等待", "端口等待"] {
+    for query in [
+        "端口",
+        "等待",
+        "端口等待",
+        "port",
+        "wait",
+        "port wait",
+        "port 等待",
+        "端口 wait",
+    ] {
         let text = task_query(&ws, query).await;
         for expected in ["wait_for_port", "startPortWait"] {
             assert!(text.contains(expected), "{query}: {text}");
@@ -467,6 +479,41 @@ async fn task_context_does_not_join_unrelated_declarations_for_long_queries() {
     );
     let text = task_query(&ws, "删除作业日志文件").await;
     assert!(text.contains("## Implementation\n(no matches)"), "{text}");
+}
+
+#[tokio::test]
+async fn task_context_scans_past_inner_blocks_without_crossing_declarations() {
+    let ws = TempDirGuard::new("task-inner-blocks");
+    ws.write(
+        "src/port_wait.rs",
+        "pub async fn wait_for_port_only() {\n    if cancelled {\n        return;\n    }\n    let timeout = deadline();\n}\n",
+    );
+    ws.write(
+        "src/worker.rs",
+        "impl Worker {\n    pub fn delete_job(&self) {\n        if self.disabled {\n            return;\n        }\n        self.clear_log();\n    }\n\n    pub fn unrelated_file(&self) {\n        self.open_file();\n    }\n}\n",
+    );
+
+    for query in ["port wait timeout", "端口等待超时"] {
+        let text = task_query(&ws, query).await;
+        assert!(
+            text.contains("## Implementation\nsrc/port_wait.rs:1  wait_for_port_only"),
+            "{query}: {text}"
+        );
+        assert!(!text.contains("[weak match;"), "{query}: {text}");
+    }
+
+    let matched = task_query(&ws, "删除作业日志").await;
+    assert!(
+        matched.contains("## Implementation\nsrc/worker.rs:2  delete_job"),
+        "{matched}"
+    );
+    assert!(!matched.contains("[weak match;"), "{matched}");
+
+    let crossed = task_query(&ws, "删除作业日志文件").await;
+    assert!(
+        crossed.contains("## Implementation\n(no matches)"),
+        "{crossed}"
+    );
 }
 
 #[tokio::test]
