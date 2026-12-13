@@ -58,25 +58,21 @@ impl HostProfile {
     /// Opt in only after confirming the client can consume structured tool results
     /// and the larger pages. Existing installations keep their compatibility profile.
     pub fn adaptive(self) -> bool {
-        self.kind != HostKind::Generic && adaptive_output_enabled()
+        self.kind != HostKind::Generic && adaptive_output_enabled().unwrap_or(false)
     }
 
     pub fn for_tool(mut self, name: &str) -> Self {
-        if self.adaptive() {
-            let limit = match name {
+        // agy 1.5 clips output at 10 KiB. Only change Codex defaults, and keep
+        // an explicit ceiling (already clamped by from_kind) on every host.
+        if self.kind == HostKind::Codex && self.adaptive() && read_env_inline_max_bytes().is_none()
+        {
+            self.inline_max_bytes = match name {
                 "read_slices" => READ_HARD_BYTES,
                 "batch_search" | "quick_outline" | "analyze" | "inspect" | "trace" => {
                     EXPLORATION_BYTES
                 }
-                _ => return self,
+                _ => self.inline_max_bytes,
             };
-            // agy 1.5 clips output at 10 KiB even with a larger maxResultSizeChars hint.
-            let default = if self.kind == HostKind::Antigravity {
-                self.inline_max_bytes
-            } else {
-                limit
-            };
-            self.inline_max_bytes = read_env_inline_max_bytes().unwrap_or(default).min(limit);
         }
         self
     }
@@ -109,8 +105,13 @@ impl HostProfile {
     }
 }
 
-fn adaptive_output_enabled() -> bool {
-    std::env::var("AGYRS_OUTPUT_PROFILE").is_ok_and(|s| s.trim().eq_ignore_ascii_case("adaptive"))
+pub fn adaptive_output_enabled() -> Result<bool, &'static str> {
+    match std::env::var("AGYRS_OUTPUT_PROFILE") {
+        Err(std::env::VarError::NotPresent) => Ok(false),
+        Ok(value) if value.trim().is_empty() => Ok(false),
+        Ok(value) if value.trim().eq_ignore_ascii_case("adaptive") => Ok(true),
+        _ => Err("AGYRS_OUTPUT_PROFILE must be adaptive or unset."),
+    }
 }
 
 /// Hard UTF-8 byte budget for SessionStart workspace snapshots.

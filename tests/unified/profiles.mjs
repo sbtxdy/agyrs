@@ -57,7 +57,7 @@ test('opt-in read budget keeps short slices, extends only for a complete page an
     const { tools } = await client.listTools()
     const max = tool => tools.find(entry => entry.name === tool).inputSchema.properties.max_chars.maximum
     assert.equal(max('read_slices'), 32768)
-    assert.equal(max('batch_search'), 16384)
+    assert.equal(max('batch_search'), name === 'Antigravity' ? 32768 : 16384)
     const slices = []
     for (let i = 0; i < 12; i++) {
       const path = `片段${i}.rs`
@@ -93,12 +93,42 @@ test('opt-in read budget keeps short slices, extends only for a complete page an
       assert.doesNotMatch(text(preview), /subject\.txt/)
     }
   }
-  for (const [cap, expected] of [['4096', 4096], [null, 10200]]) {
+  for (const [host, cap, expected] of [
+    ['Antigravity', '4096', 4096], ['Antigravity', null, 10200], ['codex', '65536', 65536],
+  ]) {
     const { client } = await connect(t, [], tmpdir(), {
       AGYRS_MAX_INLINE_BYTES: cap, AGYRS_OUTPUT_PROFILE: 'adaptive',
-    }, 'Antigravity')
+    }, host)
     const { tools } = await client.listTools()
-    assert.equal(tools.find(tool => tool.name === 'read_slices').inputSchema.properties.max_chars.maximum, expected)
+    for (const name of ['read_slices', 'batch_search']) {
+      assert.equal(tools.find(tool => tool.name === name).inputSchema.properties.max_chars.maximum, expected)
+    }
+  }
+})
+
+test('Codex adaptive errors keep the message and edit receipt within the response budget', options, async t => {
+  for (const limit of [1024, 16384]) {
+    const { client, dir } = await connect(t, ['--profile', 'code'], tmpdir(), {
+      AGYRS_OUTPUT_PROFILE: 'adaptive', AGYRS_MAX_INLINE_BYTES: String(limit),
+    }, 'codex')
+    const error = await call(client, 'apply_edits', editRequest(dir, { verify: 'echo unavailable' }))
+    assert.equal(error.isError, true)
+    assert.match(text(error), /Command execution is disabled/)
+    assert.equal(error.structuredContent.write, 'none')
+    assert.equal(error.structuredContent.verify_status, 'skipped')
+    assert.ok(Buffer.byteLength(JSON.stringify(error)) <= limit)
+    assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
+  }
+})
+
+test('invalid output profiles stop schema and MCP startup with a usage error', options, () => {
+  for (const command of ['schema', 'mcp']) {
+    const result = spawnSync(executable, [command], {
+      cwd: root, encoding: 'utf8', env: { ...process.env, AGYRS_OUTPUT_PROFILE: 'adpative' },
+      input: '', windowsHide: true, timeout: 10000,
+    })
+    assert.equal(result.status, 2, result.stderr)
+    assert.match(result.stderr, /AGYRS_OUTPUT_PROFILE.*adaptive/)
   }
 })
 

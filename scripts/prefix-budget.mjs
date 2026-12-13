@@ -46,17 +46,17 @@ function budgetProfiles() {
     {
       name: "antigravity", host: "antigravity", args: [], rules: "plugin/rules/AGENTS.windows.md",
       eager: [...CODE_EAGER, "exec"].sort(),
-      bodyBaseline: { "agyrs-code-intel": 5185, "agyrs-edit-shell": 6967 },
+      bodyBaseline: { "agyrs-code-intel": 5652, "agyrs-edit-shell": 7603 },
     },
     {
       name: "antigravity-code", host: "antigravity", args: ["--profile", "code"], rules: "plugin/rules/AGENTS.windows-code.md",
       eager: CODE_EAGER,
-      bodyBaseline: { "agyrs-code-intel": 5017, "agyrs-edit-shell": 3462 },
+      bodyBaseline: { "agyrs-code-intel": 5484, "agyrs-edit-shell": 3914 },
     },
     {
       name: "codex", host: "codex", args: ["--tools", codexTools.join(",")], rules: null,
       eager: ["batch_search", "exec", "read_slices"],
-      bodyBaseline: { "agyrs-code-intel": 5481, "agyrs-edit-shell": 7586 },
+      bodyBaseline: { "agyrs-code-intel": 5948, "agyrs-edit-shell": 8660 },
     },
   ];
 }

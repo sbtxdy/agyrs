@@ -741,7 +741,14 @@ pub fn tool_result_for_host(out: ToolOutput, host: HostProfile) -> Value {
         let available = host
             .inline_max_bytes
             .saturating_sub(agyrs_core::continuation::overhead(data));
-        if host.adaptive() || agyrs_core::spill::exceeds_wire_budget(&out.text, available) {
+        let mirror_fits = !agyrs_core::spill::exceeds_wire_budget(&out.text, available);
+        if out.is_error {
+            // Error-only clients display content. Keep the receipt, dropping the
+            // duplicate body first when a second copy would exceed the wire cap.
+            if !mirror_fits && let Value::Object(fields) = data {
+                fields.remove("text");
+            }
+        } else if host.adaptive() || !mirror_fits {
             const REFERENCE: &str = "See structuredContent.text";
             fallback = (!agyrs_core::spill::exceeds_wire_budget(REFERENCE, available))
                 .then_some(REFERENCE);
@@ -1601,6 +1608,31 @@ mod tests {
             let wire = json!({"jsonrpc":"2.0", "id":"a".repeat(64), "result":result});
             assert!(wire.to_string().len() <= limit);
         }
+    }
+
+    #[test]
+    fn codex_preserves_dense_error_text_and_receipts_without_mirror_space() {
+        let mut output = ToolOutput::err(format!("Failed: {}", "中文\t\"\\\n".repeat(1000)));
+        output.structured_content = Some(json!({"write":"none", "verify_status":"skipped"}));
+        let limit = 1024;
+        let expected = tool_result_bounded(output.clone(), limit);
+        let result = tool_result_for_host(
+            output,
+            HostProfile {
+                kind: HostKind::Codex,
+                inline_max_bytes: limit,
+            },
+        );
+        assert_eq!(result, expected);
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Failed: ")
+        );
+        assert_eq!(result["structuredContent"]["write"], "none");
+        let wire = json!({"jsonrpc":"2.0", "id":"a".repeat(64), "result":result});
+        assert!(wire.to_string().len() <= limit);
     }
 
     #[test]

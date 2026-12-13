@@ -79,6 +79,11 @@ pub fn run(args: Vec<String>) -> ! {
         sub = options.args.remove(0);
         options.args.push("--help".into());
     }
+    if matches!(sub.as_str(), "schema" | "mcp")
+        && let Err(err) = agyrs_core::limits::adaptive_output_enabled()
+    {
+        usage(err);
+    }
     if sub == "schema" {
         emit_cli_outcome_sync(
             registry.schema_with_skills(&options.args, crate::guides::skill_bundle),

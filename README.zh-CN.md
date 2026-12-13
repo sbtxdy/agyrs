@@ -46,7 +46,7 @@ pwsh -File scripts/sync-plugin.ps1
 pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity
 ```
 
-脚本会自动校验版本、锁安全热替换 `agyrs.exe`、渲染 `mcp_config.json` / `hooks.json`（4 项生命周期钩子）并同步规则与 2 份整合技能（`agyrs-code-intel`、`agyrs-edit-shell`）至 `~/.gemini/config/plugins/agyrs/`。包含 Codex 时（`-HostTarget All` 或 `-HostTarget Codex`），还会同步生成同级 `agyrs-codex` 市场包、安装到 Codex 并校验两端安装与引擎二进制。更新后请新开 Codex 会话并在 `/hooks` 检查信任状态。受管钩子调用 `agyrs hook-codex`，仍调用 `codex_hook.py` 的自定义配置需要 PATH 中的 Python 3。`reload --json` 分列已切换、已一致、延后和失败的会话数。
+脚本会自动校验版本、锁安全热替换 `agyrs.exe`、渲染 `mcp_config.json` / `hooks.json`（4 项生命周期钩子）并同步规则与 2 份整合技能（`agyrs-code-intel`、`agyrs-edit-shell`）至 `~/.gemini/config/plugins/agyrs/`。包含 Codex 时（`-HostTarget All` 或 `-HostTarget Codex`），还会同步生成同级 `agyrs-codex` 市场包、安装到 Codex 并校验两端安装与引擎二进制。更新后请新开 Codex 会话并在 `/hooks` 检查信任状态。受管钩子调用 `agyrs hook-codex EVENT`，旧版无参调用仍从 JSON 识别事件。调用 `codex_hook.py` 的自定义配置需要 PATH 中的 Python 3。`reload --json` 分列已切换、已一致、延后和失败的会话数。
 
 ### 方式二：从源码编译并同步（Windows）
 
@@ -218,7 +218,7 @@ Tree-sitter 支持 `rs`、`js`、`ts`、`tsx`、`py` 的单条表达式或语句
 
 在同一工作区和会话给 `changes` 传 `target`。`totals` 统计各区行数，先列归属未知、外部漂移和净变化，再列原有改动和事务路径。按 `cursor.arguments` 或 `--result-offset N --expected-rev REV` 续读，证据变动后从头获取。缺少清单、扫描不全或归因混合时显示部分证据。`omitted` 是本页之后的剩余行数。
 
-受管 Codex 钩子按调用和最深已声明工作区分组，每个根内的完整 `apply_patch` 记一笔事务。跨根补丁请分根查看，留意缺少快照的提示。旧记录沿用原有逐文件边界。先用 `checkpoint rollback last --dry-run` 预览，执行时传回 `--plan-rev REV`（MCP 为 `plan_rev`），沿用相同目标、路径和强制选项。事务变化或手改后需重新预览。宿主负责自身写入的原子性。`apply_edits` 在格式化改变内容后、获取文件锁前，按已启用的模式复检最终语法。
+受管 Codex 钩子按调用和最深已声明工作区分组，每个根内的完整 `apply_patch` 记一笔事务，同一文件的路径别名共用快照。`PreToolUse` 输入截断时拒绝请求。`PostToolUse` 输入截断时，补丁元数据完整且能确认成功的仍可记账。跨根补丁请分根查看，留意检查点不完整的提示。旧记录沿用原有逐文件边界。先用 `checkpoint rollback last --dry-run` 预览，执行时传回 `--plan-rev REV`（MCP 为 `plan_rev`），沿用相同目标、路径和强制选项。事务变化或手改后需重新预览。宿主负责自身写入的原子性。`apply_edits` 在格式化改变内容后、获取文件锁前，按已启用的模式复检最终语法。
 
 要在 `changes` 查看 `verify_delta`，请在**标记前**记录获准的验证基线，修改后用相同命令记录结果。调用方与驻留服务均须启用 `verify_delta`。省略会话 ID 时，CLI 优先使用 `AGYRS_SESSION_ID`，再尝试当前工作区的驻留会话，未命中则使用本地默认会话。`--no-ipc` 跳过驻留查询。多会话并行时建议显式指定 `--session-id`。
 
@@ -230,7 +230,7 @@ Tree-sitter 支持 `rs`、`js`、`ts`、`tsx`、`py` 的单条表达式或语句
 
 **复现七项编程任务**：先运行 `cargo build --locked --profile drill -p agyrs-app`，再运行 `node tests/phase1-workflows.mjs`（可用 `AGYRS_UNIFIED_BIN` 指定其他构建）。各任务使用独立 Git 临时目录和真实 MCP 调用，固定 9,800 字节、禁用 LSP。相同 Node 行为断言须修改前失败、首轮修改后通过且无参数重试。此处测脚本工作流，不是模型成功率。指标为首轮解决任务数/全部任务数、全部 `tools/call` 次数、任务内响应文本去行号前缀及首尾空白后重复非空整行的 UTF-8 字节占比（不含换行）、纠正参数后重试次数/全部调用次数、序列化 `{name,arguments}` 与结果或错误的 UTF-8 总字节数（不计协议帧、握手和外部验证）。
 
-在 **Codex** 中，代码工具带有结构化元数据时，从 `structuredContent.text` 读取本页正文，同级字段保留游标或操作回执。若重复正文会超出传输预算，`content` 只放指引或为空。纯文本结果仍从 `content` 读取。Shell 工具默认只在 `content` 返回一份紧凑 JSON。设置 `AGYRS_SHELL_STRUCTURED_CONTENT=1` 可同时获取 `structuredContent`。其他宿主沿用原格式。
+在 **Codex** 中，代码工具成功返回结构化元数据时，从 `structuredContent.text` 读取本页正文，同级字段保留游标或操作回执。若重复正文会超出传输预算，`content` 只放指引或为空。错误信息与纯文本结果从 `content` 读取。Shell 工具默认只在 `content` 返回一份紧凑 JSON。设置 `AGYRS_SHELL_STRUCTURED_CONTENT=1` 可同时获取 `structuredContent`。其他宿主沿用原格式。
 
 **读取范围与等待时间**
 
@@ -286,9 +286,9 @@ Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运�
 
 MCP 按连接识别客户端，`AGYRS_HOST_PROFILE=codex|antigravity|generic` 可覆盖自动识别，也适用于 `agyrs schema`。Codex 默认 `16,384 B`，建议常驻 `batch_search`、`read_slices`、`exec`；Generic（`9,800 B`）和 Antigravity（`10,200 B`）另建议常驻 `apply_edits`、`quick_outline`。宿主决定是否采纳常驻提示。`--eager-tools` 和 `AGYRS_MAX_INLINE_BYTES` 显式设置优先，客户端身份不会授予执行权限或改变 `--profile`、`--tools`。
 
-确认客户端能接收大响应后，可设置 `AGYRS_OUTPUT_PROFILE=adaptive`，探索类查询目标 16 KiB，精读目标 24 KiB，能一次返回完整结果时可扩到 32 KiB。此模式下 Codex 有结构化元数据时由 `structuredContent.text` 承载正文，`content` 给出短提示。须同时核对客户端 token 上限。Antigravity CLI 1.5.30 实测会在 10 KiB 截断，受管默认值和用户自设的 `AGYRS_MAX_INLINE_BYTES` 均保留，仅在已验证支持的客户端显式调大。较小的 `max_chars` 优先。移除该模式可恢复旧预算与 Codex 双通道输出。
+设置 `AGYRS_OUTPUT_PROFILE=adaptive` 后，Codex 探索类查询目标为 16 KiB，精读目标为 24 KiB，能一次返回完整结果时可扩到 32 KiB。带有结构化元数据的成功响应由 `structuredContent.text` 承载正文，`content` 给出短提示。Antigravity CLI 1.5.30 实测会在 10 KiB 截断，默认保留 10,200 B。两端均允许显式设置 `AGYRS_MAX_INLINE_BYTES` 覆盖上限（1,024–65,536 B）。较小的 `max_chars` 优先。移除该模式可恢复旧预算与 Codex 双通道输出。`mcp` 和 `schema` 会拒绝未知的输出模式。
 
-禁用 `job_wait` 时 `exec` 和 `exec_batch` 同步执行，单命令最长等待 120,000 ms。启用 `job_wait` 可交接作业，启用 `job_list` 可找回作业。`JOB_NOT_FOUND` 携带 `status_known:false`，只有观察到退出才能判断完成。文件锁查询最多等待 4 秒，Windows 探测线程最多 4 个。编辑锁诊断多路径共用 3 秒，超时标记 `file_locks_timed_out`。
+禁用 `job_wait` 时，MCP 同步执行 `exec` 和 `exec_batch`，在运行命令或写盘前拒绝 `foreground_wait_ms`、`verify_foreground_wait_ms` 和超过 120,000 ms 的命令超时。批量执行的默认值和单项超时均受此限制。启用 `job_wait` 可交接作业，启用 `job_list` 可找回作业。`JOB_NOT_FOUND` 携带 `status_known:false`，只有观察到退出才能判断完成。文件锁查询最多等待 4 秒，Windows 探测线程最多 4 个。编辑锁诊断多路径共用 3 秒，超时标记 `file_locks_timed_out`。
 
 没有执行权限时（如 `code`、`code+verify` 或不含执行能力的工具子集），编辑工具的 Schema 不再展示 `format`、`verify*` 等执行专用字段，服务端仍检查权限。`agyrs schema --skills` 可查看安装所用的技能正文与源码哈希。遇到 `HOST_APPROVAL_REQUIRED`，在 Codex 通过 `exec_command`、Antigravity 通过 `run_command` 请求批准，其他宿主走其原生审批流程。
 
