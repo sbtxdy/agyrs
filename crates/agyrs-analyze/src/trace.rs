@@ -3,11 +3,11 @@ use crate::dep_graph::{cache::CachedRepoDepGraph, resolve::ImportResolver};
 use crate::identity::{Bindings, Resolution};
 use crate::workspace_io::read_current_text;
 use agyrs_core::ignore_rules::build_repo_walk_builder;
-use agyrs_core::lang::{FileLang, detect_file_lang};
+use agyrs_core::lang::{FileLang, detect_file_lang, powershell_command_name};
 use agyrs_core::paths::{canonicalize_best_effort, find_git_root, rel_posix_under};
 use agyrs_core::rev::content_rev;
 use agyrs_core::workspace::WorkspaceEngine;
-use agyrs_core::{AstAnalyzer, CallDispatch, CallFunction};
+use agyrs_core::{AstAnalyzer, CallDispatch, CallFunction, CallSite};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +26,73 @@ pub struct Source {
     pub revision: String,
     relative: String,
     bindings: Bindings,
-    family: FileLang,
+    pub family: FileLang,
+}
+
+impl Source {
+    fn lookup_key(&self, name: &str) -> (FileLang, String) {
+        let name = if self.family == FileLang::PowerShell {
+            powershell_command_name(name).to_lowercase()
+        } else {
+            name.to_owned()
+        };
+        (self.family, name)
+    }
+
+    fn evidence(
+        &self,
+        caller: &CallFunction,
+        site: &CallSite,
+        file: &Source,
+        candidate: &CallFunction,
+    ) -> Resolution {
+        let qualifier = match site.qualifier.as_deref() {
+            Some("Self") => caller.owner.as_deref(),
+            other => other,
+        };
+        let location = (site.line, site.byte_column0);
+        if let Some(scope) = &candidate.local_scope {
+            return if file.path == self.path && qualifier.is_none() && scope.contains(&location) {
+                Resolution::Local
+            } else {
+                Resolution::Unrelated
+            };
+        }
+        let module = qualifier.and_then(|path| path.rsplit("::").next());
+        if let Some(scope) = &candidate.module_scope {
+            let same_file = file.path == self.path;
+            if same_file
+                && matches!(qualifier, None | Some("self"))
+                && scope.contains(&location)
+                && caller
+                    .module_scope
+                    .as_ref()
+                    .is_none_or(|caller_scope| caller_scope == scope)
+            {
+                return Resolution::SameModule;
+            }
+            let imported = module.or_else(|| self.bindings.imported_module(&site.name));
+            if imported != candidate.owner.as_deref() {
+                return Resolution::Unrelated;
+            }
+            if same_file || qualifier.is_some() {
+                return Resolution::Bound;
+            }
+        } else if let Some(owner) = &candidate.owner {
+            return if module == Some(owner) {
+                Resolution::Bound
+            } else if qualifier.is_some() || self.family == FileLang::Rust {
+                Resolution::Unrelated
+            } else {
+                Resolution::Unknown
+            };
+        }
+        if file.root != self.root {
+            return Resolution::Unknown;
+        }
+        self.bindings
+            .resolve(&self.relative, &file.relative, &site.name, qualifier)
+    }
 }
 
 #[derive(Debug)]
@@ -169,6 +235,7 @@ impl Graph {
         files.sort_by(|left, right| left.0.cmp(&right.0));
         let mut bytes = 0;
         let mut entries = 0;
+        let mut reexports = HashMap::<_, HashMap<_, _>>::new();
         for (path, index, family) in files {
             check()?;
             let root = &roots[index];
@@ -212,7 +279,17 @@ impl Graph {
                 file
             };
             let lines: Vec<_> = source.lines().collect();
-            let bindings = Bindings::collect(&relative, &lines, &parsed.imports, Some(resolver));
+            let mut bindings =
+                Bindings::collect(&relative, &lines, &parsed.imports, Some(resolver));
+            if family == FileLang::Rust {
+                bindings.bind_inline_aliases(&parsed.imports, &parsed.graph.functions);
+            }
+            if !bindings.exports.is_empty() {
+                reexports
+                    .entry(root.as_path())
+                    .or_default()
+                    .insert(relative.clone(), std::mem::take(&mut bindings.exports));
+            }
             let parsed = &parsed.graph;
             graph.partial |= parsed.partial;
             if parsed.functions.is_empty() {
@@ -266,6 +343,14 @@ impl Graph {
                 });
             }
         }
+        for source in &mut graph.sources {
+            check()?;
+            if let Some(exports) = reexports.get(source.root.as_path()) {
+                source
+                    .bindings
+                    .expand_reexports(|path, _| exports.get(path));
+            }
+        }
         graph.link(check)?;
         Ok(graph)
     }
@@ -273,10 +358,7 @@ impl Graph {
     fn link(&mut self, check: impl Fn() -> Result<(), String>) -> Result<(), String> {
         let mut names: HashMap<_, Vec<usize>> = HashMap::new();
         for (index, function) in self.functions.iter().enumerate() {
-            let key = (
-                self.sources[function.file].family,
-                function.definition.name.clone(),
-            );
+            let key = self.sources[function.file].lookup_key(&function.definition.name);
             names.entry(key).or_default().push(index);
         }
         for caller in 0..self.functions.len() {
@@ -302,45 +384,24 @@ impl Graph {
                     self.functions[caller].issues.insert(issue);
                     self.reverse_issues.insert(issue);
                 }
-                let name = source.bindings.original(&site.name);
+                let name = source
+                    .bindings
+                    .call_name(&site.name, site.qualifier.as_deref());
                 let candidates = names
-                    .get(&(family, name.to_owned()))
+                    .get(&source.lookup_key(name))
                     .map_or(&[][..], Vec::as_slice);
-                let qualifier = match site.qualifier.as_deref() {
-                    Some("Self") => self.functions[caller].definition.owner.as_deref(),
-                    other => other,
-                };
                 let mut best = Resolution::Unrelated;
                 let mut target = None;
                 let mut ambiguous = false;
                 for &index in candidates.iter().take(256) {
                     let candidate = &self.functions[index];
                     let file = &self.sources[candidate.file];
-                    let evidence = if let Some(scope) = &candidate.definition.local_scope {
-                        if file.path == source.path
-                            && qualifier.is_none()
-                            && scope.contains(&(site.line, site.byte_column0))
-                        {
-                            Resolution::Local
-                        } else {
-                            Resolution::Unrelated
-                        }
-                    } else {
-                        match candidate.definition.owner.as_deref() {
-                            Some(owner) if qualifier == Some(owner) => Resolution::Bound,
-                            Some(_) if qualifier.is_some() || family == FileLang::Rust => {
-                                Resolution::Unrelated
-                            }
-                            Some(_) => Resolution::Unknown,
-                            None if file.root != source.root => Resolution::Unknown,
-                            None => source.bindings.resolve(
-                                &source.relative,
-                                &file.relative,
-                                &site.name,
-                                qualifier,
-                            ),
-                        }
-                    };
+                    let evidence = source.evidence(
+                        &self.functions[caller].definition,
+                        &site,
+                        file,
+                        &candidate.definition,
+                    );
                     if evidence > best {
                         best = evidence;
                         target = Some(index);
@@ -381,6 +442,133 @@ mod tests {
     use crate::tests::TempDirGuard;
     use agyrs_outline::TreeSitterAstAnalyzer;
     use std::time::Duration;
+
+    fn scan(ws: &TempDirGuard) -> Graph {
+        Graph::scan(
+            &[canonicalize_best_effort(ws.path())],
+            &TreeSitterAstAnalyzer,
+            Instant::now() + Duration::from_secs(5),
+            || false,
+        )
+        .unwrap()
+    }
+
+    fn assert_edge(graph: &Graph, caller: &str, path: &str, line: usize) {
+        let index = graph
+            .functions
+            .iter()
+            .position(|f| f.definition.name == caller)
+            .unwrap();
+        let outgoing = &graph.functions[index].outgoing;
+        assert_eq!(outgoing.len(), 1, "{caller}: {graph:?}");
+        let target = &graph.functions[outgoing[0].target];
+        assert_eq!(graph.sources[target.file].relative, path, "{caller}");
+        assert_eq!(target.definition.line, line, "{caller}");
+        assert!(
+            target.incoming.iter().any(|edge| edge.target == index),
+            "{caller}"
+        );
+    }
+
+    #[test]
+    fn inline_modules_resolve_local_and_imported_functions_but_not_methods() {
+        let ws = TempDirGuard::new("trace-inline-mod");
+        ws.write(
+            "src/lib.rs",
+            r#"mod inner {
+    pub fn helper() {}
+    fn local() { helper(); }
+}
+mod other { pub fn helper() {} }
+use inner::helper;
+fn imported() { helper(); }
+#[cfg(test)] mod tests {
+    fn helper() {}
+    fn test_case() { helper(); }
+}
+impl Demo { fn helper() {} }
+fn typed() { Demo::helper(); }
+use inner::helper as call_inner;
+fn aliased() { call_inner(); }
+"#,
+        );
+        ws.write("other/src/lib.rs", "fn helper() {}\n");
+        let graph = scan(&ws);
+        assert_edge(&graph, "local", "src/lib.rs", 2);
+        assert_edge(&graph, "imported", "src/lib.rs", 2);
+        assert_edge(&graph, "test_case", "src/lib.rs", 9);
+        assert_edge(&graph, "typed", "src/lib.rs", 12);
+        assert_edge(&graph, "aliased", "src/lib.rs", 2);
+    }
+
+    #[test]
+    fn reexports_keep_sibling_definitions_distinct_even_in_functionless_modules() {
+        let ws = TempDirGuard::new("trace-forwarding");
+        ws.write("other/src/api.rs", "pub fn run() {}\n");
+        ws.write("src/lib.rs", "mod one; mod two; mod api; mod app;\n");
+        ws.write("src/one.rs", "pub fn run() {}\npub fn other() {}\n");
+        ws.write("src/two.rs", "pub fn run() {}\npub fn other() {}\n");
+        ws.write(
+            "src/api.rs",
+            "pub use crate::one::run;\npub use crate::two::{other, run as renamed};\n",
+        );
+        ws.write(
+            "src/app.rs",
+            r#"use crate::api::{run as invoke, other};
+use crate::one::other as renamed;
+fn named() { invoke(); }
+fn qualified() { crate::api::run(); }
+fn second() { other(); }
+fn qualified_alias() { crate::api::renamed(); }
+fn bare_alias() { renamed(); }
+"#,
+        );
+        ws.write(
+            "ui/index.ts",
+            "export { run } from './one';\nexport { other } from './two';\n",
+        );
+        ws.write("ui/one.ts", "export function run() {}\n");
+        ws.write(
+            "ui/two.ts",
+            "export function run() {}\nexport function other() {}\n",
+        );
+        ws.write(
+            "app.ts",
+            "import { run } from './ui';\nfunction render() { run(); }\n",
+        );
+        ws.write(
+            "pkg/__init__.py",
+            "from .one import (\n    run as invoke,  # * in comment\n    other,\n)\n",
+        );
+        ws.write("pkg/one.py", "def run(): pass\ndef other(): pass\n");
+        ws.write("pkg/two.py", "def run(): pass\n");
+        ws.write(
+            "app.py",
+            "from pkg import invoke as go\ndef python_app(): go()\n",
+        );
+        let graph = scan(&ws);
+        assert_edge(&graph, "named", "src/one.rs", 1);
+        assert_edge(&graph, "qualified", "src/one.rs", 1);
+        assert_edge(&graph, "second", "src/two.rs", 2);
+        assert_edge(&graph, "qualified_alias", "src/two.rs", 1);
+        assert_edge(&graph, "bare_alias", "src/one.rs", 2);
+        assert_edge(&graph, "render", "ui/one.ts", 1);
+        assert_edge(&graph, "python_app", "pkg/one.py", 1);
+    }
+
+    #[test]
+    fn python_imports_bind_each_item_to_its_own_module() {
+        let ws = TempDirGuard::new("trace-python-identity");
+        ws.write("pkg/a.py", "def a(): pass\ndef b(): pass\n");
+        ws.write("pkg/b.py", "def a(): pass\ndef b(): pass\n");
+        ws.write(
+            "pkg/app.py",
+            "from . import a, b as renamed\ndef call_a(): a()\ndef call_b(): renamed()\n",
+        );
+        let graph = scan(&ws);
+        assert_edge(&graph, "call_a", "pkg/a.py", 1);
+        assert_edge(&graph, "call_b", "pkg/b.py", 2);
+    }
 
     #[test]
     fn cached_edges_relink_changed_aliases_and_preserve_async_calls() {

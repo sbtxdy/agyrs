@@ -491,6 +491,10 @@ async fn task_context_keeps_named_parameters_paths_and_scoped_multifile_actions(
     ws.write("src/dispatch.rs", "fn other() { task_context::run(); }\n");
     ws.write("src/workspace/mod.rs", "pub fn invalidate_paths(paths: &[Path]) {\n    update(paths);\n}\nfn update(paths: &[Path]) { cache.clear(); }\n");
     ws.write("src/file_cache.rs", "pub fn invalidate_path() {}\n");
+    ws.write(
+        "src/watcher.rs",
+        "// Invalidating cache for modified paths\n",
+    );
     for (query, first) in [
         ("修改工具参数 verify_record", "src/tools.rs:2"),
         ("修复多文件缓存失效", "src/workspace/mod.rs:1"),
@@ -523,6 +527,10 @@ async fn task_context_prefers_full_coverage_within_and_across_files_before_infer
     let ws = TempDirGuard::new("task-coverage");
     ws.write("src/trace.rs", "pub fn trace() {}\n");
     ws.write("src/call_graph.rs", "pub fn call_graph() {}\n");
+    ws.write(
+        "src/decoy.rs",
+        "pub fn call_graph() {\n    // Pending trace support\n}\n",
+    );
     ws.write(
         "src/links.rs",
         "fn call_graph() {}\npub fn trace_call_graph() {}\nfn refresh() { trace_call_graph(); }\n",
@@ -756,6 +764,50 @@ async fn task_context_scans_past_inner_blocks_without_crossing_declarations() {
 }
 
 #[tokio::test]
+async fn powershell_scoped_callers_include_commands_and_exclude_arguments() {
+    let ws = TempDirGuard::new("powershell-scoped-calls");
+    ws.write("api.psm1", "function Script:Read-Data { return 1 }\n");
+    ws.write("run.ps1", "Import-Module .\\api.psm1\nfunction Start-Task { & READ-data }\nread-data\nWrite-Output read-data\n$read_data = 'Read-Data'\n& $dynamic Read-Data\n");
+    ws.write("other.ps1", "function READ-DATA { }\nRead-Data\n");
+    ws.write("unrelated.ps1", ". ./other.ps1\nREAD-data\n");
+    let engine = agyrs_core::workspace::WorkspaceEngine::global();
+    for (action, index) in [
+        ("task_context", None),
+        ("symbol_refs", Some(engine)),
+        ("task_context", Some(engine)),
+    ] {
+        let result = run_analyze(
+            serde_json::json!({"action":action,"symbol":"read-DATA","def_file":"api.psm1"}),
+            ws.path(),
+            ToolRuntimeConfig::default().with_workspace_engine(index),
+            analyzer(),
+        )
+        .await;
+        assert!(result.text.contains("run.ps1:2"), "{}", result.text);
+        assert!(result.text.contains("run.ps1:3"), "{}", result.text);
+        if action == "task_context" {
+            let callers = result.text.split("## Registrations").next().unwrap();
+            assert!(!callers.contains("unrelated.ps1"), "{}", result.text);
+        }
+        for unwanted in ["other.ps1", "run.ps1:4", "run.ps1:5", "run.ps1:6"] {
+            assert!(!result.text.contains(unwanted), "{}", result.text);
+        }
+    }
+    let result = run_analyze(
+        json!({"action":"task_context","symbol":"start-TASK"}),
+        ws.path(),
+        ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
+        analyzer(),
+    )
+    .await;
+    assert!(
+        result.text.contains("run.ps1:2  Start-Task"),
+        "{}",
+        result.text
+    );
+}
+
+#[tokio::test]
 async fn task_context_finds_powershell_commands_at_module_scope() {
     let ws = TempDirGuard::new("task-powershell");
     ws.write("sync.ps1", "function Read-CandidateSchema {\n    param([string]$Name)\n    return $Name\n}\n$probe = Read-CandidateSchema -Name 'example'\n$other = 'Read-CandidateSchema'\n# Read-CandidateSchema\n");
@@ -773,7 +825,15 @@ async fn task_context_finds_powershell_commands_at_module_scope() {
 #[tokio::test]
 async fn pinned_free_functions_separate_registration_values_aliases_and_unresolved_uses() {
     let ws = TempDirGuard::new("named-module-binding");
-    ws.write("src/lib.rs", "mod route;\nmod other;\nmod dispatch;\n");
+    ws.write(
+        "src/lib.rs",
+        "mod route;\nmod other;\nmod dispatch;\nmod api;\n",
+    );
+    ws.write("src/api.rs", "pub use crate::route::run;\n");
+    ws.write(
+        "src/forward.rs",
+        "fn forwarded() { crate::api::run(); }\nfn callback() { spawn(crate::run); }\n",
+    );
     ws.write("src/route.rs", "pub async fn run() {}\n");
     ws.write("src/other.rs", "pub fn run() {}\nfn wrong() { run(); }\n");
     ws.write("src/dispatch.rs", "use crate::route::run as start;\nroutes! {\n  Route: \"route\" => crate::route::run,\n}\nfn keep() { let callback = crate::route::run; }\nasync fn enter() { start().await; }\nfn wrong() { crate::other::run(); }\n");
@@ -807,6 +867,8 @@ async fn pinned_free_functions_separate_registration_values_aliases_and_unresolv
             "src/unclear.rs:1",
             "src/grouped.rs:3",
             "src/scoped.rs:4",
+            "src/forward.rs:1",
+            "src/forward.rs:2",
         ] {
             assert!(text.contains(location), "{text}");
         }

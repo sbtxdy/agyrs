@@ -2,7 +2,7 @@ use super::{Context, Owner, Sections};
 use crate::diff_impact::callers::{CallerMatchKind, CallerSource, CallerTarget, scan_callers};
 use crate::identity::SiteKind;
 use crate::inspection::tier_one_checks;
-use agyrs_core::lang::{FileLang, detect_file_lang, is_test_path};
+use agyrs_core::lang::{FileLang, detect_file_lang, is_test_path, symbol_name_eq};
 use std::collections::HashSet;
 use std::time::Instant;
 
@@ -61,6 +61,7 @@ fn target(path: &str, owner: &Owner, qualifier: Option<&str>) -> CallerTarget {
 impl Context<'_> {
     fn shared_entry(&mut self, path: &str, owner: &Owner) -> Option<(Owner, String)> {
         let absolute = self.root.join(path);
+        let language = detect_file_lang(&absolute);
         let analyzer = self.analyzer;
         let graph = analyzer.extract_call_graph(&absolute, &self.source(&absolute)?.text)?;
         let entry = graph
@@ -71,7 +72,7 @@ impl Context<'_> {
             return None;
         };
         let helper = graph.functions.iter().find(|function| {
-            function.name == call.name
+            symbol_name_eq(language, &function.name, &call.name)
                 && function.owner == entry.owner
                 && function.line != entry.line
         })?;
@@ -79,10 +80,10 @@ impl Context<'_> {
             .functions
             .iter()
             .filter(|function| {
-                function.name != entry.name
+                !symbol_name_eq(language, &function.name, &entry.name)
                     && function.owner == entry.owner
                     && function.calls.len() == 1
-                    && function.calls[0].name == helper.name
+                    && symbol_name_eq(language, &function.calls[0].name, &helper.name)
             })
             .filter_map(|function| self.owner(&absolute, function.line))
             .find(|candidate| !candidate.test)?;

@@ -5,8 +5,8 @@ use super::callers_ctor::{
     is_target_lang_compatible, scan_secondary_ctor_callers, target_regex_pattern,
 };
 use super::callers_filter::{
-    Occurrence, collect_rust_inline_test_ranges, expand_one_hop_barrels,
-    is_qualified_match_rejected, line_in_ranges,
+    Occurrence, PowerShellTargets, collect_rust_inline_test_ranges, expand_one_hop_barrels,
+    is_caller_eligible_symbol_kind, is_def_exclusion, is_qualified_match_rejected, line_in_ranges,
 };
 use super::symbols::{FileImpactSummary, SymbolChangeKind};
 use crate::dep_graph::resolve::ImportResolver;
@@ -14,7 +14,9 @@ use crate::identity::{Bindings, SiteKind};
 use crate::workspace_io::{push_unique_str, read_current_text, walk_repo_files};
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::encoding::normalize_crlf_cow;
-use agyrs_core::lang::{FileLang, detect_file_lang, is_code_file_for_callers};
+use agyrs_core::lang::{
+    FileLang, detect_file_lang, is_code_file_for_callers, powershell_command_name,
+};
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::workspace::{FileFingerprint, TrigramQueryResult, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest};
@@ -23,14 +25,14 @@ use regex::Regex;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 pub(crate) const MAX_CALLER_FILE_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_CALLER_SCAN_FILES: usize = 10_000;
 pub(crate) const MAX_CALLER_SCAN_SYMBOLS: usize = 24;
-const MAX_SNIPPET_CHARS: usize = 120;
+pub(super) const MAX_SNIPPET_CHARS: usize = 120;
 
 const NOISE_SYMBOL_NAMES: &[&str] = &[
     "new",
@@ -75,7 +77,9 @@ pub(crate) struct CallerTarget {
 impl CallerTarget {
     pub(super) fn trigger_literal(&self) -> &str {
         match &self.match_kind {
-            CallerMatchKind::BareIdent | CallerMatchKind::Call { .. } => &self.bare_name,
+            CallerMatchKind::BareIdent | CallerMatchKind::Call { .. } => {
+                powershell_command_name(&self.bare_name)
+            }
             CallerMatchKind::RustNew { type_name } => type_name,
             CallerMatchKind::PythonInit { class_name }
             | CallerMatchKind::NewConstructor { class_name } => class_name,
@@ -104,35 +108,6 @@ pub(crate) struct CallerReport {
     pub display_name: String,
     pub hits: Vec<CallerHit>,
     pub total_hits: usize,
-}
-
-fn is_caller_eligible_symbol_kind(kind: &str) -> bool {
-    !matches!(
-        kind.to_ascii_lowercase().as_str(),
-        "h1" | "h2"
-            | "h3"
-            | "h4"
-            | "h5"
-            | "h6"
-            | "heading"
-            | "section"
-            | "table"
-            | "array-table"
-            | "key"
-            | "selector"
-            | "rule"
-            | "tag"
-            | "element"
-            | "file"
-            | "hunk"
-            | "header"
-            | "column"
-            | "row"
-            | "test"
-            | "suite"
-            | "target"
-            | "stage"
-    )
 }
 
 fn is_noise_symbol_name(bare_name: &str) -> bool {
@@ -195,6 +170,15 @@ pub(super) fn collect_caller_targets(summaries: &[FileImpactSummary]) -> Collect
                     noise_skipped_symbols.push(label);
                 }
                 None
+            } else if lang == Some(FileLang::PowerShell) && sym.kind == "function" {
+                Some((
+                    format!(
+                        "powershell::{}",
+                        powershell_command_name(&sym.bare_name).to_lowercase()
+                    ),
+                    sym.bare_name.clone(),
+                    CallerMatchKind::BareIdent,
+                ))
             } else if is_valid_ident_chars(&sym.bare_name) {
                 Some((
                     format!("ident::{}", sym.bare_name),
@@ -302,13 +286,6 @@ fn is_python_class_def_at(line: &str, match_start: usize) -> bool {
         .trim_end()
         .strip_suffix("class")
         .is_some_and(has_ident_boundary_before)
-}
-
-fn is_def_exclusion(target: &CallerTarget, rel_path: &str, line_num: usize) -> bool {
-    target
-        .def_exclusions
-        .iter()
-        .any(|(def_path, ds, de)| def_path == rel_path && line_num >= *ds && line_num <= *de)
 }
 
 pub(super) fn overlaps_noise(
@@ -439,10 +416,19 @@ pub(crate) fn scan_callers_with_filter_and_cap(
         return CallerScanResult::default();
     };
 
+    let powershell = PowerShellTargets::new(targets);
     let mut bare_names: Vec<&str> = Vec::new();
     let mut bare_index: HashMap<&str, usize> = HashMap::new();
     let mut special_targets: Vec<(usize, Regex)> = Vec::new();
     for (idx, target) in targets.iter().enumerate() {
+        if !target.source_paths.is_empty()
+            && target
+                .source_paths
+                .iter()
+                .all(|path| detect_file_lang(Path::new(path)) == Some(FileLang::PowerShell))
+        {
+            continue;
+        }
         if matches!(
             target.match_kind,
             CallerMatchKind::BareIdent | CallerMatchKind::Call { .. }
@@ -552,7 +538,7 @@ pub(crate) fn scan_callers_with_filter_and_cap(
                     for target in targets {
                         trigger_literals.push(target.trigger_literal());
                     }
-                    match tri.query_any_literals(&trigger_literals, true) {
+                    match tri.query_any_literals(&trigger_literals, false) {
                         TrigramQueryResult::Candidates(ids) => {
                             let eligible_set: HashSet<usize> =
                                 eligible_indices.into_iter().collect();
@@ -692,6 +678,33 @@ pub(crate) fn scan_callers_with_filter_and_cap(
         .iter()
         .any(|target| matches!(target.match_kind, CallerMatchKind::Call { .. }));
     let incomplete = AtomicBool::new(false);
+    // A Rust `pub use` can appear in any source module, including `api.rs`.
+    // Inspect each referenced forwarding module at most once per scan.
+    let rust_modules: HashMap<_, _> = candidate_files
+        .iter()
+        .filter(|file| collect_owners && !historical && file.rel_path.ends_with(".rs"))
+        .map(|file| (file.rel_path.as_str(), (file, OnceLock::new())))
+        .collect();
+    let lookup_exports = |path: &str, name: &str| {
+        let index = *bare_index.get(name)?;
+        if effective_source_paths[index].contains(path) || Instant::now() >= deadline {
+            return None;
+        }
+        let (module, exports) = rust_modules.get(path)?;
+        Some(exports.get_or_init(|| {
+            let cached = module.ram_text.as_deref().zip(module.fingerprint);
+            let Some((text, _)) = read_caller_text(&module.abs_path, cached, &stale_ram_detected)
+            else {
+                incomplete.store(true, Ordering::Relaxed);
+                return Default::default();
+            };
+            if !text.contains("pub") || !text.contains("use") {
+                return Default::default();
+            }
+            let imports = ast_analyzer.extract_imports(&module.abs_path, &text);
+            Bindings::collect(path, &[], &imports, resolver.as_deref()).exports
+        }))
+    };
     let per_file_hits: Vec<Vec<(usize, CallerHit)>> = candidate_files
         .par_iter()
         .filter_map(|wf| {
@@ -711,6 +724,15 @@ pub(crate) fn scan_callers_with_filter_and_cap(
                 (raw, Some(fp))
             };
             let file_lang = detect_file_lang(&wf.abs_path);
+            if file_lang == Some(FileLang::PowerShell) {
+                return powershell.scan(
+                    &wf.rel_path,
+                    &raw_content,
+                    ast_analyzer,
+                    resolver.as_deref(),
+                    &incomplete,
+                );
+            }
             let has_primary = combined_re.is_match(&raw_content);
             let has_secondary = !special_targets.is_empty()
                 && file_may_have_secondary_ctor_caller(
@@ -764,8 +786,11 @@ pub(crate) fn scan_callers_with_filter_and_cap(
             }
 
             let lines: Vec<&str> = normalized.split('\n').collect();
-            let bindings =
+            let mut bindings =
                 Bindings::collect(&wf.rel_path, &lines, &imports_arc, resolver.as_deref());
+            if file_lang == Some(FileLang::Rust) {
+                bindings.expand_reexports(lookup_exports);
+            }
             let shadowed: HashSet<_> = symbols_arc
                 .iter()
                 .filter(|symbol| matches!(symbol.kind.as_str(), "fn" | "function" | "func" | "def"))

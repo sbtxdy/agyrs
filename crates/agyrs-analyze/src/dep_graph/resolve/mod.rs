@@ -9,6 +9,7 @@ mod rust;
 
 use agyrs_core::ImportedModule;
 use agyrs_core::lang::{DepLangFamily, FileLang, detect_file_lang};
+use agyrs_core::paths::{join_posix, normalize_rel_posix, parent_posix};
 use go::{GoModuleEntry, index_go_files, load_go_modules};
 use js_ts::{TsConfigPaths, load_tsconfig_paths};
 use js_workspace::{JsWorkspacePackage, discover_js_workspaces};
@@ -110,6 +111,13 @@ impl ImportResolver {
             Some(DepLangFamily::Python) => self.resolve_python(source_rel, &imp.specifier),
             Some(DepLangFamily::Go) => self.resolve_go(source_rel, &imp.specifier),
             Some(DepLangFamily::CCpp) => self.resolve_c_cpp(source_rel, imp),
+            Some(DepLangFamily::PowerShell) => {
+                let candidate = join_posix(parent_posix(source_rel), &imp.specifier);
+                normalize_rel_posix(&candidate)
+                    .and_then(|path| self.lookup_known(&path))
+                    .map(|path| ResolvedImport::Local(vec![path]))
+                    .unwrap_or_else(|| ResolvedImport::External(imp.specifier.clone()))
+            }
             None => ResolvedImport::External(clean_specifier(&imp.specifier)),
         }
     }

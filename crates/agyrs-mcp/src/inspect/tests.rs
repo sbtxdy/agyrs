@@ -207,6 +207,55 @@ async fn powershell_command_site_resolves_hyphenated_function() {
 }
 
 #[tokio::test]
+async fn powershell_lookup_preserves_scope_and_matches_case_insensitively() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("api.psm1"),
+        "function global:Read-Data {\n  return 12\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.0.join("sync.ps1"),
+        "Import-Module ./api.psm1\nfunction Invoke-Check {\n  & READ-data\n}\n",
+    )
+    .unwrap();
+    for args in [
+        json!({"path":"sync.ps1","line":3,"mode":"static"}),
+        json!({"path":"sync.ps1","symbol":"Read-Data","mode":"static"}),
+        json!({"path":"api.psm1","symbol":"read-Data","mode":"static"}),
+        json!({"symbol":"GLOBAL:read-data","mode":"static"}),
+    ] {
+        let result = disabled(fixture.ctx(), args).await.unwrap();
+        assert!(result.contains("Definition api.psm1:1-3"), "{result}");
+        assert!(result.contains("Invoke-Check"), "{result}");
+    }
+    fs::write(
+        fixture.0.join("other.psm1"),
+        "function Read-Data { return 0 }\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.0.join("run.ps1"),
+        "Import-Module .\\api.psm1\n& read-data\n",
+    )
+    .unwrap();
+    let result = disabled(
+        fixture.ctx(),
+        json!({"path":"run.ps1","symbol":"Read-Data","mode":"static"}),
+    )
+    .await
+    .unwrap();
+    assert!(result.contains("Definition api.psm1:1-3"), "{result}");
+    let result = disabled(
+        fixture.ctx(),
+        json!({"path":"sync.ps1","line":3,"mode":"static"}),
+    )
+    .await
+    .unwrap();
+    assert!(result.contains("Definition api.psm1:1-3"), "{result}");
+}
+
+#[tokio::test]
 async fn explicit_modes_and_timeout_budget_are_enforced() {
     let fixture = Fixture::new();
     let args = |mode| json!({"path":"src/lib.rs","symbol":"parse_id","mode":mode});

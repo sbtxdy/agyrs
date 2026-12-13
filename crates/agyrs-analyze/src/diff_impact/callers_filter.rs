@@ -1,21 +1,168 @@
 //! Qualified-owner caller filtering, Rust inline test range detection, and 1-hop barrel re-export expansion.
 
 use super::callers::{
-    CallerMatchKind, CallerTarget, MAX_CALLER_FILE_BYTES, call_suffix, is_ident_char,
-    is_valid_ident_chars, read_caller_text,
+    CallerHit, CallerMatchKind, CallerTarget, MAX_CALLER_FILE_BYTES, MAX_SNIPPET_CHARS,
+    call_suffix, is_ident_char, is_valid_ident_chars, read_caller_text,
 };
 use crate::dep_graph::resolve::{ImportResolver, ResolvedImport};
 use crate::identity::{Bindings, Resolution, SiteKind};
 use crate::workspace_io::push_unique_str;
+use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::encoding::normalize_crlf_cow;
-use agyrs_core::lang::{FileLang, detect_file_lang};
+use agyrs_core::lang::{FileLang, detect_file_lang, powershell_command_name};
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::workspace::WorkspaceEngine;
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
+
+pub(super) fn is_caller_eligible_symbol_kind(kind: &str) -> bool {
+    !matches!(
+        kind.to_ascii_lowercase().as_str(),
+        "h1" | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "heading"
+            | "section"
+            | "table"
+            | "array-table"
+            | "key"
+            | "selector"
+            | "rule"
+            | "tag"
+            | "element"
+            | "file"
+            | "hunk"
+            | "header"
+            | "column"
+            | "row"
+            | "test"
+            | "suite"
+            | "target"
+            | "stage"
+    )
+}
+
+pub(super) fn is_def_exclusion(target: &CallerTarget, rel_path: &str, line_num: usize) -> bool {
+    target
+        .def_exclusions
+        .iter()
+        .any(|(def_path, ds, de)| def_path == rel_path && line_num >= *ds && line_num <= *de)
+}
+
+/// PowerShell arguments and command names can both be bare words. Match the
+/// command AST to exclude arguments, parameters and declarations.
+pub(super) struct PowerShellTargets<'a> {
+    names: HashMap<String, (usize, &'a CallerTarget)>,
+    pattern: Option<regex::Regex>,
+}
+
+impl<'a> PowerShellTargets<'a> {
+    pub(super) fn new(targets: &'a [CallerTarget]) -> Self {
+        let mut names = HashMap::new();
+        for (index, target) in targets.iter().enumerate() {
+            if target.source_paths.is_empty()
+                || target
+                    .source_paths
+                    .iter()
+                    .any(|path| detect_file_lang(Path::new(path)) == Some(FileLang::PowerShell))
+            {
+                names.insert(
+                    powershell_command_name(&target.bare_name).to_lowercase(),
+                    (index, target),
+                );
+            }
+        }
+        let pattern = names
+            .keys()
+            .map(|name| regex::escape(name))
+            .collect::<Vec<_>>()
+            .join("|");
+        Self {
+            names,
+            pattern: regex::RegexBuilder::new(&pattern)
+                .case_insensitive(true)
+                .build()
+                .ok(),
+        }
+    }
+
+    pub(super) fn scan(
+        &self,
+        rel: &str,
+        raw: &str,
+        analyzer: &dyn AstAnalyzer,
+        resolver: Option<&ImportResolver>,
+        incomplete: &AtomicBool,
+    ) -> Option<Vec<(usize, CallerHit)>> {
+        if self.names.is_empty()
+            || self
+                .pattern
+                .as_ref()
+                .is_some_and(|pattern| !pattern.is_match(raw))
+        {
+            return None;
+        }
+        let text = normalize_crlf_cow(raw);
+        let Some((graph, imports)) = analyzer.extract_calls_and_imports(Path::new(rel), &text)
+        else {
+            incomplete.store(true, Ordering::Relaxed);
+            return None;
+        };
+        if graph.partial {
+            incomplete.store(true, Ordering::Relaxed);
+        }
+        let lines: Vec<_> = text.lines().collect();
+        let bindings = Bindings::collect(rel, &lines, &imports, resolver);
+        let local: HashSet<_> = graph
+            .functions
+            .iter()
+            .map(|function| powershell_command_name(&function.name).to_lowercase())
+            .collect();
+        let calls = graph.functions.iter().flat_map(|function| &function.calls);
+        let mut seen = HashSet::new();
+        let mut hits = Vec::new();
+        for site in calls.chain(&graph.module_calls) {
+            let name = powershell_command_name(&site.name).to_lowercase();
+            let Some(&(idx, target)) = self.names.get(&name) else {
+                continue;
+            };
+            let same_file = target.source_paths.iter().any(|path| path == rel);
+            if (!same_file && !target.source_paths.is_empty() && local.contains(&name))
+                || is_def_exclusion(target, rel, site.line)
+                || !seen.insert((idx, site.line))
+            {
+                continue;
+            }
+            let imported = target
+                .source_paths
+                .iter()
+                .any(|path| bindings.files.contains(path));
+            let kind = if !same_file && !imported && !bindings.files.is_empty() {
+                SiteKind::Unconfirmed
+            } else {
+                SiteKind::Direct
+            };
+            let line = lines.get(site.line - 1)?;
+            hits.push((
+                idx,
+                CallerHit {
+                    rel_path: rel.to_owned(),
+                    line: site.line,
+                    snippet: slice_safe_chars(line.trim(), MAX_SNIPPET_CHARS).to_owned(),
+                    priority: u8::from(!same_file && !imported),
+                    kind,
+                },
+            ));
+        }
+        Some(hits)
+    }
+}
 
 pub(super) struct Occurrence<'a> {
     pub source: &'a str,
@@ -37,18 +184,6 @@ impl Occurrence<'_> {
         let prefix = self.line[..token.start()].trim_end();
         let suffix = &self.line[token.end()..];
         let call = call_suffix(suffix);
-        if self.language == Some(FileLang::PowerShell) {
-            if self.line[..token.start()].ends_with(['-', '$'])
-                || suffix.starts_with('-')
-                || !paths.is_empty()
-                    && !paths
-                        .iter()
-                        .any(|path| detect_file_lang(Path::new(path)) == Some(FileLang::PowerShell))
-            {
-                return None;
-            }
-            return Some(SiteKind::Direct);
-        }
         if matches!(target.match_kind, CallerMatchKind::Call { free: true }) {
             if prefix.ends_with('.')
                 || prefix
@@ -104,9 +239,9 @@ impl Occurrence<'_> {
                 if call {
                     return Some(SiteKind::Unconfirmed);
                 }
-                // An unbound identifier in a destructuring pattern or argument list
-                // can just be a local variable. Keep only explicit value assignments.
-                if !prefix.ends_with('=') && !prefix.ends_with("=>") {
+                // Bare arguments may be locals. A qualified Rust path such as
+                // `spawn(crate::run)` is an explicit item reference.
+                if qualifier.is_none() && !prefix.ends_with('=') && !prefix.ends_with("=>") {
                     return None;
                 }
             }

@@ -11,7 +11,10 @@ use crate::lsp_tools::{
 };
 use agyrs_analyze::inspection;
 use agyrs_core::budget::enforce_char_and_byte_budget;
-use agyrs_core::paths::canonicalize_best_effort;
+use agyrs_core::lang::{FileLang, detect_file_lang};
+use agyrs_core::paths::{
+    canonicalize_best_effort, join_posix, normalize_rel_posix, parent_posix, rel_posix_under,
+};
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::rev::content_rev;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
@@ -124,7 +127,11 @@ impl Context {
         find_owning_root(path, &self.roots).ok_or_else(|| "[partial] outside workspace".to_string())
     }
 
-    fn unique_definition(&self, symbol: &str) -> Result<(PathBuf, usize), String> {
+    fn unique_definition(
+        &self,
+        symbol: &str,
+        caller: Option<&Target>,
+    ) -> Result<(PathBuf, usize), String> {
         let mut found = Vec::new();
         let mut incomplete = false;
         for root in &self.roots {
@@ -158,6 +165,33 @@ impl Context {
                     .to_string(),
             );
         }
+        if let Some(caller) =
+            caller.filter(|site| detect_file_lang(&site.path) == Some(FileLang::PowerShell))
+        {
+            found.retain(|(path, _, _)| detect_file_lang(path) == Some(FileLang::PowerShell));
+            let root = self.root(&caller.path)?;
+            if found.len() > 1
+                && let Some(source) = rel_posix_under(root, &caller.path)
+            {
+                let imports: std::collections::HashSet<_> = self
+                    .analyzer
+                    .extract_imports(&caller.path, &caller.source)
+                    .into_iter()
+                    .filter_map(|import| {
+                        normalize_rel_posix(&join_posix(parent_posix(&source), &import.specifier))
+                    })
+                    .map(|path| path.to_ascii_lowercase())
+                    .collect();
+                let bound = |(path, _, _): &(PathBuf, usize, String)| {
+                    path == &caller.path
+                        || rel_posix_under(root, path)
+                            .is_some_and(|rel| imports.contains(&rel.to_ascii_lowercase()))
+                };
+                if found.iter().any(bound) {
+                    found.retain(bound);
+                }
+            }
+        }
         match found.as_slice() {
             [] => Err(format!(
                 "[static] Definition of '{symbol}' not found; specify path and line."
@@ -186,6 +220,7 @@ impl Context {
                     args.symbol
                         .as_deref()
                         .ok_or("Error: provide 'symbol' or 'path' + 'line'.")?,
+                    None,
                 )?
                 .0
             }

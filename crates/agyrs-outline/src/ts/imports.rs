@@ -34,6 +34,14 @@ pub(crate) fn collect_imports_from_root(
         FileLang::CSharp => collect_csharp_imports(root, src, &mut out),
         FileLang::Php => collect_php_imports(root, src, &mut out),
         FileLang::Ruby => collect_ruby_imports(root, src, &mut out),
+        FileLang::PowerShell => walk_tree_preorder(root, |node| {
+            if node.kind() == "command"
+                && let Some((spec, kind)) = super::powershell::local_import(node, src)
+            {
+                push_import(&mut out, spec, kind, node, 0, false);
+            }
+            WalkControl::Continue
+        }),
         _ => {}
     }
     out
@@ -64,6 +72,7 @@ pub(crate) fn source_may_have_imports(lang: FileLang, clean: &str) -> bool {
                 })
         }
         FileLang::Ruby => clean.contains("require"),
+        FileLang::PowerShell => clean.contains('.'),
         _ => false,
     }
 }
@@ -406,7 +415,7 @@ fn normalize_rust_inline_use(spec: &str, inline_mod_depth: usize) -> Option<Stri
     Some(segs[inline_mod_depth..].join("::"))
 }
 
-fn is_pure_rust_scoped_path(mut node: Node<'_>) -> bool {
+pub(crate) fn is_pure_rust_scoped_path(mut node: Node<'_>) -> bool {
     loop {
         match node.kind() {
             "scoped_identifier" | "scoped_type_identifier" => {
@@ -583,11 +592,6 @@ fn collect_python_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModu
         "import_from_statement" => {
             if let Some(mod_node) = node.child_by_field_name("module_name") {
                 let mut nc = node.walk();
-                let imported_names: Vec<String> = node
-                    .children_by_field_name("name", &mut nc)
-                    .filter_map(|ch| extract_python_import_name(ch, src))
-                    .collect();
-
                 let (base, needs_dot_sep) = if mod_node.kind() == "relative_import" {
                     let (mut dots, mut dotted) = (String::new(), String::new());
                     let mut rc = mod_node.walk();
@@ -605,19 +609,27 @@ fn collect_python_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModu
                 };
 
                 if !base.is_empty() {
-                    if imported_names.is_empty() {
+                    let start = out.len();
+                    let sep = if needs_dot_sep { "." } else { "" };
+                    for child in node.children_by_field_name("name", &mut nc) {
+                        let Some(item) = extract_python_import_name(child, src) else {
+                            continue;
+                        };
+                        push_import(out, format!("{base}{sep}{item}"), "import", node, 0, false);
+                        if let Some(import) = out.last_mut() {
+                            import.alias = child
+                                .child_by_field_name("alias")
+                                .map(|alias| node_text(alias, src).to_owned());
+                        }
+                    }
+                    if out.len() == start {
                         push_import(out, base, "import", node, 0, false);
-                    } else {
-                        let sep = if needs_dot_sep { "." } else { "" };
-                        for item in imported_names {
-                            push_import(
-                                out,
-                                format!("{base}{sep}{item}"),
-                                "import",
-                                node,
-                                0,
-                                false,
-                            );
+                        if node
+                            .named_children(&mut nc)
+                            .any(|child| child.kind() == "wildcard_import")
+                            && let Some(import) = out.last_mut()
+                        {
+                            import.alias = Some("*".to_owned());
                         }
                     }
                 }

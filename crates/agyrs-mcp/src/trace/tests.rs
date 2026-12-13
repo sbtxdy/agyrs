@@ -64,6 +64,36 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn powershell_trace_prefers_static_imports_over_unrelated_names() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("source.ps1"),
+        "function global:Get-Config { return 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.0.join("api.psm1"),
+        "function Read-Data { return 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.0.join("other.ps1"),
+        "function Get-Config { }\nfunction read-data { }\n",
+    )
+    .unwrap();
+    fs::write(fixture.0.join("start.ps1"), ". ./Source.ps1\nImport-Module .\\api.psm1\nfunction script:Start-Task { & get-CONFIG; read-data }\n").unwrap();
+    let out = fixture.query(json!({"symbol":"start-Task"})).await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("source.ps1:1"), "{}", out.text);
+    assert!(out.text.contains("api.psm1:1"), "{}", out.text);
+    assert!(!out.text.contains("other.ps1"), "{}", out.text);
+    let out = fixture
+        .query(json!({"symbol":"Get-Config","path":"source.ps1","direction":"reverse"}))
+        .await;
+    assert!(out.text.contains("start.ps1:3"), "{}", out.text);
+}
+
+#[tokio::test]
 async fn trace_directions_cycles_paths_and_duplicates() {
     let fixture = Fixture::new();
     let out = fixture.query(json!({"symbol":"entry"})).await;

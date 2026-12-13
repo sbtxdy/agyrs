@@ -20,7 +20,10 @@ use agyrs_core::args::{
     with_validation_example,
 };
 use agyrs_core::encoding::normalize_crlf_cow;
-use agyrs_core::lang::{FileLang, detect_file_lang, is_code_file_for_callers, is_test_path};
+use agyrs_core::lang::{
+    FileLang, detect_file_lang, is_code_file_for_callers, is_test_path, powershell_command_name,
+    symbol_name_eq,
+};
 use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::{FileFingerprint, TrigramQueryResult, WorkspaceEngine};
@@ -120,7 +123,7 @@ pub(crate) fn parse_symbol_query(raw: &str) -> Result<ParsedSymbolQuery, String>
         (None, trimmed, None)
     };
 
-    let bare = bare_raw.trim();
+    let bare = powershell_command_name(bare_raw.trim());
     if !bare.split('-').all(is_valid_ident_chars) {
         return Err(format!(
             "Error: invalid symbol '{trimmed}' (expected identifier like 'foo' or 'Type::foo' / 'Type.foo')."
@@ -289,7 +292,7 @@ fn collect_defs_recursive<'a>(
             Some(owner) => ancestor_matches_owner(ancestors, &sym.name, owner),
             None => true,
         };
-        if bare == ctx.query.bare && owner_ok {
+        if symbol_name_eq(ctx.lang, &bare, &ctx.query.bare) && owner_ok {
             let end_line = sym.end_line.max(start_line);
             let (_, sig_end_line) =
                 extract_signature_fingerprint_with_lang(ctx.lines, start_line, end_line, ctx.lang);
@@ -483,7 +486,7 @@ pub(crate) fn discover_definitions_with_cap(
                     }
                 }
                 let picked = if let Some(ref tri) = state.trigrams {
-                    match tri.query_any_literals(&[query.bare.as_str()], true) {
+                    match tri.query_any_literals(&[query.bare.as_str()], false) {
                         TrigramQueryResult::Candidates(ids) => {
                             let set: HashSet<usize> = eligible.into_iter().collect();
                             ids.into_iter()
@@ -534,6 +537,10 @@ pub(crate) fn discover_definitions_with_cap(
     });
 
     let incomplete = AtomicBool::new(false);
+    let ps_pattern = regex::RegexBuilder::new(&regex::escape(&query.bare))
+        .case_insensitive(true)
+        .build()
+        .ok();
     let mut defs: Vec<DiscoveredDef> = files
         .par_iter()
         .filter_map(|f| {
@@ -547,7 +554,12 @@ pub(crate) fn discover_definitions_with_cap(
                 incomplete.store(true, Ordering::Relaxed);
                 return None;
             };
-            if !raw.contains(&query.bare) {
+            if !raw.contains(&query.bare)
+                && !(detect_file_lang(&f.abs_path) == Some(FileLang::PowerShell)
+                    && ps_pattern
+                        .as_ref()
+                        .is_none_or(|pattern| pattern.is_match(&raw)))
+            {
                 return None;
             }
             if let Some(ref owner) = query.owner

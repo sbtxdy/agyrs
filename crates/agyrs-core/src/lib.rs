@@ -254,6 +254,8 @@ pub struct AstBundle {
 #[derive(Debug, Default, Clone)]
 pub struct CallGraphFile {
     pub functions: Vec<CallFunction>,
+    /// Script-level commands without a named caller, used by static caller searches.
+    pub module_calls: Vec<CallSite>,
     pub partial: bool,
 }
 
@@ -261,6 +263,8 @@ pub struct CallGraphFile {
 pub struct CallFunction {
     pub name: String,
     pub owner: Option<String>,
+    /// Rust free functions in an inline module use its name as their display owner.
+    pub module_scope: Option<std::ops::Range<(usize, usize)>>,
     pub line: usize,
     pub byte_column0: usize,
     /// Visibility of a block-local callable after its declaration (line 1, byte column 0).

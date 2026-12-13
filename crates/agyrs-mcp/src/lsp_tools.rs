@@ -809,6 +809,7 @@ async fn run_semantic_refs_inner(
                     && parsed.path.is_some()
                     && let Some(symbol) = resolved_symbol.as_deref()
                     && has_definition(
+                        &target.abs_path,
                         &analyzer.extract_symbols_from_str(&target.abs_path, &target.source_text),
                         symbol,
                     )

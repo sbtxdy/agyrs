@@ -8,6 +8,7 @@ use crate::lsp_tools::{
 };
 use agyrs_analyze::trace::Graph;
 use agyrs_core::budget::enforce_char_and_byte_budget;
+use agyrs_core::lang::symbol_name_eq;
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
@@ -124,7 +125,7 @@ impl Selector {
             .enumerate()
             .filter_map(|(index, function)| {
                 let def = &function.definition;
-                (def.name == name
+                (symbol_name_eq(Some(graph.sources[function.file].family), &def.name, name)
                     && owner.is_none_or(|owner| def.owner.as_deref() == Some(owner))
                     && self.line.is_none_or(|line| line == def.line)
                     && self

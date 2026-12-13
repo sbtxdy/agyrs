@@ -89,6 +89,29 @@ pub enum DepLangFamily {
     Python,
     Go,
     CCpp,
+    PowerShell,
+}
+
+/// A PowerShell scope modifier is part of the spelling, not the command name.
+pub fn powershell_command_name(raw: &str) -> &str {
+    if let Some((prefix, name)) = raw.split_once(':')
+        && ["global", "local", "script", "private"]
+            .iter()
+            .any(|scope| prefix.eq_ignore_ascii_case(scope))
+    {
+        return name;
+    }
+    raw
+}
+
+pub fn symbol_name_eq(lang: Option<FileLang>, a: &str, b: &str) -> bool {
+    if lang != Some(FileLang::PowerShell) {
+        return a == b;
+    }
+    let a = powershell_command_name(a);
+    let b = powershell_command_name(b);
+    a.eq_ignore_ascii_case(b)
+        || (!a.is_ascii() || !b.is_ascii()) && a.to_lowercase() == b.to_lowercase()
 }
 
 impl FileLang {
@@ -132,6 +155,7 @@ impl FileLang {
             Self::Python => Some(DepLangFamily::Python),
             Self::Go => Some(DepLangFamily::Go),
             Self::C | Self::Cpp => Some(DepLangFamily::CCpp),
+            Self::PowerShell => Some(DepLangFamily::PowerShell),
             _ => None,
         }
     }

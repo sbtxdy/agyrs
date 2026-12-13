@@ -4,6 +4,7 @@ use agyrs_analyze::inspection::SiteKind;
 use agyrs_core::OutlineSymbol;
 use agyrs_core::budget::fit_sections;
 use agyrs_core::encoding::normalize_crlf_cow;
+use agyrs_core::lang::{detect_file_lang, symbol_name_eq};
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::rev::content_rev;
 use agyrs_lsp::{InspectionSite, LspError, LspInspection};
@@ -78,20 +79,23 @@ impl Context {
 
     fn definition(&self, target: &Target, sites: &[InspectionSite]) -> Result<Definition, String> {
         let local_line = target.pos.0 as usize + 1;
+        let language = detect_file_lang(&target.path);
+        let name_matches = |sym: &OutlineSymbol| {
+            symbol_name_eq(language, short_name(&sym.name), short_name(&target.symbol))
+        };
         let (path, line, mode) = match sites {
             [] => {
                 let symbols = self
                     .analyzer
                     .extract_symbols_from_str(&target.path, &target.source);
                 if enclosing(&symbols, local_line, &|sym| {
-                    local_line == sym.decl_line_or_start()
-                        && short_name(&sym.name) == short_name(&target.symbol)
+                    local_line == sym.decl_line_or_start() && name_matches(sym)
                 })
                 .is_some()
                 {
                     (target.path.clone(), local_line, "static")
                 } else {
-                    let (path, line) = self.unique_definition(&target.symbol)?;
+                    let (path, line) = self.unique_definition(&target.symbol, Some(target))?;
                     (path, line, "static")
                 }
             }
@@ -114,13 +118,11 @@ impl Context {
         let symbols = self.analyzer.extract_symbols_from_str(&path, &source);
         let declaration =
             |sym: &OutlineSymbol| line == sym.decl_line_or_start() || line == sym.start_line;
-        let sym = enclosing(&symbols, line, &|sym| {
-            declaration(sym) && short_name(&sym.name) == short_name(&target.symbol)
-        })
-        .or_else(|| enclosing(&symbols, line, &declaration));
+        let sym = enclosing(&symbols, line, &|sym| declaration(sym) && name_matches(sym))
+            .or_else(|| enclosing(&symbols, line, &declaration));
         if path != target.path {
             let name = short_name(&target.symbol);
-            let declaration_matches = sym.is_some_and(|sym| short_name(&sym.name) == name);
+            let declaration_matches = sym.is_some_and(name_matches);
             let position_matches = sites
                 .first()
                 .is_none_or(|site| matches_site(site, &source, name));

@@ -1,6 +1,6 @@
 use crate::ts::extract::parse_tree_for_lang;
 use crate::ts::walk::{MAX_AST_ANALYSIS_BYTES, WalkControl, walk_tree_preorder};
-use agyrs_core::lang::detect_file_lang;
+use agyrs_core::lang::{FileLang, detect_file_lang};
 use agyrs_core::{CallDispatch, CallFunction, CallGraphFile, CallSite};
 use std::path::Path;
 use tree_sitter::Node;
@@ -44,18 +44,15 @@ fn name(node: Node<'_>, source: &str) -> Option<String> {
     (!text.is_empty() && text.len() <= 256).then(|| text.to_owned())
 }
 
-fn owner(mut node: Node<'_>, source: &str) -> Option<String> {
+fn owner(mut node: Node<'_>) -> Option<Node<'_>> {
     for _ in 0..16 {
         node = node.parent()?;
-        let parent = match node.kind() {
-            "impl_item" => node.child_by_field_name("type"),
-            "class" | "class_declaration" | "class_definition" | "struct_declaration"
-            | "trait_item" | "mod_item" | "class_specifier" | "struct_specifier" => {
-                node.child_by_field_name("name")
-            }
+        match node.kind() {
+            "impl_item" | "class" | "class_declaration" | "class_definition"
+            | "struct_declaration" | "trait_item" | "mod_item" | "class_specifier"
+            | "struct_specifier" => return Some(node),
             _ => continue,
-        };
-        return name(parent?, source);
+        }
     }
     None
 }
@@ -109,9 +106,21 @@ fn call_site(node: Node<'_>, source: &str) -> Option<CallSite> {
     let line = node.start_position().row + 1;
     let mut dispatch = CallDispatch::Direct;
     let mut target = match node.kind() {
-        "command" => node
-            .child_by_field_name("command_name")
-            .filter(|token| token.named_child_count() == 0),
+        "command" => {
+            if let Some((byte_column0, name)) =
+                crate::ts::powershell::command_site(node, source.as_bytes())
+                && name.len() <= 256
+            {
+                return Some(CallSite {
+                    name: name.to_owned(),
+                    qualifier: None,
+                    line,
+                    byte_column0,
+                    dispatch,
+                });
+            }
+            None
+        }
         "macro_invocation" => {
             dispatch = CallDispatch::Macro;
             node.child_by_field_name("macro")
@@ -149,7 +158,16 @@ fn call_site(node: Node<'_>, source: &str) -> Option<CallSite> {
                 qualifier = target
                     .child_by_field_name("path")
                     .or_else(|| target.child_by_field_name("scope"))
-                    .and_then(|path| name(path, source));
+                    .and_then(|path| {
+                        if target.kind() == "scoped_identifier"
+                            && path.byte_range().len() <= 256
+                            && crate::ts::imports::is_pure_rust_scoped_path(path)
+                        {
+                            Some(source.get(path.byte_range())?.split_whitespace().collect())
+                        } else {
+                            name(path, source)
+                        }
+                    });
             }
             _ => {}
         }
@@ -228,7 +246,7 @@ pub(crate) fn extract_with_imports(
             enclosing.pop();
         }
         if is_function(node.kind()) {
-            let Some((token, name)) =
+            let Some((token, function_label)) =
                 function_name(node).and_then(|token| Some((token, name(token, source)?)))
             else {
                 file.partial = true;
@@ -238,9 +256,27 @@ pub(crate) fn extract_with_imports(
             };
             let pos = token.start_position();
             enclosing.push((node.end_byte(), Some(file.functions.len())));
+            let container = owner(node);
+            let module_scope =
+                container
+                    .filter(|parent| parent.kind() == "mod_item")
+                    .map(|parent| {
+                        let start = parent.start_position();
+                        let end = parent.end_position();
+                        (start.row + 1, start.column)..(end.row + 1, end.column)
+                    });
+            let owner = container.and_then(|parent| {
+                let field = if parent.kind() == "impl_item" {
+                    "type"
+                } else {
+                    "name"
+                };
+                name(parent.child_by_field_name(field)?, source)
+            });
             file.functions.push(CallFunction {
-                name,
-                owner: owner(node, source),
+                name: function_label,
+                owner,
+                module_scope,
                 line: pos.row + 1,
                 byte_column0: pos.column,
                 local_scope: local_scope(node),
@@ -251,6 +287,12 @@ pub(crate) fn extract_with_imports(
             && let Some(site) = call_site(node, source)
         {
             file.functions[index].calls.push(site);
+            entries += 1;
+        } else if language == FileLang::PowerShell
+            && enclosing.is_empty()
+            && let Some(site) = call_site(node, source)
+        {
+            file.module_calls.push(site);
             entries += 1;
         }
         WalkControl::Continue

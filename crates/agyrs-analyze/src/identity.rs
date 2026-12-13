@@ -1,7 +1,7 @@
 //! Static evidence for a reference to a specific declaration. Only a conflicting
 //! binding rules a name out. A bare name in another file is not a proven call.
 use crate::dep_graph::resolve::{ImportResolver, ResolvedImport};
-use agyrs_core::ImportedModule;
+use agyrs_core::{CallFunction, ImportedModule};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -10,6 +10,7 @@ pub(crate) enum Resolution {
     Unrelated,
     Unknown,
     Bound,
+    SameModule,
     Local,
 }
 
@@ -40,7 +41,12 @@ pub(crate) struct Bindings {
     pub lines: HashSet<usize>,
     names: HashMap<String, HashSet<String>>,
     aliases: HashMap<String, String>,
+    modules: HashMap<String, String>,
+    pub exports: Reexports,
 }
+
+/// Exported name to the original symbol and file, including files with no functions.
+pub(crate) type Reexports = HashMap<String, Vec<(String, String)>>;
 
 impl Bindings {
     pub fn collect(
@@ -56,6 +62,12 @@ impl Bindings {
                     .lines
                     .extend(import.line..=import.end_line_or_start());
             }
+            let rust_use = import.kind == "use" && source.ends_with(".rs");
+            if rust_use && let Some((prefix, name)) = import.specifier.rsplit_once("::") {
+                let local = import.alias.as_deref().unwrap_or(name);
+                let module = prefix.rsplit("::").next().unwrap_or(prefix);
+                bindings.modules.insert(local.to_owned(), module.to_owned());
+            }
             let Some(ResolvedImport::Local(paths)) = resolver.map(|r| r.resolve(source, import))
             else {
                 continue;
@@ -66,21 +78,43 @@ impl Bindings {
             let statement = lines
                 .get(import.line.saturating_sub(1)..import.end_line_or_start())
                 .unwrap_or_default();
-            if import.kind == "use" && source.ends_with(".rs") {
+            let reexport = import.is_reexport || source.ends_with("__init__.py");
+            // The Rust extractor omits a qualified path already seen in `use`.
+            if (rust_use || import.kind == "path") && import.specifier.contains("::") {
+                bindings
+                    .names
+                    .entry(import.specifier.clone())
+                    .or_default()
+                    .extend(paths.iter().cloned());
+            }
+            if rust_use {
                 let original = import.specifier.rsplit("::").next().unwrap_or_default();
                 let local = import.alias.as_deref().unwrap_or(original);
-                bindings.bind(original, local, &paths);
-            } else if import.kind == "import" {
+                bindings.bind(original, local, &paths, reexport);
+            } else if import.kind == "import" && source.ends_with(".py") {
+                // Each `from` item already has its own specifier and alias in the AST.
+                if statement
+                    .first()
+                    .is_some_and(|line| line.trim_start().starts_with("from "))
+                {
+                    let original = if import.alias.as_deref() == Some("*") {
+                        "*"
+                    } else {
+                        import.specifier.rsplit('.').next().unwrap_or_default()
+                    };
+                    let local = import.alias.as_deref().unwrap_or(original);
+                    bindings.bind(original, local, &paths, reexport);
+                }
+            } else if matches!(import.kind.as_str(), "import" | "reexport") {
                 let raw = statement.join(" ");
+                let raw = raw
+                    .split(';')
+                    .find(|part| part.contains(&import.specifier))
+                    .unwrap_or(&raw);
                 let named = raw
                     .split_once('{')
                     .and_then(|(_, names)| names.split_once('}').map(|(names, _)| names))
-                    .or_else(|| {
-                        raw.trim()
-                            .strip_prefix("from ")?
-                            .split_once(" import ")
-                            .map(|(_, names)| names)
-                    });
+                    .or_else(|| (reexport && raw.contains('*')).then_some("*"));
                 if let Some(named) = named {
                     for name in named
                         .split(',')
@@ -88,7 +122,7 @@ impl Bindings {
                         .filter(|name| !name.is_empty())
                     {
                         let (original, local) = name.split_once(" as ").unwrap_or((name, name));
-                        bindings.bind(original, local, &paths);
+                        bindings.bind(original.trim(), local.trim(), &paths, reexport);
                     }
                 }
             }
@@ -97,7 +131,7 @@ impl Bindings {
         bindings
     }
 
-    fn bind(&mut self, original: &str, local: &str, paths: &[String]) {
+    fn bind(&mut self, original: &str, local: &str, paths: &[String], reexport: bool) {
         self.names
             .entry(local.to_owned())
             .or_default()
@@ -105,10 +139,84 @@ impl Bindings {
         if local != original {
             self.aliases.insert(local.to_owned(), original.to_owned());
         }
+        if reexport {
+            self.exports
+                .entry(local.to_owned())
+                .or_default()
+                .extend(paths.iter().map(|path| (original.to_owned(), path.clone())));
+        }
+    }
+
+    pub fn imported_module(&self, local: &str) -> Option<&str> {
+        self.modules.get(local).map(String::as_str)
+    }
+
+    /// The file resolver intentionally omits self-edges. Only recover an alias
+    /// when the corresponding inline module actually declares that function.
+    pub fn bind_inline_aliases(&mut self, imports: &[ImportedModule], functions: &[CallFunction]) {
+        let inline: HashSet<_> = functions
+            .iter()
+            .filter(|function| function.module_scope.is_some())
+            .map(|function| (function.owner.as_deref(), function.name.as_str()))
+            .collect();
+        if inline.is_empty() {
+            return;
+        }
+        for import in imports {
+            if import.kind == "use"
+                && let Some(alias) = &import.alias
+                && !self.names.contains_key(alias)
+                && let Some((_, original)) = import.specifier.rsplit_once("::")
+                && inline.contains(&(self.imported_module(alias), original))
+            {
+                self.aliases.insert(alias.clone(), original.to_owned());
+            }
+        }
+    }
+
+    /// Expand only the named binding, never every import of a forwarding module.
+    pub fn expand_reexports<'a>(&mut self, lookup: impl Fn(&str, &str) -> Option<&'a Reexports>) {
+        for (local, paths) in &mut self.names {
+            let original = self.aliases.get(local).map_or_else(
+                || local.rsplit("::").next().unwrap_or(local),
+                String::as_str,
+            );
+            let mut extra = Vec::new();
+            let mut alias = None;
+            for path in paths.iter() {
+                let Some(exports) = lookup(path, original) else {
+                    continue;
+                };
+                let Some(origins) = exports.get(original).or_else(|| exports.get("*")) else {
+                    continue;
+                };
+                for (name, target) in origins {
+                    if name != "*" && name != original {
+                        alias = Some(name.clone());
+                    }
+                    extra.push(target.clone());
+                }
+            }
+            if let Some(name) = alias {
+                self.aliases.insert(local.clone(), name);
+            }
+            self.files.extend(extra.iter().cloned());
+            paths.extend(extra);
+        }
     }
 
     pub fn original<'a>(&'a self, name: &'a str) -> &'a str {
         self.aliases.get(name).map_or(name, String::as_str)
+    }
+
+    pub fn call_name<'a>(&'a self, name: &'a str, qualifier: Option<&str>) -> &'a str {
+        match qualifier {
+            Some(prefix) => self
+                .aliases
+                .get(&format!("{prefix}::{name}"))
+                .map_or(name, String::as_str),
+            None => self.original(name),
+        }
     }
 
     pub fn aliases(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -124,6 +232,18 @@ impl Bindings {
         name: &str,
         qualifier: Option<&str>,
     ) -> Resolution {
+        if let Some(qualifier) = qualifier
+            && let Some(paths) = self.names.get(&format!("{qualifier}::{name}"))
+        {
+            if paths.contains(target) {
+                return Resolution::Bound;
+            }
+            // A known module wins over an unrelated crate's file of the same name.
+            // A bare root qualifier alone does not identify the defining module.
+            if source != target && !matches!(qualifier, "crate" | "self" | "super") {
+                return Resolution::Unrelated;
+            }
+        }
         let first = qualifier
             .and_then(|path| path.split("::").next())
             .unwrap_or(name);

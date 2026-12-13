@@ -1,6 +1,6 @@
 mod code_mask;
 
-use agyrs_core::lang::{FileLang, detect_file_lang};
+use agyrs_core::lang::{FileLang, detect_file_lang, symbol_name_eq};
 use agyrs_core::{AstAnalyzer, OutlineSymbol};
 use code_mask::{
     find_decl_member_in_span, find_first_non_keyword_ident, find_qualified_member_in_line,
@@ -135,6 +135,7 @@ fn ancestors_match_parent_rank(
 
 #[derive(Clone, Copy)]
 struct SymbolQuery<'a> {
+    lang: Option<FileLang>,
     top_level: Option<&'a str>,
     parent: Option<&'a str>,
     member: &'a str,
@@ -142,11 +143,12 @@ struct SymbolQuery<'a> {
 }
 
 impl<'a> SymbolQuery<'a> {
-    fn new(raw_target: &'a str) -> Self {
+    fn new(file: &Path, raw_target: &'a str) -> Self {
         let top_level = parse_top_level_target(raw_target);
         let (parent, member) =
             top_level.map_or_else(|| split_qualified_symbol(raw_target), |top| (None, top));
         Self {
+            lang: detect_file_lang(file),
             top_level,
             parent,
             member,
@@ -183,7 +185,7 @@ fn decl_kind_rank(kind: &str) -> u8 {
 fn match_symbol_rank(sym: &OutlineSymbol, ancestors: &[String], q: SymbolQuery<'_>) -> u8 {
     if let Some(top) = q.top_level {
         let hit = is_bare_top_level(ancestors, &sym.name)
-            && (sym.name == top || strip_generics(&sym.name) == top);
+            && (symbol_name_eq(q.lang, &sym.name, top) || strip_generics(&sym.name) == top);
         return if hit { decl_kind_rank(&sym.kind) } else { 0 };
     }
     if let Some(want_parent) = q.parent {
@@ -193,7 +195,7 @@ fn match_symbol_rank(sym: &OutlineSymbol, ancestors: &[String], q: SymbolQuery<'
         let (inline_parent, sym_member) = split_go_receiver_method(&sym.name)
             .map(|(r, m)| (Some(r), m))
             .unwrap_or_else(|| split_qualified_symbol(&sym.name));
-        return if sym_member == q.member {
+        return if symbol_name_eq(q.lang, sym_member, q.member) {
             ancestors_match_parent_rank(ancestors, inline_parent, want_parent)
         } else {
             0
@@ -201,7 +203,7 @@ fn match_symbol_rank(sym: &OutlineSymbol, ancestors: &[String], q: SymbolQuery<'
     }
     let short = q.raw_target.rsplit("::").next().unwrap_or(q.raw_target);
     let short = short.rsplit('.').next().unwrap_or(short);
-    let hit = sym.name == q.raw_target
+    let hit = symbol_name_eq(q.lang, &sym.name, q.raw_target)
         || sym.name == short
         || strip_generics(&sym.name) == short
         || split_go_receiver_method(&sym.name).is_some_and(|(_, m)| m == short)
@@ -250,8 +252,8 @@ fn collect_best_outline_matches(
     matches
 }
 
-pub(crate) fn has_definition(symbols: &[OutlineSymbol], target: &str) -> bool {
-    collect_best_outline_matches(symbols, SymbolQuery::new(target))
+pub(crate) fn has_definition(file: &Path, symbols: &[OutlineSymbol], target: &str) -> bool {
+    collect_best_outline_matches(symbols, SymbolQuery::new(file, target))
         .iter()
         .any(|item| decl_kind_rank(&item.kind) == 2)
 }
@@ -480,6 +482,26 @@ pub(crate) fn call_tokens(line: &str) -> impl Iterator<Item = (usize, &str)> {
     })
 }
 
+fn powershell_position<'a>(
+    source: &'a str,
+    index: usize,
+    byte: Option<usize>,
+    symbol: Option<&str>,
+) -> Result<Option<(usize, &'a str)>, String> {
+    let Some(sites) = agyrs_outline::powershell_sites(source, index) else {
+        return Ok(None);
+    };
+    let mut hits = sites.into_iter().filter(|(start, name)| {
+        symbol.is_none_or(|wanted| symbol_name_eq(Some(FileLang::PowerShell), wanted, name))
+            && byte.is_none_or(|column| (*start..*start + name.len()).contains(&column))
+    });
+    let first = hits.next();
+    if hits.next().is_some() {
+        return Err("Error: ambiguous command; specify 'character' or 'symbol'.".into());
+    }
+    Ok(first)
+}
+
 pub(crate) fn inspect_position(
     file: &Path,
     source: &str,
@@ -502,19 +524,10 @@ pub(crate) fn inspect_position(
                 "Error: 'character' must be a valid UTF-16 boundary on the requested line.".into(),
             );
         }
-        if agyrs_core::lang::detect_file_lang(file) == Some(agyrs_core::lang::FileLang::PowerShell)
-            && let Some(sites) = agyrs_outline::powershell_sites(source, index)
+        if detect_file_lang(file) == Some(FileLang::PowerShell)
+            && let Some((offset, name)) = powershell_position(source, index, byte, symbol)?
         {
-            let mut hits = sites.into_iter().filter(|(start, name)| {
-                symbol.is_none_or(|wanted| wanted.eq_ignore_ascii_case(name))
-                    && byte.is_none_or(|column| (*start..*start + name.len()).contains(&column))
-            });
-            if let Some((offset, name)) = hits.next() {
-                if hits.next().is_some() {
-                    return Err("Error: ambiguous command; specify 'character' or 'symbol'.".into());
-                }
-                return Ok(((index as u32, offset as u32), name.to_owned()));
-            }
+            return Ok(((index as u32, offset as u32), name.to_owned()));
         }
         let masked = masked_source(file, source);
         let code = &masked[index];
@@ -569,8 +582,14 @@ pub(crate) fn resolve_pos0(
             ));
         }
         let line_text = lines[line1 - 1];
-        let byte_col = if let Some(ch) = char_0based_utf16 {
-            utf16_col_to_byte_col(line_text, ch)
+        let byte = char_0based_utf16.map(|column| utf16_col_to_byte_col(line_text, column));
+        if detect_file_lang(file) == Some(FileLang::PowerShell)
+            && let Some((offset, name)) = powershell_position(content, line1 - 1, byte, symbol)?
+        {
+            return ok_pos(line1 - 1, offset, Some(name.to_owned()));
+        }
+        let byte_col = if let Some(byte) = byte {
+            byte
         } else if let Some(sym) = symbol {
             let masked = mask_non_code_lines(file, &lines, line1);
             let mline = &masked[line1 - 1];
@@ -600,16 +619,36 @@ pub(crate) fn resolve_pos0(
         "Error: provide either 1-based 'line' (with optional 0-based 'character') or 'symbol'."
             .to_string()
     })?;
-    let query = SymbolQuery::new(sym);
+    let query = SymbolQuery::new(file, sym);
     let (parent, member) = (query.parent, query.member);
     let ast_symbols = analyzer.extract_symbols_from_str(file, content);
     let matches = collect_best_outline_matches(&ast_symbols, query);
+    if matches.is_empty()
+        && query.lang == Some(FileLang::PowerShell)
+        && query.top_level.is_none()
+        && parent.is_none()
+        && let Some(graph) = analyzer.extract_call_graph(file, content)
+    {
+        let calls = graph.functions.iter().flat_map(|function| &function.calls);
+        if let Some(site) = calls
+            .chain(&graph.module_calls)
+            .filter(|site| symbol_name_eq(query.lang, &site.name, sym))
+            .min_by_key(|site| (site.line, site.byte_column0))
+        {
+            return ok_pos(site.line - 1, site.byte_column0, Some(site.name.clone()));
+        }
+    }
     let masked_lines = mask_non_code_lines(file, &lines, lines.len());
 
     if matches.len() > 1 {
         return Err(format_ambiguity_error(file, sym, member, &matches));
     }
     if let [only] = matches.as_slice() {
+        let member = if query.lang == Some(FileLang::PowerShell) {
+            &only.name
+        } else {
+            member
+        };
         let span_end = (only.decl_line + 4)
             .min(only.end_line.max(only.decl_line))
             .min(lines.len());
@@ -654,6 +693,20 @@ mod tests {
 
     fn parent_matches(container: &str, want_parent: &str) -> bool {
         parent_match_rank(container, want_parent) > 0
+    }
+
+    #[test]
+    fn powershell_position_keeps_call_columns_and_skips_noise() {
+        let file = Path::new("sync.ps1");
+        let src = "function Private:Get-Data { }\n& GET-DATA\n# Get-Data\n'Get-Data'\n";
+        let analyzer = TreeSitterAstAnalyzer;
+        let (pos, _) = resolve_pos0(file, src, None, None, Some("get-data"), &analyzer).unwrap();
+        assert_eq!(pos, (0, 9));
+        let (pos, _) = resolve_pos0(file, src, Some(2), None, Some("get-data"), &analyzer).unwrap();
+        assert_eq!(pos, (1, 2));
+        for line in [3, 4] {
+            assert!(inspect_position(file, src, Some(line), Some(3), None, &analyzer).is_err());
+        }
     }
 
     #[test]

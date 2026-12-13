@@ -388,11 +388,21 @@ impl Query {
                         score += 140;
                     }
                 }
+                let implementation =
+                    if (declared || plural && action) && coverage < self.terms.len() {
+                        declaration_context(&lines, index)
+                    } else {
+                        &[]
+                    };
                 (0..self.terms.len())
                     .filter(|&term| {
                         !(matches.matched(term)
                             || path_terms.matched(term)
-                            || parameter_key && self.labels[term] == "参数")
+                            || parameter_key && self.labels[term] == "参数"
+                            || implementation.iter().any(|line| {
+                                !line.trim_start().starts_with(['/', '#', '*'])
+                                    && self.terms.matches(line).matched(term)
+                            }))
                     })
                     .collect()
             } else {
@@ -532,7 +542,7 @@ fn indent_width(line: &str) -> usize {
 fn local_context<'a>(lines: &'a [&str], index: usize, declaration: bool) -> &'a [&'a str] {
     let (start, stop_indent) = if declaration {
         if lines[index].trim_end().ends_with(['}', ';']) {
-            return &[];
+            return &lines[index..=index];
         }
         (index, indent_width(lines[index]))
     } else {
@@ -552,6 +562,23 @@ fn local_context<'a>(lines: &'a [&str], index: usize, declaration: bool) -> &'a 
             || declaration_name(lines[i]).is_some()
     });
     &lines[start..stop.unwrap_or(end)]
+}
+
+// A one-line wrapper can delegate the action to a nearby implementation.
+// Require a call to its name before considering that declaration's body.
+fn declaration_context<'a>(lines: &'a [&str], index: usize) -> &'a [&'a str] {
+    let body = local_context(lines, index, true);
+    if let [_, call] = body
+        && !call.trim_start().starts_with(['/', '#'])
+        && let Some(helper) = (index.saturating_sub(32)..lines.len().min(index + 33)).find(|&i| {
+            i != index
+                && declaration_name(lines[i])
+                    .is_some_and(|name| !name.is_empty() && line_calls_symbol(call, name))
+        })
+    {
+        return local_context(lines, helper, true);
+    }
+    body
 }
 
 fn declaration_name(line: &str) -> Option<&str> {
