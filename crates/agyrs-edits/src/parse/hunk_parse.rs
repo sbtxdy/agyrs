@@ -488,7 +488,12 @@ pub(crate) fn parse_and_normalize_input_edits(
             );
         }
         if let Some(pointer) = config_path {
-            if has_symbol_op || has_patch_conflicting_hunks || active_flat_keys != ["replacement"] {
+            if has_symbol_op
+                || !symbol_edits.is_empty()
+                || ast.is_some()
+                || has_patch_conflicting_hunks
+                || active_flat_keys != ["replacement"]
+            {
                 entry_errors
                     .push("'config_path' requires only 'replacement' as its literal value".into());
             } else if let Some(Value::String(value)) = entry_obj.get("replacement") {

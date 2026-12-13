@@ -114,6 +114,13 @@ impl<'a> Document<'a> {
                     }
                     .ok_or(missing)?;
                 }
+                // An implicit dotted prefix spans the key token itself.
+                if value
+                    .as_inline_table()
+                    .is_some_and(toml_edit::InlineTable::is_dotted)
+                {
+                    return Err(missing);
+                }
                 value
                     .as_value()
                     .and_then(toml_edit::Value::span)

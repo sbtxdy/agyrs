@@ -190,6 +190,54 @@ async fn config_path_replaces_only_selected_value_and_preserves_comments_and_enc
 }
 
 #[tokio::test]
+async fn config_path_rejects_implicit_toml_keys_but_edits_values_under_them() {
+    let dir = TestDir::new("config-dotted");
+    let path = dir.path().join("file.toml");
+    let source = "server = { host.name = \"localhost\", host.port = 443 } # keep\n";
+    fs::write(&path, source).unwrap();
+    let mut request = json!({"edits":[{"path":"file.toml","config_path":"/server/host"}]});
+    for literal in ["123", "\"api\"", "true"] {
+        request["edits"][0]["replacement"] = json!(literal);
+        let out = apply(&dir, request.clone()).await;
+        assert!(
+            out.is_error && out.text.contains("existing value"),
+            "{}",
+            out.text
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    }
+    request["edits"][0]["config_path"] = json!("/server/host/name");
+    request["edits"][0]["replacement"] = json!("\"api\"");
+    let out = apply(&dir, request).await;
+    assert!(!out.is_error, "{}", out.text);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        source.replace("localhost", "api")
+    );
+}
+
+#[tokio::test]
+async fn config_path_rejects_structural_and_symbol_edits_in_the_same_entry() {
+    let dir = TestDir::new("config-exclusive");
+    for (key, value) in [
+        ("symbol_edits", json!([{"delete_symbol":"name"}])),
+        (
+            "ast",
+            json!({"language":"typescript","pattern":"name","replacement":"other"}),
+        ),
+    ] {
+        let mut edit = json!({"path":"file.toml","config_path":"/name","replacement":"7"});
+        edit[key] = value;
+        let out = apply(&dir, json!({"edits":[edit]})).await;
+        assert!(
+            out.is_error && out.text.contains("'config_path' requires only"),
+            "{}",
+            out.text
+        );
+    }
+}
+
+#[tokio::test]
 async fn failed_commit_does_not_consume_the_first_write_mark() {
     let dir = TestDir::new("retry-auto-mark");
     let path = dir.path().join("file.txt");
