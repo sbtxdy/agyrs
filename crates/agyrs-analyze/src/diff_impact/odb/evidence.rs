@@ -127,9 +127,10 @@ fn head_tree(root: &Path, expired: &dyn Fn() -> bool) -> Option<HeadTree> {
 }
 
 pub fn capture_worktree_evidence(root: &Path, cancelled: &dyn Fn() -> bool) -> WorktreeEvidence {
+    let root = canonicalize_best_effort(root);
     let deadline = Instant::now() + Duration::from_millis(750);
     let expired = || cancelled() || Instant::now() >= deadline;
-    let mut head = head_tree(root, &expired);
+    let mut head = head_tree(&root, &expired);
     let mut result = WorktreeEvidence {
         head: head.as_ref().map(|tree| tree.commit.to_string()),
         excluded_tracked: head.as_ref().is_some_and(|tree| tree.excluded),
@@ -147,7 +148,7 @@ pub fn capture_worktree_evidence(root: &Path, cancelled: &dyn Fn() -> bool) -> W
                 .map(|ancestor| root.join(ancestor))
         })
         .collect::<BTreeSet<_>>();
-    let walk = walk_snapshot(root, MAX_DEPTH, hidden);
+    let walk = walk_snapshot(&root, MAX_DEPTH, hidden);
     for item in walk {
         if expired() || result.files.len() >= MAX_FILES || budget == 0 {
             result.partial = true;
@@ -164,7 +165,7 @@ pub fn capture_worktree_evidence(root: &Path, cancelled: &dyn Fn() -> bool) -> W
             continue;
         }
         let limit = budget.min(MAX_AST_FILE_BYTES);
-        let Some((relative, bytes)) = read_snapshot_file(root, entry.path(), limit) else {
+        let Some((relative, bytes)) = read_snapshot_file(&root, entry.path(), limit) else {
             result.partial = true;
             continue;
         };
@@ -198,7 +199,7 @@ pub fn capture_worktree_evidence(root: &Path, cancelled: &dyn Fn() -> bool) -> W
                 break;
             }
             let path = root.join(&relative);
-            if canonicalize_best_effort(&path).starts_with(root)
+            if canonicalize_best_effort(&path).starts_with(&root)
                 && fs::symlink_metadata(path)
                     .is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
             {
@@ -273,5 +274,18 @@ mod tests {
         assert_eq!(mark.files.len(), 1);
         let cancelled = capture_worktree_evidence(dir.path(), &|| true);
         assert!(cancelled.partial && cancelled.files.is_empty());
+    }
+
+    #[test]
+    fn worktree_evidence_canonicalizes_non_canonical_root() {
+        let dir = TempDirGuard::new("changes-non-canonical");
+        dir.write("nested/keep.txt", "nested");
+        dir.write("small", "ok");
+        let aliased_root = dir.path().join("nested").join("..");
+        let mark = capture_worktree_evidence(&aliased_root, &|| false);
+        assert!(!mark.partial && mark.head.is_none());
+        assert_eq!(mark.files.len(), 2);
+        assert!(mark.files.contains_key("small"));
+        assert!(mark.files.contains_key("nested/keep.txt"));
     }
 }

@@ -496,7 +496,7 @@ async fn cold_scan_seeds_handle_fingerprint_before_concurrent_disk_write_and_nev
 
     impl AstAnalyzer for MutatingColdAnalyzer {
         fn is_supported_path(&self, path: &Path) -> bool {
-            if path == self.target_abs
+            if canonicalize_best_effort(path) == self.target_abs
                 && self
                     .mutated
                     .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)

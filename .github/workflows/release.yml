@@ -109,7 +109,7 @@ jobs:
             Compress-Archive -LiteralPath $env:PKG_DIR -DestinationPath $zipPath -Force
             $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
             $zipName = [System.IO.Path]::GetFileName($zipPath)
-            $sumFile = Join-Path (Split-Path -LiteralPath $zipPath -Parent) "SHA256SUMS.txt"
+            $sumFile = Join-Path ([System.IO.Path]::GetDirectoryName($zipPath)) "SHA256SUMS.txt"
             [System.IO.File]::WriteAllText($sumFile, "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
           '
           pwsh -NoProfile -File scripts/verify-release.ps1 -PackageDir "$PKG_DIR" -ChecksumsFile "dist/SHA256SUMS.txt" -ExpectedVersion "$RELEASE_TAG"
