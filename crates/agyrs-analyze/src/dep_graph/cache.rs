@@ -96,10 +96,11 @@ pub(super) fn execute_cached(
                     .map(|f| f.rel_posix.clone())
                     .collect();
                 if matches.is_empty() && !dir_rel.is_empty() {
-                    let dir_walk = walk_repo_files(canon, &opts.root, 1, opts.deadline, |p, _| {
-                        is_dep_graph_source_path(p, ast_analyzer)
-                            && (!opts.exclude_tests || !is_test_path(p))
-                    });
+                    let dir_walk =
+                        walk_repo_files(canon, &opts.root, 1, opts.deadline, |p, rel| {
+                            is_dep_graph_source_path(p, ast_analyzer)
+                                && (!opts.exclude_tests || !is_test_path(Path::new(rel)))
+                        });
                     if !dir_walk.files.is_empty() || dir_walk.truncated {
                         *outside_catalog = true;
                         return (

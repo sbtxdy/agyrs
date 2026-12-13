@@ -1109,4 +1109,61 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn fuzzy_single_file_exclude_tests_ignores_ancestor_tests_dir() {
+        let base =
+            std::env::temp_dir().join(format!("agyrs-fuzzy-ancestor-tests-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let cwd = base.join("tests").join("my-repo");
+        let src = cwd.join("src");
+        std::fs::create_dir_all(&src).expect("mkdir src");
+        let prod_file = src.join("engine.rs");
+        let test_file = src.join("engine_test.rs");
+        std::fs::write(&prod_file, "pub fn ok() {}\n").expect("write prod");
+        std::fs::write(&test_file, "#[test] fn t() {}\n").expect("write test");
+
+        let budget = QueryBudget::from_timeout_secs(5);
+        let search = FuzzyFileSearch {
+            pattern: "engine",
+            path: None,
+            include_ignored: false,
+            max_depth: None,
+            max_results: 10,
+        };
+        let prod_meta = prod_file.metadata().expect("prod meta");
+        let prod_out = search
+            .run_with_resolved(&FuzzyResolveOptions {
+                base_cwd: &cwd,
+                root: &prod_file,
+                meta: &prod_meta,
+                glob: None,
+                file_type: None,
+                exclude_tests: true,
+                max_line_chars: DEFAULT_MAX_LINE_CHARS,
+                budget: &budget,
+            })
+            .expect("fuzzy prod");
+        assert!(
+            prod_out.contains("src/engine.rs"),
+            "ancestor tests/ dir above cwd must not exclude prod file: {prod_out}"
+        );
+
+        let test_meta = test_file.metadata().expect("test meta");
+        let test_out = search
+            .run_with_resolved(&FuzzyResolveOptions {
+                base_cwd: &cwd,
+                root: &test_file,
+                meta: &test_meta,
+                glob: None,
+                file_type: None,
+                exclude_tests: true,
+                max_line_chars: DEFAULT_MAX_LINE_CHARS,
+                budget: &budget,
+            })
+            .expect("fuzzy test");
+        assert_eq!(test_out, "(no files matched)");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

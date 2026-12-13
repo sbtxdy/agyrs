@@ -1,7 +1,8 @@
 use crate::types::{LspDetectedServer, LspError};
 use agyrs_core::mcp_proto::{ContentLengthFrame, read_content_length_frame};
 use agyrs_core::paths::{
-    canonicalize_best_effort, file_uri_to_path, path_to_file_uri, to_posix_path,
+    canonicalize_best_effort, file_uri_to_path, path_to_file_uri, strip_windows_verbatim,
+    to_posix_path,
 };
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -581,14 +582,14 @@ impl LspTransport {
     }
 }
 
-fn normalize_uri_key(raw: &str) -> String {
+pub(crate) fn normalize_uri_key(raw: &str) -> String {
     normalize_uri_key_for_platform(raw, cfg!(windows))
 }
 
 fn normalize_uri_key_for_platform(raw: &str, case_insensitive: bool) -> String {
     if let Some(path) = file_uri_to_path(raw) {
         let normalized = if let (Some(parent), Some(leaf)) = (path.parent(), path.file_name()) {
-            let canon_parent = canonicalize_best_effort(parent);
+            let canon_parent = strip_windows_verbatim(canonicalize_best_effort(parent));
             let parent_norm = to_posix_path(&canon_parent.to_string_lossy());
             let leaf_str = leaf.to_string_lossy();
             if parent_norm.ends_with('/') {
@@ -597,7 +598,7 @@ fn normalize_uri_key_for_platform(raw: &str, case_insensitive: bool) -> String {
                 format!("{parent_norm}/{leaf_str}")
             }
         } else {
-            let canon = canonicalize_best_effort(&path);
+            let canon = strip_windows_verbatim(canonicalize_best_effort(&path));
             to_posix_path(&canon.to_string_lossy())
         };
         return if case_insensitive {

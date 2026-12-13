@@ -36,7 +36,7 @@ pub(super) fn fallback_error(msg: &str) -> Value {
 }
 
 fn unavailable_tool(name: &str) -> Value {
-    if matches!(name, "apply_edits" | "rename_symbol" | "code_actions") {
+    if crate::protocol::is_file_write_tool(name) {
         protocol_error(&format!("{name} is disabled on this host. [effects: none]"))
     } else {
         fallback_error(&format!("Tool '{name}' is disabled on host server"))
@@ -467,7 +467,7 @@ pub(crate) async fn handle_ipc_connection_with_session_hook<S>(
             return;
         }
         let can_apply = match requested_tool {
-            Some(tool @ ("code_actions" | "rename_symbol")) => server.has_tool(tool),
+            Some(tool) if crate::protocol::is_file_write_tool(tool) => server.has_tool(tool),
             _ => server.has_tool("apply_edits"),
         };
         if write_ndjson_value(

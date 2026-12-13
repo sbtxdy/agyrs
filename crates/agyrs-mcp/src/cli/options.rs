@@ -637,6 +637,24 @@ pub(crate) async fn try_forward_request(
     try_forward_cli_ipc(tool, payload.as_object_mut()?, cwd, config, false).await
 }
 
+pub(crate) fn has_write_dir_policy_flags(
+    has_ro_dirs: bool,
+    has_writable_dirs: bool,
+    allow_outside_cwd: bool,
+) -> bool {
+    has_ro_dirs || has_writable_dirs || allow_outside_cwd
+}
+
+/// Returns true when process-local write directory policy env vars require bypassing resident IPC
+/// so the CLI evaluates its own directory restrictions locally.
+pub(crate) fn has_env_write_dir_policy() -> bool {
+    has_write_dir_policy_flags(
+        std::env::var_os(agyrs_edits::ENV_READ_ONLY_DIRS).is_some_and(|v| !v.is_empty()),
+        std::env::var_os(agyrs_edits::ENV_WRITABLE_DIRS).is_some_and(|v| !v.is_empty()),
+        agyrs_edits::is_outside_cwd_write_allowed(),
+    )
+}
+
 pub(crate) async fn try_forward_cli_ipc(
     tool: &str,
     payload: &mut Map<String, Value>,
@@ -1134,5 +1152,13 @@ mod tests {
             cfg.workspace_engine.is_none(),
             "one-shot CLI must never implicitly attach a resident WorkspaceEngine"
         );
+    }
+
+    #[test]
+    fn write_dir_policy_bypass_triggers_on_any_ro_writable_or_outside_cwd_flag() {
+        assert!(!super::has_write_dir_policy_flags(false, false, false));
+        assert!(super::has_write_dir_policy_flags(true, false, false));
+        assert!(super::has_write_dir_policy_flags(false, true, false));
+        assert!(super::has_write_dir_policy_flags(false, false, true));
     }
 }

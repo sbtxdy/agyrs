@@ -1618,3 +1618,52 @@ async fn dep_graph_watcher_active_depth1_deps_prunes_deleted_target_file() {
         after_del.text
     );
 }
+
+#[tokio::test]
+async fn dep_graph_exclude_tests_ignores_ancestor_tests_dir_outside_catalog() {
+    let outer = TempDirGuard::new("dep-graph-ancestor-tests");
+    let repo_dir = outer.path().join("tests").join("my-app");
+    std::fs::create_dir_all(repo_dir.join("src")).expect("mkdir src");
+    std::fs::create_dir_all(repo_dir.join("extra")).expect("mkdir extra");
+    std::fs::write(repo_dir.join(".gitignore"), "extra/\n").expect("write gitignore");
+    std::fs::write(repo_dir.join("src/lib.rs"), "pub fn root() {}\n").expect("write lib");
+    std::fs::write(
+        repo_dir.join("extra/helper.ts"),
+        "export const helper = 1;\n",
+    )
+    .expect("write helper");
+    std::fs::write(
+        repo_dir.join("extra/app.ts"),
+        "import { helper } from './helper';\nexport const app = helper;\n",
+    )
+    .expect("write app");
+    std::fs::write(
+        repo_dir.join("extra/app.test.ts"),
+        "import { app } from './app';\nexport const t = app;\n",
+    )
+    .expect("write app.test");
+    run_git_sync(&repo_dir, &["init", "-q"]);
+
+    let engine = agyrs_core::workspace::WorkspaceEngine::global();
+    let repo = engine.get_or_create_repo(&repo_dir);
+    repo.sync_if_needed(true);
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+    let out = run_dep_graph(
+        json!({ "paths": ["extra"], "direction": "deps", "exclude_tests": true }),
+        &repo_dir,
+        cfg,
+        analyzer,
+    )
+    .await;
+    assert!(
+        !out.is_error && out.text.contains("extra/app.ts") && out.text.contains("extra/helper.ts"),
+        "ancestor tests/ dir must not drop outside-catalog production files:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("extra/app.test.ts"),
+        "actual test file must still be excluded:\n{}",
+        out.text
+    );
+}

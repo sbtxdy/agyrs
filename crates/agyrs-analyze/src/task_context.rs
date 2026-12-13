@@ -127,7 +127,11 @@ impl Context<'_> {
     }
 
     fn owner(&mut self, path: &Path, line: usize) -> Option<Owner> {
-        let external_test = is_test_path(path.strip_prefix(self.root).unwrap_or(path));
+        let external_test = rel_posix_under(self.root, path)
+            .as_deref()
+            .map(Path::new)
+            .or_else(|| path.file_name().map(Path::new))
+            .is_some_and(is_test_path);
         let source = self.source(path)?;
         let (symbol, method) = enclosing(&source.symbols, line)?;
         let test = external_test

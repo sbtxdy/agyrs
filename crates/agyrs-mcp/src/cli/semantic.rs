@@ -86,13 +86,7 @@ pub(super) async fn run(
     super::options::validate_lsp_budget(&payload)?;
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let cfg = common.runtime_config();
-    let has_local_policy = !inspect
-        && [
-            agyrs_edits::ENV_READ_ONLY_DIRS,
-            agyrs_edits::ENV_WRITABLE_DIRS,
-        ]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()));
+    let has_local_policy = !inspect && super::options::has_env_write_dir_policy();
     if !has_local_policy
         && let Some(out) = try_forward_cli_ipc(tool, &mut payload, &cwd, &cfg, common.no_ipc).await
     {

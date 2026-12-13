@@ -861,7 +861,7 @@ pub fn rejected_before_dispatch(
     message: String,
 ) -> ToolOutput {
     let output = ToolOutput::err(message);
-    if matches!(name, "apply_edits" | "rename_symbol" | "code_actions") {
+    if crate::protocol::is_file_write_tool(name) {
         let verify = ["verify", "verify_cwd"]
             .iter()
             .any(|key| args.get(*key).is_some_and(|value| !value.is_null()));
@@ -1309,5 +1309,42 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_write_tool_and_ipc_forwardable_catalogs_stay_in_lockstep() {
+        let mut expected_ipc: Vec<&str> = TOOL_SPECS
+            .iter()
+            .map(|spec| spec.name)
+            .chain(IPC_ONLY_CODE_TOOL_SPECS.iter().map(|spec| spec.name))
+            .collect();
+        expected_ipc.sort_unstable();
+        let mut actual_ipc: Vec<&str> = crate::ipc::IPC_FORWARDABLE_TOOLS.to_vec();
+        actual_ipc.sort_unstable();
+        assert_eq!(actual_ipc, expected_ipc);
+
+        let mut expected_file_writes: Vec<&str> = TOOL_SPECS
+            .iter()
+            .filter(|spec| !spec.read_only && spec.name != "checkpoint")
+            .map(|spec| spec.name)
+            .collect();
+        expected_file_writes.sort_unstable();
+        let mut actual_file_writes: Vec<&str> = crate::protocol::FILE_WRITE_TOOLS.to_vec();
+        actual_file_writes.sort_unstable();
+        assert_eq!(actual_file_writes, expected_file_writes);
+
+        for spec in TOOL_SPECS {
+            let expected = !spec.read_only && spec.name != "checkpoint";
+            assert_eq!(
+                crate::protocol::is_file_write_tool(spec.name),
+                expected,
+                "tool={} read_only={}",
+                spec.name,
+                spec.read_only
+            );
+        }
+        assert!(!crate::protocol::is_file_write_tool("checkpoint"));
+        assert!(!crate::protocol::is_file_write_tool("batch_search"));
+        assert!(!crate::protocol::is_file_write_tool("unknown_tool"));
     }
 }

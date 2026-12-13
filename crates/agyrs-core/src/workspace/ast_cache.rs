@@ -943,4 +943,51 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    mod ast_cache_key_proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 64,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_ast_cache_keys_agree_across_long_paths_verbatim_slashes_and_case(
+                drive in prop_oneof![Just('C'), Just('c'), Just('D'), Just('d')],
+                segs in proptest::collection::vec("[A-Za-z][A-Za-z0-9_-]{8,16}", 10..18),
+                leaf in "[A-Za-z][A-Za-z0-9_-]{4,12}",
+            ) {
+                if !cfg!(windows) {
+                    return Ok(());
+                }
+                let joined_bs = segs.join("\\");
+                let joined_fs = segs.join("/");
+                let plain = PathBuf::from(format!("{drive}:\\{joined_bs}\\{leaf}.rs"));
+                let verbatim = PathBuf::from(format!(r"\\?\{drive}:\{joined_bs}\{leaf}.rs"));
+                let flipped_slash_case = PathBuf::from(format!(
+                    "{}:/{}/{}.RS",
+                    drive.to_ascii_lowercase(),
+                    joined_fs.to_ascii_uppercase(),
+                    leaf.to_ascii_uppercase()
+                ));
+                let with_dotdot = PathBuf::from(format!(
+                    "{drive}:\\{joined_bs}\\detour\\..\\{leaf}.rs"
+                ));
+
+                let k_plain = lexical_ast_cache_key(&plain);
+                let k_verbatim = lexical_ast_cache_key(&verbatim);
+                let k_flipped = lexical_ast_cache_key(&flipped_slash_case);
+                let k_dotdot = lexical_ast_cache_key(&with_dotdot);
+
+                prop_assert_eq!(&k_plain, &k_verbatim);
+                prop_assert_eq!(&k_plain, &k_flipped);
+                prop_assert_eq!(&k_plain, &k_dotdot);
+                prop_assert_eq!(lexical_ast_cache_key(&k_plain), k_plain);
+            }
+        }
+    }
 }

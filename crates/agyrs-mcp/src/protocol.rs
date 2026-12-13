@@ -31,6 +31,15 @@ use tokio_util::sync::CancellationToken;
 pub const SERVER_NAME: &str = "agyrs";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Single source of truth for direct file-mutating MCP tools governed by timeout grace,
+/// `[effects: none]` rejection wrapping, and IPC `can_apply` / non-idempotent write gates.
+/// Kept in strict lockstep with `TOOL_SPECS` (`!read_only && name != "checkpoint"`).
+pub(crate) const FILE_WRITE_TOOLS: &[&str] = &["apply_edits", "rename_symbol", "code_actions"];
+
+pub fn is_file_write_tool(name: &str) -> bool {
+    FILE_WRITE_TOOLS.contains(&name)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ToolCallOverrides {
     pub mcp_response: bool,
@@ -294,10 +303,7 @@ impl CodeTools {
         let elapsed = overrides
             .entered_at
             .map_or(Duration::ZERO, |start| start.elapsed());
-        if matches!(
-            tool.name.as_str(),
-            "apply_edits" | "rename_symbol" | "code_actions"
-        ) {
+        if is_file_write_tool(tool.name.as_str()) {
             let mut call = overrides;
             let cancel = call.cancel.get_or_insert_default().clone();
             let future = (tool.handler)(args, default_root, call);
@@ -656,10 +662,7 @@ impl McpHandler for McpServer {
     }
 
     fn report_cancelled_tool(&self, name: &str) -> bool {
-        matches!(
-            name,
-            "apply_edits" | "checkpoint" | "rename_symbol" | "code_actions"
-        )
+        is_file_write_tool(name) || name == "checkpoint"
     }
 
     fn call_tool(

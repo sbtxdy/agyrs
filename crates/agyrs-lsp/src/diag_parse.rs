@@ -5,7 +5,9 @@ use crate::types::{LspDiagnostic, LspDiagnosticRelated, LspDiagnosticSeverity, L
 use agyrs_core::encoding::{
     BoundedTextReadWithMeta, RequestedEncoding, read_text_file_bounded_auto_gb_with_meta,
 };
-use agyrs_core::paths::{canonicalize_best_effort, file_uri_to_path, to_posix_path};
+use agyrs_core::paths::{
+    canonicalize_best_effort, file_uri_to_path, strip_windows_verbatim, to_posix_path,
+};
 use serde_json::Value;
 use std::collections::{HashMap, hash_map::Entry};
 use std::path::{Path, PathBuf};
@@ -21,7 +23,8 @@ pub(crate) fn parse_pos(val: Option<&Value>) -> Option<(u32, u32)> {
 }
 
 fn diag_path_key(path: &Path) -> String {
-    let posix = to_posix_path(&canonicalize_best_effort(path).to_string_lossy());
+    let canon = strip_windows_verbatim(canonicalize_best_effort(path));
+    let posix = to_posix_path(&canon.to_string_lossy());
     if cfg!(windows) {
         return posix.to_ascii_lowercase();
     }
@@ -595,6 +598,102 @@ mod tests {
             prop_assert_eq!(&idem_self, &merged);
             let idem_empty = merge_and_dedup_diagnostics(merged.clone(), Vec::new());
             prop_assert_eq!(&idem_empty, &merged);
+        }
+
+        #[test]
+        fn prop_windows_path_keys_agree_across_open_doc_diag_and_uri(
+            drive in prop_oneof![Just('C'), Just('c'), Just('D'), Just('d')],
+            dirs in proptest::collection::vec("[A-Za-z0-9 _+-]{1,10}", 1..4),
+            stem in "[A-Za-z0-9 _+-]{1,10}",
+            ext in prop_oneof![Just("rs"), Just("ts"), Just("TSX"), Just("Py")],
+            use_backslash in any::<bool>(),
+            verbatim in any::<bool>(),
+        ) {
+            if !cfg!(windows) {
+                return Ok(());
+            }
+            let sep = if use_backslash { "\\" } else { "/" };
+            let clean_dirs: Vec<String> = dirs
+                .into_iter()
+                .map(|d| d.trim().to_string())
+                .filter(|d| !d.is_empty() && d != "." && d != "..")
+                .collect();
+            let clean_stem = stem.trim();
+            prop_assume!(!clean_dirs.is_empty() && !clean_stem.is_empty());
+
+            let tail = format!("{}{sep}{clean_stem}.{ext}", clean_dirs.join(sep));
+            let base_str = if verbatim {
+                format!(r"\\?\{drive}:\{}", tail.replace('/', "\\"))
+            } else {
+                format!("{drive}:{sep}{tail}")
+            };
+            let flipped_drive = if drive.is_ascii_uppercase() {
+                drive.to_ascii_lowercase()
+            } else {
+                drive.to_ascii_uppercase()
+            };
+            let alt_str = format!(
+                "{flipped_drive}:/{}",
+                tail.replace('\\', "/").to_ascii_uppercase()
+            );
+
+            let p1 = PathBuf::from(&base_str);
+            let p2 = PathBuf::from(&alt_str);
+            let canon1 = agyrs_core::paths::canonicalize_best_effort(&p1);
+            let k_diag_1 = diag_path_key(&p1);
+            let k_diag_2 = diag_path_key(&p2);
+            let k_open_raw = crate::client::open_doc_key(&p1);
+            let k_open_1 = crate::client::open_doc_key(&canon1);
+            let uri_1 = agyrs_core::paths::path_to_file_uri(&p1);
+            let uri_2 = agyrs_core::paths::path_to_file_uri(&p2);
+            prop_assume!(uri_1.is_some() && uri_2.is_some());
+            let k_uri_1 = crate::transport::normalize_uri_key(uri_1.as_deref().unwrap_or_default());
+            let k_uri_2 = crate::transport::normalize_uri_key(uri_2.as_deref().unwrap_or_default());
+
+            prop_assert_eq!(&k_diag_1, &k_diag_2);
+            prop_assert_eq!(&k_open_raw, &k_diag_1);
+            prop_assert_eq!(&k_open_1, &k_diag_1);
+            prop_assert_eq!(&k_uri_1, &k_diag_1);
+            prop_assert_eq!(&k_uri_2, &k_diag_1);
+        }
+
+        #[test]
+        fn prop_windows_long_path_boundary_keys_agree_across_open_doc_diag_and_uri(
+            drive in prop_oneof![Just('C'), Just('c'), Just('D'), Just('d')],
+            seg in "[A-Za-z][A-Za-z0-9_-]{14,18}",
+            leaf in "[A-Za-z][A-Za-z0-9_-]{14,24}",
+        ) {
+            if !cfg!(windows) {
+                return Ok(());
+            }
+            // Build a path where parent is < 240 UTF-16 units while full path crosses >= 240.
+            let mut parent = format!("{drive}:");
+            while parent.len() + seg.len() + 1 < 236 {
+                parent.push('\\');
+                parent.push_str(&seg);
+            }
+            let full = format!("{parent}\\{leaf}.rs");
+            prop_assume!(parent.len() < 240 && full.len() >= 240);
+
+            let plain = PathBuf::from(&full);
+            let verbatim = PathBuf::from(format!(r"\\?\{full}"));
+            let k_diag_plain = diag_path_key(&plain);
+            let k_diag_verbatim = diag_path_key(&verbatim);
+            let k_open_plain = crate::client::open_doc_key(&plain);
+            let k_open_verbatim = crate::client::open_doc_key(&verbatim);
+            let uri_plain = agyrs_core::paths::path_to_file_uri(&plain);
+            let uri_verbatim = agyrs_core::paths::path_to_file_uri(&verbatim);
+            prop_assume!(uri_plain.is_some() && uri_verbatim.is_some());
+            let k_uri_plain =
+                crate::transport::normalize_uri_key(uri_plain.as_deref().unwrap_or_default());
+            let k_uri_verbatim =
+                crate::transport::normalize_uri_key(uri_verbatim.as_deref().unwrap_or_default());
+
+            prop_assert_eq!(&k_diag_plain, &k_diag_verbatim);
+            prop_assert_eq!(&k_open_plain, &k_diag_plain);
+            prop_assert_eq!(&k_open_verbatim, &k_diag_plain);
+            prop_assert_eq!(&k_uri_plain, &k_diag_plain);
+            prop_assert_eq!(&k_uri_verbatim, &k_diag_plain);
         }
     }
 }

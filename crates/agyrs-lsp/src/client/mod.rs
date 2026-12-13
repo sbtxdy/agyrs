@@ -14,7 +14,10 @@ use crate::types::{LspDetectedServer, LspError, LspLocation, LspRenamePlan};
 use agyrs_core::encoding::{
     BoundedTextReadWithMeta, RequestedEncoding, read_text_file_bounded_auto_gb_with_meta,
 };
-use agyrs_core::paths::{canonicalize_best_effort, path_to_file_uri, to_posix_path};
+use agyrs_core::paths::{
+    canonicalize_best_effort, normalize_lexical, path_to_file_uri, strip_windows_verbatim,
+    to_posix_path,
+};
 use agyrs_core::rev::content_rev;
 use agyrs_core::workspace::FileFingerprint;
 use parking_lot::Mutex;
@@ -35,8 +38,10 @@ struct WorkspaceChangeMark {
     diag_seq: u64,
 }
 
-fn open_doc_key(path: &Path) -> String {
-    let posix = to_posix_path(&path.to_string_lossy());
+pub(crate) fn open_doc_key(path: &Path) -> String {
+    let stripped = strip_windows_verbatim(path.to_path_buf());
+    let normalized = normalize_lexical(&stripped);
+    let posix = to_posix_path(&normalized.to_string_lossy());
     if cfg!(windows) {
         posix.to_ascii_lowercase()
     } else {

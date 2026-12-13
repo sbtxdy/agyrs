@@ -47,15 +47,33 @@ pub fn find_git_root(dir: &Path) -> Option<PathBuf> {
 /// Computes a root-relative POSIX path if `target` lies inside `root`.
 /// Handles Windows drive-letter and case-insensitive prefix differences on UTF-8 boundaries.
 pub fn rel_posix_under(root: &Path, target: &Path) -> Option<String> {
+    let root_buf;
+    let root = if root.to_string_lossy().starts_with(r"\\?\") {
+        root_buf = strip_windows_verbatim(root.to_path_buf());
+        root_buf.as_path()
+    } else {
+        root
+    };
+    let target_buf;
+    let target = if target.to_string_lossy().starts_with(r"\\?\") {
+        target_buf = strip_windows_verbatim(target.to_path_buf());
+        target_buf.as_path()
+    } else {
+        target
+    };
     let normalized_root;
     let normalized_target;
-    let root = if root.components().any(|part| part == Component::ParentDir) {
+    let needs_norm = |p: &Path| {
+        p.components()
+            .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    };
+    let root = if needs_norm(root) {
         normalized_root = normalize_lexical(root);
         &normalized_root
     } else {
         root
     };
-    let target = if target.components().any(|part| part == Component::ParentDir) {
+    let target = if needs_norm(target) {
         normalized_target = normalize_lexical(target);
         &normalized_target
     } else {
@@ -1525,6 +1543,67 @@ mod tests {
                 None,
                 "expected percent_decode_uri_path to reject {rejected:?}"
             );
+        }
+    }
+
+    mod path_key_proptests {
+        use super::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig {
+                cases: 64,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            })]
+
+            #[test]
+            fn prop_rel_posix_under_collapses_dotdot_and_ignores_windows_case_and_verbatim(
+                drive in prop_oneof![Just('C'), Just('c'), Just('D'), Just('d')],
+                root_seg in "[A-Za-z][A-Za-z0-9_-]{1,8}",
+                sub_segs in proptest::collection::vec("[A-Za-z][A-Za-z0-9_-]{1,8}", 1..4),
+                detour in "[A-Za-z][A-Za-z0-9_-]{1,8}",
+                file_stem in "[A-Za-z][A-Za-z0-9_-]{1,8}",
+                verbatim_base in any::<bool>(),
+                verbatim_target in any::<bool>(),
+            ) {
+                if !cfg!(windows) {
+                    return Ok(());
+                }
+                let base_plain = format!("{drive}:\\{root_seg}");
+                let base = PathBuf::from(if verbatim_base {
+                    format!(r"\\?\{base_plain}")
+                } else {
+                    base_plain
+                });
+                let expected_rel = format!("{}/{file_stem}.rs", sub_segs.join("/"));
+                let alt_drive = if drive.is_ascii_uppercase() {
+                    drive.to_ascii_lowercase()
+                } else {
+                    drive.to_ascii_uppercase()
+                };
+                let messy_tail = format!(
+                    "{}\\{detour}\\..\\{file_stem}.rs",
+                    sub_segs.join("\\")
+                );
+                let target = PathBuf::from(if verbatim_target {
+                    format!(r"\\?\{alt_drive}:\{}\{}", root_seg.to_ascii_uppercase(), messy_tail)
+                } else {
+                    format!(
+                        "{alt_drive}:/{}/{}",
+                        root_seg.to_ascii_lowercase(),
+                        messy_tail.replace('\\', "/")
+                    )
+                });
+                let rel = rel_posix_under(&base, &target);
+                prop_assert_eq!(rel.as_deref(), Some(expected_rel.as_str()));
+
+                let escaped = PathBuf::from(if verbatim_target {
+                    format!(r"\\?\{alt_drive}:\{}\sub\..\..\outside.rs", root_seg.to_ascii_uppercase())
+                } else {
+                    format!("{alt_drive}:/{}/sub/../../outside.rs", root_seg.to_ascii_lowercase())
+                });
+                prop_assert_eq!(rel_posix_under(&base, &escaped), None);
+            }
         }
     }
 }
