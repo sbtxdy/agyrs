@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "agyrs-analyze"
-version = "4.1.0"
+version = "5.0.0"
 dependencies = [
  "agyrs-core",
  "agyrs-outline",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-app"
-version = "4.1.0"
+version = "5.0.0"
 dependencies = [
  "agyrs-core",
  "agyrs-edits",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-core"
-version = "4.1.0"
+version = "5.0.0"
 dependencies = [
  "encoding_rs",
  "futures-util",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-edits"
-version = "4.1.0"
+version = "5.0.0"
 dependencies = [
  "agyrs-core",
  "agyrs-outline",
@@ -82,7 +82,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-lsp"
-version = "4.1.0"
+version = "5.0.0"
 dependencies = [
  "agyrs-core",
  "parking_lot 0.13.0",
@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-mcp"
-version = "4.1.0"
+version = "5.0.0"
 dependencies = [
  "agyrs-analyze",
  "agyrs-core",
@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-outline"
-version = "4.1.0"
+version = "5.0.0"
 dependencies = [
  "agyrs-core",
  "encoding_rs",
@@ -150,7 +150,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-search"
-version = "4.1.0"
+version = "5.0.0"
 dependencies = [
  "agyrs-core",
  "agyrs-outline",
@@ -172,7 +172,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-shell"
-version = "4.1.0"
+version = "5.0.0"
 dependencies = [
  "agyrs-core",
  "agyrs-win32",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-snapshot"
-version = "4.1.0"
+version = "5.0.0"
 dependencies = [
  "agyrs-core",
  "serde",
@@ -207,7 +207,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-verify"
-version = "4.1.0"
+version = "5.0.0"
 dependencies = [
  "agyrs-core",
  "proptest",
@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "agyrs-win32"
-version = "4.1.0"
+version = "5.0.0"
 dependencies = [
  "parking_lot 0.13.0",
  "sha2",

@@ -109,7 +109,7 @@ node scripts/verify-install.mjs --check-source
 
 ## 实测对比
 
-在本真实仓库（11 个 Rust Crate / 386 源码文件）及独立 3 文件 Rust 故障沙盒上，对 **Antigravity 原生工具**、**`agy-fast v0.3.4`**（常驻 Node.js MCP）与 **`agyrs v2.0.0`**（常驻 Rust MCP）进行 3–5 轮串行同题实测（取 p50 中位数）（`v2.0.0` 实测基线；`v3.0–v4.1` 在此基础上进一步优化了热路径索引、AST、`direct_spawn` 直启、`digest` 摘要与校验压噪）：
+在本真实仓库（11 个 Rust Crate / 386 源码文件）及独立 3 文件 Rust 故障沙盒上，对 **Antigravity 原生工具**、**`agy-fast v0.3.4`**（常驻 Node.js MCP）与 **`agyrs v2.0.0`**（常驻 Rust MCP）进行 3–5 轮串行同题实测（取 p50 中位数）（`v2.0.0` 实测基线；`v3.0–v5.0` 在此基础上进一步优化了热路径索引、AST、`direct_spawn` 直启、`digest` 摘要与校验压噪）：
 
 | 实测场景 | 原生工具 | `agy-fast v0.3.4`（Node） | `agyrs v2.0.0`（Rust） |
 | :--- | :--- | :--- | :--- |
@@ -135,7 +135,7 @@ node scripts/verify-install.mjs --check-source
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-zh-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-zh-light.svg" />
-    <img alt="agyrs v4.1.0 原生 Rust 双引擎混合执行架构图" src="docs/assets/architecture-zh-light.svg" width="100%" />
+    <img alt="agyrs v5.0.0 原生 Rust 双引擎混合执行架构图" src="docs/assets/architecture-zh-light.svg" width="100%" />
   </picture>
 </p>
 

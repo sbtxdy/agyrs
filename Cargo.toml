@@ -16,7 +16,7 @@ members = [
 ]
 
 [workspace.package]
-version = "4.1.0"
+version = "5.0.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
@@ -48,17 +48,17 @@ rc_buffer = "warn"
 multiple_unsafe_ops_per_block = "warn"
 
 [workspace.dependencies]
-agyrs-core = { version = "4.1.0", path = "crates/agyrs-core" }
-agyrs-verify = { version = "4.1.0", path = "crates/agyrs-verify" }
-agyrs-search = { version = "4.1.0", path = "crates/agyrs-search" }
-agyrs-outline = { version = "4.1.0", path = "crates/agyrs-outline" }
-agyrs-edits = { version = "4.1.0", path = "crates/agyrs-edits" }
-agyrs-snapshot = { version = "4.1.0", path = "crates/agyrs-snapshot" }
-agyrs-analyze = { version = "4.1.0", path = "crates/agyrs-analyze" }
-agyrs-lsp = { version = "4.1.0", path = "crates/agyrs-lsp" }
-agyrs-mcp = { version = "4.1.0", path = "crates/agyrs-mcp" }
-agyrs-shell = { version = "4.1.0", path = "crates/agyrs-shell" }
-agyrs-win32 = { version = "4.1.0", path = "crates/agyrs-win32" }
+agyrs-core = { version = "5.0.0", path = "crates/agyrs-core" }
+agyrs-verify = { version = "5.0.0", path = "crates/agyrs-verify" }
+agyrs-search = { version = "5.0.0", path = "crates/agyrs-search" }
+agyrs-outline = { version = "5.0.0", path = "crates/agyrs-outline" }
+agyrs-edits = { version = "5.0.0", path = "crates/agyrs-edits" }
+agyrs-snapshot = { version = "5.0.0", path = "crates/agyrs-snapshot" }
+agyrs-analyze = { version = "5.0.0", path = "crates/agyrs-analyze" }
+agyrs-lsp = { version = "5.0.0", path = "crates/agyrs-lsp" }
+agyrs-mcp = { version = "5.0.0", path = "crates/agyrs-mcp" }
+agyrs-shell = { version = "5.0.0", path = "crates/agyrs-shell" }
+agyrs-win32 = { version = "5.0.0", path = "crates/agyrs-win32" }
 
 aho-corasick = "1"
 base64 = "0.22"
