@@ -345,6 +345,140 @@ async fn real_git_bash_exec_batch_concurrency_fail_fast_and_omit_passing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+async fn launch_sleep_job(svc: Arc<ExecutionService>) -> Value {
+    svc.execute(
+        ExecuteRequest {
+            command: "sleep 30".into(),
+            run_in_background: true,
+            ..ExecuteRequest::default()
+        },
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn close_drains_unregistered_background_launch_even_if_caller_drops() {
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    for drop_caller in [false, true] {
+        let svc = test_service(std::env::temp_dir());
+        let (started, mut launched) = tokio::sync::mpsc::channel(1);
+        let (_, resume) = svc
+            .before_background_registration
+            .get_or_init(|| (started, tokio::sync::Notify::new()));
+        let request = tokio::spawn(launch_sleep_job(Arc::clone(&svc)));
+        let pid = tokio::time::timeout(Duration::from_secs(10), launched.recv())
+            .await
+            .expect("process must reach registration")
+            .unwrap();
+        let started_alive = crate::win32::is_owned_pid_alive(pid);
+        let request = if drop_caller {
+            request.abort();
+            assert!(request.await.unwrap_err().is_cancelled());
+            None
+        } else {
+            Some(request)
+        };
+
+        let mut close = std::pin::pin!(svc.close());
+        let returned_early = tokio::select! {
+            biased;
+            () = &mut close => true,
+            () = svc.shutdown.cancelled() => false,
+        };
+        resume.notify_one();
+        if !returned_early {
+            tokio::time::timeout(Duration::from_secs(10), close)
+                .await
+                .expect("close must drain the new process");
+        }
+        let response = match request {
+            Some(request) => Some(request.await.unwrap()),
+            None => None,
+        };
+        let alive = crate::win32::is_owned_pid_alive(pid);
+        let jobs = svc.jobs().list_snapshot(false).jobs;
+        if alive {
+            svc.jobs().kill_all_jobs().await;
+        }
+        assert!(started_alive, "process {pid} was not running before close");
+        assert!(!returned_early, "close finished before registration");
+        assert!(!alive, "process {pid} survived close");
+        assert!(jobs.is_empty(), "unexpected job after close: {jobs:?}");
+        if let Some(response) = response {
+            assert_eq!(response["error_code"], "SERVER_CLOSED", "{response}");
+            assert!(response.get("job_id").is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn close_stops_registered_background_while_later_launch_is_in_flight() {
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let svc = test_service(std::env::temp_dir());
+    let first = launch_sleep_job(Arc::clone(&svc)).await;
+    let first_job = svc
+        .jobs()
+        .get_job(first["job_id"].as_str().unwrap())
+        .unwrap();
+
+    let (started, mut launched) = tokio::sync::mpsc::channel(1);
+    let (_, resume) = svc
+        .before_background_registration
+        .get_or_init(|| (started, tokio::sync::Notify::new()));
+    let second = tokio::spawn(launch_sleep_job(Arc::clone(&svc)));
+    let deadline = Duration::from_secs(10);
+    let second_pid = tokio::time::timeout(deadline, launched.recv())
+        .await
+        .ok()
+        .flatten();
+    let second_running = second_pid.is_some_and(crate::win32::is_owned_pid_alive);
+
+    let close_svc = Arc::clone(&svc);
+    let close = tokio::spawn(async move {
+        close_svc.close().await;
+    });
+    let first_stopped = tokio::time::timeout(deadline, first_job.wait_finished())
+        .await
+        .is_ok()
+        && !crate::win32::is_owned_pid_alive(first_job.pid());
+    let returned_early = close.is_finished();
+    resume.notify_one();
+    let drained = tokio::time::timeout(deadline, async { tokio::join!(close, second) }).await;
+    if drained.is_err() {
+        svc.jobs().kill_all_jobs().await;
+    }
+    let (closed, response) = drained.expect("close and second launch must finish after release");
+    closed.unwrap();
+    let second_response = response.unwrap();
+    let second_pid = second_pid.expect("second process must reach registration");
+    assert!(
+        second_running,
+        "second process was not running before close"
+    );
+    assert!(!returned_early, "close finished before the second launch");
+    assert!(
+        first_stopped,
+        "registered job remained alive while close waited"
+    );
+    assert_eq!(
+        second_response["error_code"], "SERVER_CLOSED",
+        "{second_response}"
+    );
+    assert!(!crate::win32::is_owned_pid_alive(second_pid));
+    assert_eq!(svc.jobs().active_job_count(false), 0);
+    let jobs = svc.jobs().list_snapshot(false).jobs;
+    assert_eq!(jobs.len(), 1, "only the first job should be retained");
+    assert_eq!(jobs[0].job_id, first_job.job_id);
+}
+
 #[tokio::test]
 async fn service_close_stops_in_flight_foreground_and_background_jobs() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {

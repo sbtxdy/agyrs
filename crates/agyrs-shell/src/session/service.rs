@@ -7,7 +7,7 @@ pub use crate::session::validate::{
 };
 
 use crate::audit::AuditRecord;
-use crate::exec::{Heartbeat, KillReason, LaunchRequest, ProcessHandle};
+use crate::exec::{Heartbeat, KillReason, LaunchRequest, ProcessHandle, StopResult};
 use crate::jobs::{
     AuditTarget, JobListRequest, JobMode, JobRegistration, JobRegistry, PreparedRead,
     ReadJobRequest, StopJobRequest, StopJobsRequest, list_job_summaries, prepare_read,
@@ -41,7 +41,6 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -214,6 +213,10 @@ pub struct ExecutionService {
     pub(super) jobs: Arc<JobRegistry>,
     pub(super) semaphore: Arc<FifoSemaphore>,
     pub(super) shutdown: CancellationToken,
+    pub(super) background_launches: tokio::sync::RwLock<()>,
+    #[cfg(test)]
+    pub(super) before_background_registration:
+        OnceLock<(tokio::sync::mpsc::Sender<u32>, tokio::sync::Notify)>,
     workspace: Arc<dyn WorkspaceProvider>,
     pub(super) audit_target: AuditTarget,
     pub(super) spill_dir: Option<PathBuf>,
@@ -278,6 +281,9 @@ impl ExecutionService {
             jobs: cfg.jobs,
             semaphore: cfg.semaphore,
             shutdown: CancellationToken::new(),
+            background_launches: tokio::sync::RwLock::new(()),
+            #[cfg(test)]
+            before_background_registration: OnceLock::new(),
             workspace: cfg.workspace,
             audit_target: cfg.audit_target,
             spill_dir: cfg.spill_dir,
@@ -568,7 +574,7 @@ impl ExecutionService {
         }
 
         if run_in_background {
-            let v = Box::pin(self.run_background(req, &admitted, ready_pattern, call)).await;
+            let v = Box::pin(self.run_background(req, admitted, ready_pattern, call)).await;
             BatchItemExecResult {
                 payload: v,
                 clean_success: false,
@@ -654,35 +660,29 @@ impl ExecutionService {
         }
     }
 
+    pub(super) async fn stop_for_shutdown(handle: &Arc<ProcessHandle>) -> StopResult {
+        let result = handle.stop(KillReason::Shutdown, 0).await;
+        let _ = tokio::time::timeout(
+            Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS + KILL_GRACE_MS),
+            handle.wait_settled(),
+        )
+        .await;
+        result
+    }
+
     /// Gracefully cancel the session, stop all in-flight foreground commands, residual
     /// foreground Job Object descendants, and all registered background/handed-off jobs,
     /// and flush all queued audit writes.
     pub async fn close(&self) {
         self.shutdown.cancel();
+        self.tracked_handles.close().await;
 
-        let drained = self.tracked_handles.drain_for_close();
-        let (in_flight, fg_descendants) = (drained.in_flight, drained.foreground_descendants);
-
-        let mut join_set = JoinSet::new();
-        for (_key, handle) in in_flight {
-            join_set.spawn(async move {
-                let _ = handle.stop(KillReason::Shutdown, 0).await;
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS + KILL_GRACE_MS),
-                    handle.wait_settled(),
-                )
-                .await;
-            });
-        }
-        for (_key, handle) in fg_descendants {
-            if handle.has_live_descendants() {
-                join_set.spawn(async move {
-                    let _ = handle.stop(KillReason::Shutdown, 0).await;
-                });
-            }
-        }
-        while join_set.join_next().await.is_some() {}
-
+        // Stop already registered jobs while waiting for launches that are still between
+        // process creation and registry publication. A second sweep catches a launch that
+        // publishes after the first sweep has taken its snapshot.
+        let (_, launch_guard) =
+            tokio::join!(self.jobs.kill_all_jobs(), self.background_launches.write());
+        drop(launch_guard);
         tokio::join!(self.jobs.kill_all_jobs(), self.verify_slots.wait_idle());
         flush_session_audits().await;
     }
