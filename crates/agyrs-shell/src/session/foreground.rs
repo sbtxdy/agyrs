@@ -16,7 +16,7 @@ use crate::session::admission::{AdmittedLaunch, spawn_session_audit};
 use crate::session::batch_dag::DagCapture;
 use crate::session::foreground_queue::AcquiredForegroundSlot;
 use crate::session::foreground_result::{
-    CompletedResultContext, assemble_completed_result, assemble_handoff_result,
+    CompletedResultContext, HandoffStatus, assemble_completed_result, assemble_handoff_result,
 };
 use crate::session::outcomes::ExecOutcome;
 use crate::session::semaphore::FifoPermit;
@@ -447,7 +447,7 @@ impl ExecutionService {
         } else {
             0
         };
-        let receipt = check.as_ref().map(|check| check.receipt());
+        let receipt = check.as_ref().map(|check| check.receipt("pending"));
         let job = self
             .jobs
             .register_job_with_check(
@@ -508,19 +508,18 @@ impl ExecutionService {
             spawn_session_audit(&self.audit_target, sf_rec);
         }
 
-        let cancelled = !timed_out && !kill_failed;
-        let mut payload = assemble_handoff_result(
+        let payload = assemble_handoff_result(
             &handle,
             &job,
             admitted,
             req,
             fg_opts,
-            cancelled,
-            kill_failed,
+            HandoffStatus {
+                cancelled: !timed_out && !kill_failed,
+                kill_failed,
+                verify_record: receipt,
+            },
         );
-        if let Some(receipt) = receipt {
-            payload["verify_record"] = receipt;
-        }
         BatchItemExecResult {
             payload,
             clean_success: false,
@@ -567,7 +566,8 @@ impl ExecutionService {
         if let Some(snap) = handle.snapshot() {
             let dag_stdout =
                 completion::capture_dag_stdout_if_needed(&handle, &snap, req, fg_opts).await;
-            let mut assembly = assemble_completed_result(
+            let receipt = completion::complete_check(check, &handle, &snap).await;
+            let assembly = assemble_completed_result(
                 &handle,
                 &snap,
                 &CompletedResultContext {
@@ -579,12 +579,9 @@ impl ExecutionService {
                     shutdown_cancelled: self.shutdown.is_cancelled(),
                     allow_screen_retention: !fg_opts.one_shot && !self.shutdown.is_cancelled(),
                     compactor: self.output_compactor.as_deref(),
+                    verify_record: receipt,
                 },
             );
-            if let Some(check) = check {
-                assembly.payload["verify_record"] =
-                    completion::complete_check(check, &handle, &snap).await;
-            }
             self.emit_foreground_finish_audit(admitted, req, &handle, &snap, &assembly.payload);
             return BatchItemExecResult {
                 payload: assembly.payload,
@@ -623,13 +620,9 @@ impl ExecutionService {
         sf_rec.error_code = out.error_code.map(|c| c.as_str().to_string());
         spawn_session_audit(&self.audit_target, sf_rec);
 
-        let mut payload = out.into_value();
-        if let Some(check) = check {
-            payload["verify_record"] =
-                serde_json::json!({"current_id":check.id,"status":"unknown"});
-        }
+        out.verify_record = check.map(|check| check.receipt("unknown"));
         BatchItemExecResult {
-            payload,
+            payload: out.into_value(),
             clean_success: false,
             deferred_log: None,
             dag_stdout: None,

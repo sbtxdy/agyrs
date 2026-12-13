@@ -643,6 +643,7 @@ async fn compact_batch_with_deferred_logs_preserves_medium_success_head_and_tail
                     shutdown_cancelled: false,
                     allow_screen_retention: true,
                     compactor: None,
+                    verify_record: None,
                 },
             );
             assert!(assembly.clean_success);

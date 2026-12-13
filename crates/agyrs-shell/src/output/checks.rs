@@ -72,11 +72,11 @@ pub struct PendingCheck {
 }
 
 impl PendingCheck {
-    pub(crate) fn receipt(&self) -> Value {
+    pub(crate) fn receipt(&self, status: &str) -> Value {
         if self.id.is_empty() {
             return json!({"status":"unavailable"});
         }
-        json!({"current_id":self.id,"status":"pending"})
+        json!({"current_id":self.id,"status":status})
     }
 
     pub(crate) async fn complete(
@@ -86,15 +86,12 @@ impl PendingCheck {
         exit_code: Option<i32>,
         timed_out: bool,
     ) -> Value {
-        if self.id.is_empty() {
-            return self.receipt();
-        }
-        let capture = CheckCapture::read(stdout, stderr, exit_code, timed_out);
-        self.record(capture).await
+        self.record(|| CheckCapture::read(stdout, stderr, exit_code, timed_out))
+            .await
     }
 
     pub(crate) async fn failed_to_start(self) -> Value {
-        self.record(CheckCapture {
+        self.record(|| CheckCapture {
             output: ExecOutput {
                 stdout: String::new(),
                 stderr: String::new(),
@@ -107,8 +104,11 @@ impl PendingCheck {
         .await
     }
 
-    async fn record(self, capture: CheckCapture) -> Value {
-        let status = (self.finish)(capture).await;
+    async fn record(self, capture: impl FnOnce() -> CheckCapture) -> Value {
+        if self.id.is_empty() {
+            return self.receipt("unavailable");
+        }
+        let status = (self.finish)(capture()).await;
         json!({"current_id":self.id,"status":status})
     }
 }
@@ -117,6 +117,18 @@ impl PendingCheck {
 mod tests {
     use super::*;
     use crate::output::StreamEncoding;
+
+    #[tokio::test]
+    async fn unavailable_check_has_no_current_id_on_handoff_or_launch_failure() {
+        let check = PendingCheck {
+            id: String::new(),
+            finish: Box::new(|_| panic!("unavailable recording cannot be finished")),
+        };
+        let unavailable = json!({"status":"unavailable"});
+        assert_eq!(check.receipt("pending"), unavailable);
+        assert_eq!(check.receipt("unknown"), unavailable);
+        assert_eq!(check.failed_to_start().await, unavailable);
+    }
 
     #[test]
     fn interrupted_drain_never_counts_as_complete_evidence() {

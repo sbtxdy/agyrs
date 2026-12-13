@@ -12,18 +12,19 @@ use serde_json::Value;
 use std::sync::Arc;
 
 pub(super) async fn complete_check(
-    check: PendingCheck,
+    check: Option<PendingCheck>,
     handle: &ProcessHandle,
     snap: &ExitSnapshot,
-) -> Value {
-    check
+) -> Option<Value> {
+    let receipt = check?
         .complete(
             handle.stdout(),
             handle.stderr(),
             (snap.killed_by.is_none() && !snap.kill_failed).then_some(snap.exit_code),
             snap.timed_out,
         )
-        .await
+        .await;
+    Some(receipt)
 }
 
 pub(super) async fn capture_dag_stdout_if_needed(
@@ -70,11 +71,8 @@ impl ExecutionService {
         drop(permit);
 
         let dag_stdout = capture_dag_stdout_if_needed(&handle, &snapshot, req, fg_opts).await;
-        let receipt = match check {
-            Some(check) => Some(complete_check(check, &handle, &snapshot).await),
-            None => None,
-        };
-        let mut assembly = assemble_completed_result(
+        let receipt = complete_check(check, &handle, &snapshot).await;
+        let assembly = assemble_completed_result(
             &handle,
             &snapshot,
             &CompletedResultContext {
@@ -86,11 +84,9 @@ impl ExecutionService {
                 shutdown_cancelled: self.shutdown.is_cancelled(),
                 allow_screen_retention: true,
                 compactor: self.output_compactor.as_deref(),
+                verify_record: receipt,
             },
         );
-        if let Some(receipt) = receipt {
-            assembly.payload["verify_record"] = receipt;
-        }
         self.emit_foreground_finish_audit(admitted, req, &handle, &snapshot, &assembly.payload);
         BatchItemExecResult {
             payload: assembly.payload,

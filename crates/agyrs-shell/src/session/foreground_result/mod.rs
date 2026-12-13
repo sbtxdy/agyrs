@@ -54,6 +54,7 @@ pub(crate) struct CompletedResultContext<'a> {
     pub shutdown_cancelled: bool,
     pub allow_screen_retention: bool,
     pub compactor: Option<&'a dyn BuildOutputCompactor>,
+    pub verify_record: Option<Value>,
 }
 
 impl<'a> CompletedResultContext<'a> {
@@ -239,6 +240,7 @@ pub(crate) fn assemble_completed_result(
     outcome.timed_out = snapshot.timed_out;
     outcome.killed_by = snapshot.killed_by;
     outcome.kill_failed = snapshot.kill_failed;
+    outcome.verify_record = ctx.verify_record.clone();
     outcome.populate_spill_stats(handle);
 
     let mut spill_errors = StreamPair::<String>::default();
@@ -493,17 +495,23 @@ pub(crate) fn assemble_completed_result(
     }
 }
 
+#[derive(Default)]
+pub(super) struct HandoffStatus {
+    pub cancelled: bool,
+    pub kill_failed: bool,
+    pub verify_record: Option<Value>,
+}
+
 /// Assemble the structured handoff response after a foreground command transfers its SAME
 /// [`ProcessHandle`] to [`JobRegistry`] (due to foreground budget expiry, cancellation, or
 /// failed timeout kill).
-pub(crate) fn assemble_handoff_result(
+pub(super) fn assemble_handoff_result(
     handle: &Arc<ProcessHandle>,
     job: &Arc<JobRecord>,
     admitted: &AdmittedLaunch,
     req: &ExecuteRequest,
     fg_opts: &ForegroundRunOpts,
-    cancelled: bool,
-    kill_failed: bool,
+    status: HandoffStatus,
 ) -> Value {
     let compact_screen_budget = fg_opts.compact_screen_budget;
     let reachable_exits = fg_opts.reachable_exits;
@@ -524,7 +532,8 @@ pub(crate) fn assemble_handoff_result(
     let mut outcome = ExecOutcome {
         exit_code: None,
         timed_out: false,
-        kill_failed,
+        kill_failed: status.kill_failed,
+        verify_record: status.verify_record,
         still_running,
         job_id: Some(job.job_id.clone()),
         pid: Some(job.pid()),
@@ -635,8 +644,8 @@ pub(crate) fn assemble_handoff_result(
         timeout_ms,
         foreground_wait_ms,
         still_running,
-        cancelled,
-        kill_failed,
+        cancelled: status.cancelled,
+        kill_failed: status.kill_failed,
         reachable_exits,
         silence_diag,
         verify_compact: req.options.verify_compact == Some(crate::exec::VerifyCompact::Always),
@@ -759,6 +768,7 @@ mod tests {
                 shutdown_cancelled: false,
                 allow_screen_retention: true,
                 compactor: None,
+                verify_record: None,
             },
         );
         assert!(no_bg.payload.get("hint").is_none_or(Value::is_null));
@@ -791,6 +801,7 @@ mod tests {
                 shutdown_cancelled: false,
                 allow_screen_retention: true,
                 compactor: None,
+                verify_record: None,
             },
         );
         assert!(
@@ -825,6 +836,7 @@ mod tests {
                 shutdown_cancelled: false,
                 allow_screen_retention: true,
                 compactor: None,
+                verify_record: None,
             },
         );
         let crash_hint = crash_res.payload["hint"].as_str().unwrap();
@@ -852,6 +864,7 @@ mod tests {
                 shutdown_cancelled: false,
                 allow_screen_retention: true,
                 compactor: None,
+                verify_record: None,
             },
         );
         assert!(
@@ -888,8 +901,7 @@ mod tests {
             &admitted,
             &sleep_req,
             &cli_only_fg_opts,
-            false,
-            false,
+            HandoffStatus::default(),
         );
         assert!(
             exec_only_handoff
@@ -997,8 +1009,14 @@ mod tests {
             })
             .unwrap();
 
-        let res1 =
-            assemble_handoff_result(&handle1, &job1, &admitted, &req, &fg_opts, false, false);
+        let res1 = assemble_handoff_result(
+            &handle1,
+            &job1,
+            &admitted,
+            &req,
+            &fg_opts,
+            HandoffStatus::default(),
+        );
         let wire1 = compact_wire_len(&res1, false);
         let shown1 = res1["stdout"].as_str().unwrap_or("");
         assert!(
@@ -1029,8 +1047,14 @@ mod tests {
             })
             .unwrap();
 
-        let res2 =
-            assemble_handoff_result(&handle2, &job2, &admitted, &req, &fg_opts, false, false);
+        let res2 = assemble_handoff_result(
+            &handle2,
+            &job2,
+            &admitted,
+            &req,
+            &fg_opts,
+            HandoffStatus::default(),
+        );
         let wire2 = compact_wire_len(&res2, false);
         assert!(
             wire2 <= COMPACT_SCREEN_BYTES,
@@ -1066,8 +1090,19 @@ mod tests {
             })
             .unwrap();
 
-        let res3 =
-            assemble_handoff_result(&handle3, &job3, &admitted, &req, &fg_opts, false, false);
+        let receipt = serde_json::json!({"current_id":"run-0123456789abcdef", "status":"pending"});
+        let res3 = assemble_handoff_result(
+            &handle3,
+            &job3,
+            &admitted,
+            &req,
+            &fg_opts,
+            HandoffStatus {
+                verify_record: Some(receipt.clone()),
+                ..Default::default()
+            },
+        );
+        assert_eq!(res3["verify_record"], receipt);
         let wire3 = compact_wire_len(&res3, false);
         assert!(
             wire3 <= COMPACT_SCREEN_BYTES,
@@ -1083,5 +1118,24 @@ mod tests {
         );
 
         registry.kill_all_jobs().await;
+        let completed_receipt =
+            serde_json::json!({"current_id":"run-0123456789abcdef", "status":"failed"});
+        let completed = assemble_completed_result(
+            &handle3,
+            &handle3.snapshot().expect("settled after kill"),
+            &CompletedResultContext {
+                admitted: &admitted,
+                req: &req,
+                fg_opts: &fg_opts,
+                queued_ms: 0,
+                registry: &registry,
+                shutdown_cancelled: false,
+                allow_screen_retention: true,
+                compactor: None,
+                verify_record: Some(completed_receipt.clone()),
+            },
+        );
+        assert_eq!(completed.payload["verify_record"], completed_receipt);
+        assert!(compact_wire_len(&completed.payload, false) <= COMPACT_SCREEN_BYTES);
     }
 }

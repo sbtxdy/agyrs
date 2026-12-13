@@ -322,7 +322,17 @@ fn extract_line_candidates(line: &str) -> Vec<(String, usize)> {
     out
 }
 
-fn is_external_unc_rejected_lexically(raw_path: &str, cwd: &Path) -> bool {
+fn reject_windows_source_path(raw_path: &str, cwd: &Path) -> bool {
+    // Device and verbatim paths must be screened before even a metadata lookup.
+    if matches!(
+        raw_path.as_bytes(),
+        [b'\\' | b'/', b'\\' | b'/', b'.' | b'?', b'\\' | b'/', ..]
+    ) || is_windows_reserved_device_path(raw_path)
+        || has_windows_ntfs_ads(raw_path)
+        || is_windows_drive_relative_path(raw_path)
+    {
+        return true;
+    }
     if !is_windows_unc_path(raw_path) {
         return false;
     }
@@ -479,12 +489,7 @@ fn resolve_workspace_file(
     canon_cwd: &Path,
     fallback_roots: &[PathBuf],
 ) -> Option<(PathBuf, PathBuf)> {
-    if is_windows_reserved_device_path(raw_path)
-        || has_windows_ntfs_ads(raw_path)
-        || is_windows_drive_relative_path(raw_path)
-        || is_external_unc_rejected_lexically(raw_path, cwd)
-        || is_sensitive_source_path(Path::new(raw_path))
-    {
+    if reject_windows_source_path(raw_path, cwd) || is_sensitive_source_path(Path::new(raw_path)) {
         return None;
     }
     let path = Path::new(raw_path);
@@ -1084,6 +1089,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_windows_device_namespaces_before_probing_diagnostic_paths() {
+        let cwd = Path::new(r"C:\repo");
+        for raw in [
+            r"\\.\pipe\test",
+            r"\\?\C:\repo\main.rs",
+            "//./pipe/test",
+            "//?/C:/repo/main.rs",
+            r"/\./pipe\test",
+        ] {
+            assert!(reject_windows_source_path(raw, cwd), "{raw}");
+        }
+        assert!(!reject_windows_source_path(r"C:\repo\main.rs", cwd));
+        assert!(!reject_windows_source_path("./src/main.rs", cwd));
+    }
+
+    #[test]
     fn extracts_workspace_bounded_context_across_languages_and_rejects_escapes() {
         let root = TempDir::new("langs");
         let work = root.path().join("repo");
@@ -1150,7 +1171,7 @@ mod tests {
         //    absolute paths & MSVC line-only diagnostics still resolve.
         if cfg!(windows) {
             assert!(
-                is_external_unc_rejected_lexically(r"\\192.0.2.1\share\evil.rs", &work),
+                reject_windows_source_path(r"\\192.0.2.1\share\evil.rs", &work),
                 "external UNC must be blocked lexically before fs::metadata"
             );
         }

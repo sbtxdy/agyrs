@@ -43,7 +43,7 @@ impl AgyrsVerifyCompactor {
                 .max_by_key(|path| path.components().count())
                 .cloned()
         });
-        root.unwrap_or_else(|| cwd.to_owned())
+        canonicalize_best_effort(root.as_deref().unwrap_or(cwd))
     }
 }
 
@@ -206,5 +206,26 @@ impl CheckBackend for AgyrsVerifyCompactor {
             }
             context
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_verification_root_matches_the_canonical_command_directory() {
+        let dir = std::env::temp_dir();
+        let root = dir.join("nested").join("..");
+        let checks = AgyrsVerifyCompactor::default();
+        assert_eq!(checks.workspace(&root), canonicalize_best_effort(&dir));
+
+        let declared = PathBuf::from(dir.as_os_str().to_ascii_lowercase());
+        let (_, roots) = watch::channel(vec![declared]);
+        checks.bind_roots(roots, dir.parent().map(Path::to_owned));
+        assert_eq!(
+            checks.workspace(&dir.join("src")),
+            canonicalize_best_effort(&dir)
+        );
     }
 }
