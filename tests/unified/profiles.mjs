@@ -48,6 +48,60 @@ test('host profile aligns advertised and actual code and compact shell budgets',
   }
 })
 
+test('opt-in read budget keeps short slices, extends only for a complete page and respects overrides', options, async t => {
+  for (const name of ['codex-mcp-client', 'Antigravity']) {
+    const { client, dir } = await connect(t, [], tmpdir(), {
+      AGYRS_MAX_INLINE_BYTES: name === 'Antigravity' ? '32768' : null,
+      AGYRS_OUTPUT_PROFILE: 'adaptive', AGYRS_LSP_DISABLE: '1',
+    }, name)
+    const { tools } = await client.listTools()
+    const max = tool => tools.find(entry => entry.name === tool).inputSchema.properties.max_chars.maximum
+    assert.equal(max('read_slices'), 32768)
+    assert.equal(max('batch_search'), 16384)
+    const slices = []
+    for (let i = 0; i < 12; i++) {
+      const path = `片段${i}.rs`
+      writeFileSync(join(dir, path), Array.from({ length: 20 }, (_, line) =>
+        `// sample-${i}-${line}-中文 ${'a'.repeat(37)} "\\"\n`).join(''))
+      slices.push({ path, start_line: 1, end_line: 20 })
+    }
+    const read = async args => {
+      const result = await call(client, 'read_slices', { cwd: dir, ...args })
+      assert.equal(result.isError, false, text(result))
+      const body = result.structuredContent.text ?? text(result)
+      const bytes = Buffer.byteLength(JSON.stringify(result))
+      if (name === 'codex-mcp-client') assert.doesNotMatch(text(result), /sample-|padding/)
+      else assert.equal(result.structuredContent.text, undefined)
+      return { body, bytes, ...result.structuredContent }
+    }
+    const first = await read({ slices })
+    assert.equal(first.complete, true)
+    assert.equal(first.body.match(/^\d+:\/\/ sample-/gm).length, 240)
+    assert.ok(first.bytes <= 24576)
+    const path = 'long.rs'
+    writeFileSync(join(dir, path), ('// padding ' + 'x'.repeat(91) + '\n').repeat(480))
+    const justOver = await read({ slices: [{ path, start_line: 1, end_line: 255 }] })
+    assert.ok(justOver.complete && justOver.bytes > 24576 && justOver.bytes <= 32768)
+    const paged = await read({ slices: [{ path, start_line: 1, end_line: 480 }] })
+    assert.ok(!paged.complete && paged.cursor && paged.bytes <= 24576)
+    const capped = await read({ slices: [{ path }], max_chars: 900 })
+    assert.ok(!capped.complete && capped.cursor && Array.from(capped.body).length <= 900)
+    if (name === 'codex-mcp-client') {
+      const preview = await call(client, 'apply_edits', editRequest(dir, { dry_run: true }))
+      assert.equal(preview.structuredContent.write, 'preview')
+      assert.match(preview.structuredContent.text, /subject\.txt/)
+      assert.doesNotMatch(text(preview), /subject\.txt/)
+    }
+  }
+  for (const [cap, expected] of [['4096', 4096], [null, 10200]]) {
+    const { client } = await connect(t, [], tmpdir(), {
+      AGYRS_MAX_INLINE_BYTES: cap, AGYRS_OUTPUT_PROFILE: 'adaptive',
+    }, 'Antigravity')
+    const { tools } = await client.listTools()
+    assert.equal(tools.find(tool => tool.name === 'read_slices').inputSchema.properties.max_chars.maximum, expected)
+  }
+})
+
 test('Codex receives code text alongside cursors, trace evidence and edit receipts', options, async t => {
   const { client, dir } = await connect(t, ['--profile', 'code'], tmpdir(), {
     AGYRS_HOST_PROFILE: 'codex', AGYRS_LSP_DISABLE: '1',

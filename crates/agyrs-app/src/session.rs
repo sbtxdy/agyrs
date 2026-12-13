@@ -407,7 +407,7 @@ impl McpHandler for UnifiedSession {
                     result
                 }
                 Engine::Code(_) => {
-                    let host = self.shell.host_profile();
+                    let host = self.shell.host_profile().for_tool(entry.name);
                     let Value::Object(args) = args else {
                         return json!({"isError":true,"content":[{"type":"text","text":"Expected object arguments."}]});
                     };
@@ -447,6 +447,9 @@ impl McpHandler for UnifiedSession {
                     };
                     let call = ToolCallOverrides {
                         inline_max_bytes: Some(host.inline_max_bytes),
+                        read_soft_bytes: host
+                            .adaptive()
+                            .then_some(agyrs_core::limits::READ_SOFT_BYTES),
                         entered_at: Some(ctx.entered_at),
                         client_workspace_roots,
                         cancel: Some(ctx.cancel),

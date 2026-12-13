@@ -50,9 +50,10 @@ Preview cross-file renames with `dry_run:true`. A local LSP is required; do not 
 - With the plugin hooks enabled, `edit_file` / `write_file` changes join the same session timeline.
 <!-- agyrs:end -->
 <!-- agyrs:host=codex -->
-- With the plugin hooks enabled, `apply_patch` changes join the same session timeline.
+- With managed plugin hooks enabled, `apply_patch` records one transaction per workspace and call. Check each root and any missing snapshot notices.
 <!-- agyrs:end -->
-- Inspect `diff` and preview rollback with `dry_run:true`. Use a label, transaction ID or `last` as `target`; scope by `paths` to avoid unrelated edits. `force` can overwrite manual changes.
+- Inspect `diff` and preview rollback with `dry_run:true`. Return the preview's `plan_rev` with the same target, paths and force option. Re-preview after stale evidence. `force` can overwrite manual changes.
+- `mark` reports the rollback anchor, file inventory and verification baseline separately. Only four inventories are retained. `changes` gives totals first. Follow `cursor.arguments` in the same session for details and restart if the evidence changes.
 
 ## `verify_delta` — Compare evidence
 
@@ -66,7 +67,7 @@ Compare recorded runs with the same `cwd`/`session_id` and optional `checkpoint`
 ## Atomic edit checks
 
 - Check `tests` separately: `tests: "zero"` is not test coverage.
-- `format: true`: permission-gated language formatter preserving BOM/encoding/EOL before file locks. Not for structural rewrites. `syntax` describes the pre-format edit check.
+- `format: true` runs a permission-gated formatter before file locks and preserves BOM/encoding/EOL. Changed bytes get a final syntax check when enabled. Structural rewrites exclude formatting.
 - For `apply_edits`, request `rollback_on_verify_fail: true` to restore failed edits. To record a comparison baseline, use `verify_record: true` on an authorized synchronous check.
 
 ## Windows runtimes
@@ -85,7 +86,8 @@ Compare recorded runs with the same `cwd`/`session_id` and optional `checkpoint`
 
 ## `exec` — Short commands
 
-- Use `options.verify_compact` for builds/tests or `options.digest:true` for structured data. Keep `log_id` for the full output. Set `options.encoding` for UTF-16LE or GB18030 if needed.
+- Use `options.verify_compact` for builds/tests or `options.digest:true` for structured data. Keep any returned `log_id` for the full output. Set `options.encoding` for UTF-16LE or GB18030 if needed.
+- Follow the active schema. When it omits `foreground_wait_ms`, execution is synchronous with a 120,000 ms ceiling, including the shared batch deadline.
 - For direct executables replace `command` with `program` and literal `args` (`[]` for none). No `shell`/`login`, batch files or shell proxies. The same approval gate applies.
 
 ## `exec_batch` — Dependencies and parallelism
@@ -103,7 +105,7 @@ Keep the `job_id` and use the original MCP connection.
 
 ## `job_wait` — Continue a handoff
 
-Resume a handed-off `job_id` on the same MCP connection. Never poll via `sleep`/`Start-Sleep`; explicit `timeout_ms` persists across handoff. Retry `ready.text`/`ready.port` waits from the last safe byte offset.
+Resume a handed-off `job_id` on the same MCP connection. Never poll via `sleep`/`Start-Sleep`. Explicit `timeout_ms` persists across handoff. Retry `ready.text`/`ready.port` waits from the last safe byte offset. `JOB_NOT_FOUND` with `status_known:false` leaves the job outcome unknown even when `still_running:false` is present.
 
 ## `job_list` — Find active jobs
 

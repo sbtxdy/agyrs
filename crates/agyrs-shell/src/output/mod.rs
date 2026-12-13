@@ -23,7 +23,7 @@ pub(crate) use ansi::{
     AnsiMode, AnsiState, VisibleText, has_ansi_introducer, strip_ansi, visible_line_with_byte_map,
 };
 pub use channel::ChannelConfig;
-pub(crate) use channel::{OutputChannel, RawByteTap};
+pub(crate) use channel::{OutputChannel, RawByteTap, SpillReadLease};
 #[cfg(test)]
 pub(crate) use compact::capture_channel_for_compact;
 pub use compact::{BuildOutputCompactor, CompactCommandInput};
@@ -48,7 +48,7 @@ pub(crate) use read_hint::{
 };
 pub(crate) use silence::{SilenceDiagnosis, probe_silence_with_elapsed};
 pub(crate) use spill::{
-    clean_orphaned_spill_dir, clean_spill_dir, clean_spill_dir_at, write_command_script,
+    clean_spill_dir, clean_spill_dir_at, maybe_spawn_auto_spill_gc, write_command_script,
 };
 pub(crate) use window_read::ansi_state_at_with_fallback;
 pub(crate) use window_read::{

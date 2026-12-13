@@ -454,7 +454,7 @@ pub(super) fn render_dep_graph(
     focus_truncated: bool,
     scan_truncated: bool,
     graph: DepGraphView<'_>,
-) -> String {
+) -> crate::workspace_io::Report {
     let filtered = opts.exclude_tests.then(|| filter_test_nodes(graph));
     let graph = filtered
         .as_ref()
@@ -489,7 +489,7 @@ fn format_dep_graph_output(
     scan_truncated: bool,
     graph: DepGraphView<'_>,
     cycles: &[DetectedCycle],
-) -> String {
+) -> crate::workspace_io::Report {
     let total_budget = DualBudget::new(opts.max_chars, opts.max_bytes);
     let total_local_edges: usize = graph.forward_edges.values().map(BTreeSet::len).sum();
     let cycle_summary = if opts.detect_cycles {
@@ -530,11 +530,21 @@ fn format_dep_graph_output(
         .detect_cycles
         .then(|| format_cycles_section(cycles, DualBudget::new(usize::MAX, usize::MAX)));
 
-    total_budget.render_two_section(
+    let mut report = total_budget.render_two_section(
         &header,
         &full_focus,
         full_cycles.as_deref().map(|s| (s, 30, 200)),
         |budget| format_cycles_section(cycles, budget),
         |budget| pack_focus_nodes_section(focus_files, base_compact.as_ref(), opts, graph, budget),
-    )
+    );
+    if scan_truncated {
+        report.coverage.scan_gap("scan_limit");
+    }
+    if focus_truncated {
+        report.coverage.omit("focus_limit");
+    }
+    if cycles.len() > MAX_REPORTED_CYCLES {
+        report.coverage.omit("cycle_limit");
+    }
+    report
 }

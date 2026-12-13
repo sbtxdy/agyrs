@@ -21,6 +21,7 @@ export function buildIsolatedEnv(stateDir, overrides = {}, baseEnv = process.env
     AGYRS_PLUGIN_DATA: pluginDataDir,
     PLUGIN_DATA: pluginDataDir,
     AGYRS_HOST_PROFILE: null,
+    AGYRS_OUTPUT_PROFILE: null,
     AGYRS_MAX_INLINE_BYTES: null,
     AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: null,
     ...clearDirectIpc,

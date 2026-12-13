@@ -475,6 +475,25 @@ export async function s11PluginPackagingAndSync({
     assert.equal(codexHooks.PreToolUse[0].matcher, "^apply_patch$");
     assert.equal("AGYRS_LSP_CPP_BIN" in codexServer.env, false);
     const codexHooksPath = path.join(codexPackage, "hooks", "hooks.json");
+    const command = codexHooks.PreToolUse[0].hooks[0].command;
+    assert.match(command, /start-mcp\.cmd.*hook-codex/);
+    const legacyCommand = `python -I -X utf8 -c "import os, runpy; runpy.run_path(os.path.join(os.environ['PLUGIN_ROOT'], 'hooks', 'codex_hook.py'), run_name='__main__')"`;
+    const legacy = fs.readFileSync(codexHooksPath, "utf8").replaceAll(JSON.stringify(command), JSON.stringify(legacyCommand));
+    fs.writeFileSync(codexHooksPath, legacy);
+    runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex" });
+    assert.equal(readJsonNoBom(codexHooksPath).parsed.hooks.PreToolUse[0].hooks[0].command, command);
+    const nativeHook = execFileSync("pwsh", ["-NoProfile", "-Command", command], {
+      cwd: repoRoot,
+      env: { ...isolatedEnv, PLUGIN_ROOT: codexPackage },
+      input: JSON.stringify({
+        hook_event_name: "PreToolUse", tool_name: "apply_patch", cwd: repoRoot,
+        tool_input: { command: "*** Begin Patch\n*** Add File: .git/中文.txt\n+deny\n*** End Patch\n" },
+      }),
+      encoding: "utf8",
+    });
+    const decision = JSON.parse(nativeHook).hookSpecificOutput;
+    assert.equal(decision.permissionDecision, "deny");
+    assert.match(decision.permissionDecisionReason, /中文\.txt/);
     const customizedCodexHooks = readJsonNoBom(codexHooksPath).parsed;
     customizedCodexHooks.customSetting = true;
     fs.writeFileSync(codexHooksPath, JSON.stringify(customizedCodexHooks), "utf8");

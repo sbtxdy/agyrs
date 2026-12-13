@@ -1865,6 +1865,23 @@ fn reload_cli_warns_when_hot_reload_resets_checkpoints() {
     assert!(status_parsed.get("checkpoints_reset").is_none());
 }
 
+#[test]
+fn mixed_reload_reports_only_workers_that_actually_switched() {
+    let results = [
+        json!({"ok": true, "status": "reloaded"}),
+        json!({"ok": true, "status": "deferred"}),
+    ];
+    let out = super::reload_cli::format_json_outcome(&results, true);
+    let data: Value = serde_json::from_str(&out.stdout).unwrap();
+    assert_eq!(data["status"], "deferred");
+    assert_eq!(data["matched"], 2);
+    assert_eq!(
+        data["counts"],
+        json!({"reloaded":1,"unchanged":0,"deferred":1,"failed":0})
+    );
+    assert_eq!(out.exit_code, 0);
+}
+
 struct MockDiskState {
     stamp: (u64, u128),
     sha256: String,

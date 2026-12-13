@@ -440,7 +440,7 @@ pub(crate) fn discover_definitions_with_cap(
         });
         let cached = cached.as_ref().map(|(text, fp)| (text.as_ref(), *fp));
         let Some((text, fp)) = read_current_text(def_abs, MAX_CALLER_FILE_BYTES, cached) else {
-            return (Vec::new(), false);
+            return (Vec::new(), true);
         };
         let mut defs = extract_defs_in_text(def_abs, def_rel, &text, Some(fp), &extract_ctx);
         defs.sort_by(|a, b| {
@@ -474,6 +474,11 @@ pub(crate) fn discover_definitions_with_cap(
                             defs_truncated = true;
                             break;
                         }
+                        // The trigram filter cannot account for a missing or oversized source.
+                        if f.fingerprint.len > MAX_CALLER_FILE_BYTES || f.text.is_none() {
+                            defs_truncated = true;
+                            continue;
+                        }
                         eligible.push(idx);
                     }
                 }
@@ -494,18 +499,14 @@ pub(crate) fn discover_definitions_with_cap(
                 candidates = Some(
                     picked
                         .into_iter()
-                        .filter_map(|idx| {
+                        .map(|idx| {
                             let f = &state.files[idx];
-                            if f.fingerprint.len > MAX_CALLER_FILE_BYTES {
-                                return None;
-                            }
-                            let text = f.text.as_ref()?;
-                            Some(DefCandidateFile {
+                            DefCandidateFile {
                                 rel_path: f.rel_posix.clone(),
                                 abs_path: f.abs_path.clone(),
                                 fingerprint: Some(f.fingerprint),
-                                ram_text: Some(Arc::clone(text)),
-                            })
+                                ram_text: f.text.clone(),
+                            }
                         })
                         .collect(),
                 );
@@ -532,16 +533,20 @@ pub(crate) fn discover_definitions_with_cap(
             .collect()
     });
 
-    let deadline_hit = AtomicBool::new(false);
+    let incomplete = AtomicBool::new(false);
     let mut defs: Vec<DiscoveredDef> = files
         .par_iter()
         .filter_map(|f| {
             if Instant::now() >= deadline {
-                deadline_hit.store(true, Ordering::Relaxed);
+                incomplete.store(true, Ordering::Relaxed);
                 return None;
             }
             let cached = f.ram_text.as_deref().zip(f.fingerprint);
-            let (raw, fp) = read_current_text(&f.abs_path, MAX_CALLER_FILE_BYTES, cached)?;
+            let Some((raw, fp)) = read_current_text(&f.abs_path, MAX_CALLER_FILE_BYTES, cached)
+            else {
+                incomplete.store(true, Ordering::Relaxed);
+                return None;
+            };
             if !raw.contains(&query.bare) {
                 return None;
             }
@@ -556,7 +561,7 @@ pub(crate) fn discover_definitions_with_cap(
         })
         .flatten()
         .collect();
-    defs_truncated |= deadline_hit.load(Ordering::Relaxed);
+    defs_truncated |= incomplete.load(Ordering::Relaxed);
 
     defs.sort_by(|a, b| {
         (!a.exported)
@@ -726,7 +731,7 @@ pub async fn run_symbol_refs_request(
     let exclude_tests = request.exclude_tests;
     let include_imports = request.include_imports;
 
-    let rendered = spawn_rayon(move || {
+    spawn_rayon(move || {
         let def_refs = explicit_def
             .as_ref()
             .map(|(abs, rel)| (abs.as_path(), rel.as_str()));
@@ -832,15 +837,10 @@ pub async fn run_symbol_refs_request(
             },
             budget,
         )
+        .into_output()
     })
     .await
-    .unwrap_or_else(|| "Internal error: symbol_refs worker panicked.".to_string());
-
-    if rendered.starts_with("Internal error:") {
-        ToolOutput::err(rendered)
-    } else {
-        ToolOutput::ok(rendered)
-    }
+    .unwrap_or_else(|| ToolOutput::err("Internal error: symbol_refs worker panicked."))
 }
 
 pub async fn run_symbol_refs(

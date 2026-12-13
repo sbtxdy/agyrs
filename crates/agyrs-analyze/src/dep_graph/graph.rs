@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SEEDS_PER_SCC: usize = 5;
 
 #[derive(Default, PartialEq, Eq)]
@@ -26,6 +26,7 @@ pub(super) struct ResolvedFileEdges {
 struct ExtractedFileEdges {
     rel_path: String,
     edges: ResolvedFileEdges,
+    unreadable: bool,
 }
 
 pub(super) struct BuiltDependencyGraph {
@@ -107,17 +108,16 @@ fn extract_edges_for_file(
     resolver: &ImportResolver,
     collect_external: bool,
 ) -> ExtractedFileEdges {
-    let edges = read_bounded_text(abs_path, MAX_SOURCE_FILE_BYTES)
-        .map(|raw_content| {
-            let normalized = agyrs_core::encoding::normalize_crlf_cow(&raw_content);
-            let imports = ast_analyzer.extract_imports(abs_path, &normalized);
-            resolve_imports_to_edges(rel_path, &imports, resolver, collect_external)
-        })
-        .unwrap_or_default();
+    let edges = read_bounded_text(abs_path, MAX_SOURCE_FILE_BYTES).map(|raw_content| {
+        let normalized = agyrs_core::encoding::normalize_crlf_cow(&raw_content);
+        let imports = ast_analyzer.extract_imports(abs_path, &normalized);
+        resolve_imports_to_edges(rel_path, &imports, resolver, collect_external)
+    });
 
     ExtractedFileEdges {
         rel_path: rel_path.to_string(),
-        edges,
+        unreadable: edges.is_none(),
+        edges: edges.unwrap_or_default(),
     }
 }
 
@@ -144,7 +144,7 @@ fn extract_batch_parallel(
             ))
         })
         .collect();
-    let truncated = extracted.len() < batch.len();
+    let truncated = extracted.len() < batch.len() || extracted.iter().any(|file| file.unreadable);
     (extracted, truncated)
 }
 

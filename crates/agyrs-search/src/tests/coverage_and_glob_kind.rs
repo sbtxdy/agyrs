@@ -716,7 +716,8 @@ fn glob_incomplete_scan_banner_survives_budget_truncation() {
                 budget: &budget,
                 pre_mtimes: None,
             },
-        );
+        )
+        .text;
         assert!(
             body.starts_with(expected_banner),
             "mode={mode:?} max_results={max_results} must start with incomplete banner:\n{body}"
@@ -746,7 +747,8 @@ fn glob_incomplete_scan_banner_survives_budget_truncation() {
             budget: &budget,
             pre_mtimes: None,
         },
-    );
+    )
+    .text;
     assert!(
         empty_body
             .starts_with("[incomplete scan: scan budget reached; matches are a lower bound]\n"),
@@ -770,7 +772,7 @@ fn glob_incomplete_scan_banner_survives_budget_truncation() {
             pre_mtimes: None,
         },
     );
-    let glob_section = ExecutedQuerySection::ok("## Query 1 [glob] **/*".to_string(), &glob_body);
+    let glob_section = glob_body.into_section("## Query 1 [glob] **/*".to_string());
     let (single_out, single_failed) =
         format_batch_search_output(std::slice::from_ref(&glob_section), 240, 240);
     assert!(!single_failed);

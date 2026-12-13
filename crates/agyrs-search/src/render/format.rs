@@ -537,6 +537,7 @@ pub fn format_text_or_regex_section(
             is_error: false,
             content_result: None,
             result_page: None,
+            coverage: Default::default(),
         };
     }
 
@@ -564,5 +565,6 @@ pub fn format_text_or_regex_section(
         is_error: false,
         content_result,
         result_page: None,
+        coverage: Default::default(),
     }
 }

@@ -851,14 +851,15 @@ fn execute_disk_graph(
         *reached = graph::reverse_distances(&focus_files, &built.reverse_edges, opts.depth);
         return ToolOutput::ok("");
     }
-    ToolOutput::ok(render_dep_graph(
+    render_dep_graph(
         &opts,
         &focus_files,
         &focus_set,
         focus_truncated,
         scan_truncated,
         built.as_view(),
-    ))
+    )
+    .into_output()
 }
 
 pub async fn run_dep_graph_request(

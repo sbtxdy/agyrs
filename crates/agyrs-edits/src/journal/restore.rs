@@ -102,6 +102,11 @@ impl Disk {
     }
 }
 
+pub(super) fn read_entry(path: &Path) -> Result<(Image, Option<Vec<u8>>), String> {
+    let disk = Disk::read(path, &LockConflicts::default())?;
+    Ok((disk.image, disk.bytes))
+}
+
 /// A created directory may be removed only if every entry is owned by this rollback.
 fn check_directory_contents(dir: &Path, allowed: &BTreeSet<String>) -> Result<(), String> {
     for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
@@ -269,7 +274,7 @@ pub(super) struct RollbackCommitted {
 
 pub(super) enum RollbackExecOutcome {
     NoOp(String),
-    DryRun(String),
+    DryRun(String, String),
     Committed(RollbackCommitted),
 }
 
@@ -324,10 +329,13 @@ fn append_conflict_diff(
     Ok(())
 }
 
+pub(super) const STALE_PLAN: &str =
+    "Stale rollback plan_rev. Obtain a fresh dry_run before retrying.";
+
 pub(super) fn execute_rollback_snapshot(
     snapshot: &SessionSnapshot,
     scope: RestoreScope<'_>,
-    opts: RollbackOptions,
+    opts: RollbackOptions<'_>,
     cfg: ToolRuntimeConfig,
     locks: &LockConflicts,
     changed_paths: &mut Vec<PathBuf>,
@@ -336,7 +344,10 @@ pub(super) fn execute_rollback_snapshot(
         force,
         dry_run: dry,
         range,
+        request,
     } = opts;
+    let expected = request.and_then(|req| req.plan_rev.as_deref());
+    let mut observations = Vec::new();
     let RestoreScope {
         norm_root,
         canon_root,
@@ -397,6 +408,9 @@ pub(super) fn execute_rollback_snapshot(
     for c in changes {
         let disk = Disk::read(&c.after_path, locks)?;
         let actual_after = resolve_actual_disk_path(&c.after_path);
+        if dry || expected.is_some() {
+            observations.push((actual_after.clone(), disk.image.clone()));
+        }
         let changed_case = actual_after
             .as_deref()
             .is_some_and(|actual| actual != c.after_path);
@@ -471,6 +485,12 @@ pub(super) fn execute_rollback_snapshot(
                 before_vacated = true;
             } else if !dir_keys.contains(&item.before_key) {
                 let disk_at_before = Disk::read(&c.before_path, locks)?;
+                if dry || expected.is_some() {
+                    observations.push((
+                        resolve_actual_disk_path(&c.before_path),
+                        disk_at_before.image.clone(),
+                    ));
+                }
                 if matches!(disk_at_before.image, Image::Directory) {
                     return Err(format!(
                         "Rollback conflict: {} is an external directory",
@@ -566,6 +586,28 @@ pub(super) fn execute_rollback_snapshot(
     let mut plans = checked.fresh_plans;
     plans.extend(held_dirs);
 
+    // Bind the preview to the same bytes and entry spellings used by the locked CAS,
+    // including forced overwrites, untouched selections and rename destinations.
+    let mut rev = String::new();
+    if dry || expected.is_some() {
+        let binding = serde_json::to_vec(&(
+            "rollback-v1",
+            canon_root,
+            &snapshot.dir,
+            snapshot.latest,
+            &snapshot.transactions,
+            range,
+            request.map(|r| (&r.target, &r.paths)),
+            force,
+            changes,
+            observations,
+        ))
+        .map_err(|err| err.to_string())?;
+        rev = agyrs_core::rev::sha256_hex(&binding);
+        if expected.is_some_and(|expected| expected != rev) {
+            return Err(STALE_PLAN.into());
+        }
+    }
     if plans.is_empty() && remove_dirs.is_empty() && restore_dirs.is_empty() {
         return Ok(RollbackExecOutcome::NoOp("No changes to restore.".into()));
     }
@@ -592,7 +634,10 @@ pub(super) fn execute_rollback_snapshot(
             ),
             None => format!("Would restore {count} path(s):"),
         };
-        return Ok(RollbackExecOutcome::DryRun(format!("{header}\n{paths}")));
+        return Ok(RollbackExecOutcome::DryRun(
+            format!("{header}\n{paths}"),
+            rev,
+        ));
     }
     let affected: BTreeSet<_> = plans
         .iter()
@@ -602,19 +647,33 @@ pub(super) fn execute_rollback_snapshot(
         .map(Path::to_path_buf)
         .collect();
     let affected: Vec<_> = affected.into_iter().collect();
-    let (plans, created_dirs, warnings) =
-        match commit_with_directory_changes(plans, &mut remove_dirs, &mut restore_dirs, locks) {
-            Ok(res) => res,
-            Err(err) => {
-                if err.maybe_mutated {
-                    *changed_paths = affected;
-                    if let Some(engine) = cfg.workspace_engine {
-                        engine.notify_paths_mutated(changed_paths);
-                    }
-                }
-                return Err(err.message);
+    let commit =
+        || commit_with_directory_changes(plans, &mut remove_dirs, &mut restore_dirs, locks);
+    let result = if expected.is_some() {
+        // A hook in another process can append while we wait for file locks. Recheck
+        // the journal under its transaction lock only after all file locks were taken.
+        let scope = super::resolve_scope(canon_root, request.and_then(|r| r.session_id.as_deref()));
+        super::registry::with_existing_scope(&scope, |session| {
+            if session.dir != snapshot.dir || session.latest != snapshot.latest {
+                return Err(STALE_PLAN.into());
             }
-        };
+            Ok(commit())
+        })?
+    } else {
+        commit()
+    };
+    let (plans, created_dirs, warnings) = match result {
+        Ok(res) => res,
+        Err(err) => {
+            if err.maybe_mutated {
+                *changed_paths = affected;
+                if let Some(engine) = cfg.workspace_engine {
+                    engine.notify_paths_mutated(changed_paths);
+                }
+            }
+            return Err(err.message);
+        }
+    };
     *changed_paths = affected;
     if let Some(engine) = cfg.workspace_engine {
         engine.notify_paths_mutated(changed_paths);
@@ -635,13 +694,13 @@ pub(super) fn rollback(
     s: &mut Session,
     scope: RestoreScope<'_>,
     changes: &[Change],
-    opts: RollbackOptions,
+    opts: RollbackOptions<'_>,
     cfg: ToolRuntimeConfig,
     locks: &LockConflicts,
 ) -> Result<String, String> {
     let snapshot = snapshot_from_session(s, changes.to_vec(), opts.range);
     match execute_rollback_snapshot(&snapshot, scope, opts, cfg, locks, &mut Vec::new())? {
-        RollbackExecOutcome::NoOp(msg) | RollbackExecOutcome::DryRun(msg) => Ok(msg),
+        RollbackExecOutcome::NoOp(msg) | RollbackExecOutcome::DryRun(msg, _) => Ok(msg),
         RollbackExecOutcome::Committed(committed) => {
             let suffix = match s.record(
                 scope.canon_root,

@@ -160,6 +160,14 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
             });
             emit_cli_outcome_sync(CliOutcome::ok(payload.to_string()));
         }
+        Some("hook-codex") => {
+            if let Some(outcome) = try_hook_help("hook-codex", &args) {
+                emit_cli_outcome_sync(outcome);
+            }
+            let rt = build_cli_runtime();
+            let out = rt.block_on(hooks::codex::run_cli());
+            emit_cli_outcome_sync(CliOutcome::ok(out));
+        }
         Some("hook-pre-tool") => {
             if let Some(outcome) = try_hook_help("hook-pre-tool", &args) {
                 emit_cli_outcome_sync(outcome);

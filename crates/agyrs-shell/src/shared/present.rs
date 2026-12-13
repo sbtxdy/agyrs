@@ -30,6 +30,7 @@ const OPTIONAL_ZERO_DIAGNOSTICS: &[&str] = &[
 const OUTCOME_PRIORITY_KEYS: &[&str] = &[
     "exit_code",
     "error_code",
+    "status_known",
     "status",
     "wait_reason",
     "still_running",
@@ -141,7 +142,9 @@ fn is_host_doctor_map(map: &Map<String, Value>) -> bool {
 }
 
 fn is_settled_handle(map: &Map<String, Value>) -> bool {
-    has_any_key(map, &["job_id", "log_id"]) && bool_at(map, "still_running") != Some(true)
+    has_any_key(map, &["job_id", "log_id"])
+        && bool_at(map, "status_known") != Some(false)
+        && bool_at(map, "still_running") != Some(true)
 }
 
 fn prune_stream_cursors(
@@ -235,7 +238,9 @@ pub fn compact_object(
         );
     if clean_fg {
         map.shift_remove("still_running");
-        if map.get("timeout_ms").and_then(Value::as_u64) == Some(DEFAULT_TIMEOUT_MS) {
+        if map.get("timeout_ms").and_then(Value::as_u64) == Some(DEFAULT_TIMEOUT_MS)
+            && !map.contains_key("warnings")
+        {
             map.shift_remove("timeout_ms");
         }
     }

@@ -3,6 +3,9 @@
 use std::io;
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::System::RestartManager::{
@@ -15,6 +18,8 @@ use super::proc_info::query_process_metadata_with_filetime;
 
 const MAX_RM_OWNERS: u32 = 4_096;
 const MAX_REPORTED_OWNERS: usize = 16;
+const MAX_RM_QUERIES: usize = 4;
+pub const FILE_LOCK_QUERY_TIMEOUT: Duration = Duration::from_secs(4);
 
 /// A single process holding an open handle to a queried file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +55,60 @@ impl Drop for RmSession {
 /// entries (`truncated: true` when `total > 16`), and verifies each owner's `FILETIME` creation
 /// timestamp before attributing process metadata to guard against PID reuse.
 pub fn query_file_locks(path: &Path) -> io::Result<FileLocksInfo> {
+    let path = path.to_owned();
+    bounded_query(FILE_LOCK_QUERY_TIMEOUT, move || {
+        query_file_locks_inner(&path)
+    })
+}
+
+// A driver may hang inside Restart Manager. Awaiting a cancelled Tokio blocking task
+// would still hang runtime teardown. Keep ownership of the session and the slot on a
+// dedicated thread until Windows returns, even after the caller has stopped waiting.
+fn bounded_query(
+    timeout: Duration,
+    query: impl FnOnce() -> io::Result<FileLocksInfo> + Send + 'static,
+) -> io::Result<FileLocksInfo> {
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    struct QuerySlot;
+    impl Drop for QuerySlot {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    ACTIVE
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
+            (count < MAX_RM_QUERIES).then_some(count + 1)
+        })
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "All Restart Manager query slots are busy.",
+            )
+        })?;
+    let slot = QuerySlot;
+    let (send, receive) = mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("agyrs-file-locks".into())
+        .spawn(move || {
+            let _slot = slot;
+            let _ = send.send(query());
+        })?;
+    receive.recv_timeout(timeout).map_err(|error| match error {
+        mpsc::RecvTimeoutError::Timeout => io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!(
+                "Restart Manager timed out after {} ms. File lock ownership is unknown.",
+                timeout.as_millis()
+            ),
+        ),
+        mpsc::RecvTimeoutError::Disconnected => {
+            io::Error::other("Restart Manager query worker exited without a result.")
+        }
+    })?
+}
+
+fn query_file_locks_inner(path: &Path) -> io::Result<FileLocksInfo> {
     let meta = std::fs::metadata(path)?;
     if meta.is_dir() {
         return Err(io::Error::new(
@@ -148,6 +207,19 @@ pub fn query_file_locks(path: &Path) -> io::Result<FileLocksInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blocked_restart_manager_does_not_hold_up_the_caller() {
+        let (release, blocked) = mpsc::channel();
+        let result = bounded_query(Duration::from_millis(20), move || {
+            let _ = blocked.recv_timeout(Duration::from_secs(2));
+            Err(io::Error::other("worker resumed"))
+        });
+        release.send(()).unwrap();
+        let err = result.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(err.to_string().contains("20 ms"));
+    }
 
     #[test]
     fn rejects_directory_and_missing_paths() {

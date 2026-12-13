@@ -106,10 +106,10 @@ async fn structural_preserves_hits_across_long_previews_and_invalid_suffixes() {
     let second = run(&root, args).await;
     assert_eq!(rows(&second)[0]["captures"]["V"]["text"], "2");
     assert!(second.text.contains("[partial]") && second.text.contains("z.py"));
-    assert_eq!(
-        second.structured_content.unwrap(),
-        agyrs_core::continuation::end(false)
-    );
+    let state = second.structured_content.unwrap();
+    assert_eq!(state["complete"], false);
+    assert!(state["remaining"].is_null() && state["cursor"].is_null());
+    assert_eq!(state["scan_complete"], false);
 }
 
 #[tokio::test]

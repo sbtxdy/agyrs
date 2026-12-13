@@ -15,7 +15,7 @@ pub(super) struct RestoreScope<'a> {
     pub(super) extra_writable_dirs: &'a [PathBuf],
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize)]
 pub(super) struct RollbackRange {
     pub(super) first_tx: u64,
     pub(super) last_tx: u64,
@@ -38,15 +38,19 @@ impl RollbackRange {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct RollbackOptions {
+#[derive(Clone, Copy, Default)]
+pub(super) struct RollbackOptions<'a> {
     pub(super) force: bool,
     pub(super) dry_run: bool,
     pub(super) range: Option<RollbackRange>,
+    pub(super) request: Option<&'a super::actions::Request>,
 }
 
 pub(super) struct SessionSnapshot {
     pub(super) dir: PathBuf,
+    pub(super) latest: u64,
+    pub(super) transactions: Vec<(u64, u128)>,
+    pub(super) renames: Vec<(PathBuf, PathBuf)>,
     pub(super) limit: usize,
     pub(super) blob_sizes: HashMap<String, usize>,
     pub(super) changes: Vec<Change>,
@@ -66,8 +70,34 @@ pub(super) fn snapshot_from_session(
             blob_sizes.insert(hash.clone(), size);
         }
     }
+    let mut transactions = Vec::new();
+    let mut renames = Vec::new();
+    if let Some(range) = range {
+        let selected: BTreeSet<_> = changes.iter().map(|c| &c.after_path).collect();
+        for record in s.records.iter().filter(|record| {
+            (range.first_tx..=range.last_tx).contains(&record.id)
+                && record
+                    .changes
+                    .iter()
+                    .any(|c| selected.contains(&c.after_path))
+        }) {
+            transactions.push((record.id, record.time_ms));
+            renames.extend(
+                record
+                    .renames
+                    .iter()
+                    .filter(|(from, to)| {
+                        selected.contains(from) && selected.contains(to) && from != to
+                    })
+                    .cloned(),
+            );
+        }
+    }
     SessionSnapshot {
         dir: s.dir.clone(),
+        latest: s.latest,
+        transactions,
+        renames,
         limit: s.limit,
         blob_sizes,
         changes,
@@ -245,14 +275,15 @@ pub(super) fn preview(before: &[u8], after: &[u8], path: &Path, max: usize) -> S
     agyrs_core::budget::truncate_with_byte_notice(&text, max)
 }
 
-pub(super) fn summarize_snapshot(
-    dir: &Path,
-    limit: usize,
-    changes: &[Change],
-    max: usize,
-) -> Result<String, String> {
+pub(super) fn summarize_snapshot(snapshot: &SessionSnapshot, max: usize) -> Result<String, String> {
     let mut out = String::from("Changes since checkpoint:");
-    for c in changes {
+    for (from, to) in &snapshot.renames {
+        if out.len() >= max {
+            break;
+        }
+        out.push_str(&format!("\n{} -> {}", from.display(), to.display()));
+    }
+    for c in &snapshot.changes {
         if c.before.same_content(&c.after) && c.before_path == c.after_path {
             continue;
         }
@@ -270,8 +301,8 @@ pub(super) fn summarize_snapshot(
             ));
         }
         let diff = preview(
-            &bytes_for_dir(dir, limit, &c.before)?,
-            &bytes_for_dir(dir, limit, &c.after)?,
+            &bytes_for_dir(&snapshot.dir, snapshot.limit, &c.before)?,
+            &bytes_for_dir(&snapshot.dir, snapshot.limit, &c.after)?,
             &c.after_path,
             rem,
         );

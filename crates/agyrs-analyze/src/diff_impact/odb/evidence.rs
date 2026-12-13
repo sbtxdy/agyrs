@@ -26,6 +26,15 @@ pub struct WorktreeEvidence {
     pub dirty: BTreeMap<String, String>,
     pub partial: bool,
     pub excluded_tracked: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub reasons: BTreeSet<String>,
+}
+
+impl WorktreeEvidence {
+    fn incomplete(&mut self, reason: &str) {
+        self.partial = true;
+        self.reasons.insert(reason.into());
+    }
 }
 
 struct HeadTree {
@@ -150,23 +159,39 @@ pub fn capture_worktree_evidence(root: &Path, cancelled: &dyn Fn() -> bool) -> W
         .collect::<BTreeSet<_>>();
     let walk = walk_snapshot(&root, MAX_DEPTH, hidden);
     for item in walk {
-        if expired() || result.files.len() >= MAX_FILES || budget == 0 {
-            result.partial = true;
+        if expired() {
+            result.incomplete(if cancelled() {
+                "cancelled"
+            } else {
+                "750 ms deadline"
+            });
+            break;
+        }
+        if result.files.len() >= MAX_FILES || budget == 0 {
+            result.incomplete(if budget == 0 {
+                "32 MiB limit"
+            } else {
+                "4096 file limit"
+            });
             break;
         }
         let Ok(entry) = item else {
-            result.partial = true;
+            result.incomplete("directory read error");
             continue;
         };
         if entry.depth() == MAX_DEPTH || entry.error().is_some() {
-            result.partial = true;
+            result.incomplete("directory depth limit or ignore rule error");
         }
         if !entry.file_type().is_some_and(|kind| kind.is_file()) {
             continue;
         }
         let limit = budget.min(MAX_AST_FILE_BYTES);
         let Some((relative, bytes)) = read_snapshot_file(&root, entry.path(), limit) else {
-            result.partial = true;
+            result.incomplete(if limit < MAX_AST_FILE_BYTES {
+                "file unreadable or exceeds remaining 32 MiB budget"
+            } else {
+                "file unreadable or exceeds per-file limit"
+            });
             continue;
         };
         budget -= bytes.len();
@@ -180,7 +205,7 @@ pub fn capture_worktree_evidence(root: &Path, cancelled: &dyn Fn() -> bool) -> W
                                 .insert(relative.clone(), "modified_bytes".into());
                         }
                         Ok(_) => {}
-                        Err(_) => result.partial = true,
+                        Err(_) => result.incomplete("Git blob hash failed"),
                     }
                 }
                 None => {
@@ -195,7 +220,11 @@ pub fn capture_worktree_evidence(root: &Path, cancelled: &dyn Fn() -> bool) -> W
     if let Some(tree) = head {
         for relative in tree.files.into_keys() {
             if expired() {
-                result.partial = true;
+                result.incomplete(if cancelled() {
+                    "cancelled"
+                } else {
+                    "750 ms deadline"
+                });
                 break;
             }
             let path = root.join(&relative);
@@ -205,7 +234,7 @@ pub fn capture_worktree_evidence(root: &Path, cancelled: &dyn Fn() -> bool) -> W
             {
                 result.dirty.insert(relative, "deleted".into());
             } else {
-                result.partial = true;
+                result.incomplete("tracked path unresolved");
             }
         }
     }
@@ -271,9 +300,15 @@ mod tests {
         dir.write("small", "ok");
         let mark = capture_worktree_evidence(dir.path(), &|| false);
         assert!(mark.partial && mark.head.is_none());
+        assert!(
+            mark.reasons
+                .iter()
+                .any(|reason| reason.contains("per-file"))
+        );
         assert_eq!(mark.files.len(), 1);
         let cancelled = capture_worktree_evidence(dir.path(), &|| true);
         assert!(cancelled.partial && cancelled.files.is_empty());
+        assert!(cancelled.reasons.contains("cancelled"));
     }
 
     #[test]

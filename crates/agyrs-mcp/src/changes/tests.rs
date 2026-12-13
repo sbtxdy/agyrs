@@ -3,6 +3,24 @@ use super::*;
 use agyrs_core::rev::sha256_hex;
 use std::path::PathBuf;
 
+fn render(
+    journal: &CheckpointEvidence,
+    target: &str,
+    current: &WorktreeEvidence,
+    source: Option<&dyn DeltaSource>,
+    limit: usize,
+) -> ToolOutput {
+    render_page(
+        journal,
+        target,
+        current,
+        source,
+        limit,
+        &Request::default(),
+        true,
+    )
+}
+
 fn evidence(files: &[(&str, &str)]) -> WorktreeEvidence {
     WorktreeEvidence {
         files: files
@@ -139,6 +157,51 @@ fn rollback_net_is_unchanged_and_no_mark_cannot_prove_initial_inventory() {
     assert_eq!(data["complete"], false);
     assert_eq!(data["pre_existing"], json!([]));
     assert_eq!(data["verify_delta"], "unavailable");
+}
+
+#[test]
+fn changes_pages_prioritize_anomalies_and_reject_stale_evidence() {
+    let start = evidence(&[("file", "seed")]);
+    let mut tx = journal(&start);
+    for id in 3..60 {
+        tx.events.push(event(id, "file", "seed", "seed"));
+    }
+    let now = evidence(&[("file", "manual")]);
+    let receipt = render(&tx, "task", &now, None, 2048);
+    let first = receipt.structured_content.as_ref().unwrap();
+    assert_eq!(first["totals"]["transactions"], 57);
+    for key in ["unknown", "external", "net"] {
+        assert_eq!(first["totals"][key], 1, "{first}");
+        assert_eq!(first[key][0]["path"], "file", "{first}");
+    }
+    let mut page = first.clone();
+    let mut rows = Vec::new();
+    loop {
+        rows.extend(page["transactions"].as_array().unwrap().iter().cloned());
+        let Some(args) = page["cursor"].get("arguments") else {
+            break;
+        };
+        let request: Request = serde_json::from_value(args.clone()).unwrap();
+        let output = render_page(&tx, "task", &now, None, 2048, &request, true);
+        assert!(!output.is_error, "{}", output.text);
+        page = output.structured_content.unwrap();
+        assert!(rows.len() <= tx.events.len());
+    }
+    assert_eq!(rows, tx.events.iter().map(event_row).collect::<Vec<_>>());
+    let request: Request = serde_json::from_value(first["cursor"]["arguments"].clone()).unwrap();
+    assert!(render_page(&tx, "task", &start, None, 2048, &request, true).is_error);
+    let small = Request {
+        cwd: Some(r"D:\agyrs".into()),
+        session_id: Some("sample".into()),
+        ..Default::default()
+    };
+    let narrow = render_page(&tx, "task", &now, None, 1024, &small, true);
+    assert!(narrow.text.contains("unknown=1"), "{}", narrow.text);
+    assert!(narrow.structured_content.as_ref().unwrap()["cursor"].is_object());
+    assert_eq!(
+        narrow,
+        agyrs_core::budget::clamp_tool_output_to_wire_bytes(narrow.clone(), 1024)
+    );
 }
 
 #[test]

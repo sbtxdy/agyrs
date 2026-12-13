@@ -238,7 +238,7 @@ pub(super) async fn run_read_cli(
         return Ok(out);
     }
     Ok(CliOutcome::from_tool_output(
-        crate::hooks::read_slices(Value::Object(payload), &cwd, cfg, None).await,
+        crate::hooks::read_slices(Value::Object(payload), &cwd, cfg, None, None).await,
     ))
 }
 

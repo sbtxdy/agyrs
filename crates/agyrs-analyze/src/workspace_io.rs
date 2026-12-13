@@ -5,6 +5,7 @@ use agyrs_core::args::{
     with_validation_example,
 };
 use agyrs_core::budget::enforce_char_and_byte_budget;
+use agyrs_core::continuation::Coverage;
 use agyrs_core::encoding::{
     BoundedTextRead, BoundedTextReadWithMeta, RequestedEncoding, read_text_file_bounded,
     read_text_file_bounded_auto_gb_with_meta,
@@ -38,6 +39,32 @@ pub(crate) struct WalkedFile {
 pub(crate) struct RepoWalkResult {
     pub files: Vec<WalkedFile>,
     pub truncated: bool,
+}
+
+/// A bounded rendering and the collection/render decisions that produced it.
+pub(crate) struct Report {
+    pub text: String,
+    pub coverage: Coverage,
+}
+
+impl Report {
+    pub fn bounded(text: String, budget: DualBudget, mut coverage: Coverage) -> Self {
+        let text = if budget.fits(&text) {
+            text
+        } else {
+            coverage.omit("output_budget");
+            enforce_char_and_byte_budget(&text, budget.chars, budget.bytes)
+        };
+        Self { text, coverage }
+    }
+
+    pub fn into_output(self) -> ToolOutput {
+        ToolOutput {
+            text: self.text,
+            is_error: false,
+            structured_content: Some(self.coverage.metadata()),
+        }
+    }
 }
 
 /// Simultaneous character + UTF-8 byte ceiling shared by `diff_impact`, `dep_graph`, `affected_tests`, `symbol_refs`, `repo_map`, and `pack_context`.
@@ -99,14 +126,17 @@ impl DualBudget {
         secondary: Option<(&str, usize, usize)>,
         render_secondary: impl FnOnce(Self) -> String,
         render_primary: impl FnOnce(Self) -> String,
-    ) -> String {
+    ) -> Report {
         let sep = "\n\n";
         let full = match secondary {
             Some((sec, _, _)) => format!("{header}{sep}{primary_full}{sep}{sec}"),
             None => format!("{header}{sep}{primary_full}"),
         };
         if self.fits(&full) {
-            return full;
+            return Report {
+                text: full,
+                coverage: Coverage::default(),
+            };
         }
 
         let avail = self.sub(header).sub(sep);
@@ -122,7 +152,9 @@ impl DualBudget {
             Some(sec) => format!("{header}{sep}{primary}{sep}{sec}"),
             None => format!("{header}{sep}{primary}"),
         };
-        enforce_char_and_byte_budget(&combined, self.chars, self.bytes)
+        let mut coverage = Coverage::default();
+        coverage.omit("output_budget");
+        Report::bounded(combined, self, coverage)
     }
 }
 

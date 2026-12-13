@@ -168,6 +168,65 @@ async fn verify_delta_binds_to_checkpoint_command_workspace_session_and_source()
 }
 
 #[tokio::test]
+async fn rollback_plan_rev_binds_head_selected_paths_force_and_disk_bytes() {
+    let dir = TestDir::new("checkpoint-preview");
+    let root = dir.path();
+    let a = root.join("a.txt");
+    apply(
+        root,
+        json!([{"path":"a.txt","create":"A"},{"path":"b.txt","create":"B"}]),
+    )
+    .await;
+    let args = json!({"action":"rollback","target":"initial","paths":["a.txt"],"force":true});
+    let mut preview = args.clone();
+    preview["dry_run"] = json!(true);
+    let out = run_checkpoint(preview.clone(), root, cfg()).await;
+    let rev = out.structured_content.unwrap()["plan_rev"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(out.text.contains(&rev));
+    let mut commit = args.clone();
+    commit["plan_rev"] = json!(rev);
+    for (key, value) in [
+        ("paths", json!(["b.txt"])),
+        ("force", json!(false)),
+        ("target", json!("last")),
+    ] {
+        let mut changed = commit.clone();
+        changed[key] = value;
+        let out = run_checkpoint(changed, root, cfg()).await;
+        assert!(
+            out.is_error && out.text.contains("plan_rev"),
+            "{}",
+            out.text
+        );
+    }
+    fs::write(&a, b"manual").unwrap();
+    let out = run_checkpoint(commit.clone(), root, cfg()).await;
+    assert!(
+        out.is_error && out.text.contains("plan_rev"),
+        "{}",
+        out.text
+    );
+    assert_eq!(fs::read(&a).unwrap(), b"manual");
+    fs::write(&a, b"A").unwrap();
+    apply(root, json!([{"path":"c.txt","create":"C"}])).await;
+    let out = run_checkpoint(commit.clone(), root, cfg()).await;
+    assert!(
+        out.is_error && out.text.contains("plan_rev"),
+        "{}",
+        out.text
+    );
+    let out = run_checkpoint(preview, root, cfg()).await;
+    commit["plan_rev"] = out.structured_content.unwrap()["plan_rev"].clone();
+    checkpoint(root, commit).await;
+    assert!(!a.exists());
+    assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"B");
+    assert_eq!(fs::read(root.join("c.txt")).unwrap(), b"C");
+}
+
+#[tokio::test]
 async fn checkpoint_rollback_guards_entire_batch_and_preserves_bytes() {
     let dir = TestDir::new("checkpoint-conflict");
     let root = dir.path();
@@ -242,6 +301,45 @@ async fn renames_restore_overwritten_destinations_and_checkpoint_history() {
     checkpoint(root, json!({"action":"rollback","target":"start"})).await;
     assert_eq!(fs::read(root.join("a")).expect("original a"), b"left");
     assert_eq!(fs::read(root.join("b")).expect("original b"), b"right");
+}
+
+#[tokio::test]
+async fn fifth_mark_evicts_inventory_but_retains_the_rollback_anchor() {
+    let dir = TestDir::new("mark-proof-eviction");
+    for n in 1..=5 {
+        let out = run_checkpoint_with_evidence(
+            json!({"action":"mark","label":format!("task{n}")}),
+            dir.path(),
+            cfg(),
+            &[],
+            None,
+            Some(|_| b"proof".to_vec()),
+        )
+        .await;
+        assert!(
+            !out.is_error && out.text.contains("inventory=stored"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("verify_baseline=unavailable"));
+        if n == 5 {
+            assert!(
+                out.text.contains("evicted inventory for task1"),
+                "{}",
+                out.text
+            );
+        }
+    }
+    let listing = checkpoint(dir.path(), json!({"action":"list"})).await;
+    assert!(
+        listing.contains("task1 -> t000 [rollback=retained, inventory=unavailable]"),
+        "{listing}"
+    );
+    assert!(listing.contains("task5 -> t000 [rollback=retained, inventory=stored]"));
+    apply(dir.path(), json!([{"path":"after.txt", "create":"hello"}])).await;
+    assert!(dir.path().join("after.txt").exists());
+    checkpoint(dir.path(), json!({"action":"rollback", "target":"task1"})).await;
+    assert!(!dir.path().join("after.txt").exists());
 }
 
 #[tokio::test]
@@ -739,8 +837,7 @@ async fn checkpoint_rollback_respects_outside_cwd_opt_in_while_preserving_readon
         &[git_change],
         restore::RollbackOptions {
             force: true,
-            dry_run: false,
-            range: None,
+            ..Default::default()
         },
         cfg(),
         &LockConflicts::default(),
@@ -1118,6 +1215,7 @@ async fn checkpoint_list_shows_t000_baseline_and_compact_path_summaries() {
         time_ms: 123,
         source: JournalSource::Apply,
         renames: Vec::new(),
+        hook_batch: None,
         changes: vec![Change {
             before_path: ws.join("Old.rs"),
             after_path: ws.join("old.rs"),
@@ -1309,6 +1407,7 @@ async fn quota_eviction_advances_floor_baseline_expiry_hint_and_rollback() {
         paths: None,
         dry_run: false,
         force: false,
+        plan_rev: None,
         session_id: None,
     }
     .execute(&mut session, scope, 9_800, cfg(), &LockConflicts::default())
@@ -1326,6 +1425,7 @@ async fn quota_eviction_advances_floor_baseline_expiry_hint_and_rollback() {
         paths: None,
         dry_run: false,
         force: false,
+        plan_rev: None,
         session_id: None,
     }
     .execute(&mut session, scope, 9_800, cfg(), &LockConflicts::default())
@@ -1343,6 +1443,7 @@ async fn quota_eviction_advances_floor_baseline_expiry_hint_and_rollback() {
         paths: None,
         dry_run: false,
         force: false,
+        plan_rev: None,
         session_id: None,
     }
     .execute(&mut session, scope, 9_800, cfg(), &LockConflicts::default())
@@ -1376,6 +1477,7 @@ fn checkpoint_list_empty_workspace_hints_other_recorded_roots() {
         time_ms: 100,
         source: JournalSource::Apply,
         renames: Vec::new(),
+        hook_batch: None,
         changes: Vec::new(),
         disk_bytes: 0,
     });
@@ -1385,6 +1487,7 @@ fn checkpoint_list_empty_workspace_hints_other_recorded_roots() {
         time_ms: 200,
         source: JournalSource::Apply,
         renames: Vec::new(),
+        hook_batch: None,
         changes: Vec::new(),
         disk_bytes: 0,
     });
@@ -1529,8 +1632,7 @@ async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
         std::slice::from_ref(&cross_change),
         restore::RollbackOptions {
             force: true,
-            dry_run: false,
-            range: None,
+            ..Default::default()
         },
         cfg(),
         &LockConflicts::default(),
@@ -1575,8 +1677,7 @@ async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
         &[dir_change],
         restore::RollbackOptions {
             force: true,
-            dry_run: false,
-            range: None,
+            ..Default::default()
         },
         cfg(),
         &LockConflicts::default(),
@@ -1603,8 +1704,7 @@ async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
         &[cross_change],
         restore::RollbackOptions {
             force: true,
-            dry_run: false,
-            range: None,
+            ..Default::default()
         },
         cfg(),
         &LockConflicts::default(),
@@ -2621,6 +2721,7 @@ proptest! {
                         paths: None,
                         dry_run: false,
                         force: false,
+                        plan_rev: None,
                         session_id: None,
                     }
                     .execute(&mut session, scope, 8192, cfg(), &locks)
@@ -2662,6 +2763,7 @@ proptest! {
                         paths: paths.clone(),
                         dry_run: false,
                         force,
+                        plan_rev: None,
                         session_id: None,
                     }
                     .execute(&mut session, scope, 8192, cfg(), &locks);
@@ -3049,6 +3151,7 @@ proptest! {
                         paths: None,
                         dry_run: false,
                         force: false,
+                        plan_rev: None,
                         session_id: None,
                     }
                     .execute_detached_in(&local_session, scope, 8192, prop_cfg, &locks)
@@ -3074,6 +3177,7 @@ proptest! {
                         paths: None,
                         dry_run: false,
                         force: false,
+                        plan_rev: None,
                         session_id: None,
                     }
                     .execute_detached_in(&local_session, scope, 8192, prop_cfg, &locks);
@@ -3158,14 +3262,15 @@ async fn checkpoint_mark_skips_pending_tx_and_discard_leaves_no_dangling_label()
     let skipped_msg =
         mark_label_in_session(&mut session, &canon_ws, Some("while_t2_pending".into()))
             .expect("mark skips pending t2");
-    assert_eq!(skipped_msg, format!("Marked while_t2_pending at t{t1:03}"));
+    assert!(skipped_msg.starts_with(&format!("Marked while_t2_pending at t{t1:03} ")));
+    assert!(skipped_msg.contains("inventory=unavailable (pending transaction)"));
     assert_eq!(session.resolve(&canon_ws, "while_t2_pending"), Ok(t1));
 
     // When all transactions for this workspace are pending, mark falls back to `floor` (t000).
     session.pending.insert(t1);
     let floor_msg = mark_label_in_session(&mut session, &canon_ws, Some("all_pending".into()))
         .expect("mark falls back to floor when all tx pending");
-    assert_eq!(floor_msg, "Marked all_pending at t000");
+    assert!(floor_msg.starts_with("Marked all_pending at t000 "));
     assert_eq!(session.resolve(&canon_ws, "all_pending"), Ok(0));
     session.pending.remove(&t1);
 
@@ -3286,9 +3391,10 @@ async fn checkpoint_mark_skips_pending_tx_and_discard_leaves_no_dangling_label()
 
     let mark_res = mark_out.lock().take().expect("mark output");
     assert!(!mark_res.is_error, "{}", mark_res.text);
-    assert_eq!(
-        mark_res.text,
-        format!("Marked during_verify at {tx1_id}"),
+    assert!(
+        mark_res
+            .text
+            .starts_with(&format!("Marked during_verify at {tx1_id} ")),
         "mark during pending verify must skip the pending tx"
     );
 
@@ -3584,6 +3690,7 @@ async fn persistent_checkpoint_reopens_without_long_lock_recovers_corrupt_blob_a
             paths: None,
             dry_run: false,
             force: false,
+            plan_rev: None,
             session_id: None,
         }
         .execute(&mut s1, scope, 8192, cfg(), &LockConflicts::default())
@@ -3633,6 +3740,7 @@ async fn persistent_checkpoint_reopens_without_long_lock_recovers_corrupt_blob_a
         paths: None,
         dry_run: false,
         force: false,
+        plan_rev: None,
         session_id: None,
     }
     .execute(&mut s3, scope, 8192, cfg(), &LockConflicts::default())
@@ -3840,6 +3948,7 @@ fn external_commit_retains_pre_blob_when_evicting_sole_previous_holder() {
         paths: None,
         dry_run: false,
         force: false,
+        plan_rev: None,
         session_id: None,
     }
     .execute(&mut s2, scope, 8192, cfg(), &LockConflicts::default())
@@ -4236,6 +4345,7 @@ fn ephemeral_external_hook_reuses_pre_blob_without_already_exists_or_history_los
         paths: None,
         dry_run: false,
         force: false,
+        plan_rev: None,
         session_id: None,
     }
     .execute(&mut session, scope, 8192, cfg(), &LockConflicts::default())

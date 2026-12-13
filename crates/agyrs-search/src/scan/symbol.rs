@@ -13,8 +13,8 @@ use super::indexed_glob::{
 use super::matcher::FileTypeMatcher;
 use crate::ast::enclosing::{IndexedOutlineSymbol, flatten_outline_symbols};
 use crate::parse::types::{
-    DIR_SEARCH_MAX_FILE_BYTES, ExecutedQuerySection, QueryBudget, SINGLE_FILE_SEARCH_MAX_BYTES,
-    SearchQuery, abs_posix_display, is_non_prod_path, relative_prefix_with_index,
+    DIR_SEARCH_MAX_FILE_BYTES, QueryBudget, SINGLE_FILE_SEARCH_MAX_BYTES, SearchBody, SearchQuery,
+    abs_posix_display, is_non_prod_path, relative_prefix_with_index,
 };
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::encoding::{
@@ -269,26 +269,13 @@ struct Scope {
     max_bytes: usize,
 }
 
-pub(crate) struct SymbolResult {
-    body: String,
-    page: Option<serde_json::Value>,
-}
-
-impl SymbolResult {
-    pub fn into_section(self, header: String) -> ExecutedQuerySection {
-        let mut section = ExecutedQuerySection::ok(header, &self.body);
-        section.result_page = self.page;
-        section
-    }
-}
-
 fn rank(
     scope: Scope,
     query: &SearchQuery,
     budget: &QueryBudget,
     analyzer: &dyn AstAnalyzer,
     cache: Option<&FileAstCache>,
-) -> Result<SymbolResult, String> {
+) -> Result<SearchBody, String> {
     let pattern = words(&query.pattern);
     let terms: Vec<_> = pattern.split_ascii_whitespace().collect();
     if terms.is_empty() || terms.len() > 32 || pattern.chars().count() > 512 {
@@ -350,6 +337,16 @@ fn rank(
     }
     let mut lines = Vec::new();
     let partial = scope.partial || ranked.timed_out || ranked.skipped != 0;
+    let mut coverage = agyrs_core::continuation::Coverage::default();
+    if scope.partial {
+        coverage.scan_gap("discovery_limit");
+    }
+    if ranked.timed_out {
+        coverage.scan_gap("scan_budget");
+    }
+    if ranked.skipped != 0 {
+        coverage.scan_gap("skipped_files");
+    }
     if partial {
         lines.push(format!(
             "[incomplete scan: discovery_partial={}, timed_out={}, skipped={}]",
@@ -381,19 +378,21 @@ fn rank(
         lines.push(clamp_fuzzy_line(&line, query.max_line_chars));
     }
     if ranked.count > limit {
+        coverage.omit("max_results");
         lines.push(format!(
             "... [truncated: showing {} of {} symbols]",
             limit - offset,
             ranked.count
         ));
     }
-    Ok(SymbolResult {
-        body: lines.join("\n"),
+    Ok(SearchBody {
+        text: lines.join("\n"),
+        coverage,
         page,
     })
 }
 
-pub(crate) fn run_symbol_search(params: &TextSearchParams<'_>) -> Result<SymbolResult, String> {
+pub(crate) fn run_symbol_search(params: &TextSearchParams<'_>) -> Result<SearchBody, String> {
     let query = params.query;
     let single = params.target_meta.is_file();
     let discovery = match discover_static_targets(params)? {
@@ -406,11 +405,12 @@ pub(crate) fn run_symbol_search(params: &TextSearchParams<'_>) -> Result<SymbolR
             {
                 return Err(crate::parse::paging::STALE_PAGE.into());
             }
-            let body = result.single_file_skip_note.map_or_else(
-                || "(no symbols matched)".into(),
-                |note| format!("[incomplete scan: {note}]"),
-            );
-            return Ok(SymbolResult { body, page: None });
+            let mut body = SearchBody::new("(no symbols matched)".into());
+            if let Some(note) = result.single_file_skip_note {
+                body.text = format!("[incomplete scan: {note}]");
+                body.coverage.scan_gap("skipped_files");
+            }
+            return Ok(body);
         }
     };
     let scope = Scope {
@@ -437,7 +437,7 @@ pub(crate) fn run_symbol_search(params: &TextSearchParams<'_>) -> Result<SymbolR
 
 pub(crate) fn try_run_indexed_symbol(
     params: &IndexedTextSearchParams<'_>,
-) -> Option<Result<SymbolResult, String>> {
+) -> Option<Result<SearchBody, String>> {
     let query = params.query;
     let type_matcher = FileTypeMatcher::build(query.file_type.as_deref()).ok()?;
     let glob = parse_glob_filter(query.glob.as_deref(), false).ok()?;

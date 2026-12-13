@@ -10,6 +10,10 @@ struct ChangesCliArgs {
     #[arg(long)]
     target: Option<String>,
     #[arg(long)]
+    result_offset: Option<usize>,
+    #[arg(long)]
+    expected_rev: Option<String>,
+    #[arg(long)]
     session_id: Option<String>,
     #[command(flatten)]
     common: CommonBaseArgs,
@@ -34,6 +38,8 @@ pub(super) async fn run_changes_cli(
         (Map::new(), None)
     };
     insert_opt(&mut payload, "target", cli.target);
+    insert_opt(&mut payload, "result_offset", cli.result_offset);
+    insert_opt(&mut payload, "expected_rev", cli.expected_rev);
     insert_opt(&mut payload, "session_id", cli.session_id);
     if !include_verification {
         payload.insert("_omit_verification".into(), Value::Bool(true));
@@ -43,6 +49,8 @@ pub(super) async fn run_changes_cli(
 
 #[derive(Debug, Parser)]
 struct CheckpointCliArgs {
+    #[arg(long)]
+    plan_rev: Option<String>,
     #[arg(long = "path", allow_hyphen_values = true)]
     paths: Vec<String>,
     #[arg(
@@ -120,6 +128,7 @@ pub(super) async fn run_checkpoint_cli(
         payload.insert("action".into(), json!(action));
         (payload, None)
     };
+    insert_opt(&mut payload, "plan_rev", cli.plan_rev);
     if let Some(val) = cli.dry_run {
         payload.insert("dry_run".into(), json!(val));
     }

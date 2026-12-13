@@ -1351,7 +1351,8 @@ async fn indexed_search_discloses_walk_blind_spots_like_cold_scan() {
         Some(""),
     )
     .expect("indexed glob must serve from hot index")
-    .expect("indexed glob ok");
+    .expect("indexed glob ok")
+    .text;
     assert!(
         glob_out.starts_with(
             "[incomplete scan: 1 unreachable dir (blind spot); matches are a lower bound]\n"

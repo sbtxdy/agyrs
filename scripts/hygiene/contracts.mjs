@@ -906,6 +906,8 @@ export function checkCodexAndHostProfilesLockstep(
   for (const token of [
     "%LOCALAPPDATA%\\agyrs-codex\\ipc",
     "%LOCALAPPDATA%\\agyrs-codex\\data",
+    "AGYRS_HOST_PROFILE=codex",
+    '"%~dp0agyrs.exe" hook-codex',
     "--tools __TOOLS__",
   ]) {
     if (!startCmd.includes(token)) {
@@ -942,7 +944,7 @@ export function checkCodexAndHostProfilesLockstep(
         issues.push({
           rule: "CODEX_MANIFEST_LOCKSTEP",
           location: `codex/hooks.json missing required hook event '${ev}'`,
-          fix: `Register '${ev}' in codex/hooks.json pointing to hooks/codex_hook.py.`,
+          fix: `Register '${ev}' in codex/hooks.json pointing to the hook-codex launcher.`,
         });
         continue;
       }
@@ -954,11 +956,11 @@ export function checkCodexAndHostProfilesLockstep(
         });
       }
       const cmd = entries[0]?.hooks?.[0]?.command ?? "";
-      if (!cmd.includes("codex_hook.py")) {
+      if (!cmd.includes("start-mcp.cmd") || !cmd.includes("hook-codex") || entries.length !== 1 || entries[0].hooks?.length !== 1) {
         issues.push({
           rule: "CODEX_MANIFEST_LOCKSTEP",
-          location: `codex/hooks.json ${ev} command does not invoke codex_hook.py`,
-          fix: `Route ${ev} in codex/hooks.json through hooks/codex_hook.py.`,
+          location: `codex/hooks.json ${ev} needs one hook-codex command`,
+          fix: `Route ${ev} in codex/hooks.json through start-mcp.cmd hook-codex.`,
         });
       }
     }

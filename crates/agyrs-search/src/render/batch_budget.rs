@@ -9,7 +9,9 @@ use agyrs_core::budget::{
     compute_floored_water_fill_budgets, fit_sections, truncate_with_byte_notice,
     truncate_with_char_notice,
 };
+use agyrs_core::continuation::{self, Coverage};
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
+use serde_json::{Value, json};
 use std::path::Path;
 
 const BROAD_SCAN_TIP: &str = "\n... [tip: for broad scans, use output_mode: \"summary\", \"files_with_matches\", or \"count\"]";
@@ -89,6 +91,7 @@ fn apply_section_budgets(
     max_chars: usize,
     max_bytes: usize,
     separator: &str,
+    clipped: &mut [bool],
 ) -> Vec<String> {
     let raw_sections: Vec<String> = executed.iter().map(|e| e.text.clone()).collect();
     let joined = raw_sections.join(separator);
@@ -137,6 +140,7 @@ fn apply_section_budgets(
             if raw_char_lens[idx] <= char_budget && raw_byte_lens[idx] <= byte_budget {
                 return ex.text.clone();
             }
+            clipped[idx] = true;
             let mut trimmed = ex
                 .content_result
                 .as_ref()
@@ -174,16 +178,95 @@ pub(crate) fn format_batch_search_output(
     max_chars: usize,
     inline_max_bytes: usize,
 ) -> (String, bool) {
-    let (text, all_failed, _) =
-        format_batch_search_output_with_status(executed, max_chars, inline_max_bytes);
-    (text, all_failed)
+    let batch = render_batch(executed, max_chars, inline_max_bytes);
+    (batch.text, batch.all_failed)
 }
 
-pub fn format_batch_search_output_with_status(
+struct RenderedBatch {
+    text: String,
+    all_failed: bool,
+    clipped: Vec<bool>,
+}
+
+impl RenderedBatch {
+    fn metadata(&self, executed: &[ExecutedQuerySection]) -> Value {
+        let mut combined = Coverage::default();
+        let mut queries = Vec::with_capacity(executed.len());
+        for (idx, section) in executed.iter().enumerate() {
+            let mut coverage = section.coverage.clone();
+            // A result cursor advances past the whole section. Only offer it when
+            // every row of this section was actually delivered on this page.
+            let mut page = if self.clipped[idx] {
+                coverage.omit("output_budget");
+                coverage.metadata()
+            } else if let Some(mut page) = section.result_page.clone() {
+                coverage.attach(&mut page);
+                page
+            } else {
+                coverage.metadata()
+            };
+            if executed.len() == 1 {
+                return page;
+            }
+            combined.merge(&coverage);
+            page["query_index"] = json!(idx + 1);
+            queries.push(page);
+        }
+        let mut metadata = combined.metadata();
+        metadata["queries"] = Value::Array(queries);
+        metadata
+    }
+}
+
+/// When the list of cursors alone would displace the spill reader, keep it
+/// inside the same versioned snapshot as one replayable JSON object per line.
+fn spill_continuations(
+    text: &mut String,
+    mut next: Value,
+    inline_max_bytes: usize,
+) -> (Value, Option<String>) {
+    let mut extra = json!({
+        "scan_complete":next["scan_complete"],
+        "results_omitted":next["results_omitted"],
+        "reasons":next["reasons"]
+    });
+    let hint = format_text_cursor(&next);
+    if hint.is_none() && !next["queries"].is_array() {
+        return (extra, None);
+    }
+    // Reserve space for the read_slices cursor, envelope and spill footer.
+    let reserve = 768 + continuation::overhead(&extra);
+    if continuation::overhead(&next) + reserve <= inline_max_bytes {
+        extra["next_results"] = next;
+        return (extra, hint);
+    }
+    if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    let start = text.lines().count() + 1;
+    let rows = if let Some(queries) = next.get_mut("queries").and_then(Value::as_array_mut) {
+        std::mem::take(queries)
+    } else {
+        next["query_index"] = json!(1);
+        vec![next]
+    };
+    let end = start + rows.len() - 1;
+    for row in rows {
+        text.push_str(&row.to_string());
+        text.push('\n');
+    }
+    extra["next_results"] = json!({"format":"jsonl", "start_line":start, "end_line":end});
+    (
+        extra,
+        Some(format!("\n[query pages: spill L{start}-L{end}]")),
+    )
+}
+
+fn render_batch(
     executed: &[ExecutedQuerySection],
     max_chars: usize,
     inline_max_bytes: usize,
-) -> (String, bool, bool) {
+) -> RenderedBatch {
     let failed_count = executed.iter().filter(|e| e.is_error).count();
     let all_failed = !executed.is_empty() && failed_count == executed.len();
     let separator = "\n\n";
@@ -219,8 +302,20 @@ pub fn format_batch_search_output_with_status(
     } else {
         (body_max_chars, body_max_bytes)
     };
-    let sections = apply_section_budgets(executed, target_chars, target_bytes, separator);
+    let mut clipped = vec![false; executed.len()];
+    let sections = apply_section_budgets(
+        executed,
+        target_chars,
+        target_bytes,
+        separator,
+        &mut clipped,
+    );
     let mut body = fit_sections(&sections, target_chars, target_bytes, separator);
+    let sections_len = sections.iter().map(String::len).sum::<usize>()
+        + separator.len() * sections.len().saturating_sub(1);
+    if body.len() < sections_len {
+        clipped.fill(true);
+    }
     if reserve_tip
         && !body.contains(INLINE_OUTPUT_MODE_HINT)
         && body.chars().count() + tip.chars <= body_max_chars
@@ -230,12 +325,15 @@ pub fn format_batch_search_output_with_status(
     }
 
     let mut final_text = format!("{body}{partial_note}");
-    let mut was_truncated = over_budget || final_text.contains("... [truncated");
     if final_text.len() > inline_max_bytes {
         final_text = truncate_with_byte_notice(&final_text, inline_max_bytes);
-        was_truncated = true;
+        clipped.fill(true);
     }
-    (final_text, all_failed, was_truncated)
+    RenderedBatch {
+        text: final_text,
+        all_failed,
+        clipped,
+    }
 }
 
 pub(crate) fn finalize_batch_search_output(
@@ -245,77 +343,59 @@ pub(crate) fn finalize_batch_search_output(
     inline_max_bytes: usize,
     config: &ToolRuntimeConfig,
 ) -> ToolOutput {
-    let result_page = final_executed
-        .first()
-        .and_then(|section| section.result_page.clone());
-    let (text, all_failed, was_truncated) =
-        format_batch_search_output_with_status(final_executed, max_chars, inline_max_bytes);
-    let metadata = result_page.unwrap_or_else(|| {
-        agyrs_core::continuation::end(
-            !was_truncated
-                && !final_executed
-                    .iter()
-                    .any(|section| section.is_error || section.header.ends_with(" [partial]")),
-        )
-    });
+    let mut inline = render_batch(final_executed, max_chars, inline_max_bytes);
+    if inline.all_failed {
+        return ToolOutput::err(inline.text);
+    }
+    let mut metadata = inline.metadata(final_executed);
     let wire_overflow = config.spill_enabled
         && agyrs_core::spill::exceeds_wire_budget(
-            &text,
-            inline_max_bytes.saturating_sub(agyrs_core::continuation::overhead(&metadata)),
+            &inline.text,
+            inline_max_bytes.saturating_sub(continuation::overhead(&metadata)),
         );
     let cursor_overflow = config.spill_enabled
-        && text_cursor_overflows(&text, &metadata, max_chars, inline_max_bytes);
-    if !all_failed && config.spill_enabled && (was_truncated || wire_overflow || cursor_overflow) {
+        && text_cursor_overflows(&inline.text, &metadata, max_chars, inline_max_bytes);
+    if config.spill_enabled && (inline.clipped.contains(&true) || wire_overflow || cursor_overflow)
+    {
         let spill_chars = config.spill_max_chars.max(1);
         let spill_bytes = spill_chars.saturating_mul(4).max(inline_max_bytes);
-        let (full_text, _, _) =
-            format_batch_search_output_with_status(final_executed, spill_chars, spill_bytes);
-        if (full_text != text || wire_overflow || cursor_overflow)
+        let mut full = render_batch(final_executed, spill_chars, spill_bytes);
+        let next = full.metadata(final_executed);
+        let body_bytes = full.text.len();
+        let (extra, hint) = spill_continuations(&mut full.text, next, inline_max_bytes);
+        if (full.text != inline.text || wire_overflow || cursor_overflow)
             && let Some(spilled) =
-                agyrs_core::spill::spill_large_output("batch_search", validated_cwd, &full_text)
+                agyrs_core::spill::spill_large_output("batch_search", validated_cwd, &full.text)
         {
-            let next_results =
-                metadata["cursor"].is_object() && full_text.starts_with(&final_executed[0].text);
-            let hint = next_results
-                .then(|| format_text_cursor(&metadata))
-                .flatten();
-            let limit = if next_results {
-                inline_max_bytes.saturating_sub(agyrs_core::continuation::overhead(&metadata))
-            } else {
-                inline_max_bytes
-            };
-            let mut output = spilled.paged_output(&full_text, limit, |limit| {
+            let limit = inline_max_bytes.saturating_sub(continuation::overhead(&extra));
+            let mut output = spilled.paged_output(&full.text, limit, |limit| {
                 agyrs_core::spill::pack_spilled_output(
                     max_chars,
                     limit,
                     &spilled,
                     |chars, bytes| {
                         render_spilled_preview(hint.as_deref(), chars, bytes, |c, b| {
-                            format_batch_search_output_with_status(final_executed, c, b).0
+                            continuation::preview(&full.text[..body_bytes], c, b)
                         })
                     },
                 )
             });
-            if next_results && let Some(page) = &mut output.structured_content {
-                page["next_results"] = metadata;
+            if let Some(Value::Object(page)) = &mut output.structured_content
+                && let Value::Object(fields) = extra
+            {
+                page.extend(fields);
             }
             return output;
         }
     }
-    if all_failed {
-        ToolOutput::err(text)
-    } else {
-        let clipped = metadata["cursor"].is_object() && !text.starts_with(&final_executed[0].text);
-        let structured = if wire_overflow || clipped {
-            agyrs_core::continuation::end(false)
-        } else {
-            metadata
-        };
-        let text = attach_text_cursor_if_fits(text, &structured, max_chars, inline_max_bytes);
-        ToolOutput {
-            text,
-            is_error: false,
-            structured_content: Some(structured),
-        }
+    if wire_overflow {
+        inline.clipped.fill(true);
+        metadata = inline.metadata(final_executed);
+    }
+    let text = attach_text_cursor_if_fits(inline.text, &metadata, max_chars, inline_max_bytes);
+    ToolOutput {
+        text,
+        is_error: false,
+        structured_content: Some(metadata),
     }
 }

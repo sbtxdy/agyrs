@@ -765,7 +765,8 @@ async fn exclude_tests_ignores_ancestor_tests_dir_outside_workspace_across_route
             &q, &app_root, &app_root, &budget, engine, None, None,
         )
         .expect("indexed_fuzzy should hit pre-warmed parent repo")
-        .expect("indexed_fuzzy ok");
+        .expect("indexed_fuzzy ok")
+        .text;
         if expect_hit {
             assert!(out.contains("src/"), "expected prod hit for {pat}: {out}");
         } else {

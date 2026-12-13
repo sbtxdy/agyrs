@@ -393,7 +393,7 @@ impl ExecutionService {
 
         // Ownership moves to the registry before the foreground tracking slot is released.
         // If the background quota is full, keep waiting on the original process and deadline.
-        let handoff_allowed = self.can_handoff_verify();
+        let handoff_allowed = self.can_handoff();
         let foreground_wait = req
             .foreground_wait_ms
             .filter(|_| handoff_allowed)
@@ -542,7 +542,10 @@ impl ExecutionService {
             timed_out,
             killed_by,
             pending_log,
-            capture_truncated: stdout_truncated || stderr_truncated,
+            capture_truncated: stdout_truncated
+                || stderr_truncated
+                || !handle.stdout().reached_eof()
+                || !handle.stderr().reached_eof(),
             error,
         }
     }

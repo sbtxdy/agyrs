@@ -244,6 +244,8 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("cwd", "--cwd"),
             ("target", "--target"),
             ("session_id", "--session-id"),
+            ("result_offset", "--result-offset"),
+            ("expected_rev", "--expected-rev"),
         ],
     );
     assert_schema_props_documented_in_help(
@@ -256,6 +258,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("target", "TARGET"),
             ("paths", "--path"),
             ("dry_run", "--dry-run"),
+            ("plan_rev", "--plan-rev"),
             ("force", "--force"),
             ("label", "LABEL"),
             ("session_id", "--session-id"),

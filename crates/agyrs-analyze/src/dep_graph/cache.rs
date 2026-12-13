@@ -11,8 +11,8 @@ use super::cache_state::{
 };
 use super::format::render_dep_graph;
 use super::graph::{
-    BuiltDependencyGraph, DepGraphView, FullDepGraphSnapshot, ResolvedFileEdges,
-    resolve_imports_to_edges,
+    BuiltDependencyGraph, DepGraphView, FullDepGraphSnapshot, MAX_SOURCE_FILE_BYTES,
+    ResolvedFileEdges, resolve_imports_to_edges,
 };
 use super::resolve::ImportResolver;
 use super::{
@@ -501,6 +501,7 @@ pub(super) fn execute_cached(
                         continue;
                     }
                     if let Some(entry) = cache.files.get(&rel) {
+                        scan_truncated |= entry.fingerprint.len > MAX_SOURCE_FILE_BYTES;
                         for dst in &entry.edges.locals {
                             if !parsed.contains(dst)
                                 && (!opts.exclude_tests || !is_test_path(Path::new(dst)))
@@ -583,6 +584,7 @@ pub(super) fn execute_cached(
             }
         }
 
+        scan_truncated |= had_transient_read_error;
         let built = BuiltDependencyGraph {
             forward_edges: sub_forward,
             cycle_forward_edges: sub_cycle_forward,
@@ -599,16 +601,16 @@ pub(super) fn execute_cached(
             scan_truncated,
             built.as_view(),
         );
-        if !scan_truncated && !had_transient_read_error && !disk_drift_detected {
+        if output.coverage.complete() && !had_transient_read_error && !disk_drift_detected {
             cache_ext.inner.lock().store_rendered(
                 render_key,
-                output.clone(),
+                output.text.clone(),
                 snap.content,
                 snap.catalog,
                 snap.manifest,
             );
         }
-        return Some(ToolOutput::ok(output));
+        return Some(output.into_output());
     }
 
     let need_full_sync = !cache.full_graph_built
@@ -621,7 +623,7 @@ pub(super) fn execute_cached(
         // Drop `cache` BEFORE reading `repo.read_state()` so locks are never nested.
         drop(cache);
 
-        let (candidates, supported_count, supported_truncated) = {
+        let (candidates, supported_count, mut supported_truncated) = {
             let state = repo.read_state();
             if !snap.matches_state(&state) {
                 return None;
@@ -638,6 +640,7 @@ pub(super) fn execute_cached(
                     break;
                 }
                 count += 1;
+                truncated |= !watcher_active && f.fingerprint.len > MAX_SOURCE_FILE_BYTES;
                 tasks.push(ExtractTask::from_indexed(f));
             }
             (tasks, count, truncated)
@@ -667,6 +670,7 @@ pub(super) fn execute_cached(
                         }
                     }
                     Some(fp) => {
+                        supported_truncated |= fp.len > MAX_SOURCE_FILE_BYTES;
                         if fp != task.fingerprint {
                             disk_drift_detected = true;
                         }
@@ -818,7 +822,7 @@ pub(super) fn execute_cached(
     } else {
         cache
     };
-    scan_truncated |= cache.supported_truncated;
+    scan_truncated |= cache.supported_truncated || had_transient_read_error;
 
     if watcher_active
         && !disk_drift_detected
@@ -870,17 +874,16 @@ pub(super) fn execute_cached(
         scan_truncated,
         view,
     );
-    let out = ToolOutput::ok(output.clone());
-    if !scan_truncated && !had_transient_read_error && !disk_drift_detected {
+    if output.coverage.complete() && !had_transient_read_error && !disk_drift_detected {
         cache.store_rendered(
             render_key,
-            output,
+            output.text.clone(),
             snap.content,
             snap.catalog,
             snap.manifest,
         );
     }
-    Some(out)
+    Some(output.into_output())
 }
 
 #[cfg(test)]

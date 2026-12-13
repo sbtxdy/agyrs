@@ -671,7 +671,7 @@ proptest! {
                 entries: &entries,
             },
             budget,
-        );
+        ).text;
         prop_assert!(
             out.chars().count() <= budget.chars && out.len() <= budget.bytes,
             "repo_map budget violated: chars={} > {} or bytes={} > {}",

@@ -1,8 +1,8 @@
 //! Adaptive skeleton formatting and DualBudget packing for `repo_map`.
 
 use super::pagerank::RankedNode;
-use crate::workspace_io::DualBudget;
-use agyrs_core::budget::enforce_char_and_byte_budget;
+use crate::workspace_io::{DualBudget, Report};
+use agyrs_core::continuation::Coverage;
 use std::fmt::Write as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -103,7 +103,8 @@ fn render_body_with_header(
     use_sigs_per_idx: &[bool],
     budget: DualBudget,
     make_header: &impl Fn(usize) -> String,
-) -> String {
+    mut coverage: Coverage,
+) -> Report {
     // Pass 1: measure how many entries fit under the tightest header reservation, then emit exact header.
     let probe_header = make_header(entries.len());
     let mut body = String::new();
@@ -130,22 +131,25 @@ fn render_body_with_header(
     out.push_str(&body);
     let omitted = entries.len().saturating_sub(rendered);
     if omitted > 0 {
+        coverage.omit("output_budget");
         let _ = write!(
             out,
             "\n... (+{omitted} more ranked files omitted; raise max_chars or set mode to names)"
         );
     }
-    enforce_char_and_byte_budget(&out, budget.chars, budget.bytes)
+    Report::bounded(out, budget, coverage)
 }
 
-pub(crate) fn render_repo_map(input: &RepoMapRenderInput<'_>, budget: DualBudget) -> String {
+pub(crate) fn render_repo_map(input: &RepoMapRenderInput<'_>, budget: DualBudget) -> Report {
     let ranking_kind = if input.seed_count > 0 {
         format!("personalized; {} seed(s)", input.seed_count)
     } else {
         "global PageRank".to_string()
     };
     let mut flags = Vec::new();
+    let mut coverage = Coverage::default();
     if input.scan_truncated || input.git_incomplete {
+        coverage.scan_gap("incomplete_scan");
         flags.push("incomplete scan");
     }
     if !input.exported_only {
@@ -163,7 +167,7 @@ pub(crate) fn render_repo_map(input: &RepoMapRenderInput<'_>, budget: DualBudget
             input.eligible_files,
             input.mode.as_str()
         );
-        return enforce_char_and_byte_budget(&msg, budget.chars, budget.bytes);
+        return Report::bounded(msg, budget, coverage);
     }
 
     let make_header = |detail_mode: &str, shown: usize| -> String {
@@ -176,24 +180,33 @@ pub(crate) fn render_repo_map(input: &RepoMapRenderInput<'_>, budget: DualBudget
     match input.mode {
         RepoMapMode::Signatures => {
             let sig_flags = vec![true; input.entries.len()];
-            render_body_with_header(input.entries, &sig_flags, budget, &|n| {
-                make_header("signatures", n)
-            })
+            render_body_with_header(
+                input.entries,
+                &sig_flags,
+                budget,
+                &|n| make_header("signatures", n),
+                coverage,
+            )
         }
         RepoMapMode::Names => {
             let name_flags = vec![false; input.entries.len()];
-            render_body_with_header(input.entries, &name_flags, budget, &|n| {
-                make_header("names", n)
-            })
+            render_body_with_header(
+                input.entries,
+                &name_flags,
+                budget,
+                &|n| make_header("names", n),
+                coverage,
+            )
         }
         RepoMapMode::Auto => {
             let full_hdr = make_header("auto/signatures", input.entries.len());
             if let Some((full_out, _)) =
                 try_build_blocks(input.entries, input.entries.len(), budget, &full_hdr)
             {
-                return enforce_char_and_byte_budget(&full_out, budget.chars, budget.bytes);
+                return Report::bounded(full_out, budget, coverage);
             }
 
+            coverage.omit("signature_budget");
             let hybrid_hdr = make_header("auto/adaptive", input.entries.len());
             let mut chosen_cut = 0usize;
             // Find the largest top-K prefix (>0) that keeps Signatures while tail files fit as Names.
@@ -212,13 +225,17 @@ pub(crate) fn render_repo_map(input: &RepoMapRenderInput<'_>, budget: DualBudget
                 && let Some((rendered, _)) =
                     try_build_blocks(input.entries, chosen_cut, budget, &hybrid_hdr)
             {
-                return enforce_char_and_byte_budget(&rendered, budget.chars, budget.bytes);
+                return Report::bounded(rendered, budget, coverage);
             }
 
             let name_flags = vec![false; input.entries.len()];
-            render_body_with_header(input.entries, &name_flags, budget, &|n| {
-                make_header("auto/names", n)
-            })
+            render_body_with_header(
+                input.entries,
+                &name_flags,
+                budget,
+                &|n| make_header("auto/names", n),
+                coverage,
+            )
         }
     }
 }

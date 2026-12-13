@@ -42,6 +42,184 @@ fn analyzer() -> Arc<dyn AstAnalyzer> {
 }
 
 #[tokio::test]
+async fn pack_reports_collection_and_render_limits_without_parsing_source() {
+    let ws = TempDirGuard::new("analyze-pack-coverage");
+    let source = concat!(
+        "// ... [truncated: sample]\n// more checks omitted\n",
+        "// caller scan incomplete\n// [warning: git diff output truncated]\n",
+        "// omitted by budget\n// mode: auto/adaptive\n",
+    );
+    ws.write("dispatch.rs", source);
+    let mut args = json!({"action":"pack_context", "paths":["dispatch.rs"], "line_numbers":false});
+    let full = run_analyze(
+        args.clone(),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(
+        !full.is_error && full.text.contains(source.trim()),
+        "{}",
+        full.text
+    );
+    assert!(!full.text.contains("[partial]"), "{}", full.text);
+    let metadata = full.structured_content.unwrap();
+    assert_eq!(metadata["scan_complete"], true);
+    assert_eq!(metadata["results_omitted"], false);
+    assert_eq!(metadata["complete"], true);
+
+    args["max_chars"] = json!(90);
+    let partial = run_analyze(args, ws.path(), ToolRuntimeConfig::default(), analyzer()).await;
+    assert!(
+        partial.text.contains("[partial]") && partial.text.chars().count() <= 90,
+        "{}",
+        partial.text
+    );
+    let metadata = partial.structured_content.unwrap();
+    assert_eq!(metadata["scan_complete"], true);
+    assert_eq!(metadata["results_omitted"], true);
+    assert_eq!(metadata["complete"], false);
+}
+
+#[tokio::test]
+async fn repo_map_distinguishes_unreadable_files_from_empty_symbol_lists() {
+    let ws = TempDirGuard::new("repo-map-scan-gaps");
+    ws.write(
+        "big.rs",
+        &format!("pub fn foo() {{}}\n//{}", "a".repeat(1024 * 1024)),
+    );
+    ws.write("empty.rs", "// no definitions\n");
+    for (path, complete) in [("big.rs", false), ("empty.rs", true)] {
+        let output = run_analyze(
+            json!({"action":"repo_map", "mode":"names", "paths":[path]}),
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            analyzer(),
+        )
+        .await;
+        let metadata = output.structured_content.unwrap();
+        assert_eq!(
+            metadata["scan_complete"], complete,
+            "{metadata}: {}",
+            output.text
+        );
+        assert_eq!(metadata["complete"], complete);
+        if !complete {
+            assert!(
+                metadata["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("skipped_files"))
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn dependency_graph_reports_cycle_limits_and_skipped_large_sources_cold_and_warm() {
+    let ws = TempDirGuard::new("analyze-dependency-limits");
+    for i in 0..21 {
+        ws.write(&format!("src/a{i}.ts"), &format!("import './b{i}';\n"));
+        ws.write(&format!("src/b{i}.ts"), &format!("import './a{i}';\n"));
+    }
+    let engine = agyrs_core::workspace::WorkspaceEngine::global();
+    for index in [None, Some(engine), Some(engine)] {
+        let out = run_analyze(
+            json!({"action":"dep_graph", "paths":["src"], "detect_cycles":true}),
+            ws.path(),
+            ToolRuntimeConfig::with_inline_max_bytes(16_384).with_workspace_engine(index),
+            analyzer(),
+        )
+        .await;
+        let meta = out.structured_content.unwrap();
+        assert_eq!(meta["results_omitted"], true, "{}", out.text);
+        assert_eq!(meta["reasons"], json!(["cycle_limit"]));
+    }
+    ws.write(
+        "big.ts",
+        &format!("import './src/a0';\n//{}", "x".repeat(2 * 1024 * 1024)),
+    );
+    engine.invalidate_paths(&[ws.path().join("big.ts")]);
+    for dir in ["deps", "both"] {
+        for index in [None, Some(engine), Some(engine)] {
+            let out = run_analyze(
+                json!({"action":"dep_graph", "paths":["big.ts"], "direction":dir}),
+                ws.path(),
+                ToolRuntimeConfig::default().with_workspace_engine(index),
+                analyzer(),
+            )
+            .await;
+            let meta = out.structured_content.unwrap();
+            assert_eq!(meta["scan_complete"], false, "{}", out.text);
+            assert_eq!(meta["complete"], false);
+        }
+    }
+}
+
+#[tokio::test]
+async fn spilled_analysis_collects_once_and_resumes_at_first_unseen_line() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingAnalyzer(AtomicUsize);
+    impl AstAnalyzer for CountingAnalyzer {
+        fn is_supported_path(&self, _: &std::path::Path) -> bool {
+            true
+        }
+
+        fn extract_symbols(
+            &self,
+            path: &std::path::Path,
+            _: &[&str],
+        ) -> Vec<agyrs_core::OutlineSymbol> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            // A second collection would see a different source snapshot.
+            std::fs::write(path, "pub fn changed_after_read() {}\n").unwrap();
+            Vec::new()
+        }
+    }
+
+    let ws = TempDirGuard::new("analyze-spill-once");
+    let source: String = (0..100)
+        .map(|idx| format!("pub fn read_once_{idx}() {{}}\n"))
+        .collect();
+    ws.write("dispatch.rs", &source);
+    let analyzer = Arc::new(CountingAnalyzer(AtomicUsize::new(0)));
+    let config = ToolRuntimeConfig {
+        inline_max_bytes: 1536,
+        spill_enabled: true,
+        ..ToolRuntimeConfig::default()
+    };
+    let result = run_analyze(
+        json!({"action":"pack_context", "paths":["dispatch.rs"]}),
+        ws.path(),
+        config,
+        Arc::<CountingAnalyzer>::clone(&analyzer),
+    )
+    .await;
+    assert_eq!(analyzer.0.load(Ordering::Relaxed), 1);
+    assert!(
+        !result.is_error && result.text.contains("read_once_0"),
+        "{}",
+        result.text
+    );
+    if resolve_plugin_data_dir().is_some() {
+        let path = extract_spill_path(&result.text).expect("spill path");
+        let _cleanup = SpillFileGuard(Some(path.clone()));
+        let full = std::fs::read_to_string(path).unwrap();
+        assert!(full.contains("read_once_99") && !full.contains("changed_after_read"));
+        let meta = result.structured_content.unwrap();
+        let start = meta["cursor"]["arguments"]["slices"][0]["start_line"]
+            .as_u64()
+            .unwrap() as usize;
+        let preview = result.text.lines().take(start - 1).collect::<Vec<_>>();
+        assert_eq!(preview, full.lines().take(start - 1).collect::<Vec<_>>());
+        assert!(start > 1);
+        assert_eq!(meta["remaining"], full.lines().count() + 1 - start);
+    }
+}
+
+#[tokio::test]
 async fn run_analyze_rejects_invalid_payloads_missing_or_unknown_actions() {
     let ws = TempDirGuard::new("analyze-validation");
     let cfg = ToolRuntimeConfig::default();
@@ -922,6 +1100,23 @@ async fn run_analyze_spills_oversized_result_and_respects_smaller_user_max_chars
         "{}",
         tiny.text
     );
+    let tiny_wire = run_analyze(
+        json!({"action":"repo_map", "max_chars":64}),
+        ws.path(),
+        ToolRuntimeConfig {
+            inline_max_bytes: 1024,
+            ..bounded_cfg
+        },
+        Arc::clone(&ast),
+    )
+    .await;
+    assert!(
+        tiny_wire.text.starts_with("[static] [partial]"),
+        "{}",
+        tiny_wire.text
+    );
+    assert!(tiny_wire.text.chars().count() <= 64);
+    assert!(tiny_wire.structured_content.unwrap()["cursor"].is_null());
     let bounded_out = run_analyze(
         json!({ "action": "repo_map", "max_chars": 1_000 }),
         ws.path(),

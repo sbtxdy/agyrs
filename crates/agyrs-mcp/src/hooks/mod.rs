@@ -1,6 +1,7 @@
 //! Antigravity lifecycle hooks (`PreToolUse`, `PostToolUse`, `PreInvocation`, and `SessionStart` IPC parsing).
 
 mod ast_notice;
+pub(crate) mod codex;
 mod git_drift;
 mod payload;
 mod policy;
@@ -196,7 +197,9 @@ fn cleanup_stale_pending_files(state_dir: &Path) {
     for entry in entries.take(MAX_PENDING_SCAN_FILES).flatten() {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        let is_pending = (name_str.starts_with("pending-") || name_str.starts_with("reads-"))
+        let is_pending = (name_str.starts_with("pending-")
+            || name_str.starts_with("patch-")
+            || name_str.starts_with("reads-"))
             && name_str.ends_with(".json");
         let is_stale_tmp = name_str.contains(".tmp.") || name_str.contains(".claim.");
         if !is_pending && !is_stale_tmp {
@@ -368,43 +371,63 @@ pub(crate) fn run_hook_pre_tool_sync(raw: &str, state_dir_override: Option<&Path
     };
 
     let state_dir = resolve_safe_hook_state_dir(Some(&ctx.ws_root), state_dir_override);
-    let extra_ro = if let Some(ref dir) = state_dir {
+    if let Err(reason) = check_hook_policy(&ctx, state_dir.as_deref()) {
+        return json!({ "decision": "deny", "reason": reason }).to_string();
+    }
+    let Some(state_dir) = state_dir else {
+        return ALLOW_JSON.to_string();
+    };
+    cleanup_stale_pending_files(&state_dir);
+    let pending = match capture_pending(&ctx) {
+        Ok(pending) => pending,
+        Err(err) => {
+            log_hook_failure("capture external before snapshot", &ctx.target_path, &err);
+            return ALLOW_JSON.to_string();
+        }
+    };
+    let (id_key, path_key) = pending_keys_for(
+        ctx.conversation_id.as_deref(),
+        ctx.tool_call_id.as_deref(),
+        &ctx.ws_root,
+        &pending.target_path,
+    );
+    let key = id_key.unwrap_or(path_key);
+    let pending_path = state_dir.join(format!("pending-{key}.json"));
+    if let Err(err) = write_json_atomic(&pending_path, &pending) {
+        log_hook_failure("write pending hook state", &pending_path, &err);
+    }
+    ALLOW_JSON.to_string()
+}
+
+fn check_hook_policy(
+    ctx: &payload::ResolvedHookContext,
+    state_dir: Option<&Path>,
+) -> Result<(), String> {
+    let extra_ro = if let Some(dir) = state_dir {
         let mut policy_roots: Vec<&Path> = ctx.policy_roots.iter().map(PathBuf::as_path).collect();
         for r in &ctx.extra_roots {
             if !policy_roots.contains(&r.as_path()) {
                 policy_roots.push(r.as_path());
             }
         }
-        match policy::read_extra_read_only_dirs(dir, &policy_roots) {
-            Ok(dirs) => dirs,
-            Err(err) => return json!({"decision":"deny", "reason":format!("Cannot read workspace read-only policy: {err}")}).to_string(),
-        }
+        policy::read_extra_read_only_dirs(dir, &policy_roots)
+            .map_err(|err| format!("Cannot read workspace read-only policy: {err}"))?
     } else {
         Vec::new()
     };
 
     for root in &ctx.policy_roots {
-        if let Err(reason) = check_read_only_path(root, &ctx.target_path, &extra_ro) {
-            return json!({ "decision": "deny", "reason": reason }).to_string();
-        }
+        check_read_only_path(root, &ctx.target_path, &extra_ro)?;
     }
+    Ok(())
+}
 
-    let Some(state_dir) = state_dir else {
-        return ALLOW_JSON.to_string();
-    };
-    cleanup_stale_pending_files(&state_dir);
-
-    let before_snapshot = match capture_external_before_blob(
+fn capture_pending(ctx: &payload::ResolvedHookContext) -> Result<PendingHookState, String> {
+    let before_snapshot = capture_external_before_blob(
         &ctx.ws_root,
         ctx.conversation_id.as_deref(),
         &ctx.target_path,
-    ) {
-        Ok(snapshot) => snapshot,
-        Err(err) => {
-            log_hook_failure("capture external before snapshot", &ctx.target_path, &err);
-            return ALLOW_JSON.to_string();
-        }
-    };
+    )?;
 
     let abs_target = before_snapshot.path.clone();
     let baseline = capture_pre_edit_ast(
@@ -413,27 +436,15 @@ pub(crate) fn run_hook_pre_tool_sync(raw: &str, state_dir_override: Option<&Path
         before_snapshot.is_dir,
         before_snapshot.link_target.is_some(),
     );
-    let (id_key, path_key) = pending_keys_for(
-        ctx.conversation_id.as_deref(),
-        ctx.tool_call_id.as_deref(),
-        &ctx.ws_root,
-        &abs_target,
-    );
-    let key = id_key.unwrap_or(path_key);
-    let pending = PendingHookState {
+    Ok(PendingHookState {
         created_at_ms: now_unix_ms(),
-        ws_root: ctx.ws_root,
+        ws_root: ctx.ws_root.clone(),
         target_path: abs_target,
-        conversation_id: ctx.conversation_id,
+        conversation_id: ctx.conversation_id.clone(),
         before_snapshot,
         before_syntax_issues: baseline.issues,
         before_exported_sigs: baseline.exported_sigs,
-    };
-    let pending_path = state_dir.join(format!("pending-{key}.json"));
-    if let Err(err) = write_json_atomic(&pending_path, &pending) {
-        log_hook_failure("write pending hook state", &pending_path, &err);
-    }
-    ALLOW_JSON.to_string()
+    })
 }
 
 fn consume_matching_pending(
@@ -525,6 +536,23 @@ async fn finalize_pending_post_edit(
     ipc_dir: Option<&Path>,
 ) {
     let eff_conv = conv_override.or(pending.conversation_id.as_deref());
+    if let Err(err) = commit_external_after_snapshot(
+        &pending.ws_root,
+        eff_conv,
+        &pending.target_path,
+        pending.before_snapshot.clone(),
+    ) {
+        log_hook_failure("commit external checkpoint", &pending.target_path, &err);
+    }
+    publish_post_edit_notice(dir, eff_conv, &pending, ipc_dir).await;
+}
+
+async fn publish_post_edit_notice(
+    dir: &Path,
+    eff_conv: Option<&str>,
+    pending: &PendingHookState,
+    ipc_dir: Option<&Path>,
+) {
     let conv_hash = scoped_notice_hash(&pending.ws_root, eff_conv);
     let notice = evaluate_post_edit_notice(
         &pending.ws_root,
@@ -532,14 +560,6 @@ async fn finalize_pending_post_edit(
         pending.before_syntax_issues.as_deref(),
         pending.before_exported_sigs.as_deref(),
     );
-    if let Err(err) = commit_external_after_snapshot(
-        &pending.ws_root,
-        eff_conv,
-        &pending.target_path,
-        pending.before_snapshot,
-    ) {
-        log_hook_failure("commit external checkpoint", &pending.target_path, &err);
-    }
     let Some(notice) = notice else { return };
     append_notice_line(dir, &conv_hash, notice.message);
     let (Some(rev), Some(session)) = (notice.changed_rev, eff_conv) else {

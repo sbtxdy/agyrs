@@ -94,6 +94,7 @@ pub(crate) async fn read_slices(
     cwd: &Path,
     cfg: ToolRuntimeConfig,
     session_id: Option<&str>,
+    read_soft_bytes: Option<usize>,
 ) -> ToolOutput {
     let root = canonicalize_best_effort(cwd);
     let session = agyrs_edits::resolve_session_id(
@@ -108,8 +109,14 @@ pub(crate) async fn read_slices(
         .unwrap_or("auto")
         .trim()
         .to_owned();
-    let (output, observed) =
-        agyrs_outline::run_read_slices_scoped(args, &root, cfg, session.clone()).await;
+    let (output, observed) = agyrs_outline::run_read_slices_with_budget(
+        args,
+        &root,
+        cfg,
+        session.clone(),
+        read_soft_bytes,
+    )
+    .await;
     if session != "default"
         && !observed.is_empty()
         && let Some(dir) = resolve_safe_hook_state_dir(Some(&root), None)

@@ -4,7 +4,7 @@
 use crate::exec::KillReason;
 use crate::jobs::outcomes::{MissingHandleOutcome, to_json_map};
 use crate::jobs::registry::{EXITED_KILL_FAILED_HINT, JobRegistry, JobStatus};
-use crate::jobs::service::{PayloadRenderOptions, UNKNOWN_JOB_HINT, job_payload_with_snapshot};
+use crate::jobs::service::{PayloadRenderOptions, job_payload_with_snapshot, unknown_job_hint};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{KILL_SETTLE_WAIT_MS, MAX_GRACEFUL_MS};
 use serde::{Deserialize, Serialize};
@@ -130,7 +130,7 @@ async fn stop_and_summarize(
         let still_running = snap.status == JobStatus::Running;
         if snap.kill_failed {
             let hint = if still_running && !job.handle.is_exited() {
-                "the kill could not stop the whole process tree (kill_failed: true): a process may still be alive. Check job_list and retry job_kill, or stop the process by its pid."
+                "The tree stop failed (kill_failed: true). Retry job_kill or stop the process by its pid."
             } else {
                 EXITED_KILL_FAILED_HINT
             };
@@ -141,7 +141,7 @@ async fn stop_and_summarize(
             result.insert(
                 "hint".to_string(),
                 json!(format!(
-                    "the kill was requested but the job is still winding down after {settle_wait_ms}ms; the process tree may not have exited yet. Poll log_read to check, or call job_kill again to retry."
+                    "The process tree is still winding down after {settle_wait_ms}ms. Retry job_kill to check its state."
                 )),
             );
             return Some(StopSummary::from_snapshot(result, &snap, false));
@@ -212,7 +212,7 @@ async fn stop_and_summarize(
         result.insert(
             "hint".to_string(),
             json!(format!(
-                "{prefix}The shell has exited and output is still draining. Poll log_read for completion before retrying job_kill."
+                "{prefix}The shell has exited and output is still draining. Retry job_kill after the drain completes."
             )),
         );
     }
@@ -228,7 +228,7 @@ async fn stop_job_summary(req: &StopJobRequest, registry: &JobRegistry) -> StopS
         return StopSummary {
             payload: to_json_map(&MissingHandleOutcome::job_not_found(
                 &req.job_id,
-                UNKNOWN_JOB_HINT,
+                unknown_job_hint(registry),
             )),
             error_code: Some(ErrorCode::JobNotFound.as_str().to_string()),
             still_running: false,
@@ -282,6 +282,9 @@ pub async fn stop_jobs(req: &StopJobsRequest, registry: &JobRegistry) -> Value {
             let mut row = Map::new();
             row.insert("index".to_string(), json!(index));
             if let Some(code) = summary.error_code {
+                if code == ErrorCode::JobNotFound.as_str() {
+                    row.insert("status_known".to_string(), json!(false));
+                }
                 row.insert("error_code".to_string(), json!(code));
             }
             if summary.still_running {
@@ -359,6 +362,7 @@ mod tests {
         assert_eq!(summary.len(), 1);
         assert_eq!(summary[0]["index"], 1);
         assert_eq!(summary[0]["error_code"], "JOB_NOT_FOUND");
+        assert_eq!(summary[0]["status_known"], false);
 
         let results = batch["results"].as_array().unwrap();
         assert_eq!(results.len(), 2);
@@ -372,6 +376,7 @@ mod tests {
             "discard: true must remove stopped job from registry"
         );
         assert_eq!(results[1]["error_code"], "JOB_NOT_FOUND");
+        assert_eq!(results[1]["status_known"], false);
     }
 
     #[tokio::test]

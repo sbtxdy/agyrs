@@ -19,6 +19,7 @@ description: Explore code with agyrs batch_search, quick_outline, read_slices, i
 - For unfamiliar code, `{"action":"task_context"}` maps modules. For a specific task add `query` with an action and subject, e.g. `缓存失效`. If empty, retry with a core identifier or filename, then search directly. No hits do not prove absence.
 - For pre-edit impact use `symbol` instead of `query`; add `def_file` for ambiguity. Separate direct callers, wrappers sharing a helper and test callers. These are static candidates; suggested checks have not run.
 - For the same request pass `view_rev` as `since_rev` to see changed evidence. **Never use `view_rev` as an edit revision.** Supply only fields for the selected action.
+- Static analysis and search expose `scan_complete`, `results_omitted` and `reasons`. Check coverage there even after paging. `complete` tracks the requested report or the current spill read. Source lines can contain literal truncation notices.
 - Use `diff_impact` for signature changes, `affected_tests` for test priorities (zero tests means compilation only), `dep_graph` for imports, `repo_map` for ranked symbols and `pack_context` for a bounded bundle.
 - `symbol_refs` is static. `semantic_refs` and `diagnostics` request a lazy LSP; check for labeled AST fallback. Without paths, diagnostics target Git-dirty files (up to 20).
 
@@ -30,7 +31,8 @@ For a known symbol, start here. Disambiguate with `path` or use a position (1-ba
 
 - Batch independent queries. Use `fuzzy` for paths, `symbol` for ranked definitions, `git` for allowed read-only queries (`branch`/`tag` listing only). Start wide scans with `output_mode: "summary"` or `"count"` before `"content"`. `enclosing:true` groups hits by symbol; `definition_body:true` returns a body or range locator.
 - Structural example: `{"queries":[{"type":"ast","language":"ts","pattern":"pair($X,$X)"}]}` matches the same subtree twice. Ranges are half-open UTF-8 bytes after BOM removal and CRLF normalization. Capture previews may be clipped. Use the source `rev` for edits, never a cursor revision.
-- When `complete` is false, replay `cursor.arguments` with `cursor.tool` in the same `cwd`, preserving revision, offsets and encoding. Restart on revision mismatch. Save `next_results` before paging a spill; read the absolute spill path by range rather than repeating the search. Without a cursor, narrow the query or raise the budget.
+- Replay each `cursor.arguments` with `cursor.tool` in the same `cwd`, preserving revision, offsets and encoding. Multiple queries have independent `queries[]` pages keyed by 1-based `query_index`. Restart the affected query on revision mismatch.
+- Save `next_results` before paging a spill and read the absolute spill path by range. For `next_results.format:"jsonl"`, its `start_line` through `end_line` contain the per-query pages in that spill. Resume each search after reading its current results. Without a cursor, narrow the query or raise the budget.
 - `[lexical]` means matches, `[static]` syntax or graph evidence, `[semantic]` LSP. Treat `[weak match; missing: …]` as a lead. For `[partial]` check the limits. With `[incomplete scan: ...]`, counts are lower bounds: never claim exhaustive coverage or “no other callers”. Narrow `path`/`glob`, specify `encoding` or target the exact large file (50 MiB direct cap).
 
 ## `quick_outline` — Large-file AST navigation

@@ -18,6 +18,88 @@ async fn search(workspace: &TempWorkspace, args: Value, indexed: bool) -> ToolOu
     .await
 }
 
+#[tokio::test]
+async fn source_notices_are_ordinary_hits_and_real_limits_are_reported() {
+    let workspace = TempWorkspace::new("literal-notices");
+    workspace.write_file(
+        "source.txt",
+        "hit ... [truncated: example]\nhit [incomplete scan: example]\n",
+    );
+    let query = json!({"type":"text", "pattern":"hit"});
+    let all = search(&workspace, json!({"queries":[query]}), false).await;
+    assert!(!all.text.contains("[partial]"), "{}", all.text);
+    let metadata = all.structured_content.unwrap();
+    assert_eq!(metadata["complete"], true, "{metadata}");
+    assert_eq!(metadata["scan_complete"], true);
+    assert_eq!(metadata["results_omitted"], false);
+
+    let capped = search(
+        &workspace,
+        json!({"queries":[
+            {"type":"text", "pattern":"hit", "max_results":1}
+        ]}),
+        false,
+    )
+    .await;
+    assert!(capped.text.contains("[partial]"));
+    let metadata = capped.structured_content.unwrap();
+    assert_eq!(metadata["complete"], false);
+    assert_eq!(metadata["results_omitted"], true);
+    assert!(
+        metadata["reasons"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("max_results"))
+    );
+}
+
+#[tokio::test]
+async fn multi_query_cursors_replay_separately_and_reject_stale_sources() {
+    let workspace = TempWorkspace::new("multi-page");
+    let original = "alpha1 beta1\nalpha2 beta2\nalpha3 beta3\nalpha4 beta4\n";
+    let path = workspace.write_file("source.txt", original);
+    let queries = json!([
+        {"type":"text", "pattern":"alpha", "max_results":2},
+        {"type":"regex", "pattern":"beta[0-9]", "max_results":2},
+        {"type":"text", "pattern":"absent"}
+    ]);
+    for indexed in [false, true] {
+        let result = search(&workspace, json!({"queries":queries}), indexed).await;
+        assert!(!result.is_error, "{}", result.text);
+        let metadata = result.structured_content.unwrap();
+        assert_eq!(metadata["complete"], false);
+        assert!(metadata["cursor"].is_null());
+        assert_eq!(metadata["queries"][2]["complete"], true, "{metadata}");
+        for index in 0..2 {
+            let page = &metadata["queries"][index];
+            assert_eq!(page["query_index"], index + 1);
+            assert_eq!(page["cursor"]["tool"], "batch_search");
+            let args = &page["cursor"]["arguments"];
+            assert_eq!(args["queries"], json!([queries[index]]));
+            assert_eq!(args["result_offset"], 2);
+            let last = search(&workspace, args.clone(), indexed).await;
+            assert!(
+                !last.is_error
+                    && last.text.contains("alpha3 beta3")
+                    && !last.text.contains("alpha2 beta2"),
+                "{}",
+                last.text
+            );
+            assert_eq!(last.structured_content.unwrap()["complete"], true);
+            workspace.write_file("source.txt", &format!("{original}changed\n"));
+            WorkspaceEngine::global().invalidate_paths(std::slice::from_ref(&path));
+            let stale = search(&workspace, args.clone(), indexed).await;
+            assert!(
+                stale.is_error && stale.text.contains("expected_rev"),
+                "{}",
+                stale.text
+            );
+            workspace.write_file("source.txt", original);
+            WorkspaceEngine::global().invalidate_paths(std::slice::from_ref(&path));
+        }
+    }
+}
+
 fn next(page: ToolOutput, offset: usize) -> Value {
     assert!(!page.is_error, "{}", page.text);
     let state = page.structured_content.unwrap();
@@ -71,9 +153,23 @@ async fn text_and_regex_page_context_across_files_without_repeating_hits() {
         );
         assert_eq!(
             last.structured_content.unwrap(),
-            agyrs_core::continuation::end(true)
+            agyrs_core::continuation::Coverage::default().metadata()
         );
     }
+}
+
+#[tokio::test]
+async fn later_content_pages_report_caps_using_the_replayed_prefix() {
+    let workspace = TempWorkspace::new("same-file-pages");
+    workspace.write_file("target.txt", &"hit\n".repeat(6));
+    let args = json!({"queries":[{"type":"text", "pattern":"hit", "max_results":2}]});
+    let first = search(&workspace, args, false).await;
+    let middle = search(&workspace, next(first, 2), false).await;
+    let metadata = middle.structured_content.as_ref().unwrap();
+    assert_eq!(metadata["results_omitted"], true);
+    assert_eq!(metadata["reasons"], json!(["max_results"]));
+    let last = search(&workspace, next(middle, 4), true).await;
+    assert_eq!(last.structured_content.unwrap()["complete"], true);
 }
 
 #[tokio::test]
@@ -101,7 +197,7 @@ async fn symbol_and_content_cursors_reject_changed_source_and_different_query() 
         );
         assert_eq!(
             last.structured_content.unwrap(),
-            agyrs_core::continuation::end(true)
+            agyrs_core::continuation::Coverage::default().metadata()
         );
         let mut altered = args.clone();
         altered["queries"][0]["pattern"] = json!("loa");
@@ -152,10 +248,10 @@ async fn rejects_unbound_or_unsupported_offsets_and_stops_at_scan_cap() {
     );
     let last = search(&workspace, args, false).await;
     assert!(!last.is_error, "{}", last.text);
-    assert_eq!(
-        last.structured_content.unwrap(),
-        agyrs_core::continuation::end(false)
-    );
+    let state = last.structured_content.unwrap();
+    assert_eq!(state["complete"], false);
+    assert!(state["remaining"].is_null() && state["cursor"].is_null());
+    assert_eq!(state["results_omitted"], true);
 }
 
 #[tokio::test]

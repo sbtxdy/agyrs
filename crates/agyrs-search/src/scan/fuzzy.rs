@@ -6,8 +6,8 @@ use super::glob_filter::{parse_glob_filter, resolve_unignored_dirs};
 use super::matcher::FileTypeMatcher;
 use super::walk::{WalkOptions, walk_files};
 use crate::parse::types::{
-    DEFAULT_MAX_LINE_CHARS, GlobKind, QueryBudget, abs_posix_display, display_path_for_file_target,
-    is_non_prod_path, relative_prefix,
+    DEFAULT_MAX_LINE_CHARS, GlobKind, QueryBudget, SearchBody, abs_posix_display,
+    display_path_for_file_target, is_non_prod_path, relative_prefix,
 };
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::paths::resolve_checked_path;
@@ -676,12 +676,13 @@ impl FuzzyFileSearch<'_> {
             max_line_chars: DEFAULT_MAX_LINE_CHARS,
             budget: &budget,
         })
+        .map(|result| result.text)
     }
 
     pub(crate) fn run_with_resolved(
         &self,
         opts: &FuzzyResolveOptions<'_>,
-    ) -> Result<String, String> {
+    ) -> Result<SearchBody, String> {
         let base_cwd = opts.base_cwd;
         let root = opts.root;
         let meta = opts.meta;
@@ -704,7 +705,7 @@ impl FuzzyFileSearch<'_> {
             let allowed = type_matcher.matches(&display)
                 && (!exclude_tests || !agyrs_core::lang::is_test_path(Path::new(&display)))
                 && glob_filter.as_ref().is_none_or(|gf| gf.matches(&display));
-            return Ok(
+            return Ok(SearchBody::new(
                 if self.max_results > 0
                     && allowed
                     && rank_fuzzy_path_with_rel(&display, rel_for_root, &terms).is_some()
@@ -713,7 +714,7 @@ impl FuzzyFileSearch<'_> {
                 } else {
                     no_match.to_owned()
                 },
-            );
+            ));
         }
         if !meta.is_dir() {
             return Err(format!("Expected a file or directory: {}", root.display()));
@@ -776,10 +777,24 @@ impl FuzzyFileSearch<'_> {
         if walked.cancelled || budget.is_cancelled() {
             return Err("Search cancelled.".to_string());
         }
-        let top = collect_fuzzy_matches(&walked.files, &format_display, &terms, self.max_results);
+        let mut top = collect_fuzzy_matches(
+            &walked.files,
+            &format_display,
+            &terms,
+            self.max_results.saturating_add(1),
+        );
+        let omitted = top.len() > self.max_results;
+        if omitted {
+            top.pop();
+        }
         let body = format_fuzzy_matches(top, max_line_chars);
         let discovery_capped = walked.truncated && !walked.timed_out && !walked.dirs_truncated;
-        Ok(prepend_scan_banner(body, &walked, discovery_capped))
+        Ok(prepend_scan_banner(
+            body,
+            &walked,
+            discovery_capped,
+            omitted,
+        ))
     }
 }
 
@@ -1143,7 +1158,8 @@ mod tests {
                 max_line_chars: DEFAULT_MAX_LINE_CHARS,
                 budget: &budget,
             })
-            .expect("fuzzy prod");
+            .expect("fuzzy prod")
+            .text;
         assert!(
             prod_out.contains("src/engine.rs"),
             "ancestor tests/ dir above cwd must not exclude prod file: {prod_out}"
@@ -1161,7 +1177,8 @@ mod tests {
                 max_line_chars: DEFAULT_MAX_LINE_CHARS,
                 budget: &budget,
             })
-            .expect("fuzzy test");
+            .expect("fuzzy test")
+            .text;
         assert_eq!(test_out, "(no files matched)");
 
         let _ = std::fs::remove_dir_all(&base);

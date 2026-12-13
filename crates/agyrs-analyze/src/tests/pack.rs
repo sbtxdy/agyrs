@@ -273,6 +273,7 @@ fn pack_context_supports_globs_diff_seeds_and_skeleton_compress() {
     };
     let (paths, reason) = crate::diff_impact::git::parse_nul_path_records(
         &truncated_out,
+        None,
         "git diff --name-only",
         "changed files",
         8,
@@ -457,7 +458,7 @@ proptest! {
             files_capped,
         };
 
-        let out = render_pack_context(&result, compress, budget);
+        let out = render_pack_context(&result, compress, budget).text;
         prop_assert!(
             out.chars().count() <= budget.chars && out.len() <= budget.bytes,
             "budget violated: chars={} > {} or bytes={} > {}",
@@ -607,7 +608,8 @@ fn pack_budget_fallback_avoids_zero_files_and_skeleton_filters_exported() {
         },
         PackCompressMode::Skeleton,
         DualBudget::new(900, 900),
-    );
+    )
+    .text;
     assert!(
         omitted_skel.contains("raise max_chars")
             && !omitted_skel.contains("set compress")
@@ -670,7 +672,8 @@ fn pack_budget_fallback_avoids_zero_files_and_skeleton_filters_exported() {
             &skipped_mid_res,
             PackCompressMode::None,
             DualBudget::new(cap, cap),
-        );
+        )
+        .text;
         if mid_out.contains("Pack Context: 1/3 files") {
             saw_one = true;
             assert!(
@@ -768,7 +771,8 @@ fn pack_tight_budget_caps_tree_and_never_starves_files() {
         },
         PackCompressMode::None,
         DualBudget::new(600, 600),
-    );
+    )
+    .text;
     assert!(
         !rendered.contains("Pack Context: 0/") && rendered.contains("## src/pkg/"),
         "skipped section must not starve files under 600-char budget:\n{rendered}"

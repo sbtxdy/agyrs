@@ -34,5 +34,5 @@
 ## 5. 暂缓工作与已知问题（非永久契约）
 
 - **暂缓**：Supervisor 独立写通道重构与冷建库异步取消。
-- **Windows 限制**：并发 `job_kill(discard: true)` 与 `log_read` 可能触发 `STATUS_DELETE_PENDING`；`policy.rs` 无锁读与原子改名偶有共享冲突；Restart Manager 查询文件锁可能阻塞在内核或驱动中。
-- **排空等待**：独立进程 stdin EOF 后等待在途 `spawn_blocking` 排空；MCP stdio 畸形截断超大 `Content-Length` 帧可能导致流排空挂起。
+- **Windows 限制**：日志读者持有快照至读取结束，策略读取与原子发布共用锁。Restart Manager 每次最多等待 4 秒，已进入内核或驱动的查询可能继续占用最多 4 个进程内探测槽，直至系统返回。
+- **排空等待**：MCP stdio 收到 EOF 后为已取消请求保留 6 秒排空期，输出与畸形 `Content-Length` 帧排空各限 2 秒。超时返回明确的传输错误。已进入系统调用的阻塞任务由操作系统调度，写入状态须据磁盘确认。

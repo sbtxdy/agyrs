@@ -196,7 +196,7 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
                 );
             }
             match run_git_query(&query, &search_root, &budget).await {
-                Ok(out) => ExecutedQuerySection::ok(header, &out),
+                Ok(out) => out.into_section(header),
                 Err(msg) => ExecutedQuerySection::err(header, &msg),
             }
         }
@@ -214,7 +214,7 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
             })
             .await
             {
-                Ok(Ok(out)) => ExecutedQuerySection::ok(header, &out),
+                Ok(Ok(out)) => out.into_section(header),
                 Ok(Err(msg)) => ExecutedQuerySection::err(header, &msg),
                 Err(err) => {
                     ExecutedQuerySection::err(header, &format!("search task failed: {err}"))
@@ -243,7 +243,7 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
             })
             .await
             {
-                Ok(Ok(out)) => ExecutedQuerySection::ok(header, &out),
+                Ok(Ok(out)) => out.into_section(header),
                 Ok(Err(msg)) => ExecutedQuerySection::err(header, &msg),
                 Err(err) => {
                     ExecutedQuerySection::err(header, &format!("search task failed: {err}"))
@@ -458,7 +458,7 @@ fn execute_indexed_batch(
                     pre_sub,
                 )
                 .map(|res| match res {
-                    Ok(out) => ExecutedQuerySection::ok(header.clone(), &out),
+                    Ok(out) => out.into_section(header.clone()),
                     Err(msg) => ExecutedQuerySection::err(header.clone(), &msg),
                 }),
                 SearchQueryType::Fuzzy => try_run_indexed_fuzzy(
@@ -471,7 +471,7 @@ fn execute_indexed_batch(
                     pre_sub,
                 )
                 .map(|res| match res {
-                    Ok(out) => ExecutedQuerySection::ok(header.clone(), &out),
+                    Ok(out) => out.into_section(header.clone()),
                     Err(msg) => ExecutedQuerySection::err(header.clone(), &msg),
                 }),
                 SearchQueryType::Text | SearchQueryType::Regex | SearchQueryType::Symbol => {
@@ -965,15 +965,17 @@ pub async fn run_batch_search_with_cancel(
         .map(|(idx, raw)| {
             let header = format_query_header(idx, &raw);
             let parsed = parse_single_query(&raw).and_then(|mut query| {
-                if single {
-                    crate::parse::paging::ResultPage::prepare(
-                        &mut query,
-                        raw,
-                        &args_obj,
-                        base_cwd,
-                        config.inline_max_bytes,
-                    )?;
-                }
+                crate::parse::paging::ResultPage::prepare(
+                    &mut query,
+                    raw,
+                    &args_obj,
+                    base_cwd,
+                    if config.spill_enabled {
+                        config.inline_max_bytes.max(config.spill_max_chars)
+                    } else {
+                        config.inline_max_bytes
+                    },
+                )?;
                 Ok(query)
             });
             match parsed {

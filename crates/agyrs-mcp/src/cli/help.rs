@@ -16,6 +16,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs [MCP_OPTIONS]                                      Start unified MCP stdio server\n\
            agyrs mcp [MCP_OPTIONS]                                  Start unified MCP stdio server explicitly\n\
            agyrs session-start                                      SessionStart hook (JSON stdin)\n\
+           agyrs hook-codex                                         Codex lifecycle hook (JSON stdin)\n\
            agyrs hook-pre-tool                                      PreToolUse read-only guard & snapshot hook (JSON stdin)\n\
            agyrs hook-post-tool                                     PostToolUse cache-invalidation, checkpoint & notice hook (JSON stdin)\n\
            agyrs hook-pre-invocation                                PreInvocation notice & git-drift hook (JSON stdin)\n\
@@ -106,6 +107,11 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
             "Usage: agyrs session-start\n\
              \n\
              Reads SessionStart hook JSON from stdin and writes fail-open Antigravity (`injectSteps`) JSON to stdout.",
+        ),
+        "hook-codex" => Some(
+            "Usage: agyrs hook-codex\n\
+             Reads a Codex SessionStart, UserPromptSubmit, PreToolUse or PostToolUse event from stdin.\n\
+             Records one apply_patch transaction per workspace root; returns Codex hook JSON.",
         ),
         "hook-pre-tool" => Some(
             "Usage: agyrs hook-pre-tool\n\
@@ -230,6 +236,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
             "Usage: agyrs changes [--target LABEL] [--session-id ID] [--cwd DIR]\n\
              Read task evidence from a resident `agyrs mcp --ipc` session. Never runs commands.\n\
              --target LABEL           Checkpoint label, transaction ID, last or initial (default)\n\
+             --result-offset N        Next row from cursor.arguments\n\
+             --expected-rev REV       Evidence revision from the same cursor\n\
              --session-id ID          Optional checkpoint session scope ID\n\
              --cwd DIR                Workspace root (default: current dir)\n\
              --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
@@ -239,7 +247,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              -h, --help               Show this help",
         ),
         "checkpoint" => Some(
-            "Usage: agyrs checkpoint [OPTIONS] mark LABEL | list | diff TARGET [--path FILE]... | rollback TARGET [--path FILE]... [--dry-run] [--force]\n\
+            "Usage: agyrs checkpoint [OPTIONS] mark LABEL | list | diff TARGET [--path FILE]... | rollback TARGET [--path FILE]... [--dry-run | --plan-rev REV] [--force]\n\
              \n\
              Inspects or undoes edits recorded in a resident `agyrs mcp --ipc` session.\n\
              TARGET is a transaction ID, checkpoint label, or `last` (exclusive baseline; rollback restores changes after TARGET).\n\
@@ -249,6 +257,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --cwd <DIR>              Workspace root (default: current dir)\n\
                --path <FILE>            Limit diff or rollback to specific path(s) (repeatable)\n\
                --dry-run                Preview rollback without modifying disk\n\
+               --plan-rev <REV>         Require the transaction, paths, bytes and force option from that preview\n\
                --force                  Overwrite manual changes on rollback\n\
                --session-id <ID>        Optional checkpoint session scope ID\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\

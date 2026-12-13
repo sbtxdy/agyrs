@@ -13,14 +13,14 @@ pub(crate) mod signature;
 pub(crate) mod symbols;
 
 use crate::workspace_io::{
-    compute_analyze_budget, reject_unknown_keys, resolve_canonical_paths, validate_checked_cwd,
-    validate_request_paths,
+    Report, compute_analyze_budget, reject_unknown_keys, resolve_canonical_paths,
+    validate_checked_cwd, validate_request_paths,
 };
 use agyrs_core::args::{
     PathListOptions, parse_path_list, parse_strict_optional_bool, parse_strict_optional_usize,
     with_validation_example,
 };
-use agyrs_core::budget::{enforce_char_and_byte_budget, slice_utf8_bytes};
+use agyrs_core::budget::slice_utf8_bytes;
 use agyrs_core::lang::is_lockfile_path;
 use agyrs_core::paths::{infer_common_existing_dir, is_full_abs_path, rel_posix_under};
 use agyrs_core::rayon_bridge::spawn_rayon;
@@ -32,7 +32,7 @@ use git::{
     BaseRefSpec, ContentSource, GIT_DIFF_TIMEOUT_MS, MAX_DIFF_OUTPUT_BYTES, UntrackedScanResult,
     build_diff_pathspec_args, format_git_failure, git_has_head, git_merge_base, git_ok,
     list_untracked_files, remaining_timeout_ms, resolve_repo_root, run_git,
-    validate_base_and_staged_spec,
+    unborn_staged_hint_if_needed, validate_base_and_staged_spec,
 };
 use odb::{BlobFetchRequest, WorktreeBatchLoad, batch_load_git_blobs, batch_load_worktree_files};
 use rayon::prelude::*;
@@ -245,35 +245,6 @@ pub async fn run_diff_impact_request(
     ast_analyzer: Arc<dyn AstAnalyzer>,
 ) -> ToolOutput {
     run_diff_analysis(request, base_cwd, config, ast_analyzer, false).await
-}
-
-async fn unborn_staged_hint_if_needed(
-    repo_root: &Path,
-    scope_label: &str,
-    repo_paths: &[String],
-    deadline: Instant,
-) -> &'static str {
-    if scope_label != "INDEX..WORKTREE" {
-        return "";
-    }
-    let mut args = vec![
-        "diff".to_string(),
-        "--cached".to_string(),
-        "--name-only".to_string(),
-    ];
-    args.extend(build_diff_pathspec_args(repo_paths));
-    let out = run_git(
-        repo_root,
-        &args,
-        remaining_timeout_ms(deadline, GIT_DIFF_TIMEOUT_MS),
-        64 * 1024,
-    )
-    .await;
-    if git_ok(&out) && !out.stdout.is_empty() {
-        "\nHint: repository has no HEAD commit yet and has staged changes; re-run with --staged to inspect them."
-    } else {
-        ""
-    }
 }
 
 pub(crate) async fn run_diff_analysis(
@@ -539,7 +510,7 @@ pub(crate) async fn run_diff_analysis(
             (Vec::new(), None)
         }
     };
-    let (diff_out, untracked, (additional_changes, changes_incomplete)) =
+    let ((diff_out, gap), untracked, (additional_changes, changes_incomplete)) =
         tokio::join!(diff_fut, untracked_fut, wider_changes);
     if !git_ok(&diff_out) {
         return ToolOutput::err(format_git_failure("git diff", &diff_out));
@@ -547,7 +518,7 @@ pub(crate) async fn run_diff_analysis(
     let untracked_incomplete_reason = untracked.incomplete_reason;
     let untracked_files = untracked.files;
 
-    let diff_truncated = diff_out.stdout.len() > MAX_DIFF_OUTPUT_BYTES;
+    let diff_truncated = gap.is_some() || diff_out.stdout.len() > MAX_DIFF_OUTPUT_BYTES;
     let diff_text = slice_utf8_bytes(&diff_out.stdout, MAX_DIFF_OUTPUT_BYTES);
 
     let parsed_files = parse_unified_diff(diff_text);
@@ -590,6 +561,10 @@ pub(crate) async fn run_diff_analysis(
         return ToolOutput::ok(text);
     }
     let current_workspace = workspace_engine.filter(|_| catalog_current);
+    let mut coverage = agyrs_core::continuation::Coverage::default();
+    if diff_truncated || untracked_incomplete_reason.is_some() {
+        coverage.scan_gap("git_incomplete");
+    }
 
     let suggested = if request.with_tests || checks_only {
         let paths: Vec<String> = parsed_files
@@ -609,13 +584,13 @@ pub(crate) async fn run_diff_analysis(
                 if let Some(ref reason) = untracked_incomplete_reason {
                     msg.push_str(&format!("\n[warning: {reason}]"));
                 }
-                let budgeted = enforce_char_and_byte_budget(&msg, budget.chars, budget.bytes);
-                if untracked_incomplete_reason.is_none()
+                let budgeted = Report::bounded(msg, budget, coverage);
+                if budgeted.coverage.complete()
                     && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
                 {
-                    engine.put_diff_cache(key, budgeted.clone());
+                    engine.put_diff_cache(key, budgeted.text.clone());
                 }
-                return ToolOutput::ok(budgeted);
+                return budgeted.into_output();
             }
             None
         } else {
@@ -626,7 +601,7 @@ pub(crate) async fn run_diff_analysis(
             } else {
                 crate::workspace_io::DualBudget::new(budget.chars / 3, budget.bytes / 3)
             };
-            let Some(mut text) = spawn_rayon(move || {
+            let Some(suggestions) = spawn_rayon(move || {
                 crate::affected_tests::suggest(
                     &root,
                     paths,
@@ -640,17 +615,20 @@ pub(crate) async fn run_diff_analysis(
             else {
                 return ToolOutput::err("Test discovery worker failed.");
             };
+            coverage.merge(&suggestions.coverage);
+            let mut text = suggestions.text;
             if checks_only {
                 if let Some(ref reason) = untracked_incomplete_reason {
                     if !text.is_empty() {
                         text.push('\n');
                     }
                     text.push_str(&format!("[warning: {reason}]"));
-                    text = enforce_char_and_byte_budget(&text, budget.chars, budget.bytes);
-                } else if let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key) {
+                } else if coverage.complete()
+                    && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
+                {
                     engine.put_diff_cache(key, text.clone());
                 }
-                return ToolOutput::ok(text);
+                return Report::bounded(text, budget, coverage).into_output();
             }
             Some(text)
         }
@@ -775,6 +753,7 @@ pub(crate) async fn run_diff_analysis(
             continue;
         }
         if ast_analyzed_count >= MAX_AST_FILES {
+            coverage.scan_gap("ast_file_limit");
             remaining_untracked.push(rel);
             continue;
         }
@@ -805,7 +784,10 @@ pub(crate) async fn run_diff_analysis(
         match slot {
             FetchSlot::None => Ok(None),
             FetchSlot::GitBlob(i) => std::mem::replace(&mut git_res[i], Ok(None)),
-            FetchSlot::Worktree(i) => std::mem::replace(&mut wt_res[i], Ok(None)),
+            FetchSlot::Worktree(i) => match std::mem::replace(&mut wt_res[i], Ok(None)) {
+                Ok(None) => Err("missing or non-regular worktree file".into()),
+                result => result,
+            },
         }
     };
 
@@ -831,6 +813,7 @@ pub(crate) async fn run_diff_analysis(
 
     for (rel, wt_idx) in untracked_candidates {
         if ast_analyzed_count >= MAX_AST_FILES {
+            coverage.scan_gap("ast_file_limit");
             remaining_untracked.push(rel);
             continue;
         }
@@ -867,30 +850,33 @@ pub(crate) async fn run_diff_analysis(
                     skipped_reason: None,
                 });
             }
-            Ok(None) => {}
-            Err(reason) => {
-                if reason != "binary file" {
-                    remaining_untracked.push(rel);
-                }
+            Err(reason) if reason == "binary file" => {}
+            Ok(None) | Err(_) => {
+                coverage.scan_gap("skipped_files");
+                remaining_untracked.push(rel);
             }
         }
     }
 
+    if remaining_untracked.len() > 5 {
+        coverage.omit("untracked_preview_limit");
+    }
     if pairs.is_empty() {
         let mut msg =
             format_no_diff_output(&remaining_untracked, untracked_incomplete_reason.as_deref());
         let hint =
             unborn_staged_hint_if_needed(&repo_root, &scope_label, &repo_paths, deadline).await;
         msg.push_str(hint);
-        let budgeted = append_checks(enforce_char_and_byte_budget(&msg, max_chars, max_bytes));
-        if !diff_truncated
+        let mut budgeted = Report::bounded(msg, body_budget, coverage);
+        budgeted.text = append_checks(budgeted.text);
+        if budgeted.coverage.complete()
             && !stale_ram_detected
             && untracked_incomplete_reason.is_none()
             && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
         {
-            engine.put_diff_cache(key, budgeted.clone());
+            engine.put_diff_cache(key, budgeted.text.clone());
         }
-        return ToolOutput::ok(budgeted);
+        return budgeted.into_output();
     }
 
     let symbol_root = repo_root.clone();
@@ -969,15 +955,17 @@ pub(crate) async fn run_diff_analysis(
     .await;
 
     match compute_result {
-        Some((text, cacheable)) => {
-            let text = append_checks(text);
+        Some((mut report, cacheable)) => {
+            report.coverage.merge(&coverage);
+            report.text = append_checks(report.text);
             if cacheable
+                && report.coverage.complete()
                 && !stale_ram_detected
                 && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
             {
-                engine.put_diff_cache(key, text.clone());
+                engine.put_diff_cache(key, report.text.clone());
             }
-            ToolOutput::ok(text)
+            report.into_output()
         }
         None => ToolOutput::err("Internal error: diff_impact worker panicked."),
     }

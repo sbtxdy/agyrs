@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -269,7 +270,104 @@ async function run(task) {
   return { name: task.name, solved: !failure, firstPass: !failure && !counts.parameterRetries, failure, ...measure(counts) }
 }
 
+async function replaySlices() {
+  const ranges = [
+    ['crates/agyrs-core/src/limits.rs', 1], ['crates/agyrs-core/src/budget.rs', 716],
+    ['crates/agyrs-mcp/src/protocol.rs', 730], ['crates/agyrs-app/src/session.rs', 444],
+    ['crates/agyrs-mcp/src/tools.rs', 587], ['crates/agyrs-analyze/src/dispatch.rs', 50],
+    ['crates/agyrs-outline/src/slices/render.rs', 538], ['crates/agyrs-outline/src/slices/mod.rs', 545],
+    ['crates/agyrs-shell/src/shared/schemas.rs', 394], ['crates/agyrs-mcp/src/changes.rs', 338],
+    ['README.zh-CN.md', 180], ['skills/agyrs-edit-shell/SKILL.md', 10],
+  ]
+  const state = realpathSync.native(mkdtempSync(join(tmpdir(), 'agyrs-read-replay-')))
+  const cwd = join(state, 'source')
+  const sources = new Map()
+  try {
+    for (const [path] of ranges) {
+      const file = spawnSync('git', ['show', `8401679:${path}`], { cwd: root, windowsHide: true })
+      assert.equal(file.status, 0, file.stderr.toString())
+      mkdirSync(dirname(join(cwd, path)), { recursive: true })
+      writeFileSync(join(cwd, path), file.stdout)
+      sources.set(path, file.stdout.toString())
+    }
+    // The smaller baseline specified only a byte count. Use a deterministic UTF-8 fixture.
+    const short = Array.from({ length: 160 }, (_, i) => `${i}`.padEnd(i < 16 ? 66 : 65, 'x') + '\n').join('')
+    assert.equal(Buffer.byteLength(short), 10576)
+    sources.set('small.txt', short)
+    writeFileSync(join(cwd, 'small.txt'), short)
+    const samples = [ranges.map(([path, start_line]) => ({ path, start_line, end_line: start_line + 19 })),
+      [{ path: 'small.txt', start_line: 1, end_line: 160 }]]
+    for (const host of ['Antigravity', 'codex']) {
+      for (const cap of [10200, 16384, 24576, 32768]) {
+        const env = buildIsolatedEnv(state, {
+          AGYRS_OUTPUT_PROFILE: 'adaptive', AGYRS_MAX_INLINE_BYTES: String(cap), AGYRS_LSP_DISABLE: '1',
+        })
+        const client = new NativeStdioMcpClient({ name: host, version: '1' })
+        try {
+          await client.connect({ command: executable, args: ['mcp', '--workspace', cwd, '--profile', 'code', '--read-only'], cwd, env })
+          for (const slices of samples) {
+            for (const temperature of ['cold', 'warm']) {
+              const pending = new Map()
+              for (const { path, start_line, end_line } of slices) {
+                const lines = sources.get(path).split('\n')
+                for (let n = start_line; n <= end_line; n++) pending.set(`${path}:${n}`, lines[n - 1])
+              }
+              const rows = pending.size
+              const pages = []
+              const start = performance.now()
+              let requestBytes = 0, responseBytes = 0, duplicateBytes = 0
+              let args = { slices }
+              do {
+                const before = pending.size
+                const params = { name: 'read_slices', arguments: args }
+                const id = client.nextId
+                requestBytes += jsonBytes({ jsonrpc: '2.0', id, method: 'tools/call', params })
+                const result = await client.callTool(params)
+                const size = jsonBytes({ jsonrpc: '2.0', id, result })
+                assert.ok(size <= cap && !result.isError, `read_slices ${size}/${cap}`)
+                responseBytes += size
+                const fallback = result.content.map(item => item.text).join('\n')
+                const { text, complete, cursor } = result.structuredContent
+                if (text === fallback) duplicateBytes += Buffer.byteLength(text)
+                let path
+                for (const line of (text ?? fallback).split('\n')) {
+                  const header = /^(?:== )?(.+?)(?: L\d+-L\d+)? \[rev:([0-9a-f]{12}),/.exec(line)
+                  if (header) {
+                    path = header[1]
+                    assert.equal(header[2], createHash('sha256').update(sources.get(path)).digest('hex').slice(0, 12))
+                  }
+                  const row = /^(\d+):(.*)$/.exec(line)
+                  if (!row) continue
+                  const key = `${path}:${row[1]}`
+                  assert.equal(row[2], pending.get(key), `Missing or duplicate ${key}`)
+                  pending.delete(key)
+                }
+                pages.push(before - pending.size)
+                assert.ok(pending.size < before, 'Cursor made no progress')
+                assert.equal(complete, pending.size === 0)
+                args = cursor?.arguments
+              } while (args)
+              assert.equal(pending.size, 0)
+              if (cap >= 24576) assert.equal(pages.length, 1)
+              assert.equal(duplicateBytes, 0)
+              console.log(JSON.stringify({ host, cap, temperature, rows, pages, requestBytes, responseBytes,
+                duplicateBytes, hostTokens: null, elapsedMs: Math.round(performance.now() - start) }))
+            }
+          }
+        } finally { await client.close() }
+      }
+    }
+  } finally {
+    assert.equal(realpathSync.native(state), state)
+    rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+  }
+}
+
 assert.ok(existsSync(executable), `Build the worktree binary or set AGYRS_UNIFIED_BIN: ${executable}`)
+if (process.argv.includes('--slices')) {
+  await replaySlices()
+  process.exit(0)
+}
 const results = []
 const totals = counters()
 for (const task of tasks) {

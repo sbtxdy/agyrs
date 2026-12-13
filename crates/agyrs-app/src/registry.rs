@@ -1,11 +1,9 @@
 //! Profile selection, dispatch ownership and CLI/schema metadata for one host.
-use agyrs_core::limits::{
-    DEFAULT_INLINE_MAX_BYTES, HostKind, HostProfile, resolve_inline_max_bytes,
-};
+use agyrs_core::limits::{DEFAULT_INLINE_MAX_BYTES, HostKind, HostProfile};
 use agyrs_mcp::cli::CliOutcome;
 use agyrs_mcp::protocol::CodeTools;
 use agyrs_mcp::tools::{ANALYZE_ACTIONS, IPC_ONLY_CODE_TOOL_SPECS, TOOL_SPECS, ToolSpec};
-use agyrs_shell::shared::schemas::tool_definition_by_name;
+use agyrs_shell::shared::schemas::tool_definition_for;
 use agyrs_shell::shared::tools::{READ_ONLY_TOOLS, TOOL_NAMES, ToolFilter};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -40,7 +38,6 @@ pub enum Engine {
 }
 
 const MCP_TOOL_PREFIX: &str = "agyrs_agyrs_";
-const EXECUTION_TOOLS: &[&str] = &["exec", "exec_batch", "job_start"];
 
 pub const DEFAULT_UNIFIED_SHELL_TOOLS: &[&str] = &["exec", "exec_batch", "log_read"];
 
@@ -168,13 +165,30 @@ impl Entry {
         }
     }
 
-    fn definition(self, eager: bool, inline_max_bytes: usize, can_execute: bool) -> Value {
+    fn definition(
+        self,
+        eager: bool,
+        inline_max_bytes: usize,
+        shell: &ToolFilter,
+        reuse: Option<&CodeTools>,
+    ) -> Value {
         let mut value = match self.engine {
-            Engine::Code(spec) => spec.build_definition_for(inline_max_bytes, can_execute),
+            Engine::Code(spec) => reuse
+                .and_then(|code| code.tool_definition(self.name))
+                .cloned()
+                .unwrap_or_else(|| {
+                    spec.build_definition_for(inline_max_bytes, shell.can_execute())
+                }),
             Engine::Shell => {
-                tool_definition_by_name(self.name).expect("shell catalog entry has a schema")
+                tool_definition_for(self.name, shell).expect("shell catalog entry has a schema")
             }
         };
+        if matches!(self.name, "apply_edits" | "rename_symbol") && !shell.is_enabled("job_wait") {
+            value["inputSchema"]["properties"]
+                .as_object_mut()
+                .expect("edit tool schema properties")
+                .remove("verify_foreground_wait_ms");
+        }
         Self::apply_meta(&mut value, eager, inline_max_bytes);
         value
     }
@@ -305,7 +319,7 @@ impl Registry {
     }
 
     pub fn can_execute(&self) -> bool {
-        EXECUTION_TOOLS.iter().any(|name| self.find(name).is_some())
+        self.shell_filter().can_execute()
     }
 
     pub fn can_edit(&self) -> bool {
@@ -358,21 +372,16 @@ impl Registry {
     }
 
     fn build_definitions(&self, code: Option<&CodeTools>, host: HostProfile) -> Vec<Value> {
-        let max_bytes = host.inline_max_bytes;
-        let reuse = code.filter(|_| max_bytes == resolve_inline_max_bytes(None));
-        let can_execute = self.can_execute();
+        let registered = HostProfile::resolve("");
+        let shell = self.shell_filter();
         self.enabled
             .iter()
             .map(|entry| {
                 let eager = self.is_eager_for(host.kind, entry.name);
-                if matches!(entry.engine, Engine::Code(_))
-                    && let Some(def) = reuse.and_then(|c| c.tool_definition(entry.name))
-                {
-                    let mut value = def.clone();
-                    Entry::apply_meta(&mut value, eager, max_bytes);
-                    return value;
-                }
-                entry.definition(eager, max_bytes, can_execute)
+                let max_bytes = host.for_tool(entry.name).inline_max_bytes;
+                let reuse =
+                    code.filter(|_| max_bytes == registered.for_tool(entry.name).inline_max_bytes);
+                entry.definition(eager, max_bytes, &shell, reuse)
             })
             .collect()
     }
@@ -430,12 +439,13 @@ impl Registry {
             Err(outcome) => return outcome,
         };
         let host = HostProfile::resolve("");
-        let can_execute = self.can_execute();
+        let shell = self.shell_filter();
         let build = |e: &Entry| {
             let mut value = e.definition(
                 self.is_eager_for(host.kind, e.name),
-                host.inline_max_bytes,
-                can_execute,
+                host.for_tool(e.name).inline_max_bytes,
+                &shell,
+                None,
             );
             if let Some(name) = e.cli {
                 value["cli_subcommand"] = json!(name);
@@ -631,11 +641,21 @@ mod tests {
         );
         let definitions = defaults.definitions();
         for (entry, schema) in defaults.enabled.iter().zip(definitions) {
-            let original = match entry.engine {
-                Engine::Code(spec) => spec
-                    .build_definition_for(resolve_inline_max_bytes(None), defaults.can_execute()),
-                Engine::Shell => tool_definition_by_name(entry.name).expect("shell schema"),
+            let mut original = match entry.engine {
+                Engine::Code(spec) => spec.build_definition_for(
+                    agyrs_core::limits::resolve_inline_max_bytes(None),
+                    defaults.can_execute(),
+                ),
+                Engine::Shell => {
+                    tool_definition_for(entry.name, &defaults.shell_filter()).expect("shell schema")
+                }
             };
+            if matches!(entry.name, "apply_edits" | "rename_symbol") {
+                original["inputSchema"]["properties"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("verify_foreground_wait_ms");
+            }
             for field in ["inputSchema", "description", "annotations"] {
                 assert_eq!(schema[field], original[field]);
             }
@@ -775,8 +795,8 @@ mod tests {
         let batch_search = defaults.find("batch_search").expect("batch_search");
         let checkpoint = defaults.find("checkpoint").expect("checkpoint");
 
-        let can_execute = defaults.can_execute();
-        let default_eager = batch_search.definition(true, DEFAULT_INLINE_MAX_BYTES, can_execute);
+        let shell = defaults.shell_filter();
+        let default_eager = batch_search.definition(true, DEFAULT_INLINE_MAX_BYTES, &shell, None);
         assert_eq!(default_eager["_meta"]["anthropic/alwaysLoad"], true);
         assert!(
             default_eager["_meta"]
@@ -784,16 +804,16 @@ mod tests {
                 .is_none(),
             "default inline budget must not inflate Turn-0 schema bytes"
         );
-        let default_lazy = checkpoint.definition(false, DEFAULT_INLINE_MAX_BYTES, can_execute);
+        let default_lazy = checkpoint.definition(false, DEFAULT_INLINE_MAX_BYTES, &shell, None);
         assert!(default_lazy.get("_meta").is_none());
 
-        let raised_eager = batch_search.definition(true, 65_536, can_execute);
+        let raised_eager = batch_search.definition(true, 65_536, &shell, None);
         assert_eq!(raised_eager["_meta"]["anthropic/alwaysLoad"], true);
         assert_eq!(
             raised_eager["_meta"]["anthropic/maxResultSizeChars"],
             65_536
         );
-        let raised_lazy = checkpoint.definition(false, 65_536, can_execute);
+        let raised_lazy = checkpoint.definition(false, 65_536, &shell, None);
         assert_eq!(raised_lazy["_meta"]["anthropic/maxResultSizeChars"], 65_536);
     }
 

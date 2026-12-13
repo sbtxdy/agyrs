@@ -1,7 +1,9 @@
 //! Read-only hardened `git` query execution for `batch_search`.
 
-use crate::parse::types::{QueryBudget, SearchQuery};
-use agyrs_core::git::{exec_hardened_git_async, harden_git_exec_args, validate_readonly_git_args};
+use crate::parse::types::{QueryBudget, SearchBody, SearchQuery};
+use agyrs_core::git::{
+    exec_hardened_git_capture, harden_git_exec_args, validate_readonly_git_args,
+};
 use std::path::Path;
 
 const MAX_GIT_OUTPUT_BYTES: usize = 512 * 1024;
@@ -65,13 +67,22 @@ fn is_line_oriented_git_command(validated_args: &[String]) -> bool {
     }
 }
 
-fn apply_git_max_results(out: &str, max_results: usize) -> String {
+fn git_body(out: &str, max_results: usize, truncated: bool) -> SearchBody {
+    let mut result = SearchBody::new(out.to_owned());
+    if truncated {
+        result.coverage.scan_gap("git_output_limit");
+        result.coverage.omit("git_output_limit");
+    }
+    if max_results == usize::MAX {
+        return result;
+    }
     let lines: Vec<&str> = out.lines().collect();
     if lines.len() <= max_results {
-        return out.to_string();
+        return result;
     }
+    result.coverage.omit("max_results");
     let shown = lines[..max_results].join("\n");
-    if out.contains("\n...[truncated ") {
+    result.text = if truncated {
         format!(
             "{shown}\n... [truncated: showed {max_results} of {}+ lines]",
             lines.len()
@@ -82,14 +93,15 @@ fn apply_git_max_results(out: &str, max_results: usize) -> String {
             "{shown}\n... [truncated: showed {max_results} of {} lines ({omitted} omitted)]",
             lines.len()
         )
-    }
+    };
+    result
 }
 
 pub async fn run_git_query(
     query: &SearchQuery,
     git_cwd: &Path,
     budget: &QueryBudget,
-) -> Result<String, String> {
+) -> Result<SearchBody, String> {
     if budget.is_cancelled() {
         return Err("Search cancelled.".to_string());
     }
@@ -103,15 +115,16 @@ pub async fn run_git_query(
     }
     let timeout_ms = remaining_ms.clamp(MIN_GIT_TIMEOUT_MS, MAX_GIT_TIMEOUT_MS);
 
-    let res = if let Some(ref cancel) = budget.cancel {
+    let (res, gap) = if let Some(ref cancel) = budget.cancel {
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err("Search cancelled.".to_string()),
-            out = exec_hardened_git_async(&exec_args, git_cwd, timeout_ms, MAX_GIT_OUTPUT_BYTES) => out,
+            out = exec_hardened_git_capture(&exec_args, git_cwd, timeout_ms, MAX_GIT_OUTPUT_BYTES) => out,
         }
     } else {
-        exec_hardened_git_async(&exec_args, git_cwd, timeout_ms, MAX_GIT_OUTPUT_BYTES).await
+        exec_hardened_git_capture(&exec_args, git_cwd, timeout_ms, MAX_GIT_OUTPUT_BYTES).await
     };
+    let truncated = gap.is_some();
 
     if let Some(err) = res.error {
         return Err(format!("git execution error: {err}"));
@@ -123,11 +136,11 @@ pub async fn run_git_query(
         if subcmd == "check-ignore" && res.exit_code == Some(1) && res.stderr.trim().is_empty() {
             let out = res.stdout.trim_end();
             return Ok(if out.is_empty() {
-                "(not ignored)".to_string()
+                SearchBody::new("(not ignored)".to_string())
             } else if query.has_explicit_max_results() {
-                apply_git_max_results(out, query.max_results)
+                git_body(out, query.max_results, truncated)
             } else {
-                out.to_string()
+                git_body(out, usize::MAX, truncated)
             });
         }
         if subcmd == "grep"
@@ -135,7 +148,7 @@ pub async fn run_git_query(
             && res.stdout.trim().is_empty()
             && res.stderr.trim().is_empty()
         {
-            return Ok("(no matches)".to_string());
+            return Ok(SearchBody::new("(no matches)".to_string()));
         }
         let msg = if !res.stderr.trim().is_empty() {
             res.stderr.trim()
@@ -153,12 +166,12 @@ pub async fn run_git_query(
 
     let out = res.stdout.trim_end();
     if out.is_empty() {
-        return Ok("(empty output)".to_string());
+        return Ok(git_body("(empty output)", usize::MAX, truncated));
     }
     if query.has_explicit_max_results() && is_line_oriented_git_command(&validated) {
-        return Ok(apply_git_max_results(out, query.max_results));
+        return Ok(git_body(out, query.max_results, truncated));
     }
-    Ok(out.to_string())
+    Ok(git_body(out, usize::MAX, truncated))
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@
 //! inheritance) plus zero-subprocess Rust scanning of repository `.git/config` files.
 
 use crate::paths::{find_git_root, normalize_lexical};
-use crate::process::{ExecOutput, exec_binary_async};
+use crate::process::{ExecOutput, exec_binary_capture};
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -774,12 +774,25 @@ pub async fn exec_hardened_git_async(
     timeout_ms: u64,
     max_output_bytes: usize,
 ) -> ExecOutput {
+    exec_hardened_git_capture(args, cwd, timeout_ms, max_output_bytes)
+        .await
+        .0
+}
+
+/// Same capture with the decoded stdout byte offset of the first omitted byte.
+/// Parsing callers can skip incomplete records without matching text markers.
+pub async fn exec_hardened_git_capture(
+    args: &[String],
+    cwd: &Path,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+) -> (ExecOutput, Option<usize>) {
     let env_owned = hardened_git_env_for_dir(cwd);
     let env_refs: Vec<(&str, &str)> = env_owned
         .iter()
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
-    exec_binary_async("git", args, cwd, timeout_ms, max_output_bytes, &env_refs).await
+    exec_binary_capture("git", args, cwd, timeout_ms, max_output_bytes, &env_refs).await
 }
 
 /// Executes `git` with hardened args/env and captures raw stdout bytes up to `max_stdout_bytes`.

@@ -1,6 +1,9 @@
 //! Strong-typed Tier 4 job and log outcome payloads serialized to canonical MCP/CLI JSON.
 
 use crate::exec::KillReason;
+use crate::jobs::read::ReadJobRequest;
+use crate::jobs::registry::JobRegistry;
+use crate::jobs::service::unknown_job_hint;
 use crate::shared::error_code::ErrorCode;
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -44,6 +47,8 @@ pub enum MissingHandleOutcome {
     JobNotFound {
         error_code: ErrorCode,
         job_id: String,
+        // Legacy clients expect still_running. A missing handle conveys no exit observation.
+        status_known: bool,
         still_running: bool,
         hint: String,
     },
@@ -62,6 +67,7 @@ impl MissingHandleOutcome {
         Self::JobNotFound {
             error_code: ErrorCode::JobNotFound,
             job_id: job_id.into(),
+            status_known: false,
             still_running: false,
             hint: hint.into(),
         }
@@ -70,6 +76,40 @@ impl MissingHandleOutcome {
     pub fn into_value(self) -> Value {
         serde_json::to_value(self).expect("MissingHandleOutcome serialization is infallible")
     }
+}
+
+pub(super) fn missing_handle_payload(req: &ReadJobRequest, registry: &JobRegistry) -> Value {
+    if let Some(ref log_id) = req.log_id {
+        let wrong_kind = registry.get_job(log_id).is_some() || log_id.starts_with("job-");
+        let hint = if wrong_kind {
+            format!(
+                "This ID is a job_id, not a log_id. Use log_read {{\"job_id\":{}}} instead.",
+                serde_json::to_string(log_id).unwrap_or_else(|_| "\"\"".to_string())
+            )
+        } else if let Some((stdout, stderr)) = registry.evicted_log_bytes(log_id) {
+            format!(
+                "Evicted by session retention limits; stdout bytes [0, {stdout}) and stderr bytes [0, {stderr}) are no longer available."
+            )
+        } else {
+            "The log handle is unknown or expired in this session. No byte ranges remain available."
+                .to_string()
+        };
+        return MissingHandleOutcome::log_not_found(log_id, hint).into_value();
+    }
+    let job_id = req.job_id.as_deref().unwrap_or("");
+    let wrong_kind = registry.get_log(job_id).is_some() || job_id.starts_with("log-");
+    let hint = if wrong_kind && !registry.limits().reachable_exits.log_read {
+        "This is a foreground log_id. Use a background job_id on the original MCP connection."
+            .to_owned()
+    } else if wrong_kind {
+        format!(
+            "This ID is a foreground log_id, not a job_id. Use log_read {{\"log_id\":{}}} instead.",
+            serde_json::to_string(job_id).unwrap_or_else(|_| "\"\"".to_string())
+        )
+    } else {
+        unknown_job_hint(registry).to_string()
+    };
+    MissingHandleOutcome::job_not_found(job_id, hint).into_value()
 }
 
 /// Typed metadata header for a job snapshot payload before channel metrics are attached.

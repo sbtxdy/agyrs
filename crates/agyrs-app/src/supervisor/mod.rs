@@ -30,6 +30,7 @@ use worker::{
 enum HostReadEvent {
     Message(WireFormat, Vec<u8>),
     Invalid(WireFormat, RpcError),
+    Error(io::Error),
     Eof,
 }
 
@@ -80,13 +81,21 @@ where
     W: AsyncWrite + Unpin,
 {
     let (host_tx, mut host_rx) = mpsc::channel::<HostReadEvent>(16);
+    let input_closed = CancellationToken::new();
+    let reader_closed = input_closed.clone();
     let host_reader_task = tokio::spawn(async move {
         let mut buf = Vec::with_capacity(4096);
         loop {
             buf.clear();
             match read_frame(&mut host_reader, &mut buf, MAX_MCP_FRAME_BYTES).await {
-                Ok(ReadFrame::Eof) | Err(_) => {
+                Ok(ReadFrame::Eof) => {
+                    reader_closed.cancel();
                     let _ = host_tx.send(HostReadEvent::Eof).await;
+                    break;
+                }
+                Err(err) => {
+                    reader_closed.cancel();
+                    let _ = host_tx.send(HostReadEvent::Error(err)).await;
                     break;
                 }
                 Ok(ReadFrame::Invalid(fmt, err)) => {
@@ -156,15 +165,21 @@ where
     };
 
     let proxy = async {
+        let mut draining = false;
         loop {
+            if draining && ctx.in_flight_client_reqs.is_empty() && ctx.pending_host_queue.is_empty()
+            {
+                break Ok(());
+            }
             let deadline = ctx.state.deadline();
             let has_swap = ctx.swap_in_flight.is_some();
             let has_teardowns = !ctx.teardown_tasks.is_empty();
 
             tokio::select! {
-                ev = host_rx.recv() => {
+                ev = host_rx.recv(), if !draining => {
                     match ev {
-                        None | Some(HostReadEvent::Eof) => break Ok(()),
+                        None | Some(HostReadEvent::Eof) => draining = true,
+                        Some(HostReadEvent::Error(err)) => break Err(err),
                         Some(HostReadEvent::Invalid(fmt, rpc_err)) => {
                             ctx.host_format = Some(fmt);
                             let err_json = json!({
@@ -193,7 +208,9 @@ where
                     }
                     match ev.frame {
                         WorkerFrame::Eof => {
-                            if ctx.swap_in_flight.is_some() {
+                            if draining {
+                                break Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Worker exited with pending replies"));
+                            } else if ctx.swap_in_flight.is_some() {
                                 ctx.active_exited_during_swap = true;
                             } else if let Err(err) = ctx.recover_unexpected_worker_exit().await {
                                 break Err(err);
@@ -230,6 +247,11 @@ where
         biased;
         () = host_exit.cancelled() => Ok(()),
         result = proxy => result,
+        // The watchdog also covers a blocked write to a client that stopped reading.
+        () = async {
+            input_closed.cancelled().await;
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        } => Err(io::Error::new(io::ErrorKind::TimedOut, "Supervisor response drain timed out [effects: unknown]")),
     };
 
     host_reader_task.abort();

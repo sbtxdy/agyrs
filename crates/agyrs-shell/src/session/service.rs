@@ -13,8 +13,7 @@ use crate::jobs::{
     ReadJobRequest, StopJobRequest, StopJobsRequest, list_job_summaries, prepare_read,
     read_prepared_job, stop_job, stop_jobs,
 };
-use crate::output::BuildOutputCompactor;
-use crate::output::RawByteTap;
+use crate::output::{BuildOutputCompactor, RawByteTap, maybe_spawn_auto_spill_gc};
 use crate::session::admission::{
     AdmissionOutcome, AdmissionRequest, AdmittedLaunch, StaticWorkspaceProvider, WorkspaceProvider,
     admit_execution_with_policy, build_exec_audit, finalize_failure_outcome, flush_session_audits,
@@ -27,8 +26,8 @@ use crate::session::outcomes::ExecOutcome;
 use crate::session::semaphore::FifoSemaphore;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{
-    EXIT_DRAIN_HARD_CAP_MS, INLINE_VERIFY_CONCURRENCY, KILL_GRACE_MS, MAX_ACTIVE_PROCESSES,
-    MAX_BACKGROUND_JOBS, MAX_CONCURRENCY,
+    EXIT_DRAIN_HARD_CAP_MS, FOREGROUND_MS, INLINE_VERIFY_CONCURRENCY, KILL_GRACE_MS,
+    MAX_ACTIVE_PROCESSES, MAX_BACKGROUND_JOBS, MAX_CONCURRENCY,
 };
 use crate::shared::tools::ReachableExits;
 use crate::win32::{ServerJob, suppress_wer_dialogs};
@@ -38,33 +37,11 @@ use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
-static LAST_AUTO_SPILL_GC_MS: AtomicU64 = AtomicU64::new(0);
-const AUTO_SPILL_GC_INTERVAL_MS: u64 = 10 * 60 * 1_000;
-
-fn maybe_spawn_auto_spill_gc() {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64);
-    let prev = LAST_AUTO_SPILL_GC_MS.load(Ordering::Relaxed);
-    if prev != 0 && now_ms.saturating_sub(prev) < AUTO_SPILL_GC_INTERVAL_MS {
-        return;
-    }
-    if LAST_AUTO_SPILL_GC_MS
-        .compare_exchange(prev, now_ms.max(1), Ordering::AcqRel, Ordering::Relaxed)
-        .is_ok()
-        && let Ok(rt) = tokio::runtime::Handle::try_current()
-    {
-        rt.spawn_blocking(|| {
-            let _ = crate::output::clean_orphaned_spill_dir();
-        });
-    }
-}
 
 // Process-wide outer Job Object guarding the entire server process. Stored in a `static OnceLock`
 // so dropping an individual `ExecutionService` (e.g. in tests or embedded sessions) never closes
@@ -517,12 +494,20 @@ impl ExecutionService {
         {
             return fail_fast_not_started_result();
         }
+        // Older clients may still send the full-profile timeout. Apply the synchronous cap
+        // before admission so queue errors, process timers and returned timings all agree.
+        let timeout_ms =
+            if run_in_background || fg_opts.one_shot || fg_opts.reachable_exits.job_wait {
+                req.timeout_ms
+            } else {
+                req.timeout_ms.map(|ms| ms.min(FOREGROUND_MS))
+            };
         let admit_req = AdmissionRequest {
             command: req.command.clone(),
             native_args: req.native_args.clone(),
             runtime: req.shell,
             cwd: req.cwd.clone(),
-            timeout_ms: req.timeout_ms,
+            timeout_ms,
             run_in_background,
             audit_id: new_audit_id(),
             batch_deadline: fg_opts.batch_deadline,
@@ -548,7 +533,7 @@ impl ExecutionService {
                 self.shutdown.clone(),
             )) => res,
         };
-        let admitted = match admit_outcome {
+        let mut admitted = match admit_outcome {
             AdmissionOutcome::Admitted(a) => a,
             AdmissionOutcome::Rejected(val) => {
                 return BatchItemExecResult {
@@ -560,6 +545,11 @@ impl ExecutionService {
             }
         };
 
+        if timeout_ms != req.timeout_ms {
+            admitted.warnings.push(format!(
+                "Synchronous execution capped timeout_ms at {FOREGROUND_MS}."
+            ));
+        }
         if self.shutdown.is_cancelled() {
             let out = ExecOutcome::server_closed(
                 &admitted.audit_id,
@@ -624,7 +614,7 @@ impl ExecutionService {
         )
     }
 
-    pub(super) fn can_handoff_verify(&self) -> bool {
+    pub(super) fn can_handoff(&self) -> bool {
         !self.one_shot_default && self.reachable_exits.job_wait
     }
 

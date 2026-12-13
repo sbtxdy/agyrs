@@ -25,22 +25,27 @@ pub(super) async fn load_revision_callers(
         _ => unreachable!("caller inventory requires a Git revision or index"),
     };
     let args = args.into_iter().map(str::to_owned).collect::<Vec<_>>();
-    let inventory = run_git(
+    let (inventory, gap) = run_git(
         root,
         &args,
         remaining_timeout_ms(deadline, GIT_DIFF_TIMEOUT_MS),
         INVENTORY_BYTES,
     )
     .await;
-    let mut partial = !git_ok(&inventory) || inventory.stdout.len() > INVENTORY_BYTES;
+    let mut partial =
+        !git_ok(&inventory) || gap.is_some() || inventory.stdout.len() > INVENTORY_BYTES;
     let mut entries = Vec::new();
-    // A bounded process capture can contain a truncation marker between its head and tail.
-    // Only consume complete, validated records. Either side of that seam may be incomplete.
-    for record in inventory.stdout.split_terminator('\0') {
-        if record.contains("\n...[truncated ") {
-            partial = true;
+    let mut offset = 0;
+    for row in inventory.stdout.split_inclusive('\0') {
+        let start = offset;
+        offset += row.len();
+        if gap.is_some_and(|gap| (start..offset).contains(&gap)) {
             continue;
         }
+        let Some(record) = row.strip_suffix('\0') else {
+            partial = true;
+            break;
+        };
         let Some((header, rel)) = record.split_once('\t') else {
             continue;
         };

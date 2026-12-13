@@ -40,7 +40,13 @@ pub fn run(args: Vec<String>) -> ! {
     );
     if matches!(
         first,
-        Some("session-start" | "hook-pre-tool" | "hook-post-tool" | "hook-pre-invocation")
+        Some(
+            "session-start"
+                | "hook-codex"
+                | "hook-pre-tool"
+                | "hook-post-tool"
+                | "hook-pre-invocation"
+        )
     ) {
         run_code_entry(args);
     }
@@ -85,6 +91,7 @@ pub fn run(args: Vec<String>) -> ! {
             | "-V"
             | "--build-info"
             | "session-start"
+            | "hook-codex"
             | "hook-pre-tool"
             | "hook-post-tool"
             | "hook-pre-invocation"

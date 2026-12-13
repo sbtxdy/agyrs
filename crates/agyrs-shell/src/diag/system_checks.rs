@@ -8,7 +8,9 @@ use crate::output::{StreamEncoding, decode_bytes};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::preview::clip_utf16;
 use crate::shared::win_path::collapse_windows_path;
-use crate::win32::{CREATE_NO_WINDOW, enumerate_tcp_listeners, query_file_locks};
+use crate::win32::{
+    CREATE_NO_WINDOW, FILE_LOCK_QUERY_TIMEOUT, enumerate_tcp_listeners, query_file_locks,
+};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -515,14 +517,18 @@ pub async fn diagnose_port_listeners(
 pub async fn diagnose_file_locks(path: &Path, cancel: CancellationToken) -> FileLocksDiagnosis {
     let display_path = path.to_string_lossy().into_owned();
     let query_path = path.to_path_buf();
-    let detail = match run_blocking_cancellable(&cancel, None, move || {
+    let detail = match run_blocking_cancellable(&cancel, Some(FILE_LOCK_QUERY_TIMEOUT), move || {
         query_file_locks(&query_path)
     })
     .await
     {
-        BlockingOutcome::Cancelled | BlockingOutcome::TimedOut => {
+        BlockingOutcome::Cancelled => {
             return FileLocksDiagnosis::cancelled(display_path);
         }
+        BlockingOutcome::TimedOut => format!(
+            "Restart Manager timed out after {} ms. File lock ownership is unknown.",
+            FILE_LOCK_QUERY_TIMEOUT.as_millis()
+        ),
         BlockingOutcome::Done(Ok(Ok(info))) => {
             let owners: Vec<FileLockOwnerEntry> = info
                 .owners

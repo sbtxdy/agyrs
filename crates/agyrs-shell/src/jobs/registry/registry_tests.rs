@@ -278,9 +278,41 @@ async fn retains_evicted_control_when_windows_job_descendants_outlive_shell() {
     );
     assert_eq!(reg.active_total(), 1);
 
+    let request = crate::jobs::ReadJobRequest {
+        job_id: Some(orphan_job.job_id.clone()),
+        wait_ms: Some(100),
+        include_output: Some(false),
+        ..Default::default()
+    };
+    for include_output in [false, true] {
+        let result = crate::jobs::read_job(
+            &crate::jobs::ReadJobRequest {
+                include_output: Some(include_output),
+                ..request.clone()
+            },
+            &reg,
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["status"], "exited", "{result}");
+        assert_eq!(result["exit_code"], 0);
+        assert_eq!(result["output_evicted"], true);
+        assert_eq!(result["retained_descendants"], true);
+        assert!(result.get("stdout").is_none());
+        assert!(result["cursor"].is_null());
+    }
+
     // Session shutdown stops the evicted descendant tree and clears evicted_controls.
     reg.kill_all_jobs().await;
     assert_eq!(reg.evicted_control_count(), 0);
     assert_eq!(reg.active_total(), 0);
     assert!(!orphan_job.handle.has_live_descendants());
+    let missing = crate::jobs::read_job(&request, &reg, CancellationToken::new(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(missing["error_code"], "JOB_NOT_FOUND");
+    assert_eq!(missing["status_known"], false);
 }

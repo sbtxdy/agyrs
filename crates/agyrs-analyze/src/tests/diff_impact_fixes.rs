@@ -517,6 +517,28 @@ export class Holder {
 }
 
 #[tokio::test]
+async fn diff_impact_reports_oversized_untracked_source_as_incomplete() {
+    let dir = TempDirGuard::new("diff-impact-untracked-limit");
+    run_git_sync(dir.path(), &["init"]);
+    dir.write(
+        "big.rs",
+        &format!("pub fn skipped() {{}}\n//{}", "x".repeat(2 * 1024 * 1024)),
+    );
+    let out = run_diff_impact(
+        json!({"paths":["big.rs"],"with_callers":false}),
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error && out.text.contains("big.rs"), "{}", out.text);
+    let meta = out.structured_content.unwrap();
+    assert_eq!(meta["complete"], false);
+    assert_eq!(meta["scan_complete"], false);
+    assert_eq!(meta["reasons"], json!(["skipped_files"]));
+}
+
+#[tokio::test]
 async fn diff_impact_reports_accurate_hint_for_non_ast_untracked_files_only() {
     let dir = TempDirGuard::new("diff-impact-non-ast-untracked");
     run_git_sync(dir.path(), &["init"]);
@@ -1002,7 +1024,18 @@ async fn list_untracked_files_strips_truncation_markers_and_reports_timeout_or_f
         timed_out: false,
         error: None,
     };
-    let parsed_trunc = parse_untracked_ls_files_output(&truncated_out, MAX_UNTRACKED_OUTPUT_BYTES);
+    let parsed_trunc = parse_untracked_ls_files_output(
+        &truncated_out,
+        Some("src/ok_head.rs\0src/cut_head_part".len()),
+        MAX_UNTRACKED_OUTPUT_BYTES,
+    );
+    let literal = ExecOutput {
+        stdout: "src/...[truncated 4096 bytes]file.rs\0".into(),
+        ..truncated_out.clone()
+    };
+    let unchanged = parse_untracked_ls_files_output(&literal, None, MAX_UNTRACKED_OUTPUT_BYTES);
+    assert_eq!(unchanged.files, ["src/...[truncated 4096 bytes]file.rs"]);
+    assert!(unchanged.incomplete_reason.is_none());
     assert_eq!(
         parsed_trunc.files,
         vec![
@@ -1035,7 +1068,8 @@ async fn list_untracked_files_strips_truncation_markers_and_reports_timeout_or_f
         timed_out: false,
         error: None,
     };
-    let parsed_unterm = parse_untracked_ls_files_output(&unterminated, MAX_UNTRACKED_OUTPUT_BYTES);
+    let parsed_unterm =
+        parse_untracked_ls_files_output(&unterminated, None, MAX_UNTRACKED_OUTPUT_BYTES);
     assert_eq!(parsed_unterm.files, vec!["src/complete.rs".to_string()]);
     assert!(parsed_unterm.incomplete_reason.is_some());
 
@@ -1046,7 +1080,7 @@ async fn list_untracked_files_strips_truncation_markers_and_reports_timeout_or_f
         timed_out: false,
         error: None,
     };
-    let parsed_over = parse_untracked_ls_files_output(&over_cap, 4);
+    let parsed_over = parse_untracked_ls_files_output(&over_cap, None, 4);
     assert_eq!(
         parsed_over.files,
         vec!["a.rs".to_string(), "b.rs".to_string()]
@@ -1061,7 +1095,8 @@ async fn list_untracked_files_strips_truncation_markers_and_reports_timeout_or_f
         timed_out: true,
         error: None,
     };
-    let parsed_timeout = parse_untracked_ls_files_output(&timed_out, MAX_UNTRACKED_OUTPUT_BYTES);
+    let parsed_timeout =
+        parse_untracked_ls_files_output(&timed_out, None, MAX_UNTRACKED_OUTPUT_BYTES);
     assert!(parsed_timeout.files.is_empty());
     assert!(
         parsed_timeout
@@ -1079,7 +1114,7 @@ async fn list_untracked_files_strips_truncation_markers_and_reports_timeout_or_f
         timed_out: false,
         error: None,
     };
-    let parsed_failed = parse_untracked_ls_files_output(&failed, MAX_UNTRACKED_OUTPUT_BYTES);
+    let parsed_failed = parse_untracked_ls_files_output(&failed, None, MAX_UNTRACKED_OUTPUT_BYTES);
     assert!(parsed_failed.files.is_empty());
     assert!(
         parsed_failed
@@ -1136,7 +1171,8 @@ async fn list_untracked_files_strips_truncation_markers_and_reports_timeout_or_f
         untracked_incomplete_reason: Some(reason),
         max_chars: 4_000,
         max_bytes: 4_000,
-    });
+    })
+    .text;
     assert!(
         with_diff.contains("[warning: git ls-files timed out]"),
         "{with_diff}"

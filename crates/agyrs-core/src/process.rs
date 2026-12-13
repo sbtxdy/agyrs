@@ -98,21 +98,27 @@ impl HeadTailBuffer {
         self.tail.extend(chunk);
     }
 
-    fn into_string(mut self) -> String {
+    fn into_string(self) -> String {
+        self.into_capture().0
+    }
+
+    /// Position of the gap in the decoded text, before the inserted notice.
+    fn into_capture(mut self) -> (String, Option<usize>) {
         if self.dropped_bytes == 0 {
             self.head.reserve(self.tail.len());
             let (a, b) = self.tail.as_slices();
             self.head.extend_from_slice(a);
             self.head.extend_from_slice(b);
-            return decode_process_bytes(self.head);
+            return (decode_process_bytes(self.head), None);
         }
         let head_str = decode_process_segment(&self.head, false, true);
         let tail_bytes: Vec<u8> = self.tail.into_iter().collect();
         let tail_str = decode_process_segment(&tail_bytes, true, false);
-        format!(
+        let text = format!(
             "{head_str}\n...[truncated {} bytes]...\n{tail_str}",
             self.dropped_bytes
-        )
+        );
+        (text, Some(head_str.len()))
     }
 }
 
@@ -430,6 +436,19 @@ pub async fn exec_binary_async(
     max_output_bytes: usize,
     extra_env: &[(&str, &str)],
 ) -> ExecOutput {
+    exec_binary_capture(program, args, cwd, timeout_ms, max_output_bytes, extra_env)
+        .await
+        .0
+}
+
+pub(crate) async fn exec_binary_capture(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    timeout_ms: u64,
+    max_output_bytes: usize,
+    extra_env: &[(&str, &str)],
+) -> (ExecOutput, Option<usize>) {
     let cap = run_binary_with_sinks(
         program,
         args,
@@ -440,13 +459,15 @@ pub async fn exec_binary_async(
         extra_env,
     )
     .await;
-    ExecOutput {
+    let (stdout, gap) = cap.stdout.into_capture();
+    let output = ExecOutput {
         exit_code: cap.exit_code,
-        stdout: cap.stdout.into_string(),
+        stdout,
         stderr: cap.stderr.into_string(),
         timed_out: cap.timed_out,
         error: cap.error,
-    }
+    };
+    (output, gap)
 }
 
 #[cfg(test)]

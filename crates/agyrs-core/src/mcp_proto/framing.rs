@@ -96,7 +96,25 @@ pub async fn read_frame<R: AsyncBufRead + Unpin>(
     };
     buf.clear();
     if !valid || length > max as u64 {
-        tokio::io::copy(&mut reader.take(length), &mut tokio::io::sink()).await?;
+        // A partially drained body has no trustworthy next frame boundary. Close the
+        // stream on timeout or short read instead of treating its tail as a request.
+        let drained = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::io::copy(&mut reader.take(length), &mut tokio::io::sink()),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Invalid Content-Length body drain timed out",
+            )
+        })??;
+        if drained != length {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!("Truncated Content-Length body: received {drained} of {length} bytes"),
+            ));
+        }
         return Ok(if valid {
             too_large(format)
         } else {
@@ -269,6 +287,7 @@ mod proptests {
     #[test]
     fn framing_proptests_roundtrip_duplicate_and_oversized() {
         let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .build()
             .expect("build current-thread runtime");
         let mut runner = proptest::test_runner::TestRunner::default();

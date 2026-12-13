@@ -172,6 +172,10 @@ pub(crate) fn finalize_text_or_regex_section(
     ast_caches: &AstCaches,
     preview_budget: TextCost,
 ) -> ExecutedQuerySection {
+    // max_results includes the replayed prefix. Count against that same
+    // prefix before slice_content removes earlier hits from the display.
+    let capped =
+        res.truncated && (res.total_matches >= query.max_results || !res.omitted_files.is_empty());
     let mut result_page = None;
     if let Some(page) = &query.result_page {
         result_page = match page.slice_content(query, &mut res) {
@@ -187,6 +191,7 @@ pub(crate) fn finalize_text_or_regex_section(
         ast_stats = annotate_enclosing_postpass(query, &mut res, ast_analyzer, ast_caches);
     }
     let suffix = ast_stats.format_header_suffix();
+    let mut coverage = agyrs_core::continuation::Coverage::default();
     let evidence = if ast_stats.has_enclosing || query.has_ast_filters() {
         let supported = res
             .files
@@ -196,6 +201,7 @@ pub(crate) fn finalize_text_or_regex_section(
         if supported == 0 {
             "[lexical]"
         } else if supported < res.files.len() {
+            coverage.scan_gap("mixed_evidence");
             "[static] [lexical]"
         } else {
             "[static]"
@@ -203,15 +209,23 @@ pub(crate) fn finalize_text_or_regex_section(
     } else {
         "[lexical]"
     };
-    let mut section_header = format!("{header}{suffix} {evidence}");
-    if res.truncated
-        || res.budget_exceeded
-        || res.discovery_truncated
-        || res.skip_notes.unreachable_dirs > 0
-        || res.skip_notes.skipped_errors > 0
-        || evidence == "[static] [lexical]"
-    {
-        section_header.push_str(" [partial]");
+    let section_header = format!("{header}{suffix} {evidence}");
+    if res.budget_exceeded {
+        coverage.scan_gap("scan_budget");
+    }
+    if res.discovery_truncated || res.total_matched_files_lower_bound {
+        coverage.scan_gap("discovery_limit");
+    }
+    if !res.skip_notes.is_empty() || res.single_file_skip_note.is_some() {
+        coverage.scan_gap("skipped_files");
+    }
+    if !res.per_file_cap_files.is_empty() {
+        coverage.omit("per_file_limit");
+    }
+    if capped {
+        coverage.omit("max_results");
+    } else if res.truncated && coverage.complete() {
+        coverage.omit("match_limit");
     }
     if query.definition_body {
         crate::ast::enclosing::attach_definition_previews(
@@ -224,7 +238,7 @@ pub(crate) fn finalize_text_or_regex_section(
     }
     let mut section = format_text_or_regex_section(query, section_header, res);
     section.result_page = result_page;
-    section
+    section.with_coverage(coverage)
 }
 
 fn classify_raw_io_error(rel: &str, err: &std::io::Error) -> RawReadResult {

@@ -493,20 +493,11 @@ impl PeerDriver {
             loop {
                 let maybe_line = tokio::select! {
                     biased;
-                    line = rx.recv() => line,
                     () = writer_stop_clone.cancelled() => {
-                        let mut wrote = false;
-                        while let Ok(line) = rx.try_recv() {
-                            if writer.write_all(line.as_bytes()).await.is_err() {
-                                break;
-                            }
-                            wrote = true;
-                        }
-                        if wrote {
-                            let _ = writer.flush().await;
-                        }
-                        break;
+                        rx.close();
+                        rx.recv().await
                     }
+                    line = rx.recv() => line,
                 };
                 let Some(first) = maybe_line else {
                     break;
@@ -524,11 +515,12 @@ impl PeerDriver {
                 if write_res.is_ok() {
                     write_res = writer.flush().await;
                 }
-                if write_res.is_err() {
+                if let Err(err) = write_res {
                     writer_shutdown.cancel();
-                    break;
+                    return Err(err);
                 }
             }
+            Ok::<(), io::Error>(())
         });
 
         let (active_tx, mut active_rx) = mpsc::channel::<()>(1);
@@ -565,12 +557,35 @@ impl PeerDriver {
         }
 
         drop(requests);
-        let _ = active_rx.recv().await;
+        // Keep the five-second rollback grace available to cancelled writes. A blocked
+        // handler must not indefinitely hold the last already queued replies hostage.
+        if tokio::time::timeout(Duration::from_secs(6), active_rx.recv())
+            .await
+            .is_err()
+        {
+            read_error.get_or_insert_with(|| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "MCP request drain timed out after cancellation [effects: unknown]",
+                )
+            });
+        }
 
         writer_stop.cancel();
         tokio::select! {
+            biased;
             () = output_shutdown.cancelled() => writer_task.abort(),
-            _ = &mut writer_task => {}
+            result = tokio::time::timeout(Duration::from_secs(2), &mut writer_task) => {
+                match result {
+                    Ok(Ok(Ok(()))) => {}
+                    Ok(Ok(Err(err))) => { read_error.get_or_insert(err); }
+                    Ok(Err(err)) => { read_error.get_or_insert_with(|| io::Error::other(err)); }
+                    Err(_) => {
+                        writer_task.abort();
+                        read_error.get_or_insert_with(|| io::Error::new(io::ErrorKind::TimedOut, "MCP output drain timed out"));
+                    }
+                }
+            }
         }
 
         match read_error {
@@ -675,6 +690,45 @@ mod tests {
             .expect("read error");
         assert!(n > 0, "unexpected EOF on peer transport");
         serde_json::from_str(line.trim()).expect("valid JSON-RPC frame")
+    }
+
+    #[tokio::test]
+    async fn invalid_length_drain_reports_truncation_and_bounds_an_open_pipe() {
+        let wire = b"Content-Length: 999999999\r\n\r\npartial";
+        let mut buf = Vec::new();
+        let truncated = read_frame(&mut &wire[..], &mut buf, 1024).await;
+        assert!(matches!(truncated, Err(err) if err.kind() == io::ErrorKind::UnexpectedEof));
+
+        let (mut tx, rx) = tokio::io::duplex(512);
+        tx.write_all(wire).await.unwrap();
+        let stalled = tokio::time::timeout(
+            Duration::from_secs(4),
+            read_frame(&mut BufReader::new(rx), &mut buf, 1024),
+        )
+        .await
+        .expect("oversized payload drain must end even if the writer stays open");
+        assert!(matches!(stalled, Err(err) if err.kind() == io::ErrorKind::TimedOut));
+    }
+
+    #[tokio::test]
+    async fn eof_flushes_the_last_response_and_reports_a_stalled_writer() {
+        let input = b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n";
+        let (rx, writer) = tokio::io::duplex(1024);
+        let (_, driver) = create_peer();
+        driver
+            .run(&input[..], writer, Arc::new(StubHandler::default()))
+            .await
+            .unwrap();
+        assert_eq!(read_json_line(&mut BufReader::new(rx)).await["id"], 7);
+        let (_unread, writer) = tokio::io::duplex(1);
+        let (_, driver) = create_peer();
+        let result = tokio::time::timeout(
+            Duration::from_secs(4),
+            driver.run(&input[..], writer, Arc::new(StubHandler::default())),
+        )
+        .await
+        .expect("bounded output shutdown");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
     }
 
     #[tokio::test]

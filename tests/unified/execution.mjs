@@ -356,17 +356,49 @@ test('sandbox env helper redirects audit logs and ignores inherited IPC override
 
 test('default profile exec runs synchronously without handoff even with foreground_wait_ms', options, async t => {
   const { client, dir } = await connect(t)
+  const { tools } = await client.listTools()
+  for (const name of ['exec', 'exec_batch', 'apply_edits', 'rename_symbol']) {
+    const tool = tools.find(entry => entry.name === name)
+    assert.doesNotMatch(JSON.stringify(tool), /foreground_wait_ms|job_wait|job_list/)
+    if (name.startsWith('exec')) assert.equal(tool.inputSchema.properties.timeout_ms.maximum, 120_000)
+  }
+  assert.match(client.instructions, /synchronously for at most 120000 ms/)
   writeFileSync(join(dir, 'short.cjs'), "setTimeout(() => { console.log('sync-finished') }, 80)\n")
   const res = await shell(client, 'exec', {
     cwd: dir,
     command: 'node short.cjs',
     foreground_wait_ms: 10,
-    timeout_ms: 10_000,
+    timeout_ms: 240_000,
   })
+  assert.equal(res.timeout_ms, 120_000)
+  assert.match(res.warnings.join(' '), /capped timeout_ms/)
   assert.equal(res.exit_code, 0, JSON.stringify(res))
   assert.equal(res.still_running, false, JSON.stringify(res))
   assert.equal(res.job_id, undefined, JSON.stringify(res))
   assert.match(res.stdout, /sync-finished/)
+})
+
+test('wait-only and full sessions report missing jobs without claiming completion', options, async t => {
+  for (const args of [['--tools', 'exec,job_wait'], FULL_TOOLS_ARG]) {
+    const { client } = await connect(t, args)
+    const { tools } = await client.listTools()
+    const props = tools.find(tool => tool.name === 'exec').inputSchema.properties
+    assert.ok(props.foreground_wait_ms)
+    if (args === FULL_TOOLS_ARG) {
+      for (const name of ['apply_edits', 'rename_symbol']) {
+        assert.ok(tools.find(tool => tool.name === name).inputSchema.properties.verify_foreground_wait_ms)
+      }
+    } else {
+      assert.doesNotMatch(JSON.stringify(tools), /log_read|job_list/)
+    }
+    const result = await call(client, 'job_wait', { job_id: 'job-gone' })
+    assert.equal(result.isError, true)
+    const payload = result.structuredContent || JSON.parse(text(result))
+    assert.equal(payload.error_code, 'JOB_NOT_FOUND')
+    assert.equal(payload.status_known, false)
+    assert.equal(payload.still_running, false)
+    assert.equal(payload.hint.includes('job_list'), args === FULL_TOOLS_ARG)
+  }
 })
 
 test('exec returns HOST_APPROVAL_REQUIRED for git push / rm -rf while allowing echo "git push"', options, async t => {

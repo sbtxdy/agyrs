@@ -404,6 +404,83 @@ async fn batch_search_spills_oversized_results_and_respects_budget() {
 }
 
 #[tokio::test]
+async fn tiny_budget_spills_query_cursors_without_losing_replay_or_source_binding() {
+    if resolve_plugin_data_dir().is_none() {
+        return;
+    }
+    let ws = TempWorkspace::new("spill-multi-page");
+    let source = "alpha1 beta1\nalpha2 beta2\nalpha3 beta3\nalpha4 beta4\n";
+    ws.write_file("page.txt", source);
+    let config = ToolRuntimeConfig {
+        inline_max_bytes: 1024,
+        spill_enabled: true,
+        ..ToolRuntimeConfig::default()
+    };
+    let queries = json!([
+        {"type":"text", "pattern":"alpha", "max_results":2},
+        {"type":"text", "pattern":"beta", "max_results":2}
+    ]);
+    let out = run_batch_search(
+        json!({"queries":queries}),
+        &ws.root,
+        config,
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+    let out = agyrs_core::budget::clamp_tool_output_to_wire_bytes(out, config.inline_max_bytes);
+    let meta = out.structured_content.expect("readable spill metadata");
+    assert_eq!(meta["cursor"]["tool"], "read_slices", "{meta}");
+    let slice = &meta["cursor"]["arguments"]["slices"][0];
+    let path = std::path::PathBuf::from(slice["path"].as_str().unwrap());
+    let _cleanup = SpillFileGuard(Some(path.clone()));
+    let full = std::fs::read_to_string(path).unwrap();
+    assert_eq!(slice["expected_rev"], agyrs_core::rev::content_rev(&full));
+    assert_eq!(meta["next_results"]["format"], "jsonl");
+    let start = meta["next_results"]["start_line"].as_u64().unwrap() as usize;
+    assert_eq!(meta["next_results"]["end_line"], start + 1);
+    for idx in 0..2 {
+        let row = full.lines().nth(start + idx - 1).unwrap();
+        let page: serde_json::Value = serde_json::from_str(row).unwrap();
+        assert_eq!(page["query_index"], idx + 1);
+        let args = &page["cursor"]["arguments"];
+        assert_eq!(args["queries"][0], queries[idx]);
+        let next =
+            run_batch_search(args.clone(), &ws.root, config, Arc::new(NoopAstAnalyzer)).await;
+        assert!(
+            !next.is_error && next.text.contains("alpha3 beta3"),
+            "{}",
+            next.text
+        );
+        ws.write_file("page.txt", &format!("{source}drift\n"));
+        let stale =
+            run_batch_search(args.clone(), &ws.root, config, Arc::new(NoopAstAnalyzer)).await;
+        assert!(stale.is_error && stale.text.contains("expected_rev"));
+        ws.write_file("page.txt", source);
+    }
+    let long_pattern = "x".repeat(900);
+    ws.write_file("large.txt", &format!("{long_pattern}\n").repeat(5));
+    let result = run_batch_search(
+        json!({"queries":[{"type":"text", "pattern":long_pattern, "max_results":2}]}),
+        &ws.root,
+        config,
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+    let metadata = result.structured_content.unwrap();
+    let path = std::path::PathBuf::from(
+        metadata["cursor"]["arguments"]["slices"][0]["path"]
+            .as_str()
+            .unwrap(),
+    );
+    let _cleanup = SpillFileGuard(Some(path.clone()));
+    let full = std::fs::read_to_string(path).unwrap();
+    let page: serde_json::Value = serde_json::from_str(full.lines().last().unwrap()).unwrap();
+    let replay = &page["cursor"]["arguments"];
+    assert_eq!(replay["result_offset"], 2);
+    assert_eq!(replay["queries"][0]["pattern"], long_pattern);
+}
+
+#[tokio::test]
 async fn batch_search_spill_respects_explicit_max_chars_and_preserves_truncated_summary() {
     let ws = TempWorkspace::new("batch-spill-max-chars");
     for idx in 0..45 {
@@ -552,7 +629,8 @@ fn indexed_fuzzy_direct_call_aligns_windows_mismatched_subdir_casing() {
         Some("Crates/Core"),
     )
     .expect("direct indexed_fuzzy with unaligned pre_sub_prefix should hit warm index")
-    .expect("ok");
+    .expect("ok")
+    .text;
     assert!(
         with_pre.contains("worker.rs") && !with_pre.contains("other/worker.rs"),
         "{with_pre}"
@@ -568,7 +646,8 @@ fn indexed_fuzzy_direct_call_aligns_windows_mismatched_subdir_casing() {
         None,
     )
     .expect("direct indexed_fuzzy without pre-sync should hit warm index")
-    .expect("ok");
+    .expect("ok")
+    .text;
     assert!(
         direct.contains("worker.rs") && !direct.contains("other/worker.rs"),
         "{direct}"

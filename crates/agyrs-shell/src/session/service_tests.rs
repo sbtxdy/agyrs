@@ -3055,10 +3055,8 @@ async fn disabled_job_wait_executes_synchronously_without_handoff_and_preserves_
     std::fs::create_dir_all(&dir).unwrap();
 
     let exits = crate::shared::tools::ReachableExits {
-        job_start: false,
-        job_wait: false,
-        job_kill: false,
         log_read: true,
+        ..crate::shared::tools::ReachableExits::cli_only()
     };
     let jobs = Arc::new(JobRegistry::with_limits(RegistryLimits {
         audit_target: AuditTarget::Disabled,
@@ -3079,7 +3077,7 @@ async fn disabled_job_wait_executes_synchronously_without_handoff_and_preserves_
             ExecuteRequest {
                 command: "sleep 0.35; echo sync_done".to_string(),
                 foreground_wait_ms: Some(25),
-                timeout_ms: Some(5_000),
+                timeout_ms: Some(240_000),
                 ..ExecuteRequest::default()
             },
             CancellationToken::new(),
@@ -3090,6 +3088,8 @@ async fn disabled_job_wait_executes_synchronously_without_handoff_and_preserves_
         .unwrap();
     assert_eq!(ok_res["exit_code"], 0, "{ok_res}");
     assert_eq!(ok_res["still_running"], false, "{ok_res}");
+    assert_eq!(ok_res["timeout_ms"], crate::shared::limits::FOREGROUND_MS);
+    assert!(ok_res["warnings"].to_string().contains("timeout_ms"));
     assert!(ok_res.get("job_id").is_none(), "{ok_res}");
     assert!(
         ok_res["stdout"]
@@ -3116,14 +3116,17 @@ async fn disabled_job_wait_executes_synchronously_without_handoff_and_preserves_
     assert_eq!(to_res["timed_out"], true, "{to_res}");
     assert_eq!(to_res["still_running"], false, "{to_res}");
     assert!(to_res.get("job_id").is_none(), "{to_res}");
+    assert_eq!(to_res["timeout_ms"], 1_000, "{to_res}");
+    assert!(!to_res["hint"].as_str().unwrap().contains("job_start"));
 
     let batch = svc
         .execute_batch(
             crate::session::BatchRequest {
+                foreground_wait_ms: Some(300),
                 commands: vec![
                     BatchCommandItem {
                         id: Some("s1".to_string()),
-                        command: "printf 'ghp_1234567890abcdef1234567890'".to_string(),
+                        command: "sleep 0.4 && printf 'ghp_1234567890abcdef1234567890'".to_string(),
                         ..BatchCommandItem::default()
                     },
                     BatchCommandItem {

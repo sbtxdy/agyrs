@@ -28,6 +28,7 @@ pub use dir_scan::MAX_DIR_OUTLINE_FILES;
 pub(crate) use slices::parse_read_slices_from_json;
 pub use slices::{
     MAX_SLICE_CONTEXT_LINES, MAX_SLICE_RADIUS, run_read_slices, run_read_slices_scoped,
+    run_read_slices_with_budget,
 };
 pub use tool::{
     MAX_OUTLINES, MAX_SYMBOLS_FILTER, OutlineRenderMode, QuickOutlineRequest,

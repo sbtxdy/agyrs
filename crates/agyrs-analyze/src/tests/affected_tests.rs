@@ -1589,7 +1589,8 @@ fn affected_tests_tight_budget_preserves_top_command_instead_of_reporting_none()
         None,
         deadline,
         DualBudget::new(160, 160),
-    );
+    )
+    .text;
     assert!(
         ultra_tight.chars().count() <= 160 && ultra_tight.len() <= 160,
         "exceeded 160 budget: chars={}, bytes={}\n{ultra_tight}",
@@ -1616,7 +1617,8 @@ fn affected_tests_tight_budget_preserves_top_command_instead_of_reporting_none()
         None,
         deadline,
         DualBudget::new(240, 240),
-    );
+    )
+    .text;
     assert!(
         compact_fit.chars().count() <= 240 && compact_fit.len() <= 240,
         "exceeded 240 budget: chars={}, bytes={}\n{compact_fit}",
@@ -1650,7 +1652,8 @@ fn affected_tests_tight_budget_preserves_top_command_instead_of_reporting_none()
         None,
         deadline,
         DualBudget::new(160, 160),
-    );
+    )
+    .text;
     assert!(
         genuinely_empty
             .contains("No matching test command found within the scan and output limits."),

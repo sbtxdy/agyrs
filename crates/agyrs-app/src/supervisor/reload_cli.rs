@@ -308,10 +308,21 @@ pub async fn run_reload_cli(args: &[String]) -> CliOutcome {
         return CliOutcome::ok("No running agyrs hot-reload supervisor found.");
     }
 
-    let lines: Vec<String> = results
+    let mut lines: Vec<String> = results
         .iter()
         .map(|r| format_human_line(r, opts.status_only))
         .collect();
+    if !opts.status_only {
+        let counts = ReloadCounts::from_results(&results);
+        lines.push(format!(
+            "Reloaded {}/{} sessions, unchanged {}, deferred {}, failed {}",
+            counts.reloaded,
+            results.len(),
+            counts.unchanged,
+            counts.deferred,
+            counts.failed
+        ));
+    }
     let text = lines.join("\n");
     if all_ok {
         CliOutcome::ok(text)
@@ -320,37 +331,61 @@ pub async fn run_reload_cli(args: &[String]) -> CliOutcome {
     }
 }
 
-fn aggregate_status(results: &[Value]) -> &'static str {
-    if results.is_empty() {
-        return "none";
+#[derive(Default, serde::Serialize)]
+struct ReloadCounts {
+    reloaded: usize,
+    unchanged: usize,
+    deferred: usize,
+    failed: usize,
+}
+
+impl ReloadCounts {
+    fn from_results(results: &[Value]) -> Self {
+        let mut counts = Self::default();
+        for result in results {
+            match (result["ok"].as_bool(), result["status"].as_str()) {
+                (Some(true), Some("reloaded")) => counts.reloaded += 1,
+                (Some(true), Some("unchanged")) => counts.unchanged += 1,
+                (Some(true), Some("deferred")) => counts.deferred += 1,
+                (Some(true), None) => {} // --status reports state without switching workers.
+                _ => counts.failed += 1,
+            }
+        }
+        counts
     }
-    if results
-        .iter()
-        .any(|r| r.get("ok").and_then(Value::as_bool) != Some(true))
-    {
-        return "failed";
-    }
-    for candidate in ["reloaded", "deferred", "unchanged"] {
-        if results
-            .iter()
-            .any(|r| r.get("status").and_then(Value::as_str) == Some(candidate))
-        {
-            return candidate;
+
+    fn status(&self, matched: usize) -> &'static str {
+        if matched == 0 {
+            "none"
+        } else if self.failed > 0 {
+            "failed"
+        } else if self.deferred > 0 {
+            "deferred"
+        } else if self.reloaded > 0 {
+            "reloaded"
+        } else if self.unchanged > 0 {
+            "unchanged"
+        } else {
+            "ok"
         }
     }
-    "ok"
 }
 
 pub(super) fn format_json_outcome(results: &[Value], all_ok: bool) -> CliOutcome {
     let mut root = Map::new();
     root.insert("ok".to_string(), Value::Bool(all_ok));
     root.insert("matched".to_string(), json!(results.len()));
-    root.insert("status".to_string(), json!(aggregate_status(results)));
+    let counts = ReloadCounts::from_results(results);
+    root.insert("status".to_string(), json!(counts.status(results.len())));
+    root.insert("counts".to_string(), json!(counts));
     if results.len() == 1
         && let Some(single) = results[0].as_object()
     {
         for (k, v) in single {
-            if !matches!(k.as_str(), "ok" | "matched" | "results") {
+            if !matches!(
+                k.as_str(),
+                "ok" | "matched" | "results" | "counts" | "status"
+            ) {
                 root.insert(k.clone(), v.clone());
             }
         }
@@ -375,7 +410,7 @@ pub(super) fn format_json_outcome(results: &[Value], all_ok: bool) -> CliOutcome
 
 pub(super) fn format_human_line(r: &Value, status_only: bool) -> String {
     let pid = r.get("pid").and_then(Value::as_u64).unwrap_or(0);
-    if status_only {
+    if status_only && r["ok"] == true {
         let state = r.get("state").and_then(Value::as_str).unwrap_or("unknown");
         let worker = r.get("worker_pid").and_then(Value::as_u64).unwrap_or(0);
         let pending = r

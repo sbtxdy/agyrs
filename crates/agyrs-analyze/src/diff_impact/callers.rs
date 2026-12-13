@@ -518,6 +518,10 @@ pub(crate) fn scan_callers_with_filter_and_cap(
                         if file_filter.is_some_and(|pred| !pred(&f.rel_posix)) {
                             continue;
                         }
+                        if f.fingerprint.len > MAX_CALLER_FILE_BYTES || f.text.is_none() {
+                            truncated = true;
+                            continue;
+                        }
                         if eligible_indices.len() >= max_scan_files {
                             truncated = true;
                             if !has_source_paths {
@@ -576,18 +580,14 @@ pub(crate) fn scan_callers_with_filter_and_cap(
 
                 let files: Vec<CallerScanFile> = candidate_indices
                     .into_iter()
-                    .filter_map(|idx| {
+                    .map(|idx| {
                         let f = &state.files[idx];
-                        if f.fingerprint.len > MAX_CALLER_FILE_BYTES {
-                            return None;
-                        }
-                        let text = f.text.as_ref()?;
-                        Some(CallerScanFile {
+                        CallerScanFile {
                             rel_path: f.rel_posix.clone(),
                             abs_path: f.abs_path.clone(),
                             fingerprint: Some(f.fingerprint),
-                            ram_text: Some(Arc::clone(text)),
-                        })
+                            ram_text: f.text.clone(),
+                        }
                     })
                     .collect();
                 scan_files = Some(WorkspaceCallerScan {
@@ -683,19 +683,23 @@ pub(crate) fn scan_callers_with_filter_and_cap(
         && targets
             .iter()
             .any(|target| matches!(target.match_kind, CallerMatchKind::Call { .. }));
-    let deadline_hit = AtomicBool::new(false);
+    let incomplete = AtomicBool::new(false);
     let per_file_hits: Vec<Vec<(usize, CallerHit)>> = candidate_files
         .par_iter()
         .filter_map(|wf| {
             if Instant::now() >= deadline {
-                deadline_hit.store(true, Ordering::Relaxed);
+                incomplete.store(true, Ordering::Relaxed);
                 return None;
             }
             let (raw_content, fp) = if historical {
                 (Cow::Borrowed(wf.ram_text.as_deref()?), None)
             } else {
                 let cached = wf.ram_text.as_deref().zip(wf.fingerprint);
-                let (raw, fp) = read_caller_text(&wf.abs_path, cached, &stale_ram_detected)?;
+                let Some((raw, fp)) = read_caller_text(&wf.abs_path, cached, &stale_ram_detected)
+                else {
+                    incomplete.store(true, Ordering::Relaxed);
+                    return None;
+                };
                 (raw, Some(fp))
             };
             let file_lang = detect_file_lang(&wf.abs_path);
@@ -915,7 +919,7 @@ pub(crate) fn scan_callers_with_filter_and_cap(
 
     CallerScanResult {
         reports,
-        truncated: walked_truncated || deadline_hit.load(Ordering::Relaxed),
+        truncated: walked_truncated || incomplete.load(Ordering::Relaxed),
         stale_ram_detected: stale_ram_detected.load(Ordering::Relaxed),
     }
 }

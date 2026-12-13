@@ -318,6 +318,194 @@ fn run_sandboxed_with_stdin(sandbox: &Path, args: &[&str], stdin_bytes: &[u8]) -
 }
 
 #[test]
+fn hook_codex_replays_a_multifile_patch_once_per_root_and_rolls_back() {
+    use std::io::{BufRead, BufReader};
+
+    let ws = TempDirGuard::new("codex-batch");
+    let state = TempDirGuard::new("codex-batch-state");
+    let root = ws.path();
+    let nested = root.join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let original = b"\xef\xbb\xbfold\r\n";
+    std::fs::write(root.join("A.txt"), original).unwrap();
+    std::fs::write(root.join("B.txt"), b"\xff\xfeB\0").unwrap();
+    let command = concat!(
+        "*** Begin Patch\n*** Update File: A.txt\n@@\n-old\n+new\n",
+        "*** Update File: b.txt\n*** Move to: c.txt\n@@\n-B\n+C\n",
+        "*** Add File: D.txt\n+d\n*** Add File: nested/sibling.txt\n+s\n*** End Patch\n",
+    );
+    let hook = |phase: &str, call: &str| {
+        let mut payload = json!({
+            "cwd": root, "workspace_roots": [root, nested], "session_id": "codex-batch",
+            "hook_event_name": phase, "tool_name": "apply_patch", "tool_use_id": call,
+            "tool_input": {"command": command}
+        });
+        if phase == "PostToolUse" {
+            payload["tool_response"] = json!({"success":true});
+        }
+        let out = run_sandboxed_with_stdin(
+            state.path(),
+            &["hook-codex"],
+            payload.to_string().as_bytes(),
+        );
+        assert!(out.status.success(), "{}", stderr_str(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    assert_eq!(hook("PreToolUse", "patch-1"), json!({}));
+    std::fs::write(root.join("A.txt"), b"new\n").unwrap();
+    // A repeated pre event must not replace the initial snapshot even after a partial write.
+    assert_eq!(hook("PreToolUse", "patch-1"), json!({}));
+    std::fs::rename(root.join("B.txt"), root.join("C.txt")).unwrap();
+    std::fs::write(root.join("C.txt"), b"C\n").unwrap();
+    std::fs::write(root.join("D.txt"), b"d\n").unwrap();
+    std::fs::write(nested.join("sibling.txt"), b"s\n").unwrap();
+    let missed = hook("PostToolUse", "wrong-id");
+    assert!(missed.to_string().contains("partial"), "{missed}");
+    let first = std::thread::scope(|threads| {
+        let repeated = threads.spawn(|| hook("PostToolUse", "patch-1"));
+        let first = hook("PostToolUse", "patch-1");
+        let other = repeated.join().unwrap();
+        assert!(!other.to_string().contains("partial"), "{other}");
+        first
+    });
+    let report = first["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert_eq!(report.matches("t001").count(), 2, "{report}");
+    assert!(report.contains("nested"), "{report}");
+    let repeated = hook("PostToolUse", "patch-1");
+    assert!(!repeated.to_string().contains("partial"), "{repeated}");
+
+    // Fresh process: exercise persistent reload, IPC forwarding and CLI flag parsing together.
+    let mut host = sandboxed_bin_cmd(state.path())
+        .args(["mcp", "--ipc", "--workspace"])
+        .arg(root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = host.stdin.take().unwrap();
+    let mut output = BufReader::new(host.stdout.take().unwrap());
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})
+    )
+    .unwrap();
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"], 1);
+    let checkpoint = |args: &[&str]| {
+        let out = sandboxed_bin_cmd(state.path())
+            .args(["checkpoint", "--cwd"])
+            .arg(root)
+            .args(["--session-id", "codex-batch"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr_str(&out));
+        stdout_str(&out)
+    };
+    let listed = checkpoint(&["list"]);
+    assert!(
+        listed.contains("t001") && !listed.contains("t002"),
+        "{listed}"
+    );
+    let diff = checkpoint(&["diff", "last"]);
+    for path in ["A.txt", "B.txt", "C.txt", "D.txt"] {
+        assert!(diff.contains(path), "{diff}");
+    }
+    assert!(
+        diff.lines()
+            .any(|line| line.contains("B.txt -> ") && line.ends_with("C.txt")),
+        "{diff}"
+    );
+    assert!(!diff.contains("sibling.txt"), "{diff}");
+    let dry = checkpoint(&["rollback", "last", "--dry-run"]);
+    let revision = dry
+        .lines()
+        .find_map(|line| line.strip_prefix("plan_rev: "))
+        .unwrap();
+    checkpoint(&["rollback", "last", "--plan-rev", revision]);
+    drop(input);
+    assert!(host.wait().unwrap().success());
+    assert_eq!(std::fs::read(root.join("A.txt")).unwrap(), original);
+    assert_eq!(std::fs::read(root.join("B.txt")).unwrap(), b"\xff\xfeB\0");
+    assert!(!root.join("C.txt").exists());
+    assert!(!root.join("D.txt").exists());
+    assert_eq!(std::fs::read(nested.join("sibling.txt")).unwrap(), b"s\n");
+}
+
+#[test]
+fn hook_codex_preserves_skip_rules_policy_and_context_format() {
+    let state = TempDirGuard::new("codex-state");
+    let workspace = TempDirGuard::new("codex-workspace");
+    let root = workspace.path();
+    std::fs::write(root.join("Cargo.toml"), "[package]\nname='hook-demo'\n").unwrap();
+    let run = |event: &Value| {
+        let out =
+            run_sandboxed_with_stdin(state.path(), &["hook-codex"], event.to_string().as_bytes());
+        assert!(out.status.success(), "{}", stderr_str(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let guarded = json!({
+        "session_id":"test-guard", "cwd":root, "tool_name":"apply_patch", "hook_event_name":"PreToolUse",
+        "tool_input":{"command":"*** Begin Patch\n*** Update File: A.txt\n*** Move to: .git/目标.txt\n*** End Patch\n"}
+    });
+    for (key, value) in [
+        ("review_only", json!(true)),
+        ("tool_target_is_remote", json!(true)),
+        ("tool_name", json!("read_file")),
+        ("tool_input", Value::Null),
+        ("cwd", json!("relative")),
+    ] {
+        let mut ignored = guarded.clone();
+        ignored[key] = value;
+        assert_eq!(run(&ignored), json!({}));
+    }
+    let denial = run(&guarded);
+    let decision = &denial["hookSpecificOutput"];
+    assert_eq!(decision["hookEventName"], "PreToolUse");
+    assert_eq!(decision["permissionDecision"], "deny");
+    assert!(
+        decision["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("目标.txt")
+    );
+    let snapshot =
+        run(&json!({"cwd":root,"session_id":"test-guard","hook_event_name":"SessionStart"}));
+    assert_eq!(
+        snapshot["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    assert!(
+        snapshot["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .unwrap()
+            .contains("[agyrs startup snapshot]")
+    );
+    assert_eq!(
+        run(&json!({"cwd":root,"hook_event_name":"UserPromptSubmit"})),
+        json!({})
+    );
+    let mut failed = json!({
+        "session_id":"test-guard", "cwd":root, "tool_name":"apply_patch", "hook_event_name":"PreToolUse",
+        "tool_use_id":"failed", "tool_input":{"command":"*** Begin Patch\n*** Delete File: Cargo.toml\n*** End Patch\n"}
+    });
+    assert_eq!(run(&failed), json!({}));
+    failed["hook_event_name"] = json!("PostToolUse");
+    failed["tool_response"] = json!({"success":false});
+    assert!(run(&failed).to_string().contains("host reported failure"));
+    failed["tool_response"] = json!({"success":true});
+    assert!(
+        run(&failed)
+            .to_string()
+            .contains("missing pre-edit snapshot")
+    );
+}
+
+#[test]
 fn hook_relative_read_only_dirs_follow_nested_cwd() {
     let workspace = TempDirGuard::new("hook-nested-cwd");
     let repo = workspace.path().join("child");

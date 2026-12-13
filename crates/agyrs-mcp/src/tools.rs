@@ -190,7 +190,14 @@ async fn dispatch_tool(
             out
         }
         "read_slices" => {
-            crate::hooks::read_slices(args, &cwd, cfg, ctx.call.session_id.as_deref()).await
+            crate::hooks::read_slices(
+                args,
+                &cwd,
+                cfg,
+                ctx.call.session_id.as_deref(),
+                ctx.call.read_soft_bytes,
+            )
+            .await
         }
         "quick_outline" => {
             run_quick_outline_with_budget(args, &cwd, cfg, ctx.call.mcp_response).await
@@ -411,6 +418,7 @@ fn build_checkpoint_definition(inline_max_bytes: usize) -> Value {
                 "target": s_str("Transaction ID, label, or 'last' for diff or rollback."),
                 "paths": s_str_array(Some(1), 500, "Optional paths to scope diff or rollback."),
                 "dry_run": s_bool("Preview rollback without modifying files."),
+                "plan_rev": s_str("Require the rollback plan_rev from dry_run."),
                 "force": s_bool("Overwrite manual edits during rollback."),
                 "session_id": s_str("Optional checkpoint session scope ID.")
             }
@@ -974,6 +982,7 @@ pub fn register_tools_with_services(
     let mut env = ToolRegisterEnv::new(plugin_root, edits);
     env.include_verification = filter.is_none_or(|names| names.contains("verify_delta"));
     let command_execution_allowed = env.edits.command_execution_allowed();
+    let host = agyrs_core::limits::HostProfile::resolve("");
 
     TOOL_SPECS
         .iter()
@@ -983,7 +992,10 @@ pub fn register_tools_with_services(
         .map(|spec| {
             build_registered_tool(
                 spec.name,
-                spec.build_definition_for(env.inline_max_bytes, command_execution_allowed),
+                spec.build_definition_for(
+                    host.for_tool(spec.name).inline_max_bytes,
+                    command_execution_allowed,
+                ),
                 spec.extract_absolute_targets,
                 &env,
             )

@@ -3,8 +3,8 @@
 use super::collect::{
     CollectResult, PackCompressMode, PackOrigin, PackedFile, SkippedFile, estimate_tokens,
 };
-use crate::workspace_io::DualBudget;
-use agyrs_core::budget::enforce_char_and_byte_budget;
+use crate::workspace_io::{DualBudget, Report};
+use agyrs_core::continuation::Coverage;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -134,20 +134,33 @@ fn try_truncated_first_file_block(
         None => (file.body.as_str(), ", truncated"),
     };
     let marker = "\n... [truncated to fit budget; raise max_chars or read by line range]";
-    let mut kept_lines = Vec::new();
-    let mut best: Option<(String, usize, usize)> = None;
-    for line in src_body.split('\n') {
-        kept_lines.push(line);
-        let candidate_body = format!("{}{marker}", kept_lines.join("\n"));
-        let line_count = kept_lines.len();
-        let tok_est = estimate_tokens(candidate_body.len());
-        let block =
-            format_file_block_override(file, &candidate_body, line_count, tok_est, tag_extra);
-        let probe_tail = format!("{block}{reserve_footer}");
-        if budget.fits_joined(probe_header, prefix, &probe_tail) {
-            best = Some((block, line_count, candidate_body.len()));
+    // The spill ceiling can admit thousands of lines. Probe whole-line
+    // prefixes without joining every shorter prefix on the way there.
+    let available = budget.sub(probe_header).sub(prefix).sub(reserve_footer);
+    let ends: Vec<_> = src_body
+        .match_indices('\n')
+        .map(|(idx, _)| idx)
+        .chain(std::iter::once(src_body.len()))
+        .take_while(|end| *end < available.bytes)
+        .collect();
+    let mut low = 0;
+    let mut high = ends.len();
+    let mut best = None;
+    while low < high {
+        let mid = (low + high) / 2;
+        let body = format!("{}{marker}", &src_body[..ends[mid]]);
+        let block = format_file_block_override(
+            file,
+            &body,
+            mid + 1,
+            estimate_tokens(body.len()),
+            tag_extra,
+        );
+        if available.fits(&block) {
+            best = Some((block, mid + 1, body.len()));
+            low = mid + 1;
         } else {
-            break;
+            high = mid;
         }
     }
     best
@@ -157,15 +170,18 @@ pub(crate) fn render_pack_context(
     result: &CollectResult,
     compress: PackCompressMode,
     budget: DualBudget,
-) -> String {
+) -> Report {
     let mut flags = Vec::new();
+    let mut coverage = Coverage::default();
     if let Some(scanned) = result.graph_scanned_files {
         flags.push(format!("graph: {scanned} files"));
     }
     if result.scan_truncated {
+        coverage.scan_gap("incomplete_scan");
         flags.push("incomplete scan".to_string());
     }
     if result.files_capped {
+        coverage.omit("max_files");
         flags.push(format!("capped at {}", result.files.len()));
     }
     let flags_suffix = if flags.is_empty() {
@@ -183,11 +199,17 @@ pub(crate) fn render_pack_context(
         )
     };
 
+    if !result.skipped.is_empty() {
+        coverage.scan_gap("skipped_files");
+    }
+    if result.skipped.len() > MAX_DISPLAY_SKIPPED {
+        coverage.omit("skipped_file_list");
+    }
     if result.files.is_empty() {
         let mut empty_out = make_header(0, 0, 0);
         empty_out.push_str(&format_skipped_section(&result.skipped));
         empty_out.push_str("\nNo packable files matched.");
-        return enforce_char_and_byte_budget(&empty_out, budget.chars, budget.bytes);
+        return Report::bounded(empty_out, budget, coverage);
     }
 
     let all_lines: usize = result.files.iter().map(|f| f.lines).sum();
@@ -219,6 +241,7 @@ pub(crate) fn render_pack_context(
     {
         prefix.push_str(&tree_block);
     } else {
+        coverage.omit("tree_budget");
         let compact_tree = format!(
             "\nTree: {} files across {} roots (omitted under tight budget)\n",
             result.files.len(),
@@ -249,6 +272,7 @@ pub(crate) fn render_pack_context(
         }
     }
 
+    let mut remaining = budget.sub(&probe_header).sub(&prefix);
     let total_files = result.files.len();
     let mut body = String::new();
     let mut rendered = 0usize;
@@ -264,11 +288,8 @@ pub(crate) fn render_pack_context(
         };
 
         let full_block = format_file_block(file);
-        if budget.fits_joined(
-            &probe_header,
-            &prefix,
-            &format!("{body}{full_block}{reserve}"),
-        ) {
+        if remaining.fits_joined(&full_block, &reserve, "") {
+            remaining = remaining.sub(&full_block);
             body.push_str(&full_block);
             rendered += 1;
             rendered_lines += file.lines;
@@ -292,11 +313,9 @@ pub(crate) fn render_pack_context(
                 skel_tokens,
                 ", skeleton (budget fallback)",
             );
-            if budget.fits_joined(
-                &probe_header,
-                &prefix,
-                &format!("{body}{skel_block}{reserve}"),
-            ) {
+            if remaining.fits_joined(&skel_block, &reserve, "") {
+                coverage.omit("skeleton_fallback");
+                remaining = remaining.sub(&skel_block);
                 body.push_str(&skel_block);
                 rendered += 1;
                 rendered_lines += skel_lines;
@@ -309,6 +328,8 @@ pub(crate) fn render_pack_context(
             && let Some((trunc_block, trunc_lines, trunc_bytes)) =
                 try_truncated_first_file_block(file, &probe_header, &prefix, &reserve, budget)
         {
+            coverage.omit("output_budget");
+            remaining = remaining.sub(&trunc_block);
             body.push_str(&trunc_block);
             rendered += 1;
             rendered_lines += trunc_lines;
@@ -316,14 +337,7 @@ pub(crate) fn render_pack_context(
             continue;
         }
 
-        if budget
-            .bytes
-            .saturating_sub(probe_header.len() + prefix.len() + body.len())
-            < 80
-            || budget.chars.saturating_sub(
-                probe_header.chars().count() + prefix.chars().count() + body.chars().count(),
-            ) < 80
-        {
+        if remaining.bytes < 80 || remaining.chars < 80 {
             break;
         }
     }
@@ -334,11 +348,12 @@ pub(crate) fn render_pack_context(
 
     let omitted = total_files.saturating_sub(rendered);
     if omitted > 0 {
+        coverage.omit("output_budget");
         let footer = omission_footer(omitted, compress);
         if budget.sub(&out).fits(&footer) {
             out.push_str(&footer);
         }
     }
 
-    enforce_char_and_byte_budget(&out, budget.chars, budget.bytes)
+    Report::bounded(out, budget, coverage)
 }

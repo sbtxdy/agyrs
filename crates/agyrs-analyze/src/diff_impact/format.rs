@@ -472,7 +472,9 @@ pub(crate) struct DiffImpactRenderInput<'a> {
     pub max_bytes: usize,
 }
 
-pub(crate) fn format_diff_impact_output(input: &DiffImpactRenderInput<'_>) -> String {
+pub(crate) fn format_diff_impact_output(
+    input: &DiffImpactRenderInput<'_>,
+) -> crate::workspace_io::Report {
     let summaries = input.summaries;
     let total_budget = DualBudget::new(input.max_chars, input.max_bytes);
     let total_added: usize = summaries.iter().map(|s| s.added_lines).sum();
@@ -522,8 +524,10 @@ pub(crate) fn format_diff_impact_output(input: &DiffImpactRenderInput<'_>) -> St
         .flatten();
 
     let full_changed = format_changed_symbols_full(summaries, base_compact.as_ref());
-    let has_callers_content =
-        !input.caller_reports.is_empty() || !input.noise_skipped_symbols.is_empty();
+    let has_callers_content = input.caller_scan_truncated
+        || !input.skipped_caller_symbols.is_empty()
+        || !input.caller_reports.is_empty()
+        || !input.noise_skipped_symbols.is_empty();
     let full_callers = (input.with_callers && has_callers_content).then(|| {
         format_callers_section_full(
             input.caller_reports,
@@ -533,7 +537,7 @@ pub(crate) fn format_diff_impact_output(input: &DiffImpactRenderInput<'_>) -> St
         )
     });
 
-    total_budget.render_two_section(
+    let mut report = total_budget.render_two_section(
         &header,
         &full_changed,
         full_callers.as_deref().map(|s| (s, 40, 240)),
@@ -547,5 +551,22 @@ pub(crate) fn format_diff_impact_output(input: &DiffImpactRenderInput<'_>) -> St
             )
         },
         |budget| format_changed_symbols_budgeted(summaries, base_compact.as_ref(), budget),
-    )
+    );
+    if input.caller_scan_truncated || !input.skipped_caller_symbols.is_empty() {
+        report.coverage.scan_gap("caller_scan_limit");
+    }
+    if summaries
+        .iter()
+        .any(|summary| summary.skipped_reason.is_some())
+    {
+        report.coverage.scan_gap("skipped_files");
+    }
+    if input
+        .caller_reports
+        .iter()
+        .any(|caller| caller.hits.len() < caller.total_hits)
+    {
+        report.coverage.omit("max_callers_per_symbol");
+    }
+    report
 }

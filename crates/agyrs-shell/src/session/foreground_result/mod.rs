@@ -140,14 +140,6 @@ pub(super) fn set_stream_tail(outcome: &mut ExecOutcome, stream: &str, tail: Opt
     }
 }
 
-fn effective_foreground_timeout_ms(ctx: &CompletedResultContext<'_>) -> u64 {
-    if ctx.fg_opts.one_shot || ctx.fg_opts.reachable_exits.job_wait {
-        ctx.admitted.requested_timeout_ms
-    } else {
-        ctx.admitted.requested_timeout_ms.min(FOREGROUND_MS)
-    }
-}
-
 fn completed_hint(
     handle: &ProcessHandle,
     snapshot: &ExitSnapshot,
@@ -156,14 +148,19 @@ fn completed_hint(
     let one_shot = ctx.fg_opts.one_shot;
     let exits = ctx.fg_opts.reachable_exits;
     let mut hint = if snapshot.killed_by == Some(KillReason::Timeout) {
+        let timeout_ms = ctx.admitted.requested_timeout_ms;
+        let retry = if !one_shot && !exits.job_wait && timeout_ms == FOREGROUND_MS {
+            "Synchronous execution reached its limit."
+        } else {
+            "Increase timeout_ms for a longer run."
+        };
         let suffix = if one_shot || !exits.job_start {
             ""
         } else {
             " For an unlimited background run, use job_start and omit timeout_ms."
         };
         Some(format!(
-            "killed after the {}ms timeout (whole process tree). Increase timeout_ms for a longer run.{suffix} Prior side effects may exist; inspect state before retrying.",
-            effective_foreground_timeout_ms(ctx)
+            "killed after the {timeout_ms}ms timeout (whole process tree). {retry}{suffix} Prior side effects may exist; inspect state before retrying."
         ))
     } else if matches!(
         snapshot.killed_by,
@@ -236,7 +233,7 @@ pub(crate) fn assemble_completed_result(
         .with_timing(
             snapshot.duration_ms,
             ctx.queued_ms,
-            effective_foreground_timeout_ms(ctx),
+            ctx.admitted.requested_timeout_ms,
         );
     outcome.exit_code = Some(snapshot.exit_code);
     outcome.timed_out = snapshot.timed_out;
@@ -378,6 +375,13 @@ pub(crate) fn assemble_completed_result(
     outcome.long_lines_skipped = long_lines_skipped.into_option();
     if !ctx.admitted.warnings.is_empty() {
         outcome.warnings = ctx.admitted.warnings.clone();
+    }
+    for &stream in streams {
+        if !stream_channel(handle, stream).reached_eof() {
+            outcome.warnings.push(format!(
+                "{stream} capture ended before EOF. The final output may be incomplete."
+            ));
+        }
     }
     outcome.hint = completed_hint(handle, snapshot, ctx);
 

@@ -8,9 +8,10 @@ pub(crate) use journal::has_active_checkpoints;
 pub use journal::{
     CheckpointEvidence, ExternalBeforeSnapshot, JournalEvent, JournalSource,
     capture_external_before_blob, check_read_only_path, close_checkpoint_session,
-    commit_external_after_snapshot, has_ephemeral_checkpoints, read_checkpoint_evidence,
-    register_workspace_session, resolve_session_id, run_checkpoint, run_checkpoint_with_evidence,
-    run_checkpoint_with_services, sweep_orphan_tx_dirs,
+    commit_external_after_snapshot, commit_external_batch, external_batch_transaction,
+    has_ephemeral_checkpoints, read_checkpoint_evidence, register_workspace_session,
+    resolve_session_id, run_checkpoint, run_checkpoint_with_evidence, run_checkpoint_with_services,
+    sweep_orphan_tx_dirs,
 };
 mod lock_diagnostics;
 mod parse;
@@ -461,53 +462,48 @@ async fn run_transaction(
     if services.cancel.is_some_and(CancellationToken::is_cancelled) {
         return cancelled_before_commit_output(verify_status, max_bytes);
     }
-    let had_phase1_errors = !errors.is_empty();
-    let (mut active_plans, mut syntax_warnings, syntax_errors) = if let Some(analyzer) =
-        ast_analyzer.as_ref()
-        && batch.syntax_check != SyntaxCheckMode::Off
-    {
+    let mut check_syntax = |plans| {
+        let Some(analyzer) = ast_analyzer
+            .as_ref()
+            .filter(|_| batch.syntax_check != SyntaxCheckMode::Off)
+        else {
+            return Ok((plans, Vec::new()));
+        };
         let res = run_syntax_preflight(
             plans,
             batch.syntax_check,
             analyzer.as_ref(),
             batch.best_effort,
         );
-        progress.syntax = Some(res.status);
-        (res.valid_plans, res.warnings, res.errors)
-    } else {
-        (plans, Vec::new(), Vec::new())
-    };
-
-    if !syntax_errors.is_empty() {
-        let strict_heading = format!(
-            "Syntax check failed (strict) {}:",
-            EditEffects::None.text_tag()
-        );
-        if !batch.best_effort {
-            return clamp_output_to_bytes(
-                ToolOutput::err(format_error_bullets_within_bytes(
-                    &strict_heading,
-                    &syntax_errors,
-                    max_bytes,
-                )),
-                max_bytes,
-            );
+        if progress.syntax != Some("failed") {
+            progress.syntax = Some(res.status);
         }
-        errors.extend(syntax_errors);
-        if active_plans.is_empty() {
-            if !had_phase1_errors {
-                return clamp_output_to_bytes(
+        if !res.errors.is_empty() {
+            let had_errors = !errors.is_empty();
+            errors.extend(res.errors);
+            if !batch.best_effort || res.valid_plans.is_empty() {
+                if had_errors {
+                    return Err(format_abort_result(&errors, true, max_bytes));
+                }
+                return Err(clamp_output_to_bytes(
                     ToolOutput::err(format_error_bullets_within_bytes(
-                        &strict_heading,
+                        &format!(
+                            "Syntax check failed (strict) {}:",
+                            EditEffects::None.text_tag()
+                        ),
                         &errors,
                         max_bytes,
                     )),
                     max_bytes,
-                );
+                ));
             }
-            return format_abort_result(&errors, true, max_bytes);
         }
-    }
+        Ok((res.valid_plans, res.warnings))
+    };
+    let (mut active_plans, mut syntax_warnings) = match check_syntax(plans) {
+        Ok(checked) => checked,
+        Err(output) => return output,
+    };
 
     if batch.format && !batch.dry_run {
         if services.cancel.is_some_and(CancellationToken::is_cancelled) {
@@ -517,13 +513,13 @@ async fn run_transaction(
         let extra_format_roots = services.extra_writable_dirs.to_vec();
         let cancel_bg = services.cancel.cloned();
         let format_task = tokio::task::spawn_blocking(move || {
-            crate::commit::formatter::format_planned_writes(
+            let changed = crate::commit::formatter::format_planned_writes(
                 &mut active_plans,
                 &format_ws,
                 &extra_format_roots,
                 cancel_bg.as_ref(),
             );
-            active_plans
+            (active_plans, changed)
         });
         let format_outcome = if let Some(cancel) = services.cancel {
             tokio::select! {
@@ -536,8 +532,8 @@ async fn run_transaction(
         } else {
             format_task.await
         };
-        active_plans = match format_outcome {
-            Ok(plans) => plans,
+        let (formatted, changed) = match format_outcome {
+            Ok(result) => result,
             Err(join_err) => {
                 let msg = format!("Failed to join formatter task: {join_err}");
                 return with_edit_state(
@@ -552,6 +548,15 @@ async fn run_transaction(
         };
         if services.cancel.is_some_and(CancellationToken::is_cancelled) {
             return cancelled_before_commit_output(verify_status, max_bytes);
+        }
+        if changed {
+            // Recheck the batch together so best-effort renames still honour dependencies.
+            (active_plans, syntax_warnings) = match check_syntax(formatted) {
+                Ok(checked) => checked,
+                Err(output) => return output,
+            };
+        } else {
+            active_plans = formatted;
         }
     }
 

@@ -3,7 +3,7 @@ mod commands;
 
 use crate::dep_graph::{detect_dep_graph_root, infer_dep_graph_probe_start, reverse_dependents};
 use crate::workspace_io::{
-    DualBudget, append_omitted_footer, compute_analyze_budget, read_bounded_text,
+    DualBudget, Report, append_omitted_footer, compute_analyze_budget, read_bounded_text,
     resolve_canonical_paths, validate_checked_cwd, validate_request_paths, walk_repo_files,
 };
 use agyrs_core::lang::{is_test_path, named_js_test, test_base};
@@ -315,7 +315,7 @@ fn ranked_checks(
     analyzer: &dyn AstAnalyzer,
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
-) -> Vec<(String, Reason)> {
+) -> (Vec<(String, Reason)>, bool) {
     let canon_root = agyrs_core::paths::canonicalize_best_effort(root);
     let root = canon_root.as_path();
     let paths: BTreeSet<_> = paths.into_iter().collect();
@@ -616,7 +616,10 @@ fn ranked_checks(
             },
         );
     }
-    rank(checks)
+    (
+        rank(checks),
+        inventory.truncated || Instant::now() >= deadline,
+    )
 }
 
 pub fn tier_one_checks(
@@ -627,6 +630,7 @@ pub fn tier_one_checks(
     deadline: Instant,
 ) -> Vec<String> {
     ranked_checks(root, vec![path], analyzer, engine, deadline)
+        .0
         .into_iter()
         .filter(|(_, reason)| reason.priority.tier() == 1)
         .map(|(command, _)| command)
@@ -640,20 +644,24 @@ pub(crate) fn suggest(
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
     budget: DualBudget,
-) -> String {
+) -> Report {
+    let mut coverage = agyrs_core::continuation::Coverage::default();
     if paths.is_empty() {
-        return agyrs_core::budget::enforce_char_and_byte_budget(
-            "No changed files provided; no affected tests to suggest.",
-            budget.chars,
-            budget.bytes,
+        return Report::bounded(
+            "No changed files provided; no affected tests to suggest.".to_string(),
+            budget,
+            coverage,
         );
     }
-    let ranked = ranked_checks(root, paths, analyzer, engine, deadline);
+    let (ranked, incomplete) = ranked_checks(root, paths, analyzer, engine, deadline);
+    if incomplete {
+        coverage.scan_gap("test_discovery_limit");
+    }
     let header = "Suggested Checks (run each command from the workspace root)";
     let mut out = String::from(header);
     if ranked.is_empty() {
         out.push_str("\nNo matching test command found within the scan and output limits.");
-        return agyrs_core::budget::enforce_char_and_byte_budget(&out, budget.chars, budget.bytes);
+        return Report::bounded(out, budget, coverage);
     }
     let mut shown = 0usize;
     let mut warned = false;
@@ -677,6 +685,7 @@ pub(crate) fn suggest(
             shown += 1;
             continue;
         }
+        coverage.omit("output_budget");
         let compact = format!("\n- [{}] {}", reason.evidence.label(), cmd);
         if budget.fits_joined(&out, "", &compact) {
             out.push_str(&compact);
@@ -690,12 +699,17 @@ pub(crate) fn suggest(
     }
     let omitted = ranked.len().saturating_sub(shown);
     if omitted > 0 {
+        coverage.omit(if shown == 6 {
+            "check_limit"
+        } else {
+            "output_budget"
+        });
         let noun = if omitted == 1 { "check" } else { "checks" };
         let footer = format!("\n... (+{omitted} more {noun} omitted)");
         let short_footer = format!("\n... (+{omitted} more)");
         append_omitted_footer(&mut out, budget, &footer, &short_footer);
     }
-    agyrs_core::budget::enforce_char_and_byte_budget(&out, budget.chars, budget.bytes)
+    Report::bounded(out, budget, coverage)
 }
 
 pub(crate) async fn for_paths(
@@ -745,7 +759,7 @@ pub(crate) async fn for_paths(
     .await
     .map_or_else(
         || ToolOutput::err("Test discovery worker failed."),
-        ToolOutput::ok,
+        Report::into_output,
     )
 }
 

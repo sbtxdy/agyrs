@@ -44,6 +44,7 @@ pub fn is_file_write_tool(name: &str) -> bool {
 pub struct ToolCallOverrides {
     pub mcp_response: bool,
     pub inline_max_bytes: Option<usize>,
+    pub read_soft_bytes: Option<usize>,
     pub call_timeout_secs: Option<u64>,
     pub entered_at: Option<std::time::Instant>,
     pub client_workspace_roots: Vec<PathBuf>,
@@ -687,9 +688,12 @@ impl McpHandler for McpServer {
             } else {
                 Vec::new()
             };
-            let host = self.host_profile();
+            let host = self.host_profile().for_tool(&name);
             let overrides = ToolCallOverrides {
                 inline_max_bytes: Some(host.inline_max_bytes),
+                read_soft_bytes: host
+                    .adaptive()
+                    .then_some(agyrs_core::limits::READ_SOFT_BYTES),
                 entered_at: Some(ctx.entered_at),
                 client_workspace_roots,
                 cancel: Some(ctx.cancel),
@@ -737,7 +741,7 @@ pub fn tool_result_for_host(out: ToolOutput, host: HostProfile) -> Value {
         let available = host
             .inline_max_bytes
             .saturating_sub(agyrs_core::continuation::overhead(data));
-        if agyrs_core::spill::exceeds_wire_budget(&out.text, available) {
+        if host.adaptive() || agyrs_core::spill::exceeds_wire_budget(&out.text, available) {
             const REFERENCE: &str = "See structuredContent.text";
             fallback = (!agyrs_core::spill::exceeds_wire_budget(REFERENCE, available))
                 .then_some(REFERENCE);

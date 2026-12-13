@@ -4,6 +4,9 @@
 pub const DEFAULT_INLINE_MAX_BYTES: usize = 9_800;
 pub const ANTIGRAVITY_INLINE_MAX_BYTES: usize = 10_200;
 pub const CODEX_INLINE_MAX_BYTES: usize = 16 * 1024;
+pub const READ_SOFT_BYTES: usize = 24 * 1024;
+const READ_HARD_BYTES: usize = 32 * 1024;
+const EXPLORATION_BYTES: usize = 16 * 1024;
 pub const MIN_INLINE_MAX_BYTES: usize = 1_024;
 pub const MAX_INLINE_MAX_BYTES: usize = 65_536;
 
@@ -52,6 +55,32 @@ pub struct HostProfile {
 }
 
 impl HostProfile {
+    /// Opt in only after confirming the client can consume structured tool results
+    /// and the larger pages. Existing installations keep their compatibility profile.
+    pub fn adaptive(self) -> bool {
+        self.kind != HostKind::Generic && adaptive_output_enabled()
+    }
+
+    pub fn for_tool(mut self, name: &str) -> Self {
+        if self.adaptive() {
+            let limit = match name {
+                "read_slices" => READ_HARD_BYTES,
+                "batch_search" | "quick_outline" | "analyze" | "inspect" | "trace" => {
+                    EXPLORATION_BYTES
+                }
+                _ => return self,
+            };
+            // agy 1.5 clips output at 10 KiB even with a larger maxResultSizeChars hint.
+            let default = if self.kind == HostKind::Antigravity {
+                self.inline_max_bytes
+            } else {
+                limit
+            };
+            self.inline_max_bytes = read_env_inline_max_bytes().unwrap_or(default).min(limit);
+        }
+        self
+    }
+
     pub fn environment_override() -> Option<Self> {
         let kind = HostKind::parse_override(&std::env::var("AGYRS_HOST_PROFILE").ok()?)?;
         Some(Self::from_kind(kind, read_env_inline_max_bytes()))
@@ -78,6 +107,10 @@ impl HostProfile {
             inline_max_bytes: clamp_inline_max_bytes(limit.unwrap_or(kind.inline_default())),
         }
     }
+}
+
+fn adaptive_output_enabled() -> bool {
+    std::env::var("AGYRS_OUTPUT_PROFILE").is_ok_and(|s| s.trim().eq_ignore_ascii_case("adaptive"))
 }
 
 /// Hard UTF-8 byte budget for SessionStart workspace snapshots.

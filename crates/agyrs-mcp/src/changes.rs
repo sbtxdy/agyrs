@@ -18,7 +18,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use verification::{DeltaSource, Identity};
 
-pub(crate) const CHANGES_KEYS: &[&str] = &["cwd", "target", "session_id"];
+pub(crate) const CHANGES_KEYS: &[&str] = &[
+    "cwd",
+    "target",
+    "session_id",
+    "result_offset",
+    "expected_rev",
+];
 
 pub(crate) fn build_definition(inline_max_bytes: usize) -> Value {
     json!({
@@ -31,19 +37,23 @@ pub(crate) fn build_definition(inline_max_bytes: usize) -> Value {
             "properties":{
                 "cwd":s_str("Workspace root."),
                 "target":s_str("Checkpoint label, transaction ID, last or initial (default)."),
-                "session_id":s_str("Checkpoint scope.")
+                "session_id":s_str("Checkpoint scope."),
+                "result_offset":{"type":"integer","minimum":0,"description":"Row offset from cursor.arguments."},
+                "expected_rev":s_str("Evidence revision from the same cursor.")
             }
         }
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
-    #[serde(rename = "cwd")]
-    _cwd: Option<String>,
+    cwd: Option<String>,
     target: Option<String>,
     session_id: Option<String>,
+    #[serde(default)]
+    result_offset: usize,
+    expected_rev: Option<String>,
 }
 
 pub(crate) async fn run_changes(
@@ -73,7 +83,12 @@ pub(crate) async fn run_changes(
         Ok(request) => request,
         Err(error) => return ToolOutput::err(format!("Invalid changes request: {error}")),
     };
-    let target = request.target.unwrap_or_else(|| "initial".into());
+    let target = request.target.clone().unwrap_or_else(|| "initial".into());
+    if request.result_offset > 0 && request.expected_rev.is_none() {
+        return ToolOutput::err(
+            "changes result_offset requires expected_rev from cursor.arguments",
+        );
+    }
     if target.len() > 128
         || [Some(target.as_str()), request.session_id.as_deref()]
             .into_iter()
@@ -113,7 +128,7 @@ pub(crate) async fn run_changes(
         if cancel.is_cancelled() {
             return ToolOutput::err("changes cancelled");
         }
-        render(
+        render_page(
             &journal,
             &target,
             &current,
@@ -123,6 +138,8 @@ pub(crate) async fn run_changes(
                 current: &current,
             }),
             limit,
+            &request,
+            call.mcp_response,
         )
     })
     .await;
@@ -196,8 +213,18 @@ impl Attribution {
             ));
         }
         if now.partial || baseline.is_some_and(|mark| mark.partial) {
-            self.unknown
-                .push(json!("Incomplete file inventory or scan budget reached"));
+            let reasons = baseline
+                .into_iter()
+                .chain([now])
+                .flat_map(|state| state.reasons.iter().map(String::as_str))
+                .collect::<BTreeSet<_>>();
+            if reasons.is_empty() {
+                self.unknown
+                    .push(json!("Incomplete file inventory or scan budget reached"));
+            } else {
+                self.unknown
+                    .push(json!({"inventory":"incomplete", "reasons":reasons}));
+            }
         }
         if now.excluded_tracked || baseline.is_some_and(|mark| mark.excluded_tracked) {
             self.unknown.push(json!(
@@ -319,12 +346,14 @@ fn is_absent(root: &Path, path: &str) -> bool {
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
-fn render(
+fn render_page(
     journal: &CheckpointEvidence,
     target: &str,
     current: &WorktreeEvidence,
     source: Option<&dyn DeltaSource>,
     limit: usize,
+    request: &Request,
+    mcp_response: bool,
 ) -> ToolOutput {
     let baseline: Option<WorktreeEvidence> = journal
         .baseline
@@ -332,53 +361,167 @@ fn render(
         .and_then(|bytes| serde_json::from_slice(bytes).ok());
     let mut view = Attribution::default();
     view.reconcile(journal, baseline.as_ref(), current);
-    let complete = view.unknown.is_empty();
-    let identity = if complete {
+    let evidence_complete = view.unknown.is_empty();
+    let identity = if evidence_complete {
         Identity::bind(journal, target, current)
     } else {
         None
     };
     let verification = verification::lookup(source, identity.as_ref());
-    let mut data = json!({
-        "checkpoint":{"target":target,"anchor":format!("t{:03}",journal.anchor)},
-        "scope":"regular files vs raw HEAD bytes; excludes ignored, hidden untracked, links and index-only changes",
-        "evidence":"static", "complete":complete, "verify_delta":verification,
-        "pre_existing":[],"transactions":[],"external":[],"net":[],"unknown":[],"omitted":0,
-    });
-    let mut available = limit
-        .saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES + 160 + data.to_string().len() * 3);
-    let mut omitted = 0;
-    for (section, rows) in [
-        ("transactions", view.transactions),
+    let sections = [
         ("unknown", view.unknown),
         ("external", view.external),
-        ("pre_existing", view.pre_existing),
         ("net", view.net),
-    ] {
-        let mut kept = Vec::new();
-        for row in rows {
-            let text = row.to_string();
-            let cost = text.len() + json_string_encoded_len(&text) + 6;
-            if cost <= available {
-                kept.push(row);
-                available -= cost;
-            } else {
-                omitted += 1;
-            }
+        ("pre_existing", view.pre_existing),
+        ("transactions", view.transactions),
+    ];
+    let fingerprint = match serde_json::to_string(&(
+        journal.root.to_string_lossy(),
+        &journal.session_key,
+        target,
+        journal.anchor,
+        journal.timestamp,
+        journal.baseline.as_deref().map(agyrs_core::rev::sha256_hex),
+        current,
+        &sections,
+        &verification,
+    )) {
+        Ok(text) => text,
+        Err(error) => {
+            return ToolOutput::err(format!("Cannot serialize changes evidence: {error}"));
         }
-        data[section] = Value::Array(kept);
+    };
+    let revision = agyrs_core::rev::content_rev(&fingerprint);
+    if request
+        .expected_rev
+        .as_ref()
+        .is_some_and(|expected| *expected != revision)
+    {
+        return ToolOutput::err(
+            "Changes evidence changed. Restart without result_offset or expected_rev.",
+        );
     }
-    let complete = complete && omitted == 0;
+    let total: usize = sections.iter().map(|(_, rows)| rows.len()).sum();
+    let offset = request.result_offset;
+    if offset > total {
+        return ToolOutput::err("changes result_offset exceeds the number of rows");
+    }
+    let mut totals = json!({"rows":total});
+    for (name, rows) in &sections {
+        totals[*name] = json!(rows.len());
+    }
+    let mut args = json!({"target":target,"result_offset":total,"expected_rev":revision});
+    if let Some(cwd) = &request.cwd {
+        args["cwd"] = json!(cwd);
+    }
+    if let Some(id) = &request.session_id {
+        args["session_id"] = json!(id);
+    }
+    // Reserve a full continuation before filling the page. Never skip a row just to fit a later one.
+    let mut data = json!({
+        "totals":totals, "checkpoint":{"target":target,"anchor":format!("t{:03}",journal.anchor)},
+        "scope":"regular files vs raw HEAD bytes; excludes ignored, hidden untracked, links and index-only changes",
+        "evidence":"static", "complete":false, "verify_delta":verification,
+        "pre_existing":[],"transactions":[],"external":[],"net":[],"unknown":[],"omitted":total,
+        "cursor":{"tool":"changes","arguments":args},
+    });
+    let room = limit.saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES + 24);
+    let compact = mcp_response && data.to_string().len() * 2 + 420 > room;
+    if compact {
+        data.as_object_mut().expect("changes page").remove("scope");
+    }
+    let summary = format!(
+        "[static] rows={total} unknown={} external={} net={} pre_existing={} transactions={}",
+        totals["unknown"],
+        totals["external"],
+        totals["net"],
+        totals["pre_existing"],
+        totals["transactions"]
+    );
+    let cost = |text: &str| {
+        text.len()
+            + if compact || !mcp_response {
+                0
+            } else {
+                json_string_encoded_len(text)
+            }
+    };
+    let reserve = if compact { summary.len() + 84 } else { 24 };
+    let mut available = room.saturating_sub(cost(&data.to_string()) + reserve);
+    let mut next = offset;
+    for (name, row) in sections
+        .into_iter()
+        .flat_map(|(name, rows)| rows.into_iter().map(move |row| (name, row)))
+        .skip(offset)
+    {
+        let size = cost(&row.to_string()) + 2;
+        if size > available {
+            break;
+        }
+        available -= size;
+        data[name]
+            .as_array_mut()
+            .expect("changes section")
+            .push(row);
+        next += 1;
+    }
+    data["omitted"] = json!(total - next);
+    if next < total && next > offset {
+        data["cursor"]["arguments"]["result_offset"] = json!(next);
+    } else {
+        data["cursor"] = Value::Null;
+        if next < total {
+            data["reason"] = json!("Row exceeds page budget");
+        }
+    }
+    let complete = evidence_complete && next == total;
     data["complete"] = json!(complete);
-    data["omitted"] = json!(omitted);
     let tag = if complete {
         "[static]"
     } else {
         "[static] [partial]"
     };
+    // Preserve the structured page at small wire limits. A CLI with no structured
+    // channel still receives the full ordered page, even for compact replies.
+    let text = if compact && data["cursor"].is_object() {
+        format!("{summary} [partial] result_offset={next} expected_rev={revision}")
+    } else if compact && next < total {
+        format!("{summary} [partial] Row exceeds page budget")
+    } else if compact
+        && cost(&data.to_string()) + json_string_encoded_len(&data.to_string()) + 24 > room
+    {
+        format!("{summary} complete={complete}")
+    } else {
+        ordered_text(tag, &data)
+    };
     ToolOutput {
-        text: format!("{tag} {data}"),
+        text,
         structured_content: Some(data),
         is_error: false,
     }
+}
+
+fn ordered_text(tag: &str, data: &Value) -> String {
+    let keys = [
+        "totals",
+        "unknown",
+        "external",
+        "net",
+        "pre_existing",
+        "transactions",
+    ];
+    let fields = data.as_object().expect("changes page");
+    let body = keys
+        .iter()
+        .copied()
+        .chain(
+            fields
+                .keys()
+                .map(String::as_str)
+                .filter(|key| !keys.contains(key)),
+        )
+        .map(|key| format!("\"{key}\":{}", fields[key]))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!("{tag} {{{body}}}")
 }

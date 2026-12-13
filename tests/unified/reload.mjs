@@ -53,6 +53,22 @@ function runReloadCli(state, args) {
   return { status: proc.status, json: JSON.parse(proc.stdout) }
 }
 
+test('closing stdin preserves the final pipelined replies with and without a supervisor', options, t => {
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-last-frame-'))
+  t.after(() => rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }))
+  const ids = [1, 2, 3, 4]
+  const input = ids.map(id => JSON.stringify({ jsonrpc: '2.0', id, method: 'ping' }) + '\n').join('')
+  for (const extra of [[], ['--hot-reload']]) {
+    const result = spawnSync(executable, ['mcp', '--workspace', state, '--profile', 'code', '--read-only', ...extra], {
+      input, encoding: 'utf8', windowsHide: true, timeout: 15000, env: buildIsolatedEnv(state),
+    })
+    assert.ifError(result.error)
+    assert.equal(result.status, 0, result.stderr)
+    const replies = result.stdout.trim().split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line))
+    assert.deepEqual(replies.map(reply => reply.id).sort(), ids, JSON.stringify(extra))
+  }
+})
+
 test('mcp --hot-reload swaps worker live across binary replacement and keeps stdio session alive', options, async t => {
   const { client, pluginDir, pluginExe, dir, state } = await connectHotReloadPlugin(t)
   const initialSearch = await call(client, 'batch_search', {

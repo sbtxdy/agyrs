@@ -262,7 +262,8 @@ fn format_diff_impact_emits_4mib_truncation_warning() {
         untracked_incomplete_reason: None,
         max_chars: 4_000,
         max_bytes: 4_000,
-    });
+    })
+    .text;
     assert!(
         rendered.contains("[warning: git diff output truncated at 4 MiB;"),
         "expected explicit 4 MiB truncation warning, got:\n{rendered}"
@@ -647,7 +648,8 @@ fn format_diff_impact_packs_partial_breaking_symbols_under_tight_single_file_bud
         untracked_incomplete_reason: None,
         max_chars: 480,
         max_bytes: 480,
-    });
+    })
+    .text;
     assert!(
         rendered.chars().count() <= 480 && rendered.len() <= 480,
         "output exceeded budget:\n{rendered}"
@@ -699,7 +701,8 @@ fn format_diff_impact_packs_partial_breaking_symbols_under_tight_single_file_bud
         untracked_incomplete_reason: None,
         max_chars: 520,
         max_bytes: 520,
-    });
+    })
+    .text;
     assert!(
         rendered_two.chars().count() <= 520 && rendered_two.len() <= 520,
         "two-file output exceeded budget:\n{rendered_two}"

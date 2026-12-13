@@ -94,6 +94,8 @@ struct ChannelInner {
     spill_opening: bool,
     spill_write_error: Option<String>,
     spill_read_error: Option<String>,
+    active_readers: usize,
+    spill_retired: bool,
     total_bytes: u64,
     head_truncated: bool,
     finished: bool,
@@ -143,6 +145,21 @@ pub struct OutputChannel {
     shared: Arc<ChannelShared>,
 }
 
+/// Pins the backing file across every open, metadata check and page fit in one log request.
+#[derive(Debug)]
+pub(crate) struct SpillReadLease(OutputChannel);
+
+impl Drop for SpillReadLease {
+    fn drop(&mut self) {
+        let mut inner = self.0.lock();
+        inner.active_readers -= 1;
+        if inner.active_readers == 0 && inner.spill_retired {
+            drop(inner);
+            self.0.unlink_spill();
+        }
+    }
+}
+
 impl OutputChannel {
     pub fn new(encoding: StreamEncoding, strip_ansi: bool) -> Self {
         Self::with_config(ChannelConfig {
@@ -164,6 +181,8 @@ impl OutputChannel {
             spill_opening: false,
             spill_write_error: None,
             spill_read_error: None,
+            active_readers: 0,
+            spill_retired: false,
             total_bytes: 0,
             head_truncated: false,
             finished: false,
@@ -434,7 +453,10 @@ impl OutputChannel {
 
     pub fn log_truncated(&self) -> bool {
         let inner = self.lock();
-        if inner.spill_read_error.is_some() || inner.spill_write_error.is_some() {
+        if (inner.finished && !inner.reached_eof)
+            || inner.spill_read_error.is_some()
+            || inner.spill_write_error.is_some()
+        {
             return true;
         }
         if inner.spill_path.is_some() || inner.spill_bytes_written > 0 {
@@ -505,9 +527,31 @@ impl OutputChannel {
         self.shared.notify.notified()
     }
 
-    /// Delete any backing spill file owned by this channel (used on registry eviction or discard).
+    pub(crate) fn lease_spill(&self) -> Option<SpillReadLease> {
+        let mut inner = self.lock();
+        if inner.spill_retired {
+            return None;
+        }
+        inner.active_readers += 1;
+        Some(SpillReadLease(self.clone()))
+    }
+
+    /// Retire immediately on discard or eviction. The final reader unlinks outside `inner`.
     pub fn remove_spill_file(&self) {
-        if let Some(sink) = self.lock_spill().as_mut() {
+        let mut inner = self.lock();
+        if inner.spill_retired {
+            return;
+        }
+        inner.spill_retired = true;
+        if inner.active_readers == 0 {
+            drop(inner);
+            self.unlink_spill();
+        }
+    }
+
+    fn unlink_spill(&self) {
+        let sink = self.lock_spill().take();
+        if let Some(mut sink) = sink {
             sink.remove_file();
         }
     }

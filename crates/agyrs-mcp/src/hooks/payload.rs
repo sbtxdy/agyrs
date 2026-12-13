@@ -121,7 +121,7 @@ const WORKSPACE_KEYS: [&str; 4] = [
     "workspace_roots",
 ];
 
-fn extract_workspace_strings(payload: &Value) -> Vec<String> {
+pub(super) fn extract_workspace_strings(payload: &Value) -> Vec<String> {
     let mut out = Vec::new();
     for key in WORKSPACE_KEYS {
         let Some(items) = payload.get(key).and_then(Value::as_array) else {
@@ -428,7 +428,7 @@ pub(crate) struct ResolvedHookContext {
     pub(crate) tool_call_id: Option<String>,
 }
 
-fn resolve_hook_context(
+pub(super) fn resolve_hook_context(
     raw_path: &str,
     cwd: Option<&str>,
     workspace_paths: &[String],

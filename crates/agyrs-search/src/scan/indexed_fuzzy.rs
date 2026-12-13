@@ -10,7 +10,7 @@ use super::indexed_glob::{
 use super::matcher::FileTypeMatcher;
 use super::walk::WalkResult;
 use crate::parse::types::{
-    QueryBudget, SearchQuery, abs_posix_display, relative_prefix_with_index,
+    QueryBudget, SearchBody, SearchQuery, abs_posix_display, relative_prefix_with_index,
 };
 use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
 use std::collections::BinaryHeap;
@@ -28,7 +28,7 @@ pub(crate) fn try_run_indexed_fuzzy(
     engine: &WorkspaceEngine,
     pre_synced_repo: Option<&Arc<RepoHandle>>,
     pre_sub_prefix: Option<&str>,
-) -> Option<Result<String, String>> {
+) -> Option<Result<SearchBody, String>> {
     if query.include_ignored {
         return None;
     }
@@ -114,7 +114,7 @@ pub(crate) fn try_run_indexed_fuzzy(
             display,
             rel_from_search,
             &terms,
-            query.max_results,
+            query.max_results + 1,
         );
     }
 
@@ -127,6 +127,10 @@ pub(crate) fn try_run_indexed_fuzzy(
     };
     drop(state);
 
+    let omitted = top.len() > query.max_results;
+    if omitted {
+        top.pop();
+    }
     let body = format_fuzzy_matches(top, query.max_line_chars);
-    Some(Ok(prepend_scan_banner(body, &walked, false)))
+    Some(Ok(prepend_scan_banner(body, &walked, false, omitted)))
 }

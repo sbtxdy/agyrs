@@ -1,9 +1,21 @@
+function Test-CustomCodexHooks {
+    param([string]$Hooks, [string]$Template)
+    if ($ForceTemplates -or -not (Test-Path -LiteralPath $Hooks -PathType Leaf)) { return $false }
+    $hash = (Get-FileHash -LiteralPath $Hooks -Algorithm SHA256).Hash
+    # Only the byte-exact v5.0 Python template (LF or CRLF) is an automatic upgrade.
+    $managed = @(
+        (Get-FileHash -LiteralPath $Template -Algorithm SHA256).Hash
+        'c2f29edc77e504348f228d1393dd65be60f3483af7fa00672c01d7e3d282ff22'
+        '6e895b8b1083be73a55a0d303545ddaa5081887ed0193f1cfa93b17f7e158e5c'
+    )
+    return $hash -notin $managed
+}
+
 function Test-CodexDestination {
     $market = Join-Path $CodexDir ".agents\plugins\marketplace.json"
     $hooks = Join-Path $CodexDir 'plugins\agyrs\hooks\hooks.json'
     $template = Join-Path $RepoRoot 'codex\hooks.json'
-    if (-not $ForceTemplates -and (Test-Path -LiteralPath $hooks) -and
-        (Get-FileHash -LiteralPath $hooks).Hash -ne (Get-FileHash -LiteralPath $template).Hash) {
+    if (Test-CustomCodexHooks $hooks $template) {
         Write-Warning "Preserving existing Codex hooks at $hooks; pass -ForceTemplates to replace them."
     }
     if (Test-Path -LiteralPath $market) {
@@ -112,11 +124,16 @@ function Sync-CodexMarketplace {
     }
     $codexHooks = Join-Path $package 'hooks\hooks.json'
     $hookTemplate = Join-Path $source 'hooks.json'
-    $preserveHooks = -not $ForceTemplates -and (Test-Path -LiteralPath $codexHooks -PathType Leaf) -and
-        (Get-FileHash -LiteralPath $codexHooks).Hash -ne (Get-FileHash -LiteralPath $hookTemplate).Hash
-    $files[$codexHooks] = if ($preserveHooks) { $codexHooks } else { $hookTemplate }
+    $preserveHooks = Test-CustomCodexHooks $codexHooks $hookTemplate
+    if (-not $preserveHooks) {
+        $hookHelp = & $image hook-codex --help
+        if ($LASTEXITCODE -ne 0 -or $hookHelp -notcontains 'Usage: agyrs hook-codex') {
+            throw 'The managed Codex hooks require an agyrs binary with hook-codex support.'
+        }
+    }
     $binarySource = if ($Verify -and $expectedBinary) { $expectedBinary } elseif ($Verify) { $engine } else { $image }
     $files[$engine] = $binarySource
+    $files[$codexHooks] = if ($preserveHooks) { $codexHooks } else { $hookTemplate }
     foreach ($skill in (Get-ChildItem -LiteralPath $SourceSkillsDir -Recurse -File | Sort-Object FullName)) {
         $relative = $skill.FullName.Substring($RepoRoot.Length + 1)
         $dest = Join-Path $package $relative
@@ -158,6 +175,7 @@ function Sync-CodexMarketplace {
     foreach ($path in $files.Keys) {
         if ((Test-Path -LiteralPath $path -PathType Leaf) -and (Get-FileHash -LiteralPath $path).Hash -eq $hashes[$path]) { continue }
         if ($Verify) { throw "Missing or out of date: $path" }
+        if ($path -eq $codexHooks) { continue }
         $parent = Split-Path $path -Parent
         [IO.Directory]::CreateDirectory($parent) | Out-Null
         if ($path -eq $engine) {
@@ -173,6 +191,12 @@ function Sync-CodexMarketplace {
             [IO.Directory]::CreateDirectory((Split-Path $path -Parent)) | Out-Null
             [IO.File]::WriteAllText($path, $generated[$path], $utf8)
         }
+    }
+    # Activate the new hook commands only after both the engine and launcher are ready.
+    if (-not $Verify -and -not $preserveHooks -and
+        (-not (Test-Path -LiteralPath $codexHooks -PathType Leaf) -or
+         (Get-FileHash -LiteralPath $codexHooks).Hash -ne $hashes[$codexHooks])) {
+        Copy-Item -LiteralPath $hookTemplate -Destination $codexHooks -Force
     }
     Write-Host "Codex marketplace $packageVersion at $CodexDir"
     if (-not $InstallCodex) { return }

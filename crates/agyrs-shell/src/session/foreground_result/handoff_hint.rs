@@ -43,13 +43,14 @@ pub(super) fn build_handoff_hint(args: HandoffHintArgs<'_>) -> String {
             args.requested_timeout_ms, args.job_id
         )
     } else if let Some(diag) = args.silence_diag {
-        let diag_text = if exits.log_read {
-            diag.hint
+        let action = if exits.log_read {
+            format!("Check subsequent output with {read_call}.")
+        } else if exits.job_wait {
+            format!("Continue with {wait_call}.")
         } else {
-            diag.hint
-                .replace(" Check subsequent output with log_read.", "")
+            format!("Use job_id {}.", args.job_id)
         };
-        format!("{diag_text} Use job_id {}.", args.job_id)
+        format!("{} {action}", diag.hint)
     } else {
         let trigger = if args.cancelled {
             "The request was cancelled".to_string()

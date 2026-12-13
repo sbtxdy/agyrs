@@ -58,17 +58,25 @@ pub struct CheckpointEvidence {
 }
 
 impl Session {
-    pub(super) fn store_proof(&mut self, label: &str, anchor: u64, bytes: &[u8]) {
+    pub(super) fn store_proof(&mut self, label: &str, anchor: u64, bytes: &[u8]) -> String {
         self.proofs.retain(|proof| proof.label != label);
-        if bytes.is_empty()
-            || bytes.len() > MAX_PROOF_BYTES
-            || !self.pending.is_empty()
-            || (!self.persistent && !cfg!(test))
-        {
-            return;
+        if !self.pending.is_empty() {
+            return "unavailable (pending transaction)".into();
+        }
+        if bytes.is_empty() {
+            return "unavailable (capture missing or journal changed during capture)".into();
+        }
+        if bytes.len() > MAX_PROOF_BYTES {
+            return format!(
+                "unavailable ({} bytes exceeds {MAX_PROOF_BYTES} byte limit)",
+                bytes.len()
+            );
+        }
+        if !self.persistent && !cfg!(test) {
+            return "unavailable (temporary session)".into();
         }
         let slot = if self.proofs.len() >= MAX_PROOFS {
-            self.proofs.remove(0).slot
+            self.proofs[0].slot
         } else {
             (0..MAX_PROOFS as u8)
                 .find(|slot| self.proofs.iter().all(|proof| proof.slot != *slot))
@@ -81,12 +89,38 @@ impl Session {
             slot,
             digest: sha256_hex(bytes),
         };
-        if storage::write_atomic_file(&self.dir, &proof.filename(), bytes).is_ok() {
-            self.proofs.push(proof);
+        if let Err(err) = storage::write_atomic_file(&self.dir, &proof.filename(), bytes) {
+            return format!("unavailable (storage error: {})", err.kind());
         }
+        let mut status = String::from("stored");
+        // Read only the optional coverage summary. Older and opaque proof payloads are valid.
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Coverage {
+            partial: bool,
+            reasons: Vec<String>,
+            excluded_tracked: bool,
+        }
+        if let Ok(coverage) = serde_json::from_slice::<Coverage>(bytes) {
+            if coverage.partial {
+                status.push_str(" [partial]");
+                if !coverage.reasons.is_empty() {
+                    status.push_str(&format!(" ({})", coverage.reasons.join(", ")));
+                }
+            }
+            if coverage.excluded_tracked {
+                status.push_str(" (tracked paths excluded)");
+            }
+        }
+        if self.proofs.len() >= MAX_PROOFS {
+            let evicted = self.proofs.remove(0);
+            status.push_str(&format!(" (limit {MAX_PROOFS}, evicted inventory for {} at t{:03}, rollback anchor independent)", evicted.label, evicted.anchor));
+        }
+        self.proofs.push(proof);
+        status
     }
 
-    fn load_proof(&self, target: &str, anchor: u64) -> Option<(u128, Vec<u8>)> {
+    pub(super) fn load_proof(&self, target: &str, anchor: u64) -> Option<(u128, Vec<u8>)> {
         let proof = self
             .proofs
             .iter()

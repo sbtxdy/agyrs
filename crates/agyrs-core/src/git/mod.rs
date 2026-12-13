@@ -7,8 +7,8 @@ pub use crate::process::{
 };
 pub use config_guard::{
     HARDENED_GIT_BASE_ARGS, NON_INTERACTIVE_GIT_ENV, ResolvedGitDirs, build_hardened_git_args,
-    exec_hardened_git_async, exec_hardened_git_raw_async, hardened_git_env_for_dir,
-    read_bounded_utf8_file, resolve_git_dirs_from_entry,
+    exec_hardened_git_async, exec_hardened_git_capture, exec_hardened_git_raw_async,
+    hardened_git_env_for_dir, read_bounded_utf8_file, resolve_git_dirs_from_entry,
 };
 
 const READONLY_GIT_SUBCOMMANDS: &[&str] = &[

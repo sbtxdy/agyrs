@@ -533,22 +533,56 @@ static DEFAULT_TOOL_DEFINITIONS: LazyLock<Vec<Value>> =
 /// Return JSON definitions for the tools enabled by `filter`, annotating `_meta.anthropic/alwaysLoad`
 /// according to `filter.is_eager`.
 pub fn tool_definitions_for(filter: &ToolFilter) -> Vec<Value> {
-    BASE_TOOL_DEFINITIONS
+    filter
+        .enabled_tools()
         .iter()
-        .filter_map(|tool| {
-            let name = tool.get("name").and_then(Value::as_str)?;
-            if !filter.is_enabled(name) {
-                return None;
-            }
-            let mut copy = tool.clone();
-            if filter.is_eager(name)
-                && let Some(obj) = copy.as_object_mut()
-            {
-                obj.insert("_meta".to_string(), json!({ "anthropic/alwaysLoad": true }));
-            }
-            Some(copy)
-        })
+        .filter_map(|name| tool_definition_for(name, filter))
         .collect()
+}
+
+/// Build the same capability-specific schema for the shell server and the unified registry.
+pub fn tool_definition_for(name: &str, filter: &ToolFilter) -> Option<Value> {
+    if !filter.is_enabled(name) {
+        return None;
+    }
+    let mut tool = BASE_TOOL_DEFINITIONS
+        .iter()
+        .find(|tool| tool["name"] == name)?
+        .clone();
+    if filter.is_eager(name) {
+        tool["_meta"] = json!({"anthropic/alwaysLoad": true});
+    }
+    if !filter.is_enabled("job_wait") && matches!(name, "exec" | "exec_batch") {
+        let props = &mut tool["inputSchema"]["properties"];
+        props.as_object_mut()?.remove("foreground_wait_ms");
+        props["timeout_ms"]["maximum"] = json!(FOREGROUND_MS);
+        props["timeout_ms"]["description"] = json!(format!(
+            "Timeout in ms, synchronous call limit {FOREGROUND_MS} (default {DEFAULT_TIMEOUT_MS})."
+        ));
+        if name == "exec_batch" {
+            let item = &mut props["commands"]["items"]["properties"];
+            item["timeout_ms"]["maximum"] = json!(FOREGROUND_MS);
+            item["finally"]["description"] = json!(
+                "Run after ordinary nodes despite fail_fast. Skipped on cancellation or deadline. No after."
+            );
+        } else {
+            tool["description"] = json!(
+                "Run shell command or native program + args synchronously. Use options.verify_compact for builds."
+            );
+        }
+    }
+    if !filter.is_enabled("log_read") {
+        match name {
+            "exec" if filter.is_enabled("job_wait") => {
+                tool["description"] = json!(
+                    "Run shell command or native program + args. Use job_wait after handoff."
+                );
+            }
+            "job_wait" => tool["description"] = json!("Wait for exit, new output, or readiness."),
+            _ => {}
+        }
+    }
+    Some(tool)
 }
 
 /// Return the cached JSON definitions for all seven MCP tools using the default eager set.
@@ -623,6 +657,44 @@ mod tests {
                 "Include output (defaults to true unless ready is set; auto-tails on fail/timeout)."
             )
         );
+    }
+
+    #[test]
+    fn handoff_schema_tracks_wait_and_log_capabilities_independently() {
+        for tools in [
+            "exec,exec_batch",
+            "exec,exec_batch,job_wait",
+            "exec,exec_batch,job_wait,log_read",
+        ] {
+            let filter = ToolFilter::parse(Some(tools), None).unwrap();
+            let wait = filter.is_enabled("job_wait");
+            for def in tool_definitions_for(&filter) {
+                let wire = def.to_string();
+                if !filter.is_enabled("log_read") {
+                    assert!(!wire.contains("log_read"), "{wire}");
+                }
+                if !matches!(def["name"].as_str(), Some("exec" | "exec_batch")) {
+                    continue;
+                }
+                let props = &def["inputSchema"]["properties"];
+                assert_eq!(props.get("foreground_wait_ms").is_some(), wait);
+                let cap = if wait { MAX_TIMEOUT_MS } else { FOREGROUND_MS };
+                assert_eq!(props["timeout_ms"]["maximum"], cap);
+                if let Some(commands) = props.get("commands") {
+                    assert_eq!(
+                        commands["items"]["properties"]["timeout_ms"]["maximum"],
+                        cap
+                    );
+                }
+                if !wait {
+                    assert!(
+                        !wire.contains("handoff") && !wire.contains("job_wait"),
+                        "{wire}"
+                    );
+                    assert!(wire.contains("synchronous"), "{wire}");
+                }
+            }
+        }
     }
 
     #[test]

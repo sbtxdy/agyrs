@@ -5,7 +5,7 @@ use agyrs_core::args::parse_strict_optional_bool;
 use agyrs_core::encoding::read_text_file;
 use agyrs_core::encoding::{DecodedText, RequestedEncoding, TextEncodingError, decode_text_buffer};
 use agyrs_core::git::{
-    HARDENED_GIT_BASE_ARGS, exec_hardened_git_async, exec_hardened_git_raw_async,
+    HARDENED_GIT_BASE_ARGS, exec_hardened_git_capture, exec_hardened_git_raw_async,
     hardened_git_env_for_dir,
 };
 use agyrs_core::lang::LOCKFILE_NAMES;
@@ -218,11 +218,11 @@ pub(super) async fn run_git(
     sub_args: &[String],
     timeout_ms: u64,
     max_output_bytes: usize,
-) -> agyrs_core::process::ExecOutput {
+) -> (agyrs_core::process::ExecOutput, Option<usize>) {
     let mut full = Vec::with_capacity(HARDENED_GIT_BASE_ARGS.len() + sub_args.len());
     full.extend(HARDENED_GIT_BASE_ARGS.iter().map(|s| (*s).to_string()));
     full.extend(sub_args.iter().cloned());
-    exec_hardened_git_async(&full, cwd, timeout_ms, max_output_bytes).await
+    exec_hardened_git_capture(&full, cwd, timeout_ms, max_output_bytes).await
 }
 
 fn format_git_failure_body(context: &str, out: &agyrs_core::process::ExecOutput) -> String {
@@ -291,7 +291,7 @@ pub(crate) async fn resolve_repo_root(cwd: &Path, deadline: Instant) -> Result<P
         return Ok(fast_root);
     }
     let args = ["rev-parse", "--show-toplevel"].map(str::to_string);
-    let out = run_git(cwd, &args, remaining_timeout_ms(deadline, 5_000), 16 * 1024).await;
+    let (out, _) = run_git(cwd, &args, remaining_timeout_ms(deadline, 5_000), 16 * 1024).await;
     if !git_ok(&out) {
         return Err(format_git_failure(
             "not a git repository (git rev-parse --show-toplevel)",
@@ -305,12 +305,41 @@ pub(crate) async fn resolve_repo_root(cwd: &Path, deadline: Instant) -> Result<P
     Ok(canonicalize_best_effort(Path::new(trimmed)))
 }
 
+pub(super) async fn unborn_staged_hint_if_needed(
+    repo_root: &Path,
+    scope_label: &str,
+    repo_paths: &[String],
+    deadline: Instant,
+) -> &'static str {
+    if scope_label != "INDEX..WORKTREE" {
+        return "";
+    }
+    let mut args = vec![
+        "diff".to_string(),
+        "--cached".to_string(),
+        "--name-only".to_string(),
+    ];
+    args.extend(build_diff_pathspec_args(repo_paths));
+    let (out, _) = run_git(
+        repo_root,
+        &args,
+        remaining_timeout_ms(deadline, GIT_DIFF_TIMEOUT_MS),
+        64 * 1024,
+    )
+    .await;
+    if git_ok(&out) && !out.stdout.is_empty() {
+        "\nHint: repository has no HEAD commit yet and has staged changes; re-run with --staged to inspect them."
+    } else {
+        ""
+    }
+}
+
 pub(super) async fn git_has_head(repo_root: &Path, deadline: Instant) -> bool {
     if let Some(fast) = super::odb::try_fast_has_head(repo_root) {
         return fast;
     }
     let args = ["rev-parse", "--verify", "--quiet", "HEAD"].map(str::to_string);
-    let out = run_git(
+    let (out, _) = run_git(
         repo_root,
         &args,
         remaining_timeout_ms(deadline, 3_000),
@@ -331,7 +360,7 @@ pub(super) async fn git_merge_base(
         left.to_string(),
         right.to_string(),
     ];
-    let out = run_git(
+    let (out, _) = run_git(
         repo_root,
         &args,
         remaining_timeout_ms(deadline, 5_000),
@@ -366,6 +395,7 @@ pub(crate) struct UntrackedScanResult {
 
 pub(crate) fn parse_nul_path_records(
     out: &agyrs_core::process::ExecOutput,
+    gap: Option<usize>,
     cmd_label: &str,
     item_kind: &str,
     max_bytes: usize,
@@ -374,7 +404,7 @@ pub(crate) fn parse_nul_path_records(
         return (Vec::new(), Some(format_git_failure_body(cmd_label, out)));
     }
 
-    let mut truncated = out.stdout.len() > max_bytes || out.stdout.contains("...[truncated ");
+    let mut truncated = out.stdout.len() > max_bytes || gap.is_some();
     let complete_prefix = if out.stdout.is_empty() {
         ""
     } else if let Some(last_nul) = out.stdout.rfind('\0') {
@@ -388,11 +418,13 @@ pub(crate) fn parse_nul_path_records(
     };
 
     let mut files = Vec::new();
-    // Bounded process capture inserts `\n...[truncated N bytes]...\n` between head and tail,
-    // which can slice through a path on either side of the seam. Drop the entire seam record.
+    // Drop exactly the record spanning the capture gap. The same characters
+    // in an actual file name do not indicate truncation.
+    let mut offset = 0;
     for record in complete_prefix.split_terminator('\0') {
-        if record.contains("...[truncated ") {
-            truncated = true;
+        let start = offset;
+        offset += record.len() + 1;
+        if gap.is_some_and(|gap| (start..offset).contains(&gap)) {
             continue;
         }
         if !record.is_empty() {
@@ -410,10 +442,11 @@ pub(crate) fn parse_nul_path_records(
 
 pub(crate) fn parse_untracked_ls_files_output(
     out: &agyrs_core::process::ExecOutput,
+    gap: Option<usize>,
     max_bytes: usize,
 ) -> UntrackedScanResult {
     let (files, incomplete_reason) =
-        parse_nul_path_records(out, "git ls-files", "untracked files", max_bytes);
+        parse_nul_path_records(out, gap, "git ls-files", "untracked files", max_bytes);
     UntrackedScanResult {
         files,
         incomplete_reason,
@@ -434,7 +467,7 @@ pub(crate) async fn workspace_changes(
         "-z",
     ]
     .map(str::to_owned);
-    let out = run_git(
+    let (out, gap) = run_git(
         repo_root,
         &args,
         remaining_timeout_ms(deadline, 3_000),
@@ -443,6 +476,7 @@ pub(crate) async fn workspace_changes(
     .await;
     let (records, incomplete) = parse_nul_path_records(
         &out,
+        gap,
         "git status",
         "worktree changes",
         MAX_UNTRACKED_OUTPUT_BYTES,
@@ -473,14 +507,14 @@ pub(crate) async fn list_untracked_files(
         args.push("--".to_string());
         args.extend(repo_paths.iter().map(|p| format_literal_git_pathspec(p)));
     }
-    let out = run_git(
+    let (out, gap) = run_git(
         repo_root,
         &args,
         remaining_timeout_ms(deadline, 3_000),
         MAX_UNTRACKED_OUTPUT_BYTES,
     )
     .await;
-    parse_untracked_ls_files_output(&out, MAX_UNTRACKED_OUTPUT_BYTES)
+    parse_untracked_ls_files_output(&out, gap, MAX_UNTRACKED_OUTPUT_BYTES)
 }
 
 pub(crate) struct ChangedRepoFiles {
@@ -568,13 +602,14 @@ pub(crate) async fn list_changed_repo_files(
             UntrackedScanResult::default()
         }
     };
-    let (diff_out, untracked) = tokio::join!(diff_fut, untracked_fut);
+    let ((diff_out, gap), untracked) = tokio::join!(diff_fut, untracked_fut);
     if !git_ok(&diff_out) {
         return Err(format_git_failure("git diff", &diff_out));
     }
 
     let (diff_paths, diff_incomplete) = parse_nul_path_records(
         &diff_out,
+        gap,
         "git diff --name-only",
         "changed files",
         MAX_DIFF_OUTPUT_BYTES,

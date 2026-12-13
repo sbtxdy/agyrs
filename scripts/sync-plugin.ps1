@@ -1471,21 +1471,19 @@ try {
             $reloadResults = @(Get-ConfigField $reloadJson "results" | Where-Object { $null -ne $_ })
             $resetSessions = @($reloadResults | Where-Object { (Get-ConfigField $_ "checkpoints_reset") -eq $true }).Count
             $hasCheckpointReset = ((Get-ConfigField $reloadJson "checkpoints_reset") -eq $true) -or ($resetSessions -gt 0)
-            switch ($reloadStatus) {
-                "none" {
-                    Write-Host "    No active --hot-reload supervisor detected (changes take effect on next session)." -ForegroundColor DarkGray
-                }
-                "reloaded" {
-                    Write-Host "==> Hot-reloaded $reloadMatched active MCP session(s)" -ForegroundColor Green
-                }
-                "deferred" {
-                    Write-Host "==> Hot-reload deferred for active job(s)/call(s); will swap automatically when idle." -ForegroundColor Yellow
-                }
-                "unchanged" {
-                    Write-Host "==> Active MCP worker already matches installed binary SHA-256." -ForegroundColor Cyan
-                }
-                default {
+            if ($reloadStatus -eq 'none') {
+                Write-Host "    No active --hot-reload supervisor detected (changes take effect on next session)." -ForegroundColor DarkGray
+            } else {
+                # Older binaries also return per-session results, even for mixed states.
+                $switched = @($reloadResults | Where-Object { $_.ok -and $_.status -eq 'reloaded' }).Count
+                $unchanged = @($reloadResults | Where-Object { $_.ok -and $_.status -eq 'unchanged' }).Count
+                $deferred = @($reloadResults | Where-Object { $_.ok -and $_.status -eq 'deferred' }).Count
+                $failed = $reloadMatched - $switched - $unchanged - $deferred
+                Write-Host "==> Hot-reloaded $switched/$reloadMatched MCP sessions, unchanged $unchanged, deferred $deferred, failed $failed" -ForegroundColor Cyan
+                if ($failed -gt 0 -or $reloadCode -ne 0) {
                     Write-Warning "Hot-reload reported status='$reloadStatus' (exit=$reloadCode); restart host if needed: $reloadRaw"
+                } elseif ($deferred -gt 0) {
+                    Write-Host "    Deferred workers will swap automatically when idle." -ForegroundColor Yellow
                 }
             }
             if ($hasCheckpointReset) {

@@ -194,6 +194,65 @@ async fn mixed_symbol_edits_reject_overlaps_chaining_and_stale_snapshot_atomical
 }
 
 #[tokio::test]
+async fn strict_syntax_checks_the_bytes_produced_by_the_formatter_before_commit() {
+    let dir = TestDir::new("format-strict");
+    let bin = dir.path().join("node_modules/.bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::write(
+        bin.join("biome.cmd"),
+        "@echo off\r\necho export const x = ;\r\n",
+    )
+    .unwrap();
+    let path = dir.path().join("subject.ts");
+    let original = b"\xef\xbb\xbfexport const x = 1;\r\n";
+    fs::write(&path, original).unwrap();
+    let out = run_apply_edits_with_provider(
+        json!({
+            "format":true, "syntax_check":"strict",
+            "edits":[{"path":"subject.ts", "target":"x = 1", "replacement":"x = 2"}]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::new(TreeSitterAstAnalyzer)),
+    )
+    .await;
+    assert!(
+        out.is_error && out.text.contains("Syntax check failed"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("[effects: none]"));
+    assert_eq!(fs::read(path).unwrap(), original);
+
+    // A clean final recheck of the surviving file must keep an earlier strict rejection.
+    fs::write(
+        bin.join("biome.cmd"),
+        "@echo off\r\necho export const y = 2;\r\n",
+    )
+    .unwrap();
+    let partial = run_apply_edits_with_provider(
+        json!({
+            "format":true, "syntax_check":"strict", "best_effort":true,
+            "edits":[
+                {"path":"subject.ts", "target":"x = 1", "replacement":"x = "},
+                {"path":"valid.ts", "create":"export const y=2;\n"}
+            ]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::new(TreeSitterAstAnalyzer)),
+    )
+    .await;
+    assert_eq!(partial.structured_content.unwrap()["syntax"], "failed");
+    assert_eq!(fs::read(dir.path().join("subject.ts")).unwrap(), original);
+    assert!(
+        fs::read_to_string(dir.path().join("valid.ts"))
+            .unwrap()
+            .contains("y = 2")
+    );
+}
+
+#[tokio::test]
 async fn format_flag_respects_profile_code_dry_run_preserves_bom_crlf_utf16_and_skips_on_error() {
     let dir = TestDir::new("format-flag");
     let bin_dir = dir.path().join("node_modules").join(".bin");

@@ -69,7 +69,7 @@ static PROMPT_RULES: LazyLock<Vec<PromptRule>> = LazyLock::new(|| {
             kind: "lock_wait",
             label: "a file or build lock wait",
             custom_hint: Some(
-                "The process appears blocked waiting for a file or build lock. Check lock holders with `agyrs file-locks` or wait via job_wait.",
+                "The process appears blocked waiting for a file or build lock. Check lock holders with `agyrs file-locks`.",
             ),
             pattern: Regex::new(
                 r"(?i)(?:blocking waiting for file lock|another git process seems to be running|waiting for (?:cache |file |package )?lock|\bindex\.lock\b)",
@@ -172,7 +172,7 @@ fn probe_silence_at(
         let hint = match rule.custom_hint {
             Some(h) => h.to_string(),
             None => format!(
-                "The last output line resembles {}. The process is still running. Check subsequent output with log_read.",
+                "The last output line resembles {}. The process is still running.",
                 rule.label
             ),
         };
@@ -339,7 +339,7 @@ mod tests {
         assert_eq!(diag.kind, "confirm");
         assert!(diag.is_interactive_prompt());
         assert!(diag.last_output_age_ms >= PROMPT_SILENCE_MS);
-        assert!(diag.hint.contains("log_read"));
+        assert!(diag.hint.contains("still running"));
 
         // Merged mode only inspects stdout
         assert!(

@@ -1,8 +1,8 @@
 //! Budget-aware report rendering for `agyrs refs` (`symbol_refs`).
 
 use crate::diff_impact::callers::CallerHit;
-use crate::workspace_io::DualBudget;
-use agyrs_core::budget::enforce_char_and_byte_budget;
+use crate::workspace_io::{DualBudget, Report};
+use agyrs_core::continuation::Coverage;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
@@ -55,7 +55,7 @@ fn group_bucket(priority: u8) -> u8 {
     if priority >= 2 { 2 } else { priority }
 }
 
-pub(crate) fn render_symbol_refs(input: &RefsRenderInput<'_>, budget: DualBudget) -> String {
+pub(crate) fn render_symbol_refs(input: &RefsRenderInput<'_>, budget: DualBudget) -> Report {
     let file_count = input
         .hits
         .iter()
@@ -64,10 +64,13 @@ pub(crate) fn render_symbol_refs(input: &RefsRenderInput<'_>, budget: DualBudget
         .len();
 
     let mut flags = Vec::new();
+    let mut coverage = Coverage::default();
     if input.scan_truncated {
+        coverage.scan_gap("incomplete_scan");
         flags.push("incomplete scan".to_string());
     }
     if input.results_capped {
+        coverage.omit("max_results");
         flags.push(format!("capped at {}", input.hits.len()));
     }
     if let Some(note) = input.scope_note {
@@ -95,6 +98,7 @@ pub(crate) fn render_symbol_refs(input: &RefsRenderInput<'_>, budget: DualBudget
             header.push_str(&format_def_line(def));
         }
         if input.defs.len() > MAX_DISPLAY_DEFS {
+            coverage.omit("definition_limit");
             let _ = writeln!(
                 header,
                 "- ... (+{} more definitions)",
@@ -110,7 +114,7 @@ pub(crate) fn render_symbol_refs(input: &RefsRenderInput<'_>, budget: DualBudget
         } else {
             msg.push_str("\nNo non-import references found (try omitting --no-imports).");
         }
-        return enforce_char_and_byte_budget(&msg, budget.chars, budget.bytes);
+        return Report::bounded(msg, budget, coverage);
     }
 
     let mut out = header;
@@ -148,6 +152,7 @@ pub(crate) fn render_symbol_refs(input: &RefsRenderInput<'_>, budget: DualBudget
 
     let omitted = total_shown_candidates.saturating_sub(rendered_hits);
     if omitted > 0 {
+        coverage.omit("output_budget");
         let footer =
             format!("\n... (+{omitted} more hits omitted; narrow paths or raise max_chars)");
         if budget.sub(&out).fits(&footer) {
@@ -155,5 +160,5 @@ pub(crate) fn render_symbol_refs(input: &RefsRenderInput<'_>, budget: DualBudget
         }
     }
 
-    enforce_char_and_byte_budget(&out, budget.chars, budget.bytes)
+    Report::bounded(out, budget, coverage)
 }

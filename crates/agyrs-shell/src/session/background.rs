@@ -195,11 +195,7 @@ impl ExecutionService {
             Some(job) => ReadTarget::Job(job),
             None => ReadTarget::Missing,
         };
-        let prepared = PreparedRead {
-            target,
-            ready_pattern,
-            filter_pattern: None,
-        };
+        let prepared = PreparedRead::new(target, ready_pattern, None);
         let mut observed = read_prepared_job(
             &read_req,
             &self.jobs,

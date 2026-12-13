@@ -18,7 +18,13 @@ use serde_json::{Map, Value, json};
 use std::borrow::Cow;
 use std::sync::Arc;
 
-pub(crate) const UNKNOWN_JOB_HINT: &str = "unknown job id. Job ids live only in this server process: call job_list to see the jobs it is running.";
+pub(crate) fn unknown_job_hint(registry: &crate::jobs::registry::JobRegistry) -> &'static str {
+    if registry.limits().reachable_exits.job_list {
+        "Unknown job status. Use job_list on the original MCP connection to find session jobs."
+    } else {
+        "Unknown job status. Check the job_id and use the original MCP connection."
+    }
+}
 
 /// Output stream filter used across `log_read`, `job_wait`, and readiness specs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -217,13 +223,29 @@ pub(crate) fn job_payload_with_snapshot(
     opts: &PayloadRenderOptions,
     pages: Option<&SelectedPages>,
 ) -> (Map<String, Value>, JobStateSnapshot) {
+    let (mut map, snap) = job_metadata(job, opts.include_command);
+    let channel_map = channel_payload_inner(
+        job.handle.stdout(),
+        job.handle.stderr(),
+        snap.status == JobStatus::Running,
+        snap.exit_code.unwrap_or(0) != 0 || snap.kill_failed,
+        opts,
+        pages,
+    );
+    map.extend(channel_map);
+    (map, snap)
+}
+
+pub(super) fn job_metadata(
+    job: &JobRecord,
+    include_command: bool,
+) -> (Map<String, Value>, JobStateSnapshot) {
     let snap = job.state_snapshot();
     let running = snap.status == JobStatus::Running;
 
-    let redacted_command = opts
-        .include_command
-        .then(|| crate::audit::redact_command(&job.command, job.runtime.as_str()));
-    let mut map = to_json_map(&JobMetadataPayload {
+    let redacted_command =
+        include_command.then(|| crate::audit::redact_command(&job.command, job.runtime.as_str()));
+    let map = to_json_map(&JobMetadataPayload {
         job_id: &job.job_id,
         status: snap.status.as_str(),
         still_running: running,
@@ -252,15 +274,6 @@ pub(crate) fn job_payload_with_snapshot(
         warnings: &job.warnings,
     });
 
-    let channel_map = channel_payload_inner(
-        job.handle.stdout(),
-        job.handle.stderr(),
-        running,
-        snap.exit_code.unwrap_or(0) != 0 || snap.kill_failed,
-        opts,
-        pages,
-    );
-    map.extend(channel_map);
     (map, snap)
 }
 

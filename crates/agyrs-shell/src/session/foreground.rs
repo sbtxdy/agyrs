@@ -352,12 +352,7 @@ impl ExecutionService {
         start_rec.pid = Some(handle.pid());
         spawn_session_audit(&self.audit_target, start_rec);
 
-        let arm_ms = if fg_opts.one_shot || fg_opts.reachable_exits.job_wait {
-            admitted.requested_timeout_ms
-        } else {
-            admitted.requested_timeout_ms.min(FOREGROUND_MS)
-        };
-        handle.arm_timeout(Duration::from_millis(arm_ms));
+        handle.arm_timeout(Duration::from_millis(admitted.requested_timeout_ms));
 
         Ok(ActiveForeground {
             permit: slot.permit,

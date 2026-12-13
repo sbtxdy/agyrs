@@ -182,7 +182,7 @@ impl Mark {
         })
     }
 
-    pub(super) fn pin(self, session: &Session, root: &Path) -> Result<(), String> {
+    pub(super) fn pin(self, session: &Session, root: &Path) -> Result<bool, String> {
         let mut history = History::load(session, &self.owner)?;
         let anchor = session.labels.get(&(root.to_owned(), self.label.clone()));
         if let Some(run) = history.runs.last()
@@ -196,8 +196,9 @@ impl Mark {
                 .marks
                 .insert(sha256_hex(self.label.as_bytes()), run.id.clone());
             history.save(session)?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 }
 

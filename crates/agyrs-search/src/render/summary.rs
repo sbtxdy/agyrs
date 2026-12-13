@@ -508,7 +508,7 @@ fn format_top_counts_with_overflow<K: Ord + std::fmt::Display>(
     shown.join(", ")
 }
 
-pub fn format_glob_count_mode(p: &GlobSummaryParams<'_>) -> String {
+pub fn format_glob_count_mode(p: &GlobSummaryParams<'_>) -> (String, bool) {
     let (file_count, dir_count, dir_counts, _) = collect_glob_buckets(p.entries, p.rel_prefix);
     let unique_dirs = dir_counts.len();
 
@@ -537,7 +537,7 @@ pub fn format_glob_count_mode(p: &GlobSummaryParams<'_>) -> String {
             sorted_dirs.len()
         ));
     }
-    lines.join("\n")
+    (lines.join("\n"), sorted_dirs.len() > shown)
 }
 
 pub fn format_glob_summary_mode(p: &GlobSummaryParams<'_>) -> String {

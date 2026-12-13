@@ -29,7 +29,7 @@ pub use actions::{run_checkpoint, run_checkpoint_with_evidence, run_checkpoint_w
 pub use evidence::{CheckpointEvidence, JournalEvent, JournalSource, read_checkpoint_evidence};
 pub use external::{
     ExternalBeforeSnapshot, capture_external_before_blob, check_read_only_path,
-    commit_external_after_snapshot,
+    commit_external_after_snapshot, commit_external_batch, external_batch_transaction,
 };
 pub(crate) use recorded::{Recorded, verify_inline_rollback};
 pub(crate) use registry::{CheckpointScope, resolve_scope};
@@ -50,6 +50,7 @@ pub const CHECKPOINT_KEYS: &[&str] = &[
     "target",
     "paths",
     "dry_run",
+    "plan_rev",
     "force",
     "session_id",
 ];
@@ -139,6 +140,9 @@ pub(super) struct Record {
     source: JournalSource,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     renames: Vec<(PathBuf, PathBuf)>,
+    /// Digest of a stable host call ID. Older readers ignore this optional field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hook_batch: Option<String>,
     #[serde(skip)]
     disk_bytes: usize,
 }
@@ -387,7 +391,19 @@ impl Session {
         for ((dir, label), id) in &self.labels {
             if dir == root {
                 has_root_labels = true;
-                out.push_str(&format!("\n  {label} -> t{id:03}"));
+                let rollback = if *id < self.floor {
+                    "expired"
+                } else {
+                    "retained"
+                };
+                let inventory = if self.load_proof(label, *id).is_some() {
+                    "stored"
+                } else {
+                    "unavailable"
+                };
+                out.push_str(&format!(
+                    "\n  {label} -> t{id:03} [rollback={rollback}, inventory={inventory}]"
+                ));
             }
         }
         out.push_str("\nRecent transactions:");

@@ -299,7 +299,7 @@ pub(crate) fn try_run_indexed_glob(
     engine: &WorkspaceEngine,
     pre_synced_repo: Option<&Arc<RepoHandle>>,
     pre_sub_prefix: Option<&str>,
-) -> Option<Result<String, String>> {
+) -> Option<Result<crate::parse::types::SearchBody, String>> {
     if budget.is_cancelled() {
         return Some(Err("Search cancelled.".to_string()));
     }

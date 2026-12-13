@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -454,6 +455,23 @@ impl SpillCleanReport {
 /// Files owned by other live processes are strictly skipped.
 pub fn clean_spill_dir(force: bool) -> SpillCleanReport {
     clean_spill_dir_at(&spill_root_dir(), force)
+}
+
+pub(crate) fn maybe_spawn_auto_spill_gc() {
+    static LAST_AUTO_SPILL_GC_MS: AtomicU64 = AtomicU64::new(0);
+    const AUTO_SPILL_GC_INTERVAL_MS: u64 = 10 * 60 * 1_000;
+    let now_ms = now_epoch_ms();
+    let prev = LAST_AUTO_SPILL_GC_MS.load(Ordering::Relaxed);
+    if prev != 0 && now_ms.saturating_sub(prev) < AUTO_SPILL_GC_INTERVAL_MS {
+        return;
+    }
+    if LAST_AUTO_SPILL_GC_MS
+        .compare_exchange(prev, now_ms.max(1), Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+        && let Ok(rt) = tokio::runtime::Handle::try_current()
+    {
+        rt.spawn_blocking(clean_orphaned_spill_dir);
+    }
 }
 
 /// Automatic background GC for MCP sessions: enforces `SPILL_TOTAL_CAP_BYTES` and dead-owner

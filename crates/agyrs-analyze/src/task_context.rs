@@ -4,12 +4,13 @@ mod rank;
 
 use crate::diff_impact::callers_filter::collect_rust_inline_test_ranges;
 use crate::refs::{discover_definitions, parse_symbol_query};
+use crate::workspace_io::Report;
 use crate::workspace_io::{
     DualBudget, WalkedFile, compute_analyze_budget, read_current_text, reject_unknown_keys,
     resolve_canonical_paths, validate_checked_cwd, walk_repo_files,
 };
 use agyrs_core::args::parse_strict_optional_usize;
-use agyrs_core::budget::enforce_char_and_byte_budget;
+use agyrs_core::continuation::Coverage;
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::{is_code_file_for_callers, is_test_path};
 use agyrs_core::paths::rel_posix_under;
@@ -181,7 +182,7 @@ fn render(
     previous: Option<&str>,
     incomplete: bool,
     budget: DualBudget,
-) -> String {
+) -> Report {
     let mut revs = vec![content_rev(scope)];
     let mut body = String::new();
     let mut prior = previous.unwrap_or_default().split('.');
@@ -210,16 +211,22 @@ fn render(
     };
     let full = format!("{status} [view_rev:{}]{body}", revs.join("."));
     let remaining = budget.sub("[static] [partial] ");
+    let mut coverage = Coverage::default();
     if !incomplete && remaining.fits(&full) {
-        return full;
+        return Report {
+            text: full,
+            coverage,
+        };
     }
     let reason = if incomplete {
+        coverage.scan_gap("incomplete_scan");
         "incomplete scan"
     } else {
+        coverage.omit("output_budget");
         "omitted by budget"
     };
     let text = format!("{status} [{reason}]{body}");
-    enforce_char_and_byte_budget(&text, remaining.chars, remaining.bytes)
+    Report::bounded(text, remaining, coverage)
 }
 
 pub(super) async fn run(
@@ -363,13 +370,14 @@ pub(super) async fn run(
             args["symbol"],
             args["def_file"]
         );
-        ToolOutput::ok(render(
+        render(
             sections,
             &scope,
             previous.as_deref(),
             context.incomplete || Instant::now() >= deadline,
             budget,
-        ))
+        )
+        .into_output()
     })
     .await
     .unwrap_or_else(|| ToolOutput::err("Internal error: task_context worker panicked."))

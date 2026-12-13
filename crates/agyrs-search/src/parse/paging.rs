@@ -190,6 +190,21 @@ impl ResultPage {
 }
 
 pub(crate) fn format_text_cursor(metadata: &Value) -> Option<String> {
+    if let Some(queries) = metadata.get("queries").and_then(Value::as_array) {
+        let hints = queries
+            .iter()
+            .filter_map(|page| {
+                let index = page["query_index"].as_u64()?;
+                let hint = result_hint(page)?;
+                Some(format!("\n[Query {index} next page: {hint}]"))
+            })
+            .collect::<String>();
+        return (!hints.is_empty()).then_some(hints);
+    }
+    result_hint(metadata).map(|hint| format!("\n[next page: {hint}]"))
+}
+
+fn result_hint(metadata: &Value) -> Option<String> {
     let cursor = metadata.get("cursor")?;
     if cursor.get("tool").and_then(Value::as_str) != Some("batch_search") {
         return None;
@@ -199,12 +214,10 @@ pub(crate) fn format_text_cursor(metadata: &Value) -> Option<String> {
     let rev = args.get("expected_rev").and_then(Value::as_str)?;
     if let Some(remaining) = metadata.get("remaining").and_then(Value::as_u64) {
         Some(format!(
-            "\n[next page: result_offset={offset}, expected_rev={rev}, remaining={remaining}]"
+            "result_offset={offset}, expected_rev={rev}, remaining={remaining}"
         ))
     } else {
-        Some(format!(
-            "\n[next page: result_offset={offset}, expected_rev={rev}]"
-        ))
+        Some(format!("result_offset={offset}, expected_rev={rev}"))
     }
 }
 

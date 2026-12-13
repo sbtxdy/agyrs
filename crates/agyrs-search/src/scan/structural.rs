@@ -217,7 +217,13 @@ pub(crate) fn search(
     } else {
         None
     };
+    let mut coverage = agyrs_core::continuation::Coverage::default();
     if partial {
+        coverage.scan_gap(if skipped > 0 {
+            "skipped_files"
+        } else {
+            "scan_budget"
+        });
         scan.lines.push(format!(
             "[incomplete scan: discovery/budget or skipped files ({skipped})]"
         ));
@@ -225,9 +231,14 @@ pub(crate) fn search(
         scan.lines.push("(no AST matches)".into());
     }
     if more {
+        coverage.omit(if scan.keys.len() == query.max_results {
+            "max_results"
+        } else {
+            "output_budget"
+        });
         scan.lines.push("... [truncated: more AST matches]".into());
     }
     let mut section = ExecutedQuerySection::ok(header, &scan.lines.join("\n"));
     section.result_page = page;
-    Ok(section)
+    Ok(section.with_coverage(coverage))
 }

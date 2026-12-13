@@ -3,5 +3,11 @@ setlocal DisableDelayedExpansion
 set "AGYRS_IPC_DIR=%LOCALAPPDATA%\agyrs-codex\ipc"
 set "AGYRS_PLUGIN_DATA=%LOCALAPPDATA%\agyrs-codex\data"
 if defined CODEX_THREAD_ID set "AGYRS_SESSION_ID=%CODEX_THREAD_ID%"
+if /i "%~1"=="hook-codex" goto hook
 "%~dp0agyrs.exe" mcp --ipc --tools __TOOLS__
+exit /b %errorlevel%
+
+:hook
+set "AGYRS_HOST_PROFILE=codex"
+"%~dp0agyrs.exe" hook-codex
 exit /b %errorlevel%

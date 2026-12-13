@@ -245,15 +245,16 @@ fn collect_rendered_entries(
     engine: Option<&WorkspaceEngine>,
     max_files: usize,
     exported_only: bool,
-) -> Vec<RenderedMapEntry> {
+) -> (Vec<RenderedMapEntry>, agyrs_core::continuation::Coverage) {
     // Render in bounded batches so we find up to `max_files` non-empty skeletons without parsing every file.
     let batch_size = (max_files * 2).max(16);
     let mut collected = Vec::with_capacity(max_files);
-    for chunk in nodes.chunks(batch_size) {
-        let rendered_chunk: Vec<Option<RenderedMapEntry>> = chunk
+    let mut coverage = agyrs_core::continuation::Coverage::default();
+    for (idx, chunk) in nodes.chunks(batch_size).enumerate() {
+        let rendered_chunk: Vec<Result<Option<RenderedMapEntry>, ()>> = chunk
             .par_iter()
             .map(|node| {
-                let (abs, raw, fp) = read_source_entry(root, &node.rel_path, ram_map)?;
+                let (abs, raw, fp) = read_source_entry(root, &node.rel_path, ram_map).ok_or(())?;
                 let normalized = normalize_crlf_cow(&raw);
                 let symbols_arc: Arc<[OutlineSymbol]> = if let Some(eng) = engine {
                     eng.ast_cache()
@@ -275,7 +276,7 @@ fn collect_rendered_entries(
                     Arc::from(ast_analyzer.extract_symbols_with_lines(&abs, &normalized, &lines))
                 };
                 if symbols_arc.is_empty() {
-                    return None;
+                    return Ok(None);
                 }
 
                 let sigs = ast_analyzer.render_file_skeleton(
@@ -292,7 +293,7 @@ fn collect_rendered_entries(
                     exported_only,
                     SkeletonMode::Names,
                 );
-                match (sigs, names) {
+                Ok(match (sigs, names) {
                     (None, None) => None,
                     (s, n) => {
                         let sigs_str = s.clone().or_else(|| n.clone()).unwrap_or_default();
@@ -303,18 +304,26 @@ fn collect_rendered_entries(
                             names: names_str,
                         })
                     }
-                }
+                })
             })
             .collect();
 
-        for item in rendered_chunk.into_iter().flatten() {
-            collected.push(item);
+        if rendered_chunk.iter().any(Result::is_err) {
+            coverage.scan_gap("skipped_files");
+        }
+        for item in rendered_chunk.into_iter().flatten().flatten() {
             if collected.len() >= max_files {
-                return collected;
+                coverage.omit("max_files");
+                return (collected, coverage);
             }
+            collected.push(item);
+        }
+        if collected.len() >= max_files && (idx + 1) * batch_size < nodes.len() {
+            coverage.scan_gap("max_files");
+            break;
         }
     }
-    collected
+    (collected, coverage)
 }
 
 pub async fn run_repo_map_request(
@@ -401,7 +410,7 @@ pub async fn run_repo_map_request(
     let exported_only = request.exported_only;
     let exclude_tests = request.exclude_tests;
 
-    let rendered = spawn_rayon(move || {
+    spawn_rayon(move || {
         let snapshot =
             load_full_dep_graph(&root, ast_analyzer.as_ref(), workspace_engine, deadline);
         let graph_files: HashSet<&str> = snapshot.all_files.iter().map(String::as_str).collect();
@@ -448,7 +457,7 @@ pub async fn run_repo_map_request(
             }
         }
 
-        let entries = collect_rendered_entries(
+        let (entries, coverage) = collect_rendered_entries(
             &ranked,
             &root,
             &ram_map,
@@ -458,28 +467,24 @@ pub async fn run_repo_map_request(
             exported_only,
         );
 
-        render_repo_map(
+        let mut rendered = render_repo_map(
             &RepoMapRenderInput {
                 total_graph_files: snapshot.all_files.len(),
                 eligible_files: eligible.len(),
                 seed_count: seeds.len(),
                 mode,
                 exported_only,
-                scan_truncated: snapshot.scan_truncated,
+                scan_truncated: snapshot.scan_truncated || !coverage.scan_complete(),
                 git_incomplete,
                 entries: &entries,
             },
             budget,
-        )
+        );
+        rendered.coverage.merge(&coverage);
+        rendered.into_output()
     })
     .await
-    .unwrap_or_else(|| "Internal error: repo_map worker panicked.".to_string());
-
-    if rendered.starts_with("Internal error:") {
-        ToolOutput::err(rendered)
-    } else {
-        ToolOutput::ok(rendered)
-    }
+    .unwrap_or_else(|| ToolOutput::err("Internal error: repo_map worker panicked."))
 }
 
 pub async fn run_repo_map(

@@ -9,8 +9,8 @@ use super::matcher::FileTypeMatcher;
 use super::stats::{StatItem, annotate_items_with_stats};
 use super::walk::{WalkResult, walk_files};
 use crate::parse::types::{
-    GlobKind, OutputMode, QueryBudget, SearchQuery, SkipNotesInfo, SortBy, abs_posix_display,
-    display_path_for_file_target, relative_prefix, sort_by_mtime_desc,
+    GlobKind, OutputMode, QueryBudget, SearchBody, SearchQuery, SkipNotesInfo, SortBy,
+    abs_posix_display, display_path_for_file_target, relative_prefix, sort_by_mtime_desc,
 };
 use crate::render::summary::{
     GlobSummaryParams, SCAN_BUDGET_REACHED_CLAUSE, format_base_header, format_glob_count_mode,
@@ -37,22 +37,32 @@ fn glob_empty_message(pattern: &str, is_single_positive: bool, noun: &str) -> St
     format!("(no {noun} matched)")
 }
 
-fn prepend_walk_incomplete_banner(body: String, walked: &WalkResult) -> String {
-    prepend_scan_banner(body, walked, false)
-}
-
 pub(super) fn prepend_scan_banner(
     body: String,
     walked: &WalkResult,
     discovery_capped: bool,
-) -> String {
+    omitted: bool,
+) -> SearchBody {
+    let mut result = SearchBody::new(body);
     let budget_exceeded = walked.timed_out || walked.dirs_truncated;
+    if omitted {
+        result.coverage.omit("max_results");
+    }
+    if walked.truncated || discovery_capped {
+        result.coverage.scan_gap("discovery_limit");
+    }
+    if budget_exceeded {
+        result.coverage.scan_gap("scan_budget");
+    }
+    if walked.unreachable_dirs != 0 || walked.skipped_errors != 0 {
+        result.coverage.scan_gap("skipped_files");
+    }
     if !budget_exceeded
         && !discovery_capped
         && walked.unreachable_dirs == 0
         && walked.skipped_errors == 0
     {
-        return body;
+        return result;
     }
     let info = SkipNotesInfo {
         unreachable_dirs: walked.unreachable_dirs,
@@ -61,10 +71,10 @@ pub(super) fn prepend_scan_banner(
         skipped_samples: walked.skipped_samples.clone(),
         ..SkipNotesInfo::default()
     };
-    match format_incomplete_scan_banner(budget_exceeded, discovery_capped, &info) {
-        Some(banner) => format!("{banner}\n{body}"),
-        None => body,
+    if let Some(banner) = format_incomplete_scan_banner(budget_exceeded, discovery_capped, &info) {
+        result.text = format!("{banner}\n{}", result.text);
     }
+    result
 }
 
 pub(crate) fn glob_scan_limit(query: &SearchQuery) -> usize {
@@ -81,7 +91,7 @@ fn format_glob_walk_result(
     query: &SearchQuery,
     budget: &QueryBudget,
     pre_mtimes: Option<&HashMap<String, i128>>,
-) -> String {
+) -> SearchBody {
     let external_base = rel_prefix.is_none().then(|| abs_posix_display(search_root));
     if matches!(query.output_mode, OutputMode::Count | OutputMode::Summary) {
         let params = GlobSummaryParams {
@@ -93,12 +103,12 @@ fn format_glob_walk_result(
             truncated: walked.truncated,
             budget_exceeded: walked.timed_out || walked.dirs_truncated,
         };
-        let body = if query.output_mode == OutputMode::Count {
+        let (body, omitted) = if query.output_mode == OutputMode::Count {
             format_glob_count_mode(&params)
         } else {
-            format_glob_summary_mode(&params)
+            (format_glob_summary_mode(&params), false)
         };
-        return prepend_walk_incomplete_banner(body, walked);
+        return prepend_scan_banner(body, walked, false, omitted);
     }
     let mut sorted_files = walked.files.clone();
     if query.sort_by == SortBy::Mtime {
@@ -155,7 +165,12 @@ fn format_glob_walk_result(
 
     let truncated = walked.truncated || sorted_files.len() > query.max_results;
     if !truncated {
-        return prepend_walk_incomplete_banner(format!("{base_line}{}", items.join("\n")), walked);
+        return prepend_scan_banner(
+            format!("{base_line}{}", items.join("\n")),
+            walked,
+            false,
+            false,
+        );
     }
 
     let omitted_displays: Vec<String> = sorted_files[shown_count..]
@@ -196,7 +211,12 @@ fn format_glob_walk_result(
     let suffix = format!(
         "\n... [truncated at {shown_count} of {total_label} {unit}{dir_summary}{mtime_note}{budget_note}]"
     );
-    prepend_walk_incomplete_banner(format!("{base_line}{}{suffix}", items.join("\n")), walked)
+    prepend_scan_banner(
+        format!("{base_line}{}{suffix}", items.join("\n")),
+        walked,
+        false,
+        sorted_files.len() > shown_count,
+    )
 }
 
 pub(crate) struct GlobFinalizeParams<'a> {
@@ -214,7 +234,7 @@ pub(crate) struct GlobFinalizeParams<'a> {
 pub(crate) fn finalize_glob_walk_output(
     walked: &WalkResult,
     params: &GlobFinalizeParams<'_>,
-) -> String {
+) -> SearchBody {
     let GlobFinalizeParams {
         query,
         pattern,
@@ -250,11 +270,13 @@ pub(crate) fn finalize_glob_walk_output(
     }
 
     if walked.timed_out || walked.dirs_truncated {
-        return prepend_walk_incomplete_banner(
+        return prepend_scan_banner(
             format!(
                 "(no {empty_noun} matched before scan budget reached — narrow 'path' or 'glob')"
             ),
             walked,
+            false,
+            false,
         );
     }
 
@@ -296,7 +318,7 @@ pub(crate) fn finalize_glob_walk_output(
         }
         None => base_empty,
     };
-    prepend_walk_incomplete_banner(body, walked)
+    prepend_scan_banner(body, walked, false, false)
 }
 
 pub(crate) fn run_glob_query(
@@ -306,7 +328,7 @@ pub(crate) fn run_glob_query(
     is_file_target: bool,
     budget: &QueryBudget,
     walk_cache: Option<&BatchWalkCache>,
-) -> Result<String, String> {
+) -> Result<SearchBody, String> {
     if budget.is_cancelled() {
         return Err("Search cancelled.".to_string());
     }
@@ -343,7 +365,7 @@ pub(crate) fn run_glob_query(
 
     if is_file_target {
         if query.kind == GlobKind::Directory {
-            return Ok("(no directories matched)".to_string());
+            return Ok(SearchBody::new("(no directories matched)".to_string()));
         }
         let rel = display_path_for_file_target(base_cwd, search_root);
         if matches_entry(&rel, false) {
@@ -358,27 +380,33 @@ pub(crate) fn run_glob_query(
                     truncated: false,
                     budget_exceeded: false,
                 };
-                return Ok(if query.output_mode == OutputMode::Count {
-                    format_glob_count_mode(&params)
+                return Ok(SearchBody::new(if query.output_mode == OutputMode::Count {
+                    format_glob_count_mode(&params).0
                 } else {
                     format_glob_summary_mode(&params)
-                });
+                }));
             }
             if query.with_stats {
-                return Ok(annotate_items_with_stats(
-                    &[StatItem {
-                        display: rel.clone(),
-                        abs: search_root.to_path_buf(),
-                    }],
-                    budget,
-                )
-                .into_iter()
-                .next()
-                .unwrap_or(rel));
+                return Ok(SearchBody::new(
+                    annotate_items_with_stats(
+                        &[StatItem {
+                            display: rel.clone(),
+                            abs: search_root.to_path_buf(),
+                        }],
+                        budget,
+                    )
+                    .into_iter()
+                    .next()
+                    .unwrap_or(rel),
+                ));
             }
-            return Ok(rel);
+            return Ok(SearchBody::new(rel));
         }
-        return Ok(glob_empty_message(pattern, is_single_positive, "files"));
+        return Ok(SearchBody::new(glob_empty_message(
+            pattern,
+            is_single_positive,
+            "files",
+        )));
     }
 
     let scan_limit = glob_scan_limit(query);

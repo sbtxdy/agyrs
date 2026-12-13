@@ -272,6 +272,14 @@ pub fn shell_instructions_for(filter: &ToolFilter) -> String {
     if !workflow_clauses.is_empty() {
         lines.push(format!("Use {}.", workflow_clauses.join(", ")));
     }
+    if !filter.is_enabled("job_wait")
+        && (filter.is_enabled("exec") || filter.is_enabled("exec_batch"))
+    {
+        lines.push(format!(
+            "Foreground commands run synchronously for at most {} ms.",
+            agyrs_shell::shared::limits::FOREGROUND_MS
+        ));
+    }
     if can_exec {
         lines.push(
             "MSYS path conversion is off by default (use cygpath -m for native programs)."

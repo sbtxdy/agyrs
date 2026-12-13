@@ -587,6 +587,28 @@ pub struct ContentSectionData {
     pub sort_by: SortBy,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SearchBody {
+    pub text: String,
+    pub coverage: agyrs_core::continuation::Coverage,
+    pub page: Option<serde_json::Value>,
+}
+
+impl SearchBody {
+    pub fn new(text: String) -> Self {
+        Self {
+            text,
+            ..Self::default()
+        }
+    }
+
+    pub fn into_section(self, header: String) -> ExecutedQuerySection {
+        let mut section = ExecutedQuerySection::ok(header, &self.text);
+        section.result_page = self.page;
+        section.with_coverage(self.coverage)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ExecutedQuerySection {
     pub header: String,
@@ -594,38 +616,40 @@ pub struct ExecutedQuerySection {
     pub is_error: bool,
     pub content_result: Option<ContentSectionData>,
     pub result_page: Option<serde_json::Value>,
+    pub coverage: agyrs_core::continuation::Coverage,
 }
 
 impl ExecutedQuerySection {
-    pub fn ok(mut header: String, body: &str) -> Self {
-        if !header.ends_with(" [partial]")
-            && body.lines().any(|line| {
-                line.starts_with("... [truncated")
-                    || line.starts_with("[incomplete scan:")
-                    || (line.starts_with("Total: ")
-                        && (line.contains("(truncated)")
-                            || line.contains("incomplete scan")
-                            || line.contains("scan budget reached")))
-            })
-        {
-            header.push_str(" [partial]");
+    pub fn with_coverage(mut self, coverage: agyrs_core::continuation::Coverage) -> Self {
+        if !coverage.complete() {
+            self.text.insert_str(self.header.len(), " [partial]");
+            self.header.push_str(" [partial]");
         }
+        self.coverage = coverage;
+        self
+    }
+
+    pub fn ok(header: String, body: &str) -> Self {
         Self {
             text: format!("{header}\n{body}"),
             header,
             is_error: false,
             content_result: None,
             result_page: None,
+            coverage: Default::default(),
         }
     }
 
     pub fn err(header: String, message: &str) -> Self {
+        let mut coverage = agyrs_core::continuation::Coverage::default();
+        coverage.scan_gap("query_failed");
         Self {
             text: format!("{header}\nERROR: {message}"),
             header,
             is_error: true,
             content_result: None,
             result_page: None,
+            coverage,
         }
     }
 }

@@ -34,6 +34,7 @@ pub(super) struct Request {
     pub(super) paths: Option<Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_null_default_bool")]
     pub(super) dry_run: bool,
+    pub(super) plan_rev: Option<String>,
     #[serde(default, deserialize_with = "deserialize_null_default_bool")]
     pub(super) force: bool,
     pub(super) session_id: Option<String>,
@@ -89,9 +90,11 @@ fn mark_with_proof(
         .find(|r| r.root == canon_root && !s.pending.contains(&r.id))
         .map_or(s.floor, |r| r.id.max(s.floor));
     s.labels.insert(key, id);
-    s.store_proof(&label, id, &evidence);
+    let inventory = s.store_proof(&label, id, &evidence);
     s.write_meta_locked().map_err(|e| e.to_string())?;
-    Ok(format!("Marked {label} at t{id:03}"))
+    Ok(format!(
+        "Marked {label} at t{id:03} [rollback=retained, inventory={inventory}]"
+    ))
 }
 
 enum PreparedCheckpointWork {
@@ -166,6 +169,9 @@ fn format_record_suffix(
 
 impl Request {
     fn validate_shape(&self) -> Result<(), String> {
+        if self.plan_rev.is_some() && (self.action != Action::Rollback || self.dry_run) {
+            return Err("plan_rev applies only to a rollback after dry_run".into());
+        }
         if self.action != Action::Rollback && (self.force || self.dry_run) {
             return Err("dry_run and force apply only to rollback".into());
         }
@@ -197,7 +203,7 @@ impl Request {
             Action::Rollback | Action::Diff => {
                 let target = self
                     .target
-                    .take()
+                    .clone()
                     .ok_or("target must name a checkpoint or transaction")?;
                 let selected = restore::resolve_selected_keys(scope, self.paths.as_deref())?;
                 Ok(PreparedInputs::Inspect {
@@ -220,12 +226,14 @@ impl Request {
         record_committed: impl FnOnce(&Path, &restore::RollbackCommitted) -> String,
     ) -> Result<ToolOutput, String> {
         let snapshot = match prepared {
+            PreparedCheckpointWork::Early(_) if self.plan_rev.is_some() => {
+                return Err(restore::STALE_PLAN.into());
+            }
             PreparedCheckpointWork::Early(msg) => return Ok(ToolOutput::ok(msg)),
             PreparedCheckpointWork::Snapshot(snap) => snap,
         };
         if self.action == Action::Diff {
-            restore::summarize_snapshot(&snapshot.dir, snapshot.limit, &snapshot.changes, max_bytes)
-                .map(ToolOutput::ok)
+            restore::summarize_snapshot(&snapshot, max_bytes).map(ToolOutput::ok)
         } else {
             let mut changed_paths = Vec::new();
             let mut out = match restore::execute_rollback_snapshot(
@@ -235,15 +243,18 @@ impl Request {
                     force: self.force,
                     dry_run: self.dry_run,
                     range: snapshot.range,
+                    request: Some(self),
                 },
                 config,
                 locks,
                 &mut changed_paths,
             ) {
-                Ok(
-                    restore::RollbackExecOutcome::NoOp(msg)
-                    | restore::RollbackExecOutcome::DryRun(msg),
-                ) => ToolOutput::ok(msg),
+                Ok(restore::RollbackExecOutcome::NoOp(msg)) => ToolOutput::ok(msg),
+                Ok(restore::RollbackExecOutcome::DryRun(msg, rev)) => {
+                    let mut out = ToolOutput::ok(format!("plan_rev: {rev}\n{msg}"));
+                    out.structured_content = Some(serde_json::json!({ "plan_rev": rev }));
+                    out
+                }
                 Ok(restore::RollbackExecOutcome::Committed(committed)) => {
                     let suffix = record_committed(&snapshot.dir, &committed);
                     ToolOutput::ok(restore::format_rollback_committed(committed, &suffix))
@@ -269,6 +280,7 @@ impl Request {
         let mut inputs = self.prepare_inputs(scope)?;
         let canon_root = scope.canon_root;
         let session_id = registry::resolve_session_id(canon_root, self.session_id.as_deref());
+        self.session_id = Some(session_id.clone());
         let explicit_sid = Some(session_id.as_str());
         let mut starting_tx = None;
         if let PreparedInputs::Mark(_, ref mut evidence) = inputs
@@ -295,13 +307,16 @@ impl Request {
             {
                 evidence.clear();
             }
-            let work = inputs.into_work(s, canon_root)?;
-            if let Some(mark) = mark
-                && mark.pin(s, canon_root).is_err()
-                && let PreparedCheckpointWork::Early(mut text) = work
+            let mut work = inputs.into_work(s, canon_root)?;
+            if self.action == Action::Mark
+                && let PreparedCheckpointWork::Early(text) = &mut work
             {
-                text.push_str(" [verify_delta unavailable]");
-                return Ok(PreparedCheckpointWork::Early(text));
+                let pinned = mark.is_some_and(|mark| mark.pin(s, canon_root).unwrap_or(false));
+                text.push_str(if pinned {
+                    " [verify_baseline=pinned]"
+                } else {
+                    " [verify_baseline=unavailable]"
+                });
             }
             Ok(work)
         })?;
@@ -480,6 +495,7 @@ async fn run_checkpoint_inner(
     }
     let (norm_cwd, canon_cwd) = crate::commit::fs_ops::anchor_workspace_boundary(base_cwd);
     let max_bytes = config.inline_max_bytes;
+    let bound_rollback = req.plan_rev.is_some();
     let conflicts = LockConflicts::default();
     let conflicts_bg = conflicts.clone();
     let result = tokio::task::spawn_blocking(move || {
@@ -492,11 +508,16 @@ async fn run_checkpoint_inner(
         req.execute_detached(scope, max_bytes, config, &conflicts_bg, capture)
     })
     .await;
-    let out = match result {
+    let mut out = match result {
         Ok(Ok(out)) => out,
         Ok(Err(err)) => ToolOutput::err(err),
         Err(e) => ToolOutput::err(format!("Checkpoint task failed: {e}")),
     };
+    if bound_rollback && out.is_error && !out.text.starts_with(restore::STALE_PLAN) {
+        out.text.push_str(
+            "\nRecheck the current state and obtain a fresh plan_rev with dry_run before retrying.",
+        );
+    }
     let out = clamp_output_to_bytes(out, max_bytes);
     conflicts.annotate(out, lock_diagnostics, max_bytes).await
 }

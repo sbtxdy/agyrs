@@ -208,6 +208,7 @@ async fn log_read_supports_filtering_clipped_line_hint_screen_budget_and_wrong_k
     .await
     .unwrap();
     assert_eq!(wrong["error_code"], "JOB_NOT_FOUND");
+    assert_eq!(wrong["status_known"], false);
     assert!(wrong["hint"].as_str().unwrap().contains("log_id"));
 
     // Screen budget overflow on raw read attaches shrunk `read_hint` starting at offset 0.
@@ -238,6 +239,153 @@ async fn log_read_supports_filtering_clipped_line_hint_screen_budget_and_wrong_k
         .expect("oversized 4KiB read must attach read_hint");
     assert!(rh.contains("\"offset_bytes\":0"));
     assert!(!rh.contains("\"compact\":"));
+}
+
+#[tokio::test]
+async fn interrupted_drain_preserves_bytes_and_reports_incomplete_capture() {
+    let registry = test_registry();
+    let stdout = OutputChannel::new(StreamEncoding::Auto, true);
+    stdout.push(b"retained prefix");
+    stdout.finish_interrupted();
+    stdout.finish();
+    let log = registry.register_log(finished_log(
+        "interrupted",
+        stdout,
+        OutputChannel::new(StreamEncoding::Auto, true),
+        0,
+    ));
+    let result = read_job(
+        &ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            ..Default::default()
+        },
+        &registry,
+        CancellationToken::new(),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["stdout"], "retained prefix");
+    assert_eq!(result["stdout_log_truncated"], true);
+    assert_eq!(result["complete"], false, "{result}");
+    assert!(result["cursor"].is_null());
+}
+
+#[tokio::test]
+async fn discard_hides_job_but_readers_finish_the_spilled_tail_before_cleanup() {
+    use crate::jobs::registry::{JobMode, JobRegistration};
+    use crate::jobs::service::test_support::{spawn_test_handle, system_exe};
+    use crate::jobs::{StopJobRequest, stop_job};
+    use crate::shared::limits::CHANNEL_MEMORY_CAP_BYTES;
+
+    let registry = test_registry();
+    let name = format!("agyrs-read-{}", uuid::Uuid::new_v4());
+    let spill_dir = std::env::temp_dir().join(&name);
+    std::fs::create_dir(&spill_dir).unwrap();
+    let source = spill_dir.join("input.txt");
+    let prefix = "x".repeat(CHANNEL_MEMORY_CAP_BYTES + 4096);
+    std::fs::write(&source, format!("{prefix}FINAL")).unwrap();
+    let command = format!(r"type {name}\input.txt");
+    let handle = spawn_test_handle(
+        system_exe("cmd.exe"),
+        vec!["/d".into(), "/c".into(), command.clone()],
+        false,
+        Some(spill_dir.clone()),
+    );
+    let job = registry
+        .register_job(JobRegistration {
+            mode: JobMode::Background,
+            audit_id: None,
+            runtime: Runtime::Bash,
+            command,
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            handle,
+            requested_timeout_ms: 0,
+            queued_ms: 0,
+            warnings: Vec::new(),
+            spawn_error: None,
+        })
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), job.wait_finished())
+        .await
+        .unwrap();
+    let path = job
+        .handle
+        .stdout()
+        .spill_path()
+        .expect("large output spills");
+    let request = ReadJobRequest {
+        job_id: Some(job.job_id.clone()),
+        offset_bytes: Some(prefix.len() as u64),
+        ..Default::default()
+    };
+    let first = prepare_read(&request, &registry).unwrap();
+    let second = prepare_read(&request, &registry).unwrap();
+    let stopped = stop_job(
+        &StopJobRequest {
+            job_id: job.job_id.clone(),
+            discard: true,
+            ..Default::default()
+        },
+        &registry,
+    )
+    .await;
+    assert_eq!(stopped["discarded"], true);
+    assert!(registry.get_job(&job.job_id).is_none());
+    drop(first);
+    assert!(path.exists(), "in-flight reader still needs the spill");
+    let tail = read_prepared_job(
+        &request,
+        &registry,
+        second,
+        CancellationToken::new(),
+        None,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(tail["stdout"], "FINAL", "{tail}");
+    assert!(tail.get("spill_error").is_none(), "{tail}");
+    assert!(!path.exists(), "last reader releases spill");
+    std::fs::remove_file(source).unwrap();
+    std::fs::remove_dir(spill_dir).unwrap();
+}
+
+#[tokio::test]
+async fn missing_job_has_unknown_status_and_only_reachable_recovery_steps() {
+    use crate::jobs::RegistryLimits;
+    use crate::shared::tools::{ReachableExits, ToolFilter};
+
+    for enabled in ["job_wait", "job_wait,job_list", "log_read"] {
+        let filter = ToolFilter::parse(Some(enabled), None).unwrap();
+        let registry = JobRegistry::with_limits(RegistryLimits {
+            reachable_exits: ReachableExits::from_tool_filter(&filter),
+            ..Default::default()
+        });
+        for id in ["job-expired", "log-wrong-kind"] {
+            let req = ReadJobRequest {
+                job_id: Some(id.into()),
+                ..Default::default()
+            };
+            let result = read_job(&req, &registry, CancellationToken::new(), None, None)
+                .await
+                .unwrap();
+            assert_eq!(result["status_known"], false, "{result}");
+            assert_eq!(result["still_running"], false);
+            assert!(result.get("exit_code").is_none());
+            let hint = result["hint"].as_str().unwrap();
+            let wrong_kind = id.starts_with("log-");
+            assert_eq!(
+                hint.contains("job_list"),
+                !wrong_kind && filter.is_enabled("job_list")
+            );
+            assert_eq!(
+                hint.contains("log_read"),
+                wrong_kind && filter.is_enabled("log_read")
+            );
+        }
+    }
 }
 
 fn parse_read_hint_json(hint: &str) -> Value {

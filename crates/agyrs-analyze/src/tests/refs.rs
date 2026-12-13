@@ -282,6 +282,45 @@ fn symbol_refs_scoped_or_test_excluded_does_not_drop_hits_past_500() {
 }
 
 #[tokio::test]
+async fn symbol_refs_reports_oversized_candidates_on_disk_and_in_the_index() {
+    let dir = TempDirGuard::new("refs-oversized");
+    dir.write("small.rs", "pub fn find_me() {}\n");
+    dir.write(
+        "large.rs",
+        &format!("fn huge() {{ find_me(); }}\n//{}", "x".repeat(1024 * 1024)),
+    );
+    for engine in [None, Some(WorkspaceEngine::global())] {
+        for (definition, scope, complete) in [
+            (Some("large.rs"), "small.rs", false),
+            (Some("small.rs"), "large.rs", false),
+            (None, "small.rs", false),
+            (Some("small.rs"), "small.rs", true),
+        ] {
+            let out = run_symbol_refs_request(
+                SymbolRefsRequest {
+                    symbol: "find_me".into(),
+                    def_file: definition.map(str::to_owned),
+                    paths: vec![scope.into()],
+                    ..Default::default()
+                },
+                dir.path(),
+                ToolRuntimeConfig::default().with_workspace_engine(engine),
+                analyzer(),
+            )
+            .await;
+            assert!(!out.is_error, "{}", out.text);
+            let meta = out.structured_content.unwrap();
+            assert_eq!(
+                meta["scan_complete"], complete,
+                "{definition:?} {scope} {meta}"
+            );
+            assert_eq!(meta["complete"], complete);
+            assert_eq!(out.text.contains("incomplete scan"), !complete);
+        }
+    }
+}
+
+#[tokio::test]
 async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
     let dir = TempDirGuard::new("refs_trunc_scope_pushdown");
     dir.write(
@@ -379,7 +418,8 @@ async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
             scope_note: Some("scoped"),
         },
         DualBudget::new(4_000, 4_000),
-    );
+    )
+    .text;
     assert!(
         rendered_incomplete.contains("[incomplete scan; scoped]"),
         "definition truncation must surface in [incomplete scan] banner:\n{rendered_incomplete}"
@@ -542,7 +582,7 @@ proptest! {
                 scope_note: has_scope.then_some("scoped"),
             },
             budget,
-        );
+        ).text;
         prop_assert!(
             out.chars().count() <= budget.chars && out.len() <= budget.bytes,
             "refs budget violated: chars={} > {} or bytes={} > {}",

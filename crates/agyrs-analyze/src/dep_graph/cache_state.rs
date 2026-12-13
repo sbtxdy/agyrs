@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+use super::graph::MAX_SOURCE_FILE_BYTES;
 pub(super) const MAX_RENDERED_GRAPH_CACHE: usize = 32;
 const ROOT_MANIFEST_PROBES: &[&str] = &[
     "Cargo.toml",

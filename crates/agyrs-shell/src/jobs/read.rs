@@ -2,13 +2,13 @@
 //! reading, missing-handle wrong-kind hints, and compact screen-budget `read_hint` guidance.
 
 use crate::exec::{Heartbeat, validate_common_option_bounds};
-use crate::jobs::outcomes::MissingHandleOutcome;
+use crate::jobs::outcomes::missing_handle_payload;
 use crate::jobs::read_pages::{
     SelectedPagesSnapshot, attach_job_read_hint, select_pages_with_snapshot,
 };
 use crate::jobs::registry::{JobRegistry, wait_for_job_event};
 use crate::jobs::service::{
-    PayloadRenderOptions, ReadOptions, ReadTarget, ReadySpec, StreamSelection, UNKNOWN_JOB_HINT,
+    PayloadRenderOptions, ReadOptions, ReadTarget, ReadySpec, StreamSelection,
     build_target_payload, suggested_log_page_bytes_with_encoding,
 };
 use crate::jobs::text_wait::WaitOptions;
@@ -16,7 +16,7 @@ use crate::jobs::wait::{
     observe_readiness, validate_merged_readiness, validate_readiness, wait_for_new_output,
     with_heartbeat,
 };
-use crate::output::{BuildOutputCompactor, compile_log_pattern};
+use crate::output::{BuildOutputCompactor, SpillReadLease, compile_log_pattern};
 use crate::shared::limits::{
     COMPACT_SCREEN_BYTES, DEFAULT_JOB_WAIT_MS, MAX_JOB_WAIT_MS, MAX_MATCHES_CAP,
 };
@@ -24,6 +24,7 @@ use crate::shared::settings::configured_preview_bytes;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 /// Unified request parameters for `log_read` and `job_wait`.
@@ -61,6 +62,26 @@ pub struct PreparedRead {
     pub target: ReadTarget,
     pub ready_pattern: Option<Regex>,
     pub filter_pattern: Option<Regex>,
+    leases: Option<Arc<(SpillReadLease, SpillReadLease)>>,
+}
+
+impl PreparedRead {
+    pub(crate) fn new(
+        target: ReadTarget,
+        ready_pattern: Option<Regex>,
+        filter_pattern: Option<Regex>,
+    ) -> Self {
+        // A discard or an eviction can win between registry lookup and pinning.
+        let leases = target.channels().and_then(|(stdout, stderr)| {
+            Some(Arc::new((stdout.lease_spill()?, stderr.lease_spill()?)))
+        });
+        Self {
+            target,
+            ready_pattern,
+            filter_pattern,
+            leases,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -235,11 +256,7 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
         }
     }
 
-    Ok(PreparedRead {
-        target,
-        ready_pattern,
-        filter_pattern,
-    })
+    Ok(PreparedRead::new(target, ready_pattern, filter_pattern))
 }
 
 /// Validate and execute a `log_read` or `job_wait` request.
@@ -295,13 +312,38 @@ pub async fn read_prepared_job(
     compact_screen_budget: Option<usize>,
     compactor: Option<&dyn BuildOutputCompactor>,
 ) -> Value {
+    if prepared.leases.is_none() && !matches!(prepared.target, ReadTarget::Missing) {
+        // History eviction can retain a job for controlling its live descendants.
+        // Resolve it again to distinguish that state from a concurrent discard.
+        if let ReadTarget::Job(job) = &prepared.target
+            && registry
+                .get_job(&job.job_id)
+                .is_some_and(|current| Arc::ptr_eq(&current, job))
+            && job.is_evicted_control()
+        {
+            let (mut data, _) =
+                super::service::job_metadata(job, req.include_command.unwrap_or(false));
+            data.insert("output_evicted".into(), json!(true));
+            data.insert(
+                "retained_descendants".into(),
+                json!(job.has_retained_descendants()),
+            );
+            data.insert("complete".into(), json!(false));
+            if req.ready.is_some() || req.wait_for_output {
+                data.insert("wait_reason".into(), json!("exited"));
+            }
+            return Value::Object(data);
+        }
+        return missing_handle_payload(req, registry);
+    }
     let phase = if req.ready.is_some() {
         "waiting_ready"
     } else {
         "running"
     };
 
-    let add_cursor = req.ready.is_none() && req.include_output != Some(false);
+    let log_read = registry.limits().reachable_exits.log_read;
+    let add_cursor = log_read && req.ready.is_none() && req.include_output != Some(false);
     let compact_screen_budget = compact_screen_budget.map(|bytes| {
         if !add_cursor {
             return bytes;
@@ -364,6 +406,9 @@ pub async fn read_prepared_job(
                 compact_screen_budget,
             );
         }
+        if !log_read && let Some(map) = body.payload.as_object_mut() {
+            map.remove("read_hint");
+        }
         if add_cursor {
             let page = super::read_pages::continuation(req, &prepared.target, &body);
             if let (Some(map), Value::Object(metadata)) = (body.payload.as_object_mut(), page) {
@@ -397,37 +442,6 @@ impl ReadBody {
             raw_window_skipped: false,
         }
     }
-}
-
-fn missing_handle_payload(req: &ReadJobRequest, registry: &JobRegistry) -> Value {
-    if let Some(ref log_id) = req.log_id {
-        let wrong_kind = registry.get_job(log_id).is_some() || log_id.starts_with("job-");
-        let hint = if wrong_kind {
-            format!(
-                "This ID is a job_id, not a log_id. Use log_read {{\"job_id\":{}}} instead.",
-                serde_json::to_string(log_id).unwrap_or_else(|_| "\"\"".to_string())
-            )
-        } else if let Some((stdout, stderr)) = registry.evicted_log_bytes(log_id) {
-            format!(
-                "Evicted by session retention limits; stdout bytes [0, {stdout}) and stderr bytes [0, {stderr}) are no longer available."
-            )
-        } else {
-            "The log handle is unknown or expired in this session. No byte ranges remain available."
-                .to_string()
-        };
-        return MissingHandleOutcome::log_not_found(log_id, hint).into_value();
-    }
-    let job_id = req.job_id.as_deref().unwrap_or("");
-    let wrong_kind = registry.get_log(job_id).is_some() || job_id.starts_with("log-");
-    let hint = if wrong_kind {
-        format!(
-            "This ID is a foreground log_id, not a job_id. Use log_read {{\"log_id\":{}}} instead.",
-            serde_json::to_string(job_id).unwrap_or_else(|_| "\"\"".to_string())
-        )
-    } else {
-        UNKNOWN_JOB_HINT.to_string()
-    };
-    MissingHandleOutcome::job_not_found(job_id, hint).into_value()
 }
 
 fn active_paging_streams(

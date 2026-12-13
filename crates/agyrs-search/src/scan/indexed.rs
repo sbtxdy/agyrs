@@ -652,7 +652,8 @@ mod tests {
         q_all.kind = GlobKind::All;
         let glob_out = try_run_indexed_glob(&q_all, &root, &root, &budget, &engine, None, None)
             .expect("indexed glob hit")
-            .expect("ok");
+            .expect("ok")
+            .text;
         assert!(glob_out.contains("aaa_dir/"), "got: {glob_out}");
 
         // Concurrent indexed queries on global Rayon pool never deadlock with write lock.

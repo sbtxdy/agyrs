@@ -381,6 +381,7 @@ fn execute(
     cwd: &Path,
     cfg: ToolRuntimeConfig,
     max_chars: usize,
+    read_soft_bytes: Option<usize>,
     session: &str,
     observed: &mut Vec<(PathBuf, String)>,
 ) -> Result<ToolOutput, String> {
@@ -546,9 +547,30 @@ fn execute(
         )
     };
     let encoding = request.encoding.as_ref().map(|(_, label)| label.as_str());
-    let mut budget = cfg.inline_max_bytes;
+    // A larger response only buys a round trip when it finishes all requested windows.
+    // Both renders use the already captured bytes and revisions.
+    let mut ceiling = cfg.inline_max_bytes;
+    let mut budget = read_soft_bytes.unwrap_or(ceiling).min(ceiling);
     let (mut page, mut truncated) = render_inline(max_chars, budget);
     let mut metadata = page.metadata(encoding, request.session_id.as_deref(), truncated);
+    if budget < ceiling {
+        let available = budget.saturating_sub(agyrs_core::continuation::overhead(&metadata));
+        if truncated || agyrs_core::spill::exceeds_wire_budget(&page.text, available) {
+            let (full, partial) = render_inline(max_chars, ceiling);
+            let full_meta = full.metadata(encoding, request.session_id.as_deref(), partial);
+            let room = ceiling.saturating_sub(agyrs_core::continuation::overhead(&full_meta));
+            if !partial
+                && full_meta["complete"] == true
+                && !agyrs_core::spill::exceeds_wire_budget(&full.text, room)
+            {
+                page = full;
+                metadata = full_meta;
+                truncated = false;
+                budget = ceiling;
+            }
+        }
+        ceiling = budget;
+    }
     if cfg.spill_enabled {
         let reduced = budget.saturating_sub(agyrs_core::continuation::overhead(&metadata));
         if agyrs_core::spill::exceeds_wire_budget(&page.text, reduced) {
@@ -600,9 +622,7 @@ fn execute(
             page = packed;
         }
         metadata = page.metadata(encoding, request.session_id.as_deref(), truncated);
-        let available = cfg
-            .inline_max_bytes
-            .saturating_sub(agyrs_core::continuation::overhead(&metadata));
+        let available = ceiling.saturating_sub(agyrs_core::continuation::overhead(&metadata));
         if !agyrs_core::spill::exceeds_wire_budget(&page.text, available) {
             break;
         }
@@ -644,6 +664,16 @@ pub async fn run_read_slices_scoped(
     cfg: ToolRuntimeConfig,
     session: String,
 ) -> (ToolOutput, Vec<(PathBuf, String)>) {
+    run_read_slices_with_budget(args, cwd, cfg, session, None).await
+}
+
+pub async fn run_read_slices_with_budget(
+    args: Value,
+    cwd: &Path,
+    cfg: ToolRuntimeConfig,
+    session: String,
+    read_soft_bytes: Option<usize>,
+) -> (ToolOutput, Vec<(PathBuf, String)>) {
     let request = match parse_read_slices_from_json(&args) {
         Ok(request) => request,
         Err(error) => return (error, Vec::new()),
@@ -663,8 +693,16 @@ pub async fn run_read_slices_scoped(
     }
     let result = spawn_rayon(move || {
         let mut observed = Vec::new();
-        execute(request, &cwd, cfg, max_chars, &session, &mut observed)
-            .map(|output| (output, observed))
+        execute(
+            request,
+            &cwd,
+            cfg,
+            max_chars,
+            read_soft_bytes,
+            &session,
+            &mut observed,
+        )
+        .map(|output| (output, observed))
     })
     .await;
     let error = match result {
@@ -733,6 +771,7 @@ mod long_path_tests {
             &long_ws,
             ToolRuntimeConfig::default(),
             16_384,
+            None,
             "default",
             &mut Vec::new(),
         )

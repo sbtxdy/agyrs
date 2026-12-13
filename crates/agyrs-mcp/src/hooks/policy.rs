@@ -79,6 +79,20 @@ pub(super) fn read_extra_read_only_dirs(
     state_dir: &Path,
     roots: &[&Path],
 ) -> io::Result<Vec<PathBuf>> {
+    // Use the same stable lock as publishers. Opening an old policy while it is
+    // being replaced can fail with a sharing violation on Windows.
+    let _reader = match OpenOptions::new()
+        .read(true)
+        .open(state_dir.join("policy.lock"))
+    {
+        Ok(file) => {
+            file.lock_shared()?;
+            Some(file)
+        }
+        // Older installations may have only a policy JSON file.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err),
+    };
     let mut dirs = Vec::new();
     for root in roots {
         let path = state_dir.join(format!("policy-{}.json", short_path_hash(root)));
@@ -105,4 +119,35 @@ pub(super) fn read_extra_read_only_dirs(
     dirs.sort_unstable();
     dirs.dedup();
     Ok(dirs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn concurrent_readers_observe_a_complete_policy_during_publication() {
+        let state =
+            std::env::temp_dir().join(format!("agyrs-policy-publication-{}", std::process::id()));
+        let key = short_path_hash(&state);
+        let publish =
+            |name: &str| publish_hook_policy(&state, &key, vec![state.join(name)], None).unwrap();
+        publish("before");
+        std::thread::scope(|threads| {
+            for _ in 0..3 {
+                threads.spawn(|| {
+                    for _ in 0..32 {
+                        let dirs = read_extra_read_only_dirs(&state, &[&state]).unwrap();
+                        assert!(dirs == [state.join("before")] || dirs == [state.join("after")]);
+                    }
+                });
+            }
+            for _ in 0..16 {
+                publish("after");
+            }
+        });
+        fs::remove_file(state.join(format!("policy-{key}.json"))).unwrap();
+        fs::remove_file(state.join("policy.lock")).unwrap();
+        fs::remove_dir(state).unwrap();
+    }
 }

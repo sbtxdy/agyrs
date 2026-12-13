@@ -741,21 +741,21 @@ fn format_single_plan(
     workspace_root: &Path,
     extra_roots: &[PathBuf],
     cancel: Option<&CancellationToken>,
-) {
+) -> bool {
     if plan.is_delete() || plan.is_no_op || plan.restore_link.is_some() {
-        return;
+        return false;
     }
     if plan.is_rename() && !plan.replace_symlink_entry && plan.source.symlink_target().is_some() {
-        return;
+        return false;
     }
     if plan.is_rename() && plan.hunk_count == 0 {
-        return;
+        return false;
     }
 
     let target_path = plan.effective_path();
     let effective_root = effective_format_root(target_path, workspace_root, extra_roots);
     let Some(spec) = select_formatter(target_path, effective_root) else {
-        return;
+        return false;
     };
 
     let orig_decoded = plan.source.bytes().and_then(|orig| {
@@ -768,7 +768,7 @@ fn format_single_plan(
     let Ok(new_decoded) =
         decode_text_buffer_with_gb_fallback(&plan.new_bytes, &plan.rel_path, hint, true)
     else {
-        return;
+        return false;
     };
 
     let (target_encoding, target_has_bom) = match orig_decoded.as_ref() {
@@ -793,7 +793,7 @@ fn format_single_plan(
         RunFormatterResult::Formatted(bytes) => bytes,
         RunFormatterResult::Skipped(reason) => {
             plan.match_notes.push(format!("format: skipped ({reason})"));
-            return;
+            return false;
         }
     };
 
@@ -801,7 +801,7 @@ fn format_single_plan(
         plan.match_notes.push(format!(
             "format: skipped ({tool_label} emitted non-UTF-8 output)"
         ));
-        return;
+        return false;
     };
     let formatted_body = formatted_raw
         .strip_prefix('\u{FEFF}')
@@ -827,10 +827,11 @@ fn format_single_plan(
         Err(err) => {
             plan.match_notes
                 .push(format!("format: skipped (re-encode failed: {err})"));
-            return;
+            return false;
         }
     };
 
+    let changed = plan.new_bytes != encoded;
     plan.new_bytes = encoded;
     let old_lines = plan
         .diff_old_text
@@ -842,21 +843,25 @@ fn format_single_plan(
         plan.is_no_op = true;
     }
     plan.match_notes.push(format!("formatted: {tool_label}"));
+    changed
 }
 
 /// Runs best-effort pre-commit formatting on planned non-delete text writes outside any file locks.
+/// Returns whether the final bytes require another syntax preflight.
 pub(crate) fn format_planned_writes(
     plans: &mut [PlannedWrite],
     workspace_root: &Path,
     extra_roots: &[PathBuf],
     cancel: Option<&CancellationToken>,
-) {
+) -> bool {
+    let mut changed = false;
     for plan in plans {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             break;
         }
-        format_single_plan(plan, workspace_root, extra_roots, cancel);
+        changed |= format_single_plan(plan, workspace_root, extra_roots, cancel);
     }
+    changed
 }
 
 #[cfg(test)]

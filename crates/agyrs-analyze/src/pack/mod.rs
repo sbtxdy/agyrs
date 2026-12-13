@@ -312,7 +312,7 @@ pub async fn run_pack_context_request(
     let exclude_tests = request.exclude_tests;
     let include_rdeps = request.include_rdeps;
 
-    let rendered = spawn_rayon(move || {
+    spawn_rayon(move || {
         let result = collect_and_pack_files(CollectPackArgs {
             root: &root,
             target_dirs: &target_dirs,
@@ -332,16 +332,10 @@ pub async fn run_pack_context_request(
             workspace_engine,
             deadline,
         });
-        render_pack_context(&result, compress, budget)
+        render_pack_context(&result, compress, budget).into_output()
     })
     .await
-    .unwrap_or_else(|| "Internal error: pack_context worker panicked.".to_string());
-
-    if rendered.starts_with("Internal error:") {
-        ToolOutput::err(rendered)
-    } else {
-        ToolOutput::ok(rendered)
-    }
+    .unwrap_or_else(|| ToolOutput::err("Internal error: pack_context worker panicked."))
 }
 
 pub async fn run_pack_context(
