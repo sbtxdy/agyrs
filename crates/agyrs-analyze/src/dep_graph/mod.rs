@@ -171,67 +171,68 @@ fn has_project_manifest(dir: &Path) -> bool {
     MANIFESTS.iter().any(|name| dir.join(name).is_file())
 }
 
-pub(crate) fn cargo_workspace_lists_member(
-    workspace_dir: &Path,
-    member_dir: &Path,
-    members: &[String],
-) -> bool {
-    let Some(rel) = rel_posix_under(workspace_dir, member_dir) else {
-        return false;
-    };
-    if rel.is_empty() {
-        return false;
-    }
-    members.iter().any(|raw| {
-        let pat = raw.trim().replace('\\', "/");
-        let pat = pat.trim_start_matches("./").trim_matches('/');
-        if pat.is_empty() {
-            return false;
-        }
-        if pat == rel {
-            return true;
-        }
-        globset::GlobBuilder::new(pat)
-            .literal_separator(true)
-            .build()
-            .ok()
-            .is_some_and(|g| g.compile_matcher().is_match(&rel))
-    })
+#[derive(Default)]
+struct CargoPatterns {
+    paths: HashSet<String>,
+    globs: Vec<globset::GlobMatcher>,
 }
 
-pub(crate) fn cargo_workspace_excludes_member(
-    workspace_dir: &Path,
-    member_dir: &Path,
-    excludes: &[String],
-) -> bool {
-    let Some(rel) = rel_posix_under(workspace_dir, member_dir) else {
-        return false;
-    };
-    if rel.is_empty() {
-        return false;
+impl CargoPatterns {
+    fn new(patterns: &[String], descendants: bool) -> Self {
+        let mut rules = Self::default();
+        for raw in patterns {
+            let normalized = raw.trim().replace('\\', "/");
+            let pat = normalized.trim_start_matches("./").trim_matches('/');
+            // Cargo paths can contain literal glob characters, even in invalid patterns.
+            if pat.is_empty()
+                || !rules.paths.insert(pat.to_owned())
+                || !pat.contains(['*', '?', '[', '{'])
+            {
+                continue;
+            }
+            let nested = descendants.then(|| format!("{pat}/**"));
+            for pattern in std::iter::once(pat).chain(nested.as_deref()) {
+                if let Ok(glob) = globset::GlobBuilder::new(pattern)
+                    .literal_separator(true)
+                    .build()
+                {
+                    rules.globs.push(glob.compile_matcher());
+                }
+            }
+        }
+        rules
     }
-    excludes.iter().any(|raw| {
-        let normalized = raw.trim().replace('\\', "/");
-        let mut pat = normalized.as_str();
-        while let Some(stripped) = pat.strip_prefix("./") {
-            pat = stripped;
+
+    fn matches(&self, rel: &str) -> bool {
+        self.paths.contains(rel) || self.globs.iter().any(|glob| glob.is_match(rel))
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CargoWorkspace {
+    members: CargoPatterns,
+    exclude: CargoPatterns,
+}
+
+impl CargoWorkspace {
+    pub(crate) fn new(info: &agyrs_core::toml::CargoManifestInfo) -> Self {
+        Self {
+            members: CargoPatterns::new(&info.workspace_members, false),
+            exclude: CargoPatterns::new(&info.workspace_exclude, true),
         }
-        let pat = pat.trim_matches('/');
-        if pat.is_empty() {
+    }
+
+    pub(crate) fn contains(&self, root: &Path, dir: &Path) -> bool {
+        let Some(rel) = rel_posix_under(root, dir) else {
             return false;
-        }
-        if is_posix_path_in_dir(&rel, pat) {
-            return true;
-        }
-        let nested_pat = format!("{pat}/**");
-        [pat, nested_pat.as_str()].into_iter().any(|p| {
-            globset::GlobBuilder::new(p)
-                .literal_separator(true)
-                .build()
-                .ok()
-                .is_some_and(|g| g.compile_matcher().is_match(&rel))
-        })
-    })
+        };
+        !rel.is_empty()
+            && self.members.matches(&rel)
+            && !self.exclude.matches(&rel)
+            && !rel
+                .match_indices('/')
+                .any(|(i, _)| self.exclude.paths.contains(&rel[..i]))
+    }
 }
 
 fn find_enclosing_cargo_workspace(
@@ -253,8 +254,7 @@ fn find_enclosing_cargo_workspace(
             let info = agyrs_core::toml::parse_cargo_toml_str(&content);
             if info.is_workspace
                 && all_targets_under(dir)
-                && cargo_workspace_lists_member(dir, canon_member, &info.workspace_members)
-                && !cargo_workspace_excludes_member(dir, canon_member, &info.workspace_exclude)
+                && CargoWorkspace::new(&info).contains(dir, canon_member)
             {
                 return Some(dir.to_path_buf());
             }
@@ -964,6 +964,31 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+    #[test]
+    fn cargo_workspace_matches_literal_paths_and_excluded_subtrees() {
+        let root = PathBuf::from("repo");
+        let manifest = agyrs_core::toml::parse_cargo_toml_str(
+            r#"
+            [workspace]
+            members = ["./crates/[abc]/", "crates/[abc]", "tools/*/*", "legacy/["]
+            exclude = ["./tools/tmp/", "tools/old-?"]
+        "#,
+        );
+        let workspace = super::CargoWorkspace::new(&manifest);
+        for dir in ["crates/a", "crates/[abc]", "tools/tmp2/demo", "legacy/["] {
+            assert!(workspace.contains(&root, &root.join(dir)), "{dir}");
+        }
+        for dir in [
+            "crates/d",
+            "tools/tmp/demo",
+            "tools/old-1/demo",
+            "tools/ok/a/b",
+        ] {
+            assert!(!workspace.contains(&root, &root.join(dir)), "{dir}");
+        }
+        assert_eq!(workspace.members.globs.len(), 2);
+        assert_eq!(workspace.exclude.globs.len(), 2);
+    }
     struct TempDirCleanup(PathBuf);
 
     impl Drop for TempDirCleanup {

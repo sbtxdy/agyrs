@@ -17,26 +17,34 @@ pub(crate) fn walk_tree_preorder<'tree>(
     root: Node<'tree>,
     mut visit: impl FnMut(Node<'tree>) -> WalkControl,
 ) {
+    walk_tree_with_context(root, (), |node, _| visit(node));
+}
+
+/// Each visitor can update the context passed to its children without affecting siblings.
+pub(super) fn walk_tree_with_context<'tree, T: Copy>(
+    root: Node<'tree>,
+    mut context: T,
+    mut visit: impl FnMut(Node<'tree>, &mut T) -> WalkControl,
+) {
     let mut cursor = root.walk();
-    let mut visited_children = false;
+    let mut ancestors = Vec::new();
     loop {
-        if !visited_children {
-            match visit(cursor.node()) {
-                WalkControl::Stop => break,
-                WalkControl::Continue => {
-                    if cursor.goto_first_child() {
-                        continue;
-                    }
-                }
-                WalkControl::SkipChildren => {}
+        let mut child_context = context;
+        match visit(cursor.node(), &mut child_context) {
+            WalkControl::Stop => return,
+            WalkControl::Continue if cursor.goto_first_child() => {
+                ancestors.push(context);
+                context = child_context;
+                continue;
             }
+            _ => {}
         }
-        if cursor.goto_next_sibling() {
-            visited_children = false;
-        } else if cursor.goto_parent() {
-            visited_children = true;
-        } else {
-            break;
+        while !cursor.goto_next_sibling() {
+            let Some(parent) = ancestors.pop() else {
+                return;
+            };
+            cursor.goto_parent();
+            context = parent;
         }
     }
 }
