@@ -285,6 +285,190 @@ async fn task_context_ranks_actions_and_separates_method_callers_from_tests() {
     );
 }
 
+async fn task_query(ws: &TempDirGuard, query: &str) -> String {
+    let out = run_analyze(
+        json!({"action":"task_context", "query":query}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        analyzer(),
+    )
+    .await;
+    assert!(
+        !out.is_error && out.text.contains("[view_rev:"),
+        "{query}: {}",
+        out.text
+    );
+    out.text
+}
+
+#[tokio::test]
+async fn task_context_finds_checkpoint_sweeps_ahead_of_test_name_lists() {
+    let ws = TempDirGuard::new("task-sweep");
+    ws.write(
+        "src/storage.rs",
+        "pub(crate) fn sweep_expired_checkpoints_with_ttl() {}\nfn reopen() { sweep_expired_checkpoints_with_ttl(); }\n",
+    );
+    ws.write(
+        "scripts/check.js",
+        "const checks = [\n  { name: 'checkpoint_reopen' },\n  { name: 'quota_eviction_expiry' },\n];\n",
+    );
+    ws.write(
+        "tests/storage.rs",
+        "fn live_sessions_survive() { sweep_expired_checkpoints_with_ttl(); }\n",
+    );
+    for query in [
+        "清理过期检查点",
+        "检查点过期清理",
+        "sweep expired checkpoints",
+    ] {
+        let text = task_query(&ws, query).await;
+        for expected in [
+            "## Implementation\nsrc/storage.rs:1  sweep_expired_checkpoints_with_ttl",
+            "reopen -> sweep_expired_checkpoints_with_ttl",
+            "live_sessions_survive -> sweep_expired_checkpoints_with_ttl",
+        ] {
+            assert!(text.contains(expected), "{query}: {text}");
+        }
+        assert!(!text.contains("scripts/check.js"), "{query}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn task_context_matches_chinese_port_wait_with_and_without_a_tool_name() {
+    let ws = TempDirGuard::new("task-port-wait");
+    ws.write(
+        "src/jobs/port_wait.rs",
+        "pub fn wait_for_port() {\n    if matches!(port.wait_reason, \"timeout\") { return; }\n}\n",
+    );
+    ws.write(
+        "src/jobs/kill.rs",
+        "fn stop() {\n    tokio::time::timeout(deadline, job.wait_finished());\n}\n",
+    );
+    ws.write("src/jobs/wait.rs", "fn observe() { wait_for_port(); }\n");
+    for query in [
+        "job_wait 端口等待超时",
+        "作业端口等待超时",
+        "job_wait port timeout",
+    ] {
+        let text = task_query(&ws, query).await;
+        assert!(
+            text.contains("## Implementation\nsrc/jobs/port_wait.rs:")
+                && text.contains("observe -> wait_for_port"),
+            "{query}: {text}"
+        );
+        assert!(!text.contains("kill.rs:"), "{query}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn task_context_keeps_the_action_inside_a_branch_alongside_the_parser() {
+    let ws = TempDirGuard::new("task-branch");
+    ws.write(
+        "src/slices/request.rs",
+        "fn parse_read_slices() {\n    accept_field(\"dedup\");\n}\n",
+    );
+    ws.write(
+        "src/slices/mod.rs",
+        "fn execute() {\n    let file = read_group();\n    if request.dedup { skip_delivered(file); }\n}\n",
+    );
+    let text = task_query(&ws, "read_slices 去重").await;
+    assert!(text.contains("mod.rs:3  execute"), "{text}");
+    assert!(text.contains("request.rs:1  parse_read_slices"), "{text}");
+}
+
+#[tokio::test]
+async fn task_context_matches_port_and_wait_at_identifier_boundaries() {
+    let ws = TempDirGuard::new("task-boundaries");
+    ws.write("src/report.rs", "pub fn report_imports() {}\n");
+    ws.write(
+        "src/transport.rs",
+        "fn send() { transport.send().await; }\n",
+    );
+    ws.write("src/task.rs", "pub fn wait_for_port() {}\n");
+    ws.write("src/job.ts", "export function startPortWait() {}\n");
+    for query in ["端口", "等待", "端口等待"] {
+        let text = task_query(&ws, query).await;
+        for expected in ["wait_for_port", "startPortWait"] {
+            assert!(text.contains(expected), "{query}: {text}");
+        }
+        for noise in ["report.rs:", "transport.rs:"] {
+            assert!(!text.contains(noise), "{query}: {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_context_ranks_the_verification_gate_and_its_matching_tests() {
+    let ws = TempDirGuard::new("task-verify-gate");
+    ws.write(
+        "edits/src/format.rs",
+        &format!(
+            "const TOOL: &str = \"apply_edits\";\nfn verify() {{}}\n{}fn format_rollback_failure() {{}}\n",
+            "\n".repeat(30)
+        ),
+    );
+    ws.write(
+        "edits/src/inline_verify.rs",
+        "fn format_verify_rollback() {
+    report_failure();
+}
+fn run_inline_verify() {
+    if failed
+        && ctx.rollback_on_verify_fail { restore(); }
+}",
+    );
+    ws.write("edits/src/lib.rs", "fn commit() { run_inline_verify(); }\n");
+    ws.write(
+        "edits/src/types.rs",
+        "struct ApplyEditsRequest {\n    rollback_on_verify_fail: bool,\n}\n",
+    );
+    ws.write(
+        "edits/tests/transactions.rs",
+        "fn rollback_on_verify_fail_restores_changes() {\n    run_apply_edits();\n}\n",
+    );
+    ws.write(
+        "tests/edits_and_verify.rs",
+        "fn apply_failure_rollback() {}\n",
+    );
+    ws.write(
+        "tests/other.rs",
+        "fn apply_edits_verify_failure_rollback() {}\n",
+    );
+    for query in [
+        "apply_edits 验证失败回滚",
+        "验证失败回滚",
+        "rollback_on_verify_fail",
+    ] {
+        let text = task_query(&ws, query).await;
+        let (_, body) = text.split_once("## Implementation\n").unwrap();
+        let first = body.lines().next().unwrap();
+        assert!(
+            first.contains("inline_verify.rs:6  run_inline_verify"),
+            "{query}: {text}"
+        );
+        assert!(
+            text.contains("commit -> run_inline_verify"),
+            "{query}: {text}"
+        );
+        assert!(text.contains("transactions.rs:1"), "{query}: {text}");
+        if query.starts_with("apply_edits") {
+            assert!(first.contains("[weak match; missing: apply]"), "{text}");
+            assert!(!text.contains("format.rs:"), "{text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_context_does_not_join_unrelated_declarations_for_long_queries() {
+    let ws = TempDirGuard::new("task-distant-terms");
+    ws.write(
+        "src/worker.rs",
+        "fn delete_job_log() {}\nfn unrelated_file() {}\n",
+    );
+    let text = task_query(&ws, "删除作业日志文件").await;
+    assert!(text.contains("## Implementation\n(no matches)"), "{text}");
+}
+
 #[tokio::test]
 async fn task_context_matches_calls_per_occurrence_before_capping_sites() {
     let ws = TempDirGuard::new("task-call-sites");
