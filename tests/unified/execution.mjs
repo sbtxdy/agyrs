@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
@@ -32,6 +32,32 @@ test('CLI records selected workspace checks only and compares an explicit curren
   const report = run('verify-delta', '--no-ipc', '--json', '--current-id', second.verify_record.current_id)
   assert.equal(report.baseline, first.verify_record.current_id)
   assert.equal(report.test_count, 3)
+})
+
+test('exec records workspace checks from a junction subdirectory', options, async t => {
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-check-root-'))
+  const dir = join(state, 'Workspace')
+  const link = join(state, 'alias')
+  const client = new NativeStdioMcpClient({ name: 'junction-record', version: '1' })
+  t.after(async () => {
+    try { await client.close() } finally {
+      rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+    }
+  })
+  mkdirSync(join(dir, 'src'), { recursive: true })
+  symlinkSync(dir, link, 'junction')
+  const command = 'echo "test result: ok. 1 passed; 0 failed"'
+  await client.connect({
+    command: executable,
+    args: ['mcp', '--workspace', dir.toLowerCase()],
+    cwd: dir,
+    env: buildIsolatedEnv(state, {
+      AGYRS_VERIFY_COMMANDS: JSON.stringify({ [dir]: [command] }),
+      AGYRS_SHELL_STRUCTURED_CONTENT: '1',
+    }),
+  })
+  const result = await shell(client, 'exec', { cwd: join(link, 'src'), command })
+  assert.equal(result.verify_record?.status, 'passed', JSON.stringify(result))
 })
 
 test('exec records once on exit across handoff, keeps log evidence and detects source drift', options, async t => {

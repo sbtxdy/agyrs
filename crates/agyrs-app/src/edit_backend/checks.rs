@@ -1,4 +1,4 @@
-use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
+use agyrs_core::paths::{canonicalize_best_effort, is_windows_unc_path, rel_posix_under};
 use agyrs_edits::verify_delta::{Recording, report_selected};
 use agyrs_mcp::edit_services::{diagnostic_files, ensure_verify_delta_snapshot_provider};
 use agyrs_shell::output::{CheckBackend, CheckCapture, CheckFuture, CheckRequest, PendingCheck};
@@ -34,16 +34,24 @@ impl AgyrsVerifyCompactor {
     }
 
     fn workspace(&self, cwd: &Path) -> PathBuf {
-        let root = self.roots.get().and_then(|(roots, default)| {
-            roots
-                .borrow()
-                .iter()
-                .chain(default)
-                .filter(|path| rel_posix_under(path, cwd).is_some())
-                .max_by_key(|path| path.components().count())
-                .cloned()
-        });
-        canonicalize_best_effort(root.as_deref().unwrap_or(cwd))
+        let canonical_cwd = canonicalize_best_effort(cwd);
+        let Some((roots, default)) = self.roots.get() else {
+            return canonical_cwd;
+        };
+        // Release the watch borrow before resolving junctions. Skip unrelated network roots.
+        let roots = roots.borrow().clone();
+        roots
+            .iter()
+            .chain(default)
+            .filter(|root| {
+                !is_windows_unc_path(&root.to_string_lossy())
+                    || rel_posix_under(root, cwd).is_some()
+                    || rel_posix_under(root, &canonical_cwd).is_some()
+            })
+            .map(|root| canonicalize_best_effort(root))
+            .filter(|root| rel_posix_under(root, &canonical_cwd).is_some())
+            .max_by_key(|root| root.components().count())
+            .unwrap_or(canonical_cwd)
     }
 }
 
