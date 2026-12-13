@@ -936,3 +936,158 @@ async fn run_analyze_spills_oversized_result_and_respects_smaller_user_max_chars
         bounded_out.text
     );
 }
+
+#[tokio::test]
+async fn task_context_zh_en_mixed_paraphrase_and_boundary_contract_matrix() {
+    let outer = TempDirGuard::new("task-context-contract-matrix");
+    // Place repo under an ancestor `tests/` directory to also guard against absolute-path
+    // misclassifications in `task_context::Context::owner`.
+    let repo = outer.path().join("tests").join("demo-repo");
+    std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
+    std::fs::create_dir_all(repo.join("tests")).expect("mkdir tests");
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo-repo\"\nversion = \"0.1.0\"\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(
+        repo.join("src/cache.rs"),
+        "pub fn invalidate_cache() {}\nfn refresh() { invalidate_cache(); }\n",
+    )
+    .expect("write cache.rs");
+    std::fs::write(
+        repo.join("src/verify.rs"),
+        "pub fn rollback_on_verify_fail() {}\n",
+    )
+    .expect("write verify.rs");
+    std::fs::write(
+        repo.join("src/port_wait.rs"),
+        "pub fn wait_port_ready(port: u16) { let _ = port; }\n",
+    )
+    .expect("write port_wait.rs");
+    std::fs::write(
+        repo.join("src/report_import.rs"),
+        "pub async fn report_import_export() { let _ = async { 1 }.await; }\n",
+    )
+    .expect("write report_import.rs");
+    std::fs::write(
+        repo.join("src/log_paging.rs"),
+        "pub fn read_log_page() {}\n",
+    )
+    .expect("write log_paging.rs");
+    std::fs::write(
+        repo.join("src/audit.rs"),
+        "pub fn redact_audit_command() {}\n",
+    )
+    .expect("write audit.rs");
+    std::fs::write(
+        repo.join("src/env_scrub.rs"),
+        "pub fn scrub_env_credentials() {}\n",
+    )
+    .expect("write env_scrub.rs");
+    std::fs::write(repo.join("src/hooks.rs"), "pub fn load_hook_config() {}\n")
+        .expect("write hooks.rs");
+    std::fs::write(
+        repo.join("src/reload.rs"),
+        "pub fn hot_reload_server() {}\n",
+    )
+    .expect("write reload.rs");
+    std::fs::write(
+        repo.join("tests/smoke_test.rs"),
+        "#[test]\nfn verifies_port_wait_and_cache_invalidation() {}\n",
+    )
+    .expect("write smoke_test.rs");
+    std::fs::write(
+        repo.join("README.md"),
+        "Cache invalidation, port wait, log paging, audit redaction, env scrub, hot reload.\n",
+    )
+    .expect("write README.md");
+
+    let cases: &[(&[&str], &str, &[&str])] = &[
+        (
+            &[
+                "缓存失效",
+                "请帮我修复缓存失效的问题",
+                "cache invalidation",
+                "cache 失效",
+            ],
+            "src/cache.rs:1",
+            &["src/report_import.rs:"],
+        ),
+        (
+            &["验证失败回滚", "verify fail rollback", "verify 失败回滚"],
+            "src/verify.rs:1",
+            &["src/report_import.rs:"],
+        ),
+        (
+            &["端口等待", "请排查端口等待", "port wait", "port 等待"],
+            "src/port_wait.rs:1",
+            &["src/report_import.rs:"],
+        ),
+        (
+            &["日志分页", "log paging", "log 分页"],
+            "src/log_paging.rs:1",
+            &["src/report_import.rs:"],
+        ),
+        (
+            &["审计命令脱敏", "请删除审计命令脱敏", "audit command redact"],
+            "src/audit.rs:1",
+            &["src/report_import.rs:"],
+        ),
+        (
+            &["环境变量凭据清洗", "env credential scrub", "env 凭据清洗"],
+            "src/env_scrub.rs:1",
+            &["src/report_import.rs:"],
+        ),
+        (
+            &["钩子配置", "hook config", "hook 配置"],
+            "src/hooks.rs:1",
+            &["src/report_import.rs:"],
+        ),
+        (
+            &["热重载", "帮我修复热重载的问题", "hot reload"],
+            "src/reload.rs:1",
+            &["src/report_import.rs:"],
+        ),
+    ];
+
+    let cfg = ToolRuntimeConfig::default();
+    let ast = analyzer();
+    for &(queries, expected_top, forbidden) in cases {
+        for &query in queries {
+            let out = run_analyze(
+                json!({ "action": "task_context", "query": query }),
+                &repo,
+                cfg,
+                Arc::clone(&ast),
+            )
+            .await;
+            assert!(!out.is_error, "{query}: {}", out.text);
+            let impl_section = out
+                .text
+                .split_once("## Implementation\n")
+                .map(|(_, rest)| rest.lines().next().unwrap_or(""))
+                .unwrap_or("");
+            assert!(
+                impl_section.contains(expected_top),
+                "query `{query}` expected `{expected_top}` first in ## Implementation, got `{impl_section}`\nfull:\n{}",
+                out.text
+            );
+            if expected_top == "src/cache.rs:1" {
+                assert!(
+                    out.text.contains("## Possible callers")
+                        && out.text.contains("refresh -> invalidate_cache"),
+                    "query `{query}` under ancestor tests/ dir must keep prod callers out of test classification:\n{}",
+                    out.text
+                );
+            }
+            for &ban in forbidden {
+                assert!(
+                    !out.text.contains(ban),
+                    "query `{query}` must not hit decoy `{ban}`:\n{}",
+                    out.text
+                );
+            }
+        }
+    }
+}

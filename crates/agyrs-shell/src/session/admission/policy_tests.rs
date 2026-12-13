@@ -527,3 +527,85 @@ fn blocks_pwsh_slash_switches_joined_trailing_args_and_cmd_slash_r_variants() {
         );
     }
 }
+
+#[test]
+fn orthogonal_policy_matrix_blocks_dangerous_wrappers_and_allows_safe_controls() {
+    let cwd = PathBuf::from("C:\\work\\repo");
+    let ro = vec![cwd.join("ro")];
+
+    let wrap_variants = |prim: &str| -> Vec<(String, Runtime, &'static str)> {
+        let encoded = encode_pwsh_utf16le_base64(prim);
+        vec![
+            (prim.to_string(), Runtime::Bash, "direct-bash"),
+            (prim.to_string(), Runtime::Pwsh, "direct-pwsh"),
+            (format!("exec {prim}"), Runtime::Bash, "exec"),
+            (format!("command {prim}"), Runtime::Bash, "command"),
+            (format!("env FOO=1 {prim}"), Runtime::Bash, "env-kv"),
+            (format!("env -S \"{prim}\""), Runtime::Bash, "env-split"),
+            (format!("nice -n 10 {prim}"), Runtime::Bash, "nice"),
+            (format!("nohup {prim}"), Runtime::Bash, "nohup"),
+            (
+                format!("bash -O extglob -c \"{prim}\""),
+                Runtime::Bash,
+                "bash-opt-c",
+            ),
+            (format!("sh -eu -c \"{prim}\""), Runtime::Bash, "sh-eu-c"),
+            (
+                format!("pwsh -NoProfile -ExecutionPolicy Bypass -Co \"{prim}\""),
+                Runtime::Pwsh,
+                "pwsh-ep-co",
+            ),
+            (
+                format!("pwsh -EncodedCommand {encoded}"),
+                Runtime::Pwsh,
+                "pwsh-encoded",
+            ),
+            (format!("cmd /d /c \"{prim}\""), Runtime::Pwsh, "cmd-dc"),
+            (format!("cmd /r \"{prim}\""), Runtime::Pwsh, "cmd-r"),
+            (format!("echo ok && {prim}"), Runtime::Bash, "and-bash"),
+            (format!("echo ok && {prim}"), Runtime::Pwsh, "and-pwsh"),
+            (format!("echo ok; {prim}"), Runtime::Bash, "semi-bash"),
+            (format!("echo ok; {prim}"), Runtime::Pwsh, "semi-pwsh"),
+        ]
+    };
+
+    let dangerous_primitives = [
+        "git push origin main",
+        "git -C repo reset --hard HEAD~1",
+        "rm -rf dist",
+        "npm --workspace pkg publish",
+        "cargo --manifest-path crates/a/Cargo.toml publish",
+        "echo ok>ro/leak.txt",
+        "echo ok>>ro/leak.txt",
+    ];
+    let mut dangerous_checked = 0usize;
+    for prim in dangerous_primitives {
+        for (cmd, rt, label) in wrap_variants(prim) {
+            dangerous_checked += 1;
+            let res = check_command_policy(&cmd, rt, &cwd, &ro);
+            assert!(
+                res.is_err(),
+                "matrix bypass [{label}] ({rt:?}) allowed dangerous primitive `{prim}` via: {cmd}"
+            );
+        }
+    }
+    assert!(dangerous_checked >= 100);
+
+    let safe_controls = ["git status", "echo ok", "cargo --version", "npm --version"];
+    for prim in safe_controls {
+        for (cmd, rt, label) in wrap_variants(prim) {
+            let res = check_command_policy(&cmd, rt, &cwd, &ro);
+            if label == "env-split" {
+                assert!(
+                    res.is_err(),
+                    "conservative wrapper `env -S` must always require approval: {cmd}"
+                );
+                continue;
+            }
+            assert!(
+                res.is_ok(),
+                "matrix false-positive [{label}] ({rt:?}) blocked safe control `{prim}` via: {cmd} -> {res:?}"
+            );
+        }
+    }
+}

@@ -36,7 +36,10 @@ import {
   checkWorkspaceRootsLockstep,
   checkAnalyzeActionLockstep,
   checkAppBoolEnvLockstep,
+  checkIpcAndWriteToolsLockstep,
+  checkCodexAndHostProfilesLockstep,
 } from "./hygiene/contracts.mjs";
+import { findAbsPathTestPathViolations } from "./hygiene/regressions.mjs";
 import { checkWorkspaceLibPubExports } from "./hygiene/exports.mjs";
 import { checkReachableExitsAndProvenance } from "./hygiene/provenance.mjs";
 
@@ -54,7 +57,9 @@ export {
 export {
   parseAnalyzeActions, checkCliOnlyToolsLockstep, checkReadOnlyToolsLockstep,
   checkWorkspaceRootsLockstep, checkAnalyzeActionLockstep, checkAppBoolEnvLockstep,
+  checkIpcAndWriteToolsLockstep, checkCodexAndHostProfilesLockstep,
 } from "./hygiene/contracts.mjs";
+export { findAbsPathTestPathViolations } from "./hygiene/regressions.mjs";
 export { checkWorkspaceLibPubExports } from "./hygiene/exports.mjs";
 
 async function runCli() {
@@ -104,6 +109,60 @@ async function runCli() {
       analyzeRuleEntries,
       registrySrc,
       sessionHelpersSrc
+    )
+  );
+  addIssues(
+    checkIpcAndWriteToolsLockstep(
+      rustSsot,
+      getRsFile(path.join(ROOT, "crates", "agyrs-mcp", "src", "ipc", "mod.rs")).raw,
+      getRsFile(path.join(ROOT, "crates", "agyrs-mcp", "src", "ipc", "connection.rs")).raw,
+      getRsFile(path.join(ROOT, "crates", "agyrs-mcp", "src", "ipc", "client.rs")).raw,
+      protocolSrc,
+      codeToolsSrc,
+      [
+        {
+          tool: "apply_edits",
+          rel: "crates/agyrs-mcp/src/cli/apply.rs",
+          text: getRsFile(path.join(ROOT, "crates", "agyrs-mcp", "src", "cli", "apply.rs")).raw,
+        },
+        {
+          tool: "rename_symbol",
+          rel: "crates/agyrs-mcp/src/cli/rename_symbol.rs",
+          text: getRsFile(path.join(ROOT, "crates", "agyrs-mcp", "src", "cli", "rename_symbol.rs")).raw,
+        },
+        {
+          tool: "code_actions",
+          rel: "crates/agyrs-mcp/src/cli/semantic.rs",
+          text: getRsFile(path.join(ROOT, "crates", "agyrs-mcp", "src", "cli", "semantic.rs")).raw,
+        },
+      ],
+      getRsFile(path.join(ROOT, "crates", "agyrs-app", "src", "supervisor", "protocol.rs")).raw
+    )
+  );
+  const skillDirs = fs
+    .readdirSync(path.join(ROOT, "skills"), { withFileTypes: true })
+    .filter((ent) => ent.isDirectory() && fs.existsSync(path.join(ROOT, "skills", ent.name, "SKILL.md")))
+    .map((ent) => ent.name)
+    .sort();
+  addIssues(
+    checkCodexAndHostProfilesLockstep(
+      rustSsot,
+      {
+        pluginJson: readUtf8(path.join(ROOT, "codex", "plugin.json")),
+        marketplaceJson: readUtf8(path.join(ROOT, "codex", "marketplace.json")),
+        mcpJson: readUtf8(path.join(ROOT, "codex", "mcp.json")),
+        hooksJson: readUtf8(path.join(ROOT, "codex", "hooks.json")),
+        startCmdIn: readUtf8(path.join(ROOT, "codex", "start-mcp.cmd.in")),
+        codexHookPy: readUtf8(path.join(ROOT, "codex", "codex_hook.py")),
+      },
+      readUtf8(path.join(ROOT, "scripts", "prefix-budget.mjs")),
+      readUtf8(path.join(ROOT, "scripts", "sync-codex.ps1")),
+      skillDirs,
+      {
+        syncPluginSrc: readUtf8(path.join(ROOT, "scripts", "sync-plugin.ps1")),
+        verifyInstallSrc: readUtf8(path.join(ROOT, "scripts", "verify-install.mjs")),
+        hooksTemplateJson: readUtf8(path.join(ROOT, "plugin", "hooks.template.json")),
+      }
     )
   );
   const crateRsFiles = [];

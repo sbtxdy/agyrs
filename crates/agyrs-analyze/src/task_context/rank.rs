@@ -581,3 +581,79 @@ pub(super) fn search(context: &mut Context<'_>, files: &[WalkedFile], query: &Qu
     }
     hits
 }
+
+#[cfg(test)]
+mod dictionary_contract_tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn dictionary_entries_are_unique_nonempty_and_compile_for_both_zh_and_en() {
+        let mut seen_phrases = HashSet::new();
+        for (table, entries) in [("ACTIONS", ACTIONS), ("ALIASES", ALIASES)] {
+            for &(phrase, aliases) in entries {
+                assert!(
+                    !phrase.trim().is_empty(),
+                    "{table} contains an empty Chinese phrase"
+                );
+                assert!(
+                    seen_phrases.insert(phrase),
+                    "duplicate Chinese dictionary key across ACTIONS/ALIASES: {phrase}"
+                );
+                let parts: Vec<&str> = aliases.split('|').collect();
+                assert!(
+                    !parts.is_empty() && parts.iter().all(|part| !part.trim().is_empty()),
+                    "{table} entry `{phrase}` has empty alias segment in `{aliases}`"
+                );
+                let parsed_zh = Query::parse(phrase)
+                    .unwrap_or_else(|e| panic!("{table} phrase `{phrase}` failed to parse: {e}"));
+                assert!(
+                    !parsed_zh.terms.is_empty(),
+                    "{table} phrase `{phrase}` produced empty term matcher"
+                );
+                if table == "ACTIONS" {
+                    assert!(
+                        !parsed_zh.actions.is_empty(),
+                        "ACTIONS phrase `{phrase}` must populate query.actions"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounded_terms_behave_symmetrically_across_zh_en_and_mixed_queries() {
+        let valid_lines = [
+            "pub fn port_wait() {}",
+            "struct PortWaiter;",
+            "fn bind_port(wait_ms: u64) {}",
+        ];
+        let decoy_lines = [
+            "pub fn report_import() { async_await(); }",
+            "use crate::export::imported_data;",
+            "fn awaiting_report() {}",
+        ];
+        for query in ["端口等待", "port wait", "port 等待", "端口 wait"] {
+            let parsed = Query::parse(query).expect("parse bounded query");
+            assert!(
+                parsed.terms.len() == 2,
+                "expected 2 terms for `{query}`, got {}",
+                parsed.terms.len()
+            );
+            for line in valid_lines {
+                let hits = parsed.terms.matches(line).iter().count();
+                assert_eq!(
+                    hits, 2,
+                    "query `{query}` should match both terms on `{line}` (matched {hits})"
+                );
+            }
+            for decoy in decoy_lines {
+                let hits = parsed.terms.matches(decoy).iter().count();
+                assert_eq!(
+                    hits, 0,
+                    "query `{query}` must not match decoy substrings on `{decoy}` (matched {hits})"
+                );
+            }
+        }
+    }
+}

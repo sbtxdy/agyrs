@@ -3,6 +3,7 @@ import path from "node:path";
 import {
   ROOT,
   addError,
+  addIssues,
   getRsFile,
   getSrcRsFiles,
   walkFiles,
@@ -312,4 +313,96 @@ export function checkEnforcedNonGoals() {
       }
     }
   }
+
+  // 7. Production code must pass workspace-relative paths (not absolute/canonical/walk-abs paths)
+  //    to `is_test_path` / `test_base`, preventing ancestor `tests/` directories from zeroing scans.
+  for (const crateEnt of fs.readdirSync(allCratesDir, { withFileTypes: true })) {
+    if (!crateEnt.isDirectory()) continue;
+    const srcDir = path.join(allCratesDir, crateEnt.name, "src");
+    if (!fs.existsSync(srcDir)) continue;
+    for (const f of getSrcRsFiles(srcDir)) {
+      if (f.testOnly) continue;
+      addIssues(findAbsPathTestPathViolations(f.rel, getRsFile(f.abs).prodEntries));
+    }
+  }
+}
+
+function extractBalancedParens(text, openParenIdx) {
+  if (text[openParenIdx] !== "(") return null;
+  let depth = 0;
+  for (let i = openParenIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if (ch === "(") depth += 1;
+    else if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return { endIdx: i, inner: text.slice(openParenIdx + 1, i) };
+    }
+  }
+  return null;
+}
+
+function stripSafeRelHelpers(expr) {
+  let out = expr;
+  const helperRe = /\b(?:rel_posix_under|relative_prefix)\s*\(/g;
+  let m;
+  while ((m = helperRe.exec(out)) !== null) {
+    const openIdx = m.index + m[0].length - 1;
+    const balanced = extractBalancedParens(out, openIdx);
+    if (!balanced) break;
+    out = out.slice(0, m.index) + "__REL__" + out.slice(balanced.endIdx + 1);
+    helperRe.lastIndex = m.index + "__REL__".length;
+  }
+  return out;
+}
+
+export function findAbsPathTestPathViolations(rel, prodEntries) {
+  const issues = [];
+  const joined = prodEntries.map((e) => e.codeLine).join("\n");
+  const lineAtOffset = (offset) => {
+    const idx = joined.slice(0, offset).split("\n").length - 1;
+    return prodEntries[idx]?.lineNo ?? 1;
+  };
+
+  // Balanced-paren scan across multiline `is_test_path(...)` / `test_base(...)` calls.
+  const callRe = /\b(?:is_test_path|test_base)\s*\(/g;
+  const absExprRe =
+    /\babs_path\b|\bcanon(?:_[a-z0-9_]+)?\b|\.join\s*\(|\.strip_prefix\s*\([^)]*\)\s*\.unwrap_or\s*\(/;
+  for (const m of joined.matchAll(callRe)) {
+    const openIdx = m.index + m[0].length - 1;
+    const balanced = extractBalancedParens(joined, openIdx);
+    if (!balanced) continue;
+    const scrubbedArg = stripSafeRelHelpers(balanced.inner);
+    if (absExprRe.test(scrubbedArg)) {
+      const lineNo = lineAtOffset(m.index);
+      const snippet = joined.slice(m.index, balanced.endIdx + 1).replace(/\s+/g, " ").trim();
+      issues.push({
+        rule: "NO_ABS_PATH_IN_TEST_PATH_CHECK",
+        location: `${rel}:${lineNo}: ${snippet}`,
+        fix: "Pass a workspace-relative path (e.g. rel_posix_under(...) or walk callback's 2nd `rel` arg) into is_test_path/test_base, never an absolute path.",
+      });
+    }
+  }
+
+  // Also detect `walk_repo_files(..., |p, _| ... is_test_path(p))` for both braced and brace-less closures.
+  const walkCallRe = /\bwalk_repo_files\s*\(/g;
+  for (const m of joined.matchAll(walkCallRe)) {
+    const openIdx = m.index + m[0].length - 1;
+    const balanced = extractBalancedParens(joined, openIdx);
+    if (!balanced) continue;
+    const closureMatch = balanced.inner.match(/\|\s*([A-Za-z_][A-Za-z0-9_]*)\s*,\s*[^|]*\|([\s\S]*)$/);
+    if (!closureMatch) continue;
+    const absParam = closureMatch[1];
+    if (absParam === "_") continue;
+    const body = closureMatch[2];
+    const absUseRe = new RegExp(`\\b(?:is_test_path|test_base)\\s*\\(\\s*&?\\s*${absParam}\\b`);
+    if (absUseRe.test(body)) {
+      const lineNo = lineAtOffset(m.index);
+      issues.push({
+        rule: "NO_ABS_PATH_IN_TEST_PATH_CHECK",
+        location: `${rel}:${lineNo}: walk_repo_files closure passes 1st abs-path parameter '${absParam}' into is_test_path/test_base`,
+        fix: "Use the 2nd relative-path parameter `rel` of walk_repo_files (`is_test_path(Path::new(rel))`).",
+      });
+    }
+  }
+  return issues;
 }

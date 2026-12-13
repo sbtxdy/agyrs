@@ -165,11 +165,21 @@ export function loadRustSsot() {
   const shellEager = shellEagerMatch
     ? [...shellEagerMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
     : [];
-  if (codeEager.length === 0 || shellEager.length === 0) {
+  const appRegistryProd = stripRustLex(
+    extractProdEntries(appRegistrySrc).map((e) => e.rawLine).join("\n"),
+    { maskStrings: false }
+  );
+  const codexEagerMatch = appRegistryProd.match(
+    /if\s+kind\s*==\s*HostKind::Codex\b[\s\S]*?matches!\s*\(\s*name\s*,([\s\S]*?)\)/
+  );
+  const codexEager = codexEagerMatch
+    ? [...codexEagerMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
+    : [];
+  if (codeEager.length === 0 || shellEager.length === 0 || codexEager.length === 0) {
     addError(
       "SSOT_EAGER_PARSE",
-      `Could not parse default_eager code/shell tool sets from ${appRegistryRel}`,
-      `Keep default_eager declarations in ${appRegistryRel} or update scripts/hygiene/contracts.mjs.`
+      `Could not parse default_eager code/shell/codex tool sets from ${appRegistryRel}`,
+      `Keep default_eager and HostKind::Codex eager declarations in ${appRegistryRel} or update scripts/hygiene/contracts.mjs.`
     );
   }
 
@@ -203,6 +213,7 @@ export function loadRustSsot() {
     defaultUnifiedShellTools: defaultUnifiedShellTools ?? [],
     codeEager,
     shellEager,
+    codexEager,
   };
 }
 
@@ -635,5 +646,448 @@ export function checkAppBoolEnvLockstep(envFlagsSrc, prodSources) {
       });
     }
   }
+  return issues;
+}
+
+export function checkIpcAndWriteToolsLockstep(
+  ssot,
+  ipcModSrc,
+  ipcConnSrc,
+  ipcClientSrc,
+  protocolSrc,
+  codeToolsSrc,
+  writeCliSources,
+  supervisorProtoSrc = null
+) {
+  const issues = [];
+  const forwardable = parseRustStringSlice(ipcModSrc ?? "", "IPC_FORWARDABLE_TOOLS");
+  const expectedForwardable = [...ssot.codeTools, ...ssot.ipcOnlyCodeTools];
+  if (!forwardable || forwardable.length === 0) {
+    issues.push({
+      rule: "IPC_FORWARDABLE_LOCKSTEP",
+      location: "crates/agyrs-mcp/src/ipc/mod.rs missing IPC_FORWARDABLE_TOOLS slice",
+      fix: "Keep pub const IPC_FORWARDABLE_TOOLS aligned with TOOL_SPECS + IPC_ONLY_CODE_TOOL_SPECS.",
+    });
+  } else {
+    if (new Set(forwardable).size !== forwardable.length) {
+      issues.push({
+        rule: "IPC_FORWARDABLE_LOCKSTEP",
+        location: "crates/agyrs-mcp/src/ipc/mod.rs IPC_FORWARDABLE_TOOLS contains duplicate tool names",
+        fix: "Remove duplicate entries from IPC_FORWARDABLE_TOOLS.",
+      });
+    }
+    const diff = diffSets(forwardable, expectedForwardable);
+    if (!diff.ok) {
+      issues.push({
+        rule: "IPC_FORWARDABLE_LOCKSTEP",
+        location: `crates/agyrs-mcp/src/ipc/mod.rs IPC_FORWARDABLE_TOOLS disagrees with TOOL_SPECS + IPC_ONLY_CODE_TOOL_SPECS (${formatSetDiff(diff)})`,
+        fix: "Keep IPC_FORWARDABLE_TOOLS in exact lockstep with TOOL_SPECS + IPC_ONLY_CODE_TOOL_SPECS.",
+      });
+    }
+  }
+
+  const expectedDirectWriteTools = ssot.codeWriteTools.filter((name) => name !== "checkpoint");
+  const prodOf = (src) =>
+    stripRustLex(
+      extractProdEntries(src ?? "").map((e) => e.rawLine).join("\n"),
+      { maskStrings: false }
+    );
+  const protoProd = prodOf(protocolSrc);
+  const toolsProd = prodOf(codeToolsSrc);
+  const connProd = prodOf(ipcConnSrc);
+  const clientProd = prodOf(ipcClientSrc);
+
+  const fileWriteMatch = protoProd.match(
+    /\bconst\s+FILE_WRITE_TOOLS\s*:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\];/
+  );
+  const declaredFileWrites = fileWriteMatch
+    ? [...fileWriteMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
+    : [];
+  const fileWriteDiff = diffSets(declaredFileWrites, expectedDirectWriteTools);
+  if (!fileWriteDiff.ok) {
+    issues.push({
+      rule: "WRITE_TOOL_SSOT_LOCKSTEP",
+      location: `crates/agyrs-mcp/src/protocol.rs FILE_WRITE_TOOLS disagrees with TOOL_SPECS direct write tools (${formatSetDiff(fileWriteDiff)})`,
+      fix: "Keep FILE_WRITE_TOOLS in crates/agyrs-mcp/src/protocol.rs aligned with TOOL_SPECS (!read_only && name != checkpoint).",
+    });
+  }
+  if (!/\bfn\s+is_file_write_tool\s*\(/.test(protoProd)) {
+    issues.push({
+      rule: "WRITE_TOOL_SSOT_LOCKSTEP",
+      location: "crates/agyrs-mcp/src/protocol.rs missing single-source helper `is_file_write_tool`",
+      fix: "Expose pub fn is_file_write_tool(name: &str) -> bool backed by FILE_WRITE_TOOLS in protocol.rs.",
+    });
+  }
+
+  // Detect any order-independent hardcoded write-tool match/slice expression outside declared SSOT
+  // definitions (FILE_WRITE_TOOLS / TOOL_SPECS / tool_needs_workspace_roots).
+  const stripExemptWriteBlocks = (prod) => {
+    let cleaned = prod
+      .replace(/\bconst\s+FILE_WRITE_TOOLS\s*:\s*&\[&str\]\s*=\s*&\[[\s\S]*?\];/g, "")
+      .replace(/\bpub\s+const\s+TOOL_SPECS\s*:\s*&\[ToolSpec\]\s*=\s*&\[[\s\S]*?\];/g, "");
+    const rootsFn = cleaned.match(/\bpub\s+fn\s+tool_needs_workspace_roots\b[^{]*\{/);
+    if (rootsFn) {
+      const block = extractBalancedBraceBlock(cleaned, rootsFn.index + rootsFn[0].length - 1);
+      if (block) {
+        cleaned = cleaned.slice(0, rootsFn.index) + cleaned.slice(rootsFn.index + rootsFn[0].length - 1 + block.length);
+      }
+    }
+    return cleaned;
+  };
+  const hasHardcodedWriteList = (prod) => {
+    const cleaned = stripExemptWriteBlocks(prod);
+    const writeSet = new Set(expectedDirectWriteTools);
+    // Check matches!(..., <pat>), slice literals &[...], and match arm patterns before `=>`.
+    const candidateExprs = [
+      ...[...cleaned.matchAll(/\bmatches!\s*\(([\s\S]*?)\)/g)].map((m) => m[1]),
+      ...[...cleaned.matchAll(/&\[([^\]]*)\]/g)].map((m) => m[1]),
+      ...[...cleaned.matchAll(/(?:Some\s*\([^)]*\)|\b(?:apply_edits|rename_symbol|code_actions|checkpoint)\b[^;{}\n]*?)=>/g)].map((m) => m[0]),
+    ];
+    for (const expr of candidateExprs) {
+      const lits = new Set([...expr.matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1]));
+      const writeHits = [...lits].filter((name) => writeSet.has(name));
+      // Allow the intentional 2-tool verify/format schema pair ("apply_edits" + "rename_symbol")
+      // when it does not include "code_actions" or "checkpoint".
+      if (
+        writeHits.length >= 3 ||
+        (writeHits.length >= 2 && (lits.has("code_actions") || lits.has("checkpoint")))
+      ) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  const checkedModules = [
+    ["crates/agyrs-mcp/src/protocol.rs", protoProd],
+    ["crates/agyrs-mcp/src/tools.rs", toolsProd],
+    ["crates/agyrs-mcp/src/ipc/connection.rs", connProd],
+    ["crates/agyrs-mcp/src/ipc/client.rs", clientProd],
+  ];
+  if (supervisorProtoSrc !== null) {
+    checkedModules.push(["crates/agyrs-app/src/supervisor/protocol.rs", prodOf(supervisorProtoSrc)]);
+  }
+  for (const [rel, prod] of checkedModules) {
+    if (!/\bis_file_write_tool\s*\(/.test(prod)) {
+      issues.push({
+        rule: "WRITE_TOOL_SSOT_LOCKSTEP",
+        location: `${rel} does not delegate write-tool gating to is_file_write_tool(...)`,
+        fix: `Use protocol::is_file_write_tool(...) in ${rel} instead of duplicating write-tool name lists.`,
+      });
+    }
+    if (hasHardcodedWriteList(prod)) {
+      issues.push({
+        rule: "WRITE_TOOL_SSOT_LOCKSTEP",
+        location: `${rel} still hardcodes a file-write tool match list`,
+        fix: `Replace hardcoded write-tool match arms or slices in ${rel} with protocol::is_file_write_tool(...).`,
+      });
+    }
+  }
+
+  const coveredTools = new Set();
+  for (const entry of writeCliSources ?? []) {
+    coveredTools.add(entry.tool);
+    const cliProd = prodOf(entry.text);
+    if (!/\bhas_env_write_dir_policy\s*\(/.test(cliProd)) {
+      issues.push({
+        rule: "WRITE_CLI_POLICY_BYPASS",
+        location: `${entry.rel} (${entry.tool}) does not call shared has_env_write_dir_policy() before IPC forwarding`,
+        fix: `Use super::options::has_env_write_dir_policy() in ${entry.rel} so ENV_READ_ONLY_DIRS, ENV_WRITABLE_DIRS, and AGYRS_ALLOW_OUTSIDE_CWD all bypass resident IPC.`,
+      });
+    }
+    if (/\bENV_READ_ONLY_DIRS\b/.test(cliProd)) {
+      issues.push({
+        rule: "WRITE_CLI_POLICY_BYPASS",
+        location: `${entry.rel} duplicates raw ENV_READ_ONLY_DIRS env checks outside has_env_write_dir_policy()`,
+        fix: `Delegate directory policy env checks in ${entry.rel} to super::options::has_env_write_dir_policy().`,
+      });
+    }
+  }
+  const writeCliDiff = diffSets(coveredTools, expectedDirectWriteTools);
+  if (!writeCliDiff.ok) {
+    issues.push({
+      rule: "WRITE_CLI_POLICY_BYPASS",
+      location: `Direct file-write CLI bypass guard coverage disagrees with TOOL_SPECS write tools (${formatSetDiff(writeCliDiff)})`,
+      fix: "Register every non-checkpoint TOOL_SPECS write tool CLI handler in scripts/check-hygiene.mjs and route it through has_env_write_dir_policy().",
+    });
+  }
+  return issues;
+}
+
+export function checkCodexAndHostProfilesLockstep(
+  ssot,
+  codexBundle,
+  prefixBudgetSrc,
+  syncCodexSrc,
+  skillDirs,
+  antigravityBundle = null
+) {
+  const issues = [];
+  const parseJson = (rel, raw) => {
+    try {
+      return JSON.parse(raw ?? "");
+    } catch (err) {
+      issues.push({
+        rule: "CODEX_MANIFEST_LOCKSTEP",
+        location: `${rel} is invalid JSON: ${err.message}`,
+        fix: `Fix JSON syntax in ${rel}.`,
+      });
+      return null;
+    }
+  };
+
+  const pluginJson = parseJson("codex/plugin.json", codexBundle.pluginJson);
+  if (pluginJson) {
+    for (const [label, actual, expected] of [
+      ["name", pluginJson.name, "agyrs"],
+      ["version", pluginJson.version, "__VERSION__"],
+      ["hooks", pluginJson.hooks, "./hooks/hooks.json"],
+      ["skills", pluginJson.skills, "./skills/"],
+      ["mcpServers", pluginJson.mcpServers, "./.mcp.json"],
+      ["interface.logo", pluginJson.interface?.logo, "./assets/logo.svg"],
+    ]) {
+      if (actual !== expected) {
+        issues.push({
+          rule: "CODEX_MANIFEST_LOCKSTEP",
+          location: `codex/plugin.json ${label}=${JSON.stringify(actual)} (expected ${JSON.stringify(expected)})`,
+          fix: `Set ${label} to ${JSON.stringify(expected)} in codex/plugin.json.`,
+        });
+      }
+    }
+  }
+
+  const marketJson = parseJson("codex/marketplace.json", codexBundle.marketplaceJson);
+  if (marketJson) {
+    const first = Array.isArray(marketJson.plugins) && marketJson.plugins.length === 1 ? marketJson.plugins[0] : null;
+    if (
+      marketJson.name !== "agyrs-local" ||
+      !first ||
+      first.name !== "agyrs" ||
+      first.source?.path !== "./plugins/agyrs"
+    ) {
+      issues.push({
+        rule: "CODEX_MANIFEST_LOCKSTEP",
+        location: "codex/marketplace.json does not match single-plugin agyrs-local -> ./plugins/agyrs contract",
+        fix: "Keep codex/marketplace.json aligned with scripts/sync-codex.ps1 expectations.",
+      });
+    }
+  }
+
+  const mcpJson = parseJson("codex/mcp.json", codexBundle.mcpJson);
+  if (mcpJson) {
+    const srv = mcpJson?.mcpServers?.agyrs ?? {};
+    const args = Array.isArray(srv.args) ? srv.args : [];
+    if (!args.includes("bin\\start-mcp.cmd")) {
+      issues.push({
+        rule: "CODEX_MANIFEST_LOCKSTEP",
+        location: `codex/mcp.json args=${JSON.stringify(args)} missing "bin\\\\start-mcp.cmd"`,
+        fix: 'Invoke "bin\\\\start-mcp.cmd" in codex/mcp.json.',
+      });
+    }
+    const env = srv.env ?? {};
+    for (const [key, expected] of [
+      ["AGYRS_HOST_PROFILE", "codex"],
+      ["AGYRS_SHELL_COMPACT_DEFAULT", "1"],
+      ["AGYRS_SHELL_STRUCTURED_CONTENT", "0"],
+      ["AGYRS_SHELL_REQUIRE_CWD", "1"],
+      ["AGYRS_SHELL_SCRUB_ENV", "1"],
+    ]) {
+      if (env[key] !== expected) {
+        issues.push({
+          rule: "CODEX_MANIFEST_LOCKSTEP",
+          location: `codex/mcp.json env.${key}=${JSON.stringify(env[key])} (expected ${JSON.stringify(expected)})`,
+          fix: `Set env.${key} to ${JSON.stringify(expected)} in codex/mcp.json.`,
+        });
+      }
+    }
+  }
+
+  const startCmd = codexBundle.startCmdIn ?? "";
+  for (const token of [
+    "%LOCALAPPDATA%\\agyrs-codex\\ipc",
+    "%LOCALAPPDATA%\\agyrs-codex\\data",
+    "--tools __TOOLS__",
+  ]) {
+    if (!startCmd.includes(token)) {
+      issues.push({
+        rule: "CODEX_MANIFEST_LOCKSTEP",
+        location: `codex/start-mcp.cmd.in missing required token ${JSON.stringify(token)}`,
+        fix: `Preserve ${token} in codex/start-mcp.cmd.in so Codex stays isolated from Antigravity IPC/data.`,
+      });
+    }
+  }
+
+  const hookPy = codexBundle.codexHookPy ?? "";
+  for (const token of [
+    '"agyrs-codex"',
+    '"ipc"',
+    '"data"',
+    'env["AGYRS_HOST_PROFILE"] = "codex"',
+  ]) {
+    if (!hookPy.includes(token)) {
+      issues.push({
+        rule: "CODEX_MANIFEST_LOCKSTEP",
+        location: `codex/codex_hook.py missing required Codex isolation setting ${token}`,
+        fix: `Keep ${token} aligned between codex/start-mcp.cmd.in and codex/codex_hook.py.`,
+      });
+    }
+  }
+
+  const hooksJson = parseJson("codex/hooks.json", codexBundle.hooksJson);
+  if (hooksJson) {
+    const hooksObj = hooksJson.hooks ?? {};
+    for (const ev of ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"]) {
+      const entries = hooksObj[ev];
+      if (!Array.isArray(entries) || entries.length === 0) {
+        issues.push({
+          rule: "CODEX_MANIFEST_LOCKSTEP",
+          location: `codex/hooks.json missing required hook event '${ev}'`,
+          fix: `Register '${ev}' in codex/hooks.json pointing to hooks/codex_hook.py.`,
+        });
+        continue;
+      }
+      if ((ev === "PreToolUse" || ev === "PostToolUse") && entries[0]?.matcher !== "^apply_patch$") {
+        issues.push({
+          rule: "CODEX_MANIFEST_LOCKSTEP",
+          location: `codex/hooks.json ${ev} matcher=${JSON.stringify(entries[0]?.matcher)} (expected "^apply_patch$")`,
+          fix: `Keep matcher "^apply_patch$" for ${ev} in codex/hooks.json.`,
+        });
+      }
+      const cmd = entries[0]?.hooks?.[0]?.command ?? "";
+      if (!cmd.includes("codex_hook.py")) {
+        issues.push({
+          rule: "CODEX_MANIFEST_LOCKSTEP",
+          location: `codex/hooks.json ${ev} command does not invoke codex_hook.py`,
+          fix: `Route ${ev} in codex/hooks.json through hooks/codex_hook.py.`,
+        });
+      }
+    }
+  }
+
+  const budgetText = prefixBudgetSrc ?? "";
+  const budgetCodeEagerMatch = budgetText.match(/\bconst\s+CODE_EAGER\s*=\s*\[([^\]]*)\]/);
+  const budgetCodeEager = budgetCodeEagerMatch
+    ? [...budgetCodeEagerMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
+    : [];
+  const codeEagerDiff = diffSets(budgetCodeEager, ssot.codeEager);
+  if (!codeEagerDiff.ok) {
+    issues.push({
+      rule: "HOST_EAGER_LOCKSTEP",
+      location: `scripts/prefix-budget.mjs CODE_EAGER disagrees with Rust SSOT (${formatSetDiff(codeEagerDiff)})`,
+      fix: "Align CODE_EAGER in scripts/prefix-budget.mjs with crates/agyrs-app/src/registry.rs.",
+    });
+  }
+
+  const budgetCodexEagerMatch = budgetText.match(
+    /name:\s*"codex"[\s\S]*?\beager:\s*\[([^\]]*)\]/
+  );
+  const budgetCodexEager = budgetCodexEagerMatch
+    ? [...budgetCodexEagerMatch[1].matchAll(/"([a-z0-9_]+)"/g)].map((m) => m[1])
+    : [];
+  const codexEagerDiff = diffSets(budgetCodexEager, ssot.codexEager);
+  if (!codexEagerDiff.ok) {
+    issues.push({
+      rule: "HOST_EAGER_LOCKSTEP",
+      location: `scripts/prefix-budget.mjs codex eager tools disagree with Rust SSOT (${formatSetDiff(codexEagerDiff)})`,
+      fix: "Align codex eager list in scripts/prefix-budget.mjs with HostKind::Codex in crates/agyrs-app/src/registry.rs.",
+    });
+  }
+
+  const budgetSkillsMatch = budgetText.match(/\bconst\s+EXPECTED_SKILLS\s*=\s*\[([^\]]*)\]/);
+  const budgetSkills = budgetSkillsMatch
+    ? [...budgetSkillsMatch[1].matchAll(/"([a-z0-9_-]+)"/g)].map((m) => m[1])
+    : [];
+  const budgetSkillsDiff = diffSets(budgetSkills, skillDirs);
+  if (!budgetSkillsDiff.ok) {
+    issues.push({
+      rule: "HOST_SKILLS_LOCKSTEP",
+      location: `scripts/prefix-budget.mjs EXPECTED_SKILLS disagrees with skills/ (${formatSetDiff(budgetSkillsDiff)})`,
+      fix: "Align EXPECTED_SKILLS in scripts/prefix-budget.mjs with skills/*/SKILL.md.",
+    });
+  }
+
+  const syncSkillsMatch = (syncCodexSrc ?? "").match(
+    /foreach\s*\(\s*\$name\s+in\s+@\(([^)]*)\)\s*\)\s*\{[\s\S]{0,200}SKILL\.md/
+  );
+  const syncSkills = syncSkillsMatch
+    ? [...syncSkillsMatch[1].matchAll(/['"]([a-z0-9_-]+)['"]/g)].map((m) => m[1])
+    : [];
+  const syncSkillsDiff = diffSets(syncSkills, skillDirs);
+  if (!syncSkillsDiff.ok) {
+    issues.push({
+      rule: "HOST_SKILLS_LOCKSTEP",
+      location: `scripts/sync-codex.ps1 skill list disagrees with skills/ (${formatSetDiff(syncSkillsDiff)})`,
+      fix: "Align rendered skill list in scripts/sync-codex.ps1 with skills/*/SKILL.md.",
+    });
+  }
+
+  if (antigravityBundle) {
+    const syncPluginMatch = (antigravityBundle.syncPluginSrc ?? "").match(
+      /foreach\s*\(\s*\$name\s+in\s+@\(([^)]*)\)\s*\)\s*\{[\s\S]{0,200}SKILL\.md/
+    );
+    const syncPluginSkills = syncPluginMatch
+      ? [...syncPluginMatch[1].matchAll(/['"]([a-z0-9_-]+)['"]/g)].map((m) => m[1])
+      : [];
+    const syncPluginSkillsDiff = diffSets(syncPluginSkills, skillDirs);
+    if (!syncPluginSkillsDiff.ok) {
+      issues.push({
+        rule: "HOST_SKILLS_LOCKSTEP",
+        location: `scripts/sync-plugin.ps1 skill list disagrees with skills/ (${formatSetDiff(syncPluginSkillsDiff)})`,
+        fix: "Align rendered skill list in scripts/sync-plugin.ps1 with skills/*/SKILL.md.",
+      });
+    }
+
+    const verifyInstallMatch = (antigravityBundle.verifyInstallSrc ?? "").match(
+      /\bconst\s+EXPECTED_SKILL_DIRS\s*=\s*\[([^\]]*)\]/
+    );
+    const verifyInstallSkills = verifyInstallMatch
+      ? [...verifyInstallMatch[1].matchAll(/['"]([a-z0-9_-]+)['"]/g)].map((m) => m[1])
+      : [];
+    const verifyInstallDiff = diffSets(verifyInstallSkills, skillDirs);
+    if (!verifyInstallDiff.ok) {
+      issues.push({
+        rule: "HOST_SKILLS_LOCKSTEP",
+        location: `scripts/verify-install.mjs EXPECTED_SKILL_DIRS disagrees with skills/ (${formatSetDiff(verifyInstallDiff)})`,
+        fix: "Align EXPECTED_SKILL_DIRS in scripts/verify-install.mjs with skills/*/SKILL.md.",
+      });
+    }
+
+    const agyHooks = parseJson("plugin/hooks.template.json", antigravityBundle.hooksTemplateJson);
+    if (agyHooks) {
+      for (const [groupKey, eventKey, expectedSubcmd, expectedMatcher] of [
+        ["agyrs-snapshot", "SessionStart", "session-start", null],
+        ["agyrs-guard", "PreToolUse", "hook-pre-tool", "edit_file|write_file"],
+        ["agyrs-invalidate", "PostToolUse", "hook-post-tool", "edit_file|write_file"],
+        ["agyrs-notice", "PreInvocation", "hook-pre-invocation", null],
+      ]) {
+        const list = agyHooks?.[groupKey]?.[eventKey];
+        if (!Array.isArray(list) || list.length === 0) {
+          issues.push({
+            rule: "ANTIGRAVITY_HOOKS_LOCKSTEP",
+            location: `plugin/hooks.template.json missing ${groupKey}.${eventKey}`,
+            fix: `Keep ${groupKey}.${eventKey} invoking __AGYRS_BIN_CMD__ ${expectedSubcmd} in plugin/hooks.template.json.`,
+          });
+          continue;
+        }
+        const entry = list[0];
+        const cmd = expectedMatcher ? entry?.hooks?.[0]?.command ?? "" : entry?.command ?? "";
+        if (!cmd.includes(`__AGYRS_BIN_CMD__ ${expectedSubcmd}`)) {
+          issues.push({
+            rule: "ANTIGRAVITY_HOOKS_LOCKSTEP",
+            location: `plugin/hooks.template.json ${groupKey}.${eventKey} command=${JSON.stringify(cmd)} missing "__AGYRS_BIN_CMD__ ${expectedSubcmd}"`,
+            fix: `Route ${groupKey}.${eventKey} to "__AGYRS_BIN_CMD__ ${expectedSubcmd}" in plugin/hooks.template.json.`,
+          });
+        }
+        if (expectedMatcher && entry?.matcher !== expectedMatcher) {
+          issues.push({
+            rule: "ANTIGRAVITY_HOOKS_LOCKSTEP",
+            location: `plugin/hooks.template.json ${groupKey}.${eventKey} matcher=${JSON.stringify(entry?.matcher)} (expected ${JSON.stringify(expectedMatcher)})`,
+            fix: `Keep matcher ${JSON.stringify(expectedMatcher)} for ${groupKey}.${eventKey} in plugin/hooks.template.json.`,
+          });
+        }
+      }
+    }
+  }
+
   return issues;
 }

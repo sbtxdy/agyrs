@@ -10,10 +10,12 @@ import {
   parseAnalyzeActions,
   checkAppBoolEnvLockstep,
   checkCliOnlyToolsLockstep,
+  checkCodexAndHostProfilesLockstep,
   checkCrateDependencyBoundaries,
   checkDocDriftPatterns,
   checkEmbeddedHelpAndSchemaDocs,
   checkForbiddenPlanArchiveDirs,
+  checkIpcAndWriteToolsLockstep,
   checkOrphanDocsAndSpecs,
   checkRetiredShellCliDocs,
   checkRootMarkdownAllowlist,
@@ -21,6 +23,7 @@ import {
   checkWorkspaceLibPubExports,
   extractCrateTargets,
   extractProdEntries,
+  findAbsPathTestPathViolations,
   findProdAllowViolations,
   findProdExpectViolations,
   findProdUnwraps,
@@ -917,4 +920,229 @@ test("anti-regrowth guards block plans/archives/specs/changes, unregistered root
   ]);
   assert.equal(retiredShellIssues.length, 4, JSON.stringify(retiredShellIssues));
   assert.ok(retiredShellIssues.every((i) => i.rule === "STALE_EMBEDDED_DOC"));
+});
+
+test("IPC_FORWARDABLE_LOCKSTEP and WRITE_TOOL_SSOT_LOCKSTEP catch missing tools, hardcoded triples, and raw CLI dir-policy bypasses", () => {
+  const ssot = {
+    codeTools: ["batch_search", "apply_edits", "checkpoint", "rename_symbol", "code_actions"],
+    ipcOnlyCodeTools: ["diff_impact", "lsp_status"],
+    codeWriteTools: ["apply_edits", "checkpoint", "rename_symbol", "code_actions"],
+  };
+  const goodIpcMod = `pub const IPC_FORWARDABLE_TOOLS: &[&str] = &[\n  "batch_search", "apply_edits", "checkpoint", "rename_symbol", "code_actions", "diff_impact", "lsp_status",\n];`;
+  const goodProto = `pub(crate) const FILE_WRITE_TOOLS: &[&str] = &["apply_edits", "rename_symbol", "code_actions"];\npub fn is_file_write_tool(name: &str) -> bool { FILE_WRITE_TOOLS.contains(&name) }\nfn run(name: &str) { if is_file_write_tool(name) {} }`;
+  const goodTools = `fn rejected_before_dispatch(name: &str) { if crate::protocol::is_file_write_tool(name) {} }`;
+  const goodConn = `let can_apply = match requested_tool { Some(t) if crate::protocol::is_file_write_tool(t) => true, _ => false };`;
+  const goodClient = `if crate::protocol::is_file_write_tool(req.tool_name) {}`;
+  const goodSupervisor = `let ok = agyrs_mcp::protocol::is_file_write_tool(bare) || bare == "checkpoint";`;
+  const goodCli = [
+    { tool: "apply_edits", rel: "cli/apply.rs", text: "let b = super::options::has_env_write_dir_policy();" },
+    { tool: "rename_symbol", rel: "cli/rename_symbol.rs", text: "let b = super::options::has_env_write_dir_policy();" },
+    { tool: "code_actions", rel: "cli/semantic.rs", text: "let b = !inspect && super::options::has_env_write_dir_policy();" },
+  ];
+  assert.deepEqual(
+    checkIpcAndWriteToolsLockstep(ssot, goodIpcMod, goodConn, goodClient, goodProto, goodTools, goodCli, goodSupervisor),
+    []
+  );
+
+  // Missing tool in IPC_FORWARDABLE_TOOLS
+  const missingIpc = checkIpcAndWriteToolsLockstep(
+    ssot,
+    goodIpcMod.replace('"lsp_status",', ""),
+    goodConn,
+    goodClient,
+    goodProto,
+    goodTools,
+    goodCli,
+    goodSupervisor
+  );
+  assert.ok(
+    missingIpc.some((i) => i.rule === "IPC_FORWARDABLE_LOCKSTEP" && i.location.includes("lsp_status")),
+    JSON.stringify(missingIpc)
+  );
+
+  // Reordered hardcoded write-tool slice or supervisor cancellation drift
+  const reorderedSliceClient = checkIpcAndWriteToolsLockstep(
+    ssot,
+    goodIpcMod,
+    goodConn,
+    `let ok = &["code_actions", "apply_edits", "rename_symbol"].contains(&req.tool_name);`,
+    goodProto,
+    goodTools,
+    goodCli,
+    `let ok = matches!(bare, "apply_edits" | "checkpoint" | "rename_symbol");`
+  );
+  assert.ok(
+    reorderedSliceClient.some((i) => i.rule === "WRITE_TOOL_SSOT_LOCKSTEP" && i.location.includes("client.rs")),
+    JSON.stringify(reorderedSliceClient)
+  );
+  assert.ok(
+    reorderedSliceClient.some((i) => i.rule === "WRITE_TOOL_SSOT_LOCKSTEP" && i.location.includes("supervisor/protocol.rs")),
+    JSON.stringify(reorderedSliceClient)
+  );
+
+  // Hand-rolled ENV_READ_ONLY_DIRS bypass in a write CLI handler
+  const rawBypassCli = checkIpcAndWriteToolsLockstep(
+    ssot,
+    goodIpcMod,
+    goodConn,
+    goodClient,
+    goodProto,
+    goodTools,
+    [
+      goodCli[0],
+      { tool: "rename_symbol", rel: "cli/rename_symbol.rs", text: "let b = std::env::var_os(ENV_READ_ONLY_DIRS).is_some();" },
+      goodCli[2],
+    ],
+    goodSupervisor
+  );
+  assert.ok(
+    rawBypassCli.some((i) => i.rule === "WRITE_CLI_POLICY_BYPASS" && i.location.includes("rename_symbol.rs")),
+    JSON.stringify(rawBypassCli)
+  );
+
+  // Adding a 4th direct write tool without updating FILE_WRITE_TOOLS or registering its CLI bypass check
+  const missingNewWriteCli = checkIpcAndWriteToolsLockstep(
+    { ...ssot, codeWriteTools: [...ssot.codeWriteTools, "format_file"] },
+    goodIpcMod,
+    goodConn,
+    goodClient,
+    goodProto,
+    goodTools,
+    goodCli,
+    goodSupervisor
+  );
+  assert.ok(
+    missingNewWriteCli.some((i) => i.rule === "WRITE_TOOL_SSOT_LOCKSTEP" && i.location.includes("format_file")),
+    JSON.stringify(missingNewWriteCli)
+  );
+  assert.ok(
+    missingNewWriteCli.some((i) => i.rule === "WRITE_CLI_POLICY_BYPASS" && i.location.includes("format_file")),
+    JSON.stringify(missingNewWriteCli)
+  );
+});
+
+test("CODEX_MANIFEST_LOCKSTEP, HOST_EAGER_LOCKSTEP, and HOST_SKILLS_LOCKSTEP catch Codex & Antigravity manifest, env, eager, hook, and skill drift", () => {
+  const realBundle = {
+    pluginJson: fs.readFileSync(path.join(REPO_ROOT, "codex", "plugin.json"), "utf8"),
+    marketplaceJson: fs.readFileSync(path.join(REPO_ROOT, "codex", "marketplace.json"), "utf8"),
+    mcpJson: fs.readFileSync(path.join(REPO_ROOT, "codex", "mcp.json"), "utf8"),
+    hooksJson: fs.readFileSync(path.join(REPO_ROOT, "codex", "hooks.json"), "utf8"),
+    startCmdIn: fs.readFileSync(path.join(REPO_ROOT, "codex", "start-mcp.cmd.in"), "utf8"),
+    codexHookPy: fs.readFileSync(path.join(REPO_ROOT, "codex", "codex_hook.py"), "utf8"),
+  };
+  const realAgyBundle = {
+    syncPluginSrc: fs.readFileSync(path.join(REPO_ROOT, "scripts", "sync-plugin.ps1"), "utf8"),
+    verifyInstallSrc: fs.readFileSync(path.join(REPO_ROOT, "scripts", "verify-install.mjs"), "utf8"),
+    hooksTemplateJson: fs.readFileSync(path.join(REPO_ROOT, "plugin", "hooks.template.json"), "utf8"),
+  };
+  const realBudget = fs.readFileSync(path.join(REPO_ROOT, "scripts", "prefix-budget.mjs"), "utf8");
+  const realSyncCodex = fs.readFileSync(path.join(REPO_ROOT, "scripts", "sync-codex.ps1"), "utf8");
+  const ssot = {
+    codeEager: ["batch_search", "apply_edits", "quick_outline", "read_slices"],
+    codexEager: ["batch_search", "read_slices", "exec"],
+  };
+  const skills = ["agyrs-code-intel", "agyrs-edit-shell"];
+
+  assert.deepEqual(
+    checkCodexAndHostProfilesLockstep(ssot, realBundle, realBudget, realSyncCodex, skills, realAgyBundle),
+    []
+  );
+
+  // Drifted Codex env & hook isolation path
+  const badMcp = realBundle.mcpJson.replace('"AGYRS_SHELL_SCRUB_ENV": "1"', '"AGYRS_SHELL_SCRUB_ENV": "0"');
+  const badHookPy = realBundle.codexHookPy.replace('"agyrs-codex"', '"agyrs"');
+  const manifestIssues = checkCodexAndHostProfilesLockstep(
+    ssot,
+    { ...realBundle, mcpJson: badMcp, codexHookPy: badHookPy },
+    realBudget,
+    realSyncCodex,
+    skills,
+    realAgyBundle
+  );
+  assert.ok(
+    manifestIssues.some((i) => i.rule === "CODEX_MANIFEST_LOCKSTEP" && i.location.includes("AGYRS_SHELL_SCRUB_ENV")),
+    JSON.stringify(manifestIssues)
+  );
+  assert.ok(
+    manifestIssues.some((i) => i.rule === "CODEX_MANIFEST_LOCKSTEP" && i.location.includes("codex_hook.py")),
+    JSON.stringify(manifestIssues)
+  );
+
+  // Drifted Codex eager list in prefix-budget.mjs
+  const badBudget = realBudget.replace(
+    'eager: ["batch_search", "exec", "read_slices"]',
+    'eager: ["batch_search", "exec"]'
+  );
+  const eagerIssues = checkCodexAndHostProfilesLockstep(
+    ssot,
+    realBundle,
+    badBudget,
+    realSyncCodex,
+    skills,
+    realAgyBundle
+  );
+  assert.ok(
+    eagerIssues.some((i) => i.rule === "HOST_EAGER_LOCKSTEP" && i.location.includes("read_slices")),
+    JSON.stringify(eagerIssues)
+  );
+
+  // Extra skill directory not wired into sync-codex.ps1, sync-plugin.ps1, verify-install.mjs, or prefix-budget.mjs
+  const skillIssues = checkCodexAndHostProfilesLockstep(
+    ssot,
+    realBundle,
+    realBudget,
+    realSyncCodex,
+    [...skills, "agyrs-extra"],
+    realAgyBundle
+  );
+  assert.equal(
+    skillIssues.filter((i) => i.rule === "HOST_SKILLS_LOCKSTEP").length,
+    4,
+    JSON.stringify(skillIssues)
+  );
+
+  // Drifted Antigravity hooks template matcher
+  const badAgyHooks = realAgyBundle.hooksTemplateJson.replace('"edit_file|write_file"', '"edit_file"');
+  const agyHookIssues = checkCodexAndHostProfilesLockstep(
+    ssot,
+    realBundle,
+    realBudget,
+    realSyncCodex,
+    skills,
+    { ...realAgyBundle, hooksTemplateJson: badAgyHooks }
+  );
+  assert.ok(
+    agyHookIssues.some((i) => i.rule === "ANTIGRAVITY_HOOKS_LOCKSTEP" && i.location.includes("PreToolUse")),
+    JSON.stringify(agyHookIssues)
+  );
+});
+
+test("NO_ABS_PATH_IN_TEST_PATH_CHECK blocks multiline abs paths and braceless walk closures without false-positiving on rel_posix_under", () => {
+  const goodSrc = [
+    "fn check(rel: &str, canon_root: &Path, p: &Path) -> bool {",
+    "    let _ = walk_repo_files(canon_root, root, 1, dl, |p, rel| !is_test_path(Path::new(rel)));",
+    "    let _ = is_test_path(Path::new(rel_posix_under(canon_root, p).as_deref().unwrap_or(\"\")));",
+    "    is_test_path(Path::new(rel))",
+    "}",
+  ].join("\n");
+  assert.deepEqual(
+    findAbsPathTestPathViolations("crates/demo/src/lib.rs", extractProdEntries(goodSrc)),
+    []
+  );
+
+  const badSrc = [
+    "fn bad(abs_path: &Path, root: &Path) {",
+    "    let _ = is_test_path(",
+    "        abs_path,",
+    "    );",
+    "    let _ = is_test_path(path.strip_prefix(root).unwrap_or(path));",
+    "    let _ = walk_repo_files(canon, root, 1, dl, |p, _| !is_test_path(p));",
+    "    let _ = walk_repo_files(canon, root, 1, dl, |q, _| {",
+    "        is_dep_graph_source_path(q) && !is_test_path(q)",
+    "    });",
+    "}",
+  ].join("\n");
+  const issues = findAbsPathTestPathViolations("crates/demo/src/bad.rs", extractProdEntries(badSrc));
+  assert.equal(issues.length, 4, JSON.stringify(issues));
+  assert.ok(issues.every((i) => i.rule === "NO_ABS_PATH_IN_TEST_PATH_CHECK"));
 });
