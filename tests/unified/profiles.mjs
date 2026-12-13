@@ -104,6 +104,50 @@ test('Codex dense pages preserve every line across the wire limit', options, asy
   assert.deepEqual(seen, lines)
 })
 
+test('Codex replays spilled search pages and next_results without losing or repeating hits', options, async t => {
+  const limit = 4096
+  const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_MAX_INLINE_BYTES: String(limit) }, 'codex')
+  const path = 'dense.rs'
+  const lines = Array.from({ length: 96 }, (_, i) =>
+    `pub fn search_item_${i}() -> &'static str { "中文 🐾 C:\\\\src\\\\quoted\\\\example.rs" }`,
+  )
+  writeFileSync(join(dir, path), lines.join('\n') + '\n')
+  const seen = []
+  async function read({ tool, arguments: args }) {
+    const id = client.nextId
+    const result = await call(client, tool, { cwd: dir, ...args })
+    assert.equal(result.isError, false, text(result))
+    assert.ok(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result })) <= limit)
+    const page = result.structuredContent
+    // A spill read prefixes each search row with its line number in the spill file.
+    for (const [, number, code] of page.text.matchAll(/^(?:\d+:)?[ \t]*(\d+): (.+)$/gmu)) {
+      assert.equal(Number(number), seen.length + 1)
+      seen.push(code)
+    }
+    return page
+  }
+
+  let search = {
+    tool: 'batch_search',
+    arguments: { max_chars: 700, queries: [{ type: 'text', path, pattern: 'search_item_', max_results: 40 }] },
+  }
+  for (const end of [40, 80, 96]) {
+    assert.equal(search.tool, 'batch_search')
+    let page = await read(search)
+    search = page.next_results?.cursor
+    assert.equal(page.complete, false)
+    while (!page.complete) {
+      assert.equal(page.cursor.tool, 'read_slices')
+      const previous = seen.length
+      page = await read(page.cursor)
+      assert.ok(seen.length > previous, 'spill cursor must advance')
+    }
+    assert.equal(seen.length, end)
+  }
+  assert.equal(search, undefined)
+  assert.deepEqual(seen, lines)
+})
+
 test('explicit host, budget, eager and code permissions take precedence over client identity', options, async t => {
   const { client, dir } = await connect(t, ['--profile', 'code', '--eager-tools', 'analyze'], tmpdir(), {
     AGYRS_HOST_PROFILE: 'generic', AGYRS_MAX_INLINE_BYTES: '4096',

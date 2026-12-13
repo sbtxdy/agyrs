@@ -181,8 +181,8 @@ impl TrailingWsMap {
     }
 }
 
-fn is_ascii_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+pub(super) fn is_ident_char(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
 }
 
 fn strip_trailing_ws_text(text: &str) -> String {
@@ -202,37 +202,26 @@ pub(crate) fn match_trailing_ws_fallback(
         return None;
     }
 
-    // When trailing whitespace was stripped from the final line of `norm_target`,
-    // only accept hits whose stripped end aligns with a line end / EOF (and whose
-    // single-line identifier start does not split an identifier mid-word).
     let target_trimmed_end = ctx.norm_target.ends_with([' ', '\t']);
     let leading_blank = tw_target.starts_with('\n') && ctx.norm_target.starts_with([' ', '\t']);
     let trailing_blank = tw_target.ends_with('\n') && target_trimmed_end;
     let map_hit =
         |hit| tw_mapped.map_span(hit, hit + tw_target.len(), leading_blank, trailing_blank);
-    let single_line_word_start = target_trimmed_end
-        && !tw_target.contains('\n')
-        && tw_target
-            .as_bytes()
-            .first()
-            .is_some_and(|&b| is_ascii_word_byte(b));
+    // Whitespace can differ on an earlier line even when the last line is exact.
+    let starts_ident = tw_target.chars().next().is_some_and(is_ident_char);
     let is_valid_hit = |hit: usize| -> bool {
         if leading_blank && hit > 0 && tw_mapped.norm.as_bytes()[hit - 1] != b'\n' {
             return false;
         }
-        if !target_trimmed_end {
-            return true;
-        }
-        if !tw_mapped.ends_at_line_end(hit + tw_target.len()) {
-            return false;
-        }
-        if single_line_word_start
-            && hit > 0
-            && is_ascii_word_byte(tw_mapped.norm.as_bytes()[hit - 1])
+        if starts_ident
+            && tw_mapped.norm[..hit]
+                .chars()
+                .next_back()
+                .is_some_and(is_ident_char)
         {
             return false;
         }
-        true
+        !target_trimmed_end || tw_mapped.ends_at_line_end(hit + tw_target.len())
     };
     let next_char_step = |pos: usize| -> usize {
         tw_mapped.norm[pos..]

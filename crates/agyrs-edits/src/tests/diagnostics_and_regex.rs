@@ -721,6 +721,47 @@ async fn out_of_range_whitespace_mismatch_shows_nearby_lines_around_actual_hit()
 }
 
 #[tokio::test]
+async fn multiline_trailing_ws_fallback_skips_identifier_suffixes() {
+    let dir = TestDir::new("tw-multiline-boundary");
+    let file = dir.path().join("sample.txt");
+    let apply = |target: &str, replace_all: bool| {
+        run_apply_edits(
+            json!({"edits": [{
+                "path": "sample.txt", "target": target, "replacement": "new",
+                "replace_all": replace_all
+            }]}),
+            dir.path(),
+            default_cfg(),
+        )
+    };
+
+    for (source, target) in [
+        ("tw_spans\n    .into_iter()\n", "spans\t\n    .into_iter()"),
+        ("变量名\nnext\n", "名\nnext "),
+    ] {
+        fs::write(&file, source).unwrap();
+        let out = apply(target, false).await;
+        assert!(
+            out.is_error && out.text.contains("target text not found"),
+            "{}",
+            out.text
+        );
+        assert_eq!(fs::read(&file).unwrap(), source.as_bytes());
+    }
+
+    for replace_all in [false, true] {
+        fs::write(&file, "header\nr  \n\t\n    neighbor\n").unwrap();
+        let out = apply("r\t\n\t", replace_all).await;
+        assert!(
+            !out.is_error && out.text.contains("trailing-ws normalized"),
+            "{}",
+            out.text
+        );
+        assert_eq!(fs::read(&file).unwrap(), b"header\nnew\n    neighbor\n");
+    }
+}
+
+#[tokio::test]
 async fn trailing_ws_fallback_rejects_mid_line_identifier_prefix_match() {
     let dir = TestDir::new("tw-word-boundary");
 

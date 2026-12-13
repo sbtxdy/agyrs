@@ -951,6 +951,7 @@ mod tests {
     #[test]
     fn max_chars_raises_default_max_bytes_unless_max_bytes_is_explicit() {
         let mut implicit = super::CommonCliFlags::new();
+        let baseline = implicit.max_bytes;
         let args = vec_s(&["--max-chars", "20000"]);
         let mut idx = 0;
         assert!(
@@ -958,7 +959,10 @@ mod tests {
                 .try_parse_flag("--max-chars", None, &args, &mut idx, true, false)
                 .expect("parse max-chars")
         );
-        assert_eq!(implicit.runtime_config().inline_max_bytes, 20_000);
+        assert_eq!(
+            implicit.runtime_config().inline_max_bytes,
+            baseline.max(20_000)
+        );
 
         let mut explicit = super::CommonCliFlags::new();
         let args2 = vec_s(&["--max-chars", "20000", "--max-bytes", "12000"]);
@@ -982,8 +986,12 @@ mod tests {
         payload.insert("max_chars".to_string(), json!(20_000));
 
         let mut implicit = super::CommonCliFlags::new();
+        let baseline = implicit.max_bytes;
         implicit.raise_default_max_bytes_for_json_max_chars(&payload);
-        assert_eq!(implicit.runtime_config().inline_max_bytes, 20_000);
+        assert_eq!(
+            implicit.runtime_config().inline_max_bytes,
+            baseline.max(20_000)
+        );
 
         let mut explicit_bytes = super::CommonCliFlags::new();
         let bytes_args = vec_s(&["--max-bytes", "9800"]);
@@ -1008,7 +1016,7 @@ mod tests {
         explicit_chars.raise_default_max_bytes_for_json_max_chars(&payload);
         assert_eq!(
             explicit_chars.runtime_config().inline_max_bytes,
-            baseline_chars
+            baseline_chars.max(4_000)
         );
 
         for bad in [

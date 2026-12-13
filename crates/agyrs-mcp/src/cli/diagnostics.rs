@@ -204,7 +204,10 @@ mod tests {
             panic!("expected Ready");
         };
         assert_eq!(from_json.payload.get("max_chars"), Some(&json!(18000)));
-        assert_eq!(from_json.cfg.inline_max_bytes, 18_000);
+        assert_eq!(
+            from_json.cfg.inline_max_bytes,
+            resolve_inline_max_bytes(None).max(18_000)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
