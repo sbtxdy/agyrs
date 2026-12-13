@@ -3071,13 +3071,33 @@ async fn disabled_job_wait_executes_synchronously_without_handoff_and_preserves_
         ..ExecutionServiceConfig::default()
     });
 
-    // 1. Even with tiny foreground_wait_ms, !job_wait waits synchronously and returns no job_id.
+    // 1. Reject full-profile options before launch. The synchronous limit itself is valid.
+    for (wait, timeout, field) in [
+        (Some(25), None, "foreground_wait_ms"),
+        (None, Some(240_000), "timeout_ms"),
+    ] {
+        let error = svc
+            .execute(
+                ExecuteRequest {
+                    command: "echo unexpected > launched.txt".into(),
+                    foreground_wait_ms: wait,
+                    timeout_ms: timeout,
+                    ..ExecuteRequest::default()
+                },
+                CancellationToken::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(error.contains(field), "{error}");
+    }
+    assert!(!dir.join("launched.txt").exists());
     let ok_res = svc
         .execute(
             ExecuteRequest {
                 command: "sleep 0.35; echo sync_done".to_string(),
-                foreground_wait_ms: Some(25),
-                timeout_ms: Some(240_000),
+                timeout_ms: Some(crate::shared::limits::FOREGROUND_MS),
                 ..ExecuteRequest::default()
             },
             CancellationToken::new(),
@@ -3089,7 +3109,6 @@ async fn disabled_job_wait_executes_synchronously_without_handoff_and_preserves_
     assert_eq!(ok_res["exit_code"], 0, "{ok_res}");
     assert_eq!(ok_res["still_running"], false, "{ok_res}");
     assert_eq!(ok_res["timeout_ms"], crate::shared::limits::FOREGROUND_MS);
-    assert!(ok_res["warnings"].to_string().contains("timeout_ms"));
     assert!(ok_res.get("job_id").is_none(), "{ok_res}");
     assert!(
         ok_res["stdout"]
@@ -3103,7 +3122,6 @@ async fn disabled_job_wait_executes_synchronously_without_handoff_and_preserves_
         .execute(
             ExecuteRequest {
                 command: "sleep 10".to_string(),
-                foreground_wait_ms: Some(50),
                 timeout_ms: Some(1_000),
                 ..ExecuteRequest::default()
             },
@@ -3122,7 +3140,6 @@ async fn disabled_job_wait_executes_synchronously_without_handoff_and_preserves_
     let batch = svc
         .execute_batch(
             crate::session::BatchRequest {
-                foreground_wait_ms: Some(300),
                 commands: vec![
                     BatchCommandItem {
                         id: Some("s1".to_string()),

@@ -40,6 +40,11 @@ impl VerifyResult {
 }
 
 pub trait VerifyRunner: Send + Sync {
+    /// Only a session with a reachable job_wait can return an unfinished verification.
+    fn can_handoff(&self) -> bool {
+        false
+    }
+
     /// Return after subprocess cleanup so the caller can safely restore committed files.
     fn run<'a>(
         &'a self,
@@ -114,6 +119,22 @@ pub fn check_execution_permission(
         } else {
             crate::types::VerifyStatus::NotRun
         },
+    ))
+}
+
+pub fn check_verify_handoff(
+    verify: Option<&crate::VerifySpec>,
+    dry_run: bool,
+    can_handoff: bool,
+) -> Option<agyrs_core::ToolOutput> {
+    if dry_run || can_handoff || verify?.foreground_wait_ms.is_none() {
+        return None;
+    }
+    Some(crate::without_edits(
+        agyrs_core::ToolOutput::err(
+            "verify_foreground_wait_ms requires job_wait. Omit it for synchronous verification. [effects: none]",
+        ),
+        true,
     ))
 }
 

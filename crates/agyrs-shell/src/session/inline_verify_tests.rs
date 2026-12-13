@@ -111,7 +111,7 @@ async fn verify_handoff_owns_the_same_process_and_preserves_the_hard_deadline() 
 }
 
 #[tokio::test]
-async fn verify_foreground_wait_without_job_wait_keeps_the_result_inline() {
+async fn verify_without_job_wait_rejects_handoff_and_runs_synchronous_checks() {
     let dir = std::env::temp_dir().join(format!("agyrs-verify-limited-{}", Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let svc = ExecutionService::with_config(ExecutionServiceConfig {
@@ -119,13 +119,26 @@ async fn verify_foreground_wait_without_job_wait_keeps_the_result_inline() {
         reachable_exits: Some(ReachableExits::cli_only()),
         ..Default::default()
     });
+    let mut invalid = request(
+        &dir,
+        "echo unexpected > launched.txt",
+        Duration::from_secs(15),
+    );
+    invalid.foreground_wait_ms = Some(1);
+    let denied = svc
+        .execute_inline_verify(invalid, CancellationToken::new())
+        .await;
+    assert!(denied.error.unwrap().contains("requires job_wait"));
+    assert!(denied.job_id.is_none() && denied.exit_code.is_none());
+    assert!(!dir.join("launched.txt").exists());
+    assert_no_retained_handles(&svc);
+
     let mut req = request(
         &dir,
         "import time; time.sleep(.1); print('inline')",
         Duration::from_secs(15),
     );
     req.runtime = Some(Runtime::Python);
-    req.foreground_wait_ms = Some(1);
     let result = svc
         .execute_inline_verify(req, CancellationToken::new())
         .await;

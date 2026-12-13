@@ -211,6 +211,10 @@ async fn lock_owners_with_execution(
 }
 
 impl EditSessionBackend for WindowsEditBackend {
+    fn can_handoff(&self) -> bool {
+        self.execution.can_handoff()
+    }
+
     fn run_verify<'a>(
         &'a self,
         req: VerifyRequest<'a>,

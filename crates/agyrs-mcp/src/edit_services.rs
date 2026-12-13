@@ -15,6 +15,10 @@ use tokio_util::sync::CancellationToken;
 /// Platform/session backend injected by host crates (such as `agyrs-app` on Windows)
 /// without coupling `agyrs-mcp` to terminal or Win32 crates.
 pub trait EditSessionBackend: Send + Sync {
+    fn can_handoff(&self) -> bool {
+        false
+    }
+
     fn run_verify<'a>(
         &'a self,
         req: agyrs_edits::VerifyRequest<'a>,
@@ -44,6 +48,10 @@ impl agyrs_edits::LockDiagnostics for BoundBackend {
 }
 
 impl agyrs_edits::VerifyRunner for BoundBackend {
+    fn can_handoff(&self) -> bool {
+        self.backend.can_handoff()
+    }
+
     fn run<'a>(
         &'a self,
         req: agyrs_edits::VerifyRequest<'a>,
@@ -92,6 +100,12 @@ impl EditServices {
 
     pub fn command_execution_allowed(&self) -> bool {
         self.command_execution_allowed
+    }
+
+    pub(crate) fn can_handoff(&self) -> bool {
+        self.backend
+            .as_ref()
+            .is_some_and(|b| b.backend.can_handoff())
     }
 
     fn bindings<'a>(

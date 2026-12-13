@@ -1,7 +1,9 @@
 use crate::edit_services::EditServices;
 use crate::protocol::{RegisteredTool, ToolCallOverrides};
 use crate::roots::extract_abs_targets_for_tool;
-use crate::schema::{s_str, tool_annotations, tool_annotations_with_open_world};
+use crate::schema::{
+    s_bool, s_enum, s_int, s_str, s_str_array, tool_annotations, tool_annotations_with_open_world,
+};
 use agyrs_analyze::{
     MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_PACK_FILES, MAX_REFS_RESULTS,
     MAX_REPO_MAP_FILES, MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES,
@@ -60,6 +62,15 @@ impl ToolSpec {
         inline_max_bytes: usize,
         command_execution_allowed: bool,
     ) -> Value {
+        self.build_definition_with_capabilities(inline_max_bytes, command_execution_allowed, true)
+    }
+
+    pub fn build_definition_with_capabilities(
+        &self,
+        inline_max_bytes: usize,
+        command_execution_allowed: bool,
+        can_handoff: bool,
+    ) -> Value {
         let mut def = (self.build_definition)(inline_max_bytes);
         if matches!(self.name, "apply_edits" | "rename_symbol") {
             def["annotations"]["openWorldHint"] = Value::Bool(command_execution_allowed);
@@ -73,41 +84,15 @@ impl ToolSpec {
                     .as_object_mut()
                     .expect("edit tool schema properties")
                     .retain(|name, _| name != "format" && !name.contains("verify"));
+            } else if !can_handoff {
+                def["inputSchema"]["properties"]
+                    .as_object_mut()
+                    .expect("edit tool schema properties")
+                    .remove("verify_foreground_wait_ms");
             }
         }
         def
     }
-}
-
-fn s_bool(desc: impl Into<String>) -> Value {
-    json!({ "type": "boolean", "description": desc.into() })
-}
-
-fn s_enum(vals: &[&str], desc: impl Into<String>) -> Value {
-    json!({ "type": "string", "enum": vals, "description": desc.into() })
-}
-
-fn s_int(min: usize, max: Option<usize>, desc: impl Into<String>) -> Value {
-    let mut obj = Map::new();
-    obj.insert("type".to_string(), json!("integer"));
-    obj.insert("minimum".to_string(), json!(min));
-    if let Some(m) = max {
-        obj.insert("maximum".to_string(), json!(m));
-    }
-    obj.insert("description".to_string(), json!(desc.into()));
-    Value::Object(obj)
-}
-
-fn s_str_array(min: Option<usize>, max: usize, desc: impl Into<String>) -> Value {
-    let mut obj = Map::new();
-    obj.insert("type".to_string(), json!("array"));
-    if let Some(m) = min {
-        obj.insert("minItems".to_string(), json!(m));
-    }
-    obj.insert("maxItems".to_string(), json!(max));
-    obj.insert("items".to_string(), json!({ "type": "string" }));
-    obj.insert("description".to_string(), json!(desc.into()));
-    Value::Object(obj)
 }
 
 async fn dispatch_tool(
@@ -992,9 +977,10 @@ pub fn register_tools_with_services(
         .map(|spec| {
             build_registered_tool(
                 spec.name,
-                spec.build_definition_for(
+                spec.build_definition_with_capabilities(
                     host.for_tool(spec.name).inline_max_bytes,
                     command_execution_allowed,
+                    env.edits.can_handoff(),
                 ),
                 spec.extract_absolute_targets,
                 &env,

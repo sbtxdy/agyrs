@@ -225,6 +225,9 @@ impl ExecutionService {
         decode: PreviewDecoder,
         audit_tool: &'static str,
     ) -> InlineVerifyOutput {
+        if req.foreground_wait_ms.is_some() && !self.can_handoff() {
+            return InlineVerifyOutput::failure("verify_foreground_wait_ms requires job_wait.");
+        }
         let operation = cancel.child_token();
         let _cancel_on_drop = operation.clone().drop_guard();
         let service = Arc::clone(self);
@@ -393,11 +396,7 @@ impl ExecutionService {
 
         // Ownership moves to the registry before the foreground tracking slot is released.
         // If the background quota is full, keep waiting on the original process and deadline.
-        let handoff_allowed = self.can_handoff();
-        let foreground_wait = req
-            .foreground_wait_ms
-            .filter(|_| handoff_allowed)
-            .map(Duration::from_millis);
+        let foreground_wait = req.foreground_wait_ms.map(Duration::from_millis);
         let handoff_at = foreground_wait.map(|wait| tokio::time::Instant::now() + wait);
         let mut registration = foreground_wait.map(|_| JobRegistration {
             mode: JobMode::Background,

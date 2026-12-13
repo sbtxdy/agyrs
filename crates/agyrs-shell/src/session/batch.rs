@@ -550,11 +550,7 @@ pub(crate) async fn run_batch_with_ctx(
         allow_roots,
     } = ctx;
     let started = Instant::now();
-    let effective_budget_ms = req
-        .foreground_wait_ms
-        .filter(|_| service.can_handoff())
-        .unwrap_or(FOREGROUND_MS)
-        .min(FOREGROUND_MS);
+    let effective_budget_ms = req.foreground_wait_ms.unwrap_or(FOREGROUND_MS);
     let batch_deadline = started + Duration::from_millis(effective_budget_ms);
     let worker_count = req
         .concurrency

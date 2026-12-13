@@ -572,6 +572,18 @@ pub fn tool_definition_for(name: &str, filter: &ToolFilter) -> Option<Value> {
         }
     }
     if !filter.is_enabled("log_read") {
+        if matches!(name, "exec" | "exec_batch") {
+            let props = &mut tool["inputSchema"]["properties"];
+            let options = &mut props["options"]["properties"];
+            options["verify_compact"]["description"] =
+                json!("Compact build/test summary + first error (excludes filter_regex/tail_*).");
+            options["digest"]["description"] =
+                json!("JSON/CSV/text summary (excludes verify_compact/filter_regex/tail_*).");
+            if name == "exec_batch" {
+                props["omit_passing_output"]["description"] =
+                    json!("Omit output on passing items.");
+            }
+        }
         match name {
             "exec" if filter.is_enabled("job_wait") => {
                 tool["description"] = json!(
@@ -672,6 +684,7 @@ mod tests {
                 let wire = def.to_string();
                 if !filter.is_enabled("log_read") {
                     assert!(!wire.contains("log_read"), "{wire}");
+                    assert!(!wire.contains("log_id"), "{wire}");
                 }
                 if !matches!(def["name"].as_str(), Some("exec" | "exec_batch")) {
                     continue;

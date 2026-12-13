@@ -48,6 +48,23 @@ use uuid::Uuid;
 // the `KILL_ON_JOB_CLOSE` handle while the current process is still running.
 static OUTER_SERVER_JOB: OnceLock<Option<ServerJob>> = OnceLock::new();
 
+fn validate_synchronous_limits(
+    foreground_wait_ms: Option<u64>,
+    timeout_ms: Option<u64>,
+) -> Result<(), String> {
+    if foreground_wait_ms.is_some() {
+        return Err(
+            "foreground_wait_ms requires job_wait. Omit it for synchronous execution.".into(),
+        );
+    }
+    if timeout_ms.is_some_and(|ms| ms > FOREGROUND_MS) {
+        return Err(format!(
+            "timeout_ms must be at most {FOREGROUND_MS} without job_wait."
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn ensure_server_job_attached() {
     let _ = OUTER_SERVER_JOB.get_or_init(|| {
         suppress_wer_dialogs();
@@ -387,6 +404,9 @@ impl ExecutionService {
     ) -> Result<Value, String> {
         let validated = validate_execute_request(&req)?;
         let one_shot = req.one_shot || self.one_shot_default;
+        if !one_shot && !req.effective_background() && !self.can_handoff() {
+            validate_synchronous_limits(req.foreground_wait_ms, req.timeout_ms)?;
+        }
         let call = CallCtx {
             cancel,
             heartbeat,
@@ -432,6 +452,13 @@ impl ExecutionService {
         allow_roots: bool,
     ) -> Result<Value, String> {
         let items = prepare_batch_items(&req)?;
+        if !self.can_handoff() {
+            validate_synchronous_limits(req.foreground_wait_ms, req.timeout_ms)?;
+            for (index, command) in req.commands.iter().enumerate() {
+                validate_synchronous_limits(None, command.timeout_ms)
+                    .map_err(|error| format!("commands[{index}]: {error}"))?;
+            }
+        }
         Ok(run_batch_with_ctx(
             self,
             &req,
@@ -494,20 +521,12 @@ impl ExecutionService {
         {
             return fail_fast_not_started_result();
         }
-        // Older clients may still send the full-profile timeout. Apply the synchronous cap
-        // before admission so queue errors, process timers and returned timings all agree.
-        let timeout_ms =
-            if run_in_background || fg_opts.one_shot || fg_opts.reachable_exits.job_wait {
-                req.timeout_ms
-            } else {
-                req.timeout_ms.map(|ms| ms.min(FOREGROUND_MS))
-            };
         let admit_req = AdmissionRequest {
             command: req.command.clone(),
             native_args: req.native_args.clone(),
             runtime: req.shell,
             cwd: req.cwd.clone(),
-            timeout_ms,
+            timeout_ms: req.timeout_ms,
             run_in_background,
             audit_id: new_audit_id(),
             batch_deadline: fg_opts.batch_deadline,
@@ -533,7 +552,7 @@ impl ExecutionService {
                 self.shutdown.clone(),
             )) => res,
         };
-        let mut admitted = match admit_outcome {
+        let admitted = match admit_outcome {
             AdmissionOutcome::Admitted(a) => a,
             AdmissionOutcome::Rejected(val) => {
                 return BatchItemExecResult {
@@ -545,11 +564,6 @@ impl ExecutionService {
             }
         };
 
-        if timeout_ms != req.timeout_ms {
-            admitted.warnings.push(format!(
-                "Synchronous execution capped timeout_ms at {FOREGROUND_MS}."
-            ));
-        }
         if self.shutdown.is_cancelled() {
             let out = ExecOutcome::server_closed(
                 &admitted.audit_id,
@@ -614,7 +628,7 @@ impl ExecutionService {
         )
     }
 
-    pub(super) fn can_handoff(&self) -> bool {
+    pub fn can_handoff(&self) -> bool {
         !self.one_shot_default && self.reachable_exits.job_wait
     }
 

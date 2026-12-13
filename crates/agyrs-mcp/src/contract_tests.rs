@@ -25,6 +25,13 @@ fn registered_schema_by_name(name: &str) -> Value {
     tool.definition["inputSchema"].clone()
 }
 
+// The CLI and validator cover the union of fields across host capabilities.
+fn full_edit_schema(name: &str) -> Value {
+    let spec = TOOL_SPECS.iter().find(|spec| spec.name == name).unwrap();
+    let mut schema = spec.build_definition_for(DEFAULT_INLINE_MAX_BYTES, true);
+    schema["inputSchema"].take()
+}
+
 fn schema_property_keys(schema: &Value) -> BTreeSet<String> {
     schema["properties"]
         .as_object()
@@ -327,7 +334,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
         ],
     );
 
-    let edits = registered_schema_by_name("apply_edits");
+    let edits = full_edit_schema("apply_edits");
     assert_schema_props_documented_in_help(
         "apply_edits",
         "apply",
@@ -448,7 +455,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("session_id", "--session-id"),
         ],
     );
-    let rename = registered_schema_by_name("rename_symbol");
+    let rename = full_edit_schema("rename_symbol");
     assert_schema_props_documented_in_help(
         "rename_symbol",
         "rename-symbol",
@@ -818,12 +825,15 @@ fn mcp_tools_expose_complete_annotations_and_read_only_filter() {
         assert_eq!(restricted["annotations"]["openWorldHint"], false);
         let mut expected = full["inputSchema"].clone();
         let properties = expected["properties"].as_object_mut().unwrap();
+        assert!(
+            !properties.contains_key("verify_foreground_wait_ms"),
+            "{name} has no job backend"
+        );
         for key in [
             "verify",
             "verify_cwd",
             "verify_shell",
             "verify_timeout_ms",
-            "verify_foreground_wait_ms",
             "max_verify_chars",
         ] {
             assert!(properties.remove(key).is_some(), "{name}.{key}");
@@ -1057,12 +1067,7 @@ fn tool_descriptions_and_cli_help_advertise_updated_contracts() {
 fn apply_edits_schema_keys_match_validator_whitelists_exactly() {
     use std::collections::BTreeSet;
 
-    let tools = register_default_tools(None, None);
-    let apply_schema = &tools
-        .iter()
-        .find(|t| t.name == "apply_edits")
-        .expect("apply_edits tool")
-        .definition["inputSchema"];
+    let apply_schema = &full_edit_schema("apply_edits");
 
     fn collect_props(obj: &Value) -> BTreeSet<&str> {
         obj["properties"]

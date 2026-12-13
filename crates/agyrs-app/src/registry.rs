@@ -177,18 +177,16 @@ impl Entry {
                 .and_then(|code| code.tool_definition(self.name))
                 .cloned()
                 .unwrap_or_else(|| {
-                    spec.build_definition_for(inline_max_bytes, shell.can_execute())
+                    spec.build_definition_with_capabilities(
+                        inline_max_bytes,
+                        shell.can_execute(),
+                        shell.is_enabled("job_wait"),
+                    )
                 }),
             Engine::Shell => {
                 tool_definition_for(self.name, shell).expect("shell catalog entry has a schema")
             }
         };
-        if matches!(self.name, "apply_edits" | "rename_symbol") && !shell.is_enabled("job_wait") {
-            value["inputSchema"]["properties"]
-                .as_object_mut()
-                .expect("edit tool schema properties")
-                .remove("verify_foreground_wait_ms");
-        }
         Self::apply_meta(&mut value, eager, inline_max_bytes);
         value
     }
@@ -641,20 +639,22 @@ mod tests {
         );
         let definitions = defaults.definitions();
         for (entry, schema) in defaults.enabled.iter().zip(definitions) {
-            let mut original = match entry.engine {
-                Engine::Code(spec) => spec.build_definition_for(
+            let original = match entry.engine {
+                Engine::Code(spec) => spec.build_definition_with_capabilities(
                     agyrs_core::limits::resolve_inline_max_bytes(None),
                     defaults.can_execute(),
+                    false,
                 ),
                 Engine::Shell => {
                     tool_definition_for(entry.name, &defaults.shell_filter()).expect("shell schema")
                 }
             };
             if matches!(entry.name, "apply_edits" | "rename_symbol") {
-                original["inputSchema"]["properties"]
-                    .as_object_mut()
-                    .unwrap()
-                    .remove("verify_foreground_wait_ms");
+                assert!(
+                    schema["inputSchema"]["properties"]
+                        .get("verify_foreground_wait_ms")
+                        .is_none()
+                );
             }
             for field in ["inputSchema", "description", "annotations"] {
                 assert_eq!(schema[field], original[field]);

@@ -964,6 +964,10 @@ async fn inline_verify_job_handoff_preserves_warnings_sig_impact_and_diff() {
     }
 
     impl VerifyRunner for JobHandoffRunner {
+        fn can_handoff(&self) -> bool {
+            true
+        }
+
         fn run<'a>(
             &'a self,
             request: VerifyRequest<'a>,
@@ -1213,7 +1217,7 @@ async fn verify_foreground_wait_ms_requires_host_runner_and_call_timeout_zero_us
     assert!(missing_service.is_error);
     assert_eq!(
         missing_service.text,
-        "verify_foreground_wait_ms requires a host background job service [effects: none]"
+        "verify_foreground_wait_ms requires job_wait. Omit it for synchronous verification. [effects: none]"
     );
     let state = missing_service
         .structured_content

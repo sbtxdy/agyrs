@@ -107,13 +107,13 @@ impl DeferredScreenLog {
         })
     }
 
-    /// Retain or reuse the log handle in `registry` and attach `log_id` + `read_hint` to `target`.
+    /// Retain the log for batch summaries and only suggest a reader the session can call.
     pub fn retain_into(&self, registry: &JobRegistry, target: &mut Value) {
         let Some(obj) = target.as_object_mut() else {
             return;
         };
         let existing_id = obj.get("log_id").and_then(Value::as_str);
-        if existing_id.is_some() && obj.get("read_hint").and_then(Value::as_str).is_some() {
+        if existing_id.is_some() && (!self.reachable_log_read || obj.contains_key("read_hint")) {
             return;
         }
         let fallback_streams;
@@ -130,18 +130,20 @@ impl DeferredScreenLog {
         let Some(log_rec) = ensure_log_record(registry, existing_id, || self.reg.clone()) else {
             return;
         };
-        let hint = build_hint_for_log(
-            &log_rec,
-            streams,
-            self.head_offsets,
-            self.clipped_starts,
-            self.fit_screen_budget,
-            self.strip_ansi,
-        );
         if !has_existing_id {
             obj.insert("log_id".to_string(), json!(log_rec.log_id));
         }
-        obj.insert("read_hint".to_string(), json!(hint));
+        if self.reachable_log_read {
+            let hint = build_hint_for_log(
+                &log_rec,
+                streams,
+                self.head_offsets,
+                self.clipped_starts,
+                self.fit_screen_budget,
+                self.strip_ansi,
+            );
+            obj.insert("read_hint".to_string(), json!(hint));
+        }
     }
 }
 

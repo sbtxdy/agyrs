@@ -354,7 +354,7 @@ test('sandbox env helper redirects audit logs and ignores inherited IPC override
 
 // Phase 1 + Phase 2 black-box E2E tests
 
-test('default profile exec runs synchronously without handoff even with foreground_wait_ms', options, async t => {
+test('default profile rejects unavailable handoff and oversized timeouts before side effects', options, async t => {
   const { client, dir } = await connect(t)
   const { tools } = await client.listTools()
   for (const name of ['exec', 'exec_batch', 'apply_edits', 'rename_symbol']) {
@@ -363,19 +363,62 @@ test('default profile exec runs synchronously without handoff even with foregrou
     if (name.startsWith('exec')) assert.equal(tool.inputSchema.properties.timeout_ms.maximum, 120_000)
   }
   assert.match(client.instructions, /synchronously for at most 120000 ms/)
+  const command = 'echo launched > launched.txt'
+  for (const [name, args, field] of [
+    ['exec', { command, foreground_wait_ms: 0 }, 'foreground_wait_ms'],
+    ['exec', { command, timeout_ms: 120_001 }, 'timeout_ms'],
+    ['exec_batch', { commands: [{ command }], foreground_wait_ms: 500 }, 'foreground_wait_ms'],
+    ['exec_batch', { commands: [{ command, timeout_ms: 1000 }], timeout_ms: 120_001 }, 'timeout_ms'],
+    ['exec_batch', { commands: [{ command }, { command, timeout_ms: 120_001 }] }, 'commands[1]'],
+  ]) {
+    const denied = await call(client, name, { cwd: dir, ...args })
+    assert.equal(denied.isError, true, text(denied))
+    assert.ok(text(denied).includes(field), text(denied))
+  }
+  for (const [name, args] of [
+    ['apply_edits', editRequest(dir)],
+    ['rename_symbol', { cwd: dir, path: 'subject.txt', symbol: 'original', new_name: 'edited' }],
+  ]) {
+    const denied = await call(client, name, { ...args, verify: command, verify_foreground_wait_ms: 5 })
+    assert.equal(denied.isError, true, text(denied))
+    assert.match(text(denied), /verify_foreground_wait_ms.*job_wait/)
+    assert.equal(denied.structuredContent.write, 'none')
+    assert.equal(denied.structuredContent.verify_status, 'skipped')
+  }
+  const preview = await call(client, 'apply_edits', editRequest(dir, {
+    dry_run: true, verify: command, verify_foreground_wait_ms: 5,
+  }))
+  assert.equal(preview.isError, false, text(preview))
+  assert.equal(preview.structuredContent.write, 'preview')
+  assert.equal(existsSync(join(dir, 'launched.txt')), false)
+  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
   writeFileSync(join(dir, 'short.cjs'), "setTimeout(() => { console.log('sync-finished') }, 80)\n")
   const res = await shell(client, 'exec', {
     cwd: dir,
     command: 'node short.cjs',
-    foreground_wait_ms: 10,
-    timeout_ms: 240_000,
+    timeout_ms: 120_000,
   })
   assert.equal(res.timeout_ms, 120_000)
-  assert.match(res.warnings.join(' '), /capped timeout_ms/)
   assert.equal(res.exit_code, 0, JSON.stringify(res))
   assert.equal(res.still_running, false, JSON.stringify(res))
   assert.equal(res.job_id, undefined, JSON.stringify(res))
   assert.match(res.stdout, /sync-finished/)
+})
+
+test('compact batch failures only suggest log_read when enabled', options, async t => {
+  for (const tools of ['exec_batch', 'exec_batch,log_read']) {
+    const { client, dir } = await connect(t, ['--tools', tools], tmpdir(), {
+      AGYRS_SHELL_STRUCTURED_CONTENT: '0', AGYRS_SHELL_COMPACT_DEFAULT: '1',
+    })
+    const response = await call(client, 'exec_batch', { cwd: dir, commands: [
+      { command: 'echo short-failure >&2; exit 1' },
+      { command: `node -e "console.log('x'.repeat(20000))"` },
+    ] })
+    const batch = JSON.parse(text(response))
+    assert.equal(batch.ok, false)
+    assert.match(batch.results[0].stderr, /short-failure/)
+    assert.equal(text(response).includes('log_read'), tools.includes('log_read'))
+  }
 })
 
 test('wait-only and full sessions report missing jobs without claiming completion', options, async t => {
@@ -389,7 +432,7 @@ test('wait-only and full sessions report missing jobs without claiming completio
         assert.ok(tools.find(tool => tool.name === name).inputSchema.properties.verify_foreground_wait_ms)
       }
     } else {
-      assert.doesNotMatch(JSON.stringify(tools), /log_read|job_list/)
+      assert.doesNotMatch(JSON.stringify(tools), /log_read|log_id|job_list/)
     }
     const result = await call(client, 'job_wait', { job_id: 'job-gone' })
     assert.equal(result.isError, true)

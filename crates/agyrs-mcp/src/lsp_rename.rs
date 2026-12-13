@@ -18,7 +18,7 @@ use agyrs_core::paths::{
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_edits::{
     ApplyEditsRequest, FileEditInput, SyntaxCheckMode, VerifyShell, VerifySpec,
-    check_execution_permission, without_edits,
+    check_execution_permission, check_verify_handoff, without_edits,
 };
 use agyrs_lsp::{LspManager, LspWorkspaceFileOp};
 use serde::Deserialize;
@@ -362,6 +362,11 @@ async fn run_rename_symbol_inner(
         false,
     ) {
         return Err(perm_err);
+    }
+    if let Some(error) =
+        check_verify_handoff(parsed.verify.as_ref(), parsed.dry_run, edits.can_handoff())
+    {
+        return Err(error);
     }
 
     let allowed_roots = build_allowed_roots(cwd, &call.client_workspace_roots);
