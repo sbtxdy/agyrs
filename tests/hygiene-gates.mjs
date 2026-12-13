@@ -63,6 +63,7 @@ test("required Node steps reject skipped-only or missing summaries and report pa
   const runner = path.join(dir, "scripts", "check.ps1");
   fs.copyFileSync(path.join(REPO_ROOT, "scripts", "check.ps1"), runner);
   fs.copyFileSync(path.join(REPO_ROOT, "scripts", "build-snapshot.ps1"), path.join(dir, "scripts", "build-snapshot.ps1"));
+  fs.copyFileSync(path.join(REPO_ROOT, "scripts", "test-guards.ps1"), path.join(dir, "scripts", "test-guards.ps1"));
   fs.writeFileSync(path.join(dir, "scripts", "check-hygiene.mjs"), 'console.log("fixture hygiene")');
   const suite = path.join(dir, "tests", "hygiene-gates.mjs");
   fs.writeFileSync(suite, 'import test from "node:test";\ntest.skip("optional", () => {});\n');
@@ -96,6 +97,9 @@ test("required Node steps reject skipped-only or missing summaries and report pa
   check(["-Command", `
     $env:AGYRS_BUILD_GIT_SHA = $null
     $env:AGYRS_BUILD_GIT_DIRTY = $null
+    $env:AGYRS_HOST_PROFILE = 'codex'
+    $env:AGYRS_MAX_INLINE_BYTES = '32768'
+    $env:AGYRS_SHELL_DEFAULT_PREVIEW_BYTES = '4096'
     function git {
       if ($args[0] -ne '--no-optional-locks') { throw 'unexpected Git write' }
       if ($args -contains '--untracked-files=no') { throw 'check must include untracked files' }
@@ -105,11 +109,13 @@ test("required Node steps reject skipped-only or missing summaries and report pa
     function cargo-nextest {}
     function cargo {
       if ($args[0] -ne 'nextest' -or $env:AGYRS_BUILD_GIT_SHA -ne 'abcd1234abcd' -or $env:AGYRS_BUILD_GIT_DIRTY -ne 'true') { throw 'incorrect snapshot or extra build' }
+      if ($env:AGYRS_HOST_PROFILE -or $env:AGYRS_MAX_INLINE_BYTES -or $env:AGYRS_SHELL_DEFAULT_PREVIEW_BYTES) { throw 'inherited test budget' }
       'Summary [ 0.01s] 1 test run: 1 passed, 0 skipped'
       $global:LASTEXITCODE = 0
     }
     & ./scripts/check.ps1 fast fake-crate -Compact
     if ($null -ne $env:AGYRS_BUILD_GIT_SHA -or $null -ne $env:AGYRS_BUILD_GIT_DIRTY) { throw 'snapshot leaked' }
+    if ($env:AGYRS_HOST_PROFILE -ne 'codex' -or $env:AGYRS_MAX_INLINE_BYTES -ne '32768' -or $env:AGYRS_SHELL_DEFAULT_PREVIEW_BYTES -ne '4096') { throw 'host settings lost' }
     exit $LASTEXITCODE
   `], 0, /PASS check\.ps1 fast\(fake-crate\) \(1 steps,/);
 
@@ -136,20 +142,30 @@ test("required Node steps reject skipped-only or missing summaries and report pa
     "-Command",
     "function cargo-nextest {}; function cargo { $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 l1 fake-crate -Compact; exit $LASTEXITCODE"
   ], 4, /missing Rust test summary/);
+  check(["-Command", `
+    function cargo-nextest {}
+    function cargo {
+      '    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+      $global:LASTEXITCODE = 0
+    }
+    & ./scripts/check.ps1 fast fake-crate -Compact
+    exit $LASTEXITCODE
+  `], 4, /missing Rust test summary/);
 });
 
-test("plugin sync shares one tracked Git snapshot across checks and build and restores the caller", t => {
+test("plugin sync checks Rust summaries, isolates host settings and restores its Git snapshot", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-sync-snapshot-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dir, "scripts"));
   fs.mkdirSync(path.join(dir, "plugin"));
-  for (const file of ["Cargo.toml", "plugin/mcp_config.template.json", "scripts/sync-plugin.ps1", "scripts/build-snapshot.ps1"]) {
+  for (const file of ["Cargo.toml", "plugin/mcp_config.template.json", "scripts/sync-plugin.ps1", "scripts/build-snapshot.ps1", "scripts/test-guards.ps1"]) {
     fs.copyFileSync(path.join(REPO_ROOT, file), path.join(dir, file));
   }
   const run = spawnSync("pwsh", ["-NoProfile", "-Command", `
     $ErrorActionPreference = 'Stop'
     $env:AGYRS_BUILD_GIT_SHA = $null
     $env:AGYRS_BUILD_GIT_DIRTY = $null
+    $env:AGYRS_MAX_INLINE_BYTES = '32768'
     function git {
       if ($args[0] -ne '--no-optional-locks') { throw 'Git may update the index' }
       $global:LASTEXITCODE = 0
@@ -163,9 +179,14 @@ test("plugin sync shares one tracked Git snapshot across checks and build and re
       if ($env:AGYRS_BUILD_GIT_SHA -ne $expectedSha -or $env:AGYRS_BUILD_GIT_DIRTY -ne $expectedDirty) {
         throw "missing or changed snapshot at $($args[0])"
       }
+      if ($args[0] -in @('test', 'nextest')) {
+        if ($env:AGYRS_MAX_INLINE_BYTES) { throw 'inherited test budget' }
+        $summary
+      }
       $global:LASTEXITCODE = if ($args[0] -eq $failAt) { 17 } else { 0 }
     }
-    function Test-Sync($failAt, $expectedSha, $expectedDirty, $expectedCalls, [switch]$SkipChecks) {
+    function Test-Sync($failAt, $expectedSha, $expectedDirty, $expectedCalls, [switch]$SkipChecks,
+        [string[]]$summary = @('Summary [ 0.01s] 1 test run: 1 passed, 2 skipped'), [string]$reject) {
       $calls = [Collections.Generic.List[string]]::new()
       $beforeSha = $env:AGYRS_BUILD_GIT_SHA
       $beforeDirty = $env:AGYRS_BUILD_GIT_DIRTY
@@ -173,14 +194,26 @@ test("plugin sync shares one tracked Git snapshot across checks and build and re
         & ./scripts/sync-plugin.ps1 -HostTarget Antigravity -PluginDir ./out -SkipChecks:$SkipChecks -NoReload
         throw 'unexpected installation'
       } catch {
-        $expectedError = if ($failAt) { "Step failed (17): cargo $failAt*" } else { 'Expected release binary not found:*' }
+        $expectedError = if ($reject) { "*$reject*" } elseif ($failAt) { "Step failed (17): cargo $failAt*" } else { 'Expected release binary not found:*' }
         if ($_.Exception.Message -notlike $expectedError) { throw }
       }
       if (($calls -join ',') -ne $expectedCalls) { throw "unexpected calls: $calls" }
       if ($beforeSha -cne $env:AGYRS_BUILD_GIT_SHA -or $beforeDirty -cne $env:AGYRS_BUILD_GIT_DIRTY) { throw 'snapshot leaked' }
+      if ($env:AGYRS_MAX_INLINE_BYTES -ne '32768') { throw 'host budget lost' }
     }
     Test-Sync '' 'abcd1234abcd' 'false' 'sha,dirty,clippy,nextest,build'
     Test-Sync 'nextest' 'abcd1234abcd' 'false' 'sha,dirty,clippy,nextest'
+    Test-Sync '' 'abcd1234abcd' 'false' 'sha,dirty,clippy,nextest' -summary @() -reject 'missing Rust test summary'
+    Test-Sync '' 'abcd1234abcd' 'false' 'sha,dirty,clippy,nextest' -summary '    test result: ok. 1 passed; 0 failed; 0 ignored;' -reject 'missing Rust test summary'
+    Test-Sync '' 'abcd1234abcd' 'false' 'sha,dirty,clippy,nextest' -summary 'Summary [ 0.01s] 0 tests run: 0 passed, 0 skipped' -reject '0 passing nextest tests'
+    Test-Sync '' 'abcd1234abcd' 'false' 'sha,dirty,clippy,nextest' -summary 'Summary [ 0.01s] 1 test run: 0 passed, 1 skipped' -reject '0 passing nextest tests'
+    function Get-Command($Name) {
+      if ($Name -ne 'cargo-nextest') { Microsoft.PowerShell.Core\\Get-Command -Name $Name -ErrorAction SilentlyContinue }
+    }
+    $ignored = 'test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out'
+    $passed = 'test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out'
+    Test-Sync '' 'abcd1234abcd' 'false' 'sha,dirty,clippy,test' -summary $ignored -reject '0 passing cargo tests'
+    Test-Sync '' 'abcd1234abcd' 'false' 'sha,dirty,clippy,test,build' -summary @($ignored, $passed)
     Test-Sync '' 'abcd1234abcd' 'false' 'sha,dirty,build' -SkipChecks
     $env:AGYRS_BUILD_GIT_SHA = 'custom-sha'
     $env:AGYRS_BUILD_GIT_DIRTY = 'yes'
@@ -189,6 +222,8 @@ test("plugin sync shares one tracked Git snapshot across checks and build and re
   `], { cwd: dir, env: buildIsolatedEnv(path.join(dir, "state")), encoding: "utf8" });
   if (run.error) throw run.error;
   assert.equal(run.status, 0, run.stdout + run.stderr);
+  assert.match(run.stdout, /SKIPPED: .*2 skipped/);
+  assert.match(run.stdout, /SKIPPED: .*3 ignored/);
 });
 
 test("Inspect-StepSummary enforces RequirePattern when present", t => {
@@ -199,7 +234,7 @@ test("Inspect-StepSummary enforces RequirePattern when present", t => {
   const psLines = fs.readFileSync(path.join(REPO_ROOT, "scripts", "check.ps1"), "utf8").split(/\r?\n/);
   const start = psLines.findIndex(l => l.startsWith("function Inspect-StepSummary"));
   const end = psLines.findIndex((l, i) => i > start && l === "}");
-  const helper = psLines.slice(start, end + 1).join("\n");
+  const helper = fs.readFileSync(path.join(REPO_ROOT, "scripts", "test-guards.ps1"), "utf8") + "\n" + psLines.slice(start, end + 1).join("\n");
   const script = `${helper}\n$SkippedNotes = [System.Collections.Generic.List[string]]::new()\nInspect-StepSummary -Label 'S1-S12' -LogFile '${log.replace(/'/g, "''")}' -RequirePattern '(?m)^PASS:\\s+all\\s+\\d+'\n`;
   const failRun = spawnSync("pwsh", ["-NoProfile", "-Command", script], { encoding: "utf8" });
   assert.equal(failRun.status, 4, failRun.stdout + failRun.stderr);
@@ -219,12 +254,17 @@ test("Windows child processes see isolated IPC and state settings regardless of 
     SystemRoot: process.env.SystemRoot, Agyrs_Ipc_Endpoint: "host", agyrs_ipc_token: "host",
     LocalAppData: "host", xdg_state_home: "host", Agyrs_Ipc_Dir: "host",
     Agyrs_Plugin_Data: "host", plugin_data: "host",
+    Agyrs_Host_Profile: "codex", agyrs_max_inline_bytes: "32768", AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "4096",
   };
   function readChildEnv(env, keys) {
     const script = "console.log(JSON.stringify(process.argv.slice(1).map(k => process.env[k])))";
     return JSON.parse(execFileSync(process.execPath, ["-e", script, ...keys], { env, encoding: "utf8" }));
   }
   const credentials = ["AGYRS_IPC_ENDPOINT", "AGYRS_IPC_TOKEN"];
+  const budgets = ["AGYRS_HOST_PROFILE", "AGYRS_MAX_INLINE_BYTES", "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"];
+  assert.deepEqual(readChildEnv(buildIsolatedEnv(dir, {}, host), budgets), [null, null, null]);
+  assert.deepEqual(readChildEnv(buildIsolatedEnv(dir, { AGYRS_HOST_PROFILE: "antigravity", AGYRS_MAX_INLINE_BYTES: "8192" }, host), budgets),
+    ["antigravity", "8192", null]);
   assert.deepEqual(readChildEnv(buildIsolatedEnv(dir, {}, host),
     [...credentials, "LOCALAPPDATA", "XDG_STATE_HOME", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA", "PLUGIN_DATA"]),
     [null, null, dir, dir, path.join(dir, "ipc"), path.join(dir, "plugin-data"), path.join(dir, "plugin-data")]);

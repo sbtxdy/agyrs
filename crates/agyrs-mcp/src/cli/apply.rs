@@ -878,7 +878,10 @@ mod tests {
         else {
             panic!("expected Ready");
         };
-        assert_eq!(raised.runtime_cfg.inline_max_bytes, 21_300);
+        assert_eq!(
+            raised.runtime_cfg.inline_max_bytes,
+            CommonCliFlags::new().max_bytes.max(21_300)
+        );
         assert_eq!(raised.request.max_verify_chars, Some(20_000));
 
         // Explicit --max-bytes caps JSON max_verify_chars without raising.
@@ -1550,7 +1553,10 @@ mod tests {
         .expect("cli max-verify-chars override must succeed") else {
             panic!("expected Ready");
         };
-        assert_eq!(shrunk_mvc.runtime_cfg.inline_max_bytes, baseline_max_bytes);
+        assert_eq!(
+            shrunk_mvc.runtime_cfg.inline_max_bytes,
+            baseline_max_bytes.max(4_300)
+        );
         assert_eq!(shrunk_mvc.request.max_verify_chars, Some(3_000));
 
         // 4. Legacy object `verify` + CLI `--verify-timeout-ms` avoids top-level/nested conflict.

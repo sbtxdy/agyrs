@@ -36,6 +36,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "build-snapshot.ps1")
+. (Join-Path $PSScriptRoot "test-guards.ps1")
 
 if (-not $PSBoundParameters.ContainsKey('HostTarget') -and ($SkipShell -or $SkipSkills)) {
     $HostTarget = 'Antigravity'
@@ -249,12 +250,28 @@ if ($ShellEagerTrimmed -and ($ShellEagerTrimmed.ToLowerInvariant() -ne "none")) 
 function Invoke-Step {
     param(
         [string]$Label,
-        [scriptblock]$Action
+        [scriptblock]$Action,
+        [ValidateSet('nextest', 'test')][string]$RustTestRunner
     )
     Write-Host "==> $Label" -ForegroundColor Cyan
-    & $Action
+    if ($RustTestRunner) {
+        $testOutput = @()
+        & $Action 2>&1 | Tee-Object -Variable testOutput
+    } else {
+        & $Action
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "Step failed ($LASTEXITCODE): $Label"
+    }
+    if ($RustTestRunner) {
+        $plain = ($testOutput -join "`n") -replace '\x1b\[[0-9;]*[A-Za-z]', ''
+        try {
+            foreach ($note in (Get-RustTestNotes -Text $plain -Runner $RustTestRunner)) {
+                Write-Host "SKIPPED: ${Label}: $note" -ForegroundColor Yellow
+            }
+        } catch {
+            throw "Step '$Label' $($_.Exception.Message)."
+        }
     }
 }
 
@@ -1196,17 +1213,18 @@ try {
         try {
             Set-BuildSnapshot -RootDir $RepoRoot -Previous $buildOverrides -TrackedOnly
             if (-not $SkipChecks) {
+                Clear-TestHostEnvironment -Previous $buildOverrides
                 Invoke-Step "cargo clippy --workspace --all-targets -- -D warnings" {
                     cargo clippy --workspace --all-targets -- -D warnings
                 }
                 if (Get-Command "cargo-nextest" -ErrorAction SilentlyContinue) {
                     Invoke-Step "cargo nextest run --workspace" {
                         cargo nextest run --workspace --status-level fail --success-output final
-                    }
+                    } -RustTestRunner nextest
                 } else {
                     Invoke-Step "cargo test --workspace" {
                         cargo test --workspace
-                    }
+                    } -RustTestRunner test
                 }
             }
             Invoke-Step "cargo build --release -p agyrs-app" {
