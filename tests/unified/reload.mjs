@@ -164,6 +164,23 @@ test('EOF on --hot-reload stdio reaps supervisor, active worker, and live job su
   await client.exitPromise
 })
 
+test('EOF on --hot-reload rolls back a running verification and delivers its receipt', options, async t => {
+  const { client, dir } = await connectHotReloadPlugin(t)
+  createTreeFixture(dir)
+  const request = call(client, 'apply_edits', editRequest(dir, {
+    verify: 'node tree.cjs', verify_timeout_ms: 30_000, rollback_on_verify_fail: true,
+  }))
+  const pids = await until(() => readPids(dir), 8000, 'verification processes did not start')
+  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), edited)
+  client.proc.stdin.end()
+  const receipt = await request
+  assert.equal(receipt.isError, true, text(receipt))
+  assert.match(text(receipt), /\[effects: none\]/)
+  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
+  await client.exitPromise
+  assert.ok(pids.every(pid => !pidAlive(pid)), 'verification process survived EOF rollback')
+})
+
 test('mcp --hot-reload --ipc preserves client roots/list across reload without prior tool call on new worker', options, async t => {
   const pluginDir = mkdtempSync(join(tmpdir(), 'agyrs-hr-roots-plugin-'))
   const binDir = join(pluginDir, 'bin')

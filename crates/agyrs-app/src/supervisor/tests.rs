@@ -65,9 +65,8 @@ impl WorkerSpawner for MockSpawner {
                 pid,
                 sha256,
                 file_stamp: Some((100, pid as u128)),
-                shutdown: Box::new(move |mut stdin| {
+                shutdown: Box::new(move |stdin| {
                     Box::pin(async move {
-                        let _ = stdin.shutdown().await;
                         drop(stdin);
                         let _ = timeout(Duration::from_secs(2), handle).await;
                     })
@@ -349,6 +348,170 @@ impl ProxyHost {
             .unwrap()
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn host_eof_starts_worker_rollback_and_keeps_the_final_reply() {
+    let in_flight = CancellationToken::new();
+    let started = in_flight.clone();
+    let script: ScriptFn = Arc::new(move |_, input, mut output| {
+        let started = started.clone();
+        Box::pin(async move {
+            let mut lines = BufReader::new(input).lines();
+            let request = lines.next_line().await.unwrap().unwrap();
+            let request: Value = serde_json::from_str(&request).unwrap();
+            started.cancel();
+            let ping = lines.next_line().await.unwrap().unwrap();
+            let ping: Value = serde_json::from_str(&ping).unwrap();
+            assert_eq!(ping["method"], "ping");
+            assert!(lines.next_line().await.unwrap().is_none(), "expected EOF");
+            let pong = json!({"jsonrpc":"2.0", "id":ping["id"], "result":{}});
+            write_framed(&mut output, WireFormat::Ndjson, pong.to_string())
+                .await
+                .unwrap();
+            // Rollback starts at worker EOF and can take longer than a stalled write.
+            tokio::time::sleep(Duration::from_millis(2200)).await;
+            let reply = json!({"jsonrpc":"2.0", "id":request["id"], "result":{"rollback":"done"}});
+            write_framed(&mut output, WireFormat::Ndjson, reply.to_string())
+                .await
+                .unwrap();
+        })
+    });
+    let mut host = ProxyHost::start(Arc::new(MockSpawner::new(vec![Ok((1, None, script))]))).await;
+    let edit = json!({
+        "jsonrpc":"2.0", "id":7, "method":"tools/call",
+        "params":{"name":"apply_edits", "arguments":{}}
+    });
+    write_framed(&mut host.writer, WireFormat::Ndjson, edit.to_string())
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), in_flight.cancelled())
+        .await
+        .unwrap();
+    // Put a queued request behind the edit. Waiting for the normal reload drain
+    // deadline would prevent this worker from starting rollback on EOF.
+    let (reply, reload) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply,
+        }))
+        .await
+        .unwrap();
+    let (reply, status) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Status(StatusRequest { reply }))
+        .await
+        .unwrap();
+    assert_eq!(status.await.unwrap().state, "draining");
+    let ping = json!({"jsonrpc":"2.0", "id":8, "method":"ping"});
+    write_framed(&mut host.writer, WireFormat::Ndjson, ping.to_string())
+        .await
+        .unwrap();
+    host.writer.shutdown().await.unwrap();
+    timeout(Duration::from_secs(6), &mut host.task)
+        .await
+        .expect("worker must see EOF before the proxy exits")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reload.await.unwrap().status, "deferred");
+    let pong = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
+    assert_eq!(pong["id"], 8);
+    let reply = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
+    assert_eq!(reply["id"], 7);
+    assert_eq!(reply["result"]["rollback"], "done");
+}
+
+#[tokio::test]
+async fn host_eof_limits_a_stalled_write_independently_of_rollback() {
+    let script = scripted_worker(Vec::new(), Arc::new(AtomicU64::new(0)), "normal");
+    let spawner = Arc::new(MockSpawner::new(vec![Ok((1, None, script))]));
+    let initial = spawner.spawn_worker().await.unwrap();
+    let input = b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n";
+    let (_unread, output) = tokio::io::duplex(1);
+    let (_tx, rx) = mpsc::channel(1);
+    let proxy = run_proxy(
+        &input[..],
+        output,
+        spawner,
+        initial,
+        None,
+        rx,
+        CancellationToken::new(),
+    );
+    let err = timeout(Duration::from_secs(4), proxy)
+        .await
+        .expect("a blocked host write must end before the request drain timeout")
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    assert!(err.to_string().contains("output drain"));
+}
+
+#[tokio::test]
+async fn host_eof_during_swap_still_flushes_the_queue_after_old_worker_exits() {
+    let exit_old = CancellationToken::new();
+    let exit = exit_old.clone();
+    let old: ScriptFn = Arc::new(move |_, input, mut output| {
+        let exit = exit.clone();
+        Box::pin(async move {
+            let mut lines = BufReader::new(input).lines();
+            let probe = lines.next_line().await.unwrap().unwrap();
+            let probe: Value = serde_json::from_str(&probe).unwrap();
+            assert_eq!(probe["method"], "agyrs/drainStatus");
+            let reply = json!({"jsonrpc":"2.0", "id":probe["id"], "result":{"active_jobs":0}});
+            write_framed(&mut output, WireFormat::Ndjson, reply.to_string())
+                .await
+                .unwrap();
+            exit.cancelled().await;
+        })
+    });
+    let swapping = CancellationToken::new();
+    let started = swapping.clone();
+    let old_exiting = exit_old.clone();
+    let script = scripted_worker(Vec::new(), Arc::new(AtomicU64::new(0)), "normal");
+    let new: ScriptFn = Arc::new(move |pid, input, output| {
+        let exit = old_exiting.clone();
+        let serve = script(pid, input, output);
+        started.cancel();
+        Box::pin(async move {
+            exit.cancelled().await;
+            // Keep the handshake outstanding while the old reader reports EOF.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            serve.await;
+        })
+    });
+    let mut host = ProxyHost::start(Arc::new(MockSpawner::new(vec![
+        Ok((1, None, old)),
+        Ok((2, None, new)),
+    ])))
+    .await;
+    let (tx, rx) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply: tx,
+        }))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), swapping.cancelled())
+        .await
+        .unwrap();
+    let ping = json!({"jsonrpc":"2.0", "id":9, "method":"ping"});
+    write_framed(&mut host.writer, WireFormat::Ndjson, ping.to_string())
+        .await
+        .unwrap();
+    host.writer.shutdown().await.unwrap();
+    timeout(Duration::from_secs(3), host.commands.closed())
+        .await
+        .unwrap();
+    exit_old.cancel();
+    let reply = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
+    assert_eq!(reply["id"], 9);
+    assert_eq!(reply["result"]["pid"], 2);
+    assert_eq!(rx.await.unwrap().status, "reloaded");
+    host.close().await;
 }
 
 #[tokio::test]

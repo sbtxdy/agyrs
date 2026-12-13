@@ -235,6 +235,9 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         let outbound_json = if rewrote { parsed.to_string() } else { raw_str };
         self.send_to_host(outbound_json).await?;
 
+        if self.active.stdin.is_none() {
+            return Ok(());
+        }
         self.maybe_advance_idle_reload().await?;
         if matches!(self.state, ProxyState::Running)
             && self.in_flight_client_reqs.is_empty()

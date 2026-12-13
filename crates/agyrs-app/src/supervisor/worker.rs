@@ -69,6 +69,8 @@ pub fn spawn_worker_reader(
 pub type BoxAsyncWrite = Pin<Box<dyn AsyncWrite + Send + Unpin>>;
 pub type BoxAsyncBufRead = Pin<Box<dyn AsyncBufRead + Send + Unpin>>;
 pub type WorkerExitFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// The input pipe may have already been closed to trigger cancellation and drain replies.
+pub type WorkerShutdown = Box<dyn FnOnce(Option<BoxAsyncWrite>) -> WorkerExitFuture + Send>;
 
 /// Live worker stdio transport and lifecycle handle owned by the supervisor loop.
 pub struct WorkerIo {
@@ -77,7 +79,7 @@ pub struct WorkerIo {
     pub pid: u32,
     pub sha256: Option<String>,
     pub file_stamp: Option<(u64, u128)>,
-    pub shutdown: Box<dyn FnOnce(BoxAsyncWrite) -> WorkerExitFuture + Send>,
+    pub shutdown: WorkerShutdown,
 }
 
 /// Abstract worker spawner so unit tests can drive the supervisor with mock duplex workers.
@@ -159,26 +161,24 @@ impl WorkerSpawner for ProcessWorkerSpawner {
                 .filter(|n| n.eq_ignore_ascii_case("agyrs.exe"))
                 .and_then(|_| self.target_exe.parent().map(Path::to_path_buf));
 
-            let shutdown: Box<dyn FnOnce(BoxAsyncWrite) -> WorkerExitFuture + Send> =
-                Box::new(move |stdin_handle: BoxAsyncWrite| {
-                    Box::pin(async move {
-                        drop(stdin_handle);
-                        if tokio::time::timeout(WORKER_SHUTDOWN_GRACE, child.wait())
-                            .await
-                            .is_err()
-                        {
-                            let _ = child.start_kill();
-                            let _ =
-                                tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                        }
-                        if let Some(dir) = bin_dir {
-                            let _ = tokio::task::spawn_blocking(move || {
-                                cleanup_stale_old_binaries_in_dir(&dir);
-                            })
-                            .await;
-                        }
-                    })
-                });
+            let shutdown: WorkerShutdown = Box::new(move |stdin_handle| {
+                Box::pin(async move {
+                    drop(stdin_handle);
+                    if tokio::time::timeout(WORKER_SHUTDOWN_GRACE, child.wait())
+                        .await
+                        .is_err()
+                    {
+                        let _ = child.start_kill();
+                        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                    }
+                    if let Some(dir) = bin_dir {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            cleanup_stale_old_binaries_in_dir(&dir);
+                        })
+                        .await;
+                    }
+                })
+            });
 
             Ok(WorkerIo {
                 stdin: Box::pin(child_stdin),

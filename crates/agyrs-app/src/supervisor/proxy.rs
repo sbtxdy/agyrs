@@ -5,8 +5,8 @@ use super::protocol::{
     BootstrapState, QueuedHostFrame, RestoreRootsPayload, SwappedWorker, jsonrpc_error_frame,
     request_id_to_value, write_framed,
 };
-use super::worker::{BoxAsyncWrite, WorkerExitFuture, WorkerReadEvent, WorkerSpawner};
-use agyrs_core::mcp_proto::{RequestIdKey, WireFormat};
+use super::worker::{BoxAsyncWrite, WorkerReadEvent, WorkerShutdown, WorkerSpawner};
+use agyrs_core::mcp_proto::{MCP_OUTPUT_DRAIN_TIMEOUT, RequestIdKey, WireFormat};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
@@ -15,6 +15,7 @@ use tokio::io::AsyncWrite;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 pub(super) enum ProxyState {
     Running,
@@ -93,16 +94,17 @@ pub(super) struct SwapInFlight {
 
 pub(super) struct ActiveWorker {
     pub(super) generation: u64,
-    pub(super) stdin: BoxAsyncWrite,
+    pub(super) stdin: Option<BoxAsyncWrite>,
     pub(super) pid: u32,
     pub(super) sha256: Option<String>,
     pub(super) file_stamp: Option<(u64, u128)>,
-    pub(super) shutdown: Box<dyn FnOnce(BoxAsyncWrite) -> WorkerExitFuture + Send>,
+    pub(super) shutdown: WorkerShutdown,
     pub(super) reader_task: JoinHandle<()>,
 }
 
 pub(super) struct ProxyCtx<W> {
     pub(super) host_writer: W,
+    pub(super) host_input_closed: CancellationToken,
     pub(super) host_format: Option<WireFormat>,
     pub(super) spawner: Arc<dyn WorkerSpawner>,
     pub(super) control: Option<SupervisorControl>,
@@ -193,11 +195,22 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
 
     pub(super) async fn send_to_host(&mut self, json: String) -> io::Result<()> {
         let fmt = self.host_wire_format();
-        write_framed(&mut self.host_writer, fmt, json).await
+        // A write may already be blocked when the reader observes EOF.
+        tokio::select! {
+            biased;
+            result = write_framed(&mut self.host_writer, fmt, json) => result,
+            () = async {
+                self.host_input_closed.cancelled().await;
+                tokio::time::sleep(MCP_OUTPUT_DRAIN_TIMEOUT).await;
+            } => Err(io::Error::new(io::ErrorKind::TimedOut, "Supervisor output drain timed out [effects: unknown]")),
+        }
     }
 
     pub(super) async fn send_to_active_worker(&mut self, json: String) -> io::Result<()> {
-        write_framed(&mut self.active.stdin, WireFormat::Ndjson, json).await
+        let stdin = self.active.stdin.as_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "Worker input already closed")
+        })?;
+        write_framed(stdin, WireFormat::Ndjson, json).await
     }
 
     pub(super) fn next_sup_id(&mut self, tag: &str) -> String {
@@ -364,13 +377,14 @@ mod tests {
         let (worker_tx, _worker_rx) = mpsc::channel(4);
         let mut ctx = ProxyCtx {
             host_writer: tokio::io::sink(),
+            host_input_closed: CancellationToken::new(),
             host_format: Some(WireFormat::Ndjson),
             spawner: Arc::new(NoopSpawner),
             control: None,
             worker_tx,
             active: ActiveWorker {
                 generation: 1,
-                stdin: Box::pin(tokio::io::sink()),
+                stdin: Some(Box::pin(tokio::io::sink())),
                 pid: 1,
                 sha256: None,
                 file_stamp: None,

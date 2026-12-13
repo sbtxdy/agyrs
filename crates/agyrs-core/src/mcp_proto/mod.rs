@@ -56,6 +56,10 @@ pub const JSONRPC_UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
 /// Hard upper bound for a single incoming JSON-RPC frame (NDJSON line or `Content-Length` payload; 16 MiB, aligned with CLI stdin).
 pub const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// Time for cancelled handlers to finish, including the five-second rollback grace.
+pub const MCP_REQUEST_DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
+/// Time for pending output to reach the reader after shutdown starts.
+pub const MCP_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Hashable key for JSON-RPC 2.0 request IDs distinguishing strings from integers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -559,7 +563,7 @@ impl PeerDriver {
         drop(requests);
         // Keep the five-second rollback grace available to cancelled writes. A blocked
         // handler must not indefinitely hold the last already queued replies hostage.
-        if tokio::time::timeout(Duration::from_secs(6), active_rx.recv())
+        if tokio::time::timeout(MCP_REQUEST_DRAIN_TIMEOUT, active_rx.recv())
             .await
             .is_err()
         {
@@ -575,7 +579,7 @@ impl PeerDriver {
         tokio::select! {
             biased;
             () = output_shutdown.cancelled() => writer_task.abort(),
-            result = tokio::time::timeout(Duration::from_secs(2), &mut writer_task) => {
+            result = tokio::time::timeout(MCP_OUTPUT_DRAIN_TIMEOUT, &mut writer_task) => {
                 match result {
                     Ok(Ok(Ok(()))) => {}
                     Ok(Ok(Err(err))) => { read_error.get_or_insert(err); }
@@ -1215,40 +1219,35 @@ mod tests {
 
         // 2. `read_frame` rejects duplicate Content-Length headers and drains the body so
         //    subsequent frames on the stream still parse cleanly.
-        let stream = concat!(
-            "Content-Length: 2\r\n",
-            "content-length: 2\r\n",
-            "\r\n",
-            "{}",
-            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n"
-        );
-        let mut frame_reader = BufReader::new(stream.as_bytes());
-        let mut buf = Vec::new();
-        match read_frame(&mut frame_reader, &mut buf, 1024)
-            .await
-            .expect("read duplicate via read_frame")
-        {
-            ReadFrame::Invalid(WireFormat::ContentLength, err) => {
-                assert_eq!(err.code, JSONRPC_PARSE_ERROR);
-                assert!(
-                    err.message.contains("Invalid Content-Length"),
-                    "unexpected error message: {}",
-                    err.message
-                );
-            }
-            _ => panic!("expected ReadFrame::Invalid for duplicate Content-Length"),
-        }
-
-        buf.clear();
-        assert!(matches!(
-            read_frame(&mut frame_reader, &mut buf, 1024)
+        let next = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n";
+        for duplicate in ["2", "invalid", "+99", "18446744073709551616"] {
+            let stream =
+                format!("Content-Length: 2\r\ncontent-length: {duplicate}\r\n\r\n{{}}{next}");
+            let mut frame_reader = BufReader::new(stream.as_bytes());
+            let mut buf = Vec::new();
+            match read_frame(&mut frame_reader, &mut buf, 1024)
                 .await
-                .expect("read following NDJSON frame"),
-            ReadFrame::Message(WireFormat::Ndjson)
-        ));
-        assert_eq!(
-            std::str::from_utf8(&buf).expect("utf8"),
-            "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n"
-        );
+                .expect("read duplicate via read_frame")
+            {
+                ReadFrame::Invalid(WireFormat::ContentLength, err) => {
+                    assert_eq!(err.code, JSONRPC_PARSE_ERROR);
+                    assert!(
+                        err.message.contains("Invalid Content-Length"),
+                        "unexpected error message: {}",
+                        err.message
+                    );
+                }
+                _ => panic!("expected ReadFrame::Invalid for duplicate Content-Length"),
+            }
+
+            buf.clear();
+            assert!(matches!(
+                read_frame(&mut frame_reader, &mut buf, 1024)
+                    .await
+                    .expect("read following NDJSON frame"),
+                ReadFrame::Message(WireFormat::Ndjson)
+            ));
+            assert_eq!(buf, next.as_bytes(), "duplicate length {duplicate}");
+        }
     }
 }

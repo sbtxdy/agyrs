@@ -11,7 +11,7 @@ use tokio::io::AsyncWrite;
 use tokio::sync::oneshot;
 use tokio::time::{Duration, Instant};
 
-const DRAIN_QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
+pub(super) const DRAIN_QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
 const DRAIN_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const TOOLS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const DEFER_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
@@ -34,7 +34,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             &mut self.active,
             ActiveWorker {
                 generation: self.next_gen,
-                stdin: worker.stdin,
+                stdin: Some(worker.stdin),
                 pid: new_pid,
                 sha256: new_sha.clone(),
                 file_stamp: worker.file_stamp,

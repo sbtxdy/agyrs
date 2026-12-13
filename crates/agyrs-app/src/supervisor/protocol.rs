@@ -112,22 +112,19 @@ pub async fn handshake_and_probe_worker(
     })
     .await;
 
-    match probe_res {
-        Ok(Ok(tools_digest)) => Ok(SwappedWorker {
-            worker,
-            tools_digest,
-        }),
-        Ok(Err(err)) => {
-            let _ =
-                tokio::time::timeout(Duration::from_secs(2), (worker.shutdown)(worker.stdin)).await;
-            Err(err)
+    let err = match probe_res {
+        Ok(Ok(tools_digest)) => {
+            return Ok(SwappedWorker {
+                worker,
+                tools_digest,
+            });
         }
-        Err(_) => {
-            let _ =
-                tokio::time::timeout(Duration::from_secs(2), (worker.shutdown)(worker.stdin)).await;
-            Err("replacement worker handshake timed out after 5s".to_string())
-        }
-    }
+        Ok(Err(err)) => err,
+        Err(_) => "replacement worker handshake timed out after 5s".to_string(),
+    };
+    let shutdown = (worker.shutdown)(Some(worker.stdin));
+    let _ = tokio::time::timeout(Duration::from_secs(2), shutdown).await;
+    Err(err)
 }
 
 async fn send_restore_roots<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin>(

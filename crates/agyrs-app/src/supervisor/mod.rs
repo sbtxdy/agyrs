@@ -8,7 +8,10 @@ mod reload_flow;
 mod traffic;
 pub mod worker;
 
-use agyrs_core::mcp_proto::{MAX_MCP_FRAME_BYTES, ReadFrame, RpcError, WireFormat, read_frame};
+use agyrs_core::mcp_proto::{
+    MAX_MCP_FRAME_BYTES, MCP_OUTPUT_DRAIN_TIMEOUT, MCP_REQUEST_DRAIN_TIMEOUT, ReadFrame, RpcError,
+    WireFormat, read_frame,
+};
 use control::{ControlCommand, SupervisorControl};
 use protocol::{BootstrapState, SwappedWorker};
 use proxy::{ActiveWorker, ProxyCtx, ProxyState, SwapInFlight};
@@ -125,13 +128,14 @@ where
     let initial_reader = spawn_worker_reader(1, initial_worker.stdout, worker_tx.clone());
     let mut ctx = ProxyCtx {
         host_writer,
+        host_input_closed: input_closed.clone(),
         host_format: None,
         spawner,
         control,
         worker_tx,
         active: ActiveWorker {
             generation: 1,
-            stdin: initial_worker.stdin,
+            stdin: Some(initial_worker.stdin),
             pid: initial_worker.pid,
             sha256: initial_worker.sha256,
             file_stamp: initial_worker.file_stamp,
@@ -164,21 +168,36 @@ where
         crash_times: VecDeque::new(),
     };
 
+    let worker_input_closed = CancellationToken::new();
     let proxy = async {
         let mut draining = false;
         loop {
-            if draining && ctx.in_flight_client_reqs.is_empty() && ctx.pending_host_queue.is_empty()
-            {
-                break Ok(());
-            }
-            let deadline = ctx.state.deadline();
             let has_swap = ctx.swap_in_flight.is_some();
+            if draining && !has_swap && ctx.pending_host_queue.is_empty() {
+                if ctx.in_flight_client_reqs.is_empty() {
+                    break Ok(());
+                }
+                // Closing the pipe starts the worker's cancellation and rollback grace.
+                // Keep its stdout reader alive until the last outstanding reply arrives.
+                if ctx.active.stdin.take().is_some() {
+                    worker_input_closed.cancel();
+                }
+            }
+            let deadline = ctx.state.deadline().filter(|_| ctx.active.stdin.is_some());
             let has_teardowns = !ctx.teardown_tasks.is_empty();
 
             tokio::select! {
                 ev = host_rx.recv(), if !draining => {
                     match ev {
-                        None | Some(HostReadEvent::Eof) => draining = true,
+                        None | Some(HostReadEvent::Eof) => {
+                            cmd_rx.close();
+                            draining = true;
+                            // A busy worker may itself be waiting for EOF. Defer the
+                            // reload now and flush its queue before closing the pipe.
+                            if matches!(ctx.state, ProxyState::Draining { .. }) {
+                                ctx.handle_state_deadline().await?;
+                            }
+                        }
                         Some(HostReadEvent::Error(err)) => break Err(err),
                         Some(HostReadEvent::Invalid(fmt, rpc_err)) => {
                             ctx.host_format = Some(fmt);
@@ -208,10 +227,10 @@ where
                     }
                     match ev.frame {
                         WorkerFrame::Eof => {
-                            if draining {
-                                break Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Worker exited with pending replies"));
-                            } else if ctx.swap_in_flight.is_some() {
+                            if has_swap {
                                 ctx.active_exited_during_swap = true;
+                            } else if ctx.active.stdin.is_none() {
+                                break Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Worker exited with pending replies"));
                             } else if let Err(err) = ctx.recover_unexpected_worker_exit().await {
                                 break Err(err);
                             }
@@ -229,7 +248,7 @@ where
                         break Err(err);
                     }
                 }
-                Some(cmd) = cmd_rx.recv() => {
+                Some(cmd) = cmd_rx.recv(), if !draining => {
                     if let Err(err) = ctx.handle_control_command(cmd).await {
                         break Err(err);
                     }
@@ -247,10 +266,13 @@ where
         biased;
         () = host_exit.cancelled() => Ok(()),
         result = proxy => result,
-        // The watchdog also covers a blocked write to a client that stopped reading.
+        // Bound queue handover separately so even a slow swap leaves the worker its
+        // full request and output drain windows. Each blocked host write has its own cap.
         () = async {
             input_closed.cancelled().await;
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if tokio::time::timeout(reload_flow::DRAIN_QUEUE_TIMEOUT, worker_input_closed.cancelled()).await.is_ok() {
+                tokio::time::sleep(MCP_REQUEST_DRAIN_TIMEOUT + MCP_OUTPUT_DRAIN_TIMEOUT).await;
+            }
         } => Err(io::Error::new(io::ErrorKind::TimedOut, "Supervisor response drain timed out [effects: unknown]")),
     };
 

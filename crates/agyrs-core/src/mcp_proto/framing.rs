@@ -71,10 +71,14 @@ pub async fn read_frame<R: AsyncBufRead + Unpin>(
         if let Some((key, value)) = line.split_once(':') {
             if key.eq_ignore_ascii_case("Content-Length") {
                 let value = value.trim();
-                valid &= length.is_none()
-                    && !value.is_empty()
-                    && value.bytes().all(|b| b.is_ascii_digit());
-                length = value.parse::<u64>().ok();
+                let parsed = value.parse::<u64>().ok();
+                let usable = parsed.is_some() && value.bytes().all(|b| b.is_ascii_digit());
+                valid &= length.is_none() && usable;
+                // Duplicates invalidate the frame. Only a usable length may replace
+                // the previous drain boundary, even if the duplicate overflows u64.
+                if usable || length.is_none() {
+                    length = parsed;
+                }
             }
         } else if !line.is_empty() {
             valid = false;

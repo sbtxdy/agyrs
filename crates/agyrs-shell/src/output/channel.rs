@@ -227,7 +227,7 @@ impl OutputChannel {
 
     fn try_append_in_memory_only(&self, chunk: &[u8]) -> InMemoryPush {
         let mut inner = self.lock();
-        if inner.finished {
+        if inner.finished || inner.spill_retired {
             return InMemoryPush::Finished;
         }
         if !inner.head_truncated
@@ -248,7 +248,7 @@ impl OutputChannel {
     /// Attempt to append `chunk` strictly into the in-memory head without touching disk spill
     /// or blocking on `spill` / `raw_tap` callbacks.
     ///
-    /// Returns `true` if the chunk was accepted (or empty / already finished), or `false` when
+    /// Returns `true` if the chunk was accepted (or empty / finished / retired), or `false` when
     /// caller must offload to `push()` on a blocking worker (spill transition, already spilled,
     /// or `raw_tap` configured).
     pub fn try_push_in_memory(&self, chunk: &[u8]) -> bool {
@@ -293,7 +293,8 @@ impl OutputChannel {
             let mut spill = self.lock_spill();
             let first_spill_head = {
                 let mut inner = self.lock();
-                if inner.finished {
+                // Discard may have won the race while we waited for the spill lock.
+                if inner.finished || inner.spill_retired {
                     return;
                 }
                 self.record_chunk_arrival(&mut inner, chunk);
@@ -704,6 +705,31 @@ mod tests {
         ch.push(b"");
         assert_eq!(ch.last_output_at(), Some(first_at));
         assert_eq!(ch.last_sequence(), first_seq);
+    }
+
+    #[test]
+    fn retired_channel_ignores_late_output_before_first_spill() {
+        let dir = std::env::temp_dir().join(format!("agyrs-ch-retired-{}", Uuid::new_v4()));
+        let ch = OutputChannel::with_config(ChannelConfig {
+            encoding: StreamEncoding::Auto,
+            strip_ansi: true,
+            memory_cap: 4,
+            tail_capacity: 4,
+            spill_cap: 1024,
+            spill_dir: Some(dir.clone()),
+            raw_tap: None,
+        });
+        ch.push(b"ok");
+        let last_seq = ch.last_sequence();
+        let late_writer = ch.clone();
+        ch.remove_spill_file();
+        assert!(late_writer.try_push_in_memory(b"x"));
+        late_writer.push(b"would open a new spill");
+        assert_eq!(ch.total_bytes(), 2);
+        assert_eq!(ch.last_sequence(), last_seq);
+        assert_eq!(ch.memory_head(), b"ok");
+        assert!(ch.spill_path().is_none());
+        assert!(!dir.exists());
     }
 
     #[test]
