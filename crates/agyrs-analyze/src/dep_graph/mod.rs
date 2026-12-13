@@ -570,10 +570,11 @@ pub(crate) fn reverse_dependents(
     engine: Option<&agyrs_core::workspace::WorkspaceEngine>,
     deadline: Instant,
 ) -> HashMap<String, usize> {
+    let canon_root = canonicalize_best_effort(root);
     let sources: Vec<_> = paths
         .iter()
         .filter(|p| {
-            let abs = root.join(p);
+            let abs = canon_root.join(p);
             abs.is_file() && is_dep_graph_source_path(&abs, analyzer)
         })
         .take(MAX_SCAN_FILES)
@@ -584,8 +585,8 @@ pub(crate) fn reverse_dependents(
         return reached;
     }
     let opts = DepGraphOpts {
-        root: root.to_path_buf(),
-        input_cwd: root.to_path_buf(),
+        root: canon_root.clone(),
+        input_cwd: canon_root,
         raw_paths: sources,
         direction: DepDirection::Rdeps,
         depth: 3,

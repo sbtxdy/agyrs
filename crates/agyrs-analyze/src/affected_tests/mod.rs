@@ -316,6 +316,8 @@ fn ranked_checks(
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
 ) -> Vec<(String, Reason)> {
+    let canon_root = agyrs_core::paths::canonicalize_best_effort(root);
+    let root = canon_root.as_path();
     let paths: BTreeSet<_> = paths.into_iter().collect();
     let dirs: Vec<_> = paths.iter().filter(|p| root.join(p).is_dir()).collect();
     let mut changed: BTreeSet<_> = paths

@@ -941,7 +941,7 @@ fn real_os_watcher_handles_external_write_and_atomic_rename_incrementally() {
 
 #[test]
 fn antigravityignore_filters_catalog_and_reloads_on_edit() {
-    let root = make_local_test_dir("agignore-catalog");
+    let root = canonicalize_best_effort(&make_local_test_dir("agignore-catalog"));
     let keep_dir = root.join("src");
     let ignored_dir = root.join("archive");
     fs::create_dir_all(&keep_dir).unwrap();

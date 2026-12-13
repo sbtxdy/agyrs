@@ -62,6 +62,8 @@ fn record(
     encoding: &str,
     observed: Vec<(PathBuf, String)>,
 ) {
+    let canon_root = canonicalize_best_effort(root);
+    let root = canon_root.as_path();
     let file = state_path(dir, root, session);
     let timestamp = now_unix_ms();
     let Some(_guard) = lock_notice_queue(dir).ok() else {
@@ -150,8 +152,8 @@ pub(super) fn collect_changes(
 ) {
     let deadline = Instant::now() + Duration::from_millis(60);
     for root in roots.iter().take(4) {
-        let file = state_path(dir, root, session);
         let root = canonicalize_best_effort(root);
+        let file = state_path(dir, &root, session);
         let mut updates = Vec::new();
         for read in load(&file) {
             if Instant::now() >= deadline || notices.len() + updates.len() >= MAX_NOTICE_LINES {

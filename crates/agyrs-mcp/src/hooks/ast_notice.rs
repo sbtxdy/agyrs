@@ -156,6 +156,10 @@ fn collect_sig_delta_tags(
 }
 
 fn top_callers(root: &Path, target: &Path, deltas: &[(String, &'static str)]) -> String {
+    let canon_root = canonicalize_best_effort(root);
+    let root = canon_root.as_path();
+    let canon_target = canonicalize_best_effort(target);
+    let target = canon_target.as_path();
     let analyzer = TreeSitterAstAnalyzer;
     let deadline = Instant::now() + Duration::from_millis(250);
     let rel = to_display_rel_path(root, target);
@@ -276,7 +280,9 @@ pub(super) fn evaluate_post_edit_notice(
     if parts.is_empty() {
         return None;
     }
-    let rel = to_display_rel_path(ws_root, target_path);
+    let canon_root = canonicalize_best_effort(ws_root);
+    let canon_target = canonicalize_best_effort(target_path);
+    let rel = to_display_rel_path(&canon_root, &canon_target);
     Some(PostEditNotice {
         message: format!("[agyrs hook] {rel}: {}", parts.join("; ")),
         changed_rev,

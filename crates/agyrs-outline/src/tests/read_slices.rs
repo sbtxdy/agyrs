@@ -294,7 +294,8 @@ fn cursor_guards_every_window_and_resumes_clipped_unicode() {
     ws.write("long.txt", &format!("{long}\r\nend\r\n"));
     let mut next = json!({"slices":[{"path":"long.txt"}],"encoding":"utf-8"});
     let mut joined = String::new();
-    for _ in 0..20 {
+    let mut completed = false;
+    for _ in 0..100 {
         next["max_chars"] = json!(350);
         let out = read(&ws, next.clone());
         assert!(!out.is_error, "{}", out.text);
@@ -306,6 +307,7 @@ fn cursor_guards_every_window_and_resumes_clipped_unicode() {
             assert!(out.text.contains("2:end"));
             assert_eq!(metadata["remaining"], 0);
             assert_eq!(metadata["cursor"], Value::Null);
+            completed = true;
             break;
         }
         assert_eq!(metadata["cursor"]["tool"], "read_slices");
@@ -314,6 +316,10 @@ fn cursor_guards_every_window_and_resumes_clipped_unicode() {
         assert_ne!(args["slices"], next["slices"]);
         next = args.clone();
     }
+    assert!(
+        completed,
+        "cursor pagination did not complete within 100 pages"
+    );
     assert_eq!(joined, long);
     ws.write("long.txt", "changed\nchanged\n");
     let stale = read(&ws, next);
