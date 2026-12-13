@@ -566,6 +566,46 @@ async fn fetch_file_content_reports_errors_instead_of_swallowing() {
 }
 
 #[test]
+fn task_context_call_scan_caches_enclosing_symbols_with_imports_and_noise() {
+    use agyrs_core::AstBundleRequest;
+    use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+
+    let dir = TempDirGuard::new("caller-symbol-bundle");
+    dir.write("src/user.rs", "pub fn caller() { target_symbol(); }\n");
+    let engine = WorkspaceEngine::new_default();
+    let result = scan_callers(
+        dir.path(),
+        &[CallerTarget {
+            display_name: "target_symbol".into(),
+            bare_name: "target_symbol".into(),
+            match_kind: CallerMatchKind::Call { free: true },
+            exported: true,
+            source_paths: Vec::new(),
+            def_exclusions: Vec::new(),
+            qualified_owner: None,
+        }],
+        64,
+        &TreeSitterAstAnalyzer,
+        CallerSource::Workspace(Some(&engine)),
+        Instant::now() + Duration::from_secs(5),
+    );
+    assert_eq!(result.reports[0].total_hits, 1);
+    let path = dir.path().join("src/user.rs");
+    let bundle = engine
+        .ast_cache()
+        .get_cached_bundle(
+            &path,
+            FileFingerprint::from_path(&path).expect("caller fingerprint"),
+            AstBundleRequest {
+                symbols: true,
+                imports: true,
+                noise_spans: true,
+            },
+        )
+        .expect("caller ownership must not require a second parse");
+    assert_eq!(bundle.symbols.expect("caller symbols")[0].name, "caller");
+}
+#[test]
 fn scan_callers_marks_truncated_when_deadline_expires() {
     struct DeadlineExpiringAnalyzer {
         deadline: Instant,

@@ -949,7 +949,12 @@ mod platform;
 mod outer2 {
     #[path = \"alt.rs\"]
     mod renamed;
+    mod nested {
+        use super::super::top;
+    }
+    fn sibling() { super::api::call(); }
 }
+use super::outside;
 ";
     let imps = analyzer.extract_imports(Path::new("src/lib.rs"), rs_src);
     assert_import(&imps, "outer/inner", "mod", Some(false), Some(2));
@@ -957,6 +962,9 @@ mod outer2 {
     assert_import(&imps, "custom_dir/child", "mod", Some(false), Some(9));
     assert_import(&imps, "win/impl.rs", "mod", Some(false), Some(12));
     assert_import(&imps, "outer2/alt.rs", "mod", Some(false), Some(15));
+    assert_import(&imps, "self::top", "use", Some(false), Some(17));
+    assert_import(&imps, "self::api::call", "path", Some(false), Some(19));
+    assert_import(&imps, "super::outside", "use", Some(false), Some(21));
     for bare in ["inner", "leaf", "child", "renamed"] {
         assert!(
             !imps.iter().any(|m| m.kind == "mod" && m.specifier == bare),

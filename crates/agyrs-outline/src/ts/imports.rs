@@ -12,6 +12,7 @@ use super::extract::{
 use super::noise::has_interpolation_child;
 use super::walk::{
     MAX_AST_ANALYSIS_BYTES, WalkControl, strip_utf8_bom, unwrap_parens, walk_tree_preorder,
+    walk_tree_with_context,
 };
 use crate::sfc::extract_sfc_script_blocks;
 
@@ -365,17 +366,6 @@ fn rust_mod_specifier(node: Node<'_>, src: &[u8]) -> Option<String> {
     }
 }
 
-fn rust_inline_mod_depth(mut node: Node<'_>) -> usize {
-    let mut depth = 0usize;
-    while let Some(parent) = node.parent() {
-        if parent.kind() == "mod_item" && rust_mod_has_body(parent) {
-            depth += 1;
-        }
-        node = parent;
-    }
-    depth
-}
-
 fn normalize_rust_inline_use(spec: &str, inline_mod_depth: usize) -> Option<String> {
     if inline_mod_depth == 0 {
         return Some(spec.to_string());
@@ -466,79 +456,86 @@ fn is_valid_rust_qualified_path(raw: &str) -> bool {
 }
 
 fn collect_rust_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModule>) {
+    #[derive(Clone, Copy, Default)]
+    struct Scope {
+        inline_depth: usize,
+        scoped_parent: bool,
+    }
     let mut seen_specs: HashSet<String> = HashSet::new();
-    walk_tree_preorder(root, |node| match node.kind() {
-        "use_declaration" => {
-            if rust_has_cfg_test(node, src) {
-                return WalkControl::SkipChildren;
-            }
-            let is_reexport = rust_has_visibility(node);
-            let inline_depth = rust_inline_mod_depth(node);
-            if let Some(arg) = node.child_by_field_name("argument") {
-                for spec in expand_rust_use_tree(arg, src) {
-                    if let Some(normalized) = normalize_rust_inline_use(&spec, inline_depth) {
-                        seen_specs.insert(normalized.clone());
-                        push_import(out, normalized, "use", node, 0, is_reexport);
+    walk_tree_with_context(root, Scope::default(), |node, scope| {
+        let scoped_parent = std::mem::take(&mut scope.scoped_parent);
+        match node.kind() {
+            "use_declaration" => {
+                if rust_has_cfg_test(node, src) {
+                    return WalkControl::SkipChildren;
+                }
+                let is_reexport = rust_has_visibility(node);
+                if let Some(arg) = node.child_by_field_name("argument") {
+                    for spec in expand_rust_use_tree(arg, src) {
+                        if let Some(normalized) =
+                            normalize_rust_inline_use(&spec, scope.inline_depth)
+                        {
+                            seen_specs.insert(normalized.clone());
+                            push_import(out, normalized, "use", node, 0, is_reexport);
+                        }
                     }
                 }
-            }
-            WalkControl::SkipChildren
-        }
-        "mod_item" => {
-            if rust_has_cfg_test(node, src) {
-                return WalkControl::SkipChildren;
-            }
-            if rust_mod_has_body(node) {
-                return WalkControl::Continue;
-            }
-            if let Some(spec) = rust_mod_specifier(node, src) {
-                push_import(out, spec, "mod", node, 0, false);
-            }
-            WalkControl::SkipChildren
-        }
-        "function_item"
-        | "impl_item"
-        | "struct_item"
-        | "enum_item"
-        | "trait_item"
-        | "const_item"
-        | "static_item"
-        | "type_item"
-        | "macro_definition"
-        | "extern_crate_declaration" => {
-            if rust_has_cfg_test(node, src) {
                 WalkControl::SkipChildren
-            } else {
+            }
+            "mod_item" => {
+                if rust_has_cfg_test(node, src) {
+                    return WalkControl::SkipChildren;
+                }
+                if rust_mod_has_body(node) {
+                    scope.inline_depth += 1;
+                    return WalkControl::Continue;
+                }
+                if let Some(spec) = rust_mod_specifier(node, src) {
+                    push_import(out, spec, "mod", node, 0, false);
+                }
+                WalkControl::SkipChildren
+            }
+            "function_item"
+            | "impl_item"
+            | "struct_item"
+            | "enum_item"
+            | "trait_item"
+            | "const_item"
+            | "static_item"
+            | "type_item"
+            | "macro_definition"
+            | "extern_crate_declaration" => {
+                if rust_has_cfg_test(node, src) {
+                    WalkControl::SkipChildren
+                } else {
+                    WalkControl::Continue
+                }
+            }
+            "scoped_identifier" | "scoped_type_identifier" => {
+                scope.scoped_parent = true;
+                if !scoped_parent && is_pure_rust_scoped_path(node) {
+                    let raw_text = node_text(node, src);
+                    let raw_cow: std::borrow::Cow<'_, str> =
+                        if raw_text.bytes().any(|b| b.is_ascii_whitespace()) {
+                            std::borrow::Cow::Owned(clean_path_whitespace(raw_text))
+                        } else {
+                            std::borrow::Cow::Borrowed(raw_text)
+                        };
+                    if is_valid_rust_qualified_path(&raw_cow)
+                        && let Some(normalized) =
+                            normalize_rust_inline_use(&raw_cow, scope.inline_depth)
+                        && seen_specs.insert(normalized.clone())
+                    {
+                        push_import(out, normalized, "path", node, 0, false);
+                    }
+                    return WalkControl::SkipChildren;
+                }
                 WalkControl::Continue
             }
+            "line_comment" | "block_comment" | "string_literal" | "raw_string_literal"
+            | "char_literal" | "integer_literal" | "float_literal" => WalkControl::SkipChildren,
+            _ => WalkControl::Continue,
         }
-        "scoped_identifier" | "scoped_type_identifier" => {
-            if !node
-                .parent()
-                .is_some_and(|p| matches!(p.kind(), "scoped_identifier" | "scoped_type_identifier"))
-                && is_pure_rust_scoped_path(node)
-            {
-                let raw_text = node_text(node, src);
-                let raw_cow: std::borrow::Cow<'_, str> =
-                    if raw_text.bytes().any(|b| b.is_ascii_whitespace()) {
-                        std::borrow::Cow::Owned(clean_path_whitespace(raw_text))
-                    } else {
-                        std::borrow::Cow::Borrowed(raw_text)
-                    };
-                if is_valid_rust_qualified_path(&raw_cow)
-                    && let Some(normalized) =
-                        normalize_rust_inline_use(&raw_cow, rust_inline_mod_depth(node))
-                    && seen_specs.insert(normalized.clone())
-                {
-                    push_import(out, normalized, "path", node, 0, false);
-                }
-                return WalkControl::SkipChildren;
-            }
-            WalkControl::Continue
-        }
-        "line_comment" | "block_comment" | "string_literal" | "raw_string_literal"
-        | "char_literal" | "integer_literal" | "float_literal" => WalkControl::SkipChildren,
-        _ => WalkControl::Continue,
     });
 }
 

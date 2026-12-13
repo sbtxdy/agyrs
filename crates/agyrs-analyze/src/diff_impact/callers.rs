@@ -678,6 +678,11 @@ pub(crate) fn scan_callers_with_filter_and_cap(
     }
 
     let exclude_inline_tests = scope.exclude_inline_tests;
+    // task_context resolves each call's enclosing function immediately after this scan.
+    let collect_owners = workspace_engine.is_some()
+        && targets
+            .iter()
+            .any(|target| matches!(target.match_kind, CallerMatchKind::Call { .. }));
     let deadline_hit = AtomicBool::new(false);
     let per_file_hits: Vec<Vec<(usize, CallerHit)>> = candidate_files
         .par_iter()
@@ -710,7 +715,7 @@ pub(crate) fn scan_callers_with_filter_and_cap(
             let need_inline_test_symbols =
                 exclude_inline_tests && file_lang == Some(FileLang::Rust);
             let want = AstBundleRequest {
-                symbols: has_secondary || need_inline_test_symbols,
+                symbols: collect_owners || has_secondary || need_inline_test_symbols,
                 noise_spans: true,
                 imports: true,
             };
