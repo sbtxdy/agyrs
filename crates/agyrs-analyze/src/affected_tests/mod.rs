@@ -9,9 +9,11 @@ use crate::workspace_io::{
 use agyrs_core::lang::{is_test_path, named_js_test, test_base};
 use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rayon_bridge::spawn_rayon;
-use agyrs_core::workspace::WorkspaceEngine;
+use agyrs_core::workspace::{IndexedDecodeKind, RepoHandle, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use commands::{Check, Packages};
+use rayon::prelude::*;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -110,7 +112,8 @@ fn family(path: &Path) -> &str {
     }
 }
 
-fn skip_rust_comment_or_string(bytes: &[u8], i: usize) -> Option<usize> {
+fn skip_rust_comment_or_string(source: &str, i: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
     let n = bytes.len();
     if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
         let mut k = i + 2;
@@ -191,8 +194,7 @@ fn skip_rust_comment_or_string(bytes: &[u8], i: usize) -> Option<usize> {
             }
             return Some(k);
         }
-        if let Ok(rest) = std::str::from_utf8(&bytes[i + 1..])
-            && let Some(ch) = rest.chars().next()
+        if let Some(ch) = source[i + 1..].chars().next()
             && ch != '\n'
             && ch != '\r'
         {
@@ -225,7 +227,7 @@ pub(crate) fn rust_source_has_tests(source: &str) -> bool {
     let mut i = 0usize;
 
     while i < n {
-        if let Some(next_i) = skip_rust_comment_or_string(bytes, i) {
+        if let Some(next_i) = skip_rust_comment_or_string(source, i) {
             i = next_i;
             continue;
         }
@@ -239,7 +241,7 @@ pub(crate) fn rust_source_has_tests(source: &str) -> bool {
                 let mut depth = 1usize;
                 let mut compact = String::from("#[");
                 while k < n && depth > 0 {
-                    if let Some(next_k) = skip_rust_comment_or_string(bytes, k) {
+                    if let Some(next_k) = skip_rust_comment_or_string(source, k) {
                         k = next_k;
                         continue;
                     }
@@ -268,9 +270,25 @@ pub(crate) fn rust_source_has_tests(source: &str) -> bool {
     false
 }
 
-fn rust_has_tests(root: &Path, rel: &str) -> bool {
-    read_bounded_text(&root.join(rel), 2 * 1024 * 1024)
-        .is_some_and(|text| rust_source_has_tests(&text))
+fn rust_test_source(root: &Path, rel: &str, repo: Option<&RepoHandle>) -> Option<Arc<str>> {
+    const MAX_BYTES: u64 = 2 * 1024 * 1024;
+    let path = root.join(rel);
+    let cached = repo.and_then(|repo| {
+        let state = repo.read_state();
+        let file = &state.files[*state.path_to_idx.get(rel)?];
+        // The index tries GB18030 before lossy UTF-8, unlike read_bounded_text.
+        if !state.has_healthy_catalog() || file.decode_kind == IndexedDecodeKind::NonUtf8Auto {
+            return None;
+        }
+        Some((file.text.clone()?, file.fingerprint))
+    });
+    if let Some((text, fp)) = cached
+        && fp.len <= MAX_BYTES
+        && crate::workspace_io::regular_file_fingerprint(&path) == Some(fp)
+    {
+        return Some(text);
+    }
+    read_bounded_text(&path, MAX_BYTES).map(Arc::from)
 }
 
 fn push_truncated_first_line(out: &mut String, line: &str, budget: DualBudget) -> bool {
@@ -305,15 +323,15 @@ fn ranked_checks(
         .filter(|p| !root.join(p).is_dir())
         .cloned()
         .collect();
-    let inventory = engine
-        .and_then(|eng| {
-            let repo = eng.get_or_create_repo(root);
-            if agyrs_core::paths::canonicalize_best_effort(root) != repo.root() {
-                return None;
-            }
+    let repo = engine
+        .map(|eng| eng.get_or_create_repo(root))
+        .filter(|repo| agyrs_core::paths::canonicalize_best_effort(root) == repo.root());
+    let inventory = repo
+        .as_ref()
+        .and_then(|repo| {
             repo.sync_if_needed(false);
             let state = repo.read_state();
-            if !state.initialized || state.has_symlinks || state.catalog_truncated {
+            if !state.has_healthy_catalog() {
                 return None;
             }
             // Explicit hidden/ignored directories absent from the tracked catalog fall back to disk walk.
@@ -442,28 +460,49 @@ fn ranked_checks(
         .filter(|p| !matches!(family(Path::new(p)), "rs" | "js" | "py" | "go"))
         .map(String::as_str)
         .collect();
-    let possible: BTreeSet<_> = inventory
+    let mut possible: Vec<_> = inventory
         .files
         .iter()
         .map(|f| f.rel_path.as_str())
         .chain(reached.keys().map(String::as_str))
         .collect();
-    for rel in possible {
+    possible.sort_unstable();
+    possible.dedup();
+    // Keep path order for ranking ties and bound speculative reads near the deadline.
+    let candidates = possible
+        .chunks(128)
+        .take_while(|_| Instant::now() < deadline)
+        .flat_map(|batch| {
+            batch
+                .par_iter()
+                .copied()
+                .filter_map(|rel| {
+                    let named = test_base(Path::new(rel));
+                    let hops = reached.get(rel);
+                    if named.is_none() {
+                        if hops.is_none() || !rel.ends_with(".rs") || Instant::now() >= deadline {
+                            return None;
+                        }
+                        let source = rust_test_source(root, rel, repo.as_deref())?;
+                        if !rust_source_has_tests(&source) {
+                            return None;
+                        }
+                    }
+                    Some((rel, named, hops))
+                })
+                .collect::<Vec<_>>()
+        });
+    for (rel, named, hops) in candidates {
         if Instant::now() >= deadline {
             break;
         }
         let path = Path::new(rel);
-        let named = test_base(path);
-        let hops = reached.get(rel);
+        let source = LazyCell::new(|| rust_test_source(root, rel, repo.as_deref()));
         let contract = path.extension().is_some_and(|ext| ext == "rs")
             && path
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .is_some_and(|s| s.starts_with("contract_"));
-        if named.is_none() && !(hops.is_some() && rel.ends_with(".rs") && rust_has_tests(root, rel))
-        {
-            continue;
-        }
         let (priority, evidence, why) = if let Some(hops) = hops {
             match hops {
                 0 => (Priority::Direct, Evidence::Graph, "changed module"),
@@ -473,7 +512,8 @@ fn ranked_checks(
             }
         } else if contract
             && !assets.is_empty()
-            && read_bounded_text(&root.join(rel), 2 * 1024 * 1024)
+            && source
+                .as_deref()
                 .is_some_and(|test| test.split('"').any(|literal| assets.contains(literal)))
         {
             (
@@ -521,8 +561,11 @@ fn ranked_checks(
                 let Some((mut cmd, narrow)) = packages.rust(rel) else {
                     continue;
                 };
-                // Helpers under tests/ are not standalone Cargo targets.
-                if !narrow && !rust_has_tests(root, rel) {
+                // Unnamed files already passed the inline test check in the parallel scan.
+                if !narrow
+                    && named.is_some()
+                    && !source.as_deref().is_some_and(rust_source_has_tests)
+                {
                     continue;
                 }
                 if contract
@@ -702,4 +745,40 @@ pub(crate) async fn for_paths(
         || ToolOutput::err("Test discovery worker failed."),
         ToolOutput::ok,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rust_test_source_reuses_only_current_compatible_text() {
+        let ws = crate::tests::TempDirGuard::new("rust-test-source");
+        let source = "src/lib.rs";
+        let legacy = "src/legacy.rs";
+        ws.write(source, "pub fn plain() {}\n");
+        ws.write_bytes(legacy, b"// \xd6\xd0\n#[test] fn check() {}\n");
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(ws.path());
+        repo.sync_if_needed(true);
+        let original = {
+            let state = repo.read_state();
+            assert_eq!(
+                state.files[state.path_to_idx[legacy]].decode_kind,
+                IndexedDecodeKind::NonUtf8Auto
+            );
+            state.files[state.path_to_idx[source]]
+                .text
+                .clone()
+                .expect("indexed source")
+        };
+        let read = |rel| rust_test_source(ws.path(), rel, Some(&repo)).expect("test source");
+        assert!(Arc::ptr_eq(&read(source), &original));
+        assert_eq!(
+            read(legacy).as_ref(),
+            read_bounded_text(&ws.path().join(legacy), 1024).expect("disk decoding")
+        );
+        ws.write(source, "#[test] fn newly_added() {}\n");
+        assert!(rust_source_has_tests(&read(source)));
+    }
 }

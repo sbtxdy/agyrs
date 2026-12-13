@@ -1,3 +1,4 @@
+use crate::dep_graph::CargoWorkspace;
 use crate::workspace_io::read_bounded_text;
 use agyrs_core::toml::{CargoManifestInfo, parse_cargo_toml_str};
 use serde_json::Value;
@@ -186,32 +187,67 @@ impl Check {
     }
 }
 
+struct CargoPackage {
+    command: String,
+    default_tests: bool,
+    has_lib: bool,
+}
+
+impl CargoPackage {
+    fn new(
+        root: &Path,
+        dir: &Path,
+        workspace: &CargoWorkspace,
+        info: &CargoManifestInfo,
+        raw: &str,
+    ) -> Option<Self> {
+        let pkg = argument(info.package_name.as_deref()?)?;
+        let command = format!("cargo test -p {pkg}");
+        let command = if workspace.contains(root, dir) {
+            command
+        } else {
+            from_directory(root, dir, command)?
+        };
+        let default_tests = !raw.lines().any(|line| {
+            line.contains("required-features") || line.contains("test") && line.contains("false")
+        });
+        let has_lib = dir
+            .join(info.lib_path.as_deref().unwrap_or("src/lib.rs"))
+            .is_file();
+        Some(Self {
+            command,
+            default_tests,
+            has_lib,
+        })
+    }
+}
+
 pub(super) struct Packages<'a> {
     root: &'a Path,
-    workspace_members: Vec<String>,
-    workspace_exclude: Vec<String>,
-    cargo: HashMap<PathBuf, (CargoManifestInfo, bool)>,
+    workspace: CargoWorkspace,
+    cargo: HashMap<PathBuf, Option<CargoPackage>>,
     js: HashMap<PathBuf, Option<JsPackage>>,
 }
 
 impl<'a> Packages<'a> {
     pub(super) fn new(root: &'a Path) -> Self {
-        let (workspace_members, workspace_exclude) =
-            read_bounded_text(&root.join("Cargo.toml"), MAX_MANIFEST)
-                .map(|raw| {
-                    let info = parse_cargo_toml_str(&raw);
-                    if info.is_workspace {
-                        (info.workspace_members, info.workspace_exclude)
-                    } else {
-                        (Vec::new(), Vec::new())
-                    }
-                })
-                .unwrap_or_default();
+        let mut workspace = CargoWorkspace::default();
+        let mut cargo = HashMap::new();
+        let manifest = root.join("Cargo.toml");
+        if let Some(raw) = read_bounded_text(&manifest, MAX_MANIFEST) {
+            let info = parse_cargo_toml_str(&raw);
+            if info.is_workspace {
+                workspace = CargoWorkspace::new(&info);
+            }
+            cargo.insert(
+                manifest,
+                CargoPackage::new(root, root, &workspace, &info, &raw),
+            );
+        }
         Self {
             root,
-            workspace_members,
-            workspace_exclude,
-            cargo: HashMap::new(),
+            workspace,
+            cargo,
             js: HashMap::new(),
         }
     }
@@ -220,32 +256,18 @@ impl<'a> Packages<'a> {
         let path = self.root.join(rel);
         let manifest = nearest_manifest(self.root, &path, "Cargo.toml")?;
         let dir = manifest.parent()?;
-        let (info, default_tests) = self.cargo.entry(manifest.clone()).or_insert_with(|| {
-            let raw = read_bounded_text(&manifest, MAX_MANIFEST).unwrap_or_default();
-            let default_tests = !raw.lines().any(|line| {
-                line.contains("required-features")
-                    || line.contains("test") && line.contains("false")
-            });
-            (parse_cargo_toml_str(&raw), default_tests)
-        });
-        let pkg = argument(info.package_name.as_deref()?)?;
+        let package = self
+            .cargo
+            .entry(manifest.clone())
+            .or_insert_with(|| {
+                let raw = read_bounded_text(&manifest, MAX_MANIFEST)?;
+                let info = parse_cargo_toml_str(&raw);
+                CargoPackage::new(self.root, dir, &self.workspace, &info, &raw)
+            })
+            .as_ref()?;
         let local = path.strip_prefix(dir).ok()?;
         let target = integration_target(local).filter(|_| path.is_file());
-        let command = format!("cargo test -p {pkg}");
-        let package = if crate::dep_graph::cargo_workspace_lists_member(
-            self.root,
-            dir,
-            &self.workspace_members,
-        ) && !crate::dep_graph::cargo_workspace_excludes_member(
-            self.root,
-            dir,
-            &self.workspace_exclude,
-        ) {
-            command
-        } else {
-            from_directory(self.root, dir, command)?
-        };
-        let mut check = Check::new(package.clone());
+        let mut check = Check::new(package.command.clone());
         if let Some(target) = target {
             check
                 .text
@@ -254,17 +276,17 @@ impl<'a> Packages<'a> {
             check.text.push_str(" --tests");
         } else if local != Path::new("src/main.rs")
             && !local.starts_with("src/bin")
-            && dir
-                .join(info.lib_path.as_deref().unwrap_or("src/lib.rs"))
-                .is_file()
+            && package.has_lib
         {
             check.text.push_str(" --lib");
         }
-        if *default_tests && check.text != package {
+        if package.default_tests && check.text != package.command {
             if !check.text.ends_with(" --tests") {
-                check.covered_by.push(format!("{package} --tests"));
+                check
+                    .covered_by
+                    .push(format!("{} --tests", package.command));
             }
-            check.covered_by.push(package);
+            check.covered_by.push(package.command.clone());
         }
         Some((check, target.is_some()))
     }
