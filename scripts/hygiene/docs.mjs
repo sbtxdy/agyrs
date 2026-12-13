@@ -224,7 +224,7 @@ export function checkForbiddenPlanArchiveDirs(rootDir = ROOT) {
 // ---------------------------------------------------------------------------
 export function checkOrphanDocsAndSpecs(rootDir, indexCorpus, agentsText = indexCorpus) {
   const issues = [];
-  for (const dirName of ["docs", "specs"]) {
+  for (const dirName of ["docs", "specs", "scripts"]) {
     for (const docFile of walkFiles(path.join(rootDir, dirName), (_, n) => n.endsWith(".md"))) {
       const rel = path.relative(rootDir, docFile).split(path.sep).join("/");
       if (dirName === "specs") {
@@ -268,7 +268,7 @@ export function checkDocDriftAndOrphans(managedDocFiles) {
   addIssues(checkOrphanDocsAndSpecs(ROOT, indexCorpus, agentsText));
 
   // 6b. Every non-test script under scripts/ must be referenced outside itself and its paired test.
-  const scriptExts = /\.(?:mjs|ps1|sh|bash)$/i;
+  const scriptExts = /\.(?:mjs|ps1|sh|bash|py)$/i;
   const isTestScript = (name) => /\.(?:test|spec)\.[a-z0-9]+$/i.test(name);
   const allScripts = walkFiles(path.join(ROOT, "scripts"), (_, n) => scriptExts.test(n));
   const isGuard = rel => rel === "scripts/check-hygiene.mjs" || rel.startsWith("scripts/hygiene/");

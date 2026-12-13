@@ -43,7 +43,7 @@ import { findAbsPathTestPathViolations } from "./hygiene/regressions.mjs";
 import { checkWorkspaceLibPubExports } from "./hygiene/exports.mjs";
 import { checkReachableExitsAndProvenance } from "./hygiene/provenance.mjs";
 
-export { extractProdEntries } from "./hygiene/source.mjs";
+export { extractProdEntries, getManagedDocFiles } from "./hygiene/source.mjs";
 export {
   loadCargoMetadataDeps, checkCrateDependencyBoundaries, findUnreviewedSpawnLoops,
   findProdAllowViolations, findProdExpectViolations, checkWin32LintsLockstep, findProdUnwraps,

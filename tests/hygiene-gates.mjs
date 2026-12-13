@@ -28,6 +28,7 @@ import {
   findProdExpectViolations,
   findProdUnwraps,
   findUnreviewedSpawnLoops,
+  getManagedDocFiles,
   loadCargoMetadataDeps,
 } from "../scripts/check-hygiene.mjs";
 import { buildRegistrationEnv } from "../scripts/child-env.mjs";
@@ -911,6 +912,15 @@ test("anti-regrowth guards block plans/archives/specs/changes, unregistered root
   assert.equal(docIssues.length, 1, JSON.stringify(docIssues));
   assert.equal(docIssues[0].rule, "ORPHAN_DOC");
   assert.ok(docIssues[0].location.includes("specs/readme_only.md"));
+  fs.mkdirSync(path.join(tmp, "scripts"), { recursive: true });
+  fs.writeFileSync(path.join(tmp, "scripts", "experiment.md"), "# Experiment\n");
+  assert.ok(checkOrphanDocsAndSpecs(tmp, indexCorpus, agentsText).some(
+    issue => issue.rule === "ORPHAN_DOC" && issue.location.includes("scripts/experiment.md")
+  ));
+  assert.ok(
+    getManagedDocFiles(tmp).some(file => file.endsWith(path.join("scripts", "experiment.md"))),
+    "scripts/*.md must be included in managed doc link and drift checks"
+  );
 
   const retiredShellIssues = checkRetiredShellCliDocs([
     { rel: "crates/agyrs-shell/Cargo.toml", text: 'description = "Windows shell and diagnostics MCP server and CLI"' },

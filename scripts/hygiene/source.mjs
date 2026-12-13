@@ -86,18 +86,19 @@ export function getSrcRsFiles(srcDir) {
   return list;
 }
 
-export function getManagedDocFiles() {
+export function getManagedDocFiles(rootDir = ROOT) {
   return [
-    path.join(ROOT, "AGENTS.md"),
-    path.join(ROOT, "README.md"),
-    path.join(ROOT, "README.zh-CN.md"),
-    path.join(ROOT, "CONTRIBUTING.md"),
-    path.join(ROOT, "SECURITY.md"),
-    path.join(ROOT, "CHANGELOG.md"),
-    ...walkFiles(path.join(ROOT, "docs"), (_, n) => n.endsWith(".md")),
-    ...walkFiles(path.join(ROOT, "specs"), (_, n) => n.endsWith(".md")),
-    ...walkFiles(path.join(ROOT, "plugin"), (_, n) => n.endsWith(".md")),
-    ...walkFiles(path.join(ROOT, "skills"), (_, n) => n.endsWith(".md")),
+    path.join(rootDir, "AGENTS.md"),
+    path.join(rootDir, "README.md"),
+    path.join(rootDir, "README.zh-CN.md"),
+    path.join(rootDir, "CONTRIBUTING.md"),
+    path.join(rootDir, "SECURITY.md"),
+    path.join(rootDir, "CHANGELOG.md"),
+    ...walkFiles(path.join(rootDir, "docs"), (_, n) => n.endsWith(".md")),
+    ...walkFiles(path.join(rootDir, "specs"), (_, n) => n.endsWith(".md")),
+    ...walkFiles(path.join(rootDir, "scripts"), (_, n) => n.endsWith(".md")),
+    ...walkFiles(path.join(rootDir, "plugin"), (_, n) => n.endsWith(".md")),
+    ...walkFiles(path.join(rootDir, "skills"), (_, n) => n.endsWith(".md")),
   ].filter((p) => fs.existsSync(p));
 }
 

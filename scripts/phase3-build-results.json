@@ -1,0 +1,844 @@
+{
+  "revision": "0ec6d253531afc4317acda1ef2dc3aa1eb4f520d",
+  "jobs": 6,
+  "initial_build_s": 195.2849705999979,
+  "probe_build_s": 165.79450820000056,
+  "opt2_build_s": 442.1110905000023,
+  "python": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]",
+  "windows_build": 26300,
+  "profile": "drill",
+  "rounds": 5,
+  "order": "ABBA",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "artifacts": {
+    "baseline.exe": {
+      "bytes": 46103040,
+      "sha256": "55d39a49ef8a54ef2c8da0ba53a9726d815e6f56ec1e043d1b17a9c386941867"
+    },
+    "opt2.exe": {
+      "bytes": 52296704,
+      "sha256": "24d2068b20ce93831aee7e81b648cca10a681b8705871e50d8fa920b22951f77"
+    },
+    "probe.exe": {
+      "bytes": 46049280,
+      "sha256": "72d49bea7d464dc9e41e14b58c7a8604d4f72300037dc843712cd2f0e0124c42"
+    }
+  },
+  "zstd": {
+    "version": 10600,
+    "samples": [
+      {
+        "level": 0,
+        "iteration": 0,
+        "bytes": 46103040,
+        "pack_ms": 6.878,
+        "unpack_ms": 6.636
+      },
+      {
+        "level": 3,
+        "iteration": 0,
+        "bytes": 10307720,
+        "pack_ms": 466.058,
+        "unpack_ms": 137.344
+      },
+      {
+        "level": 3,
+        "iteration": 1,
+        "bytes": 10307720,
+        "pack_ms": 340.879,
+        "unpack_ms": 105.733
+      },
+      {
+        "level": 0,
+        "iteration": 1,
+        "bytes": 46103040,
+        "pack_ms": 9.342,
+        "unpack_ms": 14.657
+      },
+      {
+        "level": 0,
+        "iteration": 2,
+        "bytes": 46103040,
+        "pack_ms": 7.22,
+        "unpack_ms": 7.034
+      },
+      {
+        "level": 3,
+        "iteration": 2,
+        "bytes": 10307720,
+        "pack_ms": 498.546,
+        "unpack_ms": 97.792
+      },
+      {
+        "level": 3,
+        "iteration": 3,
+        "bytes": 10307720,
+        "pack_ms": 342.119,
+        "unpack_ms": 116.03
+      },
+      {
+        "level": 0,
+        "iteration": 3,
+        "bytes": 46103040,
+        "pack_ms": 10.203,
+        "unpack_ms": 13.458
+      },
+      {
+        "level": 0,
+        "iteration": 4,
+        "bytes": 46103040,
+        "pack_ms": 5.983,
+        "unpack_ms": 5.789
+      },
+      {
+        "level": 3,
+        "iteration": 4,
+        "bytes": 10307720,
+        "pack_ms": 440.685,
+        "unpack_ms": 97.221
+      },
+      {
+        "level": 3,
+        "iteration": 5,
+        "bytes": 10307720,
+        "pack_ms": 348.202,
+        "unpack_ms": 101.803
+      },
+      {
+        "level": 0,
+        "iteration": 5,
+        "bytes": 46103040,
+        "pack_ms": 7.311,
+        "unpack_ms": 6.418
+      }
+    ]
+  },
+  "cases": {
+    "read": {
+      "baseline": [
+        {
+          "init_ms": 39.792,
+          "peak_ws_bytes": 13398016,
+          "cold": {
+            "ms": 12.462
+          },
+          "warm": [
+            {
+              "ms": 7.796
+            },
+            {
+              "ms": 6.644
+            },
+            {
+              "ms": 7.846
+            },
+            {
+              "ms": 5.078
+            },
+            {
+              "ms": 5.312
+            }
+          ]
+        },
+        {
+          "init_ms": 35.609,
+          "peak_ws_bytes": 13447168,
+          "cold": {
+            "ms": 10.57
+          },
+          "warm": [
+            {
+              "ms": 7.076
+            },
+            {
+              "ms": 7.811
+            },
+            {
+              "ms": 9.209
+            },
+            {
+              "ms": 8.003
+            },
+            {
+              "ms": 8.117
+            }
+          ]
+        }
+      ],
+      "opt2": [
+        {
+          "init_ms": 73.697,
+          "peak_ws_bytes": 13332480,
+          "cold": {
+            "ms": 12.545
+          },
+          "warm": [
+            {
+              "ms": 7.91
+            },
+            {
+              "ms": 6.669
+            },
+            {
+              "ms": 6.888
+            },
+            {
+              "ms": 5.206
+            },
+            {
+              "ms": 6.697
+            }
+          ]
+        },
+        {
+          "init_ms": 30.829,
+          "peak_ws_bytes": 13615104,
+          "cold": {
+            "ms": 13.658
+          },
+          "warm": [
+            {
+              "ms": 8.371
+            },
+            {
+              "ms": 6.583
+            },
+            {
+              "ms": 7.088
+            },
+            {
+              "ms": 6.614
+            },
+            {
+              "ms": 7.605
+            }
+          ]
+        }
+      ]
+    },
+    "logs": {
+      "probe": [
+        {
+          "init_ms": 39.755,
+          "peak_ws_bytes": 28377088,
+          "cold": {
+            "ms": 371.752,
+            "tails": 8,
+            "total": 8
+          },
+          "warm": [
+            {
+              "ms": 385.266,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 321.802,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 317.282,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 388.127,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 306.462,
+              "tails": 8,
+              "total": 8
+            }
+          ]
+        },
+        {
+          "init_ms": 34.67,
+          "peak_ws_bytes": 28692480,
+          "cold": {
+            "ms": 301.366,
+            "tails": 8,
+            "total": 8
+          },
+          "warm": [
+            {
+              "ms": 317.741,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 311.764,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 334.937,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 365.921,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 351.561,
+              "tails": 8,
+              "total": 8
+            }
+          ]
+        }
+      ],
+      "PHASE3_IOCP": [
+        {
+          "init_ms": 36.017,
+          "peak_ws_bytes": 28106752,
+          "cold": {
+            "ms": 333.167,
+            "tails": 8,
+            "total": 8
+          },
+          "warm": [
+            {
+              "ms": 332.192,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 371.925,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 370.097,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 385.708,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 359.783,
+              "tails": 8,
+              "total": 8
+            }
+          ]
+        },
+        {
+          "init_ms": 39.093,
+          "peak_ws_bytes": 27774976,
+          "cold": {
+            "ms": 385.949,
+            "tails": 8,
+            "total": 8
+          },
+          "warm": [
+            {
+              "ms": 401.702,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 359.701,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 532.629,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 413.133,
+              "tails": 8,
+              "total": 8
+            },
+            {
+              "ms": 417.582,
+              "tails": 8,
+              "total": 8
+            }
+          ]
+        }
+      ]
+    },
+    "sharing": {
+      "probe": [
+        {
+          "init_ms": 40.234,
+          "peak_ws_bytes": 12857344,
+          "cold": {
+            "ms": 62.623,
+            "total": 1,
+            "applied": 1
+          },
+          "warm": [
+            {
+              "ms": 55.072,
+              "total": 1,
+              "applied": 1
+            },
+            {
+              "ms": 58.106,
+              "total": 1,
+              "applied": 1
+            },
+            {
+              "ms": 50.916,
+              "total": 1,
+              "applied": 1
+            },
+            {
+              "ms": 75.133,
+              "total": 1,
+              "applied": 1
+            },
+            {
+              "ms": 61.163,
+              "total": 1,
+              "applied": 1
+            }
+          ]
+        },
+        {
+          "init_ms": 30.983,
+          "peak_ws_bytes": 12845056,
+          "cold": {
+            "ms": 85.413,
+            "total": 1,
+            "applied": 1
+          },
+          "warm": [
+            {
+              "ms": 57.302,
+              "total": 1,
+              "applied": 1
+            },
+            {
+              "ms": 50.696,
+              "total": 1,
+              "applied": 1
+            },
+            {
+              "ms": 54.8,
+              "total": 1,
+              "applied": 1
+            },
+            {
+              "ms": 37.149,
+              "total": 1,
+              "applied": 1
+            },
+            {
+              "ms": 59.481,
+              "total": 1,
+              "applied": 1
+            }
+          ]
+        }
+      ],
+      "PHASE3_ONCE": [
+        {
+          "init_ms": 39.743,
+          "peak_ws_bytes": 21401600,
+          "cold": {
+            "ms": 58.086,
+            "total": 1,
+            "sharing_failure": 1
+          },
+          "warm": [
+            {
+              "ms": 120.603,
+              "total": 1,
+              "sharing_failure": 1
+            },
+            {
+              "ms": 109.902,
+              "total": 1,
+              "sharing_failure": 1
+            },
+            {
+              "ms": 130.076,
+              "total": 1,
+              "sharing_failure": 1
+            },
+            {
+              "ms": 121.19,
+              "total": 1,
+              "sharing_failure": 1
+            },
+            {
+              "ms": 128.397,
+              "total": 1,
+              "sharing_failure": 1
+            }
+          ]
+        },
+        {
+          "init_ms": 41.618,
+          "peak_ws_bytes": 21475328,
+          "cold": {
+            "ms": 80.486,
+            "total": 1,
+            "sharing_failure": 1
+          },
+          "warm": [
+            {
+              "ms": 120.281,
+              "total": 1,
+              "sharing_failure": 1
+            },
+            {
+              "ms": 137.177,
+              "total": 1,
+              "sharing_failure": 1
+            },
+            {
+              "ms": 165.08,
+              "total": 1,
+              "sharing_failure": 1
+            },
+            {
+              "ms": 211.639,
+              "total": 1,
+              "sharing_failure": 1
+            },
+            {
+              "ms": 103.494,
+              "total": 1,
+              "sharing_failure": 1
+            }
+          ]
+        }
+      ]
+    },
+    "distinct": {
+      "probe": [
+        {
+          "init_ms": 33.488,
+          "peak_ws_bytes": 13283328,
+          "cold": {
+            "ms": 76.351,
+            "total": 4,
+            "applied": 4
+          },
+          "warm": [
+            {
+              "ms": 53.223,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 43.741,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 50.899,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 50.179,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 53.91,
+              "total": 4,
+              "applied": 4
+            }
+          ]
+        },
+        {
+          "init_ms": 29.438,
+          "peak_ws_bytes": 17088512,
+          "cold": {
+            "ms": 93.424,
+            "total": 4,
+            "applied": 4
+          },
+          "warm": [
+            {
+              "ms": 65.517,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 59.042,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 61.19,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 53.158,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 60.61,
+              "total": 4,
+              "applied": 4
+            }
+          ]
+        }
+      ],
+      "PHASE3_STRIPE": [
+        {
+          "init_ms": 26.718,
+          "peak_ws_bytes": 17108992,
+          "cold": {
+            "ms": 55.492,
+            "total": 4,
+            "applied": 4
+          },
+          "warm": [
+            {
+              "ms": 36.841,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 44.398,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 37.269,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 39.942,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 36.953,
+              "total": 4,
+              "applied": 4
+            }
+          ]
+        },
+        {
+          "init_ms": 39.993,
+          "peak_ws_bytes": 13299712,
+          "cold": {
+            "ms": 69.454,
+            "total": 4,
+            "applied": 4
+          },
+          "warm": [
+            {
+              "ms": 41.627,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 37.667,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 45.551,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 43.408,
+              "total": 4,
+              "applied": 4
+            },
+            {
+              "ms": 40.18,
+              "total": 4,
+              "applied": 4
+            }
+          ]
+        }
+      ]
+    },
+    "same": {
+      "probe": [
+        {
+          "init_ms": 44.505,
+          "peak_ws_bytes": 13320192,
+          "cold": {
+            "ms": 56.331,
+            "total": 4,
+            "applied": 1,
+            "conflict": 3
+          },
+          "warm": [
+            {
+              "ms": 28.728,
+              "total": 4,
+              "conflict": 3,
+              "applied": 1
+            },
+            {
+              "ms": 29.83,
+              "total": 4,
+              "conflict": 3,
+              "applied": 1
+            },
+            {
+              "ms": 26.863,
+              "total": 4,
+              "conflict": 3,
+              "applied": 1
+            },
+            {
+              "ms": 25.599,
+              "total": 4,
+              "conflict": 3,
+              "applied": 1
+            },
+            {
+              "ms": 22.662,
+              "total": 4,
+              "conflict": 3,
+              "applied": 1
+            }
+          ]
+        },
+        {
+          "init_ms": 29.454,
+          "peak_ws_bytes": 17182720,
+          "cold": {
+            "ms": 38.374,
+            "total": 4,
+            "conflict": 3,
+            "applied": 1
+          },
+          "warm": [
+            {
+              "ms": 28.489,
+              "total": 4,
+              "applied": 1,
+              "conflict": 3
+            },
+            {
+              "ms": 28.938,
+              "total": 4,
+              "conflict": 3,
+              "applied": 1
+            },
+            {
+              "ms": 20.968,
+              "total": 4,
+              "conflict": 3,
+              "applied": 1
+            },
+            {
+              "ms": 21.854,
+              "total": 4,
+              "conflict": 3,
+              "applied": 1
+            },
+            {
+              "ms": 16.919,
+              "total": 4,
+              "conflict": 3,
+              "applied": 1
+            }
+          ]
+        }
+      ],
+      "PHASE3_STRIPE": [
+        {
+          "init_ms": 36.421,
+          "peak_ws_bytes": 13299712,
+          "cold": {
+            "ms": 49.012,
+            "total": 4,
+            "conflict": 3,
+            "applied": 1
+          },
+          "warm": [
+            {
+              "ms": 28.027,
+              "total": 4,
+              "applied": 1,
+              "conflict": 3
+            },
+            {
+              "ms": 23.528,
+              "total": 4,
+              "applied": 1,
+              "conflict": 3
+            },
+            {
+              "ms": 27.554,
+              "total": 4,
+              "conflict": 3,
+              "applied": 1
+            },
+            {
+              "ms": 27.385,
+              "total": 4,
+              "conflict": 3,
+              "applied": 1
+            },
+            {
+              "ms": 27.083,
+              "total": 4,
+              "applied": 1,
+              "conflict": 3
+            }
+          ]
+        },
+        {
+          "init_ms": 37.164,
+          "peak_ws_bytes": 13340672,
+          "cold": {
+            "ms": 54.22,
+            "total": 4,
+            "conflict": 3,
+            "applied": 1
+          },
+          "warm": [
+            {
+              "ms": 28.661,
+              "total": 4,
+              "conflict": 3,
+              "applied": 1
+            },
+            {
+              "ms": 26.586,
+              "total": 4,
+              "applied": 1,
+              "conflict": 3
+            },
+            {
+              "ms": 24.426,
+              "total": 4,
+              "applied": 1,
+              "conflict": 3
+            },
+            {
+              "ms": 25.157,
+              "total": 4,
+              "applied": 1,
+              "conflict": 3
+            },
+            {
+              "ms": 24.737,
+              "total": 4,
+              "applied": 1,
+              "conflict": 3
+            }
+          ]
+        }
+      ]
+    }
+  }
+}
