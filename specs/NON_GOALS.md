@@ -36,4 +36,3 @@
 - **暂缓**：Supervisor 独立写通道重构与冷建库异步取消。
 - **Windows 限制**：并发 `job_kill(discard: true)` 与 `log_read` 可能触发 `STATUS_DELETE_PENDING`；`policy.rs` 无锁读与原子改名偶有共享冲突；Restart Manager 查询文件锁可能阻塞在内核或驱动中。
 - **排空等待**：独立进程 stdin EOF 后等待在途 `spawn_blocking` 排空；MCP stdio 畸形截断超大 `Content-Length` 帧可能导致流排空挂起。
-- **多行尾随空白匹配**：`agyrs-edits` 的尾随空白回退可能把多行目标匹配到普通文本行的标识符后缀。属性测试已缩减出 `content="header\nr  \n\t\n    neighbor\n"`、`target="r\t\n\t"`，待补行首边界处理和固定回归测试。

@@ -7,6 +7,7 @@ use crate::plan::diagnostics::{
 };
 use crate::plan::matcher::{
     HunkMatchContext, SingleHunkOutcome, disambiguate_by_start_line_only, get_line_info,
+    is_ident_char,
 };
 use crate::plan::reindent::{
     detect_file_indent_step, get_leading_whitespace, measure_indent_cols, reindent_replacement,
@@ -28,10 +29,6 @@ fn split_anchor_lines(norm_anchor: &str) -> Vec<&str> {
         .unwrap_or(norm_anchor)
         .split('\n')
         .collect()
-}
-
-fn is_ident_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
 }
 
 pub(crate) fn is_anchor_prefix_match(file_body: &str, anchor_body: &str) -> bool {

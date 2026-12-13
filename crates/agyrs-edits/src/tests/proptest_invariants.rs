@@ -762,7 +762,9 @@ proptest! {
     #[test]
     fn trailing_ws_fallback_rejects_mid_line_and_mid_identifier_prefixes(
         ident in "[a-z]{2,6}_[0-9]{1,4}",
-        mid_word_prefix in "[a-z_]{1,4}",
+        mid_word_prefix in "[a-z_0-9前]{1,4}",
+        indent in "[ \t]{0,4}",
+        final_newline in any::<bool>(),
         tail_token in "[a-z0-9]{1,5}",
         line_ws_count in 0usize..4,
         target_ws_count in 1usize..4,
@@ -773,11 +775,15 @@ proptest! {
         let target_ws: String = std::iter::repeat_n(ws_ch, target_ws_count).collect();
         let target = format!("{ident}{target_ws}");
 
-        for content in [
+        let end = if final_newline { "\n" } else { "" };
+        let prefixed = format!("{indent}{mid_word_prefix}{ident}");
+        for (content, target) in [
             // Followed by another token on the same line -> mid-line hit must be rejected.
-            format!("{ident} {tail_token}{line_ws}\n"),
+            (format!("{ident} {tail_token}{line_ws}\n"), target.clone()),
             // Preceded immediately by identifier character at line end -> mid-identifier split must be rejected.
-            format!("{mid_word_prefix}{ident}{line_ws}\n"),
+            (format!("{prefixed}{line_ws}{end}"), target.clone()),
+            (format!("{prefixed}\n{tail_token}{end}"), format!("{target}\n{tail_token}")),
+            (format!("{prefixed}\n{line_ws}{end}"), format!("{target}\n\t")),
         ] {
             let line_starts = compute_line_starts(&content);
             let hunk = EditHunk {
