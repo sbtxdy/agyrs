@@ -21,8 +21,7 @@ const ACTIONS: &[(&str, &str)] = &[
     ("监听", "watch|listen"),
     ("去重", "dedup|deduplicate"),
     ("分页", "page|paging|pagination"),
-    ("回滚", "rollback|revert"),
-    ("撤回", "rollback|undo"),
+    ("回滚", "rollback|revert|撤回|undo"),
     ("取消", "cancel"),
     ("重命名", "rename"),
     ("删除", "delete|deletion|remove|removal|移除|去掉"),
@@ -123,7 +122,9 @@ impl Query {
             let token = token.trim_matches(['.', '/', '\\', '-']);
             if token.contains(['/', '\\', '.']) {
                 paths.push(token.replace('\\', "/").to_ascii_lowercase());
-            } else if token.contains(['_', '-']) || token.chars().any(|c| c.is_ascii_uppercase()) {
+            } else if token.contains(['_', '-'])
+                || token.bytes().skip(1).any(|c| c.is_ascii_uppercase())
+            {
                 names.push(regex::escape(token));
             }
         }
@@ -137,6 +138,7 @@ impl Query {
         };
         let mut tokenized = String::new();
         let mut ascii = false;
+        let multiple_files = scan.contains("多文件");
         for ch in scan.replace("多文件", "文件").chars() {
             if ch.is_ascii() != ascii {
                 tokenized.push(' ');
@@ -177,7 +179,11 @@ impl Query {
                     || (aliases.split('|').any(|term| term == word)
                         && (index < ACTIONS.len() || scan.contains(phrase)))
                 {
-                    let aliases = bounded_term_pattern(aliases).unwrap_or(aliases);
+                    let aliases = if multiple_files && phrase == "文件" {
+                        "files|paths"
+                    } else {
+                        bounded_term_pattern(aliases).unwrap_or(aliases)
+                    };
                     let pattern = format!("{phrase}|{aliases}");
                     if matches!(phrase, "删除" | "禁用" | "启用") {
                         change_verb = match change_verb {
@@ -214,7 +220,7 @@ impl Query {
         Ok(Self {
             identifiers,
             paths,
-            multiple_files: raw.contains("多文件"),
+            multiple_files,
             change_verb,
             actions: RegexSetBuilder::new(actions)
                 .case_insensitive(true)
@@ -366,23 +372,28 @@ impl Query {
                 if declared || plural && action {
                     score += 350;
                 }
-                if identifier.is_some_and(|id| {
-                    let after = line[id.end()..]
-                        .trim_start_matches(['\'', '"'])
-                        .trim_start();
-                    let before = line[..id.start()].trim_end_matches(['\'', '"']);
-                    after.starts_with(':') && !after.starts_with("::")
-                        || before.ends_with(".get(")
-                        || before.ends_with(".insert(")
-                }) && self.literal.contains("参数")
-                {
+                let parameter_key = self.literal.contains("参数")
+                    && identifier.is_some_and(|id| {
+                        let after = line[id.end()..]
+                            .trim_start_matches(['\'', '"'])
+                            .trim_start();
+                        let before = line[..id.start()].trim_end_matches(['\'', '"']);
+                        after.starts_with(':') && !after.starts_with("::")
+                            || before.ends_with(".get(")
+                            || before.ends_with(".insert(")
+                    });
+                if parameter_key {
                     score += 325;
                     if line.starts_with('"') || line.contains(".get(") {
                         score += 140;
                     }
                 }
                 (0..self.terms.len())
-                    .filter(|&term| !matches.matched(term) && !path_terms.matched(term))
+                    .filter(|&term| {
+                        !(matches.matched(term)
+                            || path_terms.matched(term)
+                            || parameter_key && self.labels[term] == "参数")
+                    })
                     .collect()
             } else {
                 gap.into_iter().collect()
@@ -432,8 +443,8 @@ impl Query {
             }
             let slot = &mut best[usize::from(test_module)];
             if slot.as_ref().is_none_or(|previous| {
-                (exact, missing.is_empty(), score)
-                    > (previous.exact, previous.missing.is_empty(), previous.score)
+                (missing.is_empty(), exact, score)
+                    > (previous.missing.is_empty(), previous.exact, previous.score)
             }) {
                 *slot = Some(RankedLine {
                     score,
@@ -652,7 +663,7 @@ pub(super) fn search(context: &mut Context<'_>, files: &[WalkedFile], query: &Qu
                 .sum::<usize>();
         }
     }
-    hits.sort_by_key(|hit| Reverse(hit.score));
+    hits.sort_by_key(|hit| Reverse((hit.missing.is_empty(), hit.score)));
     if !query.actions.is_empty()
         && let Some(primary) = hits.iter().find(|hit| hit.group == Group::Code)
     {
@@ -701,7 +712,7 @@ pub(super) fn search(context: &mut Context<'_>, files: &[WalkedFile], query: &Qu
             } else {
                 0
             };
-            Reverse(hit.score + affinity)
+            Reverse((hit.missing.is_empty(), hit.score + affinity))
         });
     }
     hits
@@ -743,6 +754,26 @@ mod dictionary_contract_tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn action_synonyms_count_once_and_sentence_case_is_not_an_identifier() {
+        for raw in ["rollback checkpoint", "撤回检查点", "rollback 撤回 检查点"] {
+            let query = Query::parse(raw).unwrap();
+            assert_eq!(query.terms.len(), 2, "{raw}");
+            assert_eq!(query.actions.len(), 1, "{raw}");
+            assert_eq!(query.terms.matches("undo_checkpoint").iter().count(), 2);
+        }
+        for raw in [
+            "Trace call graph",
+            "Windows job object stop",
+            "Cache invalidation path",
+        ] {
+            assert!(Query::parse(raw).unwrap().identifiers.is_none(), "{raw}");
+        }
+        for raw in ["CallGraph", "readData", "LSP", "job_wait", "Read-Data"] {
+            assert!(Query::parse(raw).unwrap().identifiers.is_some(), "{raw}");
         }
     }
 

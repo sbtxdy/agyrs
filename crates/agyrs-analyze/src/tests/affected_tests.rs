@@ -22,7 +22,7 @@ async fn history_impact_reports_only_current_test_files_and_respects_diff_scopes
         run_git_sync(ws.path(), &["commit", "-qm", title]);
     }
     ws.write("tools/plug[1].js", "let n = 3;\n");
-    for paths in [vec!["tools/plug[1].js"], vec![]] {
+    for paths in [vec!["tools/plug[1].js"], vec!["."], vec![]] {
         let mut request = serde_json::json!({"action":"affected_tests","history_impact":true});
         if !paths.is_empty() {
             request["paths"] = serde_json::json!(paths);
@@ -36,18 +36,25 @@ async fn history_impact_reports_only_current_test_files_and_respects_diff_scopes
             )
         };
         let out = query(request.clone()).await;
-        let history = out
+        let (checks, history) = out
             .text
-            .split_once("## History")
-            .unwrap_or_else(|| panic!("{}", out.text))
-            .1;
+            .split_once("\n## History")
+            .unwrap_or_else(|| panic!("{}", out.text));
         assert!(history.contains("tests/flow.test.js (2/3"), "{history}");
         assert!(
             history.find("flow.test").unwrap() < history.find("aaa.test").unwrap(),
             "{history}"
         );
         request["history_impact"] = serde_json::json!(false);
-        assert!(!query(request).await.text.contains("## History"));
+        let without_history = query(request).await;
+        assert_eq!(checks, without_history.text);
+        if paths == ["."] {
+            assert!(
+                without_history.text.contains("tests/flow.test.js"),
+                "{}",
+                without_history.text
+            );
+        }
     }
 }
 

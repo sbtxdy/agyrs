@@ -519,6 +519,28 @@ async fn task_context_keeps_named_parameters_paths_and_scoped_multifile_actions(
 }
 
 #[tokio::test]
+async fn task_context_prefers_full_coverage_within_and_across_files_before_inference() {
+    let ws = TempDirGuard::new("task-coverage");
+    ws.write("src/trace.rs", "pub fn trace() {}\n");
+    ws.write("src/call_graph.rs", "pub fn call_graph() {}\n");
+    ws.write(
+        "src/links.rs",
+        "fn call_graph() {}\npub fn trace_call_graph() {}\nfn refresh() { trace_call_graph(); }\n",
+    );
+    for query in ["Trace call graph", "Trace call_graph", "trace call_graph"] {
+        let text = task_query(&ws, query).await;
+        assert!(
+            text.contains("## Implementation\nsrc/links.rs:2  trace_call_graph"),
+            "{query}: {text}"
+        );
+        assert!(
+            text.contains("refresh -> trace_call_graph"),
+            "{query}: {text}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn task_context_finds_checkpoint_sweeps_ahead_of_test_name_lists() {
     let ws = TempDirGuard::new("task-sweep");
     ws.write(

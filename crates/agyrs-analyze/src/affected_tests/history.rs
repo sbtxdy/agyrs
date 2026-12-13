@@ -102,7 +102,11 @@ pub(super) async fn append(
         revision,
         "--",
     ]);
-    let mut seeds = paths.to_vec();
+    // The inventory uses an empty prefix for the root. Git requires a nonempty pathspec.
+    let mut seeds: Vec<_> = paths
+        .iter()
+        .map(|path| if path.is_empty() { "." } else { path.as_str() })
+        .collect();
     seeds.sort();
     seeds.dedup();
     let mut section = String::from("\n## History");
@@ -114,14 +118,14 @@ pub(super) async fn append(
         section.push_str(" [partial] path or time limit reached");
         report.coverage.scan_gap("history_limit");
     } else {
-        args.extend(seeds.iter().cloned());
+        args.extend(seeds.into_iter().map(str::to_owned));
         let (out, gap) = exec_hardened_git_capture(&args, root, timeout, MAX_BYTES).await;
         if out.exit_code == Some(0)
             && out.error.is_none()
             && !out.timed_out
             && gap.is_none()
             && out.stdout.len() <= MAX_BYTES
-            && let Some(history) = parse(&out.stdout, &seeds)
+            && let Some(history) = parse(&out.stdout, paths)
         {
             section.push_str(&format!(
                 " ({revision}; {} matching non-merge commits, {} downweighted)",
