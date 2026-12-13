@@ -22,15 +22,15 @@ const baseEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
 const cases = [
   ['8d0f429', 'analysis', '修复 dep_graph 工作区根路径大小写', { 'analyze/dep_graph/mod': 'canon_root.join(p)' }],
   ['592b31b', 'analysis', '规范化 worktree evidence 的根目录', { 'analyze/diff_impact/odb/evidence': 'head_tree(&root, &expired)' }],
-  ['7918491', 'analysis', 'task context port wait word boundaries', { 'analyze/task_context/rank': 'bounded_term_pattern(word)' }],
+  ['7918491', 'analysis', 'task context port wait 匹配到了 import 和 await', { 'analyze/task_context/rank': 'bounded_term_pattern(word)' }],
   ['e449dd6', 'analysis', '改进任务定位对中文端口等待的匹配', { 'analyze/task_context/rank': '"端口", "port"' }],
-  ['8e12c75', 'edits', '禁止 multiline whitespace fallback 匹配标识符后缀', { 'edits/plan/matcher': 'is_some_and(is_ident_char)' }],
+  ['8e12c75', 'edits', '禁止多行 whitespace fallback 匹配标识符后缀', { 'edits/plan/matcher': 'is_some_and(is_ident_char)' }],
   ['cde35c2', 'edits', '保护活动 checkpoint session 避免过期清理', { 'edits/journal/storage': 'SESSION_LEASE' }],
   ['4492544', 'shell', '关闭执行服务时等待后台启动注册', {
     'shell/session/background': 'service.start_background(', 'shell/session/service': 'background_launches:',
   }],
   ['4bb7f61', 'shell', '限制首轮 port probe 等待时间', { 'shell/jobs/port_wait': 'start + Duration::from_millis(CONNECT_TIMEOUT_MS)' }],
-  ['089b0b8', 'host', 'Codex SessionStart 区分失败检查和根因', { 'snapshot/lib': 'root cause unknown' }],
+  ['089b0b8', 'host', 'SessionStart 快照区分失败检查和根因', { 'snapshot/lib': 'root cause unknown' }],
   ['a644af0', 'host', '按宿主渲染 skill guide', { 'app/guides': 'HostKind::Antigravity', 'app/session': 'self.shell.host_profile().kind' }],
   ['68ab586', 'analysis', '中文修改请求保留弱匹配结果', { 'analyze/task_context/rank': 'let mut gap = missing' }],
   ['1ef3b46', 'reading', 'read_slices history 保留近期使用的版本', { 'outline/slices/history': 'history.remove(index)' }],
@@ -41,7 +41,7 @@ const cases = [
   ['869b150', 'reading', '修复 Windows 子目录 indexed glob 路径拼写', {
     'search/parse/types': 'fn relative_prefix_with_index', 'search/scan/indexed_glob': 'relative_prefix_with_index(base_cwd',
   }],
-  ['59b1ea7', 'shell', '说明 exec_batch PowerShell 的 FILE 环境变量用法', { 'shell/shared/schemas': '$env:FILE_<id>' }],
+  ['59b1ea7', 'shell', '说明 exec_batch pwsh 的 FILE 环境变量用法', { 'shell/shared/schemas': '$env:FILE_<id>' }],
   ['b3dd5b0', 'host', '服务退出前有界等待 sweep_orphan_tx_dirs', { 'app/session': 'if let Some(handle) = checkpoint_sweep' }],
   ['c384f32', 'analysis', 'pack_context 复用缓存前校验磁盘内容', { 'analyze/pack/collect': 'read_current_text(&abs, MAX_PACK_FILE_BYTES, cached)' }],
   ['0be52ca', 'lsp', 'WorkspaceEdit 按顺序处理改名和重建', { 'lsp/edit_plan': 'impl PendingEditState' }],

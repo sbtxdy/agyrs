@@ -43,7 +43,6 @@ struct Scan {
     lines: Vec<String>,
     offset: usize,
     cost: TextCost,
-    limit: TextCost,
 }
 
 impl Scan {
@@ -100,8 +99,9 @@ impl Scan {
                             chars: row.chars().count() + 1,
                             bytes: json_string_encoded_len(&row),
                         };
-                    if query.result_page.is_none() || cost.fits(self.limit.chars, self.limit.bytes)
-                    {
+                    if query.result_page.as_ref().is_none_or(|page| {
+                        cost.fits(page.body_budget.chars, page.body_budget.bytes)
+                    }) {
                         self.cost = cost;
                         self.lines.push(row);
                         break;
@@ -163,12 +163,8 @@ pub(crate) fn search(
         offset,
         cost: TextCost {
             chars: header.chars().count() + 64,
-            bytes: json_string_encoded_len(&header)
-                + MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES
-                + window.map_or(0, |page| page.cursor_budget())
-                + 64,
+            bytes: json_string_encoded_len(&header) + MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES + 64,
         },
-        limit: params.budget.preview_budget,
     };
     if let Some(base) = discovery.external_base {
         let line = format!("Base: {base}");

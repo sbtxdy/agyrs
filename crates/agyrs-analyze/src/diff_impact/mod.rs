@@ -558,7 +558,7 @@ pub(crate) async fn run_diff_analysis(
     if let (Some(engine), Some(key)) = (workspace_engine, diff_cache_key.as_deref())
         && let Some(text) = engine.get_diff_cache(key)
     {
-        return ToolOutput::ok(text);
+        return Report::complete(text).into_output();
     }
     let current_workspace = workspace_engine.filter(|_| catalog_current);
     let mut coverage = agyrs_core::continuation::Coverage::default();
@@ -623,12 +623,14 @@ pub(crate) async fn run_diff_analysis(
                         text.push('\n');
                     }
                     text.push_str(&format!("[warning: {reason}]"));
-                } else if coverage.complete()
+                }
+                let report = Report::bounded(text, budget, coverage);
+                if report.coverage.complete()
                     && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)
                 {
-                    engine.put_diff_cache(key, text.clone());
+                    engine.put_diff_cache(key, report.text.clone());
                 }
-                return Report::bounded(text, budget, coverage).into_output();
+                return report.into_output();
             }
             Some(text)
         }

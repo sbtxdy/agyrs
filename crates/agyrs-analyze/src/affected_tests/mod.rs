@@ -466,7 +466,7 @@ fn ranked_checks(
         .files
         .iter()
         .map(|f| f.rel_path.as_str())
-        .chain(reached.keys().map(String::as_str))
+        .chain(reached.distances.keys().map(String::as_str))
         .collect();
     possible.sort_unstable();
     possible.dedup();
@@ -480,7 +480,7 @@ fn ranked_checks(
                 .copied()
                 .filter_map(|rel| {
                     let named = test_base(Path::new(rel));
-                    let hops = reached.get(rel);
+                    let hops = reached.distances.get(rel);
                     if named.is_none() {
                         if hops.is_none() || !rel.ends_with(".rs") || Instant::now() >= deadline {
                             return None;
@@ -618,7 +618,7 @@ fn ranked_checks(
     }
     (
         rank(checks),
-        inventory.truncated || Instant::now() >= deadline,
+        inventory.truncated || reached.scan_truncated || Instant::now() >= deadline,
     )
 }
 

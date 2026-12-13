@@ -1362,6 +1362,14 @@ async fn dep_graph_watcher_active_verifies_disk_fingerprints_across_deps_rdeps_a
         cache_ext.debug_edge_keys().rendered_cache_len >= 1,
         "warm Rdeps queries must populate rendered_cache"
     );
+    let hit = run_dep_graph(
+        json!({ "paths": ["src/c.ts"], "direction": "rdeps" }),
+        guard.ws.path(),
+        cfg,
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert_eq!(hit, rdeps_c_warm);
 
     let a_for_rdeps = a_path.clone();
     let _ = crate::diff_impact::register_post_sync_hook(repo_root.clone(), move || {

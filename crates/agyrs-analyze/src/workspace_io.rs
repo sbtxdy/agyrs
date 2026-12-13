@@ -48,6 +48,13 @@ pub(crate) struct Report {
 }
 
 impl Report {
+    pub fn complete(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            coverage: Coverage::default(),
+        }
+    }
+
     pub fn bounded(text: String, budget: DualBudget, mut coverage: Coverage) -> Self {
         let text = if budget.fits(&text) {
             text
@@ -133,10 +140,7 @@ impl DualBudget {
             None => format!("{header}{sep}{primary_full}"),
         };
         if self.fits(&full) {
-            return Report {
-                text: full,
-                coverage: Coverage::default(),
-            };
+            return Report::complete(full);
         }
 
         let avail = self.sub(header).sub(sep);

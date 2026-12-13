@@ -1581,6 +1581,14 @@ async fn scoped_diff_checks_callers_outside_the_diff_before_serving_cached_resul
         engine.get_diff_cache(initial_key.get().unwrap()).as_deref(),
         Some(first.text.as_str())
     );
+    let hit = run_diff_impact(
+        args.clone(),
+        repo.root(),
+        cfg,
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert_eq!(hit, first);
 
     let src = repo.root().join("src");
     let changed_key = crate::diff_impact::register_post_sync_hook(

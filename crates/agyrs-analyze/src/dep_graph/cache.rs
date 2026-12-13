@@ -19,7 +19,7 @@ use super::{
     DepDirection, DepGraphOpts, FocusResolveOutcome, MAX_SCAN_FILES, is_dep_graph_source_path,
     resolve_focus_paths,
 };
-use crate::workspace_io::{is_posix_path_in_dir, walk_repo_files};
+use crate::workspace_io::{Report, is_posix_path_in_dir, walk_repo_files};
 use agyrs_core::lang::is_test_path;
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
@@ -32,7 +32,7 @@ use std::time::Instant;
 
 pub(super) enum CachedGraphSink<'a> {
     Render,
-    Reverse(&'a mut HashMap<String, usize>),
+    Reverse(&'a mut super::ReverseDependents),
     FullSnapshot(&'a mut Option<FullDepGraphSnapshot>),
 }
 
@@ -103,27 +103,21 @@ pub(super) fn execute_cached(
                         });
                     if !dir_walk.files.is_empty() || dir_walk.truncated {
                         *outside_catalog = true;
-                        return (
-                            dir_walk.files.into_iter().map(|wf| wf.rel_path).collect(),
-                            dir_walk.truncated,
-                        );
                     }
                 }
-                (matches, false)
+                matches
             },
         ) {
             FocusResolveOutcome::Ready { files, truncated } => {
                 if found_outside_catalog {
                     return None;
                 }
+                if files.is_empty() {
+                    return Some(super::empty_focus_output(false));
+                }
                 (files, truncated)
             }
-            FocusResolveOutcome::Done(out) => {
-                if found_outside_catalog && !out.is_error {
-                    return None;
-                }
-                return Some(out);
-            }
+            FocusResolveOutcome::Done(out) => return Some(out),
             FocusResolveOutcome::Fallback => return None,
         }
     };
@@ -211,7 +205,7 @@ pub(super) fn execute_cached(
         && cache.manifest_generation == snap.manifest
         && let Some(cached_out) = cache.rendered_cache.get(&render_key)
     {
-        return Some(ToolOutput::ok(cached_out.clone()));
+        return Some(Report::complete(cached_out.clone()).into_output());
     }
     if !cache.prepare_render_generation(snap.content) {
         return None;
@@ -834,13 +828,14 @@ pub(super) fn execute_cached(
         && cache.manifest_generation == snap.manifest
         && let Some(cached_out) = cache.rendered_cache.get(&render_key)
     {
-        return Some(ToolOutput::ok(cached_out.clone()));
+        return Some(Report::complete(cached_out.clone()).into_output());
     }
 
     match sink {
         CachedGraphSink::Reverse(reached) => {
-            *reached =
+            reached.distances =
                 super::graph::reverse_distances(&focus_files, &cache.reverse_edges, opts.depth);
+            reached.scan_truncated = scan_truncated || focus_truncated;
             return Some(ToolOutput::ok(""));
         }
         CachedGraphSink::FullSnapshot(slot) => {
@@ -1063,6 +1058,33 @@ mod tests {
     }
 
     #[test]
+    fn empty_focus_distinguishes_an_exhausted_walk_from_a_complete_scan() {
+        let workspace = crate::tests::TempDirGuard::new("dep-empty");
+        workspace.write("docs/readme.md", "no sources here\n");
+        let root = canonicalize_best_effort(workspace.path());
+        let opts = make_dep_opts(&root, "docs", DepDirection::Both);
+        let engine = WorkspaceEngine::new_default();
+        let warm = try_execute_dep_graph_cached(&opts, &DummyImportAnalyzer, &engine).unwrap();
+        let cold = super::super::execute_disk_graph(opts, &DummyImportAnalyzer, None);
+        assert_eq!(cold, warm);
+        assert_eq!(cold.structured_content.unwrap()["complete"], true);
+
+        workspace.write("docs/a.ts", "export const a = 1;\n");
+        let mut expired = make_dep_opts(&root, "docs", DepDirection::Both);
+        expired.deadline = Instant::now();
+        let out = super::super::execute_disk_graph(expired, &DummyImportAnalyzer, None);
+        assert!(
+            !out.is_error && out.text.contains("scan capped"),
+            "{}",
+            out.text
+        );
+        let meta = out.structured_content.unwrap();
+        assert_eq!(meta["complete"], false);
+        assert_eq!(meta["scan_complete"], false);
+        assert_eq!(meta["reasons"], serde_json::json!(["scan_limit"]));
+    }
+
+    #[test]
     fn both_and_rdeps_stale_writeback_aborts_when_content_or_rendered_generation_advances() {
         // Case 1 (`Both`): newer `Both` commits `c.ts` and bumps `synced_content_generation`.
         let (root_both, canon_both) = make_staged_fixture("stale-both");
@@ -1282,6 +1304,7 @@ mod tests {
             engine.as_ref(),
         )
         .expect("subsequent Deps call should hit gen-2 rendered_cache");
+        assert_eq!(hit.structured_content, fresh_deps.structured_content);
         assert!(
             hit.text.contains("c.ts") && !hit.text.contains("b.ts"),
             "{}",

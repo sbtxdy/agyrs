@@ -454,6 +454,65 @@ async fn deleted_integration_targets_do_not_generate_stale_cargo_commands() {
 }
 
 #[tokio::test]
+async fn truncated_reverse_graph_keeps_test_discovery_partial_and_uncached() {
+    let ws = TempDirGuard::watched("affected-oversized-importer");
+    ws.write("package.json", r#"{"devDependencies":{"vitest":"1"}}"#);
+    ws.write("src/foo.ts", "export const foo = 1;\n");
+    ws.write(
+        "tests/integration.test.ts",
+        &format!(
+            "import {{foo}} from '../src/foo';\n//{}",
+            "x".repeat(2 * 1024 * 1024)
+        ),
+    );
+    run_git_sync(ws.path(), &["init", "-q"]);
+    run_git_sync(ws.path(), &["add", "."]);
+    run_git_sync(ws.path(), &["commit", "-qm", "base"]);
+    ws.write("src/foo.ts", "export const foo = 2;\n");
+
+    let assert_partial = |out: agyrs_core::ToolOutput| {
+        assert!(!out.is_error, "{}", out.text);
+        let meta = out.structured_content.unwrap();
+        assert_eq!(meta["complete"], false, "{meta}");
+        assert_eq!(meta["scan_complete"], false, "{meta}");
+        assert_eq!(meta["reasons"], serde_json::json!(["test_discovery_limit"]));
+    };
+    let engine = agyrs_core::workspace::WorkspaceEngine::global();
+    let warm = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
+    for cfg in [ToolRuntimeConfig::default(), warm] {
+        let out = run_affected_tests(
+            vec!["src/foo.ts".into()],
+            None,
+            ws.path(),
+            cfg,
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert_partial(out);
+    }
+    let repo = engine.get_or_create_repo(ws.path());
+    let key = crate::diff_impact::register_post_sync_hook(repo.root().to_owned(), || {});
+    let out = run_diff_impact_request(
+        DiffImpactRequest {
+            with_tests: true,
+            with_callers: false,
+            ..Default::default()
+        },
+        repo.root(),
+        warm,
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    repo.stop_watcher();
+    assert_partial(out);
+    assert!(
+        engine
+            .get_diff_cache(key.get().expect("diff cache key"))
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn verified_warm_graph_answers_do_not_cross_with_tests_modes() {
     let ws = TempDirGuard::new("affected-warm");
     ws.write("web/a.ts", "export const a=1;\n");

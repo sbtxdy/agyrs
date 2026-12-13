@@ -9,8 +9,8 @@ pub(crate) mod resolve;
 pub use query::{parse_dep_graph_from_json, run_dep_graph};
 
 use crate::workspace_io::{
-    compute_analyze_budget, is_posix_path_in_dir, read_bounded_text, resolve_canonical_paths,
-    validate_checked_cwd, validate_request_paths, walk_repo_files,
+    Report, compute_analyze_budget, is_posix_path_in_dir, read_bounded_text,
+    resolve_canonical_paths, validate_checked_cwd, validate_request_paths, walk_repo_files,
 };
 use agyrs_core::lang::{detect_file_lang, is_lockfile_path, is_test_path};
 use agyrs_core::paths::{
@@ -459,13 +459,23 @@ pub(super) enum FocusResolveOutcome {
     Fallback,
 }
 
+fn empty_focus_output(scan_truncated: bool) -> ToolOutput {
+    let mut report =
+        Report::complete("No supported source files found under the provided path(s).");
+    if scan_truncated {
+        report.text.push_str(" [scan capped]");
+        report.coverage.scan_gap("scan_limit");
+    }
+    report.into_output()
+}
+
 pub(super) fn resolve_focus_paths<C>(
     opts: &DepGraphOpts,
     ast_analyzer: &dyn AstAnalyzer,
     ctx: &mut C,
     focus_cap: usize,
     mut on_file: impl FnMut(&mut C, &str, PathBuf) -> bool,
-    mut on_dir: impl FnMut(&mut C, &str, &Path) -> (Vec<String>, bool),
+    mut on_dir: impl FnMut(&mut C, &str, &Path) -> Vec<String>,
 ) -> FocusResolveOutcome {
     let mut focus_files: Vec<String> = Vec::new();
     let mut focus_seen: HashSet<String> = HashSet::new();
@@ -520,8 +530,7 @@ pub(super) fn resolve_focus_paths<C>(
                     opts.root.display()
                 )));
             };
-            let (mut dir_matches, dir_truncated) = on_dir(ctx, &dir_rel, &canon);
-            focus_truncated |= dir_truncated;
+            let mut dir_matches = on_dir(ctx, &dir_rel, &canon);
             if opts.exclude_tests {
                 dir_matches.retain(|rel| !is_test_path(Path::new(rel)));
             }
@@ -546,11 +555,6 @@ pub(super) fn resolve_focus_paths<C>(
         }
     }
 
-    if focus_files.is_empty() {
-        return FocusResolveOutcome::Done(ToolOutput::ok(
-            "No supported source files found under the provided path(s).",
-        ));
-    }
     FocusResolveOutcome::Ready {
         files: focus_files,
         truncated: focus_truncated,
@@ -561,6 +565,12 @@ fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>
     execute_disk_graph(opts, ast_analyzer.as_ref(), None)
 }
 
+#[derive(Default)]
+pub(crate) struct ReverseDependents {
+    pub distances: HashMap<String, usize>,
+    pub scan_truncated: bool,
+}
+
 /// Returns the files reachable by up to three reverse import edges, using the same
 /// incremental edge cache and disk fallback as the public graph report.
 pub(crate) fn reverse_dependents(
@@ -569,7 +579,7 @@ pub(crate) fn reverse_dependents(
     analyzer: &dyn AstAnalyzer,
     engine: Option<&agyrs_core::workspace::WorkspaceEngine>,
     deadline: Instant,
-) -> HashMap<String, usize> {
+) -> ReverseDependents {
     let canon_root = canonicalize_best_effort(root);
     let sources: Vec<_> = paths
         .iter()
@@ -577,13 +587,18 @@ pub(crate) fn reverse_dependents(
             let abs = canon_root.join(p);
             abs.is_file() && is_dep_graph_source_path(&abs, analyzer)
         })
-        .take(MAX_SCAN_FILES)
+        // Let focus resolution see the first omitted source and report the cap.
+        .take(MAX_SCAN_FILES + 1)
         .cloned()
         .collect();
-    let mut reached = HashMap::new();
     if sources.is_empty() {
-        return reached;
+        return ReverseDependents::default();
     }
+    // A failed or interrupted focus lookup can return before the graph is built.
+    let mut reached = ReverseDependents {
+        distances: HashMap::new(),
+        scan_truncated: true,
+    };
     let opts = DepGraphOpts {
         root: canon_root.clone(),
         input_cwd: canon_root,
@@ -752,7 +767,7 @@ pub(crate) fn expand_dep_closure(
 fn execute_disk_graph(
     opts: DepGraphOpts,
     ast_analyzer: &dyn AstAnalyzer,
-    reverse: Option<&mut HashMap<String, usize>>,
+    reverse: Option<&mut ReverseDependents>,
 ) -> ToolOutput {
     // Step 1: Collect repository file index (filenames only — fast metadata pass).
     let walked = walk_repo_files(
@@ -807,7 +822,6 @@ fn execute_disk_graph(
                 .filter(|rel| is_posix_path_in_dir(rel, dir_rel))
                 .cloned()
                 .collect();
-            let mut dir_truncated = false;
             // Re-walk the target directory when Step 1 was truncated (large repo / deadline)
             // or when an explicit hidden/ignored subdirectory was skipped by the root walk.
             if walked_truncated || (dir_matches.is_empty() && !dir_rel.is_empty()) {
@@ -820,17 +834,18 @@ fn execute_disk_graph(
                     abs_map.entry(wf.rel_path.clone()).or_insert(wf.abs_path);
                     dir_matches.push(wf.rel_path);
                 }
-                dir_truncated = dir_walk.truncated;
+                scan_truncated |= dir_walk.truncated;
             }
-            (dir_matches, dir_truncated)
+            dir_matches
         },
     ) {
         FocusResolveOutcome::Ready { files, truncated } => (files, truncated),
         FocusResolveOutcome::Done(out) => return out,
-        FocusResolveOutcome::Fallback => {
-            return ToolOutput::ok("No supported source files found under the provided path(s).");
-        }
+        FocusResolveOutcome::Fallback => return empty_focus_output(true),
     };
+    if focus_files.is_empty() {
+        return empty_focus_output(scan_truncated);
+    }
 
     let focus_set: HashSet<String> = focus_files.iter().cloned().collect();
     let resolver = ImportResolver::build(&opts.root, known_files);
@@ -848,7 +863,9 @@ fn execute_disk_graph(
     scan_truncated |= built.scan_truncated;
 
     if let Some(reached) = reverse {
-        *reached = graph::reverse_distances(&focus_files, &built.reverse_edges, opts.depth);
+        reached.distances =
+            graph::reverse_distances(&focus_files, &built.reverse_edges, opts.depth);
+        reached.scan_truncated = scan_truncated || focus_truncated;
         return ToolOutput::ok("");
     }
     render_dep_graph(

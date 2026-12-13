@@ -1,4 +1,6 @@
-use super::types::{MAX_MAX_RESULTS, OutputMode, SearchQuery, SearchQueryType, TextSearchResult};
+use super::types::{
+    MAX_MAX_RESULTS, OutputMode, SearchQuery, SearchQueryType, TextCost, TextSearchResult,
+};
 use agyrs_core::args::parse_strict_optional_usize;
 use agyrs_core::budget::json_string_encoded_len;
 use agyrs_core::continuation;
@@ -15,6 +17,7 @@ pub(crate) const TEXT_CURSOR_BUDGET: usize = 80;
 #[derive(Debug)]
 pub(crate) struct ResultPage {
     pub offset: usize,
+    pub body_budget: TextCost,
     expected_rev: Option<String>,
     arguments: Value,
 }
@@ -27,7 +30,7 @@ impl ResultPage {
         raw: Map<String, Value>,
         args: &Map<String, Value>,
         cwd: &Path,
-        inline_max_bytes: usize,
+        page_budget: TextCost,
     ) -> Result<(), String> {
         let offset = parse_strict_optional_usize(args.get("result_offset"), "result_offset")?;
         let expected_rev = args.get("expected_rev").filter(|value| !value.is_null());
@@ -68,14 +71,17 @@ impl ResultPage {
             arguments["max_chars"] = max_chars.clone();
         }
         arguments.sort_all_objects();
-        if offset == 0
-            && arguments.to_string().len() + 160 + TEXT_CURSOR_BUDGET > inline_max_bytes / 2
-        {
+        let cursor_bytes = arguments.to_string().len() + 160 + TEXT_CURSOR_BUDGET;
+        if offset == 0 && cursor_bytes > page_budget.bytes / 2 {
             return Ok(());
         }
         query.max_results = (query.max_results + offset).min(MAX_MAX_RESULTS);
         query.result_page = Some(Arc::new(Self {
             offset,
+            body_budget: TextCost {
+                chars: page_budget.chars.saturating_sub(TEXT_CURSOR_BUDGET),
+                bytes: page_budget.bytes.saturating_sub(cursor_bytes),
+            },
             expected_rev,
             arguments,
         }));
@@ -84,10 +90,6 @@ impl ResultPage {
 
     fn revision(&self, keys: &[ResultKey<'_>]) -> String {
         content_rev(&json!([self.arguments["cwd"], self.arguments["queries"], keys]).to_string())
-    }
-
-    pub fn cursor_budget(&self) -> usize {
-        self.arguments.to_string().len() + 160 + TEXT_CURSOR_BUDGET
     }
 
     pub fn cursor(

@@ -481,6 +481,65 @@ async fn tiny_budget_spills_query_cursors_without_losing_replay_or_source_bindin
 }
 
 #[tokio::test]
+async fn ast_long_query_spills_whole_rows_and_replays_in_a_tiny_budget() {
+    let ws = TempWorkspace::new("spill-ast-page");
+    let name = "f".repeat(960);
+    ws.write_file("src/many.py", &format!("{name}(1)\n{name}(2)\n{name}(3)\n"));
+    let config = ToolRuntimeConfig {
+        inline_max_bytes: 1024,
+        spill_enabled: true,
+        ..ToolRuntimeConfig::default()
+    };
+    for path in ["src/many.py", "src"] {
+        let query = json!({
+            "type":"ast", "language":"py", "pattern":format!("{name}($V)"),
+            "path":path, "max_results":2
+        });
+        let mut args = json!({"queries":[query]});
+        for (expected, more) in [(vec![1, 2], true), (vec![3], false)] {
+            let output = run_batch_search(
+                args.clone(),
+                &ws.root,
+                config,
+                Arc::new(agyrs_outline::TreeSitterAstAnalyzer),
+            )
+            .await;
+            assert!(!output.is_error, "{}", output.text);
+            let output = agyrs_core::budget::clamp_tool_output_to_wire_bytes(
+                output,
+                config.inline_max_bytes,
+            );
+            let meta = output.structured_content.unwrap();
+            assert_eq!(meta["scan_complete"], true, "{meta}");
+            if resolve_plugin_data_dir().is_none() {
+                break;
+            }
+            assert_eq!(meta["cursor"]["tool"], "read_slices", "{meta}");
+            let slice = &meta["cursor"]["arguments"]["slices"][0];
+            let spill = PathBuf::from(slice["path"].as_str().unwrap());
+            let _cleanup = SpillFileGuard(Some(spill.clone()));
+            let full = std::fs::read_to_string(spill).unwrap();
+            assert_eq!(slice["expected_rev"], agyrs_core::rev::content_rev(&full));
+            let rows: Vec<Value> = full
+                .lines()
+                .filter(|line| line.starts_with('{'))
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            let hits: Vec<_> = rows.iter().filter_map(|row| row["line"].as_u64()).collect();
+            assert_eq!(hits, expected);
+            assert_eq!(meta["results_omitted"], more);
+            if more {
+                assert_eq!(meta["next_results"]["format"], "jsonl");
+                assert_eq!(meta["next_results"]["start_line"], full.lines().count());
+                args = rows.last().unwrap()["cursor"]["arguments"].clone();
+                assert_eq!(args["result_offset"], 2);
+                assert_eq!(args["queries"][0], query);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn batch_search_spill_respects_explicit_max_chars_and_preserves_truncated_summary() {
     let ws = TempWorkspace::new("batch-spill-max-chars");
     for idx in 0..45 {

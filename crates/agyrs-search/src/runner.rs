@@ -959,6 +959,17 @@ pub async fn run_batch_search_with_cancel(
     {
         return ToolOutput::err("Error: search continuation requires exactly one query.");
     }
+    // A result page can live in the spill snapshot together with its cursor.
+    // Keep the inline limits for the preview rendered after collection.
+    let spill_chars = if config.spill_enabled {
+        config.spill_max_chars
+    } else {
+        0
+    };
+    let page_budget = TextCost {
+        chars: max_chars.max(spill_chars),
+        bytes: config.inline_max_bytes.max(spill_chars),
+    };
     let prepared: Vec<PreparedQuery> = raw_queries
         .into_iter()
         .enumerate()
@@ -970,11 +981,7 @@ pub async fn run_batch_search_with_cancel(
                     raw,
                     &args_obj,
                     base_cwd,
-                    if config.spill_enabled {
-                        config.inline_max_bytes.max(config.spill_max_chars)
-                    } else {
-                        config.inline_max_bytes
-                    },
+                    page_budget,
                 )?;
                 Ok(query)
             });
