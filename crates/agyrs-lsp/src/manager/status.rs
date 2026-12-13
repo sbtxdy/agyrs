@@ -1,4 +1,5 @@
 use super::{LspManager, SlotUseGuard, build_slot_snapshot};
+use crate::client::LspClient;
 use crate::detect::{detect_available_servers, find_project_root};
 use crate::types::{
     LspDiagnostic, LspLanguage, LspServerState, LspServerStatusSnapshot, LspStatusSnapshot,
@@ -9,31 +10,62 @@ use std::sync::Arc;
 use std::time::Duration;
 
 impl LspManager {
+    pub(super) fn warm_client(
+        &self,
+        file: &Path,
+        boundary_root: &Path,
+    ) -> Option<(Arc<LspClient>, SlotUseGuard<'_>)> {
+        if self.is_disabled() {
+            return None;
+        }
+        let language = LspLanguage::from_path(file)?;
+        let root = canonicalize_best_effort(&find_project_root(file, language, boundary_root));
+        let slots = self.slots.lock();
+        let slot = slots.get(&(root, language))?;
+        let guard = slot.client.lock();
+        let client = guard.as_ref()?;
+        if !client.is_ready()
+            || *slot.state.lock() != LspServerState::Ready
+            || (slot.in_use.load(std::sync::atomic::Ordering::Acquire) == 0
+                && slot.last_used_at.lock().elapsed() >= self.idle_timeout)
+        {
+            return None;
+        }
+        slot.touch(self.next_tick());
+        Some((
+            Arc::clone(client),
+            SlotUseGuard::acquire(self, Arc::clone(slot)),
+        ))
+    }
+
     pub async fn diagnostics_if_warm(
         &self,
         file: &Path,
         boundary_root: &Path,
         timeout: Duration,
     ) -> Option<Vec<LspDiagnostic>> {
-        if self.is_disabled() {
-            return None;
-        }
-        let language = LspLanguage::from_path(file)?;
-        let root = canonicalize_best_effort(&find_project_root(file, language, boundary_root));
-        let lease = {
-            let slots = self.slots.lock();
-            let slot = slots.get(&(root, language))?;
-            SlotUseGuard::acquire(self, Arc::clone(slot))
-        };
-        let client = lease.slot.client.lock().as_ref().cloned()?;
-        if client.is_dead() || *lease.slot.state.lock() != LspServerState::Ready {
-            return None;
-        }
-        lease.slot.touch(self.next_tick());
+        let (client, _lease) = self.warm_client(file, boundary_root)?;
         tokio::time::timeout(timeout, client.diagnostics(file, timeout))
             .await
             .ok()?
             .ok()
+    }
+
+    pub async fn diagnostics_for_revision_if_warm(
+        &self,
+        file: &Path,
+        boundary_root: &Path,
+        rev: &str,
+        before: Option<&str>,
+        timeout: Duration,
+    ) -> Option<Vec<LspDiagnostic>> {
+        let (client, _lease) = self.warm_client(file, boundary_root)?;
+        tokio::time::timeout(
+            timeout,
+            client.diagnostics_for_revision(file, rev, before, timeout),
+        )
+        .await
+        .ok()?
     }
 
     pub fn status_snapshot(&self, workspace_roots: &[PathBuf]) -> LspStatusSnapshot {

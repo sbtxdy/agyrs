@@ -187,6 +187,21 @@ impl McpSession {
                 let req = parse_log_read_args(arguments)?;
                 self.run_read(req, ctx, false).await
             }
+            "job_wait" if !arguments["job_ids"].is_null() => {
+                let req = super::schemas::parse_multi_wait(arguments)?;
+                let hb = Self::make_heartbeat(&ctx);
+                let result = crate::jobs::wait_for_exits(
+                    self.execution.jobs(),
+                    req.job_ids,
+                    req.mode.as_deref().unwrap_or("all"),
+                    req.wait_ms
+                        .unwrap_or(crate::shared::limits::DEFAULT_JOB_WAIT_MS),
+                    ctx.cancel,
+                    hb.as_ref().map(|beat| beat as &dyn Heartbeat),
+                )
+                .await;
+                Ok(tool_ok_json(result, self.host_profile()))
+            }
             "job_wait" => {
                 let req = parse_job_wait_args(arguments)?;
                 self.run_read(req, ctx, true).await
@@ -228,7 +243,10 @@ impl McpSession {
                     .execute_with_roots(req, ctx.cancel, hb_ref, screen_budget, allow_roots)
                     .await?
             }
-            ExecCall::Batch(req) => {
+            ExecCall::Batch(mut req) => {
+                // Pin a relative/default path before computing a continuation identity. A
+                // new root on the next call must not inherit the previous root's outputs.
+                self.bind_batch_workspace(&mut req, &ctx).await?;
                 self.execution
                     .execute_batch_with_roots(req, ctx.cancel, hb_ref, screen_budget, allow_roots)
                     .await?
@@ -240,6 +258,49 @@ impl McpSession {
         } else {
             Ok(tool_ok_json(payload, self.host_profile()))
         }
+    }
+
+    async fn bind_batch_workspace(
+        &self,
+        req: &mut BatchRequest,
+        ctx: &RequestContext,
+    ) -> Result<(), String> {
+        use crate::shared::win_path::{
+            is_drive_relative, is_msys_drive_path, is_self_contained_windows_cwd,
+        };
+        let mut base = None;
+        for item in &mut req.commands {
+            let cwd = item
+                .cwd
+                .as_deref()
+                .or(req.cwd.as_deref())
+                .unwrap_or_default();
+            if is_self_contained_windows_cwd(cwd)
+                || is_msys_drive_path(cwd.trim())
+                || is_drive_relative(cwd.trim())
+            {
+                continue;
+            }
+            if base.is_none() {
+                let resolved = self
+                    .workspace
+                    .resolve_for_diagnostic_with_roots(
+                        !ctx.modern_2026,
+                        ctx.cancel.clone(),
+                        ctx.peer.shutdown_token(),
+                    )
+                    .await;
+                match resolved {
+                    Ok(ws) if !ws.cwd_required => base = Some(ws.path),
+                    _ if req.resume_id.is_some() => return Err("Cannot resolve the original batch workspace. Retry after restoring the root.".into()),
+                    _ => return Ok(()), // Ordinary admission reports per-item workspace errors.
+                }
+            }
+            if let Ok(path) = crate::exec::normalize_windows_cwd(cwd, base.as_deref()) {
+                item.cwd = Some(path.to_string_lossy().into_owned());
+            }
+        }
+        Ok(())
     }
 
     async fn run_read(

@@ -111,6 +111,9 @@ fn parse_verify_timeout_ms_val(val: &Value, field: &str) -> Result<u64, String> 
 
 struct TopLevelOptions {
     dry_run: bool,
+    plan_id: Option<String>,
+    preview_format: bool,
+    auto_mark: bool,
     best_effort: bool,
     show_diff: bool,
     format: bool,
@@ -144,6 +147,18 @@ fn validate_top_level_options(
 ) -> Result<TopLevelOptions, ToolOutput> {
     let mut errors = Vec::new();
     let dry_run = parse_bool_field(obj, "dry_run", &mut errors);
+    let preview_format = parse_bool_field(obj, "preview_format", &mut errors);
+    let auto_mark = parse_bool_field(obj, "auto_mark", &mut errors);
+    let plan_id = match obj.get("plan_id") {
+        None => None,
+        Some(Value::String(id)) if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            Some(id.to_ascii_lowercase())
+        }
+        _ => {
+            errors.push("'plan_id' requires the 64-hex identifier from an atomic dry_run".into());
+            None
+        }
+    };
     let best_effort = parse_bool_field(obj, "best_effort", &mut errors);
     let show_diff = parse_bool_field(obj, "show_diff", &mut errors);
     let format = parse_bool_field(obj, "format", &mut errors);
@@ -214,6 +229,9 @@ fn validate_top_level_options(
     }
     Ok(TopLevelOptions {
         dry_run,
+        plan_id,
+        preview_format,
+        auto_mark,
         best_effort,
         show_diff,
         format,
@@ -494,6 +512,7 @@ pub fn parse_apply_edits_from_json(
             rename_to: entry.rename_to,
             replace_symbol: entry.replace_symbol,
             insert_symbol: entry.insert_symbol,
+            symbol_edits: entry.symbol_edits,
         });
     }
     if !entry_validation_errors.is_empty() {
@@ -506,6 +525,9 @@ pub fn parse_apply_edits_from_json(
     let mut request = ApplyEditsRequest {
         edits,
         dry_run: opts.dry_run,
+        plan_id: opts.plan_id,
+        preview_format: opts.preview_format,
+        auto_mark: opts.auto_mark,
         best_effort: opts.best_effort,
         show_diff: opts.show_diff,
         format: opts.format,
@@ -584,6 +606,19 @@ pub(crate) fn prepare_request_batch(
     let max_bytes = config.inline_max_bytes;
 
     enforce_ast_policy(&mut request, None, max_bytes)?;
+
+    if request.plan_id.is_some() && (request.dry_run || request.best_effort) {
+        return Err(validation_plain_err(
+            "'plan_id' requires an atomic commit after dry_run.",
+            max_bytes,
+        ));
+    }
+    if request.preview_format && !(request.dry_run && request.format) {
+        return Err(validation_plain_err(
+            "'preview_format' requires dry_run and format.",
+            max_bytes,
+        ));
+    }
 
     if request.edits.is_empty() {
         return Err(example_error_result(

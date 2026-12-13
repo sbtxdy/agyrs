@@ -57,9 +57,14 @@ impl LazyWindowsEditBackend {
     }
 }
 
-struct AgyrsVerifyCompactor;
+mod checks;
+pub(crate) use checks::AgyrsVerifyCompactor;
 
 impl BuildOutputCompactor for AgyrsVerifyCompactor {
+    fn checks(&self) -> Option<&dyn agyrs_shell::output::CheckBackend> {
+        Some(self)
+    }
+
     fn compact(&self, input: &CompactCommandInput<'_>) -> Option<String> {
         let mut prepared = agyrs_verify::prepare_compact_command_output(
             input.stdout,
@@ -99,7 +104,7 @@ pub fn install_windows_platform_fs() {
 }
 
 pub fn windows_output_compactor() -> Arc<dyn BuildOutputCompactor> {
-    Arc::new(AgyrsVerifyCompactor)
+    Arc::new(AgyrsVerifyCompactor::default())
 }
 
 pub fn windows_edit_services(

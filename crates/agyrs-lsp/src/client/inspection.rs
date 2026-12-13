@@ -1,6 +1,6 @@
 use super::{LspClient, LspError, PositionEncoding, content_rev, indexing_timeout, to_lsp_col};
 use crate::diag_parse::parse_pos;
-use crate::position::lsp_col_to_byte_col;
+use crate::position::{byte_col_to_lsp_col, lsp_col_to_byte_col};
 use agyrs_core::paths::file_uri_to_path;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -30,12 +30,20 @@ impl InspectionSite {
 }
 
 #[derive(Debug)]
+pub struct TypeHint {
+    pub line: usize,
+    pub character: u32,
+    pub label: String,
+}
+
+#[derive(Debug)]
 pub struct LspInspection {
     pub server: String,
     pub definitions: Result<Option<Vec<InspectionSite>>, LspError>,
     pub hover: Result<Option<String>, LspError>,
     pub implementations: Result<Option<Vec<InspectionSite>>, LspError>,
     pub references: Result<Option<Vec<InspectionSite>>, LspError>,
+    pub type_hints: Result<Option<Vec<TypeHint>>, LspError>,
 }
 
 fn invalid_response(method: &str) -> LspError {
@@ -104,12 +112,55 @@ fn hover_text(result: Value) -> Result<Option<String>, LspError> {
     Ok((!text.is_empty()).then_some(text))
 }
 
+fn parse_type_hints(
+    value: Value,
+    lines: &[&str],
+    start: usize,
+    encoding: PositionEncoding,
+) -> Result<Option<Vec<TypeHint>>, LspError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let malformed = || invalid_response("textDocument/inlayHint");
+    let mut hints = Vec::new();
+    for hint in value.as_array().ok_or_else(malformed)? {
+        // Only InlayHintKind.Type has type semantics. Parameter labels and
+        // unclassified hints must not be presented as inferred types.
+        if hint["kind"] != 1 {
+            continue;
+        }
+        let (row, col) = parse_pos(hint.get("position")).ok_or_else(malformed)?;
+        let index = (row as usize).checked_sub(start).ok_or_else(malformed)?;
+        let line = lines.get(index).ok_or_else(malformed)?;
+        let byte = lsp_col_to_byte_col(line, col, encoding);
+        if byte_col_to_lsp_col(line, byte, encoding) != col {
+            return Err(malformed());
+        }
+        let label = match &hint["label"] {
+            Value::String(text) => text.clone(),
+            Value::Array(parts) => parts
+                .iter()
+                .map(|part| part["value"].as_str())
+                .collect::<Option<String>>()
+                .ok_or_else(malformed)?,
+            _ => return Err(malformed()),
+        };
+        hints.push(TypeHint {
+            line: row as usize + 1,
+            character: byte_col_to_lsp_col(line, byte, PositionEncoding::Utf16),
+            label,
+        });
+    }
+    Ok(Some(hints))
+}
+
 impl LspClient {
     pub(crate) async fn inspect(
         &self,
         path: &Path,
         ((line0, column0), expected_rev): ((u32, u32), &str),
         timeout: Duration,
+        hint_lines: Option<(usize, usize)>,
     ) -> Result<LspInspection, LspError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let _guard = self.doc_sync_lock.lock().await;
@@ -132,11 +183,35 @@ impl LspClient {
         let mut refs_params = params.clone();
         refs_params["context"] = json!({"includeDeclaration":false});
         let query = |method, params| self.request_with_retry(method, params, deadline, timeout);
-        let (definitions, hover, implementations, references) = tokio::join!(
+        let hints = async {
+            let Some((start, end)) = hint_lines.filter(|_| self.caps.supports_inlay_hints) else {
+                return Ok(None);
+            };
+            let start = start.saturating_sub(1);
+            let lines: Vec<_> = source
+                .lines()
+                .skip(start)
+                .take(end.saturating_sub(start))
+                .collect();
+            let last = lines
+                .last()
+                .ok_or_else(|| invalid_response("textDocument/inlayHint"))?;
+            let params = json!({
+                "textDocument":{"uri":uri},
+                "range":{
+                    "start":{"line":start,"character":0},
+                    "end":{"line":start+lines.len()-1,"character":byte_col_to_lsp_col(last, last.len(), encoding)}
+                }
+            });
+            let result = query("textDocument/inlayHint", params).await?;
+            parse_type_hints(result, &lines, start, encoding)
+        };
+        let (definitions, hover, implementations, references, type_hints) = tokio::join!(
             query("textDocument/definition", params.clone()),
             query("textDocument/hover", params.clone()),
             query("textDocument/implementation", params),
             query("textDocument/references", refs_params),
+            hints,
         );
         Ok(LspInspection {
             server: self.detected.server_name.clone(),
@@ -147,6 +222,7 @@ impl LspClient {
                 .and_then(|value| sites(value, "textDocument/implementation", encoding)),
             references: references
                 .and_then(|value| sites(value, "textDocument/references", encoding)),
+            type_hints,
         })
     }
 }
@@ -155,6 +231,20 @@ impl LspClient {
 mod tests {
     use super::*;
     use agyrs_core::paths::path_to_file_uri;
+
+    #[test]
+    fn inlay_types_preserve_utf16_coordinates_and_ignore_parameter_labels() {
+        let input = json!([
+            {"kind":1,"position":{"line":3,"character":5},"label":[{"value":": "},{"value":"u8"}]},
+            {"kind":2,"position":{"line":3,"character":0},"label":"argument:"}
+        ]);
+        let hints = parse_type_hints(input, &["🦀x"], 3, PositionEncoding::Utf8)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0].label, ": u8");
+        assert_eq!((hints[0].line, hints[0].character), (4, 3));
+    }
 
     #[test]
     fn supports_location_links_single_locations_and_utf16() {

@@ -3,7 +3,9 @@
 mod anchor_literal;
 pub(crate) mod anchor_scope;
 pub(crate) mod anchored;
+pub(crate) mod binding;
 pub(crate) mod closest_region;
+mod config;
 pub(crate) mod diagnostics;
 pub(crate) mod eol_splice;
 pub(crate) mod hunk_plan;

@@ -409,6 +409,7 @@ pub(crate) fn materialize_dep_env(
 }
 
 struct DagState {
+    waiting: Vec<bool>,
     remaining_deps: Vec<usize>,
     ready: VecDeque<usize>,
     dep_skip: Vec<Option<(ErrorCode, &'static str)>>,
@@ -453,6 +454,7 @@ impl DagScheduler {
             items,
             dependents,
             state: Mutex::new(DagState {
+                waiting: vec![false; n],
                 remaining_deps,
                 ready,
                 dep_skip: vec![None; n],
@@ -497,6 +499,22 @@ impl DagScheduler {
         materialize_dep_env(&item.inputs, &outputs, &self.items, &mut self.spill.lock())
     }
 
+    pub(super) fn waiting_upstream(&self, idx: usize) -> bool {
+        self.state.lock().waiting[idx]
+    }
+
+    pub(super) fn resume_outputs(&self) -> Vec<Option<Result<DagNodeOutput, String>>> {
+        std::mem::take(&mut self.state.lock().outputs)
+    }
+
+    pub(super) fn spill_guard(&self) -> Arc<Mutex<DagTempDir>> {
+        Arc::clone(&self.spill)
+    }
+
+    pub(super) fn use_spill(&mut self, spill: Arc<Mutex<DagTempDir>>) {
+        self.spill = spill;
+    }
+
     pub(super) fn capture_for(&self, idx: usize) -> Option<DagCapture> {
         let item = &self.items[idx];
         if !item.capture_stdout {
@@ -520,15 +538,21 @@ impl DagScheduler {
         st.outputs[idx] = stdout;
         st.settled_count += 1;
         for &(dep, require_success) in &self.dependents[idx] {
-            if require_success && outcome != DagOutcome::Succeeded {
-                st.dep_skip[dep].get_or_insert((
+            // A confirmed failure on `after` permanently blocks the dependent, even
+            // when another upstream hands off later. Keep the reason order-independent.
+            if outcome == DagOutcome::HandedOff && st.dep_skip[dep].is_none() {
+                st.waiting[dep] = true;
+                st.dep_skip[dep] = Some((
+                    ErrorCode::BatchDepFailed,
+                    "Waiting for an upstream exit. Resume this batch once the job settles.",
+                ));
+            } else if require_success
+                && matches!(outcome, DagOutcome::Failed | DagOutcome::NotStarted)
+            {
+                st.waiting[dep] = false;
+                st.dep_skip[dep] = Some((
                     ErrorCode::BatchDepFailed,
                     "Skipped because an upstream dependency did not succeed.",
-                ));
-            } else if !require_success && outcome == DagOutcome::HandedOff {
-                st.dep_skip[dep].get_or_insert((
-                    ErrorCode::BatchDepFailed,
-                    "Skipped because an upstream dependency handed off and is still running.",
                 ));
             }
             st.remaining_deps[dep] -= 1;

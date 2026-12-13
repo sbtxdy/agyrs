@@ -90,7 +90,7 @@ fn build_trigrams_from_texts_on_sync_pool(text_inputs: Vec<(u32, Arc<str>)>) -> 
 }
 
 /// Conservative memory estimate combining raw UTF-8 text and trigram posting/file-map entries.
-fn estimate_file_index_bytes(text_len: usize, trigram_count: Option<usize>) -> usize {
+pub(super) fn estimate_file_index_bytes(text_len: usize, trigram_count: Option<usize>) -> usize {
     let tri_est = match trigram_count {
         Some(k) => k.saturating_mul(12),
         None => text_len,
@@ -285,7 +285,7 @@ impl RepoHandle {
             &self.root,
         ));
         self.dirty.lock().directory_overrides = Arc::clone(&overrides);
-        let walked = walk_workspace_catalog(&self.root, in_git_repo, overrides);
+        let mut walked = walk_workspace_catalog(&self.root, in_git_repo, overrides);
 
         struct PrevFileEntry {
             id: u32,
@@ -347,6 +347,46 @@ impl RepoHandle {
                 HashMap::new()
             };
         let loaded_disk_cache_count = cached_by_rel.len();
+
+        // A temporary or unwatched root has no event stream to invalidate a
+        // replacement preserving both length and mtime. Verify retained entries
+        // before reusing postings. Never load files outside the cached scopes.
+        if !watcher_active && load_content && has_old_trigrams {
+            let (checked, files, reads) = run_on_sync_pool(move || {
+                let reads = std::sync::atomic::AtomicU64::new(0);
+                let changed: Vec<_> = walked
+                    .files
+                    .par_iter()
+                    .filter_map(|file| {
+                        let old = old_by_rel.get(&file.rel_posix)?;
+                        if old.fingerprint != file.fingerprint
+                            || (old.text.is_none() && old.decode_kind != IndexedDecodeKind::Binary)
+                        {
+                            return None;
+                        }
+                        reads.fetch_add(1, Ordering::Relaxed);
+                        let current = super::catalog::decode_indexed_file(
+                            &file.abs_path,
+                            &file.rel_posix,
+                            file.fingerprint.len,
+                        );
+                        (current.fingerprint != Some(old.fingerprint)
+                            || current.decode_kind != old.decode_kind
+                            || current.text != old.text)
+                            .then_some(&file.rel_posix)
+                    })
+                    .collect();
+                for rel in changed {
+                    if let Some(old) = old_by_rel.get_mut(rel) {
+                        old.fingerprint = FileFingerprint::INVALID;
+                    }
+                }
+                (old_by_rel, walked.files, reads.into_inner())
+            });
+            self.content_read_count.fetch_add(reads, Ordering::Relaxed);
+            old_by_rel = checked;
+            walked.files = files;
+        }
 
         let mut excluded = self.state.read().disk_cache_exclusions.clone();
         let mut prev_manifest_changed = !was_initialized;

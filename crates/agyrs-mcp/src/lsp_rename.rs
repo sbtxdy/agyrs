@@ -431,6 +431,7 @@ async fn run_rename_symbol_inner(
         verify_timeout_ms,
         max_verify_chars: parsed.max_verify_chars,
         session_id: parsed.session_id,
+        ..Default::default()
     };
 
     let mut out = edits
@@ -561,6 +562,7 @@ mod tests {
             verify_timeout_ms: None,
             max_verify_chars: None,
             session_id: None,
+            ..Default::default()
         };
         let out = services
             .apply_request_with_cancel(

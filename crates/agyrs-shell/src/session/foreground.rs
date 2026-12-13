@@ -2,15 +2,18 @@
 //! implemented on [`ExecutionService`]: process launch, foreground budget waiting, and
 //! completion or handoff settlement.
 
+mod completion;
+
 #[cfg(test)]
 use crate::exec::launch;
 use crate::exec::{
-    ExitSnapshot, ForegroundOutcome, KillReason, ProcessHandle, launch_with_interpreter,
+    ForegroundOutcome, KillReason, ProcessHandle, launch_with_interpreter,
     run_with_foreground_budget_abortable,
 };
 use crate::jobs::JobMode;
+use crate::output::{CheckRequest, PendingCheck};
 use crate::session::admission::{AdmittedLaunch, spawn_session_audit};
-use crate::session::batch_dag::{DagCapture, DagNodeOutput};
+use crate::session::batch_dag::DagCapture;
 use crate::session::foreground_queue::AcquiredForegroundSlot;
 use crate::session::foreground_result::{
     CompletedResultContext, assemble_completed_result, assemble_handoff_result,
@@ -195,31 +198,13 @@ pub(super) struct ForegroundRunOpts {
 }
 
 struct ActiveForeground {
+    check: Option<PendingCheck>,
     permit: FifoPermit,
     handle: Arc<ProcessHandle>,
     handle_key: u64,
     queued_ms: u64,
     waited_in_queue: bool,
     rem_after_dir: Duration,
-}
-
-async fn capture_dag_stdout_if_needed(
-    handle: &ProcessHandle,
-    snapshot: &ExitSnapshot,
-    req: &ExecuteRequest,
-    fg_opts: &ForegroundRunOpts,
-) -> Option<Result<DagNodeOutput, String>> {
-    let capture = fg_opts.capture_dag_stdout.clone()?;
-    if snapshot.timed_out || snapshot.killed_by.is_some() || snapshot.kill_failed {
-        return None;
-    }
-    let stdout = handle.stdout().clone();
-    let options = req.options.clone();
-    Some(
-        tokio::task::spawn_blocking(move || capture.capture(&stdout, &options))
-            .await
-            .unwrap_or_else(|err| Err(format!("DAG stdout capture failed: {err}"))),
-    )
 }
 
 impl ExecutionService {
@@ -273,12 +258,38 @@ impl ExecutionService {
         }
 
         let extra_env = std::mem::take(&mut fg_opts.extra_env);
-        let active = match self
-            .launch_foreground_process(req, admitted, slot, &fg_opts, extra_env)
-            .await
+        let check = if fg_opts.batch_deadline.is_none()
+            && let Some(backend) = self.output_compactor.as_deref().and_then(|c| c.checks())
         {
+            backend
+                .start(CheckRequest {
+                    cwd: &admitted.cwd,
+                    audit_id: &admitted.audit_id,
+                    runtime: admitted.runtime.as_str(),
+                    command: &req.command,
+                    args: req.native_args.as_deref(),
+                    stdin: req.stdin.as_deref(),
+                    login: req.login,
+                    record: req.verify_record,
+                })
+                .await
+        } else {
+            None
+        };
+        let launch = if call.cancel.is_cancelled() || self.shutdown.is_cancelled() {
+            drop(slot.permit);
+            let out = ExecOutcome::cancelled_before_start(&admitted.audit_id);
+            Err(self.record_post_admit_failure(admitted, req, out, "cancelled"))
+        } else {
+            self.launch_foreground_process(req, admitted, slot, &fg_opts, extra_env)
+                .await
+        };
+        let mut active = match launch {
             Ok(active) => active,
-            Err(rejection) => {
+            Err(mut rejection) => {
+                if let Some(check) = check {
+                    rejection["verify_record"] = check.failed_to_start().await;
+                }
                 return BatchItemExecResult {
                     payload: rejection,
                     clean_success: false,
@@ -288,6 +299,7 @@ impl ExecutionService {
             }
         };
 
+        active.check = check;
         let outcome = self
             .wait_foreground_outcome(req, admitted, &active, call, &fg_opts)
             .await;
@@ -355,6 +367,7 @@ impl ExecutionService {
         handle.arm_timeout(Duration::from_millis(admitted.requested_timeout_ms));
 
         Ok(ActiveForeground {
+            check: None,
             permit: slot.permit,
             handle,
             handle_key,
@@ -409,53 +422,6 @@ impl ExecutionService {
         .await
     }
 
-    async fn settle_foreground_completed(
-        &self,
-        req: &ExecuteRequest,
-        admitted: &AdmittedLaunch,
-        active: ActiveForeground,
-        snapshot: ExitSnapshot,
-        fg_opts: &ForegroundRunOpts,
-    ) -> BatchItemExecResult {
-        let ActiveForeground {
-            permit,
-            handle,
-            handle_key,
-            queued_ms,
-            ..
-        } = active;
-        let retain_descendant =
-            (!fg_opts.one_shot && handle.command_job().is_some() && handle.has_live_descendants())
-                .then(|| Arc::clone(&handle));
-        self.tracked_handles
-            .finish_in_flight(handle_key, retain_descendant, &self.shutdown);
-        drop(permit);
-
-        let dag_stdout = capture_dag_stdout_if_needed(&handle, &snapshot, req, fg_opts).await;
-
-        let assembly = assemble_completed_result(
-            &handle,
-            &snapshot,
-            &CompletedResultContext {
-                admitted,
-                req,
-                fg_opts,
-                queued_ms,
-                registry: &self.jobs,
-                shutdown_cancelled: self.shutdown.is_cancelled(),
-                allow_screen_retention: true,
-                compactor: self.output_compactor.as_deref(),
-            },
-        );
-        self.emit_foreground_finish_audit(admitted, req, &handle, &snapshot, &assembly.payload);
-        BatchItemExecResult {
-            payload: assembly.payload,
-            clean_success: assembly.clean_success,
-            deferred_log: assembly.deferred_log,
-            dag_stdout,
-        }
-    }
-
     async fn settle_foreground_handoff(
         &self,
         req: &ExecuteRequest,
@@ -466,6 +432,7 @@ impl ExecutionService {
         kill_failed: bool,
     ) -> BatchItemExecResult {
         let ActiveForeground {
+            check,
             permit,
             handle,
             handle_key,
@@ -480,16 +447,21 @@ impl ExecutionService {
         } else {
             0
         };
+        let receipt = check.as_ref().map(|check| check.receipt());
         let job = self
             .jobs
-            .register_job(build_job_registration(
-                admitted,
-                &req.command,
-                &handle,
-                JobMode::Foreground,
-                job_timeout,
-                queued_ms,
-            ))
+            .register_job_with_check(
+                build_job_registration(
+                    admitted,
+                    &req.command,
+                    &handle,
+                    JobMode::Foreground,
+                    job_timeout,
+                    queued_ms,
+                ),
+                0,
+                check,
+            )
             .expect("JobMode::Foreground reuses its pre-launch slot and cannot fail admission");
         if let Some(policy) = req.options.verify_compact {
             job.set_default_verify_compact(policy);
@@ -537,7 +509,7 @@ impl ExecutionService {
         }
 
         let cancelled = !timed_out && !kill_failed;
-        let payload = assemble_handoff_result(
+        let mut payload = assemble_handoff_result(
             &handle,
             &job,
             admitted,
@@ -546,6 +518,9 @@ impl ExecutionService {
             cancelled,
             kill_failed,
         );
+        if let Some(receipt) = receipt {
+            payload["verify_record"] = receipt;
+        }
         BatchItemExecResult {
             payload,
             clean_success: false,
@@ -563,6 +538,7 @@ impl ExecutionService {
         timed_out: bool,
     ) -> BatchItemExecResult {
         let ActiveForeground {
+            check,
             permit,
             handle,
             handle_key,
@@ -589,8 +565,9 @@ impl ExecutionService {
         drop(permit);
 
         if let Some(snap) = handle.snapshot() {
-            let dag_stdout = capture_dag_stdout_if_needed(&handle, &snap, req, fg_opts).await;
-            let assembly = assemble_completed_result(
+            let dag_stdout =
+                completion::capture_dag_stdout_if_needed(&handle, &snap, req, fg_opts).await;
+            let mut assembly = assemble_completed_result(
                 &handle,
                 &snap,
                 &CompletedResultContext {
@@ -604,6 +581,10 @@ impl ExecutionService {
                     compactor: self.output_compactor.as_deref(),
                 },
             );
+            if let Some(check) = check {
+                assembly.payload["verify_record"] =
+                    completion::complete_check(check, &handle, &snap).await;
+            }
             self.emit_foreground_finish_audit(admitted, req, &handle, &snap, &assembly.payload);
             return BatchItemExecResult {
                 payload: assembly.payload,
@@ -642,51 +623,17 @@ impl ExecutionService {
         sf_rec.error_code = out.error_code.map(|c| c.as_str().to_string());
         spawn_session_audit(&self.audit_target, sf_rec);
 
+        let mut payload = out.into_value();
+        if let Some(check) = check {
+            payload["verify_record"] =
+                serde_json::json!({"current_id":check.id,"status":"unknown"});
+        }
         BatchItemExecResult {
-            payload: out.into_value(),
+            payload,
             clean_success: false,
             deferred_log: None,
             dag_stdout: None,
         }
-    }
-
-    fn emit_foreground_finish_audit(
-        &self,
-        admitted: &AdmittedLaunch,
-        req: &ExecuteRequest,
-        handle: &ProcessHandle,
-        snapshot: &ExitSnapshot,
-        payload: &Value,
-    ) {
-        let error_code = payload
-            .get("error_code")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let still_running = payload
-            .get("still_running")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let phase = match (error_code.as_deref(), snapshot.killed_by) {
-            (Some("EXEC_CANCELLED"), _) => "preflight-cancelled",
-            (Some("SERVER_CLOSED"), _) | (_, Some(KillReason::Shutdown)) => "session-closed",
-            _ if still_running => "stop-failed",
-            (Some(_), _) => "error",
-            _ => "finish",
-        };
-        let mut rec = base_exec_audit(admitted, req, phase);
-        rec.exit_code = Some(snapshot.exit_code);
-        rec.error_code = error_code;
-        rec.duration_ms = Some(snapshot.duration_ms);
-        rec.pid = Some(handle.pid());
-        rec.stdout_log_path = handle
-            .stdout()
-            .spill_path()
-            .map(|p| p.to_string_lossy().into_owned());
-        rec.stderr_log_path = handle
-            .stderr()
-            .spill_path()
-            .map(|p| p.to_string_lossy().into_owned());
-        spawn_session_audit(&self.audit_target, rec);
     }
 }
 
@@ -834,6 +781,7 @@ mod tests {
             ..ExecuteRequest::default()
         };
         let active = ActiveForeground {
+            check: None,
             permit,
             handle: Arc::clone(&handle),
             handle_key,
@@ -953,6 +901,7 @@ mod tests {
             ..ExecuteRequest::default()
         };
         let active = ActiveForeground {
+            check: None,
             permit,
             handle: Arc::clone(&handle),
             handle_key,

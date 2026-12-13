@@ -244,7 +244,7 @@ pub async fn run_diff_impact_request(
     config: ToolRuntimeConfig,
     ast_analyzer: Arc<dyn AstAnalyzer>,
 ) -> ToolOutput {
-    run_diff_analysis(request, base_cwd, config, ast_analyzer, false).await
+    run_diff_analysis(request, base_cwd, config, ast_analyzer, false, false).await
 }
 
 pub(crate) async fn run_diff_analysis(
@@ -253,11 +253,18 @@ pub(crate) async fn run_diff_analysis(
     config: ToolRuntimeConfig,
     ast_analyzer: Arc<dyn AstAnalyzer>,
     checks_only: bool,
+    history_impact: bool,
 ) -> ToolOutput {
     let base_spec = match validate_base_and_staged(request.base.as_deref(), request.staged) {
         Ok(spec) => spec,
         Err(err) => return err,
     };
+    let history_ref = history_impact.then(|| match &base_spec {
+        Some(BaseRefSpec::TwoDot { right, .. } | BaseRefSpec::ThreeDot { right, .. }) => {
+            right.clone()
+        }
+        _ => "HEAD".to_owned(),
+    });
     let raw_paths = match validate_request_paths(
         &request.paths,
         MAX_DIFF_IMPACT_PATHS,
@@ -553,8 +560,12 @@ pub(crate) async fn run_diff_analysis(
         let _ = slot.set(key.clone());
     }
     let catalog_current = catalog_current && changes_incomplete.is_none();
-    let diff_cache_key = diff_cache_key
-        .filter(|_| catalog_current && !diff_truncated && untracked_incomplete_reason.is_none());
+    let diff_cache_key = diff_cache_key.filter(|_| {
+        !history_impact
+            && catalog_current
+            && !diff_truncated
+            && untracked_incomplete_reason.is_none()
+    });
     if let (Some(engine), Some(key)) = (workspace_engine, diff_cache_key.as_deref())
         && let Some(text) = engine.get_diff_cache(key)
     {
@@ -594,23 +605,21 @@ pub(crate) async fn run_diff_analysis(
             }
             None
         } else {
-            let root = repo_root.clone();
             let analyzer = Arc::clone(&ast_analyzer);
             let check_budget = if checks_only {
                 budget
             } else {
                 crate::workspace_io::DualBudget::new(budget.chars / 3, budget.bytes / 3)
             };
-            let Some(suggestions) = spawn_rayon(move || {
-                crate::affected_tests::suggest(
-                    &root,
-                    paths,
-                    analyzer.as_ref(),
-                    current_workspace,
-                    deadline,
-                    check_budget,
-                )
-            })
+            let Some(suggestions) = crate::affected_tests::collect_checks(
+                &repo_root,
+                paths,
+                analyzer,
+                current_workspace,
+                deadline,
+                check_budget,
+                history_ref.as_deref(),
+            )
             .await
             else {
                 return ToolOutput::err("Test discovery worker failed.");

@@ -13,6 +13,7 @@ fn uses_hash_comments(lang: Option<FileLang>) -> bool {
             FileLang::Python
                 | FileLang::Ruby
                 | FileLang::Bash
+                | FileLang::PowerShell
                 | FileLang::Toml
                 | FileLang::Yaml
                 | FileLang::Makefile

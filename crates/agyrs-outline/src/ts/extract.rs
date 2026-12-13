@@ -13,7 +13,7 @@ use super::fields::{
 use super::walk::tree_sitter_language;
 use super::{c_oo, js};
 
-const TS_PARSER_SLOTS: usize = 18;
+const TS_PARSER_SLOTS: usize = 19;
 
 thread_local! {
     static TS_PARSERS: RefCell<[Option<Parser>; TS_PARSER_SLOTS]> =
@@ -40,6 +40,7 @@ fn ts_lang_slot(lang: FileLang) -> Option<usize> {
         FileLang::Bash => Some(15),
         FileLang::Php => Some(16),
         FileLang::Ruby => Some(17),
+        FileLang::PowerShell => Some(18),
         _ => None,
     }
 }
@@ -255,6 +256,7 @@ pub(crate) fn extract_code_symbols_from_root(
         FileLang::CSharp => c_oo::extract_csharp_from_root(root, ctx),
         FileLang::Php => c_oo::extract_php_from_root(root, ctx),
         FileLang::Ruby => c_oo::extract_ruby_from_root(root, ctx),
+        FileLang::PowerShell => super::powershell::symbols(root, ctx, 0),
         _ => Vec::new(),
     }
 }

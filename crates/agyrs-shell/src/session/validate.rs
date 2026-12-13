@@ -30,6 +30,7 @@ pub struct OneShotExecInput {
     pub stdin: Option<String>,
     pub timeout_ms: Option<u64>,
     pub login: Option<bool>,
+    pub verify_record: Option<bool>,
     #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     pub options: ExecOptions,
 }
@@ -76,6 +77,7 @@ impl OneShotExecInput {
             login: self.login.unwrap_or_default(),
             timeout_ms: self.timeout_ms,
             foreground_wait_ms: None,
+            verify_record: self.verify_record,
             options: self.options,
             run_in_background: false,
             ready: None,
@@ -100,6 +102,7 @@ pub struct ExecuteRequest {
     pub login: bool,
     pub timeout_ms: Option<u64>,
     pub foreground_wait_ms: Option<u64>,
+    pub verify_record: Option<bool>,
     #[serde(default)]
     pub options: ExecOptions,
     #[serde(default)]

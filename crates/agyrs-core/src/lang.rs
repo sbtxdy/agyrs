@@ -44,7 +44,7 @@ pub fn is_test_path(path: &Path) -> bool {
 /// Recognized file languages across `agyrs-outline`, `agyrs-search`, and `agyrs-analyze`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileLang {
-    // 18 Tree-sitter AST grammars
+    // 19 Tree-sitter AST grammars
     TypeScript,
     Tsx,
     JavaScript,
@@ -61,6 +61,7 @@ pub enum FileLang {
     Toml,
     Yaml,
     Bash,
+    PowerShell,
     Php,
     Ruby,
     // 14 Lightweight / non-TS formats
@@ -117,6 +118,7 @@ impl FileLang {
                 | Self::GdScript
                 | Self::Sql
                 | Self::Bash
+                | Self::PowerShell
         )
     }
 
@@ -194,6 +196,7 @@ pub fn detect_file_lang(path: &Path) -> Option<FileLang> {
         "toml" => Some(FileLang::Toml),
         "yaml" | "yml" => Some(FileLang::Yaml),
         "sh" | "bash" | "zsh" => Some(FileLang::Bash),
+        "ps1" | "psm1" => Some(FileLang::PowerShell),
         "php" => Some(FileLang::Php),
         "rb" | "rake" => Some(FileLang::Ruby),
         "md" | "mdx" | "markdown" => Some(FileLang::Markdown),
@@ -366,6 +369,7 @@ pub fn resolve_file_type_globs(file_type: Option<&str>) -> Result<Option<Vec<Str
         "xml" => Some(&["*.xml"]),
         "sql" => Some(&["*.sql"]),
         "sh" | "shell" | "bash" => Some(&["*.sh", "*.bash", "*.zsh"]),
+        "powershell" | "pwsh" => Some(&["*.ps1", "*.psm1"]),
         _ => None,
     };
     if let Some(exts) = mapped {

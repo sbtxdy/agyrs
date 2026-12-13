@@ -46,6 +46,8 @@ struct Run {
     time_ms: u128,
     status: String,
     tests: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    test_count: Option<u64>,
     errors: BTreeSet<String>,
 }
 
@@ -238,6 +240,10 @@ pub struct Recording {
 }
 
 impl Recording {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
     pub async fn begin(
         cwd: &Path,
         session_id: Option<&str>,
@@ -271,6 +277,7 @@ impl Recording {
                     time_ms,
                     status: "incomplete".into(),
                     tests: "unknown".into(),
+                    test_count: None,
                     errors: BTreeSet::new(),
                 });
                 history.save(session)?;
@@ -282,6 +289,13 @@ impl Recording {
     }
 
     pub async fn finish(self, observation: Observation) -> Result<String, String> {
+        let id = self.id.clone();
+        self.finish_status(observation)
+            .await
+            .map(|status| format!("{id} {status}"))
+    }
+
+    pub async fn finish_status(self, observation: Observation) -> Result<String, String> {
         blocking(move || {
             let source = if matches!(observation.status, "passed" | "failed") {
                 snapshot(&self.scope.root)
@@ -295,6 +309,7 @@ impl Recording {
                     .find(|run| run.id == self.id)
                     .ok_or("Expired verify run")?;
                 run.tests = observation.tests.into();
+                run.test_count = observation.test_count;
                 run.status = observation.status.into();
                 if session.advance_discarded(run.anchor) != session.latest
                     || source != run.source
@@ -311,9 +326,9 @@ impl Recording {
                     run.source = None;
                 }
                 run.errors = observation.fingerprints;
-                let receipt = format!("{} {}", run.id, run.status);
+                let status = run.status.clone();
                 history.save(session)?;
-                Ok(receipt)
+                Ok(status)
             })
         })
         .await
@@ -382,6 +397,10 @@ pub struct Report {
     pub current: Option<String>,
     pub baseline: Option<String>,
     pub tests: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_count_drop: Option<u64>,
     pub summary: Option<Summary>,
 }
 
@@ -393,6 +412,8 @@ impl Report {
             current: run.map(|item| item.id.clone()),
             baseline: None,
             tests: run.map_or_else(|| "not_run".into(), |item| item.tests.clone()),
+            test_count: run.and_then(|item| item.test_count),
+            test_count_drop: None,
             summary: None,
         }
     }
@@ -471,6 +492,12 @@ fn compare(
         current: Some(current.id.clone()),
         baseline: Some(base.id.clone()),
         tests: current.tests.clone(),
+        test_count: current.test_count,
+        test_count_drop: base
+            .test_count
+            .zip(current.test_count)
+            .and_then(|(before, after)| before.checked_sub(after))
+            .filter(|drop| *drop > 0),
         summary: Some(Summary {
             verify: current.status.clone(),
             new: current.errors.len() - existing,
@@ -488,10 +515,28 @@ pub async fn report(
     checkpoint: Option<String>,
     baseline: Option<String>,
 ) -> Result<Report, String> {
+    report_selected(cwd, session_id, checkpoint, baseline, None).await
+}
+
+pub async fn report_selected(
+    cwd: &Path,
+    session_id: Option<&str>,
+    checkpoint: Option<String>,
+    baseline: Option<String>,
+    current_id: Option<String>,
+) -> Result<Report, String> {
     let scope = Scope::new(cwd, session_id);
     blocking(move || {
         let source = snapshot(&scope.root);
-        scope.with_history(|session, history| {
+        scope.with_history(|session, mut history| {
+            // Narrow the in-memory view before selecting a baseline. A later run can never
+            // serve as the baseline for an earlier one, even when it finished first.
+            if let Some(id) = current_id {
+                let Some(index) = history.runs.iter().position(|run| run.id == id) else {
+                    return Ok(Report::unavailable("current_not_found", None));
+                };
+                history.runs.truncate(index + 1);
+            }
             let mut selected = baseline.as_deref();
             let target = match checkpoint {
                 Some(target) => match session.resolve(&scope.root, &target) {

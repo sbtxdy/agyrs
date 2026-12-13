@@ -572,13 +572,13 @@ impl RepoHandle {
 
             // Double-check after acquiring singleflight sync lock.
             let (initialized, watcher_active, has_content, content_partial, scopes) = {
-                let state = self.state.read();
+                let mut state = self.state.write();
                 let has_content = state.trigrams.is_some();
                 let content_partial = state.content_partial;
                 let scopes = if !want_content {
                     state.search_scopes.clone()
                 } else {
-                    state.extended_search_scopes(requested)
+                    state.extended_search_scopes(requested, self.max_content_bytes)
                 };
                 (
                     state.initialized,

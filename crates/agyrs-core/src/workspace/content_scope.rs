@@ -1,6 +1,12 @@
 //! Search-content coverage for bounded initial workspace index builds.
 
+use super::repo::{IndexedDecodeKind, MAX_INDEXED_FILE_BYTES};
+use super::sync::{batch_update_trigrams_on_sync_pool, estimate_file_index_bytes};
 use super::{RepoHandle, RepoState};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const MAX_TRACKED_SCOPES: usize = 64;
 
 /// A search subtree and file-type restriction satisfied by one partial content index.
 /// File types share the search parser's canonical glob expansion. The loader may
@@ -10,6 +16,7 @@ pub struct SearchContentScope {
     sub_prefix: String,
     file_type: Option<String>,
     extensions: Vec<String>,
+    last_used: Arc<AtomicU64>,
 }
 
 impl SearchContentScope {
@@ -30,7 +37,14 @@ impl SearchContentScope {
             sub_prefix: sub_prefix.to_owned(),
             file_type: file_type.map(str::to_owned),
             extensions,
+            last_used: Arc::default(),
         })
+    }
+
+    fn touch(&self) {
+        static CLOCK: AtomicU64 = AtomicU64::new(1);
+        self.last_used
+            .store(CLOCK.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
     }
 
     pub fn covers(&self, prefix: &str, file_type: Option<&str>) -> bool {
@@ -79,39 +93,133 @@ impl SearchContentScope {
 
 impl RepoState {
     pub fn covers_search_content(&self, prefix: &str, file_type: Option<&str>) -> bool {
-        self.content_loaded
-            || self
-                .search_scopes
-                .iter()
-                .any(|s| s.covers(prefix, file_type))
+        if self.content_loaded {
+            return true;
+        }
+        if let Some(scope) = self
+            .search_scopes
+            .iter()
+            .find(|s| s.covers(prefix, file_type))
+        {
+            scope.touch();
+            return true;
+        }
+        false
     }
 
     /// An empty list means full content coverage. Bound the cost of checking scopes on
     /// each file change when a session keeps visiting unrelated subtrees.
     pub(super) fn extended_search_scopes(
-        &self,
+        &mut self,
         requested: &[SearchContentScope],
+        max_bytes: usize,
     ) -> Vec<SearchContentScope> {
-        const MAX_TRACKED_SCOPES: usize = 64;
         if self.content_loaded || requested.is_empty() {
             return Vec::new();
         }
         let mut scopes = self.search_scopes.clone();
+        if self.covers_request(requested) {
+            return scopes;
+        }
         for next in requested {
-            if scopes
+            if let Some(scope) = scopes
                 .iter()
-                .any(|s| s.covers(&next.sub_prefix, next.file_type.as_deref()))
+                .find(|s| s.covers(&next.sub_prefix, next.file_type.as_deref()))
             {
+                scope.touch();
                 continue;
             }
             scopes.retain(|s| !next.covers(&s.sub_prefix, s.file_type.as_deref()));
+            next.touch();
             scopes.push(next.clone());
         }
-        if scopes.len() > MAX_TRACKED_SCOPES {
-            scopes.clear();
-        }
+        self.trim_scopes(&mut scopes, requested, max_bytes);
         scopes
     }
+
+    /// Keep every scope in this request. Evict old coverage, its text and its
+    /// postings together; publishing an empty list would request a full build.
+    fn trim_scopes(
+        &mut self,
+        scopes: &mut Vec<SearchContentScope>,
+        requested: &[SearchContentScope],
+        max_bytes: usize,
+    ) {
+        let Some(index) = self.trigrams.as_ref() else {
+            return;
+        };
+        let pinned = |scope: &SearchContentScope| {
+            requested
+                .iter()
+                .any(|next| scope.covers(&next.sub_prefix, next.file_type.as_deref()))
+        };
+        let mut projected = self.content_bytes.saturating_add(index.approx_bytes());
+        for file in &self.files {
+            if file.decode_kind == IndexedDecodeKind::Unloaded
+                && file.fingerprint.len <= MAX_INDEXED_FILE_BYTES
+                && requested.iter().any(|s| s.matches(&file.rel_posix))
+            {
+                projected = projected.saturating_add(estimate_file_index_bytes(
+                    file.fingerprint.len as usize,
+                    None,
+                ));
+            }
+        }
+        if scopes.len() <= MAX_TRACKED_SCOPES && projected <= max_bytes {
+            return;
+        }
+        scopes.sort_by_cached_key(|s| (pinned(s), s.last_used.load(Ordering::Relaxed)));
+        let mut remove = 0;
+        for scope in scopes.iter() {
+            if pinned(scope)
+                || (scopes.len() - remove <= MAX_TRACKED_SCOPES && projected <= max_bytes)
+            {
+                break;
+            }
+            remove += 1;
+            if projected > max_bytes {
+                for file in &self.files {
+                    if let Some(text) = &file.text
+                        && scope.matches(&file.rel_posix)
+                    {
+                        let cost = estimate_file_index_bytes(
+                            text.len(),
+                            Some(index.file_trigram_count(file.id)),
+                        );
+                        projected = projected.saturating_sub(cost);
+                    }
+                }
+            }
+        }
+        if remove == 0 {
+            return;
+        }
+        scopes.drain(..remove);
+        self.search_scopes.retain(|old| {
+            scopes
+                .iter()
+                .any(|s| s.covers(&old.sub_prefix, old.file_type.as_deref()))
+        });
+        let mut ids = Vec::new();
+        for file in &mut self.files {
+            if file.decode_kind == IndexedDecodeKind::Unloaded
+                || scopes.iter().any(|scope| scope.matches(&file.rel_posix))
+            {
+                continue;
+            }
+            if let Some(text) = file.text.take() {
+                self.content_bytes -= text.len();
+                ids.push(file.id);
+            }
+            file.decode_kind = IndexedDecodeKind::Unloaded;
+        }
+        self.trigrams = self
+            .trigrams
+            .take()
+            .map(|tri| batch_update_trigrams_on_sync_pool(tri, ids, Vec::new()));
+        self.refresh_decode_skip_indices();
+    }
+
     pub(super) fn covers_request(&self, scopes: &[SearchContentScope]) -> bool {
         self.content_loaded
             || (!scopes.is_empty()

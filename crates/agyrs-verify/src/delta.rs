@@ -24,6 +24,7 @@ pub struct Observation {
     pub fingerprints: BTreeSet<String>,
     pub status: &'static str,
     pub tests: &'static str,
+    pub test_count: Option<u64>,
 }
 
 fn fingerprint(raw: &str) -> String {
@@ -37,13 +38,62 @@ fn fingerprint(raw: &str) -> String {
     )
 }
 
+/// Use the primary span, not Cargo's (often multiline) rendered ANSI diagnostic.
+fn cargo_error(line: &str) -> Option<String> {
+    if !line.starts_with('{') || !line.contains("compiler-message") {
+        return None;
+    }
+    let event: serde_json::Value = serde_json::from_str(line).ok()?;
+    let message = &event["message"];
+    if event["reason"] != "compiler-message" || message["level"] != "error" {
+        return None;
+    }
+    let code = message["code"]["code"]
+        .as_str()
+        .map(|c| format!("[{c}]"))
+        .unwrap_or_default();
+    let mut text = format!("error{code}: {}", message["message"].as_str()?);
+    if let Some(span) = message["spans"]
+        .as_array()?
+        .iter()
+        .find(|span| span["is_primary"] == true)
+    {
+        text.push_str(&format!(
+            " --> {}:{}:{}",
+            span["file_name"].as_str()?,
+            span["line_start"].as_u64()?,
+            span["column_start"].as_u64()?
+        ));
+    }
+    Some(text)
+}
+
 pub fn observe(executed: &ExecutedVerify, truncated: bool) -> Observation {
+    collect(executed, truncated, None)
+}
+
+/// Samples are produced from this live capture only. Persisted fingerprints carry no text.
+pub fn observe_with_samples(
+    executed: &ExecutedVerify,
+    truncated: bool,
+) -> (Observation, Vec<String>) {
+    let mut samples = Vec::new();
+    let observation = collect(executed, truncated, Some(&mut samples));
+    (observation, samples)
+}
+
+fn collect(
+    executed: &ExecutedVerify,
+    truncated: bool,
+    mut samples: Option<&mut Vec<String>>,
+) -> Observation {
     let output = &executed.output;
     let streams = [&output.stdout, &output.stderr];
     let truncated = truncated || streams.iter().any(|text| text.contains("...[truncated "));
     let mut result = Observation {
         fingerprints: BTreeSet::new(),
         tests: executed.tests_status(truncated),
+        test_count: None,
         status: if output.timed_out {
             "timeout"
         } else if output.error.is_some() || matches!(output.exit_code, None | Some(126 | 127)) {
@@ -59,15 +109,29 @@ pub fn observe(executed: &ExecutedVerify, truncated: bool) -> Observation {
     if result.status == "run_failed" {
         result.tests = "not_run";
     }
-    if result.status != "failed" {
+    if result.status == "passed" {
+        // A failed/aborted run can stop mid-suite. Compare explicit completed totals only.
+        result.test_count = streams
+            .iter()
+            .flat_map(|text| text.lines())
+            .filter(|line| line.contains("test result:"))
+            .filter_map(|line| {
+                crate::log_rules::parse_cargo_test_result_line(&ANSI.replace_all(line, ""))
+            })
+            .map(|item| item.passed.saturating_add(item.failed))
+            .reduce(u64::saturating_add);
+    }
+    if result.status != "failed" && !(samples.is_some() && result.status == "truncated") {
         return result;
     }
     let mut remaining = 100_000usize;
     for stream in streams {
         let mut lines = stream.lines().peekable();
         while let Some(raw) = lines.next() {
-            if remaining == 0 || raw.len() > 16_384 || result.fingerprints.len() >= 256 {
-                result.status = "incomplete";
+            if remaining == 0 || raw.len() > 262_144 || result.fingerprints.len() >= 256 {
+                if result.status == "failed" {
+                    result.status = "incomplete";
+                }
                 return result;
             }
             remaining -= 1;
@@ -79,17 +143,16 @@ pub fn observe(executed: &ExecutedVerify, truncated: bool) -> Observation {
             {
                 continue;
             }
-            if let Some(target) = crate::root_cause::extract_nextest_normalized_target(line) {
-                result
-                    .fingerprints
-                    .insert(fingerprint(&format!("nextest {target}")));
+            let diagnostic = if let Some(error) = cargo_error(line) {
+                error
+            } else if let Some(target) = crate::root_cause::extract_nextest_normalized_target(line)
+            {
+                format!("nextest {target}")
             } else if let Some(name) = TEST
                 .captures(line)
                 .and_then(|hits| hits.iter().skip(1).flatten().next().map(|hit| hit.as_str()))
             {
-                result
-                    .fingerprints
-                    .insert(fingerprint(&format!("test {name}")));
+                format!("test {name}")
             } else if DIAGNOSTIC.is_match(line) {
                 let location = lines
                     .peek()
@@ -97,13 +160,19 @@ pub fn observe(executed: &ExecutedVerify, truncated: bool) -> Observation {
                     .map(|next| ANSI.replace_all(next, ""))
                     .filter(|next| next.trim_start().starts_with("-->"));
                 let location = location.as_deref().unwrap_or("").trim();
-                result
-                    .fingerprints
-                    .insert(fingerprint(&format!("{line} {location}")));
+                format!("{line} {location}")
+            } else {
+                continue;
+            };
+            if result.fingerprints.insert(fingerprint(&diagnostic))
+                && let Some(out) = samples.as_deref_mut()
+                && out.len() < 8
+            {
+                out.push(diagnostic.trim().chars().take(320).collect());
             }
         }
     }
-    if result.fingerprints.is_empty() {
+    if result.status == "failed" && result.fingerprints.is_empty() {
         result.status = "incomplete";
     }
     result
@@ -175,6 +244,30 @@ mod tests {
             false,
         );
         assert!(first.fingerprints.is_disjoint(&changed.fingerprints));
+    }
+
+    #[test]
+    fn cargo_json_deduplicates_primary_errors_and_counts_executed_tests() {
+        let message = r#"{"reason":"compiler-message","message":{"level":"error","message":"missing type","code":{"code":"E0412"},"spans":[{"file_name":"src/lib.rs","line_start":7,"column_start":5,"is_primary":true}]}}"#;
+        let text = format!("{message}\n{message}\nerror: could not compile `app`");
+        let result = observe(&failed(&text), false);
+        assert_eq!(result.status, "failed");
+        assert_eq!(result.fingerprints.len(), 1);
+        assert_eq!(
+            result.fingerprints,
+            observe(
+                &failed("error[E0412]: missing type\n --> src/lib.rs:7:5"),
+                false
+            )
+            .fingerprints
+        );
+        let mut run = failed(
+            "test result: ok. 2 passed; 0 failed; 1 ignored\ntest result: ok. 3 passed; 0 failed",
+        );
+        run.output.exit_code = Some(0);
+        run.passed = true;
+        assert_eq!(observe(&run, false).test_count, Some(5));
+        assert_eq!(observe(&run, true).test_count, None);
     }
 
     #[test]

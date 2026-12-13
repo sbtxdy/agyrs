@@ -179,7 +179,14 @@ fn format_caller_report_block(rep: &CallerReport, max_hits: usize) -> String {
         if rep.total_hits == 1 { "" } else { "s" }
     );
     for hit in rep.hits.iter().take(take_n) {
-        let _ = write!(out, "\n- {}:{}: {}", hit.rel_path, hit.line, hit.snippet);
+        let _ = write!(
+            out,
+            "\n- {}:{}: {} [{}]",
+            hit.rel_path,
+            hit.line,
+            hit.snippet,
+            hit.kind.label()
+        );
     }
     if rep.total_hits > take_n {
         let _ = write!(out, "\n- ... (+{} more callers)", rep.total_hits - take_n);

@@ -480,6 +480,45 @@ async fn task_query(ws: &TempDirGuard, query: &str) -> String {
 }
 
 #[tokio::test]
+async fn task_context_keeps_named_parameters_paths_and_scoped_multifile_actions() {
+    let ws = TempDirGuard::new("task-anchors");
+    ws.write(
+        "src/tools.rs",
+        "fn schema() {\n    properties.insert(\"verify_record\", boolean());\n}\n",
+    );
+    ws.write("src/other.rs", "fn verify_tool_args_record() {}\n");
+    ws.write("src/task_context.rs", "pub fn run() {}\n");
+    ws.write("src/dispatch.rs", "fn other() { task_context::run(); }\n");
+    ws.write("src/workspace/mod.rs", "pub fn invalidate_paths(paths: &[Path]) {\n    update(paths);\n}\nfn update(paths: &[Path]) { cache.clear(); }\n");
+    ws.write("src/file_cache.rs", "pub fn invalidate_path() {}\n");
+    for (query, first) in [
+        ("修改工具参数 verify_record", "src/tools.rs:2"),
+        ("修复多文件缓存失效", "src/workspace/mod.rs:1"),
+        (
+            "分析一下 task_context 的中文定位逻辑，为什么长句查询找不到准确的入口",
+            "src/task_context.rs:1",
+        ),
+        (
+            "找出 src/task_context.rs 里的主入口",
+            "src/task_context.rs:1",
+        ),
+    ] {
+        let text = task_query(&ws, query).await;
+        let hit = text
+            .split_once("## Implementation\n")
+            .unwrap()
+            .1
+            .lines()
+            .next()
+            .unwrap();
+        assert!(hit.contains(first), "{query}: {text}");
+    }
+    let weak = task_query(&ws, "task_context 不确定领域 缺少证据").await;
+    assert!(weak.contains("[weak match; missing:"), "{weak}");
+    assert!(!weak.contains("other -> run"), "{weak}");
+}
+
+#[tokio::test]
 async fn task_context_finds_checkpoint_sweeps_ahead_of_test_name_lists() {
     let ws = TempDirGuard::new("task-sweep");
     ws.write(
@@ -692,6 +731,86 @@ async fn task_context_scans_past_inner_blocks_without_crossing_declarations() {
         crossed.contains("## Implementation\n(no matches)"),
         "{crossed}"
     );
+}
+
+#[tokio::test]
+async fn task_context_finds_powershell_commands_at_module_scope() {
+    let ws = TempDirGuard::new("task-powershell");
+    ws.write("sync.ps1", "function Read-CandidateSchema {\n    param([string]$Name)\n    return $Name\n}\n$probe = Read-CandidateSchema -Name 'example'\n$other = 'Read-CandidateSchema'\n# Read-CandidateSchema\n");
+    for action in ["task_context", "symbol_refs"] {
+        let result = run_analyze(serde_json::json!({"action":action, "symbol":"Read-CandidateSchema", "def_file":"sync.ps1"}), ws.path(), ToolRuntimeConfig::default(), analyzer()).await;
+        assert!(result.text.contains("sync.ps1:5"), "{}", result.text);
+        assert!(
+            !result.text.contains("sync.ps1:6") && !result.text.contains("sync.ps1:7"),
+            "{}",
+            result.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn pinned_free_functions_separate_registration_values_aliases_and_unresolved_uses() {
+    let ws = TempDirGuard::new("named-module-binding");
+    ws.write("src/lib.rs", "mod route;\nmod other;\nmod dispatch;\n");
+    ws.write("src/route.rs", "pub async fn run() {}\n");
+    ws.write("src/other.rs", "pub fn run() {}\nfn wrong() { run(); }\n");
+    ws.write("src/dispatch.rs", "use crate::route::run as start;\nroutes! {\n  Route: \"route\" => crate::route::run,\n}\nfn keep() { let callback = crate::route::run; }\nasync fn enter() { start().await; }\nfn wrong() { crate::other::run(); }\n");
+    ws.write(
+        "src/local.rs",
+        "use crate::other::run;\nfn invalid() { run(); }\n",
+    );
+    ws.write("src/grouped.rs", "use crate::{other::run as run_a, route::run as run_b};\nfn also_wrong() { run_a(); }\nasync fn chosen() { run_b().await; }\n");
+    ws.write("src/unclear.rs", "fn maybe() { run(); }\n");
+    ws.write(
+        "src/scoped.rs",
+        "use crate::route::run;\nfn outer() {\n    { let run = || {}; run(); }\n    run();\n}\n",
+    );
+    ws.write(
+        "src/test.js",
+        "wrapper(() => {\n  const run = () => {};\n  run();\n});\n",
+    );
+    for action in ["task_context", "symbol_refs"] {
+        let result = run_analyze(
+            json!({"action":action,"symbol":"run","def_file":"src/route.rs"}),
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            analyzer(),
+        )
+        .await;
+        let text = result.text;
+        for location in [
+            "src/dispatch.rs:3",
+            "src/dispatch.rs:5",
+            "src/dispatch.rs:6",
+            "src/unclear.rs:1",
+            "src/grouped.rs:3",
+            "src/scoped.rs:4",
+        ] {
+            assert!(text.contains(location), "{text}");
+        }
+        for unrelated in [
+            "src/local.rs:",
+            "src/dispatch.rs:7",
+            "src/other.rs:",
+            "src/grouped.rs:2",
+            "src/scoped.rs:3",
+            "src/test.js:3",
+        ] {
+            assert!(!text.contains(unrelated), "{text}");
+        }
+        if action == "task_context" {
+            assert!(
+                text.contains("## Registrations\nsrc/dispatch.rs:3"),
+                "{text}"
+            );
+            assert!(
+                text.contains("## Function values\nsrc/dispatch.rs:5"),
+                "{text}"
+            );
+            assert!(text.contains("## Unconfirmed\nsrc/unclear.rs:1"), "{text}");
+            assert!(text.contains("enter -> run"), "{text}");
+        }
+    }
 }
 
 #[tokio::test]

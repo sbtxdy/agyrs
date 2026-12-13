@@ -494,16 +494,31 @@ pub(crate) fn inspect_position(
             .lines()
             .nth(index)
             .ok_or_else(|| format!("Error: line {line1} out of range."))?;
+        let byte = character.map(|column| utf16_col_to_byte_col(text, column));
+        if let Some(byte) = byte
+            && Some(text[..byte].encode_utf16().count()) != character
+        {
+            return Err(
+                "Error: 'character' must be a valid UTF-16 boundary on the requested line.".into(),
+            );
+        }
+        if agyrs_core::lang::detect_file_lang(file) == Some(agyrs_core::lang::FileLang::PowerShell)
+            && let Some(sites) = agyrs_outline::powershell_sites(source, index)
+        {
+            let mut hits = sites.into_iter().filter(|(start, name)| {
+                symbol.is_none_or(|wanted| wanted.eq_ignore_ascii_case(name))
+                    && byte.is_none_or(|column| (*start..*start + name.len()).contains(&column))
+            });
+            if let Some((offset, name)) = hits.next() {
+                if hits.next().is_some() {
+                    return Err("Error: ambiguous command; specify 'character' or 'symbol'.".into());
+                }
+                return Ok(((index as u32, offset as u32), name.to_owned()));
+            }
+        }
         let masked = masked_source(file, source);
         let code = &masked[index];
-        if let Some(column) = character {
-            let byte = utf16_col_to_byte_col(text, column);
-            if text[..byte].encode_utf16().count() != column {
-                return Err(
-                    "Error: 'character' must be a valid UTF-16 boundary on the requested line."
-                        .into(),
-                );
-            }
+        if let Some(byte) = byte {
             if identifier_at(code, byte).is_none() {
                 return Err("Error: no code identifier at requested UTF-16 column.".into());
             }

@@ -7,6 +7,51 @@ use agyrs_outline::TreeSitterAstAnalyzer;
 use std::sync::Arc;
 
 #[tokio::test]
+async fn history_impact_reports_only_current_test_files_and_respects_diff_scopes() {
+    let ws = TempDirGuard::new("affected-history");
+    run_git_sync(ws.path(), &["init", "-q"]);
+    for (index, title) in ["first", "format: normalize", "last"].iter().enumerate() {
+        let source = format!("let n = {index};\n");
+        ws.write("tools/plug[1].js", &source);
+        if index == 1 {
+            ws.write("tests/aaa.test.js", &source);
+        } else {
+            ws.write("tests/flow.test.js", &source);
+        }
+        run_git_sync(ws.path(), &["add", "."]);
+        run_git_sync(ws.path(), &["commit", "-qm", title]);
+    }
+    ws.write("tools/plug[1].js", "let n = 3;\n");
+    for paths in [vec!["tools/plug[1].js"], vec![]] {
+        let mut request = serde_json::json!({"action":"affected_tests","history_impact":true});
+        if !paths.is_empty() {
+            request["paths"] = serde_json::json!(paths);
+        }
+        let query = |request| {
+            crate::run_analyze(
+                request,
+                ws.path(),
+                ToolRuntimeConfig::default(),
+                Arc::new(TreeSitterAstAnalyzer),
+            )
+        };
+        let out = query(request.clone()).await;
+        let history = out
+            .text
+            .split_once("## History")
+            .unwrap_or_else(|| panic!("{}", out.text))
+            .1;
+        assert!(history.contains("tests/flow.test.js (2/3"), "{history}");
+        assert!(
+            history.find("flow.test").unwrap() < history.find("aaa.test").unwrap(),
+            "{history}"
+        );
+        request["history_impact"] = serde_json::json!(false);
+        assert!(!query(request).await.text.contains("## History"));
+    }
+}
+
+#[tokio::test]
 async fn affected_tests_does_not_link_unrelated_rust_tests_modules_by_stem() {
     let ws = TempDirGuard::new("affected-tests-stem");
     for name in ["local", "unrelated"] {

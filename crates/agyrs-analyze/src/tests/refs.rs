@@ -564,6 +564,7 @@ proptest! {
             .into_iter()
             .enumerate()
             .map(|(i, (snippet, priority))| CallerHit {
+                kind: crate::identity::SiteKind::Reference,
                 rel_path: format!("src/调用方_{i}.rs"),
                 line: i + 1,
                 snippet,

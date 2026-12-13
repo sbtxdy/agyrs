@@ -858,6 +858,8 @@ struct LspStatusArgs {
     hook_session: Option<String>,
     #[serde(default)]
     hook_rev: Option<String>,
+    #[serde(default)]
+    hook_before_rev: Option<String>,
     #[serde(default, rename = "cwd")]
     _cwd: Option<Value>,
     #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]

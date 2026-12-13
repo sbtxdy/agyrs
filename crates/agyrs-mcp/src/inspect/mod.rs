@@ -15,7 +15,7 @@ use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::rev::content_rev;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
-use agyrs_lsp::{LspLanguage, LspManager};
+use agyrs_lsp::{LspError, LspLanguage, LspManager};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -24,6 +24,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_RESULTS: usize = 12;
+const MAX_TIMEOUT_MS: usize = 120_000;
 const CANCELLED: &str = "Cancelled while inspecting symbol.";
 
 pub(crate) fn build_inspect_definition(inline_max_bytes: usize) -> Value {
@@ -41,11 +42,24 @@ pub(crate) fn build_inspect_definition(inline_max_bytes: usize) -> Value {
                 "line":{"type":"integer","minimum":1,"description":"1-based call site."},
                 "character":{"type":"integer","minimum":0,"description":"0-based UTF-16 column on line."},
                 "warmup":{"type":"boolean","description":"Only prewarm LSP for path; omit symbol and position."},
+                "mode":{"type":"string","enum":["static","warm","auto","required"],"default":"auto","description":"static skips LSP, warm uses a ready server, required fails without semantic evidence."},
+                "timeout_ms":{"type":"integer","minimum":1,"maximum":MAX_TIMEOUT_MS,"description":"Combined LSP startup and query budget."},
+                "type_hints":{"type":"boolean","description":"Separate LSP type hints for the target scope."},
                 "max_results":{"type":"integer","minimum":1,"maximum":MAX_RESULTS_CEILING,"default":DEFAULT_RESULTS},
                 "max_chars":{"type":"integer","minimum":MIN_LSP_CHARS,"maximum":MAX_LSP_CHARS}
             }
         }
     })
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Mode {
+    Static,
+    Warm,
+    #[default]
+    Auto,
+    Required,
 }
 
 #[derive(Deserialize)]
@@ -61,6 +75,11 @@ struct InspectArgs {
     character: Option<usize>,
     #[serde(default, deserialize_with = "deserialize_null_default_bool")]
     warmup: bool,
+    #[serde(default)]
+    mode: Mode,
+    timeout_ms: Option<usize>,
+    #[serde(default, deserialize_with = "deserialize_null_default_bool")]
+    type_hints: bool,
     max_results: Option<usize>,
     max_chars: Option<usize>,
 }
@@ -70,6 +89,8 @@ struct Target {
     symbol: String,
     pos: (u32, u32),
     source: String,
+    mode: Mode,
+    hint_lines: Option<(usize, usize)>,
 }
 
 #[derive(Clone)]
@@ -180,17 +201,30 @@ impl Context {
             args.symbol.as_deref(),
             self.analyzer.as_ref(),
         )?;
+        let hint_lines = args.type_hints.then(|| {
+            let line = pos.0 as usize + 1;
+            let symbols = self.analyzer.extract_symbols_from_str(&path, &source);
+            report::hint_range(&symbols, line)
+        });
         Ok(Target {
             path,
             symbol,
             pos,
             source,
+            mode: args.mode,
+            hint_lines,
         })
     }
 
     async fn run(self, args: InspectArgs, manager: &LspManager) -> Result<String, String> {
         self.check()?;
+        let timeout = check_range(args.timeout_ms, "timeout_ms", 1, MAX_TIMEOUT_MS)?;
         if args.warmup {
+            if matches!(args.mode, Mode::Static | Mode::Warm) || args.type_hints {
+                return Err(
+                    "Error: warmup requires auto or required mode and no type_hints.".into(),
+                );
+            }
             if args.symbol.is_some() || args.line.is_some() || args.character.is_some() {
                 return Err("Error: 'warmup' accepts 'path' without a symbol or position.".into());
             }
@@ -200,9 +234,13 @@ impl Context {
                 .ok_or("Error: 'warmup' requires 'path'.")?;
             let (path, root) = resolve_path_in_allowed_roots(file, &self.cwd, &self.roots)?;
             let lang = LspLanguage::from_path(&path).ok_or("Error: unsupported LSP language.")?;
-            let state = manager
-                .warmup_at(&path, root, lang)
+            let mut budget = self.deadline.saturating_duration_since(Instant::now());
+            if let Some(ms) = timeout {
+                budget = budget.min(Duration::from_millis(ms as u64));
+            }
+            let state = tokio::time::timeout(budget, manager.warmup_at(&path, root, lang))
                 .await
+                .map_err(|_| format!("LSP warmup timed out after {}ms", budget.as_millis()))?
                 .map_err(|err| format!("LSP warmup failed: {err}"))?;
             return Ok(format!(
                 "LSP warmup: {} {:?} ({})",
@@ -222,18 +260,33 @@ impl Context {
             .await
             .ok_or("Target resolution failed.")??;
         self.check()?;
-        let result = manager
-            .inspect_at(
+        let result = if target.mode == Mode::Static {
+            None
+        } else {
+            // Leave room for the static report even when startup exhausts its budget.
+            let remaining = self.deadline.saturating_duration_since(Instant::now());
+            let budget = Duration::from_millis(timeout.unwrap_or(30_000) as u64)
+                .min(remaining.saturating_sub(remaining.min(Duration::from_secs(2)) / 2));
+            let rev = content_rev(&target.source);
+            let request = manager.inspect_with_options(
                 &target.path,
-                (target.pos, &content_rev(&target.source)),
+                (target.pos, &rev),
                 self.root(&target.path)?,
-                Some(
-                    self.deadline
-                        .saturating_duration_since(Instant::now())
-                        .min(Duration::from_secs(30)),
-                ),
+                Some(budget),
+                target.mode == Mode::Warm,
+                target.hint_lines,
+            );
+            Some(
+                tokio::time::timeout(budget, Box::pin(request))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(LspError::Timeout {
+                            method: "inspect".to_owned(),
+                            timeout_ms: budget.as_millis() as u64,
+                        })
+                    }),
             )
-            .await;
+        };
         self.check()?;
         spawn_rayon(move || self.report(target, result))
             .await

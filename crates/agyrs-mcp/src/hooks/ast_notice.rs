@@ -16,11 +16,12 @@ use std::time::{Duration, Instant};
 const MAX_HOOK_AST_FILE_BYTES: usize = 512 * 1024;
 
 pub(crate) struct AstPreEditBaseline {
+    pub(crate) revision: Option<String>,
     pub(crate) issues: Option<Vec<SyntaxIssue>>,
     pub(crate) exported_sigs: Option<Vec<(String, String)>>,
 }
 
-fn read_capped_source_text(path: &Path) -> Option<String> {
+pub(super) fn read_capped_source_text(path: &Path) -> Option<String> {
     let meta = fs::symlink_metadata(path).ok()?;
     if meta.file_type().is_symlink()
         || !meta.is_file()
@@ -70,12 +71,14 @@ pub(crate) fn capture_pre_edit_ast(
 ) -> AstPreEditBaseline {
     if !existed {
         return AstPreEditBaseline {
+            revision: None,
             issues: Some(Vec::new()),
             exported_sigs: None,
         };
     }
     if is_dir || is_symlink {
         return AstPreEditBaseline {
+            revision: None,
             issues: None,
             exported_sigs: None,
         };
@@ -83,12 +86,14 @@ pub(crate) fn capture_pre_edit_ast(
     let analyzer = TreeSitterAstAnalyzer;
     if !analyzer.is_supported_path(path) {
         return AstPreEditBaseline {
+            revision: None,
             issues: None,
             exported_sigs: None,
         };
     }
     let Some(text) = read_capped_source_text(path) else {
         return AstPreEditBaseline {
+            revision: None,
             issues: None,
             exported_sigs: None,
         };
@@ -97,6 +102,7 @@ pub(crate) fn capture_pre_edit_ast(
     let issues = syntax_report.supported.then_some(syntax_report.issues);
     let sigs = collect_exported_sigs_vec(path, &text, &analyzer);
     AstPreEditBaseline {
+        revision: Some(agyrs_core::rev::content_rev(&text)),
         issues,
         exported_sigs: (!sigs.is_empty()).then_some(sigs),
     }
@@ -225,8 +231,8 @@ fn top_callers(root: &Path, target: &Path, deltas: &[(String, &'static str)]) ->
 }
 
 pub(super) struct PostEditNotice {
-    pub message: String,
-    pub changed_rev: Option<String>,
+    pub message: Option<String>,
+    pub changed_rev: String,
 }
 
 pub(super) fn evaluate_post_edit_notice(
@@ -234,6 +240,7 @@ pub(super) fn evaluate_post_edit_notice(
     target_path: &Path,
     old_issues: Option<&[SyntaxIssue]>,
     old_sigs: Option<&[(String, String)]>,
+    old_revision: Option<&str>,
 ) -> Option<PostEditNotice> {
     let analyzer = TreeSitterAstAnalyzer;
     if !analyzer.is_supported_path(target_path) {
@@ -241,7 +248,10 @@ pub(super) fn evaluate_post_edit_notice(
     }
     let text = read_capped_source_text(target_path)?;
     let mut parts = Vec::new();
-    let mut changed_rev = None;
+    let changed_rev = agyrs_core::rev::content_rev(&text);
+    if old_revision == Some(changed_rev.as_str()) {
+        return None;
+    }
 
     if let Some(issues) = old_issues {
         let report = analyzer.check_syntax(target_path, &text);
@@ -272,19 +282,15 @@ pub(super) fn evaluate_post_edit_notice(
             if read_capped_source_text(target_path).as_deref() != Some(&text) {
                 return None;
             }
-            changed_rev = Some(agyrs_core::rev::content_rev(&text));
             parts.push(format!("Top-3 callers [static, partial]: {callers}"));
         }
     }
 
-    if parts.is_empty() {
-        return None;
-    }
     let canon_root = canonicalize_best_effort(ws_root);
     let canon_target = canonicalize_best_effort(target_path);
     let rel = to_display_rel_path(&canon_root, &canon_target);
     Some(PostEditNotice {
-        message: format!("[agyrs hook] {rel}: {}", parts.join("; ")),
+        message: (!parts.is_empty()).then(|| format!("[agyrs hook] {rel}: {}", parts.join("; "))),
         changed_rev,
     })
 }

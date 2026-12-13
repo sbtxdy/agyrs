@@ -253,6 +253,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("session_id", "--session-id"),
             ("result_offset", "--result-offset"),
             ("expected_rev", "--expected-rev"),
+            ("resume", "--resume"),
         ],
     );
     assert_schema_props_documented_in_help(
@@ -343,6 +344,9 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("cwd", "--cwd"),
             ("edits", "--json-stdin"),
             ("dry_run", "--dry-run"),
+            ("plan_id", "--plan-id"),
+            ("preview_format", "--preview-format"),
+            ("auto_mark", "--auto-mark"),
             ("best_effort", "--best-effort"),
             ("show_diff", "--show-diff"),
             ("format", "--format"),
@@ -369,6 +373,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("action", "--action"),
             ("query", "--query"),
             ("since_rev", "--since-rev"),
+            ("history_impact", "--history-impact"),
             ("cwd", "--cwd"),
             ("paths", "--path"),
             ("path", "--path"),
@@ -437,6 +442,9 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("max_results", "--max-results"),
             ("max_chars", "--max-chars"),
             ("warmup", "--warmup"),
+            ("mode", "--mode"),
+            ("timeout_ms", "--timeout-ms"),
+            ("type_hints", "--type-hints"),
         ],
     );
     assert_schema_props_documented_in_help(
@@ -839,7 +847,12 @@ fn mcp_tools_expose_complete_annotations_and_read_only_filter() {
             assert!(properties.remove(key).is_some(), "{name}.{key}");
         }
         if name == "apply_edits" {
-            for key in ["format", "verify_record", "rollback_on_verify_fail"] {
+            for key in [
+                "format",
+                "preview_format",
+                "verify_record",
+                "rollback_on_verify_fail",
+            ] {
                 assert!(properties.remove(key).is_some(), "{name}.{key}");
             }
         }
@@ -1041,7 +1054,14 @@ fn tool_descriptions_and_cli_help_advertise_updated_contracts() {
         );
     }
     let affected_help = subcommand_help_text("affected-tests").expect("affected-tests help");
-    for token in ["--cwd", "--staged", "--max-bytes", "--timeout", "--no-ipc"] {
+    for token in [
+        "--cwd",
+        "--staged",
+        "--history-impact",
+        "--max-bytes",
+        "--timeout",
+        "--no-ipc",
+    ] {
         assert!(
             affected_help.contains(token),
             "affected-tests help missing '{token}': {affected_help}"
@@ -1102,7 +1122,7 @@ fn apply_edits_schema_keys_match_validator_whitelists_exactly() {
     );
     assert_eq!(
         ast["required"],
-        serde_json::json!(agyrs_edits::AST_EDIT_KEYS)
+        serde_json::json!(["language", "pattern", "replacement"])
     );
 
     let hunk_schema_keys = collect_props(

@@ -26,6 +26,8 @@ struct DeltaArgs {
     #[arg(long)]
     baseline: Option<String>,
     #[arg(long)]
+    current_id: Option<String>,
+    #[arg(long)]
     json: bool,
 }
 
@@ -42,6 +44,7 @@ pub(super) async fn run_delta_cli(args: &[String]) -> Result<CliOutcome, CliOutc
     super::options::insert_opt(&mut payload, "session_id", session);
     super::options::insert_opt(&mut payload, "checkpoint", cli.checkpoint);
     super::options::insert_opt(&mut payload, "baseline", cli.baseline);
+    super::options::insert_opt(&mut payload, "current_id", cli.current_id);
     let cfg = agyrs_core::ToolRuntimeConfig::default();
     let mut out = match crate::ipc::client::try_forward_tool(
         "verify_delta",

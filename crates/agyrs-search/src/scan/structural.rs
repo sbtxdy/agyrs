@@ -9,7 +9,8 @@ use agyrs_core::encoding::{
     BoundedTextReadWithMeta, normalize_crlf_cow, read_text_file_bounded_auto_gb_with_meta,
 };
 use agyrs_core::rev::content_rev;
-use agyrs_core::structural::{StructuralMatch, StructuralPattern};
+use agyrs_core::structural::{StructuralMatch, StructuralMatches, StructuralPattern, match_id};
+use rayon::prelude::*;
 use serde_json::{Map, Value, json};
 
 fn render_hit(
@@ -33,6 +34,7 @@ fn render_hit(
     }
     json!({
         "path":file, "rev":rev, "line":line,
+        "match_id": match_id(rev, hit.range.clone()),
         "range":[hit.range.start, hit.range.end], "captures":captures
     })
     .to_string()
@@ -46,12 +48,12 @@ struct Scan {
 }
 
 impl Scan {
-    fn scan_file(
-        &mut self,
+    fn parse_file(
         target: &TargetFile,
         params: &TextSearchParams<'_>,
         pattern: &dyn StructuralPattern,
-    ) -> Result<bool, String> {
+        max_matches: usize,
+    ) -> Result<(String, StructuralMatches), String> {
         let query = params.query;
         let decoded = match read_text_file_bounded_auto_gb_with_meta(
             &target.abs,
@@ -67,13 +69,26 @@ impl Scan {
             }
             BoundedTextReadWithMeta::NotRegularFile => return Err("not a regular file".into()),
         };
-        let source = normalize_crlf_cow(&decoded.raw_content);
+        let source = match normalize_crlf_cow(&decoded.raw_content) {
+            std::borrow::Cow::Borrowed(_) => decoded.raw_content,
+            std::borrow::Cow::Owned(normalized) => normalized,
+        };
         let matches = pattern.find(
             &target.abs,
             &source,
-            query.max_results + 1 - self.keys.len(),
+            max_matches,
             &params.budget.cancel.clone().unwrap_or_default(),
         )?;
+        Ok((source, matches))
+    }
+
+    fn append_file(
+        &mut self,
+        target: &TargetFile,
+        params: &TextSearchParams<'_>,
+        (source, matches): (String, StructuralMatches),
+    ) -> Result<bool, String> {
+        let query = params.query;
         if matches.matches.is_empty() {
             return Ok(matches.truncated);
         }
@@ -174,28 +189,36 @@ pub(crate) fn search(
     }
     let mut more = false;
     let mut skipped = 0;
-    for target in discovery.target_files {
+    // Bound both concurrent parsers and speculative decoded source. Rayon
+    // collects indexed slices in discovery order, so only this loop pages hits.
+    let mut targets = discovery.target_files;
+    targets.retain(|target| pattern.supports_path(&target.abs));
+    'batches: for batch in targets.chunks(4) {
         if params.budget.is_cancelled() || params.budget.is_expired() {
             partial = true;
             break;
         }
-        if !pattern.supports_path(&target.abs) {
-            continue;
-        }
-        match scan.scan_file(&target, params, pattern.as_ref()) {
-            Ok(true) => {
-                more = true;
-                break;
-            }
-            Ok(false) => {}
-            Err(error) if single => return Err(format!("{}: {error}", target.rel)),
-            Err(error) => {
-                partial = true;
-                prefix_incomplete |= scan.keys.len() < offset;
-                skipped += 1;
-                if skipped == 1 {
-                    scan.lines
-                        .push(format!("[incomplete scan: {}: {error}]", target.rel));
+        let max_matches = query.max_results + 1 - scan.keys.len();
+        let parsed: Vec<_> = batch
+            .par_iter()
+            .map(|target| Scan::parse_file(target, params, pattern.as_ref(), max_matches))
+            .collect();
+        for (target, result) in batch.iter().zip(parsed) {
+            match result.and_then(|file| scan.append_file(target, params, file)) {
+                Ok(true) => {
+                    more = true;
+                    break 'batches;
+                }
+                Ok(false) => {}
+                Err(error) if single => return Err(format!("{}: {error}", target.rel)),
+                Err(error) => {
+                    partial = true;
+                    prefix_incomplete |= scan.keys.len() < offset;
+                    skipped += 1;
+                    if skipped == 1 {
+                        scan.lines
+                            .push(format!("[incomplete scan: {}: {error}]", target.rel));
+                    }
                 }
             }
         }

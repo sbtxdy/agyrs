@@ -1,4 +1,5 @@
 use agyrs_core::ToolOutput;
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::SystemTime;
@@ -64,7 +65,7 @@ pub(crate) const EXAMPLE_APPLY_EDITS: &str = r#"{"cwd":"C:\\path\\to\\repo","edi
 
 pub(crate) const MAX_EDIT_FILE_BYTES: u64 = 10 * 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum InsertMode {
     Before,
     After,
@@ -80,7 +81,7 @@ impl InsertMode {
 }
 
 /// One contiguous modified run within a parsed patch hunk.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct PatchChange {
     pub(crate) old_bytes: std::ops::Range<usize>,
     pub(crate) new_bytes: std::ops::Range<usize>,
@@ -89,7 +90,7 @@ pub(crate) struct PatchChange {
 
 /// Verified coordinates from a parsed unified diff. Context lines anchor the match
 /// but are excluded from the byte ranges written to disk.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct PatchAnchor {
     pub(crate) old_start: Option<usize>,
     /// Context anchor lines from `@@ <anchor>` / `@@ @@ <anchor>` headers (trimmed, non-empty).
@@ -100,8 +101,9 @@ pub(crate) struct PatchAnchor {
     pub(crate) changes: Vec<PatchChange>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct EditHunk {
+    pub(crate) config_path: Option<String>,
     /// Parsed unified-diff anchor and changed-run coordinates.
     pub(crate) patch_anchor: Option<PatchAnchor>,
     pub target: String,
@@ -117,14 +119,14 @@ pub struct EditHunk {
     pub regex_flags: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum VerifyShell {
     Bash,
     Pwsh,
     Python,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct VerifySpec {
     pub record: bool,
     pub shell: Option<VerifyShell>,
@@ -134,7 +136,7 @@ pub struct VerifySpec {
     pub timeout_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub enum SyntaxCheckMode {
     Off,
     #[default]
@@ -154,24 +156,26 @@ impl FromStr for SyntaxCheckMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SymbolEditKind {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum SymbolEditKind {
     Replace,
     Insert(InsertMode),
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct SymbolEditOp {
-    pub(crate) symbol: String,
-    pub(crate) kind: SymbolEditKind,
-    pub(crate) replacement: String,
+#[derive(Debug, Clone, Serialize)]
+pub struct SymbolEditOp {
+    pub symbol: String,
+    pub kind: SymbolEditKind,
+    pub replacement: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub struct AstEdit {
     pub language: String,
     pub pattern: String,
     pub replacement: String,
+    pub match_id: Option<String>,
+    pub expected_matches: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -188,12 +192,16 @@ pub struct FileEditInput {
     pub rename_to: Option<String>,
     pub replace_symbol: Option<String>,
     pub insert_symbol: Option<String>,
+    pub symbol_edits: Vec<SymbolEditOp>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ApplyEditsRequest {
     pub edits: Vec<FileEditInput>,
     pub dry_run: bool,
+    pub plan_id: Option<String>,
+    pub preview_format: bool,
+    pub auto_mark: bool,
     pub best_effort: bool,
     pub show_diff: bool,
     pub format: bool,
@@ -226,7 +234,7 @@ pub(crate) struct PreparedBatch {
     pub(crate) all_entries: Vec<MergedEditEntry>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize)]
 pub(crate) struct MergedEditEntry {
     pub(crate) request_indices: Vec<usize>,
     pub(crate) expected_rev: Option<String>,
@@ -381,6 +389,7 @@ pub(crate) struct PlannedWrite {
     pub(crate) replace_symlink_entry: bool,
     pub(crate) is_no_op: bool,
     pub(crate) has_ast: bool,
+    pub(crate) bound_preview: bool,
     pub(crate) match_notes: Vec<String>,
     pub(crate) diff_old_text: Option<String>,
     pub(crate) diff_new_text: Option<String>,
@@ -397,7 +406,7 @@ impl MergedEditEntry {
 
 impl PlannedWrite {
     pub(crate) fn needs_snapshot_check(&self) -> bool {
-        !self.is_no_op || self.has_ast
+        !self.is_no_op || self.has_ast || self.bound_preview
     }
 
     pub(crate) fn new(op: PlanOp, write_target_path: PathBuf, rel_path: String) -> Self {
@@ -414,6 +423,7 @@ impl PlannedWrite {
             replace_symlink_entry: false,
             is_no_op: false,
             has_ast: false,
+            bound_preview: false,
             match_notes: Vec::new(),
             diff_old_text: None,
             diff_new_text: None,

@@ -3,6 +3,34 @@
 use super::extract;
 
 #[test]
+fn powershell_scopes_params_and_here_strings() {
+    let source = r#"param([string]$Root)
+function Read-CandidateSchema {
+  param([Parameter(Mandatory)][string]$Name, $Other = $Root)
+  $example = @'
+function Not-Real { }
+'@
+  function Get-Inner($Item) { return $Item }
+  Get-Inner $Name
+}
+"#;
+    for path in ["test.ps1", "test.PSM1"] {
+        let symbols = extract(path, source);
+        assert_eq!(symbols.len(), 2, "{symbols:?}");
+        assert_eq!(symbols[0].name, "$Root");
+        let function = &symbols[1];
+        assert_eq!(function.name, "Read-CandidateSchema");
+        assert_eq!((function.start_line, function.end_line), (2, 9));
+        assert_eq!(function.children.len(), 3);
+        assert_eq!(function.children[0].kind, "param");
+        assert_eq!(function.children[0].name, "$Name");
+        assert_eq!(function.children[1].name, "$Other");
+        assert_eq!(function.children[2].name, "Get-Inner");
+        assert_eq!(function.children[2].children[0].name, "$Item");
+    }
+}
+
+#[test]
 fn extracts_ts_rust_python_go_symbols_and_children() {
     let ts_src = "\
 export interface Config {

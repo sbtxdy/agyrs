@@ -245,7 +245,7 @@ pub(super) fn job_metadata(
 
     let redacted_command =
         include_command.then(|| crate::audit::redact_command(&job.command, job.runtime.as_str()));
-    let map = to_json_map(&JobMetadataPayload {
+    let mut map = to_json_map(&JobMetadataPayload {
         job_id: &job.job_id,
         status: snap.status.as_str(),
         still_running: running,
@@ -273,6 +273,9 @@ pub(super) fn job_metadata(
         audit_id: job.audit_id.as_deref(),
         warnings: &job.warnings,
     });
+    if let Some(receipt) = job.verification.get() {
+        map.insert("verify_record".into(), receipt.clone());
+    }
 
     (map, snap)
 }

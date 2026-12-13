@@ -35,6 +35,7 @@ pub use tool::{
     parse_quick_outline_from_json, run_quick_outline, run_quick_outline_request,
     run_quick_outline_with_budget,
 };
+pub use ts::powershell::powershell_sites;
 
 pub(crate) fn format_path_io_error(err: &std::io::Error, display: &str) -> String {
     match err.kind() {
@@ -50,6 +51,16 @@ pub struct TreeSitterAstAnalyzer;
 impl AstAnalyzer for TreeSitterAstAnalyzer {
     fn extract_call_graph(&self, path: &Path, source: &str) -> Option<agyrs_core::CallGraphFile> {
         trace::extract(path, source)
+    }
+
+    fn extract_calls_and_imports(
+        &self,
+        path: &Path,
+        source: &str,
+    ) -> Option<(agyrs_core::CallGraphFile, Vec<agyrs_core::ImportedModule>)> {
+        let mut imports = Vec::new();
+        let calls = trace::extract_with_imports(path, source, Some(&mut imports))?;
+        Some((calls, imports))
     }
 
     fn is_supported_path(&self, path: &Path) -> bool {

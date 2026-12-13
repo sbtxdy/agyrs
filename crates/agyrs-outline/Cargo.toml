@@ -1,6 +1,6 @@
 [package]
 name = "agyrs-outline"
-description = "Tree-sitter (18 languages) and lightweight (14 formats) AST symbol outline, signature, and body extractor for agyrs"
+description = "Tree-sitter (19 languages) and lightweight (14 formats) AST symbol outline, signature, and body extractor for agyrs"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -31,6 +31,7 @@ tree-sitter-java.workspace = true
 tree-sitter-javascript.workspace = true
 tree-sitter-json.workspace = true
 tree-sitter-php.workspace = true
+tree-sitter-powershell.workspace = true
 tree-sitter-python.workspace = true
 tree-sitter-ruby.workspace = true
 tree-sitter-rust.workspace = true

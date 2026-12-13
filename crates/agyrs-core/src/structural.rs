@@ -9,6 +9,11 @@ pub struct StructuralMatch {
     pub captures: BTreeMap<String, Range<usize>>,
 }
 
+/// Stable within one file revision. Ranges use normalized UTF-8 byte offsets.
+pub fn match_id(rev: &str, range: Range<usize>) -> String {
+    format!("{rev}:{}-{}", range.start, range.end)
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct StructuralMatches {
     pub matches: Vec<StructuralMatch>,

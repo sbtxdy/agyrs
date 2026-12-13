@@ -909,6 +909,7 @@ mod tests {
                 .filter_map(|(i, line)| {
                     let rest = line.strip_prefix("import '")?.strip_suffix("';")?;
                     Some(ImportedModule {
+                        alias: None,
                         specifier: rest.to_string(),
                         line: i + 1,
                         end_line: i + 1,

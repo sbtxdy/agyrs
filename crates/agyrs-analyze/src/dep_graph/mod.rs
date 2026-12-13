@@ -2,6 +2,7 @@
 
 pub(crate) mod cache;
 mod cache_state;
+pub(crate) mod call_cache;
 mod format;
 pub(crate) mod graph;
 mod query;

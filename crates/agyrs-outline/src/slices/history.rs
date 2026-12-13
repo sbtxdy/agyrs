@@ -168,11 +168,44 @@ fn functions<'source>(path: &Path, text: &'source str) -> Result<Functions<'sour
     Ok(functions)
 }
 
-fn diff(path: &Path, old: &str, new: &str) -> Result<(String, bool), String> {
-    let old = functions(path, old)?;
-    let new = functions(path, new)?;
+fn outside_lines<'a>(source: &'a str, functions: &Functions<'_>) -> Vec<(usize, &'a str)> {
+    let mut lines: Vec<_> = source.lines().enumerate().collect();
+    for (start, body) in functions.values() {
+        let start = start.saturating_sub(1);
+        lines[start..start + body.len()].fill((usize::MAX, ""));
+    }
+    lines.retain(|(i, _)| *i != usize::MAX);
+    lines
+}
+
+fn diff(path: &Path, before: &str, after: &str) -> Result<(String, bool), String> {
+    let old = functions(path, before)?;
+    let new = functions(path, after)?;
     let names: BTreeSet<_> = old.keys().chain(new.keys()).collect();
     let mut output = String::new();
+    let removed = outside_lines(before, &old);
+    let added = outside_lines(after, &new);
+    let prefix = removed
+        .iter()
+        .zip(&added)
+        .take_while(|(left, right)| left.1 == right.1)
+        .count();
+    if prefix != removed.len() || prefix != added.len() {
+        let suffix = removed[prefix..]
+            .iter()
+            .rev()
+            .zip(added[prefix..].iter().rev())
+            .take_while(|(left, right)| left.1 == right.1)
+            .count();
+        // A gap may span unchanged functions. Keep the original line numbers.
+        output.push_str("[partial] changes outside functions (static outline):\n");
+        for (sign, lines) in [('-', removed), ('+', added)] {
+            for (i, line) in &lines[prefix..lines.len() - suffix] {
+                let _ = writeln!(output, "L{} {sign}{line}", i + 1);
+            }
+        }
+    }
+    let complete = output.is_empty();
     for name in names {
         let (before, removed) = old
             .get(name)
@@ -214,7 +247,7 @@ fn diff(path: &Path, old: &str, new: &str) -> Result<(String, bool), String> {
     if output.is_empty() {
         Ok(("[partial] file changed; no changed function isolated by static outline. Read a regular slice.".into(), false))
     } else {
-        Ok((output, true))
+        Ok((output, complete))
     }
 }
 

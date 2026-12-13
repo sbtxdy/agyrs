@@ -77,13 +77,16 @@ impl ToolSpec {
             if !command_execution_allowed {
                 if self.name == "apply_edits" {
                     def["description"] = json!(format!(
-                        "Atomic CAS on one snapshot, disjoint hunks[] and symbol edits or patch. {inline_max_bytes}B max."
+                        "Atomic CAS. Disjoint edits on one snapshot. end_target=whole-line range, insert=before|after (whole-line). {inline_max_bytes}B max."
                     ));
                 }
                 def["inputSchema"]["properties"]
                     .as_object_mut()
                     .expect("edit tool schema properties")
-                    .retain(|name, _| name != "format" && !name.contains("verify"));
+                    .retain(|name, _| {
+                        !matches!(name.as_str(), "format" | "preview_format")
+                            && !name.contains("verify")
+                    });
             } else if !can_handoff {
                 def["inputSchema"]["properties"]
                     .as_object_mut()
@@ -433,6 +436,10 @@ fn build_analyze_definition(inline_max_bytes: usize) -> Value {
         ),
         ("since_rev", s_str("Previous task_context view_rev.")),
         (
+            "history_impact",
+            s_bool("Git co-change hints (affected_tests)."),
+        ),
+        (
             "paths",
             s_str_array(None, 200, "Target file or directory paths."),
         ),
@@ -676,97 +683,92 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
     let max_verify_chars_upper = compute_max_verify_chars_upper(inline_max_bytes);
     let min_verify_chars = MIN_VERIFY_MAX_CHARS.min(max_verify_chars_upper);
     let default_verify_chars = DEFAULT_VERIFY_MAX_CHARS.min(max_verify_chars_upper);
-    let hunk_with_desc = json!({
-        "target": s_str("Literal or regex in original."),
-        "symbol": s_str("Symbol scope (e.g. Type::method)."),
-        "end_target": s_str("Inclusive whole-line end anchor."),
-        "replacement": s_str("Replacement text."),
-        "insert": s_enum(&["before", "after"], "Insert whole lines at target."),
-        "start_line": s_int(1, None, "First line (1-based)."),
-        "end_line": s_int(1, None, "Last line (inclusive)."),
-        "replace_all": s_bool("Replace all matches in range."),
-        "ignore_indentation": s_bool("Ignore indentation and re-indent."),
-        "regex": s_bool("Use regex target ($1/\\1 refs)."),
-        "regex_flags": s_str("Regex flags (e.g. i, m, s).")
+    let hunk = json!({
+        "target": {"type":"string"},
+        "symbol": {"type":"string"},
+        "end_target": {"type":"string"},
+        "replacement": {"type":"string"},
+        "insert": {"type":"string","enum":["before","after"]},
+        "start_line": {"type":"integer","minimum":1},
+        "end_line": {"type":"integer","minimum":1},
+        "replace_all": {"type":"boolean"},
+        "ignore_indentation": {"type":"boolean"},
+        "regex": {"type":"boolean"},
+        "regex_flags": {"type":"string"}
     });
-    let mut edit_item_props = hunk_with_desc
-        .as_object()
-        .cloned()
-        .expect("hunk properties object");
-    let mut compact_hunk_props = edit_item_props.clone();
-    for val in compact_hunk_props.values_mut() {
-        if let Some(obj) = val.as_object_mut() {
-            obj.remove("description");
-        }
-    }
-    edit_item_props.insert("path".to_string(), s_str("Relative or absolute file path."));
+    let mut edit_item_props = hunk.as_object().cloned().expect("hunk properties object");
+    edit_item_props.insert("path".to_string(), json!({"type":"string"}));
     edit_item_props.insert(
         "hunks".to_string(),
         json!({
             "type": "array",
-            "description": "Hunks against original content.",
             "items": {
                 "type": "object",
                 "additionalProperties": false,
-                "properties": Value::Object(compact_hunk_props),
+                "properties": hunk,
                 "required": ["target", "replacement"]
             }
         }),
     );
+    edit_item_props.insert("create".into(), s_str("New contents."));
+    edit_item_props.insert("overwrite".into(), json!({"type":"boolean"}));
+    edit_item_props.insert("expected_rev".into(), s_str("12-hex source rev."));
     edit_item_props.insert(
-        "create".to_string(),
-        s_str("Create file with this content."),
+        "config_path".into(),
+        s_str("JSON Pointer to existing JSON/JSONC/TOML value. Use literal replacement."),
     );
-    edit_item_props.insert(
-        "overwrite".to_string(),
-        s_bool("Allow create to overwrite."),
-    );
-    edit_item_props.insert("expected_rev".into(), s_str("12-hex rev for CAS check."));
     edit_item_props.insert(
         "ast".into(),
         json!({
             "type":"object", "additionalProperties":false,
-            "description":"All AST hits; requires expected_rev. Preview first.",
+            "description":"Requires expected_rev. Check total count before selecting match_id, else replace all.",
             "properties":{
                 "language":{"type":"string"},
                 "pattern":{"type":"string"},
-                "replacement":{"type":"string"}
+                "replacement":{"type":"string"},
+                "match_id":{"type":"string"},
+                "expected_matches":{"type":"integer","minimum":1}
             },
             "required":["language","pattern","replacement"]
         }),
     );
     edit_item_props.insert(
         "patch".into(),
-        s_str("Single-file diff; prefer count-free @@ or @@ <anchor> headers."),
+        s_str("Single-file diff, @@ or @@ <anchor>."),
     );
-    edit_item_props.insert("delete".to_string(), s_bool("Delete file at path."));
-    edit_item_props.insert("rename_to".to_string(), s_str("Rename/move destination."));
+    edit_item_props.insert("delete".into(), json!({"type":"boolean"}));
+    edit_item_props.insert("rename_to".into(), json!({"type":"string"}));
+    let mut symbol_fields = Map::new();
+    for key in ["replace_symbol", "insert_symbol", "delete_symbol"] {
+        symbol_fields.insert(key.to_owned(), json!({"type":"string"}));
+    }
+    edit_item_props.extend(symbol_fields.clone());
+    for key in ["insert", "replacement"] {
+        symbol_fields.insert(key.to_owned(), edit_item_props[key].clone());
+    }
     edit_item_props.insert(
-        "replace_symbol".to_string(),
-        s_str("Replace named AST symbol."),
+        "symbol_edits".into(),
+        json!({
+            "type":"array", "minItems":1, "maxItems":MAX_EDITS_PER_CALL,
+            "items":{"type":"object","additionalProperties":false,"properties":symbol_fields}
+        }),
     );
-    edit_item_props.insert(
-        "insert_symbol".to_string(),
-        s_str("Insert before/after named AST symbol."),
-    );
-    edit_item_props.insert("delete_symbol".into(), s_str("Delete named AST symbol."));
     json!({
         "name": "apply_edits",
         "title": "Apply atomic edits",
         "description": format!(
-            "Atomic CAS: mix disjoint hunks[] and symbol edits on one snapshot, or use patch. end_target=whole-line range, insert=before|after (whole-line). Optional verify ({DEFAULT_VERIFY_TIMEOUT_MS}ms/{default_verify_chars}c); {inline_max_bytes}B max."
+            "Atomic CAS. Disjoint edits on one snapshot. symbol scopes target. end_target=whole-line range, insert=before|after (whole-line). {inline_max_bytes}B max."
         ),
         "annotations": tool_annotations_with_open_world(false, true),
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "cwd": s_str("Workspace root (writes outside cwd rejected)."),
+                "cwd": {"type":"string"},
                 "edits": {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": MAX_EDITS_PER_CALL,
-                    "description": format!("1-{MAX_EDITS_PER_CALL} file operations."),
                     "items": {
                         "type": "object",
                         "additionalProperties": false,
@@ -774,21 +776,24 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                         "required": ["path"]
                     }
                 },
-                "dry_run": s_bool("Preview edits without writing."),
-                "best_effort": s_bool("Commit valid files despite failures."),
-                "show_diff": s_bool("Include unified diff."),
+                "dry_run": {"type":"boolean"},
+                "plan_id": s_str("Replay atomic dry_run with same edits and options."),
+                "preview_format": s_bool("Run formatter in dry_run with format."),
+                "auto_mark": s_bool("Mark first-write before commit."),
+                "best_effort": s_bool("Allow partial commit."),
+                "show_diff": {"type":"boolean"},
                 "format": s_bool("Format planned writes before commit."),
-                "syntax_check": s_enum(&["off", "warn", "strict"], "Tree-sitter syntax gate (default warn)."),
-                "rollback_on_verify_fail": s_bool("Restore edits if verify fails."),
+                "syntax_check": s_enum(&["off", "warn", "strict"], "Default warn."),
+                "rollback_on_verify_fail": {"type":"boolean"},
                 "strict_rev": s_bool("Reject stale revs and range shifts."),
                 "verify": s_str("Post-commit command."),
                 "verify_record": s_bool("Record sync verify fingerprints."),
-                "verify_cwd": s_str("Working dir for verify."),
-                "verify_shell": s_enum(&["bash", "pwsh", "python"], "Verify shell."),
+                "verify_cwd": {"type":"string"},
+                "verify_shell": {"type":"string", "enum":["bash", "pwsh", "python"]},
                 "verify_foreground_wait_ms": s_int(1, Some(MAX_VERIFY_TIMEOUT_MS as usize), "Wait ms before job_wait handoff."),
                 "verify_timeout_ms": s_int(MIN_VERIFY_TIMEOUT_MS as usize, Some(MAX_VERIFY_TIMEOUT_MS as usize), format!("Verify timeout ms (default {DEFAULT_VERIFY_TIMEOUT_MS}).")),
                 "max_verify_chars": s_int(min_verify_chars, Some(max_verify_chars_upper), format!("Max verify chars (default {default_verify_chars}).")),
-                "session_id": s_str("Checkpoint session scope ID.")
+                "session_id": {"type":"string"}
             },
             "required": ["edits"]
         }
@@ -812,7 +817,7 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
                 "cwd": s_str("Workspace root (optional for abs paths)."),
                 "paths": s_str_array(Some(1), MAX_OUTLINES, format!("1-{MAX_OUTLINES} file or dir paths.")),
                 "view": s_enum(&["auto", "names", "standard"], "Layout: auto, names, or standard."),
-                "kinds": s_str("Comma-separated kinds (e.g. struct,fn,method)."),
+                "kinds": s_str("Comma-separated kinds. callable includes fn and method."),
                 "filter": s_str("Name, /regex/, or Parent::member filter."),
                 "symbols": s_str_array(Some(1), MAX_SYMBOLS_FILTER, format!("Up to {MAX_SYMBOLS_FILTER} exact symbol selectors.")),
                 "exported_only": s_bool("Include only exported symbols."),

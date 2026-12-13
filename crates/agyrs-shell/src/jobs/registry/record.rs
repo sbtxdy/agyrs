@@ -94,6 +94,7 @@ struct JobMutableState {
 ///
 /// Internal `parking_lot::Mutex` locks guard only tiny scalar fields and are NEVER held across `.await`.
 pub struct JobRecord {
+    pub(crate) verification: std::sync::OnceLock<serde_json::Value>,
     pub job_id: String,
     pub seq: u64,
     pub mode: JobMode,
@@ -140,6 +141,7 @@ impl JobRecord {
     pub(super) fn new(job_id: String, seq: u64, reg: JobRegistration) -> Self {
         let (finished_tx, finished_rx) = watch::channel(false);
         Self {
+            verification: std::sync::OnceLock::new(),
             job_id,
             seq,
             mode: reg.mode,

@@ -503,7 +503,36 @@ pub(crate) fn plan_hunks_for_content(
     let mut errors = Vec::new();
     let mut match_notes = Vec::new();
 
+    let mut config = None;
+    if hunks.iter().any(|h| h.config_path.is_some()) {
+        match super::config::Document::parse(display_path, normalized_content) {
+            Ok(document) => config = Some(document),
+            Err(error) => {
+                return HunkPlanResult::failed(
+                    normalized_content,
+                    vec![format!("{display_path}: {error}")],
+                );
+            }
+        }
+    }
+
     for (idx, hunk) in hunks.iter().enumerate() {
+        if let (Some(document), Some(pointer)) = (&config, &hunk.config_path) {
+            let replacement = normalize_crlf_cow(&hunk.replacement);
+            match document.value_range(pointer, replacement.trim()) {
+                Ok(range) => planned_spans.push(PlannedSpan {
+                    span: MatchSpan {
+                        start: range.start,
+                        end: range.end,
+                        replacement: replacement.trim().to_owned(),
+                        hunk_index: idx,
+                    },
+                    patch_changes: None,
+                }),
+                Err(err) => errors.push(format!("{display_path}: config_path {pointer:?}: {err}")),
+            }
+            continue;
+        }
         if hunk.target.is_empty() {
             errors.push(format!(
                 "{display_path} hunk #{}: 'target' must be a non-empty string",
@@ -753,6 +782,14 @@ pub(crate) fn plan_hunks_for_content(
         cursor = span.end;
     }
     out.push_str(&normalized_content[cursor..]);
+    if config.is_some()
+        && let Err(error) = super::config::Document::parse(display_path, &out)
+    {
+        return HunkPlanResult::failed(
+            normalized_content,
+            vec![format!("{display_path}: {error}")],
+        );
+    }
 
     HunkPlanResult {
         new_normalized: out,

@@ -31,6 +31,8 @@ use tokio_util::sync::CancellationToken;
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReadJobRequest {
     #[serde(default)]
+    pub failure_context: bool,
+    #[serde(default)]
     pub job_id: Option<String>,
     #[serde(default)]
     pub log_id: Option<String>,
@@ -335,6 +337,11 @@ pub async fn read_prepared_job(
             return Value::Object(data);
         }
         return missing_handle_payload(req, registry);
+    }
+    if req.failure_context {
+        return super::failure_context::read(&prepared.target, compactor, compact_screen_budget)
+            .await
+            .unwrap_or_else(|| missing_handle_payload(req, registry));
     }
     let phase = if req.ready.is_some() {
         "waiting_ready"

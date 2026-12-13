@@ -67,6 +67,12 @@ impl KindFilter {
 
 fn expand_kind_synonyms(token: &str, out: &mut HashSet<String>) {
     match token {
+        "callable" => out.extend(
+            ["fn", "function", "method", "test", "constructor", "lambda"].map(str::to_owned),
+        ),
+        "parameter" => {
+            out.insert("param".to_string());
+        }
         "fn" | "func" | "function" | "def" => {
             out.insert("fn".to_string());
             out.insert("function".to_string());

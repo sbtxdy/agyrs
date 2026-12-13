@@ -13,6 +13,74 @@ use std::path::{Path, PathBuf};
 
 type MarkCapture = fn(&Path) -> Vec<u8>;
 
+const FIRST_WRITE: &str = "first-write";
+
+/// Capture outside the commit/file locks, then publish under the commit guard. A competing
+/// writer can establish the label first; never move an existing restore point.
+pub(crate) struct AutoMark {
+    starting_tx: Option<u64>,
+    inventory: Vec<u8>,
+    baseline: Option<super::delta::Mark>,
+}
+
+impl AutoMark {
+    pub(crate) fn prepare(
+        root: &Path,
+        sid: Option<&str>,
+        capture: Option<MarkCapture>,
+    ) -> Result<Self, String> {
+        let starting_tx = registry::with_session_for_scope(root, sid, |session| {
+            let exists = session
+                .labels
+                .contains_key(&(root.to_owned(), FIRST_WRITE.into()));
+            Ok((!exists && session.pending.is_empty()).then_some(session.latest))
+        })?;
+        let inventory = starting_tx
+            .and(capture)
+            .map(|capture| capture(root))
+            .unwrap_or_default();
+        let baseline =
+            starting_tx.and_then(|_| super::delta::Mark::prepare(root, sid, FIRST_WRITE));
+        Ok(Self {
+            starting_tx,
+            inventory,
+            baseline,
+        })
+    }
+
+    pub(crate) fn publish(self, root: &Path, sid: Option<&str>) -> Result<String, String> {
+        registry::with_session_for_scope(root, sid, |session| {
+            let label = FIRST_WRITE.to_owned();
+            if let Some(id) = session.labels.get(&(root.to_owned(), label.clone())) {
+                if *id < session.floor {
+                    return Err(format!("existing {FIRST_WRITE} anchor t{id:03} expired"));
+                }
+                return Ok(format!("existing {FIRST_WRITE} at t{id:03}"));
+            }
+            let consistent = self.starting_tx == Some(session.latest) && session.pending.is_empty();
+            let inventory = if consistent {
+                self.inventory
+            } else {
+                Vec::new()
+            };
+            let text = mark_with_proof(session, root, Some(label), inventory)?;
+            let pinned = consistent
+                && self
+                    .baseline
+                    .is_some_and(|mark| mark.pin(session, root).unwrap_or(false));
+            Ok(format!("{text} {}", baseline_status(pinned)))
+        })
+    }
+}
+
+fn baseline_status(pinned: bool) -> &'static str {
+    if pinned {
+        "[verify_baseline=pinned]"
+    } else {
+        "[verify_baseline=unavailable]"
+    }
+}
+
 #[cfg(test)]
 use super::registry::with_session_in;
 
@@ -312,11 +380,8 @@ impl Request {
                 && let PreparedCheckpointWork::Early(text) = &mut work
             {
                 let pinned = mark.is_some_and(|mark| mark.pin(s, canon_root).unwrap_or(false));
-                text.push_str(if pinned {
-                    " [verify_baseline=pinned]"
-                } else {
-                    " [verify_baseline=unavailable]"
-                });
+                text.push(' ');
+                text.push_str(baseline_status(pinned));
             }
             Ok(work)
         })?;

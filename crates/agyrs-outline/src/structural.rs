@@ -3,6 +3,7 @@ use crate::ts::walk::{
     MAX_AST_ANALYSIS_BYTES, WalkControl, tree_sitter_language, walk_tree_preorder,
 };
 use agyrs_core::lang::{FileLang, detect_file_lang};
+use agyrs_core::rev::sha256_bytes;
 use agyrs_core::structural::{
     CancellationToken, StructuralMatch, StructuralMatches, StructuralPattern, StructuralTemplate,
     metavariable_name,
@@ -22,6 +23,7 @@ struct Pattern {
     text: String,
     tree: Tree,
     variables: BTreeMap<usize, String>,
+    required_literal: Option<std::ops::Range<usize>>,
 }
 
 fn literal(node: Node<'_>) -> bool {
@@ -471,11 +473,27 @@ pub(super) fn compile(language: &str, pattern: &str) -> Result<Box<dyn Structura
         }
         variables.insert(node.id(), name.to_owned());
     }
+    // Matcher::compare compares each non-variable leaf and literal verbatim.
+    // Choose the longest such token; whitespace between tokens is not required.
+    let mut required_literal: Option<std::ops::Range<usize>> = None;
+    walk_tree_preorder(root, |node| {
+        if node.child_count() > 0 && !literal(node) {
+            return WalkControl::Continue;
+        }
+        let range = node.byte_range();
+        if !variables.contains_key(&node.id())
+            && range.len() > required_literal.as_ref().map_or(0, |current| current.len())
+        {
+            required_literal = Some(range);
+        }
+        WalkControl::SkipChildren
+    });
     Ok(Box::new(Pattern {
         language,
         text,
         tree,
         variables,
+        required_literal,
     }))
 }
 
@@ -512,6 +530,25 @@ fn parse_source(
     Ok(tree)
 }
 
+/// A literal miss still has to surface invalid source. Cache successful syntax
+/// checks by grammar and decoded content, never path or metadata alone.
+fn validate_miss(
+    language: FileLang,
+    source: &str,
+    cancel: &CancellationToken,
+) -> Result<(), String> {
+    use parking_lot::Mutex;
+    type Slot = Mutex<Option<(FileLang, [u8; 32])>>;
+    static VALID: [Slot; 4096] = [const { Mutex::new(None) }; 4096];
+    let hash = sha256_bytes(source.as_bytes());
+    let slot = &VALID[usize::from(u16::from_le_bytes([hash[0], hash[1]])) % VALID.len()];
+    if *slot.lock() != Some((language, hash)) {
+        parse_source(language, source, cancel)?;
+        *slot.lock() = Some((language, hash));
+    }
+    Ok(())
+}
+
 impl StructuralPattern for Pattern {
     fn supports_path(&self, path: &Path) -> bool {
         detect_file_lang(path) == Some(self.language)
@@ -535,6 +572,15 @@ impl StructuralPattern for Pattern {
                 "AST language {:?} does not match file extension",
                 self.language
             ));
+        }
+        if cancel.is_cancelled() {
+            return Err(CANCELLED.into());
+        }
+        if let Some(range) = &self.required_literal
+            && !source.contains(&self.text[range.clone()])
+        {
+            validate_miss(self.language, source, cancel)?;
+            return Ok(StructuralMatches::default());
         }
         let tree = parse_source(self.language, source, cancel)?;
         let root = pattern_node(&self.tree, self.text.len())?;

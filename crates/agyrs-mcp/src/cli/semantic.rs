@@ -34,6 +34,12 @@ struct InspectArgs {
     shared: SemanticArgs,
     #[arg(long)]
     warmup: bool,
+    #[arg(long)]
+    mode: Option<String>,
+    #[arg(long)]
+    timeout_ms: Option<usize>,
+    #[arg(long)]
+    type_hints: bool,
     #[command(flatten)]
     limit: super::clap_args::MaxResultsArg,
 }
@@ -55,6 +61,11 @@ pub(super) async fn run(
             return Ok(help());
         };
         insert_opt(&mut flags, "max_results", cli.limit.max_results);
+        insert_opt(&mut flags, "mode", cli.mode);
+        insert_opt(&mut flags, "timeout_ms", cli.timeout_ms);
+        if cli.type_hints {
+            flags.insert("type_hints".into(), Value::Bool(true));
+        }
         if cli.warmup {
             flags.insert("warmup".into(), Value::Bool(true));
         }

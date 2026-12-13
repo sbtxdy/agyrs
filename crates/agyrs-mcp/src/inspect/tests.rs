@@ -106,13 +106,14 @@ async fn go_receiver_method_resolves_locally_and_at_a_cross_file_site() {
     let out = context
         .report(
             target,
-            Ok(LspInspection {
+            Some(Ok(LspInspection {
                 server: "mock".into(),
+                type_hints: Ok(None),
                 definitions: Ok(Some(vec![InspectionSite::from_utf16(server, 2, 17)])),
                 hover: Ok(None),
                 implementations: Ok(None),
                 references: Ok(None),
-            }),
+            })),
         )
         .unwrap();
     assert!(out.contains("[semantic] Definition server.go:3-3"), "{out}");
@@ -189,6 +190,58 @@ async fn ambiguous_call_site_and_workspace_require_disambiguation() {
 }
 
 #[tokio::test]
+async fn powershell_command_site_resolves_hyphenated_function() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("sync.ps1"),
+        "function Read-Current {\n  param($Value)\n  return $Value\n}\n$probe = Read-Current 12\n",
+    )
+    .unwrap();
+    let result = disabled(
+        fixture.ctx(),
+        json!({"path":"sync.ps1","line":5,"mode":"static"}),
+    )
+    .await
+    .unwrap();
+    assert!(result.contains("Definition sync.ps1:1-4"), "{result}");
+}
+
+#[tokio::test]
+async fn explicit_modes_and_timeout_budget_are_enforced() {
+    let fixture = Fixture::new();
+    let args = |mode| json!({"path":"src/lib.rs","symbol":"parse_id","mode":mode});
+    let static_result = disabled(fixture.ctx(), args("static")).await.unwrap();
+    assert!(static_result.contains("input + 1"));
+    assert!(!static_result.contains("fallback"), "{static_result}");
+    let cold_manager = LspManager::new_ephemeral();
+    let warm = fixture
+        .ctx()
+        .run(serde_json::from_value(args("warm")).unwrap(), &cold_manager)
+        .await
+        .unwrap();
+    assert!(warm.contains("no ready LSP"), "{warm}");
+    assert!(cold_manager.status_snapshot(&[]).servers.is_empty());
+    let required = disabled(fixture.ctx(), args("required")).await.unwrap_err();
+    assert!(required.contains("required") && required.contains("disabled"));
+    for invalid in [
+        json!({"symbol":"parse_id","mode":"other"}),
+        json!({"symbol":"parse_id","timeout_ms":0}),
+        json!({"mode":"warm","warmup":true,"path":"src/lib.rs"}),
+    ] {
+        let out = run_inspect_tool(
+            invalid,
+            &fixture.0,
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+            None,
+            &[],
+        )
+        .await;
+        assert!(out.is_error, "{}", out.text);
+    }
+}
+
+#[tokio::test]
 async fn cancellation_and_explicit_warmup_respect_disable() {
     let fixture = Fixture::new();
     let err = disabled(fixture.ctx(), json!({"path":"src/lib.rs","warmup":true}))
@@ -247,6 +300,7 @@ fn partial_lsp_retains_hover_but_never_labels_static_fallback_as_semantic() {
         .unwrap();
     let result = LspInspection {
         server: "mock".into(),
+        type_hints: Ok(None),
         definitions: Ok(None),
         hover: Ok(Some("fn parse_id(input: u32) -> u32".into())),
         implementations: Err(LspError::Rpc {
@@ -255,7 +309,7 @@ fn partial_lsp_retains_hover_but_never_labels_static_fallback_as_semantic() {
         }),
         references: Ok(None),
     };
-    let out = ctx.report(target, Ok(result)).unwrap();
+    let out = ctx.report(target, Some(Ok(result))).unwrap();
     assert!(out.contains("[static] Definition"), "{out}");
     assert!(out.contains("[semantic] Hover: fn parse_id"));
     assert!(out.contains("[partial] Implementations: unavailable"));
@@ -275,13 +329,14 @@ fn empty_lsp_lists_are_authoritative_and_stale_cross_file_bodies_are_not_shown()
         let site = InspectionSite::from_utf16(file.clone(), 0, column);
         ctx.report(
             target,
-            Ok(LspInspection {
+            Some(Ok(LspInspection {
                 server: "mock".into(),
+                type_hints: Ok(None),
                 definitions: Ok(Some(vec![site])),
                 hover: Ok(None),
                 implementations: Ok(Some(Vec::new())),
                 references: Ok(Some(Vec::new())),
-            }),
+            })),
         )
         .unwrap()
     };

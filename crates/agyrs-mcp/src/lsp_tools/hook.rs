@@ -32,8 +32,18 @@ pub(super) async fn diagnostics(
         Ok(())
     };
     check_revision()?;
+    let rev = args
+        .hook_rev
+        .as_deref()
+        .ok_or_else(|| ToolOutput::err("Missing hook revision"))?;
     let Some(diagnostics) = manager
-        .diagnostics_if_warm(&target, &root, Duration::from_millis(400))
+        .diagnostics_for_revision_if_warm(
+            &target,
+            &root,
+            rev,
+            args.hook_before_rev.as_deref(),
+            Duration::from_millis(400),
+        )
         .await
     else {
         return Err(ToolOutput::err("No warm diagnostics available"));
@@ -49,7 +59,7 @@ pub(super) async fn diagnostics(
     };
     let location = display_rel_path(&root, &target);
     Ok(ToolOutput::ok(format!(
-        "[warm LSP] {}",
+        "[warm LSP] [rev:{rev}] {}",
         format_lsp_diag(&location, first)
     )))
 }

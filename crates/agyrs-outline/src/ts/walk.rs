@@ -68,6 +68,7 @@ pub(crate) fn tree_sitter_language(lang: FileLang) -> Option<Language> {
         FileLang::Toml => tree_sitter_toml_ng::LANGUAGE.into(),
         FileLang::Yaml => tree_sitter_yaml::LANGUAGE.into(),
         FileLang::Bash => tree_sitter_bash::LANGUAGE.into(),
+        FileLang::PowerShell => tree_sitter_powershell::LANGUAGE.into(),
         FileLang::Php => tree_sitter_php::LANGUAGE_PHP.into(),
         FileLang::Ruby => tree_sitter_ruby::LANGUAGE.into(),
         _ => return None,

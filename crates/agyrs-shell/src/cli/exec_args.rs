@@ -83,6 +83,9 @@ pub struct ExecArgs {
     /// Compact noisy build/test logs with first-error source context (excludes --filter-regex/--tail-*)
     #[arg(long)]
     pub verify_compact: bool,
+    /// Record verification evidence independently of output compaction.
+    #[arg(long)]
+    pub verify_record: bool,
     /// Preserve successful stdout and compact only failing build/test logs.
     #[arg(long, conflicts_with = "verify_compact")]
     pub verify_compact_on_fail: bool,
@@ -112,6 +115,7 @@ impl ExecArgs {
             || self.case_insensitive
             || self.max_output_bytes.is_some()
             || self.verify_compact
+            || self.verify_record
             || self.verify_compact_on_fail
             || self.digest
     }
@@ -231,6 +235,7 @@ fn build_named_request(args: &ExecArgs) -> Result<ExecuteRequest, String> {
         cwd: args.cwd.clone(),
         stdin: args.stdin.clone(),
         login: args.login.then_some(true),
+        verify_record: args.verify_record.then_some(true),
         timeout_ms: args.timeout_ms,
         options,
     }

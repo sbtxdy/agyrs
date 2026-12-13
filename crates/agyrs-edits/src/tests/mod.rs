@@ -2,6 +2,7 @@ mod audit_regressions;
 mod diagnostics_and_regex;
 mod hardening;
 mod planning;
+mod precise_edits;
 mod proptest_invariants;
 mod regressions;
 mod revision_patch;

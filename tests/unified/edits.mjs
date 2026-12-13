@@ -62,6 +62,43 @@ test('structural search pages, rewrites atomically and exposes only journal evid
   assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
 })
 
+test('atomic plan binds a selected AST hit and preserves JSONC through first-write recovery', options, async t => {
+  const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_LSP_DISABLE: '1' })
+  const run = async (name, args) => {
+    const result = await call(client, name, { cwd: dir, ...args })
+    assert.equal(Boolean(result.isError), false, text(result))
+    return result
+  }
+  const source = join(dir, 'sample.ts')
+  const config = join(dir, 'settings.jsonc')
+  const originalConfig = '{\r\n  // preserve\r\n  "count": 3,\r\n}\r\n'
+  writeFileSync(source, 'pair(1,1); pair(2,2);\n')
+  writeFileSync(config, originalConfig)
+  const pattern = 'pair($X,$X)'
+  const hits = await run('batch_search', { queries: [{ type: 'ast', language: 'ts', path: 'sample.ts', pattern }] })
+  const hit = JSON.parse(text(hits).split('\n').filter(line => line.startsWith('{'))[1])
+  assert.ok(hit.match_id)
+  const edits = [
+    { path: 'sample.ts', expected_rev: hit.rev, ast: { language: 'ts', pattern, replacement: 'single($X)', match_id: hit.match_id, expected_matches: 2 } },
+    { path: 'settings.jsonc', config_path: '/count', replacement: '7' },
+    { path: 'subject.txt', target: 'original', replacement: 'edited' },
+  ]
+  const preview = await run('apply_edits', { edits, auto_mark: true, dry_run: true })
+  const plan_id = preview.structuredContent.plan_id
+  assert.ok(plan_id)
+  await run('apply_edits', { edits, auto_mark: true, plan_id })
+  assert.equal(readFileSync(source, 'utf8'), 'pair(1,1); single(2);\n')
+  assert.equal(readFileSync(config, 'utf8'), originalConfig.replace('3', '7'))
+  const brief = (await run('changes', { target: 'first-write', resume: true })).structuredContent
+  assert.equal(brief.totals.transactions, 3)
+  assert.equal(brief.cursor.arguments.result_offset, 0)
+  const full = await run('changes', brief.cursor.arguments)
+  assert.deepEqual(full.structuredContent.totals, brief.totals)
+  await run('checkpoint', { action: 'rollback', target: 'first-write' })
+  assert.equal(readFileSync(config, 'utf8'), originalConfig)
+  assert.equal(readFileSync(source, 'utf8'), 'pair(1,1); pair(2,2);\n')
+})
+
 test('a checkpoint restores selected bytes and refuses a later manual edit', options, async t => {
   const { client, dir, state } = await connect(t, ['--ipc'])
   const checked = async (name, args) => {

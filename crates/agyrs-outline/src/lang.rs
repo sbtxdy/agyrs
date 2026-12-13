@@ -88,6 +88,7 @@ fn dispatch_ts_symbols(
         | FileLang::Java
         | FileLang::CSharp
         | FileLang::Php
+        | FileLang::PowerShell
         | FileLang::Ruby => Some(ts::extract::extract_code_symbols(lang, clean, total_lines)),
         FileLang::Html
         | FileLang::Css

@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 agyrs-core.workspace = true
 agyrs-verify.workspace = true
+jsonc-parser = "0.34"
 parking_lot.workspace = true
 serde.workspace = true
 rayon.workspace = true
@@ -22,6 +23,7 @@ serde_json.workspace = true
 similar.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+toml_edit = { version = "0.23", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
 agyrs-outline.workspace = true

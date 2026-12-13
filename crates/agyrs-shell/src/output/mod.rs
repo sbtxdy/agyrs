@@ -4,6 +4,7 @@
 
 mod ansi;
 mod channel;
+mod checks;
 mod compact;
 mod digest;
 mod digest_outline;
@@ -24,6 +25,7 @@ pub(crate) use ansi::{
 };
 pub use channel::ChannelConfig;
 pub(crate) use channel::{OutputChannel, RawByteTap, SpillReadLease};
+pub use checks::{CheckBackend, CheckCapture, CheckFuture, CheckRequest, PendingCheck};
 #[cfg(test)]
 pub(crate) use compact::capture_channel_for_compact;
 pub use compact::{BuildOutputCompactor, CompactCommandInput};

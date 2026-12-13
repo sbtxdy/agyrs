@@ -1,5 +1,5 @@
 //! Unified connection lifetime. Both engines use the shell peer and its workspace resolver.
-use crate::edit_backend::{windows_edit_services, windows_output_compactor};
+use crate::edit_backend::{AgyrsVerifyCompactor, windows_edit_services};
 use crate::registry::{Engine, Registry};
 pub(crate) use crate::session_helpers::observe_host_exit;
 use crate::session_helpers::{
@@ -73,6 +73,7 @@ impl UnifiedSession {
             agyrs_shell::shared::tools::ReachableExits::from_tool_filter(&tool_filter);
         let execution_config = build_execution_config(reachable_exits, &read_only_dirs);
         let plugin_root = detect_plugin_root_from_exe();
+        let checks = Arc::new(AgyrsVerifyCompactor::default());
         let shell = McpSession::with_config(
             peer,
             McpSessionConfig {
@@ -80,7 +81,9 @@ impl UnifiedSession {
                 tool_filter,
                 default_workspace: workspace.clone(),
                 plugin_root: plugin_root.clone(),
-                output_compactor: Some(windows_output_compactor()),
+                output_compactor: Some(
+                    Arc::clone(&checks) as Arc<dyn agyrs_shell::session::BuildOutputCompactor>
+                ),
                 ..McpSessionConfig::default()
             },
         );
@@ -103,6 +106,7 @@ impl UnifiedSession {
         .with_ipc_only_tools(ipc_only_tools)
         .with_workspace_root_sync(true);
         let roots_rx = shell.workspace().subscribe_roots();
+        checks.bind_roots(roots_rx.clone(), workspace.clone());
         Self {
             shell,
             code: Arc::new(code),

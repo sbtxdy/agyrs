@@ -350,7 +350,12 @@ fn validate_single_entry(
             "{rel_path}: 'replace_symbol' and 'insert_symbol' cannot be combined"
         ));
     }
-    let (hunks, symbol_ops) = if has_symbol_op {
+    if !entry.symbol_edits.is_empty() && entry.patch.is_some() {
+        return Err(format!(
+            "{rel_path}: 'symbol_edits' cannot be combined with 'patch'"
+        ));
+    }
+    let (hunks, mut symbol_ops) = if has_symbol_op {
         let op_name = if has_replace_symbol {
             "replace_symbol"
         } else {
@@ -433,6 +438,12 @@ fn validate_single_entry(
     } else {
         (entry.hunks, Vec::new())
     };
+    symbol_ops.extend(entry.symbol_edits);
+    if symbol_ops.iter().any(|op| op.symbol.trim().is_empty()) {
+        return Err(format!(
+            "{rel_path}: 'symbol_edits' requires non-empty names"
+        ));
+    }
     let has_text_edits = !hunks.is_empty() || !symbol_ops.is_empty() || entry.ast.is_some();
     let has_delete = entry.delete;
     let has_rename = resolved_rename_abs.is_some();

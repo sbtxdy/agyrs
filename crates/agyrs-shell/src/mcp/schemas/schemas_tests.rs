@@ -264,6 +264,7 @@ fn parse_tool_canonical(name: &str, args: Value) -> Result<Value, String> {
         "exec_batch" => Ok(json!(parse_exec_batch_args(args)?)),
         "job_start" => Ok(json!(parse_job_start_args(args)?)),
         "log_read" => Ok(json!(parse_log_read_args(args)?)),
+        "job_wait" if !args["job_ids"].is_null() => Ok(json!(super::parse_multi_wait(args)?)),
         "job_wait" => Ok(json!(parse_job_wait_args(args)?)),
         "job_list" => Ok(json!(parse_job_list_args(args)?)),
         "job_kill" => {
@@ -312,7 +313,7 @@ fn minimal_tool_bases(name: &str, schema: &Value) -> Vec<Map<String, Value>> {
             by_log.insert("log_id".to_string(), json!("log-1"));
             vec![by_job, by_log]
         }
-        "job_kill" => {
+        "job_kill" | "job_wait" => {
             let mut single = base.clone();
             single.insert("job_id".to_string(), json!("job-1"));
             let mut batch = base;

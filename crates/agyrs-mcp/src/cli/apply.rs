@@ -116,6 +116,9 @@ fn take_edit_value(
                 | "--json-stdin"
                 | "--no-ipc"
                 | "--dry-run"
+                | "--plan-id"
+                | "--preview-format"
+                | "--auto-mark"
                 | "--best-effort"
                 | "--show-diff"
                 | "--format"
@@ -152,6 +155,9 @@ async fn prepare_apply_cli(
     let mut json_b64 = None;
     let mut inline_edit = Map::new();
     let mut dry_run: Option<bool> = None;
+    let mut plan_id = None;
+    let mut preview_format = None;
+    let mut auto_mark = None;
     let mut best_effort: Option<bool> = None;
     let mut show_diff: Option<bool> = None;
     let mut format: Option<bool> = None;
@@ -198,6 +204,9 @@ async fn prepare_apply_cli(
                 }
             }
             "--dry-run" => dry_run = Some(parse_inline_bool_flag("--dry-run", inline_val)?),
+            "--plan-id" => plan_id = Some(take_edit_value(args, &mut i, inline_val, flag)?),
+            "--preview-format" => preview_format = Some(parse_inline_bool_flag(flag, inline_val)?),
+            "--auto-mark" => auto_mark = Some(parse_inline_bool_flag(flag, inline_val)?),
             "--best-effort" => {
                 best_effort = Some(parse_inline_bool_flag("--best-effort", inline_val)?);
             }
@@ -308,6 +317,15 @@ async fn prepare_apply_cli(
 
     let (mut ipc_payload, json_cwd) =
         load_apply_input(&common, inline_edit, json_b64, stdin_override).await?;
+    if let Some(id) = plan_id {
+        ipc_payload.insert("plan_id".into(), json!(id));
+    }
+    if let Some(val) = preview_format {
+        ipc_payload.insert("preview_format".into(), json!(val));
+    }
+    if let Some(val) = auto_mark {
+        ipc_payload.insert("auto_mark".into(), json!(val));
+    }
     if let Some(shell) = verify_shell {
         ipc_payload.insert("verify_shell".into(), json!(shell));
     }
@@ -327,7 +345,8 @@ async fn prepare_apply_cli(
     if let Some(out) = agyrs_edits::check_execution_permission(
         command_execution_allowed,
         dry_run
-            .unwrap_or_else(|| ipc_payload.get("dry_run").and_then(Value::as_bool) == Some(true)),
+            .unwrap_or_else(|| ipc_payload.get("dry_run").and_then(Value::as_bool) == Some(true))
+            && ipc_payload.get("preview_format") != Some(&Value::Bool(true)),
         verify_present,
         format_requested,
     ) {

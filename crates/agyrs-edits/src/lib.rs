@@ -68,7 +68,7 @@ pub use crate::services::{
 };
 pub use crate::types::{
     ApplyEditsRequest, AstEdit, EditHunk, FileEditInput, InsertMode, MAX_EDITS_PER_CALL,
-    SyntaxCheckMode, VerifyShell, VerifySpec, without_edits,
+    SymbolEditKind, SymbolEditOp, SyntaxCheckMode, VerifyShell, VerifySpec, without_edits,
 };
 
 pub async fn run_apply_edits(
@@ -215,6 +215,7 @@ pub(crate) async fn run_apply_edits_with_outside_cwd(
 #[derive(Default)]
 struct TransactionProgress {
     conflicts: lock_diagnostics::LockConflicts,
+    plan_id: Option<String>,
     syntax: Option<&'static str>,
     revisions: CommittedRevisions,
     verify_log: Option<(VerifyResult, bool)>,
@@ -230,7 +231,7 @@ async fn run_apply_edits_request_inner(
 ) -> ToolOutput {
     if let Some(out) = check_execution_permission(
         services.command_execution_allowed,
-        request.dry_run,
+        request.dry_run && !request.preview_format,
         request.verify.is_some(),
         request.format,
     ) {
@@ -263,6 +264,7 @@ async fn run_apply_edits_request_inner(
         return out;
     }
     let dry_run = request.dry_run;
+    let committing_preview = request.plan_id.is_some();
     let mut progress = TransactionProgress::default();
     let out = run_transaction(
         request,
@@ -290,8 +292,16 @@ async fn run_apply_edits_request_inner(
     }
     if dry_run && (!out.is_error || data.get("failed_edit_indices").is_some()) {
         data["write"] = "preview".into();
+        if let Some(plan_id) = progress.plan_id {
+            data["plan_id"] = plan_id.into();
+        }
     } else if matches!(data["effects"].as_str(), Some("applied" | "partial")) {
         progress.revisions.attach(data);
+    }
+    if committing_preview && out.is_error && data["effects"] == "none" {
+        out.text
+            .push_str("\nObtain a fresh plan_id with dry_run before retrying.");
+        out = clamp_output_to_bytes(out, config.inline_max_bytes);
     }
     let out = progress
         .conflicts
@@ -416,7 +426,10 @@ async fn run_transaction(
     let workspace_engine = config.workspace_engine;
 
     // Phase 0: validate cwd, verify_cwd, path safety, read-only dirs, and batch collisions.
-    let batch = match prepare_request_batch(
+    let preview_format = request.preview_format;
+    let auto_mark = request.auto_mark;
+    let expected_plan = request.plan_id.clone();
+    let mut batch = match prepare_request_batch(
         request,
         base_cwd,
         config,
@@ -427,6 +440,10 @@ async fn run_transaction(
         Ok(b) => b,
         Err(err_output) => return clamp_output_to_bytes(err_output, max_bytes),
     };
+    batch.session_id = Some(resolve_session_id(
+        &batch.canon_base,
+        batch.session_id.as_deref(),
+    ));
 
     let verify_status = if batch.verify.is_some() {
         VerifyStatus::Skipped
@@ -498,7 +515,8 @@ async fn run_transaction(
         Err(output) => return output,
     };
 
-    if batch.format && !batch.dry_run {
+    let skipped_format = batch.format && batch.dry_run && !preview_format;
+    if batch.format && !skipped_format {
         if services.cancel.is_some_and(CancellationToken::is_cancelled) {
             return cancelled_before_commit_output(verify_status, max_bytes);
         }
@@ -553,6 +571,22 @@ async fn run_transaction(
         }
     }
 
+    if (batch.dry_run && !batch.best_effort && !skipped_format) || expected_plan.is_some() {
+        let id = match plan::binding::plan_id(&batch, auto_mark, &active_plans) {
+            Ok(id) => id,
+            Err(err) => return format_abort_result(&[err], false, max_bytes),
+        };
+        if let Some(expected) = expected_plan {
+            if expected != id {
+                let message = "Stale plan_id: scope, files, options or final bytes changed.";
+                return format_abort_result(&[message.into()], false, max_bytes);
+            }
+            plan::binding::require_byte_cas(&mut active_plans);
+        } else {
+            progress.plan_id = Some(id);
+        }
+    }
+
     // Phase 2: transaction-gated commit with parallel CAS verification, parallel boundary checks,
     // parallel temp staging/cleanup, atomic swap, and reverse rollback — executed on a blocking
     // thread so synchronous disk I/O and Windows sharing retry sleeps never stall Tokio workers.
@@ -568,6 +602,24 @@ async fn run_transaction(
         let read_only_dirs = batch.read_only_dirs.clone();
         let session_id_bg = batch.session_id.clone();
         let conflicts_bg = conflicts.clone();
+        let mark = if auto_mark && active_plans.iter().any(|plan| !plan.is_no_op) {
+            if workspace_engine.is_none() {
+                Some(Err("requires a resident MCP session".to_owned()))
+            } else {
+                let root = canon_base.clone();
+                let session_id = session_id_bg.clone();
+                let capture = services.capture_inventory;
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        journal::AutoMark::prepare(&root, session_id.as_deref(), capture)
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(err.to_string())),
+                )
+            }
+        } else {
+            None
+        };
         let commit_guard = if let Some(cancel) = services.cancel {
             tokio::select! {
                 biased;
@@ -620,17 +672,37 @@ async fn run_transaction(
                 return Err(cancelled_before_commit_output(verify_status, max_bytes));
             }
 
-            let receipt =
-                commit_planned_writes(&active_plans, &conflicts_bg).map_err(|commit_err| {
-                    handle_commit_write_error(
-                        commit_err,
-                        &active_plans,
-                        workspace_engine,
-                        &conflicts_bg,
-                        verify_status,
-                        max_bytes,
-                    )
-                })?;
+            let committed = commit_planned_writes(&active_plans, &conflicts_bg);
+            // The snapshot predates the write. Publish its anchor before recording this
+            // transaction, only if the commit succeeded or rollback left uncertain effects.
+            let mark_note = mark
+                .filter(|_| match &committed {
+                    Ok(_) => active_plans.iter().any(|plan| !plan.is_no_op),
+                    Err(err) => !err.rollback_failures.is_empty(),
+                })
+                .map(|mark| {
+                    mark.and_then(|mark| mark.publish(&canon_base, session_id_bg.as_deref()))
+                        .unwrap_or_else(|err| format!("unavailable ({err})"))
+                });
+            let receipt = committed.map_err(|commit_err| {
+                let mut output = handle_commit_write_error(
+                    commit_err,
+                    &active_plans,
+                    workspace_engine,
+                    &conflicts_bg,
+                    verify_status,
+                    max_bytes,
+                );
+                if let Some(note) = &mark_note {
+                    let detail = format!(
+                        "{note}. Partial changes are unjournaled. Inspect disk before recovery."
+                    );
+                    output.text.push_str(&format!("\n[auto_mark: {detail}]"));
+                    output.structured_content.get_or_insert_default()["auto_mark"] = detail.into();
+                    output = clamp_output_to_bytes(output, max_bytes);
+                }
+                output
+            })?;
 
             let notice = workspace_engine.map(|engine| {
                 let mut paths = Vec::with_capacity(active_plans.len());
@@ -642,7 +714,7 @@ async fn run_transaction(
                 }
                 MutationNotice { engine, paths }
             });
-            let tx = journal::Recorded::capture_for_scope(
+            let mut tx = journal::Recorded::capture_for_scope(
                 &active_plans,
                 &receipt.created_dirs(),
                 &canon_base,
@@ -650,6 +722,9 @@ async fn run_transaction(
                 workspace_engine.is_some(),
                 pending_verify,
             );
+            if let Some(note) = mark_note {
+                tx.suffix.push_str(&format!(" [auto_mark: {note}]"));
+            }
             Ok::<_, ToolOutput>((active_plans, errors, syntax_warnings, receipt, tx, notice))
         })
         .await;
@@ -726,7 +801,7 @@ async fn run_transaction(
                 "Partial edit applied ({written_count}/{total_files} file(s) written{unchanged_suffix}; {failed_file_count} file(s) failed — do NOT re-send applied files):"
             )
         };
-        let dry_format_note = if batch.format && batch.dry_run {
+        let dry_format_note = if skipped_format {
             " [format: skipped in dry_run]"
         } else {
             ""
@@ -803,12 +878,15 @@ async fn run_transaction(
     } else {
         format!("Applied edits to {} file(s):", active_plans.len())
     };
-    let dry_format_note = if batch.format && batch.dry_run {
+    let dry_format_note = if skipped_format {
         " [format: skipped in dry_run]"
     } else {
         ""
     };
-    let header = format!("{header}{}{dry_format_note}", tx.suffix);
+    let mut header = format!("{header}{}{dry_format_note}", tx.suffix);
+    if let Some(id) = &progress.plan_id {
+        header.push_str(&format!(" [plan_id: {id}]"));
+    }
     let applied_full = format!("{header}\n{}", summary_lines.join("\n"));
     let sig_deltas = if let Some(analyzer) = ast_analyzer.as_ref() {
         collect_exported_sig_deltas(

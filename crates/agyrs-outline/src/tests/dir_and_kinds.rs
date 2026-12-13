@@ -419,6 +419,15 @@ fn kinds_filter_normalizes_aliases_and_composes_with_filter_and_modes() {
     assert!(funcs.text.contains("createClient"), "{}", funcs.text);
     assert!(!funcs.text.contains("[struct] Config"), "{}", funcs.text);
     assert!(!funcs.text.contains("[enum] Mode"), "{}", funcs.text);
+    assert!(!funcs.text.contains("connect"), "{}", funcs.text);
+    let callable = block_on(run_quick_outline(
+        json!({ "paths": ["rust_mod.rs", "ts_mod.ts"], "kinds": "callable" }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(callable.text.contains("init_app"), "{}", callable.text);
+    assert!(callable.text.contains("connect"), "{}", callable.text);
+    assert!(!callable.text.contains("[enum] Mode"), "{}", callable.text);
     assert!(
         !funcs.text.contains("[interface] ApiOpts"),
         "{}",

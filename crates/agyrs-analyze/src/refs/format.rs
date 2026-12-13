@@ -133,7 +133,14 @@ pub(crate) fn render_symbol_refs(input: &RefsRenderInput<'_>, budget: DualBudget
                 .count();
             let _ = write!(chunk, "\n## {} ({group_count})\n", group_title(bucket));
         }
-        let _ = writeln!(chunk, "- {}:{}  {}", hit.rel_path, hit.line, hit.snippet);
+        let _ = writeln!(
+            chunk,
+            "- {}:{}  {} [{}]",
+            hit.rel_path,
+            hit.line,
+            hit.snippet,
+            hit.kind.label()
+        );
 
         let rem = total_shown_candidates.saturating_sub(rendered_hits + 1);
         let reserve = if rem > 0 {

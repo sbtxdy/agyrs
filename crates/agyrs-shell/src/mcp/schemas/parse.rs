@@ -82,6 +82,7 @@ struct JobStartArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LogReadArgs {
+    failure_context: Option<bool>,
     job_id: Option<String>,
     log_id: Option<String>,
     stream: Option<StreamSelection>,
@@ -95,7 +96,9 @@ struct LogReadArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JobWaitArgs {
-    job_id: String,
+    job_id: Option<String>,
+    job_ids: Option<Vec<String>>,
+    mode: Option<String>,
     wait_ms: Option<u64>,
     offset_bytes: Option<u64>,
     stderr_offset_bytes: Option<u64>,
@@ -177,6 +180,7 @@ pub fn parse_job_start_args(args: Value) -> Result<ExecuteRequest, String> {
         login: parsed.login,
         timeout_ms: parsed.timeout_ms,
         foreground_wait_ms: None,
+        verify_record: None,
         options,
         run_in_background: true,
         ready,
@@ -204,7 +208,19 @@ pub fn parse_log_read_args(args: Value) -> Result<ReadJobRequest, String> {
     }
     require_non_empty_opt(parsed.job_id.as_deref(), "job_id")?;
     require_non_empty_opt(parsed.log_id.as_deref(), "log_id")?;
+    if parsed.failure_context == Some(true)
+        && (parsed.stream.is_some()
+            || parsed.offset_bytes.is_some()
+            || parsed.stderr_offset_bytes.is_some()
+            || parsed.options.is_some()
+            || parsed.include_output == Some(false))
+    {
+        return Err(
+            "failure_context reads both captured streams. Supply only a job_id or log_id.".into(),
+        );
+    }
     let req = ReadJobRequest {
+        failure_context: parsed.failure_context.unwrap_or_default(),
         job_id: parsed.job_id,
         log_id: parsed.log_id,
         stream: parsed.stream,
@@ -221,9 +237,63 @@ pub fn parse_log_read_args(args: Value) -> Result<ReadJobRequest, String> {
     Ok(req)
 }
 
+#[derive(serde::Serialize)]
+pub struct MultiWait {
+    pub job_ids: Vec<String>,
+    pub mode: Option<String>,
+    pub wait_ms: Option<u64>,
+}
+
+pub fn parse_multi_wait(args: Value) -> Result<MultiWait, String> {
+    let parsed: JobWaitArgs = parse_strict(args)?;
+    if parsed.job_id.is_some()
+        || parsed.offset_bytes.is_some()
+        || parsed.stderr_offset_bytes.is_some()
+        || parsed.wait_for_output
+        || parsed.include_output.is_some()
+        || parsed.verify_compact.is_some()
+        || parsed
+            .ready
+            .is_some_and(|ready| ready != ReadySpec::default())
+    {
+        return Err(
+            "job_ids accepts only mode and wait_ms. Use job_id for output or readiness.".into(),
+        );
+    }
+    let req = MultiWait {
+        job_ids: parsed.job_ids.unwrap_or_default(),
+        mode: parsed.mode,
+        wait_ms: parsed.wait_ms,
+    };
+    if !(1..=MAX_BATCH_COMMANDS).contains(&req.job_ids.len())
+        || req
+            .job_ids
+            .iter()
+            .any(|id| id.trim().is_empty() || id.len() > 128 || id.chars().any(char::is_control))
+        || req.job_ids.iter().collect::<HashSet<_>>().len() != req.job_ids.len()
+    {
+        return Err(format!(
+            "job_ids requires 1-{MAX_BATCH_COMMANDS} distinct job IDs"
+        ));
+    }
+    if !matches!(req.mode.as_deref(), None | Some("any" | "all")) {
+        return Err("mode must be any or all".into());
+    }
+    if req
+        .wait_ms
+        .is_some_and(|ms| !(1..=MAX_JOB_WAIT_MS).contains(&ms))
+    {
+        return Err(format!("wait_ms must be between 1 and {MAX_JOB_WAIT_MS}"));
+    }
+    Ok(req)
+}
+
 pub fn parse_job_wait_args(args: Value) -> Result<ReadJobRequest, String> {
     let parsed: JobWaitArgs = parse_strict(args)?;
-    if parsed.job_id.is_empty() {
+    if parsed.job_ids.is_some() || parsed.mode.is_some() {
+        return Err("Use job_ids with mode, or job_id on its own.".into());
+    }
+    if parsed.job_id.as_deref().is_none_or(str::is_empty) {
         return Err("job_id must be a non-empty string.".to_string());
     }
     if let Some(wms) = parsed.wait_ms
@@ -234,7 +304,8 @@ pub fn parse_job_wait_args(args: Value) -> Result<ReadJobRequest, String> {
         ));
     }
     let req = ReadJobRequest {
-        job_id: Some(parsed.job_id),
+        job_id: parsed.job_id,
+        failure_context: false,
         log_id: None,
         stream: None,
         offset_bytes: parsed.offset_bytes,

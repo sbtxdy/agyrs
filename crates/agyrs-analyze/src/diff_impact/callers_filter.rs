@@ -1,12 +1,14 @@
 //! Qualified-owner caller filtering, Rust inline test range detection, and 1-hop barrel re-export expansion.
 
 use super::callers::{
-    CallerTarget, MAX_CALLER_FILE_BYTES, is_ident_char, is_valid_ident_chars, read_caller_text,
+    CallerMatchKind, CallerTarget, MAX_CALLER_FILE_BYTES, call_suffix, is_ident_char,
+    is_valid_ident_chars, read_caller_text,
 };
 use crate::dep_graph::resolve::{ImportResolver, ResolvedImport};
+use crate::identity::{Bindings, Resolution, SiteKind};
 use crate::workspace_io::push_unique_str;
 use agyrs_core::encoding::normalize_crlf_cow;
-use agyrs_core::lang::FileLang;
+use agyrs_core::lang::{FileLang, detect_file_lang};
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::workspace::WorkspaceEngine;
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol};
@@ -14,6 +16,112 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
+
+pub(super) struct Occurrence<'a> {
+    pub source: &'a str,
+    pub language: Option<FileLang>,
+    pub bindings: &'a Bindings,
+    pub shadowed: &'a HashSet<&'a str>,
+    pub local: &'a [agyrs_core::CallFunction],
+    pub line: &'a str,
+    pub number: usize,
+}
+
+impl Occurrence<'_> {
+    pub(super) fn classify(
+        &self,
+        token: regex::Match<'_>,
+        target: &CallerTarget,
+        paths: &HashSet<String>,
+    ) -> Option<SiteKind> {
+        let prefix = self.line[..token.start()].trim_end();
+        let suffix = &self.line[token.end()..];
+        let call = call_suffix(suffix);
+        if self.language == Some(FileLang::PowerShell) {
+            if self.line[..token.start()].ends_with(['-', '$'])
+                || suffix.starts_with('-')
+                || !paths.is_empty()
+                    && !paths
+                        .iter()
+                        .any(|path| detect_file_lang(Path::new(path)) == Some(FileLang::PowerShell))
+            {
+                return None;
+            }
+            return Some(SiteKind::Direct);
+        }
+        if matches!(target.match_kind, CallerMatchKind::Call { free: true }) {
+            if prefix.ends_with('.')
+                || prefix
+                    .split_whitespace()
+                    .next_back()
+                    .is_some_and(|word| matches!(word, "fn" | "let" | "mut"))
+            {
+                return None;
+            }
+            let qualifier = prefix.strip_suffix("::").and_then(|s| {
+                s.trim_end()
+                    .rsplit(|ch| ch != ':' && !is_ident_char(ch))
+                    .next()
+            });
+            if qualifier.is_none() {
+                if !paths.contains(self.source) && self.shadowed.contains(token.as_str()) {
+                    return None;
+                }
+                if self.local.iter().any(|function| {
+                    function.name == token.as_str()
+                        && function
+                            .local_scope
+                            .as_ref()
+                            .is_some_and(|range| range.contains(&(self.number, token.start())))
+                }) {
+                    return None;
+                }
+            }
+            if self.language != Some(FileLang::Rust) {
+                return call.then_some(SiteKind::Unconfirmed);
+            }
+            let resolved = paths
+                .iter()
+                .map(|path| {
+                    self.bindings
+                        .resolve(self.source, path, token.as_str(), qualifier)
+                })
+                .max()
+                .unwrap_or(Resolution::Unknown);
+            if resolved == Resolution::Unrelated {
+                return None;
+            }
+            if !call && self.bindings.lines.contains(&self.number) {
+                return Some(SiteKind::Reference);
+            }
+            if !call
+                && !(suffix.trim_start().starts_with([',', ';', ')', '}', ']'])
+                    || suffix.trim().is_empty())
+            {
+                return None;
+            }
+            if resolved == Resolution::Unknown {
+                if call {
+                    return Some(SiteKind::Unconfirmed);
+                }
+                // An unbound identifier in a destructuring pattern or argument list
+                // can just be a local variable. Keep only explicit value assignments.
+                if !prefix.ends_with('=') && !prefix.ends_with("=>") {
+                    return None;
+                }
+            }
+        }
+        if call {
+            Some(SiteKind::Direct)
+        } else if prefix.contains("=>") {
+            Some(SiteKind::Registration)
+        } else if matches!(target.match_kind, CallerMatchKind::Call { .. }) {
+            Some(SiteKind::FunctionValue)
+        } else {
+            Some(SiteKind::Reference)
+        }
+    }
+}
 
 fn strip_trailing_angle_args(mut s: &str) -> &str {
     s = s.trim_end();

@@ -1,11 +1,16 @@
+use crate::dep_graph::call_cache::ParsedFile;
+use crate::dep_graph::{cache::CachedRepoDepGraph, resolve::ImportResolver};
+use crate::identity::{Bindings, Resolution};
 use crate::workspace_io::read_current_text;
 use agyrs_core::ignore_rules::build_repo_walk_builder;
 use agyrs_core::lang::{FileLang, detect_file_lang};
 use agyrs_core::paths::{canonicalize_best_effort, find_git_root, rel_posix_under};
 use agyrs_core::rev::content_rev;
+use agyrs_core::workspace::WorkspaceEngine;
 use agyrs_core::{AstAnalyzer, CallDispatch, CallFunction};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Instant;
 
 const MAX_FILES: usize = crate::diff_impact::callers::MAX_CALLER_SCAN_FILES;
@@ -19,6 +24,8 @@ pub struct Source {
     pub root: PathBuf,
     pub display: String,
     pub revision: String,
+    relative: String,
+    bindings: Bindings,
     family: FileLang,
 }
 
@@ -56,6 +63,7 @@ fn family(path: &Path) -> Option<FileLang> {
         | FileLang::Java
         | FileLang::CSharp
         | FileLang::Ruby
+        | FileLang::PowerShell
         | FileLang::Php) => Some(lang),
         _ => None,
     }
@@ -65,6 +73,16 @@ impl Graph {
     pub fn scan(
         roots: &[PathBuf],
         analyzer: &dyn AstAnalyzer,
+        deadline: Instant,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, String> {
+        Self::scan_with_engine(roots, analyzer, None, deadline, cancelled)
+    }
+
+    pub fn scan_with_engine(
+        roots: &[PathBuf],
+        analyzer: &dyn AstAnalyzer,
+        engine: Option<&WorkspaceEngine>,
         deadline: Instant,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, String> {
@@ -79,9 +97,11 @@ impl Graph {
             Ok(())
         };
         let mut files = Vec::new();
-        'roots: for (index, root) in roots.iter().enumerate() {
+        let mut contexts = Vec::new();
+        for (index, root) in roots.iter().enumerate() {
             check()?;
             let root = canonicalize_best_effort(root);
+            let mut known = HashSet::new();
             let builder = build_repo_walk_builder(&root, 32, find_git_root(&root).is_some());
             for entry in builder.build() {
                 check()?;
@@ -93,13 +113,57 @@ impl Graph {
                     continue;
                 }
                 let Some(family) = family(entry.path()) else {
+                    if matches!(
+                        entry.file_name().to_str(),
+                        Some(
+                            "Cargo.toml"
+                                | "tsconfig.json"
+                                | "jsconfig.json"
+                                | "go.mod"
+                                | "pyproject.toml"
+                                | "setup.py"
+                                | "setup.cfg"
+                        )
+                    ) && let Some(relative) = rel_posix_under(&root, entry.path())
+                    {
+                        known.insert(relative);
+                    }
                     continue;
                 };
                 if files.len() == MAX_FILES {
                     graph.partial = true;
-                    break 'roots;
+                    break;
+                }
+                if let Some(relative) = rel_posix_under(&root, entry.path()) {
+                    known.insert(relative);
                 }
                 files.push((entry.into_path(), index, family));
+            }
+            let repository = engine
+                .map(|engine| engine.get_or_create_repo(&root))
+                .filter(|repo| repo.root() == root);
+            let cache = repository
+                .as_ref()
+                .map(|repo| repo.dep_graph_extension(CachedRepoDepGraph::new));
+            let resolver = cache
+                .as_ref()
+                .zip(repository.as_ref())
+                .and_then(|(cache, repo)| {
+                    repo.sync_if_needed(false);
+                    let state = repo.read_state();
+                    cache
+                        .cached_resolver_if_fresh(
+                            state.catalog_generation,
+                            state.manifest_generation,
+                        )
+                        .filter(|resolver| {
+                            known.iter().all(|file| resolver.contains_known_file(file))
+                        })
+                })
+                .unwrap_or_else(|| Arc::new(ImportResolver::build(&root, known)));
+            contexts.push((cache, resolver));
+            if files.len() == MAX_FILES && graph.partial {
+                break;
             }
         }
         files.sort_by(|left, right| left.0.cmp(&right.0));
@@ -122,10 +186,34 @@ impl Graph {
                 graph.partial = true;
                 break;
             }
-            let Some(parsed) = analyzer.extract_call_graph(&path, &source) else {
-                graph.partial = true;
-                continue;
+            let revision = content_rev(&source);
+            let (cache, resolver) = &contexts[index];
+            let parsed = if let Some(hit) = cache
+                .as_ref()
+                .and_then(|cache| cache.calls.lock().get(&relative, &revision))
+            {
+                hit
+            } else {
+                let Some((calls, imports)) = analyzer.extract_calls_and_imports(&path, &source)
+                else {
+                    graph.partial = true;
+                    continue;
+                };
+                let file = Arc::new(ParsedFile {
+                    graph: calls,
+                    imports,
+                });
+                if let Some(cache) = cache {
+                    cache
+                        .calls
+                        .lock()
+                        .insert(&relative, &revision, Arc::clone(&file));
+                }
+                file
             };
+            let lines: Vec<_> = source.lines().collect();
+            let bindings = Bindings::collect(&relative, &lines, &parsed.imports, Some(resolver));
+            let parsed = &parsed.graph;
             graph.partial |= parsed.partial;
             if parsed.functions.is_empty() {
                 continue;
@@ -141,7 +229,7 @@ impl Graph {
             }
             let file = graph.sources.len();
             let display = if index == 0 {
-                relative
+                relative.clone()
             } else {
                 path.display().to_string()
             };
@@ -149,12 +237,13 @@ impl Graph {
                 path,
                 root: root.to_path_buf(),
                 display,
-                revision: content_rev(&source),
+                revision,
+                relative,
+                bindings,
                 family,
             });
-            let lines: Vec<_> = source.lines().collect();
             let mut previous = (0, 0, 0);
-            for definition in parsed.functions {
+            for definition in parsed.functions.iter().cloned() {
                 let Some(prefix) = lines
                     .get(definition.line.saturating_sub(1))
                     .and_then(|line| line.get(..definition.byte_column0))
@@ -193,7 +282,8 @@ impl Graph {
         for caller in 0..self.functions.len() {
             check()?;
             let function = &mut self.functions[caller];
-            let family = self.sources[function.file].family;
+            let source = &self.sources[function.file];
+            let family = source.family;
             let calls = std::mem::take(&mut function.definition.calls);
             let mut seen = BTreeSet::new();
             for site in calls {
@@ -212,26 +302,54 @@ impl Graph {
                     self.functions[caller].issues.insert(issue);
                     self.reverse_issues.insert(issue);
                 }
+                let name = source.bindings.original(&site.name);
                 let candidates = names
-                    .get(&(family, site.name))
+                    .get(&(family, name.to_owned()))
                     .map_or(&[][..], Vec::as_slice);
                 let qualifier = match site.qualifier.as_deref() {
                     Some("Self") => self.functions[caller].definition.owner.as_deref(),
                     other => other,
                 };
-                let mut matches = candidates.iter().take(256).copied().filter(|index| {
-                    let target = &self.functions[*index];
-                    qualifier.is_none_or(|owner| {
-                        target.definition.owner.as_deref() == Some(owner)
-                            || (target.definition.owner.is_none()
-                                && self.sources[target.file]
-                                    .path
-                                    .file_stem()
-                                    .is_some_and(|stem| stem == owner))
-                    })
-                });
-                let target = matches.next();
-                if candidates.len() > 256 || matches.next().is_some() {
+                let mut best = Resolution::Unrelated;
+                let mut target = None;
+                let mut ambiguous = false;
+                for &index in candidates.iter().take(256) {
+                    let candidate = &self.functions[index];
+                    let file = &self.sources[candidate.file];
+                    let evidence = if let Some(scope) = &candidate.definition.local_scope {
+                        if file.path == source.path
+                            && qualifier.is_none()
+                            && scope.contains(&(site.line, site.byte_column0))
+                        {
+                            Resolution::Local
+                        } else {
+                            Resolution::Unrelated
+                        }
+                    } else {
+                        match candidate.definition.owner.as_deref() {
+                            Some(owner) if qualifier == Some(owner) => Resolution::Bound,
+                            Some(_) if qualifier.is_some() || family == FileLang::Rust => {
+                                Resolution::Unrelated
+                            }
+                            Some(_) => Resolution::Unknown,
+                            None if file.root != source.root => Resolution::Unknown,
+                            None => source.bindings.resolve(
+                                &source.relative,
+                                &file.relative,
+                                &site.name,
+                                qualifier,
+                            ),
+                        }
+                    };
+                    if evidence > best {
+                        best = evidence;
+                        target = Some(index);
+                        ambiguous = false;
+                    } else if target.is_some() && evidence == best {
+                        ambiguous = true;
+                    }
+                }
+                if candidates.len() > 256 || ambiguous {
                     let issue = "ambiguous calls skipped";
                     self.functions[caller].issues.insert(issue);
                     self.reverse_issues.insert(issue);
@@ -254,5 +372,59 @@ impl Graph {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TempDirGuard;
+    use agyrs_outline::TreeSitterAstAnalyzer;
+    use std::time::Duration;
+
+    #[test]
+    fn cached_edges_relink_changed_aliases_and_preserve_async_calls() {
+        let ws = TempDirGuard::new("trace-alias-cache");
+        ws.write("src/lib.rs", "mod one;\nmod two;\nmod service;\n");
+        ws.write("src/one.rs", "pub async fn serve() {}\n");
+        ws.write("src/two.rs", "pub async fn serve() {}\n");
+        let engine = WorkspaceEngine::new_default();
+        let root = canonicalize_best_effort(ws.path());
+        let cache = engine
+            .get_or_create_repo(&root)
+            .dep_graph_extension(CachedRepoDepGraph::new);
+        let scan = |engine| {
+            Graph::scan_with_engine(
+                std::slice::from_ref(&root),
+                &TreeSitterAstAnalyzer,
+                engine,
+                Instant::now() + Duration::from_secs(5),
+                || false,
+            )
+            .unwrap()
+        };
+        let mut previous = None;
+        for name in ["one", "two"] {
+            ws.write("src/service.rs", &format!("use crate::{name}::serve as handle;\nasync fn run_accept_loop() {{ tokio::spawn(async move {{ handle().await; }}); }}\n"));
+            for graph in [scan(None), scan(Some(&engine))] {
+                let caller = graph
+                    .functions
+                    .iter()
+                    .find(|f| f.definition.name == "run_accept_loop")
+                    .unwrap();
+                assert_eq!(caller.outgoing.len(), 1, "{graph:?}");
+                let file = &graph.sources[graph.functions[caller.outgoing[0].target].file];
+                assert_eq!(file.relative, format!("src/{name}.rs"));
+            }
+            let unchanged = cache
+                .calls
+                .lock()
+                .get("src/one.rs", &content_rev("pub async fn serve() {}\n"))
+                .unwrap();
+            if let Some(earlier) = previous {
+                assert!(Arc::ptr_eq(&unchanged, &earlier));
+            }
+            previous = Some(unchanged);
+        }
     }
 }

@@ -163,6 +163,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --with-callers[=bool]    Include cross-file caller blast radius (diff_impact)\n\
                --no-callers             Skip cross-file caller scan\n\
                --with-tests[=bool]      Suggest affected tests (diff_impact)\n\
+               --history-impact[=bool]   Include recent co-changed tests (affected_tests)\n\
                --max-callers <N>        Max callers per impacted symbol (1..=30, default: 8)\n\
                -d, --direction <DIR>    both (default) | deps | rdeps (dep_graph)\n\
                --depth <N>              Dependency expansion hops (1..=5, default: 1)\n\
@@ -214,12 +215,13 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                     agyrs outline --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
              Extracts symbol/section outlines for 1..=40 file or directory paths (dirs auto-expand up to 200 files;\n\
-             18 Tree-sitter + 14 lightweight formats).\n\
+             19 Tree-sitter + 14 lightweight formats, including PowerShell .ps1 and .psm1).\n\
              \n\
              Options:\n\
                --cwd <DIR>              Base directory for relative paths (default: current dir)\n\
                --view <VIEW>            Output view: auto (default: standard for files, names for dirs) | names | standard\n\
                -k, --kinds <KINDS>      Filter by comma-separated symbol kinds (alias: --type; e.g. struct,enum,fn,method)\n\
+                                        callable includes functions and methods. Use param for PowerShell parameters.\n\
                -f, --filter <STR>       Filter by name/detail, Parent.member/Parent::member, or /regex/\n\
                -s, --symbol <NAMES>     Exact symbol filter (repeatable/CSV; supports Parent::member; mutually exclusive with --filter)\n\
                -e, --exported           Show exported/public symbols only\n\
@@ -239,6 +241,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              --target LABEL           Checkpoint label, transaction ID, last or initial (default)\n\
              --result-offset N        Next row from cursor.arguments\n\
              --expected-rev REV       Evidence revision from the same cursor\n\
+             --resume                 Brief handoff with a full-detail cursor\n\
              --session-id ID          Optional checkpoint session scope ID\n\
              --cwd DIR                Workspace root (default: current dir)\n\
              --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
@@ -276,6 +279,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Run suggested commands from the workspace root.\n\
              \n\
              Options:\n\
+               --history-impact[=bool]   Add co-changes from up to 12 matching non-merge commits\n\
                --base <REF>             Git ref or range: ref, a..b, a...b, or main...WORKTREE\n\
                --staged, --cached       Inspect staged index changes instead of worktree\n\
                --cwd <DIR>              Repository root (default: current dir)\n\
@@ -381,7 +385,10 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Single-hunk entries may flatten {path,target,replacement,...} in place of hunks[].\n\
              All hunks match against original file content; regex replacements support $1 and \\1.\n\
              Hunk modes: end_target replaces a whole-line range; insert=before|after inserts whole lines.\n\
-             JSON edits[].ast: language, pattern and replacement ($X). Requires expected_rev; all disjoint hits, strict syntax, no format/best_effort. Preview with --dry-run.\n\
+             JSON edits[].ast: language, pattern and replacement ($X). Requires expected_rev, strict syntax, no format/best_effort.\n\
+             ast.expected_matches checks total hits before ast.match_id selects one hit. Omit match_id to edit all disjoint hits.\n\
+             symbol_edits[] accepts replace_symbol/insert_symbol/delete_symbol with the same replacement and insert options.\n\
+             config_path selects an existing JSON/JSONC/TOML value by JSON Pointer. Supply a replacement literal in that format.\n\
              A unique exact literal replacement may auto-shift a missed line window by up to 50 lines.\n\
              For literal option names use the equals form, e.g. --target=--help or --replacement=--dry-run.\n\
              Writes and verify_cwd default to the workspace and configured writable directories.\n\
@@ -395,6 +402,9 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --replacement <TEXT>     Replacement text (use --replacement= for empty)\n\
                --cwd <DIR>              Override workspace root (default: JSON cwd or current dir)\n\
                --dry-run                Validate and plan without modifying disk\n\
+               --plan-id <ID>           Commit the same atomic edits/options using the dry-run digest\n\
+               --preview-format         With --dry-run --format, execute formatter to bind final bytes\n\
+               --auto-mark              Mark first-write before the first resident write in this session\n\
                --best-effort            Commit valid files even if others fail\n\
                --show-diff              Include compact unified diff in output\n\
                --format                 Run project formatter on planned writes before commit\n\
@@ -417,7 +427,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help",
         ),
         "verify-delta" => Some(
-            "Usage: agyrs verify-delta [--cwd DIR] [--session-id ID] [--checkpoint LABEL|TX] [--baseline ID] [--json] [--no-ipc]\n\
+            "Usage: agyrs verify-delta [--cwd DIR] [--session-id ID] [--checkpoint LABEL|TX] [--baseline ID] [--current-id ID] [--json] [--no-ipc]\n\
              Compares the latest recorded run with a prior matching run. No command execution.\n\
              Produce records with authorized verify --record or apply --verify CMD --verify-record.",
         ),
@@ -602,6 +612,9 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
         ),
         "inspect" => Some(
             "Usage: agyrs inspect --symbol NAME [--path FILE] | --path FILE --line N [--character COL]\n\
+             [--mode static|warm|auto|required] [--timeout-ms 1..120000] [--type-hints]\n\
+             Static skips LSP, warm borrows a ready server. Auto (default) and required may start it.\n\
+             The LSP budget includes startup. Required fails without semantic evidence.\n\
              [--max-results N] [--max-chars N]. Explicit warmup: agyrs inspect --path FILE --warmup.\n\
              Or pass --json-stdin / --json-file FILE. Use --cwd DIR to select the workspace.\n\
              Definition, hover, implementations, callers and Tier-1 tests. Lines start at 1, UTF-16 columns at 0.",

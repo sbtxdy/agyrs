@@ -21,6 +21,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub(crate) use actions::AutoMark;
 #[cfg(test)]
 pub(crate) use actions::run_checkpoint_with_outside_cwd;
 #[cfg(test)]

@@ -24,6 +24,7 @@ pub(crate) const CHANGES_KEYS: &[&str] = &[
     "session_id",
     "result_offset",
     "expected_rev",
+    "resume",
 ];
 
 pub(crate) fn build_definition(inline_max_bytes: usize) -> Value {
@@ -39,7 +40,8 @@ pub(crate) fn build_definition(inline_max_bytes: usize) -> Value {
                 "target":s_str("Checkpoint label, transaction ID, last or initial (default)."),
                 "session_id":s_str("Checkpoint scope."),
                 "result_offset":{"type":"integer","minimum":0,"description":"Row offset from cursor.arguments."},
-                "expected_rev":s_str("Evidence revision from the same cursor.")
+                "expected_rev":s_str("Evidence revision from the same cursor."),
+                "resume":{"type":"boolean","description":"Brief handoff with totals, recent changes and a detail cursor."}
             }
         }
     })
@@ -54,6 +56,8 @@ struct Request {
     #[serde(default)]
     result_offset: usize,
     expected_rev: Option<String>,
+    #[serde(default)]
+    resume: bool,
 }
 
 pub(crate) async fn run_changes(
@@ -84,6 +88,9 @@ pub(crate) async fn run_changes(
         Err(error) => return ToolOutput::err(format!("Invalid changes request: {error}")),
     };
     let target = request.target.clone().unwrap_or_else(|| "initial".into());
+    if request.resume && request.result_offset != 0 {
+        return ToolOutput::err("Resume starts at the checkpoint. Omit result_offset.");
+    }
     if request.result_offset > 0 && request.expected_rev.is_none() {
         return ToolOutput::err(
             "changes result_offset requires expected_rev from cursor.arguments",
@@ -448,6 +455,42 @@ fn render_page(
     };
     let reserve = if compact { summary.len() + 84 } else { 24 };
     let mut available = room.saturating_sub(cost(&data.to_string()) + reserve);
+    if request.resume {
+        // A resume is a bounded sample, not the first page. The cursor starts full detail
+        // at row zero so even a sampled or truncated section remains recoverable.
+        available = available.min(1200);
+        let mut sampled = 0;
+        for (name, rows) in &sections {
+            for row in rows.iter().rev().take(2) {
+                let size = cost(&row.to_string()) + 2;
+                if size <= available {
+                    available -= size;
+                    data[*name]
+                        .as_array_mut()
+                        .expect("changes section")
+                        .push(row.clone());
+                    sampled += 1;
+                }
+            }
+        }
+        data["omitted"] = json!(total - sampled);
+        data["complete"] = json!(evidence_complete && total == sampled);
+        if sampled < total {
+            data["cursor"]["arguments"]["result_offset"] = json!(0);
+        } else {
+            data["cursor"] = Value::Null;
+        }
+        let text = if compact {
+            summary
+        } else {
+            ordered_text("[static] [resume]", &data)
+        };
+        return ToolOutput {
+            text,
+            structured_content: Some(data),
+            is_error: false,
+        };
+    }
     let mut next = offset;
     for (name, row) in sections
         .into_iter()

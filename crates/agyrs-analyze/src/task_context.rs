@@ -154,7 +154,7 @@ impl Context<'_> {
         let mut impact = impact::Impact::default();
         for hit in hits.iter().filter(|hit| hit.group == Group::Code).take(3) {
             let owner = self.owner(&self.root.join(&hit.path), hit.line);
-            if code.is_empty() {
+            if code.is_empty() && hit.infer {
                 impact = self.impact(&hit.path, owner.as_ref(), None);
             }
             code.push(hit.render(owner.map(|owner| (owner.name, owner.line))));
@@ -262,7 +262,7 @@ pub(super) async fn run(
     };
     let previous = match map.get("since_rev") {
         None => None,
-        Some(Value::String(rev)) if rev.len() <= 128 => Some(rev.clone()),
+        Some(Value::String(rev)) if rev.len() <= 256 => Some(rev.clone()),
         _ => return ToolOutput::err("Expected 'since_rev' from a task_context view_rev."),
     };
     let max_chars = match parse_strict_optional_usize(map.get("max_chars"), "max_chars") {

@@ -637,7 +637,16 @@ fn estimate_entry_bytes(entry: &AstCacheEntry) -> usize {
     let text_bytes = entry.source_text.as_ref().map_or(0, |s| s.len());
     let sym_bytes = entry.symbols.as_ref().map_or(0, |v| count_symbols(v) * 160);
     let noise_bytes = entry.noise_spans.as_ref().map_or(0, |v| v.len() * 24);
-    let imp_bytes = entry.imports.as_ref().map_or(0, |v| v.len() * 96);
+    let imp_bytes = entry.imports.as_ref().map_or(0, |v| {
+        v.iter()
+            .map(|import| {
+                size_of::<ImportedModule>()
+                    + import.specifier.len()
+                    + import.kind.len()
+                    + import.alias.as_ref().map_or(0, String::len)
+            })
+            .sum::<usize>()
+    });
     let index_bytes = entry
         .search_index
         .as_ref()
@@ -711,6 +720,7 @@ mod tests {
             let imports = if req.imports {
                 self.import_calls.fetch_add(1, Ordering::SeqCst);
                 vec![ImportedModule {
+                    alias: None,
                     specifier: format!("mod_{}", source.len()),
                     kind: "use".to_string(),
                     line: 1,

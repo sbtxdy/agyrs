@@ -493,7 +493,8 @@ where
                 .get("can_verify")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
-            req.args.get("dry_run").and_then(Value::as_bool) == Some(true),
+            req.args.get("dry_run").and_then(Value::as_bool) == Some(true)
+                && req.args.get("preview_format") != Some(&Value::Bool(true)),
             ["verify", "verify_cwd"]
                 .iter()
                 .any(|key| req.args.get(*key).is_some_and(|v| !v.is_null())),

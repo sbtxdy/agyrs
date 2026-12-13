@@ -1294,10 +1294,10 @@ async fn real_git_bash_high_concurrency_cold_start_and_timeout_settlement() {
                         .expect("handoff must return job_id")
                         .to_string();
                     let waited = crate::jobs::read_job(
-                        &ReadJobRequest {
+                        &crate::jobs::ReadJobRequest {
                             job_id: Some(jid),
                             wait_ms: Some(5_000),
-                            ..ReadJobRequest::default()
+                            ..crate::jobs::ReadJobRequest::default()
                         },
                         svc_c.jobs(),
                         CancellationToken::new(),

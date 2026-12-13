@@ -33,6 +33,47 @@ async fn apply(root: &Path, edits: Value) -> String {
 }
 
 #[tokio::test]
+async fn current_id_selects_only_matching_earlier_runs_and_rechecks_source() {
+    let dir = TestDir::new("delta-selected");
+    let root = dir.path();
+    let mut current = String::new();
+    for (cmd, count) in [("test", 7), ("build", 0), ("test", 3), ("lint", 0)] {
+        let record = delta::Recording::begin(root, Some("select"), cmd, "bash", root)
+            .await
+            .expect("start");
+        if count == 3 {
+            current = record.id().to_string();
+        }
+        record
+            .finish(agyrs_verify::delta::Observation {
+                fingerprints: Default::default(),
+                status: "passed",
+                tests: "ran",
+                test_count: Some(count),
+            })
+            .await
+            .expect("finish");
+    }
+    let selected =
+        || delta::report_selected(root, Some("select"), None, None, Some(current.clone()));
+    let result = selected().await.expect("report");
+    assert_eq!(result.state, "compared");
+    assert_eq!(result.test_count_drop, Some(4));
+    assert_eq!(result.current.as_ref(), Some(&current));
+    assert_eq!(
+        delta::report_selected(root, Some("select"), None, None, Some("unknown".into()))
+            .await
+            .expect("unknown")
+            .state,
+        "current_not_found"
+    );
+    fs::write(root.join("drift.rs"), "fn drift() {}").expect("drift");
+    let stale = selected().await.expect("stale");
+    assert_eq!(stale.state, "stale");
+    assert_eq!(stale.test_count_drop, None);
+}
+
+#[tokio::test]
 async fn verify_delta_binds_to_checkpoint_command_workspace_session_and_source() {
     use agyrs_verify::delta::Observation;
     let dir = TestDir::new("delta-scope");
@@ -48,6 +89,7 @@ async fn verify_delta_binds_to_checkpoint_command_workspace_session_and_source()
             .collect(),
         status,
         tests,
+        test_count: None,
     };
     assert_eq!(report().await.expect("empty").state, "no_baseline");
     start()
@@ -4203,6 +4245,7 @@ async fn verify_delta_snapshot_respects_gitignore_hidden_subdirs_and_skips_symli
             .collect(),
         status,
         tests,
+        test_count: None,
     };
 
     let receipt = delta::Recording::begin(root, Some(sid), "check", "bash", root)

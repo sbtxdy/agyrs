@@ -450,6 +450,7 @@ pub(crate) fn build_initialize_params(detected: &LspDetectedServer, root_uri: &s
                 "definition": { "linkSupport": true },
                 "implementation": { "linkSupport": true },
                 "hover": { "contentFormat": ["plaintext", "markdown"] },
+                "inlayHint": { "dynamicRegistration": false },
                 "references": {
                     "dynamicRegistration": false
                 },

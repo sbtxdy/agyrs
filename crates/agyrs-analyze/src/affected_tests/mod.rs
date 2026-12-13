@@ -1,5 +1,6 @@
 //! Suggest executable tests with the narrowest available static evidence.
 mod commands;
+mod history;
 
 use crate::dep_graph::{detect_dep_graph_root, infer_dep_graph_probe_start, reverse_dependents};
 use crate::workspace_io::{
@@ -712,10 +713,41 @@ pub(crate) fn suggest(
     Report::bounded(out, budget, coverage)
 }
 
+pub(crate) async fn collect_checks(
+    root: &Path,
+    paths: Vec<String>,
+    analyzer: Arc<dyn AstAnalyzer>,
+    engine: Option<&'static WorkspaceEngine>,
+    deadline: Instant,
+    budget: DualBudget,
+    history_ref: Option<&str>,
+) -> Option<Report> {
+    let workspace = root.to_owned();
+    let seeds = history_ref.map(|_| paths.clone());
+    let suggestions = spawn_rayon(move || {
+        suggest(
+            &workspace,
+            paths,
+            analyzer.as_ref(),
+            engine,
+            deadline,
+            budget,
+        )
+    })
+    .await?;
+    match (history_ref, seeds) {
+        (Some(revision), Some(seeds)) => {
+            Some(history::append(suggestions, root, &seeds, revision, deadline, budget).await)
+        }
+        _ => Some(suggestions),
+    }
+}
+
 pub(crate) async fn for_paths(
     paths: Vec<String>,
     path_limit: usize,
     max_chars: Option<usize>,
+    history_impact: bool,
     cwd: &Path,
     config: ToolRuntimeConfig,
     analyzer: Arc<dyn AstAnalyzer>,
@@ -746,16 +778,15 @@ pub(crate) async fn for_paths(
         relative.push(rel);
     }
     let (budget, deadline) = compute_analyze_budget(&config, max_chars);
-    spawn_rayon(move || {
-        suggest(
-            &root,
-            relative,
-            analyzer.as_ref(),
-            config.workspace_engine,
-            deadline,
-            budget,
-        )
-    })
+    collect_checks(
+        &root,
+        relative,
+        analyzer,
+        config.workspace_engine,
+        deadline,
+        budget,
+        history_impact.then_some("HEAD"),
+    )
     .await
     .map_or_else(
         || ToolOutput::err("Test discovery worker failed."),

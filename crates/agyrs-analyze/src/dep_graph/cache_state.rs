@@ -321,12 +321,14 @@ impl DepGraphCacheState {
 /// Thread-safe incremental dependency graph stored inside `RepoHandle::dep_graph_extension`.
 pub(crate) struct CachedRepoDepGraph {
     pub(super) inner: Mutex<DepGraphCacheState>,
+    pub(crate) calls: Mutex<super::call_cache::CallCache>,
 }
 
 impl CachedRepoDepGraph {
     pub(crate) fn new() -> Self {
         Self {
             inner: Mutex::new(DepGraphCacheState::default()),
+            calls: Mutex::default(),
         }
     }
 

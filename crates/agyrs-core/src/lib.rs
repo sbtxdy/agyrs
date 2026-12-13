@@ -215,6 +215,9 @@ pub struct NoiseSpan {
 pub struct ImportedModule {
     /// Raw import specifier or module path (e.g. `"./foo"`, `"crate::paths"`, `"std::fs"`).
     pub specifier: String,
+    /// Explicit local binding for an expanded, aliased import.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
     /// Statement kind (e.g. `"import"`, `"reexport"`, `"require"`, `"use"`, `"mod"`, `"include"`).
     pub kind: String,
     /// 1-based start line number.
@@ -248,26 +251,29 @@ pub struct AstBundle {
     pub imports: Vec<ImportedModule>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct CallGraphFile {
     pub functions: Vec<CallFunction>,
     pub partial: bool,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CallFunction {
     pub name: String,
     pub owner: Option<String>,
     pub line: usize,
     pub byte_column0: usize,
+    /// Visibility of a block-local callable after its declaration (line 1, byte column 0).
+    pub local_scope: Option<std::ops::Range<(usize, usize)>>,
     pub calls: Vec<CallSite>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct CallSite {
     pub name: String,
     pub qualifier: Option<String>,
     pub line: usize,
+    pub byte_column0: usize,
     pub dispatch: CallDispatch,
 }
 
@@ -296,6 +302,15 @@ pub trait AstAnalyzer: Send + Sync {
 
     fn extract_call_graph(&self, _path: &Path, _source: &str) -> Option<CallGraphFile> {
         None
+    }
+
+    fn extract_calls_and_imports(
+        &self,
+        path: &Path,
+        source: &str,
+    ) -> Option<(CallGraphFile, Vec<ImportedModule>)> {
+        let calls = self.extract_call_graph(path, source)?;
+        Some((calls, self.extract_imports(path, source)))
     }
 
     fn compile_ast(

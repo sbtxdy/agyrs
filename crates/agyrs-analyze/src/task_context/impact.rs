@@ -1,5 +1,6 @@
 use super::{Context, Owner, Sections};
 use crate::diff_impact::callers::{CallerMatchKind, CallerSource, CallerTarget, scan_callers};
+use crate::identity::SiteKind;
 use crate::inspection::tier_one_checks;
 use agyrs_core::lang::{FileLang, detect_file_lang, is_test_path};
 use std::collections::HashSet;
@@ -10,12 +11,22 @@ pub(super) struct Impact {
     callers: Vec<String>,
     shared: Vec<String>,
     tests: Vec<String>,
+    registrations: Vec<String>,
+    values: Vec<String>,
+    uncertain: Vec<String>,
     checks: Vec<String>,
 }
 
 impl Impact {
     pub(super) fn sections(mut self, code: Vec<String>) -> Sections {
-        for rows in [&mut self.callers, &mut self.tests, &mut self.shared] {
+        for rows in [
+            &mut self.callers,
+            &mut self.tests,
+            &mut self.shared,
+            &mut self.registrations,
+            &mut self.values,
+            &mut self.uncertain,
+        ] {
             if rows.len() > 5 {
                 let omitted = rows.len() - 5;
                 rows.truncate(5);
@@ -25,6 +36,9 @@ impl Impact {
         vec![
             ("Implementation", code),
             ("Possible callers", self.callers),
+            ("Registrations", self.registrations),
+            ("Function values", self.values),
+            ("Unconfirmed", self.uncertain),
             ("Shared implementation (possible)", self.shared),
             ("Test callers", self.tests),
             ("Suggested checks (not run)", self.checks),
@@ -108,6 +122,9 @@ impl Context<'_> {
                 let name = report.display_name;
                 let primary = name == owner.name;
                 for hit in report.hits {
+                    if hit.priority >= 2 {
+                        continue;
+                    }
                     if Instant::now() >= self.deadline {
                         self.incomplete = true;
                         break;
@@ -123,6 +140,15 @@ impl Context<'_> {
                         self.incomplete = true;
                         continue;
                     }
+                    if matches!(hit.kind, SiteKind::Registration | SiteKind::FunctionValue) {
+                        let row = format!("{}:{}  {}", hit.rel_path, hit.line, hit.snippet);
+                        if hit.kind == SiteKind::Registration {
+                            impact.registrations.push(row);
+                        } else {
+                            impact.values.push(row);
+                        }
+                        continue;
+                    }
                     let caller = match self.owner(&absolute, hit.line) {
                         Some(caller) => caller,
                         None if matches!(
@@ -132,6 +158,7 @@ impl Context<'_> {
                                     | FileLang::TypeScript
                                     | FileLang::Tsx
                                     | FileLang::Python
+                                    | FileLang::PowerShell
                             )
                         ) =>
                         {
@@ -150,7 +177,9 @@ impl Context<'_> {
                         continue;
                     }
                     let row = format!("{}:{}  {} -> {name}", hit.rel_path, hit.line, caller.name);
-                    if !primary {
+                    if hit.kind == SiteKind::Unconfirmed {
+                        impact.uncertain.push(row);
+                    } else if !primary {
                         if !caller.test {
                             impact.shared.push(row);
                         }

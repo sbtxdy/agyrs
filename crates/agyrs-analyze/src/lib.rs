@@ -4,6 +4,7 @@ mod affected_tests;
 mod dep_graph;
 mod diff_impact;
 mod dispatch;
+mod identity;
 pub mod inspection;
 mod pack;
 mod refs;
@@ -46,6 +47,8 @@ pub struct AffectedTestsRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
     pub staged: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub history_impact: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_chars: Option<usize>,
 }
@@ -64,11 +67,22 @@ pub fn parse_affected_tests_from_json(
             ));
         }
     };
-    const KEYS: &[&str] = &["cwd", "paths", "base", "staged", "max_chars"];
+    const KEYS: &[&str] = &[
+        "cwd",
+        "paths",
+        "base",
+        "staged",
+        "history_impact",
+        "max_chars",
+    ];
     workspace_io::reject_unknown_keys(obj, KEYS, "affected_tests")?;
     let staged = agyrs_core::args::parse_strict_optional_bool(obj.get("staged"), "staged")
         .map_err(agyrs_core::ToolOutput::err)?
         .unwrap_or(false);
+    let history_impact =
+        agyrs_core::args::parse_strict_optional_bool(obj.get("history_impact"), "history_impact")
+            .map_err(agyrs_core::ToolOutput::err)?
+            .unwrap_or(false);
     let max_chars =
         agyrs_core::args::parse_strict_optional_usize(obj.get("max_chars"), "max_chars")
             .map_err(agyrs_core::ToolOutput::err)?;
@@ -98,6 +112,7 @@ pub fn parse_affected_tests_from_json(
         paths,
         base,
         staged,
+        history_impact,
         max_chars,
     })
 }
@@ -129,6 +144,7 @@ pub(crate) async fn run_affected_tests_request(
             paths,
             base,
             staged,
+            history_impact: false,
             max_chars: None,
         },
         cwd,
@@ -145,11 +161,37 @@ pub async fn run_affected_tests_request_with_budget(
     config: agyrs_core::ToolRuntimeConfig,
     analyzer: std::sync::Arc<dyn agyrs_core::AstAnalyzer>,
 ) -> agyrs_core::ToolOutput {
-    run_affected_tests_inner(
-        request.paths,
-        request.base,
-        request.staged,
-        request.max_chars,
+    let AffectedTestsRequest {
+        paths,
+        base,
+        staged,
+        history_impact,
+        max_chars,
+    } = request;
+    if paths.is_empty() || base.is_some() || staged {
+        return diff_impact::run_diff_analysis(
+            DiffImpactRequest {
+                paths,
+                base,
+                staged,
+                with_tests: true,
+                with_callers: false,
+                max_chars,
+                ..DiffImpactRequest::default()
+            },
+            cwd,
+            config,
+            analyzer,
+            true,
+            history_impact,
+        )
+        .await;
+    }
+    affected_tests::for_paths(
+        paths,
+        diff_impact::MAX_DIFF_IMPACT_PATHS,
+        max_chars,
+        history_impact,
         cwd,
         config,
         analyzer,
@@ -179,42 +221,4 @@ pub async fn run_affected_tests_json(
         Err(err_out) => return err_out,
     };
     run_affected_tests_request_with_budget(request, cwd, config, analyzer).await
-}
-
-async fn run_affected_tests_inner(
-    paths: Vec<String>,
-    base: Option<String>,
-    staged: bool,
-    max_chars: Option<usize>,
-    cwd: &std::path::Path,
-    config: agyrs_core::ToolRuntimeConfig,
-    analyzer: std::sync::Arc<dyn agyrs_core::AstAnalyzer>,
-) -> agyrs_core::ToolOutput {
-    if paths.is_empty() || base.is_some() || staged {
-        return diff_impact::run_diff_analysis(
-            DiffImpactRequest {
-                paths,
-                base,
-                staged,
-                with_tests: true,
-                with_callers: false,
-                max_chars,
-                ..DiffImpactRequest::default()
-            },
-            cwd,
-            config,
-            analyzer,
-            true,
-        )
-        .await;
-    }
-    affected_tests::for_paths(
-        paths,
-        diff_impact::MAX_DIFF_IMPACT_PATHS,
-        max_chars,
-        cwd,
-        config,
-        analyzer,
-    )
-    .await
 }

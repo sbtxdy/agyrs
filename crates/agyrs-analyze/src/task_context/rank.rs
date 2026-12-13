@@ -82,13 +82,18 @@ pub(super) struct Query {
     change_verb: Option<usize>,
     first: Regex,
     literal: String,
+    identifiers: Option<Regex>,
+    paths: Vec<String>,
+    multiple_files: bool,
 }
 
 struct RankedLine<'a> {
     score: usize,
     line: usize,
     source: &'a str,
-    missing: Option<usize>,
+    missing: Vec<usize>,
+    exact: bool,
+    scope: Vec<usize>,
 }
 
 impl Query {
@@ -109,9 +114,30 @@ impl Query {
             .strip_prefix('请')
             .filter(|rest| !rest.is_empty() && !rest.starts_with('求'))
             .unwrap_or(raw);
+        // Keep literal identifiers and paths before splitting them into searchable terms.
+        let mut paths = Vec::new();
+        let mut names = Vec::new();
+        for token in scan.split(|ch: char| {
+            !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '/' | '\\' | '.' | '-')
+        }) {
+            let token = token.trim_matches(['.', '/', '\\', '-']);
+            if token.contains(['/', '\\', '.']) {
+                paths.push(token.replace('\\', "/").to_ascii_lowercase());
+            } else if token.contains(['_', '-']) || token.chars().any(|c| c.is_ascii_uppercase()) {
+                names.push(regex::escape(token));
+            }
+        }
+        let identifiers = if names.is_empty() {
+            None
+        } else {
+            Some(
+                Regex::new(&format!(r"(?i)\b(?:{})\b", names.join("|")))
+                    .map_err(|error| error.to_string())?,
+            )
+        };
         let mut tokenized = String::new();
         let mut ascii = false;
-        for ch in scan.chars() {
+        for ch in scan.replace("多文件", "文件").chars() {
             if ch.is_ascii() != ascii {
                 tokenized.push(' ');
                 ascii = ch.is_ascii();
@@ -126,7 +152,7 @@ impl Query {
                     std::iter::once(phrase)
                         .chain(aliases.split('|').filter(|alias| !alias.is_ascii()))
                 })
-                .chain(["帮我", "修复", "调整", "的问题", "问题"])
+                .chain(["帮我", "修复", "调整", "修改", "的问题", "问题"])
             {
                 if tokenized.contains(phrase) {
                     tokenized = tokenized.replace(phrase, &format!(" {phrase} "));
@@ -140,7 +166,7 @@ impl Query {
         {
             if matches!(
                 word,
-                "请" | "帮我" | "修复" | "调整" | "的" | "问题" | "please" | "fix" | "the"
+                "请" | "帮我" | "修复" | "调整" | "修改" | "的" | "问题" | "please" | "fix" | "the"
             ) {
                 continue;
             }
@@ -178,14 +204,17 @@ impl Query {
         let (terms, labels): (Vec<_>, Vec<_>) = terms.into_iter().unzip();
         actions.sort();
         actions.dedup();
-        if !(1..=16).contains(&terms.len()) {
-            return Err("Expected 1..=16 distinct task keywords.".into());
+        if !(1..=64).contains(&terms.len()) {
+            return Err("Expected 1..=64 distinct task keywords.".into());
         }
         let change_verb = match change_verb {
             ChangeVerb::One(verb) => terms.iter().position(|term| term == &verb),
             ChangeVerb::None | ChangeVerb::Multiple => None,
         };
         Ok(Self {
+            identifiers,
+            paths,
+            multiple_files: raw.contains("多文件"),
             change_verb,
             actions: RegexSetBuilder::new(actions)
                 .case_insensitive(true)
@@ -219,10 +248,27 @@ impl Query {
         };
         let path_terms = self.terms.matches(path);
         let file_terms = self.terms.matches(text);
+        let file_name = Path::new(path)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let path_match = self.paths.iter().any(|needle| {
+            path.to_ascii_lowercase()
+                .strip_suffix(needle)
+                .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+        }) || self
+            .identifiers
+            .as_ref()
+            .is_some_and(|re| re.is_match(file_name));
+        let has_identifier = self
+            .identifiers
+            .as_ref()
+            .is_some_and(|re| re.is_match(text));
         let mut absent = (0..self.terms.len())
             .filter(|&index| !file_terms.matched(index) && !path_terms.matched(index));
         let missing = absent.next();
-        if absent.next().is_some() || !file_terms.matched_any() {
+        if !path_match && !has_identifier && (absent.next().is_some() || !file_terms.matched_any())
+        {
             return Vec::new();
         }
         let mut best: [Option<RankedLine<'_>>; 2] = [None, None];
@@ -250,20 +296,32 @@ impl Query {
                 }
             }
             let matches = self.terms.matches(line);
-            if !matches.matched_any() {
+            let name = declaration_name(line);
+            if !matches.matched_any() && !(path_match && (name.is_some() || index == 0)) {
                 continue;
             }
+            let identifier = self.identifiers.as_ref().and_then(|re| re.find(line));
+            let declared = name.is_some_and(|name| {
+                self.identifiers
+                    .as_ref()
+                    .is_some_and(|re| re.is_match(name))
+            });
+            let plural = self.multiple_files
+                && name.is_some_and(|s| s.contains("paths") || s.contains("files"));
+            let exact = path_match
+                || plural
+                || identifier.is_some()
+                    && (declared || self.actions.is_empty() || self.actions.is_match(line));
             let count = matches.iter().count();
             let coverage = (0..self.terms.len())
                 .filter(|&term| matches.matched(term) || path_terms.matched(term))
                 .count();
-            let name = declaration_name(line);
             let action = name.is_some_and(|name| self.actions.is_match(name));
             let condition =
                 line.starts_with("if ") || line.starts_with("&& ") || line.starts_with("|| ");
             let mut score = coverage * 60 + count * 20 + path_terms.iter().count() * 12;
             let mut gap = missing;
-            if gap.is_none() && coverage < self.terms.len() && group != Group::Rule {
+            if !exact && gap.is_none() && coverage < self.terms.len() && group != Group::Rule {
                 let nearby = if self.terms.len() <= 2 || group == Group::Doc {
                     &lines[index.saturating_sub(8)..lines.len().min(index + 16)]
                 } else if name.is_some() || condition && coverage + 1 == self.terms.len() {
@@ -290,13 +348,45 @@ impl Query {
                     continue;
                 }
             }
-            if let Some(term) = gap
+            if !exact
+                && let Some(term) = gap
                 && (coverage + 1 != self.terms.len()
                     || self.change_verb.is_some_and(|verb| verb != term)
                     || coverage == 1 && !name.is_some_and(|name| self.terms.is_match(name)))
             {
                 continue;
             }
+            let missing: Vec<_> = if exact {
+                if path_match {
+                    score += 430;
+                }
+                if identifier.is_some() {
+                    score += 175;
+                }
+                if declared || plural && action {
+                    score += 350;
+                }
+                if identifier.is_some_and(|id| {
+                    let after = line[id.end()..]
+                        .trim_start_matches(['\'', '"'])
+                        .trim_start();
+                    let before = line[..id.start()].trim_end_matches(['\'', '"']);
+                    after.starts_with(':') && !after.starts_with("::")
+                        || before.ends_with(".get(")
+                        || before.ends_with(".insert(")
+                }) && self.literal.contains("参数")
+                {
+                    score += 325;
+                    if line.starts_with('"') || line.contains(".get(") {
+                        score += 140;
+                    }
+                }
+                (0..self.terms.len())
+                    .filter(|&term| !matches.matched(term) && !path_terms.matched(term))
+                    .collect()
+            } else {
+                gap.into_iter().collect()
+            };
             if line.to_lowercase().contains(&self.literal) {
                 score += 25;
             }
@@ -342,13 +432,18 @@ impl Query {
             }
             let slot = &mut best[usize::from(test_module)];
             if slot.as_ref().is_none_or(|previous| {
-                (gap.is_none(), score) > (previous.missing.is_none(), previous.score)
+                (exact, missing.is_empty(), score)
+                    > (previous.exact, previous.missing.is_empty(), previous.score)
             }) {
                 *slot = Some(RankedLine {
                     score,
                     line: index + 1,
                     source: line,
-                    missing: gap,
+                    missing,
+                    exact,
+                    scope: (0..self.terms.len())
+                        .filter(|&term| matches.matched(term) || path_terms.matched(term))
+                        .collect(),
                 });
             }
         }
@@ -361,8 +456,19 @@ impl Query {
                     line: candidate.line,
                     score: candidate.score,
                     group,
-                    missing: candidate.missing.map(|index| self.labels[index].clone()),
-                    excerpt: self.excerpt(candidate.source)?,
+                    infer: candidate.missing.is_empty()
+                        || candidate.missing.len() == 1 && candidate.scope.len() >= 3,
+                    missing: candidate
+                        .missing
+                        .into_iter()
+                        .map(|index| self.labels[index].as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    exact: candidate.exact,
+                    scope: candidate.scope,
+                    excerpt: self
+                        .excerpt(candidate.source)
+                        .unwrap_or_else(|| slice_safe_chars(candidate.source, 200).to_owned()),
                 })
             })
             .collect()
@@ -463,7 +569,10 @@ pub(super) struct Hit {
     pub line: usize,
     pub group: Group,
     score: usize,
-    missing: Option<String>,
+    pub infer: bool,
+    missing: String,
+    exact: bool,
+    scope: Vec<usize>,
     excerpt: String,
 }
 
@@ -472,11 +581,11 @@ impl Hit {
         let name = owner
             .map(|(name, line)| format!("{name} (L{line})  "))
             .unwrap_or_default();
-        let confidence = self
-            .missing
-            .as_ref()
-            .map(|term| format!("[weak match; missing: {term}] "))
-            .unwrap_or_default();
+        let confidence = if self.missing.is_empty() {
+            String::new()
+        } else {
+            format!("[weak match; missing: {}] ", self.missing)
+        };
         format!(
             "{confidence}{}:{}  {name}{}",
             self.path, self.line, self.excerpt
@@ -521,11 +630,27 @@ pub(super) fn search(context: &mut Context<'_>, files: &[WalkedFile], query: &Qu
         .collect();
     context.incomplete |= results.iter().any(Option::is_none);
     let mut hits: Vec<_> = results.into_iter().flatten().flatten().collect();
-    if hits.iter().any(|hit| hit.missing.is_none()) {
+    if hits.iter().any(|hit| hit.missing.is_empty()) {
         let strong_code = hits
             .iter()
-            .any(|hit| hit.group == Group::Code && hit.missing.is_none());
-        hits.retain(|hit| hit.missing.is_none() || !strong_code && hit.group == Group::Code);
+            .any(|hit| hit.group == Group::Code && hit.missing.is_empty());
+        hits.retain(|hit| {
+            hit.missing.is_empty() || hit.group == Group::Code && (hit.exact || !strong_code)
+        });
+    }
+    if query.terms.len() >= 4 {
+        let mut frequency = vec![0usize; query.terms.len()];
+        for term in hits.iter().flat_map(|hit| &hit.scope) {
+            frequency[*term] += 1;
+        }
+        for hit in &mut hits {
+            // Rank distinctive terms higher within the same declaration/path coverage.
+            hit.score += hit
+                .scope
+                .iter()
+                .map(|&term| 20 / frequency[term])
+                .sum::<usize>();
+        }
     }
     hits.sort_by_key(|hit| Reverse(hit.score));
     if !query.actions.is_empty()

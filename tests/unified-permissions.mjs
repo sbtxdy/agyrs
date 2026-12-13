@@ -48,8 +48,9 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
     const names = (await client.listTools()).tools
       .map((tool) => tool.name);
     assert.deepEqual(names, ["apply_edits", "log_read"]);
+    const formatPreview = { dry_run: true, format: true, preview_format: true };
     for (const toolName of ["apply_edits", "agyrs_agyrs_apply_edits"]) {
-      for (const options of [{ verify: "echo checked" }, { verify: { command: "echo checked" } }, { verify_cwd: "." }, { format: true }]) {
+      for (const options of [{ verify: "echo checked" }, { verify: { command: "echo checked" } }, { verify_cwd: "." }, { format: true }, formatPreview]) {
         const out = await client.callTool(toolName, { ...base, ...options });
         assert.equal(out.isError, true);
         assert.match(out.text, /\[effects: none\]/);
@@ -97,6 +98,7 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
       for (const [cliFlags, cliInput] of [
         [["apply", "--json-stdin", "--verify", "echo checked", "--no-ipc"], input],
         [["apply", "--json-stdin", "--format", "--no-ipc"], input],
+        [["apply", "--json-stdin", "--dry-run", "--format", "--preview-format", "--no-ipc"], input],
         [["apply", "--json-stdin", "--no-ipc"], formatInput],
       ]) {
         const out = runBin([...flags, ...cliFlags], { cwd, input: cliInput });
@@ -117,7 +119,7 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
     assert.equal(verifyCli.status, 1);
     assert.match(verifyCli.stderr + verifyCli.stdout, /\[effects: none\]/);
     const record = await findSession(ipcDir);
-    for (const rejectedArgs of [{ ...base, verify: "echo checked" }, { ...base, format: true }]) {
+    for (const rejectedArgs of [{ ...base, verify: "echo checked" }, { ...base, format: true }, { ...base, ...formatPreview }]) {
       const ipc = await callLegacyIpc(record, rejectedArgs, cwd);
       assert.equal(ipc.is_error, true);
       assert.match(ipc.text, /\[effects: none\]/);
@@ -126,6 +128,7 @@ export async function unifiedExecutionPermissions({ binary, McpClient, runBin, m
     for (const [cliArgs, cliInput] of [
       [["apply", "--json-stdin", "--verify", "echo checked"], input],
       [["apply", "--json-stdin", "--format"], input],
+      [["apply", "--json-stdin"], JSON.stringify({ ...base, ...formatPreview })],
       [["apply", "--json-stdin"], formatInput],
     ]) {
       const forwarded = runBin(cliArgs, { cwd, input: cliInput, env });

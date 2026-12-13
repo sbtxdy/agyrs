@@ -13,7 +13,8 @@ pub(crate) fn build_definition(inline_max_bytes: usize) -> Value {
             "cwd": s_str("Workspace root."),
             "session_id": s_str("Checkpoint session scope."),
             "checkpoint": s_str("Baseline checkpoint label or transaction."),
-            "baseline": s_str("Prior verification ID.")
+            "baseline": s_str("Prior verification ID."),
+            "current_id": s_str("Compare this run instead of the latest.")
         }}
     })
 }
@@ -26,29 +27,36 @@ struct Request {
     session_id: Option<String>,
     checkpoint: Option<String>,
     baseline: Option<String>,
+    current_id: Option<String>,
 }
 
 pub(crate) async fn run(args: Value, cwd: &Path, session: Option<&str>) -> ToolOutput {
     crate::edit_services::ensure_verify_delta_snapshot_provider();
     let Ok(request) = serde_json::from_value::<Request>(args) else {
         return ToolOutput::err(
-            "verify_delta accepts only cwd, session_id, checkpoint and baseline. It cannot run commands or import results.",
+            "verify_delta accepts only cwd, session_id, checkpoint, baseline and current_id. It cannot run commands or import results.",
         );
     };
-    if [&request.session_id, &request.checkpoint, &request.baseline]
-        .into_iter()
-        .flatten()
-        .any(|value| value.trim().is_empty() || value.chars().any(char::is_control))
+    if [
+        &request.session_id,
+        &request.checkpoint,
+        &request.baseline,
+        &request.current_id,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| value.trim().is_empty() || value.chars().any(char::is_control))
     {
         return ToolOutput::err(
             "Expected nonempty verification selectors without control characters.",
         );
     }
-    let report = match agyrs_edits::verify_delta::report(
+    let report = match agyrs_edits::verify_delta::report_selected(
         cwd,
         request.session_id.as_deref().or(session),
         request.checkpoint,
         request.baseline,
+        request.current_id,
     )
     .await
     {
@@ -62,7 +70,7 @@ pub(crate) async fn run(args: Value, cwd: &Path, session: Option<&str>) -> ToolO
         ),
         None => "comparison unavailable".into(),
     };
-    let text = format!(
+    let mut text = format!(
         "verify_delta [{}] {counts} verify:{} tests:{}{} current:{} baseline:{}",
         report.state,
         report.verify,
@@ -75,6 +83,12 @@ pub(crate) async fn run(args: Value, cwd: &Path, session: Option<&str>) -> ToolO
         report.current.as_deref().unwrap_or("-"),
         report.baseline.as_deref().unwrap_or("-")
     );
+    if let Some(count) = report.test_count {
+        text.push_str(&format!(" test_count:{count}"));
+    }
+    if let Some(drop) = report.test_count_drop {
+        text.push_str(&format!(" test_count_drop:{drop}"));
+    }
     ToolOutput {
         text,
         is_error: false,

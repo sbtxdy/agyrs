@@ -125,6 +125,12 @@ fn resolve_symbol_spans(
         .analyzer
         .filter(|a| a.is_supported_path(src_path))
         .ok_or_else(|| rev_error("symbol operations are unsupported for this file".into()))?;
+    if item.symbol_ops.len() > crate::MAX_EDITS_PER_CALL {
+        return Err(rev_error(format!(
+            "at most {} symbol edits per file",
+            crate::MAX_EDITS_PER_CALL
+        )));
+    }
     let symbols = analyzer.extract_symbols_from_str(src_path, normalized_original);
     let line_starts = compute_line_starts(normalized_original);
     let line_count = get_content_line_count(normalized_original, &line_starts);
@@ -303,7 +309,9 @@ pub(crate) fn read_and_plan_text_hunks(
         let actual = agyrs_core::rev::content_rev(&normalized_original);
         (actual != expected).then_some((expected, actual))
     });
-    if (options.strict_rev || !item.ast_ops.is_empty())
+    if (options.strict_rev
+        || !item.ast_ops.is_empty()
+        || item.hunks.iter().any(|h| h.config_path.is_some()))
         && let Some((expected, actual)) = stale
     {
         let (target_cow, near) =

@@ -116,6 +116,7 @@ impl EditServices {
         cancel: Option<&'a CancellationToken>,
     ) -> EditBindings<'a> {
         EditBindings {
+            capture_inventory: Some(capture_inventory),
             verify_runner: self
                 .backend
                 .as_ref()
@@ -199,10 +200,7 @@ impl EditServices {
             config,
             &writable_dirs,
             lock_diagnostics,
-            Some(|root| {
-                serde_json::to_vec(&agyrs_analyze::capture_worktree_evidence(root, &|| false))
-                    .unwrap_or_default()
-            }),
+            Some(capture_inventory),
         )
         .await
     }
@@ -354,12 +352,37 @@ impl EditServices {
     }
 }
 
+fn capture_inventory(root: &Path) -> Vec<u8> {
+    serde_json::to_vec(&agyrs_analyze::capture_worktree_evidence(root, &|| false))
+        .unwrap_or_default()
+}
+
 fn worktree_snapshot_files(root: &Path) -> Option<std::collections::BTreeMap<String, String>> {
     let evidence = agyrs_analyze::capture_worktree_evidence(root, &|| false);
     (!evidence.partial).then_some(evidence.files)
 }
 
-pub(crate) fn ensure_verify_delta_snapshot_provider() {
+/// Bounded, current workspace evidence for retained diagnostic logs. Paths are matched
+/// against the inventory rather than opened based on untrusted compiler output.
+pub fn diagnostic_files(root: &Path, diagnostics: &[String]) -> Value {
+    let evidence = agyrs_analyze::capture_worktree_evidence(root, &|| false);
+    let mut files = Vec::new();
+    let normalized = diagnostics.join("\n").replace('\\', "/");
+    for (path, digest) in &evidence.files {
+        if files.len() == 8 {
+            break;
+        }
+        if normalized.contains(&format!("{path}:")) || normalized.contains(&format!("{path}(")) {
+            files.push(
+                serde_json::json!({"path":path,"sha256":digest,"change":evidence.dirty.get(path)}),
+            );
+        }
+    }
+    serde_json::json!({"head":evidence.head,"partial":evidence.partial,"files":files,
+        "dirty_count":evidence.dirty.len(),"dirty":evidence.dirty.iter().take(6).collect::<Vec<_>>()})
+}
+
+pub fn ensure_verify_delta_snapshot_provider() {
     agyrs_edits::verify_delta::register_snapshot_provider(worktree_snapshot_files);
 }
 

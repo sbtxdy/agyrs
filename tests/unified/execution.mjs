@@ -11,6 +11,100 @@ import {
   executable, options, original, edited, FULL_TOOLS_ARG, connect, editRequest, call, text, shell, until, readPids, pidAlive, createTreeFixture,
 } from './support.mjs'
 
+test('CLI records selected workspace checks only and compares an explicit current run', options, async t => {
+  const { dir, state } = await connect(t)
+  const command = 'echo "test result: ok. 3 passed; 0 failed"'
+  const env = buildIsolatedEnv(state, {
+    AGYRS_VERIFY_COMMANDS: JSON.stringify({ [dir]: [command] }),
+    AGYRS_SESSION_ID: 'cli-auto-record',
+  })
+  const run = (...args) => {
+    const result = spawnSync(executable, args, { cwd: dir, env, encoding: 'utf8', windowsHide: true, timeout: 10000 })
+    assert.equal(result.status, 0, result.stderr)
+    return JSON.parse(result.stdout)
+  }
+  const first = run('exec', '--command', command)
+  assert.equal(first.verify_record.status, 'passed')
+  assert.equal(run('exec', '--command', 'echo other').verify_record, undefined)
+  assert.equal(run('exec', JSON.stringify({ command, verify_record: false })).verify_record, undefined)
+  const second = run('exec', '--verify-record', '--command', command)
+  run('exec', '--verify-record', '--command', 'echo other')
+  const report = run('verify-delta', '--no-ipc', '--json', '--current-id', second.verify_record.current_id)
+  assert.equal(report.baseline, first.verify_record.current_id)
+  assert.equal(report.test_count, 3)
+})
+
+test('exec records once on exit across handoff, keeps log evidence and detects source drift', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
+  const request = {
+    cwd: dir, verify_record: true, command: 'node check.mjs',
+    options: { verify_compact: 'always' },
+  }
+  writeFileSync(join(dir, 'check.mjs'), [
+    'await new Promise(resolve => setTimeout(resolve, 150))',
+    'console.error("error[E0412]: cannot find type T\\n --> subject.txt:1:1")',
+    'process.exitCode = 1',
+  ].join('\n'))
+  const first = await shell(client, 'exec', request)
+  assert.equal(first.verify_record.status, 'failed')
+  const handoff = await shell(client, 'exec', { ...request, foreground_wait_ms: 1 })
+  assert.equal(handoff.verify_record.status, 'pending')
+  for (let i = 0; i < 2; i++) {
+    const done = await shell(client, 'job_wait', { job_id: handoff.job_id })
+    assert.deepEqual(done.verify_record, { current_id: handoff.verify_record.current_id, status: 'failed' })
+  }
+  const delta = await call(client, 'verify_delta', { cwd: dir, current_id: handoff.verify_record.current_id })
+  assert.equal(delta.structuredContent.baseline, first.verify_record.current_id)
+  assert.equal(delta.structuredContent.summary.existing, 1)
+  const read = () => shell(client, 'log_read', { log_id: first.log_id, failure_context: true })
+  const before = await read()
+  assert.match(before.failure_context.errors[0], /E0412/)
+  assert.match(before.failure_context.rerun, /node check/)
+  writeFileSync(join(dir, 'subject.txt'), 'external')
+  assert.equal((await read()).failure_context.verification.state, 'stale')
+})
+
+test('job_wait any/all counts exits only and never treats a missing job as completed', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
+  const start = command => shell(client, 'job_start', { cwd: dir, command })
+  const one = await start('exit 3')
+  const two = await start('node -e "setTimeout(() => {}, 1000)"')
+  const job_ids = [one.job_id, two.job_id, 'job-gone']
+  const any = await shell(client, 'job_wait', { job_ids, mode: 'any', wait_ms: 5000 })
+  assert.equal(any.condition_met, true)
+  assert.equal(any.jobs[0].exit_code, 3)
+  assert.equal(any.jobs[2].status_known, false)
+  assert.equal(any.complete, false)
+  const all = await shell(client, 'job_wait', { job_ids, mode: 'all', wait_ms: 5000 })
+  assert.equal(all.jobs[1].exit_code, 0)
+  assert.equal(all.condition_met, false)
+  assert.equal(all.complete, false)
+  assert.equal((await shell(client, 'job_wait', { job_ids: job_ids.slice(0, 2), mode: 'all' })).complete, true)
+  assert.ok((await call(client, 'job_wait', { job_ids: [one.job_id, one.job_id] })).isError)
+})
+
+test('exec_batch resumes only unstarted nodes after a handoff with captured dependencies', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
+  const commands = [
+    { id: 'fast', command: 'echo fast >> calls.txt' },
+    { id: 'slow', command: 'node -e "setTimeout(() => console.log(42), 950)"' },
+    { id: 'consumer', after: ['slow'], command: 'echo "$OUT_slow" >> calls.txt' },
+    { finally: true, command: 'echo final >> calls.txt' },
+  ]
+  const first = await shell(client, 'exec_batch', { commands, cwd: dir, foreground_wait_ms: 500 })
+  assert.ok(first.resume_id)
+  assert.equal(first.results[2].reason, 'waiting_upstream')
+  assert.equal(first.results[3].reason, 'finalizer_pending')
+  const resume = { commands, cwd: dir, resume_id: first.resume_id }
+  const tampered = [...commands, { command: 'echo forged >> calls.txt' }]
+  assert.ok((await call(client, 'exec_batch', { ...resume, commands: tampered })).isError)
+  await shell(client, 'job_wait', { job_id: first.results[1].job_id, wait_ms: 5000 })
+  const second = await shell(client, 'exec_batch', resume)
+  assert.equal(second.ok, true, JSON.stringify(second))
+  assert.ok((await call(client, 'exec_batch', resume)).isError)
+  assert.deepEqual(readFileSync(join(dir, 'calls.txt'), 'utf8').trim().split(/\s+/), ['fast', '42', 'final'])
+})
+
 test('foreground handoff pages both Chinese output streams through the final error', options, async t => {
   const { client, dir } = await connect(t, FULL_TOOLS_ARG)
   const stdout = '标准输出😀\n'.repeat(19)

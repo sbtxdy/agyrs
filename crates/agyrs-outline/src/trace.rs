@@ -15,6 +15,8 @@ fn identifier(mut node: Node<'_>) -> Option<Node<'_>> {
             | "property_identifier"
             | "type_identifier"
             | "private_property_identifier"
+            | "function_name"
+            | "command_name"
             | "name"
             | "constant" => return Some(node),
             "field_expression" | "selector_expression" | "field_access" => {
@@ -72,6 +74,7 @@ fn is_function(kind: &str) -> bool {
             | "func_literal"
             | "function_item"
             | "function_definition"
+            | "function_statement"
             | "function_declaration"
             | "method_definition"
             | "method_declaration"
@@ -84,6 +87,11 @@ fn is_function(kind: &str) -> bool {
 }
 
 fn function_name(node: Node<'_>) -> Option<Node<'_>> {
+    if node.kind() == "function_statement" {
+        return node
+            .named_children(&mut node.walk())
+            .find(|child| child.kind() == "function_name");
+    }
     let parent = node.parent()?;
     let target = match parent.kind() {
         "variable_declarator" => parent.child_by_field_name("name"),
@@ -101,6 +109,9 @@ fn call_site(node: Node<'_>, source: &str) -> Option<CallSite> {
     let line = node.start_position().row + 1;
     let mut dispatch = CallDispatch::Direct;
     let mut target = match node.kind() {
+        "command" => node
+            .child_by_field_name("command_name")
+            .filter(|token| token.named_child_count() == 0),
         "macro_invocation" => {
             dispatch = CallDispatch::Macro;
             node.child_by_field_name("macro")
@@ -153,21 +164,54 @@ fn call_site(node: Node<'_>, source: &str) -> Option<CallSite> {
         name,
         qualifier,
         line,
+        byte_column0: node.start_position().column,
         dispatch,
     })
 }
 
+fn local_scope(node: Node<'_>) -> Option<std::ops::Range<(usize, usize)>> {
+    let declaration = node.parent()?;
+    let block = match declaration.kind() {
+        "let_declaration" => declaration.parent()?,
+        "variable_declarator" => declaration.parent()?.parent()?,
+        _ => return None,
+    };
+    if !matches!(block.kind(), "block" | "statement_block") {
+        return None;
+    }
+    let start = declaration.end_position();
+    let end = block.end_position();
+    Some((start.row + 1, start.column)..(end.row + 1, end.column))
+}
+
 pub(crate) fn extract(path: &Path, source: &str) -> Option<CallGraphFile> {
+    extract_with_imports(path, source, None)
+}
+
+pub(crate) fn extract_with_imports(
+    path: &Path,
+    source: &str,
+    imports: Option<&mut Vec<agyrs_core::ImportedModule>>,
+) -> Option<CallGraphFile> {
     let language = detect_file_lang(path)?;
     if !language.is_executable_code() || source.len() > MAX_AST_ANALYSIS_BYTES {
         return None;
     }
     let tree = parse_tree_for_lang(language, source)?;
+    if let Some(imports) = imports
+        && crate::ts::imports::source_may_have_imports(language, source)
+    {
+        *imports = crate::ts::imports::collect_imports_from_root(
+            language,
+            tree.root_node(),
+            source.as_bytes(),
+        );
+    }
     let mut file = CallGraphFile {
         partial: tree.root_node().has_error(),
         ..Default::default()
     };
-    let mut enclosing: Vec<(usize, usize)> = Vec::new();
+    let mut enclosing: Vec<(usize, Option<usize>)> = Vec::new();
     let mut entries = 0;
     walk_tree_preorder(tree.root_node(), |node| {
         if entries >= MAX_ENTRIES {
@@ -184,25 +228,26 @@ pub(crate) fn extract(path: &Path, source: &str) -> Option<CallGraphFile> {
             enclosing.pop();
         }
         if is_function(node.kind()) {
-            let Some(token) = function_name(node) else {
+            let Some((token, name)) =
+                function_name(node).and_then(|token| Some((token, name(token, source)?)))
+            else {
                 file.partial = true;
-                return WalkControl::SkipChildren;
-            };
-            let Some(name) = name(token, source) else {
-                file.partial = true;
-                return WalkControl::SkipChildren;
+                // Ignore anonymous calls but retain nested *named* closures and their scopes.
+                enclosing.push((node.end_byte(), None));
+                return WalkControl::Continue;
             };
             let pos = token.start_position();
-            enclosing.push((node.end_byte(), file.functions.len()));
+            enclosing.push((node.end_byte(), Some(file.functions.len())));
             file.functions.push(CallFunction {
                 name,
                 owner: owner(node, source),
                 line: pos.row + 1,
                 byte_column0: pos.column,
+                local_scope: local_scope(node),
                 calls: Vec::new(),
             });
             entries += 1;
-        } else if let Some(&(_, index)) = enclosing.last()
+        } else if let Some(&(_, Some(index))) = enclosing.last()
             && let Some(site) = call_site(node, source)
         {
             file.functions[index].calls.push(site);
@@ -287,6 +332,7 @@ mod tests {
             ("demo.cs", "class Main { void root() { next(); } }"),
             ("demo.php", "<?php function root() { next(); }"),
             ("demo.rb", "def root\n  next_fn()\nend"),
+            ("demo.ps1", "function root { next-function }"),
         ] {
             let file = extract(Path::new(path), source).unwrap();
             assert_eq!(file.functions.len(), 1, "{path}: {file:?}");

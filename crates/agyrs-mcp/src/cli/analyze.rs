@@ -43,6 +43,8 @@ struct AnalyzeCliArgs {
     query: Option<String>,
     #[arg(long)]
     since_rev: Option<String>,
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_parser = super::options::parse_cli_bool)]
+    history_impact: Option<bool>,
     #[command(flatten)]
     path_flags: PathFlagsArgs,
     #[command(flatten)]
@@ -106,6 +108,7 @@ fn parse_analyze_cli(args: &[String]) -> Result<Option<ParsedAnalyzeCli>, CliOut
     let mut overrides = Map::new();
     insert_opt(&mut overrides, "query", cli.query);
     insert_opt(&mut overrides, "since_rev", cli.since_rev);
+    insert_opt(&mut overrides, "history_impact", cli.history_impact);
     cli.git.insert_into_payload(&mut overrides);
     insert_opt(
         &mut overrides,

@@ -6,6 +6,7 @@ mod git_drift;
 mod payload;
 mod policy;
 mod reads;
+mod warm;
 pub use policy::publish_hook_policy;
 pub(crate) use reads::read_slices;
 
@@ -97,6 +98,8 @@ struct PendingHookState {
     target_path: PathBuf,
     conversation_id: Option<String>,
     before_snapshot: ExternalBeforeSnapshot,
+    #[serde(default)]
+    before_revision: Option<String>,
     before_syntax_issues: Option<Vec<SyntaxIssue>>,
     before_exported_sigs: Option<Vec<(String, String)>>,
 }
@@ -104,6 +107,8 @@ struct PendingHookState {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct NoticeQueue {
     lines: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warm: Vec<warm::Pending>,
 }
 
 fn resolve_safe_hook_state_dir(
@@ -288,7 +293,15 @@ fn lock_notice_queue(state_dir: &Path) -> std::io::Result<fs::File> {
     Ok(file)
 }
 
-fn append_notice_line(state_dir: &Path, conv_hash: &str, line: String) {
+fn append_notice(
+    state_dir: &Path,
+    conv_hash: &str,
+    line: Option<String>,
+    warm: Option<warm::Pending>,
+) {
+    if line.is_none() && warm.is_none() {
+        return;
+    }
     let _guard = match lock_notice_queue(state_dir) {
         Ok(guard) => guard,
         Err(err) => {
@@ -301,32 +314,35 @@ fn append_notice_line(state_dir: &Path, conv_hash: &str, line: String) {
         .ok()
         .and_then(|raw| serde_json::from_str::<NoticeQueue>(&raw).ok())
         .unwrap_or_default();
-    let clamped = clamp_notice_line(&line);
-    if !queue.lines.contains(&clamped) {
+    if let Some(clamped) = line.map(|line| clamp_notice_line(&line))
+        && !queue.lines.contains(&clamped)
+    {
         if queue.lines.len() >= MAX_NOTICE_LINES {
             queue.lines.remove(0);
         }
         queue.lines.push(clamped);
+    }
+    if let Some(pending) = warm {
+        pending.enqueue(&mut queue.warm);
     }
     if let Err(err) = write_json_atomic(&path, &queue) {
         log_hook_failure("write notice queue", &path, &err);
     }
 }
 
-fn drain_notices(state_dir: &Path, conv_hash: &str) -> Vec<String> {
+fn drain_notices(state_dir: &Path, conv_hash: &str) -> NoticeQueue {
     if !state_dir.is_dir() {
-        return Vec::new();
+        return NoticeQueue::default();
     }
     let _guard = match lock_notice_queue(state_dir) {
         Ok(guard) => guard,
         Err(err) => {
             log_hook_failure("lock notice queue", state_dir, &err);
-            return Vec::new();
+            return NoticeQueue::default();
         }
     };
     consume_file_atomic(&state_dir.join(format!("notice-{conv_hash}.json")))
         .and_then(|raw| serde_json::from_str::<NoticeQueue>(&raw).ok())
-        .map(|q| q.lines)
         .unwrap_or_default()
 }
 
@@ -442,6 +458,7 @@ fn capture_pending(ctx: &payload::ResolvedHookContext) -> Result<PendingHookStat
         target_path: abs_target,
         conversation_id: ctx.conversation_id.clone(),
         before_snapshot,
+        before_revision: baseline.revision,
         before_syntax_issues: baseline.issues,
         before_exported_sigs: baseline.exported_sigs,
     })
@@ -529,12 +546,7 @@ fn scoped_notice_hash(root: &Path, conversation: Option<&str>) -> String {
     ))
 }
 
-async fn finalize_pending_post_edit(
-    dir: &Path,
-    conv_override: Option<&str>,
-    pending: PendingHookState,
-    ipc_dir: Option<&Path>,
-) {
+fn finalize_pending_post_edit(dir: &Path, conv_override: Option<&str>, pending: PendingHookState) {
     let eff_conv = conv_override.or(pending.conversation_id.as_deref());
     if let Err(err) = commit_external_after_snapshot(
         &pending.ws_root,
@@ -544,54 +556,21 @@ async fn finalize_pending_post_edit(
     ) {
         log_hook_failure("commit external checkpoint", &pending.target_path, &err);
     }
-    publish_post_edit_notice(dir, eff_conv, &pending, ipc_dir).await;
+    publish_post_edit_notice(dir, eff_conv, &pending);
 }
 
-async fn publish_post_edit_notice(
-    dir: &Path,
-    eff_conv: Option<&str>,
-    pending: &PendingHookState,
-    ipc_dir: Option<&Path>,
-) {
+fn publish_post_edit_notice(dir: &Path, eff_conv: Option<&str>, pending: &PendingHookState) {
     let conv_hash = scoped_notice_hash(&pending.ws_root, eff_conv);
     let notice = evaluate_post_edit_notice(
         &pending.ws_root,
         &pending.target_path,
         pending.before_syntax_issues.as_deref(),
         pending.before_exported_sigs.as_deref(),
+        pending.before_revision.as_deref(),
     );
     let Some(notice) = notice else { return };
-    append_notice_line(dir, &conv_hash, notice.message);
-    let (Some(rev), Some(session)) = (notice.changed_rev, eff_conv) else {
-        return;
-    };
-    if agyrs_lsp::is_lsp_disabled() || crate::ipc::ipc_disabled_by_env() {
-        return;
-    }
-    let args = serde_json::Map::from_iter([
-        ("action".into(), json!("hook_diagnostics")),
-        ("path".into(), json!(pending.target_path)),
-        ("hook_session".into(), json!(short_str_hash(session))),
-        ("hook_rev".into(), json!(rev)),
-    ]);
-    let request = crate::ipc::client::try_forward_tool_in_dir(
-        "lsp_status",
-        &args,
-        &pending.ws_root,
-        1024,
-        1,
-        ipc_dir,
-    );
-    if let Ok(Some(out)) = tokio::time::timeout(Duration::from_millis(500), request).await
-        && !out.is_error
-        && out.text.starts_with("[warm LSP]")
-    {
-        append_notice_line(
-            dir,
-            &conv_hash,
-            out.text.split_whitespace().collect::<Vec<_>>().join(" "),
-        );
-    }
+    let warm = eff_conv.and_then(|_| warm::Pending::new(pending, notice.changed_rev));
+    append_notice(dir, &conv_hash, notice.message, warm);
 }
 
 pub(crate) async fn run_hook_post_tool_with(
@@ -636,13 +615,7 @@ pub(crate) async fn run_hook_post_tool_with(
                 &ctx.target_path,
             )
         {
-            finalize_pending_post_edit(
-                dir,
-                ctx.conversation_id.as_deref(),
-                pending,
-                ipc_dir_override,
-            )
-            .await;
+            finalize_pending_post_edit(dir, ctx.conversation_id.as_deref(), pending);
         }
         return "{}".to_string();
     }
@@ -657,13 +630,7 @@ pub(crate) async fn run_hook_post_tool_with(
         if let Some(dir) = resolve_safe_hook_state_dir(Some(&ctx.ws_root), state_dir_override)
             && let Some(pending) = consume_truncated_pending(&dir, &ctx)
         {
-            finalize_pending_post_edit(
-                &dir,
-                ctx.conversation_id.as_deref(),
-                pending,
-                ipc_dir_override,
-            )
-            .await;
+            finalize_pending_post_edit(&dir, ctx.conversation_id.as_deref(), pending);
         }
     }
     "{}".to_string()
@@ -790,17 +757,23 @@ pub(crate) async fn run_hook_pre_invocation_with(
     }
 
     let mut notices = Vec::new();
+    let mut checks = Vec::new();
     for root in &ws_roots {
-        notices.extend(drain_notices(
-            &state_dir,
-            &scoped_notice_hash(root, conv_id.as_deref()),
-        ));
+        let queue = drain_notices(&state_dir, &scoped_notice_hash(root, conv_id.as_deref()));
+        notices.extend(queue.lines);
+        checks.extend(
+            queue
+                .warm
+                .into_iter()
+                .map(|pending| (root.clone(), pending)),
+        );
         if notices.len() >= MAX_NOTICE_LINES {
             notices.truncate(MAX_NOTICE_LINES);
             break;
         }
     }
     if let Some(session) = conv_id.as_deref() {
+        warm::collect(checks, session, ipc_dir_override, &mut notices).await;
         reads::collect_changes(&state_dir, &ws_roots, session, &mut notices);
     }
 
@@ -901,13 +874,13 @@ mod tests {
                 let (dir, ready) = (&sb.0, &ready);
                 scope.spawn(move || {
                     ready.wait();
-                    append_notice_line(dir, "race", index.to_string());
+                    append_notice(dir, "race", Some(index.to_string()), None);
                 });
             }
             ready.wait();
-            drain_notices(&sb.0, "race")
+            drain_notices(&sb.0, "race").lines
         });
-        seen.extend(drain_notices(&sb.0, "race"));
+        seen.extend(drain_notices(&sb.0, "race").lines);
         seen.sort();
         assert_eq!(
             seen,
@@ -915,7 +888,7 @@ mod tests {
                 .map(|i| i.to_string())
                 .collect::<Vec<_>>()
         );
-        assert!(drain_notices(&sb.0, "race").is_empty());
+        assert!(drain_notices(&sb.0, "race").lines.is_empty());
     }
 
     #[test]

@@ -388,7 +388,11 @@ pub(crate) fn assemble_completed_result(
     let mut deferred_log = None;
     if !one_shot && !ctx.shutdown_cancelled {
         let omit_passing = ctx.omit_passing_output() && outcome.is_clean_success();
-        if omit_passing {
+        if omit_passing
+            || (ctx.req.verify_record == Some(true)
+                && ctx.fg_opts.reachable_exits.log_read
+                && !outcome.is_clean_success())
+        {
             unread_streams = captured_streams(handle);
             clipped_starts = (None, None);
         }

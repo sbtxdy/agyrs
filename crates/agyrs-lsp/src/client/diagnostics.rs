@@ -3,11 +3,60 @@ use crate::client_ready::{self, ProgressSettle, PublishedDiagWait, indexing_time
 use crate::diag_parse::{merge_and_dedup_diagnostics, parse_diagnostics_for_file};
 use crate::transport::PublishedUriDiagnostics;
 use crate::types::{LspDiagnostic, LspError};
+use agyrs_core::encoding::normalize_crlf_cow;
+use agyrs_core::rev::content_rev;
 use serde_json::json;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+fn fingerprint(item: &LspDiagnostic) -> u64 {
+    // Moving an existing diagnostic down a few lines is not a new error.
+    let mut state = DefaultHasher::new();
+    (item.severity, &item.source, &item.code, &item.message).hash(&mut state);
+    state.finish()
+}
+
 impl LspClient {
+    /// The edit hook holds the document lease through the query. A second edit
+    /// cannot advance the server's document while a reply for this revision is in flight.
+    pub(crate) async fn diagnostics_for_revision(
+        &self,
+        path: &Path,
+        rev: &str,
+        before: Option<&str>,
+        timeout: Duration,
+    ) -> Option<Vec<LspDiagnostic>> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let _guard = self.doc_sync_lock.lock().await;
+        let (synced, others_changed) = self
+            .sync_target_and_other_open_docs_inner(path)
+            .await
+            .ok()?;
+        if rev != content_rev(&normalize_crlf_cow(&synced.raw_content)) {
+            return None;
+        }
+        let prior = self
+            .open_docs
+            .lock()
+            .get(&super::open_doc_key(&synced.path))?
+            .diagnostic_baseline
+            .as_ref()
+            .filter(|(known, _)| before == Some(known.as_str()))
+            .map(|(_, hashes)| std::sync::Arc::clone(hashes));
+        let mut items = self
+            .query_synced_diagnostics(&synced, others_changed, true, deadline, timeout)
+            .await
+            .ok()?;
+        items.sort_by_cached_key(|item| {
+            let known = prior
+                .as_ref()
+                .is_some_and(|hashes| hashes.contains(&fingerprint(item)));
+            (item.severity, known)
+        });
+        Some(items)
+    }
+
     pub async fn diagnostics(
         &self,
         path: &Path,
@@ -116,6 +165,35 @@ impl LspClient {
     }
 
     async fn query_synced_diagnostics(
+        &self,
+        synced: &SyncedDoc,
+        workspace_mutated: bool,
+        ready: bool,
+        deadline: tokio::time::Instant,
+        timeout: Duration,
+    ) -> Result<Vec<LspDiagnostic>, LspError> {
+        let items = self
+            .fetch_diagnostics(synced, workspace_mutated, ready, deadline, timeout)
+            .await?;
+        let baseline = (items.len() <= 256).then(|| {
+            (
+                content_rev(&normalize_crlf_cow(&synced.raw_content)),
+                items.iter().map(fingerprint).collect(),
+            )
+        });
+        if let Some(doc) = self
+            .open_docs
+            .lock()
+            .get_mut(&super::open_doc_key(&synced.path))
+            && doc.uri == synced.uri
+            && doc.version == synced.version
+        {
+            doc.diagnostic_baseline = baseline;
+        }
+        Ok(items)
+    }
+
+    async fn fetch_diagnostics(
         &self,
         synced: &SyncedDoc,
         workspace_mutated: bool,

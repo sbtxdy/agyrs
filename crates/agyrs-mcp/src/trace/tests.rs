@@ -50,7 +50,7 @@ impl Fixture {
         )
         .unwrap();
         request
-            .run(roots, Arc::new(TreeSitterAstAnalyzer), None, manager)
+            .run(roots, Arc::new(TreeSitterAstAnalyzer), None, manager, None)
             .await
             .unwrap()
             .text

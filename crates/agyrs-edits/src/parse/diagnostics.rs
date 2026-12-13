@@ -8,6 +8,9 @@ pub const TOP_LEVEL_KEYS: &[&str] = &[
     "cwd",
     "edits",
     "dry_run",
+    "plan_id",
+    "preview_format",
+    "auto_mark",
     "best_effort",
     "show_diff",
     "format",
@@ -32,7 +35,13 @@ pub(crate) const TOP_LEVEL_FOLDED_HINTS: &[(&str, &str)] =
 
 pub const VERIFY_SPEC_KEYS: &[&str] = &["command", "cwd", "timeout_ms"];
 
-pub const AST_EDIT_KEYS: &[&str] = &["language", "pattern", "replacement"];
+pub const AST_EDIT_KEYS: &[&str] = &[
+    "language",
+    "pattern",
+    "replacement",
+    "match_id",
+    "expected_matches",
+];
 
 pub(crate) const VERIFY_SPEC_FOLDED_HINTS: &[(&str, &str)] = &[("timeoutsec", "timeout_ms")];
 
@@ -69,6 +78,8 @@ pub const EDIT_ENTRY_KEYS: &[&str] = with_hunk_keys!(
     "replace_symbol",
     "insert_symbol",
     "delete_symbol",
+    "symbol_edits",
+    "config_path",
 );
 
 const HUNK_ALIAS_FOLDED_HINTS: &[(&str, &str)] = &[

@@ -46,6 +46,9 @@ async fn structural_ranges_captures_and_paging_bind_the_same_normalized_source()
     let start = source.find("pair(猫").unwrap();
     assert_eq!(first[0]["path"], "main.js");
     assert_eq!(first[0]["rev"], content_rev(source));
+    let id =
+        agyrs_core::structural::match_id(&content_rev(source), start..start + "pair(猫, 猫)".len());
+    assert_eq!(first[0]["match_id"], id);
     assert_eq!(
         first[0]["range"],
         json!([start, start + "pair(猫, 猫)".len()])
@@ -66,6 +69,31 @@ async fn structural_ranges_captures_and_paging_bind_the_same_normalized_source()
         "{}",
         stale.text
     );
+}
+
+#[tokio::test]
+async fn ordered_parallel_ast_pages_match_repeated_scans() {
+    let root = TempWorkspace::new("ast-parallel");
+    for i in (0..13).rev() {
+        root.write_file(&format!("{i:02}.js"), &format!("pair ({i}, {i});\n"));
+    }
+    root.write_file("ignored.js", "other(1);\n");
+    let args =
+        json!({"queries":[{"type":"ast","language":"js","pattern":"pair($X,$X)","max_results":3}]});
+    for _ in 0..2 {
+        let mut page = args.clone();
+        let mut all = Vec::new();
+        for _ in 0..5 {
+            let out = run(&root, page).await;
+            all.extend(rows(&out));
+            page = out.structured_content.unwrap()["cursor"]["arguments"].clone();
+        }
+        assert!(page.is_null());
+        assert_eq!(all.len(), 13);
+        for (index, hit) in all.iter().enumerate() {
+            assert_eq!(hit["path"], format!("{index:02}.js"));
+        }
+    }
 }
 
 #[tokio::test]

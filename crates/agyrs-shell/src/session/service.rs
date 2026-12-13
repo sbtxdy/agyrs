@@ -1,6 +1,8 @@
 //! Top-level session execution service unifying `exec`, `job_start` (with optional `ready`),
 //! `exec_batch`, one-shot CLI execution, and deterministic session shutdown.
 
+mod jobs;
+
 pub(crate) use crate::session::validate::validate_execute_request_with_cache;
 pub use crate::session::validate::{
     ExecuteRequest, JobStartReady, OneShotExecInput, validate_execute_request,
@@ -8,11 +10,7 @@ pub use crate::session::validate::{
 
 use crate::audit::AuditRecord;
 use crate::exec::{Heartbeat, KillReason, LaunchRequest, ProcessHandle, StopResult};
-use crate::jobs::{
-    AuditTarget, JobListRequest, JobMode, JobRegistration, JobRegistry, PreparedRead,
-    ReadJobRequest, StopJobRequest, StopJobsRequest, list_job_summaries, prepare_read,
-    read_prepared_job, stop_job, stop_jobs,
-};
+use crate::jobs::{AuditTarget, JobMode, JobRegistration, JobRegistry};
 use crate::output::{BuildOutputCompactor, RawByteTap, maybe_spawn_auto_spill_gc};
 use crate::session::admission::{
     AdmissionOutcome, AdmissionRequest, AdmittedLaunch, StaticWorkspaceProvider, WorkspaceProvider,
@@ -200,6 +198,7 @@ impl Default for ExecutionServiceConfig {
 /// Session-scoped execution orchestrator owning the foreground FIFO gate, job/log registry,
 /// workspace provider, and shutdown lifecycle.
 pub struct ExecutionService {
+    pub(super) pending_batches: super::batch::PendingBatches,
     host: OnceLock<HostProfile>,
     pub(super) verify_slots: FifoSemaphore,
     pub(super) verify_in_flight: AtomicUsize,
@@ -266,6 +265,7 @@ impl ExecutionService {
             .reachable_exits
             .unwrap_or_else(|| ReachableExits::from_one_shot(cfg.one_shot));
         Arc::new(Self {
+            pending_batches: Default::default(),
             host: HostProfile::environment_override()
                 .map(OnceLock::from)
                 .unwrap_or_default(),
@@ -304,47 +304,6 @@ impl ExecutionService {
     /// Session shutdown cancellation token.
     pub fn shutdown_token(&self) -> CancellationToken {
         self.shutdown.clone()
-    }
-
-    /// Upfront validation and regex precompilation for `log_read` / `job_wait` against this session.
-    pub fn prepare_read(&self, req: &ReadJobRequest) -> Result<PreparedRead, String> {
-        prepare_read(req, &self.jobs)
-    }
-
-    /// Execute a previously validated `log_read` / `job_wait` request against this session's jobs/logs.
-    pub async fn read_prepared(
-        &self,
-        req: &ReadJobRequest,
-        prepared: PreparedRead,
-        cancel: CancellationToken,
-        heartbeat: Option<&dyn Heartbeat>,
-        compact_screen_budget: Option<usize>,
-    ) -> Value {
-        read_prepared_job(
-            req,
-            &self.jobs,
-            prepared,
-            cancel,
-            heartbeat,
-            compact_screen_budget,
-            self.output_compactor.as_deref(),
-        )
-        .await
-    }
-
-    /// `job_list` query against this session's jobs and retained foreground logs.
-    pub fn list_jobs(&self, req: &JobListRequest, compact_screen_budget: Option<usize>) -> Value {
-        list_job_summaries(&self.jobs, req, compact_screen_budget)
-    }
-
-    /// Stop one job's owned process tree in this session.
-    pub async fn stop_job(&self, req: &StopJobRequest) -> Value {
-        stop_job(req, &self.jobs).await
-    }
-
-    /// Stop 1–16 jobs concurrently in this session.
-    pub async fn stop_jobs(&self, req: &StopJobsRequest) -> Value {
-        stop_jobs(req, &self.jobs).await
     }
 
     /// Number of currently running foreground handles not yet handed off or settled.
@@ -459,7 +418,7 @@ impl ExecutionService {
                     .map_err(|error| format!("commands[{index}]: {error}"))?;
             }
         }
-        Ok(run_batch_with_ctx(
+        run_batch_with_ctx(
             self,
             &req,
             &items,
@@ -470,7 +429,7 @@ impl ExecutionService {
                 allow_roots,
             },
         )
-        .await)
+        .await
     }
 
     pub(crate) async fn execute_batch_item(

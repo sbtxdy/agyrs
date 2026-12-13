@@ -89,6 +89,24 @@ fn match_python_string_prefix(bytes: &[u8], i: usize) -> Option<usize> {
 pub(super) fn mask_non_code_lines(file: &Path, lines: &[&str], limit: usize) -> Vec<String> {
     use FileLang as L;
     let lang = detect_file_lang(file);
+    if lang == Some(L::PowerShell) {
+        use agyrs_core::AstAnalyzer;
+        let source = lines.join("\n");
+        let mut masked: Vec<_> = lines
+            .iter()
+            .take(limit)
+            .map(|line| line.to_string())
+            .collect();
+        for span in agyrs_outline::TreeSitterAstAnalyzer.extract_noise_spans(file, &source) {
+            if let Some(line) = masked.get_mut(span.line - 1) {
+                line.replace_range(
+                    span.start_byte..span.end_byte,
+                    &" ".repeat(span.end_byte - span.start_byte),
+                );
+            }
+        }
+        return masked;
+    }
     let hash_only = matches!(
         lang,
         Some(

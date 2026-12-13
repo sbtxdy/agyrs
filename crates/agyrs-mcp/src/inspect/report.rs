@@ -1,5 +1,6 @@
-use super::{Context, Target, display_rel_path, inspection, read_text_for_lsp};
+use super::{Context, Mode, Target, display_rel_path, inspection, read_text_for_lsp};
 use crate::lsp_pos::{call_tokens, masked_source, outline_short_member as short_name};
+use agyrs_analyze::inspection::SiteKind;
 use agyrs_core::OutlineSymbol;
 use agyrs_core::budget::fit_sections;
 use agyrs_core::encoding::normalize_crlf_cow;
@@ -13,6 +14,7 @@ use std::time::Instant;
 struct Definition {
     path: PathBuf,
     line: usize,
+    free: bool,
     revision: String,
     section: String,
 }
@@ -49,6 +51,11 @@ fn function_like(sym: &OutlineSymbol) -> bool {
         sym.kind.as_str(),
         "fn" | "func" | "function" | "method" | "def" | "test" | "constructor" | "lambda"
     )
+}
+
+pub(super) fn hint_range(symbols: &[OutlineSymbol], line: usize) -> (usize, usize) {
+    enclosing(symbols, line, &function_like)
+        .map_or((line, line), |symbol| (symbol.start_line, symbol.end_line))
 }
 
 impl Context {
@@ -105,9 +112,12 @@ impl Context {
         let source = read_text_for_lsp(&path)
             .map_err(|_| "[partial] Cannot read current definition; retry.".to_string())?;
         let symbols = self.analyzer.extract_symbols_from_str(&path, &source);
+        let declaration =
+            |sym: &OutlineSymbol| line == sym.decl_line_or_start() || line == sym.start_line;
         let sym = enclosing(&symbols, line, &|sym| {
-            line == sym.decl_line_or_start() || line == sym.start_line
-        });
+            declaration(sym) && short_name(&sym.name) == short_name(&target.symbol)
+        })
+        .or_else(|| enclosing(&symbols, line, &declaration));
         if path != target.path {
             let name = short_name(&target.symbol);
             let declaration_matches = sym.is_some_and(|sym| short_name(&sym.name) == name);
@@ -141,6 +151,10 @@ impl Context {
             ""
         };
         Ok(Definition {
+            free: path.extension().is_some_and(|ext| ext == "rs")
+                && symbols
+                    .iter()
+                    .any(|item| item.kind == "fn" && item.decl_line_or_start() == decl),
             path,
             line: decl,
             section: format!(
@@ -157,7 +171,11 @@ impl Context {
         references: Option<Vec<InspectionSite>>,
     ) -> Result<String, String> {
         let max_sites = self.limit.saturating_mul(10).min(500);
-        let mut by_file = BTreeMap::<PathBuf, Vec<(usize, Option<InspectionSite>)>>::new();
+        enum Evidence {
+            Semantic(InspectionSite),
+            Static(SiteKind, String),
+        }
+        let mut by_file = BTreeMap::<PathBuf, Vec<(usize, Evidence)>>::new();
         let mut partial;
         let label = if let Some(sites) = references {
             partial = sites.len() > max_sites;
@@ -165,7 +183,7 @@ impl Context {
                 by_file
                     .entry(site.path.clone())
                     .or_default()
-                    .push((site.line, Some(site)));
+                    .push((site.line, Evidence::Semantic(site)));
             }
             "[semantic] refs + [static] grouping"
         } else {
@@ -174,23 +192,26 @@ impl Context {
             };
             let root = self.root(&def.path)?;
             let rel = display_rel_path(root, &def.path);
-            let report = inspection::usage_lines(
+            let (sites, truncated) = inspection::classified_uses(
                 root,
                 &target.symbol,
-                (&rel, def.line),
+                (&rel, def.line, def.free),
                 self.analyzer.as_ref(),
                 self.config.workspace_engine,
                 self.deadline,
                 max_sites,
             )?;
-            partial = report.truncated;
-            for (path, line) in report.sites {
-                by_file.entry(path).or_default().push((line, None));
+            partial = truncated;
+            for site in sites {
+                by_file
+                    .entry(site.path)
+                    .or_default()
+                    .push((site.line, Evidence::Static(site.kind, site.snippet)));
             }
             "[static]"
         };
 
-        let mut callers = BTreeMap::<(String, usize, String), BTreeSet<usize>>::new();
+        let mut callers = BTreeMap::<(SiteKind, String, usize, String), BTreeSet<usize>>::new();
         for (path, hits) in by_file {
             self.check()?;
             if self.root(&path).is_err() {
@@ -210,32 +231,59 @@ impl Context {
                     partial = true;
                     continue;
                 };
-                let is_call = call_tokens(code).any(|(offset, name)| match &site {
-                    Some(loc) => loc.byte_column0(lines[line - 1]) == offset,
-                    None => short_name(&target.symbol) == name,
-                });
-                if !is_call {
-                    continue;
-                }
+                let kind = match site {
+                    Evidence::Semantic(loc) => {
+                        if call_tokens(code)
+                            .any(|(offset, _)| loc.byte_column0(lines[line - 1]) == offset)
+                        {
+                            SiteKind::Direct
+                        } else if definition.is_some_and(|def| def.path == path && def.line == line)
+                        {
+                            continue;
+                        } else if code.contains("=>") {
+                            SiteKind::Registration
+                        } else {
+                            SiteKind::Reference
+                        }
+                    }
+                    Evidence::Static(kind, snippet) => {
+                        if !lines[line - 1].trim().starts_with(&snippet) {
+                            partial = true;
+                            continue;
+                        }
+                        kind
+                    }
+                };
                 let (start, name) = enclosing(&symbols, line, &function_like)
-                    .map_or((1, "<module>"), |sym| {
+                    .map_or((line, "<module>"), |sym| {
                         (sym.decl_line_or_start(), sym.name.as_str())
                     });
                 callers
-                    .entry((rel.clone(), start, name.to_string()))
+                    .entry((kind, rel.clone(), start, name.to_string()))
                     .or_default()
                     .insert(line);
             }
         }
         partial |= callers.len() > self.limit;
-        let mut section = format!("{label} Callers (direct calls): {}", callers.len());
-        for ((path, line, name), lines) in callers.into_iter().take(self.limit) {
+        let direct = callers
+            .keys()
+            .filter(|(kind, ..)| *kind == SiteKind::Direct)
+            .count();
+        let mut section = format!("{label} Callers (direct calls): {direct}");
+        for ((kind, path, line, name), lines) in callers.into_iter().take(self.limit) {
             let locations = lines
                 .into_iter()
                 .map(|line| line.to_string())
                 .collect::<Vec<_>>()
                 .join(",");
-            section.push_str(&format!("\n  {path}:{line} {name} (L{locations})"));
+            if kind == SiteKind::Direct {
+                section.push_str(&format!("\n  {path}:{line} {name} (L{locations})"));
+            } else {
+                section.push_str(&format!(
+                    "\n  [{}] {path}:{line} {name} (L{locations})",
+                    kind.label()
+                ));
+            }
         }
         if partial {
             section.push_str("\n[partial] Caller scan or results limited.");
@@ -282,20 +330,40 @@ impl Context {
     pub(super) fn report(
         &self,
         target: Target,
-        result: Result<LspInspection, LspError>,
+        result: Option<Result<LspInspection, LspError>>,
     ) -> Result<String, String> {
         let mut definitions = Vec::new();
         let mut references = None;
         let mut hover = "[partial] Hover: unavailable".to_string();
         let mut implementations = "[partial] Implementations: unavailable".to_string();
+        let mut hints = "[partial] Type hints: unavailable".to_string();
         let mut status = match result {
-            Ok(info) => {
+            Some(Ok(info)) => {
                 definitions = info.definitions.ok().flatten().unwrap_or_default();
                 references = info.references.ok().flatten();
-                let mut semantic = !definitions.is_empty() || references.is_some();
+                let mut semantic = !definitions.is_empty()
+                    || references.as_ref().is_some_and(|refs| !refs.is_empty());
                 if let Ok(Some(text)) = info.hover {
                     hover = format!("[semantic] Hover: {text}");
                     semantic = true;
+                }
+                if let Ok(Some(items)) = info.type_hints {
+                    let rel = display_rel_path(&self.cwd, &target.path);
+                    let rev = content_rev(&normalize_crlf_cow(&target.source));
+                    hints = format!(
+                        "[semantic] Type hints {rel} [rev:{rev}] (line:UTF-16 column0): {}",
+                        items.len()
+                    );
+                    for item in items.iter().take(self.limit) {
+                        hints.push_str(&format!(
+                            "\n  {}:{} {}",
+                            item.line, item.character, item.label
+                        ));
+                    }
+                    if items.len() > self.limit {
+                        hints.push_str("\n[partial] Type hints limited.");
+                    }
+                    semantic |= !items.is_empty();
                 }
                 if let Ok(Some(sites)) = info.implementations {
                     implementations = if sites.is_empty() {
@@ -303,15 +371,21 @@ impl Context {
                     } else {
                         format!("[semantic] Implementations: {}", self.locations(&sites))
                     };
-                    semantic = true;
+                    semantic |= !sites.is_empty();
                 }
                 if semantic {
                     format!("[semantic] {} ({})", target.symbol, info.server)
+                } else if target.mode == Mode::Required {
+                    return Err("LSP required: no semantic evidence for this target".to_owned());
                 } else {
                     format!("[static] {} [fallback: no semantic data]", target.symbol)
                 }
             }
-            Err(err) => format!("[static] {} [fallback: {err}]", target.symbol),
+            Some(Err(err)) if target.mode == Mode::Required => {
+                return Err(format!("LSP required: {err}"));
+            }
+            Some(Err(err)) => format!("[static] {} [fallback: {err}]", target.symbol),
+            None => format!("[static] {}", target.symbol),
         };
         let definition = self.definition(&target, &definitions);
         let def = definition.as_ref().ok();
@@ -331,7 +405,14 @@ impl Context {
             return Err("[partial] Definition changed during inspection; retry.".into());
         }
         let body = definition.map_or_else(|reason| reason, |def| def.section);
-        let mut sections = vec![body, hover, implementations, callers, tests];
+        let mut sections = vec![body];
+        if target.mode != Mode::Static {
+            sections.extend([hover, implementations]);
+        }
+        if target.hint_lines.is_some() {
+            sections.push(hints);
+        }
+        sections.extend([callers, tests]);
         let bytes = self.config.inline_max_bytes;
         let size = sections.iter().map(String::len).sum::<usize>() + sections.len() + status.len();
         if size > bytes

@@ -400,6 +400,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
             Obj::new()
                 .exec_target(&fg_timeout_desc)
                 .nonempty("program", "Local .exe path or PATH name; no shell/login.")
+                .bool("verify_record", "Record check on exit.")
                 .p("args", json!({"type":"array", "items":{"type":"string"}, "description":"Literal argv for program, [] if none."}))
                 .p("options", exec_options_schema())
                 .int(
@@ -417,6 +418,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .p("commands", batch_commands)
+                .nonempty("resume_id", "Replay the original batch after exits. Only unstarted nodes run.")
                 .int(
                     "concurrency",
                     1,
@@ -460,6 +462,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
             Obj::new()
                 .nonempty("job_id", "Target job ID.")
                 .nonempty("log_id", "Retained log ID.")
+                .bool("failure_context", "Bounded errors, source and rerun evidence. ID only.")
                 .stream()
                 .offsets()
                 .p("options", log_options_schema())
@@ -474,6 +477,8 @@ fn build_base_tool_definitions() -> Vec<Value> {
             READ_ONLY_ANNOTATIONS,
             Obj::new()
                 .nonempty("job_id", "Target job ID.")
+                .p("job_ids", prop_arr(1, MAX_BATCH_COMMANDS, json!({"type":"string","minLength":1,"maxLength":128}), "Distinct IDs instead of job_id. Exit status only, with mode and wait_ms."))
+                .enm("mode", &["any", "all"], "For job_ids, wait for any or all (default) exits.")
                 .int("wait_ms", 1, MAX_JOB_WAIT_MS, wait_ms_desc)
                 .offsets()
                 .p(
@@ -486,7 +491,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                     "Include output (defaults to true unless ready is set; auto-tails on fail/timeout).",
                 )
                 .verify_compact("Compact summary and first-error context for exited build/test logs.")
-                .build_req(&["job_id"]),
+                .build(),
         ),
         tool_entry(
             "job_list",

@@ -123,6 +123,7 @@ fn push_import(
     let end_line = (raw_end_line + line_offset).max(line);
     out.push(ImportedModule {
         specifier: specifier.into(),
+        alias: None,
         kind: kind.to_string(),
         line,
         end_line,
@@ -219,7 +220,7 @@ fn join_rust_path(prefix: &str, seg: &str) -> String {
     }
 }
 
-fn expand_rust_use_tree(root: Node<'_>, src: &[u8]) -> Vec<String> {
+fn expand_rust_use_tree(root: Node<'_>, src: &[u8]) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     let mut stack: Vec<(Node<'_>, String)> = vec![(root, String::new())];
 
@@ -227,7 +228,15 @@ fn expand_rust_use_tree(root: Node<'_>, src: &[u8]) -> Vec<String> {
         match node.kind() {
             "use_as_clause" => {
                 if let Some(path) = node.child_by_field_name("path") {
-                    stack.push((path, prefix));
+                    let original = if path.kind() == "self" && !prefix.is_empty() {
+                        prefix
+                    } else {
+                        join_rust_path(&prefix, &clean_path_whitespace(node_text(path, src)))
+                    };
+                    let alias = node
+                        .child_by_field_name("alias")
+                        .map(|node| node_text(node, src).to_owned());
+                    out.push((original, alias));
                 }
             }
             "scoped_use_list" => {
@@ -252,21 +261,27 @@ fn expand_rust_use_tree(root: Node<'_>, src: &[u8]) -> Vec<String> {
                     Some(p) => join_rust_path(&prefix, &clean_path_whitespace(node_text(p, src))),
                     None => prefix,
                 };
-                out.push(if base.is_empty() {
-                    "*".to_string()
-                } else {
-                    format!("{base}::*")
-                });
+                out.push((
+                    if base.is_empty() {
+                        "*".to_string()
+                    } else {
+                        format!("{base}::*")
+                    },
+                    None,
+                ));
             }
-            "self" => out.push(if prefix.is_empty() {
-                "self".to_string()
-            } else {
-                prefix
-            }),
+            "self" => out.push((
+                if prefix.is_empty() {
+                    "self".to_string()
+                } else {
+                    prefix
+                },
+                None,
+            )),
             "identifier" | "crate" | "super" | "metavariable" | "scoped_identifier" => {
                 let full = join_rust_path(&prefix, &clean_path_whitespace(node_text(node, src)));
                 if !full.is_empty() {
-                    out.push(full);
+                    out.push((full, None));
                 }
             }
             _ => {}
@@ -471,12 +486,15 @@ fn collect_rust_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModule
                 }
                 let is_reexport = rust_has_visibility(node);
                 if let Some(arg) = node.child_by_field_name("argument") {
-                    for spec in expand_rust_use_tree(arg, src) {
+                    for (spec, alias) in expand_rust_use_tree(arg, src) {
                         if let Some(normalized) =
                             normalize_rust_inline_use(&spec, scope.inline_depth)
                         {
                             seen_specs.insert(normalized.clone());
                             push_import(out, normalized, "use", node, 0, is_reexport);
+                            if let Some(import) = out.last_mut() {
+                                import.alias = alias;
+                            }
                         }
                     }
                 }

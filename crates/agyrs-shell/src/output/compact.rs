@@ -94,6 +94,10 @@ pub struct CompactCommandInput<'a> {
 /// Optional host-injected compactor used when `options.verify_compact` is enabled.
 pub trait BuildOutputCompactor: Send + Sync {
     fn compact(&self, input: &CompactCommandInput<'_>) -> Option<String>;
+
+    fn checks(&self) -> Option<&dyn super::checks::CheckBackend> {
+        None
+    }
 }
 
 /// Stream channels and execution metadata supplied to [`compact_channels_to_budget`].
@@ -138,7 +142,10 @@ pub(super) fn coverage_note(stdout: &CapturedStream, stderr: &CapturedStream) ->
     coverage
 }
 
-fn capture_stream(ch: &OutputChannel, encoding_override: Option<StreamEncoding>) -> CapturedStream {
+pub(super) fn capture_stream(
+    ch: &OutputChannel,
+    encoding_override: Option<StreamEncoding>,
+) -> CapturedStream {
     if ch.total_bytes() == 0 {
         return CapturedStream::default();
     }

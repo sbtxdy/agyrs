@@ -38,6 +38,7 @@ fn resolves_python_go_cpp_and_jsonc() {
     let go_res = ctx.resolve(
         "cmd/app/main.go",
         &ImportedModule {
+            alias: None,
             specifier: "example.com/myrepo/pkg/service".to_string(),
             kind: "import".to_string(),
             line: 3,
@@ -54,6 +55,7 @@ fn resolves_python_go_cpp_and_jsonc() {
     let py_res = ctx.resolve(
         "app/views.py",
         &ImportedModule {
+            alias: None,
             specifier: ".models".to_string(),
             kind: "import".to_string(),
             line: 1,
@@ -70,6 +72,7 @@ fn resolves_python_go_cpp_and_jsonc() {
     let c_local = ctx.resolve(
         "src/main.c",
         &ImportedModule {
+            alias: None,
             specifier: "\"common.h\"".to_string(),
             kind: "include".to_string(),
             line: 1,
@@ -85,6 +88,7 @@ fn resolves_python_go_cpp_and_jsonc() {
     let c_sys = ctx.resolve(
         "src/main.c",
         &ImportedModule {
+            alias: None,
             specifier: "<stdio.h>".to_string(),
             kind: "include".to_string(),
             line: 2,
@@ -269,6 +273,7 @@ fn resolves_tsconfig_references_extends_and_dts_files() {
 
     let ctx = ImportResolver::build(dir.path(), known);
     let imp = |spec: &str| ImportedModule {
+        alias: None,
         specifier: spec.to_string(),
         kind: "import".to_string(),
         line: 1,
@@ -340,6 +345,7 @@ fn resolves_rust_without_sibling_hijack_and_supports_2018_nested_submodules() {
 
     let ctx = ImportResolver::build(dir.path(), known);
     let rust_use = |spec: &str| ImportedModule {
+        alias: None,
         specifier: spec.to_string(),
         kind: "use".to_string(),
         line: 1,
@@ -347,6 +353,7 @@ fn resolves_rust_without_sibling_hijack_and_supports_2018_nested_submodules() {
         is_reexport: false,
     };
     let rust_mod = |spec: &str| ImportedModule {
+        alias: None,
         specifier: spec.to_string(),
         kind: "mod".to_string(),
         line: 1,
@@ -413,6 +420,7 @@ fn resolves_python_submodule_qualified_imports_and_normalizes_externals() {
 
     let ctx = ImportResolver::build(dir.path(), known);
     let py_imp = |spec: &str| ImportedModule {
+        alias: None,
         specifier: spec.to_string(),
         kind: "import".to_string(),
         line: 1,
@@ -657,6 +665,7 @@ members = [
 
     let ctx = ImportResolver::build(dir.path(), known);
     let rust_path = |spec: &str| ImportedModule {
+        alias: None,
         specifier: spec.to_string(),
         kind: "path".to_string(),
         line: 10,
@@ -856,6 +865,7 @@ fn resolves_python_monorepo_subpackages_and_incremental_refresh() {
 
     let ctx = ImportResolver::build(dir.path(), base_files.iter().cloned().collect());
     let py_imp = |spec: &str| ImportedModule {
+        alias: None,
         specifier: spec.to_string(),
         kind: "import".to_string(),
         line: 1,
@@ -1083,6 +1093,7 @@ mod plat;
         resolver.resolve(
             "src/lib.rs",
             &ImportedModule {
+                alias: None,
                 specifier: "outer/missing".to_string(),
                 kind: "mod".to_string(),
                 line: 2,
@@ -1097,6 +1108,7 @@ mod plat;
 #[test]
 fn root_tsconfig_base_url_dot_resolves_bare_imports_without_paths() {
     let imp = |spec: &str| ImportedModule {
+        alias: None,
         specifier: spec.to_string(),
         kind: "import".to_string(),
         line: 1,

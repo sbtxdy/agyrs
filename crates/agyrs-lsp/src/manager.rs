@@ -1,3 +1,4 @@
+mod reclaim;
 mod status;
 
 use crate::client::LspClient;
@@ -86,6 +87,7 @@ impl<'a> SlotUseGuard<'a> {
 
 impl Drop for SlotUseGuard<'_> {
     fn drop(&mut self) {
+        *self.slot.last_used_at.lock() = Instant::now();
         if self.slot.in_use.fetch_sub(1, Ordering::AcqRel) == 1 {
             for client in self.manager.take_lru_victims() {
                 if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -192,7 +194,7 @@ impl ManagedSlot {
 /// Manages lazily started per-project/language LSP servers with LRU eviction and idle shutdown.
 pub struct LspManager {
     slots: Mutex<HashMap<(PathBuf, LspLanguage), Arc<ManagedSlot>>>,
-    retiring: Mutex<Vec<std::sync::Weak<LspClient>>>,
+    retiring: Arc<Mutex<Vec<std::sync::Weak<LspClient>>>>,
     tick: AtomicU64,
     shutdown_epoch: AtomicU64,
     max_servers: usize,
@@ -231,7 +233,7 @@ impl LspManager {
     pub fn with_limits(max_servers: usize, idle_timeout: Duration) -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
-            retiring: Mutex::default(),
+            retiring: Arc::default(),
             tick: AtomicU64::new(1),
             shutdown_epoch: AtomicU64::new(0),
             max_servers: max_servers.max(1),
@@ -249,7 +251,7 @@ impl LspManager {
     ) -> Self {
         Self {
             slots: Mutex::new(HashMap::new()),
-            retiring: Mutex::default(),
+            retiring: Arc::default(),
             tick: AtomicU64::new(1),
             shutdown_epoch: AtomicU64::new(0),
             max_servers: max_servers.max(1),
@@ -352,6 +354,7 @@ impl LspManager {
                 *slot.client.lock() = Some(Arc::clone(&client));
                 *slot.state.lock() = LspServerState::Ready;
                 slot.touch(self.next_tick());
+                self.schedule_idle_shutdown(&slot, &client);
                 for victim in self.take_lru_victims() {
                     victim.shutdown().await;
                 }
@@ -371,65 +374,6 @@ impl LspManager {
                 Err(err)
             }
         }
-    }
-
-    async fn evict_idle_clients(&self) {
-        let now = Instant::now();
-        let victims: Vec<Arc<LspClient>> = {
-            let map = self.slots.lock();
-            let mut out = Vec::new();
-            for slot in map.values() {
-                let expired = slot.in_use.load(Ordering::Acquire) == 0
-                    && now.saturating_duration_since(*slot.last_used_at.lock())
-                        >= self.idle_timeout;
-                if expired && let Some(client) = slot.client.lock().take() {
-                    *slot.state.lock() = LspServerState::Stopped;
-                    out.push(client);
-                }
-            }
-            out
-        };
-        for client in victims {
-            client.shutdown().await;
-        }
-    }
-
-    fn take_lru_victims(&self) -> Vec<Arc<LspClient>> {
-        let map = self.slots.lock();
-        if map.len() <= self.max_servers {
-            return Vec::new();
-        }
-        let mut active = 0usize;
-        let mut idle = Vec::new();
-        for slot in map.values() {
-            if slot
-                .client
-                .lock()
-                .as_ref()
-                .is_some_and(|client| !client.is_dead())
-            {
-                active += 1;
-                if slot.in_use.load(Ordering::Acquire) == 0 {
-                    idle.push(slot);
-                }
-            }
-        }
-        idle.sort_by_key(|slot| slot.last_used_tick.load(Ordering::Relaxed));
-        let victims: Vec<_> = idle
-            .into_iter()
-            .take(active.saturating_sub(self.max_servers))
-            .filter_map(|slot| {
-                let client = slot.client.lock().take()?;
-                *slot.state.lock() = LspServerState::Stopped;
-                Some(client)
-            })
-            .collect();
-        if !victims.is_empty() {
-            let mut retiring = self.retiring.lock();
-            retiring.retain(|client| client.strong_count() > 0);
-            retiring.extend(victims.iter().map(Arc::downgrade));
-        }
-        victims
     }
 
     /// Queries diagnostics for a single file, returning `(server_name, diagnostics)`.
@@ -622,13 +566,36 @@ impl LspManager {
         boundary_root: &Path,
         timeout: Option<Duration>,
     ) -> Result<crate::LspInspection, LspError> {
+        self.inspect_with_options(file, cursor, boundary_root, timeout, false, None)
+            .await
+    }
+
+    pub async fn inspect_with_options(
+        &self,
+        file: &Path,
+        cursor: ((u32, u32), &str),
+        boundary_root: &Path,
+        timeout: Option<Duration>,
+        warm_only: bool,
+        hint_lines: Option<(usize, usize)>,
+    ) -> Result<crate::LspInspection, LspError> {
         let lang = LspLanguage::from_path(file)
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
-        let project_root = find_project_root(file, lang, boundary_root);
-        let (client, _lease) = self
-            .get_or_start_client(&project_root, lang, start_timeout())
-            .await?;
-        client.inspect(file, cursor, query_timeout(timeout)).await
+        let (client, _lease) = if warm_only {
+            self.warm_client(file, boundary_root)
+                .ok_or_else(|| LspError::Protocol {
+                    method: "inspect".into(),
+                    message: "no ready LSP for this project".into(),
+                })?
+        } else {
+            let project_root = find_project_root(file, lang, boundary_root);
+            let start = start_timeout();
+            self.get_or_start_client(&project_root, lang, start.min(timeout.unwrap_or(start)))
+                .await?
+        };
+        client
+            .inspect(file, cursor, query_timeout(timeout), hint_lines)
+            .await
     }
 
     /// Queries semantic references at 0-based `(line0, utf8_byte_col0)` returning `(server_name, locations)`.
@@ -813,7 +780,7 @@ impl LspManager {
         if paths.is_empty() || self.is_disabled() {
             return;
         }
-        let active_clients: Vec<(PathBuf, Arc<LspClient>)> = {
+        let active_clients: Vec<_> = {
             let map = self.slots.lock();
             map.iter()
                 .filter_map(|((root, _), slot)| {
@@ -821,11 +788,11 @@ impl LspManager {
                         .lock()
                         .as_ref()
                         .filter(|c| !c.is_dead())
-                        .map(|c| (root.clone(), Arc::clone(c)))
+                        .map(|c| (root.clone(), Arc::clone(c), Arc::clone(slot)))
                 })
                 .collect()
         };
-        for (root, client) in active_clients {
+        for (root, client, slot) in active_clients {
             let matching: Vec<PathBuf> = paths
                 .iter()
                 .filter(|p| {
@@ -837,6 +804,15 @@ impl LspManager {
                 .cloned()
                 .collect();
             if !matching.is_empty() {
+                let _lease = SlotUseGuard::acquire(self, Arc::clone(&slot));
+                if !slot
+                    .client
+                    .lock()
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, &client))
+                {
+                    continue;
+                }
                 client.notify_files_changed(&matching).await;
             }
         }

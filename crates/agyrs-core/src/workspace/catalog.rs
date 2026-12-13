@@ -90,6 +90,18 @@ pub(super) fn read_and_decode_for_index(
     rel_posix: &str,
     size_hint: u64,
 ) -> LoadedFileContent {
+    let mut loaded = decode_indexed_file(abs_path, rel_posix, size_hint);
+    if let Some(text) = loaded.text.as_deref() {
+        loaded.trigrams = extract_unique_trigrams(text.as_bytes());
+    }
+    loaded
+}
+
+pub(super) fn decode_indexed_file(
+    abs_path: &Path,
+    rel_posix: &str,
+    size_hint: u64,
+) -> LoadedFileContent {
     if size_hint > MAX_INDEXED_FILE_BYTES {
         return LoadedFileContent::empty(IndexedDecodeKind::TooLarge);
     }
@@ -116,12 +128,11 @@ pub(super) fn read_and_decode_for_index(
                 DetectedEncoding::Utf8 if used_non_utf8_auto => IndexedDecodeKind::NonUtf8Auto,
                 DetectedEncoding::Utf8 => IndexedDecodeKind::Utf8,
             };
-            let trigrams = extract_unique_trigrams(decoded.raw_content.as_bytes());
             LoadedFileContent {
                 fingerprint,
                 decode_kind,
                 text: Some(Arc::from(decoded.raw_content)),
-                trigrams,
+                trigrams: None,
             }
         }
         Err(TextEncodingError::BinaryFile(_)) => LoadedFileContent {

@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 #[derive(Debug, Parser)]
 struct AffectedTestsCliArgs {
+    #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_parser = super::options::parse_cli_bool)]
+    history_impact: Option<bool>,
     #[command(flatten)]
     git_base: GitDiffBaseArgs,
     #[command(flatten)]
@@ -54,7 +56,7 @@ async fn prepare_affected_tests_cli(
             stdin_override,
             "affected-tests",
             None,
-            "Error: `affected-tests` JSON input must be an object ({base?,staged?,paths?,max_chars?}).",
+            "Error: `affected-tests` JSON input must be an object ({base?,staged?,paths?,history_impact?,max_chars?}).",
             parse_affected_tests_from_json,
         )
         .await?
@@ -73,6 +75,9 @@ async fn prepare_affected_tests_cli(
     }
     if let Some(s) = cli.git_base.staged {
         request.staged = s;
+    }
+    if let Some(history) = cli.history_impact {
+        request.history_impact = history;
     }
     if !cli.paths.is_empty() {
         request.paths = cli.paths;

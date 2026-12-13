@@ -121,6 +121,20 @@ fn since_rev_scopes_snapshots_and_guards_unchanged_and_non_function_edits() {
 }
 
 #[test]
+fn since_rev_marks_non_function_changes_alongside_function_edits() {
+    let ws = TempWorkspace::new("since-mixed");
+    let old = "const A: usize = 1;\nfn run() { old(); }\n";
+    ws.write("lib.rs", old);
+    let slices = json!([{"path":"lib.rs"}]);
+    assert!(!read(&ws, json!({"slices":slices})).is_error);
+    ws.write("lib.rs", "const A: usize = 2;\nfn run() { new(); }\n");
+    let diff = read(&ws, json!({"slices":slices,"since_rev":content_rev(old)}));
+    assert!(diff.text.contains("outside functions"), "{}", diff.text);
+    assert!(diff.text.contains("+const A: usize = 2;"), "{}", diff.text);
+    assert!(diff.text.contains("+fn run() { new(); }"), "{}", diff.text);
+}
+
+#[test]
 fn since_rev_pages_only_changed_functions_and_rejects_stale_cursors() {
     let ws = TempWorkspace::new("since-diff");
     let source = "pub fn same() {}\npub fn gone() {}\npub fn changed() { old(); }\n";

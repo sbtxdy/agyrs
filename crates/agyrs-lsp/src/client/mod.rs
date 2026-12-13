@@ -58,6 +58,7 @@ struct OpenDocState {
     mtime_ns: i128,
     rev: String,
     diagnostics_floor: u64,
+    diagnostic_baseline: Option<(String, Arc<[u64]>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -84,6 +85,7 @@ impl Drop for InitializingTransport {
 
 #[derive(Debug, Default, Clone)]
 struct ServerCapabilitiesSummary {
+    supports_inlay_hints: bool,
     supports_call_hierarchy: bool,
     supports_pull_diagnostics: bool,
     supports_prepare_rename: bool,
@@ -91,6 +93,7 @@ struct ServerCapabilitiesSummary {
 }
 
 pub struct LspClient {
+    idle_timer: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     detected: LspDetectedServer,
     transport: Arc<LspTransport>,
     caps: ServerCapabilitiesSummary,
@@ -157,9 +160,13 @@ impl LspClient {
         initializing.0 = None;
 
         Ok(Arc::new(Self {
+            idle_timer: Mutex::new(None),
             detected,
             transport,
             caps: ServerCapabilitiesSummary {
+                supports_inlay_hints: server_caps
+                    .get("inlayHintProvider")
+                    .is_some_and(|provider| provider == true || provider.is_object()),
                 supports_call_hierarchy,
                 supports_pull_diagnostics,
                 supports_prepare_rename,
@@ -197,12 +204,28 @@ impl LspClient {
         self.transport.active_progress_count()
     }
 
+    pub(crate) fn is_ready(&self) -> bool {
+        !self.is_dead()
+            && self
+                .initial_ready_settled
+                .load(std::sync::atomic::Ordering::Acquire)
+            && self.active_progress_count() == 0
+    }
+
+    pub(crate) fn idle_timer_cancelled(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        *self.idle_timer.lock() = Some(cancel);
+        cancelled
+    }
+
     pub async fn shutdown(&self) {
+        self.idle_timer.lock().take();
         self.transport.shutdown().await;
         self.open_docs.lock().clear();
     }
 
     pub fn force_kill_now(&self) {
+        self.idle_timer.lock().take();
         self.transport.force_kill_now();
         self.open_docs.lock().clear();
     }
@@ -221,6 +244,13 @@ impl LspClient {
         path: &Path,
     ) -> Result<(SyncedDoc, bool), LspError> {
         let _guard = self.doc_sync_lock.lock().await;
+        self.sync_target_and_other_open_docs_inner(path).await
+    }
+
+    async fn sync_target_and_other_open_docs_inner(
+        &self,
+        path: &Path,
+    ) -> Result<(SyncedDoc, bool), LspError> {
         let canon = canonicalize_best_effort(path);
         let prev_target = self
             .open_docs
@@ -493,6 +523,7 @@ impl LspClient {
                         mtime_ns: fp.mtime_ns,
                         rev: new_rev,
                         diagnostics_floor: before_seq,
+                        diagnostic_baseline: None,
                     },
                 );
                 Ok((uri, version, decoded.raw_content, before_seq))

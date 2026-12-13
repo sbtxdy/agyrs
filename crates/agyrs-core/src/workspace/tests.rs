@@ -33,6 +33,93 @@ fn snapshot_read_requires_a_complete_regular_file_within_root_and_budget() {
 }
 
 #[test]
+fn unwatched_replacement_with_same_length_and_modified_time_matches_cold_read() {
+    let root = make_local_test_dir("unwatched-replacement");
+    let file = root.join("api.rs");
+    fs::write(&file, "fn old_name() {}\n").unwrap();
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(&root);
+    let scopes = [SearchContentScope::new("", Some("rust")).unwrap()];
+    repo.sync_search_scopes(&scopes);
+    let old = file.metadata().unwrap();
+    let replacement = root.join("next.rs");
+    fs::write(&replacement, "fn new_name() {}\n").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_modified(old.modified().unwrap())
+        .unwrap();
+    fs::rename(replacement, &file).unwrap();
+    assert_eq!(
+        file.metadata().unwrap().modified().unwrap(),
+        old.modified().unwrap()
+    );
+    assert_eq!(file.metadata().unwrap().len(), old.len());
+    repo.sync_search_scopes(&scopes);
+    let state = repo.read_state();
+    assert_eq!(
+        state.files[state.path_to_idx["api.rs"]].text.as_deref(),
+        Some("fn new_name() {}\n")
+    );
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn sixty_fifth_scope_evicts_cold_postings_and_retains_recent_hits() {
+    for watcher in [false, true] {
+        let root = make_local_test_dir("scope-limit");
+        for i in 0..66 {
+            let sub = root.join(format!("sub{i}"));
+            fs::create_dir(&sub).unwrap();
+            fs::write(sub.join("a.rs"), format!("fn f{i}() {{}}\n")).unwrap();
+        }
+        let repo = RepoHandle::new(
+            canonicalize_best_effort(&root),
+            1024 * 1024,
+            Arc::new(FileAstCache::new(1024)),
+            1,
+            None,
+        );
+        repo.full_catalog_sync(watcher, false);
+        let load = |i| {
+            repo.sync_search_scopes(&[SearchContentScope::new(&format!("sub{i}"), None).unwrap()])
+        };
+        for i in 0..64 {
+            load(i);
+        }
+        load(0);
+        load(64);
+        {
+            let state = repo.read_state();
+            assert!(!state.content_loaded);
+            assert_eq!(state.search_scopes.len(), 64);
+            assert!(state.covers_search_content("sub0", None));
+            assert!(!state.covers_search_content("sub1", None));
+            assert!(state.covers_search_content("sub64", None));
+            for index in [1, 65] {
+                let file = &state.files[state.path_to_idx[&format!("sub{index}/a.rs")]];
+                assert!(file.text.is_none());
+                assert_eq!(
+                    state.trigrams.as_ref().unwrap().file_trigram_count(file.id),
+                    0
+                );
+            }
+        }
+        fs::write(root.join("sub1/a.rs"), "fn fX() {}\n").unwrap();
+        load(1);
+        let state = repo.read_state();
+        assert_eq!(
+            state.files[state.path_to_idx["sub1/a.rs"]].text.as_deref(),
+            Some("fn fX() {}\n")
+        );
+        drop(state);
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn scoped_index_updates_only_selected_files_and_obeys_budget_when_widened() {
     let root = make_local_test_dir("scoped-write-through");
     let files = ["a.rs", "b.md", "c.rs", "d.txt"];

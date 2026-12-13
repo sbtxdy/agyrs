@@ -16,34 +16,33 @@ description: Explore code with agyrs batch_search, quick_outline, read_slices, i
 
 ## `analyze` — Orientation and impact
 
-- For unfamiliar code, `{"action":"task_context"}` maps modules. For a specific task add `query` with an action and subject, e.g. `缓存失效`. If empty, retry with a core identifier or filename, then search directly. No hits do not prove absence.
-- For pre-edit impact use `symbol` instead of `query`; add `def_file` for ambiguity. Separate direct callers, wrappers sharing a helper and test callers. These are static candidates; suggested checks have not run.
-- For the same request pass `view_rev` as `since_rev` to see changed evidence. **Never use `view_rev` as an edit revision.** Supply only fields for the selected action.
-- Static analysis and search expose `scan_complete`, `results_omitted` and `reasons`. Check coverage there even after paging. `complete` tracks the requested report or the current spill read. Source lines can contain literal truncation notices.
-- Use `diff_impact` for signature changes, `affected_tests` for test priorities (zero tests means compilation only), `dep_graph` for imports, `repo_map` for ranked symbols and `pack_context` for a bounded bundle.
-- `symbol_refs` is static. `semantic_refs` and `diagnostics` request a lazy LSP; check for labeled AST fallback. Without paths, diagnostics target Git-dirty files (up to 20).
+- `{"action":"task_context"}` maps modules. Add `query` with action and subject (`修复缓存失效`). Retry misses by identifier or file, then search directly. Weak matches list missing terms and may omit callers and tests.
+- For impact use `symbol` and optional `def_file`. Distinguish direct calls, registrations, function values and uncertain references. Pass the same query's `view_rev` as `since_rev` for changes. Never edit with it.
+- Check `scan_complete`, `results_omitted` and `reasons` after paging. `complete` covers the report or current spill read. Source may contain truncation notices.
+- Before editing use `affected_tests` with `paths`. `history_impact:true` adds Git co-change leads. Afterward use `diff_impact` with `with_tests:true`. Zero tests means compilation only.
+- Use `dep_graph` for imports, `repo_map` for ranked symbols, `pack_context` for bundles and `symbol_refs` for static references. `semantic_refs` and `diagnostics` request LSP with labeled AST fallback. Diagnostics default to 20 dirty files.
 
 ## `inspect` — One definition and its callers
 
-For a known symbol, start here. Disambiguate with `path` or use a position (1-based line, 0-based UTF-16 column). Check evidence separately for definition, hover, implementations, callers and tests. Missing or partial results do not rule out other callers. Use `warmup:true` with a path only for explicit LSP startup.
+Pass `symbol` and optional `path` or a position (1-based line, 0-based UTF-16 column). Check definition, hover, implementations, callers and tests separately. Use `mode:"static"` for bodies, `warm` for ready servers, `auto` (default) for lazy startup with fallback or `required` for mandatory semantics. `timeout_ms` bounds semantic waits. `type_hints:true` lists hints separately. Preheat with `warmup:true` and a path only.
 
 ## `batch_search` — Locate candidates
 
-- Batch independent queries. Use `fuzzy` for paths, `symbol` for ranked definitions, `git` for allowed read-only queries (`branch`/`tag` listing only). Start wide scans with `output_mode: "summary"` or `"count"` before `"content"`. `enclosing:true` groups hits by symbol; `definition_body:true` returns a body or range locator.
-- Structural example: `{"queries":[{"type":"ast","language":"ts","pattern":"pair($X,$X)"}]}` matches the same subtree twice. Ranges are half-open UTF-8 bytes after BOM removal and CRLF normalization. Capture previews may be clipped. Use the source `rev` for edits, never a cursor revision.
-- Replay each `cursor.arguments` with `cursor.tool` in the same `cwd`, preserving revision, offsets and encoding. Multiple queries have independent `queries[]` pages keyed by 1-based `query_index`. Restart the affected query on revision mismatch.
-- Save `next_results` before paging a spill and read the absolute spill path by range. For `next_results.format:"jsonl"`, its `start_line` through `end_line` contain the per-query pages in that spill. Resume each search after reading its current results. Without a cursor, narrow the query or raise the budget.
-- `[lexical]` means matches, `[static]` syntax or graph evidence, `[semantic]` LSP. Treat `[weak match; missing: …]` as a lead. For `[partial]` check the limits. With `[incomplete scan: ...]`, counts are lower bounds: never claim exhaustive coverage or “no other callers”. Narrow `path`/`glob`, specify `encoding` or target the exact large file (50 MiB direct cap).
+- Batch independent queries. `fuzzy` finds paths, `symbol` ranks definitions, `git` is read-only (`branch`/`tag` listing only). Start broad scans with `output_mode:"summary"` or `"count"`. `enclosing:true` groups by symbol. `definition_body:true` returns a body or range.
+- `{"type":"ast","language":"ts","pattern":"pair($X,$X)"}` matches repeated subtrees. Ranges are half-open UTF-8 bytes after BOM removal and CRLF normalization. Captures can clip. Edit with source `rev`.
+- Replay `cursor.tool` and `cursor.arguments` unchanged in the same `cwd`. `queries[]` pages use 1-based `query_index`. Restart a query on revision mismatch.
+- Save `next_results` and read the absolute spill path by range before resuming each query. For `format:"jsonl"` use `start_line` through `end_line`. Without a cursor, narrow or raise the budget.
+- `[lexical]` means text, `[static]` syntax or graph, `[semantic]` LSP. Treat `[weak match; missing: …]` as a lead. Check `[partial]` limits. `[incomplete scan: ...]` counts are lower bounds. Narrow `path`/`glob`, specify `encoding` or target a single file (50 MiB cap).
 
 ## `quick_outline` — Large-file AST navigation
 
-Map a large file before selecting ranges instead of reading it in serial chunks. Use `kinds: "fn,method"` to include methods; `fn` alone omits them.
+Map a large file before selecting ranges. Use `kinds:"callable"` or `kinds:"fn,method"` to include methods. `fn` alone omits them. PowerShell `.ps1` and `.psm1` support function and parameter ranges.
 
 ## `read_slices` — Targeted reads
 
-- Request symbols or exact ranges. Keep the 12-hex file `rev` for `expected_rev`. Multiple targets share `max_chars`; `skeleton_fallback` helps narrow oversized requests. Follow the emitted resume hint or cursor unchanged; read spill files by range.
-- For repeated ranges or symbols use top-level `dedup:true`. `Unchanged` replaces ranges fully delivered at that revision in this resident session. Omit `dedup` to recover text.
-- For a diff, use `since_rev` with one plain path on the original session and server. Never combine with `dedup`. If history expired, read afresh.
+- Symbols and exact ranges share `max_chars`. Use `skeleton_fallback` for oversized requests. Keep the 12-hex file `rev` for `expected_rev`. Follow resume hints unchanged.
+- Top-level `dedup:true` reports `Unchanged` for ranges fully delivered at this revision in this session. Omit it to recover text.
+- Diff one plain path with `since_rev` alone on the original session and server. Reread expired history.
 
 ## `trace` — Call paths
 
@@ -51,11 +50,11 @@ Follow calls forward, reverse to callers, or request a path to `to`. Static matc
 
 ## `changes` — Task evidence
 
-Use a pre-edit checkpoint `target` to separate prior, journaled and external changes. Treat `unavailable` as missing evidence.
+Use a pre-edit checkpoint `target` to separate prior, journaled and external changes. `resume:true` samples the most recent transactions and returns a cursor to full details. Treat `unavailable` as missing evidence.
 
 ## `verify_delta` — Recorded checks
 
-Compare existing evidence in the same workspace and session. This tool does not run commands; `complete` is not a passing test.
+Compare existing evidence in the same workspace and session. Use `current_id` to select a run after interleaved checks. `complete` describes comparison coverage. Check `verify` and `tests` separately.
 
 ## Read-only CLI fallbacks
 

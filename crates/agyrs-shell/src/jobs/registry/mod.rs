@@ -164,6 +164,15 @@ impl JobRegistry {
         reg: JobRegistration,
         extra_foreground_active: usize,
     ) -> Result<Arc<JobRecord>, ErrorCode> {
+        self.register_job_with_check(reg, extra_foreground_active, None)
+    }
+
+    pub(crate) fn register_job_with_check(
+        &self,
+        reg: JobRegistration,
+        extra_foreground_active: usize,
+        check: Option<crate::output::PendingCheck>,
+    ) -> Result<Arc<JobRecord>, ErrorCode> {
         if reg.mode == JobMode::Background {
             self.inner.refresh_descendants(false);
         }
@@ -180,13 +189,15 @@ impl JobRegistry {
             job
         };
 
-        if let Some(snapshot) = record.handle.snapshot() {
+        if check.is_none()
+            && let Some(snapshot) = record.handle.snapshot()
+        {
             finalize_job_record(&self.inner, &record, snapshot);
         } else if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let weak_inner = Arc::downgrade(&self.inner);
             let job_ref = Arc::clone(&record);
             rt.spawn(async move {
-                observe_job_lifecycle(weak_inner, job_ref).await;
+                observe_job_lifecycle(weak_inner, job_ref, check).await;
             });
         }
 

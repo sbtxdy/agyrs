@@ -118,6 +118,7 @@ fn lang_fence_for(path: &Path) -> &'static str {
         Some(FileLang::Kotlin) => "kotlin",
         Some(FileLang::Dart) => "dart",
         Some(FileLang::Bash) => "bash",
+        Some(FileLang::PowerShell) => "powershell",
         Some(FileLang::Json) => "json",
         Some(FileLang::Toml) => "toml",
         Some(FileLang::Yaml) => "yaml",

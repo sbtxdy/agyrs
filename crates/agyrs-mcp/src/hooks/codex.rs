@@ -144,7 +144,7 @@ impl Batch<'_> {
         }
     }
 
-    async fn handle(&self, group: &Group, pre: bool) -> Result<Option<u64>, String> {
+    fn handle(&self, group: &Group, pre: bool) -> Result<Option<u64>, String> {
         if let Some(tx) = self.recorded()? {
             return Ok(Some(tx));
         }
@@ -175,7 +175,7 @@ impl Batch<'_> {
             commit_external_batch(self.root, self.session, self.id, &snapshots, &group.renames)?;
         let _ = fs::remove_file(&self.pending);
         for state in states {
-            publish_post_edit_notice(&self.dir, self.session, &state, None).await;
+            publish_post_edit_notice(&self.dir, self.session, &state);
         }
         Ok(Some(tx))
     }
@@ -269,7 +269,7 @@ async fn patch(event: &Value, session: Option<&str>, phase: &str, invalidate_onl
             id: id.as_deref(),
         };
         group.deduplicate_snapshots();
-        match batch.handle(group, pre).await {
+        match batch.handle(group, pre) {
             Ok(Some(tx)) if !pre && multiple_roots => {
                 report.push(format!("[agyrs] {}: t{tx:03}", root.display()));
             }

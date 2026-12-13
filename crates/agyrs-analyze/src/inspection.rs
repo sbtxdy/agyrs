@@ -1,6 +1,7 @@
 pub use crate::affected_tests::tier_one_checks;
 use crate::diff_impact::callers::{CallerMatchKind, CallerSource, CallerTarget, scan_callers};
 use crate::diff_impact::git::{resolve_repo_root, workspace_changes};
+pub use crate::identity::SiteKind;
 pub use crate::refs::format::DiscoveredDef;
 use crate::refs::{discover_definitions, parse_symbol_query};
 use agyrs_core::AstAnalyzer;
@@ -55,12 +56,45 @@ pub fn usage_lines(
     deadline: Instant,
     limit: usize,
 ) -> Result<UsageLines, String> {
+    let (hits, truncated) = classified_uses(
+        root,
+        symbol,
+        (declaration.0, declaration.1, false),
+        analyzer,
+        engine,
+        deadline,
+        limit,
+    )?;
+    let sites = hits.into_iter().map(|hit| (hit.path, hit.line)).collect();
+    Ok(UsageLines { sites, truncated })
+}
+
+pub struct UsageSite {
+    pub path: PathBuf,
+    pub line: usize,
+    pub kind: SiteKind,
+    pub snippet: String,
+}
+
+pub fn classified_uses(
+    root: &Path,
+    symbol: &str,
+    declaration: (&str, usize, bool),
+    analyzer: &dyn AstAnalyzer,
+    engine: Option<&WorkspaceEngine>,
+    deadline: Instant,
+    limit: usize,
+) -> Result<(Vec<UsageSite>, bool), String> {
     let query = parse_symbol_query(symbol)?;
-    let (file, line) = declaration;
+    let (file, line, free) = declaration;
     let target = CallerTarget {
         display_name: symbol.to_string(),
         bare_name: query.bare,
-        match_kind: CallerMatchKind::BareIdent,
+        match_kind: if free {
+            CallerMatchKind::Call { free }
+        } else {
+            CallerMatchKind::BareIdent
+        },
         exported: true,
         source_paths: vec![file.to_owned()],
         def_exclusions: vec![(file.to_owned(), line, line)],
@@ -83,7 +117,12 @@ pub fn usage_lines(
             report.hits
         })
         .filter(|hit| hit.priority < 2)
-        .map(|hit| (root.join(hit.rel_path), hit.line))
+        .map(|hit| UsageSite {
+            path: root.join(hit.rel_path),
+            line: hit.line,
+            kind: hit.kind,
+            snippet: hit.snippet,
+        })
         .collect();
-    Ok(UsageLines { sites, truncated })
+    Ok((sites, truncated))
 }

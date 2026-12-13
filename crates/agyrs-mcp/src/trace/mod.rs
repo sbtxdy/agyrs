@@ -214,10 +214,11 @@ impl Request {
         analyzer: Arc<dyn AstAnalyzer>,
         cancel: Option<CancellationToken>,
         manager: &LspManager,
+        engine: Option<&'static agyrs_core::workspace::WorkspaceEngine>,
     ) -> Result<ToolOutput, String> {
         let deadline = self.deadline;
         let graph = spawn_rayon(move || {
-            Graph::scan(&roots, analyzer.as_ref(), deadline, || {
+            Graph::scan_with_engine(&roots, analyzer.as_ref(), engine, deadline, || {
                 cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
             })
         })
@@ -256,7 +257,13 @@ pub(crate) async fn run_trace_tool(
     let deadline = Instant::now() + Duration::from_secs(cfg.call_timeout_secs.clamp(1, 300));
     let task = async {
         Request::parse(parsed, &roots, deadline)?
-            .run(roots, analyzer, cancel.clone(), LspManager::global())
+            .run(
+                roots,
+                analyzer,
+                cancel.clone(),
+                LspManager::global(),
+                cfg.workspace_engine,
+            )
             .await
     };
     let mut out = match await_with_cancel(task, cancel.as_ref(), CANCELLED).await {

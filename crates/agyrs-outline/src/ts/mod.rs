@@ -9,5 +9,6 @@ pub(crate) mod js;
 mod js_exports;
 pub(crate) mod markup_config;
 pub(crate) mod noise;
+pub(crate) mod powershell;
 pub(crate) mod syntax;
 pub(crate) mod walk;

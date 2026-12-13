@@ -274,7 +274,11 @@ pub(super) fn execute_eviction_actions(inner: &RegistryInner, actions: Vec<Evict
     }
 }
 
-pub(super) async fn observe_job_lifecycle(weak_inner: Weak<RegistryInner>, job: Arc<JobRecord>) {
+pub(super) async fn observe_job_lifecycle(
+    weak_inner: Weak<RegistryInner>,
+    job: Arc<JobRecord>,
+    check: Option<crate::output::PendingCheck>,
+) {
     let mut done_rx = job.handle.subscribe_done();
     let mut kill_fail_rx = job.handle.subscribe_kill_failure();
 
@@ -305,6 +309,20 @@ pub(super) async fn observe_job_lifecycle(weak_inner: Weak<RegistryInner>, job: 
         Some(snap) => snap,
         None => job.handle.wait_settled().await,
     };
+
+    if let Some(check) = check {
+        let code =
+            (snapshot.killed_by.is_none() && !snapshot.kill_failed).then_some(snapshot.exit_code);
+        let receipt = check
+            .complete(
+                job.handle.stdout(),
+                job.handle.stderr(),
+                code,
+                snapshot.timed_out,
+            )
+            .await;
+        let _ = job.verification.set(receipt);
+    }
 
     if let Some(inner) = weak_inner.upgrade() {
         finalize_job_record(&inner, &job, snapshot);

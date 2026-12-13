@@ -62,7 +62,7 @@ function computeDiagnostics(uri, text) {{
         severity: 1,
         code: "TS999",
         source: "mock-ts",
-        message: "Mock type error at TYPE_ERR",
+        message: lines[i].includes("TYPE_ERR_NEW") ? "New type error" : "Mock type error at TYPE_ERR",
       }});
     }}
   }}
@@ -81,6 +81,7 @@ function handleMsg(msg) {{
           textDocumentSync: 1,
           diagnosticProvider: PULL_MODE ? {{ interFileDependencies: false, workspaceDiagnostics: false }} : undefined,
           referencesProvider: true,
+          inlayHintProvider: true,
           renameProvider: {{ prepareProvider: true }},
         }},
         serverInfo: {{ name: "mock-lsp", version: "1.0" }},
@@ -141,6 +142,11 @@ function handleMsg(msg) {{
   }}
   if (msg.method === "textDocument/hover") {{
     send({{ jsonrpc: "2.0", id: msg.id, result: {{ contents: {{ kind: "markdown", value: "oldFn: number" }} }} }});
+    return;
+  }}
+  if (msg.method === "textDocument/inlayHint") {{
+    const position = msg.params.range.start;
+    setTimeout(() => send({{ jsonrpc: "2.0", id: msg.id, result: [{{ kind: 1, position, label: ": number" }}] }}), 220);
     return;
   }}
   if (msg.method === "textDocument/references") {{
@@ -272,6 +278,53 @@ process.stdin.on("data", (chunk) => {{
     );
     fs::write(&script, body).expect("write mock lsp script");
     script
+}
+
+#[tokio::test]
+async fn warm_inspection_holds_lease_until_reply_then_reaps_without_another_request() {
+    let root = temp_dir("warm-idle");
+    let script = write_mock_lsp_script(&root, false);
+    let path = root.join("src.ts");
+    let source = "const oldFn = 1;\n";
+    let rev = agyrs_core::rev::content_rev(source);
+    fs::write(&path, source).unwrap();
+    let mgr = LspManager::with_overrides(
+        1,
+        Duration::from_millis(100),
+        false,
+        HashMap::from([(LspLanguage::TypeScript, script)]),
+    );
+    let inspect = || {
+        mgr.inspect_with_options(
+            &path,
+            ((0, 6), &rev),
+            &root,
+            Some(Duration::from_secs(5)),
+            true,
+            Some((1, 1)),
+        )
+    };
+    assert!(inspect().await.is_err());
+    assert!(mgr.status_snapshot(&[]).servers.is_empty());
+    let warm = mgr
+        .warmup_at(&path, &root, LspLanguage::TypeScript)
+        .await
+        .unwrap();
+    let info = inspect().await.unwrap();
+    let hints = info.type_hints.unwrap().unwrap();
+    assert_eq!(hints[0].label, ": number");
+    assert_eq!(mgr.status_snapshot(&[]).servers[0].pid, warm.pid);
+    #[cfg(windows)]
+    assert_pid_exits(warm.pid.unwrap(), "idle timer").await;
+    #[cfg(not(windows))]
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        mgr.status_snapshot(&[]).servers[0].state,
+        LspServerState::Stopped
+    );
+    assert!(inspect().await.is_err());
+    mgr.shutdown_all().await;
+    let _ = fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
@@ -505,6 +558,23 @@ async fn mock_lsp_covers_push_pull_utf16_retry_rename_and_singleflight() {
             .unwrap(),
         pull_diags
     );
+    let old = agyrs_core::rev::content_rev("const e = TYPE_ERR;\n");
+    let changed = "const e = TYPE_ERR;\nconst f = TYPE_ERR_NEW;\n";
+    fs::write(&pull_file, changed).unwrap();
+    let warm_diagnostics = |rev| {
+        pull_mgr.diagnostics_for_revision_if_warm(
+            &pull_file,
+            &pull_dir,
+            rev,
+            Some(&old),
+            Duration::from_millis(400),
+        )
+    };
+    assert!(warm_diagnostics(&old).await.is_none());
+    let current = agyrs_core::rev::content_rev(changed);
+    let diagnostics = warm_diagnostics(&current).await.unwrap();
+    assert_eq!(diagnostics.len(), 2);
+    assert_eq!(diagnostics[0].message, "New type error");
     pull_mgr.shutdown_all().await;
 
     // Disabled manager & global helper check

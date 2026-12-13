@@ -1,6 +1,7 @@
 //! Tier 4 job and retained foreground log registry, event-driven text/port readiness
 //! waiters, and protocol-independent job query/list/stop services.
 
+mod failure_context;
 mod kill;
 mod list;
 mod outcomes;
@@ -12,6 +13,7 @@ mod service;
 mod text_wait;
 mod verify_compact;
 mod wait;
+mod wait_many;
 
 pub(crate) use kill::{StopJobRequest, StopJobsRequest, stop_job, stop_jobs};
 pub(crate) use list::{JobListRequest, JobListStatus, list_job_summaries};
@@ -28,3 +30,4 @@ pub(crate) use service::{
 };
 pub(crate) use text_wait::error_abort_regex;
 pub(crate) use wait::validate_readiness;
+pub(crate) use wait_many::wait_many as wait_for_exits;

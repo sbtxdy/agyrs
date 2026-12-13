@@ -54,6 +54,7 @@ pub trait VerifyRunner: Send + Sync {
 
 #[derive(Clone, Copy)]
 pub struct EditServices<'a> {
+    pub capture_inventory: Option<fn(&Path) -> Vec<u8>>,
     pub verify_runner: Option<&'a dyn VerifyRunner>,
     pub log_read_enabled: bool,
     pub extra_read_only_dirs: &'a [PathBuf],
@@ -67,6 +68,7 @@ pub struct EditServices<'a> {
 impl Default for EditServices<'_> {
     fn default() -> Self {
         Self {
+            capture_inventory: None,
             verify_runner: None,
             log_read_enabled: false,
             extra_read_only_dirs: &[],

@@ -121,7 +121,7 @@ pub(crate) fn parse_symbol_query(raw: &str) -> Result<ParsedSymbolQuery, String>
     };
 
     let bare = bare_raw.trim();
-    if bare.is_empty() || !is_valid_ident_chars(bare) {
+    if !bare.split('-').all(is_valid_ident_chars) {
         return Err(format!(
             "Error: invalid symbol '{trimmed}' (expected identifier like 'foo' or 'Type::foo' / 'Type.foo')."
         ));
@@ -765,6 +765,13 @@ pub async fn run_symbol_refs_request(
             &defs,
         ) {
             Some((ctor_disp, kind)) => (ctor_disp, kind),
+            None if !defs.is_empty()
+                && defs.iter().all(|d| {
+                    d.kind == "fn" && d.rel_path.ends_with(".rs") && d.qualified_name == query.bare
+                }) =>
+            {
+                (display_symbol, CallerMatchKind::Call { free: true })
+            }
             None => (display_symbol, CallerMatchKind::BareIdent),
         };
 
@@ -812,6 +819,7 @@ pub async fn run_symbol_refs_request(
         hits.sort_by(|a, b| {
             a.priority
                 .cmp(&b.priority)
+                .then_with(|| a.kind.cmp(&b.kind))
                 .then_with(|| {
                     snippet_owner_rank(&a.snippet, owner_for_rank)
                         .cmp(&snippet_owner_rank(&b.snippet, owner_for_rank))
