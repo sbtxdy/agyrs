@@ -278,11 +278,9 @@ pub fn build_child_env_from(
         {
             continue;
         }
-        if upper.starts_with("ANTIGRAVITY_") {
-            continue;
-        }
-        if scrub_enabled && !preserve_set.contains(&upper) && should_scrub_env(k, v) {
-            if scrubbed_seen.insert(upper) {
+        let reserved = upper.starts_with("ANTIGRAVITY_");
+        if reserved || (scrub_enabled && !preserve_set.contains(&upper) && should_scrub_env(k, v)) {
+            if scrub_enabled && scrubbed_seen.insert(upper) {
                 scrubbed_credentials.push(k.clone());
             }
             continue;
