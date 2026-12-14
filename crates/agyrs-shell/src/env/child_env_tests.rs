@@ -91,6 +91,7 @@ fn host_only_variables_are_not_inherited_even_when_preserved() {
             false,
         );
         assert_eq!(built.get("ANTIGRAVITY_TEST"), None);
+        assert!(built.scrubbed_credentials.is_empty());
         assert_eq!(built.get("PROJECT_ANTIGRAVITY_TEST"), Some("project"));
     }
 }

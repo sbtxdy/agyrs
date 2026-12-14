@@ -38,6 +38,7 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
         .and_then(Value::as_str)
         .map(str::to_string);
     let mut fallback = None;
+    let mut env_filter_fallback = None;
     let mut cause = None;
     for field in [
         "hint",
@@ -55,6 +56,11 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
         if cleaned.is_empty() {
             continue;
         }
+        if field == "hint" && cleaned.starts_with("Child environment filtered (scrubbed_env_count=")
+        {
+            env_filter_fallback = Some(cleaned);
+            continue;
+        }
         let mut lines = cleaned.split(['\n', '\r']).map(str::trim_start);
         if let Some(line) = lines
             .clone()
@@ -67,7 +73,7 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
             fallback = lines.next_back().map(str::to_owned);
         }
     }
-    let diagnostic = cause.or(fallback).map(|line| {
+    let diagnostic = cause.or(fallback).or(env_filter_fallback).map(|line| {
         let (clipped, _) = clip_utf16(&line, FAILURE_DIAG_UTF16);
         clip_json_utf8_bytes(&clipped, FAILURE_DIAG_JSON_BYTES).0
     });
@@ -84,4 +90,31 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
 #[cfg(test)]
 pub(super) fn summarize_failure(result: &Value) -> Value {
     serde_json::to_value(summarize_failure_row(result)).expect("BatchFailureRow serialization")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn scrubbed_env_hint_yields_to_stderr_diagnostic_but_falls_back_when_empty() {
+        let with_stderr = summarize_failure(&json!({
+            "index": 1,
+            "exit_code": 7,
+            "hint": "Child environment filtered (scrubbed_env_count=2).",
+            "stderr": "boom\n",
+        }));
+        assert_eq!(with_stderr["diagnostic"], "boom");
+
+        let empty_output = summarize_failure(&json!({
+            "index": 1,
+            "exit_code": 7,
+            "hint": "Child environment filtered (scrubbed_env_count=2).",
+        }));
+        assert_eq!(
+            empty_output["diagnostic"],
+            "Child environment filtered (scrubbed_env_count=2)."
+        );
+    }
 }
