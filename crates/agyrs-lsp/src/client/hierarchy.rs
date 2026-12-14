@@ -85,11 +85,12 @@ impl LspClient {
         let deadline = tokio::time::Instant::now() + timeout;
         let _guard = self.doc_sync_lock.lock().await;
         let target_path = canonicalize_best_effort(path);
-        let (uri, _, source, _) = self.sync_document_inner(&target_path).await?;
+        let (uri, version, source, _) = self.sync_document_inner(&target_path).await?;
         if content_rev(&source) != expected_rev {
             return Err(invalid("source changed while tracing; retry"));
         }
         self.resync_other_open_docs_inner(&target_path).await;
+        drop(_guard);
         if !self.wait_for_initial_ready(deadline).await? {
             return Err(indexing_timeout(PREPARE, timeout));
         }
@@ -120,6 +121,9 @@ impl LspClient {
         let result = self
             .request_with_retry(method, json!({ "item": item }), deadline, timeout)
             .await?;
+        if !self.document_is_current(&target_path, version, expected_rev) {
+            return Err(invalid("source changed while tracing; retry"));
+        }
         parse_calls(&result, incoming, encoding)
     }
 }

@@ -243,7 +243,7 @@ impl ActionContext<'_> {
             .apply_request_with_cancel(request, self.cwd, self.cfg, self.analyzer, &self.call)
             .await;
         if output_mutated_disk(&result) {
-            LspManager::global().notify_paths_changed(&paths).await;
+            crate::lsp_rename::notify_lsp_after_write(&paths, self.call.cancel.as_ref()).await;
             if self.notify_external {
                 crate::ipc::client::notify_external_writes(self.cwd, &paths).await;
             }

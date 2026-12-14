@@ -216,6 +216,7 @@ impl LspClient {
             ));
         }
         self.resync_other_open_docs_inner(&source).await;
+        drop(_guard);
         if !self.wait_for_initial_ready(deadline).await? {
             return Err(indexing_timeout(METHOD, timeout));
         }
@@ -260,6 +261,7 @@ impl LspClient {
                     refusal = Some(rejected("too many target documents"));
                     break;
                 }
+                let _guard = self.doc_sync_lock.lock().await;
                 let (_, version, text, _) = match self.sync_document_inner(input).await {
                     Ok(doc) => doc,
                     Err(err) => {
@@ -283,6 +285,9 @@ impl LspClient {
                     .await?,
                 allowed_roots,
             )?;
+        }
+        if !self.document_is_current(&source, version, cursor_rev) {
+            return Err(rejected("source changed during code action; preview again"));
         }
         let mut plans = Vec::new();
         for (title, edit) in actions {

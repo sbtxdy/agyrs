@@ -182,6 +182,7 @@ pub(crate) fn workspace_edit_to_plan(
                     }
                 }
                 vacated.remove(&path);
+                final_ops_order.retain(|prior| prior != &path);
                 final_ops_order.push(path.clone());
                 file_states.insert(
                     path,
@@ -271,15 +272,14 @@ pub(crate) fn workspace_edit_to_plan(
                     Some(prev) => prev,
                     None => PendingEditState::from_disk(&old_path, revisions)?,
                 };
+                final_ops_order.retain(|path| path != &old_path && path != &new_path);
                 vacated.insert(old_path.clone());
                 vacated.remove(&new_path);
                 if state.renamed_from.is_none() {
                     state.renamed_from = Some(old_path);
                 }
                 state.overwrite = overwrite;
-                if !file_states.contains_key(&new_path) {
-                    final_ops_order.push(new_path.clone());
-                }
+                final_ops_order.push(new_path.clone());
                 file_states.insert(new_path, state);
             }
             DocChangeOp::DeleteFile {
@@ -296,6 +296,7 @@ pub(crate) fn workspace_edit_to_plan(
                 if !vacated.insert(path.clone()) {
                     return Err(changed_document(&path));
                 }
+                final_ops_order.retain(|prior| prior != &path);
                 let prev = match file_states.remove(&path) {
                     Some(state) => state,
                     None => PendingEditState::from_disk(&path, revisions)?,
@@ -1223,7 +1224,11 @@ mod tests {
             } else {
                 json!({"kind":"delete","uri":uri})
             };
-            let edit = json!({"documentChanges":[vacate,
+            let edit = json!({"documentChanges":[
+                {"textDocument":{"uri":uri,"version":1},"edits":[{
+                    "range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},
+                    "newText":"edited "
+                }]}, vacate,
                 {"kind":"create","uri":uri,"options":{"ignoreIfExists":true}},
                 {"textDocument":{"uri":uri,"version":null},"edits":[{
                     "range":{"start":{"line":0,"character":0},"end":{"line":0,"character":0}},
@@ -1239,8 +1244,8 @@ mod tests {
                 if path == &source && content == &new_text && expected_rev.as_ref() == (!rename).then_some(&revision)));
             prop_assert!(recreated);
             if rename {
-                let moved_original = plan.ops.iter().any(|op| matches!(op, LspWorkspaceFileOp::Rename {path, rename_to, expected_rev, ..}
-                    if path == &source && rename_to == &moved && expected_rev.as_ref() == Some(&revision)));
+                let moved_original = matches!(&plan.ops[..], [LspWorkspaceFileOp::Rename {path, rename_to, expected_rev, patch: Some(patch), ..}, LspWorkspaceFileOp::Create {..}]
+                    if path == &source && rename_to == &moved && expected_rev.as_ref() == Some(&revision) && patch.contains("edited original"));
                 prop_assert!(moved_original);
             }
         }

@@ -351,7 +351,8 @@ impl LspManager {
                     *slot.state.lock() = LspServerState::Stopped;
                     return Err(LspError::Disabled);
                 }
-                *slot.client.lock() = Some(Arc::clone(&client));
+                let old_client = slot.client.lock().replace(Arc::clone(&client));
+                drop(old_client);
                 *slot.state.lock() = LspServerState::Ready;
                 slot.touch(self.next_tick());
                 self.schedule_idle_shutdown(&slot, &client);
@@ -361,7 +362,8 @@ impl LspManager {
                 Ok((client, lease))
             }
             Err(err) => {
-                *slot.client.lock() = None;
+                let old_client = slot.client.lock().take();
+                drop(old_client);
                 if self.shutdown_epoch.load(Ordering::Acquire) != start_global_epoch
                     || slot.stop_epoch.load(Ordering::Acquire) != start_slot_epoch
                 {
@@ -766,7 +768,13 @@ impl LspManager {
         let mut stopped = cancelled_starting;
         for slot in matching_slots {
             let _guard = slot.init_lock.lock().await;
-            let client = slot.client.lock().take();
+            let client = {
+                let mut current = slot.client.lock();
+                if let Some(active) = current.as_ref() {
+                    self.track_retiring(std::slice::from_ref(active));
+                }
+                current.take()
+            };
             if let Some(client) = client {
                 stopped = true;
                 *slot.state.lock() = LspServerState::Stopped;
@@ -792,6 +800,7 @@ impl LspManager {
                 })
                 .collect()
         };
+        let mut notifications: Vec<BoxedGroupFuture<'_, ()>> = Vec::new();
         for (root, client, slot) in active_clients {
             let matching: Vec<PathBuf> = paths
                 .iter()
@@ -804,7 +813,7 @@ impl LspManager {
                 .cloned()
                 .collect();
             if !matching.is_empty() {
-                let _lease = {
+                let lease = {
                     let current = slot.client.lock();
                     if !current
                         .as_ref()
@@ -814,9 +823,13 @@ impl LspManager {
                     }
                     SlotUseGuard::acquire(self, Arc::clone(&slot))
                 };
-                client.notify_files_changed(&matching).await;
+                notifications.push(Box::pin(async move {
+                    let _lease = lease;
+                    client.notify_files_changed(&matching).await;
+                }));
             }
         }
+        join_all_boxed(notifications).await;
     }
 
     pub async fn shutdown_all(&self) {

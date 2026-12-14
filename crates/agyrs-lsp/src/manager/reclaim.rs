@@ -114,7 +114,7 @@ impl LspManager {
         victims
     }
 
-    fn track_retiring(&self, victims: &[Arc<LspClient>]) {
+    pub(super) fn track_retiring(&self, victims: &[Arc<LspClient>]) {
         if !victims.is_empty() {
             let mut retiring = self.retiring.lock();
             retiring.retain(|client| client.strong_count() > 0);

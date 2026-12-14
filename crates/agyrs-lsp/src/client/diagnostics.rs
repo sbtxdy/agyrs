@@ -44,10 +44,18 @@ impl LspClient {
             .as_ref()
             .filter(|(known, _)| before == Some(known.as_str()))
             .map(|(_, hashes)| std::sync::Arc::clone(hashes));
+        drop(_guard);
         let mut items = self
             .query_synced_diagnostics(&synced, others_changed, true, deadline, timeout)
             .await
             .ok()?;
+        if !self.document_is_current(
+            &synced.path,
+            synced.version,
+            &content_rev(&synced.raw_content),
+        ) {
+            return None;
+        }
         items.sort_by_cached_key(|item| {
             let known = prior
                 .as_ref()
@@ -175,6 +183,13 @@ impl LspClient {
         let items = self
             .fetch_diagnostics(synced, workspace_mutated, ready, deadline, timeout)
             .await?;
+        let rev = content_rev(&synced.raw_content);
+        if !self.document_is_current(&synced.path, synced.version, &rev) {
+            return Err(LspError::Protocol {
+                method: "diagnostics".to_string(),
+                message: "source changed during diagnostics query; retry".to_string(),
+            });
+        }
         let baseline = (items.len() <= 256).then(|| {
             (
                 content_rev(&normalize_crlf_cow(&synced.raw_content)),
@@ -187,6 +202,7 @@ impl LspClient {
             .get_mut(&super::open_doc_key(&synced.path))
             && doc.uri == synced.uri
             && doc.version == synced.version
+            && !doc.sync_pending
         {
             doc.diagnostic_baseline = baseline;
         }

@@ -281,6 +281,78 @@ process.stdin.on("data", (chunk) => {{
 }
 
 #[tokio::test]
+async fn invalidation_can_finish_during_hover_and_rejects_the_old_reply() {
+    for oversized in [false, true] {
+        Box::pin(check_invalidation_during_hover(oversized)).await;
+    }
+}
+
+async fn check_invalidation_during_hover(oversized: bool) {
+    let root = temp_dir("invalidate-during-hover");
+    let script = write_mock_lsp_script(&root, false);
+    let marker = root.join("hover.pending");
+    let body = fs::read_to_string(&script)
+        .expect("read mock server")
+        .replace(
+            "if (msg.method === \"textDocument/hover\") {",
+            &format!(
+                r#"if (msg.method === "textDocument/hover") {{
+            globalThis.hoverId = msg.id;
+            fs.writeFileSync({marker:?}, 'pending');
+            return;
+        }}
+        if (msg.method === "workspace/didChangeWatchedFiles") {{
+            msg.id = globalThis.hoverId;"#
+            ),
+        );
+    fs::write(&script, body).expect("install delayed hover handler");
+    let path = root.join("src.ts");
+    let source = "const oldFn = 1;\n";
+    let rev = agyrs_core::rev::content_rev(source);
+    fs::write(&path, source).expect("write initial source");
+    let mgr = LspManager::with_overrides(
+        1,
+        Duration::from_secs(60),
+        false,
+        HashMap::from([(LspLanguage::TypeScript, script)]),
+    );
+    mgr.warmup_at(&path, &root, LspLanguage::TypeScript)
+        .await
+        .expect("start mock TypeScript server");
+    let inspect = mgr.inspect_with_options(
+        &path,
+        ((0, 6), &rev),
+        &root,
+        Some(Duration::from_secs(8)),
+        true,
+        None,
+    );
+    let change = async {
+        while !marker.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if oversized {
+            fs::File::create(&path)
+                .expect("replace source")
+                .set_len(16 * 1024 * 1024 + 1)
+                .expect("grow source beyond the sync limit");
+        } else {
+            fs::write(&path, "const oldFn = 2;\n").expect("change source while hover is pending");
+        }
+        mgr.notify_paths_changed(std::slice::from_ref(&path)).await;
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::join!(inspect, change)
+    })
+    .await
+    .expect("invalidation must finish before the hover timeout");
+    let error = result.expect_err("the old hover reply must be rejected");
+    assert!(error.to_string().contains("source changed"), "{error}");
+    mgr.shutdown_all().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn warm_inspection_holds_lease_until_reply_then_reaps_without_another_request() {
     let root = temp_dir("warm-idle");
     let script = write_mock_lsp_script(&root, false);
@@ -2146,10 +2218,29 @@ process.stdin.on("data", (chunk) => {
         .and_then(|s| s.pid)
         .expect("running pid");
 
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            mgr.stop(&root, LspLanguage::TypeScript)
+        )
+        .await
+        .is_err()
+    );
+    #[cfg(windows)]
+    assert_pid_exits(pid, "cancelled stop on unresponsive process").await;
+
+    let restarted = mgr
+        .warmup_at(&main_ts, &root, LspLanguage::TypeScript)
+        .await
+        .unwrap();
     mgr.shutdown_all().await;
 
     #[cfg(windows)]
-    assert_pid_exits(pid, "shutdown_all on unresponsive process").await;
+    assert_pid_exits(
+        restarted.pid.unwrap(),
+        "shutdown_all on unresponsive process",
+    )
+    .await;
 
     let snap = mgr.status_snapshot(std::slice::from_ref(&root));
     assert!(

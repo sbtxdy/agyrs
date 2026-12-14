@@ -164,7 +164,7 @@ impl LspClient {
     ) -> Result<LspInspection, LspError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let _guard = self.doc_sync_lock.lock().await;
-        let (uri, _, source, _) = self.sync_document_inner(path).await?;
+        let (uri, version, source, _) = self.sync_document_inner(path).await?;
         if content_rev(&source) != expected_rev {
             return Err(LspError::Protocol {
                 method: "inspect".to_string(),
@@ -172,6 +172,7 @@ impl LspClient {
             });
         }
         self.resync_other_open_docs_inner(path).await;
+        drop(_guard);
         if !self.wait_for_initial_ready(deadline).await? {
             return Err(indexing_timeout("inspect", timeout));
         }
@@ -213,6 +214,12 @@ impl LspClient {
             query("textDocument/references", refs_params),
             hints,
         );
+        if !self.document_is_current(path, version, expected_rev) {
+            return Err(LspError::Protocol {
+                method: "inspect".into(),
+                message: "source changed during inspection; retry".into(),
+            });
+        }
         Ok(LspInspection {
             server: self.detected.server_name.clone(),
             definitions: definitions

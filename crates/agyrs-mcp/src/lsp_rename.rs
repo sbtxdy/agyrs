@@ -438,9 +438,7 @@ async fn run_rename_symbol_inner(
         .apply_request_with_cancel(req, cwd, cfg, analyzer, &call)
         .await;
     if !parsed.dry_run && output_mutated_disk(&out) {
-        LspManager::global()
-            .notify_paths_changed(&changed_paths)
-            .await;
+        notify_lsp_after_write(&changed_paths, call.cancel.as_ref()).await;
         if notify_external {
             crate::ipc::client::notify_external_writes(cwd, &changed_paths).await;
         }
@@ -456,7 +454,41 @@ async fn run_rename_symbol_inner(
     Ok(out)
 }
 
-pub(crate) async fn notify_lsp_after_apply(cwd: &Path, args: &Value, out: &ToolOutput) {
+/// A slow language server must not consume the cancellation grace period for
+/// an already committed write. The task finishes delivering the change even
+/// if the request times out or its caller goes away.
+pub(crate) async fn notify_lsp_after_write(
+    paths: &[PathBuf],
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) {
+    if paths.is_empty() {
+        return;
+    }
+    let paths = paths.to_vec();
+    let delivery = tokio::spawn(async move {
+        LspManager::global().notify_paths_changed(&paths).await;
+    });
+    if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+        return;
+    }
+    let wait = tokio::time::timeout(std::time::Duration::from_secs(1), delivery);
+    if let Some(token) = cancel {
+        tokio::select! {
+            biased;
+            () = token.cancelled() => {}
+            _ = wait => {}
+        }
+    } else {
+        let _ = wait.await;
+    }
+}
+
+pub(crate) async fn notify_lsp_after_apply(
+    cwd: &Path,
+    args: &Value,
+    out: &ToolOutput,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) {
     if args.get("dry_run").and_then(Value::as_bool) == Some(true) || !output_mutated_disk(out) {
         return;
     }
@@ -474,12 +506,13 @@ pub(crate) async fn notify_lsp_after_apply(cwd: &Path, args: &Value, out: &ToolO
             }
         }
     }
-    if !changed.is_empty() {
-        LspManager::global().notify_paths_changed(&changed).await;
-    }
+    notify_lsp_after_write(&changed, cancel).await;
 }
 
-pub(crate) async fn notify_lsp_after_checkpoint(out: &mut ToolOutput) {
+pub(crate) async fn notify_lsp_after_checkpoint(
+    out: &mut ToolOutput,
+    cancel: Option<&tokio_util::sync::CancellationToken>,
+) {
     let Some(data) = out
         .structured_content
         .as_mut()
@@ -500,7 +533,7 @@ pub(crate) async fn notify_lsp_after_checkpoint(out: &mut ToolOutput) {
         .filter_map(Value::as_str)
         .map(PathBuf::from)
         .collect();
-    LspManager::global().notify_paths_changed(&paths).await;
+    notify_lsp_after_write(&paths, cancel).await;
 }
 
 #[cfg(test)]

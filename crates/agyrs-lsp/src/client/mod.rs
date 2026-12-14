@@ -57,6 +57,7 @@ struct OpenDocState {
     len: u64,
     mtime_ns: i128,
     rev: String,
+    sync_pending: bool,
     diagnostics_floor: u64,
     diagnostic_baseline: Option<(String, Arc<[u64]>)>,
 }
@@ -71,13 +72,15 @@ struct SyncedDoc {
     target_changed: bool,
 }
 
-// The reader tasks own the transport too. Dropping the initialize future alone
-// cannot close the pipes or release the child process.
-struct InitializingTransport(Option<Arc<LspTransport>>);
+// The reader tasks own the transport too. Dropping initialization or shutdown
+// alone cannot close the pipes or release the child process.
+struct TransportGuard(Option<Arc<LspTransport>>);
 
-impl Drop for InitializingTransport {
+impl Drop for TransportGuard {
     fn drop(&mut self) {
-        if let Some(transport) = self.0.take() {
+        if let Some(transport) = self.0.take()
+            && !transport.is_reaped()
+        {
             transport.force_kill_now();
         }
     }
@@ -104,6 +107,15 @@ pub struct LspClient {
     last_workspace_change: Mutex<Option<WorkspaceChangeMark>>,
 }
 
+impl Drop for LspClient {
+    fn drop(&mut self) {
+        // Cancellation can also discard a batch of evicted clients before their first poll.
+        if !self.transport.is_reaped() {
+            self.transport.force_kill_now();
+        }
+    }
+}
+
 impl LspClient {
     pub async fn start(
         detected: LspDetectedServer,
@@ -114,7 +126,7 @@ impl LspClient {
             return Err(LspError::Disabled);
         }
         let transport = LspTransport::spawn(&detected)?;
-        let mut initializing = InitializingTransport(Some(Arc::clone(&transport)));
+        let mut initializing = TransportGuard(Some(Arc::clone(&transport)));
         if cancel.is_cancelled() {
             return Err(LspError::Disabled);
         }
@@ -220,6 +232,7 @@ impl LspClient {
 
     pub async fn shutdown(&self) {
         self.idle_timer.lock().take();
+        let _guard = TransportGuard(Some(Arc::clone(&self.transport)));
         self.transport.shutdown().await;
         self.open_docs.lock().clear();
     }
@@ -235,6 +248,14 @@ impl LspClient {
             at: Instant::now(),
             diag_seq,
         });
+    }
+
+    fn document_is_current(&self, path: &Path, version: i64, rev: &str) -> bool {
+        let key = open_doc_key(&canonicalize_best_effort(path));
+        self.open_docs
+            .lock()
+            .get(&key)
+            .is_some_and(|doc| !doc.sync_pending && doc.version == version && doc.rev == rev)
     }
 
     /// Synchronizes target document and resyncs other open docs, returning
@@ -393,8 +414,14 @@ impl LspClient {
     async fn sync_document_if_open(&self, path: &Path) -> Result<(), LspError> {
         let _guard = self.doc_sync_lock.lock().await;
         let canon = canonicalize_best_effort(path);
-        if !self.open_docs.lock().contains_key(&open_doc_key(&canon)) {
-            return Ok(());
+        {
+            let mut docs = self.open_docs.lock();
+            let Some(doc) = docs.get_mut(&open_doc_key(&canon)) else {
+                return Ok(());
+            };
+            // A failed or cancelled refresh must invalidate outstanding replies, even
+            // when the file has become unreadable or exceeds the synchronization cap.
+            doc.sync_pending = true;
         }
         let _ = self.sync_document_inner(&canon).await?;
         Ok(())
@@ -482,6 +509,7 @@ impl LspClient {
                 .await;
         }
         if let Some(prev) = &existing
+            && !prev.sync_pending
             && prev.len == fp.len
             && prev.mtime_ns == fp.mtime_ns
             && prev.rev == new_rev
@@ -522,6 +550,7 @@ impl LspClient {
                         len: fp.len,
                         mtime_ns: fp.mtime_ns,
                         rev: new_rev,
+                        sync_pending: false,
                         diagnostics_floor: before_seq,
                         diagnostic_baseline: None,
                     },
@@ -529,6 +558,7 @@ impl LspClient {
                 Ok((uri, version, decoded.raw_content, before_seq))
             }
             Some(mut prev) => {
+                prev.sync_pending = false;
                 if prev.rev == new_rev {
                     prev.path = canon;
                     prev.len = fp.len;
@@ -805,6 +835,7 @@ impl LspClient {
             })
             .collect();
 
+        drop(_guard);
         if !self.wait_for_initial_ready(deadline).await? {
             return Err(indexing_timeout("textDocument/rename", timeout));
         }
@@ -864,6 +895,7 @@ impl LspClient {
             if revisions.contains_key(path) {
                 continue;
             }
+            let _guard = self.doc_sync_lock.lock().await;
             let (_, version, text, _) = self.sync_document_inner(path).await?;
             synchronized_inputs = true;
             revisions.insert(
@@ -887,8 +919,11 @@ impl LspClient {
         }
         // The initiating document may have no edits (e.g. a rename from an
         // import site). Its cursor must still identify the original symbol.
-        let (_, current_version, _, _) = self.sync_document_inner(&source).await?;
-        if current_version != version {
+        let (_, current_version, current_text, _) = {
+            let _guard = self.doc_sync_lock.lock().await;
+            self.sync_document_inner(&source).await?
+        };
+        if current_version != version || current_text != raw_content {
             return Err(LspError::CannotRename(format!(
                 "{} changed during rename; retry",
                 source.display()

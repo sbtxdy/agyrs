@@ -355,11 +355,17 @@ impl LspTransport {
         if !exited_cleanly {
             let _ = child.start_kill();
             #[cfg(windows)]
-            kill_windows_process_tree(self.pid);
+            {
+                let pid = self.pid;
+                let _ = tokio::task::spawn_blocking(move || kill_windows_process_tree(pid)).await;
+            }
             let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
         } else if self.is_shell_wrapper {
             #[cfg(windows)]
-            kill_windows_process_tree(self.pid);
+            {
+                let pid = self.pid;
+                let _ = tokio::task::spawn_blocking(move || kill_windows_process_tree(pid)).await;
+            }
         }
         self.abort_io_tasks();
         self.reaped.store(true, Ordering::Release);
@@ -371,7 +377,7 @@ impl LspTransport {
             let _ = child.start_kill();
         }
         #[cfg(windows)]
-        kill_windows_process_tree(self.pid);
+        spawn_windows_process_tree_kill(self.pid);
         self.abort_io_tasks();
         self.reaped.store(true, Ordering::Release);
     }
@@ -788,10 +794,7 @@ fn spawn_stderr_reader(
 }
 
 #[cfg(windows)]
-fn kill_windows_process_tree(pid: Option<u32>) {
-    let Some(pid) = pid else {
-        return;
-    };
+fn build_taskkill_command(pid: u32) -> std::process::Command {
     use std::os::windows::process::CommandExt;
     let mut cmd = std::process::Command::new("taskkill");
     cmd.args(["/F", "/T", "/PID", &pid.to_string()])
@@ -799,7 +802,23 @@ fn kill_windows_process_tree(pid: Option<u32>) {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .creation_flags(CREATE_NO_WINDOW);
-    let _ = cmd.status();
+    cmd
+}
+
+#[cfg(windows)]
+fn kill_windows_process_tree(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    let _ = build_taskkill_command(pid).status();
+}
+
+#[cfg(windows)]
+fn spawn_windows_process_tree_kill(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    let _ = build_taskkill_command(pid).spawn();
 }
 
 async fn read_lsp_frame<R: AsyncRead + Unpin>(
