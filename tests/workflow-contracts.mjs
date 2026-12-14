@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
@@ -29,9 +29,9 @@ function scratch(parent) {
 async function workspace(context, { wireLimit = defaultBudget, layout } = {}) {
   const state = scratch(tmpdir())
   const files = layout ? scratch(join(root, 'target')) : state
-  const client = new NativeStdioMcpClient({ name: 'workflow-contracts', version: '1' }, { timeoutMs: 15000 })
+  let client
   context.after(async () => {
-    try { await client.close() } finally {
+    try { await client?.close() } finally {
       if (files !== state) files.remove()
       state.remove()
     }
@@ -50,7 +50,12 @@ async function workspace(context, { wireLimit = defaultBudget, layout } = {}) {
     AGYRS_MAX_INLINE_BYTES: String(wireLimit), AGYRS_LSP_DISABLE: '1', AGYRS_HOT_RELOAD: '0',
     AGYRS_INDEX_DISK_CACHE: '1',
   })
-  await client.connect({ command: executable, args: ['mcp', '--workspace', cwd], cwd, env })
+  async function restart() {
+    await client?.close()
+    client = new NativeStdioMcpClient({ name: 'workflow-contracts', version: '1' }, { timeoutMs: 15000 })
+    await client.connect({ command: executable, args: ['mcp', '--workspace', cwd], cwd, env })
+  }
+  await restart()
 
   async function call(name, args, expectError = false) {
     const id = client.nextId
@@ -72,8 +77,70 @@ async function workspace(context, { wireLimit = defaultBudget, layout } = {}) {
     return (expectedStatus ? result.stderr : result.stdout).trimEnd()
   }
 
-  return { client, cwd, env, call, cli }
+  return { get client() { return client }, cwd, env, call, cli, restart }
 }
+
+test('ZIP overwrite preserving size and mtime survives MCP restarts, search and rejected edits', async context => {
+  const project = await workspace(context, { layout: 'zip' })
+  const { cwd, env, call, restart } = project
+  const path = 'config.ini'
+  const target = join(cwd, path)
+  const slices = { slices: [{ path, start_line: 1, end_line: 4 }] }
+  const search = () => call('batch_search', { queries: [{ type: 'text', pattern: 'timeout=' }] })
+  function extract(value) {
+    const run = spawnSync('pwsh', ['-NoProfile', '-Command', `
+      $ErrorActionPreference = 'Stop'
+      $archive = [IO.Compression.ZipFile]::Open($env:TEST_ARCHIVE, 'Create')
+      try {
+        $entry = $archive.CreateEntry('config.ini')
+        $entry.LastWriteTime = [datetimeoffset]'2024-01-02T12:00:00+00:00'
+        $stream = $entry.Open()
+        try { $stream.Write([Text.Encoding]::UTF8.GetBytes($env:TEST_SOURCE)) } finally { $stream.Dispose() }
+      } finally { $archive.Dispose() }
+      [IO.Compression.ZipFile]::ExtractToDirectory($env:TEST_ARCHIVE, $pwd.Path, $true)
+    `], { cwd, windowsHide: true, encoding: 'utf8', env: { ...env,
+      TEST_ARCHIVE: join(env.AGYRS_PLUGIN_DATA, `${value}.zip`),
+      TEST_SOURCE: `[primary]\ntimeout=${value}\n[secondary]\ntimeout=30\n` } })
+    assert.ifError(run.error)
+    assert.equal(run.status, 0, run.stderr)
+    return statSync(target, { bigint: true })
+  }
+  mkdirSync(env.AGYRS_PLUGIN_DATA, { recursive: true })
+  const before = extract(30)
+  const expected_rev = /\[rev:([a-f0-9]{12})/.exec(await call('read_slices', slices))[1]
+  assert.match(await search(), /timeout=30/)
+  const cache = join(env.AGYRS_PLUGIN_DATA, 'index-cache')
+  const saved = () => existsSync(cache) && readdirSync(cache).some(name => name.endsWith('.v2.bin'))
+  for (let i = 0; i < 100 && !saved(); i++) await delay(20)
+  assert.ok(saved())
+  await project.client.close()
+  const cacheFile = join(cache, readdirSync(cache).find(name => name.endsWith('.v2.bin')))
+  const index = readFileSync(cacheFile)
+  assert.equal(index.subarray(0, 8).toString(), 'AGYIC002')
+  const firstPathLength = index.readUInt32LE(12)
+  assert.notEqual(index.readBigUInt64LE(16 + firstPathLength + 8 + 16 + 16), 0n)
+  utimesSync(cacheFile, 1600000000, 1600000000)
+  await restart()
+  assert.match(await search(), /timeout=30/)
+  await project.client.close()
+  assert.equal(statSync(cacheFile).mtimeMs, 1600000000000, 'unchanged cold load must reuse the persistent index')
+  const after = extract(45)
+  assert.equal(after.size, before.size)
+  assert.equal(after.mtimeNs, before.mtimeNs)
+  const current = readFileSync(target)
+  await restart()
+  assert.match(await call('read_slices', slices), /2:timeout=45/)
+  assert.match(await search(), /timeout=45/)
+  const edits = [{ path, expected_rev, patch: '@@ [primary]\n-timeout=30\n+timeout=60\n' }]
+  for (const strict_rev of [true, false]) {
+    await call('apply_edits', { edits, strict_rev }, true)
+    assert.deepEqual(readFileSync(target), current)
+    assert.match(await call('read_slices', slices), /2:timeout=45/)
+  }
+  await restart()
+  assert.match(await search(), /timeout=45/)
+  assert.match(await call('read_slices', slices), /2:timeout=45/)
+})
 
 for (const [encoding, budget] of [[undefined, defaultBudget], ['utf-16le', 1500], ['gb18030', 1100]]) {
   test(`read_slices replays bounded ${encoding ?? 'utf-8'} pages and preserves complete spills`, async context => {

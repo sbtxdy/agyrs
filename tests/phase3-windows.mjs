@@ -42,10 +42,10 @@ function counters(clients) {
 async function snapshot(state) {
   const dir = join(state, 'plugin-data', 'index-cache')
   for (let attempt = 0; attempt < 100; attempt++) {
-    const name = existsSync(dir) && readdirSync(dir).find(path => path.endsWith('.v1.bin'))
+    const name = existsSync(dir) && readdirSync(dir).find(path => path.endsWith('.v2.bin'))
     if (name) {
       const bytes = readFileSync(join(dir, name))
-      assert.equal(bytes.toString('ascii', 0, 8), 'AGYIC001')
+      assert.equal(bytes.toString('ascii', 0, 8), 'AGYIC002')
       assert.equal(bytes.readUInt32LE(8), files)
       return { hash: createHash('sha256').update(bytes).digest('hex'), bytes: bytes.length }
     }

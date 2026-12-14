@@ -2015,6 +2015,8 @@ fn invalidate_paths_with_repo_root_triggers_full_rescan_and_clears_ast_cache_sub
 
 #[test]
 fn write_through_during_pending_full_rescan_forces_rehash_for_same_size_same_mtime_edit() {
+    #[cfg(windows)]
+    super::change_stamp::register_fixture_probe();
     let root = make_local_test_dir("forced-rehash");
     fs::create_dir_all(root.join("src")).expect("mkdir src");
     let canon_root = canonicalize_best_effort(&root);

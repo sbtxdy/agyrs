@@ -1,5 +1,6 @@
 //! Workspace walks and bounded file reads for snapshots and the trigram index.
 
+use super::FileChangeStamp;
 use super::ast_cache::FileFingerprint;
 use super::repo::{
     IndexedDecodeKind, IndexedDir, MAX_INDEXED_FILE_BYTES, MAX_INDEXED_FILES, cmp_dfs_posix,
@@ -8,7 +9,7 @@ use super::repo::{
 use super::trigram::extract_unique_trigrams;
 use crate::encoding::{
     BoundedBytesRead, DetectedEncoding, RequestedEncoding, TextEncodingError, decode_text_vec_core,
-    read_file_bytes_bounded,
+    read_file_bytes_bounded, read_file_bytes_bounded_observed,
 };
 use crate::ignore_rules::{
     RootIgnore, build_repo_walk_builder, path_has_default_ignored_segment, path_has_hidden_segment,
@@ -69,6 +70,7 @@ pub fn read_snapshot_file(root: &Path, path: &Path, limit: usize) -> Option<(Str
 
 pub(super) struct LoadedFileContent {
     pub(super) fingerprint: Option<FileFingerprint>,
+    pub(super) stamp: FileChangeStamp,
     pub(super) decode_kind: IndexedDecodeKind,
     pub(super) text: Option<Arc<str>>,
     pub(super) trigrams: Option<Vec<u32>>,
@@ -78,6 +80,7 @@ impl LoadedFileContent {
     fn empty(decode_kind: IndexedDecodeKind) -> Self {
         Self {
             fingerprint: None,
+            stamp: FileChangeStamp::default(),
             decode_kind,
             text: None,
             trigrams: None,
@@ -105,7 +108,11 @@ pub(super) fn decode_indexed_file(
     if size_hint > MAX_INDEXED_FILE_BYTES {
         return LoadedFileContent::empty(IndexedDecodeKind::TooLarge);
     }
-    let (raw, fingerprint) = match read_file_bytes_bounded(abs_path, MAX_INDEXED_FILE_BYTES) {
+    let mut stamp = FileChangeStamp::default();
+    let read = read_file_bytes_bounded_observed(abs_path, MAX_INDEXED_FILE_BYTES, |file| {
+        stamp = FileChangeStamp::capture(file);
+    });
+    let (raw, fingerprint) = match read {
         Ok(BoundedBytesRead::Ok(buf, meta)) => (buf, Some(FileFingerprint::from_metadata(&meta))),
         Ok(BoundedBytesRead::TooLarge(_)) => {
             return LoadedFileContent::empty(IndexedDecodeKind::TooLarge);
@@ -130,6 +137,7 @@ pub(super) fn decode_indexed_file(
             };
             LoadedFileContent {
                 fingerprint,
+                stamp,
                 decode_kind,
                 text: Some(Arc::from(decoded.raw_content)),
                 trigrams: None,
@@ -137,6 +145,7 @@ pub(super) fn decode_indexed_file(
         }
         Err(TextEncodingError::BinaryFile(_)) => LoadedFileContent {
             fingerprint,
+            stamp,
             ..LoadedFileContent::empty(IndexedDecodeKind::Binary)
         },
         Err(_) => LoadedFileContent::empty(IndexedDecodeKind::Unreadable),

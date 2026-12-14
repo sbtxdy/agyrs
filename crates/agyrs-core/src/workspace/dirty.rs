@@ -238,6 +238,7 @@ impl RepoHandle {
                     continue;
                 }
                 let old_bytes = file.text.as_ref().map_or(0, |t| t.len());
+                file.stamp = Default::default();
                 state.disk_cache_exclusions.insert(upd.file_id);
                 content_changed = true;
                 if is_manifest_rel_path(&upd.rel_posix) {
@@ -261,6 +262,7 @@ impl RepoHandle {
                     }
                     resolved_paths.push(upd.abs_path);
                     state.files[upd.idx].fingerprint = loaded.fingerprint.unwrap_or(upd.new_fp);
+                    state.files[upd.idx].stamp = loaded.stamp;
                     state.files[upd.idx].decode_kind = loaded.decode_kind;
                     if let Some(text) = loaded.text {
                         let file_tri_est = loaded

@@ -3,6 +3,7 @@
 
 mod ast_cache;
 mod catalog;
+mod change_stamp;
 mod content_scope;
 mod dirty;
 mod disk_cache;
@@ -18,6 +19,9 @@ pub use ast_cache::{
     SymbolSearchRow,
 };
 pub use catalog::{collect_walk_errors, read_snapshot_file, walk_snapshot};
+pub use change_stamp::FileChangeStamp;
+#[cfg(windows)]
+pub use change_stamp::register_file_change_probe;
 pub use content_scope::SearchContentScope;
 pub use repo::{
     IndexedDecodeKind, IndexedDir, IndexedFile, RepoHandle, RepoState, cmp_dfs_posix,

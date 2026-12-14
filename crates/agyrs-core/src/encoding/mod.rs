@@ -662,6 +662,14 @@ pub(crate) fn read_file_bytes_bounded(
     path: &Path,
     max_bytes: u64,
 ) -> Result<BoundedBytesRead, TextEncodingError> {
+    read_file_bytes_bounded_observed(path, max_bytes, |_| {})
+}
+
+pub(crate) fn read_file_bytes_bounded_observed(
+    path: &Path,
+    max_bytes: u64,
+    observe: impl FnOnce(&std::fs::File),
+) -> Result<BoundedBytesRead, TextEncodingError> {
     let (mut file, meta) = match open_regular_file_nonblocking(path) {
         Ok(OpenRegularOutcome::File(file, meta)) => (file, meta),
         Ok(OpenRegularOutcome::NotRegularFile) => return Ok(BoundedBytesRead::NotRegularFile),
@@ -676,6 +684,7 @@ pub(crate) fn read_file_bytes_bounded(
     if len > max_bytes {
         return Ok(BoundedBytesRead::TooLarge(len));
     }
+    observe(&file);
     let mut buf = Vec::with_capacity((len as usize).min(256 * 1024).saturating_add(1));
     file.by_ref()
         .take(max_bytes.saturating_add(1))

@@ -29,7 +29,9 @@ pub use cmd_batch::{
 pub use codepage::{WindowsCodePages, system_code_pages};
 pub use console_break::{CONSOLE_BREAK_HELPER_ARG, run_console_break_helper};
 pub use file_locks::{FILE_LOCK_QUERY_TIMEOUT, FileLockOwner, FileLocksInfo, query_file_locks};
-pub use fs_native::{WinFileIdentity, file_identity_and_links, replace_file_posix};
+pub use fs_native::{
+    WinFileIdentity, file_change_stamp, file_identity_and_links, replace_file_posix,
+};
 pub use handle::OwnedHandle;
 pub use iocp_pipe::OverlappedPipe;
 pub use iocp_reactor::{

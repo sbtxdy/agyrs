@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 use std::io;
 use std::mem::{offset_of, size_of};
+use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
 
@@ -12,11 +13,11 @@ use windows_sys::Win32::Foundation::{
     ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_FLAG_BACKUP_SEMANTICS,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileRenameInfoEx, GetFileInformationByHandle,
-    GetFullPathNameW, MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, SYNCHRONIZE,
-    SetFileInformationByHandle,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileRenameInfoEx, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFullPathNameW, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
+    OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
 };
 
 // From WinBase.h (`FILE_RENAME_INFO::Flags` for `FileRenameInfoEx`).
@@ -34,6 +35,35 @@ pub struct WinFileIdentity {
     pub volume_serial: u32,
     pub file_index: u64,
     pub n_links: u32,
+}
+
+/// Bind cached bytes to the open file's volume, identity and metadata change time.
+pub fn file_change_stamp(file: &std::fs::File) -> Option<[u64; 3]> {
+    let handle = file.as_raw_handle();
+    let mut basic = FILE_BASIC_INFO::default();
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the borrowed File owns the handle and the buffer matches FileBasicInfo.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    };
+    if ok == 0 || basic.ChangeTime <= 0 {
+        return None;
+    }
+    // SAFETY: the same borrowed file remains live and info is writable.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return None;
+    }
+    let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    (id != 0).then_some([
+        u64::from(info.dwVolumeSerialNumber),
+        id,
+        basic.ChangeTime as u64,
+    ])
 }
 
 const LONG_PATH_THRESHOLD: usize = 248;

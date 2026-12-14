@@ -53,6 +53,7 @@ pub struct IndexedFile {
     pub rel_posix: String,
     pub abs_path: PathBuf,
     pub fingerprint: FileFingerprint,
+    pub stamp: super::FileChangeStamp,
     pub decode_kind: IndexedDecodeKind,
     pub text: Option<Arc<str>>,
 }
@@ -812,6 +813,7 @@ mod invariant_tests {
                 len: 5,
                 mtime_ns: 1,
             },
+            stamp: Default::default(),
             decode_kind: IndexedDecodeKind::Unloaded,
             text: None,
         });

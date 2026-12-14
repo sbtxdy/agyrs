@@ -35,6 +35,7 @@ pub fn run(args: Vec<String>) -> ! {
         }
         run_code_entry(args);
     }
+    agyrs_core::workspace::register_file_change_probe(win32::file_change_stamp);
     agyrs_mcp::ipc::register_owned_process_alive(
         supervisor::reload_cli::is_owned_process_record_alive,
     );

@@ -1,9 +1,10 @@
 //! Private persistent workspace catalog cache under `PLUGIN_DATA/index-cache`.
 //!
 //! Caches `(rel_posix, FileFingerprint, IndexedDecodeKind, Option<Arc<str>>)` outside the
-//! repository with SHA-256 trailer verification so cold restarts skip opening unchanged files
+//! repository with SHA-256 trailer verification so cold restarts skip reading unchanged content
 //! while rebuilding `TrigramIndex` cleanly on `workspace_sync_pool()`.
 
+use super::FileChangeStamp;
 use super::ast_cache::FileFingerprint;
 use super::repo::IndexedDecodeKind;
 use crate::env_flags::read_optional_env_bool;
@@ -21,11 +22,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
-const MAGIC: &[u8; 8] = b"AGYIC001";
+const MAGIC: &[u8; 8] = b"AGYIC002";
 const SHA256_LEN: usize = 32;
 /// Maximum size of a single serialized repo cache file (64 MiB).
 pub(super) const MAX_REPO_CACHE_BYTES: usize = 64 * 1024 * 1024;
-/// Maximum total size across all `.v1.bin` cache files under `index-cache` (256 MiB).
+/// Maximum total size across cache versions under `index-cache` (256 MiB).
 const MAX_TOTAL_CACHE_BYTES: usize = 256 * 1024 * 1024;
 const STALE_TEMP_AGE: Duration = Duration::from_secs(60);
 
@@ -53,6 +54,7 @@ fn is_latest_save_generation(canon_root: &Path, save_gen: u64) -> bool {
 #[derive(Debug, Clone)]
 pub(super) struct DiskCacheEntry {
     pub(super) fingerprint: FileFingerprint,
+    pub(super) stamp: FileChangeStamp,
     pub(super) decode_kind: IndexedDecodeKind,
     pub(super) text: Option<Arc<str>>,
 }
@@ -61,6 +63,7 @@ pub(super) struct DiskCacheEntry {
 pub(super) struct DiskCacheWriteEntry {
     pub(super) rel_posix: String,
     pub(super) fingerprint: FileFingerprint,
+    pub(super) stamp: FileChangeStamp,
     pub(super) decode_kind: IndexedDecodeKind,
     pub(super) text: Option<Arc<str>>,
 }
@@ -87,7 +90,7 @@ pub(super) fn resolve_disk_cache_dir(workspace_root: &Path) -> Option<PathBuf> {
 }
 
 fn cache_file_path(cache_dir: &Path, workspace_root: &Path) -> PathBuf {
-    cache_dir.join(format!("{}.v1.bin", short_path_hash(workspace_root)))
+    cache_dir.join(format!("{}.v2.bin", short_path_hash(workspace_root)))
 }
 
 fn encode_decode_kind(kind: IndexedDecodeKind) -> Option<u8> {
@@ -186,6 +189,7 @@ pub(super) fn deserialize_repo_cache(raw: &[u8]) -> Option<HashMap<String, DiskC
         let rel = cur.take_str(rel_len)?.to_string();
         let len = cur.take_u64()?;
         let mtime_ns = cur.take_i128()?;
+        let stamp = FileChangeStamp([cur.take_u64()?, cur.take_u64()?, cur.take_u64()?]);
         let decode_kind = decode_kind_from_byte(cur.take_u8()?)?;
         let has_text = cur.take_u8()?;
         let text = match has_text {
@@ -201,6 +205,7 @@ pub(super) fn deserialize_repo_cache(raw: &[u8]) -> Option<HashMap<String, DiskC
             rel,
             DiskCacheEntry {
                 fingerprint: FileFingerprint { len, mtime_ns },
+                stamp,
                 decode_kind,
                 text,
             },
@@ -220,7 +225,7 @@ pub(super) fn serialize_repo_cache(entries: &[DiskCacheWriteEntry]) -> Option<Ve
             continue;
         }
         let text_bytes = ent.text.as_ref().map_or(0, |t| 4 + t.len());
-        let entry_bytes = 4 + ent.rel_posix.len() + 8 + 16 + 1 + 1 + text_bytes;
+        let entry_bytes = 4 + ent.rel_posix.len() + 8 + 16 + 24 + 1 + 1 + text_bytes;
         est_bytes = est_bytes.checked_add(entry_bytes)?;
         if est_bytes > MAX_REPO_CACHE_BYTES {
             return None;
@@ -240,6 +245,9 @@ pub(super) fn serialize_repo_cache(entries: &[DiskCacheWriteEntry]) -> Option<Ve
         buf.extend_from_slice(ent.rel_posix.as_bytes());
         buf.extend_from_slice(&ent.fingerprint.len.to_le_bytes());
         buf.extend_from_slice(&ent.fingerprint.mtime_ns.to_le_bytes());
+        for part in ent.stamp.0 {
+            buf.extend_from_slice(&part.to_le_bytes());
+        }
         buf.push(kind_byte);
         if let Some(ref text) = ent.text {
             let text_len = u32::try_from(text.len()).ok()?;
@@ -299,7 +307,7 @@ fn enforce_total_cache_cap(cache_dir: &Path, keep_file: &Path) {
             }
             continue;
         }
-        if !name.ends_with(".v1.bin") {
+        if !name.ends_with(".v1.bin") && !name.ends_with(".v2.bin") {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&p) else {
@@ -547,6 +555,7 @@ mod tests {
         let text: Arc<str> = Arc::from("retained");
         let weak = Arc::downgrade(&text);
         overflow.entries.push(DiskCacheWriteEntry {
+            stamp: Default::default(),
             rel_posix: "extra.rs".into(),
             fingerprint: FileFingerprint::INVALID,
             decode_kind: IndexedDecodeKind::Utf8,
@@ -576,6 +585,7 @@ mod tests {
         let fp = FileFingerprint::from_path(&file).unwrap();
         let entries = |text: &str| {
             vec![DiskCacheWriteEntry {
+                stamp: FileChangeStamp::for_path(&file, fp).unwrap_or_default(),
                 rel_posix: "entry.rs".into(),
                 fingerprint: fp,
                 decode_kind: IndexedDecodeKind::Utf8,
@@ -609,6 +619,8 @@ mod tests {
     }
 
     fn make_temp_dir(tag: &str) -> PathBuf {
+        #[cfg(windows)]
+        crate::workspace::change_stamp::register_fixture_probe();
         let dir = std::env::temp_dir().join(format!(
             "agyrs-disk-cache-test-{tag}-{}-{}",
             std::process::id(),
@@ -618,6 +630,57 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn cold_load_rejects_unverified_or_mismatched_stamps_on_both_paths() {
+        let root = canonicalize_best_effort(&make_temp_dir("stamp"));
+        let dir = make_temp_dir("stamp-cache");
+        let file = root.join("entry.rs");
+        fs::write(&file, "fn fresh() {}").unwrap();
+        let fingerprint = FileFingerprint::from_path(&file).unwrap();
+        let mut changed = FileChangeStamp::for_path(&file, fingerprint).unwrap();
+        changed.0[2] ^= 1;
+        for stamp in [FileChangeStamp::default(), changed] {
+            for catalog_first in [true, false] {
+                let entries = vec![DiskCacheWriteEntry {
+                    rel_posix: "entry.rs".into(),
+                    fingerprint,
+                    stamp,
+                    decode_kind: IndexedDecodeKind::Utf8,
+                    text: Some(Arc::from("fn stale() {}")),
+                }];
+                save_repo_cache(dir.clone(), &root, entries, true, Arc::default());
+                let cold = RepoHandle::new(
+                    root.clone(),
+                    1024 * 1024,
+                    Arc::new(FileAstCache::new(1024)),
+                    1,
+                    None,
+                );
+                cold.full_catalog_sync_with_cache_dir(
+                    false,
+                    !catalog_first,
+                    &[],
+                    &HashMap::new(),
+                    Some(&dir),
+                );
+                if catalog_first {
+                    cold.populate_with_cache(&[], Some(&dir));
+                }
+                assert_eq!(cold.content_read_count(), 1);
+                assert_eq!(
+                    cold.read_state().files[0].text.as_deref(),
+                    Some("fn fresh() {}")
+                );
+                assert_eq!(
+                    load_repo_cache_in(&dir, &root)["entry.rs"].text.as_deref(),
+                    Some("fn fresh() {}")
+                );
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -680,6 +743,7 @@ mod tests {
         let dir = make_temp_dir("overflow-retry-cache");
         let dirty = Arc::new(AtomicBool::new(true));
         let entry = DiskCacheWriteEntry {
+            stamp: Default::default(),
             rel_posix: "entry.rs".into(),
             fingerprint: FileFingerprint::INVALID,
             decode_kind: IndexedDecodeKind::Utf8,
@@ -859,6 +923,7 @@ mod tests {
         let fp = FileFingerprint::from_path(&file).unwrap();
         for text in ["oldest", "middle", "latest"] {
             let entries = vec![DiskCacheWriteEntry {
+                stamp: FileChangeStamp::for_path(&file, fp).unwrap_or_default(),
                 rel_posix: "entry.rs".to_owned(),
                 fingerprint: fp,
                 decode_kind: IndexedDecodeKind::Utf8,

@@ -1,5 +1,6 @@
 //! Full catalog diff-merge and RAM content/trigram population on an isolated Rayon pool.
 
+use super::FileChangeStamp;
 use super::SearchContentScope;
 use super::ast_cache::FileFingerprint;
 use super::catalog::{LoadedFileContent, read_and_decode_for_index, walk_workspace_catalog};
@@ -171,10 +172,14 @@ fn load_with_cache(
             .into_par_iter()
             .map(|((idx, abs, rel, len), cached)| {
                 let item = if let Some(entry) = cached
-                    && FileFingerprint::from_path(&abs) == Some(entry.fingerprint)
+                    && ((entry.decode_kind == IndexedDecodeKind::TooLarge
+                        && len > super::repo::MAX_INDEXED_FILE_BYTES
+                        && FileFingerprint::from_path(&abs) == Some(entry.fingerprint))
+                        || FileChangeStamp::for_path(&abs, entry.fingerprint) == Some(entry.stamp))
                 {
                     LoadedFileContent {
                         fingerprint: Some(entry.fingerprint),
+                        stamp: entry.stamp,
                         decode_kind: entry.decode_kind,
                         trigrams: entry
                             .text
@@ -291,16 +296,15 @@ impl RepoHandle {
             id: u32,
             abs_path: PathBuf,
             fingerprint: FileFingerprint,
+            stamp: FileChangeStamp,
             decode_kind: IndexedDecodeKind,
             text: Option<Arc<str>>,
             tri_count: Option<usize>,
         }
 
         // Phase 1: read-only snapshot (cloning lightweight metadata & `Arc<str>` handles only).
-        let had_watcher;
         let (was_initialized, mut next_file_id, prev_file_count, has_old_trigrams, mut old_by_rel) = {
             let state = self.state.read();
-            had_watcher = state.watcher_active;
             let mut map: HashMap<String, PrevFileEntry> = HashMap::with_capacity(state.files.len());
             for f in &state.files {
                 let tri_count = state
@@ -313,6 +317,7 @@ impl RepoHandle {
                         id: f.id,
                         abs_path: f.abs_path.clone(),
                         fingerprint: f.fingerprint,
+                        stamp: f.stamp,
                         decode_kind: f.decode_kind,
                         text: f.text.clone(),
                         tri_count,
@@ -350,10 +355,9 @@ impl RepoHandle {
             };
         let loaded_disk_cache_count = cached_by_rel.len();
 
-        // A temporary or unwatched root has no event stream to invalidate a
-        // replacement preserving both length and mtime. Verify retained entries
-        // before reusing postings. Never load files outside the cached scopes.
-        if (!had_watcher || !watcher_active) && load_content && has_old_trigrams {
+        // A full rescan can race a watcher or follow a lost event. Verify retained
+        // postings independently of the event stream and avoid reading new scopes.
+        if load_content && has_old_trigrams {
             let (checked, files, reads) = run_on_sync_pool(move || {
                 let reads = std::sync::atomic::AtomicU64::new(0);
                 let updates: Vec<_> = walked
@@ -366,6 +370,19 @@ impl RepoHandle {
                             || (old.text.is_none() && old.decode_kind != IndexedDecodeKind::Binary)
                         {
                             return None;
+                        }
+                        if old.fingerprint == file.fingerprint
+                            && old.stamp != FileChangeStamp::default()
+                        {
+                            // A changed stamp takes the regular load path below. Avoid
+                            // reading, decoding and then discarding its new bytes here.
+                            return (FileChangeStamp::for_path(&file.abs_path, file.fingerprint)
+                                != Some(old.stamp))
+                            .then_some((
+                                &file.rel_posix,
+                                FileFingerprint::INVALID,
+                                FileChangeStamp::default(),
+                            ));
                         }
                         reads.fetch_add(1, Ordering::Relaxed);
                         let current = super::catalog::decode_indexed_file(
@@ -383,12 +400,13 @@ impl RepoHandle {
                         } else {
                             FileFingerprint::INVALID
                         };
-                        (fingerprint != old.fingerprint).then_some((&file.rel_posix, fingerprint))
+                        Some((&file.rel_posix, fingerprint, current.stamp))
                     })
                     .collect();
-                for (rel, fingerprint) in updates {
+                for (rel, fingerprint, stamp) in updates {
                     if let Some(old) = old_by_rel.get_mut(rel) {
                         old.fingerprint = fingerprint;
+                        old.stamp = stamp;
                     }
                 }
                 (old_by_rel, walked.files, reads.into_inner())
@@ -404,7 +422,7 @@ impl RepoHandle {
         let mut prev_catalog_changed = !was_initialized;
         let mut new_files: Vec<IndexedFile> = Vec::with_capacity(walked.files.len());
         let mut reused_with_text_count = 0usize;
-        let mut disk_cache_hits = 0usize;
+        let reads_before = self.content_read_count.load(Ordering::Relaxed);
         let mut to_load_indices: Vec<usize> = Vec::new();
         let mut removed_ids: Vec<u32> = Vec::new();
         let mut changed_ids_for_tri: Vec<u32> = Vec::new();
@@ -449,6 +467,7 @@ impl RepoHandle {
                         rel_posix: wf.rel_posix,
                         abs_path: wf.abs_path,
                         fingerprint: old.fingerprint,
+                        stamp: old.stamp,
                         decode_kind,
                         text,
                     });
@@ -466,6 +485,7 @@ impl RepoHandle {
                         rel_posix: wf.rel_posix,
                         abs_path: wf.abs_path,
                         fingerprint: wf.fingerprint,
+                        stamp: FileChangeStamp::default(),
                         decode_kind: IndexedDecodeKind::Unloaded,
                         text: None,
                     });
@@ -485,43 +505,20 @@ impl RepoHandle {
                 }
                 next_file_id = next_file_id.wrapping_add(1).max(1);
                 let idx = new_files.len();
-                let mut reused_from_disk = false;
-                let mut disk_decode = IndexedDecodeKind::Unloaded;
-                let mut disk_text: Option<Arc<str>> = None;
-                if load_content
-                    && !force_reload
-                    && let Some(cached) = cached_by_rel.remove(&wf.rel_posix)
-                    && cached.fingerprint == wf.fingerprint
-                {
-                    if let Some(ref text) = cached.text {
-                        let est = estimate_file_index_bytes(text.len(), None);
-                        if kept_budget_bytes.saturating_add(est) <= self.max_content_bytes {
-                            reused_with_text_count += 1;
-                            disk_cache_hits += 1;
-                            kept_content_bytes += text.len();
-                            kept_budget_bytes += est;
-                            disk_decode = cached.decode_kind;
-                            disk_text = Some(Arc::clone(text));
-                            reused_from_disk = true;
-                        }
-                    } else if matches!(
-                        cached.decode_kind,
-                        IndexedDecodeKind::Binary | IndexedDecodeKind::TooLarge
-                    ) {
-                        disk_cache_hits += 1;
-                        disk_decode = cached.decode_kind;
-                        reused_from_disk = true;
-                    }
+                // Full cold loads and later catalog extensions share the same handle check.
+                if force_reload {
+                    cached_by_rel.remove(&wf.rel_posix);
                 }
                 new_files.push(IndexedFile {
                     id,
                     rel_posix: wf.rel_posix,
                     abs_path: wf.abs_path,
                     fingerprint: wf.fingerprint,
-                    decode_kind: disk_decode,
-                    text: disk_text,
+                    stamp: FileChangeStamp::default(),
+                    decode_kind: IndexedDecodeKind::Unloaded,
+                    text: None,
                 });
-                if load_content && !reused_from_disk {
+                if load_content {
                     to_load_indices.push(idx);
                 }
             }
@@ -590,6 +587,7 @@ impl RepoHandle {
                             f.fingerprint = fp;
                         }
                         f.decode_kind = item.decode_kind;
+                        f.stamp = item.stamp;
                         if let Some(text) = item.text {
                             let file_budget = estimate_file_index_bytes(
                                 text.len(),
@@ -777,7 +775,8 @@ impl RepoHandle {
             let all_matched_disk = !was_initialized
                 && loaded_disk_cache_count > 0
                 && cached_by_rel.is_empty()
-                && disk_cache_hits == self.state.read().files.len();
+                && loaded_disk_cache_count == self.state.read().files.len()
+                && reads_before == self.content_read_count.load(Ordering::Relaxed);
             let should_write = !all_matched_disk
                 && (self
                     .state
@@ -809,6 +808,7 @@ impl RepoHandle {
                         .map(|f| DiskCacheWriteEntry {
                             rel_posix: f.rel_posix.clone(),
                             fingerprint: f.fingerprint,
+                            stamp: f.stamp,
                             decode_kind: f.decode_kind,
                             text: f.text.clone(),
                         })
@@ -983,6 +983,7 @@ impl RepoHandle {
                     file.fingerprint = fp;
                 }
                 file.decode_kind = item.decode_kind;
+                file.stamp = item.stamp;
                 if let Some(ref t) = item.text {
                     applied_bytes += t.len();
                 }
