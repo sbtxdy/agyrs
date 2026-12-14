@@ -72,9 +72,17 @@ def instrument(base):
     edits = crates / 'agyrs-edits/src'
     patch(edits / 'commit/fs_ops.rs', 'attempt + 1 < WINDOWS_SHARING_RETRY_ATTEMPTS',
           'attempt + 1 < WINDOWS_SHARING_RETRY_ATTEMPTS && std::env::var_os("PHASE3_ONCE").is_none()')
-    # Single-file fixtures only. Preserve file locks, CAS and transaction code.
-    patch(edits / 'lib.rs', 'Arc::clone(commit_mutex())', 'Arc::clone(gate)', 2)
-    patch(edits / 'lib.rs', 'let commit_guard = if', '''static OTHER: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>> = std::sync::OnceLock::new();
+    source = edits / 'lib.rs'
+    reservation = 'acquire_commit(&active_plans, auto_mark)'
+    if reservation.encode() in source.read_bytes():
+        # Force the exclusive gate only in the control arm. The other arm uses
+        # production slots, including any collisions between fixture names.
+        patch(source, reservation,
+              'acquire_commit(&active_plans, auto_mark || std::env::var_os("PHASE3_STRIPE").is_none())')
+        return
+    # Historical HEADs used a single mutex. Reproduce the original two-lock probe.
+    patch(source, 'Arc::clone(commit_mutex())', 'Arc::clone(gate)', 2)
+    patch(source, 'let commit_guard = if', '''static OTHER: std::sync::OnceLock<Arc<tokio::sync::Mutex<()>>> = std::sync::OnceLock::new();
         let gate = if std::env::var_os("PHASE3_STRIPE").is_some() && active_plans.len() == 1
             && active_plans[0].rel_path.starts_with("odd") {
             OTHER.get_or_init(|| Arc::new(tokio::sync::Mutex::new(())))

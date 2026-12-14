@@ -4,16 +4,14 @@ use super::FileChangeStamp;
 use super::SearchContentScope;
 use super::ast_cache::FileFingerprint;
 use super::catalog::{LoadedFileContent, read_and_decode_for_index, walk_workspace_catalog};
-use super::disk_cache::{
-    self, DiskCacheEntry, DiskCacheWriteEntry, is_disk_cache_enabled, resolve_disk_cache_dir,
-};
+use super::disk_cache::{self, DiskCacheEntry, DiskCacheWriteEntry};
 use super::repo::{IndexedDecodeKind, IndexedFile, RepoHandle, is_manifest_rel_path};
 use super::repo_watch::ForcedRehash;
 use super::trigram::{TrigramIndex, extract_unique_trigrams};
 use crate::paths::find_git_root;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 
@@ -106,17 +104,25 @@ struct LoadTarget {
     abs_path: PathBuf,
     rel_posix: String,
     len: u64,
+    cache_eligible: bool,
 }
 
 impl LoadTarget {
-    fn new(idx: usize, file: &IndexedFile) -> Self {
+    fn new(idx: usize, file: &IndexedFile, excluded: &HashSet<u32>) -> Self {
         Self {
             idx,
             id: file.id,
             abs_path: file.abs_path.clone(),
             rel_posix: file.rel_posix.clone(),
             len: file.fingerprint.len,
+            cache_eligible: file.decode_kind == IndexedDecodeKind::Unloaded
+                && !excluded.contains(&file.id),
         }
+    }
+
+    fn cache_candidate(&self) -> Option<(&str, u64)> {
+        self.cache_eligible
+            .then_some((self.rel_posix.as_str(), self.len))
     }
 
     fn load(self) -> (Self, LoadedFileContent) {
@@ -166,7 +172,8 @@ fn load_with_cache(
         .into_iter()
         .map(|target| {
             let cached = cache.remove(&target.rel_posix).filter(|entry| {
-                entry.fingerprint.len == target.len
+                target.cache_eligible
+                    && entry.fingerprint.len == target.len
                     && (entry.text.is_some()
                         || matches!(
                             entry.decode_kind,
@@ -226,7 +233,7 @@ struct FullSyncOptions<'a> {
     scopes: &'a [SearchContentScope],
     due_attempts: &'a HashMap<PathBuf, u8>,
     forced_rehash: &'a ForcedRehash,
-    explicit_cache_dir: Option<&'a std::path::Path>,
+    explicit_cache_dir: Option<&'a Path>,
 }
 
 impl RepoHandle {
@@ -273,7 +280,7 @@ impl RepoHandle {
         load_content: bool,
         scopes: &[SearchContentScope],
         due_attempts: &HashMap<PathBuf, u8>,
-        explicit_cache_dir: Option<&std::path::Path>,
+        explicit_cache_dir: Option<&Path>,
     ) {
         let forced = ForcedRehash::default();
         self.full_catalog_sync_inner(FullSyncOptions {
@@ -310,6 +317,7 @@ impl RepoHandle {
             mut next_file_version,
             prev_file_count,
             has_old_trigrams,
+            resident_bytes,
             mut old_by_rel,
         ) = {
             let state = self.state.read();
@@ -322,20 +330,24 @@ impl RepoHandle {
                     .map(|tri| tri.file_trigram_count(f.id));
                 map.insert(f.rel_posix.clone(), (f.clone(), tri_count));
             }
+            let index_bytes = state
+                .trigrams
+                .as_ref()
+                .map_or(0, TrigramIndex::approx_bytes);
             (
                 state.initialized,
                 state.next_file_id,
                 state.next_file_version,
                 state.files.len(),
                 state.trigrams.is_some(),
+                state.content_bytes.saturating_add(index_bytes),
                 map,
             )
         };
 
-        let cache_dir: Option<PathBuf> = if let Some(dir) = explicit_cache_dir {
-            Some(dir.to_path_buf())
-        } else if load_content && scopes.is_empty() && is_disk_cache_enabled() {
-            resolve_disk_cache_dir(&self.root)
+        // Only full loads can publish. Scoped reads wait for the final set of load targets.
+        let cache_dir = if load_content && scopes.is_empty() {
+            self.disk_cache_dir(explicit_cache_dir, true)
         } else {
             None
         };
@@ -343,15 +355,13 @@ impl RepoHandle {
             && load_content
             && scopes.is_empty()
             && !self.state.read().content_loaded;
-        let mut cached_by_rel: HashMap<String, DiskCacheEntry> =
-            if (!was_initialized || extending) && load_content && scopes.is_empty() {
-                cache_dir
-                    .as_deref()
-                    .map(|dir| disk_cache::load_repo_cache_in(dir, &self.root))
-                    .unwrap_or_default()
-            } else {
-                HashMap::new()
-            };
+        let mut cached_by_rel = if let Some(dir) = &cache_dir
+            && (!was_initialized || extending)
+        {
+            disk_cache::load_repo_cache_in(dir, &self.root)
+        } else {
+            HashMap::new()
+        };
         let loaded_disk_cache_count = cached_by_rel.len();
 
         // A full rescan can race a watcher or follow a lost event. Verify retained
@@ -430,17 +440,11 @@ impl RepoHandle {
 
         for wf in walked.files {
             let force_reload = forced_rehash.matches_path(&wf.abs_path);
-            if extending
-                && (force_reload
-                    || old_by_rel.get(&wf.rel_posix).is_none_or(|(old, _)| {
-                        excluded.contains(&old.id)
-                            || old.decode_kind != IndexedDecodeKind::Unloaded
-                            || old.fingerprint != wf.fingerprint
-                    }))
-            {
-                cached_by_rel.remove(&wf.rel_posix);
-            }
             if let Some((mut old, tri_count)) = old_by_rel.remove(&wf.rel_posix) {
+                if extending && old.decode_kind != IndexedDecodeKind::Unloaded {
+                    // Release duplicate disk texts before building additional postings.
+                    cached_by_rel.remove(&wf.rel_posix);
+                }
                 if old.fingerprint == wf.fingerprint && !force_reload {
                     let (decode_kind, text) = if load_content {
                         if let Some(ref t) = old.text {
@@ -505,10 +509,6 @@ impl RepoHandle {
                 let version = next_file_version;
                 next_file_version = next_file_version.wrapping_add(1).max(1);
                 let idx = new_files.len();
-                // Full cold loads and later catalog extensions share the same handle check.
-                if force_reload {
-                    cached_by_rel.remove(&wf.rel_posix);
-                }
                 new_files.push(IndexedFile {
                     id,
                     rel_posix: wf.rel_posix,
@@ -550,14 +550,23 @@ impl RepoHandle {
             if estimated_budget_bytes > self.max_content_bytes {
                 content_partial = true;
             } else {
-                let load_targets = to_load_indices
+                let load_targets: Vec<_> = to_load_indices
                     .iter()
                     .filter(|&&idx| {
                         scopes.is_empty()
                             || scopes.iter().any(|s| s.matches(&new_files[idx].rel_posix))
                     })
-                    .map(|&idx| LoadTarget::new(idx, &new_files[idx]))
+                    .map(|&idx| LoadTarget::new(idx, &new_files[idx], &excluded))
                     .collect();
+                if !scopes.is_empty() {
+                    // The old index stays resident until commit. Its allocated postings
+                    // can exceed the per-file estimate for the retained content.
+                    cached_by_rel = self.scoped_cache(
+                        explicit_cache_dir,
+                        load_targets.iter().filter_map(LoadTarget::cache_candidate),
+                        estimated_budget_bytes.max(resident_bytes),
+                    );
+                }
 
                 let mut fresh_tri_entries: Vec<(u32, Option<Vec<u32>>)> = Vec::new();
                 for batch in split_load_batches(load_targets) {
@@ -825,7 +834,7 @@ impl RepoHandle {
     pub(super) fn populate_with_cache(
         &self,
         scopes: &[SearchContentScope],
-        explicit_cache_dir: Option<&std::path::Path>,
+        explicit_cache_dir: Option<&Path>,
     ) {
         let (targets, catalog_file_count, previous_bytes, previous_index_bytes) = {
             let state = self.state.read();
@@ -840,7 +849,7 @@ impl RepoHandle {
                     f.decode_kind == IndexedDecodeKind::Unloaded
                         && (scopes.is_empty() || scopes.iter().any(|s| s.matches(&f.rel_posix)))
                 })
-                .map(|(idx, f)| LoadTarget::new(idx, f))
+                .map(|(idx, f)| LoadTarget::new(idx, f, &state.disk_cache_exclusions))
                 .collect();
             (
                 targets,
@@ -850,33 +859,27 @@ impl RepoHandle {
             )
         };
 
-        let cache_dir = if !scopes.is_empty() {
-            None
-        } else if let Some(dir) = explicit_cache_dir {
-            Some(dir.to_owned())
-        } else if is_disk_cache_enabled() {
-            resolve_disk_cache_dir(&self.root)
-        } else {
-            None
-        };
-        let mut cache = cache_dir
-            .as_deref()
-            .map(|dir| disk_cache::load_repo_cache_in(dir, &self.root))
-            .unwrap_or_default();
-        let cached_count = cache.len();
-        if !cache.is_empty() {
-            let state = self.state.read();
-            for id in &state.disk_cache_exclusions {
-                if let Some(&idx) = state.id_to_idx.get(id) {
-                    cache.remove(&state.files[idx].rel_posix);
-                }
-            }
-        }
-        let reads_before = self.content_read_count.load(Ordering::Relaxed);
-        let target_count = targets.len();
         let mut total_bytes = previous_bytes;
         let mut estimated_budget_bytes =
             previous_bytes.saturating_add(previous_index_bytes.unwrap_or(0));
+        let (cache_dir, mut cache) = if scopes.is_empty() {
+            let dir = self.disk_cache_dir(explicit_cache_dir, true);
+            let cache = dir
+                .as_deref()
+                .map(|dir| disk_cache::load_repo_cache_in(dir, &self.root))
+                .unwrap_or_default();
+            (dir, cache)
+        } else {
+            let cache = self.scoped_cache(
+                explicit_cache_dir,
+                targets.iter().filter_map(LoadTarget::cache_candidate),
+                estimated_budget_bytes,
+            );
+            (None, cache)
+        };
+        let cached_count = cache.len();
+        let reads_before = self.content_read_count.load(Ordering::Relaxed);
+        let target_count = targets.len();
         let mut partial = false;
         let mut loaded_updates = Vec::with_capacity(target_count);
         let mut tri_entries: Vec<(u32, Option<Vec<u32>>)> = Vec::with_capacity(target_count);
@@ -1016,6 +1019,7 @@ mod tests {
             abs_path: PathBuf::from(format!("f_{idx}.rs")),
             rel_posix: format!("f_{idx}.rs"),
             len,
+            cache_eligible: true,
         }
     }
 

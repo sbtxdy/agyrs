@@ -469,7 +469,7 @@ fn check_single_plan_boundary_under_lock(
 }
 
 /// Re-verifies workspace confinement, `.git` protection, and `--read-only-dir` boundaries while
-/// holding the transaction mutex and file locks, immediately before committing writes to disk.
+/// holding the commit guard and file locks, immediately before committing writes to disk.
 pub(crate) fn verify_plans_boundaries_under_lock(
     plans: Vec<PlannedWrite>,
     policy: &LockBoundaryPolicy<'_>,

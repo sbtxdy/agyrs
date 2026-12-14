@@ -27,8 +27,10 @@ use crate::commit::cas::{
     CasVerificationResult, LockBoundaryPolicy, verify_plans_boundaries_under_lock,
     verify_plans_unchanged_on_disk,
 };
-use crate::commit::file_lock::{LockAcquireError, acquire_for_plans_cancellable};
-use crate::commit::transaction::{CommitReceipt, commit_mutex, commit_planned_writes};
+use crate::commit::file_lock::{
+    LockAcquireError, acquire_commit, acquire_for_plans_cancellable, dispatch_commit,
+};
+use crate::commit::transaction::{CommitReceipt, commit_planned_writes};
 use crate::parse::validation::prepare_request_batch;
 use crate::plan::planner::plan_batch_entries;
 use crate::plan::sig_impact::{collect_exported_sig_deltas, prefetch_cached_old_symbols};
@@ -640,27 +642,28 @@ async fn run_transaction(
         } else {
             None
         };
-        let commit_guard = if let Some(cancel) = services.cancel {
+        let acquire = acquire_commit(&active_plans, auto_mark);
+        let reservation = if let Some(cancel) = services.cancel {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => {
                     return cancelled_before_commit_output(verify_status, max_bytes);
                 }
-                guard = Arc::clone(commit_mutex()).lock_owned() => guard,
+                guard = acquire => guard,
             }
         } else {
-            Arc::clone(commit_mutex()).lock_owned().await
+            acquire.await
         };
-        let cancel_bg = services.cancel.cloned();
-        let phase2_outcome = tokio::task::spawn_blocking(move || {
+        let Some(phase2_outcome) = dispatch_commit(services.cancel, move |cancel_bg| {
             // Declare before the locks so even an early abort invalidates only after unlock.
             let mut stale = workspace_engine.map(|engine| MutationNotice {
                 engine,
                 paths: Vec::new(),
             });
-            let _guard = commit_guard;
-            let _file_locks = match acquire_for_plans_cancellable(&active_plans, cancel_bg.as_ref())
-            {
+            let Some(_guard) = reservation.enter(&cancel_bg) else {
+                return Err(cancelled_before_commit_output(verify_status, max_bytes));
+            };
+            let _file_locks = match acquire_for_plans_cancellable(&active_plans, Some(&cancel_bg)) {
                 Ok(locks) => locks,
                 Err(LockAcquireError::Cancelled) => {
                     return Err(cancelled_before_commit_output(verify_status, max_bytes));
@@ -694,10 +697,7 @@ async fn run_transaction(
                 &mut syntax_warnings,
             )?;
 
-            if cancel_bg
-                .as_ref()
-                .is_some_and(CancellationToken::is_cancelled)
-            {
+            if cancel_bg.is_cancelled() {
                 return Err(cancelled_before_commit_output(verify_status, max_bytes));
             }
 
@@ -756,7 +756,10 @@ async fn run_transaction(
             }
             Ok::<_, ToolOutput>((active_plans, errors, syntax_warnings, receipt, tx, notice))
         })
-        .await;
+        .await
+        else {
+            return cancelled_before_commit_output(verify_status, max_bytes);
+        };
 
         match phase2_outcome {
             Ok(Ok((plans_back, errors_back, warnings_back, receipt, recorded, notice))) => {

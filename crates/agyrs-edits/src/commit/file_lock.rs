@@ -1,15 +1,20 @@
-//! Cross-process 256-slot sharded advisory write lock in OS temp directory.
+//! Process-local commit ordering and cross-process advisory locks in the OS temp directory.
 
 use crate::commit::fs_ops::{canonicalize_target_path, normalize_path_key};
 use crate::lock_diagnostics::format_io_error;
-use crate::types::PlannedWrite;
+use crate::types::{DiskSnapshot, PlanOp, PlannedWrite};
+use agyrs_core::paths::is_windows_unc_path;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio_util::sync::CancellationToken;
+
+#[cfg(test)]
+mod tests;
 
 const LOCK_SLOTS: usize = 256;
 pub(crate) const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -17,6 +22,115 @@ const INITIAL_BACKOFF: Duration = Duration::from_millis(5);
 const MAX_BACKOFF: Duration = Duration::from_millis(50);
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV1A_PRIME: u64 = 0x0100_0000_01b3;
+
+// Only replacements of existing regular files may share the gate. Directory changes,
+// renames, checkpoint publication and rollback need a stable view of the whole batch.
+static COMMIT_GATE: RwLock<()> = RwLock::const_new(());
+static COMMIT_SLOTS: [Mutex<()>; LOCK_SLOTS] = [const { Mutex::const_new(()) }; LOCK_SLOTS];
+
+pub(crate) enum CommitReservation {
+    Exclusive,
+    Slots(Vec<MutexGuard<'static, ()>>),
+}
+
+pub(crate) enum CommitGuard {
+    Exclusive {
+        _gate: RwLockWriteGuard<'static, ()>,
+    },
+    Shared {
+        _slots: Vec<MutexGuard<'static, ()>>,
+        _gate: RwLockReadGuard<'static, ()>,
+    },
+}
+
+fn replacement_slots(plans: &[PlannedWrite]) -> Option<Vec<usize>> {
+    let mut slots = Vec::with_capacity(plans.len());
+    for plan in plans.iter().filter(|plan| plan.needs_snapshot_check()) {
+        // Text edits follow links to the canonical write target. Atomic replacement
+        // changes the file ID, so serialize by directory entry across replacements.
+        let path = &plan.write_target_path;
+        let spelling = path.to_str()?;
+        if !matches!(plan.op, PlanOp::Write { created: false })
+            || !matches!(plan.source, DiskSnapshot::RegularFile { .. })
+            || plan.replace_symlink_entry
+            || plan.restore_link.is_some()
+            || !path.is_absolute()
+            || is_windows_unc_path(spelling)
+            || spelling.contains('~')
+            // Staging and recovery siblings belong to another transaction's lock set.
+            || path.file_name()?.to_str()?.to_ascii_lowercase().contains(".agy-")
+        {
+            return None;
+        }
+        slots.push(slot_for_entry(path));
+    }
+    slots.sort_unstable();
+    slots.dedup();
+    Some(slots)
+}
+
+/// Reserve distinct slots in ascending order before dispatch. Exclusive operations
+/// never wait for slots, and no queued blocking task owns the gate.
+pub(crate) async fn acquire_commit(plans: &[PlannedWrite], auto_mark: bool) -> CommitReservation {
+    if !auto_mark && let Some(slots) = replacement_slots(plans) {
+        let mut held = Vec::with_capacity(slots.len());
+        for slot in slots {
+            held.push(COMMIT_SLOTS[slot].lock().await);
+        }
+        CommitReservation::Slots(held)
+    } else {
+        CommitReservation::Exclusive
+    }
+}
+
+/// The caller owns the queued closure (including its slots) until the worker takes it.
+/// Only cancellation that wins this handoff can report no effects without joining.
+pub(crate) async fn dispatch_commit<T: Send + 'static>(
+    cancel: Option<&CancellationToken>,
+    commit: impl FnOnce(CancellationToken) -> T + Send + 'static,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    let cancel = cancel
+        .map(CancellationToken::child_token)
+        .unwrap_or_default();
+    let _cancel_on_drop = cancel.clone().drop_guard();
+    let cancel_bg = cancel.clone();
+    let queued = Arc::new(parking_lot::Mutex::new(Some(commit)));
+    let worker = Arc::downgrade(&queued);
+    let mut task = tokio::task::spawn_blocking(move || {
+        let commit = worker.upgrade()?.lock().take()?;
+        Some(commit(cancel_bg))
+    });
+    if let Some(result) = cancel.run_until_cancelled(&mut task).await {
+        return result.transpose();
+    }
+    if queued.lock().take().is_some() {
+        task.abort();
+        return None;
+    }
+    task.await.transpose()
+}
+
+impl CommitReservation {
+    /// Only called inside the blocking worker. Drive the lock and cancellation
+    /// directly on this thread, keeping our FIFO position until granted or cancelled.
+    pub(crate) fn enter(self, cancel: &CancellationToken) -> Option<CommitGuard> {
+        tokio::runtime::Handle::current().block_on(cancel.run_until_cancelled(async {
+            match self {
+                Self::Slots(slots) => CommitGuard::Shared {
+                    _gate: COMMIT_GATE.read().await,
+                    _slots: slots,
+                },
+                Self::Exclusive => CommitGuard::Exclusive {
+                    _gate: COMMIT_GATE.write().await,
+                },
+            }
+        }))
+    }
+}
+
+pub(crate) fn exclusive_commit() -> RwLockWriteGuard<'static, ()> {
+    COMMIT_GATE.blocking_write()
+}
 
 #[derive(Debug)]
 pub(crate) struct FileLockGuard {
@@ -52,7 +166,11 @@ fn slot_for_path(path: &Path, parent_canon_map: &HashMap<&Path, PathBuf>) -> usi
         }
         _ => path.to_path_buf(),
     };
-    let key = normalize_path_key(&link_path);
+    slot_for_entry(&link_path)
+}
+
+fn slot_for_entry(path: &Path) -> usize {
+    let key = normalize_path_key(path);
     (fnv1a_64(key.as_bytes()) as usize) & (LOCK_SLOTS - 1)
 }
 

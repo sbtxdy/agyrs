@@ -1,14 +1,11 @@
 use super::actions::mark_label_in_session;
 use super::*;
 use crate::lock_diagnostics::LockConflicts;
-use crate::tests::TestDir;
+use crate::tests::{TestDir, isolated_plugin_data};
 use crate::{LockDiagnostics, ToolRuntimeConfig};
 use parking_lot::Mutex;
 use proptest::prelude::*;
 use serde_json::{Value, json};
-
-#[path = "../../../../tests/isolated_plugin_data.rs"]
-mod isolated_plugin_data;
 
 fn cfg() -> ToolRuntimeConfig {
     ToolRuntimeConfig {

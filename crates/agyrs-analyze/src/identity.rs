@@ -35,7 +35,7 @@ impl SiteKind {
     }
 }
 
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
 pub(crate) struct Bindings {
     pub files: HashSet<String>,
     pub lines: HashSet<usize>,
@@ -49,6 +49,30 @@ pub(crate) struct Bindings {
 pub(crate) type Reexports = HashMap<String, Vec<(String, String)>>;
 
 impl Bindings {
+    /// Approximate retained bytes after trace has taken the re-export table.
+    pub(crate) fn link_weight(&self) -> usize {
+        fn strings(values: &HashSet<String>) -> usize {
+            values.capacity() * 32 + values.iter().map(String::capacity).sum::<usize>()
+        }
+        debug_assert!(self.exports.is_empty());
+        size_of::<Self>()
+            + strings(&self.files)
+            + self.lines.capacity() * 16
+            + self.names.capacity() * 96
+            + self
+                .names
+                .iter()
+                .map(|(key, paths)| key.capacity() + strings(paths))
+                .sum::<usize>()
+            + (self.aliases.capacity() + self.modules.capacity()) * 64
+            + self
+                .aliases
+                .iter()
+                .chain(&self.modules)
+                .map(|(name, target)| name.capacity() + target.capacity())
+                .sum::<usize>()
+    }
+
     pub fn collect(
         source: &str,
         lines: &[&str],

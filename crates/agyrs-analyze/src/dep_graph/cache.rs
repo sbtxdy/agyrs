@@ -1611,6 +1611,10 @@ mod tests {
         assert!(cache_ext.cached_resolver_if_fresh(cat + 1, man).is_none());
         assert!(cache_ext.cached_resolver_if_fresh(cat, man + 1).is_none());
 
+        // A manifest can appear before the watcher advances either generation.
+        fs::write(canon.join("tsconfig.json"), "{}").unwrap();
+        assert!(cache_ext.cached_resolver_if_fresh(cat, man).is_none());
+
         let _ = fs::remove_dir_all(&root);
     }
 

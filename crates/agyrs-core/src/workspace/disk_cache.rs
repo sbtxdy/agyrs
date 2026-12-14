@@ -6,17 +6,17 @@
 
 use super::FileChangeStamp;
 use super::ast_cache::FileFingerprint;
-use super::repo::IndexedDecodeKind;
+use super::repo::{IndexedDecodeKind, MAX_INDEXED_FILE_BYTES, RepoHandle};
 use crate::env_flags::read_optional_env_bool;
 use crate::paths::{
     canonicalize_best_effort, is_safe_private_storage_dir, resolve_plugin_data_dir, short_path_hash,
 };
 use parking_lot::Mutex;
 use std::collections::hash_map::RandomState;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::hash::BuildHasher;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -26,6 +26,8 @@ const MAGIC: &[u8; 8] = b"AGYIC002";
 const SHA256_LEN: usize = 32;
 /// Maximum size of a single serialized repo cache file (64 MiB).
 pub(super) const MAX_REPO_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// V2 has a single checksum, so even a filtered read must scan the entire snapshot.
+const MAX_SCOPED_CACHE_BYTES: u64 = 8 * 1024 * 1024;
 /// Maximum total size across cache versions under `index-cache` (256 MiB).
 const MAX_TOTAL_CACHE_BYTES: usize = 256 * 1024 * 1024;
 const STALE_TEMP_AGE: Duration = Duration::from_secs(60);
@@ -68,25 +70,67 @@ pub(super) struct DiskCacheWriteEntry {
     pub(super) text: Option<Arc<str>>,
 }
 
-pub(super) fn is_disk_cache_enabled() -> bool {
-    let flag = read_optional_env_bool("AGYRS_INDEX_DISK_CACHE")
-        .ok()
-        .flatten();
+fn resolve_disk_cache_flag(raw: Result<Option<bool>, String>, enabled_by_default: bool) -> bool {
+    match raw {
+        Ok(Some(enabled)) => enabled,
+        Ok(None) => enabled_by_default,
+        Err(_) => false,
+    }
+}
+
+fn is_disk_cache_enabled(enabled_by_default: bool) -> bool {
+    let raw = read_optional_env_bool("AGYRS_INDEX_DISK_CACHE");
     if cfg!(test) {
         let has_explicit_plugin_data = std::env::var_os("AGYRS_PLUGIN_DATA")
             .is_some_and(|v| !v.to_string_lossy().trim().is_empty());
-        return flag == Some(true) && has_explicit_plugin_data;
+        return matches!(raw, Ok(Some(true))) && has_explicit_plugin_data;
     }
-    flag.unwrap_or(true)
+    resolve_disk_cache_flag(raw, enabled_by_default)
 }
 
-pub(super) fn resolve_disk_cache_dir(workspace_root: &Path) -> Option<PathBuf> {
-    let data_dir = resolve_plugin_data_dir()?;
-    let cache_dir = data_dir.join("index-cache");
-    if !is_safe_private_storage_dir(&cache_dir, workspace_root) {
-        return None;
+impl RepoHandle {
+    pub(super) fn disk_cache_dir(
+        &self,
+        explicit: Option<&Path>,
+        enabled_by_default: bool,
+    ) -> Option<PathBuf> {
+        if let Some(dir) = explicit {
+            return Some(dir.to_owned());
+        }
+        if !is_disk_cache_enabled(enabled_by_default) {
+            return None;
+        }
+        let cache_dir = resolve_plugin_data_dir()?.join("index-cache");
+        if !is_safe_private_storage_dir(&cache_dir, &self.root) {
+            return None;
+        }
+        Some(cache_dir)
     }
-    Some(cache_dir)
+
+    pub(super) fn scoped_cache<'a>(
+        &self,
+        explicit: Option<&Path>,
+        candidates: impl Iterator<Item = (&'a str, u64)> + Clone,
+        used_bytes: usize,
+    ) -> HashMap<String, DiskCacheEntry> {
+        if !FileChangeStamp::has_probe()
+            || used_bytes >= self.max_content_bytes
+            || candidates.clone().next().is_none()
+        {
+            return HashMap::new();
+        }
+        // V2 must hash the entire snapshot. Opt in for scoped reads: fewer I/O
+        // requests can still cost more than parallel reads on a warm filesystem.
+        let Some(dir) = self.disk_cache_dir(explicit, false) else {
+            return HashMap::new();
+        };
+        load_scoped_repo_cache_in(
+            &dir,
+            &self.root,
+            candidates,
+            self.max_content_bytes - used_bytes,
+        )
+    }
 }
 
 fn cache_file_path(cache_dir: &Path, workspace_root: &Path) -> PathBuf {
@@ -163,7 +207,10 @@ fn sha256_bytes(data: &[u8]) -> Option<[u8; SHA256_LEN]> {
     Some(crate::rev::sha256_bytes(data))
 }
 
-pub(super) fn deserialize_repo_cache(raw: &[u8]) -> Option<HashMap<String, DiskCacheEntry>> {
+fn deserialize_repo_cache(
+    raw: &[u8],
+    wanted: Option<&HashSet<&str>>,
+) -> Option<HashMap<String, DiskCacheEntry>> {
     if raw.len() < MAGIC.len() + 4 + SHA256_LEN || raw.len() > MAX_REPO_CACHE_BYTES {
         return None;
     }
@@ -183,10 +230,11 @@ pub(super) fn deserialize_repo_cache(raw: &[u8]) -> Option<HashMap<String, DiskC
         return None;
     }
     let count = cur.take_u32()? as usize;
-    let mut map = HashMap::with_capacity(count.min(65_536));
+    let capacity = wanted.map_or(count, |paths| paths.len().min(count));
+    let mut map = HashMap::with_capacity(capacity.min(65_536));
     for _ in 0..count {
         let rel_len = cur.take_u32()? as usize;
-        let rel = cur.take_str(rel_len)?.to_string();
+        let rel = cur.take_str(rel_len)?;
         let len = cur.take_u64()?;
         let mtime_ns = cur.take_i128()?;
         let stamp = FileChangeStamp([cur.take_u64()?, cur.take_u64()?, cur.take_u64()?]);
@@ -196,18 +244,21 @@ pub(super) fn deserialize_repo_cache(raw: &[u8]) -> Option<HashMap<String, DiskC
             0 => None,
             1 => {
                 let text_len = cur.take_u32()? as usize;
-                let s = cur.take_str(text_len)?;
-                Some(Arc::<str>::from(s))
+                Some(cur.take_str(text_len)?)
             }
             _ => return None,
         };
+        // Validate every record, but only own paths and texts needed by this load.
+        if wanted.is_some_and(|paths| !paths.contains(rel)) {
+            continue;
+        }
         map.insert(
-            rel,
+            rel.to_owned(),
             DiskCacheEntry {
                 fingerprint: FileFingerprint { len, mtime_ns },
                 stamp,
                 decode_kind,
-                text,
+                text: text.map(Arc::from),
             },
         );
     }
@@ -267,18 +318,47 @@ pub(super) fn load_repo_cache_in(
     cache_dir: &Path,
     workspace_root: &Path,
 ) -> HashMap<String, DiskCacheEntry> {
-    let path = cache_file_path(cache_dir, workspace_root);
-    let Ok(meta) = fs::symlink_metadata(&path) else {
-        return HashMap::new();
-    };
-    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > MAX_REPO_CACHE_BYTES as u64
-    {
+    read_cache_bytes(cache_dir, workspace_root, MAX_REPO_CACHE_BYTES as u64)
+        .and_then(|raw| deserialize_repo_cache(&raw, None))
+        .unwrap_or_default()
+}
+
+fn load_scoped_repo_cache_in<'a>(
+    cache_dir: &Path,
+    workspace_root: &Path,
+    targets: impl Iterator<Item = (&'a str, u64)> + Clone,
+    remaining_bytes: usize,
+) -> HashMap<String, DiskCacheEntry> {
+    // Allow at most twice the source bytes plus one page per avoided file read.
+    // Oversized files are skipped by the decoder without reading their contents.
+    let targets = targets.filter(|&(_, len)| len <= MAX_INDEXED_FILE_BYTES);
+    let limit = targets
+        .clone()
+        .fold(0u64, |sum, (_, len)| sum.saturating_add(2 * len + 4096))
+        .min(MAX_SCOPED_CACHE_BYTES)
+        .min(remaining_bytes as u64);
+    if limit == 0 {
         return HashMap::new();
     }
-    let Ok(raw) = fs::read(&path) else {
+    let Some(raw) = read_cache_bytes(cache_dir, workspace_root, limit) else {
         return HashMap::new();
     };
-    deserialize_repo_cache(&raw).unwrap_or_default()
+    let wanted = targets.map(|(rel, _)| rel).collect();
+    deserialize_repo_cache(&raw, Some(&wanted)).unwrap_or_default()
+}
+
+fn read_cache_bytes(cache_dir: &Path, workspace_root: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let path = cache_file_path(cache_dir, workspace_root);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > max_bytes {
+        return None;
+    }
+    // A concurrent publisher can swap in a larger file after the size check.
+    // Cap the actual read too, reserving one extra byte to detect a longer file.
+    let file = fs::File::open(path).ok()?;
+    let mut raw = Vec::with_capacity(meta.len() as usize + 1);
+    file.take(meta.len() + 1).read_to_end(&mut raw).ok()?;
+    (raw.len() as u64 == meta.len()).then_some(raw)
 }
 
 fn enforce_total_cache_cap(cache_dir: &Path, keep_file: &Path) {
@@ -525,7 +605,19 @@ fn save_repo_cache_with_gen(
 mod tests {
     use super::*;
     use crate::paths::canonicalize_best_effort;
-    use crate::workspace::{FileAstCache, RepoHandle, SearchContentScope, TrigramQueryResult};
+    use crate::workspace::{FileAstCache, SearchContentScope, TrigramQueryResult};
+
+    #[test]
+    fn disk_cache_env_flag_applies_default_overrides_and_fails_closed() {
+        assert!(resolve_disk_cache_flag(Ok(None), true));
+        assert!(!resolve_disk_cache_flag(Ok(None), false));
+        assert!(resolve_disk_cache_flag(Ok(Some(true)), true));
+        assert!(resolve_disk_cache_flag(Ok(Some(true)), false));
+        assert!(!resolve_disk_cache_flag(Ok(Some(false)), true));
+        assert!(!resolve_disk_cache_flag(Ok(Some(false)), false));
+        assert!(!resolve_disk_cache_flag(Err("invalid".into()), true));
+        assert!(!resolve_disk_cache_flag(Err("invalid".into()), false));
+    }
 
     #[test]
     fn pending_snapshots_coalesce_without_starving_other_roots() {
@@ -630,6 +722,255 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    fn open_repo(root: &Path, budget: usize) -> RepoHandle {
+        RepoHandle::new(
+            root.to_owned(),
+            budget,
+            Arc::new(FileAstCache::new(1024)),
+            1,
+            None,
+        )
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scoped_windows_reuse_only_requested_text_and_preserve_the_full_snapshot() {
+        let root = canonicalize_best_effort(&make_temp_dir("scoped"));
+        let dir = make_temp_dir("scoped-cache");
+        fs::create_dir(root.join("src")).unwrap();
+        fs::write(root.join("src/a.rs"), "fn selected() {}").unwrap();
+        fs::write(root.join("src/notes.md"), "unrelated").unwrap();
+        fs::write(root.join("b.rs"), "fn another() {}").unwrap();
+        let open = || open_repo(&root, 1024 * 1024);
+        let seed = open();
+        seed.full_catalog_sync_with_cache_dir(false, true, &[], &HashMap::new(), Some(&dir));
+        assert_eq!(seed.content_read_count(), 3);
+        let path = cache_file_path(&dir, &root);
+        let snapshot = fs::read(&path).unwrap();
+        let stamp = SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+
+        let src = [SearchContentScope::new("src", Some("rust")).unwrap()];
+        let rust = [SearchContentScope::new("", Some("rust")).unwrap()];
+        for catalog_first in [false, true] {
+            let repo = open();
+            let search = |scopes: &[SearchContentScope]| {
+                if catalog_first {
+                    repo.populate_with_cache(scopes, Some(&dir));
+                } else {
+                    repo.full_catalog_sync_with_cache_dir(
+                        false,
+                        true,
+                        scopes,
+                        &HashMap::new(),
+                        Some(&dir),
+                    );
+                }
+            };
+            if catalog_first {
+                repo.full_catalog_sync(true, false);
+            }
+            search(&src);
+            assert_eq!(repo.content_read_count(), 0);
+            {
+                let state = repo.read_state();
+                let selected = &state.files[state.path_to_idx["src/a.rs"]];
+                assert_eq!(selected.text.as_deref(), Some("fn selected() {}"));
+                assert_eq!(state.content_bytes, "fn selected() {}".len());
+                assert!(!state.content_loaded);
+                assert!(state.covers_request(&src));
+                assert!(!state.covers_request(&rust));
+                assert!(matches!(
+                    state.trigrams.as_ref().unwrap().query_literal("selected", true),
+                    TrigramQueryResult::Candidates(ids) if ids == [selected.id]
+                ));
+            }
+            search(&rust);
+            assert_eq!(repo.content_read_count(), 0);
+            let state = repo.read_state();
+            assert_eq!(
+                state.files[state.path_to_idx["b.rs"]].text.as_deref(),
+                Some("fn another() {}")
+            );
+            assert_eq!(
+                state.files[state.path_to_idx["src/notes.md"]].decode_kind,
+                IndexedDecodeKind::Unloaded
+            );
+            assert!(!state.content_loaded);
+            assert!(state.covers_request(&rust));
+            assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), stamp);
+            assert_eq!(fs::read(&path).unwrap(), snapshot);
+        }
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scoped_extension_reserves_resident_index_bytes_on_both_paths() {
+        const BUDGET: usize = 200;
+        let root = canonicalize_best_effort(&make_temp_dir("scoped-resident"));
+        let dir = make_temp_dir("scoped-resident-cache");
+        fs::write(root.join("a.rs"), "abc").unwrap();
+        fs::write(root.join("b.md"), "x").unwrap();
+        let seed = open_repo(&root, 1024 * 1024);
+        seed.full_catalog_sync_with_cache_dir(false, true, &[], &HashMap::new(), Some(&dir));
+        let snapshot_bytes = fs::metadata(cache_file_path(&dir, &root)).unwrap().len() as usize;
+        assert_eq!(snapshot_bytes, 172);
+        let scopes = [
+            SearchContentScope::new("", Some("rust")).unwrap(),
+            SearchContentScope::new("", Some("md")).unwrap(),
+        ];
+        for watched in [true, false] {
+            let repo = open_repo(&root, BUDGET);
+            let rescan = |requested: &[SearchContentScope]| {
+                repo.full_catalog_sync_with_cache_dir(
+                    watched,
+                    true,
+                    requested,
+                    &HashMap::new(),
+                    Some(&dir),
+                );
+            };
+            rescan(&scopes[..1]);
+            assert_eq!(repo.content_read_count(), 0);
+            {
+                let state = repo.read_state();
+                let index = state.trigrams.as_ref().unwrap();
+                assert_eq!(state.content_bytes, 3);
+                assert!(BUDGET - (state.content_bytes + index.approx_bytes()) < snapshot_bytes);
+            }
+            if watched {
+                repo.populate_with_cache(&scopes, Some(&dir));
+            } else {
+                rescan(&scopes);
+            }
+            assert_eq!(repo.content_read_count(), 1, "watched={watched}");
+            let state = repo.read_state();
+            assert!(state.covers_request(&scopes));
+            assert_eq!(
+                state.files[state.path_to_idx["b.md"]].text.as_deref(),
+                Some("x")
+            );
+        }
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scoped_load_checks_stamps_and_exclusions_even_with_matching_fingerprints() {
+        let root = canonicalize_best_effort(&make_temp_dir("scoped-stamp"));
+        let dir = make_temp_dir("scoped-stamp-cache");
+        let mut entries = Vec::new();
+        for (name, cached) in [
+            ("changed.rs", "outdate.rs"),
+            ("excluded.rs", "obsolete.rs"),
+            ("stable.rs", "stable.rs"),
+        ] {
+            let file = root.join(name);
+            fs::write(&file, name).unwrap();
+            let fingerprint = FileFingerprint::from_path(&file).unwrap();
+            let mut stamp = FileChangeStamp::for_path(&file, fingerprint).unwrap();
+            if name == "changed.rs" {
+                stamp.0[2] ^= 1;
+            }
+            entries.push(DiskCacheWriteEntry {
+                rel_posix: name.to_owned(),
+                fingerprint,
+                stamp,
+                decode_kind: IndexedDecodeKind::Utf8,
+                text: Some(Arc::from(cached)),
+            });
+        }
+        save_repo_cache(dir.clone(), &root, entries, true, Arc::default());
+        let scopes = [SearchContentScope::new("", Some("rs")).unwrap()];
+        for watched in [false, true] {
+            let repo = open_repo(&root, 1024 * 1024);
+            repo.full_catalog_sync(watched, false);
+            let dirty = HashSet::from([root.join("excluded.rs")]);
+            assert!(!repo.apply_incremental_dirty_paths(&dirty));
+            if watched {
+                repo.populate_with_cache(&scopes, Some(&dir));
+            } else {
+                repo.full_catalog_sync_with_cache_dir(
+                    false,
+                    true,
+                    &scopes,
+                    &HashMap::new(),
+                    Some(&dir),
+                );
+            }
+            assert_eq!(repo.content_read_count(), 2);
+            let state = repo.read_state();
+            assert!(state.disk_snapshot_dirty.load(Ordering::Acquire));
+            for file in &state.files {
+                assert_eq!(file.text.as_deref(), Some(file.rel_posix.as_str()));
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn scoped_cache_limits_reads_and_validates_unselected_records() {
+        let root = canonicalize_best_effort(&make_temp_dir("scoped-limit"));
+        let dir = make_temp_dir("scoped-limit-cache");
+        fs::write(root.join("a.md"), "a".repeat(8192)).unwrap();
+        let tiny_text = "fn tiny() {}";
+        fs::write(root.join("b.rs"), tiny_text).unwrap();
+        let seed = open_repo(&root, 1024 * 1024);
+        seed.full_catalog_sync_with_cache_dir(false, true, &[], &HashMap::new(), Some(&dir));
+        let path = cache_file_path(&dir, &root);
+        let mut raw = fs::read(&path).unwrap();
+        let load = |name, len, budget| {
+            load_scoped_repo_cache_in(&dir, &root, std::iter::once((name, len)), budget)
+        };
+        assert!(load("b.rs", tiny_text.len() as u64, usize::MAX).is_empty());
+        assert!(load("a.md", MAX_INDEXED_FILE_BYTES + 1, usize::MAX).is_empty());
+        assert!(load("a.md", 8192, raw.len() - 1).is_empty());
+        let filtered = load("a.md", 8192, raw.len());
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered["a.md"].text.as_ref().unwrap().len(), 8192);
+
+        let narrow = open_repo(&root, 1024 * 1024);
+        let rust = [SearchContentScope::new("", Some("rs")).unwrap()];
+        narrow.full_catalog_sync_with_cache_dir(false, true, &rust, &HashMap::new(), Some(&dir));
+        assert_eq!(narrow.content_read_count(), 1);
+        assert_eq!(narrow.read_state().content_bytes, tiny_text.len());
+        let tiny = open_repo(&root, 8);
+        tiny.full_catalog_sync(true, false);
+        tiny.populate_with_cache(&rust, Some(&dir));
+        assert!(tiny.read_state().content_partial);
+        assert_eq!(fs::read(&path).unwrap(), raw);
+
+        // Corrupt the last (unselected) text. Both the digest and record validation apply.
+        let payload_len = raw.len() - SHA256_LEN;
+        raw[payload_len - 1] ^= 1;
+        fs::write(&path, &raw).unwrap();
+        assert!(load("a.md", 8192, usize::MAX).is_empty());
+        let fallback = open_repo(&root, 1024 * 1024);
+        let markdown = [SearchContentScope::new("", Some("md")).unwrap()];
+        fallback.full_catalog_sync(true, false);
+        fallback.populate_with_cache(&markdown, Some(&dir));
+        assert_eq!(fallback.content_read_count(), 1);
+        assert_eq!(fallback.read_state().content_bytes, 8192);
+        assert_eq!(fs::read(&path).unwrap(), raw);
+
+        raw[payload_len - 1] = 0xff;
+        let digest = crate::rev::sha256_bytes(&raw[..payload_len]);
+        raw[payload_len..].copy_from_slice(&digest);
+        fs::write(&path, &raw).unwrap();
+        assert!(load("a.md", 8192, usize::MAX).is_empty());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

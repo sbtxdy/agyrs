@@ -1,5 +1,10 @@
+mod links;
+
 use crate::dep_graph::call_cache::ParsedFile;
-use crate::dep_graph::{cache::CachedRepoDepGraph, resolve::ImportResolver};
+use crate::dep_graph::{
+    ManifestFingerprints, cache::CachedRepoDepGraph, is_dep_graph_manifest_rel,
+    resolve::ImportResolver, snapshot_manifest_fingerprints,
+};
 use crate::identity::{Bindings, Resolution};
 use crate::workspace_io::read_current_text;
 use agyrs_core::ignore_rules::build_repo_walk_builder;
@@ -26,7 +31,7 @@ pub struct Source {
     pub display: String,
     pub revision: String,
     relative: String,
-    bindings: Bindings,
+    bindings: Arc<Bindings>,
     pub family: FileLang,
 }
 
@@ -106,7 +111,7 @@ pub struct Function {
     pub issues: BTreeSet<&'static str>,
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct Edge {
     pub target: usize,
     pub line: usize,
@@ -134,6 +139,100 @@ fn family(path: &Path) -> Option<FileLang> {
         | FileLang::Php) => Some(lang),
         _ => None,
     }
+}
+
+fn is_trace_config(path: &str) -> bool {
+    is_dep_graph_manifest_rel(path)
+        || matches!(
+            path.rsplit('/').next(),
+            Some("pyproject.toml" | "setup.py" | "setup.cfg")
+        )
+}
+
+fn reuse_cached_resolver(
+    known: HashSet<String>,
+    cached: Arc<ImportResolver>,
+) -> Result<(Arc<ImportResolver>, bool), HashSet<String>> {
+    let catalog = cached.known_files();
+    if catalog == &known {
+        return Ok((cached, false));
+    }
+    // Even files outside trace's language set can shadow a target, e.g.
+    // api.vue before api/index.ts. Use exactly the cold walk's candidates.
+    if !catalog
+        .symmetric_difference(&known)
+        .any(|path| is_trace_config(path))
+    {
+        return Ok((Arc::new(cached.with_updated_known_files(known)), true));
+    }
+    Err(known)
+}
+
+#[cfg(test)]
+fn resolver_for_walk(
+    root: &Path,
+    known: HashSet<String>,
+    cached: Option<Arc<ImportResolver>>,
+) -> Arc<ImportResolver> {
+    let known = match cached {
+        Some(resolver) => match reuse_cached_resolver(known, resolver) {
+            Ok((resolver, _)) => return resolver,
+            Err(known) => known,
+        },
+        None => known,
+    };
+    Arc::new(ImportResolver::build(root, known))
+}
+
+fn snapshot_trace_manifests(root: &Path, known: &HashSet<String>) -> ManifestFingerprints {
+    let manifest_paths: Vec<PathBuf> = known
+        .iter()
+        .filter(|rel| is_dep_graph_manifest_rel(rel))
+        .map(|rel| root.join(rel))
+        .collect();
+    snapshot_manifest_fingerprints(root, &manifest_paths)
+}
+
+fn resolve_for_root(
+    root: &Path,
+    known: HashSet<String>,
+    cache: Option<&TraceCache>,
+    can_store: bool,
+) -> Arc<ImportResolver> {
+    let Some(cache) = cache.filter(|cache| cache.prefix.is_empty()) else {
+        return Arc::new(ImportResolver::build(root, known));
+    };
+    let link_cache = cache.repo.dep_graph_extension(links::LinkCache::default);
+    let own = link_cache.fresh_resolver(root);
+    let from_own = own.is_some();
+    let cached = own.or_else(|| {
+        cache.repo.sync_if_needed(false);
+        let (catalog, manifest) = {
+            let state = cache.repo.read_state();
+            (state.catalog_generation, state.manifest_generation)
+        };
+        cache
+            .graph
+            .cached_resolver_with_manifests_if_fresh(catalog, manifest)
+    });
+    let known = match cached {
+        Some((resolver, manifests)) => match reuse_cached_resolver(known, resolver) {
+            Ok((resolved, updated)) => {
+                if can_store && (!from_own || updated) {
+                    link_cache.store_resolver(root.to_path_buf(), Arc::clone(&resolved), manifests);
+                }
+                return resolved;
+            }
+            Err(known) => known,
+        },
+        None => known,
+    };
+    let manifests = can_store.then(|| snapshot_trace_manifests(root, &known));
+    let built = Arc::new(ImportResolver::build(root, known));
+    if let Some(manifests) = manifests {
+        link_cache.store_resolver(root.to_path_buf(), Arc::clone(&built), manifests);
+    }
+    built
 }
 
 struct TraceCache {
@@ -201,7 +300,12 @@ fn parse_file(
         Some(hit) => hit,
         None => {
             let (graph, imports) = analyzer.extract_calls_and_imports(path, source)?;
-            Arc::new(ParsedFile { graph, imports })
+            // Trace links named callers. Module-level sites are used only by caller searches.
+            Arc::new(ParsedFile {
+                functions: graph.functions.into(),
+                partial: graph.partial,
+                imports,
+            })
         }
     };
     if let Some(calls) = calls {
@@ -245,29 +349,21 @@ impl Graph {
             check()?;
             let root = canonicalize_best_effort(root);
             let mut known = HashSet::new();
+            let mut walk_partial = false;
             let builder = build_repo_walk_builder(&root, 32, find_git_root(&root).is_some());
             for entry in builder.build() {
                 check()?;
                 let Ok(entry) = entry else {
                     graph.partial = true;
+                    walk_partial = true;
                     continue;
                 };
                 if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                     continue;
                 }
                 let Some(family) = family(entry.path()) else {
-                    if matches!(
-                        entry.file_name().to_str(),
-                        Some(
-                            "Cargo.toml"
-                                | "tsconfig.json"
-                                | "jsconfig.json"
-                                | "go.mod"
-                                | "pyproject.toml"
-                                | "setup.py"
-                                | "setup.cfg"
-                        )
-                    ) && let Some(relative) = rel_posix_under(&root, entry.path())
+                    if entry.file_name().to_str().is_some_and(is_trace_config)
+                        && let Some(relative) = rel_posix_under(&root, entry.path())
                     {
                         known.insert(relative);
                     }
@@ -275,6 +371,7 @@ impl Graph {
                 };
                 if files.len() == MAX_FILES {
                     graph.partial = true;
+                    walk_partial = true;
                     break;
                 }
                 if let Some(relative) = rel_posix_under(&root, entry.path()) {
@@ -284,29 +381,16 @@ impl Graph {
             }
             let cache = engine.and_then(|engine| TraceCache::new(engine, &root));
             // Subdirectory scans can share syntax, but resolve imports within their own root.
-            let resolver = cache
-                .as_ref()
-                .filter(|cache| cache.prefix.is_empty())
-                .and_then(|cache| {
-                    cache.repo.sync_if_needed(false);
-                    let (catalog, manifest) = {
-                        let state = cache.repo.read_state();
-                        (state.catalog_generation, state.manifest_generation)
-                    };
-                    cache
-                        .graph
-                        .cached_resolver_if_fresh(catalog, manifest)
-                        .filter(|resolver| {
-                            known.iter().all(|file| resolver.contains_known_file(file))
-                        })
-                })
-                .unwrap_or_else(|| Arc::new(ImportResolver::build(&root, known)));
+            let resolver = resolve_for_root(&root, known, cache.as_ref(), !walk_partial);
             contexts.push((root, cache, resolver));
             if files.len() == MAX_FILES && graph.partial {
                 break;
             }
         }
         files.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut syntax = Vec::new();
+        let mut positions = Vec::new();
+        let mut partial_syntax = false;
         let mut bytes = 0;
         let mut entries = 0;
         let mut reexports = HashMap::<_, HashMap<_, _>>::new();
@@ -347,7 +431,7 @@ impl Graph {
             let mut bindings =
                 Bindings::collect(&relative, &lines, &parsed.imports, Some(resolver));
             if family == FileLang::Rust {
-                bindings.bind_inline_aliases(&parsed.imports, &parsed.graph.functions);
+                bindings.bind_inline_aliases(&parsed.imports, &parsed.functions);
             }
             if !bindings.exports.is_empty() {
                 reexports
@@ -355,8 +439,7 @@ impl Graph {
                     .or_default()
                     .insert(relative.clone(), std::mem::take(&mut bindings.exports));
             }
-            let parsed = &parsed.graph;
-            graph.partial |= parsed.partial;
+            partial_syntax |= parsed.partial;
             if parsed.functions.is_empty() {
                 continue;
             }
@@ -381,11 +464,11 @@ impl Graph {
                 display,
                 revision,
                 relative,
-                bindings,
+                bindings: Arc::new(bindings),
                 family,
             });
             let mut previous = (0, 0, 0);
-            for definition in parsed.functions.iter().cloned() {
+            for (position, definition) in parsed.functions.iter().enumerate() {
                 let Some(prefix) = lines
                     .get(definition.line.saturating_sub(1))
                     .and_then(|line| line.get(..definition.byte_column0))
@@ -398,106 +481,107 @@ impl Graph {
                 }
                 let utf16_column0 = previous.2 + prefix[previous.1..].encode_utf16().count();
                 previous = (definition.line, prefix.len(), utf16_column0);
+                positions.push(position);
                 graph.functions.push(Function {
                     file,
-                    definition,
+                    // Link against the immutable parse instead of copying every call site.
+                    definition: CallFunction {
+                        name: definition.name.clone(),
+                        owner: definition.owner.clone(),
+                        module_scope: definition.module_scope.clone(),
+                        line: definition.line,
+                        byte_column0: definition.byte_column0,
+                        local_scope: definition.local_scope.clone(),
+                        calls: Vec::new(),
+                    },
                     utf16_column0,
                     incoming: Vec::new(),
                     outgoing: Vec::new(),
                     issues: BTreeSet::new(),
                 });
             }
+            syntax.push(Arc::clone(&parsed.functions));
         }
         for source in &mut graph.sources {
             check()?;
             if let Some(exports) = reexports.get(source.root.as_path()) {
-                source
-                    .bindings
-                    .expand_reexports(|path, _| exports.get(path));
+                Arc::make_mut(&mut source.bindings).expand_reexports(|path, _| exports.get(path));
             }
         }
-        graph.link(check)?;
+        let cache = match contexts.as_slice() {
+            [(_, Some(cache), _)] if !graph.partial => Some(cache),
+            _ => None,
+        };
+        graph.link(cache, syntax, positions, check)?;
+        // An unowned closure, for example, marks syntax partial but does not
+        // invalidate the ordered slots of the named functions we did extract.
+        graph.partial |= partial_syntax;
         Ok(graph)
     }
 
-    fn link(&mut self, check: impl Fn() -> Result<(), String>) -> Result<(), String> {
-        let mut names: HashMap<_, Vec<usize>> = HashMap::new();
-        for (index, function) in self.functions.iter().enumerate() {
-            let key = self.sources[function.file].lookup_key(&function.definition.name);
-            names.entry(key).or_default().push(index);
-        }
-        for caller in 0..self.functions.len() {
-            check()?;
-            let function = &mut self.functions[caller];
-            let source = &self.sources[function.file];
-            let family = source.family;
-            let calls = std::mem::take(&mut function.definition.calls);
-            let mut seen = BTreeSet::new();
-            for site in calls {
-                let issue = match site.dispatch {
-                    CallDispatch::Macro => Some("macro calls not expanded"),
-                    CallDispatch::Dynamic => Some("dynamic dispatch not resolved statically"),
-                    CallDispatch::Direct => None,
-                };
-                if let Some(issue) = issue {
-                    self.functions[caller].issues.insert(issue);
-                    self.reverse_issues.insert(issue);
-                    continue;
-                }
-                if matches!(family, FileLang::Java | FileLang::Ruby) {
-                    let issue = "implicit receiver may dispatch dynamically";
-                    self.functions[caller].issues.insert(issue);
-                    self.reverse_issues.insert(issue);
-                }
-                let name = source
-                    .bindings
-                    .call_name(&site.name, site.qualifier.as_deref());
-                let candidates = names
-                    .get(&source.lookup_key(name))
-                    .map_or(&[][..], Vec::as_slice);
-                let mut best = Resolution::Unrelated;
-                let mut target = None;
-                let mut ambiguous = false;
-                for &index in candidates.iter().take(256) {
-                    let candidate = &self.functions[index];
-                    let file = &self.sources[candidate.file];
-                    let evidence = source.evidence(
-                        &self.functions[caller].definition,
-                        &site,
-                        file,
-                        &candidate.definition,
-                    );
-                    if evidence > best {
-                        best = evidence;
-                        target = Some(index);
-                        ambiguous = false;
-                    } else if target.is_some() && evidence == best {
-                        ambiguous = true;
-                    }
-                }
-                if candidates.len() > 256 || ambiguous {
-                    let issue = "ambiguous calls skipped";
-                    self.functions[caller].issues.insert(issue);
-                    self.reverse_issues.insert(issue);
-                } else if let Some(target) = target {
-                    if seen.insert(target) {
-                        self.functions[caller].outgoing.push(Edge {
-                            target,
-                            line: site.line,
-                        });
-                        self.functions[target].incoming.push(Edge {
-                            target: caller,
-                            line: site.line,
-                        });
-                    }
-                } else {
-                    self.functions[caller]
-                        .issues
-                        .insert("unresolved or external calls");
+    fn resolve_calls(
+        &mut self,
+        caller: usize,
+        calls: &[CallSite],
+        names: &HashMap<(FileLang, String), Vec<usize>>,
+    ) {
+        let source = &self.sources[self.functions[caller].file];
+        let family = source.family;
+        let mut seen = BTreeSet::new();
+        for site in calls {
+            let issue = match site.dispatch {
+                CallDispatch::Macro => Some("macro calls not expanded"),
+                CallDispatch::Dynamic => Some("dynamic dispatch not resolved statically"),
+                CallDispatch::Direct => None,
+            };
+            if let Some(issue) = issue {
+                self.functions[caller].issues.insert(issue);
+                continue;
+            }
+            if matches!(family, FileLang::Java | FileLang::Ruby) {
+                let issue = "implicit receiver may dispatch dynamically";
+                self.functions[caller].issues.insert(issue);
+            }
+            let name = source
+                .bindings
+                .call_name(&site.name, site.qualifier.as_deref());
+            let candidates = names
+                .get(&source.lookup_key(name))
+                .map_or(&[][..], Vec::as_slice);
+            let mut best = Resolution::Unrelated;
+            let mut target = None;
+            let mut ambiguous = false;
+            for &index in candidates.iter().take(256) {
+                let candidate = &self.functions[index];
+                let file = &self.sources[candidate.file];
+                let evidence = source.evidence(
+                    &self.functions[caller].definition,
+                    site,
+                    file,
+                    &candidate.definition,
+                );
+                if evidence > best {
+                    best = evidence;
+                    target = Some(index);
+                    ambiguous = false;
+                } else if target.is_some() && evidence == best {
+                    ambiguous = true;
                 }
             }
+            if candidates.len() > 256 || ambiguous {
+                let issue = "ambiguous calls skipped";
+                self.functions[caller].issues.insert(issue);
+            } else if let Some(target) = target {
+                if seen.insert(target) {
+                    self.functions[caller].outgoing.push(Edge {
+                        target,
+                        line: site.line,
+                    });
+                }
+            } else {
+                self.functions[caller].issues.insert(links::UNRESOLVED);
+            }
         }
-        Ok(())
     }
 }
 
@@ -533,6 +617,157 @@ mod tests {
             target.incoming.iter().any(|edge| edge.target == index),
             "{caller}"
         );
+    }
+
+    fn checked_scan(ws: &TempDirGuard, engine: &WorkspaceEngine, expected_relinks: usize) -> Graph {
+        let cold = scan(ws);
+        links::RELINKED.set(0);
+        let graph = Graph::scan_with_engine(
+            &[canonicalize_best_effort(ws.path())],
+            &TreeSitterAstAnalyzer,
+            Some(engine),
+            Instant::now() + Duration::from_secs(5),
+            || false,
+        )
+        .unwrap();
+        assert_eq!(links::RELINKED.get(), expected_relinks);
+        assert_eq!(graph.partial, cold.partial);
+        assert_eq!(graph.reverse_issues, cold.reverse_issues);
+        assert_eq!(graph.functions.len(), cold.functions.len());
+        for (actual, expected) in graph.functions.iter().zip(&cold.functions) {
+            assert_eq!(actual.outgoing, expected.outgoing);
+            assert_eq!(actual.incoming, expected.incoming);
+            assert_eq!(actual.issues, expected.issues);
+            assert_eq!(actual.definition.line, expected.definition.line);
+            assert_eq!(actual.utf16_column0, expected.utf16_column0);
+        }
+        graph
+    }
+
+    #[test]
+    fn trace_relinks_only_the_changed_caller_in_a_reparsed_file() {
+        let ws = TempDirGuard::new("trace-relink");
+        let engine = WorkspaceEngine::new_default();
+        let write = |call: &str| {
+            ws.write("lib.rs", &format!(
+                "fn one() {{}}\nfn two() {{}}\nfn edit() {{ {call} }}\nfn keep() {{ one(); one(); }}\nfn pending() {{ missing(); }}\nfn noisy() {{ custom!(); }}\n"
+            ));
+        };
+        write("one();");
+        checked_scan(&ws, &engine, 4);
+        let warm = checked_scan(&ws, &engine, 0);
+        assert!(warm.reverse_issues.contains("macro calls not expanded"));
+        assert!(!warm.reverse_issues.contains(links::UNRESOLVED));
+        write("two();");
+        let edited = checked_scan(&ws, &engine, 1);
+        assert_edge(&edited, "edit", "lib.rs", 2);
+        assert_edge(&edited, "keep", "lib.rs", 1);
+        write("");
+        checked_scan(&ws, &engine, 0);
+        write("edit();");
+        let recursive = checked_scan(&ws, &engine, 1);
+        assert_edge(&recursive, "edit", "lib.rs", 3);
+    }
+
+    #[test]
+    fn trace_rechecks_changed_reexports_and_new_or_ambiguous_targets() {
+        let ws = TempDirGuard::new("trace-relink-bindings");
+        let engine = WorkspaceEngine::new_default();
+        ws.write("one.ts", "export function run() {}\n");
+        ws.write("two.ts", "export function run() {}\n");
+        ws.write("api.ts", "export { run } from './one';\n");
+        ws.write(
+            "app.ts",
+            "import { run } from './api';\nfunction app() { run(); }\n",
+        );
+        ws.write("other.ts", "function other() { later(); }\n");
+        assert_edge(&checked_scan(&ws, &engine, 2), "app", "one.ts", 1);
+        ws.write("api.ts", "export { run } from './two';\n");
+        assert_edge(&checked_scan(&ws, &engine, 1), "app", "two.ts", 1);
+        ws.write("a.ts", "function later() {}\n");
+        assert_edge(&checked_scan(&ws, &engine, 2), "other", "a.ts", 1);
+        ws.write("two.ts", "export function run() {}\nfunction later() {}\n");
+        checked_scan(&ws, &engine, 2);
+        let warm = checked_scan(&ws, &engine, 0);
+        assert!(warm.reverse_issues.contains("ambiguous calls skipped"));
+        ws.write("a.ts", "function earlier() {}\n");
+        assert_edge(&checked_scan(&ws, &engine, 2), "other", "two.ts", 2);
+    }
+
+    #[test]
+    fn trace_rejects_a_resolver_with_a_deleted_module_or_missing_package_manifest() {
+        use crate::dep_graph::resolve::ResolvedImport;
+
+        let ws = TempDirGuard::new("trace-catalog");
+        ws.write("package.json", r#"{"workspaces":["packages/*"]}"#);
+        ws.write("packages/ui/index.ts", "export function run() {}\n");
+        let mut walked = HashSet::from([
+            "app.ts".to_owned(),
+            "api/index.ts".to_owned(),
+            "package.json".to_owned(),
+            "packages/ui/index.ts".to_owned(),
+        ]);
+        let current = Arc::new(ImportResolver::build(ws.path(), walked.clone()));
+        let same = resolver_for_walk(ws.path(), walked.clone(), Some(Arc::clone(&current)));
+        assert!(Arc::ptr_eq(&current, &same));
+        let import = agyrs_core::ImportedModule {
+            specifier: "./api".to_owned(),
+            alias: None,
+            kind: "import".to_owned(),
+            line: 1,
+            end_line: 1,
+            is_reexport: false,
+        };
+        for deleted in ["api.ts", "api.vue", "api.svelte"] {
+            let mut catalog = walked.clone();
+            catalog.insert(deleted.to_owned());
+            let stale = Arc::new(ImportResolver::build(ws.path(), catalog));
+            assert_eq!(
+                stale.resolve("app.ts", &import),
+                ResolvedImport::Local(vec![deleted.to_owned()])
+            );
+            let refreshed = resolver_for_walk(ws.path(), walked.clone(), Some(stale));
+            assert_eq!(
+                refreshed.resolve("app.ts", &import),
+                current.resolve("app.ts", &import)
+            );
+        }
+        let package = agyrs_core::ImportedModule {
+            specifier: "@test/ui".to_owned(),
+            ..import
+        };
+        ws.write(
+            "packages/ui/package.json",
+            r#"{"name":"@test/ui","main":"index.ts"}"#,
+        );
+        walked.insert("packages/ui/package.json".to_owned());
+        let fresh = resolver_for_walk(ws.path(), walked, Some(current));
+        assert_eq!(
+            fresh.resolve("app.ts", &package),
+            ResolvedImport::Local(vec!["packages/ui/index.ts".to_owned()])
+        );
+    }
+
+    #[test]
+    fn trace_preserves_partial_syntax_and_discards_cancelled_links() {
+        let ws = TempDirGuard::new("trace-cancel");
+        let engine = WorkspaceEngine::new_default();
+        let first = "fn one() {} fn two() {} fn entry() { one(); || two() }";
+        ws.write("lib.rs", first);
+        assert!(checked_scan(&ws, &engine, 1).partial);
+        assert!(checked_scan(&ws, &engine, 0).partial);
+        ws.write("lib.rs", &first.replace("one();", "two();"));
+        links::RELINKED.set(0);
+        let cancelled = Graph::scan_with_engine(
+            &[ws.path().to_owned()],
+            &TreeSitterAstAnalyzer,
+            Some(&engine),
+            Instant::now() + Duration::from_secs(5),
+            || links::RELINKED.get() > 0,
+        );
+        assert!(cancelled.unwrap_err().contains("Cancelled"));
+        ws.write("lib.rs", first);
+        checked_scan(&ws, &engine, 0);
     }
 
     #[test]
@@ -721,6 +956,77 @@ fn bare_alias() { renamed(); }
         assert_edge(&changed, "entry", "lib.rs", 1);
         assert_eq!(changed.sources[0].revision, content_rev(&third));
         assert!(cache.graph.calls.lock().get_indexed(key, &fresh).is_none());
+    }
+
+    #[test]
+    fn trace_reuses_resolver_arc_and_preserves_root_cache_across_scoped_and_body_edits() {
+        let ws = TempDirGuard::new("trace-cache-reuse");
+        ws.write("README.md", "# non-code file in catalog\n");
+        ws.write("Cargo.lock", "# lockfile in catalog\n");
+        ws.write("docs/notes.md", "no functions here\n");
+        ws.write("src/lib.rs", "mod one;\nmod app;\n");
+        ws.write("src/one.rs", "pub fn helper() { let x = 1; }\n");
+        ws.write(
+            "src/app.rs",
+            "use crate::one::helper;\nfn entry() { helper(); }\n",
+        );
+        let engine = WorkspaceEngine::new_default();
+        let root = canonicalize_best_effort(ws.path());
+        let repo = engine.get_or_create_repo(&root);
+        let link_cache = repo.dep_graph_extension(links::LinkCache::default);
+
+        // Warm dep_graph first so its catalog holds README.md and Cargo.lock.
+        let dep_snap = crate::dep_graph::load_full_dep_graph(
+            &root,
+            &TreeSitterAstAnalyzer,
+            Some(&engine),
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(!dep_snap.scan_truncated);
+
+        // First trace derives its walk-matched resolver; second trace reuses the exact Arc.
+        assert_edge(&checked_scan(&ws, &engine, 1), "entry", "src/one.rs", 1);
+        let resolver_first = link_cache.cached_resolver_arc().expect("cached resolver");
+        links::DEEP_CHECKS.set(0);
+        assert_edge(&checked_scan(&ws, &engine, 0), "entry", "src/one.rs", 1);
+        assert_eq!(links::DEEP_CHECKS.get(), 0);
+        let resolver_second = link_cache.cached_resolver_arc().expect("cached resolver");
+        assert!(Arc::ptr_eq(&resolver_first, &resolver_second));
+
+        // Scoped and functionless subdirectory scans must not clobber the root link cache.
+        for sub in ["src", "docs"] {
+            let scoped = Graph::scan_with_engine(
+                &[root.join(sub)],
+                &TreeSitterAstAnalyzer,
+                Some(&engine),
+                Instant::now() + Duration::from_secs(5),
+                || false,
+            )
+            .unwrap();
+            assert!(!scoped.partial);
+        }
+        links::DEEP_CHECKS.set(0);
+        assert_edge(&checked_scan(&ws, &engine, 0), "entry", "src/one.rs", 1);
+        assert_eq!(links::DEEP_CHECKS.get(), 0);
+
+        // Editing a call-free function body reparses the file without relinking callers,
+        // and refreshes the root snapshot's syntax Arc so subsequent scans skip deep checks.
+        ws.write("src/one.rs", "pub fn helper() { let x = 2; }\n");
+        let old_syntax = link_cache.root_syntax_arc("src/one.rs").unwrap();
+        links::DEEP_CHECKS.set(0);
+        assert_edge(&checked_scan(&ws, &engine, 0), "entry", "src/one.rs", 1);
+        assert_eq!(links::DEEP_CHECKS.get(), 1);
+        let refreshed_syntax = link_cache.root_syntax_arc("src/one.rs").unwrap();
+        assert!(!Arc::ptr_eq(&old_syntax, &refreshed_syntax));
+        links::DEEP_CHECKS.set(0);
+        assert_edge(&checked_scan(&ws, &engine, 0), "entry", "src/one.rs", 1);
+        assert_eq!(links::DEEP_CHECKS.get(), 0);
+
+        // Adding a root manifest invalidates the cached resolver.
+        ws.write("tsconfig.json", "{}");
+        assert_edge(&checked_scan(&ws, &engine, 0), "entry", "src/one.rs", 1);
+        let resolver_after_manifest = link_cache.cached_resolver_arc().expect("cached resolver");
+        assert!(!Arc::ptr_eq(&resolver_second, &resolver_after_manifest));
     }
 
     #[test]

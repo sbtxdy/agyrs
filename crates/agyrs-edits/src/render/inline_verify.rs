@@ -2,10 +2,10 @@
 
 use crate::commit::RollbackFailure;
 use crate::commit::file_lock::{
-    DEFAULT_LOCK_TIMEOUT, acquire_for_paths_with_timeout, collect_plan_lock_paths,
+    DEFAULT_LOCK_TIMEOUT, acquire_for_paths_with_timeout, collect_plan_lock_paths, exclusive_commit,
 };
 use crate::commit::fs_ops::resolve_and_validate_verify_cwd;
-use crate::commit::transaction::{CommitReceipt, commit_mutex, rollback_committed_receipt};
+use crate::commit::transaction::{CommitReceipt, rollback_committed_receipt};
 use crate::lock_diagnostics::LockConflicts;
 use crate::plan::sig_impact::{ExportedSigDelta, format_sig_impact_hint};
 use crate::plan::syntax_check::SyntaxWarningEntry;
@@ -265,7 +265,7 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
             let workspace_engine_bg = ctx.workspace_engine;
             let mutated_paths_bg = std::mem::take(&mut ctx.mutated_paths);
             tokio::task::spawn_blocking(move || {
-                let _guard = commit_mutex().blocking_lock();
+                let _guard = exclusive_commit();
                 let refs: Vec<&Path> = lock_paths.iter().map(PathBuf::as_path).collect();
                 match acquire_for_paths_with_timeout(&refs, DEFAULT_LOCK_TIMEOUT) {
                     Ok(_file_locks) => {

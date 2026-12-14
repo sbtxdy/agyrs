@@ -1,6 +1,8 @@
 mod audit_regressions;
 mod diagnostics_and_regex;
 mod hardening;
+#[path = "../../../../tests/isolated_plugin_data.rs"]
+pub(super) mod isolated_plugin_data;
 mod planning;
 mod precise_edits;
 mod proptest_invariants;

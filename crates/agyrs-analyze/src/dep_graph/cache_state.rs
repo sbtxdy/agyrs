@@ -25,7 +25,7 @@ const ROOT_MANIFEST_PROBES: &[&str] = &[
     "jsconfig.json",
 ];
 
-pub(super) type ManifestFingerprints = Arc<[(PathBuf, Option<(FileFingerprint, FileChangeStamp)>)]>;
+pub(crate) type ManifestFingerprints = Arc<[(PathBuf, Option<(FileFingerprint, FileChangeStamp)>)]>;
 
 pub(super) struct CachedFileEntry {
     pub(super) fingerprint: FileFingerprint,
@@ -56,7 +56,7 @@ impl CachedFileEntry {
     }
 }
 
-pub(super) fn is_dep_graph_manifest_rel(rel_posix: &str) -> bool {
+pub(crate) fn is_dep_graph_manifest_rel(rel_posix: &str) -> bool {
     let file_name = rel_posix.rsplit('/').next().unwrap_or(rel_posix);
     matches!(
         file_name,
@@ -65,7 +65,7 @@ pub(super) fn is_dep_graph_manifest_rel(rel_posix: &str) -> bool {
         && (file_name.starts_with("tsconfig") || file_name.starts_with("jsconfig")))
 }
 
-pub(super) fn snapshot_manifest_fingerprints(
+pub(crate) fn snapshot_manifest_fingerprints(
     root: &Path,
     manifest_paths: &[PathBuf],
 ) -> ManifestFingerprints {
@@ -86,7 +86,7 @@ pub(super) fn snapshot_manifest_fingerprints(
     Arc::from(out)
 }
 
-pub(super) fn are_manifest_fingerprints_stale(
+pub(crate) fn are_manifest_fingerprints_stale(
     fps: &[(PathBuf, Option<(FileFingerprint, FileChangeStamp)>)],
 ) -> bool {
     fps.iter()
@@ -382,19 +382,30 @@ impl CachedRepoDepGraph {
         catalog_gen: u64,
         manifest_gen: u64,
     ) -> Option<Arc<ImportResolver>> {
-        let resolver = {
+        self.cached_resolver_with_manifests_if_fresh(catalog_gen, manifest_gen)
+            .map(|(resolver, _)| resolver)
+    }
+
+    pub(crate) fn cached_resolver_with_manifests_if_fresh(
+        &self,
+        catalog_gen: u64,
+        manifest_gen: u64,
+    ) -> Option<(Arc<ImportResolver>, ManifestFingerprints)> {
+        let (resolver, manifests) = {
             let guard = self.inner.lock();
-            if guard.catalog_generation == catalog_gen && guard.manifest_generation == manifest_gen
+            if guard.catalog_generation != catalog_gen || guard.manifest_generation != manifest_gen
             {
-                guard.resolver.as_ref().map(Arc::clone)
-            } else {
-                None
+                return None;
             }
-        }?;
-        if resolver.extra_config_files_stale() {
+            (
+                guard.resolver.clone()?,
+                guard.manifest_fingerprints.clone()?,
+            )
+        };
+        if resolver.extra_config_files_stale() || are_manifest_fingerprints_stale(&manifests) {
             None
         } else {
-            Some(resolver)
+            Some((resolver, manifests))
         }
     }
 }

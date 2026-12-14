@@ -272,7 +272,7 @@ pub struct CallFunction {
     pub calls: Vec<CallSite>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallSite {
     pub name: String,
     pub qualifier: Option<String>,

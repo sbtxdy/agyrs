@@ -13,7 +13,7 @@ use super::trigram::TrigramIndex;
 use super::{RepoRegistry, SearchContentScope};
 use crate::paths::{canonicalize_best_effort, find_git_root};
 use parking_lot::{Mutex, RwLock};
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -410,7 +410,7 @@ pub struct RepoHandle {
     pub(super) state: RwLock<RepoState>,
     pub(super) dirty: Arc<Mutex<super::repo_watch::DirtyState>>,
     pub(super) watcher: Mutex<Option<RepoWatcher>>,
-    dep_graph_ext: Mutex<Option<Arc<dyn Any + Send + Sync>>>,
+    dep_graph_ext: Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
     last_access_tick: AtomicU64,
     pub(super) last_watcher_access: Mutex<Instant>,
     pub(super) full_sync_count: AtomicU64,
@@ -439,7 +439,7 @@ impl RepoHandle {
             state: RwLock::new(RepoState::new(root, in_git_repo)),
             dirty: Arc::new(Mutex::new(super::repo_watch::DirtyState::default())),
             watcher: Mutex::new(None),
-            dep_graph_ext: Mutex::new(None),
+            dep_graph_ext: Mutex::default(),
             last_access_tick: AtomicU64::new(access_tick),
             last_watcher_access: Mutex::new(Instant::now()),
             full_sync_count: AtomicU64::new(0),
@@ -492,20 +492,19 @@ impl RepoHandle {
         self.state.read()
     }
 
-    /// Accesses or initializes an opaque per-repo extension (e.g. `agyrs-analyze`'s incremental dep_graph).
+    /// Keep each kind of graph state for the lifetime of this repository. A trace
+    /// snapshot must not replace the dependency resolver or its syntax cache.
     pub fn dep_graph_extension<T: Any + Send + Sync + 'static, F: FnOnce() -> T>(
         &self,
         init: F,
     ) -> Arc<T> {
-        let mut guard = self.dep_graph_ext.lock();
-        if let Some(ref existing) = *guard
-            && let Ok(typed) = Arc::clone(existing).downcast::<T>()
-        {
-            return typed;
-        }
-        let created = Arc::new(init());
-        *guard = Some(Arc::clone(&created) as Arc<dyn Any + Send + Sync>);
-        created
+        let mut extensions = self.dep_graph_ext.lock();
+        let entry = extensions
+            .entry(TypeId::of::<T>())
+            .or_insert_with(|| Arc::new(init()));
+        Arc::clone(entry)
+            .downcast::<T>()
+            .expect("repository extension stored under its own type")
     }
 
     /// Evicts cached file contents and trigram index to reclaim memory while keeping the lightweight catalog.

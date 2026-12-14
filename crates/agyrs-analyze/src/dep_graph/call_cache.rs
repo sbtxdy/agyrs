@@ -1,33 +1,32 @@
-use agyrs_core::{CallGraphFile, ImportedModule};
+use agyrs_core::{CallFunction, CallSite, ImportedModule};
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
 const MAX_BYTES: usize = 12 * 1024 * 1024;
 
 pub(crate) struct ParsedFile {
-    pub graph: CallGraphFile,
+    pub functions: Arc<[CallFunction]>,
+    pub partial: bool,
     pub imports: Vec<ImportedModule>,
+}
+
+pub(crate) fn function_bytes(functions: &[CallFunction]) -> usize {
+    let mut bytes = size_of_val(functions);
+    for function in functions {
+        bytes += function.name.capacity() + function.owner.as_ref().map_or(0, String::capacity);
+        bytes += function.calls.capacity() * size_of::<CallSite>();
+        for site in &function.calls {
+            bytes += site.name.capacity() + site.qualifier.as_ref().map_or(0, String::capacity);
+        }
+    }
+    bytes
 }
 
 impl ParsedFile {
     fn weight(&self) -> usize {
-        let mut bytes = size_of::<Self>()
-            + self.graph.functions.capacity() * size_of::<agyrs_core::CallFunction>()
-            + self.graph.module_calls.capacity() * size_of::<agyrs_core::CallSite>()
-            + self.imports.capacity() * size_of::<ImportedModule>();
-        for function in &self.graph.functions {
-            bytes += function.name.capacity() + function.owner.as_ref().map_or(0, String::capacity);
-            bytes += function.calls.capacity() * size_of::<agyrs_core::CallSite>();
-        }
-        let calls = self
-            .graph
-            .functions
-            .iter()
-            .flat_map(|function| &function.calls);
-        for site in calls.chain(&self.graph.module_calls) {
-            bytes += site.name.capacity() + site.qualifier.as_ref().map_or(0, String::capacity);
-        }
-        bytes
+        size_of::<Self>()
+            + function_bytes(&self.functions)
+            + self.imports.capacity() * size_of::<ImportedModule>()
             + self
                 .imports
                 .iter()
@@ -48,8 +47,8 @@ struct Entry {
     last_used: u64,
 }
 
-/// Per-repository syntax only. Re-link on every query so alias, manifest and
-/// cross-file definition changes cannot leave stale resolved edges behind.
+/// Per-repository syntax. The trace linker validates resolved edges separately
+/// against the current declarations and expanded bindings.
 #[derive(Default)]
 pub(crate) struct CallCache {
     entries: HashMap<String, Entry>,

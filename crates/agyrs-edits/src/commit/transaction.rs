@@ -1,4 +1,4 @@
-//! Phase 2 atomic backup-swap commit under COMMIT_MUTEX.
+//! Phase 2 atomic backup-swap commit under the commit guard and file locks.
 
 use super::rollback::{clean_backup_files_collect_warnings, rollback_committed_steps};
 use super::{CommitWriteError, RollbackFailure};
@@ -15,15 +15,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use tokio::sync::Mutex;
 
-static COMMIT_MUTEX: OnceLock<Arc<Mutex<()>>> = OnceLock::new();
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-
-pub(crate) fn commit_mutex() -> &'static Arc<Mutex<()>> {
-    COMMIT_MUTEX.get_or_init(|| Arc::new(Mutex::new(())))
-}
 
 const MAX_BACKUP_FILENAME_BYTES: usize = 200;
 

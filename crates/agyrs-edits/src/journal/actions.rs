@@ -1,7 +1,7 @@
 //! Checkpoint command request parsing and execution (`mark`, `list`, `diff`, `rollback`).
 
 use super::{CHECKPOINT_KEYS, Session, parse_id, registry, resolve_scope, restore};
-use crate::commit::transaction::commit_mutex;
+use crate::commit::file_lock::exclusive_commit;
 use crate::lock_diagnostics::LockConflicts;
 use crate::services::LockDiagnostics;
 use agyrs_core::budget::clamp_output_to_bytes;
@@ -350,7 +350,7 @@ impl Request {
         locks: &LockConflicts,
         capture: Option<MarkCapture>,
     ) -> Result<ToolOutput, String> {
-        let mut commit = (self.action != Action::Mark).then(|| commit_mutex().blocking_lock());
+        let mut commit = (self.action != Action::Mark).then(exclusive_commit);
         let mut inputs = self.prepare_inputs(scope)?;
         let canon_root = scope.canon_root;
         let session_id = registry::resolve_session_id(canon_root, self.session_id.as_deref());
@@ -371,7 +371,7 @@ impl Request {
             }
             _ => None,
         };
-        commit.get_or_insert_with(|| commit_mutex().blocking_lock());
+        commit.get_or_insert_with(exclusive_commit);
         let ckpt_scope = resolve_scope(canon_root, explicit_sid);
         // Extract the snapshot while briefly holding SESSIONS, then release locks before
         // waiting on cross-process file locks, reading disk files, or writing commits.
