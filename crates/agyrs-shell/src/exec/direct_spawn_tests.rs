@@ -658,6 +658,67 @@ fn accepts_safe_batch_shims_and_falls_back_on_hazards() {
 }
 
 #[tokio::test]
+async fn native_batch_uses_literal_argv_and_rejects_unsafe_or_changed_targets() {
+    use crate::env::{build_child_env_from, windows_root};
+    use crate::exec::{FailureHintSettings, diagnose_handle_failure_hint, launch_with_interpreter};
+    use agyrs_core::limits::HostKind;
+
+    let dir = std::env::temp_dir().join(format!("agyrs native {}", Uuid::new_v4()));
+    fs::create_dir(&dir).unwrap();
+    let env = build_child_env_from(
+        &[
+            (
+                "SystemRoot".into(),
+                windows_root().to_string_lossy().into_owned(),
+            ),
+            ("AGYRS_SHELL_SCRUB_ENV".into(), "1".into()),
+            ("EXAMPLE_TOKEN".into(), "synthetic".into()),
+        ],
+        None,
+        None,
+        false,
+    );
+    let hints = FailureHintSettings::new(HostKind::Codex, &env);
+    for shim in ["demo.cmd", "demo.bat"] {
+        let mut req = make_request(Runtime::Native, shim, env.vars.clone());
+        req.cwd = dir.clone();
+        req.executable = dir.join(shim);
+        fs::write(&req.executable, b"@echo %1\r\n@echo %2\r\n@exit /b 7\r\n").unwrap();
+        let target = fs::canonicalize(&req.executable).unwrap();
+        let args = vec!["two words".into(), "left&right".into()];
+        let process =
+            launch_with_interpreter(req.clone(), false, Some((args, target.clone())), hints)
+                .await
+                .unwrap();
+        let snapshot = process.wait_settled().await;
+        assert_eq!(snapshot.exit_code, 7);
+        let out = String::from_utf8(process.stdout().memory_head()).unwrap();
+        assert_eq!(
+            out.lines().collect::<Vec<_>>(),
+            ["\"two words\"", "\"left&right\""]
+        );
+        let hint = diagnose_handle_failure_hint(&process, 7, shim, 1024, None).unwrap();
+        assert!(hint.contains("scrubbed_env_count=1"));
+        assert!(!hint.contains("EXAMPLE_TOKEN") && !hint.contains("synthetic"));
+
+        let mismatch = Some((Vec::new(), dir.join("changed.cmd")));
+        let error = launch_with_interpreter(req.clone(), false, mismatch, hints)
+            .await
+            .unwrap_err();
+        assert!(error.message.contains("target changed"));
+        req.extra_env.push(("CD".into(), r"C:\override".into()));
+        for arg in ["%EXAMPLE%", "bad\"arg", "bad\narg"] {
+            let invocation = Some((vec![arg.into()], target.clone()));
+            let error = launch_with_interpreter(req.clone(), false, invocation, hints)
+                .await
+                .unwrap_err();
+            assert!(error.message.contains("Cannot safely launch"));
+        }
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn real_host_batch_shim_executes_with_literal_metacharacters_and_spaces() {
     use crate::env::{build_child_env, detect_bash, detect_pwsh};
     use crate::exec::runner::launch;

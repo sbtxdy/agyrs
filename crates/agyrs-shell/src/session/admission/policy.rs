@@ -2,15 +2,18 @@
 
 use super::policy_inline::{
     ScriptLang, check_antigravity_env_ref, check_inline_script, contains_shell_word,
-    expand_posix_positional, extract_inline_scripts, has_posix_positional,
+    extract_inline_scripts,
 };
 use super::policy_rules::{
     WRAPPERS, check_destructive_ops, check_git_rules, check_ripgrep_pre_flags,
     check_system_and_publish, skip_wrapper_prefix,
 };
-use super::policy_subshell::{ShellExec, find_shell_exec_flag};
+use super::policy_subshell::{
+    ShellExec, expand_posix_positional, find_shell_exec_flag, has_posix_positional,
+    is_dynamic_arg_sensitive_cmd, unescaped_cmd_script,
+};
 use super::policy_targets::{
-    check_protected_target, check_write_delete_targets, collect_protected_roots,
+    check_protected_target, check_write_delete_targets, collect_protected_roots, is_pwsh_writer,
 };
 use crate::exec::Runtime;
 use crate::shared::shell_lex::{QuoteDialect, QuoteMode, step_quote_chars, try_open_quote};
@@ -20,11 +23,13 @@ use std::path::{Path, PathBuf};
 pub(super) struct SegToken {
     pub(super) text: String,
     pub(super) quoted: bool,
+    pub(super) comma_after: bool,
 }
 #[derive(Default, Debug)]
 struct Segment {
     tokens: Vec<SegToken>,
     redirects: Vec<String>,
+    pwsh_writer: bool,
 }
 
 const PRINT_OR_SEARCH: &[&str] = &[
@@ -63,7 +68,7 @@ pub(super) fn check_native_policy(
     if WRAPPERS.contains(&name.as_str())
         || matches!(
             name.as_str(),
-            "bash" | "sh" | "zsh" | "dash" | "ash" | "pwsh" | "powershell" | "cmd" | "wsl"
+            "bash" | "sh" | "zsh" | "dash" | "ash" | "pwsh" | "powershell" | "cmd"
         )
     {
         return Err("native argv does not support shell interpreters or wrappers".into());
@@ -73,10 +78,12 @@ pub(super) fn check_native_policy(
         .map(|text| SegToken {
             text: text.to_owned(),
             quoted: true,
+            comma_after: false,
         })
         .collect();
     check_segment_tokens(
         &tokens,
+        false,
         cwd,
         &collect_protected_roots(cwd, read_only_dirs),
         0,
@@ -111,13 +118,14 @@ fn check_segments(
         for redir in &seg.redirects {
             check_protected_target(redir, cwd, protected, "redirection")?;
         }
-        check_segment_tokens(&seg.tokens, cwd, protected, depth)?;
+        check_segment_tokens(&seg.tokens, pwsh, cwd, protected, depth)?;
     }
     Ok(())
 }
 
 fn check_segment_tokens(
     tokens: &[SegToken],
+    pwsh: bool,
     cwd: &Path,
     protected: &[(PathBuf, PathBuf)],
     depth: usize,
@@ -132,7 +140,12 @@ fn check_segment_tokens(
     while idx < tokens.len() {
         let stem = command_stem(&tokens[idx].text);
         if stem == "wsl" {
-            return Err("wsl command execution".into());
+            return match &tokens[idx + 1..] {
+                [query] if matches!(query.text.as_str(), "--list" | "--status" | "--version") => {
+                    Ok(())
+                }
+                _ => Err("wsl command execution".into()),
+            };
         }
         if WRAPPERS.contains(&stem.as_str()) {
             idx = skip_wrapper_prefix(&stem, tokens, idx + 1)?;
@@ -156,6 +169,11 @@ fn check_segment_tokens(
                     rest_start,
                 } => {
                     let rest = tokens.get(rest_start..).unwrap_or_default();
+                    if stem == "cmd"
+                        && let Some(script) = unescaped_cmd_script(inline_arg, rest)
+                    {
+                        check_segments(&script, false, cwd, protected, depth + 1)?;
+                    }
                     if let Some(inline) = inline_arg {
                         check_segments(inline, inner_pwsh, cwd, protected, depth + 1)?;
                         if !rest.is_empty() && (join_trailing_args || !inline_quoted) {
@@ -171,9 +189,10 @@ fn check_segment_tokens(
                             combined.push(SegToken {
                                 text: inline.to_string(),
                                 quoted: false,
+                                comma_after: false,
                             });
                             combined.extend(rest.iter().cloned());
-                            check_segment_tokens(&combined, cwd, protected, depth + 1)?;
+                            check_segment_tokens(&combined, inner_pwsh, cwd, protected, depth + 1)?;
                         } else if !rest.is_empty() {
                             check_quoted_subshell_positional(
                                 inline,
@@ -198,7 +217,7 @@ fn check_segment_tokens(
                                         .join(" ");
                                     check_segments(&joined, inner_pwsh, cwd, protected, depth + 1)?;
                                 }
-                                check_segment_tokens(rest, cwd, protected, depth + 1)?;
+                                check_segment_tokens(rest, inner_pwsh, cwd, protected, depth + 1)?;
                             } else {
                                 check_quoted_subshell_positional(
                                     &script.text,
@@ -220,8 +239,24 @@ fn check_segment_tokens(
     if idx >= tokens.len() {
         return Ok(());
     }
-    let cmd = command_stem(&tokens[idx].text);
+    let program = &tokens[idx].text;
+    let cmd = if pwsh
+        && (program.eq_ignore_ascii_case("saps") || program.eq_ignore_ascii_case("start"))
+    {
+        "start-process".to_owned()
+    } else {
+        command_stem(program)
+    };
     let args = &tokens[idx + 1..];
+    if matches!(cmd.as_str(), "printenv" | "set" | "export" | "unset")
+        && args.iter().any(|arg| {
+            arg.text
+                .get(.."ANTIGRAVITY_".len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("ANTIGRAVITY_"))
+        })
+    {
+        return Err("ANTIGRAVITY_* host token access".into());
+    }
     if matches!(cmd.as_str(), "iex" | "invoke-expression") {
         return Err("dynamic PowerShell Invoke-Expression".into());
     }
@@ -242,8 +277,11 @@ fn check_segment_tokens(
                     {
                         return Err("dynamic or deeply nested find command".into());
                     }
-                    check_segment_tokens(nested, cwd, protected, depth + 1)?;
-                    if !PRINT_OR_SEARCH.contains(&command_stem(&nested[0].text).as_str()) {
+                    check_segment_tokens(nested, false, cwd, protected, depth + 1)?;
+                    let program = command_stem(&nested[0].text);
+                    if !PRINT_OR_SEARCH.contains(&program.as_str())
+                        && !matches!(program.as_str(), "wc" | "stat" | "file" | "head" | "tail")
+                    {
                         return Err("find command with dynamic targets".into());
                     }
                     rest = &rest[end..];
@@ -288,7 +326,7 @@ fn check_segment_tokens(
     check_git_rules(&cmd, args)?;
     check_destructive_ops(&cmd, args)?;
     check_system_and_publish(&cmd, args)?;
-    check_write_delete_targets(&cmd, args, cwd, protected)
+    check_write_delete_targets(&cmd, args, pwsh && is_pwsh_writer(program), cwd, protected)
 }
 
 fn check_quoted_subshell_positional(
@@ -361,54 +399,6 @@ fn check_quoted_subshell_positional(
     Ok(())
 }
 
-const DYNAMIC_ARG_SENSITIVE_CMDS: &[&str] = &[
-    "git",
-    "rm",
-    "mv",
-    "cp",
-    "rmdir",
-    "rd",
-    "del",
-    "erase",
-    "unlink",
-    "remove-item",
-    "ri",
-    "set-content",
-    "out-file",
-    "add-content",
-    "npm",
-    "cargo",
-    "twine",
-    "gh",
-    "reg",
-    "sc",
-    "shred",
-    "mkfs",
-    "diskpart",
-    "format",
-    "wsl",
-    "bash",
-    "sh",
-    "zsh",
-    "dash",
-    "ash",
-    "pwsh",
-    "powershell",
-    "cmd",
-    "python",
-    "python3",
-    "py",
-    "node",
-    "deno",
-    "bun",
-    "ruby",
-    "perl",
-    "php",
-];
-fn is_dynamic_arg_sensitive_cmd(cmd: &str) -> bool {
-    DYNAMIC_ARG_SENSITIVE_CMDS.contains(&cmd)
-}
-
 const fn policy_dialect(pwsh: bool) -> QuoteDialect {
     if pwsh {
         QuoteDialect::Pwsh
@@ -418,6 +408,16 @@ const fn policy_dialect(pwsh: bool) -> QuoteDialect {
 }
 
 fn scan_segments(input: &str, pwsh: bool) -> Vec<Segment> {
+    let mut segments = tokenize_segments(input, pwsh, false);
+    // Windows paths also reach this gate from native launch and nested cmd text.
+    // Preserve their checks alongside Bash's interpretation of unquoted backslashes.
+    if !pwsh && input.contains('\\') {
+        segments.extend(tokenize_segments(input, false, true));
+    }
+    segments
+}
+
+fn tokenize_segments(input: &str, pwsh: bool, windows_paths: bool) -> Vec<Segment> {
     let dialect = policy_dialect(pwsh);
     let chars: Vec<char> = input.chars().collect();
     let (mut out, mut seg, mut tok, mut tok_q, mut quote, mut i) = (
@@ -430,9 +430,13 @@ fn scan_segments(input: &str, pwsh: bool) -> Vec<Segment> {
     );
     let push_tok = |seg: &mut Segment, tok: &mut String, q: &mut bool| {
         if !tok.is_empty() || *q {
+            if pwsh && seg.tokens.is_empty() {
+                seg.pwsh_writer = is_pwsh_writer(tok);
+            }
             seg.tokens.push(SegToken {
                 text: std::mem::take(tok),
                 quoted: *q,
+                comma_after: false,
             });
             *q = false;
         }
@@ -453,6 +457,29 @@ fn scan_segments(input: &str, pwsh: bool) -> Vec<Segment> {
         } else if pwsh && ch == '`' && i + 1 < chars.len() {
             tok.push(chars[i + 1]);
             i += 2;
+        } else if seg.pwsh_writer
+            && tok.is_empty()
+            && !tok_q
+            && matches!(ch, '@' | '(')
+            && let Some((elements, next)) = read_pwsh_quoted_array(&chars, i)
+        {
+            seg.tokens.extend(elements);
+            i = next;
+        } else if seg.pwsh_writer && ch == ',' {
+            // Only unquoted commas join elements of a single cmdlet argument.
+            push_tok(&mut seg, &mut tok, &mut tok_q);
+            if let Some(last) = seg.tokens.last_mut() {
+                last.comma_after = true;
+            }
+            i += 1;
+            while chars.get(i).is_some_and(|ch| ch.is_whitespace()) {
+                i += 1;
+            }
+        } else if seg.pwsh_writer && ch == ':' && !tok_q && tok.starts_with('-') {
+            // Keep the parameter separate from its (possibly quoted) argument.
+            tok.push(':');
+            push_tok(&mut seg, &mut tok, &mut tok_q);
+            i += 1;
         } else if !pwsh && ch == '\\' && i + 1 < chars.len() {
             let n = chars[i + 1];
             if matches!(n, '\n' | '\r') {
@@ -461,25 +488,7 @@ fn scan_segments(input: &str, pwsh: bool) -> Vec<Segment> {
                 } else {
                     2
                 };
-            } else if matches!(
-                n,
-                ' ' | '\t'
-                    | ';'
-                    | '&'
-                    | '|'
-                    | '<'
-                    | '>'
-                    | '"'
-                    | '\''
-                    | '\\'
-                    | '('
-                    | ')'
-                    | '{'
-                    | '}'
-                    | '`'
-                    | '#'
-                    | '$'
-            ) {
+            } else if !windows_paths || " \t;&|<>\"'\\(){}`#$".contains(n) {
                 tok.push(n);
                 i += 2;
             } else {
@@ -511,7 +520,9 @@ fn scan_segments(input: &str, pwsh: bool) -> Vec<Segment> {
                 while i < chars.len() && chars[i].is_ascii_digit() {
                     i += 1;
                 }
-            } else if let Some((target, next_i)) = read_redirect_target(&chars, i, pwsh) {
+            } else if let Some((target, next_i)) =
+                read_redirect_target(&chars, i, pwsh, windows_paths)
+            {
                 seg.redirects.push(target);
                 i = next_i;
             }
@@ -551,7 +562,56 @@ fn scan_segments(input: &str, pwsh: bool) -> Vec<Segment> {
     out
 }
 
-fn read_redirect_target(chars: &[char], mut i: usize, pwsh: bool) -> Option<(String, usize)> {
+// Accept only a list of quoted literals. Leave expressions and nested commands
+// to the normal segment scanner instead of treating them as inert data.
+fn read_pwsh_quoted_array(chars: &[char], mut i: usize) -> Option<(Vec<SegToken>, usize)> {
+    i += usize::from(chars.get(i) == Some(&'@'));
+    if chars.get(i) != Some(&'(') {
+        return None;
+    }
+    i += 1;
+    let mut elements = Vec::new();
+    loop {
+        while chars.get(i).is_some_and(|ch| ch.is_whitespace()) {
+            i += 1;
+        }
+        let (mode, len) = try_open_quote(
+            *chars.get(i)?,
+            chars.get(i + 1).copied(),
+            QuoteDialect::Pwsh,
+        )?;
+        i += len;
+        let mut quote = Some(mode);
+        let mut text = String::new();
+        while i < chars.len()
+            && step_quote_chars(chars, &mut i, &mut quote, &mut text, QuoteDialect::Pwsh)
+        {}
+        while chars.get(i).is_some_and(|ch| ch.is_whitespace()) {
+            i += 1;
+        }
+        let comma_after = match chars.get(i)? {
+            ',' => true,
+            ')' => false,
+            _ => return None,
+        };
+        elements.push(SegToken {
+            text,
+            quoted: true,
+            comma_after,
+        });
+        i += 1;
+        if !comma_after {
+            return Some((elements, i));
+        }
+    }
+}
+
+fn read_redirect_target(
+    chars: &[char],
+    mut i: usize,
+    pwsh: bool,
+    windows_paths: bool,
+) -> Option<(String, usize)> {
     let dialect = policy_dialect(pwsh);
     let (mut target, mut quote) = (String::new(), None::<QuoteMode>);
     while i < chars.len() {
@@ -562,6 +622,9 @@ fn read_redirect_target(chars: &[char], mut i: usize, pwsh: bool) -> Option<(Str
         if let Some((mode, open_len)) = try_open_quote(ch, chars.get(i + 1).copied(), dialect) {
             quote = Some(mode);
             i += open_len;
+        } else if !pwsh && !windows_paths && ch == '\\' && i + 1 < chars.len() {
+            target.push(chars[i + 1]);
+            i += 2;
         } else if ch.is_whitespace() || matches!(ch, ';' | '&' | '|' | '>' | '<' | ')') {
             break;
         } else {

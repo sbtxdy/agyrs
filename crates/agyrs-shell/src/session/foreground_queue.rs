@@ -279,11 +279,13 @@ mod tests {
         let cwd_display = cwd.to_string_lossy().into_owned();
         AdmittedLaunch {
             runtime: Runtime::Bash,
+            native_target: None,
             executable: PathBuf::from("bash.exe"),
             cwd,
             cwd_display,
             cwd_verified,
             env: Vec::new(),
+            failure_hints: Default::default(),
             known_python_dir: None,
             warnings: Vec::new(),
             audit_id: "aud-fg-queue-test".to_string(),

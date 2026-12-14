@@ -405,7 +405,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .exec_target(&fg_timeout_desc)
-                .nonempty("program", "Local .exe path or PATH name; no shell/login.")
+                .nonempty("program", "Local .exe/.cmd/.bat by absolute path or PATH, including WinGet links. No shell/login or wrappers.")
                 .bool("verify_record", "Record check on exit.")
                 .p("args", json!({"type":"array", "items":{"type":"string"}, "description":"Literal argv for program, [] if none."}))
                 .p("options", exec_options_schema())

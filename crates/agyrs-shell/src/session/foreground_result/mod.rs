@@ -18,8 +18,7 @@ use crate::jobs::{JobRecord, JobRegistry, ReadTarget, StreamPair, suggested_log_
 use crate::output::BuildOutputCompactor;
 use crate::output::{
     LineSelectParams, OutputChannel, ReadHintArgs, ReadHintHandle, build_read_hint, decode_bytes,
-    describe_fatal_exit_code, probe_silence_with_elapsed, read_retained_tail_text, read_window,
-    select_log_lines, strip_ansi,
+    probe_silence_with_elapsed, read_retained_tail_text, read_window, select_log_lines, strip_ansi,
 };
 use crate::session::admission::{AdmittedLaunch, elapsed_ms_since};
 use crate::session::foreground::ForegroundRunOpts;
@@ -187,14 +186,6 @@ fn completed_hint(
     };
 
     if hint.is_none()
-        && snapshot.exit_code != 0
-        && let Some(fatal) = describe_fatal_exit_code(Some(snapshot.exit_code))
-    {
-        hint = Some(format!(
-            "Process terminated abnormally ({fatal}). Prior side effects may exist; inspect state before retrying."
-        ));
-    }
-    if hint.is_none()
         && !one_shot
         && exits.job_wait
         && snapshot.exit_code == 0
@@ -237,6 +228,10 @@ pub(crate) fn assemble_completed_result(
             ctx.admitted.requested_timeout_ms,
         );
     outcome.exit_code = Some(snapshot.exit_code);
+    outcome.scrubbed_env_count = ctx
+        .admitted
+        .failure_hints
+        .scrubbed_count(snapshot.exit_code);
     outcome.timed_out = snapshot.timed_out;
     outcome.killed_by = snapshot.killed_by;
     outcome.kill_failed = snapshot.kill_failed;
@@ -682,11 +677,13 @@ mod tests {
     fn dummy_admitted(cwd: &Path) -> AdmittedLaunch {
         AdmittedLaunch {
             runtime: Runtime::Bash,
+            native_target: None,
             executable: PathBuf::from("bash.exe"),
             cwd: cwd.to_path_buf(),
             cwd_display: cwd.to_string_lossy().into_owned(),
             cwd_verified: false,
             env: Vec::new(),
+            failure_hints: Default::default(),
             known_python_dir: None,
             warnings: Vec::new(),
             audit_id: "aud-test".to_string(),

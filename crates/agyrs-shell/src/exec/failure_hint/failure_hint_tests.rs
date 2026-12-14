@@ -30,9 +30,54 @@ fn diagnoses_apply_patch_and_ignores_unknown_missing_tools() {
     patch.exit_code = 127;
     let hint = diagnose_failure_hint(&patch).expect("apply_patch misuse hint expected");
     assert!(hint.contains("apply_edits"), "hint={hint}");
-    assert!(hint.contains("edit_file"), "hint={hint}");
+    assert!(hint.contains("file editing"), "hint={hint}");
     assert!(hint.contains("git apply"), "hint={hint}");
-    assert!(!hint.contains("tool apply_patch"), "hint={hint}");
+    assert!(!hint.contains("edit_file") && !hint.contains("apply_patch"));
+
+    let codex = diagnose_for_host(&patch, HostKind::Codex).unwrap();
+    assert!(codex.contains("apply_patch tool") && codex.contains("apply_edits"));
+    assert!(!codex.contains("edit_file") && !codex.contains("write_file"));
+    let agy = diagnose_for_host(&patch, HostKind::Antigravity).unwrap();
+    assert!(agy.contains("edit_file") && agy.contains("write_file") && agy.contains("apply_edits"));
+    assert!(!agy.contains("apply_patch"));
+}
+
+#[test]
+fn reports_only_the_filtered_count_on_failure_and_preserves_diagnostics() {
+    let env = crate::env::build_child_env_from(
+        &[
+            ("AGYRS_SHELL_SCRUB_ENV".into(), "1".into()),
+            ("AGYRS_SHELL_PRESERVE_ENV".into(), "KEEP_TOKEN".into()),
+            ("KEEP_TOKEN".into(), "synthetic".into()),
+            ("TEST_TOKEN".into(), "synthetic".into()),
+            ("test_token".into(), "duplicate".into()),
+            ("TEST_PASSWORD".into(), "synthetic".into()),
+        ],
+        None,
+        None,
+        false,
+    );
+    let settings = FailureHintSettings::new(HostKind::Codex, &env);
+    let mut ctx = base_ctx("tool", "");
+    assert_eq!(settings.scrubbed_count(1), Some(2));
+    assert_eq!(
+        settings.settled_hint(&ctx).unwrap(),
+        "Child environment filtered (scrubbed_env_count=2)."
+    );
+    assert_eq!(FailureHintSettings::default().settled_hint(&ctx), None);
+    for code in [0, -1] {
+        ctx.exit_code = code;
+        assert_eq!(settings.settled_hint(&ctx), None);
+    }
+    ctx.exit_code = 137;
+    let crash = settings.settled_hint(&ctx).unwrap();
+    assert!(crash.contains("SIGKILL") && crash.contains("scrubbed_env_count=2"));
+    ctx.exit_code = 127;
+    ctx.command = "apply_patch";
+    ctx.stderr = "bash: apply_patch: command not found\n";
+    let hint = settings.settled_hint(&ctx).unwrap();
+    assert!(hint.contains("apply_patch tool") && hint.contains("scrubbed_env_count=2"));
+    assert!(!hint.contains("TEST_") && !hint.contains("synthetic"));
 }
 
 #[test]

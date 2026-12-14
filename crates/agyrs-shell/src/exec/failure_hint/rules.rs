@@ -4,6 +4,7 @@ use super::FailureHintContext;
 use crate::exec::runtimes::Runtime;
 use crate::output::{StreamEncoding, decode_bytes, strip_ansi};
 use crate::shared::limits::MAX_PORT;
+use agyrs_core::limits::HostKind;
 use regex::Regex;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
@@ -129,15 +130,20 @@ pub(super) fn match_apply_patch_hint(
     exit_code: i32,
     programs: &[String],
     detail: &str,
+    host: HostKind,
 ) -> Option<String> {
     if exit_code == 127
         && programs.iter().any(|w| w == "apply_patch")
         && APPLY_PATCH_RE.is_match(detail)
     {
-        return Some(
-            "Use apply_edits (with patch) or edit_file directly instead of running apply_patch in the shell, or run git apply with a unified diff."
-                .to_string(),
-        );
+        let editor = match host {
+            HostKind::Codex => "Codex's built-in apply_patch tool",
+            HostKind::Antigravity => "Antigravity's built-in edit_file or write_file tool",
+            HostKind::Generic => "the host's file editing tool",
+        };
+        return Some(format!(
+            "Use {editor} directly, or use apply_edits with patch. For a unified diff, use git apply."
+        ));
     }
     None
 }

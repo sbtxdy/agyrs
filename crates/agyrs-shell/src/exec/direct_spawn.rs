@@ -16,6 +16,7 @@ use crate::exec::direct_keywords::{
 use crate::exec::runner::LaunchRequest;
 use crate::exec::runtimes::Runtime;
 use crate::shared::settings::{DEFAULT_PATHEXT, is_direct_spawn_enabled};
+use crate::shared::win_path::has_drive_root_prefix;
 use crate::win32::{SpawnSpec, build_cmd_batch_command_line};
 use std::path::PathBuf;
 
@@ -232,7 +233,7 @@ fn resolve_cmd_executable_for_batch(env: &[(String, String)]) -> Option<PathBuf>
     (is_cmd_exe && cmd_exe.is_file()).then_some(cmd_exe)
 }
 
-fn prepare_batch_shim_plan(
+pub(super) fn prepare_batch_shim_plan(
     req: &LaunchRequest,
     batch_path: PathBuf,
     args: Vec<String>,
@@ -254,6 +255,11 @@ fn prepare_batch_shim_plan(
         return None;
     }
 
+    if req.runtime == Runtime::Native
+        && !has_drive_root_prefix(env_value(&req.env, "COMSPEC")?.trim())
+    {
+        return None;
+    }
     let cmd_exe = resolve_cmd_executable_for_batch(&req.env)?;
     build_cmd_batch_command_line(&cmd_exe, &batch_path, &args).ok()?;
 

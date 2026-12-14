@@ -15,6 +15,7 @@ mod runtimes;
 pub use bash_process::{
     MAX_DIRECT_COMMAND_BYTES, MSYS_EXEC_ARGUMENT_BYTES, PreparedCommand, prepare_bash_spawn,
 };
+pub(crate) use failure_hint::FailureHintSettings;
 pub use failure_hint::{
     FailureHintContext, SpawnFailureDescription, describe_spawn_failure, diagnose_failure_hint,
     diagnose_handle_failure_hint, is_long_standalone_sleep,

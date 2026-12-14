@@ -230,19 +230,20 @@ fn skip_env_prefix(tokens: &[SegToken], mut idx: usize) -> Result<usize, String>
     Ok(idx)
 }
 
-fn has_posix_flag(args: &[SegToken], short: char, long: &str) -> bool {
-    args.iter().any(|t| {
-        t.text == long
-            || (t.text.starts_with('-')
-                && !t.text.starts_with("--")
-                && t.text[1..].chars().any(|c| c.eq_ignore_ascii_case(&short)))
+fn has_posix_short_flag(args: &[SegToken], short: char) -> bool {
+    args.iter().any(|arg| {
+        arg.text.starts_with('-') && !arg.text.starts_with("--") && arg.text[1..].contains(short)
     })
+}
+
+fn has_posix_flag(args: &[SegToken], short: char, long: &str) -> bool {
+    args.iter().any(|arg| arg.text == long) || has_posix_short_flag(args, short)
 }
 
 fn has_pwsh_flag(args: &[SegToken], flag: &str) -> bool {
     args.iter().any(|t| {
-        let l = t.text.to_ascii_lowercase();
-        l == flag || l.starts_with(&format!("{flag}:"))
+        let name = t.text.split(':').next().unwrap_or_default();
+        name.len() > 1 && flag.starts_with(&name.to_ascii_lowercase())
     })
 }
 
@@ -321,6 +322,47 @@ fn read_only_git_config(args: &[SegToken]) -> bool {
     read_mode || operands == 1
 }
 
+fn push_is_dry_run(args: &[SegToken]) -> bool {
+    // Only count a standalone switch. An option value or a ref after -- is data.
+    let mut dry_run = false;
+    for token in args {
+        match token.text.as_str() {
+            "--" => break,
+            "-n" | "--dry-run" => dry_run = true,
+            "-v" | "--verbose" | "-q" | "--quiet" | "-u" | "--set-upstream" | "-f" | "--force"
+            | "--force-with-lease" | "--all" | "--tags" | "--porcelain" | "--mirror"
+            | "--delete" | "-d" | "--atomic" | "--follow-tags" | "--prune" | "--progress" => {}
+            option if option.starts_with('-') => return false,
+            _ => {}
+        }
+    }
+    dry_run
+}
+
+fn restore_only_staged(args: &[SegToken]) -> bool {
+    let mut staged = false;
+    let mut tokens = args.iter().map(|arg| arg.text.as_str());
+    while let Some(arg) = tokens.next() {
+        match arg {
+            "--" => break,
+            "-s" | "--source" => {
+                tokens.next();
+            }
+            "--staged" => staged = true,
+            "--quiet" | "--progress" | "--no-progress" | "--patch" => {}
+            option if option.starts_with("--source=") || option.starts_with("-s") => {}
+            option if option.starts_with('-') => {
+                if !option[1..].chars().all(|ch| matches!(ch, 'S' | 'p' | 'q')) {
+                    return false;
+                }
+                staged |= option.contains('S');
+            }
+            _ => {}
+        }
+    }
+    staged
+}
+
 pub(super) fn check_git_rules(cmd: &str, args: &[SegToken]) -> Result<(), String> {
     if cmd != "git" {
         return Ok(());
@@ -360,10 +402,11 @@ pub(super) fn check_git_rules(cmd: &str, args: &[SegToken]) -> Result<(), String
     };
     let rest = &args[i + 1..];
     match sub {
+        "push" if push_is_dry_run(rest) => Ok(()),
         "push" | "filter-branch" | "filter-repo" => Err(format!("git {sub}")),
         "config" if !read_only_git_config(rest) => Err("git config mutation".into()),
         "branch"
-            if rest.iter().any(|arg| arg.text == "-D")
+            if has_posix_short_flag(rest, 'D')
                 || (has_posix_flag(rest, 'd', "--delete")
                     && has_posix_flag(rest, 'f', "--force")) =>
         {
@@ -379,10 +422,8 @@ pub(super) fn check_git_rules(cmd: &str, args: &[SegToken]) -> Result<(), String
         "checkout" | "restore"
             if rest
                 .iter()
-                .any(|arg| matches!(arg.text.as_str(), "." | "./" | ":/"))
-                && !(sub == "restore"
-                    && has_posix_flag(rest, 'S', "--staged")
-                    && !has_posix_flag(rest, 'W', "--worktree")) =>
+                .any(|arg| matches!(arg.text.as_str(), "." | "./" | ".\\" | ":/"))
+                && !(sub == "restore" && restore_only_staged(rest)) =>
         {
             Err(format!("git {sub} entire working tree"))
         }
@@ -438,13 +479,15 @@ pub(super) fn check_git_rules(cmd: &str, args: &[SegToken]) -> Result<(), String
 
 pub(super) fn check_destructive_ops(cmd: &str, args: &[SegToken]) -> Result<(), String> {
     if cmd == "rm"
-        && ((has_posix_flag(args, 'r', "--recursive") && has_posix_flag(args, 'f', "--force"))
-            || (has_pwsh_flag(args, "-recurse") && has_pwsh_flag(args, "-force")))
+        && (has_posix_flag(args, 'r', "--recursive") || has_posix_short_flag(args, 'R'))
+        && has_posix_flag(args, 'f', "--force")
     {
         return Err("recursive forced delete (rm)".into());
     }
-    if matches!(cmd, "remove-item" | "ri" | "del" | "erase" | "rd" | "rmdir")
-        && has_pwsh_flag(args, "-recurse")
+    if matches!(
+        cmd,
+        "rm" | "remove-item" | "ri" | "del" | "erase" | "rd" | "rmdir"
+    ) && has_pwsh_flag(args, "-recurse")
         && has_pwsh_flag(args, "-force")
     {
         return Err(format!("recursive forced delete ({cmd})"));
@@ -472,25 +515,98 @@ pub(super) fn check_destructive_ops(cmd: &str, args: &[SegToken]) -> Result<(), 
     Ok(())
 }
 
+fn publish_option_takes_value(cmd: &str, group: &str, flag: &str) -> bool {
+    match (cmd, flag) {
+        ("npm" | "yarn", "-w")
+        | (
+            "npm" | "pnpm" | "yarn",
+            "--workspace" | "--registry" | "--prefix" | "--userconfig" | "--tag" | "--access"
+            | "--loglevel" | "--cache",
+        )
+        | (
+            "pnpm",
+            "-F"
+            | "--filter"
+            | "--filter-prod"
+            | "-C"
+            | "--dir"
+            | "--config-dir"
+            | "--store-dir"
+            | "--virtual-store-dir"
+            | "--reporter"
+            | "--workspace-concurrency",
+        )
+        | ("yarn", "--cwd" | "--cache-folder" | "--use-yarnrc" | "--mutex")
+        | (
+            "uv",
+            "--project"
+            | "--directory"
+            | "--config-file"
+            | "--cache-dir"
+            | "--color"
+            | "-p"
+            | "--python"
+            | "--allow-insecure-host",
+        )
+        | ("poetry", "-C" | "--directory" | "-P" | "--project")
+        | (
+            "docker",
+            "-c" | "--context" | "--config" | "-H" | "--host" | "-l" | "--log-level"
+            | "--tlscacert" | "--tlscert" | "--tlskey",
+        )
+        | (
+            "cargo",
+            "--manifest-path" | "--config" | "--color" | "--target-dir" | "--registry" | "-Z"
+            | "-C",
+        ) => true,
+        (
+            "docker",
+            "-f"
+            | "--file"
+            | "-p"
+            | "--project-name"
+            | "--project-directory"
+            | "--env-file"
+            | "--profile"
+            | "--parallel"
+            | "--progress"
+            | "--ansi",
+        ) => group == "compose",
+        ("yarn", "-j" | "--jobs" | "--from" | "--include" | "--exclude") => group == "foreach",
+        _ => false,
+    }
+}
+
 fn is_publish(cmd: &str, args: &[SegToken]) -> bool {
     let mut tokens = args.iter().map(|token| token.text.as_str());
+    let mut group = "";
     while let Some(arg) = tokens.next() {
-        match (cmd, arg) {
-            (
-                "npm",
-                "-w" | "--workspace" | "--registry" | "--prefix" | "--userconfig" | "--tag"
-                | "--access" | "--loglevel" | "--cache",
-            )
-            | (
-                "cargo",
-                "--manifest-path" | "--config" | "--color" | "--target-dir" | "--registry" | "-Z"
-                | "-C",
-            ) => {
+        if arg.starts_with('-') {
+            // An attached value (e.g. --file=...) consumes no additional word.
+            if publish_option_takes_value(cmd, group, arg) {
                 tokens.next();
             }
-            ("cargo", toolchain) if toolchain.starts_with('+') => {}
-            (_, flag) if flag.starts_with('-') => {}
-            _ => return arg == "publish",
+            continue;
+        }
+        match (cmd, group, arg) {
+            ("cargo", "", toolchain) if toolchain.starts_with('+') => {}
+            ("yarn", "", "workspace") => {
+                tokens.next(); // workspace name
+            }
+            ("yarn", "", "workspaces")
+            | ("yarn", "workspaces", "foreach")
+            | ("yarn", "" | "foreach", "npm")
+            | ("dotnet", "", "nuget")
+            | ("docker", "", "image" | "manifest" | "compose") => group = arg,
+            ("docker", "" | "image" | "compose", "build") | ("docker", "", "buildx") => {
+                return tokens
+                    .take_while(|&flag| flag != "--")
+                    .any(|flag| matches!(flag, "--push" | "--push=true"));
+            }
+            ("docker", _, "push") | ("dotnet", "nuget", "push" | "publish") => return true,
+            (_, "" | "npm" | "foreach", "publish") => return cmd != "dotnet",
+            // Only recognized command groups can lead to a nested publish verb.
+            _ => return false,
         }
     }
     false
@@ -517,7 +633,12 @@ pub(super) fn check_system_and_publish(cmd: &str, args: &[SegToken]) -> Result<(
         {
             Err("sc delete".into())
         }
-        "npm" | "cargo" if is_publish(cmd, args) => Err(format!("{cmd} publish")),
+        "start-process" => Err("PowerShell Start-Process".into()),
+        "npm" | "cargo" | "pnpm" | "yarn" | "uv" | "poetry" | "dotnet" | "docker"
+            if is_publish(cmd, args) =>
+        {
+            Err(format!("{cmd} publish"))
+        }
         "twine" if pos.first().is_some_and(|s| *s == "upload") => Err("twine upload".into()),
         "gh" if matches!(
             pos.get(..2),

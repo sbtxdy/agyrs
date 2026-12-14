@@ -270,6 +270,17 @@ fn is_cmd_pre_switch(part: &str) -> bool {
     })
 }
 
+/// Check the spelling cmd sees after caret processing as well as the original text.
+pub(super) fn unescaped_cmd_script(inline: Option<&str>, rest: &[SegToken]) -> Option<String> {
+    let words = inline
+        .into_iter()
+        .chain(rest.iter().map(|arg| arg.text.as_str()));
+    if !words.clone().any(|word| word.contains('^')) {
+        return None;
+    }
+    Some(words.collect::<Vec<_>>().join(" ").replace('^', ""))
+}
+
 fn find_cmd_exec_flag(tokens: &[SegToken], mut idx: usize) -> Option<ShellExec<'_>> {
     while idx < tokens.len() {
         let raw = tokens[idx].text.as_str();
@@ -316,4 +327,228 @@ fn find_cmd_exec_flag(tokens: &[SegToken], mut idx: usize) -> Option<ShellExec<'
         idx += 1;
     }
     None
+}
+
+const DYNAMIC_ARG_SENSITIVE_CMDS: &[&str] = &[
+    "git",
+    "rm",
+    "mv",
+    "cp",
+    "rmdir",
+    "rd",
+    "del",
+    "erase",
+    "unlink",
+    "remove-item",
+    "ri",
+    "set-content",
+    "out-file",
+    "add-content",
+    "ac",
+    "clear-content",
+    "clc",
+    "new-item",
+    "ni",
+    "tee",
+    "tee-object",
+    "dd",
+    "sed",
+    "start-process",
+    "npm",
+    "pnpm",
+    "yarn",
+    "uv",
+    "poetry",
+    "dotnet",
+    "docker",
+    "cargo",
+    "twine",
+    "gh",
+    "reg",
+    "sc",
+    "shred",
+    "mkfs",
+    "diskpart",
+    "format",
+    "wsl",
+    "bash",
+    "sh",
+    "zsh",
+    "dash",
+    "ash",
+    "pwsh",
+    "powershell",
+    "cmd",
+    "python",
+    "python3",
+    "py",
+    "node",
+    "deno",
+    "bun",
+    "ruby",
+    "perl",
+    "php",
+];
+
+pub(super) fn is_dynamic_arg_sensitive_cmd(cmd: &str) -> bool {
+    DYNAMIC_ARG_SENSITIVE_CMDS.contains(&cmd)
+}
+
+pub(super) fn has_posix_positional(script: &str) -> bool {
+    let bytes = script.as_bytes();
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'$' {
+            let next = bytes[i + 1];
+            if matches!(next, b'0'..=b'9' | b'@' | b'*') {
+                return true;
+            }
+            if next == b'{'
+                && let Some(&inner) = bytes.get(i + 2)
+                && matches!(inner, b'0'..=b'9' | b'@' | b'*')
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn push_bash_dquote_escaped(out: &mut String, val: &str) {
+    for ch in val.chars() {
+        if matches!(ch, '"' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+}
+
+fn push_expanded_arg(out: &mut String, val: &str, in_dquote: bool) {
+    if in_dquote {
+        push_bash_dquote_escaped(out, val);
+    } else {
+        out.push_str(val);
+    }
+}
+
+fn push_expanded_all(out: &mut String, trailing: &[SegToken], in_dquote: bool, split_words: bool) {
+    let Some(pos_args) = trailing.get(1..) else {
+        return;
+    };
+    for (idx, tok) in pos_args.iter().enumerate() {
+        if idx > 0 {
+            if in_dquote && split_words {
+                out.push_str("\" \"");
+            } else {
+                out.push(' ');
+            }
+        }
+        push_expanded_arg(out, &tok.text, in_dquote);
+    }
+}
+
+pub(super) fn expand_posix_positional(
+    script: &str,
+    trailing: &[SegToken],
+) -> Result<String, String> {
+    let bytes = script.as_bytes();
+    let mut out = String::with_capacity(script.len() + 32);
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !in_single
+            && bytes[i] == b'\\'
+            && i + 1 < bytes.len()
+            && let Some(next_ch) = script[i + 1..].chars().next()
+        {
+            out.push('\\');
+            out.push(next_ch);
+            i += 1 + next_ch.len_utf8();
+            continue;
+        }
+        if !in_double && bytes[i] == b'\'' {
+            in_single = !in_single;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        if !in_single && bytes[i] == b'"' {
+            in_double = !in_double;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if !in_single && bytes[i] == b'$' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next.is_ascii_digit() {
+                let idx = usize::from(next - b'0');
+                if let Some(tok) = trailing.get(idx) {
+                    push_expanded_arg(&mut out, &tok.text, in_double);
+                }
+                i += 2;
+                continue;
+            }
+            if matches!(next, b'@' | b'*') {
+                push_expanded_all(&mut out, trailing, in_double, next == b'@');
+                i += 2;
+                continue;
+            }
+            if next == b'{'
+                && let Some(&inner) = bytes.get(i + 2)
+                && matches!(inner, b'0'..=b'9' | b'@' | b'*')
+            {
+                let Some(close_rel) = script[i + 2..].find('}') else {
+                    return Err("dynamic parameter expansion in subshell".into());
+                };
+                let body = &script[i + 2..i + 2 + close_rel];
+                if body.contains(['{', '$', '`']) {
+                    return Err("dynamic parameter expansion in subshell".into());
+                }
+                if body == "@" || body == "*" {
+                    push_expanded_all(&mut out, trailing, in_double, body == "@");
+                } else {
+                    let digits_len = body.bytes().take_while(u8::is_ascii_digit).count();
+                    let Ok(idx) = body[..digits_len].parse::<usize>() else {
+                        return Err("dynamic parameter expansion in subshell".into());
+                    };
+                    let mod_tail = &body[digits_len..];
+                    if mod_tail.is_empty() {
+                        if let Some(tok) = trailing.get(idx) {
+                            push_expanded_arg(&mut out, &tok.text, in_double);
+                        }
+                    } else if let Some((colon, fallback)) = mod_tail
+                        .strip_prefix(":-")
+                        .or_else(|| mod_tail.strip_prefix(":="))
+                        .map(|fb| (true, fb))
+                        .or_else(|| {
+                            mod_tail
+                                .strip_prefix('-')
+                                .or_else(|| mod_tail.strip_prefix('='))
+                                .map(|fb| (false, fb))
+                        })
+                    {
+                        match trailing.get(idx) {
+                            Some(tok) if !colon || !tok.text.is_empty() => {
+                                push_expanded_arg(&mut out, &tok.text, in_double);
+                            }
+                            _ => push_expanded_arg(&mut out, fallback, in_double),
+                        }
+                    } else {
+                        return Err("dynamic parameter expansion in subshell".into());
+                    }
+                }
+                i = i + 2 + close_rel + 1;
+                continue;
+            }
+        }
+        if let Some(ch) = script[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    Ok(out)
 }

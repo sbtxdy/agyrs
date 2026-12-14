@@ -2,7 +2,9 @@
 
 use crate::audit::AuditRecord;
 use crate::env::{DetectError, build_child_env, detect_bash, detect_pwsh, detect_python};
-use crate::exec::{ExecOptions, KillReason, LaunchRequest, Runtime, launch_with_interpreter};
+use crate::exec::{
+    ExecOptions, FailureHintSettings, KillReason, LaunchRequest, Runtime, launch_with_interpreter,
+};
 use crate::jobs::{JobMode, JobRegistration, JobRegistry, RetainedLogRegistration};
 use crate::output::{ChannelConfig, OutputChannel, StreamEncoding, decode_bytes};
 use crate::session::admission::policy::check_command_policy;
@@ -64,6 +66,8 @@ pub struct InlineVerifyOutput {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: Option<i32>,
+    /// Distinct filtered names on a failed child exit, separate from the captured streams.
+    pub scrubbed_env_count: Option<usize>,
     pub timed_out: bool,
     pub killed_by: Option<KillReason>,
     pub pending_log: Option<PendingRetainedLog>,
@@ -339,6 +343,7 @@ impl ExecutionService {
             return InlineVerifyOutput::stopped(KillReason::Kill);
         }
         let built = build_child_env(bash.as_ref(), known_python_dir.as_deref(), bash.is_some());
+        let failure_hints = FailureHintSettings::new(self.host_profile().kind, &built);
         let mut env = built.vars;
         sanitize_inline_verify_env(&mut env);
         let cap = req.capture_bytes.clamp(1, MAX_INLINE_VERIFY_STREAM_BYTES);
@@ -380,7 +385,8 @@ impl ExecutionService {
             });
         }
         ensure_server_job_attached();
-        let handle = match launch_with_interpreter(launch, cmd_fallback, None).await {
+        let process = launch_with_interpreter(launch, cmd_fallback, None, failure_hints);
+        let handle = match process.await {
             Ok(handle) => handle,
             Err(error) => {
                 audit.phase = Some("error".into());
@@ -539,6 +545,9 @@ impl ExecutionService {
             stdout,
             stderr,
             exit_code,
+            scrubbed_env_count: exit_code
+                .filter(|_| killed_by.is_none())
+                .and_then(|code| failure_hints.scrubbed_count(code)),
             timed_out,
             killed_by,
             pending_log,

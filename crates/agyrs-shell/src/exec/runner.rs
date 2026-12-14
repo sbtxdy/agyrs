@@ -3,8 +3,10 @@
 
 use crate::env::{invalidate_direct_exec_path, merge_extra_env_case_insensitive};
 use crate::exec::bash_process::prepare_bash_spawn;
-use crate::exec::direct_spawn::{DirectSpawnPlan, try_prepare_direct_spawn};
-use crate::exec::failure_hint::describe_spawn_failure;
+use crate::exec::direct_spawn::{
+    DirectSpawnPlan, prepare_batch_shim_plan, try_prepare_direct_spawn,
+};
+use crate::exec::failure_hint::{FailureHintSettings, describe_spawn_failure};
 use crate::exec::inputs::{ExecOptions, validate_command_and_stdin};
 use crate::exec::native_process::{prepare_pwsh_spawn, prepare_python_spawn};
 use crate::exec::process_handle::{ExitSnapshot, KillReason, ProcessHandle, ProcessHandleArgs};
@@ -13,6 +15,7 @@ use crate::output::RawByteTap;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::HEARTBEAT_MS;
 use crate::shared::tools::ReachableExits;
+use crate::shared::win_path::is_batch_path;
 use crate::win32::{SpawnSpec, spawn_cmd_batch, spawn_cmd_command, spawn_process};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -90,14 +93,15 @@ async fn spawn_failed(err: &std::io::Error, req: &LaunchRequest) -> LaunchError 
 /// Sole process-launching primitive shared by foreground `exec`, `exec_batch`, `job_start`,
 /// one-shot CLI `exec`, and runtime diagnostics.
 pub async fn launch(req: LaunchRequest) -> Result<Arc<ProcessHandle>, LaunchError> {
-    launch_with_interpreter(req, false, None).await
+    launch_with_interpreter(req, false, None, FailureHintSettings::default()).await
 }
 
 /// The cmd.exe fallback is private to inline verification when Git Bash is absent.
 pub(crate) async fn launch_with_interpreter(
     mut req: LaunchRequest,
     cmd_fallback: bool,
-    native_args: Option<Vec<String>>,
+    native: Option<(Vec<String>, PathBuf)>,
+    failure_hints: FailureHintSettings,
 ) -> Result<Arc<ProcessHandle>, LaunchError> {
     let spawn_invalid = |msg: String| LaunchError {
         code: ErrorCode::SpawnFailed,
@@ -105,11 +109,12 @@ pub(crate) async fn launch_with_interpreter(
         hint: Some(msg),
     };
     validate_command_and_stdin(&req.command, req.stdin.as_deref()).map_err(spawn_invalid)?;
-    if native_args.is_some() != (req.runtime == Runtime::Native)
-        || (native_args.is_some() && (cmd_fallback || req.login))
+    if native.is_some() != (req.runtime == Runtime::Native)
+        || (native.is_some() && (cmd_fallback || req.login))
     {
         return Err(spawn_invalid("Invalid native launch mode.".into()));
     }
+    let (mut native_args, native_target) = native.unzip();
     let encoding = req.options.encoding.unwrap_or_default();
     let merge_stderr = req.options.effective_merge_stderr();
     let strip_ansi = req.options.effective_strip_ansi();
@@ -117,9 +122,22 @@ pub(crate) async fn launch_with_interpreter(
     if !req.extra_env.is_empty() {
         merge_extra_env_case_insensitive(&mut req.env, &req.extra_env);
     }
-    let direct_spec = (!cmd_fallback && native_args.is_none())
-        .then(|| try_prepare_direct_spawn(&req))
-        .flatten();
+    // Literal argv has no source shell to fall back to. Fail closed if cmd_batch cannot
+    // represent the request, including after any environment overrides were merged.
+    let direct_spec = if let Some(args) = native_args.take_if(|_| is_batch_path(&req.executable)) {
+        let plan =
+            prepare_batch_shim_plan(&req, req.executable.clone(), args).ok_or_else(|| {
+                spawn_invalid(
+                    "Cannot safely launch this batch file with the supplied argv, cwd or COMSPEC."
+                        .into(),
+                )
+            })?;
+        Some(plan)
+    } else if !cmd_fallback && native_args.is_none() {
+        try_prepare_direct_spawn(&req)
+    } else {
+        None
+    };
     let has_stdin = req.stdin.is_some();
     let env = std::mem::take(&mut req.env);
     let runtime = req.runtime;
@@ -129,16 +147,26 @@ pub(crate) async fn launch_with_interpreter(
     let login = req.login;
     let stdin_owned = req.stdin.take();
     let spawn_res = tokio::task::spawn_blocking(move || {
+        // Admission precedes FIFO queuing. Reject a link that changed while waiting.
+        if let Some(target) = native_target
+            && std::fs::canonicalize(&exe)? != target
+        {
+            invalidate_direct_exec_path(&exe);
+            return Err(std::io::Error::other(
+                "Native program target changed after admission.",
+            ));
+        }
         if let Some(direct) = direct_spec {
             let attempt = match direct {
-                DirectSpawnPlan::Native(spec) => spawn_process(&spec).map_err(|_| spec.executable),
-                DirectSpawnPlan::Batch { spec, batch_path } => {
-                    spawn_cmd_batch(&spec, &batch_path).map_err(|_| batch_path)
-                }
+                DirectSpawnPlan::Native(spec) => spawn_process(&spec)
+                    .inspect_err(|_| invalidate_direct_exec_path(&spec.executable)),
+                DirectSpawnPlan::Batch { spec, batch_path } => spawn_cmd_batch(&spec, &batch_path)
+                    .inspect_err(|_| invalidate_direct_exec_path(&batch_path)),
             };
             match attempt {
                 Ok(proc) => return Ok((proc, stdin_owned.map(String::into_bytes), None)),
-                Err(failed_path) => invalidate_direct_exec_path(&failed_path),
+                Err(err) if runtime == Runtime::Native => return Err(err),
+                Err(_) => {}
             }
         }
         if cmd_fallback || native_args.is_some() {
@@ -175,7 +203,7 @@ pub(crate) async fn launch_with_interpreter(
             Runtime::Python => {
                 prepare_python_spawn(&exe, &cmd_owned, &cwd_owned, env, has_stdin, merge_stderr)
             }
-            Runtime::Native => unreachable!("native argv dispatched without a shell"),
+            Runtime::Native => unreachable!("native argv already dispatched"),
         }?;
         match spawn_process(&prepared.spec) {
             Ok(proc) => Ok((
@@ -197,7 +225,7 @@ pub(crate) async fn launch_with_interpreter(
         Err(err) => return Err(spawn_failed(&err, &req).await),
     };
 
-    ProcessHandle::from_spawned(ProcessHandleArgs {
+    let handle_args = ProcessHandleArgs {
         spawned,
         runtime: req.runtime,
         cwd: req.cwd,
@@ -210,8 +238,8 @@ pub(crate) async fn launch_with_interpreter(
         stderr_tap: req.stderr_tap,
         stdin_bytes,
         temp_script,
-    })
-    .map_err(|err| LaunchError {
+    };
+    ProcessHandle::from_spawned_with_hints(handle_args, failure_hints).map_err(|err| LaunchError {
         code: ErrorCode::SpawnFailed,
         message: err.to_string(),
         hint: Some(format!("Failed to initialize process I/O threads: {err}")),

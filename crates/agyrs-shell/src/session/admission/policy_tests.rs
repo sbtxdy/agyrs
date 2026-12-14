@@ -56,6 +56,406 @@ fn protects_configuration_and_bulk_operations_but_allows_inspection() {
 }
 
 #[test]
+fn classifies_git_switches_and_shell_escapes() {
+    let cwd = Path::new(r"C:\work\repo");
+    for (command, runtime) in [
+        ("git restore -s HEAD .", Runtime::Bash),
+        ("git restore -sSomeBranch .", Runtime::Bash),
+        ("git restore -SW .", Runtime::Pwsh),
+        ("git branch -Df feature", Runtime::Bash),
+        (r"git restore -- .\", Runtime::Pwsh),
+        (r"git checkout .\", Runtime::Pwsh),
+        ("git push --progress", Runtime::Bash),
+        ("git push --dry-run --progress --no-dry-run", Runtime::Bash),
+        ("git push -- -n", Runtime::Bash),
+        ("git push --push-option --dry-run origin", Runtime::Bash),
+        ("git push -n --no-dry-run", Runtime::Bash),
+        (r"g\it pu\sh", Runtime::Bash),
+        (r"git reset --ha\rd", Runtime::Bash),
+        (r"echo x > .g\it/config", Runtime::Bash),
+        (r"cmd /c g^it pu^sh", Runtime::Pwsh),
+        (r#"cmd /d/c"git pu^sh""#, Runtime::Bash),
+        (r#"cmd /c "git re^set --hard""#, Runtime::Pwsh),
+        ("Remove-Item -r -fo dist", Runtime::Pwsh),
+        ("ri -r -f dist", Runtime::Pwsh),
+        ("Remove-Item -Re:$true -Fo:$true dist", Runtime::Pwsh),
+        ("rm -Rf dist", Runtime::Bash),
+    ] {
+        assert!(
+            check_command_policy(command, runtime, cwd, &[]).is_err(),
+            "{command}"
+        );
+    }
+    for command in [
+        "git restore -S .",
+        "git branch -d feature",
+        "git restore --source=HEAD -S .",
+        "git -C repo push --dry-run origin main",
+        "git push -n",
+        "git push --verbose --dry-run --tags",
+        "git push --dry-run --progress",
+        "git push --progress -n",
+        r"cmd /c git sta^tus",
+        r#"echo "g\it pu\sh""#,
+    ] {
+        assert!(
+            check_command_policy(command, Runtime::Bash, cwd, &[]).is_ok(),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn classifies_writers_by_target_and_set_content_by_path_binding() {
+    let cwd = Path::new(r"C:\work\repo");
+    let protected = [cwd.join("ro")];
+    for (command, runtime) in [
+        ("echo test | tee -a ok.txt ro/result", Runtime::Bash),
+        ("tee ~/.config/gh/hosts.yml", Runtime::Bash),
+        ("sc ~/.kube/config content", Runtime::Pwsh),
+        ("ac -Path:~/.docker/config.json x", Runtime::Pwsh),
+        ("clc -LiteralPath ~/.pypirc", Runtime::Pwsh),
+        ("ni -ItemType File -Path ~/.netrc", Runtime::Pwsh),
+        (
+            r"Set-Content -Encoding utf8 .\ro\file.txt value",
+            Runtime::Pwsh,
+        ),
+        ("Set-Content -Val text ro/out", Runtime::Pwsh),
+        ("Set-Content safe, ro/out text", Runtime::Pwsh),
+        ("Set-Content -Value text -Path ro/out", Runtime::Pwsh),
+        ("Tee-Object -FilePath ro/out", Runtime::Pwsh),
+        ("dd if=input of=ro/out", Runtime::Bash),
+        ("sed -i 's/a/b/' ro/file", Runtime::Bash),
+        ("sed -Ei.bak 's/a/b/' .git/config", Runtime::Bash),
+        ("sed --in-place=.bak 's/a/b/' ~/.netrc", Runtime::Bash),
+        ("sed --in 's/a/b/' ro/file", Runtime::Bash),
+        ("sed --in=.bak 's/a/b/' .git/config", Runtime::Pwsh),
+        ("sed --in-pl 's/a/b/' ~/.netrc", Runtime::Bash),
+        ("Start-Process git -ArgumentList push", Runtime::Pwsh),
+    ] {
+        assert!(
+            check_command_policy(command, runtime, cwd, &protected).is_err(),
+            "{command}"
+        );
+    }
+    for (command, runtime) in [
+        ("Set-Content out.txt 'ro/value'", Runtime::Pwsh),
+        ("Set-Content -Path safe.txt '~/.ssh/id_rsa'", Runtime::Pwsh),
+        ("sc -LiteralPath:out.txt '~/.kube/config'", Runtime::Pwsh),
+        ("tee -a writable/log", Runtime::Bash),
+        ("dd if=ro/file of=writable/copy", Runtime::Bash),
+        ("sed -n '1p' ro/file", Runtime::Bash),
+        ("sed -i 's/a/b/' writable/file", Runtime::Bash),
+        ("sed --in 's/a/b/' writable/file", Runtime::Bash),
+        ("sed -n '1p' -- --in ro/file", Runtime::Bash),
+        ("sed -e 's/--in/x/' ro/file", Runtime::Bash),
+    ] {
+        assert!(
+            check_command_policy(command, runtime, cwd, &protected).is_ok(),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn sed_in_place_checks_input_files_and_preserves_read_only_scripts() {
+    let cwd = Path::new(r"C:\work\repo");
+    let protected = [cwd.join("ro")];
+    for command in [
+        "sed --in -f ro/rules.sed writable/file",
+        "sed --in-place=.bak --file 'ro/my rules.sed' -- writable/file",
+        "sed -Ei.bak --file=ro/rules.sed --expression 's/.git/config/' writable/file",
+        "sed -i -nfro/rules.sed -e 's/.git/config/' writable/file",
+        "sed -i -f ro/one.sed -f ro/two.sed --expression=p writable/file",
+        "sed --in -- 's/.git/config/' writable/file",
+        "sed -i --line-length 80 's/.git/config/' writable/file",
+        "sed -f --in ro/input",
+        "sed --file -i ro/input",
+        "sed -n -e 'p' -- --in ro/input",
+    ] {
+        let result = check_command_policy(command, Runtime::Bash, cwd, &protected);
+        assert!(result.is_ok(), "{command} -> {result:?}");
+    }
+    for command in [
+        "sed --in -f ro/rules.sed ro/out",
+        "sed --in --file=ro/rules.sed writable/file ro/out",
+        "sed --in-pl --fi ro/rules.sed -- ro/out",
+        "sed -i -nfro/rules.sed ro/out",
+        "sed -i -nep ro/out",
+        "sed --in -e 's/.git/config/' -- ro/out",
+        "sed --in --expression=p ro/out",
+        "sed -i --expr 'p' ro/out",
+        "sed -i -- 's/a/b/' ro/out",
+        "sed -i -e p -- -f ro/out",
+        "sed -f -- -i ro/out",
+        "sed -i ro/out -f ro/rules.sed",
+        "sed -i -l 80 -e p ro/out",
+    ] {
+        assert_eq!(
+            check_command_policy(command, Runtime::Bash, cwd, &protected),
+            Err("sed targeting protected path 'ro/out'".to_owned()),
+            "{command}"
+        );
+    }
+}
+
+#[test]
+fn recognizes_start_process_aliases_only_in_powershell_command_position() {
+    let cwd = Path::new(r"C:\work\repo");
+    for (command, runtime) in [
+        ("saps git -ArgumentList push", Runtime::Pwsh),
+        ("start git -ArgumentList push", Runtime::Pwsh),
+        ("& 'SaPs' -FilePath git", Runtime::Pwsh),
+        (
+            "pwsh -Command 'START git -ArgumentList push'",
+            Runtime::Bash,
+        ),
+    ] {
+        assert_eq!(
+            check_command_policy(command, runtime, cwd, &[]),
+            Err("PowerShell Start-Process".to_owned()),
+            "{command}"
+        );
+    }
+    for (command, runtime) in [
+        ("Write-Output 'start git'", Runtime::Pwsh),
+        ("npm start", Runtime::Pwsh),
+        ("start.exe help", Runtime::Pwsh),
+        ("start report.txt", Runtime::Bash),
+        ("saps --help", Runtime::Bash),
+    ] {
+        assert!(
+            check_command_policy(command, runtime, cwd, &[]).is_ok(),
+            "{command}"
+        );
+    }
+    assert!(check_native_policy("start.exe", &["help".into()], cwd, &[]).is_ok());
+}
+
+#[test]
+fn binds_powershell_path_parameters_and_checks_every_target_element() {
+    let cwd = Path::new(r"C:\work\repo");
+    let protected = [cwd.join("ro")];
+    for command in [
+        "Set-Content -Pat:ro/secret.txt 'x'",
+        "Remove-Item -Lit:.git/config",
+        "Copy-Item -Dest ro/out safe.txt",
+        "Set-Content safe.txt,ro/out val",
+        "Set-Content ~/.netrc, safe.txt val",
+        "Set-Content -Value a, b ro/out",
+        "Set-Content -Va:'a,b', 'c' ro/out",
+        "Set-Content -Pat: 'ok', 'ro/a,b' -Value 'text'",
+        r#"Set-Content -LiT:"safe,one","ro/a b" 'x'"#,
+        "Set-Content -Val @('a', 'b') ro/out",
+        "Set-Content -Path @('safe,one', 'ro/two') 'x'",
+        "Set-Content 'one' , 'two',\n'ro/three' 'text'",
+        "Set-Content -Val:'' -Fo ro/out",
+        "Set-Content -Inc a, b -Enc utf8 ro/out 'x'",
+        "Add-Content -PaTh safe.txt,ro/out -Val a,b",
+        "Clear-Content -LP:safe.txt,~/.netrc",
+        "Remove-Item -f ro/out",
+        "Remove-Item -PSPath 'ok','ro/out'",
+        "Tee-Object -File:ro/out",
+        "Out-File -FiLeP 'ro/file name'",
+        "Rename-Item safe -NewN:ro/out",
+        "Move-Item -Des:'ro/out' safe.txt",
+        "Copy-Item -Lit:safe.txt ro/out",
+        "Copy-Item -Path a, b -Dest:'ro/out'",
+    ] {
+        let result = check_command_policy(command, Runtime::Pwsh, cwd, &protected);
+        assert!(
+            matches!(&result, Err(reason) if reason.contains("targeting protected path")),
+            "{command} -> {result:?}"
+        );
+    }
+}
+
+#[test]
+fn preserves_powershell_literal_commas_content_arrays_and_copy_sources() {
+    let cwd = Path::new(r"C:\work\repo");
+    let protected = [cwd.join("ro")];
+    for command in [
+        "Set-Content 'safe,ro/out' 'ro/value'",
+        "Set-Content safe`,ro/out text",
+        "Set-Content 'safe,' ro/value",
+        "Set-Content 'a','b' 'ro/value', '~/.netrc'",
+        r#"Set-Content -Pat:"a,ro/name",'b' -Val:ro/one, "ro/two""#,
+        "Set-Content -Value 'ro/one', 'ro/two' safe.txt",
+        "Set-Content -Val:'ro/value', a -Lit:ok",
+        "Set-Content ok '-Pat:ro/out'",
+        "Set-Content -Force:$true -Passthru -Enc utf8 ok 'ro/value'",
+        "Set-Content -Fil 'ro/filter' ok 'ro/value'",
+        "Set-Content -Path @('one', 'two') -Value @('ro/one', 'ro/two')",
+        "Add-Content ok 'ro/value'",
+        "Out-File -File:ok -InputO 'ro/input'",
+        "Copy-Item -Dest ok ro/source",
+        "Copy-Item -Pat:ro/a, ro/b ok",
+        "Copy-Item 'ro/a','ro/b' -Dest:ok",
+        "Copy-Item -Lit:ro/src ok",
+        "tee.exe safe,ro/file",
+    ] {
+        let result = check_command_policy(command, Runtime::Pwsh, cwd, &protected);
+        assert!(result.is_ok(), "{command} -> {result:?}");
+    }
+    assert!(check_command_policy("tee safe,ro/file", Runtime::Bash, cwd, &protected).is_ok());
+    assert!(check_native_policy("tee.exe", &["safe,ro/file".into()], cwd, &protected).is_ok());
+}
+
+#[test]
+fn classifies_package_and_image_publish_commands() {
+    let cwd = Path::new(r"C:\work\repo");
+    for command in [
+        "pnpm publish",
+        "pnpm -w publish",
+        "pnpm --filter package publish",
+        "pnpm --store-dir ... publish",
+        "pnpm --store-dir=cache --filter pkg publish",
+        "yarn publish",
+        "yarn workspace package npm publish",
+        "yarn workspaces foreach npm publish",
+        "yarn workspaces foreach -A --include pkg -j 2 npm publish",
+        "uv --project pkg publish",
+        "uv --python 3.12 publish",
+        "uv -p 3.12 --project pkg publish",
+        "poetry publish --build",
+        "uv publish",
+        "yarn npm publish",
+        "dotnet nuget push pkg.nupkg",
+        "docker push example",
+        "docker -l debug push",
+        "docker compose -f compose.yml push",
+        "docker --context local compose --file=one.yml -f two.yml -p demo push",
+        "docker compose --profile local build --push .",
+        "docker --context local image push example",
+        "docker buildx build --push .",
+    ] {
+        assert!(
+            check_command_policy(command, Runtime::Bash, cwd, &[]).is_err(),
+            "{command}"
+        );
+    }
+    for command in [
+        "pnpm run publish",
+        "pnpm --store-dir publish run test",
+        "pnpm --store-dir cache run publish",
+        "yarn test publish",
+        "yarn workspace publish test",
+        "yarn workspaces foreach -A run publish",
+        "yarn workspaces foreach --include publish npm info pkg",
+        "uv run publish",
+        "uv --python 3.12 run publish",
+        "poetry run publish",
+        "dotnet publish",
+        "dotnet nuget list source",
+        "docker image ls",
+        "docker -l debug run push",
+        "docker compose -f push config",
+        "docker compose -f compose.yml run push",
+        "docker buildx build --push=false .",
+    ] {
+        assert!(
+            check_command_policy(command, Runtime::Bash, cwd, &[]).is_ok(),
+            "{command}"
+        );
+    }
+    let args = ["compose", "-f", "compose.yml", "push"].map(String::from);
+    assert!(check_native_policy("docker.exe", &args, cwd, &[]).is_err());
+}
+
+#[test]
+fn allows_inspection_while_preserving_execution_and_host_environment_checks() {
+    let cwd = Path::new(r"C:\work\repo");
+    for command in [
+        "wsl --list",
+        "wsl --status",
+        "WSL.exe --version",
+        "rg ANTIGRAVITY_TOKEN src",
+        "git grep 'ANTIGRAVITY_SESSION'",
+        "echo ANTIGRAVITY_TOKEN",
+    ] {
+        assert!(
+            check_command_policy(command, Runtime::Bash, cwd, &[]).is_ok(),
+            "{command}"
+        );
+    }
+    for tool in ["wc", "stat", "file", "head", "tail"] {
+        let command = format!(r"find . -exec {tool} {{}} \;");
+        assert!(
+            check_command_policy(&command, Runtime::Bash, cwd, &[]).is_ok(),
+            "{command}"
+        );
+    }
+    for command in [
+        "wsl --status git push",
+        "wsl --version --exec git status",
+        "find . -exec wc {} + -exec rm {} +",
+        "rg $ANTIGRAVITY_TOKEN src",
+        "git grep ${ANTIGRAVITY_SESSION}",
+        "printenv 'ANTIGRAVITY_TOKEN'",
+        "cmd /c echo %ANTIGRAVITY_SESSION%",
+        "echo $env:ANTIGRAVITY_TOKEN",
+        r#"node -e "console.log(process.env['ANTIGRAVITY_TOKEN'])""#,
+    ] {
+        assert!(
+            check_command_policy(command, Runtime::Bash, cwd, &[]).is_err(),
+            "{command}"
+        );
+    }
+    assert!(check_native_policy("wsl.exe", &["--status".into()], cwd, &[]).is_ok());
+    assert!(check_native_policy("printenv.exe", &["ANTIGRAVITY_TOKEN".into()], cwd, &[]).is_err());
+}
+
+#[test]
+fn limits_inline_exceptions_to_literal_prints_and_one_local_python_remove() {
+    let cwd = Path::new(r"C:\work\repo");
+    let protected = [cwd.join("ro")];
+    for script in [
+        "print('git push')",
+        r#"print("os.remove('ro/file')")"#,
+        "print('import subprocess')",
+        "import os; os.remove('file.txt')",
+        "import os\nos.remove('tmp/file.txt')",
+        r"os.remove(r'tmp\file.txt')",
+    ] {
+        assert!(
+            check_command_policy(script, Runtime::Python, cwd, &protected).is_ok(),
+            "{script}"
+        );
+    }
+    for script in [
+        "print('ok'); os.remove('ro/file')",
+        "print(os.system('git push'))",
+        "print(os.getenv('ANTIGRAVITY_TOKEN'))",
+        "print(os.environ.get('ANTIGRAVITY_TOKEN'))",
+        "os.remove(name)",
+        "os.remove('one'); os.remove('two')",
+        "os.remove('../other/file')",
+        "os.remove('C:/other/file')",
+        "os.remove('.git/config')",
+        "os.remove('ro/file')",
+        "os.remove('file', dir_fd=other)",
+        r"os.remove('ro\\file')",
+        r"os.remove('file\x2etxt')",
+        "os.unlink('file')",
+        "shutil.rmtree('tmp')",
+    ] {
+        assert!(
+            check_command_policy(script, Runtime::Python, cwd, &protected).is_err(),
+            "{script}"
+        );
+    }
+    for command in [
+        r#"python -c "print('git push')""#,
+        r#"node -e "console.log('git push')""#,
+    ] {
+        assert!(
+            check_command_policy(command, Runtime::Bash, cwd, &protected).is_ok(),
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn blocks_git_destructive_commands_with_leading_flags_and_allows_safe_subcommands() {
     let cwd = std::env::temp_dir();
     for blocked in [

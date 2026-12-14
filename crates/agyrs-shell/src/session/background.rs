@@ -1,7 +1,7 @@
 //! Background job launch (`job_start`) and optional startup readiness observation
 //! (`ready.text` / `ready.port`) implemented on [`ExecutionService`].
 
-use crate::exec::{KillReason, launch};
+use crate::exec::{KillReason, launch_with_interpreter};
 use crate::jobs::{
     JobMode, JobRecord, PreparedRead, ReadJobRequest, ReadOptions, ReadTarget, read_prepared_job,
 };
@@ -90,7 +90,8 @@ impl ExecutionService {
 
         ensure_server_job_attached();
         let launch_req = self.build_launch_request(req, admitted, false, Vec::new());
-        let handle = match launch(launch_req).await {
+        let process = launch_with_interpreter(launch_req, false, None, admitted.failure_hints);
+        let handle = match process.await {
             Ok(h) => h,
             Err(err) => {
                 let out = ExecOutcome::launch_error(&admitted.audit_id, err);

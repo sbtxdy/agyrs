@@ -100,7 +100,13 @@ pub fn tokenize_args(input: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
-fn validate_global_rest(rest: &[String]) -> Result<(), String> {
+// Git accepts abbreviated long options, including the --name=value form.
+fn matches_long_option(arg: &str, options: &[&str]) -> bool {
+    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    name.starts_with("--") && name.len() > 2 && options.iter().any(|opt| opt.starts_with(name))
+}
+
+fn validate_global_rest(subcmd: &str, rest: &[String]) -> Result<(), String> {
     for arg in rest {
         if arg == "--" {
             break;
@@ -110,10 +116,42 @@ fn validate_global_rest(rest: &[String]) -> Result<(), String> {
                 "Shell operator '{arg}' is not supported in git queries; split chained commands into separate batch_search queries"
             ));
         }
-        let flag_name = arg.split('=').next().unwrap_or(arg);
-        if FORBIDDEN_GIT_GLOBAL_FLAGS.contains(&flag_name) {
+        // These commands resolve the exact --text flag before --textconv abbreviations.
+        if arg == "--text" && matches!(subcmd, "diff" | "log" | "show" | "grep") {
+            continue;
+        }
+        if matches_long_option(arg, FORBIDDEN_GIT_GLOBAL_FLAGS) {
             return Err(format!(
                 "Flag '{arg}' is not allowed in read-only git query"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_diff_args(rest: &[String]) -> Result<(), String> {
+    for arg in rest.iter().take_while(|arg| *arg != "--") {
+        if matches_long_option(arg, &["--no-index"]) {
+            return Err(format!(
+                "Flag '{arg}' is not allowed in read-only git diff query"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_blame_args(rest: &[String]) -> Result<(), String> {
+    for arg in rest.iter().take_while(|arg| *arg != "--") {
+        // The exact --ignore-rev takes a revision. -L consumes its own range.
+        let name = arg.split_once('=').map_or(arg.as_str(), |(name, _)| name);
+        let file_option = name != "--ignore-rev"
+            && matches_long_option(arg, &["--contents", "--ignore-revs-file"]);
+        let rev_file = arg.strip_prefix('-').is_some_and(|short| {
+            !short.starts_with('-') && short.chars().take_while(|&c| c != 'L').any(|c| c == 'S')
+        });
+        if file_option || rev_file {
+            return Err(format!(
+                "Flag '{arg}' is not allowed in read-only git blame query"
             ));
         }
     }
@@ -521,8 +559,10 @@ pub fn validate_readonly_git_args(pattern: &str) -> Result<Vec<String>, String> 
     }
 
     let rest = &tokens[1..];
-    validate_global_rest(rest)?;
+    validate_global_rest(subcmd, rest)?;
     match subcmd.as_str() {
+        "diff" => validate_diff_args(rest)?,
+        "blame" => validate_blame_args(rest)?,
         "branch" | "tag" => validate_branch_or_tag_args(subcmd, rest)?,
         "remote" => validate_remote_args(rest)?,
         "stash" => validate_stash_args(rest)?,
@@ -726,6 +766,67 @@ mod tests {
             validate_readonly_git_args("diff --textconv").is_err(),
             "expected --textconv to be rejected"
         );
+    }
+
+    #[test]
+    fn readonly_diff_and_blame_reject_file_options_and_abbreviations() {
+        for query in [
+            "diff --no-index a b",
+            "git -P diff --no-ind a b",
+            "diff --no-i=a b",
+            "blame --contents input -- src/lib.rs",
+            "blame --cont=input src/lib.rs",
+            "blame --ignore-revs-file=input src/lib.rs",
+            "blame --ignore-revs-f input src/lib.rs",
+            "blame -S input src/lib.rs",
+            "blame -Sinput src/lib.rs",
+            "blame -wSinput src/lib.rs",
+            "log --conf=x",
+            "status --config-e=x",
+            "show --out=result",
+            "diff --ext-d",
+            "diff --tex",
+            "diff --textc",
+            "diff --text=1",
+            "diff --text --textconv",
+            "log --textc",
+        ] {
+            assert!(validate_readonly_git_args(query).is_err(), "{query}");
+        }
+        for query in [
+            "git diff --text",
+            "diff -Sneedle HEAD -- src/lib.rs",
+            "diff --no-ext-diff --no-textconv -- --no-index",
+            "blame -s -L 1,5 HEAD -- src/lib.rs",
+            "blame -L:SomeFunction -- src/lib.rs",
+            "blame --ignore-rev=HEAD -- src/lib.rs",
+            "blame HEAD -- --contents",
+            "blame HEAD -- -Sinput",
+            "grep -- --out",
+        ] {
+            assert!(validate_readonly_git_args(query).is_ok(), "{query}");
+        }
+    }
+
+    #[test]
+    fn readonly_git_accepts_exact_text_without_enabling_textconv() {
+        for subcmd in ["diff", "log", "show", "grep"] {
+            let query = format!("git {subcmd} --text HEAD");
+            let args = validate_readonly_git_args(&query).unwrap();
+            let hardened = harden_git_exec_args(&args);
+            assert!(
+                hardened
+                    .windows(2)
+                    .any(|pair| pair == ["--no-textconv", "--text"]),
+                "{hardened:?}"
+            );
+            for flag in ["--tex", "--text=1", "--textc", "--textconv", "--textconv=1"] {
+                let query = format!("{subcmd} --text {flag} HEAD");
+                assert!(validate_readonly_git_args(&query).is_err(), "{query}");
+            }
+        }
+        assert!(validate_readonly_git_args("status --text").is_err());
+        assert!(validate_readonly_git_args("grep --text needle -- --textconv").is_ok());
     }
 
     #[test]

@@ -106,6 +106,7 @@ fn make_drain_test_handle_with(
     Arc::new(ProcessHandle {
         pid: 0,
         runtime: Runtime::Bash,
+        failure_hints: FailureHintSettings::default(),
         cwd: std::env::temp_dir(),
         merge_stderr: false,
         stdout: OutputChannel::new(StreamEncoding::Auto, true),
@@ -777,6 +778,7 @@ async fn slow_blocking_pipe_push_is_not_dropped_by_idle_drain_or_early_eof() {
     let h_cancel = Arc::new(ProcessHandle {
         pid: spawned.pid,
         runtime: Runtime::Bash,
+        failure_hints: FailureHintSettings::default(),
         cwd: std::env::temp_dir(),
         merge_stderr: true,
         stdout: OutputChannel::with_config(crate::output::ChannelConfig {

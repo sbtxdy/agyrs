@@ -147,6 +147,63 @@ fn scrubs_credentials_only_when_enabled_and_honors_preserve_and_public_names() {
 }
 
 #[test]
+fn child_scrubbing_keeps_public_settings_and_counts_distinct_filtered_names() {
+    let public = [
+        ("SSH_AUTH_SOCK", "agent.sock"),
+        ("HF_HOME", "cache"),
+        ("HF_ENDPOINT", "https://mirror.invalid"),
+        ("AWS_REGION", "us-east-1"),
+        ("AWS_PROFILE", "dev"),
+        ("AWS_RETRY_MODE", "standard"),
+        ("AZURE_SUBSCRIPTION_ID", "subscription"),
+        ("AZURE_TENANT_ID", "tenant"),
+        ("OPENAI_ORG_ID", "org"),
+        ("next_public_maps_api_key", "public"),
+        ("database_url", "postgres://localhost:5432/app"),
+        ("REDIS_URL", "redis://[::1]:6379/0"),
+        ("HTTPS_PROXY", "http://proxy.invalid:8080"),
+    ];
+    let mut host = vec![
+        pair("AGYRS_SHELL_SCRUB_ENV", "1"),
+        pair("AGYRS_SHELL_PRESERVE_ENV", " keep_token "),
+        pair("KEEP_TOKEN", "preserved"),
+        pair("AWS_ACCESS_KEY_ID", "synthetic"),
+        pair("aws_access_key_id", "duplicate"),
+        pair("AZURE_STORAGE_CONNECTION_STRING", "synthetic"),
+        pair("NEXT_PUBLIC_URL", "https://sample@service.invalid"),
+        pair("HTTP_PROXY", "sample@proxy.invalid:8080"),
+    ];
+    host.extend(public.map(|(key, value)| pair(key, value)));
+    let built = build_child_env_from(&host, None, None, false);
+    for (key, value) in public {
+        assert_eq!(built.get(key), Some(value), "{key}");
+    }
+    assert_eq!(built.get("KEEP_TOKEN"), Some("preserved"));
+    let filtered = [
+        "AWS_ACCESS_KEY_ID",
+        "AZURE_STORAGE_CONNECTION_STRING",
+        "NEXT_PUBLIC_URL",
+        "HTTP_PROXY",
+    ];
+    assert_eq!(built.scrubbed_credentials, filtered);
+    for name in filtered {
+        assert_eq!(built.get(name), None, "{name}");
+    }
+}
+
+#[test]
+fn path_merge_only_rebuilds_inherited_entries() {
+    let host = [
+        pair("AGYRS_SHELL_SCRUB_ENV", "1"),
+        pair("Path", "https://sample@service.invalid/bin"),
+        pair("PATH", r"C:\Tools"),
+    ];
+    let built = build_child_env_from(&host, None, None, false);
+    assert_eq!(built.get("PATH"), Some(r"C:\Tools"));
+    assert_eq!(built.scrubbed_credentials, ["Path"]);
+}
+
+#[test]
 fn scrubs_url_credential_values_and_dev_tokens_without_touching_safe_names() {
     let host = vec![
         pair("AGYRS_SHELL_SCRUB_ENV", "1"),
@@ -518,5 +575,7 @@ proptest::proptest! {
         proptest::prop_assert_eq!(built.get("BUILD_TOKEN"), (!scrub || preserve).then_some(generated.as_str()));
         proptest::prop_assert_eq!(built.get("REPOSITORY_URL"), (!scrub).then_some(url.as_str()));
         proptest::prop_assert_eq!(built.get("TOKEN_TYPE"), Some("Bearer"));
+        let filtered = usize::from(scrub) + usize::from(scrub && !preserve);
+        proptest::prop_assert_eq!(built.scrubbed_credentials.len(), filtered);
     }
 }

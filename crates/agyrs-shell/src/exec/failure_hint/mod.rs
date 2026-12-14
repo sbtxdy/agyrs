@@ -6,13 +6,16 @@ mod rules;
 
 pub use rules::is_long_standalone_sleep;
 
-use crate::env::{StatError, invalidate_runtime_by_path, shared_stat_info};
+use crate::env::{BuiltEnv, StatError, invalidate_runtime_by_path, shared_stat_info};
 use crate::exec::process_handle::ProcessHandle;
 use crate::exec::runtimes::Runtime;
 #[cfg(test)]
 use crate::output::StreamEncoding;
-use crate::output::{OutputChannel, decode_bytes, read_retained_tail_text, strip_ansi};
+use crate::output::{
+    OutputChannel, decode_bytes, describe_fatal_exit_code, read_retained_tail_text, strip_ansi,
+};
 use crate::shared::limits::{FAILURE_TAIL_BYTES, OUTPUT_CAP_BYTES, SPAWN_PATH_CHECK_MS};
+use agyrs_core::limits::HostKind;
 use regex::Regex;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,6 +28,54 @@ use tokio_util::sync::CancellationToken;
 pub struct SpawnFailureDescription {
     pub detail: String,
     pub hint: String,
+}
+
+/// Kept with the process across handoff, without retaining any filtered names or values.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FailureHintSettings {
+    host: HostKind,
+    scrubbed_env_count: usize,
+}
+
+impl Default for FailureHintSettings {
+    fn default() -> Self {
+        Self {
+            host: HostKind::Generic,
+            scrubbed_env_count: 0,
+        }
+    }
+}
+
+impl FailureHintSettings {
+    pub(crate) fn new(host: HostKind, env: &BuiltEnv) -> Self {
+        Self {
+            host,
+            scrubbed_env_count: env.scrubbed_credentials.len(),
+        }
+    }
+
+    pub(crate) fn scrubbed_count(self, exit_code: i32) -> Option<usize> {
+        (!matches!(exit_code, 0 | -1) && self.scrubbed_env_count > 0)
+            .then_some(self.scrubbed_env_count)
+    }
+
+    fn settled_hint(self, ctx: &FailureHintContext<'_>) -> Option<String> {
+        let hint = diagnose_for_host(ctx, self.host).or_else(|| {
+            describe_fatal_exit_code(Some(ctx.exit_code)).map(|fatal| {
+                format!(
+                    "Process terminated abnormally ({fatal}). Prior side effects may exist; inspect state before retrying."
+                )
+            })
+        });
+        let Some(count) = self.scrubbed_count(ctx.exit_code) else {
+            return hint;
+        };
+        let note = format!("Child environment filtered (scrubbed_env_count={count}).");
+        Some(match hint {
+            Some(detail) => format!("{detail} {note}"),
+            None => note,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -233,6 +284,10 @@ fn strip_outer_quotes(s: &str) -> &str {
 /// Inspect a failed command's output streams and return a targeted repair hint if a known
 /// failure pattern is recognized.
 pub fn diagnose_failure_hint(ctx: &FailureHintContext<'_>) -> Option<String> {
+    diagnose_for_host(ctx, HostKind::Generic)
+}
+
+fn diagnose_for_host(ctx: &FailureHintContext<'_>, host: HostKind) -> Option<String> {
     // Skip clean exits (0) and pre-launch/admission sentinel (-1), while allowing negative Windows NTSTATUS crash codes.
     if ctx.exit_code == 0 || ctx.exit_code == -1 {
         return None;
@@ -257,8 +312,8 @@ pub fn diagnose_failure_hint(ctx: &FailureHintContext<'_>) -> Option<String> {
     let detail = TAP_SKIP_RE.replace_all(&combined, "").into_owned();
     let programs = command_programs(ctx.command);
 
-    // 1. `apply_patch` invoked in shell instead of using editing tool / `git apply`
-    if let Some(hint) = rules::match_apply_patch_hint(ctx.exit_code, &programs, &detail) {
+    // 1. `apply_patch` invoked in the shell.
+    if let Some(hint) = rules::match_apply_patch_hint(ctx.exit_code, &programs, &detail, host) {
         return Some(hint);
     }
 
@@ -319,7 +374,7 @@ pub fn diagnose_handle_failure_hint(
         stderr_channel: Some(handle.stderr()),
         known_python_dir,
     };
-    diagnose_failure_hint(&ctx)
+    handle.failure_hints.settled_hint(&ctx)
 }
 
 #[cfg(test)]

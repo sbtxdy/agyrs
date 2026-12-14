@@ -390,8 +390,10 @@ impl ExecutionService {
         let launch = tokio::spawn(async move {
             let req = &request;
             let admitted = &admission;
-            let native_args = req.native_args.clone();
-            let handle = match launch_with_interpreter(launch_req, false, native_args).await {
+            let native = req.native_args.clone().zip(admitted.native_target.clone());
+            let process =
+                launch_with_interpreter(launch_req, false, native, admitted.failure_hints);
+            let handle = match process.await {
                 Ok(h) => h,
                 Err(err) => {
                     drop(slot.permit);
@@ -729,11 +731,13 @@ mod tests {
 
         let admitted = AdmittedLaunch {
             runtime: Runtime::Bash,
+            native_target: None,
             executable: bash.path.clone(),
             cwd: cwd.clone(),
             cwd_display: cwd.to_string_lossy().into_owned(),
             cwd_verified: true,
             env: Vec::new(),
+            failure_hints: Default::default(),
             known_python_dir: None,
             warnings: Vec::new(),
             audit_id: "aud-handoff-close-race".to_string(),
@@ -852,11 +856,13 @@ mod tests {
 
         let admitted = AdmittedLaunch {
             runtime: Runtime::Bash,
+            native_target: None,
             executable: bash.path,
             cwd: dir.clone(),
             cwd_display: dir.to_string_lossy().into_owned(),
             cwd_verified: true,
             env: Vec::new(),
+            failure_hints: Default::default(),
             known_python_dir: None,
             warnings: Vec::new(),
             audit_id: "aud-fast-close-race".to_string(),

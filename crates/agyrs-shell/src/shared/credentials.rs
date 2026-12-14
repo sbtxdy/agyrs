@@ -61,9 +61,21 @@ static SECRET_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid static secret suffix regex")
 });
 
-static SECRET_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(ANTIGRAVITY|AWS|OPENAI|ANTHROPIC|GEMINI|GOOGLE|GCP|AZURE|DEEPSEEK|COHERE|MISTRAL|GROQ|PERPLEXITY|REPLICATE|HF)_")
-        .expect("valid static secret prefix regex")
+static VENDOR_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(AWS|OPENAI|ANTHROPIC|GEMINI|GOOGLE|GCP|AZURE|DEEPSEEK|COHERE|MISTRAL|GROQ|PERPLEXITY|REPLICATE|HF)_")
+        .expect("valid static vendor prefix regex")
+});
+
+static VENDOR_SECRET_SUFFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"_(?:KEYS?|KEY_ID|KEYFILE(?:_JSON)?|CONNECTION_STRING|SAS|SIGNATURE|CERTIFICATE|SERVICE_ACCOUNT(?:_JSON)?|AUTHORIZATION|COOKIE)$")
+        .expect("valid static vendor secret suffix regex")
+});
+
+static LOCAL_SERVICE_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)^[a-z][a-z0-9+.-]*://(?:localhost|127\.0\.0\.1|\[::1\])(?::[0-9]+)?(?:/[^@?#;\s]*)?$",
+    )
+    .expect("valid loopback service URL regex")
 });
 
 static URL_CREDENTIALS_RE: LazyLock<Regex> = LazyLock::new(|| {
@@ -92,7 +104,12 @@ fn to_screaming_snake(name: &str) -> String {
     out
 }
 
+/// Name-only audit and preview redaction stays conservative even for public child settings.
 pub fn is_credential_name(name: &str) -> bool {
+    matches_credential_name(name, false)
+}
+
+fn matches_credential_name(name: &str, child_env: bool) -> bool {
     // Only these exact underscore names are public; hyphenated or camel-case variants stay filtered.
     if name.eq_ignore_ascii_case("TOKEN_EXPIRES_IN")
         || name.eq_ignore_ascii_case("TOKEN_TYPE")
@@ -104,10 +121,29 @@ pub fn is_credential_name(name: &str) -> bool {
     if SAFE_CLOUD_CONFIG.contains(&upper.as_str()) {
         return false;
     }
-    EXPLICIT_SECRET_NAMES.contains(&upper.as_str())
+    upper.starts_with("ANTIGRAVITY_")
+        || EXPLICIT_SECRET_NAMES.contains(&upper.as_str())
         || SECRET_NAME_RE.is_match(&upper)
         || SECRET_SUFFIX_RE.is_match(&upper)
-        || SECRET_PREFIX_RE.is_match(&upper)
+        || (VENDOR_PREFIX_RE.is_match(&upper)
+            && (!child_env
+                || upper == "AWS_DEFAULT_OUTPUT"
+                || VENDOR_SECRET_SUFFIX_RE.is_match(&upper)))
+}
+
+/// The caller handles mandatory host isolation and explicit preserve lists before this check.
+pub fn should_scrub_env(name: &str, value: &str) -> bool {
+    if has_url_credentials(value) {
+        return true;
+    }
+    let upper = name.to_ascii_uppercase();
+    match upper.as_str() {
+        "DATABASE_URL" | "REDIS_URL" => !LOCAL_SERVICE_URL_RE.is_match(value),
+        "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "FTP_PROXY" => value.contains('@'),
+        "SSH_AUTH_SOCK" | "AZURE_SUBSCRIPTION_ID" | "AZURE_TENANT_ID" | "OPENAI_ORG_ID" => false,
+        _ if upper.starts_with("NEXT_PUBLIC_") => false,
+        _ => matches_credential_name(name, true),
+    }
 }
 
 pub fn has_url_credentials(value: &str) -> bool {
@@ -117,6 +153,77 @@ pub fn has_url_credentials(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn child_scrubbing_distinguishes_vendor_settings_from_credentials() {
+        for name in [
+            "SSH_AUTH_SOCK",
+            "hf_home",
+            "HF_ENDPOINT",
+            "AWS_REGION",
+            "AWS_PROFILE",
+            "AWS_RETRY_MODE",
+            "AZURE_SUBSCRIPTION_ID",
+            "AZURE_TENANT_ID",
+            "OPENAI_ORG_ID",
+            "GOOGLE_CLOUD_LOCATION",
+            "NEXT_PUBLIC_MAPS_API_KEY",
+        ] {
+            assert!(!should_scrub_env(name, "public-setting"), "{name}");
+            assert!(
+                should_scrub_env(name, "https://sample@proxy.invalid"),
+                "{name}"
+            );
+        }
+        for name in [
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_SESSION_TOKEN",
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "AZURE_STORAGE_CONNECTION_STRING",
+            "AZURE_STORAGE_KEY",
+            "OPENAI_ORG_ID_API_KEY",
+            "hfToken",
+            "myAuthToken",
+            "PROXY_AUTHORIZATION",
+            "ANTIGRAVITY_SESSION",
+            "awsDefaultOutput",
+        ] {
+            assert!(should_scrub_env(name, "synthetic"), "{name}");
+            assert!(is_credential_name(name), "{name}");
+        }
+        assert!(is_credential_name("NEXT_PUBLIC_MAPS_API_KEY"));
+        assert!(is_credential_name("AWS_RETRY_MODE"));
+    }
+
+    #[test]
+    fn local_service_urls_keep_credentials_and_remote_dsns_out_of_children() {
+        for (name, value) in [
+            ("DATABASE_URL", "postgres://localhost:5432/example"),
+            ("database_url", "mysql://[::1]/example"),
+            ("REDIS_URL", "redis://127.0.0.1:6379/0"),
+            ("https_proxy", "http://proxy.invalid:8080"),
+            ("ALL_PROXY", "socks5://localhost:1080"),
+        ] {
+            assert!(!should_scrub_env(name, value), "{name}");
+        }
+        for (name, value) in [
+            ("DATABASE_URL", "postgres://localhost.invalid/example"),
+            (
+                "DATABASE_URL",
+                "postgres://localhost/app?password=synthetic",
+            ),
+            ("DATABASE_URL", "postgres://sample@localhost/app"),
+            ("REDIS_URL", "redis://127.0.0.1@remote.invalid"),
+            ("REDIS_URL", "redis://remote.invalid:6379"),
+            ("HTTP_PROXY", "sample@proxy.invalid:8080"),
+            ("ALL_PROXY", "socks5://sample@localhost:1080"),
+        ] {
+            assert!(should_scrub_env(name, value), "{name}");
+        }
+        assert!(is_credential_name("DATABASE_URL"));
+        assert!(is_credential_name("REDIS_URL"));
+    }
 
     #[test]
     fn preserves_public_config_names_only_on_exact_underscore_spelling() {

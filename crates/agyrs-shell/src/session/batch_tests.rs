@@ -600,11 +600,13 @@ async fn compact_batch_with_deferred_logs_preserves_medium_success_head_and_tail
 
     let admitted = AdmittedLaunch {
         runtime: Runtime::Bash,
+        native_target: None,
         executable: system_tool(&["cmd.exe"]),
         cwd: dir.clone(),
         cwd_display: dir.to_string_lossy().into_owned(),
         cwd_verified: true,
         env: Vec::new(),
+        failure_hints: Default::default(),
         known_python_dir: None,
         warnings: Vec::new(),
         audit_id: "aud-med-batch".to_string(),

@@ -2,6 +2,10 @@
 
 use super::policy::SegToken;
 use super::policy_targets::check_protected_target;
+use agyrs_core::paths::{
+    canonicalize_best_effort, has_windows_ntfs_ads, is_windows_reserved_device_path,
+    rel_posix_under, resolve_checked_path,
+};
 use regex::Regex;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -86,44 +90,20 @@ static SCRIPT_OPEN_WRITE_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid static script open write regex")
 });
 
-fn ends_with_env_dot(bytes: &[u8], dot_after: usize) -> bool {
-    const ENV_DOT: &[u8] = b"env.";
-    if dot_after < ENV_DOT.len() {
-        return false;
-    }
-    let start = dot_after - ENV_DOT.len();
-    if !bytes[start..dot_after].eq_ignore_ascii_case(ENV_DOT) {
-        return false;
-    }
-    start == 0 || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_')
-}
+static HOST_ENV_REF_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(?:\$(?:\{[!#]?)?|\benv:[/\\]*",
+        r#"|\b(?:env|environ|_env)\s*(?:\.\s*|[\[{]\s*['"]?)"#,
+        r"|\b(?:getenv|getenvironmentvariable|(?:env|environ)\s*\.\s*(?:get|fetch|pop|setdefault))",
+        r#"\s*\(\s*['"]?)antigravity_[a-z0-9_]"#,
+        r"|%antigravity_[a-z0-9_]+(?:%|:)|!antigravity_[a-z0-9_]+(?:!|:)",
+    ))
+    .expect("valid host environment reference regex")
+});
 
 pub(super) fn check_antigravity_env_ref(text: &str) -> Result<(), String> {
-    const PREFIX: &[u8] = b"antigravity_";
-    let bytes = text.as_bytes();
-    if bytes.len() <= PREFIX.len() {
-        return Ok(());
-    }
-    let mut i = 0usize;
-    while i + PREFIX.len() < bytes.len() {
-        if bytes[i..i + PREFIX.len()].eq_ignore_ascii_case(PREFIX)
-            && bytes[i + PREFIX.len()].is_ascii_alphanumeric()
-        {
-            let prev_blocked = if i == 0 {
-                false
-            } else {
-                let prev = bytes[i - 1];
-                if prev == b'.' {
-                    !ends_with_env_dot(bytes, i)
-                } else {
-                    prev.is_ascii_alphanumeric() || matches!(prev, b'_' | b'/' | b'\\' | b'-')
-                }
-            };
-            if !prev_blocked {
-                return Err("ANTIGRAVITY_* host token access".into());
-            }
-        }
-        i += 1;
+    if HOST_ENV_REF_RE.is_match(text) {
+        return Err("ANTIGRAVITY_* host token access".into());
     }
     Ok(())
 }
@@ -147,165 +127,6 @@ pub(super) fn contains_shell_word(text: &str, word: &str) -> bool {
         i += 1;
     }
     false
-}
-
-pub(super) fn has_posix_positional(script: &str) -> bool {
-    let bytes = script.as_bytes();
-    let mut i = 0usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'$' {
-            let next = bytes[i + 1];
-            if matches!(next, b'0'..=b'9' | b'@' | b'*') {
-                return true;
-            }
-            if next == b'{'
-                && let Some(&inner) = bytes.get(i + 2)
-                && matches!(inner, b'0'..=b'9' | b'@' | b'*')
-            {
-                return true;
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-fn push_bash_dquote_escaped(out: &mut String, val: &str) {
-    for ch in val.chars() {
-        if matches!(ch, '"' | '\\') {
-            out.push('\\');
-        }
-        out.push(ch);
-    }
-}
-
-fn push_expanded_arg(out: &mut String, val: &str, in_dquote: bool) {
-    if in_dquote {
-        push_bash_dquote_escaped(out, val);
-    } else {
-        out.push_str(val);
-    }
-}
-
-fn push_expanded_all(out: &mut String, trailing: &[SegToken], in_dquote: bool, split_words: bool) {
-    let Some(pos_args) = trailing.get(1..) else {
-        return;
-    };
-    for (idx, tok) in pos_args.iter().enumerate() {
-        if idx > 0 {
-            if in_dquote && split_words {
-                out.push_str("\" \"");
-            } else {
-                out.push(' ');
-            }
-        }
-        push_expanded_arg(out, &tok.text, in_dquote);
-    }
-}
-
-pub(super) fn expand_posix_positional(
-    script: &str,
-    trailing: &[SegToken],
-) -> Result<String, String> {
-    let bytes = script.as_bytes();
-    let mut out = String::with_capacity(script.len() + 32);
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if !in_single
-            && bytes[i] == b'\\'
-            && i + 1 < bytes.len()
-            && let Some(next_ch) = script[i + 1..].chars().next()
-        {
-            out.push('\\');
-            out.push(next_ch);
-            i += 1 + next_ch.len_utf8();
-            continue;
-        }
-        if !in_double && bytes[i] == b'\'' {
-            in_single = !in_single;
-            out.push('\'');
-            i += 1;
-            continue;
-        }
-        if !in_single && bytes[i] == b'"' {
-            in_double = !in_double;
-            out.push('"');
-            i += 1;
-            continue;
-        }
-        if !in_single && bytes[i] == b'$' && i + 1 < bytes.len() {
-            let next = bytes[i + 1];
-            if next.is_ascii_digit() {
-                let idx = usize::from(next - b'0');
-                if let Some(tok) = trailing.get(idx) {
-                    push_expanded_arg(&mut out, &tok.text, in_double);
-                }
-                i += 2;
-                continue;
-            }
-            if matches!(next, b'@' | b'*') {
-                push_expanded_all(&mut out, trailing, in_double, next == b'@');
-                i += 2;
-                continue;
-            }
-            if next == b'{'
-                && let Some(&inner) = bytes.get(i + 2)
-                && matches!(inner, b'0'..=b'9' | b'@' | b'*')
-            {
-                let Some(close_rel) = script[i + 2..].find('}') else {
-                    return Err("dynamic parameter expansion in subshell".into());
-                };
-                let body = &script[i + 2..i + 2 + close_rel];
-                if body.contains(['{', '$', '`']) {
-                    return Err("dynamic parameter expansion in subshell".into());
-                }
-                if body == "@" || body == "*" {
-                    push_expanded_all(&mut out, trailing, in_double, body == "@");
-                } else {
-                    let digits_len = body.bytes().take_while(u8::is_ascii_digit).count();
-                    let Ok(idx) = body[..digits_len].parse::<usize>() else {
-                        return Err("dynamic parameter expansion in subshell".into());
-                    };
-                    let mod_tail = &body[digits_len..];
-                    if mod_tail.is_empty() {
-                        if let Some(tok) = trailing.get(idx) {
-                            push_expanded_arg(&mut out, &tok.text, in_double);
-                        }
-                    } else if let Some((colon, fallback)) = mod_tail
-                        .strip_prefix(":-")
-                        .or_else(|| mod_tail.strip_prefix(":="))
-                        .map(|fb| (true, fb))
-                        .or_else(|| {
-                            mod_tail
-                                .strip_prefix('-')
-                                .or_else(|| mod_tail.strip_prefix('='))
-                                .map(|fb| (false, fb))
-                        })
-                    {
-                        match trailing.get(idx) {
-                            Some(tok) if !colon || !tok.text.is_empty() => {
-                                push_expanded_arg(&mut out, &tok.text, in_double);
-                            }
-                            _ => push_expanded_arg(&mut out, fallback, in_double),
-                        }
-                    } else {
-                        return Err("dynamic parameter expansion in subshell".into());
-                    }
-                }
-                i = i + 2 + close_rel + 1;
-                continue;
-            }
-        }
-        if let Some(ch) = script[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    Ok(out)
 }
 
 pub(super) fn extract_inline_scripts(
@@ -633,6 +454,97 @@ fn is_sensitive_script_write_literal(lit: &str) -> bool {
         || norm.starts_with("/sbin/")
 }
 
+// Only exempt a complete print statement with one non-interpolated literal.
+fn prints_literal(script: &str, lang: ScriptLang) -> bool {
+    let name = match lang {
+        ScriptLang::Python | ScriptLang::Perl => "print",
+        ScriptLang::Js => "console.log",
+        ScriptLang::Ruby => "puts",
+        ScriptLang::Php => "echo",
+    };
+    let statement = script.trim().trim_end_matches(';').trim_end();
+    let Some(args) = statement.strip_prefix(name) else {
+        return false;
+    };
+    let args = args.trim();
+    let value = match args.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        Some(inner) => inner.trim(),
+        None if matches!(lang, ScriptLang::Python | ScriptLang::Js) => return false,
+        None => args,
+    };
+    let Some(quote @ ('\'' | '"')) = value.chars().next() else {
+        return false;
+    };
+    if quote == '"' && !matches!(lang, ScriptLang::Python | ScriptLang::Js) {
+        return false;
+    }
+    let mut chars = value[1..].chars();
+    while let Some(ch) = chars.next() {
+        if ch == quote {
+            return chars.as_str().is_empty();
+        }
+        if ch == '\\' {
+            chars.next();
+        }
+    }
+    false
+}
+
+static SINGLE_PYTHON_REMOVE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"\A\s*(?:import[ \t]+os\s*(?:;|\n)\s*)?os\s*\.\s*remove\s*\(\s*([rR]?)",
+        r#"(?:'([^'\r\n]+)'|"([^"\r\n]+)")\s*\)\s*;?\s*\z"#,
+    ))
+    .expect("valid single Python remove regex")
+});
+
+fn check_single_remove(
+    script: &str,
+    cwd: &Path,
+    protected: &[(PathBuf, PathBuf)],
+) -> Result<(), String> {
+    let denied = || "inline script destructive operation".to_owned();
+    let captures = SINGLE_PYTHON_REMOVE.captures(script).ok_or_else(denied)?;
+    let value = captures
+        .get(2)
+        .or_else(|| captures.get(3))
+        .ok_or_else(denied)?
+        .as_str();
+    // Reject ambiguous Python escapes instead of guessing which path they produce.
+    let path = if captures[1].is_empty() {
+        if value.replace("\\\\", "").contains('\\') {
+            return Err(denied());
+        }
+        value.replace("\\\\", "\\")
+    } else {
+        value.to_owned()
+    };
+    if path.trim() != path
+        || path.starts_with(['~', '/', '\\', '$', '%'])
+        || path.ends_with(['/', '\\'])
+        || path.contains(['*', '?'])
+        || path.split(['/', '\\']).any(|part| part == "..")
+        || is_windows_reserved_device_path(&path)
+        || has_windows_ntfs_ads(&path)
+        || is_sensitive_script_write_literal(&path)
+    {
+        return Err(denied());
+    }
+    let target = resolve_checked_path(&path, cwd).map_err(|_| denied())?;
+    let inside = |root: &Path, target: &Path| {
+        rel_posix_under(root, target).is_some_and(|relative| !relative.is_empty())
+    };
+    if !inside(cwd, &target)
+        || !inside(
+            &canonicalize_best_effort(cwd),
+            &canonicalize_best_effort(&target),
+        )
+    {
+        return Err(denied());
+    }
+    check_protected_target(&path, cwd, protected, "os.remove")
+}
+
 pub(super) fn check_inline_script(
     script: &str,
     lang: ScriptLang,
@@ -640,6 +552,9 @@ pub(super) fn check_inline_script(
     protected: &[(PathBuf, PathBuf)],
 ) -> Result<(), String> {
     check_antigravity_env_ref(script)?;
+    if prints_literal(script, lang) {
+        return Ok(());
+    }
     if SCRIPT_EXEC_RE.is_match(script)
         || (lang == ScriptLang::Ruby && RUBY_EXEC_RE.is_match(script))
         || (matches!(lang, ScriptLang::Ruby | ScriptLang::Perl | ScriptLang::Php)
@@ -648,6 +563,9 @@ pub(super) fn check_inline_script(
         return Err("inline script subprocess execution".into());
     }
     if SCRIPT_DESTRUCTIVE_RE.is_match(script) {
+        if lang == ScriptLang::Python {
+            return check_single_remove(script, cwd, protected);
+        }
         return Err("inline script destructive operation".into());
     }
     if SCRIPT_WRITE_OP_RE.is_match(script) || SCRIPT_OPEN_WRITE_RE.is_match(script) {

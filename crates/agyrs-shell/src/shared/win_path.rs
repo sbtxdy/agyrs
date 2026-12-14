@@ -1,5 +1,10 @@
 //! Pure Windows / UNC / MSYS2 lexical path classification predicates (Tier 0 SSOT).
 
+pub(crate) fn is_batch_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
+}
+
 /// Returns `true` for UNC / SMB network paths (`\\server\share`, `//server/share`, `\\?\UNC\...`,
 /// `\\.\UNC\...`) and `false` for local paths including extended local device paths
 /// (`\\?\C:\...`, `\\.\pipe\...`).

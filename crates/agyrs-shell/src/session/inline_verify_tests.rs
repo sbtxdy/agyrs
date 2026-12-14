@@ -49,6 +49,7 @@ async fn verify_respects_read_only_dirs_before_launch_or_handoff() {
         .await;
     assert!(result.error.unwrap().contains("HOST_APPROVAL_REQUIRED"));
     assert!(result.job_id.is_none() && result.exit_code.is_none());
+    assert_eq!(result.scrubbed_env_count, None);
     assert_no_retained_handles(&svc);
 }
 
@@ -65,6 +66,7 @@ async fn verify_preserves_assignments_in_both_preview_streams() {
         .execute_inline_verify(req, CancellationToken::new())
         .await;
     assert_eq!(result.exit_code, Some(0), "{:?}", result.error);
+    assert_eq!(result.scrubbed_env_count, None);
     for text in [result.stdout, result.stderr] {
         assert_eq!(text.trim_end(), "API_TOKEN=synthetic_test_value_12345");
     }
@@ -90,6 +92,7 @@ async fn verify_handoff_owns_the_same_process_and_preserves_the_hard_deadline() 
         let result = svc
             .execute_inline_verify(req, CancellationToken::new())
             .await;
+        assert_eq!(result.scrubbed_env_count, None);
         let job = svc
             .jobs()
             .get_job(result.job_id.as_deref().expect("handoff"))
@@ -255,6 +258,7 @@ async fn verify_queue_deadline_and_cancellation_stop_the_owned_tree() {
         )
         .await;
     assert!(queued.timed_out);
+    assert_eq!(queued.scrubbed_env_count, None);
     assert!(!dir.join("queued.marker").exists());
     cancel.cancel();
     let out = tokio::time::timeout(Duration::from_secs(2), running)
@@ -262,6 +266,7 @@ async fn verify_queue_deadline_and_cancellation_stop_the_owned_tree() {
         .expect("cancelled in two seconds")
         .expect("completed");
     assert_eq!(out.killed_by, Some(KillReason::Kill));
+    assert_eq!(out.scrubbed_env_count, None);
     assert!(!crate::win32::is_pid_alive(owner));
     let timed = svc
         .execute_inline_verify(
@@ -273,6 +278,7 @@ async fn verify_queue_deadline_and_cancellation_stop_the_owned_tree() {
         timed.timed_out && timed.killed_by == Some(KillReason::Timeout),
         "{timed:?}"
     );
+    assert_eq!(timed.scrubbed_env_count, None);
     assert!(timed.pending_log.is_some());
     drop(timed);
     assert_no_retained_handles(&svc);
@@ -294,6 +300,7 @@ async fn standalone_verify_records_its_own_audit_source_without_retaining_an_unr
         })
         .await;
     assert_eq!(out.exit_code, Some(0), "{out:?}");
+    assert_eq!(out.scrubbed_env_count, None);
     assert_eq!(out.stdout.trim(), "passed");
     assert!(out.pending_log.is_none());
     assert_no_retained_handles(&svc);

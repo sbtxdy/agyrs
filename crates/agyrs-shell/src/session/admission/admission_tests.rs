@@ -476,7 +476,7 @@ fn policy_blocks_wsl_python_and_inline_interpreter_bypasses_while_allowing_safe_
             r"C:\Windows\System32\wsl.exe --exec rm -rf /",
             Runtime::Bash,
         ),
-        ("wsl --list", Runtime::Bash),
+        ("wsl --list --exec git status", Runtime::Bash),
         ("env wsl git status", Runtime::Bash),
     ] {
         let Err(err) = policy::check_command_policy(cmd, rt, &base, ro_slice) else {
@@ -489,6 +489,8 @@ fn policy_blocks_wsl_python_and_inline_interpreter_bypasses_while_allowing_safe_
             .is_err()
     );
 
+    assert!(policy::check_command_policy("wsl --list", Runtime::Bash, &base, ro_slice).is_ok());
+
     // 2. Runtime::Python high-risk vs benign scripts.
     for blocked in [
         "import subprocess; subprocess.run(['git', 'push'])",
@@ -498,7 +500,8 @@ fn policy_blocks_wsl_python_and_inline_interpreter_bypasses_while_allowing_safe_
         "import os; os.spawnl(os.P_WAIT, '/bin/sh')",
         "import pty; pty.spawn('/bin/bash')",
         "import shutil; shutil.rmtree('build')",
-        "import os; os.remove('file.txt')",
+        "import os; os.remove('ro/file.txt')",
+        "import os; os.remove('../file.txt')",
         "import os; os.unlink('file.txt')",
         "import os; os.rmdir('empty')",
         "from pathlib import Path; Path('file.txt').unlink()",
@@ -520,6 +523,7 @@ fn policy_blocks_wsl_python_and_inline_interpreter_bypasses_while_allowing_safe_
         "import os, time; print(os.getpid(), flush=True); time.sleep(0.01)",
         "print(open('ro/readme.txt', 'r').read())",
         "open('scratch.txt', 'w').write('ok')",
+        "import os; os.remove('file.txt')",
     ] {
         assert!(
             policy::check_command_policy(allowed, Runtime::Python, &base, ro_slice).is_ok(),

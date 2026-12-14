@@ -17,10 +17,12 @@ pub use workspace::{
 
 use crate::audit::{AuditRecord, flush_audit, spawn_audit_append};
 use crate::env::{
-    DetectError, build_child_env, detect_bash, detect_pwsh, detect_python, effective_process_path,
-    has_windowsapps_on_path,
+    BuiltEnv, DetectError, build_child_env, detect_bash, detect_pwsh, detect_python,
+    effective_process_path, has_windowsapps_on_path,
 };
-use crate::exec::{PreflightError, Runtime, check_windows_cwd, check_windows_switch_warning};
+use crate::exec::{
+    FailureHintSettings, PreflightError, Runtime, check_windows_cwd, check_windows_switch_warning,
+};
 use crate::jobs::AuditTarget;
 use crate::session::outcomes::ExecOutcome;
 use crate::shared::error_code::ErrorCode;
@@ -55,10 +57,12 @@ pub struct AdmissionRequest {
 pub struct AdmittedLaunch {
     pub runtime: Runtime,
     pub executable: PathBuf,
+    pub(crate) native_target: Option<PathBuf>,
     pub cwd: PathBuf,
     pub cwd_display: String,
     pub cwd_verified: bool,
     pub env: Vec<(String, String)>,
+    pub(crate) failure_hints: FailureHintSettings,
     pub known_python_dir: Option<PathBuf>,
     pub warnings: Vec<String>,
     pub audit_id: String,
@@ -388,7 +392,8 @@ impl<'a> AdmissionAuditCtx<'a> {
 
 struct ResolvedRuntime {
     executable: PathBuf,
-    env: Vec<(String, String)>,
+    native_target: Option<PathBuf>,
+    env: BuiltEnv,
     known_python_dir: Option<PathBuf>,
 }
 
@@ -481,7 +486,8 @@ async fn resolve_runtime_stage(
     }
     Ok(ResolvedRuntime {
         executable,
-        env: built.vars,
+        native_target: None,
+        env: built,
         known_python_dir,
     })
 }
@@ -640,10 +646,12 @@ pub(crate) async fn admit_execution_with_policy(
     AdmissionOutcome::Admitted(Box::new(AdmittedLaunch {
         runtime: req.runtime,
         executable: runtime_res.executable,
+        native_target: runtime_res.native_target,
         cwd: cwd_path,
         cwd_display,
         cwd_verified,
-        env: runtime_res.env,
+        failure_hints: FailureHintSettings::new(host, &runtime_res.env),
+        env: runtime_res.env.vars,
         known_python_dir: runtime_res.known_python_dir,
         warnings: ctx.warnings,
         audit_id: req.audit_id.clone(),

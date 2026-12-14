@@ -7,7 +7,7 @@ import { spawnSync } from 'node:child_process'
 import { NativeStdioMcpClient } from './client.mjs'
 import { buildIsolatedEnv } from '../sandbox-env.mjs'
 import { createServer } from 'node:net'
-import { copyFileSync, existsSync, mkdtempSync, openSync, closeSync, rmSync, writeFileSync, mkdirSync } from 'node:fs'
+import { copyFileSync, existsSync, mkdtempSync, openSync, closeSync, rmSync, writeFileSync, mkdirSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -935,20 +935,58 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
   }
 })
 
-test('Native argv resolves bare dotted versions through PATH while respecting script shadows', async () => {
+test('Native argv resolves dotted versions, preserves linked argv[0] and respects script shadows', async () => {
   const tools = mkdtempSync(join(tempRoot, 'versions-'))
   copyFileSync(process.execPath, join(tools, 'tool3.12.exe'))
   copyFileSync(process.execPath, join(tools, 'shadow-18.1.exe'))
   writeFileSync(join(tools, 'shadow-18.1.ps1'), 'Write-Output shadow')
+  // A junction gives the executable a distinct launch path without requiring file symlink privileges.
+  const links = join(tempRoot, 'Links')
+  symlinkSync(tools, links, 'junction')
   const session = await openClient({ PATH: `${tools};${process.env.PATH}`, PATHEXT: '.EXE;.CMD;.BAT' })
   try {
     const version = await session.call('exec', { cwd: repoRoot, program: 'tool3.12', args: ['--version'] })
     assert.equal(version.json.stdout.trim(), process.version)
+    const linked = join(links, 'tool3.12.exe')
+    const argv0 = await session.call('exec', { cwd: repoRoot, program: linked, args: ['-p', 'process.argv0'] })
+    assert.equal(argv0.json.stdout.trimEnd(), linked)
     const shadow = await session.call('exec', { cwd: repoRoot, program: 'shadow-18.1', args: ['--version'] })
     assert.equal(shadow.json.error_code, 'PROGRAM_NOT_FOUND')
-    for (const program of [join(tools, 'tool3.12'), 'tool3.12.ps1', 'tool3.12.cmd', 'tool3.12.bat']) {
+    for (const program of [join(tools, 'tool3.12'), 'tool3.12.ps1']) {
       const rejected = await session.call('exec', { cwd: repoRoot, program, args: [] })
       assert.equal(rejected.json.error_code, 'EXEC_FAILED')
+    }
+    for (const file of ['tool3.12.cmd', 'tool3.12.bat']) {
+      const missing = await session.call('exec', { cwd: repoRoot, program: join(tools, file), args: [] })
+      assert.equal(missing.raw.isError, true, missing.text)
+      assert.equal(missing.json.error_code, 'PROGRAM_NOT_FOUND', missing.text)
+    }
+  } finally {
+    await session.close()
+  }
+})
+
+test('Native argv launches local batch files and rejects unrepresentable arguments', async () => {
+  const tools = mkdtempSync(join(tempRoot, 'batch tools-'))
+  const files = ['tool3.12.cmd', 'tool3.12.bat']
+  for (const file of files) {
+    writeFileSync(join(tools, file), '@echo %~nx0 %1 %2\r\n@exit /b 0\r\n')
+  }
+  const session = await openClient({ PATH: `${tools};${process.env.PATH}`, PATHEXT: '.EXE;.CMD;.BAT' })
+  try {
+    for (const file of files) {
+      const path = join(tools, file)
+      for (const program of [file, path]) {
+        const result = await session.call('exec', { cwd: repoRoot, program, args: ['two words', 'left&right'] })
+        assert.equal(result.json.exit_code, 0, result.text)
+        assert.equal(result.json.stdout.trimEnd(), `${file} "two words" "left&right"`)
+      }
+      for (const arg of ['quote"foo', 'line\nbreak']) {
+        const rejected = await session.call('exec', { cwd: repoRoot, program: path, args: [arg] })
+        assert.equal(rejected.raw.isError, true, rejected.text)
+        assert.equal(rejected.json.error_code, 'SPAWN_FAILED', rejected.text)
+        assert.match(rejected.json.hint, /Cannot safely launch this batch file/)
+      }
     }
   } finally {
     await session.close()
@@ -980,10 +1018,8 @@ test('Native argv and DAG inputs traverse the CLI and MCP boundaries', async () 
     assert.deepEqual(JSON.parse(result.json.stdout), values)
     const version = await session.call('exec', { cwd: repoRoot, program: 'git', args: ['--version'] })
     assert.match(version.json.stdout, /^git version/)
-    for (const program of ['noop.cmd', 'noop.bat']) {
-      const rejected = await session.call('exec', { cwd: repoRoot, program, args: [] })
-      assert.equal(rejected.json.error_code, 'EXEC_FAILED')
-    }
+    const shell = await session.call('exec', { cwd: repoRoot, program: 'cmd.exe', args: ['/d', '/c', 'ver'] })
+    assert.equal(shell.json.error_code, 'HOST_APPROVAL_REQUIRED', shell.text)
     const dag = await session.call('exec_batch', {
       cwd: repoRoot,
       commands: [

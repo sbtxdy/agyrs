@@ -15,6 +15,11 @@ const PROTECTED_HOME_PATHS: &[&str] = &[
     ".npmrc",
     ".cargo/credentials",
     ".cargo/credentials.toml",
+    ".config/gh",
+    ".kube",
+    ".docker/config.json",
+    ".pypirc",
+    ".netrc",
 ];
 
 const CONTENT_FLAGS: &[&str] = &[
@@ -26,13 +31,6 @@ const CONTENT_FLAGS: &[&str] = &[
     "-stream",
     "-separator",
 ];
-const PATH_FLAGS: &[&str] = &[
-    "-path",
-    "-literalpath",
-    "-filepath",
-    "-destination",
-    "-newname",
-];
 const SKIP_FLAGS: &[&str] = &[
     "-filter",
     "-include",
@@ -42,73 +40,291 @@ const SKIP_FLAGS: &[&str] = &[
     "-credential",
     "-ea",
 ];
+const COMMON_VALUE_FLAGS: &[&str] = &[
+    "-errorvariable",
+    "-warningvariable",
+    "-informationaction",
+    "-informationvariable",
+    "-progressaction",
+    "-outvariable",
+    "-outbuffer",
+    "-pipelinevariable",
+    "-wa",
+    "-ev",
+    "-wv",
+    "-ia",
+    "-iv",
+    "-proga",
+    "-ov",
+    "-ob",
+    "-pv",
+];
+const SWITCHES: &[&str] = &[
+    "-force",
+    "-nonewline",
+    "-asbytestream",
+    "-passthru",
+    "-whatif",
+    "-confirm",
+    "-verbose",
+    "-debug",
+    "-vb",
+    "-db",
+    "-wi",
+    "-cf",
+];
 
-pub(super) fn check_write_delete_targets(
-    cmd: &str,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetKind {
+    PathAndValue,
+    Content,
+    Copy,
+    AllPaths,
+}
+
+fn writer_kind(cmd: &str) -> Option<TargetKind> {
+    Some(match cmd {
+        "set-content" | "sc" | "add-content" | "ac" => TargetKind::PathAndValue,
+        "out-file" | "clear-content" | "clc" | "new-item" | "ni" | "tee" | "tee-object" => {
+            TargetKind::Content
+        }
+        "cp" | "copy-item" | "cpi" | "copy" => TargetKind::Copy,
+        "mv" | "move-item" | "mi" | "move" | "ren" | "rename-item" | "rni" | "rm" | "del"
+        | "erase" | "rmdir" | "rd" | "remove-item" | "ri" | "unlink" => TargetKind::AllPaths,
+        _ => return None,
+    })
+}
+
+pub(super) fn is_pwsh_writer(program: &str) -> bool {
+    // Module-qualified cmdlets are valid, but an explicit cp.exe uses native argv.
+    let name = program
+        .rsplit('\\')
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    name != "unlink" && writer_kind(&name).is_some()
+}
+
+#[derive(PartialEq, Eq)]
+enum Parameter {
+    Path,
+    Destination,
+    Value,
+    Switch,
+    Unknown,
+}
+
+fn writer_parameter(cmd: &str, kind: TargetKind, name: &str, pwsh: bool) -> Parameter {
+    let matches = |flags: &[&str]| {
+        flags
+            .iter()
+            .any(|&flag| name == flag || (pwsh && name.len() > 1 && flag.starts_with(name)))
+    };
+    let file_output = matches!(cmd, "out-file" | "tee-object" | "tee");
+    if matches(&["-path", "-literalpath", "-pspath", "-lp"])
+        || name == "-filepath"
+        || (file_output && matches(&["-filepath"]))
+    {
+        return Parameter::Path;
+    }
+    if matches!(name, "-destination" | "-newname" | "--target-directory")
+        || (kind == TargetKind::Copy && name == "-t")
+        || ((kind == TargetKind::Copy || matches!(cmd, "mv" | "move-item" | "mi" | "move"))
+            && matches(&["-destination"]))
+        || (matches!(cmd, "ren" | "rename-item" | "rni") && matches(&["-newname"]))
+    {
+        return Parameter::Destination;
+    }
+    // A short switch such as -f must never consume the following path as -Filter.
+    if matches(SWITCHES) {
+        return Parameter::Switch;
+    }
+    if matches(SKIP_FLAGS)
+        || (pwsh && matches(COMMON_VALUE_FLAGS))
+        || (matches!(kind, TargetKind::PathAndValue | TargetKind::Content)
+            && matches(CONTENT_FLAGS))
+        || (pwsh && matches!(cmd, "new-item" | "ni") && matches(&["-itemtype", "-type", "-target"]))
+        || (pwsh && matches!(cmd, "tee" | "tee-object") && matches(&["-variable"]))
+        || (pwsh && kind == TargetKind::Copy && matches(&["-fromsession", "-tosession"]))
+    {
+        return Parameter::Value;
+    }
+    Parameter::Unknown
+}
+
+fn check_dd_targets(
     args: &[SegToken],
     cwd: &Path,
     protected: &[(PathBuf, PathBuf)],
 ) -> Result<(), String> {
-    let kind = match cmd {
-        "set-content" | "out-file" | "add-content" => 1,
-        "cp" | "copy-item" | "cpi" | "copy" => 2,
-        "mv" | "move-item" | "mi" | "move" | "ren" | "rename-item" | "rm" | "del" | "erase"
-        | "rmdir" | "rd" | "remove-item" | "ri" | "unlink" => 3,
-        _ => return Ok(()),
-    };
-    let (mut named, mut pos, mut i) = (Vec::new(), Vec::new(), 0usize);
-    while i < args.len() {
-        let low = args[i].text.to_ascii_lowercase();
-        if let Some((_, val)) = args[i].text.split_once('=')
-            && low.starts_with("--target-directory=")
+    for target in args.iter().filter_map(|arg| arg.text.strip_prefix("of=")) {
+        let normalized = target.replace('\\', "/").to_ascii_lowercase();
+        if normalized.starts_with("//./")
+            || (normalized.starts_with("/dev/") && normalized != "/dev/null")
         {
-            named.push(val);
-        } else if let Some((_, val)) = args[i].text.split_once(':')
-            && ((kind == 2 && low.starts_with("-destination:"))
-                || (kind != 2
-                    && matches!(
-                        low.split(':').next(),
-                        Some("-path" | "-literalpath" | "-filepath" | "-destination" | "-newname")
-                    )))
-        {
-            named.push(val);
-        } else if (kind == 2
-            && matches!(low.as_str(), "-destination" | "-t" | "--target-directory"))
-            || (kind != 2 && PATH_FLAGS.contains(&low.as_str()))
-        {
-            if let Some(nxt) = args.get(i + 1) {
-                named.push(nxt.text.as_str());
-                i += 1;
+            return Err("dd targeting a device".into());
+        }
+        check_protected_target(target, cwd, protected, "dd")?;
+    }
+    Ok(())
+}
+
+// Return the option that consumes the rest of a short cluster (or its GNU
+// long equivalent), together with whether its argument is attached.
+fn sed_option(word: &str) -> Option<(char, bool)> {
+    if word.starts_with("--") {
+        let name = word.split_once('=').map_or(word, |(name, _)| name);
+        if name.len() <= 2 || name == "--f" {
+            // --f is ambiguous between --file and --follow-symlinks.
+            return None;
+        }
+        let (_, option) = [
+            ("--in-place", 'i'),
+            ("--expression", 'e'),
+            ("--file", 'f'),
+            ("--line-length", 'l'),
+        ]
+        .into_iter()
+        .find(|(long, _)| long.starts_with(name))?;
+        return Some((option, name.len() != word.len()));
+    }
+    let mut flags = word.strip_prefix('-')?.chars();
+    let option = flags.find(|&ch| matches!(ch, 'i' | 'e' | 'f' | 'l'))?;
+    Some((option, !flags.as_str().is_empty()))
+}
+
+fn check_sed_targets(
+    args: &[SegToken],
+    cwd: &Path,
+    protected: &[(PathBuf, PathBuf)],
+) -> Result<(), String> {
+    let mut in_place = false;
+    let mut explicit_script = false;
+    let mut operands = Vec::new();
+    let mut words = args.iter().map(|arg| arg.text.as_str());
+    while let Some(word) = words.next() {
+        if word == "--" {
+            operands.extend(words);
+            break;
+        }
+        if word == "-" || !word.starts_with('-') {
+            operands.push(word);
+            continue;
+        }
+        let Some((option, attached)) = sed_option(word) else {
+            continue;
+        };
+        if option == 'i' {
+            // GNU sed only accepts an attached optional backup suffix.
+            in_place = true;
+        } else {
+            explicit_script |= matches!(option, 'e' | 'f');
+            if !attached {
+                words.next();
             }
-        } else if (kind == 1 && CONTENT_FLAGS.contains(&low.as_str()))
-            || SKIP_FLAGS.contains(&low.as_str())
-        {
-            i += 1;
-        } else if !low.starts_with('-')
-            && !(low.starts_with('/')
-                && low.len() <= 3
-                && low.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
-                && !low[1..].contains(['/', '\\']))
-        {
-            pos.push(args[i].text.as_str());
         }
-        i += 1;
     }
-    for t in named {
-        check_protected_target(t, cwd, protected, cmd)?;
-    }
-    if kind == 2 {
-        if pos.len() >= 2
-            && let Some(dst) = pos.last()
-        {
-            check_protected_target(dst, cwd, protected, cmd)?;
-        }
-    } else {
-        for t in pos {
-            check_protected_target(t, cwd, protected, cmd)?;
+    // GNU option permutation allows -e/-f after an input file. Only decide
+    // whether the first operand is the script after seeing all the options.
+    if in_place {
+        for input in operands.into_iter().skip(usize::from(!explicit_script)) {
+            check_protected_target(input, cwd, protected, "sed")?;
         }
     }
     Ok(())
+}
+
+pub(super) fn check_write_delete_targets(
+    cmd: &str,
+    args: &[SegToken],
+    pwsh: bool,
+    cwd: &Path,
+    protected: &[(PathBuf, PathBuf)],
+) -> Result<(), String> {
+    let kind = match cmd {
+        "dd" => return check_dd_targets(args, cwd, protected),
+        "sed" => return check_sed_targets(args, cwd, protected),
+        _ => match writer_kind(cmd) {
+            Some(kind) => kind,
+            None => return Ok(()),
+        },
+    };
+    let check_group = |values: &[SegToken]| {
+        values
+            .iter()
+            .try_for_each(|value| check_protected_target(&value.text, cwd, protected, cmd))
+    };
+    let mut positional = Vec::new();
+    let mut path_bound = false;
+    let mut destination_bound = false;
+    let mut bind_value = kind == TargetKind::PathAndValue;
+    let mut groups = args.split_inclusive(|token| !token.comma_after);
+    while let Some(group) = groups.next() {
+        let first = &group[0];
+        let word = first.text.as_str();
+        if !word.starts_with('-') || (pwsh && first.quoted) {
+            let cmd_switch = !pwsh
+                && word.starts_with('/')
+                && word.len() <= 3
+                && word.as_bytes().get(1).is_some_and(u8::is_ascii_alphabetic)
+                && !word[1..].contains(['/', '\\']);
+            if !cmd_switch {
+                positional.push(group);
+            }
+            continue;
+        }
+        if word == "--" {
+            positional.extend(groups);
+            break;
+        }
+        let (flag, inline) = word
+            .split_once('=')
+            .filter(|(key, _)| key.eq_ignore_ascii_case("--target-directory"))
+            .or_else(|| word.split_once(':'))
+            .map_or((word, None), |(key, value)| (key, Some(value)));
+        let parameter = writer_parameter(cmd, kind, &flag.to_ascii_lowercase(), pwsh);
+        match parameter {
+            Parameter::Unknown => {
+                // Unknown options can change positional binding. Check all candidates.
+                bind_value = false;
+                continue;
+            }
+            Parameter::Switch if inline.is_none() => continue,
+            Parameter::Path => path_bound = true,
+            Parameter::Destination => destination_bound = true,
+            _ => {}
+        }
+        // Consume the entire argument even for a non-path -Value or a copy source.
+        let inline = inline.filter(|value| !value.is_empty());
+        let values = if inline.is_none() {
+            groups.next()
+        } else {
+            None
+        };
+        if parameter == Parameter::Destination
+            || (parameter == Parameter::Path && kind != TargetKind::Copy)
+        {
+            if let Some(value) = inline {
+                check_protected_target(value, cwd, protected, cmd)?;
+            } else if let Some(values) = values {
+                check_group(values)?;
+            }
+        }
+    }
+    // Named parameters bind first. Positional Path and Value may each be arrays.
+    if bind_value {
+        positional.truncate(usize::from(!path_bound));
+    }
+    if kind == TargetKind::Copy {
+        if !destination_bound
+            && (path_bound || positional.len() >= 2)
+            && let Some(destination) = positional.last()
+        {
+            check_group(destination)?;
+        }
+        return Ok(());
+    }
+    positional.into_iter().try_for_each(check_group)
 }
 
 pub(super) fn collect_protected_roots(

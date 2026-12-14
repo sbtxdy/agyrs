@@ -4,6 +4,7 @@
 mod iocp;
 mod stop;
 
+use crate::exec::failure_hint::FailureHintSettings;
 use crate::exec::runtimes::Runtime;
 use crate::output::{ChannelConfig, OutputChannel, RawByteTap, StreamEncoding};
 use crate::shared::limits::{EXIT_DRAIN_HARD_CAP_MS, EXIT_DRAIN_MS};
@@ -136,6 +137,7 @@ pub(crate) struct ProcessHandleArgs {
 pub struct ProcessHandle {
     pid: u32,
     runtime: Runtime,
+    pub(super) failure_hints: FailureHintSettings,
     cwd: PathBuf,
     merge_stderr: bool,
     stdout: OutputChannel,
@@ -187,7 +189,15 @@ impl Drop for ProcessHandle {
 }
 
 impl ProcessHandle {
+    #[cfg(test)]
     pub(crate) fn from_spawned(args: ProcessHandleArgs) -> std::io::Result<Arc<Self>> {
+        Self::from_spawned_with_hints(args, FailureHintSettings::default())
+    }
+
+    pub(super) fn from_spawned_with_hints(
+        args: ProcessHandleArgs,
+        failure_hints: FailureHintSettings,
+    ) -> std::io::Result<Arc<Self>> {
         let ProcessHandleArgs {
             mut spawned,
             runtime,
@@ -236,6 +246,7 @@ impl ProcessHandle {
         let handle = Arc::new(Self {
             pid: spawned.pid,
             runtime,
+            failure_hints,
             cwd,
             merge_stderr,
             stdout,
