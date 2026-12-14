@@ -6,6 +6,11 @@ use crate::output::spill::SpillReader;
 use crate::shared::limits::MAX_REGEX_LINE;
 
 const SCAN_CHUNK_BYTES: usize = 256 * 1024;
+pub(super) const MAX_RAW_LINE_BYTES: usize = 4 * MAX_REGEX_LINE + 8;
+
+pub(super) fn exceeds_regex_limit(body: &str) -> bool {
+    body.len() > MAX_REGEX_LINE && body.encode_utf16().count() > MAX_REGEX_LINE
+}
 
 /// Single-handle sequential/random raw reader over an [`OutputChannel`], serving the in-memory
 /// head directly and reusing one verified [`SpillReader`] handle for spilled bytes.
@@ -169,8 +174,7 @@ pub fn rewind_to_line_start(
 ) -> (u64, u64, bool) {
     let unit = if wide { 2u64 } else { 1u64 };
     let aligned = offset - if wide { offset % 2 } else { 0 };
-    let max_lookback = (4 * MAX_REGEX_LINE + 8) as u64;
-    let floor = aligned.saturating_sub(max_lookback);
+    let floor = aligned.saturating_sub(MAX_RAW_LINE_BYTES as u64);
     let mut end = aligned;
     let mut raw = Vec::new();
     while end > floor {
@@ -204,17 +208,16 @@ where
     if target_offset >= line_end {
         return raw_line.len();
     }
-    let mut boundaries: Vec<usize> = raw_line.char_indices().map(|(i, _)| i).collect();
-    boundaries.push(raw_line.len());
+    // Search UTF-8 boundaries in place, even for a dense block of progress frames.
     let mut low = 0usize;
-    let mut high = boundaries.len() - 1;
+    let mut high = raw_line.len();
     while low < high {
-        let mid = (low + high).div_ceil(2);
-        if byte_at(boundaries[mid]) <= target_offset {
+        let mid = raw_line.ceil_char_boundary((low + high).div_ceil(2));
+        if byte_at(mid) <= target_offset {
             low = mid;
         } else {
-            high = mid - 1;
+            high = raw_line.floor_char_boundary(mid - 1);
         }
     }
-    boundaries[low]
+    low
 }

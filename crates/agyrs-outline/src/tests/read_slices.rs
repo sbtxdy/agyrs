@@ -89,6 +89,72 @@ fn dedup_paging_skips_unchanged_first_window_and_preserves_next_resume() {
 }
 
 #[test]
+fn dedup_remembers_only_the_finished_sibling_across_cwd_changes() {
+    let ws = TempWorkspace::new("dedup-windows");
+    let source = format!(
+        "fn short() {{ ok(); }}\nfn long() {{ {} }}\n",
+        "step(); ".repeat(180)
+    );
+    ws.write("src/lib.rs", &source);
+    for (session, names) in [("first", ["short", "long"]), ("last", ["long", "short"])] {
+        let first = read(
+            &ws,
+            json!({"session_id":session,"max_chars":260,
+            "slices":[{"path":"src/lib.rs","symbols":names}]}),
+        );
+        assert!(first.text.contains("ok();"), "{}", first.text);
+        let pending = &first.structured_content.as_ref().unwrap()["cursor"]["arguments"]["slices"];
+        assert_eq!(pending.as_array().unwrap().len(), 1, "{pending}");
+        assert_eq!(pending[0]["start_line"], 2);
+        let sub = ws.dir.join("src");
+        let reread = block_on(run_read_slices(
+            json!({"cwd":sub,"session_id":session,"dedup":true,
+                "slices":[{"path":"./lib.rs","symbols":["short","long"]}]}),
+            &sub,
+            ToolRuntimeConfig::default(),
+        ));
+        assert!(reread.text.contains("Unchanged"), "{}", reread.text);
+        assert!(!reread.text.contains("ok();"), "{}", reread.text);
+        assert!(reread.text.contains("step();"), "{}", reread.text);
+    }
+}
+
+#[test]
+fn streamed_large_files_dedup_by_path_session_and_rev_without_a_diff_baseline() {
+    let ws = TempWorkspace::new("dedup-stream");
+    let source = format!("head\n{}\ntail\n", "中".repeat(180_000));
+    assert!(source.len() > 512 * 1024);
+    ws.write("src/data", &source);
+    let mut args = json!({"dedup":true, "session_id":"large", "slices":[
+        {"path":"src/data","start_line":1,"end_line":1}
+    ]});
+    assert!(read(&ws, args.clone()).text.contains("1:head"));
+    assert!(read(&ws, args.clone()).text.contains("Unchanged"));
+    let sub = ws.dir.join("src");
+    let nested = block_on(run_read_slices(
+        json!({"session_id":"large", "dedup":true,"slices":[{"path":"data","line":1,"radius":0}]}),
+        &sub,
+        ToolRuntimeConfig::default(),
+    ));
+    assert!(nested.text.contains("Unchanged"), "{}", nested.text);
+    let delta = read(
+        &ws,
+        json!({"session_id":"large","since_rev":content_rev(&source),
+        "slices":[{"path":"src/data"}]}),
+    );
+    assert!(
+        delta.is_error && delta.text.contains("512 KiB"),
+        "{}",
+        delta.text
+    );
+    args["session_id"] = json!("other");
+    assert!(read(&ws, args.clone()).text.contains("1:head"));
+    args["session_id"] = json!("large");
+    ws.write("src/data", &source.replace("tail", "changed"));
+    assert!(read(&ws, args).text.contains("1:head"));
+}
+
+#[test]
 fn since_rev_scopes_snapshots_and_guards_unchanged_and_non_function_edits() {
     let first = TempWorkspace::new("since-a");
     let second = TempWorkspace::new("since-b");
@@ -173,6 +239,7 @@ fn since_rev_pages_only_changed_functions_and_rejects_stale_cursors() {
         }
         next = metadata["cursor"]["arguments"].clone();
         assert_eq!(next["session_id"], "alpha");
+        assert_eq!(std::path::Path::new(next["cwd"].as_str().unwrap()), ws.dir);
         assert_eq!(next["slices"][0]["expected_rev"], content_rev(&updated));
     }
     assert_eq!(joined, full.text);
@@ -344,6 +411,272 @@ fn cursor_guards_every_window_and_resumes_clipped_unicode() {
     );
 }
 
+#[test]
+fn small_pages_reassemble_escaped_unicode_and_empty_lines_with_exact_scope() {
+    let ws = TempWorkspace::new("read-small-budget");
+    let lines = [
+        "first".to_owned(),
+        "😀中\t\"\\".repeat(140),
+        String::new(),
+        "end".to_owned(),
+    ];
+    let normalized = lines.join("\n");
+    ws.write("d.txt", &lines.join("\r\n"));
+    let rev = content_rev(&normalized);
+    for cap in [64, 65, 96, 135, 180, 260, 410, 920] {
+        let cfg = ToolRuntimeConfig::with_inline_max_bytes(1024);
+        let mut next = json!({"cwd":ws.dir,"encoding":"utf-8","session_id":"reassemble",
+            "slices":[{"path":"d.txt"}]});
+        let mut rows = Vec::<String>::new();
+        for _ in 0..=normalized.chars().count() {
+            next["max_chars"] = json!(cap);
+            let page = block_on(run_read_slices(next.clone(), &ws.dir, cfg));
+            assert!(
+                !page.is_error && page.text.chars().count() <= cap,
+                "{cap}: {}",
+                page.text
+            );
+            let clamped = agyrs_core::budget::clamp_tool_output_to_wire_bytes(
+                page.clone(),
+                cfg.inline_max_bytes,
+            );
+            assert_eq!(clamped, page, "wire fit at cap {cap}");
+            for row in page.text.lines() {
+                let Some((number, body)) = row.split_once(':') else {
+                    continue;
+                };
+                let Ok(number) = number.parse::<usize>() else {
+                    continue;
+                };
+                if number == rows.len() + 1 {
+                    rows.push(String::new());
+                }
+                assert_eq!(number, rows.len(), "{cap}: {}", page.text);
+                rows[number - 1].push_str(body);
+            }
+            let meta = page.structured_content.unwrap();
+            if meta["complete"] == true {
+                assert_eq!(meta["cursor"], Value::Null);
+                break;
+            }
+            let args = &meta["cursor"]["arguments"];
+            assert_eq!(std::path::Path::new(args["cwd"].as_str().unwrap()), ws.dir);
+            assert_eq!(args["session_id"], "reassemble");
+            assert_eq!(args["encoding"], "utf-8");
+            assert_eq!(args["slices"][0]["expected_rev"], rev);
+            assert_ne!(args["slices"], next["slices"], "{cap}: {}", page.text);
+            if let Some(start) = args["slices"][0]["start_char"].as_u64() {
+                assert_eq!(args["slices"][0]["start_line"], 2);
+                assert_eq!(start as usize, rows[1].chars().count());
+            }
+            if let Some((_, raw)) = page.text.split_once("[resume request: ") {
+                let hint: Value = serde_json::from_str(raw.strip_suffix(']').unwrap()).unwrap();
+                assert_eq!(hint, *args);
+            }
+            next = args.clone();
+        }
+        assert_eq!(rows, lines, "cap {cap}");
+    }
+}
+
+#[test]
+fn empty_first_file_reserves_the_resume_hint_and_only_advances_past_itself() {
+    use agyrs_core::budget::{MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, json_string_encoded_len};
+
+    let ws = TempWorkspace::new("read-empty-first");
+    let empty = "empty-file-with-a-long-name";
+    ws.write(empty, "");
+    ws.write("next", "one\ntwo");
+    let read_page = |chars: usize, bytes| {
+        block_on(crate::run_read_slices_scoped(
+            json!({"max_chars":chars,"slices":[{"path":empty},{"path":"next"}]}),
+            &ws.dir,
+            ToolRuntimeConfig::with_inline_max_bytes(bytes),
+            "empty-first".into(),
+        ))
+    };
+    let (page, observed) = read_page(64, 1024);
+    let expected = format!("[rev:{}, 0L]\n[resume: cursor.arguments]", content_rev(""));
+    assert!(!page.is_error, "{page:?}");
+    assert_eq!(page.text, expected);
+    assert_eq!(observed.len(), 1);
+    assert!(observed[0].0.ends_with(empty));
+    let meta = page.structured_content.as_ref().unwrap();
+    assert_eq!(meta["complete"], false);
+    assert_eq!(meta["remaining"], 2);
+    let replay = &meta["cursor"]["arguments"];
+    assert_eq!(replay["session_id"], "empty-first");
+    assert_eq!(
+        replay["slices"],
+        json!([{"path":"next","start_line":1,"end_line":2,"expected_rev":content_rev("one\ntwo")}])
+    );
+    let next = read(&ws, replay.clone());
+    assert!(next.text.ends_with("1:one\n2:two"), "{next:?}");
+    assert_eq!(next.structured_content.unwrap()["complete"], true);
+
+    let chars = expected.chars().count();
+    let bytes = MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES
+        + agyrs_core::continuation::overhead(meta)
+        + json_string_encoded_len(&expected);
+    assert_eq!(read_page(chars, bytes).0, page);
+    for (cap, limit) in [(chars - 1, bytes), (chars, bytes - 1)] {
+        let (error, observed) = read_page(cap, limit);
+        assert!(error.is_error && error.text.contains("budget"), "{error:?}");
+        assert!(error.structured_content.is_none() && observed.is_empty());
+    }
+}
+
+#[test]
+fn compact_empty_header_includes_the_full_resume_slice_only_when_needed() {
+    let ws = TempWorkspace::new("read-empty-hint");
+    let empty = "e".repeat(100);
+    ws.write(&empty, "");
+    ws.write("next", &"x".repeat(256));
+    let page = read(
+        &ws,
+        json!({"max_chars":120,"slices":[{"path":empty},{"path":"next"}]}),
+    );
+    let meta = page.structured_content.unwrap();
+    assert_eq!(
+        parse_resume_slice(&page.text),
+        meta["cursor"]["arguments"]["slices"][0]
+    );
+    let only = read(&ws, json!({"max_chars":120,"slices":[{"path":empty}]}));
+    assert_eq!(only.text, format!("[rev:{}, 0L]", content_rev("")));
+    assert_eq!(only.structured_content.unwrap()["complete"], true);
+}
+
+#[test]
+fn oversized_mixed_cursor_retries_the_hard_limit_or_fails_without_observations() {
+    let ws = TempWorkspace::new("mixed-cursor-budget");
+    let source = "x".repeat(2000);
+    ws.write("first", &source);
+    let mut slices = vec![json!({"path":"first"})];
+    slices.extend((1..=20).map(|i| json!({"path":format!("missing{i}")})));
+    let args = json!({"max_chars":64,"slices":slices});
+    let (error, observed) = block_on(crate::run_read_slices_scoped(
+        args.clone(),
+        &ws.dir,
+        ToolRuntimeConfig::with_inline_max_bytes(1024),
+        "mixed-budget".into(),
+    ));
+    assert!(
+        error.is_error && error.text.contains("cursor budget"),
+        "{error:?}"
+    );
+    assert!(error.text.contains("fewer slices") && error.text.chars().count() <= 64);
+    assert!(!error.text.contains("cursor.arguments") && error.structured_content.is_none());
+    assert!(observed.is_empty());
+
+    let (page, observed) = block_on(crate::run_read_slices_with_budget(
+        args,
+        &ws.dir,
+        ToolRuntimeConfig::default(),
+        "mixed-budget".into(),
+        Some(1024),
+    ));
+    assert!(!page.is_error && page.text.starts_with("1:x"), "{page:?}");
+    let meta = page.structured_content.unwrap();
+    let pending = meta["cursor"]["arguments"]["slices"].as_array().unwrap();
+    assert_eq!(pending.len(), 21);
+    assert!(pending[0]["start_char"].as_u64().unwrap() > 0);
+    assert!(
+        pending[1..]
+            .iter()
+            .all(|item| item["error_cursor"].is_string())
+    );
+    assert_eq!(observed.len(), 1);
+    assert!(observed[0].0.ends_with("first"));
+    assert_eq!(observed[0].1, content_rev(&source));
+}
+
+#[test]
+fn mixed_cursor_keeps_error_indices_and_only_the_failing_expanded_symbol() {
+    let ws = TempWorkspace::new("read-error-pages");
+    let long = format!("fn first() {{ {} }}", "work();".repeat(180));
+    let source = format!("{long}\n// gap\nfn last() {{}}\n");
+    ws.write("a.rs", &source);
+    let missing = format!("unknown_{}", "名".repeat(100));
+    let args = json!({"cwd":ws.dir,"session_id":"mixed","slices":[
+        {"path":"a.rs","symbols":["first",missing,"last"]},
+        {"path":"absent.rs"}, {"path":"a.rs","line":99,"radius":0}
+    ]});
+    let whole = read(&ws, args.clone());
+    assert!(!whole.is_error, "{}", whole.text);
+    let mut first = args;
+    first["max_chars"] = json!(1100);
+    let output = read(&ws, first);
+    let meta = output.structured_content.as_ref().unwrap();
+    let replay = &meta["cursor"]["arguments"];
+    let raw = output.text.split_once("[resume request: ").unwrap().1;
+    let hint: Value = serde_json::from_str(raw.strip_suffix(']').unwrap()).unwrap();
+    assert_eq!(hint, *replay);
+    let items = replay["slices"].as_array().unwrap();
+    assert_eq!(items.len(), 5);
+    assert_eq!(items[1]["symbol"], missing);
+    assert!(items[1].get("symbols").is_none());
+    for (i, original) in [(1, 0), (3, 1), (4, 2)] {
+        let cursor = items[i]["error_cursor"].as_str().unwrap();
+        let (index, rev) = cursor.split_once(':').unwrap();
+        assert_eq!(index.parse::<usize>().unwrap(), original);
+        assert_eq!(rev.len(), 12);
+    }
+    let mut text = output
+        .text
+        .lines()
+        .find_map(|line| line.strip_prefix("1:"))
+        .unwrap()
+        .to_owned();
+    let mut next = replay.clone();
+    let mut diagnostics = String::new();
+    let mut last_count = 0;
+    for _ in 0..200 {
+        next["max_chars"] = json!(64);
+        let part = read(&ws, next.clone());
+        assert!(!part.is_error, "{}", part.text);
+        let meta = part.structured_content.as_ref().unwrap();
+        let body = part
+            .text
+            .rsplit_once('\n')
+            .filter(|(_, note)| note.ends_with("[resume: cursor.arguments]"))
+            .map_or(part.text.as_str(), |(body, _)| body);
+        if next["slices"][0]["error_cursor"].is_string() {
+            diagnostics.push_str(body);
+        } else {
+            for line in body.lines() {
+                if let Some(content) = line.strip_prefix("1:") {
+                    text.push_str(content);
+                }
+                if line == "3:fn last() {}" {
+                    last_count += 1;
+                }
+                assert!(!line.contains("// gap"));
+            }
+        }
+        if meta["complete"] == true {
+            break;
+        }
+        assert_ne!(next["slices"], meta["cursor"]["arguments"]["slices"]);
+        next = meta["cursor"]["arguments"].clone();
+    }
+    assert_eq!(text, long);
+    assert_eq!(last_count, 1);
+    let expected: Vec<_> = whole
+        .text
+        .split("\n\n")
+        .filter(|part| part.starts_with("[slices["))
+        .collect();
+    assert_eq!(expected.len(), 3, "{}", whole.text);
+    assert_eq!(diagnostics, expected.concat());
+    ws.write("absent.rs", "now present");
+    let stale = read(&ws, replay.clone());
+    assert!(
+        stale.is_error && stale.text.contains("stale cursor"),
+        "{}",
+        stale.text
+    );
+}
+
 fn parse_resume_slice(text: &str) -> Value {
     let (_, rest) = text
         .rsplit_once("[resume slice: ")
@@ -487,7 +820,8 @@ fn path_only_read_and_start_line_resume_preserve_every_numbered_line() {
                 let resume = parse_resume_slice(row);
                 assert_eq!(
                     resume,
-                    json!({"path": "source.txt", "start_line": next, "end_line": rows.len() - 1}),
+                    json!({"path": "source.txt", "start_line": next, "end_line": rows.len() - 1,
+                        "expected_rev":content_rev(&rows.join("\n"))}),
                     "{row}"
                 );
                 break;
@@ -638,11 +972,22 @@ fn truncation_is_line_aligned_and_matches_resume_position() {
 }
 
 #[test]
-fn oversized_first_line_returns_a_prefix_and_advances_to_the_next_line() {
+fn oversized_first_line_resumes_at_the_first_unread_unicode_scalar() {
     let ws = TempWorkspace::new("read-long-line");
     let source = format!("{}\nend", "字".repeat(32_000));
     ws.write("min.js", &source);
-    for (bytes, chars) in [(400, 1_000), (4_000, 180)] {
+    // A 400-byte envelope cannot hold the guarded cursor and the first character.
+    let too_small = block_on(run_read_slices(
+        json!({"slices":[{"path":"min.js","start_line":1,"end_line":2}],"max_chars":1000}),
+        &ws.dir,
+        ToolRuntimeConfig::with_inline_max_bytes(400),
+    ));
+    assert!(
+        too_small.is_error && too_small.text.contains("cursor budget"),
+        "{too_small:?}"
+    );
+    assert!(too_small.text.len() <= 400 && !too_small.text.contains("cursor.arguments"));
+    for (bytes, chars) in [(1_024, 1_000), (4_000, 180)] {
         let out = block_on(run_read_slices(
             json!({"slices":[{"path":"min.js","start_line":1,"end_line":2}],"max_chars":chars}),
             &ws.dir,
@@ -655,9 +1000,18 @@ fn oversized_first_line_returns_a_prefix_and_advances_to_the_next_line() {
             out.text
         );
         assert!(out.text.contains("budget"), "{}", out.text);
+        let shown = out
+            .text
+            .lines()
+            .find_map(|line| line.strip_prefix("1:"))
+            .unwrap()
+            .chars()
+            .count();
+        assert!(shown > 0 && shown < 32_000);
         assert_eq!(
             parse_resume_slice(&out.text),
-            json!({"path": "min.js", "start_line": 2, "end_line": 2}),
+            json!({"path": "min.js", "start_line": 1, "end_line": 2,
+                "expected_rev":content_rev(&source), "start_char":shown}),
             "{}",
             out.text
         );
@@ -669,11 +1023,15 @@ fn oversized_first_line_returns_a_prefix_and_advances_to_the_next_line() {
     assert!(
         last.text.contains(">1 | 字")
             && last.text.contains("budget")
-            && !last.text.contains("[resume slice:")
-            && !last.text.contains("start_line"),
+            && parse_resume_slice(&last.text)
+                == last.structured_content.as_ref().unwrap()["cursor"]["arguments"]["slices"][0],
         "{}",
         last.text
     );
+    let next_slice = parse_resume_slice(&last.text);
+    assert_eq!(next_slice["start_line"], 1);
+    assert_eq!(next_slice["end_line"], 1);
+    assert!(next_slice["start_char"].as_u64().unwrap() > 0);
     let next = read(
         &ws,
         json!({"slices":[{"path":"min.js","start_line":2,"end_line":2}]}),
@@ -695,7 +1053,8 @@ fn clipped_first_slice_preserves_later_content_and_tiny_budget_avoids_a_retry_lo
     );
     let tiny = read(&ws, json!({"slices":slices,"max_chars":20}));
     assert!(
-        tiny.text.contains("budget")
+        tiny.is_error
+            && tiny.text.contains("budget")
             && !tiny.text.contains("[resume slice:")
             && !tiny.text.contains("start_line")
             && tiny.text.chars().count() <= 20,
@@ -886,9 +1245,9 @@ fn multi_slice_first_line_overflow_never_prints_l0_or_empty_header() {
     );
     assert!(
         out_l1.text.contains("3:a3")
-            && out_l1
-                .text
-                .contains(r#"[resume slice: {"path":"b.rs","start_line":1,"end_line":5}]"#)
+            && out_l1.text.contains("[slices[1]: L1-L5]")
+            && out_l1.structured_content.as_ref().unwrap()["cursor"]["arguments"]["slices"]
+                == json!([{"path":"b.rs","start_line":1,"end_line":5,"expected_rev":content_rev(&b_body)}])
             && !out_l1.text.contains("== b.rs")
             && !out_l1.text.contains("--- L1-L5")
             && !out_l1.text.contains("truncated at L0"),
@@ -908,9 +1267,9 @@ fn multi_slice_first_line_overflow_never_prints_l0_or_empty_header() {
     );
     assert!(
         out_l50.text.contains("3:a3")
-            && out_l50
-                .text
-                .contains(r#"[resume slice: {"path":"b.rs","start_line":50,"end_line":55}]"#)
+            && out_l50.text.contains("[slices[1]: L50-L55]")
+            && out_l50.structured_content.as_ref().unwrap()["cursor"]["arguments"]["slices"]
+                == json!([{"path":"b.rs","start_line":50,"end_line":55,"expected_rev":content_rev(&b_body)}])
             && !out_l50.text.contains("== b.rs")
             && !out_l50.text.contains("--- L50-L55")
             && !out_l50.text.contains("truncated at L49"),
@@ -989,7 +1348,8 @@ fn truncated_symbol_returns_a_replayable_slice_for_its_remaining_lines() {
         .expect("last emitted source line");
     assert_eq!(
         slice,
-        json!({"path":"a.rs","start_line":last_line + 1,"end_line":32})
+        json!({"path":"a.rs","start_line":last_line + 1,"end_line":32,
+            "expected_rev":content_rev(&format!("fn example() {{\n{body}}}\nfn unrelated() {{}}\n"))})
     );
     let rest = read(&ws, json!({"slices":[slice]}));
     assert!(
@@ -1053,10 +1413,23 @@ fn tight_encoded_continuation_keeps_the_window_and_top_level_encoding() {
         json!({"slices":[{"path":"s.txt","start_line":1,"end_line":3}],
         "encoding":"gb18030","max_chars":180}),
     );
+    let shown = result
+        .text
+        .lines()
+        .find_map(|line| line.strip_prefix("1:"))
+        .unwrap()
+        .chars()
+        .count();
+    let metadata = result.structured_content.as_ref().unwrap();
+    assert_eq!(
+        metadata["cursor"]["arguments"]["slices"][0]["start_char"],
+        shown
+    );
+    assert_eq!(metadata["cursor"]["arguments"]["encoding"], "gb18030");
     assert!(
-        result
-            .text
-            .contains("slices[0]: L2-L3; top-level encoding=gb18030"),
+        result.text.contains(&format!(
+            "slices[0]: L1-L3; start_char={shown}; top-level encoding=gb18030"
+        )),
         "{}",
         result.text
     );
@@ -1077,31 +1450,44 @@ fn multi_slice_truncation_keeps_short_later_slices_and_exact_resume_hints() {
         {"path": "b.rs", "start_line": 1, "end_line": 2},
         {"path": "c.rs", "start_line": 1, "end_line": 2}
     ]);
-    let mid = read(&ws, json!({"slices": slices, "max_chars": 270}));
+    let read_page = |max_chars: usize| {
+        block_on(crate::run_read_slices_scoped(
+            json!({"slices":slices,"max_chars":max_chars}),
+            &ws.dir,
+            ToolRuntimeConfig::default(),
+            "default".into(),
+        ))
+    };
+    let (mid, observed) = read_page(270);
+    assert_eq!(observed.len(), 3);
+    assert!(observed.iter().any(|(path, _)| path.ends_with("a.rs")));
     assert!(
         !mid.is_error && mid.text.chars().count() <= 270,
         "{}",
         mid.text
     );
     assert!(
-        mid.text
-            .contains(r#"[resume slice: {"path":"a.rs","start_line":2,"end_line":30}]"#)
+        parse_resume_slice(&mid.text)
+            == json!({"path":"a.rs","start_line":2,"end_line":30,"expected_rev":content_rev(&a_long)})
+            && mid.text.contains("1:alpha-line-01-")
             && mid.text.contains("2:beta-2")
             && mid.text.contains("2:gamma-2"),
         "{}",
         mid.text
     );
 
-    let tight = read(&ws, json!({"slices": slices, "max_chars": 245}));
+    let (tight, observed) = read_page(245);
+    assert_eq!(observed.len(), 2);
+    assert!(observed.iter().any(|(path, _)| path.ends_with("b.rs")));
+    assert!(observed.iter().any(|(path, _)| path.ends_with("c.rs")));
     assert!(
         !tight.is_error && tight.text.chars().count() <= 245,
         "{}",
         tight.text
     );
     assert!(
-        tight
-            .text
-            .contains(r#"[resume slice: {"path":"a.rs","start_line":1,"end_line":30}]"#)
+        parse_resume_slice(&tight.text)
+            == json!({"path":"a.rs","start_line":1,"end_line":30,"expected_rev":content_rev(&a_long)})
             && tight.text.contains("2:beta-2")
             && tight.text.contains("2:gamma-2"),
         "{}",
@@ -1129,9 +1515,9 @@ fn multi_slice_truncation_keeps_short_later_slices_and_exact_resume_hints() {
     );
     assert!(
         omit_mid.text.contains("2:a2")
-            && omit_mid
-                .text
-                .contains(r#"[resume slice: {"path":"b.rs","start_line":1,"end_line":1}]"#)
+            && omit_mid.text.contains("[slices[1]: L1-L1]")
+            && omit_mid.structured_content.as_ref().unwrap()["cursor"]["arguments"]["slices"]
+                == json!([{"path":"b.rs","start_line":1,"end_line":1,"expected_rev":content_rev(&format!("{}\n", "b".repeat(40)))}])
             && omit_mid.text.contains("1:c1"),
         "{}",
         omit_mid.text
@@ -1224,21 +1610,31 @@ fn multi_slice_isolates_per_slice_errors_while_preserving_valid_slices() {
         all_failed.text
     );
 
-    let tiny_err_first = read(
-        &ws,
-        json!({
-            "slices": [
-                {"path": "missing.rs", "start_line": 1},
-                {"path": "ok2.rs", "start_line": 1, "end_line": 1}
-            ],
-            "max_chars": 25
-        }),
-    );
+    let mut error_first = json!({
+        "slices": [
+            {"path": "missing.rs", "start_line": 1},
+            {"path": "ok2.rs", "start_line": 1, "end_line": 1}
+        ],
+        "max_chars": 25
+    });
+    let tiny = read(&ws, error_first.clone());
+    assert!(tiny.is_error && tiny.text.contains("budget") && tiny.text.chars().count() <= 25);
+
+    error_first["max_chars"] = json!(64);
+    let (page, observed) = block_on(crate::run_read_slices_scoped(
+        error_first,
+        &ws.dir,
+        ToolRuntimeConfig::default(),
+        "error-first".into(),
+    ));
     assert!(
-        !tiny_err_first.is_error && tiny_err_first.text.chars().count() <= 25,
-        "{}",
-        tiny_err_first.text
+        !page.is_error && page.text.starts_with("[slices[0]]"),
+        "{page:?}"
     );
+    assert!(observed.is_empty(), "diagnostic-only page: {observed:?}");
+    let replay = page.structured_content.unwrap()["cursor"]["arguments"].clone();
+    assert_eq!(replay["slices"][1]["path"], "ok2.rs");
+    assert!(read(&ws, replay).text.contains("fn third() {}"));
 }
 
 #[test]
@@ -1417,9 +1813,10 @@ fn ambiguous_symbol_hint_mentions_qualified_name_and_truncation_includes_total_l
     assert_eq!(resume["end_line"], total_lines);
     let next = resume["start_line"].as_u64().expect("next start_line") as usize;
     let last = next - 1;
+    assert_eq!(resume["expected_rev"], content_rev(&body));
     assert!(
         page.text.contains(&format!(
-            r#"[many.txt truncated at L{last}/{total_lines}] [resume slice: {{"path":"many.txt","start_line":{next},"end_line":{total_lines}}}]"#
+            "[many.txt truncated at L{last}/{total_lines}] [resume slice: {resume}]"
         )),
         "expected total line count and JSON resume hint in truncation notice:\n{}",
         page.text
@@ -1450,9 +1847,12 @@ fn overlong_single_line_annotates_char_range_and_multi_slice_lists_next_targets(
             && clipped.text.contains(&format!(
                 " of {total_line1_chars}; clipped to output budget"
             ))
-            && clipped.text.contains(
-                r#"[resume slice: {"path":"bundle.min.js","start_line":2,"end_line":2}]"#
-            ),
+            && parse_resume_slice(&clipped.text)
+                == json!({
+                    "path":"bundle.min.js", "start_line":1, "end_line":2,
+                    "expected_rev":content_rev(&minified),
+                    "start_char":clipped.text.lines().find_map(|line| line.strip_prefix("1:")).unwrap().chars().count()
+                }),
         "expected L1 char-range annotation and JSON resume hint:\n{}",
         clipped.text
     );
@@ -1740,7 +2140,7 @@ fn bounded_range_mid_truncation_preserves_end_line_and_utf8_resume_slice_prefix(
         .collect();
     ws.write("bounded.txt", &body);
 
-    // Header (42) + L1..=L10 (201) + Rich note (103) = 346 <= 350; L11 would require 367 > 350.
+    // With the guarded resume hint L1..=L8 fit in 333 chars, L9 would require 354.
     let page = read(
         &ws,
         json!({"slices": [{"path": "bounded.txt", "start_line": 1, "end_line": 30}], "max_chars": 350}),
@@ -1751,17 +2151,17 @@ fn bounded_range_mid_truncation_preserves_end_line_and_utf8_resume_slice_prefix(
         page.text
     );
     assert!(
-        page.text.contains("10:row-10-xxxxxxxxxx")
-            && !page.text.contains("11:row-11-xxxxxxxxxx")
-            && page.text.contains("[bounded.txt truncated at L10/60] ")
+        page.text.contains("8:row-08-xxxxxxxxxx")
+            && !page.text.contains("9:row-09-xxxxxxxxxx")
+            && page.text.contains("[bounded.txt truncated at L8/60] ")
             && page.text.contains("[resume slice: "),
-        "expected mid-truncation at L10/60 with [resume slice: ...] prefix:\n{}",
+        "expected mid-truncation at L8/60 with [resume slice: ...] prefix:\n{}",
         page.text
     );
     let resume = parse_resume_slice(&page.text);
     assert_eq!(
         resume,
-        json!({"path": "bounded.txt", "start_line": 11, "end_line": 30}),
+        json!({"path": "bounded.txt", "start_line": 9, "end_line": 30, "expected_rev": content_rev(&body)}),
         "bounded Range(1, 30) mid-truncation must keep end_line=30:\n{}",
         page.text
     );
@@ -1769,6 +2169,7 @@ fn bounded_range_mid_truncation_preserves_end_line_and_utf8_resume_slice_prefix(
     let rest = read(&ws, json!({"slices": [resume]}));
     assert!(
         !rest.is_error
+            && rest.text.contains("9:row-09-xxxxxxxxxx")
             && rest.text.contains("11:row-11-xxxxxxxxxx")
             && rest.text.contains("30:row-30-xxxxxxxxxx")
             && !rest.text.contains("31:row-31-xxxxxxxxxx"),

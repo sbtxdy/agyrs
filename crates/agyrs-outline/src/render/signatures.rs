@@ -57,6 +57,7 @@ struct BraceScanOpts {
     angle_generics: bool,
     allow_inline_type_brace: bool,
     is_type_alias: bool,
+    rust_use_tree: bool,
 }
 
 #[derive(Default)]
@@ -212,7 +213,7 @@ impl LineScanState {
                     self.record_punct(b, is_fat_arrow);
                 }
                 b'{' if self.is_top_level() => {
-                    if self.is_inline_type_brace(opts) {
+                    if opts.rust_use_tree || self.is_inline_type_brace(opts) {
                         self.type_brace_depth = 1;
                         self.last_non_ws = Some(b);
                         self.last_was_fat_arrow = false;
@@ -409,6 +410,7 @@ fn extract_signature_lines(
             "function" | "method" | "fn" | "const" | "var"
         ),
         is_type_alias: sym.kind == "type",
+        rust_use_tree: lang == Some(FileLang::Rust) && sym.kind == "reexport",
     };
 
     for (i, &line) in lines.iter().enumerate().take(limit_idx + 1).skip(s_idx) {

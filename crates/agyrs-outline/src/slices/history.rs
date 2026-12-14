@@ -22,46 +22,50 @@ const CACHE_ITEMS: usize = 128;
 const TTL: Duration = Duration::from_secs(30 * 60);
 
 struct Snapshot {
-    root: PathBuf,
     session: String,
     path: PathBuf,
     rev: String,
-    source: Arc<str>,
+    source: Option<Arc<str>>,
     delivered: Vec<(usize, usize)>,
     created: Instant,
 }
 
 impl Snapshot {
-    fn matches(&self, root: &Path, session: &str, path: &Path, rev: &str) -> bool {
-        self.rev == rev && self.path == path && self.session == session && self.root == root
+    fn matches(&self, session: &str, path: &Path, rev: &str) -> bool {
+        self.rev == rev && self.path == path && self.session == session
     }
 }
 
 static RECENT: Mutex<VecDeque<Snapshot>> = Mutex::new(VecDeque::new());
 
-pub(super) fn delivered(root: &Path, session: &str, path: &Path, rev: &str) -> Vec<(usize, usize)> {
+pub(super) fn delivered(session: &str, path: &Path, rev: &str) -> Vec<(usize, usize)> {
     RECENT
         .lock()
         .iter()
-        .find(|entry| entry.matches(root, session, path, rev) && entry.created.elapsed() <= TTL)
+        .find(|entry| entry.matches(session, path, rev) && entry.created.elapsed() <= TTL)
         .map(|entry| entry.delivered.clone())
         .unwrap_or_default()
 }
 
 pub(super) fn remember(
-    root: &Path,
     session: &str,
     path: &Path,
     rev: &str,
-    source: Arc<str>,
+    mut source: Option<Arc<str>>,
     mut ranges: Vec<(usize, usize)>,
 ) {
+    if source.is_none() && ranges.is_empty() {
+        return;
+    }
     let mut history = RECENT.lock();
     history.retain(|entry| {
         if entry.created.elapsed() > TTL {
             return false;
         }
-        if entry.matches(root, session, path, rev) {
+        if entry.matches(session, path, rev) {
+            if source.is_none() {
+                source.clone_from(&entry.source);
+            }
             ranges.extend_from_slice(&entry.delivered);
             return false;
         }
@@ -81,17 +85,17 @@ pub(super) fn remember(
     delivered.truncate(128);
     let mut size = history
         .iter()
-        .map(|entry| entry.source.len())
+        .filter_map(|entry| entry.source.as_deref())
+        .map(str::len)
         .sum::<usize>()
-        + source.len();
+        + source.as_deref().map_or(0, str::len);
     while size > CACHE_BYTES || history.len() >= CACHE_ITEMS {
         let Some(expired) = history.pop_front() else {
             return;
         };
-        size -= expired.source.len();
+        size -= expired.source.as_deref().map_or(0, str::len);
     }
     history.push_back(Snapshot {
-        root: root.to_owned(),
         session: session.to_owned(),
         path: path.to_owned(),
         rev: rev.to_owned(),
@@ -101,11 +105,11 @@ pub(super) fn remember(
     });
 }
 
-fn baseline(root: &Path, session: &str, path: &Path, rev: &str) -> Result<Arc<str>, String> {
+fn baseline(session: &str, path: &Path, rev: &str) -> Result<Arc<str>, String> {
     let mut history = RECENT.lock();
     let Some(index) = history
         .iter()
-        .position(|item| item.matches(root, session, path, rev))
+        .position(|item| item.matches(session, path, rev))
     else {
         return Err(format!(
             "since_rev {rev}: baseline unavailable (missing or evicted). Read the file in this resident session first."
@@ -116,7 +120,9 @@ fn baseline(root: &Path, session: &str, path: &Path, rev: &str) -> Result<Arc<st
             "since_rev {rev}: baseline expired. Read the file again."
         ));
     }
-    let source = Arc::clone(&history[index].source);
+    let source = history[index].source.clone().ok_or_else(|| {
+        format!("since_rev {rev}: baseline unavailable for files larger than 512 KiB")
+    })?;
     if let Some(entry) = history.remove(index) {
         history.push_back(entry);
     }
@@ -253,6 +259,7 @@ fn diff(path: &Path, before: &str, after: &str) -> Result<(String, bool), String
 
 fn page(
     request: &ReadSlicesRequest,
+    scope: super::render::Scope<'_>,
     rev: &str,
     text: &str,
     complete: bool,
@@ -275,20 +282,14 @@ fn page(
         );
         let prefix = slice_prefix_for_json_budget(body, budget);
         if prefix.is_empty() {
-            return Err("since_rev: insufficient cursor budget".into());
+            return Err("since_rev cursor too large. Raise the inline byte limit.".into());
         }
         if prefix == tail || (prefix == body && metadata["cursor"].is_object()) {
             break;
         }
         body = prefix;
         let count = body.chars().count();
-        let mut args = json!({"slices":[{"path":slice.path,"since_rev":request.since_rev,"expected_rev":rev,"start_char":offset+count}]});
-        if let Some((_, label)) = &request.encoding {
-            args["encoding"] = json!(label);
-        }
-        if let Some(session) = &request.session_id {
-            args["session_id"] = json!(session);
-        }
+        let args = scope.arguments(json!([{"path":slice.path,"since_rev":request.since_rev,"expected_rev":rev,"start_char":offset+count}]));
         metadata = continuation::page("read_slices", args, (total - count) as u64);
     }
     Ok(ToolOutput {
@@ -303,6 +304,7 @@ pub(super) fn compare(
     root: &Path,
     session: &str,
     since: &str,
+    scope: super::render::Scope<'_>,
     bytes: usize,
     chars: usize,
 ) -> Result<(ToolOutput, PathBuf, String), String> {
@@ -312,7 +314,7 @@ pub(super) fn compare(
         return Err("Refusing to read Windows NTFS alternate data stream path".into());
     }
     let path = canonicalize_best_effort(&resolved);
-    let old = baseline(root, session, &path, since)?;
+    let old = baseline(session, &path, since)?;
     let file = File::open(&path).map_err(|error| error.to_string())?;
     let meta = file.metadata().map_err(|error| error.to_string())?;
     if !meta.is_file() || meta.len() > FILE_CAP as u64 {
@@ -347,8 +349,8 @@ pub(super) fn compare(
             complete,
         )
     };
-    let output = page(request, &rev, &text, complete, bytes, chars)?;
-    remember(root, session, &path, &rev, Arc::from(current), Vec::new());
+    let output = page(request, scope, &rev, &text, complete, bytes, chars)?;
+    remember(session, &path, &rev, Some(Arc::from(current)), Vec::new());
     Ok((output, path, rev))
 }
 
@@ -363,14 +365,14 @@ mod tests {
         let source = "fn previous() {}";
         let rev = content_rev(source);
         let session = "expired-session";
-        remember(root, session, &path, &rev, Arc::from(source), Vec::new());
+        remember(session, &path, &rev, Some(Arc::from(source)), Vec::new());
         let mut history = RECENT.lock();
         let entry = history
             .iter_mut()
-            .find(|item| item.matches(root, session, &path, &rev))
+            .find(|item| item.matches(session, &path, &rev))
             .unwrap();
         entry.created = Instant::now() - TTL - Duration::from_secs(1);
         drop(history);
-        assert!(baseline(root, session, &path, &rev).is_err());
+        assert!(baseline(session, &path, &rev).is_err());
     }
 }

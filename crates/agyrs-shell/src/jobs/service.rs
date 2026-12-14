@@ -108,6 +108,12 @@ impl Default for ReadySpec {
 pub struct ReadOptions {
     #[serde(default)]
     pub tail_bytes: Option<usize>,
+    /// Visible UTF-8 bytes already delivered from the rendered line at `offset_bytes`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_offset_bytes: Option<usize>,
+    /// As above, relative to `stderr_offset_bytes` for the independent stderr stream.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_visible_offset_bytes: Option<usize>,
     #[serde(default)]
     pub tail_lines: Option<usize>,
     #[serde(default)]
@@ -197,6 +203,7 @@ pub(crate) struct SelectedStreamPage {
     pub(crate) text: String,
     pub(crate) offset: u64,
     pub(crate) next_offset: u64,
+    pub(crate) next_visible_offset: Option<usize>,
     pub(crate) bytes_total: u64,
     pub(crate) readable_bytes: u64,
     pub(crate) error: Option<String>,
@@ -338,6 +345,14 @@ fn channel_payload_inner(
         if !opts.summary && selected {
             let (text, offset, next_offset, bytes_total, readable, error, log_truncated) =
                 if let Some(pre) = preselected {
+                    if let Some(visible) = pre.next_visible_offset {
+                        let key = if stream_name == "stdout" {
+                            "next_visible_offset"
+                        } else {
+                            "next_stderr_visible_offset"
+                        };
+                        result.insert(key.to_string(), json!(visible));
+                    }
                     if let Some(mc) = pre.match_count {
                         match_counts.insert(stream_name.to_string(), json!(mc));
                     }

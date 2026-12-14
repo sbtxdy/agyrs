@@ -14,10 +14,13 @@ use crate::output::ansi::{
     AnsiMode, AnsiState, find_ansi_introducer, has_ansi_introducer, scan_osc, strip_ansi_streaming,
 };
 use crate::output::sanitize::{collapse_bare_cr, has_bare_cr};
+use crate::shared::limits::MAX_REGEX_LINE;
 use std::borrow::Cow;
 
-/// Upper bound on simulated cursor column to prevent OOM on adversarial `CSI 9999999 C` sequences.
+/// Bound synthetic padding independently from columns filled by real text.
 const MAX_TERMINAL_LINE_COLS: usize = 16_384;
+/// Keep one excess cell so a jump followed by real text can trigger the regex length warning.
+const MAX_RENDERED_CELLS: usize = MAX_REGEX_LINE + 1;
 
 /// Returns `true` when `text` contains any bare `\r`, backspace (`\x08`), or horizontal CSI
 /// cursor/erase sequence (`K`, `G`, `D`, `C`).
@@ -130,22 +133,27 @@ pub fn render_terminal_line_streaming<'a>(input: &'a str, state: &mut AnsiState)
                 out.push_str(&stripped);
             }
         } else {
-            render_single_cursor_line(line, state, &mut out);
+            let mut buf = HorizontalLineBuf::new(line.len());
+            write_cursor_line(line, state, &mut buf);
+            buf.flush_into(&mut out);
         }
-        // Advance ANSI state across any newline that fell inside an unclosed OSC sequence
-        // without leaking the hidden payload newline into visible output.
-        if !eol.is_empty() {
-            let in_osc = matches!(state.mode, AnsiMode::Osc | AnsiMode::OscEscape);
-            if !state.is_normal() {
-                let _ = strip_ansi_streaming(eol, state);
-            }
-            if !in_osc {
-                out.push_str(eol);
-            }
-        }
+        append_line_ending(eol, state, &mut out);
         start = line_end + eol.len();
     }
     Cow::Owned(out)
+}
+
+fn append_line_ending(eol: &str, state: &mut AnsiState, out: &mut String) {
+    // A newline inside an open OSC advances the parser but belongs to its hidden payload.
+    if !eol.is_empty() {
+        let in_osc = matches!(state.mode, AnsiMode::Osc | AnsiMode::OscEscape);
+        if !state.is_normal() {
+            let _ = strip_ansi_streaming(eol, state);
+        }
+        if !in_osc {
+            out.push_str(eol);
+        }
+    }
 }
 
 fn parse_first_csi_param(params: &[u8]) -> Option<usize> {
@@ -175,6 +183,10 @@ fn is_plain_csi_params(params: &[u8]) -> bool {
 struct HorizontalLineBuf {
     cells: Vec<char>,
     cursor: usize,
+    padding_left: usize,
+    frame_units: usize,
+    frame_overflow: bool,
+    saw_cr: bool,
 }
 
 impl HorizontalLineBuf {
@@ -182,14 +194,23 @@ impl HorizontalLineBuf {
         Self {
             cells: Vec::with_capacity(cap.min(256)),
             cursor: 0,
+            padding_left: MAX_TERMINAL_LINE_COLS,
+            frame_units: 0,
+            frame_overflow: false,
+            saw_cr: false,
         }
     }
 
     fn write_char(&mut self, ch: char) {
-        if self.cursor >= MAX_TERMINAL_LINE_COLS {
+        self.frame_units += ch.len_utf16();
+        self.frame_overflow |= self.frame_units > MAX_REGEX_LINE;
+        if self.cursor >= MAX_RENDERED_CELLS {
             return;
         }
         if self.cursor > self.cells.len() {
+            self.padding_left = self
+                .padding_left
+                .saturating_sub(self.cursor - self.cells.len());
             self.cells.resize(self.cursor, ' ');
         }
         if self.cursor == self.cells.len() {
@@ -203,7 +224,11 @@ impl HorizontalLineBuf {
     fn write_str(&mut self, text: &str) {
         for ch in text.chars() {
             match ch {
-                '\r' => self.cursor = 0,
+                '\r' => {
+                    self.saw_cr = true;
+                    self.frame_units = 0;
+                    self.cursor = 0;
+                }
                 '\x08' => self.cursor = self.cursor.saturating_sub(1),
                 other => self.write_char(other),
             }
@@ -231,13 +256,17 @@ impl HorizontalLineBuf {
                     }
                     2 => {
                         self.cells.clear();
+                        self.padding_left = MAX_TERMINAL_LINE_COLS;
                     }
                     _ => {}
                 }
             }
             b'G' => {
                 let col_1 = parse_first_csi_param(params).unwrap_or(1).max(1);
-                self.cursor = col_1.saturating_sub(1).min(MAX_TERMINAL_LINE_COLS);
+                self.cursor = col_1
+                    .saturating_sub(1)
+                    .min(MAX_TERMINAL_LINE_COLS)
+                    .min(self.cells.len() + self.padding_left);
             }
             b'D' => {
                 let n = parse_first_csi_param(params).unwrap_or(1).max(1);
@@ -245,7 +274,9 @@ impl HorizontalLineBuf {
             }
             b'C' => {
                 let n = parse_first_csi_param(params).unwrap_or(1).max(1);
-                self.cursor = self.cursor.saturating_add(n).min(MAX_TERMINAL_LINE_COLS);
+                // A relative right move must never jump back into a long written prefix.
+                let limit = (self.cells.len() + self.padding_left).min(MAX_REGEX_LINE);
+                self.cursor = self.cursor.saturating_add(n).min(limit.max(self.cursor));
             }
             _ => {}
         }
@@ -258,13 +289,12 @@ impl HorizontalLineBuf {
     }
 }
 
-fn render_single_cursor_line(line: &str, state: &mut AnsiState, out: &mut String) {
+fn write_cursor_line(line: &str, state: &mut AnsiState, buf: &mut HorizontalLineBuf) {
     let bytes = line.as_bytes();
     let len = bytes.len();
     let mut mode = state.mode;
     let mut i = 0usize;
     let mut csi_params: Vec<u8> = Vec::new();
-    let mut buf = HorizontalLineBuf::new(len);
 
     while i < len {
         match mode {
@@ -326,7 +356,93 @@ fn render_single_cursor_line(line: &str, state: &mut AnsiState, out: &mut String
     }
 
     state.mode = mode;
-    buf.flush_into(out);
+}
+
+/// Incremental equivalent of the two rendering tiers for a single long progress line.
+/// Each non-final block ends at a CR, so CSI parameters and encoded characters stay intact.
+pub(super) struct ProgressRenderer {
+    pub(super) ansi: AnsiState,
+    cells: HorizontalLineBuf,
+    horizontal: bool,
+    frame: String,
+    pending: String,
+    ending: &'static str,
+}
+
+impl ProgressRenderer {
+    pub(super) fn new(ansi: AnsiState) -> Self {
+        Self {
+            ansi,
+            cells: HorizontalLineBuf::new(0),
+            horizontal: false,
+            frame: String::new(),
+            pending: String::new(),
+            ending: "",
+        }
+    }
+
+    pub(super) fn write(&mut self, text: &str) -> bool {
+        let body = if let Some(body) = text.strip_suffix("\r\n") {
+            self.ending = "\r\n";
+            body
+        } else if let Some(body) = text.strip_suffix('\n') {
+            self.ending = "\n";
+            body
+        } else {
+            text
+        };
+        self.horizontal |= has_bs_or_horizontal_csi(body);
+        if self.horizontal {
+            write_cursor_line(body, &mut self.ansi, &mut self.cells);
+            return !self.cells.frame_overflow;
+        }
+        let visible = if self.ansi.is_normal() && !has_ansi_introducer(body) {
+            Cow::Borrowed(body)
+        } else {
+            Cow::Owned(strip_ansi_streaming(body, &mut self.ansi))
+        };
+        // Later cursor edits can expose a previous frame's cells. Pure CR output
+        // instead keeps the last non-blank frame across trailing blank redraws.
+        self.cells.write_str(&visible);
+        if self.cells.frame_overflow {
+            return false;
+        }
+        for part in visible.split_inclusive('\r') {
+            // A block boundary inside an OSC is hidden, so the visible frame can
+            // continue in the next block. Bound that frame independently too.
+            let complete = part.strip_suffix('\r');
+            self.pending.push_str(complete.unwrap_or(part));
+            if complete.is_some() {
+                self.end_frame();
+            }
+        }
+        true
+    }
+
+    fn end_frame(&mut self) {
+        if !self.pending.is_empty()
+            && (!self.pending.trim().is_empty() || self.frame.trim().is_empty())
+        {
+            std::mem::swap(&mut self.frame, &mut self.pending);
+        }
+        self.pending.clear();
+    }
+
+    pub(super) fn saw_cr(&self) -> bool {
+        self.cells.saw_cr
+    }
+
+    pub(super) fn finish(mut self) -> (String, AnsiState) {
+        if self.horizontal {
+            self.frame.clear();
+            self.cells.flush_into(&mut self.frame);
+        } else {
+            self.end_frame();
+        }
+        append_line_ending(self.ending, &mut self.ansi, &mut self.frame);
+        self.frame.shrink_to_fit();
+        (self.frame, self.ansi)
+    }
 }
 
 /// Compute a UTF-8 char-boundary start offset retaining at most `limit` trailing bytes of `text`.
@@ -399,6 +515,17 @@ mod tests {
 
         // Multi-byte UTF-8 overwrite preserves character boundaries
         assert_eq!(render_terminal_line("进度中\x08完\n"), "进度完\n");
+    }
+
+    #[test]
+    fn cursor_jumps_bound_padding_and_do_not_rewind_real_text() {
+        let input = "a\x1b[99999999Cz\x1b[99999999CEND\n";
+        let rendered = render_terminal_line(input);
+        assert!(rendered.ends_with("zEND\n"));
+        assert!(rendered.len() <= MAX_TERMINAL_LINE_COLS + "azEND\n".len());
+        let prefix = "x".repeat(MAX_TERMINAL_LINE_COLS + 5);
+        let input = format!("{prefix}\x1b[2CEND");
+        assert_eq!(render_terminal_line(&input), format!("{prefix}  END"));
     }
 
     #[test]

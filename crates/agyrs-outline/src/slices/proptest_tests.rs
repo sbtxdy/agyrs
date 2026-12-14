@@ -261,7 +261,7 @@ proptest! {
         }];
         let input_indices = [0usize, 1, 2, 3];
 
-        let out = render(&files, &errors, &input_indices, max_chars, max_bytes);
+        let out = render(&files, errors, &input_indices, max_chars, max_bytes);
 
         prop_assert!(
             out.chars().count() <= max_chars,
@@ -299,7 +299,7 @@ fn writer_truncate_falls_back_to_compact_encoded_hint_under_tight_budget() {
 
     // Tight char budget (140): full [resume request: {...}] exceeds budget (~260 chars),
     // while header + first rows + [slices[0]: L...-L30; top-level encoding=gb18030] fits cleanly.
-    let out = render(&[file], &[], &[0], 140, 300);
+    let out = render(&[file], Vec::new(), &[0], 140, 300);
     assert!(out.chars().count() <= 140, "out={out}");
     assert!(
         out.contains("[slices[0]: L") && out.contains("-L30; top-level encoding=gb18030]"),

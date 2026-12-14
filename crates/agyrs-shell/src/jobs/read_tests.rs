@@ -889,6 +889,11 @@ Start-Sleep -Milliseconds 150
     .unwrap();
     assert_eq!(timed["wait_reason"], "timeout", "payload={timed}");
     assert!(t0.elapsed() >= Duration::from_millis(80));
+    let timeout_args = &timed["cursor"]["arguments"];
+    assert_eq!(timeout_args["offset_bytes"], timed["next_offset"]);
+    assert!(timed["next_offset"].as_u64().unwrap() > 0);
+    assert!(timeout_args.get("stderr_offset_bytes").is_none());
+    assert_eq!(timed["remaining"], 0);
 
     let pre_cancel = CancellationToken::new();
     pre_cancel.cancel();
@@ -1578,6 +1583,76 @@ async fn forward_filter_regex_read_hint_advances_without_looping_across_pages() 
 }
 
 #[tokio::test]
+async fn filtered_page_replays_the_requested_render_mode_at_line_boundaries() {
+    // Isolate the host default from other tests running in parallel.
+    const FLAG: &str = "AGYRS_SHELL_STRIP_ANSI";
+    if std::env::var(FLAG).as_deref() != Ok("false") {
+        let name = concat!(
+            module_path!(),
+            "::filtered_page_replays_the_requested_render_mode_at_line_boundaries"
+        );
+        let test = name.split_once("::").unwrap().1;
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(FLAG, "false")
+            .args(["--exact", test])
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success() && String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "{child:?}"
+        );
+        return;
+    }
+    assert!(!ReadOptions::default().effective_strip_ansi());
+    let reg = test_registry();
+    let stdout = OutputChannel::new(StreamEncoding::Auto, false);
+    stdout.push(b"ERR one\nERR stale\rERR two\n");
+    stdout.finish();
+    let log = reg.register_log(finished_log(
+        "filtered-mode",
+        stdout,
+        OutputChannel::new(StreamEncoding::Auto, false),
+        0,
+    ));
+    for strip in [true, false] {
+        let req = ReadJobRequest {
+            log_id: Some(log.log_id.clone()),
+            stream: Some(StreamSelection::Stdout),
+            options: ReadOptions {
+                filter_regex: Some("^ERR".into()),
+                max_matches: Some(1),
+                strip_ansi: Some(strip),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let first = read_job(&req, &reg, CancellationToken::new(), None, None)
+            .await
+            .unwrap();
+        assert_eq!(first["stdout"], "ERR one\n");
+        let hint = parse_read_hint_json(first["read_hint"].as_str().unwrap());
+        for args in [&first["cursor"]["arguments"], &hint] {
+            assert_eq!(args["offset_bytes"], b"ERR one\n".len());
+            assert!(args["options"].get("visible_offset_bytes").is_none());
+            assert_eq!(args["options"]["strip_ansi"], strip);
+            let replay = serde_json::from_value(args.clone()).unwrap();
+            let last = read_job(&replay, &reg, CancellationToken::new(), None, None)
+                .await
+                .unwrap();
+            assert_eq!(
+                last["stdout"],
+                if strip {
+                    "ERR two\n"
+                } else {
+                    "ERR stale\rERR two\n"
+                }
+            );
+            assert_eq!(last["complete"], true);
+        }
+    }
+}
+
+#[tokio::test]
 async fn filter_regex_max_matches_under_screen_budget_emits_next_offset_read_hint() {
     let reg = test_registry();
     let text = "noise-0\nMATCH_01\nnoise-1\nMATCH_02\nMATCH_03\nnoise-2\nMATCH_04\nMATCH_05\n";
@@ -2052,6 +2127,165 @@ async fn verify_compact_falls_back_to_raw_preview_when_compactor_returns_none() 
         paged_wire <= budget,
         "verify_compact fallback on oversized dual-stream log exceeded {budget}B: got {paged_wire}B"
     );
+}
+
+#[tokio::test]
+async fn unfiltered_cr_overwrite_resumes_at_the_remaining_source_bytes() {
+    let reg = test_registry();
+    let stdout = OutputChannel::new(StreamEncoding::Auto, true);
+    stdout.push(b"old");
+    stdout.push(b"\rERR\n");
+    stdout.finish();
+    let log = reg.register_log(finished_log(
+        "cr-window",
+        stdout,
+        OutputChannel::new(StreamEncoding::Auto, true),
+        0,
+    ));
+    let mut req = ReadJobRequest {
+        log_id: Some(log.log_id.clone()),
+        stream: Some(StreamSelection::Stdout),
+        offset_bytes: Some(0),
+        options: ReadOptions {
+            tail_bytes: Some(3),
+            strip_ansi: Some(true),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let first = read_job(&req, &reg, CancellationToken::new(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(first["stdout"], "ERR");
+    assert_eq!(first["stdout_offset"], 0);
+    assert_eq!(first["next_offset"], 7);
+    assert_eq!(first["remaining"], 1);
+    let args = &first["cursor"]["arguments"];
+    assert_eq!(args["offset_bytes"], 7);
+    assert!(args["options"].get("visible_offset_bytes").is_none());
+    let replay = serde_json::from_value(args.clone()).unwrap();
+    let last = read_job(&replay, &reg, CancellationToken::new(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(last["stdout"], "\n");
+    assert_eq!(last["next_offset"], 8);
+    assert_eq!(last["complete"], true);
+
+    req.options.strip_ansi = Some(false);
+    let raw = read_job(&req, &reg, CancellationToken::new(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(raw["stdout"], "old");
+    assert_eq!(raw["next_offset"], 3);
+}
+
+#[tokio::test]
+async fn unfiltered_windows_replay_rendered_cells_and_independent_byte_offsets() {
+    let reg = test_registry();
+    let stdout = OutputChannel::new(StreamEncoding::Auto, true);
+    let stderr = OutputChannel::new(StreamEncoding::Auto, true);
+    stdout.push(b"abcde\r\n");
+    stderr.push("x\nA\x1b[8C界\nobsolete\x1b[1GERRx\x08!\x1b[K\r\n".as_bytes());
+    stdout.finish();
+    stderr.finish();
+    let log = reg.register_log(finished_log("mixed-log-windows", stdout, stderr, 0));
+    let mut req = ReadJobRequest {
+        log_id: Some(log.log_id.clone()),
+        offset_bytes: Some(0),
+        stderr_offset_bytes: Some(0),
+        options: ReadOptions {
+            tail_bytes: Some(3),
+            strip_ansi: Some(true),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut out = String::new();
+    let mut err = String::new();
+    for index in 0..20 {
+        let page = read_job(&req, &reg, CancellationToken::new(), None, None)
+            .await
+            .unwrap();
+        out.push_str(page["stdout"].as_str().unwrap_or_default());
+        err.push_str(page["stderr"].as_str().unwrap());
+        if page["complete"] == true {
+            assert!(page["cursor"].is_null());
+            assert_eq!(out, "abcde\r\n");
+            assert_eq!(err, "x\nA        界\nERR!\r\n");
+            return;
+        }
+        let args = &page["cursor"]["arguments"];
+        if index == 0 {
+            assert_eq!(out, "abc");
+            assert_eq!(err, "x\nA");
+            assert_eq!(args["offset_bytes"], 3);
+            assert_eq!(args["stderr_offset_bytes"], 2);
+            assert_eq!(args["options"]["stderr_visible_offset_bytes"], 1);
+            assert_eq!(args["options"]["strip_ansi"], true);
+        }
+        req = serde_json::from_value(args.clone()).unwrap();
+    }
+    panic!("rendered log window failed to reach EOF");
+}
+
+#[tokio::test]
+async fn fitted_filter_replays_both_rendered_cursors_until_each_stream_ends() {
+    let reg = test_registry();
+    let stdout = OutputChannel::new(StreamEncoding::Auto, true);
+    let stderr = OutputChannel::new(StreamEncoding::Auto, true);
+    let expected_out = format!("ERR {}OUT-END\r\n", "界🚀".repeat(1500));
+    let expected_err = format!("ERR {}ERR-END\n", "诊断".repeat(850));
+    stdout.push(format!("pending\r\x1b[2K{expected_out}").as_bytes());
+    stderr.push(format!("noise\nold\r{expected_err}").as_bytes());
+    stdout.finish();
+    stderr.finish();
+    let log = reg.register_log(finished_log("rendered-filter", stdout, stderr, 1));
+    let mut req = ReadJobRequest {
+        log_id: Some(log.log_id.clone()),
+        options: ReadOptions {
+            filter_regex: Some("^ERR".into()),
+            strip_ansi: Some(true),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut out = String::new();
+    let mut err = String::new();
+    let mut saw_stdout_only = false;
+    for index in 0..64 {
+        let budget = (index == 0).then_some(COMPACT_SCREEN_BYTES);
+        let page = read_job(&req, &reg, CancellationToken::new(), None, budget)
+            .await
+            .unwrap();
+        out.push_str(page["stdout"].as_str().unwrap());
+        err.push_str(page["stderr"].as_str().unwrap_or_default());
+        if page["complete"] == true {
+            assert!(page["cursor"].is_null());
+            assert!(saw_stdout_only);
+            assert_eq!(out, expected_out);
+            assert_eq!(err, expected_err);
+            return;
+        }
+        let args = &page["cursor"]["arguments"];
+        let hint = parse_read_hint_json(page["read_hint"].as_str().unwrap());
+        assert_eq!(args, &hint);
+        assert_eq!(args["offset_bytes"], 0);
+        assert_eq!(args["options"]["visible_offset_bytes"], out.len());
+        if index == 0 {
+            assert!(compact_wire_len(&page, false) <= COMPACT_SCREEN_BYTES);
+            assert_eq!(args["stream"], "both");
+        }
+        if args["stream"] == "both" {
+            assert_eq!(args["stderr_offset_bytes"], b"noise\n".len());
+            assert_eq!(args["options"]["stderr_visible_offset_bytes"], err.len());
+        } else {
+            saw_stdout_only = true;
+            assert_eq!(args["stream"], "stdout");
+            assert!(args["options"].get("stderr_visible_offset_bytes").is_none());
+        }
+        req = serde_json::from_value(args.clone()).unwrap();
+    }
+    panic!("rendered cursors failed to reach EOF");
 }
 
 #[tokio::test]
@@ -2572,6 +2806,43 @@ async fn job_wait_incremental_cursors_and_ready_timeout_diagnostic_tail() {
         "incremental cursor must not re-read prior stdout: {step2}"
     );
     assert_eq!(step2["stderr"].as_str(), Some("err-chunk-2\n"));
+
+    // Poll the waiter first so both omitted offsets are captured before either push.
+    let wait = ReadJobRequest {
+        job_id: Some(job.job_id.clone()),
+        wait_for_output: true,
+        wait_ms: Some(1_000),
+        ..Default::default()
+    };
+    let new_stderr = "err-chunk-3\n".repeat(400);
+    let (increment, ()) = tokio::join!(
+        biased;
+        read_job(&wait, &reg, CancellationToken::new(), None, Some(COMPACT_SCREEN_BYTES)),
+        async {
+            job.handle.stdout().push(b"out-chunk-3\n");
+            job.handle.stderr().push(new_stderr.as_bytes());
+        }
+    );
+    let increment = increment.unwrap();
+    assert_eq!(increment["wait_reason"], "output");
+    let new_stdout = increment["stdout"].as_str().unwrap();
+    assert!(new_stdout.contains("out-chunk-3\n"));
+    let first_err = increment["stderr"].as_str().unwrap();
+    assert!(!first_err.is_empty() && first_err.len() < new_stderr.len());
+    assert!(new_stderr.starts_with(first_err));
+    let args = &increment["cursor"]["arguments"];
+    assert_eq!(args["stream"], "both");
+    assert_eq!(args["offset_bytes"], increment["next_offset"]);
+    assert_eq!(args["stderr_offset_bytes"], increment["next_stderr_offset"]);
+    assert_eq!(increment["remaining"], new_stderr.len() - first_err.len());
+
+    let mut replay: ReadJobRequest = serde_json::from_value(args.clone()).unwrap();
+    replay.options.tail_bytes = Some(new_stderr.len());
+    let next = read_job(&replay, &reg, CancellationToken::new(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(next["stderr"], &new_stderr[first_err.len()..]);
+    assert!(!next["stdout"].as_str().unwrap().contains("out-chunk-"));
 
     // 2. `ready` timeout attaches compact diagnostic tail by default...
     job.handle

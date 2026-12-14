@@ -3,6 +3,7 @@
 use crate::output::channel::OutputChannel;
 use crate::output::encoding::{StreamEncoding, complete_utf16_end, decode_bytes};
 use crate::shared::limits::COMPACT_SCREEN_BYTES;
+use crate::shared::settings::is_strip_ansi_default;
 use serde_json::{Map, Value, json};
 
 /// Maximum payload bytes reserved for stream text within one compact screen.
@@ -40,7 +41,7 @@ pub struct ReadHintArgs {
     pub stderr_clipped_line_start: Option<u64>,
     /// Suggested `options.tail_bytes` page size; defaults to `COMPACT_SCREEN_BYTES`.
     pub page_bytes: Option<usize>,
-    /// Caller's `strip_ansi` setting; `false` emits `"strip_ansi": false`.
+    /// Effective rendering mode, including any override of the host default.
     pub strip_ansi: bool,
     /// Optional `filter_regex` pattern preserved when paging/fitting filtered reads.
     pub filter_regex: Option<String>,
@@ -212,13 +213,17 @@ pub fn screen_page_bytes_for_budget_with_encoding(
 }
 
 /// Build an executable `log_read {...}` hint string prioritizing `clipped_line_start`
-/// and preserving `strip_ansi: false` caller settings.
+/// and preserving the rendering mode for filtered reads.
 pub fn build_read_hint(args: &ReadHintArgs) -> String {
-    format!("log_read {}", args.arguments())
+    args.hint((None, None))
 }
 
 impl ReadHintArgs {
-    pub(crate) fn arguments(&self) -> Value {
+    pub(crate) fn hint(&self, visible: (Option<usize>, Option<usize>)) -> String {
+        format!("log_read {}", self.arguments(visible))
+    }
+
+    pub(crate) fn arguments(&self, visible: (Option<usize>, Option<usize>)) -> Value {
         let args = self;
         let mut root = Map::new();
         match &args.handle {
@@ -254,6 +259,16 @@ impl ReadHintArgs {
         }
 
         let mut options = Map::new();
+        if args.include_stdout
+            && let Some(offset) = visible.0
+        {
+            options.insert("visible_offset_bytes".to_string(), json!(offset));
+        }
+        if args.include_stderr
+            && let Some(offset) = visible.1
+        {
+            options.insert("stderr_visible_offset_bytes".to_string(), json!(offset));
+        }
         options.insert(
             "tail_bytes".to_string(),
             json!(args.page_bytes.unwrap_or(COMPACT_SCREEN_BYTES)),
@@ -270,8 +285,12 @@ impl ReadHintArgs {
                 options.insert("max_matches".to_string(), json!(mm));
             }
         }
-        if !args.strip_ansi {
-            options.insert("strip_ansi".to_string(), json!(false));
+        if args.filter_regex.is_some()
+            || !args.strip_ansi
+            || visible != (None, None)
+            || !is_strip_ansi_default()
+        {
+            options.insert("strip_ansi".to_string(), json!(args.strip_ansi));
         }
         if let Some(enc) = args.encoding {
             options.insert("encoding".to_string(), json!(enc.as_str()));
@@ -487,7 +506,7 @@ mod tests {
         let hint = build_read_hint(&args);
         assert_eq!(
             hint,
-            r#"log_read {"job_id":"job-11","stream":"stdout","offset_bytes":256,"options":{"tail_bytes":1024,"filter_regex":"ERROR|FATAL","case_sensitive":false,"context_lines":2,"max_matches":50}}"#
+            r#"log_read {"job_id":"job-11","stream":"stdout","offset_bytes":256,"options":{"tail_bytes":1024,"filter_regex":"ERROR|FATAL","case_sensitive":false,"context_lines":2,"max_matches":50,"strip_ansi":true}}"#
         );
     }
 

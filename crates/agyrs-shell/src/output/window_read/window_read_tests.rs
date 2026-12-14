@@ -39,6 +39,47 @@ fn aligns_utf8_explicit_offset_tail_skip_and_live_trailing_char() {
 }
 
 #[test]
+fn forward_log_uses_aligned_source_bytes_for_a_rendered_utf16_suffix() {
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    let bytes: Vec<_> = "x\nold\r你🚀\r\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    ch.push(&bytes);
+    ch.finish();
+    let encoding = Some(StreamEncoding::Utf16Le);
+    let page = read_rendered_log_window(&ch, 5, 3, encoding, 0);
+    assert_eq!(page.offset, 4);
+    assert_eq!(page.text, "你");
+    assert_eq!(page.next_offset, 14);
+    assert_eq!(page.next_visible_offset, None);
+    let next = read_rendered_log_window(&ch, page.next_offset, 3, encoding, 0);
+    assert_eq!(next.text, "🚀");
+    assert_eq!(next.next_offset, 18);
+    let tail = read_rendered_log_window(&ch, next.next_offset, 4, encoding, 0);
+    assert_eq!(tail.text, "\r\n");
+    assert_eq!(tail.next_offset, bytes.len() as u64);
+}
+
+#[test]
+fn forward_log_never_seeks_past_the_line_limit_for_a_later_overwrite() {
+    use crate::output::line_scan::MAX_RAW_LINE_BYTES;
+
+    let ch = OutputChannel::with_config(ChannelConfig {
+        memory_cap: MAX_RAW_LINE_BYTES + 64,
+        ..Default::default()
+    });
+    ch.push(b"start\n");
+    ch.push(&vec![b'x'; MAX_RAW_LINE_BYTES]);
+    ch.push(b"\rhidden\n");
+    ch.finish();
+    let page = read_rendered_log_window(&ch, 6, 3, None, 0);
+    assert_eq!(page.text, "xxx");
+    assert_eq!(page.next_offset, 9);
+    assert_eq!(page.next_visible_offset, None);
+}
+
+#[test]
 fn restores_cross_page_csi_and_long_osc_ansi_states() {
     let ch = OutputChannel::new(StreamEncoding::Auto, true);
     ch.push(b"\x1b[31mhello\x1b[0m ");

@@ -43,7 +43,7 @@ pub(crate) use line_scan::{
 };
 pub(crate) use log_lines::{
     LineSelectParams, TailSelectionSnapshot, compile_log_pattern, select_log_lines,
-    select_log_lines_with_snapshot,
+    select_log_lines_from, select_log_lines_with_snapshot,
 };
 pub(crate) use read_hint::{
     ReadHintArgs, ReadHintHandle, build_read_hint, screen_page_bytes_for_budget_with_encoding,
@@ -54,8 +54,9 @@ pub(crate) use spill::{
 };
 pub(crate) use window_read::ansi_state_at_with_fallback;
 pub(crate) use window_read::{
-    preview_head_and_tail, read_retained_tail_text, read_retained_tail_text_with_encoding,
-    read_window, read_window_with_encoding, read_window_with_raw,
+    preview_head_and_tail, read_rendered_log_window, read_retained_tail_text,
+    read_retained_tail_text_with_encoding, read_window, read_window_with_encoding,
+    read_window_with_raw,
 };
 
 pub(crate) use agyrs_core::process::describe_fatal_exit_code;

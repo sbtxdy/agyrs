@@ -47,6 +47,8 @@ pub struct LineSelectResult {
     pub text: String,
     pub offset: u64,
     pub next_offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_visible_offset: Option<usize>,
     pub match_count: usize,
     pub selection_truncated: bool,
     pub long_lines_skipped: usize,
@@ -364,6 +366,7 @@ impl TailSelectionSnapshot {
             return self.base.clone();
         }
         let limit = tail_bytes.clamp(1, OUTPUT_CAP_BYTES);
+        let mut next_visible_offset = self.base.next_visible_offset;
         let (mut text, mut selection_truncated, clipped_line_start, next_offset, match_count) =
             if self.from_end {
                 let mut kept = VecDeque::with_capacity(self.kept_lines.len());
@@ -395,6 +398,7 @@ impl TailSelectionSnapshot {
                     let span = line.forward_byte_span();
                     if bytes >= limit || (bytes > 0 && span > (limit - bytes) as u64) {
                         next = self.base.offset.max(line.begin);
+                        next_visible_offset = None;
                         clipped = true;
                         break;
                     }
@@ -403,8 +407,9 @@ impl TailSelectionSnapshot {
                     txt.push_str(slice);
                     bytes += consumed;
                     matches += usize::from(self.kept_matches.get(idx).copied().unwrap_or(false));
-                    if let Some(next_off) = resume {
-                        next = self.base.offset.max(next_off);
+                    if let Some(cursor) = resume {
+                        next = self.base.offset.max(cursor.raw);
+                        next_visible_offset = cursor.visible;
                         clipped = true;
                         break;
                     }
@@ -421,6 +426,7 @@ impl TailSelectionSnapshot {
         LineSelectResult {
             text,
             next_offset,
+            next_visible_offset,
             match_count,
             selection_truncated,
             clipped_line_start,

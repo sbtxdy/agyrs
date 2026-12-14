@@ -73,6 +73,41 @@ macro_rules! local_mac {
 }
 
 #[test]
+fn rust_reexport_signatures_keep_grouped_paths_through_the_semicolon() {
+    let ws = TempWorkspace::new("rust-use-tree");
+    ws.write(
+        "lib.rs",
+        "pub use foo::{A, B}; // trailing comment\n\
+         pub(crate) use crate::api::{\n    Client as C, nested::{X, Y},\n};\n\
+         pub fn call() { private_body(); }\n",
+    );
+    let out = block_on(run_quick_outline(
+        json!({"paths":["lib.rs"], "signatures":true}),
+        &ws.dir,
+        ToolRuntimeConfig::default(),
+    ));
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("pub use foo::{A, B};"), "{}", out.text);
+    assert!(
+        out.text.contains("pub(crate) use crate::api::{"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("Client as C, nested::{X, Y},"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.lines().any(|line| line.trim() == "};"),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("trailing comment"), "{}", out.text);
+    assert!(out.text.contains("pub fn call()"), "{}", out.text);
+    assert!(!out.text.contains("private_body"), "{}", out.text);
+}
+#[test]
 fn b6_signatures_handle_inline_braces_long_params_truncation_and_long_docs() {
     let ws = TempWorkspace::new("b6_sigs");
     ws.write(

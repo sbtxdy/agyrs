@@ -5,7 +5,7 @@ use agyrs_core::args::{
     parse_strict_optional_bool,
 };
 use agyrs_core::encoding::{RequestedEncoding, normalize_requested_encoding};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 pub const MAX_SLICE_RADIUS: usize = 200;
 pub const MAX_SLICE_CONTEXT_LINES: usize = 200;
@@ -37,17 +37,57 @@ pub(super) enum Selector {
 }
 
 #[derive(Debug, Clone)]
+pub(super) struct ErrorCursor {
+    pub start_char: usize,
+    pub rev: String,
+}
+
+#[derive(Debug, Clone)]
 pub(crate) struct ReadSlice {
     pub(crate) path: String,
     pub(super) expected_rev: Option<String>,
     pub(super) start_char: usize,
     pub(super) input_index: usize,
     pub(super) selector: Selector,
+    pub(super) error_cursor: Option<ErrorCursor>,
+}
+
+impl ReadSlice {
+    // Replay the failed selector itself, including just the failing member of symbols[].
+    pub(super) fn error_arguments(&self, rev: &str, start_char: usize) -> Value {
+        let mut item = match &self.selector {
+            Selector::From(1) => json!({}),
+            Selector::From(start) => json!({"start_line":start}),
+            Selector::Range(start, end) => json!({"start_line":start, "end_line":end}),
+            Selector::Around { line, radius } => json!({"line":line, "radius":radius}),
+            Selector::Symbol {
+                name,
+                kind,
+                context,
+            } => {
+                let mut item = json!({"symbol":name});
+                if let Some(kind) = kind {
+                    item["kind"] = json!(kind);
+                }
+                if *context > 0 {
+                    item["context_lines"] = json!(context);
+                }
+                item
+            }
+        };
+        item["path"] = json!(self.path);
+        item["error_cursor"] = json!(format!("{}:{rev}", self.input_index));
+        if start_char > 0 {
+            item["start_char"] = json!(start_char);
+        }
+        item
+    }
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ReadSlicesRequest {
     pub(crate) slices: Vec<ReadSlice>,
+    pub(super) explicit_cwd: bool,
     pub(super) since_rev: Option<String>,
     pub(super) dedup: bool,
     pub(super) session_id: Option<String>,
@@ -77,6 +117,7 @@ fn parse_slice(
         &[
             "path",
             "expected_rev",
+            "error_cursor",
             "since_rev",
             "start_char",
             "start_line",
@@ -109,7 +150,31 @@ fn parse_slice(
         }
         _ => return Err("expected_rev must be a 12-hex revision".into()),
     };
-    let start_char = number(obj, "start_char")?.unwrap_or(0);
+    let offset = number(obj, "start_char")?.unwrap_or(0);
+    let (input_index, start_char, error_cursor) = match obj.get("error_cursor") {
+        None | Some(Value::Null) => (input_index, offset, None),
+        Some(Value::String(cursor)) if expected_rev.is_none() => {
+            let (index, rev) = cursor.split_once(':').ok_or("invalid error_cursor")?;
+            let index = index
+                .parse::<usize>()
+                .ok()
+                .filter(|index| *index < 30)
+                .ok_or("invalid error_cursor slice index")?;
+            if rev.len() != 12 || !rev.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                return Err("invalid error_cursor revision".into());
+            }
+            // Diagnostic offsets apply to the rendered error, never to the source line.
+            (
+                index,
+                0,
+                Some(ErrorCursor {
+                    start_char: offset,
+                    rev: rev.to_ascii_lowercase(),
+                }),
+            )
+        }
+        _ => return Err("invalid error_cursor; replay the exact continuation".into()),
+    };
     if start_char > 0 && ((start.is_none() && !has_since_rev) || expected_rev.is_none()) {
         return Err("start_char requires start_line and expected_rev".into());
     }
@@ -161,6 +226,7 @@ fn parse_slice(
         start_char,
         input_index,
         selector,
+        error_cursor,
     })
 }
 
@@ -301,6 +367,9 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
                 .map_err(|err| ToolOutput::err(format!("Error: slices[{i}]: {err}")))
         };
         if let Some(names) = map.get("symbols") {
+            if map.get("error_cursor").is_some_and(|v| !v.is_null()) {
+                return Err(ToolOutput::err("error_cursor requires a single selector"));
+            }
             let names = names.as_array().filter(|v| !v.is_empty()).ok_or_else(|| {
                 ToolOutput::err(format!(
                     "Error: slices[{i}].symbols must be a non-empty array of names"
@@ -357,6 +426,10 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
             .unwrap_or(false);
     Ok(ReadSlicesRequest {
         slices,
+        explicit_cwd: obj
+            .get("cwd")
+            .and_then(Value::as_str)
+            .is_some_and(|cwd| !cwd.trim().is_empty()),
         since_rev,
         dedup,
         session_id,

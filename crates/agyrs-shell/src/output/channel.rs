@@ -103,6 +103,7 @@ struct ChannelInner {
     last_output_at: Option<Instant>,
     last_sequence: u64,
     first_ansi_offset: Option<u64>,
+    has_cr_or_backspace: bool,
 }
 
 impl ChannelInner {
@@ -190,6 +191,7 @@ impl OutputChannel {
             last_output_at: None,
             last_sequence: 0,
             first_ansi_offset: None,
+            has_cr_or_backspace: false,
         };
         Self {
             shared: Arc::new(ChannelShared {
@@ -218,6 +220,9 @@ impl OutputChannel {
     fn record_chunk_arrival(&self, inner: &mut ChannelInner, chunk: &[u8]) {
         inner.last_output_at = Some(Instant::now());
         inner.last_sequence = OUTPUT_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
+        if !inner.has_cr_or_backspace {
+            inner.has_cr_or_backspace = memchr::memchr2(b'\r', 0x08, chunk).is_some();
+        }
         if inner.first_ansi_offset.is_none()
             && has_ansi_start_bytes(chunk, self.shared.encoding, inner.total_bytes)
         {
@@ -507,6 +512,14 @@ impl OutputChannel {
 
     pub fn first_ansi_offset(&self) -> Option<u64> {
         self.lock().first_ansi_offset
+    }
+
+    /// A negative result lets plain, newline-free logs skip all line lookahead.
+    pub(super) fn may_have_cursor_edits(&self, encoding: StreamEncoding) -> bool {
+        let inner = self.lock();
+        inner.has_cr_or_backspace
+            || inner.first_ansi_offset.is_some()
+            || encoding != self.encoding()
     }
 
     /// Forward bytes to this channel only while the caller is collecting its bounded capture.

@@ -233,6 +233,12 @@ fn job_start_options_schema() -> Value {
 
 fn log_options_schema() -> Value {
     Obj::new()
+        .int_min("visible_offset_bytes", 0, "Rendered stdout line cursor.")
+        .int_min(
+            "stderr_visible_offset_bytes",
+            0,
+            "Rendered stderr line cursor.",
+        )
         .int(
             "tail_bytes",
             1,

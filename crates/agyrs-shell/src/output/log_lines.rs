@@ -3,30 +3,31 @@
 
 use super::compact::SnapshotMeta;
 pub use super::compact::TailSelectionSnapshot;
-use crate::output::ansi::{
-    AnsiState, has_ansi_introducer, strip_ansi_block_line_aligned, strip_ansi_into,
-};
+use crate::output::ansi::{AnsiState, has_ansi_introducer, strip_ansi_into};
 use crate::output::channel::OutputChannel;
 use crate::output::encoding::{
     StreamEncoding, decode_bytes_with_fallback, legacy_fallback_encoding, starts_with_utf8_bom,
 };
 use crate::output::line_scan::{
-    RawReader, newline_forward, rewind_to_line_start, strip_line_ending,
-};
-use crate::output::log_lines_fast::{
-    BlockPrefilter, DecodeSpec, DecodedLine, PrecedingRing, SCAN_CHUNK_BYTES, SelectionState,
-    find_tail_lines_start, no_overlong_lines, push_tail_context_lines,
+    MAX_RAW_LINE_BYTES, RawReader, exceeds_regex_limit, newline_forward, rewind_to_line_start,
+    strip_line_ending,
 };
 pub use crate::output::log_lines_fast::{LineSelectParams, LineSelectResult, compile_log_pattern};
+use crate::output::log_lines_fast::{
+    PrecedingRing, SCAN_CHUNK_BYTES, SelectionState, find_tail_lines_start,
+};
 use crate::output::sanitize::{
     BINARY_PROBE_BYTES, detect_binary_decoded_text, detect_binary_stream, format_binary_placeholder,
 };
 use crate::output::terminal_line::{has_terminal_cursor_control, render_terminal_line_streaming};
 use crate::output::window_read::ansi_state_at_with_fallback_encoding;
-use crate::shared::limits::{MAX_REGEX_LINE, OUTPUT_CAP_BYTES};
+use crate::shared::limits::OUTPUT_CAP_BYTES;
 use crate::shared::settings::configured_preview_bytes;
 use encoding_rs::{Encoding, GB18030};
-use regex::Regex;
+mod blocks;
+mod progress;
+use blocks::BlockPrefilter;
+use progress::ProgressLine;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
@@ -51,65 +52,62 @@ struct LineScanCtx<'a> {
     ansi_block_buf: String,
     gb_scratch: String,
     gb_block_decoded: String,
-    forward_kept: Option<Vec<(DecodedLine, bool)>>,
 }
 
-impl<'a> LineScanCtx<'a> {
+impl SelectionState<'_> {
+    fn match_line(&mut self, target: &str, end: u64) -> Option<bool> {
+        let re = self.params.filter_regex.as_ref();
+        let matched = re.is_none_or(|r| r.is_match(target));
+        if end > self.start {
+            return Some(matched);
+        }
+        if matched {
+            self.trailing = self.context;
+        } else {
+            self.trailing = self.trailing.saturating_sub(1);
+        }
+        None
+    }
+}
+
+impl LineScanCtx<'_> {
     fn push(&mut self, b: &[u8], s: u64, e: u64, m: bool, st: bool, an: AnsiState) -> bool {
-        if self.forward_kept.is_none() {
-            self.selection.collect_raw(b, s, e, m, st, an);
-            return self.selection.should_stop_early();
-        }
-        let (prev_len, prev_end) = (self.selection.output.len(), self.selection.last_end);
-        let mut cand = Vec::new();
-        if m && self.selection.context > 0 {
-            for i in 0..self.selection.preceding.len {
-                let p = self.selection.preceding.get(i);
-                if prev_end.is_none_or(|le| p.end > le) {
-                    cand.push((
-                        p.raw.clone(),
-                        p.start,
-                        p.end,
-                        p.strip_ansi_line,
-                        p.ansi_before,
-                    ));
-                }
-            }
-        }
         self.selection.collect_raw(b, s, e, m, st, an);
-        let added = self.selection.output.len() - prev_len;
-        if added > 0
-            && let Some(ref mut fwd) = self.forward_kept
-        {
-            let cur_added = self.selection.last_end == Some(e) && prev_end != Some(e);
-            let spec = DecodeSpec {
-                encoding: self.selection.encoding,
-                fallback: self.selection.fallback,
-                wide: self.selection.wide,
-            };
-            let start = self.selection.start;
-            let mut add = |raw: &[u8], ls: u64, le: u64, sa: bool, ast: AnsiState, im: bool| {
-                let mut dl = DecodedLine::from_raw(raw, ls, le, spec, sa, ast);
-                dl.align_to_start(start);
-                fwd.push((dl, im));
-            };
-            for (pr, ps, pe, pst, pan) in cand.into_iter().take(added - usize::from(cur_added)) {
-                add(&pr, ps, pe, pst, pan, false);
-            }
-            if cur_added {
-                add(b, s, e, st, an, m);
-            }
-        }
         self.selection.should_stop_early()
     }
 
-    fn emit_line(&mut self, raw: &[u8], l_start: u64, l_end: u64, was_skip: bool) -> bool {
+    fn ansi_at(&self, start: u64) -> AnsiState {
+        if self.ansi_offset == Some(start) {
+            return self.ansi_state;
+        }
+        ansi_state_at_with_fallback_encoding(
+            self.channel,
+            start,
+            self.selection.fallback,
+            self.selection.encoding,
+        )
+    }
+
+    fn emit_line(
+        &mut self,
+        raw: &[u8],
+        l_start: u64,
+        l_end: u64,
+        was_skip: bool,
+        progress: Option<ProgressLine>,
+    ) -> bool {
         if was_skip {
             self.long_lines_skipped += 1;
             return self.selection.should_stop_early();
         }
+        let strip = self.selection.params.strip_ansi;
+        let has_ansi_prefix = strip && self.first_ansi_offset.is_some_and(|off| l_end > off);
+        if has_ansi_prefix && progress.is_none() {
+            self.ansi_state = self.ansi_at(l_start);
+        }
         let (enc, fallback) = (self.selection.encoding, self.selection.fallback);
-        let bom = enc == StreamEncoding::Auto && l_start == 0 && starts_with_utf8_bom(raw);
+        let stream_start = l_start == 0 && progress.is_none();
+        let bom = enc == StreamEncoding::Auto && stream_start && starts_with_utf8_bom(raw);
         let auto_slice = if bom { &raw[3..] } else { raw };
         let decoded: Cow<'_, str> = match enc {
             StreamEncoding::Auto if let Ok(s) = std::str::from_utf8(auto_slice) => Cow::Borrowed(s),
@@ -117,27 +115,34 @@ impl<'a> LineScanCtx<'a> {
                 decode_gb18030_into(raw, &mut self.gb_scratch);
                 Cow::Borrowed(self.gb_scratch.as_str())
             }
-            _ => Cow::Owned(decode_bytes_with_fallback(raw, enc, l_start == 0, fallback)),
+            _ => Cow::Owned(decode_bytes_with_fallback(raw, enc, stream_start, fallback)),
         };
         let body = strip_line_ending(decoded.as_ref());
-        if body.len() > MAX_REGEX_LINE && body.encode_utf16().count() > MAX_REGEX_LINE {
-            self.long_lines_skipped += 1;
+        if progress.is_some() || exceeds_regex_limit(body) {
+            if !strip || (progress.is_none() && !body.contains('\r')) {
+                self.long_lines_skipped += 1;
+                return self.selection.should_stop_early();
+            }
+            let mut line = progress.unwrap_or_else(|| {
+                ProgressLine::new(
+                    self.selection.decode_spec(),
+                    l_start,
+                    self.selection.start,
+                    self.ansi_state,
+                )
+            });
+            if line.write(raw, &decoded)
+                && let Some(ansi) = line.finish(l_start, &mut self.selection)
+            {
+                self.ansi_state = ansi;
+                self.ansi_offset = Some(l_end);
+            } else {
+                self.long_lines_skipped += 1;
+            }
             return self.selection.should_stop_early();
         }
-        let (mut st, mut an, mut used_ansi) = (false, AnsiState::default(), false);
-        if self.selection.params.strip_ansi {
-            let has_ansi_prefix = self.first_ansi_offset.is_some_and(|off| l_end > off);
-            if has_ansi_prefix {
-                if self.ansi_offset != Some(l_start) {
-                    self.ansi_state = ansi_state_at_with_fallback_encoding(
-                        self.channel,
-                        l_start,
-                        fallback,
-                        self.selection.encoding,
-                    );
-                }
-                (an, st) = (self.ansi_state, true);
-            }
+        let (mut st, an, mut used_ansi) = (has_ansi_prefix, self.ansi_state, false);
+        if strip {
             if has_terminal_cursor_control(decoded.as_ref())
                 && !decoded.contains('\0')
                 && detect_binary_decoded_text(decoded.as_ref()).is_none()
@@ -165,221 +170,14 @@ impl<'a> LineScanCtx<'a> {
         } else {
             body
         };
-        let re = self.selection.params.filter_regex.as_ref();
-        let matched = re.is_none_or(|r| r.is_match(target));
-        if l_end <= self.selection.start {
-            if matched {
-                self.selection.trailing = self.selection.context;
-            } else if self.selection.trailing > 0 {
-                self.selection.trailing -= 1;
-            }
+        if used_ansi && exceeds_regex_limit(target) {
+            self.long_lines_skipped += 1;
+            return self.selection.should_stop_early();
+        }
+        let Some(matched) = self.selection.match_line(target, l_end) else {
             return false;
-        }
-        self.push(raw, l_start, l_end, matched, st, an)
-    }
-
-    /// Block-level SIMD regex fast path over complete LF-terminated bytes.
-    fn try_scan_block_fast(
-        &mut self,
-        complete: &[u8],
-        block_base: u64,
-        re: &Regex,
-        pf: &BlockPrefilter,
-    ) -> Option<(usize, bool)> {
-        let complete_len = complete.len();
-        let block_end = block_base + complete_len as u64;
-        if !no_overlong_lines(complete) {
-            return None;
-        }
-        let ansi_free = !self.selection.params.strip_ansi
-            || self.first_ansi_offset.is_none_or(|off| block_end <= off);
-
-        match self.selection.encoding {
-            StreamEncoding::Auto => {
-                let block_str = std::str::from_utf8(complete).ok()?;
-                if self.selection.params.strip_ansi && has_terminal_cursor_control(block_str) {
-                    return None;
-                }
-                if ansi_free {
-                    let prefilter = pf.pick_for_bytes(complete)?;
-                    return self.scan_utf8_block(complete, None, block_base, re, prefilter);
-                }
-                if !self.ensure_normal_ansi_at(block_base)
-                    || !strip_ansi_block_line_aligned(block_str, &mut self.ansi_block_buf)
-                {
-                    return None;
-                }
-                let stripped = std::mem::take(&mut self.ansi_block_buf);
-                let res = pf.pick_for_bytes(stripped.as_bytes()).and_then(|pf_re| {
-                    self.scan_utf8_block(complete, Some(stripped.as_str()), block_base, re, pf_re)
-                });
-                self.ansi_block_buf = stripped;
-                res
-            }
-            StreamEncoding::Gb18030 => {
-                if !ansi_free && !self.ensure_normal_ansi_at(block_base) {
-                    return None;
-                }
-                decode_gb18030_into(complete, &mut self.gb_block_decoded);
-                if self.selection.params.strip_ansi
-                    && has_terminal_cursor_control(&self.gb_block_decoded)
-                {
-                    return None;
-                }
-                let search_text = if ansi_free {
-                    self.gb_block_decoded.as_str()
-                } else {
-                    if !strip_ansi_block_line_aligned(
-                        &self.gb_block_decoded,
-                        &mut self.ansi_block_buf,
-                    ) {
-                        return None;
-                    }
-                    self.ansi_block_buf.as_str()
-                };
-                let prefilter = pf.pick_for_bytes(search_text.as_bytes())?;
-                if prefilter.is_match(search_text) {
-                    return None;
-                }
-                push_tail_context_lines(
-                    &mut self.selection.preceding,
-                    complete,
-                    block_base,
-                    0,
-                    complete_len,
-                    !ansi_free,
-                );
-                self.finish_block_ansi(block_end);
-                Some((complete_len, false))
-            }
-            StreamEncoding::Utf16Le => None,
-        }
-    }
-
-    fn finish_block_ansi(&mut self, offset: u64) {
-        if self.selection.params.strip_ansi {
-            self.ansi_state = AnsiState::default();
-            self.ansi_offset = Some(offset);
-        }
-    }
-
-    fn ensure_normal_ansi_at(&mut self, block_base: u64) -> bool {
-        if self.ansi_offset != Some(block_base) {
-            self.ansi_state = ansi_state_at_with_fallback_encoding(
-                self.channel,
-                block_base,
-                self.selection.fallback,
-                self.selection.encoding,
-            );
-            self.ansi_offset = Some(block_base);
-        }
-        self.ansi_state.is_normal()
-    }
-
-    fn flush_block_gap(
-        &mut self,
-        complete: &[u8],
-        block_base: u64,
-        emitted: &mut usize,
-        until: usize,
-        strip_ansi: bool,
-    ) -> bool {
-        while self.selection.trailing > 0 && *emitted < until {
-            let t_end = memchr::memchr(b'\n', &complete[*emitted..until])
-                .map_or(until, |r| *emitted + r + 1);
-            let stopped = self.push(
-                &complete[*emitted..t_end],
-                block_base + *emitted as u64,
-                block_base + t_end as u64,
-                false,
-                strip_ansi,
-                AnsiState::default(),
-            );
-            *emitted = t_end;
-            if stopped {
-                self.finish_block_ansi(block_base + *emitted as u64);
-                return true;
-            }
-        }
-        push_tail_context_lines(
-            &mut self.selection.preceding,
-            complete,
-            block_base,
-            *emitted,
-            until,
-            strip_ansi,
-        );
-        false
-    }
-
-    fn scan_utf8_block(
-        &mut self,
-        complete: &[u8],
-        stripped: Option<&str>,
-        block_base: u64,
-        re: &Regex,
-        prefilter: &Regex,
-    ) -> Option<(usize, bool)> {
-        let complete_len = complete.len();
-        let strip_ansi = stripped.is_some();
-        let search_str = match stripped {
-            Some(s) => s,
-            None => std::str::from_utf8(complete).ok()?,
         };
-        let search_bytes = search_str.as_bytes();
-        let search_len = search_bytes.len();
-        let (mut search_pos, mut mapped_s, mut mapped_r, mut emitted) = (0, 0, 0, 0);
-
-        while search_pos < search_len
-            && let Some(m) = prefilter.find_at(search_str, search_pos)
-        {
-            if m.start() >= search_len {
-                break;
-            }
-            let s_start = memchr::memrchr(b'\n', &search_bytes[..m.start()]).map_or(0, |i| i + 1);
-            let s_end = memchr::memchr(b'\n', &search_bytes[m.start()..])
-                .map_or(search_len, |r| m.start() + r + 1);
-            search_pos = s_end;
-            if !re.is_match(strip_line_ending(&search_str[s_start..s_end])) {
-                continue;
-            }
-            let (l_rel_start, l_rel_end) = if strip_ansi {
-                let skip = memchr::memchr_iter(b'\n', &search_bytes[mapped_s..s_start]).count();
-                if skip > 0 {
-                    mapped_r +=
-                        memchr::memchr_iter(b'\n', &complete[mapped_r..]).nth(skip - 1)? + 1;
-                }
-                let r_end = memchr::memchr(b'\n', &complete[mapped_r..])
-                    .map_or(complete_len, |r| mapped_r + r + 1);
-                let pair = (mapped_r, r_end);
-                (mapped_s, mapped_r) = (s_end, r_end);
-                pair
-            } else {
-                (s_start, s_end)
-            };
-
-            if self.flush_block_gap(complete, block_base, &mut emitted, l_rel_start, strip_ansi) {
-                return Some((emitted, true));
-            }
-            let stopped = self.push(
-                &complete[l_rel_start..l_rel_end],
-                block_base + l_rel_start as u64,
-                block_base + l_rel_end as u64,
-                true,
-                strip_ansi,
-                AnsiState::default(),
-            );
-            emitted = l_rel_end;
-            if stopped {
-                self.finish_block_ansi(block_base + emitted as u64);
-                return Some((emitted, true));
-            }
-        }
-        if self.flush_block_gap(complete, block_base, &mut emitted, complete_len, strip_ansi) {
-            return Some((emitted, true));
-        }
-        self.finish_block_ansi(block_base + complete_len as u64);
-        Some((complete_len, false))
+        self.push(raw, l_start, l_end, matched, st, an)
     }
 }
 
@@ -393,7 +191,7 @@ pub fn select_log_lines_with_snapshot(
     channel: &OutputChannel,
     params: &LineSelectParams,
 ) -> (LineSelectResult, Option<TailSelectionSnapshot>) {
-    select_log_lines_inner(channel, params, legacy_fallback_encoding(), true)
+    select_log_lines_inner(channel, params, legacy_fallback_encoding(), 0, true)
 }
 
 pub fn select_log_lines_with_fallback(
@@ -401,13 +199,24 @@ pub fn select_log_lines_with_fallback(
     params: &LineSelectParams,
     fallback: &'static Encoding,
 ) -> LineSelectResult {
-    select_log_lines_inner(channel, params, fallback, false).0
+    select_log_lines_inner(channel, params, fallback, 0, false).0
+}
+
+/// Resume a forward page at a visible UTF-8 byte boundary relative to `params.offset`.
+pub(crate) fn select_log_lines_from(
+    channel: &OutputChannel,
+    params: &LineSelectParams,
+    visible_offset: usize,
+) -> LineSelectResult {
+    let fallback = legacy_fallback_encoding();
+    select_log_lines_inner(channel, params, fallback, visible_offset, false).0
 }
 
 fn select_log_lines_inner(
     channel: &OutputChannel,
     params: &LineSelectParams,
     fallback: &'static Encoding,
+    visible_offset: usize,
     capture_snapshot: bool,
 ) -> (LineSelectResult, Option<TailSelectionSnapshot>) {
     let limit = params
@@ -434,7 +243,7 @@ fn select_log_lines_inner(
     let is_eof = finished && end == total_bytes;
 
     let start = match params.tail_lines {
-        Some(n) => find_tail_lines_start(&mut reader, end, n, wide),
+        Some(n) => find_tail_lines_start(&mut reader, end, n, wide, 0),
         None => params.offset.unwrap_or(0),
     };
     if params.strip_ansi && total_bytes > 0 && start < end {
@@ -456,6 +265,7 @@ fn select_log_lines_inner(
                 text: format_binary_placeholder(total_bytes, report),
                 offset: params.offset.unwrap_or(0).min(total_bytes),
                 next_offset: total_bytes,
+                next_visible_offset: None,
                 match_count: 0,
                 selection_truncated: true,
                 long_lines_skipped: 0,
@@ -480,7 +290,11 @@ fn select_log_lines_inner(
         }
     }
     let scan_start = if context > 0 && start > 0 && start < end && params.tail_lines.is_none() {
-        find_tail_lines_start(&mut reader, start, context + 1, wide)
+        // A random cursor must not walk an arbitrarily long newline-free prefix for context.
+        let lookback = (context + 1).saturating_mul(MAX_RAW_LINE_BYTES) as u64;
+        let aligned = start - start % unit as u64;
+        let floor = aligned.saturating_sub(lookback);
+        find_tail_lines_start(&mut reader, start, context + 1, wide, floor)
     } else {
         start
     };
@@ -490,6 +304,12 @@ fn select_log_lines_inner(
     } else {
         (scan_start, scan_start, false)
     };
+    if skipping && params.strip_ansi && scan_start < end {
+        // No LF within the rewind limit. Only replay that bounded prefix to recover
+        // progress frames and ANSI state at the requested offset.
+        cursor = line_start;
+        skipping = false;
+    }
 
     let block_prefilter = params
         .filter_regex
@@ -507,10 +327,12 @@ fn select_log_lines_inner(
             context,
             max_matches,
             start,
+            visible_offset,
             aligned_start: start,
             output: VecDeque::new(),
             retained: VecDeque::new(),
-            kept_lines: (capture_snapshot && from_end).then(VecDeque::new),
+            kept_lines: capture_snapshot.then(VecDeque::new),
+            kept_matches: Vec::new(),
             preceding: PrecedingRing::new(context),
             match_starts: VecDeque::new(),
             bytes: 0,
@@ -533,11 +355,10 @@ fn select_log_lines_inner(
         ansi_block_buf: String::new(),
         gb_scratch: String::new(),
         gb_block_decoded: String::new(),
-        forward_kept: (capture_snapshot && !from_end).then(Vec::new),
     };
 
-    let max_raw_line = 4 * MAX_REGEX_LINE + 8;
     let mut line_buf: Vec<u8> = Vec::new();
+    let mut progress = None;
     let mut line_raw_len = 0usize;
     let mut stop_early = false;
     let chunk_cap = (end.saturating_sub(cursor) as usize).clamp(1, SCAN_CHUNK_BYTES);
@@ -587,11 +408,13 @@ fn select_log_lines_inner(
             line_raw_len += seg.len();
             cursor += seg.len() as u64;
             pos = next;
-            if line_raw_len > max_raw_line {
+            if !skipping
+                && (lf.is_none() || !line_buf.is_empty())
+                && !ctx.buffer_segment(&mut line_buf, seg, line_start, &mut progress)
+            {
                 skipping = true;
                 line_buf.clear();
-            } else if !skipping && !(lf.is_some() && line_buf.is_empty()) {
-                line_buf.extend_from_slice(seg);
+                progress = None;
             }
             if lf.is_some() {
                 let (l_start, l_end, was_skipping) = (line_start, cursor, skipping);
@@ -601,7 +424,7 @@ fn select_log_lines_inner(
                 } else {
                     &line_buf
                 };
-                stop_early = ctx.emit_line(slice, l_start, l_end, was_skipping);
+                stop_early = ctx.emit_line(slice, l_start, l_end, was_skipping, progress.take());
                 line_buf.clear();
                 if stop_early {
                     break 'scan;
@@ -616,17 +439,16 @@ fn select_log_lines_inner(
     if !stop_early && is_eof && cursor == total_bytes && line_raw_len > 0 {
         let (l_start, l_end, was_skipping) = (line_start, cursor, skipping);
         line_start = l_end;
-        let _ = ctx.emit_line(&line_buf, l_start, l_end, was_skipping);
+        let _ = ctx.emit_line(&line_buf, l_start, l_end, was_skipping, progress);
         line_buf.clear();
     }
 
     let LineScanCtx {
         selection: sel,
-        forward_kept,
         long_lines_skipped,
         ..
     } = ctx;
-    let next = sel.resume_at.unwrap_or_else(|| {
+    let next = sel.resume_at.map(|cursor| cursor.raw).unwrap_or_else(|| {
         sel.limited_match_start
             .map_or(line_start, |lim| sel.last_end.unwrap_or(0).max(lim))
     });
@@ -658,6 +480,7 @@ fn select_log_lines_inner(
         text,
         offset,
         next_offset: offset.max(next),
+        next_visible_offset: sel.resume_at.and_then(|cursor| cursor.visible),
         match_count,
         selection_truncated,
         long_lines_skipped,
@@ -665,13 +488,9 @@ fn select_log_lines_inner(
         spill_error: reader.into_error(),
     };
     let snapshot = capture_snapshot.then(|| {
-        let (kept_lines, kept_matches) = match sel.kept_lines {
-            Some(kept) => (kept.into_iter().collect(), Vec::new()),
-            None => forward_kept.unwrap_or_default().into_iter().unzip(),
-        };
         TailSelectionSnapshot::new(
-            kept_lines,
-            kept_matches,
+            sel.kept_lines.unwrap_or_default().into(),
+            sel.kept_matches,
             SnapshotMeta {
                 base: LineSelectResult {
                     text: String::new(),

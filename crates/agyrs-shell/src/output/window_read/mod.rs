@@ -3,6 +3,7 @@
 
 mod decoders;
 mod preview;
+mod rendered;
 
 pub use preview::preview_head_and_tail;
 
@@ -10,6 +11,7 @@ use crate::output::ansi::{AnsiMode, AnsiState, scan_ansi};
 use crate::output::channel::OutputChannel;
 use crate::output::encoding::{StreamEncoding, legacy_fallback_encoding};
 use crate::output::line_scan::RawReader;
+use crate::output::log_lines_fast::DecodeSpec;
 use crate::output::sanitize::{
     BINARY_PROBE_BYTES, detect_binary_decoded_text, detect_binary_stream, format_binary_placeholder,
 };
@@ -28,6 +30,8 @@ pub struct WindowPage {
     pub text: String,
     pub offset: u64,
     pub next_offset: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_visible_offset: Option<usize>,
     pub total_bytes: u64,
     pub readable_bytes: u64,
     pub truncated: bool,
@@ -271,6 +275,7 @@ pub fn read_window_with_raw(
         text: raw_page.text,
         offset: raw_page.offset,
         next_offset: raw_page.next_offset,
+        next_visible_offset: None,
         total_bytes,
         readable_bytes,
         truncated,
@@ -314,7 +319,7 @@ pub fn read_window_with_encoding(
         offset,
         max_bytes,
         from_tail,
-        strip_ansi,
+        RenderMode::Window { strip_ansi },
         legacy_fallback_encoding(),
         encoding_override,
     )
@@ -330,7 +335,37 @@ pub fn read_window_with_fallback(
     fallback: &'static Encoding,
 ) -> WindowPage {
     read_window_with_fallback_encoding(
-        channel, offset, max_bytes, from_tail, strip_ansi, fallback, None,
+        channel,
+        offset,
+        max_bytes,
+        from_tail,
+        RenderMode::Window { strip_ansi },
+        fallback,
+        None,
+    )
+}
+
+enum RenderMode {
+    Window { strip_ansi: bool },
+    ForwardLog { visible_offset: usize },
+}
+
+/// Only forward log reads can replay a cursor inside a rendered line.
+pub(crate) fn read_rendered_log_window(
+    channel: &OutputChannel,
+    offset: u64,
+    max_bytes: usize,
+    encoding: Option<StreamEncoding>,
+    visible_offset: usize,
+) -> WindowPage {
+    read_window_with_fallback_encoding(
+        channel,
+        Some(offset),
+        max_bytes,
+        false,
+        RenderMode::ForwardLog { visible_offset },
+        legacy_fallback_encoding(),
+        encoding,
     )
 }
 
@@ -339,10 +374,11 @@ fn read_window_with_fallback_encoding(
     offset: Option<u64>,
     max_bytes: usize,
     from_tail: bool,
-    strip_ansi: bool,
+    mode: RenderMode,
     fallback: &'static Encoding,
     encoding_override: Option<StreamEncoding>,
 ) -> WindowPage {
+    let strip_ansi = !matches!(mode, RenderMode::Window { strip_ansi: false });
     let encoding = encoding_override.unwrap_or_else(|| channel.encoding());
     let total_bytes = channel.total_bytes();
     if strip_ansi
@@ -358,6 +394,7 @@ fn read_window_with_fallback_encoding(
             text: format_binary_placeholder(total_bytes, report),
             offset: 0,
             next_offset: total_bytes,
+            next_visible_offset: None,
             total_bytes,
             readable_bytes,
             truncated: true,
@@ -381,6 +418,7 @@ fn read_window_with_fallback_encoding(
             text: format_binary_placeholder(total_bytes, report),
             offset: raw_page.offset,
             next_offset: raw_page.next_offset,
+            next_visible_offset: None,
             total_bytes,
             readable_bytes,
             truncated: true,
@@ -388,31 +426,42 @@ fn read_window_with_fallback_encoding(
             spill_error,
         };
     }
-    let text = if strip_ansi && !raw_page.text.is_empty() {
-        let mut state = if encoding == channel.encoding()
-            && channel
-                .first_ansi_offset()
-                .is_none_or(|first| raw_page.next_offset <= first)
-        {
-            AnsiState::default()
-        } else {
-            ansi_state_at_with_fallback_encoding(channel, raw_page.offset, fallback, encoding)
-        };
-        render_terminal_line_streaming(&raw_page.text, &mut state).into_owned()
-    } else {
-        raw_page.text
-    };
-    let truncated = raw_page.offset > 0 || raw_page.next_offset < total_bytes || log_truncated;
-    WindowPage {
-        text,
+    let mut page = WindowPage {
+        text: raw_page.text,
         offset: raw_page.offset,
         next_offset: raw_page.next_offset,
+        next_visible_offset: None,
         total_bytes,
         readable_bytes,
-        truncated,
+        truncated: raw_page.offset > 0 || raw_page.next_offset < total_bytes || log_truncated,
         log_truncated,
         spill_error,
+    };
+    if strip_ansi && !page.text.is_empty() {
+        let mut state =
+            ansi_state_at_with_fallback_encoding(channel, page.offset, fallback, encoding);
+        if let RenderMode::ForwardLog { visible_offset } = mode
+            && channel.may_have_cursor_edits(encoding)
+            && let Some(raw) = raw_bytes
+            && rendered::render_page(
+                channel,
+                &mut page,
+                raw,
+                DecodeSpec {
+                    encoding,
+                    fallback,
+                    wide: encoding == StreamEncoding::Utf16Le,
+                },
+                state,
+                max_bytes.clamp(1, OUTPUT_CAP_BYTES),
+                visible_offset,
+            )
+        {
+            return page;
+        }
+        page.text = render_terminal_line_streaming(&page.text, &mut state).into_owned();
     }
+    page
 }
 
 /// Read an aligned head preview directly from the channel's in-memory head without touching disk.

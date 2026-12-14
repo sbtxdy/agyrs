@@ -112,7 +112,7 @@ fn pack_progressive_items(
     None
 }
 
-fn render_skeleton_with_resume(
+pub(super) fn render_symbol_skeleton(
     file: &FileResult,
     w: &Window,
     skeleton: Option<&SkeletonSource>,
@@ -178,24 +178,6 @@ fn render_skeleton_with_resume(
         if fits_caps(&plain, caps) {
             return Some(plain);
         }
-    }
-    None
-}
-
-pub(super) fn render_symbol_skeleton(
-    file: &FileResult,
-    w: &Window,
-    input: usize,
-    skeleton: Option<&SkeletonSource>,
-    header: &str,
-    caps: SkeletonCaps,
-) -> Option<String> {
-    let primary = file.resume_hint(w.start, w.end);
-    if let Some(out) = render_skeleton_with_resume(file, w, skeleton, header, &primary, caps) {
-        return Some(out);
-    }
-    if let Some(compact) = file.compact_encoded_hint(input, w.start, w.end) {
-        return render_skeleton_with_resume(file, w, skeleton, header, &compact, caps);
     }
     None
 }

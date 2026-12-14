@@ -2,7 +2,7 @@
 //! primitives used by `log_lines`.
 
 use crate::output::ansi::{
-    AnsiState, VisibleText, has_ansi_introducer, visible_line_with_byte_map,
+    AnsiState, VisibleText, has_ansi_introducer, scan_ansi, visible_line_with_byte_map,
 };
 pub use crate::output::compact::{LineSelectParams, LineSelectResult, compile_log_pattern};
 use crate::output::encoding::{
@@ -15,19 +15,17 @@ use crate::output::terminal_line::{
     clip_head_utf8_end, clip_tail_utf8_start, has_terminal_cursor_control,
     render_terminal_line_streaming,
 };
-use crate::shared::limits::MAX_REGEX_LINE;
 use encoding_rs::Encoding;
-use regex::{Regex, RegexBuilder};
 use std::collections::VecDeque;
 
 pub(crate) const SCAN_CHUNK_BYTES: usize = 1024 * 1024;
-const OVERLONG_STEP_BYTES: usize = MAX_REGEX_LINE / 2;
 
 pub(crate) fn find_tail_lines_start(
     reader: &mut RawReader<'_>,
     snapshot_end: u64,
     mut lines: usize,
     wide: bool,
+    floor: u64,
 ) -> u64 {
     if lines == 0 || snapshot_end == 0 {
         return snapshot_end;
@@ -36,11 +34,11 @@ pub(crate) fn find_tail_lines_start(
     let mut end = snapshot_end - if wide { snapshot_end % 2 } else { 0 };
     let mut chunk_size: u64 = 16 * 1024;
     let mut raw = Vec::new();
-    while end > 0 {
-        let begin = end.saturating_sub(chunk_size);
+    while end > floor {
+        let begin = end.saturating_sub(chunk_size).max(floor);
         reader.read_into(begin, (end - begin) as usize, &mut raw);
         if raw.len() as u64 != end - begin {
-            return 0;
+            return floor;
         }
         if raw.len() < unit as usize {
             end = begin;
@@ -64,7 +62,7 @@ pub(crate) fn find_tail_lines_start(
         end = begin;
         chunk_size = (chunk_size.saturating_mul(4)).min(256 * 1024);
     }
-    0
+    floor
 }
 
 #[derive(Clone, Copy)]
@@ -74,19 +72,64 @@ pub(crate) struct DecodeSpec {
     pub wide: bool,
 }
 
+impl DecodeSpec {
+    fn byte_at(self, raw: &[u8], text: &str, start: u64, idx: usize) -> u64 {
+        if idx == 0 && start == 0 {
+            if self.wide && starts_with_utf16_bom(raw) {
+                return 2;
+            }
+            if self.encoding == StreamEncoding::Auto && starts_with_utf8_bom(raw) {
+                return 3;
+            }
+        }
+        start
+            + bytes_through_text_with_fallback(
+                raw,
+                text,
+                idx,
+                start == 0,
+                self.encoding,
+                self.fallback,
+            ) as u64
+    }
+
+    /// Align an arbitrary raw offset to the same character in a line or a CR-delimited block.
+    pub(super) fn align_at(self, raw: &[u8], text: &str, start: u64, offset: u64) -> (usize, u64) {
+        let byte_at = |idx| self.byte_at(raw, text, start, idx);
+        if offset <= start || offset < byte_at(0) {
+            return (0, start);
+        }
+        let idx = index_at_byte(text, start + raw.len() as u64, offset, &byte_at);
+        (idx, byte_at(idx))
+    }
+}
+
+/// Cursor edits can overwrite earlier cells or insert spaces with no raw byte equivalent.
+/// Keep the raw render origin fixed until its visible UTF-8 suffix has been consumed.
+#[derive(Clone, Copy)]
+pub(super) struct LineCursor {
+    pub raw: u64,
+    pub visible: Option<usize>,
+}
+
+impl LineCursor {
+    fn at(raw: u64) -> Self {
+        Self { raw, visible: None }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct DecodedLine {
     raw: Vec<u8>,
     pub raw_line: String,
     pub visible: VisibleText,
     cursor_rendered: bool,
+    visible_from: usize,
     pub start: u64,
     pub end: u64,
     pub from: usize,
     pub begin: u64,
-    encoding: StreamEncoding,
-    fallback: &'static Encoding,
-    signature: u64,
+    spec: DecodeSpec,
 }
 
 impl DecodedLine {
@@ -100,7 +143,6 @@ impl DecodedLine {
     ) -> Self {
         let encoding = spec.encoding;
         let fallback = spec.fallback;
-        let wide = spec.wide;
         let raw_line = if encoding == StreamEncoding::Auto {
             let slice = if start == 0 && starts_with_utf8_bom(raw_slice) {
                 &raw_slice[3..]
@@ -135,61 +177,39 @@ impl DecodedLine {
         } else {
             (VisibleText::identity(&raw_line), false)
         };
-        let signature = if start == 0 && wide && starts_with_utf16_bom(raw_slice) {
-            2
-        } else if start == 0 && encoding == StreamEncoding::Auto && starts_with_utf8_bom(raw_slice)
-        {
-            3
-        } else {
-            0
-        };
         Self {
             raw: raw_slice.to_vec(),
             raw_line,
             visible,
             cursor_rendered,
+            visible_from: 0,
             start,
             end,
             from: 0,
             begin: start,
-            encoding,
-            fallback,
-            signature,
+            spec,
         }
     }
 
-    pub fn align_to_start(&mut self, sel_start: u64) {
-        self.from = if sel_start > self.start {
-            self.index_at_byte(sel_start)
-        } else {
-            0
-        };
-        self.begin = if sel_start > self.start && sel_start >= self.byte_at(0) {
-            self.byte_at(self.from)
-        } else {
-            self.start
-        };
+    fn align_to_start(&mut self, sel_start: u64, visible_offset: usize, mut ansi: AnsiState) {
+        (self.from, self.begin) =
+            self.spec
+                .align_at(&self.raw, &self.raw_line, self.start, sel_start);
         if self.cursor_rendered && self.from > 0 {
-            let mut st = AnsiState::default();
+            // The decoded line is already bounded by MAX_RAW_LINE_BYTES. Recover even
+            // an OSC opened on a previous line without another read of the channel.
+            scan_ansi(&self.raw_line[..self.from], &mut ansi, |_, _| {});
             self.visible.text =
-                render_terminal_line_streaming(&self.raw_line[self.from..], &mut st).into_owned();
+                render_terminal_line_streaming(&self.raw_line[self.from..], &mut ansi).into_owned();
+        }
+        if self.cursor_rendered && (self.start..self.end).contains(&sel_start) {
+            self.visible_from = self.visible.text.floor_char_boundary(visible_offset);
         }
     }
 
     pub fn byte_at(&self, text_idx: usize) -> u64 {
-        if text_idx == 0 {
-            self.start + self.signature
-        } else {
-            self.start
-                + bytes_through_text_with_fallback(
-                    &self.raw,
-                    &self.raw_line,
-                    text_idx,
-                    self.start == 0,
-                    self.encoding,
-                    self.fallback,
-                ) as u64
-        }
+        self.spec
+            .byte_at(&self.raw, &self.raw_line, self.start, text_idx)
     }
 
     /// Clip this line's head if its span exceeds `limit`, returning `(vis_from, size, head_clipped)`.
@@ -222,17 +242,31 @@ impl DecodedLine {
 
     pub fn forward_byte_span(&self) -> u64 {
         if self.cursor_rendered {
-            self.visible.text.len() as u64
+            (self.visible.text.len() - self.visible_from) as u64
         } else {
             self.end.saturating_sub(self.begin)
         }
     }
 
-    pub fn slice_forward(&self, rem: u64) -> (&str, usize, Option<u64>) {
+    fn is_first_slice(&self) -> bool {
+        // Rendered pages keep their raw origin, including a manual mid-line origin.
+        // Plain pages advance the source cursor, even when only the LF is left.
         if self.cursor_rendered {
-            let to = clip_head_utf8_end(&self.visible.text, rem.min(usize::MAX as u64) as usize);
-            let resume = (to < self.visible.text.len()).then_some(self.end);
-            return (&self.visible.text[..to], to, resume);
+            self.visible_from == 0
+        } else {
+            self.from == 0
+        }
+    }
+
+    pub(super) fn slice_forward(&self, rem: u64) -> (&str, usize, Option<LineCursor>) {
+        if self.cursor_rendered {
+            let rest = &self.visible.text[self.visible_from..];
+            let consumed = clip_head_utf8_end(rest, rem.min(usize::MAX as u64) as usize);
+            let resume = (consumed < rest.len()).then_some(LineCursor {
+                raw: self.begin,
+                visible: Some(self.visible_from + consumed),
+            });
+            return (&rest[..consumed], consumed, resume);
         }
         let to = if self.end.saturating_sub(self.begin) > rem {
             next_char_index(&self.raw_line, self.from).max(self.index_at_byte(self.begin + rem))
@@ -241,8 +275,9 @@ impl DecodedLine {
         };
         let vf = self.visible.visible_at_source(self.from);
         let vt = self.visible.visible_at_source(to);
-        let consumed = self.byte_at(to).saturating_sub(self.begin) as usize;
-        let resume = (to < self.raw_line.len()).then_some(self.byte_at(to));
+        let end = self.byte_at(to);
+        let consumed = end.saturating_sub(self.begin) as usize;
+        let resume = (to < self.raw_line.len()).then_some(LineCursor::at(end));
         (&self.visible.text[vf..vt], consumed, resume)
     }
 
@@ -260,94 +295,13 @@ pub(crate) fn next_char_index(s: &str, idx: usize) -> usize {
     idx + s[idx..].chars().next().map_or(0, char::len_utf8)
 }
 
-pub(crate) struct BlockPrefilter {
-    ml_re: Regex,
-    crlf_re: Option<Regex>,
-    has_dollar: bool,
-}
-
-/// Returns `true` if `pat` contains an inline flag group (e.g. `(?-m)`, `(?i-m)`, `(?m)`)
-/// that explicitly mentions `m` or disables any flag via `-`, which could override `.multi_line(true)`.
-fn has_inline_multiline_or_negated_flag(pat: &str) -> bool {
-    let bytes = pat.as_bytes();
-    let mut i = 0usize;
-    while i + 1 < bytes.len() {
-        if bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'(' && bytes[i + 1] == b'?' {
-            let mut j = i + 2;
-            while j < bytes.len() {
-                match bytes[j] {
-                    b':' | b')' => break,
-                    b'm' | b'-' => return true,
-                    b'i' | b's' | b'U' | b'u' | b'x' | b'R' => j += 1,
-                    _ => break,
-                }
-            }
-        }
-        i += 1;
-    }
-    false
-}
-
-impl BlockPrefilter {
-    pub fn from_regex(re: &Regex) -> Option<Self> {
-        let pat = re.as_str();
-        if pat.contains(r"\A")
-            || pat.contains(r"\z")
-            || pat.contains(r"\Z")
-            || has_inline_multiline_or_negated_flag(pat)
-        {
-            return None;
-        }
-        let ml_re = RegexBuilder::new(pat).multi_line(true).build().ok()?;
-        let has_dollar = pat.contains('$');
-        let crlf_re = if has_dollar && !pat.contains('.') {
-            RegexBuilder::new(pat)
-                .multi_line(true)
-                .crlf(true)
-                .build()
-                .ok()
-        } else {
-            None
-        };
-        Some(Self {
-            ml_re,
-            crlf_re,
-            has_dollar,
-        })
-    }
-
-    pub fn pick_for_bytes(&self, bytes: &[u8]) -> Option<&Regex> {
-        if !self.has_dollar || memchr::memchr(b'\r', bytes).is_none() {
-            Some(&self.ml_re)
-        } else {
-            self.crlf_re.as_ref()
-        }
-    }
-}
-
-/// Sound O(len / 8192) step check proving no `\n`-delimited line in `bytes` exceeds `MAX_REGEX_LINE`.
-/// Any span > `2 * OVERLONG_STEP_BYTES` without `\n` must completely cover at least one aligned window.
-pub(crate) fn no_overlong_lines(bytes: &[u8]) -> bool {
-    let mut pos = 0usize;
-    while pos + OVERLONG_STEP_BYTES <= bytes.len() {
-        if memchr::memchr(b'\n', &bytes[pos..pos + OVERLONG_STEP_BYTES]).is_none() {
-            return false;
-        }
-        pos += OVERLONG_STEP_BYTES;
-    }
-    true
-}
-
 pub(crate) struct PendingLine {
     pub raw: Vec<u8>,
     pub start: u64,
     pub end: u64,
     pub ansi_before: AnsiState,
     pub strip_ansi_line: bool,
+    rendered: Option<DecodedLine>,
 }
 
 /// Fixed-capacity ring reusing slot buffers so non-matching lines with `context_lines > 0`
@@ -368,6 +322,7 @@ impl PrecedingRing {
                 end: 0,
                 ansi_before: AnsiState::default(),
                 strip_ansi_line: false,
+                rendered: None,
             });
         }
         Self {
@@ -390,17 +345,10 @@ impl PrecedingRing {
         (self.len > 0).then(|| &self.slots[self.head])
     }
 
-    pub fn push(
-        &mut self,
-        raw: &[u8],
-        start: u64,
-        end: u64,
-        ansi_before: AnsiState,
-        strip_ansi_line: bool,
-    ) {
+    fn next_slot(&mut self) -> Option<&mut PendingLine> {
         let cap = self.slots.len();
         if cap == 0 {
-            return;
+            return None;
         }
         let idx = if self.len < cap {
             let i = (self.head + self.len) % cap;
@@ -411,7 +359,21 @@ impl PrecedingRing {
             self.head = (self.head + 1) % cap;
             i
         };
-        let slot = &mut self.slots[idx];
+        Some(&mut self.slots[idx])
+    }
+
+    pub fn push(
+        &mut self,
+        raw: &[u8],
+        start: u64,
+        end: u64,
+        ansi_before: AnsiState,
+        strip_ansi_line: bool,
+    ) {
+        let Some(slot) = self.next_slot() else {
+            return;
+        };
+        slot.rendered = None;
         slot.raw.clear();
         slot.raw.extend_from_slice(raw);
         slot.start = start;
@@ -481,10 +443,12 @@ pub(super) struct SelectionState<'a> {
     pub(super) context: usize,
     pub(super) max_matches: usize,
     pub(super) start: u64,
+    pub(super) visible_offset: usize,
     pub(super) aligned_start: u64,
     pub(super) output: VecDeque<String>,
     pub(super) retained: VecDeque<RetainedLine>,
     pub(super) kept_lines: Option<VecDeque<DecodedLine>>,
+    pub(super) kept_matches: Vec<bool>,
     pub(super) preceding: PrecedingRing,
     pub(super) match_starts: VecDeque<u64>,
     pub(super) bytes: usize,
@@ -492,7 +456,7 @@ pub(super) struct SelectionState<'a> {
     pub(super) trailing: usize,
     pub(super) last_end: Option<u64>,
     pub(super) clipped: bool,
-    pub(super) resume_at: Option<u64>,
+    pub(super) resume_at: Option<LineCursor>,
     pub(super) limited_match_start: Option<u64>,
 }
 
@@ -514,7 +478,7 @@ impl<'a> SelectionState<'a> {
                 || (self.limited_match_start.is_some() && self.trailing == 0))
     }
 
-    fn decode_spec(&self) -> DecodeSpec {
+    pub(super) fn decode_spec(&self) -> DecodeSpec {
         DecodeSpec {
             encoding: self.encoding,
             fallback: self.fallback,
@@ -524,6 +488,9 @@ impl<'a> SelectionState<'a> {
 
     fn materialize_pending(&self, idx: usize) -> DecodedLine {
         let p = self.preceding.get(idx);
+        if let Some(line) = &p.rendered {
+            return line.clone();
+        }
         let mut line = DecodedLine::from_raw(
             &p.raw,
             p.start,
@@ -532,11 +499,11 @@ impl<'a> SelectionState<'a> {
             p.strip_ansi_line,
             p.ansi_before,
         );
-        line.align_to_start(self.start);
+        line.align_to_start(self.start, self.visible_offset, p.ansi_before);
         line
     }
 
-    fn append_line(&mut self, line: &DecodedLine) -> bool {
+    fn append_line(&mut self, line: &DecodedLine, matched: bool) -> bool {
         if self.last_end.is_some_and(|le| line.end <= le) {
             return false;
         }
@@ -571,7 +538,7 @@ impl<'a> SelectionState<'a> {
                 && (self.bytes >= self.limit
                     || span > self.limit.saturating_sub(self.bytes) as u64))
         {
-            self.resume_at.get_or_insert(begin);
+            self.resume_at.get_or_insert(LineCursor::at(begin));
             self.clipped = true;
             return false;
         }
@@ -584,6 +551,10 @@ impl<'a> SelectionState<'a> {
             self.clipped = true;
         }
         self.output.push_back(slice.to_string());
+        if let Some(kept) = &mut self.kept_lines {
+            kept.push_back(line.clone());
+            self.kept_matches.push(matched);
+        }
         self.bytes += consumed;
         true
     }
@@ -597,7 +568,7 @@ impl<'a> SelectionState<'a> {
                 continue;
             }
             let prev = self.materialize_pending(i);
-            self.append_line(&prev);
+            self.append_line(&prev, false);
         }
     }
 
@@ -611,23 +582,63 @@ impl<'a> SelectionState<'a> {
         ansi_before: AnsiState,
     ) {
         let crosses_start = l_start < self.start && l_end > self.start;
-        if !matched && self.trailing == 0 && !crosses_start {
-            if self.context > 0 {
-                self.preceding
-                    .push(raw_slice, l_start, l_end, ansi_before, strip_ansi_line);
-            }
-            return;
+        if matched || self.trailing > 0 || crosses_start {
+            let mut line = DecodedLine::from_raw(
+                raw_slice,
+                l_start,
+                l_end,
+                self.decode_spec(),
+                strip_ansi_line,
+                ansi_before,
+            );
+            line.align_to_start(self.start, self.visible_offset, ansi_before);
+            self.collect_line(&line, matched);
         }
+        if self.context > 0 {
+            self.preceding
+                .push(raw_slice, l_start, l_end, ansi_before, strip_ansi_line);
+        }
+    }
 
-        let mut line = DecodedLine::from_raw(
-            raw_slice,
-            l_start,
-            l_end,
-            self.decode_spec(),
-            strip_ansi_line,
-            ansi_before,
-        );
-        line.align_to_start(self.start);
+    /// A streamed progress line retains only the visible frame and its raw cursor range.
+    pub(super) fn collect_progress(
+        &mut self,
+        text: String,
+        start: u64,
+        end: u64,
+        begin: u64,
+        matched: bool,
+    ) {
+        let visible_from = if (start..end).contains(&self.start) {
+            text.floor_char_boundary(self.visible_offset)
+        } else {
+            0
+        };
+        let line = DecodedLine {
+            raw: Vec::new(),
+            raw_line: String::new(),
+            visible: VisibleText {
+                source_len: 0,
+                spans: Vec::new(),
+                text,
+            },
+            cursor_rendered: true,
+            visible_from,
+            start,
+            end,
+            from: 0,
+            begin,
+            spec: self.decode_spec(),
+        };
+        self.collect_line(&line, matched);
+        if let Some(slot) = self.preceding.next_slot() {
+            slot.start = start;
+            slot.end = end;
+            slot.rendered = Some(line);
+        }
+    }
+
+    fn collect_line(&mut self, line: &DecodedLine, matched: bool) {
         if line.start <= self.start {
             self.aligned_start = line.begin;
         }
@@ -649,12 +660,13 @@ impl<'a> SelectionState<'a> {
                     }
                 }
                 self.flush_preceding();
-                self.append_line(&line);
+                self.append_line(line, true);
                 self.trailing = self.context;
             } else if self.params.filter_regex.is_none() || self.match_count < self.max_matches {
                 self.flush_preceding();
-                if self.append_line(&line) {
-                    self.match_count += 1;
+                let first_slice = line.is_first_slice();
+                if self.append_line(line, first_slice) {
+                    self.match_count += usize::from(first_slice);
                     self.trailing = self.context;
                 }
             } else {
@@ -672,16 +684,10 @@ impl<'a> SelectionState<'a> {
                 }
                 self.clipped = true;
                 self.trailing = 0;
-                return;
             }
         } else if self.trailing > 0 {
-            self.append_line(&line);
+            self.append_line(line, false);
             self.trailing -= 1;
-        }
-
-        if self.context > 0 {
-            self.preceding
-                .push(raw_slice, l_start, l_end, ansi_before, strip_ansi_line);
         }
     }
 }

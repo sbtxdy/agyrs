@@ -351,7 +351,7 @@ fn read_group(
     }
     let source = text
         .as_ref()
-        .filter(|source| source.len() <= history::FILE_CAP)
+        .filter(|source| fp.len <= history::FILE_CAP as u64 && source.len() <= history::FILE_CAP)
         .cloned();
     let skeleton = if keep_skeleton_source && wants_symbols {
         text.zip(symbols).map(|(source, symbols)| SkeletonSource {
@@ -393,12 +393,23 @@ fn execute(
 ) -> Result<ToolOutput, String> {
     validate_existing_dir(cwd, "cwd")?;
     let cwd = canonicalize_best_effort(cwd);
+    let replay_cwd = strip_windows_verbatim(cwd.clone());
+    let scope = render::Scope {
+        cwd: &replay_cwd.to_string_lossy(),
+        explicit_cwd: request.explicit_cwd,
+        encoding: request.encoding.as_ref().map(|(_, label)| label.as_str()),
+        session_id: request
+            .session_id
+            .as_deref()
+            .or_else(|| (session != "default").then_some(session)),
+    };
     if let Some(since) = &request.since_rev {
         let (output, path, rev) = history::compare(
             &request,
             &cwd,
             session,
             since,
+            scope,
             cfg.inline_max_bytes,
             max_chars,
         )?;
@@ -412,7 +423,11 @@ fn execute(
         .slices
         .iter()
         .any(|slice| slice.expected_rev.is_some());
-    for (index, slice) in request.slices.into_iter().enumerate() {
+    let replaying_errors = request
+        .slices
+        .iter()
+        .any(|slice| slice.error_cursor.is_some());
+    for (index, slice) in request.slices.iter().enumerate() {
         let resolved = match resolve_checked_path(&slice.path, &cwd) {
             Ok(path) => path,
             Err(message) => {
@@ -448,23 +463,21 @@ fn execute(
                 offsets: BTreeMap::new(),
                 expected_rev: None,
             });
-        if let Some(rev) = slice.expected_rev {
+        if let Some(rev) = &slice.expected_rev {
             if group
                 .expected_rev
                 .as_ref()
-                .is_some_and(|prior| *prior != rev)
+                .is_some_and(|prior| prior != rev)
             {
                 return Err(format!(
                     "{}: conflicting expected_rev values",
                     group.display
                 ));
             }
-            group.expected_rev = Some(rev);
-        }
-        if slice.start_char > 0 {
+            group.expected_rev = Some(rev.clone());
             group.offsets.insert(index, slice.start_char);
         }
-        group.items.push((index, slice.selector));
+        group.items.push((index, slice.selector.clone()));
     }
     let window_byte_cap = if cfg.spill_enabled {
         cfg.spill_max_chars
@@ -502,8 +515,9 @@ fn execute(
             .collect()
     };
     let mut files = Vec::with_capacity(outcomes.len());
+    let mut paths = Vec::with_capacity(outcomes.len());
     let mut skeletons = Vec::with_capacity(outcomes.len());
-    for (group, outcome) in group_list.iter().zip(outcomes) {
+    for (group, outcome) in group_list.into_iter().zip(outcomes) {
         if let Some(mut file) = outcome.file {
             if let Some(expected) = &group.expected_rev
                 && expected != &file.rev
@@ -516,21 +530,34 @@ fn execute(
             if file.windows.iter().any(|window| window.skip_chars != 0) {
                 return Err(format!("{}: start_char outside line", file.display));
             }
-            if request.dedup && !guarded && file.source.is_some() {
-                let delivered = history::delivered(&cwd, session, &group.path, &file.rev);
+            if request.dedup && !guarded {
+                let delivered = history::delivered(session, &group.path, &file.rev);
                 for window in &mut file.windows {
                     window.unchanged = delivered
                         .iter()
                         .any(|&(start, end)| start <= window.start && window.end <= end);
                 }
             }
-            observed.push((group.path.clone(), file.rev.clone()));
+            paths.push(group.path);
             files.push(file);
             skeletons.push(outcome.skeleton);
         }
         errors.extend(outcome.errors);
     }
-    if files.is_empty() || (guarded && !errors.is_empty()) {
+    if replaying_errors {
+        for (index, slice) in request.slices.iter().enumerate() {
+            if slice.error_cursor.is_some() && !errors.iter().any(|err| err.order == index) {
+                return Err(format!(
+                    "{}: stale cursor: diagnostic no longer applies",
+                    slice.path
+                ));
+            }
+        }
+    }
+    let unexpected_error = errors
+        .iter()
+        .any(|err| request.slices[err.order].error_cursor.is_none());
+    if (files.is_empty() && !replaying_errors) || (guarded && unexpected_error) {
         errors.sort_by_key(|e| e.order);
         let combined = errors
             .into_iter()
@@ -539,121 +566,122 @@ fn execute(
             .join("\n");
         return Err(combined);
     }
-    let render_inline = |chars, bytes| {
-        render::render_with_options(
-            &files,
-            &skeletons,
-            &errors,
-            &input_indices,
-            chars,
-            bytes,
-            request.skeleton_fallback,
-        )
-    };
-    let encoding = request.encoding.as_ref().map(|(_, label)| label.as_str());
-    // A larger response only buys a round trip when it finishes all requested windows.
-    // Both renders use the already captured bytes and revisions.
-    let mut ceiling = cfg.inline_max_bytes;
-    let mut budget = read_soft_bytes.unwrap_or(ceiling).min(ceiling);
-    let (mut page, mut truncated) = render_inline(max_chars, budget);
-    let mut metadata = page.metadata(encoding, request.session_id.as_deref(), truncated);
-    if budget < ceiling {
-        let available = budget.saturating_sub(agyrs_core::continuation::overhead(&metadata));
-        if truncated || agyrs_core::spill::exceeds_wire_budget(&page.text, available) {
-            let (full, partial) = render_inline(max_chars, ceiling);
-            let full_meta = full.metadata(encoding, request.session_id.as_deref(), partial);
-            let room = ceiling.saturating_sub(agyrs_core::continuation::overhead(&full_meta));
-            if !partial
-                && full_meta["complete"] == true
-                && !agyrs_core::spill::exceeds_wire_budget(&full.text, room)
-            {
+    let errors = errors
+        .into_iter()
+        .map(|error| {
+            let slice = &request.slices[error.order];
+            render::PageError::new(error, slice)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let renderer = render::Renderer::new(&files, &skeletons, &errors, &input_indices, scope);
+    let render_inline = |chars, bytes| renderer.render(chars, bytes, request.skeleton_fallback);
+    let hard_limit = cfg.inline_max_bytes;
+    let mut ceiling = read_soft_bytes.unwrap_or(hard_limit).min(hard_limit);
+    let mut page = render_inline(max_chars, ceiling);
+    if ceiling < hard_limit {
+        let room =
+            ceiling.saturating_sub(agyrs_core::continuation::overhead(&page.metadata(scope)));
+        if page.partial() || agyrs_core::spill::exceeds_wire_budget(&page.text, room) {
+            let full = render_inline(max_chars, hard_limit);
+            let available = hard_limit
+                .saturating_sub(agyrs_core::continuation::overhead(&full.metadata(scope)));
+            if !full.partial() && !agyrs_core::spill::exceeds_wire_budget(&full.text, available) {
                 page = full;
-                metadata = full_meta;
-                truncated = false;
-                budget = ceiling;
+                ceiling = hard_limit;
             }
-        }
-        ceiling = budget;
-    }
-    if cfg.spill_enabled {
-        let reduced = budget.saturating_sub(agyrs_core::continuation::overhead(&metadata));
-        if agyrs_core::spill::exceeds_wire_budget(&page.text, reduced) {
-            budget = reduced;
-            (page, truncated) = render_inline(max_chars, budget);
         }
     }
     let mut spill = None;
+    // A validated line-range replay still offers its complete remaining rows.
+    // Avoid spilling a new copy of a long line on every character continuation.
     if cfg.spill_enabled
-        && !guarded
-        && (truncated
-            || files
-                .iter()
-                .any(|file| file.windows.iter().any(Window::was_stopped)))
+        && !replaying_errors
+        && request.slices.iter().all(|slice| slice.start_char == 0)
+        && page.partial()
     {
         let spill_chars = cfg.spill_max_chars.max(1);
-        let spill_bytes = spill_chars
-            .saturating_mul(4)
-            .clamp(cfg.inline_max_bytes, MAX_COLLECT_SPILL_BYTES);
-        let (full, _) = render::render_with_options(
-            &files,
-            &skeletons,
-            &errors,
-            &input_indices,
-            spill_chars,
-            spill_bytes,
-            false,
-        );
+        let full = renderer.render(spill_chars, window_byte_cap, false);
         if full.text != page.text {
             spill = agyrs_core::spill::spill_large_output("read_slices", &cwd, &full.text);
         }
     }
-    for _ in 0..3 {
+    // Refit from the captured windows. A smaller body can leave more pending
+    // selectors, so charge the final cursor again after every render.
+    let mut budget = ceiling;
+    let metadata = loop {
         if let Some(spilled) = &spill {
-            let (mut packed, _) = render_inline(0, 0);
-            packed.text = agyrs_core::spill::pack_spilled_output(
+            let mut packed = None;
+            let text = agyrs_core::spill::pack_spilled_output(
                 max_chars,
                 budget,
                 spilled,
                 |chars, bytes| {
-                    let (rendered, _) = render_inline(
+                    let mut rendered = render_inline(
                         chars,
                         bytes + agyrs_core::budget::MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES,
                     );
-                    packed.pending = rendered.pending;
-                    rendered.text
+                    let body = std::mem::take(&mut rendered.text);
+                    packed = Some(rendered);
+                    body
                 },
             );
-            page = packed;
+            // A footer alone would leave the cursor at the beginning of the page.
+            if let Some(mut rendered) = packed.filter(|body| body.progressed) {
+                rendered.text = text;
+                page = rendered;
+            }
         }
-        metadata = page.metadata(encoding, request.session_id.as_deref(), truncated);
+        let metadata = page.metadata(scope);
         let available = ceiling.saturating_sub(agyrs_core::continuation::overhead(&metadata));
-        if !agyrs_core::spill::exceeds_wire_budget(&page.text, available) {
-            break;
+        if page.progressed && !agyrs_core::spill::exceeds_wire_budget(&page.text, available) {
+            break metadata;
         }
-        if available < 400 {
-            metadata = agyrs_core::continuation::end(false);
-            break;
+        if available <= agyrs_core::budget::MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES + 2
+            || !page.progressed
+        {
+            // A spill footer can displace enough rows to make the cursor itself too large.
+            // Retry at the hard limit without the footer before rejecting the request.
+            if ceiling < hard_limit {
+                ceiling = hard_limit;
+            } else if spill.take().is_none() {
+                let message = if max_chars < agyrs_core::limits::MIN_SLICE_MAX_CHARS {
+                    "raise budget"
+                } else {
+                    "cursor budget exceeded. Use fewer slices or more bytes."
+                };
+                return Err(message.into());
+            }
+            budget = ceiling;
+        } else {
+            budget = available;
         }
-        budget = available.saturating_sub(32);
-        (page, truncated) = render_inline(max_chars, budget);
-    }
-    for (file, (path, rev)) in files.iter().zip(observed.iter()) {
-        if let Some(source) = &file.source {
-            let ranges = file
-                .windows
-                .iter()
-                .filter(|window| {
-                    !truncated
-                        && spill.is_none()
-                        && window.start_char == 0
-                        && !window.was_stopped()
-                        && !window.clipped_first
-                        && !window.unchanged
-                })
-                .map(|window| (window.start, window.end))
-                .collect();
-            history::remember(&cwd, session, path, rev, Arc::clone(source), ranges);
+        page = render_inline(max_chars, budget);
+    };
+    for (file, path) in files.into_iter().zip(paths) {
+        // An unfinished window may have shown a prefix. A wholly deferred file
+        // must not acknowledge a new revision on behalf of the hook session.
+        if !file
+            .windows
+            .iter()
+            .any(|window| !window.unchanged && page.observed(window.order))
+        {
+            continue;
         }
+        let ranges = file
+            .windows
+            .iter()
+            .filter(|window| {
+                page.delivered(window.order)
+                    && window.start_char.unwrap_or(0) == 0
+                    && !window.was_stopped()
+                    && !window.clipped_first
+                    && !window.unchanged
+                    && window.start <= window.end
+            })
+            .map(|window| (window.start, window.end))
+            .collect();
+        history::remember(session, &path, &file.rev, file.source, ranges);
+        observed.push((path, file.rev));
     }
     Ok(ToolOutput {
         text: page.text,

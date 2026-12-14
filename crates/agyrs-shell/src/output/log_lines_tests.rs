@@ -1,4 +1,5 @@
 use super::*;
+use crate::shared::limits::MAX_REGEX_LINE;
 
 fn read_forward(channel: &OutputChannel, cursor: u64) -> LineSelectResult {
     select_log_lines(
@@ -546,7 +547,7 @@ fn block_prefilter_handles_overlong_lines_bare_cr_case_insensitive_and_cross_chu
     ] {
         let re = compile_log_pattern(pat, false).unwrap();
         assert!(
-            crate::output::log_lines_fast::BlockPrefilter::from_regex(&re).is_none(),
+            super::BlockPrefilter::from_regex(&re).is_none(),
             "inline -m flag pattern {pat} must bypass block prefilter"
         );
         let res = select_log_lines(
@@ -591,6 +592,372 @@ fn channel_with(bytes: &[u8]) -> OutputChannel {
     ch.push(bytes);
     ch.finish();
     ch
+}
+
+fn collect_rendered_pages(ch: &OutputChannel, mut params: LineSelectParams) -> (String, usize) {
+    let mut position = (params.offset.unwrap_or_default(), 0);
+    let mut text = String::new();
+    let mut matches = 0;
+    while position.0 < ch.total_bytes() {
+        params.offset = Some(position.0);
+        let page = select_log_lines_from(ch, &params, position.1);
+        let next = (
+            page.next_offset,
+            page.next_visible_offset.unwrap_or_default(),
+        );
+        assert!(next > position, "stalled at {position:?}: {page:?}");
+        assert!(page.text.len() <= params.tail_bytes.unwrap().max(4));
+        text.push_str(&page.text);
+        matches += page.match_count;
+        position = next;
+    }
+    assert_eq!(position, (ch.total_bytes(), 0));
+    (text, matches)
+}
+
+#[test]
+fn rendered_pages_preserve_visible_characters_and_line_endings_at_tiny_budgets() {
+    let input = concat!(
+        "ignored\n",
+        "old\rERR中文🚀\r\n",
+        "ERR\x1b[40C!\n",
+        "obsolete\x1b[1GERRx\x08界\x1b[K\n",
+        "old\rERR末尾",
+    );
+    let expected = format!("ERR中文🚀\r\nERR{}!\nERR界\nERR末尾", " ".repeat(40));
+    for encoding in [StreamEncoding::Auto, StreamEncoding::Utf16Le] {
+        let bytes = if encoding == StreamEncoding::Utf16Le {
+            input.encode_utf16().flat_map(u16::to_le_bytes).collect()
+        } else {
+            input.as_bytes().to_vec()
+        };
+        let ch = channel_with(&bytes);
+        let params = LineSelectParams {
+            offset: Some(0),
+            encoding: Some(encoding),
+            filter_regex: Some(compile_log_pattern("^ERR", false).unwrap()),
+            ..Default::default()
+        };
+        let whole = select_log_lines(&ch, &params);
+        assert_eq!(whole.text, expected);
+        assert_eq!(whole.match_count, 4);
+        for budget in [1, 2, 3, 4, 7, 13, 41] {
+            let (text, matches) = collect_rendered_pages(
+                &ch,
+                LineSelectParams {
+                    tail_bytes: Some(budget),
+                    ..params.clone()
+                },
+            );
+            assert_eq!(text, whole.text, "{encoding:?}, budget={budget}");
+            assert_eq!(matches, whole.match_count);
+        }
+    }
+}
+
+#[test]
+fn long_rendered_context_and_snapshot_resume_from_the_same_raw_line() {
+    let prefix = "ignore this line\n";
+    let context = "警告🚀".repeat(2400);
+    let error = "error detail ".repeat(1200);
+    let input =
+        format!("{prefix}old\r{context}\nold\r\x1b[2KERR {error}END\r\nold\rafter\nignored\n");
+    let ch = channel_with(input.as_bytes());
+    let params = LineSelectParams {
+        offset: Some(prefix.len() as u64),
+        filter_regex: Some(compile_log_pattern("^ERR .*END$", false).unwrap()),
+        context_lines: 1,
+        tail_bytes: Some(OUTPUT_CAP_BYTES),
+        ..Default::default()
+    };
+    let (whole, snapshot) = select_log_lines_with_snapshot(&ch, &params);
+    assert_eq!(whole.text, format!("{context}\nERR {error}END\r\nafter\n"));
+    let small = LineSelectParams {
+        tail_bytes: Some(257),
+        ..params
+    };
+    let first = select_log_lines(&ch, &small);
+    assert_eq!(first.next_offset, prefix.len() as u64);
+    assert_eq!(first.next_visible_offset, Some(first.text.len()));
+    assert_eq!(snapshot.unwrap().render_for_tail_bytes(257), first);
+    assert_eq!(collect_rendered_pages(&ch, small), (whole.text, 1));
+}
+
+#[test]
+fn random_utf16_offset_preserves_the_aligned_render_origin_across_pages() {
+    let prefix = "older\nignored\rERR";
+    let input = format!("{prefix}你好🚀\x1b[K\r\n");
+    let bytes: Vec<_> = input.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let ch = channel_with(&bytes);
+    let origin = (prefix.encode_utf16().count() * 2) as u64;
+    let params = LineSelectParams {
+        offset: Some(origin + 1),
+        encoding: Some(StreamEncoding::Utf16Le),
+        tail_bytes: Some(1),
+        ..Default::default()
+    };
+    let first = select_log_lines(&ch, &params);
+    assert_eq!(first.text, "你");
+    assert_eq!(first.offset, origin);
+    assert_eq!(first.next_offset, origin);
+    assert_eq!(first.next_visible_offset, Some("你".len()));
+    let aligned = LineSelectParams {
+        offset: Some(origin),
+        ..params
+    };
+    assert_eq!(collect_rendered_pages(&ch, aligned).0, "你好🚀\r\n");
+}
+
+#[test]
+fn random_progress_offsets_restore_csi_and_osc_before_rendering_the_suffix() {
+    for (prefix, rest) in [
+        ("old\r\x1b[3", "1mERR中\x1b[0m\r\n"),
+        ("old\r\x1b]0;hi", "dden\x07ERR中\r\n"),
+        ("\x1b]0;open\nstill\rhi", "dden\x1b\\ERR中\r\n"),
+    ] {
+        let input = format!("{prefix}{rest}");
+        for encoding in [StreamEncoding::Auto, StreamEncoding::Utf16Le] {
+            let wide = encoding == StreamEncoding::Utf16Le;
+            let (bytes, origin) = if wide {
+                let bytes = input.encode_utf16().flat_map(u16::to_le_bytes).collect();
+                (bytes, prefix.encode_utf16().count() * 2)
+            } else {
+                (input.as_bytes().to_vec(), prefix.len())
+            };
+            let ch = channel_with(&bytes);
+            let params = LineSelectParams {
+                offset: Some(origin as u64 + u64::from(wide)),
+                encoding: Some(encoding),
+                filter_regex: Some(compile_log_pattern("^ERR中$", false).unwrap()),
+                tail_bytes: Some(2),
+                ..Default::default()
+            };
+            let first = select_log_lines(&ch, &params);
+            assert_eq!(first.text, "ER", "{prefix:?} {encoding:?}");
+            assert_eq!(
+                (first.offset, first.next_offset),
+                (origin as u64, origin as u64)
+            );
+            assert_eq!(first.next_visible_offset, Some(2));
+            let aligned = LineSelectParams {
+                offset: Some(first.offset),
+                ..params
+            };
+            assert_eq!(
+                collect_rendered_pages(&ch, aligned),
+                ("ERR中\r\n".into(), 1)
+            );
+        }
+    }
+}
+
+#[test]
+fn plain_match_counts_once_across_body_and_newline_cursors_and_snapshot_refits() {
+    let ch = channel_with(b"ERR 7\nERR 8\n");
+    let params = LineSelectParams {
+        filter_regex: Some(compile_log_pattern("^ERR [78]$", false).unwrap()),
+        offset: Some(0),
+        tail_bytes: Some(5),
+        max_matches: 1,
+        ..Default::default()
+    };
+    let first = select_log_lines(&ch, &params);
+    assert_eq!(first.text, "ERR 7");
+    assert_eq!(first.match_count, 1);
+    assert_eq!(first.next_offset, 5);
+    assert_eq!(first.next_visible_offset, None);
+    let resume = LineSelectParams {
+        offset: Some(first.next_offset),
+        tail_bytes: Some(7),
+        ..params.clone()
+    };
+    let (both, snapshot) = select_log_lines_with_snapshot(&ch, &resume);
+    assert_eq!(both.text, "\nERR 8\n");
+    assert_eq!(both.match_count, 1);
+    let newline = snapshot.unwrap().render_for_tail_bytes(1);
+    assert_eq!(newline.text, "\n");
+    assert_eq!(newline.match_count, 0);
+    assert_eq!(newline.next_offset, 6);
+    for budget in [1, 2, 3, 5] {
+        let small = LineSelectParams {
+            tail_bytes: Some(budget),
+            ..params.clone()
+        };
+        assert_eq!(
+            collect_rendered_pages(&ch, small),
+            ("ERR 7\nERR 8\n".into(), 2)
+        );
+    }
+}
+
+#[test]
+fn dense_progress_is_one_visible_line_for_filter_context_tail_and_snapshot() {
+    let frames = "obsolete\r".repeat(MAX_REGEX_LINE / 9 + 1);
+    let input = format!("{frames}\x1b[32m准备就绪\x1b[0m\r   \r\nERR 7\n");
+    let ch = channel_with(input.as_bytes());
+    let params = LineSelectParams {
+        filter_regex: Some(compile_log_pattern("^ERR 7$|obsolete", false).unwrap()),
+        offset: Some(0),
+        context_lines: 1,
+        ..Default::default()
+    };
+    let (whole, snapshot) = select_log_lines_with_snapshot(&ch, &params);
+    assert_eq!(whole.text, "准备就绪\r\nERR 7\n");
+    assert_eq!(whole.match_count, 1);
+    assert_eq!(whole.long_lines_skipped, 0);
+    assert!(!whole.selection_truncated);
+    let small = LineSelectParams {
+        tail_bytes: Some(5),
+        ..params.clone()
+    };
+    let first = select_log_lines(&ch, &small);
+    assert_eq!(first.next_offset, 0);
+    assert_eq!(first.next_visible_offset, Some("准".len()));
+    assert_eq!(snapshot.unwrap().render_for_tail_bytes(5), first);
+    assert_eq!(collect_rendered_pages(&ch, small), (whole.text, 1));
+
+    let tail = select_log_lines(
+        &ch,
+        &LineSelectParams {
+            tail_lines: Some(2),
+            tail_bytes: Some(10),
+            filter_regex: Some(compile_log_pattern("^准备就绪$", false).unwrap()),
+            ..Default::default()
+        },
+    );
+    assert_eq!(tail.text, "就绪\r\n");
+    assert_eq!(tail.clipped_line_start, Some(0));
+    assert_eq!(tail.match_count, 1);
+    let raw = select_log_lines(
+        &ch,
+        &LineSelectParams {
+            strip_ansi: false,
+            ..params
+        },
+    );
+    assert_eq!(raw.long_lines_skipped, 1);
+    assert!(raw.selection_truncated);
+}
+
+#[test]
+fn spilled_progress_crosses_the_raw_cap_and_resumes_inside_the_last_escape() {
+    let frames = "obsolete\r".repeat(MAX_RAW_LINE_BYTES / 9 + 40);
+    let prefix = format!("{frames}\x1b]0;hi");
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    ch.push(prefix.as_bytes());
+    ch.push(b"dden\x07\x1b[2KERR\x1b[3C");
+    ch.push("完\x1b[K".as_bytes());
+    let params = LineSelectParams {
+        offset: Some(0),
+        filter_regex: Some(compile_log_pattern("^ERR   完$", false).unwrap()),
+        ..Default::default()
+    };
+    let open = select_log_lines(&ch, &params);
+    assert_eq!((open.text.as_str(), open.next_offset), ("", 0));
+    ch.finish();
+    assert!(ch.spill_path().is_some());
+    let whole = select_log_lines(&ch, &params);
+    assert_eq!(whole.text, "ERR   完");
+    assert_eq!(whole.long_lines_skipped, 0);
+    assert_eq!(whole.next_offset, ch.total_bytes());
+    assert_eq!(whole.match_count, 1);
+    let partial = LineSelectParams {
+        offset: Some(prefix.len() as u64),
+        tail_bytes: Some(4),
+        ..params
+    };
+    assert_eq!(collect_rendered_pages(&ch, partial), (whole.text, 1));
+    ch.remove_spill_file();
+}
+
+#[test]
+fn wide_progress_carries_cursor_cells_over_aligned_chunks_and_preserves_crlf() {
+    // The low byte of 不 is 0x0D. Only an aligned CR code unit can end a block.
+    let frames = "ABCDE\r不\r".repeat(MAX_RAW_LINE_BYTES / 16);
+    let input = format!("{frames}不\x1b[1D完\r\n");
+    let bytes: Vec<_> = input.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let ch = OutputChannel::new(StreamEncoding::Utf16Le, true);
+    ch.push(&bytes);
+    ch.finish();
+    let params = LineSelectParams {
+        offset: Some(0),
+        tail_bytes: Some(5),
+        filter_regex: Some(compile_log_pattern("^完BCDE$", false).unwrap()),
+        ..Default::default()
+    };
+    assert_eq!(
+        collect_rendered_pages(&ch, params),
+        ("完BCDE\r\n".into(), 1)
+    );
+    ch.remove_spill_file();
+}
+
+#[test]
+fn cursor_erase_keeps_long_real_text_and_end_anchor_across_progress_pages() {
+    let expected = format!("{}END\r\n", "界".repeat(17_000));
+    for frames in ["old\r".to_owned(), "busy\r".repeat(MAX_REGEX_LINE / 5 + 1)] {
+        let ch = channel_with(format!("{frames}\x1b[2K{expected}").as_bytes());
+        let params = LineSelectParams {
+            offset: Some(0),
+            filter_regex: Some(compile_log_pattern("END$", false).unwrap()),
+            tail_bytes: Some(OUTPUT_CAP_BYTES),
+            ..Default::default()
+        };
+        let whole = select_log_lines(&ch, &params);
+        assert_eq!(whole.match_count, 1);
+        assert_eq!(whole.long_lines_skipped, 0);
+        assert_eq!(whole.text, expected);
+        let pages = LineSelectParams {
+            tail_bytes: Some(32 * 1024),
+            ..params
+        };
+        assert_eq!(collect_rendered_pages(&ch, pages), (whole.text, 1));
+    }
+}
+
+#[test]
+fn cursor_frames_honor_the_utf16_limit_and_report_expanded_overflow() {
+    let params = LineSelectParams {
+        tail_lines: Some(1),
+        tail_bytes: Some(8),
+        filter_regex: Some(compile_log_pattern("END$", false).unwrap()),
+        ..Default::default()
+    };
+    // CSI and SGR bytes are not real columns. A supplementary character costs two units.
+    let exact = format!(
+        "old\r\x1b[2K\x1b[32m{}🚀END\x1b[0m\n",
+        "x".repeat(MAX_REGEX_LINE - 5)
+    );
+    let page = select_log_lines(&channel_with(exact.as_bytes()), &params);
+    assert_eq!(page.text, "🚀END\n");
+    assert_eq!(page.match_count, 1);
+    assert_eq!(page.long_lines_skipped, 0);
+
+    for input in [
+        exact.replace("🚀", "x🚀"),
+        format!("\x1b[999999C{}END\n", "x".repeat(MAX_REGEX_LINE - 10_000)),
+    ] {
+        let page = select_log_lines(&channel_with(input.as_bytes()), &params);
+        assert_eq!(page.long_lines_skipped, 1);
+        assert!(page.selection_truncated);
+        assert_eq!(page.match_count, 0);
+        assert!(page.text.is_empty());
+    }
+}
+
+#[test]
+fn progress_does_not_hide_oversized_frames_or_count_osc_payload_as_redraws() {
+    let huge = "x".repeat(MAX_REGEX_LINE + 1);
+    let hidden = "redraw\r".repeat(MAX_REGEX_LINE / 7 + 1);
+    let input =
+        format!("{huge}\r\nshort\r\x1b[2K{huge}\n{huge}\rshort\n\x1b]0;{hidden}\x07hidden\nOK\n");
+    let ch = channel_with(input.as_bytes());
+    let page = select_log_lines(&ch, &LineSelectParams::default());
+    assert_eq!(page.text, "OK\n");
+    assert_eq!(page.long_lines_skipped, 4);
+    assert!(page.selection_truncated);
+    assert_eq!(page.next_offset, ch.total_bytes());
+    ch.remove_spill_file();
 }
 
 #[test]

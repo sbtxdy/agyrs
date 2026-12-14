@@ -100,6 +100,9 @@ fn read_slices_skeleton_fallback_replaces_oversized_symbol_and_keeps_full_small_
     src.push_str("pub fn compact_beta() -> usize { 77 }\n");
     ws.write("lib.rs", &src);
 
+    let resume_slice = json!({"path":"lib.rs", "expected_rev":agyrs_core::rev::content_rev(&src),
+        "start_line":1, "end_line":63});
+    let resume_hint = format!("[resume slice: {resume_slice}]");
     // 1. Single oversized symbol under tight budget degrades to compact AST signature + resume slice.
     let single = block_on(run_read_slices(
         json!({
@@ -118,9 +121,7 @@ fn read_slices_skeleton_fallback_replaces_oversized_symbol_and_keeps_full_small_
         single.text
     );
     assert!(
-        single
-            .text
-            .contains(r#"[resume slice: {"path":"lib.rs","start_line":1,"end_line":63}]"#),
+        single.text.contains(&resume_hint),
         "expected JSON resume hint in skeleton fallback:\n{}",
         single.text
     );
@@ -148,9 +149,7 @@ fn read_slices_skeleton_fallback_replaces_oversized_symbol_and_keeps_full_small_
         multi.text
     );
     assert!(
-        multi
-            .text
-            .contains(r#"[resume slice: {"path":"lib.rs","start_line":1,"end_line":63}]"#),
+        multi.text.contains(&resume_hint),
         "oversized symbol must carry JSON skeleton resume hint:\n{}",
         multi.text
     );

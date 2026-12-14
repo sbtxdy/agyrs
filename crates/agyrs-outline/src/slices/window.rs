@@ -8,7 +8,7 @@ use std::fmt::Write;
 #[derive(Clone)]
 pub(super) struct SliceMember {
     order: usize,
-    start_char: usize,
+    start_char: Option<usize>,
     is_symbol: bool,
     symbol_span: Option<(usize, usize)>,
     start: usize,
@@ -51,7 +51,8 @@ pub(super) struct Window {
     pub rows: Vec<String>,
     pub unchanged: bool,
     pub clipped_first: bool,
-    pub start_char: usize,
+    /// Guarded windows stay independent on replay, even at a line boundary.
+    pub start_char: Option<usize>,
     pub skip_chars: usize,
     /// Exact Unicode scalar count of the first line (`start`), even when clipped mid-line.
     pub first_line_total_chars: usize,
@@ -217,7 +218,7 @@ pub(super) fn merge_members(members: Vec<SliceMember>, byte_cap: usize) -> Vec<W
             unchanged: false,
             clipped_first: false,
             start_char: member.start_char,
-            skip_chars: member.start_char,
+            skip_chars: member.start_char.unwrap_or_default(),
             first_line_total_chars: 0,
             members: vec![member],
             remaining: byte_cap,
@@ -225,12 +226,12 @@ pub(super) fn merge_members(members: Vec<SliceMember>, byte_cap: usize) -> Vec<W
         })
         .collect();
     // Independent continuations must not split otherwise mergeable windows.
-    ranges.sort_by_key(|r| (r.start_char != 0, r.start));
+    ranges.sort_by_key(|r| (r.start_char.is_some(), r.start));
     let mut merged: Vec<Window> = Vec::new();
     for r in ranges {
         let should_merge = merged.last().is_some_and(|last| {
-            // Offsets belong to individual continuations, including overlapping ranges.
-            if last.start_char != 0 || r.start_char != 0 {
+            // Re-merging resolved symbol ranges could insert unrequested gap lines.
+            if last.start_char.is_some() || r.start_char.is_some() {
                 return false;
             }
             if last.has_symbol() || r.has_symbol() {
@@ -329,7 +330,7 @@ pub(super) fn merge_selectors_with_window_cap(
         };
         members.push(SliceMember {
             order: *index,
-            start_char: offsets.get(index).copied().unwrap_or_default(),
+            start_char: offsets.get(index).copied(),
             is_symbol: matches!(selector, Selector::Symbol { .. }),
             symbol_span: range.symbol_span,
             start: range.start,
