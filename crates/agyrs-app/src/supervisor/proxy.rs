@@ -132,6 +132,7 @@ pub(super) struct ProxyCtx<W> {
     pub(super) last_active_roots: Vec<String>,
     pub(super) last_session_default_root: Option<String>,
     pub(super) last_ambiguous_session_roots: Vec<String>,
+    pub(super) last_checkpoint_sessions: crate::session_helpers::CheckpointSessions,
     pub(super) last_drift_check: Instant,
     pub(super) crash_times: VecDeque<Instant>,
 }
@@ -143,6 +144,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             active_roots: self.last_active_roots.clone(),
             session_default_root: self.last_session_default_root.clone(),
             ambiguous_session_roots: self.last_ambiguous_session_roots.clone(),
+            checkpoint_sessions: self.last_checkpoint_sessions.clone(),
         };
         if payload.is_empty() {
             None
@@ -151,7 +153,14 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         }
     }
 
-    pub(super) fn record_drain_status(&mut self, val: &Value) -> (u64, u64, u64, bool) {
+    pub(super) fn record_drain_status(
+        &mut self,
+        val: &Value,
+    ) -> Result<(u64, u64, u64, bool), Value> {
+        if let Some(snapshot) = val.get("checkpoint_sessions") {
+            self.last_checkpoint_sessions = serde::Deserialize::deserialize(snapshot)
+                .map_err(|err| Value::String(format!("invalid checkpoint_sessions: {err}")))?;
+        }
         if let Some(ws) = extract_root_list(val.get("workspace_roots")) {
             self.last_workspace_roots = ws;
         }
@@ -176,7 +185,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
                 _ => {}
             }
         }
-        (
+        Ok((
             val.get("active_jobs").and_then(Value::as_u64).unwrap_or(0),
             val.get("running_foreground")
                 .and_then(Value::as_u64)
@@ -187,7 +196,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             val.get("has_checkpoints")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
-        )
+        ))
     }
     pub(super) fn host_wire_format(&self) -> WireFormat {
         self.host_format.unwrap_or(WireFormat::Ndjson)
@@ -455,6 +464,7 @@ mod tests {
             last_active_roots: Vec::new(),
             last_session_default_root: None,
             last_ambiguous_session_roots: Vec::new(),
+            last_checkpoint_sessions: Default::default(),
             last_drift_check: Instant::now(),
             crash_times: VecDeque::new(),
         };
@@ -465,8 +475,16 @@ mod tests {
             "workspace_roots": [],
             "active_roots": ["d:/a", "d:/b"],
             "session_default_root": null,
-            "ambiguous_session_roots": ["d:/a", "D:/A", "d:/b"]
-        }));
+            "ambiguous_session_roots": ["d:/a", "D:/A", "d:/b"],
+            "checkpoint_sessions": {"d:/a": ["first", "second"]}
+        }))
+        .unwrap();
+        assert!(
+            ctx.record_drain_status(&json!({
+                "active_roots": [], "checkpoint_sessions": {"d:/a": false}
+            }))
+            .is_err()
+        );
         assert_eq!(
             ctx.cached_restore_roots(),
             Some(RestoreRootsPayload {
@@ -474,6 +492,8 @@ mod tests {
                 active_roots: vec!["d:/a".to_string(), "d:/b".to_string()],
                 session_default_root: None,
                 ambiguous_session_roots: vec!["d:/a".to_string(), "d:/b".to_string()],
+                checkpoint_sessions: [("d:/a".into(), ["first".into(), "second".into()].into())]
+                    .into(),
             })
         );
 
@@ -481,8 +501,10 @@ mod tests {
         ctx.record_drain_status(&json!({
             "workspace_roots": [],
             "active_roots": ["d:/single"],
-            "session_default_root": "d:/single"
-        }));
+            "session_default_root": "d:/single",
+            "checkpoint_sessions": {}
+        }))
+        .unwrap();
         assert_eq!(
             ctx.cached_restore_roots(),
             Some(RestoreRootsPayload {
@@ -490,13 +512,15 @@ mod tests {
                 active_roots: vec!["d:/single".to_string()],
                 session_default_root: Some("d:/single".to_string()),
                 ambiguous_session_roots: Vec::new(),
+                checkpoint_sessions: Default::default(),
             })
         );
 
         // 3. Re-entering ambiguous then receiving notifications/roots/list_changed clears all cached roots.
         ctx.record_drain_status(&json!({
             "ambiguous_session_roots": ["d:/a", "d:/b"]
-        }));
+        }))
+        .unwrap();
         assert_eq!(ctx.last_ambiguous_session_roots.len(), 2);
         let notif =
             json!({"jsonrpc": "2.0", "method": "notifications/roots/list_changed"}).to_string();

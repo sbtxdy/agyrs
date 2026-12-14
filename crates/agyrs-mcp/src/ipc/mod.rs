@@ -43,6 +43,27 @@ pub const STALE_DISCOVERY_GRACE_MS: u64 = 2_000;
 
 pub type OwnedProcessAliveFn = fn(u32, u64, Option<u64>) -> bool;
 
+type ProcessKey = (u32, u64);
+struct HostProcesses {
+    identify: fn(u32) -> Option<ProcessKey>,
+    terminal_peer: fn(ProcessKey, ProcessKey) -> bool,
+}
+static HOST_PROCESS: std::sync::OnceLock<HostProcesses> = std::sync::OnceLock::new();
+
+pub fn register_host_process_identity(
+    identify: fn(u32) -> Option<ProcessKey>,
+    terminal_peer: fn(ProcessKey, ProcessKey) -> bool,
+) {
+    let _ = HOST_PROCESS.set(HostProcesses {
+        identify,
+        terminal_peer,
+    });
+}
+
+fn host_process(pid: u32) -> Option<ProcessKey> {
+    (HOST_PROCESS.get()?.identify)(pid)
+}
+
 static OWNED_PROCESS_ALIVE_HOOK: std::sync::OnceLock<OwnedProcessAliveFn> =
     std::sync::OnceLock::new();
 
@@ -176,6 +197,9 @@ pub struct SessionDiscoveryRecord {
     pub roots: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub roots_verified: bool,
+    /// Checkpoint workspace hashes reserved before a new root becomes routable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_scopes: Vec<String>,
     #[serde(default)]
     pub created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

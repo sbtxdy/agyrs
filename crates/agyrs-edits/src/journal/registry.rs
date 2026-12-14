@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
-pub(crate) const ENV_SESSION_ID: &str = "AGYRS_SESSION_ID";
+use crate::services::WorkspaceSessions;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct CheckpointScope {
@@ -60,8 +60,9 @@ type SessionSlot = OnceLock<Result<Arc<SessionEntry>, String>>;
 
 static SESSIONS: LazyLock<Mutex<HashMap<CheckpointScope, Arc<SessionSlot>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static WORKSPACE_SESSIONS: LazyLock<Mutex<HashMap<String, String>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+// Direct library callers may register a workspace without an MCP connection.
+// Each resident connection owns a separate WorkspaceSessions instead.
+static LOCAL_SESSIONS: LazyLock<WorkspaceSessions> = LazyLock::new(WorkspaceSessions::default);
 
 #[cfg(test)]
 static TEST_WORKSPACES: LazyLock<Mutex<HashMap<PathBuf, String>>> =
@@ -74,34 +75,40 @@ fn workspace_key(canon_root: &Path) -> String {
         .insert(canon_root.to_owned(), key.clone());
     key
 }
-/// Registers the active session ID for a workspace (used when `session_id` and `AGYRS_SESSION_ID` are absent).
+/// Registers a candidate in the default library context. An empty ID clears this root.
 pub fn register_workspace_session(workspace_root: &Path, session_id: &str) {
-    let (_, canon_root) = crate::commit::fs_ops::anchor_workspace_boundary(workspace_root);
-    let ws_key = workspace_key(&canon_root);
-    let trimmed = session_id.trim();
-    let mut guard = WORKSPACE_SESSIONS.lock();
-    if trimmed.is_empty() {
-        guard.remove(&ws_key);
-    } else {
-        guard.insert(ws_key, trimmed.to_owned());
-    }
+    LOCAL_SESSIONS.register_workspace_session(workspace_root, session_id);
+}
+
+pub(crate) fn checked_session_id(root: &Path, explicit: Option<&str>) -> Result<String, String> {
+    LOCAL_SESSIONS.resolve(root, explicit)
 }
 
 pub fn resolve_session_id(canon_root: &Path, explicit_session_id: Option<&str>) -> String {
-    if let Some(explicit) = explicit_session_id.map(str::trim).filter(|s| !s.is_empty()) {
-        return explicit.to_owned();
-    }
-    if let Ok(env_id) = std::env::var(ENV_SESSION_ID) {
-        let trimmed = env_id.trim();
-        if !trimmed.is_empty() {
-            return trimmed.to_owned();
-        }
-    }
-    let ws_key = short_path_hash(canon_root);
-    if let Some(registered) = WORKSPACE_SESSIONS.lock().get(&ws_key).cloned() {
-        return registered;
-    }
-    "default".to_owned()
+    checked_session_id(canon_root, explicit_session_id).unwrap_or_else(|_| "default".to_owned())
+}
+
+pub(crate) fn bind_checkpoint(
+    sessions: Option<&WorkspaceSessions>,
+    batch: &mut crate::types::PreparedBatch,
+) -> Result<String, String> {
+    let root = &batch.checkpoint_root;
+    let explicit = batch.session_id.as_deref();
+    let session = match sessions {
+        Some(sessions) => sessions.resolve(root, explicit)?,
+        None => checked_session_id(root, explicit)?,
+    };
+    let receipt = scope_receipt(root, &session);
+    batch.session_id = Some(session);
+    Ok(receipt)
+}
+
+pub(crate) fn scope_receipt(root: &Path, id: &str) -> String {
+    format!(
+        "[session: {}] [Checkpoint root: {}]",
+        short_str_hash(id),
+        root.display()
+    )
 }
 
 pub(crate) fn resolve_scope(
@@ -146,7 +153,8 @@ pub(crate) fn with_session_for_scope<T>(
     explicit_session_id: Option<&str>,
     f: impl FnOnce(&mut Session) -> Result<T, String>,
 ) -> Result<T, String> {
-    let scope = resolve_scope(canon_root, explicit_session_id);
+    let id = checked_session_id(canon_root, explicit_session_id)?;
+    let scope = resolve_scope(canon_root, Some(&id));
     let entry = get_or_open_entry(&scope, || Session::open_for_scope(canon_root, &scope))?;
     let mut session = entry.lock_synced();
     session.session.check_workspace(canon_root)?;
@@ -250,7 +258,7 @@ pub(crate) fn record_rollback_for_scope(
 /// Call after draining resident requests, before process::exit bypasses Rust destructors.
 pub fn close_checkpoint_session() {
     let drained = std::mem::take(&mut *SESSIONS.lock());
-    WORKSPACE_SESSIONS.lock().clear();
+    LOCAL_SESSIONS.roots.lock().clear();
     drop(drained);
 }
 
@@ -292,9 +300,10 @@ pub(crate) fn cleanup_test_workspace_checkpoints(workspace_root: &Path) {
         .lock()
         .extract_if(|scope, _| workspace_keys.contains(&scope.workspace_key))
         .collect();
-    WORKSPACE_SESSIONS
+    LOCAL_SESSIONS
+        .roots
         .lock()
-        .retain(|key, _| !workspace_keys.contains(key));
+        .retain(|root, _| !crate::commit::fs_ops::is_path_within_dir(root, &canon_ws));
     drop(removed);
     if let Some(plugin_data) = agyrs_core::paths::resolve_plugin_data_dir() {
         for key in workspace_keys {

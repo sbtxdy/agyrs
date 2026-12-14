@@ -1,10 +1,14 @@
 //! Session services and request-scoped limits used by the edit transaction.
 
+use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, short_str_hash};
 use agyrs_core::process::ExecOutput;
 use agyrs_verify::{ExecutedVerify, execute_and_prepare_verify, prepare_executed_verify};
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Instant;
 
 pub struct VerifyRequest<'a> {
@@ -59,6 +63,9 @@ pub struct EditServices<'a> {
     pub log_read_enabled: bool,
     pub extra_read_only_dirs: &'a [PathBuf],
     pub extra_writable_dirs: &'a [PathBuf],
+    /// Declared roots select the journal and its relative directory policy only.
+    pub checkpoint_roots: &'a [PathBuf],
+    pub sessions: Option<&'a crate::WorkspaceSessions>,
     pub entered_at: Option<Instant>,
     pub command_execution_allowed: bool,
     pub lock_diagnostics: Option<&'a dyn LockDiagnostics>,
@@ -73,12 +80,133 @@ impl Default for EditServices<'_> {
             log_read_enabled: false,
             extra_read_only_dirs: &[],
             extra_writable_dirs: &[],
+            checkpoint_roots: &[],
+            sessions: None,
             entered_at: None,
             command_execution_allowed: true,
             lock_diagnostics: None,
             cancel: None,
         }
     }
+}
+
+type ScopeLease = Box<dyn Send + Sync>;
+type DefaultScopeGuard = Arc<dyn Fn(&Path) -> Result<Option<ScopeLease>, String> + Send + Sync>;
+
+#[derive(Default)]
+pub struct WorkspaceSessions {
+    pub(crate) roots: Arc<Mutex<BTreeMap<PathBuf, BTreeSet<String>>>>,
+    default_guard: Mutex<Option<DefaultScopeGuard>>,
+    leases: Mutex<Vec<ScopeLease>>,
+}
+
+impl std::fmt::Debug for WorkspaceSessions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceSessions")
+            .field("root_count", &self.roots.lock().len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl WorkspaceSessions {
+    /// A resident may receive a write before its host's SessionStart hook.
+    pub fn set_default_scope_guard(&self, guard: Option<DefaultScopeGuard>) {
+        *self.default_guard.lock() = guard;
+    }
+
+    /// Share live host registrations, but keep temporary journal reservations
+    /// until this request and its post-call discovery update have finished.
+    pub fn for_request(self: &Arc<Self>) -> Arc<Self> {
+        let Some(guard) = self.default_guard.lock().clone() else {
+            return Arc::clone(self);
+        };
+        Arc::new(Self {
+            roots: Arc::clone(&self.roots),
+            default_guard: Mutex::new(Some(guard)),
+            leases: Mutex::default(),
+        })
+    }
+
+    /// Root discovery succeeded but no exclusive process could be identified.
+    /// A later verified registration can fill an empty set. Root-only messages
+    /// must never replace an existing binding.
+    pub fn mark_ambiguous(&self, root: &Path) {
+        let root = canonicalize_best_effort(root);
+        self.roots.lock().entry(root).or_default();
+    }
+
+    pub fn registered_roots(&self) -> Vec<PathBuf> {
+        self.roots.lock().keys().cloned().collect()
+    }
+
+    pub fn register_workspace_session(&self, root: &Path, session_id: &str) {
+        let root = canonicalize_best_effort(root);
+        let id = session_id.trim();
+        let mut roots = self.roots.lock();
+        if id.is_empty() {
+            roots.remove(&root);
+        } else {
+            let sessions = roots.entry(root).or_default();
+            // Keep a bounded sample for the ambiguity message. Never evict a
+            // competing ID and silently return to an apparently unique owner.
+            if sessions.len() < 4 {
+                sessions.insert(id.to_owned());
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> BTreeMap<PathBuf, BTreeSet<String>> {
+        self.roots.lock().clone()
+    }
+
+    pub fn resolve(&self, root: &Path, explicit: Option<&str>) -> Result<String, String> {
+        if let Some(session) = explicit.map(str::trim).filter(|id| !id.is_empty()) {
+            return Ok(session.to_owned());
+        }
+        if let Some(session) = environment_session_id() {
+            return Ok(session);
+        }
+        let roots = self.roots.lock();
+        let Some((workspace, ids)) = roots
+            .iter()
+            .filter(|(path, _)| rel_posix_under(path, root).is_some())
+            .max_by_key(|(path, _)| path.components().count())
+        else {
+            drop(roots);
+            let guard = self.default_guard.lock().clone();
+            if let Some(check) = guard
+                && let Some(lease) = check(root)?
+            {
+                self.leases.lock().push(lease);
+            }
+            return Ok("default".to_owned());
+        };
+        if ids.len() == 1 {
+            return Ok(ids.first().expect("a single session").clone());
+        }
+        let choices = if ids.is_empty() {
+            "no exclusive host among matching servers".to_owned()
+        } else {
+            ids.iter()
+                .map(|id| short_str_hash(id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        Err(format!(
+            "Ambiguous checkpoint session for {}. Active sessions: {choices}. Specify session_id (CLI --session-id) using the full ID. [effects: none]",
+            workspace.display()
+        ))
+    }
+}
+
+pub fn environment_session_id() -> Option<String> {
+    ["CODEX_THREAD_ID", "AGYRS_SESSION_ID"]
+        .into_iter()
+        .find_map(|key| {
+            let value = std::env::var(key).ok()?;
+            let id = value.trim();
+            (!id.is_empty() && !id.chars().any(char::is_control)).then(|| id.to_owned())
+        })
 }
 
 pub struct LockOwner {

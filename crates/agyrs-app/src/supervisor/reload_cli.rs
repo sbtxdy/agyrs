@@ -8,7 +8,7 @@ use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
 use agyrs_mcp::cli::CliOutcome;
 use agyrs_mcp::detect_plugin_root_from_exe;
 use agyrs_mcp::ipc::{
-    IPC_PROTOCOL_VERSION, MAX_DISCOVERY_SCAN_FILES, MAX_IPC_FRAME_BYTES,
+    IPC_PROTOCOL_VERSION, MAX_DISCOVERY_SCAN_FILES, MAX_IPC_FRAME_BYTES, STALE_DISCOVERY_GRACE_MS,
     collect_discovery_files_newest_first, connect_named_pipe, now_unix_ms,
     read_bounded_ndjson_line_buf, reclaim_stale_discovery_file_if_unchanged,
     resolve_ipc_runtime_dir, write_ndjson_value,
@@ -92,6 +92,7 @@ fn matches_target_dir(rec: &SupervisorDiscoveryRecord, target_dir: &Path) -> boo
 
 fn collect_supervisor_records(
     target_dir: Option<&Path>,
+    status_only: bool,
 ) -> Vec<(PathBuf, SupervisorDiscoveryRecord)> {
     let Some(dir) = resolve_ipc_runtime_dir() else {
         return Vec::new();
@@ -99,6 +100,7 @@ fn collect_supervisor_records(
     collect_supervisor_records_in_dir(
         &dir,
         target_dir,
+        status_only,
         now_unix_ms(),
         is_owned_process_record_alive,
     )
@@ -107,6 +109,7 @@ fn collect_supervisor_records(
 fn collect_supervisor_records_in_dir<F>(
     dir: &Path,
     target_dir: Option<&Path>,
+    status_only: bool,
     now_ms: u64,
     is_alive: F,
 ) -> Vec<(PathBuf, SupervisorDiscoveryRecord)>
@@ -126,13 +129,7 @@ where
         };
         if rec.pid != self_pid
             && !is_alive(rec.pid, rec.created_at_ms, rec.process_creation_100ns)
-            && reclaim_stale_discovery_file_if_unchanged(
-                &path,
-                &rec.token,
-                rec.created_at_ms,
-                &rec.endpoint,
-                now_ms,
-            )
+            && skip_dead_record(&path, &rec, status_only, now_ms)
         {
             continue;
         }
@@ -192,16 +189,21 @@ pub(crate) fn is_owned_process_record_alive(
     )
 }
 
-fn reclaim_if_dead(path: &Path, rec: &SupervisorDiscoveryRecord) -> bool {
-    if is_owned_process_record_alive(rec.pid, rec.created_at_ms, rec.process_creation_100ns) {
-        return false;
+fn skip_dead_record(
+    path: &Path,
+    rec: &SupervisorDiscoveryRecord,
+    status_only: bool,
+    now_ms: u64,
+) -> bool {
+    if status_only {
+        return now_ms.saturating_sub(rec.created_at_ms) >= STALE_DISCOVERY_GRACE_MS;
     }
     reclaim_stale_discovery_file_if_unchanged(
         path,
         &rec.token,
         rec.created_at_ms,
         &rec.endpoint,
-        now_unix_ms(),
+        now_ms,
     )
 }
 
@@ -234,7 +236,12 @@ async fn send_control_request(
         Ok(s) => s,
         Err(kind) => {
             if matches!(kind, ErrorKind::NotFound | ErrorKind::ConnectionRefused)
-                && reclaim_if_dead(path, rec)
+                && !is_owned_process_record_alive(
+                    rec.pid,
+                    rec.created_at_ms,
+                    rec.process_creation_100ns,
+                )
+                && skip_dead_record(path, rec, opts.status_only, now_unix_ms())
             {
                 return None;
             }
@@ -289,7 +296,7 @@ pub async fn run_reload_cli(args: &[String]) -> CliOutcome {
         Err(msg) => return CliOutcome::usage_err(msg),
     };
     let target_dir = opts.plugin_dir.clone().or_else(detect_plugin_root_from_exe);
-    let records = collect_supervisor_records(target_dir.as_deref());
+    let records = collect_supervisor_records(target_dir.as_deref(), opts.status_only);
 
     let mut results = Vec::new();
     for (path, rec) in records {
@@ -545,8 +552,14 @@ mod tests {
         fs::create_dir_all(&stale_other).unwrap();
         let now = now_unix_ms();
 
-        for i in 0..75u32 {
-            let pid = 20_000 + i;
+        // Discovery exempts the caller's PID from the liveness check.
+        let first_dead = if std::process::id() < 21_000 {
+            21_000
+        } else {
+            20_000
+        };
+        let stale_path = base.join(format!("supervisor-{first_dead}.json"));
+        for pid in first_dead..first_dead + 75u32 {
             let rec = SupervisorDiscoveryRecord {
                 version: IPC_PROTOCOL_VERSION,
                 pid,
@@ -585,12 +598,16 @@ mod tests {
         )
         .unwrap();
 
-        let found = collect_supervisor_records_in_dir(&base, Some(&target), now, |pid, _, _| {
-            pid == live_pid
-        });
+        let is_alive = |pid, _, _| pid == live_pid;
+        let status = collect_supervisor_records_in_dir(&base, None, true, now, is_alive);
+        assert_eq!(status.len(), 1);
+        assert_eq!(status[0].1.pid, live_pid);
+        assert!(stale_path.exists());
+
+        let found = collect_supervisor_records_in_dir(&base, Some(&target), false, now, is_alive);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].1.pid, live_pid);
-        assert!(!base.join("supervisor-20000.json").exists());
+        assert!(!stale_path.exists());
         assert!(base.join(format!("supervisor-{live_pid}.json")).exists());
         let _ = fs::remove_dir_all(&base);
     }

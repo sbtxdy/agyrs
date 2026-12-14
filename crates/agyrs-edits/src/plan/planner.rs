@@ -1,7 +1,7 @@
 //! Phase 1 in-memory batch planning (delete, hunk writes, create/overwrite) and CAS snapshots.
 
 use crate::commit::fs_ops::{
-    DirCaseCache, format_capped_read_error, normalize_path_key, read_file_bytes_capped,
+    DirCaseCache, format_capped_read_error, normalize_path_key, read_file_for_plan,
     read_overwrite_original,
 };
 use crate::commit::identity::reject_if_hardlinked;
@@ -16,21 +16,19 @@ use crate::types::{
     PlannedWrite, SymbolEditKind,
 };
 use agyrs_core::encoding::{
-    DetectedEncoding, RequestedEncoding, decode_text_buffer_with_gb_fallback, encode_text_buffer,
-    encode_text_buffer_strict, normalize_crlf_cow,
+    DetectedEncoding, RequestedEncoding, Utf16BomKind, decode_text_buffer_with_gb_fallback,
+    detect_bomless_utf16_sample, detect_utf16_bom, encode_text_buffer, encode_text_buffer_strict,
+    normalize_crlf_cow,
 };
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn cas_meta_from_fs(meta: &Metadata) -> CasMetadata {
-    CasMetadata {
-        len: meta.len(),
-        modified: meta.modified().ok(),
-        captured_at: std::time::SystemTime::now(),
-    }
+    // Metadata-only callers have no handle-bound stamp and must compare bytes.
+    CasMetadata::from_fs(meta, Default::default())
 }
 
 pub(crate) fn check_max_edit_file_size(rel_path: &str, len: u64) -> Result<(), String> {
@@ -261,17 +259,16 @@ pub(crate) fn read_and_plan_text_hunks(
     options: HunkOptions<'_>,
     conflicts: &LockConflicts,
 ) -> Result<PlannedTextHunks, Vec<String>> {
-    let (raw_bytes, meta) =
-        read_file_bytes_capped(src_path, MAX_EDIT_FILE_BYTES).map_err(|err| {
-            vec![format_capped_read_error(
-                &item.rel_path,
-                src_path,
-                "target path is a directory",
-                "File",
-                err,
-                conflicts,
-            )]
-        })?;
+    let (raw_bytes, meta) = read_file_for_plan(src_path).map_err(|err| {
+        vec![format_capped_read_error(
+            &item.rel_path,
+            src_path,
+            "target path is a directory",
+            "File",
+            err,
+            conflicts,
+        )]
+    })?;
     reject_if_hardlinked(src_path, true, &item.rel_path, "modify").map_err(|e| vec![e])?;
 
     let decoded = match decode_text_buffer_with_gb_fallback(
@@ -415,7 +412,7 @@ pub(crate) fn read_and_plan_text_hunks(
 
     Ok(PlannedTextHunks {
         raw_bytes,
-        meta: cas_meta_from_fs(&meta),
+        meta,
         new_bytes,
         is_no_op,
         applied_matches: planned.applied_matches,
@@ -537,7 +534,7 @@ pub(crate) fn plan_delete_entry(
         errors.push(err);
         return;
     }
-    let (orig_buf, read_meta) = match read_file_bytes_capped(&actual_path, MAX_EDIT_FILE_BYTES) {
+    let (orig_buf, read_meta) = match read_file_for_plan(&actual_path) {
         Ok(pair) => pair,
         Err(err) => {
             errors.push(format_capped_read_error(
@@ -560,7 +557,7 @@ pub(crate) fn plan_delete_entry(
     confirmed_vacated_keys.insert(normalize_path_key(&actual_path));
 
     let mut plan = item.new_plan(PlanOp::Delete, actual_path);
-    plan.source = DiskSnapshot::regular(orig_buf, Some(cas_meta_from_fs(&read_meta)));
+    plan.source = DiskSnapshot::regular(orig_buf, Some(read_meta));
     plan.line_delta = -old_lines;
     plan.diff_old_text = orig_text;
     plans.push(plan);
@@ -653,14 +650,12 @@ fn inspect_existing_create_target(
         &item.rel_path,
         conflicts,
     )?;
-    Ok(DiskSnapshot::regular(
-        orig_bytes,
-        Some(cas_meta_from_fs(&read_meta)),
-    ))
+    Ok(DiskSnapshot::regular(orig_bytes, Some(read_meta)))
 }
 
 const OVERWRITE_PLACEHOLDER_MIN_OLD_LINES: usize = 30;
 const OVERWRITE_PLACEHOLDER_MIN_DROP_LINES: usize = 10;
+const OVERWRITE_BLOCK_MIN_OLD_LINES: usize = 60;
 const OVERWRITE_SHRINK_MIN_OLD_LINES: usize = 100;
 
 fn is_truncation_placeholder_line(line: &str) -> bool {
@@ -720,39 +715,84 @@ fn is_truncation_placeholder_line(line: &str) -> bool {
     .any(|kw| lower.contains(kw))
 }
 
-fn detect_overwrite_truncation_warning(old_text: &str, new_text: &str) -> Option<String> {
-    let old_lines = count_lines(old_text);
-    let new_lines = count_lines(new_text);
-    if new_lines >= old_lines {
-        return None;
-    }
-    let dropped = old_lines - new_lines;
-    if old_lines >= OVERWRITE_PLACEHOLDER_MIN_OLD_LINES
-        && dropped >= OVERWRITE_PLACEHOLDER_MIN_DROP_LINES
-        && new_lines.saturating_mul(5) <= old_lines.saturating_mul(4)
+fn has_new_truncation_placeholder(old_text: &str, new_text: &str) -> bool {
+    // Only advisory warnings discount occurrences already present in the original.
+    let mut placeholders = HashMap::new();
+    for line in new_text
+        .lines()
+        .map(str::trim)
+        .filter(|line| is_truncation_placeholder_line(line))
     {
-        let existing: HashSet<&str> = old_text
-            .lines()
-            .map(str::trim)
-            .filter(|l| is_truncation_placeholder_line(l))
-            .collect();
-        let has_new_placeholder = new_text
-            .lines()
-            .map(str::trim)
-            .any(|l| is_truncation_placeholder_line(l) && !existing.contains(l));
-        if has_new_placeholder {
-            return Some(format!(
-                "warning: overwrite shrank {old_lines}->{new_lines} lines with truncation placeholder; verify no unintended truncation"
-            ));
+        *placeholders.entry(line).or_insert(0usize) += 1;
+    }
+    if placeholders.is_empty() {
+        return false;
+    }
+    for line in old_text.lines().map(str::trim) {
+        if let Some(count) = placeholders.get_mut(line) {
+            *count = count.saturating_sub(1);
         }
     }
-    if old_lines >= OVERWRITE_SHRINK_MIN_OLD_LINES && new_lines.saturating_mul(2) < old_lines {
+    placeholders.values().any(|&count| count > 0)
+}
+
+fn count_undecodable_lines(bytes: &[u8]) -> usize {
+    // Match count_lines, including an unterminated last line. In UTF-16 only a full
+    // LF code unit ends a line, even when a malformed surrogate prevents decoding.
+    let utf16 = detect_utf16_bom(bytes).or_else(|| detect_bomless_utf16_sample(bytes, None));
+    let Some(kind) = utf16 else {
+        return bytes.split_inclusive(|&byte| byte == b'\n').count();
+    };
+    let lf = match kind {
+        Utf16BomKind::Le => [b'\n', 0],
+        Utf16BomKind::Be => [0, b'\n'],
+    };
+    let (units, _) = bytes.as_chunks::<2>();
+    units.split_inclusive(|&unit| unit == lf).count()
+}
+
+fn plan_create_lines(
+    old_text: Option<&str>,
+    new_text: &str,
+    allow_truncation: bool,
+    plan: &mut PlannedWrite,
+) -> Result<(), String> {
+    let old_lines = match old_text {
+        Some(text) => count_lines(text),
+        None => plan.source.bytes().map_or(0, count_undecodable_lines),
+    };
+    let new_lines = count_lines(new_text);
+    plan.line_delta = new_lines as isize - old_lines as isize;
+    if new_lines >= old_lines {
+        return Ok(());
+    }
+    let dropped = old_lines - new_lines;
+    let large_shrink = old_lines >= OVERWRITE_BLOCK_MIN_OLD_LINES && new_lines <= old_lines / 2;
+    let warn_on_placeholder = old_lines >= OVERWRITE_PLACEHOLDER_MIN_OLD_LINES
+        && dropped >= OVERWRITE_PLACEHOLDER_MIN_DROP_LINES
+        && new_lines.saturating_mul(5) <= old_lines.saturating_mul(4);
+    if large_shrink && !allow_truncation {
+        if new_text.lines().any(is_truncation_placeholder_line) {
+            return Err(format!(
+                "{}: overwrite would shrink {old_lines}->{new_lines} lines with a truncation placeholder. Use 'hunks' for partial changes or set 'allow_truncation: true' on this edit for an intentional overwrite.",
+                plan.rel_path
+            ));
+        }
+    } else if warn_on_placeholder
+        && old_text.is_some_and(|old| has_new_truncation_placeholder(old, new_text))
+    {
+        plan.match_notes.push(format!(
+            "warning: overwrite shrank {old_lines}->{new_lines} lines with truncation placeholder; verify no unintended truncation"
+        ));
+        return Ok(());
+    }
+    if old_lines >= OVERWRITE_SHRINK_MIN_OLD_LINES && dropped > old_lines / 2 {
         let drop_pct = (dropped * 100) / old_lines;
-        return Some(format!(
+        plan.match_notes.push(format!(
             "warning: overwrite shrank {old_lines}->{new_lines} lines (-{drop_pct}%); verify no unintended truncation"
         ));
     }
-    None
+    Ok(())
 }
 
 pub(crate) fn plan_create_entry(
@@ -800,14 +840,18 @@ pub(crate) fn plan_create_entry(
     let orig_decoded = source_snapshot.bytes().and_then(|buf| {
         decode_text_buffer_with_gb_fallback(buf, &item.rel_path, RequestedEncoding::Auto, true).ok()
     });
-    let old_text = orig_decoded.as_ref().map(|d| d.raw_content.clone());
-    if let Err(error) = check_whole_file_rev(item, old_text.as_deref()) {
+    let old_text = orig_decoded.as_ref().map(|d| d.raw_content.as_str());
+    if let Err(error) = check_whole_file_rev(item, old_text) {
         errors.push(error);
         return;
     }
-    let old_lines = old_text.as_deref().map_or(0, count_lines) as isize;
-
     let create_body = create_text.strip_prefix('\u{FEFF}').unwrap_or(create_text);
+    let mut plan = item.new_plan(PlanOp::Write { created: !existed }, write_target_path);
+    plan.source = source_snapshot;
+    if let Err(error) = plan_create_lines(old_text, create_body, item.allow_truncation, &mut plan) {
+        errors.push(error);
+        return;
+    }
     let new_bytes = match orig_decoded.as_ref() {
         Some(d) => {
             match encode_text_buffer_strict(create_body, d.encoding, d.has_bom, &item.rel_path) {
@@ -822,19 +866,10 @@ pub(crate) fn plan_create_entry(
         None => encode_text_buffer(create_body, DetectedEncoding::Utf8, false),
     };
 
-    let mut plan = item.new_plan(PlanOp::Write { created: !existed }, write_target_path);
-    plan.source = source_snapshot;
     plan.new_bytes = new_bytes;
     plan.hunk_count = 1;
-    plan.line_delta = count_lines(create_body) as isize - old_lines;
     plan.replace_symlink_entry = true;
-    if existed
-        && let Some(ref old) = old_text
-        && let Some(warn) = detect_overwrite_truncation_warning(old, create_body)
-    {
-        plan.match_notes.push(warn);
-    }
-    plan.diff_old_text = existed.then_some(old_text).flatten();
+    plan.diff_old_text = orig_decoded.map(|d| d.raw_content);
     plan.diff_new_text = Some(create_body.to_string());
     plans.push(plan);
 }

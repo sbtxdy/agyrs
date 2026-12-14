@@ -18,9 +18,10 @@ use inbound::Requests;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::io;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -30,6 +31,8 @@ use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
+/// Checkpoint ownership by canonical root. An empty set records unresolved ownership.
+pub type CheckpointSessions = BTreeMap<PathBuf, BTreeSet<String>>;
 /// Callback emitting a single JSON-RPC notification frame (`method`, `params`).
 pub type NotificationSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
@@ -197,6 +200,16 @@ pub trait McpHandler: Send + Sync + 'static {
     /// Internal supervisor-only drain probe (active only when running as a hot-reload worker).
     fn drain_status(&self) -> Option<Value> {
         None
+    }
+    /// Apply session metadata before publishing roots. Legacy handlers must not acknowledge
+    /// state they cannot restore.
+    fn restore_worker_session(
+        &self,
+        _default_root: Option<PathBuf>,
+        _ambiguous_roots: Vec<PathBuf>,
+        _checkpoint_sessions: CheckpointSessions,
+    ) -> Result<(), RpcError> {
+        Err(RpcError::method_not_found("agyrs/restoreRoots"))
     }
     /// Internal supervisor-only workspace roots seed (active only in hot-reload worker mode).
     fn restore_worker_roots(
@@ -1120,6 +1133,10 @@ mod tests {
             (4, json!("not-an-object")),
             (5, json!({ "workspace_roots": "not-an-array" })),
             (6, json!({ "active_roots": [123] })),
+            (7, json!({ "checkpoint_sessions": {"/ws/a": "invalid"} })),
+            (8, json!({ "session_default_root": 42 })),
+            (9, json!({ "ambiguous_session_roots": [null] })),
+            (10, json!({ "checkpoint_sessions": null })),
         ] {
             let bad_req = json!({
                 "jsonrpc": "2.0",

@@ -15,7 +15,10 @@ use super::{
 use crate::protocol::CodeTools;
 #[cfg(test)]
 use crate::protocol::McpServer;
-use agyrs_core::paths::{canonicalize_best_effort, detect_unsafe_fallback_cwd, rel_posix_under};
+use crate::roots::merge_dynamic_roots;
+use agyrs_core::paths::{
+    canonicalize_best_effort, detect_unsafe_fallback_cwd, rel_posix_under, short_path_hash,
+};
 use parking_lot::Mutex;
 #[cfg(test)]
 use serde_json::{Map, Value, json};
@@ -115,9 +118,14 @@ impl IpcServerHandle {
     }
 
     /// Synchronizes additional tracked workspace roots into `session-<pid>.json`, writing to disk
-    /// only when the deduplicated root set actually changes.
+    /// only when roots change or a failed scope release needs to be republished.
     pub fn sync_session_roots(&self, roots: &[PathBuf]) {
-        self.roots_sync.sync_session_roots(roots);
+        let extra: Vec<_> = roots
+            .iter()
+            .map(|path| canonicalize_best_effort(path))
+            .filter(|path| !self.server.is_spill_dir(path))
+            .collect();
+        self.roots_sync.sync_session_roots(&extra);
     }
 
     /// Returns a cloneable callback that immediately syncs server-published workspace roots
@@ -226,24 +234,20 @@ struct SessionRootsState {
     active_roots: Vec<PathBuf>,
     tracked_roots: Vec<PathBuf>,
     extra_roots: Vec<PathBuf>,
-    safe_root_cache: HashMap<PathBuf, Option<String>>,
+    safe_root_cache: HashMap<PathBuf, Option<PathBuf>>,
+    // Keep released leases out of memory even if replacing the discovery file failed.
+    // Retry once per sync using the latest record under the same lock.
+    scope_release_pending: bool,
     closed: bool,
 }
 
 impl SessionRootsState {
-    fn format_safe_root(&mut self, path: &Path) -> Option<String> {
+    fn safe_root(&mut self, path: &Path) -> Option<PathBuf> {
         if let Some(cached) = self.safe_root_cache.get(path) {
             return cached.clone();
         }
-        let formatted = if is_safe_initial_root(path, self.plugin_root.as_deref()) {
-            Some(
-                canonicalize_best_effort(path)
-                    .to_string_lossy()
-                    .into_owned(),
-            )
-        } else {
-            None
-        };
+        let formatted = is_safe_initial_root(path, self.plugin_root.as_deref())
+            .then(|| canonicalize_best_effort(path));
         if self.safe_root_cache.len() >= 128 {
             self.safe_root_cache.clear();
         }
@@ -252,75 +256,64 @@ impl SessionRootsState {
         formatted
     }
 
-    fn flush_if_changed(&mut self) {
-        if self.closed {
-            return;
-        }
+    fn merged_roots(&mut self) -> (Vec<String>, bool) {
         let mut merged = Vec::new();
-        let server_roots = self.server_roots.clone();
-        let mut formatted_server = Vec::with_capacity(server_roots.len());
-        for path in &server_roots {
-            if let Some(root) = self.format_safe_root(path) {
-                formatted_server.push(root);
-            }
-        }
-        let dynamic_active = self.active_roots.clone();
-        let mut formatted_active = Vec::with_capacity(dynamic_active.len());
-        for path in &dynamic_active {
-            if let Some(root) = self.format_safe_root(path) {
-                formatted_active.push(root);
-            }
-        }
-        let dynamic_tracked = self.tracked_roots.clone();
-        let mut formatted_tracked = Vec::with_capacity(dynamic_tracked.len());
-        for path in &dynamic_tracked {
-            if let Some(root) = self.format_safe_root(path) {
-                formatted_tracked.push(root);
-            }
-        }
-        let dynamic_extra = self.extra_roots.clone();
-        let mut formatted_extra = Vec::with_capacity(dynamic_extra.len());
-        for path in &dynamic_extra {
-            if let Some(root) = self.format_safe_root(path) {
-                formatted_extra.push(root);
-            }
-        }
-
-        let verified = self
-            .explicit_initial_roots
-            .as_ref()
-            .is_some_and(|r| !r.is_empty())
-            || !formatted_server.is_empty()
-            || !formatted_active.is_empty()
-            || !formatted_tracked.is_empty()
-            || !formatted_extra.is_empty();
-
         if let Some(explicit) = self.explicit_initial_roots.as_deref() {
             for root in explicit {
                 push_unique_root(&mut merged, root.clone());
             }
         }
-        for root in &formatted_server {
-            push_unique_root(&mut merged, root.clone());
-        }
-        if !verified {
-            for root in &self.fallback_initial_roots {
-                push_unique_root(&mut merged, root.clone());
+        for path in self.server_roots.clone() {
+            if let Some(root) = self.safe_root(&path) {
+                push_unique_root(&mut merged, root.to_string_lossy().into_owned());
             }
         }
-        for root in formatted_active {
-            push_unique_root(&mut merged, root);
+        // Only discovery roots may subsume one another. A declared child is still a distinct
+        // workspace even when an active or tracked ancestor covers it.
+        let declared = merged.len();
+        let candidates = self
+            .active_roots
+            .iter()
+            .chain(&self.tracked_roots)
+            .chain(&self.extra_roots)
+            .cloned()
+            .collect::<Vec<_>>();
+        let dynamic =
+            merge_dynamic_roots(candidates.iter().filter_map(|path| self.safe_root(path)));
+        for root in dynamic {
+            if !merged[..declared]
+                .iter()
+                .any(|path| rel_posix_under(Path::new(path), &root).is_some())
+            {
+                merged.push(root.to_string_lossy().into_owned());
+            }
         }
-        for root in formatted_tracked {
-            push_unique_root(&mut merged, root);
+        if merged.is_empty() {
+            return (self.fallback_initial_roots.clone(), false);
         }
-        for root in formatted_extra {
-            push_unique_root(&mut merged, root);
+        (merged, true)
+    }
+
+    fn needs_sync(&self, roots_changed: bool) -> bool {
+        !self.closed && (roots_changed || self.scope_release_pending)
+    }
+
+    fn flush_if_changed(&mut self) {
+        if self.closed {
+            return;
         }
-        if self.record.roots != merged || self.record.roots_verified != verified {
-            self.record.roots = merged;
-            self.record.roots_verified = verified;
-            let _ = write_discovery_file_atomic(&self.discovery_path, &self.record);
+        let (merged, verified) = self.merged_roots();
+        if self.scope_release_pending
+            || self.record.roots != merged
+            || self.record.roots_verified != verified
+        {
+            let mut next = self.record.clone();
+            next.roots = merged;
+            next.roots_verified = verified;
+            if write_discovery_file_atomic(&self.discovery_path, &next).is_ok() {
+                self.record = next;
+                self.scope_release_pending = false;
+            }
         }
     }
 }
@@ -331,17 +324,71 @@ pub(crate) struct SessionRootsSync {
     state: Mutex<SessionRootsState>,
 }
 
+struct DefaultScopeLease {
+    sync: Arc<SessionRootsSync>,
+    key: String,
+}
+
+impl Drop for DefaultScopeLease {
+    fn drop(&mut self) {
+        let mut st = self.sync.state.lock();
+        // Each in-flight call owns one occurrence, including simultaneous
+        // requests for the same workspace from this worker.
+        let scopes = &mut st.record.default_scopes;
+        if let Some(index) = scopes.iter().position(|key| *key == self.key) {
+            scopes.swap_remove(index);
+            if !st.closed {
+                st.scope_release_pending =
+                    write_discovery_file_atomic(&st.discovery_path, &st.record).is_err();
+            }
+        }
+    }
+}
+
 impl SessionRootsSync {
+    /// Two already warm workers may simultaneously enter a third project. Publish
+    /// the journal key before checking peers, without advertising a new IPC route.
+    fn reserve_default_scope(
+        self: &Arc<Self>,
+        root: &Path,
+    ) -> Result<Option<DefaultScopeLease>, String> {
+        let mut st = self.state.lock();
+        if st.closed {
+            return Err("Checkpoint discovery closed. Specify session_id. [effects: none]".into());
+        }
+        if st.record.roots_verified
+            && st
+                .record
+                .roots
+                .iter()
+                .any(|path| rel_posix_under(Path::new(path), root).is_some())
+        {
+            return Ok(None);
+        }
+        let key = short_path_hash(root);
+        let mut next = st.record.clone();
+        next.default_scopes.push(key.clone());
+        write_discovery_file_atomic(&st.discovery_path, &next).map_err(|err| {
+            format!("Cannot register checkpoint root: {err}. Specify session_id. [effects: none]")
+        })?;
+        st.record = next;
+        st.scope_release_pending = false;
+        Ok(Some(DefaultScopeLease {
+            sync: Arc::clone(self),
+            key,
+        }))
+    }
+
     pub(crate) fn sync_session_roots(&self, roots: &[PathBuf]) {
         let mut st = self.state.lock();
-        if st.closed || st.extra_roots.as_slice() == roots {
+        if !st.needs_sync(st.extra_roots.as_slice() != roots) {
             return;
         }
         st.extra_roots = roots.to_vec();
         st.flush_if_changed();
     }
 
-    pub(crate) fn try_claim_or_match_roots(&self, incoming: &[PathBuf]) -> bool {
+    pub(crate) fn try_claim_or_match_roots(&self, incoming: &[PathBuf], allow_claim: bool) -> bool {
         if incoming.is_empty() {
             return false;
         }
@@ -350,6 +397,11 @@ impl SessionRootsSync {
             return false;
         }
         if !st.record.roots_verified {
+            // Claiming one of several indistinguishable workers would leave
+            // the next workspace with a false single candidate.
+            if !allow_claim {
+                return false;
+            }
             st.active_roots = incoming.to_vec();
             st.flush_if_changed();
             return true;
@@ -370,16 +422,15 @@ impl SessionRootsSync {
         tracked_roots: &[PathBuf],
     ) {
         let mut st = self.state.lock();
-        if st.closed
-            || (st.active_roots.as_slice() == active_roots
-                && st.tracked_roots.as_slice() == tracked_roots)
-        {
+        let active_changed = st.active_roots.as_slice() != active_roots;
+        let tracked_changed = st.tracked_roots.as_slice() != tracked_roots;
+        if !st.needs_sync(active_changed || tracked_changed) {
             return;
         }
-        if st.active_roots.as_slice() != active_roots {
+        if active_changed {
             st.active_roots = active_roots.to_vec();
         }
-        if st.tracked_roots.as_slice() != tracked_roots {
+        if tracked_changed {
             st.tracked_roots = tracked_roots.to_vec();
         }
         st.flush_if_changed();
@@ -387,7 +438,7 @@ impl SessionRootsSync {
 
     pub(crate) fn sync_server_roots(&self, server_roots: Vec<PathBuf>) {
         let mut st = self.state.lock();
-        if st.closed || st.server_roots == server_roots {
+        if !st.needs_sync(st.server_roots != server_roots) {
             return;
         }
         st.server_roots = server_roots;
@@ -488,14 +539,6 @@ fn push_unique_root(out: &mut Vec<String>, candidate: String) {
     }
 }
 
-fn format_safe_active_roots(roots: &[PathBuf], plugin_root: Option<&Path>) -> Vec<String> {
-    roots
-        .iter()
-        .filter(|p| is_safe_initial_root(p, plugin_root))
-        .map(|p| canonicalize_best_effort(p).to_string_lossy().into_owned())
-        .collect()
-}
-
 /// Starts the local IPC listener with explicit options (used by unit/integration tests).
 #[cfg(test)]
 pub async fn start_ipc_server_with_options(
@@ -546,13 +589,9 @@ pub async fn start_ipc_server_for_tools(
         std::env::current_dir()
             .ok()
             .filter(|cwd| is_safe_initial_root(cwd, options.plugin_root.as_deref()))
-            .map(|cwd| {
-                vec![
-                    canonicalize_best_effort(&cwd)
-                        .to_string_lossy()
-                        .into_owned(),
-                ]
-            })
+            .map(|cwd| canonicalize_best_effort(&cwd))
+            .filter(|cwd| !server.is_spill_dir(cwd))
+            .map(|cwd| vec![cwd.to_string_lossy().into_owned()])
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -560,37 +599,6 @@ pub async fn start_ipc_server_for_tools(
     let initial_server_roots = roots_rx.borrow().clone();
     let initial_active_roots = active_roots_rx.borrow().clone();
     let initial_tracked_roots = server.tracked_workspace_roots();
-    let formatted_server = format_safe_roots(&initial_server_roots, options.plugin_root.as_deref());
-    let formatted_active =
-        format_safe_active_roots(&initial_active_roots, options.plugin_root.as_deref());
-    let formatted_tracked =
-        format_safe_active_roots(&initial_tracked_roots, options.plugin_root.as_deref());
-    let initial_verified = explicit_initial_roots
-        .as_ref()
-        .is_some_and(|r| !r.is_empty())
-        || !formatted_server.is_empty()
-        || !formatted_active.is_empty()
-        || !formatted_tracked.is_empty();
-    let mut initial_roots = Vec::new();
-    if let Some(explicit) = explicit_initial_roots.as_deref() {
-        for root in explicit {
-            push_unique_root(&mut initial_roots, root.clone());
-        }
-    }
-    for root in formatted_server {
-        push_unique_root(&mut initial_roots, root);
-    }
-    if !initial_verified {
-        for root in &fallback_initial_roots {
-            push_unique_root(&mut initial_roots, root.clone());
-        }
-    }
-    for root in formatted_active {
-        push_unique_root(&mut initial_roots, root);
-    }
-    for root in formatted_tracked {
-        push_unique_root(&mut initial_roots, root);
-    }
 
     let (endpoint, first_pipe) = {
         use tokio::net::windows::named_pipe::ServerOptions;
@@ -607,30 +615,41 @@ pub async fn start_ipc_server_for_tools(
         pid,
         endpoint: endpoint.clone(),
         token: token.clone(),
-        roots: initial_roots,
-        roots_verified: initial_verified,
+        roots: Vec::new(),
+        roots_verified: false,
+        default_scopes: Vec::new(),
         created_at_ms,
         process_creation_100ns: options.process_creation_100ns,
         build_profile: Some(super::current_ipc_build_profile().to_string()),
     };
-    write_discovery_file_atomic(&discovery_path, &base_record)?;
-
+    let mut state = SessionRootsState {
+        discovery_path: discovery_path.clone(),
+        record: base_record,
+        explicit_initial_roots,
+        fallback_initial_roots,
+        plugin_root: options.plugin_root,
+        server_roots: initial_server_roots,
+        active_roots: initial_active_roots,
+        tracked_roots: initial_tracked_roots,
+        extra_roots: Vec::new(),
+        safe_root_cache: HashMap::new(),
+        scope_release_pending: false,
+        closed: false,
+    };
+    (state.record.roots, state.record.roots_verified) = state.merged_roots();
+    write_discovery_file_atomic(&discovery_path, &state.record)?;
     let roots_sync = Arc::new(SessionRootsSync {
-        state: Mutex::new(SessionRootsState {
-            discovery_path: discovery_path.clone(),
-            record: base_record,
-            explicit_initial_roots,
-            fallback_initial_roots,
-            plugin_root: options.plugin_root,
-            server_roots: initial_server_roots,
-            active_roots: initial_active_roots,
-            tracked_roots: initial_tracked_roots,
-            extra_roots: Vec::new(),
-            safe_root_cache: HashMap::new(),
-            closed: false,
-        }),
+        state: Mutex::new(state),
     });
     let sync_for_hook = Arc::clone(&roots_sync);
+    let sync_for_scope = Arc::clone(&roots_sync);
+    server
+        .sessions()
+        .set_default_scope_guard(Some(Arc::new(move |root| {
+            let lease = sync_for_scope.reserve_default_scope(root)?;
+            super::client::check_default_scope(&runtime_dir, root)?;
+            Ok(lease.map(|lease| Box::new(lease) as Box<dyn Send + Sync>))
+        })));
     server.attach_ipc_roots_sync(Some(Arc::new(move |active, tracked| {
         sync_for_hook.sync_active_and_tracked_roots(active, tracked);
     })));
@@ -825,6 +844,110 @@ mod tests {
     use super::*;
     use crate::ipc::client::try_forward_tool_in_dir;
     use crate::tools::register_tools_with_mode;
+
+    #[test]
+    fn discovery_merges_dynamic_sources_and_preserves_nested_declarations() {
+        let parent = PathBuf::from("D:/repo");
+        let child = PathBuf::from("D:/repo/lib");
+        let nested = PathBuf::from("D:/repo/lib/src");
+        let mut state = SessionRootsState {
+            discovery_path: PathBuf::new(),
+            record: serde_json::from_value(json!({
+                "version": IPC_PROTOCOL_VERSION, "pid": 1, "endpoint": "test", "token": "test"
+            }))
+            .unwrap(),
+            explicit_initial_roots: None,
+            fallback_initial_roots: vec!["D:/fallback".into()],
+            plugin_root: None,
+            server_roots: Vec::new(),
+            active_roots: vec![nested.clone()],
+            tracked_roots: vec![child.clone()],
+            extra_roots: Vec::new(),
+            safe_root_cache: [parent.clone(), child, nested.clone()]
+                .into_iter()
+                .map(|path| (path.clone(), Some(path)))
+                .collect(),
+            scope_release_pending: false,
+            closed: false,
+        };
+        assert_eq!(state.merged_roots(), (vec!["D:/repo/lib".to_owned()], true));
+        state.extra_roots.push(parent);
+        assert_eq!(state.merged_roots(), (vec!["D:/repo".to_owned()], true));
+        state.explicit_initial_roots = Some(vec!["D:/repo/lib".into()]);
+        state.server_roots.push(nested);
+        assert_eq!(
+            state.merged_roots().0,
+            ["D:/repo/lib", "D:/repo/lib/src", "D:/repo"]
+        );
+        state.extra_roots.clear();
+        assert_eq!(state.merged_roots().0, ["D:/repo/lib", "D:/repo/lib/src"]);
+    }
+
+    #[tokio::test]
+    async fn failed_scope_release_retries_on_unchanged_roots_until_closed() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let base = std::env::temp_dir().join(format!("agy-ipc-scope-{}", generate_session_token()));
+        let root = base.join("workspace");
+        fs::create_dir_all(&root).unwrap();
+        let (_tx, roots_rx) = watch::channel(Vec::new());
+        let handle = start_ipc_server_for_tools(
+            Arc::new(CodeTools::new(Vec::new(), false)),
+            roots_rx,
+            IpcServerOptions {
+                runtime_dir: Some(base.join("ipc")),
+                initial_roots: Some(Vec::new()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let sync = Arc::clone(&handle.roots_sync);
+        let path = handle.discovery_path().to_owned();
+        let read =
+            || SessionDiscoveryRecord::from_json_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let reserve = || sync.reserve_default_scope(&root).unwrap().unwrap();
+        let block_replace = || {
+            fs::File::options()
+                .read(true)
+                .share_mode(0)
+                .open(&path)
+                .unwrap()
+        };
+        let original = read();
+        let updates: [fn(&SessionRootsSync); 3] = [
+            |s| s.sync_active_and_tracked_roots(&[], &[]),
+            |s| s.sync_server_roots(Vec::new()),
+            |s| s.sync_session_roots(&[]),
+        ];
+        for update in updates {
+            let lease = reserve();
+            let leased = read();
+            assert_eq!(leased.default_scopes, [short_path_hash(&root)]);
+            // Both the release and the first retry fail while Windows denies replacement.
+            let lock = block_replace();
+            drop(lease);
+            assert!(sync.state.lock().record.default_scopes.is_empty());
+            update(&sync);
+            drop(lock);
+            assert_eq!(read(), leased);
+            update(&sync);
+            assert_eq!(read(), original);
+            assert!(!sync.state.lock().scope_release_pending);
+        }
+
+        let held = reserve();
+        let other = reserve();
+        let lock = block_replace();
+        drop(other);
+        drop(lock);
+        assert_eq!(sync.state.lock().record.default_scopes.len(), 1);
+        handle.shutdown().await;
+        sync.sync_session_roots(&[]);
+        drop(held);
+        assert!(!path.exists(), "late sync or lease drop rewrote discovery");
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[tokio::test]
     async fn ipc_forwards_client_workspace_roots_for_sibling_apply_and_checkpoint() {

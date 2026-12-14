@@ -37,7 +37,9 @@ impl FileChangeStamp {
         false
     }
 
-    pub(super) fn capture(_file: &File) -> Self {
+    /// Capture the change clock on the same handle used to read a snapshot.
+    /// A default stamp carries no evidence and requires a byte comparison.
+    pub fn capture(_file: &File) -> Self {
         #[cfg(windows)]
         {
             PROBE

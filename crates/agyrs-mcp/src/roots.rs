@@ -10,6 +10,36 @@ use std::path::{Path, PathBuf};
 
 pub(crate) const MAX_ACTIVE_ROOTS: usize = 32;
 
+pub(crate) fn add_active_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) -> bool {
+    let changed = insert_dynamic_root(roots, candidate);
+    if roots.len() > MAX_ACTIVE_ROOTS {
+        roots.remove(0);
+    }
+    changed
+}
+
+/// Merge discovery sources without applying the active-cache eviction policy to tracked
+/// workspaces. Declared roots and checkpoint owners keep their own nested boundaries.
+pub(crate) fn merge_dynamic_roots(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for path in paths {
+        insert_dynamic_root(&mut roots, path);
+    }
+    roots
+}
+
+fn insert_dynamic_root(roots: &mut Vec<PathBuf>, candidate: PathBuf) -> bool {
+    if roots
+        .iter()
+        .any(|root| rel_posix_under(root, &candidate).is_some())
+    {
+        return false;
+    }
+    roots.retain(|root| rel_posix_under(&candidate, root).is_none());
+    roots.push(candidate);
+    true
+}
+
 pub(crate) fn canonical_paths_eq(a: &Path, b: &Path) -> bool {
     a.to_string_lossy()
         .eq_ignore_ascii_case(&b.to_string_lossy())
@@ -214,6 +244,21 @@ pub(crate) fn extract_candidate_roots_for_tool(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn dynamic_root_union_collapses_ancestors_without_evicting_independent_workspaces() {
+        let parent = PathBuf::from("D:/Repo");
+        let nested = PathBuf::from("d:/repo/src");
+        let sibling = PathBuf::from("D:/Repo-other");
+        for pair in [[parent.clone(), nested.clone()], [nested, parent.clone()]] {
+            assert_eq!(
+                merge_dynamic_roots(pair.into_iter().chain([sibling.clone()])),
+                [parent.clone(), sibling.clone()]
+            );
+        }
+        let tracked = (0..=MAX_ACTIVE_ROOTS).map(|n| PathBuf::from(format!("D:/ws-{n}")));
+        assert_eq!(merge_dynamic_roots(tracked).len(), MAX_ACTIVE_ROOTS + 1);
+    }
 
     #[test]
     fn optional_targets_skip_empty_fields_but_reject_invalid_siblings() {

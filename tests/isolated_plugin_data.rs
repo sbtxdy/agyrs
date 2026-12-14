@@ -33,6 +33,8 @@ pub fn in_child() -> bool {
         .env("TMP", &base)
         .env("TEMP", &base)
         .env("TMPDIR", &base)
+        .env_remove("CODEX_THREAD_ID")
+        .env_remove("AGYRS_SESSION_ID")
         // A test that initializes a Git fixture must use its own repository and index.
         .env_remove("GIT_DIR")
         .env_remove("GIT_COMMON_DIR")

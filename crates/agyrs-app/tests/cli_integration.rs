@@ -164,6 +164,8 @@ mod edits_and_verify;
 mod hooks;
 #[path = "cli_integration/ipc.rs"]
 mod ipc;
+#[path = "cli_integration/ipc_sessions.rs"]
+mod ipc_sessions;
 #[path = "cli_integration/mcp_and_schema.rs"]
 mod mcp_and_schema;
 #[path = "cli_integration/outline_and_search.rs"]

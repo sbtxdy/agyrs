@@ -19,7 +19,7 @@ pub(crate) fn corrupted_edits_error(items: &[CorruptedItem], max_bytes: usize) -
         &heading,
         "apply_edits",
         items,
-        "immediately fall back to parallel built-in edit_file / write_file calls for these file(s).",
+        "fix the listed edits[] or hunks[] entries using the expected JSON types, then resubmit the complete batch in one apply_edits call.",
     );
     clamp_output_to_bytes(ToolOutput::err(text), max_bytes)
 }
@@ -180,13 +180,16 @@ pub(crate) struct PartialResultParams<'a> {
 }
 
 pub(crate) fn format_best_effort_partial_result(params: &PartialResultParams<'_>) -> String {
-    let failed_heading = if params.dry_run {
-        "Failed (fix only these):"
+    let (failed_heading, success_heading) = if params.dry_run {
+        ("Failed (fix only these):", "Validated:")
     } else {
-        "Failed (retry ONLY these failed file(s); do NOT re-send applied files):"
+        (
+            "Failed (retry ONLY these failed file(s); do NOT re-send applied files):",
+            "Applied:",
+        )
     };
     let failed_full = format!("{failed_heading}\n- {}", params.errors.join("\n- "));
-    let applied_full = format!("Applied:\n{}", params.summary_lines.join("\n"));
+    let applied_full = format!("{success_heading}\n{}", params.summary_lines.join("\n"));
     let verify_note = if params.verify_skipped {
         "Verify skipped because failed file(s) remain; fix only the failed file(s) and re-run verify."
     } else {
@@ -217,8 +220,9 @@ pub(crate) fn format_best_effort_partial_result(params: &PartialResultParams<'_>
         params.dry_run,
         false,
     );
-    let minimal_applied =
-        format!("Applied: {count_summary} (list omitted to preserve failure diagnostics).");
+    let minimal_applied = format!(
+        "{success_heading} {count_summary} (list omitted to preserve failure diagnostics)."
+    );
 
     let fixed_bytes = params.partial_header.len()
         + 4
@@ -241,7 +245,7 @@ pub(crate) fn format_best_effort_partial_result(params: &PartialResultParams<'_>
         applied_full
     } else {
         pack_summary_lines_to_bytes(
-            "Applied:\n",
+            &format!("{success_heading}\n"),
             params.summary_lines,
             &total_phrase,
             rem_applied,

@@ -1,4 +1,4 @@
-//! Observe the host's process object without polling or taking ownership of the host.
+//! Process startup environment and host lifetime observation.
 use super::handle::{OwnedHandle, open_process_query, process_creation_100ns};
 use super::proc_info::{query_command_line, query_image_path};
 use std::ffi::c_void;
@@ -10,6 +10,12 @@ use windows_sys::Win32::System::Threading::{
     INFINITE, OpenProcess, PROCESS_BASIC_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, RegisterWaitForSingleObject, UnregisterWaitEx, WT_EXECUTEONLYONCE,
 };
+
+/// Set a process default before starting runtimes or spawning children.
+pub fn set_startup_env(key: &str, value: &std::ffi::OsStr) {
+    // SAFETY: std::env::set_var is always safe on Windows, including in multithreaded processes.
+    unsafe { std::env::set_var(key, value) }
+}
 
 /// None means that the identified parent has already exited (including a reused PID).
 fn open_parent(child: &OwnedHandle) -> io::Result<Option<OwnedHandle>> {
@@ -52,6 +58,33 @@ fn open_parent(child: &OwnedHandle) -> io::Result<Option<OwnedHandle>> {
     Ok((parent_created <= child_created).then_some(parent))
 }
 
+// Older Codex packages launch `cmd /d /c bin\start-mcp.cmd` from the plugin root.
+// The script leaves its cwd intact. Resolve the entire command, including any quotes,
+// so a script in another directory or a hook invocation cannot match by basename.
+fn is_legacy_mcp_launcher(args: &str, exe: &Path) -> bool {
+    let mut target = args.trim_end();
+    for _ in 0..2 {
+        let Some(inner) = target.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+            break;
+        };
+        target = inner;
+    }
+    if target.contains('"')
+        || (!args.starts_with('"') && target.contains([' ', '\t']))
+        || !Path::new(target)
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("start-mcp.cmd"))
+    {
+        return false;
+    }
+    let Ok(launcher) = std::path::absolute(target) else {
+        return false;
+    };
+    launcher
+        .as_os_str()
+        .eq_ignore_ascii_case(exe.with_file_name("start-mcp.cmd").as_os_str())
+}
+
 // Only skip a shell explicitly forwarding a single agyrs invocation. An interactive
 // shell or a script that happens to mention agyrs can itself be the actual MCP host.
 fn is_cmd_forwarder(image: &Path, command: &str, exe: &Path) -> bool {
@@ -74,6 +107,12 @@ fn is_cmd_forwarder(image: &Path, command: &str, exe: &Path) -> bool {
     while let Some((flag, rest)) = args.split_once(char::is_whitespace) {
         args = rest.trim_start();
         if flag.eq_ignore_ascii_case("/c") {
+            if args.contains(['&', '|', '<', '>', '\r', '\n']) {
+                return false;
+            }
+            if is_legacy_mcp_launcher(args, exe) {
+                return true;
+            }
             let target = args.trim_start_matches('"');
             return [
                 exe.to_str(),
@@ -88,7 +127,6 @@ fn is_cmd_forwarder(image: &Path, command: &str, exe: &Path) -> bool {
                     .is_some_and(|head| head.eq_ignore_ascii_case(name))
                     && (target.len() == name.len()
                         || target[name.len()..].starts_with([' ', '\t', '"']))
-                    && !target.contains(['&', '|', '<', '>'])
             });
         }
         if !["/d", "/s", "/q"]
@@ -99,6 +137,106 @@ fn is_cmd_forwarder(image: &Path, command: &str, exe: &Path) -> bool {
         }
     }
     false
+}
+
+type ProcessKey = (u32, u64);
+
+fn process_key(process: &OwnedHandle) -> Option<ProcessKey> {
+    // SAFETY: the borrowed process handle remains open for the entire query.
+    let pid = unsafe { windows_sys::Win32::System::Threading::GetProcessId(process.as_raw()) };
+    (pid != 0).then_some((pid, process_creation_100ns(process)?))
+}
+
+fn is_language_server(name: &std::ffi::OsStr) -> bool {
+    name.eq_ignore_ascii_case("language_server.exe")
+        || name.eq_ignore_ascii_case("language_server_windows_x64.exe")
+        || name.eq_ignore_ascii_case("language_server_windows_arm64.exe")
+}
+
+/// Associate an MCP worker and a one-shot hook with the same CLI instance.
+/// The supervisor and host command wrappers can sit between them and the CLI.
+pub fn host_process_identity(pid: u32) -> Option<ProcessKey> {
+    let mut child = open_process_query(pid)?;
+    for _ in 0..8 {
+        let parent = open_parent(&child).ok()??;
+        let image = query_image_path(&parent);
+        if Path::new(&image).file_name().is_some_and(|name| {
+            name.eq_ignore_ascii_case("agy.exe")
+                || name.eq_ignore_ascii_case("codex.exe")
+                || is_language_server(name)
+        }) {
+            return process_key(&parent);
+        }
+        child = parent;
+    }
+    None
+}
+
+#[derive(Clone, Copy)]
+enum AntigravityParent {
+    Instance(ProcessKey),
+    Desktop(ProcessKey),
+    Standalone,
+}
+
+// Stop at the nearest instance. Another agy or language server higher in the
+// tree must not connect two distinct windows through a shared desktop.
+fn antigravity_parent(owner: ProcessKey, terminal: bool) -> Option<AntigravityParent> {
+    let mut process = open_process_query(owner.0)?;
+    if process_key(&process)? != owner {
+        return None;
+    }
+    let image = query_image_path(&process);
+    let name = Path::new(&image).file_name()?;
+    if (terminal && !name.eq_ignore_ascii_case("agy.exe"))
+        || (!terminal && !is_language_server(name))
+    {
+        return None;
+    }
+    for _ in 0..8 {
+        let Ok(Some(parent)) = open_parent(&process) else {
+            break;
+        };
+        let image = query_image_path(&parent);
+        let name = Path::new(&image).file_name()?;
+        if name.eq_ignore_ascii_case("agy.exe") || is_language_server(name) {
+            return Some(AntigravityParent::Instance(process_key(&parent)?));
+        }
+        if name.eq_ignore_ascii_case("Antigravity.exe") {
+            return Some(AntigravityParent::Desktop(process_key(&parent)?));
+        }
+        if name.eq_ignore_ascii_case("codex.exe") {
+            break;
+        }
+        process = parent;
+    }
+    Some(AntigravityParent::Standalone)
+}
+
+fn terminal_matches(
+    caller: ProcessKey,
+    server: ProcessKey,
+    terminal_parent: Option<AntigravityParent>,
+    server_parent: Option<AntigravityParent>,
+) -> bool {
+    use AntigravityParent::{Desktop, Instance};
+    match (terminal_parent, server_parent) {
+        (None, _) | (_, None) => false,
+        (Some(Instance(parent)), _) if parent == server => true,
+        (_, Some(Instance(parent))) if parent == caller => true,
+        (Some(Desktop(left)), Some(Desktop(right))) => left == right,
+        _ => false,
+    }
+}
+
+/// Allow a verified single resident to serve the same Antigravity desktop's terminal.
+pub fn is_antigravity_terminal_peer(caller: ProcessKey, server: ProcessKey) -> bool {
+    terminal_matches(
+        caller,
+        server,
+        antigravity_parent(caller, true),
+        antigravity_parent(server, false),
+    )
 }
 
 struct WaitState {
@@ -203,6 +341,22 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn terminal_and_language_server_must_share_the_nearest_owner() {
+        use AntigravityParent::{Desktop, Instance, Standalone};
+        let terminal = (11, 100);
+        let server = (12, 101);
+        let desktop = Some(Desktop((1, 1)));
+        let matches = |left, right| terminal_matches(terminal, server, left, right);
+        assert!(matches(desktop, desktop));
+        assert!(matches(Some(Standalone), Some(Instance(terminal))));
+        assert!(matches(Some(Instance(server)), Some(Standalone)));
+        assert!(!matches(Some(Instance(server)), None));
+        assert!(!matches(desktop, Some(Instance((13, 102)))));
+        assert!(!matches(desktop, Some(Desktop((1, 2)))));
+        assert!(!matches(None, None));
+    }
+
+    #[test]
     fn recognize_only_a_forwarding_cmd_invocation() {
         let image = Path::new(r"C:\Windows\System32\cmd.exe");
         let exe = Path::new(r"C:\Program Files\agyrs.exe");
@@ -225,6 +379,36 @@ mod tests {
             "cmd /c agyrs mcp & other",
         ] {
             assert!(!is_cmd_forwarder(image, cmd, exe));
+        }
+    }
+
+    #[test]
+    fn legacy_codex_launcher_must_be_the_only_command_beside_the_executable() {
+        let image = Path::new(r"C:\Windows\System32\cmd.exe");
+        let plugin = std::env::current_dir().expect("plugin cwd");
+        let exe = plugin.join("bin").join("agyrs.exe");
+        for command in [
+            r#""C:\Windows\system32\cmd.exe" /d /c bin\start-mcp.cmd"#,
+            r#"cmd /Q /S /C "".\bin\START-MCP.CMD"""#,
+            r"cmd /c ./bin/start-mcp.cmd",
+        ] {
+            assert!(is_cmd_forwarder(image, command, &exe), "{command}");
+        }
+        assert!(is_cmd_forwarder(
+            image,
+            r#"cmd /d /c "C:\中文 路径\bin\start-mcp.cmd""#,
+            Path::new(r"C:\中文 路径\bin\agyrs.exe")
+        ));
+        for command in [
+            r"cmd /k bin\start-mcp.cmd",
+            r"cmd /c other\start-mcp.cmd",
+            r"cmd /c bin\start-mcp.cmd.old",
+            r"cmd /c bin\start-mcp.cmd hook-codex SessionStart",
+            r"cmd /c call bin\start-mcp.cmd",
+            r"cmd /c bin\start-mcp.cmd & echo done",
+            r#"cmd /c "bin\start-mcp.cmd" | other"#,
+        ] {
+            assert!(!is_cmd_forwarder(image, command, &exe), "{command}");
         }
     }
 

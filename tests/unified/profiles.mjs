@@ -317,6 +317,16 @@ test('escaped MCP results preserve complete spill paths and continuation notes',
   }
   const tiny = await call(client, 'read_slices', { slices: [{ path: 'dense.rs' }], max_chars: 64 })
   assert.ok([...text(tiny)].length <= 64 && (text(tiny).includes('max_chars') || existsSync(text(tiny))), text(tiny))
+  const cursor = tiny.structuredContent.cursor
+  assert.equal(cursor.tool, 'read_slices')
+  const prefix = text(tiny).match(/^1:([^\n]+)/u)[1]
+  const next = cursor.arguments.slices[0]
+  assert.equal(next.start_line, 1)
+  assert.equal(next.start_char, [...prefix].length)
+  assert.match(next.expected_rev, /^[0-9a-f]{12}$/)
+  const resumed = await call(client, cursor.tool, cursor.arguments)
+  const suffix = text(resumed).match(/^1:([^\n]+)/mu)[1]
+  assert.equal(prefix + suffix, source.split('\n')[0])
 })
 
 test('shell first call publishes hook policies for all client roots', options, async t => {

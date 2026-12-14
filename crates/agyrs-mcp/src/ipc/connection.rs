@@ -274,6 +274,9 @@ fn register_session_frame(
             continue;
         }
         let canon = canonicalize_best_effort(&path);
+        if server.is_spill_dir(&canon) {
+            continue;
+        }
         let dup = seen_canons.iter().any(|existing| {
             if cfg!(windows) {
                 existing
@@ -292,7 +295,10 @@ fn register_session_frame(
         }
     }
 
-    if roots.is_empty() || roots_sync.is_some_and(|sync| !sync.try_claim_or_match_roots(&roots)) {
+    let ambiguous = frame.get("ambiguous_session") == Some(&Value::Bool(true));
+    if roots.is_empty()
+        || roots_sync.is_some_and(|sync| !sync.try_claim_or_match_roots(&roots, !ambiguous))
+    {
         return json!({
             "v": IPC_PROTOCOL_VERSION,
             "ok": false,
@@ -313,7 +319,11 @@ fn register_session_frame(
     server.seed_active_roots(&roots);
     if let Some(cid) = conversation_id {
         for root in &roots {
-            agyrs_edits::register_workspace_session(root, cid);
+            server.sessions().register_workspace_session(root, cid);
+        }
+    } else if ambiguous {
+        for root in &roots {
+            server.sessions().mark_ambiguous(root);
         }
     }
     if let Some(cb) = on_session_registered {
@@ -323,7 +333,7 @@ fn register_session_frame(
         let warm_roots = roots;
         tokio::task::spawn_blocking(move || warm_roots_blocking(&warm_roots));
     }
-    json!({ "v": IPC_PROTOCOL_VERSION, "ok": true })
+    json!({ "v": IPC_PROTOCOL_VERSION, "ok": true, "session_bound": conversation_id.is_some() })
 }
 
 async fn run_dispatch_with_cancel<R: tokio::io::AsyncBufRead + Unpin>(

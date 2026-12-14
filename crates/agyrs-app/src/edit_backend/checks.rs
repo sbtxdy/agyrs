@@ -8,21 +8,21 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::watch;
 
 #[derive(Clone)]
 struct CheckLink {
     audit_id: String,
     root: PathBuf,
-    session: String,
-    current_id: Option<String>,
+    run: Option<(String, String)>,
     rerun: String,
 }
 
 #[derive(Default)]
 pub(crate) struct AgyrsVerifyCompactor {
     roots: OnceLock<(watch::Receiver<Vec<PathBuf>>, Option<PathBuf>)>,
+    sessions: OnceLock<Arc<agyrs_edits::WorkspaceSessions>>,
     links: Mutex<VecDeque<CheckLink>>,
 }
 
@@ -31,7 +31,9 @@ impl AgyrsVerifyCompactor {
         &self,
         roots: watch::Receiver<Vec<PathBuf>>,
         default: Option<PathBuf>,
+        sessions: Arc<agyrs_edits::WorkspaceSessions>,
     ) {
+        let _ = self.sessions.set(sessions);
         let _ = self.roots.set((roots, default));
     }
 
@@ -80,43 +82,50 @@ fn auto_record(root: &Path, request: &CheckRequest<'_>) -> bool {
     })
 }
 
+async fn begin_recording(
+    sessions: &agyrs_edits::WorkspaceSessions,
+    root: &Path,
+    request: &CheckRequest<'_>,
+) -> Result<(String, Recording), String> {
+    let session = sessions.resolve(root, None)?;
+    ensure_verify_delta_snapshot_provider();
+    let identity = if request.login || request.stdin.is_some() || request.args.is_some() {
+        // NUL cannot occur in a plain command. The journal stores just the hash.
+        format!(
+            "\0{}",
+            json!([request.command, request.args, request.stdin, request.login])
+        )
+    } else {
+        request.command.to_owned()
+    };
+    let run = Recording::begin(
+        root,
+        Some(&session),
+        &identity,
+        request.runtime,
+        request.cwd,
+    )
+    .await?;
+    Ok((session, run))
+}
+
 impl CheckBackend for AgyrsVerifyCompactor {
     fn start<'a>(&'a self, request: CheckRequest<'a>) -> CheckFuture<'a, Option<PendingCheck>> {
         Box::pin(async move {
             let root = self.workspace(request.cwd);
-            let session = agyrs_edits::resolve_session_id(&root, None);
             let record = request
                 .record
                 .unwrap_or_else(|| auto_record(&root, &request));
-            let pending = if record {
-                ensure_verify_delta_snapshot_provider();
-                let identity = if request.login || request.stdin.is_some() || request.args.is_some()
-                {
-                    // NUL cannot occur in a plain command. The journal stores just the hash.
-                    format!(
-                        "\0{}",
-                        json!([request.command, request.args, request.stdin, request.login])
-                    )
-                } else {
-                    request.command.to_owned()
-                };
-                Some(
-                    Recording::begin(
-                        &root,
-                        Some(&session),
-                        &identity,
-                        request.runtime,
-                        request.cwd,
-                    )
-                    .await,
-                )
+            let scope = record.then(|| self.sessions.get_or_init(Arc::default).for_request());
+            let pending = if let Some(sessions) = &scope {
+                Some(begin_recording(sessions, &root, &request).await)
             } else {
                 None
             };
-            let current_id = pending
+            let run = pending
                 .as_ref()
                 .and_then(|r| r.as_ref().ok())
-                .map(|run| run.id().to_string());
+                .map(|(session, run)| (session.clone(), run.id().to_owned()));
             let rerun = agyrs_shell::audit::redact_command(request.command, request.runtime);
             let mut links = self.links.lock();
             if links.len() == 128 {
@@ -125,11 +134,10 @@ impl CheckBackend for AgyrsVerifyCompactor {
             links.push_back(CheckLink {
                 audit_id: request.audit_id.into(),
                 root,
-                session,
-                current_id,
+                run,
                 rerun: rerun.chars().take(384).collect(),
             });
-            let Ok(run) = pending? else {
+            let Ok((_, run)) = pending? else {
                 return Some(PendingCheck {
                     id: String::new(),
                     finish: Box::new(|_| Box::pin(async { "unavailable".into() })),
@@ -139,6 +147,8 @@ impl CheckBackend for AgyrsVerifyCompactor {
                 id: run.id().to_owned(),
                 finish: Box::new(move |capture| {
                     Box::pin(async move {
+                        // The job observer owns the reservation through the final journal write.
+                        let _scope = scope;
                         let executed =
                             agyrs_verify::prepare_executed_verify("exec", capture.output, 0, 3600);
                         let observation =
@@ -174,7 +184,7 @@ impl CheckBackend for AgyrsVerifyCompactor {
                 "errors":errors,"verification":"unavailable"});
             let (root, run) = if let Some(link) = link {
                 context["rerun"] = json!(link.rerun);
-                (link.root, link.current_id.map(|id| (link.session, id)))
+                (link.root, link.run)
             } else {
                 (self.workspace(cwd), None)
             };
@@ -280,6 +290,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_pending_recordings_hold_default_scopes() {
+        if !isolated_plugin_data::in_child() {
+            return;
+        }
+        let ws = LogWorkspace::new(env::temp_dir().join("workspace"));
+        let checks = AgyrsVerifyCompactor::default();
+        let (_, roots) = watch::channel(vec![ws.root.clone()]);
+        let sessions = Arc::new(agyrs_edits::WorkspaceSessions::default());
+        let leases = Arc::new(());
+        let probe = Arc::downgrade(&leases);
+        sessions.set_default_scope_guard(Some(Arc::new(move |_| {
+            Ok(Some(Box::new(Arc::clone(&leases))))
+        })));
+        checks.bind_roots(roots, None, sessions);
+        let start = |record| checks.start(check_request(&ws.cwd, "check", record));
+        assert!(start(false).await.is_none());
+        assert_eq!(probe.strong_count(), 1);
+        let pending = start(true).await.expect("recorded check");
+        assert_eq!(probe.strong_count(), 2);
+        assert_eq!((pending.finish)(failed_capture()).await, "failed");
+        assert_eq!(probe.strong_count(), 1);
+        drop(start(true).await.expect("cancelled check"));
+        assert_eq!(probe.strong_count(), 1);
+    }
+
+    #[tokio::test]
     async fn failure_context_refreshes_the_linked_run_and_diagnostic_digest_together() {
         if !isolated_plugin_data::in_child() {
             return;
@@ -287,7 +323,7 @@ mod tests {
         let ws = LogWorkspace::new(env::temp_dir().join("workspace"));
         let checks = AgyrsVerifyCompactor::default();
         let (_, roots) = watch::channel(vec![ws.root.clone()]);
-        checks.bind_roots(roots, None);
+        checks.bind_roots(roots, None, Arc::default());
         let record = async |audit_id: &str| {
             let pending = checks
                 .start(check_request(&ws.cwd, audit_id, true))
@@ -336,7 +372,7 @@ mod tests {
         let ws = LogWorkspace::new(root);
         let checks = AgyrsVerifyCompactor::default();
         let (sender, roots) = watch::channel(vec![ws.root.clone()]);
-        checks.bind_roots(roots, None);
+        checks.bind_roots(roots, None, Arc::default());
         let pending = checks
             .start(check_request(&ws.cwd, "unrecorded", false))
             .await;
@@ -371,7 +407,7 @@ mod tests {
 
         let declared = PathBuf::from(dir.as_os_str().to_ascii_lowercase());
         let (_, roots) = watch::channel(vec![declared]);
-        checks.bind_roots(roots, dir.parent().map(Path::to_owned));
+        checks.bind_roots(roots, dir.parent().map(Path::to_owned), Arc::default());
         assert_eq!(
             checks.workspace(&dir.join("src")),
             canonicalize_best_effort(&dir)

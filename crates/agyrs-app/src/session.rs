@@ -3,8 +3,9 @@ use crate::edit_backend::{AgyrsVerifyCompactor, windows_edit_services};
 use crate::registry::{Engine, Registry};
 pub(crate) use crate::session_helpers::observe_host_exit;
 use crate::session_helpers::{
-    WorkerRestoreReader, build_execution_config, build_unified_capabilities, dedup_root_strings,
-    format_unknown_tool_error, resolve_ambiguous_roots_guard, sync_hook_policy_for_roots,
+    CheckpointSessions, build_execution_config, build_unified_capabilities, dedup_root_strings,
+    format_unknown_tool_error, resolve_ambiguous_roots_guard, restore_checkpoint_sessions,
+    sync_hook_policy_for_roots, validate_session_fallback,
 };
 use agyrs_core::limits::HostKind;
 use agyrs_core::mcp_proto::DEFAULT_CACHE_TTL_MS;
@@ -106,7 +107,11 @@ impl UnifiedSession {
         .with_ipc_only_tools(ipc_only_tools)
         .with_workspace_root_sync(true);
         let roots_rx = shell.workspace().subscribe_roots();
-        checks.bind_roots(roots_rx.clone(), workspace.clone());
+        checks.bind_roots(
+            roots_rx.clone(),
+            workspace.clone(),
+            Arc::clone(code.sessions()),
+        );
         Self {
             shell,
             code: Arc::new(code),
@@ -191,37 +196,6 @@ impl UnifiedSession {
 
     fn sync_hook_policy_for_roots(&self, roots: &[PathBuf]) {
         sync_hook_policy_for_roots(roots, &self.read_only_dirs, &self.written_policy_hashes);
-    }
-
-    fn restore_worker_session_default_root(&self, root: PathBuf) -> bool {
-        if !self.worker_mode || self.workspace.is_some() || !root.is_dir() {
-            return false;
-        }
-        if agyrs_core::paths::detect_unsafe_fallback_cwd(&root, self.plugin_root.as_deref())
-            .is_some()
-        {
-            return false;
-        }
-        self.shell
-            .workspace()
-            .set_session_default_root(Some(root.clone()));
-        self.sync_hook_policy_for_roots(std::slice::from_ref(&root));
-        true
-    }
-
-    fn restore_worker_ambiguous_session_roots(&self, roots: Vec<PathBuf>) -> bool {
-        if !self.worker_mode || self.workspace.is_some() {
-            return false;
-        }
-        self.shell
-            .workspace()
-            .mark_session_default_root_ambiguous(roots);
-        let restored = self.shell.workspace().ambiguous_session_roots();
-        if restored.is_empty() {
-            return false;
-        }
-        self.sync_hook_policy_for_roots(&restored);
-        true
     }
 }
 
@@ -311,10 +285,7 @@ impl McpHandler for UnifiedSession {
             .get()
             .map_or(0, |counter| counter.load(Ordering::Acquire));
         let workspace_roots = dedup_root_strings(self.roots_rx.borrow().iter());
-        let active_rx = self.code.subscribe_active_roots();
-        let active_snapshot = active_rx.borrow().clone();
-        let tracked_roots = self.code.tracked_workspace_roots();
-        let active_roots = dedup_root_strings(active_snapshot.iter().chain(tracked_roots.iter()));
+        let active_roots = self.code.discovery_roots();
         let workspace = self.shell.workspace();
         let session_default_root = workspace
             .session_default_root()
@@ -331,9 +302,47 @@ impl McpHandler for UnifiedSession {
             "active_roots": active_roots,
             "session_default_root": session_default_root,
             "ambiguous_session_roots": ambiguous_session_roots,
+            "checkpoint_sessions": self.code.sessions().snapshot(),
             "pid": std::process::id(),
             "build_git_sha": agyrs_mcp::build_git_sha(),
         }))
+    }
+
+    fn restore_worker_session(
+        &self,
+        default_root: Option<PathBuf>,
+        ambiguous_roots: Vec<PathBuf>,
+        checkpoint_sessions: CheckpointSessions,
+    ) -> Result<(), RpcError> {
+        if !self.worker_mode {
+            return Err(RpcError::method_not_found("agyrs/restoreRoots"));
+        }
+        let fallback = if ambiguous_roots.is_empty() {
+            default_root.as_slice()
+        } else {
+            &ambiguous_roots
+        };
+        if self.workspace.is_none() {
+            validate_session_fallback(fallback, self.plugin_root.as_deref())
+                .map_err(RpcError::invalid_params)?;
+        }
+        restore_checkpoint_sessions(self.code.sessions(), checkpoint_sessions)
+            .map_err(RpcError::invalid_params)?;
+        if self.workspace.is_none() && !fallback.is_empty() {
+            let workspace = self.shell.workspace();
+            if ambiguous_roots.is_empty() {
+                workspace.set_session_default_root(default_root.clone());
+            } else {
+                workspace.mark_session_default_root_ambiguous(ambiguous_roots.clone());
+                if workspace.ambiguous_session_roots() != ambiguous_roots {
+                    return Err(RpcError::invalid_params(
+                        "Incomplete ambiguous_session_roots restore",
+                    ));
+                }
+            }
+            self.sync_hook_policy_for_roots(fallback);
+        }
+        Ok(())
     }
 
     fn restore_worker_roots(
@@ -641,20 +650,8 @@ where
         cleanup_shutdown.cancelled().await;
         shell.close().await;
     });
-    let restore_default = Arc::clone(&session);
-    let restore_ambiguous = Arc::clone(&session);
-    let wrapped_reader = WorkerRestoreReader::new(
-        reader,
-        worker_mode,
-        move |root| {
-            restore_default.restore_worker_session_default_root(root);
-        },
-        move |roots| {
-            restore_ambiguous.restore_worker_ambiguous_session_roots(roots);
-        },
-    );
     let result = driver
-        .run_with_output_shutdown(wrapped_reader, writer, session, output_shutdown)
+        .run_with_output_shutdown(reader, writer, session, output_shutdown)
         .await;
     if worker_mode {
         // Under supervisor hot-reload, stop IPC discovery/accepts first and let any IPC calls

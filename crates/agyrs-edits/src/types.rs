@@ -1,4 +1,5 @@
 use agyrs_core::ToolOutput;
+use agyrs_core::workspace::FileChangeStamp;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -188,6 +189,8 @@ pub struct FileEditInput {
     pub hunks: Vec<EditHunk>,
     pub create: Option<String>,
     pub overwrite: bool,
+    /// Permit a large whole-file shrink with an omission marker on this edit only.
+    pub allow_truncation: bool,
     pub delete: bool,
     pub rename_to: Option<String>,
     pub replace_symbol: Option<String>,
@@ -230,6 +233,7 @@ pub(crate) struct PreparedBatch {
     pub(crate) writable_roots: Vec<(PathBuf, PathBuf)>,
     pub(crate) norm_base: PathBuf,
     pub(crate) canon_base: PathBuf,
+    pub(crate) checkpoint_root: PathBuf,
     pub(crate) read_only_dirs: Vec<(PathBuf, PathBuf)>,
     pub(crate) all_entries: Vec<MergedEditEntry>,
 }
@@ -243,6 +247,8 @@ pub(crate) struct MergedEditEntry {
     pub(crate) rel_path: String,
     pub(crate) create: Option<String>,
     pub(crate) overwrite: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) allow_truncation: bool,
     pub(crate) delete: bool,
     pub(crate) rename_to_abs: Option<PathBuf>,
     pub(crate) rename_target_path: Option<PathBuf>,
@@ -271,6 +277,18 @@ pub(crate) struct CasMetadata {
     pub(crate) len: u64,
     pub(crate) modified: Option<SystemTime>,
     pub(crate) captured_at: SystemTime,
+    pub(crate) stamp: FileChangeStamp,
+}
+
+impl CasMetadata {
+    pub(crate) fn from_fs(meta: &std::fs::Metadata, stamp: FileChangeStamp) -> Self {
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            captured_at: SystemTime::now(),
+            stamp,
+        }
+    }
 }
 
 /// Snapshot of a disk entry's pre-commit state captured during Phase 1 planning

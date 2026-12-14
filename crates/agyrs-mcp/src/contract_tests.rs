@@ -633,6 +633,7 @@ fn tool_needs_workspace_roots_covers_every_root_consuming_tool_and_aligns_with_s
         .collect();
     let expected_direct: BTreeSet<&str> = [
         "apply_edits",
+        "read_slices",
         "checkpoint",
         "changes",
         "rename_symbol",
@@ -1113,6 +1114,9 @@ fn apply_edits_schema_keys_match_validator_whitelists_exactly() {
     );
     assert!(edit_schema_keys.contains("replace_symbol"));
     assert!(edit_schema_keys.contains("insert_symbol"));
+    let item = &apply_schema["properties"]["edits"]["items"]["properties"];
+    assert_eq!(item["allow_truncation"]["type"], "boolean");
+    assert!(!root_schema_keys.contains("allow_truncation"));
     assert!(root_schema_keys.contains("format"));
     assert!(root_schema_keys.contains("session_id"));
     let ast = &apply_schema["properties"]["edits"]["items"]["properties"]["ast"];
@@ -1129,6 +1133,7 @@ fn apply_edits_schema_keys_match_validator_whitelists_exactly() {
         &apply_schema["properties"]["edits"]["items"]["properties"]["hunks"]["items"],
     );
     let hunk_whitelist: BTreeSet<&str> = agyrs_edits::HUNK_KEYS.iter().copied().collect();
+    assert!(!hunk_schema_keys.contains("allow_truncation"));
     assert_eq!(
         hunk_schema_keys, hunk_whitelist,
         "apply_edits hunk schema properties drifted from HUNK_KEYS"

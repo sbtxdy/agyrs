@@ -1,6 +1,137 @@
 use super::*;
 
 #[test]
+fn interleaved_cli_edits_follow_caller_scope_after_a_second_window_exits() {
+    use std::time::{Duration, Instant};
+
+    let ws = TempDirGuard::new("session-windows");
+    let state = TempDirGuard::new("session-store");
+    let cli = || {
+        let mut cmd = sandboxed_bin_cmd(state.path());
+        cmd.current_dir(ws.path())
+            .env_remove("AGYRS_NO_IPC")
+            .env_remove("AGYRS_SESSION_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("AGYRS_WRITABLE_DIRS")
+            .env_remove("AGYRS_READ_ONLY_DIRS");
+        cmd
+    };
+    let launch = |thread: &str| {
+        let host = cli()
+            .args(["mcp", "--ipc", "--workspace"])
+            .arg(ws.path())
+            .env("CODEX_THREAD_ID", thread)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let discovery = state.path().join(format!("ipc/session-{}.json", host.id()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !discovery.is_file() {
+            assert!(Instant::now() < deadline, "missing {discovery:?}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        host
+    };
+    let run = |thread: &str, args: &[&str]| {
+        let output = cli()
+            .env("AGYRS_SESSION_ID", "inherited-parent")
+            .env("CODEX_THREAD_ID", thread)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}{}",
+            stdout_str(&output),
+            stderr_str(&output)
+        );
+        stdout_str(&output)
+    };
+    let parent = launch("parent-window");
+    let child = launch("child-window");
+    for name in ["first.txt", "second.txt", "explicit.txt"] {
+        std::fs::write(ws.path().join(name), "original").unwrap();
+    }
+    let edit = |name| {
+        [
+            "apply",
+            "--path",
+            name,
+            "--target",
+            "original",
+            "--replacement",
+            "updated",
+        ]
+    };
+    let ambiguous = cli().args(edit("first.txt")).output().unwrap();
+    assert!(!ambiguous.status.success());
+    assert!(format!("{}{}", stdout_str(&ambiguous), stderr_str(&ambiguous)).contains("session_id"));
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("first.txt")).unwrap(),
+        "original"
+    );
+
+    let first = run("parent-window", &edit("first.txt"));
+    assert!(
+        first.contains("[tx: t001]") && first.contains("[session:"),
+        "{first}"
+    );
+    let second = run("child-window", &edit("second.txt"));
+    assert!(second.contains("[tx: t001]"), "{second}");
+    let mut explicit = edit("explicit.txt").to_vec();
+    explicit.extend(["--session-id", "parent-window"]);
+    assert!(run("child-window", &explicit).contains("[tx: t002]"));
+
+    let rejected = cli()
+        .args(["checkpoint", "rollback", "last"])
+        .output()
+        .unwrap();
+    assert!(!rejected.status.success());
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("explicit.txt")).unwrap(),
+        "updated"
+    );
+    assert!(child.wait_with_output().unwrap().status.success());
+    let list = run("parent-window", &["checkpoint", "list"]);
+    assert!(
+        list.contains("first.txt") && list.contains("explicit.txt") && !list.contains("second.txt"),
+        "{list}"
+    );
+    let other = run("child-window", &["checkpoint", "list"]);
+    assert!(
+        other.contains("second.txt") && !other.contains("first.txt"),
+        "{other}"
+    );
+    let preview = run(
+        "child-window",
+        &["checkpoint", "rollback", "last", "--dry-run"],
+    );
+    assert!(
+        preview.contains("[Checkpoint root:") && preview.contains("[session:"),
+        "{preview}"
+    );
+    let rev = preview
+        .lines()
+        .find_map(|line| line.strip_prefix("plan_rev: "))
+        .unwrap();
+    let rollback = run(
+        "child-window",
+        &["checkpoint", "rollback", "last", "--plan-rev", rev],
+    );
+    assert!(rollback.contains("[Checkpoint root:"), "{rollback}");
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("second.txt")).unwrap(),
+        "original"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("first.txt")).unwrap(),
+        "updated"
+    );
+    assert!(parent.wait_with_output().unwrap().status.success());
+}
+
+#[test]
 fn phase_c_ipc_bridge_live_host_forwarding_write_through_and_cleanup() {
     use std::time::{Duration, Instant};
 

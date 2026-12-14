@@ -6,7 +6,7 @@ pub use journal::delta as verify_delta;
 #[cfg(test)]
 pub(crate) use journal::has_active_checkpoints;
 pub use journal::{
-    CheckpointEvidence, ExternalBeforeSnapshot, JournalEvent, JournalSource,
+    CheckpointEvidence, ExternalBeforeSnapshot, JournalEvent, JournalSource, ReadJournal,
     capture_external_before_blob, check_read_only_path, close_checkpoint_session,
     commit_external_after_snapshot, commit_external_batch, external_batch_transaction,
     has_ephemeral_checkpoints, read_checkpoint_evidence, register_workspace_session,
@@ -66,7 +66,8 @@ pub use crate::parse::diagnostics::{
 pub use crate::parse::validation::parse_apply_edits_from_json;
 pub use crate::services::{
     EditServices, LockDiagnostics, LockOwner, VerifyLogHandle, VerifyRequest, VerifyResult,
-    VerifyRunner, check_execution_permission, check_verify_handoff,
+    VerifyRunner, WorkspaceSessions, check_execution_permission, check_verify_handoff,
+    environment_session_id,
 };
 pub use crate::types::{
     ApplyEditsRequest, AstEdit, EditHunk, FileEditInput, InsertMode, MAX_EDITS_PER_CALL,
@@ -431,21 +432,15 @@ async fn run_transaction(
     let preview_format = request.preview_format;
     let auto_mark = request.auto_mark;
     let expected_plan = request.plan_id.clone();
-    let mut batch = match prepare_request_batch(
-        request,
-        base_cwd,
-        config,
-        allow_outside_cwd,
-        services.extra_read_only_dirs,
-        services.extra_writable_dirs,
-    ) {
-        Ok(b) => b,
-        Err(err_output) => return clamp_output_to_bytes(err_output, max_bytes),
+    let mut batch =
+        match prepare_request_batch(request, base_cwd, config, allow_outside_cwd, services) {
+            Ok(b) => b,
+            Err(err_output) => return clamp_output_to_bytes(err_output, max_bytes),
+        };
+    let scope_receipt = match journal::bind_checkpoint(services.sessions, &mut batch) {
+        Ok(receipt) => receipt,
+        Err(err) => return ToolOutput::err(err),
     };
-    batch.session_id = Some(resolve_session_id(
-        &batch.canon_base,
-        batch.session_id.as_deref(),
-    ));
 
     let verify_status = if batch.verify.is_some() {
         VerifyStatus::Skipped
@@ -620,7 +615,7 @@ async fn run_transaction(
             batch.verify.is_some() && batch.rollback_on_verify_fail && errors.is_empty();
         let best_effort = batch.best_effort;
         let writable_roots = batch.writable_roots.clone();
-        let canon_base = batch.canon_base.clone();
+        let canon_base = batch.checkpoint_root.clone();
         let read_only_dirs = batch.read_only_dirs.clone();
         let session_id_bg = batch.session_id.clone();
         let conflicts_bg = conflicts.clone();
@@ -790,6 +785,10 @@ async fn run_transaction(
         }
     }
 
+    if batch.dry_run || tx.id().is_some() {
+        tx.suffix.push(' ');
+        tx.suffix.push_str(&scope_receipt);
+    }
     let will_compute_sig_deltas =
         ast_analyzer.is_some() && !(batch.best_effort && !errors.is_empty());
     let cached_old_syms = if will_compute_sig_deltas
@@ -951,10 +950,11 @@ async fn run_transaction(
         .saturating_mul(1_000);
         let deadline = call_started
             + std::time::Duration::from_millis(batch.verify_timeout_ms.min(safe_budget_cap_ms));
-        return run_inline_verify(InlineVerifyContext {
+        let output = run_inline_verify(InlineVerifyContext {
             spec: verify_spec,
             session_id: batch.session_id.as_deref(),
             norm_base: &batch.norm_base,
+            checkpoint_root: &batch.checkpoint_root,
             writable_roots: (!allow_outside_cwd).then_some(batch.writable_roots.as_slice()),
             read_only_dirs: &batch.read_only_dirs,
             deadline,
@@ -982,6 +982,7 @@ async fn run_transaction(
             mutated_paths,
         })
         .await;
+        return tx.finish_read_tracking(output).await;
     }
 
     let cleanup_warnings: &[String] = commit_receipt
@@ -1001,7 +1002,7 @@ async fn run_transaction(
         cleanup_warnings,
         max_bytes,
     });
-    with_edit_state(
+    let output = with_edit_state(
         out,
         if batch.dry_run || written_count == 0 {
             EditEffects::None
@@ -1013,5 +1014,6 @@ async fn run_transaction(
         } else {
             VerifyStatus::NotRun
         },
-    )
+    );
+    tx.finish_read_tracking(output).await
 }

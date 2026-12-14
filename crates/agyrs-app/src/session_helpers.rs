@@ -1,21 +1,15 @@
-//! Session configuration, hook policy sync, and hot-reload stdio framing helpers.
+//! Session configuration, hook policy sync, and hot-reload state validation.
 
+pub(crate) use agyrs_core::mcp_proto::CheckpointSessions;
 use agyrs_shell::jobs::{AuditTarget, JobRegistry, RegistryLimits};
 use agyrs_shell::session::ExecutionServiceConfig;
 use agyrs_shell::shared::tools::ReachableExits;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
-use std::io;
 use std::path::{Path, PathBuf};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, ready};
-use tokio::io::{AsyncBufRead, AsyncRead, ReadBuf};
 use tokio_util::sync::CancellationToken;
-
-const MAX_BOOTSTRAP_LINE_BYTES: usize = 256 * 1024;
-const UTF8_BOM: &[u8] = b"\xef\xbb\xbf";
 
 fn default_audit_target() -> AuditTarget {
     if cfg!(test) {
@@ -237,168 +231,70 @@ pub(crate) fn resolve_ambiguous_roots_guard(
     Ok(Some(inferred))
 }
 
-fn strip_utf8_bom(bytes: &[u8]) -> &[u8] {
-    bytes.strip_prefix(UTF8_BOM).unwrap_or(bytes)
+pub(crate) fn validate_session_fallback(
+    roots: &[PathBuf],
+    plugin_root: Option<&Path>,
+) -> Result<(), &'static str> {
+    if roots.iter().any(|root| {
+        !root.is_absolute()
+            || !root.is_dir()
+            || agyrs_core::paths::detect_unsafe_fallback_cwd(root, plugin_root).is_some()
+    }) {
+        return Err("Cannot restore session fallback roots");
+    }
+    Ok(())
 }
 
-pub(crate) struct WorkerRestoreReader<R> {
-    inner: R,
-    on_default_root: Box<dyn FnMut(PathBuf) + Send>,
-    on_ambiguous_roots: Box<dyn FnMut(Vec<PathBuf>) + Send>,
-    intercepting: bool,
-    line_buf: Vec<u8>,
-    line_pos: usize,
-    line_ready: bool,
+/// Validate the whole snapshot before registering any ownership. Alias paths can refer to
+/// the same workspace, so collect their candidates under the registry's canonical key.
+pub(crate) fn restore_checkpoint_sessions(
+    sessions: &agyrs_edits::WorkspaceSessions,
+    snapshot: CheckpointSessions,
+) -> Result<(), &'static str> {
+    if snapshot.is_empty() {
+        return Ok(());
+    }
+    let mut validated = CheckpointSessions::new();
+    for (root, ids) in snapshot {
+        if !root.is_absolute() || !root.is_dir() {
+            return Err("checkpoint_sessions requires existing absolute workspace directories");
+        }
+        if ids
+            .iter()
+            .any(|id| id.is_empty() || id.trim() != id || id.chars().any(char::is_control))
+        {
+            return Err("checkpoint_sessions contains an invalid session ID");
+        }
+        let root = agyrs_core::paths::canonicalize_best_effort(&root);
+        validated.entry(root).or_default().extend(ids);
+    }
+    for (root, ids) in &validated {
+        if ids.is_empty() {
+            sessions.mark_ambiguous(root);
+        }
+        for id in ids {
+            sessions.register_workspace_session(root, id);
+        }
+    }
+    if !checkpoint_sessions_cover(&sessions.snapshot(), &validated) {
+        return Err("Incomplete checkpoint_sessions restore");
+    }
+    Ok(())
 }
 
-impl<R> WorkerRestoreReader<R> {
-    pub(crate) fn new(
-        inner: R,
-        intercepting: bool,
-        on_default_root: impl FnMut(PathBuf) + Send + 'static,
-        on_ambiguous_roots: impl FnMut(Vec<PathBuf>) + Send + 'static,
-    ) -> Self {
-        Self {
-            inner,
-            on_default_root: Box::new(on_default_root),
-            on_ambiguous_roots: Box::new(on_ambiguous_roots),
-            intercepting,
-            line_buf: Vec::new(),
-            line_pos: 0,
-            line_ready: false,
-        }
-    }
-
-    fn inspect_completed_line(&mut self) {
-        let trimmed = strip_utf8_bom(&self.line_buf).trim_ascii();
-        if trimmed.is_empty() {
-            return;
-        }
-        let Ok(val) = serde_json::from_slice::<Value>(trimmed) else {
-            self.intercepting = false;
-            return;
-        };
-        let method = val.get("method").and_then(Value::as_str);
-        if method == Some("agyrs/restoreRoots") {
-            let ambiguous: Vec<PathBuf> = val
-                .pointer("/params/ambiguous_session_roots")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(PathBuf::from)
-                        .collect()
-                })
-                .unwrap_or_default();
-            if !ambiguous.is_empty() {
-                (self.on_ambiguous_roots)(ambiguous);
-            } else if let Some(root_str) = val
-                .pointer("/params/session_default_root")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                (self.on_default_root)(PathBuf::from(root_str));
-            }
-            self.intercepting = false;
-            return;
-        }
-        if !matches!(
-            method,
-            Some("initialize" | "server/discover" | "notifications/initialized" | "ping")
-        ) {
-            self.intercepting = false;
-        }
-    }
-}
-
-impl<R: AsyncBufRead + Unpin> AsyncRead for WorkerRestoreReader<R> {
-    fn poll_read(
-        self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if buf.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        let mut reader = self;
-        let available = ready!(reader.as_mut().poll_fill_buf(cx))?;
-        let n = available.len().min(buf.remaining());
-        buf.put_slice(&available[..n]);
-        reader.consume(n);
-        Poll::Ready(Ok(()))
-    }
-}
-
-impl<R: AsyncBufRead + Unpin> AsyncBufRead for WorkerRestoreReader<R> {
-    fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
-        let me = self.get_mut();
-        if me.line_ready {
-            if me.line_pos < me.line_buf.len() {
-                return Poll::Ready(Ok(&me.line_buf[me.line_pos..]));
-            }
-            me.line_buf.clear();
-            me.line_pos = 0;
-            me.line_ready = false;
-        }
-        if !me.intercepting {
-            return Pin::new(&mut me.inner).poll_fill_buf(cx);
-        }
-        loop {
-            let chunk = ready!(Pin::new(&mut me.inner).poll_fill_buf(cx))?;
-            if chunk.is_empty() {
-                if !me.line_buf.is_empty() {
-                    me.inspect_completed_line();
-                }
-                me.intercepting = false;
-                break;
-            }
-            let nl = chunk.iter().position(|&b| b == b'\n');
-            let take_len = nl.map_or(chunk.len(), |i| i + 1);
-            let avail = MAX_BOOTSTRAP_LINE_BYTES.saturating_sub(me.line_buf.len());
-            let copy_len = take_len.min(avail);
-            me.line_buf.extend_from_slice(&chunk[..copy_len]);
-            Pin::new(&mut me.inner).consume(copy_len);
-            let pending_bom_prefix =
-                me.line_buf.len() < UTF8_BOM.len() && UTF8_BOM.starts_with(&me.line_buf);
-            if !pending_bom_prefix {
-                let after_bom = strip_utf8_bom(&me.line_buf);
-                if let Some(first) = after_bom.trim_ascii_start().first().copied()
-                    && first != b'{'
-                {
-                    me.intercepting = false;
-                    break;
-                }
-            }
-            if nl.is_some() && copy_len == take_len {
-                me.inspect_completed_line();
-                break;
-            }
-            if me.line_buf.len() >= MAX_BOOTSTRAP_LINE_BYTES {
-                me.intercepting = false;
-                break;
-            }
-        }
-        me.line_ready = true;
-        Poll::Ready(Ok(&me.line_buf))
-    }
-
-    fn consume(self: Pin<&mut Self>, amt: usize) {
-        let me = self.get_mut();
-        if me.line_pos < me.line_buf.len() {
-            me.line_pos = (me.line_pos + amt).min(me.line_buf.len());
-        } else {
-            Pin::new(&mut me.inner).consume(amt);
-        }
-    }
+/// A live binding supersedes an empty marker, but a missing root never does.
+pub(crate) fn checkpoint_sessions_cover(
+    actual: &CheckpointSessions,
+    expected: &CheckpointSessions,
+) -> bool {
+    expected
+        .iter()
+        .all(|(root, ids)| actual.get(root).is_some_and(|bound| ids.is_subset(bound)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tokio::io::{AsyncBufReadExt, BufReader};
 
     #[test]
     fn format_unknown_tool_error_covers_all_8_analyze_actions_and_cli_only_tools() {
@@ -463,101 +359,5 @@ mod tests {
             fallback,
             "MCP error -32602: Tool totally_unknown_tool not found"
         );
-    }
-
-    #[tokio::test]
-    async fn worker_restore_reader_waits_for_complete_frames_across_pending() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let frame = "\u{feff}{\"method\":\"agyrs/restoreRoots\",\"params\":{\"session_default_root\":\"根\"}}\r\n";
-        for size in 1..=frame.len() {
-            let frame = if size == frame.len() {
-                frame.trim_end()
-            } else {
-                frame
-            };
-            let (mut tx, rx) = tokio::io::duplex(size);
-            let roots = Arc::new(Mutex::new(Vec::new()));
-            let sink = Arc::clone(&roots);
-            let mut reader = WorkerRestoreReader::new(
-                BufReader::new(rx),
-                true,
-                move |path| sink.lock().push(path),
-                |_| panic!("unexpected ambiguous root"),
-            );
-            let mut bytes = Vec::new();
-            let (sent, read) = tokio::join!(
-                async {
-                    tx.write_all(frame.as_bytes()).await.unwrap();
-                    tx.shutdown().await
-                },
-                reader.read_to_end(&mut bytes)
-            );
-            sent.unwrap();
-            assert_eq!(read.unwrap(), frame.len());
-            assert_eq!(bytes, frame.as_bytes());
-            assert_eq!(*roots.lock(), [PathBuf::from("根")], "capacity {size}");
-        }
-    }
-
-    #[tokio::test]
-    async fn worker_restore_reader_parses_ambiguous_and_single_default_roots() {
-        let amb_line = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "agyrs/restoreRoots",
-            "params": {
-                "workspace_roots": [],
-                "active_roots": [],
-                "ambiguous_session_roots": ["D:\\repo-a", "D:\\repo-b"]
-            }
-        });
-        let single_line = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "agyrs/restoreRoots",
-            "params": {
-                "workspace_roots": [],
-                "active_roots": [],
-                "session_default_root": "D:\\single"
-            }
-        });
-
-        let amb_bytes = format!("{amb_line}\n").into_bytes();
-        let got_default_1 = Arc::new(Mutex::new(Vec::new()));
-        let got_amb_1 = Arc::new(Mutex::new(Vec::new()));
-        let d1 = Arc::clone(&got_default_1);
-        let a1 = Arc::clone(&got_amb_1);
-        let mut r1 = WorkerRestoreReader::new(
-            BufReader::new(std::io::Cursor::new(amb_bytes)),
-            true,
-            move |p| d1.lock().push(p),
-            move |v| a1.lock().push(v),
-        );
-        let mut out = String::new();
-        r1.read_line(&mut out).await.expect("read amb line");
-        assert!(got_default_1.lock().is_empty());
-        assert_eq!(
-            *got_amb_1.lock(),
-            vec![vec![
-                PathBuf::from(r"D:\repo-a"),
-                PathBuf::from(r"D:\repo-b")
-            ]]
-        );
-
-        let single_bytes = format!("{single_line}\n").into_bytes();
-        let got_default_2 = Arc::new(Mutex::new(Vec::new()));
-        let got_amb_2 = Arc::new(Mutex::new(Vec::new()));
-        let d2 = Arc::clone(&got_default_2);
-        let a2 = Arc::clone(&got_amb_2);
-        let mut r2 = WorkerRestoreReader::new(
-            BufReader::new(std::io::Cursor::new(single_bytes)),
-            true,
-            move |p| d2.lock().push(p),
-            move |v| a2.lock().push(v),
-        );
-        out.clear();
-        r2.read_line(&mut out).await.expect("read single line");
-        assert_eq!(*got_default_2.lock(), vec![PathBuf::from(r"D:\single")]);
-        assert!(got_amb_2.lock().is_empty());
     }
 }

@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+mod tests;
+
 const FILE_NAME: &str = "verify-delta-v1.json";
 const MAX_HISTORY: usize = 16;
 const MAX_STATE: u64 = 448 * 1024;
@@ -97,6 +100,43 @@ impl History {
             return Err(invalid());
         }
         Ok(history)
+    }
+
+    fn select_baseline<'a>(
+        &'a self,
+        session: &Session,
+        root: &Path,
+        checkpoint: Option<&str>,
+        baseline: Option<&'a str>,
+    ) -> Result<(Option<u64>, Option<&'a str>), SelectorError> {
+        let Some(target) = checkpoint else {
+            return Ok((None, baseline));
+        };
+        let label = session.labels.get(&(root.to_owned(), target.to_owned()));
+        let anchor = session.resolve(root, target).map_err(|_| {
+            // Resolve errors include user-supplied labels. Only the retention floor
+            // establishes expiry, including a failed `last` after history eviction.
+            let requested = match target {
+                "initial" | "last" => Some(0),
+                _ => super::parse_id(target).or(label.copied()),
+            };
+            if requested.is_some_and(|id| id < session.floor) {
+                SelectorError::CheckpointExpired
+            } else {
+                SelectorError::CheckpointNotFound
+            }
+        })?;
+        if label.is_none() {
+            return Ok((Some(anchor), baseline));
+        }
+        let pin = self
+            .marks
+            .get(&sha256_hex(target.as_bytes()))
+            .ok_or(SelectorError::CheckpointUnpinned)?;
+        if baseline.is_some_and(|id| id != pin) {
+            return Err(SelectorError::BaselineMismatch);
+        }
+        Ok((Some(anchor), Some(pin)))
     }
 
     fn save(&self, session: &Session) -> Result<(), String> {
@@ -390,9 +430,38 @@ impl ChangeVerification {
     }
 }
 
+enum SelectorError {
+    CheckpointExpired,
+    CheckpointNotFound,
+    CheckpointUnpinned,
+    BaselineMismatch,
+    BaselineNotFound,
+    BaselineExpired,
+}
+
+impl SelectorError {
+    fn report(self, current: Option<&Run>) -> Report {
+        // Keep the existing comparison states for clients that branch on `state`.
+        let (state, code) = match self {
+            Self::CheckpointExpired => ("expired", "checkpoint_expired"),
+            Self::CheckpointNotFound => ("no_baseline", "checkpoint_not_found"),
+            Self::CheckpointUnpinned => ("no_baseline", "checkpoint_unpinned"),
+            Self::BaselineMismatch => ("no_baseline", "baseline_mismatch"),
+            Self::BaselineNotFound => ("no_baseline", "baseline_not_found"),
+            Self::BaselineExpired => ("expired", "baseline_expired"),
+        };
+        Report {
+            selector_error: Some(code),
+            ..Report::unavailable(state, current)
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Report {
     pub state: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selector_error: Option<&'static str>,
     pub verify: String,
     pub current: Option<String>,
     pub baseline: Option<String>,
@@ -408,6 +477,7 @@ impl Report {
     fn unavailable(state: &'static str, run: Option<&Run>) -> Self {
         Self {
             state,
+            selector_error: None,
             verify: run.map_or_else(|| "not_run".into(), |item| item.status.clone()),
             current: run.map(|item| item.id.clone()),
             baseline: None,
@@ -427,6 +497,9 @@ fn compare(
     baseline: Option<&str>,
 ) -> Report {
     let Some((current, earlier)) = history.runs.split_last() else {
+        if baseline.is_some() {
+            return SelectorError::BaselineNotFound.report(None);
+        }
         return Report::unavailable("no_baseline", None);
     };
     let unavailable = |state| Report::unavailable(state, Some(current));
@@ -461,16 +534,22 @@ fn compare(
             && target_anchor.is_none_or(|anchor| anchor == session.advance_discarded(item.anchor))
             && baseline.is_none_or(|id| id == item.id)
     }) else {
-        return unavailable(
-            if earlier.is_empty() && baseline.is_none() && checkpoint.is_none() {
-                "first_run"
+        if let Some(id) = baseline {
+            let error = if earlier.iter().any(|run| run.id == id) {
+                SelectorError::BaselineMismatch
             } else {
-                "no_baseline"
-            },
-        );
+                SelectorError::BaselineNotFound
+            };
+            return error.report(Some(current));
+        }
+        return unavailable(if earlier.is_empty() && checkpoint.is_none() {
+            "first_run"
+        } else {
+            "no_baseline"
+        });
     };
     if base.expired(session.floor) {
-        return unavailable("expired");
+        return SelectorError::BaselineExpired.report(Some(current));
     }
     let base_anchor = session.advance_discarded(base.anchor);
     if checkpoint.is_some()
@@ -488,6 +567,7 @@ fn compare(
     let existing = base.errors.intersection(&current.errors).count();
     Report {
         state: "compared",
+        selector_error: None,
         verify: current.status.clone(),
         current: Some(current.id.clone()),
         baseline: Some(base.id.clone()),
@@ -571,39 +651,16 @@ impl Scope {
                 };
                 history.runs.truncate(index + 1);
             }
-            let mut selected = baseline.as_deref();
-            let target = match checkpoint {
-                Some(target) => match session.resolve(&self.root, &target) {
-                    Ok(id) => {
-                        if session
-                            .labels
-                            .contains_key(&(self.root.clone(), target.clone()))
-                        {
-                            let Some(pin) = history.marks.get(&sha256_hex(target.as_bytes()))
-                            else {
-                                return Ok(Report::unavailable("no_baseline", history.runs.last()));
-                            };
-                            if selected.is_some_and(|value| value != pin) {
-                                return Ok(Report::unavailable("no_baseline", history.runs.last()));
-                            }
-                            selected = Some(pin);
-                        }
-                        Some(id)
-                    }
-                    Err(err) => {
-                        return Ok(Report::unavailable(
-                            if err.contains("expired") {
-                                "expired"
-                            } else {
-                                "no_baseline"
-                            },
-                            None,
-                        ));
-                    }
-                },
-                None => None,
-            };
-            Ok(compare(&history, session, source, target, selected))
+            let selection = history.select_baseline(
+                session,
+                &self.root,
+                checkpoint.as_deref(),
+                baseline.as_deref(),
+            );
+            Ok(match selection {
+                Ok((anchor, selected)) => compare(&history, session, source, anchor, selected),
+                Err(error) => error.report(history.runs.last()),
+            })
         })
     }
 }

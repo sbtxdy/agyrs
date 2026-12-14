@@ -4,7 +4,7 @@ import { once } from 'node:events'
 import { createServer } from 'node:net'
 import { createInterface } from 'node:readline'
 import { createHash } from 'node:crypto'
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -13,6 +13,96 @@ import { buildIsolatedEnv } from '../sandbox-env.mjs'
 import {
   root, executable, options, original, edited, connect, editRequest, call, text, until, trackedFixture,
 } from './support.mjs'
+
+test('unbound same-root stdio windows require a session before the first hook', options, async t => {
+  const unbound = { AGYRS_SESSION_ID: null, CODEX_THREAD_ID: null, AGYRS_NO_IPC: '0' }
+  const { client, dir, state } = await connect(t, ['--ipc'], tmpdir(), unbound)
+  const peer = new NativeStdioMcpClient({ name: 'second-window', version: '1' })
+  await peer.connect({
+    command: executable, args: ['mcp', '--workspace', dir, '--ipc'], cwd: dir,
+    env: buildIsolatedEnv(state, unbound),
+  })
+  try {
+    for (const current of [client, peer]) {
+      const result = await call(current, 'apply_edits', editRequest(dir))
+      assert.equal(result.isError, true, text(result))
+      assert.match(text(result), /Ambiguous checkpoint session.*session_id/)
+    }
+    assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
+    const scoped = await call(client, 'apply_edits', editRequest(dir, { session_id: 'window-a' }))
+    assert.match(text(scoped), /\[tx: t001\]/)
+    const rollback = await call(peer, 'checkpoint', { cwd: dir, action: 'rollback', target: 'last' })
+    assert.equal(rollback.isError, true)
+    assert.match(text(rollback), /Ambiguous checkpoint session.*session_id/)
+    assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), edited)
+  } finally {
+    await peer.close()
+  }
+  const sole = await call(client, 'checkpoint', { cwd: dir, action: 'list' })
+  assert.equal(Boolean(sole.isError), false, text(sole))
+  assert.doesNotMatch(text(sole), /subject\.txt/)
+})
+
+test('cold plugin windows cannot share a default journal before discovering their roots', options, async t => {
+  const base = mkdtempSync(join(tmpdir(), 'agyrs-cold-windows-'))
+  const plugin = join(base, 'plugin')
+  const workspaces = ['a', 'b'].map(name => join(base, name))
+  const windows = workspaces.map((_, i) => new NativeStdioMcpClient({ name: `window-${i}`, version: '1' }))
+  t.after(async () => {
+    await Promise.all(windows.map(client => client.close()))
+    rmSync(base, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 })
+  })
+  for (const dir of [plugin, ...workspaces]) mkdirSync(dir)
+  const env = buildIsolatedEnv(join(base, 'state'), {
+    AGYRS_HOST_PROFILE: 'codex', AGYRS_SESSION_ID: null, CODEX_THREAD_ID: null, AGYRS_NO_IPC: '0',
+  })
+  for (const client of windows) {
+    await client.connect({ command: executable, args: ['mcp', '--ipc'], cwd: plugin, env })
+  }
+  const cli = spawnSync(executable, ['apply', '--json-stdin'], {
+    cwd: workspaces[0], env, encoding: 'utf8', windowsHide: true,
+    input: JSON.stringify({ edits: [{ path: 'cli.txt', create: original }] }),
+  })
+  assert.equal(cli.status, 1, cli.stderr)
+  assert.match(cli.stderr, /Ambiguous checkpoint session.*--session-id/)
+  assert.equal(existsSync(join(workspaces[0], 'cli.txt')), false)
+  const attempts = await Promise.all(windows.map((client, i) => call(client, 'apply_edits', {
+    cwd: workspaces[0], edits: [{ path: `early-${i}.txt`, create: original }],
+  })))
+  for (const [i, result] of attempts.entries()) {
+    assert.equal(result.isError, true, text(result))
+    assert.match(text(result), /Ambiguous checkpoint session.*session_id/)
+    assert.equal(existsSync(join(workspaces[0], `early-${i}.txt`)), false)
+  }
+  // Once both windows have confirmed disjoint roots, neither can own the other's journal.
+  for (const [i, client] of windows.entries()) {
+    const result = await call(client, 'apply_edits', {
+      cwd: workspaces[i], session_id: `owner-${i}`, edits: [{ path: 'subject.txt', create: original }],
+    })
+    assert.match(text(result), /\[tx: t001\]/)
+  }
+  for (const [i, client] of windows.entries()) {
+    const result = await call(client, 'apply_edits', editRequest(workspaces[i]))
+    assert.match(text(result), /\[tx: t001\]/)
+    assert.equal(readFileSync(join(workspaces[i], 'subject.txt'), 'utf8'), edited)
+  }
+  const shared = join(base, 'shared')
+  mkdirSync(shared)
+  const raced = await Promise.all(windows.map((client, i) => call(client, 'apply_edits', {
+    cwd: shared, edits: [{ path: `peer-${i}.txt`, create: original }],
+  })))
+  assert.ok(raced.some(result => result.isError), 'two workers wrote to the same default journal')
+  for (const [i, result] of raced.entries()) {
+    if (result.isError) assert.match(text(result), /Ambiguous checkpoint session.*session_id/)
+    assert.equal(existsSync(join(shared, `peer-${i}.txt`)), !result.isError)
+  }
+  const records = readdirSync(env.AGYRS_IPC_DIR).filter(name => /^session-\d+\.json$/.test(name))
+  assert.equal(records.length, 2)
+  for (const name of records) {
+    const record = JSON.parse(readFileSync(join(env.AGYRS_IPC_DIR, name), 'utf8'))
+    assert.deepEqual(record.default_scopes ?? [], [])
+  }
+})
 
 test('structural search pages, rewrites atomically and exposes only journal evidence', options, async t => {
   const { client, dir, state } = await connect(t, ['--ipc'], tmpdir(), { AGYRS_LSP_DISABLE: '1' })

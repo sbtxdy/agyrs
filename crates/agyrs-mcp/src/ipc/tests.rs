@@ -81,6 +81,7 @@ fn discovery_record_round_trips_and_matches_deepest_root() {
         token: "0123456789abcdef0123456789abcdef".to_string(),
         roots: vec![],
         roots_verified: false,
+        default_scopes: Vec::new(),
         created_at_ms: 12345,
         process_creation_100ns: None,
         build_profile: Some("debug".to_string()),
@@ -210,6 +211,7 @@ async fn live_ipc_roundtrip_auth_rejection_tool_filter_and_stale_cleanup() {
         token: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
         roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
         roots_verified: true,
+        default_scopes: Vec::new(),
         created_at_ms: 1,
         process_creation_100ns: None,
         build_profile: None,
@@ -371,6 +373,7 @@ async fn stalled_ipc_peer_falls_back_within_handshake_budget() {
         token: "0123456789abcdef0123456789abcdef".to_string(),
         roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
         roots_verified: true,
+        default_scopes: Vec::new(),
         created_at_ms: now_unix_ms(),
         process_creation_100ns: None,
         build_profile: None,
@@ -507,6 +510,7 @@ async fn shutdown_drains_inflight_ipc_tool_and_apply_edits_never_replays_on_prot
         token: "0123456789abcdef0123456789abcdef".to_string(),
         roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
         roots_verified: true,
+        default_scopes: Vec::new(),
         created_at_ms: now_unix_ms(),
         process_creation_100ns: None,
         build_profile: None,
@@ -1262,7 +1266,7 @@ async fn ipc_forwards_demoted_cli_only_code_tools_absent_from_mcp_tools_list() {
 
 #[test]
 fn discovery_scan_orders_newest_first_and_sweeps_over_64_stale_files() {
-    use crate::ipc::client::collect_candidates_with;
+    use crate::ipc::client::{DiscoveryPurpose, collect_candidates_with};
 
     let base = short_ipc_test_base("sweep64");
     let ipc_dir = base.join("rt");
@@ -1284,6 +1288,7 @@ fn discovery_scan_orders_newest_first_and_sweeps_over_64_stale_files() {
             token: format!("{pid:032x}"),
             roots: vec![ws_str.clone()],
             roots_verified: true,
+            default_scopes: Vec::new(),
             created_at_ms: now.saturating_sub(100_000),
             process_creation_100ns: None,
             build_profile: None,
@@ -1304,6 +1309,7 @@ fn discovery_scan_orders_newest_first_and_sweeps_over_64_stale_files() {
         token: format!("{live_pid:032x}"),
         roots: vec![ws_str],
         roots_verified: true,
+        default_scopes: Vec::new(),
         created_at_ms: now.saturating_sub(50_000),
         process_creation_100ns: Some(4242),
         build_profile: None,
@@ -1311,7 +1317,7 @@ fn discovery_scan_orders_newest_first_and_sweeps_over_64_stale_files() {
     write_discovery_file_atomic(&live_path, &live_rec).expect("write live");
 
     // 1. Even with no OS liveness hook, newest-first mtime ordering surfaces live_pid first.
-    let ordered = collect_candidates_with(&ws, Some(&ipc_dir), None);
+    let ordered = collect_candidates_with(&ws, Some(&ipc_dir), None, DiscoveryPurpose::Routing);
     assert!(
         !ordered.is_empty(),
         "newest-first scan should find live record"
@@ -1326,7 +1332,12 @@ fn discovery_scan_orders_newest_first_and_sweeps_over_64_stale_files() {
         .expect("open live");
     let _ = file.set_modified(old_time - std::time::Duration::from_secs(60));
     let checker = |pid: u32, _: u64, _: Option<u64>| pid == live_pid;
-    let filtered = collect_candidates_with(&ws, Some(&ipc_dir), Some(&checker));
+    let filtered = collect_candidates_with(
+        &ws,
+        Some(&ipc_dir),
+        Some(&checker),
+        DiscoveryPurpose::Routing,
+    );
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].pid, Some(live_pid));
     assert!(live_path.is_file(), "live discovery file must remain");
@@ -1402,6 +1413,7 @@ async fn build_profile_isolates_tool_forwarding_while_keeping_cross_profile_inva
             token: format!("{:032x}", 0x1000 + i),
             roots: vec![ws_str.clone()],
             roots_verified: true,
+            default_scopes: Vec::new(),
             created_at_ms: now.saturating_add(10_000 + u64::from(i)),
             process_creation_100ns: None,
             build_profile: Some(foreign_profile.to_string()),
@@ -1577,6 +1589,62 @@ async fn register_session_notifies_hook_and_forwards_analyze_over_ipc() {
     assert!(!forwarded.is_error, "{}", forwarded.text);
     assert!(forwarded.text.contains("src/lib.rs"), "{}", forwarded.text);
 
+    let tools = server.code_tools();
+    let nested = ws.join("src");
+    for (root, session) in [
+        (&ws, "conv-reg-1"),
+        (&nested, "nested"),
+        (&ws, "conv-reg-2"),
+    ] {
+        notify_session_start_in_dir(std::slice::from_ref(root), Some(session), Some(&ipc_dir))
+            .await;
+    }
+    let canonical = canonicalize_best_effort(&ws);
+    let other = crate::protocol::CodeTools::new(Vec::new(), false);
+    other.sessions().register_workspace_session(&ws, "other");
+    assert_eq!(other.sessions().resolve(&canonical, None).unwrap(), "other");
+    assert_eq!(
+        tools
+            .sessions()
+            .resolve(&canonical.join("src"), None)
+            .unwrap(),
+        "nested"
+    );
+    assert_eq!(
+        tools
+            .sessions()
+            .resolve(&canonical, Some("conv-reg-1"))
+            .unwrap(),
+        "conv-reg-1"
+    );
+    assert_eq!(tools.active_workspace_roots(), vec![canonical]);
+
+    for (tool, args) in [
+        (
+            "apply_edits",
+            json!({"edits":[{"path":"rejected.txt","create":"unbound"}]}),
+        ),
+        ("checkpoint", json!({"action":"rollback","target":"last"})),
+    ] {
+        let rejected = try_forward_tool_in_dir(
+            tool,
+            args.as_object().unwrap(),
+            &ws,
+            9800,
+            30,
+            Some(&ipc_dir),
+        )
+        .await
+        .expect("must return a terminal rejection");
+        assert!(
+            rejected.is_error && rejected.text.contains("Ambiguous checkpoint session"),
+            "{}",
+            rejected.text
+        );
+        assert!(rejected.text.contains("session_id") && !rejected.text.contains("conv-reg-"));
+    }
+    assert!(!ws.join("rejected.txt").exists());
+
     handle.shutdown().await;
     let _ = fs::remove_dir_all(&base);
 }
@@ -1728,6 +1796,10 @@ async fn single_session_start_claims_at_most_one_unverified_fallback_server() {
     .await
     .expect("start server A");
 
+    // In-process servers share a PID, so preserve A's discovery record before
+    // B publishes its own endpoint under the same filename.
+    let record_a = ipc_dir.join("session-window-a.json");
+    fs::copy(h_a.discovery_path(), &record_a).unwrap();
     let srv_b = Arc::new(McpServer::new(register_tools_with_mode(None, false, None)));
     let h_b = start_ipc_server_with_options(
         srv_b,
@@ -1743,6 +1815,23 @@ async fn single_session_start_claims_at_most_one_unverified_fallback_server() {
     .await
     .expect("start server B");
 
+    let other = base.join("other");
+    fs::create_dir_all(&other).unwrap();
+    for (root, session) in [
+        (&ws, None),
+        (&other, Some("ambiguous")),
+        (&ws, Some("retry")),
+    ] {
+        notify_session_start_in_dir(std::slice::from_ref(root), session, Some(&ipc_dir)).await;
+        assert_eq!(*hits_a.lock() + *hits_b.lock(), 0);
+        let raw = fs::read_to_string(h_b.discovery_path()).unwrap();
+        assert!(
+            !SessionDiscoveryRecord::from_json_str(&raw)
+                .unwrap()
+                .roots_verified
+        );
+    }
+    fs::remove_file(record_a).unwrap();
     notify_session_start_in_dir(std::slice::from_ref(&ws), Some("conv-one"), Some(&ipc_dir)).await;
 
     assert_eq!(
@@ -1902,6 +1991,7 @@ async fn notify_external_writes_notifies_both_parent_and_subworkspace_resident_s
                 .map(|r| canonicalize_best_effort(r).to_string_lossy().into_owned())
                 .collect(),
             roots_verified: true,
+            default_scopes: Vec::new(),
             created_at_ms: now_unix_ms(),
             process_creation_100ns: None,
             build_profile: Some(current_ipc_build_profile().to_string()),

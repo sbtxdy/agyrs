@@ -116,7 +116,7 @@ impl EditServices {
         entered_at: Instant,
         read_only_dirs: &'a [PathBuf],
         writable_dirs: &'a [PathBuf],
-        cancel: Option<&'a CancellationToken>,
+        call: Option<&'a ToolCallOverrides>,
     ) -> EditBindings<'a> {
         EditBindings {
             capture_inventory: Some(capture_inventory),
@@ -128,12 +128,14 @@ impl EditServices {
             log_read_enabled: self.log_read_enabled,
             extra_read_only_dirs: read_only_dirs,
             extra_writable_dirs: writable_dirs,
+            checkpoint_roots: call.map_or(&[], |c| c.client_workspace_roots.as_slice()),
+            sessions: call.and_then(|c| c.sessions.as_deref()),
             command_execution_allowed: self.command_execution_allowed,
             lock_diagnostics: self
                 .backend
                 .as_ref()
                 .map(|b| b as &dyn agyrs_edits::LockDiagnostics),
-            cancel,
+            cancel: call.and_then(|c| c.cancel.as_ref()),
         }
     }
 
@@ -166,7 +168,7 @@ impl EditServices {
                 call.entered_at.unwrap_or_else(Instant::now),
                 &[],
                 &writable_dirs,
-                cancel.as_ref(),
+                Some(&call),
             ),
         )
         .await
@@ -348,7 +350,7 @@ impl EditServices {
                 call.entered_at.unwrap_or_else(Instant::now),
                 &[],
                 &writable_dirs,
-                call.cancel.as_ref(),
+                Some(call),
             ),
         )
         .await

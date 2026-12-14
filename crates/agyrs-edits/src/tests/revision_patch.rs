@@ -1770,6 +1770,227 @@ async fn patch_opt_in_ignore_indentation_handles_trailing_ws_reindent_and_preser
 }
 
 #[tokio::test]
+async fn overwrite_truncation_guard_checks_original_lines_drop_and_placeholder_presence() {
+    let dir = TestDir::new("overwrite-thresholds");
+    let path = dir.path().join("sample.txt");
+    for (old_count, new_count, marker, blocked) in [
+        (59, 2, "// ... rest of file", false),
+        (60, 31, "// ... rest of file", false),
+        (60, 30, "// ... rest of file", true),
+        (61, 31, "…", false),
+        (61, 30, "…", true),
+        (60, 1, "...", true),
+        (60, 1, "# … 其余保持不变", true),
+        (60, 1, "/* ... omitted ... */", true),
+        (60, 1, "let args = [...values];", false),
+        (60, 1, "// wait...", false),
+        (60, 31, "// ... existing example", false),
+        (60, 30, "// ... existing example", true),
+        (60, 1, "// ... existing example", true),
+        (
+            60,
+            2,
+            "// ... existing example\r\n// ... existing example",
+            true,
+        ),
+    ] {
+        let before = format!(
+            "// ... existing example\r\n{}",
+            "line\r\n".repeat(old_count - 1)
+        );
+        let kept = "keep\r\n".repeat(new_count - marker.lines().count());
+        let after = format!("{kept}{marker}");
+        fs::write(&path, &before).expect("seed");
+        let out = apply(
+            &dir,
+            json!({"path":"sample.txt", "create":after, "overwrite":true}),
+        )
+        .await;
+        assert_eq!(
+            out.is_error, blocked,
+            "{old_count}->{new_count} {marker}: {}",
+            out.text
+        );
+        if blocked {
+            assert!(out.text.contains("sample.txt") && out.text.contains("hunks"));
+            assert!(
+                out.text
+                    .contains(&format!("{old_count}->{new_count} lines"))
+            );
+            assert!(out.text.contains("allow_truncation: true"), "{}", out.text);
+            assert_eq!(out.structured_content.expect("receipt")["effects"], "none");
+        }
+        let expected = if blocked { before } else { after };
+        assert_eq!(fs::read(&path).expect("disk"), expected.as_bytes());
+    }
+}
+
+#[tokio::test]
+async fn overwrite_truncation_counts_undecodable_lines_and_allows_utf8_recovery() {
+    let dir = TestDir::new("overwrite-undecodable");
+    let path = dir.path().join("broken.txt");
+    let terminated = b"bad\xff\r\n".repeat(59);
+    let mut unterminated = terminated.clone();
+    unterminated.push(0xff);
+    let half = format!("{}...", "keep\n".repeat(29));
+    let over_half = format!("{half}\nlast\n");
+    for (before, after, allow, blocked) in [
+        (&terminated, "...", false, false),
+        (&unterminated, over_half.as_str(), false, false),
+        (&unterminated, half.as_str(), false, true),
+        (&unterminated, half.as_str(), true, false),
+        (&unterminated, "恢复完成\n", false, false),
+    ] {
+        fs::write(&path, before).expect("seed invalid UTF-8 and GB18030");
+        let out = apply(
+            &dir,
+            json!({"path":"broken.txt", "create":after, "overwrite":true, "allow_truncation":allow}),
+        )
+        .await;
+        assert_eq!(out.is_error, blocked, "{}", out.text);
+        if blocked {
+            assert!(out.text.contains("60->30 lines"), "{}", out.text);
+            assert!(out.text.contains("allow_truncation: true"), "{}", out.text);
+            assert_eq!(out.structured_content.expect("receipt")["effects"], "none");
+        }
+        let expected = if blocked {
+            before.as_slice()
+        } else {
+            after.as_bytes()
+        };
+        assert_eq!(fs::read(&path).expect("disk"), expected);
+    }
+}
+
+#[tokio::test]
+async fn overwrite_truncation_counts_utf16_line_feeds_despite_invalid_surrogates() {
+    use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
+
+    let dir = TestDir::new("overwrite-damaged-utf16");
+    let path = dir.path().join("broken.txt");
+    let after = format!("{}…", "keep\n".repeat(29));
+    for (encoding, surrogate) in [
+        (DetectedEncoding::Utf16Le, 0xd800_u16.to_le_bytes()),
+        (DetectedEncoding::Utf16Be, 0xd800_u16.to_be_bytes()),
+    ] {
+        // U+4E0A contains a 0x0A byte that must not count as an extra line feed.
+        let mut before = encode_text_buffer(&"上\r\n".repeat(60), encoding, true);
+        before[2..4].copy_from_slice(&surrogate);
+        fs::write(&path, &before).expect("seed malformed UTF-16");
+        let out = apply(
+            &dir,
+            json!({"path":"broken.txt", "create":after, "overwrite":true}),
+        )
+        .await;
+        assert!(
+            out.is_error && out.text.contains("60->30 lines"),
+            "{encoding:?}: {}",
+            out.text
+        );
+        assert_eq!(fs::read(&path).expect("unchanged"), before);
+    }
+}
+
+#[tokio::test]
+async fn overwrite_truncation_is_per_edit_atomic_and_preserves_encoded_bytes() {
+    use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
+
+    let dir = TestDir::new("overwrite-allow");
+    let first = dir.path().join("first.txt");
+    let second = dir.path().join("second.txt");
+    let before = format!("# … 其余省略\r\n{}", "名称=旧值\r\n".repeat(59));
+    let after = "# … 其余省略\r\n名称=新值\r\n";
+    let utf16 = encode_text_buffer(&before, DetectedEncoding::Utf16Le, true);
+    let gb = encode_text_buffer(&before, DetectedEncoding::Gb18030, false);
+    fs::write(&first, &utf16).expect("seed UTF-16");
+    fs::write(&second, &gb).expect("seed GB18030");
+    let mut args = json!({"edits":[
+        {"path":"first.txt", "create":after, "overwrite":true, "allow_truncation":true},
+        {"path":"second.txt", "create":after, "overwrite":true, "allow_truncation":false}
+    ]});
+    for dry_run in [true, false] {
+        args["dry_run"] = json!(dry_run);
+        let out = run_apply_edits(args.clone(), dir.path(), default_cfg()).await;
+        assert!(
+            out.is_error && out.text.contains("second.txt"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("allow_truncation: true"), "{}", out.text);
+        assert_eq!(fs::read(&first).expect("UTF-16"), utf16);
+        assert_eq!(fs::read(&second).expect("GB18030"), gb);
+    }
+    args["dry_run"] = json!(true);
+    args["best_effort"] = json!(true);
+    let partial = run_apply_edits(args.clone(), dir.path(), default_cfg()).await;
+    assert!(
+        partial.is_error && partial.text.contains("Validated:\n"),
+        "{}",
+        partial.text
+    );
+    assert!(!partial.text.contains("Applied:"));
+    let receipt = partial.structured_content.expect("receipt");
+    assert_eq!(receipt["effects"], "none");
+    assert_eq!(receipt["applied_edit_indices"], json!([]));
+    assert_eq!(receipt["failed_edit_indices"], json!([1]));
+    assert_eq!(fs::read(&first).expect("preview"), utf16);
+
+    args["best_effort"] = json!(false);
+    args["edits"][1]["allow_truncation"] = json!(true);
+    let preview = run_apply_edits(args.clone(), dir.path(), default_cfg()).await;
+    assert!(!preview.is_error, "{}", preview.text);
+    args["plan_id"] = preview.structured_content.expect("preview")["plan_id"].clone();
+    assert!(args["plan_id"].is_string());
+    args["dry_run"] = json!(false);
+    let result = run_apply_edits(args, dir.path(), default_cfg()).await;
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(
+        fs::read(first).expect("overwrite UTF-16"),
+        encode_text_buffer(after, DetectedEncoding::Utf16Le, true)
+    );
+    assert_eq!(
+        fs::read(second).expect("overwrite GB18030"),
+        encode_text_buffer(after, DetectedEncoding::Gb18030, false)
+    );
+}
+
+#[tokio::test]
+async fn overwrite_truncation_opt_in_is_bound_to_preview_and_keeps_revision_checks() {
+    let dir = TestDir::new("overwrite-rev");
+    let path = dir.path().join("sample.txt");
+    let before = "line\n".repeat(60);
+    fs::write(&path, &before).expect("seed");
+    let mut args = json!({"dry_run":true, "edits":[{
+        "path":"sample.txt", "overwrite":true, "create":"short\n", "expected_rev":content_rev(&before)
+    }]});
+    let preview = run_apply_edits(args.clone(), dir.path(), default_cfg()).await;
+    assert!(!preview.is_error, "{}", preview.text);
+    args["plan_id"] = preview.structured_content.expect("preview")["plan_id"].clone();
+    args["dry_run"] = json!(false);
+    args["edits"][0]["allow_truncation"] = json!(true);
+    let changed = run_apply_edits(args.clone(), dir.path(), default_cfg()).await;
+    assert!(
+        changed.is_error && changed.text.contains("plan_id"),
+        "{}",
+        changed.text
+    );
+    let mut edit = args["edits"][0].clone();
+    edit["expected_rev"] = json!("000000000000");
+    edit["create"] = json!("...");
+    let stale = apply(&dir, edit).await;
+    assert!(
+        stale.is_error && stale.text.contains("'expected_rev' mismatch"),
+        "{}",
+        stale.text
+    );
+    assert_eq!(fs::read_to_string(&path).expect("unchanged"), before);
+    args["edits"][0]["allow_truncation"] = json!(false);
+    let normal = run_apply_edits(args, dir.path(), default_cfg()).await;
+    assert!(!normal.is_error, "{}", normal.text);
+    assert_eq!(fs::read(&path).expect("normal overwrite"), b"short\n");
+}
+
+#[tokio::test]
 async fn overwrite_emits_non_blocking_truncation_warning_without_false_positives() {
     let dir = TestDir::new("overwrite-truncation-warn");
 

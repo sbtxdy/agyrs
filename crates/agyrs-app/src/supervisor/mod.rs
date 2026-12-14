@@ -166,6 +166,7 @@ where
         last_active_roots: Vec::new(),
         last_session_default_root: None,
         last_ambiguous_session_roots: Vec::new(),
+        last_checkpoint_sessions: Default::default(),
         last_drift_check: Instant::now(),
         crash_times: VecDeque::new(),
     };

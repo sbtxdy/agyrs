@@ -85,6 +85,11 @@ async fn corrupted_arguments_conflicts_and_mismatch_diagnostics() {
             .contains("nested argument serialization corruption")
     );
     assert!(corr2.text.contains("edits[0].hunks[0]"));
+    for out in [&corr1, &corr2] {
+        assert!(out.text.contains("expected JSON types"), "{}", out.text);
+        assert!(out.text.contains("one apply_edits call"), "{}", out.text);
+        assert!(!out.text.contains("edit_file") && !out.text.contains("write_file"));
+    }
 
     // 3. Stringified JSON array works
     let dry = run_apply_edits(
@@ -192,6 +197,44 @@ async fn corrupted_arguments_conflicts_and_mismatch_diagnostics() {
             .text
             .contains("'target' must be a non-empty string")
     );
+}
+
+#[tokio::test]
+async fn allow_truncation_requires_an_explicit_boolean_on_a_whole_file_overwrite() {
+    let dir = TestDir::new("allow-truncation-input");
+    let path = dir.path().join("a.txt");
+    let original = "line\n".repeat(60);
+    fs::write(&path, &original).expect("seed");
+    for edit in [
+        json!({"path":"a.txt", "create":"...", "overwrite":true, "allow_truncation":"true"}),
+        json!({"path":"a.txt", "create":"...", "allow_truncation":true}),
+        json!({"path":"a.txt", "delete":true, "allow_truncation":true}),
+        json!({"path":"a.txt", "rename_to":"b.txt", "overwrite":true, "allow_truncation":true}),
+    ] {
+        let out = run_apply_edits(json!({"edits":[edit]}), dir.path(), default_cfg()).await;
+        assert!(
+            out.is_error && out.text.contains("allow_truncation"),
+            "{}",
+            out.text
+        );
+        assert_eq!(fs::read_to_string(&path).expect("original"), original);
+    }
+    let mut request = ApplyEditsRequest {
+        edits: vec![FileEditInput {
+            path: "a.txt".into(),
+            create: Some("...".into()),
+            overwrite: true,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let blocked = run_apply_edits_request(request.clone(), dir.path(), default_cfg(), None).await;
+    assert!(blocked.is_error && blocked.text.contains("allow_truncation: true"));
+    assert_eq!(fs::read_to_string(&path).expect("original"), original);
+    request.edits[0].allow_truncation = true;
+    let allowed = run_apply_edits_request(request, dir.path(), default_cfg(), None).await;
+    assert!(!allowed.is_error, "{}", allowed.text);
+    assert_eq!(fs::read(&path).expect("intentional overwrite"), b"...");
 }
 
 #[tokio::test]

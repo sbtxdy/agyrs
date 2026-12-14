@@ -1,7 +1,6 @@
 use super::clap_args::{CommonClapArgs, parse_cli_bool, parse_ranged_int, parse_subcommand_args};
-use super::options::{
-    CliOutcome, insert_opt, parse_encoding_flag, resolve_cli_cwd, try_forward_cli_ipc,
-};
+use super::options::{CliOutcome, insert_opt, parse_encoding_flag, resolve_cli_cwd};
+use agyrs_core::ToolOutput;
 use agyrs_outline::MAX_SLICE_CONTEXT_LINES;
 use clap::Parser;
 use serde_json::{Map, Value, json};
@@ -164,6 +163,28 @@ fn apply_default_symbol_selection(
     Ok(())
 }
 
+fn read_outcome(mut output: ToolOutput) -> CliOutcome {
+    let metadata = output.structured_content.take();
+    let mut outcome = CliOutcome::from_tool_output(output);
+    if outcome.exit_code == 0
+        && let Some(arguments) = metadata
+            .as_ref()
+            .and_then(|data| data.pointer("/cursor/arguments"))
+        && arguments.is_object()
+    {
+        // Keep stdout within the requested character budget. A compact hint alone
+        // cannot be replayed, so allow redirecting stderr straight to --json-stdin.
+        let request = arguments.to_string();
+        if !outcome
+            .stdout
+            .contains(&format!("[resume request: {request}]"))
+        {
+            outcome.stderr = request;
+        }
+    }
+    outcome
+}
+
 pub(super) async fn run_read_cli(
     args: &[String],
     stdin: Option<&str>,
@@ -232,14 +253,23 @@ pub(super) async fn run_read_cli(
     insert_opt(&mut payload, "skeleton_fallback", cli.skeleton_fallback);
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let cfg = common.runtime_config();
-    if let Some(out) =
-        try_forward_cli_ipc("read_slices", &mut payload, &cwd, &cfg, common.no_ipc).await
+    payload.insert("cwd".into(), json!(cwd.to_string_lossy()));
+    let output = match crate::ipc::client::try_forward_tool(
+        "read_slices",
+        &payload,
+        &cwd,
+        cfg.inline_max_bytes,
+        cfg.call_timeout_secs,
+        common.no_ipc,
+    )
+    .await
     {
-        return Ok(out);
-    }
-    Ok(CliOutcome::from_tool_output(
-        crate::hooks::read_slices(Value::Object(payload), &cwd, cfg, None, None).await,
-    ))
+        Some(output) => output,
+        None => {
+            crate::hooks::read_slices(Value::Object(payload), &cwd, cfg, Default::default()).await
+        }
+    };
+    Ok(read_outcome(output))
 }
 
 #[cfg(test)]
@@ -531,6 +561,79 @@ mod tests {
         assert_eq!(json_mix.exit_code, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compact_cli_page_replays_mixed_slices_from_stderr() {
+        let dir = std::env::temp_dir().join(format!("agyrs-read-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = format!("{}\nlast line\n", "汉字".repeat(100));
+        std::fs::write(dir.join("data.txt"), &source).unwrap();
+        let flags = [
+            "--no-ipc".into(),
+            "--json-stdin".into(),
+            "--max-bytes=4096".into(),
+        ];
+        let input = json!({"cwd":dir, "encoding":"utf-8", "session_id":"default", "max_chars":64,
+            "slices":[{"path":"data.txt"}, {"path":"missing.txt"}]});
+        let first = run_read_cli(&flags, Some(&input.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(first.exit_code, 0, "{first:?}");
+        assert!(first.stdout.chars().count() <= 64);
+        let args: Value = serde_json::from_str(&first.stderr).expect("replayable CLI request");
+        assert_eq!(std::path::Path::new(args["cwd"].as_str().unwrap()), dir);
+        assert_eq!(args["session_id"], "default");
+        assert_eq!(args["encoding"], "utf-8");
+        let shown = first
+            .stdout
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("1:")
+            .unwrap();
+        let slices = &args["slices"];
+        assert_eq!(
+            slices[0]["expected_rev"],
+            agyrs_core::rev::content_rev(&source)
+        );
+        assert_eq!(slices[0]["start_char"], shown.chars().count());
+        assert!(
+            slices[1]["error_cursor"]
+                .as_str()
+                .unwrap()
+                .starts_with("1:")
+        );
+
+        let rest = run_read_cli(&flags, Some(&first.stderr)).await.unwrap();
+        assert_eq!(rest.exit_code, 0, "{rest:?}");
+        assert!(rest.stderr.is_empty());
+        let tail = rest
+            .stdout
+            .lines()
+            .find_map(|s| s.strip_prefix("1:"))
+            .unwrap();
+        assert_eq!(format!("{shown}{tail}"), source.lines().next().unwrap());
+        assert!(rest.stdout.contains("2:last line") && rest.stdout.contains("[slices[1]]"));
+        std::fs::remove_file(dir.join("data.txt")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn cli_keeps_an_inline_request_once_and_preserves_tool_errors() {
+        let args = json!({"cwd":"/work", "slices":[{"path":"test", "start_line":3}]});
+        let text = format!("2:abc\n[resume request: {args}]");
+        let output = ToolOutput {
+            text: text.clone(),
+            is_error: false,
+            structured_content: Some(agyrs_core::continuation::page("read_slices", args, 1)),
+        };
+        assert_eq!(read_outcome(output), CliOutcome::ok(text));
+        let error = "cursor budget exceeded";
+        assert_eq!(
+            read_outcome(ToolOutput::err(error)),
+            CliOutcome::tool_err(error)
+        );
     }
 
     #[tokio::test]

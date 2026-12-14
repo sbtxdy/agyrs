@@ -27,13 +27,15 @@ pub(crate) use actions::run_checkpoint_with_outside_cwd;
 #[cfg(test)]
 pub(in crate::journal) use actions::{Action, Request};
 pub use actions::{run_checkpoint, run_checkpoint_with_evidence, run_checkpoint_with_services};
-pub use evidence::{CheckpointEvidence, JournalEvent, JournalSource, read_checkpoint_evidence};
+pub use evidence::{
+    CheckpointEvidence, JournalEvent, JournalSource, ReadJournal, read_checkpoint_evidence,
+};
 pub use external::{
     ExternalBeforeSnapshot, capture_external_before_blob, check_read_only_path,
     commit_external_after_snapshot, commit_external_batch, external_batch_transaction,
 };
 pub(crate) use recorded::{Recorded, verify_inline_rollback};
-pub(crate) use registry::{CheckpointScope, resolve_scope};
+pub(crate) use registry::{CheckpointScope, bind_checkpoint, resolve_scope};
 #[cfg(test)]
 pub(crate) use registry::{cleanup_test_workspace_checkpoints, has_active_checkpoints};
 pub use registry::{

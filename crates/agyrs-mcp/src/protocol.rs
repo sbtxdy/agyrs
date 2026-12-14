@@ -1,7 +1,7 @@
 //! MCP JSON-RPC 2.0 session adapter over shared `agyrs_core::mcp_proto` and `CodeTools` registry.
 
 pub use crate::roots::sibling_workspace_roots;
-use crate::roots::{MAX_ACTIVE_ROOTS, canonical_paths_eq, extract_candidate_roots_for_tool};
+use crate::roots::{MAX_ACTIVE_ROOTS, add_active_root, extract_candidate_roots_for_tool};
 use agyrs_core::ToolOutput;
 use agyrs_core::budget::clamp_tool_output_to_wire_bytes;
 use agyrs_core::limits::{HostKind, HostProfile, MCP_CALL_BUDGET_SEC};
@@ -12,7 +12,8 @@ pub use agyrs_core::mcp_proto::{
     RequestContext, RpcClientError, RpcError, SUPPORTED_PROTOCOL_VERSIONS, create_peer,
 };
 use agyrs_core::paths::{
-    canonicalize_best_effort, file_uri_to_path, find_git_root, should_request_roots_for_args,
+    canonicalize_best_effort, file_uri_to_path, find_git_root, rel_posix_under,
+    resolve_plugin_data_dir, should_request_roots_for_args,
 };
 use agyrs_core::workspace::WorkspaceEngine;
 use parking_lot::{Mutex as SyncMutex, RwLock as SyncRwLock};
@@ -40,6 +41,20 @@ pub fn is_file_write_tool(name: &str) -> bool {
     FILE_WRITE_TOOLS.contains(&name)
 }
 
+pub(crate) fn is_session_tool(name: &str) -> bool {
+    is_file_write_tool(name)
+        || matches!(
+            name,
+            "checkpoint" | "changes" | "verify_delta" | "read_slices"
+        )
+}
+
+pub(crate) fn blank_read_session(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.len() <= 256 && s.trim().is_empty())
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ToolCallOverrides {
     pub mcp_response: bool,
@@ -50,6 +65,40 @@ pub struct ToolCallOverrides {
     pub client_workspace_roots: Vec<PathBuf>,
     pub cancel: Option<CancellationToken>,
     pub session_id: Option<String>,
+    pub sessions: Option<Arc<agyrs_edits::WorkspaceSessions>>,
+}
+
+impl ToolCallOverrides {
+    pub(crate) fn bind_session(
+        &mut self,
+        name: &str,
+        args: &Map<String, Value>,
+        cwd: &std::path::Path,
+    ) -> Result<(), String> {
+        // The transaction knows the validated targets, including nested roots
+        // and both sides of a rename. Resolving from cwd here can pick a parent.
+        if is_file_write_tool(name) {
+            return Ok(());
+        }
+        let Some(sessions) = self.sessions.as_ref().filter(|_| is_session_tool(name)) else {
+            return Ok(());
+        };
+        let explicit = args
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.trim().is_empty())
+            .or(self.session_id.as_deref());
+        match sessions.resolve(&canonicalize_best_effort(cwd), explicit) {
+            Ok(id) => self.session_id = Some(id),
+            // Ordinary reads and listing actions need no history or journal.
+            Err(_)
+                if name == "read_slices"
+                    && !args.contains_key("since_rev")
+                    && args.get("dedup") != Some(&Value::Bool(true)) => {}
+            Err(message) => return Err(message),
+        }
+        Ok(())
+    }
 }
 
 /// Cancels a request-scoped child [`CancellationToken`] on drop so timed-out, cancelled, or
@@ -111,6 +160,8 @@ pub struct CodeTools {
     call_budget: Duration,
     command_execution_allowed: bool,
     track_workspace_engine: bool,
+    sessions: Arc<agyrs_edits::WorkspaceSessions>,
+    spill_root: Option<PathBuf>,
     active_roots: SyncMutex<Vec<PathBuf>>,
     seen_active_inputs: SyncMutex<HashSet<PathBuf>>,
     active_roots_tx: watch::Sender<Vec<PathBuf>>,
@@ -127,6 +178,9 @@ impl CodeTools {
             call_budget: Duration::from_secs(MCP_CALL_BUDGET_SEC),
             command_execution_allowed,
             track_workspace_engine: false,
+            sessions: Arc::default(),
+            spill_root: resolve_plugin_data_dir()
+                .map(|dir| canonicalize_best_effort(&dir.join("results"))),
             active_roots: SyncMutex::new(Vec::new()),
             seen_active_inputs: SyncMutex::new(HashSet::new()),
             active_roots_tx,
@@ -175,6 +229,10 @@ impl CodeTools {
         self.active_roots_tx.subscribe()
     }
 
+    pub fn sessions(&self) -> &Arc<agyrs_edits::WorkspaceSessions> {
+        &self.sessions
+    }
+
     #[cfg(test)]
     pub(crate) fn active_workspace_roots(&self) -> Vec<PathBuf> {
         self.active_roots.lock().clone()
@@ -182,13 +240,30 @@ impl CodeTools {
 
     pub fn tracked_workspace_roots(&self) -> Vec<PathBuf> {
         if self.track_workspace_engine {
-            WorkspaceEngine::global().tracked_roots()
+            let mut roots = WorkspaceEngine::global().tracked_roots();
+            roots.retain(|dir| !self.is_spill_dir(dir));
+            roots
         } else {
             Vec::new()
         }
     }
 
+    /// Dynamic discovery coverage for a replacement worker. Authorization roots travel separately.
+    pub fn discovery_roots(&self) -> Vec<PathBuf> {
+        let active = self.active_roots.lock().clone();
+        crate::roots::merge_dynamic_roots(active.into_iter().chain(self.tracked_workspace_roots()))
+    }
+
+    pub(crate) fn is_spill_dir(&self, dir: &std::path::Path) -> bool {
+        self.spill_root
+            .as_ref()
+            .is_some_and(|root| rel_posix_under(root, dir).is_some())
+    }
+
     pub(crate) fn attach_ipc_roots_sync(&self, sync: Option<RootsSyncHook>) {
+        if sync.is_none() {
+            self.sessions.set_default_scope_guard(None);
+        }
         *self.ipc_roots_sync.write() = sync;
     }
 
@@ -219,7 +294,11 @@ impl CodeTools {
         } else {
             return;
         };
-        let canon = canonicalize_best_effort(&find_git_root(&dir).unwrap_or(dir));
+        let dir = canonicalize_best_effort(&dir);
+        if self.is_spill_dir(&dir) {
+            return;
+        }
+        let canon = find_git_root(&dir).unwrap_or(dir);
         if !canon.is_dir() {
             return;
         }
@@ -231,16 +310,9 @@ impl CodeTools {
             seen.insert(path);
         }
         let mut roots = self.active_roots.lock();
-        if roots
-            .iter()
-            .any(|existing| canonical_paths_eq(existing, &canon))
-        {
+        if !add_active_root(&mut roots, canon) {
             return;
         }
-        if roots.len() >= MAX_ACTIVE_ROOTS {
-            roots.remove(0);
-        }
-        roots.push(canon);
         let snapshot = roots.clone();
         drop(roots);
         self.active_roots_tx.send_replace(snapshot);
@@ -256,28 +328,20 @@ impl CodeTools {
                 continue;
             }
             let canon = canonicalize_best_effort(path);
-            if canon.is_dir() {
+            if canon.is_dir() && !self.is_spill_dir(&canon) {
                 valid.push(canon);
             }
         }
         if valid.is_empty() {
             return;
         }
+        // Collapse children before inserting into the bounded cache, even if a parent arrives last.
+        let valid = crate::roots::merge_dynamic_roots(valid);
         let snapshot = {
             let mut guard = self.active_roots.lock();
             let mut changed = false;
             for canon in valid {
-                if guard
-                    .iter()
-                    .any(|existing| canonical_paths_eq(existing, &canon))
-                {
-                    continue;
-                }
-                if guard.len() >= MAX_ACTIVE_ROOTS {
-                    guard.remove(0);
-                }
-                guard.push(canon);
-                changed = true;
+                changed |= add_active_root(&mut guard, canon);
             }
             changed.then(|| guard.clone())
         };
@@ -351,8 +415,16 @@ impl CodeTools {
         tool: &RegisteredTool,
         args: Map<String, Value>,
         default_root: Option<PathBuf>,
-        overrides: ToolCallOverrides,
+        mut overrides: ToolCallOverrides,
     ) -> ToolOutput {
+        // Hook diagnostics resolve a session inside lsp_status. Ordinary LSP
+        // status queries still route independently of checkpoint ownership.
+        let sessions = if is_session_tool(&tool.name) || tool.name == "lsp_status" {
+            self.sessions.for_request()
+        } else {
+            Arc::clone(&self.sessions)
+        };
+        overrides.sessions = Some(Arc::clone(&sessions));
         let candidate_roots =
             extract_candidate_roots_for_tool(&tool.name, &args, default_root.as_deref());
         let output = self
@@ -364,6 +436,7 @@ impl CodeTools {
             }
         }
         self.sync_ipc_roots();
+        drop(sessions);
         output
     }
 
@@ -559,6 +632,7 @@ pub fn tool_needs_workspace_roots(name: &str, args: &Map<String, Value>) -> bool
     matches!(
         name,
         "apply_edits"
+            | "read_slices"
             | "checkpoint"
             | "changes"
             | "rename_symbol"
@@ -1346,6 +1420,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn lsp_hook_diagnostics_release_their_request_scope_on_error() {
+        let tools = CodeTools::new(
+            vec![RegisteredTool {
+                name: "lsp_status".into(),
+                definition: json!({"name":"lsp_status"}),
+                handler: Arc::new(|_, _, call| {
+                    Box::pin(async move {
+                        let sessions = call.sessions.expect("request scope");
+                        sessions.resolve(&std::env::temp_dir(), None).unwrap();
+                        ToolOutput::err("Hook session unavailable")
+                    })
+                }),
+            }],
+            true,
+        );
+        let leases = Arc::new(());
+        let probe = Arc::downgrade(&leases);
+        tools
+            .sessions()
+            .set_default_scope_guard(Some(Arc::new(move |_| {
+                Ok(Some(Box::new(Arc::clone(&leases))))
+            })));
+        let result = tools
+            .call_ipc("lsp_status", Map::new(), None, ToolCallOverrides::default())
+            .await
+            .expect("registered hook tool");
+        assert!(result.is_error);
+        assert_eq!(probe.strong_count(), 1);
+    }
+
+    #[tokio::test]
     async fn windows_apply_edits_timeout_enforces_bounded_cleanup_grace() {
         let tools = CodeTools::new(
             vec![RegisteredTool {
@@ -1786,6 +1891,27 @@ mod tests {
     }
 
     #[test]
+    fn discovery_skips_spills_and_redundant_subdirectories() {
+        let base = std::env::temp_dir().join(format!("agyrs-active-spill-{}", std::process::id()));
+        let project = base.join("repo");
+        let subdir = project.join("src");
+        let spills = base.join("state/results");
+        let session = spills.join("session");
+        std::fs::create_dir_all(&subdir).unwrap();
+        std::fs::create_dir_all(&session).unwrap();
+        let mut tools = CodeTools::new(Vec::new(), true);
+        tools.spill_root = Some(canonicalize_best_effort(&spills));
+        tools.record_active_root(session.clone());
+        tools.seed_active_roots(&[project.clone(), session, subdir.clone()]);
+        tools.record_active_root(subdir);
+        assert_eq!(
+            tools.active_workspace_roots(),
+            vec![canonicalize_best_effort(&project)]
+        );
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn seed_active_roots_validates_dedups_and_triggers_ipc_sync() {
         let base =
             std::env::temp_dir().join(format!("agyrs-seed-active-roots-{}", std::process::id()));
@@ -1817,10 +1943,11 @@ mod tests {
     }
 
     #[test]
-    fn tool_needs_workspace_roots_matches_lsp_and_mutating_tools() {
+    fn tool_needs_workspace_roots_matches_lsp_edits_and_read_watches() {
         let empty = Map::new();
         for name in [
             "apply_edits",
+            "read_slices",
             "checkpoint",
             "rename_symbol",
             "diagnostics",

@@ -213,6 +213,36 @@ fn failed_rollback_preserves_agy_bak_backup_on_disk_and_reports_incomplete_rollb
     );
 }
 
+#[test]
+fn best_effort_preview_labels_packed_and_omitted_successes_as_validated() {
+    use crate::render::format::{PartialResultParams, format_best_effort_partial_result};
+
+    let lines = ["- short.txt".to_string(), "x".repeat(600)];
+    let errors = ["bad.txt".to_string()];
+    for (summary_lines, expected) in [
+        (
+            &lines[..],
+            "Validated:\n- short.txt\n... (+1 more validated",
+        ),
+        (&lines[1..], "Validated: 1 file(s) valid (list omitted"),
+    ] {
+        let text = format_best_effort_partial_result(&PartialResultParams {
+            partial_header: "Partial dry-run",
+            errors: &errors,
+            summary_lines,
+            no_op_count: 0,
+            dry_run: true,
+            verify_skipped: false,
+            max_bytes: 320,
+        });
+        assert!(
+            text.contains(expected) && !text.contains("Applied:"),
+            "{text}"
+        );
+        assert!(text.len() <= 320);
+    }
+}
+
 #[tokio::test]
 async fn best_effort_commits_valid_files_and_reports_failed_ones() {
     let dir = TestDir::new("best-effort");
@@ -236,6 +266,7 @@ async fn best_effort_commits_valid_files_and_reports_failed_ones() {
 
     assert!(out.is_error);
     assert!(out.text.contains("Partial edit applied"));
+    assert!(out.text.contains("Applied:\n") && !out.text.contains("Validated:"));
     assert!(out.text.contains("ok.txt"));
     assert!(out.text.contains("bad.txt"));
     assert_eq!(
@@ -454,7 +485,7 @@ async fn rollback_on_verify_fail_restores_all_operations_and_keeps_changes_on_pa
 }
 
 #[test]
-fn cas_fast_window_skips_reread_for_aged_files_and_catches_same_size_tampering_within_window() {
+fn cas_rejects_same_size_tampering_with_restored_aged_fresh_and_future_mtimes() {
     use std::fs::OpenOptions;
     use std::time::{Duration, SystemTime};
 
@@ -465,8 +496,7 @@ fn cas_fast_window_skips_reread_for_aged_files_and_catches_same_size_tampering_w
 
     let dir = TestDir::new("cas-fast-window");
 
-    // 1. Aged file (> 2s old): untouched passes; normal same-size overwrite (new mtime) fails;
-    //    same-size overwrite with artificially restored old mtime skips full-byte re-read.
+    // 1. Without a native stamp even an aged file needs a full byte comparison.
     let aged = dir.path().join("aged.txt");
     fs::write(&aged, "alpha\n").expect("write aged");
     let old_mtime = SystemTime::now()
@@ -502,13 +532,15 @@ fn cas_fast_window_skips_reread_for_aged_files_and_catches_same_size_tampering_w
     assert_eq!(stale_res.errors.len(), 1);
     assert!(stale_res.errors[0].contains("changed on disk since planning"));
 
-    // Artificially restoring the aged mtime exercises the metadata fast-path (>2s window).
     set_file_mtime(&aged, old_mtime);
-    let fast_res = verify_plans_unchanged_on_disk(plans, &Default::default());
-    assert!(
-        fast_res.errors.is_empty() && fast_res.fresh_plans.len() == 1,
-        "aged file with matching len+mtime must take fast-path without byte re-read"
-    );
+    let restored = fs::metadata(&aged).expect("restored metadata");
+    let planned = plans[0].source.meta().expect("planned metadata");
+    assert_eq!(restored.len(), planned.len);
+    assert_eq!(restored.modified().ok(), planned.modified);
+    let restored_res = verify_plans_unchanged_on_disk(plans, &Default::default());
+    assert!(restored_res.fresh_plans.is_empty());
+    assert_eq!(restored_res.stale_count, 1);
+    assert!(restored_res.errors[0].contains("changed on disk since planning"));
 
     // 2. Fresh file (< 2s safety window): same-size tampering with IDENTICAL restored mtime
     //    MUST still be caught by the full-byte fallback!
@@ -574,6 +606,79 @@ fn cas_fast_window_skips_reread_for_aged_files_and_catches_same_size_tampering_w
     assert_eq!(skew_res.stale_count, 1);
     assert_eq!(skew_res.errors.len(), 1);
     assert!(skew_res.errors[0].contains("changed on disk since planning"));
+}
+
+#[cfg(windows)]
+#[test]
+fn cas_fast_window_requires_matching_handle_stamps_and_falls_back_when_unavailable() {
+    use crate::types::PlanOp;
+    use agyrs_core::workspace::{FileChangeStamp, register_file_change_probe};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::SystemTime;
+
+    // The host's probe is process-wide and can only be registered once.
+    if !super::isolated_plugin_data::in_child() {
+        return;
+    }
+    static CHANGE_TIME: AtomicU64 = AtomicU64::new(1);
+    register_file_change_probe(|file| {
+        let clock = CHANGE_TIME.load(Ordering::Relaxed);
+        let len = file.metadata().ok()?.len();
+        (clock != 0).then_some([1, len, clock])
+    });
+    let dir = TestDir::new("cas-stamp");
+    let write_aged = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        fs::write(&path, body).expect("write");
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .expect("open")
+            .set_modified(SystemTime::UNIX_EPOCH)
+            .expect("restore aged mtime");
+    };
+    for name in ["edit", "replace", "delete", "dst"] {
+        write_aged(name, "alpha");
+    }
+    // The fixture uses length as identity. The two rename snapshots must be distinct.
+    write_aged("src", "source");
+    let args = json!({"edits": [
+        {"path": "edit", "target": "alpha", "replacement": "delta"},
+        {"path": "replace", "create": "delta", "overwrite": true},
+        {"path": "delete", "delete": true},
+        {"path": "src", "rename_to": "dst", "overwrite": true}
+    ]});
+    let batch = prepare_batch_entries(&args, dir.path(), default_cfg()).expect("prepare");
+    let (plans, errors) =
+        plan_batch_entries(&batch.all_entries, Default::default(), &Default::default());
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(plans.len(), 4);
+    for plan in &plans {
+        let stamp = plan.source.meta().expect("source metadata").stamp;
+        assert_ne!(stamp, FileChangeStamp::default());
+        if let PlanOp::MoveRename(dest) = &plan.op {
+            let destination = dest.snapshot.meta().expect("destination metadata");
+            assert_ne!(destination.stamp, FileChangeStamp::default());
+            assert_ne!(destination.stamp, stamp);
+        }
+    }
+    let verify = || verify_plans_unchanged_on_disk(plans.clone(), &Default::default());
+    assert_eq!(verify().fresh_plans.len(), 4);
+
+    // A changed stamp invalidates both the same-length overwrite and the untouched bytes.
+    write_aged("replace", "omega");
+    CHANGE_TIME.store(2, Ordering::Relaxed);
+    assert_eq!(verify().stale_count, 4);
+    // Losing the probe mid-transaction still allows an exact byte match.
+    CHANGE_TIME.store(0, Ordering::Relaxed);
+    let missing_source = verify();
+    assert_eq!(missing_source.fresh_plans.len(), 3);
+    assert!(missing_source.errors[0].contains("replace changed on disk since planning"));
+    write_aged("replace", "alpha");
+    write_aged("dst", "omega");
+    let missing = verify();
+    assert_eq!(missing.stale_count, 1);
+    assert!(missing.errors[0].contains("dst changed on disk since planning"));
 }
 
 #[tokio::test]

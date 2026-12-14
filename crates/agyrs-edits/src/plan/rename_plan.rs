@@ -3,13 +3,12 @@
 
 use crate::commit::fs_ops::{
     DirCaseCache, canonicalize_target_path, format_capped_read_error,
-    has_windows_parent_dir_case_change, normalize_path_key, read_file_bytes_capped,
+    has_windows_parent_dir_case_change, normalize_path_key, read_file_for_plan,
 };
 use crate::commit::identity::reject_if_hardlinked;
 use crate::lock_diagnostics::LockConflicts;
 use crate::plan::planner::{
-    build_write_plan_from_hunks, cas_meta_from_fs, check_max_edit_file_size,
-    read_and_plan_text_hunks,
+    build_write_plan_from_hunks, check_max_edit_file_size, read_and_plan_text_hunks,
 };
 use crate::types::{
     DiskSnapshot, MAX_EDIT_FILE_BYTES, MergedEditEntry, MoveDestination, PlanOp, PlannedWrite,
@@ -106,20 +105,19 @@ fn inspect_rename_destination(
         &item.rel_path,
         &format!("overwrite rename destination '{rename_rel}' on"),
     )?;
-    let (bytes, read_meta) = read_file_bytes_capped(effective_dest_path, MAX_EDIT_FILE_BYTES)
-        .map_err(|err| {
-            format_capped_read_error(
-                &item.rel_path,
-                effective_dest_path,
-                &format!("rename destination '{rename_rel}' is a directory"),
-                &format!("rename destination '{rename_rel}'"),
-                err,
-                conflicts,
-            )
-        })?;
+    let (bytes, read_meta) = read_file_for_plan(effective_dest_path).map_err(|err| {
+        format_capped_read_error(
+            &item.rel_path,
+            effective_dest_path,
+            &format!("rename destination '{rename_rel}' is a directory"),
+            &format!("rename destination '{rename_rel}'"),
+            err,
+            conflicts,
+        )
+    })?;
     Ok(RenameDestInfo {
         original_path: dest_original_path,
-        snapshot: DiskSnapshot::regular(bytes, Some(cas_meta_from_fs(&read_meta))),
+        snapshot: DiskSnapshot::regular(bytes, Some(read_meta)),
     })
 }
 
@@ -181,17 +179,16 @@ fn inspect_rename_source(
             reject_if_hardlinked(&effective_src_path, false, &item.rel_path, "rename")
                 .map_err(|e| vec![e])?;
         }
-        let (orig_buf, read_meta) =
-            read_file_bytes_capped(&effective_src_path, MAX_EDIT_FILE_BYTES).map_err(|err| {
-                vec![format_capped_read_error(
-                    &item.rel_path,
-                    &effective_src_path,
-                    "refusing to rename a directory",
-                    "File",
-                    err,
-                    conflicts,
-                )]
-            })?;
+        let (orig_buf, read_meta) = read_file_for_plan(&effective_src_path).map_err(|err| {
+            vec![format_capped_read_error(
+                &item.rel_path,
+                &effective_src_path,
+                "refusing to rename a directory",
+                "File",
+                err,
+                conflicts,
+            )]
+        })?;
         if item.expected_rev.is_some() {
             let text = crate::plan::planner::decode_optional_diff_text(&orig_buf, &item.rel_path);
             crate::plan::planner::check_whole_file_rev(item, text.as_deref())
@@ -199,7 +196,7 @@ fn inspect_rename_source(
         }
         return Ok(MoveSourceState {
             effective_src_path,
-            source: DiskSnapshot::regular(orig_buf.clone(), Some(cas_meta_from_fs(&read_meta))),
+            source: DiskSnapshot::regular(orig_buf.clone(), Some(read_meta)),
             new_bytes: orig_buf,
             ..Default::default()
         });

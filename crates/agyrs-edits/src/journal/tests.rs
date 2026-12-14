@@ -697,7 +697,8 @@ async fn directory_only_rollback_lists_and_counts_removed_and_recreated_director
         json!({"action":"rollback","target":"empty-dir","dry_run":true}),
     )
     .await;
-    assert_eq!(noop_dry, "No changes to restore.");
+    let receipt = registry::scope_receipt(&canonicalize_best_effort(root), "default");
+    assert_eq!(noop_dry, format!("No changes to restore.\n{receipt}"));
 }
 
 #[test]
@@ -3493,6 +3494,63 @@ fn cleanup_persistent_test_scope(canon_ws: &Path, session_id: Option<&str>) {
     evict_scope_from_registry(canon_ws, session_id);
     if let Some(dir) = dir_to_remove {
         let _ = fs::remove_dir_all(dir);
+    }
+}
+
+#[tokio::test]
+async fn nested_edits_bind_validated_targets_and_keep_relative_read_only_policy() {
+    let dir = TestDir::new("nested-scope");
+    let root = dir.path();
+    let child = root.join("repo");
+    fs::create_dir_all(child.join("protected")).unwrap();
+    let nested = canonicalize_best_effort(&child);
+    let sessions = crate::WorkspaceSessions::default();
+    sessions.register_workspace_session(root, "parent-a");
+    sessions.register_workspace_session(root, "parent-b");
+    sessions.register_workspace_session(&child, "child");
+    let services = crate::EditServices {
+        checkpoint_roots: std::slice::from_ref(&child),
+        sessions: Some(&sessions),
+        extra_read_only_dirs: &[PathBuf::from("protected")],
+        ..Default::default()
+    };
+    let apply = |args| crate::run_apply_edits_with_services(args, root, cfg(), None, services);
+    let blocked = apply(json!({"session_id":"child", "edits":[
+        {"path":"repo/protected/x", "create":"closed"},
+        {"path":"other.txt", "create":"must remain atomic"}
+    ]}))
+    .await;
+    assert!(
+        blocked.is_error && blocked.text.contains("read-only"),
+        "{}",
+        blocked.text
+    );
+    assert!(!root.join("other.txt").exists());
+    let edit = json!({"edits":[{"path":"repo/file.txt", "create":"v1"}]});
+    let receipt = registry::scope_receipt(&nested, "child");
+    let mut preview = edit.clone();
+    preview["dry_run"] = json!(true);
+    let dry = apply(preview).await;
+    assert!(!dry.is_error && dry.text.contains(&receipt), "{}", dry.text);
+    assert!(!child.join("file.txt").exists());
+    let committed = apply(edit).await;
+    assert!(
+        !committed.is_error && committed.text.contains(&receipt),
+        "{}",
+        committed.text
+    );
+    let list = checkpoint(&child, json!({"action":"list","session_id":"child"})).await;
+    assert!(list.contains("file.txt") && list.contains("t001"), "{list}");
+    let parent = checkpoint(root, json!({"action":"list","session_id":"parent-a"})).await;
+    assert!(!parent.contains("file.txt"), "{parent}");
+    for dry_run in [true, false] {
+        let restored = checkpoint(
+            &child,
+            json!({"action":"rollback", "target":"last", "dry_run":dry_run, "session_id":"child"}),
+        )
+        .await;
+        assert!(restored.contains(&receipt), "{restored}");
+        assert_eq!(child.join("file.txt").exists(), dry_run);
     }
 }
 

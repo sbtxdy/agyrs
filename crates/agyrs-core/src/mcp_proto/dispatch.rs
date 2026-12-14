@@ -6,6 +6,7 @@ use super::{
     SUPPORTED_PROTOCOL_VERSIONS,
 };
 use parking_lot::Mutex;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use tokio_util::sync::CancellationToken;
@@ -183,10 +184,34 @@ fn handle_restore_roots<H: McpHandler>(
 ) -> Result<Value, RpcError> {
     let (workspace_roots, active_roots) = match params {
         None | Some(Value::Null) => (Vec::new(), Vec::new()),
-        Some(Value::Object(obj)) => (
-            parse_roots_array(obj, "workspace_roots")?,
-            parse_roots_array(obj, "active_roots")?,
-        ),
+        Some(Value::Object(obj)) => {
+            let workspace = parse_roots_array(obj, "workspace_roots")?;
+            let active = parse_roots_array(obj, "active_roots")?;
+            let ambiguous = parse_roots_array(obj, "ambiguous_session_roots")?;
+            let default_root = match obj.get("session_default_root") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(root)) => Some(std::path::PathBuf::from(root)),
+                Some(_) => {
+                    return Err(RpcError::invalid_params(
+                        "agyrs/restoreRoots params.session_default_root must be a string or null.",
+                    ));
+                }
+            };
+            let sessions = obj
+                .get("checkpoint_sessions")
+                .map(super::CheckpointSessions::deserialize)
+                .transpose()
+                .map_err(|err| {
+                    RpcError::invalid_params(format!(
+                        "agyrs/restoreRoots params.checkpoint_sessions: {err}"
+                    ))
+                })?
+                .unwrap_or_default();
+            if default_root.is_some() || !ambiguous.is_empty() || !sessions.is_empty() {
+                handler.restore_worker_session(default_root, ambiguous, sessions)?;
+            }
+            (workspace, active)
+        }
         Some(_) => {
             return Err(RpcError::invalid_params(
                 "agyrs/restoreRoots params must be a JSON object.",

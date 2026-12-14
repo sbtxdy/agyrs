@@ -178,18 +178,29 @@ async fn run_verify_with_execution(
         .pending_log
         .map(|pending| Box::new(PendingShellLog(pending)) as Box<dyn VerifyLogHandle>);
     let display = agyrs_shell::audit::redact_command(req.command, runtime.as_str());
+    let mut executed = agyrs_verify::prepare_executed_verify_in_dir(
+        &display,
+        Some(req.cwd),
+        output,
+        started.elapsed().as_millis(),
+        req.max_bytes,
+    );
+    add_verify_scrub_hint(&mut executed, capture.scrubbed_env_count);
     VerifyResult {
         job_id: capture.job_id,
-        executed: agyrs_verify::prepare_executed_verify_in_dir(
-            &display,
-            Some(req.cwd),
-            output,
-            started.elapsed().as_millis(),
-            req.max_bytes,
-        ),
+        executed,
         log_id: None,
         pending_log,
         capture_truncated: capture.capture_truncated,
+    }
+}
+
+fn add_verify_scrub_hint(executed: &mut agyrs_verify::ExecutedVerify, count: Option<usize>) {
+    // Both renderers budget the status badge before compacting the original diagnostics.
+    if let Some(count) = count {
+        executed
+            .status
+            .push_str(&format!(", scrubbed_env_count={count}"));
     }
 }
 
@@ -307,7 +318,14 @@ mod tests {
             execution: Arc::clone(&service),
         };
         let cwd = std::env::temp_dir();
-        for command in ["echo verified", "echo fatal: fixture failed >&2; exit 17"] {
+        let filtered = agyrs_shell::env::build_child_env(None, None, false)
+            .scrubbed_credentials
+            .len();
+        for (command, standalone) in [
+            ("echo verified", false),
+            ("echo fatal: fixture failed >&2; exit 17", false),
+            ("exit 17", true),
+        ] {
             let original =
                 agyrs_verify::execute_and_prepare_verify(command, &cwd, 10_000, 9_800).await;
             let result = backend
@@ -321,12 +339,18 @@ mod tests {
                         max_bytes: 9_800,
                         retain_log: false,
                     },
-                    false,
+                    standalone,
                     CancellationToken::new(),
                 )
                 .await;
             assert_eq!(result.executed.output.exit_code, original.output.exit_code);
-            assert_eq!(result.executed.status, original.status);
+            assert_eq!(result.executed.verify_status(), original.verify_status());
+            let expected_status = if !original.passed && filtered > 0 {
+                format!("{}, scrubbed_env_count={filtered}", original.status)
+            } else {
+                original.status
+            };
+            assert_eq!(result.executed.status, expected_status);
             assert_eq!(
                 result.executed.prepared.body_text,
                 original.prepared.body_text
@@ -335,6 +359,59 @@ mod tests {
             assert!(result.pending_log.is_none());
         }
         service.close().await;
+    }
+
+    #[tokio::test]
+    async fn verify_scrub_hint_fits_the_receipt_and_preserves_delta_evidence() {
+        let cwd = std::env::temp_dir();
+        let output = agyrs_core::process::ExecOutput {
+            exit_code: Some(17),
+            stdout: "输出".repeat(300),
+            stderr: "error[E0425]: missing_fn\n --> src/main.rs:3:5\n".into(),
+            timed_out: false,
+            error: None,
+        };
+        let plain = agyrs_verify::prepare_executed_verify("check", output.clone(), 1, 4096);
+        assert!(plain.prepared.body_text.len() > 256);
+        let baseline = agyrs_verify::delta::observe(&plain, false);
+        assert_eq!(baseline.status, "failed");
+        assert_eq!(baseline.fingerprints.len(), 1);
+        for (count, max_bytes) in [(None, 256), (Some(2), 256), (Some(17), 4096)] {
+            let receipt = agyrs_verify::runner::run_standalone_verify_with(
+                "check",
+                &cwd,
+                agyrs_verify::StandaloneVerifyConfig {
+                    max_bytes,
+                    ..Default::default()
+                },
+                async |command, _, _, budget| {
+                    let mut executed =
+                        agyrs_verify::prepare_executed_verify(command, output.clone(), 1, budget);
+                    super::add_verify_scrub_hint(&mut executed, count);
+                    assert_eq!(executed.output.stdout, output.stdout);
+                    assert_eq!(executed.output.stderr, output.stderr);
+                    assert_eq!(executed.prepared.body_text, plain.prepared.body_text);
+                    let observed = agyrs_verify::delta::observe(&executed, false);
+                    assert_eq!(observed.status, baseline.status);
+                    assert_eq!(observed.fingerprints, baseline.fingerprints);
+                    executed
+                },
+            )
+            .await;
+            assert!(receipt.is_error);
+            assert!(receipt.text.len() <= max_bytes);
+            assert!(receipt.text.contains("FAIL (exit 17)"));
+            assert!(receipt.text.contains("missing_fn"), "{}", receipt.text);
+            if let Some(count) = count {
+                assert!(
+                    receipt
+                        .text
+                        .contains(&format!("scrubbed_env_count={count}"))
+                );
+            } else {
+                assert!(!receipt.text.contains("scrubbed_env_count"));
+            }
+        }
     }
 
     #[test]

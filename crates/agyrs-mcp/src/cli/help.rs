@@ -381,6 +381,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              \n\
              Applies 1..=100 file edits in a two-phase atomic CAS transaction with reverse rollback.\n\
              Accepts full {edits,...} JSON object or a bare edits array [...].\n\
+             For create with overwrite:true, a truncation placeholder and a drop of at least half the lines in a file of 60+ lines block the edit.\n\
+             Use hunks for partial edits. Set allow_truncation:true on that JSON edit for an intentional full replacement.\n\
              Each entry accepts expected_rev from read/apply. A single-file diff in patch (prefer count-free @@ or @@ <anchor>, optional ignore_indentation) replaces hunks[].\n\
              Single-hunk entries may flatten {path,target,replacement,...} in place of hunks[].\n\
              All hunks match against original file content; regex replacements support $1 and \\1.\n\

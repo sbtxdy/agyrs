@@ -1,6 +1,7 @@
 //! JSON-RPC framing, bootstrap snapshot, ID remapping, and queue pruning for the supervisor proxy.
 
 use super::worker::{WorkerIo, WorkerSpawner};
+use crate::session_helpers::{CheckpointSessions, checkpoint_sessions_cover};
 use agyrs_core::mcp_proto::{MAX_MCP_FRAME_BYTES, ReadFrame, RequestIdKey, WireFormat, read_frame};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, VecDeque};
@@ -20,6 +21,8 @@ pub struct RestoreRootsPayload {
     pub session_default_root: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ambiguous_session_roots: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub checkpoint_sessions: CheckpointSessions,
 }
 
 impl RestoreRootsPayload {
@@ -28,6 +31,7 @@ impl RestoreRootsPayload {
             && self.active_roots.is_empty()
             && self.session_default_root.is_none()
             && self.ambiguous_session_roots.is_empty()
+            && self.checkpoint_sessions.is_empty()
     }
 }
 
@@ -150,10 +154,38 @@ async fn send_restore_roots<W: AsyncWrite + Unpin, R: AsyncBufRead + Unpin>(
         .await
         .map_err(|e| format!("worker agyrs/restoreRoots write failed: {e}"))?;
     match read_worker_rpc_raw(stdout, "__agyrs_sup_restore_roots").await? {
-        Ok(_) => Ok(()),
-        Err(err) if err.get("code").and_then(Value::as_i64) == Some(-32601) => Ok(()),
-        Err(err) => Err(format!("replacement worker restoreRoots error: {err}")),
+        Ok(result) if result.get("ok") == Some(&Value::Bool(true)) => {}
+        Ok(_) => return Err("replacement worker did not confirm restoreRoots".into()),
+        Err(err)
+            if payload.checkpoint_sessions.is_empty()
+                && payload.session_default_root.is_none()
+                && payload.ambiguous_session_roots.is_empty()
+                && err.get("code").and_then(Value::as_i64) == Some(-32601) =>
+        {
+            return Ok(());
+        }
+        Err(err) => return Err(format!("replacement worker restoreRoots error: {err}")),
     }
+    if payload.checkpoint_sessions.is_empty() {
+        return Ok(());
+    }
+
+    // Older workers can acknowledge roots while ignoring checkpoint_sessions. Read back
+    // the actual registry before the supervisor replaces the still-serving worker.
+    let probe_id = "__agyrs_sup_verify_sessions";
+    let probe = json!({"jsonrpc": "2.0", "id": probe_id, "method": "agyrs/drainStatus"});
+    write_framed(stdin, WireFormat::Ndjson, probe.to_string())
+        .await
+        .map_err(|err| format!("worker checkpoint_sessions probe failed: {err}"))?;
+    let status = read_worker_rpc_reply(stdout, probe_id).await?;
+    let actual: CheckpointSessions =
+        serde::Deserialize::deserialize(&status["checkpoint_sessions"]).map_err(|err| {
+            format!("replacement worker returned invalid checkpoint_sessions: {err}")
+        })?;
+    if !checkpoint_sessions_cover(&actual, &payload.checkpoint_sessions) {
+        return Err("replacement worker did not restore all checkpoint_sessions".into());
+    }
+    Ok(())
 }
 
 async fn read_worker_rpc_reply<R: AsyncBufRead + Unpin>(
@@ -566,6 +598,72 @@ pub fn ensure_list_changed_capability(obj: &mut Map<String, Value>) -> bool {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn restore_requires_checkpoint_ownership_even_if_worker_acknowledges_roots() {
+        let payload = RestoreRootsPayload {
+            checkpoint_sessions: [
+                ("d:/repo".into(), ["alpha".into(), "beta".into()].into()),
+                ("d:/repo/sub".into(), Default::default()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let ack = json!({"id":"__agyrs_sup_restore_roots", "result":{"ok":true}});
+        for (status, accepted) in [
+            (json!({}), false),
+            (
+                json!({"checkpoint_sessions":{"d:/repo":["alpha"], "d:/repo/sub":[]}}),
+                false,
+            ),
+            (
+                json!({"checkpoint_sessions":{"d:/repo":["alpha", "beta"]}}),
+                false,
+            ),
+            (
+                json!({"checkpoint_sessions":payload.checkpoint_sessions}),
+                true,
+            ),
+            (
+                json!({"checkpoint_sessions":{"d:/repo":["alpha", "beta"], "d:/repo/sub":["live"]}}),
+                true,
+            ),
+        ] {
+            let reply = json!({"id":"__agyrs_sup_verify_sessions", "result":status});
+            let input = format!("{ack}\n{reply}\n");
+            let mut output = Vec::new();
+            let result =
+                send_restore_roots(&mut output, &mut input.as_bytes(), Some(payload.clone())).await;
+            assert_eq!(result.is_ok(), accepted, "{reply}: {result:?}");
+            assert!(
+                String::from_utf8(output)
+                    .unwrap()
+                    .contains("agyrs/drainStatus")
+            );
+        }
+        let missing = json!({"id":"__agyrs_sup_restore_roots", "error":{"code":-32601}});
+        let input = format!("{missing}\n");
+        for state in [
+            payload,
+            RestoreRootsPayload {
+                ambiguous_session_roots: vec!["d:/repo".into()],
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                send_restore_roots(&mut Vec::new(), &mut input.as_bytes(), Some(state))
+                    .await
+                    .is_err()
+            );
+        }
+        let legacy = RestoreRootsPayload {
+            workspace_roots: vec!["d:/repo".into()],
+            ..Default::default()
+        };
+        send_restore_roots(&mut Vec::new(), &mut input.as_bytes(), Some(legacy))
+            .await
+            .unwrap();
+    }
+
     #[test]
     fn restore_roots_payload_omits_empty_ambiguous_and_serializes_non_empty() {
         let empty = RestoreRootsPayload::default();
@@ -591,6 +689,7 @@ mod tests {
             active_roots: vec!["d:/root-a".to_string()],
             session_default_root: None,
             ambiguous_session_roots: Vec::new(),
+            checkpoint_sessions: Default::default(),
         };
         let val_non_amb = serde_json::to_value(&non_amb).expect("serialize");
         assert_eq!(
@@ -754,6 +853,7 @@ mod tests {
                 active_roots: active,
                 session_default_root: default_root,
                 ambiguous_session_roots: ambiguous,
+                checkpoint_sessions: Default::default(),
             };
             let expected_empty = payload.workspace_roots.is_empty()
                 && payload.active_roots.is_empty()

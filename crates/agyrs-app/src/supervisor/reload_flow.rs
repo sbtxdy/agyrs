@@ -198,8 +198,9 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             return Ok(());
         };
 
-        let (active_jobs, running_foreground, worker_in_flight, has_checkpoints) = match outcome {
-            Ok(val) => self.record_drain_status(&val),
+        let status = outcome.and_then(|val| self.record_drain_status(&val));
+        let (active_jobs, running_foreground, worker_in_flight, has_checkpoints) = match status {
+            Ok(status) => status,
             Err(err) if err.get("code").and_then(Value::as_i64) == Some(-32601) => (0, 0, 0, false),
             Err(err) => {
                 reply_reload_waiters(

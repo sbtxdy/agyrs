@@ -14,6 +14,7 @@ In Codex, discover deferred tools as needed. When the host or task requires nati
 
 - Anchor disjoint edits on the original snapshot. No chaining or line-only edits. Choose `target` + `replacement` or `hunks[]`. `insert` and `end_target` use whole lines. `symbol` scopes literal hunks. Use `symbol_edits[]` for multiple operations.
 - For JSON, JSONC or TOML set `config_path` to an existing value's JSON Pointer and `replacement` to a value literal.
+- `create` with `overwrite:true` blocks a replacement containing a truncation placeholder if it removes at least half the lines from a file of 60+ lines. Use `hunks` for partial edits. For an intentional full replacement, set `allow_truncation:true` on that edit.
 - Pass the 12-hex source `rev` as `expected_rev`. Unique stale hunks can rebase unless `strict_rev:true`. `syntax_check:"strict"` blocks new errors. Check callers on `[api-impact: ...]`.
 - Preview 3+ files, renames, deletes and structural edits with `dry_run:true` and `show_diff:true`. Keep `best_effort:false` for related writes. Replay edits and options with `plan_id` and omit `dry_run`. `auto_mark:true` requests `first-write`. Check inventory gaps.
 - AST defaults to all hits (1,000/file). `ast.expected_matches` checks the total before `ast.match_id` selects one. `$X` preserves source, `$$` emits `$`. Strict syntax and revisions required. No overlaps, best effort or live LSP preview.
@@ -85,7 +86,8 @@ Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. Select interle
 
 - `verify_record:true` records on exit, including handoff. Save `verify_record.current_id`. `options.verify_compact` compresses builds, `options.digest:true` summarizes data. Keep `log_id`. Set `options.encoding` for UTF-16LE or GB18030.
 - Without `foreground_wait_ms` in the schema the synchronous ceiling is 120,000 ms including batch deadlines.
-- For native executables use `program` and literal `args` (`[]` for none). No `shell`/`login`, wrappers or batch files. Approval still applies.
+- Use `program` with literal `args` (`[]` for none) for a local `.exe`, `.cmd` or `.bat` by absolute path or `PATH` name. Omit `shell` and `login`. Shell interpreters and wrappers are blocked. Admission checks both the requested program and the resolved target. WinGet `.exe` links retain the link path in `argv[0]`.
+- A missing program returns `PROGRAM_NOT_FOUND`. Batch arguments containing `"` or a newline return `SPAWN_FAILED` without shell fallback.
 
 ## `exec_batch` — Dependencies and parallelism
 

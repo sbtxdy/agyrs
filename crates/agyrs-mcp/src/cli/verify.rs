@@ -11,6 +11,7 @@ use agyrs_core::limits::{
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_SEC, MIN_VERIFY_MAX_CHARS,
     resolve_inline_max_bytes,
 };
+use agyrs_edits::environment_session_id as environment_session;
 use agyrs_verify::StandaloneVerifyConfig;
 
 #[derive(clap::Parser)]
@@ -65,12 +66,6 @@ pub(super) async fn run_delta_cli(args: &[String]) -> Result<CliOutcome, CliOutc
         out.text = data.to_string();
     }
     Ok(CliOutcome::from_tool_output(out))
-}
-
-fn environment_session() -> Option<String> {
-    std::env::var("AGYRS_SESSION_ID")
-        .ok()
-        .filter(|id| !id.trim().is_empty())
 }
 
 pub(crate) async fn run_verify_cli(args: &[String]) -> Result<CliOutcome, CliOutcome> {
@@ -177,10 +172,13 @@ pub(super) async fn run_verify_cli_with_services(
             false,
         )
         .await
-            && !output.is_error
-            && !output.text.trim().is_empty()
         {
-            session_id = Some(output.text);
+            if output.is_error {
+                return Err(CliOutcome::from_tool_output(output));
+            }
+            if !output.text.trim().is_empty() {
+                session_id = Some(output.text);
+            }
         }
     }
     if !max_bytes_explicit {

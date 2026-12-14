@@ -38,6 +38,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             self.last_active_roots.clear();
             self.last_session_default_root = None;
             self.last_ambiguous_session_roots.clear();
+            self.last_checkpoint_sessions.clear();
         }
 
         let mut worker_dead = false;

@@ -23,6 +23,7 @@ pub(crate) struct ParsedJsonEdit {
     pub(crate) hunks: Vec<EditHunk>,
     pub(crate) create: Option<String>,
     pub(crate) overwrite: bool,
+    pub(crate) allow_truncation: bool,
     pub(crate) delete: bool,
     pub(crate) rename_to: Option<String>,
     pub(crate) replace_symbol: Option<String>,
@@ -375,6 +376,7 @@ pub(crate) fn parse_and_normalize_input_edits(
             }
         };
         let overwrite = parse_bool_field(entry_obj, "overwrite", &mut entry_errors);
+        let allow_truncation = parse_bool_field(entry_obj, "allow_truncation", &mut entry_errors);
         let delete = parse_bool_field(entry_obj, "delete", &mut entry_errors);
         let rename_to = match entry_obj.get("rename_to") {
             None | Some(Value::Null) => None,
@@ -616,6 +618,7 @@ pub(crate) fn parse_and_normalize_input_edits(
             hunks: normalized_hunks,
             create,
             overwrite,
+            allow_truncation,
             delete,
             rename_to,
             replace_symbol,

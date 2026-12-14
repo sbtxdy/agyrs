@@ -1,4 +1,7 @@
-use super::{Session, delta::ChangeVerification, now_ms, registry, storage};
+mod reads;
+pub use reads::ReadJournal;
+
+use super::{CheckpointScope, Session, delta::ChangeVerification, now_ms, registry, storage};
 use crate::commit::fs_ops::{
     anchor_workspace_boundary, is_git_internal_path, read_file_bytes_capped,
 };
@@ -216,6 +219,38 @@ impl Session {
     }
 }
 
+// A genuinely new scope has head zero. A busy, unsafe or unreadable one has no
+// usable head, even if the next writer successfully repairs the checkpoint.
+fn checkpoint_dir(
+    mut dir: PathBuf,
+    root: &Path,
+    scope: &CheckpointScope,
+) -> Result<Option<PathBuf>, String> {
+    for component in ["", "checkpoints", &scope.workspace_key, &scope.session_key] {
+        dir.push(component);
+        if !is_safe_private_storage_dir(&dir, root) {
+            return Err("Checkpoint unavailable or expired for this workspace/session".into());
+        }
+        match fs::symlink_metadata(&dir) {
+            Ok(meta) if meta.is_dir() => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            _ => return Err("Checkpoint unavailable or expired for this workspace/session".into()),
+        }
+    }
+    Ok(Some(dir))
+}
+
+fn lock_checkpoint(dir: &Path) -> Result<File, String> {
+    let lock_path = dir.join("tx.lock");
+    if !fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.is_file()) {
+        return Err("Checkpoint lock unavailable".into());
+    }
+    let lock = File::open(lock_path).map_err(|error| error.to_string())?;
+    lock.try_lock_shared()
+        .map_err(|_| "Checkpoint is busy; retry after the edit completes")?;
+    Ok(lock)
+}
+
 pub fn read_checkpoint_evidence<T>(
     cwd: &Path,
     session_id: Option<&str>,
@@ -227,7 +262,7 @@ pub fn read_checkpoint_evidence<T>(
     let session_id = registry::resolve_session_id(&root, session_id);
     let scope = registry::resolve_scope(&root, Some(&session_id));
     let verify_session = include_verification.then_some(session_id.as_str());
-    let Some(mut dir) = resolve_plugin_data_dir() else {
+    let Some(data) = resolve_plugin_data_dir() else {
         let (latest, mut evidence) = registry::peek_session(&scope, |session| {
             session
                 .evidence(&root, target, scope.session_key.clone(), verify_session)
@@ -239,21 +274,10 @@ pub fn read_checkpoint_evidence<T>(
             registry::peek_session(&scope, |session| session.latest) != Some(latest);
         return Ok((evidence, current));
     };
-    for component in ["", "checkpoints", &scope.workspace_key, &scope.session_key] {
-        dir.push(component);
-        if !is_safe_private_storage_dir(&dir, &root)
-            || !fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.is_dir())
-        {
-            return Err("Checkpoint unavailable or expired for this workspace/session".into());
-        }
-    }
-    let lock_path = dir.join("tx.lock");
-    if !fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.is_file()) {
-        return Err("Checkpoint lock unavailable".into());
-    }
-    let lock = File::open(lock_path).map_err(|error| error.to_string())?;
-    lock.try_lock_shared()
-        .map_err(|_| "Checkpoint is busy; retry after the edit completes")?;
+    let dir = checkpoint_dir(data, &root, &scope)?.ok_or_else(|| {
+        "Checkpoint unavailable or expired for this workspace/session".to_string()
+    })?;
+    let lock = lock_checkpoint(&dir)?;
     let mut session =
         Session::persistent_unopened(&dir, storage::configured_checkpoint_max_bytes());
     *session.pending.lock() = registry::pending_snapshot(&scope);

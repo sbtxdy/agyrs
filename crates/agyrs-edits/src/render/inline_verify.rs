@@ -31,6 +31,7 @@ pub(crate) struct InlineVerifyContext<'a> {
     pub(crate) spec: &'a VerifySpec,
     pub(crate) session_id: Option<&'a str>,
     pub(crate) norm_base: &'a Path,
+    pub(crate) checkpoint_root: &'a Path,
     pub(crate) writable_roots: Option<&'a [(PathBuf, PathBuf)]>,
     pub(crate) read_only_dirs: &'a [(PathBuf, PathBuf)],
     pub(crate) deadline: Instant,
@@ -97,7 +98,7 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
         };
         Some(
             crate::verify_delta::Recording::begin(
-                ctx.norm_base,
+                ctx.checkpoint_root,
                 ctx.session_id,
                 &ctx.spec.command,
                 shell,

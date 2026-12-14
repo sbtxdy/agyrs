@@ -353,7 +353,7 @@ impl Request {
         let mut commit = (self.action != Action::Mark).then(exclusive_commit);
         let mut inputs = self.prepare_inputs(scope)?;
         let canon_root = scope.canon_root;
-        let session_id = registry::resolve_session_id(canon_root, self.session_id.as_deref());
+        let session_id = registry::checked_session_id(canon_root, self.session_id.as_deref())?;
         self.session_id = Some(session_id.clone());
         let explicit_sid = Some(session_id.as_str());
         let mut starting_tx = None;
@@ -391,7 +391,7 @@ impl Request {
             }
             Ok(work)
         })?;
-        self.finish_prepared(
+        let mut output = self.finish_prepared(
             scope,
             max_bytes,
             config,
@@ -407,7 +407,11 @@ impl Request {
                     &committed.remove_dirs,
                 )
             },
-        )
+        )?;
+        let receipt = registry::scope_receipt(canon_root, &session_id);
+        let first_line = output.text.find('\n').unwrap_or(output.text.len());
+        output.text.insert_str(first_line, &format!("\n{receipt}"));
+        Ok(output)
     }
 
     #[cfg(test)]

@@ -1107,6 +1107,7 @@ proptest! {
                 rel_path: src_rel.clone(),
                 create: None,
                 overwrite: false,
+                allow_truncation: false,
                 delete: false,
                 rename_to_abs: Some(dst_abs.clone()),
                 rename_target_path: Some(dst_abs),

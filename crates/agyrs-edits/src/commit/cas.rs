@@ -9,6 +9,7 @@ use crate::commit::identity::reject_if_hardlinked;
 use crate::lock_diagnostics::{LockConflicts, is_lock_conflict};
 use crate::types::{CasMetadata, DiskSnapshot, PlanOp, PlannedWrite};
 use agyrs_core::paths::{strip_windows_verbatim_if_short, to_posix_path, to_windows_io_path};
+use agyrs_core::workspace::{FileChangeStamp, FileFingerprint};
 use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -43,7 +44,8 @@ fn verify_regular_file_unchanged(
     expected_meta: Option<&CasMetadata>,
     now: SystemTime,
 ) -> io::Result<bool> {
-    let lst = fs::symlink_metadata(to_windows_io_path(path).as_ref())?;
+    let io_path = to_windows_io_path(path);
+    let lst = fs::symlink_metadata(io_path.as_ref())?;
     if !lst.is_file() || lst.len() != expected_bytes.len() as u64 {
         return Ok(false);
     }
@@ -52,7 +54,9 @@ fn verify_regular_file_unchanged(
         if meta.len != lst.len() || meta.modified != current_modified {
             return Ok(false);
         }
-        if let Some(mtime) = current_modified
+        // A restored mtime alone cannot prove identity. Missing stamps require byte CAS.
+        if meta.stamp != FileChangeStamp::default()
+            && let Some(mtime) = current_modified
             && meta
                 .captured_at
                 .duration_since(mtime)
@@ -60,8 +64,11 @@ fn verify_regular_file_unchanged(
             && now
                 .duration_since(mtime)
                 .is_ok_and(|age| age >= CAS_MTIME_FAST_WINDOW)
+            && let Some((fingerprint, stamp)) =
+                FileChangeStamp::probe_regular_file(io_path.as_ref())
+            && stamp != FileChangeStamp::default()
         {
-            return Ok(true);
+            return Ok(stamp == meta.stamp && fingerprint == FileFingerprint::from_metadata(&lst));
         }
     }
     match read_file_bytes_capped(path, expected_bytes.len() as u64) {

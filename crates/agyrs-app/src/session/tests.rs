@@ -1091,15 +1091,17 @@ async fn drain_status_and_restore_worker_roots_preserve_workspace_and_active_roo
 
 #[tokio::test]
 async fn worker_restore_roots_preserves_session_default_root_and_ephemeral_checkpoints() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use agyrs_core::mcp_proto::{MAX_MCP_FRAME_BYTES, ReadFrame, WireFormat, read_frame};
+    use tokio::io::AsyncWriteExt;
 
     let base = std::env::temp_dir().join(format!(
         "agyrs-session-default-root-restore-{}",
         std::process::id()
     ));
     let repo = base.join("repo");
+    let nested = repo.join("nested");
     let _ = std::fs::remove_dir_all(&base);
-    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    std::fs::create_dir_all(&nested).expect("mkdir repo");
 
     let (client_io, server_io) = tokio::io::duplex(16 * 1024);
     let (server_read, server_write) = tokio::io::split(server_io);
@@ -1120,33 +1122,66 @@ async fn worker_restore_roots_preserves_session_default_root_and_ephemeral_check
     let reqs = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{}}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-        json!({"jsonrpc":"2.0","id":2,"method":"agyrs/restoreRoots","params":{"workspace_roots":[],"active_roots":[],"session_default_root":repo.to_string_lossy()}}),
-        json!({"jsonrpc":"2.0","id":3,"method":"agyrs/drainStatus","params":{}}),
+        json!({"jsonrpc":"2.0","id":2,"method":"agyrs/restoreRoots","params":{
+            "workspace_roots":[], "active_roots":[], "session_default_root":repo,
+            "checkpoint_sessions":{(repo.to_string_lossy()):["alpha", "beta"]},
+            "padding":"x".repeat(256 * 1024)
+        }}),
+        json!({"jsonrpc":"2.0","id":3,"method":"agyrs/restoreRoots","params":{
+            "checkpoint_sessions":{(repo.to_string_lossy()):[], (nested.to_string_lossy()):[]}
+        }}),
+        json!({"jsonrpc":"2.0","id":4,"method":"agyrs/restoreRoots","params":{
+            "session_default_root":nested,
+            "checkpoint_sessions":{(repo.to_string_lossy()):["partial"], (nested.to_string_lossy()):[" "]}
+        }}),
+        json!({"jsonrpc":"2.0","id":5,"method":"agyrs/drainStatus","params":{}}),
     ];
     for req in reqs {
+        let format = if req["id"] == 3 {
+            WireFormat::ContentLength
+        } else {
+            WireFormat::Ndjson
+        };
         client_write
-            .write_all(format!("{req}\n").as_bytes())
+            .write_all(format.encode(req.to_string()).as_bytes())
             .await
             .expect("write rpc");
     }
     client_write.flush().await.expect("flush");
 
-    let mut line = String::new();
+    let mut frame = Vec::new();
     let mut drain_reply = None;
-    for _ in 0..3 {
-        line.clear();
-        let n = tokio::time::timeout(Duration::from_secs(3), client_reader.read_line(&mut line))
-            .await
-            .expect("reply timeout")
-            .expect("read line");
-        assert!(n > 0, "unexpected EOF");
-        let parsed: Value = serde_json::from_str(line.trim()).expect("valid json");
-        if parsed["id"] == 3 {
-            drain_reply = Some(parsed);
+    for _ in 0..5 {
+        frame.clear();
+        let received = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_frame(&mut client_reader, &mut frame, MAX_MCP_FRAME_BYTES),
+        )
+        .await
+        .expect("reply timeout")
+        .expect("read frame");
+        assert!(matches!(received, ReadFrame::Message(_)));
+        let parsed: Value = serde_json::from_slice(&frame).expect("valid json");
+        match parsed["id"].as_u64() {
+            Some(1) => assert!(parsed.get("error").is_none()),
+            Some(2 | 3) => assert_eq!(parsed["result"]["ok"], true, "{parsed}"),
+            Some(4) => assert_eq!(parsed["error"]["code"], -32602, "{parsed}"),
+            Some(5) => drain_reply = Some(parsed),
+            _ => panic!("unexpected reply: {parsed}"),
         }
     }
     let drain = drain_reply.expect("drainStatus reply");
     assert_eq!(drain["result"]["has_checkpoints"], false);
+    let root = agyrs_core::paths::canonicalize_best_effort(&repo);
+    let child = agyrs_core::paths::canonicalize_best_effort(&nested);
+    assert_eq!(
+        drain["result"]["checkpoint_sessions"][child.to_string_lossy().as_ref()],
+        json!([])
+    );
+    assert_eq!(
+        drain["result"]["checkpoint_sessions"][root.to_string_lossy().as_ref()],
+        json!(["alpha", "beta"])
+    );
     assert_eq!(
         drain["result"]["session_default_root"].as_str(),
         Some(repo.to_string_lossy().as_ref())

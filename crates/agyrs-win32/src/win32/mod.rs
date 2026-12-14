@@ -39,7 +39,10 @@ pub use iocp_reactor::{
     PipeRegistration, iocp_reactor_stats, register_job_watch, register_overlapped_pipe,
 };
 pub use job::{CommandJob, ServerJob, StopOutcome};
-pub use parent_exit::{ParentExitWatch, watch_parent_exit};
+pub use parent_exit::{
+    ParentExitWatch, host_process_identity, is_antigravity_terminal_peer, set_startup_env,
+    watch_parent_exit,
+};
 pub use pipe_lock::{NamedPipeLockError, with_named_pipe_lock};
 pub use proc_info::{
     ProcessMetadata, is_transient_console_host_name, query_process_metadata, query_process_names,

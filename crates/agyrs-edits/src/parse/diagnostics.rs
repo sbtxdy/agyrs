@@ -73,6 +73,7 @@ pub const EDIT_ENTRY_KEYS: &[&str] = with_hunk_keys!(
     "hunks",
     "create",
     "overwrite",
+    "allow_truncation",
     "delete",
     "rename_to",
     "replace_symbol",

@@ -10,9 +10,17 @@ use super::{
 use agyrs_core::ToolOutput;
 use agyrs_core::paths::{
     canonicalize_best_effort, find_git_root, normalize_lexical, rel_posix_under,
-    resolve_checked_path, strip_windows_verbatim,
+    resolve_checked_path, short_path_hash, strip_windows_verbatim,
 };
-use serde::{Deserialize, Serialize};
+mod registration;
+
+pub(super) use registration::check_default_scope;
+pub use registration::notify_session_start;
+#[cfg(test)]
+pub(crate) use registration::notify_session_start_in_dir;
+pub(crate) use registration::{
+    SessionAck, announce_session_in_dir, has_unacknowledged_live_server, session_ack_is_live,
+};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::fs;
@@ -31,6 +39,7 @@ pub(super) struct IpcCandidate {
     pub(super) pid: Option<u32>,
     pub(super) created_at_ms: u64,
     pub(super) specificity: usize,
+    pub(super) roots_verified: bool,
     pub(super) build_profile: Option<String>,
 }
 
@@ -52,13 +61,19 @@ enum CandidateAttempt {
 
 fn collect_candidates(cwd: &Path, runtime_dir_override: Option<&Path>) -> Vec<IpcCandidate> {
     let hook = super::owned_process_alive_hook();
-    collect_candidates_with(cwd, runtime_dir_override, hook.as_ref().map(|f| f as &_))
+    collect_candidates_with(
+        cwd,
+        runtime_dir_override,
+        hook.as_ref().map(|f| f as &_),
+        DiscoveryPurpose::Routing,
+    )
 }
 
 pub(super) fn collect_candidates_with(
     cwd: &Path,
     runtime_dir_override: Option<&Path>,
     alive_checker: Option<&dyn Fn(u32, u64, Option<u64>) -> bool>,
+    purpose: DiscoveryPurpose,
 ) -> Vec<IpcCandidate> {
     if let (Ok(ep), Ok(tok)) = (
         std::env::var(ENV_IPC_ENDPOINT),
@@ -74,6 +89,7 @@ pub(super) fn collect_candidates_with(
                 pid: None,
                 created_at_ms: u64::MAX,
                 specificity: usize::MAX,
+                roots_verified: true,
                 build_profile: None,
             }];
         }
@@ -86,8 +102,24 @@ pub(super) fn collect_candidates_with(
         return Vec::new();
     };
 
-    let files = collect_discovery_files_newest_first(&dir, &["session-"]);
+    discover_residents(cwd, &dir, alive_checker, purpose)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DiscoveryPurpose {
+    Routing,
+    DefaultScope,
+}
+
+fn discover_residents(
+    cwd: &Path,
+    dir: &Path,
+    alive_checker: Option<&dyn Fn(u32, u64, Option<u64>) -> bool>,
+    purpose: DiscoveryPurpose,
+) -> Vec<IpcCandidate> {
+    let files = collect_discovery_files_newest_first(dir, &["session-"]);
     let canon_cwd = canonicalize_best_effort(cwd);
+    let scope_key = std::cell::LazyCell::new(|| short_path_hash(&canon_cwd));
     let mut canon_root_cache: HashMap<String, PathBuf> = HashMap::new();
     let mut candidates = Vec::new();
     let mut live_scanned = 0usize;
@@ -107,32 +139,44 @@ pub(super) fn collect_candidates_with(
                 record.created_at_ms,
                 record.process_creation_100ns,
             )
-            && reclaim_stale_discovery_file_if_unchanged(
-                &path,
-                &record.token,
-                record.created_at_ms,
-                &record.endpoint,
-                now_ms,
-            )
         {
+            if purpose == DiscoveryPurpose::Routing {
+                reclaim_stale_discovery_file_if_unchanged(
+                    &path,
+                    &record.token,
+                    record.created_at_ms,
+                    &record.endpoint,
+                    now_ms,
+                );
+            }
             continue;
         }
         live_scanned += 1;
         if live_scanned > MAX_DISCOVERY_SCAN_FILES {
             break;
         }
-        let Some(specificity) =
-            match_root_specificity_canon(&canon_cwd, &record.roots, &mut canon_root_cache)
-        else {
-            continue;
-        };
+        // Before the first successful tool call, a host may advertise only the
+        // plugin directory. It can still share this journal, but a fallback
+        // directory must never become a route to an unrelated workspace.
+        let depth = match_root_specificity_canon(&canon_cwd, &record.roots, &mut canon_root_cache);
+        if depth.is_none() {
+            let possible_owner = purpose == DiscoveryPurpose::DefaultScope
+                && (!record.roots_verified
+                    || record.roots.is_empty()
+                    || (!record.default_scopes.is_empty()
+                        && record.default_scopes.contains(&scope_key)));
+            if !possible_owner {
+                continue;
+            }
+        }
         candidates.push(IpcCandidate {
             endpoint: record.endpoint,
             token: record.token,
             discovery_path: Some(path),
             pid: Some(record.pid),
             created_at_ms: record.created_at_ms,
-            specificity,
+            specificity: depth.unwrap_or(0),
+            roots_verified: record.roots_verified,
             build_profile: record.build_profile,
         });
     }
@@ -505,7 +549,7 @@ where
     }
 
     // Phase 2: Send tool call payload over the already-authenticated connection.
-    let call_frame = json!({
+    let mut call_frame = json!({
         "v": IPC_PROTOCOL_VERSION,
         "op": "call",
         "tool": req.tool_name,
@@ -514,6 +558,15 @@ where
         "max_bytes": req.max_bytes,
         "timeout_secs": req.timeout_secs,
     });
+    if crate::protocol::is_session_tool(req.tool_name)
+        && req.args.get("session_id").is_none_or(|id| {
+            id.is_null()
+                || (req.tool_name == "read_slices" && crate::protocol::blank_read_session(id))
+        })
+        && let Some(id) = agyrs_edits::environment_session_id()
+    {
+        call_frame["arguments"]["session_id"] = Value::String(id);
+    }
     let serialized = match serde_json::to_vec(&call_frame) {
         Ok(bytes) if bytes.len() <= MAX_IPC_FRAME_BYTES => bytes,
         _ => return CandidateAttempt::Fallback,
@@ -623,6 +676,25 @@ pub async fn try_forward_tool(
     try_forward_tool_in_dir(tool_name, args, cwd, max_bytes, timeout_secs, None).await
 }
 
+fn implicit_route<'a>(
+    candidates: &'a [IpcCandidate],
+    hosts: Option<&super::HostProcesses>,
+) -> Option<&'a IpcCandidate> {
+    let owner = hosts.and_then(|hosts| (hosts.identify)(std::process::id()));
+    let single = candidates.len() == 1;
+    let mut eligible = candidates.iter().filter(|candidate| {
+        let (Some(owner), Some(hosts)) = (owner, hosts) else {
+            return true;
+        };
+        let Some(host) = candidate.pid.and_then(hosts.identify) else {
+            return single;
+        };
+        host == owner || (single && candidate.roots_verified && (hosts.terminal_peer)(owner, host))
+    });
+    let route = eligible.next()?;
+    (route.specificity > 0 && eligible.next().is_none()).then_some(route)
+}
+
 /// Testable helper accepting an explicit discovery directory override.
 pub async fn try_forward_tool_in_dir(
     tool_name: &str,
@@ -639,17 +711,49 @@ pub async fn try_forward_tool_in_dir(
         max_bytes,
         timeout_secs,
     };
-    let candidates = collect_candidates(cwd, runtime_dir_override);
+    let implicit = crate::protocol::is_session_tool(tool_name)
+        && args
+            .get("session_id")
+            .and_then(Value::as_str)
+            .is_none_or(|s| s.trim().is_empty())
+        && agyrs_edits::environment_session_id().is_none();
+    let purpose = if implicit {
+        DiscoveryPurpose::DefaultScope
+    } else {
+        DiscoveryPurpose::Routing
+    };
+    let alive = super::owned_process_alive_hook();
     let current_profile = super::current_ipc_build_profile();
-    for candidate in candidates
-        .iter()
-        .filter(|c| {
-            c.build_profile
-                .as_deref()
-                .is_none_or(|p| p == current_profile)
-        })
-        .take(MAX_DISCOVERY_CANDIDATES)
-    {
+    let candidates: Vec<_> = collect_candidates_with(
+        cwd,
+        runtime_dir_override,
+        alive.as_ref().map(|f| f as &_),
+        purpose,
+    )
+    .into_iter()
+    .filter(|c| {
+        c.build_profile
+            .as_deref()
+            .is_none_or(|p| p == current_profile)
+    })
+    .collect();
+    let routes = if implicit && !candidates.is_empty() {
+        if candidates.len() == 1 && candidates[0].specificity == 0 {
+            return None;
+        }
+        match implicit_route(&candidates, super::HOST_PROCESS.get()) {
+            Some(route) => std::slice::from_ref(route),
+            _ if tool_name == "read_slices" => return None,
+            _ => {
+                return Some(ToolOutput::err(registration::ambiguous_servers(
+                    &candidates,
+                )));
+            }
+        }
+    } else {
+        &candidates[..]
+    };
+    for candidate in routes.iter().take(MAX_DISCOVERY_CANDIDATES) {
         match try_candidate(candidate, req).await {
             CandidateAttempt::Handled(out) => return Some(out),
             CandidateAttempt::DeadEndpoint => {
@@ -659,314 +763,4 @@ pub async fn try_forward_tool_in_dir(
         }
     }
     None
-}
-
-fn collect_unverified_session_candidates(runtime_dir_override: Option<&Path>) -> Vec<IpcCandidate> {
-    let Some(dir) = runtime_dir_override
-        .map(Path::to_path_buf)
-        .or_else(resolve_ipc_runtime_dir)
-    else {
-        return Vec::new();
-    };
-    let files = collect_discovery_files_newest_first(&dir, &["session-"]);
-    let alive_checker = super::owned_process_alive_hook();
-    let self_pid = std::process::id();
-    let mut empty_roots = Vec::new();
-    let mut unverified_fallback = Vec::new();
-    for path in files.into_iter().take(MAX_DISCOVERY_SCAN_FILES) {
-        let Ok(raw) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Some(record) = SessionDiscoveryRecord::from_json_str(&raw) else {
-            continue;
-        };
-        if !record.roots.is_empty() && record.roots_verified {
-            continue;
-        }
-        if let Some(is_alive) = alive_checker
-            && record.pid != self_pid
-            && !is_alive(
-                record.pid,
-                record.created_at_ms,
-                record.process_creation_100ns,
-            )
-        {
-            continue;
-        }
-        let is_empty = record.roots.is_empty();
-        let cand = IpcCandidate {
-            endpoint: record.endpoint,
-            token: record.token,
-            discovery_path: Some(path),
-            pid: Some(record.pid),
-            created_at_ms: record.created_at_ms,
-            specificity: 0,
-            build_profile: record.build_profile,
-        };
-        if is_empty {
-            empty_roots.push(cand);
-        } else {
-            unverified_fallback.push(cand);
-        }
-    }
-    empty_roots.extend(unverified_fallback);
-    empty_roots
-}
-
-fn collect_session_candidates(
-    workspace_roots: &[PathBuf],
-    runtime_dir_override: Option<&Path>,
-) -> (Vec<IpcCandidate>, bool) {
-    let mut matched = Vec::new();
-    let mut seen: Vec<(String, String)> = Vec::new();
-    for root in workspace_roots {
-        for cand in collect_candidates(root, runtime_dir_override) {
-            if !seen
-                .iter()
-                .any(|(ep, tok)| ep == &cand.endpoint && tok == &cand.token)
-            {
-                seen.push((cand.endpoint.clone(), cand.token.clone()));
-                matched.push(cand);
-            }
-        }
-    }
-    if !matched.is_empty() {
-        return (matched, false);
-    }
-    let mut fallback = Vec::new();
-    for cand in collect_unverified_session_candidates(runtime_dir_override) {
-        if !seen
-            .iter()
-            .any(|(ep, tok)| ep == &cand.endpoint && tok == &cand.token)
-        {
-            seen.push((cand.endpoint.clone(), cand.token.clone()));
-            fallback.push(cand);
-        }
-    }
-    (fallback, true)
-}
-
-async fn send_register_session_one(
-    candidate: &IpcCandidate,
-    root_strings: &[String],
-    conversation_id: Option<&str>,
-    deadline: Instant,
-) -> bool {
-    let Ok(mut stream) = connect_named_pipe(&candidate.endpoint, deadline).await else {
-        return false;
-    };
-    let mut frame = json!({
-        "v": IPC_PROTOCOL_VERSION,
-        "op": super::REGISTER_SESSION_OP,
-        "token": candidate.token,
-        "workspace_roots": root_strings,
-        "warm_index": true,
-    });
-    if let Some(cid) = conversation_id.map(str::trim).filter(|s| !s.is_empty()) {
-        frame["conversation_id"] = Value::String(cid.to_owned());
-    }
-    let Some(rem_write) = deadline.checked_duration_since(Instant::now()) else {
-        return false;
-    };
-    if !matches!(
-        timeout(rem_write, write_ndjson_value(&mut stream, &frame)).await,
-        Ok(Ok(()))
-    ) {
-        return false;
-    }
-    let Some(rem_read) = deadline.checked_duration_since(Instant::now()) else {
-        return false;
-    };
-    let mut reader = BufReader::new(stream);
-    let Ok(Ok(Some(line))) =
-        timeout(rem_read, read_bounded_ndjson_line_buf(&mut reader, 4096)).await
-    else {
-        return false;
-    };
-    serde_json::from_str::<Value>(&line)
-        .ok()
-        .and_then(|val| val.get("ok").and_then(Value::as_bool))
-        == Some(true)
-}
-
-/// Announces session start roots and conversation ID to a matching warm IPC session within 150 ms.
-/// Always silent on error (zero stderr).
-pub async fn notify_session_start(workspace_roots: &[PathBuf], conversation_id: Option<&str>) {
-    notify_session_start_in_dir(workspace_roots, conversation_id, None).await;
-}
-
-pub(crate) async fn notify_session_start_in_dir(
-    workspace_roots: &[PathBuf],
-    conversation_id: Option<&str>,
-    runtime_dir_override: Option<&Path>,
-) {
-    let _ = announce_session_in_dir(workspace_roots, conversation_id, runtime_dir_override).await;
-}
-
-/// Resident MCP server that acknowledged a `RegisterSession` frame.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct SessionAck {
-    pub(crate) discovery_path: PathBuf,
-    pub(crate) pid: u32,
-    pub(crate) created_at_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) endpoint: Option<String>,
-}
-
-fn session_ack_for(candidate: &IpcCandidate) -> Option<SessionAck> {
-    Some(SessionAck {
-        discovery_path: candidate.discovery_path.clone()?,
-        pid: candidate.pid?,
-        created_at_ms: candidate.created_at_ms,
-        endpoint: Some(candidate.endpoint.clone()),
-    })
-}
-
-fn session_ack_matches(known: &SessionAck, candidate: &SessionAck) -> bool {
-    if known.pid != candidate.pid || known.created_at_ms != candidate.created_at_ms {
-        return false;
-    }
-    if let (Some(k_ep), Some(c_ep)) = (known.endpoint.as_deref(), candidate.endpoint.as_deref()) {
-        return k_ep.eq_ignore_ascii_case(c_ep);
-    }
-    known
-        .discovery_path
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&candidate.discovery_path.to_string_lossy())
-}
-
-/// Returns `true` while the acknowledging server still owns its discovery record and is alive.
-/// A restarted or hot-swapped server publishes a new record, so its acknowledgement goes stale.
-pub(crate) fn session_ack_is_live(ack: &SessionAck) -> bool {
-    let Ok(raw) = fs::read_to_string(&ack.discovery_path) else {
-        return false;
-    };
-    let Some(record) = SessionDiscoveryRecord::from_json_str(&raw) else {
-        return false;
-    };
-    if record.pid != ack.pid || record.created_at_ms != ack.created_at_ms {
-        return false;
-    }
-    if let Some(ref ep) = ack.endpoint
-        && !record.endpoint.eq_ignore_ascii_case(ep)
-    {
-        return false;
-    }
-    super::owned_process_alive_hook().is_none_or(|is_alive| {
-        is_alive(
-            record.pid,
-            record.created_at_ms,
-            record.process_creation_100ns,
-        )
-    })
-}
-
-/// Returns `true` when the IPC runtime directory contains any live eligible server for
-/// `workspace_roots` that has not yet been acknowledged in `acknowledged`.
-pub(crate) fn has_unacknowledged_live_server(
-    workspace_roots: &[PathBuf],
-    acknowledged: &[SessionAck],
-    runtime_dir_override: Option<&Path>,
-) -> bool {
-    if workspace_roots.is_empty() || ipc_disabled_by_env() {
-        return false;
-    }
-    let (candidates, _) = collect_session_candidates(workspace_roots, runtime_dir_override);
-    let current_profile = super::current_ipc_build_profile();
-    candidates
-        .into_iter()
-        .filter(|c| {
-            c.build_profile
-                .as_deref()
-                .is_none_or(|p| p == current_profile)
-        })
-        .take(MAX_DISCOVERY_CANDIDATES)
-        .any(|cand| {
-            let Some(ack) = session_ack_for(&cand) else {
-                return false;
-            };
-            !acknowledged
-                .iter()
-                .any(|known| session_ack_matches(known, &ack))
-        })
-}
-
-/// Sends `RegisterSession` like [`notify_session_start`] and returns the servers that accepted it.
-/// Root-matched servers are all notified; otherwise at most one unverified fallback server is claimed.
-pub(crate) async fn announce_session_in_dir(
-    workspace_roots: &[PathBuf],
-    conversation_id: Option<&str>,
-    runtime_dir_override: Option<&Path>,
-) -> Vec<SessionAck> {
-    if workspace_roots.is_empty() || ipc_disabled_by_env() {
-        return Vec::new();
-    }
-    let deadline = Instant::now() + Duration::from_millis(150);
-    let roots_owned = workspace_roots.to_vec();
-    let dir_override = runtime_dir_override.map(Path::to_path_buf);
-    let conv_owned = conversation_id.map(str::to_owned);
-
-    tokio::time::timeout_at(deadline, async move {
-        let discover_roots = roots_owned.clone();
-        let Ok((candidates, is_unverified_fallback)) = tokio::task::spawn_blocking(move || {
-            collect_session_candidates(&discover_roots, dir_override.as_deref())
-        })
-        .await
-        else {
-            return Vec::new();
-        };
-        if candidates.is_empty() {
-            return Vec::new();
-        }
-        let root_strings: Vec<String> = roots_owned
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        let current_profile = super::current_ipc_build_profile();
-        let eligible = candidates.into_iter().filter(|c| {
-            c.build_profile
-                .as_deref()
-                .is_none_or(|p| p == current_profile)
-        });
-        let mut acks = Vec::new();
-        if is_unverified_fallback {
-            for candidate in eligible.take(MAX_DISCOVERY_CANDIDATES) {
-                if send_register_session_one(
-                    &candidate,
-                    &root_strings,
-                    conv_owned.as_deref(),
-                    deadline,
-                )
-                .await
-                {
-                    acks.extend(session_ack_for(&candidate));
-                    break;
-                }
-            }
-            return acks;
-        }
-        let mut pending = tokio::task::JoinSet::new();
-        for candidate in eligible.take(MAX_DISCOVERY_CANDIDATES) {
-            let roots_for_task = root_strings.clone();
-            let conv_for_task = conv_owned.clone();
-            pending.spawn(async move {
-                let ok = send_register_session_one(
-                    &candidate,
-                    &roots_for_task,
-                    conv_for_task.as_deref(),
-                    deadline,
-                )
-                .await;
-                ok.then(|| session_ack_for(&candidate)).flatten()
-            });
-        }
-        while let Some(joined) = pending.join_next().await {
-            if let Ok(Some(ack)) = joined {
-                acks.push(ack);
-            }
-        }
-        acks
-    })
-    .await
-    .unwrap_or_default()
 }

@@ -3,7 +3,8 @@
 #[cfg(test)]
 pub(crate) use crate::commit::fs_ops::parse_outside_cwd_env_value;
 use crate::commit::fs_ops::{
-    anchor_workspace_boundary, collect_read_only_dir_boundaries, resolve_and_validate_verify_cwd,
+    anchor_workspace_boundary, collect_read_only_dir_boundaries, is_path_within_dir,
+    resolve_and_validate_verify_cwd,
 };
 use crate::parse::batch_merge::merge_and_validate_entries;
 use crate::parse::diagnostics::{
@@ -508,6 +509,7 @@ pub fn parse_apply_edits_from_json(
             hunks: entry.hunks,
             create: entry.create,
             overwrite: entry.overwrite,
+            allow_truncation: entry.allow_truncation,
             delete: entry.delete,
             rename_to: entry.rename_to,
             replace_symbol: entry.replace_symbol,
@@ -600,8 +602,7 @@ pub(crate) fn prepare_request_batch(
     base_cwd: &Path,
     config: ToolRuntimeConfig,
     allow_outside_cwd: bool,
-    extra_read_only_dirs: &[PathBuf],
-    extra_writable_dirs: &[PathBuf],
+    services: crate::EditServices<'_>,
 ) -> Result<PreparedBatch, ToolOutput> {
     let max_bytes = config.inline_max_bytes;
 
@@ -652,10 +653,19 @@ pub(crate) fn prepare_request_batch(
     let (norm_base, canon_base) = anchor_workspace_boundary(base_cwd);
     let writable_roots = crate::commit::fs_ops::collect_writable_roots(
         (&norm_base, &canon_base),
-        extra_writable_dirs,
+        services.extra_writable_dirs,
     )
     .map_err(|err| validation_plain_err(&err, max_bytes))?;
-    let read_only_dirs = collect_read_only_dir_boundaries(&norm_base, extra_read_only_dirs);
+    let mut read_only_dirs =
+        collect_read_only_dir_boundaries(&norm_base, services.extra_read_only_dirs);
+    let nested_roots = nested_roots(services, &canon_base);
+    for root in &nested_roots {
+        for boundary in collect_read_only_dir_boundaries(root, services.extra_read_only_dirs) {
+            if !read_only_dirs.contains(&boundary) {
+                read_only_dirs.push(boundary);
+            }
+        }
+    }
 
     if let Some(ref v) = request.verify {
         if v.command.trim().is_empty() {
@@ -779,6 +789,21 @@ pub(crate) fn prepare_request_batch(
         return Err(format_validation_errors_with_example(&errors, max_bytes));
     }
 
+    // A cross-root rename or mixed batch must still be one atomic transaction.
+    let checkpoint_root = nested_roots
+        .into_iter()
+        .filter(|root| {
+            all_entries.iter().all(|entry| {
+                is_path_within_dir(&entry.write_target_path, root)
+                    && entry
+                        .rename_target_path
+                        .as_ref()
+                        .is_none_or(|path| is_path_within_dir(path, root))
+            })
+        })
+        .max_by_key(|root| root.components().count())
+        .unwrap_or_else(|| canon_base.clone());
+
     Ok(PreparedBatch {
         dry_run: request.dry_run,
         best_effort: request.best_effort,
@@ -794,9 +819,29 @@ pub(crate) fn prepare_request_batch(
         writable_roots,
         norm_base,
         canon_base,
+        checkpoint_root,
         read_only_dirs,
         all_entries,
     })
+}
+
+fn nested_roots(services: crate::EditServices<'_>, base: &Path) -> Vec<PathBuf> {
+    let mut roots = services
+        .sessions
+        .map(|s| s.registered_roots())
+        .unwrap_or_default();
+    roots.extend(
+        services
+            .checkpoint_roots
+            .iter()
+            .map(|root| anchor_workspace_boundary(root).1),
+    );
+    roots.retain(|root| {
+        root.components().count() > base.components().count() && is_path_within_dir(root, base)
+    });
+    roots.sort_unstable();
+    roots.dedup();
+    roots
 }
 
 #[cfg(test)]
@@ -816,5 +861,11 @@ pub(crate) fn prepare_batch_entries_with_outside_cwd(
     allow_outside_cwd: bool,
 ) -> Result<PreparedBatch, ToolOutput> {
     let request = parse_apply_edits_from_json(args, config.inline_max_bytes)?;
-    prepare_request_batch(request, base_cwd, config, allow_outside_cwd, &[], &[])
+    prepare_request_batch(
+        request,
+        base_cwd,
+        config,
+        allow_outside_cwd,
+        Default::default(),
+    )
 }

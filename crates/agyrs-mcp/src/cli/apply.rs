@@ -1125,6 +1125,7 @@ mod tests {
             token: "0123456789abcdef0123456789abcdef".to_string(),
             roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
             roots_verified: true,
+            default_scopes: Vec::new(),
             created_at_ms: now_unix_ms(),
             process_creation_100ns: None,
             build_profile: None,

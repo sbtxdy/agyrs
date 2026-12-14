@@ -1,7 +1,7 @@
 //! Windows filesystem helpers, platform FS backend hooks, and path safety guards.
 
 use crate::lock_diagnostics::LockConflicts;
-use crate::types::MAX_EDIT_FILE_BYTES;
+use crate::types::{CasMetadata, MAX_EDIT_FILE_BYTES};
 use agyrs_core::encoding::{
     OpenRegularOutcome, is_likely_binary_text_buffer, open_regular_file_nonblocking,
 };
@@ -10,6 +10,7 @@ use agyrs_core::paths::{
     strip_windows_verbatim, strip_windows_verbatim_if_short, to_posix_path, to_windows_io_path,
     validate_existing_dir,
 };
+use agyrs_core::workspace::FileChangeStamp;
 use parking_lot::{Mutex, RwLock};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -329,6 +330,20 @@ pub(crate) fn read_file_bytes_capped(
     path: &Path,
     max_bytes: u64,
 ) -> Result<(Vec<u8>, fs::Metadata), CappedReadError> {
+    read_file_bytes_capped_with(path, max_bytes, |_, meta| meta)
+}
+
+pub(crate) fn read_file_for_plan(path: &Path) -> Result<(Vec<u8>, CasMetadata), CappedReadError> {
+    read_file_bytes_capped_with(path, MAX_EDIT_FILE_BYTES, |file, meta| {
+        CasMetadata::from_fs(&meta, FileChangeStamp::capture(file))
+    })
+}
+
+fn read_file_bytes_capped_with<T>(
+    path: &Path,
+    max_bytes: u64,
+    snapshot: impl FnOnce(&fs::File, fs::Metadata) -> T,
+) -> Result<(Vec<u8>, T), CappedReadError> {
     let io_path = to_windows_io_path(path);
     let (mut file, meta) =
         match retry_windows_sharing(|| open_regular_file_nonblocking(io_path.as_ref())) {
@@ -360,6 +375,8 @@ pub(crate) fn read_file_bytes_capped(
         });
     }
     let mut buf = Vec::with_capacity((meta.len() as usize).min(256 * 1024).saturating_add(1));
+    // Capture before reading so a concurrent rewrite cannot attach a newer stamp to old bytes.
+    let metadata = snapshot(&file, meta);
     file.by_ref()
         .take(max_bytes.saturating_add(1))
         .read_to_end(&mut buf)
@@ -370,7 +387,7 @@ pub(crate) fn read_file_bytes_capped(
             limit: max_bytes,
         });
     }
-    Ok((buf, meta))
+    Ok((buf, metadata))
 }
 
 /// Anchors `base_cwd` to a verbatim-free lexical absolute path plus its canonical path so
@@ -693,23 +710,22 @@ pub(crate) fn read_overwrite_original(
     size: u64,
     rel_path: &str,
     conflicts: &LockConflicts,
-) -> Result<(Vec<u8>, fs::Metadata), String> {
+) -> Result<(Vec<u8>, CasMetadata), String> {
     if size > MAX_EDIT_FILE_BYTES {
         return Err(format!(
             "{rel_path}: File exceeds maximum size ({size} bytes > {MAX_EDIT_FILE_BYTES} bytes)"
         ));
     }
-    let (buffer, meta) =
-        read_file_bytes_capped(write_target_path, MAX_EDIT_FILE_BYTES).map_err(|err| {
-            format_capped_read_error(
-                rel_path,
-                write_target_path,
-                "target path is a directory",
-                "File",
-                err,
-                conflicts,
-            )
-        })?;
+    let (buffer, meta) = read_file_for_plan(write_target_path).map_err(|err| {
+        format_capped_read_error(
+            rel_path,
+            write_target_path,
+            "target path is a directory",
+            "File",
+            err,
+            conflicts,
+        )
+    })?;
     if is_likely_binary_text_buffer(&buffer, None, Some(buffer.len())) {
         return Err(format!(
             "{rel_path}: Cannot overwrite binary file with text content"

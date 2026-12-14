@@ -281,6 +281,7 @@ struct ValidatedEntry {
     rel_path: String,
     create: Option<String>,
     overwrite: bool,
+    allow_truncation: bool,
     delete: bool,
     rename_to_abs: Option<PathBuf>,
     rename_target_path: Option<PathBuf>,
@@ -464,6 +465,11 @@ fn validate_single_entry(
         ));
     }
 
+    if entry.allow_truncation && !(has_create && entry.overwrite) {
+        return Err(format!(
+            "{rel_path}: 'allow_truncation: true' requires 'create' and 'overwrite: true' on the same edit"
+        ));
+    }
     let operates_on_link = has_create || has_delete || has_rename;
     let write_target_path = resolve_safe_paths(
         &abs_path,
@@ -486,6 +492,7 @@ fn validate_single_entry(
             rel_path,
             create: entry.create,
             overwrite: entry.overwrite,
+            allow_truncation: entry.allow_truncation,
             delete: false,
             rename_to_abs: None,
             rename_target_path: None,
@@ -522,6 +529,7 @@ fn validate_single_entry(
         rel_path,
         create: None,
         overwrite: entry.overwrite,
+        allow_truncation: entry.allow_truncation,
         delete: has_delete,
         rename_to_abs,
         rename_target_path,
@@ -590,6 +598,7 @@ pub(crate) fn merge_and_validate_entries(
                     rel_path: entry.rel_path,
                     create: entry.create,
                     overwrite: entry.overwrite,
+                    allow_truncation: entry.allow_truncation,
                     delete: false,
                     rename_to_abs: None,
                     rename_target_path: None,
@@ -677,6 +686,7 @@ pub(crate) fn merge_and_validate_entries(
                     rel_path: entry.rel_path,
                     create: None,
                     overwrite: entry.overwrite,
+                    allow_truncation: entry.allow_truncation,
                     delete: has_delete,
                     rename_to_abs: entry.rename_to_abs,
                     rename_target_path: entry.rename_target_path,

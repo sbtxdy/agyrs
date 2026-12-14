@@ -40,6 +40,7 @@ pub(crate) fn plan_id(
     let binding = serde_json::to_vec(&(
         "apply-edits-v1",
         &batch.canon_base,
+        &batch.checkpoint_root,
         &batch.session_id,
         &batch.all_entries,
         batch.format,
