@@ -20,7 +20,7 @@ After rebuilding, run `node scripts/prefix-budget.mjs --bin target/debug/agyrs.e
 
 ## Installing the Plugin
 
-Run the Windows installer from the repository root (or an extracted Release ZIP) to build once, install, and verify both Antigravity (`~/.gemini/config/plugins/agyrs/`) and Codex (`agyrs-codex` marketplace + installed plugin cache) by default (requires Node.js and Codex CLI; Codex hooks require Python 3 on PATH):
+Run the Windows installer from the repository root (or an extracted Release ZIP) to build once, install, and verify both Antigravity (`~/.gemini/config/plugins/agyrs/`) and Codex (`agyrs-codex` marketplace + installed plugin cache) by default. The dual-host installer requires Node.js and the Codex CLI. Codex starts `./bin/agyrs.exe` from the plugin root for MCP. Its PowerShell session invokes `agyrs.exe hook-codex <Event>` from `$env:PLUGIN_ROOT\bin` for each managed hook.
 
 - **Windows (PowerShell)** — builds and lock-safe hot-swaps `agyrs.exe` (`mcpServers.agyrs`), installs both consolidated skills (`agyrs-code-intel`, `agyrs-edit-shell`), all 4 lifecycle hooks, and `rules/AGENTS.md` (from `plugin/rules/AGENTS.windows.md`), and syncs/verifies Codex unless scoped via `-HostTarget`:
   ```powershell

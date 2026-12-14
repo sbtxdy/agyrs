@@ -46,7 +46,7 @@ pwsh -File scripts/sync-plugin.ps1
 pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity
 ```
 
-脚本会自动校验版本、锁安全热替换 `agyrs.exe`、渲染 `mcp_config.json` / `hooks.json`（4 项生命周期钩子）并同步规则与 2 份整合技能（`agyrs-code-intel`、`agyrs-edit-shell`）至 `~/.gemini/config/plugins/agyrs/`。包含 Codex 时（`-HostTarget All` 或 `-HostTarget Codex`），还会同步生成同级 `agyrs-codex` 市场包、安装到 Codex 并校验两端安装与引擎二进制。更新后请新开 Codex 会话并在 `/hooks` 检查信任状态。受管钩子调用 `agyrs hook-codex EVENT`，旧版无参调用仍从 JSON 识别事件。调用 `codex_hook.py` 的自定义配置需要 PATH 中的 Python 3。`reload --json` 分列已切换、已一致、延后和失败的会话数。
+脚本会自动校验版本、锁安全热替换 `agyrs.exe`、渲染 `mcp_config.json` / `hooks.json`（4 项生命周期钩子）并同步规则与 2 份整合技能（`agyrs-code-intel`、`agyrs-edit-shell`）至 `~/.gemini/config/plugins/agyrs/`。包含 Codex 时（`-HostTarget All` 或 `-HostTarget Codex`），还会同步生成同级 `agyrs-codex` 市场包、安装到 Codex 并校验两端安装与引擎二进制。更新后请新开 Codex 会话并在 `/hooks` 检查信任状态。受管钩子直接调用 `agyrs hook-codex EVENT`，旧版无参调用仍从 JSON 识别事件。自定义配置如引用已退役的 `codex_hook.py`，请按 [Codex 模板](codex/hooks.json) 更新命令。`reload --json` 分列已切换、已一致、延后和失败的会话数。
 
 ### 方式二：从源码编译并同步（Windows）
 
@@ -184,7 +184,8 @@ node scripts/verify-install.mjs --check-source
 1. 编辑前通过获准的 `agyrs verify --record --session-id dev -- cargo test` 记录结果，再通过驻留服务 `agyrs checkpoint mark before --session-id dev` 固定基线。编辑后重复原命令，或用 `apply_edits` 同步内联 `verify:"cargo test"`、`verify_record:true`、`session_id:"dev"`。全程使用同一工作区和私有 `PLUGIN_DATA`。
 2. `agyrs verify-delta --checkpoint before --session-id dev --json` 比较去重后的错误指纹，忽略行列号漂移。不指定检查点则选择同命令上一次完整记录，也可以用 `--baseline ID` 指定。最近 16 条记录有效期七天。首次、缺基线、启动失败、超时、截断、不完整、源码变动、过期或 `0-test` 均无可用摘要，不能当作零错误。快照排除默认忽略目录，遇链接或超限（8,192 项、64 MiB、每轮两秒）保守放弃。
 3. `agyrs read src/lib.rs --since-rev REV --session-id dev` 或 `read_slices` 携带 `since_rev` 和纯路径，返回 `Unchanged` 或变更函数及函数外变化提示。须复用驻留进程，缺基线不报未改。具名会话提示已读文件的外部变动、导出签名变化、至多三处候选调用方和已热诊断。SessionStart 提供测试命令与可用 LSP 提示，不执行测试或冷启 LSP。
-4. `exec` 二选一：`command` 或 `{"program":"node","args":["--version"]}`（`agyrs exec --program node --arg --version`）。原生参数要求可解析的本地可执行文件，拒绝 `shell`/`login`、包装器和批处理。仍经门禁，审计只记程序、不存 argv。`exec_batch` 用 `after` 等成功、`after_any` 等终结；`inputs:["id"]` 要求完整 stdout，允许非零退出。省略时只推断直接 `OUT_`/`FILE_` 引用，脚本间接读取须显式声明，`[]` 不传值。`finally:true` 等普通节点结束，忽略 `fail_fast`，但取消、截止时间、未终结交接和缺失输入仍可阻止收尾。
+4. `exec` 可传 `command` 或 `{"program":"node","args":["--version"]}`（`agyrs exec --program node --arg --version`）。`program` 接受本地 `.exe`、`.cmd` 或 `.bat` 的绝对路径或 `PATH` 中的程序名。通过 WinGet 的 `.exe` 链接启动时，`argv[0]` 保留链接路径。请省略 `shell` 和 `login`。门禁检查请求的程序和解析后的目标，拦截 Shell 解释器和包装器。审计只记程序、不存 argv。找不到程序时返回 `PROGRAM_NOT_FOUND`。`cmd.exe` 无法安全表示批处理参数时返回 `SPAWN_FAILED`，不回退到 Shell。
+   `exec_batch` 用 `after` 等成功、`after_any` 等终结；`inputs:["id"]` 要求完整 stdout，允许非零退出。省略时只推断直接 `OUT_`/`FILE_` 引用，脚本间接读取须显式声明，`[]` 不传值。`finally:true` 等普通节点结束，忽略 `fail_fast`，但取消、截止时间、未终结交接和缺失输入仍可阻止收尾。
 
 ### 验证记录与续接
 

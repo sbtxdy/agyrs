@@ -9,7 +9,10 @@ use super::{
 };
 use agyrs_core::paths::{canonicalize_best_effort, resolve_checked_path};
 use agyrs_core::rev::sha256_hex;
-use agyrs_edits::{ExternalBeforeSnapshot, commit_external_batch, external_batch_transaction};
+use agyrs_edits::{
+    ExternalBeforeSnapshot, commit_external_batch, environment_session_id,
+    external_batch_transaction,
+};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -43,6 +46,16 @@ fn deny(reason: &str) -> Value {
     json!({"hookSpecificOutput": {
         "hookEventName":"PreToolUse", "permissionDecision":"deny", "permissionDecisionReason": reason
     }})
+}
+
+fn invalid_patch(phase: &str, reason: &str) -> Value {
+    if phase == "PreToolUse" {
+        return deny(reason);
+    }
+    context(
+        phase,
+        vec![format!("[agyrs] partial patch checkpoint: {reason}")],
+    )
 }
 
 #[derive(Default)]
@@ -105,7 +118,17 @@ fn groups(
             group.targets.push(target);
         }
     }
+    if groups.is_empty() {
+        return Err("apply_patch tool_input.command contains no file operations".into());
+    }
     Ok(groups)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PatchStage {
+    Before,
+    Failed,
+    After,
 }
 
 struct Batch<'a> {
@@ -144,11 +167,16 @@ impl Batch<'_> {
         }
     }
 
-    fn handle(&self, group: &Group, pre: bool) -> Result<Option<u64>, String> {
+    fn handle(&self, group: &Group, stage: PatchStage) -> Result<Option<u64>, String> {
+        if stage == PatchStage::Failed {
+            // A partial host write can be followed by a corrected PostToolUse. Leave the
+            // original snapshots available until their existing PENDING_TTL expires.
+            return Err("host reported failure, check disk before retrying".into());
+        }
         if let Some(tx) = self.recorded()? {
             return Ok(Some(tx));
         }
-        if pre {
+        if stage == PatchStage::Before {
             cleanup_stale_pending_files(&self.dir);
             if self.id.is_some() && self.load(group).is_ok() {
                 return Ok(None);
@@ -188,30 +216,32 @@ async fn patch(event: &Value, session: Option<&str>, phase: &str, invalidate_onl
     {
         return json!({});
     }
-    let (Some(command), Some(cwd)) = (
-        event["tool_input"]["command"].as_str(),
-        event["cwd"]
-            .as_str()
-            .map(Path::new)
-            .filter(|path| path.is_absolute()),
-    ) else {
+    let Some(command) = event["tool_input"]["command"]
+        .as_str()
+        .filter(|command| !command.trim().is_empty())
+    else {
+        return invalid_patch(phase, "apply_patch requires a non-empty tool_input.command");
+    };
+    let Some(cwd) = event["cwd"]
+        .as_str()
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+    else {
         return json!({});
     };
-    let pre = phase == "PreToolUse";
-    let failed = !pre
-        && (payload::hook_failed(&event["error"]) || event["tool_response"]["success"] == false);
+    let stage = if phase == "PreToolUse" {
+        PatchStage::Before
+    } else if payload::hook_failed(&event["error"]) || event["tool_response"]["success"] == false {
+        PatchStage::Failed
+    } else {
+        PatchStage::After
+    };
     let mut groups = match groups(event, cwd, command, session) {
         Ok(groups) => groups,
-        Err(err) if pre => return deny(&err),
-        Err(err) => {
-            return context(
-                phase,
-                vec![format!("[agyrs] partial patch checkpoint: {err}")],
-            );
-        }
+        Err(err) => return invalid_patch(phase, &err),
     };
     for (root, group) in &groups {
-        if pre {
+        if stage == PatchStage::Before {
             let dir = resolve_safe_hook_state_dir(Some(root), None);
             for target in &group.targets {
                 if let Err(err) = check_hook_policy(target, dir.as_deref()) {
@@ -253,14 +283,6 @@ async fn patch(event: &Value, session: Option<&str>, phase: &str, invalidate_onl
                 .as_bytes(),
         );
         let pending = dir.join(format!("patch-{key}.json"));
-        if failed {
-            let _ = fs::remove_file(pending);
-            report.push(format!(
-                "[agyrs] {}: partial patch (host reported failure, check disk before retrying)",
-                root.display()
-            ));
-            continue;
-        }
         let batch = Batch {
             root,
             session,
@@ -269,8 +291,8 @@ async fn patch(event: &Value, session: Option<&str>, phase: &str, invalidate_onl
             id: id.as_deref(),
         };
         group.deduplicate_snapshots();
-        match batch.handle(group, pre) {
-            Ok(Some(tx)) if !pre && multiple_roots => {
+        match batch.handle(group, stage) {
+            Ok(Some(tx)) if stage == PatchStage::After && multiple_roots => {
                 report.push(format!("[agyrs] {}: t{tx:03}", root.display()));
             }
             Ok(_) => {}
@@ -280,7 +302,7 @@ async fn patch(event: &Value, session: Option<&str>, phase: &str, invalidate_onl
             )),
         }
     }
-    if !pre && session.is_some() {
+    if stage != PatchStage::Before && session.is_some() {
         let raw = run_hook_pre_invocation_with(&event.to_string(), None, None).await;
         report.extend(messages(&raw));
     }
@@ -292,7 +314,8 @@ async fn run(mut event: Value, invalidate_only: bool) -> Value {
         .as_str()
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .or_else(environment_session_id);
     if let Some(session) = &session {
         event["conversationId"] = json!(session);
     }
@@ -357,7 +380,8 @@ async fn run_input(raw: &str, expected: Option<&str>) -> Value {
     let raw = raw.trim_start_matches('\u{feff}').trim();
     let error = match serde_json::from_str::<Value>(raw) {
         Ok(event) => {
-            if expected.is_some_and(|phase| event["hook_event_name"] != phase) {
+            if !event.is_object() || expected.is_some_and(|phase| event["hook_event_name"] != phase)
+            {
                 return incomplete(expected);
             }
             return run(event, false).await;
@@ -400,7 +424,87 @@ pub(crate) async fn run_cli(expected: Option<&str>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::HookSandbox;
     use super::*;
+
+    #[tokio::test]
+    async fn missing_patch_body_denies_pre_and_reports_post_without_a_permission_decision() {
+        let cwd = std::env::current_dir().expect("cwd");
+        for input in [
+            Value::Null,
+            json!({}),
+            json!({"command": false}),
+            json!({"command": "   \r\n"}),
+            json!({"command": "*** Begin Patch\n*** End Patch\n"}),
+        ] {
+            let mut event = json!({
+                "cwd": cwd, "hook_event_name": "PreToolUse",
+                "tool_name": "apply_patch", "tool_input": input
+            });
+            let pre = run_input(&event.to_string(), Some("PreToolUse")).await;
+            let output = &pre["hookSpecificOutput"];
+            assert_eq!(output["permissionDecision"], "deny");
+            assert!(
+                output["permissionDecisionReason"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("tool_input.command"))
+            );
+            event["hook_event_name"] = json!("PostToolUse");
+            let post = run_input(&event.to_string(), None).await;
+            let output = &post["hookSpecificOutput"];
+            assert_eq!(output["hookEventName"], "PostToolUse");
+            assert!(output.get("permissionDecision").is_none());
+            assert!(
+                output["additionalContext"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("tool_input.command"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn skip_remote_and_review_events_before_validating_patch_body() {
+        for field in ["review_only", "tool_target_is_remote"] {
+            let mut event = json!({"hook_event_name": "PreToolUse", "tool_name": "apply_patch"});
+            event[field] = json!(true);
+            assert_eq!(run_input(&event.to_string(), None).await, json!({}));
+        }
+    }
+
+    #[test]
+    fn failed_patch_keeps_original_snapshot_until_expiry() {
+        let sandbox = HookSandbox::new("codex-failed");
+        let root = canonicalize_best_effort(&sandbox.0);
+        let event = json!({"workspace_roots": [&root]});
+        let (root, group) = groups(&event, &root, "*** Add File: 文件 A.txt\n", Some("test"))
+            .expect("patch")
+            .pop_first()
+            .expect("one root");
+        let batch = Batch {
+            root: &root,
+            session: Some("test"),
+            dir: sandbox.0.clone(),
+            pending: sandbox.0.join("patch-test.json"),
+            id: Some("call"),
+        };
+        let path = &group.targets[0].target_path;
+        let created_at_ms = now_unix_ms();
+        let mut states = json!([{
+            "ws_root": root, "target_path": path, "conversation_id": "test",
+            "created_at_ms": created_at_ms,
+            "before_snapshot": {"path": path, "existed": false, "is_dir": false}
+        }]);
+        write_json_atomic(&batch.pending, &states).expect("pending");
+        let error = batch
+            .handle(&group, PatchStage::Failed)
+            .expect_err("failed patch");
+        assert!(error.contains("host reported failure"));
+        let retained = batch.load(&group).expect("retained pending");
+        assert_eq!(retained[0].created_at_ms, created_at_ms);
+        states[0]["created_at_ms"] = json!(now_unix_ms() - PENDING_TTL.as_millis() as u64 - 1);
+        write_json_atomic(&batch.pending, &states).expect("expired pending");
+        assert!(batch.load(&group).expect_err("expired").contains("expired"));
+    }
 
     #[tokio::test]
     async fn truncated_events_only_deny_pre_tool_use() {

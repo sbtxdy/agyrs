@@ -5,7 +5,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "powershell.exe -NoProfile -NonInteractive -Command \"[Console]::OutputEncoding=[Text.UTF8Encoding]::new([bool]0); & ([IO.Path]::Combine([Environment]::GetEnvironmentVariable('PLUGIN_ROOT'),'bin','start-mcp.cmd')) hook-codex SessionStart\"",
+            "command": "& \"$env:PLUGIN_ROOT\\bin\\agyrs.exe\" hook-codex SessionStart",
             "timeout": 5,
             "statusMessage": "读取 agyrs 工作区快照"
           }
@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "powershell.exe -NoProfile -NonInteractive -Command \"[Console]::OutputEncoding=[Text.UTF8Encoding]::new([bool]0); & ([IO.Path]::Combine([Environment]::GetEnvironmentVariable('PLUGIN_ROOT'),'bin','start-mcp.cmd')) hook-codex UserPromptSubmit\"",
+            "command": "& \"$env:PLUGIN_ROOT\\bin\\agyrs.exe\" hook-codex UserPromptSubmit",
             "timeout": 8,
             "statusMessage": "检查 agyrs 已读文件与工作区变更"
           }
@@ -30,7 +30,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "powershell.exe -NoProfile -NonInteractive -Command \"[Console]::OutputEncoding=[Text.UTF8Encoding]::new([bool]0); & ([IO.Path]::Combine([Environment]::GetEnvironmentVariable('PLUGIN_ROOT'),'bin','start-mcp.cmd')) hook-codex PreToolUse\"",
+            "command": "& \"$env:PLUGIN_ROOT\\bin\\agyrs.exe\" hook-codex PreToolUse",
             "timeout": 60,
             "statusMessage": "记录补丁修改前的文件"
           }
@@ -43,7 +43,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "powershell.exe -NoProfile -NonInteractive -Command \"[Console]::OutputEncoding=[Text.UTF8Encoding]::new([bool]0); & ([IO.Path]::Combine([Environment]::GetEnvironmentVariable('PLUGIN_ROOT'),'bin','start-mcp.cmd')) hook-codex PostToolUse\"",
+            "command": "& \"$env:PLUGIN_ROOT\\bin\\agyrs.exe\" hook-codex PostToolUse",
             "timeout": 60,
             "statusMessage": "记录补丁修改并刷新 agyrs 索引"
           }

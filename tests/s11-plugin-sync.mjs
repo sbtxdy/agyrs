@@ -272,7 +272,7 @@ export async function s11PluginPackagingAndSync({
   const stateDir = path.join(baseTmp, "state");
   const codexHome = path.join(stateDir, "codex-home");
   const isolatedEnv = buildIsolatedEnv(stateDir, { CODEX_HOME: codexHome, PATH: `${stateDir};${process.env.PATH}` });
-  const runSync = (opts) => runSyncScript({ ...opts, env: isolatedEnv });
+  const runSync = (opts, session = {}) => runSyncScript({ ...opts, env: { ...isolatedEnv, ...session } });
   const verifyScript = path.join(repoRoot, "scripts", "verify-install.mjs");
   const runVerifyInstall = (verifyArgs) =>
     execFileSync(process.execPath, [verifyScript, ...verifyArgs], {
@@ -342,6 +342,11 @@ export async function s11PluginPackagingAndSync({
     ]);
     const codeVerify = JSON.parse(codeVerifyRaw);
     assert.equal(codeVerify.ok, true, `Code-only install verify failed: ${codeVerifyRaw}`);
+    assert.equal(codeVerify.checks.installation_consistency, "passed");
+    assert.match(codeVerify.checks.plugin_enabled, /^unverified/);
+    assert.match(codeVerify.checks.hook_trust_drift, /^not applicable/);
+    assert.match(codeVerify.checks.hook_trigger, /^unverified/);
+    assert.match(codeVerify.checks.transaction_ownership, /^unverified/);
     assert.equal(codeVerify.errors.length, 0);
 
     assert.ok(fs.existsSync(targetBin), `Missing installed binary: ${targetBin}`);
@@ -432,11 +437,22 @@ export async function s11PluginPackagingAndSync({
       } else process.exit(1);
     `);
     const defaults = { repoRoot, pluginDir, binPath, codexDir, hostTarget: null };
+    for (const hostTarget of ["Codex", "All", "Antigravity"]) {
+      assert.throws(() => runSync({
+        ...defaults, hostTarget, codexDir: hostTarget === "Antigravity" ? "" : codexDir,
+        dryRun: true, binPath: path.join(baseTmp, "missing engine.exe"),
+      }), error => error.status === 1 && /Expected agyrs binary not found/.test(error.stderr));
+    }
     assert.match(runSync({ ...defaults, dryRun: true }), /Would install and verify the Codex plugin/);
     assert.equal(fs.existsSync(codexDir), false);
     assert.equal(fs.existsSync(codexHome), false);
     const synced = runSync({ ...defaults, toolLoading: "eager" });
-    assert.match(synced, /Codex install verify PASSED/);
+    assert.match(synced, /Codex installation consistency: passed/);
+    assert.match(synced, /Codex plugin enabled: true/);
+    assert.match(synced, /Codex hook trust drift: unknown/);
+    assert.match(synced, /Codex hook trigger: unverified/);
+    assert.match(synced, /Codex transaction ownership: unverified/);
+    assert.doesNotMatch(synced, /Plugin sync completed cleanly/);
     assert.match(synced, /agyrs install verify PASSED/);
     assert.match(runSync({ ...defaults, hostTarget: "Codex" }), /Skipping reinstall/);
     const mismatch = path.join(baseTmp, "different engine");
@@ -446,16 +462,87 @@ export async function s11PluginPackagingAndSync({
     const installedVersion = fs.readFileSync(path.join(codexHome, "version"), "utf8");
     const cache = path.join(codexHome, "plugins/cache/agyrs-local/agyrs", installedVersion);
     assert.equal(sha256File(path.join(cache, "bin", binName)), sha256File(targetBin));
+    const trustConfig = path.join(codexHome, "config.toml");
+    const events = ["session_start", "user_prompt_submit", "pre_tool_use", "post_tool_use"];
+    fs.writeFileSync(trustConfig, events.map((event, index) => [
+      `[hooks.state."agyrs@agyrs-local:hooks/hooks.json:${event}:0:0"]`,
+      `trusted_hash = "sha256:${String(index).repeat(64)}"`,
+      `trusted_content_hash = "sha256:${"a".repeat(64)}"`,
+    ].join("\n")).join("\n"));
+    const thread = "s11-codex-thread";
+    const shortHash = value => crypto.createHash("sha256").update(value).digest("hex").slice(0, 16);
+    const journalFor = root => {
+      const rootKey = shortHash(fs.realpathSync.native(root).replaceAll("\\", "/").replace(/[A-Z]/g, c => c.toLowerCase()));
+      return path.join(isolatedEnv.AGYRS_PLUGIN_DATA, "checkpoints", rootKey, shortHash(thread));
+    };
+    const journal = journalFor(baseTmp);
+    fs.mkdirSync(journal, { recursive: true });
+    const record = { root: baseTmp, time_ms: Date.now(), changes: [{}] };
+    fs.writeFileSync(path.join(journal, "t001.json"), JSON.stringify({ ...record, id: 1, source: "hook", hook_batch: "a".repeat(64) }));
+    fs.writeFileSync(path.join(journal, "t002.json"), JSON.stringify({ ...record, id: 2, source: "apply" }));
+    const meta = { version: 1, floor: 0, latest: 2, updated_at_ms: record.time_ms };
+    const metaPath = path.join(journal, "meta.json");
+    fs.writeFileSync(metaPath, JSON.stringify(meta));
+    const verifyReceipt = (cwd = baseTmp) => runSync({
+      ...defaults, hostTarget: "Codex", cwd, verify: true,
+    }, { CODEX_THREAD_ID: thread, AGYRS_SESSION_ID: "parent-thread" });
+    const receipt = verifyReceipt();
+    assert.match(receipt, /Codex hook trust drift: unknown .*4 saved records/);
+    assert.match(receipt, /Codex hook trigger: observed .*t001.*version unverified/);
+    assert.match(receipt, /Codex transaction ownership: matched .*t001/);
+    const subdir = path.join(baseTmp, "sub project", "src");
+    fs.mkdirSync(subdir, { recursive: true });
+    fs.mkdirSync(path.join(baseTmp, ".git"));
+    assert.match(verifyReceipt(subdir), /Codex transaction ownership: matched .*t001/);
+    // An ordinary edit has its own journal, while the patch belongs to the enclosing repo.
+    const childJournal = journalFor(subdir);
+    fs.mkdirSync(childJournal, { recursive: true });
+    fs.writeFileSync(path.join(childJournal, "t001.json"), JSON.stringify({ ...record, root: subdir, id: 1, source: "apply" }));
+    fs.writeFileSync(path.join(childJournal, "meta.json"), JSON.stringify({ ...meta, latest: 1 }));
+    assert.match(verifyReceipt(subdir), /Codex transaction ownership: matched .*t001/);
+    const project = path.dirname(subdir);
+    fs.writeFileSync(path.join(project, ".git"), "gitdir: ../.git/worktrees/sub\n");
+    assert.match(verifyReceipt(subdir), /Codex transaction ownership: unverified/);
+
+    // Follow the junction into the linked worktree before looking up its Git root.
+    const junction = path.join(baseTmp, "source junction");
+    fs.mkdirSync(path.join(subdir, "lib"));
+    fs.symlinkSync(subdir, junction, "junction");
+    const nestedJournal = journalFor(project);
+    fs.mkdirSync(nestedJournal, { recursive: true });
+    fs.writeFileSync(path.join(nestedJournal, "t002.json"), JSON.stringify({
+      ...record, root: path.toNamespacedPath(project), id: 2, source: "hook", hook_batch: "b".repeat(64),
+    }));
+    fs.writeFileSync(path.join(nestedJournal, "meta.json"), JSON.stringify({ ...meta, floor: 1 }));
+    const linkedReceipt = verifyReceipt(path.join(junction, "lib"));
+    assert.match(linkedReceipt, /Codex hook trigger: observed .*t002/);
+    assert.match(linkedReceipt, /Codex transaction ownership: matched .*t002/);
+    fs.writeFileSync(metaPath, JSON.stringify({ ...meta, discarded: [1] }));
+    fs.utimesSync(trustConfig, 1, 1);
+    const discarded = verifyReceipt();
+    assert.match(discarded, /Codex hook trust drift: possible/);
+    assert.match(discarded, /Codex hook trigger: unverified/);
+    assert.match(discarded, /Codex transaction ownership: unverified/);
     fs.writeFileSync(path.join(cache, ".mcp.json"), "{}");
     assert.throws(() => runSync({ ...defaults, verify: true }), /Codex plugin cache file/);
     assert.match(runSync({ ...defaults, hostTarget: "Codex", marketOnly: true, verify: true }), /Codex marketplace/);
     const codexOnly = runSync({ ...defaults, hostTarget: "Codex" });
-    assert.match(codexOnly, /Codex install verify PASSED/);
+    assert.match(codexOnly, /Codex installation consistency: passed/);
     assert.doesNotMatch(codexOnly, /agyrs install verify PASSED/);
     assert.match(runSync({ ...defaults, verify: true }), /agyrs install verify PASSED/);
     const codexPackage = path.join(codexDir, "plugins", "agyrs");
     assert.equal(sha256File(path.join(codexPackage, "bin", binName)), sha256File(targetBin));
-    const codexTools = fs.readFileSync(path.join(codexPackage, "bin", "start-mcp.cmd"), "utf8").match(/--tools\s+([^\s"]+)/)[1];
+    const codexServer = readJsonNoBom(path.join(codexPackage, ".mcp.json")).parsed.mcpServers.agyrs;
+    assert.equal(codexServer.command, "./bin/agyrs.exe");
+    assert.equal(codexServer.cwd, ".");
+    assert.equal(codexServer.startup_timeout_sec, 30);
+    assert.equal(codexServer.tool_timeout_sec, 180);
+    const codexTools = codexServer.args[3];
+    assert.deepEqual(codexServer.args, ["mcp", "--ipc", "--tools", codexTools]);
+    assert.equal(new Set(codexTools.split(",")).size, 19);
+    assert.ok(codexTools.split(",").includes("job_wait"));
+    assert.equal(fs.existsSync(path.join(codexPackage, "hooks", "codex_hook.py")), false);
+    assert.equal(fs.existsSync(path.join(codexPackage, "bin", "start-mcp.cmd")), false);
     const codexSkills = JSON.parse(execFileSync(binPath, ["--tools", codexTools, "schema", "--skills"], {
       env: { ...isolatedEnv, AGYRS_HOST_PROFILE: "codex" }, encoding: "utf8",
     })).skills;
@@ -467,7 +554,6 @@ export async function s11PluginPackagingAndSync({
     assert.match(codexEditSkill, /`exec_command`/);
     assert.match(codexEditSkill, /`apply_patch`/);
     assert.doesNotMatch(codexEditSkill, /Antigravity|`run_command`|`manage_task`|`edit_file`|`write_file`|-ScrubEnv|-ShellTools/);
-    const codexServer = readJsonNoBom(path.join(codexPackage, ".mcp.json")).parsed.mcpServers.agyrs;
     assert.equal(codexServer.env.AGYRS_HOST_PROFILE, "codex");
     assert.equal(codexServer.env.AGYRS_SHELL_SCRUB_ENV, "1");
     assert.equal("AGYRS_SHELL_REDACT_OUTPUT" in codexServer.env, false);
@@ -478,17 +564,19 @@ export async function s11PluginPackagingAndSync({
     const codexHooksPath = path.join(codexPackage, "hooks", "hooks.json");
     const command = codexHooks.PreToolUse[0].hooks[0].command;
     const managed = fs.readFileSync(codexHooksPath, "utf8");
-    const unphasedCommand = command.replace("hook-codex PreToolUse", "hook-codex");
+    const oldLauncher = `powershell.exe -NoProfile -NonInteractive -Command "[Console]::OutputEncoding=[Text.UTF8Encoding]::new([bool]0); & ([IO.Path]::Combine([Environment]::GetEnvironmentVariable('PLUGIN_ROOT'),'bin','start-mcp.cmd')) hook-codex`;
+    const unphasedCommand = `${oldLauncher}"`;
     let unphased = managed;
+    let phased = managed;
     for (const event of ["SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse"]) {
       const current = codexHooks[event][0].hooks[0].command;
-      assert.match(current, /start-mcp\.cmd.*hook-codex/);
-      assert.ok(current.endsWith(`hook-codex ${event}"`), current);
+      assert.equal(current, `& "$env:PLUGIN_ROOT\\bin\\agyrs.exe" hook-codex ${event}`);
       unphased = unphased.replace(JSON.stringify(current), JSON.stringify(unphasedCommand));
+      phased = phased.replace(JSON.stringify(current), JSON.stringify(`${oldLauncher} ${event}"`));
     }
     const legacyCommand = `python -I -X utf8 -c "import os, runpy; runpy.run_path(os.path.join(os.environ['PLUGIN_ROOT'], 'hooks', 'codex_hook.py'), run_name='__main__')"`;
     const legacy = unphased.replaceAll(JSON.stringify(unphasedCommand), JSON.stringify(legacyCommand));
-    for (const previous of [legacy, unphased]) {
+    for (const previous of [legacy, unphased, phased.replace(/\r?\n/g, "\n"), phased.replace(/\r?\n/g, "\r\n")]) {
       fs.writeFileSync(codexHooksPath, previous);
       runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex" });
       assert.equal(fs.readFileSync(codexHooksPath, "utf8"), managed);
@@ -524,19 +612,16 @@ export async function s11PluginPackagingAndSync({
     runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex", verify: true });
     runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex", forceTemplates: true });
     assert.equal(readJsonNoBom(codexHooksPath).parsed.customSetting, undefined);
-    const codexHook = path.join(codexPackage, "hooks", "codex_hook.py");
-    const hookResult = execFileSync("python", [
-      "-I", "-X", "utf8", "-c",
-      "import os, runpy; runpy.run_path(os.environ['AGYRS_TEST_HOOK'], run_name='__main__')",
-    ], {
+    const hookResult = execFileSync("pwsh", ["-NoProfile", "-Command", command], {
       cwd: repoRoot,
-      env: { ...isolatedEnv, AGYRS_TEST_HOOK: codexHook },
+      env: { ...isolatedEnv, PLUGIN_ROOT: codexPackage },
       input: JSON.stringify({ hook_event_name: "PreToolUse", tool_name: "apply_patch", tool_input: null, cwd: repoRoot }),
       encoding: "utf8",
       stdio: ["pipe", "pipe", "pipe"],
     });
-    assert.deepEqual(JSON.parse(hookResult), {});
-    assert.match(fs.readFileSync(path.join(codexPackage, "bin", "start-mcp.cmd"), "utf8"), /job_wait/);
+    const missingBody = JSON.parse(hookResult).hookSpecificOutput;
+    assert.equal(missingBody.permissionDecision, "deny");
+    assert.match(missingBody.permissionDecisionReason, /tool_input\.command/);
     runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex", verify: true });
     fs.writeFileSync(path.join(codexPackage, "bin", binName), "stale binary");
     assert.throws(() => runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex", verify: true }));
@@ -758,6 +843,29 @@ export async function s11PluginPackagingAndSync({
     const relPluginDir = path.join("nested", "rel [v1] plugin");
     const expectedAbsPluginDir = path.resolve(callerCwd, relPluginDir);
     const expectedAbsBin = path.join(expectedAbsPluginDir, "bin", binName);
+
+    // Simulate a same-version engine returning the legacy empty decision in the copied installer.
+    const codexScript = path.join(releasePkgDir, "scripts", "sync-codex.ps1");
+    const originalScript = fs.readFileSync(codexScript);
+    const legacyTarget = {
+      repoRoot: releasePkgDir, cwd: callerCwd, pluginDir: relPluginDir, marketOnly: true,
+      codexDir: path.join(baseTmp, "legacy-market"), hostTarget: "Codex",
+    };
+    try {
+      fs.appendFileSync(codexScript, `
+        function Invoke-PluginEngine($Image, $Arguments, $HostProfile, $ServerEnv, $StdinText) {
+          if (($Arguments -join ' ') -ne 'hook-codex PreToolUse') { throw 'Unexpected legacy probe' }
+          [pscustomobject]@{ ExitCode = 0; Stdout = '{}' }
+        }
+      `);
+      assert.match(runSync({ ...legacyTarget, dryRun: true }), /Would sync/);
+      assert.throws(() => runSync({ ...legacyTarget, dryRun: true, binPath: pkgSiblingBin }), /Codex direct launch requires/);
+      assert.throws(() => runSync({ ...legacyTarget, hostTarget: "All" }), /Codex direct launch requires/);
+      assert.equal(fs.existsSync(expectedAbsPluginDir), false);
+      assert.equal(fs.existsSync(legacyTarget.codexDir), false);
+    } finally {
+      fs.writeFileSync(codexScript, originalScript);
+    }
 
     const releaseInstallOut = runSync({
       repoRoot: releasePkgDir,

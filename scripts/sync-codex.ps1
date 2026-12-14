@@ -2,13 +2,15 @@ function Test-CustomCodexHooks {
     param([string]$Hooks, [string]$Template)
     if ($ForceTemplates -or -not (Test-Path -LiteralPath $Hooks -PathType Leaf)) { return $false }
     $hash = (Get-FileHash -LiteralPath $Hooks -Algorithm SHA256).Hash
-    # Upgrade only byte-exact managed Python and unphased Rust templates (LF or CRLF).
+    # Upgrade only byte-exact managed Python, unphased and phased launcher templates (LF or CRLF).
     $managed = @(
         (Get-FileHash -LiteralPath $Template -Algorithm SHA256).Hash
         'c2f29edc77e504348f228d1393dd65be60f3483af7fa00672c01d7e3d282ff22'
         '6e895b8b1083be73a55a0d303545ddaa5081887ed0193f1cfa93b17f7e158e5c'
         '07a1366dce8c6df4c57705645fb7ff3a79612dd245c11aa87e3f329f97aeccdc'
         '9ba1bf6f4175920abb81e28fce51da24a4ce8fa3c4c8fd6ec93593a56602bdc6'
+        '392bcf5d18deaf1ee89de5eecc78b2e5b4adcbf4d9fd5b4a9797447abef7ae65'
+        '2fea0c7ef60c2fe61ecf4e0a201dc18acf72d2e5054bc1f4e52c8208a67ab28e'
     )
     return $hash -notin $managed
 }
@@ -42,6 +44,177 @@ function Test-CodexDestination {
     }
 }
 
+function Assert-CodexDirectLaunch {
+    param([string]$Image)
+    # Older builds have the same help text but silently accept a missing patch body.
+    $event = @{
+        hook_event_name = 'PreToolUse'
+        tool_name = 'apply_patch'
+        tool_input = $null
+        cwd = $RepoRoot
+    } | ConvertTo-Json -Compress
+    $reply = Invoke-PluginEngine $Image @('hook-codex', 'PreToolUse') 'codex' -StdinText $event
+    # S11 checks the Codex envelope. Probe the event-specific decision here.
+    $response = $reply.Stdout | ConvertFrom-Json
+    $decisions = @($response.PSObject.Properties | Where-Object {
+        (Get-ConfigField $_.Value 'hookEventName') -ceq 'PreToolUse'
+    })
+    if ($reply.ExitCode -ne 0 -or $decisions.Count -ne 1 -or
+        (Get-ConfigField $decisions[0].Value 'permissionDecision') -cne 'deny' -or
+        (Get-ConfigField $decisions[0].Value 'permissionDecisionReason') -cnotmatch 'tool_input\.command') {
+        throw 'Codex direct launch requires an engine that rejects missing apply_patch input. Rebuild agyrs before syncing.'
+    }
+}
+
+function Get-CodexHookTrustDrift {
+    param([string]$CodexHomeDir, [string]$Cache)
+    $config = Join-Path $CodexHomeDir 'config.toml'
+    if (-not (Test-Path -LiteralPath $config -PathType Leaf)) {
+        return 'unknown (no config.toml trust records; check /hooks)'
+    }
+    # Only recognize the per-event tables written by Codex. Its trust hashes include
+    # host-specific inputs and cannot be compared with a SHA-256 of hooks.json.
+    $records = @{}
+    $event = $null
+    foreach ($line in [IO.File]::ReadLines($config)) {
+        if ($line -match '^\s*\[') {
+            $event = $null
+            if ($line -cmatch '^\s*\[hooks\.state\."agyrs@agyrs-local:hooks/hooks\.json:(\w+):0:0"\]\s*(?:#.*)?$') {
+                $event = $Matches[1]
+                $records[$event] = @{}
+            }
+        } elseif ($event -and $line -cmatch '^\s*(trusted_hash|trusted_content_hash)\s*=\s*"sha256:([0-9a-f]{64})"\s*(?:#.*)?$') {
+            $records[$event][$Matches[1]] = $Matches[2]
+        }
+    }
+    $events = @('session_start', 'user_prompt_submit', 'pre_tool_use', 'post_tool_use')
+    $missing = @($events | Where-Object { -not $records[$_] -or $records[$_].Count -ne 2 })
+    if ($missing.Count) { return "incomplete (could not confirm saved hashes for $($missing -join ', '); check /hooks)" }
+    $contents = @($events | ForEach-Object { $records[$_]['trusted_content_hash'] } | Sort-Object -Unique)
+    if ($contents.Count -ne 1) { return 'suspected (inconsistent trusted_content_hash values; check /hooks)' }
+    $hooks = Join-Path $Cache 'hooks\hooks.json'
+    if (-not (Test-Path -LiteralPath $hooks -PathType Leaf)) { return 'unknown (cached hooks missing)' }
+    $configTime = [IO.File]::GetLastWriteTimeUtc($config)
+    if ([IO.File]::GetCreationTimeUtc($hooks) -gt $configTime -or [IO.File]::GetLastWriteTimeUtc($hooks) -gt $configTime) {
+        return 'possible (cached hooks created or modified after config.toml; check /hooks)'
+    }
+    return 'unknown (4 saved records; confirm trust for the current commands in /hooks)'
+}
+
+function Resolve-CodexReceiptDirectory {
+    param([string]$Path)
+    # Resolve ancestor junctions before walking .git boundaries. Windows PowerShell
+    # 5.1 exposes Target as a collection and lacks DirectoryInfo.ResolveLinkTarget.
+    $dir = [IO.DirectoryInfo]::new($Path)
+    $suffix = ''
+    $seen = @{}
+    while ($dir.Parent) {
+        if ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            $target = (Get-Item -LiteralPath $dir.FullName -Force).Target
+            if (-not $target -or $seen.ContainsKey($dir.FullName)) { return }
+            $seen[$dir.FullName] = $true
+            $dir = [IO.DirectoryInfo]::new([IO.Path]::Combine($dir.Parent.FullName, @($target)[0]))
+            continue
+        }
+        $suffix = [IO.Path]::Combine($dir.Name, $suffix)
+        $dir = $dir.Parent
+    }
+    return [IO.DirectoryInfo]::new([IO.Path]::Combine($dir.FullName, $suffix))
+}
+
+function ConvertTo-CodexReceiptPath {
+    param([string]$Path)
+    # short_path_hash strips the Win32 verbatim prefix and folds only ASCII letters.
+    $plain = $Path.Replace('\', '/').TrimEnd('/') -replace '^//\?/UNC/', '//' -replace '^//\?/', ''
+    return [regex]::Replace($plain, '[A-Z]', { param($m) $m.Value.ToLowerInvariant() })
+}
+
+function Get-CodexPatchReceipt {
+    param([string]$Cache)
+    # Only the caller's Codex thread can supply attribution. Never guess from the
+    # newest checkpoint across threads, or forward this identity to Antigravity.
+    $thread = ([string]$env:CODEX_THREAD_ID).Trim()
+    if (-not $thread -or $thread -match '\p{Cc}') { return }
+    $data = Join-Path $env:LOCALAPPDATA 'agyrs-codex\data'
+    if ($env:AGYRS_PLUGIN_DATA -match '^[a-zA-Z]:[\\/]') { $data = $env:AGYRS_PLUGIN_DATA }
+    # A hook can be scoped to the caller directory or its enclosing Git workspace.
+    # Stop at the first .git marker, including a linked worktree's .git file.
+    $caller = Resolve-CodexReceiptDirectory $CallerCwd
+    if (-not $caller) { return }
+    $workspaces = @($caller.FullName)
+    $parent = $caller
+    while ($parent -and -not (Test-Path -LiteralPath (Join-Path $parent.FullName '.git'))) {
+        $parent = $parent.Parent
+    }
+    if ($parent -and $parent.FullName -ne $caller.FullName) { $workspaces += $parent.FullName }
+    $threadKey = (Get-BytesSha256Hex ([Text.Encoding]::UTF8.GetBytes($thread))).Substring(0, 16)
+    $hooks = Join-Path $Cache 'hooks\hooks.json'
+    if (-not (Test-Path -LiteralPath $hooks -PathType Leaf)) { return }
+    $cacheTime = [Math]::Max(
+        ([DateTimeOffset][IO.File]::GetCreationTimeUtc($hooks)).ToUnixTimeMilliseconds(),
+        ([DateTimeOffset][IO.File]::GetLastWriteTimeUtc($hooks)).ToUnixTimeMilliseconds())
+    foreach ($workspace in $workspaces) {
+        # Match short_path_hash / short_str_hash and the persisted journal record format.
+        $root = ConvertTo-CodexReceiptPath $workspace
+        $workspaceKey = (Get-BytesSha256Hex ([Text.Encoding]::UTF8.GetBytes($root))).Substring(0, 16)
+        $dir = Join-Path $data "checkpoints\$workspaceKey\$threadKey"
+        $metaPath = Join-Path $dir 'meta.json'
+        if (-not (Test-Path -LiteralPath $metaPath -PathType Leaf)) { continue }
+        $raw = [IO.File]::ReadAllText($metaPath)
+        $meta = $raw | ConvertFrom-Json
+        $latest = [long]$meta.latest
+        if ($meta.version -ne 1 -or $latest -lt $meta.floor) { return }
+        # A later MCP edit can follow a valid patch. Bound the search like ReadJournal::since.
+        $floor = [Math]::Max([long]$meta.floor, $latest - 32)
+        $discarded = @(Get-ConfigField $meta discarded)
+        $hook = $null
+        for ($id = $latest; $id -gt $floor; $id--) {
+            if ($id -in $discarded) { continue }
+            $tx = 't{0:000}' -f $id
+            $record = [IO.File]::ReadAllText((Join-Path $dir "$tx.json")) | ConvertFrom-Json
+            if ($record.id -ne $id -or $record.time_ms -gt $meta.updated_at_ms) { return }
+            if ($record.time_ms -lt $cacheTime) { break }
+            if ($record.source -cne 'hook' -or (Get-ConfigField $record hook_batch) -cnotmatch '^[a-f0-9]{64}$' -or
+                -not $record.changes.Count) { continue }
+            $hook = $record
+            break
+        }
+        if ($raw -cne [IO.File]::ReadAllText($metaPath)) { return }
+        # A stable edit-only journal at the caller must not hide a hook in the Git root.
+        if (-not $hook) { continue }
+        if ((ConvertTo-CodexReceiptPath $hook.root) -cne $root) {
+            return [pscustomobject]@{ Trigger = 'unverified (workspace differs)'; Owner = "mismatch ($tx workspace differs)" }
+        }
+        return [pscustomobject]@{
+            Trigger = "observed ($tx hook batch in journal, loaded plugin version unverified)"
+            Owner = "matched ($tx in caller workspace and thread journal)"
+        }
+    }
+}
+
+function Write-CodexChecks {
+    param([string]$Consistency, $Enabled, [string]$Trust = 'unknown (installation unavailable)', [string]$Cache)
+    $enabledState = if ($Enabled -is [bool]) { $Enabled.ToString().ToLowerInvariant() } else { 'unknown (no plugin list evidence)' }
+    $trigger = 'unverified (no matching recent hook receipt available)'
+    $owner = 'unverified (requires a patch receipt for the caller workspace and thread)'
+    if ($Cache) {
+        try {
+            $receipt = Get-CodexPatchReceipt $Cache
+            if ($receipt) {
+                $trigger = $receipt.Trigger
+                $owner = $receipt.Owner
+            }
+        } catch {
+            $trigger = 'unverified (checkpoint evidence unavailable)'
+        }
+    }
+    Write-Host "Codex installation consistency: $Consistency"
+    Write-Host "Codex plugin enabled: $enabledState"
+    Write-Host "Codex hook trust drift: $Trust"
+    Write-Host "Codex hook trigger: $trigger"
+    Write-Host "Codex transaction ownership: $owner"
+}
+
 function Test-CodexInstall {
     param([string]$Package, [string]$PackageVersion, [string[]]$ManagedFiles, [switch]$Probe)
     $output = codex plugin list --marketplace agyrs-local --json
@@ -61,8 +234,14 @@ function Test-CodexInstall {
             throw "Missing or out of date Codex plugin cache file: $cached"
         }
     }
-    if (-not $installed.enabled) { Write-Warning 'The installed Codex plugin is disabled.' }
-    Write-Host "Codex install verify PASSED ($PackageVersion)"
+    $enabled = Get-ConfigField $installed 'enabled'
+    if ($enabled -is [bool] -and -not $enabled) { Write-Warning 'The installed Codex plugin is disabled.' }
+    try {
+        $trust = Get-CodexHookTrustDrift $codexHome $cache
+    } catch {
+        $trust = 'unknown (unable to inspect Codex trust records; check /hooks)'
+    }
+    Write-CodexChecks "passed ($PackageVersion, source and cache match)" $enabled $trust $cache
     if ($Probe) { return $true }
 }
 
@@ -74,15 +253,20 @@ function Sync-CodexMarketplace {
     $manifest = Join-Path $package ".codex-plugin\plugin.json"
     $engine = Join-Path $package "bin\agyrs.exe"
     $tools = ($DefaultCodeTools + $ValidShellTools) -join ','
+    $mcp = [IO.File]::ReadAllText((Join-Path $source 'mcp.json')).Replace('__TOOLS__', $tools)
+    $server = ($mcp | ConvertFrom-Json).mcpServers.agyrs
+    if ($server.command -cne './bin/agyrs.exe' -or ($server.args -join ' ') -cne "mcp --ipc --tools $tools" -or
+        $server.startup_timeout_sec -ne 30 -or $server.tool_timeout_sec -ne 180 -or $server.env.AGYRS_HOST_PROFILE -cne 'codex') {
+        throw 'Unexpected Codex MCP launch configuration in codex/mcp.json.'
+    }
     $utf8 = [Text.UTF8Encoding]::new($false)
     $version = (Get-Content -LiteralPath $SourceManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
     if ($DryRun -and -not $Verify) {
-        if (Test-Path -LiteralPath $ReleaseExe -PathType Leaf) {
+        if ($BinaryPath) {
             $dryRunVersion = & $ReleaseExe --version
             if ($LASTEXITCODE -ne 0 -or $dryRunVersion.Trim() -ne "agyrs $version") { throw "Unexpected Codex binary version: $dryRunVersion" }
-            $dryRunSchema = & $ReleaseExe --tools $tools schema
-            if ($LASTEXITCODE -ne 0 -or -not $dryRunSchema) { throw "Unsupported Codex tool selection." }
-            $null = $dryRunSchema | ConvertFrom-Json
+            Assert-CodexDirectLaunch $ReleaseExe
+            $null = Read-CandidateSchema $ReleaseExe @('--tools', $tools, 'schema') -HostProfile 'codex'
         }
         Write-Host "[DryRun] Would sync $ReleaseExe and shared skills to $package"
         if ($InstallCodex) { Write-Host "[DryRun] Would install and verify the Codex plugin from $CodexDir" }
@@ -98,6 +282,7 @@ function Sync-CodexMarketplace {
     $image = if ($Verify) { $engine } else { $ReleaseExe }
     $actual = & $image --version
     if ($LASTEXITCODE -ne 0 -or $actual.Trim() -ne "agyrs $version") { throw "Unexpected Codex binary version: $actual" }
+    if ($Verify) { Assert-CodexDirectLaunch $image }
     $schema = Read-CandidateSchema $image @('--tools', $tools, 'schema', '--skills') -HostProfile 'codex'
     $renderedSkills = [ordered]@{}
     foreach ($name in @('agyrs-code-intel', 'agyrs-edit-shell')) {
@@ -121,18 +306,10 @@ function Sync-CodexMarketplace {
         $market = $marketSource
         (Join-Path $package 'LICENSE') = $SourceLicensePath
         (Join-Path $package 'assets\logo.svg') = Join-Path $SourceAssetsDir 'logo.svg'
-        (Join-Path $package '.mcp.json') = Join-Path $source 'mcp.json'
-        (Join-Path $package 'hooks\codex_hook.py') = Join-Path $source 'codex_hook.py'
     }
     $codexHooks = Join-Path $package 'hooks\hooks.json'
     $hookTemplate = Join-Path $source 'hooks.json'
     $preserveHooks = Test-CustomCodexHooks $codexHooks $hookTemplate
-    if (-not $preserveHooks) {
-        $hookHelp = & $image hook-codex --help
-        if ($LASTEXITCODE -ne 0 -or $hookHelp -notcontains 'Usage: agyrs hook-codex [EVENT]') {
-            throw 'The managed Codex hooks require an agyrs binary with hook-codex event support.'
-        }
-    }
     $binarySource = if ($Verify -and $expectedBinary) { $expectedBinary } elseif ($Verify) { $engine } else { $image }
     $files[$engine] = $binarySource
     $files[$codexHooks] = if ($preserveHooks) { $codexHooks } else { $hookTemplate }
@@ -143,13 +320,12 @@ function Sync-CodexMarketplace {
             $files[$dest] = $skill.FullName
         }
     }
-    $launcher = [IO.File]::ReadAllText((Join-Path $source 'start-mcp.cmd.in')).Replace('__TOOLS__', $tools) -replace '\r?\n', "`r`n"
     $template = [IO.File]::ReadAllText((Join-Path $source 'plugin.json'))
     $hashes = [ordered]@{}
     foreach ($path in $files.Keys) {
         $hashes[$path] = (Get-FileHash -LiteralPath $files[$path] -Algorithm SHA256).Hash
     }
-    $identity = ($hashes.Values -join '') + ($renderedSkills.Values -join '') + $launcher + $template
+    $identity = ($hashes.Values -join '') + ($renderedSkills.Values -join '') + $mcp + $template
     $digest = [Security.Cryptography.SHA256]::Create().ComputeHash($utf8.GetBytes($identity))
     $suffix = [BitConverter]::ToString($digest, 0, 6).Replace('-', '').ToLowerInvariant()
     $versionMatch = [regex]::Match($version, '^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$')
@@ -167,7 +343,7 @@ function Sync-CodexMarketplace {
     }
     $packageVersion = "$series.$revision.h$suffix"
     $generated = [ordered]@{
-        (Join-Path $package 'bin\start-mcp.cmd') = $launcher
+        (Join-Path $package '.mcp.json') = $mcp
         $manifest = $template.Replace('__VERSION__', $packageVersion)
     }
     foreach ($path in $renderedSkills.Keys) {
@@ -194,14 +370,18 @@ function Sync-CodexMarketplace {
             [IO.File]::WriteAllText($path, $generated[$path], $utf8)
         }
     }
-    # Activate the new hook commands only after both the engine and launcher are ready.
+    # Activate the new hook commands only after the engine and MCP config are ready.
     if (-not $Verify -and -not $preserveHooks -and
         (-not (Test-Path -LiteralPath $codexHooks -PathType Leaf) -or
          (Get-FileHash -LiteralPath $codexHooks).Hash -ne $hashes[$codexHooks])) {
+        [IO.Directory]::CreateDirectory((Split-Path $codexHooks -Parent)) | Out-Null
         Copy-Item -LiteralPath $hookTemplate -Destination $codexHooks -Force
     }
     Write-Host "Codex marketplace $packageVersion at $CodexDir"
-    if (-not $InstallCodex) { return }
+    if (-not $InstallCodex) {
+        if ($Verify) { Write-CodexChecks 'marketplace only (installed cache unchecked)' $null 'unknown (marketplace only)' }
+        return
+    }
     $managed = @($files.Keys | Where-Object { $_ -ne $market }) + @($generated.Keys)
     if (-not $Verify) {
         if (-not $script:CodexRegistered) {

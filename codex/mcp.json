@@ -1,8 +1,11 @@
 {
   "mcpServers": {
     "agyrs": {
-      "command": "cmd.exe",
-      "args": ["/d", "/c", "bin\\start-mcp.cmd"],
+      "command": "./bin/agyrs.exe",
+      "args": ["mcp", "--ipc", "--tools", "__TOOLS__"],
+      "startup_timeout_sec": 30,
+      "tool_timeout_sec": 180,
+      "env_vars": ["LOCALAPPDATA", "CODEX_THREAD_ID", "AGYRS_SESSION_ID", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA"],
       "env": {
         "AGYRS_HOST_PROFILE": "codex",
         "AGYRS_SHELL_COMPACT_DEFAULT": "1",

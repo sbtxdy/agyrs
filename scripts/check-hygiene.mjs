@@ -152,8 +152,6 @@ async function runCli() {
         marketplaceJson: readUtf8(path.join(ROOT, "codex", "marketplace.json")),
         mcpJson: readUtf8(path.join(ROOT, "codex", "mcp.json")),
         hooksJson: readUtf8(path.join(ROOT, "codex", "hooks.json")),
-        startCmdIn: readUtf8(path.join(ROOT, "codex", "start-mcp.cmd.in")),
-        codexHookPy: readUtf8(path.join(ROOT, "codex", "codex_hook.py")),
       },
       readUtf8(path.join(ROOT, "scripts", "prefix-budget.mjs")),
       readUtf8(path.join(ROOT, "scripts", "sync-codex.ps1")),

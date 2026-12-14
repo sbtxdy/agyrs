@@ -554,13 +554,22 @@ fn hook_codex_preserves_skip_rules_policy_and_context_format() {
         ("review_only", json!(true)),
         ("tool_target_is_remote", json!(true)),
         ("tool_name", json!("read_file")),
-        ("tool_input", Value::Null),
         ("cwd", json!("relative")),
     ] {
         let mut ignored = guarded.clone();
         ignored[key] = value;
         assert_eq!(run(&ignored), json!({}));
     }
+    let mut missing = guarded.clone();
+    missing["tool_input"] = Value::Null;
+    let rejected = run(&missing);
+    assert_eq!(rejected["hookSpecificOutput"]["permissionDecision"], "deny");
+    assert!(
+        rejected["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap()
+            .contains("tool_input.command")
+    );
     let denial = run(&guarded);
     let decision = &denial["hookSpecificOutput"];
     assert_eq!(decision["hookEventName"], "PreToolUse");
@@ -595,12 +604,18 @@ fn hook_codex_preserves_skip_rules_policy_and_context_format() {
     failed["hook_event_name"] = json!("PostToolUse");
     failed["tool_response"] = json!({"success":false});
     assert!(run(&failed).to_string().contains("host reported failure"));
+    let manifest = root.join("Cargo.toml");
+    let before = std::fs::read(&manifest).unwrap();
+    std::fs::remove_file(&manifest).unwrap();
     failed["tool_response"] = json!({"success":true});
-    assert!(
-        run(&failed)
-            .to_string()
-            .contains("missing pre-edit snapshot")
+    let confirmed = run(&failed);
+    assert!(!confirmed.to_string().contains("partial"), "{confirmed}");
+    assert_eq!(
+        run(&failed),
+        confirmed,
+        "replayed completion must be idempotent"
     );
+    std::fs::write(&manifest, before).unwrap();
     failed["hook_event_name"] = json!("PreToolUse");
     failed["tool_use_id"] = json!("truncated-failure");
     failed.as_object_mut().unwrap().remove("tool_response");

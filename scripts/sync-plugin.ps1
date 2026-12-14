@@ -110,6 +110,9 @@ $CallerCwd = (Get-Location).ProviderPath
 $PluginDir = Resolve-CallerAbsolutePath -InputPath $PluginDir -BaseDir $CallerCwd
 if ($BinaryPath) {
     $BinaryPath = Resolve-CallerAbsolutePath -InputPath $BinaryPath -BaseDir $CallerCwd
+    if (-not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
+        throw "Expected agyrs binary not found: $BinaryPath"
+    }
 }
 if ($ShellBashPath) {
     $ShellBashPath = Resolve-CallerAbsolutePath -InputPath $ShellBashPath -BaseDir $CallerCwd
@@ -152,23 +155,121 @@ $TargetRulesManifest = Join-Path $PluginDir ".rules-sha256"
 $TargetInstallManifest = Join-Path $PluginDir ".install-manifest.json"
 $VerifyScriptPath = Join-Path $PSScriptRoot "verify-install.mjs"
 
-function Read-CandidateSchema {
-    param([string]$Image, [string[]]$ProbeArgs, [string]$HostProfile = "")
-    $originalEncoding = [Console]::OutputEncoding
-    $prevHostProfile = [Environment]::GetEnvironmentVariable("AGYRS_HOST_PROFILE")
+function Get-ConfigField {
+    param($Document, [string]$Name)
+    if ($null -ne $Document) {
+        $field = $Document.PSObject.Properties[$Name]
+        if ($null -ne $field) { return $field.Value }
+    }
+}
+
+function Get-BytesSha256Hex {
+    param([byte[]]$Bytes)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
-        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-        if ($HostProfile) {
-            [Environment]::SetEnvironmentVariable("AGYRS_HOST_PROFILE", $HostProfile)
-        }
-        $schema = (& $Image @ProbeArgs) -join ""
-        if ($LASTEXITCODE -ne 0 -or -not $schema) { throw "The candidate cannot serve the configured MCP tool selection. Rebuild the binary before syncing." }
-        return $schema | ConvertFrom-Json
+        $hash = $sha.ComputeHash($Bytes)
+        return ([System.BitConverter]::ToString($hash)).Replace('-', '').ToLowerInvariant()
     } finally {
-        if ($HostProfile) {
-            [Environment]::SetEnvironmentVariable("AGYRS_HOST_PROFILE", $prevHostProfile)
+        $sha.Dispose()
+    }
+}
+
+function Invoke-PluginEngine {
+    param([string]$Image, [string[]]$Arguments, [string]$HostProfile, $ServerEnv, [string]$StdinText)
+    $start = [Diagnostics.ProcessStartInfo]::new($Image)
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.WorkingDirectory = (Get-Location).ProviderPath
+    $start.RedirectStandardInput = $PSBoundParameters.ContainsKey('StdinText')
+    $start.RedirectStandardOutput = $true
+    $start.StandardOutputEncoding = [Text.Encoding]::UTF8
+    if ($start.PSObject.Properties['ArgumentList']) {
+        foreach ($arg in $Arguments) { $start.ArgumentList.Add($arg) }
+    } else {
+        # Windows PowerShell 5.1. Only flags, tool names and Windows paths are passed here.
+        $start.Arguments = ($Arguments | ForEach-Object {
+            if ($_.Contains('"')) { throw 'Unexpected quote in engine argument.' }
+            '"' + ($_ -replace '(\\+)$', '$1$1') + '"'
+        }) -join ' '
+    }
+    # Use the target registration or the engine defaults, even in a Codex terminal.
+    $childEnv = $start.EnvironmentVariables
+    foreach ($key in @('AGYRS_IPC_ENDPOINT', 'AGYRS_IPC_TOKEN', 'CODEX_THREAD_ID', 'AGYRS_SESSION_ID')) {
+        $childEnv.Remove($key)
+    }
+    $configuredHost = Get-ConfigField $ServerEnv 'AGYRS_HOST_PROFILE'
+    $childEnv['AGYRS_HOST_PROFILE'] = if ($configuredHost) { [string]$configuredHost } else { $HostProfile }
+    foreach ($key in @('AGYRS_IPC_DIR', 'AGYRS_PLUGIN_DATA', 'PLUGIN_DATA', 'AGYRS_OUTPUT_PROFILE')) {
+        $value = Get-ConfigField $ServerEnv $key
+        if ($value) { $childEnv[$key] = [string]$value } else { $childEnv.Remove($key) }
+    }
+
+    $process = [Diagnostics.Process]::Start($start)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        if ($start.RedirectStandardInput) {
+            $bytes = [Text.Encoding]::UTF8.GetBytes($StdinText)
+            try { $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length) }
+            finally { $process.StandardInput.Close() }
         }
-        [Console]::OutputEncoding = $originalEncoding
+        $process.WaitForExit()
+        return [pscustomobject]@{ ExitCode = $process.ExitCode; Stdout = $output.GetAwaiter().GetResult().Trim() }
+    } finally {
+        $process.Dispose()
+    }
+}
+
+function Read-CandidateSchema {
+    param([string]$Image, [string[]]$ProbeArgs, [string]$HostProfile, $ServerEnv)
+    $result = Invoke-PluginEngine $Image $ProbeArgs $HostProfile $ServerEnv
+    if ($result.ExitCode -ne 0 -or -not $result.Stdout) { throw "The candidate cannot serve the configured MCP tool selection. Rebuild the binary before syncing." }
+    return $result.Stdout | ConvertFrom-Json
+}
+
+function Show-AntigravityReload {
+    param([string]$Image, $ServerEnv, [string]$ExpectedSha, [switch]$StatusOnly)
+    if ($NoReload) {
+        Write-Host 'Antigravity active sessions: unknown (skipped with -NoReload).'
+        return
+    }
+    $reloadArgs = @('reload', '--plugin-dir', $PluginDir, '--json')
+    if ($StatusOnly) {
+        $reloadArgs += '--status'
+    } else {
+        if (-not $ExpectedSha) { throw 'Expected the installed binary SHA-256 for reload.' }
+        $reloadArgs += @('--expected-sha256', $ExpectedSha)
+    }
+    try {
+        $reply = Invoke-PluginEngine $Image $reloadArgs 'antigravity' $ServerEnv
+        $report = $reply.Stdout | ConvertFrom-Json
+        $results = $report.results
+        if ($results -isnot [array] -or $report.matched -ne $results.Count) {
+            throw 'Invalid supervisor result count.'
+        }
+        $confirmed = @($results | Where-Object { (Get-ConfigField $_ ok) -is [bool] -and $_.ok })
+        $failed = $results.Count - $confirmed.Count
+        $active = if ($failed) { "at least $($confirmed.Count)" } else { $confirmed.Count }
+        Write-Host "Antigravity active sessions: $active (matched $($results.Count) hot-reload supervisors)."
+        if ($StatusOnly) {
+            $pending = @($confirmed | Where-Object { (Get-ConfigField $_ reload_pending) -eq $true }).Count
+            Write-Host "[DryRun] Reload status only: pending $pending, failed $failed."
+        } else {
+            $switched = @($confirmed | Where-Object status -eq 'reloaded').Count
+            $unchanged = @($confirmed | Where-Object status -eq 'unchanged').Count
+            $deferred = @($confirmed | Where-Object status -eq 'deferred').Count
+            $failed = $results.Count - $switched - $unchanged - $deferred
+            Write-Host "Antigravity reload: switched $switched, unchanged $unchanged, deferred $deferred, failed $failed."
+            if ($deferred) { Write-Host '    Deferred workers will swap automatically when idle.' -ForegroundColor Yellow }
+            $reset = @($results | Where-Object { (Get-ConfigField $_ checkpoints_reset) -eq $true }).Count
+            if ($reset -or (Get-ConfigField $report checkpoints_reset) -eq $true) {
+                Write-Warning 'Hot-reload cleared active in-memory checkpoints.'
+            }
+        }
+        if ($failed -or $reply.ExitCode -ne 0 -or (Get-ConfigField $report ok) -eq $false) {
+            Write-Warning "Hot-reload reported failures (exit=$($reply.ExitCode)). Check the host before retrying."
+        }
+    } catch {
+        Write-Warning "Antigravity active sessions and reload state unknown: $($_.Exception.Message)"
     }
 }
 
@@ -177,10 +278,15 @@ if ($HostTarget -ne "Antigravity") {
     $CodexDir = Resolve-CallerAbsolutePath -InputPath $CodexDir -BaseDir $CallerCwd
     if ($SkipShell -or $SkipSkills) { throw "Codex requires the full plugin. Use -HostTarget Antigravity for partial sync." }
     . (Join-Path $PSScriptRoot "sync-codex.ps1")
-    Test-CodexDestination
-    if ($Verify -or $DryRun) {
-        Sync-CodexMarketplace
-        if ($HostTarget -eq "Codex") { return }
+    try {
+        Test-CodexDestination
+        if ($Verify -or $DryRun) {
+            Sync-CodexMarketplace
+            if ($HostTarget -eq "Codex") { return }
+        }
+    } catch {
+        if ($Verify) { Write-CodexChecks 'failed' $null }
+        throw
     }
 } elseif ($InstallCodex -or $CodexDir) {
     throw "Select -HostTarget Codex or All to use Codex options."
@@ -219,10 +325,7 @@ if ($HostTarget -eq 'All' -and -not $DryRun -and -not (Get-Command node -ErrorAc
     throw 'Node.js is required to verify the Antigravity installation.'
 }
 
-# Validate explicit binary and shell inputs upfront before mutating disk state.
-if ($BinaryPath -and -not (Test-Path -LiteralPath $BinaryPath -PathType Leaf)) {
-    throw "Expected agyrs binary not found: $BinaryPath"
-}
+# Validate shell inputs before mutating disk state.
 $ShellToolList = Split-UniqueCsv -Csv $ShellTools
 if ($PSBoundParameters.ContainsKey("ShellTools") -and $ShellToolList.Count -eq 0) {
     throw "-ShellTools requires at least one valid tool name (got '$ShellTools'). Valid tools: $($ValidShellTools -join ', ')"
@@ -306,17 +409,6 @@ function Test-IsNormalizedTextFile {
         ".sh", ".bash", ".ps1", ".py", ".js", ".mjs", ".cjs", ".ts", ".rs", ".svg"
     )
     return ($textExts -contains $ext)
-}
-
-function Get-BytesSha256Hex {
-    param([byte[]]$Bytes)
-    $sha = [System.Security.Cryptography.SHA256]::Create()
-    try {
-        $hash = $sha.ComputeHash($Bytes)
-        return ([System.BitConverter]::ToString($hash)).Replace('-', '').ToLowerInvariant()
-    } finally {
-        $sha.Dispose()
-    }
 }
 
 function Get-NormalizedFileSha256Hex {
@@ -529,14 +621,6 @@ function Install-BinaryWithHotSwap {
     }
 
     return $backupExe
-}
-
-function Get-ConfigField {
-    param($Document, [string]$Name)
-    if ($null -ne $Document) {
-        $field = $Document.PSObject.Properties[$Name]
-        if ($null -ne $field) { return $field.Value }
-    }
 }
 
 $CliOnlyTools = @("doctor", "port_listeners", "file_locks", "diff_impact", "dep_graph", "affected_tests", "symbol_refs", "repo_map", "pack_context", "diagnostics", "semantic_refs", "lsp_status")
@@ -1086,6 +1170,7 @@ if ($PSBoundParameters.ContainsKey("ToolLoading")) {
     $renderedConfig = ($configDoc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
 }
 $candidateSelection = Read-ToolSelection $configDoc.mcpServers.agyrs $templateDefaults.Enabled $templateDefaults.Eager
+$serverEnv = Get-ConfigField $configDoc.mcpServers.agyrs 'env'
 $HasShell = ($candidateSelection.Profile -ne "code") -and (@($candidateSelection.Enabled | Where-Object { $_ -in $ValidShellTools }).Count -gt 0)
 
 Push-Location -LiteralPath $RepoRoot
@@ -1199,6 +1284,23 @@ try {
             }
         }
         Write-Host "[DryRun] Would write dual-fingerprint install manifest -> $TargetInstallManifest" -ForegroundColor Yellow
+        if (Test-Path -LiteralPath $TargetExe -PathType Leaf) {
+            $disk = Invoke-PluginEngine $TargetExe @('--version') 'antigravity' $serverEnv
+            if ($disk.ExitCode -eq 0 -and $disk.Stdout) {
+                Write-Host "[DryRun] Antigravity disk version: $($disk.Stdout)"
+            } else {
+                Write-Warning '[DryRun] Antigravity disk version unknown.'
+            }
+            $statusImage = if ($BinaryPath) { $BinaryPath } else { $TargetExe }
+            Show-AntigravityReload $statusImage $serverEnv -StatusOnly
+        } else {
+            Write-Host '[DryRun] Antigravity disk version: missing.'
+            if (Test-Path -LiteralPath $ReleaseExe -PathType Leaf) {
+                Show-AntigravityReload $ReleaseExe $serverEnv -StatusOnly
+            } else {
+                Write-Host '[DryRun] Antigravity active sessions: unknown (no engine available for --status).'
+            }
+        }
         if ($HostTarget -eq 'All') { Write-Host '[DryRun] Would verify Antigravity and compare both engines' }
         return
     }
@@ -1245,6 +1347,8 @@ try {
     if ($LASTEXITCODE -ne 0 -or $candidateVersion.Trim() -ne "agyrs $pluginVersion") {
         throw "The candidate binary version does not match plugin.json ($pluginVersion)."
     }
+    # In dual-host mode reject an incompatible engine before replacing either installation.
+    if ($HostTarget -ne 'Antigravity') { Assert-CodexDirectLaunch $ReleaseExe }
     if ($HostTarget -eq "Codex") {
         Sync-CodexMarketplace
         return
@@ -1260,11 +1364,7 @@ try {
     if ($candidateSelection.ReadOnly) { $probeArgs += "--read-only" }
     $probeArgs += "schema"
     if (-not $SkipSkills) { $probeArgs += "--skills" }
-    $antigravityHostProfile = "antigravity"
-    $serverEnv = Get-ConfigField (Get-ConfigField (Get-ConfigField $configDoc "mcpServers") "agyrs") "env"
-    $configuredHost = Get-ConfigField $serverEnv "AGYRS_HOST_PROFILE"
-    if ($configuredHost) { $antigravityHostProfile = [string]$configuredHost }
-    $probe = Read-CandidateSchema $ReleaseExe $probeArgs -HostProfile $antigravityHostProfile
+    $probe = Read-CandidateSchema $ReleaseExe $probeArgs 'antigravity' $serverEnv
     $sourceSkills = @{}
     if (-not $SkipSkills) {
         foreach ($name in @("agyrs-code-intel", "agyrs-edit-shell")) {
@@ -1414,12 +1514,12 @@ try {
         throw "Smoke check failed: agyrs --version exited with $LASTEXITCODE"
     }
     $ver = $ver.Trim()
-    Write-Host "    $ver" -ForegroundColor Green
+    Write-Host "Antigravity disk version: $ver"
     $codeBuildInfo = Try-GetBinaryBuildInfo -ExePath $TargetExe
 
-    $null = & $TargetExe snapshot $RepoRoot --max-bytes 1200
-    if ($LASTEXITCODE -ne 0) {
-        throw "Smoke check failed: agyrs snapshot exited with $LASTEXITCODE"
+    $snapshot = Invoke-PluginEngine $TargetExe @('snapshot', $RepoRoot, '--max-bytes', '1200') 'antigravity' $serverEnv
+    if ($snapshot.ExitCode -ne 0) {
+        throw "Smoke check failed: agyrs snapshot exited with $($snapshot.ExitCode)"
     }
 
     $pluginVerForManifest = $null
@@ -1457,49 +1557,12 @@ try {
     Write-Utf8NoBom -Path $TargetInstallManifest -Content $manifestJson
     Write-Host "==> Wrote install manifest -> $TargetInstallManifest (bundle=$($bundleFp.bundle_sha256.Substring(0, 12)))" -ForegroundColor Cyan
 
-    if (-not $NoReload) {
-        $newExeSha = $binariesMap.agyrs.sha256
-        $reloadRaw = (& $TargetExe reload --plugin-dir $PluginDir --expected-sha256 $newExeSha --json) -join ""
-        $reloadCode = $LASTEXITCODE
-        $reloadJson = $null
-        if ($reloadRaw) {
-            try { $reloadJson = $reloadRaw | ConvertFrom-Json } catch {}
-        }
-        if ($reloadJson) {
-            $reloadStatus = [string](Get-ConfigField $reloadJson "status")
-            $reloadMatched = Get-ConfigField $reloadJson "matched"
-            $reloadResults = @(Get-ConfigField $reloadJson "results" | Where-Object { $null -ne $_ })
-            $resetSessions = @($reloadResults | Where-Object { (Get-ConfigField $_ "checkpoints_reset") -eq $true }).Count
-            $hasCheckpointReset = ((Get-ConfigField $reloadJson "checkpoints_reset") -eq $true) -or ($resetSessions -gt 0)
-            if ($reloadStatus -eq 'none') {
-                Write-Host "    No active --hot-reload supervisor detected (changes take effect on next session)." -ForegroundColor DarkGray
-            } else {
-                # Older binaries also return per-session results, even for mixed states.
-                $switched = @($reloadResults | Where-Object { $_.ok -and $_.status -eq 'reloaded' }).Count
-                $unchanged = @($reloadResults | Where-Object { $_.ok -and $_.status -eq 'unchanged' }).Count
-                $deferred = @($reloadResults | Where-Object { $_.ok -and $_.status -eq 'deferred' }).Count
-                $failed = $reloadMatched - $switched - $unchanged - $deferred
-                Write-Host "==> Hot-reloaded $switched/$reloadMatched MCP sessions, unchanged $unchanged, deferred $deferred, failed $failed" -ForegroundColor Cyan
-                if ($failed -gt 0 -or $reloadCode -ne 0) {
-                    Write-Warning "Hot-reload reported status='$reloadStatus' (exit=$reloadCode); restart host if needed: $reloadRaw"
-                } elseif ($deferred -gt 0) {
-                    Write-Host "    Deferred workers will swap automatically when idle." -ForegroundColor Yellow
-                }
-            }
-            if ($hasCheckpointReset) {
-                $scope = if ($resetSessions -gt 0) { " in $resetSessions session(s)" } else { "" }
-                Write-Warning "Hot-reload cleared active in-memory checkpoints$scope (in-memory edit snapshots are not preserved across worker replacement)."
-            }
-        } elseif ($reloadCode -ne 0) {
-            Write-Warning "Hot-reload check exited with $reloadCode; restart host if needed."
-        }
-    }
+    Show-AntigravityReload $TargetExe $serverEnv -ExpectedSha $binariesMap.agyrs.sha256
 
     if ($HostTarget -eq "All") {
         Sync-CodexMarketplace
         Test-AntigravityInstall
     }
-    Write-Host "Plugin sync completed cleanly." -ForegroundColor Green
 } finally {
     Pop-Location
 }

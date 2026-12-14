@@ -268,13 +268,13 @@ function readJsonNoBom(filePath, errors, label) {
   }
 }
 
-function runBinaryCapture(binPath, args, env = undefined) {
+function runBinaryCapture(binPath, args, env = buildRegistrationEnv({ AGYRS_HOST_PROFILE: "antigravity" })) {
   try {
     const stdout = execFileSync(binPath, args, {
       encoding: "utf8",
       timeout: 15_000,
       stdio: ["ignore", "pipe", "pipe"],
-      ...(env ? { env } : {}),
+      env,
     });
     return { ok: true, stdout: stdout.trim(), stderr: "" };
   } catch (err) {
@@ -777,6 +777,13 @@ function main() {
 
   const report = {
     ok: errors.length === 0,
+    checks: {
+      installation_consistency: errors.length ? "failed" : "passed",
+      plugin_enabled: "unverified (host enablement unavailable in offline verification)",
+      hook_trust_drift: "not applicable (Codex trust is host-specific)",
+      hook_trigger: "unverified (requires a host hook event)",
+      transaction_ownership: "unverified (requires a transaction receipt for the workspace and conversation)",
+    },
     plugin_dir: pluginDir,
     mode: resolvedMode,
     plugin_version: expectedVersion,
@@ -809,6 +816,11 @@ function main() {
     }
   }
 
+  if (!opts.json) {
+    for (const [name, state] of Object.entries(report.checks)) {
+      console.log(`Antigravity ${name.replaceAll("_", " ")}: ${state}`);
+    }
+  }
   process.exit(report.ok ? 0 : 1);
 }
 

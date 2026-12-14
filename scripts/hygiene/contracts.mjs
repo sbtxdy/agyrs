@@ -876,13 +876,29 @@ export function checkCodexAndHostProfilesLockstep(
   const mcpJson = parseJson("codex/mcp.json", codexBundle.mcpJson);
   if (mcpJson) {
     const srv = mcpJson?.mcpServers?.agyrs ?? {};
-    const args = Array.isArray(srv.args) ? srv.args : [];
-    if (!args.includes("bin\\start-mcp.cmd")) {
-      issues.push({
-        rule: "CODEX_MANIFEST_LOCKSTEP",
-        location: `codex/mcp.json args=${JSON.stringify(args)} missing "bin\\\\start-mcp.cmd"`,
-        fix: 'Invoke "bin\\\\start-mcp.cmd" in codex/mcp.json.',
-      });
+    for (const [key, expected] of [
+      ["command", "./bin/agyrs.exe"],
+      ["args", ["mcp", "--ipc", "--tools", "__TOOLS__"]],
+      ["cwd", "."],
+      ["startup_timeout_sec", 30],
+      ["tool_timeout_sec", 180],
+    ]) {
+      if (JSON.stringify(srv[key]) !== JSON.stringify(expected)) {
+        issues.push({
+          rule: "CODEX_MANIFEST_LOCKSTEP",
+          location: `codex/mcp.json ${key}=${JSON.stringify(srv[key])}`,
+          fix: `Set ${key} to ${JSON.stringify(expected)} in codex/mcp.json.`,
+        });
+      }
+    }
+    for (const key of ["LOCALAPPDATA", "CODEX_THREAD_ID", "AGYRS_SESSION_ID", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA"]) {
+      if (!Array.isArray(srv.env_vars) || !srv.env_vars.includes(key)) {
+        issues.push({
+          rule: "CODEX_MANIFEST_LOCKSTEP",
+          location: `codex/mcp.json env_vars is missing ${key}`,
+          fix: `Pass ${key} to the native Codex MCP process.`,
+        });
+      }
     }
     const env = srv.env ?? {};
     for (const [key, expected] of [
@@ -899,39 +915,6 @@ export function checkCodexAndHostProfilesLockstep(
           fix: `Set env.${key} to ${JSON.stringify(expected)} in codex/mcp.json.`,
         });
       }
-    }
-  }
-
-  const startCmd = codexBundle.startCmdIn ?? "";
-  for (const token of [
-    "%LOCALAPPDATA%\\agyrs-codex\\ipc",
-    "%LOCALAPPDATA%\\agyrs-codex\\data",
-    "AGYRS_HOST_PROFILE=codex",
-    '"%~dp0agyrs.exe" hook-codex',
-    "--tools __TOOLS__",
-  ]) {
-    if (!startCmd.includes(token)) {
-      issues.push({
-        rule: "CODEX_MANIFEST_LOCKSTEP",
-        location: `codex/start-mcp.cmd.in missing required token ${JSON.stringify(token)}`,
-        fix: `Preserve ${token} in codex/start-mcp.cmd.in so Codex stays isolated from Antigravity IPC/data.`,
-      });
-    }
-  }
-
-  const hookPy = codexBundle.codexHookPy ?? "";
-  for (const token of [
-    '"agyrs-codex"',
-    '"ipc"',
-    '"data"',
-    'env["AGYRS_HOST_PROFILE"] = "codex"',
-  ]) {
-    if (!hookPy.includes(token)) {
-      issues.push({
-        rule: "CODEX_MANIFEST_LOCKSTEP",
-        location: `codex/codex_hook.py missing required Codex isolation setting ${token}`,
-        fix: `Keep ${token} aligned between codex/start-mcp.cmd.in and codex/codex_hook.py.`,
-      });
     }
   }
 
@@ -955,12 +938,13 @@ export function checkCodexAndHostProfilesLockstep(
           fix: `Keep matcher "^apply_patch$" for ${ev} in codex/hooks.json.`,
         });
       }
-      const cmd = entries[0]?.hooks?.[0]?.command ?? "";
-      if (!cmd.includes("start-mcp.cmd") || !cmd.includes("hook-codex") || entries.length !== 1 || entries[0].hooks?.length !== 1) {
+      const hook = entries[0]?.hooks?.[0];
+      const expected = `& "$env:PLUGIN_ROOT\\bin\\agyrs.exe" hook-codex ${ev}`;
+      if (hook?.type !== "command" || hook.command !== expected || entries.length !== 1 || entries[0].hooks.length !== 1) {
         issues.push({
           rule: "CODEX_MANIFEST_LOCKSTEP",
           location: `codex/hooks.json ${ev} needs one hook-codex command`,
-          fix: `Route ${ev} in codex/hooks.json through start-mcp.cmd hook-codex.`,
+          fix: `Set the ${ev} command to ${expected} in codex/hooks.json.`,
         });
       }
     }
