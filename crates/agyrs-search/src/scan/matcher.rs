@@ -245,21 +245,20 @@ pub fn trim_lines_to_matches(
     }
 
     let kept_count = kept_match_nums.len();
-    let max_kept_match = kept_match_nums.last().copied().unwrap_or(0);
     let mut out = Vec::new();
     for line in by_line.into_values() {
-        if line.is_match {
-            if line.line_number <= max_kept_match
-                && kept_match_nums.binary_search(&line.line_number).is_ok()
-            {
-                out.push(line);
+        match kept_match_nums.binary_search(&line.line_number) {
+            Ok(_) => out.push(line),
+            Err(idx) if context_lines > 0 => {
+                let nearby = &kept_match_nums[idx.saturating_sub(1)..(idx + 1).min(kept_count)];
+                if nearby
+                    .iter()
+                    .any(|&hit| hit.abs_diff(line.line_number) <= context_lines)
+                {
+                    out.push(SearchLine::context(line.line_number, line.text));
+                }
             }
-        } else if context_lines > 0
-            && kept_match_nums
-                .iter()
-                .any(|&m_ln| line.line_number.abs_diff(m_ln) <= context_lines)
-        {
-            out.push(line);
+            Err(_) => {}
         }
     }
     (out, kept_count)

@@ -331,7 +331,8 @@ pub(crate) fn scan_decoded_content_with_seed(
                 word_scan_regex: word_scan_regex.as_ref(),
                 output_mode: effective_output_mode,
                 collect_lines: effective_collect_lines,
-                per_file_cap: ctx.per_file_cap,
+                // Matches after the cap may still be inside the final context window.
+                per_file_cap: ctx.per_file_cap.saturating_add(ctx.query.context_lines),
                 cancel: ctx.budget.cancel.as_ref(),
                 lines: Vec::new(),
                 match_count: 0,
@@ -357,7 +358,11 @@ pub(crate) fn scan_decoded_content_with_seed(
             } else {
                 (Vec::new(), sink.match_count)
             };
-            (lines, count, sink.file_truncated)
+            (
+                lines,
+                count,
+                sink.file_truncated || sink.match_count > ctx.per_file_cap,
+            )
         }
         CompiledMatcher::MultiLine { regex } => {
             let context_lines = if effective_output_mode == OutputMode::Content {

@@ -328,7 +328,7 @@ fn ranked_checks(
         .collect();
     let repo = engine
         .map(|eng| eng.get_or_create_repo(root))
-        .filter(|repo| agyrs_core::paths::canonicalize_best_effort(root) == repo.root());
+        .filter(|repo| root == repo.root());
     let inventory = repo
         .as_ref()
         .and_then(|repo| {
@@ -722,7 +722,9 @@ pub(crate) async fn collect_checks(
     budget: DualBudget,
     history_ref: Option<&str>,
 ) -> Option<Report> {
-    let workspace = root.to_owned();
+    let canonical = agyrs_core::paths::canonicalize_best_effort(root);
+    let root = canonical.as_path();
+    let workspace = canonical.clone();
     let seeds = history_ref.map(|_| paths.clone());
     let suggestions = spawn_rayon(move || {
         suggest(

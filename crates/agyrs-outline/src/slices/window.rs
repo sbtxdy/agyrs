@@ -8,6 +8,7 @@ use std::fmt::Write;
 #[derive(Clone)]
 pub(super) struct SliceMember {
     order: usize,
+    start_char: usize,
     is_symbol: bool,
     symbol_span: Option<(usize, usize)>,
     start: usize,
@@ -215,18 +216,23 @@ pub(super) fn merge_members(members: Vec<SliceMember>, byte_cap: usize) -> Vec<W
             rows: Vec::new(),
             unchanged: false,
             clipped_first: false,
-            start_char: 0,
-            skip_chars: 0,
+            start_char: member.start_char,
+            skip_chars: member.start_char,
             first_line_total_chars: 0,
             members: vec![member],
             remaining: byte_cap,
             stopped: false,
         })
         .collect();
-    ranges.sort_by_key(|r| r.start);
+    // Independent continuations must not split otherwise mergeable windows.
+    ranges.sort_by_key(|r| (r.start_char != 0, r.start));
     let mut merged: Vec<Window> = Vec::new();
     for r in ranges {
         let should_merge = merged.last().is_some_and(|last| {
+            // Offsets belong to individual continuations, including overlapping ranges.
+            if last.start_char != 0 || r.start_char != 0 {
+                return false;
+            }
             if last.has_symbol() || r.has_symbol() {
                 r.start <= last.end
             } else {
@@ -244,6 +250,7 @@ pub(super) fn merge_members(members: Vec<SliceMember>, byte_cap: usize) -> Vec<W
             merged.push(r);
         }
     }
+    merged.sort_by_key(|r| (r.start, r.order));
     merged
 }
 
@@ -254,11 +261,19 @@ pub(super) fn merge_selectors(
     rust_source: Option<&str>,
     byte_cap: usize,
 ) -> MergedSelectors {
-    merge_selectors_with_window_cap(items, symbols, rust_source, byte_cap, byte_cap)
+    merge_selectors_with_window_cap(
+        items,
+        &Default::default(),
+        symbols,
+        rust_source,
+        byte_cap,
+        byte_cap,
+    )
 }
 
 pub(super) fn merge_selectors_with_window_cap(
     items: &[(usize, Selector)],
+    offsets: &std::collections::BTreeMap<usize, usize>,
     symbols: &[OutlineSymbol],
     rust_source: Option<&str>,
     window_byte_cap: usize,
@@ -314,6 +329,7 @@ pub(super) fn merge_selectors_with_window_cap(
         };
         members.push(SliceMember {
             order: *index,
+            start_char: offsets.get(index).copied().unwrap_or_default(),
             is_symbol: matches!(selector, Selector::Symbol { .. }),
             symbol_span: range.symbol_span,
             start: range.start,
@@ -352,12 +368,19 @@ impl Scan {
         self.hash.update(text);
         for part in text.split_inclusive('\n') {
             let number = self.lines + 1;
-            if let Some(w) = self.windows.get_mut(self.next_window)
-                && number >= w.start
+            while self
+                .windows
+                .get(self.next_window)
+                .is_some_and(|w| w.end < number)
             {
-                w.collect(number, part.strip_suffix('\n').unwrap_or(part));
-                if number == w.end && part.ends_with('\n') {
-                    self.next_window += 1;
+                self.next_window += 1;
+            }
+            for w in self.windows[self.next_window..]
+                .iter_mut()
+                .take_while(|w| w.start <= number)
+            {
+                if number <= w.end {
+                    w.collect(number, part.strip_suffix('\n').unwrap_or(part));
                 }
             }
             self.open_line = !part.ends_with('\n');

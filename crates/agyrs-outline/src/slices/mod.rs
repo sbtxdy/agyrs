@@ -17,7 +17,7 @@ use agyrs_core::paths::{
     strip_windows_verbatim, to_posix_path, validate_existing_dir,
 };
 use agyrs_core::rayon_bridge::spawn_rayon;
-use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+use agyrs_core::workspace::{FileChangeStamp, FileFingerprint, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, OutlineSymbol, ToolOutput, ToolRuntimeConfig};
 use fallback::SkeletonSource;
 use rayon::prelude::*;
@@ -49,11 +49,22 @@ struct Group {
 
 fn cached_text(engine: &WorkspaceEngine, path: &Path, fp: FileFingerprint) -> Option<Arc<str>> {
     let repo = engine.sync_tracked_path(path)?;
-    let state = repo.read_state();
-    let file = state.files.get(state.lookup_abs_idx(path)?)?;
-    (file.fingerprint == fp)
-        .then(|| file.text.clone())
-        .flatten()
+    let (stamp, text) = {
+        let state = repo.read_state();
+        let file = state.files.get(state.lookup_abs_idx(path)?)?;
+        if file.fingerprint != fp {
+            return None;
+        }
+        (file.stamp, file.text.clone()?)
+    };
+    if stamp == FileChangeStamp::default() {
+        return None;
+    }
+    if FileChangeStamp::for_path(path, fp) == Some(stamp) {
+        return Some(text);
+    }
+    engine.notify_paths_mutated(&[path.to_owned()]);
+    None
 }
 
 fn normalized_arc(text: Arc<str>) -> Arc<str> {
@@ -129,29 +140,23 @@ fn read_group(
     let auto_engine = cfg
         .workspace_engine
         .filter(|_| encoding == RequestedEncoding::Auto);
-    let ram = auto_engine.and_then(|e| cached_text(e, path, fp));
-    let cached = auto_engine.and_then(|e| e.ast_cache().get_outline_canonical(path, fp));
+    let mut text = auto_engine
+        .and_then(|e| cached_text(e, path, fp))
+        .map(normalized_arc);
     let wants_symbols = group
         .items
         .iter()
         .any(|(_, s)| matches!(s, Selector::Symbol { .. }));
     let mut symbols: Option<Arc<[OutlineSymbol]>> = None;
-    let mut text = if let Some(entry) = cached {
-        symbols = Some(entry.symbols);
-        Some(entry.source_text)
-    } else {
-        ram.map(normalized_arc)
-    };
 
     // Index and outline readers can replace malformed byte sequences. In that case
     // re-decode strictly so a cached slice never advertises a lossy revision.
     if text.as_deref().is_some_and(|s| s.contains('\u{fffd}')) {
         text = None;
-        symbols = None;
     }
 
     let mut symbol_load_error: Option<String> = None;
-    if (wants_symbols || fp.len <= history::FILE_CAP as u64) && symbols.is_none() {
+    if wants_symbols || fp.len <= history::FILE_CAP as u64 {
         if text.is_none() {
             // The shared AST analyzer takes contiguous UTF-8. Line reads have no such limit.
             if fp.len > MAX_OUTLINE_FILE_BYTES {
@@ -207,19 +212,27 @@ fn read_group(
                     errors: group_errors(&group.display, &group.items, "binary file contains NUL"),
                 };
             }
-            let found: Arc<[OutlineSymbol]> =
-                Arc::from(TreeSitterAstAnalyzer.extract_symbols_from_str(path, source));
-            if let Some(engine) = auto_engine
-                && FileFingerprint::from_path(path) == Some(fp)
+            // An AST hit alone cannot certify the bytes used for an edit revision.
+            if let Some(entry) =
+                auto_engine.and_then(|e| e.ast_cache().get_outline_canonical(path, fp))
+                && entry.source_text == *source
             {
-                engine.ast_cache().put_outline_canonical(
-                    path,
-                    fp,
-                    Arc::clone(source),
-                    Arc::clone(&found),
-                );
+                symbols = Some(entry.symbols);
+            } else {
+                let found: Arc<[OutlineSymbol]> =
+                    Arc::from(TreeSitterAstAnalyzer.extract_symbols_from_str(path, source));
+                if let Some(engine) = auto_engine
+                    && FileFingerprint::from_path(path) == Some(fp)
+                {
+                    engine.ast_cache().put_outline_canonical(
+                        path,
+                        fp,
+                        Arc::clone(source),
+                        Arc::clone(&found),
+                    );
+                }
+                symbols = Some(found);
             }
-            symbols = Some(found);
         }
     }
 
@@ -248,6 +261,7 @@ fn read_group(
 
     let merged = merge_selectors_with_window_cap(
         &active_items,
+        &group.offsets,
         symbols.as_deref().unwrap_or_default(),
         text.as_deref().filter(|_| {
             symbol_load_error.is_none()
@@ -274,15 +288,7 @@ fn read_group(
         };
     }
 
-    let run_scan = |mut windows: Vec<Window>| -> Result<Scan, String> {
-        for window in &mut windows {
-            window.start_char = group
-                .offsets
-                .get(&window.start)
-                .copied()
-                .unwrap_or_default();
-            window.skip_chars = window.start_char;
-        }
+    let run_scan = |windows: Vec<Window>| -> Result<Scan, String> {
         if let Some(source) = text.as_deref() {
             if source.contains('\0') {
                 return Err("binary file contains NUL".into());
@@ -455,10 +461,8 @@ fn execute(
             }
             group.expected_rev = Some(rev);
         }
-        if slice.start_char > 0
-            && let Selector::From(line) | Selector::Range(line, _) = slice.selector
-        {
-            group.offsets.insert(line, slice.start_char);
+        if slice.start_char > 0 {
+            group.offsets.insert(index, slice.start_char);
         }
         group.items.push((index, slice.selector));
     }

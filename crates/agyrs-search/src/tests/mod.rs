@@ -10,6 +10,8 @@ mod paging;
 mod paths_encoding_and_omitted;
 mod proptest_invariants;
 mod search_and_parse;
+#[path = "../../../../tests/spill_env.rs"]
+pub(super) mod spill_env;
 mod structural;
 mod symbol;
 

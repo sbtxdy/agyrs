@@ -1,9 +1,8 @@
 //! Tests for `type: "fuzzy"` validation, cold/warm index parity, and `batch_search` result spilling.
 
-use super::TempWorkspace;
+use super::{TempWorkspace, spill_env};
 use crate::parse::parse_single_query;
 use crate::{FuzzyFileSearch, QUERY_KEYS, run_batch_search};
-use agyrs_core::paths::resolve_plugin_data_dir;
 use agyrs_core::workspace::WorkspaceEngine;
 use agyrs_core::{NoopAstAnalyzer, ToolRuntimeConfig};
 use serde_json::{Value, json};
@@ -314,7 +313,7 @@ async fn spill_and_result_limit_preserve_both_continuations() {
         json!({"queries":[{"type":"text", "pattern":"query_marker", "max_results":40}],"max_chars":500}),
         &workspace.root, config, Arc::new(NoopAstAnalyzer),
     ).await;
-    if resolve_plugin_data_dir().is_some() {
+    if spill_env::available() {
         let _cleanup = SpillFileGuard(extract_spill_path(&out.text));
         let meta = out.structured_content.expect("spill and result cursors");
         assert_eq!(meta["cursor"]["tool"], "read_slices", "{meta}");
@@ -373,7 +372,7 @@ async fn batch_search_spills_oversized_results_and_respects_budget() {
     );
 
     let out = agyrs_core::budget::clamp_tool_output_to_wire_bytes(out, cfg.inline_max_bytes);
-    if resolve_plugin_data_dir().is_some() {
+    if spill_env::available() {
         assert!(
             out.text.contains("[full output spilled ("),
             "expected spill footer in:\n{}",
@@ -405,7 +404,7 @@ async fn batch_search_spills_oversized_results_and_respects_budget() {
 
 #[tokio::test]
 async fn tiny_budget_spills_query_cursors_without_losing_replay_or_source_binding() {
-    if resolve_plugin_data_dir().is_none() {
+    if !spill_env::available() {
         return;
     }
     let ws = TempWorkspace::new("spill-multi-page");
@@ -511,7 +510,7 @@ async fn ast_long_query_spills_whole_rows_and_replays_in_a_tiny_budget() {
             );
             let meta = output.structured_content.unwrap();
             assert_eq!(meta["scan_complete"], true, "{meta}");
-            if resolve_plugin_data_dir().is_none() {
+            if !spill_env::available() {
                 break;
             }
             assert_eq!(meta["cursor"]["tool"], "read_slices", "{meta}");
@@ -578,7 +577,7 @@ async fn batch_search_spill_respects_explicit_max_chars_and_preserves_truncated_
         out.text
     );
 
-    if resolve_plugin_data_dir().is_some() {
+    if spill_env::available() {
         let spilled_path = extract_spill_path(&out.text).expect("extract spilled path");
         let _cleanup = SpillFileGuard(Some(spilled_path));
         assert!(

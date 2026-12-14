@@ -210,7 +210,7 @@ pub(crate) fn validate_base_and_staged_spec(
 pub(super) fn remaining_timeout_ms(deadline: Instant, cap_ms: u64) -> u64 {
     let rem = deadline.saturating_duration_since(Instant::now());
     let ms = u64::try_from(rem.as_millis()).unwrap_or(cap_ms);
-    ms.min(cap_ms).max(100)
+    ms.min(cap_ms).max(1)
 }
 
 pub(super) async fn run_git(
@@ -674,6 +674,9 @@ pub(super) async fn fetch_git_blob(
     spec: &str,
     deadline: Instant,
 ) -> Result<Option<String>, String> {
+    if Instant::now() >= deadline {
+        return Err("git show skipped: diff_impact deadline exceeded".into());
+    }
     let args = ["show", "--no-ext-diff", "--no-textconv", spec];
     let out = exec_hardened_git_raw_async(
         &args,

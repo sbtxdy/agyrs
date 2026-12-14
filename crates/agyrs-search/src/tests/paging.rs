@@ -1,4 +1,4 @@
-use super::TempWorkspace;
+use super::{TempWorkspace, spill_env};
 use crate::run_batch_search;
 use agyrs_core::workspace::WorkspaceEngine;
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
@@ -144,10 +144,14 @@ async fn text_and_regex_page_context_across_files_without_repeating_hits() {
             "{}",
             second.text
         );
-        assert!(!second.text.contains("hit2") && !second.text.contains("hit5"));
+        assert!(
+            !second.text.contains("hit2") && second.text.contains("3- hit5"),
+            "{}",
+            second.text
+        );
         let last = search(&workspace, next(second, 4), false).await;
         assert!(
-            last.text.contains("hit5") && !last.text.contains("hit4"),
+            last.text.contains("3: hit5") && last.text.contains("2- hit4"),
             "{}",
             last.text
         );
@@ -383,7 +387,7 @@ async fn spilled_paginated_output_places_text_cursor_before_spill_footer() {
         out.text.len(),
         out.text
     );
-    if agyrs_core::paths::resolve_plugin_data_dir().is_some() {
+    if spill_env::available() {
         let spill_path = out
             .text
             .find("[full output spilled (")

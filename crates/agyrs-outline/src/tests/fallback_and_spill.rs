@@ -4,7 +4,8 @@ use super::{TempWorkspace, block_on};
 use crate::{parse_read_slices_from_json, run_quick_outline, run_read_slices};
 use agyrs_core::ToolRuntimeConfig;
 use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
-use agyrs_core::paths::resolve_plugin_data_dir;
+#[path = "../../../../tests/spill_env.rs"]
+mod spill_env;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -313,7 +314,7 @@ fn read_slices_spills_truncated_output_with_full_content() {
         cfg.inline_max_bytes
     );
 
-    if resolve_plugin_data_dir().is_some() {
+    if spill_env::available() {
         assert!(out.text.contains("[full output spilled ("), "{}", out.text);
         let spilled_path = extract_spill_path(&out.text).expect("spill path");
         let _cleanup = SpillFileGuard(Some(spilled_path.clone()));
@@ -373,7 +374,7 @@ fn quick_outline_spills_when_truncated_or_signature_degraded() {
         dir_out.text
     );
 
-    if resolve_plugin_data_dir().is_some() {
+    if spill_env::available() {
         assert!(
             file_out.text.contains("[full output spilled ("),
             "{}",

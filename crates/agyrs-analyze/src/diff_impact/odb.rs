@@ -282,8 +282,12 @@ pub(super) fn try_git_state_fingerprint(repo_root: &Path, extra_refs: &[&str]) -
 fn try_load_blobs_via_odb(
     repo_root: &Path,
     requests: &[BlobFetchRequest],
+    deadline: Instant,
 ) -> Vec<Option<Result<Option<String>, String>>> {
     let mut out: Vec<Option<Result<Option<String>, String>>> = vec![None; requests.len()];
+    if Instant::now() >= deadline {
+        return out;
+    }
     let Some(first_oid) = requests.iter().find_map(|r| r.oid_hex.as_deref()) else {
         return out;
     };
@@ -313,6 +317,9 @@ fn try_load_blobs_via_odb(
         .map_init(
             || (store.to_cache_arc(), Vec::<u8>::with_capacity(64 * 1024)),
             |(handle, buf), req| {
+                if Instant::now() >= deadline {
+                    return None;
+                }
                 let oid_hex = req.oid_hex.as_deref()?;
                 let oid = gix_hash::ObjectId::from_hex(oid_hex.as_bytes()).ok()?;
                 buf.clear();
@@ -362,10 +369,10 @@ pub(super) async fn batch_cat_file(
     specs: &[&str],
     deadline: Instant,
     max_blob_bytes: usize,
-    retain_text: impl FnMut(&str) -> bool,
+    retain_text: impl FnMut(usize, &str) -> bool,
 ) -> Vec<Option<Result<Option<String>, String>>> {
-    if specs.is_empty() {
-        return Vec::new();
+    if specs.is_empty() || Instant::now() >= deadline {
+        return vec![None; specs.len()];
     }
     let cmd = hardened_git_command(repo_root, &["cat-file", "--batch"]);
     let timeout_ms = remaining_timeout_ms(deadline, GIT_SHOW_TIMEOUT_MS.saturating_mul(2));
@@ -377,7 +384,7 @@ async fn run_batch_cat_file_cmd(
     specs: &[&str],
     timeout_ms: u64,
     max_blob_bytes: usize,
-    mut retain_text: impl FnMut(&str) -> bool,
+    mut retain_text: impl FnMut(usize, &str) -> bool,
 ) -> Vec<Option<Result<Option<String>, String>>> {
     let mut out: Vec<Option<Result<Option<String>, String>>> = vec![None; specs.len()];
     if specs.is_empty() {
@@ -453,7 +460,7 @@ async fn run_batch_cat_file_cmd(
             reader.read_exact(&mut nl).await?;
             let decoded =
                 map_decoded_text(decode_text_vec(blob, spec, RequestedEncoding::Auto, false));
-            out[idx] = Some(decoded.map(|text| text.filter(|value| retain_text(value))));
+            out[idx] = Some(decoded.map(|text| text.filter(|value| retain_text(idx, value))));
         }
         Ok::<bool, std::io::Error>(completed_all)
     })
@@ -500,14 +507,23 @@ pub(super) async fn batch_load_git_blobs(
     if requests.is_empty() {
         return Vec::new();
     }
+    if Instant::now() >= deadline {
+        return vec![
+            Err("git blob lookup skipped: diff_impact deadline exceeded".into());
+            requests.len()
+        ];
+    }
 
     let root_owned = repo_root.to_path_buf();
     let reqs_arc = Arc::new(requests);
     let reqs_for_odb = Arc::clone(&reqs_arc);
-    let mut resolved =
-        tokio::task::spawn_blocking(move || try_load_blobs_via_odb(&root_owned, &reqs_for_odb))
-            .await
-            .unwrap_or_else(|_| vec![None; reqs_arc.len()]);
+    let read = tokio::task::spawn_blocking(move || {
+        try_load_blobs_via_odb(&root_owned, &reqs_for_odb, deadline)
+    });
+    let mut resolved = match tokio::time::timeout_at(deadline.into(), read).await {
+        Ok(Ok(results)) => results,
+        _ => vec![None; reqs_arc.len()],
+    };
 
     let unresolved_indices: Vec<usize> = resolved
         .iter()
@@ -521,7 +537,7 @@ pub(super) async fn batch_load_git_blobs(
             .map(|&idx| reqs_arc[idx].spec.as_str())
             .collect();
         let batch_out =
-            batch_cat_file(repo_root, &specs, deadline, MAX_AST_FILE_BYTES, |_| true).await;
+            batch_cat_file(repo_root, &specs, deadline, MAX_AST_FILE_BYTES, |_, _| true).await;
         for (slot_pos, &orig_idx) in unresolved_indices.iter().enumerate() {
             if let Some(res) = batch_out[slot_pos].clone() {
                 resolved[orig_idx] = Some(res);
@@ -761,6 +777,16 @@ mod tests {
             .unwrap();
         assert!(out.status.success());
         let oid = String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        let expired = batch_load_git_blobs(
+            dir.path(),
+            vec![BlobFetchRequest {
+                spec: "HEAD:original.txt".into(),
+                oid_hex: Some(oid.clone()),
+            }],
+            Instant::now(),
+        )
+        .await;
+        assert!(matches!(&expired[0], Err(message) if message.contains("deadline")));
         run_git_sync(
             dir.path(),
             &["replace", "HEAD:original.txt", "HEAD:substitute.txt"],
@@ -786,6 +812,23 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn expired_batch_does_not_issue_per_object_git_show() {
+        let requests = (0..64)
+            .map(|i| BlobFetchRequest {
+                spec: format!("HEAD:unavailable-{i}"),
+                oid_hex: None,
+            })
+            .collect();
+        let blobs = batch_load_git_blobs(Path::new("."), requests, Instant::now()).await;
+        assert_eq!(blobs.len(), 64);
+        assert!(
+            blobs
+                .iter()
+                .all(|result| matches!(result, Err(msg) if msg.contains("deadline")))
+        );
+    }
+
+    #[tokio::test]
     async fn batch_cat_file_kills_stalled_child_without_stdin_pipe_deadlock() {
         let specs_owned: Vec<String> = (0..2500)
             .map(|i| format!("HEAD:src/module_{i:04}/some_long_path_entry.rs"))
@@ -802,7 +845,7 @@ mod tests {
 
         let started = Instant::now();
         let out =
-            run_batch_cat_file_cmd(stalled_cmd, &specs, 120, MAX_AST_FILE_BYTES, |_| true).await;
+            run_batch_cat_file_cmd(stalled_cmd, &specs, 120, MAX_AST_FILE_BYTES, |_, _| true).await;
         assert_eq!(out.len(), specs.len());
         assert!(out.iter().all(Option::is_none));
         assert!(

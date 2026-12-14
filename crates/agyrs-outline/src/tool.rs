@@ -8,7 +8,7 @@ use agyrs_core::encoding::{
 use agyrs_core::lang::detect_file_lang;
 use agyrs_core::paths::{extract_common_base_dir, validate_existing_dir};
 use agyrs_core::rayon_bridge::spawn_rayon;
-use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+use agyrs_core::workspace::{FileChangeStamp, FileFingerprint, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, OutlineSymbol, ToolOutput, ToolRuntimeConfig};
 use rayon::prelude::*;
 use serde_json::Value;
@@ -151,83 +151,37 @@ fn load_file_target(
     rel_display: String,
     from_dir: bool,
     pre_fp: Option<FileFingerprint>,
-    pre_ram: Option<Arc<str>>,
+    pre_ram: Option<(FileChangeStamp, Arc<str>)>,
     pre_canon: Option<PathBuf>,
     opts: &OutlineExecutionOpts,
 ) -> LoadedTarget {
     let analyzer = TreeSitterAstAnalyzer;
     let supported = analyzer.is_supported_path(&abs_path);
 
-    // Directory targets hydrated from a freshly-synced WorkspaceEngine already carry verified
-    // fingerprints and canonical paths, avoiding 200x redundant sync + metadata + canonicalize calls.
-    let _repo_lease = if pre_fp.is_some() {
-        None
-    } else {
-        opts.workspace_engine
-            .and_then(|engine| engine.sync_tracked_path(&abs_path))
-    };
-    let mut cached_fp: Option<FileFingerprint> = None;
-    let cached_hit = if opts.encoding == RequestedEncoding::Auto
-        && supported
-        && let Some(engine) = opts.workspace_engine
-    {
-        let fp_opt = if let Some(fp) = pre_fp {
-            (fp.len <= MAX_OUTLINE_FILE_BYTES).then_some(fp)
-        } else {
-            std::fs::metadata(&abs_path)
-                .ok()
-                .filter(|m| m.is_file() && m.len() <= MAX_OUTLINE_FILE_BYTES)
-                .map(|m| FileFingerprint::from_metadata(&m))
-        };
-        if let Some(fp) = fp_opt {
-            cached_fp = Some(fp);
-            if let Some(ref canon) = pre_canon {
-                engine.ast_cache().get_outline_canonical(canon, fp)
-            } else {
-                engine.ast_cache().get_outline(&abs_path, fp)
-            }
-        } else {
-            None
+    // Directory expansion only snapshots RAM under the catalog lock. Verify the
+    // snapshot here, after releasing that lock and before consulting the AST.
+    let engine = opts
+        .workspace_engine
+        .filter(|_| opts.encoding == RequestedEncoding::Auto && supported);
+    let cached = pre_fp.zip(pre_ram).or_else(|| {
+        if pre_fp.is_some() {
+            return None;
         }
-    } else {
-        None
-    };
-
-    let (normalized_arc, symbols_arc): (Arc<str>, Arc<[OutlineSymbol]>) = if let Some(hit) =
-        cached_hit
+        let repo = engine?.sync_tracked_path(&abs_path)?;
+        let state = repo.read_state();
+        let file = state.files.get(state.lookup_abs_idx(&abs_path)?)?;
+        Some((file.fingerprint, (file.stamp, file.text.clone()?)))
+    });
+    let (source_arc, handle_fp): (Arc<str>, _) = if let Some((fp, (stamp, ram))) = cached
+        && engine.is_some()
+        && fp.len <= MAX_OUTLINE_FILE_BYTES
+        && FileChangeStamp::for_path(&abs_path, fp) == Some(stamp)
     {
-        (hit.source_text, hit.symbols)
-    } else if opts.encoding == RequestedEncoding::Auto
-        && supported
-        && let Some(ram) = pre_ram
-        && ram.len() as u64 <= MAX_OUTLINE_FILE_BYTES
-    {
-        let source_arc: Arc<str> = match normalize_crlf_cow(&ram) {
+        let text = match normalize_crlf_cow(&ram) {
             Cow::Borrowed(_) => ram,
             Cow::Owned(s) => Arc::from(s),
         };
-        let symbols: Arc<[OutlineSymbol]> =
-            Arc::from(analyzer.extract_symbols_from_str(&abs_path, &source_arc));
-        if let Some(fp) = cached_fp
-            && let Some(engine) = opts.workspace_engine
-        {
-            if let Some(ref canon) = pre_canon {
-                engine.ast_cache().put_outline_canonical(
-                    canon,
-                    fp,
-                    Arc::clone(&source_arc),
-                    Arc::clone(&symbols),
-                );
-            } else {
-                engine.ast_cache().put_outline(
-                    &abs_path,
-                    fp,
-                    Arc::clone(&source_arc),
-                    Arc::clone(&symbols),
-                );
-            }
-        }
-        (source_arc, symbols)
+        (text, fp)
     } else {
         let (decoded, handle_fp) = match read_text_file_bounded_auto_gb_with_meta(
             &abs_path,
@@ -297,11 +251,21 @@ fn load_file_target(
             };
         }
 
+        (Arc::from(normalized_str), handle_fp)
+    };
+    let cache_hit = engine.and_then(|engine| {
+        if let Some(ref canon) = pre_canon {
+            engine.ast_cache().get_outline_canonical(canon, handle_fp)
+        } else {
+            engine.ast_cache().get_outline(&abs_path, handle_fp)
+        }
+    });
+    let symbols_arc = if let Some(hit) = cache_hit.filter(|hit| hit.source_text == source_arc) {
+        hit.symbols
+    } else {
         let symbols: Arc<[OutlineSymbol]> =
-            Arc::from(analyzer.extract_symbols_from_str(&abs_path, &normalized_str));
-        let source_arc: Arc<str> = Arc::from(normalized_str);
-        if opts.encoding == RequestedEncoding::Auto
-            && let Some(engine) = opts.workspace_engine
+            Arc::from(analyzer.extract_symbols_from_str(&abs_path, &source_arc));
+        if let Some(engine) = engine
             && FileFingerprint::from_path(&abs_path) == Some(handle_fp)
         {
             if let Some(ref canon) = pre_canon {
@@ -320,9 +284,9 @@ fn load_file_target(
                 );
             }
         }
-        (source_arc, symbols)
+        symbols
     };
-
+    let normalized_arc = source_arc;
     let line_count = count_source_lines(&normalized_arc);
     let total_detected = count_symbols(&symbols_arc);
     LoadedTarget::Parsed(ParsedFileData {

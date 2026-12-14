@@ -357,6 +357,42 @@ fn parse_resume_slice(text: &str) -> Value {
 }
 
 #[test]
+fn adjacent_and_overlapping_continuations_keep_independent_unicode_offsets() {
+    let ws = TempWorkspace::new("read-offsets");
+    let source = "first\n甲乙丙丁\nlast\n";
+    ws.write("a", source);
+    let rev = content_rev(source);
+    let slice = |offset| {
+        json!({"path":"a", "start_line":2, "end_line":2,
+        "start_char":offset, "expected_rev":rev})
+    };
+    let mixed = read(
+        &ws,
+        json!({"slices":[
+            {"path":"a", "start_line":1, "end_line":3}, slice(2), {"path":"a", "start_line":3, "end_line":3}
+        ]}),
+    );
+    assert_eq!(mixed.text.matches("3:last").count(), 1, "{}", mixed.text);
+    assert!(mixed.text.contains("2:丙丁"), "{}", mixed.text);
+    for end in [1, 3] {
+        let first = json!({"path":"a", "start_line":1, "end_line":end});
+        let out = read(&ws, json!({"slices":[first, slice(1), slice(3)]}));
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            out.text.contains("2:乙丙丁") && out.text.contains("2:丁"),
+            "{}",
+            out.text
+        );
+        let err = read(&ws, json!({"slices":[first, slice(5), slice(1)]}));
+        assert!(
+            err.is_error && err.text.contains("start_char outside line"),
+            "{}",
+            err.text
+        );
+    }
+}
+
+#[test]
 fn mixed_ranges_merge_gap_lines_and_keep_original_priority() {
     let ws = TempWorkspace::new("read-mixed");
     ws.write(

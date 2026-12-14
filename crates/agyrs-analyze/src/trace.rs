@@ -227,7 +227,7 @@ impl Graph {
                         })
                 })
                 .unwrap_or_else(|| Arc::new(ImportResolver::build(&root, known)));
-            contexts.push((cache, resolver));
+            contexts.push((root, cache, resolver));
             if files.len() == MAX_FILES && graph.partial {
                 break;
             }
@@ -238,7 +238,7 @@ impl Graph {
         let mut reexports = HashMap::<_, HashMap<_, _>>::new();
         for (path, index, family) in files {
             check()?;
-            let root = &roots[index];
+            let (root, cache, resolver) = &contexts[index];
             let path = canonicalize_best_effort(&path);
             let Some(relative) = rel_posix_under(root, &path) else {
                 graph.partial = true;
@@ -254,7 +254,6 @@ impl Graph {
                 break;
             }
             let revision = content_rev(&source);
-            let (cache, resolver) = &contexts[index];
             let parsed = if let Some(hit) = cache
                 .as_ref()
                 .and_then(|cache| cache.calls.lock().get(&relative, &revision))

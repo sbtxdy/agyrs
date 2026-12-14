@@ -92,6 +92,14 @@ impl<'a> PowerShellTargets<'a> {
         }
     }
 
+    pub(super) fn may_match(&self, raw: &str) -> bool {
+        !self.names.is_empty()
+            && self
+                .pattern
+                .as_ref()
+                .is_none_or(|pattern| pattern.is_match(raw))
+    }
+
     pub(super) fn scan(
         &self,
         rel: &str,
@@ -100,12 +108,7 @@ impl<'a> PowerShellTargets<'a> {
         resolver: Option<&ImportResolver>,
         incomplete: &AtomicBool,
     ) -> Option<Vec<(usize, CallerHit)>> {
-        if self.names.is_empty()
-            || self
-                .pattern
-                .as_ref()
-                .is_some_and(|pattern| !pattern.is_match(raw))
-        {
+        if !self.may_match(raw) {
             return None;
         }
         let text = normalize_crlf_cow(raw);

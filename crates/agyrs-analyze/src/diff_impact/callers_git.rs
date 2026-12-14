@@ -1,10 +1,11 @@
 //! Enumerate caller candidates from the same Git tree or index used by the diff.
 
 use super::callers::{CallerSource, CallerTarget, MAX_CALLER_FILE_BYTES, MAX_CALLER_SCAN_FILES};
+use super::callers_filter::PowerShellTargets;
 use super::git::{ContentSource, GIT_DIFF_TIMEOUT_MS, git_ok, remaining_timeout_ms, run_git};
 use super::odb::batch_cat_file;
 use agyrs_core::AstAnalyzer;
-use agyrs_core::lang::is_code_file_for_callers;
+use agyrs_core::lang::{FileLang, detect_file_lang, is_code_file_for_callers};
 use agyrs_core::paths::DEFAULT_IGNORE_DIRS;
 use std::path::Path;
 use std::time::Instant;
@@ -81,6 +82,7 @@ pub(super) async fn load_revision_callers(
     }
     let oids: Vec<_> = entries.iter().map(|&(_, oid)| oid).collect();
     let literals: Vec<_> = targets.iter().map(CallerTarget::trigger_literal).collect();
+    let powershell = PowerShellTargets::new(targets);
     let mut remaining = MAX_RETAINED_TEXT;
     // Read at most one file body at a time from cat-file, retaining only possible matches.
     let texts = batch_cat_file(
@@ -88,8 +90,14 @@ pub(super) async fn load_revision_callers(
         &oids,
         deadline,
         MAX_CALLER_FILE_BYTES as usize,
-        |text| {
-            if !literals.iter().any(|lit| text.contains(lit)) {
+        |index, text| {
+            let relevant =
+                if detect_file_lang(Path::new(entries[index].0)) == Some(FileLang::PowerShell) {
+                    powershell.may_match(text)
+                } else {
+                    literals.iter().any(|lit| text.contains(lit))
+                };
+            if !relevant {
                 return false;
             }
             if let Some(left) = remaining.checked_sub(text.len()) {

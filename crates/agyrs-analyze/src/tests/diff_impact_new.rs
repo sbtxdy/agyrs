@@ -6,6 +6,42 @@ use serde_json::json;
 use std::sync::Arc;
 
 #[tokio::test]
+async fn historical_and_staged_powershell_callers_ignore_command_case() {
+    let dir = TempDirGuard::new("powershell-endpoint");
+    run_git_sync(dir.path(), &["init"]);
+    for (version, command) in ["Read-Data", "Read-Result", "Read-Final"]
+        .iter()
+        .enumerate()
+    {
+        dir.write(
+            "api.psm1",
+            &format!("function {command} {{ return {version} }}\n"),
+        );
+        dir.write("run.ps1", "Import-Module .\\api.psm1\nREAD-data; READ-result\nWrite-Output READ-data READ-result\n");
+        run_git_sync(dir.path(), &["add", "."]);
+        if version < 2 {
+            run_git_sync(dir.path(), &["commit", "-m", "update"]);
+        }
+    }
+    dir.write("run.ps1", "Write-Output 'unrelated'\n");
+    for query in [json!({"base":"HEAD~1..HEAD"}), json!({"staged":true})] {
+        let out = run_diff_impact(
+            query,
+            dir.path(),
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert!(
+            !out.is_error && out.text.contains("run.ps1:2"),
+            "{}",
+            out.text
+        );
+        assert!(!out.text.contains("run.ps1:3"), "{}", out.text);
+    }
+}
+
+#[tokio::test]
 async fn historical_and_staged_callers_follow_the_diff_endpoint() {
     let dir = TempDirGuard::new("caller-endpoint");
     run_git_sync(dir.path(), &["init"]);

@@ -177,9 +177,20 @@ impl ResultPage {
                     .filter(|line| line.is_match)
                     .nth(skip)
                     .map_or(usize::MAX, |line| line.line_number);
-                file.lines.retain(|line| {
-                    line.line_number >= first
-                        || (!line.is_match && first - line.line_number <= query.context_lines)
+                file.lines.retain_mut(|line| {
+                    if line.line_number >= first {
+                        return true;
+                    }
+                    if first - line.line_number > query.context_lines {
+                        return false;
+                    }
+                    if line.is_match {
+                        *line = super::types::SearchLine::context(
+                            line.line_number,
+                            std::mem::take(&mut line.text),
+                        );
+                    }
+                    true
                 });
                 file.count -= skip;
                 skip = 0;

@@ -2,7 +2,8 @@
 
 use super::{TempDirGuard, run_git_sync};
 use crate::run_analyze;
-use agyrs_core::paths::resolve_plugin_data_dir;
+#[path = "../../../../tests/spill_env.rs"]
+mod spill_env;
 use agyrs_core::{AstAnalyzer, ToolRuntimeConfig};
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::json;
@@ -203,7 +204,7 @@ async fn spilled_analysis_collects_once_and_resumes_at_first_unseen_line() {
         "{}",
         result.text
     );
-    if resolve_plugin_data_dir().is_some() {
+    if spill_env::available() {
         let path = extract_spill_path(&result.text).expect("spill path");
         let _cleanup = SpillFileGuard(Some(path.clone()));
         let full = std::fs::read_to_string(path).unwrap();
@@ -1270,7 +1271,7 @@ async fn run_analyze_spills_oversized_result_and_respects_smaller_user_max_chars
         spill_cfg.inline_max_bytes
     );
 
-    if resolve_plugin_data_dir().is_some() {
+    if spill_env::available() {
         assert!(out.text.contains("[full output spilled ("), "{}", out.text);
         let spilled_path = extract_spill_path(&out.text).expect("extract spill path");
         let _cleanup = SpillFileGuard(Some(spilled_path.clone()));
