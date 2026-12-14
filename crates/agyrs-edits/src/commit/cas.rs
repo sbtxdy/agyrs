@@ -29,6 +29,7 @@ pub(crate) struct LockBoundaryPolicy<'a> {
 pub(crate) struct CasVerificationResult {
     pub(crate) fresh_plans: Vec<PlannedWrite>,
     pub(crate) stale_count: usize,
+    pub(crate) stale_paths: Vec<PathBuf>,
     pub(crate) errors: Vec<String>,
 }
 
@@ -248,10 +249,15 @@ where
     let mut errors = Vec::new();
     let mut seen_errors = HashSet::new();
     let mut stale_count = 0usize;
+    let mut stale_paths = Vec::new();
 
     for (i, plan) in plans.into_iter().enumerate() {
         if failed_indices.contains(&i) {
             stale_count += 1;
+            if let Some(target) = plan.rename_target_path() {
+                stale_paths.push(target.to_owned());
+            }
+            stale_paths.push(plan.write_target_path);
             if let Some(msg) = error_by_index.remove(&i)
                 && seen_errors.insert(msg.clone())
             {
@@ -265,6 +271,7 @@ where
     CasVerificationResult {
         fresh_plans,
         stale_count,
+        stale_paths,
         errors,
     }
 }

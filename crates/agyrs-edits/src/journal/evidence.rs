@@ -59,8 +59,7 @@ pub struct CheckpointEvidence {
 
 impl Session {
     pub(super) fn store_proof(&mut self, label: &str, anchor: u64, bytes: &[u8]) -> String {
-        self.proofs.retain(|proof| proof.label != label);
-        if !self.pending.is_empty() {
+        if !self.pending.lock().is_empty() {
             return "unavailable (pending transaction)".into();
         }
         if bytes.is_empty() {
@@ -75,12 +74,11 @@ impl Session {
         if !self.persistent && !cfg!(test) {
             return "unavailable (temporary session)".into();
         }
-        let slot = if self.proofs.len() >= MAX_PROOFS {
-            self.proofs[0].slot
-        } else {
-            (0..MAX_PROOFS as u8)
-                .find(|slot| self.proofs.iter().all(|proof| proof.slot != *slot))
-                .unwrap_or_default()
+        // One staging slot keeps the previous inventory intact until meta.json commits.
+        let Some(slot) =
+            (0..=MAX_PROOFS as u8).find(|slot| self.proofs.iter().all(|proof| proof.slot != *slot))
+        else {
+            return "unavailable (no free inventory slot)".into();
         };
         let proof = MarkProof {
             label: label.to_owned(),
@@ -112,6 +110,7 @@ impl Session {
                 status.push_str(" (tracked paths excluded)");
             }
         }
+        self.proofs.retain(|proof| proof.label != label);
         if self.proofs.len() >= MAX_PROOFS {
             let evicted = self.proofs.remove(0);
             status.push_str(&format!(" (limit {MAX_PROOFS}, evicted inventory for {} at t{:03}, rollback anchor independent)", evicted.label, evicted.anchor));
@@ -142,7 +141,7 @@ impl Session {
     ) -> Result<CheckpointEvidence, String> {
         let anchor = self.resolve(root, target)?;
         let (timestamp, baseline) = self.load_proof(target, anchor).unzip();
-        let mut partial = !self.pending.is_empty();
+        let mut partial = !self.pending.lock().is_empty();
         let mut previous = anchor;
         let mut events = Vec::new();
         let relative = |path: &Path| {
@@ -228,8 +227,6 @@ pub fn read_checkpoint_evidence<T>(
     let session_id = registry::resolve_session_id(&root, session_id);
     let scope = registry::resolve_scope(&root, Some(&session_id));
     let verify_session = include_verification.then_some(session_id.as_str());
-    let pending =
-        registry::peek_session(&scope, |session| session.pending.clone()).unwrap_or_default();
     let Some(mut dir) = resolve_plugin_data_dir() else {
         let (latest, mut evidence) = registry::peek_session(&scope, |session| {
             session
@@ -259,7 +256,7 @@ pub fn read_checkpoint_evidence<T>(
         .map_err(|_| "Checkpoint is busy; retry after the edit completes")?;
     let mut session =
         Session::persistent_unopened(&dir, storage::configured_checkpoint_max_bytes());
-    session.pending = pending;
+    *session.pending.lock() = registry::pending_snapshot(&scope);
     session
         .load_records_locked(true)
         .map_err(|error| error.to_string())?;
@@ -267,8 +264,7 @@ pub fn read_checkpoint_evidence<T>(
     drop(lock);
     let current = observe(&root);
     let stable = File::open(dir.join("tx.lock")).is_ok_and(|lock| {
-        lock.try_lock_shared().is_ok()
-            && fs::read(dir.join("meta.json")).is_ok_and(|bytes| bytes == session.last_meta_bytes)
+        lock.try_lock_shared().is_ok() && matches!(session.persistent_changed_locked(), Ok(false))
     });
     evidence.partial |= !stable;
     Ok((evidence, current))

@@ -45,6 +45,10 @@ fn select_patch_candidate(
     if candidates.is_empty() {
         return SelectOutcome::NotFound;
     }
+    // On rebase an anchor can veto a unique hit, never disambiguate duplicates.
+    if stale && candidates.len() > 1 {
+        return SelectOutcome::Ambiguous(candidates);
+    }
     if let Some(scopes) = scopes {
         let in_scope: Vec<PatchCandidate> = candidates
             .iter()
@@ -333,7 +337,7 @@ pub(crate) fn match_patch(ctx: &HunkMatchContext<'_>, stale: bool) -> PatchMatch
         .expect("match_patch called without patch_anchor");
     let line_count = get_content_line_count(ctx.normalized_content, ctx.line_starts);
 
-    let scopes = if !stale && !anchor.context_anchors.is_empty() {
+    let scopes = if !anchor.context_anchors.is_empty() && (!stale || anchor.anchors_required) {
         match resolve_anchor_scopes(
             ctx.normalized_content,
             ctx.line_starts,

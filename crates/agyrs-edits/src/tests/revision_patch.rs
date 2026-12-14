@@ -319,53 +319,93 @@ async fn partial_receipt_identifies_committed_and_failed_requests() {
 
 #[tokio::test]
 async fn receipt_revisions_survive_wire_clipping_and_feed_strict_rev() {
+    for budget in [1024, 2048, 9800] {
+        check_receipt_revisions(budget).await;
+    }
+}
+
+async fn check_receipt_revisions(budget: usize) {
     let dir = TestDir::new("receipt-clipping");
-    let edits: Vec<_> = (0..12)
-        .map(|index| json!({"path":format!("{index:02}-{}.txt", "a".repeat(56)), "create":"original"}))
+    let mut edits: Vec<_> = (0..12)
+        .rev()
+        .map(|index| json!({"path":format!("{index:02}-{}.txt", "a".repeat(56)), "create":format!("original-{index}")}))
         .collect();
-    let config = agyrs_core::ToolRuntimeConfig::with_inline_max_bytes(1024);
-    let out = run_apply_edits(json!({"edits":edits}), dir.path(), config).await;
-    assert!(!out.is_error, "{}", out.text);
-    let wire = agyrs_core::budget::clamp_tool_output_to_wire_bytes(out, 1024);
-    let state = wire.structured_content.expect("wire status");
-    assert_eq!(state["write"], "applied");
-    assert_eq!(state["rollback"], "not_run");
-    assert_eq!(state["verify"], "not_run");
-    assert_eq!(state["tests"], "not_run");
-    assert_eq!(state["syntax"], "not_run");
-    assert!(state.get("revisions_by_index").is_some());
-    let mut next = Vec::new();
-    for (index, edit) in edits.iter().enumerate() {
-        let path = edit["path"].as_str().expect("path");
-        let rev = state["revisions"]
-            .get(path)
-            .unwrap_or(&state["revisions_by_index"][index.to_string()]);
-        assert_eq!(rev, &content_rev("original"));
-        next.push(json!({"path":path,"expected_rev":rev,"target":"original","replacement":"next"}));
+    let config = agyrs_core::ToolRuntimeConfig::with_inline_max_bytes(budget);
+    for step in 0..3 {
+        let partial = step == 2;
+        if partial {
+            edits[4]["target"] = "missing".into();
+        }
+        let out = run_apply_edits(
+            json!({"edits":edits, "strict_rev":step > 0, "best_effort":partial}),
+            dir.path(),
+            config,
+        )
+        .await;
+        assert_eq!(out.is_error, partial, "{}", out.text);
+        let wire = agyrs_core::budget::clamp_tool_output_to_wire_bytes(out, budget);
+        let state = wire.structured_content.expect("wire status");
+        if partial {
+            assert_eq!(state["write"], "partial");
+            assert_eq!(state["failed_edit_indices"], json!([4]));
+            let mut applied: Vec<usize> =
+                serde_json::from_value(state["applied_edit_indices"].clone()).unwrap();
+            applied.sort_unstable();
+            assert_eq!(
+                applied,
+                (0..12).filter(|&index| index != 4).collect::<Vec<_>>()
+            );
+        } else {
+            assert_eq!(state["write"], "applied");
+            for field in ["rollback", "verify", "tests", "syntax"] {
+                assert_eq!(state[field], "not_run");
+            }
+            if budget == 1024 {
+                assert!(state.get("revisions_by_index").is_some());
+            }
+        }
+        let mut returned = 0;
+        for (index, edit) in edits.iter_mut().enumerate() {
+            let path = edit["path"].as_str().unwrap();
+            let text = fs::read_to_string(dir.path().join(path)).unwrap();
+            let by_path = state["revisions"].get(path);
+            let by_index = state["revisions_by_index"].get(index.to_string());
+            if partial && index == 4 {
+                assert!(by_path.is_none() && by_index.is_none());
+                assert_eq!(edit["expected_rev"], content_rev(&text));
+                continue;
+            }
+            assert_eq!(
+                text,
+                edit.get("create")
+                    .unwrap_or(&edit["replacement"])
+                    .as_str()
+                    .unwrap()
+            );
+            for rev in by_path.into_iter().chain(by_index) {
+                assert_eq!(
+                    rev,
+                    &content_rev(&text),
+                    "{path}, step {step}, budget {budget}"
+                );
+                returned += 1;
+            }
+            if !partial {
+                let rev = by_path
+                    .or(by_index)
+                    .expect("strict update needs a revision");
+                *edit = json!({"path":path,"expected_rev":rev,"target":text,"replacement":format!("step-{step}-{index}")});
+            }
+        }
+        let omitted = state["revisions_omitted"].as_u64().unwrap_or_default() as usize;
+        assert_eq!(
+            returned + omitted,
+            edits.len() - usize::from(partial),
+            "{state}"
+        );
+        assert!(returned > 0);
+        edits.rotate_left(5);
     }
-    let out = run_apply_edits(
-        json!({"edits":next, "strict_rev":true}),
-        dir.path(),
-        default_cfg(),
-    )
-    .await;
-    assert!(!out.is_error, "{}", out.text);
-    next[0]["target"] = "missing".into();
-    for entry in next.iter_mut().skip(1) {
-        entry["target"] = "next".into();
-        entry["replacement"] = "final".into();
-    }
-    let partial = run_apply_edits(
-        json!({"edits":next, "best_effort":true}),
-        dir.path(),
-        config,
-    )
-    .await;
-    let wire = agyrs_core::budget::clamp_tool_output_to_wire_bytes(partial, 1024);
-    let state = wire.structured_content.expect("partial wire status");
-    assert_eq!(state["write"], "partial");
-    assert_eq!(state["failed_edit_indices"], json!([0]));
-    assert_eq!(state["applied_edit_indices"].as_array().unwrap().len(), 11);
 }
 
 #[tokio::test]
@@ -431,6 +471,64 @@ async fn stale_patch_requires_unique_context_across_section_moves() {
                 &format!("[primary]{eol}timeout=60"),
             );
             assert_eq!(fs::read(&path).unwrap(), expected.as_bytes());
+        }
+    }
+}
+
+#[tokio::test]
+async fn stale_patch_requires_the_unique_body_to_remain_inside_explicit_anchors() {
+    let dir = TestDir::new("stale-patch-anchor");
+    for (file, anchor, block, old) in [
+        (
+            "cfg.ini",
+            "[primary]",
+            "[primary]\ntimeout=30\n",
+            "timeout=30",
+        ),
+        ("doc.md", "## primary", "## primary\nold\n", "old"),
+        (
+            "lib.rs",
+            "fn primary()",
+            "fn primary() {\n    old();\n}\n",
+            "    old();",
+        ),
+        (
+            "demo.c",
+            "void primary()",
+            "void primary()\n{\n    old();\n}\n",
+            "    old();",
+        ),
+    ] {
+        let other = block.replace("primary", "secondary");
+        let path = dir.path().join(file);
+        for eol in ["\n", "\r\n"] {
+            let original = format!("{block}{other}").replace('\n', eol);
+            let edit = json!({"path":file, "expected_rev":content_rev(&original),
+                "patch":format!("@@ {anchor}\n-{old}\n+updated\n")});
+            for changed in [
+                block.replace(old, "manual"),
+                block.replace("primary", "renamed").replace(old, "manual"),
+            ] {
+                for before in [format!("{changed}{other}"), format!("{other}{changed}")] {
+                    let before = before.replace('\n', eol);
+                    fs::write(&path, &before).unwrap();
+                    let rejected = apply(&dir, edit.clone()).await;
+                    assert!(
+                        rejected.is_error && rejected.text.contains("anchor"),
+                        "{}",
+                        rejected.text
+                    );
+                    assert_eq!(fs::read(&path).unwrap(), before.as_bytes());
+                }
+            }
+            let moved = format!("{}{block}", other.replace(old, "manual")).replace('\n', eol);
+            fs::write(&path, &moved).unwrap();
+            let applied = apply(&dir, edit).await;
+            assert!(!applied.is_error, "{}", applied.text);
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                moved.replace(old, "updated")
+            );
         }
     }
 }

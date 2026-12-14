@@ -464,6 +464,26 @@ async fn run_transaction(
         },
         conflicts,
     );
+    if !errors.is_empty()
+        && let Some(engine) = workspace_engine
+    {
+        // A rejected CAS can be the first evidence of an external write, before
+        // the watcher delivers its event. Refresh only failed revision-guarded inputs.
+        let planned: std::collections::HashSet<_> = plans
+            .iter()
+            .flat_map(|plan| plan.request_indices.iter().copied())
+            .collect();
+        let paths: Vec<_> = batch
+            .all_entries
+            .iter()
+            .filter(|entry| {
+                entry.expected_rev.is_some()
+                    && !entry.request_indices.iter().any(|i| planned.contains(i))
+            })
+            .map(|entry| entry.write_target_path.clone())
+            .collect();
+        engine.invalidate_paths(&paths);
+    }
     if !errors.is_empty() && (!batch.best_effort || plans.is_empty()) {
         return format_abort_result(&errors, batch.best_effort, max_bytes);
     }
@@ -633,6 +653,11 @@ async fn run_transaction(
         };
         let cancel_bg = services.cancel.cloned();
         let phase2_outcome = tokio::task::spawn_blocking(move || {
+            // Declare before the locks so even an early abort invalidates only after unlock.
+            let mut stale = workspace_engine.map(|engine| MutationNotice {
+                engine,
+                paths: Vec::new(),
+            });
             let _guard = commit_guard;
             let _file_locks = match acquire_for_plans_cancellable(&active_plans, cancel_bg.as_ref())
             {
@@ -645,8 +670,12 @@ async fn run_transaction(
                 }
             };
 
+            let mut check = verify_plans_unchanged_on_disk(active_plans, &conflicts_bg);
+            if let Some(notice) = &mut stale {
+                notice.paths = std::mem::take(&mut check.stale_paths);
+            }
             let active_plans = apply_lock_check(
-                verify_plans_unchanged_on_disk(active_plans, &conflicts_bg),
+                check,
                 best_effort,
                 max_bytes,
                 &mut errors,

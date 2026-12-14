@@ -36,7 +36,8 @@ impl Session {
 
     pub(in crate::journal) fn load_records_locked(&mut self, read_only: bool) -> io::Result<()> {
         let meta_path = self.dir.join("meta.json");
-        let (meta_opt, raw_meta_bytes) = match fs::read(&meta_path) {
+        let (meta_opt, raw_meta_bytes) = match super::retry_windows_sharing(|| fs::read(&meta_path))
+        {
             Ok(bytes) => match serde_json::from_slice::<SessionMeta>(&bytes) {
                 Ok(meta) if meta.version == SESSION_META_VERSION => (Some(meta), Some(bytes)),
                 _ => (None, None),
@@ -87,6 +88,27 @@ impl Session {
         };
 
         let mut safe_floor = orig_floor;
+        if !read_only && latest > orig_floor {
+            let mut covered: Vec<u64> = tx_files
+                .iter()
+                .map(|(id, _)| *id)
+                .chain(discarded.iter().copied())
+                .filter(|&id| id > orig_floor && id <= latest)
+                .collect();
+            covered.sort_unstable();
+            covered.dedup();
+            let mut expected = latest;
+            for &id in covered.iter().rev() {
+                if id == expected {
+                    expected -= 1;
+                } else {
+                    break;
+                }
+            }
+            if expected > orig_floor {
+                safe_floor = safe_floor.max(expected);
+            }
+        }
         let mut candidate_records: Vec<Record> = Vec::new();
         let mut verified_blobs: HashMap<String, Option<usize>> = HashMap::new();
         let mut broken_or_expired: Vec<(PathBuf, Option<Record>)> = Vec::new();
@@ -235,6 +257,7 @@ impl Session {
         self.labels = labels;
         self.proofs = proofs;
         self.pending
+            .lock()
             .retain(|id| self.records.iter().any(|r| r.id == *id));
         if read_only {
             self.last_meta_bytes = raw_meta_bytes.unwrap_or_default();

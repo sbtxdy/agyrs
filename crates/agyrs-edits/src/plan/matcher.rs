@@ -209,6 +209,7 @@ pub(crate) fn match_trailing_ws_fallback(
         |hit| tw_mapped.map_span(hit, hit + tw_target.len(), leading_blank, trailing_blank);
     // Whitespace can differ on an earlier line even when the last line is exact.
     let starts_ident = tw_target.chars().next().is_some_and(is_ident_char);
+    let ends_ident = tw_target.chars().next_back().is_some_and(is_ident_char);
     let is_valid_hit = |hit: usize| -> bool {
         if leading_blank && hit > 0 && tw_mapped.norm.as_bytes()[hit - 1] != b'\n' {
             return false;
@@ -221,7 +222,16 @@ pub(crate) fn match_trailing_ws_fallback(
         {
             return false;
         }
-        !target_trimmed_end || tw_mapped.ends_at_line_end(hit + tw_target.len())
+        let end = hit + tw_target.len();
+        if ends_ident
+            && tw_mapped.norm[end..]
+                .chars()
+                .next()
+                .is_some_and(is_ident_char)
+        {
+            return false;
+        }
+        !target_trimmed_end || tw_mapped.ends_at_line_end(end)
     };
     let next_char_step = |pos: usize| -> usize {
         tw_mapped.norm[pos..]

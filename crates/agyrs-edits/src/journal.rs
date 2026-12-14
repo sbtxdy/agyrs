@@ -69,11 +69,15 @@ struct Session {
     blobs: HashMap<String, (usize, usize)>,
     pending_deletions: BTreeMap<String, usize>,
     discarded: BTreeSet<u64>,
-    pending: BTreeSet<u64>,
+    pending: PendingVerifications,
     labels: BTreeMap<(PathBuf, String), u64>,
     proofs: Vec<evidence::MarkProof>,
     last_meta_bytes: Vec<u8>,
 }
+
+// Process-local only. A verifier can finish (or be cancelled) without taking
+// the session or transaction locks, even when another process owns tx.lock.
+type PendingVerifications = std::sync::Arc<parking_lot::Mutex<BTreeSet<u64>>>;
 
 impl Drop for Session {
     fn drop(&mut self) {
@@ -215,7 +219,7 @@ impl Session {
             .collect();
         for expired_id in expired_ids {
             self.remove_record_no_meta(expired_id);
-            self.pending.remove(&expired_id);
+            self.pending.lock().remove(&expired_id);
         }
     }
 

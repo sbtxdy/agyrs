@@ -3299,7 +3299,7 @@ async fn checkpoint_mark_skips_pending_tx_and_discard_leaves_no_dangling_label()
     let t2 = session
         .record(&canon_ws, &[mk_create("b.txt", b"bbb")], &[], &[])
         .expect("record t2");
-    session.pending.insert(t2);
+    session.pending.lock().insert(t2);
 
     let skipped_msg =
         mark_label_in_session(&mut session, &canon_ws, Some("while_t2_pending".into()))
@@ -3309,12 +3309,12 @@ async fn checkpoint_mark_skips_pending_tx_and_discard_leaves_no_dangling_label()
     assert_eq!(session.resolve(&canon_ws, "while_t2_pending"), Ok(t1));
 
     // When all transactions for this workspace are pending, mark falls back to `floor` (t000).
-    session.pending.insert(t1);
+    session.pending.lock().insert(t1);
     let floor_msg = mark_label_in_session(&mut session, &canon_ws, Some("all_pending".into()))
         .expect("mark falls back to floor when all tx pending");
     assert!(floor_msg.starts_with("Marked all_pending at t000 "));
     assert_eq!(session.resolve(&canon_ws, "all_pending"), Ok(0));
-    session.pending.remove(&t1);
+    session.pending.lock().remove(&t1);
 
     // Discarding `t2` via `remove_record` must remove any label pointing to `t2` without disturbing earlier labels.
     session
@@ -3322,7 +3322,7 @@ async fn checkpoint_mark_skips_pending_tx_and_discard_leaves_no_dangling_label()
         .insert((canon_ws.clone(), "dangling_t2".into()), t2);
     session.remove_record(t2);
     assert!(!session.records.iter().any(|r| r.id == t2));
-    assert!(!session.pending.contains(&t2));
+    assert!(!session.pending.lock().contains(&t2));
     assert!(
         !session
             .labels
@@ -3690,6 +3690,68 @@ fn ttl_sweep_protects_reopened_session_between_transactions() {
     sweep();
     assert!(!session.exists(), "last close must allow expiry");
     assert!(open().records.is_empty());
+}
+
+#[test]
+fn checkpoint_metadata_failure_preserves_history_and_does_not_publish_failed_marks() {
+    let dir = TestDir::new("checkpoint-meta-failure");
+    let ws = dir.path().join("ws");
+    fs::create_dir(&ws).unwrap();
+    let store = dir.path().join("ckpt/ws/session");
+    let open = || Session::open_persistent_in(&store, &ws, 64 * 1024).unwrap();
+    let mut writer = open();
+    let mut plan = PlannedWrite::new_write(ws.join("data"), "data".into(), false);
+    plan.new_bytes = b"first".to_vec();
+    writer
+        .record(&ws, std::slice::from_ref(&plan), &[], &[])
+        .unwrap();
+    let labels = ["saved", "second-mark", "third-mark", "fourth-mark"];
+    for label in labels {
+        let receipt = actions::mark_with_proof(
+            &mut writer,
+            &ws,
+            Some(label.into()),
+            label.as_bytes().to_vec(),
+        )
+        .unwrap();
+        assert!(receipt.contains("inventory=stored"), "{receipt}");
+    }
+    let mut peer = open();
+    assert!(!peer.persistent_changed_locked().unwrap());
+    let meta = store.join("meta.json");
+    let original = store.join("saved-meta.json");
+    fs::rename(&meta, &original).unwrap();
+    fs::create_dir(&meta).unwrap();
+    assert!(
+        actions::mark_with_proof(
+            &mut writer,
+            &ws,
+            Some("retry".into()),
+            b"staged inventory".to_vec(),
+        )
+        .is_err()
+    );
+    assert!(writer.resolve(&ws, "retry").is_err());
+    plan.new_bytes = b"second".to_vec();
+    assert_eq!(writer.record(&ws, &[plan], &[], &[]).unwrap(), 2);
+    assert_eq!(writer.resolve(&ws, "saved"), Ok(1));
+    fs::remove_dir(&meta).unwrap();
+    fs::rename(&original, &meta).unwrap();
+    assert!(
+        peer.persistent_changed_locked().unwrap(),
+        "unchanged metadata hides a new durable transaction"
+    );
+    peer.sync_persistent_locked().unwrap();
+    assert_eq!(peer.records.len(), 2);
+    assert_eq!(peer.resolve(&ws, "saved"), Ok(1));
+    assert!(peer.resolve(&ws, "retry").is_err());
+    let reopened = open();
+    for label in labels {
+        assert_eq!(reopened.load_proof(label, 1).unwrap().1, label.as_bytes());
+    }
+    writer.sync_persistent_locked().unwrap();
+    mark_label_in_session(&mut writer, &ws, Some("retry".into())).unwrap();
+    assert_eq!(open().resolve(&ws, "retry"), Ok(2));
 }
 
 #[tokio::test]
@@ -4410,4 +4472,68 @@ fn ephemeral_external_hook_reuses_pre_blob_without_already_exists_or_history_los
             .is_err(),
         "mismatched existing blob in ephemeral session must fail instead of silently reusing"
     );
+}
+
+#[test]
+fn reload_advances_floor_across_missing_evicted_record_when_meta_lags() {
+    let dir = TestDir::new("reload-lagging-meta-gap");
+    let root = dir.path().join("workspace");
+    fs::create_dir_all(&root).expect("mkdir ws");
+    let canon_root = agyrs_core::paths::canonicalize_best_effort(&root);
+    let store = dir.path().join("private/session");
+
+    let file_a = canon_root.join("a.txt");
+    let file_b = canon_root.join("b.txt");
+    fs::write(&file_a, b"a0\n").expect("seed a");
+    fs::write(&file_b, b"b0\n").expect("seed b");
+
+    let mut session = Session::open_persistent_in(&store, &canon_root, 128 * 1024).expect("open");
+    mark_label_in_session(&mut session, &canon_root, Some("start".into())).expect("mark start");
+
+    let mut p1 = PlannedWrite::new_write(file_a.clone(), "a.txt".into(), false);
+    p1.source = crate::types::DiskSnapshot::regular(b"a0\n".to_vec(), None);
+    p1.new_bytes = b"a1\n".to_vec();
+    fs::write(&file_a, &p1.new_bytes).expect("write a1");
+    assert_eq!(
+        session.record(&canon_root, &[p1], &[], &[]).expect("t001"),
+        1
+    );
+
+    // Snapshot meta.json at floor=0, latest=1, labels={"start": 0} before quota eviction.
+    let stale_meta = fs::read(store.join("meta.json")).expect("read stale meta");
+
+    let mut p2 = PlannedWrite::new_write(file_b.clone(), "b.txt".into(), false);
+    p2.source = crate::types::DiskSnapshot::regular(b"b0\n".to_vec(), None);
+    p2.new_bytes = b"b1\n".to_vec();
+    fs::write(&file_b, &p2.new_bytes).expect("write b1");
+    assert_eq!(
+        session.record(&canon_root, &[p2], &[], &[]).expect("t002"),
+        2
+    );
+
+    // Simulate quota eviction deleting t001.json followed by a failed meta.json rewrite.
+    fs::remove_file(store.join("t001.json")).expect("evict t001");
+    fs::write(store.join("meta.json"), &stale_meta).expect("restore lagging meta");
+
+    let reopened = Session::open_persistent_in(&store, &canon_root, 128 * 1024).expect("reopen");
+    assert_eq!(reopened.floor, 1, "missing evicted t001 must advance floor");
+    assert_eq!(reopened.latest, 2);
+    assert_eq!(reopened.records.len(), 1);
+    assert_eq!(reopened.records[0].id, 2);
+    assert!(
+        reopened.resolve(&canon_root, "start").is_err(),
+        "expired pre-eviction label must not resurrect"
+    );
+    assert!(
+        reopened.resolve(&canon_root, "t000").is_err(),
+        "targets behind missing t001 must stay unreachable"
+    );
+    assert_eq!(reopened.resolve(&canon_root, "t001"), Ok(1));
+
+    // Persisted meta.json must also reflect the repaired floor.
+    let persisted: Value =
+        serde_json::from_slice(&fs::read(store.join("meta.json")).expect("repaired meta"))
+            .expect("json");
+    assert_eq!(persisted["floor"], 1);
+    assert_eq!(persisted["latest"], 2);
 }

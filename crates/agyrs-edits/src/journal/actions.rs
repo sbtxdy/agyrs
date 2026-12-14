@@ -33,7 +33,7 @@ impl AutoMark {
             let exists = session
                 .labels
                 .contains_key(&(root.to_owned(), FIRST_WRITE.into()));
-            Ok((!exists && session.pending.is_empty()).then_some(session.latest))
+            Ok((!exists && session.pending.lock().is_empty()).then_some(session.latest))
         })?;
         let inventory = starting_tx
             .and(capture)
@@ -57,7 +57,8 @@ impl AutoMark {
                 }
                 return Ok(format!("existing {FIRST_WRITE} at t{id:03}"));
             }
-            let consistent = self.starting_tx == Some(session.latest) && session.pending.is_empty();
+            let consistent =
+                self.starting_tx == Some(session.latest) && session.pending.lock().is_empty();
             let inventory = if consistent {
                 self.inventory
             } else {
@@ -126,7 +127,7 @@ pub(super) fn mark_label_in_session(
     mark_with_proof(s, canon_root, label, Vec::new())
 }
 
-fn mark_with_proof(
+pub(super) fn mark_with_proof(
     s: &mut Session,
     canon_root: &Path,
     label: Option<String>,
@@ -155,11 +156,16 @@ fn mark_with_proof(
         .records
         .iter()
         .rev()
-        .find(|r| r.root == canon_root && !s.pending.contains(&r.id))
+        .find(|r| r.root == canon_root && !s.pending.lock().contains(&r.id))
         .map_or(s.floor, |r| r.id.max(s.floor));
-    s.labels.insert(key, id);
+    let previous_proofs = s.proofs.clone();
+    s.labels.insert(key.clone(), id);
     let inventory = s.store_proof(&label, id, &evidence);
-    s.write_meta_locked().map_err(|e| e.to_string())?;
+    if let Err(err) = s.write_meta_locked() {
+        s.labels.remove(&key);
+        s.proofs = previous_proofs;
+        return Err(err.to_string());
+    }
     Ok(format!(
         "Marked {label} at t{id:03} [rollback=retained, inventory={inventory}]"
     ))
@@ -355,7 +361,7 @@ impl Request {
             && let Some(capture) = capture
         {
             starting_tx = registry::with_session_for_scope(canon_root, explicit_sid, |session| {
-                Ok(session.pending.is_empty().then_some(session.latest))
+                Ok(session.pending.lock().is_empty().then_some(session.latest))
             })?;
             *evidence = capture(canon_root);
         }
@@ -371,7 +377,7 @@ impl Request {
         // waiting on cross-process file locks, reading disk files, or writing commits.
         let prepared = registry::with_session_for_scope(canon_root, explicit_sid, |s| {
             if let PreparedInputs::Mark(_, ref mut evidence) = inputs
-                && (starting_tx != Some(s.latest) || !s.pending.is_empty())
+                && (starting_tx != Some(s.latest) || !s.pending.lock().is_empty())
             {
                 evidence.clear();
             }

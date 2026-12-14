@@ -13,19 +13,13 @@ pub(crate) struct Recorded {
     scope: Option<CheckpointScope>,
     id: Option<u64>,
     pub suffix: String,
-    pending: bool,
+    pending: Option<super::PendingVerifications>,
 }
 
 impl Drop for Recorded {
     fn drop(&mut self) {
-        if self.pending
-            && let Some(id) = self.id
-            && let Some(ref scope) = self.scope
-        {
-            let _ = registry::with_existing_scope(scope, |s| {
-                s.pending.remove(&id);
-                Ok(())
-            });
+        if let (Some(pending), Some(id)) = (&self.pending, self.id) {
+            pending.lock().remove(&id);
         }
     }
 }
@@ -36,7 +30,7 @@ impl Recorded {
             scope: None,
             id: None,
             suffix: String::new(),
-            pending: false,
+            pending: None,
         }
     }
 
@@ -56,13 +50,14 @@ impl Recorded {
             let id = s
                 .record(root, plans, created_dirs, &[])
                 .map_err(|e| e.to_string())?;
-            if pending {
-                s.pending.insert(id);
-            }
             let prev = s.resolve(root, "last")?;
-            Ok((id, prev))
+            let active = pending.then(|| {
+                s.pending.lock().insert(id);
+                std::sync::Arc::clone(&s.pending)
+            });
+            Ok((id, prev, active))
         }) {
-            Ok((id, prev)) => Self {
+            Ok((id, prev, pending)) => Self {
                 scope: Some(scope),
                 id: Some(id),
                 pending,
@@ -71,7 +66,7 @@ impl Recorded {
             Err(err) => Self {
                 scope: None,
                 id: None,
-                pending: false,
+                pending: None,
                 suffix: format!(" [checkpoint unavailable: {err}]"),
             },
         }
@@ -93,22 +88,23 @@ impl Recorded {
             let id = s
                 .record(root, plans, created_dirs, &[])
                 .map_err(|e| e.to_string())?;
-            if pending {
-                s.pending.insert(id);
-            }
+            let pending_set = pending.then(|| {
+                s.pending.lock().insert(id);
+                std::sync::Arc::clone(&s.pending)
+            });
             let prev = s.resolve(root, "last")?;
-            Ok((id, prev))
+            Ok((id, prev, pending_set))
         }) {
-            Ok((id, prev)) => Self {
+            Ok((id, prev, pending_set)) => Self {
                 scope: None,
                 id: Some(id),
-                pending,
+                pending: pending_set,
                 suffix: format!(" [tx: t{id:03}] [prev: t{prev:03}]"),
             },
             Err(err) => Self {
                 scope: None,
                 id: None,
-                pending: false,
+                pending: None,
                 suffix: format!(" [checkpoint unavailable: {err}]"),
             },
         }

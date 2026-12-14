@@ -304,10 +304,14 @@ fn resolve_tx_store_dir() -> Option<PathBuf> {
 
 fn is_session_dir_expired(session_dir: &Path, dir_meta: &fs::Metadata, ttl: Duration) -> bool {
     let meta_path = session_dir.join("meta.json");
-    if let Ok(bytes) = fs::read(&meta_path)
-        && let Ok(meta) = serde_json::from_slice::<SessionMeta>(&bytes)
-    {
-        return now_ms().saturating_sub(meta.updated_at_ms) > ttl.as_millis();
+    match retry_windows_sharing(|| fs::read(&meta_path)) {
+        Ok(bytes) => {
+            if let Ok(meta) = serde_json::from_slice::<SessionMeta>(&bytes) {
+                return now_ms().saturating_sub(meta.updated_at_ms) > ttl.as_millis();
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return false,
     }
     dir_meta
         .modified()
@@ -440,7 +444,7 @@ pub(super) fn write_atomic_file(dir: &Path, target_name: &str, bytes: &[u8]) -> 
         return Err(err);
     }
     drop(file);
-    if let Err(err) = fs::rename(&tmp, dir.join(target_name)) {
+    if let Err(err) = retry_windows_sharing(|| fs::rename(&tmp, dir.join(target_name))) {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
@@ -608,11 +612,15 @@ impl Session {
     }
 
     pub(crate) fn sync_persistent_locked(&mut self) -> io::Result<()> {
-        if !self.persistent {
-            return Ok(());
+        if self.persistent && self.persistent_changed_locked()? {
+            self.reload_from_disk_locked()?;
         }
+        Ok(())
+    }
+
+    pub(super) fn persistent_changed_locked(&self) -> io::Result<bool> {
         let meta_path = self.dir.join("meta.json");
-        let meta_changed = match fs::read(&meta_path) {
+        let meta_changed = match retry_windows_sharing(|| fs::read(&meta_path)) {
             Ok(bytes) => bytes != self.last_meta_bytes,
             Err(err) if err.kind() == io::ErrorKind::NotFound => !self.last_meta_bytes.is_empty(),
             Err(err) => return Err(err),
@@ -621,10 +629,12 @@ impl Session {
             .records
             .back()
             .is_some_and(|r| !self.dir.join(format!("t{:03}.json", r.id)).exists());
-        if meta_changed || missing_tail {
-            self.reload_from_disk_locked()?;
-        }
-        Ok(())
+        // A peer may have committed the next transaction just before a failed
+        // meta.json replacement. Discover its durable index before allocating an id.
+        let next = self
+            .dir
+            .join(format!("t{:03}.json", self.latest.saturating_add(1)));
+        Ok(meta_changed || missing_tail || self.last_meta_bytes.is_empty() || next.try_exists()?)
     }
 
     pub(crate) fn write_blob_if_missing(&self, hash: &str, bytes: &[u8]) -> io::Result<()> {
@@ -704,7 +714,7 @@ impl Session {
             return;
         };
         let record = self.records.remove(pos).expect("record found");
-        self.pending.remove(&id);
+        self.pending.lock().remove(&id);
         if prune_labels {
             self.labels.retain(|_, v| *v != id);
             if id > self.floor && id <= self.latest {
@@ -850,7 +860,11 @@ impl Session {
             *refs += 1;
         }
         self.records.push_back(record);
-        self.write_meta_locked()?;
+        // The index and its blobs are already complete. Reload repairs a lagging
+        // meta.json from the index. Expiring here would delete recoverable history.
+        if self.write_meta_locked().is_err() {
+            self.last_meta_bytes.clear();
+        }
         Ok(())
     }
 }

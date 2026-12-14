@@ -783,6 +783,7 @@ proptest! {
             // Preceded immediately by identifier character at line end -> mid-identifier split must be rejected.
             (format!("{prefixed}{line_ws}{end}"), target.clone()),
             (format!("{prefixed}\n{tail_token}{end}"), format!("{target}\n{tail_token}")),
+            (format!("{ident}\n{tail_token}{mid_word_prefix}{end}"), format!("{target}\n{tail_token}")),
             (format!("{prefixed}\n{line_ws}{end}"), format!("{target}\n\t")),
         ] {
             let line_starts = compute_line_starts(&content);

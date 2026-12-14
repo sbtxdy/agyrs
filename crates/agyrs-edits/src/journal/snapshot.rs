@@ -190,7 +190,7 @@ pub(super) fn since_selected(
             if selected.as_ref().is_some_and(|p| !p.contains(&key)) {
                 continue;
             }
-            if rolling && s.pending.contains(&record.id) {
+            if rolling && s.pending.lock().contains(&record.id) {
                 return Err(format!(
                     "t{:03} is still running inline verify; retry after it finishes",
                     record.id

@@ -19,6 +19,7 @@ pub(crate) struct CheckpointScope {
 
 struct SessionEntry {
     session: Mutex<Session>,
+    pending: super::PendingVerifications,
     persistent: bool,
     has_active: AtomicBool,
 }
@@ -28,6 +29,7 @@ impl SessionEntry {
         let persistent = session.persistent;
         let has_active = AtomicBool::new(session.has_active_entries());
         Self {
+            pending: Arc::clone(&session.pending),
             session: Mutex::new(session),
             persistent,
             has_active,
@@ -167,6 +169,14 @@ fn ready_entry(slot: &Arc<SessionSlot>) -> Option<&Arc<SessionEntry>> {
 
 fn existing_entry(scope: &CheckpointScope) -> Option<Arc<SessionEntry>> {
     SESSIONS.lock().get(scope).and_then(ready_entry).cloned()
+}
+
+// Evidence readers already hold tx.lock. Taking the session mutex here would
+// invert the writer's lock order. Only the short-lived pending lock is needed.
+pub(super) fn pending_snapshot(scope: &CheckpointScope) -> std::collections::BTreeSet<u64> {
+    existing_entry(scope)
+        .map(|entry| entry.pending.lock().clone())
+        .unwrap_or_default()
 }
 
 pub(super) fn peek_session<T>(
