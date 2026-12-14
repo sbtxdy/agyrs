@@ -959,6 +959,53 @@ async fn task_context_falls_back_only_when_full_matches_are_absent() {
 }
 
 #[tokio::test]
+async fn task_context_keeps_unknown_chinese_fragments_around_a_local_match() {
+    let ws = TempDirGuard::new("task-phrase-gaps");
+    ws.write(
+        "src/log.rs",
+        "fn read_page() {}\nfn other() { read_page(); }\n",
+    );
+    ws.write(
+        "src/unrelated.rs",
+        "//! log paging\nfn read_log() {}\nfn page() {}\n",
+    );
+    for query in ["排查日志翻页漏结果", "排查 log paging 漏结果"] {
+        let text = task_query(&ws, query).await;
+        assert!(
+            text.contains(
+                "## Implementation\n[weak match; missing: 排查, 漏结果] src/log.rs:1  read_page"
+            ),
+            "{query}: {text}"
+        );
+        assert!(
+            !text.contains("unrelated.rs:") && !text.contains("other -> read_page"),
+            "{text}"
+        );
+    }
+    ws.write("src/ops.rs", "fn delete_log_page() {}\n");
+    for query in [
+        "排查日志卡住",
+        "排查日志分页超时",
+        "排查日志分页 missingword",
+        "删除日志翻页漏结果",
+        "排查删除日志翻页漏结果",
+    ] {
+        let text = task_query(&ws, query).await;
+        assert!(
+            text.contains("## Implementation\n(no matches)"),
+            "{query}: {text}"
+        );
+    }
+    ws.write("src/better.rs", "fn 排查_log_page() {}\n");
+    let text = task_query(&ws, "排查日志翻页漏结果").await;
+    assert!(
+        text.contains("[weak match; missing: 漏结果] src/better.rs:1")
+            && !text.contains("src/log.rs:"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn task_context_distinguishes_change_intent_from_the_feature_being_changed() {
     let ws = TempDirGuard::new("task-change-intent");
     ws.write(
@@ -1424,8 +1471,13 @@ async fn task_context_zh_en_mixed_paraphrase_and_boundary_contract_matrix() {
             &["src/report_import.rs:"],
         ),
         (
-            &["日志分页", "log paging", "log 分页"],
+            &["日志分页", "日志翻页", "log paging", "log 分页", "log 翻页"],
             "src/log_paging.rs:1",
+            &["src/report_import.rs:"],
+        ),
+        (
+            &["修复日志分页漏结果", "修复日志翻页漏结果"],
+            "[weak match; missing: 漏结果] src/log_paging.rs:1",
             &["src/report_import.rs:"],
         ),
         (

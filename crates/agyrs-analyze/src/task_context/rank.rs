@@ -20,7 +20,7 @@ const ACTIONS: &[(&str, &str)] = &[
     ("清理", "clear|cleanup|evict|sweep"),
     ("监听", "watch|listen"),
     ("去重", "dedup|deduplicate"),
-    ("分页", "page|paging|pagination"),
+    ("分页", "page|paging|pagination|翻页"),
     ("回滚", "rollback|revert|撤回|undo"),
     ("取消", "cancel"),
     ("重命名", "rename"),
@@ -237,6 +237,20 @@ impl Query {
         })
     }
 
+    // Only untranslated Chinese fragments may be missing together. Keep all
+    // dictionary terms and at least two distinct clues on the line or its path.
+    fn allows_phrase_fallback(&self, absent: &[usize]) -> bool {
+        self.change_verb.is_none()
+            && self.terms.len() >= absent.len() + 2
+            && absent.iter().all(|&i| {
+                let label = &self.labels[i];
+                self.terms.patterns()[i] == *label
+                    && label
+                        .chars()
+                        .all(|ch| matches!(ch, '\u{4e00}'..='\u{9fff}'))
+            })
+    }
+
     fn best(&self, path: &str, text: &str) -> Vec<Hit> {
         let group = if path.ends_with(".md") {
             if path.starts_with("specs/")
@@ -270,11 +284,14 @@ impl Query {
             .identifiers
             .as_ref()
             .is_some_and(|re| re.is_match(text));
-        let mut absent = (0..self.terms.len())
-            .filter(|&index| !file_terms.matched(index) && !path_terms.matched(index));
-        let missing = absent.next();
-        if !path_match && !has_identifier && (absent.next().is_some() || !file_terms.matched_any())
-        {
+        if !path_match && !has_identifier && !file_terms.matched_any() {
+            return Vec::new();
+        }
+        let absent: Vec<_> = (0..self.terms.len())
+            .filter(|&index| !file_terms.matched(index) && !path_terms.matched(index))
+            .collect();
+        let fallback = !path_match && !has_identifier && absent.len() > 1;
+        if fallback && (group != Group::Code || !self.allows_phrase_fallback(&absent)) {
             return Vec::new();
         }
         let mut best: [Option<RankedLine<'_>>; 2] = [None, None];
@@ -326,7 +343,7 @@ impl Query {
             let condition =
                 line.starts_with("if ") || line.starts_with("&& ") || line.starts_with("|| ");
             let mut score = coverage * 60 + count * 20 + path_terms.iter().count() * 12;
-            let mut gap = missing;
+            let mut gap = absent.first().copied();
             if !exact && gap.is_none() && coverage < self.terms.len() && group != Group::Rule {
                 let nearby = if self.terms.len() <= 2 || group == Group::Doc {
                     &lines[index.saturating_sub(8)..lines.len().min(index + 16)]
@@ -354,7 +371,15 @@ impl Query {
                     continue;
                 }
             }
-            if !exact
+            if fallback {
+                if test_module
+                    || line.starts_with(['/', '#'])
+                    || line.starts_with("* ")
+                    || coverage + absent.len() != self.terms.len()
+                {
+                    continue;
+                }
+            } else if !exact
                 && let Some(term) = gap
                 && (coverage + 1 != self.terms.len()
                     || self.change_verb.is_some_and(|verb| verb != term)
@@ -405,6 +430,8 @@ impl Query {
                             }))
                     })
                     .collect()
+            } else if fallback {
+                absent.clone()
             } else {
                 gap.into_iter().collect()
             };
@@ -486,6 +513,7 @@ impl Query {
                         .collect::<Vec<_>>()
                         .join(", "),
                     exact: candidate.exact,
+                    fallback,
                     scope: candidate.scope,
                     excerpt: self
                         .excerpt(candidate.source)
@@ -608,6 +636,7 @@ pub(super) struct Hit {
     pub group: Group,
     score: usize,
     pub infer: bool,
+    fallback: bool,
     missing: String,
     exact: bool,
     scope: Vec<usize>,
@@ -668,6 +697,12 @@ pub(super) fn search(context: &mut Context<'_>, files: &[WalkedFile], query: &Qu
         .collect();
     context.incomplete |= results.iter().any(Option::is_none);
     let mut hits: Vec<_> = results.into_iter().flatten().flatten().collect();
+    if hits
+        .iter()
+        .any(|hit| hit.group == Group::Code && !hit.fallback)
+    {
+        hits.retain(|hit| !hit.fallback);
+    }
     if hits.iter().any(|hit| hit.missing.is_empty()) {
         let strong_code = hits
             .iter()
