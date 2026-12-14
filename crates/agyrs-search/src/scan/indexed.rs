@@ -37,11 +37,36 @@ use agyrs_core::workspace::{
     FileFingerprint, IndexedDecodeKind, RepoHandle, TrigramQueryResult, WorkspaceEngine,
 };
 use grep_matcher::Matcher;
+use parking_lot::Mutex;
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+type SharedRevEntry = (Arc<str>, Arc<OnceLock<String>>);
+
+/// Shares normalized `source_rev` computations across concurrent paged queries
+/// inside one indexed batch while keeping each referenced `Arc<str>` alive.
+#[derive(Default)]
+pub(crate) struct SharedIndexedRevs {
+    entries: Mutex<HashMap<usize, SharedRevEntry>>,
+}
+
+impl SharedIndexedRevs {
+    fn cell_for(&self, text: &Arc<str>) -> Arc<OnceLock<String>> {
+        let key = Arc::as_ptr(text) as *const u8 as usize;
+        let mut guard = self.entries.lock();
+        if let Some((kept, cell)) = guard.get(&key)
+            && Arc::ptr_eq(kept, text)
+        {
+            return Arc::clone(cell);
+        }
+        let cell = Arc::new(OnceLock::new());
+        guard.insert(key, (Arc::clone(text), Arc::clone(&cell)));
+        cell
+    }
+}
 
 struct CandidateTarget {
     decode_kind: IndexedDecodeKind,
@@ -60,6 +85,7 @@ pub(crate) struct IndexedTextSearchParams<'a> {
     pub(crate) engine: &'a WorkspaceEngine,
     pub(crate) pre_synced_repo: Option<&'a Arc<RepoHandle>>,
     pub(crate) pre_sub_prefix: Option<&'a str>,
+    pub(crate) shared_revs: Option<&'a SharedIndexedRevs>,
 }
 
 /// Attempts to execute a directory `text` / `regex` query from the live trigram-indexed RAM store.
@@ -76,6 +102,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
         engine,
         pre_synced_repo,
         pre_sub_prefix,
+        shared_revs,
     } = *p;
     if budget.is_cancelled() {
         return Some(Err("Search cancelled.".to_string()));
@@ -376,12 +403,16 @@ pub(crate) fn try_run_indexed_text_or_regex(
                 let (rel, abs) =
                     map_walked_display_path(search_root, rel_prefix_ref, &cand.rel_sub);
                 let target = TargetFile { rel, abs };
+                let shared_rev = (!scan_ctx.probe_files_only
+                    && scan_ctx.query.result_page.is_some())
+                .then(|| shared_revs.map(|revs| revs.cell_for(text)))
+                .flatten();
                 with_pooled_searcher(query.context_lines, query.output_mode, |searcher| {
                     scan_decoded_content(
                         &target,
                         text,
                         Some((cand.fingerprint, text)),
-                        None,
+                        shared_rev.as_deref(),
                         scan_ctx,
                         searcher,
                     )
@@ -621,6 +652,7 @@ mod tests {
             engine: &engine,
             pre_synced_repo: None,
             pre_sub_prefix: None,
+            shared_revs: None,
         })
         .expect("indexed hit")
         .expect("ok");
@@ -641,6 +673,7 @@ mod tests {
             engine: &engine,
             pre_synced_repo: None,
             pre_sub_prefix: None,
+            shared_revs: None,
         })
         .expect("indexed hit")
         .expect("ok");
@@ -673,6 +706,7 @@ mod tests {
                     engine: &engine,
                     pre_synced_repo: Some(&repo),
                     pre_sub_prefix: None,
+                    shared_revs: None,
                 });
                 assert!(res.is_some());
             }

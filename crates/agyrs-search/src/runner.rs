@@ -19,7 +19,7 @@ use crate::scan::git::run_git_query;
 use crate::scan::glob::run_glob_query;
 use crate::scan::glob_filter::parse_glob_filter_for_kind;
 use crate::scan::indexed::{
-    IndexedTextSearchParams, align_indexed_sub_prefix, effective_repo_seed,
+    IndexedTextSearchParams, SharedIndexedRevs, align_indexed_sub_prefix, effective_repo_seed,
     eligible_repo_sub_prefix, eligible_repo_sub_prefix_fast, query_requires_cold_scan,
     try_run_indexed_fuzzy, try_run_indexed_glob, try_run_indexed_text_or_regex,
 };
@@ -294,9 +294,9 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
     }
 }
 
-type IndexedCandidate = (usize, String, SearchQuery, PathBuf, std::fs::Metadata);
+pub(crate) type IndexedCandidate = (usize, String, SearchQuery, PathBuf, std::fs::Metadata);
 
-fn execute_indexed_batch(
+pub(crate) fn execute_indexed_batch(
     candidates: Vec<IndexedCandidate>,
     base_cwd: &Path,
     budget: &QueryBudget,
@@ -419,6 +419,17 @@ fn execute_indexed_batch(
     let mut completed: Vec<(usize, ExecutedQuerySection)> = Vec::new();
     let mut fallbacks: Vec<IndexedCandidate> = Vec::new();
     let remaining_candidates = candidates;
+    let shared_revs = (remaining_candidates
+        .iter()
+        .filter(|(_, _, query, _, _)| {
+            matches!(
+                query.query_type,
+                SearchQueryType::Text | SearchQueryType::Regex
+            ) && query.result_page.is_some()
+        })
+        .count()
+        >= 2)
+        .then(SharedIndexedRevs::default);
 
     enum IndexedOutcome {
         Done(usize, Box<ExecutedQuerySection>),
@@ -485,6 +496,7 @@ fn execute_indexed_batch(
                         engine,
                         pre_synced_repo: pre_repo,
                         pre_sub_prefix: pre_sub,
+                        shared_revs: shared_revs.as_ref(),
                     };
                     if query.query_type == SearchQueryType::Symbol {
                         try_run_indexed_symbol(&params).map(|result| match result {

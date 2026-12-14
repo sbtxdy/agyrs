@@ -82,7 +82,27 @@ const ALIASES: &[(&str, &str)] = &[
     ("构建", "build"),
 ];
 
-const OPTIMIZATION: &str = "优化|加速|optimi[sz](?:e|ation|ing)|performance|fast[ _-]?path";
+const OPTIMIZATION: &str = "优化|加速|性能|optimi[sz](?:e|ation|ing)|performance|fast[ _-]?path";
+
+fn is_optimization_word(word: &str) -> bool {
+    matches!(
+        word,
+        "优化"
+            | "加速"
+            | "性能"
+            | "optimize"
+            | "optimise"
+            | "optimized"
+            | "optimised"
+            | "optimizing"
+            | "optimising"
+            | "optimization"
+            | "optimisation"
+            | "performance"
+            | "accelerate"
+            | "speedup"
+    )
+}
 
 pub(super) struct Query {
     terms: RegexSet,
@@ -191,6 +211,7 @@ impl Query {
                     "问题",
                     "优化",
                     "加速",
+                    "性能",
                 ])
             {
                 if tokenized.contains(phrase) {
@@ -209,39 +230,50 @@ impl Query {
             ) {
                 continue;
             }
-            if matches!(word, "优化" | "加速") {
+            if is_optimization_word(word) {
                 optimization = Some(word);
                 continue;
             }
-            let before = terms.len();
-            for (index, &(phrase, aliases)) in ACTIONS.iter().chain(ALIASES).enumerate() {
-                // Mixed queries can repeat a tool-name component in Chinese.
-                if word == phrase
-                    || (aliases.split('|').any(|term| term == word)
-                        && (index < ACTIONS.len() || scan.contains(phrase)))
-                {
-                    let aliases = if multiple_files && phrase == "文件" {
-                        "files|paths"
-                    } else {
-                        bounded_term_pattern(aliases).unwrap_or(aliases)
+            // Prefer exact phrases, then aliases whose Chinese phrase appears in the query,
+            // so shared English aliases (e.g. evict) collapse into the mentioned action.
+            let matched_entry =
+                ACTIONS
+                    .iter()
+                    .chain(ALIASES)
+                    .enumerate()
+                    .find(|&(_, &(phrase, _))| word == phrase)
+                    .or_else(|| {
+                        ACTIONS.iter().chain(ALIASES).enumerate().find(
+                            |&(_, &(phrase, aliases))| {
+                                scan.contains(phrase) && aliases.split('|').any(|term| term == word)
+                            },
+                        )
+                    })
+                    .or_else(|| {
+                        ACTIONS
+                            .iter()
+                            .enumerate()
+                            .find(|&(_, &(_, aliases))| aliases.split('|').any(|term| term == word))
+                    });
+            if let Some((index, &(phrase, aliases))) = matched_entry {
+                let aliases = if multiple_files && phrase == "文件" {
+                    "files|paths"
+                } else {
+                    bounded_term_pattern(aliases).unwrap_or(aliases)
+                };
+                let pattern = format!("{phrase}|{aliases}");
+                if matches!(phrase, "删除" | "禁用" | "启用") {
+                    change_verb = match change_verb {
+                        ChangeVerb::None => ChangeVerb::One(pattern.clone()),
+                        ChangeVerb::One(prev) if prev == pattern => ChangeVerb::One(prev),
+                        ChangeVerb::One(_) | ChangeVerb::Multiple => ChangeVerb::Multiple,
                     };
-                    let pattern = format!("{phrase}|{aliases}");
-                    if matches!(phrase, "删除" | "禁用" | "启用") {
-                        change_verb = match change_verb {
-                            ChangeVerb::None => ChangeVerb::One(pattern.clone()),
-                            ChangeVerb::One(prev) if prev == pattern => ChangeVerb::One(prev),
-                            ChangeVerb::One(_) | ChangeVerb::Multiple => ChangeVerb::Multiple,
-                        };
-                    }
-                    if index < ACTIONS.len() {
-                        actions.push(pattern.clone());
-                    }
-                    terms.push((pattern, word.to_owned()));
-                    // Shared English aliases (e.g. evict) count as one clue.
-                    break;
                 }
-            }
-            if terms.len() == before {
+                if index < ACTIONS.len() {
+                    actions.push(pattern.clone());
+                }
+                terms.push((pattern, word.to_owned()));
+            } else {
                 let pattern = bounded_term_pattern(word)
                     .map(str::to_owned)
                     .unwrap_or_else(|| regex::escape(word));
@@ -619,6 +651,7 @@ fn bounded_term_pattern(word: &str) -> Option<&'static str> {
     match word {
         "port" => Some(r"(?:^|[^a-z])port|(?-i:Port)"),
         "wait" => Some(r"(?:^|[^a-z])wait|(?-i:Wait)"),
+        "lock" => Some(r"(?:^|[^a-z])lock|(?-i:Lock)"),
         "contention|lock" => Some(r"contention|(?:^|[^a-z])lock|(?-i:Lock)"),
         _ => None,
     }
@@ -894,6 +927,11 @@ mod dictionary_contract_tests {
             ("重用", "reusing"),
             ("优化", "performance"),
             ("加速", "fastPath"),
+            ("性能", "performance"),
+            ("优化性能", "fast_path"),
+            ("性能优化", "optimize_scan"),
+            ("optimize", "fastPath"),
+            ("performance", "optimize_scan"),
             ("并发", "parallel"),
             ("锁竞争", "lock_contention"),
             ("增量", "incremental"),
@@ -907,10 +945,33 @@ mod dictionary_contract_tests {
             let parsed = Query::parse(query).unwrap();
             assert!(parsed.terms.is_match(identifier), "{query}: {identifier}");
         }
-        let locks = Query::parse("锁竞争").unwrap();
-        assert!(locks.terms.is_match("readLock"));
-        assert!(!locks.terms.is_match("clock_block"));
+        for query in ["锁竞争", "lock", "锁竞争 lock"] {
+            let locks = Query::parse(query).unwrap();
+            assert_eq!(locks.terms.len(), 1, "{query}");
+            assert!(locks.terms.is_match("readLock"), "{query}");
+            assert!(locks.terms.is_match("file_locks"), "{query}");
+            assert!(!locks.terms.is_match("clock_block"), "{query}");
+            assert!(
+                !locks.terms.is_match("open_regular_file_nonblocking"),
+                "{query}"
+            );
+            assert!(
+                !locks.terms.is_match("format_file_block_override"),
+                "{query}"
+            );
+        }
         assert_eq!(Query::parse("evict").unwrap().terms.len(), 1);
+        let evict_release = Query::parse("evict 释放 缓存").unwrap();
+        assert_eq!(evict_release.terms.len(), 2);
+        assert_eq!(evict_release.actions.len(), 1);
+        assert_eq!(
+            evict_release.terms.matches("release_cache").iter().count(),
+            2
+        );
+        let evict_clear = Query::parse("evict 清理 缓存").unwrap();
+        assert_eq!(evict_clear.terms.len(), 2);
+        assert_eq!(evict_clear.actions.len(), 1);
+        assert_eq!(evict_clear.terms.matches("clear_cache").iter().count(), 2);
     }
 
     #[test]

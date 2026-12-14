@@ -147,6 +147,94 @@ fn fused_scan_hashes_only_files_with_surviving_paged_hits_once() {
     );
 }
 
+#[test]
+fn indexed_batch_hashes_each_matching_file_once_across_paged_queries() {
+    use crate::ast::AstCaches;
+    use crate::parse::paging::ResultPage;
+    use crate::parse::types::{QueryBudget, TextCost};
+    use crate::parse::{format_query_header, parse_single_query};
+    use crate::runner::execute_indexed_batch;
+    use crate::scan::engine::SOURCE_REV_COMPUTATIONS;
+    use agyrs_core::rev::content_rev;
+
+    let workspace = TempWorkspace::new("indexed-rev");
+    let first = "fn shared_start() {}\r\nfn shared_next() {}\r\n";
+    workspace.write_file("a.rs", first);
+    workspace.write_file("z.rs", "fn shared_last() {}\r\n");
+    workspace.write_file("zz.rs", "// shared_last\r\n");
+    let queries = [
+        json!({"type":"text", "pattern":"shared_", "exclude_comments":true, "max_results":1}),
+        json!({"type":"regex", "pattern":"shared_(start|last)", "exclude_comments":true}),
+        json!({"type":"text", "pattern":"shared_", "output_mode":"summary"}),
+    ];
+    let page_budget = TextCost {
+        chars: 8192,
+        bytes: 8192,
+    };
+    let candidates = queries
+        .into_iter()
+        .enumerate()
+        .map(|(slot_idx, raw)| {
+            let raw = raw.as_object().unwrap();
+            let mut query = parse_single_query(raw).unwrap();
+            ResultPage::prepare(
+                &mut query,
+                raw.clone(),
+                &Default::default(),
+                &workspace.root,
+                page_budget,
+            )
+            .unwrap();
+            (
+                slot_idx,
+                format_query_header(slot_idx, raw),
+                query,
+                workspace.root.clone(),
+                workspace.root.metadata().unwrap(),
+            )
+        })
+        .collect();
+    let engine = WorkspaceEngine::new_default();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let ((mut sections, fallbacks), computations) = pool.install(|| {
+        let out = execute_indexed_batch(
+            candidates,
+            &workspace.root,
+            &QueryBudget::from_timeout_secs(10),
+            &TreeSitterAstAnalyzer,
+            &AstCaches::new(),
+            &engine,
+        );
+        (out, SOURCE_REV_COMPUTATIONS.get())
+    });
+    assert!(
+        fallbacks.is_empty(),
+        "indexed path should serve all queries"
+    );
+    assert_eq!(computations, 2, "one revision each for a.rs and z.rs");
+    sections.sort_by_key(|(idx, _)| *idx);
+    let text = &sections[0].1.content_result.as_ref().unwrap().result;
+    let regex = &sections[1].1.content_result.as_ref().unwrap().result;
+    assert!(text.truncated);
+    assert_eq!(text.files.len(), 1);
+    assert_eq!(text.files[0].file, "a.rs");
+    assert_eq!(
+        text.files[0].source_rev,
+        content_rev(&first.replace("\r\n", "\n"))
+    );
+    assert_eq!(regex.files.len(), 2);
+    assert_eq!(regex.files[0].file, "a.rs");
+    assert_eq!(regex.files[0].source_rev, text.files[0].source_rev);
+    assert_eq!(regex.files[1].file, "z.rs");
+    assert_eq!(
+        regex.files[1].source_rev,
+        content_rev("fn shared_last() {}\n")
+    );
+}
+
 #[tokio::test]
 async fn multi_query_cursors_replay_separately_and_reject_stale_sources() {
     let workspace = TempWorkspace::new("multi-page");

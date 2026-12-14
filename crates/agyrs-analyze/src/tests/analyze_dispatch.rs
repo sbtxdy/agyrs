@@ -488,12 +488,18 @@ async fn task_context_ranks_optimization_hints_without_requiring_them_for_cache_
         "src/shared.rs",
         "pub fn reuse_cache() {}\nfn load() { reuse_cache(); }\n",
     );
+    ws.write(
+        "src/locks.rs",
+        "pub fn query_file_locks() {}\npub fn open_file_nonblocking() {}\n",
+    );
     for query in [
         "优化缓存复用",
         "请帮我加速缓存重用",
         "缓存复用",
+        "缓存复用性能优化",
         "cache reuse",
         "优化 cache reuse",
+        "optimize cache reuse",
     ] {
         let text = task_query(&ws, query).await;
         assert!(
@@ -503,13 +509,28 @@ async fn task_context_ranks_optimization_hints_without_requiring_them_for_cache_
             "{query}: {text}"
         );
     }
-    ws.write("src/speed.rs", "pub fn reuse_cache_fast_path() {}\n");
-    let text = task_query(&ws, "优化缓存复用").await;
+    for query in ["优化性能", "性能优化", "optimize performance"] {
+        let text = task_query(&ws, query).await;
+        assert!(
+            text.contains("## Implementation\nsrc/cache.rs:1  optimize_cache"),
+            "{query}: {text}"
+        );
+    }
+    let lock_text = task_query(&ws, "file lock").await;
     assert!(
-        text.contains("## Implementation\nsrc/speed.rs:1  reuse_cache_fast_path")
-            && text.contains("src/shared.rs:1  reuse_cache"),
-        "{text}"
+        lock_text.contains("## Implementation\nsrc/locks.rs:1  query_file_locks")
+            && !lock_text.contains("open_file_nonblocking"),
+        "{lock_text}"
     );
+    ws.write("src/speed.rs", "pub fn reuse_cache_fast_path() {}\n");
+    for query in ["优化缓存复用", "optimize cache reuse"] {
+        let text = task_query(&ws, query).await;
+        assert!(
+            text.contains("## Implementation\nsrc/speed.rs:1  reuse_cache_fast_path")
+                && text.contains("src/shared.rs:1  reuse_cache"),
+            "{query}: {text}"
+        );
+    }
 }
 
 #[tokio::test]

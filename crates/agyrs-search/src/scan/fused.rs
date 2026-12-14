@@ -549,7 +549,7 @@ pub(crate) fn run_fused_text_group(
                 // Each Rayon worker visits this file's queries serially on one decoded snapshot.
                 let src_arc = OnceCell::new();
                 let active = want_active & !counted;
-                let shared_rev = (active.count_ones() > 1).then(OnceCell::new);
+                let shared_rev = (active.count_ones() > 1).then(OnceLock::new);
                 for_each_bit(active, |q| {
                     let ctx = &scan_ctxs[q];
                     let ram_seed = if !ctx.probe_files_only

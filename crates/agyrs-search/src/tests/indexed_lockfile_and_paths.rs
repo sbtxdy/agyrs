@@ -1315,6 +1315,7 @@ async fn indexed_search_discloses_walk_blind_spots_like_cold_scan() {
         engine,
         pre_synced_repo: Some(&repo),
         pre_sub_prefix: Some(""),
+        shared_revs: None,
     })
     .expect("indexed text hit must serve from hot index")
     .expect("indexed text hit ok");
@@ -1335,6 +1336,7 @@ async fn indexed_search_discloses_walk_blind_spots_like_cold_scan() {
         engine,
         pre_synced_repo: Some(&repo),
         pre_sub_prefix: Some(""),
+        shared_revs: None,
     })
     .expect("indexed text miss must serve from hot index")
     .expect("indexed text miss ok");

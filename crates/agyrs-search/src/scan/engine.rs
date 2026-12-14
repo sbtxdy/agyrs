@@ -25,10 +25,11 @@ use agyrs_core::workspace::FileFingerprint;
 use grep_matcher::Matcher;
 use grep_searcher::Searcher;
 use rayon::prelude::*;
-use std::cell::{OnceCell, RefCell};
+use std::cell::RefCell;
 use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub(crate) const SCAN_BATCH_SIZE: usize = 64;
@@ -291,7 +292,7 @@ pub(crate) fn scan_decoded_content(
     target: &TargetFile,
     content: &str,
     ram_seed: Option<(FileFingerprint, &std::sync::Arc<str>)>,
-    shared_rev: Option<&OnceCell<String>>,
+    shared_rev: Option<&OnceLock<String>>,
     ctx: &ScanContext<'_>,
     searcher: &mut Searcher,
 ) -> FileScanOutcome {
