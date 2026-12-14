@@ -238,6 +238,8 @@ fn binds_powershell_path_parameters_and_checks_every_target_element() {
     let protected = [cwd.join("ro")];
     for command in [
         "Set-Content -Pat:ro/secret.txt 'x'",
+        "Set-Content -Path:a.txt,ro/out 'hi'",
+        "Set-Content -Pat:a.txt, ro/out 'hi'",
         "Remove-Item -Lit:.git/config",
         "Copy-Item -Dest ro/out safe.txt",
         "Set-Content safe.txt,ro/out val",

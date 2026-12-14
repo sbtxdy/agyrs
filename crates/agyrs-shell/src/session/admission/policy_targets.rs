@@ -296,7 +296,7 @@ pub(super) fn check_write_delete_targets(
         }
         // Consume the entire argument even for a non-path -Value or a copy source.
         let inline = inline.filter(|value| !value.is_empty());
-        let values = if inline.is_none() {
+        let values = if inline.is_none() && group.len() == 1 {
             groups.next()
         } else {
             None
@@ -306,7 +306,9 @@ pub(super) fn check_write_delete_targets(
         {
             if let Some(value) = inline {
                 check_protected_target(value, cwd, protected, cmd)?;
-            } else if let Some(values) = values {
+            }
+            check_group(&group[1..])?;
+            if let Some(values) = values {
                 check_group(values)?;
             }
         }
