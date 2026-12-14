@@ -8,7 +8,7 @@ use super::engine::{
     CONTENT_OMITTED_PROBE_MAX_FILES, CONTENT_OMITTED_PROBE_TIMEOUT_MS, FileScanOutcome,
     QueryAccumulator, RawReadResult, SCAN_BATCH_SIZE, ScanContext, TextSearchParams,
     finalize_text_or_regex_section, read_file_bytes_bounded, run_text_or_regex_search,
-    scan_decoded_content, scan_decoded_content_with_seed, with_pooled_searcher,
+    scan_decoded_content, with_pooled_searcher,
 };
 use super::glob_filter::{
     ParsedGlobFilter, build_bare_dir_glob_hint, build_glob_path_mismatch_hint, parse_glob_filter,
@@ -27,6 +27,7 @@ use agyrs_core::AstAnalyzer;
 use agyrs_core::encoding::RequestedEncoding;
 use parking_lot::Mutex;
 use rayon::prelude::*;
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::fs::Metadata;
 use std::path::{Path, PathBuf};
@@ -377,13 +378,6 @@ pub(crate) fn run_fused_text_group(
         filtered_entries.sort_by(|a, b| a.1.rel.cmp(&b.1.rel));
     }
 
-    let mut file_masks: Vec<u32> = Vec::with_capacity(filtered_entries.len());
-    let mut target_files: Vec<TargetFile> = Vec::with_capacity(filtered_entries.len());
-    for (mask, target) in filtered_entries {
-        file_masks.push(mask);
-        target_files.push(target);
-    }
-
     let ast_filters: Vec<Option<AstBatchFilter<'_>>> = active_items
         .iter()
         .map(|item| {
@@ -441,12 +435,7 @@ pub(crate) fn run_fused_text_group(
     let mut probe_deadlines: Vec<Option<Instant>> = vec![None; query_count];
     let mut timed_out_in_chunk = vec![false; query_count];
 
-    let indexed_files: Vec<(&TargetFile, u32)> = target_files
-        .iter()
-        .zip(file_masks.iter().copied())
-        .collect();
-
-    for chunk in indexed_files.chunks(SCAN_BATCH_SIZE) {
+    for chunk in filtered_entries.chunks(SCAN_BATCH_SIZE) {
         if budget.is_cancelled() {
             for acc in &mut accumulators {
                 acc.cancelled = true;
@@ -475,7 +464,7 @@ pub(crate) fn run_fused_text_group(
 
         let chunk_outcomes: Vec<Vec<(usize, bool, FileScanOutcome)>> = chunk
             .par_iter()
-            .map(|(target, file_mask)| {
+            .map(|(file_mask, target)| {
                 let want_active = file_mask & cur_active;
                 let want_probe = file_mask & cur_probe;
                 if (want_active | want_probe) == 0 {
@@ -557,34 +546,34 @@ pub(crate) fn run_fused_text_group(
                     } else {
                         0
                     };
-                let mut src_arc: Option<Arc<str>> = None;
-                for_each_bit(want_active & !counted, |q| {
+                // Each Rayon worker visits this file's queries serially on one decoded snapshot.
+                let src_arc = OnceCell::new();
+                let active = want_active & !counted;
+                let shared_rev = (active.count_ones() > 1).then(OnceCell::new);
+                for_each_bit(active, |q| {
                     let ctx = &scan_ctxs[q];
-                    let outcome = if !ctx.probe_files_only
+                    let ram_seed = if !ctx.probe_files_only
                         && (ctx.ast_filter.is_some() || ctx.query.enclosing)
                         && ctx.ast_analyzer.is_supported_path(&target.abs)
                     {
-                        let arc = src_arc.get_or_insert_with(|| Arc::from(content.as_ref()));
-                        with_pooled_searcher(
-                            ctx.query.context_lines,
-                            ctx.query.output_mode,
-                            |searcher| {
-                                scan_decoded_content_with_seed(
-                                    target,
-                                    &content,
-                                    Some((fp, arc)),
-                                    ctx,
-                                    searcher,
-                                )
-                            },
-                        )
+                        Some((fp, src_arc.get_or_init(|| Arc::from(content.as_ref()))))
                     } else {
-                        with_pooled_searcher(
-                            ctx.query.context_lines,
-                            ctx.query.output_mode,
-                            |searcher| scan_decoded_content(target, &content, ctx, searcher),
-                        )
+                        None
                     };
+                    let outcome = with_pooled_searcher(
+                        ctx.query.context_lines,
+                        ctx.query.output_mode,
+                        |searcher| {
+                            scan_decoded_content(
+                                target,
+                                &content,
+                                ram_seed,
+                                shared_rev.as_ref(),
+                                ctx,
+                                searcher,
+                            )
+                        },
+                    );
                     if !matches!(outcome, FileScanOutcome::NoMatch) {
                         out.push((q, false, outcome));
                     }
@@ -598,7 +587,7 @@ pub(crate) fn run_fused_text_group(
                     let ctx = &probe_ctxs[q];
                     let outcome =
                         with_pooled_searcher(0, OutputMode::FilesWithMatches, |searcher| {
-                            scan_decoded_content(target, &content, ctx, searcher)
+                            scan_decoded_content(target, &content, None, None, ctx, searcher)
                         });
                     if !matches!(outcome, FileScanOutcome::NoMatch) {
                         out.push((q, true, outcome));
@@ -610,7 +599,7 @@ pub(crate) fn run_fused_text_group(
 
         timed_out_in_chunk.fill(false);
 
-        for ((_, file_mask), file_outcomes) in chunk.iter().zip(chunk_outcomes) {
+        for ((file_mask, _), file_outcomes) in chunk.iter().zip(chunk_outcomes) {
             for_each_bit(file_mask & cur_active, |q| filtered_seen[q] += 1);
             let mut probe_allowed = 0u32;
             for_each_bit(file_mask & cur_probe, |q| {

@@ -4,21 +4,18 @@
 
 use super::channel::OutputChannel;
 use super::compact::{capture_stream_pair, coverage_note, fit_summary_to_screen_budget};
-use super::digest_outline::{clip_row, render_text_digest, try_render_outline};
+use super::digest_outline::{Outline, clip_row, parse_outline, render_text_digest};
 use super::encoding::StreamEncoding;
 use super::sanitize::{collapse_bare_cr, has_bare_cr};
-use agyrs_core::budget::{compute_water_fill_budgets, slice_safe_chars, truncate_fence_safe_bytes};
-use serde_json::Value;
-use std::collections::BTreeMap;
+use agyrs_core::budget::{compute_water_fill_budgets, truncate_fence_safe_bytes};
 use std::fmt::Write;
 
-const MAX_JSON_DEPTH: usize = 4;
-const MAX_JSON_KEYS: usize = 12;
-const MAX_JSON_STR_CHARS: usize = 80;
-const MAX_NDJSON_KEY_SCAN: usize = 2_000;
+#[path = "digest_json.rs"]
+mod json;
+
 const MAX_TABLE_COLS: usize = 40;
 
-/// Detected structure class for [`digest_text`].
+/// Detected structure class of the captured stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DigestKind {
     Json,
@@ -40,19 +37,36 @@ pub struct DigestChannelsArgs<'a> {
     pub encoding: Option<StreamEncoding>,
 }
 
-/// Digest raw text into a structured skeleton bounded to `max_bytes` UTF-8 bytes.
+// Only outlines change their structure with the budget. Always clip the original
+// skeleton so retries retain accurate byte counts and fence boundaries.
+enum PreparedDigest {
+    Fixed(String),
+    Outline(Outline),
+}
+
+impl PreparedDigest {
+    fn render(&self, max_bytes: usize) -> String {
+        match self {
+            Self::Fixed(body) => truncate_fence_safe_bytes(body, max_bytes),
+            Self::Outline(outline) => {
+                truncate_fence_safe_bytes(&outline.render(max_bytes), max_bytes)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 pub fn digest_text(raw: &str, max_bytes: usize) -> String {
     classify_and_digest(raw, max_bytes).1
 }
 
-/// Classify `raw` and return both the detected [`DigestKind`] and bounded digest text.
+#[cfg(test)]
 pub fn classify_and_digest(raw: &str, max_bytes: usize) -> (DigestKind, String) {
     if max_bytes == 0 || raw.is_empty() {
         return (DigestKind::Text, String::new());
     }
-    let normalized = normalize_text(raw);
-    let (kind, body) = classify_and_render(&normalized, raw.len(), max_bytes);
-    (kind, truncate_fence_safe_bytes(&body, max_bytes))
+    let (kind, digest) = prepare_digest(raw);
+    (kind, digest.render(max_bytes))
 }
 
 /// Digest captured stdout/stderr channels within `screen_budget`, shrinking iteratively against
@@ -73,13 +87,15 @@ pub fn digest_channels_to_budget(
         return None;
     }
     let coverage = coverage_note(&stdout_raw, &stderr_raw);
+    let stdout = (!stdout_raw.text.is_empty()).then(|| prepare_digest(&stdout_raw.text).1);
+    let stderr = (!stderr_raw.text.is_empty()).then(|| prepare_digest(&stderr_raw.text).1);
     fit_summary_to_screen_budget(
         args.screen_budget,
         &coverage,
         |max_bytes| {
             Some(render_dual_digest(
-                &stdout_raw.text,
-                &stderr_raw.text,
+                stdout.as_ref(),
+                stderr.as_ref(),
                 max_bytes,
             ))
         },
@@ -87,33 +103,34 @@ pub fn digest_channels_to_budget(
     )
 }
 
-fn render_dual_digest(stdout_raw: &str, stderr_raw: &str, max_bytes: usize) -> String {
-    match (stdout_raw.is_empty(), stderr_raw.is_empty()) {
-        (false, true) => digest_text(stdout_raw, max_bytes),
-        (true, false) => format!(
-            "[stderr]\n{}",
-            digest_text(stderr_raw, max_bytes.saturating_sub(9))
-        ),
-        (false, false) => {
+fn render_dual_digest(
+    stdout: Option<&PreparedDigest>,
+    stderr: Option<&PreparedDigest>,
+    max_bytes: usize,
+) -> String {
+    match (stdout, stderr) {
+        (Some(out), None) => out.render(max_bytes),
+        (None, Some(err)) => format!("[stderr]\n{}", err.render(max_bytes.saturating_sub(9))),
+        (Some(out), Some(err)) => {
             const HEADERS: usize = 22; // "[stdout]\n" + "\n\n[stderr]\n"
             let inner = max_bytes.saturating_sub(HEADERS);
-            let full_out = digest_text(stdout_raw, inner);
-            let full_err = digest_text(stderr_raw, inner);
+            let full_out = out.render(inner);
+            let full_err = err.render(inner);
             let alloc = compute_water_fill_budgets(&[full_out.len(), full_err.len()], inner);
             let out_part = if full_out.len() <= alloc[0] {
                 full_out
             } else {
-                digest_text(stdout_raw, alloc[0])
+                out.render(alloc[0])
             };
             let err_part = if full_err.len() <= alloc[1] {
                 full_err
             } else {
-                digest_text(stderr_raw, alloc[1])
+                err.render(alloc[1])
             };
             let combined = format!("[stdout]\n{out_part}\n\n[stderr]\n{err_part}");
             truncate_fence_safe_bytes(&combined, max_bytes)
         }
-        (true, true) => String::new(),
+        (None, None) => String::new(),
     }
 }
 
@@ -126,215 +143,25 @@ fn normalize_text(raw: &str) -> String {
     }
 }
 
-fn classify_and_render(
-    normalized: &str,
-    raw_bytes: usize,
-    max_bytes: usize,
-) -> (DigestKind, String) {
-    let trimmed = normalized.trim();
-    if (trimmed.starts_with('{') || trimmed.starts_with('['))
-        && let Ok(val) = serde_json::from_str::<Value>(trimmed)
-    {
-        return (DigestKind::Json, render_json_digest(&val, raw_bytes));
+fn prepare_digest(raw: &str) -> (DigestKind, PreparedDigest) {
+    let normalized = normalize_text(raw);
+    let raw_bytes = raw.len();
+    if let Some((kind, body)) = json::try_json_digest(&normalized, raw_bytes) {
+        return (kind, PreparedDigest::Fixed(body));
     }
-
     let lines: Vec<&str> = normalized.lines().collect();
-    if let Some(ndjson) = try_render_ndjson(&lines, raw_bytes) {
-        return (DigestKind::Ndjson, ndjson);
-    }
     if let Some(table) = try_render_table(&lines, raw_bytes) {
-        return (DigestKind::Table, table);
+        return (DigestKind::Table, PreparedDigest::Fixed(table));
     }
-    if let Some(outline) = try_render_outline(&lines, raw_bytes, max_bytes) {
-        return (DigestKind::Outline, outline);
+    if let Some(outline) = parse_outline(&lines, raw_bytes) {
+        return (DigestKind::Outline, PreparedDigest::Outline(outline));
     }
-    (DigestKind::Text, render_text_digest(&lines, raw_bytes))
+    let text = render_text_digest(&lines, raw_bytes);
+    (DigestKind::Text, PreparedDigest::Fixed(text))
 }
 
 // ---------------------------------------------------------------------------
-// 1. JSON & NDJSON skeletons
-// ---------------------------------------------------------------------------
-
-fn json_shape_summary(val: &Value) -> String {
-    match val {
-        Value::Object(map) => format!("object ({} keys)", map.len()),
-        Value::Array(items) => format!("array ({} items)", items.len()),
-        Value::String(s) => format!("string ({} chars)", s.chars().count()),
-        Value::Number(n) => format!("number ({n})"),
-        Value::Bool(b) => format!("bool ({b})"),
-        Value::Null => "null".to_string(),
-    }
-}
-
-fn preview_json_str(s: &str) -> String {
-    let escaped = s.replace('\n', "\\n").replace('\r', "\\r");
-    let char_len = escaped.chars().count();
-    if char_len <= MAX_JSON_STR_CHARS {
-        format!("\"{escaped}\"")
-    } else {
-        let head = slice_safe_chars(&escaped, MAX_JSON_STR_CHARS);
-        format!("\"{head}...(len={})\"", s.chars().count())
-    }
-}
-
-fn same_object_shape(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Object(ma), Value::Object(mb)) => {
-            ma.len() == mb.len() && ma.keys().all(|k| mb.contains_key(k))
-        }
-        _ => false,
-    }
-}
-
-fn format_json_skeleton(val: &Value, depth: usize, indent: usize, out: &mut String) {
-    let pad = " ".repeat(indent);
-    match val {
-        Value::Null => out.push_str("null"),
-        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        Value::Number(n) => {
-            let _ = write!(out, "{n}");
-        }
-        Value::String(s) => out.push_str(&preview_json_str(s)),
-        Value::Object(map) if map.is_empty() => out.push_str("{}"),
-        Value::Object(map) if depth >= MAX_JSON_DEPTH => {
-            let _ = write!(out, "{{{} keys}}", map.len());
-        }
-        Value::Object(map) => {
-            out.push_str("{\n");
-            for (idx, (k, v)) in map.iter().take(MAX_JSON_KEYS).enumerate() {
-                if idx > 0 {
-                    out.push_str(",\n");
-                }
-                let _ = write!(out, "{pad}  {k}: ");
-                format_json_skeleton(v, depth + 1, indent + 2, out);
-            }
-            if map.len() > MAX_JSON_KEYS {
-                let _ = write!(
-                    out,
-                    "\n{pad}  ... (+{} more keys)",
-                    map.len() - MAX_JSON_KEYS
-                );
-            }
-            let _ = write!(out, "\n{pad}}}");
-        }
-        Value::Array(items) if items.is_empty() => out.push_str("[]"),
-        Value::Array(items) if depth >= MAX_JSON_DEPTH => {
-            let _ = write!(out, "[{} items]", items.len());
-        }
-        Value::Array(items) => {
-            let _ = writeln!(out, "[ // {} items", items.len());
-            let _ = write!(out, "{pad}  [0]: ");
-            format_json_skeleton(&items[0], depth + 1, indent + 2, out);
-            if items.len() == 2 {
-                out.push_str(",\n");
-                let _ = write!(out, "{pad}  [1]: ");
-                format_json_skeleton(&items[1], depth + 1, indent + 2, out);
-            } else if items.len() > 2 {
-                let show_second = !same_object_shape(&items[0], &items[1]);
-                if show_second {
-                    out.push_str(",\n");
-                    let _ = write!(out, "{pad}  [1]: ");
-                    format_json_skeleton(&items[1], depth + 1, indent + 2, out);
-                }
-                let omitted = items.len() - if show_second { 3 } else { 2 };
-                if omitted > 0 {
-                    let _ = write!(out, "\n{pad}  ... ({omitted} more items)");
-                }
-                out.push('\n');
-                let last_idx = items.len() - 1;
-                let _ = write!(out, "{pad}  [{last_idx}]: ");
-                format_json_skeleton(&items[last_idx], depth + 1, indent + 2, out);
-            }
-            let _ = write!(out, "\n{pad}]");
-        }
-    }
-}
-
-fn render_json_digest(val: &Value, raw_bytes: usize) -> String {
-    let mut out = format!(
-        "[digest: json | {raw_bytes} B | {}]\n",
-        json_shape_summary(val)
-    );
-    format_json_skeleton(val, 0, 0, &mut out);
-    out
-}
-
-fn try_render_ndjson(lines: &[&str], raw_bytes: usize) -> Option<String> {
-    let non_empty: Vec<(usize, &str)> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, line)| {
-            let t = line.trim();
-            (!t.is_empty()).then_some((idx + 1, t))
-        })
-        .collect();
-    if non_empty.len() < 3 {
-        return None;
-    }
-
-    let sample_check = non_empty.iter().take(5);
-    for &(_, line) in sample_check {
-        if !(line.starts_with('{') || line.starts_with('[')) {
-            return None;
-        }
-        let parsed: Value = serde_json::from_str(line).ok()?;
-        if !matches!(parsed, Value::Object(_) | Value::Array(_)) {
-            return None;
-        }
-    }
-
-    let mut key_counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut parsed_count = 0usize;
-    for &(_, line) in non_empty.iter().take(MAX_NDJSON_KEY_SCAN) {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(line) {
-            parsed_count += 1;
-            for key in map.keys() {
-                *key_counts.entry(key.clone()).or_insert(0) += 1;
-            }
-        }
-    }
-
-    let mut top_keys: Vec<(String, usize)> = key_counts.into_iter().collect();
-    top_keys.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    let mut out = format!(
-        "[digest: ndjson | {} records | {raw_bytes} B]\n",
-        non_empty.len()
-    );
-    if !top_keys.is_empty() {
-        let keys_desc: Vec<String> = top_keys
-            .iter()
-            .take(MAX_JSON_KEYS)
-            .map(|(k, c)| format!("{k}({c}/{parsed_count})"))
-            .collect();
-        let _ = writeln!(out, "Keys: {}", keys_desc.join(", "));
-    }
-
-    let mut show_indices = vec![0usize];
-    if non_empty.len() > 2 {
-        show_indices.push(1);
-    }
-    show_indices.push(non_empty.len() - 1);
-    show_indices.dedup();
-
-    for (pos, &idx) in show_indices.iter().enumerate() {
-        if pos > 0 && idx > show_indices[pos - 1] + 1 {
-            let omitted = idx - show_indices[pos - 1] - 1;
-            let _ = writeln!(out, "... ({omitted} records omitted) ...");
-        }
-        let (line_no, raw_line) = non_empty[idx];
-        let _ = write!(out, "L{line_no}: ");
-        match serde_json::from_str::<Value>(raw_line) {
-            Ok(v) => format_json_skeleton(&v, 1, 0, &mut out),
-            Err(_) => out.push_str(clip_row(raw_line)),
-        }
-        out.push('\n');
-    }
-    Some(out.trim_end().to_string())
-}
-
-// ---------------------------------------------------------------------------
-// 2. Delimited & whitespace-aligned tables
+// Delimited & whitespace-aligned tables
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]

@@ -10,8 +10,8 @@
 use super::discover::{TargetFile, TextFileMatch, classify_text_file, map_walked_display_path};
 use super::engine::{
     CONTENT_OMITTED_PROBE_MAX_FILES, CONTENT_OMITTED_PROBE_TIMEOUT_MS, FileScanOutcome,
-    MatchedFileOutcome, QueryAccumulator, SCAN_BATCH_SIZE, ScanContext,
-    scan_decoded_content_with_seed, with_pooled_searcher,
+    MatchedFileOutcome, QueryAccumulator, SCAN_BATCH_SIZE, ScanContext, scan_decoded_content,
+    with_pooled_searcher,
 };
 use super::glob_filter::{
     build_bare_dir_glob_hint, build_glob_path_mismatch_hint, parse_glob_filter,
@@ -377,10 +377,11 @@ pub(crate) fn try_run_indexed_text_or_regex(
                     map_walked_display_path(search_root, rel_prefix_ref, &cand.rel_sub);
                 let target = TargetFile { rel, abs };
                 with_pooled_searcher(query.context_lines, query.output_mode, |searcher| {
-                    scan_decoded_content_with_seed(
+                    scan_decoded_content(
                         &target,
                         text,
                         Some((cand.fingerprint, text)),
+                        None,
                         scan_ctx,
                         searcher,
                     )

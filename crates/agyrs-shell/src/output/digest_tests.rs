@@ -1,6 +1,6 @@
 use super::*;
 use crate::output::ChannelConfig;
-use serde_json::json;
+use serde_json::{Value, json};
 
 #[test]
 fn digests_nested_json_respecting_depth_key_cap_and_string_clip() {
@@ -27,6 +27,7 @@ fn digests_nested_json_respecting_depth_key_cap_and_string_clip() {
     assert_eq!(kind, DigestKind::Json);
     assert!(out.starts_with("[digest: json |"));
     assert!(out.contains("... (+6 more keys)"), "out={out}");
+    assert!(out.contains("l3: {1 keys}"), "out={out}");
     assert!(out.contains("...(len="), "long string must clip: {out}");
     assert!(out.contains("// 4 items"), "array count must show: {out}");
     assert!(
@@ -49,6 +50,153 @@ fn digests_ndjson_with_key_frequencies_and_head_tail_records() {
     assert!(out.contains("L1:"), "out={out}");
     assert!(out.contains("L15:"), "out={out}");
     assert!(out.contains("records omitted"), "out={out}");
+}
+
+#[test]
+fn json_preserves_key_order_duplicate_values_and_array_shapes() {
+    let raw = r#"[{"z":0,"a":false,"z":1.0},{"a":null,"z":2},[],[true,"界\n"]]"#;
+    let (kind, out) = classify_and_digest(raw, 4_000);
+    assert_eq!(kind, DigestKind::Json);
+    assert_eq!(
+        out,
+        format!(
+            r#"[digest: json | {} B | array (4 items)]
+[ // 4 items
+  [0]: {{
+    z: 1.0,
+    a: false
+  }}
+  ... (2 more items)
+  [3]: [ // 2 items
+    [0]: true,
+    [1]: "界\n"
+  ]
+]"#,
+            raw.len()
+        )
+    );
+
+    let keys = (0..12).map(|i| format!(r#""k{i}":0,"#)).collect::<String>();
+    let raw = format!(r#"[{{{keys}"x":1,"k0":9}},{{{keys}"y":2}},null]"#);
+    let out = digest_text(&raw, 4_000);
+    assert!(out.contains("k0: 9"), "{out}");
+    assert!(out.contains("[1]: {"), "shape includes hidden keys: {out}");
+    assert_eq!(out.matches("... (+1 more keys)").count(), 2);
+}
+
+#[test]
+fn json_validates_skipped_subtrees_and_trailing_input() {
+    for invalid in ["1e999", r#""\uD800""#, "[1,]", "{\"x\":}"] {
+        let raw = format!("[[[[[{invalid}]]]]]");
+        assert_ne!(classify_and_digest(&raw, 512).0, DigestKind::Json, "{raw}");
+        let records = format!("{{}}\n[]\n{{\"k\":[{invalid}]}}\n{{}}");
+        assert_ne!(classify_and_digest(&records, 512).0, DigestKind::Ndjson);
+    }
+    let too_deep = format!("{}0{}", "[".repeat(128), "]".repeat(128));
+    assert_ne!(classify_and_digest(&too_deep, 512).0, DigestKind::Json);
+    assert_ne!(classify_and_digest("{} trailing", 512).0, DigestKind::Json);
+    assert_ne!(classify_and_digest("{}\n[]", 512).0, DigestKind::Ndjson);
+    assert_ne!(
+        classify_and_digest("{}\n[]\n{}\n{}\n[]x", 512).0,
+        DigestKind::Ndjson
+    );
+}
+
+#[test]
+fn ndjson_counts_distinct_object_keys_and_clips_invalid_tail() {
+    let tail = "坏".repeat(210);
+    let raw = [
+        "",
+        r#"{"b":0,"b":2}"#,
+        "",
+        "[]",
+        r#"{"a":1}"#,
+        "{}",
+        r#"{"a":{"nested":true}}"#,
+        r#"{"ignored":1}x"#,
+        &tail,
+        "",
+    ]
+    .join("\r\n");
+    let (kind, out) = classify_and_digest(&raw, 4_000);
+    assert_eq!(kind, DigestKind::Ndjson);
+    assert_eq!(
+        out,
+        format!(
+            "[digest: ndjson | 7 records | {} B]
+Keys: a(2/4), b(1/4)
+L2: {{
+  b: 2
+}}
+L4: []
+... (4 records omitted) ...
+L9: {}",
+            raw.len(),
+            "坏".repeat(200)
+        )
+    );
+}
+
+#[test]
+fn ndjson_scans_at_most_2000_records_and_still_previews_the_tail() {
+    let mut raw = "{\"id\":1}\n".repeat(2_000);
+    raw.push_str("{\"extra\":0}\n{\"tail\":true}\n");
+    super::json::PARSE_COUNT.set(0);
+    let out = digest_text(&raw, 4_000);
+    assert_eq!(super::json::PARSE_COUNT.get(), 2_001);
+    assert!(out.contains("Keys: id(2000/2000)\n"), "{out}");
+    assert!(out.ends_with("L2002: {\n  tail: true\n}"), "{out}");
+}
+
+#[test]
+fn ndjson_previews_start_one_level_deeper_and_allow_a_scalar_after_sampling() {
+    let raw = "{\"a\":{\"b\":{\"c\":[1,2,3]}}}\n[]\n{}\n{}\n[]\n\"last\\r\\nline\"";
+    let (kind, out) = classify_and_digest(raw, 4_000);
+    assert_eq!(kind, DigestKind::Ndjson);
+    assert!(out.contains("c: [3 items]"), "{out}");
+    assert!(out.ends_with(r#"L6: "last\r\nline""#), "{out}");
+    for budget in [0, 1, 14, 60, 110] {
+        assert_eq!(
+            digest_text(raw, budget),
+            truncate_fence_safe_bytes(&out, budget)
+        );
+    }
+}
+
+#[test]
+fn digest_budget_retries_reuse_both_json_and_ndjson_previews() {
+    let stdout = OutputChannel::with_config(ChannelConfig::default());
+    let stderr = OutputChannel::with_config(ChannelConfig::default());
+    let row = json!({"message": "界".repeat(80), "detail": "行".repeat(80)}).to_string();
+    // The first line closes an inner object, while the outer array continues.
+    stdout.push(format!("[{row}\n,{row}]").as_bytes());
+    stderr.push(format!("{row}\n").repeat(5).as_bytes());
+    stdout.finish();
+    stderr.finish();
+    let mut probes = 0;
+    super::json::PARSE_COUNT.set(0);
+    let digest = digest_channels_to_budget(
+        &DigestChannelsArgs {
+            stdout: &stdout,
+            stderr: &stderr,
+            merge_stderr: false,
+            include_stdout: true,
+            include_stderr: true,
+            strip_ansi: true,
+            screen_budget: Some(1_600),
+            encoding: None,
+        },
+        |_| {
+            probes += 1;
+            1_750
+        },
+    )
+    .expect("both channels have JSON data");
+    assert_eq!(probes, 3);
+    assert_eq!(super::json::PARSE_COUNT.get(), 6);
+    assert!(digest.len() <= 320, "{digest}");
+    assert!(digest.contains("[stdout]\n[digest: json |"), "{digest}");
+    assert!(digest.contains("[stderr]\n[digest: ndjson |"), "{digest}");
 }
 
 #[test]

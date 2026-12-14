@@ -25,7 +25,7 @@ use agyrs_core::workspace::FileFingerprint;
 use grep_matcher::Matcher;
 use grep_searcher::Searcher;
 use rayon::prelude::*;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::Path;
@@ -37,6 +37,8 @@ pub(crate) const CONTENT_OMITTED_PROBE_TIMEOUT_MS: u64 = 400;
 
 thread_local! {
     static POOLED_SEARCHERS: RefCell<Vec<(usize, Searcher)>> = const { RefCell::new(Vec::new()) };
+    #[cfg(test)]
+    pub(crate) static SOURCE_REV_COMPUTATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn with_pooled_searcher<R>(
@@ -288,16 +290,8 @@ pub(crate) fn read_file_bytes_bounded(
 pub(crate) fn scan_decoded_content(
     target: &TargetFile,
     content: &str,
-    ctx: &ScanContext<'_>,
-    searcher: &mut Searcher,
-) -> FileScanOutcome {
-    scan_decoded_content_with_seed(target, content, None, ctx, searcher)
-}
-
-pub(crate) fn scan_decoded_content_with_seed(
-    target: &TargetFile,
-    content: &str,
-    ram_seed: Option<(agyrs_core::workspace::FileFingerprint, &std::sync::Arc<str>)>,
+    ram_seed: Option<(FileFingerprint, &std::sync::Arc<str>)>,
+    shared_rev: Option<&OnceCell<String>>,
     ctx: &ScanContext<'_>,
     searcher: &mut Searcher,
 ) -> FileScanOutcome {
@@ -439,7 +433,15 @@ pub(crate) fn scan_decoded_content_with_seed(
         rel_file: target.rel.clone(),
         abs_path: target.abs.clone(),
         source_rev: if ctx.query.result_page.is_some() && count != 0 && !ctx.probe_files_only {
-            agyrs_core::rev::content_rev(&agyrs_core::encoding::normalize_crlf_cow(content))
+            let compute = || {
+                #[cfg(test)]
+                SOURCE_REV_COMPUTATIONS.set(SOURCE_REV_COMPUTATIONS.get() + 1);
+                agyrs_core::rev::content_rev(&agyrs_core::encoding::normalize_crlf_cow(content))
+            };
+            match shared_rev {
+                Some(rev) => rev.get_or_init(compute).clone(),
+                None => compute(),
+            }
         } else {
             String::new()
         },
@@ -481,10 +483,11 @@ fn scan_single_file(target: &TargetFile, ctx: &ScanContext<'_>) -> FileScanOutco
         && ctx.ast_analyzer.is_supported_path(&target.abs))
     .then(|| std::sync::Arc::from(content.as_ref()));
     with_pooled_searcher(ctx.query.context_lines, ctx.query.output_mode, |searcher| {
-        scan_decoded_content_with_seed(
+        scan_decoded_content(
             target,
             &content,
             src_arc.as_ref().map(|arc| (fp, arc)),
+            None,
             ctx,
             searcher,
         )

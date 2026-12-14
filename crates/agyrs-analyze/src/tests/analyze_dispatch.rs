@@ -481,6 +481,38 @@ async fn task_query(ws: &TempDirGuard, query: &str) -> String {
 }
 
 #[tokio::test]
+async fn task_context_ranks_optimization_hints_without_requiring_them_for_cache_reuse() {
+    let ws = TempDirGuard::new("task-cache-reuse");
+    ws.write("src/cache.rs", "pub fn optimize_cache() {}\n");
+    ws.write(
+        "src/shared.rs",
+        "pub fn reuse_cache() {}\nfn load() { reuse_cache(); }\n",
+    );
+    for query in [
+        "优化缓存复用",
+        "请帮我加速缓存重用",
+        "缓存复用",
+        "cache reuse",
+        "优化 cache reuse",
+    ] {
+        let text = task_query(&ws, query).await;
+        assert!(
+            text.contains("## Implementation\nsrc/shared.rs:1  reuse_cache")
+                && text.contains("load -> reuse_cache")
+                && !text.contains("src/cache.rs:"),
+            "{query}: {text}"
+        );
+    }
+    ws.write("src/speed.rs", "pub fn reuse_cache_fast_path() {}\n");
+    let text = task_query(&ws, "优化缓存复用").await;
+    assert!(
+        text.contains("## Implementation\nsrc/speed.rs:1  reuse_cache_fast_path")
+            && text.contains("src/shared.rs:1  reuse_cache"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn task_context_keeps_named_parameters_paths_and_scoped_multifile_actions() {
     let ws = TempDirGuard::new("task-anchors");
     ws.write(

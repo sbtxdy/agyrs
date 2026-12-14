@@ -53,10 +53,104 @@ async fn source_notices_are_ordinary_hits_and_real_limits_are_reported() {
     );
 }
 
+#[test]
+fn fused_scan_hashes_only_files_with_surviving_paged_hits_once() {
+    use crate::ast::AstCaches;
+    use crate::parse::paging::ResultPage;
+    use crate::parse::types::{QueryBudget, SortBy, TextCost};
+    use crate::parse::{format_query_header, parse_single_query};
+    use crate::scan::engine::{SCAN_BATCH_SIZE, SOURCE_REV_COMPUTATIONS};
+    use crate::scan::fused::{BatchWalkCache, FusedGroupKey, FusedQueryItem, run_fused_text_group};
+    use agyrs_core::encoding::RequestedEncoding;
+    use agyrs_core::rev::content_rev;
+
+    let workspace = TempWorkspace::new("fused-rev");
+    let first = "fn shared_start() {}\r\nfn shared_next() {}\r\n";
+    workspace.write_file("a.rs", first);
+    for i in 1..SCAN_BATCH_SIZE {
+        workspace.write_file(&format!("m{i}.txt"), "shared_decoy\r\n");
+    }
+    // In the next chunk the text query only probes, and the regex filters out zz.rs.
+    workspace.write_file("z.rs", "fn shared_last() {}\r\n");
+    workspace.write_file("zz.rs", "// shared_last\r\n");
+    let queries = [
+        json!({"type":"text", "pattern":"shared_", "glob":"*.rs", "max_results":1}),
+        json!({"type":"regex", "pattern":"shared_(start|last)", "exclude_comments":true}),
+        json!({"type":"text", "pattern":"shared_", "output_mode":"summary"}),
+    ];
+    let page_budget = TextCost {
+        chars: 8192,
+        bytes: 8192,
+    };
+    let items = queries
+        .into_iter()
+        .enumerate()
+        .map(|(slot_idx, raw)| {
+            let raw = raw.as_object().unwrap();
+            let mut query = parse_single_query(raw).unwrap();
+            ResultPage::prepare(
+                &mut query,
+                raw.clone(),
+                &Default::default(),
+                &workspace.root,
+                page_budget,
+            )
+            .unwrap();
+            FusedQueryItem {
+                slot_idx,
+                header: format_query_header(slot_idx, raw),
+                query,
+                target_meta: workspace.root.metadata().unwrap(),
+            }
+        })
+        .collect();
+    let key = FusedGroupKey {
+        search_root: workspace.root.clone(),
+        explicit_path: false,
+        include_ignored: false,
+        max_depth: None,
+        sort_by: SortBy::Path,
+        encoding: RequestedEncoding::Auto,
+    };
+    // Keep the thread-local count isolated from concurrent tests and other Rayon workers.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+    let (sections, computations) = pool.install(|| {
+        let sections = run_fused_text_group(
+            key,
+            items,
+            &workspace.root,
+            &QueryBudget::from_timeout_secs(10),
+            &TreeSitterAstAnalyzer,
+            &AstCaches::new(),
+            &BatchWalkCache::new(),
+        );
+        (sections, SOURCE_REV_COMPUTATIONS.get())
+    });
+    assert_eq!(computations, 2, "one revision each for a.rs and z.rs");
+    let text = &sections[0].1.content_result.as_ref().unwrap().result;
+    let regex = &sections[1].1.content_result.as_ref().unwrap().result;
+    assert_eq!(text.omitted_files, ["z.rs", "zz.rs"]);
+    assert_eq!(
+        text.files[0].source_rev,
+        content_rev(&first.replace("\r\n", "\n"))
+    );
+    assert_eq!(regex.files.len(), 2);
+    assert_eq!(regex.files[0].file, "a.rs");
+    assert_eq!(regex.files[0].source_rev, text.files[0].source_rev);
+    assert_eq!(regex.files[1].file, "z.rs");
+    assert_eq!(
+        regex.files[1].source_rev,
+        content_rev("fn shared_last() {}\n")
+    );
+}
+
 #[tokio::test]
 async fn multi_query_cursors_replay_separately_and_reject_stale_sources() {
     let workspace = TempWorkspace::new("multi-page");
-    let original = "alpha1 beta1\nalpha2 beta2\nalpha3 beta3\nalpha4 beta4\n";
+    let original = "alpha1 beta1\r\nalpha2 beta2\r\nalpha3 beta3\r\nalpha4 beta4\r\n";
     let path = workspace.write_file("source.txt", original);
     let queries = json!([
         {"type":"text", "pattern":"alpha", "max_results":2},
@@ -70,6 +164,15 @@ async fn multi_query_cursors_replay_separately_and_reject_stale_sources() {
         assert_eq!(metadata["complete"], false);
         assert!(metadata["cursor"].is_null());
         assert_eq!(metadata["queries"][2]["complete"], true, "{metadata}");
+        let mut swapped = metadata["queries"][0]["cursor"]["arguments"].clone();
+        swapped["expected_rev"] =
+            metadata["queries"][1]["cursor"]["arguments"]["expected_rev"].clone();
+        let mismatch = search(&workspace, swapped, indexed).await;
+        assert!(
+            mismatch.is_error && mismatch.text.contains("expected_rev"),
+            "{}",
+            mismatch.text
+        );
         for index in 0..2 {
             let page = &metadata["queries"][index];
             assert_eq!(page["query_index"], index + 1);
@@ -77,6 +180,8 @@ async fn multi_query_cursors_replay_separately_and_reject_stale_sources() {
             let args = &page["cursor"]["arguments"];
             assert_eq!(args["queries"], json!([queries[index]]));
             assert_eq!(args["result_offset"], 2);
+            workspace.write_file("source.txt", &original.replace("\r\n", "\n"));
+            WorkspaceEngine::global().invalidate_paths(std::slice::from_ref(&path));
             let last = search(&workspace, args.clone(), indexed).await;
             assert!(
                 !last.is_error

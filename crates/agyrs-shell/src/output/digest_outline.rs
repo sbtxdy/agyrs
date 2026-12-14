@@ -116,11 +116,13 @@ fn finalize_sections(lines: &[&str], heads: Vec<(usize, usize, String)>) -> Vec<
         .collect()
 }
 
-pub(super) fn try_render_outline(
-    lines: &[&str],
-    raw_bytes: usize,
-    max_bytes: usize,
-) -> Option<String> {
+pub(super) struct Outline {
+    header: String,
+    sections: Vec<SectionEntry>,
+    markdown_depths: Option<(usize, usize)>,
+}
+
+pub(super) fn parse_outline(lines: &[&str], raw_bytes: usize) -> Option<Outline> {
     let (kind, sections) = if let Some(md) = collect_markdown_sections(lines) {
         md
     } else {
@@ -149,30 +151,41 @@ pub(super) fn try_render_outline(
         "[digest: outline ({kind}) | {} lines | {raw_bytes} B]",
         lines.len()
     );
-    if kind != "markdown" {
-        return Some(render_sections(
-            &header,
-            &sections,
-            usize::MAX,
-            true,
-            usize::MAX,
-        ));
-    }
+    let markdown_depths = if kind == "markdown" {
+        let shallowest = sections.iter().map(|s| s.level).min()?;
+        let deepest = sections.iter().map(|s| s.level).max()?;
+        Some((shallowest, deepest))
+    } else {
+        None
+    };
+    Some(Outline {
+        header,
+        sections,
+        markdown_depths,
+    })
+}
 
-    let deepest = sections.iter().map(|s| s.level).max()?;
-    let shallowest = sections.iter().map(|s| s.level).min()?;
-    let full = render_sections(&header, &sections, deepest, true, max_bytes);
-    if full.len() <= max_bytes {
-        return Some(full);
-    }
-    for depth in (shallowest + 1..=deepest).rev() {
-        let headings = render_sections(&header, &sections, depth, false, max_bytes);
-        if headings.len() <= max_bytes {
-            return Some(headings);
+impl Outline {
+    pub(super) fn render(&self, max_bytes: usize) -> String {
+        let header = &self.header;
+        let sections = &self.sections;
+        let Some((shallowest, deepest)) = self.markdown_depths else {
+            return render_sections(header, sections, usize::MAX, true, usize::MAX);
+        };
+
+        let full = render_sections(header, sections, deepest, true, max_bytes);
+        if full.len() <= max_bytes {
+            return full;
         }
+        for depth in (shallowest + 1..=deepest).rev() {
+            let headings = render_sections(header, sections, depth, false, max_bytes);
+            if headings.len() <= max_bytes {
+                return headings;
+            }
+        }
+        let roots = render_sections(header, sections, shallowest, false, usize::MAX);
+        keep_last_heading(roots, max_bytes)
     }
-    let roots = render_sections(&header, &sections, shallowest, false, usize::MAX);
-    Some(keep_last_heading(roots, max_bytes))
 }
 
 fn render_sections(
