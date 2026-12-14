@@ -1,6 +1,8 @@
 use agyrs_core::paths::{canonicalize_best_effort, is_windows_unc_path, rel_posix_under};
-use agyrs_edits::verify_delta::{Recording, report_selected};
-use agyrs_mcp::edit_services::{diagnostic_files, ensure_verify_delta_snapshot_provider};
+use agyrs_edits::verify_delta::Recording;
+use agyrs_mcp::edit_services::{
+    diagnostic_files, diagnostic_files_for_run, ensure_verify_delta_snapshot_provider,
+};
 use agyrs_shell::output::{CheckBackend, CheckCapture, CheckFuture, CheckRequest, PendingCheck};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -170,41 +172,36 @@ impl CheckBackend for AgyrsVerifyCompactor {
             let mut context = json!({"state":observation.status,"tests":observation.tests,
                 "distinct":observation.fingerprints.len(),"truncated":capture.truncated,
                 "errors":errors,"verification":"unavailable"});
-            if let Some(link) = &link {
+            let (root, run) = if let Some(link) = link {
                 context["rerun"] = json!(link.rerun);
-                if let Some(id) = &link.current_id
-                    && let Ok(report) = report_selected(
-                        &link.root,
-                        Some(&link.session),
-                        None,
-                        None,
-                        Some(id.clone()),
-                    )
-                    .await
-                {
-                    context["verification"] = json!(report);
-                }
-            }
-            let root = link
-                .map(|link| link.root)
-                .unwrap_or_else(|| self.workspace(cwd));
+                (link.root, link.current_id.map(|id| (link.session, id)))
+            } else {
+                (self.workspace(cwd), None)
+            };
             let cwd = cwd.to_owned();
-            let (files, summary) = tokio::task::spawn_blocking(move || {
-                let files = diagnostic_files(&root, &errors);
+            let (files, report, summary) = tokio::task::spawn_blocking(move || {
+                let (files, report) = match run {
+                    Some((session, id)) => diagnostic_files_for_run(&root, &errors, &session, &id),
+                    None => (diagnostic_files(&root, &errors), None),
+                };
                 let mut prepared = executed.prepared;
                 prepared.attach_source_context_with_budget(&cwd, 2400);
                 (
                     files,
+                    report,
                     agyrs_verify::render_prepared_to_bytes(&prepared, 2400, 2400),
                 )
             })
             .await
             .unwrap_or_default();
+            if let Some(report) = report {
+                context["verification"] = json!(report);
+            }
             context["current_source"] = files;
             context["summary"] = json!(summary);
             for key in ["summary", "current_source", "rerun", "errors"] {
                 if context.to_string().len() <= budget {
-                    break;
+                    return context;
                 }
                 context["omitted"] = json!(true);
                 context
@@ -212,14 +209,158 @@ impl CheckBackend for AgyrsVerifyCompactor {
                     .expect("failure context")
                     .remove(key);
             }
+            if let Some(state) = context["verification"].get("state")
+                && context.to_string().len() > budget
+            {
+                context["verification"] = json!({"state":state});
+            }
             context
         })
     }
 }
 
 #[cfg(test)]
+#[path = "../../../../tests/isolated_plugin_data.rs"]
+mod isolated_plugin_data;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use agyrs_core::process::ExecOutput;
+    use agyrs_core::rev::sha256_hex;
+    use std::env;
+    use std::fs;
+
+    struct LogWorkspace {
+        root: PathBuf,
+        cwd: PathBuf,
+    }
+
+    impl LogWorkspace {
+        fn new(root: PathBuf) -> Self {
+            let cwd = root.join("src");
+            fs::create_dir(&root).expect("create workspace");
+            let workspace = Self { root, cwd };
+            fs::create_dir(&workspace.cwd).expect("create src");
+            fs::write(workspace.cwd.join("lib.rs"), "missing();").expect("seed");
+            workspace
+        }
+    }
+
+    impl Drop for LogWorkspace {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn check_request<'a>(cwd: &'a Path, audit_id: &'a str, record: bool) -> CheckRequest<'a> {
+        CheckRequest {
+            cwd,
+            audit_id,
+            runtime: "bash",
+            command: "cargo check",
+            args: None,
+            stdin: None,
+            login: false,
+            record: Some(record),
+        }
+    }
+
+    fn failed_capture() -> CheckCapture {
+        CheckCapture {
+            output: ExecOutput {
+                stdout: String::new(),
+                stderr: "error[E0425]: missing name\n --> src/lib.rs:1:1\n".into(),
+                exit_code: Some(101),
+                timed_out: false,
+                error: None,
+            },
+            truncated: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_context_refreshes_the_linked_run_and_diagnostic_digest_together() {
+        if !isolated_plugin_data::in_child() {
+            return;
+        }
+        let ws = LogWorkspace::new(env::temp_dir().join("workspace"));
+        let checks = AgyrsVerifyCompactor::default();
+        let (_, roots) = watch::channel(vec![ws.root.clone()]);
+        checks.bind_roots(roots, None);
+        let record = async |audit_id: &str| {
+            let pending = checks
+                .start(check_request(&ws.cwd, audit_id, true))
+                .await
+                .expect("start recording");
+            assert_eq!((pending.finish)(failed_capture()).await, "failed");
+            pending.id
+        };
+        let baseline = record("baseline").await;
+        let current = record("selected").await;
+        record("later").await;
+        let read =
+            |budget| checks.failure_context(&ws.cwd, Some("selected"), failed_capture(), budget);
+        let small_before = read(180).await;
+        let before = read(9800).await;
+        assert!(before.get("omitted").is_none());
+        assert_eq!(before["verification"]["state"], "compared");
+        assert_eq!(before["verification"]["current"], current);
+        assert_eq!(before["verification"]["baseline"], baseline);
+        assert_eq!(before["verification"]["summary"]["complete"], true);
+        let initial = &before["current_source"]["files"][0];
+        assert_eq!(initial["path"], "src/lib.rs");
+        assert_eq!(initial["sha256"], sha256_hex(b"missing();"));
+
+        fs::write(ws.cwd.join("lib.rs"), "changed();").expect("external edit");
+        let after = read(9800).await;
+        assert!(after.get("omitted").is_none());
+        assert_eq!(after["verification"]["state"], "stale");
+        assert_eq!(after["verification"]["current"], current);
+        let changed = &after["current_source"]["files"][0];
+        assert_eq!(changed["path"], "src/lib.rs");
+        assert_eq!(changed["sha256"], sha256_hex(b"changed();"));
+
+        let small_after = read(180).await;
+
+        for (small, state) in [(small_before, "compared"), (small_after, "stale")] {
+            assert_eq!(small["omitted"], true);
+            assert_eq!(small["verification"]["state"], state);
+            assert!(small.to_string().len() <= 180, "{small}");
+        }
+    }
+
+    #[tokio::test]
+    async fn failure_context_without_record_uses_linked_or_current_root_and_honors_budget() {
+        let root = env::temp_dir().join(format!("agyrs-log-unrecorded-{}", std::process::id()));
+        let ws = LogWorkspace::new(root);
+        let checks = AgyrsVerifyCompactor::default();
+        let (sender, roots) = watch::channel(vec![ws.root.clone()]);
+        checks.bind_roots(roots, None);
+        let pending = checks
+            .start(check_request(&ws.cwd, "unrecorded", false))
+            .await;
+        assert!(pending.is_none());
+        sender.send(vec![ws.cwd.clone()]).expect("change roots");
+        let linked = checks
+            .failure_context(&ws.cwd, Some("unrecorded"), failed_capture(), 9800)
+            .await;
+        assert_eq!(linked["verification"], "unavailable");
+        assert_eq!(linked["rerun"], "cargo check");
+        assert_eq!(linked["current_source"]["files"][0]["path"], "src/lib.rs");
+        let unlinked = checks
+            .failure_context(&ws.cwd, None, failed_capture(), 9800)
+            .await;
+        assert_eq!(unlinked["verification"], "unavailable");
+        assert!(unlinked.get("rerun").is_none());
+        assert_eq!(unlinked["current_source"]["files"][0]["path"], "lib.rs");
+        let small = checks
+            .failure_context(&ws.cwd, None, failed_capture(), 180)
+            .await;
+        assert_eq!(small["omitted"], true);
+        assert!(small.get("current_source").is_none());
+        assert!(small.to_string().len() <= 180);
+    }
 
     #[test]
     fn selected_verification_root_matches_the_canonical_command_directory() {

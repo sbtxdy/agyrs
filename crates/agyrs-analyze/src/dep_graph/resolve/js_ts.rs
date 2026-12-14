@@ -6,7 +6,8 @@ use agyrs_core::paths::{
     canonicalize_best_effort, join_posix, normalize_lexical, normalize_rel_posix, parent_posix,
     rel_posix_under,
 };
-use agyrs_core::workspace::FileFingerprint;
+use agyrs_core::rev::sha256_bytes;
+use agyrs_core::workspace::{FileChangeStamp, FileFingerprint, read_stamped_text};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -38,21 +39,34 @@ struct TsPathRule {
 pub(super) struct TsConfigPaths {
     explicit_base_urls: Vec<(String, String)>,
     rules: Vec<TsPathRule>,
-    watched_configs: Vec<(PathBuf, Option<FileFingerprint>)>,
+    watched_configs: Vec<(PathBuf, ConfigVersion)>,
+}
+
+#[derive(Debug, Clone)]
+enum ConfigVersion {
+    Missing,
+    Unreadable,
+    Stamped(FileFingerprint, FileChangeStamp),
+    Content([u8; 32]),
 }
 
 impl TsConfigPaths {
     pub(super) fn is_stale(&self) -> bool {
         self.watched_configs
             .iter()
-            .any(|(path, fp)| regular_file_fingerprint(path) != *fp)
+            .any(|(path, version)| match version {
+                ConfigVersion::Missing => path.is_file(),
+                // An unreadable file still takes precedence over fallback candidates.
+                ConfigVersion::Unreadable => {
+                    !path.is_file() || read_bounded_text(path, MAX_CONFIG_BYTES).is_some()
+                }
+                ConfigVersion::Stamped(fp, stamp) => {
+                    FileChangeStamp::for_path(path, *fp) != Some(*stamp)
+                }
+                ConfigVersion::Content(digest) => read_bounded_text(path, MAX_CONFIG_BYTES)
+                    .is_none_or(|text| sha256_bytes(text.as_bytes()) != *digest),
+            })
     }
-}
-
-fn regular_file_fingerprint(path: &Path) -> Option<FileFingerprint> {
-    let meta = std::fs::metadata(path).ok()?;
-    meta.is_file()
-        .then(|| FileFingerprint::from_metadata(&meta))
 }
 
 fn push_unique_base_url(vec: &mut Vec<(String, String)>, config_dir: String, base_url: String) {
@@ -296,7 +310,12 @@ impl LoadedTsConfig {
     }
 }
 
-fn resolve_local_tsconfig_path(base_dir: &Path, raw_ref: &str) -> Option<PathBuf> {
+fn resolve_local_tsconfig_path(
+    state: &mut TsConfigLoadState<'_>,
+    base_dir: &Path,
+    raw_ref: &str,
+    allow_bare_relative: bool,
+) -> Option<PathBuf> {
     let trimmed = raw_ref.trim();
     if trimmed.is_empty() {
         return None;
@@ -314,9 +333,16 @@ fn resolve_local_tsconfig_path(base_dir: &Path, raw_ref: &str) -> Option<PathBuf
     if !trimmed.ends_with(".json") {
         let with_ext = base_dir.join(format!("{trimmed}.json"));
         if with_ext.is_file() {
+            // Watch higher-priority candidates that would shadow `with_ext` if created later.
+            let cand_canon = canonicalize_best_effort(&normalize_lexical(&cand));
+            state.record_watched_config(cand_canon.clone(), ConfigVersion::Missing);
+            let nested_canon =
+                canonicalize_best_effort(&normalize_lexical(&cand_canon.join("tsconfig.json")));
+            state.record_watched_config(nested_canon, ConfigVersion::Missing);
             return Some(with_ext);
         }
     }
+    record_missing_local_tsconfig_candidates(state, base_dir, trimmed, allow_bare_relative);
     None
 }
 
@@ -325,18 +351,18 @@ struct TsConfigLoadState<'a> {
     visited_concrete: HashSet<PathBuf>,
     active_stack: HashSet<PathBuf>,
     parsed_cache: HashMap<PathBuf, Option<Arc<Value>>>,
-    watched_configs: Vec<(PathBuf, Option<FileFingerprint>)>,
+    watched_configs: Vec<(PathBuf, ConfigVersion)>,
     watched_seen: HashSet<PathBuf>,
     remaining_visits: usize,
 }
 
 impl TsConfigLoadState<'_> {
-    fn record_watched_config(&mut self, path: PathBuf, fp: Option<FileFingerprint>) {
+    fn record_watched_config(&mut self, path: PathBuf, version: ConfigVersion) {
         if self.watched_configs.len() >= MAX_TSCONFIG_VISITS * 4 {
             return;
         }
         if self.watched_seen.insert(path.clone()) {
-            self.watched_configs.push((path, fp));
+            self.watched_configs.push((path, version));
         }
     }
 }
@@ -362,22 +388,16 @@ fn record_missing_local_tsconfig_candidates(
         return;
     }
     let cand = canonicalize_best_effort(&normalize_lexical(&base_dir.join(trimmed)));
-    // Do not watch an existing directory under a `None` fingerprint: only watch missing files
-    // (if `cand` is a directory, `nested` tracks its future `tsconfig.json`).
-    if !cand.is_dir() {
-        state.record_watched_config(cand.clone(), None);
-    }
+    // `ConfigVersion::Missing` checks `path.is_file()`, so an existing directory stays clean
+    // until replaced by a regular file, while `nested` tracks its future `tsconfig.json`.
+    state.record_watched_config(cand.clone(), ConfigVersion::Missing);
+    let nested = canonicalize_best_effort(&normalize_lexical(&cand.join("tsconfig.json")));
+    state.record_watched_config(nested, ConfigVersion::Missing);
     if !trimmed.ends_with(".json") {
         let with_ext = canonicalize_best_effort(&normalize_lexical(
             &base_dir.join(format!("{trimmed}.json")),
         ));
-        if !with_ext.is_dir() {
-            state.record_watched_config(with_ext, None);
-        }
-        let nested = canonicalize_best_effort(&normalize_lexical(&cand.join("tsconfig.json")));
-        if !nested.is_dir() {
-            state.record_watched_config(nested, None);
-        }
+        state.record_watched_config(with_ext, ConfigVersion::Missing);
     }
 }
 
@@ -491,10 +511,17 @@ fn load_tsconfig_body(
     let val = if let Some(cached) = state.parsed_cache.get(canon_cfg) {
         cached.clone()?
     } else {
-        let fp = regular_file_fingerprint(canon_cfg);
-        state.record_watched_config(canon_cfg.to_path_buf(), fp);
-        let parsed = read_bounded_text(canon_cfg, MAX_CONFIG_BYTES)
-            .and_then(|raw| serde_json::from_str::<Value>(&strip_jsonc(&raw)).ok())
+        let read = read_stamped_text(canon_cfg, MAX_CONFIG_BYTES);
+        let version = match &read {
+            Some((_, fp, stamp)) if *stamp != FileChangeStamp::default() => {
+                ConfigVersion::Stamped(*fp, *stamp)
+            }
+            Some((raw, _, _)) => ConfigVersion::Content(sha256_bytes(raw.as_bytes())),
+            None => ConfigVersion::Unreadable,
+        };
+        state.record_watched_config(canon_cfg.to_owned(), version);
+        let parsed = read
+            .and_then(|(raw, _, _)| serde_json::from_str::<Value>(&strip_jsonc(&raw)).ok())
             .map(Arc::new);
         state
             .parsed_cache
@@ -523,17 +550,14 @@ fn load_tsconfig_body(
             _ => Vec::new(),
         };
         for spec in extends_specs {
-            if let Some(ext_path) = resolve_local_tsconfig_path(cfg_parent, spec) {
-                if let Some(mut loaded) =
+            if let Some(ext_path) = resolve_local_tsconfig_path(state, cfg_parent, spec, false)
+                && let Some(mut loaded) =
                     load_tsconfig_recursive(state, &ext_path, Some(target_config_dir), depth + 1)
-                {
-                    if parent.effective_base_url.is_none() {
-                        parent.effective_base_url = loaded.effective_base_url.take();
-                    }
-                    parent.merge_entries(loaded, Some(&own_config_dir));
+            {
+                if parent.effective_base_url.is_none() {
+                    parent.effective_base_url = loaded.effective_base_url.take();
                 }
-            } else {
-                record_missing_local_tsconfig_candidates(state, cfg_parent, spec, false);
+                parent.merge_entries(loaded, Some(&own_config_dir));
             }
         }
     }
@@ -586,14 +610,12 @@ fn load_tsconfig_body(
         && let Some(refs_arr) = val.get("references").and_then(Value::as_array)
     {
         for ref_item in refs_arr {
-            if let Some(ref_path_str) = ref_item.get("path").and_then(Value::as_str) {
-                if let Some(ref_path) = resolve_local_tsconfig_path(cfg_parent, ref_path_str) {
-                    if let Some(loaded) = load_concrete_tsconfig(state, &ref_path, depth + 1) {
-                        out.merge_entries(loaded, None);
-                    }
-                } else {
-                    record_missing_local_tsconfig_candidates(state, cfg_parent, ref_path_str, true);
-                }
+            if let Some(ref_path_str) = ref_item.get("path").and_then(Value::as_str)
+                && let Some(ref_path) =
+                    resolve_local_tsconfig_path(state, cfg_parent, ref_path_str, true)
+                && let Some(loaded) = load_concrete_tsconfig(state, &ref_path, depth + 1)
+            {
+                out.merge_entries(loaded, None);
             }
         }
     }

@@ -1,9 +1,12 @@
 //! Session services shared by code tool dispatch, local CLI edits and IPC.
 
 use crate::protocol::ToolCallOverrides;
+use agyrs_analyze::WorktreeEvidence;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
+use agyrs_edits::verify_delta::{Report, report_run_with_snapshot};
 use agyrs_edits::{ApplyEditsRequest, EditServices as EditBindings};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -357,15 +360,50 @@ fn capture_inventory(root: &Path) -> Vec<u8> {
         .unwrap_or_default()
 }
 
-fn worktree_snapshot_files(root: &Path) -> Option<std::collections::BTreeMap<String, String>> {
-    let evidence = agyrs_analyze::capture_worktree_evidence(root, &|| false);
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SNAPSHOT_CAPTURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn worktree_snapshot(root: &Path) -> WorktreeEvidence {
+    #[cfg(test)]
+    SNAPSHOT_CAPTURES.set(SNAPSHOT_CAPTURES.get() + 1);
+    agyrs_analyze::capture_worktree_evidence(root, &|| false)
+}
+
+fn worktree_snapshot_files(root: &Path) -> Option<BTreeMap<String, String>> {
+    complete_files(worktree_snapshot(root))
+}
+
+fn complete_files(evidence: WorktreeEvidence) -> Option<BTreeMap<String, String>> {
     (!evidence.partial).then_some(evidence.files)
 }
 
 /// Bounded, current workspace evidence for retained diagnostic logs. Paths are matched
 /// against the inventory rather than opened based on untrusted compiler output.
 pub fn diagnostic_files(root: &Path, diagnostics: &[String]) -> Value {
-    let evidence = agyrs_analyze::capture_worktree_evidence(root, &|| false);
+    diagnostic_snapshot(root, diagnostics).1
+}
+
+/// Read a linked verification and diagnostic files from one bounded worktree scan.
+/// Unreadable history leaves the diagnostic files available to the log reader.
+pub fn diagnostic_files_for_run(
+    root: &Path,
+    diagnostics: &[String],
+    session_id: &str,
+    current_id: &str,
+) -> (Value, Option<Report>) {
+    let (report, files) = report_run_with_snapshot(root, session_id, current_id, |canonical| {
+        diagnostic_snapshot(canonical, diagnostics)
+    });
+    (files, report.ok())
+}
+
+fn diagnostic_snapshot(
+    root: &Path,
+    diagnostics: &[String],
+) -> (Option<BTreeMap<String, String>>, Value) {
+    let evidence = worktree_snapshot(root);
     let mut files = Vec::new();
     let normalized = diagnostics.join("\n").replace('\\', "/");
     for (path, digest) in &evidence.files {
@@ -378,8 +416,9 @@ pub fn diagnostic_files(root: &Path, diagnostics: &[String]) -> Value {
             );
         }
     }
-    serde_json::json!({"head":evidence.head,"partial":evidence.partial,"files":files,
-        "dirty_count":evidence.dirty.len(),"dirty":evidence.dirty.iter().take(6).collect::<Vec<_>>()})
+    let context = serde_json::json!({"head":evidence.head,"partial":evidence.partial,"files":files,
+        "dirty_count":evidence.dirty.len(),"dirty":evidence.dirty.iter().take(6).collect::<Vec<_>>()});
+    (complete_files(evidence), context)
 }
 
 pub fn ensure_verify_delta_snapshot_provider() {

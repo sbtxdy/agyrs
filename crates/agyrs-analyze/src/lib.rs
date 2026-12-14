@@ -14,6 +14,10 @@ pub mod trace;
 mod workspace_io;
 
 #[cfg(test)]
+#[path = "../../../tests/isolated_plugin_data.rs"]
+mod isolated_plugin_data;
+
+#[cfg(test)]
 mod tests;
 
 pub use dep_graph::{

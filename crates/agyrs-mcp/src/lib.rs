@@ -10,6 +10,9 @@ mod hooks;
 mod inspect;
 pub use hooks::publish_hook_policy;
 pub mod ipc;
+#[cfg(test)]
+#[path = "../../../tests/isolated_plugin_data.rs"]
+mod isolated_plugin_data;
 mod lsp_pos;
 pub(crate) mod lsp_rename;
 pub(crate) mod lsp_tools;

@@ -556,23 +556,6 @@ pub(crate) fn scan_callers_with_filter_and_cap(
                     eligible_indices
                 };
 
-                let cached_resolver = if has_source_paths {
-                    let dep_ext =
-                        repo.dep_graph_extension(crate::dep_graph::cache::CachedRepoDepGraph::new);
-                    dep_ext
-                        .cached_resolver_if_fresh(
-                            state.catalog_generation,
-                            state.manifest_generation,
-                        )
-                        .filter(|res| {
-                            targets
-                                .iter()
-                                .all(|t| t.source_paths.iter().all(|p| res.contains_known_file(p)))
-                        })
-                } else {
-                    None
-                };
-
                 let files: Vec<CallerScanFile> = candidate_indices
                     .into_iter()
                     .map(|idx| {
@@ -585,6 +568,22 @@ pub(crate) fn scan_callers_with_filter_and_cap(
                         }
                     })
                     .collect();
+                let (catalog, manifest) = (state.catalog_generation, state.manifest_generation);
+                drop(state);
+                // Checking extended configs can require a bounded read on hosts without stamps.
+                let cached_resolver = if has_source_paths {
+                    let dep_ext =
+                        repo.dep_graph_extension(crate::dep_graph::cache::CachedRepoDepGraph::new);
+                    dep_ext
+                        .cached_resolver_if_fresh(catalog, manifest)
+                        .filter(|res| {
+                            targets
+                                .iter()
+                                .all(|t| t.source_paths.iter().all(|p| res.contains_known_file(p)))
+                        })
+                } else {
+                    None
+                };
                 scan_files = Some(WorkspaceCallerScan {
                     files,
                     known_files,

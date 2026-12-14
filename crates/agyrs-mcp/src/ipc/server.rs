@@ -828,12 +828,14 @@ mod tests {
 
     #[tokio::test]
     async fn ipc_forwards_client_workspace_roots_for_sibling_apply_and_checkpoint() {
-        let base = std::env::temp_dir().join(format!("agy-ipc-sib-{}", std::process::id()));
+        if !crate::isolated_plugin_data::in_child() {
+            return;
+        }
+        let base = std::env::temp_dir().join("agy-ipc-sib");
         let ipc_dir = base.join("rt");
         let root_a = base.join("repo-a");
         let root_b = base.join("repo-b");
         let unrelated = base.join("unrelated");
-        let _ = fs::remove_dir_all(&base);
         for dir in [&ipc_dir, &root_a, &root_b, &unrelated] {
             fs::create_dir_all(dir).expect("mkdir");
         }
@@ -940,7 +942,6 @@ mod tests {
         assert_eq!(fs::read_to_string(&b_file).expect("b intact"), "b1\n");
 
         handle.shutdown().await;
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

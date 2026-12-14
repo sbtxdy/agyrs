@@ -5,9 +5,7 @@ use super::catalog::{LoadedFileContent, read_and_decode_for_index};
 use super::repo::{
     IndexedDecodeKind, RepoHandle, abs_lookup_key, is_manifest_rel_path, normalize_event_path,
 };
-use super::sync::{
-    LoadTarget, batch_update_trigrams_on_sync_pool, load_targets_on_sync_pool, run_on_sync_pool,
-};
+use super::sync::{batch_update_trigrams_on_sync_pool, run_on_sync_pool};
 use crate::paths::rel_posix_under;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -189,32 +187,24 @@ impl RepoHandle {
         }
 
         // Pass 2: read, decode, and extract trigrams in parallel OUTSIDE `state.write()`.
-        let loaded_by_pos: Vec<Option<LoadedFileContent>> = if content_loaded && !updates.is_empty()
-        {
-            if updates.len() == 1 {
-                let u = &updates[0];
-                vec![
-                    u.load_content.then(|| {
-                        read_and_decode_for_index(&u.abs_path, &u.rel_posix, u.new_fp.len)
-                    }),
-                ]
-            } else {
-                let targets: Vec<LoadTarget> = updates
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, u)| u.load_content)
-                    .map(|(pos, u)| (pos, u.abs_path.clone(), u.rel_posix.clone(), u.new_fp.len))
-                    .collect();
-                let mut slots: Vec<Option<LoadedFileContent>> =
-                    (0..updates.len()).map(|_| None).collect();
-                for (pos, loaded) in load_targets_on_sync_pool(targets) {
-                    slots[pos] = Some(loaded);
-                }
-                slots
-            }
-        } else {
-            Vec::new()
+        // Move the existing paths onto the pool and keep one result slot per update.
+        let load = |update: &PendingUpdate| {
+            update.load_content.then(|| {
+                read_and_decode_for_index(&update.abs_path, &update.rel_posix, update.new_fp.len)
+            })
         };
+        let (updates, loaded_by_pos): (_, Vec<Option<LoadedFileContent>>) =
+            if !content_loaded || !updates.iter().any(|update| update.load_content) {
+                (updates, Vec::new())
+            } else if updates.len() == 1 {
+                let loaded = load(&updates[0]);
+                (updates, vec![loaded])
+            } else {
+                run_on_sync_pool(move || {
+                    let loaded = updates.par_iter().map(load).collect();
+                    (updates, loaded)
+                })
+            };
 
         // Pass 3: single brief write lock committing all updates, removals, and sharded trigrams.
         let mut resolved_paths: Vec<PathBuf> = Vec::new();
@@ -239,6 +229,9 @@ impl RepoHandle {
                 }
                 let old_bytes = file.text.as_ref().map_or(0, |t| t.len());
                 file.stamp = Default::default();
+                let version = state.next_file_version;
+                state.next_file_version = version.wrapping_add(1).max(1);
+                state.files[upd.idx].version = version;
                 state.disk_cache_exclusions.insert(upd.file_id);
                 content_changed = true;
                 if is_manifest_rel_path(&upd.rel_posix) {

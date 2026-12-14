@@ -18,7 +18,10 @@ pub use ast_cache::{
     CachedAstBundle, CachedOutlineEntry, FileAstCache, FileFingerprint, SymbolSearchIndex,
     SymbolSearchRow,
 };
-pub use catalog::{collect_walk_errors, read_snapshot_file, walk_snapshot};
+pub use catalog::{
+    collect_walk_errors, read_snapshot_file, read_stamped_text, read_stamped_text_auto_gb,
+    walk_snapshot,
+};
 pub use change_stamp::FileChangeStamp;
 #[cfg(windows)]
 pub use change_stamp::register_file_change_probe;

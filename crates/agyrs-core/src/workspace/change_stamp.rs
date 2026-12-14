@@ -28,17 +28,62 @@ pub(super) fn register_fixture_probe() {
 pub struct FileChangeStamp(pub(super) [u64; 3]);
 
 impl FileChangeStamp {
+    pub fn has_probe() -> bool {
+        #[cfg(windows)]
+        {
+            PROBE.get().is_some()
+        }
+        #[cfg(not(windows))]
+        false
+    }
+
     pub(super) fn capture(_file: &File) -> Self {
         #[cfg(windows)]
         {
             PROBE
                 .get()
                 .and_then(|probe| probe(_file))
+                .filter(|s| s[2] != 0)
                 .map(Self)
                 .unwrap_or_default()
         }
         #[cfg(not(windows))]
         Self::default()
+    }
+
+    /// Probes a regular file (never following symlinks/junctions) and returns its
+    /// `(FileFingerprint, FileChangeStamp)` from a single handle when a native probe is active.
+    pub fn probe_regular_file(path: &Path) -> Option<(FileFingerprint, Self)> {
+        #[cfg(windows)]
+        {
+            if PROBE.get().is_none() {
+                let meta = std::fs::symlink_metadata(path).ok()?;
+                return meta
+                    .is_file()
+                    .then(|| (FileFingerprint::from_metadata(&meta), Self::default()));
+            }
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_READ_ATTRIBUTES: u32 = 0x80;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            let file = File::options()
+                .access_mode(FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+                .ok()?;
+            let meta = file.metadata().ok()?;
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return None;
+            }
+            let fp = FileFingerprint::from_metadata(&meta);
+            Some((fp, Self::capture(&file)))
+        }
+        #[cfg(not(windows))]
+        {
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            meta.is_file()
+                .then(|| (FileFingerprint::from_metadata(&meta), Self::default()))
+        }
     }
 
     pub fn for_path(path: &Path, expected: FileFingerprint) -> Option<Self> {

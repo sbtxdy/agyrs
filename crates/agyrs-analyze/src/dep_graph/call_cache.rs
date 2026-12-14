@@ -1,6 +1,6 @@
 use agyrs_core::{CallGraphFile, ImportedModule};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 const MAX_BYTES: usize = 12 * 1024 * 1024;
 
@@ -42,6 +42,7 @@ impl ParsedFile {
 
 struct Entry {
     revision: String,
+    indexed: Option<Weak<str>>,
     parsed: Arc<ParsedFile>,
     weight: usize,
     last_used: u64,
@@ -57,21 +58,48 @@ pub(crate) struct CallCache {
 }
 
 impl CallCache {
-    pub(crate) fn get(&mut self, path: &str, rev: &str) -> Option<Arc<ParsedFile>> {
-        let entry = self
-            .entries
-            .get_mut(path)
-            .filter(|entry| entry.revision == rev)?;
+    fn hit(&mut self, path: &str, matches: impl FnOnce(&Entry) -> bool) -> Option<&Entry> {
+        let entry = self.entries.get_mut(path).filter(|entry| matches(entry))?;
         self.clock += 1;
         entry.last_used = self.clock;
+        Some(entry)
+    }
+
+    pub(crate) fn get_indexed(
+        &mut self,
+        path: &str,
+        text: &Arc<str>,
+    ) -> Option<(String, Arc<ParsedFile>)> {
+        // A forced refresh can publish different text with the same metadata.
+        let entry = self.hit(path, |entry| {
+            entry
+                .indexed
+                .as_ref()
+                .is_some_and(|saved| saved.ptr_eq(&Arc::downgrade(text)))
+        })?;
+        Some((entry.revision.clone(), Arc::clone(&entry.parsed)))
+    }
+
+    pub(crate) fn get(&mut self, path: &str, rev: &str) -> Option<Arc<ParsedFile>> {
+        let entry = self.hit(path, |entry| entry.revision == rev)?;
         Some(Arc::clone(&entry.parsed))
     }
 
-    pub(crate) fn insert(&mut self, path: &str, revision: &str, parsed: Arc<ParsedFile>) {
+    pub(crate) fn insert(
+        &mut self,
+        path: &str,
+        revision: &str,
+        indexed: Option<&Arc<str>>,
+        parsed: Arc<ParsedFile>,
+    ) {
         let weight = parsed.weight() + size_of::<Entry>() + path.len() + revision.len();
         if weight > MAX_BYTES / 4 {
             return;
         }
+        // Weak<str> keeps the allocation alive even after the catalog drops its
+        // last strong reference. Charge it to this LRU or cache only the syntax.
+        let indexed = indexed.filter(|text| weight + text.len() <= MAX_BYTES / 4);
+        let weight = weight + indexed.map_or(0, |text| text.len());
         if let Some(old) = self.entries.remove(path) {
             self.bytes -= old.weight;
         }
@@ -100,6 +128,7 @@ impl CallCache {
             path.to_owned(),
             Entry {
                 revision: revision.to_owned(),
+                indexed: indexed.map(Arc::downgrade),
                 parsed,
                 weight,
                 last_used: self.clock,

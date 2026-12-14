@@ -257,6 +257,77 @@ test('analysis defaults and bounds match real CLI, MCP, help and skill examples'
   }
 })
 
+test('warm trace follows a same-size, same-mtime re-export change after a scoped search', async context => {
+  const { cwd, call, cli } = await workspace(context, { layout: 'project' })
+  mkdirSync(join(cwd, 'ui'))
+  writeFileSync(join(cwd, 'app.ts'), "import { run } from './ui';\nfunction render() { run(); }\n")
+  for (const name of ['one', 'two']) {
+    writeFileSync(join(cwd, `ui/${name}.ts`), 'export function run() {}\n')
+  }
+  const barrel = join(cwd, 'ui/index.ts')
+  function forward(name) {
+    writeFileSync(barrel, `export { run } from './${name}';\n`)
+    utimesSync(barrel, 1600000000, 1600000000)
+    return statSync(barrel, { bigint: true })
+  }
+  const before = forward('one')
+  const search = await call('batch_search', { queries: [{ type: 'text', path: 'ui', pattern: 'run' }] })
+  assert.match(search, /ui\/index\.ts/)
+  const trace = () => call('trace', { symbol: 'render' })
+  const deps = () => call('analyze', { action: 'dep_graph', paths: ['app.ts'], direction: 'deps', depth: 2 })
+  const rdeps = file => call('analyze', { action: 'dep_graph', paths: [file], direction: 'rdeps', depth: 2 })
+  const original = await trace()
+  assert.match(original, /-> run \(ui\/one\.ts:1\)/)
+  assert.equal(await trace(), original)
+  assert.match(await deps(), /ui\/one\.ts/)
+  assert.doesNotMatch(await rdeps('ui/two.ts'), /ui\/index\.ts/)
+  const after = forward('two')
+  assert.equal(after.size, before.size)
+  assert.equal(after.mtimeNs, before.mtimeNs)
+  const updated = await trace()
+  assert.match(updated, /-> run \(ui\/two\.ts:1\)/)
+  assert.equal(updated, cli(['trace', 'render', '--no-ipc']))
+  const updatedDeps = await deps()
+  assert.match(updatedDeps, /ui\/two\.ts/)
+  assert.doesNotMatch(updatedDeps, /ui\/one\.ts/)
+  assert.equal(updatedDeps, cli(['analyze', 'dep_graph', '--path', 'app.ts', '--direction', 'deps', '--depth', '2', '--no-ipc']))
+  assert.match(await rdeps('ui/two.ts'), /ui\/index\.ts/)
+  assert.doesNotMatch(await rdeps('ui/one.ts'), /ui\/index\.ts/)
+  // Direct dep_graph refresh on a same-size, same-mtime edit without calling trace first.
+  const back = forward('one')
+  assert.equal(back.size, before.size)
+  assert.equal(back.mtimeNs, before.mtimeNs)
+  const revertedDeps = await deps()
+  assert.match(revertedDeps, /ui\/one\.ts/)
+  assert.doesNotMatch(revertedDeps, /ui\/two\.ts/)
+  assert.match(await rdeps('ui/one.ts'), /ui\/index\.ts/)
+  assert.doesNotMatch(await rdeps('ui/two.ts'), /ui\/index\.ts/)
+})
+
+test('trace rechecks extended alias configuration after dep_graph warms the resolver', async context => {
+  const { cwd, call, cli } = await workspace(context, { layout: 'project' })
+  writeFileSync(join(cwd, 'tsconfig.json'), '{"extends":"./base.json"}')
+  writeFileSync(join(cwd, 'app.ts'), "import { run } from '@app/api';\nfunction render() { run(); }\n")
+  for (const name of ['one', 'two']) {
+    mkdirSync(join(cwd, name))
+    writeFileSync(join(cwd, name, 'api.ts'), 'export function run() {}\n')
+  }
+  const config = join(cwd, 'base.json')
+  function pointAt(name) {
+    writeFileSync(config, JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@app/*': [`${name}/*`] } } }))
+    utimesSync(config, 1600000000, 1600000000)
+  }
+  pointAt('one')
+  const deps = () => call('analyze', { action: 'dep_graph', paths: ['app.ts'], direction: 'deps' })
+  assert.match(await deps(), /one\/api\.ts/)
+  assert.match(await call('trace', { symbol: 'render' }), /-> run \(one\/api\.ts:1\)/)
+  pointAt('two')
+  const updated = await call('trace', { symbol: 'render' })
+  assert.match(updated, /-> run \(two\/api\.ts:1\)/)
+  assert.equal(updated, cli(['trace', 'render', '--no-ipc']))
+  assert.match(await deps(), /two\/api\.ts/)
+})
+
 test('Windows scoped searches use the same disk spelling in CLI and resident MCP', async context => {
   const { cwd, call, cli } = await workspace(context, { layout: 'project' })
   mkdirSync(join(cwd, 'src/Lib'), { recursive: true })

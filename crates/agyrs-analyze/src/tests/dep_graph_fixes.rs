@@ -797,6 +797,201 @@ async fn dep_graph_invalidates_cached_resolver_and_rendered_cache_when_extended_
         "expected reverse edge from src/entry.ts to v2_updated/target.ts:\n{}",
         reverse_check.text
     );
+
+    // The library also has to detect overwritten configs without the native change probe.
+    let (catalog, manifest) = {
+        let state = repo.read_state();
+        (state.catalog_generation, state.manifest_generation)
+    };
+    assert!(
+        cache_ext
+            .cached_resolver_if_fresh(catalog, manifest)
+            .is_some()
+    );
+    let path = dir.path().join("tsconfig/base.json");
+    let before = std::fs::metadata(&path).unwrap();
+    let raw = std::fs::read_to_string(&path).unwrap();
+    dir.write(
+        "tsconfig/base.json",
+        &raw.replace("v2_updated", "v1_updated"),
+    );
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(before.modified().unwrap())
+        .unwrap();
+    assert!(
+        cache_ext
+            .cached_resolver_if_fresh(catalog, manifest)
+            .is_none()
+    );
+}
+
+#[test]
+fn oversized_extended_config_invalidates_on_removal_or_recovery() {
+    use crate::dep_graph::resolve::{ImportResolver, ResolvedImport};
+    use agyrs_core::ImportedModule;
+
+    let parent = TempDirGuard::new("dep-graph-oversized-extends");
+    parent.write("repo/tsconfig.json", r#"{"extends":"../shared"}"#);
+    parent.write("repo/a.ts", "import 'mod';\n");
+    parent.write("repo/src/mod.ts", "export const ok = 1;\n");
+    parent.write("shared.json", r#"{"compilerOptions":{"baseUrl":"src"}}"#);
+    parent.write("shared", &" ".repeat(512 * 1024 + 1));
+    let known = std::collections::HashSet::from(["a.ts".to_string(), "src/mod.ts".to_string()]);
+    let imp = ImportedModule {
+        alias: None,
+        specifier: "mod".to_string(),
+        line: 1,
+        end_line: 1,
+        kind: "import".to_string(),
+        is_reexport: false,
+    };
+
+    let r1 = ImportResolver::build(&parent.path().join("repo"), known.clone());
+    assert!(!r1.extra_config_files_stale());
+    assert!(matches!(
+        r1.resolve("a.ts", &imp),
+        ResolvedImport::External(_)
+    ));
+
+    // Removing the preferred candidate exposes shared.json without a repo change.
+    std::fs::remove_file(parent.path().join("shared")).expect("remove oversized config");
+    assert!(r1.extra_config_files_stale());
+
+    // Rebuilding after removal adopts shared.json and still watches higher-priority candidates.
+    let r2 = ImportResolver::build(&parent.path().join("repo"), known.clone());
+    assert!(!r2.extra_config_files_stale());
+    assert_eq!(
+        r2.resolve("a.ts", &imp),
+        ResolvedImport::Local(vec!["src/mod.ts".to_string()])
+    );
+
+    // Recreating `shared` as a regular file must invalidate BOTH the old and rebuilt resolvers.
+    parent.write("shared", "{}");
+    assert!(r1.extra_config_files_stale());
+    assert!(r2.extra_config_files_stale());
+
+    // Recreating `shared/tsconfig.json` as a directory candidate must also invalidate.
+    std::fs::remove_file(parent.path().join("shared")).expect("remove recovered file");
+    let r3 = ImportResolver::build(&parent.path().join("repo"), known);
+    assert!(!r3.extra_config_files_stale());
+    parent.write("shared/tsconfig.json", "{}");
+    assert!(r3.extra_config_files_stale());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn dep_graph_invalidates_same_size_same_mtime_source_edits_for_deps_and_rdeps() {
+    use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine, register_file_change_probe};
+    use std::fs::{File, FileTimes};
+    use std::os::windows::fs::FileTimesExt;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    if !crate::isolated_plugin_data::in_child() {
+        return;
+    }
+
+    const MODIFIED: u64 = 1_610_003_258;
+    register_file_change_probe(|file| {
+        let meta = file.metadata().ok()?;
+        if meta.modified().ok()? != UNIX_EPOCH + Duration::from_secs(MODIFIED) {
+            return None;
+        }
+        let stamp = meta.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
+        Some([1, 1, stamp.as_secs()])
+    });
+
+    let ws = TempDirGuard::new("dep-graph-same-fp-source");
+    let root = agyrs_core::paths::canonicalize_best_effort(ws.path());
+    ws.write("app.ts", "import { run } from './ui/index';\nrun();\n");
+    ws.write("ui/one.ts", "export function run() {}\n");
+    ws.write("ui/two.ts", "export function run() {}\n");
+    let barrel = root.join("ui/index.ts");
+    let write_barrel = |target: &str, created: u64| {
+        ws.write(
+            "ui/index.ts",
+            &format!("export {{ run }} from './{target}';\n"),
+        );
+        let times = FileTimes::new()
+            .set_created(UNIX_EPOCH + Duration::from_secs(created))
+            .set_modified(UNIX_EPOCH + Duration::from_secs(MODIFIED));
+        File::options()
+            .write(true)
+            .open(&barrel)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+    };
+    write_barrel("one", MODIFIED - 3);
+    let fp = FileFingerprint::from_path(&barrel).unwrap();
+
+    static ENGINE: std::sync::OnceLock<WorkspaceEngine> = std::sync::OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let cfg = agyrs_core::ToolRuntimeConfig {
+        workspace_engine: Some(engine),
+        ..Default::default()
+    };
+    let analyzer: std::sync::Arc<dyn agyrs_core::AstAnalyzer> =
+        std::sync::Arc::new(agyrs_outline::TreeSitterAstAnalyzer);
+    let run = |paths: &[&str], dir: &str| {
+        let args = json!({
+            "paths": paths,
+            "direction": dir,
+            "depth": 3
+        });
+        let root = root.clone();
+        let analyzer = std::sync::Arc::clone(&analyzer);
+        async move {
+            let out = run_dep_graph(args, &root, cfg, analyzer).await;
+            assert!(!out.is_error, "{}", out.text);
+            out.text
+        }
+    };
+
+    // Warm catalog content (as batch_search would) plus Deps, Rdeps, and FileAstCache.
+    engine.get_or_create_repo(&root).sync_if_needed(true);
+    let deps_v1 = run(&["app.ts"], "deps").await;
+    assert!(
+        deps_v1.contains("ui/one.ts") && !deps_v1.contains("ui/two.ts"),
+        "{deps_v1}"
+    );
+    let rdeps_v1 = run(&["ui/two.ts"], "rdeps").await;
+    assert!(!rdeps_v1.contains("ui/index.ts"), "{rdeps_v1}");
+
+    // Direct same-size/same-mtime rewrite (no trace in between): Deps and Rdeps both update.
+    write_barrel("two", MODIFIED - 2);
+    assert_eq!(FileFingerprint::from_path(&barrel), Some(fp));
+    let deps_v2 = run(&["app.ts"], "deps").await;
+    assert!(
+        deps_v2.contains("ui/two.ts") && !deps_v2.contains("ui/one.ts"),
+        "{deps_v2}"
+    );
+    let rdeps_v2 = run(&["ui/two.ts"], "rdeps").await;
+    assert!(rdeps_v2.contains("ui/index.ts"), "{rdeps_v2}");
+    let rdeps_one_v2 = run(&["ui/one.ts"], "rdeps").await;
+    assert!(!rdeps_one_v2.contains("ui/index.ts"), "{rdeps_one_v2}");
+
+    // Same-size/same-mtime rewrite followed by trace write-through: dep_graph stays in sync.
+    write_barrel("one", MODIFIED - 1);
+    assert_eq!(FileFingerprint::from_path(&barrel), Some(fp));
+    let traced = crate::trace::Graph::scan_with_engine(
+        std::slice::from_ref(&root),
+        analyzer.as_ref(),
+        Some(engine),
+        std::time::Instant::now() + Duration::from_secs(5),
+        || false,
+    )
+    .expect("trace after second rewrite");
+    assert!(!traced.sources.is_empty());
+    let deps_v3 = run(&["app.ts"], "deps").await;
+    assert!(
+        deps_v3.contains("ui/one.ts") && !deps_v3.contains("ui/two.ts"),
+        "{deps_v3}"
+    );
+    let rdeps_v3 = run(&["ui/one.ts"], "rdeps").await;
+    assert!(rdeps_v3.contains("ui/index.ts"), "{rdeps_v3}");
 }
 
 #[tokio::test]

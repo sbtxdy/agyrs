@@ -68,6 +68,58 @@ pub fn read_snapshot_file(root: &Path, path: &Path, limit: usize) -> Option<(Str
     (bytes.len() as u64 == metadata.len()).then_some((relative, bytes))
 }
 
+fn read_stamped_bytes(
+    path: &Path,
+    limit: u64,
+) -> Result<(BoundedBytesRead, FileChangeStamp), TextEncodingError> {
+    let mut stamp = FileChangeStamp::default();
+    let read = read_file_bytes_bounded_observed(path, limit, |file| {
+        stamp = FileChangeStamp::capture(file);
+    })?;
+    Ok((read, stamp))
+}
+
+/// Read an auto-decoded configuration and its version from the same handle.
+/// A default stamp requires content verification before reusing a parsed config.
+pub fn read_stamped_text(
+    path: &Path,
+    limit: u64,
+) -> Option<(String, FileFingerprint, FileChangeStamp)> {
+    read_stamped_text_inner(path, limit, false)
+}
+
+/// Read an auto-decoded source file (with GB18030 fallback, matching indexed text and
+/// `read_text_file_bounded_auto_gb_with_meta`) alongside its handle-bound fingerprint and stamp.
+pub fn read_stamped_text_auto_gb(
+    path: &Path,
+    limit: u64,
+) -> Option<(String, FileFingerprint, FileChangeStamp)> {
+    read_stamped_text_inner(path, limit, true)
+}
+
+fn read_stamped_text_inner(
+    path: &Path,
+    limit: u64,
+    auto_gb_fallback: bool,
+) -> Option<(String, FileFingerprint, FileChangeStamp)> {
+    let (BoundedBytesRead::Ok(bytes, meta), stamp) = read_stamped_bytes(path, limit).ok()? else {
+        return None;
+    };
+    let (decoded, _) = decode_text_vec_core(
+        bytes,
+        &path.to_string_lossy(),
+        RequestedEncoding::Auto,
+        auto_gb_fallback,
+        false,
+    )
+    .ok()?;
+    Some((
+        decoded.raw_content,
+        FileFingerprint::from_metadata(&meta),
+        stamp,
+    ))
+}
+
 pub(super) struct LoadedFileContent {
     pub(super) fingerprint: Option<FileFingerprint>,
     pub(super) stamp: FileChangeStamp,
@@ -108,16 +160,14 @@ pub(super) fn decode_indexed_file(
     if size_hint > MAX_INDEXED_FILE_BYTES {
         return LoadedFileContent::empty(IndexedDecodeKind::TooLarge);
     }
-    let mut stamp = FileChangeStamp::default();
-    let read = read_file_bytes_bounded_observed(abs_path, MAX_INDEXED_FILE_BYTES, |file| {
-        stamp = FileChangeStamp::capture(file);
-    });
-    let (raw, fingerprint) = match read {
-        Ok(BoundedBytesRead::Ok(buf, meta)) => (buf, Some(FileFingerprint::from_metadata(&meta))),
-        Ok(BoundedBytesRead::TooLarge(_)) => {
+    let (raw, fingerprint, stamp) = match read_stamped_bytes(abs_path, MAX_INDEXED_FILE_BYTES) {
+        Ok((BoundedBytesRead::Ok(buf, meta), stamp)) => {
+            (buf, Some(FileFingerprint::from_metadata(&meta)), stamp)
+        }
+        Ok((BoundedBytesRead::TooLarge(_), _)) => {
             return LoadedFileContent::empty(IndexedDecodeKind::TooLarge);
         }
-        Ok(BoundedBytesRead::NotRegularFile) | Err(_) => {
+        Ok((BoundedBytesRead::NotRegularFile, _)) | Err(_) => {
             return LoadedFileContent::empty(IndexedDecodeKind::Unreadable);
         }
     };

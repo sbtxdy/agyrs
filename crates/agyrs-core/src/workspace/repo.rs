@@ -54,6 +54,8 @@ pub struct IndexedFile {
     pub abs_path: PathBuf,
     pub fingerprint: FileFingerprint,
     pub stamp: super::FileChangeStamp,
+    /// Monotonic per-repo revision incremented whenever this entry is created or refreshed.
+    pub version: u64,
     pub decode_kind: IndexedDecodeKind,
     pub text: Option<Arc<str>>,
 }
@@ -86,6 +88,7 @@ pub struct RepoState {
     /// `DEFAULT_IGNORE_DIRS` paths) so `diff_impact` never serves stale worktree diffs.
     pub worktree_event_generation: u64,
     pub next_file_id: u32,
+    pub(super) next_file_version: u64,
     /// Sorted by `cmp_dfs_posix` for exact `batch_search` ordering parity.
     pub files: Vec<IndexedFile>,
     /// Sorted by `cmp_dfs_posix`.
@@ -133,6 +136,7 @@ impl RepoState {
             git_meta_generation: 0,
             worktree_event_generation: 0,
             next_file_id: 1,
+            next_file_version: 1,
             files: Vec::new(),
             dirs: Vec::new(),
             path_to_idx: HashMap::new(),
@@ -814,6 +818,7 @@ mod invariant_tests {
                 mtime_ns: 1,
             },
             stamp: Default::default(),
+            version: 1,
             decode_kind: IndexedDecodeKind::Unloaded,
             text: None,
         });

@@ -7,6 +7,9 @@ use parking_lot::Mutex;
 use proptest::prelude::*;
 use serde_json::{Value, json};
 
+#[path = "../../../../tests/isolated_plugin_data.rs"]
+mod isolated_plugin_data;
+
 fn cfg() -> ToolRuntimeConfig {
     ToolRuntimeConfig {
         workspace_engine: Some(agyrs_core::workspace::WorkspaceEngine::global()),
@@ -71,6 +74,34 @@ async fn current_id_selects_only_matching_earlier_runs_and_rechecks_source() {
     let stale = selected().await.expect("stale");
     assert_eq!(stale.state, "stale");
     assert_eq!(stale.test_count_drop, None);
+}
+
+#[test]
+fn failure_context_preserves_diagnostics_when_verification_history_is_corrupt() {
+    if !isolated_plugin_data::in_child() {
+        return;
+    }
+    let workspace = std::env::temp_dir().join("workspace");
+    fs::create_dir(&workspace).expect("create workspace");
+    let root = agyrs_core::paths::canonicalize_best_effort(&workspace);
+    let session_id = "broken-history";
+    let history = registry::with_session_for_scope(&root, Some(session_id), |session| {
+        Ok(session.dir.join("verify-delta-v1.json"))
+    })
+    .expect("open test session");
+    fs::write(&history, "invalid").expect("corrupt test history");
+
+    let (report, context) =
+        delta::report_run_with_snapshot(&root.join("."), session_id, "missing", |canonical| {
+            assert_eq!(canonical, root);
+            (delta::scan_workspace_files(canonical), "diagnostics")
+        });
+    assert!(report.is_err());
+    assert_eq!(context, "diagnostics");
+    assert_eq!(
+        fs::read_to_string(history).expect("read history"),
+        "invalid"
+    );
 }
 
 #[tokio::test]

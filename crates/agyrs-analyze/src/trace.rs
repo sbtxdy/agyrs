@@ -4,10 +4,11 @@ use crate::identity::{Bindings, Resolution};
 use crate::workspace_io::read_current_text;
 use agyrs_core::ignore_rules::build_repo_walk_builder;
 use agyrs_core::lang::{FileLang, detect_file_lang, powershell_command_name};
-use agyrs_core::paths::{canonicalize_best_effort, find_git_root, rel_posix_under};
+use agyrs_core::paths::{canonicalize_best_effort, find_git_root, join_posix, rel_posix_under};
 use agyrs_core::rev::content_rev;
-use agyrs_core::workspace::WorkspaceEngine;
+use agyrs_core::workspace::{FileChangeStamp, RepoHandle, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, CallDispatch, CallFunction, CallSite};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -135,6 +136,82 @@ fn family(path: &Path) -> Option<FileLang> {
     }
 }
 
+struct TraceCache {
+    repo: Arc<RepoHandle>,
+    graph: Arc<CachedRepoDepGraph>,
+    prefix: String,
+}
+
+impl TraceCache {
+    fn new(engine: &WorkspaceEngine, root: &Path) -> Option<Self> {
+        let repo = engine.get_or_create_repo(root);
+        let prefix = rel_posix_under(repo.root(), root)?;
+        let graph = repo.dep_graph_extension(CachedRepoDepGraph::new);
+        Some(Self {
+            repo,
+            graph,
+            prefix,
+        })
+    }
+
+    fn indexed_text(&self, path: &Path, key: &str) -> Option<Arc<str>> {
+        let (text, fp, stamp) = {
+            let state = self.repo.read_state();
+            let file = state.files.get(*state.path_to_idx.get(key)?)?;
+            if file.fingerprint.len > MAX_FILE_BYTES || file.stamp == FileChangeStamp::default() {
+                return None;
+            }
+            (file.text.clone()?, file.fingerprint, file.stamp)
+        };
+        // Watcher events can lag behind the walk, even for same-size replacements.
+        // The handle probe also checks the fingerprint. Never do I/O under the catalog lock.
+        if FileChangeStamp::for_path(path, fp) != Some(stamp) {
+            self.repo.apply_write_through(&[path.to_owned()]);
+            return None;
+        }
+        Some(text)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static REVISION_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn parse_file(
+    analyzer: &dyn AstAnalyzer,
+    cache: Option<&TraceCache>,
+    path: &Path,
+    key: &str,
+    source: &str,
+    indexed: Option<&Arc<str>>,
+) -> Option<(String, Arc<ParsedFile>)> {
+    let calls = cache.map(|cache| &cache.graph.calls);
+    if let (Some(calls), Some(text)) = (calls, indexed)
+        && let Some(hit) = calls.lock().get_indexed(key, text)
+    {
+        return Some(hit);
+    }
+    #[cfg(test)]
+    REVISION_HASHES.set(REVISION_HASHES.get() + 1);
+    let revision = content_rev(source);
+    let file = match calls.and_then(|calls| calls.lock().get(key, &revision)) {
+        Some(hit) if indexed.is_none() => return Some((revision, hit)),
+        // Associate an existing parse with the newly loaded indexed text.
+        Some(hit) => hit,
+        None => {
+            let (graph, imports) = analyzer.extract_calls_and_imports(path, source)?;
+            Arc::new(ParsedFile { graph, imports })
+        }
+    };
+    if let Some(calls) = calls {
+        calls
+            .lock()
+            .insert(key, &revision, indexed, Arc::clone(&file));
+    }
+    Some((revision, file))
+}
+
 impl Graph {
     pub fn scan(
         roots: &[PathBuf],
@@ -205,23 +282,20 @@ impl Graph {
                 }
                 files.push((entry.into_path(), index, family));
             }
-            let repository = engine
-                .map(|engine| engine.get_or_create_repo(&root))
-                .filter(|repo| repo.root() == root);
-            let cache = repository
-                .as_ref()
-                .map(|repo| repo.dep_graph_extension(CachedRepoDepGraph::new));
+            let cache = engine.and_then(|engine| TraceCache::new(engine, &root));
+            // Subdirectory scans can share syntax, but resolve imports within their own root.
             let resolver = cache
                 .as_ref()
-                .zip(repository.as_ref())
-                .and_then(|(cache, repo)| {
-                    repo.sync_if_needed(false);
-                    let state = repo.read_state();
+                .filter(|cache| cache.prefix.is_empty())
+                .and_then(|cache| {
+                    cache.repo.sync_if_needed(false);
+                    let (catalog, manifest) = {
+                        let state = cache.repo.read_state();
+                        (state.catalog_generation, state.manifest_generation)
+                    };
                     cache
-                        .cached_resolver_if_fresh(
-                            state.catalog_generation,
-                            state.manifest_generation,
-                        )
+                        .graph
+                        .cached_resolver_if_fresh(catalog, manifest)
                         .filter(|resolver| {
                             known.iter().all(|file| resolver.contains_known_file(file))
                         })
@@ -244,7 +318,17 @@ impl Graph {
                 graph.partial = true;
                 continue;
             };
-            let Some((source, _)) = read_current_text(&path, MAX_FILE_BYTES, None) else {
+            let cache = cache.as_ref();
+            let scoped_key = cache
+                .filter(|cache| !cache.prefix.is_empty())
+                .map(|cache| join_posix(&cache.prefix, &relative));
+            let key = scoped_key.as_deref().unwrap_or(&relative);
+            let indexed = cache.and_then(|cache| cache.indexed_text(&path, key));
+            let source = if let Some(text) = indexed.as_deref() {
+                Cow::Borrowed(text)
+            } else if let Some((text, _)) = read_current_text(&path, MAX_FILE_BYTES, None) {
+                text
+            } else {
                 graph.partial = true;
                 continue;
             };
@@ -253,29 +337,11 @@ impl Graph {
                 graph.partial = true;
                 break;
             }
-            let revision = content_rev(&source);
-            let parsed = if let Some(hit) = cache
-                .as_ref()
-                .and_then(|cache| cache.calls.lock().get(&relative, &revision))
-            {
-                hit
-            } else {
-                let Some((calls, imports)) = analyzer.extract_calls_and_imports(&path, &source)
-                else {
-                    graph.partial = true;
-                    continue;
-                };
-                let file = Arc::new(ParsedFile {
-                    graph: calls,
-                    imports,
-                });
-                if let Some(cache) = cache {
-                    cache
-                        .calls
-                        .lock()
-                        .insert(&relative, &revision, Arc::clone(&file));
-                }
-                file
+            let Some((revision, parsed)) =
+                parse_file(analyzer, cache, &path, key, &source, indexed.as_ref())
+            else {
+                graph.partial = true;
+                continue;
             };
             let lines: Vec<_> = source.lines().collect();
             let mut bindings =
@@ -567,6 +633,94 @@ fn bare_alias() { renamed(); }
         let graph = scan(&ws);
         assert_edge(&graph, "call_a", "pkg/a.py", 1);
         assert_edge(&graph, "call_b", "pkg/b.py", 2);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn scoped_trace_reuses_indexed_revision_and_rejects_a_changed_stamp() {
+        use agyrs_core::workspace::{FileFingerprint, register_file_change_probe};
+        use std::fs::{File, FileTimes};
+        use std::os::windows::fs::FileTimesExt;
+        use std::time::UNIX_EPOCH;
+
+        if !crate::isolated_plugin_data::in_child() {
+            return;
+        }
+
+        // The library test binary has no native host. Restrict its probe to this fixture.
+        const MODIFIED: u64 = 1_610_002_147;
+        register_file_change_probe(|file| {
+            let meta = file.metadata().ok()?;
+            if meta.modified().ok()? != UNIX_EPOCH + Duration::from_secs(MODIFIED) {
+                return None;
+            }
+            let stamp = meta.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
+            Some([1, 1, stamp.as_secs()])
+        });
+        let ws = TempDirGuard::new("trace-stamp");
+        let root = canonicalize_best_effort(ws.path());
+        let key = "src/lib.rs";
+        let path = root.join(key);
+        let write = |name: &str, created| {
+            let source =
+                format!("fn one() {{}}\r\nfn two() {{}}\r\nfn entry() {{ {name}(); }}\r\n");
+            ws.write(key, &source);
+            let times = FileTimes::new()
+                .set_created(UNIX_EPOCH + Duration::from_secs(created))
+                .set_modified(UNIX_EPOCH + Duration::from_secs(MODIFIED));
+            File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_times(times)
+                .unwrap();
+            source
+        };
+        let first = write("one", MODIFIED - 2);
+        let engine = WorkspaceEngine::new_default();
+        let cache = TraceCache::new(&engine, &root).unwrap();
+        cache.repo.sync_if_needed(true);
+        let text = cache.indexed_text(&path, key).unwrap();
+        let fp = FileFingerprint::from_path(&path).unwrap();
+        assert_eq!(&*text, first);
+        let scan = || {
+            Graph::scan_with_engine(
+                &[root.join("src")],
+                &TreeSitterAstAnalyzer,
+                Some(&engine),
+                Instant::now() + Duration::from_secs(5),
+                || false,
+            )
+            .unwrap()
+        };
+        assert_edge(&scan(), "entry", "lib.rs", 1);
+        let (rev, parsed) = cache.graph.calls.lock().get_indexed(key, &text).unwrap();
+        assert_eq!(rev, content_rev(&first));
+        let hashes = REVISION_HASHES.get();
+        assert_eq!(scan().sources[0].revision, rev);
+        assert_eq!(REVISION_HASHES.get(), hashes);
+        let (_, reused) = cache.graph.calls.lock().get_indexed(key, &text).unwrap();
+        assert!(Arc::ptr_eq(&parsed, &reused));
+
+        // Explicit write-through forces a new allocation even if both clocks match.
+        let second = write("two", MODIFIED - 2);
+        cache.repo.apply_write_through(std::slice::from_ref(&path));
+        cache.repo.sync_if_needed(true);
+        let fresh = cache.indexed_text(&path, key).unwrap();
+        assert!(!Arc::ptr_eq(&fresh, &text));
+        assert_eq!(FileFingerprint::from_path(&path), Some(fp));
+        let refreshed = scan();
+        assert_edge(&refreshed, "entry", "lib.rs", 2);
+        assert_eq!(refreshed.sources[0].revision, content_rev(&second));
+        assert_eq!(REVISION_HASHES.get(), hashes + 1);
+
+        // The parent catalog still holds the old text when the scoped trace starts.
+        let third = write("one", MODIFIED - 1);
+        assert_eq!(FileFingerprint::from_path(&path), Some(fp));
+        let changed = scan();
+        assert_edge(&changed, "entry", "lib.rs", 1);
+        assert_eq!(changed.sources[0].revision, content_rev(&third));
+        assert!(cache.graph.calls.lock().get_indexed(key, &fresh).is_none());
     }
 
     #[test]

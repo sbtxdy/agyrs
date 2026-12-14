@@ -528,7 +528,41 @@ pub async fn report_selected(
     let scope = Scope::new(cwd, session_id);
     blocking(move || {
         let source = snapshot(&scope.root);
-        scope.with_history(|session, mut history| {
+        scope.report_selected(
+            checkpoint,
+            baseline,
+            current_id.as_deref(),
+            source.as_deref(),
+        )
+    })
+    .await
+}
+
+/// Blocking read for a retained log. Capture once on the canonical root, before taking
+/// session locks. A partial inventory supplies `None` and must never trigger a rescan.
+/// The caller keeps its diagnostic context even if the history cannot be read.
+pub fn report_run_with_snapshot<T>(
+    cwd: &Path,
+    session_id: &str,
+    current_id: &str,
+    capture: impl FnOnce(&Path) -> (Option<BTreeMap<String, String>>, T),
+) -> (Result<Report, String>, T) {
+    let scope = Scope::new(cwd, Some(session_id));
+    let (files, context) = capture(&scope.root);
+    let source = files.and_then(|files| fingerprint_files(&files));
+    let report = scope.report_selected(None, None, Some(current_id), source.as_deref());
+    (report, context)
+}
+
+impl Scope {
+    fn report_selected(
+        &self,
+        checkpoint: Option<String>,
+        baseline: Option<String>,
+        current_id: Option<&str>,
+        source: Option<&str>,
+    ) -> Result<Report, String> {
+        self.with_history(|session, mut history| {
             // Narrow the in-memory view before selecting a baseline. A later run can never
             // serve as the baseline for an earlier one, even when it finished first.
             if let Some(id) = current_id {
@@ -539,11 +573,11 @@ pub async fn report_selected(
             }
             let mut selected = baseline.as_deref();
             let target = match checkpoint {
-                Some(target) => match session.resolve(&scope.root, &target) {
+                Some(target) => match session.resolve(&self.root, &target) {
                     Ok(id) => {
                         if session
                             .labels
-                            .contains_key(&(scope.root.clone(), target.clone()))
+                            .contains_key(&(self.root.clone(), target.clone()))
                         {
                             let Some(pin) = history.marks.get(&sha256_hex(target.as_bytes()))
                             else {
@@ -569,16 +603,9 @@ pub async fn report_selected(
                 },
                 None => None,
             };
-            Ok(compare(
-                &history,
-                session,
-                source.as_deref(),
-                target,
-                selected,
-            ))
+            Ok(compare(&history, session, source, target, selected))
         })
-    })
-    .await
+    }
 }
 
 pub async fn verified_summary(cwd: &Path, session_id: &str, checkpoint: &str) -> Option<Summary> {

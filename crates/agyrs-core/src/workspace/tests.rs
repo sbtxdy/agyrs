@@ -151,6 +151,66 @@ fn trimming_overlapping_scopes_only_credits_files_that_will_be_unloaded() {
 }
 
 #[test]
+fn scoped_population_preserves_sparse_file_ids_and_retries_the_failed_path() {
+    let root = make_local_test_dir("sparse-populate");
+    let retry = root.join("c.rs");
+    fs::write(root.join("b.md"), "retained").unwrap();
+    fs::write(&retry, "original").unwrap();
+    fs::write(root.join("d.txt"), "outside").unwrap();
+    fs::write(root.join("e.rs"), "omega").unwrap();
+    let repo = RepoHandle::new(
+        canonicalize_best_effort(&root),
+        1024 * 1024,
+        Arc::new(FileAstCache::new(1024)),
+        1,
+        None,
+    );
+    repo.full_catalog_sync(true, false);
+    // Insert an earlier path so DFS positions and stable IDs differ.
+    fs::write(root.join("a.rs"), "alpha").unwrap();
+    repo.full_catalog_sync(true, false);
+    repo.sync_search_scopes(&[SearchContentScope::new("", Some("md")).unwrap()]);
+    assert_eq!(repo.content_read_count(), 1);
+
+    // Keep the path present for retry scheduling while making the file unreadable.
+    fs::remove_file(&retry).unwrap();
+    fs::create_dir(&retry).unwrap();
+    let rust = [SearchContentScope::new("", Some("rs")).unwrap()];
+    repo.sync_search_scopes(&rust);
+    assert_eq!(repo.content_read_count(), 4);
+    assert_eq!(repo.pending_unreadable_count(), 1);
+    {
+        let state = repo.read_state();
+        let failed = &state.files[state.path_to_idx["c.rs"]];
+        assert_eq!(failed.decode_kind, IndexedDecodeKind::Unreadable);
+        assert_eq!(failed.fingerprint, FileFingerprint::INVALID);
+        assert!(state.files[state.path_to_idx["d.txt"]].text.is_none());
+    }
+
+    fs::remove_dir(&retry).unwrap();
+    fs::write(&retry, "recovered").unwrap();
+    repo.sync_search_scopes(&rust);
+    assert_eq!(repo.pending_unreadable_count(), 0);
+    let state = repo.read_state();
+    let index = state.trigrams.as_ref().unwrap();
+    for (name, text) in [
+        ("a.rs", "alpha"),
+        ("b.md", "retained"),
+        ("c.rs", "recovered"),
+        ("e.rs", "omega"),
+    ] {
+        let file = &state.files[state.path_to_idx[name]];
+        assert_eq!(file.text.as_deref(), Some(text));
+        assert_eq!(
+            index.query_literal(text, true),
+            TrigramQueryResult::Candidates(vec![file.id])
+        );
+    }
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn scoped_index_updates_only_selected_files_and_obeys_budget_when_widened() {
     let root = make_local_test_dir("scoped-write-through");
     let files = ["a.rs", "b.md", "c.rs", "d.txt"];
@@ -2092,6 +2152,49 @@ fn write_through_during_pending_full_rescan_forces_rehash_for_same_size_same_mti
             TrigramQueryResult::Candidates(ref v) if v.len() == 1
         ));
     }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn file_version_strictly_advances_across_incremental_dirty_and_full_sync() {
+    let root = make_local_test_dir("file-version-monotonic");
+    let canon_root = canonicalize_best_effort(&root);
+    let file_a = canon_root.join("a.rs");
+    fs::write(&file_a, "pub fn v1() {}\n").unwrap();
+
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(&canon_root);
+    repo.full_catalog_sync(true, true);
+    let v1 = {
+        let st = repo.read_state();
+        st.files[st.path_to_idx["a.rs"]].version
+    };
+
+    // Incremental update via `dirty.rs` must allocate a strictly newer version and advance `next_file_version`.
+    fs::write(&file_a, "pub fn v2_longer() {}\n").unwrap();
+    let dirty_set = std::collections::HashSet::from([file_a.clone()]);
+    assert!(!repo.apply_incremental_dirty_paths(&dirty_set));
+    let v2 = {
+        let st = repo.read_state();
+        st.files[st.path_to_idx["a.rs"]].version
+    };
+    assert!(
+        v2 > v1,
+        "dirty update must advance version: v1={v1} v2={v2}"
+    );
+
+    // Subsequent full sync must never reuse `v2`.
+    fs::write(&file_a, "pub fn v3_even_longer() {}\n").unwrap();
+    repo.full_catalog_sync(true, true);
+    let v3 = {
+        let st = repo.read_state();
+        st.files[st.path_to_idx["a.rs"]].version
+    };
+    assert!(
+        v3 > v2,
+        "full sync after dirty update must not reuse version: v2={v2} v3={v3}"
+    );
 
     let _ = fs::remove_dir_all(&root);
 }

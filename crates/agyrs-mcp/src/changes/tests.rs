@@ -361,8 +361,7 @@ impl TempWorkspaceGuard {
             "agyrs-mcp-changes-{label}-{}-{id}",
             std::process::id()
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp workspace");
+        std::fs::create_dir(&dir).expect("create exclusive temp workspace");
         let canon = agyrs_core::paths::canonicalize_best_effort(&dir);
         Self { dir, canon }
     }
@@ -397,10 +396,6 @@ impl TempWorkspaceGuard {
 impl Drop for TempWorkspaceGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
-        if let Some(plugin_data) = agyrs_core::paths::resolve_plugin_data_dir() {
-            let ws_key = agyrs_core::paths::short_path_hash(&self.canon);
-            let _ = std::fs::remove_dir_all(plugin_data.join("checkpoints").join(ws_key));
-        }
     }
 }
 
@@ -454,6 +449,9 @@ fn resident_config() -> ToolRuntimeConfig {
 
 #[tokio::test]
 async fn rollback_on_verify_fail_keeps_changes_complete_before_and_after_next_edit() {
+    if !crate::isolated_plugin_data::in_child() {
+        return;
+    }
     let ws = TempWorkspaceGuard::new("rb-complete");
     std::fs::create_dir_all(ws.dir.join("src")).expect("mkdir src");
     std::fs::write(ws.dir.join("src/app.rs"), "fn main() { /* v0 */ }\n").expect("seed app.rs");
@@ -556,9 +554,86 @@ async fn rollback_on_verify_fail_keeps_changes_complete_before_and_after_next_ed
 }
 
 #[tokio::test]
+async fn failure_context_captures_once_per_read_and_detects_external_drift() {
+    use crate::edit_services::{
+        SNAPSHOT_CAPTURES, diagnostic_files, diagnostic_files_for_run,
+        ensure_verify_delta_snapshot_provider,
+    };
+    use agyrs_edits::verify_delta::Recording;
+    use std::fs;
+
+    if !crate::isolated_plugin_data::in_child() {
+        return;
+    }
+    let ws = TempWorkspaceGuard::new("failure-context");
+    let src = ws.dir.join("src");
+    fs::create_dir(&src).expect("create src");
+    let file = src.join("lib.rs");
+    fs::write(&file, "old").expect("seed");
+    let root = src.join("..");
+    let session = "failure-context";
+    ensure_verify_delta_snapshot_provider();
+    let record = || async {
+        let run = Recording::begin(&root, Some(session), "check", "bash", &src)
+            .await
+            .expect("begin");
+        let id = run.id().to_owned();
+        let status = run
+            .finish_status(agyrs_verify::delta::Observation {
+                fingerprints: [sha256_hex(b"error")].into(),
+                status: "failed",
+                tests: "ran",
+                test_count: None,
+            })
+            .await
+            .expect("finish");
+        assert_eq!(status, "failed");
+        id
+    };
+    let baseline = record().await;
+    let current = record().await;
+    let errors = [r"src\lib.rs:1:1: error: missing name".to_string()];
+    let read = |id: &str| {
+        let before = SNAPSHOT_CAPTURES.get();
+        let (files, report) = diagnostic_files_for_run(&root, &errors, session, id);
+        assert_eq!(SNAPSHOT_CAPTURES.get() - before, 1);
+        (files, report.expect("read verification"))
+    };
+
+    let expected_source = diagnostic_files(&root, &errors);
+    let (initial, report) = read(&current);
+    assert_eq!(report.state, "compared");
+    assert_eq!(report.baseline.as_ref(), Some(&baseline));
+    assert_eq!(initial, expected_source);
+    assert_eq!(initial["files"][0]["sha256"], sha256_hex(b"old"));
+    assert_eq!(read(&baseline).1.state, "first_run");
+    assert_eq!(read("missing").1.state, "current_not_found");
+
+    fs::write(&file, "new").expect("external edit");
+    let (changed, report) = read(&current);
+    assert_eq!(report.state, "stale");
+    assert_eq!(changed["files"][0]["sha256"], sha256_hex(b"new"));
+
+    // The visible file matches the record again, but an oversized file prevents comparison.
+    fs::write(&file, "old").expect("restore");
+    fs::File::create(ws.dir.join("large.bin"))
+        .expect("create large file")
+        .set_len(2 * 1024 * 1024 + 1)
+        .expect("exceed per-file limit");
+    let (partial, report) = read(&current);
+    assert_eq!(partial["partial"], true);
+    assert_eq!(partial["files"], initial["files"]);
+    assert_eq!(report.state, "incomplete");
+}
+
+#[tokio::test]
 async fn verify_delta_and_worktree_evidence_match_byte_for_byte_with_gitignore_dotfiles_subdirs_and_symlinks()
  {
     use agyrs_verify::delta::Observation;
+
+    if !crate::isolated_plugin_data::in_child() {
+        return;
+    }
 
     // 1. Direct fallback vs capture_worktree_evidence parity on non-git workspace with subdirs,
     //    .gitignore rules, untracked dotfiles, and best-effort symlink.

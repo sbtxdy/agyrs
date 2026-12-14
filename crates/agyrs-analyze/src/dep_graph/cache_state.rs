@@ -2,9 +2,11 @@
 
 use super::graph::{ResolvedFileEdges, resolve_imports_to_edges};
 use super::resolve::ImportResolver;
-use crate::workspace_io::{read_bounded_text_with_fp, regular_file_fingerprint};
 use agyrs_core::encoding::normalize_crlf_cow;
-use agyrs_core::workspace::{FileFingerprint, IndexedFile, RepoState, WorkspaceEngine};
+use agyrs_core::workspace::{
+    FileChangeStamp, FileFingerprint, IndexedFile, RepoHandle, RepoState, WorkspaceEngine,
+    read_stamped_text_auto_gb,
+};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, ImportedModule};
 use parking_lot::Mutex;
 use rayon::prelude::*;
@@ -23,12 +25,35 @@ const ROOT_MANIFEST_PROBES: &[&str] = &[
     "jsconfig.json",
 ];
 
-pub(super) type ManifestFingerprints = Arc<[(PathBuf, Option<FileFingerprint>)]>;
+pub(super) type ManifestFingerprints = Arc<[(PathBuf, Option<(FileFingerprint, FileChangeStamp)>)]>;
 
 pub(super) struct CachedFileEntry {
     pub(super) fingerprint: FileFingerprint,
+    pub(super) stamp: FileChangeStamp,
+    pub(super) catalog_version: u64,
     pub(super) imports: Arc<[ImportedModule]>,
     pub(super) edges: ResolvedFileEdges,
+}
+
+impl CachedFileEntry {
+    pub(super) fn matches_live(
+        &self,
+        live_fp: FileFingerprint,
+        live_stamp: FileChangeStamp,
+        catalog_version: u64,
+    ) -> bool {
+        self.fingerprint == live_fp
+            && self.stamp == live_stamp
+            && self.catalog_version == catalog_version
+    }
+
+    pub(super) fn matches_task(&self, task: &ExtractTask) -> bool {
+        self.fingerprint == task.fingerprint
+            && self.catalog_version == task.catalog_version
+            && (self.stamp == FileChangeStamp::default()
+                || task.stamp == FileChangeStamp::default()
+                || self.stamp == task.stamp)
+    }
 }
 
 pub(super) fn is_dep_graph_manifest_rel(rel_posix: &str) -> bool {
@@ -46,42 +71,45 @@ pub(super) fn snapshot_manifest_fingerprints(
 ) -> ManifestFingerprints {
     let cap = manifest_paths.len() + ROOT_MANIFEST_PROBES.len();
     let mut seen: HashSet<PathBuf> = HashSet::with_capacity(cap);
-    let mut out: Vec<(PathBuf, Option<FileFingerprint>)> = Vec::with_capacity(cap);
+    let mut out: Vec<(PathBuf, Option<(FileFingerprint, FileChangeStamp)>)> =
+        Vec::with_capacity(cap);
     for path in ROOT_MANIFEST_PROBES
         .iter()
         .map(|name| root.join(name))
         .chain(manifest_paths.iter().cloned())
     {
         if seen.insert(path.clone()) {
-            let fp = regular_file_fingerprint(&path);
-            out.push((path, fp));
+            let state = FileChangeStamp::probe_regular_file(&path);
+            out.push((path, state));
         }
     }
     Arc::from(out)
 }
 
-pub(super) fn are_manifest_fingerprints_stale(fps: &[(PathBuf, Option<FileFingerprint>)]) -> bool {
+pub(super) fn are_manifest_fingerprints_stale(
+    fps: &[(PathBuf, Option<(FileFingerprint, FileChangeStamp)>)],
+) -> bool {
     fps.iter()
-        .any(|(path, expected)| regular_file_fingerprint(path) != *expected)
+        .any(|(path, expected)| FileChangeStamp::probe_regular_file(path) != *expected)
 }
 
-pub(super) fn probe_live_fingerprints(
+pub(super) fn probe_live_states(
     candidates: Vec<ExtractTask>,
-) -> Vec<(ExtractTask, Option<FileFingerprint>)> {
+) -> Vec<(ExtractTask, Option<(FileFingerprint, FileChangeStamp)>)> {
     if candidates.len() >= 64 {
         candidates
             .into_par_iter()
             .map(|task| {
-                let live_fp = regular_file_fingerprint(&task.abs_path);
-                (task, live_fp)
+                let live = FileChangeStamp::probe_regular_file(&task.abs_path);
+                (task, live)
             })
             .collect()
     } else {
         candidates
             .into_iter()
             .map(|task| {
-                let live_fp = regular_file_fingerprint(&task.abs_path);
-                (task, live_fp)
+                let live = FileChangeStamp::probe_regular_file(&task.abs_path);
+                (task, live)
             })
             .collect()
     }
@@ -98,7 +126,13 @@ pub(super) struct DepGraphCacheState {
     pub(super) catalog_generation: u64,
     pub(super) manifest_generation: u64,
     pub(super) synced_content_generation: u64,
+    /// Monotonic epoch bumped whenever `resolver` is replaced (even at identical repo
+    /// generations, e.g. external `tsconfig` `extends` changes or live file resurrection).
+    pub(super) resolver_epoch: u64,
     pub(super) resolver: Option<Arc<ImportResolver>>,
+    /// Repo-relative paths transiently pruned from `resolver.known_files` in Step 3 while still
+    /// present in `RepoState`; checked outside locks so `Deps` notices if any reappear on disk.
+    pub(super) resolver_pruned_files: HashSet<String>,
     /// Live disk fingerprints of tracked manifest/config files captured when `resolver` was built.
     /// Verified on `watcher_active == true` so lagged watcher events never reuse a stale resolver.
     pub(super) manifest_fingerprints: Option<ManifestFingerprints>,
@@ -242,11 +276,15 @@ impl DepGraphCacheState {
     pub(super) fn filter_dirty_tasks(&self, candidates: Vec<ExtractTask>) -> Vec<ExtractTask> {
         candidates
             .into_iter()
-            .filter(|t| {
-                !self
-                    .files
-                    .get(&t.rel_path)
-                    .is_some_and(|e| e.fingerprint == t.fingerprint)
+            .filter_map(|mut t| match self.files.get(&t.rel_path) {
+                Some(e) if e.matches_task(&t) => None,
+                Some(e) => {
+                    if e.fingerprint == t.fingerprint {
+                        t.force_disk_reparse = true;
+                    }
+                    Some(t)
+                }
+                None => Some(t),
             })
             .collect()
     }
@@ -279,9 +317,11 @@ impl DepGraphCacheState {
         catalog_gen: u64,
         manifest_gen: u64,
         content_gen: u64,
+        resolver_epoch: u64,
     ) -> bool {
         self.catalog_generation != catalog_gen
             || self.manifest_generation != manifest_gen
+            || self.resolver_epoch != resolver_epoch
             || self.synced_content_generation > content_gen
             || self.rendered_generation > content_gen
     }
@@ -304,11 +344,13 @@ impl DepGraphCacheState {
         content_gen: u64,
         catalog_gen: u64,
         manifest_gen: u64,
+        resolver_epoch: u64,
     ) {
         if self.rendered_generation == content_gen
             && self.synced_content_generation <= content_gen
             && self.catalog_generation == catalog_gen
             && self.manifest_generation == manifest_gen
+            && self.resolver_epoch == resolver_epoch
         {
             if self.rendered_cache.len() >= MAX_RENDERED_GRAPH_CACHE {
                 self.rendered_cache.clear();
@@ -361,7 +403,12 @@ pub(super) struct ExtractTask {
     pub(super) rel_path: String,
     pub(super) abs_path: PathBuf,
     pub(super) fingerprint: FileFingerprint,
+    pub(super) stamp: FileChangeStamp,
+    pub(super) catalog_version: u64,
     pub(super) ram_text: Option<Arc<str>>,
+    /// Set when a stamp or catalog version changed under an identical `(len, mtime)` fingerprint,
+    /// forcing `FileAstCache` invalidation and a fresh read/reparse.
+    pub(super) force_disk_reparse: bool,
 }
 
 impl ExtractTask {
@@ -370,7 +417,10 @@ impl ExtractTask {
             rel_path: f.rel_posix.clone(),
             abs_path: f.abs_path.clone(),
             fingerprint: f.fingerprint,
+            stamp: f.stamp,
+            catalog_version: f.version,
             ram_text: f.text.clone(),
+            force_disk_reparse: false,
         }
     }
 }
@@ -379,6 +429,7 @@ fn extract_one_cached(
     task: &ExtractTask,
     ast_analyzer: &dyn AstAnalyzer,
     resolver: &ImportResolver,
+    repo: &RepoHandle,
     engine: &WorkspaceEngine,
 ) -> (String, ExtractedOutcome) {
     const WANT_IMPORTS: AstBundleRequest = AstBundleRequest {
@@ -387,74 +438,90 @@ fn extract_one_cached(
         imports: true,
     };
 
-    // Always verify live disk metadata before consulting `FileAstCache` or `task.ram_text`.
-    // When `watcher_active == true`, external writes or deletes can land ahead of
-    // `ReadDirectoryChangesW`, leaving `task.fingerprint` and `task.ram_text` stale.
-    let Some(live_fp) = regular_file_fingerprint(&task.abs_path) else {
+    // Always verify live disk metadata (and native change stamp when registered) before
+    // consulting `FileAstCache` or `task.ram_text`.
+    let Some((live_fp, live_stamp)) = FileChangeStamp::probe_regular_file(&task.abs_path) else {
         return (task.rel_path.clone(), ExtractedOutcome::Deleted);
     };
 
-    let (effective_fp, imports_arc): (FileFingerprint, Arc<[ImportedModule]>) =
-        if let Some(cached_imports) = engine
+    let ram_stamp_stale = task.stamp != FileChangeStamp::default() && live_stamp != task.stamp;
+    if ram_stamp_stale {
+        repo.apply_write_through(std::slice::from_ref(&task.abs_path));
+    }
+    let must_reparse = task.force_disk_reparse || ram_stamp_stale;
+    if must_reparse {
+        engine.ast_cache().invalidate_path(&task.abs_path);
+    }
+
+    let (effective_fp, effective_stamp, imports_arc): (
+        FileFingerprint,
+        FileChangeStamp,
+        Arc<[ImportedModule]>,
+    ) = if !must_reparse
+        && let Some(cached_imports) = engine
             .ast_cache()
             .get_cached_bundle_canonical(&task.abs_path, live_fp, WANT_IMPORTS)
             .and_then(|b| b.imports)
-        {
-            (live_fp, cached_imports)
-        } else if live_fp == task.fingerprint
-            && live_fp.len <= MAX_SOURCE_FILE_BYTES
-            && let Some(ref text) = task.ram_text
-        {
-            let norm = normalize_crlf_cow(text.as_ref());
-            let imports = engine
-                .ast_cache()
-                .get_or_compute_bundle_canonical(
-                    &task.abs_path,
-                    live_fp,
-                    &norm,
-                    ast_analyzer,
-                    WANT_IMPORTS,
-                )
-                .imports
-                .unwrap_or_else(|| Arc::from([]));
-            (live_fp, imports)
-        } else if live_fp.len <= MAX_SOURCE_FILE_BYTES {
-            // Disk is newer than `RepoState` (or RAM text is absent): read directly from disk
-            // with handle-bound metadata so stale fingerprints are never written back to cache.
-            let Some((raw, read_fp)) =
-                read_bounded_text_with_fp(&task.abs_path, MAX_SOURCE_FILE_BYTES)
-            else {
-                if regular_file_fingerprint(&task.abs_path).is_none() {
-                    return (task.rel_path.clone(), ExtractedOutcome::Deleted);
-                }
-                // Transient disk read failure (e.g. Windows sharing violation): do not cache
-                // empty edges under a valid fingerprint.
-                return (task.rel_path.clone(), ExtractedOutcome::TransientError);
-            };
-
-            let norm = normalize_crlf_cow(&raw);
-            let imports = engine
-                .ast_cache()
-                .get_or_compute_bundle_canonical(
-                    &task.abs_path,
-                    read_fp,
-                    &norm,
-                    ast_analyzer,
-                    WANT_IMPORTS,
-                )
-                .imports
-                .unwrap_or_else(|| Arc::from([]));
-            (read_fp, imports)
-        } else {
-            return (
-                task.rel_path.clone(),
-                ExtractedOutcome::Entry(CachedFileEntry {
-                    fingerprint: live_fp,
-                    imports: Arc::from([]),
-                    edges: ResolvedFileEdges::default(),
-                }),
-            );
+    {
+        (live_fp, live_stamp, cached_imports)
+    } else if !ram_stamp_stale
+        && live_fp == task.fingerprint
+        && (live_stamp == FileChangeStamp::default() || task.stamp == live_stamp)
+        && live_fp.len <= MAX_SOURCE_FILE_BYTES
+        && let Some(ref text) = task.ram_text
+    {
+        let norm = normalize_crlf_cow(text.as_ref());
+        let imports = engine
+            .ast_cache()
+            .get_or_compute_bundle_canonical(
+                &task.abs_path,
+                live_fp,
+                &norm,
+                ast_analyzer,
+                WANT_IMPORTS,
+            )
+            .imports
+            .unwrap_or_else(|| Arc::from([]));
+        (live_fp, live_stamp, imports)
+    } else if live_fp.len <= MAX_SOURCE_FILE_BYTES {
+        // Disk is newer than `RepoState` (or RAM text is absent): read directly from disk
+        // with handle-bound metadata and stamp so stale fingerprints are never cached.
+        let Some((raw, read_fp, read_stamp)) =
+            read_stamped_text_auto_gb(&task.abs_path, MAX_SOURCE_FILE_BYTES)
+        else {
+            if FileChangeStamp::probe_regular_file(&task.abs_path).is_none() {
+                return (task.rel_path.clone(), ExtractedOutcome::Deleted);
+            }
+            // Transient disk read failure (e.g. Windows sharing violation): do not cache
+            // empty edges under a valid fingerprint.
+            return (task.rel_path.clone(), ExtractedOutcome::TransientError);
         };
+
+        let norm = normalize_crlf_cow(&raw);
+        let imports = engine
+            .ast_cache()
+            .get_or_compute_bundle_canonical(
+                &task.abs_path,
+                read_fp,
+                &norm,
+                ast_analyzer,
+                WANT_IMPORTS,
+            )
+            .imports
+            .unwrap_or_else(|| Arc::from([]));
+        (read_fp, read_stamp, imports)
+    } else {
+        return (
+            task.rel_path.clone(),
+            ExtractedOutcome::Entry(CachedFileEntry {
+                fingerprint: live_fp,
+                stamp: live_stamp,
+                catalog_version: task.catalog_version,
+                imports: Arc::from([]),
+                edges: ResolvedFileEdges::default(),
+            }),
+        );
+    };
 
     let edges = resolve_imports_to_edges(&task.rel_path, &imports_arc, resolver, true);
 
@@ -462,6 +529,8 @@ fn extract_one_cached(
         task.rel_path.clone(),
         ExtractedOutcome::Entry(CachedFileEntry {
             fingerprint: effective_fp,
+            stamp: effective_stamp,
+            catalog_version: task.catalog_version,
             imports: imports_arc,
             edges,
         }),
@@ -472,6 +541,7 @@ pub(super) fn extract_dirty_tasks(
     dirty_tasks: &[ExtractTask],
     ast_analyzer: &dyn AstAnalyzer,
     resolver: &ImportResolver,
+    repo: &RepoHandle,
     engine: &WorkspaceEngine,
 ) -> Vec<(String, ExtractedOutcome)> {
     if dirty_tasks.is_empty() {
@@ -479,12 +549,12 @@ pub(super) fn extract_dirty_tasks(
     } else if dirty_tasks.len() >= 4 {
         dirty_tasks
             .par_iter()
-            .map(|t| extract_one_cached(t, ast_analyzer, resolver, engine))
+            .map(|t| extract_one_cached(t, ast_analyzer, resolver, repo, engine))
             .collect()
     } else {
         dirty_tasks
             .iter()
-            .map(|t| extract_one_cached(t, ast_analyzer, resolver, engine))
+            .map(|t| extract_one_cached(t, ast_analyzer, resolver, repo, engine))
             .collect()
     }
 }

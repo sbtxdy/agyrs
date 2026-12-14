@@ -99,7 +99,31 @@ pub(super) fn estimate_file_index_bytes(text_len: usize, trigram_count: Option<u
     text_len.saturating_add(tri_est)
 }
 
-pub(super) type LoadTarget = (usize, PathBuf, String, u64);
+/// Snapshot only the selected catalog entries before releasing the state read lock.
+struct LoadTarget {
+    idx: usize,
+    id: u32,
+    abs_path: PathBuf,
+    rel_posix: String,
+    len: u64,
+}
+
+impl LoadTarget {
+    fn new(idx: usize, file: &IndexedFile) -> Self {
+        Self {
+            idx,
+            id: file.id,
+            abs_path: file.abs_path.clone(),
+            rel_posix: file.rel_posix.clone(),
+            len: file.fingerprint.len,
+        }
+    }
+
+    fn load(self) -> (Self, LoadedFileContent) {
+        let item = read_and_decode_for_index(&self.abs_path, &self.rel_posix, self.len);
+        (self, item)
+    }
+}
 
 const LOAD_BATCH_MAX_FILES: usize = 512;
 const LOAD_BATCH_MAX_BYTES: u64 = 32 * 1024 * 1024;
@@ -112,7 +136,7 @@ fn split_load_batches(targets: Vec<LoadTarget>) -> Vec<Vec<LoadTarget>> {
     let mut current = Vec::new();
     let mut current_bytes = 0u64;
     for target in targets {
-        let len = target.3;
+        let len = target.len;
         if !current.is_empty()
             && (current.len() >= LOAD_BATCH_MAX_FILES
                 || current_bytes.saturating_add(len) > LOAD_BATCH_MAX_BYTES)
@@ -129,34 +153,20 @@ fn split_load_batches(targets: Vec<LoadTarget>) -> Vec<Vec<LoadTarget>> {
     batches
 }
 
-pub(super) fn load_targets_on_sync_pool(
-    targets: Vec<LoadTarget>,
-) -> Vec<(usize, LoadedFileContent)> {
-    if targets.is_empty() {
-        return Vec::new();
-    }
-    run_on_sync_pool(move || {
-        targets
-            .par_iter()
-            .map(|(idx, abs, rel, len)| (*idx, read_and_decode_for_index(abs, rel, *len)))
-            .collect()
-    })
-}
-
 fn load_with_cache(
     batch: Vec<LoadTarget>,
     cache: &mut HashMap<String, DiskCacheEntry>,
     reads: &std::sync::atomic::AtomicU64,
-) -> Vec<(usize, LoadedFileContent)> {
+) -> Vec<(LoadTarget, LoadedFileContent)> {
     if cache.is_empty() {
         reads.fetch_add(batch.len() as u64, Ordering::Relaxed);
-        return load_targets_on_sync_pool(batch);
+        return run_on_sync_pool(move || batch.into_par_iter().map(LoadTarget::load).collect());
     }
     let targets: Vec<_> = batch
         .into_iter()
         .map(|target| {
-            let cached = cache.remove(&target.2).filter(|entry| {
-                entry.fingerprint.len == target.3
+            let cached = cache.remove(&target.rel_posix).filter(|entry| {
+                entry.fingerprint.len == target.len
                     && (entry.text.is_some()
                         || matches!(
                             entry.decode_kind,
@@ -170,14 +180,15 @@ fn load_with_cache(
         let count = std::sync::atomic::AtomicU64::new(0);
         let loaded = targets
             .into_par_iter()
-            .map(|((idx, abs, rel, len), cached)| {
-                let item = if let Some(entry) = cached
+            .map(|(target, cached)| {
+                if let Some(entry) = cached
                     && ((entry.decode_kind == IndexedDecodeKind::TooLarge
-                        && len > super::repo::MAX_INDEXED_FILE_BYTES
-                        && FileFingerprint::from_path(&abs) == Some(entry.fingerprint))
-                        || FileChangeStamp::for_path(&abs, entry.fingerprint) == Some(entry.stamp))
+                        && target.len > super::repo::MAX_INDEXED_FILE_BYTES
+                        && FileFingerprint::from_path(&target.abs_path) == Some(entry.fingerprint))
+                        || FileChangeStamp::for_path(&target.abs_path, entry.fingerprint)
+                            == Some(entry.stamp))
                 {
-                    LoadedFileContent {
+                    let item = LoadedFileContent {
                         fingerprint: Some(entry.fingerprint),
                         stamp: entry.stamp,
                         decode_kind: entry.decode_kind,
@@ -186,12 +197,12 @@ fn load_with_cache(
                             .as_ref()
                             .and_then(|text| extract_unique_trigrams(text.as_bytes())),
                         text: entry.text,
-                    }
+                    };
+                    (target, item)
                 } else {
                     count.fetch_add(1, Ordering::Relaxed);
-                    read_and_decode_for_index(&abs, &rel, len)
-                };
-                (idx, item)
+                    target.load()
+                }
             })
             .collect();
         (loaded, count.into_inner())
@@ -292,41 +303,29 @@ impl RepoHandle {
         self.dirty.lock().directory_overrides = Arc::clone(&overrides);
         let mut walked = walk_workspace_catalog(&self.root, in_git_repo, overrides);
 
-        struct PrevFileEntry {
-            id: u32,
-            abs_path: PathBuf,
-            fingerprint: FileFingerprint,
-            stamp: FileChangeStamp,
-            decode_kind: IndexedDecodeKind,
-            text: Option<Arc<str>>,
-            tri_count: Option<usize>,
-        }
-
         // Phase 1: read-only snapshot (cloning lightweight metadata & `Arc<str>` handles only).
-        let (was_initialized, mut next_file_id, prev_file_count, has_old_trigrams, mut old_by_rel) = {
+        let (
+            was_initialized,
+            mut next_file_id,
+            mut next_file_version,
+            prev_file_count,
+            has_old_trigrams,
+            mut old_by_rel,
+        ) = {
             let state = self.state.read();
-            let mut map: HashMap<String, PrevFileEntry> = HashMap::with_capacity(state.files.len());
+            let mut map: HashMap<String, (IndexedFile, Option<usize>)> =
+                HashMap::with_capacity(state.files.len());
             for f in &state.files {
                 let tri_count = state
                     .trigrams
                     .as_ref()
                     .map(|tri| tri.file_trigram_count(f.id));
-                map.insert(
-                    f.rel_posix.clone(),
-                    PrevFileEntry {
-                        id: f.id,
-                        abs_path: f.abs_path.clone(),
-                        fingerprint: f.fingerprint,
-                        stamp: f.stamp,
-                        decode_kind: f.decode_kind,
-                        text: f.text.clone(),
-                        tri_count,
-                    },
-                );
+                map.insert(f.rel_posix.clone(), (f.clone(), tri_count));
             }
             (
                 state.initialized,
                 state.next_file_id,
+                state.next_file_version,
                 state.files.len(),
                 state.trigrams.is_some(),
                 map,
@@ -364,7 +363,7 @@ impl RepoHandle {
                     .files
                     .par_iter()
                     .filter_map(|file| {
-                        let old = old_by_rel.get(&file.rel_posix)?;
+                        let (old, _) = old_by_rel.get(&file.rel_posix)?;
                         if (old.fingerprint != FileFingerprint::INVALID
                             && old.fingerprint != file.fingerprint)
                             || (old.text.is_none() && old.decode_kind != IndexedDecodeKind::Binary)
@@ -404,7 +403,7 @@ impl RepoHandle {
                     })
                     .collect();
                 for (rel, fingerprint, stamp) in updates {
-                    if let Some(old) = old_by_rel.get_mut(rel) {
+                    if let Some((old, _)) = old_by_rel.get_mut(rel) {
                         old.fingerprint = fingerprint;
                         old.stamp = stamp;
                     }
@@ -433,7 +432,7 @@ impl RepoHandle {
             let force_reload = forced_rehash.matches_path(&wf.abs_path);
             if extending
                 && (force_reload
-                    || old_by_rel.get(&wf.rel_posix).is_none_or(|old| {
+                    || old_by_rel.get(&wf.rel_posix).is_none_or(|(old, _)| {
                         excluded.contains(&old.id)
                             || old.decode_kind != IndexedDecodeKind::Unloaded
                             || old.fingerprint != wf.fingerprint
@@ -441,14 +440,14 @@ impl RepoHandle {
             {
                 cached_by_rel.remove(&wf.rel_posix);
             }
-            if let Some(old) = old_by_rel.remove(&wf.rel_posix) {
+            if let Some((mut old, tri_count)) = old_by_rel.remove(&wf.rel_posix) {
                 if old.fingerprint == wf.fingerprint && !force_reload {
                     let (decode_kind, text) = if load_content {
                         if let Some(ref t) = old.text {
                             reused_with_text_count += 1;
                             kept_content_bytes += t.len();
                             kept_budget_bytes = kept_budget_bytes
-                                .saturating_add(estimate_file_index_bytes(t.len(), old.tri_count));
+                                .saturating_add(estimate_file_index_bytes(t.len(), tri_count));
                             (old.decode_kind, old.text)
                         } else {
                             if matches!(
@@ -462,15 +461,11 @@ impl RepoHandle {
                     } else {
                         (IndexedDecodeKind::Unloaded, None)
                     };
-                    new_files.push(IndexedFile {
-                        id: old.id,
-                        rel_posix: wf.rel_posix,
-                        abs_path: wf.abs_path,
-                        fingerprint: old.fingerprint,
-                        stamp: old.stamp,
-                        decode_kind,
-                        text,
-                    });
+                    old.rel_posix = wf.rel_posix;
+                    old.abs_path = wf.abs_path;
+                    old.decode_kind = decode_kind;
+                    old.text = text;
+                    new_files.push(old);
                 } else {
                     self.ast_cache.invalidate_canonical_path(&wf.abs_path);
                     excluded.insert(old.id);
@@ -479,6 +474,8 @@ impl RepoHandle {
                         prev_manifest_changed = true;
                     }
                     changed_ids_for_tri.push(old.id);
+                    let version = next_file_version;
+                    next_file_version = next_file_version.wrapping_add(1).max(1);
                     let idx = new_files.len();
                     new_files.push(IndexedFile {
                         id: old.id,
@@ -486,6 +483,7 @@ impl RepoHandle {
                         abs_path: wf.abs_path,
                         fingerprint: wf.fingerprint,
                         stamp: FileChangeStamp::default(),
+                        version,
                         decode_kind: IndexedDecodeKind::Unloaded,
                         text: None,
                     });
@@ -504,6 +502,8 @@ impl RepoHandle {
                     excluded.insert(id);
                 }
                 next_file_id = next_file_id.wrapping_add(1).max(1);
+                let version = next_file_version;
+                next_file_version = next_file_version.wrapping_add(1).max(1);
                 let idx = new_files.len();
                 // Full cold loads and later catalog extensions share the same handle check.
                 if force_reload {
@@ -515,6 +515,7 @@ impl RepoHandle {
                     abs_path: wf.abs_path,
                     fingerprint: wf.fingerprint,
                     stamp: FileChangeStamp::default(),
+                    version,
                     decode_kind: IndexedDecodeKind::Unloaded,
                     text: None,
                 });
@@ -527,7 +528,7 @@ impl RepoHandle {
         let mut resolved_paths: Vec<PathBuf> = Vec::new();
         let mut still_unreadable: Vec<PathBuf> = Vec::new();
 
-        for (rel_posix, removed) in old_by_rel {
+        for (rel_posix, (removed, _)) in old_by_rel {
             prev_catalog_changed = true;
             prev_content_changed = true;
             if is_manifest_rel_path(&rel_posix) {
@@ -549,21 +550,13 @@ impl RepoHandle {
             if estimated_budget_bytes > self.max_content_bytes {
                 content_partial = true;
             } else {
-                let load_targets: Vec<LoadTarget> = to_load_indices
+                let load_targets = to_load_indices
                     .iter()
                     .filter(|&&idx| {
                         scopes.is_empty()
                             || scopes.iter().any(|s| s.matches(&new_files[idx].rel_posix))
                     })
-                    .map(|&idx| {
-                        let f = &new_files[idx];
-                        (
-                            idx,
-                            f.abs_path.clone(),
-                            f.rel_posix.clone(),
-                            f.fingerprint.len,
-                        )
-                    })
+                    .map(|&idx| LoadTarget::new(idx, &new_files[idx]))
                     .collect();
 
                 let mut fresh_tri_entries: Vec<(u32, Option<Vec<u32>>)> = Vec::new();
@@ -573,16 +566,16 @@ impl RepoHandle {
                     }
                     let loaded =
                         load_with_cache(batch, &mut cached_by_rel, &self.content_read_count);
-                    for (idx, item) in loaded {
-                        let f = &mut new_files[idx];
+                    for (target, item) in loaded {
+                        let f = &mut new_files[target.idx];
                         if item.decode_kind == IndexedDecodeKind::Unreadable {
                             f.fingerprint = FileFingerprint::INVALID;
                             f.decode_kind = IndexedDecodeKind::Unreadable;
                             f.text = None;
-                            still_unreadable.push(f.abs_path.clone());
+                            still_unreadable.push(target.abs_path);
                             continue;
                         }
-                        resolved_paths.push(f.abs_path.clone());
+                        resolved_paths.push(target.abs_path);
                         if let Some(fp) = item.fingerprint {
                             f.fingerprint = fp;
                         }
@@ -729,6 +722,7 @@ impl RepoHandle {
             state.skipped_errors = walked.skipped_errors;
             state.skipped_samples = walked.skipped_samples;
             state.next_file_id = next_file_id;
+            state.next_file_version = next_file_version;
             state.disk_cache_exclusions = excluded;
             state.files = new_files;
             state.dirs = walked.dirs;
@@ -833,7 +827,7 @@ impl RepoHandle {
         scopes: &[SearchContentScope],
         explicit_cache_dir: Option<&std::path::Path>,
     ) {
-        let (targets, ids_by_idx, paths_by_idx, previous_bytes, previous_index_bytes) = {
+        let (targets, catalog_file_count, previous_bytes, previous_index_bytes) = {
             let state = self.state.read();
             if state.is_content_ready_for(&[]) {
                 return;
@@ -846,21 +840,11 @@ impl RepoHandle {
                     f.decode_kind == IndexedDecodeKind::Unloaded
                         && (scopes.is_empty() || scopes.iter().any(|s| s.matches(&f.rel_posix)))
                 })
-                .map(|(idx, f)| {
-                    (
-                        idx,
-                        f.abs_path.clone(),
-                        f.rel_posix.clone(),
-                        f.fingerprint.len,
-                    )
-                })
+                .map(|(idx, f)| LoadTarget::new(idx, f))
                 .collect();
-            let ids: Vec<_> = state.files.iter().map(|f| f.id).collect();
-            let paths: Vec<_> = state.files.iter().map(|f| f.abs_path.clone()).collect();
             (
                 targets,
-                ids,
-                paths,
+                state.files.len(),
                 state.content_bytes,
                 state.trigrams.as_ref().map(TrigramIndex::approx_bytes),
             )
@@ -904,15 +888,16 @@ impl RepoHandle {
                 break;
             }
             let loaded = load_with_cache(batch, &mut cache, &self.content_read_count);
-            for (idx, mut item) in loaded {
-                let id = ids_by_idx[idx];
+            for (target, mut item) in loaded {
+                let idx = target.idx;
+                let id = target.id;
                 if item.decode_kind == IndexedDecodeKind::Unreadable {
                     item.fingerprint = Some(FileFingerprint::INVALID);
                     loaded_updates.push((idx, id, item));
-                    still_unreadable.push(paths_by_idx[idx].clone());
+                    still_unreadable.push(target.abs_path);
                     continue;
                 }
-                resolved_paths.push(paths_by_idx[idx].clone());
+                resolved_paths.push(target.abs_path);
                 if let Some(ref text) = item.text {
                     let file_budget =
                         estimate_file_index_bytes(text.len(), item.trigrams.as_ref().map(Vec::len));
@@ -1011,7 +996,7 @@ impl RepoHandle {
                 .read()
                 .disk_snapshot_dirty
                 .load(Ordering::Acquire)
-                || cached_count != ids_by_idx.len()
+                || cached_count != catalog_file_count
                 || !cache.is_empty()
                 || self.content_read_count.load(Ordering::Relaxed) != reads_before)
         {
@@ -1025,25 +1010,33 @@ mod tests {
     use super::*;
 
     fn dummy_target(idx: usize, len: u64) -> LoadTarget {
-        (
+        LoadTarget {
             idx,
-            PathBuf::from(format!("f_{idx}.rs")),
-            format!("f_{idx}.rs"),
+            id: idx as u32 + 1,
+            abs_path: PathBuf::from(format!("f_{idx}.rs")),
+            rel_posix: format!("f_{idx}.rs"),
             len,
-        )
+        }
     }
 
     #[test]
     fn split_load_batches_respects_file_count_and_byte_ceilings() {
         assert!(split_load_batches(Vec::new()).is_empty());
 
-        let many: Vec<LoadTarget> = (0..(LOAD_BATCH_MAX_FILES + 5))
+        let many: Vec<_> = (0..(LOAD_BATCH_MAX_FILES + 5))
             .map(|i| dummy_target(i, 64))
             .collect();
         let many_batches = split_load_batches(many);
         assert_eq!(many_batches.len(), 2);
         assert_eq!(many_batches[0].len(), LOAD_BATCH_MAX_FILES);
         assert_eq!(many_batches[1].len(), 5);
+        assert!(
+            many_batches
+                .iter()
+                .flatten()
+                .map(|target| target.idx)
+                .eq(0..LOAD_BATCH_MAX_FILES + 5)
+        );
 
         let ten_mib = 10 * 1024 * 1024;
         let heavy = vec![
