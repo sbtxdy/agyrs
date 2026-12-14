@@ -15,9 +15,7 @@ use crate::output::{CheckRequest, PendingCheck};
 use crate::session::admission::{AdmittedLaunch, spawn_session_audit};
 use crate::session::batch_dag::DagCapture;
 use crate::session::foreground_queue::AcquiredForegroundSlot;
-use crate::session::foreground_result::{
-    CompletedResultContext, HandoffStatus, assemble_completed_result, assemble_handoff_result,
-};
+use crate::session::foreground_result::{HandoffStatus, assemble_handoff_result};
 use crate::session::outcomes::ExecOutcome;
 use crate::session::semaphore::FifoPermit;
 use crate::session::service::{
@@ -88,21 +86,22 @@ impl TrackedHandles {
         }
     }
 
-    pub(super) fn register_in_flight(&self, handle: Arc<ProcessHandle>) -> u64 {
-        let key = self.next_key.fetch_add(1, Ordering::Relaxed);
-        let already_closed = {
-            let mut st = self.lock();
-            if st.closed {
-                true
-            } else {
-                st.in_flight.insert(key, Arc::clone(&handle));
-                false
-            }
-        };
-        if already_closed {
-            spawn_shutdown_stop(handle);
+    fn try_register(&self, handle: &Arc<ProcessHandle>) -> Option<u64> {
+        let mut st = self.lock();
+        if st.closed {
+            return None;
         }
-        key
+        let key = self.next_key.fetch_add(1, Ordering::Relaxed);
+        st.in_flight.insert(key, Arc::clone(handle));
+        Some(key)
+    }
+
+    pub(super) fn register_in_flight(&self, handle: Arc<ProcessHandle>) -> u64 {
+        if let Some(key) = self.try_register(&handle) {
+            return key;
+        }
+        spawn_shutdown_stop(handle);
+        self.next_key.fetch_add(1, Ordering::Relaxed)
     }
 
     pub(super) fn remove_in_flight(&self, key: u64) -> bool {
@@ -111,7 +110,7 @@ impl TrackedHandles {
         st.closed
     }
 
-    pub(super) fn finish_in_flight(
+    pub(super) async fn finish_in_flight(
         &self,
         key: u64,
         live_descendant: Option<Arc<ProcessHandle>>,
@@ -151,7 +150,7 @@ impl TrackedHandles {
             }
         };
         if let Some(handle) = stop_now {
-            spawn_shutdown_stop(handle);
+            ExecutionService::stop_for_shutdown(&handle).await;
         }
     }
 
@@ -199,17 +198,50 @@ pub(super) struct ForegroundRunOpts {
 
 struct ActiveForeground {
     check: Option<PendingCheck>,
-    permit: FifoPermit,
+    lease: ForegroundLease,
     handle: Arc<ProcessHandle>,
-    handle_key: u64,
     queued_ms: u64,
     waited_in_queue: bool,
     rem_after_dir: Duration,
 }
 
+/// A dropped caller must not abandon a spawn that is already running on a blocking thread.
+/// Keep the close barrier until the handle has settled or transferred to the job registry.
+struct ForegroundLease {
+    service: Arc<ExecutionService>,
+    resources: Option<(FifoPermit, tokio::sync::OwnedRwLockReadGuard<()>)>,
+    handle_key: u64,
+}
+
+impl ForegroundLease {
+    /// Release the FIFO concurrency permit immediately while keeping the shutdown launch
+    /// barrier held until post-exit audit emission, job discard, or cleanup completes.
+    pub(super) fn into_close_gate(mut self) -> Option<tokio::sync::OwnedRwLockReadGuard<()>> {
+        self.resources.take().map(|(_permit, gate)| gate)
+    }
+}
+
+impl Drop for ForegroundLease {
+    fn drop(&mut self) {
+        let key = self.handle_key;
+        let tracked = &self.service.tracked_handles;
+        let Some(handle) = tracked.lock().in_flight.get(&key).cloned() else {
+            return;
+        };
+        let resources = self.resources.take();
+        let service = Arc::clone(&self.service);
+        tokio::spawn(async move {
+            // Keep drainStatus and the FIFO in sync until the child has stopped.
+            let _resources = resources;
+            ExecutionService::stop_for_shutdown(&handle).await;
+            service.tracked_handles.remove_in_flight(key);
+        });
+    }
+}
+
 impl ExecutionService {
     pub(super) async fn run_foreground(
-        &self,
+        self: &Arc<Self>,
         req: &ExecuteRequest,
         admitted: &AdmittedLaunch,
         call: CallCtx<'_>,
@@ -335,45 +367,87 @@ impl ExecutionService {
     }
 
     async fn launch_foreground_process(
-        &self,
+        self: &Arc<Self>,
         req: &ExecuteRequest,
         admitted: &AdmittedLaunch,
         slot: AcquiredForegroundSlot,
         fg_opts: &ForegroundRunOpts,
         extra_env: Vec<(String, String)>,
     ) -> Result<ActiveForeground, Value> {
+        let gate = Arc::clone(&self.launches).read_owned().await;
+        if self.shutdown.is_cancelled() {
+            return Err(ExecOutcome::server_closed(
+                &admitted.audit_id,
+                "The server session ended before launch.",
+            )
+            .into_value());
+        }
         ensure_server_job_attached();
         let launch_req = self.build_launch_request(req, admitted, fg_opts.one_shot, extra_env);
-        let handle = match launch_with_interpreter(launch_req, false, req.native_args.clone()).await
-        {
-            Ok(h) => h,
-            Err(err) => {
-                drop(slot.permit);
-                let out = ExecOutcome::launch_error(&admitted.audit_id, err).with_timing(
-                    0,
-                    slot.queued_ms,
-                    admitted.requested_timeout_ms,
-                );
-                return Err(self.record_post_admit_failure(admitted, req, out, "error"));
+        let service = Arc::clone(self);
+        let request = req.clone();
+        let admission = admitted.clone();
+        let launch = tokio::spawn(async move {
+            let req = &request;
+            let admitted = &admission;
+            let native_args = req.native_args.clone();
+            let handle = match launch_with_interpreter(launch_req, false, native_args).await {
+                Ok(h) => h,
+                Err(err) => {
+                    drop(slot.permit);
+                    let out = ExecOutcome::launch_error(&admitted.audit_id, err).with_timing(
+                        0,
+                        slot.queued_ms,
+                        admitted.requested_timeout_ms,
+                    );
+                    return Err(service.record_post_admit_failure(admitted, req, out, "error"));
+                }
+            };
+            #[cfg(test)]
+            if let Some((started, resume)) = service.before_foreground_registration.get() {
+                started.send(handle.pid()).await.unwrap();
+                resume.notified().await;
             }
-        };
+            let Some(handle_key) = service.tracked_handles.try_register(&handle) else {
+                Self::stop_for_shutdown(&handle).await;
+                let out = ExecOutcome::server_closed(
+                    &admitted.audit_id,
+                    "The server session ended during foreground launch.",
+                );
+                return Err(service.record_post_admit_failure(
+                    admitted,
+                    req,
+                    out,
+                    "session-closed",
+                ));
+            };
 
-        let handle_key = self.tracked_handles.register_in_flight(Arc::clone(&handle));
+            let mut start_rec = base_exec_audit(admitted, req, "start");
+            start_rec.pid = Some(handle.pid());
+            spawn_session_audit(&service.audit_target, start_rec);
 
-        let mut start_rec = base_exec_audit(admitted, req, "start");
-        start_rec.pid = Some(handle.pid());
-        spawn_session_audit(&self.audit_target, start_rec);
+            handle.arm_timeout(Duration::from_millis(admitted.requested_timeout_ms));
 
-        handle.arm_timeout(Duration::from_millis(admitted.requested_timeout_ms));
-
-        Ok(ActiveForeground {
-            check: None,
-            permit: slot.permit,
-            handle,
-            handle_key,
-            queued_ms: slot.queued_ms,
-            waited_in_queue: slot.waited_in_queue,
-            rem_after_dir: slot.rem_after_dir,
+            Ok(ActiveForeground {
+                check: None,
+                lease: ForegroundLease {
+                    service,
+                    resources: Some((slot.permit, gate)),
+                    handle_key,
+                },
+                handle,
+                queued_ms: slot.queued_ms,
+                waited_in_queue: slot.waited_in_queue,
+                rem_after_dir: slot.rem_after_dir,
+            })
+        });
+        launch.await.unwrap_or_else(|err| {
+            Err(ExecOutcome::failure(
+                crate::shared::error_code::ErrorCode::ExecFailed,
+                format!("Foreground launch task failed: {err}"),
+            )
+            .with_audit_id(admitted.audit_id.clone())
+            .into_value())
         })
     }
 
@@ -433,9 +507,8 @@ impl ExecutionService {
     ) -> BatchItemExecResult {
         let ActiveForeground {
             check,
-            permit,
+            lease,
             handle,
-            handle_key,
             queued_ms,
             ..
         } = active;
@@ -467,8 +540,8 @@ impl ExecutionService {
             job.set_default_verify_compact(policy);
         }
 
-        let closed_during_handoff = self.tracked_handles.remove_in_flight(handle_key);
-        drop(permit);
+        let closed_during_handoff = self.tracked_handles.remove_in_flight(lease.handle_key);
+        let _close_gate = lease.into_close_gate();
         if closed_during_handoff {
             let _ = handle.stop(KillReason::Shutdown, 0).await;
             if job.is_running() {
@@ -522,107 +595,6 @@ impl ExecutionService {
         );
         BatchItemExecResult {
             payload,
-            clean_success: false,
-            deferred_log: None,
-            dag_stdout: None,
-        }
-    }
-
-    async fn settle_aborted_handoff(
-        &self,
-        req: &ExecuteRequest,
-        admitted: &AdmittedLaunch,
-        active: ActiveForeground,
-        fg_opts: &ForegroundRunOpts,
-        timed_out: bool,
-    ) -> BatchItemExecResult {
-        let ActiveForeground {
-            check,
-            permit,
-            handle,
-            handle_key,
-            queued_ms,
-            ..
-        } = active;
-
-        if !handle.kill_failed() && !handle.is_kill_pending() && !handle.is_exited() {
-            let reason = if self.shutdown.is_cancelled() {
-                KillReason::Shutdown
-            } else if timed_out {
-                KillReason::Timeout
-            } else {
-                KillReason::Kill
-            };
-            let _ = handle.stop(reason, 0).await;
-        }
-        let _ = tokio::time::timeout(
-            Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS + KILL_GRACE_MS),
-            handle.wait_settled(),
-        )
-        .await;
-        let _ = self.tracked_handles.remove_in_flight(handle_key);
-        drop(permit);
-
-        if let Some(snap) = handle.snapshot() {
-            let dag_stdout =
-                completion::capture_dag_stdout_if_needed(&handle, &snap, req, fg_opts).await;
-            let receipt = completion::complete_check(check, &handle, &snap).await;
-            let assembly = assemble_completed_result(
-                &handle,
-                &snap,
-                &CompletedResultContext {
-                    admitted,
-                    req,
-                    fg_opts,
-                    queued_ms,
-                    registry: &self.jobs,
-                    shutdown_cancelled: self.shutdown.is_cancelled(),
-                    allow_screen_retention: !fg_opts.one_shot && !self.shutdown.is_cancelled(),
-                    compactor: self.output_compactor.as_deref(),
-                    verify_record: receipt,
-                },
-            );
-            self.emit_foreground_finish_audit(admitted, req, &handle, &snap, &assembly.payload);
-            return BatchItemExecResult {
-                payload: assembly.payload,
-                clean_success: assembly.clean_success,
-                deferred_log: if fg_opts.one_shot || self.shutdown.is_cancelled() {
-                    None
-                } else {
-                    assembly.deferred_log
-                },
-                dag_stdout,
-            };
-        }
-
-        let mut out = if self.shutdown.is_cancelled() {
-            ExecOutcome::server_closed(
-                &admitted.audit_id,
-                "The session closed before the tree stop could be confirmed. Check the process by pid.",
-            )
-        } else {
-            let mut o = ExecOutcome::base_failure().with_audit_id(&admitted.audit_id);
-            o.hint = Some(
-                "The command outlived its timeout and the tree kill could not be confirmed. Check the process by pid."
-                    .to_string(),
-            );
-            o
-        }
-        .with_timing(handle.elapsed_ms(), queued_ms, admitted.requested_timeout_ms);
-        out.pid = Some(handle.pid());
-        out.exit_code = None;
-        out.still_running = true;
-        out.kill_failed = true;
-
-        let mut sf_rec = base_exec_audit(admitted, req, "stop-failed");
-        sf_rec.pid = Some(handle.pid());
-        sf_rec.duration_ms = Some(out.duration_ms);
-        sf_rec.error_code = out.error_code.map(|c| c.as_str().to_string());
-        spawn_session_audit(&self.audit_target, sf_rec);
-
-        out.verify_record = check.map(|check| check.receipt("unknown"));
-        BatchItemExecResult {
-            payload: out.into_value(),
             clean_success: false,
             deferred_log: None,
             dag_stdout: None,
@@ -705,7 +677,9 @@ mod tests {
 
         // Post-close: finish_in_flight with a live descendant must not insert and must stop it.
         let h_desc = launch_sleep_handle(&bash.path, &cwd).await;
-        tracked.finish_in_flight(k_late, Some(Arc::clone(&h_desc)), &shutdown);
+        tracked
+            .finish_in_flight(k_late, Some(Arc::clone(&h_desc)), &shutdown)
+            .await;
         assert!(tracked.lock().foreground_descendants.is_empty());
         let snap_desc = tokio::time::timeout(Duration::from_secs(5), h_desc.wait_settled())
             .await
@@ -775,9 +749,12 @@ mod tests {
         };
         let active = ActiveForeground {
             check: None,
-            permit,
+            lease: ForegroundLease {
+                service: Arc::clone(&svc),
+                resources: Some((permit, Arc::clone(&svc.launches).read_owned().await)),
+                handle_key,
+            },
             handle: Arc::clone(&handle),
-            handle_key,
             queued_ms: 0,
             waited_in_queue: false,
             rem_after_dir: Duration::from_secs(5),
@@ -895,9 +872,12 @@ mod tests {
         };
         let active = ActiveForeground {
             check: None,
-            permit,
+            lease: ForegroundLease {
+                service: Arc::clone(&svc),
+                resources: Some((permit, Arc::clone(&svc.launches).read_owned().await)),
+                handle_key,
+            },
             handle: Arc::clone(&handle),
-            handle_key,
             queued_ms: 0,
             waited_in_queue: false,
             rem_after_dir: Duration::from_secs(5),

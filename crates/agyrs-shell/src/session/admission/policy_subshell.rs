@@ -39,7 +39,7 @@ fn is_pwsh_encoded_command_flag(name: &str) -> bool {
     name == "ec" || (!name.is_empty() && "encodedcommand".starts_with(name))
 }
 
-fn is_pwsh_value_option(name: &str) -> bool {
+fn is_ps51_value_option(name: &str) -> bool {
     matches!(name, "ep" | "wd" | "if" | "of" | "ea")
         || (!name.is_empty()
             && ("windowstyle".starts_with(name) || "outputformat".starts_with(name)))
@@ -47,12 +47,32 @@ fn is_pwsh_value_option(name: &str) -> bool {
             && ("executionpolicy".starts_with(name)
                 || "workingdirectory".starts_with(name)
                 || "inputformat".starts_with(name)
-                || "custompipename".starts_with(name)
-                || "settingsfile".starts_with(name)
                 || "psconsolefile".starts_with(name)))
-        || (name.len() >= 3
-            && ("configurationname".starts_with(name) || "configurationfile".starts_with(name)))
+        || (name.len() >= 3 && "configurationname".starts_with(name))
         || (name.len() >= 8 && "encodedarguments".starts_with(name))
+}
+
+fn is_ps51_bool_option(name: &str) -> bool {
+    name == "?"
+        || (!name.is_empty()
+            && ("sta".starts_with(name) || "mta".starts_with(name) || "help".starts_with(name)))
+        || (name.len() >= 3
+            && ("nologo".starts_with(name)
+                || "noexit".starts_with(name)
+                || "noprofile".starts_with(name)
+                || "noninteractive".starts_with(name)
+                || "importsystemmodules".starts_with(name)))
+}
+
+fn is_ps51_version_literal(value: &str) -> bool {
+    !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+}
+
+fn is_pwsh_value_option(name: &str) -> bool {
+    is_ps51_value_option(name)
+        || (name.len() >= 2
+            && ("custompipename".starts_with(name) || "settingsfile".starts_with(name)))
+        || (name.len() >= 3 && "configurationfile".starts_with(name))
 }
 
 fn decode_pwsh_encoded_command(raw: &str) -> Result<String, String> {
@@ -102,23 +122,42 @@ fn find_pwsh_exec_flag<'a>(
     tokens: &'a [SegToken],
     mut idx: usize,
 ) -> Result<Option<ShellExec<'a>>, String> {
+    let start_idx = idx;
+    let is_ps51 = stem == "powershell";
+    let plain_from = |rest_start: usize| ShellExec::Plain {
+        inner_pwsh: true,
+        join_trailing_args: true,
+        inline_arg: None,
+        inline_quoted: false,
+        rest_start,
+    };
     while idx < tokens.len() {
         let raw = tokens[idx].text.as_str();
         let (flag_part, inline_val) = raw
             .split_once(':')
             .map_or((raw, None), |(f, v)| (f, Some(v)));
         let flag_low = flag_part.to_ascii_lowercase();
-        if matches!(flag_low.as_str(), "-" | "--" | "/") {
-            return Ok(None);
+        if flag_low == "-" {
+            return Err(format!("{stem} stdin command execution"));
         }
-        let Some(name) = strip_pwsh_switch_prefix(&flag_low) else {
-            return Ok(None);
+        if flag_low == "/" {
+            return Ok(is_ps51.then(|| plain_from(idx)));
+        }
+        let terminator = flag_low == "--";
+        let Some(name) = strip_pwsh_switch_prefix(&flag_low).filter(|_| !terminator) else {
+            // Windows PowerShell defaults to command text. PowerShell Core defaults to a file.
+            return Ok(is_ps51.then(|| plain_from(idx + usize::from(terminator))));
         };
         if !name.is_empty() && "file".starts_with(name) {
             return Ok(None);
         }
         let is_cmd = is_pwsh_command_flag(name);
         if is_cmd || is_pwsh_command_with_args_flag(name) {
+            let stdin_cmd = inline_val == Some("-")
+                || (inline_val.is_none() && tokens.get(idx + 1).is_some_and(|t| t.text == "-"));
+            if stdin_cmd {
+                return Err(format!("{stem} stdin command execution"));
+            }
             return Ok(Some(ShellExec::Plain {
                 inner_pwsh: true,
                 join_trailing_args: is_cmd,
@@ -136,14 +175,30 @@ fn find_pwsh_exec_flag<'a>(
                 encoded,
             )?)));
         }
-        let takes_next = inline_val.is_none()
-            && (is_pwsh_value_option(name)
-                || (stem == "powershell"
-                    && !name.is_empty()
-                    && "version".starts_with(name)
-                    && tokens.get(idx + 1).is_some_and(|t| {
-                        strip_pwsh_switch_prefix(&t.text.to_ascii_lowercase()).is_none()
-                    })));
+        if is_ps51 {
+            let is_first_version = idx == start_idx
+                && !name.is_empty()
+                && "version".starts_with(name)
+                && inline_val.map_or_else(
+                    || {
+                        tokens
+                            .get(idx + 1)
+                            .is_some_and(|t| is_ps51_version_literal(&t.text))
+                    },
+                    is_ps51_version_literal,
+                );
+            if is_ps51_value_option(name) || is_first_version {
+                idx += if inline_val.is_none() { 2 } else { 1 };
+                continue;
+            }
+            if is_ps51_bool_option(name) {
+                idx += 1;
+                continue;
+            }
+            // Windows PowerShell 5.1 executes unrecognized switches and trailing arguments as -Command.
+            return Ok(Some(plain_from(idx)));
+        }
+        let takes_next = inline_val.is_none() && is_pwsh_value_option(name);
         idx += if takes_next { 2 } else { 1 };
     }
     Ok(None)

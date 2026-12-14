@@ -206,7 +206,10 @@ pub struct ExecutionService {
     pub(super) jobs: Arc<JobRegistry>,
     pub(super) semaphore: Arc<FifoSemaphore>,
     pub(super) shutdown: CancellationToken,
-    pub(super) background_launches: tokio::sync::RwLock<()>,
+    pub(super) launches: Arc<tokio::sync::RwLock<()>>,
+    #[cfg(test)]
+    pub(super) before_foreground_registration:
+        OnceLock<(tokio::sync::mpsc::Sender<u32>, tokio::sync::Notify)>,
     #[cfg(test)]
     pub(super) before_background_registration:
         OnceLock<(tokio::sync::mpsc::Sender<u32>, tokio::sync::Notify)>,
@@ -275,7 +278,9 @@ impl ExecutionService {
             jobs: cfg.jobs,
             semaphore: cfg.semaphore,
             shutdown: CancellationToken::new(),
-            background_launches: tokio::sync::RwLock::new(()),
+            launches: Arc::default(),
+            #[cfg(test)]
+            before_foreground_registration: OnceLock::new(),
             #[cfg(test)]
             before_background_registration: OnceLock::new(),
             workspace: cfg.workspace,
@@ -643,8 +648,7 @@ impl ExecutionService {
         // Stop already registered jobs while waiting for launches that are still between
         // process creation and registry publication. A second sweep catches a launch that
         // publishes after the first sweep has taken its snapshot.
-        let (_, launch_guard) =
-            tokio::join!(self.jobs.kill_all_jobs(), self.background_launches.write());
+        let (_, launch_guard) = tokio::join!(self.jobs.kill_all_jobs(), self.launches.write());
         drop(launch_guard);
         tokio::join!(self.jobs.kill_all_jobs(), self.verify_slots.wait_idle());
         flush_session_audits().await;

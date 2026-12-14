@@ -492,7 +492,8 @@ impl ExecutionService {
         };
         let tree = handle.has_live_descendants().then(|| Arc::clone(&handle));
         self.tracked_handles
-            .finish_in_flight(tracked, tree, &self.shutdown);
+            .finish_in_flight(tracked, tree, &self.shutdown)
+            .await;
 
         if snapshot.is_none() && error.is_none() {
             error = Some("Verification process did not settle after termination".into());

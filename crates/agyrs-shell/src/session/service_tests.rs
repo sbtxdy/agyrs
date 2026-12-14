@@ -361,6 +361,67 @@ async fn launch_sleep_job(svc: Arc<ExecutionService>) -> Value {
 }
 
 #[tokio::test]
+async fn foreground_launch_survives_caller_drop_until_process_is_reaped() {
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    for close_during_launch in [true, false] {
+        let svc = test_service(std::env::temp_dir());
+        let (started, mut launched) = tokio::sync::mpsc::channel(1);
+        let (_, resume) = svc
+            .before_foreground_registration
+            .get_or_init(|| (started, tokio::sync::Notify::new()));
+        let service = Arc::clone(&svc);
+        let request = tokio::spawn(async move {
+            service
+                .execute(
+                    ExecuteRequest {
+                        command: "sleep 30".into(),
+                        ..Default::default()
+                    },
+                    CancellationToken::new(),
+                    None,
+                    None,
+                )
+                .await
+        });
+        let pid = tokio::time::timeout(Duration::from_secs(10), launched.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(crate::win32::is_owned_pid_alive(pid));
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        if close_during_launch {
+            let mut close = std::pin::pin!(svc.close());
+            tokio::select! {
+                biased;
+                () = &mut close => panic!("close returned before foreground registration"),
+                () = svc.shutdown.cancelled() => {}
+            }
+            resume.notify_one();
+            tokio::time::timeout(Duration::from_secs(10), close)
+                .await
+                .unwrap();
+        } else {
+            resume.notify_one();
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while crate::win32::is_owned_pid_alive(pid) {
+                    assert_eq!(svc.semaphore().active(), 1);
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("drop must reap even without closing the session");
+            svc.close().await;
+        }
+        assert!(!crate::win32::is_owned_pid_alive(pid));
+        assert_eq!(svc.in_flight_count(), 0);
+        assert_eq!(svc.semaphore().active(), 0);
+    }
+}
+
+#[tokio::test]
 async fn close_drains_unregistered_background_launch_even_if_caller_drops() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {
         return;

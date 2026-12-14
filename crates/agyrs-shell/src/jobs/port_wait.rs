@@ -214,6 +214,10 @@ fn probe_dual_stack_once(
         }
     }
 
+    // The job owns a listener but its connection or confirmation was transiently unavailable.
+    if v4.owned_by_job == Some(true) || v6.owned_by_job == Some(true) {
+        return DualProbeStep::Unbound;
+    }
     // Preserve foreign-listener diagnostics for timeout reporting.
     if v4.owner_pid.is_some() {
         return DualProbeStep::Foreign(v4);

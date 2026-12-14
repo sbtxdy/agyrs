@@ -76,7 +76,7 @@ impl ExecutionService {
         req: &ExecuteRequest,
         admitted: &AdmittedLaunch,
     ) -> Result<Arc<JobRecord>, Value> {
-        let _launch = self.background_launches.read().await;
+        let _launch = self.launches.read().await;
         if self.shutdown.is_cancelled() {
             let out = ExecOutcome::server_closed(
                 &admitted.audit_id,

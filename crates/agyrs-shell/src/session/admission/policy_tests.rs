@@ -260,6 +260,25 @@ fn blocks_env_wrapper_subshell_grouping_and_pwsh_colon_path_bypasses() {
 #[test]
 fn blocks_nested_pwsh_flags_and_command_abbreviations_while_allowing_safe_invocations() {
     let cwd = std::env::temp_dir();
+    for runtime in [Runtime::Pwsh, Runtime::Bash] {
+        for prefix in ["powershell", "powershell.exe -NoProfile", "powershell --"] {
+            for command in [
+                "git push origin main",
+                "'git push origin main'",
+                "'git' push origin main",
+            ] {
+                let input = format!("{prefix} {command}");
+                assert!(
+                    check_command_policy(&input, runtime, &cwd, &[]).is_err(),
+                    "{input}"
+                );
+            }
+            assert!(
+                check_command_policy(&format!("{prefix} 'Write-Output ok'"), runtime, &cwd, &[])
+                    .is_ok()
+            );
+        }
+    }
     for (cmd, rt) in [
         (
             "pwsh -ExecutionPolicy Bypass -Command 'git push origin main'",
@@ -284,6 +303,42 @@ fn blocks_nested_pwsh_flags_and_command_abbreviations_while_allowing_safe_invoca
             "powershell -Version 5.1 -ep Bypass -Comman 'git reset --hard'",
             Runtime::Bash,
         ),
+        (
+            "powershell -NoProfile \"-1; git push origin main\"",
+            Runtime::Bash,
+        ),
+        (
+            "powershell -NoProfile '-foo; git push origin main'",
+            Runtime::Pwsh,
+        ),
+        ("powershell / \"; git push origin main\"", Runtime::Bash),
+        ("powershell \"/; git push origin main\"", Runtime::Bash),
+        ("powershell -cu \"; git push origin main\"", Runtime::Bash),
+        (
+            "powershell -ConfigurationFile \"; git push origin main\"",
+            Runtime::Bash,
+        ),
+        (
+            "powershell -NoProfile -SettingsFile \"; git push origin main\"",
+            Runtime::Bash,
+        ),
+        ("powershell -v \"1; git push origin main\"", Runtime::Bash),
+        (
+            "powershell -NoProfile -Version \"1; git push origin main\"",
+            Runtime::Bash,
+        ),
+        (
+            "echo 'git push origin main' | powershell -NoProfile -",
+            Runtime::Bash,
+        ),
+        (
+            "echo 'git push origin main' | powershell -c -",
+            Runtime::Bash,
+        ),
+        (
+            "echo 'git push origin main' | pwsh -NoProfile -",
+            Runtime::Pwsh,
+        ),
     ] {
         assert!(
             check_command_policy(cmd, rt, &cwd, &[]).is_err(),
@@ -307,6 +362,11 @@ fn blocks_nested_pwsh_flags_and_command_abbreviations_while_allowing_safe_invoca
             Runtime::Pwsh,
         ),
         ("pwsh -NoProfile ./safe_script.ps1", Runtime::Bash),
+        ("powershell -NoProfile -File safe_script.ps1", Runtime::Bash),
+        (
+            "powershell -Version 5.1 -ImportSystemModules -NoProfile 'Write-Output ok'",
+            Runtime::Bash,
+        ),
     ] {
         assert!(
             check_command_policy(cmd, rt, &cwd, &[]).is_ok(),
