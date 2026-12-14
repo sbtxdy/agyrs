@@ -1,5 +1,8 @@
 use crate::schema::{s_str, tool_annotations};
 use agyrs_core::ToolOutput;
+use agyrs_core::args::{
+    HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors, format_unknown_keys_error,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
@@ -19,6 +22,9 @@ pub(crate) fn build_definition(inline_max_bytes: usize) -> Value {
     })
 }
 
+const VERIFY_DELTA_KEYS: &[&str] = &["cwd", "session_id", "checkpoint", "baseline", "current_id"];
+const REQUEST_HELP: &str = "verify_delta accepts only cwd, session_id, checkpoint, baseline and current_id. It cannot run commands or import results.";
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Request {
@@ -30,13 +36,17 @@ struct Request {
     current_id: Option<String>,
 }
 
-pub(crate) async fn run(args: Value, cwd: &Path, session: Option<&str>) -> ToolOutput {
-    crate::edit_services::ensure_verify_delta_snapshot_provider();
-    let Ok(request) = serde_json::from_value::<Request>(args) else {
-        return ToolOutput::err(
-            "verify_delta accepts only cwd, session_id, checkpoint, baseline and current_id. It cannot run commands or import results.",
-        );
-    };
+fn parse_request(mut args: Value) -> Result<Request, String> {
+    let object = args.as_object_mut().ok_or(REQUEST_HELP)?;
+    for key in HOST_TOP_LEVEL_EXTRA_KEYS {
+        object.remove(*key);
+    }
+    let unknown = collect_unknown_key_errors(object, VERIFY_DELTA_KEYS, &[], &[], "");
+    if !unknown.is_empty() {
+        let errors = format_unknown_keys_error("verify_delta", &unknown);
+        return Err(format!("{errors}\n{REQUEST_HELP}"));
+    }
+    let request: Request = serde_json::from_value(args).map_err(|_| REQUEST_HELP)?;
     if [
         &request.session_id,
         &request.checkpoint,
@@ -47,10 +57,17 @@ pub(crate) async fn run(args: Value, cwd: &Path, session: Option<&str>) -> ToolO
     .flatten()
     .any(|value| value.trim().is_empty() || value.chars().any(char::is_control))
     {
-        return ToolOutput::err(
-            "Expected nonempty verification selectors without control characters.",
-        );
+        return Err("Expected nonempty verification selectors without control characters.".into());
     }
+    Ok(request)
+}
+
+pub(crate) async fn run(args: Value, cwd: &Path, session: Option<&str>) -> ToolOutput {
+    let request = match parse_request(args) {
+        Ok(request) => request,
+        Err(error) => return ToolOutput::err(error),
+    };
+    crate::edit_services::ensure_verify_delta_snapshot_provider();
     let report = match agyrs_edits::verify_delta::report_selected(
         cwd,
         request.session_id.as_deref().or(session),
@@ -89,6 +106,9 @@ pub(crate) async fn run(args: Value, cwd: &Path, session: Option<&str>) -> ToolO
     if let Some(drop) = report.test_count_drop {
         text.push_str(&format!(" test_count_drop:{drop}"));
     }
+    if let Some(error) = report.selector_error {
+        text.push_str(&format!(" selector_error:{error}"));
+    }
     ToolOutput {
         text,
         is_error: false,
@@ -101,6 +121,49 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn host_metadata_is_ignored_only_at_the_top_level() {
+        let request = parse_request(json!({
+            "toolSummary": {"baseline": "ignored"},
+            "cwd": ".", "session_id": "session", "checkpoint": "start",
+            "baseline": "before", "current_id": "after"
+        }))
+        .expect("valid selectors with host metadata");
+        assert_eq!(request.session_id.as_deref(), Some("session"));
+        assert_eq!(request.checkpoint.as_deref(), Some("start"));
+        assert_eq!(request.baseline.as_deref(), Some("before"));
+        assert_eq!(request.current_id.as_deref(), Some("after"));
+        assert!(parse_request(json!({"toolSummary": "host", "current_id": null})).is_ok());
+        for invalid in [
+            json!({"baseline": {"toolSummary": "host"}}),
+            json!({"checkpoint": " "}),
+            json!({"current_id": "bad\nvalue"}),
+            json!({"session_id": 42}),
+            json!([null, null, null, null, null]),
+        ] {
+            assert!(parse_request(invalid).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn misspelled_selectors_are_suggested_without_accepting_them() {
+        let output = run(
+            json!({"toolSummary": "host", "currentId": "a", "baselien": "b", "checkpont": "c"}),
+            Path::new("."),
+            None,
+        )
+        .await;
+        assert!(output.is_error);
+        assert!(!output.text.contains("toolSummary"));
+        for key in ["current_id", "baseline", "checkpoint"] {
+            assert!(
+                output.text.contains(&format!("did you mean '{key}'")),
+                "{}",
+                output.text
+            );
+        }
+    }
+
     #[tokio::test]
     async fn comparison_rejects_execution_and_fabricated_evidence() {
         for key in [
@@ -112,9 +175,17 @@ mod tests {
             "results",
             "log_id",
             "clientInfo",
+            "_recording_scope",
         ] {
-            let output = run(json!({key: "untrusted"}), Path::new("."), None).await;
+            let output = run(
+                json!({"toolSummary": "host", key: "untrusted"}),
+                Path::new("."),
+                None,
+            )
+            .await;
             assert!(output.is_error, "{key}");
+            assert!(output.text.contains(&format!("Unknown parameter '{key}'")));
+            assert!(!output.text.contains("untrusted"));
         }
     }
 }

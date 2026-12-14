@@ -21,7 +21,7 @@ pub struct DiscoveredDef {
 
 pub(crate) struct RefsRenderInput<'a> {
     pub display_name: &'a str,
-    pub defs: &'a [DiscoveredDef],
+    pub defs: Option<&'a [DiscoveredDef]>,
     pub hits: &'a [CallerHit],
     pub total_hits: usize,
     pub include_imports: bool,
@@ -90,20 +90,22 @@ pub(crate) fn render_symbol_refs(input: &RefsRenderInput<'_>, budget: DualBudget
         file_count
     );
 
-    if input.defs.is_empty() {
-        header.push_str("Definitions (0): none discovered in scanned code files\n");
-    } else {
-        let _ = writeln!(header, "Definitions ({}):", input.defs.len());
-        for def in input.defs.iter().take(MAX_DISPLAY_DEFS) {
-            header.push_str(&format_def_line(def));
-        }
-        if input.defs.len() > MAX_DISPLAY_DEFS {
-            coverage.omit("definition_limit");
-            let _ = writeln!(
-                header,
-                "- ... (+{} more definitions)",
-                input.defs.len() - MAX_DISPLAY_DEFS
-            );
+    match input.defs {
+        None => {}
+        Some([]) => header.push_str("Definitions (0): none discovered in scanned code files\n"),
+        Some(defs) => {
+            let _ = writeln!(header, "Definitions ({}):", defs.len());
+            for def in defs.iter().take(MAX_DISPLAY_DEFS) {
+                header.push_str(&format_def_line(def));
+            }
+            if defs.len() > MAX_DISPLAY_DEFS {
+                coverage.omit("definition_limit");
+                let _ = writeln!(
+                    header,
+                    "- ... (+{} more definitions)",
+                    defs.len() - MAX_DISPLAY_DEFS
+                );
+            }
         }
     }
 

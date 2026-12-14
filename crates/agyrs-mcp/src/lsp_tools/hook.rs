@@ -12,9 +12,13 @@ pub(super) async fn diagnostics(
     cwd: &Path,
     target: Option<&Path>,
     args: &LspStatusArgs,
+    sessions: Option<&agyrs_edits::WorkspaceSessions>,
 ) -> Result<ToolOutput, ToolOutput> {
     let root = canonicalize_best_effort(cwd);
-    let session = agyrs_edits::resolve_session_id(&root, None);
+    let session = match sessions {
+        Some(bindings) => bindings.resolve(&root, None).map_err(ToolOutput::err)?,
+        None => agyrs_edits::resolve_session_id(&root, None),
+    };
     let Some(target) = target
         .map(canonicalize_best_effort)
         .filter(|path| rel_posix_under(&root, path).is_some())

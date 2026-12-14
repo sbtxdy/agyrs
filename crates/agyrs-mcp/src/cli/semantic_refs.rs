@@ -4,6 +4,7 @@ use super::clap_args::{
 };
 use super::options::{CliOutcome, insert_opt, resolve_cli_cwd, try_forward_cli_ipc};
 use agyrs_core::ToolRuntimeConfig;
+use agyrs_core::paths::resolve_checked_path;
 use agyrs_lsp::LspManager;
 use agyrs_outline::TreeSitterAstAnalyzer;
 use clap::{Args, Parser};
@@ -119,6 +120,7 @@ async fn prepare_semantic_refs_cli(
     let mut path = cli.path;
     let mut position = cli.position;
     let mut paths = cli.scopes;
+    let has_explicit_scope = !paths.is_empty();
     let mut common = cli.common.into_common_flags();
 
     let used_json = common.wants_json(!cli.positionals.is_empty(), stdin_override);
@@ -180,17 +182,28 @@ async fn prepare_semantic_refs_cli(
         "exclude_tests",
         cli.exclude_tests.exclude_tests,
     );
-    common.raise_default_max_bytes_for_json_max_chars(&payload);
-    insert_opt(&mut payload, "max_chars", common.max_chars);
-    super::options::validate_lsp_budget(&payload)?;
+    let cfg = common.lsp_runtime_config(&mut payload)?;
 
-    if payload.get("path").is_none() && payload.get("symbol").is_none() {
+    // Pair the cursor with its explicit scope for both LSP and static lookup.
+    if has_explicit_scope
+        && let [file] = paths.as_slice()
+        && payload.get("path").is_none_or(|value| {
+            value.is_null() || value.as_str().is_some_and(|path| path.trim().is_empty())
+        })
+        && resolve_checked_path(file.trim(), &cwd).is_ok_and(|path| path.is_file())
+    {
+        payload.insert("path".to_string(), json!(file));
+    }
+
+    if payload.get("path").is_none()
+        && payload.get("symbol").is_none()
+        && !(payload.contains_key("paths") && payload.contains_key("line"))
+    {
         return Err(CliOutcome::usage_err(
             "Error: `semantic-refs` requires --path / positional <FILE> or --symbol <NAME>. Run `agyrs semantic-refs --help`.",
         ));
     }
 
-    let cfg = common.runtime_config();
     Ok(PrepareSemanticRefsOutcome::Ready(Box::new(
         PreparedSemanticRefsCli {
             payload,
@@ -240,6 +253,61 @@ mod tests {
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn single_file_scope_limits_fallback_while_paths_promotes_the_target() {
+        let dir = std::env::temp_dir().join(format!("agyrs-semrefs-scope-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("api.ps1"), "function Read-Data { return 42 }\n").unwrap();
+        std::fs::write(dir.join("caller.ps1"), "Read-Data\n").unwrap();
+        std::fs::write(dir.join("another.ps1"), "Read-Data\n").unwrap();
+        std::fs::write(dir.join("empty.ps1"), "Write-Output 1\n").unwrap();
+        let cwd = dir.to_string_lossy();
+        let base = vec_s(&["--cwd", &cwd, "--no-ipc", "--symbol", "Read-Data"]);
+        let mut args = base.clone();
+        args.extend(vec_s(&["--scope", "api.ps1"]));
+        let scoped = run_semantic_refs_cli(&args, None).await.unwrap();
+        assert_eq!(scoped.exit_code, 0, "{}", scoped.stderr);
+        assert!(scoped.stdout.contains("[scoped]"), "{}", scoped.stdout);
+        assert!(!scoped.stdout.contains("caller.ps1:1"), "{}", scoped.stdout);
+
+        for (file, expected) in [("caller.ps1", "caller.ps1:1"), ("empty.ps1", "0/0 hits")] {
+            let mut args = base.clone();
+            args.extend(vec_s(&["--scope", file]));
+            let scoped = run_semantic_refs_cli(&args, None).await.unwrap();
+            assert_eq!(scoped.exit_code, 0, "{}", scoped.stderr);
+            assert!(scoped.stdout.contains(expected), "{}", scoped.stdout);
+            assert!(scoped.stdout.contains("[scoped]"), "{}", scoped.stdout);
+            assert!(!scoped.stdout.contains("another.ps1"), "{}", scoped.stdout);
+            assert!(!scoped.stdout.contains("api.ps1"), "{}", scoped.stdout);
+        }
+
+        let by_line = run_semantic_refs_cli(
+            &vec_s(&["--cwd", &cwd, "--no-ipc", "--json-stdin"]),
+            Some(r#"{"paths":["api.ps1"],"line":1}"#),
+        )
+        .await
+        .unwrap();
+        assert_eq!(by_line.exit_code, 0, "{}", by_line.stderr);
+        assert!(
+            by_line.stdout.contains("caller.ps1:1"),
+            "{}",
+            by_line.stdout
+        );
+
+        let mut args = base;
+        args.push("--json-stdin".into());
+        let promoted = run_semantic_refs_cli(&args, Some(r#"{"paths":["api.ps1"]}"#))
+            .await
+            .unwrap();
+        assert_eq!(promoted.exit_code, 0, "{}", promoted.stderr);
+        assert!(
+            promoted.stdout.contains("caller.ps1:1"),
+            "{}",
+            promoted.stdout
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

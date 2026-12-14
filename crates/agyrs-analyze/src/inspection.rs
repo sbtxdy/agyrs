@@ -1,10 +1,13 @@
 pub use crate::affected_tests::tier_one_checks;
-use crate::diff_impact::callers::{CallerMatchKind, CallerSource, CallerTarget, scan_callers};
+use crate::diff_impact::callers::{
+    CallerMatchKind, CallerSource, CallerTarget, scan_callers_with_filter,
+};
 use crate::diff_impact::git::{resolve_repo_root, workspace_changes};
 pub use crate::identity::SiteKind;
 pub use crate::refs::format::DiscoveredDef;
-use crate::refs::{discover_definitions, parse_symbol_query};
+use crate::refs::{DefDiscoverOpts, discover_definitions_with_cap, parse_symbol_query};
 use agyrs_core::AstAnalyzer;
+use agyrs_core::lang::{FileLang, detect_file_lang};
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
 use agyrs_core::workspace::WorkspaceEngine;
 use std::path::{Path, PathBuf};
@@ -29,6 +32,17 @@ pub async fn dirty_paths(cwd: &Path, deadline: Instant) -> Result<Vec<PathBuf>, 
     Ok(paths)
 }
 
+/// Languages without an import resolver only match their own language.
+pub fn compatible_source(language: Option<FileLang>, candidate: &Path) -> bool {
+    let (Some(language), Some(other)) = (language, detect_file_lang(candidate)) else {
+        return false;
+    };
+    language == other
+        || language
+            .dep_family()
+            .is_some_and(|family| other.dep_family() == Some(family))
+}
+
 pub fn definitions(
     root: &Path,
     symbol: &str,
@@ -36,9 +50,29 @@ pub fn definitions(
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
 ) -> Result<(Vec<DiscoveredDef>, bool), String> {
+    definitions_with_filter(root, symbol, analyzer, engine, deadline, None)
+}
+
+pub fn definitions_with_filter(
+    root: &Path,
+    symbol: &str,
+    analyzer: &dyn AstAnalyzer,
+    engine: Option<&WorkspaceEngine>,
+    deadline: Instant,
+    file_filter: Option<&(dyn Fn(&Path) -> bool + Sync)>,
+) -> Result<(Vec<DiscoveredDef>, bool), String> {
     let query = parse_symbol_query(symbol)?;
-    Ok(discover_definitions(
-        root, None, &query, analyzer, engine, deadline, false,
+    Ok(discover_definitions_with_cap(
+        root,
+        None,
+        &query,
+        analyzer,
+        engine,
+        deadline,
+        DefDiscoverOpts {
+            file_filter,
+            ..Default::default()
+        },
     ))
 }
 
@@ -100,13 +134,15 @@ pub fn classified_uses(
         def_exclusions: vec![(file.to_owned(), line, line)],
         qualified_owner: query.owner,
     };
-    let result = scan_callers(
+    let language = detect_file_lang(Path::new(file));
+    let result = scan_callers_with_filter(
         root,
         &[target],
         limit,
         analyzer,
         CallerSource::Workspace(engine),
         deadline,
+        Some(&|rel| compatible_source(language, Path::new(rel))),
     );
     let mut truncated = result.truncated;
     let sites = result
@@ -125,4 +161,29 @@ pub fn classified_uses(
         })
         .collect();
     Ok((sites, truncated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compatible_sources_share_a_known_language_or_import_family() {
+        for (source, candidate, expected) in [
+            ("caller.mjs", "lib.tsx", true),
+            ("caller.mjs", "lib.rs", false),
+            ("caller.cpp", "lib.h", true),
+            ("caller.ps1", "lib.psm1", true),
+            ("caller.java", "Lib.java", true),
+            ("caller.java", "lib.php", false),
+            ("caller.unknown", "lib.rs", false),
+        ] {
+            let language = detect_file_lang(Path::new(source));
+            assert_eq!(
+                compatible_source(language, Path::new(candidate)),
+                expected,
+                "{source} -> {candidate}"
+            );
+        }
+    }
 }

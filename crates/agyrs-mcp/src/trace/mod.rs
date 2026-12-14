@@ -3,8 +3,8 @@ mod tests;
 mod walk;
 
 use crate::lsp_tools::{
-    MAX_LSP_CHARS, MAX_RESULTS_CEILING, MIN_LSP_CHARS, await_with_cancel, build_allowed_roots,
-    check_range, deserialize_lsp_args, resolve_path_in_allowed_roots,
+    MAX_RESULTS_CEILING, await_with_cancel, build_allowed_roots, check_range, deserialize_lsp_args,
+    inline_char_bounds, resolve_path_in_allowed_roots,
 };
 use agyrs_analyze::trace::Graph;
 use agyrs_core::budget::enforce_char_and_byte_budget;
@@ -26,6 +26,7 @@ const DEFAULT_RESULTS: usize = 40;
 const CANCELLED: &str = "Cancelled while tracing calls.";
 
 pub(crate) fn build_trace_definition(inline_max_bytes: usize) -> Value {
+    let (min_chars, max_chars) = inline_char_bounds(inline_max_bytes);
     json!({
         "name": "trace",
         "title": "Trace function calls",
@@ -45,7 +46,7 @@ pub(crate) fn build_trace_definition(inline_max_bytes: usize) -> Value {
                 "semantic":{"type":"boolean","default":false,"description":"Augment static results with LSP Call Hierarchy."},
                 "max_depth":{"type":"integer","minimum":1,"maximum":MAX_DEPTH,"default":DEFAULT_DEPTH},
                 "max_results":{"type":"integer","minimum":1,"maximum":MAX_RESULTS_CEILING,"default":DEFAULT_RESULTS},
-                "max_chars":{"type":"integer","minimum":MIN_LSP_CHARS,"maximum":MAX_LSP_CHARS}
+                "max_chars":{"type":"integer","minimum":min_chars,"maximum":max_chars}
             }
         }
     })
@@ -247,7 +248,8 @@ pub(crate) async fn run_trace_tool(
         Ok(args) => args,
         Err(out) => return out,
     };
-    let chars = match check_range(parsed.max_chars, "max_chars", MIN_LSP_CHARS, MAX_LSP_CHARS) {
+    let (min_chars, max_chars) = inline_char_bounds(cfg.inline_max_bytes);
+    let chars = match check_range(parsed.max_chars, "max_chars", min_chars, max_chars) {
         Ok(limit) => limit.unwrap_or(cfg.inline_max_bytes),
         Err(err) => return ToolOutput::err(err),
     };

@@ -234,6 +234,46 @@ fn symbol_refs_json_validation_and_warm_engine_parity() {
     assert_eq!(cold.text, warm.text);
 }
 
+#[tokio::test]
+async fn semantic_fallback_scopes_declarations_after_import_ranking() {
+    let dir = TempDirGuard::new("refs_semantic_scope");
+    dir.write("api.ts", "export function ping() {}\n");
+    dir.write("caller.ts", "import { ping } from './api';\nping();\n");
+    let request = SymbolRefsRequest {
+        symbol: "ping".into(),
+        paths: vec!["caller.ts".into()],
+        ..Default::default()
+    };
+    for engine in [None, Some(WorkspaceEngine::global())] {
+        let cfg = ToolRuntimeConfig::default().with_workspace_engine(engine);
+        let refs = run_symbol_refs_request(request.clone(), dir.path(), cfg, analyzer()).await;
+        assert!(refs.text.contains("api.ts:L1"), "{}", refs.text);
+        let scoped = request
+            .clone()
+            .run_semantic_fallback(dir.path(), cfg, analyzer(), true)
+            .await;
+        assert!(
+            scoped.text.contains("Confirmed Importers (1)"),
+            "{}",
+            scoped.text
+        );
+        assert!(scoped.text.contains("caller.ts:2"), "{}", scoped.text);
+        assert!(!scoped.text.contains("api.ts:L1"), "{}", scoped.text);
+        let unscoped = SymbolRefsRequest {
+            paths: vec![],
+            ..request.clone()
+        }
+        .run_semantic_fallback(dir.path(), cfg, analyzer(), false)
+        .await;
+        assert!(
+            !unscoped.text.contains("Definitions ("),
+            "{}",
+            unscoped.text
+        );
+        assert!(unscoped.text.contains("caller.ts:2"), "{}", unscoped.text);
+    }
+}
+
 #[test]
 fn symbol_refs_scoped_or_test_excluded_does_not_drop_hits_past_500() {
     let dir = TempDirGuard::new("refs_over_500");
@@ -320,6 +360,36 @@ async fn symbol_refs_reports_oversized_candidates_on_disk_and_in_the_index() {
     }
 }
 
+#[test]
+fn definition_filter_runs_before_disk_and_index_scan_limits() {
+    let dir = TempDirGuard::new("refs_filtered_budget");
+    dir.write("api.ts", "export function parse_id() {}\n");
+    dir.write("other.rs", "fn parse_id() {}\n");
+    dir.write("large.rs", &" ".repeat(1024 * 1024 + 1));
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(dir.path());
+    repo.sync_if_needed(true);
+    let query = parse_symbol_query("parse_id").unwrap();
+    for index in [None, Some(&engine)] {
+        let (defs, partial) = discover_definitions_with_cap(
+            repo.root(),
+            None,
+            &query,
+            &TreeSitterAstAnalyzer,
+            index,
+            Instant::now() + Duration::from_secs(30),
+            DefDiscoverOpts {
+                max_scan_files: 1,
+                file_filter: Some(&|path| path.ends_with("api.ts")),
+                ..Default::default()
+            },
+        );
+        assert!(!partial);
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].rel_path, "api.ts");
+    }
+}
+
 #[tokio::test]
 async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
     let dir = TempDirGuard::new("refs_trunc_scope_pushdown");
@@ -360,7 +430,7 @@ async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
         future_deadline,
         DefDiscoverOpts {
             max_scan_files: 2,
-            exclude_tests: false,
+            ..Default::default()
         },
     );
     assert!(
@@ -380,7 +450,7 @@ async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
         future_deadline,
         DefDiscoverOpts {
             max_scan_files: 2,
-            exclude_tests: false,
+            ..Default::default()
         },
     );
     assert!(
@@ -398,7 +468,7 @@ async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
         expired_deadline,
         DefDiscoverOpts {
             max_scan_files: 100,
-            exclude_tests: false,
+            ..Default::default()
         },
     );
     assert!(
@@ -409,7 +479,7 @@ async fn refs_propagates_definition_truncation_and_pushes_disk_scope_filter() {
     let rendered_incomplete = render_symbol_refs(
         &RefsRenderInput {
             display_name: "targetApi",
-            defs: &[],
+            defs: Some(&[]),
             hits: &[],
             total_hits: 0,
             include_imports: true,
@@ -574,7 +644,7 @@ proptest! {
         let out = render_symbol_refs(
             &RefsRenderInput {
                 display_name: &display_name,
-                defs: &defs,
+                defs: Some(&defs),
                 hits: &hits,
                 total_hits: hits.len() + 2,
                 include_imports,

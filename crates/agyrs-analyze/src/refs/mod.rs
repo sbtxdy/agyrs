@@ -74,6 +74,43 @@ impl Default for SymbolRefsRequest {
     }
 }
 
+impl SymbolRefsRequest {
+    /// Use the same path forms and limits for LSP scopes and static searches.
+    pub fn parse_paths(raw: Option<&Value>) -> Result<Vec<String>, ToolOutput> {
+        let Some(raw) = raw.filter(|value| !value.is_null()) else {
+            return Ok(Vec::new());
+        };
+        parse_path_list(
+            raw,
+            &PathListOptions {
+                tool_name: "symbol_refs",
+                example_json: EXAMPLE_SYMBOL_REFS,
+                fallback_advice: "supply file or directory paths.",
+                max_items: MAX_REFS_PATHS,
+                item_label: "path string",
+            },
+        )
+        .map_err(ToolOutput::err)
+    }
+
+    /// Keep workspace-wide definition discovery for ranking, but only show declarations
+    /// requested by the semantic query within its reference scope.
+    pub async fn run_semantic_fallback(
+        self,
+        base_cwd: &Path,
+        config: ToolRuntimeConfig,
+        ast_analyzer: Arc<dyn AstAnalyzer>,
+        include_declaration: bool,
+    ) -> ToolOutput {
+        let declarations = if include_declaration {
+            DeclarationDisplay::InScope
+        } else {
+            DeclarationDisplay::Hidden
+        };
+        run_refs(self, base_cwd, config, ast_analyzer, declarations).await
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SymbolSep {
     ColonColon,
@@ -186,20 +223,7 @@ pub fn parse_symbol_refs_from_json(args: &Value) -> Result<SymbolRefsRequest, To
             ));
         }
     };
-    let paths = match obj.get("paths") {
-        None | Some(Value::Null) => Vec::new(),
-        Some(raw) => parse_path_list(
-            raw,
-            &PathListOptions {
-                tool_name: "symbol_refs",
-                example_json: EXAMPLE_SYMBOL_REFS,
-                fallback_advice: "supply file or directory paths.",
-                max_items: MAX_REFS_PATHS,
-                item_label: "path string",
-            },
-        )
-        .map_err(ToolOutput::err)?,
-    };
+    let paths = SymbolRefsRequest::parse_paths(obj.get("paths"))?;
     let exclude_tests = parse_strict_optional_bool(obj.get("exclude_tests"), "exclude_tests")
         .map_err(ToolOutput::err)?
         .unwrap_or(false);
@@ -322,9 +346,20 @@ struct DefExtractCtx<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct DefDiscoverOpts {
+pub(crate) struct DefDiscoverOpts<'a> {
     pub(crate) max_scan_files: usize,
     pub(crate) exclude_tests: bool,
+    pub(crate) file_filter: Option<&'a (dyn Fn(&Path) -> bool + Sync)>,
+}
+
+impl Default for DefDiscoverOpts<'_> {
+    fn default() -> Self {
+        Self {
+            max_scan_files: MAX_CALLER_SCAN_FILES,
+            exclude_tests: false,
+            file_filter: None,
+        }
+    }
 }
 
 fn extract_defs_in_text(
@@ -403,8 +438,8 @@ pub(crate) fn discover_definitions(
         engine,
         deadline,
         DefDiscoverOpts {
-            max_scan_files: MAX_CALLER_SCAN_FILES,
             exclude_tests,
+            ..Default::default()
         },
     )
 }
@@ -416,7 +451,7 @@ pub(crate) fn discover_definitions_with_cap(
     ast_analyzer: &dyn AstAnalyzer,
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
-    opts: DefDiscoverOpts,
+    opts: DefDiscoverOpts<'_>,
 ) -> (Vec<DiscoveredDef>, bool) {
     let max_scan_files = opts.max_scan_files;
     let exclude_tests = opts.exclude_tests;
@@ -454,6 +489,13 @@ pub(crate) fn discover_definitions_with_cap(
         return (defs, false);
     }
 
+    // Only eligible sources can consume the scan budget or make discovery incomplete.
+    let is_candidate = |abs: &Path, rel: &str| {
+        ast_analyzer.is_supported_path(abs)
+            && is_code_file_for_callers(abs)
+            && (!exclude_tests || !is_test_path(Path::new(rel)))
+            && opts.file_filter.is_none_or(|accept| accept(abs))
+    };
     let mut defs_truncated = false;
     let mut candidates: Option<Vec<DefCandidateFile>> = None;
     if let Some(eng) = engine {
@@ -469,10 +511,7 @@ pub(crate) fn discover_definitions_with_cap(
             {
                 let mut eligible: Vec<usize> = Vec::new();
                 for (idx, f) in state.files.iter().enumerate() {
-                    if ast_analyzer.is_supported_path(&f.abs_path)
-                        && is_code_file_for_callers(&f.abs_path)
-                        && (!exclude_tests || !is_test_path(Path::new(&f.rel_posix)))
-                    {
+                    if is_candidate(&f.abs_path, &f.rel_posix) {
                         if eligible.len() >= max_scan_files {
                             defs_truncated = true;
                             break;
@@ -518,11 +557,7 @@ pub(crate) fn discover_definitions_with_cap(
     }
 
     let files = candidates.unwrap_or_else(|| {
-        let walked = walk_repo_files(root, root, max_scan_files, deadline, |abs, rel| {
-            ast_analyzer.is_supported_path(abs)
-                && is_code_file_for_callers(abs)
-                && (!exclude_tests || !is_test_path(Path::new(rel)))
-        });
+        let walked = walk_repo_files(root, root, max_scan_files, deadline, is_candidate);
         defs_truncated |= walked.truncated;
         walked
             .files
@@ -640,6 +675,29 @@ pub async fn run_symbol_refs_request(
     config: ToolRuntimeConfig,
     ast_analyzer: Arc<dyn AstAnalyzer>,
 ) -> ToolOutput {
+    run_refs(
+        request,
+        base_cwd,
+        config,
+        ast_analyzer,
+        DeclarationDisplay::All,
+    )
+    .await
+}
+
+enum DeclarationDisplay {
+    All,
+    InScope,
+    Hidden,
+}
+
+async fn run_refs(
+    request: SymbolRefsRequest,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Arc<dyn AstAnalyzer>,
+    declarations: DeclarationDisplay,
+) -> ToolOutput {
     let query = match parse_symbol_query(&request.symbol) {
         Ok(q) => q,
         Err(msg) => return ToolOutput::err(msg),
@@ -747,7 +805,7 @@ pub async fn run_symbol_refs_request(
         let def_refs = explicit_def
             .as_ref()
             .map(|(abs, rel)| (abs.as_path(), rel.as_str()));
-        let (defs, defs_truncated) = discover_definitions(
+        let (mut defs, defs_truncated) = discover_definitions(
             &root,
             def_refs,
             &query,
@@ -844,10 +902,18 @@ pub async fn run_symbol_refs_request(
         let results_capped = total_hits > max_results;
         hits.truncate(max_results);
 
+        let displayed_defs = match declarations {
+            DeclarationDisplay::All => Some(defs.as_slice()),
+            DeclarationDisplay::InScope => {
+                defs.retain(|def| file_filter(&def.rel_path));
+                (!defs.is_empty() || scope_note.is_none()).then_some(defs.as_slice())
+            }
+            DeclarationDisplay::Hidden => None,
+        };
         render_symbol_refs(
             &RefsRenderInput {
                 display_name: &display_name,
-                defs: &defs,
+                defs: displayed_defs,
                 hits: &hits,
                 total_hits,
                 include_imports,

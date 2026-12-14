@@ -88,12 +88,9 @@ async fn prepare_diagnostics_cli(
     }
     cli.flags.insert_into_payload(&mut payload);
     insert_opt(&mut payload, "max_results", cli.max_results.max_results);
-    common.raise_default_max_bytes_for_json_max_chars(&payload);
-    insert_opt(&mut payload, "max_chars", common.max_chars);
-    super::options::validate_lsp_budget(&payload)?;
+    let cfg = common.lsp_runtime_config(&mut payload)?;
 
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
-    let cfg = common.runtime_config();
     Ok(PrepareDiagnosticsOutcome::Ready(Box::new(
         PreparedDiagnosticsCli {
             payload,
@@ -181,7 +178,7 @@ mod tests {
                 "--cwd",
                 &cwd,
                 "--max-chars",
-                "16000",
+                "12000",
                 "--max-bytes",
                 "12000",
                 "src/lib.rs",
@@ -192,8 +189,18 @@ mod tests {
         .expect("explicit --max-bytes respected") else {
             panic!("expected Ready");
         };
-        assert_eq!(explicit_bytes.payload.get("max_chars"), Some(&json!(16000)));
+        assert_eq!(explicit_bytes.payload.get("max_chars"), Some(&json!(12000)));
         assert_eq!(explicit_bytes.cfg.inline_max_bytes, 12_000);
+
+        let error = prepare_diagnostics_cli(
+            &vec_s(&["--max-chars", "16000", "--max-bytes", "12000", "src/lib.rs"]),
+            None,
+        )
+        .await
+        .err()
+        .expect("explicit --max-bytes caps --max-chars");
+        assert_eq!(error.exit_code, 2);
+        assert!(error.stderr.contains("between 64 and 12000"));
 
         let PrepareDiagnosticsOutcome::Ready(from_json) = prepare_diagnostics_cli(
             &vec_s(&["--cwd", &cwd, "--json-stdin"]),

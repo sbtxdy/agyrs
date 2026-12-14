@@ -15,18 +15,6 @@ use tokio::io::AsyncReadExt;
 pub(crate) const CLI_JSON_STDIN_CAP: usize = 16 * 1024 * 1024;
 pub(crate) const CLI_MAX_BYTES_CEILING: usize = 1_024 * 1_024;
 
-pub(super) fn validate_lsp_budget(payload: &Map<String, Value>) -> Result<(), CliOutcome> {
-    use crate::lsp_tools::{MAX_LSP_CHARS, MIN_LSP_CHARS, check_range};
-    check_range(
-        payload.get("max_chars").and_then(Value::as_u64),
-        "max_chars",
-        MIN_LSP_CHARS as u64,
-        MAX_LSP_CHARS as u64,
-    )
-    .map_err(CliOutcome::usage_err)?;
-    Ok(())
-}
-
 /// Exit codes: `0` = success, `1` = tool/business failure, `2` = CLI usage/input error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CliOutcome {
@@ -116,6 +104,27 @@ impl CommonCliFlags {
         {
             self.raise_default_max_bytes(mc);
         }
+    }
+
+    /// Merge flags and JSON before checking the effective byte cap for local and IPC calls.
+    pub(super) fn lsp_runtime_config(
+        &mut self,
+        payload: &mut Map<String, Value>,
+    ) -> Result<ToolRuntimeConfig, CliOutcome> {
+        self.raise_default_max_bytes_for_json_max_chars(payload);
+        insert_opt(payload, "max_chars", self.max_chars);
+        let cfg = self.runtime_config();
+        if let Some(value) = payload.get("max_chars").filter(|v| !v.is_null()) {
+            let chars = value
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| {
+                    CliOutcome::usage_err("Error: 'max_chars' must be an unsigned integer.")
+                })?;
+            crate::lsp_tools::check_inline_chars(Some(chars), cfg.inline_max_bytes)
+                .map_err(CliOutcome::usage_err)?;
+        }
+        Ok(cfg)
     }
 
     pub(crate) fn runtime_config(&self) -> ToolRuntimeConfig {

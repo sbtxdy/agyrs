@@ -141,6 +141,14 @@ pub(super) fn mask_non_code_lines(file: &Path, lines: &[&str], limit: usize) -> 
     let mut after_dot = false;
 
     for &line in &lines[..count] {
+        if masked.is_empty()
+            && let Some(rest) = line.strip_prefix("#!")
+            && !(lang == Some(L::Rust) && rest.trim_start().starts_with('['))
+        {
+            // A shebang must not contribute identifiers or change lexer state.
+            masked.push(" ".repeat(line.len()));
+            continue;
+        }
         let bytes = line.as_bytes();
         let mut out = Vec::with_capacity(bytes.len());
         let mut i = 0usize;

@@ -720,6 +720,98 @@ fn analyze_actions_match_the_static_dispatcher_and_lsp_adapters() {
 }
 
 #[test]
+fn inline_semantic_tools_advertise_the_active_character_budget() {
+    use agyrs_core::limits::{
+        ANTIGRAVITY_INLINE_MAX_BYTES, CODEX_INLINE_MAX_BYTES, MAX_INLINE_MAX_BYTES,
+    };
+
+    for name in ["inspect", "trace", "code_actions", "analyze"] {
+        let spec = TOOL_SPECS.iter().find(|spec| spec.name == name).unwrap();
+        for bytes in [
+            ANTIGRAVITY_INLINE_MAX_BYTES,
+            CODEX_INLINE_MAX_BYTES,
+            MAX_INLINE_MAX_BYTES,
+        ] {
+            let schema = spec.build_definition_for(bytes, true);
+            let chars = &schema["inputSchema"]["properties"]["max_chars"];
+            assert_eq!(chars["minimum"], 64, "{name}");
+            assert_eq!(chars["maximum"], bytes, "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn inline_semantic_tools_validate_against_the_call_budget_before_target_lookup() {
+    use crate::protocol::ToolCallOverrides;
+    use serde_json::json;
+
+    let tools = register_default_tools(None, None);
+    let bytes = 4096;
+    for (name, action) in [
+        ("inspect", None),
+        ("trace", None),
+        ("code_actions", None),
+        ("analyze", Some("diagnostics")),
+        ("analyze", Some("semantic_refs")),
+    ] {
+        let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+        for chars in [63, 64, bytes, bytes + 1] {
+            // Invalid selectors stop valid budgets before any LSP startup or write.
+            let args = match action {
+                Some(action) => json!({"action":action, "path":"invalid\nfile", "max_chars":chars}),
+                None => json!({"symbol":"", "path":"", "max_chars":chars}),
+            };
+            let out = (tool.handler)(
+                args.as_object().unwrap().clone(),
+                Some(std::env::temp_dir()),
+                ToolCallOverrides {
+                    inline_max_bytes: Some(bytes),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(out.is_error, "{name}: {}", out.text);
+            assert_eq!(
+                out.text.contains("'max_chars' must be between 64 and 4096"),
+                !(64..=bytes).contains(&chars),
+                "{name} {action:?} max_chars={chars}: {}",
+                out.text
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn semantic_cli_rejects_over_budget_flags_and_json_before_dispatch() {
+    for (command, action) in [
+        ("diagnostics", None),
+        ("semantic-refs", None),
+        ("analyze", Some("diagnostics")),
+        ("analyze", Some("semantic_refs")),
+        ("inspect", None),
+        ("trace", None),
+        ("code-actions", None),
+    ] {
+        let mut args = vec!["--max-bytes".to_owned(), "4096".to_owned()];
+        if let Some(action) = action {
+            args.extend(["--action".to_owned(), action.to_owned()]);
+        }
+        let mut flags = args.clone();
+        flags.extend(["--max-chars".to_owned(), "4097".to_owned()]);
+        args.extend(["--no-ipc".to_owned(), "--json-stdin".to_owned()]);
+        for (argv, stdin) in [(&flags, None), (&args, Some(r#"{"max_chars":4097}"#))] {
+            let out = crate::cli::run_cli_subcommand(command, argv, stdin).await;
+            assert_eq!(out.exit_code, 2, "{command} {argv:?}: {out:?}");
+            assert!(
+                out.stderr
+                    .contains("'max_chars' must be between 64 and 4096"),
+                "{command} {argv:?}: {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn mcp_schema_byte_budgets_stay_bounded() {
     let tools = register_default_tools(None, None);
     assert_eq!(tools.len(), 12);
@@ -1924,6 +2016,7 @@ fn cli_help_numeric_bounds_match_domain_ssot() {
             DEFAULT_LSP_RESULTS as u64
         );
         let chars = find_help_line(help, command, "--max-chars <N>");
+        assert!(chars.contains("within max-bytes"), "{command}: {chars}");
         assert_eq!(
             parse_range_bounds_on_line(chars, command),
             (MIN_LSP_CHARS as u64, MAX_LSP_CHARS as u64)

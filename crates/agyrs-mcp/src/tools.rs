@@ -236,6 +236,7 @@ async fn dispatch_tool(
                 args,
                 &cwd,
                 &ctx.call.client_workspace_roots,
+                ctx.call.sessions.as_deref(),
             )
             .await
         }

@@ -79,6 +79,77 @@ async fn symbol_and_call_site_share_static_body_grouped_callers_and_tier_one() {
 }
 
 #[tokio::test]
+async fn static_call_site_uses_compatible_definitions_and_callers() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("entry.mjs"),
+        "#!/usr/bin/env node\nparse_id(1);\n",
+    )
+    .unwrap();
+    let site = json!({"path":"entry.mjs", "line":2});
+    let missing = disabled(fixture.ctx(), site.clone()).await.unwrap();
+    assert!(
+        missing.contains("Definition of 'parse_id' not found"),
+        "{missing}"
+    );
+    assert!(!missing.contains("src/lib.rs"), "{missing}");
+
+    fs::write(
+        fixture.0.join("api.ts"),
+        "export function parse_id(value: number) { return value; }\n",
+    )
+    .unwrap();
+    let out = disabled(fixture.ctx(), site).await.unwrap();
+    assert!(out.contains("[static] Definition api.ts:1-1"), "{out}");
+    assert!(out.contains("entry.mjs:2"), "{out}");
+    assert!(!out.contains("src/use_id.rs"), "{out}");
+    let ambiguous = disabled(fixture.ctx(), json!({"symbol":"parse_id","mode":"static"}))
+        .await
+        .unwrap_err();
+    assert!(ambiguous.contains("Ambiguous symbol"), "{ambiguous}");
+}
+
+#[tokio::test]
+async fn static_definition_scan_only_reports_oversized_compatible_sources() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("entry.mjs"), "parse_id(1);\n").unwrap();
+    fs::write(fixture.0.join("api.ts"), "export function parse_id() {}\n").unwrap();
+    let oversized = " ".repeat(1024 * 1024 + 1);
+    fs::write(fixture.0.join("large.rs"), &oversized).unwrap();
+    let site = json!({"path":"entry.mjs", "line":1, "mode":"static"});
+    let out = disabled(fixture.ctx(), site.clone()).await.unwrap();
+    assert!(out.contains("[static] Definition api.ts:1-1"), "{out}");
+    assert!(out.contains("entry.mjs:1"), "{out}");
+    assert!(!out.contains("[partial] Caller scan"), "{out}");
+
+    fs::write(fixture.0.join("large.ts"), &oversized).unwrap();
+    let partial = disabled(fixture.ctx(), site).await.unwrap();
+    assert!(
+        partial.contains("[partial] Definition scan incomplete"),
+        "{partial}"
+    );
+}
+
+#[test]
+fn shebang_is_not_an_inspect_target_and_keeps_following_positions() {
+    let file = Path::new("entry.mjs");
+    let source = "#!/usr/bin/env node\r\n  run();\r\n";
+    let locate = |line, column, name| {
+        inspect_position(file, source, line, column, name, &TreeSitterAstAnalyzer)
+    };
+    assert!(locate(Some(1), None, None).is_err());
+    assert!(locate(Some(1), Some(15), None).is_err());
+    assert!(locate(None, None, Some("node")).is_err());
+    assert_eq!(
+        locate(Some(2), None, None).unwrap(),
+        ((1, 2), "run".to_owned())
+    );
+    let attribute = "#![allow(dead_code)]";
+    let rust = crate::lsp_pos::masked_source(Path::new("lib.rs"), attribute);
+    assert_eq!(rust[0], attribute);
+}
+
+#[tokio::test]
 async fn go_receiver_method_resolves_locally_and_at_a_cross_file_site() {
     use agyrs_lsp::{InspectionSite, LspInspection};
 

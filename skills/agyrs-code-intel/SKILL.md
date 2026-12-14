@@ -21,6 +21,7 @@ description: Explore code with agyrs batch_search, quick_outline, read_slices, i
 - Check `scan_complete`, `results_omitted` and `reasons` after paging. `complete` covers the report or current spill read. Source may contain truncation notices.
 - Before editing use `affected_tests` with `paths`. `history_impact:true` adds Git co-change leads. Afterward use `diff_impact` with `with_tests:true`. Zero tests means compilation only.
 - Use `dep_graph` for imports, `repo_map` for ranked symbols, `pack_context` for bundles and `symbol_refs` for static references. `semantic_refs` and `diagnostics` request LSP with labeled AST fallback. Diagnostics default to 20 dirty files.
+- For `semantic_refs`, use `path` for the cursor and `paths` to restrict results. A single `paths` file alone targets the workspace when it defines the symbol or supplies a `line`. A caller file with only `symbol` stays scoped and can return zero hits. To restrict a definition file too, supply both `path` and `paths` or use CLI `--scope`.
 
 ## `inspect` — One definition and its callers
 
@@ -60,4 +61,4 @@ Compare existing evidence in the same workspace and session. Use `current_id` to
 
 Use the `CLI:` binary from `SessionStart` and `agyrs --help`. Where supported, place `--no-ipc` after the subcommand to bypass the resident index, not for history-dependent reads.
 
-`agyrs diagnostics <PATH...> [--max-chars <N>]` and `agyrs semantic-refs --symbol <NAME> [--scope <PATH>]` accept `--max-chars` (64–200000) and default to 60 results. `AGYRS_LSP_DISABLE=1` wins; C/C++ requires a trusted absolute clangd path in `AGYRS_LSP_CPP_BIN`.
+`agyrs diagnostics <PATH...> [--max-chars <N>]` and `agyrs semantic-refs --symbol <NAME> [--scope <PATH>]` accept `--max-chars` (64–200000) within an explicit `--max-bytes` limit and default to 60 results. CLI raises its implicit byte budget to fit the requested character count. For MCP, use the active `analyze` schema maximum. `AGYRS_LSP_DISABLE=1` wins. C/C++ requires a trusted absolute clangd path in `AGYRS_LSP_CPP_BIN`.

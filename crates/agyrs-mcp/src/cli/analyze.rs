@@ -184,17 +184,18 @@ pub(super) async fn run_analyze_cli(
     }
     payload.extend(overrides);
 
-    common.raise_default_max_bytes_for_json_max_chars(&payload);
-    insert_opt(&mut payload, "max_chars", common.max_chars);
-    if matches!(
+    let cfg = if matches!(
         payload.get("action").and_then(Value::as_str),
         Some("semantic_refs" | "diagnostics")
     ) {
-        super::options::validate_lsp_budget(&payload)?;
-    }
+        common.lsp_runtime_config(&mut payload)?
+    } else {
+        common.raise_default_max_bytes_for_json_max_chars(&payload);
+        insert_opt(&mut payload, "max_chars", common.max_chars);
+        common.runtime_config()
+    };
 
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
-    let cfg = common.runtime_config();
     if let Some(out) = try_forward_cli_ipc("analyze", &mut payload, &cwd, &cfg, common.no_ipc).await
     {
         return Ok(out);
@@ -229,6 +230,45 @@ mod tests {
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn semantic_refs_single_file_flags_and_positionals_find_external_callers() {
+        let dir = std::env::temp_dir().join(format!("agyrs-analyze-refs-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // PowerShell exercises the real static fallback without starting a language server.
+        std::fs::write(dir.join("api.ps1"), "function Read-Data { return 42 }\n").unwrap();
+        std::fs::write(dir.join("caller.ps1"), "Read-Data\n").unwrap();
+        std::fs::write(dir.join("other.ps1"), "Read-Data\n").unwrap();
+        std::fs::write(dir.join("empty.ps1"), "Write-Output 1\n").unwrap();
+        let cwd = dir.to_string_lossy();
+        for (target, expected, scoped) in [
+            (vec!["--path", "api.ps1"], "caller.ps1:1", false),
+            (vec!["api.ps1"], "caller.ps1:1", false),
+            (vec!["--path", "caller.ps1"], "caller.ps1:1", true),
+            (vec!["empty.ps1"], "0/0 hits", true),
+        ] {
+            let mut args = vec_s(&[
+                "semantic_refs",
+                "--symbol",
+                "Read-Data",
+                "--cwd",
+                &cwd,
+                "--no-ipc",
+            ]);
+            args.extend(vec_s(&target));
+            let out = run_analyze_cli(&args, None).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{}", out.stderr);
+            assert!(out.stdout.contains(expected), "{}", out.stdout);
+            assert_eq!(out.stdout.contains("[scoped]"), scoped, "{}", out.stdout);
+            assert_eq!(
+                out.stdout.contains("other.ps1:1"),
+                !scoped,
+                "{}",
+                out.stdout
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]

@@ -4,10 +4,9 @@ mod tests;
 
 use crate::lsp_pos::inspect_position;
 use crate::lsp_tools::{
-    MAX_LSP_CHARS, MAX_RESULTS_CEILING, MIN_LSP_CHARS, await_with_cancel, build_allowed_roots,
-    check_range, deserialize_lsp_args, deserialize_null_default_bool,
-    deserialize_trimmed_opt_string, display_rel_path, find_owning_root, read_text_for_lsp,
-    resolve_path_in_allowed_roots,
+    MAX_RESULTS_CEILING, await_with_cancel, build_allowed_roots, check_range, deserialize_lsp_args,
+    deserialize_null_default_bool, deserialize_trimmed_opt_string, display_rel_path,
+    find_owning_root, inline_char_bounds, read_text_for_lsp, resolve_path_in_allowed_roots,
 };
 use agyrs_analyze::inspection;
 use agyrs_core::budget::enforce_char_and_byte_budget;
@@ -31,6 +30,7 @@ const MAX_TIMEOUT_MS: usize = 120_000;
 const CANCELLED: &str = "Cancelled while inspecting symbol.";
 
 pub(crate) fn build_inspect_definition(inline_max_bytes: usize) -> Value {
+    let (min_chars, max_chars) = inline_char_bounds(inline_max_bytes);
     json!({
         "name": "inspect",
         "title": "Inspect symbol or call site",
@@ -49,7 +49,7 @@ pub(crate) fn build_inspect_definition(inline_max_bytes: usize) -> Value {
                 "timeout_ms":{"type":"integer","minimum":1,"maximum":MAX_TIMEOUT_MS,"description":"Combined LSP startup and query budget."},
                 "type_hints":{"type":"boolean","description":"Separate LSP type hints for the target scope."},
                 "max_results":{"type":"integer","minimum":1,"maximum":MAX_RESULTS_CEILING,"default":DEFAULT_RESULTS},
-                "max_chars":{"type":"integer","minimum":MIN_LSP_CHARS,"maximum":MAX_LSP_CHARS}
+                "max_chars":{"type":"integer","minimum":min_chars,"maximum":max_chars}
             }
         }
     })
@@ -132,16 +132,18 @@ impl Context {
         symbol: &str,
         caller: Option<&Target>,
     ) -> Result<(PathBuf, usize), String> {
+        let caller_lang = caller.and_then(|site| detect_file_lang(&site.path));
         let mut found = Vec::new();
         let mut incomplete = false;
         for root in &self.roots {
             self.check()?;
-            let (defs, partial) = inspection::definitions(
+            let (defs, partial) = inspection::definitions_with_filter(
                 root,
                 symbol,
                 self.analyzer.as_ref(),
                 self.config.workspace_engine,
                 self.deadline,
+                Some(&|path| caller.is_none() || inspection::compatible_source(caller_lang, path)),
             )?;
             incomplete |= partial;
             for def in defs {
@@ -165,10 +167,7 @@ impl Context {
                     .to_string(),
             );
         }
-        if let Some(caller) =
-            caller.filter(|site| detect_file_lang(&site.path) == Some(FileLang::PowerShell))
-        {
-            found.retain(|(path, _, _)| detect_file_lang(path) == Some(FileLang::PowerShell));
+        if let Some(caller) = caller.filter(|_| caller_lang == Some(FileLang::PowerShell)) {
             let root = self.root(&caller.path)?;
             if found.len() > 1
                 && let Some(source) = rel_posix_under(root, &caller.path)
@@ -342,7 +341,8 @@ pub(crate) async fn run_inspect_tool(
         Err(err) => return err,
     };
     let limit = check_range(parsed.max_results, "max_results", 1, MAX_RESULTS_CEILING);
-    let chars = check_range(parsed.max_chars, "max_chars", MIN_LSP_CHARS, MAX_LSP_CHARS);
+    let (min_chars, max_chars) = inline_char_bounds(cfg.inline_max_bytes);
+    let chars = check_range(parsed.max_chars, "max_chars", min_chars, max_chars);
     let (limit, chars) = match (limit, chars) {
         (Ok(limit), Ok(chars)) => (
             limit.unwrap_or(DEFAULT_RESULTS),

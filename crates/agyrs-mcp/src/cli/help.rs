@@ -637,7 +637,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -p, --path <FILE>        Target file (repeatable; or positional)\n\
                --severity <LEVEL>       error | warning | info | hint\n\
                --max-results <N>        Max diagnostics to return (1..=200, default: 60)\n\
-               --max-chars <N>          Output char budget (64..=200000)\n\
+               --max-chars <N>          Character budget within max-bytes (64..=200000)\n\
                --cwd <DIR>              Workspace root\n\
                --max-bytes <N>          UTF-8 byte ceiling\n\
                --timeout <SEC>          Timeout budget in seconds\n\
@@ -660,10 +660,10 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --symbol <NAME>          Symbol name (required if position or LSP unavailable)\n\
                --include-declaration[=bool] Include declaration (default: true)\n\
                --max-results <N>        Max references (1..=200, default: 60)\n\
-               --scope <PATH>           Restrict fallback search scope (repeatable)\n\
+               --scope <PATH>           Restrict reference search scope (repeatable)\n\
                --def-file <FILE>        Defining file for fallback priority\n\
                --exclude-tests          Skip test files in fallback\n\
-               --max-chars <N>          Output char budget (64..=200000)\n\
+               --max-chars <N>          Character budget within max-bytes (64..=200000)\n\
                --cwd <DIR>              Workspace root\n\
                --max-bytes <N>          UTF-8 byte ceiling\n\
                --timeout <SEC>          Timeout budget in seconds\n\

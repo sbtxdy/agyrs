@@ -1,8 +1,8 @@
 use crate::edit_services::EditServices;
 use crate::lsp_rename::{collect_plan_changed_paths, ops_to_edit_inputs, output_mutated_disk};
 use crate::lsp_tools::{
-    LspTargetPos, MAX_LSP_CHARS, MIN_LSP_CHARS, await_with_cancel, build_allowed_roots,
-    check_range, deserialize_lsp_args, deserialize_trimmed_opt_string, resolve_lsp_target,
+    LspTargetPos, await_with_cancel, build_allowed_roots, check_inline_chars, deserialize_lsp_args,
+    deserialize_trimmed_opt_string, inline_char_bounds, resolve_lsp_target,
 };
 use crate::protocol::ToolCallOverrides;
 use agyrs_core::budget::{clamp_tool_output_to_wire_bytes, truncate_with_char_notice};
@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub fn build_code_actions_definition(inline_max_bytes: usize) -> Value {
+    let (min_chars, max_chars) = inline_char_bounds(inline_max_bytes);
     json!({
         "name":"code_actions",
         "title":"LSP quick fixes and auto-imports",
@@ -33,7 +34,7 @@ pub fn build_code_actions_definition(inline_max_bytes: usize) -> Value {
                 "symbol":{"type":"string","description":"Symbol if line omitted."},
                 "action_id":{"type":"string","description":"Exact digest from preview at the same position."},
                 "dry_run":{"type":"boolean","description":"Never write, even with action_id."},
-                "max_chars":{"type":"integer","minimum":MIN_LSP_CHARS,"maximum":MAX_LSP_CHARS,"description":"Preview text limit."},
+                "max_chars":{"type":"integer","minimum":min_chars,"maximum":max_chars,"description":"Preview text limit."},
                 "session_id":{"type":"string","description":"Checkpoint session ID."}
             }
         }
@@ -56,6 +57,13 @@ struct CodeActionsArgs {
     max_chars: Option<usize>,
     #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
     session_id: Option<String>,
+}
+
+impl CodeActionsArgs {
+    fn preview_max_chars(&self, inline_max_bytes: usize) -> usize {
+        self.max_chars
+            .unwrap_or_else(|| inline_char_bounds(inline_max_bytes).1)
+    }
 }
 
 fn fingerprint(
@@ -154,8 +162,7 @@ struct ActionContext<'a> {
 impl ActionContext<'_> {
     async fn run(self, args: Value) -> Result<ToolOutput, ToolOutput> {
         let parsed: CodeActionsArgs = deserialize_lsp_args(args, "code_actions")?;
-        check_range(parsed.max_chars, "max_chars", MIN_LSP_CHARS, MAX_LSP_CHARS)
-            .map_err(ToolOutput::err)?;
+        check_inline_chars(parsed.max_chars, self.cfg.inline_max_bytes).map_err(ToolOutput::err)?;
         if parsed.character.is_some() && parsed.line.is_none() {
             return Err(ToolOutput::err("Error: 'character' requires 'line'."));
         }
@@ -208,12 +215,10 @@ impl ActionContext<'_> {
         parsed: CodeActionsArgs,
         actions: Vec<(String, LspCodeAction)>,
     ) -> Result<ToolOutput, ToolOutput> {
+        let max_bytes = self.cfg.inline_max_bytes;
+        let max_chars = parsed.preview_max_chars(max_bytes);
         let Some(action_id) = parsed.action_id else {
-            return Ok(preview(
-                &actions,
-                parsed.max_chars.unwrap_or(MAX_LSP_CHARS),
-                self.cfg.inline_max_bytes,
-            ));
+            return Ok(preview(&actions, max_chars, max_bytes));
         };
         let Some(selected) = actions.into_iter().find(|(id, _)| id == &action_id) else {
             return Err(ToolOutput::err(
@@ -221,11 +226,7 @@ impl ActionContext<'_> {
             ));
         };
         if parsed.dry_run {
-            return Ok(preview(
-                &[selected],
-                parsed.max_chars.unwrap_or(MAX_LSP_CHARS),
-                self.cfg.inline_max_bytes,
-            ));
+            return Ok(preview(&[selected], max_chars, max_bytes));
         }
         let (_, action) = selected;
         let paths = collect_plan_changed_paths(&action.plan.ops);
@@ -308,6 +309,18 @@ mod tests {
                 total_edits: 1,
                 file_count: 1,
             },
+        }
+    }
+
+    #[test]
+    fn omitted_preview_limit_uses_the_active_schema_maximum() {
+        let args: CodeActionsArgs = serde_json::from_value(json!({"path":"app.ts"})).unwrap();
+        for bytes in [4096, 16_384, 1_048_576] {
+            let schema = build_code_actions_definition(bytes);
+            assert_eq!(
+                schema["inputSchema"]["properties"]["max_chars"]["maximum"],
+                args.preview_max_chars(bytes)
+            );
         }
     }
 
