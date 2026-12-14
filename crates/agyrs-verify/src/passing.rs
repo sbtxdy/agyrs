@@ -1,7 +1,7 @@
 //! Passing build/test output summarization, warning extraction, and nextest filtering.
 
 use crate::log_rules::{
-    CargoTestResult, is_summary_line, is_unambiguous_test_pass_line, node_summary_reports_run,
+    CargoTestResult, is_summary_line, is_unambiguous_test_pass_line, node_tests,
     other_runner_test_count, parse_cargo_test_result_line, strip_benign_zero_counts,
 };
 use crate::root_cause::{NextestOutputSection, parse_nextest_output_header};
@@ -161,9 +161,10 @@ pub(crate) fn prepare_passing_output(
 
     let mut cargo_targets = 0usize;
     let mut totals = CargoTestResult::default();
-    let mut saw_zero = false;
-    let mut saw_tests = false;
-    let mut reported_run = false;
+    let node = node_tests(lines.iter().copied());
+    let mut saw_zero = node.zero;
+    let mut saw_tests = node.discovered;
+    let mut reported_run = node.ran;
     let mut other_summaries: Vec<&str> = Vec::new();
     let mut warning_count = 0usize;
     let mut first_warning: Option<String> = None;
@@ -194,10 +195,7 @@ pub(crate) fn prepare_passing_output(
             if let Some(count) = other_runner_test_count(line) {
                 saw_zero |= count == 0;
                 saw_tests |= count != 0;
-                reported_run |= count > 0
-                    && !line.starts_with("collected ")
-                    && !line.starts_with("# tests ")
-                    && !line.starts_with("ℹ tests ");
+                reported_run |= count > 0 && !line.starts_with("collected ");
             }
             if !verbatim && is_summary_line(line) {
                 other_summaries.push(line);
@@ -251,13 +249,11 @@ pub(crate) fn prepare_passing_output(
     };
 
     let mut banner = String::new();
-    let tests_ran = if reported_run
-        || totals.passed > 0
-        || totals.failed > 0
-        || totals.measured > 0
-        || (saw_tests && node_summary_reports_run(lines.iter().copied()))
+    let tests_ran = if reported_run || totals.passed > 0 || totals.failed > 0 || totals.measured > 0
     {
         Some(true)
+    } else if node.file_only && !saw_tests && !has_gap {
+        Some(false)
     } else if (saw_zero || cargo_targets > 0) && !saw_tests && !has_gap {
         Some(lines.iter().any(|line| is_unambiguous_test_pass_line(line)))
     } else {

@@ -88,12 +88,25 @@ function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireN
         $raw = $raw -replace '\x1b\[[0-9;]*[A-Za-z]', ''
     }
     if ($RequireNodeSummary) {
-        if (-not $raw -or $raw -notmatch '(?m)^# pass (\d+)\r?$') {
+        $passCounts = @()
+        if ($raw) {
+            $passCounts = [regex]::Matches($raw, '(?m)^# pass (\d+)\r?$')
+        }
+        if ($passCounts.Count -eq 0) {
             [Console]::Error.WriteLine("ERROR: Step '$Label' is missing the Node TAP pass count. Log: $LogFile")
             exit 4
         }
-        if ([int]$Matches[1] -eq 0) {
+        $passed = 0
+        foreach ($count in $passCounts) {
+            $passed += [long]$count.Groups[1].Value
+        }
+        $emptyFiles = [regex]::Matches($raw, '(?m)^1\.\.0\r?\n# Subtest: ([^\r\n]+)\r?\nok \d+ - \1\r?$').Count
+        if ($passed -le $emptyFiles) {
             [Console]::Error.WriteLine("ERROR: Step '$Label' passed 0 Node tests. Log: $LogFile")
+            exit 4
+        }
+        if ($raw -match '(?m)^# fail [1-9]\d*\r?$') {
+            [Console]::Error.WriteLine("ERROR: Step '$Label' reported failed Node tests. Log: $LogFile")
             exit 4
         }
         if ($raw -match '(?m)^# skipped (\d+)\r?$' -and [int]$Matches[1] -gt 0) {
@@ -339,7 +352,7 @@ try {
                     $env:AGYRS_SHELL_BIN = $e2eBin
                     Invoke-NodeTestStep "L3 unified E2E" "tests/unified-blackbox.mjs"
                     Invoke-NodeTestStep "L3 workflow contracts" "tests/workflow-contracts.mjs"
-                    Invoke-Step "L3 Phase 1 coding tasks" { node tests/phase1-workflows.mjs } "node tests/phase1-workflows.mjs"
+                    Invoke-Step "L3 Phase 1 coding tasks" { node tests/phase1-workflows.mjs } "node tests/phase1-workflows.mjs" -RequirePattern '"results"\s*:\s*\[\s*\{[\s\S]*"firstPassRate"\s*:\s*1\s*[,}]'
                     Invoke-NodeTestStep "L3 host event validation" "tests/antigravity-host.mjs"
                     Invoke-NodeTestStep "L3 Windows shell engine black-box E2E" "tests/shell-blackbox/run.mjs"
                 } finally {

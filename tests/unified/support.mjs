@@ -38,6 +38,8 @@ export async function connect(testContext, extraArgs = [], workspaceParent = tmp
       AGYRS_HOST_PROFILE: null,
       AGYRS_SHELL_STRUCTURED_CONTENT: '1',
       AGYRS_SHELL_COMPACT_DEFAULT: '0',
+      // Commands verified by the child server run independent Node test suites.
+      NODE_TEST_CONTEXT: null,
       ...envOverrides,
     }),
   })

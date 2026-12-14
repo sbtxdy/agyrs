@@ -403,6 +403,51 @@ mod tests {
     }
 
     #[test]
+    fn node_empty_file_plans_do_not_count_as_tests() {
+        let empty = "1..0\n# Subtest: tests\\empty.mjs\nok 1 - tests\\empty.mjs";
+        let actual = "# Subtest: real\nok 2 - real";
+        for (items, tests, passed, failed, expected) in [
+            (empty.to_owned(), 1, 1, 0, "zero"),
+            (format!("{empty}\n{empty}"), 2, 2, 0, "zero"),
+            (format!("{empty}\n{actual}"), 2, 2, 0, "ran"),
+            (
+                format!("{empty}\n# Subtest: real\nnot ok 2 - real"),
+                2,
+                1,
+                1,
+                "ran",
+            ),
+            (
+                "# Subtest: named.mjs\nok 1 - named.mjs".into(),
+                1,
+                1,
+                0,
+                "ran",
+            ),
+            ("✔ tests\\empty.mjs (1.2ms)".into(), 1, 1, 0, "unknown"),
+        ] {
+            let marker = if items.starts_with('✔') { "ℹ" } else { "#" };
+            let stdout = format!(
+                "{items}\n1..{tests}\n{marker} tests {tests}\n{marker} pass {passed}\n{marker} fail {failed}"
+            );
+            let executed = prepare_executed_verify(
+                "node --test",
+                ExecOutput {
+                    stdout: stdout.clone(),
+                    stderr: String::new(),
+                    exit_code: Some(failed),
+                    error: None,
+                    timed_out: false,
+                },
+                0,
+                1024,
+            );
+            assert_eq!(executed.tests_status(false), expected, "{stdout}");
+            assert_eq!(executed.passed, failed == 0);
+        }
+    }
+
+    #[test]
     fn receipt_node_discovery_and_skips_are_not_executed_tests() {
         for prefix in ["ℹ", "#"] {
             let skipped =

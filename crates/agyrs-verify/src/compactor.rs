@@ -7,7 +7,7 @@ use crate::line_budget::{
 };
 use crate::log_rules::{
     FailureLineSignal, PROTECTED_TAIL_LINES, classify_failure_line, is_test_runner_summary_line,
-    mark_warning_section_lines, node_summary_reports_run, normalize_and_fold_failure_lines,
+    mark_warning_section_lines, node_tests, normalize_and_fold_failure_lines,
     normalize_terminal_output,
 };
 use crate::passing::{
@@ -847,8 +847,11 @@ pub fn prepare_compact_command_output(
             return PreparedCommandOutput::plain(PreparedKind::FailEmpty, body);
         }
         let body_text = folded_lines.join("\n");
-        let tests_ran =
-            node_summary_reports_run(folded_lines.iter().map(|line| line.trim())).then_some(true);
+        let out = normalize_terminal_output(stdout);
+        let err = normalize_terminal_output(stderr);
+        let tests_ran = node_tests(out.lines().chain(err.lines()).map(str::trim))
+            .ran
+            .then_some(true);
         return PreparedCommandOutput {
             kind: PreparedKind::FailLines,
             body_text,

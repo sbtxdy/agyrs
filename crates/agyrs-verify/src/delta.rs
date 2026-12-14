@@ -110,6 +110,14 @@ fn collect(
         result.tests = "not_run";
     }
     if result.status == "passed" {
+        let stdout = crate::log_rules::normalize_terminal_output(&output.stdout);
+        let stderr = crate::log_rules::normalize_terminal_output(&output.stderr);
+        let node =
+            crate::log_rules::node_tests(stdout.lines().chain(stderr.lines()).map(str::trim));
+        if node.ambiguous && result.tests == "unknown" {
+            result.status = "incomplete";
+            return result;
+        }
         // A failed/aborted run can stop mid-suite. Compare explicit completed totals only.
         result.test_count = streams
             .iter()
@@ -119,6 +127,7 @@ fn collect(
                 crate::log_rules::parse_cargo_test_result_line(&ANSI.replace_all(line, ""))
             })
             .map(|item| item.passed.saturating_add(item.failed))
+            .chain(node.passed_count.filter(|_| !node.ambiguous))
             .reduce(u64::saturating_add);
     }
     if result.status != "failed" && !(samples.is_some() && result.status == "truncated") {

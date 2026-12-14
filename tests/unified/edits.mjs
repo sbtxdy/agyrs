@@ -332,6 +332,36 @@ test('record and verify-delta follow a registered workspace session without exec
   assert.equal(invalid.isError, true)
 })
 
+test('inline verification and verify_delta count actual Node TAP cases across files', options, async t => {
+  const { client, dir } = await trackedFixture(t)
+  const scope = { cwd: dir, session_id: 'node-tap-counts' }
+  writeFileSync(join(dir, 'one.mjs'), `import test from 'node:test'
+    test('selected', () => {})
+    test('broken', () => { throw Error('deliberate') })`)
+  writeFileSync(join(dir, 'two.mjs'), `import test from 'node:test'; test('unrelated', () => {})`)
+  let previous = 'original'
+  for (const [pattern, status, tests] of [
+    ['missing', 'passed', 'zero'], ['selected', 'passed', 'ran'], ['broken', 'failed', 'ran'],
+  ]) {
+    const result = await call(client, 'apply_edits', {
+      ...scope, edits: [{ path: 'subject.txt', target: previous, replacement: pattern }],
+      verify: `node --test --test-reporter=tap --test-name-pattern=${pattern} one.mjs two.mjs`, verify_record: true,
+    })
+    assert.equal(result.structuredContent?.verify, status, text(result))
+    assert.equal(result.structuredContent?.tests, tests, text(result))
+    const delta = await call(client, 'verify_delta', scope)
+    const record = delta.structuredContent
+    assert.equal(record.tests, tests, text(delta))
+    if (tests === 'zero') {
+      assert.equal(record.state, '0-test', text(delta))
+      assert.equal(record.summary, null)
+    } else if (status === 'passed') {
+      assert.equal(record.test_count, 1, text(delta))
+    }
+    previous = pattern
+  }
+})
+
 test('verify_delta compares only recorded evidence across CLI and MCP, bound to session and checkpoint', options, async t => {
   const { client, dir, state } = await trackedFixture(t, ['--ipc'])
   const scope = { cwd: dir, session_id: 'delta-test' }

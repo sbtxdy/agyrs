@@ -87,6 +87,16 @@ test("required Node steps reject skipped-only or missing summaries and report pa
   fs.appendFileSync(suite, 'test("required", () => {});\n');
   check(["-File", runner, "hygiene", "-Compact"], 0, /SKIPPED: Offline hygiene gate self-tests: 1 skipped/);
 
+  const placeholder = '1..0\n# Subtest: tests/empty.mjs\nok 1 - tests/empty.mjs';
+  for (const [report, status, message] of [
+    [`${placeholder}\n1..1\n# tests 1\n# pass 1\n# fail 0`, 4, /passed 0 Node tests/],
+    [`${placeholder}\n# Subtest: real\nok 2 - real\n1..2\n# tests 2\n# pass 2\n# fail 0`, 0, /PASS check.ps1/],
+    [`${placeholder}\n1..1\n# tests 1\n# pass 1\n# fail 0\n# Subtest: real\nok 1 - real\n1..1\n# tests 1\n# pass 1\n# fail 0`, 0, /PASS check.ps1/],
+    ['# tests 2\n# pass 1\n# fail 1', 4, /reported failed Node tests/],
+  ]) {
+    check(["-Command", `function node { '${report}'; $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 hygiene -Compact; exit $LASTEXITCODE`], status, message);
+  }
+
   // Simulate a successful native command which writes no reporter output.
   check(["-Command", "function node { $global:LASTEXITCODE = 0 }; & ./scripts/check.ps1 hygiene -Compact; exit $LASTEXITCODE"],
     4, /missing the Node TAP pass count/);

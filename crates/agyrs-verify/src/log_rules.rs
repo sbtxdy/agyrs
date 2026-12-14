@@ -511,12 +511,6 @@ pub(crate) fn other_runner_test_count(line: &str) -> Option<u64> {
     if let Some(count) = parse_go_test_summary_count(trimmed) {
         return Some(count);
     }
-    if let Some(count) = trimmed
-        .strip_prefix("# tests ")
-        .or_else(|| trimmed.strip_prefix("ℹ tests "))
-    {
-        return count.parse().ok();
-    }
     if trimmed.starts_with("Summary ")
         && let Some(caps) =
             static_re!(r"^Summary\s+\[[^\]]+\]\s+(\d+)\s+tests?\s+run\b").captures(trimmed)
@@ -538,24 +532,8 @@ pub(crate) fn other_runner_test_count(line: &str) -> Option<u64> {
     captures[1].parse().ok()
 }
 
-pub(crate) fn node_summary_reports_run<'a>(lines: impl Iterator<Item = &'a str>) -> bool {
-    let mut total = 0;
-    for line in lines {
-        let Some(summary) = line.strip_prefix("# ").or_else(|| line.strip_prefix("ℹ ")) else {
-            continue;
-        };
-        let Some((key, count)) = summary.split_once(' ') else {
-            continue;
-        };
-        let count = count.parse::<u64>().unwrap_or_default();
-        match key {
-            "tests" => total = count,
-            "pass" | "fail" if (1..=total).contains(&count) => return true,
-            _ => {}
-        }
-    }
-    false
-}
+mod node;
+pub(crate) use node::node_tests;
 
 fn has_ws_then_non_ws(s: &str) -> bool {
     let mut chars = s.chars();
