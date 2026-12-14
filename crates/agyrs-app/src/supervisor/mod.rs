@@ -50,7 +50,9 @@ pub async fn run_supervisor(target_exe: PathBuf, worker_args: Vec<String>) -> io
         initial_worker.pid,
         initial_worker.sha256.clone(),
         cmd_tx,
-    ) {
+    )
+    .await
+    {
         Ok(ctrl) => Some(ctrl),
         Err(err) => {
             eprintln!("Warning: failed to start agyrs reload control pipe: {err}");
@@ -192,11 +194,15 @@ where
                         None | Some(HostReadEvent::Eof) => {
                             cmd_rx.close();
                             draining = true;
+                            while let Ok(cmd) = cmd_rx.try_recv() {
+                                match cmd {
+                                    ControlCommand::Reload(req) => ctx.followup_reloads.push(req),
+                                    ControlCommand::Status(_) => ctx.handle_control_command(cmd).await?,
+                                }
+                            }
                             // A busy worker may itself be waiting for EOF. Defer the
                             // reload now and flush its queue before closing the pipe.
-                            if matches!(ctx.state, ProxyState::Draining { .. }) {
-                                ctx.handle_state_deadline().await?;
-                            }
+                            ctx.defer_reload_at_eof().await?;
                         }
                         Some(HostReadEvent::Error(err)) => break Err(err),
                         Some(HostReadEvent::Invalid(fmt, rpc_err)) => {

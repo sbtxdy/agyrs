@@ -379,16 +379,28 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
     use agyrs_core::limits::{ANTIGRAVITY_INLINE_MAX_BYTES, CODEX_INLINE_MAX_BYTES, HostProfile};
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
-    let env_profile_set = std::env::var("AGYRS_HOST_PROFILE").ok().is_some_and(|v| {
-        matches!(
-            v.trim().to_ascii_lowercase().as_str(),
-            "codex" | "antigravity" | "generic"
-        )
-    });
-    let env_limit_set = std::env::var("AGYRS_MAX_INLINE_BYTES")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .is_some();
+    if std::env::var_os("AGYRS_HOST_PROFILE").is_some()
+        || std::env::var_os("AGYRS_MAX_INLINE_BYTES").is_some()
+    {
+        // Isolate ambient overrides without mutating other parallel tests' environment.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let name = format!(
+            "{module}::modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_cache"
+        );
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &name])
+            .env_remove("AGYRS_HOST_PROFILE")
+            .env_remove("AGYRS_MAX_INLINE_BYTES")
+            .output()
+            .unwrap();
+        let summary = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && summary.contains("1 passed"),
+            "{summary} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
 
     // 1. Direct session API: querying host_profile/tools_json_pair before clientInfo must not lock Generic.
     let (session, _ctx) = test_session(Profile::All);
@@ -399,14 +411,14 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
             .expect("initial 2026 tools json"),
     )
     .expect("valid initial 2026 json");
-    if !env_profile_set {
+    {
         assert_eq!(initial_host.kind, HostKind::Generic);
     }
 
     // Blank/whitespace clientInfo must remain unlocked.
     session.on_client_info("");
     session.on_client_info("   ");
-    if !env_profile_set {
+    {
         assert_eq!(session.shell.host_profile().kind, HostKind::Generic);
     }
 
@@ -432,7 +444,7 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
     .expect("valid codex legacy json");
     assert_eq!(codex_modern["tools"], codex_legacy["tools"]);
 
-    if !env_profile_set {
+    {
         assert_ne!(initial_modern["tools"], codex_modern["tools"]);
         let tools = codex_modern["tools"].as_array().expect("tools array");
         let mut eager: Vec<&str> = tools
@@ -442,7 +454,7 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
             .collect();
         eager.sort_unstable();
         assert_eq!(eager, vec!["batch_search", "exec", "read_slices"]);
-        if !env_limit_set {
+        {
             assert_eq!(
                 session.shell.host_profile().inline_max_bytes,
                 CODEX_INLINE_MAX_BYTES
@@ -464,9 +476,9 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
     let (agy_session, _ctx2) = test_session(Profile::All);
     let _ = agy_session.list_tools_raw_json_2026();
     agy_session.on_client_info("Antigravity CLI");
-    if !env_profile_set {
+    {
         assert_eq!(agy_session.shell.host_profile().kind, HostKind::Antigravity);
-        if !env_limit_set {
+        {
             let agy_modern: Value = serde_json::from_str(
                 agy_session
                     .list_tools_raw_json_2026()
@@ -482,7 +494,7 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
     agy_session.shell.close().await;
 
     // 3. Wire-level Modern2026: server/discover + tools/list without clientInfo, then tools/list with codex clientInfo.
-    if !env_profile_set && !env_limit_set {
+    {
         let (client_io, server_io) = tokio::io::duplex(64 * 1024);
         let (server_read, server_write) = tokio::io::split(server_io);
         let (client_read, mut client_write) = tokio::io::split(client_io);

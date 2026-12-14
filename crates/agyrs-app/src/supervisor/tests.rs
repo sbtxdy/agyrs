@@ -351,6 +351,43 @@ impl ProxyHost {
 }
 
 #[tokio::test]
+async fn host_eof_defers_an_outstanding_drain_probe_immediately() {
+    let probing = CancellationToken::new();
+    let started = probing.clone();
+    let script: ScriptFn = Arc::new(move |_, input, _output| {
+        let started = started.clone();
+        Box::pin(async move {
+            let _keep_open = _output;
+            let mut lines = BufReader::new(input).lines();
+            let probe = lines.next_line().await.unwrap().unwrap();
+            assert!(probe.contains("agyrs/drainStatus"));
+            started.cancel();
+            assert!(lines.next_line().await.unwrap().is_none());
+        })
+    });
+    let mut host = ProxyHost::start(Arc::new(MockSpawner::new(vec![Ok((1, None, script))]))).await;
+    let (reply, reload) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply,
+        }))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(3), probing.cancelled())
+        .await
+        .unwrap();
+    host.writer.shutdown().await.unwrap();
+    let result = timeout(Duration::from_secs(1), reload)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(result.status, "deferred");
+    host.task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn host_eof_starts_worker_rollback_and_keeps_the_final_reply() {
     let in_flight = CancellationToken::new();
     let started = in_flight.clone();
@@ -498,6 +535,15 @@ async fn host_eof_during_swap_still_flushes_the_queue_after_old_worker_exits() {
     timeout(Duration::from_secs(3), swapping.cancelled())
         .await
         .unwrap();
+    let (reply, followup) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply,
+        }))
+        .await
+        .unwrap();
     let ping = json!({"jsonrpc":"2.0", "id":9, "method":"ping"});
     write_framed(&mut host.writer, WireFormat::Ndjson, ping.to_string())
         .await
@@ -506,6 +552,14 @@ async fn host_eof_during_swap_still_flushes_the_queue_after_old_worker_exits() {
     timeout(Duration::from_secs(3), host.commands.closed())
         .await
         .unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(1), followup)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "deferred"
+    );
     exit_old.cancel();
     let reply = read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
     assert_eq!(reply["id"], 9);

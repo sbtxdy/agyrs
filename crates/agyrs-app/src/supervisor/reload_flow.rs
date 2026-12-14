@@ -58,7 +58,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         self.last_has_checkpoints = false;
         self.state = ProxyState::Running;
         if let Some(ref ctrl) = self.control {
-            ctrl.update_worker(new_pid, new_sha);
+            ctrl.update_worker(new_pid, new_sha).await;
         }
 
         if self.bootstrap.init_request.is_some()

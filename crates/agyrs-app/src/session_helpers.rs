@@ -248,6 +248,7 @@ pub(crate) struct WorkerRestoreReader<R> {
     intercepting: bool,
     line_buf: Vec<u8>,
     line_pos: usize,
+    line_ready: bool,
 }
 
 impl<R> WorkerRestoreReader<R> {
@@ -264,6 +265,7 @@ impl<R> WorkerRestoreReader<R> {
             intercepting,
             line_buf: Vec::new(),
             line_pos: 0,
+            line_ready: false,
         }
     }
 
@@ -318,34 +320,40 @@ impl<R: AsyncBufRead + Unpin> AsyncRead for WorkerRestoreReader<R> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let me = self.get_mut();
-        if me.line_pos < me.line_buf.len() {
-            let rem = &me.line_buf[me.line_pos..];
-            let n = rem.len().min(buf.remaining());
-            buf.put_slice(&rem[..n]);
-            me.line_pos += n;
+        if buf.remaining() == 0 {
             return Poll::Ready(Ok(()));
         }
-        Pin::new(&mut me.inner).poll_read(cx, buf)
+        let mut reader = self;
+        let available = ready!(reader.as_mut().poll_fill_buf(cx))?;
+        let n = available.len().min(buf.remaining());
+        buf.put_slice(&available[..n]);
+        reader.consume(n);
+        Poll::Ready(Ok(()))
     }
 }
 
 impl<R: AsyncBufRead + Unpin> AsyncBufRead for WorkerRestoreReader<R> {
     fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
         let me = self.get_mut();
-        if me.line_pos < me.line_buf.len() {
-            return Poll::Ready(Ok(&me.line_buf[me.line_pos..]));
+        if me.line_ready {
+            if me.line_pos < me.line_buf.len() {
+                return Poll::Ready(Ok(&me.line_buf[me.line_pos..]));
+            }
+            me.line_buf.clear();
+            me.line_pos = 0;
+            me.line_ready = false;
         }
-        me.line_buf.clear();
-        me.line_pos = 0;
         if !me.intercepting {
             return Pin::new(&mut me.inner).poll_fill_buf(cx);
         }
         loop {
             let chunk = ready!(Pin::new(&mut me.inner).poll_fill_buf(cx))?;
             if chunk.is_empty() {
+                if !me.line_buf.is_empty() {
+                    me.inspect_completed_line();
+                }
                 me.intercepting = false;
-                return Poll::Ready(Ok(&me.line_buf[me.line_pos..]));
+                break;
             }
             let nl = chunk.iter().position(|&b| b == b'\n');
             let take_len = nl.map_or(chunk.len(), |i| i + 1);
@@ -361,18 +369,20 @@ impl<R: AsyncBufRead + Unpin> AsyncBufRead for WorkerRestoreReader<R> {
                     && first != b'{'
                 {
                     me.intercepting = false;
-                    return Poll::Ready(Ok(&me.line_buf[me.line_pos..]));
+                    break;
                 }
             }
             if nl.is_some() && copy_len == take_len {
                 me.inspect_completed_line();
-                return Poll::Ready(Ok(&me.line_buf[me.line_pos..]));
+                break;
             }
             if me.line_buf.len() >= MAX_BOOTSTRAP_LINE_BYTES {
                 me.intercepting = false;
-                return Poll::Ready(Ok(&me.line_buf[me.line_pos..]));
+                break;
             }
         }
+        me.line_ready = true;
+        Poll::Ready(Ok(&me.line_buf))
     }
 
     fn consume(self: Pin<&mut Self>, amt: usize) {
@@ -453,6 +463,40 @@ mod tests {
             fallback,
             "MCP error -32602: Tool totally_unknown_tool not found"
         );
+    }
+
+    #[tokio::test]
+    async fn worker_restore_reader_waits_for_complete_frames_across_pending() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let frame = "\u{feff}{\"method\":\"agyrs/restoreRoots\",\"params\":{\"session_default_root\":\"根\"}}\r\n";
+        for size in 1..=frame.len() {
+            let frame = if size == frame.len() {
+                frame.trim_end()
+            } else {
+                frame
+            };
+            let (mut tx, rx) = tokio::io::duplex(size);
+            let roots = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&roots);
+            let mut reader = WorkerRestoreReader::new(
+                BufReader::new(rx),
+                true,
+                move |path| sink.lock().push(path),
+                |_| panic!("unexpected ambiguous root"),
+            );
+            let mut bytes = Vec::new();
+            let (sent, read) = tokio::join!(
+                async {
+                    tx.write_all(frame.as_bytes()).await.unwrap();
+                    tx.shutdown().await
+                },
+                reader.read_to_end(&mut bytes)
+            );
+            sent.unwrap();
+            assert_eq!(read.unwrap(), frame.len());
+            assert_eq!(bytes, frame.as_bytes());
+            assert_eq!(*roots.lock(), [PathBuf::from("根")], "capacity {size}");
+        }
     }
 
     #[tokio::test]

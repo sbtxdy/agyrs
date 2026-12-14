@@ -269,6 +269,48 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         Ok(())
     }
 
+    pub(super) async fn defer_reload_at_eof(&mut self) -> io::Result<()> {
+        for request in self.followup_reloads.drain(..) {
+            let _ = request.reply.send(ReloadOutcome::deferred(
+                self.active.pid,
+                self.last_active_jobs.unwrap_or(0),
+                self.in_flight_client_reqs.len() as u64,
+                0,
+            ));
+        }
+        match std::mem::replace(&mut self.state, ProxyState::Running) {
+            ProxyState::Draining {
+                started_at,
+                waiters,
+                ..
+            }
+            | ProxyState::ProbingDrain {
+                started_at,
+                waiters,
+                ..
+            }
+            | ProxyState::ProbingW1Tools {
+                started_at,
+                waiters,
+                ..
+            } => {
+                reply_reload_waiters(
+                    waiters,
+                    ReloadOutcome::deferred(
+                        self.active.pid,
+                        self.last_active_jobs.unwrap_or(0),
+                        self.in_flight_client_reqs.len() as u64,
+                        started_at.elapsed().as_millis() as u64,
+                    ),
+                );
+                self.flush_queued_to_active().await?;
+            }
+            ProxyState::Swapping => self.state = ProxyState::Swapping,
+            ProxyState::Running | ProxyState::ReloadDeferred { .. } => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn fail_followup_reloads(
         &mut self,
         old_worker_pid: u32,

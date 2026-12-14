@@ -154,7 +154,7 @@ pub struct SupervisorControl {
 }
 
 impl SupervisorControl {
-    pub fn start(
+    pub async fn start(
         target_exe: &Path,
         plugin_root: Option<&Path>,
         worker_pid: u32,
@@ -200,7 +200,7 @@ impl SupervisorControl {
             created_at_ms: now_unix_ms(),
             process_creation_100ns: agyrs_win32::win32::process_creation_time_100ns(pid),
         };
-        write_discovery_atomic(&discovery_path, &record)?;
+        write_discovery_atomic(&discovery_path, &record).await?;
 
         let shared_record = Arc::new(Mutex::new(record));
         let stop = CancellationToken::new();
@@ -209,7 +209,7 @@ impl SupervisorControl {
         let token_arc: Arc<str> = Arc::from(token);
 
         let task = tokio::spawn(async move {
-            let mut current_pipe = Some(first_pipe);
+            let mut current_pipe = first_pipe;
             let mut backoff = agyrs_core::background::PanicBackoff::default();
             while backoff
                 .retry_after_panic(
@@ -229,14 +229,16 @@ impl SupervisorControl {
         })
     }
 
-    pub fn update_worker(&self, worker_pid: u32, worker_sha256: Option<String>) {
+    pub async fn update_worker(&self, worker_pid: u32, worker_sha256: Option<String>) {
         let snapshot = {
             let mut guard = self.record.lock();
             guard.worker_pid = worker_pid;
             guard.worker_sha256 = worker_sha256;
             guard.clone()
         };
-        let _ = write_discovery_atomic(&self.discovery_path, &snapshot);
+        if let Err(err) = write_discovery_atomic(&self.discovery_path, &snapshot).await {
+            eprintln!("Warning: could not update supervisor discovery record: {err}");
+        }
     }
 
     pub async fn shutdown(mut self) {
@@ -258,7 +260,7 @@ impl Drop for SupervisorControl {
     }
 }
 
-fn write_discovery_atomic(path: &Path, record: &SupervisorDiscoveryRecord) -> io::Result<()> {
+async fn write_discovery_atomic(path: &Path, record: &SupervisorDiscoveryRecord) -> io::Result<()> {
     let Some(parent) = path.parent() else {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -275,42 +277,70 @@ fn write_discovery_atomic(path: &Path, record: &SupervisorDiscoveryRecord) -> io
         now_unix_ms()
     );
     let tmp_path = parent.join(tmp_name);
-    {
+    let write_res = (|| -> io::Result<()> {
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create(true)
             .truncate(true)
             .open(&tmp_path)?;
         file.write_all(&bytes)?;
-        file.flush()?;
+        file.flush()
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
     }
-    match fs::rename(&tmp_path, path) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            let _ = fs::remove_file(&tmp_path);
-            Err(err)
+    let mut delay_ms = 5;
+    loop {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) if matches!(err.raw_os_error(), Some(5 | 32 | 33)) && delay_ms <= 40 => {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                delay_ms *= 2;
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err);
+            }
+        }
+    }
+}
+
+async fn next_pipe<T>(mut create: impl FnMut() -> io::Result<T>) -> T {
+    let mut delay_ms = 10;
+    loop {
+        match create() {
+            Ok(pipe) => return pipe,
+            Err(err) => {
+                if delay_ms == 10 {
+                    eprintln!("Warning: retrying supervisor control pipe creation: {err}");
+                }
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                delay_ms = (delay_ms * 2).min(1000);
+            }
         }
     }
 }
 
 async fn run_accept_loop(
     endpoint: &str,
-    current_pipe: &mut Option<NamedPipeServer>,
+    current_pipe: &mut NamedPipeServer,
     token: &Arc<str>,
     cmd_tx: &mpsc::Sender<ControlCommand>,
     sem: &Arc<Semaphore>,
 ) {
-    while let Some(pipe) = current_pipe.as_mut() {
-        let connected = pipe.connect().await.is_ok();
-        let next = ServerOptions::new()
-            .reject_remote_clients(true)
-            .create(endpoint)
-            .ok();
-        let prev = std::mem::replace(current_pipe, next);
-        if connected
-            && let Some(stream) = prev
-            && let Ok(permit) = Arc::clone(sem).try_acquire_owned()
-        {
+    loop {
+        let connected = current_pipe.connect().await.is_ok();
+        // Keep an instance alive while retrying so the endpoint never disappears.
+        // The listener's outer cancellation token interrupts both connect and sleep.
+        let next = next_pipe(|| {
+            ServerOptions::new()
+                .reject_remote_clients(true)
+                .create(endpoint)
+        })
+        .await;
+        let stream = std::mem::replace(current_pipe, next);
+        if connected && let Ok(permit) = Arc::clone(sem).try_acquire_owned() {
             let tok = Arc::clone(token);
             let tx = cmd_tx.clone();
             tokio::spawn(async move {
@@ -319,6 +349,21 @@ async fn run_accept_loop(
             });
         }
     }
+}
+
+#[tokio::test]
+async fn transient_pipe_creation_failure_keeps_the_listener_alive() {
+    let mut attempts = 0;
+    let result = next_pipe(|| {
+        attempts += 1;
+        if attempts == 1 {
+            Err(io::Error::other("busy"))
+        } else {
+            Ok(attempts)
+        }
+    })
+    .await;
+    assert_eq!(result, 2);
 }
 
 pub(super) fn resolve_reload_wait_timeout(req: &Value) -> Duration {
