@@ -4,7 +4,7 @@ use agyrs_core::OutlineSymbol;
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
-use super::extract::{TsCtx, clean_name, leaf_symbol, make_symbol, strip_quotes};
+use super::extract::{TsCtx, clean_identifier, leaf_symbol, make_symbol, strip_quotes};
 use super::js::{
     build_js_class, collect_js_pattern_idents, collect_ts_default_value, has_direct_anon_token,
     is_js_class_expr, is_js_fn_expr,
@@ -44,7 +44,7 @@ fn cjs_member_access<'tree>(node: Node<'tree>, ctx: &TsCtx<'_>) -> Option<(Node<
             if index.kind() != "string" {
                 return None;
             }
-            let prop_name = clean_name(strip_quotes(ctx.text(index)), 80);
+            let prop_name = clean_identifier(strip_quotes(ctx.text(index)));
             (!prop_name.is_empty()).then_some((obj, prop_name))
         }
         _ => None,
@@ -209,7 +209,7 @@ fn record_deferred_exports(
                                     {
                                         let val = unwrap_parens(val_node);
                                         if val.kind() == "identifier" {
-                                            let val_name = clean_name(ctx.text(val), 80);
+                                            let val_name = clean_identifier(ctx.text(val));
                                             if val_name == key_name && !val_name.is_empty() {
                                                 deferred.insert(val_name);
                                             }
@@ -223,7 +223,7 @@ fn record_deferred_exports(
                     _ => {}
                 },
                 Some(CjsExportTarget::NamedProp(prop_name)) if rhs.kind() == "identifier" => {
-                    let rhs_name = clean_name(ctx.text(rhs), 80);
+                    let rhs_name = clean_identifier(ctx.text(rhs));
                     if rhs_name == prop_name && !rhs_name.is_empty() {
                         deferred.insert(rhs_name);
                     }
@@ -255,7 +255,7 @@ fn js_property_key_name(key: Node<'_>, ctx: &TsCtx<'_>) -> Option<String> {
         "string" => strip_quotes(ctx.text(key)),
         _ => return None,
     };
-    let name = clean_name(raw, 80);
+    let name = clean_identifier(raw);
     (!name.is_empty()).then_some(name)
 }
 
@@ -265,7 +265,7 @@ fn export_spec_ident(node: Node<'_>, ctx: &TsCtx<'_>) -> Option<String> {
     } else {
         ctx.text(node)
     };
-    let name = clean_name(raw, 80);
+    let name = clean_identifier(raw);
     (!name.is_empty()).then_some(name)
 }
 
@@ -338,7 +338,7 @@ fn emit_cjs_named_binding(
     out: &mut Vec<OutlineSymbol>,
 ) {
     if val.kind() == "identifier" {
-        let val_name = clean_name(ctx.text(val), 80);
+        let val_name = clean_identifier(ctx.text(val));
         if val_name == export_name && scope.declared_kinds.contains_key(&val_name) {
             return;
         }
@@ -432,4 +432,44 @@ pub(super) fn try_extract_cjs_export(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::tests::extract;
+
+    #[test]
+    fn long_esm_names_preserve_alias_kind_and_default_binding() {
+        let prefix = "名称".repeat(48);
+        let local = format!("{prefix}Local");
+        let alias = format!("{prefix}Public");
+        let source = format!(
+            "function {local}() {{}}\nexport {{ {local} as {alias} }};\nexport default {local};\n"
+        );
+        for path in ["api.ts", "api.js"] {
+            let symbols = extract(path, &source);
+            assert_eq!(symbols.len(), 2, "{path}: {symbols:?}");
+            assert_eq!(symbols[0].name, local);
+            assert_eq!(symbols[1].name, alias);
+            assert_eq!(symbols[1].detail, Some(format!("alias of {local}")));
+            assert!(symbols.iter().all(|s| s.exported && s.kind == "function"));
+        }
+    }
+
+    #[test]
+    fn long_commonjs_keys_resolve_to_the_full_declared_name() {
+        let prefix = "worker".repeat(16);
+        let local = format!("{prefix}Local");
+        let alias = format!("{prefix}Public");
+        for assignment in [
+            format!("exports.{local} = {local};\nexports['{alias}'] = {local};"),
+            format!("module.exports = {{ {local}: {local}, '{alias}': {local} }};"),
+        ] {
+            let symbols = extract("api.js", &format!("class {local} {{}}\n{assignment}\n"));
+            assert_eq!(symbols.len(), 2, "{symbols:?}");
+            assert_eq!(symbols[0].name, local);
+            assert_eq!(symbols[1].name, alias);
+            assert!(symbols.iter().all(|s| s.exported && s.kind == "class"));
+        }
+    }
 }

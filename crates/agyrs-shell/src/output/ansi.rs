@@ -331,6 +331,11 @@ pub fn has_ansi_start_bytes(bytes: &[u8], encoding: StreamEncoding, offset: u64)
     if bytes.is_empty() {
         return false;
     }
+    // Auto may discover either byte order after a split BOM. Include standalone
+    // C1 bytes so a split UTF-16 introducer cannot disappear from later pages.
+    if encoding == StreamEncoding::Utf16Be {
+        return memchr::memchr3(0x1B, 0x9B, 0x9D, bytes).is_some();
+    }
     if encoding == StreamEncoding::Utf16Le {
         let parity = (offset % 2) as usize;
         let mut scan = parity;

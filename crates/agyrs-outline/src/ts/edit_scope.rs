@@ -9,7 +9,7 @@ use tree_sitter::Node;
 
 use super::c_oo::c_declarator_name_node;
 use super::extract::{
-    clean_name, for_each_go_value_spec, parse_tree_for_lang, rust_impl_symbol_name,
+    clean_identifier, for_each_go_value_spec, parse_tree_for_lang, rust_impl_symbol_name,
 };
 use super::walk::{strip_utf8_bom, unwrap_parens};
 
@@ -160,7 +160,7 @@ fn declaration_name<'tree>(node: Node<'tree>) -> Option<Node<'tree>> {
 
 fn node_clean_text(node: Node<'_>, source: &str) -> Option<String> {
     let raw = source.get(node.byte_range())?;
-    let cleaned = clean_name(raw, 80);
+    let cleaned = clean_identifier(raw);
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
@@ -171,7 +171,7 @@ fn go_method_matches_symbol(node: Node<'_>, source: &str, symbol_name: &str) -> 
     let Some(raw_method) = source.get(method_node.byte_range()) else {
         return false;
     };
-    let clean_method = clean_name(raw_method, 80);
+    let clean_method = clean_identifier(raw_method);
     if raw_method == symbol_name || clean_method == symbol_name {
         return true;
     }
@@ -222,7 +222,7 @@ fn declaration_matches_symbol(
             else {
                 return false;
             };
-            let clean_m = clean_name(name_str, 80);
+            let clean_m = clean_identifier(name_str);
             if name_str == symbol_name || clean_m == symbol_name {
                 return true;
             }
@@ -234,7 +234,7 @@ fn declaration_matches_symbol(
     }
     declaration_name(declaration)
         .and_then(|n| source.get(n.byte_range()))
-        .is_some_and(|raw| raw == symbol_name || clean_name(raw, 80) == symbol_name)
+        .is_some_and(|raw| raw == symbol_name || clean_identifier(raw) == symbol_name)
 }
 
 // Rust outer attributes are siblings of their declaration. Check both byte
@@ -381,4 +381,39 @@ pub(crate) fn owns_complete_lines(
         return false;
     };
     declaration_matches_symbol(lang, declaration, source, &symbol.name)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::TreeSitterAstAnalyzer;
+    use agyrs_core::AstAnalyzer;
+    use std::path::Path;
+
+    #[test]
+    fn edit_range_matches_full_go_and_ruby_method_names_and_receivers() {
+        let receiver = "Service".repeat(14);
+        let method = "perform".repeat(14);
+        for (file, source, name, range) in [
+            (
+                "api.go",
+                format!("package api\nfunc (s *{receiver}) {method}() {{}}\n"),
+                format!("(s *{receiver}) {method}"),
+                (2, 2),
+            ),
+            (
+                "api.rb",
+                format!("class {receiver}\n  def {receiver}.{method}\n  end\nend\n"),
+                format!("{receiver}.{method}"),
+                (2, 3),
+            ),
+        ] {
+            let path = Path::new(file);
+            let symbols = TreeSitterAstAnalyzer.extract_symbols_from_str(path, &source);
+            assert_eq!(
+                TreeSitterAstAnalyzer.resolve_symbol_range(&name, &symbols, path, &source),
+                Ok(range),
+                "{file}: {symbols:?}"
+            );
+        }
+    }
 }

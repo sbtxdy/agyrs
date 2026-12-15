@@ -144,10 +144,8 @@ fn collect_ts_js_statement<'tree>(
             } else if let Some(val) = node.child_by_field_name("value") {
                 let inner = unwrap_parens(val);
                 if inner.kind() == "identifier"
-                    && stmt_ctx
-                        .scope
-                        .declared_kinds
-                        .contains_key(&clean_name(ctx.text(inner), 80))
+                    && let Some(name) = ctx.clean_text(inner)
+                    && stmt_ctx.scope.declared_kinds.contains_key(&name)
                 {
                     return;
                 }
@@ -513,7 +511,7 @@ pub(super) fn is_js_fn_expr(node: Node<'_>) -> bool {
     )
 }
 
-pub(super) fn is_js_class_expr(node: Node<'_>) -> bool {
+pub(crate) fn is_js_class_expr(node: Node<'_>) -> bool {
     matches!(
         node.kind(),
         "class" | "class_declaration" | "abstract_class_declaration"
@@ -584,23 +582,30 @@ pub(super) fn collect_ts_class_members(
     let mut members = Vec::new();
     let mut cursor = body.walk();
     for node in body.named_children(&mut cursor) {
-        let name = match node.kind() {
+        let token = match node.kind() {
             "method_definition" | "method_signature" | "abstract_method_signature" => {
-                ctx.field_text(node, "name")
+                node.child_by_field_name("name")
             }
             "public_field_definition" | "field_definition"
-                if node.child_by_field_name("value").is_some_and(is_js_fn_expr) =>
+                if node
+                    .child_by_field_name("value")
+                    .map(unwrap_parens)
+                    .is_some_and(is_js_fn_expr) =>
             {
-                ctx.field_text(node, "name")
-                    .or_else(|| ctx.field_text(node, "property"))
+                node.child_by_field_name("name")
+                    .or_else(|| node.child_by_field_name("property"))
             }
             _ => None,
         };
-        if let Some(name) = name {
+        if let Some(token) = token
+            && let Some(name) = ctx.clean_text(token)
+        {
             let exported = parent_exported && !ts_member_is_private(node, &name, ctx);
             let (span, decl_line, detail) = ts_member_span_and_detail(node, ctx);
             let mut sym = make_symbol("method", name, span, exported, detail, Vec::new());
             sym.decl_line = decl_line;
+            let pos = token.start_position();
+            sym.name_position = Some((pos.row as u32 + 1, pos.column as u32));
             members.push(sym);
         }
     }

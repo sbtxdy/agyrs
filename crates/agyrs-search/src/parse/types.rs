@@ -13,6 +13,7 @@ pub const MAX_CONTEXT_LINES: usize = 20;
 pub const MIN_MAX_RESULTS: usize = 1;
 pub const MAX_MAX_RESULTS: usize = 200;
 pub const DEFAULT_MAX_RESULTS: usize = 40;
+pub const DEFAULT_FUZZY_MAX_RESULTS: usize = 10;
 pub const MIN_MAX_LINE_CHARS: usize = 80;
 pub const MAX_MAX_LINE_CHARS: usize = 2_000;
 pub const DEFAULT_MAX_LINE_CHARS: usize = 240;
@@ -165,6 +166,13 @@ impl FromStr for GlobKind {
     }
 }
 
+pub(crate) type IndexedCandidate = (usize, String, SearchQuery, PathBuf, std::fs::Metadata);
+
+pub(crate) struct ResolvedSearchRoot {
+    pub(crate) repo: std::sync::Arc<agyrs_core::workspace::RepoHandle>,
+    pub(crate) sub_prefix: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchQuery {
     pub query_type: SearchQueryType,
@@ -247,7 +255,10 @@ impl SearchQuery {
     }
 
     pub fn has_explicit_max_results(&self) -> bool {
-        self.max_results_explicit || self.max_results != DEFAULT_MAX_RESULTS
+        self.max_results_explicit
+            || (self.max_results != DEFAULT_MAX_RESULTS
+                && !(self.query_type == SearchQueryType::Fuzzy
+                    && self.max_results == DEFAULT_FUZZY_MAX_RESULTS))
     }
 }
 

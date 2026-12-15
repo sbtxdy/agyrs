@@ -9,6 +9,7 @@ pub mod inspection;
 mod pack;
 mod refs;
 mod repo_map;
+mod symbol_query;
 mod task_context;
 pub mod trace;
 mod workspace_io;

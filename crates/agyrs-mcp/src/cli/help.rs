@@ -47,7 +47,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs doctor | port-listeners | file-locks               Read-only Windows host diagnostics (--json)\n\
            agyrs audit [OPTIONS]                                    Query or inspect local execution audit logs\n\
            agyrs reload [OPTIONS]                                   Hot-reload an active --hot-reload MCP supervisor\n\
-           agyrs schema [TOOL|--skills] [--pretty]                  Print MCP tool schemas or rendered skills\n\
+           agyrs schema [TOOL|--skills] [--host HOST] [--pretty]    Print MCP tool schemas or rendered skills\n\
            agyrs --build-info                                       Print compile-time build provenance JSON\n\
            agyrs help [SUBCOMMAND]                                  Show help for a subcommand\n\
          \n\
@@ -336,10 +336,11 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              trailing `--cwd`/`--max-chars`/`--max-bytes`/`--timeout`/`--no-ipc` before `--` are also accepted).\n\
              \n\
              Options:\n\
-               --fuzzy                  Rank file paths by basename, contiguous text and word initials (default top 5; MCP uses type: \"fuzzy\").\n\
+               --fuzzy                  Rank paths by basename, contiguous text and word initials (top 5, MCP fuzzy defaults to 10).\n\
                                         Supports --path, --max-results, --max-depth and --include-ignored.\n\
                -t, --type <KIND>        text (default) | regex | glob | git | fuzzy | symbol (name, path, docs) | ast\n\
-               --language <LANG>        Required for ast (rs/js/ts/tsx/py); e.g. 'pair($X,$X)'. Ranges are half-open UTF-8 bytes on LF text.\n\
+               --language <LANG>        Required for ast (rs/js/ts/tsx/py/go/c/cpp/cs/ps1/java/bash).\n\
+                                        'pair($X,$X)' matches equal nodes, $_ any node, $$$ARGS a list. Half-open UTF-8 bytes on LF text.\n\
                -p, --path <PATH>        Restrict search to file or subdirectory\n\
                -g, --glob <EXPR>        Glob filter (repeatable; supports !exclusions)\n\
                --kind <KIND>            Glob entry kind: file (default) | directory | all\n\
@@ -609,7 +610,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
         "trace" => Some(
             "Usage: agyrs trace SYMBOL [--direction forward|reverse|path] [--to SYMBOL]\n\
              [--path FILE] [--line N] [--to-path FILE] [--to-line N] [--max-depth 1..8]\n\
-             [--max-results 1..200] [--max-chars N] [--cwd DIR] [--semantic]\n\
+             [--max-results 1..200] [--max-chars N] [--cwd DIR] [--exclude-tests] [--semantic]\n\
+             --exclude-tests skips test paths and Rust test items. via_closure marks deferred calls.\n\
              Static by default; --semantic requests LSP Call Hierarchy when available.",
         ),
         "inspect" => Some(
@@ -686,20 +688,22 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help",
         ),
         "schema" => Some(
-            "Usage: agyrs schema [TOOL|--skills] [--pretty[=true|false]]\n\
+            "Usage: agyrs schema [TOOL|--skills] [--host HOST] [--pretty[=true|false]]\n\
              \n\
              Prints single-source MCP tool JSON schemas without starting Tokio.\n\
-             Accepts an MCP tool name (e.g. batch_search or agyrs_agyrs_batch_search) or a CLI subcommand name (e.g. search).\n\
+             Accepts a bare or host-qualified MCP name (agyrs_agyrs_batch_search, mcp__agyrs__inspect) or a CLI subcommand (search).\n\
              With no [TOOL], prints {\"tools\":[...]} for all enabled tools in registration order.\n\
              \n\
              Options:\n\
                --skills                 Print skill source hashes and capability-scoped text instead of tools\n\
+               --host <HOST>            Preview codex, antigravity or generic. A mcp__agyrs__ name implies codex unless overridden.\n\
                --pretty[=true|false]    Pretty-print indented JSON (default: compact single-line JSON)\n\
                -h, --help               Show this help\n\
              \n\
              Examples:\n\
                agyrs schema\n\
                agyrs schema batch_search\n\
+               agyrs schema --host codex job_wait\n\
                agyrs schema agyrs_agyrs_batch_search --pretty=true\n\
                agyrs schema search --pretty",
         ),

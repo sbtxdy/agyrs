@@ -1,4 +1,4 @@
-use crate::ts::extract::parse_tree_for_lang;
+use crate::ts::extract::{parse_tree_for_lang, rust_is_test_item};
 use crate::ts::walk::{MAX_AST_ANALYSIS_BYTES, WalkControl, walk_tree_preorder};
 use agyrs_core::lang::{FileLang, detect_file_lang};
 use agyrs_core::{CallDispatch, CallFunction, CallGraphFile, CallSite};
@@ -48,9 +48,9 @@ fn owner(mut node: Node<'_>) -> Option<Node<'_>> {
     for _ in 0..16 {
         node = node.parent()?;
         match node.kind() {
-            "impl_item" | "class" | "class_declaration" | "class_definition"
-            | "struct_declaration" | "trait_item" | "mod_item" | "class_specifier"
-            | "struct_specifier" => return Some(node),
+            _ if crate::ts::js::is_js_class_expr(node) => return Some(node),
+            "impl_item" | "class_definition" | "struct_declaration" | "trait_item" | "mod_item"
+            | "class_specifier" | "struct_specifier" => return Some(node),
             _ => continue,
         }
     }
@@ -102,9 +102,28 @@ fn function_name(node: Node<'_>) -> Option<Node<'_>> {
     identifier(target)
 }
 
+fn simple_receiver(node: Node<'_>, source: &str) -> Option<String> {
+    let receiver = node
+        .child_by_field_name("object")
+        .or_else(|| node.child_by_field_name("value"))
+        .or_else(|| node.child_by_field_name("operand"))
+        .or_else(|| node.child_by_field_name("expression"))
+        .or_else(|| node.child_by_field_name("receiver"))
+        .or_else(|| node.child_by_field_name("scope"))?;
+    let text = source.get(receiver.byte_range())?;
+    // Do not turn a.b.method(), foo().method() or subscripts into static names.
+    (!text.is_empty()
+        && text.len() <= 256
+        && text
+            .chars()
+            .all(|c| c == '_' || c == '$' || c.is_alphanumeric()))
+    .then(|| text.to_owned())
+}
+
 fn call_site(node: Node<'_>, source: &str) -> Option<CallSite> {
     let line = node.start_position().row + 1;
     let mut dispatch = CallDispatch::Direct;
+    let mut receiver = None;
     let mut target = match node.kind() {
         "command" => {
             if let Some((byte_column0, name)) =
@@ -114,6 +133,8 @@ fn call_site(node: Node<'_>, source: &str) -> Option<CallSite> {
                 return Some(CallSite {
                     name: name.to_owned(),
                     qualifier: None,
+                    receiver: None,
+                    via_closure: false,
                     line,
                     byte_column0,
                     dispatch,
@@ -130,13 +151,20 @@ fn call_site(node: Node<'_>, source: &str) -> Option<CallSite> {
         }
         "method_invocation" | "member_call_expression" | "scoped_call_expression" => {
             dispatch = CallDispatch::Dynamic;
+            receiver = simple_receiver(node, source);
             node.child_by_field_name("name")
         }
         "call" if node.child_by_field_name("method").is_some() => {
             if node.child_by_field_name("receiver").is_some() {
                 dispatch = CallDispatch::Dynamic;
+                receiver = simple_receiver(node, source);
             }
             node.child_by_field_name("method")
+        }
+        "new_expression" | "object_creation_expression" => {
+            dispatch = CallDispatch::Constructor;
+            node.child_by_field_name("constructor")
+                .or_else(|| node.child_by_field_name("type"))
         }
         "call_expression" | "call" | "invocation_expression" | "function_call_expression" => {
             node.child_by_field_name("function")
@@ -153,7 +181,16 @@ fn call_site(node: Node<'_>, source: &str) -> Option<CallSite> {
             | "field_expression"
             | "attribute"
             | "selector_expression"
-            | "member_access_expression" => dispatch = CallDispatch::Dynamic,
+            | "member_access_expression" => {
+                if dispatch != CallDispatch::Constructor {
+                    dispatch = CallDispatch::Dynamic;
+                }
+                receiver = simple_receiver(target, source);
+                if dispatch == CallDispatch::Constructor && receiver.is_none() {
+                    // A computed chain such as new registry.group.Type() is not a bare Type().
+                    dispatch = CallDispatch::Dynamic;
+                }
+            }
             "scoped_identifier" | "qualified_identifier" => {
                 qualifier = target
                     .child_by_field_name("path")
@@ -181,6 +218,8 @@ fn call_site(node: Node<'_>, source: &str) -> Option<CallSite> {
     Some(CallSite {
         name,
         qualifier,
+        receiver,
+        via_closure: false,
         line,
         byte_column0: node.start_position().column,
         dispatch,
@@ -229,7 +268,8 @@ pub(crate) fn extract_with_imports(
         partial: tree.root_node().has_error(),
         ..Default::default()
     };
-    let mut enclosing: Vec<(usize, Option<usize>)> = Vec::new();
+    let mut enclosing: Vec<(usize, Option<usize>, bool)> = Vec::new();
+    let mut test_until = 0;
     let mut entries = 0;
     walk_tree_preorder(tree.root_node(), |node| {
         if entries >= MAX_ENTRIES {
@@ -241,21 +281,33 @@ pub(crate) fn extract_with_imports(
         }
         while enclosing
             .last()
-            .is_some_and(|(end, _)| *end <= node.start_byte())
+            .is_some_and(|(end, _, _)| *end <= node.start_byte())
         {
             enclosing.pop();
+        }
+        if language == FileLang::Rust
+            && node.start_byte() >= test_until
+            && matches!(
+                node.kind(),
+                "mod_item" | "impl_item" | "function_item" | "trait_item"
+            )
+            && rust_is_test_item(node, source.as_bytes())
+        {
+            test_until = node.end_byte();
         }
         if is_function(node.kind()) {
             let Some((token, function_label)) =
                 function_name(node).and_then(|token| Some((token, name(token, source)?)))
             else {
-                file.partial = true;
-                // Ignore anonymous calls but retain nested *named* closures and their scopes.
-                enclosing.push((node.end_byte(), None));
+                let caller = enclosing.last().and_then(|&(_, index, _)| index);
+                // An anonymous top-level callback has no named caller. Nested ones
+                // belong to the nearest named function, with deferred execution.
+                file.partial |= caller.is_none();
+                enclosing.push((node.end_byte(), caller, true));
                 return WalkControl::Continue;
             };
             let pos = token.start_position();
-            enclosing.push((node.end_byte(), Some(file.functions.len())));
+            enclosing.push((node.end_byte(), Some(file.functions.len()), false));
             let container = owner(node);
             let module_scope =
                 container
@@ -276,6 +328,7 @@ pub(crate) fn extract_with_imports(
             file.functions.push(CallFunction {
                 name: function_label,
                 owner,
+                in_test: node.start_byte() < test_until,
                 module_scope,
                 line: pos.row + 1,
                 byte_column0: pos.column,
@@ -283,9 +336,10 @@ pub(crate) fn extract_with_imports(
                 calls: Vec::new(),
             });
             entries += 1;
-        } else if let Some(&(_, Some(index))) = enclosing.last()
-            && let Some(site) = call_site(node, source)
+        } else if let Some(&(_, Some(index), via_closure)) = enclosing.last()
+            && let Some(mut site) = call_site(node, source)
         {
+            site.via_closure = via_closure;
             file.functions[index].calls.push(site);
             entries += 1;
         } else if language == FileLang::PowerShell
@@ -319,7 +373,7 @@ mod tests {
     }
 
     #[test]
-    fn trace_skips_unowned_closures_without_losing_named_functions() {
+    fn trace_marks_anonymous_closures_and_separates_named_functions() {
         for (path, source) in [
             (
                 "demo.js",
@@ -339,12 +393,40 @@ mod tests {
             ),
         ] {
             let file = extract(Path::new(path), source).unwrap();
-            assert!(file.partial, "{path}: {file:?}");
+            assert!(!file.partial, "{path}: {file:?}");
             assert_eq!(file.functions.len(), 2, "{path}: {file:?}");
-            assert!(file.functions[0].calls.is_empty(), "{path}: {file:?}");
+            let deferred = &file.functions[0].calls;
+            assert_eq!(deferred.len(), 1, "{path}: {file:?}");
+            assert_eq!(deferred[0].name, "leaf");
+            assert!(deferred[0].via_closure);
             assert_eq!(file.functions[1].name, "named");
             assert_eq!(file.functions[1].calls[0].name, "local");
+            assert!(!file.functions[1].calls[0].via_closure);
         }
+        let unowned = extract(Path::new("app.js"), "setTimeout(() => work(), 5)").unwrap();
+        assert!(unowned.partial && unowned.functions.is_empty());
+    }
+
+    #[test]
+    fn receiver_and_deferred_scope_do_not_leak_to_neighbors() {
+        let src = "class A { run() { this.a(); wrap(() => () => this.b()); new B(); x.y.c(); } }";
+        let file = extract(Path::new("demo.ts"), src).unwrap();
+        let abstract_src = format!("abstract {src}");
+        let abstract_file = extract(Path::new("demo.ts"), &abstract_src).unwrap();
+        assert_eq!(abstract_file.functions[0].owner.as_deref(), Some("A"));
+        assert_eq!(
+            abstract_file.functions[0].calls[0].receiver.as_deref(),
+            Some("this")
+        );
+        let calls = &file.functions[0].calls;
+        assert_eq!(calls.len(), 5);
+        assert_eq!(calls[0].receiver.as_deref(), Some("this"));
+        assert_eq!(calls[2].receiver.as_deref(), Some("this"));
+        assert!(calls[2].via_closure);
+        assert_eq!(calls[3].name, "B");
+        assert!(!calls[3].via_closure);
+        assert_eq!(calls[4].dispatch, CallDispatch::Dynamic);
+        assert!(calls[4].receiver.is_none());
     }
 
     #[test]

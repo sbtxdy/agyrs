@@ -74,14 +74,16 @@ pub fn run(args: Vec<String>) -> ! {
         options.args.push("--help".into());
     }
     if matches!(sub.as_str(), "schema" | "mcp")
-        && let Err(err) = agyrs_core::limits::adaptive_output_enabled()
+        && let Err(err) = agyrs_core::limits::validate_output_settings()
     {
         usage(err);
     }
     if sub == "schema" {
-        emit_cli_outcome_sync(
-            registry.schema_with_skills(&options.args, crate::guides::skill_bundle),
-        );
+        emit_cli_outcome_sync(registry.schema_with_skills(
+            &options.args,
+            options.schema_host,
+            crate::guides::skill_bundle,
+        ));
     }
     if matches!(
         sub.as_str(),

@@ -335,6 +335,34 @@ fn diff_cache_enforces_lru_cap() {
 }
 
 #[test]
+fn catalog_membership_detects_additions_before_watcher_delivery() {
+    let root = make_local_test_dir("delayed-membership");
+    fs::create_dir(root.join("api")).unwrap();
+    // Windows enumeration may return the time when the directory itself was
+    // created. Make the later write to its contents a distinct timestamp.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(root.join("api/index.ts"), "export function run(){}").unwrap();
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(&root);
+    // Force watcher mode without an actual event source. No dirty notifications
+    // can arrive between creating a file and validating the old snapshot.
+    repo.full_catalog_sync(true, true);
+    let cold = repo.full_sync_count();
+    repo.recheck_catalog_membership();
+    assert_eq!(repo.full_sync_count(), cold);
+
+    for (i, name) in ["api.ts", "api/new.ts"].into_iter().enumerate() {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(root.join(name), "export function run(){}").unwrap();
+        repo.recheck_catalog_membership();
+        assert!(repo.read_state().path_to_idx.contains_key(name), "{name}");
+        repo.recheck_catalog_membership();
+        assert_eq!(repo.full_sync_count(), cold + i as u64 + 1);
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn incremental_dirty_paths_with_unknown_new_file_preserves_generations() {
     let root = make_local_test_dir("dirty-gen");
     let manifest = root.join("Cargo.toml");

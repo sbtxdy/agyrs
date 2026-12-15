@@ -1,5 +1,6 @@
 use super::*;
 use crate::registry::Profile;
+use agyrs_core::mcp_proto::DEFAULT_CACHE_TTL_MS;
 use agyrs_shell::mcp::JSONRPC_RESOURCE_NOT_FOUND;
 use std::time::Instant;
 
@@ -381,6 +382,8 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
 
     if std::env::var_os("AGYRS_HOST_PROFILE").is_some()
         || std::env::var_os("AGYRS_MAX_INLINE_BYTES").is_some()
+        || std::env::var_os("AGYRS_OUTPUT_PROFILE").is_some()
+        || std::env::var_os("AGYRS_READ_EXPAND").is_some()
     {
         // Isolate ambient overrides without mutating other parallel tests' environment.
         let (_, module) = module_path!().split_once("::").unwrap();
@@ -391,6 +394,8 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
             .args(["--exact", &name])
             .env_remove("AGYRS_HOST_PROFILE")
             .env_remove("AGYRS_MAX_INLINE_BYTES")
+            .env_remove("AGYRS_OUTPUT_PROFILE")
+            .env_remove("AGYRS_READ_EXPAND")
             .output()
             .unwrap();
         let summary = String::from_utf8_lossy(&output.stdout);
@@ -486,9 +491,40 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
             )
             .expect("valid antigravity json");
             let tools = agy_modern["tools"].as_array().expect("tools array");
-            assert!(tools.iter().all(|t| {
-                t["_meta"]["anthropic/maxResultSizeChars"] == json!(ANTIGRAVITY_INLINE_MAX_BYTES)
-            }));
+            assert_eq!(tools.len(), 15);
+            assert!(tools.iter().all(|tool| tool.get("_meta").is_none()));
+            let read = tools
+                .iter()
+                .find(|tool| tool["name"] == "read_slices")
+                .expect("read_slices");
+            assert_eq!(
+                read["inputSchema"]["properties"]["max_chars"]["maximum"],
+                ANTIGRAVITY_INLINE_MAX_BYTES
+            );
+            assert_eq!(
+                agy_session.initialize_capabilities(),
+                json!({"tools":{"listChanged":false}})
+            );
+            assert_eq!(
+                agy_session.discover_capabilities(),
+                agy_session.initialize_capabilities()
+            );
+            assert!(prompt_names(&agy_session.list_prompts()).is_empty());
+            assert!(resource_uris(&agy_session.list_resources()).is_empty());
+            assert!(agy_session.get_prompt("agyrs-code-intel-guide").is_err());
+            assert_eq!(
+                agy_session
+                    .read_resource("skill://agyrs-code-intel/SKILL.md")
+                    .expect_err("disabled")
+                    .code,
+                JSONRPC_RESOURCE_NOT_FOUND
+            );
+            let instructions = agy_session.instructions().expect("instructions");
+            assert!(
+                instructions.contains("absolute cwd")
+                    && instructions.contains("full user permissions")
+            );
+            assert!(!instructions.contains("guide") && instructions.len() < 160);
         }
     }
     agy_session.shell.close().await;

@@ -7,6 +7,7 @@
         "--ipc"
       ],
       "env": {
+        "AGYRS_HOST_PROFILE": "antigravity",
         "AGYRS_MAX_INLINE_BYTES": "10200",
         "AGYRS_SHELL_COMPACT_DEFAULT": "1",
         "AGYRS_SHELL_STRUCTURED_CONTENT": "0",

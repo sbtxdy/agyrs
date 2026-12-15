@@ -1,10 +1,12 @@
 use super::{Context, Owner, Sections};
-use crate::diff_impact::callers::{CallerMatchKind, CallerSource, CallerTarget, scan_callers};
+use crate::diff_impact::callers::{
+    CallerMatchKind, CallerSource, CallerTarget, scan_callers_with_filter,
+};
 use crate::identity::SiteKind;
-use crate::inspection::tier_one_checks;
+use crate::inspection::{compatible_source, tier_one_checks};
 use agyrs_core::lang::{FileLang, detect_file_lang, is_test_path, symbol_name_eq};
 use std::collections::HashSet;
-use std::time::Instant;
+use std::path::Path;
 
 #[derive(Default)]
 pub(super) struct Impact {
@@ -58,6 +60,27 @@ fn target(path: &str, owner: &Owner, qualifier: Option<&str>) -> CallerTarget {
     }
 }
 
+pub(super) fn common_entry(name: &str) -> bool {
+    matches!(
+        agyrs_core::lang::powershell_command_name(name)
+            .to_ascii_lowercase()
+            .as_str(),
+        "main"
+            | "run"
+            | "handle"
+            | "start"
+            | "stop"
+            | "init"
+            | "setup"
+            | "execute"
+            | "dispatch"
+            | "render"
+            | "process"
+            | "new"
+            | "default"
+    )
+}
+
 impl Context<'_> {
     fn shared_entry(&mut self, path: &str, owner: &Owner) -> Option<(Owner, String)> {
         let absolute = self.root.join(path);
@@ -107,18 +130,38 @@ impl Context<'_> {
                 impact.shared.push(note);
                 targets.push(target(path, &sibling, qualifier));
             }
-            let results = scan_callers(
-                self.root,
-                &targets,
-                64,
-                self.analyzer,
-                CallerSource::Workspace(self.engine),
-                self.deadline,
-            );
-            self.incomplete |= results.truncated;
+            // Filter before the per-symbol cap. A shared wrapper may have a
+            // different name policy than the entry that led us to it.
+            let language = detect_file_lang(Path::new(path));
+            let compatible = |rel: &str| compatible_source(language, Path::new(rel));
+            let mut reports = Vec::new();
+            for group in
+                targets.chunk_by(|a, b| common_entry(&a.bare_name) == common_entry(&b.bare_name))
+            {
+                if self.expired() {
+                    self.incomplete = true;
+                    break;
+                }
+                let results = scan_callers_with_filter(
+                    self.root,
+                    group,
+                    64,
+                    self.analyzer,
+                    CallerSource::Workspace(self.engine),
+                    self.deadline,
+                    if common_entry(&group[0].bare_name) {
+                        Some(&compatible)
+                    } else {
+                        None
+                    },
+                );
+                self.incomplete |= results.truncated;
+                reports.extend(results.reports);
+            }
             let mut seen = HashSet::new();
-            for mut report in results.reports {
-                self.incomplete |= report.total_hits > report.hits.len();
+            for mut report in reports {
+                let returned_uses = report.hits.iter().filter(|hit| hit.priority < 2).count();
+                self.incomplete |= report.total_use_hits > returned_uses;
                 report.hits.sort_by_key(|hit| hit.rel_path != path);
                 let name = report.display_name;
                 let primary = name == owner.name;
@@ -126,7 +169,7 @@ impl Context<'_> {
                     if hit.priority >= 2 {
                         continue;
                     }
-                    if Instant::now() >= self.deadline {
+                    if self.expired() {
                         self.incomplete = true;
                         break;
                     }
@@ -135,6 +178,7 @@ impl Context<'_> {
                         .source(&absolute)
                         .and_then(|source| source.text.lines().nth(hit.line - 1))
                     else {
+                        self.incomplete = true;
                         continue;
                     };
                     if !raw.trim().starts_with(&hit.snippet) {
@@ -191,6 +235,10 @@ impl Context<'_> {
                     }
                 }
             }
+        }
+        if self.expired() {
+            self.incomplete = true;
+            return impact;
         }
         impact.checks = tier_one_checks(
             self.root,

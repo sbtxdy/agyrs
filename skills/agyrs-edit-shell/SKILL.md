@@ -7,7 +7,7 @@ description: Atomic edits, rename_symbol, code_actions, checkpoint, verify_delta
 
 Always pass absolute `cwd` when the tool accepts it. Host editor requirements take precedence, even for multi-file edits. Never mutate in Plan Mode.
 <!-- agyrs:host=codex -->
-In Codex, discover deferred tools as needed. When the host or task requires native `apply_patch`, do not call agyrs `apply_edits`, including for atomic multi-file edits or previews. Use one `apply_patch` call for a coordinated change. If a checkpoint is unavailable, confirm final values with `read_slices` and report available rollback evidence.
+In Codex, discover deferred tools with `agyrs` plus the tool name. If native `apply_patch` is required, use one call per coordinated change and skip `apply_edits` even for previews. Check the checkpoint receipt. If missing, confirm values with `read_slices` and report available rollback evidence.
 <!-- agyrs:end -->
 
 ## `apply_edits` — Atomic edits
@@ -91,19 +91,27 @@ Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. Select interle
 
 ## `exec_batch` — Dependencies and parallelism
 
+<!-- agyrs:host=codex -->
+Search for `agyrs exec_batch`.
+<!-- agyrs:end -->
+- Put `{"program":"node","args":["--version"]}` in `commands[]` for literal argv. Omit `shell` and `login` on the batch and native items. Set runtimes on individual shell items.
 - After outstanding exits, replay the batch on this connection with `resume_id`. Only unstarted nodes run.
 - Run 1-16 commands. Read `$OUT_<id>` or `$FILE_<id>` (`raw_file:true` or spill above 4 KiB / 24 KiB total). In `pwsh` use `$env:OUT_<id>` / `$env:FILE_<id>`.
 - `after` requires success, `after_any` termination. `inputs:["id"]` requires complete stdout even on nonzero exit. Omit to infer direct `OUT_`/`FILE_` references, `[]` for none. `finally:true` without `after` survives `fail_fast`. Cancellation, handoff, deadline or missing inputs can block cleanup.
 
 ## `log_read` — Log paging
 
-Use `failure_context:true` with one ID for errors, source drift and rerun hints. Page retained logs via `cursor.tool` and `cursor.arguments` until `complete`, or use `read_hint`. `remaining` counts currently readable bytes.
+Use `failure_context:true` with one ID for errors, source drift and rerun hints. `options.encoding` overrides auto decoding. Page via `cursor.tool` and `cursor.arguments` until `complete`, or use `read_hint`. `remaining` counts readable bytes.
 
 ## `job_start` — Background commands
 
 Keep the `job_id` and use the original MCP connection.
 
 ## `job_wait` — Continue a handoff
+
+<!-- agyrs:host=codex -->
+Search for `agyrs job_wait`.
+<!-- agyrs:end -->
 
 Use `job_ids` and `mode:"any"` or `"all"` under one `wait_ms`. Check `condition_met` and exit codes. On the same connection use one `job_id` for output or readiness. Retry from the last safe offset. Explicit `timeout_ms` persists. Never poll via `sleep`/`Start-Sleep`. `JOB_NOT_FOUND` with `status_known:false` means unknown outcome.
 

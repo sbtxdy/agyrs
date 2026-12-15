@@ -105,6 +105,7 @@ fn extract_bare_name(raw_name: &str) -> String {
     // Go methods look like `(s *Server) Handle`; pick the trailing identifier token.
     let token = trimmed.split_whitespace().next_back().unwrap_or(trimmed);
     let token = token.rsplit("::").next().unwrap_or(token);
+    let token = token.rsplit('.').next().unwrap_or(token);
     token
         .trim_matches(|c: char| !c.is_alphanumeric() && c != '_')
         .to_string()
@@ -112,7 +113,7 @@ fn extract_bare_name(raw_name: &str) -> String {
 
 /// Normalizes Go method identity like `(s *Server) Start` to `(Server) Start` so renaming
 /// the receiver variable never triggers a false remove + add.
-fn normalize_go_method_match_name(name: &str) -> Option<String> {
+pub(super) fn normalize_go_method_match_name(name: &str) -> Option<String> {
     let rest = name.trim().strip_prefix('(')?;
     let (recv_inner, after) = rest.split_once(')')?;
     let method_name = after.trim();

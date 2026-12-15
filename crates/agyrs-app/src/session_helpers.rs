@@ -131,7 +131,8 @@ pub(crate) fn build_unified_capabilities(
         && let Some(obj) = caps.as_object_mut()
     {
         for (k, v) in shell_map {
-            if k != "tools" {
+            // Unified discovery owns the tool list and guides, including host opt-outs.
+            if !matches!(k.as_str(), "tools" | "prompts" | "resources") {
                 obj.insert(k.clone(), v.clone());
             }
         }

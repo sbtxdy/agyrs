@@ -1,4 +1,7 @@
 mod links;
+mod scan;
+
+pub use scan::{Forward, Scan, ScanOptions, Timings};
 
 use crate::dep_graph::call_cache::ParsedFile;
 use crate::dep_graph::{
@@ -6,14 +9,13 @@ use crate::dep_graph::{
     resolve::ImportResolver, snapshot_manifest_fingerprints,
 };
 use crate::identity::{Bindings, Resolution};
-use crate::workspace_io::read_current_text;
-use agyrs_core::ignore_rules::build_repo_walk_builder;
 use agyrs_core::lang::{FileLang, detect_file_lang, powershell_command_name};
-use agyrs_core::paths::{canonicalize_best_effort, find_git_root, join_posix, rel_posix_under};
+#[cfg(test)]
+use agyrs_core::paths::canonicalize_best_effort;
+use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rev::content_rev;
 use agyrs_core::workspace::{FileChangeStamp, RepoHandle, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, CallDispatch, CallFunction, CallSite};
-use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,12 +28,15 @@ const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Source {
+    input: usize,
+    deferred: bool,
     pub path: PathBuf,
     pub root: PathBuf,
     pub display: String,
     pub revision: String,
     relative: String,
     bindings: Arc<Bindings>,
+    forwarders: BTreeSet<(PathBuf, String)>,
     pub family: FileLang,
 }
 
@@ -52,6 +57,9 @@ impl Source {
         file: &Source,
         candidate: &CallFunction,
     ) -> Resolution {
+        if site.dispatch == CallDispatch::Constructor || site.receiver.is_some() {
+            return self.member_evidence(caller, site, file, candidate);
+        }
         let qualifier = match site.qualifier.as_deref() {
             Some("Self") => caller.owner.as_deref(),
             other => other,
@@ -85,8 +93,9 @@ impl Source {
                 return Resolution::Bound;
             }
         } else if let Some(owner) = &candidate.owner {
-            return if module == Some(owner) {
-                Resolution::Bound
+            return if let Some(local) = module.filter(|name| self.bindings.original(name) == owner)
+            {
+                self.type_evidence(local, file)
             } else if qualifier.is_some() || self.family == FileLang::Rust {
                 Resolution::Unrelated
             } else {
@@ -99,11 +108,112 @@ impl Source {
         self.bindings
             .resolve(&self.relative, &file.relative, &site.name, qualifier)
     }
+
+    fn type_evidence(&self, local: &str, file: &Source) -> Resolution {
+        if self.root != file.root {
+            return Resolution::Unrelated;
+        }
+        match self.bindings.binds_file(local, &file.relative) {
+            Some(false)
+                if self.family == FileLang::Rust
+                    && self.bindings.same_type_origin(
+                        local,
+                        &file.bindings,
+                        self.bindings.original(local),
+                    ) =>
+            {
+                Resolution::Bound
+            }
+            Some(false) => Resolution::Unrelated,
+            _ if self.path == file.path => Resolution::SameModule,
+            _ => Resolution::Bound,
+        }
+    }
+
+    fn member_evidence(
+        &self,
+        caller: &CallFunction,
+        site: &CallSite,
+        file: &Source,
+        candidate: &CallFunction,
+    ) -> Resolution {
+        if self.root != file.root
+            || candidate.local_scope.is_some()
+            || candidate.module_scope.is_some()
+        {
+            return Resolution::Unrelated;
+        }
+        let owner = candidate.owner.as_deref();
+        if site.dispatch == CallDispatch::Constructor {
+            let class = self
+                .bindings
+                .call_name(&site.name, site.receiver.as_deref());
+            if owner.is_some_and(|name| name != class)
+                || (candidate.name != class && candidate.name != "constructor")
+                || (candidate.name == "constructor" && owner.is_none())
+            {
+                return Resolution::Unrelated;
+            }
+            if let Some(receiver) = site.receiver.as_deref() {
+                return if self
+                    .bindings
+                    .namespace_member(receiver, &site.name, &file.relative)
+                {
+                    Resolution::Bound
+                } else {
+                    Resolution::Unrelated
+                };
+            }
+            return self.type_evidence(&site.name, file);
+        }
+        let Some(receiver) = site.receiver.as_deref() else {
+            return Resolution::Unrelated;
+        };
+        if matches!(receiver, "self" | "this" | "$this" | "cls") {
+            let (Some(local), Some(owner)) = (caller.owner.as_deref(), owner) else {
+                return Resolution::Unrelated;
+            };
+            if caller.module_scope.is_some() {
+                return Resolution::Unrelated;
+            }
+            if local == owner && self.path == file.path {
+                return Resolution::SameModule;
+            }
+            // Rust impls may import the type from either file or a common module.
+            if self.family == FileLang::Rust
+                && receiver == "self"
+                && self.bindings.original(local) == file.bindings.original(owner)
+                && (self.bindings.binds_file(local, &file.relative) == Some(true)
+                    || file.bindings.binds_file(owner, &self.relative) == Some(true)
+                    || self.bindings.same_type_origin(local, &file.bindings, owner))
+            {
+                return Resolution::Bound;
+            }
+            return Resolution::Unrelated;
+        }
+        // Only a syntactically bound namespace or type can qualify a member.
+        // An arbitrary variable with a matching method name is insufficient.
+        let imported = self.bindings.binds_file(receiver, &file.relative);
+        if owner == Some(self.bindings.original(receiver))
+            && (imported.is_some() || receiver.starts_with(char::is_uppercase))
+        {
+            self.type_evidence(receiver, file)
+        } else if owner.is_none()
+            && self
+                .bindings
+                .namespace_member(receiver, &site.name, &file.relative)
+        {
+            Resolution::Bound
+        } else {
+            Resolution::Unrelated
+        }
+    }
 }
 
 #[derive(Debug)]
 pub struct Function {
     pub file: usize,
+    has_calls: bool,
     pub definition: CallFunction,
     pub utf16_column0: usize,
     pub incoming: Vec<Edge>,
@@ -115,10 +225,12 @@ pub struct Function {
 pub struct Edge {
     pub target: usize,
     pub line: usize,
+    pub via_closure: bool,
 }
 
 #[derive(Debug, Default)]
 pub struct Graph {
+    pub timings: Timings,
     pub sources: Vec<Source>,
     pub functions: Vec<Function>,
     pub partial: bool,
@@ -253,18 +365,27 @@ impl TraceCache {
         })
     }
 
+    #[cfg(test)]
     fn indexed_text(&self, path: &Path, key: &str) -> Option<Arc<str>> {
+        let (fp, stamp) = FileChangeStamp::probe_regular_file(path)?;
+        self.verified_text(path, key, (fp, stamp, 0))
+    }
+
+    fn verified_text(
+        &self,
+        path: &Path,
+        key: &str,
+        live: crate::dep_graph::call_cache::Version,
+    ) -> Option<Arc<str>> {
         let (text, fp, stamp) = {
             let state = self.repo.read_state();
             let file = state.files.get(*state.path_to_idx.get(key)?)?;
-            if file.fingerprint.len > MAX_FILE_BYTES || file.stamp == FileChangeStamp::default() {
-                return None;
-            }
             (file.text.clone()?, file.fingerprint, file.stamp)
         };
-        // Watcher events can lag behind the walk, even for same-size replacements.
-        // The handle probe also checks the fingerprint. Never do I/O under the catalog lock.
-        if FileChangeStamp::for_path(path, fp) != Some(stamp) {
+        if fp.len > MAX_FILE_BYTES || stamp == FileChangeStamp::default() {
+            return None;
+        }
+        if (live.0, live.1) != (fp, stamp) {
             self.repo.apply_write_through(&[path.to_owned()]);
             return None;
         }
@@ -294,29 +415,33 @@ fn parse_file(
     #[cfg(test)]
     REVISION_HASHES.set(REVISION_HASHES.get() + 1);
     let revision = content_rev(source);
-    let file = match calls.and_then(|calls| calls.lock().get(key, &revision)) {
-        Some(hit) if indexed.is_none() => return Some((revision, hit)),
-        // Associate an existing parse with the newly loaded indexed text.
-        Some(hit) => hit,
-        None => {
-            let (graph, imports) = analyzer.extract_calls_and_imports(path, source)?;
-            // Trace links named callers. Module-level sites are used only by caller searches.
-            Arc::new(ParsedFile {
-                functions: graph.functions.into(),
-                partial: graph.partial,
-                imports,
-            })
-        }
-    };
-    if let Some(calls) = calls {
-        calls
-            .lock()
-            .insert(key, &revision, indexed, Arc::clone(&file));
+    if let Some(hit) = calls.and_then(|calls| calls.lock().get(key, &revision)) {
+        return Some((revision, hit));
     }
+    let (graph, imports) = analyzer.extract_calls_and_imports(path, source)?;
+    let file = Arc::new(ParsedFile {
+        source_bytes: source.len(),
+        utf16_columns: scan::columns(&graph.functions, &source.lines().collect::<Vec<_>>()),
+        functions: graph.functions.into(),
+        partial: graph.partial,
+        imports,
+        deferred_calls: None,
+    });
     Some((revision, file))
 }
 
 impl Graph {
+    /// Include reexport-only modules, which cannot appear as nodes in a call path.
+    pub fn revisions_for(&self, files: &BTreeSet<usize>) -> Vec<(PathBuf, String)> {
+        let mut revisions = BTreeSet::new();
+        for &index in files {
+            let source = &self.sources[index];
+            revisions.insert((source.path.clone(), source.revision.clone()));
+            revisions.extend(source.forwarders.iter().cloned());
+        }
+        revisions.into_iter().collect()
+    }
+
     pub fn scan(
         roots: &[PathBuf],
         analyzer: &dyn AstAnalyzer,
@@ -333,190 +458,15 @@ impl Graph {
         deadline: Instant,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, String> {
-        let mut graph = Self::default();
-        let check = || {
-            if cancelled() {
-                return Err("Cancelled while tracing calls.".to_owned());
-            }
-            if Instant::now() >= deadline {
-                return Err("[partial] Trace timed out; narrow cwd.".to_owned());
-            }
-            Ok(())
-        };
-        let mut files = Vec::new();
-        let mut contexts = Vec::new();
-        for (index, root) in roots.iter().enumerate() {
-            check()?;
-            let root = canonicalize_best_effort(root);
-            let mut known = HashSet::new();
-            let mut walk_partial = false;
-            let builder = build_repo_walk_builder(&root, 32, find_git_root(&root).is_some());
-            for entry in builder.build() {
-                check()?;
-                let Ok(entry) = entry else {
-                    graph.partial = true;
-                    walk_partial = true;
-                    continue;
-                };
-                if !entry.file_type().is_some_and(|kind| kind.is_file()) {
-                    continue;
-                }
-                let Some(family) = family(entry.path()) else {
-                    if entry.file_name().to_str().is_some_and(is_trace_config)
-                        && let Some(relative) = rel_posix_under(&root, entry.path())
-                    {
-                        known.insert(relative);
-                    }
-                    continue;
-                };
-                if files.len() == MAX_FILES {
-                    graph.partial = true;
-                    walk_partial = true;
-                    break;
-                }
-                if let Some(relative) = rel_posix_under(&root, entry.path()) {
-                    known.insert(relative);
-                }
-                files.push((entry.into_path(), index, family));
-            }
-            let cache = engine.and_then(|engine| TraceCache::new(engine, &root));
-            // Subdirectory scans can share syntax, but resolve imports within their own root.
-            let resolver = resolve_for_root(&root, known, cache.as_ref(), !walk_partial);
-            contexts.push((root, cache, resolver));
-            if files.len() == MAX_FILES && graph.partial {
-                break;
-            }
-        }
-        files.sort_by(|left, right| left.0.cmp(&right.0));
-        let mut syntax = Vec::new();
-        let mut positions = Vec::new();
-        let mut partial_syntax = false;
-        let mut bytes = 0;
-        let mut entries = 0;
-        let mut reexports = HashMap::<_, HashMap<_, _>>::new();
-        for (path, index, family) in files {
-            check()?;
-            let (root, cache, resolver) = &contexts[index];
-            let path = canonicalize_best_effort(&path);
-            let Some(relative) = rel_posix_under(root, &path) else {
-                graph.partial = true;
-                continue;
-            };
-            let cache = cache.as_ref();
-            let scoped_key = cache
-                .filter(|cache| !cache.prefix.is_empty())
-                .map(|cache| join_posix(&cache.prefix, &relative));
-            let key = scoped_key.as_deref().unwrap_or(&relative);
-            let indexed = cache.and_then(|cache| cache.indexed_text(&path, key));
-            let source = if let Some(text) = indexed.as_deref() {
-                Cow::Borrowed(text)
-            } else if let Some((text, _)) = read_current_text(&path, MAX_FILE_BYTES, None) {
-                text
-            } else {
-                graph.partial = true;
-                continue;
-            };
-            bytes += source.len();
-            if bytes > MAX_BYTES {
-                graph.partial = true;
-                break;
-            }
-            let Some((revision, parsed)) =
-                parse_file(analyzer, cache, &path, key, &source, indexed.as_ref())
-            else {
-                graph.partial = true;
-                continue;
-            };
-            let lines: Vec<_> = source.lines().collect();
-            let mut bindings =
-                Bindings::collect(&relative, &lines, &parsed.imports, Some(resolver));
-            if family == FileLang::Rust {
-                bindings.bind_inline_aliases(&parsed.imports, &parsed.functions);
-            }
-            if !bindings.exports.is_empty() {
-                reexports
-                    .entry(root.as_path())
-                    .or_default()
-                    .insert(relative.clone(), std::mem::take(&mut bindings.exports));
-            }
-            partial_syntax |= parsed.partial;
-            if parsed.functions.is_empty() {
-                continue;
-            }
-            entries += parsed
-                .functions
-                .iter()
-                .map(|item| 1 + item.calls.len())
-                .sum::<usize>();
-            if entries > MAX_ENTRIES {
-                graph.partial = true;
-                break;
-            }
-            let file = graph.sources.len();
-            let display = if index == 0 {
-                relative.clone()
-            } else {
-                path.display().to_string()
-            };
-            graph.sources.push(Source {
-                path,
-                root: root.to_path_buf(),
-                display,
-                revision,
-                relative,
-                bindings: Arc::new(bindings),
-                family,
-            });
-            let mut previous = (0, 0, 0);
-            for (position, definition) in parsed.functions.iter().enumerate() {
-                let Some(prefix) = lines
-                    .get(definition.line.saturating_sub(1))
-                    .and_then(|line| line.get(..definition.byte_column0))
-                else {
-                    graph.partial = true;
-                    continue;
-                };
-                if previous.0 != definition.line || previous.1 > prefix.len() {
-                    previous = (definition.line, 0, 0);
-                }
-                let utf16_column0 = previous.2 + prefix[previous.1..].encode_utf16().count();
-                previous = (definition.line, prefix.len(), utf16_column0);
-                positions.push(position);
-                graph.functions.push(Function {
-                    file,
-                    // Link against the immutable parse instead of copying every call site.
-                    definition: CallFunction {
-                        name: definition.name.clone(),
-                        owner: definition.owner.clone(),
-                        module_scope: definition.module_scope.clone(),
-                        line: definition.line,
-                        byte_column0: definition.byte_column0,
-                        local_scope: definition.local_scope.clone(),
-                        calls: Vec::new(),
-                    },
-                    utf16_column0,
-                    incoming: Vec::new(),
-                    outgoing: Vec::new(),
-                    issues: BTreeSet::new(),
-                });
-            }
-            syntax.push(Arc::clone(&parsed.functions));
-        }
-        for source in &mut graph.sources {
-            check()?;
-            if let Some(exports) = reexports.get(source.root.as_path()) {
-                Arc::make_mut(&mut source.bindings).expand_reexports(|path, _| exports.get(path));
-            }
-        }
-        let cache = match contexts.as_slice() {
-            [(_, Some(cache), _)] if !graph.partial => Some(cache),
-            _ => None,
-        };
-        graph.link(cache, syntax, positions, check)?;
-        // An unowned closure, for example, marks syntax partial but does not
-        // invalidate the ordered slots of the named functions we did extract.
-        graph.partial |= partial_syntax;
-        Ok(graph)
+        Scan::prepare(
+            roots,
+            analyzer,
+            engine,
+            ScanOptions::default(),
+            deadline,
+            &cancelled,
+        )?
+        .finish(None)
     }
 
     fn resolve_calls(
@@ -525,14 +475,18 @@ impl Graph {
         calls: &[CallSite],
         names: &HashMap<(FileLang, String), Vec<usize>>,
     ) {
+        #[cfg(test)]
+        links::RELINKED.set(links::RELINKED.get() + 1);
         let source = &self.sources[self.functions[caller].file];
         let family = source.family;
         let mut seen = BTreeSet::new();
         for site in calls {
             let issue = match site.dispatch {
                 CallDispatch::Macro => Some("macro calls not expanded"),
-                CallDispatch::Dynamic => Some("dynamic dispatch not resolved statically"),
-                CallDispatch::Direct => None,
+                CallDispatch::Dynamic if site.receiver.is_none() => {
+                    Some("dynamic dispatch not resolved statically")
+                }
+                _ => None,
             };
             if let Some(issue) = issue {
                 self.functions[caller].issues.insert(issue);
@@ -542,16 +496,24 @@ impl Graph {
                 let issue = "implicit receiver may dispatch dynamically";
                 self.functions[caller].issues.insert(issue);
             }
-            let name = source
-                .bindings
-                .call_name(&site.name, site.qualifier.as_deref());
+            let name = if let Some(receiver) = &site.receiver {
+                source.bindings.call_name(&site.name, Some(receiver))
+            } else {
+                source
+                    .bindings
+                    .call_name(&site.name, site.qualifier.as_deref())
+            };
             let candidates = names
                 .get(&source.lookup_key(name))
                 .map_or(&[][..], Vec::as_slice);
             let mut best = Resolution::Unrelated;
             let mut target = None;
             let mut ambiguous = false;
-            for &index in candidates.iter().take(256) {
+            let constructors = (site.dispatch == CallDispatch::Constructor)
+                .then(|| names.get(&source.lookup_key(&format!("new {name}"))))
+                .flatten()
+                .map_or(&[][..], Vec::as_slice);
+            for &index in candidates.iter().chain(constructors).take(256) {
                 let candidate = &self.functions[index];
                 let file = &self.sources[candidate.file];
                 let evidence = source.evidence(
@@ -568,16 +530,21 @@ impl Graph {
                     ambiguous = true;
                 }
             }
-            if candidates.len() > 256 || ambiguous {
+            if candidates.len() + constructors.len() > 256 || ambiguous {
                 let issue = "ambiguous calls skipped";
                 self.functions[caller].issues.insert(issue);
             } else if let Some(target) = target {
-                if seen.insert(target) {
+                if seen.insert((target, site.via_closure)) {
                     self.functions[caller].outgoing.push(Edge {
                         target,
                         line: site.line,
+                        via_closure: site.via_closure,
                     });
                 }
+            } else if site.dispatch == CallDispatch::Dynamic {
+                self.functions[caller]
+                    .issues
+                    .insert("dynamic dispatch not resolved statically");
             } else {
                 self.functions[caller].issues.insert(links::UNRESOLVED);
             }
@@ -752,10 +719,15 @@ mod tests {
     fn trace_preserves_partial_syntax_and_discards_cancelled_links() {
         let ws = TempDirGuard::new("trace-cancel");
         let engine = WorkspaceEngine::new_default();
-        let first = "fn one() {} fn two() {} fn entry() { one(); || two() }";
+        // An unowned closure still makes the scan partial. The returned one
+        // belongs to entry and must survive both cache hits and cancellation.
+        let first =
+            "fn one() {} fn two() {} fn entry() { one(); || two() } const F: fn() = || one();";
         ws.write("lib.rs", first);
         assert!(checked_scan(&ws, &engine, 1).partial);
-        assert!(checked_scan(&ws, &engine, 0).partial);
+        let cached = checked_scan(&ws, &engine, 0);
+        assert!(cached.partial);
+        assert!(cached.functions[2].outgoing[1].via_closure);
         ws.write("lib.rs", &first.replace("one();", "two();"));
         links::RELINKED.set(0);
         let cancelled = Graph::scan_with_engine(
@@ -768,6 +740,373 @@ mod tests {
         assert!(cancelled.unwrap_err().contains("Cancelled"));
         ws.write("lib.rs", first);
         checked_scan(&ws, &engine, 0);
+    }
+
+    #[test]
+    fn trace_forward_links_only_the_frontier_and_preserves_reverse_results() {
+        let ws = TempDirGuard::new("trace-frontier");
+        ws.write(
+            "lib.rs",
+            "fn start(){ mid() } fn mid(){ end() } fn end(){} fn unrelated(){ end() }",
+        );
+        let engine = WorkspaceEngine::new_default();
+        links::RELINKED.set(0);
+        let scan = Scan::prepare(
+            &[ws.path().to_owned()],
+            &TreeSitterAstAnalyzer,
+            Some(&engine),
+            ScanOptions {
+                forward: true,
+                ..Default::default()
+            },
+            Instant::now() + Duration::from_secs(5),
+            &|| false,
+        )
+        .unwrap();
+        let result = scan
+            .finish(Some(Forward {
+                start: 0,
+                depth: 1,
+                limit: 10,
+            }))
+            .unwrap();
+        assert_eq!(links::RELINKED.get(), 1);
+        assert_eq!(result.functions[0].outgoing[0].target, 1);
+        assert!(result.functions[1].issues.contains("max_depth reached"));
+        assert!(result.functions[3].outgoing.is_empty());
+        let full = checked_scan(&ws, &engine, 3);
+        assert_eq!(full.functions[2].incoming.len(), 2);
+        checked_scan(&ws, &engine, 0);
+    }
+
+    #[test]
+    fn warm_forward_reloads_only_visited_calls_and_tracks_forwarder_revisions() {
+        let ws = TempDirGuard::new("forwarder-revisions");
+        ws.write(
+            "app.ts",
+            "import * as service from './api';\nfunction start(){service.run()}",
+        );
+        ws.write("api.ts", "export { dispatch as run } from './facade';");
+        ws.write("facade.ts", "export { work as dispatch } from './one';");
+        ws.write(
+            "one.ts",
+            "export function work(){ end() }\nfunction end(){}",
+        );
+        ws.write(
+            "two.ts",
+            "export function work(){ other() }\nfunction other(){}",
+        );
+        let engine = WorkspaceEngine::new_default();
+        let run = |depth| {
+            let scan = Scan::prepare(
+                &[ws.path().to_owned()],
+                &TreeSitterAstAnalyzer,
+                Some(&engine),
+                ScanOptions {
+                    forward: true,
+                    ..Default::default()
+                },
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+            )
+            .unwrap();
+            let start = scan
+                .graph()
+                .functions
+                .iter()
+                .position(|f| f.definition.name == "start")
+                .unwrap();
+            scan.finish(Some(Forward {
+                start,
+                depth,
+                limit: 10,
+            }))
+            .unwrap()
+        };
+        assert_edge(&run(1), "start", "one.ts", 1);
+        let warm = run(2);
+        assert_edge(&warm, "start", "one.ts", 1);
+        let start = warm
+            .functions
+            .iter()
+            .find(|f| f.definition.name == "start")
+            .unwrap();
+        let target = &warm.functions[start.outgoing[0].target];
+        assert_eq!(
+            warm.functions[target.outgoing[0].target].definition.name,
+            "end"
+        );
+        let revisions = warm.revisions_for(&BTreeSet::from([start.file, target.file]));
+        assert_eq!(revisions.len(), 4, "{revisions:?}");
+        ws.write("facade.ts", "export { work as dispatch } from './two';");
+        engine.invalidate_paths(&[ws.path().join("facade.ts")]);
+        assert_edge(&run(1), "start", "two.ts", 1);
+    }
+
+    #[test]
+    fn warm_forward_keeps_leaf_imports_and_canonical_long_forwarder_paths() {
+        let ws = TempDirGuard::new("trace-long-forwarder");
+        let dir = format!("{}/{}", "a".repeat(110), "b".repeat(110));
+        ws.write(
+            &format!("{dir}/app.ts"),
+            "import {leaf} from './leaf';\nfunction start(){leaf()}",
+        );
+        ws.write(
+            &format!("{dir}/leaf.ts"),
+            "import {run} from './api';\nexport function leaf(){return run}",
+        );
+        let api = format!("{dir}/api.ts");
+        ws.write(&api, "export {run} from './impl';");
+        ws.write(&format!("{dir}/middle.ts"), "export {run} from './impl';");
+        ws.write(&format!("{dir}/impl.ts"), "export function run(){}");
+        let engine = WorkspaceEngine::new_default();
+        let check = |expected| {
+            let scan = Scan::prepare(
+                &[ws.path().to_owned()],
+                &TreeSitterAstAnalyzer,
+                Some(&engine),
+                ScanOptions {
+                    forward: true,
+                    ..Default::default()
+                },
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+            )
+            .unwrap();
+            let start = scan
+                .graph()
+                .functions
+                .iter()
+                .position(|f| f.definition.name == "start")
+                .unwrap();
+            let graph = scan
+                .finish(Some(Forward {
+                    start,
+                    depth: 2,
+                    limit: 10,
+                }))
+                .unwrap();
+            assert!(!graph.partial);
+            assert_edge(&graph, "start", &format!("{dir}/leaf.ts"), 2);
+            let leaf = graph.functions[start].outgoing[0].target;
+            let revisions = graph.revisions_for(&BTreeSet::from([graph.functions[leaf].file]));
+            assert_eq!(revisions.len(), expected, "{revisions:?}");
+            for (path, _) in revisions {
+                assert_eq!(canonicalize_best_effort(&path), path);
+            }
+        };
+        check(2);
+        ws.write(&api, "export {run} from './middle';");
+        engine.invalidate_paths(&[ws.path().join(api)]);
+        check(3);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn large_reverse_index_checks_forwarding_modules_and_reuses_resolved_edges() {
+        let ws = TempDirGuard::new("trace-large-reverse");
+        let padding = format!(
+            "//{}",
+            " ".repeat(crate::dep_graph::call_cache::FULL_TEXT_BUDGET as usize / 4)
+        );
+        for n in 0..4 {
+            ws.write(&format!("padding{n}.ts"), &padding);
+        }
+        ws.write(
+            "app.ts",
+            "import {run} from './api';\r\nfunction entry(){ return () => run() }",
+        );
+        ws.write("api.ts", "export {work as run} from './one';");
+        ws.write("one.ts", "export function work(){}");
+        ws.write("two.ts", "export function work(){}");
+        let engine = WorkspaceEngine::new_default();
+        let check = |expected, relinks, partial| {
+            links::RELINKED.set(0);
+            let graph = Graph::scan_with_engine(
+                &[ws.path().to_owned()],
+                &TreeSitterAstAnalyzer,
+                Some(&engine),
+                Instant::now() + Duration::from_secs(10),
+                || false,
+            )
+            .unwrap();
+            assert_eq!(links::RELINKED.get(), relinks);
+            assert_eq!(graph.partial, partial);
+            assert_edge(&graph, "entry", expected, 1);
+            let caller = graph
+                .functions
+                .iter()
+                .find(|f| f.definition.name == "entry")
+                .unwrap();
+            assert!(caller.outgoing[0].via_closure);
+            let revisions = graph.revisions_for(&BTreeSet::from([caller.file]));
+            assert!(revisions.iter().any(|(path, _)| path.ends_with("api.ts")));
+        };
+        check("one.ts", 1, false);
+        check("one.ts", 0, false);
+        ws.write("api.ts", "export {work as run} from './two';");
+        engine.invalidate_paths(&[ws.path().join("api.ts")]);
+        check("two.ts", 1, false);
+        check("two.ts", 0, false);
+
+        // Keep each file below the per-file cap. The tenth pushes the ordered
+        // scan over the workspace entry budget. The same cutoff must remain
+        // visible on a warm hit and disappear once the final file fits.
+        let calls = "f();".repeat(MAX_ENTRIES / 10);
+        let mut paths = Vec::new();
+        for n in 0..10 {
+            let path = format!("z{n}.ts");
+            ws.write(&path, &format!("function filler{n}(){{{calls}}}"));
+            paths.push(ws.path().join(path));
+        }
+        engine.invalidate_paths(&paths);
+        check("two.ts", 10, true);
+        check("two.ts", 0, true);
+        // Both requested endpoints must survive an otherwise identical cutoff.
+        let start = canonicalize_best_effort(&paths[8]);
+        let target = canonicalize_best_effort(&paths[9]);
+        let selected = Scan::prepare(
+            &[ws.path().to_owned()],
+            &TreeSitterAstAnalyzer,
+            Some(&engine),
+            ScanOptions {
+                start_path: Some(&start),
+                target_path: Some(&target),
+                all_languages: true,
+                ..Default::default()
+            },
+            Instant::now() + Duration::from_secs(10),
+            &|| false,
+        )
+        .unwrap();
+        assert!(selected.graph().partial);
+        for path in [start, target] {
+            assert!(selected.graph().sources.iter().any(|s| s.path == path));
+        }
+        ws.write("z9.ts", "function filler9(){f()}");
+        engine.invalidate_paths(&paths[9..]);
+        check("two.ts", 11, false);
+        check("two.ts", 0, false);
+    }
+
+    #[test]
+    fn filtered_imports_and_dynamic_objects_do_not_invent_calls() {
+        let ws = TempDirGuard::new("trace-dynamic-receivers");
+        ws.write("app.ts", "import { run } from './helper.test';\nimport { service } from './prod';\nfunction entry(){run();service.run()}\nclass Foo{constructor(){}}\nfunction make(){new registry.Foo();new a.b.Foo()}");
+        ws.write("helper.test.ts", "export function run(){}");
+        ws.write(
+            "prod.ts",
+            "export const service = {run: Math.random}; export function run(){}",
+        );
+        ws.write("src/lib.rs", "mod prod; mod mock; mod model; mod methods;\nuse crate::prod::run;\nuse crate::model::Client;\nfn production(){run()}\n#[test]\nfn check(){use crate::mock::fake as run; run()}\nfn create(){ Client::open() }");
+        ws.write("src/prod.rs", "pub fn run(){}");
+        ws.write("src/mock.rs", "pub fn fake(){}");
+        ws.write("src/model.rs", "pub struct Client;");
+        ws.write(
+            "src/methods.rs",
+            "use crate::model::Client;\nimpl Client{pub fn open(){}}",
+        );
+        ws.write("util.py", "def process(): pass\n");
+        ws.write("pkg.py", "import util as u\ndef execute(): u.process()\n");
+        ws.write(
+            "client.py",
+            "class Client:\n    def start(self): self.finish()\n    @classmethod\n    def build(cls): cls.finish()\n",
+        );
+        ws.write("other.py", "class Client:\n    def finish(self): pass\n");
+        ws.write(
+            "client.php",
+            "<?php namespace App; class Client { function send() { $this->finish(); } }",
+        );
+        ws.write(
+            "other.php",
+            "<?php namespace Lib; class Client { function finish() {} }",
+        );
+        let graph = Scan::prepare(
+            &[ws.path().to_owned()],
+            &TreeSitterAstAnalyzer,
+            None,
+            ScanOptions {
+                exclude_tests: true,
+                ..Default::default()
+            },
+            Instant::now() + Duration::from_secs(5),
+            &|| false,
+        )
+        .unwrap()
+        .finish(None)
+        .unwrap();
+        assert_edge(&graph, "production", "src/prod.rs", 1);
+        assert_edge(&graph, "create", "src/methods.rs", 2);
+        assert_edge(&graph, "execute", "util.py", 1);
+        for caller in ["entry", "make", "start", "build", "send"] {
+            let f = graph
+                .functions
+                .iter()
+                .find(|f| f.definition.name == caller)
+                .unwrap();
+            assert!(f.outgoing.is_empty(), "{caller}: {f:?}");
+            assert!(!f.issues.is_empty());
+        }
+    }
+
+    #[test]
+    fn trace_resolves_receivers_constructors_and_transitive_reexports() {
+        let ws = TempDirGuard::new("trace-members");
+        ws.write("impl.ts", "export class Client {\n constructor() {}\n static open() {}\n run() { this.finish() }\n finish() {}\n}\nexport function process() {}\n");
+        ws.write(
+            "other.ts",
+            "class Client { static open() {} finish() {} } function process() {}",
+        );
+        ws.write(
+            "facade.ts",
+            "export { Client, process as execute } from './impl';",
+        );
+        ws.write(
+            "api.ts",
+            "export { Client as Service, execute as run } from './facade';",
+        );
+        ws.write("app.ts", "import { Service as S, run as invoke } from './api';\nimport * as lib from './impl';\nfunction start(){ invoke() }\nfunction init(){ new S() }\nfunction connect(){ S.open() }\nfunction foo(){ lib.process() }\n");
+        ws.write("lib.rs", "impl A { fn top(&self) { self.done() } fn done(&self) {} }\nimpl B { fn done(&self) {} }");
+        let graph = scan(&ws);
+        for (caller, line) in [
+            ("start", 7),
+            ("init", 2),
+            ("connect", 3),
+            ("foo", 7),
+            ("run", 5),
+        ] {
+            assert_edge(&graph, caller, "impl.ts", line);
+        }
+        assert_edge(&graph, "top", "lib.rs", 1);
+    }
+
+    #[test]
+    fn trace_self_requires_a_shared_type_across_rust_impls() {
+        let ws = TempDirGuard::new("trace-split-impl");
+        ws.write(
+            "src/lib.rs",
+            "mod model; mod first; mod second; mod other;\n",
+        );
+        ws.write(
+            "src/model.rs",
+            "pub struct Client;\nimpl Client { pub fn start(&self) { self.run() } pub fn done(&self) {} }\n",
+        );
+        ws.write(
+            "src/first.rs",
+            "use crate::model::Client as Active;\nimpl Active { pub fn run(&self) { self.finish() } }\n",
+        );
+        ws.write(
+            "src/second.rs",
+            "use crate::model::Client;\nimpl Client { pub fn finish(&self) { self.done() } }\n",
+        );
+        ws.write(
+            "src/other.rs",
+            "pub struct Client;\nimpl Client { pub fn done(&self) {} }\n",
+        );
+        let graph = scan(&ws);
+        assert_edge(&graph, "start", "src/first.rs", 2);
+        assert_edge(&graph, "run", "src/second.rs", 2);
+        assert_edge(&graph, "finish", "src/model.rs", 2);
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::jobs::service::test_support::test_registry;
 use crate::output::{ChannelConfig, OutputChannel, StreamEncoding};
 use crate::shared::present::compact_wire_len;
 
-fn finished_log(
+pub(super) fn finished_log(
     audit_id: &str,
     stdout: OutputChannel,
     stderr: OutputChannel,
@@ -2447,7 +2447,7 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
         )
     });
 
-    // Default read under `Auto` omits binary UTF-16LE BOM stream and preserves raw bytes.
+    // Auto recognizes the retained BOM and reports raw offsets including the signature.
     let auto_read = read_job(
         &ReadJobRequest {
             log_id: Some(u16_log.log_id.clone()),
@@ -2461,13 +2461,8 @@ async fn log_read_redecodes_retained_utf16le_and_gb18030_across_paging_tail_filt
     )
     .await
     .expect("auto read");
-    assert!(
-        auto_read["stdout"]
-            .as_str()
-            .unwrap_or("")
-            .starts_with("[binary output omitted:"),
-        "expected binary omission under auto encoding: {auto_read}"
-    );
+    assert_eq!(auto_read["stdout"], u16_text);
+    assert_eq!(auto_read["next_offset"], u16_raw.len() as u64);
 
     // Byte-offset paging with `encoding: "utf-16le"` decodes cleanly across pages.
     let mut assembled = String::new();

@@ -2,12 +2,12 @@
 
 mod probe;
 
+pub use probe::{binary_magic_prefixes, detect_bomless_utf16, detect_bomless_utf16_sample};
 use probe::{
     candidate_encodings_for_buffer, diagnose_explicit_encoding_ambiguity,
     first_invalid_gb18030_offset, format_auto_gb_decode_error, format_binary_file_label,
     format_utf8_decode_error,
 };
-pub use probe::{detect_bomless_utf16, detect_bomless_utf16_sample};
 
 use std::borrow::Cow;
 use std::io::Read;

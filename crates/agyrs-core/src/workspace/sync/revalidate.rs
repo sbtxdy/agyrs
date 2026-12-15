@@ -1,10 +1,33 @@
-//! Reconcile retained postings and file versions with a fresh walk before merging catalogs.
+//! Recheck directory membership and retained file versions around catalog refreshes.
 
-use super::super::catalog::{WalkedCatalogFile, decode_indexed_file};
-use super::{FileChangeStamp, FileFingerprint, IndexedDecodeKind, IndexedFile};
+use super::super::catalog::{WalkedCatalogFile, decode_indexed_file, directory_mtime};
+use super::{FileChangeStamp, FileFingerprint, IndexedDecodeKind, IndexedFile, RepoHandle};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+impl RepoHandle {
+    /// Validate a synchronized catalog before relying on absent files. A new
+    /// module can shadow an indexed one before the watcher delivers its event.
+    pub fn recheck_catalog_membership(&self) {
+        let dirs = {
+            let state = self.state.read();
+            if !state.watcher_active || !state.has_healthy_catalog() {
+                return;
+            }
+            Arc::clone(&state.walked_directories)
+        };
+        // Never hold the state or dirty lock during filesystem I/O or Rayon work.
+        if dirs
+            .par_iter()
+            .any(|(path, time)| directory_mtime(path) != Some(*time))
+        {
+            self.dirty.lock().full_rescan = true;
+            self.sync_if_needed(false);
+        }
+    }
+}
 
 /// Only edit the detached snapshot. The merge invalidates stale parses and performs
 /// any required content load on the same path used for ordinary fingerprint changes.

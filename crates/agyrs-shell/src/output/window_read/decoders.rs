@@ -1,13 +1,15 @@
-//! Raw window slicing and character-boundary alignment for UTF-16LE, GB18030 and Auto streams.
+//! Raw window slicing and character-boundary alignment for UTF-16, GB18030 and Auto streams.
 
 use super::RawWindowPage;
 use crate::output::encoding::{
-    StreamEncoding, complete_utf8_end, complete_utf16_end, decode_bytes_with_fallback,
-    decode_gb_page, decode_legacy_fragment_with, decode_utf16, gb_char_width, is_gb_encoding,
-    is_single_byte_encoding, starts_with_utf8_bom, starts_with_utf16_bom,
+    StreamEncoding, auto_line_fallback, auto_prefix_end, complete_utf8_end, complete_utf16_end,
+    decode_auto_lines, decode_bytes_with_fallback, decode_gb_page, decode_legacy_fragment_with,
+    decode_utf16, gb_char_width, is_gb_encoding, is_single_byte_encoding, starts_with_utf8_bom,
 };
 use crate::shared::limits::OUTPUT_CAP_BYTES;
 use encoding_rs::{Encoding, UTF_8};
+
+const GB_LINE_LOOKAHEAD: u64 = 4 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct WindowSliceOpts {
@@ -34,6 +36,7 @@ fn utf8_next(buf: &[u8], start: usize, end: usize) -> usize {
 }
 
 fn read_utf16_window<F>(
+    encoding: StreamEncoding,
     read_at: &mut F,
     requested: u64,
     total: u64,
@@ -59,16 +62,19 @@ where
     let limit = if opts.is_final && base + view.len() as u64 == total {
         view.len()
     } else {
-        complete_utf16_end(&view)
+        complete_utf16_end(&view, encoding)
     };
+    let high_byte = encoding.high_byte();
 
     let floor = |pos: usize| -> usize {
         if pos >= limit {
             return limit;
         }
         let even = pos - (pos % 2);
-        let low = view.get(even + 1).copied();
-        let prev = even.checked_sub(1).and_then(|i| view.get(i).copied());
+        let low = view.get(even + high_byte).copied();
+        let prev = even
+            .checked_sub(2)
+            .and_then(|i| view.get(i + high_byte).copied());
         let is_low_or_odd = low.is_none_or(|b| (0xDC..=0xDF).contains(&b));
         if is_low_or_odd && prev.is_some_and(|b| (0xD8..=0xDB).contains(&b)) && even >= 2 {
             even - 2
@@ -77,17 +83,18 @@ where
         }
     };
     let next = |pos: usize| -> usize {
-        let high = view.get(pos + 1).copied();
-        let low = view.get(pos + 3).copied();
+        let high = view.get(pos + high_byte).copied();
+        let low = view.get(pos + 2 + high_byte).copied();
         let pair = high.is_some_and(|b| (0xD8..=0xDB).contains(&b))
             && low.is_none_or(|b| (0xDC..=0xDF).contains(&b));
         (pos + if pair { 4 } else { 2 }).min(limit)
     };
 
     // When `min_offset` cuts mid-surrogate-pair, `base` cannot look back before `min_offset`,
-    // leaving an orphaned low surrogate at `view[0..2]`. Skip it so valid UTF-16LE never emits U+FFFD.
+    // leaving an orphaned low surrogate at `view[0..2]`. Skip it so valid UTF-16 never emits U+FFFD.
     let floor_min =
-        if base > 0 && base == min_offset && limit >= 2 && (0xDC..=0xDF).contains(&view[1]) {
+        if base > 0 && base == min_offset && limit >= 2 && (0xDC..=0xDF).contains(&view[high_byte])
+        {
             2
         } else {
             0
@@ -96,7 +103,7 @@ where
     let seek = (effective_req - base) as usize;
     let mut start = floor(seek).max(floor_min);
     let mut end = limit;
-    let signature = if base == 0 && starts_with_utf16_bom(&view) {
+    let signature = if base == 0 && encoding.has_utf16_bom(&view) {
         2
     } else {
         0
@@ -121,7 +128,7 @@ where
 
     let slice = &view[start..end];
     RawWindowPage {
-        text: decode_utf16(slice, base + start as u64 == 0),
+        text: decode_utf16(slice, encoding, base + start as u64 == 0),
         offset: base + start as u64,
         next_offset: base + end as u64,
         tail_ansi_mode: None,
@@ -227,18 +234,8 @@ where
 
 fn line_bounds(view: &[u8], head: usize, limit: usize, pos: usize) -> (usize, usize) {
     let clamped = pos.clamp(head, limit);
-    let start = if clamped > head {
-        view[head..clamped]
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(head, |r| head + r + 1)
-    } else {
-        head
-    };
-    let end = view[start..limit]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map_or(limit, |r| start + r);
+    let start = memchr::memrchr(b'\n', &view[head..clamped]).map_or(head, |i| head + i + 1);
+    let end = memchr::memchr(b'\n', &view[clamped..limit]).map_or(limit, |i| clamped + i);
     (start, end)
 }
 
@@ -277,6 +274,9 @@ fn multibyte_line_boundary(
     fallback: &'static Encoding,
     allow_incomplete: bool,
 ) -> (usize, usize) {
+    if auto_line_fallback(&view[line_start..], limit - line_start, fallback) == UTF_8 {
+        return (pos, pos);
+    }
     if is_gb_encoding(fallback) {
         return gb_line_boundary(view, line_start, pos, limit, allow_incomplete);
     }
@@ -324,7 +324,8 @@ fn decode_window_lines(
         let (ls, le) = line_bounds(view, ctx.head, limit, from);
         let bytes = &view[from..to];
         if std::str::from_utf8(&view[ls..le]).is_err() {
-            decode_legacy_fragment_with(bytes, ctx.probe_start + from as u64 == 0, ctx.fallback)
+            let fallback = auto_line_fallback(&view[ls..], le - ls, ctx.fallback);
+            decode_legacy_fragment_with(bytes, ctx.probe_start + from as u64 == 0, fallback)
         } else {
             decode_bytes_with_fallback(
                 bytes,
@@ -335,23 +336,17 @@ fn decode_window_lines(
         }
     };
 
-    let first_nl = view[start..end]
-        .iter()
-        .position(|&b| b == b'\n')
-        .map(|r| start + r);
-    let Some(first_nl) = first_nl else {
+    let mut breaks = memchr::memchr_iter(b'\n', &view[start..end]);
+    let Some(first) = breaks.next() else {
         return decode_edge(start, end);
     };
-    let last_nl = view[start..end]
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map_or(first_nl, |r| start + r);
+    let first_nl = start + first;
+    let last_nl = start + breaks.next_back().unwrap_or(first);
 
     let mut out = decode_edge(start, first_nl);
-    out.push_str(&decode_bytes_with_fallback(
-        &view[first_nl..=last_nl],
-        StreamEncoding::Auto,
-        false,
+    out.push_str(&decode_auto_lines(
+        &view[first_nl..],
+        last_nl + 1 - first_nl,
         ctx.fallback,
     ));
     out.push_str(&decode_edge(last_nl + 1, end));
@@ -382,14 +377,7 @@ fn split_at_boundary(view: &[u8], ctx: &SplitContext) -> SplitOutcome {
 
     let mut effective_head = ctx.head;
     if !is_utf8(ctx.head, ctx.complete_end) {
-        let line_start = if ctx.look_back > ctx.head {
-            view[ctx.head..ctx.look_back]
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map_or(ctx.head, |r| ctx.head + r + 1)
-        } else {
-            ctx.head
-        };
+        let (line_start, _) = line_bounds(view, ctx.head, view.len(), ctx.look_back);
         if line_start > ctx.head && is_utf8(line_start, ctx.complete_end) {
             effective_head = line_start;
         } else {
@@ -541,15 +529,20 @@ where
     let mut anchored = probe_start == 0;
     let mut look_back = (requested - probe_start) as usize;
     let mut view = read_at(probe_start, probe_end.saturating_sub(probe_start) as usize);
+    // The first write may end after the first signature byte. Do not consume it
+    // as legacy text, even when the fallback is a single-byte code page.
+    if probe_start == 0 && !opts.is_final && matches!(view.as_slice(), [0xff | 0xfe]) {
+        return RawWindowPage::empty(requested);
+    }
 
-    // For multi-byte legacy fallback lines without a preceding newline inside the tiny 4..6-byte
-    // probe prefix, anchor back up to 64 KiB to the line start so boundary scans start synchronized.
+    // A non-ASCII suffix may be valid UTF-8 by itself (GB18030 漏 is UTF-8 ©).
+    // Recheck the bounded line prefix before choosing its decoder and byte boundaries.
     let use_multibyte = opts.fallback != UTF_8 && !is_single_byte_encoding(opts.fallback);
     if !anchored
         && use_multibyte
         && probe_start > opts.min_offset
-        && std::str::from_utf8(&view).is_err()
         && !view[..look_back.min(view.len())].contains(&b'\n')
+        && !view.is_ascii()
     {
         let max_back = if is_gb_encoding(opts.fallback)
             && opts.min_offset == 0
@@ -559,24 +552,13 @@ where
         } else {
             OUTPUT_CAP_BYTES as u64
         };
-        let back_limit = probe_start.saturating_sub(opts.min_offset).min(max_back) as usize;
-        if back_limit > 0 {
-            let scan_from = probe_start - back_limit as u64;
-            let prefix = read_at(scan_from, back_limit);
-            let line_start = prefix
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map(|i| scan_from + i as u64 + 1)
-                .unwrap_or(scan_from);
-            probe_start = line_start;
-            anchored = line_start == 0 || line_start > scan_from;
-            look_back = (requested - probe_start) as usize;
-            view = read_at(probe_start, probe_end.saturating_sub(probe_start) as usize);
-        }
-    }
-
-    if look_back >= view.len() {
-        return RawWindowPage::empty(requested);
+        let scan_from = probe_start.saturating_sub(max_back).max(opts.min_offset);
+        let prefix = read_at(scan_from, (probe_start - scan_from) as usize);
+        let lf = memchr::memrchr(b'\n', &prefix);
+        probe_start = scan_from + lf.map_or(0, |i| i as u64 + 1);
+        anchored = probe_start == 0 || lf.is_some();
+        look_back = (requested - probe_start) as usize;
+        view = read_at(probe_start, probe_end.saturating_sub(probe_start) as usize);
     }
 
     let bom = if probe_start == 0 && starts_with_utf8_bom(&view) {
@@ -584,6 +566,12 @@ where
     } else {
         0
     };
+    if use_multibyte && !opts.is_final && probe_start + view.len() as u64 == total {
+        view.truncate(bom + auto_prefix_end(&view[bom..], anchored));
+    }
+    if look_back >= view.len() {
+        return RawWindowPage::empty(requested);
+    }
     let from_bom = bom > 0 && look_back < bom;
     if from_bom && total == bom as u64 {
         return RawWindowPage {
@@ -592,6 +580,25 @@ where
             next_offset: bom as u64,
             tail_ansi_mode: None,
         };
+    }
+
+    // A valid UTF-8 prefix (C2 A9) can still belong to a GB line. Check only
+    // the page's last line and up to three prior bytes for a mid-character seek.
+    let view_end = probe_start + view.len() as u64;
+    if opts.is_final && !opts.tail && is_gb_encoding(opts.fallback) && view_end < total {
+        let edge = (look_back + cap).min(view.len());
+        let (ls, le) = line_bounds(&view, look_back.saturating_sub(3), view.len(), edge);
+        let start = utf8_floor(&view, ls, look_back.max(ls));
+        let line = &view[start..edge];
+        if le == view.len()
+            && !view[ls..edge].is_ascii()
+            && std::str::from_utf8(&line[..complete_utf8_end(line)]).is_ok()
+        {
+            let limit = total.min(requested.saturating_add(cap as u64 + GB_LINE_LOOKAHEAD));
+            let extra = read_at(view_end, (limit - view_end) as usize);
+            let keep = memchr::memchr(b'\n', &extra).map_or(extra.len(), |i| i + 1);
+            view.extend_from_slice(&extra[..keep]);
+        }
     }
 
     let at_eof = opts.is_final && probe_start + view.len() as u64 == total;
@@ -679,7 +686,9 @@ where
     F: FnMut(u64, usize) -> Vec<u8>,
 {
     match encoding {
-        StreamEncoding::Utf16Le => read_utf16_window(read_at, requested, total, cap, opts),
+        StreamEncoding::Utf16Le | StreamEncoding::Utf16Be => {
+            read_utf16_window(encoding, read_at, requested, total, cap, opts)
+        }
         StreamEncoding::Gb18030 => read_gb_window(read_at, requested, total, cap, opts),
         StreamEncoding::Auto => read_auto_window(read_at, requested, total, cap, opts),
     }

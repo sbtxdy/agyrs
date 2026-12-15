@@ -1,17 +1,18 @@
 //! Concurrent cross-file caller scan and AST noise filtering for `diff_impact`.
 
+use super::caller_locals::RustLocals;
 use super::callers_ctor::{
-    SecondaryScanInput, classify_constructor_target, file_may_have_secondary_ctor_caller,
+    SecondaryScanInput, file_may_have_secondary_ctor_caller, is_js_ts_lang,
     is_target_lang_compatible, scan_secondary_ctor_callers, target_regex_pattern,
 };
 use super::callers_filter::{
-    Occurrence, PowerShellTargets, collect_rust_inline_test_ranges, expand_one_hop_barrels,
-    is_caller_eligible_symbol_kind, is_def_exclusion, is_qualified_match_rejected, line_in_ranges,
+    MethodDeclarations, Occurrence, PowerShellTargets, collect_rust_inline_test_ranges,
+    expand_one_hop_barrels, is_def_exclusion, is_non_prod_caller_path, line_in_ranges,
 };
-use super::symbols::{FileImpactSummary, SymbolChangeKind};
 use crate::dep_graph::resolve::ImportResolver;
 use crate::identity::{Bindings, SiteKind};
-use crate::workspace_io::{push_unique_str, read_current_text, walk_repo_files};
+pub(super) use crate::symbol_query::{is_ident_char, is_valid_ident_chars};
+use crate::workspace_io::{read_current_text, walk_repo_files};
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::{
@@ -26,33 +27,13 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Instant;
 
 pub(crate) const MAX_CALLER_FILE_BYTES: u64 = 1024 * 1024;
 pub(crate) const MAX_CALLER_SCAN_FILES: usize = 10_000;
 pub(crate) const MAX_CALLER_SCAN_SYMBOLS: usize = 24;
 pub(super) const MAX_SNIPPET_CHARS: usize = 120;
-
-const NOISE_SYMBOL_NAMES: &[&str] = &[
-    "new",
-    "default",
-    "main",
-    "test",
-    "tests",
-    "drop",
-    "fmt",
-    "from",
-    "into",
-    "clone",
-    "init",
-    "constructor",
-    "tostring",
-    "render",
-    "setup",
-    "teardown",
-    "__init__",
-];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum CallerMatchKind {
@@ -87,12 +68,6 @@ impl CallerTarget {
     }
 }
 
-pub(crate) struct CollectedCallerTargets {
-    pub targets: Vec<CallerTarget>,
-    pub skipped_symbols: Vec<String>,
-    pub noise_skipped_symbols: Vec<String>,
-}
-
 #[derive(Debug, Clone)]
 pub(crate) struct CallerHit {
     pub rel_path: String,
@@ -108,144 +83,11 @@ pub(crate) struct CallerReport {
     pub display_name: String,
     pub hits: Vec<CallerHit>,
     pub total_hits: usize,
-}
-
-fn is_noise_symbol_name(bare_name: &str) -> bool {
-    NOISE_SYMBOL_NAMES.contains(&bare_name.to_ascii_lowercase().as_str())
-}
-
-pub(super) fn is_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || c == '_'
+    pub total_use_hits: usize,
 }
 
 pub(super) fn has_ident_boundary_before(prefix: &str) -> bool {
     !prefix.chars().next_back().is_some_and(is_ident_char)
-}
-
-pub(crate) fn is_valid_ident_chars(bare_name: &str) -> bool {
-    !bare_name.is_empty()
-        && !bare_name.chars().next().is_some_and(|c| c.is_ascii_digit())
-        && bare_name.chars().all(is_ident_char)
-}
-
-pub(super) fn collect_caller_targets(summaries: &[FileImpactSummary]) -> CollectedCallerTargets {
-    let mut by_key: HashMap<String, CallerTarget> = HashMap::new();
-    let mut order: Vec<String> = Vec::new();
-    let mut noise_skipped_symbols: Vec<String> = Vec::new();
-    let mut noise_skipped_seen: HashSet<String> = HashSet::new();
-
-    for summary in summaries {
-        if !summary.caller_eligible {
-            continue;
-        }
-        let probe_rel = if !summary.new_path.is_empty() {
-            summary.new_path.as_str()
-        } else {
-            summary.old_path.as_str()
-        };
-        let lang = detect_file_lang(Path::new(probe_rel));
-
-        for sym in &summary.changes {
-            let is_breaking = matches!(
-                sym.change,
-                SymbolChangeKind::SignatureChanged { .. } | SymbolChangeKind::Removed
-            );
-            if !is_breaking || !is_caller_eligible_symbol_kind(&sym.kind) {
-                continue;
-            }
-
-            let resolved_target = if let Some(ctor) =
-                classify_constructor_target(&sym.qualified_name, &sym.bare_name, lang)
-            {
-                Some(ctor)
-            } else if is_noise_symbol_name(&sym.bare_name)
-                || (is_valid_ident_chars(&sym.bare_name) && sym.bare_name.chars().count() < 2)
-            {
-                let label = if sym.qualified_name.is_empty() {
-                    sym.bare_name.clone()
-                } else {
-                    sym.qualified_name.clone()
-                };
-                if noise_skipped_seen.insert(label.clone()) {
-                    noise_skipped_symbols.push(label);
-                }
-                None
-            } else if lang == Some(FileLang::PowerShell) && sym.kind == "function" {
-                Some((
-                    format!(
-                        "powershell::{}",
-                        powershell_command_name(&sym.bare_name).to_lowercase()
-                    ),
-                    sym.bare_name.clone(),
-                    CallerMatchKind::BareIdent,
-                ))
-            } else if is_valid_ident_chars(&sym.bare_name) {
-                Some((
-                    format!("ident::{}", sym.bare_name),
-                    sym.bare_name.clone(),
-                    if sym.kind == "fn"
-                        && lang == Some(FileLang::Rust)
-                        && sym.qualified_name == sym.bare_name
-                    {
-                        CallerMatchKind::Call { free: true }
-                    } else {
-                        CallerMatchKind::BareIdent
-                    },
-                ))
-            } else {
-                None
-            };
-
-            let Some((key, display_name, match_kind)) = resolved_target else {
-                continue;
-            };
-
-            let entry = by_key.entry(key.clone()).or_insert_with(|| {
-                order.push(key);
-                CallerTarget {
-                    display_name,
-                    bare_name: sym.bare_name.clone(),
-                    match_kind,
-                    exported: sym.exported,
-                    source_paths: Vec::new(),
-                    def_exclusions: Vec::new(),
-                    qualified_owner: None,
-                }
-            });
-            entry.exported |= sym.exported;
-            push_unique_str(&mut entry.source_paths, summary.new_path.clone());
-            push_unique_str(&mut entry.source_paths, summary.old_path.clone());
-            if matches!(sym.change, SymbolChangeKind::SignatureChanged { .. })
-                && !summary.new_path.is_empty()
-            {
-                entry.def_exclusions.push((
-                    summary.new_path.clone(),
-                    sym.start_line,
-                    sym.sig_end_line.max(sym.start_line),
-                ));
-            }
-        }
-    }
-
-    let mut targets: Vec<CallerTarget> = order
-        .into_iter()
-        .filter_map(|key| by_key.remove(&key))
-        .collect();
-    targets.sort_by_key(|t| !t.exported);
-    let skipped_symbols = if targets.len() > MAX_CALLER_SCAN_SYMBOLS {
-        targets
-            .drain(MAX_CALLER_SCAN_SYMBOLS..)
-            .map(|t| t.display_name)
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    CollectedCallerTargets {
-        targets,
-        skipped_symbols,
-        noise_skipped_symbols,
-    }
 }
 
 pub(super) fn call_suffix(rest: &str) -> bool {
@@ -351,14 +193,14 @@ pub(crate) fn scan_callers(
     source: CallerSource<'_>,
     deadline: Instant,
 ) -> CallerScanResult {
-    scan_callers_with_filter(
+    scan(
         repo_root,
         targets,
         max_callers_per_symbol,
         ast_analyzer,
         source,
         deadline,
-        None,
+        ScanMode::Impact,
     )
 }
 
@@ -377,18 +219,14 @@ pub(crate) fn scan_callers_with_filter(
     deadline: Instant,
     file_filter: Option<&(dyn Fn(&str) -> bool + Sync)>,
 ) -> CallerScanResult {
-    scan_callers_with_filter_and_cap(
+    scan(
         repo_root,
         targets,
         max_callers_per_symbol,
         ast_analyzer,
         source,
         deadline,
-        CallerScanScope {
-            file_filter,
-            max_scan_files: MAX_CALLER_SCAN_FILES,
-            exclude_inline_tests: false,
-        },
+        ScanMode::Inspection(file_filter),
     )
 }
 
@@ -401,8 +239,42 @@ pub(crate) fn scan_callers_with_filter_and_cap(
     deadline: Instant,
     scope: CallerScanScope<'_>,
 ) -> CallerScanResult {
-    let file_filter = scope.file_filter;
-    let max_scan_files = scope.max_scan_files;
+    scan(
+        repo_root,
+        targets,
+        max_callers_per_symbol,
+        ast_analyzer,
+        source,
+        deadline,
+        ScanMode::References(scope),
+    )
+}
+
+enum ScanMode<'a> {
+    Impact,
+    Inspection(Option<&'a (dyn Fn(&str) -> bool + Sync)>),
+    References(CallerScanScope<'a>),
+}
+
+fn scan(
+    repo_root: &Path,
+    targets: &[CallerTarget],
+    max_callers_per_symbol: usize,
+    ast_analyzer: &dyn AstAnalyzer,
+    source: CallerSource<'_>,
+    deadline: Instant,
+    mode: ScanMode<'_>,
+) -> CallerScanResult {
+    let prefer_production = matches!(mode, ScanMode::Inspection(_));
+    let (file_filter, max_scan_files, exclude_inline_tests) = match mode {
+        ScanMode::References(scope) => (
+            scope.file_filter,
+            scope.max_scan_files,
+            scope.exclude_inline_tests,
+        ),
+        ScanMode::Inspection(filter) => (filter, MAX_CALLER_SCAN_FILES, false),
+        ScanMode::Impact => (None, MAX_CALLER_SCAN_FILES, false),
+    };
     if targets.is_empty() {
         return CallerScanResult::default();
     }
@@ -417,8 +289,8 @@ pub(crate) fn scan_callers_with_filter_and_cap(
     };
 
     let powershell = PowerShellTargets::new(targets);
-    let mut bare_names: Vec<&str> = Vec::new();
-    let mut bare_index: HashMap<&str, usize> = HashMap::new();
+    // Keep every candidate until the occurrence's qualifier is known.
+    let mut bare_index: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut special_targets: Vec<(usize, Regex)> = Vec::new();
     for (idx, target) in targets.iter().enumerate() {
         if !target.source_paths.is_empty()
@@ -433,19 +305,18 @@ pub(crate) fn scan_callers_with_filter_and_cap(
             target.match_kind,
             CallerMatchKind::BareIdent | CallerMatchKind::Call { .. }
         ) {
-            bare_names.push(target.bare_name.as_str());
-            bare_index.insert(target.bare_name.as_str(), idx);
+            bare_index.entry(&target.bare_name).or_default().push(idx);
         } else if let Ok(re) = Regex::new(&target_regex_pattern(target)) {
             special_targets.push((idx, re));
         }
     }
 
-    let bare_re = (!bare_names.is_empty())
+    let bare_re = (!bare_index.is_empty())
         .then(|| {
             let pat = format!(
                 r"\b(?:{})\b",
-                bare_names
-                    .iter()
+                bare_index
+                    .keys()
                     .copied()
                     .map(regex::escape)
                     .collect::<Vec<_>>()
@@ -671,7 +542,6 @@ pub(crate) fn scan_callers_with_filter_and_cap(
         }
     }
 
-    let exclude_inline_tests = scope.exclude_inline_tests;
     // task_context resolves each call's enclosing function immediately after this scan.
     let collect_owners = targets
         .iter()
@@ -685,8 +555,12 @@ pub(crate) fn scan_callers_with_filter_and_cap(
         .map(|file| (file.rel_path.as_str(), (file, OnceLock::new())))
         .collect();
     let lookup_exports = |path: &str, name: &str| {
-        let index = *bare_index.get(name)?;
-        if effective_source_paths[index].contains(path) || Instant::now() >= deadline {
+        let indices = bare_index.get(name)?;
+        if indices
+            .iter()
+            .all(|&index| effective_source_paths[index].contains(path))
+            || Instant::now() >= deadline
+        {
             return None;
         }
         let (module, exports) = rust_modules.get(path)?;
@@ -704,7 +578,11 @@ pub(crate) fn scan_callers_with_filter_and_cap(
             Bindings::collect(path, &[], &imports, resolver.as_deref()).exports
         }))
     };
-    let per_file_hits: Vec<Vec<(usize, CallerHit)>> = candidate_files
+    struct FileHits {
+        hits: Vec<(usize, CallerHit)>,
+        inline_tests: Vec<(usize, usize)>,
+    }
+    let per_file_hits: Vec<_> = candidate_files
         .par_iter()
         .filter_map(|wf| {
             if Instant::now() >= deadline {
@@ -724,13 +602,18 @@ pub(crate) fn scan_callers_with_filter_and_cap(
             };
             let file_lang = detect_file_lang(&wf.abs_path);
             if file_lang == Some(FileLang::PowerShell) {
-                return powershell.scan(
-                    &wf.rel_path,
-                    &raw_content,
-                    ast_analyzer,
-                    resolver.as_deref(),
-                    &incomplete,
-                );
+                return powershell
+                    .scan(
+                        &wf.rel_path,
+                        &raw_content,
+                        ast_analyzer,
+                        resolver.as_deref(),
+                        &incomplete,
+                    )
+                    .map(|hits| FileHits {
+                        hits,
+                        inline_tests: Vec::new(),
+                    });
             }
             let has_primary = combined_re.is_match(&raw_content);
             let has_secondary = !special_targets.is_empty()
@@ -744,9 +627,12 @@ pub(crate) fn scan_callers_with_filter_and_cap(
                 return None;
             }
 
-            let normalized = normalize_crlf_cow(&raw_content);
+            // Git blobs can retain a BOM. Compare byte columns against the same
+            // BOM-free text used by the outline, including on the first line.
+            let text = raw_content.strip_prefix('\u{feff}').unwrap_or(&raw_content);
+            let normalized = normalize_crlf_cow(text);
             let need_inline_test_symbols =
-                exclude_inline_tests && file_lang == Some(FileLang::Rust);
+                (exclude_inline_tests || prefer_production) && file_lang == Some(FileLang::Rust);
             let want = AstBundleRequest {
                 symbols: collect_owners || has_secondary || need_inline_test_symbols,
                 noise_spans: true,
@@ -787,45 +673,68 @@ pub(crate) fn scan_callers_with_filter_and_cap(
             let lines: Vec<&str> = normalized.split('\n').collect();
             let mut bindings =
                 Bindings::collect(&wf.rel_path, &lines, &imports_arc, resolver.as_deref());
-            if file_lang == Some(FileLang::Rust) {
-                bindings.expand_reexports(lookup_exports);
+            if file_lang == Some(FileLang::Rust) && !bindings.expand_reexports(lookup_exports) {
+                incomplete.store(true, Ordering::Relaxed);
             }
             let shadowed: HashSet<_> = symbols_arc
                 .iter()
                 .filter(|symbol| matches!(symbol.kind.as_str(), "fn" | "function" | "func" | "def"))
                 .map(|symbol| symbol.name.as_str())
                 .collect();
+            let js = is_js_ts_lang(file_lang);
             let aliases: Vec<_> = bindings
                 .aliases()
                 .filter(|(_, name)| bare_index.contains_key(*name))
-                .map(|(local, _)| regex::escape(local))
+                .map(|(local, _)| {
+                    let escaped = regex::escape(local);
+                    if js && local.contains('$') {
+                        // A dollar-prefixed or suffixed alias may have no regex
+                        // word boundary. The token scan below checks the full name.
+                        escaped
+                    } else {
+                        format!(r"\b{escaped}\b")
+                    }
+                })
                 .collect();
             let alias_re = if aliases.is_empty() {
                 None
             } else {
-                Regex::new(&format!(r"\b(?:{})\b", aliases.join("|"))).ok()
+                Regex::new(&aliases.join("|")).ok()
             };
-            // The ordinary outline intentionally omits local closures. Ask the call
-            // extractor only where the queried name is also a potential binding.
-            let local = if collect_owners
+            // Only local closures need an extra call graph. The outline already
+            // includes method name positions, even for signatures without bodies.
+            let rust = file_lang == Some(FileLang::Rust);
+            let possible_binding = (collect_owners || prefer_production)
                 && lines.iter().any(|line| {
-                    (line.contains("let ") || line.contains("const ") || line.contains("var "))
-                        && line.contains('=')
+                    let declaration = if rust {
+                        line.contains("let")
+                    } else {
+                        (line.contains("let ") || line.contains("const ") || line.contains("var "))
+                            && line.contains('=')
+                    };
+                    declaration
                         && (combined_re.is_match(line)
                             || alias_re.as_ref().is_some_and(|re| re.is_match(line)))
-                }) {
-                ast_analyzer
-                    .extract_call_graph(&wf.abs_path, &normalized)
-                    .map(|graph| {
-                        graph
-                            .functions
-                            .into_iter()
-                            .filter(|function| function.local_scope.is_some())
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default()
+                });
+            let relevant = |name: &str| bare_index.contains_key(bindings.original(name));
+            let mut methods = MethodDeclarations::default();
+            methods.index(&symbols_arc, &relevant);
+            let mut local = Vec::new();
+            if collect_owners
+                && possible_binding
+                && (!rust || normalized.contains('|'))
+                && let Some(graph) = ast_analyzer.extract_call_graph(&wf.abs_path, &normalized)
+            {
+                local = graph
+                    .functions
+                    .into_iter()
+                    .filter(|function| function.local_scope.is_some())
+                    .collect();
+            }
+            let rust_locals = if rust && possible_binding {
+                RustLocals::collect(&lines, &noise_by_line, relevant)
             } else {
-                Vec::new()
+                RustLocals::default()
             };
             let inline_test_ranges = if need_inline_test_symbols {
                 collect_rust_inline_test_ranges(&symbols_arc, &lines)
@@ -833,12 +742,18 @@ pub(crate) fn scan_callers_with_filter_and_cap(
                 Vec::new()
             };
             let mut file_hits: Vec<(usize, CallerHit)> = Vec::new();
-            let mut seen_hits: HashSet<(usize, usize)> = HashSet::new();
+            let mut seen_hits: HashMap<(usize, usize), usize> = HashMap::new();
             let mut push_hit = |target_idx: usize, line_num: usize, line: &str, kind: SiteKind| {
-                if !line_in_ranges(line_num, &inline_test_ranges)
+                if (!exclude_inline_tests || !line_in_ranges(line_num, &inline_test_ranges))
                     && !is_def_exclusion(&targets[target_idx], &wf.rel_path, line_num)
-                    && seen_hits.insert((target_idx, line_num))
                 {
+                    if let Some(&index) = seen_hits.get(&(target_idx, line_num)) {
+                        // An earlier import or value on this line cannot hide a later call.
+                        let hit = &mut file_hits[index].1;
+                        hit.kind = hit.kind.min(kind);
+                        return;
+                    }
+                    seen_hits.insert((target_idx, line_num), file_hits.len());
                     file_hits.push((
                         target_idx,
                         CallerHit {
@@ -853,9 +768,19 @@ pub(crate) fn scan_callers_with_filter_and_cap(
             };
 
             if has_primary {
-                for (idx, &line) in lines.iter().enumerate() {
+                let expired = |index: usize| {
+                    if index.is_multiple_of(256) && Instant::now() >= deadline {
+                        incomplete.store(true, Ordering::Relaxed);
+                        return true;
+                    }
+                    false
+                };
+                'scan_lines: for (idx, &line) in lines.iter().enumerate() {
+                    if expired(idx) {
+                        break;
+                    }
                     let line_num = idx + 1;
-                    if line_in_ranges(line_num, &inline_test_ranges)
+                    if (exclude_inline_tests && line_in_ranges(line_num, &inline_test_ranges))
                         || !(combined_re.is_match(line)
                             || alias_re.as_ref().is_some_and(|re| re.is_match(line)))
                     {
@@ -863,32 +788,47 @@ pub(crate) fn scan_callers_with_filter_and_cap(
                     }
                     let line_noise = noise_by_line.get(&line_num);
                     if let Some(ref re) = bare_re {
-                        for m in re
+                        // Regex word boundaries split JS names such as $link and
+                        // #link. Scan complete tokens on these candidate lines only.
+                        let (re, aliases) = if js && line.contains(['$', '#']) {
+                            static JS_NAMES: LazyLock<Regex> = LazyLock::new(|| {
+                                Regex::new(r"#?[\w$]+").expect("JS identifier pattern")
+                            });
+                            (&*JS_NAMES, None)
+                        } else {
+                            (re, alias_re.as_ref())
+                        };
+                        for (index, m) in re
                             .find_iter(line)
-                            .chain(alias_re.iter().flat_map(|re| re.find_iter(line)))
+                            .chain(aliases.into_iter().flat_map(|re| re.find_iter(line)))
+                            .enumerate()
                         {
-                            if !overlaps_noise(line_noise, m.start(), m.end())
-                                && let Some(&target_idx) =
-                                    bare_index.get(bindings.original(m.as_str()))
-                            {
+                            if index != 0 && expired(index) {
+                                break 'scan_lines;
+                            }
+                            if overlaps_noise(line_noise, m.start(), m.end()) {
+                                continue;
+                            }
+                            let prefix = line[..m.start()].trim_end();
+                            let name = if prefix.ends_with('.') || prefix.ends_with("::") {
+                                m.as_str()
+                            } else {
+                                bindings.original(m.as_str())
+                            };
+                            let Some(indices) = bare_index.get(name) else {
+                                continue;
+                            };
+                            for &target_idx in indices {
                                 let target = &targets[target_idx];
-                                if let Some(ref expected_owner) = target.qualified_owner
-                                    && is_qualified_match_rejected(
-                                        line,
-                                        m.start(),
-                                        m.end(),
-                                        expected_owner,
-                                        file_lang,
-                                    )
-                                {
-                                    continue;
-                                }
                                 let occurrence = Occurrence {
                                     source: &wf.rel_path,
                                     language: file_lang,
                                     bindings: &bindings,
                                     shadowed: &shadowed,
                                     local: &local,
+                                    rust_locals: &rust_locals,
+                                    symbols: &symbols_arc,
+                                    methods: &methods,
                                     line,
                                     number: line_num,
                                 };
@@ -908,7 +848,10 @@ pub(crate) fn scan_callers_with_filter_and_cap(
                         if !is_target_lang_compatible(&target.match_kind, file_lang) {
                             continue;
                         }
-                        for m in re.find_iter(line) {
+                        for (index, m) in re.find_iter(line).enumerate() {
+                            if index != 0 && expired(index) {
+                                break 'scan_lines;
+                            }
                             if overlaps_noise(line_noise, m.start(), m.end())
                                 || (matches!(target.match_kind, CallerMatchKind::PythonInit { .. })
                                     && is_python_class_def_at(line, m.start()))
@@ -922,7 +865,9 @@ pub(crate) fn scan_callers_with_filter_and_cap(
                 }
             }
 
-            if has_secondary {
+            if has_secondary && Instant::now() >= deadline {
+                incomplete.store(true, Ordering::Relaxed);
+            } else if has_secondary {
                 let scan_input = SecondaryScanInput {
                     raw_content: &raw_content,
                     lines: &lines,
@@ -951,14 +896,24 @@ pub(crate) fn scan_callers_with_filter_and_cap(
                 hit.priority = u8::from(!imports_target) + if is_import_line { 2 } else { 0 };
             }
 
-            Some(file_hits)
+            Some(FileHits {
+                hits: file_hits,
+                inline_tests: inline_test_ranges,
+            })
         })
         .collect();
 
-    let mut grouped: BTreeMap<usize, Vec<CallerHit>> = BTreeMap::new();
-    for hits in per_file_hits {
-        for (target_idx, hit) in hits {
-            grouped.entry(target_idx).or_default().push(hit);
+    let mut grouped: BTreeMap<usize, Vec<(bool, CallerHit)>> = BTreeMap::new();
+    for file in per_file_hits {
+        let sample = prefer_production
+            && file
+                .hits
+                .first()
+                .is_some_and(|(_, hit)| is_non_prod_caller_path(Path::new(&hit.rel_path)));
+        for (target_idx, hit) in file.hits {
+            let non_prod =
+                sample || (prefer_production && line_in_ranges(hit.line, &file.inline_tests));
+            grouped.entry(target_idx).or_default().push((non_prod, hit));
         }
     }
 
@@ -967,19 +922,36 @@ pub(crate) fn scan_callers_with_filter_and_cap(
         .enumerate()
         .map(|(idx, target)| {
             let mut hits = grouped.remove(&idx).unwrap_or_default();
-            hits.sort_by(|a, b| {
-                a.priority
-                    .cmp(&b.priority)
-                    .then_with(|| a.kind.cmp(&b.kind))
-                    .then_with(|| a.rel_path.cmp(&b.rel_path))
-                    .then_with(|| a.line.cmp(&b.line))
+            hits.sort_by(|(sample_a, a), (sample_b, b)| {
+                (
+                    a.priority >= 2,
+                    sample_a,
+                    a.priority,
+                    a.kind,
+                    &a.rel_path,
+                    a.line,
+                )
+                    .cmp(&(
+                        b.priority >= 2,
+                        sample_b,
+                        b.priority,
+                        b.kind,
+                        &b.rel_path,
+                        b.line,
+                    ))
             });
             let total_hits = hits.len();
-            hits.truncate(max_callers_per_symbol);
+            let total_use_hits = hits.iter().filter(|(_, hit)| hit.priority < 2).count();
+            let hits = hits
+                .into_iter()
+                .take(max_callers_per_symbol)
+                .map(|(_, hit)| hit)
+                .collect();
             CallerReport {
                 display_name: target.display_name.clone(),
                 hits,
                 total_hits,
+                total_use_hits,
             }
         })
         .collect();

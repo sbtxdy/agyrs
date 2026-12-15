@@ -355,7 +355,9 @@ fn build_base_tool_definitions() -> Vec<Value> {
         )
         .bool("raw_file", "Always export raw stdout path as FILE_<id> (pwsh: $env:FILE_<id>).")
         .str_len("name", 1, 64, "Display label.")
-        .nonempty("command", "Command text to execute.")
+        .nonempty("command", "Shell command.")
+        .nonempty("program", "Local .exe/.cmd/.bat by absolute path or PATH. Omit shell/login at both levels.")
+        .p("args", json!({"type":"array", "items":{"type":"string"}, "description":"Literal argv for program, [] if none."}))
         .p(
             "stdin",
             json!({ "type": "string", "maxLength": MAX_STDIN_BYTES, "description": "Per-item UTF-8 stdin (closed after write)." }),
@@ -388,12 +390,12 @@ fn build_base_tool_definitions() -> Vec<Value> {
             prop_arr(0, MAX_BATCH_COMMANDS - 1, node_id_item, "Require complete stdout by ID (nonzero OK); default: OUT_/FILE_ references in after/after_any. [] disables."),
         )
         .bool("finally", "Run after all ordinary nodes despite fail_fast; not on cancel, deadline or handoff. No after.")
-        .build_req(&["command"]);
+        .build();
     let batch_commands = json!({
         "type": "array",
         "minItems": 1,
         "maxItems": MAX_BATCH_COMMANDS,
-        "description": "Commands to run (optional DAG); item fields override defaults.",
+        "description": "Each item uses command or program + args. Item fields override defaults.",
         "items": batch_item,
     });
 
@@ -468,7 +470,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
             Obj::new()
                 .nonempty("job_id", "Target job ID.")
                 .nonempty("log_id", "Retained log ID.")
-                .bool("failure_context", "Bounded errors, source and rerun evidence. ID only.")
+                .bool("failure_context", "Error context. One ID, optional options.encoding.")
                 .stream()
                 .offsets()
                 .p("options", log_options_schema())

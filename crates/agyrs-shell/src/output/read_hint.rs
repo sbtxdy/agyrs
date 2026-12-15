@@ -118,16 +118,16 @@ fn channel_expansion_ratio(
     encoding_override: Option<StreamEncoding>,
 ) -> (u128, u128) {
     let sample = ch.memory_head_range(0, SAMPLE_SCAN_BYTES);
-    let effective_encoding = encoding_override.unwrap_or_else(|| ch.encoding());
-    if effective_encoding == StreamEncoding::Utf16Le {
+    let effective_encoding = ch.read_encoding(encoding_override);
+    if effective_encoding.is_utf16() {
         if sample.is_empty() {
             return (1, 1);
         }
-        let aligned = &sample[..complete_utf16_end(&sample)];
+        let aligned = &sample[..complete_utf16_end(&sample, effective_encoding)];
         if aligned.is_empty() {
             return (2, 1);
         }
-        let decoded = decode_bytes(aligned, StreamEncoding::Utf16Le, true);
+        let decoded = decode_bytes(aligned, effective_encoding, true);
         let base = aligned.len() as u128;
         let num = (estimated_json_content_bytes(&decoded) as u128) * ESCAPE_SAFETY_NUM;
         let den = base * ESCAPE_SAFETY_DEN;
@@ -532,7 +532,7 @@ mod tests {
         assert_eq!(ascii_page, 3072, "ASCII UTF-16LE should use full body cap");
         let raw_ascii = ascii.memory_head_range(0, ascii_page);
         let decoded_ascii = decode_bytes(
-            &raw_ascii[..complete_utf16_end(&raw_ascii)],
+            &raw_ascii[..complete_utf16_end(&raw_ascii, StreamEncoding::Utf16Le)],
             StreamEncoding::Utf16Le,
             true,
         );
@@ -550,7 +550,7 @@ mod tests {
         );
         let raw_cjk = cjk.memory_head_range(0, cjk_page);
         let decoded_cjk = decode_bytes(
-            &raw_cjk[..complete_utf16_end(&raw_cjk)],
+            &raw_cjk[..complete_utf16_end(&raw_cjk, StreamEncoding::Utf16Le)],
             StreamEncoding::Utf16Le,
             true,
         );
@@ -568,7 +568,7 @@ mod tests {
         );
         let raw_mixed = mixed.memory_head_range(0, mixed_page);
         let decoded_mixed = decode_bytes(
-            &raw_mixed[..complete_utf16_end(&raw_mixed)],
+            &raw_mixed[..complete_utf16_end(&raw_mixed, StreamEncoding::Utf16Le)],
             StreamEncoding::Utf16Le,
             true,
         );

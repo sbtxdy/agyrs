@@ -4,7 +4,7 @@
 //! Raw channel storage (`memory_head`, `TailRing`, disk spill) is never mutated,
 //! so callers requesting `strip_ansi: false` always observe exact lossless bytes.
 
-use crate::output::encoding::{StreamEncoding, starts_with_utf8_bom, starts_with_utf16_bom};
+use crate::output::encoding::{StreamEncoding, starts_with_utf8_bom};
 use encoding_rs::GB18030;
 use std::borrow::Cow;
 
@@ -18,7 +18,6 @@ const MIN_BINARY_CONTROL_PERCENT: usize = 20;
 pub struct BinaryStreamReport {
     pub nul_count: usize,
     pub control_count: usize,
-    pub utf16_bom_hint: bool,
 }
 
 /// Returns `true` when `text` contains at least one bare carriage return (`\r` not followed by `\n`).
@@ -101,37 +100,42 @@ fn is_valid_utf8_prefix(sample: &[u8], truncated_sample: bool) -> bool {
     }
 }
 
-fn is_valid_gb18030_prefix(sample: &[u8], truncated_sample: bool) -> bool {
-    // Trim up to 3 trailing bytes when the probe itself sliced a longer buffer so a split
-    // multi-byte GB18030 sequence at byte 8192 is not misread as a decoding error.
-    let end = if truncated_sample {
-        sample.len().saturating_sub(3)
-    } else {
-        sample.len()
-    };
-    let (_, had_errors) = GB18030.decode_without_bom_handling(&sample[..end]);
-    !had_errors
+fn is_valid_gb18030_prefix(mut sample: &[u8]) -> bool {
+    // Lookahead and live reads can both stop inside a two- or four-byte scalar.
+    // Validate all complete bytes without flushing a pending sequence at the cut.
+    let mut decoder = GB18030.new_decoder_without_bom_handling();
+    let mut scratch = [0; 1024];
+    loop {
+        let (result, read, _) =
+            decoder.decode_to_utf8_without_replacement(sample, &mut scratch, false);
+        match result {
+            encoding_rs::DecoderResult::InputEmpty => return true,
+            encoding_rs::DecoderResult::Malformed(..) => return false,
+            encoding_rs::DecoderResult::OutputFull => sample = &sample[read..],
+        }
+    }
 }
 
 /// Inspects a bounded prefix of `raw` bytes to detect binary/NUL stream pollution without
-/// misclassifying valid UTF-16LE (under `StreamEncoding::Utf16Le`), valid UTF-8 text with
+/// misclassifying BOM-tagged UTF-16, explicitly requested UTF-16LE, valid UTF-8 text with
 /// isolated NUL delimiters (e.g. `find -print0`, `git status -z`), or normal ANSI output.
 pub fn detect_binary_stream(raw: &[u8], encoding: StreamEncoding) -> Option<BinaryStreamReport> {
+    detect_binary_fragment(raw, encoding.resolve_bom(raw))
+}
+
+/// A seek or a later line must use the stream's decoder, even if it starts with BOM-like bytes.
+pub(super) fn detect_binary_fragment(
+    raw: &[u8],
+    encoding: StreamEncoding,
+) -> Option<BinaryStreamReport> {
     let truncated_sample = raw.len() > BINARY_PROBE_BYTES;
     let sample = &raw[..raw.len().min(BINARY_PROBE_BYTES)];
     if sample.is_empty() {
         return None;
     }
 
-    // Only explicit `StreamEncoding::Utf16Le` decodes UTF-16LE code units; `Auto` falls back
-    // to UTF-8/GB18030 and would emit literal `\0` bytes for UTF-16LE BOM payloads.
-    if encoding == StreamEncoding::Utf16Le {
-        let payload = if starts_with_utf16_bom(sample) {
-            &sample[2..]
-        } else {
-            sample
-        };
-        let nul_units = payload
+    if encoding.is_utf16() {
+        let nul_units = sample
             .as_chunks::<2>()
             .0
             .iter()
@@ -140,11 +144,9 @@ pub fn detect_binary_stream(raw: &[u8], encoding: StreamEncoding) -> Option<Bina
         return (nul_units > 0).then_some(BinaryStreamReport {
             nul_count: nul_units,
             control_count: 0,
-            utf16_bom_hint: false,
         });
     }
 
-    let utf16_bom_hint = encoding == StreamEncoding::Auto && starts_with_utf16_bom(sample);
     let mut nul_count = 0usize;
     let mut has_consecutive_nul = false;
     let mut prev_nul = false;
@@ -171,28 +173,21 @@ pub fn detect_binary_stream(raw: &[u8], encoding: StreamEncoding) -> Option<Bina
         return Some(BinaryStreamReport {
             nul_count,
             control_count,
-            utf16_bom_hint,
         });
     }
 
     if nul_count > 0 {
-        let valid_text = if utf16_bom_hint {
-            false
-        } else {
-            match encoding {
-                StreamEncoding::Auto => {
-                    is_valid_utf8_prefix(sample, truncated_sample)
-                        || is_valid_gb18030_prefix(sample, truncated_sample)
-                }
-                StreamEncoding::Gb18030 => is_valid_gb18030_prefix(sample, truncated_sample),
-                StreamEncoding::Utf16Le => unreachable!(),
+        let valid_text = match encoding {
+            StreamEncoding::Auto => {
+                is_valid_utf8_prefix(sample, truncated_sample) || is_valid_gb18030_prefix(sample)
             }
+            StreamEncoding::Gb18030 => is_valid_gb18030_prefix(sample),
+            StreamEncoding::Utf16Le | StreamEncoding::Utf16Be => unreachable!(),
         };
         if !valid_text {
             return Some(BinaryStreamReport {
                 nul_count,
                 control_count,
-                utf16_bom_hint,
             });
         }
     }
@@ -248,7 +243,6 @@ pub fn detect_binary_decoded_text(text: &str) -> Option<BinaryStreamReport> {
         Some(BinaryStreamReport {
             nul_count,
             control_count,
-            utf16_bom_hint: false,
         })
     } else {
         None
@@ -257,12 +251,6 @@ pub fn detect_binary_decoded_text(text: &str) -> Option<BinaryStreamReport> {
 
 /// Formats a compact single-line placeholder describing an omitted binary output stream.
 pub fn format_binary_placeholder(total_bytes: u64, report: BinaryStreamReport) -> String {
-    if report.utf16_bom_hint {
-        return format!(
-            "[binary output omitted: {total_bytes} bytes, detected UTF-16LE BOM under auto encoding ({} NUL byte(s)); raw stream retained — pass encoding: \"utf-16le\", inspect with strip_ansi: false, or redirect to a file]",
-            report.nul_count
-        );
-    }
     if report.nul_count > 0 {
         format!(
             "[binary output omitted: {total_bytes} bytes, detected {} NUL byte(s) in preview; raw stream retained — inspect with strip_ansi: false or redirect to a file]",
@@ -301,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn detect_binary_stream_catches_real_binary_and_utf16_auto_while_sparing_text_and_print0() {
+    fn detect_binary_stream_spares_bom_text_and_print0_but_rejects_nul_units() {
         assert!(
             detect_binary_stream(b"hello\x1b[31mred\x1b[0m\x07\n", StreamEncoding::Auto).is_none()
         );
@@ -321,13 +309,16 @@ mod tests {
         let rep_u16 = detect_binary_stream(&utf16_nul, StreamEncoding::Utf16Le).expect("utf16 nul");
         assert_eq!(rep_u16.nul_count, 1);
 
-        // UTF-16LE BOM under `Auto` MUST be caught and hint `encoding: "utf-16le"`
-        // because `Auto` does not decode UTF-16LE and would leak literal NUL bytes.
-        let rep_auto_u16 =
-            detect_binary_stream(&utf16_ok, StreamEncoding::Auto).expect("auto utf16 bom");
-        assert!(rep_auto_u16.utf16_bom_hint);
-        let hint_msg = format_binary_placeholder(utf16_ok.len() as u64, rep_auto_u16);
-        assert!(hint_msg.contains("utf-16le"), "{hint_msg}");
+        assert!(detect_binary_stream(&utf16_ok, StreamEncoding::Auto).is_none());
+        let utf16_be = [0xFE, 0xFF, 0x00, b'A', 0x00, b'\n'];
+        assert!(detect_binary_stream(&utf16_be, StreamEncoding::Auto).is_none());
+        for bytes in [utf16_nul, [0xFE, 0xFF, 0, b'A', 0, 0]] {
+            let report = detect_binary_stream(&bytes, StreamEncoding::Auto).expect("NUL unit");
+            assert_eq!(report.nul_count, 1);
+            let hint = format_binary_placeholder(bytes.len() as u64, report);
+            assert!(hint.contains("binary output omitted"));
+            assert!(!hint.contains("utf-16le"));
+        }
 
         // PNG-like binary stream triggers.
         let bin = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";

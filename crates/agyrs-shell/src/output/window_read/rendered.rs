@@ -3,10 +3,12 @@
 use super::WindowPage;
 use crate::output::ansi::{AnsiState, strip_ansi_streaming};
 use crate::output::channel::OutputChannel;
-use crate::output::encoding::{bytes_through_text_with_fallback, decode_bytes_with_fallback};
-use crate::output::line_scan::{MAX_RAW_LINE_BYTES, RawReader, newline_backward, newline_forward};
+use crate::output::encoding::{
+    StreamEncoding, bytes_through_text_with_fallback, decode_bytes_with_fallback,
+};
+use crate::output::line_scan::{MAX_RAW_LINE_BYTES, RawReader};
 use crate::output::log_lines_fast::DecodeSpec;
-use crate::output::sanitize::{detect_binary_decoded_text, detect_binary_stream};
+use crate::output::sanitize::{detect_binary_decoded_text, detect_binary_fragment};
 use crate::output::terminal_line::{
     clip_head_utf8_end, has_terminal_cursor_control, render_terminal_line_streaming,
 };
@@ -16,7 +18,7 @@ fn finish_line(
     channel: &OutputChannel,
     page: &WindowPage,
     fragment: &[u8],
-    wide: bool,
+    encoding: StreamEncoding,
 ) -> Option<Vec<u8>> {
     let mut reader = RawReader::new(channel);
     let mut pos = page.next_offset;
@@ -29,8 +31,8 @@ fn finish_line(
         if want == 0 || reader.read_slice(pos, &mut buf[..want]) != want {
             return None;
         }
-        if let Some(lf) = newline_forward(&buf[..want], 0, wide) {
-            line.extend_from_slice(&buf[..lf + if wide { 2 } else { 1 }]);
+        if let Some(lf) = encoding.newline_forward(&buf[..want], 0) {
+            line.extend_from_slice(&buf[..lf + encoding.unit_bytes()]);
             return Some(line);
         }
         line.extend_from_slice(&buf[..want]);
@@ -48,19 +50,16 @@ pub(super) fn render_page(
     limit: usize,
     visible_offset: usize,
 ) -> bool {
-    let DecodeSpec {
-        encoding,
-        fallback,
-        wide,
-    } = spec;
-    let unit = if wide { 2 } else { 1 };
+    let DecodeSpec { encoding, fallback } = spec;
+    let unit = encoding.unit_bytes();
     let mut split_crlf = false;
     if page.next_offset < page.readable_bytes && !page.text.ends_with('\n') {
-        let start =
-            newline_backward(&raw, raw.len().saturating_sub(unit), wide).map_or(0, |lf| lf + unit);
+        let start = encoding
+            .newline_backward(&raw, raw.len().saturating_sub(unit))
+            .map_or(0, |lf| lf + unit);
         let fragment = &raw[start..];
-        if let Some(line) = finish_line(channel, page, fragment, wide)
-            && detect_binary_stream(&line, encoding).is_none()
+        if let Some(line) = finish_line(channel, page, fragment, encoding)
+            && detect_binary_fragment(&line, encoding).is_none()
         {
             let decoded = decode_bytes_with_fallback(
                 &line,
@@ -90,7 +89,9 @@ pub(super) fn render_page(
         if remaining == 0 {
             break;
         }
-        let end = newline_forward(&raw, start, wide).map_or(raw.len(), |lf| lf + unit);
+        let end = encoding
+            .newline_forward(&raw, start)
+            .map_or(raw.len(), |lf| lf + unit);
         if split_crlf && end == raw.len() {
             output.push_str(&strip_ansi_streaming(line, &mut state));
             start = end;

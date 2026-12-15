@@ -12,8 +12,8 @@ use agyrs_analyze::{
     run_diff_impact, run_pack_context, run_repo_map, run_symbol_refs,
 };
 use agyrs_core::limits::{
-    DEFAULT_OUTLINE_MIN_MAX_CHARS, DEFAULT_SEARCH_MIN_MAX_CHARS, MCP_CALL_BUDGET_SEC,
-    compute_default_max_chars, resolve_inline_max_bytes,
+    DEFAULT_OUTLINE_MIN_MAX_CHARS, DEFAULT_SEARCH_MIN_MAX_CHARS, HostKind, HostProfile,
+    MCP_CALL_BUDGET_SEC, compute_default_max_chars, resolve_inline_max_bytes,
 };
 use agyrs_core::paths::resolve_tool_cwd;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
@@ -22,9 +22,9 @@ use agyrs_outline::{
     MAX_SYMBOLS_FILTER, TreeSitterAstAnalyzer, run_quick_outline_with_budget,
 };
 use agyrs_search::{
-    DEFAULT_MAX_RESULTS, MAX_CONTEXT_LINES, MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS,
-    MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS,
-    run_batch_search_with_cancel,
+    DEFAULT_FUZZY_MAX_RESULTS, DEFAULT_MAX_RESULTS, MAX_CONTEXT_LINES, MAX_MAX_DEPTH,
+    MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS, MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS,
+    MIN_MAX_RESULTS, run_batch_search_with_cancel,
 };
 use serde_json::{Map, Value, json};
 use std::collections::HashSet;
@@ -621,7 +621,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         compute_default_max_chars(inline_max_bytes, DEFAULT_SEARCH_MIN_MAX_CHARS);
     let query_props = json!({
         "type": s_enum(&["text", "regex", "glob", "git", "fuzzy", "symbol", "ast"], "fuzzy: paths; symbol: name, path and doc terms."),
-        "language": s_str("Required for ast ($X): rs/js/ts/tsx/py."),
+        "language": s_str("ast ($X, $_, $$$ARGS): rs/js/ts/tsx/py/go/c/cpp/cs/ps1/java/bash."),
         "pattern": s_str("Pattern, terms, or read-only git args."),
         "path": s_str("File or directory."),
         "glob": s_str("Glob; !dir/ excludes."),
@@ -633,7 +633,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "sort_by": s_enum(&["path", "mtime"], "Default path."),
         "case_sensitive": s_bool("Text/regex true; glob false."),
         "context_lines": s_int(0, None, format!("Context lines (default 0, max {MAX_CONTEXT_LINES}).")),
-        "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), "Per query; default 40."),
+        "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), format!("Default {DEFAULT_MAX_RESULTS}, fuzzy {DEFAULT_FUZZY_MAX_RESULTS}.")),
         "max_line_chars": s_int(MIN_MAX_LINE_CHARS, Some(MAX_MAX_LINE_CHARS), "Default 240."),
         "include_ignored": s_bool("Include gitignored and hidden files."),
         "with_stats": s_bool("Include line/size stats for glob."),
@@ -650,7 +650,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "name": "batch_search",
         "title": "Batch search",
         "description": format!(
-            "Run 1-20 parallel searches. Use queries[].output_mode and max_depth for wide scans; defaults max_results={DEFAULT_MAX_RESULTS}, max_chars={default_search_max_chars}/{inline_max_bytes}B."
+            "Run 1-20 parallel searches. Use queries[].output_mode and max_depth for wide scans. Default max_chars={default_search_max_chars}/{inline_max_bytes}B."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
@@ -835,6 +835,42 @@ pub fn register_default_tools(
     plugin_root: Option<PathBuf>,
 ) -> Vec<RegisteredTool> {
     register_tools_with_mode(filter, false, plugin_root)
+}
+
+impl RegisteredTool {
+    /// Rebuild only catalog definitions with their original execution and handoff capabilities.
+    /// A caller may register its own definition under a built-in name.
+    pub(crate) fn definition_for(&self, registered: HostProfile, host: HostProfile) -> Value {
+        let before = registered.for_tool(&self.name).inline_max_bytes;
+        let effective = host.for_tool(&self.name);
+        let after = effective.inline_max_bytes;
+        if let Some(spec) = TOOL_SPECS.iter().find(|spec| spec.name == self.name) {
+            let properties = &self.definition["inputSchema"]["properties"];
+            let build = |limit| {
+                spec.build_definition_with_capabilities(
+                    limit,
+                    properties.get("verify").is_some(),
+                    properties.get("verify_foreground_wait_ms").is_some(),
+                )
+            };
+            if self.definition == build(before) {
+                let mut definition = if before != after {
+                    build(after)
+                } else {
+                    self.definition.clone()
+                };
+                if effective.kind != HostKind::Generic {
+                    crate::schema::apply_tool_metadata(&mut definition, false, effective);
+                }
+                return definition;
+            }
+        }
+        let mut definition = self.definition.clone();
+        if effective.kind == HostKind::Antigravity {
+            crate::schema::apply_tool_metadata(&mut definition, false, effective);
+        }
+        definition
+    }
 }
 
 pub fn register_tools_with_mode(
@@ -1231,5 +1267,31 @@ mod tests {
         assert!(!crate::protocol::is_file_write_tool("checkpoint"));
         assert!(!crate::protocol::is_file_write_tool("batch_search"));
         assert!(!crate::protocol::is_file_write_tool("unknown_tool"));
+    }
+
+    #[test]
+    fn definition_for_sets_codex_max_result_metadata_and_strips_antigravity_hints() {
+        let tools = register_tools_with_mode(None, false, None);
+        let read_slices = tools
+            .iter()
+            .find(|tool| tool.name == "read_slices")
+            .expect("read_slices tool");
+        let registered = HostProfile::resolve("");
+        let codex = HostProfile {
+            kind: HostKind::Codex,
+            inline_max_bytes: 16_384,
+        };
+        let agy = HostProfile {
+            kind: HostKind::Antigravity,
+            inline_max_bytes: agyrs_core::limits::ANTIGRAVITY_INLINE_MAX_BYTES,
+        };
+
+        let codex_def = read_slices.definition_for(registered, codex);
+        assert_eq!(
+            codex_def["_meta"]["anthropic/maxResultSizeChars"],
+            json!(codex.for_tool("read_slices").inline_max_bytes)
+        );
+        let agy_def = read_slices.definition_for(registered, agy);
+        assert!(agy_def.get("_meta").is_none(), "{agy_def}");
     }
 }

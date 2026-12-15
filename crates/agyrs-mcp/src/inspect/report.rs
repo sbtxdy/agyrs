@@ -4,12 +4,12 @@ use agyrs_analyze::inspection::SiteKind;
 use agyrs_core::OutlineSymbol;
 use agyrs_core::budget::fit_sections;
 use agyrs_core::encoding::normalize_crlf_cow;
-use agyrs_core::lang::{detect_file_lang, symbol_name_eq};
+use agyrs_core::lang::{FileLang, detect_file_lang, symbol_name_eq};
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::rev::content_rev;
 use agyrs_lsp::{InspectionSite, LspError, LspInspection};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 struct Definition {
@@ -166,27 +166,31 @@ impl Context {
         })
     }
 
+    // Cheap lexical ranking only. The canonical root check still precedes every read.
+    fn sample_path(&self, path: &Path) -> bool {
+        let relative = self
+            .roots
+            .iter()
+            .find_map(|root| path.strip_prefix(root).ok())
+            .unwrap_or(path);
+        inspection::is_non_prod_caller_path(relative)
+    }
+
     fn callers(
         &self,
         target: &Target,
         definition: Option<&Definition>,
-        references: Option<Vec<InspectionSite>>,
+        references: Option<&[InspectionSite]>,
     ) -> Result<String, String> {
         let max_sites = self.limit.saturating_mul(10).min(500);
-        enum Evidence {
-            Semantic(InspectionSite),
+        enum Evidence<'a> {
+            Semantic(&'a InspectionSite),
             Static(SiteKind, String),
         }
-        let mut by_file = BTreeMap::<PathBuf, Vec<(usize, Evidence)>>::new();
+        let mut by_file = BTreeMap::<(bool, PathBuf), Vec<(usize, Evidence<'_>)>>::new();
         let mut partial;
         let label = if let Some(sites) = references {
             partial = sites.len() > max_sites;
-            for site in sites.into_iter().take(max_sites) {
-                by_file
-                    .entry(site.path.clone())
-                    .or_default()
-                    .push((site.line, Evidence::Semantic(site)));
-            }
             "[semantic] refs + [static] grouping"
         } else {
             let Some(def) = definition else {
@@ -206,29 +210,68 @@ impl Context {
             partial = truncated;
             for site in sites {
                 by_file
-                    .entry(site.path)
+                    .entry((self.sample_path(&site.path), site.path))
                     .or_default()
                     .push((site.line, Evidence::Static(site.kind, site.snippet)));
             }
             "[static]"
         };
 
-        let mut callers = BTreeMap::<(SiteKind, String, usize, String), BTreeSet<usize>>::new();
-        for (path, hits) in by_file {
+        let mut callers =
+            BTreeMap::<(bool, SiteKind, String, usize, String), BTreeSet<usize>>::new();
+        let mut remaining = max_sites;
+        // LSP sites are sorted by path. Borrow one group at a time, visiting
+        // sample paths last. Only classified sites consume the production cap.
+        let semantic_files = [false, true].into_iter().flat_map(|sample| {
+            references
+                .unwrap_or_default()
+                .chunk_by(|a, b| a.path == b.path)
+                .map(move |group| (sample, group[0].path.as_path(), group, Vec::new()))
+        });
+        let static_files = by_file
+            .iter_mut()
+            .map(|((sample, path), hits)| (*sample, path.as_path(), &[][..], std::mem::take(hits)));
+        let mut deferred = Vec::new();
+        for (sample, path, group, hits) in semantic_files.chain(static_files) {
+            if remaining == 0 || (sample && deferred.len() >= remaining) {
+                break;
+            }
             self.check()?;
-            if self.root(&path).is_err() {
+            if !group.is_empty() && self.sample_path(path) != sample {
+                continue;
+            }
+            if self.root(path).is_err() {
                 partial = true;
                 continue;
             }
-            let Ok(source) = read_text_for_lsp(&path) else {
+            let Ok(source) = read_text_for_lsp(path) else {
                 partial = true;
                 continue;
             };
-            let symbols = self.analyzer.extract_symbols_from_str(&path, &source);
-            let masked = masked_source(&path, &source);
+            let symbols = self.analyzer.extract_symbols_from_str(path, &source);
+            let masked = std::cell::LazyCell::new(|| masked_source(path, &source));
             let lines: Vec<_> = source.lines().collect();
-            let rel = display_rel_path(&self.cwd, &path);
-            for (line, site) in hits {
+            let rel = display_rel_path(&self.cwd, path);
+            let inline_tests = if !sample && detect_file_lang(path) == Some(FileLang::Rust) {
+                inspection::collect_rust_inline_test_ranges(&symbols, &lines)
+            } else {
+                Vec::new()
+            };
+            let semantic = group
+                .iter()
+                .map(|site| (site.line, Evidence::Semantic(site)));
+            for (index, (line, site)) in semantic.chain(hits).enumerate() {
+                if index.is_multiple_of(256) {
+                    self.check()?;
+                }
+                // The Rust walker emits disjoint ranges in source order.
+                let next = inline_tests.partition_point(|&(_, end)| end < line);
+                let inline = inline_tests
+                    .get(next)
+                    .is_some_and(|&(start, _)| start <= line);
+                if inline && deferred.len() >= remaining {
+                    continue;
+                }
                 let Some(code) = masked.get(line.saturating_sub(1)) else {
                     partial = true;
                     continue;
@@ -260,19 +303,28 @@ impl Context {
                     .map_or((line, "<module>"), |sym| {
                         (sym.decl_line_or_start(), sym.name.as_str())
                     });
-                callers
-                    .entry((kind, rel.clone(), start, name.to_string()))
-                    .or_default()
-                    .insert(line);
+                let key = (sample || inline, kind, rel.clone(), start, name.to_string());
+                if inline {
+                    deferred.push((key, line));
+                } else {
+                    callers.entry(key).or_default().insert(line);
+                    remaining -= 1;
+                    if remaining == 0 || (sample && deferred.len() >= remaining) {
+                        break;
+                    }
+                }
             }
+        }
+        for (key, line) in deferred.into_iter().take(remaining) {
+            callers.entry(key).or_default().insert(line);
         }
         partial |= callers.len() > self.limit;
         let direct = callers
             .keys()
-            .filter(|(kind, ..)| *kind == SiteKind::Direct)
+            .filter(|(_, kind, ..)| *kind == SiteKind::Direct)
             .count();
         let mut section = format!("{label} Callers (direct calls): {direct}");
-        for ((kind, path, line, name), lines) in callers.into_iter().take(self.limit) {
+        for ((_, kind, path, line, name), lines) in callers.into_iter().take(self.limit) {
             let locations = lines
                 .into_iter()
                 .map(|line| line.to_string())
@@ -392,7 +444,7 @@ impl Context {
         let definition = self.definition(&target, &definitions);
         let def = definition.as_ref().ok();
         let callers = self
-            .callers(&target, def, references)
+            .callers(&target, def, references.as_deref())
             .unwrap_or_else(|err| format!("[partial] Callers unavailable: {err}"));
         let tests = self.tests(def)?;
         if read_text_for_lsp(&target.path)? != target.source {

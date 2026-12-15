@@ -2,6 +2,7 @@
 //! and byte-offset-to-char-index mapping primitives for `log_lines` and `text_wait`.
 
 use crate::output::channel::OutputChannel;
+use crate::output::encoding::StreamEncoding;
 use crate::output::spill::SpillReader;
 use crate::shared::limits::MAX_REGEX_LINE;
 
@@ -118,45 +119,41 @@ impl<'a> RawReader<'a> {
     }
 }
 
-/// Find the next LF byte (or aligned UTF-16LE `[0x0A, 0x00]`) at or after `pos`.
-pub fn newline_forward(bytes: &[u8], pos: usize, wide: bool) -> Option<usize> {
-    if !wide {
-        return memchr::memchr(b'\n', &bytes[pos..]).map(|r| pos + r);
+impl StreamEncoding {
+    pub(crate) fn unit_bytes(self) -> usize {
+        if self.is_utf16() { 2 } else { 1 }
     }
-    let start = pos - (pos % 2);
-    let mut scan = start;
-    while scan + 1 < bytes.len() {
-        let rel = memchr::memchr(b'\n', &bytes[scan..])?;
-        let idx = scan + rel;
-        if idx.is_multiple_of(2) && idx + 1 < bytes.len() && bytes[idx + 1] == 0 {
-            return Some(idx);
-        }
-        scan = idx + 1;
-    }
-    None
-}
 
-/// Find the nearest LF byte (or aligned UTF-16LE `[0x0A, 0x00]`) at or before `pos`.
-pub fn newline_backward(bytes: &[u8], pos: usize, wide: bool) -> Option<usize> {
-    if bytes.is_empty() {
-        return None;
-    }
-    if !wide {
-        let end = (pos + 1).min(bytes.len());
-        return memchr::memrchr(b'\n', &bytes[..end]);
-    }
-    if bytes.len() < 2 {
-        return None;
-    }
-    let mut end = ((pos - (pos % 2)).min(bytes.len().saturating_sub(2))) + 1;
-    while end > 0 {
-        let idx = memchr::memrchr(b'\n', &bytes[..end])?;
-        if idx % 2 == 0 && idx + 1 < bytes.len() && bytes[idx + 1] == 0 {
-            return Some(idx);
+    pub(crate) fn is_newline(self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Utf16Le => bytes == [b'\n', 0],
+            Self::Utf16Be => bytes == [0, b'\n'],
+            _ => bytes == b"\n",
         }
-        end = idx;
     }
-    None
+
+    /// Return the first byte of the code unit, including for big-endian LF.
+    pub(crate) fn newline_forward(self, bytes: &[u8], pos: usize) -> Option<usize> {
+        if !self.is_utf16() {
+            return memchr::memchr(b'\n', &bytes[pos..]).map(|r| pos + r);
+        }
+        let start = pos - pos % 2;
+        memchr::memchr_iter(b'\n', &bytes[start..]).find_map(|i| {
+            let unit = start + i - i % 2;
+            self.is_newline(bytes.get(unit..unit + 2)?).then_some(unit)
+        })
+    }
+
+    pub(super) fn newline_backward(self, bytes: &[u8], pos: usize) -> Option<usize> {
+        if !self.is_utf16() {
+            return memchr::memrchr(b'\n', &bytes[..pos.saturating_add(1).min(bytes.len())]);
+        }
+        let end = (pos - pos % 2).saturating_add(2).min(bytes.len());
+        memchr::memrchr_iter(b'\n', &bytes[..end]).find_map(|i| {
+            let unit = i - i % 2;
+            self.is_newline(bytes.get(unit..unit + 2)?).then_some(unit)
+        })
+    }
 }
 
 /// Strip a trailing `\n` and optional preceding `\r` from a decoded line.
@@ -167,13 +164,13 @@ pub fn strip_line_ending(s: &str) -> &str {
 
 /// Rewind `offset` back to the start of its enclosing line within `4 * MAX_REGEX_LINE + 8` bytes.
 /// Returns `(line_start, scan_cursor, skipping_overlong_line)`.
-pub fn rewind_to_line_start(
+pub(crate) fn rewind_to_line_start(
     reader: &mut RawReader<'_>,
     offset: u64,
-    wide: bool,
+    encoding: StreamEncoding,
 ) -> (u64, u64, bool) {
-    let unit = if wide { 2u64 } else { 1u64 };
-    let aligned = offset - if wide { offset % 2 } else { 0 };
+    let unit = encoding.unit_bytes() as u64;
+    let aligned = offset - offset % unit;
     let floor = aligned.saturating_sub(MAX_RAW_LINE_BYTES as u64);
     let mut end = aligned;
     let mut raw = Vec::new();
@@ -184,7 +181,7 @@ pub fn rewind_to_line_start(
             return (aligned, aligned, false);
         }
         if raw.len() >= unit as usize
-            && let Some(lf) = newline_backward(&raw, raw.len() - unit as usize, wide)
+            && let Some(lf) = encoding.newline_backward(&raw, raw.len() - unit as usize)
         {
             let line_start = begin + lf as u64 + unit;
             return (line_start, line_start, false);

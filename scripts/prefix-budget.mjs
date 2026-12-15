@@ -6,13 +6,14 @@
  * 1. Rule templates stay under Antigravity's 24,000 B cap and tight Turn-0 budgets.
  * 2. Skill frontmatters stay compact (injected into Turn-0 system prompt across hosts).
  * 3. Two cold MCP handshakes yield byte-identical canonical `tools/list` SHA-256 and zero stderr.
- * 4. Two cold subagent/stable-prefix `session-start` runs yield byte-identical SHA-256 without Git,
- *    and main-session `session-start` payloads emit valid Antigravity `injectSteps` with static-first order.
+ * 4. Each host's own SessionStart hook emits deterministic subagent context without Git
+ *    and a static-first main-session snapshot in the host's native envelope.
  * 5. Combined Turn-0 prefix budget stays strictly bounded.
  */
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -176,12 +177,13 @@ function coldMcpToolsList(binPath, profile, env) {
   };
 }
 
-function runSessionStart(binPath, payloadObj, baseEnv) {
+function runSessionStart(binPath, host, payloadObj, baseEnv) {
   const env = withWindowsEnvOverrides(baseEnv, {
     AGYRS_STABLE_PREFIX_ONLY: null,
     AGY_SUBAGENT: null,
   });
-  const res = spawnSync(binPath, ["session-start"], {
+  const args = host === "codex" ? ["hook-codex", "SessionStart"] : ["session-start"];
+  const res = spawnSync(binPath, args, {
     cwd: ROOT,
     input: JSON.stringify(payloadObj),
     encoding: "utf8",
@@ -199,38 +201,63 @@ function runSessionStart(binPath, payloadObj, baseEnv) {
   } catch (e) {
     throw new Error(`session-start emitted invalid JSON: ${e.message} (raw=${stdout.slice(0, 300)})`);
   }
-  return { raw: stdout, parsed, stderr };
+  let context;
+  if (host === "codex") {
+    const output = parsed.hookSpecificOutput;
+    if (output?.hookEventName !== "SessionStart" || typeof output.additionalContext !== "string") {
+      throw new Error("Invalid hook-codex SessionStart response");
+    }
+    context = output.additionalContext;
+  } else {
+    context = parsed.injectSteps.map(step => step?.systemMessage?.systemMessage).filter(Boolean).join("\n");
+  }
+  return { raw: stdout, context, stderr };
 }
 
-function measureMcp(binPath, profile, env, failures) {
+function measureMcp(binPath, profile, env, failures, observation) {
   const first = coldMcpToolsList(binPath, profile, env);
   const second = coldMcpToolsList(binPath, profile, env);
   const deterministic = first.canonical === second.canonical && first.instructions === second.instructions;
   const cleanStderr = !first.stderr && !second.stderr;
   if (!deterministic) failures.push("MCP instructions or tools/list changed between cold starts");
   if (!cleanStderr) failures.push(`MCP handshake polluted stderr: ${first.stderr || second.stderr}`);
-  const eagerTools = [];
-  let eagerBytes = 0;
-  let allBytes = 0;
-  for (const tool of first.tools) {
-    const bytes = Buffer.byteLength(JSON.stringify(tool));
-    allBytes += bytes;
-    if (tool?._meta?.["anthropic/alwaysLoad"] === true) {
-      eagerBytes += bytes;
-      eagerTools.push(tool.name);
-    }
+  const toolsListSha256 = sha256(first.canonical);
+  const allBytes = first.tools.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool)), 0);
+  // Antigravity consumes registration settings. Codex receives MCP loading hints.
+  const antigravity = profile.host === "antigravity";
+  const registration = antigravity
+    ? JSON.parse(fs.readFileSync(path.join(ROOT, "plugin/mcp_config.template.json"), "utf8")).mcpServers.agyrs.tools
+    : null;
+  if (antigravity && first.tools.some(tool => Object.keys(tool._meta ?? {}).some(key => key.startsWith("anthropic/")))) {
+    failures.push("Antigravity tools/list contains unused anthropic metadata");
   }
+  const marked = first.tools.filter(tool => antigravity
+    ? registration[tool.name]?.eager === true
+    : tool._meta?.["anthropic/alwaysLoad"] === true);
+  const eagerTools = marked.map(tool => tool.name);
+  const eagerBytes = marked.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool)), 0);
   if ([...eagerTools].sort().join() !== profile.eager.join()) {
     failures.push(`Expected eager MCP tools [${profile.eager}], got [${eagerTools}]`);
   }
   if (eagerBytes > LIMITS.eagerToolsSchemaBytes) {
     failures.push(`Eager tools schema is ${eagerBytes} B (limit ${LIMITS.eagerToolsSchemaBytes} B)`);
   }
+  // A tools/list handshake cannot reveal which schemas the host injected at turn zero.
+  if (observation !== undefined) {
+    if (observation?.toolsListSha256 !== toolsListSha256 || !Number.isSafeInteger(observation.schemaBytes) ||
+        observation.schemaBytes < 0 || typeof observation.source !== "string" || !observation.source.trim()) {
+      throw new Error("Invalid host measurement or stale toolsListSha256");
+    }
+    if (observation.schemaBytes > LIMITS.eagerToolsSchemaBytes) {
+      failures.push(`Host loaded ${observation.schemaBytes} B of tool schemas (limit ${LIMITS.eagerToolsSchemaBytes} B)`);
+    }
+  }
   return {
     bin: path.relative(ROOT, binPath).split(path.sep).join("/"),
     toolCount: first.tools.length, eagerTools, eagerBytes, allBytes,
     instructionsBytes: Buffer.byteLength(first.instructions),
-    toolsListSha256: sha256(first.canonical), deterministic, cleanStderr,
+    hostMeasuredBytes: observation?.schemaBytes ?? null, hostSource: observation?.source ?? null,
+    toolsListSha256, deterministic, cleanStderr,
   };
 }
 
@@ -274,16 +301,14 @@ function measureSkills(binPath, profile, env, failures, warnings) {
 function measureSnapshot(binPath, host, env, failures) {
   const main = host === "codex" ? { cwd: ROOT, hook_event_name: "SessionStart" } : { workspacePaths: [ROOT] };
   const stable = { ...main, parent_session_id: "prefix-gate-parent" };
-  const first = runSessionStart(binPath, stable, env);
-  const second = runSessionStart(binPath, stable, env);
-  const full = runSessionStart(binPath, main, env);
+  const first = runSessionStart(binPath, host, stable, env);
+  const second = runSessionStart(binPath, host, stable, env);
+  const full = runSessionStart(binPath, host, main, env);
   const deterministic = first.raw === second.raw;
   if (!deterministic) failures.push("Non-deterministic subagent SessionStart snapshot");
   const stderr = first.stderr || second.stderr || full.stderr;
   if (stderr) failures.push(`session-start polluted stderr: ${stderr}`);
-  const context = payload => (payload.parsed?.injectSteps || [])
-    .map(step => step?.systemMessage?.systemMessage).filter(Boolean).join("\n");
-  const stableText = context(first);
+  const stableText = first.context;
   if (!stableText.includes("Project:") || !stableText.includes("Layout (2 levels):")) {
     failures.push("Subagent SessionStart snapshot missing static Project/Layout sections");
   }
@@ -292,25 +317,27 @@ function measureSnapshot(binPath, host, env, failures) {
   if (stableBytes > LIMITS.snapshotPayloadBytes) {
     failures.push(`SessionStart snapshot text is ${stableBytes} B (limit ${LIMITS.snapshotPayloadBytes} B)`);
   }
-  const mainText = context(full);
+  const mainText = full.context;
   const project = mainText.indexOf("Project:");
   const layout = mainText.indexOf("Layout (2 levels):");
   const git = mainText.indexOf("Git: branch");
   const staticBeforeGitOk = project >= 0 && layout > project && (git < 0 || git > layout);
-  if (!staticBeforeGitOk) failures.push("Expected Project then Layout before Git in main SessionStart injectSteps");
-  return { stableBytes, stableSha256: sha256(first.raw), deterministic, staticBeforeGitOk };
+  if (!staticBeforeGitOk) failures.push("Expected Project then Layout before Git in main SessionStart context");
+  const hook = host === "codex" ? "hook-codex SessionStart" : "session-start";
+  return { hook, stableBytes, stableSha256: sha256(first.raw), deterministic, staticBeforeGitOk };
 }
 
-function measureProfile(binPath, profile, rules, failures, warnings) {
-  const env = profileEnv(profile);
-  const mcp = measureMcp(binPath, profile, env, failures);
+function measureProfile(binPath, profile, rules, failures, warnings, state, observation) {
+  const env = withWindowsEnvOverrides(profileEnv(profile), { AGYRS_PLUGIN_DATA: state, AGYRS_IPC_DIR: state });
+  const mcp = measureMcp(binPath, profile, env, failures, observation);
   const skills = measureSkills(binPath, profile, env, failures, warnings);
   const sessionStart = measureSnapshot(binPath, profile.host, env, failures);
   const ruleBytes = profile.rules ? rules[profile.rules].bytes : 0;
-  const totalBytes = ruleBytes + skills.frontmatterBytes + mcp.eagerBytes + mcp.instructionsBytes + sessionStart.stableBytes;
+  const budgetedSchemaBytes = Math.max(mcp.eagerBytes, mcp.hostMeasuredBytes ?? 0);
+  const totalBytes = ruleBytes + skills.frontmatterBytes + budgetedSchemaBytes + mcp.instructionsBytes + sessionStart.stableBytes;
   const turn0Summary = {
     ruleBytes, skillFrontmatterBytes: skills.frontmatterBytes, eagerToolsBytes: mcp.eagerBytes,
-    instructionsBytes: mcp.instructionsBytes, stableSnapshotBytes: sessionStart.stableBytes,
+    budgetedSchemaBytes, instructionsBytes: mcp.instructionsBytes, stableSnapshotBytes: sessionStart.stableBytes,
     totalBytes, approxTokens: approxTokens(totalBytes), limitBytes: LIMITS.turn0TotalBytes,
   };
   if (totalBytes > LIMITS.turn0TotalBytes) {
@@ -323,26 +350,35 @@ function parseCliArgs(argv) {
   let bin = null;
   let staticOnly = false;
   let jsonOut = false;
+  let measurements = {};
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--static-only") {
       staticOnly = true;
     } else if (arg === "--json") {
       jsonOut = true;
+    } else if (arg === "--host-measurements" && i + 1 < argv.length) {
+      measurements = JSON.parse(fs.readFileSync(argv[++i], "utf8"));
+      const profiles = budgetProfiles().map(profile => profile.name);
+      if (!measurements || typeof measurements !== "object" || Array.isArray(measurements) ||
+          Object.keys(measurements).some(name => !profiles.includes(name))) {
+        throw new Error("Expected host measurements keyed by budget profile");
+      }
     } else if (arg === "--bin" && i + 1 < argv.length) {
       bin = argv[i + 1];
       i += 1;
     } else if (arg.startsWith("--bin=")) {
       bin = arg.slice("--bin=".length);
     } else if (arg === "-h" || arg === "--help") {
-      console.log("Usage: node scripts/prefix-budget.mjs [--bin <path>] [--static-only] [--json]");
+      console.log("Usage: node scripts/prefix-budget.mjs [--bin <path>] [--static-only] [--json] [--host-measurements <file>]");
+      console.log("Host measurements: JSON keyed by profile, each with toolsListSha256, schemaBytes and source.");
       process.exit(0);
     } else {
       console.error(`Unknown argument: ${arg}`);
       process.exit(2);
     }
   }
-  return { bin, staticOnly, jsonOut };
+  return { bin, staticOnly, jsonOut, measurements };
 }
 
 function main() {
@@ -420,10 +456,13 @@ function main() {
     } else {
       for (const profile of budgetProfiles()) {
         const issues = [];
+        const state = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-prefix-"));
         try {
-          report.profiles[profile.name] = measureProfile(binPath, profile, report.rules, issues, warnings);
+          report.profiles[profile.name] = measureProfile(binPath, profile, report.rules, issues, warnings, state, args.measurements[profile.name]);
         } catch (error) {
           issues.push(error.message);
+        } finally {
+          fs.rmSync(state, { recursive: true, force: true, maxRetries: 5 });
         }
         failures.push(...issues.map(issue => `${profile.name}: ${issue}`));
       }
@@ -449,7 +488,9 @@ function main() {
     );
     for (const [name, { mcp, skills, turn0Summary: summary }] of Object.entries(report.profiles)) {
       console.log(`  ${name}: ${summary.totalBytes} / ${summary.limitBytes} B (~${summary.approxTokens} tok)`);
-      console.log(`    Rules ${summary.ruleBytes}, rendered headers ${skills.frontmatterBytes}, instructions ${mcp.instructionsBytes}, eager ${mcp.eagerBytes} (${mcp.eagerTools.length}/${mcp.toolCount} tools), snapshot ${summary.stableSnapshotBytes} B`);
+      const measured = mcp.hostMeasuredBytes === null ? "unmeasured" : `${mcp.hostMeasuredBytes} B (${mcp.hostSource})`;
+      console.log(`    All schemas ${mcp.allBytes} B | Plugin marked ${mcp.eagerBytes} B (${mcp.eagerTools.length}/${mcp.toolCount}) | Host measured ${measured}`);
+      console.log(`    Rules ${summary.ruleBytes}, rendered headers ${skills.frontmatterBytes}, instructions ${mcp.instructionsBytes}, snapshot ${summary.stableSnapshotBytes} B`);
       const bodies = Object.entries(skills.files).map(([skill, file]) => `${skill} ${file.bodyBytes} B`);
       console.log(`    On demand (excluded): ${bodies.join(", ")}`);
     }

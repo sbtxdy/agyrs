@@ -3,12 +3,12 @@
 use super::TextMatch;
 use super::scanner::{
     CONTEXT_UTF16_UNITS, MAX_PATTERN_LEN, PageCfg, align_readable, channel_readable,
-    is_at_stream_end, rewind_to_line_start_for_regex, utf16_head_end, utf16_len, utf16_tail_start,
+    is_at_stream_end, utf16_head_end, utf16_len, utf16_tail_start,
 };
 use crate::output::{
     AnsiState, OutputChannel, RawReader, StreamEncoding, VisibleText, ansi_state_at_with_fallback,
-    bytes_through_text_with_fallback, decode_bytes_with_fallback, index_at_byte, newline_forward,
-    starts_with_utf8_bom, starts_with_utf16_bom, strip_line_ending, visible_line_with_byte_map,
+    bytes_through_text_with_fallback, decode_bytes_with_fallback, index_at_byte,
+    rewind_to_line_start, starts_with_utf8_bom, strip_line_ending, visible_line_with_byte_map,
 };
 use crate::shared::limits::{MAX_REGEX_LINE, OUTPUT_CAP_BYTES};
 use regex::Regex;
@@ -55,19 +55,32 @@ impl<'a> RegexLineState<'a> {
     }
 
     pub(super) fn scan_page(&mut self, re: &Regex, cfg: PageCfg) -> (Option<TextMatch>, bool) {
-        let wide = self.channel.encoding() == StreamEncoding::Utf16Le;
-        let unit = if wide { 2usize } else { 1usize };
         let mut reader = RawReader::new(self.channel);
+        let encoding = self.channel.encoding();
+        let wide = encoding.is_utf16();
+        let unit = encoding.unit_bytes();
         let mut readable = cfg
             .limit
             .map_or(reader.readable(), |cap| cap.min(reader.readable()));
         let mut at_end = is_at_stream_end(self.channel, reader.readable(), readable);
 
+        // Do not advance to an odd cursor before the second BOM byte arrives.
+        if readable == 1
+            && !at_end
+            && encoding == StreamEncoding::Auto
+            && matches!(
+                self.channel.memory_head_range(0, 1).as_slice(),
+                [0xff | 0xfe]
+            )
+        {
+            return (None, false);
+        }
+
         if !self.initialized {
             if self.start == 0 {
                 self.initialized = true;
             } else if self.start <= readable {
-                let (ls, cur, skip) = rewind_to_line_start_for_regex(&mut reader, self.start, wide);
+                let (ls, cur, skip) = rewind_to_line_start(&mut reader, self.start, encoding);
                 (
                     self.line_start,
                     self.cursor,
@@ -99,7 +112,7 @@ impl<'a> RegexLineState<'a> {
                 let bytes = &raw_chunk[..len];
                 let mut pos = 0usize;
                 while pos < len {
-                    let lf = newline_forward(bytes, pos, wide);
+                    let lf = encoding.newline_forward(bytes, pos);
                     let next = lf.map_or(len, |idx| idx + unit);
                     self.line_raw_len += next - pos;
                     if self.line_raw_len > max_raw_line {
@@ -165,7 +178,6 @@ impl<'a> RegexLineState<'a> {
     ) -> Option<TextMatch> {
         let (l_start, l_end, truncated_tail) = span;
         let encoding = self.channel.encoding();
-        let wide = encoding == StreamEncoding::Utf16Le;
         let raw_line = decode_bytes_with_fallback(raw, encoding, l_start == 0, cfg.fallback);
         let body = strip_line_ending(&raw_line);
         if body.len() > MAX_REGEX_LINE && utf16_len(body) > MAX_REGEX_LINE {
@@ -186,7 +198,7 @@ impl<'a> RegexLineState<'a> {
                 }
                 VisibleText::identity(&raw_line)
             };
-        let signature = if l_start == 0 && wide && starts_with_utf16_bom(raw) {
+        let signature = if l_start == 0 && encoding.has_utf16_bom(raw) {
             2u64
         } else if l_start == 0 && encoding == StreamEncoding::Auto && starts_with_utf8_bom(raw) {
             3u64

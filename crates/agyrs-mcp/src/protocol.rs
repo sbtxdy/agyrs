@@ -2,6 +2,7 @@
 
 pub use crate::roots::sibling_workspace_roots;
 use crate::roots::{MAX_ACTIVE_ROOTS, add_active_root, extract_candidate_roots_for_tool};
+pub use crate::schema::{ToolListCache, apply_tool_metadata};
 use agyrs_core::ToolOutput;
 use agyrs_core::budget::clamp_tool_output_to_wire_bytes;
 use agyrs_core::limits::{HostKind, HostProfile, MCP_CALL_BUDGET_SEC};
@@ -22,8 +23,8 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
 use tokio::sync::watch;
 use tokio::time::{Duration, timeout};
@@ -501,7 +502,7 @@ struct RootsCache {
 pub struct McpServer {
     code: Arc<CodeTools>,
     host: SyncMutex<Option<HostProfile>>,
-    tools_json_cache: OnceLock<(String, String)>,
+    tools_json_cache: ToolListCache,
     modern_protocol: AtomicBool,
     roots_state: SyncMutex<RootsCache>,
     roots_fetch_lock: tokio::sync::Mutex<()>,
@@ -515,7 +516,7 @@ impl McpServer {
         Self {
             code: Arc::new(CodeTools::new(tools, true)),
             host: SyncMutex::new(HostProfile::environment_override()),
-            tools_json_cache: OnceLock::new(),
+            tools_json_cache: ToolListCache::default(),
             modern_protocol: AtomicBool::new(false),
             roots_state: SyncMutex::new(RootsCache::default()),
             roots_fetch_lock: tokio::sync::Mutex::new(()),
@@ -537,18 +538,17 @@ impl McpServer {
     }
 
     fn tools_json_pair(&self) -> &(String, String) {
-        self.tools_json_cache.get_or_init(|| {
-            let defs: Vec<&Value> = self.code.tools.iter().map(|t| &t.definition).collect();
-            let legacy = json!({ "tools": defs }).to_string();
-            let modern = json!({
-                "tools": defs,
-                "resultType": "complete",
-                "ttlMs": DEFAULT_CACHE_TTL_MS,
-                "cacheScope": "public",
-            })
-            .to_string();
-            (legacy, modern)
-        })
+        self.tools_json_cache
+            .get_or_init(self.host_profile(), |host| self.definitions(host))
+    }
+
+    fn definitions(&self, host: HostProfile) -> Vec<Value> {
+        let registered = HostProfile::resolve("");
+        self.code
+            .tools
+            .iter()
+            .map(|tool| tool.definition_for(registered, host))
+            .collect()
     }
 
     pub fn with_default_root(self, default_root: Option<PathBuf>) -> Self {
@@ -729,11 +729,7 @@ impl McpHandler for McpServer {
     }
 
     fn list_tools(&self) -> Vec<Value> {
-        self.code
-            .tools
-            .iter()
-            .map(|t| t.definition.clone())
-            .collect()
+        self.definitions(self.host_profile())
     }
 
     fn list_tools_raw_json(&self) -> Option<&str> {
@@ -782,9 +778,7 @@ impl McpHandler for McpServer {
             let host = self.host_profile().for_tool(&name);
             let overrides = ToolCallOverrides {
                 inline_max_bytes: Some(host.inline_max_bytes),
-                read_soft_bytes: host
-                    .adaptive()
-                    .then_some(agyrs_core::limits::READ_SOFT_BYTES),
+                read_soft_bytes: host.read_soft_bytes(&name),
                 entered_at: Some(ctx.entered_at),
                 client_workspace_roots,
                 cancel: Some(ctx.cancel),
@@ -822,24 +816,40 @@ pub fn tool_result_bounded(out: ToolOutput, max_wire_bytes: usize) -> Value {
 }
 
 pub fn tool_result_for_host(out: ToolOutput, host: HostProfile) -> Value {
+    render_tool_result(out, host, host.deduplicate_text())
+}
+
+fn render_tool_result(out: ToolOutput, host: HostProfile, deduplicate: bool) -> Value {
     let mut out = clamp_tool_output_to_wire_bytes(out, host.inline_max_bytes);
     let mut fallback = Some(out.text.as_str());
     if host.kind == HostKind::Codex
         && let Some(data @ Value::Object(_)) = &mut out.structured_content
         && data.get("text").is_none()
     {
+        // Read pages carry a replay cwd, unlike other tools' spill-file links.
+        // A partial static diff can also end without a cursor.
+        let partial_read = (data["cursor"]["tool"] == "read_slices"
+            && data["cursor"]["arguments"]["cwd"].is_string())
+            || (data["complete"] == false && *data == agyrs_core::continuation::end(false));
+        let limit = if partial_read {
+            host.read_soft_bytes("read_slices")
+                .unwrap_or(host.inline_max_bytes)
+        } else {
+            host.inline_max_bytes
+        };
         data["text"] = Value::String(out.text.clone());
-        let available = host
-            .inline_max_bytes
-            .saturating_sub(agyrs_core::continuation::overhead(data));
+        let available = limit.saturating_sub(agyrs_core::continuation::overhead(data));
         let mirror_fits = !agyrs_core::spill::exceeds_wire_budget(&out.text, available);
-        if out.is_error {
-            // Error-only clients display content. Keep the receipt, dropping the
-            // duplicate body first when a second copy would exceed the wire cap.
+        // Failed inline checks keep isError=false when the edits have already committed.
+        let verify_failed = matches!(
+            data.get("verify_status").and_then(Value::as_str),
+            Some("failed" | "timed_out")
+        );
+        if out.is_error || verify_failed {
             if !mirror_fits && let Value::Object(fields) = data {
                 fields.remove("text");
             }
-        } else if host.adaptive() || !mirror_fits {
+        } else if deduplicate || !mirror_fits {
             const REFERENCE: &str = "See structuredContent.text";
             fallback = (!agyrs_core::spill::exceeds_wire_budget(REFERENCE, available))
                 .then_some(REFERENCE);
@@ -1758,6 +1768,39 @@ mod tests {
     }
 
     #[test]
+    fn codex_dedup_keeps_failed_inline_checks_readable_after_commit() {
+        let host = HostProfile {
+            kind: HostKind::Codex,
+            inline_max_bytes: 1024,
+        };
+        for status in ["failed", "timed_out"] {
+            for dense in [false, true] {
+                let mut out = ToolOutput::ok(format!(
+                    "[effects: applied] Verify {status}\n{}",
+                    "汉\t\"\\\n".repeat(if dense { 500 } else { 1 })
+                ));
+                let receipt = json!({
+                    "effects":"applied", "write":"applied", "verify_status":status,
+                    "verify":status, "rollback":"not_run"
+                });
+                out.structured_content = Some(receipt.clone());
+                let expected = tool_result_bounded(out.clone(), host.inline_max_bytes);
+                let result = render_tool_result(out, host, true);
+                assert_eq!(result["isError"], false);
+                assert_eq!(result["content"], expected["content"]);
+                let text = result["content"][0]["text"].as_str().unwrap();
+                assert!(text.contains(status));
+                let mut data = result["structuredContent"].clone();
+                let mirror = data.as_object_mut().unwrap().remove("text");
+                assert_eq!(mirror, (!dense).then_some(json!(text)));
+                assert_eq!(data, receipt);
+                let wire = json!({"jsonrpc":"2.0", "id":"a".repeat(64), "result":result});
+                assert!(wire.to_string().len() <= host.inline_max_bytes);
+            }
+        }
+    }
+
+    #[test]
     fn tool_result_enforces_json_rpc_wire_byte_cap_under_dense_escaping() {
         // Dense quotes, backslashes, and newlines double wire size under JSON encoding.
         let dense = "\"\\\"\n".repeat(2_400);
@@ -1991,6 +2034,63 @@ mod tests {
             .expect("obj")
             .clone();
         assert!(!tool_needs_workspace_roots("analyze", &non_lsp));
+    }
+
+    #[test]
+    fn standalone_cached_schemas_follow_host_budgets_and_keep_registration_capabilities() {
+        let selection = ["apply_edits", "read_slices", "quick_outline"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let mut tools = crate::tools::register_tools_with_services(
+            Some(&selection),
+            false,
+            None,
+            crate::edit_services::EditServices::default().with_command_execution(false),
+        );
+        let custom = tools
+            .iter_mut()
+            .find(|tool| tool.name == "quick_outline")
+            .expect("outline");
+        custom.definition = json!({"name":"quick_outline", "description":"custom", "_meta":{
+            "anthropic/alwaysLoad":true, "anthropic/other":1, "example/keep":true
+        }});
+        let server = McpServer::new(tools);
+        for kind in [HostKind::Generic, HostKind::Codex, HostKind::Antigravity] {
+            let host = HostProfile {
+                kind,
+                inline_max_bytes: kind.inline_default(),
+            };
+            *server.host.lock() = Some(host);
+            let legacy: Value =
+                serde_json::from_str(server.list_tools_raw_json().expect("legacy")).expect("JSON");
+            let modern: Value =
+                serde_json::from_str(server.list_tools_raw_json_2026().expect("modern"))
+                    .expect("JSON");
+            assert_eq!(legacy["tools"], modern["tools"]);
+            assert_eq!(legacy["tools"], json!(server.list_tools()));
+            let definitions = legacy["tools"].as_array().expect("tools");
+            let tool = |name: &str| {
+                definitions
+                    .iter()
+                    .find(|item| item["name"] == name)
+                    .expect("tool")
+            };
+            let read = host.for_tool("read_slices");
+            assert_eq!(
+                tool("read_slices")["inputSchema"]["properties"]["max_chars"]["maximum"],
+                read.inline_max_bytes
+            );
+            let edit = &tool("apply_edits")["inputSchema"]["properties"];
+            assert!(edit.get("verify").is_none() && edit.get("format").is_none());
+            let outline = tool("quick_outline");
+            assert_eq!(outline["description"], "custom");
+            assert_eq!(outline["_meta"]["example/keep"], true);
+            assert_eq!(
+                outline["_meta"].as_object().expect("metadata").len(),
+                if kind == HostKind::Antigravity { 1 } else { 3 }
+            );
+        }
     }
 
     #[test]

@@ -245,29 +245,50 @@ function Test-CodexInstall {
     if ($Probe) { return $true }
 }
 
+function Read-CodexCandidate {
+    param([string]$Image, [switch]$Skills)
+    $tools = ($DefaultCodeTools + $ValidShellTools) -join ','
+    $mcp = [IO.File]::ReadAllText((Join-Path $RepoRoot 'codex\mcp.json')).Replace('__TOOLS__', $tools)
+    $server = ($mcp | ConvertFrom-Json).mcpServers.agyrs
+    if ($server.command -cne './bin/agyrs.exe' -or ($server.args -join ' ') -cne "mcp --ipc --tools $tools" -or
+        $server.startup_timeout_sec -ne 30 -or $server.tool_timeout_sec -ne 180 -or $server.env.AGYRS_HOST_PROFILE -cne 'codex') {
+        throw 'Unexpected Codex MCP launch configuration in codex/mcp.json.'
+    }
+    $schema = $null
+    if ($Image) {
+        Assert-CodexDirectLaunch $Image
+        # Resolve only the output settings passed by Codex. Keep the package independent of this process.
+        $probeEnv = @{ AGYRS_HOST_PROFILE = $server.env.AGYRS_HOST_PROFILE }
+        foreach ($key in $OutputEnvKeys) {
+            $value = Get-ConfigField $server.env $key
+            if ($null -eq $value -and $key -in $server.env_vars) {
+                $value = [Environment]::GetEnvironmentVariable($key)
+            }
+            if ($null -ne $value) { $probeEnv[$key] = $value }
+        }
+        $probeArgs = @('--tools', $tools, 'schema')
+        if ($Skills) { $probeArgs += '--skills' }
+        $schema = Read-CandidateSchema $Image $probeArgs 'codex' ([pscustomobject]$probeEnv)
+    }
+    return [pscustomobject]@{ Mcp = $mcp; Schema = $schema }
+}
+
 function Sync-CodexMarketplace {
+    param($Candidate)
     $source = Join-Path $RepoRoot "codex"
     $package = Join-Path $CodexDir "plugins\agyrs"
     $market = Join-Path $CodexDir ".agents\plugins\marketplace.json"
     $marketSource = Join-Path $source "marketplace.json"
     $manifest = Join-Path $package ".codex-plugin\plugin.json"
     $engine = Join-Path $package "bin\agyrs.exe"
-    $tools = ($DefaultCodeTools + $ValidShellTools) -join ','
-    $mcp = [IO.File]::ReadAllText((Join-Path $source 'mcp.json')).Replace('__TOOLS__', $tools)
-    $server = ($mcp | ConvertFrom-Json).mcpServers.agyrs
-    if ($server.command -cne './bin/agyrs.exe' -or ($server.args -join ' ') -cne "mcp --ipc --tools $tools" -or
-        $server.startup_timeout_sec -ne 30 -or $server.tool_timeout_sec -ne 180 -or $server.env.AGYRS_HOST_PROFILE -cne 'codex') {
-        throw 'Unexpected Codex MCP launch configuration in codex/mcp.json.'
-    }
     $utf8 = [Text.UTF8Encoding]::new($false)
     $version = (Get-Content -LiteralPath $SourceManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
     if ($DryRun -and -not $Verify) {
         if ($BinaryPath) {
             $dryRunVersion = & $ReleaseExe --version
             if ($LASTEXITCODE -ne 0 -or $dryRunVersion.Trim() -ne "agyrs $version") { throw "Unexpected Codex binary version: $dryRunVersion" }
-            Assert-CodexDirectLaunch $ReleaseExe
-            $null = Read-CandidateSchema $ReleaseExe @('--tools', $tools, 'schema') -HostProfile 'codex'
         }
+        $null = Read-CodexCandidate $BinaryPath
         Write-Host "[DryRun] Would sync $ReleaseExe and shared skills to $package"
         if ($InstallCodex) { Write-Host "[DryRun] Would install and verify the Codex plugin from $CodexDir" }
         return
@@ -282,8 +303,9 @@ function Sync-CodexMarketplace {
     $image = if ($Verify) { $engine } else { $ReleaseExe }
     $actual = & $image --version
     if ($LASTEXITCODE -ne 0 -or $actual.Trim() -ne "agyrs $version") { throw "Unexpected Codex binary version: $actual" }
-    if ($Verify) { Assert-CodexDirectLaunch $image }
-    $schema = Read-CandidateSchema $image @('--tools', $tools, 'schema', '--skills') -HostProfile 'codex'
+    if ($Verify) { $Candidate = Read-CodexCandidate $image -Skills }
+    $mcp = $Candidate.Mcp
+    $schema = $Candidate.Schema
     $renderedSkills = [ordered]@{}
     foreach ($name in @('agyrs-code-intel', 'agyrs-edit-shell')) {
         $sourcePath = Join-Path (Join-Path $SourceSkillsDir $name) 'SKILL.md'

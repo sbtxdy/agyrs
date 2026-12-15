@@ -253,6 +253,198 @@ fn page_all_with_fallback(
 }
 
 #[test]
+fn split_bom_ansi_and_surrogates_survive_spill_and_an_odd_tail_ring() {
+    let dir = SpillDirGuard::new("split-bom");
+    for encode in [u16::to_le_bytes as fn(u16) -> [u8; 2], u16::to_be_bytes] {
+        let raw: Vec<_> = "\u{feff}\x1b[31m红\x1b[0m\u{feff}界🚀Z\n"
+            .encode_utf16()
+            .flat_map(encode)
+            .collect();
+        let ch = OutputChannel::with_config(ChannelConfig {
+            memory_cap: 1,
+            tail_capacity: 7,
+            spill_dir: Some(dir.0.clone()),
+            ..ChannelConfig::default()
+        });
+        ch.push(&raw[..1]);
+        let partial =
+            read_window_with_fallback(&ch, Some(0), 1, false, true, encoding_rs::WINDOWS_1252);
+        assert_eq!(partial.next_offset, 0);
+        assert!(partial.text.is_empty());
+        ch.push(&raw[1..2]);
+        let bom = read_window(&ch, Some(0), 1, false, true);
+        assert_eq!(bom.next_offset, 2);
+        assert!(bom.text.is_empty());
+        for byte in raw[2..].chunks(1) {
+            ch.push(byte);
+        }
+        ch.finish();
+        assert!(ch.spill_path().is_some());
+        for cap in 1..=8 {
+            assert_eq!(
+                page_all_with_fallback(&ch, cap, GB18030),
+                "红\u{feff}界🚀Z\n"
+            );
+        }
+        let rocket = raw.len() - 8;
+        let (middle, bytes) = read_window_with_raw(&ch, rocket as u64 + 3, 1, GB18030);
+        assert_eq!(middle.text, "🚀");
+        assert_eq!(middle.offset, rocket as u64);
+        assert_eq!(middle.next_offset, rocket as u64 + 4);
+        assert_eq!(bytes.unwrap(), raw[rocket..rocket + 4]);
+        assert_eq!(
+            read_retained_tail_text(&ch, 16, true).as_deref(),
+            Some("Z\n")
+        );
+        ch.remove_spill_file();
+    }
+}
+
+#[test]
+fn auto_big_endian_rendered_page_replays_visible_cursor_and_raw_suffix() {
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    let raw: Vec<_> = "\u{feff}A\x1b[8C界\nold\r你🚀\r\n"
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    ch.push(&raw);
+    ch.finish();
+    let mut offset = 0;
+    let mut visible = 0;
+    let mut rendered = String::new();
+    while offset < ch.total_bytes() {
+        let page = read_rendered_log_window(&ch, offset, 3, None, visible);
+        let next = (
+            page.next_offset,
+            page.next_visible_offset.unwrap_or_default(),
+        );
+        assert!(next > (offset, visible), "{page:?}");
+        assert_eq!(page.next_offset % 2, 0);
+        (offset, visible) = next;
+        rendered.push_str(&page.text);
+    }
+    assert_eq!(offset, raw.len() as u64);
+    assert_eq!(rendered, "A        界\n你🚀\r\n");
+}
+
+#[test]
+fn auto_gb18030_live_four_byte_characters_keep_independent_utf8_lines() {
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    let mut raw = GB18030.encode("中文🚀末尾\n").0.into_owned();
+    raw.extend_from_slice("UTF-8 中文🚀\n".as_bytes());
+    raw.extend_from_slice(&GB18030.encode("文🚀").0);
+    let mut cursor = 0;
+    let mut out = String::new();
+    for byte in raw.chunks(1) {
+        ch.push(byte);
+        let page = read_window_with_fallback(&ch, Some(cursor), 8, false, false, GB18030);
+        assert_eq!(page.offset, cursor);
+        assert!(!page.text.contains(char::REPLACEMENT_CHARACTER), "{page:?}");
+        out.push_str(&page.text);
+        cursor = page.next_offset;
+    }
+    ch.finish();
+    let last = read_window_with_fallback(&ch, Some(cursor), 8, false, false, GB18030);
+    out.push_str(&last.text);
+    assert_eq!(last.next_offset, raw.len() as u64);
+    let expected = "中文🚀末尾\nUTF-8 中文🚀\n文🚀";
+    assert_eq!(out, expected);
+    for cap in 1..=9 {
+        assert_eq!(page_all_with_fallback(&ch, cap, GB18030), expected);
+    }
+}
+
+#[test]
+fn auto_gb18030_rechecks_the_line_before_a_utf8_valid_suffix() {
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    ch.push(b"\xd6\xd01234\xc2\xa9\n1234\xc2\xa9\n");
+    ch.finish();
+    let first = read_window_with_fallback(&ch, Some(0), 6, false, false, GB18030);
+    assert_eq!(first.text, "中1234");
+    assert_eq!(first.next_offset, 6);
+    let (next, raw) = read_window_with_raw(&ch, first.next_offset, 3, GB18030);
+    assert_eq!(next.text, "漏\n");
+    assert_eq!((next.offset, next.next_offset), (6, 9));
+    assert_eq!(raw.unwrap().as_slice(), b"\xc2\xa9\n");
+    for cap in 1..=9 {
+        assert_eq!(
+            page_all_with_fallback(&ch, cap, GB18030),
+            "中1234漏\n1234©\n"
+        );
+    }
+
+    let tail = OutputChannel::new(StreamEncoding::Auto, true);
+    tail.push(b"\xd6\xd0123456\xc2\xa9\n");
+    tail.finish();
+    let last = read_retained_tail_raw(&tail, 3, GB18030);
+    assert_eq!((last.offset, last.next_offset), (8, 11));
+    assert_eq!(last.text, "漏\n");
+}
+
+#[test]
+fn auto_gb18030_finished_pages_match_whole_lines_with_utf8_valid_prefixes() {
+    let ch = OutputChannel::new(StreamEncoding::Auto, false);
+    let pad = "a".repeat(80);
+    ch.push(b"\xc2\xa9");
+    ch.push(pad.as_bytes());
+    ch.push(b"\xd6\xd0\n");
+    // The next line is UTF-8. On the final GB line, UTF-8 中A spans two GB pairs.
+    ch.push(format!("©{pad}\r\n中A{pad}").as_bytes());
+    ch.push(b"\xd6\xd0");
+    ch.finish();
+
+    let (first, raw) = read_window_with_raw(&ch, 0, 2, GB18030);
+    assert_eq!(first.text, "漏");
+    assert_eq!((first.offset, first.next_offset), (0, 2));
+    assert_eq!(raw.unwrap().as_slice(), b"\xc2\xa9");
+    let (whole, _) = read_window_with_raw(&ch, 0, OUTPUT_CAP_BYTES, GB18030);
+    assert_eq!(whole.text, format!("漏{pad}中\n©{pad}\r\n涓瑼{pad}中"));
+    for cap in [1, 2, 3, 17, 86] {
+        let mut offset = 0;
+        let mut rebuilt = String::new();
+        while offset < ch.total_bytes() {
+            let (page, _) = read_window_with_raw(&ch, offset, cap, GB18030);
+            assert_eq!(page.offset, offset);
+            assert!(page.next_offset > offset);
+            rebuilt.push_str(&page.text);
+            offset = page.next_offset;
+        }
+        assert_eq!(rebuilt, whole.text, "cap={cap}");
+    }
+}
+
+#[test]
+fn auto_gb18030_lookahead_is_bounded_and_skips_ascii_pages() {
+    let mut data = vec![b'a'; 3 * OUTPUT_CAP_BYTES];
+    data[..2].copy_from_slice(b"\xc2\xa9");
+    let limit = 2 + 4 * 1024;
+    data[limit - 3..limit].copy_from_slice(b"\xd6\xd0\n");
+    let opts = WindowSliceOpts {
+        tail: false,
+        is_final: true,
+        min_offset: 0,
+        fallback: GB18030,
+    };
+    for (offset, expected, budget) in [(0, "漏", limit), (150_000, "aa", 2 + 16)] {
+        let mut read = 0;
+        let mut read_at = |pos: u64, len: usize| {
+            read += len;
+            data[pos as usize..pos as usize + len].to_vec()
+        };
+        let page = dispatch_window_read(
+            StreamEncoding::Auto,
+            &mut read_at,
+            offset,
+            data.len() as u64,
+            2,
+            &opts,
+        );
+        assert_eq!(page.text, expected);
+        assert!(read <= budget, "read {read} bytes at {offset}");
+    }
+}
+
+#[test]
 fn read_auto_window_pages_mixed_utf8_and_gb18030_lines_without_mojibake() {
     let ch = OutputChannel::new(StreamEncoding::Auto, true);
     let (gb_mid, _, _) = GB18030.encode("国标日志第二行内容");
@@ -326,6 +518,193 @@ fn read_auto_window_pages_windows1252_and_shift_jis_mixed_with_multibyte_utf8() 
             expected_sjis,
             "shift_jis + UTF-8 mismatch at page_size={page_size}"
         );
+    }
+}
+
+#[test]
+fn auto_gb18030_nul_probe_accepts_complete_and_partial_sample_ends() {
+    for prefix in ["a\0", "ab\0"] {
+        let text = format!("{prefix}{}", "中".repeat(BINARY_PROBE_BYTES / 2));
+        let raw = GB18030.encode(&text).0;
+        let ch = OutputChannel::new(StreamEncoding::Auto, true);
+        ch.push(&raw);
+        ch.finish();
+        let page = read_window_with_fallback(&ch, Some(0), raw.len(), false, true, GB18030);
+        assert_eq!(page.text, text);
+        assert_eq!(page.next_offset, raw.len() as u64);
+    }
+    assert!(detect_binary_fragment(b"\xd6 \0", StreamEncoding::Auto).is_some());
+}
+
+#[test]
+fn auto_gb18030_nul_pages_hold_only_the_incomplete_scalar() {
+    for (last, cut) in [("中", 1), ("🚀", 1), ("🚀", 2), ("🚀", 3)] {
+        // A one-byte page probes 17 bytes. End that probe inside the last scalar.
+        let prefix = format!("中\0{}", "x".repeat(14 - cut));
+        let text = format!("{prefix}{last}\0");
+        let raw = GB18030.encode(&text).0;
+        let ch = OutputChannel::new(StreamEncoding::Auto, true);
+        ch.push(&raw[..17]);
+        let live = read_window_with_fallback(&ch, Some(0), 64, false, true, GB18030);
+        assert_eq!(live.text, prefix);
+        assert_eq!(live.next_offset, (17 - cut) as u64);
+        ch.push(&raw[17..]);
+        ch.finish();
+        let (next, bytes) = read_window_with_raw(&ch, live.next_offset, 64, GB18030);
+        assert_eq!(next.offset, live.next_offset);
+        assert_eq!(next.next_offset, raw.len() as u64);
+        assert_eq!(next.text, format!("{last}\0"));
+        assert_eq!(bytes.unwrap(), &raw[17 - cut..]);
+        let (first, bytes) = read_window_with_raw(&ch, 0, 1, GB18030);
+        assert_eq!((first.offset, first.next_offset), (0, 2));
+        assert_eq!(first.text, "中");
+        assert_eq!(bytes.unwrap(), &raw[..2]);
+        assert_eq!(page_all_with_fallback(&ch, 1, GB18030), text);
+    }
+}
+
+#[test]
+fn auto_magic_lookahead_keeps_ustar_and_gif_text_independent_of_page_size() {
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    let padding = "x".repeat(253);
+    ch.push("首行\n".as_bytes());
+    ch.push(b"\xd6\xd0\n");
+    ch.push(padding.as_bytes());
+    // The second line's byte 257 coincides with the tar signature in the next line.
+    ch.push(b"mustard\nGIF89a \xd6\xd0\n");
+    ch.finish();
+    let expected = format!("首行\n中\n{padding}mustard\nGIF89a 中\n");
+    for cap in [1, 7, 257, 512] {
+        assert_eq!(page_all_with_fallback(&ch, cap, GB18030), expected);
+    }
+}
+
+#[test]
+fn auto_signature_arrives_bytewise_at_stream_and_line_starts() {
+    let magic = b"\x89PNG\r\n\x1a\n";
+    for (before, decoded) in [
+        (b"".as_slice(), ""),
+        (b"\xd6\xd0\n", "中\n"),
+        (b"\xef\xbb\xbf", ""),
+    ] {
+        let ch = OutputChannel::new(StreamEncoding::Auto, false);
+        ch.push(before);
+        let mut cursor = 0;
+        let mut text = String::new();
+        let mut raw = Vec::new();
+        for (i, byte) in magic.iter().enumerate() {
+            ch.push(std::slice::from_ref(byte));
+            let (page, bytes) = read_window_with_raw(&ch, cursor, 64, GB18030);
+            assert_eq!(page.offset, cursor);
+            assert_eq!(
+                page.next_offset,
+                if i + 1 == magic.len() {
+                    ch.total_bytes()
+                } else {
+                    before.len() as u64
+                }
+            );
+            text.push_str(&page.text);
+            raw.extend(bytes.unwrap());
+            cursor = page.next_offset;
+        }
+        ch.finish();
+        assert_eq!(text, format!("{decoded}\u{fffd}PNG\r\n\x1a\n"));
+        assert_eq!(raw, [before, magic.as_slice()].concat());
+    }
+}
+
+#[test]
+fn auto_signature_prefix_releases_on_eof_or_mismatch() {
+    let magic = b"\x89PNG\r\n\x1a\n";
+    for len in 1..magic.len() {
+        for eof in [true, false] {
+            let ch = OutputChannel::new(StreamEncoding::Auto, false);
+            ch.push(&magic[..len]);
+            let (pending, _) = read_window_with_raw(&ch, 0, 64, GB18030);
+            assert_eq!((pending.offset, pending.next_offset), (0, 0));
+            assert!(pending.text.is_empty());
+            if eof {
+                ch.finish();
+            } else {
+                ch.push(b"X");
+            }
+            let (page, raw) = read_window_with_raw(&ch, 0, 64, GB18030);
+            let bytes = ch.memory_head();
+            assert_eq!((page.offset, page.next_offset), (0, bytes.len() as u64));
+            assert_eq!(page.text, GB18030.decode_without_bom_handling(&bytes).0);
+            assert_eq!(raw.unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn signature_probe_respects_explicit_gb18030_and_midline_text() {
+    for (encoding, bytes) in [
+        (StreamEncoding::Gb18030, b"\x89PNG\r\n".as_slice()),
+        (StreamEncoding::Gb18030, b"\x89PNG\r\n\x1a\n"),
+        (StreamEncoding::Auto, b"name: \x89PNG\r\n"),
+    ] {
+        let ch = OutputChannel::new(encoding, false);
+        ch.push(bytes);
+        let (page, raw) = read_window_with_raw(&ch, 0, 64, GB18030);
+        assert_eq!(page.text, GB18030.decode_without_bom_handling(bytes).0);
+        assert_eq!(page.next_offset, bytes.len() as u64);
+        assert_eq!(raw.unwrap(), bytes);
+    }
+}
+
+#[test]
+fn auto_binary_windows_preserve_ascii_and_raw_offsets_with_gb18030_fallback() {
+    let raw = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\x01\x02\x03";
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    ch.push(raw);
+    ch.finish();
+    let expected = String::from_utf8_lossy(raw);
+    let preview = preview::preview_head_and_tail_with_fallback(&ch, 64, false, false, GB18030);
+    assert_eq!(preview.head, expected);
+    assert_eq!(read_retained_tail_raw(&ch, 64, GB18030).text, expected);
+    for cap in [1, 2, 6, 64] {
+        let mut cursor = 0;
+        let mut rebuilt = String::new();
+        while cursor < ch.total_bytes() {
+            let (page, captured) = read_window_with_raw(&ch, cursor, cap, GB18030);
+            assert_eq!(page.offset, cursor);
+            assert_eq!(
+                page.next_offset,
+                (cursor + cap as u64).min(ch.total_bytes())
+            );
+            assert_eq!(
+                captured.unwrap(),
+                &raw[cursor as usize..page.next_offset as usize]
+            );
+            rebuilt.push_str(&page.text);
+            cursor = page.next_offset;
+        }
+        assert_eq!(rebuilt, expected);
+    }
+    let clean = read_window_with_fallback(&ch, Some(0), 64, false, true, GB18030);
+    assert!(clean.truncated && clean.text.starts_with("[binary output omitted:"));
+    assert_eq!(ch.memory_head().as_slice(), raw);
+
+    let mixed = OutputChannel::new(StreamEncoding::Auto, true);
+    mixed.push(b"\xd6\xd0\n");
+    mixed.push(raw);
+    mixed.push(b"\n\xd6\xd0\n");
+    mixed.finish();
+    let page = read_window_with_fallback(&mixed, Some(0), 64, false, false, GB18030);
+    assert_eq!(page.text, format!("中\n{expected}\n中\n"));
+    for cap in [1, 2, 6, 9, 10, 11, 64] {
+        let mut cursor = 0;
+        let mut rebuilt = String::new();
+        while cursor < mixed.total_bytes() {
+            let (part, _) = read_window_with_raw(&mixed, cursor, cap, GB18030);
+            assert_eq!(part.offset, cursor);
+            assert!(part.next_offset > cursor);
+            rebuilt.push_str(&part.text);
+            cursor = part.next_offset;
+        }
+        assert_eq!(rebuilt, page.text, "cap={cap}");
     }
 }
 
@@ -564,7 +943,7 @@ fn tail_and_nonzero_window_read_ignore_leading_binary_prefix_while_preserving_bi
     assert!(bin_tail.text.starts_with("[binary output omitted:"));
     assert!(bin_tail.truncated);
 
-    // 3. Small UTF-16LE BOM stream preserves encoding hint under Auto and decodes cleanly under Utf16Le.
+    // 3. A UTF-16LE BOM selects the same decoder as an explicit override.
     let mut u16_bytes = vec![0xFF, 0xFE];
     for unit in "line0\nline1 utf16\n".encode_utf16() {
         u16_bytes.extend_from_slice(&unit.to_le_bytes());
@@ -573,12 +952,8 @@ fn tail_and_nonzero_window_read_ignore_leading_binary_prefix_while_preserving_bi
     ch_u16.push(&u16_bytes);
     ch_u16.finish();
     let u16_auto_tail = read_window(&ch_u16, None, 512, true, true);
-    assert!(u16_auto_tail.text.starts_with("[binary output omitted:"));
-    assert!(
-        u16_auto_tail.text.contains("utf-16le"),
-        "expected UTF-16LE encoding hint: {:?}",
-        u16_auto_tail.text
-    );
+    assert_eq!(u16_auto_tail.text, "line0\nline1 utf16\n");
+    assert_eq!(u16_auto_tail.next_offset, u16_bytes.len() as u64);
     let u16_decoded_tail = read_window_with_encoding(
         &ch_u16,
         None,
@@ -922,7 +1297,12 @@ fn concurrent_push_and_finish_across_multibyte_boundaries_never_emits_spurious_f
                         let mut out = String::new();
                         loop {
                             let page = if use_with_raw {
-                                let (page, raw_opt) = read_window_with_raw(&ch, cursor, page_cap);
+                                let (page, raw_opt) = read_window_with_raw(
+                                    &ch,
+                                    cursor,
+                                    page_cap,
+                                    ch.encoding().fallback_encoding(),
+                                );
                                 if let Some(captured) = raw_opt {
                                     assert_eq!(
                                         captured.len() as u64,
@@ -978,7 +1358,7 @@ proptest! {
     #[test]
     fn output_channel_spill_chunked_paging_matches_whole_decode(
         char_indices in proptest::collection::vec(0usize..10, 0..=96),
-        enc_idx in 0u8..3,
+        enc_idx in 0u8..5,
         with_bom in any::<bool>(),
         memory_cap in 1usize..=24,
         chunk_sizes in proptest::collection::vec(1usize..=19, 1..=64),
@@ -989,7 +1369,9 @@ proptest! {
         let encoding = match enc_idx {
             0 => StreamEncoding::Auto,
             1 => StreamEncoding::Utf16Le,
-            _ => StreamEncoding::Gb18030,
+            2 => StreamEncoding::Gb18030,
+            3 => StreamEncoding::Utf16Be,
+            _ => StreamEncoding::Utf16Le,
         };
         let mut raw = Vec::new();
         match encoding {
@@ -999,19 +1381,23 @@ proptest! {
                 }
                 raw.extend_from_slice(text.as_bytes());
             }
-            StreamEncoding::Utf16Le => {
-                if with_bom {
-                    raw.extend_from_slice(&[0xFF, 0xFE]);
+            StreamEncoding::Utf16Le | StreamEncoding::Utf16Be => {
+                let bytes = if encoding == StreamEncoding::Utf16Be {
+                    u16::to_be_bytes
+                } else {
+                    u16::to_le_bytes
+                };
+                if with_bom || enc_idx >= 3 {
+                    raw.extend_from_slice(&bytes(0xfeff));
                 }
-                for unit in text.encode_utf16() {
-                    raw.extend_from_slice(&unit.to_le_bytes());
-                }
+                raw.extend(text.encode_utf16().flat_map(bytes));
             }
             StreamEncoding::Gb18030 => {
                 let (encoded, _, _) = GB18030.encode(&text);
                 raw.extend_from_slice(&encoded);
             }
         }
+        let encoding = if enc_idx >= 3 { StreamEncoding::Auto } else { encoding };
         let reference = crate::output::encoding::decode_bytes_with_fallback(
             &raw,
             encoding,

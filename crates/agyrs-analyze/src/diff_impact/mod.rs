@@ -1,5 +1,9 @@
 //! `diff_impact`: AST-level Git diff summary + signature-change blast radius analysis.
 
+#[cfg(test)]
+mod caller_classification_tests;
+mod caller_locals;
+mod caller_targets;
 pub(crate) mod callers;
 pub(crate) mod callers_ctor;
 pub(crate) mod callers_filter;
@@ -13,8 +17,8 @@ pub(crate) mod signature;
 pub(crate) mod symbols;
 
 use crate::workspace_io::{
-    Report, compute_analyze_budget, reject_unknown_keys, resolve_canonical_paths,
-    validate_checked_cwd, validate_request_paths,
+    Report, compute_analyze_budget, compute_checks_budget, reject_unknown_keys,
+    resolve_canonical_paths, validate_checked_cwd, validate_request_paths,
 };
 use agyrs_core::args::{
     PathListOptions, parse_path_list, parse_strict_optional_bool, parse_strict_optional_usize,
@@ -25,7 +29,8 @@ use agyrs_core::lang::is_lockfile_path;
 use agyrs_core::paths::{infer_common_existing_dir, is_full_abs_path, rel_posix_under};
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
-use callers::{CallerSource, collect_caller_targets, scan_callers};
+use caller_targets::collect_caller_targets;
+use callers::{CallerSource, scan_callers};
 use diff_parse::{FileDiffStatus, LineRange, ParsedFileDiff, parse_unified_diff};
 use format::{DiffImpactRenderInput, format_diff_impact_output, format_no_diff_output};
 use git::{
@@ -281,7 +286,11 @@ pub(crate) async fn run_diff_analysis(
         .max_callers_per_symbol
         .clamp(MIN_CALLERS_PER_SYMBOL, MAX_CALLERS_PER_SYMBOL);
 
-    let (budget, deadline) = compute_analyze_budget(&config, request.max_chars);
+    let (budget, deadline) = if request.with_tests || checks_only {
+        compute_checks_budget(&config, request.max_chars)
+    } else {
+        compute_analyze_budget(&config, request.max_chars)
+    };
     let (max_chars, max_bytes) = (budget.chars, budget.bytes);
 
     let validated_cwd = match validate_checked_cwd(base_cwd) {
@@ -606,8 +615,12 @@ pub(crate) async fn run_diff_analysis(
             None
         } else {
             let analyzer = Arc::clone(&ast_analyzer);
+            let warning = untracked_incomplete_reason
+                .as_ref()
+                .filter(|_| checks_only)
+                .map_or_else(String::new, |reason| format!("\n[warning: {reason}]"));
             let check_budget = if checks_only {
-                budget
+                budget.sub(&warning)
             } else {
                 crate::workspace_io::DualBudget::new(budget.chars / 3, budget.bytes / 3)
             };
@@ -627,12 +640,7 @@ pub(crate) async fn run_diff_analysis(
             coverage.merge(&suggestions.coverage);
             let mut text = suggestions.text;
             if checks_only {
-                if let Some(ref reason) = untracked_incomplete_reason {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(&format!("[warning: {reason}]"));
-                }
+                text.push_str(&warning);
                 let report = Report::bounded(text, budget, coverage);
                 if report.coverage.complete()
                     && let (Some(engine), Some(key)) = (&workspace_engine, diff_cache_key)

@@ -1,7 +1,6 @@
 //! In-memory `type: "fuzzy"` file path ranking backed by `WorkspaceEngine`.
 
-use super::fuzzy::{format_fuzzy_matches, parse_fuzzy_terms, push_fuzzy_candidate_with_rel};
-use super::glob::prepend_scan_banner;
+use super::fuzzy::{FuzzyCandidates, finish_fuzzy_matches, parse_fuzzy_terms};
 use super::glob_filter::parse_glob_filter;
 use super::indexed_glob::{
     align_indexed_sub_prefix, has_blind_spot_scope_mismatch, resolve_indexed_repo,
@@ -13,7 +12,6 @@ use crate::parse::types::{
     QueryBudget, SearchBody, SearchQuery, abs_posix_display, relative_prefix_with_index,
 };
 use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
-use std::collections::BinaryHeap;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -62,7 +60,7 @@ pub(crate) fn try_run_indexed_fuzzy(
 
     let rel_prefix = relative_prefix_with_index(base_cwd, search_root, Some(&sub_prefix));
     let display_prefix = rel_prefix.as_deref().filter(|s| !s.is_empty());
-    let mut top = BinaryHeap::new();
+    let mut top = FuzzyCandidates::default();
 
     for (idx, file) in state.files.iter().enumerate() {
         if (idx & 255) == 0 && budget.is_cancelled() {
@@ -99,12 +97,11 @@ pub(crate) fn try_run_indexed_fuzzy(
             Some(p) => format!("{p}/{rel_from_search}"),
             None => abs_posix_display(&file.abs_path),
         };
-        push_fuzzy_candidate_with_rel(
-            &mut top,
+        top.push(
             display,
             rel_from_search,
             &terms,
-            query.max_results + 1,
+            query.max_results.saturating_add(1),
         );
     }
 
@@ -117,10 +114,14 @@ pub(crate) fn try_run_indexed_fuzzy(
     };
     drop(state);
 
-    let omitted = top.len() > query.max_results;
-    if omitted {
-        top.pop();
+    if budget.is_cancelled() {
+        return Some(Err("Search cancelled.".to_string()));
     }
-    let body = format_fuzzy_matches(top, query.max_line_chars);
-    Some(Ok(prepend_scan_banner(body, &walked, false, omitted)))
+    Some(Ok(finish_fuzzy_matches(
+        top,
+        &terms,
+        query.max_results,
+        query.max_line_chars,
+        &walked,
+    )))
 }

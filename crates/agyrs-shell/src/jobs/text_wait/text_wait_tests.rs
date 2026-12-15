@@ -99,7 +99,6 @@ async fn run_on_channels(
             ready_line_end: spec.line_end,
             abort,
             strip_ansi: opts.strip_ansi,
-            fallback: legacy_fallback_encoding(),
         },
     };
     run_on_channels_with_plan(stdout, stderr, &plan, opts).await
@@ -130,7 +129,7 @@ proptest::proptest! {
             query: ScanQuery {
                 ready: Some(&matcher), ready_line_end: Some(true),
                 abort: AbortQuery { literals: None, error_regex: None },
-                strip_ansi: false, fallback: legacy_fallback_encoding(),
+                strip_ansi: false,
             },
         };
         let line = format!("{prefix} READY");
@@ -507,6 +506,211 @@ async fn utf16le_odd_chunk_split_and_gb18030_map_exact_next_offsets() {
     assert_eq!(mgb.line, "状态:完成!");
     let (prefix_gb, _, _) = GB18030.encode("状态:完成");
     assert_eq!(mgb.next_offset, prefix_gb.len() as u64);
+}
+
+#[test]
+fn regex_wait_holds_a_split_bom_and_maps_ansi_in_both_byte_orders() {
+    let re = Regex::new("^值\u{0a00}\u{010a}🚀READY$").unwrap();
+    let prefix = "\u{feff}值\u{0a00}\u{010a}🚀\x1b[32mREADY";
+    for encode in [u16::to_le_bytes as fn(u16) -> [u8; 2], u16::to_be_bytes] {
+        let bytes: Vec<_> = format!("{prefix}\x1b[0m\r\n")
+            .encode_utf16()
+            .flat_map(encode)
+            .collect();
+        let ch = OutputChannel::new(StreamEncoding::Auto, true);
+        let mut state = RegexLineState::new("stdout", &ch, 0);
+        let cfg = PageCfg {
+            strip_ansi: true,
+            fallback: encoding_rs::WINDOWS_1252,
+            limit: None,
+        };
+        for byte in bytes[..bytes.len() - 1].chunks(1) {
+            ch.push(byte);
+            assert_eq!(state.scan_page(&re, cfg), (None, false));
+            assert_eq!(state.cursor % 2, 0);
+            assert_eq!(state.resume_offset(), 0);
+        }
+        ch.push(&bytes[bytes.len() - 1..]);
+        let (hit, more) = state.scan_page(&re, cfg);
+        assert!(!more);
+        let hit = hit.unwrap();
+        assert_eq!(hit.line, "值\u{0a00}\u{010a}🚀READY");
+        assert_eq!(hit.next_offset, (prefix.encode_utf16().count() * 2) as u64);
+        assert!(scanner::offset_starts_line(&ch, bytes.len() as u64));
+        assert!(!scanner::offset_starts_line(&ch, bytes.len() as u64 - 1));
+    }
+}
+
+#[tokio::test]
+async fn auto_be_wait_rewinds_odd_offsets_and_limits_same_line_abort() {
+    let prior = "\u{feff}skip\r\n";
+    let start = (prior.encode_utf16().count() * 2) as u64;
+    let opts = WaitOptions {
+        offset_bytes: Some(start + 1),
+        ..WaitOptions::default()
+    };
+    let spec = ReadyTextSpec {
+        pattern: "READY".into(),
+        is_regex: false,
+        case_insensitive: false,
+        line_end: Some(true),
+        stream: StreamSelection::Stdout,
+        abort_on_text: Vec::new(),
+        abort_on_error: true,
+    };
+    for is_regex in [false, true] {
+        let (out, err) = make_channels();
+        let bytes: Vec<_> = format!("{prior}READY🚀\r\nError: later\n")
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        out.push(&bytes);
+        let mut request = spec.clone();
+        request.is_regex = is_regex;
+        let result = run_on_channels(&out, &err, &request, &opts).await;
+        assert_eq!(result.wait_reason, "matched", "{result:?}");
+        let hit = result.matched.unwrap();
+        assert_eq!(hit.next_offset, start + 10);
+        assert_eq!(hit.line, "READY🚀");
+        assert!(!hit.line_truncated);
+    }
+    let (out, err) = make_channels();
+    let bytes: Vec<_> = format!("{prior}Error: READY\u{0a00}原因\r\n")
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    out.push(&bytes);
+    let result = run_on_channels(&out, &err, &spec, &opts).await;
+    assert_eq!(result.wait_reason, "aborted_on_error", "{result:?}");
+    assert_eq!(result.matched.unwrap().line, "Error: READY\u{0a00}原因");
+}
+
+#[tokio::test]
+async fn ready_on_bom_stdout_drains_gb18030_stderr_with_its_own_byte_cursor() {
+    let out = OutputChannel::new(StreamEncoding::Auto, true);
+    let err = OutputChannel::new(StreamEncoding::Gb18030, true);
+    out.push(
+        &"\u{feff}READY\n"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect::<Vec<_>>(),
+    );
+    err.push(&GB18030.encode("前缀 错误🚀!\n").0);
+    let spec = ReadyTextSpec {
+        pattern: "READY".into(),
+        is_regex: true,
+        case_insensitive: false,
+        line_end: Some(true),
+        stream: StreamSelection::Stdout,
+        abort_on_text: vec!["错误🚀".into()],
+        abort_on_error: false,
+    };
+    let result = run_on_channels(&out, &err, &spec, &WaitOptions::default()).await;
+    assert_eq!(result.wait_reason, "aborted_on_text", "{result:?}");
+    let hit = result.matched.unwrap();
+    assert_eq!(hit.stream, "stderr");
+    assert_eq!(hit.line, "前缀 错误🚀!");
+    assert_eq!(
+        hit.next_offset,
+        GB18030.encode("前缀 错误🚀").0.len() as u64
+    );
+}
+
+#[test]
+fn ready_and_abort_decode_a_utf8_valid_gb18030_suffix_after_a_later_write() {
+    let ready = TextMatcher::Literal(LiteralFinder::new(&["漏".into()], false));
+    let abort = LiteralFinder::new(&["漏".into()], false);
+    let query = ScanQuery {
+        ready: Some(&ready),
+        ready_line_end: Some(true),
+        abort: AbortQuery {
+            literals: Some(&abort),
+            error_regex: None,
+        },
+        strip_ansi: true,
+    };
+    for watch_abort in [false, true] {
+        let ch = OutputChannel::new(StreamEncoding::Auto, true);
+        let mut scanner = StreamScanner::new("stdout", &ch, 0, !watch_abort, watch_abort, &query);
+        scanner.page_cfg.fallback = GB18030;
+        ch.push(b"\xd6\xd01234");
+        assert!(matches!(scanner.scan_page(&query), (None, false)));
+        ch.push(b"\xc2\xa9\n");
+        let hit = match (watch_abort, scanner.scan_page(&query).0) {
+            (false, Some(ScanHit::Ready(hit))) => hit,
+            (true, Some(ScanHit::Abort(hit))) => {
+                assert_eq!(hit.reason, "aborted_on_text");
+                hit.matched
+            }
+            _ => panic!("missing GB18030 match, watch_abort={watch_abort}"),
+        };
+        assert_eq!(hit.text, "漏");
+        assert_eq!(hit.line, "中1234漏");
+        assert_eq!(hit.next_offset, 8);
+        assert!(!hit.line_truncated);
+    }
+}
+
+#[tokio::test]
+async fn literal_timeout_after_utf16_bom_resumes_at_the_first_complete_line() {
+    let spec = ReadyTextSpec {
+        pattern: "READY".into(),
+        is_regex: false,
+        case_insensitive: false,
+        line_end: Some(true),
+        stream: StreamSelection::Stdout,
+        abort_on_text: Vec::new(),
+        abort_on_error: false,
+    };
+    for encode in [u16::to_le_bytes as fn(u16) -> [u8; 2], u16::to_be_bytes] {
+        let (out, err) = make_channels();
+        out.push(&encode(0xfeff));
+        let first = run_on_channels(&out, &err, &spec, &WaitOptions::default()).await;
+        assert_eq!(first.wait_reason, "timeout");
+        let offset_bytes = first.search_resume.unwrap().offset_bytes;
+        assert_eq!(offset_bytes, Some(2));
+        out.push(
+            &"READY\nX\u{feff}READY\n"
+                .encode_utf16()
+                .flat_map(encode)
+                .collect::<Vec<_>>(),
+        );
+        let opts = WaitOptions {
+            offset_bytes,
+            ..WaitOptions::default()
+        };
+        let resumed = run_on_channels(&out, &err, &spec, &opts).await;
+        assert_eq!(resumed.wait_reason, "matched");
+        let hit = resumed.matched.unwrap();
+        assert_eq!(hit.next_offset, 12);
+        assert_eq!(hit.line, "READY");
+        assert!(!hit.line_truncated);
+        assert!(!scanner::offset_starts_line(&out, 4));
+        assert!(!scanner::offset_starts_line(&out, 18));
+    }
+    let plain = OutputChannel::new(StreamEncoding::Utf16Le, true);
+    plain.push(b"X\0");
+    assert!(!scanner::offset_starts_line(&plain, 2));
+}
+
+#[test]
+fn literal_wait_uses_the_same_legacy_decoder_for_text_and_offsets() {
+    let ch = OutputChannel::new(StreamEncoding::Auto, true);
+    ch.push(&GB18030.encode("状态:已完成🚀!\n").0);
+    let finder = LiteralFinder::new(&["已完成🚀".into()], false);
+    let mut state = LiteralStreamState::new("stdout", &ch, 0, finder.max_utf16());
+    let cfg = PageCfg {
+        strip_ansi: true,
+        fallback: GB18030,
+        limit: None,
+    };
+    let (hit, _) = state.scan_page(&finder, Some(true), cfg);
+    let hit = hit.unwrap();
+    assert_eq!(
+        hit.next_offset,
+        GB18030.encode("状态:已完成🚀").0.len() as u64
+    );
+    assert_eq!(hit.line, "状态:已完成🚀!");
 }
 
 #[tokio::test]
@@ -1161,7 +1365,6 @@ async fn text_wait_stops_spinning_on_spill_cap_saturation_and_preserves_port_abo
                 error_regex: Some(error_abort_regex()),
             },
             strip_ansi: true,
-            fallback: legacy_fallback_encoding(),
         },
     };
     let wait_calls = AtomicUsize::new(0);

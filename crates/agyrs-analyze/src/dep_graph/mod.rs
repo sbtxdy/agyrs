@@ -1,5 +1,6 @@
 //! `dep_graph`: Zero-LSP static import/reverse-dependency graph and cycle detection.
 
+pub(crate) mod bindings;
 pub(crate) mod cache;
 mod cache_state;
 pub(crate) mod call_cache;
@@ -633,13 +634,13 @@ pub(crate) fn reverse_dependents(
     reached
 }
 
-/// Loads the full repository dependency graph (preferring warm `WorkspaceEngine` cache).
+/// Borrows the published graph by Arc, falling back to a private disk snapshot.
 pub(crate) fn load_full_dep_graph(
     root: &Path,
     analyzer: &dyn AstAnalyzer,
     engine: Option<&agyrs_core::workspace::WorkspaceEngine>,
     deadline: Instant,
-) -> FullDepGraphSnapshot {
+) -> Arc<FullDepGraphSnapshot> {
     let canon_root = canonicalize_best_effort(root);
     let opts = DepGraphOpts {
         root: canon_root.clone(),
@@ -668,7 +669,7 @@ pub(crate) fn load_full_dep_graph(
             return snap;
         }
     }
-    execute_full_dep_graph_disk(opts, analyzer)
+    Arc::new(execute_full_dep_graph_disk(opts, analyzer))
 }
 
 fn execute_full_dep_graph_disk(

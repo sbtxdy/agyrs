@@ -25,6 +25,8 @@ struct TraceArgs {
     max_depth: Option<usize>,
     #[arg(long)]
     semantic: bool,
+    #[arg(long)]
+    exclude_tests: bool,
     #[command(flatten)]
     limit: MaxResultsArg,
     #[command(flatten)]
@@ -64,6 +66,9 @@ pub(super) async fn run_trace_cli(
     insert_opt(&mut payload, "max_results", cli.limit.max_results);
     if cli.semantic {
         payload.insert("semantic".into(), Value::Bool(true));
+    }
+    if cli.exclude_tests {
+        payload.insert("exclude_tests".into(), Value::Bool(true));
     }
     let cfg = common.lsp_runtime_config(&mut payload)?;
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;

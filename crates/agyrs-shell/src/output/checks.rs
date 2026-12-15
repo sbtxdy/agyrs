@@ -1,7 +1,7 @@
 //! Host-owned verification history. Shell owns admission, process lifetime and raw capture.
 
-use super::OutputChannel;
 use super::compact::{capture_stream, coverage_note};
+use super::{OutputChannel, StreamEncoding};
 use agyrs_core::process::ExecOutput;
 use serde_json::{Value, json};
 use std::future::Future;
@@ -33,8 +33,18 @@ impl CheckCapture {
         exit_code: Option<i32>,
         timed_out: bool,
     ) -> Self {
-        let out = capture_stream(stdout, None);
-        let err = capture_stream(stderr, None);
+        Self::read_with_encoding(stdout, stderr, exit_code, timed_out, None)
+    }
+
+    pub(crate) fn read_with_encoding(
+        stdout: &OutputChannel,
+        stderr: &OutputChannel,
+        exit_code: Option<i32>,
+        timed_out: bool,
+        encoding: Option<StreamEncoding>,
+    ) -> Self {
+        let out = capture_stream(stdout, encoding);
+        let err = capture_stream(stderr, encoding);
         let truncated = !coverage_note(&out, &err).is_empty()
             || !stdout.reached_eof()
             || !stderr.reached_eof()
@@ -116,7 +126,6 @@ impl PendingCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::output::StreamEncoding;
 
     #[tokio::test]
     async fn unavailable_check_has_no_current_id_on_handoff_or_launch_failure() {
@@ -128,6 +137,30 @@ mod tests {
         assert_eq!(check.receipt("pending"), unavailable);
         assert_eq!(check.receipt("unknown"), unavailable);
         assert_eq!(check.failed_to_start().await, unavailable);
+    }
+
+    #[test]
+    fn auto_big_endian_capture_preserves_the_gap_and_skips_split_surrogates() {
+        let stdout = OutputChannel::with_config(crate::output::ChannelConfig {
+            memory_cap: 7,
+            spill_cap: 0,
+            tail_capacity: 7,
+            ..Default::default()
+        });
+        let raw: Vec<_> = "\u{feff}A🚀truncated🚀Z\n"
+            .encode_utf16()
+            .flat_map(u16::to_be_bytes)
+            .collect();
+        stdout.push(&raw);
+        stdout.finish();
+        let stderr = OutputChannel::new(StreamEncoding::Auto, true);
+        stderr.finish();
+        let result = CheckCapture::read(&stdout, &stderr, Some(1), false);
+        assert!(result.truncated);
+        assert_eq!(
+            result.output.stdout,
+            format!("A\n...[truncated {} bytes]...\nZ\n", raw.len() - 8)
+        );
     }
 
     #[test]

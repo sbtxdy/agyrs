@@ -372,8 +372,14 @@ const STALE_DOC_PATTERNS = [
     fix: "Diagnostics are CLI-only (`agyrs doctor|port-listeners|file-locks`); `-ShellTools` only accepts the 7 stateful shell MCP tools.",
   },
   {
-    re: /\b(?:agyrs-code(?!-intel)|AGENTS\.unix\.md|mcp_config\.unix\.template\.json|install-plugin\.sh|check\.sh|Claude Code|hookSpecificOutput)\b|Unix pipe(?:line)?s|agyrs-shell:\/\/logs\//i,
+    re: /\b(?:agyrs-code(?!-intel)|AGENTS\.unix\.md|mcp_config\.unix\.template\.json|install-plugin\.sh|check\.sh|Claude Code)\b|Unix pipe(?:line)?s|agyrs-shell:\/\/logs\//i,
     fix: "Remove references to retired Unix/macOS cross-platform artifacts (`agyrs-code`, `AGENTS.unix.md`, `install-plugin.sh`, `check.sh`, `Unix pipelines`), retired Claude Code hooks, and removed `agyrs-shell://logs/` resource templates.",
+  },
+  {
+    // The Codex SessionStart probe reads this field from its native hook response.
+    re: /\bhookSpecificOutput\b/i,
+    exclude: new Set(["scripts/prefix-budget.mjs"]),
+    fix: "Use Antigravity injectSteps for Antigravity hooks. Only Codex probes consume hookSpecificOutput.",
   },
   {
     re: /(?:skills\/agyrs-(?:recon|atomic-refactor|cli|shell)|skill:\/\/agyrs-(?:recon|atomic-refactor|cli|shell)|\bagyrs-(?:recon|atomic-refactor|cli|shell)-guide)\b/i,

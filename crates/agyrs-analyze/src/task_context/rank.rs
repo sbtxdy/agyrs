@@ -1,16 +1,13 @@
-use super::{Context, MAX_FILE_BYTES, WalkedFile, read_current_text};
+mod retrieval;
+
+use super::{Context, WalkedFile};
 use crate::diff_impact::callers::line_calls_symbol;
 use crate::diff_impact::callers_filter::is_rust_inline_test_attr;
 use agyrs_core::budget::{slice_safe_chars, slice_safe_chars_tail};
 use agyrs_core::lang::is_test_path;
-use agyrs_core::workspace::FileFingerprint;
-use rayon::prelude::*;
 use regex::{Regex, RegexSet, RegexSetBuilder};
 use std::cmp::Reverse;
-use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Instant;
 
 const ACTIONS: &[(&str, &str)] = &[
     ("失效", "invalidate|invalidation|invalidating"),
@@ -29,6 +26,11 @@ const ACTIONS: &[(&str, &str)] = &[
     ("回滚", "rollback|revert|撤回|undo"),
     ("取消", "cancel"),
     ("重命名", "rename"),
+    ("安装", "install|setup|装配"),
+    ("排序", "rank|sort|排名"),
+    ("同步", "sync|update|更新"),
+    ("续读", "resume|cursor|continuation"),
+    ("预演", "dry[_-]?run|preview"),
     ("删除", "delete|deletion|remove|removal|移除|去掉"),
     ("禁用", "disable|关闭"),
     ("启用", "enable|开启"),
@@ -64,7 +66,12 @@ const ALIASES: &[(&str, &str)] = &[
     ("超时", "timeout"),
     ("配置", "config"),
     ("检查点", "checkpoint"),
-    ("编码", "encoding|encode"),
+    ("事务", "transaction"),
+    ("编码", "encoding|encode|decode|charset|乱码"),
+    ("工作流", "work[_-]?flow"),
+    ("卡住", "hang|block|wait|阻塞"),
+    ("误报", "false[_-]?positive|filter"),
+    ("漏报", "false[_-]?negative|missing|filter"),
     ("读取", "read"),
     ("写入", "write"),
     ("命令", "command"),
@@ -74,7 +81,7 @@ const ALIASES: &[(&str, &str)] = &[
     ("环境变量", "env"),
     ("作业", "job"),
     ("工作区", "workspace"),
-    ("宿主", "host"),
+    ("宿主", "host|profile"),
     ("插件", "plugin"),
     ("工具", "tool"),
     ("参数", "param|args"),
@@ -106,6 +113,7 @@ fn is_optimization_word(word: &str) -> bool {
 
 pub(super) struct Query {
     terms: RegexSet,
+    words: RegexSet,
     labels: Vec<String>,
     actions: RegexSet,
     optimization_hint: Option<Regex>,
@@ -115,6 +123,29 @@ pub(super) struct Query {
     identifiers: Option<Regex>,
     paths: Vec<String>,
     multiple_files: bool,
+}
+
+// Share the same lexical test boundary with the comment/declaration collector.
+#[derive(Default)]
+struct InlineTests {
+    active: bool,
+    test_attr: bool,
+}
+
+impl InlineTests {
+    fn observe(&mut self, raw: &str) -> bool {
+        if raw.starts_with('}') {
+            self.active = false;
+        }
+        if raw.starts_with("#[") {
+            self.test_attr |= is_rust_inline_test_attr(raw);
+        } else if !raw.starts_with(char::is_whitespace) && !raw.is_empty() && !raw.starts_with("//")
+        {
+            self.active = raw.starts_with("mod tests {") || self.test_attr;
+            self.test_attr = false;
+        }
+        self.active
+    }
 }
 
 struct MatchedLine<'a> {
@@ -219,11 +250,10 @@ impl Query {
                 }
             }
         }
-        tokenized.make_ascii_lowercase();
-        for word in tokenized
-            .split(|ch: char| !ch.is_alphanumeric())
-            .filter(|word| !word.is_empty())
-        {
+        let tokenized = retrieval::identifier_words(&tokenized)
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>();
+        for word in tokenized.iter().map(String::as_str) {
             if matches!(
                 word,
                 "请" | "帮我" | "修复" | "调整" | "修改" | "的" | "问题" | "please" | "fix" | "the"
@@ -245,7 +275,8 @@ impl Query {
                     .or_else(|| {
                         ACTIONS.iter().chain(ALIASES).enumerate().find(
                             |&(_, &(phrase, aliases))| {
-                                scan.contains(phrase) && aliases.split('|').any(|term| term == word)
+                                (!word.is_ascii() || scan.contains(phrase))
+                                    && aliases.split('|').any(|term| term == word)
                             },
                         )
                     })
@@ -315,6 +346,10 @@ impl Query {
                 .map_err(|error| error.to_string())?,
             first: Regex::new(&format!("(?i){}", terms.join("|")))
                 .map_err(|error| error.to_string())?,
+            words: RegexSetBuilder::new(terms.iter().map(|pattern| format!("^(?:{pattern})$")))
+                .case_insensitive(true)
+                .build()
+                .map_err(|error| error.to_string())?,
             terms: RegexSetBuilder::new(terms)
                 .case_insensitive(true)
                 .build()
@@ -346,24 +381,23 @@ impl Query {
             })
     }
 
+    #[cfg(test)]
     fn best(&self, path: &str, text: &str) -> Vec<Hit> {
-        let group = if path.ends_with(".md") {
-            if path.starts_with("specs/")
-                || path.ends_with("AGENTS.md")
-                || path.ends_with("CONTRIBUTING.md")
-            {
-                Group::Rule
-            } else {
-                Group::Doc
-            }
-        } else if is_test_path(Path::new(path)) || path.starts_with("tests/") {
-            Group::Test
-        } else {
-            Group::Code
-        };
+        let lines: Vec<_> = text
+            .lines()
+            .map(|raw| MatchedLine {
+                raw,
+                terms: self.term_mask(raw.trim()),
+            })
+            .collect();
+        self.rank_lines(path, text, &lines)
+    }
+
+    fn rank_lines(&self, path: &str, text: &str, lines: &[MatchedLine<'_>]) -> Vec<Hit> {
+        let group = Group::for_path(path);
         let all_terms = u64::MAX >> (u64::BITS as usize - self.terms.len());
         let path_terms = self.term_mask(path);
-        let file_terms = self.term_mask(text);
+        let file_terms = lines.iter().fold(0, |mask, line| mask | line.terms);
         let file_name = Path::new(path)
             .file_stem()
             .and_then(|s| s.to_str())
@@ -389,36 +423,15 @@ impl Query {
             return Vec::new();
         }
         let mut best: [Option<RankedLine<'_>>; 2] = [None, None];
-        let mut test_module = false;
-        let mut test_attr = false;
+        let mut tests = InlineTests::default();
+        let rust_source = group == Group::Code && path.ends_with(".rs");
         let entry = matches!(
             path.rsplit('/').next(),
             Some("mod.rs" | "lib.rs" | "__init__.py" | "index.ts" | "index.js")
         );
-        // Overlapping windows and declaration bodies share the same per-line matches.
-        let lines: Vec<_> = text
-            .lines()
-            .map(|raw| MatchedLine {
-                raw,
-                terms: self.term_mask(raw.trim()),
-            })
-            .collect();
         for (index, &MatchedLine { raw, terms }) in lines.iter().enumerate() {
             let line = raw.trim();
-            if group == Group::Code && path.ends_with(".rs") {
-                if raw.starts_with('}') {
-                    test_module = false;
-                }
-                if raw.starts_with("#[") {
-                    test_attr |= is_rust_inline_test_attr(raw);
-                } else if !raw.starts_with(char::is_whitespace)
-                    && !line.is_empty()
-                    && !line.starts_with("//")
-                {
-                    test_module = raw.starts_with("mod tests {") || test_attr;
-                    test_attr = false;
-                }
-            }
+            let test_module = rust_source && tests.observe(raw);
             if terms == 0 && !path_match {
                 continue;
             }
@@ -451,7 +464,7 @@ impl Query {
                 let nearby = if self.terms.len() <= 2 || group == Group::Doc {
                     &lines[index.saturating_sub(8)..lines.len().min(index + 16)]
                 } else if name.is_some() || condition && coverage + 1 == self.terms.len() {
-                    local_context(&lines, index, name.is_some())
+                    local_context(lines, index, name.is_some())
                 } else {
                     &[][..]
                 };
@@ -516,7 +529,7 @@ impl Query {
                     missing &= !(1 << term);
                 }
                 if missing != 0 && (declared || plural && action) {
-                    for line in declaration_context(&lines, index) {
+                    for line in declaration_context(lines, index) {
                         if !line.raw.trim_start().starts_with(['/', '#', '*']) {
                             missing &= !line.terms;
                         }
@@ -598,13 +611,18 @@ impl Query {
             .zip([group, Group::Test])
             .filter_map(|(candidate, group)| {
                 let candidate = candidate?;
+                let comment = retrieval::is_comment(candidate.source);
                 Some(Hit {
                     path: path.into(),
+                    revision: String::new(),
                     line: candidate.line,
                     score: candidate.score,
                     group,
-                    infer: candidate.missing == 0
-                        || candidate.missing.count_ones() == 1 && candidate.scope.count_ones() >= 3,
+                    comment,
+                    infer: !comment
+                        && (candidate.missing == 0
+                            || candidate.missing.count_ones() == 1
+                                && candidate.scope.count_ones() >= 3),
                     missing: term_indices(candidate.missing)
                         .map(|index| self.labels[index].as_str())
                         .collect::<Vec<_>>()
@@ -612,6 +630,7 @@ impl Query {
                     exact: candidate.exact,
                     fallback,
                     scope: candidate.scope,
+                    association: String::new(),
                     excerpt: self
                         .excerpt(candidate.source)
                         .unwrap_or_else(|| slice_safe_chars(candidate.source, 200).to_owned()),
@@ -650,6 +669,12 @@ fn bounded_term_pattern(word: &str) -> Option<&'static str> {
     // Match identifier starts and CamelCase, avoiding report, await and block.
     match word {
         "port" => Some(r"(?:^|[^a-z])port|(?-i:Port)"),
+        "install|setup|装配" => Some(r"(?:^|[^a-z])(?:install|setup)|(?-i:Install|Setup)|装配"),
+        "sync|update|更新" => Some(r"(?:^|[^a-z])sync|(?-i:Sync)|update|更新"),
+        "hang|block|wait|阻塞" => {
+            Some(r"(?:^|[^a-z])(?:hang|block|wait)|(?-i:Hang|Block|Wait)|阻塞")
+        }
+        "host|profile" => Some(r"(?:^|[^a-z])host|(?-i:Host)|profile"),
         "wait" => Some(r"(?:^|[^a-z])wait|(?-i:Wait)"),
         "lock" => Some(r"(?:^|[^a-z])lock|(?-i:Lock)"),
         "contention|lock" => Some(r"contention|(?:^|[^a-z])lock|(?-i:Lock)"),
@@ -725,7 +750,7 @@ fn declaration_name(line: &str) -> Option<&str> {
     words.next()?.split(['(', '<', ':']).next()
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum Group {
     Code,
     Rule,
@@ -733,20 +758,53 @@ pub(super) enum Group {
     Doc,
 }
 
+impl Group {
+    fn for_path(path: &str) -> Self {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        if name.eq_ignore_ascii_case("AGENTS.md") || name.eq_ignore_ascii_case("CONTRIBUTING.md") {
+            Self::Rule
+        } else if retrieval::is_document(path) {
+            if path.starts_with("specs/") {
+                Self::Rule
+            } else {
+                Self::Doc
+            }
+        } else if is_test_path(Path::new(path)) || path.starts_with("tests/") {
+            Self::Test
+        } else {
+            Self::Code
+        }
+    }
+}
+
 pub(super) struct Hit {
     pub path: String,
+    pub revision: String,
     pub line: usize,
     pub group: Group,
     score: usize,
     pub infer: bool,
+    comment: bool,
     fallback: bool,
     missing: String,
     exact: bool,
     scope: u64,
     excerpt: String,
+    association: String,
 }
 
 impl Hit {
+    pub(super) fn deadline_clue(&self) -> Option<String> {
+        // A graph-only candidate has no directly matched excerpt.
+        if self.excerpt.is_empty() && !self.association.is_empty() {
+            return None;
+        }
+        Some(format!(
+            "{}:{}  {} [unverified: deadline]",
+            self.path, self.line, self.excerpt
+        ))
+    }
+
     pub fn render(&self, owner: Option<(String, usize)>) -> String {
         let name = owner
             .map(|(name, line)| format!("{name} (L{line})  "))
@@ -757,49 +815,20 @@ impl Hit {
             format!("[weak match; missing: {}] ", self.missing)
         };
         format!(
-            "{confidence}{}:{}  {name}{}",
-            self.path, self.line, self.excerpt
+            "{confidence}{}:{}  {name}{}{}",
+            self.path, self.line, self.excerpt, self.association
         )
     }
 }
 
-pub(super) fn search(context: &mut Context<'_>, files: &[WalkedFile], query: &Query) -> Vec<Hit> {
-    let mut cached: HashMap<String, (Arc<str>, FileFingerprint)> = HashMap::new();
-    if let Some(engine) = context.engine {
-        let repo = engine.get_or_create_repo(context.root);
-        if repo.root() == context.root {
-            repo.sync_if_needed(false);
-            let state = repo.read_state();
-            if state.has_healthy_catalog() {
-                for file in files {
-                    if let Some(index) = state.path_to_idx.get(&file.rel_path) {
-                        let indexed = &state.files[*index];
-                        if let Some(text) = &indexed.text {
-                            cached.insert(
-                                file.rel_path.clone(),
-                                (Arc::clone(text), indexed.fingerprint),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let results: Vec<_> = files
-        .par_iter()
-        .map(|file| {
-            if Instant::now() >= context.deadline {
-                return None;
-            }
-            let source = cached
-                .get(&file.rel_path)
-                .map(|(text, fp)| (text.as_ref(), *fp));
-            let (text, _) = read_current_text(&file.abs_path, MAX_FILE_BYTES, source)?;
-            Some(query.best(&file.rel_path, &text))
-        })
-        .collect();
-    context.incomplete |= results.iter().any(Option::is_none);
-    let mut hits: Vec<_> = results.into_iter().flatten().flatten().collect();
+pub(super) use retrieval::is_document;
+
+pub(super) fn search(
+    context: &mut Context<'_>,
+    files: &[WalkedFile],
+    query: &Query,
+) -> (Vec<Hit>, Vec<String>) {
+    let (mut hits, clues) = retrieval::search(context, files, query);
     if hits
         .iter()
         .any(|hit| hit.group == Group::Code && !hit.fallback)
@@ -813,18 +842,6 @@ pub(super) fn search(context: &mut Context<'_>, files: &[WalkedFile], query: &Qu
         hits.retain(|hit| {
             hit.missing.is_empty() || hit.group == Group::Code && (hit.exact || !strong_code)
         });
-    }
-    if query.terms.len() >= 4 {
-        let mut frequency = vec![0usize; query.terms.len()];
-        for term in hits.iter().flat_map(|hit| term_indices(hit.scope)) {
-            frequency[term] += 1;
-        }
-        for hit in &mut hits {
-            // Rank distinctive terms higher within the same declaration/path coverage.
-            hit.score += term_indices(hit.scope)
-                .map(|term| 20 / frequency[term])
-                .sum::<usize>();
-        }
     }
     hits.sort_by_key(|hit| Reverse((hit.missing.is_empty(), hit.score)));
     if !query.actions.is_empty()
@@ -878,13 +895,54 @@ pub(super) fn search(context: &mut Context<'_>, files: &[WalkedFile], query: &Qu
             Reverse((hit.missing.is_empty(), hit.score + affinity))
         });
     }
-    hits
+    (hits, clues)
 }
 
 #[cfg(test)]
 mod dictionary_contract_tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn task_context_covers_engineering_phrases_without_async_await_or_change_noise() {
+        for (phrase, symbol) in [
+            ("安装", "install_plugin"),
+            ("装配", "setup"),
+            ("工作流", "verifyWorkflow"),
+            ("排名", "symbol_rank"),
+            ("排序", "sort_results"),
+            ("同步", "sync_plugin"),
+            ("更新", "update_config"),
+            ("截断", "truncated"),
+            ("续读", "resume_cursor"),
+            ("预演", "dry_run"),
+            ("预演", "preview"),
+            ("事务", "run_transaction"),
+            ("卡住", "hang"),
+            ("阻塞", "readBlock"),
+            ("卡住", "wait_for_job"),
+            ("编码", "charset"),
+            ("乱码", "decode_bytes"),
+            ("宿主", "host_profile"),
+            ("宿主", "profile"),
+            ("误报", "false_positive"),
+            ("漏报", "missing"),
+            ("漏报", "result_filter"),
+        ] {
+            let query = Query::parse(phrase).unwrap();
+            assert_eq!(query.terms.len(), 1, "{phrase}");
+            assert!(query.terms.is_match(symbol), "{phrase}: {symbol}");
+        }
+        for phrase in ["同步", "卡住", "阻塞", "宿主"] {
+            let query = Query::parse(phrase).unwrap();
+            assert!(
+                !query
+                    .terms
+                    .is_match("async fn change_ghost() { future.await; }"),
+                "{phrase}"
+            );
+        }
+    }
 
     #[test]
     fn dictionary_entries_are_unique_nonempty_and_compile_for_both_zh_and_en() {

@@ -1,7 +1,7 @@
 // Opt-in check of the installed Antigravity host against a real agyrs checkout.
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { readFileSync } from 'node:fs'
+import { readFileSync, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -126,13 +126,13 @@ function workflowRequests(includeExecBatch = true) {
       cli: 'search',
     },
     read_slices: {
-      inputs: { max_chars: 2400, slices: [
+      inputs: { max_chars: 2400, session_id: 'agyrs-host-preview', slices: [
         { path: 'crates/agyrs-core/src/workspace/repo.rs', symbol: 'RepoHandle::sync_content' },
         { path, symbols: [symbol], kind: 'fn' },
       ] }, cli: 'read',
     },
     apply_edits: {
-      inputs: { dry_run: true, edits: [{ path, symbol, target: 'self.content_loaded',
+      inputs: { dry_run: true, session_id: 'agyrs-host-preview', edits: [{ path, symbol, target: 'self.content_loaded',
         replacement: '(self.content_loaded)' }] }, cli: 'apply',
     },
   }
@@ -154,14 +154,23 @@ function workflowRequests(includeExecBatch = true) {
   return requests
 }
 
-function verifyWorkflowOutputs(requests) {
+function verifyWorkflowOutputs(requests, workspace) {
   const searchRev = requests.batch_search.output.match(/\[rev:([0-9a-f]{12})\]/)?.[1]
   if (!searchRev || !requests.batch_search.output.includes('self.content_loaded')) {
     throw new Error('Definition search did not return the body and its revision')
   }
-  if (!requests.read_slices.output.includes(searchRev) ||
-      !requests.read_slices.output.includes('self.content_loaded') ||
-      !requests.read_slices.output.includes('[resume slice: ')) {
+  const read = requests.read_slices.output
+  const pending = read.match(/\[resume request: (\{[^\n]+\})\]$/m)?.[1]
+  const resume = pending && JSON.parse(pending)
+  const first = resume?.slices?.[0]
+  const boundary = read.match(/truncated at L(\d+)\//)
+  if (!read.includes(searchRev) || !read.includes('self.content_loaded') ||
+      typeof resume?.cwd !== 'string' || !isAbsolute(resume.cwd) || relative(realpathSync.native(resume.cwd), workspace) !== '' ||
+      resume.session_id !== requests.read_slices.inputs.session_id ||
+      resume.slices?.length !== 1 || first.path !== requests.read_slices.inputs.slices[0].path ||
+      first.expected_rev !== read.match(/\[rev:([0-9a-f]{12})/)?.[1] ||
+      !boundary || first.start_line !== Number(boundary[1]) + 1 ||
+      !Number.isInteger(first.end_line) || first.end_line < first.start_line) {
     throw new Error('Budgeted multi-symbol read must include the short body and continuation')
   }
   if (!requests.apply_edits.output.includes(searchRev) ||
@@ -179,7 +188,7 @@ function main(argv) {
     return
   }
   if (positionals.length > 1) throw new Error('Expected one agyrs source workspace')
-  const workspace = resolve(positionals[0] ?? join(dirname(script), '..'))
+  const workspace = realpathSync.native(resolve(positionals[0] ?? join(dirname(script), '..')))
   const config = JSON.parse(readFileSync(join(pluginDir, 'mcp_config.json'), 'utf8')).mcpServers.agyrs
   const golden = values.oracle ? JSON.parse(readFileSync(values.oracle, 'utf8')) : null
   if (values.workflows && values.oracle) throw new Error('--oracle applies to the baseline scenario')
@@ -208,7 +217,7 @@ function main(argv) {
     }
   }
   if (values.workflows) {
-    verifyWorkflowOutputs(requests)
+    verifyWorkflowOutputs(requests, workspace)
   } else if (!/^  \d+: /m.test(requests.batch_search.output) ||
       slices.some(s => !requests.read_slices.output.includes('== ' + s.path + ' [rev:'))) {
     throw new Error('The chosen workspace must contain the real agyrs search and symbol fixtures')

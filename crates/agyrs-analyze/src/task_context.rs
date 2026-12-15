@@ -2,6 +2,11 @@ mod impact;
 mod overview;
 mod rank;
 
+#[cfg(test)]
+mod overview_tests;
+#[cfg(test)]
+mod retrieval_tests;
+
 use crate::diff_impact::callers_filter::collect_rust_inline_test_ranges;
 use crate::refs::{discover_definitions, parse_symbol_query};
 use crate::workspace_io::Report;
@@ -32,11 +37,13 @@ struct Context<'a> {
     analyzer: &'a dyn AstAnalyzer,
     engine: Option<&'a WorkspaceEngine>,
     deadline: Instant,
+    request: &'a tokio::sync::oneshot::Sender<()>,
     incomplete: bool,
     last_source: Option<Source>,
 }
 
 type Sections = Vec<(&'static str, Vec<String>)>;
+const LOCAL_CLUES: &str = "Local clues";
 
 struct Owner {
     name: String,
@@ -67,6 +74,10 @@ fn enclosing(symbols: &[OutlineSymbol], line: usize) -> Option<(&OutlineSymbol, 
 }
 
 impl Context<'_> {
+    fn expired(&self) -> bool {
+        self.request.is_closed() || Instant::now() >= self.deadline
+    }
+
     fn symbols(
         &self,
         path: &Path,
@@ -93,7 +104,7 @@ impl Context<'_> {
     }
 
     fn source(&mut self, path: &Path) -> Option<&Source> {
-        if Instant::now() >= self.deadline {
+        if self.expired() {
             self.incomplete = true;
             return None;
         }
@@ -149,11 +160,46 @@ impl Context<'_> {
     }
 
     fn sections(&mut self, files: &[WalkedFile], query: &Query) -> Sections {
-        let hits = rank::search(self, files, query);
+        let (hits, clues) = rank::search(self, files, query);
+        self.ranked_sections(hits, clues)
+    }
+
+    fn ranked_sections(&mut self, mut hits: Vec<rank::Hit>, mut clues: Vec<String>) -> Sections {
         let mut code = Vec::new();
         let mut impact = impact::Impact::default();
-        for hit in hits.iter().filter(|hit| hit.group == Group::Code).take(3) {
-            let owner = self.owner(&self.root.join(&hit.path), hit.line);
+        for hit in hits
+            .iter_mut()
+            .filter(|hit| hit.group == Group::Code)
+            .take(3)
+        {
+            let path = self.root.join(&hit.path);
+            // Preserve only observed text on deadline. A confirmed revision
+            // mismatch must never be reported as a current location.
+            let current = self
+                .source(&path)
+                .map(|source| content_rev(&source.text) == hit.revision);
+            if current == Some(false) {
+                self.incomplete = true;
+                continue;
+            }
+            if self.expired() {
+                self.incomplete = true;
+                if !self.request.is_closed()
+                    && let Some(clue) = hit.deadline_clue()
+                {
+                    clues.push(clue);
+                }
+                continue;
+            }
+            if current.is_none() {
+                self.incomplete = true;
+                continue;
+            }
+            let owner = self.owner(&path, hit.line);
+            if owner.as_ref().is_some_and(|owner| owner.test) {
+                hit.group = Group::Test;
+                continue;
+            }
             if code.is_empty() && hit.infer {
                 impact = self.impact(&hit.path, owner.as_ref(), None);
             }
@@ -167,6 +213,9 @@ impl Context<'_> {
                 .collect()
         };
         let mut sections = impact.sections(code);
+        // Reserve this position in view_rev even when a later query finds a
+        // direct match, so unchanged caller and documentation sections stay aligned.
+        sections.insert(1, (LOCAL_CLUES, clues));
         sections.extend([
             ("Rules", group(Group::Rule)),
             ("Related tests", group(Group::Test)),
@@ -197,7 +246,12 @@ fn render(
             }
         );
         let rev = content_rev(&section);
-        if !delta || prior.next() != Some(&rev) {
+        let show = if delta {
+            prior.next() != Some(&rev)
+        } else {
+            title != LOCAL_CLUES || !lines.is_empty()
+        };
+        if show {
             body.push_str(&section);
         }
         revs.push(rev);
@@ -302,8 +356,11 @@ pub(super) async fn run(
     };
     let (mut budget, deadline) = compute_analyze_budget(&config, max_chars);
     budget.chars = budget.chars.min(max_chars.unwrap_or(usize::MAX));
+    // Dropping the waiting future closes the receiver even while Rayon is busy.
+    let (request, _waiting) = tokio::sync::oneshot::channel::<()>();
     spawn_rayon(move || {
         let mut context = Context {
+            request: &request,
             root: &root,
             analyzer: analyzer.as_ref(),
             engine: config.workspace_engine,
@@ -311,6 +368,9 @@ pub(super) async fn run(
             incomplete: false,
             last_source: None,
         };
+        if request.is_closed() {
+            return ToolOutput::err("Cancelled before task_context scan.");
+        }
         let sections = if let Some(symbol) = symbol {
             let (defs, truncated) = discover_definitions(
                 &root,
@@ -348,7 +408,7 @@ pub(super) async fn run(
             let files = walk_repo_files(&root, &root, MAX_FILES, deadline, |path, rel| {
                 is_code_file_for_callers(path)
                     || if query.is_some() {
-                        rel.ends_with(".md")
+                        rank::is_document(rel)
                     } else {
                         overview::is_manifest(rel)
                     }
@@ -374,7 +434,7 @@ pub(super) async fn run(
             sections,
             &scope,
             previous.as_deref(),
-            context.incomplete || Instant::now() >= deadline,
+            context.incomplete || context.expired(),
             budget,
         )
         .into_output()

@@ -174,6 +174,8 @@ function Get-BytesSha256Hex {
     }
 }
 
+$OutputEnvKeys = @('AGYRS_OUTPUT_PROFILE', 'AGYRS_OUTPUT_DEDUP', 'AGYRS_READ_EXPAND', 'AGYRS_MAX_INLINE_BYTES')
+
 function Invoke-PluginEngine {
     param([string]$Image, [string[]]$Arguments, [string]$HostProfile, $ServerEnv, [string]$StdinText)
     $start = [Diagnostics.ProcessStartInfo]::new($Image)
@@ -199,9 +201,9 @@ function Invoke-PluginEngine {
     }
     $configuredHost = Get-ConfigField $ServerEnv 'AGYRS_HOST_PROFILE'
     $childEnv['AGYRS_HOST_PROFILE'] = if ($configuredHost) { [string]$configuredHost } else { $HostProfile }
-    foreach ($key in @('AGYRS_IPC_DIR', 'AGYRS_PLUGIN_DATA', 'PLUGIN_DATA', 'AGYRS_OUTPUT_PROFILE')) {
-        $value = Get-ConfigField $ServerEnv $key
-        if ($value) { $childEnv[$key] = [string]$value } else { $childEnv.Remove($key) }
+    foreach ($key in @('AGYRS_IPC_DIR', 'AGYRS_PLUGIN_DATA', 'PLUGIN_DATA') + $OutputEnvKeys) {
+        $value = [string](Get-ConfigField $ServerEnv $key)
+        if ($value) { $childEnv[$key] = $value } else { $childEnv.Remove($key) }
     }
 
     $process = [Diagnostics.Process]::Start($start)
@@ -1348,9 +1350,9 @@ try {
         throw "The candidate binary version does not match plugin.json ($pluginVersion)."
     }
     # In dual-host mode reject an incompatible engine before replacing either installation.
-    if ($HostTarget -ne 'Antigravity') { Assert-CodexDirectLaunch $ReleaseExe }
+    if ($HostTarget -ne 'Antigravity') { $codexCandidate = Read-CodexCandidate $ReleaseExe -Skills }
     if ($HostTarget -eq "Codex") {
-        Sync-CodexMarketplace
+        Sync-CodexMarketplace -Candidate $codexCandidate
         return
     }
     # The profile flag is specific to the unified host. An older code-only image must fail here.
@@ -1560,7 +1562,7 @@ try {
     Show-AntigravityReload $TargetExe $serverEnv -ExpectedSha $binariesMap.agyrs.sha256
 
     if ($HostTarget -eq "All") {
-        Sync-CodexMarketplace
+        Sync-CodexMarketplace -Candidate $codexCandidate
         Test-AntigravityInstall
     }
 } finally {

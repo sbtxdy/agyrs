@@ -16,7 +16,9 @@ use crate::ignore_rules::{
     RootIgnore, build_repo_walk_builder, path_has_default_ignored_segment, path_has_hidden_segment,
     repo_walk_with_overrides,
 };
-use crate::paths::{canonicalize_best_effort, find_git_root, rel_posix_under, to_posix_path};
+use crate::paths::{
+    canonicalize_best_effort, find_git_root, rel_posix_under, to_posix_path, to_windows_io_path,
+};
 use ignore::WalkState;
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashSet};
@@ -28,6 +30,15 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub(super) const MAX_WALK_DEPTH: usize = 32;
 /// Maximum sampled blind-spot / unreadable paths recorded per catalog walk (matching `agyrs-search`).
 const MAX_WALK_SKIP_SAMPLES: usize = 5;
+
+/// Windows directory enumeration can return the parent's cached timestamp for
+/// an entry. Probe the directory itself at both collection and validation time.
+pub(super) fn directory_mtime(path: &Path) -> Option<i128> {
+    let meta = to_windows_io_path(path).symlink_metadata().ok()?;
+    (meta.is_dir() && !meta.file_type().is_symlink())
+        .then(|| FileFingerprint::from_metadata(&meta).mtime_ns)
+        .filter(|time| *time != 0)
+}
 
 /// Walk a snapshot, including hidden paths only when the caller supplies them and their ancestors.
 pub fn walk_snapshot(
@@ -373,11 +384,7 @@ pub(super) fn walk_workspace_catalog(
                 if prunes_directory(path, &overrides) {
                     return WalkState::Skip;
                 }
-                let mtime_ns = entry
-                    .metadata()
-                    .ok()
-                    .map(|m| FileFingerprint::from_metadata(&m).mtime_ns)
-                    .unwrap_or(0);
+                let mtime_ns = directory_mtime(path).unwrap_or_default();
                 flusher.dirs.push(IndexedDir {
                     rel_posix,
                     abs_path: path.to_path_buf(),

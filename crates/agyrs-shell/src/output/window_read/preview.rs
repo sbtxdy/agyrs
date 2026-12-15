@@ -3,7 +3,6 @@
 use super::{read_head_preview_raw, read_retained_tail_raw};
 use crate::output::ansi::{AnsiMode, AnsiState, strip_ansi_streaming};
 use crate::output::channel::OutputChannel;
-use crate::output::encoding::legacy_fallback_encoding;
 use crate::output::sanitize::{
     BINARY_PROBE_BYTES, detect_binary_decoded_text, detect_binary_stream, format_binary_placeholder,
 };
@@ -53,7 +52,7 @@ pub fn preview_head_and_tail(
         preview_bytes,
         failed,
         strip_ansi,
-        legacy_fallback_encoding(),
+        channel.encoding().fallback_encoding(),
     )
 }
 

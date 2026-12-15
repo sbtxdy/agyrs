@@ -3,7 +3,7 @@
 use super::code::skip_quoted_bytes;
 use crate::sfc::{attr_has_word, detect_sfc_script_lang, scan_sfc_top_tags};
 use crate::ts::extract::{
-    clean_name, extract_ts_js_from_str, leaf_symbol, make_symbol, shift_symbol_lines,
+    clean_name, extract_ts_js_from_str, leaf_symbol, make_symbol, shift_symbol_positions,
 };
 use crate::ts::markup_config::extract_css_from_str;
 use agyrs_core::OutlineSymbol;
@@ -295,11 +295,14 @@ pub(crate) fn extract_sfc_symbols(lines: &[&str], is_svelte: bool) -> Vec<Outlin
                                 inner,
                                 inner_lines,
                             );
-                            shift_symbol_lines(&mut children, inner_offset);
                         } else if tag.tag_lower == "style" {
                             children = extract_css_from_str(inner, inner_lines);
-                            shift_symbol_lines(&mut children, inner_offset);
                         }
+                        shift_symbol_positions(
+                            &mut children,
+                            inner_offset,
+                            inner_start - line_starts[inner_offset],
+                        );
                     }
                 }
                 let label = format_sfc_tag_label(&tag.tag_lower, tag.raw_attrs);
@@ -402,7 +405,7 @@ pub(crate) fn extract_astro_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
             let inner = inner_lines.join("\n");
             if !inner.trim().is_empty() {
                 children = extract_ts_js_from_str(FileLang::TypeScript, &inner, inner_lines.len());
-                shift_symbol_lines(&mut children, open_idx + 1);
+                shift_symbol_positions(&mut children, open_idx + 1, 0);
             }
         }
         symbols.push(make_symbol(
@@ -418,7 +421,7 @@ pub(crate) fn extract_astro_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
 
     if body_start < lines.len() {
         let mut body_syms = extract_sfc_symbols(&lines[body_start..], true);
-        shift_symbol_lines(&mut body_syms, body_start);
+        shift_symbol_positions(&mut body_syms, body_start, 0);
         symbols.extend(body_syms);
     }
 

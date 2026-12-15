@@ -97,6 +97,48 @@ fn skips_tap_subtest_and_ok_lines_when_diagnosing() {
 }
 
 #[test]
+fn diagnoses_git_bash_drive_paths_on_failure_across_split_and_merged_streams() {
+    let missing = "rg: \x1b[31m/d/private\x1b[0m: 系统找不到指定的路径。 (os error 3)";
+    let mut ctx = base_ctx("rg needle /d/private", missing);
+    let expected = diagnose_failure_hint(&ctx).expect("drive-path hint");
+    assert!(expected.contains("D:/...") && expected.contains("cygpath -m"));
+    assert!(!expected.contains("private"));
+    ctx.stderr = "initial output";
+    ctx.stderr_tail = Some(missing);
+    assert_eq!(diagnose_failure_hint(&ctx).as_ref(), Some(&expected));
+    ctx.stderr_tail = None;
+    ctx.stdout = missing;
+    assert_eq!(diagnose_failure_hint(&ctx), None);
+    ctx.stderr = "";
+    assert_eq!(diagnose_failure_hint(&ctx).as_ref(), Some(&expected));
+    ctx.merge_stderr = true;
+    ctx.stdout = "initial output";
+    ctx.stdout_tail = Some(missing);
+    assert_eq!(diagnose_failure_hint(&ctx).as_ref(), Some(&expected));
+    ctx.runtime = Runtime::Pwsh;
+    assert_eq!(diagnose_failure_hint(&ctx), None);
+    ctx.runtime = Runtime::Bash;
+    for code in [0, -1] {
+        ctx.exit_code = code;
+        assert_eq!(diagnose_failure_hint(&ctx), None);
+    }
+}
+
+#[test]
+fn git_bash_path_hint_ignores_tap_and_preserves_more_specific_diagnostics() {
+    let mut ctx = base_ctx(
+        "node --test",
+        "# Subtest: /d/a ENOENT\nok 1 - /d/b ENOENT\n",
+    );
+    assert_eq!(diagnose_failure_hint(&ctx), None);
+    ctx.stderr = "error: /d/private";
+    ctx.stderr_tail = Some("file not found");
+    assert_eq!(diagnose_failure_hint(&ctx), None);
+    ctx.stderr = "EBUSY: sharing violation\nrg: /d/private: file not found";
+    assert!(diagnose_failure_hint(&ctx).unwrap().contains("file-locks"));
+}
+
+#[test]
 fn requires_same_line_listen_or_bind_for_10013_hint() {
     // Bare 10013 without listen/bind -> None
     let bare = base_ctx(

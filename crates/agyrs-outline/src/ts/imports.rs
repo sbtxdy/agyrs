@@ -7,7 +7,8 @@ use std::path::Path;
 use tree_sitter::Node;
 
 use super::extract::{
-    node_line_span, parse_tree_for_lang, rust_has_cfg_test, rust_has_visibility, strip_quotes,
+    node_line_span, parse_tree_for_lang, rust_has_cfg_test, rust_has_visibility, rust_is_test_item,
+    strip_quotes,
 };
 use super::noise::has_interpolation_child;
 use super::walk::{
@@ -532,7 +533,7 @@ fn collect_rust_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModule
             | "type_item"
             | "macro_definition"
             | "extern_crate_declaration" => {
-                if rust_has_cfg_test(node, src) {
+                if rust_is_test_item(node, src) {
                     WalkControl::SkipChildren
                 } else {
                     WalkControl::Continue
@@ -585,6 +586,11 @@ fn collect_python_imports(root: Node<'_>, src: &[u8], out: &mut Vec<ImportedModu
             for ch in node.children_by_field_name("name", &mut c) {
                 if let Some(spec) = extract_python_import_name(ch, src) {
                     push_import(out, spec, "import", node, 0, false);
+                    if let Some(import) = out.last_mut() {
+                        import.alias = ch
+                            .child_by_field_name("alias")
+                            .map(|alias| node_text(alias, src).to_owned());
+                    }
                 }
             }
             WalkControl::SkipChildren

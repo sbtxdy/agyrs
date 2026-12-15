@@ -29,6 +29,10 @@ const PWSH_STATUS_SETTLEMENT: &str = concat!(
     r#"if ($agyrsFinalExit -and ![object]::ReferenceEquals($agyrsPreviousExit, $agyrsFinalExit)) { $agyrsFinalExit } else { 1 } }"#,
 );
 
+pub(super) fn is_pwsh_smart_quote(ch: char) -> bool {
+    matches!(ch, '\u{2018}'..='\u{201F}')
+}
+
 /// Returns `true` when `command` can be embedded directly inside `try { ... } finally { ... }`
 /// without running the slower nested-Base64 + double `[ScriptBlock]::Create` AST rewriter.
 ///
@@ -40,9 +44,7 @@ fn can_use_direct_pwsh_wrapper(command: &str) -> bool {
     if command.contains('\0')
         || command.contains('`')
         || command.contains("<#")
-        || command
-            .chars()
-            .any(|c| matches!(c, '\u{2018}'..='\u{201F}'))
+        || command.chars().any(is_pwsh_smart_quote)
     {
         return false;
     }

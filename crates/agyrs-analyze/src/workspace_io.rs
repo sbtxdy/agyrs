@@ -274,6 +274,18 @@ pub(crate) fn compute_analyze_budget(
     (DualBudget::new(max_chars, max_bytes), deadline)
 }
 
+/// Check rows use the caller's exact ceiling, even below the CLI working floor.
+pub(crate) fn compute_checks_budget(
+    config: &ToolRuntimeConfig,
+    requested_max_chars: Option<usize>,
+) -> (DualBudget, Instant) {
+    let (mut budget, deadline) = compute_analyze_budget(config, requested_max_chars);
+    if let Some(limit) = requested_max_chars {
+        budget.chars = budget.chars.min(limit);
+    }
+    (budget, deadline)
+}
+
 pub(crate) fn resolve_canonical_paths(
     raw_paths: &[String],
     base_cwd: &Path,

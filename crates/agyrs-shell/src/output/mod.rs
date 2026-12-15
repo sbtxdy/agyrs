@@ -9,6 +9,7 @@ mod compact;
 mod digest;
 mod digest_outline;
 mod encoding;
+mod git_bash_path;
 mod line_scan;
 mod log_lines;
 mod log_lines_fast;
@@ -30,17 +31,16 @@ pub use checks::{CheckBackend, CheckCapture, CheckFuture, CheckRequest, PendingC
 pub(crate) use compact::capture_channel_for_compact;
 pub use compact::{BuildOutputCompactor, CompactCommandInput};
 pub(crate) use compact::{
-    CompactChannelsArgs, MISSING_COMPACTOR_WARN, compact_channels_to_budget, shrink_summary_with,
+    CompactChannelsArgs, MISSING_COMPACTOR_WARN, capture_verify_preview,
+    compact_channels_to_budget, shrink_summary_with,
 };
 pub(crate) use digest::{DigestChannelsArgs, digest_channels_to_budget};
 pub(crate) use encoding::{
     StreamEncoding, bytes_through_text_with_fallback, decode_bytes, decode_bytes_with_fallback,
-    legacy_fallback_encoding, legacy_fallback_encoding_name, starts_with_utf8_bom,
-    starts_with_utf16_bom,
+    legacy_fallback_encoding_name, starts_with_utf8_bom,
 };
-pub(crate) use line_scan::{
-    RawReader, index_at_byte, newline_forward, rewind_to_line_start, strip_line_ending,
-};
+pub(crate) use git_bash_path::{failure_detail, git_bash_path_hint};
+pub(crate) use line_scan::{RawReader, index_at_byte, rewind_to_line_start, strip_line_ending};
 pub(crate) use log_lines::{
     LineSelectParams, TailSelectionSnapshot, compile_log_pattern, select_log_lines,
     select_log_lines_from, select_log_lines_with_snapshot,
@@ -56,7 +56,7 @@ pub(crate) use window_read::ansi_state_at_with_fallback;
 pub(crate) use window_read::{
     preview_head_and_tail, read_rendered_log_window, read_retained_tail_text,
     read_retained_tail_text_with_encoding, read_window, read_window_with_encoding,
-    read_window_with_raw,
+    read_window_with_fallback, read_window_with_raw,
 };
 
 pub(crate) use agyrs_core::process::describe_fatal_exit_code;

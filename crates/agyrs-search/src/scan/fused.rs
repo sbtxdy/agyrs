@@ -380,11 +380,7 @@ pub(crate) fn run_fused_text_group(
 
     let ast_filters: Vec<Option<AstBatchFilter<'_>>> = active_items
         .iter()
-        .map(|item| {
-            item.query
-                .has_ast_filters()
-                .then(|| AstBatchFilter::new(&item.query, ast_analyzer, ast_caches))
-        })
+        .map(|item| AstBatchFilter::for_scan(&item.query, ast_analyzer, ast_caches))
         .collect();
 
     let (scan_ctxs, post_caps): (Vec<ScanContext<'_>>, Vec<usize>) = active_items
@@ -417,8 +413,15 @@ pub(crate) fn run_fused_text_group(
             let run_enclosing = ast_filters[q_idx]
                 .as_ref()
                 .is_some_and(AstBatchFilter::run_enclosing);
-            let mut acc =
-                QueryAccumulator::new(&item.query, false, post_caps[q_idx], run_enclosing, skips);
+            let mut acc = QueryAccumulator::new(
+                &item.query,
+                ast_caches,
+                budget,
+                false,
+                post_caps[q_idx],
+                run_enclosing,
+                skips,
+            );
             acc.next_unscanned_offset = per_query_totals[q_idx];
             acc
         })
@@ -560,6 +563,7 @@ pub(crate) fn run_fused_text_group(
                     };
                 // Each Rayon worker visits this file's queries serially on one decoded snapshot.
                 let src_arc = OnceCell::new();
+                let definition_entry = OnceCell::new();
                 let active = want_active & !counted;
                 let shared_rev = (active.count_ones() > 1).then(OnceLock::new);
                 for_each_bit(active, |q| {
@@ -581,6 +585,7 @@ pub(crate) fn run_fused_text_group(
                                 &content,
                                 ram_seed,
                                 shared_rev.as_ref(),
+                                &definition_entry,
                                 ctx,
                                 searcher,
                             )
@@ -599,7 +604,15 @@ pub(crate) fn run_fused_text_group(
                     let ctx = &probe_ctxs[q];
                     let outcome =
                         with_pooled_searcher(0, OutputMode::FilesWithMatches, |searcher| {
-                            scan_decoded_content(target, &content, None, None, ctx, searcher)
+                            scan_decoded_content(
+                                target,
+                                &content,
+                                None,
+                                None,
+                                &definition_entry,
+                                ctx,
+                                searcher,
+                            )
                         });
                     if !matches!(outcome, FileScanOutcome::NoMatch) {
                         out.push((q, true, outcome));

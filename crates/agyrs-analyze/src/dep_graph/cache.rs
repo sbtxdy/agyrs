@@ -6,13 +6,13 @@
 
 pub(crate) use super::cache_state::CachedRepoDepGraph;
 use super::cache_state::{
-    ExtractTask, GenerationSnapshot, are_manifest_fingerprints_stale, extract_dirty_tasks,
-    is_dep_graph_manifest_rel, probe_live_states, snapshot_manifest_fingerprints,
+    ExtractTask, GenerationSnapshot, extract_dirty_tasks, is_dep_graph_manifest_rel,
+    probe_live_states, resolver_inputs_stale, snapshot_manifest_fingerprints,
 };
 use super::format::render_dep_graph;
 use super::graph::{
-    BuiltDependencyGraph, DepGraphView, FullDepGraphSnapshot, MAX_SOURCE_FILE_BYTES,
-    ResolvedFileEdges, resolve_imports_to_edges,
+    BuiltDependencyGraph, FullDepGraphSnapshot, MAX_SOURCE_FILE_BYTES, ResolvedFileEdges,
+    resolve_imports_to_edges,
 };
 use super::resolve::ImportResolver;
 use super::{
@@ -30,10 +30,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
+#[cfg(test)]
+mod snapshot_tests;
+
 pub(super) enum CachedGraphSink<'a> {
     Render,
     Reverse(&'a mut super::ReverseDependents),
-    FullSnapshot(&'a mut Option<FullDepGraphSnapshot>),
+    FullSnapshot(&'a mut Option<Arc<FullDepGraphSnapshot>>),
 }
 
 /// Attempts to serve `dep_graph` via `WorkspaceEngine`'s incremental graph cache.
@@ -130,117 +133,90 @@ pub(super) fn execute_cached(
     let verify_live_disk = watcher_active || FileChangeStamp::has_probe();
     drop(state);
 
-    let focus_set: HashSet<String> = focus_files.iter().cloned().collect();
+    let (focus_set, render_key) = if matches!(sink, CachedGraphSink::Render) {
+        let key = format!(
+            "{:?}|{}|{}|{}|{}|{}|{}|{}|{:?}",
+            opts.direction,
+            opts.depth,
+            opts.detect_cycles,
+            opts.include_external,
+            opts.exclude_tests,
+            opts.max_chars,
+            opts.max_bytes,
+            focus_truncated,
+            focus_files,
+        );
+        (focus_files.iter().cloned().collect(), key)
+    } else {
+        (HashSet::new(), String::new())
+    };
     let cache_ext = repo.dep_graph_extension(CachedRepoDepGraph::new);
-    let (initial_resolver, initial_manifest_fps, initial_pruned_files) = {
+    // A concurrent publisher can have read an older external config even when
+    // all repository generations match. Re-probe its inputs once, then let the
+    // disk path handle continued churn. Never adopt an unchecked resolver.
+    let mut attempts = 0;
+    let (cache, extra_configs_stale) = loop {
+        if attempts == 2 {
+            return None;
+        }
+        attempts += 1;
+
         let cache = cache_ext.inner.lock();
         if cache.has_advanced_past(snap) {
             return None;
         }
-        (
-            cache.resolver.as_ref().map(Arc::clone),
-            cache.manifest_fingerprints.as_ref().map(Arc::clone),
-            cache
-                .resolver_pruned_files
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>(),
-        )
-    };
-    let initial_extra_stale = initial_resolver.as_ref().is_some_and(|r| {
-        r.extra_config_files_stale()
-            || (verify_live_disk
-                && initial_manifest_fps
-                    .as_deref()
-                    .is_none_or(are_manifest_fingerprints_stale))
-            || initial_pruned_files
-                .iter()
-                .any(|rel| FileChangeStamp::probe_regular_file(&repo.root().join(rel)).is_some())
-    });
+        let prev_epoch = cache.resolver_epoch;
+        let prev_resolver = cache.resolver.clone();
+        let prev_manifest_fps = cache.manifest_fingerprints.clone();
+        let pruned: Vec<_> = cache.resolver_pruned_files.iter().cloned().collect();
+        drop(cache);
 
-    let mut cache = cache_ext.inner.lock();
-
-    if cache.has_advanced_past(snap) {
-        return None;
-    }
-
-    let extra_configs_stale = match (&initial_resolver, &cache.resolver) {
-        (Some(prev), Some(curr)) if Arc::ptr_eq(prev, curr) => initial_extra_stale,
-        (_, Some(curr)) => {
-            let curr_arc = Arc::clone(curr);
-            let curr_manifest_fps = cache.manifest_fingerprints.as_ref().map(Arc::clone);
-            let curr_pruned: Vec<String> = cache.resolver_pruned_files.iter().cloned().collect();
-            drop(cache);
-            let stale = curr_arc.extra_config_files_stale()
-                || (verify_live_disk
-                    && curr_manifest_fps
-                        .as_deref()
-                        .is_none_or(are_manifest_fingerprints_stale))
-                || curr_pruned.iter().any(|rel| {
+        let extra_configs_stale = prev_resolver.as_ref().is_some_and(|resolver| {
+            resolver_inputs_stale(resolver, prev_manifest_fps.as_ref(), verify_live_disk)
+                || pruned.iter().any(|rel| {
                     FileChangeStamp::probe_regular_file(&repo.root().join(rel)).is_some()
-                });
-            cache = cache_ext.inner.lock();
-            if cache.has_advanced_past(snap) {
-                return None;
-            }
-            if !cache
-                .resolver
-                .as_ref()
-                .is_some_and(|r| Arc::ptr_eq(r, &curr_arc))
-            {
-                return None;
-            }
-            stale
-        }
-        (_, None) => false,
-    };
-
-    // Fast path: when `!verify_live_disk`, `sync_if_needed` already stat-verified every file on
-    // disk and no native change-stamp probe is active, so matching generations prove
-    // `rendered_cache` is fresh. Otherwise verify live disk states in Step 3 first.
-    let render_key = format!(
-        "{:?}|{}|{}|{}|{}|{}|{}|{}|{:?}",
-        opts.direction,
-        opts.depth,
-        opts.detect_cycles,
-        opts.include_external,
-        opts.exclude_tests,
-        opts.max_chars,
-        opts.max_bytes,
-        focus_truncated,
-        focus_files,
-    );
-    if !verify_live_disk
-        && !extra_configs_stale
-        && matches!(sink, CachedGraphSink::Render)
-        && cache.rendered_generation == snap.content
-        && cache.catalog_generation == snap.catalog
-        && cache.manifest_generation == snap.manifest
-        && let Some(cached_out) = cache.rendered_cache.get(&render_key)
-    {
-        return Some(Report::complete(cached_out.clone()).into_output());
-    }
-    if !cache.prepare_render_generation(snap.content) {
-        return None;
-    }
-
-    // Step 2: Incrementally refresh ImportResolver & existing file edges when catalog/manifests change.
-    // All disk manifest loads and parallel edge re-resolution happen outside BOTH locks; generations
-    // and edges are committed atomically together so concurrent readers never observe half-updated
-    // edges paired with advanced generations.
-    let need_resolver_rebuild = extra_configs_stale
-        || cache.resolver.is_none()
-        || cache.catalog_generation != snap.catalog
-        || cache.manifest_generation != snap.manifest;
-
-    let cache = if need_resolver_rebuild {
-        if cache.has_resolver_advanced_past(snap) {
+                })
+        });
+        let mut cache = cache_ext.inner.lock();
+        if cache.has_advanced_past(snap) {
             return None;
+        }
+        if cache.resolver_changed_since(prev_epoch, prev_resolver.as_ref()) {
+            continue;
+        }
+
+        // Fast path: when `!verify_live_disk`, `sync_if_needed` already stat-verified every file on
+        // disk and no native change-stamp probe is active, so matching generations prove
+        // `rendered_cache` is fresh. Otherwise verify live disk states in Step 3 first.
+        if !verify_live_disk
+            && !extra_configs_stale
+            && matches!(sink, CachedGraphSink::Render)
+            && cache.rendered_generation == snap.content
+            && cache.catalog_generation == snap.catalog
+            && cache.manifest_generation == snap.manifest
+            && let Some(cached_out) = cache.rendered_cache.get(&render_key).cloned()
+        {
+            drop(cache);
+            return Some(Report::complete(cached_out).into_output());
+        }
+        if !cache.prepare_render_generation(snap.content) {
+            return None;
+        }
+
+        // Step 2: Incrementally refresh ImportResolver & existing file edges when catalog/manifests change.
+        // All disk manifest loads and parallel edge re-resolution happen outside BOTH locks; generations
+        // and edges are committed atomically together so concurrent readers never observe half-updated
+        // edges paired with advanced generations.
+        let need_resolver_rebuild = extra_configs_stale
+            || cache.resolver.is_none()
+            || cache.catalog_generation != snap.catalog
+            || cache.manifest_generation != snap.manifest;
+        if !need_resolver_rebuild {
+            break (cache, extra_configs_stale);
         }
         let manifest_changed = extra_configs_stale
             || cache.resolver.is_none()
             || cache.manifest_generation != snap.manifest;
-        let prev_resolver = cache.resolver.as_ref().map(Arc::clone);
         drop(cache);
 
         let (known_files, manifest_paths): (HashSet<String>, Vec<PathBuf>) = {
@@ -261,7 +237,10 @@ pub(super) fn execute_cached(
 
         let (new_resolver, new_manifest_fps) =
             if !manifest_changed && let Some(prev) = prev_resolver.as_ref() {
-                (Arc::new(prev.with_updated_known_files(known_files)), None)
+                (
+                    Arc::new(prev.with_updated_known_files(known_files)),
+                    prev_manifest_fps,
+                )
             } else {
                 let fps = snapshot_manifest_fingerprints(repo.root(), &manifest_paths);
                 (
@@ -270,29 +249,30 @@ pub(super) fn execute_cached(
                 )
             };
 
+        #[cfg(test)]
+        if let Some(hook) = snapshot_tests::AFTER_RESOLVER_BUILD.take() {
+            hook();
+        }
+
         // Snapshot existing cached imports under lock WITHOUT advancing generations yet.
-        let reresolve_items: Option<Vec<(String, Arc<[ImportedModule]>)>> = {
+        let items: Vec<_> = {
             let guard = cache_ext.inner.lock();
-            if guard.has_fresh_resolver_for(snap, extra_configs_stale, prev_resolver.as_ref()) {
-                None
-            } else if guard.has_resolver_advanced_past(snap) {
+            if guard.has_advanced_past(snap) {
                 return None;
-            } else {
-                Some(
-                    guard
-                        .files
-                        .iter()
-                        .filter(|(rel, _)| new_resolver.contains_known_file(rel))
-                        .map(|(rel, entry)| (rel.clone(), Arc::clone(&entry.imports)))
-                        .collect(),
-                )
             }
+            if guard.resolver_changed_since(prev_epoch, prev_resolver.as_ref()) {
+                continue;
+            }
+            guard
+                .files
+                .iter()
+                .filter(|(rel, _)| new_resolver.contains_known_file(rel))
+                .map(|(rel, entry)| (rel.clone(), Arc::clone(&entry.imports)))
+                .collect()
         };
 
-        if let Some(items) = reresolve_items {
-            let recomputed: Vec<(String, Arc<[ImportedModule]>, ResolvedFileEdges)> = if items.len()
-                >= 16
-            {
+        let recomputed: Vec<(String, Arc<[ImportedModule]>, ResolvedFileEdges)> =
+            if items.len() >= 16 {
                 items
                     .into_par_iter()
                     .map(|(rel, imports)| {
@@ -312,66 +292,63 @@ pub(super) fn execute_cached(
                     .collect()
             };
 
-            let mut guard = cache_ext.inner.lock();
-            if guard.has_fresh_resolver_for(snap, extra_configs_stale, prev_resolver.as_ref()) {
-                guard
-            } else if guard.has_resolver_advanced_past(snap) {
-                return None;
-            } else {
-                let removed: Vec<String> = guard
-                    .files
-                    .keys()
-                    .filter(|rel| !new_resolver.contains_known_file(rel))
-                    .cloned()
-                    .collect();
-                for rel in removed {
+        if resolver_inputs_stale(&new_resolver, new_manifest_fps.as_ref(), verify_live_disk) {
+            continue;
+        }
+        #[cfg(test)]
+        if let Some(hook) = snapshot_tests::BEFORE_RESOLVER_PUBLISH.take() {
+            hook();
+        }
+        let mut guard = cache_ext.inner.lock();
+        if guard.has_advanced_past(snap) {
+            return None;
+        }
+        if guard.resolver_changed_since(prev_epoch, prev_resolver.as_ref()) {
+            continue;
+        }
+        let removed: Vec<String> = guard
+            .files
+            .keys()
+            .filter(|rel| !new_resolver.contains_known_file(rel))
+            .cloned()
+            .collect();
+        for rel in removed {
+            guard.remove_file_edges(&rel);
+        }
+        let mut recomputed_map: HashMap<String, (Arc<[ImportedModule]>, ResolvedFileEdges)> =
+            recomputed
+                .into_iter()
+                .map(|(rel, imports, edges)| (rel, (imports, edges)))
+                .collect();
+        let current_keys: Vec<String> = guard.files.keys().cloned().collect();
+        for rel in current_keys {
+            match recomputed_map.remove(&rel) {
+                Some((snap_imports, new_edges))
+                    if guard
+                        .files
+                        .get(&rel)
+                        .is_some_and(|e| Arc::ptr_eq(&e.imports, &snap_imports)) =>
+                {
+                    guard.apply_recomputed_edges(&rel, new_edges);
+                }
+                _ => {
+                    // File was inserted/updated concurrently while re-resolving; drop
+                    // its stale-resolver entry so Step 3 re-extracts with `new_resolver`.
                     guard.remove_file_edges(&rel);
                 }
-                let mut recomputed_map: HashMap<
-                    String,
-                    (Arc<[ImportedModule]>, ResolvedFileEdges),
-                > = recomputed
-                    .into_iter()
-                    .map(|(rel, imports, edges)| (rel, (imports, edges)))
-                    .collect();
-                let current_keys: Vec<String> = guard.files.keys().cloned().collect();
-                for rel in current_keys {
-                    match recomputed_map.remove(&rel) {
-                        Some((snap_imports, new_edges))
-                            if guard
-                                .files
-                                .get(&rel)
-                                .is_some_and(|e| Arc::ptr_eq(&e.imports, &snap_imports)) =>
-                        {
-                            guard.apply_recomputed_edges(&rel, new_edges);
-                        }
-                        _ => {
-                            // File was inserted/updated concurrently while re-resolving; drop
-                            // its stale-resolver entry so Step 3 re-extracts with `new_resolver`.
-                            guard.remove_file_edges(&rel);
-                        }
-                    }
-                }
-                guard.resolver = Some(new_resolver);
-                guard.resolver_epoch = guard.resolver_epoch.wrapping_add(1);
-                guard.resolver_pruned_files.clear();
-                if let Some(fps) = new_manifest_fps {
-                    guard.manifest_fingerprints = Some(fps);
-                }
-                guard.catalog_generation = snap.catalog;
-                guard.manifest_generation = snap.manifest;
-                guard.full_graph_built = false;
-                guard.rendered_cache.clear();
-                guard
             }
-        } else {
-            cache_ext.inner.lock()
         }
-    } else {
-        cache
+        guard.resolver = Some(new_resolver);
+        guard.resolver_epoch = guard.resolver_epoch.wrapping_add(1);
+        guard.resolver_pruned_files.clear();
+        guard.manifest_fingerprints = new_manifest_fps;
+        guard.catalog_generation = snap.catalog;
+        guard.manifest_generation = snap.manifest;
+        guard.invalidate_graph();
+        break (guard, extra_configs_stale);
     };
-    let mut resolver_epoch = cache.resolver_epoch;
-    if cache.is_stale_writeback(snap.catalog, snap.manifest, snap.content, resolver_epoch) {
+    let mut version = cache.version(snap);
+    if cache.is_stale(version) {
         return None;
     }
 
@@ -379,10 +356,10 @@ pub(super) fn execute_cached(
     // Strict invariant: NEVER hold `state` or `cache` across `rayon::par_iter()`, preventing
     // global-pool work-stealing self-deadlocks when concurrent requests hit the same repository.
     let resolver = Arc::clone(cache.resolver.as_ref()?);
-    let mut scan_truncated = false;
 
     if opts.direction == DepDirection::Deps {
         drop(cache);
+        let mut scan_truncated = false;
 
         let max_hops = if opts.detect_cycles {
             usize::MAX
@@ -446,10 +423,7 @@ pub(super) fn execute_cached(
                 // catches lagged OS watcher events and same-size/same-mtime external rewrites.
                 let probed = probe_live_states(candidate_tasks);
                 let mut cache = cache_ext.inner.lock();
-                if cache.catalog_generation != snap.catalog
-                    || cache.manifest_generation != snap.manifest
-                    || cache.resolver_epoch != resolver_epoch
-                {
+                if cache.is_stale(version) {
                     return None;
                 }
                 let mut dirty = Vec::new();
@@ -487,10 +461,7 @@ pub(super) fn execute_cached(
                 (dirty, deleted)
             } else {
                 let cache = cache_ext.inner.lock();
-                if cache.catalog_generation != snap.catalog
-                    || cache.manifest_generation != snap.manifest
-                    || cache.resolver_epoch != resolver_epoch
-                {
+                if cache.is_stale(version) {
                     return None;
                 }
                 (cache.filter_dirty_tasks(candidate_tasks), Vec::new())
@@ -504,54 +475,59 @@ pub(super) fn execute_cached(
                 engine,
             );
 
-            let deleted_set: HashSet<&str> = deleted_rels.iter().map(String::as_str).collect();
             scanned_files += batch_rels.len().saturating_sub(deleted_rels.len());
-            let mut next_frontier = Vec::new();
-            {
+            let batch: Vec<_> = {
                 let mut cache = cache_ext.inner.lock();
-                if cache.is_stale_writeback(
-                    snap.catalog,
-                    snap.manifest,
-                    snap.content,
-                    resolver_epoch,
-                ) {
+                if !cache.accepts_batch(version, &fresh)
+                    || (!deleted_rels.is_empty() && cache.files.len() != version.file_count)
+                {
                     return None;
                 }
                 for del in &deleted_rels {
                     cache.remove_file_edges(del);
                 }
                 let (transient, deleted_in_fresh) = cache.apply_extracted_entries(fresh);
-                had_transient_read_error |= transient;
-                disk_drift_detected |= deleted_in_fresh;
-                if disk_drift_detected || !deleted_rels.is_empty() {
-                    cache.rendered_cache.clear();
+                if deleted_in_fresh {
+                    // A target vanished during extraction. The disk fallback
+                    // re-resolves its incoming edges against current files.
+                    cache.invalidate_graph();
+                    return None;
                 }
-                for rel in batch_rels {
-                    if deleted_set.contains(rel.as_str()) {
-                        continue;
+                had_transient_read_error |= transient;
+                if disk_drift_detected || transient {
+                    cache.invalidate_graph();
+                }
+                version = cache.version(snap);
+                batch_rels
+                    .into_iter()
+                    .filter_map(|rel| {
+                        let entry = cache.files.get(&rel)?;
+                        Some((rel, entry.fingerprint.len, Arc::clone(&entry.edges)))
+                    })
+                    .collect()
+            };
+
+            // Walk only the captured frontier. Do not hold the cache while filtering
+            // tests, following dependencies, or constructing the query's subgraph.
+            let mut next_frontier = Vec::new();
+            for (rel, len, edges) in batch {
+                scan_truncated |= len > MAX_SOURCE_FILE_BYTES;
+                for dst in &edges.locals {
+                    if !parsed.contains(dst)
+                        && (!opts.exclude_tests || !is_test_path(Path::new(dst)))
+                    {
+                        next_frontier.push(dst.clone());
                     }
-                    if let Some(entry) = cache.files.get(&rel) {
-                        scan_truncated |= entry.fingerprint.len > MAX_SOURCE_FILE_BYTES;
-                        for dst in &entry.edges.locals {
-                            if !parsed.contains(dst)
-                                && (!opts.exclude_tests || !is_test_path(Path::new(dst)))
-                            {
-                                next_frontier.push(dst.clone());
-                            }
-                        }
-                        if opts.include_external
-                            && focus_set.contains(&rel)
-                            && !entry.edges.externals.is_empty()
-                        {
-                            sub_external.insert(rel.clone(), entry.edges.externals.clone());
-                        }
-                        if opts.detect_cycles && !entry.edges.cycle_locals.is_empty() {
-                            sub_cycle_forward.insert(rel.clone(), entry.edges.cycle_locals.clone());
-                        }
-                        if !entry.edges.locals.is_empty() {
-                            sub_forward.insert(rel, entry.edges.locals.clone());
-                        }
-                    }
+                }
+                if opts.include_external && focus_set.contains(&rel) && !edges.externals.is_empty()
+                {
+                    sub_external.insert(rel.clone(), edges.externals.clone());
+                }
+                if opts.detect_cycles && !edges.cycle_locals.is_empty() {
+                    sub_cycle_forward.insert(rel.clone(), edges.cycle_locals.clone());
+                }
+                if !edges.locals.is_empty() {
+                    sub_forward.insert(rel, edges.locals.clone());
                 }
             }
             if !deleted_rels.is_empty() {
@@ -604,16 +580,11 @@ pub(super) fn execute_cached(
                     }
                     sub_cycle_forward.retain(|_, targets| !targets.is_empty());
                     let mut cache = cache_ext.inner.lock();
-                    if !cache.is_stale_writeback(
-                        snap.catalog,
-                        snap.manifest,
-                        snap.content,
-                        resolver_epoch,
-                    ) {
+                    if !cache.is_stale(version) && cache.files.len() == version.file_count {
                         for del in &deleted_leaves {
                             cache.remove_file_edges(del);
                         }
-                        cache.rendered_cache.clear();
+                        cache.invalidate_graph();
                     }
                 }
             }
@@ -637,14 +608,7 @@ pub(super) fn execute_cached(
             built.as_view(),
         );
         if output.coverage.complete() && !had_transient_read_error && !disk_drift_detected {
-            cache_ext.inner.lock().store_rendered(
-                render_key,
-                output.text.clone(),
-                snap.content,
-                snap.catalog,
-                snap.manifest,
-                resolver_epoch,
-            );
+            cache_ext.store_rendered_if_current(version, render_key, output.text.clone());
         }
         return Some(output.into_output());
     }
@@ -652,10 +616,10 @@ pub(super) fn execute_cached(
     let need_full_sync = !cache.full_graph_built
         || cache.synced_content_generation != snap.content
         || verify_live_disk;
-    let mut had_transient_read_error = false;
+    let mut incomplete_sync = false;
     let mut disk_drift_detected = false;
 
-    let mut cache = if need_full_sync {
+    let cache = if need_full_sync {
         // Drop `cache` BEFORE reading `repo.read_state()` so locks are never nested.
         drop(cache);
 
@@ -688,7 +652,7 @@ pub(super) fn execute_cached(
             // watcher events and same-size/same-mtime rewrites cannot bypass Step 3.
             let probed = probe_live_states(candidates);
             let mut guard = cache_ext.inner.lock();
-            if guard.is_stale_writeback(snap.catalog, snap.manifest, snap.content, resolver_epoch) {
+            if guard.is_stale(version) {
                 return None;
             }
             let mut dirty = Vec::new();
@@ -738,26 +702,18 @@ pub(super) fn execute_cached(
                 guard.rendered_cache.clear();
             }
             if dirty.is_empty() && deleted.is_empty() && resurrected.is_empty() {
-                guard.full_graph_built = true;
-                guard.synced_content_generation = snap.content;
-                guard.supported_count = supported_count.saturating_sub(missing_on_disk);
-                guard.supported_truncated = supported_truncated;
                 (dirty, deleted, resurrected, Some(guard))
             } else {
                 drop(guard);
                 (dirty, deleted, resurrected, None)
             }
         } else {
-            let mut guard = cache_ext.inner.lock();
-            if guard.is_stale_writeback(snap.catalog, snap.manifest, snap.content, resolver_epoch) {
+            let guard = cache_ext.inner.lock();
+            if guard.is_stale(version) {
                 return None;
             }
             let dirty = guard.filter_dirty_tasks(candidates);
             if dirty.is_empty() {
-                guard.full_graph_built = true;
-                guard.synced_content_generation = snap.content;
-                guard.supported_count = supported_count;
-                guard.supported_truncated = supported_truncated;
                 (dirty, Vec::new(), Vec::new(), Some(guard))
             } else {
                 drop(guard);
@@ -765,7 +721,7 @@ pub(super) fn execute_cached(
             }
         };
 
-        if let Some(guard) = maybe_ready_guard {
+        let mut ready = if let Some(guard) = maybe_ready_guard {
             guard
         } else {
             let (effective_resolver, reresolved_importers) = if !deleted_rels.is_empty()
@@ -782,12 +738,7 @@ pub(super) fn execute_cached(
                 let new_res = Arc::new(resolver.with_updated_known_files(updated_known));
                 let importer_items: Vec<(String, Arc<[ImportedModule]>)> = {
                     let guard = cache_ext.inner.lock();
-                    if guard.is_stale_writeback(
-                        snap.catalog,
-                        snap.manifest,
-                        snap.content,
-                        resolver_epoch,
-                    ) {
+                    if guard.is_stale(version) {
                         return None;
                     }
                     if !resurrected_rels.is_empty() {
@@ -801,7 +752,7 @@ pub(super) fn execute_cached(
                         let mut seen = HashSet::new();
                         let mut items = Vec::new();
                         for del in &deleted_rels {
-                            if let Some(importers) = guard.reverse_edges.get(del) {
+                            if let Some(importers) = guard.graph.reverse_edges.get(del) {
                                 for imp in importers {
                                     if !deleted_set.contains(imp.as_str())
                                         && seen.insert(imp.clone())
@@ -838,12 +789,9 @@ pub(super) fn execute_cached(
                 engine,
             );
             let mut reacquired = cache_ext.inner.lock();
-            if reacquired.is_stale_writeback(
-                snap.catalog,
-                snap.manifest,
-                snap.content,
-                resolver_epoch,
-            ) {
+            if !reacquired.accepts_batch(version, &fresh)
+                || (effective_resolver.is_some() && version.file_count != reacquired.files.len())
+            {
                 return None;
             }
             for del in &deleted_rels {
@@ -867,7 +815,7 @@ pub(super) fn execute_cached(
             if !deleted_rels.is_empty() {
                 let stale_importers: Vec<String> = deleted_rels
                     .iter()
-                    .filter_map(|del| reacquired.reverse_edges.get(del))
+                    .filter_map(|del| reacquired.graph.reverse_edges.get(del))
                     .flat_map(|importers| importers.iter().cloned())
                     .collect();
                 for imp in stale_importers {
@@ -878,7 +826,6 @@ pub(super) fn execute_cached(
             if let Some(new_res) = effective_resolver {
                 reacquired.resolver = Some(new_res);
                 reacquired.resolver_epoch = reacquired.resolver_epoch.wrapping_add(1);
-                resolver_epoch = reacquired.resolver_epoch;
                 for del in &deleted_rels {
                     reacquired.resolver_pruned_files.insert(del.clone());
                 }
@@ -887,91 +834,97 @@ pub(super) fn execute_cached(
                 }
             }
             let (transient, deleted_in_fresh) = reacquired.apply_extracted_entries(fresh);
-            had_transient_read_error |= transient;
-            disk_drift_detected |= deleted_in_fresh;
+            if deleted_in_fresh {
+                reacquired.invalidate_graph();
+                return None;
+            }
+            incomplete_sync = transient || dropped_stale_importer;
             if disk_drift_detected
-                || dropped_stale_importer
+                || incomplete_sync
                 || !deleted_rels.is_empty()
                 || !resurrected_rels.is_empty()
             {
-                reacquired.rendered_cache.clear();
+                reacquired.invalidate_graph();
             }
-            if !had_transient_read_error && !dropped_stale_importer {
-                reacquired.full_graph_built = true;
-                reacquired.synced_content_generation = snap.content;
-            } else if dropped_stale_importer {
-                reacquired.full_graph_built = false;
-            }
-            reacquired.supported_count = supported_count.saturating_sub(missing_on_disk);
-            reacquired.supported_truncated = supported_truncated;
             reacquired
+        };
+
+        // Publish the sorted file list and coverage together. While the lock is
+        // released, replacements bump the epoch and new cold fills grow the map.
+        if ready.file_list_dirty {
+            let before_sort = ready.version(snap);
+            let mut files: Vec<_> = ready.files.keys().cloned().collect();
+            drop(ready);
+            files.sort_unstable();
+            ready = cache_ext.inner.lock();
+            if ready.is_stale(before_sort) || ready.files.len() != before_sort.file_count {
+                return None;
+            }
+            if ready.file_list_dirty {
+                Arc::make_mut(&mut ready.graph).all_files = files;
+                ready.file_list_dirty = false;
+            }
         }
+        ready.finish_full_sync(
+            snap.content,
+            supported_count.saturating_sub(missing_on_disk),
+            supported_truncated || incomplete_sync,
+            !incomplete_sync,
+        );
+        ready
     } else {
         cache
     };
-    scan_truncated |= cache.supported_truncated || had_transient_read_error;
 
     if verify_live_disk
         && !disk_drift_detected
         && !extra_configs_stale
-        && !had_transient_read_error
+        && !incomplete_sync
         && matches!(sink, CachedGraphSink::Render)
         && cache.rendered_generation == snap.content
         && cache.catalog_generation == snap.catalog
         && cache.manifest_generation == snap.manifest
-        && cache.resolver_epoch == resolver_epoch
-        && let Some(cached_out) = cache.rendered_cache.get(&render_key)
+        && let Some(cached_out) = cache.rendered_cache.get(&render_key).cloned()
     {
-        return Some(Report::complete(cached_out.clone()).into_output());
+        drop(cache);
+        return Some(Report::complete(cached_out).into_output());
     }
+
+    // All sinks read one immutable publication, including the companion maps
+    // needed for cycle detection and external imports.
+    let version = cache.version(snap);
+    let graph = Arc::clone(&cache.graph);
+    let render_edges = Arc::clone(&cache.render_edges);
+    drop(cache);
+
+    #[cfg(test)]
+    snapshot_tests::after_snapshot();
 
     match sink {
         CachedGraphSink::Reverse(reached) => {
+            drop(render_edges);
             reached.distances =
-                super::graph::reverse_distances(&focus_files, &cache.reverse_edges, opts.depth);
-            reached.scan_truncated = scan_truncated || focus_truncated;
+                super::graph::reverse_distances(&focus_files, &graph.reverse_edges, opts.depth);
+            reached.scan_truncated = graph.scan_truncated || focus_truncated;
             return Some(ToolOutput::ok(""));
         }
         CachedGraphSink::FullSnapshot(slot) => {
-            let mut all_files: Vec<String> = cache.files.keys().cloned().collect();
-            all_files.sort_unstable();
-            *slot = Some(FullDepGraphSnapshot {
-                forward_edges: cache.forward_edges.clone(),
-                reverse_edges: cache.reverse_edges.clone(),
-                all_files,
-                scanned_files: cache.supported_count,
-                scan_truncated,
-            });
+            *slot = Some(graph);
             return Some(ToolOutput::ok(""));
         }
         CachedGraphSink::Render => {}
     }
-
-    let view = DepGraphView {
-        forward_edges: &cache.forward_edges,
-        cycle_forward_edges: &cache.cycle_forward_edges,
-        reverse_edges: &cache.reverse_edges,
-        external_edges: &cache.external_edges,
-        scanned_files: cache.supported_count,
-    };
 
     let output = render_dep_graph(
         opts,
         &focus_files,
         &focus_set,
         focus_truncated,
-        scan_truncated,
-        view,
+        graph.scan_truncated,
+        render_edges.view(&graph),
     );
-    if output.coverage.complete() && !had_transient_read_error && !disk_drift_detected {
-        cache.store_rendered(
-            render_key,
-            output.text.clone(),
-            snap.content,
-            snap.catalog,
-            snap.manifest,
-            resolver_epoch,
-        );
+    if output.coverage.complete() && !incomplete_sync && !disk_drift_detected {
+        cache_ext.store_rendered_if_current(version, render_key, output.text.clone());
     }
     Some(output.into_output())
 }
@@ -988,7 +941,7 @@ mod tests {
     use std::fs;
     use std::time::Duration;
 
-    struct DummyImportAnalyzer;
+    pub(super) struct DummyImportAnalyzer;
 
     impl AstAnalyzer for DummyImportAnalyzer {
         fn is_supported_path(&self, path: &Path) -> bool {
@@ -1120,7 +1073,11 @@ mod tests {
         }
     }
 
-    fn make_dep_opts(canon_root: &Path, raw_path: &str, direction: DepDirection) -> DepGraphOpts {
+    pub(super) fn make_dep_opts(
+        canon_root: &Path,
+        raw_path: &str,
+        direction: DepDirection,
+    ) -> DepGraphOpts {
         DepGraphOpts {
             root: canon_root.to_path_buf(),
             input_cwd: canon_root.to_path_buf(),
@@ -1237,16 +1194,18 @@ mod tests {
             let st = cache_ext_both.inner.lock();
             assert_eq!(st.synced_content_generation, expected_gen);
             assert!(
-                st.forward_edges
+                st.graph
+                    .forward_edges
                     .get("a.ts")
                     .is_some_and(|s| s.contains("c.ts") && !s.contains("b.ts"))
             );
             assert!(
-                st.reverse_edges
+                st.graph
+                    .reverse_edges
                     .get("c.ts")
                     .is_some_and(|r| r.contains("a.ts"))
             );
-            assert!(!st.reverse_edges.contains_key("b.ts"));
+            assert!(!st.graph.reverse_edges.contains_key("b.ts"));
         }
         let _ = fs::remove_dir_all(&root_both);
 
@@ -1307,7 +1266,8 @@ mod tests {
             assert!(!st.full_graph_built);
             assert_eq!(st.synced_content_generation, 0);
             assert!(
-                st.forward_edges
+                st.graph
+                    .forward_edges
                     .get("a.ts")
                     .is_some_and(|s| s.contains("c.ts") && !s.contains("b.ts"))
             );
@@ -1629,11 +1589,11 @@ mod tests {
             stamp: FileChangeStamp::default(),
             catalog_version: 1,
             imports: Arc::from([]),
-            edges: ResolvedFileEdges {
+            edges: Arc::new(ResolvedFileEdges {
                 locals: BTreeSet::from(["b.ts".to_string()]),
                 cycle_locals: BTreeSet::from(["b.ts".to_string()]),
                 externals: BTreeSet::from(["pkg-a".to_string()]),
-            },
+            }),
         };
         let entry_c = CachedFileEntry {
             fingerprint: FileFingerprint {
@@ -1643,16 +1603,16 @@ mod tests {
             stamp: FileChangeStamp::default(),
             catalog_version: 1,
             imports: Arc::from([]),
-            edges: ResolvedFileEdges {
+            edges: Arc::new(ResolvedFileEdges {
                 locals: BTreeSet::from(["b.ts".to_string()]),
                 cycle_locals: BTreeSet::new(),
                 externals: BTreeSet::new(),
-            },
+            }),
         };
         st.insert_file_edges("a.ts".to_string(), entry_a);
         st.insert_file_edges("c.ts".to_string(), entry_c);
         assert_eq!(
-            st.reverse_edges.get("b.ts").map(|s| s.len()),
+            st.graph.reverse_edges.get("b.ts").map(|s| s.len()),
             Some(2),
             "both a.ts and c.ts should appear in b.ts reverse_edges"
         );
@@ -1666,23 +1626,23 @@ mod tests {
                 externals: BTreeSet::from(["pkg-a".to_string()]),
             },
         );
-        assert!(st.forward_edges.contains_key("a.ts"));
+        assert!(st.graph.forward_edges.contains_key("a.ts"));
 
         // Clearing edges via `apply_recomputed_edges` removes empty map entries & prunes reverse_edges.
         st.apply_recomputed_edges("a.ts", ResolvedFileEdges::default());
-        assert!(!st.forward_edges.contains_key("a.ts"));
-        assert!(!st.cycle_forward_edges.contains_key("a.ts"));
-        assert!(!st.external_edges.contains_key("a.ts"));
+        assert!(!st.graph.forward_edges.contains_key("a.ts"));
+        assert!(!st.render_edges.cycle_forward_edges.contains_key("a.ts"));
+        assert!(!st.render_edges.external_edges.contains_key("a.ts"));
         assert_eq!(
-            st.reverse_edges.get("b.ts"),
+            st.graph.reverse_edges.get("b.ts"),
             Some(&BTreeSet::from(["c.ts".to_string()]))
         );
 
         // Removing the remaining importer deletes the empty `reverse_edges["b.ts"]` bucket too.
         st.remove_file_edges("c.ts");
         assert!(!st.files.contains_key("c.ts"));
-        assert!(!st.forward_edges.contains_key("c.ts"));
-        assert!(!st.reverse_edges.contains_key("b.ts"));
+        assert!(!st.graph.forward_edges.contains_key("c.ts"));
+        assert!(!st.graph.reverse_edges.contains_key("b.ts"));
     }
 
     #[test]
@@ -1789,11 +1749,14 @@ mod tests {
         let st = cache_ext.inner.lock();
         assert_eq!(st.resolver_epoch, epoch_after);
         assert!(
-            st.forward_edges.get("app.ts").is_some_and(
-                |edges| edges.contains("v2/target.ts") && !edges.contains("v1/target.ts")
-            ),
+            st.graph
+                .forward_edges
+                .get("app.ts")
+                .is_some_and(
+                    |edges| edges.contains("v2/target.ts") && !edges.contains("v1/target.ts")
+                ),
             "stale writeback must not poison forward_edges: {:?}",
-            st.forward_edges
+            st.graph.forward_edges
         );
         assert!(
             st.rendered_cache

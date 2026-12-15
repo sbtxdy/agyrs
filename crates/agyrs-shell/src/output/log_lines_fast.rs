@@ -7,9 +7,9 @@ use crate::output::ansi::{
 pub use crate::output::compact::{LineSelectParams, LineSelectResult, compile_log_pattern};
 use crate::output::encoding::{
     StreamEncoding, bytes_through_text_with_fallback, decode_bytes_with_fallback,
-    starts_with_utf8_bom, starts_with_utf16_bom,
+    starts_with_utf8_bom,
 };
-use crate::output::line_scan::{RawReader, index_at_byte, newline_backward};
+use crate::output::line_scan::{RawReader, index_at_byte};
 use crate::output::sanitize::detect_binary_decoded_text;
 use crate::output::terminal_line::{
     clip_head_utf8_end, clip_tail_utf8_start, has_terminal_cursor_control,
@@ -24,14 +24,14 @@ pub(crate) fn find_tail_lines_start(
     reader: &mut RawReader<'_>,
     snapshot_end: u64,
     mut lines: usize,
-    wide: bool,
+    encoding: StreamEncoding,
     floor: u64,
 ) -> u64 {
     if lines == 0 || snapshot_end == 0 {
         return snapshot_end;
     }
-    let unit = if wide { 2u64 } else { 1u64 };
-    let mut end = snapshot_end - if wide { snapshot_end % 2 } else { 0 };
+    let unit = encoding.unit_bytes() as u64;
+    let mut end = snapshot_end - snapshot_end % unit;
     let mut chunk_size: u64 = 16 * 1024;
     let mut raw = Vec::new();
     while end > floor {
@@ -46,7 +46,7 @@ pub(crate) fn find_tail_lines_start(
             continue;
         }
         let mut pos = raw.len() - unit as usize;
-        while let Some(lf) = newline_backward(&raw, pos, wide) {
+        while let Some(lf) = encoding.newline_backward(&raw, pos) {
             let after = begin + lf as u64 + unit;
             if after != snapshot_end {
                 lines -= 1;
@@ -69,13 +69,12 @@ pub(crate) fn find_tail_lines_start(
 pub(crate) struct DecodeSpec {
     pub encoding: StreamEncoding,
     pub fallback: &'static Encoding,
-    pub wide: bool,
 }
 
 impl DecodeSpec {
     fn byte_at(self, raw: &[u8], text: &str, start: u64, idx: usize) -> u64 {
         if idx == 0 && start == 0 {
-            if self.wide && starts_with_utf16_bom(raw) {
+            if self.encoding.has_utf16_bom(raw) {
                 return 2;
             }
             if self.encoding == StreamEncoding::Auto && starts_with_utf8_bom(raw) {
@@ -437,7 +436,6 @@ pub(super) struct SelectionState<'a> {
     pub(super) params: &'a LineSelectParams,
     pub(super) encoding: StreamEncoding,
     pub(super) fallback: &'static Encoding,
-    pub(super) wide: bool,
     pub(super) limit: usize,
     pub(super) from_end: bool,
     pub(super) context: usize,
@@ -482,7 +480,6 @@ impl<'a> SelectionState<'a> {
         DecodeSpec {
             encoding: self.encoding,
             fallback: self.fallback,
-            wide: self.wide,
         }
     }
 

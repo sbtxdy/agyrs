@@ -48,8 +48,9 @@ pub(crate) struct AstSourceVersion {
     pub(crate) stamp: FileChangeStamp,
 }
 
-struct AstSource {
-    text: Arc<str>,
+#[derive(Clone)]
+pub(crate) struct AstSource {
+    pub(crate) text: Arc<str>,
     version: Option<AstSourceVersion>,
 }
 
@@ -73,6 +74,21 @@ pub(crate) struct AstFileEntry {
 }
 
 impl AstFileEntry {
+    pub(crate) fn snapshot(&self) -> Option<AstSource> {
+        self.source.get().cloned().flatten()
+    }
+
+    fn seeded(
+        engine: Option<&'static WorkspaceEngine>,
+        text: Arc<str>,
+        version: Option<AstSourceVersion>,
+    ) -> Self {
+        Self {
+            source: OnceLock::from(Some(AstSource { text, version })),
+            ..Self::new(engine)
+        }
+    }
+
     fn new(workspace_engine: Option<&'static WorkspaceEngine>) -> Self {
         Self {
             init_lock: Mutex::new(()),
@@ -182,9 +198,9 @@ impl AstFileEntry {
                 need_noise = false;
             }
             if need_symbols && let Some(syms) = cached.symbols.as_deref() {
-                let _ = self
-                    .symbols
-                    .set(Some(Arc::from(flatten_outline_symbols(syms))));
+                let _ = self.symbols.set(Some(Arc::from(flatten_outline_symbols(
+                    syms, abs_path, src,
+                ))));
                 need_symbols = false;
             }
         }
@@ -203,9 +219,11 @@ impl AstFileEntry {
                 let _ = self
                     .noise
                     .set(Arc::from(filter_non_empty_noise(bundle.noise_spans)));
-                let _ = self
-                    .symbols
-                    .set(Some(Arc::from(flatten_outline_symbols(&bundle.symbols))));
+                let _ = self.symbols.set(Some(Arc::from(flatten_outline_symbols(
+                    &bundle.symbols,
+                    abs_path,
+                    src,
+                ))));
             }
             (true, false) => {
                 let spans = analyzer.extract_noise_spans(abs_path, src);
@@ -309,7 +327,14 @@ impl AstCaches {
     }
 
     pub(crate) fn seed_source(&self, abs_path: &Path, encoding: RequestedEncoding, source: &str) {
-        self.seed(abs_path, encoding, Arc::from(source), None);
+        self.seed(
+            abs_path,
+            encoding,
+            AstSource {
+                text: Arc::from(source),
+                version: None,
+            },
+        );
     }
 
     pub(crate) fn seed_snapshot(
@@ -319,25 +344,29 @@ impl AstCaches {
         version: AstSourceVersion,
         source: Arc<str>,
     ) {
-        self.seed(abs_path, encoding, source, Some(version));
+        self.seed(
+            abs_path,
+            encoding,
+            AstSource {
+                text: source,
+                version: Some(version),
+            },
+        );
     }
 
-    fn seed(
+    pub(crate) fn seed(
         &self,
         abs_path: &Path,
         encoding: RequestedEncoding,
-        text: Arc<str>,
-        version: Option<AstSourceVersion>,
+        AstSource { text, version }: AstSource,
     ) {
         let key = (abs_path.to_path_buf(), encoding);
         let new_entry = || {
-            Arc::new(AstFileEntry {
-                source: OnceLock::from(Some(AstSource {
-                    text: Arc::clone(&text),
-                    version,
-                })),
-                ..AstFileEntry::new(self.workspace_engine)
-            })
+            Arc::new(AstFileEntry::seeded(
+                self.workspace_engine,
+                Arc::clone(&text),
+                version,
+            ))
         };
         // A lazy attempt visits each target once and owns its entries outright.
         let Some(shared) = &self.shared else {

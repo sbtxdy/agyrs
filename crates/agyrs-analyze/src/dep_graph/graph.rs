@@ -38,8 +38,8 @@ pub(super) struct BuiltDependencyGraph {
     pub scan_truncated: bool,
 }
 
-/// Full-repository dependency graph edges and scanned file list for `repo-map` and `pack`.
-#[derive(Debug, Clone)]
+/// Shared by graph readers, `repo-map` and `pack`. Writers use copy-on-write while readers exist.
+#[derive(Debug, Clone, Default)]
 pub(crate) struct FullDepGraphSnapshot {
     pub forward_edges: BTreeMap<String, BTreeSet<String>>,
     pub reverse_edges: BTreeMap<String, BTreeSet<String>>,

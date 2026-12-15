@@ -45,6 +45,18 @@ pub(super) fn quote_win32_arg(value: &str) -> String {
     result
 }
 
+/// Count quoted argv and the separator before each argument without joining them.
+pub(super) fn win32_command_line_fits(program: &str, args: &[String]) -> bool {
+    let mut units = quote_win32_arg(program).encode_utf16().count();
+    for arg in args {
+        units += 1 + quote_win32_arg(arg).encode_utf16().count();
+        if units > MAX_WIN32_CMDLINE_UTF16 {
+            return false;
+        }
+    }
+    units <= MAX_WIN32_CMDLINE_UTF16
+}
+
 /// Validates that `cmdline` does not exceed `max_units` UTF-16 code units.
 pub(super) fn check_cmdline_utf16_limit(
     cmdline: &str,

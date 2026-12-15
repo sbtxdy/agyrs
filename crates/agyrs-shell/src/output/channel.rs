@@ -70,6 +70,9 @@ impl Default for ChannelConfig {
 #[derive(Debug)]
 struct ChannelInner {
     memory: Vec<u8>,
+    // The retained head may hold only one byte. Keep a signature across split pushes,
+    // spill and ring wrap, independently for each stream and for later auto overrides.
+    prefix: [u8; 4],
     tail_ring: TailRing,
     spill_path: Option<PathBuf>,
     spill_bytes_written: u64,
@@ -90,6 +93,11 @@ struct ChannelInner {
 }
 
 impl ChannelInner {
+    fn resolve_encoding(&self, requested: StreamEncoding) -> StreamEncoding {
+        let len = self.total_bytes.min(self.prefix.len() as u64) as usize;
+        requested.resolve_bom(&self.prefix[..len])
+    }
+
     // Borrow the locked sink through publication. A detached snapshot could overwrite a
     // newer writer's watermark, truncation flag or error after releasing `spill`.
     fn apply_spill_meta(&mut self, sink: &SpillSink) {
@@ -160,6 +168,7 @@ impl OutputChannel {
         let raw_tap = config.raw_tap;
         let inner = ChannelInner {
             memory: Vec::new(),
+            prefix: [0; 4],
             tail_ring: TailRing::new(config.tail_capacity),
             spill_path: None,
             spill_bytes_written: 0,
@@ -203,13 +212,24 @@ impl OutputChannel {
     }
 
     fn record_chunk_arrival(&self, inner: &mut ChannelInner, chunk: &[u8]) {
+        if inner.total_bytes < inner.prefix.len() as u64 {
+            let start = inner.total_bytes as usize;
+            let count = chunk.len().min(inner.prefix.len() - start);
+            inner.prefix[start..start + count].copy_from_slice(&chunk[..count]);
+        }
         inner.last_output_at = Some(Instant::now());
         inner.last_sequence = OUTPUT_SEQUENCE.fetch_add(1, Ordering::SeqCst) + 1;
         if !inner.has_cr_or_backspace {
             inner.has_cr_or_backspace = memchr::memchr2(b'\r', 0x08, chunk).is_some();
         }
+        let received = inner.total_bytes.saturating_add(chunk.len() as u64);
+        let prefix_len = received.min(inner.prefix.len() as u64) as usize;
+        let encoding = self
+            .shared
+            .encoding
+            .resolve_bom(&inner.prefix[..prefix_len]);
         if inner.first_ansi_offset.is_none()
-            && has_ansi_start_bytes(chunk, self.shared.encoding, inner.total_bytes)
+            && has_ansi_start_bytes(chunk, encoding, inner.total_bytes)
         {
             inner.first_ansi_offset = Some(inner.total_bytes.saturating_sub(1));
         }
@@ -491,7 +511,16 @@ impl OutputChannel {
     }
 
     pub fn encoding(&self) -> StreamEncoding {
-        self.shared.encoding
+        self.read_encoding(None)
+    }
+
+    pub(super) fn read_encoding(&self, encoding: Option<StreamEncoding>) -> StreamEncoding {
+        let requested = encoding.unwrap_or(self.shared.encoding);
+        if requested == StreamEncoding::Auto {
+            self.lock().resolve_encoding(requested)
+        } else {
+            requested
+        }
     }
 
     pub fn strip_ansi(&self) -> bool {
@@ -507,7 +536,7 @@ impl OutputChannel {
         let inner = self.lock();
         inner.has_cr_or_backspace
             || inner.first_ansi_offset.is_some()
-            || encoding != self.encoding()
+            || encoding != inner.resolve_encoding(self.shared.encoding)
     }
 
     /// Forward bytes to this channel only while the caller is collecting its bounded capture.

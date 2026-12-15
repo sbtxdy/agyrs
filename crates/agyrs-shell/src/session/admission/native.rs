@@ -5,6 +5,7 @@ use crate::env::{
     BuiltEnv, DirectResolveMode, DirectTarget, build_child_env, is_bare_versioned_name,
     is_network_path, is_windowsapps_dir, resolve_direct_target,
 };
+use crate::exec::DirectGit;
 use crate::session::outcomes::ExecOutcome;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::CWD_PROBE_TIMEOUT_MS;
@@ -60,7 +61,11 @@ impl NativeProgram {
     }
 }
 
-fn resolve_program(program: &str, env: &BuiltEnv) -> Option<NativeProgram> {
+fn resolve_program(
+    program: &str,
+    env: &mut BuiltEnv,
+    git_args: Option<&[String]>,
+) -> Option<NativeProgram> {
     let candidate = if has_drive_root_prefix(program) {
         if program[2..].contains(':') {
             return None;
@@ -78,6 +83,13 @@ fn resolve_program(program: &str, env: &BuiltEnv) -> Option<NativeProgram> {
     };
     if is_network_path(candidate.to_str()?) || is_windowsapps_dir(candidate.parent()?) {
         return None;
+    }
+    // Bind the optimized executable before target policy and FIFO queuing. Launch
+    // will revalidate this exact target, just as it does for the PATH candidate.
+    if let Some(args) = git_args
+        && let Some(git) = DirectGit::resolve(&candidate, &mut env.vars, args)
+    {
+        return checked_target(git.executable, git.target);
     }
     let target = std::fs::canonicalize(&candidate).ok()?;
     let resolved = checked_target(candidate, target)?;
@@ -137,9 +149,11 @@ pub(super) async fn resolve_native_stage(
             None
         };
         let name = program.clone();
+        let git_args = DirectGit::eligible_args(program, args).map(<[String]>::to_vec);
         tokio::task::spawn_blocking(move || {
-            let env = build_child_env(None, known_python_dir.as_deref(), false);
-            resolve_program(&name, &env).map(|program| (program, env, known_python_dir))
+            let mut env = build_child_env(None, known_python_dir.as_deref(), false);
+            resolve_program(&name, &mut env, git_args.as_deref())
+                .map(|program| (program, env, known_python_dir))
         })
         .await
     };
@@ -211,6 +225,54 @@ mod tests {
     }
 
     #[test]
+    fn native_git_binds_the_preferred_target_before_policy_and_preserves_absolute_paths() {
+        let root = DirectGit::test_install();
+        let wrapper = root.join(r"cmd\git.exe");
+        let exe = root.join(r"ucrt64\bin\git.exe");
+        let host = [
+            ("PATH".into(), root.join("cmd").display().to_string()),
+            ("HOME".into(), r"C:\Users\Person".into()),
+        ];
+        let original = build_child_env_from(&host, None, None, false);
+        let mut env = original.clone();
+        let name = "git.exe";
+        let git =
+            resolve_program(name, &mut env, DirectGit::eligible_args(name, &[])).expect("Git");
+        assert_eq!(git.executable, exe);
+        assert_eq!(
+            git.target,
+            fs::canonicalize(&exe).expect("preferred target")
+        );
+        assert_eq!(env.get("MSYSTEM"), Some("UCRT64"));
+        assert!(
+            git.check_target_policy(&["push".into()], &root, &[])
+                .is_err()
+        );
+        let absolute = wrapper.to_str().expect("wrapper");
+        let mut env = original.clone();
+        let explicit = resolve_program(absolute, &mut env, DirectGit::eligible_args(absolute, &[]))
+            .expect("absolute wrapper");
+        assert_eq!(explicit.executable, wrapper);
+        assert_eq!(env, original);
+        // Leave one unit of headroom for the original wrapper. The longer
+        // preferred path would exceed the limit with the same literal argv.
+        let prefix = format!(r#""{}" rev-parse --sq-quote "#, wrapper.display());
+        let count = crate::win32::MAX_WIN32_CMDLINE_UTF16 - prefix.encode_utf16().count() - 1;
+        let args = ["rev-parse".into(), "--sq-quote".into(), "x".repeat(count)];
+        let fallback = resolve_program(name, &mut env, DirectGit::eligible_args(name, &args))
+            .expect("original Git launcher");
+        assert_eq!(fallback.executable, wrapper);
+        assert_eq!(
+            fallback.target,
+            fs::canonicalize(&wrapper).expect("launcher target")
+        );
+        assert_eq!(env, original);
+        fs::write(root.join(r"cmd\git.ps1"), b"# script").expect("shadow");
+        assert!(resolve_program("git", &mut env, Some(&[])).is_none());
+        fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
     fn native_path_lookup_respects_script_shadowing_and_python_alias_order() {
         for name in ["python", "PYTHON3.EXE", "python3.12", r"C:\bin\python.exe"] {
             assert!(is_python_program(name), "{name}");
@@ -238,20 +300,22 @@ mod tests {
             "PATH".to_owned(),
             format!("{};{}", aliases.display(), bin.display()),
         )];
-        let original = build_child_env_from(&host, None, None, false);
-        assert!(resolve_program("python", &original).is_none());
-        let env = build_child_env_from(&host, None, Some(&bin), false);
+        let mut original = build_child_env_from(&host, None, None, false);
+        assert!(resolve_program("python", &mut original, None).is_none());
+        let mut env = build_child_env_from(&host, None, Some(&bin), false);
         assert_eq!(
-            resolve_program("python", &env).unwrap().executable,
+            resolve_program("python", &mut env, None)
+                .unwrap()
+                .executable,
             bin.join("python.exe")
         );
-        assert!(resolve_program("hidden", &env).is_none());
+        assert!(resolve_program("hidden", &mut env, None).is_none());
         for (name, file) in [("first", "first.cmd"), ("second.bat", "second.bat")] {
             let path = bin.join(file);
-            let resolved = resolve_program(name, &env).unwrap();
+            let resolved = resolve_program(name, &mut env, None).unwrap();
             assert_eq!(resolved.target, fs::canonicalize(&path).unwrap());
             assert_eq!(
-                resolve_program(path.to_str().unwrap(), &env),
+                resolve_program(path.to_str().unwrap(), &mut env, None),
                 Some(resolved)
             );
         }

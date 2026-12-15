@@ -169,7 +169,7 @@ impl LineScanCtx<'_> {
                 self.finish_block_ansi(block_end);
                 Some((complete_len, false))
             }
-            StreamEncoding::Utf16Le => None,
+            StreamEncoding::Utf16Le | StreamEncoding::Utf16Be => None,
         }
     }
 

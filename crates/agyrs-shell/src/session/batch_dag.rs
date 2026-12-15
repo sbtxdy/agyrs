@@ -224,7 +224,9 @@ fn resolve_dep_list(
 fn legacy_input_referenced(item: &BatchCommandItem, id: &str) -> bool {
     let output = format!("OUT_{id}");
     let file = format!("FILE_{id}");
+    // A native program can read its environment from a script argument. Keep argv literal.
     std::iter::once(item.command.as_str())
+        .chain(item.args.iter().flatten().map(String::as_str))
         .chain(item.stdin.as_deref())
         .flat_map(|text| text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_'))
         .any(|word| word.eq_ignore_ascii_case(&output) || word.eq_ignore_ascii_case(&file))

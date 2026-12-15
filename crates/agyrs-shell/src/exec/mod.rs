@@ -1,6 +1,7 @@
 //! Tier 3 multi-runtime process execution engine (`bash`, `pwsh`, `python`).
 
 mod bash_process;
+mod direct_git;
 mod direct_keywords;
 mod direct_spawn;
 mod failure_hint;
@@ -15,6 +16,7 @@ mod runtimes;
 pub use bash_process::{
     MAX_DIRECT_COMMAND_BYTES, MSYS_EXEC_ARGUMENT_BYTES, PreparedCommand, prepare_bash_spawn,
 };
+pub(crate) use direct_git::DirectGit;
 pub(crate) use failure_hint::FailureHintSettings;
 pub use failure_hint::{
     FailureHintContext, SpawnFailureDescription, describe_spawn_failure, diagnose_failure_hint,

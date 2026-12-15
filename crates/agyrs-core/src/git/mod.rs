@@ -1,6 +1,9 @@
 //! Read-only git argument validation and hardened argument construction.
 
 mod config_guard;
+mod readonly_queries;
+#[cfg(test)]
+mod readonly_queries_tests;
 
 pub use crate::process::{
     ExecOutput, RawExecOutput, exec_binary_async, exec_binary_raw_async, find_windows_git_bash,
@@ -34,6 +37,12 @@ const READONLY_GIT_SUBCOMMANDS: &[&str] = &[
     "check-ignore",
     "grep",
     "cat-file",
+    "for-each-ref",
+    "name-rev",
+    "cherry",
+    "range-diff",
+    "count-objects",
+    "reflog",
 ];
 
 const FORBIDDEN_GIT_GLOBAL_FLAGS: &[&str] = &[
@@ -570,6 +579,9 @@ pub fn validate_readonly_git_args(pattern: &str) -> Result<Vec<String>, String> 
         "cat-file" => validate_cat_file_args(rest)?,
         "grep" => validate_grep_args(rest)?,
         "rev-list" => validate_rev_list_args(rest)?,
+        "for-each-ref" | "name-rev" | "cherry" | "range-diff" | "count-objects" | "reflog" => {
+            readonly_queries::validate(subcmd, rest)?;
+        }
         _ => {}
     }
 
@@ -639,6 +651,14 @@ fn has_leading_guard_flag(args: &[String], flag: &str) -> bool {
         .any(|a| a == flag)
 }
 
+fn guard_diff_options(args: &mut Vec<String>, start: usize) {
+    for flag in ["--no-textconv", "--no-ext-diff"] {
+        if !has_leading_guard_flag(&args[start..], flag) {
+            args.insert(start, flag.to_string());
+        }
+    }
+}
+
 pub fn harden_git_exec_args(validated_args: &[String]) -> Vec<String> {
     let subcmd = validated_args.first().map(String::as_str).unwrap_or("");
     let rest = if validated_args.len() > 1 {
@@ -658,14 +678,9 @@ pub fn harden_git_exec_args(validated_args: &[String]) -> Vec<String> {
             v
         }
         "shortlog" => harden_shortlog_args(rest),
-        "diff" | "show" | "log" | "diff-tree" | "rev-list" => {
+        "diff" | "show" | "log" | "diff-tree" | "rev-list" | "range-diff" => {
             let mut v = rest.to_vec();
-            if !has_leading_guard_flag(&v, "--no-textconv") {
-                v.insert(0, "--no-textconv".to_string());
-            }
-            if !has_leading_guard_flag(&v, "--no-ext-diff") {
-                v.insert(0, "--no-ext-diff".to_string());
-            }
+            guard_diff_options(&mut v, 0);
             v
         }
         "grep" => {
@@ -675,15 +690,21 @@ pub fn harden_git_exec_args(validated_args: &[String]) -> Vec<String> {
             }
             v
         }
-        "stash" => {
+        "stash" | "reflog" => {
             let mut v = rest.to_vec();
-            if v.first().map(String::as_str) == Some("show") {
-                if !has_leading_guard_flag(&v[1..], "--no-textconv") {
-                    v.insert(1, "--no-textconv".to_string());
-                }
-                if !has_leading_guard_flag(&v[1..], "--no-ext-diff") {
-                    v.insert(1, "--no-ext-diff".to_string());
-                }
+            if subcmd == "reflog"
+                && !matches!(
+                    v.first().map(String::as_str),
+                    Some("show" | "list" | "exists")
+                )
+            {
+                // Pin shorthand to show, even if a future Git adds new reflog actions.
+                v.insert(0, "show".to_string());
+            }
+            if v.first().map(String::as_str) == Some("show")
+                || (subcmd == "stash" && v.first().map(String::as_str) == Some("list"))
+            {
+                guard_diff_options(&mut v, 1);
             }
             v
         }

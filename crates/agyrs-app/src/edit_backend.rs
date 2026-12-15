@@ -128,16 +128,11 @@ async fn run_verify_with_execution(
         capture_bytes: agyrs_verify::VERIFY_MAX_CAPTURE_BYTES,
         retain_log: req.retain_log,
     };
-    let decode = agyrs_core::process::decode_process_segment;
     let runtime = launch.runtime.unwrap_or(agyrs_shell::exec::Runtime::Bash);
     let capture = if standalone {
-        execution
-            .execute_standalone_verify_with_decoder(launch, cancel, decode)
-            .await
+        execution.execute_standalone_verify(launch, cancel).await
     } else {
-        execution
-            .execute_inline_verify_with_decoder(launch, cancel, decode)
-            .await
+        execution.execute_inline_verify(launch, cancel).await
     };
     let output = agyrs_core::process::ExecOutput {
         exit_code: capture.exit_code,
@@ -257,6 +252,37 @@ mod tests {
     use agyrs_edits::VerifyRequest;
     use std::sync::Arc;
     use std::time::Duration;
+
+    #[tokio::test]
+    async fn inline_and_standalone_verify_use_shell_stream_decoding() {
+        let service = ExecutionService::with_config(one_shot_execution_config());
+        let cwd = std::env::temp_dir();
+        let command = r"import sys
+sys.stdout.buffer.write(b'\xef\xbb\xbf\xe4\xb8\xad\nlegacy: \xd6\xd0\n')
+sys.stderr.buffer.write(b'\xfe\xff\x65\x87\x00\x0a')";
+        for standalone in [false, true] {
+            let result = super::run_verify_with_execution(
+                Arc::clone(&service),
+                VerifyRequest {
+                    shell: Some(agyrs_edits::VerifyShell::Python),
+                    foreground_wait_ms: None,
+                    command,
+                    cwd: &cwd,
+                    deadline: Instant::now() + Duration::from_secs(10),
+                    max_bytes: 9_800,
+                    retain_log: false,
+                },
+                standalone,
+                CancellationToken::new(),
+            )
+            .await;
+            assert!(result.executed.passed);
+            assert!(result.executed.output.stdout.starts_with("中\nlegacy: "));
+            assert_eq!(result.executed.output.stderr, "文\n");
+            assert!(!result.capture_truncated);
+        }
+        service.close().await;
+    }
 
     #[tokio::test]
     async fn verify_display_omits_python_source_without_changing_execution() {

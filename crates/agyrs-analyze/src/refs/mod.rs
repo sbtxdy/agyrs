@@ -5,11 +5,13 @@ pub(crate) mod format;
 use crate::dep_graph::{detect_dep_graph_root, infer_dep_graph_probe_start};
 use crate::diff_impact::callers::{
     CallerHit, CallerMatchKind, CallerScanScope, CallerSource, CallerTarget, MAX_CALLER_FILE_BYTES,
-    MAX_CALLER_SCAN_FILES, is_valid_ident_chars, scan_callers_with_filter_and_cap,
+    MAX_CALLER_SCAN_FILES, scan_callers_with_filter_and_cap,
 };
 use crate::diff_impact::callers_ctor::classify_constructor_target;
 use crate::diff_impact::callers_filter::collect_rust_inline_test_ranges;
 use crate::diff_impact::signature::extract_signature_fingerprint_with_lang;
+use crate::symbol_query::clean_owner_segment;
+pub(crate) use crate::symbol_query::{ParsedSymbolQuery, SymbolSep, parse_symbol_query};
 use crate::workspace_io::{
     compute_analyze_budget, is_posix_path_in_dir, push_unique_str, read_current_text,
     reject_unknown_keys, resolve_canonical_paths, validate_checked_cwd, validate_request_paths,
@@ -21,8 +23,7 @@ use agyrs_core::args::{
 };
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::{
-    FileLang, detect_file_lang, is_code_file_for_callers, is_test_path, powershell_command_name,
-    symbol_name_eq,
+    FileLang, detect_file_lang, is_code_file_for_callers, is_test_path, symbol_name_eq,
 };
 use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rayon_bridge::spawn_rayon;
@@ -109,80 +110,6 @@ impl SymbolRefsRequest {
         };
         run_refs(self, base_cwd, config, ast_analyzer, declarations).await
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SymbolSep {
-    ColonColon,
-    Dot,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct ParsedSymbolQuery {
-    pub(crate) owner: Option<String>,
-    pub(crate) bare: String,
-    pub(crate) sep: Option<SymbolSep>,
-}
-
-fn clean_owner_segment(raw: &str) -> Option<String> {
-    let trimmed = raw
-        .trim()
-        .rsplit_once(" for ")
-        .map_or(raw.trim(), |(_, ty)| ty.trim());
-    let no_generics = trimmed.split('<').next().unwrap_or(trimmed).trim();
-    let seg = no_generics
-        .rsplit("::")
-        .next()
-        .unwrap_or(no_generics)
-        .rsplit('.')
-        .next()
-        .unwrap_or(no_generics)
-        .trim();
-    if seg.is_empty() || !is_valid_ident_chars(seg) {
-        return None;
-    }
-    Some(seg.to_string())
-}
-
-pub(crate) fn parse_symbol_query(raw: &str) -> Result<ParsedSymbolQuery, String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
-        return Err(
-            "Error: 'symbol' must be a non-empty identifier (e.g. 'foo' or 'Type::foo')."
-                .to_string(),
-        );
-    }
-    let (owner_raw, bare_raw, sep) = if let Some((left, right)) = trimmed.rsplit_once("::") {
-        (Some(left), right, Some(SymbolSep::ColonColon))
-    } else if let Some((left, right)) = trimmed.rsplit_once('.') {
-        (Some(left), right, Some(SymbolSep::Dot))
-    } else {
-        (None, trimmed, None)
-    };
-
-    let bare = powershell_command_name(bare_raw.trim());
-    if !bare.split('-').all(is_valid_ident_chars) {
-        return Err(format!(
-            "Error: invalid symbol '{trimmed}' (expected identifier like 'foo' or 'Type::foo' / 'Type.foo')."
-        ));
-    }
-    let owner = match owner_raw {
-        Some(raw_owner) => {
-            let Some(cleaned) = clean_owner_segment(raw_owner) else {
-                return Err(format!(
-                    "Error: invalid owner qualifier in symbol '{trimmed}'."
-                ));
-            };
-            Some(cleaned)
-        }
-        None => None,
-    };
-
-    Ok(ParsedSymbolQuery {
-        owner,
-        bare: bare.to_string(),
-        sep,
-    })
 }
 
 pub fn parse_symbol_refs_from_json(args: &Value) -> Result<SymbolRefsRequest, ToolOutput> {

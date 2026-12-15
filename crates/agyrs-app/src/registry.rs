@@ -1,5 +1,5 @@
 //! Profile selection, dispatch ownership and CLI/schema metadata for one host.
-use agyrs_core::limits::{DEFAULT_INLINE_MAX_BYTES, HostKind, HostProfile};
+use agyrs_core::limits::{HostKind, HostProfile};
 use agyrs_mcp::cli::CliOutcome;
 use agyrs_mcp::protocol::CodeTools;
 use agyrs_mcp::tools::{ANALYZE_ACTIONS, IPC_ONLY_CODE_TOOL_SPECS, TOOL_SPECS, ToolSpec};
@@ -38,6 +38,7 @@ pub enum Engine {
 }
 
 const MCP_TOOL_PREFIX: &str = "agyrs_agyrs_";
+pub(crate) const CODEX_TOOL_PREFIX: &str = "mcp__agyrs__";
 
 pub const DEFAULT_UNIFIED_SHELL_TOOLS: &[&str] = &["exec", "exec_batch", "log_read"];
 
@@ -137,38 +138,10 @@ pub struct Entry {
 }
 
 impl Entry {
-    fn apply_meta(value: &mut Value, eager: bool, inline_max_bytes: usize) {
-        if let Some(map) = value.as_object_mut() {
-            let mut meta = map
-                .get("_meta")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            if eager {
-                meta.insert("anthropic/alwaysLoad".into(), Value::Bool(true));
-            } else {
-                meta.remove("anthropic/alwaysLoad");
-            }
-            if inline_max_bytes > DEFAULT_INLINE_MAX_BYTES {
-                meta.insert(
-                    "anthropic/maxResultSizeChars".into(),
-                    json!(inline_max_bytes),
-                );
-            } else {
-                meta.remove("anthropic/maxResultSizeChars");
-            }
-            if meta.is_empty() {
-                map.remove("_meta");
-            } else {
-                map.insert("_meta".into(), Value::Object(meta));
-            }
-        }
-    }
-
     fn definition(
         self,
         eager: bool,
-        inline_max_bytes: usize,
+        host: HostProfile,
         shell: &ToolFilter,
         reuse: Option<&CodeTools>,
     ) -> Value {
@@ -178,7 +151,7 @@ impl Entry {
                 .cloned()
                 .unwrap_or_else(|| {
                     spec.build_definition_with_capabilities(
-                        inline_max_bytes,
+                        host.inline_max_bytes,
                         shell.can_execute(),
                         shell.is_enabled("job_wait"),
                     )
@@ -187,7 +160,7 @@ impl Entry {
                 tool_definition_for(self.name, shell).expect("shell catalog entry has a schema")
             }
         };
-        Self::apply_meta(&mut value, eager, inline_max_bytes);
+        agyrs_mcp::protocol::apply_tool_metadata(&mut value, eager, host);
         value
     }
 
@@ -376,10 +349,11 @@ impl Registry {
             .iter()
             .map(|entry| {
                 let eager = self.is_eager_for(host.kind, entry.name);
-                let max_bytes = host.for_tool(entry.name).inline_max_bytes;
-                let reuse =
-                    code.filter(|_| max_bytes == registered.for_tool(entry.name).inline_max_bytes);
-                entry.definition(eager, max_bytes, &shell, reuse)
+                let tool_host = host.for_tool(entry.name);
+                let reuse = code.filter(|_| {
+                    tool_host.inline_max_bytes == registered.for_tool(entry.name).inline_max_bytes
+                });
+                entry.definition(eager, tool_host, &shell, reuse)
             })
             .collect()
     }
@@ -398,7 +372,9 @@ impl Registry {
         raw: &str,
         build: &impl Fn(&Entry) -> Value,
     ) -> Result<Value, CliOutcome> {
-        let unprefixed = strip_tool_prefix(raw);
+        let unprefixed = raw
+            .strip_prefix(CODEX_TOOL_PREFIX)
+            .unwrap_or_else(|| strip_tool_prefix(raw));
         let normalized = unprefixed.replace('-', "_");
         let matches_target =
             |e: &Entry| e.name == normalized || e.cli == Some(unprefixed) || e.cli == Some(raw);
@@ -424,27 +400,27 @@ impl Registry {
 
     #[cfg(test)]
     pub fn schema(&self, args: &[String]) -> CliOutcome {
-        self.schema_with_skills(args, crate::guides::skill_bundle)
+        self.schema_with_skills(args, None, crate::guides::skill_bundle)
     }
 
     pub fn schema_with_skills(
         &self,
         args: &[String],
+        schema_host: Option<HostKind>,
         render: fn(&Self, HostKind) -> Value,
     ) -> CliOutcome {
         let parsed = match parse_schema_args(args) {
             Ok(parsed) => parsed,
             Err(outcome) => return outcome,
         };
-        let host = HostProfile::resolve("");
+        let environment = HostProfile::resolve("");
         let shell = self.shell_filter();
         let build = |e: &Entry| {
-            let mut value = e.definition(
-                self.is_eager_for(host.kind, e.name),
-                host.for_tool(e.name).inline_max_bytes,
-                &shell,
-                None,
-            );
+            let host = match schema_host {
+                Some(kind) => HostProfile::for_plugin_tool(kind, e.name),
+                None => environment.for_tool(e.name),
+            };
+            let mut value = e.definition(self.is_eager_for(host.kind, e.name), host, &shell, None);
             if let Some(name) = e.cli {
                 value["cli_subcommand"] = json!(name);
             }
@@ -455,7 +431,7 @@ impl Registry {
                 Ok(v) => v,
                 Err(outcome) => return outcome,
             },
-            None if parsed.skills => render(self, host.kind),
+            None if parsed.skills => render(self, schema_host.unwrap_or(environment.kind)),
             None => json!({"tools": self.enabled.iter().map(build).collect::<Vec<_>>()}),
         };
         if parsed.pretty {
@@ -764,7 +740,16 @@ mod tests {
             let eager_bytes: usize = defaults
                 .build_definitions(None, host)
                 .iter()
-                .filter(|def| def["_meta"]["anthropic/alwaysLoad"] == true)
+                .filter(|def| {
+                    // Antigravity preloads from the plugin configuration instead of MCP flags.
+                    if kind == HostKind::Antigravity {
+                        defaults
+                            .eager
+                            .contains(def["name"].as_str().expect("tool name"))
+                    } else {
+                        def["_meta"]["anthropic/alwaysLoad"] == true
+                    }
+                })
                 .map(|def| def.to_string().len())
                 .sum();
             assert!(
@@ -791,12 +776,18 @@ mod tests {
 
     #[test]
     fn max_result_size_meta_emits_only_above_default_inline_budget() {
+        use agyrs_core::limits::DEFAULT_INLINE_MAX_BYTES;
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
         let batch_search = defaults.find("batch_search").expect("batch_search");
         let checkpoint = defaults.find("checkpoint").expect("checkpoint");
 
         let shell = defaults.shell_filter();
-        let default_eager = batch_search.definition(true, DEFAULT_INLINE_MAX_BYTES, &shell, None);
+        let generic = |inline_max_bytes| HostProfile {
+            kind: HostKind::Generic,
+            inline_max_bytes,
+        };
+        let default_eager =
+            batch_search.definition(true, generic(DEFAULT_INLINE_MAX_BYTES), &shell, None);
         assert_eq!(default_eager["_meta"]["anthropic/alwaysLoad"], true);
         assert!(
             default_eager["_meta"]
@@ -804,16 +795,17 @@ mod tests {
                 .is_none(),
             "default inline budget must not inflate Turn-0 schema bytes"
         );
-        let default_lazy = checkpoint.definition(false, DEFAULT_INLINE_MAX_BYTES, &shell, None);
+        let default_lazy =
+            checkpoint.definition(false, generic(DEFAULT_INLINE_MAX_BYTES), &shell, None);
         assert!(default_lazy.get("_meta").is_none());
 
-        let raised_eager = batch_search.definition(true, 65_536, &shell, None);
+        let raised_eager = batch_search.definition(true, generic(65_536), &shell, None);
         assert_eq!(raised_eager["_meta"]["anthropic/alwaysLoad"], true);
         assert_eq!(
             raised_eager["_meta"]["anthropic/maxResultSizeChars"],
             65_536
         );
-        let raised_lazy = checkpoint.definition(false, 65_536, &shell, None);
+        let raised_lazy = checkpoint.definition(false, generic(65_536), &shell, None);
         assert_eq!(raised_lazy["_meta"]["anthropic/maxResultSizeChars"], 65_536);
     }
 
@@ -865,6 +857,14 @@ mod tests {
                             map.get("additionalProperties"),
                             Some(&Value::Bool(false)),
                             "{tool}.{path} missing additionalProperties: false"
+                        );
+                    }
+                    if map.get("type").and_then(Value::as_str) == Some("array") {
+                        assert!(
+                            map.get("items")
+                                .and_then(Value::as_object)
+                                .is_some_and(|items| !items.is_empty()),
+                            "{tool}.{path} array schema missing non-empty items object (Gemini compatibility)"
                         );
                     }
                     if let Some(props) = map.get("properties").and_then(Value::as_object) {
@@ -1105,7 +1105,7 @@ mod tests {
             .expect("rename_symbol selection");
         assert!(only_rename.can_edit());
         assert_eq!(
-            crate::guides::enabled_prompt_names(&only_rename),
+            crate::guides::enabled_prompt_names(&only_rename, HostKind::Generic),
             vec!["agyrs-code-intel-guide", "agyrs-edit-shell-guide"]
         );
         let prompt =

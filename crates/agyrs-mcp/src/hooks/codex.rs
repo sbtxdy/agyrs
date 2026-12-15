@@ -209,6 +209,16 @@ impl Batch<'_> {
     }
 }
 
+fn single_root_receipt_enabled() -> bool {
+    match agyrs_core::env_flags::read_optional_env_bool("AGYRS_CODEX_PATCH_RECEIPT") {
+        Ok(setting) => setting.unwrap_or(true),
+        Err(error) => {
+            eprintln!("[agyrs-hook] {error}");
+            true
+        }
+    }
+}
+
 const MAX_PENDING_ROOTS: usize = 4;
 
 async fn notify_patch_roots<F>(
@@ -318,8 +328,16 @@ async fn patch(event: &Value, session: Option<&str>, phase: &str, invalidate_onl
         };
         group.deduplicate_snapshots();
         match batch.handle(group, stage) {
-            Ok(Some(tx)) if stage == PatchStage::After && multiple_roots => {
-                report.push(format!("[agyrs] {}: t{tx:03}", root.display()));
+            Ok(Some(tx)) if stage == PatchStage::After => {
+                if multiple_roots {
+                    report.push(format!("[agyrs] {}: t{tx:03}", root.display()));
+                } else if single_root_receipt_enabled() {
+                    let count = group.targets.len();
+                    let unit = if count == 1 { "file" } else { "files" };
+                    report.push(format!(
+                        "[agyrs] t{tx:03} · {count} {unit} · checkpoint recorded"
+                    ));
+                }
             }
             Ok(_) => {}
             Err(err) => report.push(format!(

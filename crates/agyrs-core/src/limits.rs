@@ -6,7 +6,8 @@ pub const ANTIGRAVITY_INLINE_MAX_BYTES: usize = 10_200;
 pub const CODEX_INLINE_MAX_BYTES: usize = 16 * 1024;
 pub const READ_SOFT_BYTES: usize = 24 * 1024;
 const READ_HARD_BYTES: usize = 32 * 1024;
-const EXPLORATION_BYTES: usize = 16 * 1024;
+const OUTPUT_DEDUP: &str = "AGYRS_OUTPUT_DEDUP";
+const READ_EXPAND: &str = "AGYRS_READ_EXPAND";
 pub const MIN_INLINE_MAX_BYTES: usize = 1_024;
 pub const MAX_INLINE_MAX_BYTES: usize = 65_536;
 
@@ -26,7 +27,7 @@ impl HostKind {
         }
     }
 
-    fn parse_override(raw: &str) -> Option<Self> {
+    pub fn parse_override(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "codex" => Some(Self::Codex),
             "antigravity" => Some(Self::Antigravity),
@@ -55,24 +56,51 @@ pub struct HostProfile {
 }
 
 impl HostProfile {
-    /// Opt in only after confirming the client can consume structured tool results
-    /// and the larger pages. Existing installations keep their compatibility profile.
+    /// The profile supplies defaults. Each output switch can override it independently.
     pub fn adaptive(self) -> bool {
         self.kind != HostKind::Generic && adaptive_output_enabled().unwrap_or(false)
     }
 
-    pub fn for_tool(mut self, name: &str) -> Self {
-        // agy 1.5 clips output at 10 KiB. Only change Codex defaults, and keep
-        // an explicit ceiling (already clamped by from_kind) on every host.
-        if self.kind == HostKind::Codex && self.adaptive() && read_env_inline_max_bytes().is_none()
+    fn output_flag(self, name: &str, plugin_default: bool) -> bool {
+        if self.kind == HostKind::Generic {
+            return false;
+        }
+        match crate::env_flags::read_optional_env_bool(name) {
+            Ok(Some(enabled)) => enabled,
+            Ok(None) => self.adaptive() || (plugin_default && output_profile_is_unset()),
+            // MCP and schema reject invalid settings at startup. Embedded users fail closed.
+            Err(_) => false,
+        }
+    }
+
+    pub fn deduplicate_text(self) -> bool {
+        self.kind == HostKind::Codex && self.output_flag(OUTPUT_DEDUP, false)
+    }
+
+    pub fn read_soft_bytes(self, name: &str) -> Option<usize> {
+        (name == "read_slices"
+            && self.inline_max_bytes > READ_SOFT_BYTES
+            && self.output_flag(READ_EXPAND, false))
+        .then_some(READ_SOFT_BYTES)
+    }
+
+    pub fn for_tool(self, name: &str) -> Self {
+        self.with_tool_budget(name, false)
+    }
+
+    /// Explicit host previews reproduce the plugin defaults without changing process state.
+    pub fn for_plugin_tool(kind: HostKind, name: &str) -> Self {
+        Self::from_kind(kind, read_env_inline_max_bytes()).with_tool_budget(name, true)
+    }
+
+    fn with_tool_budget(mut self, name: &str, plugin_default: bool) -> Self {
+        // Antigravity clips at 10 KiB. Explicit limits take precedence on every host.
+        if name == "read_slices"
+            && self.kind == HostKind::Codex
+            && self.output_flag(READ_EXPAND, plugin_default)
+            && read_env_inline_max_bytes().is_none()
         {
-            self.inline_max_bytes = match name {
-                "read_slices" => READ_HARD_BYTES,
-                "batch_search" | "quick_outline" | "analyze" | "inspect" | "trace" => {
-                    EXPLORATION_BYTES
-                }
-                _ => self.inline_max_bytes,
-            };
+            self.inline_max_bytes = READ_HARD_BYTES;
         }
         self
     }
@@ -103,6 +131,22 @@ impl HostProfile {
             inline_max_bytes: clamp_inline_max_bytes(limit.unwrap_or(kind.inline_default())),
         }
     }
+}
+
+pub fn validate_output_settings() -> Result<(), String> {
+    adaptive_output_enabled()?;
+    crate::env_flags::validate_bool_env_vars(&[OUTPUT_DEDUP, READ_EXPAND])
+}
+
+fn output_profile_is_unset_value(value: Option<&std::ffi::OsStr>) -> bool {
+    match value {
+        None => true,
+        Some(raw) => raw.to_str().is_some_and(|text| text.trim().is_empty()),
+    }
+}
+
+fn output_profile_is_unset() -> bool {
+    output_profile_is_unset_value(std::env::var_os("AGYRS_OUTPUT_PROFILE").as_deref())
 }
 
 pub fn adaptive_output_enabled() -> Result<bool, &'static str> {
@@ -211,5 +255,15 @@ mod tests {
             compute_default_max_chars(400, DEFAULT_SEARCH_MIN_MAX_CHARS),
             (400, 400)
         );
+    }
+
+    #[test]
+    fn empty_or_whitespace_output_profile_counts_as_unset() {
+        use std::ffi::OsStr;
+        assert!(output_profile_is_unset_value(None));
+        assert!(output_profile_is_unset_value(Some(OsStr::new(""))));
+        assert!(output_profile_is_unset_value(Some(OsStr::new("  \t "))));
+        assert!(!output_profile_is_unset_value(Some(OsStr::new("adaptive"))));
+        assert!(!output_profile_is_unset_value(Some(OsStr::new("invalid"))));
     }
 }

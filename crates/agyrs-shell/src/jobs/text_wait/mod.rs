@@ -9,8 +9,7 @@ mod wait_loop;
 
 use crate::jobs::registry::JobRecord;
 use crate::jobs::service::StreamSelection;
-use crate::output::{OutputChannel, compile_log_pattern, legacy_fallback_encoding};
-use encoding_rs::Encoding;
+use crate::output::{OutputChannel, compile_log_pattern};
 pub(crate) use error_abort::error_abort_regex;
 use error_abort::{AbortEngine, AbortHit, AbortQuery};
 use regex::{Regex, RegexBuilder};
@@ -146,7 +145,6 @@ pub async fn wait_for_text(
             ready_line_end: spec.line_end,
             abort,
             strip_ansi: opts.strip_ansi,
-            fallback: legacy_fallback_encoding(),
         },
     };
     run_wait_loop(job, &plan, opts, cancel).await
@@ -170,7 +168,6 @@ fn build_abort_plan<'a>(
             ready_line_end: Some(false),
             abort,
             strip_ansi: opts.strip_ansi,
-            fallback: legacy_fallback_encoding(),
         },
     }
 }
@@ -202,14 +199,9 @@ pub(crate) fn drain_buffered_abort(
     let abort_finder = (!needles.is_empty()).then(|| LiteralFinder::new(needles, case_insensitive));
     let plan = build_abort_plan(abort_finder.as_ref(), abort_on_error, stream, opts);
     plan.abort_stream?;
-    let page_cfg = PageCfg {
-        strip_ansi: plan.query.strip_ansi,
-        fallback: plan.query.fallback,
-        limit: None,
-    };
     let mut scanners = build_scanners(WaitStreams::from_job(job), &plan, opts);
     for scanner in &mut scanners {
-        if let Some(hit) = scanner.drain_buffered_abort(&plan.query, page_cfg) {
+        if let Some(hit) = scanner.drain_buffered_abort(&plan.query) {
             return Some((hit.matched, hit.reason));
         }
     }
@@ -301,7 +293,6 @@ struct ScanQuery<'a> {
     ready_line_end: Option<bool>,
     abort: AbortQuery<'a>,
     strip_ansi: bool,
-    fallback: &'static Encoding,
 }
 
 enum ScanHit {
@@ -352,6 +343,7 @@ struct StreamScanner<'a> {
     channel: &'a OutputChannel,
     ready: Option<ReadyEngine<'a>>,
     abort: Option<AbortEngine<'a>>,
+    page_cfg: PageCfg,
     capped: bool,
 }
 
@@ -388,6 +380,11 @@ impl<'a> StreamScanner<'a> {
             channel,
             ready,
             abort,
+            page_cfg: PageCfg {
+                strip_ansi: query.strip_ansi,
+                fallback: channel.encoding().fallback_encoding(),
+                limit: None,
+            },
             capped: false,
         }
     }
@@ -414,14 +411,10 @@ impl<'a> StreamScanner<'a> {
         }
     }
 
-    fn settle_ready_hit(
-        &mut self,
-        ready_match: TextMatch,
-        query: &ScanQuery<'_>,
-        cfg: PageCfg,
-    ) -> ScanHit {
+    fn settle_ready_hit(&mut self, ready_match: TextMatch, query: &ScanQuery<'_>) -> ScanHit {
         if let Some(abort_engine) = &mut self.abort
-            && let Some(a) = abort_engine.drain_before_ready(&query.abort, cfg, &ready_match)
+            && let Some(a) =
+                abort_engine.drain_before_ready(&query.abort, self.page_cfg, &ready_match)
         {
             return ScanHit::Abort(a);
         }
@@ -434,26 +427,26 @@ impl<'a> StreamScanner<'a> {
         wake_at: &mut Instant,
         exited: bool,
         query: &ScanQuery<'_>,
-        cfg: PageCfg,
     ) -> Option<ScanHit> {
         let ReadyEngine::Literal(l) = self.ready.as_mut()? else {
             return None;
         };
         let m = l.poll_pending(now, wake_at, exited, query.ready_line_end.is_none())?;
-        Some(self.settle_ready_hit(m, query, cfg))
+        Some(self.settle_ready_hit(m, query))
     }
 
-    fn drain_buffered_abort(&mut self, query: &ScanQuery<'_>, cfg: PageCfg) -> Option<AbortHit> {
+    fn drain_buffered_abort(&mut self, query: &ScanQuery<'_>) -> Option<AbortHit> {
         self.abort
             .as_mut()
-            .and_then(|engine| engine.drain_buffered(&query.abort, cfg))
+            .and_then(|engine| engine.drain_buffered(&query.abort, self.page_cfg))
     }
 
-    fn scan_page(&mut self, query: &ScanQuery<'_>, cfg: PageCfg) -> (Option<ScanHit>, bool) {
+    fn scan_page(&mut self, query: &ScanQuery<'_>) -> (Option<ScanHit>, bool) {
+        let cfg = self.page_cfg;
         if let Some(ready_engine) = self.ready.as_mut() {
             let (ready_hit, ready_more) = ready_engine.scan_page(query, cfg);
             if let Some(m) = ready_hit {
-                return (Some(self.settle_ready_hit(m, query, cfg)), false);
+                return (Some(self.settle_ready_hit(m, query)), false);
             }
             if let Some(abort_engine) = &mut self.abort {
                 // Under `line_end == None` grace, a pending ready match at `r_off` already beats

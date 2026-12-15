@@ -96,6 +96,10 @@ pub struct RepoState {
     pub files: Vec<IndexedFile>,
     /// Sorted by `cmp_dfs_posix`.
     pub dirs: Vec<IndexedDir>,
+    /// Root and directory clocks captured before enumerating their children.
+    /// A watcher event can update `dirs` for glob sorting while a sibling's
+    /// event is still pending. Only the walk can confirm complete membership.
+    pub(super) walked_directories: Arc<[(PathBuf, i128)]>,
     #[cfg(windows)]
     pub(super) folded_dirs: HashMap<String, usize>,
     pub path_to_idx: HashMap<String, usize>,
@@ -145,6 +149,7 @@ impl RepoState {
             next_file_version: 1,
             files: Vec::new(),
             dirs: Vec::new(),
+            walked_directories: Arc::default(),
             #[cfg(windows)]
             folded_dirs: HashMap::new(),
             path_to_idx: HashMap::new(),

@@ -8,9 +8,9 @@ use super::options::{
 };
 use agyrs_outline::TreeSitterAstAnalyzer;
 use agyrs_search::{
-    EnclosingRole, FuzzyFileSearch, GlobKind, MAX_CONTEXT_LINES, MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS,
-    MAX_MAX_RESULTS, MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS, OutputMode,
-    SearchQueryType, SortBy, run_batch_search,
+    DEFAULT_MAX_RESULTS, EnclosingRole, FuzzyFileSearch, GlobKind, MAX_CONTEXT_LINES,
+    MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS, MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS,
+    MIN_MAX_RESULTS, OutputMode, SearchQueryType, SortBy, run_batch_search,
 };
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -324,7 +324,11 @@ impl QueryFlags {
         insert_opt(&mut query, "language", self.language);
         insert_opt(&mut query, "encoding", encoding);
         insert_opt(&mut query, "case_sensitive", self.case_sensitive);
-        insert_opt(&mut query, "max_results", self.max_results);
+        // Positional -t fuzzy keeps the CLI limit even when forwarded to batch_search.
+        let max_results = self
+            .max_results
+            .or((kind == "fuzzy").then_some(DEFAULT_MAX_RESULTS));
+        insert_opt(&mut query, "max_results", max_results);
         insert_opt(&mut query, "max_line_chars", self.max_line_chars);
         insert_opt(&mut query, "max_depth", self.max_depth);
         for (name, flag) in [
@@ -481,6 +485,39 @@ mod tests {
                 panic!("unexpected immediate outcome: {out:?}")
             }
         }
+    }
+
+    #[tokio::test]
+    async fn fuzzy_limits_survive_cli_and_batch_dispatch() {
+        use agyrs_search::DEFAULT_FUZZY_MAX_RESULTS;
+
+        let dir = std::env::temp_dir().join(format!("agyrs-fuzzy-cli-{}", std::process::id()));
+        std::fs::create_dir(&dir).expect("create workspace");
+        let cwd = dir.to_str().expect("workspace path");
+        for n in 0..=DEFAULT_MAX_RESULTS {
+            std::fs::write(dir.join(format!("worker_{n:02}.rs")), "").expect("write candidate");
+        }
+        let batch = r#"{"type":"fuzzy","pattern":"worker"}"#;
+        let explicit = r#"{"type":"fuzzy","pattern":"worker","max_results":12}"#;
+        for (args, stdin, expected) in [
+            (vec!["-t", "fuzzy", "worker"], None, DEFAULT_MAX_RESULTS),
+            (vec!["--type=FUZZY", "--max-results=10", "worker"], None, 10),
+            (vec!["--fuzzy", "worker"], None, 5),
+            (vec!["--fuzzy", "--max-results", "7", "worker"], None, 7),
+            (vec!["--json-stdin"], Some(batch), DEFAULT_FUZZY_MAX_RESULTS),
+            (vec!["--json-stdin"], Some(explicit), 12),
+        ] {
+            let mut flags = vec_s(&["--no-ipc", "--cwd", cwd]);
+            flags.extend(vec_s(&args));
+            let out = run_search_cli(&flags, stdin).await.expect("search");
+            assert_eq!(out.exit_code, 0, "{out:?}");
+            assert_eq!(
+                out.stdout.matches("worker_").count(),
+                expected,
+                "{args:?}: {out:?}"
+            );
+        }
+        std::fs::remove_dir_all(dir).expect("remove workspace");
     }
 
     #[test]

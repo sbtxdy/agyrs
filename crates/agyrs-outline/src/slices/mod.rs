@@ -403,16 +403,15 @@ fn execute(
             .as_deref()
             .or_else(|| (session != "default").then_some(session)),
     };
+    let hard_limit = cfg.inline_max_bytes;
+    let mut ceiling = read_soft_bytes.unwrap_or(hard_limit).min(hard_limit);
     if let Some(since) = &request.since_rev {
-        let (output, path, rev) = history::compare(
-            &request,
-            &cwd,
-            session,
-            since,
-            scope,
-            cfg.inline_max_bytes,
+        let budget = history::PageBudget {
             max_chars,
-        )?;
+            soft_bytes: ceiling,
+            hard_bytes: hard_limit,
+        };
+        let (output, path, rev) = history::compare(&request, &cwd, session, since, scope, budget)?;
         observed.push((path, rev));
         return Ok(output);
     }
@@ -575,8 +574,6 @@ fn execute(
         .collect::<Result<Vec<_>, _>>()?;
     let renderer = render::Renderer::new(&files, &skeletons, &errors, &input_indices, scope);
     let render_inline = |chars, bytes| renderer.render(chars, bytes, request.skeleton_fallback);
-    let hard_limit = cfg.inline_max_bytes;
-    let mut ceiling = read_soft_bytes.unwrap_or(hard_limit).min(hard_limit);
     let mut page = render_inline(max_chars, ceiling);
     if ceiling < hard_limit {
         let room =

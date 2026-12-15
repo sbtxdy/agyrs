@@ -3,6 +3,7 @@
 use super::callers::{CallerReport, MAX_CALLER_SCAN_SYMBOLS};
 use super::diff_parse::FileDiffStatus;
 use super::symbols::{FileImpactSummary, SymbolChange, SymbolChangeKind};
+use crate::identity::SiteKind;
 use crate::workspace_io::{
     DualBudget, append_omitted_footer, compact_display, format_preview_list, pack_lines_with_footer,
 };
@@ -178,15 +179,32 @@ fn format_caller_report_block(rep: &CallerReport, max_hits: usize) -> String {
         rep.total_hits,
         if rep.total_hits == 1 { "" } else { "s" }
     );
-    for hit in rep.hits.iter().take(take_n) {
-        let _ = write!(
-            out,
-            "\n- {}:{}: {} [{}]",
-            hit.rel_path,
-            hit.line,
-            hit.snippet,
-            hit.kind.label()
-        );
+    // The per-symbol limit applies across all categories. Keep importer ranking
+    // within each group and count each matching source line only once.
+    let mut groups = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for hit in &rep.hits[..take_n] {
+        let group = match hit.kind {
+            SiteKind::Direct => 0,
+            SiteKind::Registration => 1,
+            SiteKind::FunctionValue => 2,
+            SiteKind::Reference | SiteKind::Unconfirmed => 3,
+        };
+        groups[group].push(hit);
+    }
+    let headings = [
+        "Direct calls",
+        "Registrations",
+        "Function values",
+        "Unresolved refs",
+    ];
+    for (heading, hits) in headings.into_iter().zip(groups) {
+        if hits.is_empty() {
+            continue;
+        }
+        let _ = write!(out, "\n#### {heading}");
+        for hit in hits {
+            let _ = write!(out, "\n- {}:{}: {}", hit.rel_path, hit.line, hit.snippet);
+        }
     }
     if rep.total_hits > take_n {
         let _ = write!(out, "\n- ... (+{} more callers)", rep.total_hits - take_n);
@@ -241,14 +259,31 @@ fn format_callers_section_budgeted(
         .map(|r| r.display_name.as_str())
         .collect();
 
-    let shown_with_hits = pack_lines_with_footer(
-        &mut out,
-        &with_hits,
-        with_hits.len(),
-        budget,
-        |rep| format_caller_report_block(rep, COMPACT_CALLERS_PER_SYMBOL),
-        |rem| format!("\n... (+{rem} more impacted symbols omitted)"),
-    );
+    // A grouped block with three long snippets may exceed the entire section.
+    // Fit fewer sites before dropping the symbol, including its omission count.
+    let symbol_footer = |count| format!("\n... (+{count} more impacted symbols omitted)");
+    let mut shown_with_hits = 0;
+    for (index, rep) in with_hits.iter().enumerate() {
+        let remaining = with_hits.len() - index - 1;
+        let reserve = if remaining == 0 {
+            String::new()
+        } else {
+            symbol_footer(remaining)
+        };
+        let block = (1..=rep.hits.len().min(COMPACT_CALLERS_PER_SYMBOL))
+            .rev()
+            .map(|limit| format_caller_report_block(rep, limit))
+            .find(|block| budget.fits_joined(&out, block, &reserve));
+        let Some(block) = block else {
+            let footer = symbol_footer(remaining + 1);
+            if budget.sub(&out).fits(&footer) {
+                out.push_str(&footer);
+            }
+            break;
+        };
+        out.push_str(&block);
+        shown_with_hits += 1;
+    }
 
     if shown_with_hits == with_hits.len() && !zero_hits.is_empty() {
         let zero_line = format!(

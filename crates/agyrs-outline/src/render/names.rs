@@ -1,5 +1,6 @@
 //! Compact grouped-names view (`view: "names"`) formatting and budget packing.
 
+use super::budget_pack::display_symbol_name;
 use super::filter::FlatSymbol;
 use agyrs_core::budget::{slice_safe_chars, slice_utf8_bytes};
 use std::collections::HashSet;
@@ -97,12 +98,17 @@ pub(crate) fn count_additional_names(
 pub(crate) fn format_names_group_lines(groups: &[(String, Vec<String>)]) -> Vec<String> {
     let mut lines = Vec::with_capacity(groups.len());
     for (kind, names) in groups {
+        let shown = names
+            .iter()
+            .take(MAX_NAMES_PER_KIND_LINE)
+            .map(|name| display_symbol_name(name))
+            .collect::<Vec<_>>()
+            .join(", ");
         if names.len() > MAX_NAMES_PER_KIND_LINE {
-            let shown = names[..MAX_NAMES_PER_KIND_LINE].join(", ");
             let rest = names.len() - MAX_NAMES_PER_KIND_LINE;
             lines.push(format!("  {kind}: {shown}, ... (+{rest} more)"));
         } else {
-            lines.push(format!("  {kind}: {}", names.join(", ")));
+            lines.push(format!("  {kind}: {shown}"));
         }
     }
     lines

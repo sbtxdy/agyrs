@@ -165,6 +165,9 @@ pub(super) async fn append(
             section.push_str(" [partial] unavailable or incomplete Git log");
         }
     }
-    report.text.push_str(&section);
-    Report::bounded(report.text, budget, report.coverage)
+    // Optional history must not clip a command or the omission count already rendered.
+    let history = Report::bounded(section, budget.sub(&report.text), report.coverage);
+    report.text.push_str(&history.text);
+    report.coverage = history.coverage;
+    report
 }

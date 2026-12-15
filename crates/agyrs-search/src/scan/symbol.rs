@@ -3,7 +3,7 @@ use super::discover::{
     discover_static_targets, map_walked_display_path,
 };
 use super::engine::TextSearchParams;
-use super::fuzzy::{clamp_fuzzy_line, is_subsequence, starts_word};
+use super::fuzzy::{is_subsequence, starts_word};
 use super::glob_filter::parse_glob_filter;
 use super::indexed::IndexedTextSearchParams;
 use super::indexed_glob::{
@@ -11,21 +11,30 @@ use super::indexed_glob::{
     strip_sub_prefix, within_max_depth,
 };
 use super::matcher::FileTypeMatcher;
-use crate::ast::enclosing::{IndexedOutlineSymbol, flatten_outline_symbols};
+use crate::ast::AstSourceVersion;
+use crate::ast::enclosing::{
+    IndexedOutlineSymbol, flatten_outline_symbols, matches_qualified_path, normalized_symbol_path,
+};
 use crate::parse::types::{
     DIR_SEARCH_MAX_FILE_BYTES, QueryBudget, SINGLE_FILE_SEARCH_MAX_BYTES, SearchBody, SearchQuery,
     abs_posix_display, is_non_prod_path, relative_prefix_with_index,
 };
+use crate::render::format::symbol_label;
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::workspace::{
-    FileAstCache, SymbolSearchIndex, SymbolSearchRow, read_stamped_text_auto_gb,
+    FileAstCache, FileChangeStamp, IndexedFile, SearchContentScope, SymbolSearchIndex,
+    SymbolSearchRow, read_stamped_text_auto_gb,
 };
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol};
 use rayon::prelude::*;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::sync::Arc;
+
+#[cfg(test)]
+#[path = "../tests/symbol_ranking.rs"]
+mod symbol_ranking;
 
 fn words(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -114,20 +123,27 @@ fn first_doc<'a>(lines: &[&'a str], symbol: &IndexedOutlineSymbol, python: bool)
 fn build_index(
     target: &TargetFile,
     source: &str,
+    source_rev: String,
     symbols: &[OutlineSymbol],
 ) -> Arc<SymbolSearchIndex> {
+    let symbols = flatten_outline_symbols(symbols, &target.abs, source);
     let lines: Vec<_> = source.lines().collect();
     let python = target
         .abs
         .extension()
         .is_some_and(|extension| extension == "py" || extension == "pyi");
-    let rows = flatten_outline_symbols(symbols)
+    let rows = symbols
         .into_iter()
         .map(|symbol| {
             let doc = first_doc(&lines, &symbol, python);
             SymbolSearchRow {
                 words: words(&symbol.name),
                 name: symbol.name,
+                owner: symbol.owner,
+                qualified_name: symbol.qualified_name,
+                bare_name: symbol.bare_name,
+                exported: symbol.exported,
+                inline_test: symbol.inline_test,
                 kind: symbol.kind,
                 line: symbol.decl_line,
                 doc_words: words(slice_safe_chars(doc, 512)),
@@ -136,32 +152,89 @@ fn build_index(
         .collect();
     Arc::new(SymbolSearchIndex {
         relative_path: target.rel.clone(),
-        source_rev: agyrs_core::rev::content_rev(&normalize_crlf_cow(source)),
+        source_rev,
         path_words: words(&target.rel),
         rows,
     })
 }
 
+struct SymbolTarget {
+    file: TargetFile,
+    snapshot: Option<(AstSourceVersion, Arc<str>)>,
+}
+
+impl SymbolTarget {
+    fn from_catalog(file: &IndexedFile, rel: String, token: u64) -> Self {
+        let snapshot = file.text.as_ref().map(|text| {
+            let version = AstSourceVersion {
+                fingerprint: file.fingerprint,
+                token,
+                stamp: file.stamp,
+            };
+            (version, Arc::clone(text))
+        });
+        Self {
+            file: TargetFile {
+                abs: file.abs_path.clone(),
+                rel,
+            },
+            snapshot,
+        }
+    }
+
+    // A restored mtime alone cannot identify a file replaced in place. Probe
+    // after releasing the catalog lock and fall back to a verified read on doubt.
+    fn live_snapshot(&self, max_bytes: u64) -> Option<&(AstSourceVersion, Arc<str>)> {
+        self.snapshot.as_ref().filter(|(version, _)| {
+            version.fingerprint.len <= max_bytes
+                && version.stamp != FileChangeStamp::default()
+                && FileChangeStamp::for_path(&self.file.abs, version.fingerprint)
+                    == Some(version.stamp)
+        })
+    }
+}
+
 fn file_index(
-    target: &TargetFile,
+    candidate: &SymbolTarget,
     max_bytes: u64,
     analyzer: &dyn AstAnalyzer,
     cache: Option<&FileAstCache>,
 ) -> Option<Arc<SymbolSearchIndex>> {
+    let target = &candidate.file;
+    if let Some(cache) = cache
+        && let Some((version, text)) = candidate.live_snapshot(max_bytes)
+    {
+        let source = normalize_crlf_cow(text);
+        return Some(cache.get_or_compute_catalog_symbol_index(
+            &target.abs,
+            version.fingerprint,
+            &source,
+            analyzer,
+            (version.token, version.stamp),
+            |rev, symbols| build_index(target, &source, rev, symbols),
+        ));
+    }
     let token = cache.map_or(0, FileAstCache::read_token);
     if let Some(cache) = cache
         && let Some(index) =
             cache.get_verified_symbol_index(&target.abs, max_bytes, token, |outline| {
-                build_index(target, &outline.source_text, &outline.symbols)
+                let source = normalize_crlf_cow(&outline.source_text);
+                build_index(
+                    target,
+                    &source,
+                    agyrs_core::rev::content_rev(&source),
+                    &outline.symbols,
+                )
             })
     {
         return Some(index);
     }
     let (text, fingerprint, stamp) = read_stamped_text_auto_gb(&target.abs, max_bytes)?;
     let source = normalize_crlf_cow(&text);
+    let source_rev = agyrs_core::rev::content_rev(&source);
     let Some(cache) = cache else {
         let symbols = analyzer.extract_symbols_from_str(&target.abs, &source);
-        return Some(build_index(target, &source, &symbols));
+        return Some(build_index(target, &source, source_rev, &symbols));
     };
     let bundle = cache.get_or_compute_bundle_for_read(
         &target.abs,
@@ -174,7 +247,7 @@ fn file_index(
         },
         (token, stamp),
     );
-    let index = build_index(target, &source, bundle.symbols.as_deref()?);
+    let index = build_index(target, &source, source_rev, bundle.symbols.as_deref()?);
     cache.put_symbol_index_for_read(&target.abs, fingerprint, Arc::clone(&index), token);
     Some(index)
 }
@@ -208,11 +281,49 @@ fn score(row: &SymbolSearchRow, path_words: &str, pattern: &str, terms: &[&str])
     Some(total)
 }
 
+struct QualifiedPattern {
+    path: String,
+    owner: String,
+    member: String,
+}
+
+impl QualifiedPattern {
+    fn parse(pattern: &str) -> Option<Self> {
+        let path = normalized_symbol_path(pattern).to_lowercase();
+        let (prefix, member) = path.rsplit_once("::")?;
+        let owner = prefix.rsplit("::").next()?;
+        if owner.is_empty() || member.is_empty() {
+            return None;
+        }
+        Some(Self {
+            owner: owner.to_owned(),
+            member: member.to_owned(),
+            path,
+        })
+    }
+
+    fn matches(&self, row: &SymbolSearchRow) -> bool {
+        let matches_folded = |text: &str, folded: &str| {
+            if text.is_ascii() {
+                text.eq_ignore_ascii_case(folded)
+            } else {
+                text.to_lowercase() == folded
+            }
+        };
+        row.owner
+            .as_deref()
+            .is_some_and(|owner| matches_folded(owner, &self.owner))
+            && matches_folded(&row.bare_name, &self.member)
+            && matches_qualified_path(&row.qualified_name.to_lowercase(), &self.path)
+    }
+}
+
 #[derive(Eq, Ord, PartialEq, PartialOrd)]
 struct Hit {
     score: Reverse<usize>,
     non_prod: bool,
     indirect: bool,
+    private: bool,
     path: String,
     line: usize,
     name: String,
@@ -248,7 +359,7 @@ impl Ranked {
 }
 
 struct Scope {
-    files: Vec<TargetFile>,
+    files: Vec<SymbolTarget>,
     partial: bool,
     external: Option<String>,
     max_bytes: usize,
@@ -268,11 +379,13 @@ fn rank(
             "symbol pattern requires 1..=32 words and at most 512 normalized characters".into(),
         );
     }
+    let qualified = QualifiedPattern::parse(&query.pattern);
     let limit = query.max_results;
     let ranked = scope
         .files
         .par_iter()
-        .fold(Ranked::default, |mut ranked, target| {
+        .fold(Ranked::default, |mut ranked, candidate| {
+            let target = &candidate.file;
             if budget.is_cancelled() || !analyzer.is_supported_path(&target.abs) {
                 return ranked;
             }
@@ -280,7 +393,7 @@ fn rank(
                 ranked.timed_out = true;
                 return ranked;
             }
-            let Some(index) = file_index(target, scope.max_bytes as u64, analyzer, cache) else {
+            let Some(index) = file_index(candidate, scope.max_bytes as u64, analyzer, cache) else {
                 ranked.skipped += 1;
                 return ranked;
             };
@@ -297,16 +410,33 @@ fn rank(
                     ranked.timed_out = true;
                     break;
                 }
-                if let Some(score) = score(row, path_words, &pattern, &terms) {
+                let exact_owner = qualified.as_ref().is_some_and(|q| q.matches(row));
+                let indirect = matches!(row.kind.as_str(), "reexport" | "mod" | "impl");
+                let score = if exact_owner {
+                    Some(if indirect { 1_500 } else { 2_000 } * terms.len())
+                } else if qualified.is_none()
+                    && !indirect
+                    && row.bare_name.eq_ignore_ascii_case(query.pattern.trim())
+                {
+                    Some(1_200 * terms.len())
+                } else {
+                    score(row, path_words, &pattern, &terms)
+                };
+                if let Some(score) = score {
                     ranked.count += 1;
                     ranked.insert(
                         Hit {
                             score: Reverse(score),
-                            non_prod,
-                            indirect: matches!(row.kind.as_str(), "reexport" | "mod"),
+                            non_prod: non_prod || row.inline_test,
+                            indirect,
+                            private: !row.exported,
                             path: target.rel.clone(),
                             line: row.line,
-                            name: row.name.clone(),
+                            name: if exact_owner {
+                                row.qualified_name.clone()
+                            } else {
+                                row.name.clone()
+                            },
                             kind: row.kind.clone(),
                             source_rev: index.source_rev.clone(),
                         },
@@ -360,7 +490,7 @@ fn rank(
     };
     for hit in hits.into_iter().skip(offset) {
         let line = format!("{}:{}: {} {}", hit.path, hit.line, hit.kind, hit.name);
-        lines.push(clamp_fuzzy_line(&line, query.max_line_chars));
+        lines.push(symbol_label(&line, query.max_line_chars));
     }
     if ranked.count > limit {
         coverage.omit("max_results");
@@ -404,7 +534,14 @@ pub(crate) fn run_symbol_search(params: &TextSearchParams<'_>) -> Result<SearchB
         }
     };
     let scope = Scope {
-        files: discovery.target_files,
+        files: discovery
+            .target_files
+            .into_iter()
+            .map(|file| SymbolTarget {
+                file,
+                snapshot: None,
+            })
+            .collect(),
         partial: discovery.truncated
             || discovery.budget_exceeded
             || discovery.unreachable_dirs > 0
@@ -440,8 +577,18 @@ pub(crate) fn try_run_indexed_symbol(
         params
             .pre_synced_repo
             .map(|repo| (repo, params.pre_sub_prefix)),
-        false,
+        true,
     )?;
+    if params.budget.is_cancelled() {
+        return Some(Err("Search cancelled.".into()));
+    }
+    // A pre-resolved directory may only have catalog metadata, e.g. after a
+    // path-only batch. Request content for this scope before taking the snapshot.
+    let file_type = query.file_type.as_deref();
+    if !params.budget.is_expired() && !repo.read_state().covers_search_content(&sub, file_type) {
+        repo.sync_search_scopes(&[SearchContentScope::new(&sub, file_type).ok()?]);
+    }
+    let token = params.engine.ast_cache().read_token();
     let state = repo.read_state();
     let sub = align_indexed_sub_prefix(&state, &sub)?;
     if has_blind_spot_scope_mismatch(&state, &sub, query, &[glob.as_ref()]) {
@@ -476,9 +623,8 @@ pub(crate) fn try_run_indexed_symbol(
             if files.len() >= DIR_DISCOVERY_MAX_FILES {
                 return None;
             }
-            let (rel, abs) =
-                map_walked_display_path(params.search_root, prefix.as_deref(), relative);
-            files.push(TargetFile { abs, rel });
+            let (rel, _) = map_walked_display_path(params.search_root, prefix.as_deref(), relative);
+            files.push(SymbolTarget::from_catalog(file, rel, token));
         }
     }
     drop(state);

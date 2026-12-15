@@ -13,6 +13,10 @@ use super::fields::{
 use super::walk::tree_sitter_language;
 use super::{c_oo, js};
 
+#[cfg(test)]
+#[path = "../tests/long_symbol_names.rs"]
+mod long_symbol_names;
+
 const TS_PARSER_SLOTS: usize = 19;
 
 thread_local! {
@@ -69,7 +73,7 @@ impl<'a> TsCtx<'a> {
     }
 
     pub(crate) fn clean_text(&self, node: Node<'_>) -> Option<String> {
-        let cleaned = clean_name(self.text(node), 80);
+        let cleaned = clean_identifier(self.text(node));
         (!cleaned.is_empty()).then_some(cleaned)
     }
 
@@ -117,7 +121,9 @@ pub(crate) fn node_line_span(node: Node<'_>, total_lines: usize) -> (usize, usiz
     (start_line, end_line)
 }
 
-pub(crate) fn clean_name(raw: &str, max_chars: usize) -> String {
+// Index keys and their owners must survive a round trip through symbol lookup.
+// Only display labels (decorators, snippets, etc.) take a character limit.
+pub(crate) fn clean_identifier(raw: &str) -> String {
     let mut out = String::new();
     for word in raw.split_whitespace() {
         if !out.is_empty() {
@@ -125,7 +131,13 @@ pub(crate) fn clean_name(raw: &str, max_chars: usize) -> String {
         }
         out.push_str(word);
     }
-    slice_safe_chars(&out, max_chars).to_string()
+    out
+}
+
+pub(crate) fn clean_name(raw: &str, max_chars: usize) -> String {
+    let mut name = clean_identifier(raw);
+    name.truncate(slice_safe_chars(&name, max_chars).len());
+    name
 }
 
 pub(crate) fn format_compact_tag(raw: &str, max_chars: usize) -> String {
@@ -208,6 +220,8 @@ pub(crate) fn make_symbol(
         end_line: end_line.max(start_line),
         decl_line: start_line,
         exported,
+        inline_test: false,
+        name_position: None,
         detail,
         fields: Vec::new(),
         children,
@@ -223,8 +237,12 @@ pub(crate) fn leaf_symbol(
     make_symbol(kind, name, span, exported, None, Vec::new())
 }
 
-pub(crate) fn shift_symbol_lines(symbols: &mut [OutlineSymbol], line_offset: usize) {
-    if line_offset == 0 {
+pub(crate) fn shift_symbol_positions(
+    symbols: &mut [OutlineSymbol],
+    line_offset: usize,
+    first_column: usize,
+) {
+    if line_offset == 0 && first_column == 0 {
         return;
     }
     for sym in symbols {
@@ -233,9 +251,13 @@ pub(crate) fn shift_symbol_lines(symbols: &mut [OutlineSymbol], line_offset: usi
         if sym.decl_line > 0 {
             sym.decl_line += line_offset;
         }
-        if !sym.children.is_empty() {
-            shift_symbol_lines(&mut sym.children, line_offset);
+        if let Some((line, column)) = &mut sym.name_position {
+            if *line == 1 {
+                *column += first_column as u32;
+            }
+            *line += line_offset as u32;
         }
+        shift_symbol_positions(&mut sym.children, line_offset, first_column);
     }
 }
 
@@ -301,11 +323,29 @@ pub(super) fn rust_has_visibility(node: Node<'_>) -> bool {
 }
 
 pub(super) fn rust_has_cfg_test(node: Node<'_>, src: &[u8]) -> bool {
+    rust_has_test_attr(node, src, false)
+}
+
+pub(crate) fn rust_is_test_item(node: Node<'_>, src: &[u8]) -> bool {
+    rust_has_test_attr(node, src, node.kind() == "function_item")
+}
+
+fn rust_has_test_attr(node: Node<'_>, src: &[u8], include_test_functions: bool) -> bool {
     let mut prev = node.prev_named_sibling();
     while let Some(sib) = prev {
         match sib.kind() {
             "attribute_item" => {
-                if agyrs_core::lang::is_rust_cfg_test_attr(sib.utf8_text(src).unwrap_or("")) {
+                let raw = sib.utf8_text(src).unwrap_or("");
+                if agyrs_core::lang::is_rust_cfg_test_attr(raw)
+                    || (include_test_functions
+                        && rust_attr_head(raw).is_some_and(|head| {
+                            let path = head.split(['(', '=']).next().unwrap_or_default().trim();
+                            matches!(
+                                path.rsplit("::").next().map(str::trim),
+                                Some("test" | "rstest" | "test_case")
+                            )
+                        }))
+                {
                     return true;
                 }
             }
@@ -320,7 +360,7 @@ pub(super) fn rust_has_cfg_test(node: Node<'_>, src: &[u8]) -> bool {
 pub(super) fn rust_impl_symbol_name(node: Node<'_>, src: &[u8]) -> Option<(String, bool)> {
     let field = |name: &str| {
         let raw = node.child_by_field_name(name)?.utf8_text(src).ok()?;
-        let cleaned = clean_name(raw, 80);
+        let cleaned = clean_identifier(raw);
         (!cleaned.is_empty()).then_some(cleaned)
     };
     let ty = field("type").unwrap_or_default();
@@ -431,7 +471,7 @@ fn rust_item_meta(
     ((start_line, end_line), decl_line, detail, has_macro_export)
 }
 
-fn format_rust_use_argument(raw: &str, max_chars: usize) -> String {
+fn format_rust_use_argument(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_was_ws = false;
     let mut chars = raw.chars().peekable();
@@ -474,14 +514,7 @@ fn format_rust_use_argument(raw: &str, max_chars: usize) -> String {
         out.push(ch);
         prev_was_ws = false;
     }
-    let trimmed = out.trim();
-    if trimmed.chars().count() <= max_chars {
-        return trimmed.to_string();
-    }
-    let suffix = if trimmed.contains('{') { "...}" } else { "..." };
-    let keep = max_chars.saturating_sub(suffix.len());
-    let cut = slice_safe_chars(trimmed, keep).trim_end_matches([' ', ',', ':', '{']);
-    format!("{cut}{suffix}")
+    out
 }
 
 #[derive(Clone, Copy, Default)]
@@ -525,14 +558,14 @@ fn collect_rust_items(
         let (span, decl_line, detail, has_macro_export) =
             rust_item_meta(node, ctx, inherited_conditions);
         let child_conditions = inherited_conditions.map(|_| detail.as_deref().unwrap_or_default());
-        let eff_cfg_test = in_cfg_test || rust_has_cfg_test(node, ctx.src);
+        let eff_cfg_test = in_cfg_test || rust_is_test_item(node, ctx.src);
 
         let mut sym = match node.kind() {
             "use_declaration" => {
                 let Some(arg) = node.child_by_field_name("argument") else {
                     continue;
                 };
-                let name = format_rust_use_argument(ctx.text(arg), 80);
+                let name = format_rust_use_argument(ctx.text(arg));
                 if name.is_empty() {
                     continue;
                 }
@@ -638,6 +671,7 @@ fn collect_rust_items(
             }
         };
         sym.decl_line = decl_line;
+        sym.inline_test = eff_cfg_test;
         out.push(sym);
     }
 }

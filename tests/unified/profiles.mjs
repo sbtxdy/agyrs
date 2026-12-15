@@ -13,7 +13,7 @@ import {
 } from './support.mjs'
 
 test('host profile aligns advertised and actual code and compact shell budgets', options, async t => {
-  for (const [name, limit, eager] of [['codex-mcp-client', 16384, 3], ['Antigravity', 10200, 5], ['other', 9800, 5]]) {
+  for (const [name, limit, eager] of [['codex-mcp-client', 16384, 3], ['Antigravity', 10200, 0], ['other', 9800, 5]]) {
     const { client, dir } = await connect(t, [], tmpdir(), {
       AGYRS_MAX_INLINE_BYTES: null, AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: null,
       AGYRS_SHELL_STRUCTURED_CONTENT: '0', AGYRS_SHELL_COMPACT_DEFAULT: '1',
@@ -21,6 +21,12 @@ test('host profile aligns advertised and actual code and compact shell budgets',
     const { tools } = await client.listTools()
     assert.equal(tools.find(tool => tool.name === 'read_slices').inputSchema.properties.max_chars.maximum, limit)
     assert.equal(tools.filter(tool => tool._meta?.['anthropic/alwaysLoad']).length, eager)
+    if (name === 'Antigravity') {
+      assert.equal(tools.length, 15)
+      for (const tool of tools) {
+        assert.deepEqual(Object.keys(tool._meta ?? {}).filter(key => key.startsWith('anthropic/')), [], tool.name)
+      }
+    }
     const lines = 'abcdefghijklmnopqrstuvwxy\n'.repeat(405)
     writeFileSync(join(dir, 'budget.txt'), lines)
     const read = await call(client, 'read_slices', { cwd: dir, slices: [{ path: 'budget.txt' }] })
@@ -367,6 +373,13 @@ test('prefix budget counts rendered headers and instructions but excludes on-dem
   ]) {
     const { mcp, skills, sessionStart, turn0Summary } = report.profiles[name]
     assert.equal(mcp.toolCount, count)
+    assert.equal(sessionStart.hook, name === 'codex' ? 'hook-codex SessionStart' : 'session-start')
+    assert.ok(mcp.allBytes > mcp.eagerBytes && mcp.eagerBytes > 0)
+    assert.equal(mcp.hostMeasuredBytes, null)
+    assert.equal(turn0Summary.budgetedSchemaBytes, mcp.eagerBytes)
+    const expected = name === 'codex' ? ['batch_search', 'exec', 'read_slices']
+      : ['apply_edits', 'batch_search', 'quick_outline', 'read_slices', ...(name === 'antigravity' ? ['exec'] : [])]
+    assert.deepEqual(mcp.eagerTools.sort(), expected.sort())
     assert.ok(mcp.deterministic && sessionStart.deterministic && mcp.instructionsBytes > 0)
     const headers = Object.values(skills.files).reduce((sum, file) => sum + file.frontmatterBytes, 0)
     assert.ok(headers > 0 && skills.bodyBytes > headers)
@@ -425,7 +438,8 @@ test('host profile scopes skill guides across CLI export, prompts and resources'
   for (const [clientName, hostEnv, args, required, forbidden] of [
     ['Antigravity', 'antigravity', ['--profile', 'code'], [/## Read-only CLI fallbacks/, /`edit_file` \/ `write_file`/], [/Codex/, /agyrs-codex/, /apply_patch/, /exec_command/, /tests: "zero"/]],
     ['Antigravity', 'antigravity', [], [/`run_command`/, /AGYRS_SHELL_SCRUB_ENV=0/, /tests: "zero"/], [/Codex/, /apply_patch/, /exec_command/]],
-    ['codex-mcp-client', 'codex', FULL_TOOLS_ARG, [/In Codex, discover deferred tools/, /`exec_command`/, /`apply_patch`/, /AGYRS_SHELL_SCRUB_ENV=1/, /`job_wait`/], [/Antigravity/, /`run_command`/, /`manage_task`/, /`read_file`/]],
+    ['codex-mcp-client', 'codex', FULL_TOOLS_ARG, [/In Codex, discover deferred tools/, /`exec_command`/, /`apply_patch`/, /AGYRS_SHELL_SCRUB_ENV=1/, /`job_wait`/,
+      /`agyrs inspect`/, /`agyrs exec_batch`/, /`agyrs job_wait`/, /`720:`/, /structuredContent\.text/], [/Antigravity/, /`run_command`/, /`manage_task`/, /`read_file`/]],
   ]) {
     const { client, dir, state } = await connect(t, args, tmpdir(), {}, clientName)
     const exported = spawnSync(executable, ['schema', '--skills', ...args], {
@@ -433,16 +447,35 @@ test('host profile scopes skill guides across CLI export, prompts and resources'
     })
     assert.equal(exported.status, 0, exported.stderr)
     const { skills } = JSON.parse(exported.stdout)
+    const hasGuides = hostEnv !== 'antigravity'
+    assert.equal('prompts' in client.serverCapabilities, hasGuides)
+    assert.equal('resources' in client.serverCapabilities, hasGuides)
+    assert.deepEqual(Object.keys(skills).sort(), ['agyrs-code-intel', 'agyrs-edit-shell'])
+    if (!hasGuides) {
+      assert.deepEqual((await client.listPrompts()).prompts, [])
+      assert.deepEqual((await client.request('resources/list', {})).resources, [])
+      assert.match(client.instructions, /absolute cwd/)
+      assert.equal(client.instructions.includes('full user permissions'), args.length === 0)
+      assert.ok(Buffer.byteLength(client.instructions) < 150)
+    }
     let combined = ''
     for (const [skill, { text: markdown }] of Object.entries(skills)) {
-      const resource = (await client.request('resources/read', { uri: `skill://${skill}/SKILL.md` })).contents[0].text
-      const prompt = (await client.getPrompt({ name: `${skill}-guide` })).messages[0].content.text
-      assert.equal(resource, markdown, `${hostEnv}:${skill}`)
-      assert.equal(prompt, markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '').trim(), `${hostEnv}:${skill}`)
+      assert.ok(markdown?.startsWith('---'), skill)
+      const uri = `skill://${skill}/SKILL.md`
+      const name = `${skill}-guide`
+      if (hasGuides) {
+        const resource = (await client.request('resources/read', { uri })).contents[0].text
+        const prompt = (await client.getPrompt({ name })).messages[0].content.text
+        assert.equal(resource, markdown, `${hostEnv}:${skill}`)
+        assert.equal(prompt, markdown.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '').trim(), `${hostEnv}:${skill}`)
+      } else {
+        await assert.rejects(client.request('resources/read', { uri }), { code: -32002 })
+        await assert.rejects(client.getPrompt({ name }), { code: -32602 })
+      }
       combined += `\n${markdown}`
     }
     assert.doesNotMatch(combined, /<!-- agyrs:|-ScrubEnv|-ShellTools/)
-    assert.equal(client.instructions.split('agyrs-edit-shell-guide').length - 1, 1)
+    assert.equal(client.instructions.split('agyrs-edit-shell-guide').length - 1, Number(hasGuides))
     for (const pattern of required) assert.match(combined, pattern, hostEnv)
     for (const pattern of forbidden) assert.doesNotMatch(combined, pattern, hostEnv)
   }

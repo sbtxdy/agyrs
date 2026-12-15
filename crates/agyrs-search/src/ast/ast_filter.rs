@@ -3,12 +3,14 @@
 pub use super::AstCaches;
 use super::enclosing::{annotate_enclosing_matches, build_query_line_regex, classify_matched_line};
 use super::line_noise_slice;
+use super::{AstFileEntry, AstSourceVersion};
 use crate::parse::types::{
     EnclosingRole, FileMatches, OutputMode, SearchLine, SearchQuery, TextSearchResult,
 };
 use crate::pattern::SpanRegex;
 use agyrs_core::{AstAnalyzer, NoiseKind, NoiseSpan};
 use std::path::Path;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AstPostprocessStats {
@@ -209,6 +211,15 @@ fn downgrade_match_to_context(line: &mut SearchLine) {
 }
 
 impl<'a> AstBatchFilter<'a> {
+    pub(crate) fn for_scan(
+        query: &'a SearchQuery,
+        analyzer: &'a dyn AstAnalyzer,
+        caches: &'a AstCaches,
+    ) -> Option<Self> {
+        (query.has_ast_filters() || query.definition_body)
+            .then(|| Self::new(query, analyzer, caches))
+    }
+
     pub(crate) fn new(
         query: &'a SearchQuery,
         analyzer: &'a dyn AstAnalyzer,
@@ -251,6 +262,33 @@ impl<'a> AstBatchFilter<'a> {
         keep_as_context: bool,
     ) -> (usize, usize, usize) {
         let entry = self.caches.entry(abs_path, self.query.encoding);
+        self.filter_snapshot(abs_path, &entry, lines, keep_as_context, |_| {})
+    }
+
+    /// Construct a transient entry for the exact source being filtered. Its
+    /// caller chooses which snapshots to pin for a subsequent preview.
+    pub(crate) fn snapshot_entry(
+        &self,
+        abs_path: &Path,
+        text: Arc<str>,
+        version: Option<AstSourceVersion>,
+    ) -> AstFileEntry {
+        let entry = AstFileEntry::seeded(self.caches.workspace_engine, text, version);
+        if !self.analyzer.is_supported_path(abs_path) {
+            let _ = entry.noise.set(Arc::from([]));
+            let _ = entry.symbols.set(None);
+        }
+        entry
+    }
+
+    pub(crate) fn filter_snapshot(
+        &self,
+        abs_path: &Path,
+        entry: &AstFileEntry,
+        lines: &mut Vec<SearchLine>,
+        keep_as_context: bool,
+        mut inline_test_def: impl FnMut(usize),
+    ) -> (usize, usize, usize) {
         if self.scanner.is_some() && self.run_enclosing {
             entry.prefetch_noise_and_symbols(abs_path, self.query.encoding, self.analyzer);
         }
@@ -290,8 +328,12 @@ impl<'a> AstBatchFilter<'a> {
                     if !line.is_match {
                         return true;
                     }
-                    let is_def =
+                    let definition =
                         classify_matched_line(line, symbols, self.query, self.line_regex.as_ref());
+                    if definition.is_some_and(|symbol| symbol.inline_test) {
+                        inline_test_def(line.line_number);
+                    }
+                    let is_def = definition.is_some();
                     match self.query.enclosing_role {
                         EnclosingRole::All => true,
                         EnclosingRole::Def if is_def => true,

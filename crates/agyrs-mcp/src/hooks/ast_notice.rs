@@ -199,21 +199,27 @@ fn top_callers(root: &Path, target: &Path, deltas: &[(String, &'static str)]) ->
                 let source = read_capped_source_text(&path)?;
                 analyzer.extract_call_graph(&path, &source)
             });
-            if let Some((caller, dispatch)) = graph.as_ref().and_then(|graph| {
+            if let Some((caller, site)) = graph.as_ref().and_then(|graph| {
                 graph.functions.iter().find_map(|function| {
                     function
                         .calls
                         .iter()
                         .find(|call| call.name == bare && call.line == line)
-                        .map(|call| (function, call.dispatch))
+                        .map(|call| (function, call))
                 })
             }) {
-                let evidence = match dispatch {
+                let evidence = match site.dispatch {
                     agyrs_core::CallDispatch::Direct => "",
+                    agyrs_core::CallDispatch::Constructor => " [new]",
                     agyrs_core::CallDispatch::Dynamic => " [dynamic?]",
                     agyrs_core::CallDispatch::Macro => " [macro]",
                 };
-                let location = format!("{file}:{} {}{evidence}", caller.line, caller.name);
+                let closure = if site.via_closure {
+                    " [via_closure]"
+                } else {
+                    ""
+                };
+                let location = format!("{file}:{} {}{evidence}{closure}", caller.line, caller.name);
                 if !callers.contains(&location) {
                     callers.push(location);
                 }

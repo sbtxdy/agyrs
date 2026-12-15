@@ -126,6 +126,7 @@ export class NativeStdioMcpClient {
       clientInfo: this.clientInfo,
     })
     this.serverInfo = init?.serverInfo ?? null
+    this.serverCapabilities = init?.capabilities ?? {}
     this.instructions = init?.instructions
     await this.notification({ method: 'notifications/initialized' })
   }

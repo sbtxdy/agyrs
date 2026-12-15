@@ -1,7 +1,6 @@
 //! Event loop and scanner planner for [`super::wait_for_text`] and [`super::wait_for_abort`].
 
 use super::error_abort::AbortHit;
-use super::scanner::PageCfg;
 use super::{
     ScanHit, ScanQuery, SearchResume, StreamScanner, TextMatch, TextWaitOutcome, WaitOptions,
 };
@@ -100,11 +99,6 @@ where
 {
     let mut scanners = build_scanners(streams, plan, opts);
 
-    let page_cfg = PageCfg {
-        strip_ansi: plan.query.strip_ansi,
-        fallback: plan.query.fallback,
-        limit: None,
-    };
     let deadline = Instant::now() + Duration::from_millis(opts.wait_ms);
     let mut found: Option<TextMatch> = None;
     let reason: &'static str;
@@ -133,7 +127,7 @@ where
             if scanner.capped {
                 continue;
             }
-            let (hit, has_more) = scanner.scan_page(&plan.query, page_cfg);
+            let (hit, has_more) = scanner.scan_page(&plan.query);
             match hit {
                 Some(ScanHit::Abort(m)) => {
                     abort_hit = Some(m);
@@ -178,7 +172,7 @@ where
                 if scanner.capped {
                     continue;
                 }
-                match scanner.poll_pending(now, &mut wake_at, exited, &plan.query, page_cfg) {
+                match scanner.poll_pending(now, &mut wake_at, exited, &plan.query) {
                     Some(ScanHit::Abort(m)) => {
                         abort_hit = Some(m);
                         break;
@@ -200,7 +194,7 @@ where
             for (idx, scanner) in scanners.iter_mut().enumerate() {
                 if idx != *winner_idx
                     && !scanner.capped
-                    && let Some(m) = scanner.drain_buffered_abort(&plan.query, page_cfg)
+                    && let Some(m) = scanner.drain_buffered_abort(&plan.query)
                 {
                     abort_hit = Some(m);
                     break;

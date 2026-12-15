@@ -1,0 +1,383 @@
+use crate::run_analyze;
+use crate::tests::TempDirGuard;
+use agyrs_core::workspace::WorkspaceEngine;
+use agyrs_core::{ToolOutput, ToolRuntimeConfig};
+use agyrs_outline::TreeSitterAstAnalyzer;
+use serde_json::{Value, json};
+use std::sync::Arc;
+
+async fn request(ws: &TempDirGuard, args: Value, warm: bool) -> ToolOutput {
+    let config =
+        ToolRuntimeConfig::default().with_workspace_engine(warm.then(WorkspaceEngine::global));
+    let output = run_analyze(args, ws.path(), config, Arc::new(TreeSitterAstAnalyzer)).await;
+    assert!(!output.is_error, "{}", output.text);
+    output
+}
+
+async fn query(ws: &TempDirGuard, raw: &str) -> String {
+    request(ws, json!({"action":"task_context", "query":raw}), false)
+        .await
+        .text
+}
+
+fn first_implementation(text: &str) -> &str {
+    text.split_once("## Implementation\n")
+        .unwrap()
+        .1
+        .lines()
+        .next()
+        .unwrap()
+}
+
+#[test]
+fn task_context_deadline_keeps_only_bounded_observed_lines_and_marks_partial() {
+    use super::{Context, DualBudget, Query, WalkedFile, rank, render};
+    use std::time::{Duration, Instant};
+
+    let ws = TempDirGuard::new("deadline-after-ranking");
+    let mut files = Vec::new();
+    for name in ["a.rs", "b.rs", "c.rs", "d.rs"] {
+        ws.write(
+            name,
+            "// header\nfn settle_invoices() {}\nfn boot() { settle_invoices(); }\n",
+        );
+        files.push(WalkedFile {
+            abs_path: ws.path().join(name),
+            rel_path: name.into(),
+        });
+    }
+    ws.write("Cargo.toml", "[package]\nname='billing'\n");
+    let (request, _waiting) = tokio::sync::oneshot::channel();
+    let mut context = Context {
+        root: ws.path(),
+        analyzer: &TreeSitterAstAnalyzer,
+        engine: None,
+        deadline: Instant::now() + Duration::from_secs(30),
+        request: &request,
+        incomplete: false,
+        last_source: None,
+    };
+    let query = Query::parse("settle_invoices").unwrap();
+    let (hits, clues) = rank::search(&mut context, &files, &query);
+    assert_eq!(hits.len(), 4);
+    context.deadline = Instant::now();
+    let sections = context.ranked_sections(hits, clues);
+    assert!(context.incomplete && context.last_source.is_none());
+    let report = render(
+        sections,
+        "demo",
+        None,
+        context.incomplete,
+        DualBudget::new(4096, 4096),
+    );
+    assert!(!report.coverage.scan_complete());
+    assert!(
+        report
+            .text
+            .contains("## Local clues\na.rs:2  fn settle_invoices() {}"),
+        "{}",
+        report.text
+    );
+    assert_eq!(report.text.matches("[unverified: deadline]").count(), 3);
+    for absent in ["view_rev:", "d.rs:", "boot ->", "(L2)", "cargo test"] {
+        assert!(!report.text.contains(absent), "{}", report.text);
+    }
+
+    context.deadline = Instant::now() + Duration::from_secs(30);
+    context.incomplete = false;
+    ws.write("README.md", "赤道结算 settleInvoices\n");
+    let paired = [
+        files[0].clone(),
+        WalkedFile {
+            abs_path: ws.path().join("README.md"),
+            rel_path: "README.md".into(),
+        },
+    ];
+    let mixed = Query::parse("赤道结算 settle invoices").unwrap();
+    let (hits, clues) = rank::search(&mut context, &paired, &mixed);
+    assert!(
+        hits.iter()
+            .any(|hit| hit.render(None).contains("[co-occurrence:"))
+    );
+    context.deadline = Instant::now();
+    let sections = context.ranked_sections(hits, clues);
+    let report = render(
+        sections,
+        "mixed",
+        None,
+        context.incomplete,
+        DualBudget::new(4096, 4096),
+    );
+    assert!(report.text.contains("a.rs:2  fn settle_invoices() {}"));
+    assert!(!report.text.contains("[co-occurrence:") && !report.coverage.scan_complete());
+
+    context.deadline = Instant::now() + Duration::from_secs(30);
+    context.incomplete = false;
+    let (hits, clues) = rank::search(&mut context, &files[..1], &query);
+    ws.write("a.rs", "fn replacement() {}\n");
+    let sections = context.ranked_sections(hits, clues);
+    assert!(context.incomplete);
+    assert!(sections.iter().all(|(_, rows)| rows.is_empty()));
+}
+
+#[tokio::test]
+async fn task_context_bm25_splits_acronyms_and_ranks_concentrated_usage() {
+    let ws = TempDirGuard::new("term-frequency");
+    ws.write(
+        "src/a.rs",
+        &format!(
+            "fn http_server() {{}}\n{}",
+            "fn unrelated() {}\n".repeat(100)
+        ),
+    );
+    ws.write("src/z.rs", "fn http_server() { http_server_state(); }\n");
+    for raw in ["HTTPServer", "http server"] {
+        let text = query(&ws, raw).await;
+        assert!(
+            first_implementation(&text).contains("src/z.rs:1"),
+            "{raw}: {text}"
+        );
+        assert!(text.contains("src/a.rs:1"), "{text}");
+    }
+    ws.write("src/exact.rs", "fn HTTPServer() {}\n");
+    let text = query(&ws, "HTTPServer").await;
+    assert!(
+        first_implementation(&text).contains("src/exact.rs:1"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn task_context_local_clues_keep_gaps_and_never_infer_callers_or_checks() {
+    let ws = TempDirGuard::new("local-clues");
+    ws.write("Cargo.toml", "[package]\nname='sample'\n");
+    ws.write(
+        "src/setup.rs",
+        "pub fn install_workflow() {}\nfn boot() { install_workflow(); }\n",
+    );
+    let mut args = json!({"action":"task_context", "query":"评估 Windows Antigravity Codex 插件工具体验优化 安装验证 工作流"});
+    let first = request(&ws, args.clone(), false).await.text;
+    assert_eq!(first_implementation(&first), "(no matches)");
+    for expected in [
+        "## Local clues",
+        "src/setup.rs:1",
+        "Unmatched terms:",
+        "评估",
+        "Try query:",
+    ] {
+        assert!(first.contains(expected), "{first}");
+    }
+    assert!(
+        !first.contains("boot ->") && !first.contains("cargo test"),
+        "{first}"
+    );
+    let rev = first
+        .split_once("[view_rev:")
+        .unwrap()
+        .1
+        .split(']')
+        .next()
+        .unwrap();
+    args["since_rev"] = json!(rev);
+    let same = request(&ws, args.clone(), true).await.text;
+    assert!(same.contains("Unchanged"), "{same}");
+    ws.write("src/setup.rs", "pub fn install_workflow_v2() {}\n");
+    let changed = request(&ws, args.clone(), true).await.text;
+    assert!(
+        changed.contains("Changed sections") && changed.contains("install_workflow_v2"),
+        "{changed}"
+    );
+    assert!(!changed.contains("## Possible callers"), "{changed}");
+    args["max_chars"] = json!(90);
+    let small = request(&ws, args, false).await.text;
+    assert!(
+        small.chars().count() <= 90 && small.contains("[partial]") && !small.contains("view_rev"),
+        "{small}"
+    );
+    let mut transition = json!({"action":"task_context", "query":"星舟 冰川 星系"});
+    let empty = request(&ws, transition.clone(), false).await.text;
+    let rev = empty
+        .split_once("[view_rev:")
+        .unwrap()
+        .1
+        .split(']')
+        .next()
+        .unwrap();
+    transition["since_rev"] = json!(rev);
+    ws.write("src/setup.rs", "fn 星舟_冰川_星系() {}\n");
+    let found = request(&ws, transition, false).await.text;
+    assert!(
+        found.contains("## Implementation\nsrc/setup.rs:1"),
+        "{found}"
+    );
+    assert!(found.contains("## Local clues\n(no matches)"), "{found}");
+    assert!(
+        !found.contains("## Docs") && !found.contains("## Rules"),
+        "{found}"
+    );
+    let absent = query(&ws, "未知蓝莓").await;
+    assert!(
+        absent.contains("Unmatched terms: 未知蓝莓") && !absent.contains("src/setup.rs"),
+        "{absent}"
+    );
+}
+
+#[tokio::test]
+async fn task_context_learns_only_local_guide_and_comment_links_without_call_inference() {
+    let ws = TempDirGuard::new("cooccurrence");
+    ws.write(
+        "src/pay.rs",
+        "fn settle_invoices() {}\nfn boot() { settle_invoices(); }\n",
+    );
+    ws.write("src/ledger.rs", "fn match_payments() {}\n");
+    ws.write("src/rebate.rs", "// 冰川返利\nfn grant_rebate() {}\n");
+    ws.write("src/guide.rs", "// 星云汇款 maps to matchPayments\n");
+    ws.write("AGENTS.md", "星舟结算 settleInvoices\n");
+    ws.write("README.zh-CN.md", "星系对账 src/ledger.rs\n");
+    ws.write(".gitignore", "ignored/\n");
+    ws.write("ignored/AGENTS.md", "月球补贴 settleInvoices\n");
+    ws.write(
+        "src/mock.rs",
+        "#[cfg(test)]\nmod tests {\n    // 孤岛补贴 settleInvoices\n    fn check() {}\n}\n",
+    );
+    for (raw, expected, origin) in [
+        ("星舟结算", "src/pay.rs:1", "AGENTS.md:1"),
+        ("星系对账", "src/ledger.rs:1", "README.zh-CN.md:1"),
+        ("冰川返利", "src/rebate.rs:2", "src/rebate.rs:1"),
+        ("星云汇款", "src/ledger.rs:1", "src/guide.rs:1"),
+    ] {
+        let text = query(&ws, raw).await;
+        let hit = first_implementation(&text);
+        assert!(
+            hit.contains(expected) && hit.contains(origin) && hit.contains("weak match"),
+            "{text}"
+        );
+        assert!(!text.contains("boot ->"), "{text}");
+    }
+    let mixed = query(&ws, "星舟结算 settle invoices pay").await;
+    let linked = first_implementation(&mixed);
+    assert!(
+        linked.contains("src/pay.rs:1") && linked.contains("[co-occurrence: AGENTS.md:1]"),
+        "{mixed}"
+    );
+    assert!(!mixed.contains("boot -> settle_invoices"), "{mixed}");
+    assert!(!query(&ws, "月球补贴").await.contains("src/pay.rs"));
+    let test_only = query(&ws, "孤岛补贴").await;
+    assert!(
+        test_only.contains("## Related tests\nsrc/mock.rs:3"),
+        "{test_only}"
+    );
+    assert!(!test_only.contains("src/pay.rs"), "{test_only}");
+    ws.write("AGENTS.md", "星舟结算 matchPayments\n");
+    let changed = query(&ws, "星舟结算").await;
+    assert!(
+        first_implementation(&changed).contains("src/ledger.rs:1"),
+        "{changed}"
+    );
+    assert!(!changed.contains("src/pay.rs"), "{changed}");
+}
+
+#[tokio::test]
+async fn task_context_rechecks_warm_links_without_cold_catalog_build() {
+    let ws = TempDirGuard::new("warm-links");
+    ws.write("README.md", "赤道结算 settleInvoices\n");
+    ws.write("pay.rs", "fn settle_invoices() {}\n");
+    ws.write("alt.rs", "fn settle_vouchers() {}\n");
+    let repo = WorkspaceEngine::global().get_or_create_repo(ws.path());
+    let args = json!({"action":"task_context", "query":"赤道结算"});
+    let cold = request(&ws, args.clone(), true).await.text;
+    assert!(first_implementation(&cold).contains("pay.rs:1"), "{cold}");
+    assert!(!repo.read_state().has_healthy_catalog());
+    repo.sync_if_needed(true);
+    let warm = request(&ws, args.clone(), true).await.text;
+    assert_eq!(warm, cold);
+    ws.write("README.md", "赤道结算 settleVouchers\n");
+    let changed = request(&ws, args, true).await.text;
+    assert!(
+        first_implementation(&changed).contains("alt.rs:1"),
+        "{changed}"
+    );
+    assert!(!changed.contains("pay.rs:1"), "{changed}");
+}
+
+#[tokio::test]
+async fn task_context_filters_common_names_before_site_cap_in_cold_and_indexed_scans() {
+    let ws = TempDirGuard::new("common-names");
+    ws.write("a.py", &"main()\nrun()\nhandle()\n".repeat(75));
+    ws.write("src/lib.rs", "pub fn main() {}\npub fn run() {}\npub fn handle() {}\nfn start_local() { main(); run(); handle(); }\n");
+    for warm in [false, true] {
+        for name in ["main", "run", "handle"] {
+            let args = json!({"action":"task_context", "symbol":name, "def_file":"src/lib.rs"});
+            let output = request(&ws, args, warm).await;
+            let text = output.text;
+            assert!(text.contains(&format!("start_local -> {name}")), "{text}");
+            assert!(
+                !text.contains("a.py:") && !text.contains("incomplete scan"),
+                "{text}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn task_context_common_names_keep_js_ts_family_and_scoped_shared_wrapper() {
+    let ws = TempDirGuard::new("entry-family");
+    ws.write("api.ts", "export function handle() {}\n");
+    ws.write("ui.js", "function click() { handle(); }\n");
+    ws.write("other.py", "handle()\nrun()\n");
+    let args = json!({"action":"task_context", "symbol":"handle", "def_file":"api.ts"});
+    let text = request(&ws, args, false).await.text;
+    assert!(
+        text.contains("click -> handle") && !text.contains("other.py:"),
+        "{text}"
+    );
+    ws.write("lib.rs", "pub fn compute_totals() { shared(); }\npub fn run() { shared(); }\nfn shared() {}\nfn caller() { run(); }\n");
+    let args = json!({"action":"task_context", "symbol":"compute_totals", "def_file":"lib.rs"});
+    let text = request(&ws, args, false).await.text;
+    assert!(
+        text.contains("caller -> run") && !text.contains("other.py:"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn task_context_bm25_counts_unspaced_cjk_comments_and_ignores_import_only_truncation() {
+    let ws = TempDirGuard::new("cjk-bm25-imports");
+    ws.write(
+        "src/z_dense.rs",
+        "// 处理缓存失效问题\n// 重复说明缓存失效逻辑\n// 第三次提到缓存失效\npub fn sync_state() {}\n",
+    );
+    ws.write(
+        "src/a_sparse.rs",
+        "// 处理缓存失效问题\npub fn other_state() {}\n",
+    );
+    let ranked = query(&ws, "缓存失效").await;
+    assert!(
+        first_implementation(&ranked).starts_with("src/z_dense.rs:1"),
+        "{ranked}"
+    );
+
+    // More than 64 import-only lines plus 1 real call site must not mark task_context incomplete.
+    ws.write("src/target.ts", "export function targetFn() {}\n");
+    ws.write(
+        "src/caller.ts",
+        "import { targetFn } from './target';\nexport function runCaller() { targetFn(); }\n",
+    );
+    let mut imports = String::new();
+    for i in 0..70 {
+        imports.push_str(&format!("import {{ targetFn as t{i} }} from './target';\n"));
+    }
+    ws.write("src/reimports.ts", &imports);
+    let impact = request(
+        &ws,
+        json!({"action": "task_context", "symbol": "targetFn", "def_file": "src/target.ts"}),
+        false,
+    )
+    .await
+    .text;
+    assert!(impact.contains("runCaller -> targetFn"), "{impact}");
+    assert!(
+        !impact.contains("[incomplete scan]") && !impact.contains("[partial]"),
+        "import-only hits must not trigger incomplete scan: {impact}"
+    );
+}

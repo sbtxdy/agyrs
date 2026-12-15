@@ -257,14 +257,19 @@ fn diff(path: &Path, before: &str, after: &str) -> Result<(String, bool), String
     }
 }
 
+pub(super) struct PageBudget {
+    pub max_chars: usize,
+    pub soft_bytes: usize,
+    pub hard_bytes: usize,
+}
+
 fn page(
     request: &ReadSlicesRequest,
     scope: super::render::Scope<'_>,
     rev: &str,
     text: &str,
     complete: bool,
-    bytes: usize,
-    chars: usize,
+    limits: PageBudget,
 ) -> Result<ToolOutput, String> {
     let slice = &request.slices[0];
     let offset = slice.start_char;
@@ -275,13 +280,32 @@ fn page(
     let tail = &text[start..];
     let total = tail.chars().count();
     let mut metadata = continuation::end(complete);
-    let mut body = slice_safe_chars(tail, chars);
-    for _ in 0..3 {
+    let mut body = slice_safe_chars(tail, limits.max_chars);
+    let mut bytes = limits.soft_bytes;
+    // Only a complete diff (or its entire remaining tail) gets the larger page.
+    if bytes < limits.hard_bytes
+        && complete
+        && body.len() == tail.len()
+        && !agyrs_core::spill::exceeds_wire_budget(
+            tail,
+            limits
+                .hard_bytes
+                .saturating_sub(continuation::overhead(&metadata)),
+        )
+    {
+        bytes = limits.hard_bytes;
+    }
+    loop {
         let budget = bytes.saturating_sub(
             MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES + continuation::overhead(&metadata),
         );
         let prefix = slice_prefix_for_json_budget(body, budget);
         if prefix.is_empty() {
+            // As for regular slices, allow an oversized cursor to make progress.
+            if bytes < limits.hard_bytes {
+                bytes = limits.hard_bytes;
+                continue;
+            }
             return Err("since_rev cursor too large. Raise the inline byte limit.".into());
         }
         if prefix == tail || (prefix == body && metadata["cursor"].is_object()) {
@@ -305,8 +329,7 @@ pub(super) fn compare(
     session: &str,
     since: &str,
     scope: super::render::Scope<'_>,
-    bytes: usize,
-    chars: usize,
+    budget: PageBudget,
 ) -> Result<(ToolOutput, PathBuf, String), String> {
     let slice = &request.slices[0];
     let resolved = resolve_checked_path(&slice.path, root)?;
@@ -349,7 +372,7 @@ pub(super) fn compare(
             complete,
         )
     };
-    let output = page(request, scope, &rev, &text, complete, bytes, chars)?;
+    let output = page(request, scope, &rev, &text, complete, budget)?;
     remember(session, &path, &rev, Some(Arc::from(current)), Vec::new());
     Ok((output, path, rev))
 }
@@ -357,6 +380,69 @@ pub(super) fn compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::slices::run_read_slices_with_budget;
+    use crate::tests::{TempWorkspace, block_on};
+    use agyrs_core::{ToolRuntimeConfig, limits::READ_SOFT_BYTES};
+
+    #[test]
+    fn since_rev_expands_only_a_complete_tail_and_replays_escaped_text() {
+        let ws = TempWorkspace::new("since-adaptive");
+        let hard_bytes = 32 * 1024;
+        let read = |args| {
+            let (output, _) = block_on(run_read_slices_with_budget(
+                args,
+                &ws.dir,
+                ToolRuntimeConfig::with_inline_max_bytes(hard_bytes),
+                "since-adaptive".into(),
+                Some(READ_SOFT_BYTES),
+            ));
+            assert!(!output.is_error, "{}", output.text);
+            let metadata = output.structured_content.unwrap();
+            let size = agyrs_core::budget::json_string_encoded_len(&output.text)
+                + MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES
+                + continuation::overhead(&metadata);
+            (output.text, metadata, size)
+        };
+        let old = "fn sample() {}\n";
+        ws.write("lib.rs", old);
+        read(json!({"slices":[{"path":"lib.rs"}]}));
+        let updated = format!(
+            "fn sample() {{ println!(\"{}\"); }}\n",
+            "汉\t".repeat(10_000)
+        );
+        ws.write("lib.rs", &updated);
+        let query = json!({"slices":[{"path":"lib.rs"}],"since_rev":content_rev(old)});
+        let (first, meta, size) = read(query.clone());
+        assert!(size <= READ_SOFT_BYTES);
+        assert_eq!(meta["cursor"]["tool"], "read_slices");
+        let next = &meta["cursor"]["arguments"];
+        assert_eq!(next["slices"][0]["start_char"], first.chars().count());
+        assert_eq!(next["slices"][0]["expected_rev"], content_rev(&updated));
+        let (last, meta, size) = read(next.clone());
+        assert_eq!(meta["complete"], true);
+        assert!(size > READ_SOFT_BYTES && size <= hard_bytes);
+        assert!(format!("{first}{last}").ends_with(&format!("+{updated}")));
+
+        let mut limited = next.clone();
+        limited["max_chars"] = json!(last.chars().count() - 1);
+        let (part, meta, size) = read(limited);
+        assert!(size <= READ_SOFT_BYTES);
+        assert_eq!(meta["complete"], false);
+        let (rest, meta, _) = read(meta["cursor"]["arguments"].clone());
+        assert_eq!(meta["complete"], true);
+        assert_eq!(format!("{part}{rest}"), last);
+
+        // Changes outside functions are partial even if the static diff fits the hard cap.
+        ws.write(
+            "lib.rs",
+            &format!("const PAD: &str = \"{}\";\n{old}", "a".repeat(26_000)),
+        );
+        let (_, meta, size) = read(query);
+        assert!(size <= READ_SOFT_BYTES);
+        assert_eq!(meta["cursor"]["tool"], "read_slices");
+        let (_, meta, _) = read(meta["cursor"]["arguments"].clone());
+        assert_eq!(meta, continuation::end(false));
+    }
 
     #[test]
     fn since_rev_expired_history_cannot_report_unchanged() {

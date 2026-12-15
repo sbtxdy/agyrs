@@ -12,7 +12,8 @@ use crate::exec::runtimes::Runtime;
 #[cfg(test)]
 use crate::output::StreamEncoding;
 use crate::output::{
-    OutputChannel, decode_bytes, describe_fatal_exit_code, read_retained_tail_text, strip_ansi,
+    OutputChannel, decode_bytes, describe_fatal_exit_code, failure_detail, git_bash_path_hint,
+    read_retained_tail_text,
 };
 use crate::shared::limits::{FAILURE_TAIL_BYTES, OUTPUT_CAP_BYTES, SPAWN_PATH_CHECK_MS};
 use agyrs_core::limits::HostKind;
@@ -92,10 +93,6 @@ pub struct FailureHintContext<'a> {
     pub stderr_channel: Option<&'a OutputChannel>,
     pub known_python_dir: Option<&'a Path>,
 }
-
-static TAP_SKIP_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?im)^[ \t]*(?:ok[ \t]+\d+\b|# Subtest:)[^\r\n]*").expect("valid TAP skip regex")
-});
 
 static COMMAND_SPLIT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"[;\r\n|&()]+").expect("valid command split regex"));
@@ -299,17 +296,7 @@ fn diagnose_for_host(ctx: &FailureHintContext<'_>, host: HostKind) -> Option<Str
         (ctx.stderr, ctx.stderr_tail)
     };
 
-    let mut parts: Vec<String> = Vec::with_capacity(2);
-    if !stream_head.is_empty() {
-        parts.push(strip_ansi(stream_head));
-    }
-    if let Some(tail) = stream_tail
-        && !tail.is_empty()
-    {
-        parts.push(strip_ansi(tail));
-    }
-    let combined = parts.join("\n");
-    let detail = TAP_SKIP_RE.replace_all(&combined, "").into_owned();
+    let detail = failure_detail(stream_head, stream_tail);
     let programs = command_programs(ctx.command);
 
     // 1. `apply_patch` invoked in the shell.
@@ -323,6 +310,18 @@ fn diagnose_for_host(ctx: &FailureHintContext<'_>, host: HostKind) -> Option<Str
         .or_else(|| rules::match_runtime_hint(ctx, &detail, &programs))
         .or_else(|| rules::match_permission_lock_path_hint(&detail))
         .or_else(|| rules::match_port_conflict_hint(&detail))
+        .or_else(|| {
+            if ctx.runtime != Runtime::Bash {
+                return None;
+            }
+            if !ctx.merge_stderr
+                && ctx.stderr.is_empty()
+                && ctx.stderr_tail.is_none_or(str::is_empty)
+            {
+                return git_bash_path_hint(&failure_detail(ctx.stdout, ctx.stdout_tail));
+            }
+            git_bash_path_hint(&detail)
+        })
         .or_else(|| rules::match_encoding_hint(ctx, &detail))
 }
 
@@ -349,12 +348,13 @@ pub fn diagnose_handle_failure_hint(
         true,
     );
     let effective_tail = tail_bytes.max(FAILURE_TAIL_BYTES);
-    let stdout_tail =
-        if handle.merge_stderr() && handle.stdout().total_bytes() > OUTPUT_CAP_BYTES as u64 {
-            read_retained_tail_text(handle.stdout(), effective_tail, false)
-        } else {
-            None
-        };
+    let use_stdout = handle.merge_stderr()
+        || (handle.runtime() == Runtime::Bash && handle.stderr().total_bytes() == 0);
+    let stdout_tail = if use_stdout && handle.stdout().total_bytes() > OUTPUT_CAP_BYTES as u64 {
+        read_retained_tail_text(handle.stdout(), effective_tail, false)
+    } else {
+        None
+    };
     let stderr_tail =
         if !handle.merge_stderr() && handle.stderr().total_bytes() > OUTPUT_CAP_BYTES as u64 {
             read_retained_tail_text(handle.stderr(), effective_tail, false)

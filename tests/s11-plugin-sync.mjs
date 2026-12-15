@@ -319,7 +319,10 @@ export async function s11PluginPackagingAndSync({
     assert.equal(fs.existsSync(pluginDir), false, "DryRun must not create target pluginDir");
 
     // 2. First code-only install into spaced path: renders valid UTF-8 (no BOM) JSON & syncs assets/rules/skills.
-    runSync({ repoRoot, pluginDir, binPath, skipShell: true });
+    runSync({ repoRoot, pluginDir, binPath, skipShell: true }, {
+      AGYRS_HOST_PROFILE: "codex", AGYRS_OUTPUT_PROFILE: "adaptive",
+      AGYRS_READ_EXPAND: "invalid-parent", AGYRS_OUTPUT_DEDUP: "invalid-parent", AGYRS_MAX_INLINE_BYTES: "4096",
+    });
 
     const installManifestPath = path.join(pluginDir, ".install-manifest.json");
     assert.ok(fs.existsSync(installManifestPath), "Missing .install-manifest.json");
@@ -443,6 +446,14 @@ export async function s11PluginPackagingAndSync({
         dryRun: true, binPath: path.join(baseTmp, "missing engine.exe"),
       }), error => error.status === 1 && /Expected agyrs binary not found/.test(error.stderr));
     }
+    const rejectSetting = (options, key) => assert.throws(
+      () => runSync({ ...defaults, ...options }, { [key]: "maybe" }),
+      error => error.status === 1 && error.stderr.includes(key),
+    );
+    rejectSetting({ hostTarget: "Codex", dryRun: true }, "AGYRS_OUTPUT_DEDUP");
+    const preflightDir = path.join(baseTmp, "preflight plugin");
+    rejectSetting({ pluginDir: preflightDir }, "AGYRS_READ_EXPAND");
+    assert.equal(fs.existsSync(preflightDir), false, "Codex preflight must precede Antigravity writes");
     assert.match(runSync({ ...defaults, dryRun: true }), /Would install and verify the Codex plugin/);
     assert.equal(fs.existsSync(codexDir), false);
     assert.equal(fs.existsSync(codexHome), false);
@@ -454,7 +465,10 @@ export async function s11PluginPackagingAndSync({
     assert.match(synced, /Codex transaction ownership: unverified/);
     assert.doesNotMatch(synced, /Plugin sync completed cleanly/);
     assert.match(synced, /agyrs install verify PASSED/);
-    assert.match(runSync({ ...defaults, hostTarget: "Codex" }), /Skipping reinstall/);
+    rejectSetting({ hostTarget: "Codex", verify: true }, "AGYRS_OUTPUT_DEDUP");
+    assert.match(runSync({ ...defaults, hostTarget: "Codex" }, {
+      AGYRS_OUTPUT_PROFILE: "invalid-parent", AGYRS_OUTPUT_DEDUP: "0", AGYRS_READ_EXPAND: "0", AGYRS_MAX_INLINE_BYTES: "4096",
+    }), /Skipping reinstall/);
     const mismatch = path.join(baseTmp, "different engine");
     fs.mkdirSync(path.join(mismatch, "bin"), { recursive: true });
     fs.writeFileSync(path.join(mismatch, "bin", binName), "old engine");
@@ -544,7 +558,7 @@ export async function s11PluginPackagingAndSync({
     assert.equal(fs.existsSync(path.join(codexPackage, "hooks", "codex_hook.py")), false);
     assert.equal(fs.existsSync(path.join(codexPackage, "bin", "start-mcp.cmd")), false);
     const codexSkills = JSON.parse(execFileSync(binPath, ["--tools", codexTools, "schema", "--skills"], {
-      env: { ...isolatedEnv, AGYRS_HOST_PROFILE: "codex" }, encoding: "utf8",
+      env: { ...isolatedEnv, ...codexServer.env }, encoding: "utf8",
     })).skills;
     for (const skill of ["agyrs-code-intel", "agyrs-edit-shell"]) {
       const relative = path.join("skills", skill, "SKILL.md");
@@ -555,6 +569,10 @@ export async function s11PluginPackagingAndSync({
     assert.match(codexEditSkill, /`apply_patch`/);
     assert.doesNotMatch(codexEditSkill, /Antigravity|`run_command`|`manage_task`|`edit_file`|`write_file`|-ScrubEnv|-ShellTools/);
     assert.equal(codexServer.env.AGYRS_HOST_PROFILE, "codex");
+    assert.equal(codexServer.env.AGYRS_OUTPUT_PROFILE, "adaptive");
+    for (const key of ["AGYRS_MAX_INLINE_BYTES", "AGYRS_OUTPUT_DEDUP", "AGYRS_READ_EXPAND"]) {
+      assert.ok(codexServer.env_vars.includes(key), key);
+    }
     assert.equal(codexServer.env.AGYRS_SHELL_SCRUB_ENV, "1");
     assert.equal("AGYRS_SHELL_REDACT_OUTPUT" in codexServer.env, false);
     const codexHooks = readJsonNoBom(path.join(codexPackage, "hooks", "hooks.json")).parsed.hooks;
@@ -851,6 +869,24 @@ export async function s11PluginPackagingAndSync({
       repoRoot: releasePkgDir, cwd: callerCwd, pluginDir: relPluginDir, marketOnly: true,
       codexDir: path.join(baseTmp, "legacy-market"), hostTarget: "Codex",
     };
+    // Observe the real binary's schema through the copied installer's dry-run probe.
+    try {
+      fs.appendFileSync(codexScript, `
+        $readSchema = (Get-Command Read-CandidateSchema).ScriptBlock
+        function Read-CandidateSchema($Image, $ProbeArgs, $HostProfile, $ServerEnv) {
+          $schema = & $readSchema $Image $ProbeArgs $HostProfile $ServerEnv
+          $read = $schema.tools | Where-Object name -eq 'read_slices'
+          Write-Host "read maximum=$($read.inputSchema.properties.max_chars.maximum)"
+          return $schema
+        }
+      `);
+      const probe = { ...legacyTarget, dryRun: true, binPath: pkgSiblingBin };
+      assert.match(runSync(probe, { AGYRS_OUTPUT_PROFILE: "invalid-parent" }), /read maximum=32768/);
+      assert.match(runSync(probe, { AGYRS_READ_EXPAND: "0" }), /read maximum=16384/);
+      assert.match(runSync(probe, { AGYRS_MAX_INLINE_BYTES: "4096" }), /read maximum=4096/);
+    } finally {
+      fs.writeFileSync(codexScript, originalScript);
+    }
     try {
       fs.appendFileSync(codexScript, `
         function Invoke-PluginEngine($Image, $Arguments, $HostProfile, $ServerEnv, $StdinText) {

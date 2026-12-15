@@ -20,9 +20,37 @@ fn validate_read_options(opts: &ReadOptions) -> Result<(), String> {
     Ok(())
 }
 
+impl ReadJobRequest {
+    pub(crate) fn validate_failure_context(&self) -> Result<(), String> {
+        if !self.failure_context {
+            return Ok(());
+        }
+        let allowed = ReadOptions {
+            encoding: self.options.encoding,
+            ..ReadOptions::default()
+        };
+        if self.job_id.is_some() == self.log_id.is_some()
+            || self.stream.is_some()
+            || self.offset_bytes.is_some()
+            || self.stderr_offset_bytes.is_some()
+            || self.wait_ms.is_some()
+            || self.wait_for_output
+            || self.ready.is_some()
+            || self.options != allowed
+            || self.include_output == Some(false)
+        {
+            return Err(
+                "failure_context reads both streams. Supply one job_id or log_id and optional options.encoding.".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Strictly validate `req` against stream selection, merged-stderr rules, wait-option mutual
 /// exclusion, and precompile `filter_regex` / `ready.text` regexes.
 pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<PreparedRead, String> {
+    req.validate_failure_context()?;
     let readiness = req.ready.is_some();
     let text_wait = req.ready.as_ref().is_some_and(|r| r.text.is_some());
     let has_abort = req

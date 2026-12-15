@@ -1,6 +1,7 @@
 //! SessionStart workspace snapshot builder.
 
 mod git_summary;
+mod languages;
 mod manifest;
 mod manifest_parsers;
 mod rules_limit;
@@ -9,7 +10,9 @@ mod tree;
 mod workspace;
 
 use agyrs_core::budget::{slice_utf8_bytes, truncate_with_byte_marker, truncate_with_byte_notice};
-use agyrs_core::limits::{DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS, MAX_SNAPSHOT_BYTES};
+use agyrs_core::limits::{
+    DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS, HostKind, HostProfile, MAX_SNAPSHOT_BYTES,
+};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -96,10 +99,20 @@ fn format_hook_response(snapshot: String) -> String {
     serde_json::to_string(&response).unwrap_or_else(|_| "{}".to_string())
 }
 
+#[derive(Default)]
+struct ProjectScan {
+    rule_warning: Option<String>,
+    project: Option<String>,
+    layout: Option<String>,
+    languages: languages::Languages,
+}
+
 async fn collect_project_and_tree(
     workspace_dir: &Path,
     timeout_ms: u64,
-) -> (Option<String>, Option<String>, Option<String>) {
+    host: HostKind,
+    filter_lsp: bool,
+) -> ProjectScan {
     let budget = Duration::from_millis(timeout_ms.max(1));
     let deadline = std::time::Instant::now() + budget;
     let dir = workspace_dir.to_path_buf();
@@ -114,30 +127,30 @@ async fn collect_project_and_tree(
                 subdirs.extend(tree::tree_subdir_names(&entries));
                 tree::prefetch_subdirs_parallel(&dir, &mut scan, subdirs, deadline);
             }
-            let oversized = rules_limit::detect_oversized_workspace_rule_files(
-                &dir,
-                &scan,
-                deadline,
-                rules_limit::ANTIGRAVITY_RULE_FILE_MAX_BYTES,
-            );
-            let rule_warning = rules_limit::format_rule_limit_notice(
-                &oversized,
-                rules_limit::ANTIGRAVITY_RULE_FILE_MAX_BYTES,
-            );
+            let rule_warning = rules_limit::workspace_rule_notice(host, &dir, &scan, deadline);
             let project = manifest::build_manifest_summary_from_scan(&dir, &mut scan, deadline);
             let layout = tree::format_two_level_tree_from_scan(&dir, &scan, &entries, deadline);
-            (rule_warning, project, layout)
+            let languages = if filter_lsp {
+                languages::Languages::from_scan(&dir, &scan, deadline)
+            } else {
+                languages::Languages::default()
+            };
+            ProjectScan {
+                rule_warning,
+                project,
+                layout,
+                languages,
+            }
         }),
     )
     .await
     {
-        Ok(Ok(triple)) => triple,
-        Ok(Err(_)) => (None, None, None),
-        Err(_) => (
-            None,
-            None,
-            Some("Layout (2 levels):\n  ... (scan timed out)".to_string()),
-        ),
+        Ok(Ok(project)) => project,
+        Ok(Err(_)) => ProjectScan::default(),
+        Err(_) => ProjectScan {
+            layout: Some("Layout (2 levels):\n  ... (scan timed out)".to_string()),
+            ..Default::default()
+        },
     }
 }
 
@@ -282,7 +295,7 @@ async fn build_workspace_snapshot_inner(
     git_timeout_ms: u64,
     options: SnapshotOptions,
     lsp_summary: Option<&str>,
-    host_guidance: Option<&str>,
+    hook_host: Option<HostKind>,
 ) -> Option<String> {
     if max_bytes == 0 {
         return None;
@@ -300,18 +313,27 @@ async fn build_workspace_snapshot_inner(
         return None;
     }
 
-    let (git_summary, (rule_warning, project_summary, tree_summary)) = if options.stable_prefix_only
-    {
-        (
-            None,
-            collect_project_and_tree(workspace_dir, scan_timeout_ms).await,
-        )
+    let host = hook_host.unwrap_or_else(|| HostProfile::resolve("").kind);
+    let collect = collect_project_and_tree(
+        workspace_dir,
+        scan_timeout_ms,
+        host,
+        lsp_summary.is_some_and(languages::needs_filter),
+    );
+    let (git_summary, scan) = if options.stable_prefix_only {
+        (None, collect.await)
     } else {
         tokio::join!(
             git_summary::collect_git_summary(workspace_dir, git_timeout_ms),
-            collect_project_and_tree(workspace_dir, scan_timeout_ms),
+            collect
         )
     };
+    let ProjectScan {
+        rule_warning,
+        project: project_summary,
+        layout: tree_summary,
+        languages,
+    } = scan;
 
     if rule_warning.is_none()
         && git_summary.is_none()
@@ -344,12 +366,18 @@ async fn build_workspace_snapshot_inner(
     }
     if let Some(summary) = lsp_summary {
         header.push_str("\nLSP (lazy): ");
-        header.push_str(&sanitize::sanitize_snapshot_text(summary, Some(100)));
+        header.push_str(&sanitize::sanitize_snapshot_text(
+            &languages.filter(summary),
+            Some(100),
+        ));
     }
 
-    if let Some(guidance) = host_guidance {
-        header.push('\n');
-        header.push_str(guidance);
+    if hook_host == Some(HostKind::Codex) {
+        header.push_str(
+            "\nFor each failed check, separate disk state, diagnostic and root cause. \
+             With only a receipt, say 'root cause unknown' and identify the evidence needed. \
+             Check the diff and baseline before suggesting a fix.",
+        );
     }
 
     // Emit static, high-reuse sections first and volatile Git state last to preserve KV-cache prefix.
@@ -405,12 +433,11 @@ async fn run_session_start_with_env(
     };
 
     let options = resolve_snapshot_options(&payload, stable_env, subagent_env);
-    let host_guidance =
-        (payload.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart")).then_some(
-            "For each failed check, separate disk state, diagnostic and root cause. \
-             With only a receipt, say 'root cause unknown' and identify the evidence needed. \
-             Check the diff and baseline before suggesting a fix.",
-        );
+    let host = if payload.get("hook_event_name").and_then(Value::as_str) == Some("SessionStart") {
+        HostKind::Codex
+    } else {
+        HostKind::Antigravity
+    };
 
     let Some(mut snapshot) = build_workspace_snapshot_inner(
         &resolved.primary,
@@ -419,7 +446,7 @@ async fn run_session_start_with_env(
         DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS,
         options,
         lsp_summary,
-        host_guidance,
+        Some(host),
     )
     .await
     else {
@@ -468,6 +495,8 @@ pub(crate) fn require_git_or_skip(test_name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod host_tests;
+
     use super::*;
     use agyrs_core::paths::{get_home_dir, to_posix_path};
     use serde_json::json;
@@ -858,11 +887,14 @@ mod tests {
         std::fs::write(root.join("AGENTS.md"), "a".repeat(24_000)).expect("write AGENTS.md");
         std::fs::write(root.join(".agent/rules/style.md"), "b".repeat(24_000))
             .expect("write style.md");
-        let under = build_workspace_snapshot_with_options(
+        let under = build_workspace_snapshot_inner(
             root,
+            &[],
             MAX_SNAPSHOT_BYTES,
             500,
             SnapshotOptions::default(),
+            None,
+            Some(HostKind::Antigravity),
         )
         .await
         .expect("snapshot at exact cap");
@@ -875,11 +907,14 @@ mod tests {
         std::fs::write(root.join("AGENTS.md"), "a".repeat(24_001)).expect("write oversized AGENTS");
         std::fs::write(root.join(".gemini/rules/big.md"), "c".repeat(30_000))
             .expect("write oversized big.md");
-        let over = build_workspace_snapshot_with_options(
+        let over = build_workspace_snapshot_inner(
             root,
+            &[],
             MAX_SNAPSHOT_BYTES,
             500,
             SnapshotOptions::default(),
+            None,
+            Some(HostKind::Antigravity),
         )
         .await
         .expect("snapshot above cap");

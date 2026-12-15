@@ -1,9 +1,10 @@
 //! Global host switches shared by serve and schema.
-use crate::registry::Profile;
+use crate::registry::{CODEX_TOOL_PREFIX, Profile, Registry};
 use agyrs_core::env_flags::{
     APP_BOOL_ENV_VARS, SHELL_BOOL_ENV_VARS, parse_env_bool, read_optional_env_bool,
     validate_bool_env_vars,
 };
+use agyrs_core::limits::HostKind;
 use agyrs_core::paths::{canonicalize_best_effort, resolve_path};
 use agyrs_mcp::cli::split_flag;
 use agyrs_mcp::ipc::ENV_SESSION_IPC;
@@ -12,6 +13,7 @@ use std::path::{Path, PathBuf};
 #[derive(Default)]
 pub struct Options {
     pub profile: Profile,
+    pub schema_host: Option<HostKind>,
     pub tools: Option<String>,
     pub eager: Option<String>,
     pub read_only: bool,
@@ -107,8 +109,10 @@ fn is_schema_help_tail(tail: &[String]) -> bool {
             HostFlagStep::DoubleDash => return false,
             HostFlagStep::Other => {}
         }
-        let (flag, _) = split_flag(&tail[i]);
-        if flag == "--pretty" || tail[i] == "--skills" {
+        let (flag, inline) = split_flag(&tail[i]);
+        if flag == "--host" {
+            i += if inline.is_some() { 1 } else { 2 };
+        } else if flag == "--pretty" || tail[i] == "--skills" {
             i += 1;
         } else if matches!(tail[i].as_str(), "-h" | "--help") {
             return true;
@@ -198,6 +202,18 @@ impl Options {
             };
             let server = options.command.as_deref().is_none_or(|s| s == "mcp");
             match flag {
+                "--host" if options.command.as_deref() == Some("schema") => {
+                    if options.schema_host.is_some() {
+                        return Err("Specify --host only once.".into());
+                    }
+                    let raw = take()?;
+                    options.schema_host =
+                        Some(HostKind::parse_override(&raw).ok_or_else(|| {
+                            format!(
+                                "Unknown --host '{raw}'. Expected codex, antigravity or generic."
+                            )
+                        })?);
+                }
                 "--profile" => options.profile = Profile::parse(&take()?)?,
                 "--tools" => options.tools = Some(take()?),
                 "--eager-tools" => options.eager = Some(take()?),
@@ -235,6 +251,21 @@ impl Options {
                     return Err(format!("Unknown MCP option '{arg}'. Run agyrs mcp --help."));
                 }
                 _ => options.args.push(arg),
+            }
+        }
+        if options.command.as_deref() == Some("schema") {
+            if options.schema_host.is_none()
+                && options
+                    .args
+                    .iter()
+                    .any(|arg| arg.starts_with(CODEX_TOOL_PREFIX))
+            {
+                options.schema_host = Some(HostKind::Codex);
+            }
+            // Only schema previews use the plugin's full catalog. The normal registry
+            // selection still applies --profile, --read-only and explicit filters.
+            if options.schema_host == Some(HostKind::Codex) && options.tools.is_none() {
+                options.tools = Some(Registry::all_tool_names().join(","));
             }
         }
         if options.hot_reload_worker {
@@ -479,6 +510,8 @@ mod tests {
             &["schema", "--help"],
             &["schema", "--pretty", "--help"],
             &["schema", "--skills", "--help"],
+            &["schema", "--host", "codex", "job_wait", "--help"],
+            &["schema", "--host=codex", "--help"],
             &["schema", "--read-only", "search", "--help"],
             &["audit", "clean", "--help"],
             &["search", "--help"],
@@ -497,6 +530,8 @@ mod tests {
             &["apply", "--json-file", "--help"],
             &["search", "--", "--help"],
             &["schema", "--", "--help"],
+            &["schema", "--host", "--help"],
+            &["mcp", "--host=codex", "--help"],
             &["--", "--help"],
             &["mcp", "--ipc"],
             &["search", "foo"],

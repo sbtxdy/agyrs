@@ -1,7 +1,8 @@
-//! Fast stat-only detector for workspace rule files exceeding the 24,000 B silent truncation cap.
+//! Host-specific rule limits, using only file metadata.
 
 use crate::sanitize::sanitize_snapshot_text;
 use crate::tree::WorkspaceDirScan;
+use agyrs_core::limits::HostKind;
 use std::path::Path;
 use std::time::Instant;
 
@@ -11,6 +12,42 @@ const WORKSPACE_RULE_FILES: &[&str] = &["agents.md", "gemini.md"];
 const WORKSPACE_RULE_DIR_ROOTS: &[&str] = &[".agent", ".agents", ".gemini"];
 const MAX_RULE_FILES_PER_DIR: usize = 16;
 const MAX_DISPLAYED_OVERSIZED: usize = 3;
+const CODEX_DEFAULT_PROJECT_DOC_BYTES: u64 = 32 * 1024;
+
+pub(crate) fn workspace_rule_notice(
+    host: HostKind,
+    dir: &Path,
+    scan: &WorkspaceDirScan,
+    deadline: Instant,
+) -> Option<String> {
+    if host == HostKind::Codex {
+        // Codex selects the first nonempty instruction file per directory. The
+        // configurable project-wide limit can be reached by that file alone.
+        for candidate in ["AGENTS.override.md", "AGENTS.md"] {
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let Some(name) = scan
+                .top_files
+                .iter()
+                .find(|name| name.eq_ignore_ascii_case(candidate))
+            else {
+                continue;
+            };
+            let Some(&bytes) = scan.top_rule_file_sizes.get(name).filter(|&&size| size > 0) else {
+                continue;
+            };
+            return (bytes > CODEX_DEFAULT_PROJECT_DOC_BYTES).then(|| format!(
+                "Warning: {name} ({} B) exceeds the default {} B Codex project instruction budget (project_doc_max_bytes)",
+                format_u64_commas(bytes), format_u64_commas(CODEX_DEFAULT_PROJECT_DOC_BYTES),
+            ));
+        }
+        return None;
+    }
+    let oversized =
+        detect_oversized_workspace_rule_files(dir, scan, deadline, ANTIGRAVITY_RULE_FILE_MAX_BYTES);
+    format_rule_limit_notice(&oversized, ANTIGRAVITY_RULE_FILE_MAX_BYTES)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct OversizedRuleFile {

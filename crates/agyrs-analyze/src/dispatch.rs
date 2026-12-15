@@ -1,5 +1,6 @@
 //! Unified `analyze` action router and large-result spill wrapper.
 
+use agyrs_core::args::{parse_strict_optional_bool, parse_strict_optional_usize};
 use agyrs_core::budget::enforce_char_and_byte_budget;
 use agyrs_core::continuation::{self, Coverage};
 use agyrs_core::paths::canonicalize_best_effort;
@@ -92,21 +93,48 @@ pub(crate) async fn execute_analyze(
         Err(err) => return err,
     };
 
-    let user_max_chars = forwarded_map
-        .get("max_chars")
-        .and_then(Value::as_u64)
-        .and_then(|v| usize::try_from(v).ok());
+    const PARTIAL_PREFIX: &str = "[static] [partial] ";
+    let includes_checks = matches!(action, AnalyzeAction::AffectedTests)
+        || (matches!(action, AnalyzeAction::DiffImpact)
+            && matches!(
+                parse_strict_optional_bool(forwarded_map.get("with_tests"), "with_tests"),
+                Ok(Some(true))
+            ));
+    let requested = forwarded_map.get("max_chars");
+    let user_max_chars = if includes_checks {
+        parse_strict_optional_usize(requested, "max_chars")
+            .ok()
+            .flatten()
+    } else {
+        requested
+            .and_then(Value::as_u64)
+            .and_then(|v| usize::try_from(v).ok())
+    };
 
     // Collect once at the largest usable budget. Never widen an explicitly
     // smaller request or overwrite a malformed argument before validation.
     let mut collect_cfg = cfg;
+    let mut collect_limit = None;
     if cfg.spill_enabled
         && cfg.spill_max_chars > cfg.inline_max_bytes
         && (forwarded_map.get("max_chars").is_none_or(Value::is_null)
             || user_max_chars.is_some_and(|limit| limit >= cfg.inline_max_bytes))
     {
         collect_cfg.inline_max_bytes = cfg.spill_max_chars;
-        forwarded_map.insert("max_chars".to_string(), Value::from(cfg.spill_max_chars));
+        collect_limit = Some(cfg.spill_max_chars);
+    }
+    if includes_checks {
+        // Pack complete commands and the omission count inside the final envelope.
+        // Coverage (and thus the actual prefix) is known only after rendering.
+        collect_cfg.inline_max_bytes = collect_cfg
+            .inline_max_bytes
+            .saturating_sub(PARTIAL_PREFIX.len());
+        collect_limit = collect_limit
+            .or(user_max_chars)
+            .map(|n| n.saturating_sub(PARTIAL_PREFIX.len()));
+    }
+    if let Some(limit) = collect_limit {
+        forwarded_map.insert("max_chars".to_string(), Value::from(limit));
     }
     let mut output = action
         .run(Value::Object(forwarded_map), cwd, collect_cfg, analyzer)
@@ -128,7 +156,7 @@ pub(crate) async fn execute_analyze(
     let prefix = if metadata["complete"] == true {
         "[static] "
     } else {
-        "[static] [partial] "
+        PARTIAL_PREFIX
     };
     output.text.insert_str(0, prefix);
     if bounded && output.text.chars().count() > max_chars {

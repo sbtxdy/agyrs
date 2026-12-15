@@ -110,6 +110,29 @@ fn eviction_and_same_fingerprint_refill_invalidate_previous_candidates() {
 }
 
 #[test]
+fn incremental_event_cannot_acknowledge_an_unreported_sibling() {
+    let root = make_local_test_dir("split-membership");
+    fs::create_dir_all(root.join("src/api")).unwrap();
+    fs::write(root.join("src/api/index.ts"), "export function run(){}").unwrap();
+    let repo = watched_repo(&root, true);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(root.join("src/notes.txt"), "added first").unwrap();
+    fs::write(root.join("src/api.ts"), "export function run(){}").unwrap();
+    deliver(&repo, EventKind::Create(CreateKind::File), "src/notes.txt");
+    deliver(&repo, EventKind::Modify(ModifyKind::Any), "src");
+    repo.sync_if_needed(true);
+    assert_eq!(repo.full_sync_count(), 1);
+    assert_eq!(repo.incremental_sync_count(), 1);
+    assert!(repo.read_state().path_to_idx.contains_key("src/notes.txt"));
+    repo.recheck_catalog_membership();
+    assert!(repo.read_state().path_to_idx.contains_key("src/api.ts"));
+    let verified = repo.full_sync_count();
+    repo.recheck_catalog_membership();
+    assert_eq!(repo.full_sync_count(), verified);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn watcher_inserts_single_leaf_in_dfs_and_lex_order_with_correct_postings() {
     let root = make_local_test_dir("insert-leaf");
     fs::create_dir(root.join("src")).unwrap();

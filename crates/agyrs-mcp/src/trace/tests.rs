@@ -140,7 +140,47 @@ async fn trace_directions_cycles_paths_and_duplicates() {
 }
 
 #[tokio::test]
-async fn trace_anonymous_bodies_and_implicit_receivers_are_partial() {
+async fn trace_this_does_not_link_same_named_classes_across_files() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("a.ts"),
+        "class Base { finish() {} } export class Client extends Base { run() { this.finish() } }",
+    )
+    .unwrap();
+    fs::write(
+        fixture.0.join("b.ts"),
+        "export class Client { finish() {} }",
+    )
+    .unwrap();
+    for (query, expected) in [
+        (
+            json!({"symbol":"Client::run", "path":"a.ts"}),
+            "No resolved calls",
+        ),
+        (
+            json!({"symbol":"Client::finish", "path":"b.ts", "direction":"reverse"}),
+            "No resolved calls",
+        ),
+        (
+            json!({"symbol":"Client::run", "path":"a.ts", "to":"Client::finish", "to_path":"b.ts"}),
+            "No path established",
+        ),
+    ] {
+        let out = fixture.query(query).await;
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.contains(expected), "{}", out.text);
+        assert!(
+            out.text
+                .contains("dynamic dispatch not resolved statically"),
+            "{}",
+            out.text
+        );
+        assert_eq!(out.structured_content.unwrap()["complete"], false);
+    }
+}
+
+#[tokio::test]
+async fn trace_marks_deferred_bodies_and_warns_on_implicit_receivers() {
     let fixture = Fixture::new();
     for (path, source, expected) in [
         (
@@ -167,7 +207,10 @@ async fn trace_anonymous_bodies_and_implicit_receivers_are_partial() {
         fs::write(fixture.0.join(path), source).unwrap();
         let out = fixture.query(json!({"symbol":"outer", "path":path})).await;
         assert!(!out.is_error, "{}", out.text);
-        assert_eq!(out.structured_content.unwrap()["complete"], false);
+        assert_eq!(
+            out.structured_content.unwrap()["complete"],
+            expected.is_none()
+        );
         if let Some(edge) = expected {
             assert!(
                 out.text.contains(edge) && out.text.contains("implicit receiver"),
@@ -176,11 +219,124 @@ async fn trace_anonymous_bodies_and_implicit_receivers_are_partial() {
             );
         } else {
             assert!(
-                !out.text.contains("-> leaf") && out.text.contains("anonymous bodies"),
+                out.text.contains("-> leaf") && out.text.contains("[via_closure]"),
                 "{}",
                 out.text
             );
         }
+    }
+}
+
+fn assert_timings(data: &Value) {
+    for key in ["walk_ms", "parse_ms", "resolve_ms", "link_ms", "render_ms"] {
+        assert!(data["timings"][key].is_u64(), "{key}: {data}");
+    }
+}
+
+#[tokio::test]
+async fn trace_test_scopes_timings_and_deferred_bidirectional_path() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("api.rs"), "fn a(){ b(); extra(); } fn b(){ c(); } fn c(){ || d() } fn d(){} fn extra(){}\n#[cfg(test)] mod tests { fn only_tests(){ d(); } }\n#[test] fn test_d(){ d(); }").unwrap();
+    fs::write(fixture.0.join("other_test.rs"), "fn test_file(){ d(); }").unwrap();
+    let filtered = fixture
+        .query(json!({"symbol":"d","direction":"reverse", "exclude_tests":true}))
+        .await;
+    assert!(
+        filtered.text.contains("[via_closure] c"),
+        "{}",
+        filtered.text
+    );
+    for name in ["test_file", "only_tests", "test_d"] {
+        assert!(!filtered.text.contains(name));
+        assert!(
+            fixture
+                .query(json!({"symbol":name,"exclude_tests":true}))
+                .await
+                .is_error
+        );
+        assert!(!fixture.query(json!({"symbol":name})).await.is_error);
+    }
+    let path = fixture
+        .query(json!({"symbol":"a","to":"d","exclude_tests":true}))
+        .await;
+    assert!(
+        path.text.contains("1 [static]")
+            && path.text.contains("2 [static]")
+            && path.text.contains("3 [static] L1 [via_closure] c"),
+        "{}",
+        path.text
+    );
+    assert!(!path.text.contains("extra"));
+    let data = path.structured_content.unwrap();
+    assert_timings(&data);
+    for limit in [json!({"max_depth":2}), json!({"max_results":2})] {
+        let mut args = json!({"symbol":"a","to":"d"});
+        args.as_object_mut()
+            .unwrap()
+            .extend(limit.as_object().unwrap().clone());
+        let short = fixture.query(args).await;
+        assert!(
+            short.text.contains("No path") && short.text.contains("[partial]"),
+            "{}",
+            short.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn trace_path_preserves_issues_from_the_selected_reverse_suffix() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("path.rs"),
+        "fn begin(){ middle(); side(); } fn middle(){ log!(); finish() } fn finish(){} fn side(){ obj.other(); }",
+    )
+    .unwrap();
+    let out = fixture
+        .query(json!({"symbol":"begin", "to":"finish", "max_depth":2}))
+        .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("-> middle") && out.text.contains("-> finish"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.starts_with("[partial]") && out.text.contains("macro calls not expanded"),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("dynamic dispatch"), "{}", out.text);
+    assert_eq!(out.structured_content.unwrap()["complete"], false);
+}
+
+#[tokio::test]
+async fn trace_path_spends_the_edge_budget_on_the_cheaper_layer() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("path.rs"),
+        "fn noise(){sink()} fn start(){bridge()} fn bridge(){sink()} fn sink(){}\n\
+         fn fan_out(){noise(); hop()} fn hop(){finish()} fn finish(){}",
+    )
+    .unwrap();
+    for (from, via, to) in [("start", "bridge", "sink"), ("fan_out", "hop", "finish")] {
+        let mut args = json!({"symbol":from, "to":to, "max_depth":2, "max_results":2});
+        let out = fixture.query(args.clone()).await;
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            out.text.contains(&format!("-> {via} ")) && out.text.contains(&format!("-> {to} ")),
+            "{}",
+            out.text
+        );
+        assert!(!out.text.contains("noise"));
+        assert_eq!(out.structured_content.unwrap()["complete"], true);
+        args["max_results"] = json!(1);
+        let short = fixture.query(args).await;
+        assert!(
+            short.text.contains("No path") && short.text.contains("max_results reached"),
+            "{}",
+            short.text
+        );
+        assert_eq!(short.structured_content.unwrap()["complete"], false);
     }
 }
 
@@ -229,7 +385,9 @@ async fn trace_budgets_cancellation_and_disabled_lsp() {
     ] {
         let out = fixture.query(args.clone()).await;
         assert!(out.text.starts_with("[partial]"), "{}", out.text);
-        assert_eq!(out.structured_content.unwrap()["complete"], false);
+        let data = out.structured_content.unwrap();
+        assert_eq!(data["complete"], false);
+        assert_timings(&data);
         if args.get("max_chars").is_some() {
             assert!(out.text.chars().count() <= 64);
         }
@@ -260,12 +418,68 @@ async fn trace_budgets_cancellation_and_disabled_lsp() {
 }
 
 #[tokio::test]
+async fn trace_marks_wire_only_truncation_and_keeps_timings() {
+    use agyrs_core::limits::{HostKind, HostProfile};
+
+    let fixture = Fixture::new();
+    let mut source = String::from("fn s(){");
+    for i in 0..16 {
+        source.push_str(&format!("n{i:03}();"));
+    }
+    source.push('}');
+    for i in 0..16 {
+        source.push_str(&format!("fn n{i:03}(){{}}"));
+    }
+    fs::write(fixture.0.join("a.rs"), source).unwrap();
+    let query = |cfg| {
+        run_trace_tool(
+            json!({"symbol":"s", "path":"a.rs", "max_depth":1}),
+            &fixture.0,
+            cfg,
+            Arc::new(TreeSitterAstAnalyzer),
+            None,
+            &[],
+        )
+    };
+    let cfg = ToolRuntimeConfig::with_inline_max_bytes(1024);
+    let cli = query(cfg).await;
+    assert!(!cli.is_error, "{}", cli.text);
+    let data = cli.structured_content.unwrap();
+    assert_eq!(data["complete"], true);
+    assert!(!exceeds_wire_budget(&cli.text, cfg.inline_max_bytes));
+    assert!(exceeds_wire_budget(
+        &cli.text,
+        cfg.inline_max_bytes - overhead(&data)
+    ));
+
+    let out = query(ToolRuntimeConfig {
+        spill_enabled: true,
+        ..cfg
+    })
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.starts_with("[partial]"), "{}", out.text);
+    let host = HostProfile {
+        kind: HostKind::Codex,
+        inline_max_bytes: cfg.inline_max_bytes,
+    };
+    let result = crate::protocol::tool_result_for_host(out, host);
+    let data = &result["structuredContent"];
+    assert_eq!(data["complete"], false);
+    assert!(data["text"].as_str().unwrap().starts_with("[partial]"));
+    assert_timings(data);
+    let wire = json!({"jsonrpc":"2.0", "id":"a".repeat(64), "result":result});
+    assert!(wire.to_string().len() <= cfg.inline_max_bytes);
+}
+
+#[tokio::test]
 async fn trace_semantic_augments_static_with_both_call_hierarchy_methods() {
     let fixture = Fixture::new();
     fs::write(fixture.0.join("tsconfig.json"), "{}").unwrap();
     fs::write(
         fixture.0.join("main.ts"),
-        "function launch(){obj.run()}\n/*😀*/ function run(){}\nfunction failed(){launch()}\n",
+        "function launch(){obj.run()}\n/*😀*/ function run(){}\nfunction failed(){launch()}\n\
+         function mixed(){run();return () => run()}\nfunction deferred(){return () => run()}\n",
     )
     .unwrap();
     let script = fixture.0.join("hierarchy.mjs");
@@ -295,11 +509,11 @@ process.stdin.on('data', chunk => {
                 process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
                 continue;
             }
-            if (character === (line ? 16 : 9)) result = [item(params.textDocument.uri,line,character)];
+            if (character === (line === 1 ? 16 : 9)) result = [item(params.textDocument.uri,line,character)];
         }
         if (params?.item?.data === 42) {
             if (method === 'callHierarchy/outgoingCalls') result = [{to:item(params.item.uri,1,16)}];
-            if (method === 'callHierarchy/incomingCalls') result = [{from:item(params.item.uri,0,9)}];
+            if (method === 'callHierarchy/incomingCalls') result = [0,3,4].map(line => ({from:item(params.item.uri,line,9)}));
         }
         const body = JSON.stringify({jsonrpc:'2.0',id,result});
         process.stdout.write(`Content-Length: ${Buffer.byteLength(body)}\r\n\r\n${body}`);
@@ -322,15 +536,80 @@ process.stdin.on('data', chunk => {
     assert!(fallback.contains("static fallback"), "{fallback}");
     assert!(fallback.contains("-> launch"), "{fallback}");
     assert!(!fallback.contains("[semantic]"), "{fallback}");
-    for args in [
-        json!({"symbol":"launch", "to":"run", "semantic":true}),
-        json!({"symbol":"run", "direction":"reverse", "semantic":true, "max_depth":1}),
-    ] {
-        let out = fixture.with_manager(args, &manager).await;
+    let path = fixture
+        .with_manager(
+            json!({"symbol":"launch", "to":"run", "semantic":true}),
+            &manager,
+        )
+        .await;
+    let reverse = fixture
+        .with_manager(
+            json!({"symbol":"run", "direction":"reverse", "semantic":true, "max_depth":1}),
+            &manager,
+        )
+        .await;
+    let mixed = fixture
+        .with_manager(
+            json!({"symbol":"mixed", "semantic":true, "max_depth":1}),
+            &manager,
+        )
+        .await;
+    for out in [&path, &reverse] {
         assert!(
             out.contains("[semantic] launch (main.ts:1) -> run (main.ts:2)"),
             "{out}"
         );
     }
+    for out in [&mixed, &reverse] {
+        assert!(
+            out.contains("[semantic] mixed (main.ts:4) -> run (main.ts:2)"),
+            "{out}"
+        );
+        assert!(
+            out.contains("[semantic] [via_closure] mixed (main.ts:4) -> run (main.ts:2)"),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("mixed (main.ts:4) -> run (main.ts:2)").count(),
+            2,
+            "{out}"
+        );
+    }
+    assert!(
+        reverse.contains("[semantic] [via_closure] deferred (main.ts:5) -> run (main.ts:2)"),
+        "{reverse}"
+    );
+    assert_eq!(reverse.matches("deferred (main.ts:5) -> run").count(), 1);
     manager.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn reverse_trace_at_max_depth_ignores_outgoing_issues_of_root_caller() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("isolated.rs"),
+        "fn root_caller() { external_fn(); isolated_leaf(); }\nfn isolated_leaf() {}\n",
+    )
+    .unwrap();
+    let out = fixture
+        .query(json!({
+            "symbol": "isolated_leaf",
+            "direction": "reverse",
+            "max_depth": 1
+        }))
+        .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text
+            .contains("root_caller (isolated.rs:1) -> isolated_leaf (isolated.rs:2)"),
+        "{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("max_depth reached"),
+        "root_caller has no incoming callers: {}",
+        out.text
+    );
+    let structured = out.structured_content.expect("structured trace result");
+    assert_eq!(structured["complete"], json!(true), "{structured}");
 }

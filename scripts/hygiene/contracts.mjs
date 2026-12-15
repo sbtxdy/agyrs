@@ -891,7 +891,8 @@ export function checkCodexAndHostProfilesLockstep(
         });
       }
     }
-    for (const key of ["LOCALAPPDATA", "CODEX_THREAD_ID", "AGYRS_SESSION_ID", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA"]) {
+    for (const key of ["LOCALAPPDATA", "CODEX_THREAD_ID", "AGYRS_SESSION_ID", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA",
+      "AGYRS_MAX_INLINE_BYTES", "AGYRS_OUTPUT_DEDUP", "AGYRS_READ_EXPAND"]) {
       if (!Array.isArray(srv.env_vars) || !srv.env_vars.includes(key)) {
         issues.push({
           rule: "CODEX_MANIFEST_LOCKSTEP",
@@ -903,6 +904,7 @@ export function checkCodexAndHostProfilesLockstep(
     const env = srv.env ?? {};
     for (const [key, expected] of [
       ["AGYRS_HOST_PROFILE", "codex"],
+      ["AGYRS_OUTPUT_PROFILE", "adaptive"],
       ["AGYRS_SHELL_COMPACT_DEFAULT", "1"],
       ["AGYRS_SHELL_STRUCTURED_CONTENT", "0"],
       ["AGYRS_SHELL_REQUIRE_CWD", "1"],

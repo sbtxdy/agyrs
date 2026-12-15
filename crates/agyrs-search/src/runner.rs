@@ -1,7 +1,9 @@
 //! Batch search orchestration across hot indexed repos, fused cold walks, and single queries.
 
 use crate::ast::ast_filter::AstCaches;
-use crate::parse::types::{ExecutedQuerySection, QueryBudget, TextCost};
+use crate::parse::types::{
+    ExecutedQuerySection, IndexedCandidate, QueryBudget, ResolvedSearchRoot, TextCost,
+};
 use crate::parse::{
     EXAMPLE_BATCH_SEARCH, GlobKind, SearchQuery, SearchQueryType, format_query_header,
     parse_batch_queries, parse_single_query,
@@ -20,9 +22,10 @@ use crate::scan::glob::run_glob_query;
 use crate::scan::glob_filter::parse_glob_filter_for_kind;
 use crate::scan::indexed::{
     IndexedTextSearchParams, SharedIndexedRevs, effective_repo_seed, eligible_repo_sub_prefix,
-    eligible_repo_sub_prefix_fast, query_requires_cold_scan, try_run_indexed_fuzzy,
-    try_run_indexed_glob, try_run_indexed_text_or_regex,
+    eligible_repo_sub_prefix_fast, try_run_indexed_fuzzy, try_run_indexed_glob,
+    try_run_indexed_text_or_regex,
 };
+use crate::scan::structural::{self, requires_cold_scan};
 use crate::scan::symbol::{run_symbol_search, try_run_indexed_symbol};
 use crate::scan::walk::explicit_path_penetrates_ignored;
 use agyrs_core::args::{
@@ -269,7 +272,7 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
                     return run_symbol_search(&params).map(|body| body.into_section(header));
                 }
                 if query.query_type == SearchQueryType::Ast {
-                    return crate::scan::structural::search(&params, header);
+                    return structural::search(&params, header);
                 }
                 let (res, ast_stats) = run_text_or_regex_search(&params)?;
                 Ok::<ExecutedQuerySection, String>(finalize_text_or_regex_section(
@@ -294,8 +297,6 @@ async fn execute_resolved_query(p: ResolvedQueryParams) -> ExecutedQuerySection 
     }
 }
 
-pub(crate) type IndexedCandidate = (usize, String, SearchQuery, PathBuf, std::fs::Metadata);
-
 pub(crate) fn execute_indexed_batch(
     candidates: Vec<IndexedCandidate>,
     base_cwd: &Path,
@@ -306,16 +307,12 @@ pub(crate) fn execute_indexed_batch(
 ) -> (Vec<(usize, ExecutedQuerySection)>, Vec<IndexedCandidate>) {
     // Resolve & pre-sync each unique `search_root` ONCE (eliminating 4-5x redundant
     // `canonicalize` syscalls per query in multi-query batches).
-    struct ResolvedSearchRoot {
-        repo: Arc<RepoHandle>,
-        sub_prefix: String,
-    }
     let mut repo_plan: HashMap<PathBuf, (Arc<RepoHandle>, Vec<SearchContentScope>)> =
         HashMap::new();
     let mut search_root_map: HashMap<PathBuf, Option<ResolvedSearchRoot>> = HashMap::new();
 
     for (_, _, query, search_root, _) in &candidates {
-        if query_requires_cold_scan(query) {
+        if requires_cold_scan(query) {
             continue;
         }
         if search_root_map.contains_key(search_root) {
@@ -359,20 +356,18 @@ pub(crate) fn execute_indexed_batch(
         let (_, scopes) = repo_plan
             .entry(resolved.repo.root().to_path_buf())
             .or_insert_with(|| (Arc::clone(&resolved.repo), Vec::new()));
-        if !matches!(
-            query.query_type,
-            SearchQueryType::Text | SearchQueryType::Regex
-        ) {
-            continue;
-        }
+        let file_type = match query.query_type {
+            SearchQueryType::Text | SearchQueryType::Regex => query.file_type.as_deref(),
+            SearchQueryType::Ast if !requires_cold_scan(query) => structural::content_type(query),
+            _ => continue,
+        };
         if scopes
             .iter()
-            .any(|s| s.covers(&resolved.sub_prefix, query.file_type.as_deref()))
+            .any(|s| s.covers(&resolved.sub_prefix, file_type))
         {
             continue;
         }
-        if let Ok(scope) = SearchContentScope::new(&resolved.sub_prefix, query.file_type.as_deref())
-        {
+        if let Ok(scope) = SearchContentScope::new(&resolved.sub_prefix, file_type) {
             scopes.push(scope);
         } // Invalid types retain the query's original validation error.
     }
@@ -392,9 +387,17 @@ pub(crate) fn execute_indexed_batch(
         repo.sync_search_scopes(scopes);
     }
 
-    let mut completed: Vec<(usize, ExecutedQuerySection)> = Vec::new();
+    let mut remaining_candidates = candidates;
+    let mut completed = structural::run_groups(
+        &mut remaining_candidates,
+        base_cwd,
+        budget,
+        ast_analyzer,
+        ast_caches,
+        engine,
+        &search_root_map,
+    );
     let mut fallbacks: Vec<IndexedCandidate> = Vec::new();
-    let remaining_candidates = candidates;
     let shared_revs = (remaining_candidates
         .iter()
         .filter(|(_, _, query, _, _)| {
@@ -420,7 +423,7 @@ pub(crate) fn execute_indexed_batch(
                     Box::new(ExecutedQuerySection::err(header, "Search cancelled.")),
                 );
             }
-            let resolved = (!query_requires_cold_scan(&query))
+            let resolved = (!requires_cold_scan(&query))
                 .then(|| search_root_map.get(&search_root).and_then(|o| o.as_ref()))
                 .flatten();
             let Some(resolved) = resolved else {
@@ -654,7 +657,7 @@ async fn run_prepared_queries(
 
                 let maybe_indexed = workspace_engine.is_some()
                     && target_meta.is_dir()
-                    && !query_requires_cold_scan(&query);
+                    && !requires_cold_scan(&query);
 
                 let cand = (idx, header, query, search_root, target_meta);
                 if maybe_indexed {
@@ -715,8 +718,13 @@ async fn run_prepared_queries(
         )
     };
 
-    let mut fused_tasks: Vec<tokio::task::JoinHandle<Vec<(usize, ExecutedQuerySection)>>> =
-        Vec::new();
+    let mut fused_tasks = structural::cold_tasks(
+        &mut deferred_non_fused,
+        &validated_cwd,
+        &budget,
+        &ast_analyzer,
+        &ast_caches,
+    );
     for (group_key, mut group_items) in fused_groups {
         if group_items.len() >= 2 {
             walk_cache.pre_register(SharedWalkKey {

@@ -69,6 +69,11 @@ pub struct CachedOutlineEntry {
 
 pub struct SymbolSearchRow {
     pub name: String,
+    pub owner: Option<String>,
+    pub qualified_name: String,
+    pub bare_name: String,
+    pub exported: bool,
+    pub inline_test: bool,
     pub kind: String,
     pub line: usize,
     pub words: String,
@@ -90,6 +95,9 @@ impl SymbolSearchIndex {
             .map(|row| {
                 size_of::<SymbolSearchRow>()
                     + row.name.capacity()
+                    + row.owner.as_ref().map_or(0, String::capacity)
+                    + row.qualified_name.capacity()
+                    + row.bare_name.capacity()
                     + row.kind.capacity()
                     + row.words.capacity()
                     + row.doc_words.capacity()
@@ -472,6 +480,61 @@ impl FileAstCache {
         }
     }
 
+    /// For an already resolved workspace catalog path, derive the key and source
+    /// revision once. Publish the parsed symbols and their rows together, subject
+    /// to the token captured before reading the catalog and the same handle stamp.
+    pub fn get_or_compute_catalog_symbol_index(
+        &self,
+        abs_path: &Path,
+        fingerprint: FileFingerprint,
+        normalized_source: &str,
+        analyzer: &dyn AstAnalyzer,
+        (token, stamp): (u64, FileChangeStamp),
+        build: impl FnOnce(String, &[OutlineSymbol]) -> Arc<SymbolSearchIndex>,
+    ) -> Arc<SymbolSearchIndex> {
+        let key = lexical_ast_cache_key(abs_path);
+        let source_rev = content_rev(normalized_source);
+        let cached_symbols = {
+            let mut guard = self.shard_for_key(&key).lock();
+            if let Some(entry) = guard.entries.get_mut(&key)
+                && entry.version.fingerprint == fingerprint
+                && entry.version.source_rev == source_rev
+            {
+                entry.last_used = self.next_clock();
+                if let Some(index) = &entry.search_index {
+                    return Arc::clone(index);
+                }
+                entry.symbols.clone()
+            } else {
+                None
+            }
+        };
+        let symbols = cached_symbols.unwrap_or_else(|| {
+            let request = AstBundleRequest {
+                symbols: true,
+                ..Default::default()
+            };
+            Arc::from(
+                analyzer
+                    .analyze_bundle(abs_path, normalized_source, request)
+                    .symbols,
+            )
+        });
+        let index = build(source_rev.clone(), &symbols);
+        if index.source_rev == source_rev {
+            let version = AstVersion {
+                fingerprint,
+                source_rev,
+                stamp,
+            };
+            self.publish(key, token, version, |entry| {
+                entry.symbols = Some(symbols);
+                entry.search_index = Some(Arc::clone(&index));
+            });
+        }
+        index
+    }
+
     fn lookup_symbol_snapshot<T>(
         &self,
         abs_path: &Path,
@@ -806,7 +869,7 @@ fn shard_index_for_key(key: &Path) -> usize {
 
 fn estimate_entry_bytes(entry: &AstCacheEntry) -> usize {
     let text_bytes = entry.source_text.as_ref().map_or(0, |s| s.len());
-    let sym_bytes = entry.symbols.as_ref().map_or(0, |v| count_symbols(v) * 160);
+    let sym_bytes = entry.symbols.as_ref().map_or(0, |v| symbol_bytes(v));
     let noise_bytes = entry.noise_spans.as_ref().map_or(0, |v| v.len() * 24);
     let imp_bytes = entry.imports.as_ref().map_or(0, |v| {
         v.iter()
@@ -831,8 +894,12 @@ fn estimate_entry_bytes(entry: &AstCacheEntry) -> usize {
         + 128
 }
 
-fn count_symbols(syms: &[OutlineSymbol]) -> usize {
-    syms.iter().map(|s| 1 + count_symbols(&s.children)).sum()
+fn symbol_bytes(syms: &[OutlineSymbol]) -> usize {
+    // Keep the existing per-symbol allowance for short names, but account for
+    // identifiers that now extend beyond the old 80-character display limit.
+    syms.iter()
+        .map(|s| 160 + s.name.capacity().saturating_sub(80) + symbol_bytes(&s.children))
+        .sum()
 }
 
 #[cfg(test)]
@@ -893,6 +960,8 @@ mod tests {
                     end_line: 1,
                     decl_line: 1,
                     exported: true,
+                    inline_test: false,
+                    name_position: None,
                     detail: None,
                     fields: Vec::new(),
                     children: Vec::new(),
@@ -939,6 +1008,8 @@ mod tests {
             end_line: 2,
             decl_line: 1,
             exported: true,
+            inline_test: false,
+            name_position: None,
             detail: None,
             fields: Vec::new(),
             children: Vec::new(),

@@ -15,7 +15,8 @@ use crate::session::outcomes::{
     ExecOutcome,
 };
 use crate::session::service::{
-    BatchItemExecOpts, ExecuteRequest, ExecutionService, validate_execute_request_with_cache,
+    BatchItemExecOpts, ExecuteRequest, ExecutionService, OneShotExecInput,
+    validate_execute_request_with_cache,
 };
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{
@@ -35,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 
 const MAX_ITEM_NAME_UTF16: usize = 64;
 
+mod deserialize;
 mod resume;
 mod summary;
 pub(super) use resume::PendingBatches;
@@ -51,7 +53,16 @@ pub struct BatchCommandItem {
     #[serde(default)]
     pub id: Option<String>,
     pub name: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize::command",
+        skip_serializing_if = "String::is_empty"
+    )]
     pub command: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub program: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
     pub stdin: Option<String>,
     pub cwd: Option<String>,
     pub shell: Option<Runtime>,
@@ -74,6 +85,7 @@ pub struct BatchCommandItem {
 pub struct BatchRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume_id: Option<String>,
+    #[serde(deserialize_with = "deserialize::commands")]
     pub commands: Vec<BatchCommandItem>,
     pub concurrency: Option<usize>,
     pub foreground_wait_ms: Option<u64>,
@@ -150,25 +162,24 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
                 ));
             }
         }
-        let effective = ExecuteRequest {
-            command: item.command.clone(),
-            native_args: None,
-            shell: item.shell.or(req.shell).unwrap_or(Runtime::Bash),
+        let mut effective = OneShotExecInput {
+            command: (!item.command.is_empty()).then(|| item.command.clone()),
+            program: item.program.clone(),
+            args: item.args.clone(),
+            shell: item.shell.or(req.shell),
             cwd: item.cwd.clone().or_else(|| req.cwd.clone()),
             stdin: item.stdin.clone(),
-            login: item.login.or(req.login).unwrap_or(false),
+            login: item.login.or(req.login),
             timeout_ms: item.timeout_ms.or(req.timeout_ms),
-            foreground_wait_ms: None,
             verify_record: None,
             options: item.options.as_ref().map_or_else(
                 || req.options.clone().unwrap_or_default(),
                 |options| options.with_defaults(req.options.as_ref()),
             ),
-            run_in_background: false,
-            ready: None,
-            compact: None,
-            one_shot: false,
-        };
+        }
+        .into_execute_request()
+        .map_err(|msg| format!("commands[{index}]: {msg}"))?;
+        effective.one_shot = false;
         let validated = validate_execute_request_with_cache(&effective, &mut filter_cache)
             .map_err(|msg| format!("commands[{index}]: {msg}"))?;
         prepared.push(PreparedBatchItem {
@@ -678,6 +689,10 @@ pub(crate) async fn run_batch_with_ctx(
     }
     Ok(result)
 }
+
+#[cfg(test)]
+#[path = "batch_native_tests.rs"]
+mod native_tests;
 
 #[cfg(test)]
 #[path = "batch_tests.rs"]

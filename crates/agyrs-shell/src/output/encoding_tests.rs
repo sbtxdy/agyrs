@@ -130,7 +130,7 @@ fn maps_windows_code_pages_and_overrides() {
 #[test]
 fn console_output_code_page_precedence_and_detached_fallback() {
     let name = |configured: &str, console_cp: u32, ansi: u32, oem: u32| -> String {
-        resolve_fallback_encoding_with_console(configured, console_cp, ansi, oem)
+        resolve_fallback_encoding_with_console(configured, console_cp, ansi, oem, || None)
             .name()
             .to_ascii_lowercase()
     };
@@ -157,6 +157,60 @@ fn console_output_code_page_precedence_and_detached_fallback() {
 }
 
 #[test]
+fn utf8_beta_fallback_is_per_stream_and_respects_user_and_system_code_pages() {
+    let resolve = |configured: &str, console, ansi, oem, locale_cp| {
+        resolve_fallback_encoding_with_console(configured, console, ansi, oem, || locale_cp)
+    };
+    for console in [0, 65001] {
+        let fallback = resolve("", console, 65001, 65001, Some(936));
+        assert_eq!(fallback, GB18030);
+        assert_eq!(
+            resolve("", console, 65001, 65001, Some(950)),
+            encoding_rs::BIG5
+        );
+        assert_eq!(resolve("", console, 65001, 65001, None), UTF_8);
+        assert_eq!(resolve("utf-8", console, 65001, 65001, Some(936)), UTF_8);
+        assert_eq!(
+            resolve("gbk", console, 65001, 65001, Some(936)),
+            encoding_rs::GBK
+        );
+        assert_eq!(
+            resolve("", console, 65001, 932, Some(936)),
+            encoding_rs::SHIFT_JIS
+        );
+        // Each stream still takes its own UTF-8 fast path, including after a legacy stream.
+        let gb = GB18030.encode("编译失败🚀").0;
+        let utf8 = "UTF-8 正常🚀".as_bytes();
+        assert_eq!(
+            decode_bytes_with_fallback(&gb, StreamEncoding::Auto, true, fallback),
+            "编译失败🚀"
+        );
+        assert_eq!(
+            decode_bytes_with_fallback(utf8, StreamEncoding::Auto, true, fallback),
+            "UTF-8 正常🚀"
+        );
+        assert_eq!(
+            decode_bytes_with_fallback(
+                &GB18030.encode("🚀").0,
+                StreamEncoding::Auto,
+                true,
+                fallback
+            ),
+            "🚀"
+        );
+    }
+    assert_eq!(
+        resolve("", 932, 65001, 65001, Some(936)),
+        encoding_rs::SHIFT_JIS
+    );
+    assert_eq!(
+        resolve("", 0, 1252, 65001, Some(936)),
+        encoding_rs::WINDOWS_1252
+    );
+    assert_eq!(resolve("", 0, 0, 65001, Some(936)), UTF_8);
+}
+
+#[test]
 fn decodes_utf8_bom_only_at_stream_start() {
     let with_bom = b"\xEF\xBB\xBFhello";
     assert_eq!(
@@ -179,10 +233,65 @@ fn decodes_utf16le_bom_and_surrogate_pairs() {
         "\u{FEFF}A😀"
     );
     // Incomplete high surrogate or odd byte withheld while live
-    assert_eq!(complete_utf16_end(&bytes[..7]), 4);
-    assert_eq!(complete_utf16_end(&bytes[..6]), 4);
-    assert_eq!(complete_utf16_end(&bytes[..5]), 4);
-    assert_eq!(complete_utf16_end(&bytes), 8);
+    assert_eq!(complete_utf16_end(&bytes[..7], StreamEncoding::Utf16Le), 4);
+    assert_eq!(complete_utf16_end(&bytes[..6], StreamEncoding::Utf16Le), 4);
+    assert_eq!(complete_utf16_end(&bytes[..5], StreamEncoding::Utf16Le), 4);
+    assert_eq!(complete_utf16_end(&bytes, StreamEncoding::Utf16Le), 8);
+}
+
+#[test]
+fn auto_bom_decodes_both_orders_and_maps_only_the_initial_signature() {
+    for encode in [u16::to_le_bytes as fn(u16) -> [u8; 2], u16::to_be_bytes] {
+        let text = "🚀\u{feff}中文";
+        let raw: Vec<_> = format!("\u{feff}{text}")
+            .encode_utf16()
+            .flat_map(encode)
+            .collect();
+        assert_eq!(
+            decode_bytes_with_fallback(&raw, StreamEncoding::Auto, true, GB18030),
+            text
+        );
+        assert_eq!(
+            bytes_through_text_with_fallback(
+                &raw,
+                text,
+                "🚀".len(),
+                true,
+                StreamEncoding::Auto,
+                GB18030
+            ),
+            6
+        );
+        assert_eq!(
+            bytes_through_text_with_fallback(
+                &raw,
+                text,
+                "🚀\u{feff}".len(),
+                true,
+                StreamEncoding::Auto,
+                GB18030
+            ),
+            8
+        );
+        let resolved = StreamEncoding::Auto.resolve_bom(&raw);
+        assert_eq!(
+            decode_bytes_with_fallback(&raw[6..], resolved, false, GB18030),
+            "\u{feff}中文"
+        );
+        assert_eq!(
+            StreamEncoding::Gb18030.resolve_bom(&raw),
+            StreamEncoding::Gb18030
+        );
+        assert_eq!(
+            StreamEncoding::Utf16Le.resolve_bom(&raw),
+            StreamEncoding::Utf16Le
+        );
+    }
+    assert_eq!(
+        StreamEncoding::Auto.resolve_bom(&[0xff, 0xfe, 0, 0]),
+        StreamEncoding::Auto
+    );
+    assert!(serde_json::from_str::<StreamEncoding>(r#""utf-16be""#).is_err());
 }
 
 #[test]
@@ -202,6 +311,66 @@ fn decodes_gb18030_two_and_four_byte_boundaries() {
     assert_eq!(complete_gb_end(&raw[..7]), 4);
     assert_eq!(complete_gb_end(raw), 8);
     assert_eq!(decode_bytes(raw, StreamEncoding::Gb18030, true), "中文😀");
+}
+
+#[test]
+fn auto_binary_fallback_spares_explicit_gb18030_and_nul_delimited_text() {
+    // The first line alone can be valid GB18030. The full signature determines
+    // whether the high byte should combine with the following ASCII character.
+    let ordinary = b"\x89PNG\r\nnext line";
+    assert_eq!(
+        decode_bytes_with_fallback(ordinary, StreamEncoding::Auto, true, GB18030),
+        "塒NG\r\nnext line"
+    );
+    // Include the class minor/major version. The bare magic is valid GB18030 text.
+    let class = b"\xca\xfe\xba\xbe\0\0\0\x3dDATA";
+    assert_eq!(
+        decode_bytes_with_fallback(class, StreamEncoding::Auto, true, GB18030),
+        String::from_utf8_lossy(class)
+    );
+    let raw = b"\x89PAYLOAD\0\0\x01";
+    let auto = decode_bytes_with_fallback(raw, StreamEncoding::Auto, true, GB18030);
+    assert_eq!(auto, "\u{fffd}PAYLOAD\0\0\x01");
+    assert_eq!(
+        bytes_through_text_with_fallback(
+            raw,
+            &auto,
+            "\u{fffd}P".len(),
+            true,
+            StreamEncoding::Auto,
+            GB18030
+        ),
+        2
+    );
+    assert_eq!(
+        decode_bytes_with_fallback(raw, StreamEncoding::Gb18030, true, GB18030),
+        "塒AYLOAD\0\0\x01"
+    );
+    let names = "中文\0目录🚀\0";
+    let bytes = GB18030.encode(names).0;
+    assert_eq!(
+        decode_bytes_with_fallback(&bytes, StreamEncoding::Auto, true, GB18030),
+        names
+    );
+}
+
+#[test]
+fn auto_magic_preserves_gb18030_text_and_short_magic_collisions() {
+    for raw in [
+        b"GIF89a \xd6\xd0\n".as_slice(),
+        b"%PDF-1.7 \xd6\xd0\n",
+        b"\x1f\x8bDATA",
+        b"\xca\xfe\xba\xbeDATA",
+        b"\xfe\xed\xfa\xce",
+    ] {
+        let (expected, errors) = GB18030.decode_without_bom_handling(raw);
+        assert!(!errors);
+        assert_eq!(
+            decode_bytes_with_fallback(raw, StreamEncoding::Auto, true, GB18030),
+            expected,
+            "{raw:?}"
+        );
+    }
 }
 
 #[test]

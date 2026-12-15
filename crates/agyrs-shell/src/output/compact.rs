@@ -3,11 +3,13 @@
 
 use super::ansi::strip_ansi;
 use super::channel::OutputChannel;
-use super::encoding::{StreamEncoding, decode_bytes};
+use super::encoding::{StreamEncoding, complete_utf8_end, decode_bytes_with_fallback};
+use super::line_scan::RawReader;
 use super::log_lines_fast::DecodedLine;
 use super::sanitize::{detect_binary_decoded_text, format_binary_placeholder};
 use crate::shared::limits::{MAX_PATTERN_LENGTH, OUTPUT_CAP_BYTES};
 use crate::shared::preview::{clip_json_utf8_bytes, json_content_len};
+use encoding_rs::Encoding;
 use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -160,33 +162,217 @@ pub(super) fn capture_stream(
     } else {
         cap
     };
+    let enc = ch.read_encoding(encoding_override);
+    decode_capture(
+        ch,
+        (limit, MAX_COMPACT_TAIL_BYTES),
+        enc,
+        None,
+        enc.fallback_encoding(),
+    )
+}
+
+type PreviewDecoder = fn(&[u8], bool, bool) -> String;
+
+/// A BOM applies to both fragments. Default verification uses the same Shell
+/// decoding policy as retained logs, including mixed UTF-8 and legacy lines.
+pub(crate) fn capture_verify_preview(
+    ch: &OutputChannel,
+    limits: (usize, usize),
+    custom: Option<PreviewDecoder>,
+) -> (String, bool) {
+    let enc = ch.encoding();
+    let capture = decode_capture(ch, limits, enc, custom, enc.fallback_encoding());
+    (capture.text, capture.gap.is_some())
+}
+
+fn decode_capture(
+    ch: &OutputChannel,
+    (head_cap, tail_cap): (usize, usize),
+    enc: StreamEncoding,
+    custom: Option<PreviewDecoder>,
+    fallback: &'static Encoding,
+) -> CapturedStream {
+    let custom = custom.filter(|_| !enc.is_utf16());
+    let decode = |bytes: &[u8], trim_start, trim_end| match custom {
+        Some(decode) => decode(bytes, trim_start, trim_end),
+        None => decode_bytes_with_fallback(bytes, enc, !trim_start, fallback),
+    };
+    let mut reader = RawReader::new(ch);
     let mut head = Vec::new();
-    crate::output::RawReader::new(ch).read_into(0, limit, &mut head);
-    let enc = encoding_override.unwrap_or_else(|| ch.encoding());
+    reader.read_into(0, head_cap, &mut head);
     if ch.total_bytes() <= head.len() as u64 {
         return CapturedStream {
-            text: decode_bytes(&head, enc, true),
+            text: decode(&head, false, false),
             gap: None,
         };
     }
-    let (start, tail) = ch.tail_raw_with_offset(MAX_COMPACT_TAIL_BYTES);
+    let (offset, raw_tail) = ch.tail_raw_with_offset(tail_cap + 3);
+    let (before, tail) = raw_tail.split_at(raw_tail.len().saturating_sub(tail_cap));
+    let start = offset + before.len() as u64;
     if start <= head.len() as u64 {
         let overlap = head.len() - start as usize;
         head.extend_from_slice(&tail[overlap..]);
         return CapturedStream {
-            text: decode_bytes(&head, enc, true),
+            text: decode(&head, false, false),
             gap: None,
         };
     }
-    let skipped = start - head.len() as u64;
-    let head_txt = decode_bytes(&head, enc, true);
-    let skip_tail_byte =
-        usize::from(enc == StreamEncoding::Utf16Le && start % 2 == 1 && !tail.is_empty());
-    let tail_txt = decode_bytes(&tail[skip_tail_byte..], enc, false);
+    let mut tail_skip = 0;
+    if enc.is_utf16() {
+        head.truncate(super::encoding::complete_utf16_end(&head, enc));
+        tail_skip = (start % 2) as usize;
+        if let Some(pair) = tail.get(tail_skip..tail_skip + 2)
+            && (0xdc..=0xdf).contains(&pair[enc.high_byte()])
+        {
+            tail_skip += 2;
+        }
+        tail_skip = tail_skip.min(tail.len());
+    } else if enc == StreamEncoding::Gb18030 && custom.is_none() {
+        head.truncate(gb18030_head_end(&head));
+        tail_skip = gb18030_tail_skip(before, tail, start, &mut reader);
+    } else if enc == StreamEncoding::Auto && custom.is_none() {
+        head.truncate(utf8_head_end(&head, &mut reader, fallback));
+        tail_skip = utf8_tail_skip(before, tail, start, &mut reader, fallback);
+    }
+    let skipped = start + tail_skip as u64 - head.len() as u64;
+    let head_txt = decode(&head, false, true);
+    let tail_txt = decode(&tail[tail_skip..], true, false);
     CapturedStream {
         text: format!("{head_txt}\n...[truncated {skipped} bytes]...\n{tail_txt}"),
-        gap: Some(head.len() as u64..start + skip_tail_byte as u64),
+        gap: Some(head.len() as u64..start + tail_skip as u64),
     }
+}
+
+/// Check the actual scalar crossing a cut when the adjacent bytes are still
+/// available. A complete legacy character can also look like partial UTF-8.
+fn utf8_head_end(head: &[u8], reader: &mut RawReader<'_>, fallback: &'static Encoding) -> usize {
+    let end = complete_utf8_end(head);
+    if end == head.len() {
+        return end;
+    }
+    let line = head[..end]
+        .rsplit(|&b| b == b'\n')
+        .next()
+        .unwrap_or_default();
+    if std::str::from_utf8(line).is_err() {
+        return head.len();
+    }
+    let mut probe = [0; 4];
+    let n = reader.read_slice(end as u64, &mut probe);
+    if let Err(err) = std::str::from_utf8(&probe[..n])
+        && err.valid_up_to() == 0
+        && (err.error_len().is_some() || prefer_legacy(line, &head[end..], fallback))
+    {
+        return head.len();
+    }
+    end
+}
+
+fn utf8_tail_skip(
+    before: &[u8],
+    tail: &[u8],
+    start: u64,
+    reader: &mut RawReader<'_>,
+    fallback: &'static Encoding,
+) -> usize {
+    let skip = tail
+        .iter()
+        .take(3)
+        .take_while(|&&b| b & 0xc0 == 0x80)
+        .count();
+    if skip == 0 {
+        return 0;
+    }
+    let line = tail.split(|&b| b == b'\n').next().unwrap_or_default();
+    if std::str::from_utf8(&line[skip..]).is_err() {
+        return 0;
+    }
+    // A full tail ring may have lost its lookbehind. The spill can still have it.
+    let mut probe = [0; 3];
+    let n = start.min(3) as usize;
+    let prefix = if before.len() < n && reader.read_slice(start - n as u64, &mut probe[..n]) == n {
+        &probe[..n]
+    } else {
+        before
+    };
+    let lead = &prefix[complete_utf8_end(prefix)..];
+    if lead.is_empty() && prefix.len() < n {
+        if prefer_legacy(&line[skip..], line, fallback) {
+            return 0;
+        }
+    } else if std::str::from_utf8(&[lead, &tail[..skip]].concat()).is_err() {
+        return 0;
+    }
+    skip
+}
+
+// With no adjacent bytes or multibyte UTF-8 evidence, keep a valid legacy line.
+fn prefer_legacy(rest: &[u8], raw: &[u8], fallback: &'static Encoding) -> bool {
+    rest.is_ascii()
+        && fallback
+            .decode_without_bom_handling_and_without_replacement(raw)
+            .is_some()
+}
+
+fn gb18030_head_end(head: &[u8]) -> usize {
+    let line_start = head.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let mut pos = line_start;
+    while pos < head.len() {
+        let w = super::encoding::gb_char_width(head, pos);
+        if w == 0 {
+            break;
+        }
+        pos += w;
+    }
+    pos
+}
+
+fn gb18030_tail_skip(before: &[u8], tail: &[u8], start: u64, reader: &mut RawReader<'_>) -> usize {
+    if tail.is_empty() {
+        return 0;
+    }
+    let lookback = start.min(crate::shared::limits::OUTPUT_CAP_BYTES as u64) as usize;
+    let mut prefix = Vec::new();
+    let mut anchored = false;
+    let mut anchor_slice: &[u8] = before;
+    if let Some(lf) = before.iter().rposition(|&b| b == b'\n') {
+        anchor_slice = &before[lf + 1..];
+        anchored = true;
+    } else if start == before.len() as u64 {
+        anchored = true;
+    } else if lookback > before.len() {
+        let scan_start = start - lookback as u64;
+        reader.read_into(scan_start, lookback, &mut prefix);
+        if prefix.len() == lookback {
+            if let Some(lf) = prefix.iter().rposition(|&b| b == b'\n') {
+                anchor_slice = &prefix[lf + 1..];
+                anchored = true;
+            } else if scan_start == 0 {
+                anchor_slice = &prefix;
+                anchored = true;
+            }
+        }
+    }
+    if anchored {
+        let tail_line = tail.split(|&b| b == b'\n').next().unwrap_or(tail);
+        let seek = anchor_slice.len();
+        let mut combined = Vec::with_capacity(seek + tail_line.len());
+        combined.extend_from_slice(anchor_slice);
+        combined.extend_from_slice(tail_line);
+        let mut pos = 0;
+        while pos < seek {
+            let w = super::encoding::gb_char_width(&combined, pos);
+            if w == 0 {
+                break;
+            }
+            pos += w;
+        }
+        return pos.saturating_sub(seek).min(tail.len());
+    }
+    tail.iter()
+        .position(|&b| b == b'\n')
+        .map_or(0, |lf| (lf + 1).min(tail.len()))
 }
 
 pub(super) fn capture_stream_pair(
@@ -436,75 +622,5 @@ impl TailSelectionSnapshot {
 }
 
 #[cfg(test)]
-mod compact_capture_tests {
-    use super::*;
-    use crate::output::ChannelConfig;
-
-    #[test]
-    fn compact_and_digest_disclose_only_actual_gaps() {
-        struct Compactor;
-        impl BuildOutputCompactor for Compactor {
-            fn compact(&self, _input: &CompactCommandInput<'_>) -> Option<String> {
-                Some("test summary".to_string())
-            }
-        }
-        let ch = OutputChannel::with_config(ChannelConfig {
-            memory_cap: 16,
-            tail_capacity: 8,
-            spill_cap: 16,
-            ..ChannelConfig::default()
-        });
-        let empty = OutputChannel::with_config(ChannelConfig::default());
-        let digest_args = super::super::DigestChannelsArgs {
-            stdout: &ch,
-            stderr: &empty,
-            include_stdout: true,
-            include_stderr: true,
-            merge_stderr: false,
-            screen_budget: Some(1200),
-            encoding: None,
-            strip_ansi: false,
-        };
-        assert!(super::super::digest_channels_to_budget(&digest_args, str::len).is_none());
-        assert!(capture_channel_for_compact(&empty).is_empty());
-        ch.push(&[b'x'; 128]);
-        ch.finish();
-        let args = CompactChannelsArgs {
-            stdout: &ch,
-            stderr: &empty,
-            merge_stderr: false,
-            include_stdout: true,
-            include_stderr: true,
-            exit_code: Some(0),
-            timed_out: false,
-            cwd: Path::new("."),
-            compactor: &Compactor,
-            screen_budget: Some(1200),
-            encoding: None,
-        };
-        let summary = compact_channels_to_budget(&args, str::len).unwrap();
-        let digest = super::super::digest_channels_to_budget(&digest_args, str::len).unwrap();
-        for result in [summary, digest] {
-            assert!(
-                result.starts_with("[stdout bytes 16..120 not scanned]\n"),
-                "{result}"
-            );
-        }
-        ch.remove_spill_file();
-    }
-    #[test]
-    fn bounded_spill_capture_retains_middle_diagnostic() {
-        let ch = OutputChannel::with_config(ChannelConfig::default());
-        ch.push(&vec![b'x'; 600 * 1024]);
-        ch.push(b"\nerror: middle diagnostic\n");
-        ch.push(&vec![b'x'; 128 * 1024]);
-        ch.finish();
-        let text = capture_channel_for_compact(&ch);
-        assert!(
-            text.contains("error: middle diagnostic"),
-            "middle lost in capture"
-        );
-        assert!(!text.contains("...[truncated"));
-        ch.remove_spill_file();
-    }
-}
+#[path = "compact_tests.rs"]
+mod compact_capture_tests;

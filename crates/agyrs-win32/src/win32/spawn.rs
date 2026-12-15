@@ -346,6 +346,12 @@ enum CmdLineMode<'a> {
 }
 
 impl SpawnSpec {
+    /// Check literal argv against the same quoting and UTF-16 limit as Win32Args.
+    /// Batch shims have their own cmd.exe command line and a separate limit.
+    pub fn win32_command_line_fits(program: &str, args: &[String]) -> bool {
+        super::cmd_batch::win32_command_line_fits(program, args)
+    }
+
     /// Request a private hidden console only when the caller can send `CTRL_BREAK_EVENT`.
     /// Job membership and redirected standard handles are independent of console allocation.
     pub fn spawn(&self, private_console: bool) -> io::Result<SpawnedProcess> {
@@ -482,11 +488,7 @@ fn spawn_process_inner(
         (Some(read_end), Some(write_end))
     };
 
-    let job = if spec.use_job {
-        Some(CommandJob::create()?)
-    } else {
-        None
-    };
+    let mut job = spec.use_job.then(CommandJob::create).transpose()?;
 
     // Hold SPAWN_INHERIT_LOCK while child stdio handles are inheritable through CreateProcessW
     // and drop all child-side handles before unlocking so concurrent spawns never leak pipes.
@@ -652,6 +654,9 @@ fn spawn_process_inner(
         cleanup.armed = false;
     }
 
+    if private_console && let Some(job) = &mut job {
+        job.note_console_start(pid);
+    }
     drop(thread_handle);
 
     Ok(SpawnedProcess {

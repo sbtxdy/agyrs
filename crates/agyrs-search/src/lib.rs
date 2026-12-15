@@ -15,9 +15,9 @@ pub use crate::parse::json::QUERY_KEYS;
 #[cfg(test)]
 pub(crate) use crate::parse::{BatchSearchRequest, SearchQuery};
 pub use crate::parse::{
-    DEFAULT_MAX_RESULTS, EnclosingRole, GlobKind, MAX_CONTEXT_LINES, MAX_MAX_DEPTH,
-    MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS, MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS,
-    MIN_MAX_RESULTS, OutputMode, SearchQueryType, SortBy,
+    DEFAULT_FUZZY_MAX_RESULTS, DEFAULT_MAX_RESULTS, EnclosingRole, GlobKind, MAX_CONTEXT_LINES,
+    MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS, MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH,
+    MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS, OutputMode, SearchQueryType, SortBy,
 };
 #[cfg(test)]
 pub(crate) use crate::runner::run_batch_search_request;

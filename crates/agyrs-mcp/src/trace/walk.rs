@@ -1,5 +1,6 @@
 use super::{Graph, Instant, LspManager, Request, ToolOutput, label};
 use crate::lsp_tools::read_text_for_lsp;
+use agyrs_analyze::trace::Edge;
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::rev::content_rev;
@@ -15,6 +16,7 @@ struct Step {
     source: usize,
     target: usize,
     line: Option<usize>,
+    via_closure: bool,
     depth: usize,
 }
 
@@ -29,8 +31,13 @@ impl Step {
             Some(line) => format!("[static] L{line}"),
             None => "[semantic]".into(),
         };
+        let deferred = if self.via_closure {
+            " [via_closure]"
+        } else {
+            ""
+        };
         format!(
-            "{} {evidence} {} -> {}{suffix}",
+            "{} {evidence}{deferred} {} -> {}{suffix}",
             self.depth,
             label(graph, from),
             label(graph, to)
@@ -76,8 +83,9 @@ impl<'graph> Evidence<'graph> {
         }
         let mut issues = BTreeSet::new();
         if graph.partial {
-            issues
-                .insert("workspace scan incomplete (anonymous bodies, read, syntax or size limit)");
+            issues.insert(
+                "workspace scan incomplete (unowned callbacks, read, syntax or size limit)",
+            );
         }
         if request.reverse {
             issues.extend(&graph.reverse_issues);
@@ -166,6 +174,24 @@ impl<'graph> Evidence<'graph> {
     }
 }
 
+/// Call Hierarchy identifies targets, while the AST distinguishes direct and
+/// deferred call sites. Keep each observed kind once, in direct-first order.
+fn semantic_edges(targets: &BTreeSet<usize>, edges: &[Edge]) -> BTreeSet<(usize, bool)> {
+    let mut confirmed = BTreeSet::new();
+    if targets.is_empty() {
+        return confirmed;
+    }
+    let mut unmatched = targets.clone();
+    for edge in edges {
+        if targets.contains(&edge.target) {
+            confirmed.insert((edge.target, edge.via_closure));
+            unmatched.remove(&edge.target);
+        }
+    }
+    confirmed.extend(unmatched.into_iter().map(|target| (target, false)));
+    confirmed
+}
+
 fn ancestor(parents: &HashMap<usize, Step>, mut node: usize, target: usize) -> bool {
     loop {
         if node == target {
@@ -178,6 +204,109 @@ fn ancestor(parents: &HashMap<usize, Step>, mut node: usize, target: usize) -> b
     }
 }
 
+/// Expand one complete BFS layer at a time. The first intersection of the
+/// two visited sets is a shortest path. Both frontiers spend the same budget.
+fn static_path(
+    graph: &Graph,
+    request: &Request,
+    start: usize,
+    end: usize,
+    visited: &mut HashSet<usize>,
+    parents: &mut HashMap<usize, Step>,
+    issues: &mut BTreeSet<&'static str>,
+) {
+    if start == end {
+        return;
+    }
+    let mut left = vec![start];
+    let mut right = vec![end];
+    let mut reached = HashSet::from([end]);
+    let mut successors = HashMap::<usize, Step>::new();
+    let mut examined = 0;
+    for level in 0..request.depth {
+        if left.is_empty() || right.is_empty() {
+            return;
+        }
+        // The shared max_results budget charges edges. A single popular target
+        // can have more incoming edges than the entire forward layer.
+        let outgoing: usize = left
+            .iter()
+            .map(|&id| graph.functions[id].outgoing.len())
+            .sum();
+        let incoming: usize = right
+            .iter()
+            .map(|&id| graph.functions[id].incoming.len())
+            .sum();
+        let reverse = incoming < outgoing || (incoming == outgoing && level % 2 == 1);
+        let frontier = if reverse { &mut right } else { &mut left };
+        for current in std::mem::take(frontier) {
+            if Instant::now() >= request.deadline {
+                issues.insert("trace timed out");
+                return;
+            }
+            let node = &graph.functions[current];
+            let edges = if reverse {
+                &node.incoming
+            } else {
+                issues.extend(&node.issues);
+                &node.outgoing
+            };
+            for edge in edges {
+                if examined == request.limit {
+                    issues.insert("max_results reached");
+                    return;
+                }
+                examined += 1;
+                let next = edge.target;
+                let (source, target) = if reverse {
+                    (next, current)
+                } else {
+                    (current, next)
+                };
+                let step = Step {
+                    source,
+                    target,
+                    line: Some(edge.line),
+                    via_closure: edge.via_closure,
+                    depth: level + 1,
+                };
+                if reverse {
+                    if !reached.insert(next) {
+                        continue;
+                    }
+                    successors.insert(next, step);
+                } else {
+                    if !visited.insert(next) {
+                        continue;
+                    }
+                    parents.insert(next, step);
+                }
+                if visited.contains(&next) && reached.contains(&next) {
+                    let mut cursor = next;
+                    while let Some(&step) = successors.get(&cursor) {
+                        // Only the chosen reverse suffix contributes caller issues.
+                        issues.extend(&graph.functions[step.source].issues);
+                        parents.insert(step.target, step);
+                        visited.insert(step.target);
+                        cursor = step.target;
+                    }
+                    return;
+                }
+                frontier.push(next);
+            }
+        }
+        if reverse && right.is_empty() {
+            issues.extend(&graph.reverse_issues);
+            for &caller in &left {
+                issues.extend(&graph.functions[caller].issues);
+            }
+        }
+    }
+    if !left.is_empty() && !right.is_empty() {
+        issues.insert("max_depth reached");
+    }
+}
+
 pub(super) async fn trace(
     graph: &Graph,
     request: &Request,
@@ -185,12 +314,28 @@ pub(super) async fn trace(
     target: Option<usize>,
     manager: &LspManager,
 ) -> Result<ToolOutput, String> {
+    let started = Instant::now();
     let mut evidence = Evidence::new(graph, request);
-    let mut queue = VecDeque::from([(start, 0)]);
+    let mut queue = VecDeque::new();
     let mut visited = HashSet::from([start]);
     let mut parents = HashMap::new();
     let mut lines = Vec::new();
     let mut examined = 0;
+    if !request.semantic
+        && let Some(end) = target
+    {
+        static_path(
+            graph,
+            request,
+            start,
+            end,
+            &mut visited,
+            &mut parents,
+            &mut evidence.issues,
+        );
+    } else {
+        queue.push_back((start, 0));
+    }
     'walk: while let Some((current, depth)) = queue.pop_front() {
         if target == Some(current) {
             break;
@@ -206,7 +351,10 @@ pub(super) async fn trace(
             &node.outgoing
         };
         if depth == request.depth {
-            if !edges.is_empty() || !node.issues.is_empty() || request.semantic {
+            if !edges.is_empty()
+                || (!request.reverse && !node.issues.is_empty())
+                || request.semantic
+            {
                 evidence.issues.insert("max_depth reached");
             }
             continue;
@@ -218,10 +366,10 @@ pub(super) async fn trace(
         let static_edges = edges
             .iter()
             .filter(|edge| !semantic.contains(&edge.target))
-            .map(|edge| (edge.target, Some(edge.line)));
-        for (next, line) in semantic
-            .iter()
-            .map(|target| (*target, None))
+            .map(|edge| (edge.target, Some(edge.line), edge.via_closure));
+        for (next, line, via_closure) in semantic_edges(&semantic, edges)
+            .into_iter()
+            .map(|(target, via_closure)| (target, None, via_closure))
             .chain(static_edges)
         {
             if examined == request.limit {
@@ -234,6 +382,7 @@ pub(super) async fn trace(
                 target: next,
                 depth: depth + 1,
                 line,
+                via_closure,
             };
             let suffix = if visited.insert(next) {
                 parents.insert(next, step);
@@ -255,11 +404,15 @@ pub(super) async fn trace(
         Some(end) => {
             if visited.contains(&end) {
                 let mut cursor = end;
+                let mut path = Vec::new();
                 while let Some(step) = parents.get(&cursor) {
-                    lines.push(step.render(graph, false, ""));
+                    path.push(*step);
                     cursor = step.source;
                 }
-                lines.reverse();
+                for (offset, mut step) in path.into_iter().rev().enumerate() {
+                    step.depth = offset + 1;
+                    lines.push(step.render(graph, false, ""));
+                }
                 if end == start {
                     lines.push("Same function (zero hops).".into());
                 }
@@ -290,18 +443,13 @@ pub(super) async fn trace(
         text.push_str("\n[partial] ");
         text.push_str(&evidence.issues.into_iter().collect::<Vec<_>>().join("; "));
     }
+    let render_ms = started.elapsed().as_millis() as u64;
     let sources: BTreeSet<_> = visited
         .into_iter()
         .chain(target)
         .map(|index| graph.functions[index].file)
         .collect();
-    let revisions: Vec<_> = sources
-        .into_iter()
-        .map(|index| {
-            let file = &graph.sources[index];
-            (file.path.clone(), file.revision.clone())
-        })
-        .collect();
+    let revisions = graph.revisions_for(&sources);
     let fresh = spawn_rayon(move || {
         revisions.into_iter().all(|(path, revision)| {
             canonicalize_best_effort(&path) == path
@@ -313,6 +461,10 @@ pub(super) async fn trace(
         return Err("[partial] Source changed while tracing calls; retry.".into());
     }
     let mut out = ToolOutput::ok(text);
-    out.structured_content = Some(json!({"complete":complete}));
+    let times = &graph.timings;
+    out.structured_content = Some(json!({"complete":complete, "timings": {
+        "walk_ms": times.walk_ms, "parse_ms": times.parse_ms, "resolve_ms": times.resolve_ms,
+        "link_ms": times.link_ms, "render_ms":render_ms,
+    }}));
     Ok(out)
 }

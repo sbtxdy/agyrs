@@ -5,7 +5,9 @@ mod revalidate;
 use super::FileChangeStamp;
 use super::SearchContentScope;
 use super::ast_cache::FileFingerprint;
-use super::catalog::{LoadedFileContent, read_and_decode_for_index, walk_workspace_catalog};
+use super::catalog::{
+    LoadedFileContent, directory_mtime, read_and_decode_for_index, walk_workspace_catalog,
+};
 use super::disk_cache::{self, DiskCacheEntry, DiskCacheWriteEntry};
 use super::repo::{IndexedDecodeKind, IndexedFile, RepoHandle, is_manifest_rel_path};
 use super::repo_watch::ForcedRehash;
@@ -310,7 +312,16 @@ impl RepoHandle {
             &self.root,
         ));
         self.dirty.lock().directory_overrides = Arc::clone(&overrides);
+        let root_mtime_ns = directory_mtime(&self.root).unwrap_or_default();
         let mut walked = walk_workspace_catalog(&self.root, in_git_repo, overrides);
+        let walked_directories = std::iter::once((self.root.clone(), root_mtime_ns))
+            .chain(
+                walked
+                    .dirs
+                    .iter()
+                    .map(|dir| (dir.abs_path.clone(), dir.mtime_ns)),
+            )
+            .collect();
 
         // Phase 1: read-only snapshot (cloning lightweight metadata & `Arc<str>` handles only).
         let (
@@ -707,6 +718,7 @@ impl RepoHandle {
             state.disk_cache_exclusions = excluded;
             state.files = new_files;
             state.dirs = walked.dirs;
+            state.walked_directories = walked_directories;
             #[cfg(windows)]
             {
                 state.folded_dirs = folded_dirs;

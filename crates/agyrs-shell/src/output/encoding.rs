@@ -1,8 +1,10 @@
 //! Process output decoding: UTF-8 fast path, Windows ANSI code page fallback,
-//! explicit UTF-16LE / GB18030 support, and character-boundary helpers.
+//! BOM-aware UTF-16, GB18030 and character-boundary helpers.
 
+use super::sanitize::detect_binary_fragment;
 use crate::shared::settings::configured_output_encoding;
-use encoding_rs::{Encoding, GB18030, UTF_8, UTF_16LE};
+use agyrs_core::encoding::{Utf16BomKind, binary_magic_prefixes, detect_utf16_bom};
+use encoding_rs::{Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -14,14 +16,56 @@ pub enum StreamEncoding {
     Auto,
     #[serde(rename = "utf-16le")]
     Utf16Le,
+    /// Resolved from an auto stream's BOM only. Never accepted as a wire option.
+    #[serde(skip)]
+    Utf16Be,
     Gb18030,
 }
 
 impl StreamEncoding {
+    pub(super) fn resolve_bom(self, prefix: &[u8]) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+        match detect_utf16_bom(prefix) {
+            Some(Utf16BomKind::Le) => Self::Utf16Le,
+            Some(Utf16BomKind::Be) => Self::Utf16Be,
+            None => self,
+        }
+    }
+
+    pub(crate) const fn is_utf16(self) -> bool {
+        matches!(self, Self::Utf16Le | Self::Utf16Be)
+    }
+
+    /// Index of the high byte within a UTF-16 code unit.
+    pub(super) fn high_byte(self) -> usize {
+        usize::from(self == Self::Utf16Le)
+    }
+
+    /// Auto still tries UTF-8 first. This decoder is only used for invalid input.
+    pub(crate) fn fallback_encoding(self) -> &'static Encoding {
+        match self {
+            Self::Auto => legacy_fallback_encoding(),
+            Self::Gb18030 => GB18030,
+            Self::Utf16Le => UTF_16LE,
+            Self::Utf16Be => UTF_16BE,
+        }
+    }
+
+    pub(crate) fn has_utf16_bom(self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Utf16Le => bytes.starts_with(&[0xff, 0xfe]),
+            Self::Utf16Be => bytes.starts_with(&[0xfe, 0xff]),
+            _ => false,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Auto => "auto",
             Self::Utf16Le => "utf-16le",
+            Self::Utf16Be => "utf-16be",
             Self::Gb18030 => "gb18030",
         }
     }
@@ -89,6 +133,7 @@ pub fn resolve_fallback_encoding_with_console(
     console_output_cp: u32,
     ansi_code_page: u32,
     oem_code_page: u32,
+    chinese_locale_cp: impl FnOnce() -> Option<u32>,
 ) -> &'static Encoding {
     let trimmed = configured.trim();
     if !trimmed.is_empty()
@@ -113,6 +158,15 @@ pub fn resolve_fallback_encoding_with_console(
         return Encoding::for_label(windows_fallback_encoding(oem_code_page).as_bytes())
             .unwrap_or(UTF_8);
     }
+    // UTF-8 Beta can replace both legacy code pages with 65001. Use the system
+    // locale, independent of the shell's LANG and of any bytes seen so far.
+    if ansi_code_page == 65001
+        && oem_code_page == 65001
+        && matches!(console_output_cp, 0 | 65001)
+        && let Some(cp) = chinese_locale_cp()
+    {
+        return Encoding::for_label(windows_fallback_encoding(cp).as_bytes()).unwrap_or(UTF_8);
+    }
     UTF_8
 }
 
@@ -128,14 +182,20 @@ pub fn resolve_fallback_encoding_with_oem(
     ansi_code_page: u32,
     oem_code_page: u32,
 ) -> &'static Encoding {
-    resolve_fallback_encoding_with_console(configured, 0, ansi_code_page, oem_code_page)
+    resolve_fallback_encoding_with_console(configured, 0, ansi_code_page, oem_code_page, || None)
 }
 
 /// Resolve the effective legacy fallback encoding for the current process.
 pub fn legacy_fallback_encoding() -> &'static Encoding {
     let configured = configured_output_encoding();
     let cps = crate::win32::system_code_pages();
-    resolve_fallback_encoding_with_console(&configured, cps.console_output, cps.ansi, cps.oem)
+    resolve_fallback_encoding_with_console(
+        &configured,
+        cps.console_output,
+        cps.ansi,
+        cps.oem,
+        crate::win32::chinese_system_locale_code_page,
+    )
 }
 
 /// Canonical lowercase name of the process's active legacy fallback encoding.
@@ -157,35 +217,78 @@ pub fn is_single_byte_encoding(enc: &'static Encoding) -> bool {
         || name == "x-mac-cyrillic"
 }
 
+// Only a multibyte lead followed by a printable ASCII trail can hide the
+// start of an ASCII marker. Two or four magic bytes can be ordinary GB text.
+fn ascii_trail_signatures() -> impl Iterator<Item = &'static [u8]> {
+    binary_magic_prefixes().filter(|magic| {
+        magic.len() > 4 && gb_char_width(magic, 0) == 2 && magic[1].is_ascii_graphic()
+    })
+}
+
+/// Hold a partial signature at a line start, including any embedded newlines.
+/// Bytes before it can be emitted immediately, even in the same write.
+pub(super) fn auto_prefix_end(bytes: &[u8], anchored: bool) -> usize {
+    for magic in ascii_trail_signatures() {
+        let earliest = bytes.len().saturating_sub(magic.len() - 1);
+        for start in earliest..bytes.len() {
+            let line_start = if start == 0 {
+                anchored
+            } else {
+                bytes[start - 1] == b'\n'
+            };
+            if line_start && magic.starts_with(&bytes[start..]) {
+                return start;
+            }
+        }
+    }
+    bytes.len()
+}
+
+/// Look past a newline only for a fixed signature anchored on this line.
+pub(super) fn auto_line_fallback(
+    source: &[u8],
+    line_len: usize,
+    fallback: &'static Encoding,
+) -> &'static Encoding {
+    let line = &source[..line_len];
+    if fallback == UTF_8 || is_single_byte_encoding(fallback) || line.is_ascii() {
+        return fallback;
+    }
+    if ascii_trail_signatures().any(|magic| source.starts_with(magic))
+        || detect_binary_fragment(line, StreamEncoding::Auto).is_some()
+    {
+        UTF_8
+    } else {
+        fallback
+    }
+}
+
 pub fn starts_with_utf8_bom(bytes: &[u8]) -> bool {
     bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF
 }
 
-pub fn starts_with_utf16_bom(bytes: &[u8]) -> bool {
-    bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE
-}
-
-/// Byte length of the complete UTF-16LE prefix of `bytes` (excludes a trailing odd byte or lone high surrogate).
-pub fn complete_utf16_end(bytes: &[u8]) -> usize {
+/// Exclude a partial final code unit or high surrogate from a live UTF-16 window.
+pub fn complete_utf16_end(bytes: &[u8], encoding: StreamEncoding) -> usize {
     let even = bytes.len() - (bytes.len() % 2);
-    if even >= 2 && (0xD8..=0xDB).contains(&bytes[even - 1]) {
+    if even >= 2 && (0xD8..=0xDB).contains(&bytes[even - 2 + encoding.high_byte()]) {
         even - 2
     } else {
         even
     }
 }
 
-/// Decode UTF-16LE bytes, stripping an opening `FF FE` BOM only when `is_stream_start` is true.
-pub fn decode_utf16(bytes: &[u8], is_stream_start: bool) -> String {
-    if bytes.is_empty() {
-        return String::new();
-    }
-    let slice = if is_stream_start && starts_with_utf16_bom(bytes) {
+/// Strip only a matching signature at the start of the stream.
+pub fn decode_utf16(bytes: &[u8], encoding: StreamEncoding, is_stream_start: bool) -> String {
+    let slice = if is_stream_start && encoding.has_utf16_bom(bytes) {
         &bytes[2..]
     } else {
         bytes
     };
-    UTF_16LE.decode_without_bom_handling(slice).0.into_owned()
+    encoding
+        .fallback_encoding()
+        .decode_without_bom_handling(slice)
+        .0
+        .into_owned()
 }
 
 /// Byte width of the GB18030 character at `bytes[i]`.
@@ -297,7 +400,12 @@ pub fn decode_legacy_fragment_with(
 
 /// Decode raw process output bytes using the configured `StreamEncoding` and the active process fallback.
 pub fn decode_bytes(bytes: &[u8], encoding: StreamEncoding, is_stream_start: bool) -> String {
-    decode_bytes_with_fallback(bytes, encoding, is_stream_start, legacy_fallback_encoding())
+    decode_bytes_with_fallback(
+        bytes,
+        encoding,
+        is_stream_start,
+        encoding.fallback_encoding(),
+    )
 }
 
 /// Decode raw process output bytes with an explicit legacy fallback encoding (used in tests and window reads).
@@ -310,17 +418,31 @@ pub fn decode_bytes_with_fallback(
     if bytes.is_empty() {
         return String::new();
     }
+    let encoding = if is_stream_start {
+        encoding.resolve_bom(bytes)
+    } else {
+        encoding
+    };
     match encoding {
-        StreamEncoding::Utf16Le => decode_utf16(bytes, is_stream_start),
+        StreamEncoding::Utf16Le | StreamEncoding::Utf16Be => {
+            decode_utf16(bytes, encoding, is_stream_start)
+        }
         StreamEncoding::Gb18030 => GB18030.decode_without_bom_handling(bytes).0.into_owned(),
-        StreamEncoding::Auto => decode_auto(bytes, is_stream_start, fallback),
+        StreamEncoding::Auto => {
+            let bytes = if is_stream_start && starts_with_utf8_bom(bytes) {
+                &bytes[3..]
+            } else {
+                bytes
+            };
+            decode_auto_lines(bytes, bytes.len(), fallback)
+        }
     }
 }
 
-fn decode_auto(bytes: &[u8], is_stream_start: bool, fallback: &'static Encoding) -> String {
-    if is_stream_start && starts_with_utf8_bom(bytes) {
-        return decode_auto(&bytes[3..], false, fallback);
-    }
+/// Only emit bytes through `end`. A window may supply additional lookahead to
+/// identify a header split across lines at the page boundary.
+pub(super) fn decode_auto_lines(source: &[u8], end: usize, fallback: &'static Encoding) -> String {
+    let bytes = &source[..end];
     // Fast path: strictly valid UTF-8.
     if let Ok(s) = std::str::from_utf8(bytes) {
         return s.to_string();
@@ -328,37 +450,31 @@ fn decode_auto(bytes: &[u8], is_stream_start: bool, fallback: &'static Encoding)
     if fallback == UTF_8 {
         return String::from_utf8_lossy(bytes).into_owned();
     }
-    // If any line has valid multi-byte UTF-8, split line-by-line so mixed UTF-8 + legacy
-    // output preserves both without cross-line corruption.
-    if bytes.contains(&b'\n') && has_valid_multibyte_utf8_line(bytes) {
-        return decode_auto_line_by_line(bytes, fallback);
+    if !bytes.contains(&b'\n') {
+        return auto_line_fallback(source, end, fallback)
+            .decode_without_bom_handling(bytes)
+            .0
+            .into_owned();
     }
-    // Try whole-chunk fallback decode: clean pure GB18030 / Windows-1252 stays on single-pass path.
-    let (decoded, had_errors) = fallback.decode_without_bom_handling(bytes);
-    if !had_errors {
-        return decoded.into_owned();
-    }
-    // Whole-chunk fallback had errors: if multi-line, recover per line so one damaged line
-    // cannot poison subsequent lines.
-    if bytes.contains(&b'\n') {
-        return decode_auto_line_by_line(bytes, fallback);
-    }
-    decoded.into_owned()
-}
-
-fn decode_auto_line_by_line(bytes: &[u8], fallback: &'static Encoding) -> String {
-    let mut out = String::with_capacity(bytes.len());
-    let mut first = true;
-    for line in bytes.split(|&b| b == b'\n') {
-        if !first {
-            out.push('\n');
+    let mut start = 0;
+    let lines = bytes.split_inclusive(|&b| b == b'\n').map(move |line| {
+        let decoder = auto_line_fallback(&source[start..], line.len(), fallback);
+        start += line.len();
+        (line, decoder)
+    });
+    // Preserve the single-pass legacy decoder when every line uses it.
+    if !has_valid_multibyte_utf8_line(bytes) && lines.clone().all(|(_, decoder)| decoder != UTF_8) {
+        let (decoded, had_errors) = fallback.decode_without_bom_handling(bytes);
+        if !had_errors {
+            return decoded.into_owned();
         }
-        first = false;
+    }
+    let mut out = String::with_capacity(bytes.len());
+    for (line, decoder) in lines {
         if let Ok(s) = std::str::from_utf8(line) {
             out.push_str(s);
         } else {
-            let (decoded, _) = fallback.decode_without_bom_handling(line);
-            out.push_str(&decoded);
+            out.push_str(&decoder.decode_without_bom_handling(line).0);
         }
     }
     out
@@ -420,10 +536,15 @@ pub fn bytes_through_text_with_fallback(
     while end < text.len() && !text.is_char_boundary(end) {
         end += 1;
     }
+    let encoding = if is_stream_start {
+        encoding.resolve_bom(raw)
+    } else {
+        encoding
+    };
     match encoding {
-        StreamEncoding::Utf16Le => {
+        StreamEncoding::Utf16Le | StreamEncoding::Utf16Be => {
             let utf16_units: usize = text[..end].chars().map(char::len_utf16).sum();
-            let bom = if is_stream_start && starts_with_utf16_bom(raw) {
+            let bom = if is_stream_start && encoding.has_utf16_bom(raw) {
                 2
             } else {
                 0

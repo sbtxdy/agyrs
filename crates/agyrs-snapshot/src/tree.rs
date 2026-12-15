@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Instant;
 
-const MAX_TOP_ENTRIES: usize = 32;
+pub(crate) const MAX_TOP_ENTRIES: usize = 32;
 const MAX_SUB_ENTRIES: usize = 10;
 const MAX_ENTRY_NAME_CHARS: usize = 28;
 
@@ -56,11 +56,29 @@ pub(crate) struct WorkspaceDirScan {
     pub(crate) subdir_files: HashMap<String, HashSet<String>>,
     pub(crate) subdir_entries: HashMap<String, Vec<TopEntry>>,
     pub(crate) unreadable_subdirs: HashSet<String>,
+    pub(crate) entry_errors: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct SubdirScan {
+    pub(crate) entries: Vec<TopEntry>,
+    files: HashSet<String>,
+    pub(crate) incomplete: bool,
 }
 
 impl WorkspaceDirScan {
     pub(crate) fn is_ready(&self) -> bool {
         matches!(self.status, RootScanStatus::Ready)
+    }
+
+    pub(crate) fn record_subdir(&mut self, name: String, result: Option<SubdirScan>) {
+        if let Some(subdir) = result {
+            self.entry_errors |= subdir.incomplete;
+            self.subdir_entries.insert(name.clone(), subdir.entries);
+            self.subdir_files.insert(name, subdir.files);
+        } else {
+            self.unreadable_subdirs.insert(name);
+        }
     }
 }
 
@@ -79,7 +97,7 @@ fn is_default_ignore_dir(name: &str) -> bool {
         .any(|d| d.eq_ignore_ascii_case(name))
 }
 
-fn is_collapse_dir(name: &str) -> bool {
+pub(crate) fn is_collapse_dir(name: &str) -> bool {
     SNAPSHOT_COLLAPSE_DIRS
         .iter()
         .any(|d| d.eq_ignore_ascii_case(name))
@@ -96,7 +114,7 @@ pub(crate) fn should_skip_top_entry(name: &str, is_dir: bool) -> bool {
         || (is_dir && (name.starts_with('.') || is_default_ignore_dir(name)))
 }
 
-fn is_ignored_subdir(name: &str) -> bool {
+pub(crate) fn is_ignored_subdir(name: &str) -> bool {
     if name.starts_with('.') || is_default_ignore_dir(name) {
         return true;
     }
@@ -235,8 +253,20 @@ pub(crate) fn scan_workspace_entries(workspace_dir: &Path, deadline: Instant) ->
     let mut top_files = Vec::new();
     let mut top_dirs = Vec::new();
     let mut top_rule_file_sizes = HashMap::new();
-    for entry in read_dir.flatten() {
+    let mut entry_errors = false;
+    for entry in read_dir {
+        if Instant::now() >= deadline {
+            return WorkspaceDirScan {
+                status: RootScanStatus::TimedOut,
+                ..Default::default()
+            };
+        }
+        let Ok(entry) = entry else {
+            entry_errors = true;
+            continue;
+        };
         let Ok(ft) = entry.file_type() else {
+            entry_errors = true;
             continue;
         };
         let is_dir = ft.is_dir();
@@ -248,7 +278,7 @@ pub(crate) fn scan_workspace_entries(workspace_dir: &Path, deadline: Instant) ->
         if is_file {
             if matches!(
                 name.to_ascii_lowercase().as_str(),
-                "agents.md" | "gemini.md"
+                "agents.md" | "agents.override.md" | "gemini.md"
             ) && let Ok(meta) = entry.metadata()
             {
                 top_rule_file_sizes.insert(name.clone(), meta.len());
@@ -273,6 +303,7 @@ pub(crate) fn scan_workspace_entries(workspace_dir: &Path, deadline: Instant) ->
         top_files,
         top_dirs,
         top_rule_file_sizes,
+        entry_errors,
         ..Default::default()
     }
 }
@@ -342,24 +373,15 @@ pub(crate) fn prefetch_subdirs_parallel(
             if Instant::now() >= deadline {
                 break;
             }
-            match read_subdir_once(workspace_dir, &name) {
-                Some((entries, files)) => {
-                    scan.subdir_entries.insert(name.clone(), entries);
-                    scan.subdir_files.insert(name, files);
-                }
-                None => {
-                    scan.unreadable_subdirs.insert(name);
-                }
-            }
+            let result = read_subdir_once(&workspace_dir.join(&name), deadline, None);
+            scan.record_subdir(name, result);
         }
         return;
     }
 
-    type SubdirEntries = (Vec<TopEntry>, HashSet<String>);
-
     let workers = unique.len().min(4);
     let next_idx = AtomicUsize::new(0);
-    let results: Vec<(String, Option<SubdirEntries>)> = std::thread::scope(|s| {
+    let results: Vec<(String, Option<SubdirScan>)> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let next_ref = &next_idx;
@@ -374,7 +396,8 @@ pub(crate) fn prefetch_subdirs_parallel(
                     let Some(name) = unique_ref.get(idx) else {
                         break;
                     };
-                    local.push((name.clone(), read_subdir_once(workspace_dir, name)));
+                    let result = read_subdir_once(&workspace_dir.join(name), deadline, None);
+                    local.push((name.clone(), result));
                 }
                 local
             }));
@@ -388,42 +411,45 @@ pub(crate) fn prefetch_subdirs_parallel(
         merged
     });
 
-    for (name, outcome) in results {
-        match outcome {
-            Some((entries, files)) => {
-                scan.subdir_entries.insert(name.clone(), entries);
-                scan.subdir_files.insert(name, files);
-            }
-            None => {
-                scan.unreadable_subdirs.insert(name);
-            }
-        }
+    for (name, result) in results {
+        scan.record_subdir(name, result);
     }
 }
 
 pub(crate) fn read_subdir_once(
-    workspace_dir: &Path,
-    dir_name: &str,
-) -> Option<(Vec<TopEntry>, HashSet<String>)> {
-    let read_dir = std::fs::read_dir(workspace_dir.join(dir_name)).ok()?;
-    let mut entries = Vec::new();
-    let mut files = HashSet::new();
-    for entry in read_dir.flatten() {
+    path: &Path,
+    deadline: Instant,
+    limit: Option<usize>,
+) -> Option<SubdirScan> {
+    if Instant::now() >= deadline {
+        return None;
+    }
+    let read_dir = std::fs::read_dir(path).ok()?;
+    let mut scan = SubdirScan::default();
+    for (index, entry) in read_dir.enumerate() {
+        if Some(index) == limit || Instant::now() >= deadline {
+            scan.incomplete = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            scan.incomplete = true;
+            continue;
+        };
         let Ok(ft) = entry.file_type() else {
+            scan.incomplete = true;
             continue;
         };
         let is_dir = ft.is_dir();
-        let is_file = ft.is_file();
-        if !is_dir && !is_file {
+        if !is_dir && !ft.is_file() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if is_file {
-            files.insert(name.clone());
+        if ft.is_file() {
+            scan.files.insert(name.clone());
         }
-        entries.push(TopEntry { name, is_dir });
+        scan.entries.push(TopEntry { name, is_dir });
     }
-    Some((entries, files))
+    Some(scan)
 }
 
 pub(crate) fn format_two_level_tree_from_scan(
@@ -473,7 +499,8 @@ pub(crate) fn format_two_level_tree_from_scan(
             } else if Instant::now() >= deadline {
                 build_child_tree_entry(&entry.name, None, root_ignore, max_sub_entries, true)
             } else {
-                let fresh = read_subdir_once(workspace_dir, &entry.name).map(|(e, _)| e);
+                let fresh = read_subdir_once(&workspace_dir.join(&entry.name), deadline, None)
+                    .map(|subdir| subdir.entries);
                 build_child_tree_entry(
                     &entry.name,
                     fresh.as_deref(),

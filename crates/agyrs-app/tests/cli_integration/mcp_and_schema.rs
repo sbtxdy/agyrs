@@ -1,5 +1,317 @@
 use super::*;
 
+const OUTPUT_ENV: &[&str] = &[
+    "AGYRS_HOST_PROFILE",
+    "AGYRS_OUTPUT_PROFILE",
+    "AGYRS_OUTPUT_DEDUP",
+    "AGYRS_READ_EXPAND",
+    "AGYRS_MAX_INLINE_BYTES",
+];
+
+#[test]
+fn schema_codex_host_and_qualified_names_follow_the_plugin_and_explicit_filters() {
+    let schema = |args: &[&str], settings: &[(&str, &str)]| {
+        let out = run_bin_with_env(args, None, None, settings, OUTPUT_ENV);
+        assert!(out.status.success(), "{args:?}: {}", stderr_str(&out));
+        serde_json::from_slice::<Value>(&out.stdout).expect("schema JSON")
+    };
+    let all = schema(
+        &["schema", "--host", "codex"],
+        &[("AGYRS_HOST_PROFILE", "generic")],
+    );
+    let tools = all["tools"].as_array().expect("tools");
+    assert_eq!(tools.len(), 19);
+    let tool = |name: &str| {
+        tools
+            .iter()
+            .find(|entry| entry["name"] == name)
+            .expect("tool")
+    };
+    assert_eq!(
+        tool("read_slices")["inputSchema"]["properties"]["max_chars"]["maximum"],
+        32768
+    );
+    assert_eq!(
+        tool("read_slices")["_meta"]["anthropic/maxResultSizeChars"],
+        32768
+    );
+    assert_eq!(
+        tool("analyze")["_meta"]["anthropic/maxResultSizeChars"],
+        16384
+    );
+    assert!(
+        tool("exec")["inputSchema"]["properties"]
+            .get("foreground_wait_ms")
+            .is_some()
+    );
+    assert_eq!(
+        schema(&["schema", "mcp__agyrs__job_wait"], &[]),
+        *tool("job_wait")
+    );
+    assert_eq!(
+        schema(
+            &["schema", "mcp__agyrs__inspect", "--host=codex", "--pretty"],
+            &[]
+        ),
+        *tool("inspect")
+    );
+    let filtered = schema(&["schema", "--host=codex", "--tools", "exec", "exec"], &[]);
+    assert!(
+        filtered["inputSchema"]["properties"]
+            .get("foreground_wait_ms")
+            .is_none()
+    );
+    let limited = schema(
+        &["schema", "--host", "codex", "read_slices"],
+        &[("AGYRS_MAX_INLINE_BYTES", "4096")],
+    );
+    assert_eq!(
+        limited["inputSchema"]["properties"]["max_chars"]["maximum"],
+        4096
+    );
+    let legacy = schema(
+        &["schema", "--host=codex", "read_slices"],
+        &[("AGYRS_READ_EXPAND", "off")],
+    );
+    assert_eq!(
+        legacy["inputSchema"]["properties"]["max_chars"]["maximum"],
+        16384
+    );
+    let agy = schema(
+        &["schema", "--host=antigravity", "--eager-tools=exec", "exec"],
+        &[("AGYRS_HOST_PROFILE", "codex")],
+    );
+    assert!(agy.get("_meta").is_none());
+    let skills = schema(&["schema", "--host", "antigravity", "--skills"], &[]);
+    assert!(
+        skills["skills"]["agyrs-code-intel"]["text"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty())
+    );
+    for args in [
+        &[
+            "schema",
+            "--host",
+            "codex",
+            "--profile",
+            "code",
+            "mcp__agyrs__job_wait",
+        ][..],
+        &["schema", "--read-only", "mcp__agyrs__apply_edits"],
+        &["schema", "--tools=exec", "mcp__agyrs__job_wait"],
+        &["schema", "--host=codex", "--skills", "mcp__agyrs__exec"],
+        &["schema", "--host=codex", "--host=generic"],
+        &["schema", "--host"],
+        &["schema", "--host=unknown"],
+        &["schema", "--", "--host=codex"],
+        &["mcp", "--host", "codex"],
+    ] {
+        let out = run_bin_with_env(args, None, None, &[], OUTPUT_ENV);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", stderr_str(&out));
+    }
+}
+
+#[test]
+fn schema_and_mcp_reject_invalid_adaptive_switches() {
+    for flag in ["AGYRS_OUTPUT_DEDUP", "AGYRS_READ_EXPAND"] {
+        for command in ["schema", "mcp"] {
+            let out = run_bin_with_env(&[command], None, None, &[(flag, "maybe")], OUTPUT_ENV);
+            assert_eq!(out.status.code(), Some(2));
+            assert!(stderr_str(&out).contains(flag));
+        }
+    }
+}
+
+#[tokio::test]
+async fn codex_adaptive_switches_separate_text_dedup_from_complete_read_expansion() {
+    use agyrs_mcp::ipc::{MAX_IPC_FRAME_BYTES, read_bounded_ndjson_line_buf, write_ndjson_value};
+    use tokio::io::BufReader;
+    use tokio::time::{Duration, timeout};
+
+    let workspace = TempDirGuard::new("adaptive-read");
+    let root = workspace.path();
+    let source = format!("{}\n", "a".repeat(35)).repeat(1200);
+    std::fs::write(root.join("input.txt"), &source).expect("read fixture");
+    for (adaptive, dedup, expand) in [
+        (true, true, true),
+        (true, false, true),
+        (true, true, false),
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let state = TempDirGuard::new("adaptive-state");
+        let mut command = tokio::process::Command::from(sandboxed_bin_cmd(state.path()));
+        for name in OUTPUT_ENV {
+            command.env_remove(name);
+        }
+        command
+            .env("AGYRS_HOT_RELOAD", "0")
+            .env("AGYRS_LSP_DISABLE", "1");
+        if adaptive {
+            command.env("AGYRS_OUTPUT_PROFILE", "adaptive");
+        }
+        if dedup != adaptive {
+            command.env("AGYRS_OUTPUT_DEDUP", if dedup { "1" } else { "0" });
+        }
+        if expand != adaptive {
+            command.env("AGYRS_READ_EXPAND", if expand { "true" } else { "false" });
+        }
+        let mut child = command
+            .current_dir(root)
+            .args([
+                "mcp",
+                "--profile",
+                "code",
+                "--tools",
+                "read_slices,apply_edits",
+                "--workspace",
+            ])
+            .arg(root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("MCP child");
+        let mut input = child.stdin.take().expect("stdin");
+        let mut replies = BufReader::new(child.stdout.take().expect("stdout"));
+        let read = |end| json!({"name":"read_slices", "arguments":{"cwd":root, "slices":[{"path":"input.txt", "start_line":1, "end_line":end}]}});
+        let mut limited = read(1200);
+        limited["arguments"]["max_chars"] = json!(14000);
+        let requests = [
+            (
+                "initialize",
+                json!({"protocolVersion":"2025-11-25", "capabilities":{}, "clientInfo":{"name":"codex", "version":"1"}}),
+            ),
+            ("tools/list", json!({})),
+            ("tools/call", read(1)),
+            ("tools/call", read(720)),
+            ("tools/call", read(1200)),
+            ("tools/call", limited),
+            (
+                "tools/call",
+                json!({"name":"apply_edits", "arguments":{"cwd":root, "format":true, "edits":[{"path":"input.txt", "target":"a", "replacement":"b"}]}}),
+            ),
+        ];
+        let mut results = Vec::new();
+        for (id, (method, params)) in requests.into_iter().enumerate() {
+            let request = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+            write_ndjson_value(&mut input, &request)
+                .await
+                .expect("request");
+            let line = timeout(
+                Duration::from_secs(30),
+                read_bounded_ndjson_line_buf(&mut replies, MAX_IPC_FRAME_BYTES),
+            )
+            .await
+            .expect("timely reply")
+            .expect("read")
+            .expect("reply");
+            let mut reply: Value = serde_json::from_str(&line).expect("MCP JSON");
+            assert_eq!(reply["id"], id);
+            assert!(reply.get("error").is_none(), "{reply}");
+            results.push(reply["result"].take());
+            if method == "initialize" {
+                let ready = json!({"jsonrpc":"2.0", "method":"notifications/initialized"});
+                write_ndjson_value(&mut input, &ready)
+                    .await
+                    .expect("initialized");
+            }
+        }
+        drop(input);
+        assert!(
+            timeout(Duration::from_secs(45), child.wait())
+                .await
+                .expect("MCP shutdown")
+                .expect("exit")
+                .success()
+        );
+        let cap = if expand { 32768 } else { 16384 };
+        let tools = results[1]["tools"].as_array().expect("tools");
+        let slices = tools
+            .iter()
+            .find(|tool| tool["name"] == "read_slices")
+            .expect("read_slices");
+        assert_eq!(
+            slices["inputSchema"]["properties"]["max_chars"]["maximum"],
+            cap
+        );
+        let short = &results[2];
+        assert_eq!(short["isError"], false);
+        let body = short["structuredContent"]["text"]
+            .as_str()
+            .expect("structured body");
+        assert!(body.contains("1:aaa"));
+        assert_eq!(
+            short["content"][0]["text"],
+            if dedup {
+                "See structuredContent.text"
+            } else {
+                body
+            }
+        );
+        let long = &results[3];
+        assert_eq!(long["isError"], false);
+        assert!(long.to_string().len() <= cap);
+        let data = &long["structuredContent"];
+        assert_eq!(data["complete"], expand);
+        assert_eq!(
+            data["text"]
+                .as_str()
+                .expect("long read")
+                .lines()
+                .any(|line| line.starts_with("720:aaa")),
+            expand
+        );
+        if expand {
+            assert!(long.to_string().len() > 24 * 1024);
+        } else {
+            assert_eq!(data["cursor"]["tool"], "read_slices");
+        }
+        let paged = &results[4];
+        assert_eq!(paged["isError"], false);
+        assert!(paged.to_string().len() <= cap.min(24 * 1024));
+        assert_eq!(paged["structuredContent"]["complete"], false);
+        let cursor = &paged["structuredContent"]["cursor"];
+        assert_eq!(cursor["tool"], "read_slices");
+        let pending = &cursor["arguments"]["slices"][0];
+        assert_eq!(
+            pending["expected_rev"],
+            agyrs_core::rev::content_rev(&source)
+        );
+        assert_eq!(pending["end_line"], 1200);
+        assert!(pending["start_line"].as_u64().is_some_and(|line| line > 1));
+        let limited = &results[5];
+        assert_eq!(limited["isError"], false);
+        assert_eq!(
+            limited["structuredContent"]["cursor"]["tool"],
+            "read_slices"
+        );
+        assert!(limited["structuredContent"]["cursor"]["arguments"]["cwd"].is_string());
+        assert!(limited.to_string().len() <= cap.min(24 * 1024));
+        if expand {
+            let body = limited["structuredContent"]["text"]
+                .as_str()
+                .expect("limited read");
+            assert!(body.len() > 12 * 1024 && body.chars().count() <= 14000);
+            assert_eq!(limited["content"][0]["text"], "See structuredContent.text");
+        }
+        let denied = &results[6];
+        assert_eq!(denied["isError"], true);
+        assert_eq!(denied["structuredContent"]["write"], "none");
+        assert!(
+            denied["content"][0]["text"]
+                .as_str()
+                .expect("error")
+                .contains("Command execution is disabled")
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("input.txt")).expect("unchanged"),
+            source
+        );
+    }
+}
+
 #[test]
 fn mcp_default_and_explicit_subcommand_remain_compatible() {
     let wire = concat!(

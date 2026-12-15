@@ -40,6 +40,16 @@ fn walk_schema_invariants(tool: &str, path: &str, schema: &Value, violations: &m
             "{tool}{path} object schema missing `additionalProperties: false`"
         ));
     }
+    if obj.get("type").and_then(Value::as_str) == Some("array")
+        && !obj
+            .get("items")
+            .and_then(Value::as_object)
+            .is_some_and(|items| !items.is_empty())
+    {
+        violations.push(format!(
+            "{tool}{path} array schema missing non-empty `items` object (Gemini compatibility)"
+        ));
+    }
     if let Some(props) = obj.get("properties").and_then(Value::as_object) {
         for (k, v) in props {
             if RETIRED_IDENTIFIERS

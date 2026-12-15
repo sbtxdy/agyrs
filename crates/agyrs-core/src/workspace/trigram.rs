@@ -7,7 +7,7 @@
 
 use super::trigram_hash::{FastU32BuildHasher, FastU32Map, TrigramDedupTable, trigram_hash};
 use rayon::prelude::*;
-use regex_syntax::hir::{Class, Hir, HirKind};
+use regex_syntax::hir::{Class, ClassUnicode, ClassUnicodeRange, Hir, HirKind};
 use std::cell::RefCell;
 
 /// Maximum number of unique trigrams indexed per single file. Files exceeding this
@@ -438,13 +438,10 @@ impl TrigramIndex {
 
     /// Queries candidate file IDs for a plain literal string.
     pub fn query_literal(&self, pattern: &str, case_sensitive: bool) -> TrigramQueryResult {
-        if pattern.len() < 3 || (!case_sensitive && !pattern.is_ascii()) {
+        if pattern.len() < 3 || (!case_sensitive && !literal_supports_ascii_folding(pattern)) {
             return TrigramQueryResult::All;
         }
         let tris = literal_trigrams(pattern.as_bytes());
-        if tris.is_empty() {
-            return TrigramQueryResult::All;
-        }
         let mut out = self.intersect_trigrams(&tris);
         merge_sorted_in_place(&mut out, &self.overflow_files);
         TrigramQueryResult::Candidates(out)
@@ -452,29 +449,19 @@ impl TrigramIndex {
 
     /// Queries candidate file IDs for a regex pattern via sound mandatory-literal extraction.
     pub fn query_regex(&self, pattern: &str, case_sensitive: bool) -> TrigramQueryResult {
-        if pattern.len() < 3 || (!case_sensitive && !pattern.is_ascii()) {
+        if pattern.len() < 3 {
             return TrigramQueryResult::All;
         }
         let Some(branches) = extract_sound_regex_literal_branches(pattern, case_sensitive) else {
             return TrigramQueryResult::All;
         };
-        if branches.is_empty() {
-            return TrigramQueryResult::All;
-        }
-
         let mut combined: Vec<u32> = Vec::new();
-        for branch_literals in branches {
-            let mut branch_tris = Vec::new();
-            for lit in branch_literals {
-                branch_tris.extend(literal_trigrams(&lit));
-            }
-            branch_tris.sort_unstable();
-            branch_tris.dedup();
-            if branch_tris.is_empty() {
-                return TrigramQueryResult::All;
-            }
-            let branch_hits = self.intersect_trigrams(&branch_tris);
+        for branch in branches {
+            let branch_hits = self.intersect_trigrams(&branch.trigrams);
             merge_sorted_in_place(&mut combined, &branch_hits);
+            if combined.len() == self.file_trigrams.len() {
+                break;
+            }
         }
         merge_sorted_in_place(&mut combined, &self.overflow_files);
         TrigramQueryResult::Candidates(combined)
@@ -501,22 +488,51 @@ impl TrigramIndex {
 
     fn intersect_trigrams(&self, tris: &[u32]) -> Vec<u32> {
         let mut lists: Vec<&[u32]> = Vec::with_capacity(tris.len());
+        let (mut first, mut last) = (u32::MIN, u32::MAX);
         for &tri in tris {
-            match self.shards[Self::shard_idx(tri)].get(&tri) {
-                Some(list) if !list.is_empty() => lists.push(list.as_slice()),
-                _ => return Vec::new(),
+            let Some(list) = self.shards[Self::shard_idx(tri)].get(&tri) else {
+                return Vec::new();
+            };
+            let (Some(&lo), Some(&hi)) = (list.first(), list.last()) else {
+                return Vec::new();
+            };
+            first = first.max(lo);
+            last = last.min(hi);
+            if first > last {
+                return Vec::new();
             }
+            lists.push(list);
         }
         lists.sort_unstable_by_key(|l| l.len());
         let mut acc = lists[0].to_vec();
-        for next in &lists[1..] {
-            if acc.is_empty() {
+        for (i, next) in lists.iter().enumerate().skip(1) {
+            // All remaining postings cover every indexed file. Overflow is merged separately.
+            if acc.is_empty() || next.len() == self.file_trigrams.len() {
+                break;
+            }
+            if acc.len() <= 8 {
+                // Finish each surviving ID on its first miss, without materializing more sets.
+                acc.retain(|id| lists[i..].iter().all(|list| list.binary_search(id).is_ok()));
                 break;
             }
             acc = intersect_sorted(&acc, next);
         }
         acc
     }
+}
+
+// Use the matcher's Unicode simple-fold table, including reverse mappings. The two
+// non-ASCII folds of ASCII letters in documents are already covered by overflow_files.
+fn literal_supports_ascii_folding(pattern: &str) -> bool {
+    pattern.is_ascii()
+        || pattern.chars().all(|ch| {
+            if ch.is_ascii() {
+                return true;
+            }
+            let mut class = ClassUnicode::new([ClassUnicodeRange::new(ch, ch)]);
+            class.try_case_fold_simple().is_ok()
+                && matches!(class.ranges(), [range] if range.start() == range.end())
+        })
 }
 
 fn literal_trigrams(bytes: &[u8]) -> Vec<u32> {
@@ -601,46 +617,74 @@ fn merge_sorted_in_place(dst: &mut Vec<u32>, src: &[u32]) {
     *dst = merged;
 }
 
-/// Conservatively extracts guaranteed mandatory literal byte runs (>= 3 bytes) for each
-/// top-level alternation branch of `pattern` via `regex_syntax::Hir`. Returns `None` if any
-/// branch cannot be soundly constrained.
+// Charge every fork against the whole expression, including nested alternatives and
+// products of adjacent groups. A large prefix must not be copied into 32 large buffers.
+const MAX_REGEX_BRANCHES: usize = 32;
+const MAX_REGEX_EXPANDED_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Default)]
+struct RegexBranch {
+    run: Vec<u8>,
+    trigrams: Vec<u32>,
+}
+
+impl RegexBranch {
+    fn flush(&mut self) {
+        self.trigrams
+            .extend(self.run.windows(3).map(|w| pack_trigram(w[0], w[1], w[2])));
+        self.run.clear();
+    }
+}
+
+/// Every possible match must contain all the trigrams in at least one branch.
 fn extract_sound_regex_literal_branches(
     pattern: &str,
     case_sensitive: bool,
-) -> Option<Vec<Vec<Vec<u8>>>> {
+) -> Option<Vec<RegexBranch>> {
     let hir = regex_syntax::ParserBuilder::new()
         .case_insensitive(!case_sensitive)
         .build()
         .parse(pattern)
         .ok()?;
-    let mut root = &hir;
-    while let HirKind::Capture(cap) = root.kind() {
-        root = &cap.sub;
-    }
-    let top_branches: &[Hir] = match root.kind() {
-        HirKind::Alternation(branches) => branches.as_slice(),
-        _ => std::slice::from_ref(root),
-    };
-    let mut all_branches = Vec::with_capacity(top_branches.len());
-    for branch in top_branches {
-        let mut cur = Vec::new();
-        let mut runs = Vec::new();
-        collect_hir_mandatory_runs(branch, &mut cur, &mut runs, case_sensitive);
-        flush_run(&mut cur, &mut runs);
-        if runs.is_empty() {
+    let mut branches = vec![RegexBranch::default()];
+    let mut forks =
+        (MAX_REGEX_EXPANDED_BYTES / pattern.len().max(1)).clamp(1, MAX_REGEX_BRANCHES) - 1;
+    collect_hir_mandatory_runs(&hir, &mut branches, &mut forks);
+    for branch in &mut branches {
+        branch.flush();
+        if branch.trigrams.is_empty() {
             return None;
         }
-        all_branches.push(runs);
+        branch.trigrams.sort_unstable();
+        branch.trigrams.dedup();
     }
-    Some(all_branches)
+    Some(branches)
 }
 
-fn flush_run(cur: &mut Vec<u8>, runs: &mut Vec<Vec<u8>>) {
-    if cur.len() >= 3 {
-        runs.push(std::mem::take(cur));
-    } else {
-        cur.clear();
+fn expand_choices<T>(
+    choices: &[T],
+    branches: &mut Vec<RegexBranch>,
+    forks: &mut usize,
+    extend: impl Fn(&T, &mut Vec<RegexBranch>, &mut usize),
+) {
+    let Some((first, rest)) = choices.split_first() else {
+        return;
+    };
+    let cost = branches.len().saturating_mul(rest.len());
+    if cost > *forks {
+        // Treat the entire group as a gap. Keeping only some arms would lose matches.
+        branches.iter_mut().for_each(RegexBranch::flush);
+        return;
     }
+    *forks -= cost;
+    let mut expanded = Vec::with_capacity(cost);
+    for choice in rest {
+        let mut group = branches.clone();
+        extend(choice, &mut group, forks);
+        expanded.append(&mut group);
+    }
+    extend(first, branches, forks);
+    branches.append(&mut expanded);
 }
 
 /// Returns `Some(ascii_lower)` when `cls` matches only a single ASCII byte (optionally with its
@@ -696,51 +740,90 @@ fn single_ascii_folded_byte(cls: &Class) -> Option<u8> {
     }
 }
 
-fn collect_hir_mandatory_runs(
-    hir: &Hir,
-    cur: &mut Vec<u8>,
-    runs: &mut Vec<Vec<u8>>,
-    case_sensitive: bool,
-) {
+/// HIR can turn one-character alternatives into a class. Collapse ASCII case
+/// twins before charging the branch budget, just as the index folds their bytes.
+fn expand_small_literals(hir: &Hir, branches: &mut Vec<RegexBranch>, forks: &mut usize) -> bool {
+    if *forks == 0 {
+        return false;
+    }
+    let seq = regex_syntax::hir::literal::Extractor::new()
+        .limit_class(16)
+        .limit_repeat(4)
+        .limit_total(MAX_REGEX_BRANCHES)
+        .extract(hir);
+    // Only complete alternatives can be concatenated with the following run.
+    let Some(literals) = seq.literals().filter(|_| seq.is_exact()) else {
+        return false;
+    };
+    let mut choices: Vec<_> = literals
+        .iter()
+        .map(|lit| lit.as_bytes().to_ascii_lowercase())
+        .collect();
+    choices.sort_unstable();
+    choices.dedup();
+    expand_choices(&choices, branches, forks, |bytes, group, _| {
+        for branch in group {
+            branch.run.extend_from_slice(bytes);
+        }
+    });
+    true
+}
+
+fn collect_hir_mandatory_runs(hir: &Hir, branches: &mut Vec<RegexBranch>, forks: &mut usize) {
     match hir.kind() {
-        HirKind::Empty => {}
+        HirKind::Empty | HirKind::Look(_) => {}
         HirKind::Literal(lit) => {
-            if case_sensitive || lit.0.is_ascii() {
-                cur.extend_from_slice(&lit.0);
-            } else {
-                flush_run(cur, runs);
+            // The HIR translator has already expanded case variants into classes,
+            // including local (?i:...) and (?-i:...) switches.
+            for branch in branches {
+                branch.run.extend_from_slice(&lit.0);
             }
         }
-        HirKind::Class(cls) => {
-            if let Some(b) = single_ascii_folded_byte(cls) {
-                cur.push(b);
-            } else {
-                flush_run(cur, runs);
-            }
-        }
-        HirKind::Capture(cap) => {
-            collect_hir_mandatory_runs(&cap.sub, cur, runs, case_sensitive);
-        }
+        HirKind::Capture(cap) => collect_hir_mandatory_runs(&cap.sub, branches, forks),
         HirKind::Concat(subs) => {
             for sub in subs {
-                collect_hir_mandatory_runs(sub, cur, runs, case_sensitive);
+                collect_hir_mandatory_runs(sub, branches, forks);
             }
+        }
+        HirKind::Alternation(subs) => {
+            expand_choices(subs, branches, forks, collect_hir_mandatory_runs);
+        }
+        HirKind::Class(cls) => {
+            if let Some(byte) = single_ascii_folded_byte(cls) {
+                for branch in branches {
+                    branch.run.push(byte);
+                }
+            } else if !expand_small_literals(hir, branches, forks) {
+                branches.iter_mut().for_each(RegexBranch::flush);
+            }
+        }
+        HirKind::Repetition(rep) if rep.min == 0 && rep.max == Some(1) => {
+            let choices = [None, Some(rep.sub.as_ref())];
+            expand_choices(&choices, branches, forks, |choice, group, forks| {
+                if let Some(sub) = choice {
+                    collect_hir_mandatory_runs(sub, group, forks);
+                }
+            });
         }
         HirKind::Repetition(rep) => {
-            if rep.min == 0 {
-                flush_run(cur, runs);
-            } else {
-                collect_hir_mandatory_runs(&rep.sub, cur, runs, case_sensitive);
-                if rep.min != 1 || rep.max != Some(1) {
-                    flush_run(cur, runs);
-                }
+            if rep.max == Some(rep.min)
+                && rep.min <= 4
+                && expand_small_literals(hir, branches, forks)
+            {
+                return;
             }
-        }
-        HirKind::Look(_) | HirKind::Alternation(_) => {
-            flush_run(cur, runs);
+            // For an unbounded or large repetition, only its first copy is
+            // mandatory. A suffix need not immediately follow that copy.
+            if rep.min > 0 {
+                collect_hir_mandatory_runs(&rep.sub, branches, forks);
+            }
+            branches.iter_mut().for_each(RegexBranch::flush);
         }
     }
 }
+
+#[cfg(test)]
+mod query_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1,5 +1,6 @@
 //! Qualified-owner caller filtering, Rust inline test range detection, and 1-hop barrel re-export expansion.
 
+use super::caller_locals::RustLocals;
 use super::callers::{
     CallerHit, CallerMatchKind, CallerTarget, MAX_CALLER_FILE_BYTES, MAX_SNIPPET_CHARS,
     call_suffix, is_ident_char, is_valid_ident_chars, read_caller_text,
@@ -9,7 +10,7 @@ use crate::identity::{Bindings, Resolution, SiteKind};
 use crate::workspace_io::push_unique_str;
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::encoding::normalize_crlf_cow;
-use agyrs_core::lang::{FileLang, detect_file_lang, powershell_command_name};
+use agyrs_core::lang::{FileLang, detect_file_lang, is_test_path, powershell_command_name};
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::workspace::WorkspaceEngine;
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol};
@@ -173,6 +174,9 @@ pub(super) struct Occurrence<'a> {
     pub bindings: &'a Bindings,
     pub shadowed: &'a HashSet<&'a str>,
     pub local: &'a [agyrs_core::CallFunction],
+    pub rust_locals: &'a RustLocals<'a>,
+    pub symbols: &'a [OutlineSymbol],
+    pub methods: &'a MethodDeclarations<'a>,
     pub line: &'a str,
     pub number: usize,
 }
@@ -187,13 +191,43 @@ impl Occurrence<'_> {
         let prefix = self.line[..token.start()].trim_end();
         let suffix = &self.line[token.end()..];
         let call = call_suffix(suffix);
-        if matches!(target.match_kind, CallerMatchKind::Call { free: true }) {
-            if prefix.ends_with('.')
-                || prefix
-                    .split_whitespace()
-                    .next_back()
-                    .is_some_and(|word| matches!(word, "fn" | "let" | "mut"))
+        let callable = matches!(target.match_kind, CallerMatchKind::Call { .. });
+        let member = prefix.ends_with('.') || prefix.ends_with("::");
+        if callable || target.qualified_owner.is_some() {
+            if !member
+                && (matches!(
+                    prefix.split_whitespace().next_back(),
+                    Some(
+                        "fn" | "let"
+                            | "mut"
+                            | "ref"
+                            | "const"
+                            | "var"
+                            | "function"
+                            | "def"
+                            | "func"
+                            | "class"
+                    )
+                ) || self.rust_locals.shadows(token, self.number)
+                    || self.methods.contains(self.number, token, call)
+                    || self.local.iter().any(|function| {
+                        function.name == token.as_str()
+                            && function
+                                .local_scope
+                                .as_ref()
+                                .is_some_and(|range| range.contains(&(self.number, token.start())))
+                    }))
             {
+                return None;
+            }
+            if let Some(owner) = target.qualified_owner.as_deref()
+                && self.reject_owner(token, prefix, owner, target)
+            {
+                return None;
+            }
+        }
+        if matches!(target.match_kind, CallerMatchKind::Call { free: true }) {
+            if prefix.ends_with('.') {
                 return None;
             }
             let qualifier = prefix.strip_suffix("::").and_then(|s| {
@@ -201,19 +235,11 @@ impl Occurrence<'_> {
                     .rsplit(|ch| ch != ':' && !is_ident_char(ch))
                     .next()
             });
-            if qualifier.is_none() {
-                if !paths.contains(self.source) && self.shadowed.contains(token.as_str()) {
-                    return None;
-                }
-                if self.local.iter().any(|function| {
-                    function.name == token.as_str()
-                        && function
-                            .local_scope
-                            .as_ref()
-                            .is_some_and(|range| range.contains(&(self.number, token.start())))
-                }) {
-                    return None;
-                }
+            if qualifier.is_none()
+                && !paths.contains(self.source)
+                && self.shadowed.contains(token.as_str())
+            {
+                return None;
             }
             if self.language != Some(FileLang::Rust) {
                 return call.then_some(SiteKind::Unconfirmed);
@@ -229,14 +255,8 @@ impl Occurrence<'_> {
             if resolved == Resolution::Unrelated {
                 return None;
             }
-            if !call && self.bindings.lines.contains(&self.number) {
+            if !call && self.bindings.lines.contains(&self.number) && !prefix.contains(';') {
                 return Some(SiteKind::Reference);
-            }
-            if !call
-                && !(suffix.trim_start().starts_with([',', ';', ')', '}', ']'])
-                    || suffix.trim().is_empty())
-            {
-                return None;
             }
             if resolved == Resolution::Unknown {
                 if call {
@@ -250,14 +270,156 @@ impl Occurrence<'_> {
             }
         }
         if call {
-            Some(SiteKind::Direct)
-        } else if prefix.contains("=>") {
+            return Some(SiteKind::Direct);
+        }
+        if self.bindings.lines.contains(&self.number) && !prefix.contains(';') {
+            return Some(SiteKind::Reference);
+        }
+        if callable
+            && self.language == Some(FileLang::Rust)
+            && !(suffix.trim_start().starts_with([',', ';', ')', '}', ']'])
+                || suffix.trim_start().starts_with("as ")
+                || suffix.trim().is_empty())
+        {
+            return None;
+        }
+        if prefix
+            .rsplit(';')
+            .next()
+            .is_some_and(|stmt| stmt.contains("=>"))
+        {
             Some(SiteKind::Registration)
-        } else if matches!(target.match_kind, CallerMatchKind::Call { .. }) {
+        } else if callable {
             Some(SiteKind::FunctionValue)
         } else {
             Some(SiteKind::Reference)
         }
+    }
+
+    fn reject_owner(
+        &self,
+        token: regex::Match<'_>,
+        prefix: &str,
+        expected: &str,
+        target: &CallerTarget,
+    ) -> bool {
+        let receiver = prefix
+            .strip_suffix("::")
+            .or_else(|| prefix.strip_suffix('.'))
+            .and_then(|raw| trailing_ident(strip_trailing_angle_args(raw)));
+        if self.language == Some(FileLang::Rust) {
+            // self:: names a module, unlike Self:: or the value receiver self.
+            if receiver == Some("self") && prefix.ends_with("::") {
+                return !target.display_name.contains("::")
+                    || !target.source_paths.iter().any(|path| path == self.source)
+                    || !in_rust_module(self.symbols, self.number, &target.display_name)
+                    || is_qualified_match_rejected(
+                        self.line,
+                        token.start(),
+                        token.end(),
+                        "self",
+                        self.language,
+                    );
+            }
+            if !prefix.ends_with(['.', ':']) && self.shadowed.contains(token.as_str()) {
+                return true;
+            }
+        }
+        if matches!(receiver, Some("self" | "Self" | "this")) {
+            return enclosing_type(self.symbols, self.number, self.language)
+                .is_some_and(|owner| owner != expected);
+        }
+        if let Some(receiver) = receiver
+            && receiver != expected
+            && self.bindings.original(receiver) == expected
+        {
+            return is_qualified_match_rejected(
+                self.line,
+                token.start(),
+                token.end(),
+                receiver,
+                self.language,
+            );
+        }
+        is_qualified_match_rejected(
+            self.line,
+            token.start(),
+            token.end(),
+            expected,
+            self.language,
+        )
+    }
+}
+
+// Rust outline siblings follow source order. Skip preceding declarations on
+// every level, including the methods in a large impl containing Self:: calls.
+fn rust_symbols_at_line(
+    symbols: &[OutlineSymbol],
+    line: usize,
+) -> impl Iterator<Item = &OutlineSymbol> {
+    let first = symbols.partition_point(|sym| sym.end_line < line);
+    symbols[first..]
+        .iter()
+        .take_while(move |sym| sym.start_line <= line)
+}
+
+fn enclosing_type(
+    symbols: &[OutlineSymbol],
+    line: usize,
+    language: Option<FileLang>,
+) -> Option<&str> {
+    let symbol = if language == Some(FileLang::Rust) {
+        rust_symbols_at_line(symbols, line).next()?
+    } else {
+        symbols
+            .iter()
+            .find(|sym| (sym.start_line..=sym.end_line).contains(&line))?
+    };
+    enclosing_type(&symbol.children, line, language).or_else(|| {
+        if !matches!(symbol.kind.as_str(), "impl" | "trait" | "class" | "struct") {
+            return None;
+        }
+        let ty = symbol.name.rsplit(" for ").next()?;
+        trailing_ident(strip_trailing_angle_args(ty))
+    })
+}
+
+// Match the entire path even for a removed item whose module still exists.
+fn in_rust_module(symbols: &[OutlineSymbol], line: usize, qualified_name: &str) -> bool {
+    let module = rust_symbols_at_line(symbols, line).find(|sym| sym.kind == "mod");
+    match (module, qualified_name.split_once("::")) {
+        (Some(module), Some((name, rest))) => {
+            module.name == name && in_rust_module(&module.children, line, rest)
+        }
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+#[derive(Default)]
+pub(super) struct MethodDeclarations<'a> {
+    unlocated: HashSet<(&'a str, usize)>,
+    positions: HashSet<(usize, usize)>,
+}
+
+impl<'a> MethodDeclarations<'a> {
+    pub(super) fn index(&mut self, symbols: &'a [OutlineSymbol], relevant: &impl Fn(&str) -> bool) {
+        for symbol in symbols {
+            if symbol.kind == "method" && relevant(&symbol.name) {
+                if let Some((line, column)) = symbol.name_position {
+                    self.positions.insert((line as usize, column as usize));
+                } else {
+                    self.unlocated
+                        .insert((&symbol.name, symbol.decl_line_or_start()));
+                }
+            }
+            self.index(&symbol.children, relevant);
+        }
+    }
+
+    fn contains(&self, line: usize, token: regex::Match<'_>, call: bool) -> bool {
+        self.positions.contains(&(line, token.start()))
+            || (call && self.unlocated.contains(&(token.as_str(), line)))
     }
 }
 
@@ -342,7 +504,52 @@ pub(crate) fn is_rust_inline_test_attr(raw: &str) -> bool {
         || agyrs_core::lang::is_rust_cfg_test_attr(raw)
 }
 
-pub(crate) fn collect_rust_inline_test_ranges(
+/// A ranking hint only. Keep test and sample callers in the result set.
+pub fn is_non_prod_caller_path(path: &Path) -> bool {
+    is_test_path(path)
+        || path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .is_some_and(|stem| {
+                let lower = stem.to_ascii_lowercase();
+                let suffix = lower.rsplit(['.', '_', '-']).next().unwrap_or_default();
+                matches!(
+                    suffix,
+                    "test" | "tests" | "spec" | "example" | "sample" | "fixture" | "mock"
+                ) || lower.starts_with("test_")
+                    || ["Test", "Tests", "Example", "Sample"].iter().any(|suffix| {
+                        stem.strip_suffix(suffix).is_some_and(|prefix| {
+                            prefix
+                                .chars()
+                                .next_back()
+                                .is_some_and(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+                        })
+                    })
+            })
+        || path.parent().is_some_and(|parent| {
+            parent.components().any(|part| {
+                let name = part.as_os_str().to_string_lossy();
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "test"
+                        | "tests"
+                        | "__tests__"
+                        | "__mocks__"
+                        | "mocks"
+                        | "testdata"
+                        | "example"
+                        | "examples"
+                        | "sample"
+                        | "samples"
+                        | "fixture"
+                        | "fixtures"
+                        | "benches"
+                )
+            })
+        })
+}
+
+pub fn collect_rust_inline_test_ranges(
     symbols: &[OutlineSymbol],
     lines: &[&str],
 ) -> Vec<(usize, usize)> {

@@ -9,11 +9,24 @@ use crate::parse::types::{
     ContentSectionData, EnclosingRole, ExecutedQuerySection, OutputMode, SearchLine, SearchQuery,
     TextSearchResult,
 };
-use agyrs_core::budget::{slice_safe_chars, slice_utf8_bytes};
+use agyrs_core::budget::{slice_safe_chars, slice_safe_chars_tail, slice_utf8_bytes};
 use std::collections::HashMap;
 
 const MAX_COUNT_ENCLOSING_SYMBOLS: usize = 6;
 const MAX_COUNT_SYMBOL_LABEL_CHARS: usize = 60;
+
+/// Shorten only display labels, leaving enough of the suffix to distinguish
+/// identifiers with a shared prefix. Limits and slices count Unicode scalars.
+pub(crate) fn symbol_label(name: &str, limit: usize) -> String {
+    let prefix = slice_safe_chars(name, limit);
+    if prefix.len() == name.len() || limit <= 3 {
+        return prefix.to_owned();
+    }
+    let suffix_len = (limit / 3).min(24);
+    let head = slice_safe_chars(prefix, limit - suffix_len - 3);
+    let tail = slice_safe_chars_tail(name, suffix_len);
+    format!("{head}...{tail}")
+}
 
 fn format_count_enclosing_summary(lines: &[SearchLine]) -> Option<String> {
     let mut by_symbol: HashMap<String, (usize, bool)> = HashMap::new();
@@ -42,11 +55,7 @@ fn format_count_enclosing_summary(lines: &[SearchLine]) -> Option<String> {
         .iter()
         .take(MAX_COUNT_ENCLOSING_SYMBOLS)
         .map(|(sym, cnt, has_def)| {
-            let display_sym = if sym.chars().count() > MAX_COUNT_SYMBOL_LABEL_CHARS {
-                format!("{}...", slice_safe_chars(sym, MAX_COUNT_SYMBOL_LABEL_CHARS))
-            } else {
-                sym.clone()
-            };
+            let display_sym = symbol_label(sym, MAX_COUNT_SYMBOL_LABEL_CHARS);
             if *has_def {
                 format!("{display_sym} ({cnt}, def)")
             } else {

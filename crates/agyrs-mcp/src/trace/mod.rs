@@ -6,11 +6,15 @@ use crate::lsp_tools::{
     MAX_RESULTS_CEILING, await_with_cancel, build_allowed_roots, check_range, deserialize_lsp_args,
     inline_char_bounds, resolve_path_in_allowed_roots,
 };
-use agyrs_analyze::trace::Graph;
-use agyrs_core::budget::enforce_char_and_byte_budget;
+use agyrs_analyze::trace::{Forward, Graph, Scan, ScanOptions};
+use agyrs_core::budget::{
+    clamp_tool_output_to_wire_bytes, enforce_char_and_byte_budget, slice_safe_chars,
+};
+use agyrs_core::continuation::overhead;
 use agyrs_core::lang::symbol_name_eq;
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::rayon_bridge::spawn_rayon;
+use agyrs_core::spill::exceeds_wire_budget;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_lsp::LspManager;
 use serde::Deserialize;
@@ -44,6 +48,7 @@ pub(crate) fn build_trace_definition(inline_max_bytes: usize) -> Value {
                 "to_path":{"type":"string","description":"Narrow the target to this file."},
                 "to_line":{"type":"integer","minimum":1,"description":"1-based declaration line in to_path."},
                 "semantic":{"type":"boolean","default":false,"description":"Augment static results with LSP Call Hierarchy."},
+                "exclude_tests":{"type":"boolean","default":false,"description":"Skip test files and Rust test items."},
                 "max_depth":{"type":"integer","minimum":1,"maximum":MAX_DEPTH,"default":DEFAULT_DEPTH},
                 "max_results":{"type":"integer","minimum":1,"maximum":MAX_RESULTS_CEILING,"default":DEFAULT_RESULTS},
                 "max_chars":{"type":"integer","minimum":min_chars,"maximum":max_chars}
@@ -77,6 +82,8 @@ struct TraceArgs {
     max_chars: Option<usize>,
     #[serde(default)]
     semantic: bool,
+    #[serde(default)]
+    exclude_tests: bool,
 }
 
 struct Selector {
@@ -176,6 +183,7 @@ struct Request {
     target: Option<Selector>,
     reverse: bool,
     semantic: bool,
+    exclude_tests: bool,
     depth: usize,
     limit: usize,
     deadline: Instant,
@@ -203,6 +211,7 @@ impl Request {
                 .transpose()?,
             reverse: direction == Direction::Reverse,
             semantic: args.semantic,
+            exclude_tests: args.exclude_tests,
             depth: check_range(args.max_depth, "max_depth", 1, MAX_DEPTH)?.unwrap_or(DEFAULT_DEPTH),
             limit: check_range(args.max_results, "max_results", 1, MAX_RESULTS_CEILING)?
                 .unwrap_or(DEFAULT_RESULTS),
@@ -218,21 +227,44 @@ impl Request {
         manager: &LspManager,
         engine: Option<&'static agyrs_core::workspace::WorkspaceEngine>,
     ) -> Result<ToolOutput, String> {
-        let deadline = self.deadline;
-        let graph = spawn_rayon(move || {
-            Graph::scan_with_engine(&roots, analyzer.as_ref(), engine, deadline, || {
-                cancel.as_ref().is_some_and(CancellationToken::is_cancelled)
-            })
+        let (request, graph, start, target) = spawn_rayon(move || {
+            let cancelled = || cancel.as_ref().is_some_and(CancellationToken::is_cancelled);
+            let forward = !self.semantic && !self.reverse && self.target.is_none();
+            let options = ScanOptions {
+                forward,
+                start_path: self.start.file.as_deref(),
+                target_path: self
+                    .target
+                    .as_ref()
+                    .and_then(|target| target.file.as_deref()),
+                all_languages: self.semantic || self.target.is_some(),
+                exclude_tests: self.exclude_tests,
+            };
+            let scan = Scan::prepare(
+                &roots,
+                analyzer.as_ref(),
+                engine,
+                options,
+                self.deadline,
+                &cancelled,
+            )?;
+            let start = self.start.resolve(scan.graph())?;
+            let target = self
+                .target
+                .as_ref()
+                .map(|selector| selector.resolve(scan.graph()))
+                .transpose()?;
+            let forward_query = forward.then_some(Forward {
+                start,
+                depth: self.depth,
+                limit: self.limit,
+            });
+            let graph = scan.finish(forward_query)?;
+            Ok::<_, String>((self, graph, start, target))
         })
         .await
         .ok_or("Trace worker failed.")??;
-        let start = self.start.resolve(&graph)?;
-        let target = self
-            .target
-            .as_ref()
-            .map(|selector| selector.resolve(&graph))
-            .transpose()?;
-        walk::trace(&graph, &self, start, target, manager).await
+        walk::trace(&graph, &request, start, target, manager).await
     }
 }
 
@@ -274,12 +306,25 @@ pub(crate) async fn run_trace_tool(
         Ok(Err(err)) => ToolOutput::err(err),
         Err(out) => out,
     };
-    if out.text.len() > cfg.inline_max_bytes || out.text.chars().count() > chars {
+    // Registered MCP calls also pay for JSON escaping, the envelope and timings.
+    // Local and forwarded CLI calls only return the text.
+    let wire_overflow = cfg.spill_enabled
+        && exceeds_wire_budget(
+            &out.text,
+            cfg.inline_max_bytes
+                .saturating_sub(out.structured_content.as_ref().map_or(0, overhead)),
+        );
+    if wire_overflow || out.text.len() > cfg.inline_max_bytes || out.text.chars().count() > chars {
         if !out.text.starts_with("[partial]") {
             out.text.insert_str(0, "[partial] ");
         }
         out.text = enforce_char_and_byte_budget(&out.text, chars, cfg.inline_max_bytes);
-        out.structured_content = Some(json!({"complete":false}));
+        out.structured_content.get_or_insert_default()["complete"] = Value::Bool(false);
+        if cfg.spill_enabled {
+            out = clamp_tool_output_to_wire_bytes(out, cfg.inline_max_bytes);
+            // A wire truncation notice can replace fewer, multi-byte characters.
+            out.text.truncate(slice_safe_chars(&out.text, chars).len());
+        }
     }
     out
 }

@@ -1,8 +1,8 @@
 //! Tolerant JSON argument parsing, host-corruption detection, and query decoding.
 
 use super::types::{
-    DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_RESULTS, EnclosingRole, GlobKind, MAX_QUERIES_PER_CALL,
-    OutputMode, SearchQuery, SearchQueryType, SortBy,
+    DEFAULT_FUZZY_MAX_RESULTS, DEFAULT_MAX_LINE_CHARS, DEFAULT_MAX_RESULTS, EnclosingRole,
+    GlobKind, MAX_QUERIES_PER_CALL, OutputMode, SearchQuery, SearchQueryType, SortBy,
 };
 use super::{EXAMPLE_BATCH_SEARCH, check_param_support, validate_and_normalize_query};
 use agyrs_core::args::{
@@ -197,7 +197,7 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
             .as_deref()
             .is_none_or(|name| name.trim().is_empty())
         {
-            return Err("ast requires an explicit language (rs, js, ts, tsx, py)".into());
+            return Err("ast requires an explicit language (rs, js, ts, tsx, py, go, c, cpp, cs, ps1, java, bash)".into());
         }
     } else if language.is_some() {
         return Err("language is only supported for type: \"ast\"".into());
@@ -252,7 +252,10 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         parse_strict_optional_usize(raw.get("context_lines"), "context_lines")?.unwrap_or(0);
     let raw_max_results = parse_strict_optional_usize(raw.get("max_results"), "max_results")?;
     let max_results_explicit = raw_max_results.is_some();
-    let max_results = raw_max_results.unwrap_or(DEFAULT_MAX_RESULTS);
+    let max_results = raw_max_results.unwrap_or(match query_type {
+        SearchQueryType::Fuzzy => DEFAULT_FUZZY_MAX_RESULTS,
+        _ => DEFAULT_MAX_RESULTS,
+    });
     let max_line_chars = parse_strict_optional_usize(raw.get("max_line_chars"), "max_line_chars")?
         .unwrap_or(DEFAULT_MAX_LINE_CHARS);
 
@@ -294,6 +297,31 @@ mod strict_arg_tests {
     use super::{RequestedEncoding, SearchQuery, SearchQueryType, parse_single_query};
     use crate::parse::validate_and_normalize_query;
     use serde_json::json;
+
+    #[test]
+    fn fuzzy_json_default_preserves_explicit_limits_and_other_modes() {
+        let query = |kind: &str, limit: Option<usize>| {
+            let mut raw = json!({"type":kind,"pattern":"foo"});
+            if let Some(limit) = limit {
+                raw["max_results"] = json!(limit);
+            }
+            parse_single_query(raw.as_object().unwrap()).unwrap()
+        };
+        let default = query("fuzzy", None);
+        assert_eq!(default.max_results, 10);
+        assert!(!default.max_results_explicit);
+        assert!(!default.has_explicit_max_results());
+        for limit in [1, 10, 40, 150] {
+            let explicit = query("fuzzy", Some(limit));
+            assert_eq!(explicit.max_results, limit);
+            assert!(explicit.max_results_explicit);
+            assert!(explicit.has_explicit_max_results());
+        }
+        assert_eq!(
+            query("symbol", None).max_results,
+            super::DEFAULT_MAX_RESULTS
+        );
+    }
 
     #[test]
     fn inapplicable_params_keep_mode_specific_order_on_both_input_paths() {

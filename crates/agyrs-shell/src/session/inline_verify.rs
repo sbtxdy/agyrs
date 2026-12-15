@@ -6,7 +6,7 @@ use crate::exec::{
     ExecOptions, FailureHintSettings, KillReason, LaunchRequest, Runtime, launch_with_interpreter,
 };
 use crate::jobs::{JobMode, JobRegistration, JobRegistry, RetainedLogRegistration};
-use crate::output::{ChannelConfig, OutputChannel, StreamEncoding, decode_bytes};
+use crate::output::{ChannelConfig, OutputChannel, capture_verify_preview};
 use crate::session::admission::policy::check_command_policy;
 use crate::session::admission::{approval_guidance, build_exec_audit, spawn_session_audit};
 use crate::session::semaphore::AcquireError;
@@ -107,11 +107,16 @@ fn detection_failure(error: DetectError) -> InlineVerifyOutput {
     }
 }
 
-fn preview_channel(cap: usize) -> OutputChannel {
+fn preview_limits(cap: usize) -> (usize, usize) {
     let head = if cap >= 4 { cap / 4 } else { cap };
+    (head, cap - head)
+}
+
+fn preview_channel((head, tail): (usize, usize)) -> OutputChannel {
+    // Keep enough context to identify a split UTF-8 scalar without enlarging the preview.
     OutputChannel::with_config(ChannelConfig {
-        memory_cap: head,
-        tail_capacity: cap - head,
+        memory_cap: head + 3,
+        tail_capacity: tail + 3,
         spill_cap: 0,
         strip_ansi: false,
         ..ChannelConfig::default()
@@ -119,26 +124,6 @@ fn preview_channel(cap: usize) -> OutputChannel {
 }
 
 type PreviewDecoder = fn(&[u8], bool, bool) -> String;
-
-fn capture_text(channel: &OutputChannel, cap: usize, decode: PreviewDecoder) -> (String, bool) {
-    let mut head = channel.memory_head();
-    if channel.total_bytes() <= head.len() as u64 {
-        return (decode(&head, false, false), false);
-    }
-    let (start, tail) = channel.tail_raw_with_offset(cap);
-    if start <= head.len() as u64 {
-        let overlap = head.len() - start as usize;
-        head.extend_from_slice(&tail[overlap..]);
-        return (decode(&head, false, false), false);
-    }
-    let skipped = start - head.len() as u64;
-    let head = decode(&head, false, true);
-    let tail = decode(&tail, true, false);
-    (
-        format!("{head}\n...[truncated {skipped} bytes]...\n{tail}"),
-        true,
-    )
-}
 
 fn sanitize_inline_verify_env(env: &mut Vec<(String, String)>) {
     env.retain(|(key, _)| {
@@ -195,10 +180,8 @@ impl ExecutionService {
         req: InlineVerifyRequest,
         cancel: CancellationToken,
     ) -> InlineVerifyOutput {
-        self.execute_inline_verify_with_decoder(req, cancel, |bytes, trim_start, _| {
-            decode_bytes(bytes, StreamEncoding::Auto, !trim_start)
-        })
-        .await
+        self.execute_verification(req, cancel, None, "apply_edits.verify")
+            .await
     }
 
     /// Let the caller use its established byte-decoding policy for head/tail seams and legacy text.
@@ -208,18 +191,27 @@ impl ExecutionService {
         cancel: CancellationToken,
         decode: fn(&[u8], bool, bool) -> String,
     ) -> InlineVerifyOutput {
-        self.execute_verification(req, cancel, decode, "apply_edits.verify")
+        self.execute_verification(req, cancel, Some(decode), "apply_edits.verify")
             .await
     }
 
     /// Run a standalone CLI verification with its own audit source and the same process owner.
+    pub async fn execute_standalone_verify(
+        self: &Arc<Self>,
+        req: InlineVerifyRequest,
+        cancel: CancellationToken,
+    ) -> InlineVerifyOutput {
+        self.execute_verification(req, cancel, None, "verify").await
+    }
+
+    /// Use the caller's decoder for standalone verification of non-UTF-16 output.
     pub async fn execute_standalone_verify_with_decoder(
         self: &Arc<Self>,
         req: InlineVerifyRequest,
         cancel: CancellationToken,
         decode: fn(&[u8], bool, bool) -> String,
     ) -> InlineVerifyOutput {
-        self.execute_verification(req, cancel, decode, "verify")
+        self.execute_verification(req, cancel, Some(decode), "verify")
             .await
     }
 
@@ -227,7 +219,7 @@ impl ExecutionService {
         self: &Arc<Self>,
         req: InlineVerifyRequest,
         cancel: CancellationToken,
-        decode: PreviewDecoder,
+        decode: Option<PreviewDecoder>,
         audit_tool: &'static str,
     ) -> InlineVerifyOutput {
         if req.foreground_wait_ms.is_some() && !self.can_handoff() {
@@ -252,7 +244,7 @@ impl ExecutionService {
         &self,
         req: InlineVerifyRequest,
         cancel: CancellationToken,
-        decode: PreviewDecoder,
+        decode: Option<PreviewDecoder>,
         audit_tool: &'static str,
     ) -> InlineVerifyOutput {
         let _permit = match self
@@ -347,9 +339,9 @@ impl ExecutionService {
         let failure_hints = FailureHintSettings::new(self.host_profile().kind, &built);
         let mut env = built.vars;
         sanitize_inline_verify_env(&mut env);
-        let cap = req.capture_bytes.clamp(1, MAX_INLINE_VERIFY_STREAM_BYTES);
-        let stdout = preview_channel(cap);
-        let stderr = preview_channel(cap);
+        let limits = preview_limits(req.capture_bytes.clamp(1, MAX_INLINE_VERIFY_STREAM_BYTES));
+        let stdout = preview_channel(limits);
+        let stderr = preview_channel(limits);
         let audit_id = new_audit_id();
         let cwd = req.cwd.to_string_lossy().into_owned();
         let mut audit = build_exec_audit(&audit_id, runtime, Some(&cwd), &req.command, "start");
@@ -518,8 +510,8 @@ impl ExecutionService {
         audit.reason = killed_by.map(|r| r.to_string());
         spawn_session_audit(&self.audit_target, audit);
 
-        let (stdout, stdout_truncated) = capture_text(&stdout, cap, decode);
-        let (stderr, stderr_truncated) = capture_text(&stderr, cap, decode);
+        let (stdout, stdout_truncated) = capture_verify_preview(&stdout, limits, decode);
+        let (stderr, stderr_truncated) = capture_verify_preview(&stderr, limits, decode);
         let pending_log = if req.retain_log {
             Some(PendingRetainedLog {
                 jobs: Arc::clone(&self.jobs),
@@ -560,6 +552,10 @@ impl ExecutionService {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "inline_verify_capture_tests.rs"]
+mod capture_tests;
 
 #[cfg(test)]
 mod ipc_env_tests {

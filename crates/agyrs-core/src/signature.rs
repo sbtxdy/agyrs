@@ -181,6 +181,8 @@ fn single_quoted_delimiters_follow_the_callers_existing_rules() {
         end_line: 1,
         decl_line: 0,
         exported: true,
+        inline_test: false,
+        name_position: None,
         detail: None,
         fields: vec![],
         children: vec![],

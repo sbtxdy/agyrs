@@ -8,9 +8,9 @@ pub use json::{format_query_header, parse_batch_queries, parse_single_query};
 #[cfg(test)]
 pub(crate) use types::BatchSearchRequest;
 pub use types::{
-    DEFAULT_MAX_RESULTS, EnclosingRole, GlobKind, MAX_CONTEXT_LINES, MAX_MAX_DEPTH,
-    MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS, MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH, MIN_MAX_LINE_CHARS,
-    MIN_MAX_RESULTS, OutputMode, SearchQuery, SearchQueryType, SortBy,
+    DEFAULT_FUZZY_MAX_RESULTS, DEFAULT_MAX_RESULTS, EnclosingRole, GlobKind, MAX_CONTEXT_LINES,
+    MAX_MAX_DEPTH, MAX_MAX_LINE_CHARS, MAX_MAX_RESULTS, MAX_QUERIES_PER_CALL, MIN_MAX_DEPTH,
+    MIN_MAX_LINE_CHARS, MIN_MAX_RESULTS, OutputMode, SearchQuery, SearchQueryType, SortBy,
 };
 
 use agyrs_core::args::with_validation_example;
@@ -110,7 +110,7 @@ fn check_param_support(
 ) -> Result<(), String> {
     let mut bad = Vec::new();
     for &(name, active) in unsupported_params(query_type) {
-        if query_type == SearchQueryType::Ast && name == "encoding" {
+        if query_type == SearchQueryType::Ast && matches!(name, "encoding" | "output_mode") {
             continue;
         }
         if is_set((name, active)) {

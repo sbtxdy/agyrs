@@ -7,8 +7,12 @@ use super::sample::{
 };
 use super::signatures::{format_compact_signature_item, format_signature_item};
 use crate::lang::split_normalized_lines;
-use agyrs_core::budget::{compute_water_fill_budgets, enforce_char_and_byte_budget, fit_sections};
+use agyrs_core::budget::{
+    compute_water_fill_budgets, enforce_char_and_byte_budget, fit_sections, slice_safe_chars,
+    slice_safe_chars_tail,
+};
 use agyrs_core::lang::FileLang;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 
@@ -138,6 +142,18 @@ fn format_outline_batch_tip(omitted_files: usize) -> String {
     }
 }
 
+/// Keep the distinguishing suffix of long identifiers, after filtering and deduplication.
+pub(super) fn display_symbol_name(name: &str) -> Cow<'_, str> {
+    const LIMIT: usize = 80;
+    const TAIL: usize = 24;
+    if slice_safe_chars(name, LIMIT).len() == name.len() {
+        return Cow::Borrowed(name);
+    }
+    let head = slice_safe_chars(name, LIMIT - TAIL - 3);
+    let tail = slice_safe_chars_tail(name, TAIL);
+    Cow::Owned(format!("{head}...{tail}"))
+}
+
 pub(crate) fn format_symbol_line(s: &FlatSymbol) -> String {
     let indent = "  ".repeat(s.depth);
     let span = if s.end_line > s.start_line {
@@ -145,9 +161,10 @@ pub(crate) fn format_symbol_line(s: &FlatSymbol) -> String {
     } else {
         format!("L{}", s.start_line)
     };
+    let name = display_symbol_name(&s.name);
     match s.detail.as_deref().filter(|d| !d.is_empty()) {
-        Some(detail) => format!("{indent}{span} [{}] {} ({detail})", s.kind, s.name),
-        None => format!("{indent}{span} [{}] {}", s.kind, s.name),
+        Some(detail) => format!("{indent}{span} [{}] {name} ({detail})", s.kind),
+        None => format!("{indent}{span} [{}] {name}", s.kind),
     }
 }
 

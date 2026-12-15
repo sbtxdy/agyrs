@@ -1,11 +1,13 @@
 //! Suggest executable tests with the narrowest available static evidence.
+#[cfg(test)]
+mod budget_tests;
 mod commands;
 mod history;
 
 use crate::dep_graph::{detect_dep_graph_root, infer_dep_graph_probe_start, reverse_dependents};
 use crate::workspace_io::{
-    DualBudget, Report, append_omitted_footer, compute_analyze_budget, read_bounded_text,
-    resolve_canonical_paths, validate_checked_cwd, validate_request_paths, walk_repo_files,
+    DualBudget, Report, compute_checks_budget, read_bounded_text, resolve_canonical_paths,
+    validate_checked_cwd, validate_request_paths, walk_repo_files,
 };
 use agyrs_core::lang::{is_test_path, named_js_test, test_base};
 use agyrs_core::paths::rel_posix_under;
@@ -296,22 +298,15 @@ fn rust_test_source(root: &Path, rel: &str, repo: Option<&RepoHandle>) -> Option
     read_bounded_text(&path, MAX_BYTES).map(Arc::from)
 }
 
-fn push_truncated_first_line(out: &mut String, line: &str, budget: DualBudget) -> bool {
+fn push_truncated_first_line(out: &mut String, line: &str, budget: DualBudget) {
     const SUFFIX: &str = "...";
-    let rem = budget.sub(out);
-    if rem.chars <= SUFFIX.len() + 1 || rem.bytes <= SUFFIX.len() + 1 {
-        return false;
+    let rem = budget.sub(out).sub(SUFFIX);
+    let by_chars = agyrs_core::budget::slice_safe_chars(line, rem.chars);
+    let prefix = agyrs_core::budget::slice_utf8_bytes(by_chars, rem.bytes);
+    if prefix.len() > 1 {
+        out.push_str(prefix);
+        out.push_str(SUFFIX);
     }
-    let max_chars = rem.chars - SUFFIX.len();
-    let max_bytes = rem.bytes - SUFFIX.len();
-    let by_chars = agyrs_core::budget::slice_safe_chars(line, max_chars);
-    let prefix = agyrs_core::budget::slice_utf8_bytes(by_chars, max_bytes);
-    if prefix.len() <= 1 {
-        return false;
-    }
-    out.push_str(prefix);
-    out.push_str(SUFFIX);
-    true
 }
 
 fn ranked_checks(
@@ -662,58 +657,92 @@ pub(crate) fn suggest(
     if incomplete {
         coverage.scan_gap("test_discovery_limit");
     }
-    let header = "Suggested Checks (run each command from the workspace root)";
-    let mut out = String::from(header);
+    render_checks(&ranked, budget, coverage)
+}
+
+fn render_checks(
+    ranked: &[(String, Reason)],
+    budget: DualBudget,
+    mut coverage: agyrs_core::continuation::Coverage,
+) -> Report {
+    const HEADER: &str = "Suggested Checks (run each command from the workspace root)";
+    const CARGO_NOTE: &str = " (0 tests total = compilation only)";
+    let mut out = String::from(HEADER);
     if ranked.is_empty() {
         out.push_str("\nNo matching test command found within the scan and output limits.");
         return Report::bounded(out, budget, coverage);
     }
-    let mut shown = 0usize;
+
+    // Rank already puts every T1 before T2/T3. Reserve executable rows before
+    // spending space on explanations, so a verbose reason cannot crowd out a test.
+    let mut spare = budget.sub(HEADER);
+    let mut rows = Vec::new();
     let mut warned = false;
-    for (idx, (cmd, reason)) in ranked.iter().take(6).enumerate() {
-        let warning = if !warned && cmd.contains("cargo test -p ") {
-            " (0 tests total = compilation only)"
+    for (cmd, reason) in ranked {
+        let row = format!("\n- [{}] {cmd}", reason.evidence.label());
+        let note = if !warned && cmd.contains("cargo test -p ") {
+            CARGO_NOTE
         } else {
             ""
         };
-        let full = format!(
-            "\n- [{}] {} — T{}: {}{}",
-            reason.evidence.label(),
-            cmd,
-            reason.priority.tier(),
-            reason.why,
-            warning
-        );
-        if budget.fits_joined(&out, "", &full) {
-            out.push_str(&full);
-            warned |= !warning.is_empty();
-            shown += 1;
-            continue;
-        }
-        coverage.omit("output_budget");
-        let compact = format!("\n- [{}] {}", reason.evidence.label(), cmd);
-        if budget.fits_joined(&out, "", &compact) {
-            out.push_str(&compact);
-            shown += 1;
-            continue;
-        }
-        if idx == 0 && push_truncated_first_line(&mut out, &compact, budget) {
-            shown += 1;
-        }
-        break;
-    }
-    let omitted = ranked.len().saturating_sub(shown);
-    if omitted > 0 {
-        coverage.omit(if shown == 6 {
-            "check_limit"
+        let left = ranked.len() - rows.len() - 1;
+        let reserve = if left > 0 {
+            format!("\n... (+{left} more)")
         } else {
-            "output_budget"
-        });
-        let noun = if omitted == 1 { "check" } else { "checks" };
-        let footer = format!("\n... (+{omitted} more {noun} omitted)");
-        let short_footer = format!("\n... (+{omitted} more)");
-        append_omitted_footer(&mut out, budget, &footer, &short_footer);
+            String::new()
+        };
+        if !spare.fits_joined(&row, note, &reserve) {
+            if rows.is_empty() {
+                coverage.omit("output_budget");
+                // Keep the top command visible under very small budgets, even if
+                // the count has to move into the heading ahead of a clipped row.
+                out = if left > 0 {
+                    format!("Suggested Checks (workspace root, +{left} more)")
+                } else {
+                    "Suggested Checks".into()
+                };
+                if budget.sub(&out).fits(&row) {
+                    out.push_str(&row);
+                    if budget.sub(&out).fits(note) {
+                        out.push_str(note);
+                    }
+                } else {
+                    push_truncated_first_line(&mut out, &row, budget);
+                }
+                return Report::bounded(out, budget, coverage);
+            }
+            break;
+        }
+        spare = spare.sub(&row).sub(note);
+        warned |= !note.is_empty();
+        rows.push((row, reason, note));
     }
+    let omitted = ranked.len() - rows.len();
+    let mut footer = String::new();
+    if omitted > 0 {
+        coverage.omit("output_budget");
+        let noun = if omitted == 1 { "check" } else { "checks" };
+        footer = format!("\n... (+{omitted} more {noun} omitted)");
+        if !spare.fits(&footer) {
+            footer = format!("\n... (+{omitted} more)");
+        }
+        spare = spare.sub(&footer);
+    }
+    for (row, reason, note) in rows {
+        out.push_str(&row);
+        let tier = reason.priority.tier();
+        let mut detail = format!(" — T{tier}: {}", reason.why);
+        if !spare.fits(&detail) {
+            coverage.omit("output_budget");
+            detail = format!(" — T{tier}");
+        }
+        if spare.fits(&detail) {
+            out.push_str(&detail);
+            spare = spare.sub(&detail);
+        }
+        out.push_str(note);
+    }
+    out.push_str(&footer);
     Report::bounded(out, budget, coverage)
 }
 
@@ -783,7 +812,7 @@ pub(crate) async fn for_paths(
         }
         relative.push(rel);
     }
-    let (budget, deadline) = compute_analyze_budget(&config, max_chars);
+    let (budget, deadline) = compute_checks_budget(&config, max_chars);
     collect_checks(
         &root,
         relative,

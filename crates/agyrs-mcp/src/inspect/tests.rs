@@ -4,6 +4,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "caller_order_tests.rs"]
+mod caller_order_tests;
+
 struct Fixture(PathBuf);
 
 impl Fixture {

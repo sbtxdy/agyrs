@@ -334,6 +334,7 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
     (arg) => arg !== "--ipc" && arg !== "--hot-reload" && arg !== "--hot-reload-worker",
   );
   let profile = "all";
+  let eager;
   let hasExplicitTools = false;
   let readOnly = false;
   for (let i = 0; i < flags.length; i += 1) {
@@ -342,6 +343,8 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
       profile = flags[++i];
     } else if (arg.startsWith("--profile=")) {
       profile = arg.slice("--profile=".length);
+    } else if (arg === "--eager-tools" || arg.startsWith("--eager-tools=")) {
+      eager = arg === "--eager-tools" ? flags[++i] : arg.slice("--eager-tools=".length);
     } else if (arg === "--tools" || arg.startsWith("--tools=")) {
       hasExplicitTools = true;
       if (arg === "--tools") i += 1;
@@ -373,11 +376,16 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
         throw new Error(`Expected ${expectedNames.length} default ${profile} tools [${expectedNames.join(", ")}], got [${actualNames.join(", ")}]`);
       }
     }
-    for (const [name, settings] of Object.entries(server.tools ?? {})) {
-      const tool = tools.find((entry) => entry.name === name);
-      if (!tool || (settings.eager === true && tool._meta?.["anthropic/alwaysLoad"] !== true)) {
-        throw new Error(`Configured tool '${name}' or its eager setting disagrees with tools/list`);
-      }
+    // Antigravity reads tools.*.eager from the registration, independent of MCP metadata.
+    const configured = Object.entries(server.tools ?? {});
+    for (const [name] of configured) {
+      if (!tools.some(entry => entry.name === name)) throw new Error(`Configured tool '${name}' is missing from tools/list`);
+    }
+    if (eager != null) {
+      const expected = eager.trim().toLowerCase() === "none" ? []
+        : [...new Set(eager.split(",").map(name => name.trim()).filter(Boolean))].sort(ordinalCompare);
+      const marked = configured.filter(([, settings]) => settings.eager === true).map(([name]) => name).sort(ordinalCompare);
+      if (expected.join() !== marked.join()) throw new Error(`Registration eager [${marked}] differs from --eager-tools [${expected}]`);
     }
     return tools.map((entry) => entry.name);
   } catch (err) {

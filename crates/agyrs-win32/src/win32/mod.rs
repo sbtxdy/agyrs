@@ -27,7 +27,7 @@ mod tcp;
 pub use cmd_batch::{
     MAX_CMD_EXE_CMDLINE_UTF16, MAX_WIN32_CMDLINE_UTF16, build_cmd_batch_command_line,
 };
-pub use codepage::{WindowsCodePages, system_code_pages};
+pub use codepage::{WindowsCodePages, chinese_system_locale_code_page, system_code_pages};
 pub use console_break::{CONSOLE_BREAK_HELPER_ARG, run_console_break_helper};
 pub use file_locks::{FILE_LOCK_QUERY_TIMEOUT, FileLockOwner, FileLocksInfo, query_file_locks};
 pub use fs_native::{

@@ -1,13 +1,23 @@
 //! Per-query match accumulator, truncation accounting, and result finalization.
 
+mod definition_body;
+
 use super::discover::TargetFile;
 use super::matcher::trim_lines_to_matches;
-use crate::ast::ast_filter::{AstPostprocessStats, count_defs_and_refs};
+use crate::ast::ast_filter::{AstCaches, AstPostprocessStats, count_defs_and_refs};
 use crate::parse::types::{
-    DIR_PER_FILE_CAP, FileMatches, OutputMode, SearchLine, SearchQuery, SkipTracker,
+    DIR_PER_FILE_CAP, FileMatches, OutputMode, QueryBudget, SearchLine, SearchQuery, SkipTracker,
     TextSearchResult,
 };
+pub(super) use definition_body::DefinitionScan;
+use definition_body::{DefinitionFile, DefinitionMatches, DefinitionPage};
 use std::path::PathBuf;
+
+#[derive(Debug, Default)]
+pub(crate) struct ScanStats {
+    pub ast: AstPostprocessStats,
+    pub definition_page: Option<DefinitionPage>,
+}
 
 pub(crate) struct MatchedFileOutcome {
     pub(crate) rel_file: String,
@@ -25,6 +35,7 @@ pub(crate) struct MatchedFileOutcome {
 
 pub(crate) enum FileScanOutcome {
     Matched(Box<MatchedFileOutcome>),
+    Definitions(Box<DefinitionFile>),
     NoMatch,
     BinarySkip,
     Oversized(String),
@@ -54,6 +65,9 @@ impl FileScanOutcome {
 
 pub(crate) struct QueryAccumulator<'a> {
     pub(crate) query: &'a SearchQuery,
+    caches: &'a AstCaches,
+    budget: &'a QueryBudget,
+    definitions: DefinitionMatches,
     pub(crate) is_file_target: bool,
     pub(crate) has_ast_filters: bool,
     pub(crate) summary_like: bool,
@@ -79,17 +93,22 @@ pub(crate) struct QueryAccumulator<'a> {
 impl<'a> QueryAccumulator<'a> {
     pub(crate) fn new(
         query: &'a SearchQuery,
+        caches: &'a AstCaches,
+        budget: &'a QueryBudget,
         is_file_target: bool,
         post_per_file_cap: usize,
         run_enclosing: bool,
         skips: SkipTracker,
     ) -> Self {
-        let has_ast_filters = query.has_ast_filters();
+        let has_ast_filters = query.has_ast_filters() || query.definition_body;
         let summary_like = query.output_mode.is_summary_like();
         let is_aggregate_summary = query.output_mode == OutputMode::Summary;
         let needs_count_enclosing = query.output_mode == OutputMode::Count && query.enclosing;
         Self {
             query,
+            caches,
+            budget,
+            definitions: DefinitionMatches::default(),
             is_file_target,
             has_ast_filters,
             summary_like,
@@ -144,6 +163,20 @@ impl<'a> QueryAccumulator<'a> {
                     return true;
                 }
                 self.probe_incomplete = true;
+            }
+            FileScanOutcome::Definitions(file) => {
+                self.saw_raw_match = true;
+                self.ast_stats.filtered_noise += file.filtered.0;
+                self.ast_stats.filtered_defs += file.filtered.1;
+                self.ast_stats.filtered_refs += file.filtered.2;
+                // A reference filling the current window cannot end discovery: later
+                // files may contain a higher-priority definition.
+                self.definitions.push(
+                    *file,
+                    self.query,
+                    self.is_file_target,
+                    &mut self.omitted_names,
+                );
             }
             FileScanOutcome::Matched(matched) => {
                 let m = *matched;
@@ -266,7 +299,9 @@ impl<'a> QueryAccumulator<'a> {
             FileScanOutcome::Unreadable(s) => self.skips.record_unreadable(s),
             FileScanOutcome::TimedOut => self.probe_incomplete = true,
             FileScanOutcome::Cancelled => self.cancelled = true,
-            FileScanOutcome::NoMatch | FileScanOutcome::Matched(_) => {}
+            FileScanOutcome::NoMatch
+            | FileScanOutcome::Matched(_)
+            | FileScanOutcome::Definitions(_) => {}
         }
     }
 
@@ -278,7 +313,7 @@ impl<'a> QueryAccumulator<'a> {
         external_base: Option<String>,
         empty_hint: Option<String>,
         skipped_default_noise: usize,
-    ) -> (TextSearchResult, AstPostprocessStats) {
+    ) -> (TextSearchResult, ScanStats) {
         if self.summary_like {
             if self.has_ast_filters && self.run_enclosing && self.saw_raw_match {
                 self.ast_stats.has_enclosing = true;
@@ -328,18 +363,15 @@ impl<'a> QueryAccumulator<'a> {
                     skip_notes: self.skips.to_info(),
                     skipped_default_noise,
                 },
-                if self.has_ast_filters {
-                    self.ast_stats
-                } else {
-                    AstPostprocessStats::default()
+                ScanStats {
+                    ast: if self.has_ast_filters {
+                        self.ast_stats
+                    } else {
+                        AstPostprocessStats::default()
+                    },
+                    definition_page: None,
                 },
             );
-        }
-
-        if self.has_ast_filters && self.run_enclosing && self.saw_raw_match {
-            self.ast_stats.has_enclosing = true;
-            (self.ast_stats.total_defs, self.ast_stats.total_refs) =
-                count_defs_and_refs(&self.files);
         }
 
         let content_truncated = self.truncated || self.any_file_truncated || discovery_truncated;
@@ -349,24 +381,42 @@ impl<'a> QueryAccumulator<'a> {
             && (!self.omitted_names.is_empty() || content_lower_bound))
             .then_some(self.files.len() + self.omitted_names.len());
 
+        let mut result = TextSearchResult {
+            files: self.files,
+            total_matches: self.total_matches,
+            truncated: content_truncated,
+            budget_exceeded: discovery_budget_exceeded || self.scan_timed_out,
+            discovery_truncated,
+            single_file_skip_note: None,
+            per_file_cap_files: self.per_file_cap_files,
+            total_matched_files,
+            total_matched_files_lower_bound: content_truncated && content_lower_bound,
+            omitted_files: self.omitted_names,
+            external_base,
+            empty_hint,
+            skip_notes: self.skips.to_info(),
+            skipped_default_noise,
+        };
+        let definition_page = self.query.definition_body.then(|| {
+            self.definitions.finish(
+                self.query,
+                self.is_file_target,
+                self.caches,
+                self.budget,
+                &mut result,
+            )
+        });
+        if self.has_ast_filters && self.run_enclosing && self.saw_raw_match {
+            self.ast_stats.has_enclosing = true;
+            (self.ast_stats.total_defs, self.ast_stats.total_refs) =
+                count_defs_and_refs(&result.files);
+        }
         (
-            TextSearchResult {
-                files: self.files,
-                total_matches: self.total_matches,
-                truncated: content_truncated,
-                budget_exceeded: discovery_budget_exceeded || self.scan_timed_out,
-                discovery_truncated,
-                single_file_skip_note: None,
-                per_file_cap_files: self.per_file_cap_files,
-                total_matched_files,
-                total_matched_files_lower_bound: content_truncated && content_lower_bound,
-                omitted_files: self.omitted_names,
-                external_base,
-                empty_hint,
-                skip_notes: self.skips.to_info(),
-                skipped_default_noise,
+            result,
+            ScanStats {
+                ast: self.ast_stats,
+                definition_page,
             },
-            self.ast_stats,
         )
     }
 }

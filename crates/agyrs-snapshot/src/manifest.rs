@@ -14,6 +14,7 @@ use std::path::Path;
 use std::time::Instant;
 
 const DEFAULT_MAX_MANIFEST_BYTES: usize = 65_536;
+pub(crate) const MAX_MANIFEST_SUBDIRS: usize = 12;
 
 const KEY_DOC_PRIORITY: &[&str] = &[
     "agents.md",
@@ -29,9 +30,11 @@ const MANIFEST_SKIP_SUBDIRS: &[&str] = &[
     "docs", "doc", "assets", "scripts", "test", "tests", "fixtures", "examples",
 ];
 
+pub(crate) const PROJECT_CONTAINERS: &[&str] = &[
+    "apps", "packages", "crates", "services", "libs", "modules", "projects",
+];
 const PRIORITY_MANIFEST_SUBDIRS: &[&str] = &[
-    "apps", "packages", "crates", "services", "libs", "modules", "src", "app", "lib", "server",
-    "web", "client", "api", "frontend", "backend", "mobile", "cli",
+    "src", "app", "lib", "server", "web", "client", "api", "frontend", "backend", "mobile", "cli",
 ];
 
 /// Reads a bounded UTF-8 file, rejecting oversized files and stripping any leading UTF-8 BOM.
@@ -219,18 +222,20 @@ pub(crate) fn collect_manifest_subdir_names(scan: &WorkspaceDirScan) -> Vec<Stri
         .cloned()
         .collect();
     subdirs.sort_by(|a, b| {
-        let a_prio = PRIORITY_MANIFEST_SUBDIRS
+        let a_prio = PROJECT_CONTAINERS
             .iter()
+            .chain(PRIORITY_MANIFEST_SUBDIRS)
             .any(|p| p.eq_ignore_ascii_case(a));
-        let b_prio = PRIORITY_MANIFEST_SUBDIRS
+        let b_prio = PROJECT_CONTAINERS
             .iter()
+            .chain(PRIORITY_MANIFEST_SUBDIRS)
             .any(|p| p.eq_ignore_ascii_case(b));
         b_prio
             .cmp(&a_prio)
             .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
             .then_with(|| a.cmp(b))
     });
-    subdirs.truncate(12);
+    subdirs.truncate(MAX_MANIFEST_SUBDIRS);
     subdirs
 }
 
@@ -261,17 +266,12 @@ pub(crate) fn build_manifest_summary_from_scan(
             if Instant::now() >= deadline {
                 break;
             }
+            if !scan.subdir_entries.contains_key(&sub) && !scan.unreadable_subdirs.contains(&sub) {
+                let result = read_subdir_once(&workspace_dir.join(&sub), deadline, None);
+                scan.record_subdir(sub.clone(), result);
+            }
             if scan.unreadable_subdirs.contains(&sub) {
                 continue;
-            }
-            if !scan.subdir_entries.contains_key(&sub) {
-                if let Some((entries, files)) = read_subdir_once(workspace_dir, &sub) {
-                    scan.subdir_entries.insert(sub.clone(), entries);
-                    scan.subdir_files.insert(sub.clone(), files);
-                } else {
-                    scan.unreadable_subdirs.insert(sub);
-                    continue;
-                }
             }
             let prefix = format!("{sub}/");
             let filtered_sub: Option<HashSet<String>> = scan.subdir_files.get(&sub).map(|files| {

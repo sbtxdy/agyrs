@@ -5,9 +5,12 @@ use crate::exec::{ExecOptions, Runtime, validate_command_and_stdin};
 use crate::jobs::{ReadySpec, validate_readiness};
 use crate::output::compile_log_pattern;
 use crate::shared::limits::{FOREGROUND_MS, MAX_JOB_WAIT_MS, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS};
+use crate::shared::win_path::is_batch_path;
+use crate::win32::{MAX_WIN32_CMDLINE_UTF16, SpawnSpec};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::Path;
 
 /// Startup readiness configuration accepted by `job_start`.
 // Intentionally omits deny_unknown_fields because #[serde(flatten)] breaks strict unknown-field checks; MCP parses JobStartReadyInput first.
@@ -57,7 +60,12 @@ impl OneShotExecInput {
                         .iter()
                         .map(|arg| 1 + arg.encode_utf16().count())
                         .sum::<usize>();
-                if raw_units > crate::win32::MAX_WIN32_CMDLINE_UTF16 {
+                // Bound the input before quoting. Explicit batch shims report unrepresentable
+                // arguments at launch through the cmd.exe-specific SPAWN_FAILED path.
+                if raw_units > MAX_WIN32_CMDLINE_UTF16
+                    || (!is_batch_path(Path::new(&program))
+                        && !SpawnSpec::win32_command_line_fits(&program, args))
+                {
                     return Err("program/args exceed the Windows command-line limit.".into());
                 }
                 (program, Runtime::Native)

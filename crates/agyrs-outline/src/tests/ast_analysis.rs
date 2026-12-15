@@ -718,6 +718,19 @@ fn ast_analyzer_handles_utf8_bom_across_syntax_noise_imports_and_bundle() {
 }
 
 #[test]
+fn embedded_method_names_have_exact_file_positions_on_initial_and_later_script_lines() {
+    let source = "<script>class Demo { /* 中文 */ first() {}\n  second() {} }</script>";
+    for path in ["demo.html", "demo.vue", "demo.svelte", "demo.astro"] {
+        let symbols = TreeSitterAstAnalyzer.extract_symbols_from_str(Path::new(path), source);
+        let script = symbols.iter().find(|sym| sym.kind == "script").unwrap();
+        let methods = &script.children[0].children;
+        let column = source.find("first").unwrap() as u32;
+        assert_eq!(methods[0].name_position, Some((1, column)), "{path}");
+        assert_eq!(methods[1].name_position, Some((2, 2)), "{path}");
+    }
+}
+
+#[test]
 fn vue_and_svelte_check_syntax_and_extract_noise_spans_across_script_template_and_style() {
     let analyzer = TreeSitterAstAnalyzer;
 

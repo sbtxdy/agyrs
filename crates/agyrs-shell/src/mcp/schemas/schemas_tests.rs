@@ -558,6 +558,78 @@ fn job_wait_accepts_verify_compact_and_forwards_to_read_options() {
 }
 
 #[test]
+fn failure_context_accepts_only_encoding_as_a_read_option() {
+    let def = tool_definition_by_name("log_read").unwrap();
+    assert!(
+        def["inputSchema"]["properties"]["failure_context"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("options.encoding")
+    );
+    for id in ["job_id", "log_id"] {
+        for enc in ["auto", "utf-16le", "gb18030"] {
+            let req = parse_log_read_args(json!({
+                id: "target", "failure_context": true, "options": {"encoding": enc}
+            }))
+            .unwrap();
+            assert!(req.failure_context);
+            assert_eq!(req.options.encoding.unwrap().as_str(), enc);
+        }
+    }
+    let omitted = parse_log_read_args(json!({"job_id":"target","failure_context":true})).unwrap();
+    for options in [
+        Value::Null,
+        json!({}),
+        json!({"encoding":null, "tail_bytes":null}),
+    ] {
+        let req = parse_log_read_args(
+            json!({"job_id":"target","failure_context":true,"options":options}),
+        )
+        .unwrap();
+        assert_eq!(req, omitted);
+    }
+    for extra in [
+        json!({"tail_bytes": 1}),
+        json!({"tail_lines": 1}),
+        json!({"visible_offset_bytes": 0}),
+        json!({"stderr_visible_offset_bytes": 0}),
+        json!({"filter_regex": "error"}),
+        json!({"context_lines": 0}),
+        json!({"max_matches": 2}),
+        json!({"case_sensitive": false}),
+        json!({"strip_ansi": true}),
+        json!({"verify_compact": "off"}),
+        json!({"digest": false}),
+        json!({"unknown": true}),
+    ] {
+        let mut options = extra;
+        options["encoding"] = json!("gb18030");
+        assert!(
+            parse_log_read_args(json!({
+                "log_id": "log-enc", "failure_context": true, "options": options
+            }))
+            .is_err(),
+            "{options}"
+        );
+    }
+    for extra in [
+        json!({"stream": "both"}),
+        json!({"offset_bytes": 0}),
+        json!({"stderr_offset_bytes": 0}),
+        json!({"include_output": false}),
+        json!({"job_id": "second"}),
+        json!({"options": {"encoding": "utf-16be"}}),
+    ] {
+        let mut args =
+            json!({"log_id":"log-enc", "failure_context":true, "options":{"encoding":"auto"}});
+        args.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        assert!(parse_log_read_args(args.clone()).is_err(), "{args}");
+    }
+}
+
+#[test]
 fn log_read_schema_and_parser_accept_encoding_override() {
     use crate::output::StreamEncoding;
 

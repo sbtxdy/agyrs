@@ -3,26 +3,34 @@ use crate::ts::walk::{
     MAX_AST_ANALYSIS_BYTES, WalkControl, tree_sitter_language, walk_tree_preorder,
 };
 use agyrs_core::lang::{FileLang, detect_file_lang};
-use agyrs_core::rev::sha256_bytes;
 use agyrs_core::structural::{
-    CancellationToken, StructuralMatch, StructuralMatches, StructuralPattern, StructuralTemplate,
-    metavariable_name,
+    CancellationToken, MAX_MATCHES, MAX_PATTERN_BYTES, StructuralMatches, StructuralMode,
+    StructuralPattern, StructuralScan, StructuralSource, StructuralTemplate, metavariable_name,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use tree_sitter::{Node, ParseOptions, Parser, Tree};
 
-const MAX_PATTERN_BYTES: usize = 4096;
+mod matching;
+mod syntax;
+use matching::Matcher;
+
 const MAX_VARIABLES: usize = 32;
-const MAX_MATCHES: usize = 10_000;
 const MAX_VISITS: usize = 4_000_000;
 const CANCELLED: &str = "AST matching cancelled";
+
+struct Variable {
+    name: String,
+    variadic: bool,
+}
 
 struct Pattern {
     language: FileLang,
     text: String,
     tree: Tree,
-    variables: BTreeMap<usize, String>,
+    snippet: std::ops::Range<usize>,
+    variables: BTreeMap<usize, Variable>,
+    sequences: BTreeSet<usize>,
     required_literal: Option<std::ops::Range<usize>>,
 }
 
@@ -32,37 +40,112 @@ fn literal(node: Node<'_>) -> bool {
         "string"
             | "string_literal"
             | "raw_string_literal"
+            | "interpreted_string_literal"
+            | "verbatim_string_literal"
+            | "interpolated_string_expression"
+            | "raw_string"
+            | "ansi_c_string"
+            | "heredoc_body"
             | "template_string"
             | "char_literal"
+            | "character_literal"
+            | "rune_literal"
             | "regex"
-            | "comment"
-            | "line_comment"
-            | "block_comment"
     )
 }
 
-fn pattern_node(tree: &Tree, length: usize) -> Result<Node<'_>, String> {
+fn ignored(node: Node<'_>, text: &str) -> bool {
+    matches!(node.kind(), "comment" | "line_comment" | "block_comment")
+        || (node.kind() == "command_argument_sep" && text[node.byte_range()].trim().is_empty())
+}
+
+fn only_child<'a>(node: Node<'a>, text: &str) -> Option<Node<'a>> {
+    let mut cursor = node.walk();
+    let mut children = node
+        .named_children(&mut cursor)
+        .filter(|&n| !ignored(n, text));
+    let child = children.next()?;
+    children.next().is_none().then_some(child)
+}
+
+fn pattern_node<'a>(
+    tree: &'a Tree,
+    text: &str,
+    snippet: &std::ops::Range<usize>,
+) -> Result<Node<'a>, String> {
     let root = tree.root_node();
     let invalid = "AST pattern must be a single complete expression or statement";
     if root.has_error() {
         return Err("AST pattern syntax error".into());
     }
-    if root.named_child_count() != 1 {
+    // A shell background operator, for example, is an anonymous sibling of
+    // the command. Dropping it would silently broaden the query.
+    if root
+        .children(&mut root.walk())
+        .any(|n| !n.is_named() && n.kind() != ";" && !text[n.byte_range()].trim().is_empty())
+    {
         return Err(invalid.into());
     }
-    let mut node = root.named_child(0).ok_or(invalid)?;
+    let mut node = only_child(root, text).ok_or(invalid)?;
+    if snippet.start != 0 {
+        if node.kind() != "compound_statement" {
+            return Err(invalid.into());
+        }
+        node = only_child(node, text).ok_or(invalid)?;
+    }
+    // PowerShell wraps a program in a statement list and each command in
+    // one or more pipeline nodes. C# wraps top-level statements as globals.
+    if matches!(node.kind(), "statement_list" | "global_statement") {
+        node = only_child(node, text).ok_or(invalid)?;
+    }
+    while matches!(node.kind(), "pipeline" | "pipeline_chain") {
+        let Some(inner) = only_child(node, text) else {
+            break;
+        };
+        node = inner;
+    }
     if node.kind() == "expression_statement"
-        && let Some(expression) = node.named_child(0)
-        && expression.byte_range() == (0..length)
+        && let Some(expression) = only_child(node, text)
+        && !node
+            .children(&mut node.walk())
+            .any(|n| n.kind() == ";" && n.start_byte() < snippet.end)
     {
         node = expression;
     }
-    if node.byte_range() != (0..length) || node.is_extra() {
+    if node.is_extra() || node.is_missing() || node.byte_range().is_empty() {
         return Err(invalid.into());
     }
     Ok(node)
 }
 
+struct Placeholder<'a> {
+    start: usize,
+    name: &'a str,
+    variadic: bool,
+}
+
+impl<'a> Placeholder<'a> {
+    fn parse(pattern: &'a str, start: usize) -> Result<Self, String> {
+        let tail = &pattern[start + 1..];
+        let variadic = tail.starts_with("$$");
+        let tail = tail.strip_prefix("$$").unwrap_or(tail);
+        let name =
+            if tail.starts_with('_') && tail.as_bytes().get(1).is_none_or(|&b| !is_ident_byte(b)) {
+                "_"
+            } else {
+                metavariable_name(tail)?
+            };
+        Ok(Self {
+            start,
+            name,
+            variadic,
+        })
+    }
+
+    fn end(&self) -> usize {
+        self.start + self.name.len() + if self.variadic { 3 } else { 1 }
+    }
+}
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || !b.is_ascii()
 }
@@ -257,7 +340,7 @@ fn try_skip_js_regex(bytes: &[u8], start: usize, is_tsx: bool) -> Option<usize> 
 fn scan_pattern_placeholders(
     language: FileLang,
     pattern: &str,
-) -> Result<Vec<(usize, &str)>, String> {
+) -> Result<Vec<Placeholder<'_>>, String> {
     let bytes = pattern.as_bytes();
     let js_like = matches!(
         language,
@@ -360,9 +443,9 @@ fn scan_pattern_placeholders(
                 if placeholders.len() == MAX_VARIABLES {
                     return Err("AST pattern exceeds 32 metavariable occurrences".into());
                 }
-                let name = metavariable_name(&pattern[i + 1..])?;
-                placeholders.push((i, name));
-                i += 1 + name.len();
+                let placeholder = Placeholder::parse(pattern, i)?;
+                i = placeholder.end();
+                placeholders.push(placeholder);
                 regex_allowed = false;
             }
             b if b.is_ascii_alphabetic() || b == b'_' => {
@@ -408,82 +491,260 @@ fn scan_pattern_placeholders(
     Ok(placeholders)
 }
 
-pub(super) fn compile(language: &str, pattern: &str) -> Result<Box<dyn StructuralPattern>, String> {
-    let language = match language {
-        "rust" | "rs" => FileLang::Rust,
-        "javascript" | "js" => FileLang::JavaScript,
-        "typescript" | "ts" => FileLang::TypeScript,
-        "tsx" => FileLang::Tsx,
-        "python" | "py" => FileLang::Python,
-        _ => {
-            return Err(
-                "unsupported AST language; use rust, javascript, typescript, tsx or python".into(),
-            );
-        }
+fn native_shell_variable(language: FileLang, pattern: &str, var: &Placeholder<'_>) -> bool {
+    let escape = match language {
+        FileLang::PowerShell => b'`',
+        FileLang::Bash => b'\\',
+        _ => return false,
     };
+    let escapes = pattern.as_bytes()[..var.start]
+        .iter()
+        .rev()
+        .take_while(|&&b| b == escape)
+        .count();
+    if escapes % 2 == 1 {
+        return true;
+    }
+    if var.variadic {
+        return false;
+    }
+    let suffix = &pattern[var.end()..];
+    // Keep PowerShell's pipeline receiver in e.g. $_.Name. An independent
+    // $_ argument is still an anonymous wildcard in every language.
+    if language == FileLang::PowerShell {
+        return suffix.starts_with(':')
+            || (var.name == "_" && suffix.starts_with(['.', '[', '?']))
+            || matches!(
+                var.name,
+                "HOME"
+                    | "PWD"
+                    | "PID"
+                    | "PSHOME"
+                    | "PSSCRIPTROOT"
+                    | "PSITEM"
+                    | "TRUE"
+                    | "FALSE"
+                    | "NULL"
+            );
+    }
+    matches!(var.name, "HOME" | "PWD" | "PATH" | "PID" | "SHELL" | "USER")
+}
+
+// Use the linked grammars' literal/comment ranges, including raw strings and
+// here-strings. This first tree can contain errors before marker replacement.
+fn linked_placeholders(language: FileLang, pattern: &str) -> Result<Vec<Placeholder<'_>>, String> {
+    let tree = parse_tree_for_lang(language, pattern).ok_or("AST grammar unavailable")?;
+    let mut protected = vec![false; pattern.len()];
+    walk_tree_preorder(tree.root_node(), |node| {
+        if literal(node) || ignored(node, pattern) || node.kind() == "braced_variable" {
+            protected[node.byte_range()].fill(true);
+            return WalkControl::SkipChildren;
+        }
+        WalkControl::Continue
+    });
+    let shell = matches!(language, FileLang::PowerShell | FileLang::Bash);
+    let mut placeholders = Vec::new();
+    let mut end = 0;
+    for (start, _) in pattern.match_indices('$') {
+        if start < end || protected[start] {
+            continue;
+        }
+        let var = match Placeholder::parse(pattern, start) {
+            Ok(var) => var,
+            // $path, $env:PATH, $1, $(...) and other native shell syntax.
+            Err(_) if shell => continue,
+            Err(err) => return Err(err),
+        };
+        if native_shell_variable(language, pattern, &var) {
+            end = var.end();
+            continue;
+        }
+        if placeholders.len() == MAX_VARIABLES {
+            return Err("AST pattern exceeds 32 metavariable occurrences".into());
+        }
+        end = var.end();
+        placeholders.push(var);
+    }
+    Ok(placeholders)
+}
+
+fn placeholder_node<'a>(
+    root: Node<'a>,
+    var: &Placeholder<'_>,
+    language: FileLang,
+) -> Result<Node<'a>, String> {
+    let range = var.start..var.end();
+    let mut node = root
+        .named_descendant_for_byte_range(range.start, range.end)
+        .filter(|n| {
+            n.byte_range() == range
+                && (n.kind().ends_with("identifier")
+                    || matches!(
+                        (language, n.kind()),
+                        (FileLang::PowerShell, "variable") | (FileLang::Bash, "word")
+                    ))
+        })
+        .ok_or_else(|| format!("${} must occupy one complete AST identifier", var.name))?;
+    if node.byte_range() == root.byte_range() {
+        return Err("an AST pattern cannot be only a metavariable".into());
+    }
+    if std::iter::successors(node.parent(), Node::parent).any(literal) {
+        return Err(format!("${} cannot occur inside an AST literal", var.name));
+    }
+    // An argument can be wrapped in several single-child expression nodes.
+    // Bind at its list boundary, including the leading $ of a PS variable.
+    if var.variadic
+        || matches!(
+            language,
+            FileLang::PowerShell | FileLang::CSharp | FileLang::Bash
+        )
+    {
+        while let Some(parent) = node.parent() {
+            if parent.byte_range() != range
+                || parent == root
+                || matches!(
+                    parent.kind(),
+                    "argument_expression_list"
+                        | "command_elements"
+                        | "command_name"
+                        | "statement_list"
+                        | "expression_list"
+                )
+            {
+                break;
+            }
+            node = parent;
+        }
+    }
+    Ok(node)
+}
+
+fn sequence_parent(node: Node<'_>) -> Result<Node<'_>, String> {
+    let err = "$$$ metavariables must occupy a complete list element";
+    let parent = node.parent().ok_or(err)?;
+    match parent.kind() {
+        // Optional PowerShell wrappers are absent for empty argument lists.
+        "command_elements" | "argument_expression_list" => {
+            parent.parent().ok_or_else(|| err.into())
+        }
+        "argument_list"
+        | "arguments"
+        | "array"
+        | "array_expression"
+        | "list"
+        | "tuple"
+        | "tuple_expression"
+        | "expression_list"
+        | "parameters"
+        | "formal_parameters"
+        | "parameter_list"
+        | "formal_parameter_list"
+        | "initializer_list"
+        | "token_tree"
+        | "command" => Ok(parent),
+        _ => Err(err.into()),
+    }
+}
+
+pub(super) fn compile(language: &str, pattern: &str) -> Result<Box<dyn StructuralPattern>, String> {
+    let (language, _) = agyrs_core::structural::structural_language(language)?;
     if pattern.len() > MAX_PATTERN_BYTES || pattern.trim().is_empty() || pattern.contains('\0') {
         return Err("AST pattern must be nonempty, fit 4 KiB and contain no NUL".into());
     }
     let pattern = pattern.trim();
-    let placeholders = scan_pattern_placeholders(language, pattern)?;
+    let placeholders = match language {
+        FileLang::Rust
+        | FileLang::JavaScript
+        | FileLang::TypeScript
+        | FileLang::Tsx
+        | FileLang::Python => scan_pattern_placeholders(language, pattern)?,
+        _ => linked_placeholders(language, pattern)?,
+    };
     let mut text = String::with_capacity(pattern.len());
     let mut last = 0;
-    for &(start, _) in &placeholders {
-        text.push_str(&pattern[last..start]);
-        text.push('_');
-        last = start + 1;
+    for var in &placeholders {
+        text.push_str(&pattern[last..var.start]);
+        text.push(if language == FileLang::PowerShell {
+            '$'
+        } else {
+            '_'
+        });
+        if var.variadic {
+            text.push_str("__");
+        }
+        text.push_str(var.name);
+        last = var.end();
     }
     text.push_str(&pattern[last..]);
     let parse = |input: &str| parse_tree_for_lang(language, input).ok_or("AST grammar unavailable");
     let mut tree = parse(&text)?;
-    let mut with_semicolon = None;
-    if language == FileLang::Rust && tree.root_node().has_error() && !text.ends_with(';') {
-        let candidate = format!("{text};");
-        tree = parse(&candidate)?;
-        with_semicolon = Some(candidate);
+    let mut snippet = 0..text.len();
+    if tree.root_node().has_error()
+        && matches!(
+            language,
+            FileLang::Rust
+                | FileLang::Go
+                | FileLang::C
+                | FileLang::Cpp
+                | FileLang::Java
+                | FileLang::CSharp
+        )
+        && !text.ends_with(';')
+    {
+        // Terminate trailing line comments before supplying punctuation.
+        text.push_str(if language == FileLang::Go {
+            "\n"
+        } else {
+            "\n;"
+        });
+        tree = parse(&text)?;
     }
-    let root = match (pattern_node(&tree, text.len()), with_semicolon) {
-        (Ok(node), _) => node,
-        (Err(err), Some(candidate)) => {
-            let node = pattern_node(&tree, candidate.len())?;
-            if node.kind() == "expression_statement" {
-                return Err(err);
-            }
-            text = candidate;
-            node
-        }
-        (Err(err), None) => return Err(err),
-    };
-    let mut variables = BTreeMap::new();
-    for (start, name) in placeholders {
-        let end = start + 1 + name.len();
-        let node = root
-            .named_descendant_for_byte_range(start, end)
-            .filter(|node| {
-                node.byte_range() == (start..end)
-                    && node.child_count() == 0
-                    && node.kind().ends_with("identifier")
-            })
-            .ok_or_else(|| format!("${name} must occupy one complete AST identifier"))?;
-        if node.id() == root.id() {
-            return Err("an AST pattern cannot be only a metavariable".into());
-        }
-        if std::iter::successors(node.parent(), Node::parent).any(literal) {
-            return Err(format!("${name} cannot occur inside an AST literal"));
-        }
-        variables.insert(node.id(), name.to_owned());
+    if tree.root_node().has_error() && matches!(language, FileLang::C | FileLang::Cpp) {
+        // The C++ grammar may parse a file-scope expression as a malformed
+        // parameter pack. Require exactly one valid statement in block context.
+        text = format!("{{{text}\n}}");
+        snippet = 1..snippet.end + 1;
+        tree = parse(&text)?;
     }
-    // Matcher::compare compares each non-variable leaf and literal verbatim.
-    // Choose the longest such token; whitespace between tokens is not required.
+    let root = pattern_node(&tree, &text, &snippet)?;
+    let mut variables = BTreeMap::<usize, Variable>::new();
+    let mut sequences = BTreeSet::new();
+    for mut var in placeholders {
+        var.start += snippet.start;
+        let node = placeholder_node(root, &var, language)?;
+        if var.name != "_"
+            && variables
+                .values()
+                .any(|v| v.name == var.name && v.variadic != var.variadic)
+        {
+            return Err(format!(
+                "${} cannot bind both one node and a list",
+                var.name
+            ));
+        }
+        if var.variadic {
+            sequences.insert(sequence_parent(node)?.id());
+        }
+        variables.insert(
+            node.id(),
+            Variable {
+                name: var.name.to_owned(),
+                variadic: var.variadic,
+            },
+        );
+    }
+    // Only a token compared verbatim is mandatory. Exclude the entire subtree
+    // of a wrapped placeholder (and every ignored comment) from prefiltering.
     let mut required_literal: Option<std::ops::Range<usize>> = None;
     walk_tree_preorder(root, |node| {
+        if variables.contains_key(&node.id()) || ignored(node, &text) || node.kind() == "," {
+            return WalkControl::SkipChildren;
+        }
         if node.child_count() > 0 && !literal(node) {
             return WalkControl::Continue;
         }
         let range = node.byte_range();
-        if !variables.contains_key(&node.id())
-            && range.len() > required_literal.as_ref().map_or(0, |current| current.len())
-        {
+        if range.len() > required_literal.as_ref().map_or(0, |current| current.len()) {
             required_literal = Some(range);
         }
         WalkControl::SkipChildren
@@ -492,9 +753,16 @@ pub(super) fn compile(language: &str, pattern: &str) -> Result<Box<dyn Structura
         language,
         text,
         tree,
+        snippet,
         variables,
+        sequences,
         required_literal,
     }))
+}
+
+#[cfg(test)]
+thread_local! {
+    static SOURCE_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn parse_source(
@@ -505,9 +773,6 @@ fn parse_source(
     if cancel.is_cancelled() {
         return Err(CANCELLED.into());
     }
-    if source.len() > MAX_AST_ANALYSIS_BYTES || source.contains('\0') {
-        return Err("AST source must fit 2 MiB and contain no NUL".into());
-    }
     let mut parser = Parser::new();
     let grammar = tree_sitter_language(language).ok_or("AST grammar unavailable")?;
     parser
@@ -515,6 +780,8 @@ fn parse_source(
         .map_err(|err| err.to_string())?;
     let mut stop = |_: &tree_sitter::ParseState| cancel.is_cancelled();
     let options = ParseOptions::new().progress_callback(&mut stop);
+    #[cfg(test)]
+    SOURCE_PARSES.set(SOURCE_PARSES.get() + 1);
     let tree = parser.parse_with_options(
         &mut |offset, _| source.as_bytes().get(offset..).unwrap_or_default(),
         None,
@@ -523,30 +790,7 @@ fn parse_source(
     if cancel.is_cancelled() {
         return Err(CANCELLED.into());
     }
-    let tree = tree.ok_or("AST source parsing failed")?;
-    if tree.root_node().has_error() {
-        return Err("AST source syntax error; refusing partial matches".into());
-    }
-    Ok(tree)
-}
-
-/// A literal miss still has to surface invalid source. Cache successful syntax
-/// checks by grammar and decoded content, never path or metadata alone.
-fn validate_miss(
-    language: FileLang,
-    source: &str,
-    cancel: &CancellationToken,
-) -> Result<(), String> {
-    use parking_lot::Mutex;
-    type Slot = Mutex<Option<(FileLang, [u8; 32])>>;
-    static VALID: [Slot; 4096] = [const { Mutex::new(None) }; 4096];
-    let hash = sha256_bytes(source.as_bytes());
-    let slot = &VALID[usize::from(u16::from_le_bytes([hash[0], hash[1]])) % VALID.len()];
-    if *slot.lock() != Some((language, hash)) {
-        parse_source(language, source, cancel)?;
-        *slot.lock() = Some((language, hash));
-    }
-    Ok(())
+    tree.ok_or_else(|| "AST source parsing failed".into())
 }
 
 impl StructuralPattern for Pattern {
@@ -554,10 +798,22 @@ impl StructuralPattern for Pattern {
         detect_file_lang(path) == Some(self.language)
     }
 
+    fn required_literal(&self) -> Option<&str> {
+        self.required_literal
+            .as_ref()
+            .map(|range| &self.text[range.clone()])
+    }
+
     fn template(&self, replacement: &str) -> Result<StructuralTemplate, String> {
-        StructuralTemplate::parse(replacement, |name| {
-            self.variables.values().any(|variable| variable == name)
-        })
+        StructuralTemplate::parse_with_variadics(
+            replacement,
+            |name| self.variables.values().any(|v| v.name == name),
+            |name| {
+                self.variables
+                    .values()
+                    .any(|v| v.variadic && v.name == name)
+            },
+        )
     }
 
     fn find(
@@ -567,7 +823,18 @@ impl StructuralPattern for Pattern {
         max_matches: usize,
         cancel: &CancellationToken,
     ) -> Result<StructuralMatches, String> {
-        if !self.supports_path(path) {
+        let source = StructuralSource::verbatim(path, source);
+        self.scan(&source, StructuralMode::Content(max_matches), cancel)
+            .map(|result| result.hits)
+    }
+
+    fn scan(
+        &self,
+        source: &StructuralSource<'_>,
+        mode: StructuralMode,
+        cancel: &CancellationToken,
+    ) -> Result<StructuralScan, String> {
+        if !self.supports_path(source.path) {
             return Err(format!(
                 "AST language {:?} does not match file extension",
                 self.language
@@ -576,30 +843,44 @@ impl StructuralPattern for Pattern {
         if cancel.is_cancelled() {
             return Err(CANCELLED.into());
         }
-        if let Some(range) = &self.required_literal
-            && !source.contains(&self.text[range.clone()])
-        {
-            validate_miss(self.language, source, cancel)?;
-            return Ok(StructuralMatches::default());
-        }
-        let tree = parse_source(self.language, source, cancel)?;
-        let root = pattern_node(&self.tree, self.text.len())?;
+        let validate_miss = mode == StructuralMode::Validate
+            || self
+                .required_literal()
+                .is_some_and(|literal| !source.text().contains(literal));
+        let Some(tree) = syntax::validated_tree(self.language, source, validate_miss, cancel)?
+        else {
+            return Ok(StructuralScan::default());
+        };
+        let root = pattern_node(&self.tree, &self.text, &self.snippet)?;
         let mut matcher = Matcher {
-            source,
+            source: source.text(),
             cancel,
             remaining: MAX_VISITS,
         };
-        let mut output = StructuralMatches::default();
+        let mut output = StructuralScan::default();
         let mut failure = None;
+        let limit = match mode {
+            StructuralMode::Content(limit) => limit.min(MAX_MATCHES),
+            _ => MAX_MATCHES,
+        };
         walk_tree_preorder(tree.root_node(), |node| {
-            match matcher.try_match(self, root, node) {
+            if ignored(node, matcher.source) {
+                return WalkControl::SkipChildren;
+            }
+            match matcher.try_match(self, root, node, matches!(mode, StructuralMode::Content(_))) {
                 Ok(None) => WalkControl::Continue,
                 Ok(Some(hit)) => {
-                    if output.matches.len() == max_matches.min(MAX_MATCHES) {
-                        output.truncated = true;
+                    if output.count == limit {
+                        output.hits.truncated = true;
                         return WalkControl::Stop;
                     }
-                    output.matches.push(hit);
+                    output.count += 1;
+                    if mode == StructuralMode::Exists {
+                        return WalkControl::Stop;
+                    }
+                    if matches!(mode, StructuralMode::Content(_)) {
+                        output.hits.matches.push(hit);
+                    }
                     WalkControl::Continue
                 }
                 Err(error) => {
@@ -612,100 +893,6 @@ impl StructuralPattern for Pattern {
             return Err(CANCELLED.into());
         }
         failure.map_or(Ok(output), Err)
-    }
-}
-
-struct Matcher<'source> {
-    source: &'source str,
-    cancel: &'source CancellationToken,
-    remaining: usize,
-}
-
-impl Matcher<'_> {
-    fn visit(&mut self) -> Result<(), String> {
-        if self.remaining == 0 {
-            return Err("AST matching exceeded node budget".into());
-        }
-        if self.remaining.is_multiple_of(256) && self.cancel.is_cancelled() {
-            return Err(CANCELLED.into());
-        }
-        self.remaining -= 1;
-        Ok(())
-    }
-
-    fn try_match(
-        &mut self,
-        pattern: &Pattern,
-        root: Node<'_>,
-        node: Node<'_>,
-    ) -> Result<Option<StructuralMatch>, String> {
-        self.visit()?;
-        if node.kind_id() != root.kind_id() {
-            return Ok(None);
-        }
-        let mut bindings = BTreeMap::new();
-        if !self.compare(root, node, Some(pattern), &mut bindings)? {
-            return Ok(None);
-        }
-        Ok(Some(StructuralMatch {
-            range: node.byte_range(),
-            captures: bindings
-                .into_iter()
-                .map(|(name, capture)| (name.to_owned(), capture.byte_range()))
-                .collect(),
-        }))
-    }
-
-    fn compare<'pattern, 'tree>(
-        &mut self,
-        expected: Node<'_>,
-        actual: Node<'tree>,
-        pattern: Option<&'pattern Pattern>,
-        bindings: &mut BTreeMap<&'pattern str, Node<'tree>>,
-    ) -> Result<bool, String> {
-        let expected_text = pattern.map_or(self.source, |pattern| pattern.text.as_str());
-        let mut left = expected.walk();
-        let mut right = actual.walk();
-        loop {
-            self.visit()?;
-            let expected = left.node();
-            let actual = right.node();
-            if let Some(name) = pattern.and_then(|pattern| pattern.variables.get(&expected.id())) {
-                if !actual.is_named() || actual.is_extra() {
-                    return Ok(false);
-                }
-                if let Some(previous) = bindings.get(name.as_str()).copied() {
-                    if !self.compare(previous, actual, None, bindings)? {
-                        return Ok(false);
-                    }
-                } else {
-                    bindings.insert(name, actual);
-                }
-            } else if expected.kind_id() != actual.kind_id()
-                || expected.child_count() != actual.child_count()
-            {
-                return Ok(false);
-            } else if expected.child_count() == 0 || literal(expected) {
-                if expected_text.get(expected.byte_range()) != self.source.get(actual.byte_range())
-                {
-                    return Ok(false);
-                }
-            } else {
-                left.goto_first_child();
-                right.goto_first_child();
-                continue;
-            }
-            loop {
-                if left.goto_next_sibling() {
-                    right.goto_next_sibling();
-                    break;
-                }
-                if !left.goto_parent() {
-                    return Ok(true);
-                }
-                right.goto_parent();
-            }
-        }
     }
 }
 

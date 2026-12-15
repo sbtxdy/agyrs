@@ -41,11 +41,13 @@ fn is_line_oriented_git_command(validated_args: &[String]) -> bool {
     match subcmd {
         "grep" | "ls-files" | "branch" | "tag" | "shortlog" | "rev-list" | "ls-tree"
         | "show-ref" | "blame" | "remote" | "worktree" | "check-ignore" | "rev-parse"
-        | "describe" | "merge-base" => true,
-        "log" => !has_patch_flag(rest),
+        | "describe" | "merge-base" | "for-each-ref" | "name-rev" | "cherry" | "count-objects" => {
+            true
+        }
+        "log" | "reflog" => !has_patch_flag(rest),
         "status" => !flags_before_sep().any(|a| matches!(a.as_str(), "-v" | "--verbose")),
         "diff" => !has_patch_flag(rest) && flags_before_sep().any(|a| is_diff_summary_flag(a)),
-        "show" => {
+        "show" | "range-diff" => {
             !has_patch_flag(rest)
                 && flags_before_sep()
                     .any(|a| is_diff_summary_flag(a) || matches!(a.as_str(), "-s" | "--no-patch"))
@@ -132,6 +134,19 @@ pub async fn run_git_query(
     if res.timed_out {
         return Err("git query timed out".to_string());
     }
+    if subcmd == "reflog"
+        && validated.get(1).is_some_and(|action| action == "exists")
+        && matches!(res.exit_code, Some(0 | 1))
+        && res.stdout.is_empty()
+        && res.stderr.is_empty()
+        && !truncated
+    {
+        return Ok(SearchBody::new(if res.exit_code == Some(0) {
+            "(reflog exists)".to_string()
+        } else {
+            "(no reflog)".to_string()
+        }));
+    }
     if res.exit_code != Some(0) {
         if subcmd == "check-ignore" && res.exit_code == Some(1) && res.stderr.trim().is_empty() {
             let out = res.stdout.trim_end();
@@ -173,6 +188,9 @@ pub async fn run_git_query(
     }
     Ok(git_body(out, usize::MAX, truncated))
 }
+
+#[cfg(test)]
+mod readonly_tests;
 
 #[cfg(test)]
 mod tests {

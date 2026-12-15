@@ -190,9 +190,14 @@ pub async fn read_prepared_job(
         return missing_handle_payload(req, registry);
     }
     if req.failure_context {
-        return super::failure_context::read(&prepared.target, compactor, compact_screen_budget)
-            .await
-            .unwrap_or_else(|| missing_handle_payload(req, registry));
+        return super::failure_context::read(
+            &prepared.target,
+            compactor,
+            compact_screen_budget,
+            req.options.encoding,
+        )
+        .await
+        .unwrap_or_else(|| missing_handle_payload(req, registry));
     }
     let phase = if req.ready.is_some() {
         "waiting_ready"
@@ -593,6 +598,9 @@ async fn read_target_body(
     body
 }
 
+#[cfg(test)]
+#[path = "read/encoding_tests.rs"]
+mod encoding_tests;
 #[cfg(test)]
 #[path = "read_tests.rs"]
 mod tests;

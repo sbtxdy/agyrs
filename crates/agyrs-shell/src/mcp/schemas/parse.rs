@@ -208,17 +208,6 @@ pub fn parse_log_read_args(args: Value) -> Result<ReadJobRequest, String> {
     }
     require_non_empty_opt(parsed.job_id.as_deref(), "job_id")?;
     require_non_empty_opt(parsed.log_id.as_deref(), "log_id")?;
-    if parsed.failure_context == Some(true)
-        && (parsed.stream.is_some()
-            || parsed.offset_bytes.is_some()
-            || parsed.stderr_offset_bytes.is_some()
-            || parsed.options.is_some()
-            || parsed.include_output == Some(false))
-    {
-        return Err(
-            "failure_context reads both captured streams. Supply only a job_id or log_id.".into(),
-        );
-    }
     let req = ReadJobRequest {
         failure_context: parsed.failure_context.unwrap_or_default(),
         job_id: parsed.job_id,
@@ -234,6 +223,7 @@ pub fn parse_log_read_args(args: Value) -> Result<ReadJobRequest, String> {
         compact: None,
         options: parsed.options.unwrap_or_default(),
     };
+    req.validate_failure_context()?;
     Ok(req)
 }
 

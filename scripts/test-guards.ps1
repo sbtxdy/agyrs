@@ -1,5 +1,6 @@
 function Clear-TestHostEnvironment([hashtable]$Previous) {
-    foreach ($key in @("AGYRS_HOST_PROFILE", "AGYRS_OUTPUT_PROFILE", "AGYRS_MAX_INLINE_BYTES", "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES", "AGYRS_SESSION_ID", "CODEX_THREAD_ID")) {
+    foreach ($key in @("AGYRS_HOST_PROFILE", "AGYRS_OUTPUT_PROFILE", "AGYRS_OUTPUT_DEDUP", "AGYRS_READ_EXPAND", "AGYRS_CODEX_PATCH_RECEIPT",
+            "AGYRS_MAX_INLINE_BYTES", "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES", "AGYRS_SESSION_ID", "CODEX_THREAD_ID")) {
         $Previous[$key] = [Environment]::GetEnvironmentVariable($key)
         Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue
     }

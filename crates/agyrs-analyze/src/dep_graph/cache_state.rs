@@ -1,6 +1,8 @@
 //! Cached dependency-graph state, manifest/disk freshness probes, and per-file AST extraction.
 
-use super::graph::{ResolvedFileEdges, resolve_imports_to_edges};
+use super::graph::{
+    DepGraphView, FullDepGraphSnapshot, ResolvedFileEdges, resolve_imports_to_edges,
+};
 use super::resolve::ImportResolver;
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::workspace::{
@@ -27,12 +29,13 @@ const ROOT_MANIFEST_PROBES: &[&str] = &[
 
 pub(crate) type ManifestFingerprints = Arc<[(PathBuf, Option<(FileFingerprint, FileChangeStamp)>)]>;
 
+#[derive(PartialEq, Eq)]
 pub(super) struct CachedFileEntry {
     pub(super) fingerprint: FileFingerprint,
     pub(super) stamp: FileChangeStamp,
     pub(super) catalog_version: u64,
     pub(super) imports: Arc<[ImportedModule]>,
-    pub(super) edges: ResolvedFileEdges,
+    pub(super) edges: Arc<ResolvedFileEdges>,
 }
 
 impl CachedFileEntry {
@@ -93,6 +96,15 @@ pub(crate) fn are_manifest_fingerprints_stale(
         .any(|(path, expected)| FileChangeStamp::probe_regular_file(path) != *expected)
 }
 
+pub(super) fn resolver_inputs_stale(
+    resolver: &ImportResolver,
+    manifests: Option<&ManifestFingerprints>,
+    verify_live_disk: bool,
+) -> bool {
+    resolver.extra_config_files_stale()
+        || (verify_live_disk && manifests.is_none_or(|fps| are_manifest_fingerprints_stale(fps)))
+}
+
 pub(super) fn probe_live_states(
     candidates: Vec<ExtractTask>,
 ) -> Vec<(ExtractTask, Option<(FileFingerprint, FileChangeStamp)>)> {
@@ -121,6 +133,26 @@ pub(super) enum ExtractedOutcome {
     TransientError,
 }
 
+/// Render-only maps travel with the same version of the full graph. Keeping them
+/// separate lets repo-map and pack retain only the edges they read.
+#[derive(Clone, Default)]
+pub(super) struct RenderEdges {
+    pub(super) cycle_forward_edges: BTreeMap<String, BTreeSet<String>>,
+    pub(super) external_edges: BTreeMap<String, BTreeSet<String>>,
+}
+
+impl RenderEdges {
+    pub(super) fn view<'a>(&'a self, graph: &'a FullDepGraphSnapshot) -> DepGraphView<'a> {
+        DepGraphView {
+            forward_edges: &graph.forward_edges,
+            reverse_edges: &graph.reverse_edges,
+            cycle_forward_edges: &self.cycle_forward_edges,
+            external_edges: &self.external_edges,
+            scanned_files: graph.scanned_files,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct DepGraphCacheState {
     pub(super) catalog_generation: u64,
@@ -138,14 +170,14 @@ pub(super) struct DepGraphCacheState {
     pub(super) manifest_fingerprints: Option<ManifestFingerprints>,
     /// Per-file extracted & resolved edges keyed by repo-relative POSIX path.
     pub(super) files: HashMap<String, CachedFileEntry>,
-    /// True once all supported files (up to `MAX_SCAN_FILES`) are loaded into the maps below.
+    /// Clone both Arcs under the mutex. Only writers detach shared maps.
+    pub(super) graph: Arc<FullDepGraphSnapshot>,
+    pub(super) render_edges: Arc<RenderEdges>,
+    pub(super) file_list_dirty: bool,
     pub(super) full_graph_built: bool,
-    pub(super) supported_count: usize,
-    pub(super) supported_truncated: bool,
-    pub(super) forward_edges: BTreeMap<String, BTreeSet<String>>,
-    pub(super) cycle_forward_edges: BTreeMap<String, BTreeSet<String>>,
-    pub(super) reverse_edges: BTreeMap<String, BTreeSet<String>>,
-    pub(super) external_edges: BTreeMap<String, BTreeSet<String>>,
+    /// Live disk changes can invalidate an in-flight read without advancing any
+    /// repository generation or replacing the resolver.
+    pub(super) invalidation_epoch: u64,
     /// Rendered response cache cleared immediately whenever `content_generation` changes.
     pub(super) rendered_generation: u64,
     pub(super) rendered_cache: HashMap<String, String>,
@@ -156,6 +188,16 @@ pub(super) struct GenerationSnapshot {
     pub(super) catalog: u64,
     pub(super) manifest: u64,
     pub(super) content: u64,
+}
+
+/// A cache write must still refer to the exact resolver and live file revisions
+/// used for the work that ran outside the lock.
+#[derive(Clone, Copy)]
+pub(super) struct GraphVersion {
+    generations: GenerationSnapshot,
+    resolver_epoch: u64,
+    invalidation_epoch: u64,
+    pub(super) file_count: usize,
 }
 
 impl GenerationSnapshot {
@@ -175,72 +217,147 @@ impl GenerationSnapshot {
 }
 
 impl DepGraphCacheState {
+    pub(super) fn version(&self, generations: GenerationSnapshot) -> GraphVersion {
+        GraphVersion {
+            generations,
+            resolver_epoch: self.resolver_epoch,
+            invalidation_epoch: self.invalidation_epoch,
+            file_count: self.files.len(),
+        }
+    }
+
+    pub(super) fn is_stale(&self, version: GraphVersion) -> bool {
+        let snap = version.generations;
+        self.invalidation_epoch != version.invalidation_epoch
+            || self.is_stale_writeback(
+                snap.catalog,
+                snap.manifest,
+                snap.content,
+                version.resolver_epoch,
+            )
+    }
+
+    /// New files may have been populated by another cold reader. Accept disjoint
+    /// or equivalent fills, never overwrite a competing live version.
+    pub(super) fn accepts_batch(
+        &self,
+        version: GraphVersion,
+        fresh: &[(String, ExtractedOutcome)],
+    ) -> bool {
+        !self.is_stale(version)
+            && (self.files.len() == version.file_count
+                || fresh.iter().all(|(rel, outcome)| {
+                    self.files.get(rel).is_none_or(|current| {
+                        matches!(outcome, ExtractedOutcome::Entry(entry) if current == entry)
+                    })
+                }))
+    }
+
+    pub(super) fn invalidate_graph(&mut self) {
+        self.invalidation_epoch = self.invalidation_epoch.wrapping_add(1);
+        self.full_graph_built = false;
+        self.rendered_cache.clear();
+    }
+
     fn unlink_reverse_edges(&mut self, rel: &str, locals: &BTreeSet<String>) {
+        let graph = Arc::make_mut(&mut self.graph);
         for dst in locals {
-            if let Some(rev) = self.reverse_edges.get_mut(dst) {
+            if let Some(rev) = graph.reverse_edges.get_mut(dst) {
                 rev.remove(rel);
                 if rev.is_empty() {
-                    self.reverse_edges.remove(dst);
+                    graph.reverse_edges.remove(dst);
                 }
             }
         }
     }
 
     fn link_file_edges(&mut self, rel: &str, edges: &ResolvedFileEdges) {
-        if edges.locals.is_empty() {
-            self.forward_edges.remove(rel);
-        } else {
-            for dst in &edges.locals {
-                self.reverse_edges
-                    .entry(dst.clone())
-                    .or_default()
-                    .insert(rel.to_string());
+        let graph = Arc::make_mut(&mut self.graph);
+        let render = Arc::make_mut(&mut self.render_edges);
+        for dst in &edges.locals {
+            graph
+                .reverse_edges
+                .entry(dst.clone())
+                .or_default()
+                .insert(rel.to_string());
+        }
+        for (map, targets) in [
+            (&mut graph.forward_edges, &edges.locals),
+            (&mut render.cycle_forward_edges, &edges.cycle_locals),
+            (&mut render.external_edges, &edges.externals),
+        ] {
+            if targets.is_empty() {
+                map.remove(rel);
+            } else {
+                map.insert(rel.to_string(), targets.clone());
             }
-            self.forward_edges
-                .insert(rel.to_string(), edges.locals.clone());
-        }
-        if edges.cycle_locals.is_empty() {
-            self.cycle_forward_edges.remove(rel);
-        } else {
-            self.cycle_forward_edges
-                .insert(rel.to_string(), edges.cycle_locals.clone());
-        }
-        if edges.externals.is_empty() {
-            self.external_edges.remove(rel);
-        } else {
-            self.external_edges
-                .insert(rel.to_string(), edges.externals.clone());
         }
     }
 
     pub(super) fn remove_file_edges(&mut self, rel: &str) {
         if let Some(old) = self.files.remove(rel) {
-            self.forward_edges.remove(rel);
-            self.cycle_forward_edges.remove(rel);
-            self.external_edges.remove(rel);
+            self.invalidate_graph();
+            self.file_list_dirty = true;
+            Arc::make_mut(&mut self.graph).forward_edges.remove(rel);
+            let render = Arc::make_mut(&mut self.render_edges);
+            render.cycle_forward_edges.remove(rel);
+            render.external_edges.remove(rel);
             self.unlink_reverse_edges(rel, &old.edges.locals);
         }
     }
 
     pub(super) fn insert_file_edges(&mut self, rel: String, entry: CachedFileEntry) {
-        self.remove_file_edges(&rel);
+        if let Some(old) = self.files.get(&rel) {
+            // Simultaneous cold reads can finish the same file in either order.
+            if old == &entry {
+                return;
+            }
+            let old_edges = Arc::clone(&old.edges);
+            self.invalidate_graph();
+            self.unlink_reverse_edges(&rel, &old_edges.locals);
+        } else {
+            self.file_list_dirty = true;
+            if self.full_graph_built {
+                self.invalidate_graph();
+            }
+        }
         self.link_file_edges(&rel, &entry.edges);
         self.files.insert(rel, entry);
     }
 
     pub(super) fn apply_recomputed_edges(&mut self, rel: &str, new_edges: ResolvedFileEdges) {
-        if !self
-            .files
-            .get(rel)
-            .is_some_and(|old| old.edges != new_edges)
-        {
+        let Some(entry) = self.files.get_mut(rel) else {
+            return;
+        };
+        if *entry.edges == new_edges {
             return;
         }
-        if let Some((key, mut entry)) = self.files.remove_entry(rel) {
-            self.unlink_reverse_edges(&key, &entry.edges.locals);
-            self.link_file_edges(&key, &new_edges);
-            entry.edges = new_edges;
-            self.files.insert(key, entry);
+        let new_edges = Arc::new(new_edges);
+        let old = std::mem::replace(&mut entry.edges, Arc::clone(&new_edges));
+        self.invalidate_graph();
+        self.unlink_reverse_edges(rel, &old.locals);
+        self.link_file_edges(rel, &new_edges);
+    }
+
+    pub(super) fn finish_full_sync(
+        &mut self,
+        content: u64,
+        scanned_files: usize,
+        scan_truncated: bool,
+        complete: bool,
+    ) {
+        if self.graph.scanned_files != scanned_files || self.graph.scan_truncated != scan_truncated
+        {
+            if self.full_graph_built {
+                self.invalidate_graph();
+            }
+            let graph = Arc::make_mut(&mut self.graph);
+            graph.scanned_files = scanned_files;
+            graph.scan_truncated = scan_truncated;
+        }
+        self.full_graph_built = complete;
+        if complete {
+            self.synced_content_generation = content;
         }
     }
 
@@ -251,26 +368,17 @@ impl DepGraphCacheState {
             || self.rendered_generation > snap.content
     }
 
-    pub(super) fn has_resolver_advanced_past(&self, snap: GenerationSnapshot) -> bool {
-        self.catalog_generation > snap.catalog || self.manifest_generation > snap.manifest
-    }
-
-    pub(super) fn has_fresh_resolver_for(
+    pub(super) fn resolver_changed_since(
         &self,
-        snap: GenerationSnapshot,
-        extra_configs_stale: bool,
-        prev_resolver: Option<&Arc<ImportResolver>>,
+        epoch: u64,
+        previous: Option<&Arc<ImportResolver>>,
     ) -> bool {
-        let same_stale_resolver = extra_configs_stale
-            && prev_resolver.is_some_and(|prev| {
-                self.resolver
-                    .as_ref()
-                    .is_some_and(|curr| Arc::ptr_eq(curr, prev))
-            });
-        self.catalog_generation == snap.catalog
-            && self.manifest_generation == snap.manifest
-            && self.resolver.is_some()
-            && !same_stale_resolver
+        self.resolver_epoch != epoch
+            || match (previous, &self.resolver) {
+                (None, None) => false,
+                (Some(prev), Some(current)) => !Arc::ptr_eq(prev, current),
+                _ => true,
+            }
     }
 
     pub(super) fn filter_dirty_tasks(&self, candidates: Vec<ExtractTask>) -> Vec<ExtractTask> {
@@ -331,7 +439,7 @@ impl DepGraphCacheState {
             return false;
         }
         if self.rendered_generation < content_gen {
-            self.rendered_cache.clear();
+            self.invalidate_graph();
             self.rendered_generation = content_gen;
         }
         true
@@ -371,6 +479,28 @@ impl CachedRepoDepGraph {
         Self {
             inner: Mutex::new(DepGraphCacheState::default()),
             calls: Mutex::default(),
+        }
+    }
+
+    pub(super) fn store_rendered_if_current(
+        &self,
+        version: GraphVersion,
+        key: String,
+        text: String,
+    ) {
+        let snap = version.generations;
+        let mut state = self.inner.lock();
+        if state.invalidation_epoch == version.invalidation_epoch
+            && state.files.len() == version.file_count
+        {
+            state.store_rendered(
+                key,
+                text,
+                snap.content,
+                snap.catalog,
+                snap.manifest,
+                version.resolver_epoch,
+            );
         }
     }
 
@@ -529,7 +659,7 @@ fn extract_one_cached(
                 stamp: live_stamp,
                 catalog_version: task.catalog_version,
                 imports: Arc::from([]),
-                edges: ResolvedFileEdges::default(),
+                edges: Arc::default(),
             }),
         );
     };
@@ -543,7 +673,7 @@ fn extract_one_cached(
             stamp: effective_stamp,
             catalog_version: task.catalog_version,
             imports: imports_arc,
-            edges,
+            edges: Arc::new(edges),
         }),
     )
 }
@@ -587,10 +717,10 @@ impl CachedRepoDepGraph {
         let st = self.inner.lock();
         CachedGraphEdgeKeys {
             files: st.files.keys().cloned().collect(),
-            forward_edges: st.forward_edges.clone(),
-            cycle_forward_edges: st.cycle_forward_edges.clone(),
-            reverse_edges: st.reverse_edges.clone(),
-            external_edges: st.external_edges.clone(),
+            forward_edges: st.graph.forward_edges.clone(),
+            cycle_forward_edges: st.render_edges.cycle_forward_edges.clone(),
+            reverse_edges: st.graph.reverse_edges.clone(),
+            external_edges: st.render_edges.external_edges.clone(),
             rendered_cache_len: st.rendered_cache.len(),
         }
     }

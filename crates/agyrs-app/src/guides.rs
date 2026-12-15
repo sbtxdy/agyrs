@@ -169,20 +169,21 @@ pub fn skill_bundle(registry: &Registry, host: HostKind) -> Value {
     json!({"skills": skills})
 }
 
-pub fn enabled_prompt_names(registry: &Registry) -> Vec<&'static str> {
+// Antigravity loads installed skills directly. Keep CLI exports independent of MCP discovery.
+fn mcp_guides(registry: &Registry, host: HostKind) -> impl Iterator<Item = GuideSpec> + '_ {
     GUIDES
-        .iter()
-        .copied()
-        .filter(|spec| is_enabled(*spec, registry))
+        .into_iter()
+        .filter(move |spec| host != HostKind::Antigravity && is_enabled(*spec, registry))
+}
+
+pub fn enabled_prompt_names(registry: &Registry, host: HostKind) -> Vec<&'static str> {
+    mcp_guides(registry, host)
         .map(|spec| spec.prompt_name)
         .collect()
 }
 
 pub fn list_prompts(registry: &Registry, host: HostKind) -> Value {
-    let prompts: Vec<Value> = GUIDES
-        .iter()
-        .copied()
-        .filter(|spec| is_enabled(*spec, registry))
+    let prompts: Vec<Value> = mcp_guides(registry, host)
         .map(|spec| {
             json!({
                 "name": spec.prompt_name,
@@ -195,11 +196,7 @@ pub fn list_prompts(registry: &Registry, host: HostKind) -> Value {
 }
 
 pub fn get_prompt(registry: &Registry, name: &str, host: HostKind) -> Result<Value, RpcError> {
-    let Some(spec) = GUIDES
-        .iter()
-        .copied()
-        .find(|spec| spec.prompt_name == name && is_enabled(*spec, registry))
-    else {
+    let Some(spec) = mcp_guides(registry, host).find(|spec| spec.prompt_name == name) else {
         return Err(RpcError::invalid_params(format!("Prompt {name} not found")));
     };
     let guide = render(spec, registry, host);
@@ -216,10 +213,7 @@ pub fn get_prompt(registry: &Registry, name: &str, host: HostKind) -> Result<Val
 }
 
 pub fn list_resources(registry: &Registry, host: HostKind) -> Value {
-    let resources: Vec<Value> = GUIDES
-        .iter()
-        .copied()
-        .filter(|spec| is_enabled(*spec, registry))
+    let resources: Vec<Value> = mcp_guides(registry, host)
         .map(|spec| {
             let Guide { text, description } = render(spec, registry, host);
             json!({
@@ -293,10 +287,7 @@ pub fn shell_instructions_for(filter: &ToolFilter) -> String {
 }
 
 pub fn read_resource(registry: &Registry, uri: &str, host: HostKind) -> Result<Value, RpcError> {
-    let Some(spec) = GUIDES
-        .iter()
-        .find(|spec| spec.uri == uri && is_enabled(**spec, registry))
-    else {
+    let Some(spec) = mcp_guides(registry, host).find(|spec| spec.uri == uri) else {
         let hint = if uri
             .get(..7)
             .is_some_and(|s| s.eq_ignore_ascii_case("file://"))
@@ -313,7 +304,7 @@ pub fn read_resource(registry: &Registry, uri: &str, host: HostKind) -> Result<V
             "Resource not found: {uri}{hint}"
         )));
     };
-    let text = render(*spec, registry, host).text;
+    let text = render(spec, registry, host).text;
     Ok(json!({
         "contents": [{
             "uri": spec.uri,

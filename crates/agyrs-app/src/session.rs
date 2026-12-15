@@ -8,11 +8,10 @@ use crate::session_helpers::{
     sync_hook_policy_for_roots, validate_session_fallback,
 };
 use agyrs_core::limits::HostKind;
-use agyrs_core::mcp_proto::DEFAULT_CACHE_TTL_MS;
 use agyrs_core::paths::should_request_roots_for_args;
 use agyrs_mcp::ipc::server::IpcServerOptions;
 use agyrs_mcp::protocol::{
-    CodeTools, ToolCallOverrides, parse_tool_arguments_owned, tool_result_for_host,
+    CodeTools, ToolCallOverrides, ToolListCache, parse_tool_arguments_owned, tool_result_for_host,
 };
 use agyrs_mcp::{detect_plugin_root_from_exe, tools::register_tools_with_services};
 use agyrs_shell::mcp::{
@@ -40,7 +39,7 @@ pub(crate) const SHUTDOWN_CLEANUP_TIMEOUT_SECS: u64 = 15;
 
 struct UnifiedSession {
     registry: Registry,
-    tools_json_cache: [OnceLock<(String, String)>; 3],
+    tools_json_cache: ToolListCache,
     shell: Arc<McpSession>,
     code: Arc<CodeTools>,
     roots_rx: watch::Receiver<Vec<PathBuf>>,
@@ -126,7 +125,7 @@ impl UnifiedSession {
             written_policy_hashes: Mutex::new(HashSet::new()),
             plugin_root,
             worker_mode,
-            tools_json_cache: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
+            tools_json_cache: ToolListCache::default(),
             ipc_in_flight: OnceLock::new(),
             ipc_accept_pause: OnceLock::new(),
             ipc_paused: AtomicBool::new(worker_mode),
@@ -143,24 +142,10 @@ impl UnifiedSession {
     }
 
     fn tools_json_pair(&self) -> &(String, String) {
-        let host = self.shell.host_profile();
-        let slot = match host.kind {
-            HostKind::Generic => 0,
-            HostKind::Antigravity => 1,
-            HostKind::Codex => 2,
-        };
-        self.tools_json_cache[slot].get_or_init(|| {
-            let defs = self.registry.definitions_reusing_code(&self.code, host);
-            let legacy = json!({"tools": defs}).to_string();
-            let modern = json!({
-                "tools": defs,
-                "resultType": "complete",
-                "ttlMs": DEFAULT_CACHE_TTL_MS,
-                "cacheScope": "public",
+        self.tools_json_cache
+            .get_or_init(self.shell.host_profile(), |host| {
+                self.registry.definitions_reusing_code(&self.code, host)
             })
-            .to_string();
-            (legacy, modern)
-        })
     }
 
     async fn workspace_for(&self, ctx: &RequestContext, allow_roots: bool) -> Option<PathBuf> {
@@ -242,6 +227,17 @@ impl McpHandler for UnifiedSession {
         Some(&self.tools_json_pair().1)
     }
     fn instructions(&self) -> Option<Cow<'_, str>> {
+        let host = self.shell.host_profile().kind;
+        const CWD: &str = "Always pass absolute cwd when the tool accepts it.";
+        if host == HostKind::Antigravity {
+            return Some(if self.registry.can_execute() {
+                Cow::Owned(format!(
+                    "{CWD} Shell commands run with full user permissions outside any sandbox."
+                ))
+            } else {
+                Cow::Borrowed(CWD)
+            });
+        }
         let mut sections = Vec::new();
         if self.registry.has_code() {
             let tools = self
@@ -262,8 +258,8 @@ impl McpHandler for UnifiedSession {
                 &self.registry.shell_filter(),
             ));
         }
-        sections.push("Always pass absolute cwd when the tool accepts it.".to_string());
-        let names = crate::guides::enabled_prompt_names(&self.registry);
+        sections.push(CWD.to_string());
+        let names = crate::guides::enabled_prompt_names(&self.registry, host);
         if !names.is_empty() {
             sections.push(format!("Guides (MCP prompts): {}.", names.join(", ")));
         }
@@ -271,7 +267,9 @@ impl McpHandler for UnifiedSession {
     }
 
     fn initialize_capabilities(&self) -> Value {
-        let has_guides = !crate::guides::enabled_prompt_names(&self.registry).is_empty();
+        let has_guides =
+            !crate::guides::enabled_prompt_names(&self.registry, self.shell.host_profile().kind)
+                .is_empty();
         let shell_caps = self
             .registry
             .has_shell()
@@ -476,9 +474,7 @@ impl McpHandler for UnifiedSession {
                     };
                     let call = ToolCallOverrides {
                         inline_max_bytes: Some(host.inline_max_bytes),
-                        read_soft_bytes: host
-                            .adaptive()
-                            .then_some(agyrs_core::limits::READ_SOFT_BYTES),
+                        read_soft_bytes: host.read_soft_bytes(entry.name),
                         entered_at: Some(ctx.entered_at),
                         client_workspace_roots,
                         cancel: Some(ctx.cancel),

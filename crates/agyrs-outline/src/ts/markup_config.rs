@@ -7,7 +7,7 @@ use agyrs_core::lang::FileLang;
 
 use super::extract::{
     TsCtx, clean_name, extract_ts_js_from_str, leaf_symbol, make_symbol, parse_tree_for_lang,
-    shift_symbol_lines, strip_quotes,
+    shift_symbol_positions, strip_quotes,
 };
 
 pub(crate) fn extract_markup_config_symbols_from_root(
@@ -187,7 +187,8 @@ fn collect_html_children(
                         } else {
                             extract_css_from_str(inner, inner_lines)
                         };
-                        shift_symbol_lines(&mut syms, raw_node.start_position().row);
+                        let pos = raw_node.start_position();
+                        shift_symbol_positions(&mut syms, pos.row, pos.column);
                         children = syms;
                     }
                 }

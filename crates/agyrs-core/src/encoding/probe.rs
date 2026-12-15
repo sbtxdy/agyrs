@@ -2,19 +2,45 @@
 
 use super::{RequestedEncoding, Utf16BomKind, detect_utf16_bom, has_utf8_bom, is_likely_binary};
 
+// Fixed prefixes share their order with the full-file detector. The offset-based
+// tar check takes precedence over the second group.
+const HEADER_MAGIC: &[(&[u8], &str)] = &[
+    (b"%PDF-", "PDF"),
+    (b"PK\x03\x04", "ZIP archive"),
+    (b"PK\x05\x06", "ZIP archive"),
+    (b"PK\x07\x08", "ZIP archive"),
+    (b"\x7fELF", "ELF executable"),
+    (b"\xfe\xed\xfa\xce", "Mach-O binary"),
+    (b"\xfe\xed\xfa\xcf", "Mach-O binary"),
+    (b"\xce\xfa\xed\xfe", "Mach-O binary"),
+    (b"\xcf\xfa\xed\xfe", "Mach-O binary"),
+    (b"\xca\xfe\xba\xbe", "Mach-O/Java class binary"),
+    (b"SQLite format 3\0", "SQLite database"),
+    (b"\0asm", "WebAssembly binary"),
+];
+const MEDIA_AND_ARCHIVE_MAGIC: &[(&[u8], &str)] = &[
+    (b"\x89PNG\r\n\x1a\n", "PNG image"),
+    (b"\xff\xd8\xff", "JPEG image"),
+    (b"GIF87a", "GIF image"),
+    (b"GIF89a", "GIF image"),
+    (b"\x1f\x8b", "gzip archive"),
+    (b"\x28\xb5\x2f\xfd", "zstd archive"),
+    (b"7z\xbc\xaf\x27\x1c", "7z archive"),
+];
+
+/// Fixed signatures at byte zero, for readers that may receive only a prefix.
+pub fn binary_magic_prefixes() -> impl Iterator<Item = &'static [u8]> {
+    HEADER_MAGIC
+        .iter()
+        .chain(MEDIA_AND_ARCHIVE_MAGIC)
+        .map(|&(magic, _)| magic)
+}
+
 /// Identifies common binary container/executable magic signatures for clearer diagnostics.
 fn detect_binary_magic_label(buf: &[u8]) -> Option<&'static str> {
-    if buf.starts_with(b"%PDF-") {
-        return Some("PDF");
-    }
-    if buf.starts_with(b"PK\x03\x04")
-        || buf.starts_with(b"PK\x05\x06")
-        || buf.starts_with(b"PK\x07\x08")
-    {
-        return Some("ZIP archive");
-    }
-    if buf.starts_with(b"\x7FELF") {
-        return Some("ELF executable");
+    let matches = |&(magic, label): &(&[u8], &'static str)| buf.starts_with(magic).then_some(label);
+    if let Some(label) = HEADER_MAGIC.iter().find_map(matches) {
+        return Some(label);
     }
     if buf.len() >= 64 && buf.starts_with(b"MZ") {
         let pe_off = u32::from_le_bytes([buf[60], buf[61], buf[62], buf[63]]) as usize;
@@ -24,44 +50,10 @@ fn detect_binary_magic_label(buf: &[u8]) -> Option<&'static str> {
             return Some("PE/COFF executable");
         }
     }
-    if buf.starts_with(&[0xFE, 0xED, 0xFA, 0xCE])
-        || buf.starts_with(&[0xFE, 0xED, 0xFA, 0xCF])
-        || buf.starts_with(&[0xCE, 0xFA, 0xED, 0xFE])
-        || buf.starts_with(&[0xCF, 0xFA, 0xED, 0xFE])
-    {
-        return Some("Mach-O binary");
-    }
-    if buf.starts_with(&[0xCA, 0xFE, 0xBA, 0xBE]) {
-        return Some("Mach-O/Java class binary");
-    }
-    if buf.starts_with(b"SQLite format 3\0") {
-        return Some("SQLite database");
-    }
-    if buf.starts_with(b"\0asm") {
-        return Some("WebAssembly binary");
-    }
     if buf.len() >= 263 && &buf[257..262] == b"ustar" {
         return Some("tar archive");
     }
-    if buf.starts_with(b"\x89PNG\r\n\x1A\n") {
-        return Some("PNG image");
-    }
-    if buf.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some("JPEG image");
-    }
-    if buf.starts_with(b"GIF87a") || buf.starts_with(b"GIF89a") {
-        return Some("GIF image");
-    }
-    if buf.starts_with(&[0x1F, 0x8B]) {
-        return Some("gzip archive");
-    }
-    if buf.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-        return Some("zstd archive");
-    }
-    if buf.starts_with(b"7z\xBC\xAF\x27\x1C") {
-        return Some("7z archive");
-    }
-    None
+    MEDIA_AND_ARCHIVE_MAGIC.iter().find_map(matches)
 }
 
 pub(super) fn format_binary_file_label(buf: &[u8], file_path: &str) -> String {
@@ -321,6 +313,26 @@ mod tests {
         assert_eq!(dec_be.encoding, DetectedEncoding::Utf16Be);
         assert!(!dec_be.has_bom);
         assert_eq!(dec_be.raw_content, orig);
+    }
+
+    #[test]
+    fn fixed_magic_preserves_priority_relative_to_offset_signatures() {
+        let mut bytes = [0; 263];
+        bytes[257..262].copy_from_slice(b"ustar");
+        bytes[..6].copy_from_slice(b"GIF89a");
+        assert_eq!(detect_binary_magic_label(&bytes), Some("tar archive"));
+        bytes[..4].copy_from_slice(b"\xca\xfe\xba\xbe");
+        assert_eq!(
+            detect_binary_magic_label(&bytes),
+            Some("Mach-O/Java class binary")
+        );
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&64_u32.to_le_bytes());
+        bytes[64..68].copy_from_slice(b"PE\0\0");
+        assert_eq!(
+            detect_binary_magic_label(&bytes),
+            Some("PE/COFF executable")
+        );
     }
 
     #[test]

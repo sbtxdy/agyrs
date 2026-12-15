@@ -2,6 +2,9 @@ pub use crate::affected_tests::tier_one_checks;
 use crate::diff_impact::callers::{
     CallerMatchKind, CallerSource, CallerTarget, scan_callers_with_filter,
 };
+pub use crate::diff_impact::callers_filter::{
+    collect_rust_inline_test_ranges, is_non_prod_caller_path,
+};
 use crate::diff_impact::git::{resolve_repo_root, workspace_changes};
 pub use crate::identity::SiteKind;
 pub use crate::refs::format::DiscoveredDef;
@@ -149,7 +152,8 @@ pub fn classified_uses(
         .reports
         .into_iter()
         .flat_map(|report| {
-            truncated |= report.total_hits > report.hits.len();
+            let returned_uses = report.hits.iter().filter(|hit| hit.priority < 2).count();
+            truncated |= report.total_use_hits > returned_uses;
             report.hits
         })
         .filter(|hit| hit.priority < 2)

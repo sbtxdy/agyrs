@@ -136,7 +136,13 @@ pub struct OutlineSymbol {
     /// 1-based line where the actual declaration keyword/header starts (`0` defaults to `start_line`).
     #[serde(default)]
     pub decl_line: usize,
+    /// Name token in BOM-free source (1-based line, 0-based UTF-8 byte column), when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_position: Option<(u32, u32)>,
     pub exported: bool,
+    /// A test-only declaration, including inherited Rust test scopes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inline_test: bool,
     pub detail: Option<String>,
     /// Compact single-line field/variant entries extracted directly from the AST for type previews.
     #[serde(default)]
@@ -263,6 +269,8 @@ pub struct CallGraphFile {
 pub struct CallFunction {
     pub name: String,
     pub owner: Option<String>,
+    /// Rust test attribute on this function or a containing item.
+    pub in_test: bool,
     /// Rust free functions in an inline module use its name as their display owner.
     pub module_scope: Option<std::ops::Range<(usize, usize)>>,
     pub line: usize,
@@ -276,6 +284,10 @@ pub struct CallFunction {
 pub struct CallSite {
     pub name: String,
     pub qualifier: Option<String>,
+    /// A simple member receiver, distinct from a module path or a computed object.
+    pub receiver: Option<String>,
+    /// The call occurs inside an unnamed closure of the named caller.
+    pub via_closure: bool,
     pub line: usize,
     pub byte_column0: usize,
     pub dispatch: CallDispatch,
@@ -284,6 +296,7 @@ pub struct CallSite {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallDispatch {
     Direct,
+    Constructor,
     Dynamic,
     Macro,
 }

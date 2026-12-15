@@ -5,19 +5,17 @@ use super::compact::SnapshotMeta;
 pub use super::compact::TailSelectionSnapshot;
 use crate::output::ansi::{AnsiState, has_ansi_introducer, strip_ansi_into};
 use crate::output::channel::OutputChannel;
-use crate::output::encoding::{
-    StreamEncoding, decode_bytes_with_fallback, legacy_fallback_encoding, starts_with_utf8_bom,
-};
+use crate::output::encoding::{StreamEncoding, decode_bytes_with_fallback, starts_with_utf8_bom};
 use crate::output::line_scan::{
-    MAX_RAW_LINE_BYTES, RawReader, exceeds_regex_limit, newline_forward, rewind_to_line_start,
-    strip_line_ending,
+    MAX_RAW_LINE_BYTES, RawReader, exceeds_regex_limit, rewind_to_line_start, strip_line_ending,
 };
 pub use crate::output::log_lines_fast::{LineSelectParams, LineSelectResult, compile_log_pattern};
 use crate::output::log_lines_fast::{
     PrecedingRing, SCAN_CHUNK_BYTES, SelectionState, find_tail_lines_start,
 };
 use crate::output::sanitize::{
-    BINARY_PROBE_BYTES, detect_binary_decoded_text, detect_binary_stream, format_binary_placeholder,
+    BINARY_PROBE_BYTES, detect_binary_decoded_text, detect_binary_fragment,
+    format_binary_placeholder,
 };
 use crate::output::terminal_line::{has_terminal_cursor_control, render_terminal_line_streaming};
 use crate::output::window_read::ansi_state_at_with_fallback_encoding;
@@ -183,7 +181,11 @@ impl LineScanCtx<'_> {
 
 /// Select and filter complete lines from `channel` according to `params`.
 pub fn select_log_lines(channel: &OutputChannel, params: &LineSelectParams) -> LineSelectResult {
-    select_log_lines_with_fallback(channel, params, legacy_fallback_encoding())
+    select_log_lines_with_fallback(
+        channel,
+        params,
+        channel.read_encoding(params.encoding).fallback_encoding(),
+    )
 }
 
 /// Select complete lines and also retain lines for in-memory re-fitting.
@@ -191,7 +193,13 @@ pub fn select_log_lines_with_snapshot(
     channel: &OutputChannel,
     params: &LineSelectParams,
 ) -> (LineSelectResult, Option<TailSelectionSnapshot>) {
-    select_log_lines_inner(channel, params, legacy_fallback_encoding(), 0, true)
+    select_log_lines_inner(
+        channel,
+        params,
+        channel.read_encoding(params.encoding).fallback_encoding(),
+        0,
+        true,
+    )
 }
 
 pub fn select_log_lines_with_fallback(
@@ -208,7 +216,7 @@ pub(crate) fn select_log_lines_from(
     params: &LineSelectParams,
     visible_offset: usize,
 ) -> LineSelectResult {
-    let fallback = legacy_fallback_encoding();
+    let fallback = channel.read_encoding(params.encoding).fallback_encoding();
     select_log_lines_inner(channel, params, fallback, visible_offset, false).0
 }
 
@@ -233,17 +241,16 @@ fn select_log_lines_inner(
         usize::MAX
     };
 
-    let encoding = params.encoding.unwrap_or_else(|| channel.encoding());
-    let wide = encoding == StreamEncoding::Utf16Le;
-    let unit = if wide { 2usize } else { 1usize };
-
     let (finished, total_bytes) = channel.finish_and_total_bytes();
+    let encoding = channel.read_encoding(params.encoding);
+    let wide = encoding.is_utf16();
+    let unit = encoding.unit_bytes();
     let mut reader = RawReader::new(channel);
     let end = reader.readable().min(total_bytes);
     let is_eof = finished && end == total_bytes;
 
     let start = match params.tail_lines {
-        Some(n) => find_tail_lines_start(&mut reader, end, n, wide, 0),
+        Some(n) => find_tail_lines_start(&mut reader, end, n, encoding, 0),
         None => params.offset.unwrap_or(0),
     };
     if params.strip_ansi && total_bytes > 0 && start < end {
@@ -253,14 +260,14 @@ fn select_log_lines_inner(
             let probe_pos = if wide {
                 start - (start % 2)
             } else {
-                rewind_to_line_start(&mut reader, start, false).0
+                rewind_to_line_start(&mut reader, start, encoding).0
             };
             let mut buf = Vec::new();
             let probe_len = (end - probe_pos).min(BINARY_PROBE_BYTES as u64) as usize;
             reader.read_into(probe_pos, probe_len, &mut buf);
             buf
         };
-        if let Some(report) = detect_binary_stream(&probe_bytes, encoding) {
+        if let Some(report) = detect_binary_fragment(&probe_bytes, encoding) {
             let res = LineSelectResult {
                 text: format_binary_placeholder(total_bytes, report),
                 offset: params.offset.unwrap_or(0).min(total_bytes),
@@ -294,13 +301,13 @@ fn select_log_lines_inner(
         let lookback = (context + 1).saturating_mul(MAX_RAW_LINE_BYTES) as u64;
         let aligned = start - start % unit as u64;
         let floor = aligned.saturating_sub(lookback);
-        find_tail_lines_start(&mut reader, start, context + 1, wide, floor)
+        find_tail_lines_start(&mut reader, start, context + 1, encoding, floor)
     } else {
         start
     };
 
     let (mut line_start, mut cursor, mut skipping) = if scan_start > 0 && scan_start <= end {
-        rewind_to_line_start(&mut reader, scan_start, wide)
+        rewind_to_line_start(&mut reader, scan_start, encoding)
     } else {
         (scan_start, scan_start, false)
     };
@@ -321,7 +328,6 @@ fn select_log_lines_inner(
             params,
             encoding,
             fallback,
-            wide,
             limit,
             from_end,
             context,
@@ -402,7 +408,7 @@ fn select_log_lines_inner(
         }
 
         while pos < len {
-            let lf = newline_forward(bytes, pos, wide);
+            let lf = encoding.newline_forward(bytes, pos);
             let next = lf.map_or(len, |idx| idx + unit);
             let seg = &bytes[pos..next];
             line_raw_len += seg.len();

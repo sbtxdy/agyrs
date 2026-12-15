@@ -3,7 +3,7 @@
 
 use super::scanner::{LiteralStreamState, PageCfg, RegexLineState, offset_starts_line};
 use super::{LiteralFinder, TextMatch};
-use crate::output::{OutputChannel, RawReader, StreamEncoding, newline_forward};
+use crate::output::{OutputChannel, RawReader};
 use crate::shared::limits::{MAX_REGEX_LINE, OUTPUT_CAP_BYTES};
 use regex::Regex;
 use std::sync::OnceLock;
@@ -234,36 +234,30 @@ fn find_containing_line_end(
     offset: u64,
     limit: Option<u64>,
 ) -> (u64, bool) {
-    let wide = channel.encoding() == StreamEncoding::Utf16Le;
-    let unit = if wide { 2u64 } else { 1u64 };
     let mut reader = RawReader::new(channel);
+    let encoding = channel.encoding();
+    let unit = encoding.unit_bytes();
     let readable = limit.map_or(reader.readable(), |cap| cap.min(reader.readable()));
     if offset >= readable {
         return (readable, false);
     }
     let max_scan = 4 * MAX_REGEX_LINE as u64 + 8;
     let scan_end = readable.min(offset.saturating_add(max_scan));
-    let mut cur = if wide { offset - (offset % 2) } else { offset };
+    let mut cur = offset - offset % unit as u64;
     let mut buf = Vec::new();
     while cur < scan_end {
         let mut want = (scan_end - cur).min(OUTPUT_CAP_BYTES as u64) as usize;
-        if wide {
-            want -= want % 2;
-            if want < 2 {
-                break;
-            }
+        want -= want % unit;
+        if want == 0 {
+            break;
         }
         reader.read_into(cur, want, &mut buf);
-        let read_len = if wide {
-            buf.len() - (buf.len() % 2)
-        } else {
-            buf.len()
-        };
+        let read_len = buf.len() - buf.len() % unit;
         if read_len == 0 {
             break;
         }
-        if let Some(idx) = newline_forward(&buf[..read_len], 0, wide) {
-            return ((cur + idx as u64 + unit).min(scan_end), true);
+        if let Some(idx) = encoding.newline_forward(&buf[..read_len], 0) {
+            return ((cur + idx as u64 + unit as u64).min(scan_end), true);
         }
         cur += read_len as u64;
     }

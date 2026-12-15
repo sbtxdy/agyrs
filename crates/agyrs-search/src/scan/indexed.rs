@@ -7,6 +7,7 @@
 //! returns `None` and transparently falls back to the parallel disk scanner with zero
 //! behavioral change.
 
+use super::accumulator::ScanStats;
 use super::discover::{TargetFile, TextFileMatch, classify_text_file, map_walked_display_path};
 use super::engine::{
     CONTENT_OMITTED_PROBE_MAX_FILES, CONTENT_OMITTED_PROBE_TIMEOUT_MS, FileScanOutcome,
@@ -27,7 +28,7 @@ pub(crate) use super::indexed_glob::{
 };
 use super::matcher::{FileTypeMatcher, compile_matcher};
 use crate::ast::AstSourceVersion;
-use crate::ast::ast_filter::{AstBatchFilter, AstCaches, AstPostprocessStats};
+use crate::ast::ast_filter::{AstBatchFilter, AstCaches};
 use crate::parse::types::{
     QueryBudget, SearchQuery, SearchQueryType, SkipTracker, SortBy, TextSearchResult,
     abs_posix_display, relative_prefix_with_index,
@@ -91,7 +92,7 @@ pub(crate) struct IndexedTextSearchParams<'a> {
     pub(crate) shared_revs: Option<&'a SharedIndexedRevs>,
 }
 
-type IndexedTextResult = (TextSearchResult, AstPostprocessStats, AstCaches);
+type IndexedTextResult = (TextSearchResult, ScanStats, AstCaches);
 
 enum IndexedFailure {
     Fallback,
@@ -304,7 +305,7 @@ fn search_indexed_snapshot(
                 skipped_default_noise,
                 ..TextSearchResult::default()
             },
-            AstPostprocessStats::default(),
+            ScanStats::default(),
             ast_caches.isolated(),
         ));
     }
@@ -357,7 +358,7 @@ fn search_indexed_snapshot(
         true
     };
 
-    let has_ast_filters = query.has_ast_filters();
+    let has_ast_filters = query.has_ast_filters() || query.definition_body;
     // A retry can cross the eager threshold. Keep it independent of both the
     // discarded lazy attempt and sibling queries that saw the previous generation.
     let ast_caches = if retry || (!eager_all && (has_ast_filters || query.enclosing)) {
@@ -365,7 +366,7 @@ fn search_indexed_snapshot(
     } else {
         ast_caches.clone()
     };
-    let ast_filter = has_ast_filters.then(|| AstBatchFilter::new(query, ast_analyzer, &ast_caches));
+    let ast_filter = AstBatchFilter::for_scan(query, ast_analyzer, &ast_caches);
     let (ctx, post_per_file_cap) = ScanContext::for_query(
         query,
         &compiled,
@@ -452,6 +453,7 @@ fn search_indexed_snapshot(
                         text,
                         Some((version, text)),
                         shared_rev.as_deref(),
+                        &std::cell::OnceCell::new(),
                         scan_ctx,
                         searcher,
                     )
@@ -460,7 +462,15 @@ fn search_indexed_snapshot(
         }
     };
 
-    let mut acc = QueryAccumulator::new(query, false, post_per_file_cap, run_enclosing, skips);
+    let mut acc = QueryAccumulator::new(
+        query,
+        &ast_caches,
+        budget,
+        false,
+        post_per_file_cap,
+        run_enclosing,
+        skips,
+    );
     acc.next_unscanned_offset = total_targets;
 
     let mut cursor = 0usize;
@@ -806,7 +816,7 @@ mod tests {
         .unwrap();
         assert_eq!(analyzer.attempts.load(Ordering::SeqCst), 1);
         assert_eq!(result.files.len(), 256);
-        assert_eq!(stats.filtered_noise, 1);
+        assert_eq!(stats.ast.filtered_noise, 1);
         let first = &result.files[0];
         assert_eq!(first.file, "001.rs");
         assert_eq!(first.lines.len(), 1);

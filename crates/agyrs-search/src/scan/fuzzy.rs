@@ -4,7 +4,7 @@ use super::discover::DIR_DISCOVERY_MAX_FILES;
 use super::glob::prepend_scan_banner;
 use super::glob_filter::{parse_glob_filter, resolve_unignored_dirs};
 use super::matcher::FileTypeMatcher;
-use super::walk::{WalkOptions, walk_files};
+use super::walk::{WalkOptions, WalkResult, walk_files};
 use crate::parse::types::{
     DEFAULT_MAX_LINE_CHARS, GlobKind, QueryBudget, SearchBody, abs_posix_display,
     display_path_for_file_target, is_non_prod_path, relative_prefix,
@@ -13,7 +13,7 @@ use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::paths::resolve_checked_path;
 use rayon::prelude::*;
 use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::{BTreeMap, BinaryHeap};
 use std::path::Path;
 
 pub struct FuzzyFileSearch<'a> {
@@ -535,101 +535,128 @@ pub(crate) fn clamp_fuzzy_line(line: &str, max_line_chars: usize) -> String {
     format!("{prefix}...")
 }
 
-pub(crate) fn format_fuzzy_matches(
-    top: BinaryHeap<(Reverse<FuzzyScore>, String)>,
+type FuzzyMatch = (Reverse<FuzzyScore>, String);
+
+/// Quality only decreases within one basename-hit tier. Keep one extra match
+/// per tier so weak basename hits cannot evict qualifying directory matches.
+#[derive(Default)]
+pub(super) struct FuzzyCandidates {
+    by_basename_hits: BTreeMap<usize, BinaryHeap<FuzzyMatch>>,
+}
+
+impl FuzzyCandidates {
+    fn push_ranked(&mut self, candidate: FuzzyMatch, limit: usize) {
+        let (Reverse(score), _) = &candidate;
+        let tier = self
+            .by_basename_hits
+            .entry(score.basename_hits)
+            .or_default();
+        tier.push(candidate);
+        if tier.len() > limit {
+            tier.pop();
+        }
+    }
+
+    pub(super) fn push(
+        &mut self,
+        display: String,
+        rel_from_search: &str,
+        terms: &[String],
+        limit: usize,
+    ) {
+        if let Some(score) = rank_fuzzy_path_with_rel(&display, rel_from_search, terms) {
+            self.push_ranked((Reverse(score), display), limit);
+        }
+    }
+
+    fn merge(mut self, other: Self, limit: usize) -> Self {
+        for candidate in other.by_basename_hits.into_values().flatten() {
+            self.push_ranked(candidate, limit);
+        }
+        self
+    }
+
+    fn into_ranked(self) -> impl Iterator<Item = FuzzyMatch> {
+        self.by_basename_hits
+            .into_values()
+            .rev()
+            .flat_map(BinaryHeap::into_sorted_vec)
+    }
+}
+
+pub(super) fn finish_fuzzy_matches(
+    top: FuzzyCandidates,
+    terms: &[String],
+    max_results: usize,
     max_line_chars: usize,
-) -> String {
-    if top.is_empty() {
+    walked: &WalkResult,
+) -> SearchBody {
+    let mut ranked = top.into_ranked().peekable();
+    // Explicit paths already constrain the search. Leave room for an ordered
+    // subsequence (250 points) alongside an exact path (1,000 points).
+    let divisor = if terms.iter().any(|term| term.contains('/')) {
+        4
+    } else {
+        2
+    };
+    let cutoff = ranked
+        .peek()
+        .map_or(0, |(Reverse(best), _)| best.quality.div_ceil(divisor));
+    let mut shown = Vec::new();
+    let mut below_cutoff = false;
+    let mut more_eligible = false;
+    for (Reverse(score), path) in ranked {
+        if score.quality < cutoff {
+            below_cutoff = true;
+            continue;
+        }
+        if shown.len() == max_results {
+            more_eligible = true;
+            break;
+        }
+        shown.push((Reverse(score), path));
+    }
+    let body = format_fuzzy_matches(&shown, max_line_chars);
+    let discovery_capped = walked.truncated && !walked.timed_out && !walked.dirs_truncated;
+    let mut result = prepend_scan_banner(body, walked, discovery_capped, more_eligible);
+    if !more_eligible && below_cutoff {
+        result.coverage.omit("fuzzy_score_cutoff");
+    }
+    result
+}
+
+fn format_fuzzy_matches(ranked: &[FuzzyMatch], max_line_chars: usize) -> String {
+    if ranked.is_empty() {
         "(no files matched)".to_owned()
     } else {
-        top.into_sorted_vec()
-            .into_iter()
-            .map(|(_, path)| clamp_fuzzy_line(&path, max_line_chars))
+        ranked
+            .iter()
+            .map(|(_, path)| clamp_fuzzy_line(path, max_line_chars))
             .collect::<Vec<_>>()
             .join("\n")
     }
-}
-
-pub(crate) fn push_fuzzy_candidate_with_rel(
-    top: &mut BinaryHeap<(Reverse<FuzzyScore>, String)>,
-    display: String,
-    rel_from_search: &str,
-    terms: &[String],
-    max_results: usize,
-) {
-    if max_results == 0 {
-        return;
-    }
-    if let Some(score) = rank_fuzzy_path_with_rel(&display, rel_from_search, terms) {
-        top.push((Reverse(score), display));
-        if top.len() > max_results {
-            top.pop();
-        }
-    }
-}
-
-#[cfg(test)]
-pub(crate) fn push_fuzzy_candidate(
-    top: &mut BinaryHeap<(Reverse<FuzzyScore>, String)>,
-    display: String,
-    terms: &[String],
-    max_results: usize,
-) {
-    if max_results == 0 {
-        return;
-    }
-    if let Some(score) = rank_fuzzy_path(&display, terms) {
-        top.push((Reverse(score), display));
-        if top.len() > max_results {
-            top.pop();
-        }
-    }
-}
-
-fn merge_fuzzy_heaps(
-    mut left: BinaryHeap<(Reverse<FuzzyScore>, String)>,
-    right: BinaryHeap<(Reverse<FuzzyScore>, String)>,
-    max_results: usize,
-) -> BinaryHeap<(Reverse<FuzzyScore>, String)> {
-    if max_results == 0 {
-        left.clear();
-        return left;
-    }
-    for item in right {
-        left.push(item);
-        if left.len() > max_results {
-            left.pop();
-        }
-    }
-    left
 }
 
 fn collect_fuzzy_matches<F>(
     rels: &[String],
     format_display: &F,
     terms: &[String],
-    max_results: usize,
-) -> BinaryHeap<(Reverse<FuzzyScore>, String)>
+    limit: usize,
+) -> FuzzyCandidates
 where
     F: Fn(&str) -> String + Sync,
 {
     const PARALLEL_SCORE_THRESHOLD: usize = 1_024;
-    if max_results == 0 || rels.is_empty() {
-        return BinaryHeap::new();
-    }
+    let score = |mut top: FuzzyCandidates, rel: &String| {
+        top.push(format_display(rel), rel, terms, limit);
+        top
+    };
     if rels.len() < PARALLEL_SCORE_THRESHOLD {
-        let mut top = BinaryHeap::new();
-        for rel in rels {
-            push_fuzzy_candidate_with_rel(&mut top, format_display(rel), rel, terms, max_results);
-        }
-        return top;
+        return rels.iter().fold(FuzzyCandidates::default(), score);
     }
     rels.par_iter()
-        .fold(BinaryHeap::new, |mut local, rel| {
-            push_fuzzy_candidate_with_rel(&mut local, format_display(rel), rel, terms, max_results);
-            local
-        })
-        .reduce(BinaryHeap::new, |a, b| merge_fuzzy_heaps(a, b, max_results))
+        .fold(FuzzyCandidates::default, score)
+        .reduce(FuzzyCandidates::default, |a, b| a.merge(b, limit))
 }
 
 pub(crate) struct FuzzyResolveOptions<'a> {
@@ -777,26 +804,27 @@ impl FuzzyFileSearch<'_> {
         if walked.cancelled || budget.is_cancelled() {
             return Err("Search cancelled.".to_string());
         }
-        let mut top = collect_fuzzy_matches(
+        let top = collect_fuzzy_matches(
             &walked.files,
             &format_display,
             &terms,
             self.max_results.saturating_add(1),
         );
-        let omitted = top.len() > self.max_results;
-        if omitted {
-            top.pop();
+        if budget.is_cancelled() {
+            return Err("Search cancelled.".to_string());
         }
-        let body = format_fuzzy_matches(top, max_line_chars);
-        let discovery_capped = walked.truncated && !walked.timed_out && !walked.dirs_truncated;
-        Ok(prepend_scan_banner(
-            body,
+        Ok(finish_fuzzy_matches(
+            top,
+            &terms,
+            self.max_results,
+            max_line_chars,
             &walked,
-            discovery_capped,
-            omitted,
         ))
     }
 }
+
+#[cfg(test)]
+mod cutoff_tests;
 
 #[cfg(test)]
 mod tests {
@@ -924,16 +952,17 @@ mod tests {
         assert!(target_test > prod_prefix_only);
 
         // Heap pruning must place `src/worker.rs` before `a_crate/tests/worker_test.rs`.
-        let mut top = BinaryHeap::new();
+        let mut top = FuzzyCandidates::default();
         for p in [
             "a_crate/tests/worker_test.rs",
             "a_crate/tests/worker.rs",
             "src/worker_helper.rs",
             "src/worker.rs",
         ] {
-            push_fuzzy_candidate(&mut top, p.to_string(), &worker_terms, 4);
+            top.push(p.to_string(), p, &worker_terms, 4);
         }
-        let rendered = format_fuzzy_matches(top, DEFAULT_MAX_LINE_CHARS);
+        let ranked: Vec<_> = top.into_ranked().collect();
+        let rendered = format_fuzzy_matches(&ranked, DEFAULT_MAX_LINE_CHARS);
         let lines: Vec<&str> = rendered.lines().collect();
         assert_eq!(
             lines,
@@ -981,16 +1010,13 @@ mod tests {
         let terms = parse_fuzzy_terms("worker").expect("terms");
         let fmt = |rel: &str| rel.to_string();
 
-        let par_heap = collect_fuzzy_matches(&rels, &fmt, &terms, 25);
-        let mut seq_heap = BinaryHeap::new();
+        let parallel = collect_fuzzy_matches(&rels, &fmt, &terms, 25);
+        let mut sequential = FuzzyCandidates::default();
         for rel in &rels {
-            push_fuzzy_candidate_with_rel(&mut seq_heap, fmt(rel), rel, &terms, 25);
+            sequential.push(fmt(rel), rel, &terms, 25);
         }
 
-        assert_eq!(
-            format_fuzzy_matches(par_heap, DEFAULT_MAX_LINE_CHARS),
-            format_fuzzy_matches(seq_heap, DEFAULT_MAX_LINE_CHARS)
-        );
+        assert!(parallel.into_ranked().eq(sequential.into_ranked()));
     }
 
     mod prop_tests {
@@ -1109,18 +1135,15 @@ mod tests {
                         unique.push(p);
                     }
                 }
-                let mut fwd = BinaryHeap::new();
+                let mut fwd = FuzzyCandidates::default();
+                let mut rev = FuzzyCandidates::default();
                 for p in &unique {
-                    push_fuzzy_candidate(&mut fwd, p.clone(), &terms, max_results);
+                    fwd.push(p.clone(), p, &terms, max_results);
                 }
-                let mut rev = BinaryHeap::new();
                 for p in unique.iter().rev() {
-                    push_fuzzy_candidate(&mut rev, p.clone(), &terms, max_results);
+                    rev.push(p.clone(), p, &terms, max_results);
                 }
-                prop_assert_eq!(
-                    format_fuzzy_matches(fwd, DEFAULT_MAX_LINE_CHARS),
-                    format_fuzzy_matches(rev, DEFAULT_MAX_LINE_CHARS)
-                );
+                prop_assert!(fwd.into_ranked().eq(rev.into_ranked()));
             }
         }
     }

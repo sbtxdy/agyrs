@@ -2,11 +2,12 @@
 
 use super::AstCaches;
 use crate::parse::types::{
-    EnclosingTag, SearchLine, SearchQuery, SearchQueryType, TextCost, TextSearchResult,
+    EnclosingTag, OutputMode, SearchLine, SearchQuery, SearchQueryType, TextCost, TextSearchResult,
     measure_cost,
 };
 use crate::pattern::SpanRegex;
-use crate::render::format::{format_annotated_line, line_prefix};
+use crate::render::format::{format_annotated_line, line_prefix, symbol_label};
+use agyrs_core::lang::{FileLang, detect_file_lang};
 use agyrs_core::{AstAnalyzer, OutlineSymbol};
 use rayon::prelude::*;
 use std::path::Path;
@@ -14,6 +15,11 @@ use std::path::Path;
 #[derive(Debug, Clone)]
 pub struct IndexedOutlineSymbol {
     pub name: String,
+    pub owner: Option<String>,
+    pub qualified_name: String,
+    pub bare_name: String,
+    pub exported: bool,
+    pub inline_test: bool,
     pub kind: String,
     pub start_line: usize,
     pub end_line: usize,
@@ -21,52 +27,51 @@ pub struct IndexedOutlineSymbol {
     pub decl_line: usize,
 }
 
-fn normalize_symbol_name_for_match(sym_name: &str) -> (String, String) {
-    let mut cleaned = sym_name.trim().to_string();
-    // Strip Go receiver prefix `(s *Server) `.
-    if cleaned.starts_with('(')
-        && let Some(close) = cleaned.find(')')
+/// Normalize path separators and ignore generic arguments, including nested paths inside them.
+pub(crate) fn normalized_symbol_path(raw: &str) -> String {
+    let name = raw.trim().trim_start_matches("::");
+    if let Some((receiver, method)) = name.strip_prefix('(').and_then(|s| s.split_once(')'))
+        && !method.trim().is_empty()
     {
-        let rest = cleaned[close + 1..].trim_start();
-        if !rest.is_empty() {
-            cleaned = rest.to_string();
+        // Go: `(s *Server[K, V]) Serve`.
+        let ty = receiver.split('[').next().unwrap_or(receiver);
+        if let Some(ty) = ty.split_whitespace().next_back() {
+            return format!("{}::{}", ty.trim_start_matches(['*', '&']), method.trim());
         }
     }
-    // Iteratively strip innermost `<...>` generic parameter lists.
-    loop {
-        let mut changed = false;
-        let mut next = String::with_capacity(cleaned.len());
-        let bytes = cleaned.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i] == b'<'
-                && let Some(rel_end) = cleaned[i + 1..].find(['<', '>'])
-                && bytes[i + 1 + rel_end] == b'>'
-            {
-                i += rel_end + 2;
-                changed = true;
-                continue;
+    if !name.contains(['<', '.']) && !name.contains(" ::") && !name.contains(":: ") {
+        return name.to_owned();
+    }
+    let mut path = String::with_capacity(name.len());
+    let mut depth = 0;
+    for ch in name.chars() {
+        match ch {
+            '<' => {
+                // The separator before Rust turbofish arguments belongs to the
+                // generics, otherwise Type::<T>::method becomes Type::::method.
+                if depth == 0 && path.ends_with("::") {
+                    path.truncate(path.len() - 2);
+                }
+                depth += 1;
             }
-            if let Some(ch) = cleaned[i..].chars().next() {
-                next.push(ch);
-                i += ch.len_utf8();
-            } else {
-                break;
-            }
-        }
-        cleaned = next;
-        if !changed {
-            break;
+            '>' if depth > 0 => depth -= 1,
+            _ if depth > 0 => {}
+            '.' => path.push_str("::"),
+            _ => path.push(ch),
         }
     }
-    let full = cleaned.trim().to_string();
-    let bare = full
-        .rsplit(['.', ':'])
-        .next()
-        .unwrap_or(&full)
-        .trim()
-        .to_string();
-    (full, bare)
+    if depth != 0 || path.trim().is_empty() {
+        return name.to_owned();
+    }
+    if path.contains(" ::") || path.contains(":: ") {
+        return path
+            .split("::")
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join("::");
+    }
+    path.truncate(path.trim_end().len());
+    path
 }
 
 fn has_ident_boundary(text: &str, start: usize, end: usize) -> bool {
@@ -120,28 +125,121 @@ fn contains_whole_token(haystack: &str, needle: &str, case_sensitive: bool) -> b
     }
 }
 
-fn matches_symbol_token(sym_name: &str, token: &str, case_sensitive: bool) -> bool {
+pub(crate) fn matches_qualified_path(path: &str, suffix: &str) -> bool {
+    path.strip_suffix(suffix)
+        .is_some_and(|rest| rest.is_empty() || rest.ends_with("::"))
+}
+
+fn matches_symbol_token(symbol: &IndexedOutlineSymbol, token: &str, case_sensitive: bool) -> bool {
     if token.is_empty() {
         return false;
     }
-    let (full, bare) = normalize_symbol_name_for_match(sym_name);
-    contains_whole_token(token, sym_name, case_sensitive)
-        || (full != sym_name && contains_whole_token(token, &full, case_sensitive))
-        || (bare != full && bare != sym_name && contains_whole_token(token, &bare, case_sensitive))
+    if token.contains("::") || token.contains('.') {
+        let path = normalized_symbol_path(token.trim_end_matches(['(', ')', ';', ',']));
+        if path.contains("::")
+            && path.split("::").all(|part| {
+                !part.is_empty()
+                    && part
+                        .chars()
+                        .all(|c| c.is_alphanumeric() || matches!(c, '_' | '$' | '#'))
+            })
+        {
+            return if case_sensitive {
+                matches_qualified_path(&symbol.qualified_name, &path)
+            } else {
+                matches_qualified_path(&symbol.qualified_name.to_lowercase(), &path.to_lowercase())
+            };
+        }
+    }
+    contains_whole_token(token, &symbol.name, case_sensitive)
+        || (symbol.bare_name != symbol.name
+            && contains_whole_token(token, &symbol.bare_name, case_sensitive))
 }
 
-fn flatten_symbols(symbols: &[OutlineSymbol], depth: usize, out: &mut Vec<IndexedOutlineSymbol>) {
+// Tree-sitter emits the property as a top-level export. Restore its receiver
+// from the declaration, without treating arbitrary exported functions as CJS.
+fn commonjs_owner(line: &str, name: &str) -> Option<&'static str> {
+    line.split(';').find_map(|statement| {
+        let (lhs, rhs) = statement.split_once('=')?;
+        if rhs.starts_with(['=', '>']) {
+            return None;
+        }
+        let lhs = lhs.trim();
+        let (owner, lhs) = if let Some(module) = lhs.strip_prefix("module") {
+            (
+                "module::exports",
+                module.trim_start().strip_prefix('.')?.trim_start(),
+            )
+        } else {
+            ("exports", lhs)
+        };
+        let property = lhs.strip_prefix("exports")?.trim_start();
+        let member = if let Some(key) = property.strip_prefix('.') {
+            key.trim()
+        } else {
+            let key = property.strip_prefix('[')?.strip_suffix(']')?.trim();
+            key.strip_prefix('\'')
+                .and_then(|key| key.strip_suffix('\''))
+                .or_else(|| key.strip_prefix('"')?.strip_suffix('"'))?
+        };
+        (member == name).then_some(owner)
+    })
+}
+
+fn flatten_symbols(
+    symbols: &[OutlineSymbol],
+    parent: Option<usize>,
+    script_lines: &[&str],
+    out: &mut Vec<IndexedOutlineSymbol>,
+) {
     for sym in symbols {
+        let parent_symbol = parent.map(|idx| &out[idx]);
+        let name = normalized_symbol_path(&sym.name);
+        // Rust trait implementations are displayed as `Trait for Type`. Their methods
+        // belong to Type, including when it is generic or itself module-qualified.
+        let name = if sym.kind == "impl" {
+            let ty = name
+                .rsplit_once(" for ")
+                .map_or(name.as_str(), |(_, ty)| ty);
+            ty.split_whitespace()
+                .next_back()
+                .unwrap_or(ty)
+                .trim_start_matches(['&', '*'])
+        } else {
+            name.as_str()
+        };
+        let prefix = parent_symbol
+            .map(|symbol| symbol.qualified_name.as_str())
+            .or_else(|| {
+                if !sym.exported {
+                    return None;
+                }
+                let line = script_lines.get(sym.decl_line_or_start().checked_sub(1)?)?;
+                commonjs_owner(line, name)
+            });
+        let qualified_name = match prefix {
+            Some(owner) => format!("{owner}::{name}"),
+            None => name.to_owned(),
+        };
+        let mut parts = qualified_name.rsplit("::");
+        let bare_name = parts.next().unwrap_or(name).trim().to_owned();
+        let owner = parts.next().map(|segment| segment.trim().to_owned());
+        let index = out.len();
         out.push(IndexedOutlineSymbol {
             name: sym.name.clone(),
+            owner,
+            qualified_name,
+            bare_name,
+            exported: sym.exported,
+            inline_test: sym.inline_test || parent_symbol.is_some_and(|parent| parent.inline_test),
             kind: sym.kind.clone(),
             start_line: sym.start_line,
             end_line: sym.end_line,
-            depth,
+            depth: parent_symbol.map_or(0, |parent| parent.depth + 1),
             decl_line: sym.decl_line_or_start(),
         });
         if !sym.children.is_empty() {
-            flatten_symbols(&sym.children, depth + 1, out);
+            flatten_symbols(&sym.children, Some(index), script_lines, out);
         }
     }
 }
@@ -154,12 +252,12 @@ fn compare_narrowest(a: &IndexedOutlineSymbol, b: &IndexedOutlineSymbol) -> std:
         .then_with(|| b.start_line.cmp(&a.start_line))
 }
 
-pub(crate) fn classify_matched_line(
+pub(crate) fn classify_matched_line<'a>(
     line: &mut SearchLine,
-    symbols: &[IndexedOutlineSymbol],
+    symbols: &'a [IndexedOutlineSymbol],
     query: &SearchQuery,
     line_regex: Option<&SpanRegex>,
-) -> bool {
+) -> Option<&'a IndexedOutlineSymbol> {
     let first_token: &str = match query.query_type {
         SearchQueryType::Text => &query.pattern,
         _ => match (line.match_start, line.match_end) {
@@ -187,7 +285,7 @@ pub(crate) fn classify_matched_line(
             }
             if entry.decl_line == line_num {
                 has_decl_on_line = true;
-                if matches_symbol_token(&entry.name, first_token, query.case_sensitive)
+                if matches_symbol_token(entry, first_token, query.case_sensitive)
                     && best_def.is_none_or(|cur| compare_narrowest(entry, cur).is_lt())
                 {
                     best_def = Some(entry);
@@ -221,7 +319,7 @@ pub(crate) fn classify_matched_line(
                     && entry.decl_line == line_num
                     && extra_tokens
                         .iter()
-                        .any(|tok| matches_symbol_token(&entry.name, tok, query.case_sensitive))
+                        .any(|tok| matches_symbol_token(entry, tok, query.case_sensitive))
                     && best_def.is_none_or(|cur| compare_narrowest(entry, cur).is_lt())
                 {
                     best_def = Some(entry);
@@ -230,32 +328,53 @@ pub(crate) fn classify_matched_line(
         }
     }
 
+    // Content annotations are presentation only. Counts still group by full identity.
+    let annotation_name = |name: &str| {
+        if query.output_mode == OutputMode::Content {
+            symbol_label(name, 80)
+        } else {
+            name.to_owned()
+        }
+    };
     if let Some(def_sym) = best_def {
         line.annotation = Some(EnclosingTag::Def {
             kind: def_sym.kind.clone(),
-            name: def_sym.name.clone(),
+            name: annotation_name(&def_sym.name),
             start_line: def_sym.start_line,
             end_line: def_sym.end_line,
         });
-        return true;
+        return Some(def_sym);
     }
 
     if let Some(inner) = best_enclosing {
         line.annotation = Some(EnclosingTag::RefIn {
             kind: inner.kind.clone(),
-            name: inner.name.clone(),
+            name: annotation_name(&inner.name),
             start_line: inner.start_line,
             end_line: inner.end_line,
         });
     } else {
         line.annotation = Some(EnclosingTag::TopRef);
     }
-    false
+    None
 }
 
-pub(crate) fn flatten_outline_symbols(raw_symbols: &[OutlineSymbol]) -> Vec<IndexedOutlineSymbol> {
+pub(crate) fn flatten_outline_symbols(
+    raw_symbols: &[OutlineSymbol],
+    path: &Path,
+    source: &str,
+) -> Vec<IndexedOutlineSymbol> {
+    let script_lines = if matches!(
+        detect_file_lang(path),
+        Some(FileLang::JavaScript | FileLang::TypeScript | FileLang::Tsx)
+    ) && source.contains("exports")
+    {
+        source.lines().collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let mut flat = Vec::new();
-    flatten_symbols(raw_symbols, 0, &mut flat);
+    flatten_symbols(raw_symbols, None, &script_lines, &mut flat);
     flat
 }
 
@@ -265,7 +384,7 @@ pub(crate) fn extract_indexed_symbols_from_source(
     analyzer: &dyn AstAnalyzer,
 ) -> Vec<IndexedOutlineSymbol> {
     let raw_symbols = analyzer.extract_symbols_from_str(abs_path, source);
-    flatten_outline_symbols(&raw_symbols)
+    flatten_outline_symbols(&raw_symbols, abs_path, source)
 }
 
 pub(crate) fn build_query_line_regex(query: &SearchQuery, include_text: bool) -> Option<SpanRegex> {
@@ -296,7 +415,7 @@ pub fn annotate_enclosing_matches(
                 if !line.is_match {
                     continue;
                 }
-                if classify_matched_line(line, symbols, query, line_regex.as_ref()) {
+                if classify_matched_line(line, symbols, query, line_regex.as_ref()).is_some() {
                     defs += 1;
                 } else {
                     refs += 1;

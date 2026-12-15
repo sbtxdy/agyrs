@@ -2,18 +2,30 @@
 
 use super::LineScanCtx;
 use crate::output::ansi::{AnsiState, scan_ansi};
-use crate::output::encoding::decode_bytes_with_fallback;
+use crate::output::encoding::{StreamEncoding, decode_bytes_with_fallback};
 use crate::output::line_scan::{MAX_RAW_LINE_BYTES, exceeds_regex_limit, strip_line_ending};
 use crate::output::log_lines_fast::{DecodeSpec, SelectionState};
 use crate::output::sanitize::detect_binary_decoded_text;
 use crate::output::terminal_line::ProgressRenderer;
 
 /// Leave the last code unit pending: a CR immediately before the next block may be CRLF.
-fn frame_boundary(bytes: &[u8], wide: bool) -> Option<usize> {
-    let unit = if wide { 2 } else { 1 };
-    memchr::memrchr_iter(b'\r', &bytes[..bytes.len() - unit])
-        .find(|&i| !wide || (i.is_multiple_of(2) && bytes[i + 1] == 0))
-        .map(|i| i + unit)
+fn frame_boundary(bytes: &[u8], encoding: StreamEncoding) -> Option<usize> {
+    let unit = encoding.unit_bytes();
+    let prefix = &bytes[..bytes.len() - unit];
+    if !encoding.is_utf16() {
+        return memchr::memrchr(b'\r', prefix).map(|i| i + 1);
+    }
+    let cr = if encoding == StreamEncoding::Utf16Be {
+        [0, b'\r']
+    } else {
+        [b'\r', 0]
+    };
+    prefix
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .rposition(|pair| *pair == cr)
+        .map(|i| (i + 1) * 2)
 }
 
 pub(super) struct ProgressLine {
@@ -107,7 +119,7 @@ impl LineScanCtx<'_> {
             pending.extend_from_slice(&segment[..take]);
             segment = &segment[take..];
             let spec = self.selection.decode_spec();
-            let Some(cut) = frame_boundary(pending, spec.wide) else {
+            let Some(cut) = frame_boundary(pending, spec.encoding) else {
                 return false;
             };
             let line = progress.get_or_insert_with(|| {

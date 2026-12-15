@@ -320,6 +320,63 @@ fn run_sandboxed_with_stdin(sandbox: &Path, args: &[&str], stdin_bytes: &[u8]) -
 }
 
 #[test]
+fn hook_codex_single_root_receipt_counts_unique_snapshots_and_can_be_silenced() {
+    let ws = TempDirGuard::new("codex-receipt");
+    let state = TempDirGuard::new("codex-receipt-state");
+    let root = ws.path();
+    let call = |phase: &str, id: &str, receipt: Option<&str>, success: bool| {
+        let payload = json!({
+            "cwd": root, "workspace_roots": [root], "session_id": "receipt",
+            "hook_event_name": phase, "tool_name": "apply_patch", "tool_use_id": id,
+            "tool_input": {"command": concat!(
+                "*** Begin Patch\n*** Add File: A.txt\n+a\n*** Update File: ./a.txt\n@@\n-a\n+A\n",
+                "*** Add File: B.txt\n+b\n*** End Patch\n"
+            )},
+            "tool_response": {"success": success}
+        });
+        let mut env = vec![(
+            "AGYRS_PLUGIN_DATA",
+            state.path().to_str().expect("state path"),
+        )];
+        if let Some(value) = receipt {
+            env.push(("AGYRS_CODEX_PATCH_RECEIPT", value));
+        }
+        let out = run_bin_with_env(
+            &["hook-codex", phase],
+            Some(root),
+            Some(payload.to_string().as_bytes()),
+            &env,
+            &["AGYRS_CODEX_PATCH_RECEIPT"],
+        );
+        assert!(out.status.success(), "{}", stderr_str(&out));
+        serde_json::from_slice::<Value>(&out.stdout).expect("hook JSON")
+    };
+    assert_eq!(call("PreToolUse", "patch", None, true), json!({}));
+    std::fs::write(root.join("A.txt"), "A\n").expect("write first file");
+    std::fs::write(root.join("B.txt"), "b\n").expect("write second file");
+    let failed = call("PostToolUse", "patch", Some("0"), false);
+    assert!(failed.to_string().contains("host reported failure"));
+    assert!(!failed.to_string().contains("checkpoint recorded"));
+    let silent = call("PostToolUse", "patch", Some("0"), true);
+    assert!(!silent.to_string().contains("checkpoint recorded"));
+    assert!(!silent.to_string().contains("partial"));
+    let replay = call("PostToolUse", "patch", None, true);
+    let context = &replay["hookSpecificOutput"];
+    assert_eq!(context["hookEventName"], "PostToolUse");
+    assert_eq!(
+        context["additionalContext"]
+            .as_str()
+            .expect("receipt")
+            .lines()
+            .next(),
+        Some("[agyrs] t001 · 2 files · checkpoint recorded")
+    );
+    assert_eq!(call("PostToolUse", "patch", Some("1"), true), replay);
+    let missing = call("PostToolUse", "other", Some("off"), true);
+    assert!(missing.to_string().contains("partial patch checkpoint"));
+}
+
+#[test]
 fn hook_codex_replays_a_multifile_patch_once_per_root_and_rolls_back() {
     use std::io::{BufRead, BufReader};
 

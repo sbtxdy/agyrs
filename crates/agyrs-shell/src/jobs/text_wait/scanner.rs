@@ -4,9 +4,9 @@
 pub(super) use super::regex_scanner::RegexLineState;
 use super::{LiteralFinder, TextMatch};
 use crate::output::{
-    AnsiMode, AnsiState, OutputChannel, RawReader, StreamEncoding, VisibleText,
-    ansi_state_at_with_fallback, bytes_through_text_with_fallback, read_window,
-    read_window_with_raw, rewind_to_line_start, strip_line_ending, visible_line_with_byte_map,
+    AnsiMode, AnsiState, OutputChannel, RawReader, VisibleText, ansi_state_at_with_fallback,
+    bytes_through_text_with_fallback, read_window_with_fallback, read_window_with_raw,
+    strip_line_ending, visible_line_with_byte_map,
 };
 use crate::shared::limits::{MAX_PATTERN_LENGTH, OUTPUT_CAP_BYTES};
 use encoding_rs::Encoding;
@@ -16,14 +16,6 @@ use std::time::{Duration, Instant};
 pub(super) const CONTEXT_UTF16_UNITS: usize = 2048;
 pub(super) const MAX_PATTERN_LEN: usize = MAX_PATTERN_LENGTH;
 const LINE_GRACE_MS: u64 = 200;
-
-pub(super) fn rewind_to_line_start_for_regex(
-    reader: &mut RawReader<'_>,
-    start: u64,
-    wide: bool,
-) -> (u64, u64, bool) {
-    rewind_to_line_start(reader, start, wide)
-}
 
 #[derive(Clone, Copy)]
 pub(super) struct PageCfg {
@@ -189,7 +181,7 @@ impl<'a> LiteralStreamState<'a> {
         let cap = OUTPUT_CAP_BYTES
             .min(readable.saturating_sub(self.offset) as usize)
             .max(1);
-        let (page, raw_opt) = read_window_with_raw(ch, self.offset, cap);
+        let (page, raw_opt) = read_window_with_raw(ch, self.offset, cap, cfg.fallback);
         if page.spill_error.is_some() && self.pending.is_some() {
             return (Some(self.take_pending(true)), false);
         }
@@ -305,7 +297,14 @@ impl<'a> LiteralStreamState<'a> {
                 .clamp(4, OUTPUT_CAP_BYTES)
                 .min(cur_readable.saturating_sub(self.offset) as usize)
                 .max(1);
-            let extra = read_window(self.channel, Some(self.offset), extra_cap, false, false);
+            let extra = read_window_with_fallback(
+                self.channel,
+                Some(self.offset),
+                extra_cap,
+                false,
+                false,
+                cfg.fallback,
+            );
             let extra_vis = if cfg.strip_ansi {
                 visible_line_with_byte_map(&extra.text, &mut self.ansi).text
             } else {
@@ -461,11 +460,12 @@ pub(super) fn offset_starts_line(channel: &OutputChannel, offset: u64) -> bool {
     if offset == 0 {
         return true;
     }
-    if channel.encoding() == StreamEncoding::Utf16Le {
-        offset >= 2 && read_raw_exact(channel, offset - 2, 2).is_some_and(|p| p == [b'\n', 0])
-    } else {
-        read_raw_exact(channel, offset - 1, 1).is_some_and(|p| p == *b"\n")
-    }
+    let encoding = channel.encoding();
+    let unit = encoding.unit_bytes();
+    offset.is_multiple_of(unit as u64)
+        && read_raw_exact(channel, offset - unit as u64, unit).is_some_and(|bytes| {
+            encoding.is_newline(&bytes) || (offset == unit as u64 && encoding.has_utf16_bom(&bytes))
+        })
 }
 
 pub(super) fn utf16_len(s: &str) -> usize {

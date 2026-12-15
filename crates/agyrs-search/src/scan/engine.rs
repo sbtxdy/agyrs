@@ -1,5 +1,6 @@
 //! In-process Rust `text` / `regex` search orchestrator backed by `rayon` and `matcher`.
 
+use super::accumulator::{DefinitionScan, ScanStats};
 pub(crate) use super::accumulator::{FileScanOutcome, MatchedFileOutcome, QueryAccumulator};
 use super::discover::{
     DiscoveryParams, SingleFileDiscovery, TargetFile, discover_target_files,
@@ -10,11 +11,10 @@ use super::matcher::{
     CompiledMatcher, FileTypeMatcher, LineCollectSink, MultilineScanParams, build_searcher,
     compile_matcher, scan_multiline_content, trim_lines_to_matches,
 };
-use crate::ast::AstSourceVersion;
 use crate::ast::ast_filter::{
-    AstBatchFilter, AstCaches, AstPostprocessStats, annotate_enclosing_postpass,
-    count_defs_and_refs_in_lines,
+    AstBatchFilter, AstCaches, annotate_enclosing_postpass, count_defs_and_refs_in_lines,
 };
+use crate::ast::{AstFileEntry, AstSourceVersion};
 use crate::decode::{DecodeSkip, decode_bytes_for_search};
 use crate::parse::types::{
     DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, ExecutedQuerySection, OutputMode, QueryBudget,
@@ -26,7 +26,7 @@ use agyrs_core::workspace::{FileAstCache, FileChangeStamp, FileFingerprint};
 use grep_matcher::Matcher;
 use grep_searcher::Searcher;
 use rayon::prelude::*;
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::fs::{File, Metadata};
 use std::io::Read;
 use std::path::Path;
@@ -98,7 +98,7 @@ impl<'a> ScanContext<'a> {
         budget: &'a QueryBudget,
     ) -> (Self, usize) {
         let summary_like = query.output_mode.is_summary_like();
-        let has_ast_filters = query.has_ast_filters();
+        let has_ast_filters = ast_filter.is_some();
         let needs_count_enclosing = query.output_mode == OutputMode::Count && query.enclosing;
         let needs_summary_enclosing = query.output_mode == OutputMode::Summary && query.enclosing;
         let collect_lines = query.output_mode == OutputMode::Content
@@ -171,17 +171,24 @@ pub(crate) fn finalize_text_or_regex_section(
     query: &SearchQuery,
     header: String,
     mut res: TextSearchResult,
-    mut ast_stats: AstPostprocessStats,
+    stats: ScanStats,
     ast_analyzer: &dyn AstAnalyzer,
     ast_caches: &AstCaches,
     preview_budget: TextCost,
 ) -> ExecutedQuerySection {
     // max_results includes the replayed prefix. Count against that same
     // prefix before slice_content removes earlier hits from the display.
-    let capped =
+    let mut ast_stats = stats.ast;
+    let mut capped =
         res.truncated && (res.total_matches >= query.max_results || !res.omitted_files.is_empty());
     let mut result_page = None;
-    if let Some(page) = &query.result_page {
+    if let Some(page) = stats.definition_page {
+        capped = page.capped;
+        result_page = match page.cursor {
+            Ok(cursor) => cursor,
+            Err(message) => return ExecutedQuerySection::err(header, message),
+        };
+    } else if let Some(page) = &query.result_page {
         result_page = match page.slice_content(query, &mut res) {
             Ok(cursor) => cursor,
             Err(message) => return ExecutedQuerySection::err(header, message),
@@ -191,7 +198,7 @@ pub(crate) fn finalize_text_or_regex_section(
                 crate::ast::ast_filter::count_defs_and_refs(&res.files);
         }
     }
-    if !query.has_ast_filters() {
+    if !query.has_ast_filters() && !query.definition_body {
         ast_stats = annotate_enclosing_postpass(query, &mut res, ast_analyzer, ast_caches);
     }
     let suffix = ast_stats.format_header_suffix();
@@ -302,6 +309,7 @@ pub(crate) fn scan_decoded_content(
     content: &str,
     ram_seed: Option<(AstSourceVersion, &std::sync::Arc<str>)>,
     shared_rev: Option<&OnceLock<String>>,
+    definition_entry: &OnceCell<AstFileEntry>,
     ctx: &ScanContext<'_>,
     searcher: &mut Searcher,
 ) -> FileScanOutcome {
@@ -318,6 +326,41 @@ pub(crate) fn scan_decoded_content(
         ctx.query.output_mode
     };
     let effective_collect_lines = !ctx.probe_files_only && ctx.collect_lines;
+    let source_revision = || {
+        let compute = || {
+            #[cfg(test)]
+            SOURCE_REV_COMPUTATIONS.set(SOURCE_REV_COMPUTATIONS.get() + 1);
+            agyrs_core::rev::content_rev(&agyrs_core::encoding::normalize_crlf_cow(content))
+        };
+        match shared_rev {
+            Some(rev) => rev.get_or_init(compute).clone(),
+            None => compute(),
+        }
+    };
+    let definition_scan = || {
+        ctx.ast_filter
+            .filter(|_| ctx.query.definition_body)
+            .map(|filter| {
+                DefinitionScan::new(
+                    target,
+                    content,
+                    ram_seed,
+                    definition_entry,
+                    filter,
+                    ctx.query,
+                    ctx.budget,
+                )
+            })
+    };
+    let finish_definitions = |scan: DefinitionScan<'_>| {
+        if ctx.budget.is_cancelled() {
+            return FileScanOutcome::Cancelled;
+        }
+        if ctx.budget.is_expired() {
+            return FileScanOutcome::TimedOut;
+        }
+        FileScanOutcome::Definitions(Box::new(scan.finish(source_revision)))
+    };
 
     let (mut lines, mut count, mut file_truncated) = match ctx.compiled {
         CompiledMatcher::SingleLine {
@@ -345,6 +388,13 @@ pub(crate) fn scan_decoded_content(
                 checked_hits: 0,
                 checked_bytes: 0,
             };
+            if let Some(mut scan) = definition_scan() {
+                return match scan.scan_lines(searcher, content, sink) {
+                    Ok(true) => finish_definitions(scan),
+                    Ok(false) => FileScanOutcome::NoMatch,
+                    Err(err) => FileScanOutcome::Unreadable(format!("{} ({err})", target.rel)),
+                };
+            }
             if let Err(err) = searcher.search_slice(matcher, content.as_bytes(), &mut sink) {
                 return FileScanOutcome::Unreadable(format!("{} ({err})", target.rel));
             }
@@ -369,6 +419,13 @@ pub(crate) fn scan_decoded_content(
             )
         }
         CompiledMatcher::MultiLine { regex } => {
+            if let Some(mut scan) = definition_scan() {
+                return if scan.scan_multiline(content, regex) {
+                    finish_definitions(scan)
+                } else {
+                    FileScanOutcome::NoMatch
+                };
+            }
             let context_lines = if effective_output_mode == OutputMode::Content {
                 ctx.query.context_lines
             } else {
@@ -443,15 +500,7 @@ pub(crate) fn scan_decoded_content(
         rel_file: target.rel.clone(),
         abs_path: target.abs.clone(),
         source_rev: if ctx.query.result_page.is_some() && count != 0 && !ctx.probe_files_only {
-            let compute = || {
-                #[cfg(test)]
-                SOURCE_REV_COMPUTATIONS.set(SOURCE_REV_COMPUTATIONS.get() + 1);
-                agyrs_core::rev::content_rev(&agyrs_core::encoding::normalize_crlf_cow(content))
-            };
-            match shared_rev {
-                Some(rev) => rev.get_or_init(compute).clone(),
-                None => compute(),
-            }
+            source_revision()
         } else {
             String::new()
         },
@@ -503,6 +552,7 @@ fn scan_single_file(target: &TargetFile, ctx: &ScanContext<'_>) -> FileScanOutco
             &content,
             src_arc.as_ref().map(|arc| (version, arc)),
             None,
+            &OnceCell::new(),
             ctx,
             searcher,
         )
@@ -557,7 +607,7 @@ pub struct TextSearchParams<'a> {
 
 pub fn run_text_or_regex_search(
     params: &TextSearchParams<'_>,
-) -> Result<(TextSearchResult, AstPostprocessStats), String> {
+) -> Result<(TextSearchResult, ScanStats), String> {
     let (query, search_root, base_cwd, target_meta, budget) = (
         params.query,
         params.search_root,
@@ -585,7 +635,7 @@ pub fn run_text_or_regex_search(
         )? {
             SingleFileDiscovery::Ready(outcome) => outcome,
             SingleFileDiscovery::EarlyReturn(res) => {
-                return Ok((res, AstPostprocessStats::default()));
+                return Ok((res, ScanStats::default()));
             }
         }
     } else {
@@ -609,9 +659,7 @@ pub fn run_text_or_regex_search(
     );
     skips.merge_unreadable(discovery.skipped_errors, &discovery.skipped_samples);
 
-    let ast_filter = query
-        .has_ast_filters()
-        .then(|| AstBatchFilter::new(query, params.ast_analyzer, params.ast_caches));
+    let ast_filter = AstBatchFilter::for_scan(query, params.ast_analyzer, params.ast_caches);
     let run_enclosing = ast_filter
         .as_ref()
         .is_some_and(AstBatchFilter::run_enclosing);
@@ -627,6 +675,8 @@ pub fn run_text_or_regex_search(
 
     let mut acc = QueryAccumulator::new(
         query,
+        params.ast_caches,
+        budget,
         is_file_target,
         post_per_file_cap,
         run_enclosing,

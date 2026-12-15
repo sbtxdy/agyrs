@@ -4,7 +4,7 @@ use std::io;
 
 use std::mem::{offset_of, size_of};
 use std::ptr;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
 use windows_sys::Win32::System::JobObjects::{
@@ -18,6 +18,7 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
+use super::console_break::uptime_ms;
 use super::handle::{OwnedHandle, last_error_code, last_os_error, open_process_query, win32_error};
 
 /// Outcome of [`CommandJob::graceful_stop`].
@@ -95,12 +96,17 @@ impl ServerJob {
 #[derive(Debug)]
 pub struct CommandJob {
     handle: OwnedHandle,
+    // Root PID and time the child started running, after any spawn-lock wait.
+    private_console: Option<(u32, u64)>,
 }
 
 impl CommandJob {
     pub(super) fn kill_on_close() -> io::Result<Self> {
         let handle = create_job_with_limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, true)?;
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            private_console: None,
+        })
     }
 
     /// Creates an anonymous Job Object with `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`.
@@ -108,7 +114,14 @@ impl CommandJob {
         // Best-effort: restricted containers may disallow modifying extended limits while still
         // permitting job membership and termination.
         let handle = create_job_with_limit(JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION, false)?;
-        Ok(Self { handle })
+        Ok(Self {
+            handle,
+            private_console: None,
+        })
+    }
+
+    pub(super) fn note_console_start(&mut self, pid: u32) {
+        self.private_console = Some((pid, uptime_ms()));
     }
 
     pub(crate) fn as_raw(&self) -> *mut std::ffi::c_void {
@@ -252,11 +265,14 @@ impl CommandJob {
         }
 
         if grace_ms > 0 {
-            let start = Instant::now();
-            let budget = Duration::from_millis(grace_ms);
+            let deadline_ms = uptime_ms().saturating_add(grace_ms);
             let helper_sent = match self.job_pids() {
                 Ok(pids) if !pids.is_empty() => {
-                    match super::console_break::send_ctrl_break_via_helper(&pids, grace_ms) {
+                    match super::console_break::send_ctrl_break_via_helper(
+                        &pids,
+                        deadline_ms,
+                        self.private_console,
+                    ) {
                         Ok(sent) => sent,
                         Err(err) => {
                             eprintln!("[agyrs-shell] graceful CTRL_BREAK helper failed: {err}");
@@ -276,12 +292,11 @@ impl CommandJob {
                     if self.active_processes()? == 0 {
                         return Ok(StopOutcome::Graceful);
                     }
-                    let elapsed = start.elapsed();
-                    if elapsed >= budget {
+                    let remaining_ms = deadline_ms.saturating_sub(uptime_ms());
+                    if remaining_ms == 0 {
                         break;
                     }
-                    let remaining = budget.saturating_sub(elapsed);
-                    std::thread::sleep(Duration::from_millis(50).min(remaining));
+                    std::thread::sleep(Duration::from_millis(remaining_ms.min(50)));
                 }
             }
         }
@@ -299,6 +314,7 @@ mod tests {
     use super::*;
     use crate::win32::spawn::{SpawnSpec, spawn_process, wait_process_handle};
     use std::path::PathBuf;
+    use std::time::Instant;
 
     fn system_exe(name: &str) -> PathBuf {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());

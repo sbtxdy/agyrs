@@ -583,8 +583,13 @@ test("APP_BOOL_ENV_LOCKSTEP enforces registration in agyrs-snapshot except AGYRS
     rel: "crates/agyrs-app/src/options.rs",
     text: '"AGYRS_HOT_RELOAD" "AGYRS_SESSION_IPC" "AGYRS_NO_IPC" "AGYRS_ALLOW_OUTSIDE_CWD" "AGYRS_LSP_DISABLE"',
   };
+  const codexRefs = {
+    rel: "crates/agyrs-mcp/src/hooks/codex.rs",
+    text: 'read_optional_env_bool("AGYRS_CODEX_PATCH_RECEIPT")',
+  };
   const snapshotAllowed = checkAppBoolEnvLockstep(envFlagsSrc, [
     appRefs,
+    codexRefs,
     {
       rel: "crates/agyrs-core/src/workspace/disk_cache.rs",
       text: '"AGYRS_INDEX_DISK_CACHE"',
@@ -598,6 +603,7 @@ test("APP_BOOL_ENV_LOCKSTEP enforces registration in agyrs-snapshot except AGYRS
 
   const snapshotUnregistered = checkAppBoolEnvLockstep(envFlagsSrc, [
     appRefs,
+    codexRefs,
     {
       rel: "crates/agyrs-core/src/workspace/disk_cache.rs",
       text: '"AGYRS_INDEX_DISK_CACHE"',
@@ -709,6 +715,9 @@ test("STALE_DOC_REF catches drifted SVG counts, SECURITY.md defaults, and invali
   );
   assert.equal(staleSvgIssues.length, 1);
   assert.equal(staleSvgIssues[0].rule, "STALE_DOC_REF");
+  assert.equal(checkDocDriftPatterns("README.md", "hookSpecificOutput").length, 1);
+  assert.equal(checkDocDriftPatterns("scripts/prefix-budget.mjs", "Claude Code").length, 1);
+  assert.deepEqual(checkDocDriftPatterns("scripts/prefix-budget.mjs", "parsed.hookSpecificOutput"), []);
   for (const label of ["5 Eager + 5 Lazy", "5 常驻 + 5 懒加载", "10 Default", "默认 10 工具"]) {
     assert.equal(checkDocDriftPatterns("docs/assets/architecture-en-dark.svg", label).length, 1);
   }
