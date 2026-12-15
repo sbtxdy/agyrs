@@ -6,7 +6,7 @@ use agyrs_core::OutlineSymbol;
 use agyrs_core::lang::FileLang;
 use tree_sitter::Node;
 
-/// Recurse only into named functions. A parameter default can contain arbitrary
+/// Recurse into named declarations. A parameter default can contain arbitrary
 /// expressions and variables, so only take the direct variable declaration.
 pub(super) fn symbols(root: Node<'_>, ctx: &TsCtx<'_>, depth: usize) -> Vec<OutlineSymbol> {
     let mut output = Vec::new();
@@ -16,6 +16,11 @@ pub(super) fn symbols(root: Node<'_>, ctx: &TsCtx<'_>, depth: usize) -> Vec<Outl
         }
         let (kind, token) = match node.kind() {
             "function_statement" => ("function", "function_name"),
+            "class_statement" => ("class", "simple_name"),
+            "enum_statement" => ("enum", "simple_name"),
+            "class_method_definition" => ("method", "simple_name"),
+            "class_property_definition" => ("property", "variable"),
+            "enum_member" => ("variant", "simple_name"),
             "script_parameter" => ("param", "variable"),
             "string_literal" | "comment" => return WalkControl::SkipChildren,
             _ => return WalkControl::Continue,
@@ -36,13 +41,23 @@ pub(super) fn symbols(root: Node<'_>, ctx: &TsCtx<'_>, depth: usize) -> Vec<Outl
                 output.push(leaf_symbol(kind, name, ctx.span(node), false));
             }
         } else {
-            let children = if depth < MAX_CONTAINER_DEPTH {
+            let children = if depth < MAX_CONTAINER_DEPTH && !matches!(kind, "property" | "variant")
+            {
                 symbols(node, ctx, depth + 1)
             } else {
                 Vec::new()
             };
-            // Match the script-level visibility convention used by the shell outline.
-            let visible = depth == 0 && !name.to_ascii_lowercase().starts_with("private:");
+            let visible = match kind {
+                "variant" => true,
+                "method" | "property" => {
+                    let mut attributes = node.walk();
+                    !node.named_children(&mut attributes).any(|child| {
+                        child.kind() == "class_attribute"
+                            && ctx.text(child).eq_ignore_ascii_case("hidden")
+                    })
+                }
+                _ => depth == 0 && !name.to_ascii_lowercase().starts_with("private:"),
+            };
             output.push(make_symbol(
                 kind,
                 name,
@@ -57,6 +72,47 @@ pub(super) fn symbols(root: Node<'_>, ctx: &TsCtx<'_>, depth: usize) -> Vec<Outl
     output
 }
 
+pub(crate) fn is_manifest(path: &std::path::Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("psd1"))
+}
+
+/// Read static data-file keys directly from the parsed hash entries, never their values.
+pub(crate) fn manifest_keys(root: Node<'_>, ctx: &TsCtx<'_>, depth: usize) -> Vec<OutlineSymbol> {
+    let mut output = Vec::new();
+    walk_tree_preorder(root, |node| match node.kind() {
+        "string_literal" | "comment" | "script_block_expression" => WalkControl::SkipChildren,
+        "hash_entry" if node != root => {
+            if let Some(key) = node.named_child(0).filter(|n| n.kind() == "key_expression") {
+                let raw = ctx.text(key).trim();
+                let name = strip_quotes(raw);
+                if !name.is_empty()
+                    && (name.len() < raw.len()
+                        || key
+                            .named_child(0)
+                            .is_some_and(|n| n.kind() == "simple_name"))
+                {
+                    let children = if depth < MAX_CONTAINER_DEPTH {
+                        manifest_keys(node, ctx, depth + 1)
+                    } else {
+                        Vec::new()
+                    };
+                    output.push(make_symbol(
+                        "key",
+                        name,
+                        ctx.span(node),
+                        true,
+                        None,
+                        children,
+                    ));
+                }
+            }
+            WalkControl::SkipChildren
+        }
+        _ => WalkControl::Continue,
+    });
+    output
+}
 /// `&` wraps even a bare command in a command_name_expr. Keep only literal
 /// command names and preserve the start of the name inside a quoted token.
 pub(crate) fn command_site<'a>(node: Node<'_>, src: &'a [u8]) -> Option<(usize, &'a str)> {
@@ -103,8 +159,10 @@ pub(super) fn local_import<'a>(node: Node<'_>, src: &'a [u8]) -> Option<(&'a str
         return None;
     }
     let (_, extension) = spec.rsplit_once('.')?;
-    (extension.eq_ignore_ascii_case("ps1") || extension.eq_ignore_ascii_case("psm1"))
-        .then_some((spec, kind))
+    (extension.eq_ignore_ascii_case("ps1")
+        || extension.eq_ignore_ascii_case("psm1")
+        || extension.eq_ignore_ascii_case("psd1"))
+    .then_some((spec, kind))
 }
 
 /// PowerShell command names are not identifiers followed by a parenthesis.

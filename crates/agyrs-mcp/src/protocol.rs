@@ -72,6 +72,17 @@ pub struct ToolCallOverrides {
 }
 
 impl ToolCallOverrides {
+    /// Source reads still work when several conversations share the root.
+    /// An empty scope prevents the reader from attributing them to another session.
+    pub(crate) fn coverage_session(&self, cwd: &std::path::Path, explicit: Option<&str>) -> String {
+        let root = canonicalize_best_effort(cwd);
+        let requested = explicit.or(self.session_id.as_deref());
+        match &self.sessions {
+            Some(sessions) => sessions.resolve(&root, requested).unwrap_or_default(),
+            None => agyrs_edits::resolve_session_id(&root, requested),
+        }
+    }
+
     pub(crate) fn bind_session(
         &mut self,
         name: &str,
@@ -431,7 +442,11 @@ impl CodeTools {
     ) -> ToolOutput {
         // Hook diagnostics resolve a session inside lsp_status. Ordinary LSP
         // status queries still route independently of checkpoint ownership.
-        let sessions = if is_session_tool(&tool.name) || tool.name == "lsp_status" {
+        let tracks_source = matches!(tool.name.as_str(), "inspect" | "pack_context")
+            || (tool.name == "analyze"
+                && args.get("action").and_then(Value::as_str) == Some("pack_context"));
+        let sessions = if is_session_tool(&tool.name) || tool.name == "lsp_status" || tracks_source
+        {
             self.sessions.for_request()
         } else {
             Arc::clone(&self.sessions)
@@ -662,7 +677,7 @@ pub fn tool_needs_workspace_roots(name: &str, args: &Map<String, Value>) -> bool
     ) || (name == "analyze"
         && matches!(
             args.get("action").and_then(Value::as_str),
-            Some("diagnostics" | "semantic_refs")
+            Some("diagnostics" | "semantic_refs" | "lsp_status")
         ))
 }
 

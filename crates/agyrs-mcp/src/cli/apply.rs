@@ -3,8 +3,9 @@
 use super::help::subcommand_help_text;
 use super::options::{
     CLI_JSON_STDIN_CAP, CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags,
-    extract_json_positive_usize, parse_inline_bool_flag, resolve_cli_cwd, split_flag,
-    take_enum_flag, take_int_flag, take_value, try_forward_cli_ipc_in_dir, unknown_option_error,
+    extract_json_positive_usize, parse_inline_bool_flag, read_bounded_stdin, resolve_cli_cwd,
+    split_flag, take_enum_flag, take_int_flag, take_value, try_forward_cli_ipc_in_dir,
+    unknown_option_error,
 };
 use crate::edit_services::EditServices;
 use agyrs_core::ToolRuntimeConfig;
@@ -12,6 +13,7 @@ use agyrs_core::limits::{MAX_VERIFY_TIMEOUT_MS, MIN_VERIFY_MAX_CHARS, MIN_VERIFY
 use agyrs_edits::{ApplyEditsRequest, SyntaxCheckMode, parse_apply_edits_from_json};
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64};
 use serde_json::{Map, Value, json};
+use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -34,6 +36,7 @@ async fn load_apply_input(
     common: &CommonCliFlags,
     inline_edit: Map<String, Value>,
     json_b64: Option<String>,
+    has_plan_id: bool,
     stdin_override: Option<&str>,
 ) -> Result<(Map<String, Value>, Option<String>), CliOutcome> {
     let modes = [
@@ -42,7 +45,8 @@ async fn load_apply_input(
         json_b64.is_some(),
         !inline_edit.is_empty(),
     ];
-    if modes.iter().filter(|&&used| used).count() > 1 {
+    let explicit_inputs = modes.iter().filter(|&&used| used).count();
+    if explicit_inputs > 1 {
         return Err(CliOutcome::usage_err(
             "Error: choose one input: --json-file, --json-stdin, --json-b64, or --path with --target and --replacement.",
         ));
@@ -60,7 +64,7 @@ async fn load_apply_input(
         );
         return Ok((payload, None));
     }
-    let decoded;
+    let buffer;
     let input = if let Some(encoded) = json_b64 {
         if encoded.len() > CLI_JSON_STDIN_CAP.div_ceil(3) * 4 {
             return Err(CliOutcome::usage_err(
@@ -75,10 +79,25 @@ async fn load_apply_input(
                 "Error: --json-b64 exceeds the JSON input size limit.",
             ));
         }
-        decoded = String::from_utf8(bytes).map_err(|e| {
+        buffer = String::from_utf8(bytes).map_err(|e| {
             CliOutcome::usage_err(format!("Error: --json-b64 is not valid UTF-8: {e}"))
         })?;
-        Some(decoded.as_str())
+        Some(buffer.as_str())
+    } else if has_plan_id && explicit_inputs == 0 {
+        // A pipe may carry dry_run or a different edit. Only a terminal or zero bytes
+        // allow replay without JSON. Explicit --json-stdin always requires a payload.
+        let input = match stdin_override {
+            Some(raw) => raw,
+            None if std::io::stdin().is_terminal() => "",
+            None => {
+                buffer = read_bounded_stdin().await?;
+                buffer.as_str()
+            }
+        };
+        if input.is_empty() {
+            return Ok((Map::new(), None));
+        }
+        Some(input)
     } else {
         stdin_override
     };
@@ -315,8 +334,14 @@ async fn prepare_apply_cli(
         i += 1;
     }
 
-    let (mut ipc_payload, json_cwd) =
-        load_apply_input(&common, inline_edit, json_b64, stdin_override).await?;
+    let (mut ipc_payload, json_cwd) = load_apply_input(
+        &common,
+        inline_edit,
+        json_b64,
+        plan_id.is_some(),
+        stdin_override,
+    )
+    .await?;
     if let Some(id) = plan_id {
         ipc_payload.insert("plan_id".into(), json!(id));
     }

@@ -13,14 +13,17 @@ pub use doctor::{
     compact_doctor_value, diagnose_host,
 };
 pub use system_checks::{
-    ExcludedPortFamily, ExcludedPortRange, FileLockOwnerEntry, FileLocksDiagnosis,
-    PortListenerEntry, PortListenersDiagnosis, PortListenersTable, check_file_lock_path,
-    check_program_name, diagnose_file_locks, diagnose_port_listeners, host_error_hint,
-    parse_netsh_excluded_ranges,
+    DirectoryLockScan, ExcludedPortFamily, ExcludedPortRange, FileLockOwnerEntry,
+    FileLocksDiagnosis, PortListenerEntry, PortListenersDiagnosis, PortListenersTable,
+    check_file_lock_path, check_program_name, diagnose_file_locks, diagnose_port_listeners,
+    host_error_hint, parse_netsh_excluded_ranges,
+};
+pub(crate) use system_checks::{
+    ListenerFilter, diagnose_filtered_port_listeners, diagnose_path_locks,
 };
 pub use tracker::DiagnosticsTracker;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::LazyLock;
@@ -85,9 +88,9 @@ static SERVER_IDENTITY: LazyLock<ServerIdentity> = LazyLock::new(|| {
     let pid = std::process::id();
     let started_dt = crate::win32::process_start_ms(pid)
         .and_then(|ms| i64::try_from(ms).ok())
-        .and_then(DateTime::<Utc>::from_timestamp_millis)
-        .unwrap_or_else(Utc::now);
-    let started_at = started_dt.to_rfc3339_opts(SecondsFormat::Millis, true);
+        .and_then(|ms| Timestamp::from_millisecond(ms).ok())
+        .unwrap_or_else(Timestamp::now);
+    let started_at = format!("{started_dt:.3}");
     let entry = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| std::env::args().next().unwrap_or_default());
@@ -198,7 +201,7 @@ mod tests {
         assert_eq!(a.pid, std::process::id());
         assert_eq!(a.package_version, crate::shared::PACKAGE_VERSION);
         assert!(!a.entry.is_empty());
-        assert!(DateTime::parse_from_rfc3339(&a.started_at).is_ok());
+        assert!(a.started_at.parse::<Timestamp>().is_ok());
 
         let json = serde_json::to_value(&a).unwrap();
         assert_eq!(json["pid"], a.pid);

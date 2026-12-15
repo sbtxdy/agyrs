@@ -668,8 +668,8 @@ mod tests {
     use crate::env::detect_bash;
     use crate::exec::{LaunchRequest, Runtime, launch};
     use crate::jobs::{AuditTarget, JobMode, JobRegistration, RegistryLimits};
-    use chrono::Utc;
     use deferred_log::{deferred_head_offset, effective_head_end_offset};
+    use jiff::Timestamp;
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
     use tokio_util::sync::CancellationToken;
@@ -749,7 +749,7 @@ mod tests {
             killed_by: None,
             kill_failed: false,
             duration_ms: 10,
-            ended_at: Utc::now(),
+            ended_at: Timestamp::now(),
         };
 
         // 1. Without a running background job, standalone sleep emits no hint.
@@ -816,7 +816,7 @@ mod tests {
             killed_by: None,
             kill_failed: false,
             duration_ms: 10,
-            ended_at: Utc::now(),
+            ended_at: Timestamp::now(),
         };
         let crash_res = assemble_completed_result(
             &quick,
@@ -847,7 +847,7 @@ mod tests {
             killed_by: Some(KillReason::Timeout),
             kill_failed: false,
             duration_ms: 5_000,
-            ended_at: Utc::now(),
+            ended_at: Timestamp::now(),
         };
         let timeout_res = assemble_completed_result(
             &quick,

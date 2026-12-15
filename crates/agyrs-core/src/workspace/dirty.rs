@@ -292,9 +292,7 @@ impl RepoHandle {
                                     abs_path: f.abs_path.clone(),
                                 });
                             }
-                        } else if state.lookup_dir_idx(&rel).is_some()
-                            || (cfg!(windows) && rel.contains('~'))
-                        {
+                        } else if state.lookup_dir_idx(&rel).is_some() || rel.contains('~') {
                             // Deleted directory must purge `state.dirs` + subtree; a Windows 8.3
                             // short-name delete may not match tracked long names once removed.
                             return true;

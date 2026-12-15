@@ -13,6 +13,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
     let min_verify_chars = MIN_VERIFY_MAX_CHARS.min(max_verify_chars_upper);
     let default_verify_chars = DEFAULT_VERIFY_MAX_CHARS.min(max_verify_chars_upper);
     let hunk = json!({
+        "config_path": {"type":"string"},
         "target": {"type":"string"},
         "symbol": {"type":"string"},
         "end_target": {"type":"string"},
@@ -35,7 +36,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": hunk,
-                "required": ["target", "replacement"]
+                "required": ["replacement"]
             }
         }),
     );
@@ -45,13 +46,13 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
     edit_item_props.insert("expected_rev".into(), s_str("12-hex source rev."));
     edit_item_props.insert(
         "config_path".into(),
-        s_str("JSON Pointer to existing JSON/JSONC/TOML value. Use literal replacement."),
+        s_str("JSON Pointer to existing JSON(C)/TOML value. Literal replacement."),
     );
     edit_item_props.insert(
         "ast".into(),
         json!({
             "type":"object", "additionalProperties":false,
-            "description":"Requires expected_rev. Check total count before selecting match_id, else replace all.",
+            "description":"Requires expected_rev. Language defaults to file type. Omit match_id for all.",
             "properties":{
                 "language":{"type":"string"},
                 "pattern":{"type":"string"},
@@ -59,7 +60,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                 "match_id":{"type":"string"},
                 "expected_matches":{"type":"integer","minimum":1}
             },
-            "required":["language","pattern","replacement"]
+            "required":["pattern","replacement"]
         }),
     );
     edit_item_props.insert(
@@ -87,7 +88,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
         "name": "apply_edits",
         "title": "Apply atomic edits",
         "description": format!(
-            "Atomic CAS. Disjoint edits on one snapshot. symbol scopes target. end_target=whole-line range, insert=before|after (whole-line). {inline_max_bytes}B max."
+            "Atomic CAS. edits or cached plan_id. One snapshot. symbol scopes target. end_target=whole-line range, insert=before|after (whole-line). {inline_max_bytes}B max."
         ),
         "annotations": tool_annotations_with_open_world(false, true),
         "inputSchema": {
@@ -107,7 +108,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                     }
                 },
                 "dry_run": {"type":"boolean"},
-                "plan_id": s_str("Replay atomic dry_run with same edits and options."),
+                "plan_id": s_str("Replay dry_run options. Cached edits optional for 5 min."),
                 "preview_format": s_bool("Run formatter in dry_run with format."),
                 "auto_mark": s_bool("Mark first-write before commit."),
                 "best_effort": s_bool("Allow partial commit."),
@@ -124,8 +125,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                 "verify_timeout_ms": s_int(MIN_VERIFY_TIMEOUT_MS as usize, Some(MAX_VERIFY_TIMEOUT_MS as usize), format!("Verify timeout ms (default {DEFAULT_VERIFY_TIMEOUT_MS}).")),
                 "max_verify_chars": s_int(min_verify_chars, Some(max_verify_chars_upper), format!("Max verify chars (default {default_verify_chars}).")),
                 "session_id": {"type":"string"}
-            },
-            "required": ["edits"]
+            }
         }
     })
 }

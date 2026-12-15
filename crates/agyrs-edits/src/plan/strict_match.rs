@@ -1,5 +1,5 @@
-//! Exact matching for rebasing stale revisions and patch matching (including Codex-style
-//! `@@ <anchor>` scopes and opt-in `ignore_indentation: true` whitespace/reindent fallback).
+//! Exact stale rebases and line-anchored patches with trailing whitespace tolerance
+//! and opt-in indentation adjustment.
 
 use crate::plan::anchor_scope::{AnchorScope, FLAT_ANCHOR_RADIUS, resolve_anchor_scopes};
 use crate::plan::closest_region::find_closest_region_snippet;
@@ -385,85 +385,63 @@ pub(crate) fn match_patch(ctx: &HunkMatchContext<'_>, stale: bool) -> PatchMatch
         SelectOutcome::NotFound | SelectOutcome::NotFoundInAnchor => {}
     }
 
-    if !stale && ctx.hunk.ignore_indentation {
+    if !stale && (ctx.hunk.ignore_indentation || !ctx.norm_target.trim().is_empty()) {
         let target_has_trailing_nl = ctx.norm_target.ends_with('\n');
         let body = ctx
             .norm_target
             .strip_suffix('\n')
             .unwrap_or(ctx.norm_target);
         let target_lines: Vec<&str> = body.split('\n').collect();
-
-        let tw_candidates = collect_line_normalized_patch_candidates(
-            ctx,
-            &target_lines,
-            target_has_trailing_nl,
-            line_count,
-            false,
-        );
-        match select_patch_candidate(tw_candidates, scopes.as_deref(), anchor, false) {
-            SelectOutcome::Unique(hit) => {
-                if let Err(err) = validate_patch_eof_marker(ctx, &prefix, hit) {
-                    return PatchMatchOutcome::Error(err);
+        // Try trailing spaces and tabs first. Leading indentation is opt-in.
+        for reindent in [false, true] {
+            if reindent && !ctx.hunk.ignore_indentation {
+                break;
+            }
+            let candidates = collect_line_normalized_patch_candidates(
+                ctx,
+                &target_lines,
+                target_has_trailing_nl,
+                line_count,
+                reindent,
+            );
+            let hit = match select_patch_candidate(candidates, scopes.as_deref(), anchor, false) {
+                SelectOutcome::Unique(hit) => hit,
+                SelectOutcome::Ambiguous(hits) => {
+                    return PatchMatchOutcome::Error(format_patch_ambiguous_error(
+                        ctx, &prefix, &hits,
+                    ));
                 }
-                let (change_spans, _) =
-                    build_line_mapped_patch_changes(ctx, anchor, hit, &target_lines, false);
-                return PatchMatchOutcome::Matched {
-                    full_span: MatchSpan {
-                        start: hit.start,
-                        end: hit.end,
-                        replacement: ctx.norm_replacement.to_string(),
-                        hunk_index: ctx.idx,
-                    },
-                    change_spans,
-                    notes: vec!["trailing-ws normalized".to_string()],
-                };
-            }
-            SelectOutcome::Ambiguous(hits) => {
-                return PatchMatchOutcome::Error(format_patch_ambiguous_error(ctx, &prefix, &hits));
-            }
-            SelectOutcome::NotFound | SelectOutcome::NotFoundInAnchor => {}
-        }
-
-        let indent_candidates = collect_line_normalized_patch_candidates(
-            ctx,
-            &target_lines,
-            target_has_trailing_nl,
-            line_count,
-            true,
-        );
-        match select_patch_candidate(indent_candidates, scopes.as_deref(), anchor, false) {
-            SelectOutcome::Unique(hit) => {
-                if let Err(err) = validate_patch_eof_marker(ctx, &prefix, hit) {
-                    return PatchMatchOutcome::Error(err);
+                SelectOutcome::NotFoundInAnchor if !reindent && ctx.hunk.ignore_indentation => {
+                    continue;
                 }
-                let (change_spans, adjusted) =
-                    build_line_mapped_patch_changes(ctx, anchor, hit, &target_lines, true);
-                let note = if adjusted {
-                    "indent-adjusted"
-                } else {
-                    "trailing-ws normalized"
-                };
-                return PatchMatchOutcome::Matched {
-                    full_span: MatchSpan {
-                        start: hit.start,
-                        end: hit.end,
-                        replacement: ctx.norm_replacement.to_string(),
-                        hunk_index: ctx.idx,
-                    },
-                    change_spans,
-                    notes: vec![note.to_string()],
-                };
+                SelectOutcome::NotFoundInAnchor => {
+                    return PatchMatchOutcome::Error(format!(
+                        "{prefix}: exact target text not found within patch anchor '{}'",
+                        anchor.context_anchors.join(" > ")
+                    ));
+                }
+                SelectOutcome::NotFound => continue,
+            };
+            if let Err(err) = validate_patch_eof_marker(ctx, &prefix, hit) {
+                return PatchMatchOutcome::Error(err);
             }
-            SelectOutcome::Ambiguous(hits) => {
-                return PatchMatchOutcome::Error(format_patch_ambiguous_error(ctx, &prefix, &hits));
-            }
-            SelectOutcome::NotFoundInAnchor => {
-                return PatchMatchOutcome::Error(format!(
-                    "{prefix}: exact target text not found within patch anchor '{}'",
-                    anchor.context_anchors.join(" > ")
-                ));
-            }
-            SelectOutcome::NotFound => {}
+            let (change_spans, adjusted) =
+                build_line_mapped_patch_changes(ctx, anchor, hit, &target_lines, reindent);
+            let note = if adjusted {
+                "indent-adjusted"
+            } else {
+                "trailing-ws normalized"
+            };
+            return PatchMatchOutcome::Matched {
+                full_span: MatchSpan {
+                    start: hit.start,
+                    end: hit.end,
+                    replacement: ctx.norm_replacement.to_string(),
+                    hunk_index: ctx.idx,
+                },
+                change_spans,
+                notes: vec![note.to_string()],
+            };
         }
     }
 

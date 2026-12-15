@@ -902,7 +902,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(windows)]
     fn large_reverse_index_checks_forwarding_modules_and_reuses_resolved_edges() {
         let ws = TempDirGuard::new("trace-large-reverse");
         let padding = format!(
@@ -1209,7 +1208,6 @@ fn bare_alias() { renamed(); }
         assert_edge(&graph, "call_b", "pkg/b.py", 2);
     }
 
-    #[cfg(windows)]
     #[test]
     fn scoped_trace_reuses_indexed_revision_and_rejects_a_changed_stamp() {
         use agyrs_core::workspace::FileFingerprint;

@@ -73,6 +73,56 @@ fn test_session(profile: Profile) -> (UnifiedSession, RequestContext) {
     test_session_with_options(profile, false, false)
 }
 
+#[tokio::test]
+async fn session_edit_call_rejects_configured_read_only_path() {
+    let root = std::env::temp_dir().join(format!(
+        "agyrs-session-read-only-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock")
+            .as_nanos()
+    ));
+    let protected = root.join("protected");
+    std::fs::create_dir_all(&protected).expect("create protected directory");
+    let target = protected.join("created.txt");
+    let (peer, _driver) = create_peer();
+    let registry = Registry::select(Profile::All, None, None, false).expect("registry");
+    let session = UnifiedSession::with_read_only_dirs(
+        peer.clone(),
+        registry,
+        Some(root.clone()),
+        vec![protected.clone()],
+        false,
+    );
+    let call = RequestContext {
+        cancel: CancellationToken::new(),
+        progress_token: None,
+        peer,
+        modern_2026: true,
+        entered_at: Instant::now(),
+    };
+
+    let result = session
+        .call_tool(
+            "apply_edits".to_owned(),
+            json!({
+                "cwd": root.to_string_lossy(),
+                "edits": [{"path":"protected/created.txt", "create":"blocked"}]
+            }),
+            call,
+        )
+        .await;
+    let message = result["content"][0]["text"].as_str().unwrap_or("");
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(message.contains("read-only"), "{message}");
+    assert!(!target.exists(), "read-only target was created");
+
+    session.shell.close().await;
+    std::fs::remove_dir(&protected).expect("remove protected directory");
+    std::fs::remove_dir(&root).expect("remove workspace");
+}
+
 fn resource_uris(val: &Value) -> Vec<&str> {
     val["resources"]
         .as_array()

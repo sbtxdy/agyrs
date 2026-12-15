@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::mem::size_of;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, FALSE, NO_ERROR};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -164,21 +164,30 @@ fn for_each_tcp_rows<Row>(family: u16, mut on_row: impl FnMut(&Row)) -> io::Resu
     Ok(())
 }
 
-fn for_each_v4_listener(port: u16, mut on_match: impl FnMut(Ipv4Addr, u32)) -> io::Result<()> {
+fn for_each_v4_listener(
+    port: Option<u16>,
+    mut on_match: impl FnMut(Ipv4Addr, u32, u16),
+) -> io::Result<()> {
     for_each_tcp_rows::<MIB_TCPROW_OWNER_PID>(AF_INET, |row| {
-        if decode_win32_port(row.dwLocalPort) == port && row.dwOwningPid != 0 {
+        let local = decode_win32_port(row.dwLocalPort);
+        if row.dwOwningPid != 0 && port.is_none_or(|p| p == local) {
             on_match(
                 Ipv4Addr::from(row.dwLocalAddr.to_ne_bytes()),
                 row.dwOwningPid,
+                local,
             );
         }
     })
 }
 
-fn for_each_v6_listener(port: u16, mut on_match: impl FnMut(Ipv6Addr, u32)) -> io::Result<()> {
+fn for_each_v6_listener(
+    port: Option<u16>,
+    mut on_match: impl FnMut(Ipv6Addr, u32, u16),
+) -> io::Result<()> {
     for_each_tcp_rows::<MIB_TCP6ROW_OWNER_PID>(AF_INET6, |row| {
-        if decode_win32_port(row.dwLocalPort) == port && row.dwOwningPid != 0 {
-            on_match(Ipv6Addr::from(row.ucLocalAddr), row.dwOwningPid);
+        let local = decode_win32_port(row.dwLocalPort);
+        if row.dwOwningPid != 0 && port.is_none_or(|p| p == local) {
+            on_match(Ipv6Addr::from(row.ucLocalAddr), row.dwOwningPid, local);
         }
     })
 }
@@ -199,13 +208,25 @@ fn resolve_listener_metadata(
 
 /// Enumerates deduplicated IPv4 (`tcp4`) and IPv6 (`tcp6`) TCP listeners bound to `port`.
 pub fn enumerate_tcp_listeners(port: u16) -> io::Result<Vec<TcpListenerInfo>> {
+    enumerate_tcp_listeners_filtered(Some(port), None, None)
+}
+
+/// Queries the local listener tables once per family, filtering before reading process metadata.
+pub fn enumerate_tcp_listeners_filtered(
+    port: Option<u16>,
+    owner: Option<u32>,
+    address: Option<IpAddr>,
+) -> io::Result<Vec<TcpListenerInfo>> {
     let mut results = Vec::new();
-    let mut seen: HashSet<(u32, &'static str, String)> = HashSet::new();
+    let mut seen = HashSet::new();
     let mut proc_cache: HashMap<u32, Option<ProcessMetadata>> = HashMap::new();
     let mut name_snapshot: Option<HashMap<u32, String>> = None;
 
-    let mut push_row = |pid: u32, proto: &'static str, ip: String| {
-        if !seen.insert((pid, proto, ip.clone())) {
+    let mut push_row = |pid: u32, ip: IpAddr, port: u16| {
+        if owner.is_some_and(|wanted| wanted != pid)
+            || address.is_some_and(|wanted| wanted != ip)
+            || !seen.insert((pid, ip, port))
+        {
             return;
         }
         let meta = proc_cache.entry(pid).or_insert_with(|| {
@@ -222,8 +243,8 @@ pub fn enumerate_tcp_listeners(port: u16) -> io::Result<Vec<TcpListenerInfo>> {
         };
         results.push(TcpListenerInfo {
             pid,
-            protocol: proto.to_string(),
-            address: ip,
+            protocol: if ip.is_ipv4() { "tcp4" } else { "tcp6" }.to_string(),
+            address: ip.to_string(),
             port,
             name,
             image_path,
@@ -231,8 +252,8 @@ pub fn enumerate_tcp_listeners(port: u16) -> io::Result<Vec<TcpListenerInfo>> {
         });
     };
 
-    for_each_v4_listener(port, |addr, pid| push_row(pid, "tcp4", addr.to_string()))?;
-    for_each_v6_listener(port, |addr, pid| push_row(pid, "tcp6", addr.to_string()))?;
+    for_each_v4_listener(port, |addr, pid, local| push_row(pid, addr.into(), local))?;
+    for_each_v6_listener(port, |addr, pid, local| push_row(pid, addr.into(), local))?;
     Ok(results)
 }
 
@@ -305,14 +326,14 @@ pub fn lookup_port_owner(
     let mut wildcard: Vec<u32> = Vec::new();
 
     if host == "::1" {
-        for_each_v6_listener(port, |addr, pid| {
+        for_each_v6_listener(Some(port), |addr, pid, _| {
             push_unique_owner(classify_v6(addr, false), pid, &mut exact, &mut wildcard);
         })?;
     } else {
-        for_each_v4_listener(port, |addr, pid| {
+        for_each_v4_listener(Some(port), |addr, pid, _| {
             push_unique_owner(classify_v4(addr), pid, &mut exact, &mut wildcard);
         })?;
-        for_each_v6_listener(port, |addr, pid| {
+        for_each_v6_listener(Some(port), |addr, pid, _| {
             push_unique_owner(classify_v6(addr, true), pid, &mut exact, &mut wildcard);
         })?;
     }
@@ -332,10 +353,10 @@ pub fn probe_loopback_port_owners(
     let mut v6_exact: Vec<u32> = Vec::new();
     let mut v6_wildcard: Vec<u32> = Vec::new();
 
-    for_each_v4_listener(port, |addr, pid| {
+    for_each_v4_listener(Some(port), |addr, pid, _| {
         push_unique_owner(classify_v4(addr), pid, &mut v4_exact, &mut v4_wildcard);
     })?;
-    for_each_v6_listener(port, |addr, pid| {
+    for_each_v6_listener(Some(port), |addr, pid, _| {
         push_unique_owner(
             classify_v6(addr, true),
             pid,
@@ -395,6 +416,30 @@ mod tests {
     fn decodes_network_byte_order_port_from_low_word() {
         let raw = u32::from_ne_bytes([0x1F, 0x90, 0x00, 0x00]); // 8080
         assert_eq!(decode_win32_port(raw), 8080);
+    }
+
+    #[test]
+    fn filtered_enumeration_keeps_distinct_ports_for_the_same_listener_owner() {
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pid = std::process::id();
+        let addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let rows = enumerate_tcp_listeners_filtered(None, Some(pid), Some(addr)).unwrap();
+        assert!(
+            rows.iter()
+                .all(|row| row.pid == pid && row.address == "127.0.0.1")
+        );
+        for listener in [&first, &second] {
+            let port = listener.local_addr().unwrap().port();
+            assert_eq!(rows.iter().filter(|row| row.port == port).count(), 1);
+            let other = enumerate_tcp_listeners_filtered(
+                Some(port),
+                Some(pid),
+                Some(IpAddr::V6(Ipv6Addr::LOCALHOST)),
+            )
+            .unwrap();
+            assert!(other.iter().all(|row| row.protocol == "tcp6"));
+        }
     }
 
     #[test]

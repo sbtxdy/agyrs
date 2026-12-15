@@ -4,6 +4,14 @@ use regex::Regex;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
+mod labels;
+pub use labels::safe_error_labels;
+use labels::stable_text;
+
+/// Bump when diagnostic extraction or normalization changes stored identities.
+/// Version zero is reserved for records written before versioning.
+pub const FINGERPRINT_VERSION: u32 = 1;
+
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[mK]").expect("ANSI"));
 static POSITION: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(\.[a-z0-9_+-]+)(?::\d+(?::\d+)?|\(\d+(?:,\d+)?\))|, line \d+")
@@ -14,10 +22,18 @@ static DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
 });
 static TEST: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"^(?:test (.+?) \.\.\. FAILED|(?:FAILED|FAIL|--- FAIL:|✗|×)\s+(\S+)|(.+?::\S+) FAILED)\s*",
+        r"^(?:test (.+?) \.\.\. FAILED|(?:FAILED|FAIL|--- FAIL:)\s+(\S+)|(.+?::\S+) FAILED)\s*",
     )
     .expect("test failure")
 });
+
+fn runner_diagnostic(line: &str) -> bool {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^\s*\d+:\d+\s+error\s+.+\s+[a-z0-9-]+$|^.+:\d+:\d+:\s*(?:F|E|W|I|UP|B|RUF|PLC|PLE|PLW|PLR|PYI|ANN|ARG|S)\d{2,5}\b|^.+:\d+:\d+\s*-\s*(?:error|warning):|^Failed\s+.+\.(?:cs|fs|vb|dll)\b|^\[-\]\s+.+)")
+            .expect("runner diagnostic")
+    });
+    RE.is_match(line)
+}
 
 #[derive(Debug)]
 pub struct Observation {
@@ -25,17 +41,13 @@ pub struct Observation {
     pub status: &'static str,
     pub tests: &'static str,
     pub test_count: Option<u64>,
+    pub error_labels: Vec<String>,
 }
 
 fn fingerprint(raw: &str) -> String {
-    let normalized = POSITION.replace_all(raw, "$1");
-    sha256_hex(
-        normalized
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .as_bytes(),
-    )
+    let stable = stable_text(raw);
+    let normalized = POSITION.replace_all(&stable, "$1");
+    sha256_hex(normalized.as_bytes())
 }
 
 /// Use the primary span, not Cargo's (often multiline) rendered ANSI diagnostic.
@@ -94,6 +106,7 @@ fn collect(
         fingerprints: BTreeSet::new(),
         tests: executed.tests_status(truncated),
         test_count: None,
+        error_labels: Vec::new(),
         status: if output.timed_out {
             "timeout"
         } else if output.error.is_some() || matches!(output.exit_code, None | Some(126 | 127)) {
@@ -110,30 +123,18 @@ fn collect(
         result.tests = "not_run";
     }
     if result.status == "passed" {
-        let stdout = crate::log_rules::normalize_terminal_output(&output.stdout);
-        let stderr = crate::log_rules::normalize_terminal_output(&output.stderr);
-        let node =
-            crate::log_rules::node_tests(stdout.lines().chain(stderr.lines()).map(str::trim));
-        if node.ambiguous && result.tests == "unknown" {
+        let tests = executed.prepared.tests;
+        if tests.ambiguous {
             result.status = "incomplete";
-            return result;
+        } else {
+            result.test_count = tests.count;
         }
-        // A failed/aborted run can stop mid-suite. Compare explicit completed totals only.
-        result.test_count = streams
-            .iter()
-            .flat_map(|text| text.lines())
-            .filter(|line| line.contains("test result:"))
-            .filter_map(|line| {
-                crate::log_rules::parse_cargo_test_result_line(&ANSI.replace_all(line, ""))
-            })
-            .map(|item| item.passed.saturating_add(item.failed))
-            .chain(node.passed_count.filter(|_| !node.ambiguous))
-            .reduce(u64::saturating_add);
     }
     if result.status != "failed" && !(samples.is_some() && result.status == "truncated") {
         return result;
     }
     let mut remaining = 100_000usize;
+    let mut labels = Vec::new();
     for stream in streams {
         let mut lines = stream.lines().peekable();
         while let Some(raw) = lines.next() {
@@ -152,7 +153,17 @@ fn collect(
             {
                 continue;
             }
-            let diagnostic = if let Some(error) = cargo_error(line) {
+            let diagnostic = if let Some(rest) = line
+                .strip_prefix("× ")
+                .or_else(|| line.strip_prefix("✗ "))
+                .map(str::trim)
+            {
+                if rest.contains(" > ") {
+                    format!("test {rest}")
+                } else {
+                    format!("biome {rest}")
+                }
+            } else if let Some(error) = cargo_error(line) {
                 error
             } else if let Some(target) = crate::root_cause::extract_nextest_normalized_target(line)
             {
@@ -162,7 +173,7 @@ fn collect(
                 .and_then(|hits| hits.iter().skip(1).flatten().next().map(|hit| hit.as_str()))
             {
                 format!("test {name}")
-            } else if DIAGNOSTIC.is_match(line) {
+            } else if runner_diagnostic(line) || DIAGNOSTIC.is_match(line) {
                 let location = lines
                     .peek()
                     .filter(|next| next.len() <= 4096)
@@ -173,17 +184,23 @@ fn collect(
             } else {
                 continue;
             };
-            if result.fingerprints.insert(fingerprint(&diagnostic))
-                && let Some(out) = samples.as_deref_mut()
-                && out.len() < 8
-            {
-                out.push(diagnostic.trim().chars().take(320).collect());
+            let identity = fingerprint(&diagnostic);
+            if result.fingerprints.insert(identity.clone()) {
+                if labels.len() < 5 {
+                    labels.push(labels::label(&diagnostic, &identity));
+                }
+                if let Some(out) = samples.as_deref_mut()
+                    && out.len() < 8
+                {
+                    out.push(diagnostic.trim().chars().take(320).collect());
+                }
             }
         }
     }
     if result.status == "failed" && result.fingerprints.is_empty() {
         result.status = "incomplete";
     }
+    result.error_labels = labels;
     result
 }
 
@@ -277,6 +294,76 @@ mod tests {
         run.passed = true;
         assert_eq!(observe(&run, false).test_count, Some(5));
         assert_eq!(observe(&run, true).test_count, None);
+    }
+
+    #[test]
+    fn decimal_assertions_remain_distinct_while_hex_tokens_are_normalized() {
+        let first = observe(&failed("error: expected 12345678"), false);
+        let second = observe(&failed("error: expected 87654321"), false);
+        assert_eq!(first.fingerprints.len(), 1);
+        assert_ne!(first.fingerprints, second.fingerprints);
+        assert_eq!(
+            fingerprint("error: 0x12345678 deadbeef"),
+            fingerprint("error: 0x87654321 1234567a")
+        );
+    }
+
+    #[test]
+    fn biome_symbols_and_dynamic_values_have_distinct_stable_fingerprints_and_safe_labels() {
+        let times = [
+            "× src/rules.ts:1:1 lint/suspicious/noDebugger value 123ms",
+            "✗ src/rules.ts:8:3 lint/suspicious/noDebugger value 915ms",
+        ];
+        let first = observe(&failed(times[0]), false);
+        let same_runner = observe(&failed(times[1]), false);
+        assert_eq!(first.fingerprints, same_runner.fingerprints);
+        assert_eq!(
+            first.error_labels[0].split(" #").next(),
+            Some("biome:lint/suspicious/noDebugger")
+        );
+        assert!(first.error_labels.len() <= 5);
+        assert!(first.error_labels[0].starts_with("biome:"));
+
+        let plain = observe(&failed("test thing ... FAILED"), false);
+        let biome = observe(&failed("× test thing"), false);
+        assert_ne!(plain.fingerprints, biome.fingerprints);
+
+        let vitest = observe(&failed("✗ src/math.test.ts > adds numbers"), false);
+        assert_eq!(vitest.fingerprints.len(), 1);
+        assert_eq!(
+            vitest.error_labels[0].split(" #").next(),
+            Some("test:error")
+        );
+    }
+
+    #[test]
+    fn error_labels_preserve_biome_case_and_exclude_paths_and_messages() {
+        let result = observe(
+            &failed(concat!(
+                "× /work/private/a.ts:1:2 lint/suspicious/noDebugger secret_token\n",
+                "✗ /work/lint/private/Account.ts:1:2 secret_token\n",
+                "/work/private/a.py:1:2: F401 secret_token\n",
+                "error: /work/private/a.rs secret_token\n",
+                "8:5 error secret_token no-undef\n",
+                "error[E0412]: secret_token\n",
+            )),
+            false,
+        );
+        assert_eq!(result.fingerprints.len(), 6);
+        let expected = [
+            "biome:lint/suspicious/noDebugger",
+            "biome:error",
+            "lint:f401",
+            "compiler:error",
+            "eslint:no-undef",
+        ];
+        assert_eq!(result.error_labels.len(), expected.len());
+        for (label, expected) in result.error_labels.iter().zip(expected) {
+            let (rule, digest) = label.split_once(" #").expect("redacted label");
+            assert_eq!(rule, expected);
+            assert_eq!(digest.len(), 12);
+            assert!(result.fingerprints.iter().any(|id| id.starts_with(digest)));
+        }
     }
 
     #[test]

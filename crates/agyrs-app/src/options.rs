@@ -112,7 +112,7 @@ fn is_schema_help_tail(tail: &[String]) -> bool {
         let (flag, inline) = split_flag(&tail[i]);
         if flag == "--host" {
             i += if inline.is_some() { 1 } else { 2 };
-        } else if flag == "--pretty" || tail[i] == "--skills" {
+        } else if flag == "--pretty" || tail[i] == "--skills" || tail[i] == "--manifest" {
             i += 1;
         } else if matches!(tail[i].as_str(), "-h" | "--help") {
             return true;
@@ -510,6 +510,7 @@ mod tests {
             &["schema", "--help"],
             &["schema", "--pretty", "--help"],
             &["schema", "--skills", "--help"],
+            &["schema", "--manifest", "--help"],
             &["schema", "--host", "codex", "job_wait", "--help"],
             &["schema", "--host=codex", "--help"],
             &["schema", "--read-only", "search", "--help"],

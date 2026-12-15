@@ -254,6 +254,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("result_offset", "--result-offset"),
             ("expected_rev", "--expected-rev"),
             ("resume", "--resume"),
+            ("read_coverage", "--read-coverage"),
         ],
     );
     assert_schema_props_documented_in_help(
@@ -377,6 +378,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("cwd", "--cwd"),
             ("paths", "--path"),
             ("path", "--path"),
+            ("language", "--language"),
             ("line", "--line"),
             ("character", "--character"),
             ("include_declaration", "--include-declaration"),
@@ -478,6 +480,9 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("dry_run", "--dry-run"),
             ("show_diff", "--show-diff"),
             ("strict_rev", "--strict-rev"),
+            ("auto_mark", "--auto-mark"),
+            ("rollback_on_verify_fail", "--rollback-on-verify-fail"),
+            ("plan_id", "--plan-id"),
             ("syntax_check", "--syntax-check"),
             ("verify", "--verify"),
             ("verify_cwd", "--verify-cwd"),
@@ -677,7 +682,9 @@ fn tool_needs_workspace_roots_covers_every_root_consuming_tool_and_aligns_with_s
         .iter()
         .filter_map(Value::as_str)
         .collect();
-    let expected_analyze: BTreeSet<&str> = ["diagnostics", "semantic_refs"].into_iter().collect();
+    let expected_analyze: BTreeSet<&str> = ["diagnostics", "semantic_refs", "lsp_status"]
+        .into_iter()
+        .collect();
     let actual_analyze: BTreeSet<&str> = analyze_actions
         .iter()
         .copied()
@@ -710,7 +717,7 @@ fn analyze_actions_match_the_static_dispatcher_and_lsp_adapters() {
     let expected = agyrs_analyze::STATIC_ANALYZE_ACTIONS
         .iter()
         .copied()
-        .chain(["diagnostics", "semantic_refs"])
+        .chain(["diagnostics", "semantic_refs", "lsp_status"])
         .collect::<BTreeSet<_>>();
     assert_eq!(actions.len(), expected.len());
     for action in expected {
@@ -936,16 +943,12 @@ fn mcp_tools_expose_complete_annotations_and_read_only_filter() {
             "verify_shell",
             "verify_timeout_ms",
             "max_verify_chars",
+            "rollback_on_verify_fail",
         ] {
             assert!(properties.remove(key).is_some(), "{name}.{key}");
         }
         if name == "apply_edits" {
-            for key in [
-                "format",
-                "preview_format",
-                "verify_record",
-                "rollback_on_verify_fail",
-            ] {
+            for key in ["format", "preview_format", "verify_record"] {
                 assert!(properties.remove(key).is_some(), "{name}.{key}");
             }
         }
@@ -1218,7 +1221,17 @@ fn apply_edits_schema_keys_match_validator_whitelists_exactly() {
     );
     assert_eq!(
         ast["required"],
-        serde_json::json!(["language", "pattern", "replacement"])
+        serde_json::json!(["pattern", "replacement"])
+    );
+    assert_eq!(ast["properties"]["language"]["type"], "string");
+    assert!(apply_schema.get("required").is_none());
+    assert_eq!(
+        item["hunks"]["items"]["required"],
+        serde_json::json!(["replacement"])
+    );
+    assert_eq!(
+        item["hunks"]["items"]["properties"]["config_path"]["type"],
+        "string"
     );
 
     let hunk_schema_keys = collect_props(

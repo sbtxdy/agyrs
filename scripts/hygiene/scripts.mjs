@@ -92,7 +92,6 @@ export function checkTestSandboxIsolation() {
     const helperText = readUtf8(helperPath);
     for (const token of [
       "LOCALAPPDATA",
-      "XDG_STATE_HOME",
       "AGYRS_IPC_DIR",
       "clearDirectIpc",
     ]) {
@@ -100,7 +99,7 @@ export function checkTestSandboxIsolation() {
         addError(
           "TEST_SANDBOX_ISOLATION",
           `tests/sandbox-env.mjs missing required isolation step: ${token}`,
-          "Redirect LOCALAPPDATA, XDG_STATE_HOME, AGYRS_IPC_DIR and strip AGYRS_IPC_ENDPOINT / AGYRS_IPC_TOKEN."
+          "Redirect LOCALAPPDATA and AGYRS_IPC_DIR, then strip AGYRS_IPC_ENDPOINT / AGYRS_IPC_TOKEN."
         );
       }
     }
@@ -175,7 +174,6 @@ export function checkTestSandboxIsolation() {
     }
     for (const token of [
       'cmd.env("LOCALAPPDATA"',
-      '.env("XDG_STATE_HOME"',
       '.env("AGYRS_IPC_DIR"',
       '.env_remove("AGYRS_IPC_ENDPOINT")',
       '.env_remove("AGYRS_IPC_TOKEN")',
@@ -184,7 +182,7 @@ export function checkTestSandboxIsolation() {
         addError(
           "TEST_SANDBOX_ISOLATION",
           `crates/agyrs-app/tests/cli_integration.rs missing sandbox env setup: ${token}`,
-          "Keep LOCALAPPDATA, XDG_STATE_HOME, AGYRS_IPC_DIR isolation and AGYRS_IPC_* stripping in configure_sandbox_env."
+          "Keep LOCALAPPDATA and AGYRS_IPC_DIR isolation, then strip AGYRS_IPC_* credentials in configure_sandbox_env."
         );
       }
     }

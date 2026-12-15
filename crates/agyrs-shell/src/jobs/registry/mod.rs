@@ -15,7 +15,7 @@ use crate::shared::limits::{
     MAX_RETAINED_JOBS, MAX_RETAINED_SPILL_BYTES,
 };
 use crate::shared::tools::ReachableExits;
-use chrono::Utc;
+use jiff::Timestamp;
 use lifecycle::{
     RegistryInner, RegistryState, SpillEntry, SpillKind, enforce_spill_budget,
     execute_eviction_actions, finalize_job_record, observe_job_lifecycle, remove_job_spill_files,
@@ -225,7 +225,7 @@ impl JobRegistry {
                 merge_stderr: reg.merge_stderr,
                 stdout: reg.stdout,
                 stderr: reg.stderr,
-                created_at: Utc::now(),
+                created_at: Timestamp::now(),
                 spill_bytes,
                 exit_code: reg.exit_code,
                 failed: reg.failed,
@@ -298,7 +298,14 @@ impl JobRegistry {
             return None;
         }
         let st = self.inner.state.lock();
-        st.logs.get(id).cloned()
+        // Handoff views disappear with the job, including on eviction to control-only state.
+        st.logs.get(id).cloned().or_else(|| {
+            st.jobs
+                .values()
+                .filter_map(|job| job.failure_log.get())
+                .find(|log| log.log_id == id)
+                .cloned()
+        })
     }
 
     pub(crate) fn evicted_log_bytes(&self, id: &str) -> Option<(u64, u64)> {

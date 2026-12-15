@@ -25,17 +25,7 @@ pub(crate) fn parse_pos(val: Option<&Value>) -> Option<(u32, u32)> {
 fn diag_path_key(path: &Path) -> String {
     let canon = strip_windows_verbatim(canonicalize_best_effort(path));
     let posix = to_posix_path(&canon.to_string_lossy());
-    if cfg!(windows) {
-        return posix.to_ascii_lowercase();
-    }
-    let bytes = posix.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'/' {
-        let mut norm = String::with_capacity(posix.len());
-        norm.push(bytes[0].to_ascii_lowercase() as char);
-        norm.push_str(&posix[1..]);
-        return norm;
-    }
-    posix
+    posix.to_ascii_lowercase()
 }
 
 fn read_cached_text<'a>(
@@ -609,9 +599,7 @@ mod tests {
             use_backslash in any::<bool>(),
             verbatim in any::<bool>(),
         ) {
-            if !cfg!(windows) {
-                return Ok(());
-            }
+
             let sep = if use_backslash { "\\" } else { "/" };
             let clean_dirs: Vec<String> = dirs
                 .into_iter()
@@ -663,9 +651,7 @@ mod tests {
             seg in "[A-Za-z][A-Za-z0-9_-]{14,18}",
             leaf in "[A-Za-z][A-Za-z0-9_-]{14,24}",
         ) {
-            if !cfg!(windows) {
-                return Ok(());
-            }
+
             // Build a path where parent is < 240 UTF-16 units while full path crosses >= 240.
             let mut parent = format!("{drive}:");
             while parent.len() + seg.len() + 1 < 236 {

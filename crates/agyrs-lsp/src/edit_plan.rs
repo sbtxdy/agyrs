@@ -462,9 +462,7 @@ fn extract_workspace_edit_ops(
                         let old_path = resolve_tracked_uri(old_uri, allowed_roots, &tracked_paths)?;
                         let new_path =
                             resolve_allowed_rename_target_uri(&old_path, new_uri, allowed_roots)?;
-                        let new_path = if cfg!(windows)
-                            && !is_windows_case_only_rename(&old_path, &new_path)
-                        {
+                        let new_path = if !is_windows_case_only_rename(&old_path, &new_path) {
                             tracked_paths
                                 .get(&path_case_key(&new_path))
                                 .cloned()
@@ -621,8 +619,7 @@ fn req_str<'a>(obj: &'a Value, key: &str, label: &str) -> Result<&'a str, LspErr
 }
 
 fn is_windows_case_only_rename(old_path: &Path, new_path: &Path) -> bool {
-    cfg!(windows)
-        && old_path.as_os_str() != new_path.as_os_str()
+    old_path.as_os_str() != new_path.as_os_str()
         && old_path
             .to_string_lossy()
             .eq_ignore_ascii_case(&new_path.to_string_lossy())
@@ -680,11 +677,9 @@ fn resolve_tracked_uri(
     tracked_paths: &HashMap<String, PathBuf>,
 ) -> Result<PathBuf, LspError> {
     let (_, canon) = resolve_allowed_uri_raw(uri, allowed_roots)?;
-    if cfg!(windows) {
-        let key = path_case_key(&canon);
-        if let Some(renamed_path) = tracked_paths.get(&key) {
-            return Ok(renamed_path.clone());
-        }
+    let key = path_case_key(&canon);
+    if let Some(renamed_path) = tracked_paths.get(&key) {
+        return Ok(renamed_path.clone());
     }
     Ok(canon)
 }
@@ -695,11 +690,9 @@ fn resolve_allowed_rename_target_uri(
     allowed_roots: &[PathBuf],
 ) -> Result<PathBuf, LspError> {
     let (raw_new, canon_new) = resolve_allowed_uri_raw(new_uri, allowed_roots)?;
-    if cfg!(windows) {
-        let preserved = preserve_windows_case_path(&raw_new);
-        if is_windows_case_only_rename(old_path, &preserved) {
-            return Ok(preserved);
-        }
+    let preserved = preserve_windows_case_path(&raw_new);
+    if is_windows_case_only_rename(old_path, &preserved) {
+        return Ok(preserved);
     }
     Ok(canon_new)
 }
@@ -709,9 +702,6 @@ fn lookup_revision<'a>(
     path: &Path,
 ) -> Option<&'a DocumentRevision> {
     revisions.get(path).or_else(|| {
-        if !cfg!(windows) {
-            return None;
-        }
         let target = path_case_key(path);
         revisions
             .iter()
@@ -909,7 +899,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(windows)]
     #[test]
     fn batch_paths_retain_created_spelling_for_case_insensitive_edits() {
         let dir =

@@ -732,7 +732,7 @@ pub(crate) fn resolve_cli_cwd(
     validate_existing_dir(&target, "cwd").map_err(CliOutcome::usage_err)
 }
 
-async fn read_bounded_stdin() -> Result<String, CliOutcome> {
+pub(super) async fn read_bounded_stdin() -> Result<String, CliOutcome> {
     let mut stdin = tokio::io::stdin();
     let mut buf = Vec::new();
     let mut chunk = [0u8; 8192];

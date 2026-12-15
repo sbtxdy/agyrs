@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/agyrs-build-info",
   "crates/agyrs-core",
   "crates/agyrs-verify",
   "crates/agyrs-search",
@@ -48,6 +49,7 @@ rc_buffer = "warn"
 multiple_unsafe_ops_per_block = "warn"
 
 [workspace.dependencies]
+agyrs-build-info = { version = "5.0.0", path = "crates/agyrs-build-info" }
 agyrs-core = { version = "5.0.0", path = "crates/agyrs-core" }
 agyrs-verify = { version = "5.0.0", path = "crates/agyrs-verify" }
 agyrs-search = { version = "5.0.0", path = "crates/agyrs-search" }
@@ -123,6 +125,7 @@ strip = "symbols"
 [profile.drill]
 inherits = "release"
 lto = "off"
+codegen-units = 16
 [profile.release.package.agyrs-search]
 opt-level = 3
 [profile.release.package.grep-searcher]

@@ -121,7 +121,6 @@ fn omitted_before_image_or_incomplete_journal_never_creates_external_attribution
     assert_eq!(output["external"], json!([]));
 }
 
-#[cfg(windows)]
 #[test]
 fn case_only_rename_has_one_path_and_no_unrecorded_edits() {
     let mut tx = journal(&evidence(&[("Foo.ts", "same")]));
@@ -231,6 +230,267 @@ fn resume_marks_incomplete_evidence_and_points_to_the_first_detail_page() {
                 out,
                 agyrs_core::budget::clamp_tool_output_to_wire_bytes(out.clone(), limit)
             );
+        }
+    }
+}
+
+#[test]
+fn resume_includes_session_read_coverage_and_changed_source_ranges() {
+    use agyrs_outline::coverage::{Origin, record};
+
+    let ws = TempWorkspaceGuard::new("read-coverage");
+    let source_dir = ws.dir.join("src");
+    std::fs::create_dir_all(&source_dir).expect("create source directory");
+    let file = source_dir.join("lib.rs");
+    let before = "one\nread\nthree\n";
+    let after = "one\nchanged\nextra\n";
+    std::fs::write(&file, after).expect("write current source");
+    let canonical_file = agyrs_core::paths::canonicalize_best_effort(&file);
+    record(
+        "reader-session",
+        &canonical_file,
+        before,
+        2,
+        2,
+        Origin::ReadSlices,
+    );
+    record(
+        "another-session",
+        &canonical_file,
+        before,
+        1,
+        3,
+        Origin::Inspect,
+    );
+
+    let start = evidence(&[("src/lib.rs", before)]);
+    let now = WorktreeEvidence {
+        files: [("src/lib.rs".to_owned(), sha256_hex(after.as_bytes()))]
+            .into_iter()
+            .collect(),
+        head: Some("commit".into()),
+        ..Default::default()
+    };
+    let mut tx = journal(&start);
+    tx.root = ws.canon.clone();
+    tx.baseline = serde_json::to_vec(&start).ok();
+    tx.events = (3..50)
+        .map(|id| event(id, "src/lib.rs", before, before))
+        .collect();
+    let request = Request {
+        resume: true,
+        session_id: Some("reader-session".into()),
+        ..Default::default()
+    };
+    let output = render_page(&tx, "task", &now, None, 4096, &request, false);
+    assert!(!output.is_error, "{}", output.text);
+    let data = output.structured_content.expect("structured resume");
+    assert_eq!(data["totals"]["read_coverage"], 1);
+    let read = &data["read_coverage"][0];
+    assert_eq!(read["path"], "src/lib.rs");
+    assert_eq!(read["source"], json!(["read_slices"]));
+    assert_eq!(read["read_ranges"][0], json!({"start_line":2,"end_line":2}));
+    assert_eq!(read["unread_ranges"].as_array().unwrap().len(), 2);
+    assert_eq!(read["status"], "changed");
+    assert_eq!(
+        read["changed_envelope"]["before"],
+        json!({"start_line":2,"end_line":3})
+    );
+    assert_eq!(
+        read["changed_envelope"]["after"],
+        json!({"start_line":2,"end_line":3})
+    );
+    assert_eq!(data["cursor"]["arguments"]["read_coverage"], true);
+}
+
+#[test]
+fn coverage_source_rejects_oversize_before_read_and_caps_growth() {
+    use std::io::Read;
+
+    let mut input = std::io::repeat(0).take(MAX_SOURCE_BYTES + 8);
+    assert_eq!(
+        read_coverage_bytes(&mut input, MAX_SOURCE_BYTES + 1),
+        Err("source_too_large")
+    );
+    assert_eq!(input.limit(), MAX_SOURCE_BYTES + 8);
+    assert_eq!(read_coverage_bytes(&mut input, 1), Err("source_too_large"));
+    assert_eq!(input.limit(), 7);
+    let exact = std::io::repeat(0).take(MAX_SOURCE_BYTES);
+    assert_eq!(
+        read_coverage_bytes(exact, MAX_SOURCE_BYTES).unwrap().len() as u64,
+        MAX_SOURCE_BYTES
+    );
+}
+
+#[tokio::test]
+async fn coverage_rechecks_the_explicit_encoding_for_ambiguous_bytes() {
+    let ws = TempWorkspaceGuard::new("coverage-encoding");
+    let session = "encoding-session";
+    // C2 A9 is a valid pair in both UTF-8 and GB18030, with different meanings.
+    let source = "©\r\nsecond\r\n";
+    let path = ws.dir.join("file.txt");
+    std::fs::write(&path, source).unwrap();
+    let read = agyrs_outline::run_read_slices(
+        json!({"session_id":session,"encoding":"gb18030","slices":[{"path":"file.txt"}]}),
+        &ws.canon,
+        ToolRuntimeConfig::default(),
+    )
+    .await;
+    assert!(!read.is_error, "{}", read.text);
+    let now = evidence(&[("file.txt", source)]);
+    let mut tx = journal(&now);
+    tx.root = ws.canon.clone();
+    let rows = read_coverage_rows(&tx, &now, session);
+    assert_eq!(rows.len(), 1);
+    assert_ne!(rows[0]["rev"], agyrs_core::rev::content_rev("©\nsecond\n"));
+    assert_eq!(rows[0]["status"], "current");
+    assert_eq!(rows[0]["current_rev"], rows[0]["rev"]);
+
+    let edited = "©\r\nthird\r\n";
+    std::fs::write(&path, edited).unwrap();
+    let rows = read_coverage_rows(&tx, &evidence(&[("file.txt", edited)]), session);
+    assert_eq!(rows[0]["status"], "changed");
+    assert_eq!(rows[0]["changed_envelope"]["before"]["start_line"], 2);
+}
+
+#[tokio::test]
+async fn coverage_cursor_reassembles_every_range_and_the_following_file() {
+    use agyrs_outline::coverage::{Origin, record};
+
+    let ws = TempWorkspaceGuard::new("coverage-paging");
+    let session = "coverage-12345678-1234-1234-1234-123456789abc";
+    let name = "source-with-a-long-name-for-page-sizing.txt";
+    let first = ws.canon.join(name);
+    let second = ws.canon.join("b.txt");
+    let before = format!("{}\n{}", "x".repeat(1500), "line\n".repeat(512));
+    std::fs::write(&first, &before).unwrap();
+    std::fs::write(&second, "last").unwrap();
+    let read = agyrs_outline::run_read_slices(
+        json!({"session_id":session,"max_chars":320,"slices":[{"path":name,"start_line":1,"end_line":1}]}),
+        &ws.canon,
+        ToolRuntimeConfig::default(),
+    )
+    .await;
+    assert!(!read.is_error, "{}", read.text);
+    for line in (2..=510).step_by(4) {
+        record(session, &first, &before, line, line, Origin::ReadSlices);
+    }
+    record(session, &second, "last", 1, 1, Origin::Inspect);
+    let after = format!("{before}more\n");
+    std::fs::write(&first, &after).unwrap();
+    let now = evidence(&[(name, &after), ("b.txt", "last")]);
+    let mut tx = journal(&now);
+    tx.root = ws.canon.clone();
+    tx.events.push(event(3, name, &after, &after));
+    let provider = Provider(Identity::bind(&tx, "task", &now).unwrap());
+    let render = |limit, request: &Request, mcp| {
+        render_page(&tx, "task", &now, Some(&provider), limit, request, mcp)
+    };
+    let request = Request {
+        cwd: Some(r"D:agyrs".into()),
+        session_id: Some(session.into()),
+        read_coverage: true,
+        ..Default::default()
+    };
+    let full = render(65_536, &request, true);
+    let full = full.structured_content.unwrap();
+    let expected = &full["read_coverage"][0];
+    assert_eq!(full["totals"]["read_coverage"], 2);
+    assert!(expected.get("part").is_none());
+    assert_eq!(expected["read_ranges"].as_array().unwrap().len(), 128);
+    assert_eq!(expected["partial_ranges"].as_array().unwrap().len(), 1);
+    assert_eq!(expected["status"], "changed");
+
+    for (limit, mcp) in [(1024, true), (1024, false), (4096, false), (16_384, true)] {
+        let resume = Request {
+            cwd: request.cwd.clone(),
+            session_id: Some(session.into()),
+            resume: true,
+            ..Default::default()
+        };
+        let brief = render(limit, &resume, mcp);
+        if mcp {
+            assert_eq!(
+                brief,
+                agyrs_core::budget::clamp_tool_output_to_wire_bytes(brief.clone(), limit)
+            );
+        }
+        let brief = brief.structured_content.unwrap();
+        let mut args = brief["cursor"]["arguments"].clone();
+        assert_eq!(args["result_offset"], 0);
+        let stale: Request = serde_json::from_value(args.clone()).unwrap();
+        let repartitioned = render(65_536, &stale, mcp);
+        assert!(repartitioned.is_error && repartitioned.text.contains("evidence changed"));
+        let mut rows = Vec::new();
+        let mut offset = 0;
+        let mut prior = Vec::new();
+        loop {
+            let cursor: Request = serde_json::from_value(args).unwrap();
+            let out = render(limit, &cursor, mcp);
+            assert!(!out.is_error, "{}", out.text);
+            if mcp {
+                assert_eq!(
+                    out,
+                    agyrs_core::budget::clamp_tool_output_to_wire_bytes(out.clone(), limit)
+                );
+            } else {
+                assert!(out.text.len() <= limit);
+            }
+            let page = out.structured_content.unwrap();
+            assert_eq!(page["totals"], brief["totals"]);
+            assert_eq!(page["verify_delta"], full["verify_delta"]);
+            for key in ["net", "transactions"] {
+                if let Some(batch) = page[key].as_array() {
+                    prior.extend(batch.iter().cloned());
+                }
+            }
+            rows.extend(page["read_coverage"].as_array().unwrap().iter().cloned());
+            let next = prior.len() + rows.len();
+            assert!(next > offset, "{limit}: {page}");
+            offset = next;
+            let total = page["totals"]["rows"].as_u64().unwrap() as usize;
+            assert!(offset <= total);
+            assert_eq!(page["omitted"], total - offset);
+            if page["cursor"].is_null() {
+                assert_eq!(page["complete"], true);
+                assert_eq!(page["omitted"], 0);
+                break;
+            }
+            args = page["cursor"]["arguments"].clone();
+            assert_eq!(args["result_offset"], offset);
+            assert_eq!(args["cwd"], request.cwd.as_deref().unwrap());
+            assert_eq!(args["read_coverage"], true);
+            assert_eq!(args["session_id"], session);
+        }
+        assert_eq!(
+            prior,
+            [full["net"][0].clone(), full["transactions"][0].clone()]
+        );
+        assert_eq!(brief["totals"]["rows"], offset);
+        assert_eq!(brief["totals"]["read_coverage"], rows.len());
+        assert_eq!(rows.pop().unwrap(), full["read_coverage"][1]);
+        assert!(rows.len() > 1);
+        for (index, part) in rows.iter().enumerate() {
+            assert_eq!(part["path"], expected["path"]);
+            assert_eq!(part["rev"], expected["rev"]);
+            assert_eq!(part["part"], index + 1);
+            assert_eq!(part["parts"], rows.len());
+        }
+        for field in RANGE_FIELDS {
+            let values: Vec<_> = rows
+                .iter()
+                .filter_map(|part| part.get(field))
+                .flat_map(|ranges| ranges.as_array().unwrap().iter().cloned())
+                .collect();
+            assert_eq!(Value::Array(values), expected[field]);
+        }
+        for (field, value) in expected.as_object().unwrap() {
+            if !RANGE_FIELDS.contains(&field.as_str()) {
+                assert!(
+                    rows.iter().any(|part| part.get(field) == Some(value)),
+                    "{field}"
+                );
+            }
         }
     }
 }
@@ -584,6 +844,7 @@ async fn failure_context_captures_once_per_read_and_detects_external_drift() {
                 status: "failed",
                 tests: "ran",
                 test_count: None,
+                error_labels: Vec::new(),
             })
             .await
             .expect("finish");
@@ -646,13 +907,10 @@ async fn verify_delta_and_worktree_evidence_match_byte_for_byte_with_gitignore_d
     std::fs::write(plain.dir.join("temp.log"), "ignored\n").expect("write temp.log");
     std::fs::write(plain.dir.join("out/gen.txt"), "ignored dir\n").expect("write gen.txt");
     std::fs::write(plain.dir.join(".env"), "SECRET=1\n").expect("write .env");
-    #[cfg(windows)]
     let _ = std::os::windows::fs::symlink_file(
         plain.dir.join("src/sub/mod.rs"),
         plain.dir.join("link.rs"),
     );
-    #[cfg(unix)]
-    let _ = std::os::unix::fs::symlink(plain.dir.join("src/sub/mod.rs"), plain.dir.join("link.rs"));
 
     let plain_ev = capture_worktree_evidence(&plain.canon, &|| false);
     assert!(!plain_ev.partial, "plain capture must be complete");
@@ -682,10 +940,7 @@ async fn verify_delta_and_worktree_evidence_match_byte_for_byte_with_gitignore_d
     std::fs::write(ws.dir.join("debug.log"), "ignored log\n").expect("write debug.log");
     std::fs::write(ws.dir.join("out/build.bin"), "ignored out\n").expect("write build.bin");
     std::fs::write(ws.dir.join(".env"), "SECRET=1\n").expect("write .env");
-    #[cfg(windows)]
     let _ = std::os::windows::fs::symlink_file(ws.dir.join("src/lib.rs"), ws.dir.join("alias.rs"));
-    #[cfg(unix)]
-    let _ = std::os::unix::fs::symlink(ws.dir.join("src/lib.rs"), ws.dir.join("alias.rs"));
 
     crate::edit_services::ensure_verify_delta_snapshot_provider();
 
@@ -702,6 +957,7 @@ async fn verify_delta_and_worktree_evidence_match_byte_for_byte_with_gitignore_d
         status,
         tests,
         test_count: None,
+        error_labels: Vec::new(),
     };
 
     let base_receipt =

@@ -86,10 +86,10 @@ jobs:
           RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           PKG_DIR="dist/agyrs-${RELEASE_TAG}-windows-x86_64"
-          mkdir -p "$PKG_DIR"
+          mkdir -p "$PKG_DIR/scripts"
           cp "target/release/agyrs.exe" "$PKG_DIR/agyrs.exe"
           cp LICENSE AGENTS.md CHANGELOG.md CONTRIBUTING.md SECURITY.md "$PKG_DIR/"
-          cp -R codex docs plugin skills scripts specs "$PKG_DIR/"
+          cp -R codex docs plugin skills specs "$PKG_DIR/"
 
           # Cargo.toml at the ZIP root would switch the installer into source-build mode.
           source_ref="$GITHUB_SHA"
@@ -98,21 +98,28 @@ jobs:
           for readme in README.md README.zh-CN.md; do
             sed "s|](Cargo\.toml)|]($manifest_url)|g" "$readme" > "$PKG_DIR/$readme"
           done
-          python -X utf8 .github/check-release-docs.py "$PKG_DIR"
 
-          export PKG_DIR
+          UNPACK_DIR=$(mktemp -d dist/unpacked.XXXXXXXX)
+          export PKG_DIR UNPACK_DIR
           # PowerShell expands its own variables after Bash passes this script verbatim.
           # shellcheck disable=SC2016
           pwsh -NoProfile -Command '
             $ErrorActionPreference = "Stop"
+            $scriptNames = & ./scripts/verify-release.ps1 -ListScripts
+            foreach ($name in $scriptNames) {
+              Copy-Item -LiteralPath "scripts/$name" -Destination "$env:PKG_DIR/scripts"
+            }
             $zipPath = Join-Path (Get-Location).ProviderPath "$env:PKG_DIR.zip"
             Compress-Archive -LiteralPath $env:PKG_DIR -DestinationPath $zipPath -Force
             $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
             $zipName = [System.IO.Path]::GetFileName($zipPath)
             $sumFile = Join-Path ([System.IO.Path]::GetDirectoryName($zipPath)) "SHA256SUMS.txt"
             [System.IO.File]::WriteAllText($sumFile, "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
+            Expand-Archive -LiteralPath $zipPath -DestinationPath $env:UNPACK_DIR
           '
-          pwsh -NoProfile -File scripts/verify-release.ps1 -PackageDir "$PKG_DIR" -ChecksumsFile "dist/SHA256SUMS.txt" -ExpectedVersion "$RELEASE_TAG"
+          unpacked="$UNPACK_DIR/${PKG_DIR##*/}"
+          python -X utf8 .github/check-release-docs.py "$unpacked"
+          pwsh -NoProfile -File "$unpacked/scripts/verify-release.ps1" -PackageDir "$unpacked" -ChecksumsFile "dist/SHA256SUMS.txt" -ExpectedVersion "$RELEASE_TAG"
           rm -f dist/SHA256SUMS.txt
 
       - name: Upload archive artifact

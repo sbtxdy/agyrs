@@ -16,13 +16,20 @@ param(
 
     [switch]$RequireCargoDeny,
 
-    [switch]$Compact
+    [switch]$Compact,
+
+    [Alias('agyrs-bin')]
+    [string]$AgyrsBin = $env:AGYRS_BIN
 )
 
 $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "build-snapshot.ps1")
 . (Join-Path $PSScriptRoot "test-guards.ps1")
 $RepoRoot = Resolve-Path (Join-Path $PSScriptRoot "..")
+if ($AgyrsBin) { $AgyrsBin = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($AgyrsBin) }
+$targetDir = if ($env:CARGO_TARGET_DIR) {
+    [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR, $RepoRoot.Path)
+} else { Join-Path $RepoRoot 'target' }
 Push-Location $RepoRoot
 
 $TotalWatch = [System.Diagnostics.Stopwatch]::StartNew()
@@ -218,6 +225,63 @@ function Invoke-Step {
     }
 }
 
+function Test-HygieneBinaryStale([string]$BinaryPath) {
+    $cratesDir = Join-Path $RepoRoot 'crates'
+    if (-not (Test-Path -LiteralPath $cratesDir -PathType Container)) { return $false }
+    $binTicks = [System.IO.File]::GetLastWriteTimeUtc($BinaryPath).Ticks
+    $rootManifest = Join-Path $RepoRoot 'Cargo.toml'
+    if ((Test-Path -LiteralPath $rootManifest -PathType Leaf) -and
+        ([System.IO.File]::GetLastWriteTimeUtc($rootManifest).Ticks -gt $binTicks)) {
+        return $true
+    }
+    foreach ($file in [System.IO.Directory]::EnumerateFiles($cratesDir, '*', [System.IO.SearchOption]::AllDirectories)) {
+        if (($file.EndsWith('.rs', [System.StringComparison]::OrdinalIgnoreCase) -or
+             $file.EndsWith('\Cargo.toml', [System.StringComparison]::OrdinalIgnoreCase) -or
+             $file.EndsWith('/Cargo.toml', [System.StringComparison]::OrdinalIgnoreCase)) -and
+            ([System.IO.File]::GetLastWriteTimeUtc($file).Ticks -gt $binTicks)) {
+            return $true
+        }
+    }
+    $skillsDir = Join-Path $RepoRoot 'skills'
+    if (Test-Path -LiteralPath $skillsDir -PathType Container) {
+        foreach ($file in [System.IO.Directory]::EnumerateFiles($skillsDir, 'SKILL.md', [System.IO.SearchOption]::AllDirectories)) {
+            if ([System.IO.File]::GetLastWriteTimeUtc($file).Ticks -gt $binTicks) {
+                return $true
+            }
+        }
+    }
+    return $false
+}
+
+function Invoke-HygieneStep([string]$Label) {
+    $binary = $AgyrsBin
+    if (-not $binary) {
+        $newestTicks = [long]-1
+        foreach ($profile in @('release', 'debug', 'drill')) {
+            $candidate = Join-Path $targetDir "$profile/agyrs.exe"
+            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                $ticks = [System.IO.File]::GetLastWriteTimeUtc($candidate).Ticks
+                if ($ticks -gt $newestTicks) {
+                    $newestTicks = $ticks
+                    $binary = $candidate
+                }
+            }
+        }
+        if ($binary -and (Test-HygieneBinaryStale $binary)) {
+            $binary = $null
+        }
+    }
+    if (-not $binary) {
+        # Bootstrap a clean checkout or refresh a stale local binary. The Node guard only consumes an existing binary.
+        if ($Level -eq 'hygiene') { Set-BuildSnapshot -RootDir $RepoRoot -Previous $hostOverrides }
+        Invoke-Step 'Build hygiene manifest provider' { cargo build --locked -p agyrs-app } 'cargo build --locked -p agyrs-app'
+        $binary = Join-Path $targetDir 'debug/agyrs.exe'
+    }
+    if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw "Hygiene binary not found: $binary" }
+    $hostOverrides['AGYRS_BIN'] = $env:AGYRS_BIN
+    $env:AGYRS_BIN = $binary
+    Invoke-Step $Label { node scripts/check-hygiene.mjs --agyrs-bin $binary } "node scripts/check-hygiene.mjs --agyrs-bin `"$binary`""
+}
 function Invoke-NodeTestStep([string]$Label, [string]$TestFile) {
     Invoke-Step $Label { node --test --test-reporter=tap $TestFile } "node --test --test-reporter=tap $TestFile" -RequireNodeSummary
 }
@@ -265,7 +329,7 @@ try {
     Clear-TestHostEnvironment -Previous $hostOverrides
     switch ($Level) {
         "hygiene" {
-            Invoke-Step "Repository hygiene & boundary guard" { node scripts/check-hygiene.mjs } "node scripts/check-hygiene.mjs"
+            Invoke-HygieneStep "Repository hygiene & boundary guard"
             Invoke-Step "PowerShell AST syntax preflight" { Test-PowerShellSyntax } "pwsh -File scripts/check.ps1 hygiene"
             Invoke-NodeTestStep "Offline hygiene gate self-tests" "tests/hygiene-gates.mjs"
         }
@@ -292,11 +356,16 @@ try {
             Invoke-Step "L2 clippy ($Crate)" { cargo clippy -p $Crate --all-targets -- -D warnings } "cargo clippy -p $Crate --all-targets -- -D warnings"
             Invoke-Step "L2 all tests ($Crate)" { Run-CrateTests $Crate } "cargo nextest run -p $Crate" -RustTestRunner $testRunner
             Invoke-Step "L2 rustfmt check ($Crate)" { cargo fmt -p $Crate -- --check } "cargo fmt -p $Crate -- --check"
-            Invoke-Step "L2 hygiene guard" { node scripts/check-hygiene.mjs } "node scripts/check-hygiene.mjs"
+            Invoke-HygieneStep "L2 hygiene guard"
             Invoke-Step "L2 PowerShell AST syntax preflight" { Test-PowerShellSyntax } "pwsh -File scripts/check.ps1 hygiene"
         }
         "l3" {
-            Invoke-Step "L3 hygiene & boundary guard" { node scripts/check-hygiene.mjs } "node scripts/check-hygiene.mjs"
+            if ($WithE2e) {
+                $e2eBin = Join-Path $targetDir "$E2eProfile/agyrs.exe"
+                Invoke-Step "L3 $E2eProfile build (--locked -p agyrs-app)" { cargo build --locked --profile $E2eProfile -p agyrs-app } "cargo build --locked --profile $E2eProfile -p agyrs-app"
+                if (-not $AgyrsBin) { $AgyrsBin = $e2eBin }
+            }
+            Invoke-HygieneStep "L3 hygiene & boundary guard"
             Invoke-Step "L3 PowerShell AST syntax preflight" { Test-PowerShellSyntax } "pwsh -File scripts/check.ps1 hygiene"
             Invoke-NodeTestStep "L3 offline hygiene gate self-tests" "tests/hygiene-gates.mjs"
             Invoke-Step "L3 workspace rustfmt check" { cargo fmt --all -- --check } "cargo fmt --all -- --check"
@@ -341,8 +410,6 @@ try {
                     -InstallHint "cargo install cargo-deny --locked"
             }
             if ($WithE2e) {
-                $e2eBin = Join-Path $RepoRoot "target/$E2eProfile/agyrs.exe"
-                Invoke-Step "L3 $E2eProfile build (--locked -p agyrs-app)" { cargo build --locked --profile $E2eProfile -p agyrs-app } "cargo build --locked --profile $E2eProfile -p agyrs-app"
                 Invoke-Step "L3 Turn-0 prefix determinism & budget gate" { node scripts/prefix-budget.mjs --bin $e2eBin } "node scripts/prefix-budget.mjs --bin $e2eBin"
                 Invoke-Step "L3 code engine black-box E2E (S1-S12)" { node tests/run-blackbox-stress.mjs --bin $e2eBin } "node tests/run-blackbox-stress.mjs --bin $e2eBin" -RequirePattern '(?m)^PASS:\s+all\s+\d+'
                 $prevUnifiedBin = $env:AGYRS_UNIFIED_BIN

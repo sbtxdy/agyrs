@@ -16,6 +16,8 @@ pub use journal::{
 mod lock_diagnostics;
 mod parse;
 mod plan;
+mod preview_cache;
+pub use preview_cache::cached_base as cached_preview_base;
 mod render;
 mod services;
 mod types;
@@ -23,6 +25,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+use crate::commit::MutationNotice;
 use crate::commit::cas::{
     CasVerificationResult, LockBoundaryPolicy, verify_plans_boundaries_under_lock,
     verify_plans_unchanged_on_disk_cancellable,
@@ -98,13 +101,16 @@ pub async fn run_apply_edits_with_provider(
     .await
 }
 
+/// A borrowed request exposes the resolved edit list to post-commit observers.
+/// A resident dry run may consume the list to cache the preview.
 pub async fn run_apply_edits_with_services(
-    args: Value,
+    mut args: impl std::borrow::BorrowMut<Value>,
     base_cwd: &Path,
     config: ToolRuntimeConfig,
     ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
     mut services: EditServices<'_>,
 ) -> ToolOutput {
+    let args = args.borrow_mut();
     services
         .entered_at
         .get_or_insert_with(std::time::Instant::now);
@@ -119,7 +125,15 @@ pub async fn run_apply_edits_with_services(
     ) {
         return clamp_output_to_bytes(out, config.inline_max_bytes);
     }
-    let request = match parse_apply_edits_from_json(&args, config.inline_max_bytes) {
+    if config.workspace_engine.is_some()
+        && let Err(message) = preview_cache::restore(args, base_cwd, services)
+    {
+        return without_edits(
+            clamp_output_to_bytes(ToolOutput::err(message), config.inline_max_bytes),
+            verify_present,
+        );
+    }
+    let request = match parse_apply_edits_from_json(args, config.inline_max_bytes) {
         Ok(req) => req,
         Err(err_output) => {
             return without_edits(
@@ -128,7 +142,19 @@ pub async fn run_apply_edits_with_services(
             );
         }
     };
-    run_apply_edits_request_with_services(request, base_cwd, config, ast_analyzer, services).await
+    let preview_edits =
+        (config.workspace_engine.is_some() && request.dry_run && !request.best_effort)
+            .then(|| args["edits"].take());
+    run_apply_edits_request_inner(
+        request,
+        base_cwd,
+        config,
+        ast_analyzer,
+        is_outside_cwd_write_allowed(),
+        services,
+        preview_edits,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -162,6 +188,7 @@ pub async fn run_apply_edits_request_with_services(
         ast_analyzer,
         is_outside_cwd_write_allowed(),
         services,
+        None,
     )
     .await
 }
@@ -211,6 +238,7 @@ pub(crate) async fn run_apply_edits_with_outside_cwd(
         None,
         allow_outside_cwd,
         EditServices::default(),
+        None,
     )
     .await
 }
@@ -219,6 +247,8 @@ pub(crate) async fn run_apply_edits_with_outside_cwd(
 struct TransactionProgress {
     conflicts: lock_diagnostics::LockConflicts,
     plan_id: Option<String>,
+    preview_edits: Option<Value>,
+    cached: bool,
     syntax: Option<&'static str>,
     revisions: CommittedRevisions,
     verify_log: Option<(VerifyResult, bool)>,
@@ -231,6 +261,7 @@ async fn run_apply_edits_request_inner(
     ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
     allow_outside_cwd: bool,
     services: EditServices<'_>,
+    preview_edits: Option<Value>,
 ) -> ToolOutput {
     if let Some(out) = check_execution_permission(
         services.command_execution_allowed,
@@ -268,7 +299,10 @@ async fn run_apply_edits_request_inner(
     }
     let dry_run = request.dry_run;
     let committing_preview = request.plan_id.is_some();
-    let mut progress = TransactionProgress::default();
+    let mut progress = TransactionProgress {
+        preview_edits,
+        ..Default::default()
+    };
     let out = run_transaction(
         request,
         base_cwd,
@@ -297,6 +331,9 @@ async fn run_apply_edits_request_inner(
         data["write"] = "preview".into();
         if let Some(plan_id) = progress.plan_id {
             data["plan_id"] = plan_id.into();
+            if progress.cached {
+                data["edits_cached"] = true.into();
+            }
         }
     } else if matches!(data["effects"].as_str(), Some("applied" | "partial")) {
         progress.revisions.attach(data);
@@ -391,27 +428,6 @@ pub(crate) fn handle_commit_write_error(
         }
         .into();
     output
-}
-
-struct MutationNotice {
-    engine: &'static agyrs_core::workspace::WorkspaceEngine,
-    paths: Vec<std::path::PathBuf>,
-}
-
-impl MutationNotice {
-    fn notify(&mut self) -> Vec<std::path::PathBuf> {
-        let paths = std::mem::take(&mut self.paths);
-        if !paths.is_empty() {
-            self.engine.notify_paths_mutated(&paths);
-        }
-        paths
-    }
-}
-
-impl Drop for MutationNotice {
-    fn drop(&mut self) {
-        self.notify();
-    }
 }
 
 async fn run_transaction(
@@ -589,17 +605,22 @@ async fn run_transaction(
     }
 
     if (batch.dry_run && !batch.best_effort && !skipped_format) || expected_plan.is_some() {
-        let id = match plan::binding::plan_id(&batch, auto_mark, &active_plans) {
+        let id = match plan::binding::plan_id(
+            &batch,
+            auto_mark,
+            allow_outside_cwd,
+            &active_plans,
+            expected_plan.as_deref(),
+        ) {
             Ok(id) => id,
             Err(err) => return format_abort_result(&[err], false, max_bytes),
         };
-        if let Some(expected) = expected_plan {
-            if expected != id {
-                let message = "Stale plan_id: scope, files, options or final bytes changed.";
-                return format_abort_result(&[message.into()], false, max_bytes);
-            }
+        if expected_plan.is_some() {
             plan::binding::require_byte_cas(&mut active_plans);
         } else {
+            if let Some(edits) = progress.preview_edits.take() {
+                progress.cached = preview_cache::remember(&batch, &id, edits);
+            }
             progress.plan_id = Some(id);
         }
     }

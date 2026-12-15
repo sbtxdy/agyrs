@@ -724,23 +724,21 @@ pub(crate) fn relative_prefix_with_index(
     if prefix.is_empty() || prefix == "." {
         return Some(String::new());
     }
-    if cfg!(windows) {
-        let canonical;
-        let spelling = if let Some(indexed) = indexed {
-            indexed
-        } else if let Ok(path) = std::fs::canonicalize(to_windows_io_path(search_root)) {
-            canonical = to_posix_path(&path.to_string_lossy());
-            &canonical
-        } else {
-            return Some(prefix.to_owned());
-        };
-        let suffix = spelling
-            .rmatch_indices('/')
-            .nth(prefix.matches('/').count())
-            .map_or(spelling, |(offset, _)| &spelling[offset + 1..]);
-        if suffix.eq_ignore_ascii_case(prefix) || suffix.to_lowercase() == prefix.to_lowercase() {
-            return Some(suffix.to_owned());
-        }
+    let canonical;
+    let spelling = if let Some(indexed) = indexed {
+        indexed
+    } else if let Ok(path) = std::fs::canonicalize(to_windows_io_path(search_root)) {
+        canonical = to_posix_path(&path.to_string_lossy());
+        &canonical
+    } else {
+        return Some(prefix.to_owned());
+    };
+    let suffix = spelling
+        .rmatch_indices('/')
+        .nth(prefix.matches('/').count())
+        .map_or(spelling, |(offset, _)| &spelling[offset + 1..]);
+    if suffix.eq_ignore_ascii_case(prefix) || suffix.to_lowercase() == prefix.to_lowercase() {
+        return Some(suffix.to_owned());
     }
     Some(prefix.to_owned())
 }
@@ -897,7 +895,6 @@ pub fn sort_by_mtime_desc<T, FPath, FKey>(
 mod types_tests {
     use super::*;
 
-    #[cfg(windows)]
     #[test]
     fn indexed_spelling_corrects_nested_cwd_without_replacing_link_aliases() {
         let cwd = Path::new(r"D:\repo\app");
@@ -911,16 +908,14 @@ mod types_tests {
 
     #[test]
     fn relative_prefix_never_panics_on_windows_non_ascii_paths() {
-        if cfg!(windows) {
-            assert_eq!(
-                relative_prefix(Path::new(r"D:\中文a"), Path::new(r"D:\a\测试")),
-                None
-            );
-            assert_eq!(
-                relative_prefix(Path::new(r"d:\中文a"), Path::new(r"D:\中文a\sub\目录")),
-                Some("sub/目录".to_string())
-            );
-        }
+        assert_eq!(
+            relative_prefix(Path::new(r"D:\中文a"), Path::new(r"D:\a\测试")),
+            None
+        );
+        assert_eq!(
+            relative_prefix(Path::new(r"d:\中文a"), Path::new(r"D:\中文a\sub\目录")),
+            Some("sub/目录".to_string())
+        );
     }
 
     #[test]

@@ -588,14 +588,7 @@ pub(super) fn abs_lookup_key(path: &Path) -> PathBuf {
 }
 
 pub(super) fn platform_path_key(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        PathBuf::from(to_posix_path(&path.to_string_lossy()).to_ascii_lowercase())
-    }
-    #[cfg(not(windows))]
-    {
-        PathBuf::from(to_posix_path(&path.to_string_lossy()))
-    }
+    PathBuf::from(to_posix_path(&path.to_string_lossy()).to_ascii_lowercase())
 }
 
 pub(super) fn path_is_under_dir(path: &Path, dir: &Path) -> bool {

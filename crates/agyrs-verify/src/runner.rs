@@ -135,6 +135,7 @@ pub struct ExecutedVerify {
     pub duration_ms: u128,
     pub status: String,
     pub passed: bool,
+    pub capture_truncated: bool,
     pub display_cmd: String,
     pub prepared: PreparedCommandOutput,
 }
@@ -188,7 +189,7 @@ impl ExecutedVerify {
     }
 
     pub fn tests_status(&self, capture_truncated: bool) -> &'static str {
-        match self.prepared.tests_ran {
+        match self.prepared.tests.ran {
             Some(true) => "ran",
             Some(false) if !capture_truncated => "zero",
             _ => "unknown",
@@ -256,6 +257,7 @@ pub fn prepare_executed_verify_in_dir(
         duration_ms,
         status,
         passed,
+        capture_truncated: false,
         display_cmd,
         prepared,
     }
@@ -316,7 +318,7 @@ pub async fn run_standalone_verify_with(
 
     let executed = execute(trimmed, &validated_cwd, timeout_ms, max_bytes).await;
     let verify = executed.verify_status();
-    let tests = executed.tests_status(false);
+    let tests = executed.tests_status(executed.capture_truncated);
     let header = format!(
         "Verify [{} in {}ms] `{}` [write:none syntax:not_run verify:{} rollback:not_run tests:{tests}]:\n",
         executed.status,
@@ -448,6 +450,40 @@ mod tests {
     }
 
     #[test]
+    fn empty_tap_files_preserve_other_runner_evidence() {
+        let empty =
+            "1..0\n# Subtest: empty.mjs\nok 1 - empty.mjs\n1..1\n# tests 1\n# pass 1\n# fail 0";
+        for (other, expected, count) in [
+            ("", "zero", Some(0)),
+            ("test result: ok. 0 passed; 0 failed", "zero", Some(0)),
+            (
+                "test result: ok. 2 passed; 0 failed\nTests: 1 passed, 1 total",
+                "ran",
+                Some(3),
+            ),
+            ("test module::smoke ... ok", "ran", None),
+            ("# Subtest: empty.mjs\nok 2 - empty.mjs", "ran", None),
+            ("collected 2 items", "unknown", None),
+        ] {
+            let executed = prepare_executed_verify(
+                "check",
+                ExecOutput {
+                    stdout: empty.into(),
+                    stderr: other.into(),
+                    exit_code: Some(0),
+                    error: None,
+                    timed_out: false,
+                },
+                0,
+                1024,
+            );
+            let observation = crate::delta::observe(&executed, false);
+            assert_eq!(observation.tests, expected, "{other}");
+            assert_eq!(observation.test_count, count, "{other}");
+        }
+    }
+
+    #[test]
     fn receipt_node_discovery_and_skips_are_not_executed_tests() {
         for prefix in ["ℹ", "#"] {
             let skipped =
@@ -519,6 +555,42 @@ mod tests {
             assert_eq!(executed.tests_status(false), tests, "{stdout}");
             assert_eq!(executed.tests_status(true), truncated, "{stdout}");
         }
+    }
+
+    #[tokio::test]
+    async fn standalone_verify_propagates_capture_truncated_into_tests_status() {
+        let cwd = std::env::temp_dir();
+        let out = run_standalone_verify_with(
+            "cargo test",
+            &cwd,
+            StandaloneVerifyConfig::default(),
+            async |cmd, _, _, max_bytes| {
+                let mut executed = prepare_executed_verify(
+                    cmd,
+                    ExecOutput {
+                        stdout: "running 0 tests\ntest result: ok. 0 passed; 0 failed".to_owned(),
+                        stderr: String::new(),
+                        exit_code: Some(0),
+                        error: None,
+                        timed_out: false,
+                    },
+                    1,
+                    max_bytes,
+                );
+                executed.capture_truncated = true;
+                executed
+            },
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.contains("tests:unknown"), "{}", out.text);
+        assert_eq!(
+            out.structured_content
+                .as_ref()
+                .and_then(|v| v.get("tests"))
+                .and_then(serde_json::Value::as_str),
+            Some("unknown")
+        );
     }
 
     #[tokio::test]

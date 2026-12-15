@@ -614,34 +614,32 @@ async fn dep_graph_rejects_windows_drive_relative_and_control_char_paths() {
     dir.write("src/a.ts", "export const a = 1;\n");
     let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
-    if cfg!(windows) {
-        for bad in ["C:foo", r"\foo", "/foo/bar"] {
-            let bad_path = run_dep_graph(
-                json!({ "paths": [bad], "direction": "deps" }),
-                dir.path(),
-                ToolRuntimeConfig::default(),
-                Arc::clone(&analyzer),
-            )
-            .await;
-            assert!(
-                bad_path.is_error && bad_path.text.contains("Windows drive-relative path"),
-                "expected drive-relative rejection for dep_graph path {bad:?}, got: {}",
-                bad_path.text
-            );
+    for bad in ["C:foo", r"\foo", "/foo/bar"] {
+        let bad_path = run_dep_graph(
+            json!({ "paths": [bad], "direction": "deps" }),
+            dir.path(),
+            ToolRuntimeConfig::default(),
+            Arc::clone(&analyzer),
+        )
+        .await;
+        assert!(
+            bad_path.is_error && bad_path.text.contains("Windows drive-relative path"),
+            "expected drive-relative rejection for dep_graph path {bad:?}, got: {}",
+            bad_path.text
+        );
 
-            let bad_cwd = run_dep_graph(
-                json!({ "paths": ["src/a.ts"], "direction": "deps" }),
-                Path::new(bad),
-                ToolRuntimeConfig::default(),
-                Arc::clone(&analyzer),
-            )
-            .await;
-            assert!(
-                bad_cwd.is_error && bad_cwd.text.contains("Windows drive-relative path"),
-                "expected drive-relative rejection for dep_graph cwd {bad:?}, got: {}",
-                bad_cwd.text
-            );
-        }
+        let bad_cwd = run_dep_graph(
+            json!({ "paths": ["src/a.ts"], "direction": "deps" }),
+            Path::new(bad),
+            ToolRuntimeConfig::default(),
+            Arc::clone(&analyzer),
+        )
+        .await;
+        assert!(
+            bad_cwd.is_error && bad_cwd.text.contains("Windows drive-relative path"),
+            "expected drive-relative rejection for dep_graph cwd {bad:?}, got: {}",
+            bad_cwd.text
+        );
     }
 
     let ctrl_path = run_dep_graph(
@@ -881,7 +879,6 @@ fn oversized_extended_config_invalidates_on_removal_or_recovery() {
     assert!(r3.extra_config_files_stale());
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn dep_graph_invalidates_same_size_same_mtime_source_edits_for_deps_and_rdeps() {
     use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};

@@ -23,9 +23,13 @@ fn is_single_line_signature(lang: Option<FileLang>, sym_kind: &str) -> bool {
             | FileLang::Diff
             | FileLang::Makefile
             | FileLang::Dockerfile
+            | FileLang::Xml
+            | FileLang::Batch
             | FileLang::Toml
             | FileLang::Yaml,
         ) => true,
+        Some(FileLang::Sql) => sym_kind == "table",
+        Some(FileLang::PowerShell) => sym_kind == "key",
         Some(FileLang::Vue | FileLang::Svelte | FileLang::Astro) => matches!(
             sym_kind,
             "frontmatter" | "template" | "script" | "style" | "tag" | "section" | "block"

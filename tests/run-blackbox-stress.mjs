@@ -20,6 +20,7 @@ import { NativeStdioMcpClient } from "./shell-blackbox/client.mjs";
 import { unifiedExecutionPermissions } from "./unified-permissions.mjs";
 import { s11PluginPackagingAndSync } from "./s11-plugin-sync.mjs";
 import { buildIsolatedEnv } from "./sandbox-env.mjs";
+import { loadToolManifest } from "../scripts/hygiene/manifest.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUST_ROOT = path.resolve(__dirname, "..");
@@ -143,7 +144,7 @@ async function s1McpFramingAndConcurrency() {
     const fullCatalogClient = new McpClient(RUST_BIN, [
       "mcp",
       "--tools",
-      "batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,rename_symbol,inspect,code_actions,trace,verify_delta,changes,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill",
+      loadToolManifest(RUST_BIN).allTools.join(","),
     ]);
     try {
       await fullCatalogClient.init();

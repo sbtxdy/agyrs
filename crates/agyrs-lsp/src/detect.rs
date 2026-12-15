@@ -1,6 +1,10 @@
 use crate::types::{LspDetectedServer, LspError, LspLanguage};
-use agyrs_core::paths::{canonicalize_best_effort, get_home_dir, rel_posix_under};
-use std::path::{Path, PathBuf};
+use agyrs_core::paths::{
+    canonicalize_best_effort, find_git_root, get_home_dir, rel_posix_under,
+    strip_windows_verbatim_if_short,
+};
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf, Prefix};
 
 /// Resolves the project root for `file_or_dir` without crossing above `boundary_root`.
 pub fn find_project_root(file_or_dir: &Path, lang: LspLanguage, boundary_root: &Path) -> PathBuf {
@@ -120,14 +124,11 @@ pub fn resolve_language_server(
     let specs = candidate_specs(lang);
 
     if lang == LspLanguage::Cpp {
-        let program = std::env::var_os(lang.env_override_var())
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute() && path.is_file())
-            .ok_or_else(|| LspError::ServerNotInstalled {
-                language: lang.as_str().to_string(),
-                tried: format!("{} (absolute clangd executable)", lang.env_override_var()),
-            })?;
-        return resolve_explicit_path(lang, &program, project_root);
+        return resolve_clangd(
+            project_root,
+            std::env::var_os(lang.env_override_var()).as_deref(),
+            std::env::var_os("PATH").as_deref(),
+        );
     }
 
     if let Some(raw_override) = std::env::var_os(lang.env_override_var()) {
@@ -163,6 +164,61 @@ pub fn resolve_language_server(
     })
 }
 
+fn resolve_clangd(
+    project_root: &Path,
+    configured: Option<&OsStr>,
+    search_path: Option<&OsStr>,
+) -> Result<LspDetectedServer, LspError> {
+    let lang = LspLanguage::Cpp;
+    let missing = |tried| LspError::ServerNotInstalled {
+        language: lang.as_str().to_string(),
+        tried,
+    };
+    // A broken explicit configuration must never select a different executable.
+    if let Some(raw) = configured.filter(|value| !value.is_empty()) {
+        let path = Path::new(raw);
+        if !path.is_absolute() || !path.is_file() {
+            return Err(missing(format!(
+                "{} (absolute clangd executable)",
+                lang.env_override_var()
+            )));
+        }
+        return resolve_explicit_path(lang, path, project_root);
+    }
+
+    // PATH discovery accepts native binaries only. Resolve links before checking containment
+    // so an external shim cannot redirect startup into the project.
+    let project = canonicalize_best_effort(project_root);
+    let boundary = find_git_root(&project).unwrap_or(project);
+    for dir in search_path.into_iter().flat_map(std::env::split_paths) {
+        if !is_drive_absolute(&dir) || rel_posix_under(&boundary, &dir).is_some() {
+            continue;
+        }
+        let Ok(target) = std::fs::canonicalize(dir.join("clangd.exe")) else {
+            continue;
+        };
+        let target = strip_windows_verbatim_if_short(target);
+        if is_drive_absolute(&target)
+            && target
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+            && rel_posix_under(&boundary, &target).is_none()
+            && target.is_file()
+        {
+            return resolve_explicit_path(lang, &target, project_root);
+        }
+    }
+    Err(missing(format!(
+        "{} or clangd.exe on PATH",
+        lang.env_override_var()
+    )))
+}
+
+fn is_drive_absolute(path: &Path) -> bool {
+    path.is_absolute()
+        && matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+}
 fn resolve_typescript_server(
     project_root: &Path,
     search_dirs: &[PathBuf],
@@ -626,6 +682,49 @@ fn find_windows_executable_in_dirs(name: &str, dirs: &[PathBuf]) -> Option<PathB
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn clangd_uses_trusted_path_entries_in_order_and_honors_explicit_configuration() {
+        let root = std::env::temp_dir().join(format!("agyrs-clangd-{}", std::process::id()));
+        let project = root.join("project");
+        let wrappers = root.join("wrappers");
+        let first = root.join("first installation");
+        let second = root.join("second");
+        for dir in [&project, &wrappers, &first, &second] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for dir in [&project, &first, &second] {
+            fs::write(dir.join("clangd.exe"), b"").unwrap();
+        }
+        fs::write(wrappers.join("clangd.cmd"), b"").unwrap();
+        let untrusted = [Path::new(""), Path::new("."), &project, &wrappers];
+        let skipped = std::env::join_paths(untrusted).unwrap();
+        assert!(resolve_clangd(&project, None, Some(&skipped)).is_err());
+        let path =
+            std::env::join_paths(untrusted.into_iter().chain([first.as_path(), &second])).unwrap();
+        let detected = resolve_clangd(&project, None, Some(&path)).unwrap();
+        assert_eq!(
+            detected.program,
+            canonicalize_best_effort(&first.join("clangd.exe"))
+        );
+        assert_eq!(
+            detected.args,
+            ["--background-index=false", "--enable-config=false"]
+        );
+        assert!(detected.unwrapped_shim.is_none());
+        let explicit = second.join("clangd.exe");
+        let configured = resolve_clangd(&project, Some(explicit.as_os_str()), Some(&path)).unwrap();
+        assert_eq!(configured.program, explicit);
+        assert_eq!(configured.args, detected.args);
+        for invalid in [
+            Path::new("clangd.exe"),
+            &second.join("missing.exe"),
+            &second,
+        ] {
+            assert!(resolve_clangd(&project, Some(invalid.as_os_str()), Some(&path)).is_err());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn unwrap_npm_cmd_shim_extracts_js_target_with_sibling_node() {

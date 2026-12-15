@@ -631,7 +631,6 @@ impl RepoHandle {
             }
         }
 
-        #[cfg(windows)]
         let folded_dirs = {
             let mut folded = HashMap::with_capacity(walked.dirs.len());
             for (idx, dir) in walked.dirs.iter().enumerate() {
@@ -719,10 +718,7 @@ impl RepoHandle {
             state.files = new_files;
             state.dirs = walked.dirs;
             state.walked_directories = walked_directories;
-            #[cfg(windows)]
-            {
-                state.folded_dirs = folded_dirs;
-            }
+            state.folded_dirs = folded_dirs;
             if !can_keep_lookups {
                 // `walk_workspace_catalog` already sorted `files` and `dirs` in DFS order.
                 state.rebuild_lookups_sorted();

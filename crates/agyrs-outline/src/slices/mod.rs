@@ -1,4 +1,5 @@
 //! Mixed exact-line, hit-context, and qualified-symbol reads.
+pub mod coverage;
 mod decode;
 mod fallback;
 mod history;
@@ -664,20 +665,20 @@ fn execute(
         {
             continue;
         }
-        let ranges = file
-            .windows
-            .iter()
-            .filter(|window| {
-                page.delivered(window.order)
-                    && window.start_char.unwrap_or(0) == 0
-                    && !window.was_stopped()
-                    && !window.clipped_first
-                    && !window.unchanged
-                    && window.start <= window.end
-            })
-            .map(|window| (window.start, window.end))
-            .collect();
-        history::remember(session, &path, &file.rev, file.source, ranges);
+        let mut delivery = coverage::Delivery::new(
+            file.lines,
+            request
+                .encoding
+                .as_ref()
+                .map_or(RequestedEncoding::Auto, |pair| pair.0),
+            coverage::Origin::ReadSlices,
+        );
+        for window in &file.windows {
+            if !window.unchanged && page.observed(window.order) {
+                page.record_window(window, &mut delivery);
+            }
+        }
+        history::remember(session, &path, &file.rev, file.source, Some(delivery));
         observed.push((path, file.rev));
     }
     Ok(ToolOutput {
@@ -752,7 +753,7 @@ pub async fn run_read_slices(args: Value, cwd: &Path, cfg: ToolRuntimeConfig) ->
         .0
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod long_path_tests {
     use super::{ToolRuntimeConfig, execute, parse_read_slices_from_json};
     use agyrs_core::paths::to_windows_io_path;

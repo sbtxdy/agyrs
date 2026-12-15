@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import test from 'node:test'
-import { isExecBatchEnabled, verifyHostEvents } from '../scripts/verify-antigravity.mjs'
+import { antigravityEnv, isExecBatchEnabled, verifyHostEvents } from '../scripts/verify-antigravity.mjs'
 
 const workspace = resolve('workspace-源码')
 const definitionsDir = join(homedir(), '.gemini', 'antigravity-cli', 'mcp', 'agyrs_agyrs')
@@ -32,6 +32,18 @@ function successfulEvents() {
     { event: 'result', result: { status: 'SUCCESS', response: '已完成' } },
   ]
 }
+
+test('workflow launch isolates inherited Codex rendering and session settings', () => {
+  const env = antigravityEnv({}, {
+    agyrs_host_profile: 'codex', AGYRS_OUTPUT_PROFILE: 'adaptive', AGYRS_MAX_INLINE_BYTES: '32768',
+    AGYRS_IPC_DIR: 'other', CODEX_THREAD_ID: 'other', Path: 'system',
+  })
+  assert.equal(env.AGYRS_HOST_PROFILE, 'antigravity')
+  assert.equal(env.Path, 'system')
+  for (const key of ['agyrs_host_profile', 'AGYRS_OUTPUT_PROFILE', 'AGYRS_MAX_INLINE_BYTES', 'AGYRS_IPC_DIR', 'CODEX_THREAD_ID']) {
+    assert.ok(!Object.hasOwn(env, key), key)
+  }
+})
 
 test('comparison profiles never request exec_batch workflows', () => {
   assert.equal(isExecBatchEnabled({ args: ['--profile', 'code+verify', '--tools', 'exec_batch,trace'] }), false)

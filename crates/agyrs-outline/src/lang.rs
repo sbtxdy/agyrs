@@ -51,13 +51,27 @@ pub(crate) fn split_normalized_lines(source: &str) -> Vec<&str> {
     lines
 }
 
-fn dispatch_lightweight_symbols(lang: FileLang, lines: &[&str]) -> Vec<OutlineSymbol> {
+fn dispatch_lightweight_symbols(
+    lang: FileLang,
+    lines: &[&str],
+    source_line_count: Option<usize>,
+) -> Vec<OutlineSymbol> {
     match lang {
         FileLang::Markdown => lightweight::markup::extract_markdown_symbols(lines),
         FileLang::Vue => lightweight::markup::extract_sfc_symbols(lines, false),
         FileLang::Svelte => lightweight::markup::extract_sfc_symbols(lines, true),
         FileLang::Astro => lightweight::markup::extract_astro_symbols(lines),
         FileLang::Sql => lightweight::data::extract_sql_symbols(lines),
+        FileLang::Xml => lightweight::windows::xml_symbols(lines),
+        FileLang::Batch => {
+            // Raw split('\n') keeps a terminal field. A source-backed slice may already omit it.
+            let lines = if source_line_count.is_none_or(|count| lines.len() > count) {
+                lines.strip_suffix(&[""]).unwrap_or(lines)
+            } else {
+                lines
+            };
+            lightweight::windows::batch_symbols(lines)
+        }
         FileLang::Diff => lightweight::data::extract_diff_symbols(lines),
         FileLang::Csv => lightweight::data::extract_delimited_symbols(lines, "csv", ','),
         FileLang::Tsv => lightweight::data::extract_delimited_symbols(lines, "tsv", '\t'),
@@ -72,11 +86,17 @@ fn dispatch_lightweight_symbols(lang: FileLang, lines: &[&str]) -> Vec<OutlineSy
 }
 
 fn dispatch_ts_symbols(
+    path: &Path,
     lang: FileLang,
     clean: &str,
     total_lines: usize,
 ) -> Option<Vec<OutlineSymbol>> {
     match lang {
+        FileLang::PowerShell if ts::powershell::is_manifest(path) => {
+            let tree = ts::extract::parse_tree_for_lang(lang, clean)?;
+            let ctx = ts::extract::TsCtx::new(clean, total_lines);
+            Some(ts::powershell::manifest_keys(tree.root_node(), &ctx, 0))
+        }
         FileLang::TypeScript
         | FileLang::Tsx
         | FileLang::JavaScript
@@ -117,11 +137,11 @@ pub(crate) fn extract_outline_symbols_with_lines(
     };
     let clean = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     let total_lines = count_source_lines(clean);
-    if let Some(syms) = dispatch_ts_symbols(lang, clean, total_lines) {
+    if let Some(syms) = dispatch_ts_symbols(path, lang, clean, total_lines) {
         return syms;
     }
     let normalized = normalize_lines(lines);
-    dispatch_lightweight_symbols(lang, &normalized)
+    dispatch_lightweight_symbols(lang, &normalized, Some(total_lines))
 }
 
 pub(crate) fn extract_outline_symbols_from_str(path: &Path, source: &str) -> Vec<OutlineSymbol> {
@@ -133,11 +153,11 @@ pub(crate) fn extract_outline_symbols_from_str(path: &Path, source: &str) -> Vec
     };
     let clean = source.strip_prefix('\u{FEFF}').unwrap_or(source);
     let total_lines = count_source_lines(clean);
-    if let Some(syms) = dispatch_ts_symbols(lang, clean, total_lines) {
+    if let Some(syms) = dispatch_ts_symbols(path, lang, clean, total_lines) {
         return syms;
     }
     let lines = split_normalized_lines(clean);
-    dispatch_lightweight_symbols(lang, &lines)
+    dispatch_lightweight_symbols(lang, &lines, Some(total_lines))
 }
 
 pub(crate) fn extract_outline_symbols(path: &Path, raw_lines: &[&str]) -> Vec<OutlineSymbol> {
@@ -150,7 +170,7 @@ pub(crate) fn extract_outline_symbols(path: &Path, raw_lines: &[&str]) -> Vec<Ou
     let lines = normalize_lines(raw_lines);
     if ts::extract::is_ts_lang(lang) {
         let source = lines.join("\n");
-        return dispatch_ts_symbols(lang, &source, lines.len()).unwrap_or_default();
+        return dispatch_ts_symbols(path, lang, &source, lines.len()).unwrap_or_default();
     }
-    dispatch_lightweight_symbols(lang, &lines)
+    dispatch_lightweight_symbols(lang, &lines, None)
 }

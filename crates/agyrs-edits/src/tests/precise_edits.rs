@@ -42,7 +42,6 @@ async fn plan_id_binds_inputs_options_session_cwd_and_raw_bytes() {
     for (key, value) in [
         ("session_id", json!("second")),
         ("strict_rev", json!(true)),
-        ("auto_mark", json!(true)),
         ("best_effort", json!(true)),
         ("verify", json!("echo should-not-run")),
         (
@@ -57,6 +56,24 @@ async fn plan_id_binds_inputs_options_session_cwd_and_raw_bytes() {
         assert_eq!(fs::read(&path).unwrap(), b"old\n");
     }
     assert!(apply(&other, request.clone()).await.is_error);
+    // An unrelated read-only root changes the bound policy, even with identical file bytes.
+    let changed_scope = run_apply_edits_with_services(
+        request.clone(),
+        dir.path(),
+        config(),
+        Some(Arc::new(TreeSitterAstAnalyzer)),
+        EditServices {
+            extra_read_only_dirs: &[other.path().to_owned()],
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        changed_scope.is_error && changed_scope.text.contains("Stale plan_id"),
+        "{}",
+        changed_scope.text
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"old\n");
     fs::write(&path, "missing anchor\n").unwrap();
     let missing = apply(&dir, request.clone()).await;
     assert!(
@@ -72,6 +89,114 @@ async fn plan_id_binds_inputs_options_session_cwd_and_raw_bytes() {
     let out = apply(&dir, request).await;
     assert!(!out.is_error, "{}", out.text);
     assert_eq!(fs::read(&path).unwrap(), b"next\n");
+}
+
+#[tokio::test]
+async fn cached_plan_revalidates_the_session_boundaries_and_source_before_committing() {
+    let dir = TestDir::new("plan-cache");
+    let other = TestDir::new("plan-cache-peer");
+    let path = dir.path().join("file.js");
+    fs::write(&path, "let old = 1;\n").unwrap();
+    let edits = json!([{"path":"file.js","target":"old","replacement":"fresh"}]);
+    let preview = apply(
+        &dir,
+        json!({"dry_run":true,"edits":edits,"session_id":"owner"}),
+    )
+    .await;
+    let data = preview.structured_content.unwrap();
+    assert_eq!(data["edits_cached"], true, "{}", preview.text);
+    let commit = json!({"plan_id":data["plan_id"],"session_id":"owner","auto_mark":true,"verify":"node --check file.js"});
+    assert!(apply(&other, commit.clone()).await.is_error);
+    for (key, value) in [
+        ("session_id", json!("peer")),
+        ("verify", json!("node --check file.js > output.txt")),
+        ("verify_shell", json!("python")),
+        ("edits", json!([])),
+        ("edits", Value::Null),
+        ("strict_rev", json!(true)),
+    ] {
+        let mut wrong = commit.clone();
+        wrong[key] = value;
+        let out = apply(&dir, wrong).await;
+        assert!(out.is_error, "{key}: {}", out.text);
+        assert_eq!(fs::read(&path).unwrap(), b"let old = 1;\n");
+    }
+    let disabled = run_apply_edits_with_services(
+        commit.clone(),
+        dir.path(),
+        config(),
+        None,
+        EditServices {
+            command_execution_allowed: false,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(disabled.is_error && disabled.text.contains("disabled"));
+    let standalone = run_apply_edits_with_services(
+        commit.clone(),
+        dir.path(),
+        default_cfg(),
+        None,
+        EditServices::default(),
+    )
+    .await;
+    assert!(
+        standalone.is_error && standalone.text.contains("Resend"),
+        "{}",
+        standalone.text
+    );
+    fs::write(&path, "let old = 2;\n").unwrap();
+    assert!(apply(&dir, commit.clone()).await.is_error);
+    assert_eq!(fs::read(&path).unwrap(), b"let old = 2;\n");
+    fs::write(&path, "let old = 1;\n").unwrap();
+    let out = apply(&dir, commit).await;
+    assert!(!out.is_error, "{}", out.text);
+    assert_eq!(
+        out.structured_content.unwrap()["verify"],
+        "passed",
+        "{}",
+        out.text
+    );
+    assert_eq!(fs::read(&path).unwrap(), b"let fresh = 1;\n");
+    assert!(!dir.path().join("output.txt").exists());
+}
+
+#[tokio::test]
+async fn previewed_verify_and_auto_mark_can_neither_change_nor_be_removed() {
+    let dir = TestDir::new("plan-options");
+    let preview = apply(
+        &dir,
+        json!({
+            "dry_run":true,"edits":[{"path":"new.txt","create":"created"}],
+            "auto_mark":true,"verify":"node --version","session_id":"bound"
+        }),
+    )
+    .await;
+    let id = preview.structured_content.unwrap()["plan_id"].clone();
+    for options in [
+        json!({"auto_mark":true}),
+        json!({"verify":"node --version"}),
+        json!({"auto_mark":true,"verify":"git --version"}),
+        json!({"auto_mark":true,"verify":"node --version","verify_timeout_ms":2000}),
+    ] {
+        let mut commit = options;
+        commit["session_id"] = json!("bound");
+        commit["plan_id"] = id.clone();
+        let result = apply(&dir, commit).await;
+        assert!(
+            result.is_error && result.text.contains("plan_id"),
+            "{}",
+            result.text
+        );
+        assert!(!dir.path().join("new.txt").exists());
+    }
+    let result = apply(
+        &dir,
+        json!({"session_id":"bound","auto_mark":true,"verify":"node --version","plan_id":id}),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.text);
 }
 
 #[tokio::test]
@@ -186,6 +311,35 @@ async fn config_path_replaces_only_selected_value_and_preserves_comments_and_enc
         request["edits"][0]["replacement"] = "7\ninjected=1".into();
         assert!(apply(&dir, request).await.is_error);
         assert_eq!(fs::read_to_string(path).unwrap(), source.replace("12", "7"));
+    }
+}
+
+#[tokio::test]
+async fn config_path_uses_vscode_source_directory_and_strict_replacement_literals() {
+    let dir = TestDir::new("config-vscode-cwd");
+    let vscode = dir.path().join(".vscode");
+    fs::create_dir(&vscode).unwrap();
+    let path = vscode.join("settings.json");
+    let source = "{\r\n  // keep\r\n  \"a\": 1, \"b\": false,\r\n}\r\n";
+    fs::write(&path, source).unwrap();
+    let mut request = json!({"edits":[{"path":"settings.json", "hunks":[
+        {"config_path":"/a", "replacement":"2"},
+        {"config_path":"/b", "replacement":"true"}
+    ]}]});
+    let out = crate::run_apply_edits(request.clone(), &vscode, default_cfg()).await;
+    assert!(!out.is_error, "{}", out.text);
+    let expected = source.replace('1', "2").replace("false", "true");
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+
+    for literal in ["3 // swallow the next key", "[3,]", "3, 4"] {
+        request["edits"][0]["hunks"][0]["replacement"] = json!(literal);
+        let out = crate::run_apply_edits(request.clone(), &vscode, default_cfg()).await;
+        assert!(
+            out.is_error && out.text.contains("one JSON value"),
+            "{}",
+            out.text
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
     }
 }
 

@@ -13,7 +13,7 @@ import {
   walkFiles,
 } from "./source.mjs";
 import { parseTomlKeyValues } from "./rust.mjs";
-import { checkRequiredRegressionTests, checkEnforcedNonGoals } from "./regressions.mjs";
+import { checkEnforcedNonGoals } from "./regressions.mjs";
 
 const MAX_AGENTS_LINES = 150;
 const MAX_NON_GOALS_LINES = 120;
@@ -184,7 +184,6 @@ export function checkMarkdownLinksAndSpecs(managedDocFiles) {
     }
   }
 
-  checkRequiredRegressionTests();
   checkEnforcedNonGoals();
 }
 
@@ -352,6 +351,14 @@ export function checkDocDriftAndOrphans(managedDocFiles) {
 
 const STALE_DOC_PATTERNS = [
   {
+    re: /\bXDG_STATE_HOME\b|\bcross-platform code engine\b|跨平台代码引擎/i,
+    fix: "agyrs is Windows-only. Document private storage under AGYRS_PLUGIN_DATA, PLUGIN_DATA or %LOCALAPPDATA%\\agyrs\\data.",
+  },
+  {
+    re: /\bExcludes AST rewrites\b|\bAST rewrites? (?:cannot|can't) be formatted\b/i,
+    fix: "AST rewrites support format with execution permission. Use preview_format for a formatted dry run.",
+  },
+  {
     re: /\bcargo\s+test\s+--test\s+(?:architecture|contract_snapshot)\b/,
     fix: "Pass `-p agyrs-shell` (e.g. `cargo test -p agyrs-shell --test architecture`) so the command works from workspace root.",
   },
@@ -369,7 +376,7 @@ const STALE_DOC_PATTERNS = [
   },
   {
     re: /diagnostics.*re-enabled on MCP/i,
-    fix: "Diagnostics are CLI-only (`agyrs doctor|port-listeners|file-locks`); `-ShellTools` only accepts the 7 stateful shell MCP tools.",
+    fix: "Windows host diagnostics (`agyrs doctor`, `port-listeners`, `file-locks`) are CLI-only. Use `analyze` for source diagnostics and `agyrs schema --manifest` for the shell tool list.",
   },
   {
     re: /\b(?:agyrs-code(?!-intel)|AGENTS\.unix\.md|mcp_config\.unix\.template\.json|install-plugin\.sh|check\.sh|Claude Code)\b|Unix pipe(?:line)?s|agyrs-shell:\/\/logs\//i,
@@ -401,21 +408,21 @@ const STALE_DOC_PATTERNS = [
   },
   {
     re: /\b(?:syntaxCheck|expectedRev|output_encoding|case_insensitive|timeoutSec|maxChars|wordBoundary|outputMode|caseSensitive|dryRun|bestEffort|showDiff|rollbackOnVerifyFail|verifyTimeoutMs|maxVerifyChars|renameTo|endTarget|exportedOnly|withTests|withCallers|detectCycles|verifyCompact|tailLines|filterRegex)\b|\bverify\.cwd\b/,
-    fix: "Use v4 snake_case parameter names (`syntax_check`, `expected_rev`, `encoding`, `case_sensitive`, `verify_cwd`, `timeout_ms`, etc.) instead of retired v3 names.",
+    fix: "Use current snake_case parameters (`syntax_check`, `expected_rev`, `encoding`, `case_sensitive`, `verify_cwd`, `timeout_ms`, etc.).",
   },
   {
     re: /\b3\s+(?:Eager|常驻)\s*\+\s*9\s+(?:Lazy|懒加载)\b/i,
     exclude: new Set(["README.md", "README.zh-CN.md"]),
-    fix: "Default unified surface is 5 eager + 10 lazy (15 MCP tools, opt-in job_*).",
+    fix: "Use the profile defaults and host-specific eager sets from `agyrs schema --manifest`.",
   },
   {
     re: /\b5\s+(?:Eager|常驻)\s*\+\s*5\s+(?:Lazy|懒加载)|\b10\s+Default\b|默认\s*10\s*工具/i,
-    fix: "Use the current 15 default tools and host-specific eager split.",
+    fix: "Check the default tool count and eager split with `agyrs schema --manifest`.",
   },
   {
     re: /\bAll\s+12\s+MCP\s+tools\b/i,
     only: new Set(["SECURITY.md"]),
-    fix: "Catalog has 19 MCP tools (15 default + 4 opt-in job_*).",
+    fix: "Check the full catalog and default profile separately in `agyrs schema --manifest`.",
   },
   {
     re: /\bIn-memory\s+caches\s+only\b/i,
@@ -530,7 +537,7 @@ export function checkEmbeddedHelpAndSchemaDocs(helpSrc, toolsSrc, outlineCargoSr
       issues.push({
         rule: "STALE_EMBEDDED_DOC",
         location: `crates/agyrs-outline/Cargo.toml:${i + 1}: ${line.trim()}`,
-        fix: "Update `agyrs-outline` package description to `lightweight (14 formats)` (32 total languages).",
+        fix: "Match the Tree-sitter and lightweight outline counts to `FileLang` in `crates/agyrs-core/src/lang.rs`.",
       });
     }
   }

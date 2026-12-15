@@ -6,6 +6,7 @@ use agyrs_core::encoding::{
     encode_text_buffer_strict,
 };
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, strip_windows_verbatim};
+use rayon::prelude::*;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::windows::process::CommandExt;
@@ -65,7 +66,7 @@ struct ParsedCargoToml {
     workspace_edition: Option<CargoEditionSpec>,
 }
 
-fn read_small_toml(path: &Path) -> Option<String> {
+fn read_small_config(path: &Path) -> Option<String> {
     let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_FORMAT_CONFIG_BYTES {
         return None;
@@ -74,7 +75,7 @@ fn read_small_toml(path: &Path) -> Option<String> {
 }
 
 fn rustfmt_config_sets_edition(path: &Path) -> bool {
-    let Some(raw) = read_small_toml(path) else {
+    let Some(raw) = read_small_config(path) else {
         return false;
     };
     for (idx, line) in raw.lines().enumerate() {
@@ -118,7 +119,7 @@ fn parse_cargo_edition_spec(raw_rhs: &str) -> CargoEditionSpec {
 }
 
 fn parse_cargo_toml_editions(path: &Path) -> Option<ParsedCargoToml> {
-    let raw = read_small_toml(path)?;
+    let raw = read_small_config(path)?;
     let mut parsed = ParsedCargoToml::default();
     let mut section = CargoSection::Other;
 
@@ -183,31 +184,22 @@ fn parse_cargo_toml_editions(path: &Path) -> Option<ParsedCargoToml> {
     Some(parsed)
 }
 
-fn collect_ancestor_dirs(target_path: &Path, workspace_root: &Path) -> Vec<PathBuf> {
+fn workspace_ancestors(target_path: &Path, workspace_root: &Path) -> impl Iterator<Item = PathBuf> {
     let boundary = canonicalize_best_effort(workspace_root);
     let abs_target = if target_path.is_absolute() {
         target_path.to_path_buf()
     } else {
         boundary.join(target_path)
     };
-    let Some(parent) = abs_target.parent() else {
-        return Vec::new();
-    };
-    let start_dir = canonicalize_best_effort(parent);
-    if rel_posix_under(&boundary, &start_dir).is_none() {
-        return Vec::new();
-    }
-    let mut dirs = Vec::new();
-    for dir in start_dir.ancestors().take(MAX_EDITION_ANCESTOR_DEPTH) {
-        let Some(rel) = rel_posix_under(&boundary, dir) else {
-            break;
-        };
-        dirs.push(dir.to_path_buf());
-        if rel.is_empty() {
-            break;
-        }
-    }
-    dirs
+    let start = abs_target.parent().map(canonicalize_best_effort);
+    std::iter::successors(start, |dir| dir.parent().map(Path::to_path_buf))
+        .take_while(move |dir| rel_posix_under(&boundary, dir).is_some())
+}
+
+fn rust_ancestor_dirs(target_path: &Path, workspace_root: &Path) -> Vec<PathBuf> {
+    workspace_ancestors(target_path, workspace_root)
+        .take(MAX_EDITION_ANCESTOR_DEPTH)
+        .collect()
 }
 
 fn find_nearest_rustfmt_config_in(ancestors: &[PathBuf]) -> Option<PathBuf> {
@@ -223,12 +215,12 @@ fn find_nearest_rustfmt_config_in(ancestors: &[PathBuf]) -> Option<PathBuf> {
 }
 
 fn find_nearest_rustfmt_config(target_path: &Path, workspace_root: &Path) -> Option<PathBuf> {
-    let ancestors = collect_ancestor_dirs(target_path, workspace_root);
+    let ancestors = rust_ancestor_dirs(target_path, workspace_root);
     find_nearest_rustfmt_config_in(&ancestors)
 }
 
 fn detect_rust_edition(target_path: &Path, workspace_root: &Path) -> Option<String> {
-    let ancestors = collect_ancestor_dirs(target_path, workspace_root);
+    let ancestors = rust_ancestor_dirs(target_path, workspace_root);
     if find_nearest_rustfmt_config_in(&ancestors)
         .as_deref()
         .is_some_and(rustfmt_config_sets_edition)
@@ -277,6 +269,124 @@ fn detect_rust_edition(target_path: &Path, workspace_root: &Path) -> Option<Stri
     None
 }
 
+enum JsFormatter {
+    Biome,
+    Prettier,
+}
+
+fn configured_js_formatter(target_path: &Path, workspace_root: &Path) -> Option<JsFormatter> {
+    const PRETTIER_CONFIGS: &[&str] = &[
+        ".prettierrc",
+        ".prettierrc.json",
+        ".prettierrc.json5",
+        ".prettierrc.yaml",
+        ".prettierrc.yml",
+        ".prettierrc.toml",
+        ".prettierrc.js",
+        ".prettierrc.cjs",
+        ".prettierrc.mjs",
+        ".prettierrc.ts",
+        ".prettierrc.cts",
+        ".prettierrc.mts",
+        "prettier.config.js",
+        "prettier.config.cjs",
+        "prettier.config.mjs",
+        "prettier.config.ts",
+        "prettier.config.cts",
+        "prettier.config.mts",
+    ];
+    for dir in workspace_ancestors(target_path, workspace_root) {
+        // Preserve the Biome default on ties at the same project level.
+        if dir.join("biome.json").is_file() || dir.join("biome.jsonc").is_file() {
+            return Some(JsFormatter::Biome);
+        }
+        if PRETTIER_CONFIGS.iter().any(|name| dir.join(name).is_file()) {
+            return Some(JsFormatter::Prettier);
+        }
+        if let Some(raw) = read_small_config(&dir.join("package.json"))
+            && let Ok(manifest) =
+                serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
+            && matches!(
+                manifest.get("prettier"),
+                Some(serde_json::Value::Object(_) | serde_json::Value::String(_))
+            )
+        {
+            return Some(JsFormatter::Prettier);
+        }
+    }
+    None
+}
+
+fn select_js_formatter(target: &Path, root: &Path, markdown: bool) -> FormatterCommand {
+    let path = clean_cli_path(target).into_os_string();
+    let biome_args = vec!["format".into(), "--stdin-file-path".into(), path.clone()];
+    let prettier_args = vec!["--stdin-filepath".into(), path];
+    let local_bin = root.join("node_modules").join(".bin");
+    let local_biome = ["biome.exe", "biome.cmd"]
+        .into_iter()
+        .map(|name| clean_cli_path(&local_bin.join(name)))
+        .find(|path| path.is_file());
+    let local_prettier = clean_cli_path(&local_bin.join("prettier.cmd"));
+    let has_prettier = local_prettier.is_file();
+    let prettier_program = if has_prettier {
+        local_prettier.into_os_string()
+    } else {
+        "prettier.cmd".into()
+    };
+    let configured = configured_js_formatter(target, root);
+    if matches!(configured, Some(JsFormatter::Prettier)) {
+        return FormatterCommand {
+            label: "prettier",
+            program: prettier_program,
+            args: prettier_args,
+            fallbacks: local_biome
+                .map(|path| (path.into_os_string(), biome_args.clone(), "biome"))
+                .into_iter()
+                .chain([
+                    ("biome.exe".into(), biome_args.clone(), "biome"),
+                    ("biome.cmd".into(), biome_args, "biome"),
+                ])
+                .collect(),
+            fallback_on_nonzero_exit: false,
+        };
+    }
+    if configured.is_none() && has_prettier && local_biome.is_none() {
+        return FormatterCommand {
+            label: "prettier",
+            program: prettier_program,
+            args: prettier_args,
+            fallbacks: Vec::new(),
+            fallback_on_nonzero_exit: false,
+        };
+    }
+    if let Some(program) = local_biome {
+        let mut fallbacks = Vec::new();
+        if markdown {
+            if has_prettier {
+                fallbacks.push((prettier_program, prettier_args.clone(), "prettier"));
+            }
+            fallbacks.push(("prettier.cmd".into(), prettier_args, "prettier"));
+        }
+        return FormatterCommand {
+            label: "biome",
+            program: program.into_os_string(),
+            args: biome_args,
+            fallbacks,
+            fallback_on_nonzero_exit: markdown,
+        };
+    }
+    FormatterCommand {
+        label: "biome",
+        program: "biome.exe".into(),
+        args: biome_args.clone(),
+        fallbacks: vec![
+            ("biome.cmd".into(), biome_args, "biome"),
+            (prettier_program, prettier_args, "prettier"),
+        ],
+        fallback_on_nonzero_exit: markdown,
+    }
+}
+
 fn select_formatter(target_path: &Path, workspace_root: &Path) -> Option<FormatterCommand> {
     let ext = target_path
         .extension()
@@ -304,68 +414,12 @@ fn select_formatter(target_path: &Path, workspace_root: &Path) -> Option<Formatt
                 fallback_on_nonzero_exit: false,
             })
         }
-        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "json" | "css" | "md" | "mdx" => {
-            let is_markdown = matches!(ext.as_str(), "md" | "mdx");
-            let local_bin = workspace_root.join("node_modules").join(".bin");
-            let biome_args = vec![
-                OsString::from("format"),
-                OsString::from("--stdin-file-path"),
-                abs_clean.as_os_str().to_os_string(),
-            ];
-            let prettier_args = vec![
-                OsString::from("--stdin-filepath"),
-                abs_clean.as_os_str().to_os_string(),
-            ];
-            let local_candidates = [
-                ("biome.exe", "biome"),
-                ("biome.cmd", "biome"),
-                ("prettier.cmd", "prettier"),
-            ];
-            for (bin, label) in local_candidates {
-                let candidate = clean_cli_path(&local_bin.join(bin));
-                if candidate.is_file() {
-                    let fallback_on_nonzero_exit = is_markdown && label == "biome";
-                    let mut fallbacks = Vec::new();
-                    let args = if label == "biome" {
-                        if fallback_on_nonzero_exit {
-                            let local_prettier = clean_cli_path(&local_bin.join("prettier.cmd"));
-                            if local_prettier.is_file() {
-                                fallbacks.push((
-                                    local_prettier.into_os_string(),
-                                    prettier_args.clone(),
-                                    "prettier",
-                                ));
-                            }
-                            fallbacks.push((
-                                OsString::from("prettier.cmd"),
-                                prettier_args,
-                                "prettier",
-                            ));
-                        }
-                        biome_args
-                    } else {
-                        prettier_args
-                    };
-                    return Some(FormatterCommand {
-                        label,
-                        program: candidate.into_os_string(),
-                        args,
-                        fallbacks,
-                        fallback_on_nonzero_exit,
-                    });
-                }
-            }
-            Some(FormatterCommand {
-                label: "biome",
-                program: OsString::from("biome.exe"),
-                args: biome_args.clone(),
-                fallbacks: vec![
-                    (OsString::from("biome.cmd"), biome_args, "biome"),
-                    (OsString::from("prettier.cmd"), prettier_args, "prettier"),
-                ],
-                fallback_on_nonzero_exit: is_markdown,
-            })
-        }
+        "ts" | "tsx" | "mts" | "cts" | "js" | "jsx" | "mjs" | "cjs" | "json" | "jsonc" | "css"
+        | "md" | "mdx" => Some(select_js_formatter(
+            target_path,
+            workspace_root,
+            matches!(ext.as_str(), "md" | "mdx"),
+        )),
         "py" => Some(FormatterCommand {
             label: "ruff",
             program: OsString::from("ruff"),
@@ -854,14 +908,23 @@ pub(crate) fn format_planned_writes(
     extra_roots: &[PathBuf],
     cancel: Option<&CancellationToken>,
 ) -> bool {
-    let mut changed = false;
-    for plan in plans {
-        if cancel.is_some_and(CancellationToken::is_cancelled) {
-            break;
-        }
-        changed |= format_single_plan(plan, workspace_root, extra_roots, cancel);
-    }
-    changed
+    // Each formatter owns a child and three pipe threads. Bound simultaneous
+    // children and visit every plan even after the first changed file.
+    const MAX_CONCURRENT_FORMATTERS: usize = 4;
+    let chunk_size = plans.len().div_ceil(MAX_CONCURRENT_FORMATTERS).max(1);
+    plans
+        .par_chunks_mut(chunk_size)
+        .map(|chunk| {
+            let mut changed = false;
+            for plan in chunk {
+                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                    break;
+                }
+                changed |= format_single_plan(plan, workspace_root, extra_roots, cancel);
+            }
+            changed
+        })
+        .reduce(|| false, |left, right| left || right)
 }
 
 #[cfg(test)]
@@ -1158,6 +1221,91 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn js_formatter_follows_nearest_project_config_and_biome_wins_ties() {
+        let root = temp_ws("formatter-priority");
+        let bin = root.join("node_modules/.bin");
+        let app = root.join("apps/web");
+        let nested = app.join("src/nested");
+        std::fs::create_dir_all(&bin).expect("mkdir bin");
+        std::fs::create_dir_all(&nested).expect("mkdir nested");
+        let target = nested.join("view.mts");
+        std::fs::write(&target, "export const x=1;\n").expect("seed source");
+        std::fs::write(bin.join("biome.exe"), b"").expect("mock biome");
+        std::fs::write(bin.join("prettier.cmd"), "@echo off\r\n").expect("mock prettier");
+
+        let default = select_formatter(&target, &root).expect("default formatter");
+        assert_eq!(default.label, "biome");
+        assert_eq!(
+            Path::new(&default.program),
+            clean_cli_path(&bin.join("biome.exe"))
+        );
+
+        std::fs::write(app.join(".prettierrc.json"), "{}").expect("prettier config");
+        let prettier = select_formatter(&target, &root).expect("prettier formatter");
+        assert_eq!(prettier.label, "prettier");
+        assert_eq!(
+            Path::new(&prettier.program),
+            clean_cli_path(&bin.join("prettier.cmd"))
+        );
+
+        std::fs::write(nested.join("biome.jsonc"), "{}").expect("nearest biome config");
+        let nested_biome = select_formatter(&target, &root).expect("nested biome formatter");
+        assert_eq!(nested_biome.label, "biome");
+
+        std::fs::remove_file(nested.join("biome.jsonc")).expect("remove nested config");
+        std::fs::write(app.join("biome.json"), "{}").expect("same-level biome config");
+        let tied = select_formatter(&target, &root).expect("tied formatter");
+        assert_eq!(tied.label, "biome");
+
+        std::fs::remove_file(app.join("biome.json")).expect("remove app biome");
+        std::fs::remove_file(app.join(".prettierrc.json")).expect("remove app prettier");
+        std::fs::write(app.join("package.json"), r#"{"prettier":{}}"#).expect("package config");
+        let package_prettier = select_formatter(&target, &root).expect("package formatter");
+        assert_eq!(package_prettier.label, "prettier");
+        let jsonc = select_formatter(&app.join("settings.jsonc"), &root).expect("jsonc formatter");
+        assert_eq!(jsonc.label, "prettier");
+
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn configured_biome_tries_path_before_local_prettier() {
+        let root = temp_ws("biome-path-priority");
+        let bin = root.join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let prettier = bin.join("prettier.cmd");
+        std::fs::write(&prettier, "@echo off\r\n").unwrap();
+        std::fs::write(root.join("biome.json"), "{}").unwrap();
+
+        let spec = select_formatter(&root.join("app.ts"), &root).unwrap();
+        assert_eq!(spec.label, "biome");
+        assert_eq!(spec.program, OsString::from("biome.exe"));
+        assert_eq!(spec.fallbacks[0].0, OsString::from("biome.cmd"));
+        assert_eq!(Path::new(&spec.fallbacks[1].0), clean_cli_path(&prettier));
+        assert!(!spec.fallback_on_nonzero_exit);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn js_formatter_searches_deep_ancestors_only_within_workspace() {
+        let parent = temp_ws("deep-formatter-config");
+        let root = parent.join("project");
+        let bin = root.join("node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("biome.exe"), b"").unwrap();
+        std::fs::write(bin.join("prettier.cmd"), "@echo off\r\n").unwrap();
+        std::fs::write(parent.join(".prettierrc"), "{}").unwrap();
+        let nested = root.join("d/".repeat(17));
+        std::fs::create_dir_all(&nested).unwrap();
+        let target = nested.join("app.ts");
+
+        assert_eq!(select_formatter(&target, &root).unwrap().label, "biome");
+        std::fs::write(root.join(".prettierrc"), "{}").unwrap();
+        assert_eq!(select_formatter(&target, &root).unwrap().label, "prettier");
+        let _ = std::fs::remove_dir_all(parent);
     }
 
     #[test]

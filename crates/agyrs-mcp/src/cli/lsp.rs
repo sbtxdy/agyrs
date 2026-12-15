@@ -52,7 +52,9 @@ pub(super) async fn run_lsp_cli(args: &[String]) -> Result<CliOutcome, CliOutcom
         return Ok(out);
     }
 
-    let out = crate::lsp_tools::run_lsp_status_tool(Value::Object(payload), &cwd).await;
+    let out =
+        crate::lsp_tools::run_lsp_status_tool(Value::Object(payload), &cwd, cfg.inline_max_bytes)
+            .await;
     LspManager::global().shutdown_all().await;
     Ok(CliOutcome::from_tool_output(out))
 }

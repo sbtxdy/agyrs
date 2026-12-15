@@ -1,13 +1,15 @@
 //! Windows Restart Manager file-lock query with RAII session cleanup and PID-reuse verification.
 
 use std::io;
-use std::path::Path;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS};
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 use windows_sys::Win32::System::RestartManager::{
     CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRegisterResources,
     RmStartSession,
@@ -57,17 +59,132 @@ impl Drop for RmSession {
 pub fn query_file_locks(path: &Path) -> io::Result<FileLocksInfo> {
     let path = path.to_owned();
     bounded_query(FILE_LOCK_QUERY_TIMEOUT, move || {
-        query_file_locks_inner(&path)
+        if std::fs::metadata(&path)?.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Expected an existing file.",
+            ));
+        }
+        query_file_locks_inner(&[path])
     })
+}
+
+pub const MAX_LOCK_SCAN_DEPTH: u8 = 8;
+const MAX_SCAN_ENTRIES: usize = 1024;
+const MAX_SCAN_FILES: usize = 256;
+
+/// Coverage of a bounded directory query. Owners refer to the whole registered file set.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FileLockScan {
+    pub max_depth: u8,
+    pub files: usize,
+    pub entries: usize,
+    pub skipped: usize,
+    pub depth_limited: usize,
+    pub limit_reached: bool,
+}
+
+/// CLI query. Directory traversal and a single Restart Manager session share one slot and timeout.
+pub fn query_path_locks(
+    path: &Path,
+    max_depth: u8,
+    cancelled: impl Fn() -> bool + Send + 'static,
+) -> io::Result<(FileLocksInfo, Option<FileLockScan>)> {
+    if max_depth > MAX_LOCK_SCAN_DEPTH {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "File lock scan depth exceeds limit.",
+        ));
+    }
+    let root = path.to_owned();
+    let deadline = Instant::now() + FILE_LOCK_QUERY_TIMEOUT;
+    bounded_query(FILE_LOCK_QUERY_TIMEOUT, move || {
+        let check = || {
+            if cancelled() {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Ok(())
+        };
+        check()?;
+        let meta = std::fs::symlink_metadata(&root)?;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            && std::fs::metadata(&root)?.is_dir()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Use a directory without a reparse point.",
+            ));
+        }
+        if !meta.is_dir() {
+            check()?;
+            return Ok((query_file_locks_inner(&[root])?, None));
+        }
+        let (files, scan) = collect_lock_files(root, max_depth, &check)?;
+        check()?;
+        Ok((query_file_locks_inner(&files)?, Some(scan)))
+    })
+}
+
+fn collect_lock_files(
+    root: PathBuf,
+    max_depth: u8,
+    check: &impl Fn() -> io::Result<()>,
+) -> io::Result<(Vec<PathBuf>, FileLockScan)> {
+    let mut scan = FileLockScan {
+        max_depth,
+        ..FileLockScan::default()
+    };
+    let mut files = Vec::new();
+    let mut pending = std::collections::VecDeque::from([(root, 0)]);
+    'walk: while let Some((dir, depth)) = pending.pop_front() {
+        check()?;
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(err) if depth == 0 => return Err(err),
+            Err(_) => {
+                scan.skipped += 1;
+                continue;
+            }
+        };
+        for entry in entries {
+            check()?;
+            if scan.entries == MAX_SCAN_ENTRIES || files.len() == MAX_SCAN_FILES {
+                scan.limit_reached = true;
+                break 'walk;
+            }
+            scan.entries += 1;
+            let Ok((entry, meta)) = entry.and_then(|e| e.metadata().map(|meta| (e, meta))) else {
+                scan.skipped += 1;
+                continue;
+            };
+            // DirEntry::metadata does not follow symlinks. Also skip junctions and other reparse points.
+            if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                scan.skipped += 1;
+            } else if meta.is_file() {
+                files.push(entry.path());
+            } else if meta.is_dir() && depth < max_depth {
+                pending.push_back((entry.path(), depth + 1));
+            } else if meta.is_dir() {
+                scan.depth_limited += 1;
+            } else {
+                scan.skipped += 1;
+            }
+        }
+    }
+    scan.files = files.len();
+    Ok((files, scan))
 }
 
 // A driver may hang inside Restart Manager. Awaiting a cancelled Tokio blocking task
 // would still hang runtime teardown. Keep ownership of the session and the slot on a
 // dedicated thread until Windows returns, even after the caller has stopped waiting.
-fn bounded_query(
+fn bounded_query<T: Send + 'static>(
     timeout: Duration,
-    query: impl FnOnce() -> io::Result<FileLocksInfo> + Send + 'static,
-) -> io::Result<FileLocksInfo> {
+    query: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
     struct QuerySlot;
     impl Drop for QuerySlot {
@@ -108,15 +225,14 @@ fn bounded_query(
     })?
 }
 
-fn query_file_locks_inner(path: &Path) -> io::Result<FileLocksInfo> {
-    let meta = std::fs::metadata(path)?;
-    if meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "Expected an existing file.",
-        ));
+fn query_file_locks_inner(paths: &[PathBuf]) -> io::Result<FileLocksInfo> {
+    if paths.is_empty() {
+        return Ok(FileLocksInfo {
+            total: 0,
+            owners: Vec::new(),
+            truncated: false,
+        });
     }
-
     let mut session_handle: u32 = 0;
     let mut session_key = [0u16; (CCH_RM_SESSION_KEY as usize) + 1];
     // SAFETY: `session_key` has `CCH_RM_SESSION_KEY + 1` writable UTF-16 code units as required.
@@ -126,11 +242,22 @@ fn query_file_locks_inner(path: &Path) -> io::Result<FileLocksInfo> {
     }
     let session = RmSession(session_handle);
 
-    let wide_path = os_str_to_wide_null(path.as_os_str());
-    let files = [wide_path.as_ptr()];
-    // SAFETY: `session.0` is active and `files` contains 1 valid NUL-terminated UTF-16 path pointer.
+    let wide_paths: Vec<_> = paths
+        .iter()
+        .map(|path| os_str_to_wide_null(path.as_os_str()))
+        .collect();
+    let files: Vec<_> = wide_paths.iter().map(|path| path.as_ptr()).collect();
+    // SAFETY: The active session and all NUL-terminated paths outlive this call. Count is bounded by MAX_SCAN_FILES.
     let err = unsafe {
-        RmRegisterResources(session.0, 1, files.as_ptr(), 0, ptr::null(), 0, ptr::null())
+        RmRegisterResources(
+            session.0,
+            files.len() as u32,
+            files.as_ptr(),
+            0,
+            ptr::null(),
+            0,
+            ptr::null(),
+        )
     };
     if err != ERROR_SUCCESS {
         return Err(win32_error(err));
@@ -211,7 +338,7 @@ mod tests {
     #[test]
     fn blocked_restart_manager_does_not_hold_up_the_caller() {
         let (release, blocked) = mpsc::channel();
-        let result = bounded_query(Duration::from_millis(20), move || {
+        let result = bounded_query::<()>(Duration::from_millis(20), move || {
             let _ = blocked.recv_timeout(Duration::from_secs(2));
             Err(io::Error::other("worker resumed"))
         });
@@ -219,6 +346,39 @@ mod tests {
         let err = result.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(err.to_string().contains("20 ms"));
+    }
+
+    #[test]
+    fn directory_scan_limits_depth_and_file_count_and_checks_cancellation() {
+        let root = std::env::temp_dir().join(format!("agyrs-lock-scan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(root.join("sub/deeper")).unwrap();
+        for name in ["top", "sub/one", "sub/deeper/two"] {
+            std::fs::write(root.join(name), b"").unwrap();
+        }
+        for depth in 0..=2 {
+            let (paths, scan) = collect_lock_files(root.clone(), depth, &|| Ok(())).unwrap();
+            assert_eq!(paths.len(), usize::from(depth) + 1);
+            assert_eq!(scan.depth_limited, usize::from(depth < 2));
+            assert_eq!(scan.skipped, 0);
+            assert!(!scan.limit_reached);
+        }
+        for i in 0..MAX_SCAN_FILES {
+            std::fs::write(root.join(format!("file{i}")), b"").unwrap();
+        }
+        let (paths, scan) = collect_lock_files(root.clone(), 1, &|| Ok(())).unwrap();
+        assert_eq!(paths.len(), MAX_SCAN_FILES);
+        assert!(scan.limit_reached);
+        assert!(scan.entries <= MAX_SCAN_ENTRIES);
+        let cancelled =
+            collect_lock_files(root.clone(), 1, &|| Err(io::ErrorKind::Interrupted.into()));
+        assert_eq!(cancelled.unwrap_err().kind(), io::ErrorKind::Interrupted);
+        assert_eq!(
+            query_path_locks(&root, MAX_LOCK_SCAN_DEPTH + 1, || false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

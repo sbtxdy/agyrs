@@ -1,6 +1,19 @@
 use super::*;
 use crate::win32::{SpawnSpec, spawn_process};
 
+#[test]
+fn exit_snapshot_deserializes_legacy_rfc3339_timestamp() {
+    let snapshot: ExitSnapshot = serde_json::from_str(
+        r#"{"exit_code":0,"timed_out":false,"killed_by":null,"kill_failed":false,"duration_ms":17,"ended_at":"2026-10-01T08:15:30.123456789+00:00"}"#,
+    )
+    .expect("deserialize legacy RFC3339 exit snapshot");
+
+    assert_eq!(
+        snapshot.ended_at.to_string(),
+        "2026-10-01T08:15:30.123456789Z"
+    );
+}
+
 #[tokio::test]
 async fn handle_captures_output_drains_and_cleans_up_script() {
     let cmd_exe = crate::env::system_tool(&["cmd.exe"]);
@@ -111,7 +124,7 @@ fn make_drain_test_handle_with(
         merge_stderr: false,
         stdout: OutputChannel::new(StreamEncoding::Auto, true),
         stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        started_at: Utc::now(),
+        started_at: Timestamp::now(),
         started_instant: Instant::now(),
         job,
         pipe_guards: Mutex::new(Vec::new()),
@@ -788,7 +801,7 @@ async fn slow_blocking_pipe_push_is_not_dropped_by_idle_drain_or_early_eof() {
             ..crate::output::ChannelConfig::default()
         }),
         stderr: OutputChannel::new(StreamEncoding::Auto, true),
-        started_at: Utc::now(),
+        started_at: Timestamp::now(),
         started_instant: Instant::now(),
         job: None,
         pipe_guards: Mutex::new(Vec::new()),

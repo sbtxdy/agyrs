@@ -163,18 +163,15 @@ pub(crate) async fn read_slices(
     {
         *id = Value::Null;
     }
-    let session = agyrs_edits::resolve_session_id(
-        &root,
-        args.get("session_id")
-            .and_then(Value::as_str)
-            .or(call.session_id.as_deref()),
-    );
+    let session = call.coverage_session(&root, args.get("session_id").and_then(Value::as_str));
     let encoding = args
         .get("encoding")
         .and_then(Value::as_str)
         .unwrap_or("auto")
         .trim()
         .to_owned();
+    // The outline reader records coverage from its final inline-budgeted page.
+    // Keep that ledger scoped to the same resolved session used for this hook read.
     let (output, observed) = agyrs_outline::run_read_slices_with_budget(
         args,
         &root,
@@ -183,7 +180,7 @@ pub(crate) async fn read_slices(
         call.read_soft_bytes,
     )
     .await;
-    if session == "default" || observed.is_empty() {
+    if session.is_empty() || session == "default" || observed.is_empty() {
         return output;
     }
     // Keep path resolution and continuation relative to cwd. Only the watch
@@ -441,6 +438,60 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert!(lines[0].ends_with("file.txt"));
         assert!(load(&file).is_empty());
+    }
+
+    #[tokio::test]
+    async fn read_slices_records_only_complete_budgeted_rows_per_session() {
+        let sandbox = HookSandbox::new("read-coverage");
+        let root = &sandbox.0;
+        let inline_limit = 1_024;
+        let source = (1..=40)
+            .map(|line| format!("source-line-{line:02}-{}", "x".repeat(60)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(root.join("file.txt"), &source).expect("seed source");
+        let source_lines: Vec<_> = source.lines().collect();
+
+        let output = read_slices(
+            json!({"max_chars":4096,"slices":[{"path":"file.txt"}]}),
+            root,
+            ToolRuntimeConfig::with_inline_max_bytes(inline_limit),
+            ToolCallOverrides {
+                session_id: Some("alpha".into()),
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(!output.is_error, "{}", output.text);
+        let metadata = output.structured_content.as_ref().expect("page metadata");
+        assert!(metadata["cursor"]["arguments"].is_object(), "{metadata}");
+        let wire_bytes = agyrs_core::budget::json_string_encoded_len(&output.text)
+            + agyrs_core::budget::MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES
+            + agyrs_core::continuation::overhead(metadata);
+        assert!(wire_bytes <= inline_limit, "{wire_bytes} > {inline_limit}");
+
+        let readings = agyrs_outline::coverage::recent("alpha", root);
+        assert_eq!(readings.len(), 1);
+        let reading = &readings[0];
+        assert_eq!(reading.path, "file.txt");
+        assert!(!reading.delivery.ranges.is_empty());
+        let covered_lines: usize = reading
+            .delivery
+            .ranges
+            .iter()
+            .map(|(start, end)| end - start + 1)
+            .sum();
+        assert!(covered_lines < source_lines.len());
+        for &(start, end) in &reading.delivery.ranges {
+            for line in start..=end {
+                let rendered = format!("{line}:{}", source_lines[line - 1]);
+                assert!(
+                    output.text.lines().any(|row| row == rendered),
+                    "coverage includes row absent from returned text: {rendered}"
+                );
+            }
+        }
+        assert!(agyrs_outline::coverage::recent("beta", root).is_empty());
     }
 
     async fn watch(root: &Path, session: &str) {

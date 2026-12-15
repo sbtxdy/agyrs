@@ -37,14 +37,12 @@ impl Drop for TempDirGuard {
 
 fn configure_sandbox_env(cmd: &mut Command, sandbox: &Path) {
     let local_app_data = sandbox.join("localappdata");
-    let xdg_state = sandbox.join("xdg-state");
     let ipc_dir = sandbox.join("ipc");
     let plugin_data = sandbox.join("plugin-data");
-    for dir in [&local_app_data, &xdg_state, &ipc_dir, &plugin_data] {
+    for dir in [&local_app_data, &ipc_dir, &plugin_data] {
         std::fs::create_dir_all(dir).expect("create test sandbox dir");
     }
     cmd.env("LOCALAPPDATA", &local_app_data)
-        .env("XDG_STATE_HOME", &xdg_state)
         .env("AGYRS_IPC_DIR", &ipc_dir)
         .env("AGYRS_PLUGIN_DATA", &plugin_data)
         .env("PLUGIN_DATA", &plugin_data)

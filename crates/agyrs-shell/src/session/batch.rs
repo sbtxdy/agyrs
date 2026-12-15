@@ -21,12 +21,12 @@ use crate::session::service::{
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{
     FOREGROUND_MS, HEARTBEAT_MS, MAX_BATCH_COMMANDS, MAX_CONCURRENCY, MAX_TIMEOUT_MS,
-    MIN_TIMEOUT_MS, QUEUE_FLOOR_MS,
+    MIN_TIMEOUT_MS, OUTPUT_CAP_BYTES, QUEUE_FLOOR_MS,
 };
 use parking_lot::Mutex;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -45,6 +45,7 @@ pub(crate) use summary::summarize_failure_row;
 use summary::{
     FAILURE_DIAG_JSON_BYTES, FAILURE_DIAG_UTF16, FAILURE_NAME_JSON_BYTES, summarize_failure,
 };
+use summary::{strip_passing_body, tag_result};
 
 /// Single command entry inside [`BatchRequest::commands`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -199,6 +200,10 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
     Ok(prepared)
 }
 
+fn can_read_logs(service: &ExecutionService) -> bool {
+    service.effective_exits(false).log_read && service.jobs().limits().reachable_exits.log_read
+}
+
 fn is_batch_failure(result: &Value, clean_success: bool) -> bool {
     !clean_success
         && result.get("job_id").is_none_or(Value::is_null)
@@ -209,49 +214,6 @@ struct BatchItemIdentity<'a> {
     index: usize,
     id: Option<&'a str>,
     name: Option<&'a str>,
-}
-
-fn init_tagged_map(ident: BatchItemIdentity<'_>) -> Map<String, Value> {
-    let mut out = Map::new();
-    out.insert("index".to_string(), json!(ident.index));
-    if let Some(id) = ident.id {
-        out.insert("id".to_string(), json!(id));
-    }
-    if let Some(n) = ident.name {
-        out.insert("name".to_string(), json!(n));
-    }
-    out
-}
-
-fn tag_result(ident: BatchItemIdentity<'_>, result: Value) -> Value {
-    let mut out = init_tagged_map(ident);
-    if let Value::Object(map) = result {
-        for (k, v) in map {
-            if k != "index" && k != "id" && k != "name" {
-                out.insert(k, v);
-            }
-        }
-    }
-    Value::Object(out)
-}
-
-fn strip_passing_body(ident: BatchItemIdentity<'_>, result: &Value) -> Value {
-    let mut out = init_tagged_map(ident);
-    out.insert("exit_code".to_string(), json!(0));
-    let was_truncated = result.get("truncated").and_then(Value::as_bool) == Some(true)
-        || result.get("spill_truncated").and_then(Value::as_bool) == Some(true);
-    if was_truncated && let Some(rh) = result.get("read_hint").filter(|v| !v.is_null()) {
-        out.insert("read_hint".to_string(), rh.clone());
-    }
-    for key in ["audit_id", "log_id", "warnings", "spill_error"] {
-        if let Some(val) = result.get(key).filter(|v| !v.is_null()) {
-            out.insert(key.to_string(), val.clone());
-        }
-    }
-    if result.get("spill_truncated").and_then(Value::as_bool) == Some(true) {
-        out.insert("spill_truncated".to_string(), json!(true));
-    }
-    Value::Object(out)
 }
 
 fn store_slot(shared: &BatchWorkerShared, idx: usize, value: Value, clean_success: bool) {
@@ -406,7 +368,10 @@ async fn dispatch_or_skip_item(
                 filter: item.filter.clone(),
                 batch_deadline: shared.batch_deadline,
                 omit_passing_output: shared.omit_passing_output,
-                compact_screen_budget: shared.compact_screen_budget,
+                // A page budget enables deferred retention even with item fitting disabled.
+                compact_screen_budget: shared
+                    .compact_screen_budget
+                    .or((item.request.compact == Some(false)).then_some(OUTPUT_CAP_BYTES)),
                 allow_roots: shared.allow_roots,
                 extra_env,
                 capture_dag_stdout: scheduler.and_then(|s| s.capture_for(idx)),
@@ -534,7 +499,20 @@ pub(crate) async fn run_batch_with_ctx(
         compact_screen_budget,
         allow_roots,
     } = ctx;
-    let items: Arc<[PreparedBatchItem]> = Arc::from(items);
+    let mut items: Arc<[PreparedBatchItem]> = Arc::from(items);
+    let log_read = can_read_logs(service);
+    if compact_screen_budget.is_none() && log_read && items.len() > 1 {
+        // Structured replies have no screen limit. Keep raw channels available for a
+        // possible continuation without fitting the item or changing summary budgets.
+        for item in Arc::make_mut(&mut items) {
+            let options = &item.request.options;
+            let verify = options.verify_compact.unwrap_or_default().applies(true)
+                && service.output_compactor.is_some();
+            if !verify && options.digest != Some(true) {
+                item.request.compact = Some(false);
+            }
+        }
+    }
     let has_dag = items
         .iter()
         .any(|it| it.id.is_some() || !it.after.is_empty() || !it.after_any.is_empty());
@@ -600,7 +578,7 @@ pub(crate) async fn run_batch_with_ctx(
         workers_fut.await;
     }
 
-    let slots: Vec<BatchSlot> = {
+    let mut slots: Vec<BatchSlot> = {
         let mut guard = results_slot.lock();
         guard
             .drain(..)
@@ -608,11 +586,24 @@ pub(crate) async fn run_batch_with_ctx(
             .collect()
     };
 
-    let resume_id = if shared.cancel.is_cancelled() || shared.shutdown.is_cancelled() {
+    let snapshot = if shared.cancel.is_cancelled() || shared.shutdown.is_cancelled() {
         None
     } else {
-        service.pending_batches.save(req, &slots, dag.as_deref())
+        resume::snapshot(&slots)
     };
+    let mut deferred_entries: Vec<_> = deferred_logs.lock().drain().collect();
+    deferred_entries.sort_by_key(|(idx, _)| *idx);
+    if !log_read {
+        deferred_entries.clear();
+    } else if snapshot.is_some() {
+        // A short failure can fit inline now, but the continuation drops both streams.
+        for (idx, retainer) in &deferred_entries {
+            let slot = &mut slots[*idx];
+            if is_batch_failure(&slot.value, slot.clean_success) && slot.value["log_id"].is_null() {
+                retainer.retain_into(service.jobs(), &mut slot.value);
+            }
+        }
+    }
     let mut handoffs: Vec<BatchHandoffRow> = Vec::new();
     let mut not_started: Vec<BatchNotStartedRow> = Vec::new();
     let mut failure_summary: Vec<BatchFailureRow> = Vec::new();
@@ -667,24 +658,23 @@ pub(crate) async fn run_batch_with_ctx(
         results,
     };
 
-    let mut deferred_entries: Vec<(usize, DeferredScreenLog)> = {
-        let mut guard = deferred_logs.lock();
-        guard.drain().collect()
-    };
-    deferred_entries.sort_by_key(|(idx, _)| *idx);
-
     let mut result = if let Some(budget) = compact_screen_budget {
         fit_batch_to_compact_screen(
             &mut outcome,
             &deferred_entries,
             service.jobs(),
             omit_passing_output,
-            budget.saturating_sub(if resume_id.is_some() { 64 } else { 0 }),
+            budget.saturating_sub(if snapshot.is_some() { 64 } else { 0 }),
         )
     } else {
         outcome.into_value()
     };
-    if let Some(id) = resume_id {
+    // Fitting the last item can evict an earlier log. Publish only handles still readable.
+    resume::check_log_ids(&mut result, service, log_read);
+    if let Some(slots) = snapshot {
+        let id = service
+            .pending_batches
+            .save(req, slots, &result["results"], dag.as_deref());
         result["resume_id"] = json!(id);
     }
     Ok(result)

@@ -426,7 +426,20 @@ fn filter_flatten_into<'a>(
     let mut any_kept = false;
     let mut any_exported = false;
 
+    let default_view = spec.filter.is_none() && spec.kind_filter.is_none();
     for sym in symbols {
+        // Preserve parameter symbols for explicit queries and source lookup.
+        if default_view && depth > 0 && sym.kind == "param" {
+            continue;
+        }
+        let fold_dependencies = default_view
+            && sym.kind == "table"
+            && sym.children.len() > 12
+            && matches!(
+                sym.name.rsplit('.').next(),
+                Some("dependencies" | "dev-dependencies" | "build-dependencies")
+            )
+            && sym.children.iter().all(|child| child.kind == "key");
         let sym_end = sym.end_line.max(sym.start_line);
         let decl_line = sym.decl_line_or_start();
         let passes_export = !spec.exported_only || sym.exported;
@@ -449,12 +462,18 @@ fn filter_flatten_into<'a>(
             exported: sym.exported,
             has_exported_descendant: false,
             has_children: !sym.children.is_empty(),
-            detail: sym.detail.clone(),
+            detail: if fold_dependencies {
+                Some(format!("{} dependencies", sym.children.len()))
+            } else {
+                sym.detail.clone()
+            },
             fields: sym.fields.clone(),
             is_match: self_match,
         });
 
-        let (child_kept, child_exported) = if sym.children.is_empty() {
+        let (child_kept, child_exported) = if fold_dependencies {
+            (false, true)
+        } else if sym.children.is_empty() {
             (false, false)
         } else {
             ancestors.push(&sym.name);

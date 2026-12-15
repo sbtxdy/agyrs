@@ -7,14 +7,11 @@ use crate::lsp_tools::{
     inline_char_bounds, resolve_path_in_allowed_roots,
 };
 use agyrs_analyze::trace::{Forward, Graph, Scan, ScanOptions};
-use agyrs_core::budget::{
-    clamp_tool_output_to_wire_bytes, enforce_char_and_byte_budget, slice_safe_chars,
-};
-use agyrs_core::continuation::overhead;
+use agyrs_core::budget::enforce_char_and_byte_budget;
 use agyrs_core::lang::symbol_name_eq;
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::rayon_bridge::spawn_rayon;
-use agyrs_core::spill::exceeds_wire_budget;
+use agyrs_core::spill::report_output;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_lsp::LspManager;
 use serde::Deserialize;
@@ -301,30 +298,10 @@ pub(crate) async fn run_trace_tool(
             )
             .await
     };
-    let mut out = match await_with_cancel(task, cancel.as_ref(), CANCELLED).await {
+    let out = match await_with_cancel(task, cancel.as_ref(), CANCELLED).await {
         Ok(Ok(out)) => out,
         Ok(Err(err)) => ToolOutput::err(err),
         Err(out) => out,
     };
-    // Registered MCP calls also pay for JSON escaping, the envelope and timings.
-    // Local and forwarded CLI calls only return the text.
-    let wire_overflow = cfg.spill_enabled
-        && exceeds_wire_budget(
-            &out.text,
-            cfg.inline_max_bytes
-                .saturating_sub(out.structured_content.as_ref().map_or(0, overhead)),
-        );
-    if wire_overflow || out.text.len() > cfg.inline_max_bytes || out.text.chars().count() > chars {
-        if !out.text.starts_with("[partial]") {
-            out.text.insert_str(0, "[partial] ");
-        }
-        out.text = enforce_char_and_byte_budget(&out.text, chars, cfg.inline_max_bytes);
-        out.structured_content.get_or_insert_default()["complete"] = Value::Bool(false);
-        if cfg.spill_enabled {
-            out = clamp_tool_output_to_wire_bytes(out, cfg.inline_max_bytes);
-            // A wire truncation notice can replace fewer, multi-byte characters.
-            out.text.truncate(slice_safe_chars(&out.text, chars).len());
-        }
-    }
-    out
+    report_output("trace", cwd, cfg, chars, out, enforce_char_and_byte_budget)
 }

@@ -1,10 +1,10 @@
 //! Unified `analyze` action router and large-result spill wrapper.
 
+use crate::output::{PARTIAL_PREFIX, STATIC_PREFIX, spill_preview};
 use agyrs_core::args::{parse_strict_optional_bool, parse_strict_optional_usize};
 use agyrs_core::budget::enforce_char_and_byte_budget;
-use agyrs_core::continuation::{self, Coverage};
-use agyrs_core::paths::canonicalize_best_effort;
-use agyrs_core::spill::{exceeds_wire_budget, pack_spilled_output, spill_large_output};
+use agyrs_core::continuation::{self, Coverage, omit_for_budget};
+use agyrs_core::spill::exceeds_wire_budget;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use serde_json::{Map, Value};
 use std::path::Path;
@@ -40,23 +40,14 @@ static_actions! {
     AffectedTests: "affected_tests" => crate::run_affected_tests_json,
     SymbolRefs: "symbol_refs" => crate::run_symbol_refs,
     RepoMap: "repo_map" => crate::run_repo_map,
-    PackContext: "pack_context" => crate::run_pack_context,
+    PackContext: "pack_context" => crate::pack::run_analyze_pack,
     TaskContext: "task_context" => crate::task_context::run,
 }
 
-fn omit_for_budget(metadata: &mut Value) {
-    metadata["complete"] = Value::Bool(false);
-    metadata["remaining"] = Value::Null;
-    metadata["results_omitted"] = Value::Bool(true);
-    if let Some(reasons) = metadata["reasons"].as_array_mut()
-        && !reasons.iter().any(|reason| reason == "output_budget")
-    {
-        reasons.push(Value::from("output_budget"));
-    }
-}
-
 fn parse_action_and_strip(args: Value) -> Result<(AnalyzeAction, Map<String, Value>), ToolOutput> {
-    let allowed = STATIC_ANALYZE_ACTIONS.join(", ");
+    let allowed = crate::arguments::action_names()
+        .collect::<Vec<_>>()
+        .join(", ");
     let Value::Object(mut map) = args else {
         return Err(ToolOutput::err(format!(
             "Error: 'analyze' arguments must be a JSON object with 'action' ({allowed})."
@@ -65,17 +56,21 @@ fn parse_action_and_strip(args: Value) -> Result<(AnalyzeAction, Map<String, Val
     let action = match map.remove("action") {
         None | Some(Value::Null) => {
             return Err(ToolOutput::err(format!(
-                "Error: missing required 'action' string (allowed: {allowed})."
+                "Error: missing required 'action' string (allowed: [{allowed}])."
             )));
         }
-        Some(Value::String(raw)) => AnalyzeAction::parse(&raw).ok_or_else(|| {
-            ToolOutput::err(format!(
-                "Error: unsupported 'action' {raw:?} (allowed: {allowed})."
-            ))
-        })?,
+        Some(Value::String(raw)) => {
+            crate::arguments::validate(&raw, &map)?;
+            AnalyzeAction::parse(&raw).ok_or_else(|| {
+                ToolOutput::err(format!(
+                    "Error: unsupported static 'action' {raw:?} (allowed: [{}]).",
+                    STATIC_ANALYZE_ACTIONS.join(", ")
+                ))
+            })?
+        }
         Some(other) => {
             return Err(ToolOutput::err(format!(
-                "Error: 'action' must be a string (allowed: {allowed}; got {other})."
+                "Error: 'action' must be a string (allowed: [{allowed}]; got {other})."
             )));
         }
     };
@@ -93,7 +88,13 @@ pub(crate) async fn execute_analyze(
         Err(err) => return err,
     };
 
-    const PARTIAL_PREFIX: &str = "[static] [partial] ";
+    // Pack needs the original wire limits while it still owns the collected files.
+    if matches!(action, AnalyzeAction::PackContext) {
+        return action
+            .run(Value::Object(forwarded_map), cwd, cfg, analyzer)
+            .await;
+    }
+
     let includes_checks = matches!(action, AnalyzeAction::AffectedTests)
         || (matches!(action, AnalyzeAction::DiffImpact)
             && matches!(
@@ -150,11 +151,11 @@ pub(crate) async fn execute_analyze(
     // Individual CLI renderers have a minimum working budget. The public
     // analyze request may be smaller, including on a 1 KiB transport.
     let bounded = max_chars < cfg.inline_max_bytes;
-    if bounded && output.text.chars().count() + "[static] ".len() > max_chars {
+    if bounded && output.text.chars().count() + STATIC_PREFIX.len() > max_chars {
         omit_for_budget(&mut metadata);
     }
     let prefix = if metadata["complete"] == true {
-        "[static] "
+        STATIC_PREFIX
     } else {
         PARTIAL_PREFIX
     };
@@ -167,29 +168,16 @@ pub(crate) async fn execute_analyze(
         .saturating_sub(continuation::overhead(&metadata));
     let wire_overflow = cfg.spill_enabled && exceeds_wire_budget(&output.text, wire_limit);
     if wire_overflow
-        && let Some(spilled) =
-            spill_large_output("analyze", &canonicalize_best_effort(cwd), &output.text)
+        && let Some(preview) =
+            spill_preview(&output.text, &mut metadata, cwd, max_chars, wire_limit)
     {
-        let mut page = spilled.paged_output(&output.text, wire_limit, |limit| {
-            pack_spilled_output(max_chars, limit, &spilled, |chars, bytes| {
-                continuation::preview(&output.text, chars, bytes)
-            })
-        });
-        if let Some(Value::Object(cursor)) = page.structured_content.take() {
-            metadata
-                .as_object_mut()
-                .expect("continuation metadata")
-                .extend(cursor);
-        }
-        page.structured_content = Some(metadata);
-        return page;
-    }
-    if wire_overflow
+        output.text = preview;
+    } else if wire_overflow
         || output.text.len() > cfg.inline_max_bytes
         || output.text.chars().count() > max_chars
     {
         if metadata["complete"] == true {
-            output.text.insert_str("[static] ".len(), "[partial] ");
+            output.text.insert_str(STATIC_PREFIX.len(), "[partial] ");
         }
         omit_for_budget(&mut metadata);
         output.text = enforce_char_and_byte_budget(&output.text, max_chars, cfg.inline_max_bytes);

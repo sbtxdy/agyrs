@@ -10,7 +10,7 @@ mod passing;
 mod root_cause;
 pub mod runner;
 mod source_context;
-mod template_fold;
+pub(crate) mod template_fold;
 
 pub use compactor::{
     PreparedCommandOutput, PreparedKind, prepare_compact_command_output, render_prepared_to_bytes,

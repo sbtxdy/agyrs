@@ -32,7 +32,7 @@ pub fn build_code_actions_definition(inline_max_bytes: usize) -> Value {
                 "line":{"type":"integer","minimum":1,"description":"1-based line."},
                 "character":{"type":"integer","minimum":0,"description":"0-based UTF-16 column."},
                 "symbol":{"type":"string","description":"Symbol if line omitted."},
-                "action_id":{"type":"string","description":"Exact digest from preview at the same position."},
+                "action_id":{"type":"string","description":"Full digest or unique 8+ hex prefix at the same position.","minLength":8,"maxLength":64},
                 "dry_run":{"type":"boolean","description":"Never write, even with action_id."},
                 "max_chars":{"type":"integer","minimum":min_chars,"maximum":max_chars,"description":"Preview text limit."},
                 "session_id":{"type":"string","description":"Checkpoint session ID."}
@@ -51,12 +51,27 @@ struct CodeActionsArgs {
     character: Option<usize>,
     #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
     symbol: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_action_id")]
     action_id: Option<String>,
     #[serde(default)]
     dry_run: bool,
     max_chars: Option<usize>,
     #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
     session_id: Option<String>,
+}
+
+fn deserialize_action_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let Some(id) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    if !(8..=64).contains(&id.len()) || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(serde::de::Error::custom(
+            "action_id must contain 8 to 64 hex digits from a preview",
+        ));
+    }
+    Ok(Some(id.to_ascii_lowercase()))
 }
 
 impl CodeActionsArgs {
@@ -166,15 +181,6 @@ impl ActionContext<'_> {
         if parsed.character.is_some() && parsed.line.is_none() {
             return Err(ToolOutput::err("Error: 'character' requires 'line'."));
         }
-        if parsed
-            .action_id
-            .as_ref()
-            .is_some_and(|id| id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-        {
-            return Err(ToolOutput::err(
-                "Error: action_id must be an exact digest from a preview.",
-            ));
-        }
         let roots = build_allowed_roots(self.cwd, &self.call.client_workspace_roots);
         let target = resolve_lsp_target(
             &parsed.path,
@@ -226,18 +232,28 @@ impl ActionContext<'_> {
         let Some(action_id) = parsed.action_id else {
             return Ok(preview(&actions, max_chars, max_bytes));
         };
-        let Some(selected) = actions.into_iter().find(|(id, _)| id == &action_id) else {
+        let mut matches = actions
+            .into_iter()
+            .filter(|(id, _)| id.starts_with(&action_id));
+        let Some(selected) = matches.next() else {
             return Err(ToolOutput::err(
                 "Error: stale or unavailable action_id; preview again.",
             ));
         };
+        // Servers can return the same title and edit twice. Only distinct digests compete.
+        if matches.any(|(id, _)| id != selected.0) {
+            return Err(ToolOutput::err(
+                "Error: ambiguous action_id prefix. Use a longer prefix or the full digest.",
+            ));
+        }
         if parsed.dry_run {
             return Ok(preview(&[selected], max_chars, max_bytes));
         }
         let (_, action) = selected;
         let paths = collect_plan_changed_paths(&action.plan.ops);
         for path in &paths {
-            agyrs_edits::check_read_only_path(self.cwd, path, &[]).map_err(ToolOutput::err)?;
+            agyrs_edits::check_read_only_path(self.cwd, path, self.edits.read_only_dirs())
+                .map_err(ToolOutput::err)?;
         }
         let request = ApplyEditsRequest {
             edits: ops_to_edit_inputs(self.cwd, action.plan.ops),
@@ -431,7 +447,7 @@ mod tests {
         );
         fs::write(&source, original).unwrap();
         let applied = context()
-            .select(args(Some(id), false), mixed())
+            .select(args(Some(&id[..8]), false), mixed())
             .await
             .unwrap();
         assert!(!applied.is_error, "{}", applied.text);
@@ -444,6 +460,56 @@ mod tests {
         );
         fs::remove_file(&source).unwrap();
         fs::remove_dir(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn action_prefix_must_be_unique_and_obeys_session_read_only_dirs() {
+        let root = std::env::temp_dir().join(format!("agyrs-action-prefix-{}", std::process::id()));
+        let protected = root.join("protected");
+        fs::create_dir_all(&protected).unwrap();
+        let source = protected.join("app.ts");
+        fs::write(&source, "greetUser();\n").unwrap();
+        let context = || ActionContext {
+            cwd: &root,
+            cfg: ToolRuntimeConfig::default(),
+            analyzer: Arc::new(TreeSitterAstAnalyzer),
+            edits: EditServices::default().with_read_only_dirs(vec!["protected".into()]),
+            call: ToolCallOverrides::default(),
+            notify_external: false,
+        };
+        let args = |id: &str, dry_run: bool| {
+            serde_json::from_value(json!({"path":"protected/app.ts", "line":1,
+                "action_id":id, "dry_run":dry_run}))
+        };
+        for id in ["abcdef0", "abcdef0z", &"a".repeat(65)] {
+            assert!(args(id, false).is_err());
+        }
+        let id = format!("abcdef01{}", "2".repeat(56));
+        let actions = || vec![(id.clone(), action(&source))];
+        let mut ambiguous = actions();
+        ambiguous.push((format!("abcdef01{}", "3".repeat(56)), action(&source)));
+        let err = context()
+            .select(args("abcdef01", false).unwrap(), ambiguous)
+            .await
+            .unwrap_err();
+        assert!(err.text.contains("ambiguous"), "{}", err.text);
+        let dry = context()
+            .select(args("ABCDEF01", true).unwrap(), actions())
+            .await
+            .unwrap();
+        assert_eq!(
+            dry.structured_content.unwrap()["actions"][0]["action_id"],
+            id
+        );
+        let err = context()
+            .select(args("abcdef01", false).unwrap(), actions())
+            .await
+            .unwrap_err();
+        assert!(err.text.contains("read-only"), "{}", err.text);
+        assert_eq!(fs::read_to_string(&source).unwrap(), "greetUser();\n");
+        fs::remove_file(&source).unwrap();
+        fs::remove_dir(&protected).unwrap();
+        fs::remove_dir(&root).unwrap();
     }
 
     #[tokio::test]

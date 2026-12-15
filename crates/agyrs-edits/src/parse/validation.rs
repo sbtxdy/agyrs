@@ -464,8 +464,13 @@ pub fn parse_apply_edits_from_json(
         ));
     }
 
-    let parsed_edits = parse_and_normalize_input_edits(obj.get("edits"), max_bytes)?;
     let opts = validate_top_level_options(obj, max_bytes)?;
+    // An IPC client can forward just the digest. Local execution still requires edits.
+    let parsed_edits = if opts.plan_id.is_some() && !obj.contains_key("edits") {
+        Vec::new()
+    } else {
+        parse_and_normalize_input_edits(obj.get("edits"), max_bytes)?
+    };
     let verify = parse_verify_spec_json(obj, opts.verify_foreground_wait_ms, max_bytes)?;
     validate_verify_consistency(
         verify.as_ref(),
@@ -573,9 +578,9 @@ fn enforce_ast_policy(
     if !has_ast {
         return Ok(());
     }
-    if request.best_effort || request.format {
+    if request.best_effort {
         return Err(validation_example_err(
-            "'ast' requires an atomic batch without best_effort or format.",
+            "'ast' requires an atomic batch without best_effort.",
             max_bytes,
         ));
     }
@@ -622,6 +627,12 @@ pub(crate) fn prepare_request_batch(
     }
 
     if request.edits.is_empty() {
+        if request.plan_id.is_some() {
+            return Err(validation_plain_err(
+                crate::preview_cache::CACHE_MISS,
+                max_bytes,
+            ));
+        }
         return Err(example_error_result(
             "Error: 'edits' must be a non-empty array of file edit objects.",
             max_bytes,

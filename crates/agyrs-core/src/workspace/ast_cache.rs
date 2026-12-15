@@ -1366,30 +1366,24 @@ mod tests {
             "canonical path must hit entry inserted via messy path"
         );
 
-        if cfg!(windows) {
-            let flipped = PathBuf::from(
-                canon_path
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .to_ascii_uppercase(),
-            );
-            assert!(
-                cache.get_outline(&flipped, fp).is_some(),
-                "Windows uppercase/slash path variant must hit same AST cache entry"
-            );
-        }
+        let flipped = PathBuf::from(
+            canon_path
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_uppercase(),
+        );
+        assert!(
+            cache.get_outline(&flipped, fp).is_some(),
+            "Windows uppercase/slash path variant must hit same AST cache entry"
+        );
 
         // Delete file first, then invalidate via alternate/non-canonical path: must still evict!
         std::fs::remove_file(&file).expect("remove file");
-        let invalidate_arg = if cfg!(windows) {
-            PathBuf::from(
-                file.to_string_lossy()
-                    .replace('\\', "/")
-                    .to_ascii_lowercase(),
-            )
-        } else {
-            messy_path
-        };
+        let invalidate_arg = PathBuf::from(
+            file.to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase(),
+        );
         cache.invalidate_path(&invalidate_arg);
         assert!(
             cache.get_outline(&canon_path, fp).is_none(),
@@ -1417,9 +1411,6 @@ mod tests {
                 segs in proptest::collection::vec("[A-Za-z][A-Za-z0-9_-]{8,16}", 10..18),
                 leaf in "[A-Za-z][A-Za-z0-9_-]{4,12}",
             ) {
-                if !cfg!(windows) {
-                    return Ok(());
-                }
                 let joined_bs = segs.join("\\");
                 let joined_fs = segs.join("/");
                 let plain = PathBuf::from(format!("{drive}:\\{joined_bs}\\{leaf}.rs"));

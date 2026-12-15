@@ -547,7 +547,7 @@ async fn unified_patches_are_line_anchored_and_never_fuzzy() {
     );
     for bad in [
         "@@ -1 +1 @@\n-tail\n+oops\n",
-        "@@ -1 +1 @@\n-changed   \n+oops\n",
+        "@@ -1 +1 @@\n-  changed\n+oops\n",
         "@@ -0,0 +1 @@\n+oops\n",
         "@@ -1,2 +1 @@\n-changed\n+oops\n",
         "@@ -1 +1 @@\n-changed\n+oops\n--- a/z\n+++ b/z\n@@ -1 +1 @@\n-z\n+w\n",
@@ -1655,8 +1655,17 @@ async fn patch_opt_in_ignore_indentation_handles_trailing_ws_reindent_and_preser
     let ws_file = dir.path().join("ws.txt");
     fs::write(&ws_file, b"keep  \r\nold   \r\nend\t\r\n").expect("write ws");
     let patch_tw = "@@\n keep\n-old\n+new\n end\n";
-    let strict_err = apply(&dir, json!({"path": "ws.txt", "patch": patch_tw})).await;
-    assert!(strict_err.is_error, "default patch must stay exact");
+    let default_ok = apply(&dir, json!({"path": "ws.txt", "patch": patch_tw})).await;
+    assert!(
+        !default_ok.is_error && default_ok.text.contains("[trailing-ws normalized]"),
+        "{}",
+        default_ok.text
+    );
+    assert_eq!(
+        fs::read(&ws_file).expect("read ws"),
+        b"keep  \r\nnew\r\nend\t\r\n"
+    );
+    fs::write(&ws_file, b"keep  \r\nold   \r\nend\t\r\n").expect("reset ws");
     let tw_ok = apply(
         &dir,
         json!({"path": "ws.txt", "patch": patch_tw, "ignore_indentation": true}),

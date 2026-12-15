@@ -161,7 +161,7 @@ pub fn constant_time_eq(a: &str, b: &str) -> bool {
 }
 
 pub(crate) fn current_ipc_build_profile() -> &'static str {
-    env!("AGYRS_BUILD_PROFILE")
+    agyrs_build_info::BUILD_PROFILE
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

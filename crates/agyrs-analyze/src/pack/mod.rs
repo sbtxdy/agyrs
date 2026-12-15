@@ -2,6 +2,10 @@
 
 pub(crate) mod collect;
 pub(crate) mod format;
+mod reads;
+mod wire;
+
+pub use reads::with_pack_reads;
 
 pub use collect::PackCompressMode;
 
@@ -12,7 +16,7 @@ use crate::diff_impact::git::{
     list_changed_repo_files, parse_optional_diff, resolve_repo_root, validate_base_and_staged_spec,
 };
 use crate::workspace_io::{
-    compute_analyze_budget, reject_unknown_keys, resolve_canonical_paths, validate_checked_cwd,
+    compute_checks_budget, reject_unknown_keys, resolve_canonical_paths, validate_checked_cwd,
     validate_request_paths,
 };
 use agyrs_core::args::{
@@ -23,7 +27,6 @@ use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use collect::{CollectPackArgs, collect_and_pack_files, compile_glob_set};
-use format::render_pack_context;
 use serde_json::Value;
 use std::path::Path;
 use std::sync::Arc;
@@ -212,6 +215,29 @@ pub async fn run_pack_context_request(
     config: ToolRuntimeConfig,
     ast_analyzer: Arc<dyn AstAnalyzer>,
 ) -> ToolOutput {
+    run_request(request, base_cwd, config, ast_analyzer, false).await
+}
+
+pub(super) async fn run_analyze_pack(
+    args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Arc<dyn AstAnalyzer>,
+) -> ToolOutput {
+    let request = match parse_pack_from_json(&args) {
+        Ok(req) => req,
+        Err(err) => return err,
+    };
+    run_request(request, base_cwd, config, ast_analyzer, true).await
+}
+
+async fn run_request(
+    request: PackRequest,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Arc<dyn AstAnalyzer>,
+    analyze: bool,
+) -> ToolOutput {
     let raw_paths =
         match validate_request_paths(&request.paths, MAX_PACK_PATHS, EXAMPLE_PACK_CONTEXT, false) {
             Ok(p) => p,
@@ -239,7 +265,7 @@ pub async fn run_pack_context_request(
         Err(msg) => return ToolOutput::err(msg),
     };
 
-    let (budget, deadline) = compute_analyze_budget(&config, request.max_chars);
+    let (budget, deadline) = compute_checks_budget(&config, request.max_chars);
     let max_files = request.max_files.clamp(MIN_PACK_FILES, MAX_PACK_FILES);
     let from_deps = request
         .from_deps
@@ -312,7 +338,8 @@ pub async fn run_pack_context_request(
     let exclude_tests = request.exclude_tests;
     let include_rdeps = request.include_rdeps;
 
-    spawn_rayon(move || {
+    let observe = reads::enabled();
+    let result = spawn_rayon(move || {
         let result = collect_and_pack_files(CollectPackArgs {
             root: &root,
             target_dirs: &target_dirs,
@@ -332,10 +359,37 @@ pub async fn run_pack_context_request(
             workspace_engine,
             deadline,
         });
-        render_pack_context(&result, compress, budget).into_output()
+        let (output, offsets) = if analyze || observe {
+            wire::render(&result, &request, &validated_cwd, config, budget, analyze)
+        } else {
+            let (report, offsets) = format::render(&result, compress, budget, false);
+            (report.into_output(), offsets)
+        };
+        let bodies = if observe {
+            offsets
+                .into_iter()
+                .map(|block| {
+                    let file = &result.files[block.index];
+                    reads::Body {
+                        path: root.join(&file.rel_path),
+                        start: block.start,
+                        lines: block.lines,
+                        rendered: file.body.clone(),
+                        numbered: line_numbers,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (output, bodies)
     })
-    .await
-    .unwrap_or_else(|| ToolOutput::err("Internal error: pack_context worker panicked."))
+    .await;
+    let Some((output, bodies)) = result else {
+        return ToolOutput::err("Internal error: pack_context worker panicked.");
+    };
+    reads::stage(bodies);
+    output
 }
 
 pub async fn run_pack_context(

@@ -7,16 +7,14 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { NativeStdioMcpClient } from '../shell-blackbox/client.mjs'
 import { buildIsolatedEnv } from '../sandbox-env.mjs'
+import { loadToolManifest } from '../../scripts/hygiene/manifest.mjs'
 
 export const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..')
 export const executable = resolve(process.env.AGYRS_UNIFIED_BIN || join(root, 'target/release/agyrs.exe'))
 export const options = { timeout: 45_000 }
 export const original = 'original\n'
 export const edited = 'edited\n'
-export const FULL_TOOLS_ARG = [
-  '--tools',
-  'batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,rename_symbol,inspect,code_actions,trace,verify_delta,changes,exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill',
-]
+export const FULL_TOOLS_ARG = ['--tools', loadToolManifest(executable).allTools.join(',')]
 
 export async function connect(testContext, extraArgs = [], workspaceParent = tmpdir(), envOverrides = {}, clientName = 'unified-cross-engine') {
   const dir = mkdtempSync(join(workspaceParent, 'agyrs-unified-test-'))

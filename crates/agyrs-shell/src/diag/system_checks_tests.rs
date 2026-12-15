@@ -157,6 +157,47 @@ fn sanitizes_and_redacts_command_lines() {
 }
 
 #[tokio::test]
+async fn filters_all_listeners_by_pid_and_address_without_changing_legacy_shape() {
+    use std::net::TcpListener;
+
+    let first = TcpListener::bind("127.0.0.1:0").unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").unwrap();
+    let pid = std::process::id();
+    let diag = diagnose_filtered_port_listeners(
+        None,
+        ListenerFilter {
+            pid: Some(pid),
+            address: Some("127.0.0.1".parse().unwrap()),
+            process: None,
+        },
+        false,
+        CancellationToken::new(),
+    )
+    .await;
+    assert!(diag.ok, "{diag:?}");
+    assert_eq!(diag.port, None);
+    assert_eq!(diag.port_listeners.port, None);
+    let rows = &diag.port_listeners.listeners;
+    for listener in [&first, &second] {
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(rows.iter().filter(|row| row.port == port).count(), 1);
+    }
+    assert!(
+        rows.iter()
+            .all(|row| row.pid == pid && row.address == "127.0.0.1")
+    );
+    let encoded = serde_json::to_value(&diag).unwrap();
+    assert!(encoded.get("port").unwrap().is_null());
+    let old_shape: PortListenersDiagnosis<u16> = serde_json::from_value(serde_json::json!({
+        "ok": true, "port": 80, "excluded": null, "excluded_ranges": null,
+        "port_listeners": {"port":80,"available":true,"listeners":[]},
+        "server": serde_json::to_value(server_identity()).unwrap(), "error_code":null,"hint":null
+    }))
+    .unwrap();
+    assert_eq!(old_shape.port, 80);
+}
+
+#[tokio::test]
 async fn diagnoses_real_local_tcp_listener_with_current_pid() {
     use std::net::TcpListener;
 
@@ -195,7 +236,10 @@ async fn diagnoses_real_file_locks_for_open_and_missing_files() {
     use std::fs::OpenOptions;
     use std::io::Write;
 
-    let path = std::env::temp_dir().join(format!("agyrs-diag-lock-{}.tmp", uuid::Uuid::new_v4()));
+    let directory_path =
+        std::env::temp_dir().join(format!("agyrs-diag-lock-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory_path).unwrap();
+    let path = directory_path.join("locked.tmp");
     let mut file = OpenOptions::new()
         .create_new(true)
         .read(true)
@@ -206,13 +250,31 @@ async fn diagnoses_real_file_locks_for_open_and_missing_files() {
     file.flush().unwrap();
 
     let diag = diagnose_file_locks(&path, CancellationToken::new()).await;
+    let directory = diagnose_path_locks(&directory_path, Some(1), CancellationToken::new()).await;
     drop(file);
-    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&directory_path);
 
     assert!(diag.ok, "expected ok file lock diagnosis: {diag:?}");
     assert!(diag.error_code.is_none());
     assert!(diag.total.is_some());
     assert!(diag.owners.is_some());
+    assert!(directory.ok, "directory scan failed: {directory:?}");
+    let scan = directory.scan.as_ref().expect("directory scan coverage");
+    assert_eq!(scan.files, 1);
+    assert_eq!(scan.max_depth, 1);
+    assert!(!directory.truncated.unwrap());
+    assert!(
+        directory
+            .owners
+            .as_ref()
+            .unwrap()
+            .iter()
+            .any(|owner| owner.pid == std::process::id())
+    );
+    let mut old_json = serde_json::to_value(FileLocksDiagnosis::default()).unwrap();
+    old_json.as_object_mut().unwrap().remove("scan");
+    let old_result: FileLocksDiagnosis = serde_json::from_value(old_json).unwrap();
+    assert!(old_result.scan.is_none());
 
     let missing =
         std::env::temp_dir().join(format!("agyrs-diag-missing-{}.tmp", uuid::Uuid::new_v4()));

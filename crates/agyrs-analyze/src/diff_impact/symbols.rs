@@ -30,7 +30,7 @@ struct FlatAstSymbol {
     end_line: usize,
     sig_end_line: usize,
     exported: bool,
-    has_children: bool,
+    is_container: bool,
     signature: String,
 }
 
@@ -147,6 +147,7 @@ fn flatten_ast_symbols(
     lines: &[&str],
     lang: Option<FileLang>,
     parent_prefix: Option<&str>,
+    depth: usize,
     out: &mut Vec<FlatAstSymbol>,
 ) {
     for sym in symbols {
@@ -162,8 +163,13 @@ fn flatten_ast_symbols(
         let bare_name = extract_bare_name(&sym.name);
         let start_line = sym.start_line.max(1);
         let end_line = sym.end_line.max(start_line);
-        let (signature, sig_end_line) =
-            extract_signature_fingerprint_with_lang(lines, start_line, end_line, lang);
+        let yaml_key = lang == Some(FileLang::Yaml) && sym.kind == "key";
+        let (signature, sig_end_line) = if yaml_key {
+            // The AST isolates the key even for quoted colons and inline values.
+            (format!("{}:", sym.name), start_line)
+        } else {
+            extract_signature_fingerprint_with_lang(lines, start_line, end_line, lang)
+        };
         let has_children = !sym.children.is_empty();
 
         out.push(FlatAstSymbol {
@@ -175,7 +181,8 @@ fn flatten_ast_symbols(
             end_line,
             sig_end_line,
             exported: sym.exported,
-            has_children,
+            // Keep the original two-level YAML section summary alongside deeper keys.
+            is_container: has_children && !(yaml_key && depth == 1),
             signature,
         });
 
@@ -185,6 +192,7 @@ fn flatten_ast_symbols(
                 lines,
                 lang,
                 Some(qualified_name.as_str()),
+                depth + 1,
                 out,
             );
         }
@@ -201,7 +209,7 @@ fn extract_flat_symbols(
     let lang = detect_file_lang(path);
     let raw = ast_analyzer.extract_symbols_with_lines(path, &normalized, &lines);
     let mut flat = Vec::new();
-    flatten_ast_symbols(&raw, &lines, lang, None, &mut flat);
+    flatten_ast_symbols(&raw, &lines, lang, None, 0, &mut flat);
     flat
 }
 
@@ -286,7 +294,7 @@ pub(super) fn analyze_file_symbols(
             let touched_new =
                 overlaps_any(new_sym.start_line, new_sym.end_line, &pair.diff.new_ranges);
             if touched_old || touched_new {
-                let is_container = new_sym.has_children || old_sym.has_children;
+                let is_container = new_sym.is_container || old_sym.is_container;
                 if !is_container {
                     non_container_changed_new_spans.push((new_sym.start_line, new_sym.end_line));
                     non_container_changed_old_spans.push((old_sym.start_line, old_sym.end_line));
@@ -319,7 +327,7 @@ pub(super) fn analyze_file_symbols(
             let added = pair.diff.status == FileDiffStatus::Added
                 || overlaps_any(new_sym.start_line, new_sym.end_line, &pair.diff.new_ranges);
             if added {
-                if !new_sym.has_children {
+                if !new_sym.is_container {
                     non_container_changed_new_spans.push((new_sym.start_line, new_sym.end_line));
                 }
                 raw_changes.push((
@@ -338,7 +346,7 @@ pub(super) fn analyze_file_symbols(
             let removed = pair.diff.status == FileDiffStatus::Deleted
                 || overlaps_any(old_sym.start_line, old_sym.end_line, &pair.diff.old_ranges);
             if removed {
-                if !old_sym.has_children {
+                if !old_sym.is_container {
                     non_container_changed_old_spans.push((old_sym.start_line, old_sym.end_line));
                 }
                 raw_changes.push((

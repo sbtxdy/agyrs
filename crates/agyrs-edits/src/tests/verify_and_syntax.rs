@@ -49,7 +49,7 @@ async fn two_mb_noisy_verify_log_is_compacted_preserving_errors_and_exit_code() 
 
     // 2. End-to-end run_apply_edits with real verify command outputting >2 MiB and exiting 7
     fs::write(dir.path().join("big.log"), &noisy).expect("write big.log");
-    let verify_cmd = if cfg!(windows) && find_windows_git_bash().is_none() {
+    let verify_cmd = if find_windows_git_bash().is_none() {
         "type big.log && exit /b 7"
     } else {
         "cat big.log && exit 7"

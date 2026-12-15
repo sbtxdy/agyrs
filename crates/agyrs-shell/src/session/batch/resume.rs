@@ -3,7 +3,10 @@
 use super::{
     BatchRequest, BatchSlot, DagNodeOutput, DagScheduler, ExecutionService, PreparedBatchItem,
 };
+use crate::jobs::JobRecord;
+use crate::output::capture_verify_preview;
 use crate::session::batch_dag::DagTempDir;
+use crate::shared::limits::{FAILURE_TAIL_BYTES, OUTPUT_CAP_BYTES};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
@@ -47,7 +50,6 @@ fn settled(slot: &BatchSlot) -> Option<BatchSlot> {
         "job_id",
         "prior_job_id",
         "status",
-        "log_id",
         "exit_code",
         "error_code",
         "timed_out",
@@ -58,35 +60,99 @@ fn settled(slot: &BatchSlot) -> Option<BatchSlot> {
             value[key] = field.clone();
         }
     }
+    if super::is_batch_failure(&slot.value, slot.clean_success)
+        && let Some(diagnostic) = super::summarize_failure_row(&slot.value).diagnostic
+    {
+        value["verify_summary"] = json!(diagnostic);
+    }
     Some(BatchSlot {
         value,
         clean_success: slot.clean_success,
     })
 }
 
+/// Save diagnostics before screen fitting can trim the original streams.
+pub(super) fn snapshot(slots: &[BatchSlot]) -> Option<Vec<Option<BatchSlot>>> {
+    let pending = slots.iter().any(|slot| {
+        slot.value["status"] == "not_started"
+            && matches!(
+                slot.value["reason"].as_str(),
+                Some("waiting_upstream" | "finalizer_pending" | "deadline")
+            )
+    });
+    pending.then(|| slots.iter().map(settled).collect())
+}
+
+pub(super) fn check_log_ids(result: &mut Value, service: &ExecutionService, log_read: bool) {
+    let expired = |row: &Value| {
+        row["log_id"]
+            .as_str()
+            .is_some_and(|id| !log_read || service.jobs().get_log(id).is_none())
+    };
+    for key in ["results", "failure_summary"] {
+        let Some(rows) = result.get_mut(key).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for row in rows {
+            if expired(row) {
+                let map = row.as_object_mut().expect("batch row");
+                map.remove("log_id");
+                map.remove("read_hint");
+            }
+        }
+    }
+    if let Some(rows) = result
+        .get_mut("success_log_summary")
+        .and_then(Value::as_array_mut)
+    {
+        rows.retain(|row| !expired(row));
+        if rows.is_empty() {
+            result
+                .as_object_mut()
+                .expect("batch")
+                .remove("success_log_summary");
+        }
+    }
+}
+
+fn handoff_diagnostic(job: &JobRecord) -> Option<String> {
+    let stdout = job.handle.stdout();
+    let stderr = job.handle.stderr();
+    let _stdout_lease = stdout.lease_spill()?;
+    let _stderr_lease = stderr.lease_spill()?;
+    // Use the channels' original encodings and the same bounded head/tail decoder as verify.
+    let limits = (OUTPUT_CAP_BYTES, FAILURE_TAIL_BYTES);
+    let mut output = json!({});
+    if !job.handle.merge_stderr() {
+        output["stderr"] = Value::String(capture_verify_preview(stderr, limits, None).0);
+    }
+    output["stdout"] = Value::String(capture_verify_preview(stdout, limits, None).0);
+    super::summarize_failure_row(&output).diagnostic
+}
+
 impl PendingBatches {
     pub(super) fn save(
         &self,
         req: &BatchRequest,
-        slots: &[BatchSlot],
+        mut slots: Vec<Option<BatchSlot>>,
+        results: &Value,
         dag: Option<&DagScheduler>,
-    ) -> Option<String> {
-        if !slots.iter().any(|slot| {
-            slot.value["status"] == "not_started"
-                && matches!(
-                    slot.value["reason"].as_str(),
-                    Some("waiting_upstream" | "finalizer_pending" | "deadline")
-                )
-        }) {
-            return None;
+    ) -> String {
+        // Screen fitting can allocate log handles even for previously complete inline output.
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if let Some(slot) = slot
+                && let Some(id) = results[idx]["log_id"].as_str()
+            {
+                slot.value["log_id"] = json!(id);
+            }
         }
         let id = Uuid::new_v4().simple().to_string();
         let saved = SavedBatch {
             id: id.clone(),
             request: identity(req),
             previous: Previous {
-                slots: slots.iter().map(settled).collect(),
                 outputs: dag.map_or_else(|| vec![None; slots.len()], DagScheduler::resume_outputs),
+                slots,
             },
             spill: dag.map(DagScheduler::spill_guard),
         };
@@ -97,7 +163,7 @@ impl PendingBatches {
             drop(batches);
             drop(expired);
         }
-        Some(id)
+        id
     }
 
     pub(super) async fn take(
@@ -168,11 +234,7 @@ impl PendingBatches {
         for (idx, job) in jobs {
             let state = job.state_snapshot();
             let slot = previous.slots[idx].as_mut().expect("handed off slot");
-            slot.clean_success = state.exit_code == Some(0)
-                && state.error_code.is_none()
-                && !state.timed_out
-                && state.killed_by.is_none()
-                && !state.kill_failed;
+            slot.clean_success = state.is_clean_success();
             slot.value
                 .as_object_mut()
                 .expect("batch row")
@@ -191,6 +253,24 @@ impl PendingBatches {
             }
             if state.killed_by.is_some() {
                 slot.value["killed_by"] = json!(state.killed_by);
+            }
+            if !slot.clean_success {
+                if super::can_read_logs(service)
+                    && let Some(id) = job.failure_log_id(&state)
+                {
+                    slot.value["log_id"] = json!(id);
+                }
+                let diagnostic = tokio::task::spawn_blocking(move || handoff_diagnostic(&job))
+                    .await
+                    .unwrap_or_else(|err| {
+                        let hint = format!("Failed to read job output: {err}");
+                        super::summarize_failure_row(&json!({"hint": hint})).diagnostic
+                    });
+                if let Some(text) = diagnostic.or_else(|| {
+                    super::summarize_failure_row(&json!({"hint": state.hint})).diagnostic
+                }) {
+                    slot.value["verify_summary"] = Value::String(text);
+                }
             }
         }
         Ok(Some(previous))

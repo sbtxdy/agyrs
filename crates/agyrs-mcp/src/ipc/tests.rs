@@ -2162,6 +2162,30 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
     let args = json!({"edits": [{"path": "src/lib.rs", "create": "updated"}]});
     crate::lsp_rename::notify_after_apply(&root, &args, &applied, false, None).await;
     crate::lsp_rename::notify_after_apply(&root, &args, &applied, true, None).await;
+    // Replaying a cached preview must invalidate the same peer as an explicit edit.
+    let tool = crate::tools::register_tools_with_mode(None, false, None)
+        .into_iter()
+        .find(|tool| tool.name == "apply_edits")
+        .expect("apply tool");
+    let apply = |payload: serde_json::Value| {
+        (tool.handler)(
+            payload.as_object().unwrap().clone(),
+            Some(root.clone()),
+            crate::protocol::ToolCallOverrides {
+                notify_peer: true,
+                ..Default::default()
+            },
+        )
+    };
+    let preview = apply(json!({"dry_run":true,"session_id":"peer-replay",
+        "edits":[{"path":"replay.txt","create":"new"}]}))
+    .await;
+    assert!(!preview.is_error, "{}", preview.text);
+    let plan_id = preview.structured_content.expect("preview")["plan_id"].clone();
+    assert!(plan_id.is_string());
+    let commit = apply(json!({"plan_id":plan_id,"session_id":"peer-replay"})).await;
+    assert!(!commit.is_error, "{}", commit.text);
+    assert_eq!(fs::read(root.join("replay.txt")).unwrap(), b"new");
     let mut rollback = agyrs_core::ToolOutput {
         structured_content: Some(json!({"changed_paths": [root.join("before.rs")]})),
         ..agyrs_core::ToolOutput::ok("rolled back")
@@ -2176,11 +2200,12 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
     assert_eq!(local_frames.lock().len(), local_count);
     let frames = frames.lock();
     if matches!(mode.as_str(), "agyrs" | "agyrs-codex") {
-        assert_eq!(frames.len(), 3);
+        assert_eq!(frames.len(), 4);
         let applied_paths: Vec<PathBuf> =
             serde_json::from_value(frames[1]["paths"].clone()).unwrap();
         assert_eq!(applied_paths, [root.join("src/lib.rs")]);
-        assert_eq!(frames[2]["paths"], json!([root.join("before.rs")]));
+        assert_eq!(frames[2]["paths"], json!([root.join("replay.txt")]));
+        assert_eq!(frames[3]["paths"], json!([root.join("before.rs")]));
         assert_eq!(frames[0]["op"], INVALIDATE_PATHS_OP);
         assert_eq!(frames[0]["paths"], json!(changed));
         assert_eq!(frames[0]["cwd"], json!(root));

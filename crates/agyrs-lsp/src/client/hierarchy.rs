@@ -261,7 +261,7 @@ mod tests {
             assert!(!parsed.partial);
             assert_eq!(parsed.targets.len(), 1);
             assert_eq!(parsed.targets[0].path, canon_app);
-        } else if cfg!(windows) {
+        } else {
             panic!("expected Windows drive URI: {app_uri}");
         }
 

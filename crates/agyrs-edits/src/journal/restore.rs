@@ -20,7 +20,8 @@ use crate::types::{
     CasMetadata, DiskSnapshot, MAX_EDIT_FILE_BYTES, MoveDestination, PlanOp, PlannedWrite,
 };
 use agyrs_core::ToolRuntimeConfig;
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -329,6 +330,101 @@ fn append_conflict_diff(
     Ok(())
 }
 
+#[derive(Default)]
+struct PreviewEntry<'a> {
+    current: Option<(&'a Path, Cow<'a, [u8]>)>,
+    restored: Option<(&'a Path, Cow<'a, [u8]>)>,
+}
+
+fn entry_bytes<'a>(bytes: &'a [u8], link: Option<&Path>) -> Cow<'a, [u8]> {
+    match link {
+        Some(target) => Cow::Owned(format!("symlink -> {}\n", target.display()).into_bytes()),
+        None => Cow::Borrowed(bytes),
+    }
+}
+
+// Compare the exact CAS snapshots to the final state per path. A rename can
+// overwrite an external file or reuse a path vacated by a different plan.
+fn preview_path_key(path: &Path) -> PathBuf {
+    PathBuf::from(normalize_path_key(path))
+}
+
+fn append_force_preview(
+    out: &mut String,
+    plans: &[PlannedWrite],
+    remove_dirs: &[PathBuf],
+    restore_dirs: &[PathBuf],
+    max_bytes: usize,
+) {
+    let mut entries = BTreeMap::<PathBuf, PreviewEntry>::new();
+    for plan in plans {
+        let source = &plan.write_target_path;
+        let target = plan.effective_path();
+        let destination = plan
+            .destination_snapshot()
+            .map(|snapshot| (target, snapshot));
+        for (path, snapshot) in std::iter::once((source.as_path(), &plan.source)).chain(destination)
+        {
+            if snapshot.existed() {
+                let bytes = entry_bytes(
+                    snapshot.bytes().unwrap_or_default(),
+                    snapshot.symlink_target(),
+                );
+                entries.entry(preview_path_key(path)).or_default().current = Some((path, bytes));
+            }
+        }
+        if !matches!(&plan.op, &PlanOp::Delete) {
+            let bytes = entry_bytes(&plan.new_bytes, plan.restore_link.as_deref());
+            entries
+                .entry(preview_path_key(target))
+                .or_default()
+                .restored = Some((target, bytes));
+        }
+    }
+    for path in remove_dirs {
+        entries.entry(preview_path_key(path)).or_default().current =
+            Some((path, Cow::Borrowed(b"(directory)\n")));
+    }
+    for path in restore_dirs {
+        entries.entry(preview_path_key(path)).or_default().restored =
+            Some((path, Cow::Borrowed(b"(directory)\n")));
+    }
+    out.push_str("\nCurrent disk -> restore target:");
+    for entry in entries.into_values() {
+        let remaining = max_bytes.saturating_sub(out.len());
+        if remaining < 80 {
+            out.push_str("\n...");
+            break;
+        }
+        let (path, old, new): (&Path, &[u8], &[u8]) = match (&entry.current, &entry.restored) {
+            (Some((from, old)), Some((to, new))) => {
+                if from != to {
+                    out.push_str(&format!("\n{} -> {}", from.display(), to.display()));
+                }
+                (to, old, new)
+            }
+            (Some((from, old)), None) if old.is_empty() => {
+                out.push_str(&format!("\n{}: empty file -> absent", from.display()));
+                continue;
+            }
+            (None, Some((to, new))) if new.is_empty() => {
+                out.push_str(&format!("\n{}: absent -> empty file", to.display()));
+                continue;
+            }
+            (Some((from, old)), None) => (from, old, &[]),
+            (None, Some((to, new))) => (to, &[], new),
+            (None, None) => continue,
+        };
+        let diff = preview(old, new, path, remaining);
+        out.push('\n');
+        if diff.is_empty() {
+            out.push_str(&format!("{}: changed file entry", path.display()));
+        } else {
+            out.push_str(diff.trim_end_matches('\n'));
+        }
+    }
+}
+
 pub(super) const STALE_PLAN: &str =
     "Stale rollback plan_rev. Obtain a fresh dry_run before retrying.";
 
@@ -359,7 +455,7 @@ pub(super) fn execute_rollback_snapshot(
     for c in changes {
         refs.extend([c.before_path.as_path(), c.after_path.as_path()]);
     }
-    let _locks = acquire_for_paths_with_timeout(&refs, DEFAULT_LOCK_TIMEOUT)?;
+    let file_locks = acquire_for_paths_with_timeout(&refs, DEFAULT_LOCK_TIMEOUT)?;
     let readonly = collect_read_only_dir_boundaries(norm_root, &[]);
     let writable_roots = (!allow_outside_cwd)
         .then(|| collect_writable_roots((norm_root, canon_root), extra_writable_dirs))
@@ -621,24 +717,38 @@ pub(super) fn execute_rollback_snapshot(
         .chain(restore_dirs.iter().map(PathBuf::as_path))
         .collect();
     let count = paths.len();
-    let paths = paths
-        .into_iter()
-        .map(|p| p.display().to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let paths_text = || {
+        paths
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     if dry {
-        let header = match range {
+        drop(file_locks);
+        let mut message = match range {
             Some(r) => format!(
                 "Would restore {count} path(s) — Would roll back {}:",
                 r.format_clause()
             ),
             None => format!("Would restore {count} path(s):"),
         };
-        return Ok(RollbackExecOutcome::DryRun(
-            format!("{header}\n{paths}"),
-            rev,
-        ));
+        if force {
+            // Each diff names its path. A separate list can exhaust the entire preview budget.
+            append_force_preview(
+                &mut message,
+                &plans,
+                &remove_dirs,
+                &restore_dirs,
+                cfg.inline_max_bytes,
+            );
+        } else {
+            message.push('\n');
+            message.push_str(&paths_text());
+        }
+        return Ok(RollbackExecOutcome::DryRun(message, rev));
     }
+    let paths = paths_text();
     let affected: BTreeSet<_> = plans
         .iter()
         .flat_map(|p| std::iter::once(p.write_target_path.as_path()).chain(p.rename_target_path()))

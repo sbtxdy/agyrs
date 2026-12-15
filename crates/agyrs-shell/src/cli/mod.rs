@@ -378,8 +378,9 @@ mod tests {
                     port,
                     check_excluded,
                     json,
+                    ..
                 })) => {
-                    assert_eq!(port, "8080");
+                    assert_eq!(port.as_deref(), Some("8080"));
                     assert!(check_excluded);
                     assert!(json);
                 }
@@ -391,12 +392,48 @@ mod tests {
         for cmd in ["file-locks", "file_locks"] {
             let parsed = parse(&[cmd, r"D:\temp\demo.lock", "--json"]).unwrap();
             match parsed.command {
-                Some(CliCommand::FileLocks(FileLocksArgs { path, json })) => {
+                Some(CliCommand::FileLocks(FileLocksArgs {
+                    path,
+                    json,
+                    max_depth,
+                })) => {
+                    assert_eq!(max_depth, 1);
                     assert_eq!(path, r"D:\temp\demo.lock");
                     assert!(json);
                 }
                 other => panic!("unexpected for {cmd}: {other:?}"),
             }
+        }
+
+        for cmd in ["port-listeners", "port_listeners"] {
+            let parsed = parse(&[
+                cmd,
+                "--all",
+                "--pid",
+                "42",
+                "--address",
+                "::1",
+                "--filter",
+                "node",
+            ])
+            .unwrap();
+            let Some(CliCommand::PortListeners(args)) = parsed.command else {
+                panic!("expected listeners")
+            };
+            assert!(args.all && args.port.is_none());
+            assert_eq!(args.pid, Some(42));
+            assert_eq!(args.process.as_deref(), Some("node"));
+            assert_eq!(args.address, Some(std::net::Ipv6Addr::LOCALHOST.into()));
+            assert!(parse(&[cmd]).is_err());
+            assert!(parse(&[cmd, "80", "--all"]).is_err());
+            assert!(parse(&[cmd, "--all", "--check-excluded"]).is_err());
+            assert!(parse(&[cmd, "--all", "--pid", "0"]).is_err());
+            assert!(parse(&[cmd, "80", "--address", "invalid"]).is_err());
+        }
+        for cmd in ["file-locks", "file_locks"] {
+            assert!(parse(&[cmd, r"D:\temp", "--max-depth", "0"]).is_ok());
+            assert!(parse(&[cmd, r"D:\temp", "--depth", "8"]).is_ok());
+            assert!(parse(&[cmd, r"D:\temp", "--max-depth", "9"]).is_err());
         }
 
         // audit clean & audit query

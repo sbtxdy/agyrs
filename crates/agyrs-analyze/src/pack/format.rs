@@ -18,7 +18,7 @@ struct TreeNode {
     file_info: Option<String>,
 }
 
-fn insert_tree_path(root: &mut TreeNode, file: &PackedFile) {
+fn insert_tree_path(root: &mut TreeNode, file: &PackedFile, status: &str) {
     let parts: Vec<&str> = file.rel_path.split('/').collect();
     let mut cur = root;
     for (idx, part) in parts.iter().enumerate() {
@@ -28,8 +28,7 @@ fn insert_tree_path(root: &mut TreeNode, file: &PackedFile) {
                 PackOrigin::Seed => "seed".to_string(),
                 PackOrigin::Dep(h) => format!("dep:{h}"),
             };
-            let skel = if file.skeletonized { ", skel" } else { "" };
-            cur.file_info = Some(format!("({role}{skel}, ~{} tok)", file.tokens_est));
+            cur.file_info = Some(format!("[{status}] ({role})"));
         }
     }
 }
@@ -61,10 +60,10 @@ fn render_tree_recursive(node: &TreeNode, prefix: &str, lines: &mut Vec<String>,
     }
 }
 
-fn render_ascii_tree(files: &[PackedFile]) -> String {
+fn render_ascii_tree(files: &[PackedFile], statuses: &[&str]) -> String {
     let mut root = TreeNode::default();
-    for f in files {
-        insert_tree_path(&mut root, f);
+    for (file, status) in files.iter().zip(statuses) {
+        insert_tree_path(&mut root, file, status);
     }
     let mut lines = Vec::new();
     render_tree_recursive(&root, "", &mut lines, MAX_TREE_LINES);
@@ -163,14 +162,47 @@ fn try_truncated_first_file_block(
             high = mid;
         }
     }
-    best
+    if best.is_some() {
+        return best;
+    }
+    // A single long line (minified code, generated data) can exceed the whole
+    // budget. Keep the primary file visible even when no complete row fits.
+    let probe =
+        format_file_block_override(file, marker, 1, estimate_tokens(available.bytes), tag_extra);
+    let room = available.sub(&probe);
+    let head = agyrs_core::budget::slice_utf8_bytes(src_body, room.bytes);
+    let head = agyrs_core::budget::slice_safe_chars(head, room.chars);
+    if head.trim().is_empty() {
+        return None;
+    }
+    let body = format!("{head}{marker}");
+    let block = format_file_block_override(file, &body, 1, estimate_tokens(body.len()), tag_extra);
+    available.fits(&block).then_some((block, 1, body.len()))
 }
 
+#[cfg(test)]
 pub(crate) fn render_pack_context(
     result: &CollectResult,
     compress: PackCompressMode,
     budget: DualBudget,
 ) -> Report {
+    render(result, compress, budget, false).0
+}
+
+/// Only source rows can be observed, even when the next line in the file
+/// happens to match a truncation notice or a closing fence.
+pub(super) struct SourceBlock {
+    pub index: usize,
+    pub start: usize,
+    pub lines: usize,
+}
+
+pub(super) fn render(
+    result: &CollectResult,
+    compress: PackCompressMode,
+    budget: DualBudget,
+    tree_last: bool,
+) -> (Report, Vec<SourceBlock>) {
     let mut flags = Vec::new();
     let mut coverage = Coverage::default();
     if let Some(scanned) = result.graph_scanned_files {
@@ -209,15 +241,23 @@ pub(crate) fn render_pack_context(
         let mut empty_out = make_header(0, 0, 0);
         empty_out.push_str(&format_skipped_section(&result.skipped));
         empty_out.push_str("\nNo packable files matched.");
-        return Report::bounded(empty_out, budget, coverage);
+        return (Report::bounded(empty_out, budget, coverage), Vec::new());
     }
 
     let all_lines: usize = result.files.iter().map(|f| f.lines).sum();
     let all_bytes: usize = result.files.iter().map(|f| f.bytes).sum();
     let probe_header = make_header(result.files.len(), all_lines, all_bytes);
     let probe_header_chars = probe_header.chars().count();
-    let body_reserve = if result.files.is_empty() {
-        0
+    let first = &result.files[0];
+    let first_block = format_file_block(first);
+    let first_footer = if result.files.len() > 1 {
+        omission_footer(result.files.len() - 1, compress)
+    } else {
+        String::new()
+    };
+    let primary_fits = budget.fits_joined(&probe_header, &first_block, &first_footer);
+    let body_reserve = if primary_fits {
+        MIN_BODY_RESERVE.max(first_block.len() + first_footer.len())
     } else {
         MIN_BODY_RESERVE
     };
@@ -233,7 +273,9 @@ pub(crate) fn render_pack_context(
     );
 
     let mut prefix = String::with_capacity(probe_header.len() + 512);
-    let tree = render_ascii_tree(&result.files);
+    // Reserve the longest label before packing; render actual outcomes below.
+    let mut statuses = vec!["skeleton"; result.files.len()];
+    let tree = render_ascii_tree(&result.files, &statuses);
     let tree_block = format!("\nTree:\n```text\n{tree}\n```\n");
     if tree_block.len() <= tree_max_bytes
         && tree_block.chars().count() <= tree_max_chars
@@ -265,8 +307,7 @@ pub(crate) fn render_pack_context(
     if !skipped_sec.is_empty() && budget.fits_joined(&probe_header, &prefix, &skipped_sec) {
         let rem_after_skipped = budget.sub(&probe_header).sub(&prefix).sub(&skipped_sec);
         if result.files.is_empty()
-            || (rem_after_skipped.bytes >= MIN_BODY_RESERVE
-                && rem_after_skipped.chars >= MIN_BODY_RESERVE)
+            || (rem_after_skipped.bytes >= body_reserve && rem_after_skipped.chars >= body_reserve)
         {
             prefix.push_str(&skipped_sec);
         }
@@ -279,7 +320,9 @@ pub(crate) fn render_pack_context(
     let mut rendered_lines = 0usize;
     let mut rendered_bytes = 0usize;
 
-    for file in &result.files {
+    let mut offsets = Vec::new();
+    statuses.fill("omitted");
+    for (index, file) in result.files.iter().enumerate() {
         let rem = total_files.saturating_sub(rendered + 1);
         let reserve = if rem > 0 {
             omission_footer(rem, compress)
@@ -289,6 +332,16 @@ pub(crate) fn render_pack_context(
 
         let full_block = format_file_block(file);
         if remaining.fits_joined(&full_block, &reserve, "") {
+            if file.skeletonized {
+                statuses[index] = "skeleton";
+            } else {
+                statuses[index] = "full";
+                offsets.push(SourceBlock {
+                    index,
+                    start: body.len() + full_block.len() - file.body.len() - "\n```\n".len(),
+                    lines: file.lines,
+                });
+            }
             remaining = remaining.sub(&full_block);
             body.push_str(&full_block);
             rendered += 1;
@@ -314,6 +367,7 @@ pub(crate) fn render_pack_context(
                 ", skeleton (budget fallback)",
             );
             if remaining.fits_joined(&skel_block, &reserve, "") {
+                statuses[index] = "skeleton";
                 coverage.omit("skeleton_fallback");
                 remaining = remaining.sub(&skel_block);
                 body.push_str(&skel_block);
@@ -328,6 +382,16 @@ pub(crate) fn render_pack_context(
             && let Some((trunc_block, trunc_lines, trunc_bytes)) =
                 try_truncated_first_file_block(file, &probe_header, &prefix, &reserve, budget)
         {
+            if file.skeletonized || file.fallback_skeleton.is_some() {
+                statuses[index] = "skeleton";
+            } else {
+                statuses[index] = "partial";
+                offsets.push(SourceBlock {
+                    index,
+                    start: body.len() + trunc_block.len() - trunc_bytes - "\n```\n".len(),
+                    lines: trunc_lines,
+                });
+            }
             coverage.omit("output_budget");
             remaining = remaining.sub(&trunc_block);
             body.push_str(&trunc_block);
@@ -337,14 +401,31 @@ pub(crate) fn render_pack_context(
             continue;
         }
 
-        if remaining.bytes < 80 || remaining.chars < 80 {
+        if rendered == 0 || remaining.bytes < 80 || remaining.chars < 80 {
             break;
         }
     }
 
     let mut out = make_header(rendered, rendered_lines, rendered_bytes);
-    out.push_str(&prefix);
+    if prefix.starts_with(&tree_block) {
+        let final_tree = render_ascii_tree(&result.files, &statuses);
+        prefix.replace_range(
+            ..tree_block.len(),
+            &format!("\nTree:\n```text\n{final_tree}\n```\n"),
+        );
+    }
+    // A spill preview is a verbatim prefix. Put the tree after the blocks so
+    // that a visible [full] entry always follows its entire source on a page.
+    if !tree_last {
+        out.push_str(&prefix);
+    }
+    for block in &mut offsets {
+        block.start += out.len();
+    }
     out.push_str(&body);
+    if tree_last {
+        out.push_str(&prefix);
+    }
 
     let omitted = total_files.saturating_sub(rendered);
     if omitted > 0 {
@@ -355,5 +436,5 @@ pub(crate) fn render_pack_context(
         }
     }
 
-    Report::bounded(out, budget, coverage)
+    (Report::bounded(out, budget, coverage), offsets)
 }

@@ -1,3 +1,2 @@
-# agyrs-mcp/build.rs injects AGYRS_BUILD_GIT_DIRTY via `git status --porcelain`,
-# which mbx's build-script execution cache does not key on working-tree dirtiness.
-build_script_execution = false
+# agyrs-build-info declares both snapshot inputs and forces a rerun for live Git probes.
+build_script_execution = true

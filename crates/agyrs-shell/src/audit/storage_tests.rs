@@ -9,41 +9,42 @@ fn temp_audit_dir(tag: &str) -> PathBuf {
 #[test]
 fn resolves_audit_dir_fallback_order() {
     let tmp = PathBuf::from(r"C:\Temp");
-    assert_eq!(
-        audit_dir_from(
-            |k| match k {
-                "LOCALAPPDATA" => Some(r"C:\Users\demo\AppData\Local"),
-                "XDG_STATE_HOME" => Some("/state"),
-                _ => None,
+    for (local, base) in [
+        (
+            Some(r" C:\Users\demo\AppData\Local "),
+            r"C:\Users\demo\AppData\Local",
+        ),
+        (Some("   "), r"C:\Temp"),
+        (None, r"C:\Temp"),
+    ] {
+        let dir = audit_dir_from(
+            |key| {
+                assert_eq!(key, "LOCALAPPDATA");
+                local
             },
             tmp.clone(),
-        ),
-        PathBuf::from(r"C:\Users\demo\AppData\Local").join("agyrs-shell")
-    );
+        );
+        assert_eq!(dir, PathBuf::from(base).join("agyrs-shell"));
+    }
+}
+
+#[test]
+fn audit_timestamps_keep_three_utc_fraction_digits_and_preserve_existing_values() {
+    let line = format_audit_line(AuditRecord::default()).expect("stamp missing timestamp");
+    let stored: AuditRecord = serde_json::from_str(&line).expect("audit record");
+    for ts in [AuditRecord::now_utc().ts, stored.ts] {
+        let parsed = ts.parse::<Timestamp>().expect("UTC timestamp");
+        assert_eq!(ts, format!("{parsed:.3}"));
+        assert_eq!(ts.len(), "2026-10-01T00:00:00.000Z".len());
+    }
+    let record = AuditRecord {
+        ts: "2026-10-01T09:00:00.123456789+08:00".to_owned(),
+        ..AuditRecord::default()
+    };
+    let line = format_audit_line(record.clone()).expect("serialize existing timestamp");
     assert_eq!(
-        audit_dir_from(
-            |k| match k {
-                "XDG_STATE_HOME" => Some(r"D:\state"),
-                _ => None,
-            },
-            tmp.clone(),
-        ),
-        PathBuf::from(r"D:\state").join("agyrs-shell")
-    );
-    assert_eq!(
-        audit_dir_from(
-            |k| match k {
-                "LOCALAPPDATA" => Some("   "),
-                "XDG_STATE_HOME" => Some(r"D:\state"),
-                _ => None,
-            },
-            tmp.clone(),
-        ),
-        PathBuf::from(r"D:\state").join("agyrs-shell")
-    );
-    assert_eq!(
-        audit_dir_from(|_| None, tmp),
-        PathBuf::from(r"C:\Temp").join("agyrs-shell")
+        serde_json::from_str::<AuditRecord>(&line).expect("audit record"),
+        record
     );
 }
 

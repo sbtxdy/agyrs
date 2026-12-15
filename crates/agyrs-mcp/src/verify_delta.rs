@@ -109,6 +109,13 @@ pub(crate) async fn run(args: Value, cwd: &Path, session: Option<&str>) -> ToolO
     if let Some(error) = report.selector_error {
         text.push_str(&format!(" selector_error:{error}"));
     }
+    text.push_str(&format!(" flaky:{}", report.flaky));
+    if !report.error_labels.is_empty() {
+        text.push_str(&format!(
+            " error_labels:[{}]",
+            report.error_labels.join(",")
+        ));
+    }
     ToolOutput {
         text,
         is_error: false,
@@ -162,6 +169,154 @@ mod tests {
                 output.text
             );
         }
+    }
+
+    #[tokio::test]
+    async fn run_preserves_redacted_labels_from_mixed_runners() {
+        if !crate::isolated_plugin_data::in_child() {
+            return;
+        }
+        crate::edit_services::ensure_verify_delta_snapshot_provider();
+        let workspace = std::env::temp_dir().join("mixed-runners");
+        std::fs::create_dir(&workspace).expect("create workspace");
+        let session = "mixed-runners";
+        let executed = agyrs_verify::prepare_executed_verify(
+            "check",
+            agyrs_core::process::ExecOutput {
+                stdout: concat!(
+                    "× /private/app.ts:1:2 lint/suspicious/noDebugger secret_token\n",
+                    "8:5 error secret_token no-undef\n",
+                    "/private/app.py:1:2: F401 secret_token\n",
+                )
+                .into(),
+                stderr: "[-] secret_token\nFailed /private/app.dll secret_token".into(),
+                exit_code: Some(1),
+                timed_out: false,
+                error: None,
+            },
+            0,
+            4096,
+        );
+        let observation = agyrs_verify::delta::observe(&executed, false);
+        let labels = observation.error_labels.clone();
+        let expected = [
+            "biome:lint/suspicious/noDebugger",
+            "eslint:no-undef",
+            "lint:f401",
+            "pester:error",
+            "dotnet-test:error",
+        ];
+        assert_eq!(labels.len(), expected.len());
+        for (label, rule) in labels.iter().zip(expected) {
+            assert_eq!(label.split_once(" #").expect("label digest").0, rule);
+        }
+        agyrs_edits::verify_delta::Recording::begin(
+            &workspace,
+            Some(session),
+            "check",
+            "bash",
+            &workspace,
+        )
+        .await
+        .expect("begin verification")
+        .finish(observation)
+        .await
+        .expect("finish verification");
+        let output = run(json!({}), &workspace, Some(session)).await;
+        assert!(!output.is_error, "{}", output.text);
+        let report = output.structured_content.expect("structured report");
+        assert_eq!(report["state"], "first_run");
+        assert_eq!(report["error_labels"], json!(labels));
+        let expected_text = format!("error_labels:[{}]", labels.join(","));
+        assert!(output.text.ends_with(&expected_text), "{}", output.text);
+        for sensitive in ["private", "secret_token"] {
+            assert!(!output.text.contains(sensitive));
+            assert!(!report.to_string().contains(sensitive));
+        }
+    }
+
+    #[tokio::test]
+    async fn run_reports_flakiness_and_only_five_sanitized_labels() {
+        if !crate::isolated_plugin_data::in_child() {
+            return;
+        }
+        crate::edit_services::ensure_verify_delta_snapshot_provider();
+        let workspace = std::env::temp_dir().join(format!(
+            "agyrs-verify-delta-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&workspace).expect("create workspace");
+        let session = "verify-delta-labels";
+        let root = workspace.clone();
+        let record = |status: &'static str,
+                      fingerprints: std::collections::BTreeSet<String>,
+                      error_labels: Vec<String>| {
+            let root = root.clone();
+            async move {
+                let run = agyrs_edits::verify_delta::Recording::begin(
+                    &root,
+                    Some(session),
+                    "check",
+                    "bash",
+                    &root,
+                )
+                .await
+                .expect("begin verification");
+                let id = run.id().to_owned();
+                run.finish(agyrs_verify::delta::Observation {
+                    fingerprints,
+                    status,
+                    tests: "ran",
+                    test_count: (status == "passed").then_some(1),
+                    error_labels,
+                })
+                .await
+                .expect("finish verification");
+                id
+            }
+        };
+        record("passed", std::collections::BTreeSet::new(), Vec::new()).await;
+        let labels = (0..7)
+            .map(|index| format!("lint:no-undef #{index:012x}"))
+            .chain(std::iter::once(
+                r"C:\Users\person\private.rs:1: secret".to_owned(),
+            ))
+            .collect::<Vec<_>>();
+        let current = record(
+            "failed",
+            [agyrs_core::rev::sha256_hex(b"failed")].into(),
+            labels,
+        )
+        .await;
+        let output = run(
+            serde_json::json!({"session_id": session, "current_id": current}),
+            &workspace,
+            None,
+        )
+        .await;
+        assert!(!output.is_error, "{}", output.text);
+        assert!(output.text.contains("flaky:true"), "{}", output.text);
+        assert!(
+            output.text.contains(
+                "error_labels:[lint:no-undef #000000000000,lint:no-undef #000000000001,lint:no-undef #000000000002,lint:no-undef #000000000003,lint:no-undef #000000000004]"
+            ),
+            "{}",
+            output.text
+        );
+        assert!(!output.text.contains("#000000000005"), "{}", output.text);
+        assert!(!output.text.contains("private.rs"), "{}", output.text);
+        let report = output.structured_content.expect("structured report");
+        assert_eq!(report["flaky"], true);
+        let labels = report["error_labels"].as_array().expect("labels");
+        assert_eq!(labels.len(), 5);
+        assert_eq!(labels[0], "lint:no-undef #000000000000");
+        assert_eq!(labels[4], "lint:no-undef #000000000004");
+        assert!(!report.to_string().contains("private.rs"));
+        std::fs::remove_dir_all(workspace).expect("remove workspace");
     }
 
     #[tokio::test]

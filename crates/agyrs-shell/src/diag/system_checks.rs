@@ -9,7 +9,8 @@ use crate::shared::error_code::ErrorCode;
 use crate::shared::preview::clip_utf16;
 use crate::shared::win_path::collapse_windows_path;
 use crate::win32::{
-    CREATE_NO_WINDOW, FILE_LOCK_QUERY_TIMEOUT, enumerate_tcp_listeners, query_file_locks,
+    CREATE_NO_WINDOW, FILE_LOCK_QUERY_TIMEOUT, enumerate_tcp_listeners_filtered, query_file_locks,
+    query_path_locks,
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -60,9 +61,9 @@ pub const fn host_error_hint(code: ErrorCode) -> Option<&'static str> {
         ErrorCode::ProgramNotFound => Some(
             "Check the name and the selected shell. For an executable, verify its installation directory is on PATH.",
         ),
-        ErrorCode::FileLockQueryFailed => {
-            Some("Check that this file exists and is accessible to Windows Restart Manager.")
-        }
+        ErrorCode::FileLockQueryFailed => Some(
+            "Check that the path exists and its files are accessible to Windows Restart Manager.",
+        ),
         _ => None,
     }
 }
@@ -106,7 +107,9 @@ fn normalize_windows_file_path(raw: &str) -> PathBuf {
 /// The error message names `field`.
 pub fn check_file_lock_path(path: &str, field: &str) -> Result<PathBuf, String> {
     if path.is_empty() || has_c0_control(path) || !WIN_ABS_PATH_RE.is_match(path) {
-        return Err(format!("{field} expects an absolute Windows file path."));
+        return Err(format!(
+            "{field} expects an absolute Windows file or directory path."
+        ));
     }
     Ok(normalize_windows_file_path(path))
 }
@@ -137,8 +140,8 @@ pub struct PortListenerEntry {
 
 /// Listener table wrapper returned inside [`PortListenersDiagnosis`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PortListenersTable {
-    pub port: u16,
+pub struct PortListenersTable<P = u16> {
+    pub port: P,
     pub available: bool,
     pub listeners: Vec<PortListenerEntry>,
 }
@@ -162,25 +165,25 @@ pub struct ExcludedPortFamily {
 
 /// Complete structured result of [`diagnose_port_listeners`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PortListenersDiagnosis {
+pub struct PortListenersDiagnosis<P = u16> {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_code: Option<ErrorCode>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hint: Option<String>,
-    pub port: u16,
+    pub port: P,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excluded: Option<Option<bool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excluded_ranges: Option<Vec<ExcludedPortFamily>>,
-    pub port_listeners: PortListenersTable,
+    pub port_listeners: PortListenersTable<P>,
     pub server: ServerIdentity,
     #[serde(skip)]
     pub report: String,
 }
 
-impl PortListenersDiagnosis {
-    fn cancelled(port: u16) -> Self {
+impl<P: Copy> PortListenersDiagnosis<P> {
+    fn cancelled(port: P) -> Self {
         Self {
             ok: false,
             error_code: Some(ErrorCode::Cancelled),
@@ -207,6 +210,17 @@ pub struct FileLockOwnerEntry {
     pub command_line: Option<String>,
 }
 
+/// Directory coverage. The owner list covers the union of all scanned files.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DirectoryLockScan {
+    pub max_depth: u8,
+    pub files: usize,
+    pub entries: usize,
+    pub skipped: usize,
+    pub depth_limited: usize,
+    pub limit_reached: bool,
+}
+
 /// Complete structured result of [`diagnose_file_locks`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileLocksDiagnosis {
@@ -222,6 +236,8 @@ pub struct FileLocksDiagnosis {
     pub truncated: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owners: Option<Vec<FileLockOwnerEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan: Option<DirectoryLockScan>,
     pub server: ServerIdentity,
     #[serde(skip)]
     pub report: String,
@@ -274,30 +290,55 @@ pub fn parse_netsh_excluded_ranges(output: &str, port: u16) -> Option<Vec<Exclud
     saw_separator.then_some(ranges)
 }
 
+#[derive(Default)]
+pub(crate) struct ListenerFilter {
+    pub pid: Option<u32>,
+    pub address: Option<std::net::IpAddr>,
+    pub process: Option<String>,
+}
+
 async fn query_tcp_listeners(
-    port: u16,
+    port: Option<u16>,
+    filter: ListenerFilter,
     cancel: &CancellationToken,
 ) -> Result<Result<Vec<PortListenerEntry>, String>, ()> {
-    let raw_rows =
-        match run_blocking_cancellable(cancel, None, move || enumerate_tcp_listeners(port)).await {
-            BlockingOutcome::Done(Ok(Ok(rows))) => rows,
-            BlockingOutcome::Done(Ok(Err(err))) => return Ok(Err(err.to_string())),
-            BlockingOutcome::Done(Err(join_err)) => return Ok(Err(join_err.to_string())),
-            BlockingOutcome::Cancelled | BlockingOutcome::TimedOut => return Err(()),
-        };
-    let listeners = raw_rows
+    let ListenerFilter {
+        pid,
+        address,
+        process,
+    } = filter;
+    let raw_rows = match run_blocking_cancellable(cancel, None, move || {
+        enumerate_tcp_listeners_filtered(port, pid, address)
+    })
+    .await
+    {
+        BlockingOutcome::Done(Ok(Ok(rows))) => rows,
+        BlockingOutcome::Done(Ok(Err(err))) => return Ok(Err(err.to_string())),
+        BlockingOutcome::Done(Err(join_err)) => return Ok(Err(join_err.to_string())),
+        BlockingOutcome::Cancelled | BlockingOutcome::TimedOut => return Err(()),
+    };
+    let process = process.map(|s| s.to_lowercase());
+    let mut listeners: Vec<_> = raw_rows
         .into_iter()
-        .filter(|row| row.pid > 0)
+        .filter(|row| {
+            process
+                .as_ref()
+                .is_none_or(|name| row.name.to_lowercase().contains(name))
+        })
         .map(|row| PortListenerEntry {
             pid: row.pid,
             protocol: row.protocol,
             address: row.address,
             port: row.port,
-            process_name: (!row.name.is_empty()).then_some(row.name),
-            executable: (!row.image_path.is_empty()).then_some(row.image_path),
+            process_name: (!row.name.is_empty()).then(|| redact_text(&row.name)),
+            executable: (!row.image_path.is_empty()).then(|| redact_text(&row.image_path)),
             command_line: sanitize_command_line(&row.command_line, DIAG_COMMAND_LINE_MAX_CHARS),
         })
         .collect();
+    if port.is_none() {
+        listeners
+            .sort_unstable_by(|a, b| (a.port, &a.address, a.pid).cmp(&(b.port, &b.address, b.pid)));
+    }
     Ok(Ok(listeners))
 }
 
@@ -374,18 +415,19 @@ async fn query_netsh_excluded(
 }
 
 fn format_port_report(
-    port: u16,
+    port: Option<u16>,
     listeners_available: bool,
     listeners: &[PortListenerEntry],
     exclusions: Option<&[ExcludedPortFamily]>,
 ) -> String {
     let mut lines = Vec::new();
+    let scope = port.map_or_else(|| "all ports".to_string(), |p| format!("port {p}"));
     if !listeners_available {
-        lines.push(format!("port {port}    : listener information unavailable"));
+        lines.push(format!("{scope}    : listener information unavailable"));
     } else if listeners.is_empty() {
-        lines.push(format!("port {port}    : no TCP listeners"));
+        lines.push(format!("{scope}    : no TCP listeners"));
     } else {
-        lines.push(format!("port {port}    : {} listener(s)", listeners.len()));
+        lines.push(format!("{scope}    : {} listener(s)", listeners.len()));
         for row in listeners {
             let suffix = row
                 .process_name
@@ -426,15 +468,25 @@ pub async fn diagnose_port_listeners(
     check_excluded: bool,
     cancel: CancellationToken,
 ) -> PortListenersDiagnosis {
+    diagnose_filtered_port_listeners(port, ListenerFilter::default(), check_excluded, cancel).await
+}
+
+// Keep u16 for existing library callers. CLI --all uses null for the two query-level port fields.
+pub(crate) async fn diagnose_filtered_port_listeners<P: Copy + Into<Option<u16>>>(
+    port: P,
+    filter: ListenerFilter,
+    check_excluded: bool,
+    cancel: CancellationToken,
+) -> PortListenersDiagnosis<P> {
     if cancel.is_cancelled() {
         return PortListenersDiagnosis::cancelled(port);
     }
-
-    let (listeners_res, excluded_res) = if check_excluded {
+    let selected = port.into();
+    let (listeners_res, excluded_res) = if let Some(single) = selected.filter(|_| check_excluded) {
         let (l, v4, v6) = tokio::join!(
-            query_tcp_listeners(port, &cancel),
-            query_netsh_excluded(port, "ipv4", &cancel),
-            query_netsh_excluded(port, "ipv6", &cancel),
+            query_tcp_listeners(selected, filter, &cancel),
+            query_netsh_excluded(single, "ipv4", &cancel),
+            query_netsh_excluded(single, "ipv6", &cancel),
         );
         let ex = match (v4, v6) {
             (Ok((f4, e4)), Ok((f6, e6))) => Ok(Some((vec![f4, f6], [e4, e6]))),
@@ -442,7 +494,10 @@ pub async fn diagnose_port_listeners(
         };
         (l, ex)
     } else {
-        (query_tcp_listeners(port, &cancel).await, Ok(None))
+        (
+            query_tcp_listeners(selected, filter, &cancel).await,
+            Ok(None),
+        )
     };
 
     let (Ok(listeners_out), Ok(excluded_pair)) = (listeners_res, excluded_res) else {
@@ -453,14 +508,18 @@ pub async fn diagnose_port_listeners(
     let (listeners_available, listeners) = match listeners_out {
         Ok(rows) => (true, rows),
         Err(err) => {
-            errors.push(format!("TCP listener query failed: {err}"));
+            errors.push(format!("TCP listener query failed: {}", redact_text(&err)));
             (false, Vec::new())
         }
     };
     let excluded_ranges = excluded_pair.map(|(rows, errs)| {
         for (fam, err) in rows.iter().zip(errs) {
             if let Some(msg) = err {
-                errors.push(format!("{} exclusion check failed: {msg}", fam.family));
+                errors.push(format!(
+                    "{} exclusion check failed: {}",
+                    fam.family,
+                    redact_text(&msg)
+                ));
             }
         }
         rows
@@ -484,7 +543,7 @@ pub async fn diagnose_port_listeners(
         .is_none_or(|rows| rows.iter().all(|row| row.available));
     let ok = listeners_available && exclusions_ok;
     let mut report = format_port_report(
-        port,
+        selected,
         listeners_available,
         &listeners,
         excluded_ranges.as_deref(),
@@ -515,10 +574,24 @@ pub async fn diagnose_port_listeners(
 /// Query Windows Restart Manager for processes holding open handles on `path` via `spawn_blocking`,
 /// redacting and clipping each owning process's command line.
 pub async fn diagnose_file_locks(path: &Path, cancel: CancellationToken) -> FileLocksDiagnosis {
-    let display_path = path.to_string_lossy().into_owned();
+    diagnose_path_locks(path, None, cancel).await
+}
+
+pub(crate) async fn diagnose_path_locks(
+    path: &Path,
+    max_depth: Option<u8>,
+    cancel: CancellationToken,
+) -> FileLocksDiagnosis {
+    let display_path = redact_text(&path.to_string_lossy());
+    let worker_cancel = cancel.clone();
     let query_path = path.to_path_buf();
     let detail = match run_blocking_cancellable(&cancel, Some(FILE_LOCK_QUERY_TIMEOUT), move || {
-        query_file_locks(&query_path)
+        match max_depth {
+            Some(depth) => {
+                query_path_locks(&query_path, depth, move || worker_cancel.is_cancelled())
+            }
+            None => query_file_locks(&query_path).map(|info| (info, None)),
+        }
     })
     .await
     {
@@ -529,13 +602,21 @@ pub async fn diagnose_file_locks(path: &Path, cancel: CancellationToken) -> File
             "Restart Manager timed out after {} ms. File lock ownership is unknown.",
             FILE_LOCK_QUERY_TIMEOUT.as_millis()
         ),
-        BlockingOutcome::Done(Ok(Ok(info))) => {
+        BlockingOutcome::Done(Ok(Ok((info, coverage)))) => {
+            let scan = coverage.map(|s| DirectoryLockScan {
+                max_depth: s.max_depth,
+                files: s.files,
+                entries: s.entries,
+                skipped: s.skipped,
+                depth_limited: s.depth_limited,
+                limit_reached: s.limit_reached,
+            });
             let owners: Vec<FileLockOwnerEntry> = info
                 .owners
                 .into_iter()
                 .map(|o| FileLockOwnerEntry {
                     pid: o.pid,
-                    process_name: (!o.name.is_empty()).then_some(o.name),
+                    process_name: (!o.name.is_empty()).then(|| redact_text(&o.name)),
                     command_line: sanitize_command_line(
                         &o.command_line,
                         DIAG_COMMAND_LINE_MAX_CHARS,
@@ -544,7 +625,16 @@ pub async fn diagnose_file_locks(path: &Path, cancel: CancellationToken) -> File
                 .collect();
             let mut report_lines = Vec::with_capacity(owners.len() + 2);
             report_lines.push(display_path.clone());
-            report_lines.push(format!("{} process(es) using this file", info.total));
+            let mut truncated = info.truncated;
+            if let Some(s) = &scan {
+                truncated |= s.limit_reached || s.skipped > 0 || s.depth_limited > 0;
+                report_lines.push(format!(
+                    "{} process(es) using {} scanned file(s) (max depth {}, {} entries, {} skipped, {} subdirectories beyond depth, limit reached: {})",
+                    info.total, s.files, s.max_depth, s.entries, s.skipped, s.depth_limited, s.limit_reached
+                ));
+            } else {
+                report_lines.push(format!("{} process(es) using this file", info.total));
+            }
             for owner in &owners {
                 report_lines.push(format!(
                     "{} {}",
@@ -556,7 +646,8 @@ pub async fn diagnose_file_locks(path: &Path, cancel: CancellationToken) -> File
                 ok: true,
                 path: display_path,
                 total: Some(info.total),
-                truncated: Some(info.truncated),
+                truncated: Some(truncated),
+                scan,
                 owners: Some(owners),
                 report: report_lines.join("\n"),
                 ..FileLocksDiagnosis::default()
@@ -568,6 +659,7 @@ pub async fn diagnose_file_locks(path: &Path, cancel: CancellationToken) -> File
     if cancel.is_cancelled() {
         return FileLocksDiagnosis::cancelled(display_path);
     }
+    let detail = redact_text(&detail);
     let base_hint = host_error_hint(ErrorCode::FileLockQueryFailed).unwrap_or("");
     let hint = if base_hint.is_empty() {
         detail.clone()

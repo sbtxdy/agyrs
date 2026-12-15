@@ -138,7 +138,7 @@ impl CompileItems {
                 }
                 let glob = GlobBuilder::new(&path)
                     .literal_separator(true)
-                    .case_insensitive(cfg!(windows))
+                    .case_insensitive(true)
                     .build()
                     .ok()?;
                 patterns.add(glob);

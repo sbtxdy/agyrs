@@ -539,13 +539,9 @@ pub(crate) fn collect_safe_session_roots(payload: &Value) -> Vec<PathBuf> {
         let canon = canonicalize_best_effort(&path);
         let duplicate = roots.iter().any(|existing: &PathBuf| {
             let ex_canon = canonicalize_best_effort(existing);
-            if cfg!(windows) {
-                ex_canon
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&canon.to_string_lossy())
-            } else {
-                ex_canon == canon
-            }
+            ex_canon
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&canon.to_string_lossy())
         });
         if !duplicate {
             roots.push(path);

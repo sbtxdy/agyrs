@@ -12,6 +12,28 @@ use crate::types::EditEffects;
 use std::fmt;
 use std::path::PathBuf;
 
+/// Notify the workspace even if the client cancels before accepting the receipt.
+pub(crate) struct MutationNotice {
+    pub(crate) engine: &'static agyrs_core::workspace::WorkspaceEngine,
+    pub(crate) paths: Vec<PathBuf>,
+}
+
+impl MutationNotice {
+    pub(crate) fn notify(&mut self) -> Vec<PathBuf> {
+        let paths = std::mem::take(&mut self.paths);
+        if !paths.is_empty() {
+            self.engine.notify_paths_mutated(&paths);
+        }
+        paths
+    }
+}
+
+impl Drop for MutationNotice {
+    fn drop(&mut self) {
+        self.notify();
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct RollbackFailure {
     pub(crate) path: String,

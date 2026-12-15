@@ -298,7 +298,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn format_unknown_tool_error_covers_all_8_analyze_actions_and_cli_only_tools() {
+    fn format_unknown_tool_error_covers_analyze_aliases_and_cli_only_tools() {
         for (raw, expected_cli, expected_action) in [
             ("diff_impact", "agyrs diff-impact", "diff_impact"),
             (
@@ -313,6 +313,9 @@ mod tests {
             ("repo_map", "agyrs repo-map", "repo_map"),
             ("pack_context", "agyrs pack", "pack_context"),
             ("pack", "agyrs pack", "pack_context"),
+            ("lsp", "agyrs lsp status", "lsp_status"),
+            ("lsp_status", "agyrs lsp status", "lsp_status"),
+            ("agyrs_agyrs_lsp-status", "agyrs lsp status", "lsp_status"),
             ("diagnostics", "agyrs diagnostics <PATHS...>", "diagnostics"),
             (
                 "agyrs_agyrs_diagnostics",
@@ -342,9 +345,6 @@ mod tests {
         }
 
         for (raw, expected_cli) in [
-            ("lsp", "agyrs lsp status"),
-            ("lsp_status", "agyrs lsp status"),
-            ("agyrs_agyrs_lsp-status", "agyrs lsp status"),
             ("doctor", "agyrs doctor --json"),
             ("port_listeners", "agyrs port-listeners <PORT> --json"),
             ("file_locks", "agyrs file-locks <PATH> --json"),

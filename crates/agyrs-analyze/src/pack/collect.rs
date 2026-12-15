@@ -123,6 +123,8 @@ fn lang_fence_for(path: &Path) -> &'static str {
         Some(FileLang::Toml) => "toml",
         Some(FileLang::Yaml) => "yaml",
         Some(FileLang::Html) => "html",
+        Some(FileLang::Xml) => "xml",
+        Some(FileLang::Batch) => "bat",
         Some(FileLang::Css) => "css",
         Some(FileLang::Sql) => "sql",
         Some(FileLang::Markdown) => "markdown",
@@ -331,11 +333,17 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
     }
 
     let mut ordered: Vec<(String, PackOrigin)> = candidates.into_iter().collect();
-    ordered.sort_by(|a, b| match (a.1, b.1) {
-        (PackOrigin::Seed, PackOrigin::Dep(_)) => std::cmp::Ordering::Less,
-        (PackOrigin::Dep(_), PackOrigin::Seed) => std::cmp::Ordering::Greater,
-        (PackOrigin::Dep(h1), PackOrigin::Dep(h2)) => h1.cmp(&h2).then_with(|| a.0.cmp(&b.0)),
-        _ => a.0.cmp(&b.0),
+    // Stable sort retains lexical order among discovered seeds and same-hop
+    // dependencies. Explicit file arguments have priority in caller order.
+    ordered.sort_by_key(|(path, origin)| match origin {
+        PackOrigin::Seed => (
+            0,
+            args.target_files
+                .iter()
+                .position(|file| file == path)
+                .unwrap_or(usize::MAX),
+        ),
+        PackOrigin::Dep(hop) => (1, *hop),
     });
 
     let total_candidates = ordered.len();

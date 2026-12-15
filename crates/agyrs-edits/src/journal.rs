@@ -35,7 +35,7 @@ pub use external::{
     commit_external_after_snapshot, commit_external_batch, external_batch_transaction,
 };
 pub(crate) use recorded::{Recorded, verify_inline_rollback};
-pub(crate) use registry::{CheckpointScope, bind_checkpoint, resolve_scope};
+pub(crate) use registry::{CheckpointScope, bind_checkpoint, checked_session_id, resolve_scope};
 #[cfg(test)]
 pub(crate) use registry::{cleanup_test_workspace_checkpoints, has_active_checkpoints};
 pub use registry::{

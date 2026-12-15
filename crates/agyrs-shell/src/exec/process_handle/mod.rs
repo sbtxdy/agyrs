@@ -11,8 +11,8 @@ use crate::shared::limits::{EXIT_DRAIN_HARD_CAP_MS, EXIT_DRAIN_MS};
 use crate::win32::{
     CommandJob, JobWatchRegistration, PipeRegistration, SpawnedProcess, terminate_process_handle,
 };
-use chrono::{DateTime, Utc};
 use iocp::{register_pipe_watch, watch_process_exit};
+use jiff::Timestamp;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -62,17 +62,17 @@ pub struct StopResult {
 }
 
 mod rfc3339_utc {
-    use chrono::{DateTime, SecondsFormat, Utc};
+    use jiff::{Timestamp, fmt::temporal::DateTimeParser};
     use serde::{Deserialize, Deserializer, Serializer};
 
-    pub fn serialize<S: Serializer>(dt: &DateTime<Utc>, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(&dt.to_rfc3339_opts(SecondsFormat::Millis, true))
+    pub fn serialize<S: Serializer>(time: &Timestamp, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(&format_args!("{time:.3}"))
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<DateTime<Utc>, D::Error> {
-        let raw = String::deserialize(d)?;
-        DateTime::parse_from_rfc3339(&raw)
-            .map(|dt| dt.with_timezone(&Utc))
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Timestamp, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        DateTimeParser::new()
+            .parse_timestamp(raw)
             .map_err(serde::de::Error::custom)
     }
 }
@@ -86,7 +86,7 @@ pub struct ExitSnapshot {
     pub kill_failed: bool,
     pub duration_ms: u64,
     #[serde(with = "rfc3339_utc")]
-    pub ended_at: DateTime<Utc>,
+    pub ended_at: Timestamp,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,7 +142,7 @@ pub struct ProcessHandle {
     merge_stderr: bool,
     stdout: OutputChannel,
     stderr: OutputChannel,
-    started_at: DateTime<Utc>,
+    started_at: Timestamp,
     started_instant: Instant,
     job: Option<CommandJob>,
     pipe_guards: Mutex<Vec<PipeRegistration>>,
@@ -251,7 +251,7 @@ impl ProcessHandle {
             merge_stderr,
             stdout,
             stderr,
-            started_at: Utc::now(),
+            started_at: Timestamp::now(),
             started_instant: Instant::now(),
             job: spawned.job.take(),
             pipe_guards: Mutex::new(Vec::with_capacity(initial_streams)),
@@ -382,7 +382,7 @@ impl ProcessHandle {
         &self.stderr
     }
 
-    pub fn started_at(&self) -> DateTime<Utc> {
+    pub fn started_at(&self) -> Timestamp {
         self.started_at
     }
 
@@ -435,7 +435,7 @@ impl ProcessHandle {
             killed_by: self.killed_by(),
             kill_failed: self.kill_failed(),
             duration_ms: self.elapsed_ms(),
-            ended_at: Utc::now(),
+            ended_at: Timestamp::now(),
         })
     }
 
@@ -665,7 +665,7 @@ impl ProcessHandle {
                 killed_by: st.killed_by,
                 kill_failed: st.kill_failed,
                 duration_ms: self.elapsed_ms(),
-                ended_at: Utc::now(),
+                ended_at: Timestamp::now(),
             };
             st.settled_snapshot = Some(snap.clone());
             snap

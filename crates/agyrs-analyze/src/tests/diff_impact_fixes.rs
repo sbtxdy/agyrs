@@ -586,34 +586,32 @@ async fn diff_impact_rejects_windows_drive_relative_and_control_char_paths() {
 
     let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
 
-    if cfg!(windows) {
-        for bad in ["C:foo", r"\foo", "/foo/bar"] {
-            let bad_path = run_diff_impact(
-                json!({ "paths": [bad], "with_callers": false }),
-                dir.path(),
-                ToolRuntimeConfig::default(),
-                Arc::clone(&analyzer),
-            )
-            .await;
-            assert!(
-                bad_path.is_error && bad_path.text.contains("Windows drive-relative path"),
-                "expected drive-relative rejection for diff_impact path {bad:?}, got: {}",
-                bad_path.text
-            );
+    for bad in ["C:foo", r"\foo", "/foo/bar"] {
+        let bad_path = run_diff_impact(
+            json!({ "paths": [bad], "with_callers": false }),
+            dir.path(),
+            ToolRuntimeConfig::default(),
+            Arc::clone(&analyzer),
+        )
+        .await;
+        assert!(
+            bad_path.is_error && bad_path.text.contains("Windows drive-relative path"),
+            "expected drive-relative rejection for diff_impact path {bad:?}, got: {}",
+            bad_path.text
+        );
 
-            let bad_cwd = run_diff_impact(
-                json!({ "with_callers": false }),
-                Path::new(bad),
-                ToolRuntimeConfig::default(),
-                Arc::clone(&analyzer),
-            )
-            .await;
-            assert!(
-                bad_cwd.is_error && bad_cwd.text.contains("Windows drive-relative path"),
-                "expected drive-relative rejection for diff_impact cwd {bad:?}, got: {}",
-                bad_cwd.text
-            );
-        }
+        let bad_cwd = run_diff_impact(
+            json!({ "with_callers": false }),
+            Path::new(bad),
+            ToolRuntimeConfig::default(),
+            Arc::clone(&analyzer),
+        )
+        .await;
+        assert!(
+            bad_cwd.is_error && bad_cwd.text.contains("Windows drive-relative path"),
+            "expected drive-relative rejection for diff_impact cwd {bad:?}, got: {}",
+            bad_cwd.text
+        );
     }
 
     let ctrl_path = run_diff_impact(
@@ -1230,6 +1228,10 @@ async fn diff_impact_uses_single_line_header_fingerprint_for_markdown_toml_yaml(
         "[package]\nname = \"demo\"\n\n[dependencies]\nfeatures = [\n  \"a\",\n]\n",
     );
     dir.write("ci.yaml", "jobs:\n  build:\n    runs-on: ubuntu-latest\n");
+    dir.write(
+        "steps.yml",
+        "steps:\n  - name: test\n    env:\n      OLD: 1\n",
+    );
     run_git_sync(dir.path(), &["add", "."]);
     run_git_sync(dir.path(), &["commit", "-m", "init"]);
 
@@ -1242,6 +1244,10 @@ async fn diff_impact_uses_single_line_header_fingerprint_for_markdown_toml_yaml(
         "[package]\nname = \"demo\"\n\n[dependencies]\nfeatures = [\n  \"b\",\n]\nbar = \"1\"\n",
     );
     dir.write("ci.yaml", "jobs:\n  build:\n    runs-on: windows-latest\n");
+    dir.write(
+        "steps.yml",
+        "steps:\n  - name: test\n    env:\n      NEW: 1\n",
+    );
 
     let out = run_diff_impact(
         json!({ "base": "HEAD", "with_callers": false }),
@@ -1260,8 +1266,16 @@ async fn diff_impact_uses_single_line_header_fingerprint_for_markdown_toml_yaml(
         out.text.contains("~ h2 Title::Guide [body]")
             && out.text.contains("~ key dependencies::features [body]")
             && out.text.contains("+ key dependencies::bar")
-            && out.text.contains("~ key jobs::build [body]"),
+            && out.text.contains("~ key jobs::build [body]")
+            && out.text.contains("~ key jobs::build::runs-on [body]")
+            && !out.text.contains("~ key jobs [body]"),
         "body edits must still surface as [body] / Added:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("- key steps::test::env::OLD")
+            && out.text.contains("+ key steps::test::env::NEW"),
+        "renamed YAML keys must surface as removed and added:\n{}",
         out.text
     );
 }

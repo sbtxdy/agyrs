@@ -20,7 +20,7 @@
 
 <br />
 
-**`agyrs`** 是一款面向 AI 编程代理（Google Antigravity 及任意标准 [MCP](https://modelcontextprotocol.io/) 客户端）的**原生 Rust 单一二进制双引擎工作台**，零外部 `rg` / LSP / Node.js / 脚本运行时依赖。它在 [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast)（Node.js，MIT 协议）开创的批量加速与上下文预算理念上用 Rust 彻底重构，并融合原生 Windows 终端调度与宿主诊断引擎，以同一套工作区提供 **MCP + CLI 双壳**能力。
+**`agyrs`** 仅支持 Windows，是一款面向 AI 编程代理（Google Antigravity 及任意标准 [MCP](https://modelcontextprotocol.io/) 客户端）的**原生 Rust 单一二进制双引擎工作台**。静态分析可独立运行，语义工具使用本机语言服务器，终端命令使用所选运行时。它在 [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast)（Node.js，MIT 协议）开创的批量加速与上下文预算理念上用 Rust 彻底重构，并融合原生 Windows 终端调度与宿主诊断引擎，以同一套工作区提供 **MCP + CLI 双壳**能力。
 
 **以下数据实测于 agyrs v2.0.0**
 
@@ -34,7 +34,7 @@
 
 ## 快速开始
 
-### 方式一：下载预编译包（Windows 推荐，免 Rust 环境）
+### 方式一：下载 Windows 预编译包（推荐，免 Rust 环境）
 
 前往 [GitHub Releases](https://github.com/sbtxdy/agyrs/releases) 下载最新 Windows `x86_64` 插件 ZIP（内含 `agyrs.exe`、`plugin/`、`codex/`、`skills/`、`docs/`、`specs/` 与同步脚本），解压后在目录内执行：
 
@@ -140,15 +140,15 @@ node scripts/verify-install.mjs --check-source
 </p>
 
 - **常驻内存与工作区外 `PLUGIN_DATA` 持久化引擎**：OS 文件监听（`notify`）+ 分片 Trigram 倒排索引 + LRU 内容与 AST 缓存，编辑提交/回滚时同步写穿失效。磁盘索引目录缓存（`AGYRS_INDEX_DISK_CACHE`，`PLUGIN_DATA/index-cache`）、`workspace + session` 回滚检查点（`PLUGIN_DATA`）与只读大结果转存文件（`PLUGIN_DATA/results`）均存于仓库外部，绝不向仓库写入 `.agyrs`。支持 `cwd` 的工具始终传绝对路径：即便只看见一个窗口，服务端也可能与其他工作区共享。
-  - 完整索引默认使用磁盘缓存。在 Windows 上设置 `AGYRS_INDEX_DISK_CACHE=1` 后，局部搜索也可复用同一工作区、同一私有数据目录下其他窗口发布的完整快照。这能减少文件读取次数，但校验整份快照可能增加冷查询耗时。设置为 `0` 可关闭磁盘缓存。
+  - 完整索引默认使用磁盘缓存。设置 `AGYRS_INDEX_DISK_CACHE=1` 后，局部搜索也可复用同一工作区、同一私有数据目录下其他窗口发布的完整快照。这能减少文件读取次数，但校验整份快照可能增加冷查询耗时。设置为 `0` 可关闭磁盘缓存。
   - 发布快照时会清理超过 24 小时的旧版 V1 索引文件。Antigravity 和 Codex 使用默认 IPC 目录时，已验证的同一工作区可互发路径失效通知。工具调用和会话各自隔离，写文件时共用 `%LOCALAPPDATA%\agyrs-shared\locks` 下的用户锁。
-- **Tree-sitter 与按需启动的 LSP** 支持 33 种语言的符号大纲、模糊路径排序、按预算提取骨架和 AST 去噪。`analyze` 统一提供静态任务导航、仓库分析和按需启动的 `diagnostics`、`semantic_refs`。后两项在本机无可用语言服务器时降级至静态分析。`rename_symbol` 将 LSP 重命名结果转为 CAS `apply_edits` 原子提交。
+- **代码智能**使用 19 种 Tree-sitter 语法和 16 种轻量格式提取大纲，静态工具还支持模糊路径排序、骨架提取和 AST 去噪。`analyze` 提供静态任务导航和按需启动的 `diagnostics`、`semantic_refs`，后两项在本机无可用语言服务器时标明静态降级。`rename_symbol` 将 LSP 重命名结果转为 CAS `apply_edits` 原子提交。
 - **多文件原子事务编辑**：两阶段 CAS 提交（`expected_rev`）、`replace_symbol` 与 `insert_symbol` 符号级编辑、跨进程写锁、受执行权限门控的落盘前 `format: true` 格式化（保留原编码/BOM/行尾）、Tree-sitter 检查（`syntax_check` 默认 `warn`，`strict` 拦截新增语法错误）、逆序回滚、默认 `cwd` 写入与 `verify_cwd` 隔离（`--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1`）、跨 `--hot-reload` 保留的 `PLUGIN_DATA` 会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify`（`rollback_on_verify_fail: true` 校验失败时撤回编辑，默认 `false`）。
 - **原生 Windows 进程、钩子与审计**：三运行时干净冷启（`bash`、`pwsh`、`python`）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object、`HOST_APPROVAL_REQUIRED` 安全门禁（高危不可逆命令与 `ANTIGRAVITY_*` 宿主令牌命令交回宿主确认）、审计日志脱敏、子进程环境清洗（`AGYRS_SHELL_SCRUB_ENV=1` / `-ScrubEnv`）、布尔环境变量失败即闭（fail-closed）校验、4 项生命周期钩子（`SessionStart`、`PreToolUse`、`PostToolUse`、`PreInvocation` 联动内置 `edit_file|write_file`）、按宿主与权限裁剪的 2 份技能指南（`agyrs-code-intel`、`agyrs-edit-shell`；`skill://agyrs-*/SKILL.md`），以及有等待上限的 Win32 端口和文件锁 CLI 诊断。
 
 ## 工具能力一览
 
-默认统一暴露 **15 个 MCP 工具**（Generic **5 常驻**：`batch_search`、`apply_edits`、`quick_outline`、`read_slices`、`exec`；**10 懒加载**：`analyze`、`checkpoint`、`changes`、`rename_symbol`、`inspect`、`code_actions`、`trace`、`verify_delta`、`exec_batch`、`log_read`），可通过 `-ShellTools` 选装 `job_*`，配 **2 份整合技能**与 **4 项生命周期钩子**。完整参数、边界与 Schema 可运行 `agyrs schema [TOOL] --pretty` 查看，不可退让契约见 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
+默认统一暴露 **15 个 MCP 工具**（Generic **5 常驻**：`batch_search`、`apply_edits`、`quick_outline`、`read_slices`、`exec`；**10 懒加载**：`analyze`、`checkpoint`、`changes`、`rename_symbol`、`inspect`、`code_actions`、`trace`、`verify_delta`、`exec_batch`、`log_read`），可通过 `-ShellTools` 选装 `job_*`，配 **2 份整合技能**与 **4 项生命周期钩子**。`agyrs schema --manifest` 列出内置工具、各配置默认集合、常驻集合、内联上限和分析动作。当前所选配置的参数见 `agyrs schema [TOOL] --pretty`。不可退让契约见 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
 
 ### 代码引擎与生命周期钩子（`mcpServers.agyrs`）
 
@@ -156,16 +156,16 @@ node scripts/verify-install.mjs --check-source
 | :--- | :--- | :--- |
 | `batch_search` / `agyrs search` | MCP 常驻 | `text`、正则、`glob`、`fuzzy` 路径、`symbol` 定义、`ast` 结构模式与只读 Git 并行检索；MCP 内存 Trigram 剪枝 / CLI 单遍融合扫盘、AST `enclosing`（`def`/`ref`、`definition_body`、注释/字符串去噪）、自动 UTF-8/GB18030 回退、超大结果转存 `PLUGIN_DATA/results` |
 | `changes` / `agyrs changes --target LABEL` | MCP 懒加载 | 只读任务归因与验证证据，CLI 需要驻留 IPC；不执行命令或验证。 |
-| `quick_outline` / `agyrs outline` | MCP 常驻 | 33 种语言的符号大纲，含 PowerShell `.ps1` 和 `.psm1` 的函数与参数。`kinds:"callable"` 聚合函数与方法，`fn` 和 `method` 可分别筛选。支持目录 `names`、`filter`、`symbols[]`、`exported_only`、`signatures`。 |
+| `quick_outline` / `agyrs outline` | MCP 常驻 | 大纲覆盖 PowerShell 类、枚举和 `.psd1` 键、XML/`.csproj`、批处理标签及 SQL 字段。PowerShell 参数用 `kinds:"parameter"` 查看。`kinds:"callable"` 聚合函数与方法，`fn` 和 `method` 可分别筛选。支持目录 `names`、`filter`、`symbols[]`、`exported_only`、`signatures`。 |
 | `read_slices` / `agyrs read` | MCP 常驻 | 按路径分页、行范围、命中行或 AST `symbol`/`symbols[]` 读取并附 `rev` 版本头（供 `expected_rev` / `patch`）；`skeleton_fallback` 超预算时返回紧凑 AST 骨架；支持大片段转存提示 |
 | `apply_edits` / `agyrs apply` | MCP 常驻 | 多文件原子批改、重命名、新建与删除；`replace_symbol` / `insert_symbol` / `delete_symbol`、`hunks[]`、`patch`、整行 `end_target` 与 `insert`、正则 `$1`/`\1`、`format`、`syntax_check`、`strict_rev`、内联 `verify`（`verify_timeout_ms`）+ `rollback_on_verify_fail`、`[api-impact]` 轻预警 |
 | `inspect` / `agyrs inspect` | MCP 懒加载 | 定义正文与版本、悬停类型、实现、按函数聚合的直接调用方及 Tier-1 测试。静态降级时标明缺失的语义信息。 |
-| `code_actions` / `agyrs code-actions` | MCP 懒加载 | 预览 LSP Quick Fix / Auto-Import 文本改动，回传 `action_id` 严格 CAS 应用。拒绝命令和资源操作。 |
+| `code_actions` / `agyrs code-actions` | MCP 懒加载 | 预览 LSP Quick Fix / Auto-Import 文本改动，按原选择回传完整 `action_id` 或至少 8 位的唯一十六进制前缀。严格 CAS 遵守只读目录限制，拒绝命令和资源操作。 |
 | `trace` / `agyrs trace` | MCP 懒加载 | `agyrs trace parse --to emit` 查两点路径，`agyrs trace emit --direction reverse` 查调用方，默认正向。重名用 `path`/`line` 限定。深度 1–8，结果 1–200。默认仅 AST；`semantic:true` / `--semantic` 才请求 LSP Call Hierarchy。宏、动态分发和预算截断会影响完整性。 |
 | `verify_delta` / `agyrs verify-delta` | MCP 懒加载 | 仅 `all` 和 `code+verify` 可见，只比较已记录结果。该工具和 `code+verify` 都不授予执行权限。 |
 | `checkpoint` / `agyrs checkpoint` | MCP 懒加载 | 存于 `PLUGIN_DATA` 的 `workspace + session` 持久化撤回流水（`mark`/`list`/`diff`/`rollback`），经钩子纳管内置 `edit_file\|write_file` 改写、跨 `--hot-reload` 保留、手改冲突检测 |
-| `analyze` / `agyrs analyze` | MCP 懒加载 | 静态 `task_context`、`diff_impact`、`dep_graph`、`affected_tests`、`symbol_refs`、`repo_map`、`pack_context` 与懒启 LSP 的 `diagnostics`、`semantic_refs`。CLI 支持常驻 `--ipc` 热缓存复用。 |
-| `rename_symbol` / `agyrs rename-symbol` | MCP 懒加载 | 按需懒启本机 LSP（`rust-analyzer`、`typescript-language-server` / `tsgo` / TS 7、`pyright` / `basedpyright`、`gopls`，以及通过 `AGYRS_LSP_CPP_BIN` 可选启用的 C/C++ `clangd`）做跨文件语义重命名，结果转为 CAS `apply_edits` 原子提交（支持 `dry_run` 与可选 `verify`），纳入 `checkpoint` 撤回；无 LSP 时拒绝盲改。`agyrs lsp status\|warmup\|restart\|stop` 管理常驻 LSP（`AGYRS_LSP_DISABLE=1` 关闭） |
+| `analyze` / `agyrs analyze` | MCP 懒加载 | 静态 `task_context`、`diff_impact`、`dep_graph`、`affected_tests`、`symbol_refs`、`repo_map`、`pack_context`，只读 `lsp_status` 和懒启 LSP 的 `diagnostics`、`semantic_refs`。可用参数见 `agyrs analyze <action> --help` 或参数报错中的 `allowed` 列表。 |
+| `rename_symbol` / `agyrs rename-symbol` | MCP 懒加载 | 跨文件重命名需要本机 LSP（`rust-analyzer`、`typescript-language-server` / `tsgo` / TS 7、`pyright` / `basedpyright`、`gopls`、`clangd`）。预览后用原重命名请求附 `plan_id` 提交，CAS 默认 `strict_rev:true`，支持 `auto_mark`、检查点及同步 `verify` 失败时的 `rollback_on_verify_fail`。 |
 | `agyrs verify` | 仅 CLI | 压缩噪声的构建/测试校验器（受控 `CI=1 NO_COLOR=1` 捕获、Cargo 多目标汇总、按根因折叠并附多处源码上下文） |
 | `session-start` / `hook-pre-tool` / `hook-post-tool` / `hook-pre-invocation` | 4 项钩子 | `SessionStart` 快照、`PreToolUse` 只读目录拦截与 `edit_file\|write_file` 改前快照、`PostToolUse` `--ipc` 缓存失效、外部编辑记入 `checkpoint` 与 AST 提醒入队、`PreInvocation` 挂起提醒与 Git 漂移提示 |
 
@@ -177,7 +177,7 @@ node scripts/verify-install.mjs --check-source
 | `exec_batch` | MCP 懒加载 | 并发执行或串行门禁（`concurrency`、`fail_fast`、`omit_passing_output`）、轻量 DAG 编排（`id`/`after`/`after_any`、`$OUT_<id>`/`$FILE_<id>`）、逐项 `options`（`verify_compact`、`digest`） |
 | `log_read` | MCP 懒加载 | 转存日志分页、动态紧凑首屏拟合、RE2 `filter_regex`、`verify_compact` / `digest`、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | MCP 选装（`-ShellTools`） | 托管后台作业生命周期（`ready.text` / `ready.port` 内核校验、`abort_on_text` / `abort_on_error`、`CTRL_BREAK_EVENT` 优雅停机与整树清理） |
-| `agyrs doctor` / `port-listeners` / `file-locks` | 仅 CLI | 原生只读脱敏 Windows 诊断（`--json`），覆盖宿主环境、TCP 端口占用与 Restart Manager 文件锁 |
+| `agyrs doctor` / `port-listeners` / `file-locks` | 仅 CLI | 只读脱敏 Windows 诊断（`--json`）。检查宿主环境、指定端口或 `--all` 的 TCP 监听者（可按 `--pid`、`--process`、`--address` 过滤），用文件或目录绝对路径查询 Restart Manager 文件锁（`--max-depth` 0–8，默认 1）。 |
 | `agyrs audit` | 仅 CLI | 查询本机轮转执行审计日志（`--last`、`--failures`、`--id`、`--json`）或清理过期临时转存文件（`agyrs audit clean`） |
 
 ### 比较改动
@@ -191,9 +191,9 @@ node scripts/verify-install.mjs --check-source
 ### 验证记录与续接
 
 - 通过 `exec` 传 `verify_record:true` 或运行 `agyrs exec --verify-record --command "cargo test"`。同步执行和交接作业均在退出时记录一次，`options.verify_compact` 独立控制输出。可用 `AGYRS_VERIFY_COMMANDS` 配置工作区的精确 Bash 命令，例如 `{"D:/agyrs":["cargo test"]}`。仅匹配无 stdin 的非登录 Bash，显式 `verify_record:false` 优先。
-- 测试、编译和 lint 穿插时，给 `verify_delta` 传 `current_id`（CLI 用 `--current-id`）选取本轮记录。按工作区、会话、运行时、目录、命令和输入匹配先前记录。可比的完整 Cargo 成功报告才提示 `test_count_drop`。`log_read` 携带一个 `log_id` 或 `job_id` 和 `failure_context:true`，从保留输出提取独立错误，展示当前文件摘要、变更、可用的复跑提示和验证状态。`stale` 表示源码漂移，执行期间观察到的变化归因待确认。 可同时传 `options.encoding` 指定日志解码方式。
-- `changes` 的 `resume:true`（`agyrs changes --resume`）返回汇总、抽样及详细记录游标。`job_wait` 传 `job_ids` 和 `mode:"any"` 或 `"all"`（默认），共用一个 `wait_ms`。看 `condition_met` 判断等待条件，`complete` 要求全部作业都有退出状态。
-- `exec_batch` 用 `reason` 区分依赖失败、等待上游、超时和待收尾。拿到 `resume_id` 后，在同一连接等已交接作业退出，重放原批次并附上该 ID，可调整 `foreground_wait_ms`。已启动项返回 `reused:true`，只调度此前未启动的节点。每个 ID 只能消费一次，会话最多保留 8 个待续批次。
+- 测试、编译和 lint 穿插时，给 `verify_delta` 传 `current_id`（CLI 用 `--current-id`）选取本轮记录。按工作区、会话、运行时、目录、命令和输入匹配先前记录。两次都有可比的测试总数且本轮减少时，`test_count_drop` 给出减少量。相同命令和源码下，结果或错误集合发生变化会标记 `flaky:true`。`error_labels` 最多列出本轮五条脱敏错误标签。`log_read` 携带一个 `log_id` 或 `job_id` 和 `failure_context:true`，从保留输出提取独立错误，展示当前文件摘要、变更、可用的复跑提示和验证状态。`stale` 表示源码漂移，执行期间观察到的变化归因待确认。可同时传 `options.encoding` 指定日志解码方式。
+- `changes` 的 `resume:true`（`agyrs changes --resume`）返回检查点证据摘要和样本，包含最近的 `read_coverage`。若有省略，游标从第 0 行开始读取完整明细。`job_wait` 传 `job_ids` 和 `mode:"any"` 或 `"all"`（默认），共用一个 `wait_ms`。看 `condition_met` 判断等待条件，`complete` 要求全部作业都有退出状态。
+- `exec_batch` 用 `reason` 区分依赖失败、等待上游、超时和待收尾。拿到 `resume_id` 后，在同一连接等已交接作业退出，重放原批次并附上该 ID，可调整 `foreground_wait_ms`。已启动项返回 `reused:true`，只调度此前未启动的节点。失败项会保留可用的 `log_id` 和首条诊断 `verify_summary`。每个 ID 只能消费一次，会话最多保留 8 个待续批次。
 
 ## 找 → 懂 → 改
 
@@ -209,11 +209,12 @@ node scripts/verify-install.mjs --check-source
 
 1. `agyrs search -t symbol "parse config"` 从内存 AST 缓存检索定义，综合 CamelCase、snake_case 分词、路径和文档首行排序。只找文件名用 `--fuzzy`。`Type::method` 优先匹配所属类型和生产代码。MCP `fuzzy`、CLI `-t fuzzy` 和 `--fuzzy` 的默认上限分别为 10、40 和 5 条。一般查询保留质量分达到首条一半的结果，路径查询放宽到四分之一。
 2. `inspect` 接受 `{"symbol":"parse_config"}` 或 `{"path":"src/main.rs","line":20,"character":4}`，行号从 1 开始，UTF-16 列号从 0 开始。只读正文用 `mode:"static"`，只借用就绪客户端用 `warm`，默认 `auto` 按需启动并允许静态降级，`required` 缺语义证据时返回错误。`timeout_ms` 控制语义总等待，`type_hints:true` 单列类型提示。同名时指定 `path`，区分直接调用、注册、函数值和待确认引用。
-3. `apply_edits` 的 `edits[].symbol_edits[]` 支持同文件多个符号操作，所有锚点使用同一原快照，重叠时整批拒绝。JSON、JSONC 和 TOML 可用 `config_path` 的 JSON Pointer 定位已有值，`replacement` 传该格式的值字面量，保留周边注释与排版。快速修复先预览 `code_actions`，再按原选择回传 `action_id`。
-4. 原子 `dry_run:true` 预览后，用相同编辑和选项附上 `plan_id` 提交。格式化预览须显式启用 `format:true` 和 `preview_format:true` 并具有执行权限，提交时保留 `format`、去掉 `dry_run` 和 `preview_format`。会话、工作区、版本或最终字节改变后需重新预览。`auto_mark:true` 请求在首次有效写入时建立 `first-write` 检查点，核对回执中的清单状态。
+3. 同一文件的多个符号操作放入 `edits[].symbol_edits[]`。JSON、JSONC 和 TOML 用 `config_path` 的 JSON Pointer 定位已有值，`replacement` 传值字面量。多个互不重叠的键可放入 `hunks[]`，共用原快照。`tsconfig*.json`、`jsconfig*.json`、`.vscode/*.json` 和 `biome.json` 允许注释和尾逗号。
+4. 用 `dry_run:true` 预览原子编辑。预览格式化结果还需 `format:true`、`preview_format:true` 和执行权限。提交时附上 `plan_id`，去掉 `dry_run` 和 `preview_format`，保留其余选项。若回执含 `edits_cached:true`，同一驻留服务、工作区和会话内最多五分钟可省略 `edits`。缓存未命中时重发原编辑。范围、源码或最终字节变化后重新预览。
+   - 提交时可补加 `auto_mark:true` 请求 `first-write` 检查点，注意核对回执中的清单状态。预览时未指定 `verify` 且有执行权限时，提交可以补加白名单内的只读检查，如 `git diff --check`。其他命令需在预览时指定，已指定的验证须原样重传。
 5. 改前用 `affected_tests` 的 `paths` 选测，`history_impact:true`（`--history-impact`）单列最近 12 次非合并改动中最多 5 个共改测试。改后用 `diff_impact` 的 `with_tests:true`。历史关联需要实际验证。
 
-LSP 默认懒启，`AGYRS_LSP_DISABLE=1` 优先于显式预热。预热用 `inspect` 的 `{"path":"src/main.rs","warmup":true}` 或 `agyrs lsp warmup`。将 `AGYRS_LSP_CPP_BIN` 设置为可信 clangd 可执行文件的绝对路径可启用 C/C++。`analyze` 的 `diagnostics` 省略 `path` 和 `paths` 时检查 `cwd` 下 Git 脏文件中支持的前 20 个，超出时标注覆盖不完整。
+`analyze` 传 `{"action":"lsp_status"}` 可查看服务器状态，查询本身不启动 LSP。可用 `path` 和可选的 `language` 指定要纳入快照的项目。用 `inspect` 的 `{"path":"src/main.rs","warmup":true}` 预热，或通过 `agyrs lsp status|warmup|restart|stop` 管理服务。`AGYRS_LSP_DISABLE=1` 优先于预热。C/C++ 从 `PATH` 中项目外的本地绝对目录查找 `clangd.exe`，默认 `--enable-config=false`。`AGYRS_LSP_CPP_BIN` 可指定可信绝对路径，配置无效时停止查找。`diagnostics` 默认检查 `cwd` 下最多 20 个支持的 Git 脏文件，超出时标注覆盖不完整。
 
 `trace` 可正向查调用、反向查调用者或指定 `to` 找路径。`exclude_tests:true` 跳过测试路径和 Rust 内联测试项。`via_closure` 表示调用发生在匿名闭包内，可能延后执行。`structuredContent.timings` 给出目录遍历、语法解析、导入解析、连边和渲染的耗时。
 
@@ -225,22 +226,24 @@ LSP 默认懒启，`AGYRS_LSP_DISABLE=1` 优先于显式预热。预热用 `insp
 {"queries":[{"type":"ast","language":"ts","pattern":"pair($X,$X)","path":"src/a.ts"}]}
 ```
 ```json
-{"dry_run":true,"edits":[{"path":"src/a.ts","expected_rev":"0123456789ab","ast":{"language":"ts","pattern":"pair($X,$X)","replacement":"single($X)"}}]}
+{"dry_run":true,"edits":[{"path":"src/a.ts","expected_rev":"0123456789ab","ast":{"pattern":"pair($X,$X)","replacement":"single($X)"}}]}
 ```
 
-上述语言均支持单条表达式或语句（模式 4 KiB、源码 2 MiB）。`$X` 在标识符位置绑定一个命名节点，同名捕获结构必须一致。匹配时检查标点，忽略注释。PowerShell 的 `$_.Name` 保留原生语义。`content` 模式下每条命中为一行 JSON，含文件、从 1 起的行号、`rev`、`match_id`、范围与捕获。范围是解码去 BOM、CRLF 转 LF 后的 UTF-8 字节左闭右开区间。捕获预览可能截短，模板始终取原文，`$$` 输出 `$`。默认改写指定文件内**全部**命中。用 `ast.expected_matches` 校验筛选前总数，`ast.match_id` 选取单次命中。每个 AST 项必须带 `expected_rev`，整批严格 CAS 和语法检查，拒绝 `best_effort`、`format`、过期、无命中、重叠及单文件超过 1,000 处的改写。可与不相交的 hunk、符号编辑共享同一原快照和事务。真实 LSP 文档同步无法保证隔离和零落盘，未开放 `lsp_check`。
+上述语言均支持单条表达式或语句（模式 4 KiB、源码 2 MiB）。`$X` 在标识符位置绑定一个命名节点，同名捕获结构必须一致。匹配时检查标点，忽略注释。PowerShell 的 `$_.Name` 保留原生语义。`content` 模式下每条命中为一行 JSON，含文件、从 1 起的行号、`rev`、`match_id`、范围与捕获。范围是解码去 BOM、CRLF 转 LF 后的 UTF-8 字节左闭右开区间。捕获预览可能截短，模板始终取原文，`$$` 输出 `$`。默认改写指定文件内**全部**命中。用 `ast.expected_matches` 校验筛选前总数，`ast.match_id` 选取单次命中。每个 AST 项必须带 `expected_rev`，省略 `ast.language` 时按文件路径推断。具有执行权限时可对 AST 改写启用 `format:true`。整批默认强制严格 CAS 和语法检查，拒绝 `best_effort`、过期、无命中、重叠及单文件超过 1,000 处的改写。可与不相交的 hunk、符号编辑共享同一原快照和事务。真实 LSP 文档同步无法保证隔离和零落盘，未开放 `lsp_check`。
 
 **任务证据**　编辑前用 `checkpoint mark` 命名标记。回执分别显示撤回锚点、文件清单和验证基线。每个工作区和会话在外部 `PLUGIN_DATA` 最多保留 1,024 个标签、4 份各 512 KiB 的清单。第 5 次有效采集会提示淘汰了哪份清单，撤回锚点按事务日志保留。工作树采集上限为 4,096 个文件、32 MiB、750 ms，Git HEAD 遍历和备用采集器各有预算。视图用普通文件与 HEAD 原始字节比较，含已跟踪的隐藏文件，排除仅暂存区的改动、清理过滤器、忽略路径、未跟踪的隐藏文件和链接。
 
 在同一工作区和会话给 `changes` 传 `target`。`totals` 统计各区行数，先列归属未知、外部漂移和净变化，再列原有改动和事务路径。按 `cursor.arguments` 或 `--result-offset N --expected-rev REV` 续读，证据变动后从头获取。缺少清单、扫描不全或归因混合时显示部分证据。`omitted` 是本页之后的剩余行数。
 
-受管 Codex 钩子按调用和最深已声明工作区分组，每个根内的完整 `apply_patch` 记一笔事务，同一文件的路径别名共用快照。`PreToolUse` 输入截断时拒绝请求。`PostToolUse` 输入截断时，补丁元数据完整且能确认成功的仍可记账。跨根补丁请分根查看，留意检查点不完整的提示。旧记录沿用原有逐文件边界。先用 `checkpoint rollback last --dry-run` 预览，执行时传回 `--plan-rev REV`（MCP 为 `plan_rev`），沿用相同目标、路径和强制选项。事务变化或手改后需重新预览。宿主负责自身写入的原子性。`apply_edits` 在格式化改变内容后、获取文件锁前，按已启用的模式复检最终语法。
+MCP 传 `read_coverage:true` 可查看同一会话中 `read_slices`、`inspect` 和 `pack_context` 最近交付的源码范围。`read_ranges`、`partial_ranges` 和 `unread_ranges` 对应读取时的 `rev`。`status` 为 `changed` 且两个版本可用时，`changed_envelope` 标明变动的起止范围。写入归属依据事务流水与外部漂移判断。
+
+受管 Codex 钩子按调用和最深已声明工作区分组，每个根内的完整 `apply_patch` 记一笔事务，同一文件的路径别名共用快照。`PreToolUse` 输入截断时拒绝请求。`PostToolUse` 输入截断时，补丁元数据完整且能确认成功的仍可记账。跨根补丁请分根查看，留意检查点不完整的提示。旧记录沿用原有逐文件边界。先用 `checkpoint rollback last --dry-run` 预览，执行时传回 `--plan-rev REV`（MCP 为 `plan_rev`），沿用相同目标、路径和强制选项。`force:true` 预览会对比当前磁盘内容和恢复目标。事务变化或手改后需重新预览。宿主负责自身写入的原子性。`apply_edits` 在格式化改变内容后、获取文件锁前，按已启用的模式复检最终语法。
 
 要在 `changes` 查看 `verify_delta`，请在**标记前**记录获准的验证基线，修改后用相同命令记录结果。调用方与驻留服务均须启用 `verify_delta`。省略会话 ID 时，CLI 优先使用 `AGYRS_SESSION_ID`，再尝试当前工作区的驻留会话，未命中则使用本地默认会话。`--no-ipc` 跳过驻留查询。多会话并行时建议显式指定 `--session-id`。
 
 工作区、会话、检查点及源码清单匹配时，摘要包含 `{new,resolved,existing,verify,tests,complete}`。`complete` 表示比对证据完整，`verify` 表示命令结果，`tests` 表示测试执行情况。缺失、过期或不匹配的证据返回 `unavailable`。`changes` 不执行命令。
 
-**续读**：代码工具的 MCP `structuredContent` 与日志 JSON 返回 `{cursor, remaining, complete}`。沿用原会话、`cwd`，将 `cursor.arguments` 传给 `cursor.tool`。`remaining` 分别是待续行数（含半行）、匹配数、从游标起可读的日志字节数，未知为 `null`。切片保留编码和 `expected_rev`，超长行用从 0 起的 Unicode 字符偏移 `start_char`。单条 `ast`、`symbol` 或单行 `text`/`regex` 内容查询可用 `result_offset` 和有序结果前缀的版本续查，最多 200 项。版本不符须重新查询。转存游标读只读结果快照而非实时源码；若另有 `next_results`，读完当前转存页再用它继续搜索。日志尾部预览可回到字节 0 正向读取。未完成却没有游标时应收窄查询或提高预算；旧范围提示和偏移仍可用。
+**续读**：代码工具的 MCP `structuredContent` 与日志 JSON 返回 `{cursor, remaining, complete}`。沿用原会话、`cwd`，将 `cursor.arguments` 传给 `cursor.tool`。`remaining` 分别是待续行数（含半行）、匹配数、从游标起可读的日志字节数，未知为 `null`。切片保留编码和 `expected_rev`，超长行用从 0 起的 Unicode 字符偏移 `start_char`。单条 `ast`、`symbol` 或单行 `text`/`regex` 内容查询可用 `result_offset` 和有序结果前缀的版本续查，最多 200 项。版本不符须重新查询。`inspect` 和 `trace` 的超长报告可返回指向只读转存快照的 `read_slices` 游标。搜索若另有 `next_results`，读完当前转存页再用它继续搜索。日志尾部预览可回到字节 0 正向读取。未完成却没有游标时应收窄查询或提高预算；旧范围提示和偏移仍可用。
 
 `analyze` 和 `batch_search` 根据实际采集与渲染结果报告 `scan_complete`、`results_omitted` 和 `reasons`。多查询分别使用 `queries[]` 中从 1 编号的 `query_index` 和独立游标。扫描完整时仍可能有后续页。保留 Git 历史并通过 `AGYRS_UNIFIED_BIN` 选择待测引擎后，可用 `node tests/phase1-workflows.mjs --slices` 回放 `8401679` 的 240 行切片和 10,576 字节的合成样例，用 `node tests/phase1-history.mjs` 对照历史任务的冷暖定位结果。外部案例需要 Cargo 离线缓存中的 `bytes 1.12.2` 源码。
 
@@ -250,7 +253,7 @@ LSP 默认懒启，`AGYRS_LSP_DISABLE=1` 优先于显式预热。预热用 `insp
 
 **读取范围与等待时间**
 
-- `trace` 最多扫描 10,000 个文件，仍受 32 MiB 总量和截止时间约束。`pack_context` 单文件上限为 512 KiB，最终输出预算不变。可在工作区根目录 `.ignore` 或 `.antigravityignore` 中写 `!vendor/` 或 `!/build/`，分别放行各层 `vendor` 或仅根 `build`，不改变其他默认排除目录。
+- `trace` 最多扫描 10,000 个文件，仍受 32 MiB 总量和截止时间约束。`pack_context` 单文件上限为 512 KiB，在输出预算内用 `[full]`、`[skeleton]`、`[omitted]` 标明文件树各项的交付情况。可在工作区根目录 `.ignore` 或 `.antigravityignore` 中写 `!vendor/` 或 `!/build/`，分别放行各层 `vendor` 或仅根 `build`，不改变其他默认排除目录。
 - `AGYRS_LSP_START_TIMEOUT_SECS` 设置固定的冷启动等待时间。Rust 默认等待 60 秒，近期有进度时可延长至 90 秒，其他语言默认等待 35 秒。`AGYRS_LSP_QUERY_TIMEOUT_SECS` 设置查询等待时间，默认 15 秒。两者接受 1–120 的整数，超上限取 120，零或无效值沿用默认设置。调用方指定的查询上限和总截止时间仍然生效。
 - **Shell 输出不做凭据替换**，包括作业日志和验证结果。外发前请在宿主配置脱敏。审计记录、命令预览和诊断仍脱敏。`AGYRS_SHELL_SCRUB_ENV` 只过滤子进程继承的环境变量（Codex 默认 `1`，Antigravity 和 CLI 默认 `0`）。
 - Windows Shell 的独立和内联验证与 `exec` 共用命令检查。子进程不继承 `ANTIGRAVITY_*`，即使显式保留也不例外。内联验证在写入后运行，遇到 `HOST_APPROVAL_REQUIRED` 请先看 `write` 和 `rollback`，不要重复应用已成功的修改。
@@ -275,6 +278,7 @@ agyrs refs Registry::select --def-file crates/agyrs-app/src/registry.rs --exclud
 agyrs repo-map --focus crates/agyrs-core/src --mode auto --max-files 30
 agyrs pack crates/agyrs-core/src --from-deps 1 --compress deps --out context.md
 agyrs verify --timeout 120 cargo test --workspace
+agyrs schema --manifest
 agyrs schema batch_search --pretty
 agyrs schema --host codex mcp__agyrs__inspect
 agyrs schema --profile code --skills --pretty
@@ -282,7 +286,8 @@ agyrs schema --profile code --skills --pretty
 # Windows 终端与诊断 CLI
 agyrs doctor --json
 agyrs port-listeners 8080 --check-excluded --json
-agyrs file-locks "D:\path\to\file.lock" --json
+agyrs port-listeners --all --process node --json
+agyrs file-locks "D:\work\build" --max-depth 2 --json
 agyrs audit --last 10
 printf '%s' '{"command":"echo ok"}' | agyrs exec --stdin-json
 ```
@@ -330,7 +335,7 @@ Shell 紧凑纯文本首屏取内联预算和 `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES
 <details>
 <summary><b>Workspace 结构、开发者全检命令与安全规范</b></summary>
 
-完整架构守卫、协作边界与不可退让契约见 [`AGENTS.md`](AGENTS.md) 与 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
+`scripts/hygiene/rust.mjs` 检查工作区依赖、`unsafe` 和控制台切换边界。`crates/agyrs-shell/tests/architecture.rs` 检查 Shell 七层 DAG 与生产代码行数限制。协作边界与不可退让契约见 [`AGENTS.md`](AGENTS.md) 和 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
 
 ```bash
 # L3 全量门禁校验（日常按 crate 迭代可用 `l1 <crate>` / `l2 <crate>`）

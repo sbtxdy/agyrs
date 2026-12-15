@@ -55,16 +55,24 @@ fn number_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\b\d+(?:\.\d+)*\b").expect("valid number regex"))
 }
 
-pub(crate) fn normalize_log_template(line: &str) -> String {
+/// Diagnostic identities retain ordinary numbers (including assertion values).
+pub(crate) fn normalize_volatile_tokens(line: &str) -> String {
     let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
     let s1 = timestamp_re().replace_all(trimmed, "<TS>");
     let s2 = uuid_re().replace_all(&s1, "<UUID>");
-    let s3 = hex_re().replace_all(&s2, "<HEX>");
-    let s4 = duration_re().replace_all(&s3, "<DUR>");
-    number_re().replace_all(&s4, "<NUM>").into_owned()
+    let s3 = hex_re().replace_all(&s2, |caps: &regex::Captures<'_>| {
+        if caps[0].bytes().all(|byte| byte.is_ascii_digit()) {
+            caps[0].to_owned()
+        } else {
+            "<HEX>".to_owned()
+        }
+    });
+    duration_re().replace_all(&s3, "<DUR>").into_owned()
+}
+
+pub(crate) fn normalize_log_template(line: &str) -> String {
+    let stable = normalize_volatile_tokens(line);
+    number_re().replace_all(&stable, "<NUM>").into_owned()
 }
 
 fn is_protected_from_template_fold(line: &str) -> bool {
@@ -78,7 +86,15 @@ fn is_protected_from_template_fold(line: &str) -> bool {
     {
         return true;
     }
-    is_root_cause_header_line(trimmed) || is_error_path_line(trimmed) || is_summary_line(trimmed)
+    static ASSERTION: OnceLock<Regex> = OnceLock::new();
+    let assertion = ASSERTION.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:assert(?:ion(?:error|exception| failed)?|_\w+|[A-Z]\w*)?|expect(?:ed)?|actual|received|left|right|want|got)\b|^[-+]\s+\S|^E\s{2,}")
+            .expect("assertion or diff")
+    });
+    is_root_cause_header_line(trimmed)
+        || is_error_path_line(trimmed)
+        || is_summary_line(trimmed)
+        || assertion.is_match(trimmed)
 }
 
 fn format_preview(line: &str) -> String {
@@ -202,14 +218,8 @@ fn fold_repeating_single_lines(lines: &[String]) -> Vec<String> {
     out
 }
 
-pub(crate) fn fold_repetitive_log_templates(lines: Vec<String>) -> Vec<String> {
-    let foldable_end = lines.len().saturating_sub(PROTECTED_TAIL_LINES);
-    if foldable_end < MIN_SINGLE_RUN {
-        return lines;
-    }
-    let scan_end = foldable_end.min(MAX_TEMPLATE_SCAN_LINES);
-    let prefix = &lines[..scan_end];
-    let templates: Vec<Option<String>> = prefix
+fn fold_window(lines: &[String]) -> Vec<String> {
+    let templates: Vec<Option<String>> = lines
         .iter()
         .map(|line| {
             if is_protected_from_template_fold(line) {
@@ -221,9 +231,28 @@ pub(crate) fn fold_repetitive_log_templates(lines: Vec<String>) -> Vec<String> {
         })
         .collect();
 
-    let after_blocks = fold_repeating_blocks(prefix, &templates);
-    let mut folded = fold_repeating_single_lines(&after_blocks);
-    folded.extend_from_slice(&lines[scan_end..]);
+    let after_blocks = fold_repeating_blocks(lines, &templates);
+    fold_repeating_single_lines(&after_blocks)
+}
+
+pub(crate) fn fold_repetitive_log_templates(mut lines: Vec<String>) -> Vec<String> {
+    let end = lines.len().saturating_sub(PROTECTED_TAIL_LINES);
+    if end < MIN_SINGLE_RUN {
+        return lines;
+    }
+    // Keep the normalization budget bounded even for multi-megabyte captures.
+    // The unexamined middle and the protected tail move through verbatim.
+    let mut folded = if end <= MAX_TEMPLATE_SCAN_LINES {
+        fold_window(&lines[..end])
+    } else {
+        let half = MAX_TEMPLATE_SCAN_LINES / 2;
+        let mut head = fold_window(&lines[..half]);
+        let tail = fold_window(&lines[end - half..end]);
+        head.extend(lines.drain(half..end - half));
+        head.extend(tail);
+        head
+    };
+    folded.extend(lines.into_iter().rev().take(PROTECTED_TAIL_LINES).rev());
     folded
 }
 
@@ -287,6 +316,43 @@ mod tests {
         assert!(
             joined.contains("Caused by: ROOT_CAUSE_PRESERVED"),
             "root cause lost:\n{joined}"
+        );
+    }
+
+    #[test]
+    fn protects_assertions_and_folds_noise_near_the_end_of_a_large_capture() {
+        let mut lines = vec![String::new(); MAX_TEMPLATE_SCAN_LINES + 2];
+        let mut assertions = Vec::new();
+        for label in [
+            "assert_eq!",
+            "AssertionError",
+            "Expected",
+            "Received",
+            "left",
+            "right",
+            "E   assert",
+        ] {
+            for i in 0..8 {
+                assertions.push(format!("{label}: value {i} for this assertion"));
+            }
+        }
+        lines.extend(assertions.clone());
+        lines.extend((0..18).map(|n| format!("retrying upstream connection after {n}ms")));
+        let tail: Vec<_> = (0..PROTECTED_TAIL_LINES)
+            .map(|n| format!("tail {n}"))
+            .collect();
+        lines.extend(tail.clone());
+        let folded = fold_repetitive_log_templates(lines);
+        assert!(folded.ends_with(&tail));
+        assert!(
+            folded
+                .windows(assertions.len())
+                .any(|slice| slice == assertions)
+        );
+        assert!(
+            folded
+                .iter()
+                .any(|line| line.contains("folded 17 similar lines"))
         );
     }
 

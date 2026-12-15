@@ -72,10 +72,18 @@ fn scan_sql_line(line: &str, state: &mut SqlScanState) -> (String, bool, bool) {
             }
             continue;
         }
+        if line.is_char_boundary(k)
+            && let Some(len) = quoted_identifier(&line[k..])
+        {
+            code.push_str(&line[k..k + len]);
+            k += len;
+            continue;
+        }
         if b == b'-' && next == Some(b'-') {
             break;
         }
         if b == b'/' && next == Some(b'*') {
+            code.push(' ');
             state.in_block_comment = true;
             k += 2;
             continue;
@@ -135,6 +143,114 @@ fn clean_sql_name(raw: &str) -> String {
         .join(".")
 }
 
+// Return the end of a quoted identifier, including doubled delimiters.
+fn quoted_identifier(text: &str) -> Option<usize> {
+    let end = match *text.as_bytes().first()? {
+        b'"' | b'`' => text.as_bytes()[0],
+        b'[' => b']',
+        _ => return None,
+    };
+    let bytes = text.as_bytes();
+    let mut at = 1;
+    while at < bytes.len() {
+        if bytes[at] == end {
+            at += 1;
+            if bytes.get(at) != Some(&end) {
+                return Some(at);
+            }
+        }
+        at += 1;
+    }
+    None
+}
+
+#[derive(Default)]
+struct TableColumns {
+    depth: usize,
+    done: bool,
+    expecting_column: bool,
+}
+
+impl TableColumns {
+    fn scan(&mut self, mut code: &str, line: usize, table: &mut OutlineSymbol) {
+        while !self.done {
+            code = code.trim_start();
+            let Some(first) = code.chars().next() else {
+                break;
+            };
+            if self.depth == 0 && first != '(' {
+                // CREATE TABLE AS SELECT and LIKE have no column list.
+                self.done = true;
+                return;
+            }
+            if let Some(end) = quoted_identifier(code) {
+                if self.expecting_column {
+                    let delimiter = &code[end - 1..end];
+                    let name = code[1..end - 1].replace(&delimiter.repeat(2), delimiter);
+                    self.add_column(table, name, line);
+                }
+                code = &code[end..];
+                continue;
+            }
+            match first {
+                '(' => {
+                    self.depth += 1;
+                    self.expecting_column = self.depth == 1;
+                }
+                ')' => {
+                    self.depth -= 1;
+                    self.done = self.depth == 0;
+                }
+                ',' if self.depth == 1 => {
+                    self.expecting_column = true;
+                }
+                _ if self.expecting_column => {
+                    let end = code
+                        .find(|c: char| !c.is_alphanumeric() && c != '_' && c != '$')
+                        .unwrap_or(code.len());
+                    let name = &code[..end];
+                    let keyword = name.to_ascii_uppercase();
+                    if matches!(
+                        keyword.as_str(),
+                        "PRIMARY"
+                            | "UNIQUE"
+                            | "CHECK"
+                            | "FOREIGN"
+                            | "CONSTRAINT"
+                            | "INDEX"
+                            | "KEY"
+                            | "EXCLUDE"
+                            | "LIKE"
+                            | "FULLTEXT"
+                            | "SPATIAL"
+                            | "PERIOD"
+                    ) {
+                        self.expecting_column = false;
+                    } else {
+                        self.add_column(table, name.into(), line);
+                    }
+                }
+                _ => {}
+            }
+            code = &code[first.len_utf8()..];
+        }
+    }
+
+    fn add_column(&mut self, table: &mut OutlineSymbol, name: String, line: usize) {
+        self.expecting_column = false;
+        if name.is_empty() {
+            return;
+        }
+        if table.fields.len() < 256 {
+            table.fields.push(name.clone());
+        }
+        if table.children.len() < 256 {
+            table
+                .children
+                .push(leaf_symbol("column", name, (line, line), true));
+        }
+    }
+}
 pub(crate) fn extract_sql_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
     let mut symbols: Vec<OutlineSymbol> = Vec::new();
     let mut state = SqlScanState {
@@ -143,9 +259,11 @@ pub(crate) fn extract_sql_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
         dollar_tag: None,
     };
     let mut active_idx: Option<usize> = None;
+    let mut columns = TableColumns::default();
 
     for (i, &line) in lines.iter().enumerate() {
         let (code, has_semi, started_inside) = scan_sql_line(line, &mut state);
+        let mut body = code.as_str();
         if !started_inside && let Some(caps) = sql_create_re().captures(&code) {
             if let Some(prev) = active_idx.take() {
                 let start = symbols[prev].start_line;
@@ -153,8 +271,15 @@ pub(crate) fn extract_sql_symbols(lines: &[&str]) -> Vec<OutlineSymbol> {
             }
             let kind = caps[1].to_ascii_lowercase();
             let name = clean_sql_name(&caps[2]);
+            body = &code[caps.get(2).expect("SQL name capture").end()..];
+            columns = TableColumns::default();
             symbols.push(leaf_symbol(kind, name, (i + 1, i + 1), true));
             active_idx = Some(symbols.len() - 1);
+        }
+        if let Some(idx) = active_idx
+            && symbols[idx].kind == "table"
+        {
+            columns.scan(body, i + 1, &mut symbols[idx]);
         }
         if let Some(idx) = active_idx
             && has_semi

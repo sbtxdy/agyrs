@@ -57,7 +57,10 @@ pub fn build_rename_symbol_definition(inline_max_bytes: usize) -> Value {
                 "new_name": { "type": "string", "description": "Replacement name." },
                 "dry_run": { "type": "boolean", "description": "Preview without writing." },
                 "show_diff": { "type": "boolean", "description": "Include diff preview." },
-                "strict_rev": { "type": "boolean", "description": "Strict CAS revision check." },
+                "strict_rev": { "type": "boolean", "default": true, "description": "Strict CAS (default true)." },
+                "auto_mark": { "type": "boolean", "description": "Mark first-write." },
+                "rollback_on_verify_fail": { "type": "boolean", "description": "Undo on sync verify failure." },
+                "plan_id": { "type": "string", "description": "Bind commit to dry_run." },
                 "syntax_check": { "type": "string", "enum": ["off", "warn", "strict"], "description": "Syntax gate (default warn)." },
                 "verify": { "type": "string", "description": "Verify command." },
                 "verify_cwd": { "type": "string", "description": "Verify working dir." },
@@ -90,8 +93,13 @@ struct RenameSymbolArgs {
     dry_run: bool,
     #[serde(default, deserialize_with = "deserialize_null_default_bool")]
     show_diff: bool,
+    strict_rev: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_null_default_bool")]
-    strict_rev: bool,
+    auto_mark: bool,
+    #[serde(default, deserialize_with = "deserialize_null_default_bool")]
+    rollback_on_verify_fail: bool,
+    #[serde(default, deserialize_with = "deserialize_plan_id")]
+    plan_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_trimmed_opt_string")]
     syntax_check: Option<String>,
     #[serde(default)]
@@ -119,11 +127,26 @@ struct ParsedRenameSymbolArgs {
     dry_run: bool,
     show_diff: bool,
     strict_rev: bool,
+    auto_mark: bool,
+    rollback_on_verify_fail: bool,
+    plan_id: Option<String>,
     syntax_check: SyntaxCheckMode,
     verify: Option<VerifySpec>,
     verify_present: bool,
     max_verify_chars: Option<usize>,
     session_id: Option<String>,
+}
+
+fn deserialize_plan_id<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let id = String::deserialize(deserializer)?;
+    if id.len() != 64 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(serde::de::Error::custom(
+            "plan_id requires the 64-hex identifier from an atomic dry_run",
+        ));
+    }
+    Ok(Some(id.to_ascii_lowercase()))
 }
 
 fn parse_verify_fields(
@@ -184,6 +207,11 @@ fn parse_rename_symbol_args(args: Value) -> Result<ParsedRenameSymbolArgs, ToolO
     let new_name = raw
         .new_name
         .ok_or_else(|| ToolOutput::err("Error: 'new_name' must be a non-empty string."))?;
+    if raw.dry_run && raw.plan_id.is_some() {
+        return Err(ToolOutput::err(
+            "Error: 'plan_id' requires a commit after dry_run.",
+        ));
+    }
     let line = check_range(raw.line, "line", 1, usize::MAX).map_err(ToolOutput::err)?;
     let syntax_check = match raw.syntax_check.as_deref() {
         None => SyntaxCheckMode::Warn,
@@ -199,6 +227,12 @@ fn parse_rename_symbol_args(args: Value) -> Result<ParsedRenameSymbolArgs, ToolO
         raw.verify_timeout_ms,
     )
     .map_err(ToolOutput::err)?;
+    if raw.rollback_on_verify_fail && (verify.is_none() || raw.verify_foreground_wait_ms.is_some())
+    {
+        return Err(ToolOutput::err(
+            "Error: 'rollback_on_verify_fail' requires synchronous 'verify' without 'verify_foreground_wait_ms'.",
+        ));
+    }
     let max_verify_chars = check_range(raw.max_verify_chars, "max_verify_chars", 1, 1_048_576)
         .map_err(ToolOutput::err)?;
 
@@ -210,13 +244,36 @@ fn parse_rename_symbol_args(args: Value) -> Result<ParsedRenameSymbolArgs, ToolO
         symbol: raw.symbol,
         dry_run: raw.dry_run,
         show_diff: raw.show_diff,
-        strict_rev: raw.strict_rev,
+        strict_rev: raw.strict_rev.unwrap_or(true),
+        auto_mark: raw.auto_mark,
+        rollback_on_verify_fail: raw.rollback_on_verify_fail,
+        plan_id: raw.plan_id,
         syntax_check,
         verify,
         verify_present,
         max_verify_chars,
         session_id: raw.session_id,
     })
+}
+
+impl ParsedRenameSymbolArgs {
+    fn into_request(self, edits: Vec<FileEditInput>) -> ApplyEditsRequest {
+        ApplyEditsRequest {
+            edits,
+            dry_run: self.dry_run,
+            plan_id: self.plan_id,
+            auto_mark: self.auto_mark,
+            show_diff: self.show_diff,
+            syntax_check: self.syntax_check,
+            rollback_on_verify_fail: self.rollback_on_verify_fail,
+            strict_rev: self.strict_rev,
+            verify_timeout_ms: self.verify.as_ref().and_then(|v| v.timeout_ms),
+            verify: self.verify,
+            max_verify_chars: self.max_verify_chars,
+            session_id: self.session_id,
+            ..Default::default()
+        }
+    }
 }
 
 fn format_lsp_path_for_edit(cwd: &Path, target: &Path) -> String {
@@ -409,6 +466,11 @@ async fn run_rename_symbol_inner(
     })?;
 
     if plan.ops.is_empty() {
+        if parsed.plan_id.is_some() {
+            return Err(ToolOutput::err(
+                "Stale plan_id: LSP returned no edits. Obtain a fresh dry_run.",
+            ));
+        }
         return Ok(without_edits(
             ToolOutput::ok(format!(
                 "[effects: none] LSP ({}) returned 0 workspace edits for rename to '{}'.",
@@ -436,29 +498,13 @@ async fn run_rename_symbol_inner(
             _ => None,
         })
         .collect();
-    let edit_inputs = ops_to_edit_inputs(cwd, plan.ops);
-
-    let verify_timeout_ms = parsed.verify.as_ref().and_then(|v| v.timeout_ms);
-    let req = ApplyEditsRequest {
-        edits: edit_inputs,
-        dry_run: parsed.dry_run,
-        best_effort: false,
-        show_diff: parsed.show_diff,
-        format: false,
-        syntax_check: parsed.syntax_check,
-        rollback_on_verify_fail: false,
-        strict_rev: parsed.strict_rev,
-        verify: parsed.verify,
-        verify_timeout_ms,
-        max_verify_chars: parsed.max_verify_chars,
-        session_id: parsed.session_id,
-        ..Default::default()
-    };
+    let dry_run = parsed.dry_run;
+    let req = parsed.into_request(ops_to_edit_inputs(cwd, plan.ops));
 
     let mut out = edits
         .apply_request_with_cancel(req, cwd, cfg, analyzer, &call)
         .await;
-    if !parsed.dry_run && output_mutated_disk(&out) {
+    if !dry_run && output_mutated_disk(&out) {
         notify_after_write(
             &changed_paths,
             created,
@@ -631,30 +677,49 @@ mod tests {
         let inputs = ops_to_edit_inputs(&dir, ops);
         assert_eq!(inputs.len(), 1);
         let services = EditServices::default();
-        let req = ApplyEditsRequest {
-            edits: inputs,
-            dry_run: false,
-            best_effort: false,
-            show_diff: false,
-            format: false,
-            syntax_check: SyntaxCheckMode::Off,
-            rollback_on_verify_fail: false,
-            strict_rev: true,
-            verify: None,
-            verify_timeout_ms: None,
-            max_verify_chars: None,
-            session_id: None,
-            ..Default::default()
+        let apply = async |args: Value, edits: &EditServices| {
+            let parsed = parse_rename_symbol_args(args).unwrap();
+            let request = parsed.into_request(inputs.clone());
+            edits
+                .apply_request_with_cancel(
+                    request,
+                    &dir,
+                    ToolRuntimeConfig::default(),
+                    Arc::new(agyrs_outline::TreeSitterAstAnalyzer),
+                    &ToolCallOverrides {
+                        session_id: Some("rename-session".into()),
+                        ..Default::default()
+                    },
+                )
+                .await
         };
-        let out = services
-            .apply_request_with_cancel(
-                req,
-                &dir,
-                ToolRuntimeConfig::default(),
-                Arc::new(agyrs_outline::TreeSitterAstAnalyzer),
-                &ToolCallOverrides::default(),
-            )
-            .await;
+        let mut args = json!({"path":"old_mod.rs", "symbol":"old_name", "new_name":"new_name",
+            "dry_run":true, "syntax_check":"off"});
+        let preview = apply(args.clone(), &services).await;
+        assert!(!preview.is_error, "{}", preview.text);
+        let receipt = preview.structured_content.unwrap();
+        assert_eq!(receipt["write"], "preview");
+        args["dry_run"] = json!(false);
+        args["plan_id"] = receipt["plan_id"].clone();
+        for (key, value) in [
+            ("session_id", json!("different")),
+            ("strict_rev", json!(false)),
+        ] {
+            let mut changed = args.clone();
+            changed[key] = value;
+            let out = apply(changed, &services).await;
+            assert!(out.is_error && out.text.contains("plan_id"), "{}", out.text);
+        }
+        let restricted = services.clone().with_read_only_dirs(vec![dir.clone()]);
+        let denied = apply(args.clone(), &restricted).await;
+        assert!(
+            denied.is_error && denied.text.contains("read-only"),
+            "{}",
+            denied.text
+        );
+        assert_eq!(std::fs::read_to_string(&old_p).unwrap(), orig);
+        assert!(!new_p.exists());
+        let out = apply(args, &services).await;
         assert!(!out.is_error, "merged rename+edit failed: {}", out.text);
         let state = out.structured_content.expect("rename receipt");
         assert_eq!(state["write"], "applied");
@@ -708,7 +773,7 @@ mod tests {
         assert_eq!(parsed.new_name, "renamed_fn");
         assert!(!parsed.dry_run);
         assert!(!parsed.show_diff);
-        assert!(!parsed.strict_rev);
+        assert!(parsed.strict_rev);
         assert_eq!(parsed.syntax_check, SyntaxCheckMode::Warn);
         assert!(!parsed.verify_present);
         assert!(parsed.session_id.is_none());
@@ -743,6 +808,60 @@ mod tests {
         .expect("empty verify preserves verify_present");
         assert!(empty_verify.verify_present);
         assert!(empty_verify.verify.is_none());
+    }
+
+    #[test]
+    fn rename_binds_strict_defaults_and_rejects_invalid_commit_options() {
+        let base = json!({"path":"app.rs", "new_name":"updated"});
+        assert!(parse_rename_symbol_args(base.clone()).unwrap().strict_rev);
+        for invalid in [
+            json!({"plan_id":""}),
+            json!({"plan_id":null}),
+            json!({"plan_id":"x".repeat(64)}),
+            json!({"plan_id":"a".repeat(64), "dry_run":true}),
+            json!({"rollback_on_verify_fail":true}),
+            json!({"verify":"exit 1", "rollback_on_verify_fail":true, "verify_foreground_wait_ms":1}),
+        ] {
+            let mut args = base.clone();
+            args.as_object_mut()
+                .unwrap()
+                .extend(invalid.as_object().unwrap().clone());
+            assert!(parse_rename_symbol_args(args).is_err(), "{invalid}");
+        }
+        let parsed = parse_rename_symbol_args(json!({
+            "path":"app.rs", "new_name":"updated", "plan_id":"A".repeat(64),
+            "strict_rev":false, "auto_mark":true, "rollback_on_verify_fail":true,
+            "verify":"exit 1"
+        }))
+        .unwrap();
+        let request = parsed.into_request(Vec::new());
+        assert!(!request.strict_rev);
+        assert!(request.auto_mark && request.rollback_on_verify_fail);
+        assert_eq!(request.plan_id.unwrap(), "a".repeat(64));
+        assert_eq!(request.verify.unwrap().command, "exit 1");
+    }
+
+    #[tokio::test]
+    async fn rename_rollback_cannot_bypass_disabled_verification() {
+        let out = run_rename_symbol_tool(
+            json!({"path":"absent.rs", "new_name":"updated", "verify":"exit 1",
+                "rollback_on_verify_fail":true, "plan_id":"a".repeat(64)}),
+            &std::env::temp_dir(),
+            ToolRuntimeConfig::default(),
+            Arc::new(agyrs_outline::TreeSitterAstAnalyzer),
+            EditServices::default().with_command_execution(false),
+            ToolCallOverrides::default(),
+            false,
+        )
+        .await;
+        assert!(
+            out.is_error && out.text.contains("disabled"),
+            "{}",
+            out.text
+        );
+        let state = out.structured_content.unwrap();
+        assert_eq!(state["write"], "none");
+        assert_eq!(state["verify"], "skipped");
     }
 
     #[test]

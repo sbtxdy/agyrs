@@ -387,6 +387,98 @@ fn pack_diff_with_directory_scope_only_packs_changed_files() {
     );
 }
 
+#[tokio::test]
+async fn pack_analyze_reserves_the_prefix_before_accepting_the_last_file() {
+    let dir = TempDirGuard::new("pack_prefix");
+    dir.write("a.txt", "first");
+    dir.write("b.txt", &format!("{}last", "b".repeat(600)));
+    let cfg = ToolRuntimeConfig::default();
+    let mut args = json!({
+        "action": "pack_context", "paths": ["a.txt", "b.txt"], "line_numbers": false
+    });
+    let full = crate::run_analyze(args.clone(), dir.path(), cfg, analyzer()).await;
+    assert!(full.text.contains("b.txt [full]") && full.text.contains("last"));
+    // Without the outer prefix both blocks fit, including the tree label reserve.
+    let limit = full.text.chars().count() - 1;
+    args["max_chars"] = json!(limit);
+    let mut reads = Vec::new();
+    let out = crate::with_pack_reads(
+        crate::run_analyze(args, dir.path(), cfg, analyzer()),
+        |_, source, end| reads.push((source.to_owned(), end)),
+    )
+    .await;
+    assert!(out.text.chars().count() <= limit);
+    assert!(
+        out.text.contains("a.txt [full]") && out.text.contains("b.txt [omitted]"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("1 more file(s) omitted by budget"));
+    assert_eq!(reads, [(String::from("first"), 1)]);
+    assert_eq!(out.structured_content.unwrap()["results_omitted"], true);
+}
+
+#[tokio::test]
+async fn pack_wire_budget_counts_escaped_bytes_and_visible_numbered_rows() {
+    let dir = TempDirGuard::new("pack_wire");
+    let source = "row-中文\t\"\\\"\\\n".repeat(200);
+    dir.write("dense.txt", &source);
+    let cfg = ToolRuntimeConfig::with_inline_max_bytes(1024);
+    let mut reads = Vec::new();
+    let out = crate::with_pack_reads(
+        crate::run_analyze(
+            json!({"action":"pack_context", "paths":["dense.txt"], "max_chars":1024}),
+            dir.path(),
+            cfg,
+            analyzer(),
+        ),
+        |_, original, end| {
+            assert_eq!(original, source);
+            reads.push(end);
+        },
+    )
+    .await;
+    assert_eq!(
+        agyrs_core::budget::clamp_tool_output_to_wire_bytes(out.clone(), 1024),
+        out
+    );
+    assert!(out.text.contains("dense.txt [partial]"), "{}", out.text);
+    let visible = out.text.matches(" | row-").count();
+    assert!((1..200).contains(&visible));
+    assert_eq!(reads, [visible]);
+    let metadata = out.structured_content.unwrap();
+    assert_eq!(metadata["complete"], false);
+    assert_eq!(metadata["reasons"], json!(["output_budget"]));
+}
+
+#[tokio::test]
+async fn pack_partial_excludes_synthetic_markers_and_split_lines_from_reads() {
+    let dir = TempDirGuard::new("pack_partial_rows");
+    let marker = "... [truncated to fit budget; raise max_chars or read by line range]";
+    let head = "a".repeat(300);
+    let tail = "界".repeat(900);
+    for (body, expected) in [
+        (format!("{head}\n{marker}\n{tail}"), vec![1]),
+        (tail, vec![]),
+    ] {
+        dir.write("a.txt", &body);
+        let mut reads = Vec::new();
+        let out = crate::with_pack_reads(
+            crate::run_analyze(
+                json!({"action":"pack_context", "paths":["a.txt"], "line_numbers":false, "max_chars":600}),
+                dir.path(),
+                ToolRuntimeConfig::default(),
+                analyzer(),
+            ),
+            |_, _, end| reads.push(end),
+        )
+        .await;
+        assert!(out.text.contains("a.txt [partial]"), "{}", out.text);
+        assert_eq!(out.text.matches(marker).count(), 1);
+        assert_eq!(reads, expected, "{}", out.text);
+    }
+}
+
 fn arb_unicode_body() -> impl Strategy<Value = String> {
     proptest::collection::vec(
         prop_oneof![
@@ -525,6 +617,8 @@ fn pack_budget_fallback_avoids_zero_files_and_skeleton_filters_exported() {
         "expected budget fallback marker:\n{}",
         out.text
     );
+    assert!(out.text.contains("a_big.rs [skeleton]"), "{}", out.text);
+    assert!(out.text.contains("b_small.rs [full]"), "{}", out.text);
     assert!(out.text.contains("pub fn tiny_ok()"), "{}", out.text);
 
     // Non-AST oversized first file still emits truncated head rather than 0/N files, and second fits.

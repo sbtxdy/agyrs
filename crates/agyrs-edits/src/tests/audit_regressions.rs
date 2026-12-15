@@ -18,7 +18,6 @@ use std::fs;
 use std::io;
 use std::sync::Arc;
 
-#[cfg(windows)]
 #[tokio::test]
 async fn windows_drive_relative_paths_rejected_while_msys_paths_allowed() {
     let dir = TestDir::new("drive-relative");
@@ -106,7 +105,6 @@ async fn windows_drive_relative_paths_rejected_while_msys_paths_allowed() {
     }
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn external_unc_paths_rejected_lexically_without_smb_stat() {
     let dir = TestDir::new("unc-lexical-guard");
@@ -402,7 +400,6 @@ async fn workspace_cwd_write_boundary_rejects_escapes_by_default() {
     );
 
     // 8. Windows verbatim `\\?\` base_cwd must NOT falsely reject in-workspace absolute paths.
-    #[cfg(windows)]
     {
         if let Ok(verbatim_ws) = fs::canonicalize(&workspace) {
             let verbatim_ok = run_apply_edits_with_outside_cwd(
@@ -588,7 +585,7 @@ async fn rollback_removes_created_dirs_in_lifo_order_before_restoring_deleted_fi
     );
 
     // 2. End-to-end `rollback_on_verify_fail: true` also removes `config/` dir before restoring `config` file.
-    let fail_cmd = if cfg!(windows) && find_windows_git_bash().is_none() {
+    let fail_cmd = if find_windows_git_bash().is_none() {
         "echo verify-boom 1>&2 & exit /b 1"
     } else {
         "echo verify-boom >&2; exit 1"
@@ -778,7 +775,6 @@ async fn end_target_reindents_space_step_scales_and_eof_insert_after_preserves_b
     );
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn windows_case_only_rename_without_hunks_rejects_readonly_file() {
     use std::path::Path;
@@ -1519,7 +1515,6 @@ async fn create_overwrite_over_out_of_workspace_symlink_matches_dry_run_and_comm
 #[test]
 fn case_only_rename_restores_permissions_and_symlink_on_rollback() {
     use crate::commit::fs_ops::create_file_symlink;
-    #[cfg(windows)]
     use crate::commit::fs_ops::resolve_actual_disk_path;
     use crate::commit::transaction::{commit_planned_writes, rollback_committed_receipt};
     use crate::plan::planner::cas_meta_from_fs;
@@ -1567,7 +1562,6 @@ fn case_only_rename_restores_permissions_and_symlink_on_rollback() {
         "case-only rename must restore symlink entry"
     );
     assert_eq!(fs::read_link(&sym_dest).expect("read_link"), target_file);
-    #[cfg(windows)]
     assert_eq!(resolve_actual_disk_path(&sym_dest), Some(sym_dest.clone()));
 
     let sym_rb_failures =
@@ -1585,7 +1579,6 @@ fn case_only_rename_restores_permissions_and_symlink_on_rollback() {
         fs::read(&sym_src).expect("read restored regular"),
         b"replaced-regular\n"
     );
-    #[cfg(windows)]
     assert_eq!(resolve_actual_disk_path(&sym_src), Some(sym_src.clone()));
 }
 
@@ -1627,7 +1620,6 @@ fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservati
         fs::read(&case_dest).expect("read edited dest"),
         edited_bytes
     );
-    #[cfg(windows)]
     assert_eq!(
         resolve_actual_disk_path(&case_dest),
         Some(case_dest.clone())
@@ -1643,7 +1635,6 @@ fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservati
         orig_bytes,
         "rollback must restore original_bytes instead of keeping edited backup"
     );
-    #[cfg(windows)]
     assert_eq!(resolve_actual_disk_path(&case_src), Some(case_src.clone()));
 
     // 2. Mid-tx rollback via hook where CaseRenamed (hunk_count = 1) holds a `.agy-bak` hop path
@@ -1689,7 +1680,6 @@ fn rollback_case_rename_with_edits_atomic_backup_restore_and_recovery_preservati
         "mid-tx CaseRenamed backup restore must succeed cleanly: {rollback_failures:?}"
     );
     assert_eq!(fs::read(&mid_src).expect("restored mid.rs"), orig_bytes);
-    #[cfg(windows)]
     assert_eq!(resolve_actual_disk_path(&mid_src), Some(mid_src.clone()));
     assert!(!fail_target.exists());
 

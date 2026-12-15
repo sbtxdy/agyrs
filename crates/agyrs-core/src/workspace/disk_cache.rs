@@ -1070,7 +1070,6 @@ mod tests {
         )
     }
 
-    #[cfg(windows)]
     #[test]
     fn scoped_windows_reuse_only_requested_text_and_preserve_the_full_snapshot() {
         let root = canonicalize_best_effort(&make_temp_dir("scoped"));
@@ -1148,7 +1147,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(windows)]
     #[test]
     fn scoped_extension_reserves_resident_index_bytes_on_both_paths() {
         const BUDGET: usize = 200;
@@ -1200,7 +1198,6 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(windows)]
     #[test]
     fn scoped_load_checks_stamps_and_exclusions_even_with_matching_fingerprints() {
         let root = canonicalize_best_effort(&make_temp_dir("scoped-stamp"));

@@ -11,25 +11,27 @@ pub(crate) struct NodeTests {
     pub passed_count: Option<u64>,
 }
 
-pub(crate) fn node_tests<'a>(lines: impl Iterator<Item = &'a str>) -> NodeTests {
+// Node wraps a file with no matching tests in a successful TAP item.
+// Only discount the item paired with the empty plan and matching label.
+pub(super) fn is_empty_file_result(lines: &[&str]) -> bool {
+    let [.., "1..0", subtest, item] = lines else {
+        return false;
+    };
+    let Some((number, label)) = item.strip_prefix("ok ").and_then(|s| s.split_once(" - ")) else {
+        return false;
+    };
+    number.parse::<u64>().is_ok() && subtest.strip_prefix("# Subtest: ") == Some(label)
+}
+
+pub(crate) fn node_tests(lines: &[&str]) -> NodeTests {
     let mut result = NodeTests::default();
-    let mut previous = "";
-    let mut before = "";
     let mut files = 0u64;
     let mut possible_files = 0u64;
     let mut total = 0;
     let mut placeholders = 0;
     let mut uncertain = 0;
-    for line in lines {
-        // Node 26 wraps a file with no matching tests in a successful TAP item.
-        // Only discount the item paired with the empty plan and matching label.
-        if before == "1..0"
-            && let Some(name) = previous.strip_prefix("# Subtest: ")
-            && let Some((number, label)) =
-                line.strip_prefix("ok ").and_then(|s| s.split_once(" - "))
-            && number.parse::<u64>().is_ok()
-            && name == label
-        {
+    for (index, &line) in lines.iter().enumerate() {
+        if is_empty_file_result(&lines[..=index]) {
             files += 1;
         } else if line.starts_with("✔ ")
             && static_re!(r"^✔ .+\.[cm]?[jt]s \([0-9.]+m?s\)$").is_match(line)
@@ -38,8 +40,6 @@ pub(crate) fn node_tests<'a>(lines: impl Iterator<Item = &'a str>) -> NodeTests 
             // deliberately named after a file. Only TAP carries the empty plan.
             possible_files += 1;
         }
-        before = previous;
-        previous = line;
         let Some((key, count)) = line
             .strip_prefix("# ")
             .or_else(|| line.strip_prefix("ℹ "))

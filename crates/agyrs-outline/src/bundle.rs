@@ -107,6 +107,9 @@ pub(crate) fn analyze_bundle(path: &Path, source: &str, req: AstBundleRequest) -
             | FileLang::Toml
             | FileLang::Yaml
             | FileLang::Bash => extract_markup_config_symbols_from_root(lang, root, &ctx),
+            FileLang::PowerShell if crate::ts::powershell::is_manifest(path) => {
+                crate::ts::powershell::manifest_keys(root, &ctx, 0)
+            }
             _ => extract_code_symbols_from_root(lang, root, &ctx),
         }
     } else {

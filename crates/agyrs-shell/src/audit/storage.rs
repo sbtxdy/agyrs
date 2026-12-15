@@ -5,7 +5,7 @@ use super::redaction::{redact_command, redact_text};
 use crate::shared::limits::AUDIT_MAX_BYTES;
 use crate::shared::win_path::retry_sharing;
 use crate::win32::{NamedPipeLockError, with_named_pipe_lock};
-use chrono::{SecondsFormat, Utc};
+use jiff::Timestamp;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -72,7 +72,7 @@ impl AuditRecord {
     /// Create a new record stamped with the current UTC RFC3339 millisecond timestamp.
     pub fn now_utc() -> Self {
         Self {
-            ts: Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true),
+            ts: format!("{:.3}", Timestamp::now()),
             ..Self::default()
         }
     }
@@ -103,32 +103,23 @@ impl AuditDirCheck {
     }
 }
 
-/// Resolve the audit state directory from a custom lookup (`LOCALAPPDATA` -> `XDG_STATE_HOME` -> `temp_dir`).
+/// Use the local application data directory when set, falling back to the temporary directory.
 pub fn audit_dir_from<'a, F>(get: F, temp_dir: PathBuf) -> PathBuf
 where
     F: Fn(&str) -> Option<&'a str>,
 {
-    let non_empty = |k| get(k).map(str::trim).filter(|v| !v.is_empty());
-    let base = non_empty("LOCALAPPDATA")
-        .or_else(|| non_empty("XDG_STATE_HOME"))
+    let base = get("LOCALAPPDATA")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .unwrap_or(temp_dir);
     base.join("agyrs-shell")
 }
 
-/// Resolve the default audit state directory (`%LOCALAPPDATA%\agyrs-shell`, falling back to
-/// `XDG_STATE_HOME` or `%TEMP%\agyrs-shell`).
+/// Resolve `%LOCALAPPDATA%\agyrs-shell`, falling back to `%TEMP%\agyrs-shell`.
 pub fn audit_dir() -> PathBuf {
     let local = std::env::var("LOCALAPPDATA").ok();
-    let xdg = std::env::var("XDG_STATE_HOME").ok();
-    audit_dir_from(
-        |k| match k {
-            "LOCALAPPDATA" => local.as_deref(),
-            "XDG_STATE_HOME" => xdg.as_deref(),
-            _ => None,
-        },
-        std::env::temp_dir(),
-    )
+    audit_dir_from(|_| local.as_deref(), std::env::temp_dir())
 }
 
 /// Path to the active audit JSONL log (`<audit_dir>\audit.jsonl`).
@@ -183,7 +174,7 @@ fn serialize_jsonl(record: &AuditRecord) -> io::Result<String> {
 /// collapsing records larger than [`AUDIT_RECORD_MAX_BYTES`] (64 KiB) to a correlatable summary.
 pub(crate) fn format_audit_line(mut record: AuditRecord) -> io::Result<String> {
     if record.ts.is_empty() {
-        record.ts = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        record.ts = format!("{:.3}", Timestamp::now());
     }
 
     if let Some(cmd) = record.command.as_deref() {

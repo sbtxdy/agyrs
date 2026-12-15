@@ -86,3 +86,17 @@ pub fn end(complete: bool) -> Value {
 pub fn overhead(metadata: &Value) -> usize {
     metadata.to_string().len() + 24
 }
+
+pub fn omit_for_budget(metadata: &mut Value) {
+    metadata["complete"] = Value::Bool(false);
+    metadata["remaining"] = Value::Null;
+    metadata["results_omitted"] = Value::Bool(true);
+    if metadata["reasons"].as_array().is_none() {
+        metadata["reasons"] = json!([]);
+    }
+    if let Some(reasons) = metadata["reasons"].as_array_mut()
+        && !reasons.iter().any(|reason| reason == "output_budget")
+    {
+        reasons.push(Value::from("output_budget"));
+    }
+}

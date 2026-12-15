@@ -35,10 +35,51 @@ pub fn test_base(path: &Path) -> Option<&str> {
     }
 }
 
+// Keep runner-specific test_base separate: affected_tests uses it to select commands.
 pub fn is_test_path(path: &Path) -> bool {
-    test_base(path).is_some()
-        || (path.extension().and_then(|ext| ext.to_str()) == Some("rs")
-            && path.file_stem().and_then(|stem| stem.to_str()) == Some("tests"))
+    if test_base(path).is_some() {
+        return true;
+    }
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let Some(ext) = path.extension().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if ext == "rs" {
+        return stem == "tests";
+    }
+    let has_test_suffix = |name: &str| {
+        name.rsplit_once(['.', '_', '-'])
+            .is_some_and(|(_, suffix)| {
+                suffix.eq_ignore_ascii_case("test") || suffix.eq_ignore_ascii_case("tests")
+            })
+    };
+    let named = match detect_file_lang(path) {
+        Some(FileLang::PowerShell) if ext.eq_ignore_ascii_case("ps1") => has_test_suffix(stem),
+        Some(FileLang::Cpp | FileLang::CSharp | FileLang::Java) => {
+            has_test_suffix(stem)
+                || stem.ends_with("Test")
+                || stem.ends_with("Tests")
+                || stem.ends_with("TestCase")
+                || stem.starts_with("test_")
+                || stem
+                    .strip_prefix("Test")
+                    .is_some_and(|s| s.starts_with(char::is_uppercase))
+        }
+        Some(FileLang::C) if ext.eq_ignore_ascii_case("h") => {
+            has_test_suffix(stem) || stem.starts_with("test_")
+        }
+        _ => return false,
+    };
+    named
+        || path.parent().is_some_and(|parent| {
+            parent.iter().filter_map(|part| part.to_str()).any(|dir| {
+                dir.eq_ignore_ascii_case("tests")
+                    || dir.eq_ignore_ascii_case("test")
+                    || (ext.eq_ignore_ascii_case("cs") && has_test_suffix(dir))
+            })
+        })
 }
 
 /// Recognized file languages across `agyrs-outline`, `agyrs-search`, and `agyrs-analyze`.
@@ -64,7 +105,7 @@ pub enum FileLang {
     PowerShell,
     Php,
     Ruby,
-    // 14 Lightweight / non-TS formats
+    // 16 Lightweight / non-TS formats
     Markdown,
     Vue,
     Svelte,
@@ -79,6 +120,8 @@ pub enum FileLang {
     Tsv,
     Makefile,
     Dockerfile,
+    Xml,
+    Batch,
 }
 
 /// Static import resolver family used by `dep_graph`.
@@ -140,6 +183,7 @@ impl FileLang {
                 | Self::Dart
                 | Self::GdScript
                 | Self::Sql
+                | Self::Batch
                 | Self::Bash
                 | Self::PowerShell
         )
@@ -220,7 +264,9 @@ pub fn detect_file_lang(path: &Path) -> Option<FileLang> {
         "toml" => Some(FileLang::Toml),
         "yaml" | "yml" => Some(FileLang::Yaml),
         "sh" | "bash" | "zsh" => Some(FileLang::Bash),
-        "ps1" | "psm1" => Some(FileLang::PowerShell),
+        "ps1" | "psm1" | "psd1" => Some(FileLang::PowerShell),
+        "xml" | "csproj" => Some(FileLang::Xml),
+        "bat" | "cmd" => Some(FileLang::Batch),
         "php" => Some(FileLang::Php),
         "rb" | "rake" => Some(FileLang::Ruby),
         "md" | "mdx" | "markdown" => Some(FileLang::Markdown),
@@ -390,10 +436,11 @@ pub fn resolve_file_type_globs(file_type: Option<&str>) -> Result<Option<Vec<Str
         "json" => Some(&["*.json", "*.jsonc"]),
         "yaml" | "yml" => Some(&["*.yml", "*.yaml"]),
         "toml" => Some(&["*.toml"]),
-        "xml" => Some(&["*.xml"]),
+        "xml" => Some(&["*.xml", "*.csproj"]),
+        "batch" => Some(&["*.bat", "*.cmd"]),
         "sql" => Some(&["*.sql"]),
         "sh" | "shell" | "bash" => Some(&["*.sh", "*.bash", "*.zsh"]),
-        "powershell" | "pwsh" => Some(&["*.ps1", "*.psm1"]),
+        "powershell" | "pwsh" => Some(&["*.ps1", "*.psm1", "*.psd1"]),
         _ => None,
     };
     if let Some(exts) = mapped {
@@ -422,6 +469,63 @@ mod tests {
             test_base(Path::new("crates/a/src/parser_tests.rs")),
             Some("parser")
         );
+    }
+
+    #[test]
+    fn windows_test_conventions_are_language_specific() {
+        for file in [
+            "Api/WidgetTests.cs",
+            "Api.Tests/Widget.cs",
+            "Lib/WidgetTest.CS",
+            "build.Tests.ps1",
+            "tests/Support.ps1",
+            "run.tEsTs.PS1",
+            "test_parser.cc",
+            "parser_test.cpp",
+            "parser_tests.hxx",
+            "Tests/fixture.hpp",
+            "src/test/java/com/example/Fixture.java",
+            "ParserTest.java",
+            "TestParser.java",
+            "ParserTestCase.java",
+        ] {
+            assert!(is_test_path(Path::new(file)), "{file}");
+            assert_eq!(test_base(Path::new(file)), None, "{file}");
+        }
+        for file in [
+            "Contest.cs",
+            "Api.Testing/Program.cs",
+            "Test-Path.ps1",
+            "demo.Tests.psd1",
+            "latest.cpp",
+            "Testament.java",
+            "src/main/java/Contest.java",
+            "parser_test.xml",
+        ] {
+            assert!(!is_test_path(Path::new(file)), "{file}");
+        }
+    }
+
+    #[test]
+    fn windows_outline_extensions_and_file_types() {
+        for (group, lang, extensions) in [
+            (
+                "powershell",
+                FileLang::PowerShell,
+                &["ps1", "psm1", "psd1"][..],
+            ),
+            ("xml", FileLang::Xml, &["xml", "csproj"][..]),
+            ("batch", FileLang::Batch, &["bat", "cmd"][..]),
+        ] {
+            let globs = resolve_file_type_globs(Some(group)).unwrap().unwrap();
+            for extension in extensions {
+                let filename = format!("demo.{}", extension.to_ascii_uppercase());
+                assert_eq!(detect_file_lang(Path::new(&filename)), Some(lang));
+                assert!(globs.contains(&format!("*.{extension}")));
+            }
+        }
+        assert!(!is_code_file_for_callers(Path::new("Lib.csproj")));
+        assert!(is_code_file_for_callers(Path::new("build.cmd")));
     }
 
     #[test]

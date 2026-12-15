@@ -295,13 +295,9 @@ fn register_session_frame(
             continue;
         }
         let dup = seen_canons.iter().any(|existing| {
-            if cfg!(windows) {
-                existing
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&canon.to_string_lossy())
-            } else {
-                *existing == canon
-            }
+            existing
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&canon.to_string_lossy())
         });
         if !dup {
             seen_canons.push(canon);

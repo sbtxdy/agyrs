@@ -12,7 +12,6 @@ use crate::output::{
 use crate::shared::limits::FAILURE_TAIL_BYTES;
 use crate::shared::settings::{configured_preview_bytes, is_strip_ansi_default};
 use crate::shared::win_path::collapse_windows_path;
-use chrono::SecondsFormat;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
@@ -261,12 +260,8 @@ pub(super) fn job_metadata(
         command: redacted_command.as_deref(),
         cwd: &job.cwd,
         pid: job.pid(),
-        started_at: job
-            .started_at()
-            .to_rfc3339_opts(SecondsFormat::Millis, true),
-        ended_at: snap
-            .ended_at
-            .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true)),
+        started_at: format!("{:.3}", job.started_at()),
+        ended_at: snap.ended_at.map(|dt| format!("{dt:.3}")),
         duration_ms: snap.duration_ms,
         exit_code: if running { None } else { snap.exit_code },
         error_code: snap.error_code,

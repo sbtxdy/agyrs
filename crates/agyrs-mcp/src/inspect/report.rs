@@ -1,12 +1,13 @@
 use super::{Context, Mode, Target, display_rel_path, inspection, read_text_for_lsp};
 use crate::lsp_pos::{call_tokens, masked_source, outline_short_member as short_name};
 use agyrs_analyze::inspection::SiteKind;
-use agyrs_core::OutlineSymbol;
-use agyrs_core::budget::fit_sections;
+use agyrs_core::budget::{enforce_char_and_byte_budget, fit_sections};
+use agyrs_core::continuation::Coverage;
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::{FileLang, detect_file_lang, symbol_name_eq};
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::rev::content_rev;
+use agyrs_core::{OutlineSymbol, ToolOutput, spill};
 use agyrs_lsp::{InspectionSite, LspError, LspInspection};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -15,8 +16,12 @@ use std::time::Instant;
 struct Definition {
     path: PathBuf,
     line: usize,
+    start: usize,
+    end: usize,
     free: bool,
     revision: String,
+    header: String,
+    source: String,
     section: String,
 }
 
@@ -57,6 +62,57 @@ fn function_like(sym: &OutlineSymbol) -> bool {
 pub(super) fn hint_range(symbols: &[OutlineSymbol], line: usize) -> (usize, usize) {
     enclosing(symbols, line, &function_like)
         .map_or((line, line), |symbol| (symbol.start_line, symbol.end_line))
+}
+
+pub(super) struct Report {
+    pub(super) output: ToolOutput,
+    definition: Option<Definition>,
+}
+
+impl Report {
+    pub(super) fn plain(text: String) -> Self {
+        Self {
+            output: ToolOutput::ok(text),
+            definition: None,
+        }
+    }
+
+    // A cancelled worker can finish rendering after its caller has gone away.
+    // Only the caller that returns the final page commits reading evidence.
+    pub(super) fn into_output(self, session: &str) -> ToolOutput {
+        if let Some(definition) = self.definition {
+            definition.record_delivery(session, &self.output.text);
+        }
+        self.output
+    }
+}
+
+impl Definition {
+    fn record_delivery(&self, session: &str, output: &str) {
+        let mut rows = output.lines();
+        if !rows.any(|row| row == self.header) {
+            return;
+        }
+        let source = self
+            .source
+            .lines()
+            .skip(self.start - 1)
+            .take(self.end - self.start + 1);
+        let delivered = rows
+            .zip(source)
+            .take_while(|(sent, line)| sent == line)
+            .count();
+        if delivered > 0 {
+            agyrs_outline::coverage::record(
+                session,
+                &self.path,
+                &self.source,
+                self.start,
+                self.start + delivered - 1,
+                agyrs_outline::coverage::Origin::Inspect,
+            );
+        }
+    }
 }
 
 impl Context {
@@ -152,6 +208,7 @@ impl Context {
         } else {
             ""
         };
+        let header = format!("[{mode}] Definition {rel}:{start}-{end} [rev:{revision}]{scope}");
         Ok(Definition {
             free: path.extension().is_some_and(|ext| ext == "rs")
                 && symbols
@@ -159,10 +216,12 @@ impl Context {
                     .any(|item| item.kind == "fn" && item.decl_line_or_start() == decl),
             path,
             line: decl,
-            section: format!(
-                "[{mode}] Definition {rel}:{start}-{end} [rev:{revision}]{scope}\n{body}"
-            ),
+            start,
+            end,
             revision,
+            header: header.clone(),
+            source,
+            section: format!("{header}\n{body}"),
         })
     }
 
@@ -181,6 +240,7 @@ impl Context {
         target: &Target,
         definition: Option<&Definition>,
         references: Option<&[InspectionSite]>,
+        coverage: &mut Coverage,
     ) -> Result<String, String> {
         let max_sites = self.limit.saturating_mul(10).min(500);
         enum Evidence<'a> {
@@ -188,12 +248,13 @@ impl Context {
             Static(SiteKind, String),
         }
         let mut by_file = BTreeMap::<(bool, PathBuf), Vec<(usize, Evidence<'_>)>>::new();
-        let mut partial;
+        let mut scan_incomplete;
         let label = if let Some(sites) = references {
-            partial = sites.len() > max_sites;
+            scan_incomplete = sites.len() > max_sites;
             "[semantic] refs + [static] grouping"
         } else {
             let Some(def) = definition else {
+                coverage.scan_gap("callers_unavailable");
                 return Ok("[partial] Callers: unavailable".to_string());
             };
             let root = self.root(&def.path)?;
@@ -207,7 +268,7 @@ impl Context {
                 self.deadline,
                 max_sites,
             )?;
-            partial = truncated;
+            scan_incomplete = truncated;
             for site in sites {
                 by_file
                     .entry((self.sample_path(&site.path), site.path))
@@ -241,11 +302,11 @@ impl Context {
                 continue;
             }
             if self.root(path).is_err() {
-                partial = true;
+                scan_incomplete = true;
                 continue;
             }
             let Ok(source) = read_text_for_lsp(path) else {
-                partial = true;
+                scan_incomplete = true;
                 continue;
             };
             let symbols = self.analyzer.extract_symbols_from_str(path, &source);
@@ -273,7 +334,7 @@ impl Context {
                     continue;
                 }
                 let Some(code) = masked.get(line.saturating_sub(1)) else {
-                    partial = true;
+                    scan_incomplete = true;
                     continue;
                 };
                 let kind = match site {
@@ -293,7 +354,7 @@ impl Context {
                     }
                     Evidence::Static(kind, snippet) => {
                         if !lines[line - 1].trim().starts_with(&snippet) {
-                            partial = true;
+                            scan_incomplete = true;
                             continue;
                         }
                         kind
@@ -318,7 +379,13 @@ impl Context {
         for (key, line) in deferred.into_iter().take(remaining) {
             callers.entry(key).or_default().insert(line);
         }
-        partial |= callers.len() > self.limit;
+        let limited = callers.len() > self.limit;
+        if scan_incomplete {
+            coverage.scan_gap("caller_scan_incomplete");
+        }
+        if limited {
+            coverage.omit("max_results");
+        }
         let direct = callers
             .keys()
             .filter(|(_, kind, ..)| *kind == SiteKind::Direct)
@@ -339,14 +406,19 @@ impl Context {
                 ));
             }
         }
-        if partial {
+        if scan_incomplete || limited {
             section.push_str("\n[partial] Caller scan or results limited.");
         }
         Ok(section)
     }
 
-    fn tests(&self, definition: Option<&Definition>) -> Result<String, String> {
+    fn tests(
+        &self,
+        definition: Option<&Definition>,
+        coverage: &mut Coverage,
+    ) -> Result<String, String> {
         let Some(def) = definition else {
+            coverage.scan_gap("tests_unavailable");
             return Ok("[partial] Tier-1 tests: unavailable".to_string());
         };
         self.check()?;
@@ -375,23 +447,31 @@ impl Context {
         {
             section.push_str("\n  (0 tests total = compilation only)");
         }
-        if checks.len() > self.limit || Instant::now() >= self.deadline {
+        let scan_incomplete = Instant::now() >= self.deadline;
+        let limited = checks.len() > self.limit;
+        if scan_incomplete {
+            coverage.scan_gap("test_discovery_limit");
+        }
+        if limited {
+            coverage.omit("max_results");
+        }
+        if scan_incomplete || limited {
             section.push_str("\n[partial] Test scan or results limited.");
         }
         Ok(section)
     }
 
-    pub(super) fn report(
+    pub(super) fn render_report(
         &self,
         target: Target,
         result: Option<Result<LspInspection, LspError>>,
-    ) -> Result<String, String> {
+    ) -> Result<Report, String> {
         let mut definitions = Vec::new();
         let mut references = None;
         let mut hover = "[partial] Hover: unavailable".to_string();
         let mut implementations = "[partial] Implementations: unavailable".to_string();
         let mut hints = "[partial] Type hints: unavailable".to_string();
-        let mut status = match result {
+        let status = match result {
             Some(Ok(info)) => {
                 definitions = info.definitions.ok().flatten().unwrap_or_default();
                 references = info.references.ok().flatten();
@@ -443,10 +523,14 @@ impl Context {
         };
         let definition = self.definition(&target, &definitions);
         let def = definition.as_ref().ok();
+        let mut coverage = Coverage::default();
         let callers = self
-            .callers(&target, def, references.as_deref())
-            .unwrap_or_else(|err| format!("[partial] Callers unavailable: {err}"));
-        let tests = self.tests(def)?;
+            .callers(&target, def, references.as_deref(), &mut coverage)
+            .unwrap_or_else(|err| {
+                coverage.scan_gap("callers_unavailable");
+                format!("[partial] Callers unavailable: {err}")
+            });
+        let tests = self.tests(def, &mut coverage)?;
         if read_text_for_lsp(&target.path)? != target.source {
             return Err("[partial] Target changed during inspection; retry.".into());
         }
@@ -458,8 +542,11 @@ impl Context {
         {
             return Err("[partial] Definition changed during inspection; retry.".into());
         }
-        let body = definition.map_or_else(|reason| reason, |def| def.section);
-        let mut sections = vec![body];
+        let (body, definition) = match definition {
+            Ok(mut def) => (std::mem::take(&mut def.section), Some(def)),
+            Err(reason) => (reason, None),
+        };
+        let mut sections = vec![status, body];
         if target.mode != Mode::Static {
             sections.extend([hover, implementations]);
         }
@@ -467,23 +554,24 @@ impl Context {
             sections.push(hints);
         }
         sections.extend([callers, tests]);
-        let bytes = self.config.inline_max_bytes;
-        let size = sections.iter().map(String::len).sum::<usize>() + sections.len() + status.len();
-        if size > bytes
-            || sections
-                .iter()
-                .map(|part| part.chars().count())
-                .sum::<usize>()
-                + sections.len()
-                + status.chars().count()
-                > self.chars
-        {
-            status = format!("[partial] {status}");
-        }
-        if self.chars < 320 || bytes < 320 {
-            return Ok(format!("{status}\n{}", sections.join("\n")));
-        }
-        sections.insert(0, status);
-        Ok(fit_sections(&sections, self.chars, bytes, "\n"))
+        let mut report = ToolOutput::ok(sections.join("\n"));
+        report.structured_content = Some(coverage.metadata());
+        // Keep the full report for the spill cursor. Only fit individual sections
+        // when a continuation cannot be produced.
+        let output = spill::report_output(
+            "inspect",
+            &self.cwd,
+            self.config,
+            self.chars,
+            report,
+            |text, chars, bytes| {
+                if chars < 320 || bytes < 320 {
+                    return enforce_char_and_byte_budget(text, chars, bytes);
+                }
+                sections[0].insert_str(0, "[partial] ");
+                fit_sections(&sections, chars, bytes, "\n")
+            },
+        );
+        Ok(Report { output, definition })
     }
 }

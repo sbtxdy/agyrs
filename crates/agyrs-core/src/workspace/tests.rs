@@ -922,15 +922,11 @@ fn write_through_before_init_notify_flags_and_case_insensitive_delete_work_clean
     }
 
     let dirty2 = Arc::new(Mutex::new(repo::DirtyState::default()));
-    let rename_target = if cfg!(windows) {
-        PathBuf::from(
-            canonicalize_best_effort(&file_a)
-                .to_string_lossy()
-                .to_ascii_lowercase(),
-        )
-    } else {
+    let rename_target = PathBuf::from(
         canonicalize_best_effort(&file_a)
-    };
+            .to_string_lossy()
+            .to_ascii_lowercase(),
+    );
     let rename_event = notify::Event {
         kind: notify::EventKind::Modify(notify::event::ModifyKind::Name(
             notify::event::RenameMode::To,
@@ -949,21 +945,16 @@ fn write_through_before_init_notify_flags_and_case_insensitive_delete_work_clean
         assert!(d.worktree_event_dirty);
     }
 
-    // 3) Deleting a file via case-mismatched path on Windows (or non-canonical path) removes it cleanly.
+    // 3) Deleting a file via case-mismatched path removes it cleanly.
     let canon_b = canonicalize_best_effort(&file_b);
     fs::remove_file(&file_b).unwrap();
-    let delete_arg = if cfg!(windows) {
-        PathBuf::from(canon_b.to_string_lossy().to_ascii_uppercase())
-    } else {
-        file_b
-    };
+    let delete_arg = PathBuf::from(canon_b.to_string_lossy().to_ascii_uppercase());
     let mut del_dirty = std::collections::HashSet::new();
     del_dirty.insert(delete_arg);
     assert!(!repo.apply_incremental_dirty_paths(&del_dirty));
     assert_eq!(repo.read_state().files.len(), 1);
 
     // 4) On Windows, exclusively locked file returns Unreadable without clobbering fingerprint to `new_fp`.
-    #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         let locked_handle = fs::OpenOptions::new()
@@ -1433,7 +1424,6 @@ fn populate_content_and_trigrams_refreshes_decode_skip_indices() {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[cfg(windows)]
 #[test]
 fn transient_locked_unreadable_file_self_heals_under_active_watcher_and_caps_permanent_failures() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -1562,7 +1552,6 @@ fn engine_memory_cap_defaults_to_512_mib_and_clamps_configured_values() {
     );
 }
 
-#[cfg(windows)]
 #[test]
 fn dirty_refresh_marks_has_symlinks_when_tracked_entry_replaced_by_junction_or_symlink() {
     use notify::event::ModifyKind;
@@ -1862,7 +1851,6 @@ fn dirty_refresh_purges_ghost_files_on_same_name_directory_recreation_and_rename
     let _ = fs::remove_dir_all(&staging_parent);
 }
 
-#[cfg(windows)]
 #[test]
 fn lowercase_windows_drive_write_through_updates_incrementally_without_full_rescan() {
     fn with_lowercase_drive(p: &Path) -> PathBuf {

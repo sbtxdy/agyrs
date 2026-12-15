@@ -1166,15 +1166,11 @@ mod tests {
             "binary files must be skipped"
         );
 
-        // 6. External UNC path is rejected lexically without SMB metadata calls on Windows
-        //    (and never resolves to a workspace file on any OS), while Windows-spaced
-        //    absolute paths & MSVC line-only diagnostics still resolve.
-        if cfg!(windows) {
-            assert!(
-                reject_windows_source_path(r"\\192.0.2.1\share\evil.rs", &work),
-                "external UNC must be blocked lexically before fs::metadata"
-            );
-        }
+        // Reject external UNC paths before querying filesystem metadata.
+        assert!(
+            reject_windows_source_path(r"\\192.0.2.1\share\evil.rs", &work),
+            "external UNC must be blocked lexically before fs::metadata"
+        );
         assert!(
             extract_first_error_source_context(
                 "error: boom\n --> \\\\192.0.2.1\\share\\evil.rs:1:1\n",
@@ -1566,19 +1562,17 @@ mod tests {
             assert!(ctx.contains("Source context (src/app.test.ts:3):"), "{ctx}");
         }
 
-        if cfg!(windows) {
-            let vitest_win = format!(
-                " FAIL  src/app.test.ts > suite > runs\nError: boom\n ❯ {}:3:3\n",
-                app_test.display()
-            );
-            let ctx_win = extract_top_error_contexts(&vitest_win, &work, 3, 4096);
-            assert_eq!(ctx_win.len(), 1, "{ctx_win:?}");
-            assert!(
-                ctx_win[0].contains("Source context (src/app.test.ts:3):"),
-                "{}",
-                ctx_win[0]
-            );
-        }
+        let vitest_win = format!(
+            " FAIL  src/app.test.ts > suite > runs\nError: boom\n ❯ {}:3:3\n",
+            app_test.display()
+        );
+        let ctx_win = extract_top_error_contexts(&vitest_win, &work, 3, 4096);
+        assert_eq!(ctx_win.len(), 1, "{ctx_win:?}");
+        assert!(
+            ctx_win[0].contains("Source context (src/app.test.ts:3):"),
+            "{}",
+            ctx_win[0]
+        );
 
         // 3. Leading Windows/file URI directory on the same line must not swallow a later relative path:line.
         let mixed_colon = extract_line_candidates(r"error in C:\out\log — see src/app.test.ts:3:3");
@@ -2009,14 +2003,10 @@ mod tests {
             "error: gnupg secring\n --> .gnupg/secring.gpg:1:1\n",
         ));
 
-        #[cfg(windows)]
         let symlink_res = std::os::windows::fs::symlink_file(
             work.path().join(".env"),
             work.path().join("safe.txt"),
         );
-        #[cfg(unix)]
-        let symlink_res =
-            std::os::unix::fs::symlink(work.path().join(".env"), work.path().join("safe.txt"));
         if require_or_skip_symlink(
             symlink_res,
             "skips_sensitive_workspace_files_including_symlinks_while_hydrating_normal_code",
@@ -2065,9 +2055,8 @@ mod tests {
         };
         let require = agyrs_core::env_flags::env_var_is_truthy("CI")
             || agyrs_core::env_flags::env_var_is_truthy("AGYRS_REQUIRE_SYMLINKS");
-        let is_win_priv_err = cfg!(windows)
-            && (err.kind() == std::io::ErrorKind::PermissionDenied
-                || err.raw_os_error() == Some(1314));
+        let is_win_priv_err =
+            err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314);
         assert!(
             !require && is_win_priv_err,
             "{context}: symlink creation failed: {err}"

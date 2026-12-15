@@ -68,9 +68,6 @@ impl Window {
     pub(super) fn symbol_spans(&self) -> Vec<(usize, usize)> {
         self.members.iter().filter_map(|m| m.symbol_span).collect()
     }
-    pub(super) fn was_stopped(&self) -> bool {
-        self.stopped
-    }
     pub(super) fn orders(&self) -> Vec<usize> {
         self.members.iter().map(|m| m.order).collect()
     }

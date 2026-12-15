@@ -12,10 +12,77 @@ async fn record(root: &Path, status: &'static str, count: u64) -> String {
         status,
         tests: "ran",
         test_count: Some(count),
+        error_labels: Vec::new(),
     })
     .await
     .expect("finish verification");
     id
+}
+
+#[tokio::test]
+async fn legacy_fingerprints_preserve_counts_and_status_without_false_flakiness() {
+    let dir = TestDir::new("delta-legacy");
+    let root = dir.path();
+    let before = record(root, "failed", 8).await;
+    let current = record(root, "failed", 5).await;
+    let scope = Scope::new(root, Some("selectors"));
+    scope
+        .with_history(|session, mut history| {
+            let mut old = json!(history.runs[0]);
+            let fields = old.as_object_mut().unwrap();
+            fields.remove("fingerprint_version");
+            fields.remove("error_labels");
+            old["errors"] = json!([sha256_hex(b"error: timeout 123ms")]);
+            history.runs[0] = serde_json::from_value(old).unwrap();
+            history.runs[1]
+                .errors
+                .insert(sha256_hex(b"error: timeout <DUR>"));
+            let source = history.runs[1].source.clone();
+            let compare_runs = |history: &History| {
+                compare(history, session, source.as_deref(), None, Some(&before))
+            };
+            let mixed = compare_runs(&history);
+            assert_eq!(mixed.state, "incompatible_fingerprints");
+            assert_eq!(mixed.baseline.as_ref(), Some(&before));
+            assert_eq!(mixed.current.as_ref(), Some(&current));
+            assert_eq!(mixed.verify, "failed");
+            assert_eq!(mixed.tests, "ran");
+            assert_eq!(mixed.test_count, Some(5));
+            assert_eq!(mixed.test_count_drop, Some(3));
+            assert!(mixed.summary.is_none());
+            assert!(!mixed.flaky);
+
+            history.runs[0].status = "passed".into();
+            history.runs[0].errors.clear();
+            let changed = compare_runs(&history);
+            assert!(changed.flaky);
+            assert_eq!(changed.summary.unwrap().new, 1);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn recorded_labels_are_filtered_for_both_reports_and_retained_logs() {
+    let dir = TestDir::new("delta-labels");
+    let root = dir.path();
+    let current = record(root, "failed", 1).await;
+    Scope::new(root, Some("selectors"))
+        .with_history(|session, mut history| {
+            let labels = &mut history.runs[0].error_labels;
+            labels.push("compiler:private/path #abcdef012345".into());
+            labels.extend((0..7).map(|n| format!("lint:no-undef #{n:012x}")));
+            history.save(session)
+        })
+        .unwrap();
+    let direct = report(root, Some("selectors"), None, None).await.unwrap();
+    let (linked, ()) = report_run_with_snapshot(root, "selectors", &current, |root| {
+        (scan_workspace_files(root), ())
+    });
+    assert_eq!(direct.state, "first_run");
+    assert_eq!(direct.error_labels.len(), 5);
+    assert_eq!(direct.error_labels[0], "lint:no-undef #000000000000");
+    assert_eq!(linked.unwrap().error_labels, direct.error_labels);
 }
 
 #[tokio::test]

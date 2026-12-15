@@ -1,5 +1,7 @@
 use super::{Entry, SliceError};
+use crate::slices::coverage::Delivery;
 use crate::slices::request::ReadSlice;
+use crate::slices::window::Window;
 use agyrs_core::{budget::slice_safe_chars, continuation, rev::content_rev};
 use serde_json::{Value, json};
 
@@ -224,8 +226,27 @@ impl Page {
                 .all(|item| item.order != order || item.started)
     }
 
-    pub fn delivered(&self, order: usize) -> bool {
-        self.progressed && !self.pending.0.iter().any(|item| item.order == order)
+    /// The final pending cursor is authoritative after wire refitting, fair
+    /// allocation and spill previews. A suffix alone never proves a full row.
+    pub fn record_window(&self, window: &Window, delivery: &mut Delivery) {
+        let pending = self
+            .pending
+            .0
+            .iter()
+            .find(|item| item.order == window.order);
+        let next_line = pending
+            .and_then(|item| item.slice["start_line"].as_u64())
+            .map_or(window.end + 1, |line| line as usize);
+        let offset = window.start_char.unwrap_or(0);
+        if let Some(next) = pending.and_then(|item| item.slice["start_char"].as_u64()) {
+            delivery.fragment(next_line, offset, Some(next as usize));
+        } else if offset > 0 && next_line > window.start {
+            delivery.fragment(window.start, offset, None);
+        }
+        let start = window.start + usize::from(offset > 0);
+        if start < next_line {
+            delivery.ranges.push((start, next_line - 1));
+        }
     }
 
     pub fn metadata(&self, scope: Scope<'_>) -> Value {

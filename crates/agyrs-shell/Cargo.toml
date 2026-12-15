@@ -10,23 +10,22 @@ readme.workspace = true
 keywords = ["mcp", "windows", "git-bash", "cli"]
 categories.workspace = true
 publish = false
-build = "../agyrs-mcp/build.rs"
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-proc-macro2 = "1"
 proptest.workspace = true
 
 [dependencies]
+agyrs-build-info.workspace = true
 agyrs-core.workspace = true
 agyrs-win32.workspace = true
 aho-corasick.workspace = true
 base64.workspace = true
-chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 clap.workspace = true
 encoding_rs.workspace = true
+jiff = { version = "1", default-features = false, features = ["std"] }
 memchr = "2"
 parking_lot.workspace = true
 regex.workspace = true

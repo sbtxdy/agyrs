@@ -77,6 +77,24 @@ struct RenameSymbolCliArgs {
         value_parser = parse_cli_bool
     )]
     strict_rev: Option<bool>,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    auto_mark: Option<bool>,
+    #[arg(
+        long,
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "true",
+        value_parser = parse_cli_bool
+    )]
+    rollback_on_verify_fail: Option<bool>,
+    #[arg(long)]
+    plan_id: Option<String>,
     #[arg(long, value_parser = parse_syntax_check)]
     syntax_check: Option<String>,
     #[arg(long)]
@@ -163,6 +181,13 @@ pub(super) async fn run_rename_symbol_cli_with_services(
     insert_opt(&mut payload, "dry_run", cli.dry_run);
     insert_opt(&mut payload, "show_diff", cli.show_diff);
     insert_opt(&mut payload, "strict_rev", cli.strict_rev);
+    insert_opt(&mut payload, "auto_mark", cli.auto_mark);
+    insert_opt(
+        &mut payload,
+        "rollback_on_verify_fail",
+        cli.rollback_on_verify_fail,
+    );
+    insert_opt(&mut payload, "plan_id", cli.plan_id);
     insert_opt(&mut payload, "syntax_check", cli.syntax_check);
     insert_opt(&mut payload, "verify", cli.verify);
     insert_opt(&mut payload, "verify_cwd", cli.verify_cwd);
@@ -212,4 +237,31 @@ pub(super) async fn run_rename_symbol_cli_with_services(
     .await;
     LspManager::global().shutdown_all().await;
     Ok(CliOutcome::from_tool_output(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rename_flags_preserve_explicit_false_and_plan_id() {
+        let id = "a".repeat(64);
+        let parsed = RenameSymbolCliArgs::try_parse_from([
+            "rename-symbol",
+            "app.ts",
+            "newName",
+            "--strict-rev=false",
+            "--auto-mark",
+            "--rollback-on-verify-fail",
+            "--verify",
+            "exit 1",
+            "--plan-id",
+            &id,
+        ])
+        .unwrap();
+        assert_eq!(parsed.strict_rev, Some(false));
+        assert_eq!(parsed.auto_mark, Some(true));
+        assert_eq!(parsed.rollback_on_verify_fail, Some(true));
+        assert_eq!(parsed.plan_id, Some(id));
+    }
 }

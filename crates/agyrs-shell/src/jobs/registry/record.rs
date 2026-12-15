@@ -4,7 +4,7 @@ use super::JobRegistration;
 use crate::exec::{ExitSnapshot, KillReason, ProcessHandle, Runtime};
 use crate::output::OutputChannel;
 use crate::shared::error_code::ErrorCode;
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
@@ -72,9 +72,19 @@ pub struct JobStateSnapshot {
     pub timed_out: bool,
     pub killed_by: Option<KillReason>,
     pub kill_failed: bool,
-    pub ended_at: Option<DateTime<Utc>>,
+    pub ended_at: Option<Timestamp>,
     pub duration_ms: u64,
     pub hint: Option<String>,
+}
+
+impl JobStateSnapshot {
+    pub(crate) fn is_clean_success(&self) -> bool {
+        self.exit_code == Some(0)
+            && self.error_code.is_none()
+            && !self.timed_out
+            && self.killed_by.is_none()
+            && !self.kill_failed
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -85,7 +95,7 @@ struct JobMutableState {
     timed_out: bool,
     killed_by: Option<KillReason>,
     kill_failed: bool,
-    ended_at: Option<DateTime<Utc>>,
+    ended_at: Option<Timestamp>,
     duration_ms: Option<u64>,
     hint: Option<String>,
 }
@@ -95,6 +105,7 @@ struct JobMutableState {
 /// Internal `parking_lot::Mutex` locks guard only tiny scalar fields and are NEVER held across `.await`.
 pub struct JobRecord {
     pub(crate) verification: std::sync::OnceLock<serde_json::Value>,
+    pub(super) failure_log: std::sync::OnceLock<Arc<RetainedLogRecord>>,
     pub job_id: String,
     pub seq: u64,
     pub mode: JobMode,
@@ -142,6 +153,7 @@ impl JobRecord {
         let (finished_tx, finished_rx) = watch::channel(false);
         Self {
             verification: std::sync::OnceLock::new(),
+            failure_log: std::sync::OnceLock::new(),
             job_id,
             seq,
             mode: reg.mode,
@@ -178,7 +190,7 @@ impl JobRecord {
         self.handle.pid()
     }
 
-    pub fn started_at(&self) -> DateTime<Utc> {
+    pub fn started_at(&self) -> Timestamp {
         self.handle.started_at()
     }
 
@@ -265,6 +277,40 @@ impl JobRecord {
         }
     }
 
+    /// This view shares the job's retention lifetime and never owns a second spill entry.
+    pub(crate) fn failure_log_id(&self, state: &JobStateSnapshot) -> Option<&str> {
+        let exit_code = state.exit_code?;
+        let created_at = state.ended_at?;
+        let stdout = self.handle.stdout();
+        let stderr = self.handle.stderr();
+        if self.mode != JobMode::Foreground
+            || self.is_evicted_control()
+            || state.is_clean_success()
+            || (stdout.total_bytes() == 0 && stderr.total_bytes() == 0)
+        {
+            return None;
+        }
+        let log = self.failure_log.get_or_init(|| {
+            Arc::new(RetainedLogRecord {
+                log_id: super::new_log_id(),
+                seq: self.seq,
+                audit_id: self.audit_id.clone(),
+                runtime: self.runtime,
+                cwd: self.cwd.clone(),
+                merge_stderr: self.handle.merge_stderr(),
+                stdout: stdout.clone(),
+                stderr: stderr.clone(),
+                created_at,
+                spill_bytes: stdout.spill_bytes().saturating_add(stderr.spill_bytes()),
+                exit_code,
+                failed: true,
+                timed_out: state.timed_out,
+                killed_by: state.killed_by,
+            })
+        });
+        Some(&log.log_id)
+    }
+
     /// Subscribe to finalization of this `JobRecord` (fires AFTER status, exit_code and hint update).
     pub fn subscribe_finished(&self) -> watch::Receiver<bool> {
         self.finished_rx.clone()
@@ -341,7 +387,7 @@ pub struct RetainedLogRecord {
     pub merge_stderr: bool,
     pub stdout: OutputChannel,
     pub stderr: OutputChannel,
-    pub created_at: DateTime<Utc>,
+    pub created_at: Timestamp,
     pub spill_bytes: u64,
     pub exit_code: i32,
     pub failed: bool,

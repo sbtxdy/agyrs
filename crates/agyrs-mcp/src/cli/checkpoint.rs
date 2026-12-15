@@ -14,6 +14,8 @@ struct ChangesCliArgs {
     #[arg(long)]
     resume: bool,
     #[arg(long)]
+    read_coverage: bool,
+    #[arg(long)]
     expected_rev: Option<String>,
     #[arg(long)]
     session_id: Option<String>,
@@ -43,6 +45,9 @@ pub(super) async fn run_changes_cli(
     insert_opt(&mut payload, "result_offset", cli.result_offset);
     if cli.resume {
         payload.insert("resume".into(), json!(true));
+    }
+    if cli.read_coverage {
+        payload.insert("read_coverage".into(), json!(true));
     }
     insert_opt(&mut payload, "expected_rev", cli.expected_rev);
     insert_opt(&mut payload, "session_id", cli.session_id);

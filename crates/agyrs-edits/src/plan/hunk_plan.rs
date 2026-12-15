@@ -16,6 +16,7 @@ use crate::plan::matcher::{
 use crate::plan::regex_match::{build_regex, match_regex_hunk, parse_regex_flags};
 use crate::types::{EditHunk, MatchSpan};
 use agyrs_core::encoding::normalize_crlf_cow;
+use std::path::Path;
 
 const PRIOR_HUNK_MATCH_NOTE: &str = "Note: all hunks match against the original file content (not sequentially); merge dependent edits into a single hunk.";
 const OVERLAP_HUNK_NOTE: &str = "Note: all hunks match against the original file content; merge overlapping edits into a single hunk.";
@@ -77,8 +78,7 @@ fn shifted_literal(ctx: &HunkMatchContext<'_>, hits: &[usize]) -> Option<SingleH
     const MAX_SHIFT_LINES: usize = 50;
     let [start] = *hits else { return None };
     let hunk = ctx.hunk;
-    if hunk.symbol.is_some() || hunk.replace_all || hunk.ignore_indentation || hunk.insert.is_some()
-    {
+    if hunk.symbol.is_some() || hunk.replace_all || hunk.ignore_indentation {
         return None;
     }
     let end = start + ctx.norm_target.len();
@@ -491,7 +491,7 @@ struct PlannedSpan {
 pub(crate) fn plan_hunks_for_content(
     normalized_content: &str,
     hunks: &[EditHunk],
-    display_path: &str,
+    (source_path, display_path): (&Path, &str),
     stale_rev: Option<&str>,
     strict_rev: bool,
     symbol_spans: Vec<(MatchSpan, String)>,
@@ -505,7 +505,7 @@ pub(crate) fn plan_hunks_for_content(
 
     let mut config = None;
     if hunks.iter().any(|h| h.config_path.is_some()) {
-        match super::config::Document::parse(display_path, normalized_content) {
+        match super::config::Document::parse(source_path, normalized_content) {
             Ok(document) => config = Some(document),
             Err(error) => {
                 return HunkPlanResult::failed(
@@ -739,8 +739,12 @@ pub(crate) fn plan_hunks_for_content(
         if i > 0 && curr.start < prev_max_end {
             let line = offset_to_line(&line_starts, curr.start);
             let label = |index: usize| {
-                if index < hunks.len() {
-                    format!("hunk #{}", index + 1)
+                if let Some(hunk) = hunks.get(index) {
+                    if let Some(pointer) = &hunk.config_path {
+                        format!("hunk #{} config_path {pointer:?}", index + 1)
+                    } else {
+                        format!("hunk #{}", index + 1)
+                    }
                 } else if index < ast_offset {
                     format!("symbol operation #{}", index - hunks.len() + 1)
                 } else {
@@ -783,7 +787,7 @@ pub(crate) fn plan_hunks_for_content(
     }
     out.push_str(&normalized_content[cursor..]);
     if config.is_some()
-        && let Err(error) = super::config::Document::parse(display_path, &out)
+        && let Err(error) = super::config::Document::parse(source_path, &out)
     {
         return HunkPlanResult::failed(
             normalized_content,

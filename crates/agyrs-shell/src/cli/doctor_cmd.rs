@@ -1,8 +1,9 @@
 //! `agyrs doctor`, `port-listeners`, and `file-locks` local CLI diagnostics.
 
 use crate::diag::{
-    DoctorQuery, DoctorReport, WhichShell, check_file_lock_path, check_program_name,
-    compact_doctor_value, diagnose_file_locks, diagnose_host, diagnose_port_listeners,
+    DoctorQuery, DoctorReport, ListenerFilter, WhichShell, check_file_lock_path,
+    check_program_name, compact_doctor_value, diagnose_filtered_port_listeners, diagnose_host,
+    diagnose_path_locks,
 };
 use crate::shared::limits::MAX_PORT;
 use crate::shared::settings::is_compact_default_enabled;
@@ -32,8 +33,24 @@ pub struct DoctorArgs {
 #[derive(Debug, Clone, Default, Args)]
 pub struct PortListenersArgs {
     /// Local TCP port number (1-65535)
-    #[arg(value_name = "PORT")]
-    pub port: String,
+    #[arg(
+        value_name = "PORT",
+        required_unless_present = "all",
+        conflicts_with = "all"
+    )]
+    pub port: Option<String>,
+    /// Include all local TCP listening ports
+    #[arg(long, conflicts_with = "check_excluded")]
+    pub all: bool,
+    /// Only listeners owned by this process ID
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+    pub pid: Option<u32>,
+    /// Match part of the process name, ignoring case
+    #[arg(long, visible_alias = "filter", value_name = "NAME")]
+    pub process: Option<String>,
+    /// Match the exact local IPv4 or IPv6 address
+    #[arg(long, value_name = "IP")]
+    pub address: Option<std::net::IpAddr>,
     /// Also check Windows excluded TCP port ranges via netsh
     #[arg(long)]
     pub check_excluded: bool,
@@ -45,9 +62,12 @@ pub struct PortListenersArgs {
 /// CLI flags for `agyrs file-locks`.
 #[derive(Debug, Clone, Default, Args)]
 pub struct FileLocksArgs {
-    /// Absolute Windows file path (drive letter or UNC)
+    /// Absolute Windows file or directory path (drive letter or UNC)
     #[arg(value_name = "PATH")]
     pub path: String,
+    /// Subdirectory levels to include (0..=8). Scans up to 256 files and 1024 entries.
+    #[arg(long, visible_alias = "depth", default_value_t = 1, value_parser = clap::value_parser!(u8).range(..=8))]
+    pub max_depth: u8,
     /// Output JSON report
     #[arg(long)]
     pub json: bool,
@@ -83,52 +103,48 @@ fn emit_diag_output((out, code): (String, i32)) -> i32 {
 }
 
 pub(crate) async fn run_port_listeners_core(
-    raw_port: &str,
-    field: &str,
-    check_excluded: bool,
-    json: bool,
+    args: PortListenersArgs,
     cancel: CancellationToken,
 ) -> Result<(String, i32), String> {
-    let port = parse_port_str(raw_port, field)?;
-    let diag = diagnose_port_listeners(port, check_excluded, cancel).await;
-    Ok(format_diag_output(&diag, diag.ok, &diag.report, json))
+    let port = match (args.port.as_deref(), args.all) {
+        (Some(raw), false) => Some(parse_port_str(raw, "port-listeners <PORT>")?),
+        (None, true) if !args.check_excluded => None,
+        _ => return Err("Use port-listeners <PORT> [--check-excluded] or --all.".into()),
+    };
+    let process = args
+        .process
+        .as_deref()
+        .map(|raw| check_program_name(raw.trim(), "port-listeners --process"))
+        .transpose()?;
+    let filter = ListenerFilter {
+        pid: args.pid,
+        address: args.address,
+        process,
+    };
+    let diag = diagnose_filtered_port_listeners(port, filter, args.check_excluded, cancel).await;
+    Ok(format_diag_output(&diag, diag.ok, &diag.report, args.json))
 }
 
 pub(crate) async fn run_file_locks_core(
-    raw_path: &str,
-    field: &str,
-    json: bool,
+    args: FileLocksArgs,
     cancel: CancellationToken,
 ) -> Result<(String, i32), String> {
-    let checked = check_file_lock_path(raw_path, field)?;
-    let diag = diagnose_file_locks(&checked, cancel).await;
-    Ok(format_diag_output(&diag, diag.ok, &diag.report, json))
+    let checked = check_file_lock_path(&args.path, "file-locks <PATH>")?;
+    let diag = diagnose_path_locks(&checked, Some(args.max_depth), cancel).await;
+    Ok(format_diag_output(&diag, diag.ok, &diag.report, args.json))
 }
 
 /// CLI entrypoint for `agyrs port-listeners` (alias: `port_listeners`).
 pub async fn run_port_listeners(args: PortListenersArgs) -> Result<i32, String> {
     Ok(emit_diag_output(
-        run_port_listeners_core(
-            &args.port,
-            "port-listeners <PORT>",
-            args.check_excluded,
-            args.json,
-            CancellationToken::new(),
-        )
-        .await?,
+        run_port_listeners_core(args, CancellationToken::new()).await?,
     ))
 }
 
 /// CLI entrypoint for `agyrs file-locks` (alias: `file_locks`).
 pub async fn run_file_locks(args: FileLocksArgs) -> Result<i32, String> {
     Ok(emit_diag_output(
-        run_file_locks_core(
-            &args.path,
-            "file-locks <PATH>",
-            args.json,
-            CancellationToken::new(),
-        )
-        .await?,
+        run_file_locks_core(args, CancellationToken::new()).await?,
     ))
 }
 
@@ -215,10 +231,11 @@ mod tests {
     async fn standalone_diagnostic_subcommand_cores_validate_and_query_live_host() {
         // Invalid port and relative file lock path fail fast with field-scoped errors.
         let bad_port = run_port_listeners_core(
-            "0",
-            "port-listeners <PORT>",
-            false,
-            true,
+            PortListenersArgs {
+                port: Some("0".into()),
+                json: true,
+                ..PortListenersArgs::default()
+            },
             CancellationToken::new(),
         )
         .await
@@ -226,9 +243,11 @@ mod tests {
         assert!(bad_port.contains("port-listeners <PORT>"), "err={bad_port}");
 
         let bad_path = run_file_locks_core(
-            "relative/path.txt",
-            "file-locks <PATH>",
-            true,
+            FileLocksArgs {
+                path: "relative/path.txt".into(),
+                max_depth: 1,
+                json: true,
+            },
             CancellationToken::new(),
         )
         .await
@@ -243,10 +262,12 @@ mod tests {
             let my_pid = std::process::id();
 
             let (json_out, json_code) = run_port_listeners_core(
-                &port_str,
-                "port-listeners <PORT>",
-                true,
-                true,
+                PortListenersArgs {
+                    port: Some(port_str.clone()),
+                    check_excluded: true,
+                    json: true,
+                    ..PortListenersArgs::default()
+                },
                 CancellationToken::new(),
             )
             .await
@@ -266,10 +287,11 @@ mod tests {
             );
 
             let (text_out, text_code) = run_port_listeners_core(
-                &port_str,
-                "port-listeners <PORT>",
-                false,
-                false,
+                PortListenersArgs {
+                    port: Some(port_str),
+                    json: false,
+                    ..PortListenersArgs::default()
+                },
                 CancellationToken::new(),
             )
             .await
@@ -278,6 +300,28 @@ mod tests {
             assert!(
                 text_out.contains(&format!("pid={my_pid}")),
                 "text_out={text_out}"
+            );
+            let (all_out, all_code) = run_port_listeners_core(
+                PortListenersArgs {
+                    all: true,
+                    pid: Some(my_pid),
+                    address: Some("127.0.0.1".parse().unwrap()),
+                    json: true,
+                    ..PortListenersArgs::default()
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(all_code, 0, "all_out={all_out}");
+            let all_json: Value = serde_json::from_str(&all_out).unwrap();
+            assert!(all_json["port"].is_null());
+            assert!(
+                all_json["port_listeners"]["listeners"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["port"] == port && row["pid"] == my_pid)
             );
             drop(listener);
 
@@ -295,9 +339,11 @@ mod tests {
             let lock_path_str = lock_file.to_string_lossy().into_owned();
 
             let (lock_json_out, lock_json_code) = run_file_locks_core(
-                &lock_path_str,
-                "file-locks <PATH>",
-                true,
+                FileLocksArgs {
+                    path: lock_path_str.clone(),
+                    max_depth: 1,
+                    json: true,
+                },
                 CancellationToken::new(),
             )
             .await
@@ -314,10 +360,28 @@ mod tests {
                 "expected current pid {my_pid} in {lock_json_out}"
             );
 
+            let (directory_out, directory_code) = run_file_locks_core(
+                FileLocksArgs {
+                    path: dir.to_string_lossy().into_owned(),
+                    max_depth: 1,
+                    json: true,
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(directory_code, 0, "directory_out={directory_out}");
+            let directory_json: Value = serde_json::from_str(&directory_out).unwrap();
+            assert_eq!(directory_json["scan"]["files"], 1);
+            assert_eq!(directory_json["scan"]["max_depth"], 1);
+            assert_eq!(directory_json["owners"][0]["pid"], my_pid);
+
             let (lock_text_out, lock_text_code) = run_file_locks_core(
-                &lock_path_str,
-                "file-locks <PATH>",
-                false,
+                FileLocksArgs {
+                    path: lock_path_str,
+                    max_depth: 1,
+                    json: false,
+                },
                 CancellationToken::new(),
             )
             .await

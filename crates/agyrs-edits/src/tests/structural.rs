@@ -161,6 +161,86 @@ async fn rejects_overlaps_chaining_and_stale_revisions_as_a_batch() {
 }
 
 #[tokio::test]
+async fn inferred_ast_language_formats_every_file_and_rechecks_final_syntax() {
+    let dir = TestDir::new("ast-inferred-format");
+    let bin = dir.path().join("node_modules/.bin");
+    fs::create_dir_all(&bin).expect("mkdir");
+    let formatter = bin.join("biome.cmd");
+    let source = "export const a=old(1);\r\n";
+    let paths = ["a.ts", "b.mts", "c.cts", "d.jsx", "e.tsx"];
+    let mut edits = Vec::new();
+    for name in paths {
+        fs::write(dir.path().join(name), format!("\u{feff}{source}")).expect("seed");
+        edits.push(json!({
+            "path":name, "expected_rev":content_rev(&source.replace("\r\n", "\n")),
+            "ast":{"pattern":"old($X)", "replacement":"next($X)", "expected_matches":1}
+        }));
+    }
+    let mut request = json!({"format":true, "edits":edits});
+    fs::write(&formatter, "@echo off\r\necho export const a = ;\r\n").expect("invalid formatter");
+    let rejected = apply(&dir, request.clone()).await;
+    assert!(
+        rejected.is_error && rejected.text.contains("Syntax check failed"),
+        "{}",
+        rejected.text
+    );
+    for name in paths {
+        assert_eq!(
+            fs::read_to_string(dir.path().join(name)).expect("unchanged"),
+            format!("\u{feff}{source}")
+        );
+    }
+    fs::write(
+        &formatter,
+        "@echo off\r\necho export const a = next(1);\r\n",
+    )
+    .expect("formatter");
+    request["dry_run"] = json!(true);
+    request["preview_format"] = json!(true);
+    let preview = apply(&dir, request.clone()).await;
+    assert!(
+        !preview.is_error && preview.text.contains("formatted: biome"),
+        "{}",
+        preview.text
+    );
+    let plan = preview.structured_content.expect("receipt")["plan_id"].clone();
+    assert!(plan.is_string());
+    request["dry_run"] = json!(false);
+    request["preview_format"] = json!(false);
+    request["plan_id"] = plan;
+    let out = apply(&dir, request).await;
+    assert!(!out.is_error, "{}", out.text);
+    for name in paths {
+        assert_eq!(
+            fs::read_to_string(dir.path().join(name)).expect("updated"),
+            "\u{feff}export const a = next(1);\r\n"
+        );
+    }
+}
+
+#[test]
+fn inferred_ast_language_uses_path_and_rejects_unknown_extensions() {
+    for (path, language) in [
+        ("app.PYI", "py"),
+        ("main.hpp", "cpp"),
+        ("module.psm1", "powershell"),
+        ("view.tsx", "tsx"),
+    ] {
+        let args = json!({"edits":[{"path":path,"expected_rev":"000000000000", "ast":{"pattern":"old", "replacement":"new"}}]});
+        let parsed = crate::parse_apply_edits_from_json(&args, 4096).expect("infer language");
+        assert_eq!(
+            parsed.edits[0].ast.as_ref().expect("ast").language,
+            language
+        );
+        assert!(parsed.strict_rev);
+        assert_eq!(parsed.syntax_check, crate::SyntaxCheckMode::Strict);
+    }
+    let args = json!({"edits":[{"path":"a.txt", "expected_rev":"000000000000", "ast":{"pattern":"old", "replacement":"new"}}]});
+    let out = crate::parse_apply_edits_from_json(&args, 4096).expect_err("unknown language");
+    assert!(out.text.contains("ast.language"), "{}", out.text);
+}
+
+#[tokio::test]
 async fn rejects_invalid_parameters_language_and_syntax_even_in_preview() {
     let dir = TestDir::new("ast-validation");
     let path = dir.path().join("src.ts");
@@ -188,7 +268,7 @@ async fn rejects_invalid_parameters_language_and_syntax_even_in_preview() {
         ("syntax_check", json!("warn")),
         ("syntax_check", json!(false)),
         ("strict_rev", json!(false)),
-        ("format", json!(true)),
+        ("preview_format", json!(true)),
         ("best_effort", json!(true)),
     ] {
         let out = apply(&dir, json!({key:value,"edits":[op]})).await;

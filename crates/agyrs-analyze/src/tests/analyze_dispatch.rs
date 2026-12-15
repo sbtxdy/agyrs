@@ -191,11 +191,18 @@ async fn spilled_analysis_collects_once_and_resumes_at_first_unseen_line() {
         spill_enabled: true,
         ..ToolRuntimeConfig::default()
     };
-    let result = run_analyze(
-        json!({"action":"pack_context", "paths":["dispatch.rs"]}),
-        ws.path(),
-        config,
-        Arc::<CountingAnalyzer>::clone(&analyzer),
+    let mut reads = Vec::new();
+    let result = crate::with_pack_reads(
+        run_analyze(
+            json!({"action":"pack_context", "paths":["dispatch.rs"]}),
+            ws.path(),
+            config,
+            Arc::<CountingAnalyzer>::clone(&analyzer),
+        ),
+        |_, original, end| {
+            assert_eq!(original, source);
+            reads.push(end);
+        },
     )
     .await;
     assert_eq!(analyzer.0.load(Ordering::Relaxed), 1);
@@ -209,6 +216,16 @@ async fn spilled_analysis_collects_once_and_resumes_at_first_unseen_line() {
         let _cleanup = SpillFileGuard(Some(path.clone()));
         let full = std::fs::read_to_string(path).unwrap();
         assert!(full.contains("read_once_99") && !full.contains("changed_after_read"));
+        assert!(full.contains("dispatch.rs [full]"));
+        assert!(!result.text.contains("dispatch.rs [full]"));
+        assert_eq!(reads, [result.text.matches("pub fn read_once_").count()]);
+        assert_eq!(
+            agyrs_core::budget::clamp_tool_output_to_wire_bytes(
+                result.clone(),
+                config.inline_max_bytes
+            ),
+            result
+        );
         let meta = result.structured_content.unwrap();
         let start = meta["cursor"]["arguments"]["slices"][0]["start_line"]
             .as_u64()
@@ -253,7 +270,26 @@ async fn run_analyze_rejects_invalid_payloads_missing_or_unknown_actions() {
         unknown_action.text
     );
 
-    // Stripping `action` preserves each engine's strict `reject_unknown_keys` behavior.
+    let misplaced = run_analyze(
+        json!({"action":"task_context", "depth":2, "sinceRev":"rev"}),
+        ws.path(),
+        cfg,
+        Arc::clone(&ast),
+    )
+    .await;
+    for hint in [
+        "'depth'",
+        "dep_graph",
+        "did you mean 'since_rev'",
+        "allowed: [",
+        "agyrs analyze task_context --help",
+    ] {
+        assert!(
+            misplaced.is_error && misplaced.text.contains(hint),
+            "{}",
+            misplaced.text
+        );
+    }
     let unknown_param = run_analyze(
         json!({ "action": "repo_map", "bogus_flag": true }),
         ws.path(),

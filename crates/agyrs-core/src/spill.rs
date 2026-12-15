@@ -251,6 +251,86 @@ pub fn spill_large_output(
     spill_large_output_in_base(&results_dir, tool_name, workspace_root, full_text)
 }
 
+/// Fit an inspect or trace report, preserving the exact whole-line continuation
+/// and any scan evidence (e.g. timings) already attached by the caller.
+pub fn report_output(
+    tool: &str,
+    cwd: &Path,
+    cfg: crate::ToolRuntimeConfig,
+    chars: usize,
+    mut output: crate::ToolOutput,
+    fallback: impl FnOnce(&str, usize, usize) -> String,
+) -> crate::ToolOutput {
+    use crate::budget::clamp_tool_output_to_wire_bytes;
+    use crate::continuation::{Coverage, omit_for_budget, overhead, preview};
+    use crate::paths::canonicalize_best_effort;
+    use serde_json::Value;
+
+    let bytes = cfg.inline_max_bytes;
+    let metadata = output
+        .structured_content
+        .get_or_insert_with(|| Coverage::default().metadata());
+    let available = bytes.saturating_sub(overhead(metadata));
+    let wire_overflow = cfg.spill_enabled && exceeds_wire_budget(&output.text, available);
+    if output.text.len() <= bytes && output.text.chars().count() <= chars && !wire_overflow {
+        return output;
+    }
+    if !output.text.starts_with("[partial]") {
+        output.text.insert_str(0, "[partial] ");
+    }
+    let complete = metadata["complete"].as_bool().unwrap_or(true);
+    // Some reports only supply complete. The cursor covers the rendered
+    // report, so it must preserve any omissions from collection.
+    if let Some(fields) = metadata.as_object_mut() {
+        fields
+            .entry("scan_complete")
+            .or_insert(Value::Bool(complete));
+        fields
+            .entry("results_omitted")
+            .or_insert(Value::Bool(false));
+        fields
+            .entry("reasons")
+            .or_insert_with(|| serde_json::json!([]));
+    }
+    // A replay cursor is useful only when the entire report can be recovered.
+    if cfg.spill_enabled
+        && output.text.len() <= MAX_SPILL_FILE_BYTES
+        && output.text.chars().count() <= cfg.spill_max_chars
+        && let Some(spill) = spill_large_output(tool, &canonicalize_best_effort(cwd), &output.text)
+    {
+        let page = spill.paged_output(
+            &output.text,
+            bytes.saturating_sub(overhead(metadata)),
+            |limit| {
+                pack_spilled_output(chars, limit, &spill, |chars, bytes| {
+                    preview(&output.text, chars, bytes)
+                })
+            },
+        );
+        if let Some(Value::Object(fields)) = page.structured_content
+            && let Some(data) = metadata.as_object_mut()
+        {
+            data.extend(fields);
+            if !complete {
+                metadata["complete"] = Value::Bool(false);
+            }
+            if !exceeds_wire_budget(&page.text, bytes.saturating_sub(overhead(metadata))) {
+                output.text = page.text;
+                return output;
+            }
+        }
+    }
+    omit_for_budget(metadata);
+    metadata["cursor"] = Value::Null;
+    output.text = fallback(&output.text, chars, bytes);
+    if cfg.spill_enabled {
+        output = clamp_tool_output_to_wire_bytes(output, bytes);
+        output
+            .text
+            .truncate(slice_safe_chars(&output.text, chars).len());
+    }
+    output
+}
 const SPILL_READER: &str = "read_slices by line range]";
 
 pub fn use_host_reader(output: &mut crate::ToolOutput, host: crate::limits::HostKind) {

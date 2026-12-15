@@ -29,7 +29,10 @@ pub use cmd_batch::{
 };
 pub use codepage::{WindowsCodePages, chinese_system_locale_code_page, system_code_pages};
 pub use console_break::{CONSOLE_BREAK_HELPER_ARG, run_console_break_helper};
-pub use file_locks::{FILE_LOCK_QUERY_TIMEOUT, FileLockOwner, FileLocksInfo, query_file_locks};
+pub use file_locks::{
+    FILE_LOCK_QUERY_TIMEOUT, FileLockOwner, FileLockScan, FileLocksInfo, MAX_LOCK_SCAN_DEPTH,
+    query_file_locks, query_path_locks,
+};
 pub use fs_native::{
     WinFileIdentity, create_new_for_publish, file_change_stamp, file_identity_and_links,
     mark_file_for_deletion, replace_file_posix,
@@ -57,8 +60,8 @@ pub use spawn::{
     terminate_process_handle, wait_process_handle,
 };
 pub use tcp::{
-    PortOwnerInfo, TcpListenerInfo, enumerate_tcp_listeners, lookup_port_owner,
-    probe_loopback_port_owners,
+    PortOwnerInfo, TcpListenerInfo, enumerate_tcp_listeners, enumerate_tcp_listeners_filtered,
+    lookup_port_owner, probe_loopback_port_owners,
 };
 
 pub use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;

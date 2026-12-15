@@ -64,7 +64,7 @@ macro_rules! with_hunk_keys {
     };
 }
 
-pub const HUNK_KEYS: &[&str] = with_hunk_keys!();
+pub const HUNK_KEYS: &[&str] = with_hunk_keys!("config_path");
 pub const EDIT_ENTRY_KEYS: &[&str] = with_hunk_keys!(
     "path",
     "expected_rev",
@@ -83,19 +83,33 @@ pub const EDIT_ENTRY_KEYS: &[&str] = with_hunk_keys!(
     "config_path",
 );
 
-const HUNK_ALIAS_FOLDED_HINTS: &[(&str, &str)] = &[
-    ("oldtext", "target"),
-    ("oldstring", "target"),
-    ("newtext", "replacement"),
-    ("newstring", "replacement"),
-];
+macro_rules! with_hunk_aliases {
+    ($($hint:expr),* $(,)?) => {
+        &[
+            $($hint,)*
+            ("oldstr", "target"),
+            ("oldtext", "target"),
+            ("oldstring", "target"),
+            ("newstr", "replacement"),
+            ("newtext", "replacement"),
+            ("newstring", "replacement"),
+        ]
+    };
+}
+
+const HUNK_ALIAS_FOLDED_HINTS: &[(&str, &str)] = with_hunk_aliases!();
+const ENTRY_ALIAS_FOLDED_HINTS: &[(&str, &str)] = with_hunk_aliases!(
+    ("filepath", "path"),
+    ("rev", "expected_rev"),
+    ("revision", "expected_rev"),
+);
 
 pub(crate) fn is_flat_hunk_key(key: &str) -> bool {
-    HUNK_KEYS.contains(&key)
+    key != "config_path" && HUNK_KEYS.contains(&key)
 }
 
 pub(crate) fn collect_unknown_edit_entry_key_errors(obj: &Map<String, Value>) -> Vec<String> {
-    collect_unknown_key_errors(obj, EDIT_ENTRY_KEYS, &[], HUNK_ALIAS_FOLDED_HINTS, "")
+    collect_unknown_key_errors(obj, EDIT_ENTRY_KEYS, &[], ENTRY_ALIAS_FOLDED_HINTS, "")
 }
 
 pub(crate) fn collect_unknown_hunk_key_errors(obj: &Map<String, Value>) -> Vec<String> {

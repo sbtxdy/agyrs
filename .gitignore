@@ -1,5 +1,4 @@
 /target/
-/scripts/phase3-build-local.json
 **/*.rs.bk
 .DS_Store
 Thumbs.db

@@ -64,6 +64,34 @@ async fn shifted_literal_accepts_exact_boundary_in_both_directions() {
 }
 
 #[tokio::test]
+async fn shifted_insert_uses_whole_lines_and_obeys_strict_rev() {
+    let dir = TestDir::new("shifted-insert");
+    let path = dir.path().join("a.txt");
+    let source = "pad\r\nprefix unique suffix\r\nend\r\n";
+    for (side, expected) in [
+        ("before", "pad\r\nadded\r\nprefix unique suffix\r\nend\r\n"),
+        ("after", "pad\r\nprefix unique suffix\r\nadded\r\nend\r\n"),
+    ] {
+        fs::write(&path, source).expect("seed");
+        let mut request = json!({"strict_rev":true,"edits":[{
+            "path":"a.txt", "target":"unique", "replacement":"added", "insert":side,
+            "start_line":1, "end_line":1
+        }]});
+        let strict = run_apply_edits(request.clone(), dir.path(), default_cfg()).await;
+        assert!(strict.is_error, "{}", strict.text);
+        assert_eq!(fs::read_to_string(&path).expect("unchanged"), source);
+        request["strict_rev"] = json!(false);
+        let out = run_apply_edits(request, dir.path(), default_cfg()).await;
+        assert!(
+            !out.is_error && out.text.contains("auto-shifted L1->L2"),
+            "{}",
+            out.text
+        );
+        assert_eq!(fs::read_to_string(&path).expect("updated"), expected);
+    }
+}
+
+#[tokio::test]
 async fn shifted_literal_rejects_ambiguous_distant_or_nonliteral_edits() {
     let dir = TestDir::new("literal-shift-rejected");
     let path = dir.path().join("file.txt");
@@ -79,7 +107,8 @@ async fn shifted_literal_rejects_ambiguous_distant_or_nonliteral_edits() {
             "unique_end",
             json!({"end_line": 51, "ignore_indentation": true}),
         ),
-        ("unique_end", json!({"end_line": 51, "insert": "after"})),
+        ("unique_end", json!({"end_line": 3, "insert": "after"})),
+        ("unique", json!({"end_line": 51, "insert": "before"})),
         (
             "unique",
             json!({"end_line": 51, "end_target": "unique_end"}),
@@ -96,6 +125,79 @@ async fn shifted_literal_rejects_ambiguous_distant_or_nonliteral_edits() {
         let out = run_apply_edits(json!({"edits": [edit]}), dir.path(), default_cfg()).await;
         assert!(out.is_error, "{target:?} {extra}: {}", out.text);
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
+    }
+}
+
+#[tokio::test]
+async fn config_hunks_edit_one_snapshot_with_dialect_and_layout_preserved() {
+    let dir = TestDir::new("multi-key-jsonc");
+    fs::create_dir(dir.path().join(".vscode")).expect("mkdir");
+    let source = "{\r\n  // keep\r\n  \"a/b\": [1, 2,], /* keep */ \"~x\": false,\r\n}\r\n";
+    let expected = source
+        .replace("[1, 2,]", "[1000, 7,]")
+        .replace("false", "true");
+    let bytes = |s: &str| encode_text_buffer(s, DetectedEncoding::Utf16Le, true);
+    for file in [
+        "tsconfig.build.json",
+        "jsconfig-test.JSON",
+        ".vscode/settings.json",
+        "BIOME.json",
+        "app.jsonc",
+        "app.json",
+    ] {
+        let path = dir.path().join(file);
+        fs::write(&path, bytes(source)).expect("seed");
+        let request = json!({"edits":[
+            {"path":file,"hunks":[
+                {"config_path":"/a~1b/0", "replacement":"1000"},
+                {"config_path":"/~0x", "replacement":"true"}
+            ]},
+            {"path":file, "config_path":"/a~1b/1", "replacement":"7"}
+        ]});
+        let out = run_apply_edits(request, dir.path(), default_cfg()).await;
+        if file == "app.json" {
+            assert!(
+                out.is_error && out.text.contains("invalid json"),
+                "{}",
+                out.text
+            );
+            assert_eq!(fs::read(path).expect("unchanged"), bytes(source));
+        } else {
+            assert!(!out.is_error, "{file}: {}", out.text);
+            assert_eq!(fs::read(path).expect("updated"), bytes(&expected));
+        }
+    }
+}
+
+#[tokio::test]
+async fn config_hunks_reject_repeated_nested_and_dependent_edits_atomically() {
+    let dir = TestDir::new("config-conflicts");
+    for (file, source) in [
+        ("a.json", "{\"a\":[1,2]}"),
+        ("b.toml", "a = [1,2] # keep\n"),
+    ] {
+        let path = dir.path().join(file);
+        fs::write(&path, source).expect("seed");
+        for (left, right, reason) in [
+            ("/a/0", "/a/0", "overlap"),
+            ("/a", "/a/0", "overlap"),
+            ("/a/1", "/a", "overlap"),
+            ("/a", "/a/2", "existing value"),
+        ] {
+            let request = json!({"edits":[
+                {"path":file, "hunks":[{"config_path":left, "replacement":"[3,4,5]"}]},
+                {"path":file, "hunks":[{"config_path":right, "replacement":"8"}]},
+                {"path":"never.txt", "create":"unrelated"}
+            ]});
+            let out = run_apply_edits(request, dir.path(), default_cfg()).await;
+            assert!(
+                out.is_error && out.text.contains(reason),
+                "{file}: {}",
+                out.text
+            );
+            assert_eq!(fs::read_to_string(&path).expect("unchanged"), source);
+            assert!(!dir.path().join("never.txt").exists());
+        }
     }
 }
 

@@ -2,8 +2,7 @@
 //! including strict ISO-8601 / calendar-validated time bounds.
 
 use super::storage::{AuditRecord, prev_file_path_for};
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use std::borrow::Cow;
+use jiff::{Timestamp, fmt::temporal::DateTimeParser};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
@@ -20,8 +19,8 @@ pub struct AuditFilter {
     pub phase: Option<String>,
     pub tool: Option<String>,
     pub job_id: Option<String>,
-    pub since: Option<DateTime<Utc>>,
-    pub until: Option<DateTime<Utc>>,
+    pub since: Option<Timestamp>,
+    pub until: Option<Timestamp>,
     /// Maximum number of most-recent matching records to return (`0` means unbounded).
     pub limit: usize,
 }
@@ -47,7 +46,7 @@ fn is_ascii_digits(b: &[u8]) -> bool {
     !b.is_empty() && b.iter().all(u8::is_ascii_digit)
 }
 
-/// Strictly validates ASCII ISO-8601 structure before delegating calendar/time math to `chrono`:
+/// Strictly validates ASCII ISO-8601 structure before delegating calendar/time math to `Jiff`:
 /// `YYYY-MM-DD` or `YYYY-MM-DD[Tt]HH:MM(:SS(\.D+)?)?(Z|z|[+-]HH:?MM)?`.
 fn has_strict_iso_syntax(b: &[u8]) -> bool {
     if b.len() < 10
@@ -101,44 +100,67 @@ fn has_strict_iso_syntax(b: &[u8]) -> bool {
 ///   `is_until == true` yields `23:59:59.999Z`.
 /// - Naive timestamp without offset (e.g. `2026-10-01T12:30:00`): interpreted as UTC.
 /// - Full RFC3339 / ISO timestamp with `Z` or `±HH:MM` / `±HHMM`: converted to UTC.
-pub fn parse_iso_bound(raw: &str, is_until: bool) -> Result<DateTime<Utc>, String> {
+fn normalize_iso_timestamp(raw: &str, is_until: bool) -> Result<String, ()> {
+    let mut normalized = if raw.len() == 10 {
+        if is_until {
+            format!("{raw}T23:59:59.999Z")
+        } else {
+            format!("{raw}T00:00:00Z")
+        }
+    } else {
+        raw.replace('t', "T").replace('z', "Z")
+    };
+
+    if normalized.len() > 19 && normalized.as_bytes()[19] == b'.' {
+        let fraction_end = normalized[20..]
+            .find(|ch: char| !ch.is_ascii_digit())
+            .map_or(normalized.len(), |offset| 20 + offset);
+        if fraction_end - 20 > 9 {
+            normalized.replace_range(29..fraction_end, "");
+        }
+    }
+
+    let offset_pos = normalized[16..].rfind(['+', '-']).map(|pos| pos + 16);
+    if let Some(offset_pos) = offset_pos {
+        let offset = &normalized[offset_pos + 1..];
+        let (hours, minutes) = match offset.as_bytes() {
+            [h1, h2, m1, m2] if is_ascii_digits(&[*h1, *h2, *m1, *m2]) => (
+                i16::from(*h1 - b'0') * 10 + i16::from(*h2 - b'0'),
+                i16::from(*m1 - b'0') * 10 + i16::from(*m2 - b'0'),
+            ),
+            [h1, h2, b':', m1, m2] if is_ascii_digits(&[*h1, *h2, *m1, *m2]) => (
+                i16::from(*h1 - b'0') * 10 + i16::from(*h2 - b'0'),
+                i16::from(*m1 - b'0') * 10 + i16::from(*m2 - b'0'),
+            ),
+            _ => return Err(()),
+        };
+        if hours > 23 || minutes > 59 {
+            return Err(());
+        }
+        if offset.len() == 4 {
+            normalized.insert(offset_pos + 3, ':');
+        }
+    } else if !normalized.ends_with('Z') {
+        normalized.push('Z');
+    }
+    Ok(normalized)
+}
+
+/// Parse an ISO-8601 date or timestamp bound into UTC.
+///
+/// Date-only bounds select midnight or the last millisecond of the day. Naive
+/// timestamps are interpreted as UTC. Numeric offsets are converted to UTC.
+/// Fractional digits beyond nanosecond precision are truncated for compatibility.
+pub fn parse_iso_bound(raw: &str, is_until: bool) -> Result<Timestamp, String> {
     let err =
         || format!("invalid ISO date/timestamp '{raw}': expected YYYY-MM-DD or RFC3339 timestamp");
     let trimmed = raw.trim();
-    let b = trimmed.as_bytes();
-    if !has_strict_iso_syntax(b) {
+    if !has_strict_iso_syntax(trimmed.as_bytes()) {
         return Err(err());
     }
-    if b.len() == 10 {
-        let date = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").map_err(|_| err())?;
-        let time = if is_until {
-            NaiveTime::from_hms_milli_opt(23, 59, 59, 999).expect("valid end-of-day time")
-        } else {
-            NaiveTime::MIN
-        };
-        return Ok(date.and_time(time).and_utc());
-    }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
-        return Ok(dt.with_timezone(&Utc));
-    }
-    let normalized: Cow<'_, str> = if b[10] == b't' {
-        let mut s = trimmed.to_owned();
-        s.replace_range(10..11, "T");
-        Cow::Owned(s)
-    } else {
-        Cow::Borrowed(trimmed)
-    };
-    for fmt in ["%Y-%m-%dT%H:%M:%S%.f%#z", "%Y-%m-%dT%H:%M%#z"] {
-        if let Ok(dt) = DateTime::parse_from_str(&normalized, fmt) {
-            return Ok(dt.with_timezone(&Utc));
-        }
-    }
-    for fmt in ["%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%dT%H:%M"] {
-        if let Ok(naive) = NaiveDateTime::parse_from_str(&normalized, fmt) {
-            return Ok(naive.and_utc());
-        }
-    }
-    Err(err())
+    DateTimeParser::new()
+        .parse_timestamp(normalize_iso_timestamp(trimmed, is_until).map_err(|_| err())?)
+        .map_err(|_| err())
 }
 
 /// Returns `true` when `record` represents a failed, timed-out, killed or rejected execution.
@@ -438,43 +460,37 @@ mod tests {
     #[test]
     fn parses_iso_bounds_and_rejects_invalid_calendar_dates() {
         let since = parse_iso_bound("2026-10-01", false).unwrap();
-        assert_eq!(since.to_rfc3339(), "2026-10-01T00:00:00+00:00");
+        assert_eq!(since.to_string(), "2026-10-01T00:00:00Z");
 
         let until = parse_iso_bound("2026-10-01", true).unwrap();
-        assert_eq!(
-            until.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            "2026-10-01T23:59:59.999Z"
-        );
+        assert_eq!(format!("{until:.3}"), "2026-10-01T23:59:59.999Z");
 
         let naive = parse_iso_bound("2026-10-01T08:15:30", false).unwrap();
-        assert_eq!(naive.to_rfc3339(), "2026-10-01T08:15:30+00:00");
+        assert_eq!(naive.to_string(), "2026-10-01T08:15:30Z");
 
         let with_tz = parse_iso_bound("2026-10-01T08:00:00+08:00", false).unwrap();
-        assert_eq!(with_tz.to_rfc3339(), "2026-10-01T00:00:00+00:00");
+        assert_eq!(with_tz.to_string(), "2026-10-01T00:00:00Z");
 
         let compact_tz = parse_iso_bound("2026-10-01T08:00:00+0800", false).unwrap();
-        assert_eq!(compact_tz.to_rfc3339(), "2026-10-01T00:00:00+00:00");
+        assert_eq!(compact_tz.to_string(), "2026-10-01T00:00:00Z");
 
         let lower_t_z = parse_iso_bound("2026-10-01t08:15:30.25z", false).unwrap();
-        assert_eq!(
-            lower_t_z.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            "2026-10-01T08:15:30.250Z"
-        );
+        assert_eq!(format!("{lower_t_z:.3}"), "2026-10-01T08:15:30.250Z");
 
         let no_sec_naive = parse_iso_bound("2026-10-01t08:15", false).unwrap();
-        assert_eq!(no_sec_naive.to_rfc3339(), "2026-10-01T08:15:00+00:00");
+        assert_eq!(no_sec_naive.to_string(), "2026-10-01T08:15:00Z");
 
         let no_sec_tz = parse_iso_bound("2026-10-01T08:00+0800", false).unwrap();
-        assert_eq!(no_sec_tz.to_rfc3339(), "2026-10-01T00:00:00+00:00");
+        assert_eq!(no_sec_tz.to_string(), "2026-10-01T00:00:00Z");
 
         let no_sec_z = parse_iso_bound("2026-10-01T08:00Z", false).unwrap();
-        assert_eq!(no_sec_z.to_rfc3339(), "2026-10-01T08:00:00+00:00");
+        assert_eq!(no_sec_z.to_string(), "2026-10-01T08:00:00Z");
 
         let utc_z = parse_iso_bound("2026-10-01T08:00:00Z", false).unwrap();
-        assert_eq!(utc_z.to_rfc3339(), "2026-10-01T08:00:00+00:00");
+        assert_eq!(utc_z.to_string(), "2026-10-01T08:00:00Z");
 
         let leap_ok = parse_iso_bound("2024-02-29", false).unwrap();
-        assert_eq!(leap_ok.to_rfc3339(), "2024-02-29T00:00:00+00:00");
+        assert_eq!(leap_ok.to_string(), "2024-02-29T00:00:00Z");
 
         // Invalid calendar dates and malformed / relaxed strings
         assert!(parse_iso_bound("2026-02-29", false).is_err());
@@ -491,6 +507,16 @@ mod tests {
         assert!(parse_iso_bound("2026-10-01T08:15.5Z", false).is_err());
         assert!(parse_iso_bound("2026-10-01T08:15:30.Z", false).is_err());
         assert!(parse_iso_bound("not-a-date", false).is_err());
+    }
+
+    #[test]
+    fn preserves_nanoseconds_and_truncates_excess_fractional_digits() {
+        let value = parse_iso_bound("2026-10-01T08:15:30.123456789987+01:30", false).unwrap();
+        assert_eq!(format!("{value:.9}"), "2026-10-01T06:45:30.123456789Z");
+
+        let within_precision =
+            parse_iso_bound("2026-10-01T08:15:30.123456789+0130", false).unwrap();
+        assert_eq!(value, within_precision);
     }
 
     #[test]

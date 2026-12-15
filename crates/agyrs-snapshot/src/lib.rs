@@ -545,11 +545,7 @@ mod tests {
 
     fn path_to_file_uri(path: &Path) -> String {
         let posix = to_posix_path(&path.to_string_lossy()).replace(' ', "%20");
-        if cfg!(windows) {
-            format!("file:///{posix}")
-        } else {
-            format!("file://{posix}")
-        }
+        format!("file:///{posix}")
     }
 
     #[tokio::test]

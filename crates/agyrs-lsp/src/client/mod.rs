@@ -58,11 +58,7 @@ pub(crate) fn open_doc_key(path: &Path) -> String {
     let stripped = strip_windows_verbatim(path.to_path_buf());
     let normalized = normalize_lexical(&stripped);
     let posix = to_posix_path(&normalized.to_string_lossy());
-    if cfg!(windows) {
-        posix.to_ascii_lowercase()
-    } else {
-        posix
-    }
+    posix.to_ascii_lowercase()
 }
 
 #[derive(Debug, Clone)]
@@ -395,12 +391,36 @@ impl LspClient {
     }
 
     async fn resync_other_open_docs_inner(&self, exclude_canon: &Path) -> bool {
+        self.resync_other_open_docs_inner_mode(exclude_canon, false)
+            .await
+    }
+
+    pub(super) async fn resync_other_open_docs_fresh(&self, exclude_canon: &Path) -> bool {
+        self.resync_other_open_docs_inner_mode(exclude_canon, true)
+            .await
+    }
+
+    async fn resync_other_open_docs_inner_mode(
+        &self,
+        exclude_canon: &Path,
+        force_read: bool,
+    ) -> bool {
         let mut exclude = HashSet::with_capacity(1);
         exclude.insert(open_doc_key(exclude_canon));
-        self.resync_other_open_docs_excluding(&exclude).await
+        self.resync_other_open_docs_excluding_mode(&exclude, force_read)
+            .await
     }
 
     async fn resync_other_open_docs_excluding(&self, exclude_keys: &HashSet<String>) -> bool {
+        self.resync_other_open_docs_excluding_mode(exclude_keys, false)
+            .await
+    }
+
+    async fn resync_other_open_docs_excluding_mode(
+        &self,
+        exclude_keys: &HashSet<String>,
+        force_read: bool,
+    ) -> bool {
         let other_open: Vec<PathBuf> = {
             let docs = self.open_docs.lock();
             docs.iter()
@@ -419,7 +439,7 @@ impl LspClient {
                 .lock()
                 .get(&open_doc_key(&other))
                 .map(|d| (d.uri.clone(), d.version));
-            match self.sync_document(&other, false).await {
+            match self.sync_document(&other, false, force_read).await {
                 Ok((new_uri, new_ver, _, _)) => {
                     mutated |= prev_state.as_ref() != Some(&(new_uri, new_ver));
                 }
@@ -447,7 +467,7 @@ impl LspClient {
             // when the file has become unreadable or exceeds the synchronization cap.
             doc.sync_pending = true;
         }
-        self.sync_document(&canon, false).await?;
+        self.sync_document(&canon, false, false).await?;
         Ok(())
     }
 
@@ -479,7 +499,16 @@ impl LspClient {
         &self,
         path: &Path,
     ) -> Result<(String, i64, Arc<str>, u64), LspError> {
-        self.sync_document(path, true).await
+        self.sync_document(path, true, false).await
+    }
+
+    /// Re-reads disk bytes unconditionally, avoiding Windows coarse (~15.6 ms)
+    /// NTFS `ChangeTime` collisions across rapid same-size in-place overwrites.
+    pub(super) async fn sync_document_fresh(
+        &self,
+        path: &Path,
+    ) -> Result<(String, i64, Arc<str>, u64), LspError> {
+        self.sync_document(path, true, true).await
     }
 
     // Only a direct query promotes a document. Background refreshes visit every
@@ -488,6 +517,7 @@ impl LspClient {
         &self,
         path: &Path,
         promote: bool,
+        force_read: bool,
     ) -> Result<(String, i64, Arc<str>, u64), LspError> {
         let canon = canonicalize_best_effort(path);
         let doc_key = open_doc_key(&canon);
@@ -496,7 +526,7 @@ impl LspClient {
             message: format!("Cannot convert path to file URI: {}", canon.display()),
         })?;
 
-        let probe = FileChangeStamp::probe_regular_file(&canon);
+        let probe = (!force_read).then(|| FileChangeStamp::probe_regular_file(&canon));
         let mut existing = {
             let mut docs = self.open_docs.lock();
             let doc = docs.get_mut(&doc_key);
@@ -504,10 +534,11 @@ impl LspClient {
                 if promote {
                     doc.last_used = self.doc_tick.fetch_add(1, Ordering::Relaxed);
                 }
-                if !doc.sync_pending
+                if !force_read
+                    && !doc.sync_pending
                     && doc.uri == uri
                     && doc.stamp != FileChangeStamp::default()
-                    && probe == Some((doc.fingerprint, doc.stamp))
+                    && probe == Some(Some((doc.fingerprint, doc.stamp)))
                 {
                     return Ok((
                         doc.uri.clone(),
@@ -774,7 +805,7 @@ impl LspClient {
         let deadline = tokio::time::Instant::now() + timeout;
         let _guard = self.doc_sync_lock.lock().await;
         let source = canonicalize_best_effort(path);
-        let (uri, version, raw_content, _) = self.sync_document_inner(&source).await?;
+        let (uri, version, raw_content, _) = self.sync_document_fresh(&source).await?;
         let source_key = open_doc_key(&source);
         let source_instance = self
             .open_docs
@@ -789,7 +820,7 @@ impl LspClient {
             )));
         }
 
-        let _ = self.resync_other_open_docs_inner(&source).await;
+        let _ = self.resync_other_open_docs_fresh(&source).await;
 
         let mut revisions: HashMap<_, _> = self
             .open_docs
@@ -867,7 +898,7 @@ impl LspClient {
                 continue;
             }
             let _guard = self.doc_sync_lock.lock().await;
-            let (_, version, text, _) = self.sync_document_inner(path).await?;
+            let (_, version, text, _) = self.sync_document_fresh(path).await?;
             synchronized_inputs = true;
             revisions.insert(
                 path.clone(),
@@ -892,7 +923,7 @@ impl LspClient {
         // import site). Its cursor must still identify the original symbol.
         let source_unchanged = {
             let _guard = self.doc_sync_lock.lock().await;
-            let (_, current_version, current_text, _) = self.sync_document_inner(&source).await?;
+            let (_, current_version, current_text, _) = self.sync_document_fresh(&source).await?;
             current_version == version
                 && current_text == raw_content
                 && self

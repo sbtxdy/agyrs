@@ -100,7 +100,6 @@ pub struct RepoState {
     /// A watcher event can update `dirs` for glob sorting while a sibling's
     /// event is still pending. Only the walk can confirm complete membership.
     pub(super) walked_directories: Arc<[(PathBuf, i128)]>,
-    #[cfg(windows)]
     pub(super) folded_dirs: HashMap<String, usize>,
     pub path_to_idx: HashMap<String, usize>,
     pub abs_to_idx: HashMap<PathBuf, usize>,
@@ -150,7 +149,6 @@ impl RepoState {
             files: Vec::new(),
             dirs: Vec::new(),
             walked_directories: Arc::default(),
-            #[cfg(windows)]
             folded_dirs: HashMap::new(),
             path_to_idx: HashMap::new(),
             abs_to_idx: HashMap::new(),
@@ -190,13 +188,10 @@ impl RepoState {
 
     /// Prefer an exact match, including in case-sensitive directories on Windows.
     pub fn lookup_dir_idx(&self, rel_posix: &str) -> Option<usize> {
-        let exact = self
-            .dirs
+        self.dirs
             .binary_search_by(|dir| cmp_dfs_posix(&dir.rel_posix, rel_posix))
-            .ok();
-        #[cfg(windows)]
-        let exact = exact.or_else(|| self.folded_dirs.get(&rel_posix.to_lowercase()).copied());
-        exact
+            .ok()
+            .or_else(|| self.folded_dirs.get(&rel_posix.to_lowercase()).copied())
     }
 
     /// Returns true when the repository has both a healthy catalog and complete, non-partial
@@ -849,11 +844,7 @@ pub(super) fn overlaps_path(paths: &BTreeSet<PathBuf>, scope: &Path) -> bool {
 }
 
 pub(super) fn symlink_key(rel_posix: &str) -> PathBuf {
-    if cfg!(windows) {
-        PathBuf::from(rel_posix.to_lowercase())
-    } else {
-        PathBuf::from(rel_posix)
-    }
+    PathBuf::from(rel_posix.to_lowercase())
 }
 
 /// Orders relative paths by depth-first traversal of path segments.

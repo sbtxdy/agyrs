@@ -1,12 +1,56 @@
-//! Bounded batch failure summaries shared by execution and compact-screen fitting.
+//! Batch result tagging, compact successes and bounded failure summaries.
+use super::BatchItemIdentity;
 use crate::output::strip_ansi;
 use crate::session::outcomes::BatchFailureRow;
 use crate::shared::preview::{clip_json_utf8_bytes, clip_utf16};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 pub(super) const FAILURE_NAME_JSON_BYTES: usize = 192;
 pub(super) const FAILURE_DIAG_UTF16: usize = 120;
 pub(super) const FAILURE_DIAG_JSON_BYTES: usize = 128;
+
+fn init_tagged_map(ident: BatchItemIdentity<'_>) -> Map<String, Value> {
+    let mut out = Map::new();
+    out.insert("index".to_string(), json!(ident.index));
+    if let Some(id) = ident.id {
+        out.insert("id".to_string(), json!(id));
+    }
+    if let Some(n) = ident.name {
+        out.insert("name".to_string(), json!(n));
+    }
+    out
+}
+
+pub(super) fn tag_result(ident: BatchItemIdentity<'_>, result: Value) -> Value {
+    let mut out = init_tagged_map(ident);
+    if let Value::Object(map) = result {
+        for (k, v) in map {
+            if k != "index" && k != "id" && k != "name" {
+                out.insert(k, v);
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+pub(super) fn strip_passing_body(ident: BatchItemIdentity<'_>, result: &Value) -> Value {
+    let mut out = init_tagged_map(ident);
+    out.insert("exit_code".to_string(), json!(0));
+    let was_truncated = result.get("truncated").and_then(Value::as_bool) == Some(true)
+        || result.get("spill_truncated").and_then(Value::as_bool) == Some(true);
+    if was_truncated && let Some(rh) = result.get("read_hint").filter(|v| !v.is_null()) {
+        out.insert("read_hint".to_string(), rh.clone());
+    }
+    for key in ["audit_id", "log_id", "warnings", "spill_error"] {
+        if let Some(val) = result.get(key).filter(|v| !v.is_null()) {
+            out.insert(key.to_string(), val.clone());
+        }
+    }
+    if result.get("spill_truncated").and_then(Value::as_bool) == Some(true) {
+        out.insert("spill_truncated".to_string(), json!(true));
+    }
+    Value::Object(out)
+}
 
 fn sanitize_diagnostic_text(raw: &str) -> String {
     let stripped = strip_ansi(raw);
@@ -38,16 +82,17 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
         .and_then(Value::as_str)
         .map(str::to_string);
     let mut fallback = None;
+    let mut fallback_field = "";
     let mut env_filter_fallback = None;
     let mut cause = None;
     for field in [
         "hint",
         "verify_summary",
         "digest",
-        "stderr_tail",
         "stderr",
-        "stdout_tail",
+        "stderr_tail",
         "stdout",
+        "stdout_tail",
     ] {
         let Some(raw) = result.get(field).and_then(Value::as_str) else {
             continue;
@@ -69,7 +114,9 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
             cause = Some(line.to_owned());
             break;
         }
-        if fallback.is_none() {
+        // Prefer the earliest error, but keep the last line for unclassified output.
+        if fallback.is_none() || field.strip_suffix("_tail") == Some(fallback_field) {
+            fallback_field = field;
             fallback = lines.next_back().map(str::to_owned);
         }
     }
@@ -96,6 +143,16 @@ pub(super) fn summarize_failure(result: &Value) -> Value {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn first_error_in_head_wins_over_a_later_error_in_tail() {
+        let mut row = json!({"stderr":"error: first", "stderr_tail":"error: later"});
+        assert_eq!(summarize_failure(&row)["diagnostic"], "error: first");
+        row["stderr"] = json!("progress");
+        assert_eq!(summarize_failure(&row)["diagnostic"], "error: later");
+        row["stderr_tail"] = json!("last detail");
+        assert_eq!(summarize_failure(&row)["diagnostic"], "last detail");
+    }
 
     #[test]
     fn scrubbed_env_hint_yields_to_stderr_diagnostic_but_falls_back_when_empty() {

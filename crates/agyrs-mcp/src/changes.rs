@@ -25,6 +25,7 @@ pub(crate) const CHANGES_KEYS: &[&str] = &[
     "result_offset",
     "expected_rev",
     "resume",
+    "read_coverage",
 ];
 
 pub(crate) fn build_definition(inline_max_bytes: usize) -> Value {
@@ -41,7 +42,8 @@ pub(crate) fn build_definition(inline_max_bytes: usize) -> Value {
                 "session_id":s_str("Checkpoint scope."),
                 "result_offset":{"type":"integer","minimum":0,"description":"Row offset from cursor.arguments."},
                 "expected_rev":s_str("Evidence revision from the same cursor."),
-                "resume":{"type":"boolean","description":"Brief handoff with totals, recent changes and a detail cursor."}
+                "resume":{"type":"boolean","description":"Brief handoff with totals, recent changes and a detail cursor."},
+                "read_coverage":{"type":"boolean","description":"Include recent same-session read, unread, partial and changed source ranges. Also enabled by resume."}
             }
         }
     })
@@ -58,6 +60,8 @@ struct Request {
     expected_rev: Option<String>,
     #[serde(default)]
     resume: bool,
+    #[serde(default)]
+    read_coverage: bool,
 }
 
 pub(crate) async fn run_changes(
@@ -325,11 +329,7 @@ impl Attribution {
 }
 
 fn path_key(path: &str) -> String {
-    if cfg!(windows) {
-        path.to_lowercase()
-    } else {
-        path.to_owned()
-    }
+    path.to_lowercase()
 }
 
 fn file_index(snapshot: &WorktreeEvidence) -> BTreeMap<String, (&String, &String)> {
@@ -351,6 +351,249 @@ fn is_absent(root: &Path, path: &str) -> bool {
     agyrs_core::paths::canonicalize_best_effort(&target).starts_with(root)
         && std::fs::symlink_metadata(target)
             .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn coverage_unread(lines: usize, ranges: &[(usize, usize)]) -> Vec<Value> {
+    let mut unread = Vec::new();
+    let mut next = 1usize;
+    for &(start, end) in ranges {
+        if next < start {
+            unread.push(json!({"start_line":next,"end_line":start - 1}));
+        }
+        next = next.max(end.saturating_add(1));
+    }
+    if next <= lines {
+        unread.push(json!({"start_line":next,"end_line":lines}));
+    }
+    unread
+}
+
+fn changed_envelope(before: &str, after: &str) -> Value {
+    let old: Vec<_> = before.lines().collect();
+    let new: Vec<_> = after.lines().collect();
+    let prefix = old
+        .iter()
+        .zip(&new)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(left, right)| left == right)
+        .count();
+    let old_end = old.len() - suffix;
+    let new_end = new.len() - suffix;
+    let before = if prefix == old_end {
+        json!({"at_line":prefix + 1})
+    } else {
+        json!({"start_line":prefix + 1,"end_line":old_end})
+    };
+    let after = if prefix == new_end {
+        json!({"at_line":prefix + 1})
+    } else {
+        json!({"start_line":prefix + 1,"end_line":new_end})
+    };
+    json!({"before":before,"after":after,"precision":"single changed envelope"})
+}
+
+const MAX_SOURCE_BYTES: u64 = 512 * 1024;
+
+fn read_coverage_bytes(reader: impl std::io::Read, len: u64) -> Result<Vec<u8>, &'static str> {
+    use std::io::Read;
+
+    if len > MAX_SOURCE_BYTES {
+        return Err("source_too_large");
+    }
+    // A writer can grow the file after the metadata check. Never hash a prefix.
+    let mut bytes = Vec::with_capacity(len as usize + 1);
+    reader
+        .take(MAX_SOURCE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "unreadable")?;
+    if bytes.len() as u64 > MAX_SOURCE_BYTES {
+        return Err("source_too_large");
+    }
+    Ok(bytes)
+}
+
+fn read_coverage_rows(
+    journal: &CheckpointEvidence,
+    current: &WorktreeEvidence,
+    session: &str,
+) -> Vec<Value> {
+    use agyrs_core::encoding::{
+        OpenRegularOutcome, decode_text_buffer_with_gb_fallback, normalize_crlf_cow,
+        open_regular_file_nonblocking,
+    };
+    use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
+    use agyrs_core::rev::{content_rev, sha256_hex};
+    use std::path::Component;
+
+    agyrs_outline::coverage::recent(session, &journal.root)
+        .into_iter()
+        .map(|reading| {
+            let mut row = json!({
+                "path":reading.path,
+                "rev":reading.rev,
+                "lines":reading.delivery.lines,
+                "read_ranges":reading.delivery.ranges.iter().map(|&(start_line, end_line)| json!({"start_line":start_line,"end_line":end_line})).collect::<Vec<_>>(),
+                "unread_ranges":coverage_unread(reading.delivery.lines, &reading.delivery.ranges),
+                "partial_ranges":reading.delivery.partial_ranges().map(|(line,start,end)| json!({"line":line,"start_char":start,"end_char_exclusive":(end != usize::MAX).then_some(end)})).collect::<Vec<_>>(),
+                "source":reading.delivery.origins.iter().map(|origin| origin.as_str()).collect::<Vec<_>>(),
+                "truncated":reading.delivery.truncated,
+                "status":"unknown"
+            });
+            let relative = std::path::Path::new(&reading.path);
+            if !relative.components().all(|part| matches!(part, Component::Normal(_))) {
+                row["status"] = json!("invalid_path");
+                return row;
+            }
+            let absolute = journal.root.join(relative);
+            let canonical = canonicalize_best_effort(&absolute);
+            if rel_posix_under(&journal.root, &canonical).is_none() {
+                row["status"] = json!("path_changed");
+                return row;
+            }
+            let source = match open_regular_file_nonblocking(&canonical) {
+                Ok(OpenRegularOutcome::File(file, meta)) => read_coverage_bytes(file, meta.len()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err("deleted"),
+                _ => Err("unreadable"),
+            };
+            let bytes = match source {
+                Ok(bytes) => bytes,
+                Err(status) => {
+                    row["status"] = json!(status);
+                    return row;
+                }
+            };
+            let inventory = current.files.iter().find(|(path, _)| path_key(path) == path_key(&reading.path));
+            if inventory.is_none() {
+                row["inventory"] = json!("not_captured");
+            } else if inventory.is_some_and(|(_, hash)| *hash != sha256_hex(&bytes)) {
+                row["status"] = json!("snapshot_drift");
+                return row;
+            }
+            let decoded = match decode_text_buffer_with_gb_fallback(
+                &bytes,
+                &reading.path,
+                reading.delivery.encoding,
+                true,
+            ) {
+                Ok(decoded) => normalize_crlf_cow(&decoded.raw_content).into_owned(),
+                Err(_) => {
+                    row["status"] = json!("decode_failed");
+                    return row;
+                }
+            };
+            let current_rev = content_rev(&decoded);
+            row["current_rev"] = json!(current_rev);
+            if reading.rev == current_rev {
+                row["status"] = json!("current");
+            } else {
+                row["status"] = json!("changed");
+                if let Some(source) = reading.source {
+                    row["changed_envelope"] = changed_envelope(&source, &decoded);
+                } else {
+                    row["changed_envelope"] = json!("baseline unavailable (>512 KiB)");
+                }
+            }
+            row
+        })
+        .collect()
+}
+
+const RANGE_FIELDS: [&str; 3] = ["read_ranges", "unread_ranges", "partial_ranges"];
+
+fn range_count(row: &Value) -> usize {
+    RANGE_FIELDS
+        .iter()
+        .map(|key| row[*key].as_array().expect("coverage ranges").len())
+        .sum()
+}
+
+// Split before fingerprinting so result_offset keeps counting rows, including
+// across a resume. A different partition must invalidate the old cursor.
+fn coverage_parts(mut row: Value, budget: usize, cost: impl Fn(&str) -> usize) -> Vec<Value> {
+    if cost(&row.to_string()) <= budget {
+        return vec![row];
+    }
+    let upper = range_count(&row) + 2;
+    let ranges = RANGE_FIELDS.map(|key| {
+        let items = row[key].as_array_mut().expect("coverage ranges");
+        (key, std::mem::take(items))
+    });
+    row["part"] = json!(upper);
+    row["parts"] = json!(upper);
+    let mut parts = Vec::new();
+    if cost(&row.to_string()) > budget && row.get("changed_envelope").is_some() {
+        // At the smallest transport limit even the change summary can need
+        // its own part. Keep the path and revision on every part.
+        let envelope = row
+            .as_object_mut()
+            .expect("coverage row")
+            .remove("changed_envelope");
+        parts.push(json!({
+            "path":row["path"], "rev":row["rev"], "changed_envelope":envelope,
+            "read_ranges":[], "unread_ranges":[], "partial_ranges":[]
+        }));
+    }
+    let largest = ranges
+        .iter()
+        .flat_map(|(_, items)| items)
+        .map(|item| cost(&item.to_string()) + 2)
+        .max()
+        .unwrap_or(0);
+    if largest > 0 && cost(&row.to_string()) + largest > budget {
+        // Only repeat identity on continuations when the metadata would
+        // displace an entire interval at the minimum wire budget.
+        let continuation = json!({
+            "path":row["path"], "rev":row["rev"], "part":upper, "parts":upper,
+            "read_ranges":[], "unread_ranges":[], "partial_ranges":[]
+        });
+        parts.push(row);
+        row = continuation;
+    }
+    let base = cost(&row.to_string());
+    let mut current = row.clone();
+    let mut used = base;
+    for (key, items) in ranges {
+        for item in items {
+            // Charge a comma even on the first item in each array.
+            let size = cost(&item.to_string()) + 2;
+            if used > base && used + size > budget {
+                parts.push(current);
+                current = row.clone();
+                used = base;
+            }
+            current[key]
+                .as_array_mut()
+                .expect("coverage ranges")
+                .push(item);
+            used += size;
+        }
+    }
+    parts.push(current);
+    let count = parts.len();
+    for (index, part) in parts.iter_mut().enumerate() {
+        part["part"] = json!(index + 1);
+        part["parts"] = json!(count);
+        // Long paths can leave just enough room for the change summary or
+        // one range. An absent array in a split row contributes no entries.
+        if cost(&part.to_string()) > budget {
+            let fields = part.as_object_mut().expect("coverage part");
+            for key in RANGE_FIELDS {
+                if fields
+                    .get(key)
+                    .and_then(Value::as_array)
+                    .is_some_and(Vec::is_empty)
+                {
+                    fields.remove(key);
+                }
+            }
+        }
+    }
+    parts
 }
 
 fn render_page(
@@ -375,13 +618,95 @@ fn render_page(
         None
     };
     let verification = verification::lookup(source, identity.as_ref());
-    let sections = [
+    let include_reads = request.resume || request.read_coverage;
+    let read_rows = if include_reads {
+        let session = agyrs_edits::resolve_session_id(&journal.root, request.session_id.as_deref());
+        read_coverage_rows(journal, current, &session)
+    } else {
+        Vec::new()
+    };
+    let mut sections = vec![
         ("unknown", view.unknown),
         ("external", view.external),
         ("net", view.net),
         ("pre_existing", view.pre_existing),
         ("transactions", view.transactions),
     ];
+    // Budget the largest possible row count and a full revision before partitioning.
+    let other_rows: usize = sections.iter().map(|(_, rows)| rows.len()).sum();
+    let max_reads = read_rows
+        .iter()
+        .map(|row| range_count(row) + 2)
+        .sum::<usize>();
+    let max_rows = other_rows + max_reads;
+    let mut totals = json!({"rows":max_rows});
+    for (name, rows) in &sections {
+        totals[*name] = json!(rows.len());
+    }
+    if include_reads {
+        totals["read_coverage"] = json!(max_reads);
+    }
+    let mut args = json!({"target":target,"result_offset":max_rows,"expected_rev":"000000000000","read_coverage":include_reads});
+    if let Some(cwd) = &request.cwd {
+        args["cwd"] = json!(cwd);
+    }
+    if let Some(id) = &request.session_id {
+        args["session_id"] = json!(id);
+    }
+    // Reserve a full continuation before filling the page. Never skip a row just to fit a later one.
+    let mut data = json!({
+        "totals":totals, "checkpoint":{"target":target,"anchor":format!("t{:03}",journal.anchor)},
+        "scope":"regular files vs raw HEAD bytes; excludes ignored, hidden untracked, links and index-only changes",
+        "evidence":"static", "complete":false, "verify_delta":verification,
+        "pre_existing":[],"transactions":[],"external":[],"net":[],"unknown":[],"read_coverage":[],"omitted":max_rows,
+        "cursor":{"tool":"changes","arguments":args},
+    });
+    let room = if mcp_response {
+        limit.saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES + 24)
+    } else {
+        limit
+    };
+    // On narrow transports reserve space for a coverage header plus an interval.
+    let minimum_body = if read_rows.is_empty() { 420 } else { 1024 };
+    let compact = mcp_response && data.to_string().len() * 2 + minimum_body > room;
+    if compact {
+        data.as_object_mut().expect("changes page").remove("scope");
+    }
+    let cost = |text: &str| {
+        text.len()
+            + if compact || !mcp_response {
+                0
+            } else {
+                json_string_encoded_len(text)
+            }
+    };
+    if include_reads {
+        // Coverage is the last section. On a coverage-only page, the earlier
+        // sections are empty and can be omitted if the first part needs room.
+        // Use the same partition for the resume sample and every detail page.
+        let mut header = data.clone();
+        if compact {
+            for (name, _) in &sections {
+                header.as_object_mut().expect("changes page").remove(*name);
+            }
+        }
+        let part_budget = |page: &Value| room.saturating_sub(cost(&page.to_string()) + 24 + 2);
+        let budget = part_budget(&header);
+        let parts: Vec<_> = read_rows
+            .into_iter()
+            .flat_map(|row| coverage_parts(row, budget, cost))
+            .collect();
+        if compact
+            && !request.resume
+            && let Some(index) = request.result_offset.checked_sub(other_rows)
+            && let Some(part) = parts.get(index)
+            && cost(&part.to_string()) > part_budget(&data)
+        {
+            data = header;
+        }
+        totals["read_coverage"] = json!(parts.len());
+        sections.push(("read_coverage", parts));
+    }
     let fingerprint = match serde_json::to_string(&(
         journal.root.to_string_lossy(),
         &journal.session_key,
@@ -413,47 +738,30 @@ fn render_page(
     if offset > total {
         return ToolOutput::err("changes result_offset exceeds the number of rows");
     }
-    let mut totals = json!({"rows":total});
-    for (name, rows) in &sections {
-        totals[*name] = json!(rows.len());
-    }
-    let mut args = json!({"target":target,"result_offset":total,"expected_rev":revision});
-    if let Some(cwd) = &request.cwd {
-        args["cwd"] = json!(cwd);
-    }
-    if let Some(id) = &request.session_id {
-        args["session_id"] = json!(id);
-    }
-    // Reserve a full continuation before filling the page. Never skip a row just to fit a later one.
-    let mut data = json!({
-        "totals":totals, "checkpoint":{"target":target,"anchor":format!("t{:03}",journal.anchor)},
-        "scope":"regular files vs raw HEAD bytes; excludes ignored, hidden untracked, links and index-only changes",
-        "evidence":"static", "complete":false, "verify_delta":verification,
-        "pre_existing":[],"transactions":[],"external":[],"net":[],"unknown":[],"omitted":total,
-        "cursor":{"tool":"changes","arguments":args},
-    });
-    let room = limit.saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES + 24);
-    let compact = mcp_response && data.to_string().len() * 2 + 420 > room;
-    if compact {
-        data.as_object_mut().expect("changes page").remove("scope");
-    }
+    totals["rows"] = json!(total);
+    data["totals"] = totals.clone();
+    data["omitted"] = json!(total);
+    data["cursor"]["arguments"]["result_offset"] = json!(total);
+    data["cursor"]["arguments"]["expected_rev"] = json!(revision);
     let summary = format!(
-        "[static] rows={total} unknown={} external={} net={} pre_existing={} transactions={}",
+        "[static] rows={total} unknown={} external={} net={} pre_existing={} transactions={} read_coverage={}",
         totals["unknown"],
         totals["external"],
         totals["net"],
         totals["pre_existing"],
-        totals["transactions"]
+        totals["transactions"],
+        totals
+            .get("read_coverage")
+            .cloned()
+            .unwrap_or(Value::from(0))
     );
-    let cost = |text: &str| {
-        text.len()
-            + if compact || !mcp_response {
-                0
-            } else {
-                json_string_encoded_len(text)
-            }
+    // A transaction preceding coverage must also be able to advance the cursor.
+    let compact_detail = compact && !request.resume && max_reads > 0 && offset < total;
+    let reserve = if compact && !compact_detail {
+        summary.len() + 84
+    } else {
+        24
     };
-    let reserve = if compact { summary.len() + 84 } else { 24 };
     let mut available = room.saturating_sub(cost(&data.to_string()) + reserve);
     if request.resume {
         // A resume is a bounded sample, not the first page. The cursor starts full detail
@@ -534,7 +842,9 @@ fn render_page(
     };
     // Preserve the structured page at small wire limits. A CLI with no structured
     // channel still receives the full ordered page, even for compact replies.
-    let text = if compact && data["cursor"].is_object() {
+    let text = if compact_detail && data.to_string().len() + summary.len() + 84 > room {
+        tag.to_owned()
+    } else if compact && data["cursor"].is_object() {
         format!("{summary} [partial] result_offset={next} expected_rev={revision}")
     } else if compact && next < total {
         format!("{summary} [partial] Row exceeds page budget")
@@ -560,11 +870,13 @@ fn ordered_text(tag: &str, data: &Value) -> String {
         "net",
         "pre_existing",
         "transactions",
+        "read_coverage",
     ];
     let fields = data.as_object().expect("changes page");
     let body = keys
         .iter()
         .copied()
+        .filter(|key| fields.contains_key(*key))
         .chain(
             fields
                 .keys()

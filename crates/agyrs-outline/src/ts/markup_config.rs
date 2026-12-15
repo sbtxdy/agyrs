@@ -328,62 +328,144 @@ fn collect_css_nodes(
     }
 }
 
-// ---------- JSON / JSONC ----------
+// ---------- JSON / JSONC and YAML ----------
+
+const MAX_CONFIG_DEPTH: usize = 4;
 
 fn extract_json_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol> {
     let mut cursor = root.walk();
-    for ch in root.named_children(&mut cursor) {
-        if ch.kind() == "object" {
-            return collect_json_object_pairs(ch, ctx, 0);
-        }
-    }
-    Vec::new()
+    root.named_children(&mut cursor)
+        .find(|child| matches!(child.kind(), "object" | "array"))
+        .map(|value| config_symbols(value, ctx, 0))
+        .unwrap_or_default()
 }
 
-fn collect_json_object_pairs(obj: Node<'_>, ctx: &TsCtx<'_>, depth: usize) -> Vec<OutlineSymbol> {
+fn extract_yaml_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol> {
     let mut out = Vec::new();
-    let mut cursor = obj.walk();
-    for ch in obj.named_children(&mut cursor) {
-        if ch.kind() == "pair" {
-            if let Some(sym) = build_json_pair_symbol(ch, ctx, depth) {
-                out.push(sym);
-            }
-        } else if ch.kind() == "ERROR" {
-            let mut ec = ch.walk();
-            for inner in ch.named_children(&mut ec) {
-                if inner.kind() == "pair"
-                    && let Some(sym) = build_json_pair_symbol(inner, ctx, depth)
-                {
-                    out.push(sym);
-                }
-            }
-        }
+    let mut cursor = root.walk();
+    for doc in root.named_children(&mut cursor) {
+        out.extend(config_symbols(doc, ctx, 0));
     }
     out
 }
 
-fn build_json_pair_symbol(pair: Node<'_>, ctx: &TsCtx<'_>, depth: usize) -> Option<OutlineSymbol> {
-    let key_node = pair.child_by_field_name("key")?;
-    let name = clean_name(strip_quotes(ctx.text(key_node)), 80);
-    if name.is_empty() {
+fn unwrap_yaml_value(mut node: Node<'_>) -> Node<'_> {
+    while matches!(
+        node.kind(),
+        "document" | "block_node" | "flow_node" | "block_sequence_item"
+    ) {
+        let mut cursor = node.walk();
+        let next = node.named_children(&mut cursor).find(|child| {
+            !matches!(
+                child.kind(),
+                "comment" | "anchor" | "tag" | "directive" | "yaml_directive" | "tag_directive"
+            )
+        });
+        let Some(value) = next else { break };
+        node = value;
+    }
+    node
+}
+
+fn config_pairs(node: Node<'_>) -> Vec<Node<'_>> {
+    let mut pairs = Vec::new();
+    for child in node.named_children(&mut node.walk()) {
+        match child.kind() {
+            "pair" | "block_mapping_pair" | "flow_pair" => pairs.push(child),
+            // JSONC trailing commas may wrap valid pairs in a recovery node.
+            "ERROR" => pairs.extend(
+                child
+                    .named_children(&mut child.walk())
+                    .filter(|n| n.kind() == "pair"),
+            ),
+            _ => {}
+        }
+    }
+    pairs
+}
+
+fn pair_key(pair: Node<'_>, ctx: &TsCtx<'_>) -> Option<String> {
+    let key = pair.child_by_field_name("key")?;
+    let name = clean_name(strip_quotes(ctx.text(key)), 80);
+    (!name.is_empty()).then_some(name)
+}
+
+fn pair_label(pair: Node<'_>, ctx: &TsCtx<'_>) -> Option<String> {
+    let value = unwrap_yaml_value(pair.child_by_field_name("value")?);
+    if !matches!(
+        value.kind(),
+        "string" | "number" | "plain_scalar" | "double_quote_scalar" | "single_quote_scalar"
+    ) {
         return None;
     }
-    let children = if depth == 0
-        && let Some(val) = pair.child_by_field_name("value")
-        && val.kind() == "object"
-    {
-        collect_json_object_pairs(val, ctx, depth + 1)
-    } else {
-        Vec::new()
-    };
-    Some(make_symbol(
-        "key",
-        name,
-        ctx.span(pair),
-        true,
-        None,
-        children,
-    ))
+    let label = clean_name(strip_quotes(ctx.text(value)), 80);
+    (!label.is_empty()).then_some(label)
+}
+
+fn config_symbols(node: Node<'_>, ctx: &TsCtx<'_>, depth: usize) -> Vec<OutlineSymbol> {
+    if depth >= MAX_CONFIG_DEPTH {
+        return Vec::new();
+    }
+    let value = unwrap_yaml_value(node);
+    let mut out = Vec::new();
+    match value.kind() {
+        "object" | "block_mapping" | "flow_mapping" => {
+            for pair in config_pairs(value) {
+                let Some(name) = pair_key(pair, ctx) else {
+                    continue;
+                };
+                let children = pair
+                    .child_by_field_name("value")
+                    .map(|v| config_symbols(v, ctx, depth + 1))
+                    .unwrap_or_default();
+                let detail = match name.as_str() {
+                    "name" | "id" => pair_label(pair, ctx),
+                    _ => None,
+                };
+                out.push(make_symbol(
+                    "key",
+                    name,
+                    ctx.span(pair),
+                    true,
+                    detail,
+                    children,
+                ));
+            }
+        }
+        "array" | "block_sequence" | "flow_sequence" => {
+            for item in value.named_children(&mut value.walk()) {
+                let object = unwrap_yaml_value(item);
+                if !matches!(object.kind(), "object" | "block_mapping" | "flow_mapping") {
+                    continue;
+                }
+                let pairs = config_pairs(object);
+                let label = ["name", "id"].into_iter().find_map(|wanted| {
+                    pairs.iter().find_map(|&pair| {
+                        let key = pair.child_by_field_name("key")?;
+                        if strip_quotes(ctx.text(key)) == wanted {
+                            pair_label(pair, ctx)
+                        } else {
+                            None
+                        }
+                    })
+                });
+                let name = label.or_else(|| pair_key(*pairs.first()?, ctx));
+                if let Some(name) = name {
+                    let children = config_symbols(object, ctx, depth + 1);
+                    out.push(make_symbol(
+                        "key",
+                        name,
+                        ctx.span(item),
+                        true,
+                        None,
+                        children,
+                    ));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 // ---------- TOML ----------
@@ -446,101 +528,6 @@ fn extract_toml_key(node: Node<'_>, ctx: &TsCtx<'_>) -> Option<String> {
         }
     }
     None
-}
-
-// ---------- YAML ----------
-
-fn extract_yaml_from_root(root: Node<'_>, ctx: &TsCtx<'_>) -> Vec<OutlineSymbol> {
-    let mut out = Vec::new();
-    let mut cursor = root.walk();
-    for doc in root.named_children(&mut cursor) {
-        collect_yaml_node(doc, ctx, 0, &mut out);
-    }
-    out
-}
-
-fn unwrap_yaml_value<'t>(node: Node<'t>) -> Node<'t> {
-    let mut cur = node;
-    while matches!(cur.kind(), "document" | "block_node" | "flow_node") {
-        let mut c = cur.walk();
-        let next = cur.named_children(&mut c).find(|ch| {
-            matches!(
-                ch.kind(),
-                "block_node"
-                    | "flow_node"
-                    | "block_mapping"
-                    | "flow_mapping"
-                    | "block_sequence"
-                    | "flow_sequence"
-            )
-        });
-        match next {
-            Some(n) => cur = n,
-            None => break,
-        }
-    }
-    cur
-}
-
-fn collect_yaml_node(node: Node<'_>, ctx: &TsCtx<'_>, depth: usize, out: &mut Vec<OutlineSymbol>) {
-    let inner = unwrap_yaml_value(node);
-    match inner.kind() {
-        "block_mapping" | "flow_mapping" => {
-            let mut c = inner.walk();
-            for pair in inner.named_children(&mut c) {
-                if !matches!(pair.kind(), "block_mapping_pair" | "flow_pair") {
-                    continue;
-                }
-                let Some(key_node) = pair.child_by_field_name("key") else {
-                    continue;
-                };
-                let name = clean_name(strip_quotes(ctx.text(key_node)), 80);
-                if name.is_empty() {
-                    continue;
-                }
-                let mut children = Vec::new();
-                if depth == 0
-                    && let Some(val) = pair.child_by_field_name("value")
-                {
-                    collect_yaml_node(val, ctx, depth + 1, &mut children);
-                }
-                out.push(make_symbol(
-                    "key",
-                    name,
-                    ctx.span(pair),
-                    true,
-                    None,
-                    children,
-                ));
-            }
-        }
-        "block_sequence" => {
-            let mut c = inner.walk();
-            for item in inner.named_children(&mut c) {
-                if item.kind() != "block_sequence_item" {
-                    continue;
-                }
-                let mut ic = item.walk();
-                for ch in item.named_children(&mut ic) {
-                    let unwrapped = unwrap_yaml_value(ch);
-                    if matches!(unwrapped.kind(), "block_mapping" | "flow_mapping") {
-                        let mut mc = unwrapped.walk();
-                        if let Some(first_pair) = unwrapped
-                            .named_children(&mut mc)
-                            .find(|p| matches!(p.kind(), "block_mapping_pair" | "flow_pair"))
-                            && let Some(key_node) = first_pair.child_by_field_name("key")
-                        {
-                            let name = clean_name(strip_quotes(ctx.text(key_node)), 80);
-                            if !name.is_empty() {
-                                out.push(leaf_symbol("key", name, ctx.span(item), true));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
 }
 
 // ---------- Bash ----------

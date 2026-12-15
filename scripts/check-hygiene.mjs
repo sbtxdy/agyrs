@@ -31,15 +31,15 @@ import {
   checkTestSandboxIsolation,
   checkJsSyntax,
 } from "./hygiene/scripts.mjs";
+import { loadToolManifest, resolveToolManifestBinary } from "./hygiene/manifest.mjs";
+import { budgetProfiles } from "./prefix-budget.mjs";
 import {
-  loadRustSsot,
   checkWorkspaceRootsLockstep,
   checkAnalyzeActionLockstep,
   checkAppBoolEnvLockstep,
   checkIpcAndWriteToolsLockstep,
   checkCodexAndHostProfilesLockstep,
 } from "./hygiene/contracts.mjs";
-import { findAbsPathTestPathViolations } from "./hygiene/regressions.mjs";
 import { checkWorkspaceLibPubExports } from "./hygiene/exports.mjs";
 import { checkReachableExitsAndProvenance } from "./hygiene/provenance.mjs";
 
@@ -55,19 +55,36 @@ export {
   checkRetiredShellCliDocs,
 } from "./hygiene/docs.mjs";
 export {
-  parseAnalyzeActions, checkCliOnlyToolsLockstep, checkReadOnlyToolsLockstep,
   checkWorkspaceRootsLockstep, checkAnalyzeActionLockstep, checkAppBoolEnvLockstep,
   checkIpcAndWriteToolsLockstep, checkCodexAndHostProfilesLockstep,
 } from "./hygiene/contracts.mjs";
 export { findAbsPathTestPathViolations } from "./hygiene/regressions.mjs";
 export { checkWorkspaceLibPubExports } from "./hygiene/exports.mjs";
 
+function parseAgyrsBinaryArg(args) {
+  let binary = null;
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (arg === "--agyrs-bin") {
+      if (!args[i + 1]) throw new Error("--agyrs-bin requires a path");
+      binary = args[++i];
+    } else if (arg.startsWith("--agyrs-bin=")) {
+      binary = arg.slice("--agyrs-bin=".length);
+      if (!binary) throw new Error("--agyrs-bin requires a path");
+    } else {
+      throw new Error("Unknown check-hygiene option: " + arg);
+    }
+  }
+  return binary;
+}
+
 async function runCli() {
   clearSourceCaches();
   const rootCargo = readUtf8(path.join(ROOT, "Cargo.toml"));
   const members = parseWorkspaceMembers(rootCargo);
   const managedDocFiles = getManagedDocFiles();
-  const rustSsot = loadRustSsot();
+  const binary = resolveToolManifestBinary(parseAgyrsBinaryArg(process.argv.slice(2)));
+  const rustSsot = loadToolManifest(binary);
   checkDocsAndManifests(rootCargo);
   checkMarkdownLinksAndSpecs(managedDocFiles);
   checkCratesAndRustHygiene(members, rootCargo);
@@ -75,7 +92,7 @@ async function runCli() {
   checkTestSandboxIsolation();
   await checkJsSyntax();
   checkUtf8NoBomAndLf();
-  checkReachableExitsAndProvenance(rustSsot);
+  checkReachableExitsAndProvenance(rustSsot, binary);
   const envFlagsSrc = getRsFile(path.join(ROOT, "crates", "agyrs-core", "src", "env_flags.rs")).raw;
   const boolProdSources = [];
   for (const crateName of members.map((m) => path.basename(m))) {
@@ -89,10 +106,6 @@ async function runCli() {
     "plugin/rules/AGENTS.windows.md",
     "plugin/rules/AGENTS.windows-code.md",
   ].map((rel) => ({ rel, text: readUtf8(path.join(ROOT, ...rel.split("/"))) }));
-  const registrySrc = getRsFile(path.join(ROOT, "crates", "agyrs-app", "src", "registry.rs")).raw;
-  const sessionHelpersSrc = getRsFile(
-    path.join(ROOT, "crates", "agyrs-app", "src", "session_helpers.rs")
-  ).raw;
   const protocolSrc = getRsFile(
     path.join(ROOT, "crates", "agyrs-mcp", "src", "protocol.rs")
   ).raw;
@@ -102,19 +115,11 @@ async function runCli() {
   const sessionSrc = getRsFile(
     path.join(ROOT, "crates", "agyrs-app", "src", "session.rs")
   ).raw;
-  addIssues(checkWorkspaceRootsLockstep(protocolSrc, codeToolsSrc, sessionSrc));
-  addIssues(
-    checkAnalyzeActionLockstep(
-      rustSsot.analyzeActions,
-      analyzeRuleEntries,
-      registrySrc,
-      sessionHelpersSrc
-    )
-  );
+  addIssues(checkWorkspaceRootsLockstep(rustSsot, codeToolsSrc, sessionSrc));
+  addIssues(checkAnalyzeActionLockstep(rustSsot.analyzeActions, analyzeRuleEntries));
   addIssues(
     checkIpcAndWriteToolsLockstep(
       rustSsot,
-      getRsFile(path.join(ROOT, "crates", "agyrs-mcp", "src", "ipc", "mod.rs")).raw,
       getRsFile(path.join(ROOT, "crates", "agyrs-mcp", "src", "ipc", "connection.rs")).raw,
       getRsFile(path.join(ROOT, "crates", "agyrs-mcp", "src", "ipc", "client.rs")).raw,
       protocolSrc,
@@ -153,6 +158,7 @@ async function runCli() {
         mcpJson: readUtf8(path.join(ROOT, "codex", "mcp.json")),
         hooksJson: readUtf8(path.join(ROOT, "codex", "hooks.json")),
       },
+      budgetProfiles(rustSsot),
       readUtf8(path.join(ROOT, "scripts", "prefix-budget.mjs")),
       readUtf8(path.join(ROOT, "scripts", "sync-codex.ps1")),
       skillDirs,

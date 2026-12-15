@@ -1,11 +1,13 @@
 //! High-level static code analysis tools.
 
 mod affected_tests;
+pub mod arguments;
 mod dep_graph;
 mod diff_impact;
 mod dispatch;
 mod identity;
 pub mod inspection;
+mod output;
 mod pack;
 mod refs;
 mod repo_map;
@@ -34,6 +36,7 @@ pub use dispatch::STATIC_ANALYZE_ACTIONS;
 pub use pack::{
     DEFAULT_PACK_FILES, MAX_PACK_FILES, MIN_PACK_FILES, PackCompressMode, PackRequest,
     parse_pack_compress_mode, parse_pack_from_json, run_pack_context, run_pack_context_request,
+    with_pack_reads,
 };
 pub use refs::{
     DEFAULT_REFS_RESULTS, MAX_REFS_RESULTS, MIN_REFS_RESULTS, SymbolRefsRequest,

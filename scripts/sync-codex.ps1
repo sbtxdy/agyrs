@@ -247,7 +247,14 @@ function Test-CodexInstall {
 
 function Read-CodexCandidate {
     param([string]$Image, [switch]$Skills)
-    $tools = ($DefaultCodeTools + $ValidShellTools) -join ','
+    # A source-only dry run can validate the template before the candidate exists.
+    $catalog = $null
+    $tools = '__TOOLS__'
+    if ($Image) {
+        Assert-CodexDirectLaunch $Image
+        $catalog = Read-ToolManifest $Image
+        $tools = $catalog.tools.name -join ','
+    }
     $mcp = [IO.File]::ReadAllText((Join-Path $RepoRoot 'codex\mcp.json')).Replace('__TOOLS__', $tools)
     $server = ($mcp | ConvertFrom-Json).mcpServers.agyrs
     if ($server.command -cne './bin/agyrs.exe' -or ($server.args -join ' ') -cne "mcp --ipc --tools $tools" -or
@@ -256,7 +263,6 @@ function Read-CodexCandidate {
     }
     $schema = $null
     if ($Image) {
-        Assert-CodexDirectLaunch $Image
         # Resolve only the output settings passed by Codex. Keep the package independent of this process.
         $probeEnv = @{ AGYRS_HOST_PROFILE = $server.env.AGYRS_HOST_PROFILE }
         foreach ($key in $OutputEnvKeys) {
@@ -270,7 +276,7 @@ function Read-CodexCandidate {
         if ($Skills) { $probeArgs += '--skills' }
         $schema = Read-CandidateSchema $Image $probeArgs 'codex' ([pscustomobject]$probeEnv)
     }
-    return [pscustomobject]@{ Mcp = $mcp; Schema = $schema }
+    return [pscustomobject]@{ Mcp = $mcp; Schema = $schema; ToolManifest = $catalog }
 }
 
 function Sync-CodexMarketplace {

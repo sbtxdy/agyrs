@@ -1,1 +1,0 @@
-fn disk_only() {}

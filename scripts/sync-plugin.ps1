@@ -11,8 +11,8 @@
 param(
     [string]$PluginDir = (Join-Path $env:USERPROFILE ".gemini\config\plugins\agyrs"),
     [string]$BinaryPath = "",
-    [string]$ShellTools = "exec,exec_batch,log_read",
-    [string]$ShellEagerTools = "exec",
+    [string]$ShellTools,
+    [string]$ShellEagerTools,
     [ValidateSet("eager", "lazy")]
     [string]$ToolLoading,
     [string]$ShellBashPath = "",
@@ -45,16 +45,6 @@ if (-not $PSBoundParameters.ContainsKey('InstallCodex')) {
     $InstallCodex = $HostTarget -ne 'Antigravity'
 }
 
-$DefaultCodeTools = @(
-    "batch_search", "apply_edits", "quick_outline", "read_slices", "checkpoint", "analyze", "rename_symbol", "inspect", "code_actions", "trace", "verify_delta", "changes"
-)
-$DefaultCodeEagerTools = @("batch_search", "apply_edits", "quick_outline", "read_slices")
-$DefaultShellTools = @("exec", "exec_batch", "log_read")
-$DefaultShellEagerTools = @("exec")
-$ValidShellTools = @(
-    "exec", "exec_batch", "log_read",
-    "job_start", "job_wait", "job_list", "job_kill"
-)
 $RetiredSkillDirs = @("agyrs-recon", "agyrs-atomic-refactor", "agyrs-cli", "agyrs-shell")
 
 function Test-SameStringSet {
@@ -139,7 +129,10 @@ if ($BinaryPath) {
     $ReleaseExe = $SiblingReleaseExe
     $AutoDetectedSiblingBinary = $true
 } else {
-    $ReleaseExe = Join-Path $RepoRoot "target\release\agyrs.exe"
+    $targetDir = if ($env:CARGO_TARGET_DIR) {
+        Resolve-CallerAbsolutePath $env:CARGO_TARGET_DIR $RepoRoot
+    } else { Join-Path $RepoRoot 'target' }
+    $ReleaseExe = Join-Path $targetDir 'release\agyrs.exe'
 }
 
 $PluginBinDir = Join-Path $PluginDir "bin"
@@ -226,6 +219,33 @@ function Read-CandidateSchema {
     $result = Invoke-PluginEngine $Image $ProbeArgs $HostProfile $ServerEnv
     if ($result.ExitCode -ne 0 -or -not $result.Stdout) { throw "The candidate cannot serve the configured MCP tool selection. Rebuild the binary before syncing." }
     return $result.Stdout | ConvertFrom-Json
+}
+
+function Read-ToolManifest {
+    param([string]$Image)
+    $probe = Invoke-PluginEngine $Image @('schema', '--manifest') 'generic' $null
+    if ($probe.ExitCode -ne 0 -or -not $probe.Stdout) {
+        throw "Cannot read schema --manifest from $Image. Rebuild agyrs or pass -BinaryPath with a compatible engine."
+    }
+    $catalog = $probe.Stdout | ConvertFrom-Json
+    if ($catalog.schema_version -ne 1 -or -not $catalog.tools.Count) { throw 'Unsupported agyrs schema --manifest.' }
+    if ($catalog.inline_max_bytes.antigravity -notmatch '^[1-9][0-9]*$') {
+        throw 'Invalid Antigravity inline byte limit in agyrs schema --manifest.'
+    }
+    $names = @($catalog.tools.name)
+    $code = @($catalog.tools | Where-Object engine -eq 'code' | ForEach-Object name)
+    $shell = @($catalog.tools | Where-Object engine -eq 'shell' | ForEach-Object name)
+    $denied = @($catalog.tools | Where-Object { -not $_.read_only } | ForEach-Object name)
+    if ($names.Count -ne @($names | Select-Object -Unique).Count -or
+        -not (Test-SameStringSet $catalog.profiles.'code+verify' $code) -or
+        -not (Test-SameStringSet $catalog.profiles.shell $shell) -or
+        -not (Test-SameStringSet $catalog.profiles.all ($code + $catalog.default_unified_shell_tools)) -or
+        -not (Test-SameStringSet $catalog.read_only_denied_tools $denied) -or
+        @($catalog.cli_only_tools | Where-Object { $_ -in $names }).Count -or
+        @($catalog.ipc_only_code_tools | Where-Object { $_ -notin $catalog.cli_only_tools }).Count) {
+        throw 'Inconsistent tool profiles or permissions in agyrs schema --manifest.'
+    }
+    return $catalog
 }
 
 function Show-AntigravityReload {
@@ -327,30 +347,6 @@ if ($HostTarget -eq 'All' -and -not $DryRun -and -not (Get-Command node -ErrorAc
     throw 'Node.js is required to verify the Antigravity installation.'
 }
 
-# Validate shell inputs before mutating disk state.
-$ShellToolList = Split-UniqueCsv -Csv $ShellTools
-if ($PSBoundParameters.ContainsKey("ShellTools") -and $ShellToolList.Count -eq 0) {
-    throw "-ShellTools requires at least one valid tool name (got '$ShellTools'). Valid tools: $($ValidShellTools -join ', ')"
-}
-Assert-ValidShellToolNames -Names $ShellToolList -ParamName "ShellTools"
-
-$ShellEagerTrimmed = $ShellEagerTools.Trim()
-$ShellEagerList = @()
-if ($ShellEagerTrimmed -and ($ShellEagerTrimmed.ToLowerInvariant() -ne "none")) {
-    $ShellEagerList = Split-UniqueCsv -Csv $ShellEagerTrimmed
-    Assert-ValidShellToolNames -Names $ShellEagerList -ParamName "ShellEagerTools"
-    if ($ShellToolList.Count -gt 0) {
-        if ($PSBoundParameters.ContainsKey("ShellEagerTools")) {
-            foreach ($eagerName in $ShellEagerList) {
-                if ($ShellToolList -notcontains $eagerName) {
-                    throw "Tool '$eagerName' in -ShellEagerTools is not included in -ShellTools ($($ShellToolList -join ','))"
-                }
-            }
-        } else {
-            $ShellEagerList = @($ShellEagerList | Where-Object { $ShellToolList -contains $_ })
-        }
-    }
-}
 
 function Invoke-Step {
     param(
@@ -625,8 +621,6 @@ function Install-BinaryWithHotSwap {
     return $backupExe
 }
 
-$CliOnlyTools = @("doctor", "port_listeners", "file_locks", "diff_impact", "dep_graph", "affected_tests", "symbol_refs", "repo_map", "pack_context", "diagnostics", "semantic_refs", "lsp_status")
-$ReadOnlyDeniedTools = @("apply_edits", "checkpoint", "rename_symbol", "code_actions", "exec", "exec_batch", "job_start", "job_kill")
 
 function Read-ToolSelection {
     param($Server, [string[]]$DefaultTools, [string[]]$DefaultEager)
@@ -676,7 +670,7 @@ function Read-ToolSelection {
     $eager = @($eager | Where-Object { $_ -notin $CliOnlyTools })
     if ($profile -in @("code", "code+verify")) {
         $enabled = @($enabled | Where-Object { $_ -notin $ValidShellTools })
-        if ($profile -eq "code") { $enabled = @($enabled | Where-Object { $_ -ne "verify_delta" }) }
+        if ($profile -eq "code") { $enabled = @($enabled | Where-Object { $_ -in $ToolManifest.profiles.code }) }
     } elseif ($profile -eq "shell") {
         $enabled = @($enabled | Where-Object { $_ -in $ValidShellTools })
     }
@@ -837,7 +831,7 @@ function Render-McpConfigJson {
     if ($ExplicitShellEager) { $shellChoice.Eager = $ShellEagerList }
     if ($SkipShell) {
         $shellChoice.Enabled = @()
-        $codeChoice.Enabled = @($codeChoice.Enabled | Where-Object { $_ -ne "verify_delta" })
+        $codeChoice.Enabled = @($codeChoice.Enabled | Where-Object { $_ -in $ToolManifest.profiles.code })
     }
     $enabled = @(@($codeChoice.Enabled) + @($shellChoice.Enabled) | Where-Object { $_ } | Select-Object -Unique)
     $extras = @()
@@ -856,7 +850,7 @@ function Render-McpConfigJson {
     $hasEnabledShell = @($enabled | Where-Object { $_ -in $ValidShellTools }).Count -gt 0
     $hasEnabledCode = @($enabled | Where-Object { $_ -notin $ValidShellTools }).Count -gt 0
     $profile = if (-not $hasEnabledShell) {
-        if ("verify_delta" -in $enabled) { "code+verify" } else { "code" }
+        if (@($enabled | Where-Object { $_ -notin $ToolManifest.profiles.code }).Count) { "code+verify" } else { "code" }
     } elseif (-not $hasEnabledCode) { "shell" } else { "all" }
     $eagerValue = if ($eager.Count) { $eager -join "," } else { "none" }
 
@@ -865,7 +859,7 @@ function Render-McpConfigJson {
         $envMap["AGYRS_SHELL_COMPACT_DEFAULT"] = "1"
         $envMap["AGYRS_SHELL_STRUCTURED_CONTENT"] = "0"
         $envMap["AGYRS_SHELL_REQUIRE_CWD"] = "0"
-        $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = "10200"
+        $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = $DefaultInlineBytes
         $envMap["AGYRS_SHELL_SCRUB_ENV"] = "0"
     }
     if ($null -ne (Get-ConfigField $base env)) {
@@ -927,7 +921,7 @@ function Render-McpConfigJson {
         -and (Test-SameStringSet -A $enabled -B $allDefaultTools) `
         -and (Test-SameStringSet -A $eager -B $allDefaultEager)
     $isDefaultCode = ($profile -eq "code") -and (-not $readOnlyMerged) `
-        -and (Test-SameStringSet -A $enabled -B @($DefaultCodeTools | Where-Object { $_ -ne "verify_delta" })) `
+        -and (Test-SameStringSet -A $enabled -B $ToolManifest.profiles.code) `
         -and (Test-SameStringSet -A $eager -B $DefaultCodeEagerTools)
     if ($isDefaultAll) {
         $coreArgs = @()
@@ -1073,15 +1067,15 @@ function Get-PreservedMcpUpgradeHints {
     }
     $maxInlineBytes = Get-ConfigField $existingEnv AGYRS_MAX_INLINE_BYTES
     if ($null -ne $maxInlineBytes -and ([string]$maxInlineBytes).Trim() -eq "16384") {
-        $hints += "legacy AGYRS_MAX_INLINE_BYTES=16384 (default is now 10200)"
+        $hints += "legacy AGYRS_MAX_INLINE_BYTES=16384 (default is now $DefaultInlineBytes)"
     }
     if ($ShellEnabled) {
         $previewBytes = Get-ConfigField $existingEnv AGYRS_SHELL_DEFAULT_PREVIEW_BYTES
         if ($null -eq $previewBytes -or [string]::IsNullOrWhiteSpace([string]$previewBytes)) {
-            $hints += "missing AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=10200"
+            $hints += "missing AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=$DefaultInlineBytes"
         } elseif (([string]$previewBytes).Trim() -in @("4096", "16384")) {
             $trimmedPreview = ([string]$previewBytes).Trim()
-            $hints += "legacy AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=$trimmedPreview (default is now 10200)"
+            $hints += "legacy AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=$trimmedPreview (default is now $DefaultInlineBytes)"
         }
         $scrubRaw = Get-ConfigField $existingEnv AGYRS_SHELL_SCRUB_ENV
         if ($null -eq $scrubRaw -or [string]::IsNullOrWhiteSpace([string]$scrubRaw)) {
@@ -1153,27 +1147,6 @@ $PreserveEnvList = Split-UniqueCsv -Csv $PreserveEnv
 if ($SkipShell -and ($ExplicitScrubEnv -or $ExplicitPreserveEnv)) {
     throw "-ScrubEnv and -PreserveEnv apply to agyrs-shell and cannot be combined with -SkipShell."
 }
-$DefaultGitBash = "C:\Program Files\Git\usr\bin\bash.exe"
-$template = Get-Content -LiteralPath $SourceMcpTemplate -Raw -Encoding UTF8 | ConvertFrom-Json
-$existingConfig = if ($HostTarget -ne "Codex" -and (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf)) {
-    $existingJson = Get-Content -LiteralPath $TargetMcpConfig -Raw -Encoding UTF8
-    $existingJson | ConvertFrom-Json
-}
-# The renderer updates its input in place. Keep the installed entry for the preview.
-$beforeEntry = if ($DryRun -and $null -ne $existingConfig) {
-    Get-ConfigField (Get-ConfigField ($existingJson | ConvertFrom-Json) mcpServers) agyrs
-}
-$renderedConfig = Render-McpConfigJson -Template $template -Existing $existingConfig -ReplaceTemplates:$ForceTemplates
-$configDoc = if ($null -ne $renderedConfig) { $renderedConfig | ConvertFrom-Json } else { $existingConfig }
-$templateDefaults = Read-ToolSelection $template.mcpServers.agyrs ($DefaultCodeTools + $DefaultShellTools) ($DefaultCodeEagerTools + $DefaultShellEagerTools)
-if ($PSBoundParameters.ContainsKey("ToolLoading")) {
-    $selection = Read-ToolSelection $configDoc.mcpServers.agyrs $templateDefaults.Enabled $templateDefaults.Eager
-    Set-ToolLoading $configDoc.mcpServers.agyrs $selection $ToolLoading
-    $renderedConfig = ($configDoc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
-}
-$candidateSelection = Read-ToolSelection $configDoc.mcpServers.agyrs $templateDefaults.Enabled $templateDefaults.Eager
-$serverEnv = Get-ConfigField $configDoc.mcpServers.agyrs 'env'
-$HasShell = ($candidateSelection.Profile -ne "code") -and (@($candidateSelection.Enabled | Where-Object { $_ -in $ValidShellTools }).Count -gt 0)
 
 Push-Location -LiteralPath $RepoRoot
 try {
@@ -1199,6 +1172,125 @@ try {
         }
     }
 
+    # A clean source checkout must build the candidate before resolving its tool defaults.
+    if (-not $DryRun) {
+        if ($AutoDetectedSiblingBinary) {
+            Write-Host "==> Auto-detected prebuilt binary: $ReleaseExe" -ForegroundColor Cyan
+        } elseif (-not $BinaryPath) {
+            if (-not $HasCargoToml) {
+                throw "Neither Cargo.toml nor prebuilt sibling binary ($SiblingReleaseExe) was found in $RepoRoot. Pass -BinaryPath explicitly."
+            }
+            $buildOverrides = @{}
+            try {
+                Set-BuildSnapshot -RootDir $RepoRoot -Previous $buildOverrides -TrackedOnly
+                if (-not $SkipChecks) {
+                    Clear-TestHostEnvironment -Previous $buildOverrides
+                    Invoke-Step "cargo clippy --workspace --all-targets -- -D warnings" {
+                        cargo clippy --workspace --all-targets -- -D warnings
+                    }
+                    if (Get-Command "cargo-nextest" -ErrorAction SilentlyContinue) {
+                        Invoke-Step "cargo nextest run --workspace" {
+                            cargo nextest run --workspace --status-level fail --success-output final
+                        } -RustTestRunner nextest
+                    } else {
+                        Invoke-Step "cargo test --workspace" {
+                            cargo test --workspace
+                        } -RustTestRunner test
+                    }
+                }
+                Invoke-Step "cargo build --release -p agyrs-app" {
+                    cargo build --release -p agyrs-app
+                }
+            } finally {
+                Restore-EnvironmentOverrides $buildOverrides
+            }
+        }
+
+        if (-not (Test-Path -LiteralPath $ReleaseExe -PathType Leaf)) {
+            throw "Expected release binary not found: $ReleaseExe"
+        }
+
+        # Check the input image and its actual tool filters before replacing an installed image.
+        $candidateVersion = (& $ReleaseExe --version) -join " "
+        $pluginVersion = (Get-Content -LiteralPath $SourceManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
+        if ($LASTEXITCODE -ne 0 -or $candidateVersion.Trim() -ne "agyrs $pluginVersion") {
+            throw "The candidate binary version does not match plugin.json ($pluginVersion)."
+        }
+        # In dual-host mode reject an incompatible engine before replacing either installation.
+        if ($HostTarget -ne 'Antigravity') { $codexCandidate = Read-CodexCandidate $ReleaseExe -Skills }
+        if ($HasCargoToml -and -not $SkipChecks) {
+            Invoke-Step 'Repository hygiene & boundary guard' {
+                node scripts/check-hygiene.mjs --agyrs-bin $ReleaseExe
+            }
+        }
+    } elseif (-not (Test-Path -LiteralPath $ReleaseExe -PathType Leaf)) {
+        if (-not $HasCargoToml) { throw "Expected release binary not found: $ReleaseExe" }
+        Write-Host '[DryRun] Would build agyrs-app before reading schema --manifest. Pass -BinaryPath to preview tool selection.'
+        return
+    }
+
+    $ToolManifest = if (-not $DryRun -and $HostTarget -ne 'Antigravity') {
+        $codexCandidate.ToolManifest
+    } else {
+        Read-ToolManifest $ReleaseExe
+    }
+    $DefaultInlineBytes = [string]$ToolManifest.inline_max_bytes.antigravity
+    $DefaultCodeTools = @($ToolManifest.profiles.'code+verify')
+    $DefaultCodeEagerTools = @($ToolManifest.code_eager_tools)
+    $DefaultShellTools = @($ToolManifest.default_unified_shell_tools)
+    $DefaultShellEagerTools = @($ToolManifest.shell_eager_tools)
+    $ValidShellTools = @($ToolManifest.profiles.shell)
+    $CliOnlyTools = @($ToolManifest.cli_only_tools)
+    $ReadOnlyDeniedTools = @($ToolManifest.read_only_denied_tools)
+    if (-not $ExplicitShellTools) { $ShellTools = $DefaultShellTools -join ',' }
+    if (-not $ExplicitShellEager) { $ShellEagerTools = $DefaultShellEagerTools -join ',' }
+
+    # Validate shell inputs before replacing either installation.
+    $ShellToolList = Split-UniqueCsv -Csv $ShellTools
+    if ($PSBoundParameters.ContainsKey("ShellTools") -and $ShellToolList.Count -eq 0) {
+        throw "-ShellTools requires at least one valid tool name (got '$ShellTools'). Valid tools: $($ValidShellTools -join ', ')"
+    }
+    Assert-ValidShellToolNames -Names $ShellToolList -ParamName "ShellTools"
+
+    $ShellEagerTrimmed = $ShellEagerTools.Trim()
+    $ShellEagerList = @()
+    if ($ShellEagerTrimmed -and ($ShellEagerTrimmed.ToLowerInvariant() -ne "none")) {
+        $ShellEagerList = Split-UniqueCsv -Csv $ShellEagerTrimmed
+        Assert-ValidShellToolNames -Names $ShellEagerList -ParamName "ShellEagerTools"
+        if ($ShellToolList.Count -gt 0) {
+            if ($PSBoundParameters.ContainsKey("ShellEagerTools")) {
+                foreach ($eagerName in $ShellEagerList) {
+                    if ($ShellToolList -notcontains $eagerName) {
+                        throw "Tool '$eagerName' in -ShellEagerTools is not included in -ShellTools ($($ShellToolList -join ','))"
+                    }
+                }
+            } else {
+                $ShellEagerList = @($ShellEagerList | Where-Object { $ShellToolList -contains $_ })
+            }
+        }
+    }
+
+    $DefaultGitBash = "C:\Program Files\Git\usr\bin\bash.exe"
+    $template = Get-Content -LiteralPath $SourceMcpTemplate -Raw -Encoding UTF8 | ConvertFrom-Json
+    $existingConfig = if ($HostTarget -ne "Codex" -and (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf)) {
+        $existingJson = Get-Content -LiteralPath $TargetMcpConfig -Raw -Encoding UTF8
+        $existingJson | ConvertFrom-Json
+    }
+    # The renderer updates its input in place. Keep the installed entry for the preview.
+    $beforeEntry = if ($DryRun -and $null -ne $existingConfig) {
+        Get-ConfigField (Get-ConfigField ($existingJson | ConvertFrom-Json) mcpServers) agyrs
+    }
+    $renderedConfig = Render-McpConfigJson -Template $template -Existing $existingConfig -ReplaceTemplates:$ForceTemplates
+    $configDoc = if ($null -ne $renderedConfig) { $renderedConfig | ConvertFrom-Json } else { $existingConfig }
+    $templateDefaults = Read-ToolSelection $template.mcpServers.agyrs ($DefaultCodeTools + $DefaultShellTools) ($DefaultCodeEagerTools + $DefaultShellEagerTools)
+    if ($PSBoundParameters.ContainsKey("ToolLoading")) {
+        $selection = Read-ToolSelection $configDoc.mcpServers.agyrs $templateDefaults.Enabled $templateDefaults.Eager
+        Set-ToolLoading $configDoc.mcpServers.agyrs $selection $ToolLoading
+        $renderedConfig = ($configDoc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
+    }
+    $candidateSelection = Read-ToolSelection $configDoc.mcpServers.agyrs $templateDefaults.Enabled $templateDefaults.Eager
+    $serverEnv = Get-ConfigField $configDoc.mcpServers.agyrs 'env'
+    $HasShell = ($candidateSelection.Profile -ne "code") -and (@($candidateSelection.Enabled | Where-Object { $_ -in $ValidShellTools }).Count -gt 0)
     $EffectiveRulePath = if ($HasShell) {
         $SourceWindowsRulePath
     } else {
@@ -1307,50 +1399,6 @@ try {
         return
     }
 
-    if ($AutoDetectedSiblingBinary) {
-        Write-Host "==> Auto-detected prebuilt binary: $ReleaseExe" -ForegroundColor Cyan
-    } elseif (-not $BinaryPath) {
-        if (-not $HasCargoToml) {
-            throw "Neither Cargo.toml nor prebuilt sibling binary ($SiblingReleaseExe) was found in $RepoRoot. Pass -BinaryPath explicitly."
-        }
-        $buildOverrides = @{}
-        try {
-            Set-BuildSnapshot -RootDir $RepoRoot -Previous $buildOverrides -TrackedOnly
-            if (-not $SkipChecks) {
-                Clear-TestHostEnvironment -Previous $buildOverrides
-                Invoke-Step "cargo clippy --workspace --all-targets -- -D warnings" {
-                    cargo clippy --workspace --all-targets -- -D warnings
-                }
-                if (Get-Command "cargo-nextest" -ErrorAction SilentlyContinue) {
-                    Invoke-Step "cargo nextest run --workspace" {
-                        cargo nextest run --workspace --status-level fail --success-output final
-                    } -RustTestRunner nextest
-                } else {
-                    Invoke-Step "cargo test --workspace" {
-                        cargo test --workspace
-                    } -RustTestRunner test
-                }
-            }
-            Invoke-Step "cargo build --release -p agyrs-app" {
-                cargo build --release -p agyrs-app
-            }
-        } finally {
-            Restore-EnvironmentOverrides $buildOverrides
-        }
-    }
-
-    if (-not (Test-Path -LiteralPath $ReleaseExe -PathType Leaf)) {
-        throw "Expected release binary not found: $ReleaseExe"
-    }
-
-    # Check the input image and its actual tool filters before replacing an installed image.
-    $candidateVersion = (& $ReleaseExe --version) -join " "
-    $pluginVersion = (Get-Content -LiteralPath $SourceManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json).version
-    if ($LASTEXITCODE -ne 0 -or $candidateVersion.Trim() -ne "agyrs $pluginVersion") {
-        throw "The candidate binary version does not match plugin.json ($pluginVersion)."
-    }
-    # In dual-host mode reject an incompatible engine before replacing either installation.
-    if ($HostTarget -ne 'Antigravity') { $codexCandidate = Read-CodexCandidate $ReleaseExe -Skills }
     if ($HostTarget -eq "Codex") {
         Sync-CodexMarketplace -Candidate $codexCandidate
         return

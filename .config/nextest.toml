@@ -24,6 +24,11 @@ test-group = 'msys2-serial'
 filter = '(package(agyrs-shell) & (test(/port_wait/) | test(/process_handle/) | test(/spawn/) | test(/real_/))) | package(agyrs-lsp) | (package(agyrs-app) & binary(cli_integration)) | (package(agyrs-mcp) & (test(/^hooks::tests::/) | test(/^ipc::/)))'
 test-group = 'win32-process-probes'
 
+# These DAGs need short Python processes to settle before the 1.5 s handoff deadline.
+[[profile.default.overrides]]
+filter = 'package(agyrs-shell) & test(/native_batch_(handoff_binds_argv|resume_keeps_deferred)/)'
+threads-required = "num-cpus"
+
 [[profile.default.overrides]]
 filter = 'package(agyrs-shell) & (test(/literal_ready_and_abort_match_overlong_single_lines_without_skipping/) | test(/literal_line_end_modes_and_case_insensitive_preserve_spelling/))'
 threads-required = "num-cpus"

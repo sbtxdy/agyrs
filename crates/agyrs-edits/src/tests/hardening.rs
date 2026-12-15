@@ -643,7 +643,6 @@ async fn mixed_eol_context_hunk_preserves_untouched_line_endings_and_bomless_utf
     assert_no_temp_residue(dir.path());
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn windows_case_and_trailing_dot_aliases_dedup_and_block_duplicate_creates() {
     let dir = TestDir::new("wave2-win-aliases");

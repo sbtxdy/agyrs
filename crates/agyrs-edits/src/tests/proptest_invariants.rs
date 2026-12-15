@@ -29,6 +29,7 @@ use proptest::prelude::*;
 use similar::TextDiff;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::path::Path;
 
 fn lite_cfg() -> ProptestConfig {
     ProptestConfig {
@@ -301,7 +302,9 @@ proptest! {
             .header("a/prop.txt", "b/prop.txt")
             .to_string();
         let hunks = parse_patch(&diff).expect("valid unified diff must parse");
-        let planned = plan_hunks_for_content(&old_text, &hunks, "prop.txt", None, false, Vec::new(), Vec::new());
+        let planned = plan_hunks_for_content(
+            &old_text, &hunks, (Path::new("prop.txt"), "prop.txt"), None, false, Vec::new(), Vec::new(),
+        );
         prop_assert!(
             planned.errors.is_empty(),
             "patch roundtrip failed: {:?}\ndiff:\n{diff}",
@@ -1247,7 +1250,9 @@ proptest! {
         for hunk in &mut hunks {
             hunk.ignore_indentation = true;
         }
-        let planned = plan_hunks_for_content(&file_content, &hunks, "demo.rs", None, false, Vec::new(), Vec::new());
+        let planned = plan_hunks_for_content(
+            &file_content, &hunks, (Path::new("demo.rs"), "demo.rs"), None, false, Vec::new(), Vec::new(),
+        );
         prop_assert!(
             planned.errors.is_empty(),
             "anchored ignore_indentation patch failed: {:?}\nfile:\n{file_content}\npatch:\n{patch}",

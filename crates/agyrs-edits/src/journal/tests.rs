@@ -50,6 +50,7 @@ async fn current_id_selects_only_matching_earlier_runs_and_rechecks_source() {
                 status: "passed",
                 tests: "ran",
                 test_count: Some(count),
+                error_labels: Vec::new(),
             })
             .await
             .expect("finish");
@@ -118,6 +119,7 @@ async fn verify_delta_binds_to_checkpoint_command_workspace_session_and_source()
         status,
         tests,
         test_count: None,
+        error_labels: Vec::new(),
     };
     assert_eq!(report().await.expect("empty").state, "no_baseline");
     start()
@@ -294,6 +296,135 @@ async fn rollback_plan_rev_binds_head_selected_paths_force_and_disk_bytes() {
     assert!(!a.exists());
     assert_eq!(fs::read(root.join("b.txt")).unwrap(), b"B");
     assert_eq!(fs::read(root.join("c.txt")).unwrap(), b"C");
+}
+
+#[tokio::test]
+async fn force_preview_diffs_current_disk_to_target_and_rejects_later_drift() {
+    let dir = TestDir::new("force-preview-diff");
+    let root = dir.path();
+    let file = root.join("note.txt");
+    fs::write(&file, "original\n").unwrap();
+    apply(
+        root,
+        json!([{"path":"note.txt","target":"original","replacement":"journaled"}]),
+    )
+    .await;
+    fs::write(&file, "manual\n").unwrap();
+    let mut args = json!({"action":"rollback","target":"initial","dry_run":true,"force":true});
+    let out = run_checkpoint(args.clone(), root, cfg()).await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("-manual\n"), "{}", out.text);
+    assert!(out.text.contains("+original"), "{}", out.text);
+    assert!(!out.text.contains("journaled"), "{}", out.text);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "manual\n");
+    args["plan_rev"] = out.structured_content.unwrap()["plan_rev"].clone();
+    args["dry_run"] = json!(false);
+    fs::write(&file, "second save\n").unwrap();
+    let stale = run_checkpoint(args, root, cfg()).await;
+    assert!(
+        stale.is_error && stale.text.contains("plan_rev"),
+        "{}",
+        stale.text
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "second save\n");
+}
+
+#[tokio::test]
+async fn force_preview_reserves_space_for_diffs_and_binds_omitted_paths() {
+    let dir = TestDir::new("force-preview-budget");
+    let root = dir.path();
+    let paths: Vec<_> = (0..20)
+        .map(|i| format!("{i:02}-long-file-name-for-the-bounded-restore-preview.txt"))
+        .collect();
+    let mut edits = Vec::new();
+    for path in &paths {
+        fs::write(root.join(path), "original\n").unwrap();
+        edits.push(json!({"path":path,"target":"original","replacement":"journaled"}));
+    }
+    apply(root, Value::Array(edits)).await;
+    let first = root.join(&paths[0]);
+    let last = paths.last().unwrap();
+    fs::write(&first, "manual\n").unwrap();
+    let mut args = json!({"action":"rollback","target":"initial","dry_run":true,"force":true});
+    let config = ToolRuntimeConfig {
+        inline_max_bytes: 1024,
+        ..cfg()
+    };
+    let out = run_checkpoint(args.clone(), root, config).await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.len() <= 1024);
+    assert!(out.text.contains("-manual\n"), "{}", out.text);
+    assert!(out.text.contains("+original"), "{}", out.text);
+    assert!(!out.text.contains(last), "{}", out.text);
+    assert_eq!(fs::read(&first).unwrap(), b"manual\n");
+    let rev = out.structured_content.unwrap()["plan_rev"].clone();
+    assert!(out.text.contains(rev.as_str().unwrap()), "{}", out.text);
+
+    fs::write(root.join(last), "later\n").unwrap();
+    args["plan_rev"] = rev;
+    args["dry_run"] = json!(false);
+    let stale = run_checkpoint(args, root, cfg()).await;
+    assert!(
+        stale.is_error && stale.text.contains(restore::STALE_PLAN),
+        "{}",
+        stale.text
+    );
+    assert_eq!(fs::read(&first).unwrap(), b"manual\n");
+    assert_eq!(fs::read(root.join(last)).unwrap(), b"later\n");
+}
+
+#[tokio::test]
+async fn forced_restore_preview_shows_added_and_removed_entries() {
+    let dir = TestDir::new("force-entry-diffs");
+    let root = dir.path();
+    let deleted = root.join("deleted.txt");
+    let created = root.join("created.txt");
+    let deleted_empty = root.join("deleted-empty.txt");
+    let created_empty = root.join("created-empty.txt");
+    fs::write(&deleted, "before deletion\n").unwrap();
+    fs::write(&deleted_empty, b"").unwrap();
+    apply(
+        root,
+        json!([
+            {"path":"deleted.txt", "delete":true},
+            {"path":"created.txt", "create":"new entry\n"},
+            {"path":"deleted-empty.txt", "delete":true},
+            {"path":"created-empty.txt", "create":""}
+        ]),
+    )
+    .await;
+    let preview = run_checkpoint(
+        json!({"action":"rollback", "target":"initial",
+        "dry_run":true, "force":true}),
+        root,
+        cfg(),
+    )
+    .await;
+    assert!(!preview.is_error, "{}", preview.text);
+    assert!(
+        preview.text.contains("+before deletion"),
+        "{}",
+        preview.text
+    );
+    assert!(preview.text.contains("-new entry"), "{}", preview.text);
+    for direction in [
+        "deleted-empty.txt: absent -> empty file",
+        "created-empty.txt: empty file -> absent",
+    ] {
+        assert!(preview.text.contains(direction), "{}", preview.text);
+    }
+    assert!(
+        !deleted.exists() && created.exists() && !deleted_empty.exists() && created_empty.is_file(),
+        "preview modified disk"
+    );
+    let rev = preview.structured_content.unwrap()["plan_rev"].clone();
+    checkpoint(
+        root,
+        json!({"action":"rollback","target":"initial","force":true,"plan_rev":rev}),
+    )
+    .await;
+    assert_eq!(fs::read(deleted_empty).unwrap(), b"");
+    assert!(!created_empty.exists());
 }
 
 #[tokio::test]
@@ -572,7 +703,6 @@ async fn rollback_restores_file_directory_transitions_without_touching_foreign_c
     );
 }
 
-#[cfg(windows)]
 #[test]
 fn locked_discarded_transaction_keeps_checkpoint_history_on_reload() {
     use std::os::windows::fs::OpenOptionsExt;
@@ -730,6 +860,10 @@ fn check_workspace_rejects_aliased_workspace_root_containing_journal() {
 
 #[tokio::test]
 async fn checkpoint_rollback_respects_outside_cwd_opt_in_while_preserving_readonly_guards() {
+    // The process-wide read-only policy is part of every concurrent edit's plan_id.
+    if !isolated_plugin_data::in_child() {
+        return;
+    }
     struct ResetReadOnlyDirs;
     impl Drop for ResetReadOnlyDirs {
         fn drop(&mut self) {
@@ -1144,14 +1278,10 @@ async fn rollback_restores_file_replaced_by_different_case_directory() {
         fs::read(canon_ws.join("Config")).expect("restored file"),
         b"original\n"
     );
-    if cfg!(windows) {
-        assert_eq!(
-            crate::commit::fs_ops::resolve_actual_disk_path(&lower_dir),
-            Some(canon_ws.join("Config"))
-        );
-    } else {
-        assert!(!lower_dir.exists());
-    }
+    assert_eq!(
+        crate::commit::fs_ops::resolve_actual_disk_path(&lower_dir),
+        Some(canon_ws.join("Config"))
+    );
 
     // 2. End-to-end two-transaction delete `Config` -> create `config/sub/file` -> rollback.
     let e2e = dir.path().join("e2e");
@@ -1171,12 +1301,10 @@ async fn rollback_restores_file_replaced_by_different_case_directory() {
         b"e2e-orig\n"
     );
     assert!(!e2e.join("config/sub/file").exists());
-    if cfg!(windows) {
-        assert_eq!(
-            crate::commit::fs_ops::resolve_actual_disk_path(&canon_e2e.join("config")),
-            Some(canon_e2e.join("Config"))
-        );
-    }
+    assert_eq!(
+        crate::commit::fs_ops::resolve_actual_disk_path(&canon_e2e.join("config")),
+        Some(canon_e2e.join("Config"))
+    );
 }
 
 #[tokio::test]
@@ -1694,6 +1822,25 @@ async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
     );
     assert_eq!(fs::read(&after_path).expect("after intact"), moved_bytes);
 
+    let preview = restore::rollback(
+        &mut session,
+        scope,
+        std::slice::from_ref(&cross_change),
+        restore::RollbackOptions {
+            dry_run: true,
+            force: true,
+            ..Default::default()
+        },
+        cfg(),
+        &LockConflicts::default(),
+    )
+    .expect("preview forced rename over an occupied destination");
+    assert!(preview.contains("-external-new-before-file"), "{preview}");
+    assert!(preview.contains("+orig-v1"), "{preview}");
+    assert!(preview.contains("-moved-v2"), "{preview}");
+    assert_eq!(fs::read(&before_path).unwrap(), external_bytes);
+    assert_eq!(fs::read(&after_path).unwrap(), moved_bytes);
+
     // 2. When external `before_path` is read-only, even `force: true` fails without deleting `before_path`
     //    and rolls back `after_path` cleanly.
     set_readonly(&before_path, true);
@@ -2026,7 +2173,6 @@ async fn checkpoint_target_last_and_rollback_range_summary() {
     );
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn checkpoint_rollback_surfaces_lock_diagnostics_on_windows_file_lock() {
     use crate::services::LockOwner;
@@ -2156,7 +2302,6 @@ fn checkpoint_floor_bump_purges_expired_records_blobs_and_reclaims_quota() {
     assert_eq!(session.records.len(), 1);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn checkpoint_force_rollback_restores_external_windows_filename_casing() {
     let dir = TestDir::new("checkpoint-force-casing");
@@ -2978,11 +3123,7 @@ fn expected_parent_dirs(files: &BTreeMap<String, Vec<u8>>) -> BTreeSet<String> {
 }
 
 fn tree_fold_key(rel: &str) -> String {
-    if cfg!(windows) {
-        rel.to_ascii_lowercase()
-    } else {
-        rel.to_string()
-    }
+    rel.to_ascii_lowercase()
 }
 
 #[derive(Debug, Clone)]
@@ -4380,10 +4521,7 @@ async fn verify_delta_snapshot_respects_gitignore_hidden_subdirs_and_skips_symli
     fs::write(root.join("target/generated.rs"), "ignored target\n").expect("write target");
 
     // Best-effort symlink creation (Windows developer mode / privilege dependent).
-    #[cfg(windows)]
     let _ = std::os::windows::fs::symlink_file(root.join("src/lib.rs"), root.join("link.rs"));
-    #[cfg(unix)]
-    let _ = std::os::unix::fs::symlink(root.join("src/lib.rs"), root.join("link.rs"));
 
     let scanned = delta::scan_workspace_files(root).expect("scan workspace files");
     assert_eq!(
@@ -4400,6 +4538,7 @@ async fn verify_delta_snapshot_respects_gitignore_hidden_subdirs_and_skips_symli
         status,
         tests,
         test_count: None,
+        error_labels: Vec::new(),
     };
 
     let receipt = delta::Recording::begin(root, Some(sid), "check", "bash", root)

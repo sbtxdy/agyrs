@@ -53,8 +53,7 @@ impl WatchedFiles {
 
 fn old_case_uri(path: &Path, canon: &Path) -> Option<String> {
     let (old, new) = (path.file_name()?, canon.file_name()?);
-    if cfg!(windows)
-        && old != new
+    if old != new
         && old
             .to_string_lossy()
             .eq_ignore_ascii_case(&new.to_string_lossy())

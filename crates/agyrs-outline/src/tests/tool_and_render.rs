@@ -409,31 +409,29 @@ fn parse_quick_outline_from_json_validates_priority_and_unsafe_paths() {
     ));
     assert!(ctrl_err.is_error && ctrl_err.text.contains("control characters"));
 
-    if cfg!(windows) {
-        let drive_err = block_on(run_quick_outline(
-            json!({ "paths": ["C:rel.rs"] }),
-            &ws.dir,
-            cfg,
-        ));
-        assert!(drive_err.is_error && drive_err.text.contains("drive-relative"));
+    let drive_err = block_on(run_quick_outline(
+        json!({ "paths": ["C:rel.rs"] }),
+        &ws.dir,
+        cfg,
+    ));
+    assert!(drive_err.is_error && drive_err.text.contains("drive-relative"));
 
-        let dev_err = block_on(run_quick_outline_request(
-            QuickOutlineRequest {
-                paths: vec!["CON".to_string()],
-                filter: None,
-                symbols: None,
-                kinds: None,
-                exported_only: None,
-                mode: Some(OutlineRenderMode::Standard),
-                precedence_note: None,
-                encoding: RequestedEncoding::Auto,
-                max_chars: None,
-            },
-            &ws.dir,
-            cfg,
-        ));
-        assert!(dev_err.is_error && dev_err.text.contains("reserved device"));
-    }
+    let dev_err = block_on(run_quick_outline_request(
+        QuickOutlineRequest {
+            paths: vec!["CON".to_string()],
+            filter: None,
+            symbols: None,
+            kinds: None,
+            exported_only: None,
+            mode: Some(OutlineRenderMode::Standard),
+            precedence_note: None,
+            encoding: RequestedEncoding::Auto,
+            max_chars: None,
+        },
+        &ws.dir,
+        cfg,
+    ));
+    assert!(dev_err.is_error && dev_err.text.contains("reserved device"));
 }
 
 #[test]

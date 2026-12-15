@@ -73,11 +73,6 @@ impl ToolSpec {
         if matches!(self.name, "apply_edits" | "rename_symbol") {
             def["annotations"]["openWorldHint"] = Value::Bool(command_execution_allowed);
             if !command_execution_allowed {
-                if self.name == "apply_edits" {
-                    def["description"] = json!(format!(
-                        "Atomic CAS. Disjoint edits on one snapshot. end_target=whole-line range, insert=before|after (whole-line). {inline_max_bytes}B max."
-                    ));
-                }
                 def["inputSchema"]["properties"]
                     .as_object_mut()
                     .expect("edit tool schema properties")
@@ -129,13 +124,15 @@ async fn dispatch_tool(
             .await
         }
         "inspect" => {
-            crate::inspect::run_inspect_tool(
+            let session = ctx.call.coverage_session(&cwd, None);
+            crate::inspect::run_inspect_tool_scoped(
                 args,
                 &cwd,
                 cfg,
                 ctx.analyzer,
                 ctx.call.cancel,
                 &ctx.call.client_workspace_roots,
+                &session,
             )
             .await
         }
@@ -151,11 +148,13 @@ async fn dispatch_tool(
             .await
         }
         "apply_edits" => {
+            // The resident cache fills in omitted edits before the write. Notify from that same request.
+            let mut args = args;
             let cancel = ctx.call.cancel.clone();
             let notify_peer = ctx.call.notify_peer;
             let out = ctx
                 .edits
-                .apply(args.clone(), &cwd, cfg, ctx.analyzer, ctx.call)
+                .apply(&mut args, &cwd, cfg, ctx.analyzer, ctx.call)
                 .await;
             crate::lsp_rename::notify_after_apply(&cwd, &args, &out, notify_peer, cancel.as_ref())
                 .await;
@@ -210,6 +209,32 @@ async fn dispatch_tool(
                 )
                 .await
             }
+            Some("lsp_status") => {
+                crate::lsp_tools::run_analyze_lsp_status(
+                    args,
+                    &cwd,
+                    cfg,
+                    &ctx.call.client_workspace_roots,
+                )
+                .await
+            }
+            Some("pack_context") => {
+                let session = ctx.call.coverage_session(&cwd, None);
+                agyrs_analyze::with_pack_reads(
+                    run_analyze(args, &cwd, cfg, ctx.analyzer),
+                    move |path, source, end| {
+                        agyrs_outline::coverage::record(
+                            &session,
+                            path,
+                            source,
+                            1,
+                            end,
+                            agyrs_outline::coverage::Origin::PackContext,
+                        );
+                    },
+                )
+                .await
+            }
             _ => run_analyze(args, &cwd, cfg, ctx.analyzer).await,
         },
         "diagnostics" => {
@@ -238,6 +263,7 @@ async fn dispatch_tool(
             crate::lsp_tools::run_lsp_status_tool_with_roots(
                 args,
                 &cwd,
+                cfg.inline_max_bytes,
                 &ctx.call.client_workspace_roots,
                 ctx.call.sessions.as_deref(),
             )
@@ -248,7 +274,23 @@ async fn dispatch_tool(
         "affected_tests" => run_affected_tests_json(args, &cwd, cfg, ctx.analyzer).await,
         "symbol_refs" => run_symbol_refs(args, &cwd, cfg, ctx.analyzer).await,
         "repo_map" => run_repo_map(args, &cwd, cfg, ctx.analyzer).await,
-        "pack_context" => run_pack_context(args, &cwd, cfg, ctx.analyzer).await,
+        "pack_context" => {
+            let session = ctx.call.coverage_session(&cwd, None);
+            agyrs_analyze::with_pack_reads(
+                run_pack_context(args, &cwd, cfg, ctx.analyzer),
+                move |path, source, end| {
+                    agyrs_outline::coverage::record(
+                        &session,
+                        path,
+                        source,
+                        1,
+                        end,
+                        agyrs_outline::coverage::Origin::PackContext,
+                    );
+                },
+            )
+            .await
+        }
         other => ToolOutput::err(format!("Unknown tool: {other}")),
     }
 }
@@ -412,13 +454,8 @@ fn build_checkpoint_definition(inline_max_bytes: usize) -> Value {
     })
 }
 
-pub static ANALYZE_ACTIONS: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| {
-    [
-        agyrs_analyze::STATIC_ANALYZE_ACTIONS,
-        &["diagnostics", "semantic_refs"],
-    ]
-    .concat()
-});
+pub static ANALYZE_ACTIONS: std::sync::LazyLock<Vec<&str>> =
+    std::sync::LazyLock::new(|| agyrs_analyze::arguments::action_names().collect());
 
 fn build_analyze_definition(inline_max_bytes: usize) -> Value {
     let mut props = Map::new();
@@ -443,7 +480,11 @@ fn build_analyze_definition(inline_max_bytes: usize) -> Value {
         ),
         (
             "path",
-            s_str("Target file. Diagnostics default to Git dirty files."),
+            s_str("Target file or project (diagnostics, semantic_refs, lsp_status)."),
+        ),
+        (
+            "language",
+            s_str("LSP language for lsp_status project discovery."),
         ),
         ("line", s_int(1, None, "1-based line (semantic_refs).")),
         (
@@ -1006,6 +1047,112 @@ mod api_impact_tests {
 mod tests {
     use super::*;
     use agyrs_core::paths::normalize_lexical;
+
+    #[tokio::test]
+    async fn registered_sessions_own_source_coverage_and_ambiguous_reads_stay_unattributed() {
+        use agyrs_outline::coverage::{Origin, recent};
+        const ID: &str = "source-coverage-host";
+        let root = normalize_lexical(
+            &std::env::temp_dir().join(format!("agyrs-coverage-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&root).unwrap();
+        let server =
+            crate::protocol::CodeTools::new(register_tools_with_mode(None, false, None), true);
+        server.sessions().register_workspace_session(&root, ID);
+        for path in ["owned.rs", "ambiguous.rs"] {
+            std::fs::write(root.join(path), "pub fn test_api() -> u32 { 42 }\n").unwrap();
+            let requests = [
+                (
+                    "inspect",
+                    json!({"path":path,"symbol":"test_api","mode":"static"}),
+                ),
+                (
+                    "analyze",
+                    json!({"action":"pack_context","paths":[path],"compress":"none"}),
+                ),
+                (
+                    "read_slices",
+                    json!({"slices":[{"path":path,"start_line":1,"end_line":1}]}),
+                ),
+            ];
+            for (name, args) in requests {
+                let result = server
+                    .call(
+                        name,
+                        args.as_object().unwrap().clone(),
+                        Some(root.clone()),
+                        ToolCallOverrides::default(),
+                    )
+                    .await
+                    .unwrap();
+                assert!(!result.is_error, "{name}: {}", result.text);
+            }
+            server
+                .sessions()
+                .register_workspace_session(&root, "other-host");
+        }
+        let readings = recent(ID, &root);
+        assert_eq!(readings.len(), 1);
+        assert_eq!(readings[0].path, "owned.rs");
+        assert_eq!(
+            readings[0].delivery.origins,
+            [Origin::Inspect, Origin::PackContext, Origin::ReadSlices].into()
+        );
+        assert!(recent("other-host", &root).is_empty());
+        assert!(recent("default", &root).is_empty());
+        assert!(recent("", &root).is_empty());
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn analyze_lsp_status_action_and_schema_share_the_argument_action_list() {
+        let argument_actions = agyrs_analyze::arguments::action_names().collect::<Vec<_>>();
+        assert_eq!(ANALYZE_ACTIONS.as_slice(), argument_actions.as_slice());
+
+        let schema = build_analyze_definition(4096);
+        let actions = schema["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .expect("analyze action enum");
+        assert!(actions.iter().any(|action| action == "lsp_status"));
+        assert_eq!(
+            schema["inputSchema"]["properties"]["language"]["type"],
+            "string"
+        );
+        let args = json!({"action":"lsp_status"});
+        assert!(crate::protocol::tool_needs_workspace_roots(
+            "analyze",
+            args.as_object().expect("analyze arguments")
+        ));
+    }
+
+    #[tokio::test]
+    async fn analyze_lsp_status_dispatch_returns_read_only_snapshot() {
+        let cwd = normalize_lexical(&std::env::temp_dir().join(format!(
+                "agyrs-analyze-lsp-status-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |duration| duration.as_nanos())
+            )));
+        std::fs::create_dir_all(&cwd).expect("create test workspace");
+        let output = dispatch_tool(
+            "analyze",
+            json!({"action":"lsp_status"}),
+            cwd.clone(),
+            ToolRuntimeConfig::default(),
+            DispatchContext {
+                analyzer: Arc::new(TreeSitterAstAnalyzer),
+                edits: EditServices::default(),
+                include_verification: false,
+                call: ToolCallOverrides::default(),
+            },
+        )
+        .await;
+        assert!(!output.is_error, "{}", output.text);
+        assert!(output.text.starts_with("LSP proxy:"), "{}", output.text);
+        assert!(output.structured_content.is_some());
+        let _ = std::fs::remove_dir_all(cwd);
+    }
 
     #[test]
     fn apply_edits_abs_targets_allow_omitted_verify_cwd() {

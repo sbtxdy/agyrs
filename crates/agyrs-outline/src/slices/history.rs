@@ -1,4 +1,4 @@
-use super::{ReadSlicesRequest, TreeSitterAstAnalyzer, decode};
+use super::{ReadSlicesRequest, TreeSitterAstAnalyzer, coverage, decode};
 use agyrs_core::budget::{
     MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, slice_prefix_for_json_budget, slice_safe_chars,
 };
@@ -26,7 +26,7 @@ struct Snapshot {
     path: PathBuf,
     rev: String,
     source: Option<Arc<str>>,
-    delivered: Vec<(usize, usize)>,
+    delivery: Option<coverage::Delivery>,
     created: Instant,
 }
 
@@ -43,7 +43,8 @@ pub(super) fn delivered(session: &str, path: &Path, rev: &str) -> Vec<(usize, us
         .lock()
         .iter()
         .find(|entry| entry.matches(session, path, rev) && entry.created.elapsed() <= TTL)
-        .map(|entry| entry.delivered.clone())
+        .and_then(|entry| entry.delivery.as_ref())
+        .map(|delivery| delivery.ranges.clone())
         .unwrap_or_default()
 }
 
@@ -52,9 +53,9 @@ pub(super) fn remember(
     path: &Path,
     rev: &str,
     mut source: Option<Arc<str>>,
-    mut ranges: Vec<(usize, usize)>,
+    mut delivery: Option<coverage::Delivery>,
 ) {
-    if source.is_none() && ranges.is_empty() {
+    if session.is_empty() || (source.is_none() && delivery.is_none()) {
         return;
     }
     let mut history = RECENT.lock();
@@ -66,23 +67,20 @@ pub(super) fn remember(
             if source.is_none() {
                 source.clone_from(&entry.source);
             }
-            ranges.extend_from_slice(&entry.delivered);
+            if let Some(previous) = &entry.delivery {
+                if let Some(current) = &mut delivery {
+                    current.merge(previous);
+                } else {
+                    delivery = Some(previous.clone());
+                }
+            }
             return false;
         }
         true
     });
-    ranges.sort_unstable();
-    let mut delivered: Vec<(usize, usize)> = Vec::new();
-    for (start, end) in ranges {
-        if let Some(last) = delivered.last_mut()
-            && start <= last.1.saturating_add(1)
-        {
-            last.1 = last.1.max(end);
-        } else {
-            delivered.push((start, end));
-        }
+    if let Some(current) = &mut delivery {
+        current.normalize();
     }
-    delivered.truncate(128);
     let mut size = history
         .iter()
         .filter_map(|entry| entry.source.as_deref())
@@ -100,9 +98,31 @@ pub(super) fn remember(
         path: path.to_owned(),
         rev: rev.to_owned(),
         source,
-        delivered,
+        delivery,
         created: Instant::now(),
     });
+}
+
+pub(super) fn recent(session: &str, root: &Path) -> Vec<coverage::Reading> {
+    let history = RECENT.lock();
+    let mut readings = Vec::new();
+    for entry in history
+        .iter()
+        .filter(|entry| entry.session == session && entry.created.elapsed() <= TTL)
+    {
+        if let Some(delivery) = &entry.delivery
+            && let Some(path) = agyrs_core::paths::rel_posix_under(root, &entry.path)
+        {
+            readings.push(coverage::Reading {
+                path,
+                rev: entry.rev.clone(),
+                source: entry.source.clone(),
+                delivery: delivery.clone(),
+            });
+        }
+    }
+    readings.sort_by_key(|reading| reading.delivery.observed);
+    readings
 }
 
 fn baseline(session: &str, path: &Path, rev: &str) -> Result<Arc<str>, String> {
@@ -373,7 +393,7 @@ pub(super) fn compare(
         )
     };
     let output = page(request, scope, &rev, &text, complete, budget)?;
-    remember(session, &path, &rev, Some(Arc::from(current)), Vec::new());
+    remember(session, &path, &rev, Some(Arc::from(current)), None);
     Ok((output, path, rev))
 }
 
@@ -451,7 +471,7 @@ mod tests {
         let source = "fn previous() {}";
         let rev = content_rev(source);
         let session = "expired-session";
-        remember(session, &path, &rev, Some(Arc::from(source)), Vec::new());
+        remember(session, &path, &rev, Some(Arc::from(source)), None);
         let mut history = RECENT.lock();
         let entry = history
             .iter_mut()

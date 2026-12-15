@@ -246,11 +246,7 @@ fn cleanup_stale_pending_files(state_dir: &Path) {
 fn normalized_target_key(path: &Path) -> String {
     let canon = strip_windows_verbatim(canonicalize_best_effort(path));
     let posix = to_posix_path(&canon.to_string_lossy());
-    if cfg!(windows) {
-        posix.to_ascii_lowercase()
-    } else {
-        posix
-    }
+    posix.to_ascii_lowercase()
 }
 
 fn pending_keys_for(
@@ -691,11 +687,7 @@ fn normalize_root_key(path: &Path) -> String {
     } else {
         posix.as_str()
     };
-    if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
-    } else {
-        trimmed.to_string()
-    }
+    trimmed.to_ascii_lowercase()
 }
 
 fn same_root_path(a: &Path, b: &Path) -> bool {
@@ -1395,7 +1387,9 @@ mod tests {
         ));
     }
 
-    #[tokio::test]
+    // The hook and both resident IPC servers normally have independent executors.
+    // Avoid blocking the client while either server synchronously registers its roots.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn pre_invocation_announces_all_multi_roots_and_reannounces_for_new_live_server() {
         use crate::ipc::server::{IpcServerOptions, start_ipc_server_with_options};
         use crate::ipc::{SessionDiscoveryRecord, write_discovery_file_atomic};
@@ -1555,6 +1549,7 @@ mod tests {
         .expect("parse rec B");
         write_discovery_file_atomic(&ipc_shared.join("session-b.json"), &rec_b)
             .expect("publish rec B");
+        let announced_at = std::time::Instant::now();
 
         assert_eq!(
             run_hook_pre_invocation_with(&shared_payload, Some(&ipc_shared), Some(&state)).await,
@@ -1572,6 +1567,21 @@ mod tests {
         );
 
         // Once both A and B are acknowledged in the refreshed marker, subsequent invocations skip IPC.
+        let key = notice_conv_hash(Some("conv-multi-shared"), Some(&repo_a));
+        let marker_path = state.join(format!("{SESSION_ANNOUNCE_PREFIX}{key}.json"));
+        let marker: SessionAnnounceMarker =
+            serde_json::from_slice(&fs::read(&marker_path).expect("multi-server marker"))
+                .expect("parse multi-server marker");
+        assert_eq!(
+            marker.servers.len(),
+            2,
+            "expected both ACKs after {:?}: {marker:?}",
+            announced_at.elapsed()
+        );
+        assert!(
+            marker.servers.iter().all(session_ack_is_live),
+            "stale ACK: {marker:?}"
+        );
         let count_a_after = hits_a.lock().len();
         assert_eq!(
             run_hook_pre_invocation_with(&shared_payload, Some(&ipc_shared), Some(&state)).await,

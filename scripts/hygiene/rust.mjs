@@ -10,6 +10,7 @@ import {
   getRsFile,
   getSrcRsFiles,
   splitFileLines,
+  walkFiles,
 } from "./source.mjs";
 import { checkIntraCrateModuleCycles } from "./cycles.mjs";
 
@@ -30,6 +31,8 @@ export const CODE_ENGINE_CRATES = [
 ];
 const CODE_ENGINE_CRATE_SET = new Set(CODE_ENGINE_CRATES);
 const WINDOWS_ONLY_CRATES = new Set(["agyrs-shell", "agyrs-win32", "agyrs-app"]);
+const BUILD_INFO = "agyrs-build-info";
+const SHELL_DEPS = new Set(["agyrs-win32", "agyrs-core", BUILD_INFO]);
 
 const FORBIDDEN_BUCKET_NAMES = new Set([
   "utils.rs",
@@ -107,13 +110,23 @@ export function checkCrateDependencyBoundaries(members, cargoDepsByCrate) {
         fix: "Keep agyrs-win32 completely free of workspace agyrs-* dependencies.",
       });
     }
+    if (crateName === BUILD_INFO && allWorkspaceDeps.length) {
+      issues.push({
+        rule: "BUILD_INFO_INTERNAL_DEP",
+        location: `${member}/Cargo.toml depends on ${allWorkspaceDeps.join(", ")}`,
+        fix: "Keep shared build metadata independent of all engine crates.",
+      });
+    }
+    if (crateName === "agyrs-app" && allWorkspaceDeps.includes(crateName)) {
+      issues.push({ rule: "APP_SELF_DEP", location: member, fix: "Remove the application self-dependency." });
+    }
     if (crateName === "agyrs-shell") {
       for (const dep of allWorkspaceDeps) {
-        if (dep !== "agyrs-win32" && dep !== "agyrs-core") {
+        if (!SHELL_DEPS.has(dep)) {
           issues.push({
             rule: "SHELL_REVERSE_DEP",
             location: `${member}/Cargo.toml depends on ${dep}`,
-            fix: "Keep agyrs-shell isolated from downstream code-engine crates and agyrs-app (only agyrs-win32 and agyrs-core are allowed).",
+            fix: "Keep agyrs-shell isolated from downstream code-engine crates and agyrs-app (allowed dependencies are agyrs-win32, agyrs-core and agyrs-build-info).",
           });
         }
       }
@@ -128,10 +141,10 @@ export function checkCrateDependencyBoundaries(members, cargoDepsByCrate) {
           });
         }
       }
-    } else if (!WINDOWS_ONLY_CRATES.has(crateName)) {
+    } else if (crateName !== BUILD_INFO && !WINDOWS_ONLY_CRATES.has(crateName)) {
       issues.push({
         rule: "UNCLASSIFIED_WORKSPACE_CRATE",
-        location: `${member}/Cargo.toml is not registered in CODE_ENGINE_CRATES or WINDOWS_ONLY_CRATES`,
+        location: `${member}/Cargo.toml is missing a workspace dependency policy`,
         fix: "Classify the crate in scripts/hygiene/rust.mjs so reverse-dependency boundaries stay enforced.",
       });
     }
@@ -325,8 +338,40 @@ export function checkWin32LintsLockstep(rootCargoText, win32CargoText) {
 export function findProdUnwraps(prodEntries) {
   return prodEntries.filter(({ codeLine }) => /\.\s*unwrap\s*\(\s*\)/.test(codeLine));
 }
+
+// Check all Rust tokens, including test-only items and build scripts. The cached
+// lexer masks comments and literals while preserving diagnostic line numbers.
+export function checkNativeBoundaries(rel, stripped) {
+  const issues = [];
+  const ffi = "crates/agyrs-win32/src/win32/";
+  const check = (pattern, rule, fix) => {
+    const hit = pattern.exec(stripped);
+    if (hit) issues.push({ rule, location: `${rel}:${lineIndexAt(stripped, hit.index) + 1}`, fix });
+  };
+  if (!rel.startsWith(ffi)) {
+    check(/\bunsafe\b/, "UNSAFE_OUTSIDE_WIN32", "Keep unsafe code inside agyrs-win32/src/win32/.");
+  }
+  if (rel !== ffi + "console_break.rs") {
+    check(/\b(?:FreeConsole|AttachConsole)\b/, "CONSOLE_SWITCH", "Keep console switching in console_break.rs.");
+  }
+  return issues;
+}
 export function checkCratesAndRustHygiene(members, rootCargoText) {
   addIssues(checkCrateDependencyBoundaries(members, loadCargoMetadataDeps(ROOT)));
+  const expected = new Set([...CODE_ENGINE_CRATES, ...WINDOWS_ONLY_CRATES, BUILD_INFO]);
+  for (const member of members) expected.delete(path.basename(member));
+  for (const name of expected) {
+    addError("MISSING_WORKSPACE_CRATE", name, "Register the crate in Cargo.toml workspace members.");
+  }
+  const crates = path.join(ROOT, "crates");
+  for (const file of walkFiles(crates, (_, name) => name.endsWith(".rs"))) {
+    const { rel, stripped } = getRsFile(file);
+    addIssues(checkNativeBoundaries(rel, stripped));
+  }
+  for (const file of walkFiles(crates, (_, name) => name === "Cargo.toml")) {
+    const rel = path.relative(ROOT, path.dirname(file)).split(path.sep).join("/");
+    if (!members.includes(rel)) addError("UNCLASSIFIED_WORKSPACE_CRATE", rel, "Register the crate in the workspace.");
+  }
   const win32CargoPath = path.join(ROOT, "crates", "agyrs-win32", "Cargo.toml");
   if (fs.existsSync(win32CargoPath)) {
     addIssues(checkWin32LintsLockstep(rootCargoText, readUtf8(win32CargoPath)));
@@ -373,17 +418,25 @@ export function checkCratesAndRustHygiene(members, rootCargoText) {
         );
       }
 
+      const cfgHead = /#\s*(!?)\s*\[\s*cfg(?:_attr)?\s*\(|\bcfg\s*!\s*\(/g;
+      for (const hit of findBalancedAttrs(prodCodeJoined, cfgHead)) {
+        if (!/\b(?:windows|unix|target_os|target_family)\b/.test(hit.args)) continue;
+        // Keep the application entry point's explicit rejection of unsupported targets.
+        if (rel === "crates/agyrs-app/src/main.rs" &&
+            /^#\s*\[\s*cfg\s*\(\s*not\s*\(\s*windows\s*\)\s*\)\s*\]\s*compile_error\s*!/.test(prodCodeJoined.slice(hit.index))) {
+          continue;
+        }
+        const { lineNo, rawLine } = prodEntries[lineIndexAt(prodCodeJoined, hit.index)];
+        addError(
+          "WINDOWS_ONLY_CFG",
+          `${rel}:${lineNo}: ${rawLine.trim()}`,
+          "agyrs only supports Windows. Keep the Windows implementation unconditional and remove other platform branches."
+        );
+      }
+
       for (const { lineNo, rawLine, codeLine } of prodEntries) {
         const trimmedCode = codeLine.trim();
         if (!trimmedCode) continue;
-
-        if (/\bcfg\s*\(\s*unix\s*\)|\btarget_os\s*=\s*"(?:linux|macos)"/.test(trimmedCode)) {
-          addError(
-            "WINDOWS_ONLY_CFG",
-            `${rel}:${lineNo}: ${rawLine.trim()}`,
-            "agyrs is Windows-only; remove Linux/macOS/Unix conditional compilation branches from production code."
-          );
-        }
 
         if (/\bpub\s+use\s+[^;]*::\*/.test(trimmedCode)) {
           addError(

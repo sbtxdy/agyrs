@@ -168,11 +168,7 @@ fn try_walk_dir_from_workspace(
         })
     })?;
     let dir_rel = rel_posix_under(repo.root(), canon_dir)?;
-    let same_rel = if cfg!(windows) {
-        lex_rel.eq_ignore_ascii_case(&dir_rel)
-    } else {
-        lex_rel == dir_rel
-    };
+    let same_rel = lex_rel.eq_ignore_ascii_case(&dir_rel);
     if !same_rel {
         return None;
     }
@@ -251,11 +247,7 @@ fn try_walk_dir_from_workspace(
             f.abs_path.clone()
         } else {
             let clean_dir = strip_windows_verbatim(dir_abs.to_path_buf());
-            let joined = if cfg!(windows) {
-                clean_dir.join(rel_under_dir.replace('/', "\\"))
-            } else {
-                clean_dir.join(rel_under_dir)
-            };
+            let joined = clean_dir.join(rel_under_dir.replace('/', "\\"));
             strip_windows_verbatim_if_short(to_windows_io_path(&joined).into_owned())
         };
         files.push(WalkedOutlineFile {
@@ -704,7 +696,7 @@ pub(crate) fn expand_outline_paths_with_caps_and_engine(
     out
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod junction_subdir_tests {
     use super::try_walk_dir_from_workspace;
     use crate::TreeSitterAstAnalyzer;

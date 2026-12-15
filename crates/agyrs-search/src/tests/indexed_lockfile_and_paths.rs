@@ -745,52 +745,50 @@ async fn checked_path_rejects_drive_relative_and_control_char_paths() {
         ctrl_out.text
     );
 
-    if cfg!(windows) {
-        for bad in ["C:foo", "\\foo", "/foo/bar"] {
-            let bad_path = run_batch_search(
-                json!({
-                    "queries": [
-                        { "type": "text", "pattern": "OK", "path": bad }
-                    ]
-                }),
-                &ws.root,
-                ToolRuntimeConfig::default(),
-                Arc::clone(&analyzer),
-            )
-            .await;
-            assert!(
-                bad_path.is_error,
-                "expected query.path drive-relative rejection for {bad}:\n{}",
-                bad_path.text
-            );
-            assert!(
-                bad_path.text.contains("Windows drive-relative path"),
-                "unexpected query.path error for {bad}:\n{}",
-                bad_path.text
-            );
+    for bad in ["C:foo", "\\foo", "/foo/bar"] {
+        let bad_path = run_batch_search(
+            json!({
+                "queries": [
+                    { "type": "text", "pattern": "OK", "path": bad }
+                ]
+            }),
+            &ws.root,
+            ToolRuntimeConfig::default(),
+            Arc::clone(&analyzer),
+        )
+        .await;
+        assert!(
+            bad_path.is_error,
+            "expected query.path drive-relative rejection for {bad}:\n{}",
+            bad_path.text
+        );
+        assert!(
+            bad_path.text.contains("Windows drive-relative path"),
+            "unexpected query.path error for {bad}:\n{}",
+            bad_path.text
+        );
 
-            let bad_cwd = run_batch_search(
-                json!({
-                    "queries": [
-                        { "type": "text", "pattern": "OK" }
-                    ]
-                }),
-                Path::new(bad),
-                ToolRuntimeConfig::default(),
-                Arc::clone(&analyzer),
-            )
-            .await;
-            assert!(
-                bad_cwd.is_error,
-                "expected cwd drive-relative rejection for {bad}:\n{}",
-                bad_cwd.text
-            );
-            assert!(
-                bad_cwd.text.contains("Windows drive-relative path"),
-                "unexpected cwd error for {bad}:\n{}",
-                bad_cwd.text
-            );
-        }
+        let bad_cwd = run_batch_search(
+            json!({
+                "queries": [
+                    { "type": "text", "pattern": "OK" }
+                ]
+            }),
+            Path::new(bad),
+            ToolRuntimeConfig::default(),
+            Arc::clone(&analyzer),
+        )
+        .await;
+        assert!(
+            bad_cwd.is_error,
+            "expected cwd drive-relative rejection for {bad}:\n{}",
+            bad_cwd.text
+        );
+        assert!(
+            bad_cwd.text.contains("Windows drive-relative path"),
+            "unexpected cwd error for {bad}:\n{}",
+            bad_cwd.text
+        );
     }
 }
 
@@ -1720,7 +1718,6 @@ async fn filtered_cold_batch_loads_only_its_subtrees_and_types_then_extends_cove
     );
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn windows_hot_index_aligns_mismatched_sub_prefix_casing_and_keeps_search_scopes_consistent()
 {

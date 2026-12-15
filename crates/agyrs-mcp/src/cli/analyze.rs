@@ -16,12 +16,194 @@ use super::pack::PackFlags;
 use super::refs::RefsFlags;
 use super::repo_map::RepoMapFlags;
 use super::semantic_refs::SemanticRefsFlags;
+use crate::lsp_tools::DEFAULT_LSP_RESULTS;
 use crate::tools::ANALYZE_ACTIONS;
-use agyrs_analyze::run_analyze;
+use agyrs_analyze::{DEFAULT_REFS_RESULTS, MAX_REFS_RESULTS, MIN_REFS_RESULTS, run_analyze};
 use agyrs_outline::TreeSitterAstAnalyzer;
 use clap::{FromArgMatches, Parser};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
+
+const ACTION_FLAGS: &[(&str, &str)] = &[
+    (
+        "query",
+        "--query <TEXT>           Task keywords, omit query and symbol for module map",
+    ),
+    (
+        "since_rev",
+        "--since-rev <REV>        Show changed task_context sections since view_rev",
+    ),
+    (
+        "paths",
+        "-p, --path <PATH>        Target file or directory scope (repeatable; or positional [PATHS...])",
+    ),
+    (
+        "language",
+        "--language <LANG>        LSP language for project discovery",
+    ),
+    ("line", "--line <N>               1-based line number"),
+    (
+        "character",
+        "--character <N>          0-based UTF-16 character column",
+    ),
+    (
+        "include_declaration",
+        "--include-declaration[=bool] Include declaration (default: true)",
+    ),
+    (
+        "severity",
+        "--severity <LEVEL>       Min diagnostic severity: error|warning|info|hint",
+    ),
+    ("base", "--base <REF>             Git ref or range"),
+    (
+        "staged",
+        "--staged, --cached       Inspect staged index changes",
+    ),
+    (
+        "with_callers",
+        "--with-callers[=bool]    Include cross-file callers",
+    ),
+    (
+        "with_callers",
+        "--no-callers             Skip cross-file caller scan",
+    ),
+    (
+        "with_tests",
+        "--with-tests[=bool]      Suggest affected tests",
+    ),
+    (
+        "history_impact",
+        "--history-impact[=bool]   Include recent co-changed tests",
+    ),
+    (
+        "max_callers_per_symbol",
+        "--max-callers <N>        Max callers per impacted symbol (1..=30, default: 8)",
+    ),
+    (
+        "direction",
+        "-d, --direction <DIR>    both (default) | deps | rdeps",
+    ),
+    (
+        "depth",
+        "--depth <N>              Dependency expansion hops (1..=5, default: 1)",
+    ),
+    (
+        "detect_cycles",
+        "--cycles[=bool]          Run Tarjan SCC cycle detection",
+    ),
+    (
+        "detect_cycles",
+        "--no-cycles              Disable cycle detection",
+    ),
+    (
+        "include_external",
+        "--external[=bool]        Include external package imports",
+    ),
+    (
+        "exclude_tests",
+        "--exclude-tests[=bool]   Skip conventional test files",
+    ),
+    (
+        "symbol",
+        "--symbol <SYMBOL>        Target symbol or qualified method",
+    ),
+    ("def_file", "--def-file <FILE>        Pin a definition"),
+    (
+        "include_imports",
+        "--imports[=bool]         Include import lines",
+    ),
+    (
+        "include_imports",
+        "--no-imports             Hide import-only lines",
+    ),
+    (
+        "focus",
+        "--focus <PATH>           PageRank seed file or directory (repeatable)",
+    ),
+    ("diff", "--diff[=bool]            Seed from git diff"),
+    ("mode", "-m, --mode <MODE>        auto | signatures | names"),
+    (
+        "max_files",
+        "--max-files <N>          Max files to render (1..=200)",
+    ),
+    (
+        "exported_only",
+        "--exported-only[=bool]   Prefer exported symbols only",
+    ),
+    (
+        "exported_only",
+        "--all-symbols            Include non-exported symbols",
+    ),
+    (
+        "include",
+        "--include <GLOB>         Include glob filter (repeatable)",
+    ),
+    (
+        "exclude",
+        "--exclude <GLOB>         Exclude glob filter (repeatable)",
+    ),
+    (
+        "from_deps",
+        "--from-deps[=<N>]        Expand dependency closure by N hops (1..=5, pack_context)",
+    ),
+    (
+        "include_rdeps",
+        "--include-rdeps[=bool]   Also expand reverse dependents",
+    ),
+    (
+        "compress",
+        "--compress <MODE>        none | deps | skeleton",
+    ),
+    (
+        "line_numbers",
+        "--line-numbers[=bool]    Prefix packed lines with numbers",
+    ),
+    ("line_numbers", "--no-line-numbers        Omit line numbers"),
+];
+
+pub(super) fn help_text(action: Option<&str>) -> String {
+    let fields = action.and_then(agyrs_analyze::arguments::fields);
+    let mut text = match action {
+        Some(name) => {
+            let usage = match name {
+                "dep_graph" => " <PATHS...>",
+                "task_context" => " [--query TEXT | --symbol NAME [--def-file FILE]]",
+                "lsp_status" => " [--path FILE]",
+                "symbol_refs" => " --symbol NAME [PATHS...]",
+                _ => " [PATHS...]",
+            };
+            format!("Usage: agyrs analyze {name}{usage} [OPTIONS]\n")
+        }
+        None => format!(
+            "Usage: agyrs analyze --action <ACTION> [OPTIONS] [PATHS...]\n  agyrs analyze <ACTION> --help\n  agyrs analyze --json-stdin|--json-file <FILE> [OPTIONS]\n\nUnified static code and LSP analysis:\n  {}\n",
+            ANALYZE_ACTIONS.join(" | ")
+        ),
+    };
+    text.push_str(
+        "\nOptions:\n  --action <ACTION>        Analysis action (or first positional argument)\n",
+    );
+    if fields.is_none_or(|keys| keys.contains(&"max_results")) {
+        let defaults = match action {
+            Some("symbol_refs") => format!("default: {DEFAULT_REFS_RESULTS}"),
+            Some(_) => format!("default: {DEFAULT_LSP_RESULTS}"),
+            None => format!(
+                "symbol_refs: {DEFAULT_REFS_RESULTS}, semantic_refs/diagnostics: {DEFAULT_LSP_RESULTS}"
+            ),
+        };
+        text.push_str(&format!("  --max-results <N>        Max hits ({MIN_REFS_RESULTS}..={MAX_REFS_RESULTS}, {defaults})\n"));
+    }
+    for &(field, line) in ACTION_FLAGS {
+        if field == "paths" && action == Some("lsp_status") {
+            text.push_str("  -p, --path <FILE>        Resolve one nested project for the read-only snapshot\n");
+        } else if fields.is_none_or(|keys| keys.contains(&field)) {
+            text.push_str("  ");
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    text.push_str("  --cwd <DIR>              Repository root (default: current dir)\n  --max-chars <N>          Character budget within max-bytes\n  --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n  --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n  --json-file <FILE>       Read JSON payload ({action,...}) from file\n  --json-stdin             Read JSON payload from stdin\n  --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n  -h, --help               Show this help");
+    text
+}
 
 fn parse_action_flag(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -29,14 +211,19 @@ fn parse_action_flag(raw: &str) -> Result<String, String> {
         Ok(trimmed.to_owned())
     } else {
         Err(format!(
-            "invalid action '{trimmed}' for `analyze` (supported: {}).",
+            "invalid action '{trimmed}' for `analyze` (allowed: [{}]).",
             ANALYZE_ACTIONS.join(", ")
         ))
     }
 }
 
 #[derive(Debug, Parser)]
+#[command(disable_help_flag = true)]
 struct AnalyzeCliArgs {
+    #[arg(short, long)]
+    help: bool,
+    #[arg(long, alias = "lang")]
+    language: Option<String>,
     #[arg(long, value_parser = parse_action_flag)]
     action: Option<String>,
     #[arg(long)]
@@ -79,6 +266,7 @@ struct AnalyzeCliArgs {
 }
 
 struct ParsedAnalyzeCli {
+    help: bool,
     action: Option<String>,
     paths: Vec<String>,
     overrides: Map<String, Value>,
@@ -106,6 +294,7 @@ fn parse_analyze_cli(args: &[String]) -> Result<Option<ParsedAnalyzeCli>, CliOut
     }
 
     let mut overrides = Map::new();
+    insert_opt(&mut overrides, "language", cli.language);
     insert_opt(&mut overrides, "query", cli.query);
     insert_opt(&mut overrides, "since_rev", cli.since_rev);
     insert_opt(&mut overrides, "history_impact", cli.history_impact);
@@ -128,6 +317,7 @@ fn parse_analyze_cli(args: &[String]) -> Result<Option<ParsedAnalyzeCli>, CliOut
     cli.semantic_refs.insert_into_payload(&mut overrides);
 
     Ok(Some(ParsedAnalyzeCli {
+        help: cli.help,
         action,
         paths,
         overrides,
@@ -140,6 +330,7 @@ pub(super) async fn run_analyze_cli(
     stdin_override: Option<&str>,
 ) -> Result<CliOutcome, CliOutcome> {
     let Some(ParsedAnalyzeCli {
+        help,
         mut action,
         paths,
         overrides,
@@ -151,6 +342,9 @@ pub(super) async fn run_analyze_cli(
         ));
     };
 
+    if help {
+        return Ok(CliOutcome::ok(help_text(action.as_deref())));
+    }
     let has_pos = action.is_some() || !paths.is_empty();
     let (mut payload, json_cwd) = if common.wants_json(has_pos, stdin_override) {
         if !paths.is_empty() {
@@ -179,14 +373,26 @@ pub(super) async fn run_analyze_cli(
     };
 
     insert_opt(&mut payload, "action", action);
-    if !paths.is_empty() {
+    if payload.get("action").and_then(Value::as_str) == Some("lsp_status") {
+        match paths.as_slice() {
+            [] => {}
+            [path] => {
+                payload.insert("path".to_owned(), json!(path));
+            }
+            _ => {
+                return Err(CliOutcome::usage_err(
+                    "Error: lsp_status accepts at most one path.",
+                ));
+            }
+        }
+    } else if !paths.is_empty() {
         payload.insert("paths".to_string(), json!(paths));
     }
     payload.extend(overrides);
 
     let cfg = if matches!(
         payload.get("action").and_then(Value::as_str),
-        Some("semantic_refs" | "diagnostics")
+        Some("semantic_refs" | "diagnostics" | "lsp_status")
     ) {
         common.lsp_runtime_config(&mut payload)?
     } else {
@@ -219,6 +425,9 @@ pub(super) async fn run_analyze_cli(
             agyrs_lsp::LspManager::global().shutdown_all().await;
             res
         }
+        "lsp_status" => {
+            crate::lsp_tools::run_analyze_lsp_status(Value::Object(payload), &cwd, cfg, &[]).await
+        }
         _ => run_analyze(Value::Object(payload), &cwd, cfg, analyzer).await,
     };
     Ok(CliOutcome::from_tool_output(out))
@@ -230,6 +439,72 @@ mod tests {
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn scoped_analyze_help_respects_actions_without_reading_input() {
+        assert_eq!(
+            agyrs_analyze::arguments::action_names().collect::<Vec<_>>(),
+            ANALYZE_ACTIONS.as_slice()
+        );
+        for (action, included, excluded) in [
+            ("dep_graph", "--cycles", "--query"),
+            ("symbol_refs", "--imports", "--severity"),
+            ("pack_context", "--compress", "--language"),
+            ("task_context", "--since-rev", "--path"),
+            ("lsp_status", "--language", "--symbol"),
+        ] {
+            for args in [
+                vec_s(&[action, "--help"]),
+                vec_s(&["--action", action, "-h", "--json-stdin"]),
+            ] {
+                let out = run_analyze_cli(&args, Some("bad JSON")).await.unwrap();
+                assert_eq!(out.exit_code, 0);
+                assert!(
+                    out.stdout
+                        .starts_with(&format!("Usage: agyrs analyze {action} "))
+                );
+                assert!(
+                    out.stdout.contains(included) && !out.stdout.contains(excluded),
+                    "{}",
+                    out.stdout
+                );
+            }
+        }
+        assert!(
+            run_analyze_cli(&vec_s(&["bad_action", "--help"]), None)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn analyze_status_accepts_one_path_and_reports_cross_action_errors() {
+        let root = std::env::temp_dir();
+        let cwd = root.to_string_lossy();
+        let output = run_analyze_cli(
+            &vec_s(&["lsp_status", "--cwd", &cwd, "--path", "file.rs", "--no-ipc"]),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(output.exit_code, 0, "{}", output.stderr);
+        assert!(output.stdout.starts_with("LSP proxy:"));
+        let invalid = run_analyze_cli(&vec_s(&["lsp_status", "a.rs", "b.rs"]), None)
+            .await
+            .unwrap_err();
+        assert_eq!(invalid.exit_code, 2);
+        let wrong = run_analyze_cli(
+            &vec_s(&["diagnostics", "--query", "name", "--no-ipc"]),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            wrong.stderr.contains("allowed: [") && wrong.stderr.contains("task_context"),
+            "{}",
+            wrong.stderr
+        );
     }
 
     #[tokio::test]

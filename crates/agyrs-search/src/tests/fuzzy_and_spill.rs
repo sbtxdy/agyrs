@@ -659,7 +659,6 @@ async fn fuzzy_leading_single_slash_anchors_root_top_level_cold_and_hot() {
     );
 }
 
-#[cfg(windows)]
 #[test]
 fn indexed_fuzzy_direct_call_aligns_windows_mismatched_subdir_casing() {
     static WIN_FUZZY_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();

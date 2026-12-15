@@ -21,7 +21,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs hook-post-tool                                     PostToolUse cache-invalidation, checkpoint & notice hook (JSON stdin)\n\
            agyrs hook-pre-invocation                                PreInvocation notice & git-drift hook (JSON stdin)\n\
            agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing\n\
-           agyrs analyze [OPTIONS] [ACTION] [PATHS...]              Unified 9-action AST/LSP analysis\n\
+           agyrs analyze [OPTIONS] [ACTION] [PATHS...]              Unified AST/LSP analysis\n\
            agyrs search [OPTIONS] [PATTERN]                         In-process text, path, Git and AST search\n\
            agyrs checkpoint [OPTIONS] <ACTION>                      Inspect or undo session edits\n\
            agyrs changes [OPTIONS]                                  Read changes without running verification\n\
@@ -47,7 +47,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs doctor | port-listeners | file-locks               Read-only Windows host diagnostics (--json)\n\
            agyrs audit [OPTIONS]                                    Query or inspect local execution audit logs\n\
            agyrs reload [OPTIONS]                                   Hot-reload an active --hot-reload MCP supervisor\n\
-           agyrs schema [TOOL|--skills] [--host HOST] [--pretty]    Print MCP tool schemas or rendered skills\n\
+           agyrs schema [TOOL|--skills|--manifest] [--host HOST] [--pretty]    Print tool schemas, metadata or skills\n\
            agyrs --build-info                                       Print compile-time build provenance JSON\n\
            agyrs help [SUBCOMMAND]                                  Show help for a subcommand\n\
          \n\
@@ -142,62 +142,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Options:\n\
                -h, --help               Show this help",
         ),
-        "analyze" => Some(ANALYZE_HELP.get_or_init(|| {
-            "Usage: agyrs analyze --action <ACTION> [OPTIONS] [PATHS...]\n\
-                    agyrs analyze --json-stdin|--json-file <FILE> [OPTIONS]\n\
-             \n\
-             Unified static code and LSP analysis:\n\
-               <ACTIONS>\n\
-             \n\
-             Options:\n\
-               --action <ACTION>        Analysis action (or pass as first positional argument)\n\
-               --query <TEXT>           Task keywords (task_context); omit query and symbol for module map\n\
-               --since-rev <REV>        Show changed task_context sections since view_rev\n\
-               -p, --path <PATH>        Target file or directory scope (repeatable; or positional [PATHS...])\n\
-               --line <N>               1-based line number (semantic_refs)\n\
-               --character <N>          0-based UTF-16 character column (semantic_refs)\n\
-               --include-declaration[=bool] Include declaration in semantic_refs (default: true)\n\
-               --severity <LEVEL>       Min diagnostic severity: error|warning|info|hint (diagnostics)\n\
-               --base <REF>             Git ref or range (diff_impact/affected_tests/repo_map/pack_context)\n\
-               --staged, --cached       Inspect staged index changes\n\
-               --with-callers[=bool]    Include cross-file caller blast radius (diff_impact)\n\
-               --no-callers             Skip cross-file caller scan\n\
-               --with-tests[=bool]      Suggest affected tests (diff_impact)\n\
-               --history-impact[=bool]   Include recent co-changed tests (affected_tests)\n\
-               --max-callers <N>        Max callers per impacted symbol (1..=30, default: 8)\n\
-               -d, --direction <DIR>    both (default) | deps | rdeps (dep_graph)\n\
-               --depth <N>              Dependency expansion hops (1..=5, default: 1)\n\
-               --cycles[=bool]          Run Tarjan SCC cycle detection (dep_graph)\n\
-               --no-cycles              Disable cycle detection\n\
-               --external[=bool]        Include external package imports (dep_graph)\n\
-               --exclude-tests[=bool]   Skip conventional test files\n\
-               --symbol <SYMBOL>        Pre-edit impact (task_context) or target (symbol_refs/semantic_refs)\n\
-               --def-file <FILE>        Pin a definition (task_context/symbol_refs)\n\
-               --imports[=bool]         Include import lines (symbol_refs)\n\
-               --no-imports             Hide import-only lines\n\
-               --max-results <N>        Max hits (1..=200; symbol_refs: 40, semantic_refs/diagnostics: 60)\n\
-               --focus <PATH>           PageRank seed file or directory (repeatable; repo_map)\n\
-               --diff[=bool]            Seed from git diff (repo_map/pack_context)\n\
-               -m, --mode <MODE>        auto | signatures | names (repo_map)\n\
-               --max-files <N>          Max files to render (1..=200)\n\
-               --exported-only[=bool]   Prefer exported symbols only (repo_map)\n\
-               --all-symbols            Include non-exported symbols\n\
-               --include <GLOB>         Include glob filter (repeatable; pack_context)\n\
-               --exclude <GLOB>         Exclude glob filter (repeatable; pack_context)\n\
-               --from-deps[=<N>]        Expand dependency closure by N hops (1..=5, pack_context)\n\
-               --include-rdeps[=bool]   Also expand reverse dependents (pack_context)\n\
-               --compress <MODE>        none | deps | skeleton (pack_context)\n\
-               --line-numbers[=bool]    Prefix packed lines with numbers (pack_context)\n\
-               --no-line-numbers        Omit line numbers\n\
-               --cwd <DIR>              Repository root (default: current dir)\n\
-               --max-chars <N>          Character budget within max-bytes\n\
-               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
-               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
-               --json-file <FILE>       Read JSON payload ({action,...}) from file\n\
-               --json-stdin             Read JSON payload from stdin\n\
-               --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
-               -h, --help               Show this help".replace("<ACTIONS>", &crate::tools::ANALYZE_ACTIONS.join(" | "))
-        })),
+        "analyze" => Some(ANALYZE_HELP.get_or_init(|| super::analyze::help_text(None))),
         "snapshot" => Some(
             "Usage: agyrs snapshot [DIR] [OPTIONS]\n\
              \n\
@@ -215,7 +160,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                     agyrs outline --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
              Extracts symbol/section outlines for 1..=40 file or directory paths (dirs auto-expand up to 200 files;\n\
-             19 Tree-sitter + 14 lightweight formats, including PowerShell .ps1 and .psm1).\n\
+             19 Tree-sitter + 16 lightweight formats, including PowerShell .ps1, .psm1 and .psd1).\n\
              \n\
              Options:\n\
                --cwd <DIR>              Base directory for relative paths (default: current dir)\n\
@@ -241,7 +186,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              --target LABEL           Checkpoint label, transaction ID, last or initial (default)\n\
              --result-offset N        Next row from cursor.arguments\n\
              --expected-rev REV       Evidence revision from the same cursor\n\
-             --resume                 Brief handoff with a full-detail cursor\n\
+             --resume                 Brief handoff with read coverage and a full-detail cursor\n\
+             --read-coverage          Include source ranges read, unread or changed\n\
              --session-id ID          Optional checkpoint session scope ID\n\
              --cwd DIR                Workspace root (default: current dir)\n\
              --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
@@ -405,7 +351,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --replacement <TEXT>     Replacement text (use --replacement= for empty)\n\
                --cwd <DIR>              Override workspace root (default: JSON cwd or current dir)\n\
                --dry-run                Validate and plan without modifying disk\n\
-               --plan-id <ID>           Commit the same atomic edits/options using the dry-run digest\n\
+               --plan-id <ID>           Bind to dry run. Same resident session may omit cached edits for 5 min\n\
                --preview-format         With --dry-run --format, execute formatter to bind final bytes\n\
                --auto-mark              Mark first-write before the first resident write in this session\n\
                --best-effort            Commit valid files even if others fail\n\
@@ -590,7 +536,10 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --new-name <NAME>        Replacement identifier (<NEW_NAME>)\n\
                --dry-run                Preview planned rename edits without modifying files\n\
                --show-diff              Include unified diff preview\n\
-               --strict-rev             Enforce strict CAS revision checking\n\
+               --strict-rev[=bool]      Enforce strict CAS revision checking (default true)\n\
+               --auto-mark              Mark first-write before committing the rename\n\
+               --plan-id <ID>           Bind this rename to the preview digest\n\
+               --rollback-on-verify-fail Undo the rename on synchronous verification failure\n\
                --syntax-check <MODE>    off | warn (default) | strict\n\
                --verify <CMD>           Run post-commit verify command\n\
                --verify-cwd <DIR>       Working directory for --verify\n\
@@ -688,14 +637,14 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help",
         ),
         "schema" => Some(
-            "Usage: agyrs schema [TOOL|--skills] [--host HOST] [--pretty[=true|false]]\n\
+            "Usage: agyrs schema [TOOL|--skills|--manifest] [--host HOST] [--pretty[=true|false]]\n\
              \n\
              Prints single-source MCP tool JSON schemas without starting Tokio.\n\
              Accepts a bare or host-qualified MCP name (agyrs_agyrs_batch_search, mcp__agyrs__inspect) or a CLI subcommand (search).\n\
              With no [TOOL], prints {\"tools\":[...]} for all enabled tools in registration order.\n\
              \n\
              Options:\n\
-               --skills                 Print skill source hashes and capability-scoped text instead of tools\n\
+               --skills/--manifest       Print skill content or compiled registry metadata as JSON\n\
                --host <HOST>            Preview codex, antigravity or generic. A mcp__agyrs__ name implies codex unless overridden.\n\
                --pretty[=true|false]    Pretty-print indented JSON (default: compact single-line JSON)\n\
                -h, --help               Show this help\n\

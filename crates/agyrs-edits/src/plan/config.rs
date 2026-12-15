@@ -23,9 +23,25 @@ fn array_index(key: &str) -> Result<usize, &'static str> {
     key.parse().map_err(|_| invalid)
 }
 
+fn allows_json_comments(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    name.starts_with("tsconfig")
+        || name.starts_with("jsconfig")
+        || name == "biome.json"
+        || path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|dir| dir.to_str())
+            .is_some_and(|dir| dir.eq_ignore_ascii_case(".vscode"))
+}
+
 impl<'a> Document<'a> {
-    pub(super) fn parse(path: &str, source: &'a str) -> Result<Self, String> {
-        let extension = Path::new(path)
+    pub(super) fn parse(path: &Path, source: &'a str) -> Result<Self, String> {
+        let extension = path
             .extension()
             .and_then(|v| v.to_str())
             .unwrap_or_default()
@@ -35,7 +51,7 @@ impl<'a> Document<'a> {
                 .map(Self::Toml)
                 .map_err(|err| format!("invalid TOML: {}", err.message())),
             "json" | "jsonc" => {
-                let comments = extension == "jsonc";
+                let comments = extension == "jsonc" || allows_json_comments(path);
                 let options = ParseOptions {
                     allow_comments: comments,
                     allow_trailing_commas: comments,

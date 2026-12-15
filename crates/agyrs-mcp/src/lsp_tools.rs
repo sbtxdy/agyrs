@@ -1,10 +1,12 @@
 //! Lazy LSP-backed semantic tools (`rename_symbol`, `diagnostics`, `semantic_refs`, `lsp_status`)
 //! with Tree-sitter fallbacks and CAS-atomic write execution via `EditServices`.
 
+mod analyze;
 mod args;
 mod hook;
 mod refs;
 
+pub(crate) use analyze::run_analyze_lsp_status;
 pub(crate) use args::{
     check_range, deserialize_lsp_args, deserialize_null_default_bool,
     deserialize_trimmed_opt_string, trim_opt_str,
@@ -15,7 +17,7 @@ use crate::lsp_pos::resolve_pos0;
 use crate::roots::{canonical_paths_eq, sibling_workspace_roots};
 use agyrs_analyze::SymbolRefsRequest;
 use agyrs_core::args::parse_maybe_json_array;
-use agyrs_core::budget::truncate_with_char_notice;
+use agyrs_core::budget::{enforce_char_and_byte_budget, truncate_with_char_notice};
 use agyrs_core::encoding::{
     BoundedTextReadWithMeta, RequestedEncoding, read_text_file_bounded_auto_gb_with_meta,
 };
@@ -295,6 +297,7 @@ fn parse_diagnostics_args(
     args: Value,
     inline_max_bytes: usize,
 ) -> Result<ParsedDiagnosticsArgs, ToolOutput> {
+    analyze::validate_if_analyze(&args, "diagnostics")?;
     let raw: DiagnosticsArgs = deserialize_lsp_args(args, "diagnostics")?;
     let paths = collect_diag_paths(raw.path, raw.file, raw.paths).map_err(ToolOutput::err)?;
     let min_sev = parse_severity_filter(raw.severity.as_deref()).map_err(ToolOutput::err)?;
@@ -679,6 +682,7 @@ fn parse_semantic_refs_args(
     args: Value,
     inline_max_bytes: usize,
 ) -> Result<SemanticRefsArgs, ToolOutput> {
+    analyze::validate_if_analyze(&args, "semantic_refs")?;
     let raw: SemanticRefsArgs = deserialize_lsp_args(args, "semantic_refs")?;
     check_range(raw.line, "line", 1, usize::MAX).map_err(ToolOutput::err)?;
     check_range(raw.max_results, "max_results", 1, MAX_RESULTS_CEILING).map_err(ToolOutput::err)?;
@@ -817,19 +821,21 @@ struct LspStatusArgs {
     path: Option<String>,
 }
 
-pub async fn run_lsp_status_tool(args: Value, cwd: &Path) -> ToolOutput {
-    run_lsp_status_tool_with_roots(args, cwd, &[], None).await
+pub async fn run_lsp_status_tool(args: Value, cwd: &Path, inline_max_bytes: usize) -> ToolOutput {
+    run_lsp_status_tool_with_roots(args, cwd, inline_max_bytes, &[], None).await
 }
 
 pub(crate) async fn run_lsp_status_tool_with_roots(
     args: Value,
     cwd: &Path,
+    inline_max_bytes: usize,
     client_workspace_roots: &[PathBuf],
     sessions: Option<&agyrs_edits::WorkspaceSessions>,
 ) -> ToolOutput {
     match run_lsp_status_inner(
         args,
         cwd,
+        inline_max_bytes,
         client_workspace_roots,
         LspManager::global(),
         sessions,
@@ -843,6 +849,7 @@ pub(crate) async fn run_lsp_status_tool_with_roots(
 async fn run_lsp_status_inner(
     args: Value,
     cwd: &Path,
+    inline_max_bytes: usize,
     client_workspace_roots: &[PathBuf],
     mgr: &LspManager,
     sessions: Option<&agyrs_edits::WorkspaceSessions>,
@@ -915,7 +922,13 @@ async fn run_lsp_status_inner(
             roots.push(project_root);
         }
     }
-    let snap = mgr.status_snapshot(&roots);
+    let mut snap = mgr.status_snapshot(&roots);
+    if action == "status"
+        && parsed.language.is_some()
+        && let Some(filter_lang) = lang
+    {
+        snap.servers.retain(|srv| srv.language == filter_lang);
+    }
     let mut lines = vec![format!(
         "LSP proxy: disabled={} max_servers={} idle_timeout={}s servers={}",
         snap.disabled,
@@ -939,8 +952,10 @@ async fn run_lsp_status_inner(
                 .map_or_else(String::new, |e| format!(" err={e}"))
         ));
     }
+    let text = lines.join("\n");
+    let text = enforce_char_and_byte_budget(&text, inline_max_bytes, inline_max_bytes);
     Ok(ToolOutput {
-        text: lines.join("\n"),
+        text,
         is_error: false,
         structured_content: serde_json::to_value(&snap).ok(),
     })
@@ -1154,6 +1169,7 @@ mod tests {
         let status_out = match run_lsp_status_inner(
             json!({ "action": "status" }),
             &dir,
+            ToolRuntimeConfig::default().inline_max_bytes,
             &[],
             &disabled_mgr,
             None,
@@ -1257,6 +1273,7 @@ mod tests {
         let ok_out = match run_lsp_status_inner(
             json!({ "action": "status", "path": file_b.to_string_lossy() }),
             &root_a,
+            ToolRuntimeConfig::default().inline_max_bytes,
             &roots,
             &disabled_mgr,
             None,
@@ -1271,6 +1288,7 @@ mod tests {
         let hook_error = run_lsp_status_inner(
             json!({"action": "hook_diagnostics", "path": file_b}),
             &root_a,
+            ToolRuntimeConfig::default().inline_max_bytes,
             &roots,
             &disabled_mgr,
             None,
@@ -1282,6 +1300,7 @@ mod tests {
         let err_out = match run_lsp_status_inner(
             json!({ "action": "status", "path": ext_file.to_string_lossy() }),
             &root_a,
+            ToolRuntimeConfig::default().inline_max_bytes,
             &roots,
             &disabled_mgr,
             None,
@@ -1466,6 +1485,7 @@ process.stdin.on("data", (chunk) => {
         let out = run_lsp_status_tool(
             json!({ "action": "status", "path": "subcrate/src/lib.rs" }),
             &dir,
+            ToolRuntimeConfig::default().inline_max_bytes,
         )
         .await;
         assert!(!out.is_error, "{}", out.text);
@@ -1478,6 +1498,35 @@ process.stdin.on("data", (chunk) => {
                     .is_some_and(|p| p.ends_with("/subcrate"))
             }),
             "expected nested subcrate project_root in snapshot: {structured}"
+        );
+
+        let filtered = run_lsp_status_tool(
+            json!({ "action": "status", "language": "rust" }),
+            &dir,
+            ToolRuntimeConfig::default().inline_max_bytes,
+        )
+        .await;
+        assert!(!filtered.is_error, "{}", filtered.text);
+        let filtered_servers = filtered
+            .structured_content
+            .as_ref()
+            .and_then(|v| v["servers"].as_array())
+            .expect("filtered servers array");
+        assert!(!filtered_servers.is_empty());
+        assert!(
+            filtered_servers
+                .iter()
+                .all(|s| s["language"].as_str() == Some("rust")),
+            "expected only rust servers when language=rust: {filtered_servers:?}"
+        );
+
+        let clamped = run_lsp_status_tool(json!({ "action": "status" }), &dir, 128).await;
+        assert!(!clamped.is_error, "{}", clamped.text);
+        assert!(
+            clamped.text.len() <= 128,
+            "expected lsp_status output <= 128 bytes, got {}: {}",
+            clamped.text.len(),
+            clamped.text
         );
 
         LspManager::global().shutdown_all().await;
@@ -1497,6 +1546,7 @@ process.stdin.on("data", (chunk) => {
         let out = run_lsp_status_tool(
             json!({ "action": "warmup", "path": ext_file.to_string_lossy() }),
             &repo_a,
+            ToolRuntimeConfig::default().inline_max_bytes,
         )
         .await;
         assert!(out.is_error, "{}", out.text);

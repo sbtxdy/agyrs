@@ -266,6 +266,7 @@ async fn native_batch_handoff_binds_argv_and_resumes_mixed_dag_once() {
         return;
     };
     let svc = ExecutionService::with_config(execution_config());
+    let failure = "import sys; print('error: first failure marker', file=sys.stderr); sys.exit(7)";
     let producer = "import time,sys; time.sleep(2.5); sys.stdout.buffer.write(b'abc')";
     let reader = "import json,os,sys\n\
         data = open(os.environ['FILE_src'], 'rb').read().hex()\n\
@@ -276,6 +277,7 @@ async fn native_batch_handoff_binds_argv_and_resumes_mixed_dag_once() {
     let mut req: BatchRequest = serde_json::from_value(json!({
         "cwd":std::env::temp_dir(), "foreground_wait_ms":1500, "timeout_ms":15000,
         "commands":[
+            {"id":"failure", "program":python, "args":["-c", failure]},
             {"id":"src", "program":python, "args":["-c", producer], "raw_file":true},
             {"id":"reader", "program":python, "args":args,
              "after":["src"], "stdin":"payload"},
@@ -292,9 +294,15 @@ async fn native_batch_handoff_binds_argv_and_resumes_mixed_dag_once() {
     };
     let first = run(req.clone()).await.unwrap();
     assert_eq!(first["handed_off"], 1, "{first}");
-    assert_eq!(first["results"][1]["reason"], "waiting_upstream");
+    assert_eq!(first["results"][2]["reason"], "waiting_upstream");
     assert!(compact_wire_len(&first, false) <= COMPACT_SCREEN_BYTES);
-    let job_id = first["results"][0]["job_id"].as_str().unwrap();
+    assert_eq!(
+        first["failure_summary"][0]["diagnostic"],
+        "error: first failure marker"
+    );
+    let failure_log_id = first["results"][0]["log_id"].as_str().unwrap().to_owned();
+    assert_eq!(first["failure_summary"][0]["log_id"], failure_log_id);
+    let job_id = first["results"][1]["job_id"].as_str().unwrap();
     let job = svc.jobs().get_job(job_id).unwrap();
     assert_eq!(job.runtime, Runtime::Native);
     assert!(!job.command.contains("time.sleep"));
@@ -304,19 +312,147 @@ async fn native_batch_handoff_binds_argv_and_resumes_mixed_dag_once() {
         .await
         .unwrap();
     let mut changed = req.clone();
-    changed.commands[1].args.as_mut().unwrap().swap(2, 3);
+    changed.commands[2].args.as_mut().unwrap().swap(2, 3);
     assert!(run(changed).await.unwrap_err().contains("changed"));
     let mut changed = req.clone();
-    changed.commands[0].program = Some("other.exe".into());
+    changed.commands[1].program = Some("other.exe".into());
     assert!(run(changed).await.unwrap_err().contains("changed"));
     let resumed = run(req.clone()).await.unwrap();
     assert!(run(req).await.unwrap_err().contains("consumed"));
     svc.close().await;
-    assert_eq!(resumed["ok"], true, "{resumed}");
-    assert_eq!(resumed["results"][0]["reused"], true);
-    assert_eq!(resumed["results"][0]["prior_job_id"], job_id);
+    assert_eq!(resumed["ok"], false, "{resumed}");
+    assert_eq!(resumed["failed"], 1, "{resumed}");
+    assert_eq!(
+        resumed["failure_summary"][0]["diagnostic"],
+        "error: first failure marker"
+    );
+    assert_eq!(resumed["failure_summary"][0]["log_id"], failure_log_id);
+    assert_eq!(resumed["results"][0]["log_id"], failure_log_id);
+    assert_eq!(
+        resumed["results"][0]["verify_summary"],
+        "error: first failure marker"
+    );
+    assert_eq!(resumed["results"][1]["reused"], true);
+    assert_eq!(resumed["results"][1]["prior_job_id"], job_id);
     let result: Value =
-        serde_json::from_str(resumed["results"][2]["stdout"].as_str().unwrap()).unwrap();
+        serde_json::from_str(resumed["results"][3]["stdout"].as_str().unwrap()).unwrap();
     assert_eq!(result, json!([literals, "payload", "abc", "616263"]));
     assert!(compact_wire_len(&resumed, false) <= COMPACT_SCREEN_BYTES);
+}
+
+#[tokio::test]
+async fn expired_batch_logs_drop_handles_and_keep_failure_diagnostics() {
+    let svc = ExecutionService::with_config(execution_config());
+    let mut result = json!({
+        "results":[{"log_id":"log-expired", "read_hint":"stale"}, {"log_id":"log-evicted"}],
+        "failure_summary":[{"index":0, "log_id":"log-expired", "diagnostic":"error: first"}],
+        "success_log_summary":[{"index":1, "log_id":"log-evicted"}]
+    });
+    resume::check_log_ids(&mut result, &svc, true);
+    assert_eq!(result["results"], json!([{}, {}]));
+    assert_eq!(
+        result["failure_summary"][0],
+        json!({"index":0, "diagnostic":"error: first"})
+    );
+    assert!(result.get("success_log_summary").is_none());
+    svc.close().await;
+}
+
+#[tokio::test]
+async fn native_batch_resume_keeps_deferred_and_failed_handoff_evidence() {
+    use crate::jobs::{ReadJobRequest, read_job};
+    use crate::shared::tools::ReachableExits;
+
+    let Ok(python) =
+        crate::env::detect_python(false, Duration::from_secs(3), CancellationToken::new()).await
+    else {
+        let _ = crate::shared::require_env_test("batch failure resume: Python unavailable");
+        return;
+    };
+    let early = "import sys; print('error: early', file=sys.stderr); sys.exit(3)";
+    let late = r"import sys,time; time.sleep(2.5); sys.stderr.buffer.write('error: 首错\nerror: later\n'.encode('utf-16-le')); sys.exit(9)";
+    for (budget, log_read) in [
+        (Some(COMPACT_SCREEN_BYTES), true),
+        (None, true),
+        (Some(COMPACT_SCREEN_BYTES), false),
+    ] {
+        let svc = ExecutionService::with_config(ExecutionServiceConfig {
+            reachable_exits: Some(ReachableExits {
+                log_read,
+                ..ReachableExits::all_mcp()
+            }),
+            ..execution_config()
+        });
+        let mut req: BatchRequest = serde_json::from_value(json!({
+            "cwd":std::env::temp_dir(), "foreground_wait_ms":1500, "timeout_ms":15000,
+            "commands":[
+                {"id":"early", "program":python, "args":["-c", early]},
+                {"id":"late", "program":python, "args":["-c", late], "options":{"encoding":"utf-16le"}},
+                {"program":python, "args":["-c", "print('a' * 2400)"]},
+                {"program":python, "args":["-c", "print('b' * 2400)"]},
+                {"program":python, "args":["-c", "print('done')"], "after_any":["late"]}
+            ]
+        })).unwrap();
+        let run = |req| svc.execute_batch(req, CancellationToken::new(), None, budget);
+        let first = run(req.clone()).await.unwrap();
+        assert_eq!(first["handed_off"], 1, "{first}");
+        assert_eq!(first["results"][4]["reason"], "waiting_upstream");
+        assert_eq!(first["results"][0]["log_id"].is_string(), log_read);
+        assert_eq!(
+            first["results"][2]["log_id"].is_string(),
+            log_read && budget.is_some()
+        );
+        let job_id = first["results"][1]["job_id"].as_str().unwrap();
+        let job = svc.jobs().get_job(job_id).unwrap();
+        req.resume_id = Some(first["resume_id"].as_str().unwrap().to_owned());
+        req.foreground_wait_ms = None;
+        tokio::time::timeout(Duration::from_secs(15), job.wait_finished())
+            .await
+            .unwrap();
+        let resumed = run(req).await.unwrap();
+        if let Some(limit) = budget {
+            assert!(compact_wire_len(&first, false) <= limit, "{first}");
+            assert!(compact_wire_len(&resumed, false) <= limit, "{resumed}");
+        }
+        assert_eq!(resumed["failed"], 2, "{resumed}");
+        assert_eq!(resumed["results"][4]["exit_code"], 0);
+        assert_eq!(resumed["results"][1]["prior_job_id"], job_id);
+        assert_eq!(resumed["results"][1]["exit_code"], 9);
+        for idx in [0, 2, 3] {
+            assert_eq!(
+                resumed["results"][idx]["log_id"],
+                first["results"][idx]["log_id"]
+            );
+        }
+        for (idx, message) in ["error: early", "error: 首错"].into_iter().enumerate() {
+            let row = &resumed["results"][idx];
+            let summary = &resumed["failure_summary"][idx];
+            assert_eq!(row["reused"], true);
+            assert_eq!(row["verify_summary"], message);
+            assert_eq!(summary["diagnostic"], message);
+            assert_eq!(row["log_id"].is_string(), log_read);
+            assert_eq!(summary["log_id"], row["log_id"]);
+            if log_read {
+                let page = read_job(
+                    &ReadJobRequest {
+                        log_id: Some(row["log_id"].as_str().unwrap().to_owned()),
+                        ..Default::default()
+                    },
+                    svc.jobs(),
+                    CancellationToken::new(),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+                assert_eq!(page["log_id"], row["log_id"]);
+                assert!(page["stderr"].as_str().unwrap().contains(message), "{page}");
+            }
+        }
+        assert!(svc.jobs().discard_job(job_id));
+        if let Some(id) = resumed["results"][1]["log_id"].as_str() {
+            assert!(svc.jobs().get_log(id).is_none());
+        }
+        svc.close().await;
+    }
 }

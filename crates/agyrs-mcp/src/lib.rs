@@ -76,7 +76,7 @@ pub fn detect_plugin_root_from_exe() -> Option<PathBuf> {
 }
 
 pub fn build_git_sha() -> &'static str {
-    env!("AGYRS_BUILD_GIT_SHA")
+    agyrs_build_info::BUILD_GIT_SHA
 }
 
 pub fn infer_tool_cwd_from_abs_targets(
@@ -148,18 +148,13 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
             )));
         }
         Some("--build-info") => {
-            let git_dirty: serde_json::Value = match env!("AGYRS_BUILD_GIT_DIRTY") {
-                "true" => serde_json::Value::Bool(true),
-                "false" => serde_json::Value::Bool(false),
-                _ => serde_json::Value::Null,
-            };
             let payload = serde_json::json!({
                 "name": "agyrs",
                 "version": env!("CARGO_PKG_VERSION"),
-                "git_sha": env!("AGYRS_BUILD_GIT_SHA"),
-                "git_dirty": git_dirty,
-                "profile": env!("AGYRS_BUILD_PROFILE"),
-                "target": env!("AGYRS_BUILD_TARGET"),
+                "git_sha": agyrs_build_info::BUILD_GIT_SHA,
+                "git_dirty": agyrs_build_info::build_git_dirty_bool(),
+                "profile": agyrs_build_info::BUILD_PROFILE,
+                "target": agyrs_build_info::BUILD_TARGET,
             });
             emit_cli_outcome_sync(CliOutcome::ok(payload.to_string()));
         }
@@ -297,7 +292,11 @@ mod contract_snapshot_tests {
         );
 
         assert_eq!(tools[0]["inputSchema"]["required"], json!(["queries"]));
-        assert_eq!(tools[1]["inputSchema"]["required"], json!(["edits"]));
+        // Host schemas forbid anyOf. The parser enforces edits or a resident plan_id.
+        let apply = &tools[1]["inputSchema"];
+        assert!(apply.get("required").is_none());
+        assert_eq!(apply["properties"]["edits"]["minItems"], 1);
+        assert_eq!(apply["properties"]["plan_id"]["type"], "string");
         assert_eq!(tools[2]["inputSchema"]["required"], json!(["paths"]));
         assert_eq!(tools[3]["inputSchema"]["required"], json!(["slices"]));
         assert_eq!(tools[4]["inputSchema"]["required"], json!(["action"]));

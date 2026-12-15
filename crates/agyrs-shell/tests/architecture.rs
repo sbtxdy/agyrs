@@ -1,11 +1,6 @@
-//! Architecture guards enforcing:
-//! 1. Strict acyclic 7-tier module DAG across `src/*` (including braced imports).
-//! 2. `unsafe` strictly quarantined to `agyrs-win32/src/win32/`, and console switching (`FreeConsole`/`AttachConsole`) quarantined to `console_break.rs`.
-//! 3. Zero `#[allow(clippy::...)]` bypasses in production modules.
-//! 4. Strict Tier 1–6 module facades (no `pub`/`pub(...) mod` submodules and no cross-module deep imports).
-//! 5. Production file size ratchet keeping every production `.rs` file within a single-read window.
-//! 6. Every `*_tests.rs` file must be mounted via `#[cfg(test)]` + `#[path = "..."]`.
-//! 7. Workspace reverse-dependency boundaries across all `crates/agyrs-*` manifests.
+//! Shell-specific architecture guards for the 7-tier module DAG, facades,
+//! production lint overrides, file size limits and mounted test modules.
+//! Workspace dependency and native API boundaries live in scripts/hygiene/rust.mjs.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -267,7 +262,7 @@ fn collect_mounted_test_files(parent_file: &Path, content: &str, out: &mut BTree
 }
 
 #[test]
-fn enforces_layered_dag_facades_ratchet_and_unsafe_quarantine() {
+fn enforces_layered_dag_facades_and_ratchet() {
     let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     collect_rs_files(&src_root, &mut files);
@@ -406,275 +401,27 @@ fn enforces_layered_dag_facades_ratchet_and_unsafe_quarantine() {
     );
 }
 
-#[derive(Default)]
-struct ForbiddenTokens {
-    has_unsafe: bool,
-    has_console_switch: bool,
-}
-
-/// Walk Rust token trees so comments, strings and words in error hints cannot trigger false positives.
-fn scan_forbidden_tokens(tokens: proc_macro2::TokenStream, out: &mut ForbiddenTokens) {
-    for token in tokens {
-        match token {
-            proc_macro2::TokenTree::Ident(ident) => {
-                if ident == "unsafe" {
-                    out.has_unsafe = true;
-                } else if ident == "FreeConsole" || ident == "AttachConsole" {
-                    out.has_console_switch = true;
-                }
-            }
-            proc_macro2::TokenTree::Group(group) => scan_forbidden_tokens(group.stream(), out),
-            _ => {}
-        }
-    }
-}
-
-const CODE_ENGINE_CRATES: &[&str] = &[
-    "agyrs-core",
-    "agyrs-verify",
-    "agyrs-search",
-    "agyrs-outline",
-    "agyrs-edits",
-    "agyrs-snapshot",
-    "agyrs-analyze",
-    "agyrs-lsp",
-    "agyrs-mcp",
-];
-const WINDOWS_ONLY_CRATES: &[&str] = &["agyrs-shell", "agyrs-win32", "agyrs-app"];
-
-fn is_dependency_section(header: &str) -> bool {
-    matches!(
-        header,
-        "dependencies" | "dev-dependencies" | "build-dependencies"
-    ) || (header.starts_with("target.")
-        && (header.ends_with(".dependencies")
-            || header.ends_with(".dev-dependencies")
-            || header.ends_with(".build-dependencies")))
-}
-
-fn extract_quoted_string(value: &str) -> Option<&str> {
-    let trimmed = value.trim_start();
-    let (quote, rest) = if let Some(rest) = trimmed.strip_prefix('"') {
-        ('"', rest)
-    } else {
-        ('\'', trimmed.strip_prefix('\'')?)
-    };
-    let end = rest.find(quote)?;
-    Some(&rest[..end])
-}
-
-/// Extract all workspace `agyrs-*` dependency crate names from Cargo dependency tables
-/// (including `dev-dependencies`, `build-dependencies`, target tables, sub-tables and `package = "..."` aliases).
-fn extract_internal_crate_deps(manifest: &str) -> Vec<String> {
-    let mut deps = Vec::new();
-    let mut in_dep_section = false;
-    let mut in_subtable = false;
-
-    for line in manifest.lines() {
-        let code = line.split('#').next().unwrap_or("").trim();
-        if code.is_empty() {
-            continue;
-        }
-        if let Some(section) = code.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let section = section.trim();
-            if let Some((parent, child)) = section.rsplit_once('.')
-                && is_dependency_section(parent.trim())
-            {
-                in_dep_section = true;
-                in_subtable = true;
-                let dep = child.trim().trim_matches('"').trim_matches('\'');
-                if dep.starts_with("agyrs-") {
-                    deps.push(dep.to_string());
-                }
-                continue;
-            }
-            in_dep_section = is_dependency_section(section);
-            in_subtable = false;
-            continue;
-        }
-        if !in_dep_section {
-            continue;
-        }
-        if let Some((lhs, rhs)) = code.split_once('=') {
-            let key = lhs.trim().trim_matches('"').trim_matches('\'');
-            let key_root = key.split('.').next().unwrap_or(key);
-            if !in_subtable && key_root.starts_with("agyrs-") {
-                deps.push(key_root.to_string());
-            }
-            if key == "package"
-                && let Some(pkg) = extract_quoted_string(rhs)
-                && pkg.starts_with("agyrs-")
-            {
-                deps.push(pkg.to_string());
-            }
-            let mut scan = rhs;
-            while let Some(pos) = scan.find("package") {
-                let before_ok = pos == 0
-                    || !scan[..pos]
-                        .chars()
-                        .next_back()
-                        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-                let after = &scan[pos + "package".len()..];
-                if before_ok
-                    && let Some(after_eq) = after.trim_start().strip_prefix('=')
-                    && let Some(pkg) = extract_quoted_string(after_eq)
-                    && pkg.starts_with("agyrs-")
-                {
-                    deps.push(pkg.to_string());
-                }
-                scan = after;
-            }
-        }
-    }
-
-    deps.sort();
-    deps.dedup();
-    deps
-}
-
 #[test]
-fn workspace_confines_unsafe_to_win32_ffi_and_limits_native_modules() {
+fn native_modules_stay_within_the_production_line_limit() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("crates");
-    let allowed = crates.join("agyrs-win32").join("src").join("win32");
-    let allowed_console = allowed.join("console_break.rs");
     let mut violations = Vec::new();
-    let mut checked_manifests = BTreeSet::new();
-    for entry in fs::read_dir(crates)
-        .expect("list workspace crates")
-        .flatten()
-    {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
+    for name in ["agyrs-win32", "agyrs-app"] {
         let mut files = Vec::new();
-        collect_rs_files(&dir, &mut files);
+        collect_rs_files(&crates.join(name).join("src"), &mut files);
+        assert!(!files.is_empty(), "missing {name} Rust sources");
         for path in files {
             let source = fs::read_to_string(&path).expect("read Rust source");
-            let check_unsafe = !path.starts_with(&allowed);
-            let check_console = path != allowed_console;
-            if check_unsafe || check_console {
-                let tokens = source
-                    .parse()
-                    .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-                let mut found = ForbiddenTokens::default();
-                scan_forbidden_tokens(tokens, &mut found);
-                if check_unsafe && found.has_unsafe {
-                    violations.push(format!("unsafe outside Win32 FFI: {}", path.display()));
-                }
-                if check_console && found.has_console_switch {
-                    violations.push(format!(
-                        "forbidden console switch outside console_break.rs: {}",
-                        path.display()
-                    ));
-                }
-            }
-            if path.starts_with(dir.join("src"))
-                && matches!(
-                    dir.file_name().and_then(|n| n.to_str()),
-                    Some("agyrs-win32" | "agyrs-app")
-                )
-            {
-                let name = normalize_rel(path.strip_prefix(crates).expect("crate source"));
-                let lines = production_lines(&path, &name, &source, &mut violations);
-                if lines.len() > MAX_PROD_LINES {
-                    violations.push(format!(
-                        "{name}: {} production lines exceed {MAX_PROD_LINES}",
-                        lines.len()
-                    ));
-                }
-            }
-        }
-
-        let manifest_path = dir.join("Cargo.toml");
-        if !manifest_path.is_file() {
-            continue;
-        }
-        let Some(crate_name) = dir.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        checked_manifests.insert(crate_name.to_string());
-        let manifest = fs::read_to_string(&manifest_path).expect("read crate Cargo.toml");
-        let internal_deps = extract_internal_crate_deps(&manifest);
-
-        if crate_name == "agyrs-win32" {
-            if !internal_deps.is_empty() {
+            let rel = normalize_rel(path.strip_prefix(crates).expect("crate source"));
+            let lines = production_lines(&path, &rel, &source, &mut violations);
+            if lines.len() > MAX_PROD_LINES {
                 violations.push(format!(
-                    "agyrs-win32/Cargo.toml must not depend on any workspace agyrs-* crate (found: {})",
-                    internal_deps.join(", ")
+                    "{rel}: {} production lines exceed {MAX_PROD_LINES}",
+                    lines.len()
                 ));
             }
-            if !manifest.contains("unsafe_code = \"deny\"") {
-                violations
-                    .push("agyrs-win32/Cargo.toml must set `unsafe_code = \"deny\"`".to_string());
-            }
-        } else if crate_name == "agyrs-shell" {
-            for dep in &internal_deps {
-                if !matches!(dep.as_str(), "agyrs-win32" | "agyrs-core") {
-                    violations.push(format!(
-                        "agyrs-shell/Cargo.toml must not depend on `{dep}` (only `agyrs-win32` and `agyrs-core` are permitted)"
-                    ));
-                }
-            }
-        } else if CODE_ENGINE_CRATES.contains(&crate_name) {
-            for dep in &internal_deps {
-                if dep != "agyrs-win32" && WINDOWS_ONLY_CRATES.contains(&dep.as_str()) {
-                    violations.push(format!(
-                        "{crate_name}/Cargo.toml must use the Win32 base layer directly instead of `{dep}`"
-                    ));
-                }
-            }
-        } else if crate_name == "agyrs-app" {
-            if internal_deps.iter().any(|dep| dep == "agyrs-app") {
-                violations.push("agyrs-app/Cargo.toml must not depend on itself".to_string());
-            }
-        } else {
-            violations.push(format!(
-                "unclassified workspace crate `{crate_name}` — register its reverse-dependency boundary in architecture.rs"
-            ));
-        }
-    }
-
-    for expected in CODE_ENGINE_CRATES.iter().chain(WINDOWS_ONLY_CRATES.iter()) {
-        if !checked_manifests.contains(*expected) {
-            violations.push(format!(
-                "expected workspace crate `{expected}/Cargo.toml` was not inspected"
-            ));
         }
     }
     assert!(violations.is_empty(), "{}", violations.join("\n"));
-}
-
-#[test]
-fn internal_dep_extractor_catches_direct_target_subtable_and_renamed_deps() {
-    let manifest = r#"
-[package]
-name = "agyrs-mcp"
-description = "never confuses agyrs-shell or agyrs-win32 in metadata"
-
-[dependencies]
-# agyrs-app = { path = "../agyrs-app" }
-agyrs-core.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-shell_alias = { package = "agyrs-shell", path = "../agyrs-shell" }
-
-[dev-dependencies.agyrs-win32]
-path = "../agyrs-win32"
-
-[build-dependencies.custom_app]
-package = 'agyrs-app'
-path = "../agyrs-app"
-"#;
-    assert_eq!(
-        extract_internal_crate_deps(manifest),
-        vec![
-            "agyrs-app".to_string(),
-            "agyrs-core".to_string(),
-            "agyrs-shell".to_string(),
-            "agyrs-win32".to_string(),
-        ]
-    );
 }

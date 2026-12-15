@@ -18,7 +18,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { buildRegistrationEnv, withWindowsEnvOverrides } from "./child-env.mjs";
-import { parsePsStringArray } from "./hygiene/contracts.mjs";
+import { loadToolManifest } from "./hygiene/manifest.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -33,30 +33,23 @@ const LIMITS = {
 };
 
 const EXPECTED_SKILLS = ["agyrs-code-intel", "agyrs-edit-shell"];
-const CODE_EAGER = ["apply_edits", "batch_search", "quick_outline", "read_slices"];
+const PROFILE_NAMES = ["antigravity", "antigravity-code", "codex"];
 
-function budgetProfiles() {
-  const syncPath = "scripts/sync-plugin.ps1";
-  const sync = fs.readFileSync(path.join(ROOT, syncPath), "utf8");
-  const codexTools = ["DefaultCodeTools", "ValidShellTools"].flatMap(name => {
-    const tools = parsePsStringArray(sync, name, syncPath);
-    if (!tools?.length) throw new Error(`Missing ${name} in ${syncPath}`);
-    return tools;
-  });
+export function budgetProfiles(manifest) {
   return [
     {
       name: "antigravity", host: "antigravity", args: [], rules: "plugin/rules/AGENTS.windows.md",
-      eager: [...CODE_EAGER, "exec"].sort(),
+      eager: [...manifest.defaultEager].sort(),
       bodyBaseline: { "agyrs-code-intel": 5652, "agyrs-edit-shell": 7603 },
     },
     {
       name: "antigravity-code", host: "antigravity", args: ["--profile", "code"], rules: "plugin/rules/AGENTS.windows-code.md",
-      eager: CODE_EAGER,
+      eager: [...manifest.codeEager].sort(),
       bodyBaseline: { "agyrs-code-intel": 5484, "agyrs-edit-shell": 3914 },
     },
     {
-      name: "codex", host: "codex", args: ["--tools", codexTools.join(",")], rules: null,
-      eager: ["batch_search", "exec", "read_slices"],
+      name: "codex", host: "codex", args: ["--tools", manifest.allTools.join(",")], rules: null,
+      eager: [...manifest.codexEager].sort(),
       bodyBaseline: { "agyrs-code-intel": 5948, "agyrs-edit-shell": 8660 },
     },
   ];
@@ -359,9 +352,8 @@ function parseCliArgs(argv) {
       jsonOut = true;
     } else if (arg === "--host-measurements" && i + 1 < argv.length) {
       measurements = JSON.parse(fs.readFileSync(argv[++i], "utf8"));
-      const profiles = budgetProfiles().map(profile => profile.name);
       if (!measurements || typeof measurements !== "object" || Array.isArray(measurements) ||
-          Object.keys(measurements).some(name => !profiles.includes(name))) {
+          Object.keys(measurements).some(name => !PROFILE_NAMES.includes(name))) {
         throw new Error("Expected host measurements keyed by budget profile");
       }
     } else if (arg === "--bin" && i + 1 < argv.length) {
@@ -454,7 +446,7 @@ function main() {
         "No compiled agyrs binary found (run `cargo build` or pass `--bin <path>` or `--static-only`)",
       );
     } else {
-      for (const profile of budgetProfiles()) {
+      for (const profile of budgetProfiles(loadToolManifest(binPath))) {
         const issues = [];
         const state = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-prefix-"));
         try {
@@ -506,4 +498,7 @@ function main() {
   }
 }
 
-main();
+if (process.argv[1] && fs.existsSync(process.argv[1]) &&
+    fs.realpathSync.native(process.argv[1]) === fs.realpathSync.native(fileURLToPath(import.meta.url))) {
+  main();
+}

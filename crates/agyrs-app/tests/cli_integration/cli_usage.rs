@@ -567,10 +567,6 @@ fn test_processes_isolate_state_dirs_and_clear_inherited_ipc() {
         )
     );
     assert_eq!(
-        envs.get("XDG_STATE_HOME").and_then(|v| v.as_deref()),
-        Some(sandbox.path().join("xdg-state").to_string_lossy().as_ref())
-    );
-    assert_eq!(
         envs.get("AGYRS_IPC_DIR").and_then(|v| v.as_deref()),
         Some(sandbox.path().join("ipc").to_string_lossy().as_ref())
     );

@@ -1,12 +1,18 @@
 //! Panic recovery for independently restartable background services.
-use futures_util::FutureExt;
-use std::panic::AssertUnwindSafe;
+use std::future::poll_fn;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const FIRST_DELAY: Duration = Duration::from_secs(1);
 const MAX_DELAY: Duration = Duration::from_secs(60);
 const STABLE_INTERVAL: Duration = Duration::from_secs(600);
+
+// Pin inside the selected future so a failed attempt releases its resources before backoff.
+async fn catch_attempt(attempt: impl Future<Output = ()>) -> std::thread::Result<()> {
+    let mut attempt = std::pin::pin!(attempt);
+    poll_fn(|cx| catch_unwind(AssertUnwindSafe(|| attempt.as_mut().poll(cx)))?.map(Ok)).await
+}
 
 pub struct PanicBackoff(Duration);
 
@@ -42,7 +48,7 @@ impl PanicBackoff {
         tokio::select! {
             biased;
             () = shutdown.cancelled() => return false,
-            result = AssertUnwindSafe(attempt).catch_unwind() => if result.is_ok() { return false; },
+            result = catch_attempt(attempt) => if result.is_ok() { return false; },
         }
         let delay = self.after_panic(name, started.elapsed());
         tokio::select! {
@@ -81,6 +87,20 @@ mod tests {
             .await
         {}
         assert_eq!(attempts, 2);
+    }
+
+    #[tokio::test]
+    async fn catches_panic_after_pending_and_releases_attempt() {
+        let guard = std::sync::Arc::new(());
+        let held = std::sync::Arc::clone(&guard);
+        let result = catch_attempt(async move {
+            let _held = held;
+            tokio::task::yield_now().await;
+            panic!("injected panic after wake");
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(std::sync::Arc::strong_count(&guard), 1);
     }
 
     #[tokio::test]

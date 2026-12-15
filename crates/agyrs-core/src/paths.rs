@@ -10,7 +10,10 @@ pub fn is_output_dir(name: &str) -> bool {
 }
 
 pub fn default_ignored_dir(name: &str) -> bool {
-    is_output_dir(name) || DEFAULT_IGNORE_DIRS.contains(&name)
+    is_output_dir(name)
+        || DEFAULT_IGNORE_DIRS
+            .iter()
+            .any(|dir| name.eq_ignore_ascii_case(dir))
 }
 
 /// Shared default directory names ignored by `batch_search`, `agyrs-analyze`, and `session-start`.
@@ -19,6 +22,8 @@ pub const DEFAULT_IGNORE_DIRS: &[&str] = &[
     "node_modules",
     "dist",
     "build",
+    "obj",
+    ".gradle",
     "target",
     ".next",
     ".nuxt",
@@ -507,7 +512,6 @@ pub fn strip_windows_verbatim_if_short(path: PathBuf) -> PathBuf {
     }
 }
 
-#[cfg(windows)]
 fn normalize_and_prefix_windows_io_path(path: &Path) -> PathBuf {
     let norm = normalize_lexical(path);
     let norm_s = norm.to_string_lossy().replace('/', "\\");
@@ -530,34 +534,27 @@ fn normalize_and_prefix_windows_io_path(path: &Path) -> PathBuf {
 /// Converts an absolute Windows path at or above [`WINDOWS_LONG_PATH_THRESHOLD_UTF16`] UTF-16
 /// code units into a lexically normalized `\\?\` (or `\\?\UNC\`) verbatim path for safe disk I/O.
 pub fn to_windows_io_path(path: &Path) -> Cow<'_, Path> {
-    #[cfg(not(windows))]
-    {
-        Cow::Borrowed(path)
+    let raw = path.to_string_lossy();
+    if raw.starts_with(r"\\.\") {
+        return Cow::Borrowed(path);
     }
-    #[cfg(windows)]
-    {
-        let raw = path.to_string_lossy();
-        if raw.starts_with(r"\\.\") {
+    if let Some(after_verbatim) = raw.strip_prefix(r"\\?\") {
+        let needs_repair = after_verbatim.contains('/')
+            || after_verbatim
+                .split(['\\', '/'])
+                .any(|seg| seg == "." || seg == "..");
+        if !needs_repair {
             return Cow::Borrowed(path);
         }
-        if let Some(after_verbatim) = raw.strip_prefix(r"\\?\") {
-            let needs_repair = after_verbatim.contains('/')
-                || after_verbatim
-                    .split(['\\', '/'])
-                    .any(|seg| seg == "." || seg == "..");
-            if !needs_repair {
-                return Cow::Borrowed(path);
-            }
-            let stripped = strip_verbatim_str(&raw);
-            return Cow::Owned(normalize_and_prefix_windows_io_path(Path::new(
-                stripped.as_ref(),
-            )));
-        }
-        if !path.is_absolute() || raw.encode_utf16().count() < WINDOWS_LONG_PATH_THRESHOLD_UTF16 {
-            return Cow::Borrowed(path);
-        }
-        Cow::Owned(normalize_and_prefix_windows_io_path(path))
+        let stripped = strip_verbatim_str(&raw);
+        return Cow::Owned(normalize_and_prefix_windows_io_path(Path::new(
+            stripped.as_ref(),
+        )));
     }
+    if !path.is_absolute() || raw.encode_utf16().count() < WINDOWS_LONG_PATH_THRESHOLD_UTF16 {
+        return Cow::Borrowed(path);
+    }
+    Cow::Owned(normalize_and_prefix_windows_io_path(path))
 }
 
 pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
@@ -939,16 +936,24 @@ pub fn short_path_hash(path: &Path) -> String {
     let canon = strip_windows_verbatim(canonicalize_best_effort(path));
     let posix = to_posix_path(&canon.to_string_lossy());
     let trimmed = posix.trim_end_matches('/');
-    if cfg!(windows) {
-        short_str_hash(&trimmed.to_ascii_lowercase())
-    } else {
-        short_str_hash(trimmed)
-    }
+    short_str_hash(&trimmed.to_ascii_lowercase())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_ignore_prunes_dotnet_and_gradle_outputs() {
+        for name in ["obj", "Obj", "OBJ", ".gradle", ".Gradle"] {
+            assert!(default_ignored_dir(name));
+            assert!(crate::ignore_rules::path_has_default_ignored_segment(
+                &format!("app/{name}/nested/file")
+            ));
+        }
+        assert!(!default_ignored_dir("objects"));
+        assert!(!default_ignored_dir("gradle"));
+    }
 
     #[test]
     fn windows_device_and_file_uri_checks() {
@@ -1575,9 +1580,6 @@ mod tests {
                 verbatim_base in any::<bool>(),
                 verbatim_target in any::<bool>(),
             ) {
-                if !cfg!(windows) {
-                    return Ok(());
-                }
                 let base_plain = format!("{drive}:\\{root_seg}");
                 let base = PathBuf::from(if verbatim_base {
                     format!(r"\\?\{base_plain}")

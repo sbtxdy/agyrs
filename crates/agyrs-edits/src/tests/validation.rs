@@ -11,6 +11,55 @@ use std::fs;
 use std::sync::Arc;
 
 #[tokio::test]
+async fn edit_field_aliases_suggest_canonical_keys_without_applying_them() {
+    let dir = TestDir::new("edit-field-hints");
+    let path = dir.path().join("a.txt");
+    fs::write(&path, "old").expect("seed");
+    for edit in [
+        json!({"file_path":"a.txt", "rev":"000000000000", "old_str":"old", "new_str":"new"}),
+        json!({"path":"a.txt", "hunks":[{"old_str":"old", "new_str":"new"}]}),
+    ] {
+        let is_entry = edit.get("file_path").is_some();
+        let out = run_apply_edits(json!({"edits":[edit]}), dir.path(), default_cfg()).await;
+        assert!(out.is_error, "{}", out.text);
+        let mut hints = vec![("old_str", "target"), ("new_str", "replacement")];
+        if is_entry {
+            hints.extend([("file_path", "path"), ("rev", "expected_rev")]);
+        }
+        for (wrong, correct) in hints {
+            assert!(
+                out.text
+                    .contains(&format!("'{wrong}' (did you mean '{correct}'?)")),
+                "{}",
+                out.text
+            );
+        }
+        assert_eq!(fs::read_to_string(&path).expect("unchanged"), "old");
+    }
+}
+
+#[test]
+fn config_hunk_rejects_conflicting_fields_and_invalid_payloads() {
+    for bad in [
+        json!({"config_path":"/key", "replacement":"1", "target":"old"}),
+        json!({"config_path":"/key", "replacement":"1", "insert":"after"}),
+        json!({"config_path":"/key", "replacement":"1", "regex":true}),
+        json!({"config_path":"/key", "replacement":"1", "start_line":1}),
+        json!({"config_path":"/key", "replacement":1}),
+        json!({"config_path":"/key"}),
+        json!({"config_path":false, "replacement":"1"}),
+    ] {
+        let args = json!({"edits":[{"path":"a.json", "hunks":[bad]}]});
+        let err = parse_apply_edits_from_json(&args, 4096).expect_err("invalid hunk");
+        assert!(
+            err.text.contains("hunk #1") && err.text.contains("config_path"),
+            "{}",
+            err.text
+        );
+    }
+}
+
+#[tokio::test]
 async fn atomic_full_file_batch_write_and_limit_guard() {
     let dir = TestDir::new("batch-limit");
     let mut edits = Vec::new();
@@ -161,18 +210,16 @@ async fn corrupted_arguments_conflicts_and_mismatch_diagnostics() {
     assert!(conflict.text.contains("conflicts with another edit"));
 
     // 7. Windows reserved device name rejected on Windows
-    if cfg!(windows) {
-        let dev = run_apply_edits(
-            json!({
-                "edits": [{ "path": "CON.txt", "create": "nope" }]
-            }),
-            dir.path(),
-            default_cfg(),
-        )
-        .await;
-        assert!(dev.is_error);
-        assert!(dev.text.contains("Windows reserved device name"));
-    }
+    let dev = run_apply_edits(
+        json!({
+            "edits": [{ "path": "CON.txt", "create": "nope" }]
+        }),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(dev.is_error);
+    assert!(dev.text.contains("Windows reserved device name"));
 
     // 8. Legacy alias `newText` is loudly rejected while missing `target` is still reported.
     let both_bad = run_apply_edits(
@@ -1986,7 +2033,6 @@ async fn leading_space_filenames_are_preserved_across_create_edit_rename_delete(
     );
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn long_windows_paths_over_max_path_succeed_end_to_end() {
     use agyrs_core::paths::to_windows_io_path;

@@ -189,6 +189,92 @@ test('atomic plan binds a selected AST hit and preserves JSONC through first-wri
   assert.equal(readFileSync(source, 'utf8'), 'pair(1,1); pair(2,2);\n')
 })
 
+test('apply --plan-id reads piped JSON before replaying a cached edit', options, async t => {
+  const overrides = { AGYRS_NO_IPC: '0', AGYRS_READ_ONLY_DIRS: null, AGYRS_WRITABLE_DIRS: null }
+  const { client, dir, state } = await connect(t, ['--ipc'], tmpdir(), overrides)
+  const env = buildIsolatedEnv(state, overrides)
+  const file = join(dir, 'subject.txt')
+  const session = 'cli-plan-stdin'
+  const preview = await call(client, 'apply_edits', editRequest(dir, { session_id: session, dry_run: true }))
+  assert.equal(preview.structuredContent?.edits_cached, true, text(preview))
+  const replay = ['--plan-id', preview.structuredContent.plan_id, '--session-id', session]
+  const apply = (args, input) => spawnSync(executable, ['apply', ...args], {
+    cwd: dir, env, input, encoding: 'utf8', windowsHide: true, timeout: 10_000,
+  })
+  for (const [args, input, status, error] of [
+    [replay, '{"dry_run":true}', 1, /plan_id.*dry_run/],
+    [replay, '{"edits":[]}', 1, /edits/],
+    [replay, '{', 2, /invalid JSON input/],
+    [replay, '   ', 2, /empty JSON input/],
+    [[...replay, '--json-stdin'], '', 2, /empty JSON input/],
+    [[], '', 2, /empty JSON input/],
+    [[], '{}', 1, /edits/],
+  ]) {
+    const result = apply(args, input)
+    assert.equal(result.status, status, result.stderr || result.stdout)
+    assert.match(result.stderr, error)
+    assert.equal(readFileSync(file, 'utf8'), original)
+  }
+  const committed = apply(replay, '')
+  assert.equal(committed.status, 0, committed.stderr)
+  assert.equal(readFileSync(file, 'utf8'), edited)
+})
+
+test('plan_id-only commit revalidates its session and current disk bytes', options, async t => {
+  const { client, dir } = await connect(t)
+  const file = join(dir, 'subject.txt')
+  const preview = await call(client, 'apply_edits', {
+    cwd: dir,
+    session_id: 'preview-owner',
+    dry_run: true,
+    edits: [{ path: 'subject.txt', target: 'original', replacement: 'planned' }],
+  })
+  assert.equal(preview.isError, false, text(preview))
+  const planId = preview.structuredContent.plan_id
+  assert.ok(planId)
+
+  const wrongSession = await call(client, 'apply_edits', {
+    cwd: dir, session_id: 'other-session', plan_id: planId,
+  })
+  assert.equal(wrongSession.isError, true)
+  assert.match(text(wrongSession), /plan_id|preview/i)
+  assert.equal(readFileSync(file, 'utf8'), original)
+
+  writeFileSync(file, 'manual drift\n')
+  const drifted = await call(client, 'apply_edits', {
+    cwd: dir, session_id: 'preview-owner', plan_id: planId,
+  })
+  assert.equal(drifted.isError, true)
+  assert.equal(readFileSync(file, 'utf8'), 'manual drift\n')
+
+  writeFileSync(file, original)
+  const committed = await call(client, 'apply_edits', {
+    cwd: dir, session_id: 'preview-owner', plan_id: planId,
+  })
+  assert.equal(committed.isError, false, text(committed))
+  assert.equal(readFileSync(file, 'utf8'), 'planned\n')
+})
+
+test('plan_id-only commit retains command-execution permission gates', options, async t => {
+  const { client, dir } = await connect(t, ['--profile', 'code'])
+  const preview = await call(client, 'apply_edits', {
+    cwd: dir,
+    session_id: 'restricted-preview',
+    dry_run: true,
+    edits: [{ path: 'subject.txt', target: 'original', replacement: 'planned' }],
+  })
+  assert.equal(preview.isError, false, text(preview))
+  const denied = await call(client, 'apply_edits', {
+    cwd: dir,
+    session_id: 'restricted-preview',
+    plan_id: preview.structuredContent.plan_id,
+    verify: 'node --version',
+  })
+  assert.equal(denied.isError, true)
+  assert.match(text(denied), /Command execution is disabled/)
+  assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)
+})
+
 test('a checkpoint restores selected bytes and refuses a later manual edit', options, async t => {
   const { client, dir, state } = await connect(t, ['--ipc'])
   const checked = async (name, args) => {

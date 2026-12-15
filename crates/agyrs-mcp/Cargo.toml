@@ -15,6 +15,7 @@ workspace = true
 
 [dependencies]
 agyrs-analyze.workspace = true
+agyrs-build-info.workspace = true
 agyrs-core.workspace = true
 agyrs-edits.workspace = true
 agyrs-lsp.workspace = true

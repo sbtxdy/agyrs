@@ -16,7 +16,6 @@ export function buildIsolatedEnv(stateDir, overrides = {}, baseEnv = process.env
 
   return withWindowsEnvOverrides(baseEnv, {
     LOCALAPPDATA: stateDir,
-    XDG_STATE_HOME: stateDir,
     AGYRS_IPC_DIR: ipcDir,
     AGYRS_PLUGIN_DATA: pluginDataDir,
     PLUGIN_DATA: pluginDataDir,

@@ -53,10 +53,22 @@ impl Drop for Fixture {
     }
 }
 
+impl Context {
+    fn report(
+        &self,
+        target: Target,
+        result: Option<Result<agyrs_lsp::LspInspection, LspError>>,
+    ) -> Result<String, String> {
+        self.render_report(target, result)
+            .map(|report| report.output.text)
+    }
+}
+
 async fn disabled(ctx: Context, args: Value) -> Result<String, String> {
     let manager = LspManager::with_overrides(1, Duration::from_secs(60), true, HashMap::new());
     ctx.run(serde_json::from_value(args).unwrap(), &manager)
         .await
+        .map(|report| report.output.text)
 }
 
 #[tokio::test]
@@ -79,6 +91,260 @@ async fn symbol_and_call_site_share_static_body_grouped_callers_and_tier_one() {
         let revision = content_rev("pub fn parse_id(input: u32) -> u32 {\n    input + 1\n}\n");
         assert!(out.contains(&format!("[rev:{revision}]")));
     }
+}
+
+#[tokio::test]
+async fn inspect_caller_limit_survives_spill_and_budget_fallback() {
+    if !crate::isolated_plugin_data::in_child() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let root = canonicalize_best_effort(&fixture.0);
+    let query = |max_chars, spill_enabled| {
+        run_inspect_tool(
+            json!({"path":"src/lib.rs", "symbol":"parse_id", "mode":"static",
+                "max_results":1, "max_chars":max_chars}),
+            &root,
+            ToolRuntimeConfig {
+                spill_enabled,
+                ..ToolRuntimeConfig::default()
+            },
+            Arc::new(TreeSitterAstAnalyzer),
+            None,
+            &[],
+        )
+    };
+    let report = query(4096, false).await;
+    assert!(!report.is_error, "{}", report.text);
+    assert!(report.text.contains("[partial] Caller scan"));
+    assert!(!report.text.contains("[partial] Test scan"));
+    let page = query(64, true).await;
+    for output in [&report, &page] {
+        let data = output.structured_content.as_ref().unwrap();
+        assert_eq!(data["complete"], false);
+        assert_eq!(data["scan_complete"], true);
+        assert_eq!(data["results_omitted"], true);
+        assert_eq!(data["reasons"], json!(["max_results"]));
+    }
+    let expected = format!("[partial] {}", report.text);
+    assert_inspect_replay(&root, &page, &expected).await;
+
+    let clipped = query(64, false).await;
+    let data = clipped.structured_content.unwrap();
+    assert_eq!(data["complete"], false);
+    assert_eq!(data["scan_complete"], true);
+    assert_eq!(data["results_omitted"], true);
+    assert_eq!(data["reasons"], json!(["max_results", "output_budget"]));
+    assert!(data["cursor"].is_null() && data["remaining"].is_null());
+}
+
+#[tokio::test]
+async fn inspect_site_cap_can_truncate_the_scan_with_only_one_caller_group() {
+    let fixture = Fixture::new();
+    let calls = "    parse_id(1);\n".repeat(11);
+    fs::write(
+        fixture.0.join("src/use_id.rs"),
+        format!("fn wrapper() {{\n{calls}}}\n"),
+    )
+    .unwrap();
+    let output = run_inspect_tool(
+        json!({"path":"src/lib.rs", "symbol":"parse_id", "mode":"static", "max_results":1}),
+        &fixture.0,
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+        None,
+        &[],
+    )
+    .await;
+    assert!(
+        output.text.contains("[partial] Caller scan"),
+        "{}",
+        output.text
+    );
+    let data = output.structured_content.unwrap();
+    assert_eq!(data["complete"], false);
+    assert_eq!(data["scan_complete"], false);
+    assert_eq!(data["results_omitted"], false);
+    assert_eq!(data["reasons"], json!(["caller_scan_incomplete"]));
+}
+
+#[tokio::test]
+async fn inspect_test_limit_alone_marks_the_report_incomplete() {
+    let fixture = Fixture::new();
+    fs::write(fixture.0.join("api.js"), "export function ping() {}\n").unwrap();
+    for file in ["one.test.js", "two.test.js"] {
+        fs::write(fixture.0.join(file), "import './api.js';\n").unwrap();
+    }
+    let output = run_inspect_tool(
+        json!({"path":"api.js", "symbol":"ping", "mode":"static", "max_results":1}),
+        &fixture.0,
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+        None,
+        &[],
+    )
+    .await;
+    assert!(
+        output.text.contains("[partial] Test scan"),
+        "{}",
+        output.text
+    );
+    assert!(!output.text.contains("[partial] Caller scan"));
+    let data = output.structured_content.unwrap();
+    assert_eq!(data["complete"], false);
+    assert_eq!(data["scan_complete"], true);
+    assert_eq!(data["results_omitted"], true);
+    assert_eq!(data["reasons"], json!(["max_results"]));
+}
+
+#[tokio::test]
+async fn inspect_small_budgets_record_final_rows_and_resume_spilled_reports() {
+    if !crate::isolated_plugin_data::in_child() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let root = canonicalize_best_effort(&fixture.0);
+    let mut source = String::from("pub fn parse_id(input: u32) -> u32 {\r\n");
+    for index in 0..80 {
+        source.push_str(&format!("    let _row_{index} = \"🦀\";\r\n"));
+    }
+    source.push_str("    input\r\n}\r\n");
+    fs::write(root.join("src/lib.rs"), &source).unwrap();
+    let args = json!({"path":"src/lib.rs", "symbol":"parse_id", "mode":"static"});
+    let full = run_inspect_tool(
+        args.clone(),
+        &root,
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+        None,
+        &[],
+    )
+    .await;
+    assert!(!full.is_error, "{}", full.text);
+    assert!(full.text.contains("_row_79") && full.text.contains("Tier-1 tests"));
+    let expected = format!("[partial] {}", full.text);
+
+    for spill_enabled in [false, true] {
+        for max_chars in [64, 192, 319, 640] {
+            let session = format!("inspect-budget-{max_chars}-{spill_enabled}");
+            let cfg = ToolRuntimeConfig {
+                spill_enabled,
+                ..ToolRuntimeConfig::with_inline_max_bytes(1024)
+            };
+            let mut request = args.clone();
+            request["max_chars"] = json!(max_chars);
+            let output = run_inspect_tool_scoped(
+                request,
+                &root,
+                cfg,
+                Arc::new(TreeSitterAstAnalyzer),
+                None,
+                &[],
+                &session,
+            )
+            .await;
+            assert!(!output.is_error, "{}", output.text);
+            assert!(output.text.chars().count() <= max_chars);
+            let data = output.structured_content.as_ref().unwrap();
+            assert_eq!(data["complete"], false);
+            assert_eq!(data["scan_complete"], true);
+            let readings = agyrs_outline::coverage::recent(&session, &root);
+            let covered: Vec<_> = readings
+                .iter()
+                .flat_map(|reading| &reading.delivery.ranges)
+                .flat_map(|&(first, last)| first..=last)
+                .collect();
+            // Each source row is unique, so compare against the actual returned rows.
+            let visible: Vec<_> = source
+                .lines()
+                .enumerate()
+                .filter(|&(_, line)| output.text.lines().any(|row| row == line))
+                .map(|(index, _)| index + 1)
+                .collect();
+            assert_eq!(covered, visible, "{session}: {}", output.text);
+            if max_chars == 64 {
+                assert!(readings.is_empty());
+            } else if !spill_enabled && max_chars == 319 {
+                assert!(!covered.is_empty() && covered.len() < source.lines().count());
+            }
+            if spill_enabled {
+                assert_eq!(data["results_omitted"], false);
+                assert_eq!(data["reasons"], json!([]));
+                let available = cfg.inline_max_bytes - agyrs_core::continuation::overhead(data);
+                assert!(!agyrs_core::spill::exceeds_wire_budget(
+                    &output.text,
+                    available
+                ));
+                assert_inspect_replay(&root, &output, &expected).await;
+            } else {
+                assert!(data["cursor"].is_null());
+                assert_eq!(data["results_omitted"], true);
+            }
+        }
+    }
+}
+
+async fn assert_inspect_replay(root: &Path, output: &ToolOutput, expected: &str) {
+    let metadata = output.structured_content.as_ref().unwrap();
+    let cursor = &metadata["cursor"];
+    assert_eq!(cursor["tool"], "read_slices", "{metadata}");
+    let args = &cursor["arguments"];
+    let slice = &args["slices"][0];
+    let mut reconstructed: Vec<_> = output
+        .text
+        .lines()
+        .zip(expected.lines())
+        .take_while(|(sent, line)| sent == line)
+        .map(|(sent, _)| sent)
+        .collect();
+    assert_eq!(slice["start_line"], reconstructed.len() + 1);
+    assert_eq!(slice["end_line"], expected.lines().count());
+    assert_eq!(slice["expected_rev"], content_rev(expected));
+    assert_eq!(
+        metadata["remaining"],
+        expected.lines().count() - reconstructed.len()
+    );
+    let tail =
+        agyrs_outline::run_read_slices(args.clone(), root, ToolRuntimeConfig::default()).await;
+    assert!(!tail.is_error, "{}", tail.text);
+    assert_eq!(tail.structured_content.as_ref().unwrap()["complete"], true);
+    for row in tail.text.lines().skip(1) {
+        let (line, content) = row.split_once(':').unwrap();
+        assert_eq!(line.parse::<usize>().unwrap(), reconstructed.len() + 1);
+        reconstructed.push(content);
+    }
+    assert_eq!(reconstructed.join("\n"), expected);
+}
+
+#[tokio::test]
+async fn inspect_records_only_delivered_definition_lines_in_its_session() {
+    let fixture = Fixture::new();
+    let session = "inspect-coverage-session";
+    let output = run_inspect_tool_scoped(
+        json!({"path":"src/lib.rs","symbol":"parse_id","mode":"static"}),
+        &fixture.0,
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+        None,
+        &[],
+        session,
+    )
+    .await;
+    assert!(!output.is_error, "{}", output.text);
+    assert!(output.text.contains("input + 1"), "{}", output.text);
+
+    let root = agyrs_core::paths::canonicalize_best_effort(&fixture.0);
+    let readings = agyrs_outline::coverage::recent(session, &root);
+    assert_eq!(readings.len(), 1);
+    assert_eq!(readings[0].path, "src/lib.rs");
+    assert_eq!(readings[0].delivery.ranges, [(1, 3)]);
+    assert!(
+        readings[0]
+            .delivery
+            .origins
+            .contains(&agyrs_outline::coverage::Origin::Inspect)
+    );
+    assert!(agyrs_outline::coverage::recent("other-inspect-session", &root).is_empty());
 }
 
 #[tokio::test]
@@ -341,7 +607,9 @@ async fn explicit_modes_and_timeout_budget_are_enforced() {
         .ctx()
         .run(serde_json::from_value(args("warm")).unwrap(), &cold_manager)
         .await
-        .unwrap();
+        .unwrap()
+        .output
+        .text;
     assert!(warm.contains("no ready LSP"), "{warm}");
     assert!(cold_manager.status_snapshot(&[]).servers.is_empty());
     let required = disabled(fixture.ctx(), args("required")).await.unwrap_err();

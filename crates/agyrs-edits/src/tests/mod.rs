@@ -78,8 +78,8 @@ pub(crate) fn require_symlink_or_skip(name: &str, err: &std::io::Error) -> bool 
         })
     };
     let require = env_truthy("CI") || env_truthy("AGYRS_REQUIRE_SYMLINKS");
-    let is_win_priv_err = cfg!(windows)
-        && (err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314));
+    let is_win_priv_err =
+        err.kind() == std::io::ErrorKind::PermissionDenied || err.raw_os_error() == Some(1314);
     assert!(
         !require && is_win_priv_err,
         "{name}: symlink creation failed: {err}"

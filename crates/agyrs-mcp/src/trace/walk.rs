@@ -47,11 +47,7 @@ impl Step {
 
 fn path_key(path: &Path) -> String {
     let path = path.to_string_lossy().replace('\\', "/");
-    if cfg!(windows) {
-        path.to_ascii_lowercase()
-    } else {
-        path
-    }
+    path.to_ascii_lowercase()
 }
 
 struct Evidence<'graph> {

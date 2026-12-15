@@ -356,7 +356,7 @@ pub(crate) fn read_and_plan_text_hunks(
     let mut planned = plan_hunks_for_content(
         &normalized_original,
         &hunks,
-        &item.rel_path,
+        (src_path, &item.rel_path),
         stale.as_ref().map(|(_, rev)| rev.as_str()),
         options.strict_rev,
         symbol_spans,

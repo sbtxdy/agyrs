@@ -2,21 +2,42 @@
 .SYNOPSIS
     Verify a packaged agyrs Windows release directory (and optional SHA256SUMS.txt).
 .DESCRIPTION
-    Checks PE FileVersionInfo, embedded RT_MANIFEST XML (longPathAware, asInvoker, version),
+    Use -ListScripts to get the script filenames for packaging. With -PackageDir, check
+    the extracted installer files, exact scripts directory contents, PE FileVersionInfo,
+    embedded RT_MANIFEST XML (longPathAware, asInvoker, version),
     optional SHA256SUMS.txt formatting and digests, and sandboxed CLI/MCP black-box execution.
 #>
-[CmdletBinding()]
+[CmdletBinding(DefaultParameterSetName = "Verify")]
 param(
-    [Parameter(Mandatory)]
+    [Parameter(Mandatory, ParameterSetName = "Verify")]
     [string]$PackageDir,
 
+    [Parameter(ParameterSetName = "Verify")]
     [string]$ChecksumsFile = "",
 
-    [string]$ExpectedVersion = ""
+    [Parameter(ParameterSetName = "Verify")]
+    [string]$ExpectedVersion = "",
+
+    [Parameter(Mandatory, ParameterSetName = "ListScripts")]
+    [switch]$ListScripts
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
+
+$releaseScripts = @(
+    "sync-plugin.ps1"
+    "sync-codex.ps1"
+    "build-snapshot.ps1"
+    "test-guards.ps1"
+    "verify-install.mjs"
+    "verify-antigravity.mjs"
+    "child-env.mjs"
+    "verify-release.ps1"
+)
+if ($ListScripts) {
+    return $releaseScripts
+}
 
 function Read-PeUInt16 {
     param([byte[]]$Bytes, [int]$Offset)
@@ -173,7 +194,6 @@ function Invoke-SandboxedExe {
         [string]$Arguments,
         [string]$WorkingDir,
         [string]$LocalAppDataDir,
-        [string]$XdgStateDir,
         [string]$IpcDir,
         [string]$StdinText = "",
         [int]$TimeoutMs = 15000
@@ -191,7 +211,6 @@ function Invoke-SandboxedExe {
     $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
 
     $psi.Environment["LOCALAPPDATA"] = $LocalAppDataDir
-    $psi.Environment["XDG_STATE_HOME"] = $XdgStateDir
     $psi.Environment["AGYRS_IPC_DIR"] = $IpcDir
     [void]$psi.Environment.Remove("AGYRS_IPC_ENDPOINT")
     [void]$psi.Environment.Remove("AGYRS_IPC_TOKEN")
@@ -237,12 +256,41 @@ if (-not (Test-Path -LiteralPath $exePath -PathType Leaf)) {
     throw "Package executable not found: $exePath"
 }
 
+# The installer selects a source build when Cargo.toml is present.
+if (Test-Path -LiteralPath (Join-Path $resolvedPackageDir "Cargo.toml")) {
+    throw "Prebuilt package must omit Cargo.toml"
+}
+$requiredFiles = @(
+    "LICENSE"
+    "plugin/plugin.json"
+    "plugin/assets/logo.svg"
+    "plugin/mcp_config.template.json"
+    "plugin/hooks.template.json"
+    "plugin/rules/AGENTS.windows.md"
+    "plugin/rules/AGENTS.windows-code.md"
+    "codex/plugin.json"
+    "codex/marketplace.json"
+    "codex/mcp.json"
+    "codex/hooks.json"
+    "skills/agyrs-code-intel/SKILL.md"
+    "skills/agyrs-edit-shell/SKILL.md"
+    foreach ($name in $releaseScripts) { "scripts/$name" }
+)
+foreach ($relativePath in $requiredFiles) {
+    if (-not (Test-Path -LiteralPath (Join-Path $resolvedPackageDir $relativePath) -PathType Leaf)) {
+        throw "Missing required package file: $relativePath"
+    }
+}
+$scriptsDir = Join-Path $resolvedPackageDir "scripts"
+foreach ($entry in (Get-ChildItem -LiteralPath $scriptsDir -Force)) {
+    if ($entry.PSIsContainer -or $releaseScripts -cnotcontains $entry.Name) {
+        throw "Unexpected package entry: scripts/$($entry.Name)"
+    }
+}
+
 $resolvedVersion = $ExpectedVersion.Trim()
 if ([string]::IsNullOrWhiteSpace($resolvedVersion)) {
     $pluginJsonPath = Join-Path $resolvedPackageDir "plugin\plugin.json"
-    if (-not (Test-Path -LiteralPath $pluginJsonPath -PathType Leaf)) {
-        throw "ExpectedVersion omitted and plugin.json not found: $pluginJsonPath"
-    }
     $pluginMeta = (Get-Content -LiteralPath $pluginJsonPath -Raw -Encoding UTF8) | ConvertFrom-Json
     $resolvedVersion = [string]$pluginMeta.version
 }
@@ -341,16 +389,14 @@ if (-not [string]::IsNullOrWhiteSpace($ChecksumsFile)) {
 # 4. Sandboxed black-box CLI + MCP smoke tests
 $sandboxRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("agyrs-verify-release-" + [System.Guid]::NewGuid().ToString("N"))
 $localAppDataDir = Join-Path $sandboxRoot "localappdata"
-$xdgStateDir = Join-Path $sandboxRoot "xdg-state"
 $ipcDir = Join-Path $sandboxRoot "ipc"
 [void](New-Item -ItemType Directory -Path $localAppDataDir -Force)
-[void](New-Item -ItemType Directory -Path $xdgStateDir -Force)
 [void](New-Item -ItemType Directory -Path $ipcDir -Force)
 
 try {
     $verRun = Invoke-SandboxedExe -ExePath $exePath -Arguments "--version" `
         -WorkingDir $sandboxRoot -LocalAppDataDir $localAppDataDir `
-        -XdgStateDir $xdgStateDir -IpcDir $ipcDir
+        -IpcDir $ipcDir
     if ($verRun.ExitCode -ne 0) {
         throw "agyrs --version failed (exit $($verRun.ExitCode)): $($verRun.Stderr)"
     }
@@ -360,7 +406,7 @@ try {
 
     $biRun = Invoke-SandboxedExe -ExePath $exePath -Arguments "--build-info" `
         -WorkingDir $sandboxRoot -LocalAppDataDir $localAppDataDir `
-        -XdgStateDir $xdgStateDir -IpcDir $ipcDir
+        -IpcDir $ipcDir
     if ($biRun.ExitCode -ne 0) {
         throw "agyrs --build-info failed (exit $($biRun.ExitCode)): $($biRun.Stderr)"
     }
@@ -381,7 +427,7 @@ try {
 
     $mcpRun = Invoke-SandboxedExe -ExePath $exePath -Arguments "mcp" `
         -WorkingDir $sandboxRoot -LocalAppDataDir $localAppDataDir `
-        -XdgStateDir $xdgStateDir -IpcDir $ipcDir -StdinText $mcpWire
+        -IpcDir $ipcDir -StdinText $mcpWire
     if ($mcpRun.ExitCode -ne 0) {
         throw "agyrs mcp smoke test failed (exit $($mcpRun.ExitCode)): $($mcpRun.Stderr)"
     }

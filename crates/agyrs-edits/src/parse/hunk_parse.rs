@@ -12,7 +12,9 @@ use agyrs_core::ToolOutput;
 use agyrs_core::args::{
     ArrayParseError, CorruptedItem, collect_unknown_key_errors, parse_maybe_json_array,
 };
+use agyrs_core::lang::{FileLang, detect_file_lang};
 use serde_json::{Map, Value};
+use std::path::Path;
 
 pub(crate) struct ParsedJsonEdit {
     pub(crate) path: Option<String>,
@@ -32,7 +34,25 @@ pub(crate) struct ParsedJsonEdit {
     pub(crate) entry_errors: Vec<String>,
 }
 
-fn parse_ast_edit(raw: &Value) -> Result<AstEdit, String> {
+fn infer_ast_language(path: &str) -> Option<&'static str> {
+    Some(match detect_file_lang(Path::new(path))? {
+        FileLang::Rust => "rs",
+        FileLang::JavaScript => "js",
+        FileLang::TypeScript => "ts",
+        FileLang::Tsx => "tsx",
+        FileLang::Python => "py",
+        FileLang::Go => "go",
+        FileLang::C => "c",
+        FileLang::Cpp => "cpp",
+        FileLang::CSharp => "cs",
+        FileLang::PowerShell => "powershell",
+        FileLang::Java => "java",
+        FileLang::Bash => "bash",
+        _ => return None,
+    })
+}
+
+fn parse_ast_edit(raw: &Value, path: Option<&str>) -> Result<AstEdit, String> {
     let obj = raw
         .as_object()
         .ok_or_else(|| "'ast' must be an object".to_owned())?;
@@ -48,7 +68,13 @@ fn parse_ast_edit(raw: &Value) -> Result<AstEdit, String> {
             .ok_or_else(|| format!("'ast.{key}' requires a string (only replacement may be empty)"))
     };
     Ok(AstEdit {
-        language: required("language")?,
+        language: match obj.get("language") {
+            None | Some(Value::Null) => path
+                .and_then(infer_ast_language)
+                .ok_or("cannot infer 'ast.language' from path; specify a supported language")?
+                .to_owned(),
+            Some(_) => required("language")?,
+        },
         pattern: required("pattern")?,
         replacement: required("replacement")?,
         match_id: obj
@@ -145,8 +171,39 @@ fn parse_positive_line_number(val: &Value, field: &str) -> Result<usize, String>
         .ok_or_else(|| format!("Invalid {field}: {val} (must be integer >= 1)"))
 }
 
+fn active_hunk_key(key: &str, value: &Value) -> bool {
+    is_flat_hunk_key(key)
+        && !value.is_null()
+        && !(matches!(key, "replace_all" | "ignore_indentation" | "regex")
+            && value == &Value::Bool(false))
+}
+
 pub(crate) fn normalize_edit_hunk(raw: &Map<String, Value>) -> Result<EditHunk, Vec<String>> {
     let mut errors = collect_unknown_hunk_key_errors(raw);
+
+    if let Some(pointer) = raw.get("config_path").filter(|v| !v.is_null()) {
+        if raw.iter().any(|(key, value)| {
+            !matches!(key.as_str(), "config_path" | "replacement") && active_hunk_key(key, value)
+        }) {
+            errors.push("'config_path' requires only 'replacement' as its literal value".into());
+        }
+        let Some(pointer) = pointer.as_str().filter(|s| !s.is_empty()) else {
+            errors.push("'config_path' must be a non-empty JSON Pointer string".into());
+            return Err(errors);
+        };
+        let Some(replacement) = raw.get("replacement").and_then(Value::as_str) else {
+            errors.push("'config_path' requires a 'replacement' string".into());
+            return Err(errors);
+        };
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        return Ok(EditHunk {
+            config_path: Some(pointer.to_owned()),
+            replacement: replacement.to_owned(),
+            ..Default::default()
+        });
+    }
 
     let mut read_str = |key: &str, non_empty: bool| -> String {
         match raw.get(key) {
@@ -352,12 +409,7 @@ pub(crate) fn parse_and_normalize_input_edits(
         let mut normalized_hunks = Vec::new();
         let mut active_flat_keys: Vec<&str> = entry_obj
             .iter()
-            .filter(|(k, v)| {
-                is_flat_hunk_key(k)
-                    && !v.is_null()
-                    && !(matches!(k.as_str(), "replace_all" | "ignore_indentation" | "regex")
-                        && **v == Value::Bool(false))
-            })
+            .filter(|(k, v)| active_hunk_key(k, v))
             .map(|(k, _)| k.as_str())
             .collect();
         active_flat_keys.sort_unstable();
@@ -399,7 +451,10 @@ pub(crate) fn parse_and_normalize_input_edits(
         let patch = optional_string("patch");
         let config_path = optional_string("config_path");
         let ast_value = entry_obj.get("ast").filter(|value| !value.is_null());
-        let ast = match ast_value.map(parse_ast_edit).transpose() {
+        let ast = match ast_value
+            .map(|raw| parse_ast_edit(raw, path.as_deref()))
+            .transpose()
+        {
             Ok(edit) => edit,
             Err(err) => {
                 entry_errors.push(err);
@@ -607,6 +662,13 @@ pub(crate) fn parse_and_normalize_input_edits(
                     normalized_hunks.extend(resolved);
                 }
             }
+        }
+
+        if (has_symbol_op || !symbol_edits.is_empty() || ast.is_some())
+            && normalized_hunks.iter().any(|h| h.config_path.is_some())
+        {
+            entry_errors
+                .push("'config_path' requires only 'replacement' as its literal value".into());
         }
 
         parsed_edits.push(ParsedJsonEdit {

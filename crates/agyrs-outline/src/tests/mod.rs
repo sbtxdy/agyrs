@@ -9,6 +9,7 @@ mod read_slices;
 mod rich_filter_and_fields;
 mod tool_and_render;
 mod ts_symbols;
+mod windows;
 
 use crate::TreeSitterAstAnalyzer;
 use agyrs_core::{AstAnalyzer, OutlineSymbol};

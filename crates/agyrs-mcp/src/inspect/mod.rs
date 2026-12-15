@@ -250,7 +250,7 @@ impl Context {
         })
     }
 
-    async fn run(self, args: InspectArgs, manager: &LspManager) -> Result<String, String> {
+    async fn run(self, args: InspectArgs, manager: &LspManager) -> Result<report::Report, String> {
         self.check()?;
         let timeout = check_range(args.timeout_ms, "timeout_ms", 1, MAX_TIMEOUT_MS)?;
         if args.warmup {
@@ -276,10 +276,15 @@ impl Context {
                 .await
                 .map_err(|_| format!("LSP warmup timed out after {}ms", budget.as_millis()))?
                 .map_err(|err| format!("LSP warmup failed: {err}"))?;
-            return Ok(format!(
+            let text = format!(
                 "LSP warmup: {} {:?} ({})",
                 state.server_name, state.state, state.project_root
-            ));
+            );
+            return Ok(report::Report::plain(enforce_char_and_byte_budget(
+                &text,
+                self.chars,
+                self.config.inline_max_bytes,
+            )));
         }
         if args.line == Some(0)
             || args.character.is_some() && (args.line.is_none() || args.symbol.is_some())
@@ -324,7 +329,7 @@ impl Context {
             )
         };
         self.check()?;
-        spawn_rayon(move || self.report(target, result))
+        spawn_rayon(move || self.render_report(target, result))
             .await
             .ok_or("Inspection worker failed.")?
     }
@@ -337,6 +342,27 @@ pub(crate) async fn run_inspect_tool(
     analyzer: Arc<dyn AstAnalyzer>,
     cancel: Option<CancellationToken>,
     client_workspace_roots: &[PathBuf],
+) -> ToolOutput {
+    run_inspect_tool_scoped(
+        args,
+        cwd,
+        cfg,
+        analyzer,
+        cancel,
+        client_workspace_roots,
+        "default",
+    )
+    .await
+}
+
+pub(crate) async fn run_inspect_tool_scoped(
+    args: Value,
+    cwd: &Path,
+    cfg: ToolRuntimeConfig,
+    analyzer: Arc<dyn AstAnalyzer>,
+    cancel: Option<CancellationToken>,
+    client_workspace_roots: &[PathBuf],
+    session: &str,
 ) -> ToolOutput {
     let parsed: InspectArgs = match deserialize_lsp_args(args, "inspect") {
         Ok(args) => args,
@@ -369,7 +395,7 @@ pub(crate) async fn run_inspect_tool(
     )
     .await;
     let mut output = match result {
-        Ok(Ok(text)) => ToolOutput::ok(text),
+        Ok(Ok(report)) => return report.into_output(session),
         Ok(Err(err)) => ToolOutput::err(err),
         Err(out) => out,
     };

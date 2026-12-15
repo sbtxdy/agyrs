@@ -224,7 +224,6 @@ pub(super) fn align_indexed_sub_prefix(state: &RepoState, sub_prefix: &str) -> O
     Some(state.dirs[index].rel_posix.clone())
 }
 
-#[cfg(all(test, windows))]
 #[test]
 fn junction_requires_disk_only_in_the_affected_subtree() {
     use crate::tests::TempWorkspace;
@@ -254,7 +253,6 @@ fn junction_requires_disk_only_in_the_affected_subtree() {
     }
 }
 
-#[cfg(all(test, windows))]
 #[tokio::test]
 async fn in_repo_junction_search_uses_lexical_ignore_rules_cold_and_warm() {
     use crate::tests::TempWorkspace;

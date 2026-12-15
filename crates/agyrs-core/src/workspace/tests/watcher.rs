@@ -261,7 +261,6 @@ fn watcher_never_inserts_a_leaf_over_a_directory_or_under_an_unseen_parent() {
     repo.sync_if_needed(false);
     assert_eq!(repo.full_sync_count(), 3);
     assert!(repo.read_state().lookup_dir_idx("new").is_some());
-    #[cfg(windows)]
     assert_eq!(repo.read_state().lookup_dir_idx("NEW"), Some(0));
     assert!(repo.read_state().path_to_idx.contains_key("new/file.rs"));
     fs::remove_dir_all(root).unwrap();

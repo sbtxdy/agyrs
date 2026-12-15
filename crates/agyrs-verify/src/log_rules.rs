@@ -505,35 +505,12 @@ fn parse_go_test_summary_count(trimmed: &str) -> Option<u64> {
     .then_some(1)
 }
 
-/// Explicit runner totals supplement cargo's per-target result lines in mixed logs.
-pub(crate) fn other_runner_test_count(line: &str) -> Option<u64> {
-    let trimmed = line.trim();
-    if let Some(count) = parse_go_test_summary_count(trimmed) {
-        return Some(count);
-    }
-    if trimmed.starts_with("Summary ")
-        && let Some(caps) =
-            static_re!(r"^Summary\s+\[[^\]]+\]\s+(\d+)\s+tests?\s+run\b").captures(trimmed)
-    {
-        return caps[1].parse().ok();
-    }
-    if let Some(rest) = trimmed.strip_prefix("collected ") {
-        let (count, rest) = rest.split_once(' ')?;
-        if matches!(rest.split_whitespace().next(), Some("item" | "items")) {
-            return count.parse().ok();
-        }
-    }
-    // Quiet pytest runs omit the collection line and report only a result summary.
-    let summary = trimmed.trim_matches('=').trim();
-    if !summary.starts_with(|ch: char| ch.is_ascii_digit()) {
-        return None;
-    }
-    let captures = static_re!(r"^([1-9][0-9]*) passed(?:,| in |$)").captures(summary)?;
-    captures[1].parse().ok()
-}
-
 mod node;
-pub(crate) use node::node_tests;
+mod runners;
+use node::node_tests;
+#[cfg(test)]
+use runners::other_runner_test_count;
+pub(crate) use runners::{TestEvidence, test_evidence};
 
 fn has_ws_then_non_ws(s: &str) -> bool {
     let mut chars = s.chars();

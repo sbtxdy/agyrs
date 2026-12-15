@@ -1,4 +1,6 @@
 use super::*;
+use agyrs_core::continuation::overhead;
+use agyrs_core::spill::exceeds_wire_budget;
 use agyrs_lsp::LspLanguage;
 use agyrs_outline::TreeSitterAstAnalyzer;
 use std::collections::HashMap;
@@ -421,6 +423,9 @@ async fn trace_budgets_cancellation_and_disabled_lsp() {
 async fn trace_marks_wire_only_truncation_and_keeps_timings() {
     use agyrs_core::limits::{HostKind, HostProfile};
 
+    if !crate::isolated_plugin_data::in_child() {
+        return;
+    }
     let fixture = Fixture::new();
     let mut source = String::from("fn s(){");
     for i in 0..16 {
@@ -470,6 +475,136 @@ async fn trace_marks_wire_only_truncation_and_keeps_timings() {
     assert_timings(data);
     let wire = json!({"jsonrpc":"2.0", "id":"a".repeat(64), "result":result});
     assert!(wire.to_string().len() <= cfg.inline_max_bytes);
+}
+
+#[tokio::test]
+async fn trace_spill_cursor_reconstructs_every_report_line() {
+    if !crate::isolated_plugin_data::in_child() {
+        return;
+    }
+    let fixture = Fixture::new();
+    let mut source = String::from("fn root(){");
+    for index in 0..80 {
+        source.push_str(&format!("n{index:03}();"));
+    }
+    source.push_str("}\n");
+    for index in 0..80 {
+        source.push_str(&format!("fn n{index:03}() {{}}\n"));
+    }
+    fs::write(fixture.0.join("spill.rs"), source).unwrap();
+    let query = |max_chars, cfg| {
+        run_trace_tool(
+            json!({"symbol":"root", "path":"spill.rs", "max_depth":1,
+                "max_results":120, "max_chars":max_chars}),
+            &fixture.0,
+            cfg,
+            Arc::new(TreeSitterAstAnalyzer),
+            None,
+            &[],
+        )
+    };
+    let full_cfg = ToolRuntimeConfig {
+        spill_enabled: true,
+        ..ToolRuntimeConfig::with_inline_max_bytes(16 * 1024)
+    };
+    let baseline = query(full_cfg.inline_max_bytes, full_cfg).await;
+    assert!(!baseline.is_error, "{}", baseline.text);
+    let data = baseline.structured_content.unwrap();
+    assert_eq!(data["complete"], true);
+    assert!(data.get("cursor").is_none());
+    assert_timings(&data);
+    let expected = format!("[partial] {}", baseline.text);
+    assert_eq!(expected.lines().count(), 81);
+
+    let cfg = ToolRuntimeConfig {
+        inline_max_bytes: 2048,
+        ..full_cfg
+    };
+    let first = query(cfg.inline_max_bytes, cfg).await;
+    assert!(
+        first.text.starts_with("[partial] [static]"),
+        "{}",
+        first.text
+    );
+    assert_trace_replay(first, &fixture.0, cfg, &expected).await;
+
+    // A compact footer may leave no room for even the first report line.
+    let compact = query(64, full_cfg).await;
+    assert!(compact.text.chars().count() <= 64);
+    assert_eq!(
+        compact.structured_content.as_ref().unwrap()["remaining"],
+        81
+    );
+    assert_trace_replay(compact, &fixture.0, cfg, &expected).await;
+
+    let capped = query(
+        64,
+        ToolRuntimeConfig {
+            spill_max_chars: 512,
+            ..full_cfg
+        },
+    )
+    .await;
+    let data = capped.structured_content.unwrap();
+    assert_eq!(data["complete"], false);
+    assert_eq!(data["results_omitted"], true);
+    assert_eq!(data.get("cursor"), Some(&Value::Null));
+    assert_eq!(data.get("remaining"), Some(&Value::Null));
+}
+
+async fn assert_trace_replay(
+    first: ToolOutput,
+    cwd: &Path,
+    cfg: ToolRuntimeConfig,
+    expected: &str,
+) {
+    assert!(!first.is_error, "{}", first.text);
+    let mut data = first.structured_content.unwrap();
+    assert_timings(&data);
+    assert_eq!(data["results_omitted"], false);
+    let slice = &data["cursor"]["arguments"]["slices"][0];
+    let snapshot = fs::read_to_string(slice["path"].as_str().unwrap()).unwrap();
+    assert_eq!(snapshot, expected);
+    let revision = agyrs_core::rev::content_rev(expected);
+    let total = expected.lines().count();
+    let mut rows: Vec<String> = first
+        .text
+        .lines()
+        .zip(expected.lines())
+        .take_while(|(actual, original)| actual == original)
+        .map(|(line, _)| line.to_owned())
+        .collect();
+    let mut pages = 0;
+    while rows.len() < total {
+        assert_eq!(data["complete"], false);
+        assert_eq!(data["remaining"], total - rows.len());
+        assert_eq!(data["cursor"]["tool"], "read_slices");
+        let args = &data["cursor"]["arguments"];
+        let slice = &args["slices"][0];
+        assert_eq!(slice["expected_rev"], revision);
+        assert_eq!(slice["start_line"], rows.len() + 1);
+        assert_eq!(slice["end_line"], total);
+        let page = crate::hooks::read_slices(args.clone(), cwd, cfg, Default::default()).await;
+        assert!(!page.is_error, "{}", page.text);
+        let before = rows.len();
+        for line in page.text.lines() {
+            let Some((number, row)) = line.split_once(':') else {
+                continue;
+            };
+            if let Ok(number) = number.parse::<usize>() {
+                assert_eq!(number, rows.len() + 1, "skipped or repeated trace row");
+                rows.push(row.to_owned());
+            }
+        }
+        assert!(rows.len() > before, "{}", page.text);
+        data = page.structured_content.unwrap();
+        pages += 1;
+    }
+    assert!(pages > 1);
+    assert_eq!(data["complete"], true);
+    assert_eq!(data["remaining"], 0);
+    assert_eq!(data.get("cursor"), Some(&Value::Null));
+    assert_eq!(rows.join("\n"), expected);
 }
 
 #[tokio::test]

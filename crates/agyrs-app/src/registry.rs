@@ -42,61 +42,36 @@ pub(crate) const CODEX_TOOL_PREFIX: &str = "mcp__agyrs__";
 
 pub const DEFAULT_UNIFIED_SHELL_TOOLS: &[&str] = &["exec", "exec_batch", "log_read"];
 
+const CLI_DIAGNOSTICS: &[(&str, &str, &str)] = &[
+    ("doctor", "doctor", " --json"),
+    ("port_listeners", "port-listeners", " <PORT> --json"),
+    ("file_locks", "file-locks", " <PATH> --json"),
+];
+
 pub(crate) fn moved_tool_hint(name: &str, help: bool) -> Option<String> {
-    enum MovedHint {
-        Analyze {
-            action: &'static str,
-            cli: &'static str,
-            args: &'static str,
-        },
-        CliOnly {
-            cli: &'static str,
-            args: &'static str,
-        },
-    }
-    let moved = match name {
-        "doctor" => MovedHint::CliOnly {
-            cli: "doctor",
-            args: " --json",
-        },
-        "port_listeners" => MovedHint::CliOnly {
-            cli: "port-listeners",
-            args: " <PORT> --json",
-        },
-        "file_locks" => MovedHint::CliOnly {
-            cli: "file-locks",
-            args: " <PATH> --json",
-        },
-        "lsp" | "lsp_status" => MovedHint::CliOnly {
-            cli: "lsp",
-            args: " status",
-        },
-        _ => {
+    let (canonical, cli, example) =
+        if let Some(&entry) = CLI_DIAGNOSTICS.iter().find(|&&(tool, _, _)| tool == name) {
+            entry
+        } else {
             let spec = IPC_ONLY_CODE_TOOL_SPECS
                 .iter()
                 .find(|spec| spec.name == name || spec.cli_subcommand == name);
             let canonical = spec.map_or(name, |spec| spec.name);
-            let &action = ANALYZE_ACTIONS
-                .iter()
-                .find(|&&action| action == canonical)?;
+            if canonical != "lsp_status" && !ANALYZE_ACTIONS.contains(&canonical) {
+                return None;
+            }
             let cli = spec.map_or("analyze", |spec| spec.cli_subcommand);
-            let args = match action {
+            let args = match canonical {
                 "diff_impact" | "affected_tests" => " --base HEAD",
                 "dep_graph" => " <PATHS...> --direction both",
                 "symbol_refs" => " <SYMBOL>",
                 "pack_context" | "diagnostics" => " <PATHS...>",
                 "semantic_refs" => " <PATH> [SYMBOL]",
+                "lsp_status" => " status",
                 _ => "",
             };
-            MovedHint::Analyze { action, cli, args }
-        }
-    };
-    let (canonical, cli, example) = match moved {
-        MovedHint::Analyze { action, cli, args } => (action, cli, args),
-        MovedHint::CliOnly { cli, args } => {
-            (if name == "lsp" { "lsp_status" } else { name }, cli, args)
-        }
-    };
+            (canonical, cli, args)
+        };
     let example = if cli == "analyze" {
         format!(" {canonical}")
     } else {
@@ -116,8 +91,8 @@ pub(crate) fn moved_tool_hint(name: &str, help: bool) -> Option<String> {
             _ => {}
         }
     }
-    if let MovedHint::Analyze { action, .. } = moved {
-        msg.push_str(&format!(" (or MCP `analyze` with action '{action}')"));
+    if ANALYZE_ACTIONS.contains(&canonical) {
+        msg.push_str(&format!(" (or MCP `analyze` with action '{canonical}')"));
     }
     msg.push('.');
     Some(msg)
@@ -367,6 +342,103 @@ impl Registry {
         self.build_definitions(Some(code), host)
     }
 
+    /// Describe the complete compiled catalog, independent of this invocation's filters.
+    fn manifest() -> Value {
+        let defaults =
+            |profile| Self::select(profile, None, None, false).expect("built-in profile has tools");
+        let all = defaults(Profile::All);
+        let code = defaults(Profile::Code);
+        let shell = defaults(Profile::Shell);
+        let tools = catalog()
+            .map(|entry| {
+                let engine = match entry.engine {
+                    Engine::Code(_) => "code",
+                    Engine::Shell => "shell",
+                };
+                json!({
+                    "name": entry.name,
+                    "engine": engine,
+                    "cli_subcommand": entry.cli,
+                    "read_only": entry.read_only,
+                    "default_eager": entry.default_eager,
+                    "codex_eager": all.is_eager_for(HostKind::Codex, entry.name),
+                })
+            })
+            .collect::<Vec<_>>();
+        let default_eager: Vec<_> = catalog()
+            .filter(|entry| entry.default_eager && all.find(entry.name).is_some())
+            .map(|entry| entry.name)
+            .collect();
+        let code_eager: Vec<_> = catalog()
+            .filter(|entry| entry.default_eager && code.find(entry.name).is_some())
+            .map(|entry| entry.name)
+            .collect();
+        let codex_eager: Vec<_> = catalog()
+            .filter(|entry| all.is_eager_for(HostKind::Codex, entry.name))
+            .map(|entry| entry.name)
+            .collect();
+        let shell_eager: Vec<_> = catalog()
+            .filter(|entry| shell.is_eager_for(HostKind::Generic, entry.name))
+            .map(|entry| entry.name)
+            .collect();
+        let ipc_only: Vec<_> = IPC_ONLY_CODE_TOOL_SPECS.iter().map(|s| s.name).collect();
+        let cli_only: Vec<_> = CLI_DIAGNOSTICS
+            .iter()
+            .map(|d| d.0)
+            .chain(ipc_only.iter().copied())
+            .collect();
+        let empty = serde_json::Map::new();
+        let root_tools: Vec<_> = agyrs_mcp::ipc::IPC_FORWARDABLE_TOOLS
+            .iter()
+            .copied()
+            .filter(|name| agyrs_mcp::protocol::tool_needs_workspace_roots(name, &empty))
+            .collect();
+        let root_actions: Vec<_> = ANALYZE_ACTIONS
+            .iter()
+            .copied()
+            .filter(|action| {
+                let args = serde_json::Map::from_iter([("action".into(), json!(action))]);
+                agyrs_mcp::protocol::tool_needs_workspace_roots("analyze", &args)
+            })
+            .collect();
+        let file_writes: Vec<_> = TOOL_SPECS
+            .iter()
+            .map(|s| s.name)
+            .filter(|name| agyrs_mcp::protocol::is_file_write_tool(name))
+            .collect();
+        json!({
+            "schema_version": 1,
+            "tools": tools,
+            "profiles": {
+                "all": all.tool_names(),
+                "code": code.tool_names(),
+                "code+verify": defaults(Profile::CodeVerify).tool_names(),
+                "shell": shell.tool_names(),
+            },
+            "inline_max_bytes": {
+                "generic": HostKind::Generic.inline_default(),
+                "antigravity": HostKind::Antigravity.inline_default(),
+                "codex": HostKind::Codex.inline_default(),
+            },
+            "default_eager_tools": default_eager,
+            "code_eager_tools": code_eager,
+            "codex_eager_tools": codex_eager,
+            "default_unified_shell_tools": DEFAULT_UNIFIED_SHELL_TOOLS,
+            "cli_only_tools": cli_only,
+            "ipc_only_code_tools": ipc_only,
+            "ipc_forwardable_tools": agyrs_mcp::ipc::IPC_FORWARDABLE_TOOLS,
+            "file_write_tools": file_writes,
+            "read_only_denied_tools": catalog()
+                .filter(|entry| !entry.read_only)
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>(),
+            "workspace_root_tools": root_tools,
+            "workspace_root_actions": root_actions,
+            "shell_eager_tools": shell_eager,
+            "analyze_actions": ANALYZE_ACTIONS.as_slice(),
+        })
+    }
+
     fn resolve_schema_target(
         &self,
         raw: &str,
@@ -431,6 +503,7 @@ impl Registry {
                 Ok(v) => v,
                 Err(outcome) => return outcome,
             },
+            None if parsed.manifest => Self::manifest(),
             None if parsed.skills => render(self, schema_host.unwrap_or(environment.kind)),
             None => json!({"tools": self.enabled.iter().map(build).collect::<Vec<_>>()}),
         };
@@ -445,12 +518,14 @@ impl Registry {
 struct SchemaArgs<'a> {
     pretty: bool,
     skills: bool,
+    manifest: bool,
     target: Option<&'a str>,
 }
 
 fn parse_schema_args(args: &[String]) -> Result<SchemaArgs<'_>, CliOutcome> {
     let mut pretty = false;
     let mut skills = false;
+    let mut manifest = false;
     let mut target = None;
     let mut literal = false;
     for arg in args {
@@ -470,6 +545,7 @@ fn parse_schema_args(args: &[String]) -> Result<SchemaArgs<'_>, CliOutcome> {
         let (flag, inline) = agyrs_mcp::cli::split_flag(arg);
         match flag {
             "--skills" if inline.is_none() => skills = true,
+            "--manifest" if inline.is_none() => manifest = true,
             "--pretty" => match inline {
                 None => pretty = true,
                 Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
@@ -485,7 +561,7 @@ fn parse_schema_args(args: &[String]) -> Result<SchemaArgs<'_>, CliOutcome> {
             "-h" | "--help" if inline.is_none() => {
                 return Err(CliOutcome::ok(
                     agyrs_mcp::cli::subcommand_help_text("schema")
-                        .unwrap_or("Usage: agyrs schema [TOOL | --skills] [--pretty]"),
+                        .unwrap_or("Usage: agyrs schema [TOOL | --skills | --manifest] [--pretty]"),
                 ));
             }
             s if s.starts_with('-') => {
@@ -501,6 +577,11 @@ fn parse_schema_args(args: &[String]) -> Result<SchemaArgs<'_>, CliOutcome> {
             }
         }
     }
+    if manifest && (skills || target.is_some()) {
+        return Err(CliOutcome::usage_err(
+            "Use schema --manifest without --skills or a tool name.",
+        ));
+    }
     if skills && target.is_some() {
         return Err(CliOutcome::usage_err(
             "Use schema --skills without a tool name.",
@@ -509,6 +590,7 @@ fn parse_schema_args(args: &[String]) -> Result<SchemaArgs<'_>, CliOutcome> {
     Ok(SchemaArgs {
         pretty,
         skills,
+        manifest,
         target,
     })
 }
@@ -760,6 +842,67 @@ mod tests {
     }
 
     #[test]
+    fn schema_manifest_tracks_catalog_profiles_and_real_analyze_routes() {
+        let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
+        let filtered = Registry::select(Profile::Code, Some("inspect"), Some("none"), true)
+            .expect("restricted registry");
+        let manifest = defaults.schema(&["--manifest".into()]);
+        assert_eq!(manifest.exit_code, 0, "{}", manifest.stderr);
+        let data: Value = serde_json::from_str(&manifest.stdout).expect("manifest");
+        let pretty = filtered.schema(&["--manifest".into(), "--pretty".into()]);
+        assert_eq!(
+            pretty.stdout,
+            serde_json::to_string_pretty(&data).expect("pretty")
+        );
+        assert_eq!(data["schema_version"], 1);
+        assert_eq!(data["profiles"]["all"], json!(defaults.tool_names()));
+        assert_eq!(
+            data["default_unified_shell_tools"],
+            json!(DEFAULT_UNIFIED_SHELL_TOOLS)
+        );
+        assert_eq!(data["shell_eager_tools"], json!(["exec"]));
+        let denied: Vec<_> = catalog()
+            .filter(|entry| !entry.read_only)
+            .map(|entry| entry.name)
+            .collect();
+        assert_eq!(data["read_only_denied_tools"], json!(denied));
+        let entries = data["tools"].as_array().expect("catalog");
+        assert_eq!(entries.len(), Registry::all_tool_names().len());
+        let all_names = Registry::all_tool_names().join(",");
+        let registry = Registry::select(Profile::All, Some(&all_names), None, false).expect("full");
+        for (entry, tool) in entries.iter().zip(&registry.enabled) {
+            assert_eq!(entry["name"], tool.name);
+            assert_eq!(entry["read_only"], tool.read_only);
+            assert_eq!(entry["default_eager"], registry.eager.contains(tool.name));
+            assert_eq!(
+                entry["codex_eager"],
+                registry.is_eager_for(HostKind::Codex, tool.name)
+            );
+        }
+        let schema = defaults.schema(&["analyze".into()]);
+        let schema: Value = serde_json::from_str(&schema.stdout).expect("analyze schema");
+        assert_eq!(
+            data["analyze_actions"],
+            schema["inputSchema"]["properties"]["action"]["enum"]
+        );
+        for action in ANALYZE_ACTIONS.iter() {
+            let hint = format!("MCP `analyze` with action '{action}'");
+            let moved = defaults.schema(&[(*action).into()]);
+            assert_eq!(moved.exit_code, 2);
+            assert!(moved.stderr.contains(&hint), "{}", moved.stderr);
+            assert!(crate::session_helpers::format_unknown_tool_error(action).contains(&hint));
+        }
+        for invalid in ["inspect", "--skills", "--manifest=true"] {
+            assert_eq!(
+                defaults
+                    .schema(&["--manifest".into(), invalid.into()])
+                    .exit_code,
+                2
+            );
+        }
+    }
+
+    #[test]
     fn schema_help_reuses_full_subcommand_help_with_examples() {
         let defaults = Registry::select(Profile::All, None, None, false).expect("defaults");
         let expected =
@@ -771,6 +914,7 @@ mod tests {
             assert_eq!(out.stdout, expected);
             assert!(out.stdout.contains("Examples:"));
             assert!(out.stdout.contains("--pretty"));
+            assert!(out.stdout.contains("--manifest"));
         }
     }
 
@@ -1062,8 +1206,20 @@ mod tests {
             ("doctor", "doctor", None),
             ("port_listeners", "port-listeners", None),
             ("file_locks", "file-locks", None),
-            ("lsp", "lsp", None),
-            ("lsp_status", "lsp", None),
+            (
+                "lsp",
+                "lsp",
+                ANALYZE_ACTIONS
+                    .contains(&"lsp_status")
+                    .then_some("lsp_status"),
+            ),
+            (
+                "lsp_status",
+                "lsp",
+                ANALYZE_ACTIONS
+                    .contains(&"lsp_status")
+                    .then_some("lsp_status"),
+            ),
         ] {
             let moved = code.schema(&to_args(&[target]));
             assert_eq!(moved.exit_code, 2, "target={target}");

@@ -6,11 +6,18 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
+import { buildRegistrationEnv } from './child-env.mjs'
 
 const server = 'agyrs_agyrs'
 const script = fileURLToPath(import.meta.url)
 const pluginDir = join(homedir(), '.gemini', 'config', 'plugins', 'agyrs')
 const definitionsDir = join(homedir(), '.gemini', 'antigravity-cli', 'mcp', server)
+
+// Calling agy from Codex must not select the caller's text deduplication, IPC or session.
+export function antigravityEnv(serverEnv = {}, base = process.env) {
+  return buildRegistrationEnv({ AGYRS_HOST_PROFILE: 'antigravity', AGYRS_MAX_INLINE_BYTES: null, ...serverEnv }, base)
+}
+
 const search = { type: 'text', pattern: 'normalize_event_path', file_type: 'rs', max_results: 100 }
 const slices = [
   { path: 'crates/agyrs-app/src/main.rs', symbol: 'main' },
@@ -78,7 +85,14 @@ export function verifyHostEvents(events, workspace, expected) {
         if (remaining < 64) throw new Error(`Invalid host spill budget for ${name}`)
         output = reference.outputWithBudget(remaining)
       }
-      if (body !== output) throw new Error(`Host output differs from the direct CLI for ${name}`)
+      if (body !== output) {
+        const actual = String(body).split('\n')
+        const direct = output.split('\n')
+        const diff = actual.findIndex((line, index) => line !== direct[index])
+        const index = diff === -1 ? actual.length : diff
+        const excerpt = line => line == null ? '<end>' : JSON.stringify(line.slice(0, 160))
+        throw new Error(`Host output differs from the direct CLI for ${name} at line ${index + 1} (host ${excerpt(actual[index])}, CLI ${excerpt(direct[index])})`)
+      }
     }
     completed.add(name)
   }
@@ -206,7 +220,7 @@ function main(argv) {
   for (const req of Object.values(requests)) {
     if (req.validate) continue
     const direct = inputs => run(config.command, [req.cli, '--json-stdin', '--no-ipc'], {
-      cwd: workspace, env: { ...process.env, ...config.env }, input: JSON.stringify({ cwd: workspace, ...inputs }),
+      cwd: workspace, env: antigravityEnv(config.env), input: JSON.stringify({ cwd: workspace, ...inputs }),
     }).replace(/\r?\n$/, '')
     req.output = direct(req.inputs)
     if (req.cli === 'read' && req.inputs.max_chars != null) {
@@ -231,7 +245,7 @@ function main(argv) {
   const start = performance.now()
   const stdout = run('agy', [
     '--print', prompt, '--settings', JSON.stringify(settings), '--output-format', 'stream-json', '--print-timeout', '100s',
-  ], { cwd: workspace })
+  ], { cwd: workspace, env: antigravityEnv() })
   verifyHostEvents(stdout.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)), workspace, requests)
   const skipNote = skipped.length > 0 ? '; skipped: ' + skipped.join(', ') : ''
   console.log('Verified ' + Object.keys(requests).join(', ') + ' through agy (' + Math.round(performance.now() - start) + ' ms)' + skipNote)

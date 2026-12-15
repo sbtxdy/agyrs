@@ -431,7 +431,6 @@ test('sandbox env helper redirects audit logs and ignores inherited IPC override
   const poisonedHostEnv = {
     ...process.env,
     LOCALAPPDATA: fakeHost,
-    XDG_STATE_HOME: fakeHost,
     AGYRS_IPC_DIR: join(fakeHost, 'ipc'),
     AGYRS_PLUGIN_DATA: join(fakeHost, 'plugin-data'),
     PLUGIN_DATA: join(fakeHost, 'plugin-data'),

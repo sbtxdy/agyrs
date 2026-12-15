@@ -96,7 +96,8 @@ impl UnifiedSession {
             Arc::clone(shell.execution()),
             allow,
             registry.find("log_read").is_some(),
-        );
+        )
+        .with_read_only_dirs(read_only_dirs.clone());
         let code_names = registry.code_names();
         let ipc_only_tools = if code_names.is_empty() {
             Vec::new()

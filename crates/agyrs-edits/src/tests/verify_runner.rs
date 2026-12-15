@@ -180,7 +180,6 @@ async fn disabled_execution_rejects_string_object_and_cwd_before_writing() {
     }
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn sharing_failures_identify_the_locked_file_in_planning_and_parallel_commit() {
     use crate::{LockDiagnostics, LockOwner};
@@ -427,7 +426,6 @@ async fn call_timeout_secs_bounds_inline_verify_deadline() {
     );
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn parallel_multi_lock_and_verify_rollback_lock_report_all_locked_files() {
     use crate::{LockDiagnostics, LockOwner};

@@ -12,19 +12,9 @@ pub mod win_path;
 pub const PACKAGE_NAME: &str = env!("CARGO_PKG_NAME");
 pub(crate) const DOCTOR_COMMAND: &str = "agyrs doctor --json";
 pub const PACKAGE_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const BUILD_GIT_SHA: &str = env!("AGYRS_BUILD_GIT_SHA");
-pub const BUILD_GIT_DIRTY: &str = env!("AGYRS_BUILD_GIT_DIRTY");
-pub const BUILD_PROFILE: &str = env!("AGYRS_BUILD_PROFILE");
-pub const BUILD_TARGET: &str = env!("AGYRS_BUILD_TARGET");
-
-/// Parsed compile-time git dirty indicator (`None` when built outside a git repository).
-pub fn build_git_dirty_bool() -> Option<bool> {
-    match BUILD_GIT_DIRTY {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
-}
+pub use agyrs_build_info::{
+    BUILD_GIT_DIRTY, BUILD_GIT_SHA, BUILD_PROFILE, BUILD_TARGET, build_git_dirty_bool,
+};
 
 /// Structured compile-time build provenance JSON exposed by `agyrs --build-info`.
 pub(crate) fn build_info_json() -> serde_json::Value {

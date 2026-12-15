@@ -136,19 +136,28 @@ pub(crate) fn extract_abs_targets_for_tool(
             })?
         }
         "apply_edits" => {
-            let items = parse_maybe_json_array(args.get("edits")).ok()?;
-            if items.is_empty() {
-                return None;
-            }
             let mut out = Vec::new();
-            for entry in &items {
-                let obj = entry.as_object()?;
-                out.push(normalize_abs_target(obj.get("path"))?);
-                if let Some(ren) = obj.get("rename_to")
-                    && !ren.is_null()
-                {
-                    out.push(normalize_abs_target(Some(ren))?);
+            let has_edits = args.get("edits").is_some_and(|v| !v.is_null());
+            if has_edits {
+                let items = parse_maybe_json_array(args.get("edits")).ok()?;
+                if items.is_empty() {
+                    return None;
                 }
+                for entry in &items {
+                    let obj = entry.as_object()?;
+                    out.push(normalize_abs_target(obj.get("path"))?);
+                    if let Some(ren) = obj.get("rename_to")
+                        && !ren.is_null()
+                    {
+                        out.push(normalize_abs_target(Some(ren))?);
+                    }
+                }
+            } else {
+                let base = args
+                    .get("plan_id")
+                    .and_then(Value::as_str)
+                    .and_then(agyrs_edits::cached_preview_base)?;
+                out.push(base);
             }
             if args.get("dry_run").and_then(Value::as_bool) != Some(true)
                 && let Some(verify) = args.get("verify")
@@ -301,5 +310,68 @@ mod tests {
         }
         assert_eq!(extract(json!("relative.rs")), None);
         assert_eq!(extract(json!(false)), None);
+    }
+
+    #[tokio::test]
+    async fn apply_edits_plan_id_without_edits_infers_cached_preview_base() {
+        let dir = std::env::temp_dir().join(format!(
+            "agyrs-roots-plan-id-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("subject.txt");
+        std::fs::write(&file, "before\n").unwrap();
+
+        let preview = agyrs_edits::run_apply_edits(
+            json!({
+                "session_id": "plan-root-test",
+                "dry_run": true,
+                "edits": [{ "path": file, "target": "before", "replacement": "after" }]
+            }),
+            &dir,
+            agyrs_core::ToolRuntimeConfig::default()
+                .with_workspace_engine(Some(agyrs_core::workspace::WorkspaceEngine::global())),
+        )
+        .await;
+        assert!(!preview.is_error, "{}", preview.text);
+        assert_eq!(
+            preview
+                .structured_content
+                .as_ref()
+                .and_then(|v| v.get("edits_cached"))
+                .and_then(Value::as_bool),
+            Some(true)
+        );
+        let plan_id = preview
+            .structured_content
+            .as_ref()
+            .and_then(|v| v.get("plan_id"))
+            .and_then(Value::as_str)
+            .expect("plan_id")
+            .to_owned();
+
+        let replay = json!({ "plan_id": plan_id, "session_id": "plan-root-test" });
+        let targets = extract_abs_targets_for_tool("apply_edits", replay.as_object().unwrap())
+            .expect("cached preview base");
+        assert_eq!(targets.len(), 1);
+        assert!(
+            canonical_paths_eq(
+                &agyrs_core::paths::canonicalize_best_effort(&targets[0]),
+                &agyrs_core::paths::canonicalize_best_effort(&dir)
+            ),
+            "targets={targets:?} dir={dir:?}"
+        );
+
+        let unknown = json!({ "plan_id": "0".repeat(64) });
+        assert_eq!(
+            extract_abs_targets_for_tool("apply_edits", unknown.as_object().unwrap()),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,4 +1,3 @@
-#[cfg(windows)]
 #[path = "mock_lsp_integration/lifecycle.rs"]
 mod lifecycle;
 
@@ -390,10 +389,7 @@ async fn warm_inspection_holds_lease_until_reply_then_reaps_without_another_requ
     let hints = info.type_hints.unwrap().unwrap();
     assert_eq!(hints[0].label, ": number");
     assert_eq!(mgr.status_snapshot(&[]).servers[0].pid, warm.pid);
-    #[cfg(windows)]
     assert_pid_exits(warm.pid.unwrap(), "idle timer").await;
-    #[cfg(not(windows))]
-    tokio::time::sleep(Duration::from_millis(400)).await;
     assert_eq!(
         mgr.status_snapshot(&[]).servers[0].state,
         LspServerState::Stopped
@@ -682,7 +678,6 @@ fn skip_or_require_real_lsp(test_name: &str, language: &str, err: &LspError) {
     eprintln!("{msg}");
 }
 
-#[cfg(windows)]
 async fn assert_pid_exits(pid: u32, context: &str) {
     let mut exited = false;
     for _ in 0..40 {
@@ -701,7 +696,7 @@ async fn assert_pid_exits(pid: u32, context: &str) {
 }
 
 #[tokio::test]
-async fn cpp_requires_explicit_configuration_and_routes_to_nearest_project() {
+async fn cpp_discovers_clangd_and_routes_to_nearest_project() {
     let root = temp_dir("cpp-config");
     let project = root.join("nested");
     let source_dir = project.join("src");
@@ -721,10 +716,19 @@ async fn cpp_requires_explicit_configuration_and_routes_to_nearest_project() {
         agyrs_core::paths::canonicalize_best_effort(&project)
     );
     let detected = resolve_language_server(lang, &boundary);
-    if std::env::var_os(lang.env_override_var()).is_none_or(|value| value.is_empty()) {
-        assert!(matches!(detected, Err(LspError::ServerNotInstalled { .. })));
+    if matches!(detected, Err(LspError::ServerNotInstalled { .. }))
+        && std::env::var_os(lang.env_override_var()).is_none_or(|value| value.is_empty())
+    {
+        assert!(!project.join(".cache").exists());
     } else {
-        let detected = detected.expect("explicit clangd configuration");
+        let detected = detected.expect("discover configured or installed clangd");
+        assert!(detected.program.is_absolute());
+        assert!(
+            detected
+                .args
+                .iter()
+                .any(|arg| arg == "--enable-config=false")
+        );
         assert!(
             detected
                 .args
@@ -1010,23 +1014,20 @@ process.stdin.on("data", (chunk) => {{
         "expected no live server after shutdown_all: {snap:?}"
     );
 
-    #[cfg(windows)]
-    {
-        let mut exited = false;
-        for _ in 0..30 {
-            let out = std::process::Command::new("tasklist")
-                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-                .output()
-                .expect("tasklist");
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            if !stdout.contains(&pid.to_string()) {
-                exited = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut exited = false;
+    for _ in 0..30 {
+        let out = std::process::Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+            .expect("tasklist");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !stdout.contains(&pid.to_string()) {
+            exited = true;
+            break;
         }
-        assert!(exited, "child pid {pid} leaked after shutdown_all");
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(exited, "child pid {pid} leaked after shutdown_all");
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -2230,7 +2231,6 @@ process.stdin.on("data", (chunk) => {
         .await
         .is_err()
     );
-    #[cfg(windows)]
     assert_pid_exits(pid, "cancelled stop on unresponsive process").await;
 
     let restarted = mgr
@@ -2239,7 +2239,6 @@ process.stdin.on("data", (chunk) => {
         .unwrap();
     mgr.shutdown_all().await;
 
-    #[cfg(windows)]
     assert_pid_exits(
         restarted.pid.unwrap(),
         "shutdown_all on unresponsive process",
@@ -2308,7 +2307,6 @@ process.stdin.resume();
         stop_started.elapsed()
     );
     assert!(warm1.await.expect("join warm1").is_err());
-    #[cfg(windows)]
     assert_pid_exits(pid1, "stop() during hanging initialize").await;
 
     // Case B: shutdown_all() cancels hanging cold start without waiting 20s.
@@ -2355,7 +2353,6 @@ process.stdin.resume();
             && s.state != LspServerState::Starting),
         "unexpected live/starting state after shutdown_all: {snap2:?}"
     );
-    #[cfg(windows)]
     assert_pid_exits(pid2, "shutdown_all() during hanging initialize").await;
 
     let _ = fs::remove_dir_all(&root);
@@ -2561,7 +2558,6 @@ process.stdin.on("data", (chunk) => {
     let _ = fs::remove_dir_all(&root);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn open_docs_case_only_rename_closes_old_uri() {
     let root = temp_dir("case-close");
@@ -2676,7 +2672,6 @@ process.stdin.on("data", (chunk) => {{
     let _ = fs::remove_dir_all(&root);
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn non_npm_cmd_in_spaced_directory_launches_successfully() {
     let root = temp_dir("cmd-space-launch");

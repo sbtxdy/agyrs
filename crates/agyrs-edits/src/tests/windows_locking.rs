@@ -13,23 +13,17 @@ use serde_json::json;
 use std::fs;
 use std::time::Duration;
 
-#[cfg(windows)]
 use crate::commit::fs_ops::rename_with_retry;
-#[cfg(windows)]
 use std::fs::OpenOptions;
-#[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
-#[cfg(windows)]
 use std::path::Path;
 
-#[cfg(windows)]
 fn set_readonly(path: &Path, readonly: bool) {
     let mut perms = fs::metadata(path).expect("meta").permissions();
     perms.set_readonly(readonly);
     fs::set_permissions(path, perms).expect("set_permissions");
 }
 
-#[cfg(windows)]
 fn assert_no_temp_residue(dir: &Path) {
     for entry in fs::read_dir(dir).expect("read_dir").flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -40,7 +34,6 @@ fn assert_no_temp_residue(dir: &Path) {
     }
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn windows_readonly_file_rejected_with_zero_temp_residue() {
     let dir = TestDir::new("win-readonly-w1d");
@@ -84,7 +77,6 @@ async fn windows_readonly_file_rejected_with_zero_temp_residue() {
     assert_no_temp_residue(dir.path());
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn windows_exclusive_handle_lock_rejected_cleanly() {
     let dir = TestDir::new("win-exclusive-w1e1");
@@ -128,7 +120,6 @@ async fn windows_exclusive_handle_lock_rejected_cleanly() {
     assert_no_temp_residue(dir.path());
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn windows_read_share_without_delete_fails_rename_and_cleans_up() {
     let dir = TestDir::new("win-readshare-w1e2");
@@ -176,7 +167,6 @@ async fn windows_read_share_without_delete_fails_rename_and_cleans_up() {
     assert_no_temp_residue(dir.path());
 }
 
-#[cfg(windows)]
 #[test]
 fn windows_file_lock_does_not_block_concurrent_reads() {
     let dir = TestDir::new("win-lock-reads-w1h");
@@ -340,7 +330,7 @@ async fn apply_edits_effects_tags_on_abort_rollback_and_forward_verify_failure()
     );
     assert_eq!(fs::read_to_string(&file).expect("read"), "alpha = 1\n");
 
-    let fail_cmd = if cfg!(windows) && find_windows_git_bash().is_none() {
+    let fail_cmd = if find_windows_git_bash().is_none() {
         "echo check-failed 1>&2 & exit /b 1"
     } else {
         "echo check-failed >&2; exit 1"
@@ -484,7 +474,6 @@ fn write_failure_effects_tags_clean_and_incomplete_rollback() {
     );
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn windows_transient_read_share_lock_retries_and_commits_cleanly() {
     let dir = TestDir::new("win-transient-lock-retry");
@@ -586,7 +575,6 @@ fn cleanup_backup_failure_surfaces_warning_and_capped_read_enforces_limit() {
     restore_regular_file_bytes(&target, b"original-short")
         .expect("atomic rollback restore must succeed");
     assert_eq!(fs::read(&target).expect("read restored"), b"original-short");
-    #[cfg(windows)]
     {
         // Hold FILE_SHARE_READ without FILE_SHARE_DELETE on target: atomic rollback rename fails,
         // and target must remain intact (never truncated in place) with zero temp residue.
@@ -623,7 +611,6 @@ fn cleanup_backup_failure_surfaces_warning_and_capped_read_enforces_limit() {
     }
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn cas_reread_attributes_locks_acquired_after_planning_on_rename_source_or_destination() {
     use crate::{EditServices, LockDiagnostics, LockOwner, run_apply_edits_with_services};
@@ -733,7 +720,6 @@ fn format_io_error_only_suggests_file_locks_on_windows_os_sharing_codes() {
         "synthetic PermissionDenied must not suggest process-lock diagnostics: {synthetic_msg}"
     );
 
-    #[cfg(windows)]
     for code in [5, 32, 33] {
         let os_err = std::io::Error::from_raw_os_error(code);
         let os_msg = crate::lock_diagnostics::format_io_error(&os_err);
@@ -744,7 +730,6 @@ fn format_io_error_only_suggests_file_locks_on_windows_os_sharing_codes() {
     }
 }
 
-#[cfg(windows)]
 #[tokio::test]
 async fn windows_readonly_delete_and_rename_do_not_emit_process_lock_hint() {
     let dir = TestDir::new("win-ro-no-lock-hint");
@@ -929,7 +914,6 @@ async fn windows_8dot3_short_leaf_delete_and_long_create_stay_consistent_across_
     }
 }
 
-#[cfg(windows)]
 #[test]
 fn windows_rename_with_retry_fast_fails_on_readonly_target() {
     let dir = TestDir::new("win-ro-rename-fastfail");

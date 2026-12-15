@@ -134,7 +134,7 @@ impl LspTransport {
                     n.eq_ignore_ascii_case("cmd.exe") || n.eq_ignore_ascii_case("cmd")
                 });
         let mut cmd = Command::new(&detected.program);
-        #[cfg(windows)]
+
         if is_shell_wrapper
             && let Some(c_pos) = detected
                 .args
@@ -149,8 +149,7 @@ impl LspTransport {
         } else {
             cmd.args(&detected.args);
         }
-        #[cfg(not(windows))]
-        cmd.args(&detected.args);
+
         cmd.current_dir(&detected.project_root)
             .env("NO_COLOR", "1")
             .stdin(Stdio::piped())
@@ -628,7 +627,7 @@ impl LspTransport {
 }
 
 pub(crate) fn normalize_uri_key(raw: &str) -> String {
-    normalize_uri_key_for_platform(raw, cfg!(windows))
+    normalize_uri_key_for_platform(raw, true)
 }
 
 fn normalize_uri_key_for_platform(raw: &str, case_insensitive: bool) -> String {
@@ -905,13 +904,8 @@ mod uri_key_tests {
         );
 
         // Active platform behavior through normalize_uri_key directly.
-        if cfg!(windows) {
-            assert_eq!(normalize_uri_key(upper), normalize_uri_key(lower));
-            assert_eq!(normalize_uri_key(raw_upper), normalize_uri_key(raw_lower));
-        } else {
-            assert_ne!(normalize_uri_key(upper), normalize_uri_key(lower));
-            assert_ne!(normalize_uri_key(raw_upper), normalize_uri_key(raw_lower));
-        }
+        assert_eq!(normalize_uri_key(upper), normalize_uri_key(lower));
+        assert_eq!(normalize_uri_key(raw_upper), normalize_uri_key(raw_lower));
 
         // Exact-case helper distinguishes leaf casing while folding only drive-letter case.
         assert_eq!(
@@ -925,7 +919,7 @@ mod uri_key_tests {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod write_timeout_tests {
     use super::LspTransport;
     use crate::types::{LspDetectedServer, LspError, LspLanguage};

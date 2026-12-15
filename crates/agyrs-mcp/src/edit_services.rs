@@ -68,6 +68,7 @@ pub struct EditServices {
     backend: Option<BoundBackend>,
     command_execution_allowed: bool,
     log_read_enabled: bool,
+    read_only_dirs: Arc<[PathBuf]>,
 }
 
 impl Default for EditServices {
@@ -76,6 +77,7 @@ impl Default for EditServices {
             backend: None,
             command_execution_allowed: true,
             log_read_enabled: false,
+            read_only_dirs: Arc::default(),
         }
     }
 }
@@ -93,7 +95,17 @@ impl EditServices {
             }),
             command_execution_allowed: can_execute,
             log_read_enabled: can_read_log,
+            read_only_dirs: Arc::default(),
         }
+    }
+
+    pub fn with_read_only_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.read_only_dirs = dirs.into();
+        self
+    }
+
+    pub(crate) fn read_only_dirs(&self) -> &[PathBuf] {
+        &self.read_only_dirs
     }
 
     pub fn with_command_execution(mut self, allowed: bool) -> Self {
@@ -141,14 +153,15 @@ impl EditServices {
 
     pub async fn apply(
         &self,
-        mut args: Value,
+        mut args: impl std::borrow::BorrowMut<Value>,
         cwd: &Path,
         config: ToolRuntimeConfig,
         analyzer: Arc<dyn AstAnalyzer>,
         call: ToolCallOverrides,
     ) -> ToolOutput {
         ensure_verify_delta_snapshot_provider();
-        inject_session_id(&mut args, call.session_id.as_deref());
+        let args = args.borrow_mut();
+        inject_session_id(args, call.session_id.as_deref());
         let cancel = call.cancel.clone();
         let services = {
             let mut services = self.clone();
@@ -166,7 +179,7 @@ impl EditServices {
             Some(analyzer),
             services.bindings(
                 call.entered_at.unwrap_or_else(Instant::now),
-                &[],
+                services.read_only_dirs(),
                 &writable_dirs,
                 Some(&call),
             ),
@@ -244,7 +257,7 @@ impl EditServices {
                 } else {
                     None
                 };
-                let (executed, truncated) = if let Some(bound) = &self.backend {
+                let (mut executed, truncated) = if let Some(bound) = &self.backend {
                     let result = bound
                         .backend
                         .run_verify(
@@ -282,6 +295,7 @@ impl EditServices {
                         Err(err) => Err(err),
                     });
                 }
+                executed.capture_truncated = truncated;
                 executed
             },
         )
@@ -304,12 +318,13 @@ impl EditServices {
         entered_at: Instant,
     ) -> ToolOutput {
         ensure_verify_delta_snapshot_provider();
+        let read_only_dirs = [self.read_only_dirs(), read_only_dirs].concat();
         agyrs_edits::run_apply_edits_request_with_services(
             request,
             cwd,
             config,
             Some(Arc::new(agyrs_outline::TreeSitterAstAnalyzer)),
-            self.bindings(entered_at, read_only_dirs, writable_dirs, None),
+            self.bindings(entered_at, &read_only_dirs, writable_dirs, None),
         )
         .await
     }
@@ -348,7 +363,7 @@ impl EditServices {
             Some(analyzer),
             services.bindings(
                 call.entered_at.unwrap_or_else(Instant::now),
-                &[],
+                services.read_only_dirs(),
                 &writable_dirs,
                 Some(call),
             ),
@@ -439,6 +454,41 @@ pub(crate) fn inject_session_id(args: &mut Value, session_id: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn request_apply_enforces_service_read_only_dirs() {
+        let root =
+            std::env::temp_dir().join(format!("agyrs-edit-service-ro-{}", std::process::id()));
+        let protected = root.join("protected");
+        std::fs::create_dir_all(&protected).unwrap();
+        let target = protected.join("created.txt");
+        let request = ApplyEditsRequest {
+            edits: vec![agyrs_edits::FileEditInput {
+                path: "protected/created.txt".into(),
+                create: Some("content".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let out = EditServices::default()
+            .with_read_only_dirs(vec!["protected".into()])
+            .apply_request_with_cancel(
+                request,
+                &root,
+                ToolRuntimeConfig::default(),
+                Arc::new(agyrs_outline::TreeSitterAstAnalyzer),
+                &ToolCallOverrides::default(),
+            )
+            .await;
+        assert!(
+            out.is_error && out.text.contains("read-only"),
+            "{}",
+            out.text
+        );
+        assert!(!target.exists());
+        std::fs::remove_dir(&protected).unwrap();
+        std::fs::remove_dir(&root).unwrap();
+    }
 
     #[tokio::test]
     async fn standalone_verify_rejects_when_command_execution_disabled() {

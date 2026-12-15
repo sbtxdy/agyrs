@@ -7,9 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   checkAnalyzeActionLockstep,
-  parseAnalyzeActions,
   checkAppBoolEnvLockstep,
-  checkCliOnlyToolsLockstep,
   checkCodexAndHostProfilesLockstep,
   checkCrateDependencyBoundaries,
   checkDocDriftPatterns,
@@ -31,10 +29,20 @@ import {
   getManagedDocFiles,
   loadCargoMetadataDeps,
 } from "../scripts/check-hygiene.mjs";
+import { checkNativeBoundaries } from "../scripts/hygiene/rust.mjs";
+import { stripRustLex } from "../scripts/hygiene/source.mjs";
+import { parseToolManifest, resolveToolManifestBinary } from "../scripts/hygiene/manifest.mjs";
+import { budgetProfiles } from "../scripts/prefix-budget.mjs";
 import { buildRegistrationEnv } from "../scripts/child-env.mjs";
 import { buildIsolatedEnv } from "./sandbox-env.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function readSchema(args) {
+  return JSON.parse(execFileSync(resolveToolManifestBinary(), ["schema", ...args], {
+    cwd: REPO_ROOT, env: buildRegistrationEnv(), encoding: "utf8", windowsHide: true,
+  }));
+}
 
 test("spawn hygiene requires recovery or a reviewed lifetime for each background loop", () => {
   const raw = [
@@ -53,7 +61,7 @@ test("the hygiene CLI runs through a directory junction", t => {
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const link = path.join(dir, "repo");
   fs.symlinkSync(REPO_ROOT, link, "junction");
-  const stdout = execFileSync(process.execPath, [path.join(link, "scripts", "check-hygiene.mjs")], {
+  const stdout = execFileSync(process.execPath, [path.join(link, "scripts", "check-hygiene.mjs"), "--agyrs-bin", resolveToolManifestBinary()], {
     cwd: link, encoding: "utf8",
   });
   assert.match(stdout, /^agyrs hygiene check PASSED \(crates=[1-9]\d*,/m);
@@ -68,11 +76,15 @@ test("required Node steps reject skipped-only or missing summaries and report pa
   fs.copyFileSync(path.join(REPO_ROOT, "scripts", "check.ps1"), runner);
   fs.copyFileSync(path.join(REPO_ROOT, "scripts", "build-snapshot.ps1"), path.join(dir, "scripts", "build-snapshot.ps1"));
   fs.copyFileSync(path.join(REPO_ROOT, "scripts", "test-guards.ps1"), path.join(dir, "scripts", "test-guards.ps1"));
-  fs.writeFileSync(path.join(dir, "scripts", "check-hygiene.mjs"), 'console.log("fixture hygiene")');
+  fs.writeFileSync(path.join(dir, "scripts", "check-hygiene.mjs"), [
+    'import assert from "node:assert/strict";',
+    'assert.deepEqual(process.argv.slice(2), ["--agyrs-bin", process.env.AGYRS_BIN]);',
+    'console.log("fixture hygiene");',
+  ].join("\n"));
   const suite = path.join(dir, "tests", "hygiene-gates.mjs");
   fs.writeFileSync(suite, 'import test from "node:test";\ntest.skip("optional", () => {});\n');
 
-  const env = { ...process.env, TEMP: dir, TMP: dir, TMPDIR: dir };
+  const env = { ...process.env, TEMP: dir, TMP: dir, TMPDIR: dir, AGYRS_BIN: process.execPath };
   delete env.NODE_TEST_CONTEXT; // Start an independent test runner inside check.ps1.
   function check(args, expectedStatus, message) {
     const run = spawnSync("pwsh", ["-NoProfile", ...args], { cwd: dir, env, encoding: "utf8" });
@@ -87,6 +99,72 @@ test("required Node steps reject skipped-only or missing summaries and report pa
   fs.appendFileSync(suite, 'test("required", () => {});\n');
   check(["-File", runner, "hygiene", "-Compact"], 0, /SKIPPED: Offline hygiene gate self-tests: 1 skipped/);
 
+  // Exercise first checkout and CI ordering with a mocked build and a path containing spaces.
+  for (const [level, profile, build] of [
+    ["hygiene", "debug", "build --locked -p agyrs-app"],
+    ["l3 -WithE2e -E2eProfile drill", "drill", "build --locked --profile drill -p agyrs-app"],
+  ]) {
+    check(["-Command", `
+      $env:AGYRS_BIN = $null
+      $env:CARGO_TARGET_DIR = 'target with spaces'
+      $expected = Join-Path $PWD 'target with spaces/${profile}/agyrs.exe'
+      function cargo {
+        if (($args -join ' ') -ne '${build}' -or (Test-Path -LiteralPath $expected)) { throw 'unexpected build' }
+        New-Item -ItemType File -Path $expected -Force | Out-Null
+        $global:LASTEXITCODE = 0
+      }
+      function node {
+        if ($args[0] -eq '--version') { $global:LASTEXITCODE = 0; return 'fixture' }
+        if ($args.Count -ne 3 -or $args[0] -ne 'scripts/check-hygiene.mjs' -or $args[1] -ne '--agyrs-bin' -or
+            $args[2] -ne $expected -or $env:AGYRS_BIN -ne $expected) { throw 'missing built engine' }
+        Write-Output 'checked manifest provider'
+        $global:LASTEXITCODE = 23
+      }
+      & ./scripts/check.ps1 ${level}
+      exit $LASTEXITCODE
+    `], 23, /checked manifest provider/);
+  }
+  const explicit = path.join(dir, "supplied engine.exe");
+  fs.writeFileSync(explicit, "fixture");
+  check(["-File", runner, "hygiene", "-AgyrsBin", explicit, "-Compact"], 0, /PASS check\.ps1 hygiene/);
+
+  // Newest compiled profile wins; a stale binary older than crates/*.rs triggers a debug rebuild.
+  const staleTarget = path.join(dir, "target-freshness");
+  const releaseBin = path.join(staleTarget, "release", "agyrs.exe");
+  const debugBin = path.join(staleTarget, "debug", "agyrs.exe");
+  fs.mkdirSync(path.dirname(releaseBin), { recursive: true });
+  fs.mkdirSync(path.dirname(debugBin), { recursive: true });
+  fs.writeFileSync(releaseBin, "old-release");
+  fs.writeFileSync(debugBin, "newer-debug");
+  const oldTime = new Date(Date.now() - 60_000);
+  const midTime = new Date(Date.now() - 30_000);
+  fs.utimesSync(releaseBin, oldTime, oldTime);
+  fs.utimesSync(debugBin, midTime, midTime);
+  assert.equal(
+    resolveToolManifestBinary(undefined, { root: dir, env: { CARGO_TARGET_DIR: staleTarget } }),
+    path.resolve(debugBin)
+  );
+  fs.mkdirSync(path.join(dir, "crates", "sample", "src"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "crates", "sample", "src", "lib.rs"), "pub fn fresh() {}\n");
+  check(["-Command", `
+    $env:AGYRS_BIN = $null
+    $env:CARGO_TARGET_DIR = '${staleTarget.replace(/'/g, "''")}'
+    $rebuilt = $false
+    function cargo {
+      if (($args -join ' ') -ne 'build --locked -p agyrs-app') { throw 'unexpected build: ' + ($args -join ' ') }
+      $script:rebuilt = $true
+      Set-Content -LiteralPath '${debugBin.replace(/'/g, "''")}' -Value 'fresh-debug'
+      $global:LASTEXITCODE = 0
+    }
+    function node {
+      if ($args[0] -eq '--version') { $global:LASTEXITCODE = 0; return 'fixture' }
+      if (-not $script:rebuilt -or $args[2] -ne '${debugBin.replace(/'/g, "''")}') { throw 'expected stale rebuild' }
+      Write-Output 'rebuilt stale provider'
+      $global:LASTEXITCODE = 29
+    }
+    & ./scripts/check.ps1 hygiene
+    exit $LASTEXITCODE
+  `], 29, /rebuilt stale provider/);
   const placeholder = '1..0\n# Subtest: tests/empty.mjs\nok 1 - tests/empty.mjs';
   for (const [report, status, message] of [
     [`${placeholder}\n1..1\n# tests 1\n# pass 1\n# fail 0`, 4, /passed 0 Node tests/],
@@ -172,7 +250,7 @@ test("plugin sync checks Rust summaries, isolates host settings and restores its
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   fs.mkdirSync(path.join(dir, "scripts"));
   fs.mkdirSync(path.join(dir, "plugin"));
-  for (const file of ["Cargo.toml", "plugin/mcp_config.template.json", "scripts/sync-plugin.ps1", "scripts/build-snapshot.ps1", "scripts/test-guards.ps1"]) {
+  for (const file of ["Cargo.toml", "plugin/plugin.json", "plugin/mcp_config.template.json", "scripts/sync-plugin.ps1", "scripts/build-snapshot.ps1", "scripts/test-guards.ps1"]) {
     fs.copyFileSync(path.join(REPO_ROOT, file), path.join(dir, file));
   }
   const run = spawnSync("pwsh", ["-NoProfile", "-Command", `
@@ -232,8 +310,20 @@ test("plugin sync checks Rust summaries, isolates host settings and restores its
     $env:AGYRS_BUILD_GIT_SHA = 'custom-sha'
     $env:AGYRS_BUILD_GIT_DIRTY = 'yes'
     Test-Sync '' 'custom-sha' 'yes' 'build' -SkipChecks
+    function node {
+      if ($args.Count -ne 3 -or $args[0] -ne 'scripts/check-hygiene.mjs' -or $args[1] -ne '--agyrs-bin' -or
+          $args[2] -ne $env:AGYRS_BIN) { throw 'missing sync candidate path' }
+      $global:LASTEXITCODE = 23
+    }
+    try {
+      & ./scripts/sync-plugin.ps1 -HostTarget Antigravity -PluginDir ./out -BinaryPath $env:AGYRS_BIN -NoReload
+      throw 'expected hygiene failure'
+    } catch {
+      if ($_.Exception.Message -notlike 'Step failed (23): Repository hygiene*') { throw }
+    }
+    if (Test-Path -LiteralPath ./out) { throw 'hygiene failure must precede installation' }
     exit 0
-  `], { cwd: dir, env: buildIsolatedEnv(path.join(dir, "state")), encoding: "utf8" });
+  `], { cwd: dir, env: buildIsolatedEnv(path.join(dir, "state"), { AGYRS_BIN: resolveToolManifestBinary(), CARGO_TARGET_DIR: null }), encoding: "utf8" });
   if (run.error) throw run.error;
   assert.equal(run.status, 0, run.stdout + run.stderr);
   assert.match(run.stdout, /SKIPPED: .*2 skipped/);
@@ -245,12 +335,18 @@ test("plugin sync isolates Antigravity discovery and counts only confirmed reloa
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const env = buildIsolatedEnv(dir, {
     AGYRS_HOST_PROFILE: "codex", AGYRS_IPC_TOKEN: "fixture", AGYRS_IPC_ENDPOINT: "fixture",
-    CODEX_THREAD_ID: "fixture", AGYRS_SESSION_ID: "fixture", AGYRS_TEST_NODE: process.execPath,
+    CODEX_THREAD_ID: "fixture", AGYRS_SESSION_ID: "fixture", AGYRS_TEST_NODE: process.execPath, AGYRS_BIN: resolveToolManifestBinary(),
   });
   const run = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", String.raw`
     $ErrorActionPreference = 'Stop'
     $target = Join-Path $env:LOCALAPPDATA '中文 plugin'
-    . ./scripts/sync-plugin.ps1 -HostTarget Antigravity -PluginDir $target -SkipChecks -NoReload -DryRun
+    . ./scripts/sync-plugin.ps1 -HostTarget Antigravity -PluginDir $target -BinaryPath $env:AGYRS_BIN -SkipChecks -NoReload -DryRun
+    . ./scripts/sync-codex.ps1
+    $candidate = Read-CodexCandidate $env:AGYRS_BIN
+    $codexArgs = ($candidate.Mcp | ConvertFrom-Json).mcpServers.agyrs.args
+    if ($codexArgs[-1] -cne ($ToolManifest.tools.name -join ',')) { throw 'Codex dropped a registered tool' }
+    $code = Read-ToolSelection ([pscustomobject]@{ args = @('--profile', 'code') }) $DefaultCodeTools $DefaultCodeEagerTools
+    if (-not (Test-SameStringSet $code.Enabled $ToolManifest.profiles.code)) { throw 'code profile drift' }
     $keys = @('AGYRS_HOST_PROFILE','AGYRS_IPC_DIR','AGYRS_PLUGIN_DATA','PLUGIN_DATA',
               'AGYRS_IPC_TOKEN','AGYRS_IPC_ENDPOINT','CODEX_THREAD_ID','AGYRS_SESSION_ID')
     $probe = @('-e','console.log(JSON.stringify(process.argv.slice(1).map(k=>process.env[k])))') + $keys
@@ -316,7 +412,7 @@ test("Windows child processes see isolated IPC and state settings regardless of 
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const host = {
     SystemRoot: process.env.SystemRoot, Agyrs_Ipc_Endpoint: "host", agyrs_ipc_token: "host",
-    LocalAppData: "host", xdg_state_home: "host", Agyrs_Ipc_Dir: "host",
+    LocalAppData: "host", Agyrs_Ipc_Dir: "host",
     Agyrs_Plugin_Data: "host", plugin_data: "host",
     Agyrs_Host_Profile: "codex", agyrs_max_inline_bytes: "32768", AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "4096",
   };
@@ -330,8 +426,8 @@ test("Windows child processes see isolated IPC and state settings regardless of 
   assert.deepEqual(readChildEnv(buildIsolatedEnv(dir, { AGYRS_HOST_PROFILE: "antigravity", AGYRS_MAX_INLINE_BYTES: "8192" }, host), budgets),
     ["antigravity", "8192", null]);
   assert.deepEqual(readChildEnv(buildIsolatedEnv(dir, {}, host),
-    [...credentials, "LOCALAPPDATA", "XDG_STATE_HOME", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA", "PLUGIN_DATA"]),
-    [null, null, dir, dir, path.join(dir, "ipc"), path.join(dir, "plugin-data"), path.join(dir, "plugin-data")]);
+    [...credentials, "LOCALAPPDATA", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA", "PLUGIN_DATA"]),
+    [null, null, dir, path.join(dir, "ipc"), path.join(dir, "plugin-data"), path.join(dir, "plugin-data")]);
   const explicit = { agyrs_ipc_endpoint: "test-endpoint", AGYRS_IPC_TOKEN: "test-token", localappdata: null };
   assert.deepEqual(readChildEnv(buildIsolatedEnv(dir, explicit, host), [...credentials, "LOCALAPPDATA"]),
     ["test-endpoint", "test-token", null]);
@@ -429,11 +525,36 @@ test("code engines can use the Win32 base but cannot depend on shell or app", ()
   }
   assert.deepEqual(rules("agyrs-core", "agyrs-win32"), []);
   assert.deepEqual(rules("agyrs-win32", "agyrs-core"), ["WIN32_INTERNAL_DEP"]);
+  assert.deepEqual(rules("agyrs-shell", "agyrs-build-info"), []);
+  assert.deepEqual(rules("agyrs-build-info", "agyrs-core"), ["BUILD_INFO_INTERNAL_DEP"]);
   for (const dep of ["agyrs-app", "agyrs-shell"]) {
     assert.deepEqual(rules("agyrs-mcp", dep), ["CROSS_ENGINE_REVERSE_DEP"]);
   }
 });
 
+test("native boundaries ignore Rust literals and comments and quarantine unsafe and console switching", () => {
+  const win32 = "crates/agyrs-win32/src/win32/";
+  const outside = "crates/agyrs-win32/src/lib.rs";
+  const masked = stripRustLex([
+    "// unsafe { FreeConsole() }",
+    'let text = r#"AttachConsole unsafe"#;',
+    'let name = "FreeConsole"; /* unsafe */',
+  ].join("\n"));
+  assert.deepEqual(checkNativeBoundaries(outside, masked), []);
+  const unsafe = stripRustLex("#[cfg(test)]\nunsafe fn native() {}");
+  assert.deepEqual(checkNativeBoundaries(win32 + "process.rs", unsafe), []);
+  for (const rel of [outside, "crates/agyrs-shell/src/win32/process.rs", "crates/agyrs-app/build.rs"]) {
+    assert.deepEqual(checkNativeBoundaries(rel, unsafe).map(i => [i.rule, i.location]),
+      [["UNSAFE_OUTSIDE_WIN32", rel + ":2"]]);
+  }
+  for (const api of ["FreeConsole", "AttachConsole"]) {
+    const source = stripRustLex("fn run() { windows::" + api + "(); }");
+    assert.deepEqual(checkNativeBoundaries(win32 + "console_break.rs", source), []);
+    for (const rel of [win32 + "process.rs", "crates/agyrs-shell/src/console_break.rs"]) {
+      assert.deepEqual(checkNativeBoundaries(rel, source).map(i => i.rule), ["CONSOLE_SWITCH"]);
+    }
+  }
+});
 test("PROD_UNWRAP includes inactive target branches and skips tests, comments and strings", () => {
   const raw = [
     "#[cfg(not(windows))]",
@@ -533,22 +654,34 @@ test("WIN32_LINTS_LOCKSTEP passes on repo manifests and catches missing or drift
   );
 });
 
-test("SYNC_CLI_ONLY_DRIFT catches missing CLI-only tools in sync-plugin.ps1", () => {
-  assert.deepEqual(
-    checkCliOnlyToolsLockstep(
-      ["diff_impact", "dep_graph", "affected_tests", "symbol_refs", "repo_map", "pack_context"],
-      ["doctor", "port_listeners", "file_locks", "diff_impact", "dep_graph", "affected_tests", "symbol_refs", "repo_map", "pack_context"]
-    ),
-    []
-  );
-  const drifted = checkCliOnlyToolsLockstep(
-    ["diff_impact", "dep_graph", "affected_tests"],
-    ["doctor", "port_listeners", "file_locks", "diff_impact", "dep_graph"]
-  );
-  assert.ok(
-    drifted.some((i) => i.rule === "SYNC_CLI_ONLY_DRIFT" && i.location.includes("affected_tests")),
-    JSON.stringify(drifted)
-  );
+test("schema manifest rejects stale CLI-only, permission, profile and eager tool lists", () => {
+  const manifest = readSchema(["--manifest"]);
+  const catalog = parseToolManifest(manifest);
+  assert.deepEqual(catalog.profiles.all, readSchema([]).tools.map(tool => tool.name));
+  assert.deepEqual(new Set(catalog.profiles.all), new Set([...catalog.codeTools, ...catalog.defaultUnifiedShellTools]));
+  assert.deepEqual(catalog.shellEager,
+    manifest.tools.filter(tool => tool.engine === "shell" && tool.default_eager).map(tool => tool.name));
+  const diagnostics = catalog.cliOnlyTools.filter(name => !catalog.ipcOnlyCodeTools.includes(name));
+  assert.deepEqual(new Set(diagnostics), new Set(["doctor", "port_listeners", "file_locks"]));
+  for (const profile of ["code", "code+verify", "shell"]) {
+    const actual = readSchema(["--profile", profile]).tools.map(tool => tool.name);
+    assert.deepEqual(catalog.profiles[profile], actual, profile);
+  }
+  const readOnly = readSchema(["--tools", catalog.allTools.join(","), "--read-only"]);
+  assert.deepEqual(readOnly.tools.map(tool => tool.name),
+    catalog.allTools.filter(name => !catalog.readOnlyDeniedTools.includes(name)));
+  const missing = manifest.ipc_only_code_tools[0];
+  assert.throws(() => parseToolManifest({ ...manifest,
+    cli_only_tools: manifest.cli_only_tools.filter(name => name !== missing),
+  }), /ipc_only_code_tools/);
+  assert.throws(() => parseToolManifest({ ...manifest,
+    cli_only_tools: [...manifest.cli_only_tools, catalog.allTools[0]],
+  }), /cli_only_tools/);
+  for (const key of ["read_only_denied_tools", "default_eager_tools", "code_eager_tools", "codex_eager_tools"]) {
+    assert.throws(() => parseToolManifest({ ...manifest, [key]: manifest[key].slice(1) }), /derived tool lists/, key);
+  }
+  assert.throws(() => parseToolManifest({ ...manifest, schema_version: 0 }), /schema_version/);
+  assert.throws(() => parseToolManifest({ ...manifest, tools: [...manifest.tools, manifest.tools[0]] }), /tools/);
 });
 
 test("APP_BOOL_ENV_LOCKSTEP catches unregistered bool env switches and stale entries", () => {
@@ -777,16 +910,22 @@ test("STALE_EMBEDDED_DOC catches broken help escapes, after-commit format docs, 
   assert.ok(issues.every((i) => i.rule === "STALE_EMBEDDED_DOC"));
 });
 
-test("analyze registry reads static and adapter actions only when bound to the schema", () => {
-  const dispatch = 'static_actions! { Task: "task_context" => crate::run, }';
-  const tools = 'pub static ANALYZE_ACTIONS: LazyLock<Vec<&str>> = LazyLock::new(|| [agyrs_analyze::STATIC_ANALYZE_ACTIONS, &["diagnostics"]].concat());\n("action", s_enum(&ANALYZE_ACTIONS, "Action"))';
-  assert.deepEqual(parseAnalyzeActions(dispatch, tools), ["task_context", "diagnostics"]);
-  assert.deepEqual(parseAnalyzeActions(dispatch, tools.replace("s_enum(&ANALYZE_ACTIONS", "s_enum(&OLD")), []);
-  assert.deepEqual(parseAnalyzeActions("", tools), []);
+test("manifest analyze actions match schema enums and every moved-tool hint", () => {
+  const catalog = parseToolManifest(readSchema(["--manifest"]));
+  assert.deepEqual(catalog.analyzeActions, readSchema(["analyze"]).inputSchema.properties.action.enum);
+  for (const name of new Set([...catalog.analyzeActions, ...catalog.cliOnlyTools])) {
+    const run = spawnSync(resolveToolManifestBinary(), ["schema", name], {
+      cwd: REPO_ROOT, env: buildRegistrationEnv(), encoding: "utf8", windowsHide: true,
+    });
+    assert.equal(run.status, 2, run.stderr);
+    assert.match(run.stderr, /moved to CLI/);
+    assert.equal(run.stderr.includes("MCP `analyze` with action '" + name + "'"),
+      catalog.analyzeActions.includes(name), run.stderr);
+  }
 });
 
-test("ANALYZE_ACTION_LOCKSTEP requires only the navigation route in rules and checks all registry and session hints", () => {
-  const actions = ["task_context", "diagnostics"];
+test("ANALYZE_ACTION_LOCKSTEP enforces the registered navigation route and rejects legacy CLI hints", () => {
+  const actions = parseToolManifest(readSchema(["--manifest"])).analyzeActions;
   const realWinRule = fs.readFileSync(
     path.join(REPO_ROOT, "plugin", "rules", "AGENTS.windows.md"),
     "utf8"
@@ -799,47 +938,17 @@ test("ANALYZE_ACTION_LOCKSTEP requires only the navigation route in rules and ch
     { rel: "plugin/rules/AGENTS.windows.md", text: realWinRule },
     { rel: "plugin/rules/AGENTS.windows-code.md", text: realCodeRule },
   ];
-  const goodRegistry = [
-    'moved_tool_hint(&normalized, true);',
-    'format!("MCP `analyze` with action \'{action}\'");',
-    "let moved = match normalized.as_str() {",
-    ...actions.map(
-      (a) =>
-        `  "${a}" => Some(MovedHint::Analyze { cli: "${a.replace(/_/g, "-")}", action: "${a}" }),`
-    ),
-    '  "lsp" | "lsp_status" => Some(MovedHint::CliOnly { cli: "lsp" }),',
-    "  _ => None,",
-    "};",
-  ].join("\n");
-  const goodSessionHelpers = [
-    "pub(crate) fn format_unknown_tool_error(name: &str) -> String {",
-    "  crate::registry::moved_tool_hint(&normalized, false).unwrap_or_default()",
-    "}",
-  ].join("\n");
-
-  assert.deepEqual(
-    checkAnalyzeActionLockstep(actions, goodRules, goodRegistry, goodSessionHelpers),
-    []
-  );
-  const sharedRegistry = fs.readFileSync(
-    path.join(REPO_ROOT, "crates", "agyrs-app", "src", "registry.rs"), "utf8"
-  );
-  assert.deepEqual(checkAnalyzeActionLockstep(actions, goodRules, sharedRegistry, goodSessionHelpers), []);
-  const disconnected = sharedRegistry.replaceAll("ANALYZE_ACTIONS", "OTHER_ACTIONS");
-  assert.ok(checkAnalyzeActionLockstep(actions, goodRules, disconnected, goodSessionHelpers)
-    .some((issue) => issue.location.includes("task_context")));
-
-  assert.deepEqual(checkAnalyzeActionLockstep(
-    actions, [{ text: "Use `analyze` action `task_context`." }], goodRegistry, goodSessionHelpers
-  ), []);
+  assert.deepEqual(checkAnalyzeActionLockstep(actions, goodRules), []);
+  assert.deepEqual(checkAnalyzeActionLockstep(actions, [{ text: "Use `analyze` action `task_context`." }]), []);
+  const disconnected = actions.filter(action => action !== "task_context");
+  assert.ok(checkAnalyzeActionLockstep(disconnected, goodRules).some(i => i.location.includes("task_context")));
+  assert.ok(checkAnalyzeActionLockstep([], goodRules).some(i => i.rule === "ANALYZE_ACTION_LOCKSTEP"));
   const missingActionIssues = checkAnalyzeActionLockstep(
     actions,
     [
       { rel: "plugin/rules/AGENTS.windows.md", text: realWinRule.replace("`task_context`", "`diagnostics`") },
       goodRules[1],
-    ],
-    goodRegistry,
-    goodSessionHelpers
+    ]
   );
   assert.ok(
     missingActionIssues.some(
@@ -860,9 +969,7 @@ test("ANALYZE_ACTION_LOCKSTEP requires only the navigation route in rules and ch
         rel: "plugin/rules/AGENTS.windows-code.md",
         text: `${realCodeRule}\nRun \`agyrs diagnostics|semantic-refs|lsp\`.`,
       },
-    ],
-    goodRegistry,
-    goodSessionHelpers
+    ]
   );
   assert.ok(
     legacyCliIssues.some(
@@ -871,45 +978,6 @@ test("ANALYZE_ACTION_LOCKSTEP requires only the navigation route in rules and ch
         i.location.includes("AGENTS.windows-code.md")
     ),
     JSON.stringify(legacyCliIssues)
-  );
-
-  // registry.rs misusing MovedHint::CliOnly for an analyze action.
-  const cliOnlyRegistry = goodRegistry.replace(
-    '"diagnostics" => Some(MovedHint::Analyze { cli: "diagnostics", action: "diagnostics" }),',
-    '"diagnostics" => Some(MovedHint::CliOnly { cli: "diagnostics" }),'
-  );
-  const cliOnlyIssues = checkAnalyzeActionLockstep(
-    actions,
-    goodRules,
-    cliOnlyRegistry,
-    goodSessionHelpers
-  );
-  assert.ok(
-    cliOnlyIssues.some(
-      (i) =>
-        i.rule === "ANALYZE_ACTION_LOCKSTEP" &&
-        i.location.includes("registry.rs") &&
-        i.location.includes("diagnostics") &&
-        i.location.includes("CliOnly")
-    ),
-    JSON.stringify(cliOnlyIssues)
-  );
-
-  const missingSessionHint = goodSessionHelpers.replace("moved_tool_hint", "other_hint");
-  const sessionIssues = checkAnalyzeActionLockstep(
-    actions,
-    goodRules,
-    goodRegistry,
-    missingSessionHint
-  );
-  assert.ok(
-    sessionIssues.some(
-      (i) =>
-        i.rule === "ANALYZE_ACTION_LOCKSTEP" &&
-        i.location.includes("session_helpers.rs") &&
-        i.location.includes("format_unknown_tool_error")
-    ),
-    JSON.stringify(sessionIssues)
   );
 });
 
@@ -1019,12 +1087,7 @@ test("anti-regrowth guards block plans/archives/specs/changes, unregistered root
 });
 
 test("IPC_FORWARDABLE_LOCKSTEP and WRITE_TOOL_SSOT_LOCKSTEP catch missing tools, hardcoded triples, and raw CLI dir-policy bypasses", () => {
-  const ssot = {
-    codeTools: ["batch_search", "apply_edits", "checkpoint", "rename_symbol", "code_actions"],
-    ipcOnlyCodeTools: ["diff_impact", "lsp_status"],
-    codeWriteTools: ["apply_edits", "checkpoint", "rename_symbol", "code_actions"],
-  };
-  const goodIpcMod = `pub const IPC_FORWARDABLE_TOOLS: &[&str] = &[\n  "batch_search", "apply_edits", "checkpoint", "rename_symbol", "code_actions", "diff_impact", "lsp_status",\n];`;
+  const ssot = parseToolManifest(readSchema(["--manifest"]));
   const goodProto = `pub(crate) const FILE_WRITE_TOOLS: &[&str] = &["apply_edits", "rename_symbol", "code_actions"];\npub fn is_file_write_tool(name: &str) -> bool { FILE_WRITE_TOOLS.contains(&name) }\nfn run(name: &str) { if is_file_write_tool(name) {} }`;
   const goodTools = `fn rejected_before_dispatch(name: &str) { if crate::protocol::is_file_write_tool(name) {} }`;
   const goodConn = `let can_apply = match requested_tool { Some(t) if crate::protocol::is_file_write_tool(t) => true, _ => false };`;
@@ -1036,14 +1099,13 @@ test("IPC_FORWARDABLE_LOCKSTEP and WRITE_TOOL_SSOT_LOCKSTEP catch missing tools,
     { tool: "code_actions", rel: "cli/semantic.rs", text: "let b = !inspect && super::options::has_env_write_dir_policy();" },
   ];
   assert.deepEqual(
-    checkIpcAndWriteToolsLockstep(ssot, goodIpcMod, goodConn, goodClient, goodProto, goodTools, goodCli, goodSupervisor),
+    checkIpcAndWriteToolsLockstep(ssot, goodConn, goodClient, goodProto, goodTools, goodCli, goodSupervisor),
     []
   );
 
   // Missing tool in IPC_FORWARDABLE_TOOLS
   const missingIpc = checkIpcAndWriteToolsLockstep(
-    ssot,
-    goodIpcMod.replace('"lsp_status",', ""),
+    { ...ssot, ipcForwardableTools: ssot.ipcForwardableTools.filter(name => name !== "lsp_status") },
     goodConn,
     goodClient,
     goodProto,
@@ -1059,7 +1121,6 @@ test("IPC_FORWARDABLE_LOCKSTEP and WRITE_TOOL_SSOT_LOCKSTEP catch missing tools,
   // Reordered hardcoded write-tool slice or supervisor cancellation drift
   const reorderedSliceClient = checkIpcAndWriteToolsLockstep(
     ssot,
-    goodIpcMod,
     goodConn,
     `let ok = &["code_actions", "apply_edits", "rename_symbol"].contains(&req.tool_name);`,
     goodProto,
@@ -1079,7 +1140,6 @@ test("IPC_FORWARDABLE_LOCKSTEP and WRITE_TOOL_SSOT_LOCKSTEP catch missing tools,
   // Hand-rolled ENV_READ_ONLY_DIRS bypass in a write CLI handler
   const rawBypassCli = checkIpcAndWriteToolsLockstep(
     ssot,
-    goodIpcMod,
     goodConn,
     goodClient,
     goodProto,
@@ -1099,7 +1159,6 @@ test("IPC_FORWARDABLE_LOCKSTEP and WRITE_TOOL_SSOT_LOCKSTEP catch missing tools,
   // Adding a 4th direct write tool without updating FILE_WRITE_TOOLS or registering its CLI bypass check
   const missingNewWriteCli = checkIpcAndWriteToolsLockstep(
     { ...ssot, codeWriteTools: [...ssot.codeWriteTools, "format_file"] },
-    goodIpcMod,
     goodConn,
     goodClient,
     goodProto,
@@ -1131,14 +1190,12 @@ test("CODEX_MANIFEST_LOCKSTEP, HOST_EAGER_LOCKSTEP, and HOST_SKILLS_LOCKSTEP cat
   };
   const realBudget = fs.readFileSync(path.join(REPO_ROOT, "scripts", "prefix-budget.mjs"), "utf8");
   const realSyncCodex = fs.readFileSync(path.join(REPO_ROOT, "scripts", "sync-codex.ps1"), "utf8");
-  const ssot = {
-    codeEager: ["batch_search", "apply_edits", "quick_outline", "read_slices"],
-    codexEager: ["batch_search", "read_slices", "exec"],
-  };
+  const ssot = parseToolManifest(readSchema(["--manifest"]));
+  const profiles = budgetProfiles(ssot);
   const skills = ["agyrs-code-intel", "agyrs-edit-shell"];
 
   assert.deepEqual(
-    checkCodexAndHostProfilesLockstep(ssot, realBundle, realBudget, realSyncCodex, skills, realAgyBundle),
+    checkCodexAndHostProfilesLockstep(ssot, realBundle, profiles, realBudget, realSyncCodex, skills, realAgyBundle),
     []
   );
 
@@ -1157,6 +1214,7 @@ test("CODEX_MANIFEST_LOCKSTEP, HOST_EAGER_LOCKSTEP, and HOST_SKILLS_LOCKSTEP cat
   const manifestIssues = checkCodexAndHostProfilesLockstep(
     ssot,
     { ...realBundle, mcpJson: JSON.stringify(badMcp), hooksJson: JSON.stringify(badHooks) },
+    profiles,
     realBudget,
     realSyncCodex,
     skills,
@@ -1169,14 +1227,14 @@ test("CODEX_MANIFEST_LOCKSTEP, HOST_EAGER_LOCKSTEP, and HOST_SKILLS_LOCKSTEP cat
   }
 
   // Drifted Codex eager list in prefix-budget.mjs
-  const badBudget = realBudget.replace(
-    'eager: ["batch_search", "exec", "read_slices"]',
-    'eager: ["batch_search", "exec"]'
-  );
+  const badProfiles = structuredClone(profiles);
+  const codex = badProfiles.find(profile => profile.name === "codex");
+  codex.eager = codex.eager.filter(name => name !== "read_slices");
   const eagerIssues = checkCodexAndHostProfilesLockstep(
     ssot,
     realBundle,
-    badBudget,
+    badProfiles,
+    realBudget,
     realSyncCodex,
     skills,
     realAgyBundle
@@ -1190,6 +1248,7 @@ test("CODEX_MANIFEST_LOCKSTEP, HOST_EAGER_LOCKSTEP, and HOST_SKILLS_LOCKSTEP cat
   const skillIssues = checkCodexAndHostProfilesLockstep(
     ssot,
     realBundle,
+    profiles,
     realBudget,
     realSyncCodex,
     [...skills, "agyrs-extra"],
@@ -1206,6 +1265,7 @@ test("CODEX_MANIFEST_LOCKSTEP, HOST_EAGER_LOCKSTEP, and HOST_SKILLS_LOCKSTEP cat
   const agyHookIssues = checkCodexAndHostProfilesLockstep(
     ssot,
     realBundle,
+    profiles,
     realBudget,
     realSyncCodex,
     skills,

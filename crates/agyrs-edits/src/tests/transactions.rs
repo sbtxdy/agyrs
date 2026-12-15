@@ -388,7 +388,7 @@ async fn rollback_on_verify_fail_restores_all_operations_and_keeps_changes_on_pa
         ])
     };
 
-    let fail_cmd = if cfg!(windows) && find_windows_git_bash().is_none() {
+    let fail_cmd = if find_windows_git_bash().is_none() {
         "echo verify-check-failed 1>&2 & exit /b 1"
     } else {
         "echo verify-check-failed >&2; exit 1"
@@ -608,7 +608,6 @@ fn cas_rejects_same_size_tampering_with_restored_aged_fresh_and_future_mtimes() 
     assert!(skew_res.errors[0].contains("changed on disk since planning"));
 }
 
-#[cfg(windows)]
 #[test]
 fn cas_fast_window_requires_matching_handle_stamps_and_falls_back_when_unavailable() {
     use crate::types::{DiskSnapshot, PlanOp};
@@ -959,7 +958,7 @@ async fn rollback_on_verify_fail_reports_unknown_when_created_dir_has_bystander_
     let dir = TestDir::new("verify-rollback-nonempty-dir");
     let created_dir = dir.path().join("created_dir");
     let bystander = created_dir.join("bystander.txt");
-    let verify_cmd = if cfg!(windows) && find_windows_git_bash().is_none() {
+    let verify_cmd = if find_windows_git_bash().is_none() {
         "echo keep-me> created_dir\\bystander.txt & exit /b 1"
     } else {
         "printf 'keep-me\\n' > created_dir/bystander.txt && exit 1"
@@ -999,7 +998,7 @@ async fn rollback_on_verify_fail_reports_unknown_when_created_dir_has_bystander_
     // Companion check: clean rollback_on_verify_fail reports effects="none";
     // rollback_on_verify_fail=false keeps edits and reports effects="applied".
     let clean_dir = TestDir::new("verify-rollback-clean-state");
-    let fail_cmd = if cfg!(windows) && find_windows_git_bash().is_none() {
+    let fail_cmd = if find_windows_git_bash().is_none() {
         "exit /b 1"
     } else {
         "exit 1"

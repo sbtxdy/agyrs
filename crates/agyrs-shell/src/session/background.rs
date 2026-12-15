@@ -13,7 +13,6 @@ use crate::session::service::{
 use crate::session::validate::ExecuteRequest;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::DEFAULT_JOB_WAIT_MS;
-use chrono::SecondsFormat;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -57,9 +56,7 @@ impl ExecutionService {
             status: "running",
             still_running: true,
             pid: job.pid(),
-            started_at: job
-                .started_at()
-                .to_rfc3339_opts(SecondsFormat::Millis, true),
+            started_at: format!("{:.3}", job.started_at()),
             timeout_ms: job.timeout_ms(),
             queued_ms: 0,
             command: job.command.clone(),

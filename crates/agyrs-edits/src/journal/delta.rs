@@ -51,7 +51,11 @@ struct Run {
     tests: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     test_count: Option<u64>,
+    #[serde(default)]
+    fingerprint_version: u32,
     errors: BTreeSet<String>,
+    #[serde(default)]
+    error_labels: Vec<String>,
 }
 
 impl Run {
@@ -318,7 +322,9 @@ impl Recording {
                     status: "incomplete".into(),
                     tests: "unknown".into(),
                     test_count: None,
+                    fingerprint_version: agyrs_verify::delta::FINGERPRINT_VERSION,
                     errors: BTreeSet::new(),
+                    error_labels: Vec::new(),
                 });
                 history.save(session)?;
                 Ok(id)
@@ -366,6 +372,7 @@ impl Recording {
                     run.source = None;
                 }
                 run.errors = observation.fingerprints;
+                run.error_labels = observation.error_labels;
                 let status = run.status.clone();
                 history.save(session)?;
                 Ok(status)
@@ -452,7 +459,7 @@ impl SelectorError {
         };
         Report {
             selector_error: Some(code),
-            ..Report::unavailable(state, current)
+            ..Report::for_run(state, current)
         }
     }
 }
@@ -470,11 +477,13 @@ pub struct Report {
     pub test_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub test_count_drop: Option<u64>,
+    pub flaky: bool,
+    pub error_labels: Vec<String>,
     pub summary: Option<Summary>,
 }
 
 impl Report {
-    fn unavailable(state: &'static str, run: Option<&Run>) -> Self {
+    fn for_run(state: &'static str, run: Option<&Run>) -> Self {
         Self {
             state,
             selector_error: None,
@@ -484,6 +493,10 @@ impl Report {
             tests: run.map_or_else(|| "not_run".into(), |item| item.tests.clone()),
             test_count: run.and_then(|item| item.test_count),
             test_count_drop: None,
+            flaky: false,
+            error_labels: run.map_or_else(Vec::new, |item| {
+                agyrs_verify::delta::safe_error_labels(&item.error_labels)
+            }),
             summary: None,
         }
     }
@@ -500,9 +513,9 @@ fn compare(
         if baseline.is_some() {
             return SelectorError::BaselineNotFound.report(None);
         }
-        return Report::unavailable("no_baseline", None);
+        return Report::for_run("no_baseline", None);
     };
-    let unavailable = |state| Report::unavailable(state, Some(current));
+    let unavailable = |state| Report::for_run(state, Some(current));
     if current.expired(session.floor) {
         return unavailable("expired");
     }
@@ -564,28 +577,43 @@ fn compare(
     {
         return unavailable("ambiguous_baseline");
     }
-    let existing = base.errors.intersection(&current.errors).count();
+    // An empty error set has no identities to match, even across versions.
+    let comparable = base.fingerprint_version == current.fingerprint_version
+        || base.errors.is_empty()
+        || current.errors.is_empty();
+    let state = if comparable {
+        "compared"
+    } else {
+        "incompatible_fingerprints"
+    };
     Report {
-        state: "compared",
-        selector_error: None,
-        verify: current.status.clone(),
-        current: Some(current.id.clone()),
         baseline: Some(base.id.clone()),
-        tests: current.tests.clone(),
-        test_count: current.test_count,
         test_count_drop: base
             .test_count
             .zip(current.test_count)
             .and_then(|(before, after)| before.checked_sub(after))
             .filter(|drop| *drop > 0),
-        summary: Some(Summary {
-            verify: current.status.clone(),
-            new: current.errors.len() - existing,
-            resolved: base.errors.len() - existing,
-            existing,
-            tests: current.tests.clone(),
-            complete: true,
+        flaky: earlier.iter().any(|run| {
+            run.complete()
+                && !run.expired(session.floor)
+                && run.command == current.command
+                && run.source == current.source
+                && (run.status != current.status
+                    || (run.fingerprint_version == current.fingerprint_version
+                        && run.errors != current.errors))
         }),
+        summary: comparable.then(|| {
+            let existing = base.errors.intersection(&current.errors).count();
+            Summary {
+                verify: current.status.clone(),
+                new: current.errors.len() - existing,
+                resolved: base.errors.len() - existing,
+                existing,
+                tests: current.tests.clone(),
+                complete: true,
+            }
+        }),
+        ..Report::for_run(state, Some(current))
     }
 }
 
@@ -647,7 +675,7 @@ impl Scope {
             // serve as the baseline for an earlier one, even when it finished first.
             if let Some(id) = current_id {
                 let Some(index) = history.runs.iter().position(|run| run.id == id) else {
-                    return Ok(Report::unavailable("current_not_found", None));
+                    return Ok(Report::for_run("current_not_found", None));
                 };
                 history.runs.truncate(index + 1);
             }
