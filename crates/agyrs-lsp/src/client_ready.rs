@@ -1,3 +1,4 @@
+use crate::timeouts::StartTimeout;
 use crate::transport::{LspTransport, PublishedUriDiagnostics};
 use crate::types::{LspDetectedServer, LspError, LspLanguage};
 use serde_json::{Value, json};
@@ -55,6 +56,53 @@ pub(crate) fn ensure_alive(
         });
     }
     Ok(())
+}
+
+pub(crate) async fn initialize(
+    transport: &LspTransport,
+    detected: &LspDetectedServer,
+    root_uri: &str,
+    timeout: StartTimeout,
+    initial_ready_settled: &AtomicBool,
+) -> Result<Value, LspError> {
+    let started = tokio::time::Instant::now();
+    let hard_deadline = started + timeout.maximum;
+    let handshake = async {
+        let params = build_initialize_params(detected, root_uri);
+        let result = transport
+            .request("initialize", params, timeout.maximum)
+            .await?;
+        transport.notify("initialized", json!({})).await?;
+        // rust-analyzer acknowledges initialize before loading the workspace.
+        // Charge that cold index to startup, leaving the query its own budget.
+        if detected.language == LspLanguage::Rust
+            && !wait_for_initial_ready(
+                transport,
+                &detected.server_name,
+                detected.language,
+                initial_ready_settled,
+                hard_deadline,
+            )
+            .await?
+        {
+            return Err(indexing_timeout("initialize", timeout.maximum));
+        }
+        Ok(result)
+    };
+    tokio::pin!(handshake);
+    match tokio::time::timeout_at(started + timeout.initial, &mut handshake).await {
+        Ok(result) => result,
+        Err(_) if timeout.can_extend(transport.last_progress_at()) => {
+            // Keep the original request and its id. Reissuing initialize is invalid.
+            tokio::time::timeout_at(hard_deadline, handshake)
+                .await
+                .map_err(|_| indexing_timeout("initialize", timeout.maximum))?
+        }
+        Err(_) => Err(LspError::Timeout {
+            method: "initialize".into(),
+            timeout_ms: timeout_ms(timeout.initial),
+        }),
+    }
 }
 
 pub(crate) async fn wait_for_initial_ready(
@@ -455,6 +503,8 @@ pub(crate) fn build_initialize_params(detected: &LspDetectedServer, root_uri: &s
                     "dynamicRegistration": false
                 },
                 "codeAction": {
+                    "dataSupport": true,
+                    "resolveSupport": { "properties": ["edit"] },
                     "codeActionLiteralSupport": {
                         "codeActionKind": { "valueSet": ["quickfix", "source.addMissingImports"] }
                     }
@@ -467,13 +517,8 @@ pub(crate) fn build_initialize_params(detected: &LspDetectedServer, root_uri: &s
             }
         }
     });
-    if let Some(ref tsserver) = detected.tsserver_path
-        && let Some(obj) = init_params.as_object_mut()
-    {
-        obj.insert(
-            "initializationOptions".to_string(),
-            json!({ "tsserver": { "path": tsserver.to_string_lossy() } }),
-        );
+    if let Some(options) = crate::configuration::initialization_options(detected) {
+        init_params["initializationOptions"] = options;
     }
     init_params
 }

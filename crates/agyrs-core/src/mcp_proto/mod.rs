@@ -63,6 +63,8 @@ pub const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MCP_REQUEST_DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
 /// Time for pending output to reach the reader after shutdown starts.
 pub const MCP_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Internal supervisor notification. The next inline drainStatus acknowledges the gate.
+pub const WORKER_IPC_PAUSE: &str = "notifications/agyrs/ipcPause";
 
 /// Hashable key for JSON-RPC 2.0 request IDs distinguishing strings from integers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -201,6 +203,7 @@ pub trait McpHandler: Send + Sync + 'static {
     fn drain_status(&self) -> Option<Value> {
         None
     }
+    fn set_worker_ipc_paused(&self, _paused: bool) {}
     /// Apply session metadata before publishing roots. Legacy handlers must not acknowledge
     /// state they cannot restore.
     fn restore_worker_session(

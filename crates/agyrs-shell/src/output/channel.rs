@@ -68,23 +68,6 @@ impl Default for ChannelConfig {
 }
 
 #[derive(Debug)]
-struct SpillMeta {
-    bytes_written: u64,
-    truncated: bool,
-    write_error: Option<String>,
-}
-
-impl SpillMeta {
-    fn from_sink(sink: &SpillSink) -> Self {
-        Self {
-            bytes_written: sink.bytes_written(),
-            truncated: sink.is_truncated(),
-            write_error: sink.error().map(str::to_string),
-        }
-    }
-}
-
-#[derive(Debug)]
 struct ChannelInner {
     memory: Vec<u8>,
     tail_ring: TailRing,
@@ -107,12 +90,14 @@ struct ChannelInner {
 }
 
 impl ChannelInner {
-    fn apply_spill_meta(&mut self, meta: SpillMeta) {
-        self.spill_bytes_written = meta.bytes_written;
-        self.spill_truncated = meta.truncated;
+    // Borrow the locked sink through publication. A detached snapshot could overwrite a
+    // newer writer's watermark, truncation flag or error after releasing `spill`.
+    fn apply_spill_meta(&mut self, sink: &SpillSink) {
+        self.spill_bytes_written = sink.bytes_written();
+        self.spill_truncated = sink.is_truncated();
         self.spill_opening = false;
-        if meta.write_error.is_some() {
-            self.spill_write_error = meta.write_error;
+        if let Some(error) = sink.error() {
+            self.spill_write_error = Some(error.to_owned());
         }
     }
 }
@@ -331,7 +316,7 @@ impl OutputChannel {
             };
 
             let mut opened_path: Option<PathBuf> = None;
-            let meta = if let Some(head_bytes) = first_spill_head {
+            if let Some(head_bytes) = first_spill_head {
                 let dir = self.shared.spill_dir.clone().unwrap_or_else(spill_root_dir);
                 let mut sink = SpillSink::new_in_dir(dir, self.shared.spill_cap);
                 if sink.open() {
@@ -341,22 +326,17 @@ impl OutputChannel {
                     sink.write(chunk);
                     opened_path = sink.path().map(PathBuf::from);
                 }
-                let meta = SpillMeta::from_sink(&sink);
                 *spill = Some(sink);
-                Some(meta)
             } else if let Some(sink) = spill.as_mut() {
                 sink.write(chunk);
-                Some(SpillMeta::from_sink(sink))
-            } else {
-                None
-            };
+            }
 
-            if let Some(meta) = meta {
+            if let Some(sink) = spill.as_ref() {
                 let mut inner = self.lock();
                 if opened_path.is_some() {
                     inner.spill_path = opened_path;
                 }
-                inner.apply_spill_meta(meta);
+                inner.apply_spill_meta(sink);
             }
         }
         if let Some(ref tap) = self.shared.raw_tap {
@@ -369,6 +349,7 @@ impl OutputChannel {
     pub fn flush_spill(&self) {
         if let Some(sink) = self.lock_spill().as_mut() {
             sink.flush();
+            self.lock().apply_spill_meta(sink);
         }
     }
 
@@ -383,6 +364,14 @@ impl OutputChannel {
         self.seal(false);
     }
 
+    /// The blocking pool and the fallback thread both rejected the last I/O task. Wake readers
+    /// without taking `spill` on the reactor. A reader or process settlement flushes the writer.
+    pub(crate) fn interrupt_without_flush(&self) {
+        // `reached_eof` starts false. Preserve an earlier terminal reason if cleanup won the race.
+        self.lock().finished = true;
+        self.shared.notify.notify_waiters();
+    }
+
     pub(crate) fn reached_eof(&self) -> bool {
         self.lock().reached_eof
     }
@@ -390,17 +379,16 @@ impl OutputChannel {
     fn seal(&self, eof: bool) {
         {
             let mut spill = self.lock_spill();
-            {
-                let mut inner = self.lock();
-                if !inner.finished {
-                    inner.finished = true;
-                    inner.reached_eof = eof;
-                }
-            }
             if let Some(sink) = spill.as_mut() {
                 sink.finish();
-                let meta = SpillMeta::from_sink(sink);
-                self.lock().apply_spill_meta(meta);
+            }
+            let mut inner = self.lock();
+            if let Some(sink) = spill.as_ref() {
+                inner.apply_spill_meta(sink);
+            }
+            if !inner.finished {
+                inner.finished = true;
+                inner.reached_eof = eof;
             }
         }
         self.shared.notify.notify_waiters();
@@ -618,23 +606,20 @@ impl OutputChannel {
         let Some(sink) = spill.as_mut() else {
             return Ok(None);
         };
-        let res = sink.open_reader();
-        let meta = SpillMeta::from_sink(sink);
-        drop(spill);
+        let result = sink.open_reader();
+        let mem_len = self.publish_spill_read(sink, result.as_ref().err());
+        let reader = result?;
+        let readable = mem_len.max(reader.len());
+        Ok(Some((reader, readable)))
+    }
+
+    fn publish_spill_read(&self, sink: &SpillSink, error: Option<&String>) -> u64 {
+        #[cfg(test)]
+        tests::before_spill_publish();
         let mut inner = self.lock();
-        inner.apply_spill_meta(meta);
-        let mem_len = inner.memory.len() as u64;
-        match res {
-            Ok(reader) => {
-                inner.spill_read_error = None;
-                let readable = mem_len.max(reader.len());
-                Ok(Some((reader, readable)))
-            }
-            Err(err) => {
-                inner.spill_read_error = Some(err.clone());
-                Err(err)
-            }
-        }
+        inner.apply_spill_meta(sink);
+        inner.spill_read_error = error.cloned();
+        inner.memory.len() as u64
     }
 
     pub(crate) fn record_spill_read_error(&self, err: String) {
@@ -655,29 +640,13 @@ impl OutputChannel {
             return Ok(self.lock().memory.len() as u64);
         };
         if let Some(err) = sink.error() {
-            let msg = err.to_string();
-            let meta = SpillMeta::from_sink(sink);
-            drop(spill);
-            self.lock().apply_spill_meta(meta);
-            return Err(msg);
+            self.lock().apply_spill_meta(sink);
+            return Err(err.to_owned());
         }
         sink.flush();
-        let res = sink.stat_len();
-        let meta = SpillMeta::from_sink(sink);
-        drop(spill);
-        let mut inner = self.lock();
-        inner.apply_spill_meta(meta);
-        let mem_len = inner.memory.len() as u64;
-        match res {
-            Ok(file_len) => {
-                inner.spill_read_error = None;
-                Ok(mem_len.max(file_len))
-            }
-            Err(err) => {
-                inner.spill_read_error = Some(err.clone());
-                Err(err)
-            }
-        }
+        let result = sink.stat_len();
+        let mem_len = self.publish_spill_read(sink, result.as_ref().err());
+        Ok(mem_len.max(result?))
     }
 
     /// Return `(start_offset, bytes)` for up to `max_bytes` from the true tail of the stream.
@@ -697,8 +666,70 @@ impl OutputChannel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::fs;
+    use std::sync::mpsc;
+    use std::time::Duration;
     use uuid::Uuid;
+
+    thread_local! {
+        static BEFORE_PUBLISH: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn before_spill_publish() {
+        if let Some(pause) = BEFORE_PUBLISH.take() {
+            pause();
+        }
+    }
+
+    #[test]
+    fn spill_reader_and_probe_publish_before_a_competing_writer_advances_the_watermark() {
+        let dir = std::env::temp_dir().join(format!("agyrs-ch-race-{}", Uuid::new_v4()));
+        for open_reader in [true, false] {
+            let channel = OutputChannel::with_config(ChannelConfig {
+                memory_cap: 2,
+                spill_cap: 8,
+                spill_dir: Some(dir.clone()),
+                ..ChannelConfig::default()
+            });
+            channel.push(b"abcd");
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (resume_tx, resume_rx) = mpsc::channel();
+            let reader = channel.clone();
+            let reading = std::thread::spawn(move || {
+                BEFORE_PUBLISH.set(Some(Box::new(move || {
+                    ready_tx.send(()).unwrap();
+                    resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                })));
+                if open_reader {
+                    reader.open_spill_reader().unwrap().unwrap().1
+                } else {
+                    reader.probe_readable_bytes().unwrap()
+                }
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let writer = channel.clone();
+            let writing = std::thread::spawn(move || {
+                // The reader has completed disk I/O and has yet to acquire `inner`.
+                assert!(writer.shared.spill.try_lock().is_none());
+                assert_eq!(writer.readable_bytes(), 4);
+                resume_tx.send(()).unwrap();
+                writer.push(b"efghi");
+            });
+            assert_eq!(reading.join().unwrap(), 4);
+            writing.join().unwrap();
+            assert_eq!(channel.spill_bytes(), 8);
+            assert_eq!(channel.readable_bytes(), 8);
+            assert!(channel.log_truncated());
+            channel.finish();
+            assert_eq!(
+                fs::read(channel.spill_path().unwrap()).unwrap(),
+                b"abcdefgh"
+            );
+            channel.remove_spill_file();
+        }
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn empty_push_does_not_update_last_output_or_sequence() {

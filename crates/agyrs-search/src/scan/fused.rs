@@ -430,6 +430,12 @@ pub(crate) fn run_fused_text_group(
         (1u32 << query_count) - 1
     };
     let mut probe_mask: u32 = 0;
+    let mut ast_mask = 0u32;
+    for (idx, ctx) in scan_ctxs.iter().enumerate() {
+        if ctx.ast_filter.is_some() || ctx.query.enclosing {
+            ast_mask |= 1u32 << idx;
+        }
+    }
     let mut filtered_seen = vec![0usize; query_count];
     let mut probe_remaining = vec![0usize; query_count];
     let mut probe_deadlines: Vec<Option<Instant>> = vec![None; query_count];
@@ -485,12 +491,18 @@ pub(crate) fn run_fused_text_group(
                     return out;
                 }
 
-                let (raw_bytes, fp) = match read_file_bytes_bounded(
+                let cache = if want_active & ast_mask != 0 {
+                    ast_caches.file_cache()
+                } else {
+                    None
+                };
+                let (raw_bytes, version) = match read_file_bytes_bounded(
                     &target.abs,
                     &target.rel,
                     DIR_SEARCH_MAX_FILE_BYTES,
+                    cache,
                 ) {
-                    RawReadResult::Bytes(b, fp) => (b, fp),
+                    RawReadResult::Bytes(b, version) => (b, version),
                     RawReadResult::NoMatch => return out,
                     RawReadResult::Oversized(rel) => {
                         push_for_masks(&mut out, want_active, want_probe, || {
@@ -556,7 +568,7 @@ pub(crate) fn run_fused_text_group(
                         && (ctx.ast_filter.is_some() || ctx.query.enclosing)
                         && ctx.ast_analyzer.is_supported_path(&target.abs)
                     {
-                        Some((fp, src_arc.get_or_init(|| Arc::from(content.as_ref()))))
+                        Some((version, src_arc.get_or_init(|| Arc::from(content.as_ref()))))
                     } else {
                         None
                     };

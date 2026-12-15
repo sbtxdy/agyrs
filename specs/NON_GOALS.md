@@ -6,7 +6,8 @@
 
 - **验证归属**：`verify_delta` 和 `changes` 只读比对，`complete` 只说明比对证据完整。`verify --record` 可通过 IPC 确定会话，执行权限和命令仍留在调用端。嵌套子仓编辑归属最深的已声明工作区，子仓目录策略继续生效。
 
-- **进程与缓存**：一次性 CLI 不暗起后台守护或文件监听（仅显式 `agyrs mcp --ipc` 短连，工具转发按 `debug`/`release` 构建配置隔离、`InvalidatePaths` 缓存失效跨配置互通；`--no-ipc` 一次性命令退出前必回收自启 LSP 子进程）；热切换仅在显式 `--hot-reload`（或 `AGYRS_HOT_RELOAD=1`）下作薄 stdio 代理且不持 `<plugin_dir>` 目录监听句柄；持久化缓存、增量索引（`AGYRS_INDEX_DISK_CACHE`）、会话撤回检查点、大结果落盘与 Hook 状态仅存于工作区外 `PLUGIN_DATA` 私有目录（`AGYRS_PLUGIN_DATA` / `PLUGIN_DATA` / `%LOCALAPPDATA%\agyrs\data`），绝不写工作区或生成 `.agyrs`。
+- **进程与缓存**：一次性 CLI 仅短连显式启用 IPC 的常驻进程，不暗起后台守护或文件监听。`--no-ipc` 一次性命令退出前必回收自启 LSP 进程树。热切换仅在显式 `--hot-reload`（或 `AGYRS_HOT_RELOAD=1`）下作薄 stdio 代理且不持 `<plugin_dir>` 目录监听句柄。持久化缓存、增量索引（`AGYRS_INDEX_DISK_CACHE`）、会话撤回检查点、大结果落盘与 Hook 状态仅存于工作区外 `PLUGIN_DATA` 私有目录（`AGYRS_PLUGIN_DATA` / `PLUGIN_DATA` / `%LOCALAPPDATA%\agyrs\data`），绝不写工作区或生成 `.agyrs`。
+- **双宿主协作**：工具转发按宿主与 `debug`/`release` 构建配置隔离，会话按宿主隔离。`InvalidatePaths` 可跨构建配置传递。仅两个默认 IPC 目录中已验证的相同工作区根可跨宿主接收路径失效通知。自定义目录与指定端点保持隔离。两端对同一文件的写入共用 `%LOCALAPPDATA%\agyrs-shared\locks` 下的用户锁。
 - **`batch_search`**：Git 查询严格只读（`branch`/`tag` 仅放行精确只读白名单并强制 `core.editor=false`）；冷扫描读取文本与句柄 `FileFingerprint` 原子绑定防缓存投毒；Windows 暖索引对大小写不一致子路径先对齐索引拼写，与新会话返回相同磁盘路径拼写。
 - **`quick_outline` & `read_slices`**：纯语法提取，零 LSP/类型推导/宏展开；不叠加 `imports` 参数（归 `analyze` / `dep-graph`）；不做整文件倾倒（仅大输出溢出时落盘只读文件并返回区间读提示）；不把 `method` 并入 `fn|func|function|def` 同义词。超深数千层嵌套 Rust `use` 等极端病态 AST 不改写手写状态机。
 - **`apply_edits`**：会话撤回检查点按 `workspace + session` 隔离（仅测试用临时目录）；不支持 `sequential` 链式 hunk 或纯行号盲替换；`expected_rev` 过期时自动套用要求旧上下文唯一；新建保留显式 UTF-8 BOM，覆写沿用磁盘编码；`format: true` 受执行权限门控并在持文件锁前以原编码/BOM/行尾规范管道格式化。独占落盘硬链接回退失败不删既有目标；部分回滚失败及非 `--no-ipc` CLI 本地写盘须通知常驻 IPC 失效缓存；检查点不在持全局会话锁期间等待文件锁；`verify` 失败且 `rollback_on_verify_fail == false` 仍返回 `is_error == false`。并发外进程独占锁下 `verify` 内联回滚的细粒度锁归因属系统边界。
@@ -21,7 +22,7 @@
 
 ## 3. 插件同步与生命周期 Hooks（`plugin` / `scripts`）
 
-- **锁安全热替换与配置隔离**：通过同目录改名旧 `.exe` 安全替换；`--hot-reload` 继承并预置客户端 `roots/list`、`active_roots` 与 `session_default_root`（新 worker 就绪即可跨兄弟根操作），关闭宽限期覆盖 IPC 取消回滚（6s）与串联排空链路（40s），存在未完成前沿调用或运行中作业时延迟切换；不静默覆盖用户 `hooks.json` 与 `rules/AGENTS.md`。
+- **锁安全热替换与配置隔离**：通过同目录改名旧 `.exe` 安全替换；`--hot-reload` 继承并预置客户端 `roots/list`、`active_roots` 与 `session_default_root`（新 worker 就绪即可跨兄弟根操作），关闭宽限期覆盖 IPC 取消回滚（6s）与串联排空链路（48s），存在未完成前沿调用或运行中作业时延迟切换；不静默覆盖用户 `hooks.json` 与 `rules/AGENTS.md`。
 - **热重启检查点**：持久化 `PLUGIN_DATA` 检查点跨 `--hot-reload` 保留，仅临时内存/temp 测试检查点触发重置告警。常驻引擎的写入任务即使晚于调用方退出才完成，也须通知缓存；超出取消宽限期仍报告 `effects: unknown`。
 - **宿主边界**：`plugin/hooks.template.json` matcher 锁定 Antigravity 内置工具 `edit_file|write_file`。截断的前置编辑请求复用路径检查，无法确认目标时拒绝。Windows Shell 的内联和独立验证与 `exec` 共用命令门禁，均不对 stdout/stderr 做凭据替换；`ANTIGRAVITY_*` 不传入 Shell 子进程。
 
@@ -33,6 +34,6 @@
 
 ## 5. 暂缓工作与已知问题（非永久契约）
 
-- **暂缓**：Supervisor 独立写通道重构与冷建库异步取消。
+- **暂缓**：冷建库异步取消。
 - **Windows 限制**：日志读者持有快照至读取结束，策略读取与原子发布共用锁。Restart Manager 每次最多等待 4 秒，已进入内核或驱动的查询可能继续占用最多 4 个进程内探测槽，直至系统返回。
 - **排空等待**：MCP stdio 收到 EOF 后为已取消请求保留 6 秒排空期，输出与畸形 `Content-Length` 帧排空各限 2 秒。热重载代理观察到宿主 EOF 后，在有界时间内交接排队请求，关闭 Worker 输入，再单独保留上述请求与输出排空时间。此时单次宿主写入限 2 秒。超时返回明确的传输错误。已进入系统调用的阻塞任务由操作系统调度，写入状态须据磁盘确认。

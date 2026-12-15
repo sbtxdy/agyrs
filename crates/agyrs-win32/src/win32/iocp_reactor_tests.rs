@@ -86,6 +86,213 @@ impl JobWatchSink for ChannelJobSink {
     }
 }
 
+struct InterruptedPipe {
+    tx: mpsc::Sender<&'static str>,
+    panic_on_arm: bool,
+}
+
+impl PipeEventSink for InterruptedPipe {
+    fn on_armed(&self) {
+        assert!(!self.panic_on_arm, "controlled sink failure");
+    }
+
+    fn on_data(&self, _: &[u8], _: PipeRearmHandle) -> bool {
+        self.tx.send("paused").unwrap();
+        false
+    }
+
+    fn on_eof(&self) {
+        self.tx.send("unexpected EOF").unwrap();
+    }
+
+    fn on_interrupted(&self) {
+        self.tx.send("interrupted").unwrap();
+        assert!(!self.panic_on_arm, "controlled failure during cleanup");
+    }
+}
+
+fn test_pipe(
+    reactor: &IocpReactor,
+    panic_on_arm: bool,
+) -> (ReactorCmd, OwnedHandle, mpsc::Receiver<&'static str>) {
+    let (pipe, writer) = create_overlapped_pipe_pair().unwrap();
+    let key = alloc_key(TAG_PIPE).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let cmd = ReactorCmd::RegisterPipe {
+        key,
+        handle: bind_pipe(reactor, pipe, key).unwrap(),
+        sink: Box::new(InterruptedPipe { tx, panic_on_arm }),
+    };
+    (cmd, writer, rx)
+}
+
+fn test_job() -> (ReactorCmd, mpsc::Receiver<JobEvent>) {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+
+    // An owned handle to this test process is deterministically unsignalled throughout the test.
+    let pid = std::process::id();
+    // SAFETY: `pid` is our own process and the handle is requested with wait access only.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+    // SAFETY: Ownership of the returned process handle is transferred exactly once.
+    let process = unsafe { OwnedHandle::from_raw(handle) }.expect("open test process");
+    let (tx, rx) = mpsc::channel();
+    let cmd = ReactorCmd::RegisterJob {
+        key: alloc_key(TAG_JOB).unwrap(),
+        slot: JobSlot::new(pid, Arc::new(process), Arc::new(ChannelJobSink { tx })),
+        initial_active_zero: false,
+        target_left_job: false,
+    };
+    (cmd, rx)
+}
+
+#[test]
+fn iocp_failed_dequeue_interrupts_active_paused_and_pending_waiters_then_reaps_exact_reads() {
+    let reactor = IocpReactor::new().unwrap();
+    let (reading, _open_writer, read_rx) = test_pipe(&reactor, false);
+    let (paused, writer, paused_rx) = test_pipe(&reactor, false);
+    let mut writer = writer.into_file();
+    writer.write_all(b"pause").unwrap();
+    let (job, job_rx) = test_job();
+    let (pending, _pending_writer, pending_rx) = test_pipe(&reactor, false);
+    let (pending_job, pending_job_rx) = test_job();
+    let (cancelled_job, cancelled_rx) = test_job();
+    let ReactorCmd::RegisterJob { slot, .. } = &cancelled_job else {
+        unreachable!()
+    };
+    slot.cancelled.store(true, Ordering::Release);
+    {
+        let mut shared = reactor.shared.lock();
+        shared.worker_running = true;
+        shared
+            .pending_cmds
+            .extend([reading, paused, job, cancelled_job]);
+    }
+
+    let mut pending = Some([pending, pending_job]);
+    let mut calls = 0;
+    worker::run(&reactor, |_| {
+        calls += 1;
+        if calls == 1 {
+            return dequeue(&reactor, 2_000);
+        }
+        // These registrations race with a failed GQCS, then the drain also loses its port.
+        if let Some(commands) = pending.take() {
+            reactor.shared.lock().pending_cmds.extend(commands);
+        }
+        None
+    });
+    assert_eq!(calls, 3);
+    assert_eq!(paused_rx.try_recv().unwrap(), "paused");
+    for rx in [read_rx, paused_rx, pending_rx] {
+        assert_eq!(rx.try_recv().unwrap(), "interrupted");
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+    for rx in [job_rx, pending_job_rx] {
+        assert!(matches!(rx.try_recv(), Ok(JobEvent::TargetExit(-1))));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+    assert!(matches!(
+        cancelled_rx.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+
+    let (key, pointer) = {
+        let mut shared = reactor.shared.lock();
+        assert!(!shared.worker_running);
+        assert_eq!(shared.active_jobs, 0);
+        assert_eq!(shared.active_pipes, 1);
+        assert_eq!(shared.undrained.len(), 1);
+        shared.worker_running = true;
+        let (&key, read) = shared.undrained.iter().next().unwrap();
+        (key, read.overlapped_ptr())
+    };
+    // Neither a wrong key nor a wrong pointer may release the read. A real cancelled read
+    // still has an error *and* a non-null OVERLAPPED, even while the write end stays open.
+    let mut packets = 0;
+    worker::run(&reactor, |_| {
+        packets += 1;
+        match packets {
+            1 | 2 => Some(worker::Completion {
+                key: if packets == 1 { key + 4 } else { key },
+                bytes: 0,
+                ov_ptr: if packets == 1 {
+                    pointer
+                } else {
+                    ptr::null_mut()
+                },
+                error: None,
+            }),
+            _ => dequeue(&reactor, 2_000),
+        }
+    });
+    assert_eq!(packets, 3);
+    let shared = reactor.shared.lock();
+    assert!(shared.undrained.is_empty());
+    assert!(shared.pending_cmds.is_empty());
+    assert_eq!(shared.active_pipes, 0);
+    assert!(!shared.worker_running);
+}
+
+#[test]
+fn iocp_failed_dequeue_after_cancel_does_not_notify_again_before_reaping() {
+    let reactor = IocpReactor::new().unwrap();
+    let (reading, _writer, rx) = test_pipe(&reactor, false);
+    let ReactorCmd::RegisterPipe { key, .. } = &reading else {
+        unreachable!()
+    };
+    let cancel = ReactorCmd::CancelPipe(*key);
+    {
+        let mut shared = reactor.shared.lock();
+        shared.worker_running = true;
+        shared.pending_cmds.extend([reading, cancel]);
+    }
+    let mut calls = 0;
+    worker::run(&reactor, |_| {
+        calls += 1;
+        if calls == 1 {
+            None
+        } else {
+            dequeue(&reactor, 2_000)
+        }
+    });
+    assert_eq!(calls, 2);
+    assert_eq!(rx.try_recv().unwrap(), "interrupted");
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    let shared = reactor.shared.lock();
+    assert!(shared.undrained.is_empty());
+    assert_eq!(shared.active_pipes, 0);
+    assert!(!shared.worker_running);
+}
+
+#[test]
+fn iocp_panicking_sink_preserves_the_rest_of_the_batch_and_drains_issued_reads() {
+    let reactor = IocpReactor::new().unwrap();
+    let (reading, _writer, read_rx) = test_pipe(&reactor, false);
+    let (panicking, _bad_writer, panic_rx) = test_pipe(&reactor, true);
+    let (queued, _queued_writer, queued_rx) = test_pipe(&reactor, false);
+    let (job, job_rx) = test_job();
+    {
+        let mut shared = reactor.shared.lock();
+        shared.worker_running = true;
+        shared
+            .pending_cmds
+            .extend([reading, panicking, queued, job]);
+    }
+    worker::run(&reactor, |_| dequeue(&reactor, 2_000));
+    for rx in [read_rx, panic_rx, queued_rx] {
+        assert_eq!(rx.try_recv().unwrap(), "interrupted");
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+    assert!(matches!(job_rx.try_recv(), Ok(JobEvent::TargetExit(-1))));
+    let shared = reactor.shared.lock();
+    assert!(shared.undrained.is_empty());
+    assert_eq!(shared.active_pipes, 0);
+    assert!(!shared.worker_running);
+}
+
 #[test]
 fn iocp_pipe_streams_chunks_and_emits_eof_on_close() {
     let _serial = REACTOR_TEST_SERIAL.lock();

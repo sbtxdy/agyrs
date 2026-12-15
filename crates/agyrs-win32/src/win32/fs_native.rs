@@ -4,20 +4,21 @@
 use std::ffi::OsString;
 use std::io;
 use std::mem::{offset_of, size_of};
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
-    ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED,
+    ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FLAGS, ERROR_INVALID_FUNCTION,
+    ERROR_INVALID_PARAMETER, ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED, GENERIC_WRITE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileRenameInfoEx, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetFullPathNameW, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
-    OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_RENAME_INFO_0,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileDispositionInfo,
+    FileRenameInfoEx, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFullPathNameW,
+    MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
 };
 
 // From WinBase.h (`FILE_RENAME_INFO::Flags` for `FileRenameInfoEx`).
@@ -35,6 +36,36 @@ pub struct WinFileIdentity {
     pub volume_serial: u32,
     pub file_index: u64,
     pub n_links: u32,
+}
+
+/// Hold deletion rights until publication succeeds so a failed write can be
+/// cleaned up by handle even if the parent directory has been renamed.
+pub fn create_new_for_publish(path: &Path) -> io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .access_mode(GENERIC_WRITE | DELETE)
+        .share_mode(FILE_SHARE_READ)
+        .open(path)
+}
+
+/// Mark the opened directory entry for removal on close. The caller must have
+/// opened the file with DELETE access, as in `create_new_for_publish`.
+pub fn mark_file_for_deletion(file: &std::fs::File) -> io::Result<()> {
+    let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: The borrowed handle stays live and the buffer matches FileDispositionInfo.
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const disposition).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Bind cached bytes to the open file's volume, identity and metadata change time.
@@ -237,6 +268,7 @@ fn should_fallback_to_move_file_ex(err_code: u32) -> bool {
     matches!(
         err_code,
         ERROR_INVALID_FUNCTION
+            | ERROR_INVALID_FLAGS
             | ERROR_NOT_SAME_DEVICE
             | ERROR_NOT_SUPPORTED
             | ERROR_INVALID_PARAMETER
@@ -395,6 +427,14 @@ mod tests {
     use super::*;
     use std::fs::{self, File};
     use std::io::Read;
+
+    #[test]
+    fn unsupported_rename_flags_fall_back_but_sharing_errors_reach_the_retry_loop() {
+        use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION};
+        assert!(should_fallback_to_move_file_ex(ERROR_INVALID_FLAGS));
+        assert!(!should_fallback_to_move_file_ex(ERROR_SHARING_VIOLATION));
+        assert!(!should_fallback_to_move_file_ex(ERROR_ACCESS_DENIED));
+    }
 
     #[test]
     fn replace_file_posix_replaces_target_while_reader_holds_open_handle() {

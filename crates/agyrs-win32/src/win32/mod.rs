@@ -1,9 +1,9 @@
-//! Tier 1 Windows native FFI & RAII layer.
+//! L0 Windows native FFI & RAII layer.
 //!
 //! This module is the sole location in the crate permitted to use `unsafe`. All Win32 handles and
 //! Restart Manager sessions are wrapped in RAII guards with deterministic cleanup on `Drop`.
 
-#![allow(unsafe_code, reason = "Tier 1 Windows FFI quarantine module")]
+#![allow(unsafe_code, reason = "L0 Windows FFI quarantine module")]
 
 mod attr_list;
 mod cmd_batch;
@@ -15,6 +15,7 @@ mod handle;
 mod iocp_pipe;
 mod iocp_reactor;
 mod job;
+mod managed_child;
 mod parent_exit;
 mod pipe_lock;
 mod proc_info;
@@ -30,7 +31,8 @@ pub use codepage::{WindowsCodePages, system_code_pages};
 pub use console_break::{CONSOLE_BREAK_HELPER_ARG, run_console_break_helper};
 pub use file_locks::{FILE_LOCK_QUERY_TIMEOUT, FileLockOwner, FileLocksInfo, query_file_locks};
 pub use fs_native::{
-    WinFileIdentity, file_change_stamp, file_identity_and_links, replace_file_posix,
+    WinFileIdentity, create_new_for_publish, file_change_stamp, file_identity_and_links,
+    mark_file_for_deletion, replace_file_posix,
 };
 pub use handle::OwnedHandle;
 pub use iocp_pipe::OverlappedPipe;
@@ -39,6 +41,7 @@ pub use iocp_reactor::{
     PipeRegistration, iocp_reactor_stats, register_job_watch, register_overlapped_pipe,
 };
 pub use job::{CommandJob, ServerJob, StopOutcome};
+pub use managed_child::spawn_in_job;
 pub use parent_exit::{
     ParentExitWatch, host_process_identity, is_antigravity_terminal_peer, set_startup_env,
     watch_parent_exit,

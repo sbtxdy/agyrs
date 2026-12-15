@@ -6,7 +6,7 @@ use super::git::{ContentSource, GIT_DIFF_TIMEOUT_MS, git_ok, remaining_timeout_m
 use super::odb::batch_cat_file;
 use agyrs_core::AstAnalyzer;
 use agyrs_core::lang::{FileLang, detect_file_lang, is_code_file_for_callers};
-use agyrs_core::paths::DEFAULT_IGNORE_DIRS;
+use agyrs_core::paths::default_ignored_dir;
 use std::path::Path;
 use std::time::Instant;
 
@@ -55,7 +55,7 @@ pub(super) async fn load_revision_callers(
             || !analyzer.is_supported_path(path)
             || rel
                 .split('/')
-                .any(|name| name.starts_with('.') || DEFAULT_IGNORE_DIRS.contains(&name))
+                .any(|name| name.starts_with('.') || default_ignored_dir(name))
         {
             continue;
         }

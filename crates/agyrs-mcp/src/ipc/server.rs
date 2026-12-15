@@ -43,6 +43,8 @@ pub const IPC_SHUTDOWN_CANCEL_GRACE_SECS: u64 = 6;
 #[derive(Clone, Default)]
 pub struct IpcServerOptions {
     pub runtime_dir: Option<PathBuf>,
+    /// A hot-reload candidate must wait for activation before serving calls.
+    pub start_paused: bool,
     pub initial_roots: Option<Vec<PathBuf>>,
     pub plugin_root: Option<PathBuf>,
     pub process_creation_100ns: Option<u64>,
@@ -53,6 +55,7 @@ impl std::fmt::Debug for IpcServerOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IpcServerOptions")
             .field("runtime_dir", &self.runtime_dir)
+            .field("start_paused", &self.start_paused)
             .field("initial_roots", &self.initial_roots)
             .field("plugin_root", &self.plugin_root)
             .field("process_creation_100ns", &self.process_creation_100ns)
@@ -76,23 +79,35 @@ pub struct IpcServerHandle {
     server: Arc<CodeTools>,
     roots_sync: Arc<SessionRootsSync>,
     sem: Arc<Semaphore>,
-    in_flight: Arc<AtomicUsize>,
+    admission: Arc<IpcAdmission>,
     accept_cancel: CancellationToken,
     shutdown_token: CancellationToken,
     task: Option<JoinHandle<()>>,
 }
 
-struct InFlightGuard {
-    counter: Arc<AtomicUsize>,
+#[derive(Default)]
+struct IpcAdmission {
+    paused: Mutex<bool>,
+    in_flight: Arc<AtomicUsize>,
 }
 
-impl InFlightGuard {
-    fn enter(counter: &Arc<AtomicUsize>) -> Self {
-        counter.fetch_add(1, Ordering::AcqRel);
-        Self {
-            counter: Arc::clone(counter),
+impl IpcAdmission {
+    fn try_enter(&self) -> Option<InFlightGuard> {
+        // Publish the count under the same lock as pause. Once pause returns a
+        // drain probe sees every admitted call, even before its first task poll.
+        let paused = self.paused.lock();
+        if *paused {
+            return None;
         }
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        Some(InFlightGuard {
+            counter: Arc::clone(&self.in_flight),
+        })
     }
+}
+
+struct InFlightGuard {
+    counter: Arc<AtomicUsize>,
 }
 
 impl Drop for InFlightGuard {
@@ -137,16 +152,23 @@ impl IpcServerHandle {
 
     /// Returns the number of active IPC connections/calls currently being handled.
     pub fn in_flight_count(&self) -> usize {
-        self.in_flight.load(Ordering::Acquire)
+        self.admission.in_flight.load(Ordering::Acquire)
     }
 
     /// Returns a shared handle to the active IPC call counter for drain status checks.
     pub fn in_flight_counter(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.in_flight)
+        Arc::clone(&self.admission.in_flight)
+    }
+
+    /// Stop admitting connections before the final drain probe. Resume if the
+    /// candidate worker fails or if a previously admitted request is still busy.
+    pub fn accept_pause_hook(&self) -> Arc<dyn Fn(bool) + Send + Sync> {
+        let admission = Arc::clone(&self.admission);
+        Arc::new(move |paused| *admission.paused.lock() = paused)
     }
 
     pub async fn shutdown(mut self) {
-        self.server.attach_ipc_roots_sync(None);
+        self.server.attach_ipc(None);
         self.roots_sync.mark_closed();
         self.accept_cancel.cancel();
         self.shutdown_token.cancel();
@@ -184,7 +206,7 @@ impl IpcServerHandle {
         drain_timeout: Duration,
         cancel_grace: Duration,
     ) {
-        self.server.attach_ipc_roots_sync(None);
+        self.server.attach_ipc(None);
         self.roots_sync.mark_closed();
         self.cleanup_files();
         self.accept_cancel.cancel();
@@ -213,7 +235,7 @@ impl IpcServerHandle {
 
 impl Drop for IpcServerHandle {
     fn drop(&mut self) {
-        self.server.attach_ipc_roots_sync(None);
+        self.server.attach_ipc(None);
         self.roots_sync.mark_closed();
         self.accept_cancel.cancel();
         self.shutdown_token.cancel();
@@ -455,7 +477,7 @@ struct AcceptLoopContext {
     server: Arc<CodeTools>,
     token: Arc<str>,
     sem: Arc<Semaphore>,
-    in_flight: Arc<AtomicUsize>,
+    admission: Arc<IpcAdmission>,
     roots_rx: watch::Receiver<Vec<PathBuf>>,
     active_roots_rx: watch::Receiver<Vec<PathBuf>>,
     roots_sync: Arc<SessionRootsSync>,
@@ -571,15 +593,13 @@ pub async fn start_ipc_server_for_tools(
     let pid = std::process::id();
     let discovery_path = runtime_dir.join(format!("session-{pid}.json"));
     let created_at_ms = now_unix_ms();
-    if let Some(is_alive) = super::owned_process_alive_hook() {
-        let _ = super::sweep_stale_discovery_files_with(
-            &runtime_dir,
-            &["session-", "supervisor-"],
-            pid,
-            created_at_ms,
-            is_alive,
-        );
-    }
+    let _ = super::sweep_stale_discovery_files_with(
+        &runtime_dir,
+        &["session-", "supervisor-"],
+        pid,
+        created_at_ms,
+        super::is_owned_process_record_alive,
+    );
     let active_roots_rx = server.subscribe_active_roots();
     let explicit_initial_roots = options
         .initial_roots
@@ -650,14 +670,20 @@ pub async fn start_ipc_server_for_tools(
             super::client::check_default_scope(&runtime_dir, root)?;
             Ok(lease.map(|lease| Box::new(lease) as Box<dyn Send + Sync>))
         })));
-    server.attach_ipc_roots_sync(Some(Arc::new(move |active, tracked| {
-        sync_for_hook.sync_active_and_tracked_roots(active, tracked);
-    })));
+    server.attach_ipc(Some(crate::protocol::IpcBinding {
+        sync: Arc::new(move |active, tracked| {
+            sync_for_hook.sync_active_and_tracked_roots(active, tracked);
+        }),
+        default_runtime: options.runtime_dir.is_none(),
+    }));
 
     let accept_cancel = CancellationToken::new();
     let shutdown_token = CancellationToken::new();
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
-    let in_flight = Arc::new(AtomicUsize::new(0));
+    let admission = Arc::new(IpcAdmission {
+        paused: Mutex::new(options.start_paused),
+        ..Default::default()
+    });
     let mut ctx = AcceptLoopContext {
         roots_rx,
         active_roots_rx,
@@ -665,7 +691,7 @@ pub async fn start_ipc_server_for_tools(
         server: Arc::clone(&server),
         token: Arc::from(token.as_str()),
         sem: Arc::clone(&sem),
-        in_flight: Arc::clone(&in_flight),
+        admission: Arc::clone(&admission),
         shutdown_token: shutdown_token.clone(),
         on_session_registered: options.on_session_registered,
     };
@@ -699,7 +725,7 @@ pub async fn start_ipc_server_for_tools(
         server,
         roots_sync,
         sem,
-        in_flight,
+        admission,
         accept_cancel,
         shutdown_token,
         task: Some(task),
@@ -722,7 +748,7 @@ struct ConnSpawnCtx {
     roots_sync: Arc<SessionRootsSync>,
     token: Arc<str>,
     sem: Arc<Semaphore>,
-    in_flight: Arc<AtomicUsize>,
+    admission: Arc<IpcAdmission>,
     shutdown_token: CancellationToken,
     on_session_registered: Option<SessionRegisteredCallback>,
 }
@@ -741,8 +767,10 @@ fn spawn_connection_handler<S>(
     let on_session_registered = ctx.on_session_registered.as_ref().map(Arc::clone);
     match Arc::clone(&ctx.sem).try_acquire_owned() {
         Ok(permit) => {
-            // Increment before spawning so drain probes cannot observe 0 between accept and poll.
-            let guard = InFlightGuard::enter(&ctx.in_flight);
+            let Some(guard) = ctx.admission.try_enter() else {
+                // Disconnect before handshake so the CLI can try the next worker.
+                return;
+            };
             tokio::spawn(async move {
                 let _permit = permit;
                 let _guard = guard;
@@ -809,7 +837,7 @@ async fn run_accept_loop(source: &mut IpcAcceptSource, ctx: &mut AcceptLoopConte
         roots_sync: Arc::clone(&ctx.roots_sync),
         token: Arc::clone(&ctx.token),
         sem: Arc::clone(&ctx.sem),
-        in_flight: Arc::clone(&ctx.in_flight),
+        admission: Arc::clone(&ctx.admission),
         shutdown_token: ctx.shutdown_token.clone(),
         on_session_registered: ctx.on_session_registered.as_ref().map(Arc::clone),
     };
@@ -1294,6 +1322,7 @@ mod tests {
             tools,
             roots_rx,
             IpcServerOptions {
+                start_paused: true,
                 runtime_dir: Some(ipc_dir.clone()),
                 initial_roots: Some(vec![root.clone()]),
                 plugin_root: None,
@@ -1305,6 +1334,15 @@ mod tests {
         .expect("start ipc server");
 
         let counter = handle.in_flight_counter();
+        let set_paused = handle.accept_pause_hook();
+        let early =
+            try_forward_tool_in_dir("batch_search", &Map::new(), &root, 9_800, 1, Some(&ipc_dir))
+                .await;
+        assert!(
+            early.is_none(),
+            "a candidate cannot accept calls before activation"
+        );
+        set_paused(false);
         assert_eq!(handle.in_flight_count(), 0);
         assert_eq!(counter.load(Ordering::Acquire), 0);
 
@@ -1329,6 +1367,16 @@ mod tests {
         assert_eq!(handle.in_flight_count(), 1);
         assert_eq!(counter.load(Ordering::Acquire), 1);
 
+        set_paused(true);
+        let blocked =
+            try_forward_tool_in_dir("batch_search", &Map::new(), &root, 9_800, 1, Some(&ipc_dir))
+                .await;
+        assert!(
+            blocked.is_none(),
+            "a paused worker must not accept a new call"
+        );
+        assert_eq!(handle.in_flight_count(), 1, "original handler is draining");
+
         release.notify_one();
         let out = timeout(Duration::from_secs(2), client_task)
             .await
@@ -1350,6 +1398,14 @@ mod tests {
         );
         assert_eq!(handle.in_flight_count(), 0);
         assert_eq!(counter.load(Ordering::Acquire), 0);
+
+        set_paused(false);
+        release.notify_one();
+        let resumed =
+            try_forward_tool_in_dir("batch_search", &Map::new(), &root, 9_800, 2, Some(&ipc_dir))
+                .await
+                .expect("worker accepts requests after aborted swap");
+        assert_eq!(resumed.text, "ipc-tracked-ok");
 
         handle.shutdown().await;
         let _ = fs::remove_dir_all(&base);

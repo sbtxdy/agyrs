@@ -45,6 +45,7 @@ dependencies = [
 name = "agyrs-core"
 version = "5.0.0"
 dependencies = [
+ "agyrs-win32",
  "encoding_rs",
  "futures-util",
  "ignore",
@@ -69,6 +70,7 @@ dependencies = [
  "agyrs-core",
  "agyrs-outline",
  "agyrs-verify",
+ "agyrs-win32",
  "jsonc-parser",
  "parking_lot 0.13.0",
  "proptest",
@@ -87,6 +89,7 @@ name = "agyrs-lsp"
 version = "5.0.0"
 dependencies = [
  "agyrs-core",
+ "agyrs-win32",
  "parking_lot 0.13.0",
  "proptest",
  "serde",
@@ -108,6 +111,7 @@ dependencies = [
  "agyrs-search",
  "agyrs-snapshot",
  "agyrs-verify",
+ "agyrs-win32",
  "base64",
  "clap",
  "parking_lot 0.13.0",
@@ -226,6 +230,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "sha2",
  "thiserror",
+ "tokio",
  "uuid",
  "windows-sys",
 ]

@@ -32,6 +32,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+use tokio::sync::Notify;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -52,6 +53,7 @@ struct TrackedHandlesInner {
 pub(super) struct TrackedHandles {
     next_key: AtomicU64,
     inner: Arc<Mutex<TrackedHandlesInner>>,
+    foreground_finished: Arc<Notify>,
 }
 
 fn spawn_shutdown_stop(handle: Arc<ProcessHandle>) {
@@ -67,6 +69,7 @@ impl TrackedHandles {
         Self {
             next_key: AtomicU64::new(1),
             inner: Arc::new(Mutex::new(TrackedHandlesInner::default())),
+            foreground_finished: Arc::new(Notify::new()),
         }
     }
 
@@ -116,41 +119,48 @@ impl TrackedHandles {
         live_descendant: Option<Arc<ProcessHandle>>,
         shutdown: &CancellationToken,
     ) {
-        let stop_now = {
+        self.foreground_finished.notify_waiters();
+        let Some(handle) = live_descendant else {
+            self.remove_in_flight(key);
+            return;
+        };
+        let closed = {
             let mut st = self.lock();
             st.in_flight.remove(&key);
-            if let Some(handle) = live_descendant {
-                st.foreground_descendants
-                    .retain(|_, h| h.has_live_descendants());
-                if st.closed {
-                    Some(handle)
-                } else {
-                    st.foreground_descendants.insert(key, Arc::clone(&handle));
-                    if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                        let inner = Arc::clone(&self.inner);
-                        let shutdown = shutdown.clone();
-                        rt.spawn(async move {
-                            loop {
-                                tokio::select! {
-                                    biased;
-                                    () = shutdown.cancelled() => break,
-                                    () = tokio::time::sleep(Duration::from_millis(500)) => {}
-                                }
-                                if !handle.has_live_descendants() {
-                                    inner.lock().foreground_descendants.remove(&key);
-                                    break;
-                                }
-                            }
-                        });
-                    }
-                    None
-                }
-            } else {
-                None
+            if !st.closed {
+                st.foreground_descendants.insert(key, Arc::clone(&handle));
             }
+            st.closed
         };
-        if let Some(handle) = stop_now {
+        if closed {
             ExecutionService::stop_for_shutdown(&handle).await;
+            return;
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let inner = Arc::clone(&self.inner);
+            let retry = Arc::clone(&self.foreground_finished);
+            let shutdown = shutdown.clone();
+            rt.spawn(async move {
+                let wait = async {
+                    loop {
+                        // If Windows denies a wait, keep control and retry on session activity.
+                        let mut next_completion = std::pin::pin!(retry.notified());
+                        next_completion.as_mut().enable();
+                        if handle.wait_for_descendants().await.is_ok() {
+                            return;
+                        }
+                        next_completion.await;
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    () = shutdown.cancelled() => {}
+                    () = wait => {
+                        inner.lock().foreground_descendants.remove(&key);
+                        retry.notify_waiters();
+                    }
+                }
+            });
         }
     }
 
@@ -634,6 +644,80 @@ mod tests {
         })
         .await
         .expect("launch bash sleep handle")
+    }
+
+    #[tokio::test]
+    async fn foreground_descendants_retire_on_exit_and_remain_controllable_until_shutdown() {
+        use crate::exec::ProcessHandleArgs;
+        use crate::output::StreamEncoding;
+        use crate::win32::SpawnSpec;
+
+        let spec = SpawnSpec {
+            executable: crate::env::system_tool(&["cmd.exe"]),
+            args: Vec::new(),
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            has_stdin: true,
+            merge_stderr: true,
+            use_job: true,
+        };
+        let findstr = crate::env::system_tool(&["findstr.exe"]);
+        let command = format!(r#"start "" /b "{}" needle"#, findstr.display());
+        for close_session in [false, true] {
+            let tracked = TrackedHandles::new();
+            let shutdown = CancellationToken::new();
+            let mut spawned = spec.spawn_cmd_command(&command, false).unwrap();
+            // Keep findstr alive after its parent settles, without relying on a timed sleep.
+            let stdin = spawned.stdin.take().unwrap();
+            let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+                spawned,
+                runtime: Runtime::Bash,
+                cwd: spec.cwd.clone(),
+                merge_stderr: true,
+                stdout_encoding: StreamEncoding::Auto,
+                stderr_encoding: StreamEncoding::Auto,
+                strip_ansi: true,
+                spill_dir: None,
+                stdout_tap: None,
+                stderr_tap: None,
+                stdin_bytes: None,
+                temp_script: None,
+            })
+            .unwrap();
+            let key = tracked.register_in_flight(Arc::clone(&handle));
+            let snap = tokio::time::timeout(Duration::from_secs(10), handle.wait_settled())
+                .await
+                .expect("cmd must settle before its child");
+            assert_eq!(snap.exit_code, 0);
+            assert_eq!(snap.killed_by, None);
+            tracked
+                .finish_in_flight(key, Some(Arc::clone(&handle)), &shutdown)
+                .await;
+            tokio::task::yield_now().await;
+            assert!(tracked.lock().foreground_descendants.contains_key(&key));
+            let tree = handle.active_process_tree_summary().unwrap().to_lowercase();
+            assert!(
+                tree.starts_with("active processes (1): findstr.exe ("),
+                "{tree}"
+            );
+            if close_session {
+                shutdown.cancel();
+                tracked.close().await;
+                tokio::time::timeout(Duration::from_secs(5), handle.wait_for_descendants())
+                    .await
+                    .expect("shutdown must terminate the child even with stdin open")
+                    .unwrap();
+            } else {
+                let retired = tracked.foreground_finished.notified();
+                drop(stdin);
+                tokio::time::timeout(Duration::from_secs(5), retired)
+                    .await
+                    .expect("the final child exit must wake the tracker without another command");
+            }
+            assert!(tracked.lock().foreground_descendants.is_empty());
+            assert!(!handle.has_live_descendants());
+            assert_eq!(handle.active_process_tree_summary(), None);
+        }
     }
 
     #[tokio::test]

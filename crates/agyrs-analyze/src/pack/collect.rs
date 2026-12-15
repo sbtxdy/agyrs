@@ -194,9 +194,11 @@ fn build_ram_map(
     }
     repo.sync_if_needed(false);
     let state = repo.read_state();
-    if state.initialized && !state.has_symlinks && state.content_loaded {
+    if state.initialized && state.content_loaded {
         for f in &state.files {
-            if let Some(ref arc) = f.text {
+            if let Some(ref arc) = f.text
+                && !state.has_symlinks_in_scope(&f.rel_posix)
+            {
                 ram_map.insert(f.rel_posix.clone(), (Arc::clone(arc), f.fingerprint));
             }
         }

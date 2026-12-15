@@ -1,6 +1,7 @@
 //! Reverse-order disk rollback and backup cleanup for committed write transactions.
 
 use super::RollbackFailure;
+use super::cas::replace_snapshot;
 use super::transaction::{
     CommittedStep, make_sibling_temp_path, preserve_recovery_backup, restore_casing_on_windows,
     restore_regular_file_bytes,
@@ -77,10 +78,12 @@ fn rollback_single_step(step: &CommittedStep, plans: &[PlannedWrite]) -> io::Res
         } => {
             let plan = &plans[*plan_idx];
             let target = &plan.write_target_path;
-            if backup_path.is_some() {
-                let _ = remove_file_ignore_not_found(target);
-                if try_restore_backup(backup_path.as_deref(), target) {
-                    return Ok(());
+            if let Some(bak) = backup_path {
+                // Later writes have already been unwound. An occupied slot here
+                // belongs to another writer. Preserve both it and our backup.
+                match replace_snapshot(bak, target, &DiskSnapshot::Absent, &plan.rel_path, None) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {} // Restore from the snapshot below.
+                    result => return result,
                 }
             }
             if let Some(sym) = plan.source.symlink_target() {

@@ -615,9 +615,11 @@ pub(super) fn batch_load_worktree_files(
     ram_candidates.resize_with(rel_paths.len(), || None);
     if let Some(repo) = synced_repo {
         let state = repo.read_state();
-        if state.initialized && !state.has_symlinks && !state.catalog_truncated {
+        if state.initialized && !state.catalog_truncated {
             for (i, rel) in rel_paths.iter().enumerate() {
-                if let Some(&idx) = state.path_to_idx.get(rel.as_str()) {
+                if !state.has_symlinks_in_scope(rel)
+                    && let Some(&idx) = state.path_to_idx.get(rel.as_str())
+                {
                     let f = &state.files[idx];
                     if f.fingerprint.len > MAX_AST_FILE_BYTES as u64 {
                         ram_candidates[i] = Some(RamWorktreeCandidate::TooLarge(f.fingerprint));

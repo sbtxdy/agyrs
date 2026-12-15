@@ -3,7 +3,7 @@
 
 use super::{ImportResolver, MAX_CONFIG_BYTES, WildcardPattern};
 use crate::workspace_io::{push_unique_str, read_bounded_text};
-use agyrs_core::paths::{DEFAULT_IGNORE_DIRS, join_posix, normalize_rel_posix};
+use agyrs_core::paths::{default_ignored_dir, join_posix, normalize_rel_posix};
 use agyrs_core::toml::strip_toml_comment;
 use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use serde_json::Value;
@@ -222,7 +222,7 @@ fn expand_workspace_patterns(root: &Path, raw_patterns: &[String]) -> BTreeSet<S
                         return None;
                     }
                     let name = e.file_name().to_string_lossy().into_owned();
-                    if name.starts_with('.') || DEFAULT_IGNORE_DIRS.contains(&name.as_str()) {
+                    if name.starts_with('.') || default_ignored_dir(&name) {
                         return None;
                     }
                     let child_rel = join_posix(&dir_rel, &name);

@@ -1,7 +1,7 @@
 use super::{MockAstAnalyzer, TempWorkspace};
 use crate::{run_batch_search, run_batch_search_with_cancel};
 use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
-use agyrs_core::{ToolOutput, ToolRuntimeConfig};
+use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_outline::TreeSitterAstAnalyzer;
 use serde_json::{Value, json};
 use std::fs;
@@ -162,6 +162,78 @@ async fn symbol_cached_rows_reuse_ast_and_invalidate_on_modify_rollback_and_dele
             .get_symbol_index(&path, fingerprint)
             .is_none()
     );
+}
+
+#[tokio::test]
+async fn direct_symbol_search_rechecks_index_and_ignored_outline_without_watcher_events() {
+    static ENGINE: std::sync::OnceLock<WorkspaceEngine> = std::sync::OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let config = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
+    let workspace = TempWorkspace::new("symbol-same-fingerprint");
+    let before = "fn before_token() {}\n";
+    let after = "fn latest_token() {}\n";
+    workspace.write_file(".gitignore", "ignored.rs\n");
+    let single = workspace.write_file("single.rs", before);
+    let ignored = workspace.write_file("ignored.rs", before);
+    let repo = engine.get_or_create_repo(&workspace.root);
+    repo.sync_if_needed(true);
+    assert!(!repo.read_state().watcher_active);
+    assert!(!repo.read_state().path_to_idx.contains_key("ignored.rs"));
+
+    let query = json!({"type":"symbol", "pattern":"token", "path":"single.rs"});
+    let first = search(&workspace, json!({"queries":[query]}), config).await;
+    assert!(first.text.contains("fn before_token"), "{}", first.text);
+    let cache = engine.ast_cache();
+    let single_fp = FileFingerprint::from_path(&single).unwrap();
+    let ignored_fp = FileFingerprint::from_path(&ignored).unwrap();
+    let canonical = agyrs_core::paths::canonicalize_best_effort(&ignored);
+    cache.put_outline_canonical(
+        &canonical,
+        ignored_fp,
+        Arc::from(before),
+        Arc::from(TreeSitterAstAnalyzer.extract_symbols_from_str(&ignored, before)),
+    );
+
+    for (path, fp) in [(&single, single_fp), (&ignored, ignored_fp)] {
+        let mtime = path.metadata().unwrap().modified().unwrap();
+        fs::rename(path, path.with_extension("previous")).unwrap();
+        fs::write(path, after).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(FileFingerprint::from_path(path), Some(fp));
+    }
+    // Fingerprint-only callers can still inspect the old, uninvalidated snapshots.
+    assert_eq!(
+        cache.get_symbol_index(&single, single_fp).unwrap().rows[0].name,
+        "before_token"
+    );
+    assert!(cache.get_symbol_index(&ignored, ignored_fp).is_none());
+    assert_eq!(
+        cache
+            .get_outline_canonical(&canonical, ignored_fp)
+            .unwrap()
+            .source_text
+            .as_ref(),
+        before
+    );
+
+    let args = json!({"queries":[query, {
+        "type":"symbol", "pattern":"token", "glob":"ignored.rs", "include_ignored":true
+    }]});
+    let result = search(&workspace, args, config).await;
+    assert!(!result.is_error, "{}", result.text);
+    for name in ["single.rs", "ignored.rs"] {
+        assert!(
+            result.text.contains(&format!("{name}:1: fn latest_token")),
+            "{}",
+            result.text
+        );
+    }
+    assert!(!result.text.contains("before_token"), "{}", result.text);
 }
 
 #[tokio::test]

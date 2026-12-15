@@ -1,21 +1,24 @@
-use crate::types::{LspDetectedServer, LspError};
+mod reap;
+
+use crate::types::{LspDetectedServer, LspError, LspLanguage};
 use agyrs_core::mcp_proto::{ContentLengthFrame, read_content_length_frame};
 use agyrs_core::paths::{
     canonicalize_best_effort, file_uri_to_path, path_to_file_uri, strip_windows_verbatim,
     to_posix_path,
 };
+use agyrs_win32::win32::spawn_in_job;
 use parking_lot::Mutex;
+pub(crate) use reap::TransportRegistry;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader, BufWriter};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
-use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MAX_LSP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const STDERR_RING_LIMIT: usize = 64;
 const WRITE_QUEUE_CAPACITY: usize = 128;
@@ -37,17 +40,69 @@ struct WriteCommand {
 type PendingRequests = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, LspError>>>>>;
 
 struct PendingRequest<'a> {
-    requests: &'a PendingRequests,
+    transport: &'a LspTransport,
     id: u64,
 }
 
 impl Drop for PendingRequest<'_> {
     fn drop(&mut self) {
-        self.requests.lock().remove(&self.id);
+        // A reply (including an RPC error) has already removed its sender. A
+        // remaining sender means the timeout or the caller cancelled this future.
+        if self.transport.pending.lock().remove(&self.id).is_some() && !self.transport.is_dead() {
+            let msg = json!({
+                "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": self.id }
+            });
+            if let Ok(frame) = encode_lsp_frame(&msg) {
+                // Preserve request/cancel order on the one framed writer. Drop
+                // cannot wait for a blocked server or create an unbounded task.
+                let _ = self.transport.write_tx.try_send(WriteCommand {
+                    frame,
+                    deadline: tokio::time::Instant::now() + NOTIFY_WRITE_TIMEOUT,
+                    ack: None,
+                });
+            }
+        }
     }
 }
+
+#[derive(Default)]
+struct WorkProgress {
+    indexing: HashSet<String>,
+    flycheck: HashSet<String>,
+    flycheck_completed: bool,
+    last_activity: Option<tokio::time::Instant>,
+}
+
+impl WorkProgress {
+    fn update(&mut self, language: LspLanguage, token: String, value: &Value) {
+        match value["kind"].as_str() {
+            Some("begin") => {
+                let title = value["title"].as_str().unwrap_or_default();
+                if language == LspLanguage::Rust
+                    && (token.contains("flycheck")
+                        || title.starts_with("cargo check")
+                        || title.starts_with("cargo clippy"))
+                {
+                    self.flycheck.insert(token);
+                    return;
+                }
+                self.indexing.insert(token);
+            }
+            Some("report") if self.indexing.contains(&token) => {}
+            Some("end") if self.flycheck.remove(&token) => {
+                self.flycheck_completed = true;
+                return;
+            }
+            Some("end") if self.indexing.remove(&token) => {}
+            _ => return,
+        }
+        self.last_activity = Some(tokio::time::Instant::now());
+    }
+}
+
 pub struct LspTransport {
     server_name: String,
+    language: LspLanguage,
     pid: Option<u32>,
     is_shell_wrapper: bool,
     write_tx: mpsc::Sender<WriteCommand>,
@@ -58,15 +113,14 @@ pub struct LspTransport {
     diag_seq: Arc<AtomicU64>,
     workspace_folders: Value,
     diag_notify: Arc<Notify>,
-    progress_tokens: Arc<Mutex<HashSet<String>>>,
+    progress: Mutex<WorkProgress>,
     saw_progress: Arc<AtomicBool>,
     progress_notify: Arc<Notify>,
     stderr_ring: Arc<Mutex<VecDeque<String>>>,
-    dead: Arc<AtomicBool>,
-    reaped: AtomicBool,
+    died_at: OnceLock<Instant>,
+    reap_result: watch::Sender<Option<bool>>,
     writer_handle: Mutex<Option<tokio::task::JoinHandle<()>>>,
-    reader_handles: Mutex<Vec<tokio::task::JoinHandle<()>>>,
-    child: AsyncMutex<Child>,
+    job: Mutex<Option<reap::JobTree>>,
 }
 
 impl LspTransport {
@@ -103,10 +157,7 @@ impl LspTransport {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        cmd.creation_flags(CREATE_NO_WINDOW);
-
-        let mut child = cmd.spawn().map_err(|err| LspError::SpawnFailed {
+        let (mut child, job) = spawn_in_job(&mut cmd).map_err(|err| LspError::SpawnFailed {
             server: detected.server_name.clone(),
             reason: err.to_string(),
         })?;
@@ -138,14 +189,13 @@ impl LspTransport {
             None => Value::Null,
         };
         let diag_notify = Arc::new(Notify::new());
-        let progress_tokens = Arc::new(Mutex::new(HashSet::new()));
         let saw_progress = Arc::new(AtomicBool::new(false));
         let progress_notify = Arc::new(Notify::new());
         let stderr_ring = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_RING_LIMIT)));
-        let dead = Arc::new(AtomicBool::new(false));
 
         let transport = Arc::new(Self {
             server_name: detected.server_name.clone(),
+            language: detected.language,
             pid,
             is_shell_wrapper,
             write_tx,
@@ -156,22 +206,20 @@ impl LspTransport {
             diag_seq,
             workspace_folders,
             diag_notify,
-            progress_tokens,
+            progress: Mutex::default(),
             saw_progress,
             progress_notify,
             stderr_ring,
-            dead,
-            reaped: AtomicBool::new(false),
+            died_at: OnceLock::new(),
+            reap_result: watch::Sender::new(None),
             writer_handle: Mutex::new(None),
-            reader_handles: Mutex::new(Vec::with_capacity(2)),
-            child: AsyncMutex::new(child),
+            job: Mutex::new(Some(reap::JobTree::new(job))),
         });
 
         let writer_h = spawn_stdin_writer(stdin, write_rx, Arc::clone(&transport));
         *transport.writer_handle.lock() = Some(writer_h);
-        let stdout_h = spawn_stdout_reader(stdout, Arc::clone(&transport));
-        let stderr_h = spawn_stderr_reader(stderr, Arc::clone(&transport));
-        transport.reader_handles.lock().extend([stdout_h, stderr_h]);
+        spawn_stdout_reader(stdout, child, Arc::clone(&transport));
+        spawn_stderr_reader(stderr, Arc::clone(&transport));
         Ok(transport)
     }
 
@@ -180,15 +228,29 @@ impl LspTransport {
     }
 
     pub fn is_dead(&self) -> bool {
-        self.dead.load(Ordering::Acquire)
+        self.died_at.get().is_some()
+    }
+
+    pub fn died_at(&self) -> Option<Instant> {
+        self.died_at.get().copied()
     }
 
     pub fn is_reaped(&self) -> bool {
-        self.reaped.load(Ordering::Acquire)
+        *self.reap_result.borrow() == Some(true)
     }
 
     pub fn active_progress_count(&self) -> usize {
-        self.progress_tokens.lock().len()
+        self.progress.lock().indexing.len()
+    }
+
+    pub fn last_progress_at(&self) -> Option<tokio::time::Instant> {
+        self.progress.lock().last_activity
+    }
+
+    pub fn flycheck_pending(&self) -> bool {
+        let progress = self.progress.lock();
+        self.language == LspLanguage::Rust
+            && (!progress.flycheck_completed || !progress.flycheck.is_empty())
     }
 
     pub fn saw_progress(&self) -> bool {
@@ -206,6 +268,10 @@ impl LspTransport {
     pub fn get_published_diagnostics(&self, uri: &str) -> Option<PublishedUriDiagnostics> {
         let key = normalize_uri_key(uri);
         self.diagnostics.lock().get(&key).cloned()
+    }
+
+    pub fn clear_published_diagnostics(&self, uri: &str) {
+        self.diagnostics.lock().remove(&normalize_uri_key(uri));
     }
 
     /// Returns cached `publishDiagnostics` if strictly newer than `max_stale_seq`; otherwise
@@ -307,7 +373,7 @@ impl LspTransport {
             pending.insert(id, tx);
         }
         let _pending = PendingRequest {
-            requests: &self.pending,
+            transport: self,
             id,
         };
 
@@ -339,6 +405,9 @@ impl LspTransport {
 
     pub async fn shutdown(&self) {
         if !self.is_dead() {
+            if let Some(tree) = self.job.lock().as_mut() {
+                tree.remember_members();
+            }
             let _ = self
                 .request("shutdown", Value::Null, Duration::from_millis(1_500))
                 .await;
@@ -346,53 +415,25 @@ impl LspTransport {
                 tokio::time::timeout(Duration::from_millis(300), self.notify("exit", Value::Null))
                     .await;
         }
-        self.mark_dead();
         self.abort_writer();
-        let mut child = self.child.lock().await;
-        let wait_ms = if self.is_shell_wrapper { 150 } else { 500 };
-        let waited = tokio::time::timeout(Duration::from_millis(wait_ms), child.wait()).await;
-        let exited_cleanly = matches!(waited, Ok(Ok(_)));
-        if !exited_cleanly {
-            let _ = child.start_kill();
-            #[cfg(windows)]
-            {
-                let pid = self.pid;
-                let _ = tokio::task::spawn_blocking(move || kill_windows_process_tree(pid)).await;
-            }
-            let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
-        } else if self.is_shell_wrapper {
-            #[cfg(windows)]
-            {
-                let pid = self.pid;
-                let _ = tokio::task::spawn_blocking(move || kill_windows_process_tree(pid)).await;
-            }
+        if !self.is_dead() {
+            let wait_ms = if self.is_shell_wrapper { 150 } else { 500 };
+            self.wait_for_reap(Duration::from_millis(wait_ms)).await;
         }
-        self.abort_io_tasks();
-        self.reaped.store(true, Ordering::Release);
+        if !self.is_reaped() {
+            self.force_kill_now();
+            self.wait_for_reap(reap::REAP_TIMEOUT).await;
+        }
     }
 
     pub fn force_kill_now(&self) {
         self.mark_dead();
-        if let Ok(mut child) = self.child.try_lock() {
-            let _ = child.start_kill();
-        }
-        #[cfg(windows)]
-        spawn_windows_process_tree_kill(self.pid);
-        self.abort_io_tasks();
-        self.reaped.store(true, Ordering::Release);
+        self.abort_writer();
     }
 
     fn abort_writer(&self) {
         if let Some(handle) = self.writer_handle.lock().take() {
             handle.abort();
-        }
-    }
-
-    fn abort_io_tasks(&self) {
-        self.abort_writer();
-        let handles: Vec<_> = self.reader_handles.lock().drain(..).collect();
-        for h in handles {
-            h.abort();
         }
     }
 
@@ -465,7 +506,11 @@ impl LspTransport {
     }
 
     fn mark_dead(&self) {
-        self.dead.store(true, Ordering::Release);
+        self.died_at.get_or_init(|| {
+            let at = Instant::now();
+            self.terminate_job();
+            at
+        });
         let waiters: Vec<_> = self.pending.lock().drain().map(|(_, tx)| tx).collect();
         for tx in waiters {
             let _ = tx.send(Err(LspError::Protocol {
@@ -473,7 +518,7 @@ impl LspTransport {
                 message: format!("LSP server {} terminated", self.server_name),
             }));
         }
-        self.progress_tokens.lock().clear();
+        *self.progress.lock() = WorkProgress::default();
         self.diag_notify.notify_waiters();
         self.progress_notify.notify_waiters();
     }
@@ -512,6 +557,7 @@ impl LspTransport {
                     req_method,
                     &params,
                     &self.workspace_folders,
+                    self.language,
                 );
                 self.enqueue_server_reply(&reply).await;
             }
@@ -566,16 +612,9 @@ impl LspTransport {
                     .and_then(|v| v.get("kind"))
                     .and_then(|k| k.as_str());
                 if let Some(token) = token {
-                    let mut tokens = self.progress_tokens.lock();
-                    match kind {
-                        Some("begin") => {
-                            tokens.insert(token);
-                        }
-                        Some("end") => {
-                            tokens.remove(&token);
-                        }
-                        _ => {}
-                    }
+                    self.progress
+                        .lock()
+                        .update(self.language, token, &params["value"]);
                 }
                 if matches!(kind, Some("begin" | "end")) {
                     self.saw_progress.store(true, Ordering::Release);
@@ -644,6 +683,7 @@ fn build_server_request_reply(
     method: &str,
     params: &Value,
     workspace_folders: &Value,
+    language: LspLanguage,
 ) -> Value {
     match method {
         "window/workDoneProgress/create"
@@ -653,17 +693,11 @@ fn build_server_request_reply(
             "id": id,
             "result": Value::Null,
         }),
-        "workspace/configuration" => {
-            let count = params
-                .get("items")
-                .and_then(|v| v.as_array())
-                .map_or(0, Vec::len);
-            json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": vec![Value::Null; count],
-            })
-        }
+        "workspace/configuration" => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": crate::configuration::workspace_configuration(language, params),
+        }),
         "workspace/workspaceFolders" => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -747,30 +781,31 @@ fn spawn_stdin_writer(
     })
 }
 
-fn spawn_stdout_reader(
-    stdout: ChildStdout,
-    transport: Arc<LspTransport>,
-) -> tokio::task::JoinHandle<()> {
+fn spawn_stdout_reader(stdout: ChildStdout, mut child: Child, transport: Arc<LspTransport>) {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stdout);
-        loop {
-            match read_lsp_frame(&mut reader).await {
-                Ok(Some(msg)) => {
-                    transport.handle_message(msg).await;
-                }
-                Ok(None) | Err(_) => {
-                    transport.mark_dead();
-                    break;
-                }
+        let read = async {
+            while let Ok(Some(msg)) = read_lsp_frame(&mut reader).await {
+                transport.handle_message(msg).await;
             }
-        }
-    })
+        };
+        // Descendants may inherit stdout. Conversely, EOF can precede process
+        // exit. In both cases keep the same OS wait alive through forced cleanup.
+        let wait = child.wait();
+        tokio::pin!(wait);
+        let status = tokio::select! {
+            biased;
+            () = read => {
+                transport.force_kill_now();
+                wait.await
+            }
+            status = &mut wait => status,
+        };
+        transport.finish_reap(status).await;
+    });
 }
 
-fn spawn_stderr_reader(
-    stderr: ChildStderr,
-    transport: Arc<LspTransport>,
-) -> tokio::task::JoinHandle<()> {
+fn spawn_stderr_reader(stderr: ChildStderr, transport: Arc<LspTransport>) {
     tokio::spawn(async move {
         let mut reader = BufReader::new(stderr);
         let mut line = String::new();
@@ -790,35 +825,7 @@ fn spawn_stderr_reader(
                 }
             }
         }
-    })
-}
-
-#[cfg(windows)]
-fn build_taskkill_command(pid: u32) -> std::process::Command {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = std::process::Command::new("taskkill");
-    cmd.args(["/F", "/T", "/PID", &pid.to_string()])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
-
-#[cfg(windows)]
-fn kill_windows_process_tree(pid: Option<u32>) {
-    let Some(pid) = pid else {
-        return;
-    };
-    let _ = build_taskkill_command(pid).status();
-}
-
-#[cfg(windows)]
-fn spawn_windows_process_tree_kill(pid: Option<u32>) {
-    let Some(pid) = pid else {
-        return;
-    };
-    let _ = build_taskkill_command(pid).spawn();
+    });
 }
 
 async fn read_lsp_frame<R: AsyncRead + Unpin>(
@@ -922,19 +929,61 @@ mod uri_key_tests {
 mod write_timeout_tests {
     use super::LspTransport;
     use crate::types::{LspDetectedServer, LspError, LspLanguage};
+    use agyrs_win32::win32::{is_same_process_alive, process_creation_time_100ns};
     use serde_json::{Value, json};
     use std::{sync::Arc, time::Duration};
     fn spawn_blocked_peer() -> Arc<LspTransport> {
+        // Keep both pipes open without writing headers or consuming stdin.
+        // ping.exe starts stdout with CRLF, which is an invalid empty LSP header.
         let server = LspDetectedServer {
             language: LspLanguage::Rust,
             server_name: "blocked-stdin".into(),
-            program: "ping.exe".into(),
-            args: vec!["-n".into(), "10".into(), "127.0.0.1".into()],
+            program: "node.exe".into(),
+            args: vec!["-e".into(), "setTimeout(() => {}, 30000)".into()],
             project_root: std::env::temp_dir(),
             unwrapped_shim: None,
             tsserver_path: None,
         };
         LspTransport::spawn(&server).expect("spawn peer that never reads stdin")
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn force_kill_waits_for_os_exit_and_job_accounting_before_marking_reaped() {
+        let transport = spawn_blocked_peer();
+        let pid = transport.pid().expect("blocked peer PID");
+        let created = process_creation_time_100ns(pid).expect("blocked peer creation time");
+        assert_eq!(
+            transport
+                .job
+                .lock()
+                .as_ref()
+                .expect("live peer job")
+                .job
+                .active_processes()
+                .expect("query live job members"),
+            1
+        );
+        transport.force_kill_now();
+        assert!(transport.is_dead());
+        // No yield yet: even if Windows has already exited the process, the
+        // OS waiter has not been polled by this single-threaded runtime.
+        assert!(!transport.is_reaped());
+        transport.shutdown().await;
+        assert!(transport.is_reaped());
+        assert!(!is_same_process_alive(pid, created));
+    }
+
+    #[tokio::test]
+    async fn failed_termination_closes_job_without_claiming_verified_reap() {
+        let transport = spawn_blocked_peer();
+        let pid = transport.pid().expect("blocked peer PID");
+        let created = process_creation_time_100ns(pid).expect("blocked peer creation time");
+        transport.handle_termination_failure(std::io::Error::other("injected termination failure"));
+        assert!(transport.job.lock().is_none());
+        transport.wait_for_reap(Duration::from_secs(3)).await;
+        assert_eq!(*transport.reap_result.borrow(), Some(false));
+        assert!(!transport.is_reaped());
+        assert!(!is_same_process_alive(pid, created));
     }
 
     #[tokio::test]
@@ -986,21 +1035,24 @@ mod write_timeout_tests {
     #[tokio::test]
     async fn request_deadline_includes_blocked_stdin_and_retires_writer() {
         let transport = spawn_blocked_peer();
+        let budget = Duration::from_millis(150);
+        let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
             Duration::from_secs(3),
-            transport.request(
-                "test",
-                Value::String("x".repeat(1024 * 1024)),
-                Duration::from_millis(150),
-            ),
+            transport.request("test", Value::String("x".repeat(1024 * 1024)), budget),
         )
         .await;
+        let elapsed = started.elapsed();
         let dead = transport.is_dead();
         let pending = transport.pending.lock().len();
         transport.shutdown().await;
         assert!(
             matches!(result, Ok(Err(LspError::Timeout { .. }))),
             "{result:?}"
+        );
+        assert!(
+            elapsed >= budget,
+            "write stopped before the deadline: {elapsed:?}"
         );
         assert!(dead);
         assert_eq!(pending, 0);

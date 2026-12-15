@@ -1,9 +1,9 @@
 //! Phase 2 compare-and-swap (CAS) disk snapshot verification and vacate propagation.
 
 use crate::commit::fs_ops::{
-    CappedReadError, canonicalize_target_path, find_matching_read_only_dir, is_git_internal_path,
-    is_path_within_dir, normalize_path_key, read_file_bytes_capped,
-    resolve_windows_short_alias_path,
+    CappedReadError, canonicalize_target_path, check_cancelled, find_matching_read_only_dir,
+    is_git_internal_path, is_path_within_dir, normalize_path_key, read_file_bytes_capped_once,
+    rename_with_retry_checked, resolve_windows_short_alias_path, retry_windows_sharing_cancellable,
 };
 use crate::commit::identity::reject_if_hardlinked;
 use crate::lock_diagnostics::{LockConflicts, is_lock_conflict};
@@ -17,6 +17,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+use tokio_util::sync::CancellationToken;
 
 /// Files modified within this safety window always fall back to a full-byte CAS comparison
 /// to catch same-second/coarse-clock same-size concurrent overwrites.
@@ -34,7 +35,7 @@ pub(crate) struct CasVerificationResult {
     pub(crate) errors: Vec<String>,
 }
 
-fn format_cas_conflict(rel_path: &str) -> String {
+pub(super) fn format_cas_conflict(rel_path: &str) -> String {
     format!("{rel_path} changed on disk since planning; re-read before retrying")
 }
 
@@ -42,7 +43,7 @@ fn verify_regular_file_unchanged(
     path: &Path,
     expected_bytes: &[u8],
     expected_meta: Option<&CasMetadata>,
-    now: SystemTime,
+    preflight_time: Option<SystemTime>,
 ) -> io::Result<bool> {
     let io_path = to_windows_io_path(path);
     let lst = fs::symlink_metadata(io_path.as_ref())?;
@@ -55,7 +56,8 @@ fn verify_regular_file_unchanged(
             return Ok(false);
         }
         // A restored mtime alone cannot prove identity. Missing stamps require byte CAS.
-        if meta.stamp != FileChangeStamp::default()
+        if let Some(now) = preflight_time
+            && meta.stamp != FileChangeStamp::default()
             && let Some(mtime) = current_modified
             && meta
                 .captured_at
@@ -71,8 +73,10 @@ fn verify_regular_file_unchanged(
             return Ok(stamp == meta.stamp && fingerprint == FileFingerprint::from_metadata(&lst));
         }
     }
-    match read_file_bytes_capped(path, expected_bytes.len() as u64) {
-        Ok((cur, _)) => Ok(cur == expected_bytes),
+    // During a sharing retry require bytes even with an old, restored mtime.
+    // The caller owns the retry budget, including any failed reopens.
+    match read_file_bytes_capped_once(path, expected_bytes.len() as u64) {
+        Ok(cur) => Ok(cur == expected_bytes),
         Err(CappedReadError::Io(err)) => Err(err),
         Err(CappedReadError::IsDir | CappedReadError::TooLarge { .. }) => Ok(false),
     }
@@ -104,6 +108,79 @@ fn verify_path_absent(path: &Path) -> io::Result<bool> {
     }
 }
 
+pub(super) fn check_commit_snapshot(
+    path: &Path,
+    snapshot: &DiskSnapshot,
+    label: &str,
+    cancel: Option<&CancellationToken>,
+) -> io::Result<()> {
+    check_cancelled(cancel)?;
+    let unchanged = match snapshot {
+        DiskSnapshot::RegularFile { bytes, meta } => {
+            verify_regular_file_unchanged(path, bytes, meta.as_ref(), None)
+        }
+        DiskSnapshot::Symlink { target } => verify_symlink_unchanged(path, target),
+        // At publication the earlier vacating step has already run.
+        DiskSnapshot::Absent | DiskSnapshot::VacatedInBatch => verify_path_absent(path),
+    };
+    match unchanged {
+        Ok(true) => Ok(()),
+        Err(err)
+            if !matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Err(err)
+        }
+        _ => Err(io::Error::other(format_cas_conflict(label))),
+    }
+}
+
+pub(super) fn vacate_snapshot(
+    path: &Path,
+    backup: &Path,
+    snapshot: &DiskSnapshot,
+    label: &str,
+    cancel: Option<&CancellationToken>,
+) -> io::Result<()> {
+    let result = rename_with_retry_checked(path, backup, cancel, |retrying| {
+        if !verify_path_absent(backup)? {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("Backup already exists: {}", backup.display()),
+            ));
+        }
+        if retrying {
+            check_commit_snapshot(path, snapshot, label, cancel)?;
+        }
+        Ok(())
+    });
+    match result {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(io::Error::other(format_cas_conflict(label)))
+        }
+        result => result,
+    }
+}
+
+pub(super) fn replace_snapshot(
+    staged: &Path,
+    target: &Path,
+    snapshot: &DiskSnapshot,
+    label: &str,
+    cancel: Option<&CancellationToken>,
+) -> io::Result<()> {
+    rename_with_retry_checked(staged, target, cancel, |retrying| {
+        // The locked batch CAS covers the initial occupied target. A vacated path
+        // must be empty even on the first attempt, including during recovery.
+        if retrying || !snapshot.existed() {
+            check_commit_snapshot(target, snapshot, label, cancel)?;
+        }
+        Ok(())
+    })
+}
+
 fn describe_cas_mismatch(
     unchanged: io::Result<bool>,
     path: &Path,
@@ -125,11 +202,14 @@ fn verify_snapshot_unchanged(
     snapshot: &DiskSnapshot,
     check_absent: bool,
     now: SystemTime,
+    cancel: Option<&CancellationToken>,
 ) -> io::Result<bool> {
     match snapshot {
         DiskSnapshot::Symlink { target } => verify_symlink_unchanged(path, target),
         DiskSnapshot::RegularFile { bytes, meta } => {
-            verify_regular_file_unchanged(path, bytes, meta.as_ref(), now)
+            retry_windows_sharing_cancellable(cancel, || {
+                verify_regular_file_unchanged(path, bytes, meta.as_ref(), Some(now))
+            })
         }
         DiskSnapshot::Absent if check_absent => verify_path_absent(path),
         DiskSnapshot::Absent | DiskSnapshot::VacatedInBatch => Ok(true),
@@ -140,13 +220,14 @@ fn check_single_plan_cas(
     plan: &PlannedWrite,
     conflicts: &LockConflicts,
     now: SystemTime,
+    cancel: Option<&CancellationToken>,
 ) -> Option<String> {
     if !plan.needs_snapshot_check() {
         return None;
     }
 
     let path = &plan.write_target_path;
-    let source = verify_snapshot_unchanged(path, &plan.source, plan.is_write(), now);
+    let source = verify_snapshot_unchanged(path, &plan.source, plan.is_write(), now, cancel);
     if let Some(error) = describe_cas_mismatch(source, path, &plan.rel_path, conflicts) {
         return Some(error);
     }
@@ -166,7 +247,8 @@ fn check_single_plan_cas(
     }
 
     if let PlanOp::MoveRename(dest) = &plan.op {
-        let dest_res = verify_snapshot_unchanged(&dest.target_path, &dest.snapshot, true, now);
+        let dest_res =
+            verify_snapshot_unchanged(&dest.target_path, &dest.snapshot, true, now, cancel);
         if let Some(err) =
             describe_cas_mismatch(dest_res, &dest.target_path, &dest.rel_path, conflicts)
         {
@@ -328,12 +410,20 @@ pub(crate) fn verify_plans_unchanged_on_disk(
     plans: Vec<PlannedWrite>,
     conflicts: &LockConflicts,
 ) -> CasVerificationResult {
+    verify_plans_unchanged_on_disk_cancellable(plans, conflicts, None)
+}
+
+pub(crate) fn verify_plans_unchanged_on_disk_cancellable(
+    plans: Vec<PlannedWrite>,
+    conflicts: &LockConflicts,
+    cancel: Option<&CancellationToken>,
+) -> CasVerificationResult {
     let now = SystemTime::now();
     let parallel = plans.len() >= 2;
     filter_plans_with_vacate_propagation(
         plans,
         parallel,
-        |plan| check_single_plan_cas(plan, conflicts, now),
+        |plan| check_single_plan_cas(plan, conflicts, now, cancel),
         |plan| format_cas_conflict(&plan.rel_path),
     )
 }
@@ -1029,36 +1119,6 @@ mod tests {
         assert_eq!(toctou_prop.stale_count, 2);
 
         // 5. Hardlink check on Rename (source non-case-only, case-only with hunks, dest overwrite, and allowed pure case-only).
-        use crate::commit::fs_ops::{
-            FileIdentity, PlatformFsBackend, register_platform_fs_backend,
-        };
-        use parking_lot::Mutex;
-        use std::path::Path;
-
-        static SIMULATED_HARDLINKS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-        struct TestHardlinkBackend;
-        impl PlatformFsBackend for TestHardlinkBackend {
-            fn atomic_replace(&self, src: &Path, dst: &Path) -> io::Result<()> {
-                fs::rename(src, dst)
-            }
-            fn file_identity(
-                &self,
-                path: &Path,
-                _follow_symlinks: bool,
-            ) -> io::Result<FileIdentity> {
-                if SIMULATED_HARDLINKS.lock().iter().any(|p| p == path) {
-                    Ok(FileIdentity {
-                        device_id: 1,
-                        file_id: 77,
-                        n_links: 2,
-                    })
-                } else {
-                    Err(io::Error::new(io::ErrorKind::Unsupported, "test"))
-                }
-            }
-        }
-        register_platform_fs_backend(TestHardlinkBackend);
-
         let hl_src = root.join("hl_src.txt");
         let hl_alias = root.join("hl_alias.txt");
         fs::write(&hl_src, "hardlink-body").expect("seed hl_src");
@@ -1067,11 +1127,14 @@ mod tests {
         let hl_dst_alias = root.join("hl_dst_alias.txt");
         fs::write(&hl_dst, "dst-body").expect("seed hl_dst");
         fs::hard_link(&hl_dst, &hl_dst_alias).expect("hard_link dst");
-        {
-            let mut guard = SIMULATED_HARDLINKS.lock();
-            guard.push(hl_src.clone());
-            guard.push(hl_dst.clone());
-        }
+        let identity = crate::query_file_identity(&hl_src, false)
+            .expect("query hardlink source")
+            .expect("Windows file ID");
+        assert_eq!(identity.n_links, 2);
+        assert_eq!(
+            crate::query_file_identity(&hl_alias, false).expect("query alias"),
+            Some(identity)
+        );
 
         let mut hl_ren = PlannedWrite::new_move_rename(
             hl_src.clone(),
@@ -1121,6 +1184,5 @@ mod tests {
             verify_plans_unchanged_on_disk(vec![hl_ren_over_dst], &conflicts).stale_count,
             1
         );
-        SIMULATED_HARDLINKS.lock().clear();
     }
 }

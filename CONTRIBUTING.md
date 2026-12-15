@@ -28,9 +28,9 @@ For a quick feedback loop, `pwsh -File scripts/check.ps1 fast agyrs-edits -Compa
 
 ## Optional architecture experiments
 
-Run `node tests/phase3-windows.mjs` after a release build for the watched three-window comparison. `node tests/phase3-shadow.mjs` requires rust-analyzer. On Linux, `node tests/phase3-linux.mjs --probe` requires the pinned Rust toolchain and offline dependencies.
+Run `node tests/phase3-windows.mjs` after a release build for the watched three-window comparison. `node tests/phase3-shadow.mjs` requires rust-analyzer.
 
-The [Windows build experiment](scripts/phase3-build.md) uses `scripts/phase3-build.py` and records its [baseline](scripts/phase3-build-results.json) by Git revision. When changing the Windows APIs or build settings targeted by either source-copy experiment, update its exact-match checks and rerun it on its target platform. These experiments run separately from L3.
+The [Windows build experiment](scripts/phase3-build.md) uses `scripts/phase3-build.py` and records its [baseline](scripts/phase3-build-results.json) by Git revision. When changing the Windows APIs or build settings targeted by the source-copy experiment, update its exact-match checks and rerun it on Windows. These experiments run separately from L3.
 
 ## License
 

@@ -34,4 +34,4 @@ pub(crate) use semaphore::FifoSemaphore;
 pub(crate) use service::{
     ExecuteRequest, JobStartReady, OneShotExecInput, validate_execute_request,
 };
-pub use service::{ExecutionService, ExecutionServiceConfig};
+pub use service::{ExecutionService, ExecutionServiceConfig, ensure_server_job_attached};

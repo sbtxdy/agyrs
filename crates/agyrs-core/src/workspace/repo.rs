@@ -11,10 +11,10 @@ pub(super) use super::repo_watch::{
 };
 use super::trigram::TrigramIndex;
 use super::{RepoRegistry, SearchContentScope};
-use crate::paths::{canonicalize_best_effort, find_git_root};
+use crate::paths::{canonicalize_best_effort, find_git_root, rel_posix_under};
 use parking_lot::{Mutex, RwLock};
 use std::any::{Any, TypeId};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -74,18 +74,21 @@ pub struct RepoState {
     pub in_git_repo: bool,
     pub initialized: bool,
     pub watcher_active: bool,
+    /// Whole-repository callers must still fall back when any link is present.
     pub has_symlinks: bool,
+    pub(super) symlink_paths: BTreeSet<PathBuf>,
     pub catalog_truncated: bool,
     pub unreachable_dirs: usize,
     pub unreachable_dir_samples: Vec<String>,
     pub skipped_errors: usize,
     pub skipped_samples: Vec<String>,
     pub catalog_generation: u64,
+    /// Also changes when postings are evicted or repopulated. A lazy reader may
+    /// otherwise reuse a candidate list across an unload/reload with identical mtimes.
     pub content_generation: u64,
     pub manifest_generation: u64,
     pub git_meta_generation: u64,
-    /// Bumped on ANY non-`.git` filesystem event under `root` (including hidden, ignored, or
-    /// `DEFAULT_IGNORE_DIRS` paths) so `diff_impact` never serves stale worktree diffs.
+    /// Includes tracked paths outside the catalog, even under default-ignored directories.
     pub worktree_event_generation: u64,
     pub next_file_id: u32,
     pub(super) next_file_version: u64,
@@ -93,6 +96,8 @@ pub struct RepoState {
     pub files: Vec<IndexedFile>,
     /// Sorted by `cmp_dfs_posix`.
     pub dirs: Vec<IndexedDir>,
+    #[cfg(windows)]
+    pub(super) folded_dirs: HashMap<String, usize>,
     pub path_to_idx: HashMap<String, usize>,
     pub abs_to_idx: HashMap<PathBuf, usize>,
     pub id_to_idx: HashMap<u32, usize>,
@@ -125,6 +130,7 @@ impl RepoState {
             initialized: false,
             watcher_active: false,
             has_symlinks: false,
+            symlink_paths: BTreeSet::new(),
             catalog_truncated: false,
             unreachable_dirs: 0,
             unreachable_dir_samples: Vec::new(),
@@ -139,6 +145,8 @@ impl RepoState {
             next_file_version: 1,
             files: Vec::new(),
             dirs: Vec::new(),
+            #[cfg(windows)]
+            folded_dirs: HashMap::new(),
             path_to_idx: HashMap::new(),
             abs_to_idx: HashMap::new(),
             id_to_idx: HashMap::new(),
@@ -160,6 +168,30 @@ impl RepoState {
     /// and free of symlinks/junctions so indexed fast paths are safe to serve.
     pub fn has_healthy_catalog(&self) -> bool {
         self.initialized && !self.has_symlinks && !self.catalog_truncated
+    }
+
+    /// A subtree needs disk traversal if it contains a link or crosses one on the way in.
+    /// The empty prefix denotes a whole-repository query.
+    pub fn has_symlinks_in_scope(&self, sub_prefix: &str) -> bool {
+        if !self.has_symlinks || sub_prefix.is_empty() {
+            return self.has_symlinks;
+        }
+        overlaps_path(&self.symlink_paths, &symlink_key(sub_prefix))
+    }
+
+    pub(super) fn traverses_symlink(&self, relative: &Path) -> bool {
+        relative.ancestors().any(|p| self.symlink_paths.contains(p))
+    }
+
+    /// Prefer an exact match, including in case-sensitive directories on Windows.
+    pub fn lookup_dir_idx(&self, rel_posix: &str) -> Option<usize> {
+        let exact = self
+            .dirs
+            .binary_search_by(|dir| cmp_dfs_posix(&dir.rel_posix, rel_posix))
+            .ok();
+        #[cfg(windows)]
+        let exact = exact.or_else(|| self.folded_dirs.get(&rel_posix.to_lowercase()).copied());
+        exact
     }
 
     /// Returns true when the repository has both a healthy catalog and complete, non-partial
@@ -223,6 +255,7 @@ impl RepoState {
         self.search_scopes.clear();
         self.content_partial = mark_partial;
         self.refresh_decode_skip_indices();
+        self.content_generation += 1;
     }
 
     /// Recomputes `special_skip_indices` and `non_utf8_auto_indices` in one linear pass over
@@ -467,7 +500,10 @@ impl RepoHandle {
     }
 
     pub(super) fn accepts_lexical_ancestor(&self, lex: &Path) -> bool {
-        abs_lookup_key(lex) == abs_lookup_key(&self.root) || !self.state.read().has_symlinks
+        let state = self.state.read();
+        !state.has_symlinks
+            || rel_posix_under(&self.root, lex)
+                .is_some_and(|rel| !state.traverses_symlink(&symlink_key(&rel)))
     }
 
     fn bump_dirty_generations(&self, git_meta_dirty: bool, worktree_event_dirty: bool) {
@@ -562,6 +598,7 @@ impl RepoHandle {
                     && !dirty.force_rehash_all
                     && !dirty.git_meta_dirty
                     && !dirty.worktree_event_dirty
+                    && !dirty.has_pending_outputs()
                     && !unreadable_due
                 {
                     return;
@@ -607,13 +644,14 @@ impl RepoHandle {
                 // Drain dirty flags queued prior to the initial walk while preserving any
                 // concurrent write-through or watcher events that arrive DURING the walk.
                 let (pre_git_meta_dirty, pre_worktree_event_dirty, pre_forced_rehash) = {
-                    let mut d = self.dirty.lock();
+                    let mut d = self.lock_dirty_for_sync();
                     d.full_rescan = false;
                     d.dirty_paths.clear();
                     d.structural_dirty_paths.clear();
                     let forced_rehash = ForcedRehash {
                         all: std::mem::take(&mut d.force_rehash_all),
                         keys: std::mem::take(&mut d.forced_rehash_paths),
+                        after_idle: false,
                     };
                     let gm = d.git_meta_dirty;
                     let we = d.worktree_event_dirty;
@@ -642,13 +680,14 @@ impl RepoHandle {
                     due_unreadable_attempts: HashMap<PathBuf, u8>,
                 }
                 let drained = {
-                    let mut d = self.dirty.lock();
+                    let mut d = self.lock_dirty_for_sync();
                     let fr = d.full_rescan;
                     let mut dp = std::mem::take(&mut d.dirty_paths);
                     let sp = std::mem::take(&mut d.structural_dirty_paths);
                     let forced_rehash = ForcedRehash {
                         all: std::mem::take(&mut d.force_rehash_all),
                         keys: std::mem::take(&mut d.forced_rehash_paths),
+                        after_idle: d.restart_watcher,
                     };
                     let gm = d.git_meta_dirty;
                     let we = d.worktree_event_dirty;
@@ -789,6 +828,26 @@ impl RepoHandle {
         let _sync = self.sync_lock.lock();
         let _in_flight = SyncInFlightGuard::enter(&self.sync_in_flight);
         self.apply_incremental_dirty_paths(dirty_paths)
+    }
+}
+
+/// Path ordering compares components, so the first key at or after `scope` is
+/// sufficient to decide whether any descendant is present.
+pub(super) fn overlaps_path(paths: &BTreeSet<PathBuf>, scope: &Path) -> bool {
+    use std::ops::Bound::{Included, Unbounded};
+    !paths.is_empty()
+        && (scope.ancestors().any(|p| paths.contains(p))
+            || paths
+                .range::<Path, _>((Included(scope), Unbounded))
+                .next()
+                .is_some_and(|path| path.starts_with(scope)))
+}
+
+pub(super) fn symlink_key(rel_posix: &str) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(rel_posix.to_lowercase())
+    } else {
+        PathBuf::from(rel_posix)
     }
 }
 

@@ -2,21 +2,30 @@
 //! and Toolhelp snapshot image-name fallback for elevated/SYSTEM services).
 
 use std::collections::HashMap;
+use std::io;
 use std::mem::size_of;
 use std::path::Path;
 
 use windows_sys::Wdk::System::Threading::{
     NtQueryInformationProcess, ProcessCommandLineInformation,
 };
-use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, UNICODE_STRING};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, UNICODE_STRING,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
+use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+    QueryFullProcessImageNameW,
+};
 
 use super::handle::{
     OwnedHandle, from_wide_slice, last_error_code, open_process_query, process_creation_100ns,
 };
+use super::job::CommandJob;
+use super::parent_exit::ParentExitWatch;
 
 const MAX_TOOLHELP_PROCESSES: usize = 65_536;
 
@@ -341,6 +350,45 @@ pub fn query_process_metadata(pid: u32) -> Option<ProcessMetadata> {
 /// Returns `true` when `name` is a transient Windows console host (`conhost.exe` or `openconsole.exe`).
 pub fn is_transient_console_host_name(name: &str) -> bool {
     name.eq_ignore_ascii_case("conhost.exe") || name.eq_ignore_ascii_case("openconsole.exe")
+}
+
+impl CommandJob {
+    /// Watch one member after the command's IOCP registration has been released.
+    /// `None` means it left the job between enumeration and registration. The callback
+    /// must only signal the waiter, as dropping the guard joins the callback.
+    pub fn watch_member_exit(
+        &self,
+        pid: u32,
+        on_exit: impl Fn() + Send + Sync + 'static,
+    ) -> io::Result<Option<ParentExitWatch>> {
+        // SAFETY: OpenProcess accepts an arbitrary PID and returns a fresh handle or null.
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        };
+        // SAFETY: This is the sole owner of the handle returned by OpenProcess.
+        let Some(process) = (unsafe { OwnedHandle::from_raw(raw) }) else {
+            let err = io::Error::last_os_error();
+            return if err.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+                Ok(None)
+            } else {
+                Err(err)
+            };
+        };
+        // Check membership on the handle we will wait on, even if the PID was recycled.
+        let mut member = 0;
+        // SAFETY: Both handles are live and `member` is writable for a BOOL.
+        if unsafe { IsProcessInJob(process.as_raw(), self.as_raw(), &mut member) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if member == 0 {
+            return Ok(None);
+        }
+        ParentExitWatch::register(process, on_exit).map(Some)
+    }
 }
 
 #[cfg(test)]

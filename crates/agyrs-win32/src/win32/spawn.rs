@@ -1,5 +1,5 @@
 //! Native Windows process spawning with MSYS2-safe quoting, long-CWD short-path resolution,
-//! sorted Unicode environment blocks, non-leaking stdio pipes, hidden exclusive consoles,
+//! sorted Unicode environment blocks, non-leaking stdio pipes, optional private consoles,
 //! and atomic `PROC_THREAD_ATTRIBUTE_JOB_LIST` `CommandJob` attachment (with suspended fallback).
 
 use std::fs::File;
@@ -345,6 +345,38 @@ enum CmdLineMode<'a> {
     PrebuiltCmdLine(&'a str),
 }
 
+impl SpawnSpec {
+    /// Request a private hidden console only when the caller can send `CTRL_BREAK_EVENT`.
+    /// Job membership and redirected standard handles are independent of console allocation.
+    pub fn spawn(&self, private_console: bool) -> io::Result<SpawnedProcess> {
+        spawn_process_inner(self, private_console, CmdLineMode::Win32Args)
+    }
+
+    /// Launch a verbatim cmd.exe command with the same console policy as [`Self::spawn`].
+    pub fn spawn_cmd_command(
+        &self,
+        command: &str,
+        private_console: bool,
+    ) -> io::Result<SpawnedProcess> {
+        ensure_no_interior_nul(command, "command")?;
+        spawn_process_inner(self, private_console, CmdLineMode::CmdCommand(command))
+    }
+
+    /// Launch a quoted batch shim with the same console policy as [`Self::spawn`].
+    pub fn spawn_cmd_batch(
+        &self,
+        batch_path: &Path,
+        private_console: bool,
+    ) -> io::Result<SpawnedProcess> {
+        let cmdline = build_cmd_batch_command_line(&self.executable, batch_path, &self.args)?;
+        spawn_process_inner(
+            self,
+            private_console,
+            CmdLineMode::PrebuiltCmdLine(&cmdline),
+        )
+    }
+}
+
 /// Spawns a native Windows process according to `spec`.
 ///
 /// The child is launched inside its own hidden console (`SW_HIDE`, `CREATE_NEW_CONSOLE`,
@@ -353,27 +385,25 @@ enum CmdLineMode<'a> {
 /// `PROC_THREAD_ATTRIBUTE_JOB_LIST` (falling back to `CREATE_SUSPENDED` + `AssignProcessToJobObject`
 /// + `ResumeThread` on attribute incompatibilities). Any intermediate failure terminates the child.
 pub fn spawn_process(spec: &SpawnSpec) -> io::Result<SpawnedProcess> {
-    spawn_process_inner(spec, false, CmdLineMode::Win32Args)
+    spec.spawn(true)
 }
 
 /// Start the Windows command interpreter with a verbatim /D /S /C command, preserving its
 /// own quoting rules (cmd.exe does not use the C runtime argv parser).
 pub fn spawn_cmd_command(spec: &SpawnSpec, command: &str) -> io::Result<SpawnedProcess> {
-    ensure_no_interior_nul(command, "command")?;
-    spawn_process_inner(spec, true, CmdLineMode::CmdCommand(command))
+    spec.spawn_cmd_command(command, false)
 }
 
 /// Spawns `cmd.exe /D /E:ON /V:OFF /S /C` for a `.bat`/`.cmd` file using BatBadBut-hardened argument quoting
 /// inside a hidden exclusive console (`CREATE_NEW_CONSOLE | CREATE_NEW_PROCESS_GROUP`) so
 /// graceful `CTRL_BREAK_EVENT` signaling remains available.
 pub fn spawn_cmd_batch(spec: &SpawnSpec, batch_path: &Path) -> io::Result<SpawnedProcess> {
-    let cmdline = build_cmd_batch_command_line(&spec.executable, batch_path, &spec.args)?;
-    spawn_process_inner(spec, false, CmdLineMode::PrebuiltCmdLine(&cmdline))
+    spec.spawn_cmd_batch(batch_path, true)
 }
 
 fn spawn_process_inner(
     spec: &SpawnSpec,
-    no_console: bool,
+    private_console: bool,
     mode: CmdLineMode<'_>,
 ) -> io::Result<SpawnedProcess> {
     ensure_os_str_no_interior_nul(spec.executable.as_os_str(), "executable")?;
@@ -481,18 +511,15 @@ fn spawn_process_inner(
             None => duplicate_inheritable(&child_stdout)?,
         };
 
-        let startup_flags = if no_console {
-            STARTF_USESTDHANDLES
-        } else {
-            STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW
-        };
+        // GUI executables ignore CREATE_NO_WINDOW. Keep SW_HIDE effective for them too.
+        let startup_flags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
         // Omit CREATE_DEFAULT_ERROR_MODE so children inherit WER dialog suppression.
         // EXTENDED_STARTUPINFO_PRESENT + PROC_THREAD_ATTRIBUTE_HANDLE_LIST restricts handle
         // inheritance strictly to `[child_stdin, child_stdout, child_stderr]`.
-        let console_flag = if no_console {
-            CREATE_NO_WINDOW
-        } else {
+        let console_flag = if private_console {
             CREATE_NEW_CONSOLE
+        } else {
+            CREATE_NO_WINDOW
         };
         let base_flags = CREATE_NEW_PROCESS_GROUP
             | console_flag

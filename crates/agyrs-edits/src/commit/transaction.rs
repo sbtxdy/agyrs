@@ -1,20 +1,23 @@
 //! Phase 2 atomic backup-swap commit under the commit guard and file locks.
 
+use super::cas::{check_commit_snapshot, format_cas_conflict, replace_snapshot, vacate_snapshot};
 use super::rollback::{clean_backup_files_collect_warnings, rollback_committed_steps};
 use super::{CommitWriteError, RollbackFailure};
 use crate::commit::fs_ops::{
-    create_file_symlink, read_file_bytes_capped, remove_file_ignore_not_found, rename_with_retry,
-    resolve_actual_disk_path,
+    check_cancelled, create_file_symlink, read_file_bytes_capped, remove_file_ignore_not_found,
+    rename_with_retry, resolve_actual_disk_path, retry_windows_sharing_cancellable,
 };
 use crate::lock_diagnostics::{LockConflicts, format_io_error, is_lock_conflict};
-use crate::types::{PlanOp, PlannedWrite};
+use crate::types::{DiskSnapshot, PlanOp, PlannedWrite};
 use agyrs_core::paths::{strip_windows_verbatim_if_short, to_windows_io_path};
+use agyrs_win32::win32::{create_new_for_publish, mark_file_for_deletion};
 use rayon::prelude::*;
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs;
+use std::io::{self, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio_util::sync::CancellationToken;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -91,33 +94,58 @@ fn ensure_parent_dir_tracked(dir: &Path, tx: &mut TxState) -> io::Result<()> {
     }
 }
 
-fn write_exclusive_sibling_file(target: &Path, tag: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+fn write_exclusive_file(
+    path: &Path,
+    cancel: Option<&CancellationToken>,
+    mut write: impl FnMut(&mut fs::File) -> io::Result<()>,
+) -> io::Result<()> {
+    // Reserve deletion rights on the original object until publication succeeds.
+    // A failed create_new never grants ownership of the path.
+    let path_io = to_windows_io_path(path);
+    let mut created: Option<fs::File> = None;
+    let result = retry_windows_sharing_cancellable(cancel, || {
+        let file = match &mut created {
+            Some(file) => {
+                file.rewind()?;
+                file
+            }
+            None => created.insert(create_new_for_publish(path_io.as_ref())?),
+        };
+        write(file)?;
+        file.flush()?;
+        check_cancelled(cancel)
+    });
+    if let (Err(err), Some(file)) = (&result, &created)
+        && let Err(cleanup) = mark_file_for_deletion(file)
+    {
+        return Err(io::Error::new(
+            err.kind(),
+            RollbackFailure {
+                path: path.display().to_string(),
+                reason: format!("{err} (failed to mark partial file for deletion: {cleanup})"),
+            },
+        ));
+    }
+    result
+}
+
+fn write_exclusive_sibling_file(
+    target: &Path,
+    tag: &str,
+    bytes: &[u8],
+    cancel: Option<&CancellationToken>,
+) -> io::Result<PathBuf> {
     const MAX_COLLISION_RETRIES: usize = 8;
     let mut last_err = None;
     for _ in 0..MAX_COLLISION_RETRIES {
         let path = make_sibling_temp_path(target, tag);
-        let mut file = match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(to_windows_io_path(&path).as_ref())
-        {
-            Ok(f) => f,
+        match write_exclusive_file(&path, cancel, |file| file.write_all(bytes)) {
+            Ok(()) => return Ok(path),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
                 last_err = Some(err);
-                continue;
             }
             Err(err) => return Err(err),
-        };
-        let write_res = (|| -> io::Result<()> {
-            file.write_all(bytes)?;
-            file.flush()?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = remove_file_ignore_not_found(&path);
-            return Err(err);
         }
-        return Ok(path);
     }
     Err(last_err.unwrap_or_else(|| {
         io::Error::new(
@@ -127,12 +155,16 @@ fn write_exclusive_sibling_file(target: &Path, tag: &str, bytes: &[u8]) -> io::R
     }))
 }
 
-fn stage_temp_file(target: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
-    write_exclusive_sibling_file(target, "agy-tmp", bytes)
+fn stage_temp_file(
+    target: &Path,
+    bytes: &[u8],
+    cancel: Option<&CancellationToken>,
+) -> io::Result<PathBuf> {
+    write_exclusive_sibling_file(target, "agy-tmp", bytes, cancel)
 }
 
 pub(super) fn preserve_recovery_backup(target: &Path, bytes: &[u8]) -> Option<PathBuf> {
-    write_exclusive_sibling_file(target, "agy-bak", bytes).ok()
+    write_exclusive_sibling_file(target, "agy-bak", bytes, None).ok()
 }
 
 pub(crate) fn restore_regular_file_bytes(target: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -158,7 +190,7 @@ pub(crate) fn restore_regular_file_bytes(target: &Path, bytes: &[u8]) -> io::Res
             && !target_is_symlink
             && read_file_bytes_capped(target, bytes.len() as u64).is_ok_and(|(cur, _)| cur == bytes)
     };
-    let tmp = match stage_temp_file(target, bytes) {
+    let tmp = match stage_temp_file(target, bytes, None) {
         Ok(p) => p,
         Err(_) if already_matches() => return Ok(()),
         Err(err) => return Err(err),
@@ -331,7 +363,9 @@ fn undo_rename_or_record(
     label: &str,
     rollback_failures: &mut Vec<RollbackFailure>,
 ) {
-    if let Err(restore_err) = rename_with_retry(bak, restore_dest) {
+    if let Err(restore_err) =
+        replace_snapshot(bak, restore_dest, &DiskSnapshot::Absent, label, None)
+    {
         rollback_failures.push(RollbackFailure {
             path: label.to_string(),
             reason: format!(
@@ -348,9 +382,20 @@ struct AtomicSwapTarget<'a> {
     target: &'a Path,
     restore_target: &'a Path,
     label: &'a str,
-    existed_on_disk: bool,
-    is_symlink: bool,
+    snapshot: &'a DiskSnapshot,
     exclusive_create: bool,
+}
+
+impl<'a> AtomicSwapTarget<'a> {
+    fn for_write(plan: &'a PlannedWrite) -> Self {
+        Self {
+            target: &plan.write_target_path,
+            restore_target: &plan.write_target_path,
+            label: &plan.rel_path,
+            snapshot: &plan.source,
+            exclusive_create: plan.is_created() && plan.restore_link.is_none(),
+        }
+    }
 }
 
 /// Publishes a staged temp file exclusively at `target` without overwriting an existing entry:
@@ -363,54 +408,36 @@ pub(crate) fn publish_exclusive_new_file_with_link<L>(
     tmp: &Path,
     target: &Path,
     bytes: &[u8],
-    link_fn: L,
+    cancel: Option<&CancellationToken>,
+    mut link_fn: L,
 ) -> io::Result<Option<PathBuf>>
 where
-    L: FnOnce(&Path, &Path) -> io::Result<()>,
+    L: FnMut(&Path, &Path) -> io::Result<()>,
 {
     let tmp_io = to_windows_io_path(tmp);
     let target_io = to_windows_io_path(target);
-    match link_fn(tmp_io.as_ref(), target_io.as_ref()) {
+    let published =
+        retry_windows_sharing_cancellable(cancel, || link_fn(tmp_io.as_ref(), target_io.as_ref()));
+    match published {
         Ok(()) => match remove_file_ignore_not_found(tmp_io.as_ref()) {
             Ok(()) => Ok(None),
             Err(_) => Ok(Some(tmp_io.into_owned())),
         },
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+        Err(err) => {
             let _ = remove_file_ignore_not_found(tmp_io.as_ref());
-            Err(err)
-        }
-        Err(_) => {
-            let _ = remove_file_ignore_not_found(tmp_io.as_ref());
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(target_io.as_ref())?;
-            let write_res = (|| -> io::Result<()> {
-                file.write_all(bytes)?;
-                file.flush()?;
-                Ok(())
-            })();
-            if let Err(err) = write_res {
-                drop(file);
-                let _ = remove_file_ignore_not_found(target_io.as_ref());
+            if matches!(
+                err.kind(),
+                io::ErrorKind::AlreadyExists | io::ErrorKind::Interrupted
+            ) || is_lock_conflict(&err)
+            {
                 return Err(err);
             }
+            // Unsupported link operations (including ERROR_INVALID_FLAGS) fall back
+            // directly to exclusive creation, preserving any raced-in target.
+            write_exclusive_file(target, cancel, |file| file.write_all(bytes))?;
             Ok(None)
         }
     }
-}
-
-fn publish_exclusive_new_file(
-    tmp: &Path,
-    target: &Path,
-    bytes: &[u8],
-) -> io::Result<Option<PathBuf>> {
-    publish_exclusive_new_file_with_link(tmp, target, bytes, |src, dst| {
-        fs::hard_link(
-            to_windows_io_path(src).as_ref(),
-            to_windows_io_path(dst).as_ref(),
-        )
-    })
 }
 
 struct SwapOutcomePaths {
@@ -422,17 +449,22 @@ fn swap_staged_temp_into_target(
     dst: &AtomicSwapTarget<'_>,
     tmp: &Path,
     fallback_bytes: Option<&[u8]>,
+    cancel: Option<&CancellationToken>,
 ) -> Result<SwapOutcomePaths, (io::Error, Vec<RollbackFailure>)> {
     // Use two-step `.agy-bak` swap only when replacing a symlink entry or a case-differing
     // Windows destination. Regular same-path replacements use a single atomic rename so
     // concurrent readers never observe a transient ENOENT gap.
-    if dst.existed_on_disk && (dst.is_symlink || dst.target != dst.restore_target) {
+    if dst.snapshot.existed()
+        && (dst.snapshot.symlink_target().is_some() || dst.target != dst.restore_target)
+    {
         let bak = make_sibling_temp_path(dst.target, "agy-bak");
-        if let Err(err) = rename_with_retry(dst.target, &bak) {
+        if let Err(err) = vacate_snapshot(dst.target, &bak, dst.snapshot, dst.label, cancel) {
             let _ = remove_file_ignore_not_found(tmp);
             return Err((err, Vec::new()));
         }
-        if let Err(err) = rename_with_retry(tmp, dst.target) {
+        if let Err(err) =
+            replace_snapshot(tmp, dst.target, &DiskSnapshot::Absent, dst.label, cancel)
+        {
             let _ = remove_file_ignore_not_found(tmp);
             let mut inline_failures = Vec::new();
             undo_rename_or_record(&bak, dst.restore_target, dst.label, &mut inline_failures);
@@ -445,24 +477,34 @@ fn swap_staged_temp_into_target(
     }
 
     if dst.exclusive_create
-        && !dst.existed_on_disk
+        && !dst.snapshot.existed()
         && let Some(bytes) = fallback_bytes
     {
-        match publish_exclusive_new_file(tmp, dst.target, bytes) {
-            Ok(extra_cleanup_path) => {
-                return Ok(SwapOutcomePaths {
-                    backup_path: None,
-                    extra_cleanup_path,
-                });
-            }
-            Err(err) => {
-                let _ = remove_file_ignore_not_found(tmp);
-                return Err((err, Vec::new()));
-            }
-        }
+        let extra_cleanup_path =
+            publish_exclusive_new_file_with_link(tmp, dst.target, bytes, cancel, |src, dest| {
+                fs::hard_link(src, dest)
+            })
+            .map_err(|err| {
+                // hard_link and create_new test absence atomically on every attempt.
+                if err.kind() == io::ErrorKind::AlreadyExists {
+                    return (io::Error::other(format_cas_conflict(dst.label)), Vec::new());
+                }
+                // A partial create_new at the final path has no committed step yet.
+                let failures = err
+                    .get_ref()
+                    .and_then(|e| e.downcast_ref::<RollbackFailure>())
+                    .cloned()
+                    .into_iter()
+                    .collect();
+                (err, failures)
+            })?;
+        return Ok(SwapOutcomePaths {
+            backup_path: None,
+            extra_cleanup_path,
+        });
     }
 
-    if let Err(err) = rename_with_retry(tmp, dst.target) {
+    if let Err(err) = replace_snapshot(tmp, dst.target, dst.snapshot, dst.label, cancel) {
         let _ = remove_file_ignore_not_found(tmp);
         return Err((err, Vec::new()));
     }
@@ -476,34 +518,48 @@ fn write_atomic_with_backup(
     dst: &AtomicSwapTarget<'_>,
     bytes: &[u8],
     tx: &mut TxState,
+    cancel: Option<&CancellationToken>,
 ) -> io::Result<SwapOutcomePaths> {
-    if dst.existed_on_disk {
+    if dst.snapshot.existed() {
         reject_if_readonly_file(dst.target)?;
     }
     if let Some(parent) = dst.target.parent() {
         ensure_parent_dir_tracked(parent, tx)?;
     }
-    let tmp = stage_temp_file(dst.target, bytes)?;
-    swap_staged_temp_into_target(dst, &tmp, Some(bytes)).map_err(|(err, inline_failures)| {
-        tx.inline_rollback_failures.extend(inline_failures);
-        err
-    })
+    let tmp = stage_temp_file(dst.target, bytes, cancel)?;
+    swap_staged_temp_into_target(dst, &tmp, Some(bytes), cancel).map_err(
+        |(err, inline_failures)| {
+            tx.inline_rollback_failures.extend(inline_failures);
+            err
+        },
+    )
 }
 
 fn vacate_to_backup(
-    target: &Path,
+    plan: &PlannedWrite,
     backups_to_clean: &mut Vec<PathBuf>,
+    cancel: Option<&CancellationToken>,
 ) -> io::Result<Option<PathBuf>> {
+    let target = &plan.write_target_path;
+    if !plan.source.existed() {
+        check_commit_snapshot(target, &plan.source, &plan.rel_path, cancel)?;
+        return Ok(None);
+    }
     reject_if_readonly_file(target)?;
     let bak = make_sibling_temp_path(target, "agy-bak");
-    match rename_with_retry(target, &bak) {
-        Ok(()) => {
-            backups_to_clean.push(bak.clone());
-            Ok(Some(bak))
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    }
+    vacate_snapshot(target, &bak, &plan.source, &plan.rel_path, cancel)?;
+    backups_to_clean.push(bak.clone());
+    Ok(Some(bak))
+}
+
+fn publish_symlink(
+    link: &Path,
+    dest: &Path,
+    label: &str,
+    cancel: Option<&CancellationToken>,
+) -> io::Result<()> {
+    check_commit_snapshot(dest, &DiskSnapshot::Absent, label, cancel)?;
+    create_file_symlink(link, dest)
 }
 
 fn commit_parallel_writes<'a>(
@@ -513,6 +569,7 @@ fn commit_parallel_writes<'a>(
     backups_to_clean: &mut Vec<PathBuf>,
     tx: &mut TxState,
     conflicts: &LockConflicts,
+    cancel: Option<&CancellationToken>,
 ) -> io::Result<()> {
     let mut checked_parents: HashSet<&Path> = HashSet::new();
     for &idx in writes {
@@ -531,7 +588,7 @@ fn commit_parallel_writes<'a>(
             if plan.source.existed() {
                 reject_if_readonly_file(&plan.write_target_path)?;
             }
-            stage_temp_file(&plan.write_target_path, &plan.new_bytes)
+            stage_temp_file(&plan.write_target_path, &plan.new_bytes, cancel)
         })
         .collect();
 
@@ -571,18 +628,8 @@ fn commit_parallel_writes<'a>(
         .par_iter()
         .map(|(idx, tmp)| {
             let plan = &plans[*idx];
-            let target_occupied = plan.source.existed();
-            let dst = AtomicSwapTarget {
-                target: &plan.write_target_path,
-                restore_target: &plan.write_target_path,
-                label: &plan.rel_path,
-                existed_on_disk: target_occupied,
-                is_symlink: plan.source.symlink_target().is_some(),
-                exclusive_create: plan.is_created()
-                    && !target_occupied
-                    && plan.restore_link.is_none(),
-            };
-            let res = swap_staged_temp_into_target(&dst, tmp, Some(&plan.new_bytes));
+            let dst = AtomicSwapTarget::for_write(plan);
+            let res = swap_staged_temp_into_target(&dst, tmp, Some(&plan.new_bytes), cancel);
             (*idx, res)
         })
         .collect();
@@ -626,6 +673,7 @@ fn commit_planned_writes_inner<F>(
     mut before_step: F,
     parallel_writes: bool,
     conflicts: &LockConflicts,
+    cancel: Option<&CancellationToken>,
 ) -> Result<CommitReceipt, CommitWriteError>
 where
     F: FnMut(&Path) -> io::Result<()>,
@@ -653,7 +701,7 @@ where
             let plan = &plans[idx];
             failed_path = Some(plan.write_target_path.as_path());
             before_step(&plan.write_target_path)?;
-            let backup_path = vacate_to_backup(&plan.write_target_path, &mut backups_to_clean)?;
+            let backup_path = vacate_to_backup(plan, &mut backups_to_clean, cancel)?;
             tx.committed.push(CommittedStep::Deleted {
                 plan_idx: idx,
                 backup_path,
@@ -669,11 +717,10 @@ where
             failed_path = Some(src);
             reject_if_readonly_file(src)?;
             let hop = make_sibling_temp_path(src, "agy-bak");
-            rename_with_retry(src, &hop)?;
+            vacate_snapshot(src, &hop, &plan.source, &plan.rel_path, cancel)?;
             failed_path = Some(dest);
             if let Some(ref link) = plan.restore_link {
-                if let Err(err) = create_file_symlink(link, dest) {
-                    let _ = remove_file_ignore_not_found(dest);
+                if let Err(err) = publish_symlink(link, dest, &plan.rel_path, cancel) {
                     undo_rename_or_record(
                         &hop,
                         src,
@@ -692,12 +739,10 @@ where
                     target: dest,
                     restore_target: dest,
                     label: &plan.rel_path,
-                    existed_on_disk: false,
-                    is_symlink: false,
+                    snapshot: &DiskSnapshot::Absent,
                     exclusive_create: false,
                 };
-                if let Err(err) = write_atomic_with_backup(&dst, &plan.new_bytes, &mut tx) {
-                    let _ = remove_file_ignore_not_found(dest);
+                if let Err(err) = write_atomic_with_backup(&dst, &plan.new_bytes, &mut tx, cancel) {
                     undo_rename_or_record(
                         &hop,
                         src,
@@ -712,7 +757,9 @@ where
                     backup_path: Some(hop),
                 });
             } else {
-                if let Err(err) = rename_with_retry(&hop, dest) {
+                if let Err(err) =
+                    replace_snapshot(&hop, dest, &DiskSnapshot::Absent, &plan.rel_path, cancel)
+                {
                     undo_rename_or_record(
                         &hop,
                         src,
@@ -732,7 +779,7 @@ where
             let plan = &plans[idx];
             failed_path = Some(plan.write_target_path.as_path());
             before_step(&plan.write_target_path)?;
-            let backup_path = vacate_to_backup(&plan.write_target_path, &mut backups_to_clean)?;
+            let backup_path = vacate_to_backup(plan, &mut backups_to_clean, cancel)?;
             tx.committed.push(CommittedStep::RenameVacated {
                 plan_idx: idx,
                 backup_path,
@@ -762,12 +809,12 @@ where
                 let bak = if dest_occupied {
                     reject_if_readonly_file(dest)?;
                     let b = make_sibling_temp_path(dest, "agy-bak");
-                    rename_with_retry(dest, &b)?;
+                    vacate_snapshot(dest, &b, &dest_info.snapshot, dest_label, cancel)?;
                     Some(b)
                 } else {
                     None
                 };
-                if let Err(err) = create_file_symlink(sym, dest) {
+                if let Err(err) = publish_symlink(sym, dest, dest_label, cancel) {
                     if let Some(ref b) = bak {
                         undo_rename_or_record(
                             b,
@@ -784,11 +831,10 @@ where
                     target: dest,
                     restore_target: restore_dest,
                     label: dest_label,
-                    existed_on_disk: dest_occupied,
-                    is_symlink: dest_info.snapshot.symlink_target().is_some(),
+                    snapshot: &dest_info.snapshot,
                     exclusive_create: false,
                 };
-                let outcome = write_atomic_with_backup(&dst, &plan.new_bytes, &mut tx)?;
+                let outcome = write_atomic_with_backup(&dst, &plan.new_bytes, &mut tx, cancel)?;
                 if let Some(extra) = outcome.extra_cleanup_path {
                     backups_to_clean.push(extra);
                 }
@@ -814,25 +860,16 @@ where
                 &mut backups_to_clean,
                 &mut tx,
                 conflicts,
+                cancel,
             )?;
         } else {
             for &idx in &writes {
                 let plan = &plans[idx];
                 failed_path = Some(plan.write_target_path.as_path());
                 before_step(&plan.write_target_path)?;
-                let target_occupied = plan.source.existed();
-                let dst = AtomicSwapTarget {
-                    target: &plan.write_target_path,
-                    restore_target: &plan.write_target_path,
-                    label: &plan.rel_path,
-                    existed_on_disk: target_occupied,
-                    is_symlink: plan.source.symlink_target().is_some(),
-                    exclusive_create: plan.is_created()
-                        && !target_occupied
-                        && plan.restore_link.is_none(),
-                };
+                let dst = AtomicSwapTarget::for_write(plan);
                 let outcome = if let Some(link) = &plan.restore_link {
-                    if dst.existed_on_disk {
+                    if dst.snapshot.existed() {
                         reject_if_readonly_file(dst.target)?;
                     }
                     if let Some(parent) = dst.target.parent() {
@@ -840,12 +877,14 @@ where
                     }
                     let tmp = make_sibling_temp_path(dst.target, "agy-link");
                     create_file_symlink(link, &tmp)?;
-                    swap_staged_temp_into_target(&dst, &tmp, None).map_err(|(err, fails)| {
-                        tx.inline_rollback_failures.extend(fails);
-                        err
-                    })?
+                    swap_staged_temp_into_target(&dst, &tmp, None, cancel).map_err(
+                        |(err, fails)| {
+                            tx.inline_rollback_failures.extend(fails);
+                            err
+                        },
+                    )?
                 } else {
-                    write_atomic_with_backup(&dst, &plan.new_bytes, &mut tx)?
+                    write_atomic_with_backup(&dst, &plan.new_bytes, &mut tx, cancel)?
                 };
                 if let Some(ref b) = outcome.backup_path {
                     backups_to_clean.push(b.clone());
@@ -900,7 +939,15 @@ pub(crate) fn commit_planned_writes(
     plans: &[PlannedWrite],
     conflicts: &LockConflicts,
 ) -> Result<CommitReceipt, CommitWriteError> {
-    commit_planned_writes_inner(plans, |_| Ok(()), true, conflicts)
+    commit_planned_writes_cancellable(plans, conflicts, None)
+}
+
+pub(crate) fn commit_planned_writes_cancellable(
+    plans: &[PlannedWrite],
+    conflicts: &LockConflicts,
+    cancel: Option<&CancellationToken>,
+) -> Result<CommitReceipt, CommitWriteError> {
+    commit_planned_writes_inner(plans, |_| Ok(()), true, conflicts, cancel)
 }
 
 pub(crate) fn rollback_committed_receipt(
@@ -920,5 +967,154 @@ where
     F: FnMut(&Path) -> io::Result<()>,
 {
     let conflicts = LockConflicts::default();
-    commit_planned_writes_inner(plans, before_step, false, &conflicts)
+    commit_planned_writes_inner(plans, before_step, false, &conflicts, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::TestDir;
+
+    #[test]
+    fn exclusive_publication_rejects_a_raced_in_target_as_a_cas_conflict() {
+        let dir = TestDir::new("exclusive-cas");
+        let target = dir.path().join("new.txt");
+        let mut create = PlannedWrite::new_write(target.clone(), "new.txt".into(), true);
+        create.new_bytes = b"ours".to_vec();
+        let err = commit_planned_writes_with_hook(&[create], |path| fs::write(path, b"peer"))
+            .expect_err("reject raced-in target");
+        assert!(
+            err.primary_message.contains("new.txt changed on disk"),
+            "{err}"
+        );
+        assert!(err.rollback_failures.is_empty());
+        assert_eq!(fs::read(target).expect("peer survived"), b"peer");
+        assert_eq!(
+            fs::read_dir(dir.path()).expect("staging cleaned").count(),
+            1
+        );
+    }
+
+    #[test]
+    fn rollback_keeps_a_new_occupant_and_the_vacated_backup() {
+        use crate::types::MoveDestination;
+
+        let dir = TestDir::new("retry-vacated-destination");
+        let src = dir.path().join("src.txt");
+        let dst = dir.path().join("dst.txt");
+        fs::write(&src, b"source").expect("seed source");
+        fs::write(&dst, b"original").expect("seed destination");
+        let mut delete = PlannedWrite::new_delete(dst.clone(), "dst.txt".into());
+        delete.source = DiskSnapshot::regular(b"original".to_vec(), None);
+        let mut rename = PlannedWrite::new_move_rename(
+            src.clone(),
+            "src.txt".into(),
+            MoveDestination::new(dst.clone(), "dst.txt".into(), DiskSnapshot::VacatedInBatch),
+        );
+        rename.source = DiskSnapshot::regular(b"source".to_vec(), None);
+        rename.new_bytes = b"source".to_vec();
+        let err = commit_planned_writes_with_hook(&[delete, rename], |path| {
+            if path == dst && !src.exists() {
+                fs::write(path, b"peer")?;
+            }
+            Ok(())
+        })
+        .expect_err("publication must reject a reoccupied destination");
+        assert!(
+            err.primary_message.contains("dst.txt changed on disk"),
+            "{err}"
+        );
+        assert_eq!(err.rollback_failures.len(), 1, "{err}");
+        assert_eq!(fs::read(&src).expect("source restored"), b"source");
+        assert_eq!(fs::read(&dst).expect("external write retained"), b"peer");
+        let backup = fs::read_dir(dir.path())
+            .expect("read directory")
+            .map(|entry| entry.expect("entry").path())
+            .find(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(".dst.txt.agy-bak-"))
+            })
+            .expect("preserved original");
+        assert_eq!(fs::read(backup).expect("backup bytes"), b"original");
+    }
+
+    #[test]
+    fn exclusive_failure_and_cancellation_delete_only_the_original_handle() {
+        let dir = TestDir::new("exclusive-handle-cleanup");
+        for cancel_write in [false, true] {
+            let path = dir.path().join(format!("partial-{cancel_write}"));
+            let peer = dir.path().join(format!("peer-{cancel_write}"));
+            fs::write(&peer, b"external").expect("seed replacement");
+            let cancel = CancellationToken::new();
+            let mut held = None;
+            let error = write_exclusive_file(&path, Some(&cancel), |file| {
+                file.write_all(b"partial")?;
+                held = Some(file.try_clone()?);
+                let blocked = fs::rename(&peer, &path).expect_err("deny replacement while writing");
+                assert!(is_lock_conflict(&blocked), "{blocked}");
+                if cancel_write {
+                    cancel.cancel();
+                    Ok(())
+                } else {
+                    Err(io::Error::other("injected write failure"))
+                }
+            })
+            .expect_err("abort exclusive publication");
+            assert_eq!(
+                error.kind(),
+                if cancel_write {
+                    io::ErrorKind::Interrupted
+                } else {
+                    io::ErrorKind::Other
+                }
+            );
+            // The clone holds the same non-delete-sharing file object beyond the
+            // call. Only a disposition set on the original handle can clean it up.
+            drop(held.expect("cloned handle"));
+            assert!(!path.try_exists().expect("check deletion"));
+            fs::rename(&peer, &path).expect("publish peer after release");
+            let collision = write_exclusive_file(&path, None, |_| panic!("existing target"))
+                .expect_err("exclusive create collision");
+            assert_eq!(collision.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read(path).expect("peer survived"), b"external");
+        }
+    }
+
+    #[test]
+    fn exclusive_retry_rewinds_partial_writes_and_cleans_only_its_own_file() {
+        let dir = TestDir::new("exclusive-write-retry");
+        let path = dir.path().join("staged.tmp");
+        let mut attempts = 0;
+        write_exclusive_file(&path, None, |file| {
+            attempts += 1;
+            if attempts == 1 {
+                file.write_all(b"part")?;
+                return Err(io::Error::from_raw_os_error(33));
+            }
+            file.write_all(b"partial write recovered")
+        })
+        .expect("resume transient write");
+        assert_eq!(attempts, 2);
+        assert_eq!(
+            fs::read(&path).expect("read recovered"),
+            b"partial write recovered"
+        );
+
+        let cancel = CancellationToken::new();
+        let cancelled_path = dir.path().join("cancelled.tmp");
+        let err = write_exclusive_file(&cancelled_path, Some(&cancel), |file| {
+            file.write_all(b"part")?;
+            cancel.cancel();
+            Err(io::Error::from_raw_os_error(32))
+        })
+        .expect_err("cancel partial write");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(!cancelled_path.exists());
+        let err = stage_temp_file(&path, b"cancelled", Some(&cancel)).expect_err("skip staging");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(
+            fs::read_dir(dir.path()).expect("staging residue").count(),
+            1
+        );
+    }
 }

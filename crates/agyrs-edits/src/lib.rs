@@ -25,12 +25,12 @@ mod tests;
 
 use crate::commit::cas::{
     CasVerificationResult, LockBoundaryPolicy, verify_plans_boundaries_under_lock,
-    verify_plans_unchanged_on_disk,
+    verify_plans_unchanged_on_disk_cancellable,
 };
 use crate::commit::file_lock::{
     LockAcquireError, acquire_commit, acquire_for_plans_cancellable, dispatch_commit,
 };
-use crate::commit::transaction::{CommitReceipt, commit_planned_writes};
+use crate::commit::transaction::{CommitReceipt, commit_planned_writes_cancellable};
 use crate::parse::validation::prepare_request_batch;
 use crate::plan::planner::plan_batch_entries;
 use crate::plan::sig_impact::{collect_exported_sig_deltas, prefetch_cached_old_symbols};
@@ -55,9 +55,9 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
 pub use crate::commit::fs_ops::{
-    ENV_READ_ONLY_DIRS, ENV_WRITABLE_DIRS, FileIdentity, PlatformFsBackend,
-    collect_read_only_dir_boundaries, is_outside_cwd_write_allowed, query_file_identity,
-    register_platform_fs_backend, set_process_read_only_dirs, set_process_writable_dirs,
+    ENV_READ_ONLY_DIRS, ENV_WRITABLE_DIRS, FileIdentity, collect_read_only_dir_boundaries,
+    is_outside_cwd_write_allowed, query_file_identity, set_process_read_only_dirs,
+    set_process_writable_dirs,
 };
 pub use crate::journal::CHECKPOINT_KEYS;
 pub use crate::parse::diagnostics::{
@@ -481,14 +481,14 @@ async fn run_transaction(
             .collect();
         engine.invalidate_paths(&paths);
     }
+    if services.cancel.is_some_and(CancellationToken::is_cancelled) {
+        return cancelled_before_commit_output(verify_status, max_bytes);
+    }
     if !errors.is_empty() && (!batch.best_effort || plans.is_empty()) {
         return format_abort_result(&errors, batch.best_effort, max_bytes);
     }
 
     // Phase 1.5: optional Tree-sitter delta syntax preflight (runs for both dry_run and live writes).
-    if services.cancel.is_some_and(CancellationToken::is_cancelled) {
-        return cancelled_before_commit_output(verify_status, max_bytes);
-    }
     let mut check_syntax = |plans| {
         let Some(analyzer) = ast_analyzer
             .as_ref()
@@ -668,9 +668,16 @@ async fn run_transaction(
                 }
             };
 
-            let mut check = verify_plans_unchanged_on_disk(active_plans, &conflicts_bg);
+            let mut check = verify_plans_unchanged_on_disk_cancellable(
+                active_plans,
+                &conflicts_bg,
+                Some(&cancel_bg),
+            );
             if let Some(notice) = &mut stale {
                 notice.paths = std::mem::take(&mut check.stale_paths);
+            }
+            if cancel_bg.is_cancelled() {
+                return Err(cancelled_before_commit_output(verify_status, max_bytes));
             }
             let active_plans = apply_lock_check(
                 check,
@@ -696,7 +703,8 @@ async fn run_transaction(
                 return Err(cancelled_before_commit_output(verify_status, max_bytes));
             }
 
-            let committed = commit_planned_writes(&active_plans, &conflicts_bg);
+            let committed =
+                commit_planned_writes_cancellable(&active_plans, &conflicts_bg, Some(&cancel_bg));
             // The snapshot predates the write. Publish its anchor before recording this
             // transaction, only if the commit succeeded or rollback left uncertain effects.
             let mark_note = mark
@@ -709,6 +717,17 @@ async fn run_transaction(
                         .unwrap_or_else(|err| format!("unavailable ({err})"))
                 });
             let receipt = committed.map_err(|commit_err| {
+                // A clean rollback can still follow an external CAS change or a
+                // parallel swap. Invalidate both sides after releasing the locks.
+                if commit_err.rollback_failures.is_empty()
+                    && let Some(notice) = &mut stale
+                {
+                    notice
+                        .paths
+                        .extend(crate::commit::file_lock::collect_plan_lock_paths(
+                            &active_plans,
+                        ));
+                }
                 let mut output = handle_commit_write_error(
                     commit_err,
                     &active_plans,

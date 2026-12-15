@@ -5,9 +5,8 @@ use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::rev::content_rev;
 use agyrs_lsp::{CallTarget, LspError};
 use serde_json::json;
-use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
-use std::time::Duration;
 
 const LSP_REQUESTS: usize = 12;
 
@@ -51,7 +50,7 @@ fn path_key(path: &Path) -> String {
 struct Evidence<'graph> {
     graph: &'graph Graph,
     files: HashMap<String, usize>,
-    locations: HashMap<(usize, usize, usize, bool), usize>,
+    locations: BTreeMap<(usize, bool, usize, usize), Option<usize>>,
     remaining: Option<usize>,
     issues: BTreeSet<&'static str>,
     semantic: bool,
@@ -60,18 +59,19 @@ struct Evidence<'graph> {
 impl<'graph> Evidence<'graph> {
     fn new(graph: &'graph Graph, request: &Request) -> Self {
         let mut files = HashMap::new();
-        let mut locations = HashMap::new();
+        let mut locations = BTreeMap::new();
         if request.semantic {
             for (index, file) in graph.sources.iter().enumerate() {
                 files.insert(path_key(&file.path), index);
             }
             for (index, function) in graph.functions.iter().enumerate() {
                 let def = &function.definition;
-                locations.insert((function.file, def.line, def.byte_column0, false), index);
-                locations.insert(
-                    (function.file, def.line, function.utf16_column0, true),
-                    index,
-                );
+                for (utf16, col) in [(false, def.byte_column0), (true, function.utf16_column0)] {
+                    locations
+                        .entry((function.file, utf16, def.line, col))
+                        .and_modify(|location| *location = None)
+                        .or_insert(Some(index));
+                }
             }
         }
         let mut issues = BTreeSet::new();
@@ -94,9 +94,18 @@ impl<'graph> Evidence<'graph> {
 
     fn match_target(&self, target: &CallTarget) -> Option<usize> {
         let file = *self.files.get(&path_key(&target.path))?;
-        self.locations
-            .get(&(file, target.line, target.column0, target.utf16))
-            .copied()
+        let start = (file, target.utf16, target.line, target.column0);
+        let Some((line, column)) = target
+            .selection_end
+            .filter(|end| *end > (target.line, target.column0))
+        else {
+            return self.locations.get(&start).copied().flatten();
+        };
+        let mut matches = self
+            .locations
+            .range(start..(file, target.utf16, line, column));
+        let (_, found) = matches.next()?;
+        matches.next().is_none().then_some(*found).flatten()
     }
 
     async fn hierarchy(
@@ -117,10 +126,7 @@ impl<'graph> Evidence<'graph> {
         let source = &self.graph.sources[function.file];
         let def = &function.definition;
         let position = ((def.line - 1) as u32, def.byte_column0 as u32);
-        let timeout = request
-            .deadline
-            .saturating_duration_since(Instant::now())
-            .min(Duration::from_secs(15));
+        let timeout = request.deadline.saturating_duration_since(Instant::now());
         let query = manager.call_hierarchy_at(
             &source.path,
             (position, &source.revision),

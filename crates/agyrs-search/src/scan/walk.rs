@@ -10,7 +10,7 @@ use agyrs_core::ignore_rules::{
     path_has_hidden_segment, path_ignored_by_ancestor_gitignore,
 };
 use agyrs_core::paths::{
-    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, rel_posix_under,
+    canonicalize_best_effort, default_ignored_dir, find_git_root, rel_posix_under,
     strip_windows_verbatim, to_posix_path,
 };
 use agyrs_core::workspace::{cmp_dfs_posix, collect_walk_errors, is_agy_transient_file};
@@ -59,7 +59,7 @@ pub(crate) fn explicit_path_penetrates_ignored(search_root: &Path, base_cwd: &Pa
             return true;
         }
     } else if let Some(name) = search_root.file_name().map(|n| n.to_string_lossy())
-        && (name.starts_with('.') || DEFAULT_IGNORE_DIRS.contains(&name.as_ref()))
+        && (name.starts_with('.') || default_ignored_dir(&name))
     {
         return true;
     }
@@ -330,8 +330,10 @@ where
             if name == ".git" && !filter_unignored.contains(".git") {
                 return false;
             }
-        } else if DEFAULT_IGNORE_DIRS.contains(&name.as_ref())
-            && !filter_unignored.contains(name.as_ref())
+        } else if default_ignored_dir(&name)
+            && !filter_unignored
+                .iter()
+                .any(|dir| dir.eq_ignore_ascii_case(&name))
             && !overrides.allows_default_dir(entry.path())
         {
             return false;

@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::hash::BuildHasher;
 use std::io::{Read, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -28,13 +29,17 @@ const SHA256_LEN: usize = 32;
 pub(super) const MAX_REPO_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// V2 has a single checksum, so even a filtered read must scan the entire snapshot.
 const MAX_SCOPED_CACHE_BYTES: u64 = 8 * 1024 * 1024;
-/// Maximum total size across cache versions under `index-cache` (256 MiB).
+/// Maximum total size of V2 snapshots under `index-cache` (256 MiB).
 const MAX_TOTAL_CACHE_BYTES: usize = 256 * 1024 * 1024;
+// Allow a previous-version worker to finish publishing during an upgrade.
+const LEGACY_CACHE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const STALE_TEMP_AGE: Duration = Duration::from_secs(60);
+const CACHE_LOCK_FILE: &str = ".publish.lock";
+const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
 
 static NEXT_SAVE_GEN: AtomicU64 = AtomicU64::new(1);
 static LATEST_SAVE_GEN: OnceLock<Mutex<HashMap<PathBuf, u64>>> = OnceLock::new();
-static CACHE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn next_save_generation(key: PathBuf) -> u64 {
     let save_gen = NEXT_SAVE_GEN.fetch_add(1, Ordering::Relaxed);
@@ -361,61 +366,180 @@ fn read_cache_bytes(cache_dir: &Path, workspace_root: &Path, max_bytes: u64) -> 
     (raw.len() as u64 == meta.len()).then_some(raw)
 }
 
-fn enforce_total_cache_cap(cache_dir: &Path, keep_file: &Path) {
-    let Ok(entries) = fs::read_dir(cache_dir) else {
-        return;
+#[derive(Default)]
+struct LegacyCacheStats {
+    files: usize,
+    bytes: u64,
+    removed_files: usize,
+    removed_bytes: u64,
+}
+
+enum CacheKind {
+    Legacy,
+    Current,
+    Temporary,
+}
+
+fn cache_kind(name: &str) -> Option<CacheKind> {
+    // Both generations used the first 16 lowercase hex characters of SHA-256.
+    let is_key =
+        |key: &str| key.len() == 16 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if let Some((key, version)) = name.split_once('.')
+        && is_key(key)
+    {
+        return match version {
+            "v1.bin" => Some(CacheKind::Legacy),
+            "v2.bin" => Some(CacheKind::Current),
+            _ => None,
+        };
+    }
+    let (pid, salt) = name
+        .strip_prefix(".tmp-")?
+        .strip_suffix(".bin")?
+        .split_once('-')?;
+    let valid_pid =
+        matches!(pid.as_bytes().first(), Some(b'1'..=b'9')) && pid.parse::<u32>().is_ok();
+    (valid_pid && is_key(salt)).then_some(CacheKind::Temporary)
+}
+
+// Publication and quota eviction must use the same lock across all roots in
+// this private cache directory. Keep the lock file in place between saves.
+struct LockedCacheDir<'a> {
+    dir: &'a Path,
+    _lock: fs::File,
+}
+
+fn try_lock_cache_dir(dir: &Path) -> std::io::Result<LockedCacheDir<'_>> {
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .open(dir.join(CACHE_LOCK_FILE))?;
+    let meta = lock.metadata()?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(std::io::Error::other("invalid index cache lock file"));
+    }
+    lock.try_lock()?;
+    Ok(LockedCacheDir { dir, _lock: lock })
+}
+
+fn remove_unchanged_cache(path: &Path, len: u64, modified: SystemTime) -> bool {
+    // Older workers publishing V1 snapshots do not participate in the lock.
+    fs::symlink_metadata(path).is_ok_and(|meta| {
+        meta.is_file()
+            && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            && meta.len() == len
+            && meta.modified().ok() == Some(modified)
+    }) && fs::remove_file(path).is_ok()
+}
+
+const MAX_LEGACY_REMOVALS_PER_PUBLISH: usize = 256;
+
+struct LegacyCacheCandidate {
+    path: PathBuf,
+    len: u64,
+    modified: SystemTime,
+}
+
+fn remove_legacy_cache_candidates(
+    candidates: Vec<LegacyCacheCandidate>,
+    stats: &mut LegacyCacheStats,
+    max_removals: usize,
+) {
+    for candidate in candidates.into_iter().take(max_removals) {
+        if remove_unchanged_cache(&candidate.path, candidate.len, candidate.modified) {
+            stats.removed_files += 1;
+            stats.removed_bytes = stats.removed_bytes.saturating_add(candidate.len);
+        }
+    }
+}
+
+fn enforce_total_cache_cap_locked(
+    cache: &LockedCacheDir<'_>,
+    keep_file: &Path,
+    now: SystemTime,
+    max_bytes: u64,
+) -> (LegacyCacheStats, Vec<LegacyCacheCandidate>) {
+    let mut legacy = LegacyCacheStats::default();
+    let mut legacy_removals: Vec<LegacyCacheCandidate> = Vec::new();
+    let Ok(entries) = fs::read_dir(cache.dir) else {
+        return (legacy, legacy_removals);
     };
     let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
     let mut total: u64 = 0;
-    let now = SystemTime::now();
     for ent in entries.flatten() {
-        let p = ent.path();
-        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+        let Some(kind) = ent.file_name().to_str().and_then(cache_kind) else {
             continue;
         };
-        if name.starts_with(".tmp-") && name.ends_with(".bin") {
-            if let Ok(meta) = fs::symlink_metadata(&p)
-                && meta.is_file()
-                && !meta.file_type().is_symlink()
-                && meta
-                    .modified()
-                    .ok()
-                    .and_then(|m| now.duration_since(m).ok())
-                    .is_some_and(|age| age > STALE_TEMP_AGE)
-            {
-                let _ = fs::remove_file(&p);
-            }
-            continue;
-        }
-        if !name.ends_with(".v1.bin") && !name.ends_with(".v2.bin") {
-            continue;
-        }
-        let Ok(meta) = fs::symlink_metadata(&p) else {
+        let Ok(meta) = ent.metadata() else {
             continue;
         };
-        if !meta.is_file() || meta.file_type().is_symlink() {
+        if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
             continue;
         }
         let len = meta.len();
-        total = total.saturating_add(len);
-        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-        files.push((p, len, mtime));
-    }
-    if total <= MAX_TOTAL_CACHE_BYTES as u64 {
-        return;
-    }
-    files.sort_unstable_by_key(|(_, _, mtime)| *mtime);
-    for (path, len, _) in files {
-        if total <= MAX_TOTAL_CACHE_BYTES as u64 {
-            break;
+        let modified = meta.modified().ok();
+        let age = modified.and_then(|time| now.duration_since(time).ok());
+        match kind {
+            CacheKind::Legacy => {
+                legacy.files += 1;
+                legacy.bytes = legacy.bytes.saturating_add(len);
+                if let Some(time) = modified
+                    && age.is_some_and(|d| d > LEGACY_CACHE_AGE)
+                {
+                    legacy_removals.push(LegacyCacheCandidate {
+                        path: ent.path(),
+                        len,
+                        modified: time,
+                    });
+                }
+            }
+            CacheKind::Temporary => {
+                if let Some(time) = modified
+                    && age.is_some_and(|d| d > STALE_TEMP_AGE)
+                {
+                    remove_unchanged_cache(&ent.path(), len, time);
+                }
+            }
+            CacheKind::Current => {
+                total = total.saturating_add(len);
+                if let Some(time) = modified
+                    && ent.path() != keep_file
+                {
+                    files.push((ent.path(), len, time));
+                }
+            }
         }
-        if path == keep_file {
-            continue;
-        }
-        if fs::remove_file(&path).is_ok() {
-            total = total.saturating_sub(len);
+    }
+    if total > max_bytes {
+        files.sort_unstable_by_key(|(_, _, mtime)| *mtime);
+        for (path, len, modified) in files {
+            if remove_unchanged_cache(&path, len, modified) {
+                total = total.saturating_sub(len);
+                if total <= max_bytes {
+                    break;
+                }
+            }
         }
     }
+    (legacy, legacy_removals)
+}
+
+#[cfg(test)]
+fn enforce_total_cache_cap(
+    cache: &LockedCacheDir<'_>,
+    keep_file: &Path,
+    now: SystemTime,
+    max_bytes: u64,
+) -> LegacyCacheStats {
+    let (mut legacy, legacy_removals) =
+        enforce_total_cache_cap_locked(cache, keep_file, now, max_bytes);
+    remove_legacy_cache_candidates(legacy_removals, &mut legacy, usize::MAX);
+    legacy
 }
 
 struct Snapshot {
@@ -562,7 +686,6 @@ fn save_repo_cache_with_gen(
         // Only a changed snapshot can become eligible again.
         return SaveOutcome::Uncacheable;
     };
-    let _write_guard = CACHE_WRITE_LOCK.get_or_init(|| Mutex::new(())).lock();
     if !is_latest_save_generation(workspace_root, save_gen) {
         return SaveOutcome::Uncacheable;
     }
@@ -572,33 +695,53 @@ fn save_repo_cache_with_gen(
     let Ok(dir_meta) = fs::symlink_metadata(cache_dir) else {
         return SaveOutcome::Retry;
     };
-    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+    if !dir_meta.is_dir() || dir_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return SaveOutcome::Retry;
     }
 
     let final_path = cache_file_path(cache_dir, workspace_root);
     let salt = RandomState::new().hash_one((std::process::id(), SystemTime::now()));
     let tmp_path = cache_dir.join(format!(".tmp-{}-{salt:016x}.bin", std::process::id()));
-    let write_ok = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&tmp_path)?;
-        f.write_all(&encoded)?;
-        f.flush()?;
-        drop(f);
+    let Ok(mut staged) = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .open(&tmp_path)
+    else {
+        return SaveOutcome::Retry;
+    };
+    let write_res = (|| -> std::io::Result<(LegacyCacheStats, Vec<LegacyCacheCandidate>)> {
+        staged.write_all(&encoded)?;
+        staged.flush()?;
+        // Keep the staged name pinned against stale-temp cleanup until we own
+        // the directory. Contention leaves the newest snapshot dirty for retry.
+        let cache = try_lock_cache_dir(cache_dir)?;
+        drop(staged);
         if !is_latest_save_generation(workspace_root, save_gen) {
             return Err(std::io::Error::other("superseded disk cache generation"));
         }
-        fs::rename(&tmp_path, &final_path)?;
-        Ok(())
+        agyrs_win32::win32::replace_file_posix(&tmp_path, &final_path)?;
+        Ok(enforce_total_cache_cap_locked(
+            &cache,
+            &final_path,
+            SystemTime::now(),
+            MAX_TOTAL_CACHE_BYTES as u64,
+        ))
     })();
-    if write_ok.is_err() {
-        let _ = fs::remove_file(&tmp_path);
-        return SaveOutcome::Retry;
+    match write_res {
+        Ok((mut legacy_stats, legacy_removals)) => {
+            remove_legacy_cache_candidates(
+                legacy_removals,
+                &mut legacy_stats,
+                MAX_LEGACY_REMOVALS_PER_PUBLISH,
+            );
+            SaveOutcome::Published
+        }
+        Err(_) => {
+            let _ = fs::remove_file(&tmp_path);
+            SaveOutcome::Retry
+        }
     }
-    enforce_total_cache_cap(cache_dir, &final_path);
-    SaveOutcome::Published
 }
 
 #[cfg(test)]
@@ -711,8 +854,6 @@ mod tests {
     }
 
     fn make_temp_dir(tag: &str) -> PathBuf {
-        #[cfg(windows)]
-        crate::workspace::change_stamp::register_fixture_probe();
         let dir = std::env::temp_dir().join(format!(
             "agyrs-disk-cache-test-{tag}-{}-{}",
             std::process::id(),
@@ -722,6 +863,201 @@ mod tests {
         ));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    #[test]
+    fn legacy_cache_age_and_stats_are_independent_of_v2_pressure() {
+        assert_eq!(LEGACY_CACHE_AGE, Duration::from_secs(24 * 60 * 60));
+        let dir = make_temp_dir("retention");
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let old = now - LEGACY_CACHE_AGE - Duration::from_secs(1);
+        let seed = |name: &str, timestamp| {
+            let path = dir.join(name);
+            fs::write(&path, b"data").unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(timestamp)
+                .unwrap();
+            path
+        };
+        let expired = seed("0123456789abcdef.v1.bin", old);
+        let recent = seed("1000000000000000.v1.bin", now - LEGACY_CACHE_AGE);
+        let future = seed("2000000000000000.v1.bin", now + Duration::from_secs(1));
+        let keep = seed("0123456789abcdef.v2.bin", old);
+        let current = seed("3000000000000000.v2.bin", now);
+        let stale_temp = seed(".tmp-12-0123456789abcdef.bin", old);
+        let fresh_temp = seed(".tmp-12-aaaaaaaaaaaaaaaa.bin", now);
+        let unrelated = [
+            "notes.v1.bin",
+            "0123456789abcde.v1.bin",
+            "0123456789abcdef0.v1.bin",
+            "0123456789abcdeG.v1.bin",
+            "1123456789ABCDEF.v1.bin",
+            "0123456789abcdef.v1.bin.backup",
+            ".tmp-other.v1.bin",
+            ".tmp-12-other.bin",
+            "notes.v2.bin",
+            "0123456789abcdef.v3.bin",
+        ]
+        .map(|name| seed(name, old));
+        let folder = dir.join("aaaaaaaaaaaaaaaa.v1.bin");
+        fs::create_dir(&folder).unwrap();
+
+        let cache = try_lock_cache_dir(&dir).unwrap();
+        let stats = enforce_total_cache_cap(&cache, &keep, now, 8);
+        assert_eq!(stats.files, 3);
+        assert_eq!(stats.bytes, 12);
+        assert_eq!(stats.removed_files, 1);
+        assert_eq!(stats.removed_bytes, 4);
+        assert!(!expired.exists());
+        assert!(!stale_temp.exists());
+        assert!(current.is_file() && keep.is_file());
+
+        let again = enforce_total_cache_cap(&cache, &keep, now, 4);
+        assert_eq!(again.files, 2);
+        assert_eq!(again.removed_bytes, 0);
+        assert!(!current.exists());
+        assert!(keep.is_file() && recent.is_file() && future.is_file());
+        assert!(fresh_temp.is_file() && folder.is_dir());
+        assert!(unrelated.iter().all(|p| p.is_file()));
+        drop(cache);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn blocked_legacy_cache_is_counted_and_retried_without_charging_v2() {
+        let dir = make_temp_dir("legacy-retry");
+        let legacy = dir.join("0000000000000001.v1.bin");
+        let current = dir.join("0000000000000002.v2.bin");
+        let keep = dir.join("0000000000000003.v2.bin");
+        fs::write(&legacy, b"legacy").unwrap();
+        fs::write(&current, b"data").unwrap();
+        fs::write(&keep, b"data").unwrap();
+        let now = fs::metadata(&legacy).unwrap().modified().unwrap()
+            + LEGACY_CACHE_AGE
+            + Duration::from_secs(1);
+        let reader = fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .open(&legacy)
+            .unwrap();
+        let cache = try_lock_cache_dir(&dir).unwrap();
+        let stats = enforce_total_cache_cap(&cache, &keep, now, 8);
+        assert_eq!((stats.files, stats.bytes), (1, 6));
+        assert_eq!((stats.removed_files, stats.removed_bytes), (0, 0));
+        assert!(legacy.exists() && current.exists() && keep.exists());
+        drop(reader);
+        let retry = enforce_total_cache_cap(&cache, &keep, now, 8);
+        assert_eq!((retry.removed_files, retry.removed_bytes), (1, 6));
+        assert!(!legacy.exists() && current.exists() && keep.exists());
+        drop(cache);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn competing_process_defers_publication_and_eviction_until_retry() {
+        use std::sync::mpsc;
+
+        const CHILD: &str = "AGYRS_TEST_CACHE_PUBLISHER";
+        let thread = std::thread::current();
+        let test = thread.name().expect("libtest case name");
+        if std::env::var(CHILD).as_deref() == Ok(test) {
+            let base = std::env::temp_dir();
+            let dir = base.join("cache");
+            let root = base.join("repo");
+            assert_eq!(fs::read(cache_file_path(&dir, &root)).unwrap(), b"previous");
+            let dirty = Arc::new(AtomicBool::new(false));
+            save_repo_cache(dir, &root, Vec::new(), true, Arc::clone(&dirty));
+            assert!(dirty.load(Ordering::Acquire), "contended save must retry");
+            return;
+        }
+
+        let base = make_temp_dir("publish-race");
+        let root = base.join("repo");
+        let dir = base.join("cache");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let current = cache_file_path(&dir, &root);
+        fs::write(&current, b"previous").unwrap();
+        let legacy = dir.join("0123456789abcdef.v1.bin");
+        fs::File::create(&legacy)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+            .unwrap();
+
+        // Pause an evictor after enumeration. A different process must return
+        // without replacing its candidate or starting any cleanup of its own.
+        let guard = try_lock_cache_dir(&dir).unwrap();
+        let before = fs::metadata(&current).unwrap();
+        let mut contender = std::process::Command::new(std::env::current_exe().unwrap());
+        contender
+            .args(["--exact", test])
+            .env(CHILD, test)
+            .env("AGYRS_PLUGIN_DATA", &base)
+            .env("PLUGIN_DATA", &base)
+            .env("TMP", &base)
+            .env("TEMP", &base)
+            .env("TMPDIR", &base)
+            .current_dir(&base);
+        let output = std::thread::scope(|scope| {
+            let (send, receive) = mpsc::channel();
+            scope.spawn(move || {
+                let _ = send.send(contender.output());
+            });
+            let result = receive.recv_timeout(Duration::from_secs(10));
+            drop(guard);
+            result
+                .expect("publisher waited for the cache lock")
+                .unwrap()
+        });
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{stdout} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(fs::read(&current).unwrap(), b"previous");
+        assert_eq!(
+            fs::metadata(&current).unwrap().modified().unwrap(),
+            before.modified().unwrap()
+        );
+        assert!(legacy.exists() && dir.join(CACHE_LOCK_FILE).is_file());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 3, "leaked staged file");
+
+        let dirty = Arc::new(AtomicBool::new(true));
+        save_repo_cache(dir, &root, Vec::new(), true, Arc::clone(&dirty));
+        assert!(!dirty.load(Ordering::Acquire));
+        assert_eq!(
+            fs::read(current).unwrap(),
+            serialize_repo_cache(&[]).unwrap()
+        );
+        assert!(!legacy.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn publication_keeps_open_readers_and_reaps_legacy_cache() {
+        let root = make_temp_dir("replace");
+        let dir = make_temp_dir("replace-cache");
+        let path = cache_file_path(&dir, &root);
+        fs::write(&path, b"previous").unwrap();
+        let mut reader = fs::File::open(&path).unwrap();
+        let legacy = dir.join(format!("{}.v1.bin", short_path_hash(&root)));
+        fs::File::create(&legacy)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_600_000_000))
+            .unwrap();
+        save_repo_cache(dir.clone(), &root, Vec::new(), true, Arc::default());
+        let mut before = Vec::new();
+        reader.read_to_end(&mut before).unwrap();
+        assert_eq!(before, b"previous");
+        assert_eq!(fs::read(path).unwrap(), serialize_repo_cache(&[]).unwrap());
+        assert!(!legacy.exists());
+        drop(reader);
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(dir).unwrap();
     }
 
     fn open_repo(root: &Path, budget: usize) -> RepoHandle {
@@ -981,6 +1317,10 @@ mod tests {
         fs::write(&file, "fn fresh() {}").unwrap();
         let fingerprint = FileFingerprint::from_path(&file).unwrap();
         let mut changed = FileChangeStamp::for_path(&file, fingerprint).unwrap();
+        assert_eq!(
+            Some(changed.0),
+            agyrs_win32::win32::file_change_stamp(&fs::File::open(&file).unwrap())
+        );
         changed.0[2] ^= 1;
         for stamp in [FileChangeStamp::default(), changed] {
             for catalog_first in [true, false] {

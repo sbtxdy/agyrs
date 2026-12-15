@@ -1,6 +1,6 @@
 //! Shared workspace ignore filenames and bounded root-level matching.
 
-use crate::paths::{DEFAULT_IGNORE_DIRS, find_git_root, rel_posix_under};
+use crate::paths::{default_ignored_dir, find_git_root, rel_posix_under};
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::fs::File;
@@ -124,7 +124,7 @@ pub fn default_walk_threads() -> usize {
 }
 
 /// Builds a standard parallel repository [`WalkBuilder`] honoring `.gitignore`, `.ignore`,
-/// `.antigravityignore`, and pruning [`DEFAULT_IGNORE_DIRS`] directories.
+/// `.antigravityignore`, and pruning [`crate::paths::DEFAULT_IGNORE_DIRS`] directories.
 pub fn build_repo_walk_builder(root: &Path, max_depth: usize, in_git_repo: bool) -> WalkBuilder {
     repo_walk_with_overrides(
         root,
@@ -159,7 +159,7 @@ pub(crate) fn repo_walk_with_overrides(
         }
         if entry.file_type().is_some_and(|ft| ft.is_dir()) {
             let name = entry.file_name().to_string_lossy();
-            if DEFAULT_IGNORE_DIRS.contains(&name.as_ref()) {
+            if default_ignored_dir(&name) {
                 return overrides.allows_default_dir(entry.path());
             }
         }
@@ -176,12 +176,12 @@ pub fn path_has_hidden_segment(rel_posix: &str) -> bool {
         .any(|seg| seg.starts_with('.'))
 }
 
-/// Returns `true` when any path segment in a POSIX-relative path matches [`DEFAULT_IGNORE_DIRS`].
+/// Returns `true` when any path segment matches [`crate::paths::DEFAULT_IGNORE_DIRS`].
 pub fn path_has_default_ignored_segment(rel_posix: &str) -> bool {
     rel_posix
         .split('/')
         .filter(|seg| !seg.is_empty())
-        .any(|seg| DEFAULT_IGNORE_DIRS.contains(&seg))
+        .any(default_ignored_dir)
 }
 
 /// Returns `true` when `search_root` is ignored by standard ignore files in any ancestor directory

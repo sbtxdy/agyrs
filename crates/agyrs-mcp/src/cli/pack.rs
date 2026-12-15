@@ -769,8 +769,14 @@ mod tests {
         WorkspaceEngine::global().ast_cache().put_outline_canonical(
             &canon_bundle,
             fp_before,
-            Arc::from("stale_outline"),
+            Arc::from("STALE_BUNDLE_BEFORE_PACK\n"),
             Arc::from([]),
+        );
+        assert!(
+            WorkspaceEngine::global()
+                .ast_cache()
+                .get_outline_canonical(&canon_bundle, fp_before)
+                .is_some()
         );
 
         // 1. CLI `--cwd` + relative `--out bundle.md` writes inside `ws` (never process cwd)

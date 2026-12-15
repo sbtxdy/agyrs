@@ -473,6 +473,61 @@ async fn definition_body_honors_remaining_bytes_and_chars_without_partial_bodies
     }
 }
 
+#[test]
+fn batch_ast_pins_each_read_when_equal_fingerprints_have_different_text() {
+    use crate::ast::AstCaches;
+    use crate::scan::engine::{RawReadResult, read_file_bytes_bounded};
+    use agyrs_core::encoding::RequestedEncoding;
+
+    let ws = TempWorkspace::new("ast-shared-versions");
+    let path = ws.write_file("same.rs", "fn old() {\n//target();\n  target();\n}\n");
+    let mtime = path.metadata().unwrap().modified().unwrap();
+    let encoding = RequestedEncoding::Auto;
+    let analyzer = MockAstAnalyzer::new();
+    let seed = |caches: &AstCaches| {
+        // Cold reads without a persistent cache have no change stamp.
+        let RawReadResult::Bytes(bytes, version) =
+            read_file_bytes_bounded(&path, "same.rs", 1024, None)
+        else {
+            panic!("read source snapshot");
+        };
+        let text = String::from_utf8(bytes).unwrap();
+        caches.seed_snapshot(&path, encoding, version, Arc::from(text));
+        let entry = caches.entry(&path, encoding);
+        entry.prefetch_noise_and_symbols(&path, encoding, &analyzer);
+        version.fingerprint
+    };
+    let old = AstCaches::new();
+    let peer = old.clone();
+    let latest = old.clone();
+    let fp = seed(&old);
+    assert_eq!(seed(&peer), fp);
+    assert_eq!(analyzer.call_count(), 1);
+    assert_eq!(analyzer.noise_call_count(), 1);
+
+    ws.write_file("same.rs", "fn new() {\n  target();\n//target();\n}\n");
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert_eq!(seed(&latest), fp);
+    for (scan, name, comment_line) in [(&latest, "new", 3), (&old, "old", 2), (&peer, "old", 2)] {
+        let entry = scan.entry(&path, encoding);
+        assert_eq!(
+            entry.symbols(&path, encoding, &analyzer).unwrap()[0].name,
+            name
+        );
+        assert_eq!(
+            entry.noise_spans(&path, encoding, &analyzer)[0].line,
+            comment_line
+        );
+    }
+    assert_eq!(analyzer.call_count(), 2);
+    assert_eq!(analyzer.noise_call_count(), 2);
+}
+
 #[tokio::test]
 async fn cold_scan_seeds_handle_fingerprint_before_concurrent_disk_write_and_never_poisons_new_fp()
 {
@@ -519,15 +574,20 @@ async fn cold_scan_seeds_handle_fingerprint_before_concurrent_disk_write_and_nev
     static DIRECT_ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
     let direct_engine = DIRECT_ENGINE.get_or_init(WorkspaceEngine::new_default);
 
-    // Part A: Direct read_file_bytes_bounded + seed_arc_and_fingerprint binding invariant.
+    // Part A: bind the read token, fingerprint and stamp to exactly the same snapshot.
     let ws_direct = TempWorkspace::new("toctou-direct-seed");
     let direct_abs = ws_direct.write_file("src/direct.rs", "fn old_direct() {}\n");
     let canon_direct = canonicalize_best_effort(&direct_abs);
-    let (raw_bytes, read_fp) =
-        match read_file_bytes_bounded(&canon_direct, "src/direct.rs", 1024 * 1024) {
-            RawReadResult::Bytes(b, fp) => (b, fp),
-            _ => panic!("expected RawReadResult::Bytes"),
-        };
+    let (raw_bytes, version) = match read_file_bytes_bounded(
+        &canon_direct,
+        "src/direct.rs",
+        1024 * 1024,
+        Some(direct_engine.ast_cache()),
+    ) {
+        RawReadResult::Bytes(b, version) => (b, version),
+        _ => panic!("expected RawReadResult::Bytes"),
+    };
+    let read_fp = version.fingerprint;
     let old_text = decode_bytes_for_search(&raw_bytes, "src/direct.rs", RequestedEncoding::Auto)
         .expect("decode old bytes")
         .expect("non-binary");
@@ -541,13 +601,13 @@ async fn cold_scan_seeds_handle_fingerprint_before_concurrent_disk_write_and_nev
 
     let caches = AstCaches::with_workspace_engine(Some(direct_engine));
     let mock_analyzer = MockAstAnalyzer::new();
-    caches.seed_arc_and_fingerprint(&canon_direct, RequestedEncoding::Auto, read_fp, old_arc);
+    caches.seed_snapshot(&canon_direct, RequestedEncoding::Auto, version, old_arc);
     let syms = caches
         .entry(&canon_direct, RequestedEncoding::Auto)
         .symbols(&canon_direct, RequestedEncoding::Auto, &mock_analyzer)
         .expect("extracted symbols for old_fp");
     assert!(
-        !syms.is_empty(),
+        syms.iter().any(|sym| sym.name == "old_direct"),
         "expected extracted symbols for old_fp: {syms:?}"
     );
     let req = AstBundleRequest {
@@ -562,16 +622,12 @@ async fn cold_scan_seeds_handle_fingerprint_before_concurrent_disk_write_and_nev
             .is_none(),
         "new fingerprint must never be poisoned by old content"
     );
-    let direct_old_cached = direct_engine
-        .ast_cache()
-        .get_cached_bundle(&canon_direct, read_fp, req)
-        .expect("old_fp entry should be cached");
     assert!(
-        direct_old_cached
-            .symbols
-            .as_deref()
-            .is_some_and(|s| s.iter().any(|sym| sym.name == "old_direct")),
-        "old_fp should retain old_direct"
+        direct_engine
+            .ast_cache()
+            .get_cached_bundle(&canon_direct, read_fp, req)
+            .is_none(),
+        "a superseded direct read must stay local to this query"
     );
 
     // Part B: Full cold/fallback `run_batch_search` (`include_ignored: true`) with mid-scan overwrite.
@@ -627,16 +683,12 @@ async fn cold_scan_seeds_handle_fingerprint_before_concurrent_disk_write_and_nev
             .is_none(),
         "cold/fallback scan must not poison new_fp in FileAstCache with old_fn"
     );
-    let old_cached = engine
-        .ast_cache()
-        .get_cached_bundle(&canon_target, old_fp, req)
-        .expect("old_fp entry should be cached");
     assert!(
-        old_cached
-            .symbols
-            .as_deref()
-            .is_some_and(|s| s.iter().any(|sym| sym.name == "old_fn")),
-        "old_fp should retain old_fn"
+        engine
+            .ast_cache()
+            .get_cached_bundle(&canon_target, old_fp, req)
+            .is_none(),
+        "a superseded cold read must stay local to this query"
     );
 
     // Subsequent search must observe the updated file and updated enclosing symbol.

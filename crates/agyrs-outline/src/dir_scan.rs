@@ -7,9 +7,10 @@ use agyrs_core::ignore_rules::{
 };
 use agyrs_core::lang::{is_lockfile_path, is_minified_asset_path};
 use agyrs_core::paths::{
-    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, has_windows_ntfs_ads,
-    is_windows_reserved_device_path, rel_posix_under, resolve_checked_path, strip_windows_verbatim,
-    strip_windows_verbatim_if_short, to_display_rel_path, to_posix_path, to_windows_io_path,
+    canonicalize_best_effort, default_ignored_dir, find_git_root, has_windows_ntfs_ads,
+    is_windows_reserved_device_path, normalize_lexical, rel_posix_under, resolve_checked_path,
+    strip_windows_verbatim, strip_windows_verbatim_if_short, to_display_rel_path, to_posix_path,
+    to_windows_io_path,
 };
 use agyrs_core::workspace::{
     FileFingerprint, WorkspaceEngine, cmp_dfs_posix, is_agy_transient_file,
@@ -132,7 +133,7 @@ fn dir_penetrates_ignored(
             canon_dir,
             base_cwd,
             path_has_default_ignored_segment,
-            |name| DEFAULT_IGNORE_DIRS.contains(&name),
+            default_ignored_dir,
         )
 }
 
@@ -147,9 +148,38 @@ fn try_walk_dir_from_workspace(
     let repo = engine.get_tracked_or_persistent_repo(canon_dir)?;
     repo.sync_if_needed(false);
 
+    let norm_dir = normalize_lexical(&strip_windows_verbatim(dir_abs.to_path_buf()));
+    let lex_rel = rel_posix_under(repo.root(), &norm_dir).or_else(|| {
+        let norm_base = normalize_lexical(&strip_windows_verbatim(base_cwd.to_path_buf()));
+        if std::fs::symlink_metadata(to_windows_io_path(&norm_base).as_ref())
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            return None;
+        }
+        let canon_base = canonicalize_best_effort(base_cwd);
+        let base_rel = rel_posix_under(repo.root(), &canon_base)?;
+        let sub_rel = rel_posix_under(&norm_base, &norm_dir)?;
+        Some(if base_rel.is_empty() {
+            sub_rel
+        } else if sub_rel.is_empty() {
+            base_rel
+        } else {
+            format!("{base_rel}/{sub_rel}")
+        })
+    })?;
+    let dir_rel = rel_posix_under(repo.root(), canon_dir)?;
+    let same_rel = if cfg!(windows) {
+        lex_rel.eq_ignore_ascii_case(&dir_rel)
+    } else {
+        lex_rel == dir_rel
+    };
+    if !same_rel {
+        return None;
+    }
     let state = repo.read_state();
     if !state.initialized
-        || state.has_symlinks
+        || state.has_symlinks_in_scope(&dir_rel)
+        || state.has_symlinks_in_scope(&lex_rel)
         || state.catalog_truncated
         || state.unreachable_dirs > 0
         || state.skipped_errors > 0
@@ -158,7 +188,6 @@ fn try_walk_dir_from_workspace(
         return None;
     }
 
-    let dir_rel = rel_posix_under(repo.root(), canon_dir)?;
     // Hidden or default-ignored subdirectories are excluded from the default catalog,
     // and external symlinked roots require disk walk semantics; fall back to disk walk.
     if dir_targets_explicit_hidden(dir_abs, canon_dir, base_cwd)
@@ -324,8 +353,7 @@ fn walk_supported_dir_with_candidate_cap(
         }
         if entry.file_type().is_some_and(|ft| ft.is_dir()) {
             let name = entry.file_name().to_string_lossy();
-            if (DEFAULT_IGNORE_DIRS.contains(&name.as_ref())
-                && !overrides.allows_default_dir(entry.path()))
+            if (default_ignored_dir(&name) && !overrides.allows_default_dir(entry.path()))
                 || (explicit_hidden && name.starts_with('.'))
             {
                 return false;
@@ -674,4 +702,57 @@ pub(crate) fn expand_outline_paths_with_caps_and_engine(
     }
 
     out
+}
+
+#[cfg(all(test, windows))]
+mod junction_subdir_tests {
+    use super::try_walk_dir_from_workspace;
+    use crate::TreeSitterAstAnalyzer;
+    use agyrs_core::paths::canonicalize_best_effort;
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::fs;
+    use std::process::Command;
+
+    #[test]
+    fn try_walk_dir_from_workspace_falls_back_through_junction_subdirectory() {
+        let base =
+            std::env::temp_dir().join(format!("agyrs-outline-junc-sub-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real_sub = base.join("real").join("sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        fs::write(real_sub.join("a.rs"), "pub fn alpha() {}\n").unwrap();
+        let alias = base.join("alias");
+        let status = Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &alias.to_string_lossy(),
+                &base.join("real").to_string_lossy(),
+            ])
+            .status()
+            .expect("spawn mklink");
+        assert!(status.success(), "mklink /J failed");
+
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(&base);
+        repo.sync_if_needed(true);
+
+        let dir_abs = alias.join("sub");
+        let canon_dir = canonicalize_best_effort(&dir_abs);
+        let outcome = try_walk_dir_from_workspace(
+            &dir_abs,
+            &canon_dir,
+            &base,
+            &TreeSitterAstAnalyzer,
+            &engine,
+            100,
+        );
+        assert!(
+            outcome.is_none(),
+            "traversing into a junction subdirectory must fall back to disk walk"
+        );
+        drop(repo);
+        let _ = fs::remove_dir_all(&base);
+    }
 }

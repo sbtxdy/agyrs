@@ -12,7 +12,7 @@ use crate::parse::types::{
 };
 use agyrs_core::encoding::RequestedEncoding;
 use agyrs_core::paths::{
-    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, find_git_root, normalize_lexical,
+    canonicalize_best_effort, default_ignored_dir, find_git_root, normalize_lexical,
     rel_posix_under, strip_windows_verbatim,
 };
 use agyrs_core::workspace::{RepoHandle, RepoState, WorkspaceEngine, cmp_dfs_posix};
@@ -24,35 +24,27 @@ use std::sync::Arc;
 /// Returns `None` if `search_root` lies outside `repo_root` or traverses any hidden (`.foo`) or
 /// `DEFAULT_IGNORE_DIRS` segment excluded from `WorkspaceEngine`'s catalog.
 pub(crate) fn eligible_repo_sub_prefix(repo_root: &Path, search_root: &Path) -> Option<String> {
-    eligible_repo_sub_prefix_opt_canon(repo_root, search_root, false)
+    // Keep the requested spelling until the synced catalog checks for links.
+    // Canonicalizing an in-repo junction would apply the target's ignore rules.
+    let lexical = normalize_lexical(&strip_windows_verbatim(search_root.to_path_buf()));
+    eligible_prefix(repo_root, &lexical)
 }
 
 pub(crate) fn eligible_repo_sub_prefix_fast(
-    repo_root: &Path,
+    repo: &RepoHandle,
     search_root: &Path,
-    no_symlinks: bool,
 ) -> Option<String> {
-    eligible_repo_sub_prefix_opt_canon(repo_root, search_root, no_symlinks)
+    let prefix = eligible_repo_sub_prefix(repo.root(), search_root)?;
+    align_indexed_sub_prefix(&repo.read_state(), &prefix)
 }
 
-fn eligible_repo_sub_prefix_opt_canon(
-    repo_root: &Path,
-    search_root: &Path,
-    no_symlinks: bool,
-) -> Option<String> {
-    let sub_prefix = if no_symlinks {
-        let lex = normalize_lexical(&strip_windows_verbatim(search_root.to_path_buf()));
-        rel_posix_under(repo_root, &lex)
-            .or_else(|| rel_posix_under(repo_root, &canonicalize_best_effort(search_root)))?
-    } else {
-        let canon_search = canonicalize_best_effort(search_root);
-        rel_posix_under(repo_root, &canon_search)?
-    };
+fn eligible_prefix(repo_root: &Path, search_root: &Path) -> Option<String> {
+    let sub_prefix = rel_posix_under(repo_root, search_root)?;
     let clean = sub_prefix.trim_matches('/');
     if clean
         .split('/')
         .filter(|seg| !seg.is_empty())
-        .any(|seg| seg.starts_with('.') || DEFAULT_IGNORE_DIRS.contains(&seg))
+        .any(|seg| seg.starts_with('.') || default_ignored_dir(seg))
     {
         return None;
     }
@@ -219,41 +211,82 @@ pub(super) fn resolve_indexed_repo(
     Some((repo, sub_prefix))
 }
 
-/// Checks whether a non-empty `sub_prefix` is tracked in `state.dirs` (sorted by `cmp_dfs_posix`).
-/// Subdirectories omitted from `state.dirs` (e.g. ignored by root `.gitignore`) fall back to disk.
-pub(super) fn is_indexed_subdir_tracked(state: &RepoState, sub_prefix: &str) -> bool {
-    sub_prefix.is_empty()
-        || state
-            .dirs
-            .binary_search_by(|d| cmp_dfs_posix(&d.rel_posix, sub_prefix))
-            .is_ok()
-}
-
-/// On Windows, aligns a non-empty `sub_prefix` to the exact directory casing stored in
-/// `state.dirs` (sorted by `cmp_dfs_posix`), returning `None` if no directory matches.
-pub(crate) fn align_indexed_sub_prefix(state: &RepoState, sub_prefix: &str) -> Option<String> {
+/// Align to the catalog's spelling and reject only scopes affected by a link.
+/// Ignored directories are absent from the catalog and require a disk walk.
+pub(super) fn align_indexed_sub_prefix(state: &RepoState, sub_prefix: &str) -> Option<String> {
+    if !state.initialized || state.catalog_truncated || state.has_symlinks_in_scope(sub_prefix) {
+        return None;
+    }
     if sub_prefix.is_empty() {
         return Some(String::new());
     }
-    if is_indexed_subdir_tracked(state, sub_prefix) {
-        return Some(sub_prefix.to_string());
+    let index = state.lookup_dir_idx(sub_prefix)?;
+    Some(state.dirs[index].rel_posix.clone())
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn junction_requires_disk_only_in_the_affected_subtree() {
+    use crate::tests::TempWorkspace;
+    let workspace = TempWorkspace::new("scoped-junction");
+    let outside = TempWorkspace::new("scoped-junction-target");
+    workspace.write_file("src/lib.rs", "fn local() {}");
+    workspace.write_file("src-old/keep.rs", "fn other() {}");
+    outside.write_file("child/file.rs", "fn remote() {}");
+    let status = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(workspace.root.join("src-old").join("link"))
+        .arg(&outside.root)
+        .status()
+        .expect("create directory junction");
+    assert!(status.success());
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(&workspace.root);
+    repo.sync_if_needed(false);
+    let state = repo.read_state();
+    assert_eq!(
+        align_indexed_sub_prefix(&state, "SRC").as_deref(),
+        Some("src")
+    );
+    for prefix in ["", "src-old", "SRC-OLD/link", "src-old/link/child"] {
+        assert!(state.has_symlinks_in_scope(prefix), "{prefix}");
+        assert!(align_indexed_sub_prefix(&state, prefix).is_none());
     }
-    if !cfg!(windows) {
-        return None;
+}
+
+#[cfg(all(test, windows))]
+#[tokio::test]
+async fn in_repo_junction_search_uses_lexical_ignore_rules_cold_and_warm() {
+    use crate::tests::TempWorkspace;
+    use agyrs_core::{NoopAstAnalyzer, ToolRuntimeConfig};
+    use serde_json::json;
+    use std::sync::OnceLock;
+
+    let ws = TempWorkspace::new("junction-ignore");
+    ws.write_file(".ignore", "/alias/skip.rs\n");
+    ws.write_file("real/skip.rs", "fn alias_hidden() {}\n");
+    ws.write_file("real/keep.rs", "fn alias_visible() {}\n");
+    let status = std::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "mklink", "/J"])
+        .arg(ws.root.join("alias"))
+        .arg(ws.root.join("real"))
+        .status()
+        .expect("create internal junction");
+    assert!(status.success());
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let query = json!({"queries": [{"type":"text", "path":"alias", "pattern":"alias_"}]});
+    for config in [
+        ToolRuntimeConfig::default(),
+        ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
+    ] {
+        let out =
+            crate::run_batch_search(query.clone(), &ws.root, config, Arc::new(NoopAstAnalyzer))
+                .await;
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.contains("alias_visible"), "{}", out.text);
+        assert!(!out.text.contains("alias_hidden"), "{}", out.text);
     }
-    if let Some(found) = state
-        .dirs
-        .iter()
-        .find(|d| d.rel_posix.eq_ignore_ascii_case(sub_prefix))
-    {
-        return Some(found.rel_posix.clone());
-    }
-    let lower = sub_prefix.to_lowercase();
-    state
-        .dirs
-        .iter()
-        .find(|d| d.rel_posix.to_lowercase() == lower)
-        .map(|d| d.rel_posix.clone())
 }
 
 /// Strips `sub_prefix` from a repo-relative POSIX path, returning `None` if outside `search_root`.
@@ -335,23 +368,13 @@ pub(crate) fn try_run_indexed_glob(
         false,
     )?;
     let state = repo.read_state();
-    let sub_prefix =
-        if cfg!(windows) && !sub_prefix.is_empty() && state.initialized && !state.has_symlinks {
-            align_indexed_sub_prefix(&state, &sub_prefix).unwrap_or(sub_prefix)
-        } else {
-            sub_prefix
-        };
-    if !state.initialized
-        || state.has_symlinks
-        || state.catalog_truncated
-        || has_blind_spot_scope_mismatch(
-            &state,
-            &sub_prefix,
-            query,
-            &[Some(&pattern_filter), extra_glob_filter.as_ref()],
-        )
-        || !is_indexed_subdir_tracked(&state, &sub_prefix)
-    {
+    let sub_prefix = align_indexed_sub_prefix(&state, &sub_prefix)?;
+    if has_blind_spot_scope_mismatch(
+        &state,
+        &sub_prefix,
+        query,
+        &[Some(&pattern_filter), extra_glob_filter.as_ref()],
+    ) {
         return None;
     }
 

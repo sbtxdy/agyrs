@@ -422,6 +422,18 @@ test("cargo metadata prod dependency guard catches plain, aliased, subtable, and
   });
 });
 
+test("code engines can use the Win32 base but cannot depend on shell or app", () => {
+  function rules(name, dep) {
+    const deps = new Map([[name, { prodDeps: [dep], allWorkspaceDeps: [dep] }]]);
+    return checkCrateDependencyBoundaries([`crates/${name}`], deps).map(i => i.rule);
+  }
+  assert.deepEqual(rules("agyrs-core", "agyrs-win32"), []);
+  assert.deepEqual(rules("agyrs-win32", "agyrs-core"), ["WIN32_INTERNAL_DEP"]);
+  for (const dep of ["agyrs-app", "agyrs-shell"]) {
+    assert.deepEqual(rules("agyrs-mcp", dep), ["CROSS_ENGINE_REVERSE_DEP"]);
+  }
+});
+
 test("PROD_UNWRAP includes inactive target branches and skips tests, comments and strings", () => {
   const raw = [
     "#[cfg(not(windows))]",

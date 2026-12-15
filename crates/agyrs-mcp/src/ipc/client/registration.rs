@@ -27,11 +27,10 @@ pub(super) fn ambiguous_servers(candidates: &[IpcCandidate]) -> String {
 /// Recheck on each unbound request. A peer may have started or exited since
 /// the previous call, even if neither host has delivered a lifecycle event.
 pub(in crate::ipc) fn check_default_scope(dir: &Path, root: &Path) -> Result<(), String> {
-    let alive = ipc::owned_process_alive_hook();
     let candidates = super::discover_residents(
         root,
         dir,
-        alive.as_ref().map(|f| f as &_),
+        Some(&ipc::is_owned_process_record_alive),
         DiscoveryPurpose::DefaultScope,
     );
     if candidates
@@ -51,7 +50,6 @@ fn collect_unverified_session_candidates(runtime_dir_override: Option<&Path>) ->
         return Vec::new();
     };
     let files = collect_discovery_files_newest_first(&dir, &["session-"]);
-    let alive_checker = ipc::owned_process_alive_hook();
     let self_pid = std::process::id();
     let mut empty_roots = Vec::new();
     let mut unverified_fallback = Vec::new();
@@ -65,9 +63,8 @@ fn collect_unverified_session_candidates(runtime_dir_override: Option<&Path>) ->
         if !record.roots.is_empty() && record.roots_verified {
             continue;
         }
-        if let Some(is_alive) = alive_checker
-            && record.pid != self_pid
-            && !is_alive(
+        if record.pid != self_pid
+            && !ipc::is_owned_process_record_alive(
                 record.pid,
                 record.created_at_ms,
                 record.process_creation_100ns,
@@ -205,8 +202,8 @@ fn collect_session_candidates(
     registration_targets(
         matched,
         || collect_unverified_session_candidates(runtime_dir_override),
-        ipc::host_process(std::process::id()),
-        ipc::host_process,
+        agyrs_win32::win32::host_process_identity(std::process::id()),
+        agyrs_win32::win32::host_process_identity,
     )
 }
 
@@ -330,13 +327,11 @@ pub(crate) fn session_ack_is_live(ack: &SessionAck) -> bool {
     {
         return false;
     }
-    ipc::owned_process_alive_hook().is_none_or(|is_alive| {
-        is_alive(
-            record.pid,
-            record.created_at_ms,
-            record.process_creation_100ns,
-        )
-    })
+    ipc::is_owned_process_record_alive(
+        record.pid,
+        record.created_at_ms,
+        record.process_creation_100ns,
+    )
 }
 
 /// Returns `true` when the IPC runtime directory contains any live eligible server for
@@ -447,7 +442,7 @@ mod tests {
             terminal_peer: |caller, worker| caller == (20, 300) && worker == (10, 100),
         };
         let route = |servers: &[IpcCandidate]| {
-            super::super::implicit_route(servers, Some(&hosts)).and_then(|s| s.pid)
+            super::super::implicit_route(servers, &hosts).and_then(|s| s.pid)
         };
         assert_eq!(route(&[candidate(1)]), Some(1));
         assert_eq!(route(&[candidate(2)]), None);

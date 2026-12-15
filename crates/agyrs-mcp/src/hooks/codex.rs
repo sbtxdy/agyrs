@@ -209,6 +209,33 @@ impl Batch<'_> {
     }
 }
 
+const MAX_PENDING_ROOTS: usize = 4;
+
+async fn notify_patch_roots<F>(
+    groups: &BTreeMap<PathBuf, Group>,
+    notify: impl Fn(PathBuf, Vec<PathBuf>) -> F,
+) where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let mut roots = groups.iter();
+    let mut pending = tokio::task::JoinSet::new();
+    loop {
+        for (root, group) in roots.by_ref().take(MAX_PENDING_ROOTS - pending.len()) {
+            let paths = group
+                .targets
+                .iter()
+                .map(|target| target.target_path.clone())
+                .collect();
+            pending.spawn(notify(root.clone(), paths));
+        }
+        match pending.join_next().await {
+            Some(Ok(())) => {}
+            Some(Err(error)) => eprintln!("[agyrs-hook] cache invalidation failed: {error}"),
+            None => break,
+        }
+    }
+}
+
 async fn patch(event: &Value, session: Option<&str>, phase: &str, invalidate_only: bool) -> Value {
     if event["tool_name"] != "apply_patch"
         || event["tool_target_is_remote"] == true
@@ -240,22 +267,21 @@ async fn patch(event: &Value, session: Option<&str>, phase: &str, invalidate_onl
         Ok(groups) => groups,
         Err(err) => return invalid_patch(phase, &err),
     };
-    for (root, group) in &groups {
-        if stage == PatchStage::Before {
+    if stage == PatchStage::Before {
+        for (root, group) in &groups {
             let dir = resolve_safe_hook_state_dir(Some(root), None);
             for target in &group.targets {
                 if let Err(err) = check_hook_policy(target, dir.as_deref()) {
                     return deny(&err);
                 }
             }
-        } else {
-            let paths: Vec<_> = group
-                .targets
-                .iter()
-                .map(|target| &target.target_path)
-                .collect();
-            crate::ipc::client::notify_external_writes_in_dir(root, &paths, None).await;
         }
+    } else {
+        // A failed or truncated patch can still have written files in several roots.
+        notify_patch_roots(&groups, |root, paths| async move {
+            crate::ipc::client::notify_external_writes(&root, &paths).await;
+        })
+        .await;
     }
     if invalidate_only {
         // A complete redelivery can still use the original pre-edit snapshots.
@@ -426,6 +452,59 @@ pub(crate) async fn run_cli(expected: Option<&str>) -> String {
 mod tests {
     use super::super::tests::HookSandbox;
     use super::*;
+
+    #[tokio::test]
+    async fn patch_invalidation_limits_concurrent_roots_and_waits_for_every_group() {
+        let sandbox = HookSandbox::new("patch-roots");
+        let cwd = canonicalize_best_effort(&sandbox.0);
+        let mut roots = Vec::new();
+        let mut command = String::new();
+        for index in 0..=MAX_PENDING_ROOTS {
+            let root = cwd.join(index.to_string());
+            fs::create_dir(&root).expect("create workspace");
+            roots.push(root);
+            command.push_str(&format!("*** Add File: {index}/file.txt\n"));
+        }
+        let event = json!({"workspacePaths": roots});
+        let groups = groups(&event, &cwd, &command, None).expect("parse patch");
+        assert_eq!(groups.len(), MAX_PENDING_ROOTS + 1);
+        let (started, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+        let (finished, completions) = tokio::sync::mpsc::unbounded_channel();
+        let notifications = notify_patch_roots(&groups, move |root, paths| {
+            assert_eq!(paths, [root.join("file.txt")]);
+            let (release, wait) = tokio::sync::oneshot::channel();
+            started
+                .send((root, release))
+                .expect("report scheduled root");
+            let finished = finished.clone();
+            async move {
+                wait.await.expect("release notification");
+                finished.send(()).expect("record completion");
+            }
+        });
+        let check = async {
+            let mut waiting = BTreeMap::new();
+            for _ in 0..MAX_PENDING_ROOTS {
+                let (root, release) = arrivals.recv().await.expect("first batch");
+                waiting.insert(root, release);
+            }
+            assert!(arrivals.try_recv().is_err());
+            let (_, release) = waiting.pop_last().expect("one pending root");
+            release.send(()).expect("free a slot");
+            let (last, release) = arrivals.recv().await.expect("next root");
+            assert_eq!(&last, groups.last_key_value().expect("last group").0);
+            release.send(()).expect("release last root");
+            for release in waiting.into_values() {
+                release.send(()).expect("release remaining roots");
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(notifications, check);
+        })
+        .await
+        .expect("root notifications must make progress concurrently");
+        assert_eq!(completions.len(), groups.len());
+    }
 
     #[tokio::test]
     async fn missing_patch_body_denies_pre_and_reports_post_without_a_permission_decision() {

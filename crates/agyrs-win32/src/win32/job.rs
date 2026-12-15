@@ -70,6 +70,13 @@ fn create_job_with_limit(flags: u32, strict: bool) -> io::Result<OwnedHandle> {
 }
 
 impl ServerJob {
+    /// Children inherit this outer job at creation, before any per-child setup.
+    /// Its last handle must live until process exit, including for one-shot CLIs.
+    pub fn ensure_attached() -> Result<&'static Self, &'static io::Error> {
+        static OUTER: std::sync::OnceLock<io::Result<ServerJob>> = std::sync::OnceLock::new();
+        OUTER.get_or_init(Self::attach_current_process).as_ref()
+    }
+
     /// Creates an anonymous `KILL_ON_JOB_CLOSE` Job Object and assigns the current process to it.
     pub fn attach_current_process() -> io::Result<Self> {
         let handle = create_job_with_limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, true)?;
@@ -91,6 +98,11 @@ pub struct CommandJob {
 }
 
 impl CommandJob {
+    pub(super) fn kill_on_close() -> io::Result<Self> {
+        let handle = create_job_with_limit(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, true)?;
+        Ok(Self { handle })
+    }
+
     /// Creates an anonymous Job Object with `JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION`.
     pub fn create() -> io::Result<Self> {
         // Best-effort: restricted containers may disallow modifying extended limits while still
@@ -301,6 +313,55 @@ mod tests {
         assert_eq!(job.contains_pid(std::process::id()), Some(false));
         assert_eq!(job.contains_pid(0), Some(false));
         assert_eq!(job.graceful_stop(100).unwrap(), StopOutcome::AlreadyEmpty);
+    }
+
+    #[tokio::test]
+    async fn suspended_child_inherits_outer_job_before_per_child_assignment() {
+        use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+
+        let outer = ServerJob::ensure_attached().expect("attach outer job");
+        let mut child = tokio::process::Command::new(system_exe("cmd.exe"))
+            .args(["/d", "/c", "exit"])
+            .creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED)
+            .kill_on_drop(true)
+            .spawn()
+            .expect("create suspended child");
+        let raw = child.raw_handle().expect("child process handle");
+        let mut inherited = 0;
+        // SAFETY: Both handles and the writable membership flag stay live through this call.
+        let ok = unsafe { IsProcessInJob(raw, outer._handle.as_raw(), &mut inherited) };
+        child.kill().await.expect("reap suspended child");
+        assert_ne!(ok, 0);
+        assert_ne!(inherited, 0);
+    }
+
+    #[tokio::test]
+    async fn managed_child_resumes_with_pipes_and_dies_on_job_close() {
+        use crate::win32::spawn_in_job;
+        use std::process::Stdio;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        let mut command = tokio::process::Command::new(system_exe("cmd.exe"));
+        command
+            .args(["/d", "/q", "/k", "echo ready"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let (mut child, job) = spawn_in_job(&mut command).expect("spawn managed command");
+        let pid = child.id().expect("new child");
+        assert_eq!(job.contains_pid(pid), Some(true));
+        let mut lines = BufReader::new(child.stdout.take().expect("stdout")).lines();
+        let ready = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("primary thread resumed")
+            .expect("read stdout");
+        assert_eq!(ready.as_deref(), Some("ready"));
+        let _stdin = child.stdin.take().expect("keep stdin open until exit");
+        drop(job);
+        tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .expect("closing the job must terminate the child")
+            .expect("wait child");
     }
 
     #[test]

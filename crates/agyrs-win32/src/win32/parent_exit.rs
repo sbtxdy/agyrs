@@ -260,7 +260,7 @@ pub struct ParentExitWatch {
 unsafe impl Send for ParentExitWatch {}
 
 impl ParentExitWatch {
-    fn register(
+    pub(super) fn register(
         process: OwnedHandle,
         on_exit: impl Fn() + Send + Sync + 'static,
     ) -> io::Result<Self> {

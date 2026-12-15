@@ -49,17 +49,36 @@ impl RepoRegistry {
     }
 
     fn release_idle_watchers(&self) {
-        let released = {
+        let (released_watchers, removed_handles) = {
             // An exclusive registry lock closes the race between the last-lease check and
             // another caller acquiring an Arc. Drop OS handles after unlocking the registry.
-            let repos = self.repos.write();
-            repos
-                .values()
-                .filter(|handle| Arc::strong_count(handle) == 1)
-                .filter_map(|handle| handle.take_idle_watcher(self.watcher_idle_timeout))
-                .collect::<Vec<_>>()
+            let mut repos = self.repos.write();
+            let mut released_watchers = Vec::new();
+            let mut removed_handles = Vec::new();
+            let removed_keys: Vec<_> = repos
+                .iter()
+                .filter(|(_, handle)| Arc::strong_count(handle) == 1 && handle.is_root_removed())
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in removed_keys {
+                if let Some(handle) = repos.remove(&key) {
+                    if let Some(watcher) = handle.take_watcher() {
+                        released_watchers.push(watcher);
+                    }
+                    removed_handles.push(handle);
+                }
+            }
+            for handle in repos.values() {
+                if Arc::strong_count(handle) == 1
+                    && let Some(watcher) = handle.take_idle_watcher(self.watcher_idle_timeout)
+                {
+                    released_watchers.push(watcher);
+                }
+            }
+            (released_watchers, removed_handles)
         };
-        drop(released);
+        drop(released_watchers);
+        drop(removed_handles);
     }
 }
 
@@ -103,6 +122,25 @@ mod tests {
                 .clone()
                 .unwrap()
         };
+        let stable_path = root.join("stable.rs");
+        let stable_fp = FileFingerprint::from_path(&stable_path).unwrap();
+        let stable_version = repo
+            .read_state()
+            .files
+            .iter()
+            .find(|f| f.rel_posix == "stable.rs")
+            .unwrap()
+            .version;
+        let reads_before = repo.content_read_count();
+        engine
+            .ast_cache()
+            .put_outline(&stable_path, stable_fp, Arc::clone(&stable), Arc::from([]));
+        assert!(
+            engine
+                .ast_cache()
+                .get_outline(&stable_path, stable_fp)
+                .is_some()
+        );
         let fp = FileFingerprint::from_path(&file).expect("fingerprint");
         engine
             .ast_cache()
@@ -124,6 +162,16 @@ mod tests {
             assert!(Instant::now() < deadline, "idle watcher remained active");
             std::thread::sleep(Duration::from_millis(10));
         }
+        {
+            let suspended = weak.upgrade().expect("registry owns repo");
+            let state = suspended.read_state();
+            assert_eq!(
+                state.files[state.path_to_idx["stable.rs"]].fingerprint,
+                stable_fp
+            );
+            assert_eq!(state.files[state.path_to_idx["alpha.rs"]].fingerprint, fp);
+            assert!(engine.ast_cache().get_outline(&file, fp).is_some());
+        }
         // Identical size and mtime exercise stale-content, trigram and AST caches across the gap.
         fs::write(&file, "fn bravo() {}").expect("replace");
         fs::File::options()
@@ -140,6 +188,22 @@ mod tests {
         let unchanged = &state.files[state.path_to_idx["stable.rs"]];
         assert_eq!(changed.text.as_deref(), Some("fn bravo() {}"));
         assert!(Arc::ptr_eq(&stable, unchanged.text.as_ref().unwrap()));
+        assert_eq!(unchanged.version, stable_version);
+        assert!(
+            engine
+                .ast_cache()
+                .get_outline(&stable_path, stable_fp)
+                .is_some()
+        );
+        if unchanged.stamp != crate::workspace::FileChangeStamp::default()
+            && changed.stamp != crate::workspace::FileChangeStamp::default()
+        {
+            assert_eq!(
+                repo.content_read_count(),
+                reads_before + 1,
+                "only the changed file should be reloaded"
+            );
+        }
         let index = state.trigrams.as_ref().unwrap();
         for (term, expected) in [
             ("alpha", vec![]),
@@ -245,5 +309,32 @@ mod tests {
             "watcher must become active again after root directory is restored"
         );
         assert!(state.path_to_idx.contains_key("alpha.rs"));
+    }
+
+    #[test]
+    fn removed_root_watcher_is_released_without_waiting_for_idle_timeout() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("agyrs-removed-watch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create root");
+        fs::write(root.join("a.rs"), "pub fn a() {}\n").expect("write a.rs");
+
+        let engine = WorkspaceEngine::with_watcher_idle_timeout(
+            DEFAULT_MAX_ENGINE_BYTES,
+            Duration::from_secs(3600),
+        );
+        let repo = engine.get_or_create_repo(&root);
+        repo.sync_if_needed(true);
+        assert!(repo.read_state().watcher_active);
+        repo.dirty.lock().root_removed = true;
+        drop(repo);
+
+        engine.registry.release_idle_watchers();
+        assert!(
+            engine.registry.repos.read().is_empty(),
+            "removed root must be evicted immediately without waiting for idle timeout"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

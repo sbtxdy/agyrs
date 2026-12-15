@@ -5,7 +5,7 @@ pub mod enclosing;
 
 use crate::decode::decode_bytes_for_search;
 use agyrs_core::encoding::{RequestedEncoding, normalize_crlf_cow};
-use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
+use agyrs_core::workspace::{FileChangeStamp, FileFingerprint, RepoHandle, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, NoiseSpan};
 use enclosing::{
     IndexedOutlineSymbol, extract_indexed_symbols_from_source, flatten_outline_symbols,
@@ -41,12 +41,33 @@ fn filter_non_empty_noise(spans: Vec<NoiseSpan>) -> Vec<NoiseSpan> {
     out
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct AstSourceVersion {
+    pub(crate) fingerprint: FileFingerprint,
+    pub(crate) token: u64,
+    pub(crate) stamp: FileChangeStamp,
+}
+
+struct AstSource {
+    text: Arc<str>,
+    version: Option<AstSourceVersion>,
+}
+
+impl AstSource {
+    fn matches(&self, text: &Arc<str>, version: Option<AstSourceVersion>) -> bool {
+        // Tokens order publication, not content. Separate reads of the same version
+        // can share a parse, but equal metadata alone cannot identify a snapshot.
+        let identity = |v: AstSourceVersion| (v.fingerprint, v.stamp);
+        self.version.map(identity) == version.map(identity)
+            && (Arc::ptr_eq(&self.text, text) || self.text == *text)
+    }
+}
+
 /// Per-file lazy AST cache sharing a single disk read & text decode across noise filtering and enclosing symbols.
 pub(crate) struct AstFileEntry {
     init_lock: Mutex<()>,
     workspace_engine: Option<&'static WorkspaceEngine>,
-    fingerprint: OnceLock<Option<FileFingerprint>>,
-    source: OnceLock<Option<Arc<str>>>,
+    source: OnceLock<Option<AstSource>>,
     noise: OnceLock<Arc<[NoiseSpan]>>,
     symbols: OnceLock<Option<Arc<[IndexedOutlineSymbol]>>>,
 }
@@ -56,25 +77,10 @@ impl AstFileEntry {
         Self {
             init_lock: Mutex::new(()),
             workspace_engine,
-            fingerprint: OnceLock::new(),
             source: OnceLock::new(),
             noise: OnceLock::new(),
             symbols: OnceLock::new(),
         }
-    }
-
-    pub(crate) fn seed_source_arc(&self, source: Arc<str>) {
-        let _ = self.source.set(Some(source));
-    }
-
-    pub(crate) fn seed_fingerprint(&self, fp: FileFingerprint) {
-        let _ = self.fingerprint.set(Some(fp));
-    }
-
-    fn resolve_fingerprint(&self, abs_path: &Path) -> Option<FileFingerprint> {
-        *self
-            .fingerprint
-            .get_or_init(|| FileFingerprint::from_path(abs_path))
     }
 
     fn use_persistent_ast_cache(&self, encoding: RequestedEncoding) -> bool {
@@ -87,18 +93,23 @@ impl AstFileEntry {
         abs_path: &Path,
         encoding: RequestedEncoding,
         analyzer: &dyn AstAnalyzer,
-    ) -> Option<&str> {
+    ) -> Option<&AstSource> {
         self.source
             .get_or_init(|| {
                 if !analyzer.is_supported_path(abs_path) {
                     return None;
                 }
+                let token = self.workspace_engine.map(|e| e.ast_cache().read_token());
                 let mut file = std::fs::File::open(abs_path).ok()?;
                 let meta = file.metadata().ok()?;
                 if !meta.is_file() {
                     return None;
                 }
-                let fp = FileFingerprint::from_metadata(&meta);
+                let version = token.map(|token| AstSourceVersion {
+                    fingerprint: FileFingerprint::from_metadata(&meta),
+                    token,
+                    stamp: FileChangeStamp::capture(&file),
+                });
                 let cap = usize::try_from(meta.len())
                     .unwrap_or(0)
                     .min(16 * 1024 * 1024);
@@ -109,10 +120,12 @@ impl AstFileEntry {
                         .ok()
                         .flatten()
                         .map(|cow| Arc::from(cow.as_ref()))?;
-                let _ = self.fingerprint.set(Some(fp));
-                Some(decoded)
+                Some(AstSource {
+                    text: decoded,
+                    version,
+                })
             })
-            .as_deref()
+            .as_ref()
     }
 
     fn load_artifacts(
@@ -128,53 +141,15 @@ impl AstFileEntry {
         {
             return;
         }
+        // Even unseeded lookups need the source revision before reusing a bundle.
+        let source = self.source(abs_path, encoding, analyzer);
         let _guard = self.init_lock.lock();
         let mut need_noise = want_noise && self.noise.get().is_none();
         let mut need_symbols = want_symbols && self.symbols.get().is_none();
         if !need_noise && !need_symbols {
             return;
         }
-        // Fast path: hit persistent `FileAstCache` BEFORE loading or CRLF-normalizing source text.
-        // Only probe `FileFingerprint::from_path` without seeding `self.fingerprint` unless the
-        // cache fully satisfies the request, so fallback disk reads bind `(fp, bytes)` from one handle.
-        if self.use_persistent_ast_cache(encoding)
-            && let Some(engine) = self.workspace_engine
-        {
-            let probe_fp = self
-                .fingerprint
-                .get()
-                .copied()
-                .flatten()
-                .or_else(|| FileFingerprint::from_path(abs_path));
-            if let Some(fp) = probe_fp
-                && let Some(cached) = engine.ast_cache().get_cached_bundle(
-                    abs_path,
-                    fp,
-                    AstBundleRequest {
-                        symbols: need_symbols,
-                        noise_spans: need_noise,
-                        imports: false,
-                    },
-                )
-            {
-                if need_noise && let Some(spans) = cached.noise_spans {
-                    let _ = self.noise.set(spans);
-                    need_noise = false;
-                }
-                if need_symbols && let Some(syms) = cached.symbols.as_deref() {
-                    let _ = self
-                        .symbols
-                        .set(Some(Arc::from(flatten_outline_symbols(syms))));
-                    need_symbols = false;
-                }
-                if !need_noise && !need_symbols {
-                    let _ = self.fingerprint.set(Some(fp));
-                    return;
-                }
-            }
-        }
-
-        let Some(src) = self.source(abs_path, encoding, analyzer) else {
+        let Some(source) = source else {
             if need_noise {
                 let _ = self.noise.set(Arc::from([]));
             }
@@ -183,15 +158,16 @@ impl AstFileEntry {
             }
             return;
         };
+        let src = source.text.as_ref();
 
         if self.use_persistent_ast_cache(encoding)
             && let Some(engine) = self.workspace_engine
-            && let Some(fp) = self.resolve_fingerprint(abs_path)
+            && let Some(version) = source.version
         {
             let norm = normalize_crlf_cow(src);
-            let cached = engine.ast_cache().get_or_compute_bundle(
+            let cached = engine.ast_cache().get_or_compute_bundle_for_read(
                 abs_path,
-                fp,
+                version.fingerprint,
                 &norm,
                 analyzer,
                 AstBundleRequest {
@@ -199,6 +175,7 @@ impl AstFileEntry {
                     noise_spans: need_noise,
                     imports: false,
                 },
+                (version.token, version.stamp),
             );
             if need_noise && let Some(spans) = cached.noise_spans {
                 let _ = self.noise.set(spans);
@@ -277,15 +254,37 @@ impl AstFileEntry {
 
 type AstFileMap = HashMap<(PathBuf, RequestedEncoding), Arc<AstFileEntry>>;
 
-#[derive(Clone, Default)]
 pub struct AstCaches {
-    files: Arc<Mutex<AstFileMap>>,
+    // Keep each scan's selected entries pinned through filtering and the enclosing
+    // postpass, even when another scan in this batch reads a newer version.
+    files: Mutex<AstFileMap>,
+    shared: Option<Arc<Mutex<AstFileMap>>>,
     workspace_engine: Option<&'static WorkspaceEngine>,
+}
+
+impl Default for AstCaches {
+    fn default() -> Self {
+        Self::with_workspace_engine(None)
+    }
+}
+
+impl Clone for AstCaches {
+    fn clone(&self) -> Self {
+        Self {
+            files: Mutex::new(self.files.lock().clone()),
+            shared: self.shared.clone(),
+            workspace_engine: self.workspace_engine,
+        }
+    }
 }
 
 impl AstCaches {
     pub(crate) fn file_cache(&self) -> Option<&agyrs_core::workspace::FileAstCache> {
         self.workspace_engine.map(WorkspaceEngine::ast_cache)
+    }
+
+    pub(crate) fn sync_tracked_path(&self, path: &Path) -> Option<Arc<RepoHandle>> {
+        self.workspace_engine?.sync_tracked_path(path)
     }
 
     #[cfg(test)]
@@ -295,26 +294,71 @@ impl AstCaches {
 
     pub fn with_workspace_engine(workspace_engine: Option<&'static WorkspaceEngine>) -> Self {
         Self {
-            files: Arc::new(Mutex::new(HashMap::new())),
+            files: Mutex::default(),
+            shared: Some(Arc::default()),
             workspace_engine,
         }
     }
 
-    pub(crate) fn seed_source(&self, abs_path: &Path, encoding: RequestedEncoding, source: &str) {
-        self.entry(abs_path, encoding)
-            .seed_source_arc(Arc::from(source));
+    pub(crate) fn isolated(&self) -> Self {
+        Self {
+            files: Mutex::default(),
+            shared: None,
+            workspace_engine: self.workspace_engine,
+        }
     }
 
-    pub(crate) fn seed_arc_and_fingerprint(
+    pub(crate) fn seed_source(&self, abs_path: &Path, encoding: RequestedEncoding, source: &str) {
+        self.seed(abs_path, encoding, Arc::from(source), None);
+    }
+
+    pub(crate) fn seed_snapshot(
         &self,
         abs_path: &Path,
         encoding: RequestedEncoding,
-        fp: FileFingerprint,
+        version: AstSourceVersion,
         source: Arc<str>,
     ) {
-        let entry = self.entry(abs_path, encoding);
-        entry.seed_fingerprint(fp);
-        entry.seed_source_arc(source);
+        self.seed(abs_path, encoding, source, Some(version));
+    }
+
+    fn seed(
+        &self,
+        abs_path: &Path,
+        encoding: RequestedEncoding,
+        text: Arc<str>,
+        version: Option<AstSourceVersion>,
+    ) {
+        let key = (abs_path.to_path_buf(), encoding);
+        let new_entry = || {
+            Arc::new(AstFileEntry {
+                source: OnceLock::from(Some(AstSource {
+                    text: Arc::clone(&text),
+                    version,
+                })),
+                ..AstFileEntry::new(self.workspace_engine)
+            })
+        };
+        // A lazy attempt visits each target once and owns its entries outright.
+        let Some(shared) = &self.shared else {
+            self.files.lock().insert(key, new_entry());
+            return;
+        };
+        let candidate = Arc::clone(shared.lock().entry(key.clone()).or_insert_with(new_entry));
+        // Compare separately allocated text outside the batch lock.
+        let entry = if candidate
+            .source
+            .get()
+            .and_then(Option::as_ref)
+            .is_some_and(|source| source.matches(&text, version))
+        {
+            candidate
+        } else {
+            let fresh = new_entry();
+            shared.lock().insert(key.clone(), Arc::clone(&fresh));
+            fresh
+        };
+        self.files.lock().insert(key, entry);
     }
 
     pub(crate) fn entry(&self, abs_path: &Path, encoding: RequestedEncoding) -> Arc<AstFileEntry> {

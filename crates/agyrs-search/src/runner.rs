@@ -19,9 +19,9 @@ use crate::scan::git::run_git_query;
 use crate::scan::glob::run_glob_query;
 use crate::scan::glob_filter::parse_glob_filter_for_kind;
 use crate::scan::indexed::{
-    IndexedTextSearchParams, SharedIndexedRevs, align_indexed_sub_prefix, effective_repo_seed,
-    eligible_repo_sub_prefix, eligible_repo_sub_prefix_fast, query_requires_cold_scan,
-    try_run_indexed_fuzzy, try_run_indexed_glob, try_run_indexed_text_or_regex,
+    IndexedTextSearchParams, SharedIndexedRevs, effective_repo_seed, eligible_repo_sub_prefix,
+    eligible_repo_sub_prefix_fast, query_requires_cold_scan, try_run_indexed_fuzzy,
+    try_run_indexed_glob, try_run_indexed_text_or_regex,
 };
 use crate::scan::symbol::{run_symbol_search, try_run_indexed_symbol};
 use crate::scan::walk::explicit_path_penetrates_ignored;
@@ -336,37 +336,13 @@ pub(crate) fn execute_indexed_batch(
             || engine.resolve_tracked_root(repo_seed),
             |repo| repo.root().to_path_buf(),
         );
-        let existing_no_symlinks = tracked.as_ref().is_some_and(|r| {
-            let st = r.read_state();
-            st.initialized && !st.has_symlinks
-        });
-        let Some(sub_prefix) =
-            eligible_repo_sub_prefix_fast(&root_key, search_root, existing_no_symlinks)
+        let Some(sub_prefix) = tracked
+            .as_deref()
+            .and_then(|repo| eligible_repo_sub_prefix_fast(repo, search_root))
+            .or_else(|| eligible_repo_sub_prefix(&root_key, search_root))
         else {
             search_root_map.insert(search_root.clone(), None);
             continue;
-        };
-        let sub_prefix = if cfg!(windows) && existing_no_symlinks && !sub_prefix.is_empty() {
-            let aligned = tracked.as_ref().and_then(|r| {
-                let st = r.read_state();
-                if st.initialized && !st.has_symlinks {
-                    align_indexed_sub_prefix(&st, &sub_prefix)
-                } else {
-                    None
-                }
-            });
-            match aligned {
-                Some(exact) => exact,
-                None => match eligible_repo_sub_prefix(&root_key, search_root) {
-                    Some(canon) => canon,
-                    None => {
-                        search_root_map.insert(search_root.clone(), None);
-                        continue;
-                    }
-                },
-            }
-        } else {
-            sub_prefix
         };
         let repo = tracked.unwrap_or_else(|| engine.get_or_create_repo(repo_seed));
         // A concurrently changed repository boundary invalidates the prefix.
@@ -505,15 +481,17 @@ pub(crate) fn execute_indexed_batch(
                         })
                     } else {
                         try_run_indexed_text_or_regex(&params).map(|res| match res {
-                            Ok((search_res, ast_stats)) => finalize_text_or_regex_section(
-                                &query,
-                                header.clone(),
-                                search_res,
-                                ast_stats,
-                                ast_analyzer,
-                                ast_caches,
-                                budget.preview_budget,
-                            ),
+                            Ok((search_res, ast_stats, scan_caches)) => {
+                                finalize_text_or_regex_section(
+                                    &query,
+                                    header.clone(),
+                                    search_res,
+                                    ast_stats,
+                                    ast_analyzer,
+                                    &scan_caches,
+                                    budget.preview_budget,
+                                )
+                            }
                             Err(msg) => ExecutedQuerySection::err(header.clone(), &msg),
                         })
                     }

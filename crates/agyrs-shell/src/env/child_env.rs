@@ -76,6 +76,9 @@ pub const PIPE_DEFAULTS: &[(&str, &str)] = &[
     ("PYTHONUTF8", "1"),
     ("PYTHONIOENCODING", "utf-8"),
     ("PYTHONUNBUFFERED", "1"),
+    ("POWERSHELL_TELEMETRY_OPTOUT", "1"),
+    ("DOTNET_CLI_TELEMETRY_OPTOUT", "1"),
+    ("PIP_DISABLE_PIP_VERSION_CHECK", "1"),
     ("NO_UPDATE_NOTIFIER", "1"),
 ];
 

@@ -620,9 +620,9 @@ fn workspace_confines_unsafe_to_win32_ffi_and_limits_native_modules() {
             }
         } else if CODE_ENGINE_CRATES.contains(&crate_name) {
             for dep in &internal_deps {
-                if WINDOWS_ONLY_CRATES.contains(&dep.as_str()) {
+                if dep != "agyrs-win32" && WINDOWS_ONLY_CRATES.contains(&dep.as_str()) {
                     violations.push(format!(
-                        "{crate_name}/Cargo.toml must not reverse-depend on Windows-only crate `{dep}`"
+                        "{crate_name}/Cargo.toml must use the Win32 base layer directly instead of `{dep}`"
                     ));
                 }
             }

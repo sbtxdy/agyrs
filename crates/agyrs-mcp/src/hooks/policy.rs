@@ -1,5 +1,5 @@
 use super::{ensure_state_dir, write_json_atomic};
-use crate::ipc::{now_unix_ms, owned_process_alive_hook};
+use crate::ipc::{is_owned_process_record_alive, now_unix_ms};
 use agyrs_core::paths::short_path_hash;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -16,8 +16,7 @@ struct Owner {
 
 impl Owner {
     fn is_live(&self) -> bool {
-        owned_process_alive_hook()
-            .is_none_or(|alive| alive(self.pid, self.created_ms, self.creation_100ns))
+        is_owned_process_record_alive(self.pid, self.created_ms, self.creation_100ns)
     }
 }
 

@@ -873,7 +873,7 @@ fn bare_alias() { renamed(); }
     #[cfg(windows)]
     #[test]
     fn scoped_trace_reuses_indexed_revision_and_rejects_a_changed_stamp() {
-        use agyrs_core::workspace::{FileFingerprint, register_file_change_probe};
+        use agyrs_core::workspace::FileFingerprint;
         use std::fs::{File, FileTimes};
         use std::os::windows::fs::FileTimesExt;
         use std::time::UNIX_EPOCH;
@@ -882,16 +882,7 @@ fn bare_alias() { renamed(); }
             return;
         }
 
-        // The library test binary has no native host. Restrict its probe to this fixture.
         const MODIFIED: u64 = 1_610_002_147;
-        register_file_change_probe(|file| {
-            let meta = file.metadata().ok()?;
-            if meta.modified().ok()? != UNIX_EPOCH + Duration::from_secs(MODIFIED) {
-                return None;
-            }
-            let stamp = meta.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
-            Some([1, 1, stamp.as_secs()])
-        });
         let ws = TempDirGuard::new("trace-stamp");
         let root = canonicalize_best_effort(ws.path());
         let key = "src/lib.rs";

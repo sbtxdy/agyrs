@@ -342,7 +342,8 @@ pub(crate) fn attach_definition_previews(
         let source = entry
             .source
             .get()
-            .and_then(Option::as_deref)
+            .and_then(Option::as_ref)
+            .map(|snapshot| snapshot.text.as_ref())
             .filter(|s| used.fits(budget.chars, budget.bytes) && !s.contains('\u{fffd}'))
             .map(agyrs_core::encoding::normalize_crlf_cow);
         let rev = source.as_deref().map(agyrs_core::rev::content_rev);

@@ -156,19 +156,25 @@ pub(crate) fn with_session_for_scope<T>(
     let id = checked_session_id(canon_root, explicit_session_id)?;
     let scope = resolve_scope(canon_root, Some(&id));
     let entry = get_or_open_entry(&scope, || Session::open_for_scope(canon_root, &scope))?;
-    let mut session = entry.lock_synced();
-    session.session.check_workspace(canon_root)?;
-    let _tx_lock = session
-        .session
-        .acquire_tx_lock()
-        .map_err(|e| e.to_string())?;
-    if session.session.persistent {
-        session
+    let result = {
+        let mut session = entry.lock_synced();
+        session.session.check_workspace(canon_root)?;
+        let _tx_lock = session
             .session
-            .sync_persistent_locked()
+            .acquire_tx_lock()
             .map_err(|e| e.to_string())?;
+        if session.session.persistent {
+            session
+                .session
+                .sync_persistent_locked()
+                .map_err(|e| e.to_string())?;
+        }
+        f(&mut session.session)
+    };
+    if result.is_ok() {
+        super::storage::maybe_periodic_sweep_for_scope(&scope);
     }
-    f(&mut session.session)
+    result
 }
 
 fn ready_entry(slot: &Arc<SessionSlot>) -> Option<&Arc<SessionEntry>> {

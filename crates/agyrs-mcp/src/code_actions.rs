@@ -2,7 +2,7 @@ use crate::edit_services::EditServices;
 use crate::lsp_rename::{collect_plan_changed_paths, ops_to_edit_inputs, output_mutated_disk};
 use crate::lsp_tools::{
     LspTargetPos, await_with_cancel, build_allowed_roots, check_inline_chars, deserialize_lsp_args,
-    deserialize_trimmed_opt_string, inline_char_bounds, resolve_lsp_target,
+    deserialize_trimmed_opt_string, inline_char_bounds, resolve_lsp_target, within_lsp_budget,
 };
 use crate::protocol::ToolCallOverrides;
 use agyrs_core::budget::{clamp_tool_output_to_wire_bytes, truncate_with_char_notice};
@@ -189,14 +189,20 @@ impl ActionContext<'_> {
         )
         .map_err(ToolOutput::err)?;
         let source_rev = content_rev(&target.source_text);
+        let total = Duration::from_secs(
+            self.cfg
+                .call_timeout_secs
+                .clamp(1, agyrs_core::limits::MCP_CALL_BUDGET_SEC),
+        );
+        let query = LspManager::global().code_actions(
+            &target.abs_path,
+            (target.pos0, &source_rev),
+            &roots,
+            target.boundary_root,
+            Some(total.min(Duration::from_secs(120))),
+        );
         let candidates = await_with_cancel(
-            LspManager::global().code_actions(
-                &target.abs_path,
-                (target.pos0, &source_rev),
-                &roots,
-                target.boundary_root,
-                Some(Duration::from_secs(self.cfg.call_timeout_secs.clamp(5, 60))),
-            ),
+            within_lsp_budget("code_actions", total, query),
             self.call.cancel.as_ref(),
             "Cancelled while waiting for LSP code actions.",
         )
@@ -244,7 +250,13 @@ impl ActionContext<'_> {
             .apply_request_with_cancel(request, self.cwd, self.cfg, self.analyzer, &self.call)
             .await;
         if output_mutated_disk(&result) {
-            crate::lsp_rename::notify_lsp_after_write(&paths, self.call.cancel.as_ref()).await;
+            crate::lsp_rename::notify_after_write(
+                &paths,
+                Vec::new(),
+                self.call.notify_peer.then_some(self.cwd),
+                self.call.cancel.as_ref(),
+            )
+            .await;
             if self.notify_external {
                 crate::ipc::client::notify_external_writes(self.cwd, &paths).await;
             }

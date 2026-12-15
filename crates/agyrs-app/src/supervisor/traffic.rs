@@ -1,17 +1,14 @@
 //! Host and worker JSON-RPC frame routing, reverse-RPC remapping, and passive drift checks.
 
-use super::control::ReloadOutcome;
 use super::protocol::{
-    compute_tools_digest, ensure_list_changed_capability, inspect_host_frame, jsonrpc_error_frame,
-    prune_queued_request, request_id_to_value,
+    compute_tools_digest, ensure_list_changed_capability, inspect_host_frame, prune_queued_request,
 };
-use super::proxy::{ProxyCtx, ProxyState, reply_reload_waiters};
-use super::reload_flow::DEFER_RECHECK_INTERVAL;
+use super::proxy::{ProxyCtx, ProxyState, ReloadPlan};
+use super::worker::FileStamp;
 use agyrs_core::mcp_proto::RequestIdKey;
 use serde_json::Value;
 use std::io;
 use std::sync::Arc;
-use tokio::io::AsyncWrite;
 use tokio::time::{Duration, Instant};
 
 const MAX_PENDING_HOST_QUEUE: usize = 128;
@@ -20,7 +17,7 @@ const DRIFT_STAT_INTERVAL: Duration = Duration::from_secs(2);
 #[cfg(test)]
 pub(super) const DRIFT_STAT_INTERVAL: Duration = Duration::from_millis(50);
 
-impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
+impl ProxyCtx {
     pub(super) async fn handle_host_bytes(&mut self, bytes: &[u8]) -> io::Result<()> {
         let is_first = std::mem::replace(&mut self.first_host_frame, false);
         let Some(plan) = inspect_host_frame(
@@ -43,9 +40,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
 
         let mut worker_dead = false;
         for raw in plan.immediate_to_active {
-            if !matches!(self.state, ProxyState::Swapping)
-                && self.send_to_active_worker(raw).await.is_err()
-            {
+            if self.swap_in_flight.is_none() && self.send_to_active_worker(raw).await.is_err() {
                 worker_dead = true;
                 break;
             }
@@ -64,7 +59,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
                     self.pending_tools_list_reqs.remove(k);
                 }
                 if !worker_dead
-                    && !matches!(self.state, ProxyState::Swapping)
+                    && self.swap_in_flight.is_none()
                     && self.send_to_active_worker(cancel_json).await.is_err()
                 {
                     worker_dead = true;
@@ -80,62 +75,16 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             if self.state.is_queuing() {
                 if self.pending_host_queue.len() >= MAX_PENDING_HOST_QUEUE {
                     if matches!(self.state, ProxyState::Draining { .. }) {
-                        let prev = std::mem::replace(&mut self.state, ProxyState::Running);
-                        let old_pid = self.active.pid;
-                        let fg = self.in_flight_client_reqs.len() as u64;
-                        let (started_at, expected_sha256, force, waiters) = match prev {
-                            ProxyState::Draining {
-                                started_at,
-                                expected_sha256,
-                                force,
-                                waiters,
-                                ..
-                            } => (Some(started_at), expected_sha256, force, waiters),
-                            _ => (None, None, false, Vec::new()),
-                        };
-                        self.state = ProxyState::ReloadDeferred {
-                            expected_sha256,
-                            force,
-                            next_probe_at: Instant::now() + DEFER_RECHECK_INTERVAL,
-                        };
-                        if self.try_flush_queued_to_active().await {
-                            if let Some(started) = started_at {
-                                reply_reload_waiters(
-                                    waiters,
-                                    ReloadOutcome::deferred(
-                                        old_pid,
-                                        self.last_active_jobs.unwrap_or(0),
-                                        fg,
-                                        started.elapsed().as_millis() as u64,
-                                    ),
-                                );
-                            }
-                            self.send_queued_frame(frame).await?;
-                        } else {
-                            if let Some(started) = started_at {
-                                reply_reload_waiters(
-                                    waiters,
-                                    ReloadOutcome::failed(
-                                        old_pid,
-                                        fg,
-                                        started.elapsed().as_millis() as u64,
-                                        "worker exited unexpectedly while flushing deferred requests",
-                                    ),
-                                );
-                            }
-                            self.state = ProxyState::Running;
-                            self.pending_host_queue.push_back(frame);
-                            self.recover_unexpected_worker_exit().await?;
-                        }
+                        // Flush the full queue and this last frame in order, as on drain expiry.
+                        self.pending_host_queue.push_back(frame);
+                        self.handle_state_deadline().await?;
                     } else {
-                        for k in &frame.req_keys {
-                            let err = jsonrpc_error_frame(
-                                &request_id_to_value(k),
-                                -32000,
-                                "Server busy hot-reloading; retry request.",
-                            );
-                            self.send_to_host(err).await?;
-                        }
+                        self.pending_output.errors(
+                            self.host_wire_format(),
+                            frame.req_keys,
+                            -32000,
+                            "Server busy hot-reloading; retry request.",
+                        )?;
                     }
                 } else {
                     self.pending_host_queue.push_back(frame);
@@ -152,34 +101,52 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             && self.in_flight_client_reqs.is_empty()
             && self.pending_host_queue.is_empty()
         {
-            self.maybe_passive_drift_check().await?;
+            self.maybe_passive_drift_check();
         }
         Ok(())
     }
 
-    async fn maybe_passive_drift_check(&mut self) -> io::Result<()> {
-        if self.last_drift_check.elapsed() < DRIFT_STAT_INTERVAL {
-            return Ok(());
+    fn maybe_passive_drift_check(&mut self) {
+        if self.host_input_closed.is_cancelled()
+            || !self.fingerprints.is_empty()
+            || self.last_drift_check.elapsed() < DRIFT_STAT_INTERVAL
+        {
+            return;
         }
         self.last_drift_check = Instant::now();
-        let Some(disk_stamp) = self.spawner.disk_stamp() else {
-            return Ok(());
-        };
-        if self.active.file_stamp == Some(disk_stamp) {
-            return Ok(());
+        if let Some(stamp) = self.spawner.disk_stamp()
+            && (self.active.sha256.is_none() || self.active.file_stamp != Some(stamp))
+        {
+            self.start_fingerprint(stamp);
         }
+    }
+
+    pub(super) fn start_fingerprint(&mut self, stamp: FileStamp) {
+        let generation = self.active.generation;
         let spawner = Arc::clone(&self.spawner);
-        let disk_sha = tokio::task::spawn_blocking(move || spawner.disk_sha256())
-            .await
-            .ok()
-            .flatten();
-        let Some(new_sha) = disk_sha else {
-            return Ok(());
-        };
-        if self.active.sha256.as_deref() != Some(new_sha.as_str()) {
-            self.initiate_reload(None, false, Vec::new()).await?;
-        } else {
-            self.active.file_stamp = Some(disk_stamp);
+        self.fingerprints
+            .spawn_blocking(move || (generation, stamp, spawner.sha256_at(stamp)));
+    }
+
+    pub(super) async fn handle_fingerprint(
+        &mut self,
+        stamp: FileStamp,
+        digest: String,
+    ) -> io::Result<()> {
+        if self.active.file_stamp == Some(stamp) {
+            self.active.sha256 = Some(digest);
+            if let Some(control) = &self.control {
+                control
+                    .update_worker(self.active.pid, self.active.sha256.clone())
+                    .await;
+            }
+        } else if self.active.sha256.as_deref() == Some(digest.as_str()) {
+            self.active.file_stamp = Some(stamp);
+        } else if matches!(self.state, ProxyState::Running)
+            && !self.host_input_closed.is_cancelled()
+        {
+            self.initiate_reload(ReloadPlan::new(Some(digest), Vec::new()))
+                .await?;
         }
         Ok(())
     }
@@ -190,7 +157,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         }
         let raw_str = String::from_utf8_lossy(bytes).trim().to_string();
         let Ok(mut parsed) = serde_json::from_slice::<Value>(bytes) else {
-            return self.send_to_host(raw_str).await;
+            return self.send_to_host(raw_str);
         };
 
         if let Some(obj) = parsed.as_object()
@@ -214,7 +181,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             self.outbound_worker_reqs
                 .insert(remapped.clone(), (self.active.generation, orig_id));
             obj.insert("id".to_string(), Value::String(remapped));
-            return self.send_to_host(parsed.to_string()).await;
+            return self.send_to_host(parsed.to_string());
         }
 
         let mut rewrote = false;
@@ -234,7 +201,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         }
 
         let outbound_json = if rewrote { parsed.to_string() } else { raw_str };
-        self.send_to_host(outbound_json).await?;
+        self.send_to_host(outbound_json)?;
 
         if self.active.stdin.is_none() {
             return Ok(());
@@ -244,7 +211,7 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             && self.in_flight_client_reqs.is_empty()
             && self.pending_host_queue.is_empty()
         {
-            self.maybe_passive_drift_check().await?;
+            self.maybe_passive_drift_check();
         }
         Ok(())
     }

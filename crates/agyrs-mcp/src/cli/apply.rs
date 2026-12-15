@@ -974,7 +974,9 @@ mod tests {
             (&canon_ro, fp_ro),
             (&canon_ext, fp_ext),
         ] {
-            ast_cache.put_outline_canonical(p, fp, Arc::from("cached"), Arc::from([]));
+            let source = fs::read_to_string(p).expect("read source for the cached outline");
+            ast_cache.put_outline_canonical(p, fp, Arc::from(source), Arc::from([]));
+            assert!(ast_cache.get_outline_canonical(p, fp).is_some());
         }
 
         let cwd_str = ws.to_string_lossy().into_owned();
@@ -1011,7 +1013,8 @@ mod tests {
         // 3. Successful apply bypassing IPC via --read-only-dir + --writable-dir notifies both path and rename_to.
         fs::write(&file_c, "pre_c\n").expect("seed c for fp");
         let fp_c = FileFingerprint::from_path(&canon_c).expect("stat c");
-        ast_cache.put_outline_canonical(&canon_c, fp_c, Arc::from("cached c"), Arc::from([]));
+        ast_cache.put_outline_canonical(&canon_c, fp_c, Arc::from("pre_c\n"), Arc::from([]));
+        assert!(ast_cache.get_outline_canonical(&canon_c, fp_c).is_some());
         fs::remove_file(&file_c).expect("remove seed c");
 
         let ok_res = run_apply_cli_with_services_and_ipc_dir(
@@ -1048,7 +1051,8 @@ mod tests {
 
         // 4. best_effort partial apply (a.txt succeeds, c.txt fails Phase 1) still notifies cache.
         let fp_a_v2 = FileFingerprint::from_path(&canon_a).expect("stat a v2");
-        ast_cache.put_outline_canonical(&canon_a, fp_a_v2, Arc::from("cached a v2"), Arc::from([]));
+        ast_cache.put_outline_canonical(&canon_a, fp_a_v2, Arc::from("alpha_v2\n"), Arc::from([]));
+        assert!(ast_cache.get_outline_canonical(&canon_a, fp_a_v2).is_some());
         let partial_res = run_apply_cli_with_services_and_ipc_dir(
             &vec_s(&["--cwd", &cwd_str, "--read-only-dir", &ro_str]),
             Some(
@@ -1110,7 +1114,7 @@ mod tests {
         let canon_a = canonicalize_best_effort(&file_a);
         let fp_a = FileFingerprint::from_path(&canon_a).expect("stat a");
         let ast_cache = WorkspaceEngine::global().ast_cache();
-        ast_cache.put_outline_canonical(&canon_a, fp_a, Arc::from("cached"), Arc::from([]));
+        ast_cache.put_outline_canonical(&canon_a, fp_a, Arc::from("alpha\n"), Arc::from([]));
 
         let pipe_name = format!(r"\\.\pipe\agyrs-apply-fallback-test-{}", std::process::id());
         let first_pipe = ServerOptions::new()
@@ -1227,7 +1231,7 @@ mod tests {
         ast_cache.put_outline_canonical(
             &canon_a,
             fp_after_no_ipc,
-            Arc::from("cached v2"),
+            Arc::from("alpha_no_ipc\n"),
             Arc::from([]),
         );
 

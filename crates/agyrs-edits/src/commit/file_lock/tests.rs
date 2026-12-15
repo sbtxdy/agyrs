@@ -1,10 +1,7 @@
 use super::*;
 use crate::commit::fs_ops::{create_dir_alias, remove_dir_alias};
 use crate::tests::{TestDir, isolated_plugin_data};
-use crate::{
-    EditServices, FileIdentity, PlatformFsBackend, register_platform_fs_backend, run_apply_edits,
-    run_apply_edits_with_services, run_checkpoint,
-};
+use crate::{EditServices, run_apply_edits, run_apply_edits_with_services, run_checkpoint};
 use agyrs_core::workspace::WorkspaceEngine;
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
 use parking_lot::Mutex;
@@ -65,44 +62,136 @@ async fn wait_for_exclusive_waiter() {
     .expect("exclusive operation did not queue behind the commit");
 }
 
+enum PauseAt {
+    Swap(&'static str),
+    Retry,
+}
+
 struct PausedSwap {
-    pause_on: &'static str,
+    at: PauseAt,
     entered: Mutex<Option<oneshot::Sender<()>>>,
     resume: Mutex<mpsc::Receiver<()>>,
 }
 
-impl PlatformFsBackend for PausedSwap {
-    fn atomic_replace(&self, src: &Path, dst: &Path) -> io::Result<()> {
-        let staged = fs::read_to_string(src)?;
-        if staged == "inject-failure" {
-            return Err(io::Error::other("injected swap failure"));
-        }
-        if staged == self.pause_on
-            && let Some(entered) = self.entered.lock().take()
-        {
-            entered.send(()).expect("signal atomic swap");
-            self.resume
-                .lock()
-                .recv_timeout(WATCHDOG)
-                .expect("resume swap");
-        }
-        fs::rename(src, dst)
-    }
+tokio::task_local! {
+    static PAUSE: Arc<PausedSwap>;
+}
 
-    fn file_identity(&self, _: &Path, _: bool) -> io::Result<FileIdentity> {
-        Err(io::ErrorKind::Unsupported.into())
+// Transfer only this test request's barrier to its blocking worker. The worker still
+// uses the real Windows replacement primitive, including during reverse rollback.
+pub(super) fn with_swap_scope<T>(
+    commit: impl FnOnce(CancellationToken) -> T,
+) -> impl FnOnce(CancellationToken) -> T {
+    let pause = PAUSE.try_with(Arc::clone).ok();
+    move |cancel| match pause {
+        Some(pause) => PAUSE.sync_scope(pause, || commit(cancel)),
+        None => commit(cancel),
     }
 }
 
-fn pause_swap(pause_on: &'static str) -> (oneshot::Receiver<()>, mpsc::Sender<()>) {
+pub(in crate::commit) fn before_swap(src: &Path, retrying: bool) -> io::Result<()> {
+    let Ok(pause) = PAUSE.try_with(Arc::clone) else {
+        return Ok(());
+    };
+    let selected = match pause.at {
+        PauseAt::Swap(text) => fs::read_to_string(src)? == text,
+        PauseAt::Retry => retrying,
+    };
+    if selected && let Some(entered) = pause.entered.lock().take() {
+        entered.send(()).expect("signal atomic swap");
+        pause
+            .resume
+            .lock()
+            .recv_timeout(WATCHDOG)
+            .expect("resume swap");
+    }
+    Ok(())
+}
+
+fn pause_swap(
+    pause_on: &'static str,
+) -> (Arc<PausedSwap>, oneshot::Receiver<()>, mpsc::Sender<()>) {
+    pause_swap_at(PauseAt::Swap(pause_on))
+}
+
+fn pause_swap_at(at: PauseAt) -> (Arc<PausedSwap>, oneshot::Receiver<()>, mpsc::Sender<()>) {
     let (entered, ready) = oneshot::channel();
     let (release, resume) = mpsc::channel();
-    register_platform_fs_backend(PausedSwap {
-        pause_on,
+    let pause = Arc::new(PausedSwap {
+        at,
         entered: Mutex::new(Some(entered)),
         resume: Mutex::new(resume),
     });
-    (ready, release)
+    (pause, ready, release)
+}
+
+#[test]
+fn shared_lock_rejects_missing_or_relative_local_app_data() {
+    for value in [
+        None,
+        Some("".into()),
+        Some("local".into()),
+        Some(r"C:local".into()),
+    ] {
+        let err = shared_lock_dir(value).expect_err("no private lock fallback");
+        assert!(matches!(err, LockAcquireError::Failed(msg) if msg.contains("LOCALAPPDATA")));
+    }
+}
+
+#[test]
+fn shared_lock_contends_across_hosts_with_distinct_temp_and_plugin_data() {
+    use std::env;
+    use std::process::Command;
+
+    const PEER_TARGET: &str = "AGYRS_TEST_PEER_LOCK_TARGET";
+    if let Some(target) = env::var_os(PEER_TARGET) {
+        let err = acquire_for_paths_with_timeout(&[Path::new(&target)], Duration::from_millis(60))
+            .expect_err("the other host still holds this entry");
+        assert!(err.contains("Timed out"), "{err}");
+        return;
+    }
+    if !isolated_plugin_data::in_child() {
+        return;
+    }
+    let dir = TestDir::new("shared-host-lock");
+    let root = canonicalize_target_path(dir.path());
+    let target = root.join("shared.txt");
+    let guard = acquire_for_paths_with_timeout(&[&target], Duration::from_secs(1)).expect("lock");
+    let slot = slot_for_entry(&target);
+    let local = PathBuf::from(env::var_os("LOCALAPPDATA").expect("isolated local root"));
+    let slot_path = local
+        .join("agyrs-shared")
+        .join("locks")
+        .join(format!("slot-{slot:02x}.lock"));
+    assert!(slot_path.is_file());
+    assert!(
+        fs::remove_file(&slot_path).is_err(),
+        "held slot must keep its identity"
+    );
+    // The lock must also survive publication of a previously absent entry.
+    fs::write(&target, "published").expect("publish file");
+    let temp = root.join("peer-temp");
+    let data = root.join("peer-data");
+    fs::create_dir(&temp).expect("peer temp");
+    fs::create_dir(&data).expect("peer data");
+    let peer = Command::new(env::current_exe().expect("test binary"))
+        .args(["--exact", std::thread::current().name().expect("test name")])
+        .env(PEER_TARGET, root.join("SHARED.TXT"))
+        .env("AGYRS_PLUGIN_DATA", &data)
+        .env("PLUGIN_DATA", &data)
+        .env("TEMP", &temp)
+        .env("TMP", &temp)
+        .env("TMPDIR", &temp)
+        .output()
+        .expect("run peer");
+    let stdout = String::from_utf8_lossy(&peer.stdout);
+    assert!(
+        peer.status.success() && stdout.contains("1 passed"),
+        "{stdout} {}",
+        String::from_utf8_lossy(&peer.stderr)
+    );
+    drop(guard);
+    acquire_for_paths_with_timeout(&[&target], Duration::ZERO).expect("released by owner");
 }
 
 #[test]
@@ -172,10 +261,11 @@ async fn distinct_commit_finishes_during_hot_swap_and_checkpoint_sees_journal_or
         .expect("age seed");
     fs::write(&other, "seed").expect("seed other file");
 
-    let (ready, release) = pause_swap("winner");
+    let (pause, ready, release) = pause_swap("winner");
     let first_root = root.to_owned();
-    let first =
-        tokio::spawn(async move { apply(&first_root, [edit("src/a.txt", "winner")]).await });
+    let first = tokio::spawn(PAUSE.scope(pause, async move {
+        apply(&first_root, [edit("src/a.txt", "winner")]).await
+    }));
     timeout(WATCHDOG, ready)
         .await
         .expect("reach swap")
@@ -310,19 +400,25 @@ async fn failed_batch_keeps_all_slots_until_reverse_rollback_finishes() {
     for name in ["a.txt", "b.txt", "c.txt"] {
         fs::write(root.join(name), "seed").expect("seed file");
     }
-    let (ready, release) = pause_swap("seed");
+    let denied = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(root.join("b.txt"))
+        .expect("allow planning reads while blocking replacement");
+    let (pause, ready, release) = pause_swap("seed");
     let batch_root = root.clone();
-    let failing = tokio::spawn(async move {
+    let failing = tokio::spawn(PAUSE.scope(pause, async move {
         apply(
             &batch_root,
-            [edit("a.txt", "partial"), edit("b.txt", "inject-failure")],
+            [edit("a.txt", "partial"), edit("b.txt", "blocked")],
         )
         .await
-    });
+    }));
     timeout(WATCHDOG, ready)
         .await
         .expect("reach reverse rollback")
         .expect("rollback swap");
+    drop(denied);
     assert_eq!(
         fs::read(root.join("a.txt")).expect("before restore"),
         b"partial"
@@ -348,7 +444,7 @@ async fn failed_batch_keeps_all_slots_until_reverse_rollback_finishes() {
         .expect("rollback completion")
         .expect("join failed batch");
     assert!(
-        failed.is_error && failed.text.contains("injected swap failure"),
+        failed.is_error && failed.text.contains("agyrs file-locks"),
         "{}",
         failed.text
     );
@@ -363,6 +459,155 @@ async fn failed_batch_keeps_all_slots_until_reverse_rollback_finishes() {
     for name in ["a.txt", "b.txt", "c.txt"] {
         assert_eq!(fs::read(root.join(name)).expect("restored"), b"seed");
     }
+}
+
+#[tokio::test]
+async fn sharing_retry_rechecks_replace_delete_and_both_rename_endpoints() {
+    use agyrs_core::workspace::FileFingerprint;
+    use std::io::Write;
+    use std::sync::OnceLock;
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let rename = json!({"path":"src.txt", "rename_to":"dst.txt", "overwrite":true});
+    for (operation, blocked) in [
+        (edit("src.txt", "ours"), "src.txt"),
+        (json!({"path":"src.txt", "delete":true}), "src.txt"),
+        (json!({"path":"src.txt", "rename_to":"Src.txt"}), "src.txt"),
+        (rename.clone(), "src.txt"),
+        (rename, "dst.txt"),
+    ] {
+        let dir = TestDir::new("retry-cas");
+        let root = dir.path();
+        let original = [
+            ("a.txt", "restore"),
+            ("src.txt", "seed"),
+            ("dst.txt", "dest"),
+        ];
+        for (name, text) in original {
+            fs::write(root.join(name), text).expect("seed");
+        }
+        let path = root.join(blocked);
+        let mut writer = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(1 | 2)
+            .open(&path)
+            .expect("share reads and writes but deny deletion");
+        let mtime = writer
+            .metadata()
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        let (pause, ready, release) = pause_swap_at(PauseAt::Retry);
+        let mut pending = Box::pin(PAUSE.scope(
+            pause,
+            run_apply_edits(
+                json!({"edits":[{"path":"a.txt", "delete":true}, operation]}),
+                root,
+                ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
+            ),
+        ));
+        tokio::select! {
+            out = &mut pending => panic!("expected a sharing retry on {blocked}: {}", out.text),
+            entered = timeout(WATCHDOG, ready) => entered.expect("reach retry").expect("retry barrier"),
+        }
+        assert!(
+            !root.join("a.txt").exists(),
+            "earlier delete must have committed"
+        );
+        let fp = FileFingerprint::from_path(&path).expect("pre-retry fingerprint");
+        let source = fs::read_to_string(&path).expect("pre-retry source");
+        let cache = engine.ast_cache();
+        cache.put_outline(&path, fp, Arc::from(source.as_str()), Arc::from([]));
+        let hit = cache.get_outline(&path, fp).expect("warm the blocked path");
+        assert_eq!(hit.source_text.as_ref(), source);
+        assert!(engine.ast_cache().approx_bytes() > 0);
+        writer.write_all(b"peer").expect("same-size external write");
+        writer.set_modified(mtime).expect("restore timestamp");
+        drop(writer);
+        release.send(()).expect("resume after writer closed");
+
+        let out = timeout(WATCHDOG, pending).await.expect("finish rollback");
+        assert!(
+            out.is_error && out.text.contains(&format!("{blocked} changed on disk")),
+            "{}",
+            out.text
+        );
+        assert!(!out.text.contains("agyrs file-locks"), "{}", out.text);
+        let state = out.structured_content.expect("rollback state");
+        assert_eq!(state["rollback"], "completed");
+        assert_eq!(state["effects"], "none");
+        assert!(cache.get_outline(&path, fp).is_none(), "evict {blocked}");
+        assert_eq!(engine.ast_cache().approx_bytes(), 0, "stale CAS path");
+        for (name, text) in original {
+            let expected = if name == blocked { "peer" } else { text };
+            assert_eq!(
+                fs::read_to_string(root.join(name)).expect("retained file"),
+                expected,
+                "{name}"
+            );
+        }
+        assert_eq!(
+            fs::read_dir(root).expect("no leftover siblings").count(),
+            original.len()
+        );
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_sharing_retry_still_restores_earlier_steps() {
+    let dir = TestDir::new("cancel-locked-delete");
+    let first = dir.path().join("a.txt");
+    let second = dir.path().join("b.txt");
+    fs::write(&first, "first").expect("seed first");
+    fs::write(&second, "locked").expect("seed second");
+    let _reader = OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&second)
+        .expect("block second rename");
+    let cancel = CancellationToken::new();
+    let (pause, ready, release) = pause_swap("locked");
+    let mut edit = Box::pin(PAUSE.scope(
+        pause,
+        run_apply_edits_with_services(
+            json!({"edits":[{"path":"a.txt", "delete":true}, {"path":"b.txt", "delete":true}]}),
+            dir.path(),
+            ToolRuntimeConfig::default(),
+            None,
+            EditServices {
+                cancel: Some(&cancel),
+                ..Default::default()
+            },
+        ),
+    ));
+    tokio::select! {
+        out = &mut edit => panic!("expected a paused rename: {}", out.text),
+        entered = timeout(WATCHDOG, ready) => entered.expect("reach rename").expect("second rename"),
+    }
+    assert!(!first.exists());
+    cancel.cancel();
+    release.send(()).expect("finish blocked rename");
+    let out = timeout(WATCHDOG, edit)
+        .await
+        .expect("rollback earlier delete");
+    assert!(
+        out.is_error && out.text.contains("cancelled"),
+        "{}",
+        out.text
+    );
+    let state = out.structured_content.expect("rollback receipt");
+    assert_eq!(state["effects"], "none");
+    assert_eq!(state["rollback"], "completed");
+    assert_eq!(fs::read(&first).expect("restored first"), b"first");
+    assert_eq!(fs::read(&second).expect("retained second"), b"locked");
+    assert_eq!(
+        fs::read_dir(dir.path())
+            .expect("no leftover backups")
+            .count(),
+        2
+    );
 }
 
 #[tokio::test]
@@ -491,8 +736,8 @@ fn queued_commit_cancellation_releases_slots_before_worker_is_available() {
                 },
             ))
         };
-        let (ready, release) = pause_swap("winner");
-        let mut first = start("a.txt", "winner");
+        let (pause, ready, release) = pause_swap("winner");
+        let mut first = Box::pin(PAUSE.scope(pause, start("a.txt", "winner")));
         tokio::select! {
             out = &mut first => panic!("expected paused swap: {}", out.text),
             entered = timeout(WATCHDOG, ready) => entered.expect("reach swap").expect("first swap"),

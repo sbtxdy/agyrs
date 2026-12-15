@@ -271,7 +271,9 @@ async fn trace_semantic_augments_static_with_both_call_hierarchy_methods() {
     let script = fixture.0.join("hierarchy.mjs");
     fs::write(&script, r#"
 let buffer = Buffer.alloc(0);
-const item = (uri,line,character) => ({uri,selectionRange:{start:{line,character}},data:42});
+const item = (uri,line,character) => ({uri,selectionRange:{
+    start:{line,character:character-1}, end:{line,character:character+2}
+},data:42});
 process.stdin.on('data', chunk => {
     buffer = Buffer.concat([buffer,chunk]);
     for (;;) {

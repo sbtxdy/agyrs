@@ -859,6 +859,11 @@ async fn dropped_inline_verify_rollback_still_notifies_workspace_engine_cache() 
     engine
         .ast_cache()
         .put_outline_canonical(&file, orig_fp, Arc::from(orig_src), Arc::from([]));
+    let original = engine
+        .ast_cache()
+        .get_outline_canonical(&file, orig_fp)
+        .expect("original outline");
+    assert_eq!(original.source_text.as_ref(), orig_src);
 
     let (failing_tx, failing_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -907,6 +912,11 @@ async fn dropped_inline_verify_rollback_still_notifies_workspace_engine_cache() 
         Arc::from(edited_src),
         Arc::from([]),
     );
+    let edited = engine
+        .ast_cache()
+        .get_outline_canonical(&file, edited_fp)
+        .expect("outline before detached rollback");
+    assert_eq!(edited.source_text.as_ref(), edited_src);
     let diff_key = "dropped-verify-rollback-cache-k".to_string();
     engine.put_diff_cache(diff_key.clone(), "stale-diff".to_string());
     {

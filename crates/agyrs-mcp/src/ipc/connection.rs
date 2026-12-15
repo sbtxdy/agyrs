@@ -200,7 +200,7 @@ async fn invalidate_paths_frame(frame: &Map<String, Value>, shutdown: &Cancellat
     };
     let cwd = cwd.to_owned();
     let raw = raw.clone();
-    run_invalidation(shutdown, Duration::from_secs(3), move || {
+    let refresh = move || {
         let paths = super::extract_validated_invalidate_paths(&cwd, &raw)?;
         let engine = agyrs_core::workspace::WorkspaceEngine::global();
         if paths.iter().all(|path| path.is_dir()) {
@@ -210,38 +210,55 @@ async fn invalidate_paths_frame(frame: &Map<String, Value>, shutdown: &Cancellat
             engine.invalidate_paths(&paths);
         }
         Ok(paths)
-    })
+    };
+    run_invalidation(
+        shutdown,
+        Duration::from_secs(3),
+        refresh,
+        |paths| async move {
+            agyrs_lsp::LspManager::global()
+                .notify_paths_changed(&paths)
+                .await;
+        },
+    )
     .await
 }
 
-async fn run_invalidation(
+async fn run_invalidation<F>(
     shutdown: &CancellationToken,
     budget: Duration,
     refresh: impl FnOnce() -> Result<Vec<PathBuf>, &'static str> + Send + 'static,
-) -> Value {
+    flush: impl FnOnce(Vec<PathBuf>) -> F + Send + 'static,
+) -> Value
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     if shutdown.is_cancelled() {
         return protocol_error("Server shutting down");
     }
-    let mut worker = tokio::task::spawn_blocking(refresh);
-    let invalidation = async {
-        let paths = (&mut worker).await.map_err(|_| "Cache refresh failed")??;
-        agyrs_lsp::LspManager::global()
-            .notify_paths_changed(&paths)
-            .await;
+    let worker = tokio::task::spawn_blocking(refresh);
+    let abort = worker.abort_handle();
+    let mut invalidation = Box::pin(async move {
+        let paths = worker.await.map_err(|_| "Cache refresh failed")??;
+        flush(paths).await;
         Ok::<_, &'static str>(())
-    };
+    });
     tokio::select! {
         biased;
         () = shutdown.cancelled() => {
-            worker.abort();
+            abort.abort();
             protocol_error("Server shutting down")
         }
-        result = timeout(budget, invalidation) => match result {
+        result = timeout(budget, &mut invalidation) => match result {
             Ok(Ok(())) => json!({"v":IPC_PROTOCOL_VERSION,"ok":true}),
             Ok(Err(error)) => protocol_error(error),
             Err(_) => {
-                // A blocking syscall already in progress may finish after this IPC call.
-                worker.abort();
+                // The deadline bounds the ACK. Resume the same future so a late cache refresh
+                // still reaches the LSP and a partially delivered batch is never replayed.
+                let shutdown = shutdown.clone();
+                tokio::spawn(async move {
+                    let _ = shutdown.run_until_cancelled(invalidation).await;
+                });
                 protocol_error("Cache or LSP invalidation timed out")
             }
         },
@@ -547,16 +564,20 @@ mod tests {
             let worker_shutdown = shutdown.clone();
             let (started, worker_started) = tokio::sync::oneshot::channel();
             let (release, gate) = std::sync::mpsc::channel();
+            let (flushed, delivered) = tokio::sync::oneshot::channel();
             let budget = if cancel {
                 Duration::from_secs(5)
             } else {
                 Duration::from_millis(200)
             };
             let call = tokio::spawn(async move {
-                run_invalidation(&worker_shutdown, budget, move || {
+                let refresh = move || {
                     let _ = started.send(());
                     let _ = gate.recv_timeout(Duration::from_secs(3));
-                    Ok(Vec::new())
+                    Ok(vec![PathBuf::from("changed.rs")])
+                };
+                run_invalidation(&worker_shutdown, budget, refresh, move |paths| async move {
+                    let _ = flushed.send(paths);
                 })
                 .await
             });
@@ -575,8 +596,52 @@ mod tests {
                 "Cache or LSP invalidation timed out"
             };
             assert_eq!(reply, protocol_error(expected));
+            let sent = timeout(Duration::from_secs(2), delivered)
+                .await
+                .expect("late refresh resolved");
+            if cancel {
+                assert!(sent.is_err(), "shutdown cancels delivery");
+            } else {
+                assert_eq!(sent.expect("late flush"), [PathBuf::from("changed.rs")]);
+            }
         }
     }
+
+    #[tokio::test]
+    async fn invalidation_timeout_resumes_an_in_progress_flush() {
+        let shutdown = CancellationToken::new();
+        let (started, flushing) = tokio::sync::oneshot::channel();
+        let (release, gate) = tokio::sync::oneshot::channel();
+        let (finished, delivered) = tokio::sync::oneshot::channel();
+        let call = run_invalidation(
+            &shutdown,
+            Duration::from_millis(100),
+            || Ok(vec![PathBuf::from("first.rs"), PathBuf::from("second.rs")]),
+            move |paths| async move {
+                started.send(paths[0].clone()).expect("first notification");
+                gate.await.expect("release flush");
+                finished
+                    .send(paths[1].clone())
+                    .expect("second notification");
+            },
+        );
+        let reply = timeout(Duration::from_secs(3), call)
+            .await
+            .expect("bounded ACK");
+        assert_eq!(reply, protocol_error("Cache or LSP invalidation timed out"));
+        let first = timeout(Duration::from_secs(2), flushing)
+            .await
+            .expect("flush started")
+            .expect("first notification");
+        assert_eq!(first, PathBuf::from("first.rs"));
+        release.send(()).expect("flush still active");
+        let last = timeout(Duration::from_secs(2), delivered)
+            .await
+            .expect("flush completed")
+            .expect("delivered");
+        assert_eq!(last, PathBuf::from("second.rs"));
+    }
+
     #[tokio::test]
     async fn oversized_open_frame_returns_protocol_error_without_fallback() {
         use tokio::io::{AsyncReadExt, BufReader};

@@ -278,7 +278,11 @@ fn rust_test_source(root: &Path, rel: &str, repo: Option<&RepoHandle>) -> Option
         let state = repo.read_state();
         let file = &state.files[*state.path_to_idx.get(rel)?];
         // The index tries GB18030 before lossy UTF-8, unlike read_bounded_text.
-        if !state.has_healthy_catalog() || file.decode_kind == IndexedDecodeKind::NonUtf8Auto {
+        if !state.initialized
+            || state.catalog_truncated
+            || state.has_symlinks_in_scope(rel)
+            || file.decode_kind == IndexedDecodeKind::NonUtf8Auto
+        {
             return None;
         }
         Some((file.text.clone()?, file.fingerprint))

@@ -1,6 +1,6 @@
-//! Windows filesystem helpers, platform FS backend hooks, and path safety guards.
+//! Windows filesystem helpers and path safety guards.
 
-use crate::lock_diagnostics::LockConflicts;
+use crate::lock_diagnostics::{LockConflicts, is_lock_conflict};
 use crate::types::{CasMetadata, MAX_EDIT_FILE_BYTES};
 use agyrs_core::encoding::{
     OpenRegularOutcome, is_likely_binary_text_buffer, open_regular_file_nonblocking,
@@ -11,6 +11,7 @@ use agyrs_core::paths::{
     validate_existing_dir,
 };
 use agyrs_core::workspace::FileChangeStamp;
+use agyrs_win32::win32;
 use parking_lot::{Mutex, RwLock};
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -18,9 +19,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
-/// Cross-platform volume-scoped file identity and hardlink count.
+/// Volume-scoped file identity and hardlink count.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
     pub device_id: u64,
@@ -28,28 +30,14 @@ pub struct FileIdentity {
     pub n_links: u32,
 }
 
-/// Optional platform-native filesystem hooks injected by the host binary (e.g. Win32
-/// `FileRenameInfoEx` POSIX replacement and `GetFileInformationByHandle` identity) so
-/// `agyrs-edits` remains completely free of platform FFI dependencies.
-pub trait PlatformFsBackend: Send + Sync + 'static {
-    fn atomic_replace(&self, src: &Path, dst: &Path) -> io::Result<()>;
-    fn file_identity(&self, path: &Path, follow_symlinks: bool) -> io::Result<FileIdentity>;
-}
-
-static PLATFORM_FS: OnceLock<Box<dyn PlatformFsBackend>> = OnceLock::new();
-
-/// Registers the process-wide platform filesystem backend (idempotent; first registration wins).
-pub fn register_platform_fs_backend<B: PlatformFsBackend>(backend: B) {
-    let _ = PLATFORM_FS.set(Box::new(backend));
-}
-
-/// Queries volume-scoped file identity and hardlink count via the registered Windows `PlatformFsBackend`.
+/// Queries the Windows file ID and link count without requiring data access.
 pub fn query_file_identity(path: &Path, follow_symlinks: bool) -> io::Result<Option<FileIdentity>> {
-    if let Some(backend) = PLATFORM_FS.get() {
-        return backend.file_identity(path, follow_symlinks).map(Some);
-    }
-    let _ = (path, follow_symlinks);
-    Ok(None)
+    let id = win32::file_identity_and_links(path, follow_symlinks)?;
+    Ok(Some(FileIdentity {
+        device_id: u64::from(id.volume_serial),
+        file_id: id.file_index,
+        n_links: id.n_links,
+    }))
 }
 
 pub const ENV_READ_ONLY_DIRS: &str = "AGYRS_READ_ONLY_DIRS";
@@ -200,8 +188,8 @@ pub(crate) fn find_matching_read_only_dir<'a>(
     None
 }
 
-const WINDOWS_SHARING_RETRY_ATTEMPTS: usize = 5;
-const WINDOWS_SHARING_RETRY_BASE_MS: u64 = 5;
+const WINDOWS_SHARING_RETRY_BUDGET: Duration = Duration::from_millis(500);
+const WINDOWS_SHARING_MAX_BACKOFF: Duration = Duration::from_millis(40);
 
 #[derive(Debug)]
 pub(crate) enum CappedReadError {
@@ -263,40 +251,63 @@ pub(crate) fn format_capped_read_error(
     }
 }
 
-fn is_transient_windows_sharing_error(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::PermissionDenied || matches!(err.raw_os_error(), Some(5 | 32 | 33))
+pub(super) fn check_cancelled(cancel: Option<&CancellationToken>) -> io::Result<()> {
+    if cancel.is_some_and(CancellationToken::is_cancelled) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Edit cancelled while waiting for Windows file access",
+        ));
+    }
+    Ok(())
 }
 
-fn retry_windows_sharing_until<T, F, S>(mut op: F, mut should_abort: S) -> io::Result<T>
+/// Bound the entire retry window, including time spent in failed system calls. Keep
+/// individual sleeps short so a cancelled request can promptly release its locks.
+fn retry_windows_sharing_until<T, F, S>(
+    cancel: Option<&CancellationToken>,
+    mut op: F,
+    mut should_abort: S,
+) -> io::Result<T>
 where
     F: FnMut() -> io::Result<T>,
     S: FnMut(&io::Error) -> bool,
 {
-    let mut attempt = 0usize;
+    let start = Instant::now();
+    let mut backoff = Duration::from_millis(5);
     loop {
-        match op() {
-            Ok(val) => return Ok(val),
-            Err(err)
-                if attempt + 1 < WINDOWS_SHARING_RETRY_ATTEMPTS
-                    && is_transient_windows_sharing_error(&err)
-                    && !should_abort(&err) =>
-            {
-                let wait_ms = WINDOWS_SHARING_RETRY_BASE_MS.saturating_mul(1u64 << attempt);
-                std::thread::sleep(std::time::Duration::from_millis(wait_ms));
-                attempt += 1;
-            }
-            Err(err) => return Err(err),
+        check_cancelled(cancel)?;
+        let err = match op() {
+            Ok(value) => return Ok(value),
+            Err(err) => err,
+        };
+        if !(is_lock_conflict(&err) || err.kind() == io::ErrorKind::PermissionDenied)
+            || should_abort(&err)
+        {
+            return Err(err);
         }
+        check_cancelled(cancel)?;
+        let remaining = WINDOWS_SHARING_RETRY_BUDGET.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(err);
+        }
+        std::thread::sleep(backoff.min(remaining));
+        backoff = (backoff * 2).min(WINDOWS_SHARING_MAX_BACKOFF);
     }
 }
 
-/// Retries a synchronous filesystem operation on transient Windows sharing/AV locks with
-/// bounded exponential backoff (`5ms -> 10ms -> 20ms -> 40ms` across 5 attempts / 4 sleeps, max 75ms total).
+pub(super) fn retry_windows_sharing_cancellable<T>(
+    cancel: Option<&CancellationToken>,
+    op: impl FnMut() -> io::Result<T>,
+) -> io::Result<T> {
+    retry_windows_sharing_until(cancel, op, |_| false)
+}
+
+/// Journal and recovery operations must finish even if the initiating request was cancelled.
 pub(crate) fn retry_windows_sharing<T, F>(op: F) -> io::Result<T>
 where
     F: FnMut() -> io::Result<T>,
 {
-    retry_windows_sharing_until(op, |_| false)
+    retry_windows_sharing_cancellable(None, op)
 }
 
 fn is_readonly_target_file(path: &Path) -> bool {
@@ -309,15 +320,30 @@ fn should_abort_readonly_rename_err(err: &io::Error, to: &Path) -> bool {
 }
 
 pub(crate) fn rename_with_retry(from: &Path, to: &Path) -> io::Result<()> {
+    rename_with_retry_checked(from, to, None, |_| Ok(()))
+}
+
+pub(super) fn rename_with_retry_checked(
+    from: &Path,
+    to: &Path,
+    cancel: Option<&CancellationToken>,
+    check: impl Fn(bool) -> io::Result<()>,
+) -> io::Result<()> {
     let from_io = to_windows_io_path(from);
     let to_io = to_windows_io_path(to);
+    let mut attempted = false;
     retry_windows_sharing_until(
+        cancel,
         || {
-            if let Some(backend) = PLATFORM_FS.get() {
-                backend.atomic_replace(from_io.as_ref(), to_io.as_ref())
-            } else {
-                fs::rename(from_io.as_ref(), to_io.as_ref())
+            // A sharing error from the check itself also consumes an attempt.
+            let retrying = std::mem::replace(&mut attempted, true);
+            #[cfg(test)]
+            super::file_lock::tests::before_swap(from_io.as_ref(), retrying)?;
+            check(retrying)?;
+            if retrying {
+                check_cancelled(cancel)?;
             }
+            win32::replace_file_posix(from_io.as_ref(), to_io.as_ref())
         },
         |err| should_abort_readonly_rename_err(err, to_io.as_ref()),
     )
@@ -330,44 +356,68 @@ pub(crate) fn read_file_bytes_capped(
     path: &Path,
     max_bytes: u64,
 ) -> Result<(Vec<u8>, fs::Metadata), CappedReadError> {
-    read_file_bytes_capped_with(path, max_bytes, |_, meta| meta)
+    read_file_bytes_capped_with(path, max_bytes, None, |_, meta| meta)
 }
 
-pub(crate) fn read_file_for_plan(path: &Path) -> Result<(Vec<u8>, CasMetadata), CappedReadError> {
-    read_file_bytes_capped_with(path, MAX_EDIT_FILE_BYTES, |file, meta| {
+pub(crate) fn read_file_for_plan(
+    path: &Path,
+    cancel: Option<&CancellationToken>,
+) -> Result<(Vec<u8>, CasMetadata), CappedReadError> {
+    read_file_bytes_capped_with(path, MAX_EDIT_FILE_BYTES, cancel, |file, meta| {
         CasMetadata::from_fs(&meta, FileChangeStamp::capture(file))
     })
+}
+
+pub(super) fn read_file_bytes_capped_once(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, CappedReadError> {
+    let io_path = to_windows_io_path(path);
+    let opened = open_regular_file_nonblocking(io_path.as_ref());
+    read_opened_file_capped(io_path.as_ref(), opened, max_bytes, |_, _| ()).map(|(bytes, ())| bytes)
 }
 
 fn read_file_bytes_capped_with<T>(
     path: &Path,
     max_bytes: u64,
+    cancel: Option<&CancellationToken>,
     snapshot: impl FnOnce(&fs::File, fs::Metadata) -> T,
 ) -> Result<(Vec<u8>, T), CappedReadError> {
     let io_path = to_windows_io_path(path);
-    let (mut file, meta) =
-        match retry_windows_sharing(|| open_regular_file_nonblocking(io_path.as_ref())) {
-            Ok(OpenRegularOutcome::File(f, m)) => (f, m),
-            Ok(OpenRegularOutcome::NotRegularFile) => {
-                if fs::metadata(io_path.as_ref()).is_ok_and(|m| m.is_dir()) {
-                    return Err(CappedReadError::IsDir);
-                }
-                return Err(CappedReadError::Io(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "target path is not a regular file",
-                )));
+    let opened = retry_windows_sharing_cancellable(cancel, || {
+        open_regular_file_nonblocking(io_path.as_ref())
+    });
+    read_opened_file_capped(io_path.as_ref(), opened, max_bytes, snapshot)
+}
+
+fn read_opened_file_capped<T>(
+    io_path: &Path,
+    opened: io::Result<OpenRegularOutcome>,
+    max_bytes: u64,
+    snapshot: impl FnOnce(&fs::File, fs::Metadata) -> T,
+) -> Result<(Vec<u8>, T), CappedReadError> {
+    let (mut file, meta) = match opened {
+        Ok(OpenRegularOutcome::File(f, m)) => (f, m),
+        Ok(OpenRegularOutcome::NotRegularFile) => {
+            if fs::metadata(io_path).is_ok_and(|m| m.is_dir()) {
+                return Err(CappedReadError::IsDir);
             }
-            Err(err) => {
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::PermissionDenied | io::ErrorKind::IsADirectory
-                ) && fs::metadata(io_path.as_ref()).is_ok_and(|m| m.is_dir())
-                {
-                    return Err(CappedReadError::IsDir);
-                }
-                return Err(CappedReadError::Io(err));
+            return Err(CappedReadError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "target path is not a regular file",
+            )));
+        }
+        Err(err) => {
+            if matches!(
+                err.kind(),
+                io::ErrorKind::PermissionDenied | io::ErrorKind::IsADirectory
+            ) && fs::metadata(io_path).is_ok_and(|m| m.is_dir())
+            {
+                return Err(CappedReadError::IsDir);
             }
-        };
+            return Err(CappedReadError::Io(err));
+        }
+    };
     if meta.len() > max_bytes {
         return Err(CappedReadError::TooLarge {
             actual: meta.len(),
@@ -678,6 +728,7 @@ pub(crate) fn remove_file_ignore_not_found(path: &Path) -> io::Result<()> {
     let mut cleared_readonly = false;
     let is_dir_err = Cell::new(false);
     retry_windows_sharing_until(
+        None,
         || loop {
             match fs::remove_file(io_path.as_ref()) {
                 Ok(()) => return Ok(()),
@@ -710,13 +761,14 @@ pub(crate) fn read_overwrite_original(
     size: u64,
     rel_path: &str,
     conflicts: &LockConflicts,
+    cancel: Option<&CancellationToken>,
 ) -> Result<(Vec<u8>, CasMetadata), String> {
     if size > MAX_EDIT_FILE_BYTES {
         return Err(format!(
             "{rel_path}: File exceeds maximum size ({size} bytes > {MAX_EDIT_FILE_BYTES} bytes)"
         ));
     }
-    let (buffer, meta) = read_file_for_plan(write_target_path).map_err(|err| {
+    let (buffer, meta) = read_file_for_plan(write_target_path, cancel).map_err(|err| {
         format_capped_read_error(
             rel_path,
             write_target_path,
@@ -862,6 +914,7 @@ mod writable_env_tests {
     fn retry_windows_sharing_until_aborts_immediately_when_predicate_true() {
         let mut abort_calls = 0usize;
         let err = retry_windows_sharing_until(
+            None,
             || -> io::Result<()> {
                 abort_calls += 1;
                 Err(io::Error::from_raw_os_error(5))
@@ -873,7 +926,9 @@ mod writable_env_tests {
         assert_eq!(abort_calls, 1);
 
         let mut retry_calls = 0usize;
+        let started = Instant::now();
         let err = retry_windows_sharing_until(
+            None,
             || -> io::Result<()> {
                 retry_calls += 1;
                 Err(io::Error::from_raw_os_error(32))
@@ -882,7 +937,27 @@ mod writable_env_tests {
         )
         .expect_err("exhausted retries must return last error");
         assert_eq!(err.raw_os_error(), Some(32));
-        assert_eq!(retry_calls, WINDOWS_SHARING_RETRY_ATTEMPTS);
+        assert!(retry_calls > 1);
+        assert!(started.elapsed() >= Duration::from_millis(500));
+    }
+
+    #[test]
+    fn retry_windows_sharing_observes_cancellation_before_another_attempt() {
+        let cancel = CancellationToken::new();
+        let mut attempts = 0;
+        let err = retry_windows_sharing_cancellable(Some(&cancel), || -> io::Result<()> {
+            attempts += 1;
+            cancel.cancel();
+            Err(io::Error::from_raw_os_error(33))
+        })
+        .expect_err("cancelled lock wait");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(attempts, 1);
+        let err = retry_windows_sharing_cancellable(Some(&cancel), || -> io::Result<()> {
+            panic!("a pre-cancelled operation must not reach the filesystem")
+        })
+        .expect_err("cancelled before first attempt");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]

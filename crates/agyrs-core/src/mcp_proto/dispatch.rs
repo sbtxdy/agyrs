@@ -35,6 +35,14 @@ pub(super) fn handle_client_notification<H: McpHandler>(
     params: Option<&Value>,
 ) {
     match method {
+        super::WORKER_IPC_PAUSE => {
+            if let Some(paused) = params
+                .and_then(|p| p.get("paused"))
+                .and_then(Value::as_bool)
+            {
+                handler.set_worker_ipc_paused(paused);
+            }
+        }
         "notifications/initialized" => {
             handler.on_initialized();
         }

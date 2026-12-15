@@ -1,68 +1,106 @@
 //! Shared supervisor state, worker tracking, and low-level stdio framing helpers.
 
 use super::control::{ReloadOutcome, ReloadRequest, SupervisorControl};
-use super::protocol::{
-    BootstrapState, QueuedHostFrame, RestoreRootsPayload, SwappedWorker, jsonrpc_error_frame,
-    request_id_to_value, write_framed,
+use super::output::{HostFrame, PendingOutput};
+use super::protocol::{BootstrapState, QueuedHostFrame, RestoreRootsPayload, write_framed};
+use super::worker::{
+    BoxAsyncWrite, FileStamp, WorkerReadEvent, WorkerShutdown, WorkerSpawner, schedule_shutdown,
 };
-use super::worker::{BoxAsyncWrite, WorkerReadEvent, WorkerShutdown, WorkerSpawner};
-use agyrs_core::mcp_proto::{MCP_OUTPUT_DRAIN_TIMEOUT, RequestIdKey, WireFormat};
+use agyrs_core::mcp_proto::{RequestIdKey, WireFormat};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::Arc;
-use tokio::io::AsyncWrite;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{Duration, Instant};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
+
+pub(super) struct ReloadPlan {
+    pub(super) started_at: Instant,
+    pub(super) expected_sha256: Option<String>,
+    pub(super) waiters: Vec<ReloadRequest>,
+}
+
+impl ReloadPlan {
+    pub(super) fn new(expected_sha256: Option<String>, waiters: Vec<ReloadRequest>) -> Self {
+        Self {
+            started_at: Instant::now(),
+            expected_sha256,
+            waiters,
+        }
+    }
+
+    pub(super) fn elapsed_ms(&self) -> u64 {
+        self.started_at.elapsed().as_millis() as u64
+    }
+
+    pub(super) fn push(&mut self, request: ReloadRequest) {
+        if request.expected_sha256.is_some() {
+            self.expected_sha256.clone_from(&request.expected_sha256);
+        } else if request.force {
+            self.expected_sha256 = None;
+        }
+        self.waiters.push(request);
+    }
+
+    pub(super) fn accepts(&self, sha: Option<&str>) -> bool {
+        if self.waiters.is_empty() {
+            // A deferred or passive reload has no remaining control pipe waiters.
+            return self.expected_sha256.as_deref().is_none_or(|expected| {
+                sha.is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+            });
+        }
+        self.waiters.iter().any(|req| req.matches(sha))
+    }
+}
 
 pub(super) enum ProxyState {
     Running,
+    CheckingHash {
+        deadline: Instant,
+        plan: ReloadPlan,
+    },
     Draining {
         deadline: Instant,
-        started_at: Instant,
-        expected_sha256: Option<String>,
-        force: bool,
-        waiters: Vec<oneshot::Sender<ReloadOutcome>>,
+        plan: ReloadPlan,
     },
     ProbingDrain {
         probe_id: String,
         deadline: Instant,
-        started_at: Instant,
-        expected_sha256: Option<String>,
-        force: bool,
-        waiters: Vec<oneshot::Sender<ReloadOutcome>>,
+        plan: ReloadPlan,
     },
     ProbingW1Tools {
         probe_id: String,
         deadline: Instant,
-        started_at: Instant,
-        waiters: Vec<oneshot::Sender<ReloadOutcome>>,
+        plan: ReloadPlan,
     },
     ReloadDeferred {
         expected_sha256: Option<String>,
-        force: bool,
         next_probe_at: Instant,
     },
     Swapping,
+    Recovering,
 }
 
 impl ProxyState {
     pub(super) fn as_str(&self) -> &'static str {
         match self {
             Self::Running => "running",
+            Self::CheckingHash { .. } => "checking_hash",
             Self::Draining { .. } => "draining",
             Self::ProbingDrain { .. } => "probing_drain",
             Self::ProbingW1Tools { .. } => "probing_tools",
             Self::ReloadDeferred { .. } => "deferred",
             Self::Swapping => "swapping",
+            Self::Recovering => "recovering",
         }
     }
 
     pub(super) fn deadline(&self) -> Option<Instant> {
         match self {
-            Self::Draining { deadline, .. }
+            Self::CheckingHash { deadline, .. }
+            | Self::Draining { deadline, .. }
             | Self::ProbingDrain { deadline, .. }
             | Self::ProbingW1Tools { deadline, .. }
             | Self::ReloadDeferred {
@@ -80,16 +118,16 @@ impl ProxyState {
                 | Self::ProbingDrain { .. }
                 | Self::ProbingW1Tools { .. }
                 | Self::Swapping
+                | Self::Recovering
         )
     }
 }
 
 pub(super) struct SwapInFlight {
-    pub(super) started_at: Instant,
+    pub(super) plan: ReloadPlan,
     pub(super) old_worker_pid: u32,
     pub(super) had_checkpoints: bool,
-    pub(super) waiters: Vec<oneshot::Sender<ReloadOutcome>>,
-    pub(super) task: JoinHandle<Result<SwappedWorker, String>>,
+    pub(super) task: JoinHandle<super::reload_flow::SwapResult>,
 }
 
 pub(super) struct ActiveWorker {
@@ -97,13 +135,30 @@ pub(super) struct ActiveWorker {
     pub(super) stdin: Option<BoxAsyncWrite>,
     pub(super) pid: u32,
     pub(super) sha256: Option<String>,
-    pub(super) file_stamp: Option<(u64, u128)>,
-    pub(super) shutdown: WorkerShutdown,
-    pub(super) reader_task: JoinHandle<()>,
+    pub(super) file_stamp: Option<FileStamp>,
+    pub(super) shutdown: Option<WorkerShutdown>,
+    pub(super) reader_task: Option<JoinHandle<()>>,
 }
 
-pub(super) struct ProxyCtx<W> {
-    pub(super) host_writer: W,
+impl ActiveWorker {
+    pub(super) fn close_input(&mut self, tasks: &mut JoinSet<()>) {
+        self.stdin.take();
+        if let Some(shutdown) = self.shutdown.take() {
+            schedule_shutdown(tasks, self.pid, shutdown);
+        }
+    }
+
+    pub(super) fn retire(mut self, tasks: &mut JoinSet<()>) {
+        if let Some(reader) = self.reader_task.take() {
+            reader.abort();
+        }
+        self.close_input(tasks);
+    }
+}
+
+pub(super) struct ProxyCtx {
+    pub(super) host_writer: mpsc::Sender<HostFrame>,
+    pub(super) pending_output: PendingOutput,
     pub(super) host_input_closed: CancellationToken,
     pub(super) host_format: Option<WireFormat>,
     pub(super) spawner: Arc<dyn WorkerSpawner>,
@@ -125,6 +180,7 @@ pub(super) struct ProxyCtx<W> {
     pub(super) swap_in_flight: Option<SwapInFlight>,
     pub(super) followup_reloads: Vec<ReloadRequest>,
     pub(super) active_exited_during_swap: bool,
+    pub(super) ipc_pause_requested: bool,
     pub(super) teardown_tasks: JoinSet<()>,
     pub(super) last_active_jobs: Option<u64>,
     pub(super) last_has_checkpoints: bool,
@@ -134,10 +190,11 @@ pub(super) struct ProxyCtx<W> {
     pub(super) last_ambiguous_session_roots: Vec<String>,
     pub(super) last_checkpoint_sessions: crate::session_helpers::CheckpointSessions,
     pub(super) last_drift_check: Instant,
+    pub(super) fingerprints: JoinSet<(u64, FileStamp, Option<String>)>,
     pub(super) crash_times: VecDeque<Instant>,
 }
 
-impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
+impl ProxyCtx {
     pub(super) fn cached_restore_roots(&self) -> Option<RestoreRootsPayload> {
         let payload = RestoreRootsPayload {
             workspace_roots: self.last_workspace_roots.clone(),
@@ -189,7 +246,8 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
             val.get("active_jobs").and_then(Value::as_u64).unwrap_or(0),
             val.get("running_foreground")
                 .and_then(Value::as_u64)
-                .unwrap_or(0),
+                .unwrap_or(0)
+                .max(val.get("running_ipc").and_then(Value::as_u64).unwrap_or(0)),
             val.get("in_flight_requests")
                 .and_then(Value::as_u64)
                 .unwrap_or(0),
@@ -202,16 +260,16 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         self.host_format.unwrap_or(WireFormat::Ndjson)
     }
 
-    pub(super) async fn send_to_host(&mut self, json: String) -> io::Result<()> {
-        let fmt = self.host_wire_format();
-        // A write may already be blocked when the reader observes EOF.
-        tokio::select! {
-            biased;
-            result = write_framed(&mut self.host_writer, fmt, json) => result,
-            () = async {
-                self.host_input_closed.cancelled().await;
-                tokio::time::sleep(MCP_OUTPUT_DRAIN_TIMEOUT).await;
-            } => Err(io::Error::new(io::ErrorKind::TimedOut, "Supervisor output drain timed out [effects: unknown]")),
+    pub(super) fn send_to_host(&mut self, json: String) -> io::Result<()> {
+        self.pending_output.frame((self.host_wire_format(), json))
+    }
+
+    pub(super) fn pump_host_output(&mut self) {
+        while !self.pending_output.is_empty() {
+            let Ok(permit) = self.host_writer.try_reserve() else {
+                break;
+            };
+            self.pending_output.send_next(permit);
         }
     }
 
@@ -228,11 +286,21 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
     }
 
     pub(super) async fn try_flush_queued_to_active(&mut self) -> bool {
-        while let Some(frame) = self.pending_host_queue.pop_front() {
-            if let Err(failed_frame) = self.try_send_queued_frame(frame).await {
-                self.pending_host_queue.push_front(failed_frame);
+        // Keep the frame and its request IDs in the queue until the write commits.
+        // The recovery deadline can cancel a pending write at any await point.
+        while let Some(frame) = self.pending_host_queue.front() {
+            if self
+                .send_to_active_worker(frame.raw_json.clone())
+                .await
+                .is_err()
+            {
                 return false;
             }
+            let frame = self.pending_host_queue.pop_front().expect("queued frame");
+            self.in_flight_client_reqs.extend(frame.req_keys);
+            self.pending_init_reqs.extend(frame.init_keys);
+            self.pending_tools_list_reqs.extend(frame.tools_list_keys);
+            self.reply_on_cancel_reqs.extend(frame.reply_on_cancel_keys);
         }
         true
     }
@@ -244,77 +312,45 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         self.recover_unexpected_worker_exit().await
     }
 
-    pub(super) async fn try_send_queued_frame(
-        &mut self,
-        frame: QueuedHostFrame,
-    ) -> Result<(), QueuedHostFrame> {
-        if self
-            .send_to_active_worker(frame.raw_json.clone())
-            .await
-            .is_err()
-        {
-            return Err(frame);
-        }
-        for k in frame.req_keys {
-            self.in_flight_client_reqs.insert(k);
-        }
-        for k in frame.init_keys {
-            self.pending_init_reqs.insert(k);
-        }
-        for k in frame.tools_list_keys {
-            self.pending_tools_list_reqs.insert(k);
-        }
-        for k in frame.reply_on_cancel_keys {
-            self.reply_on_cancel_reqs.insert(k);
-        }
-        Ok(())
-    }
-
     pub(super) async fn send_queued_frame(&mut self, frame: QueuedHostFrame) -> io::Result<()> {
-        if let Err(failed_frame) = self.try_send_queued_frame(frame).await {
-            self.pending_host_queue.push_front(failed_frame);
-            return self.recover_unexpected_worker_exit().await;
-        }
-        Ok(())
+        self.pending_host_queue.push_back(frame);
+        self.flush_queued_to_active().await
     }
 
     pub(super) async fn defer_reload_at_eof(&mut self) -> io::Result<()> {
         for request in self.followup_reloads.drain(..) {
-            let _ = request.reply.send(ReloadOutcome::deferred(
-                self.active.pid,
-                self.last_active_jobs.unwrap_or(0),
-                self.in_flight_client_reqs.len() as u64,
-                0,
-            ));
+            request.complete(
+                ReloadOutcome::deferred(
+                    self.active.pid,
+                    self.last_active_jobs.unwrap_or(0),
+                    self.in_flight_client_reqs.len() as u64,
+                    0,
+                ),
+                self.active.sha256.as_deref(),
+            );
         }
         match std::mem::replace(&mut self.state, ProxyState::Running) {
-            ProxyState::Draining {
-                started_at,
-                waiters,
-                ..
-            }
-            | ProxyState::ProbingDrain {
-                started_at,
-                waiters,
-                ..
-            }
-            | ProxyState::ProbingW1Tools {
-                started_at,
-                waiters,
-                ..
-            } => {
-                reply_reload_waiters(
-                    waiters,
-                    ReloadOutcome::deferred(
-                        self.active.pid,
-                        self.last_active_jobs.unwrap_or(0),
-                        self.in_flight_client_reqs.len() as u64,
-                        started_at.elapsed().as_millis() as u64,
-                    ),
+            ProxyState::CheckingHash { plan, .. }
+            | ProxyState::Draining { plan, .. }
+            | ProxyState::ProbingDrain { plan, .. }
+            | ProxyState::ProbingW1Tools { plan, .. } => {
+                let outcome = ReloadOutcome::deferred(
+                    self.active.pid,
+                    self.last_active_jobs.unwrap_or(0),
+                    self.in_flight_client_reqs.len() as u64,
+                    plan.elapsed_ms(),
                 );
+                self.reply_reload_waiters(plan.waiters, outcome);
                 self.flush_queued_to_active().await?;
             }
-            ProxyState::Swapping => self.state = ProxyState::Swapping,
+            ProxyState::Recovering if self.pending_host_queue.is_empty() => {
+                // The crashed worker's outstanding calls already received errors. There
+                // is no handoff left to perform for a disconnected client.
+                if let Some(recovery) = self.swap_in_flight.take() {
+                    recovery.task.abort();
+                }
+            }
+            state @ (ProxyState::Swapping | ProxyState::Recovering) => self.state = state,
             ProxyState::Running | ProxyState::ReloadDeferred { .. } => {}
         }
         Ok(())
@@ -330,23 +366,25 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         if followups.is_empty() {
             return;
         }
-        let replies: Vec<_> = followups.into_iter().map(|r| r.reply).collect();
-        reply_reload_waiters(
-            replies,
+        self.reply_reload_waiters(
+            followups,
             ReloadOutcome::failed(old_worker_pid, 0, elapsed_ms, error),
         );
     }
 
-    pub(super) async fn fail_in_flight_requests_to_host(&mut self) -> io::Result<()> {
-        let failed_ids: Vec<_> = self.in_flight_client_reqs.drain().collect();
-        for key in failed_ids {
-            let msg = jsonrpc_error_frame(
-                &request_id_to_value(&key),
-                -32603,
-                "Internal error: agyrs worker exited unexpectedly; restarting",
-            );
-            self.send_to_host(msg).await?;
+    pub(super) fn reply_reload_waiters(&self, waiters: Vec<ReloadRequest>, outcome: ReloadOutcome) {
+        for waiter in waiters {
+            waiter.complete(outcome.clone(), self.active.sha256.as_deref());
         }
+    }
+
+    pub(super) fn fail_in_flight_requests_to_host(&mut self) -> io::Result<()> {
+        self.pending_output.errors(
+            self.host_wire_format(),
+            self.in_flight_client_reqs.drain().collect(),
+            -32603,
+            "Internal error: agyrs worker exited unexpectedly; restarting",
+        )?;
         self.pending_init_reqs.clear();
         self.pending_tools_list_reqs.clear();
         self.reply_on_cancel_reqs.clear();
@@ -357,38 +395,62 @@ impl<W: AsyncWrite + Unpin> ProxyCtx<W> {
         Ok(())
     }
 
-    pub(super) async fn shutdown(mut self) {
+    pub(super) fn fail_unforwarded_requests(&mut self) -> io::Result<()> {
+        // A terminal recovery failure closes the transport. Bound writes even when
+        // the host is still holding its input end open.
+        self.host_input_closed.cancel();
+        let ids = self
+            .pending_host_queue
+            .drain(..)
+            .flat_map(|frame| frame.req_keys)
+            .collect();
+        self.pending_output.errors(
+            self.host_wire_format(),
+            ids,
+            -32603,
+            "Worker recovery failed before queued request could be forwarded",
+        )
+    }
+
+    pub(super) async fn shutdown(mut self) -> io::Result<()> {
+        if let ProxyState::CheckingHash { plan, .. }
+        | ProxyState::Draining { plan, .. }
+        | ProxyState::ProbingDrain { plan, .. }
+        | ProxyState::ProbingW1Tools { plan, .. } =
+            std::mem::replace(&mut self.state, ProxyState::Running)
+        {
+            let elapsed_ms = plan.elapsed_ms();
+            self.reply_reload_waiters(
+                plan.waiters,
+                ReloadOutcome::failed(self.active.pid, 0, elapsed_ms, "supervisor shutting down"),
+            );
+        }
         if let Some(swap) = self.swap_in_flight.take() {
             swap.task.abort();
-            reply_reload_waiters(
-                swap.waiters,
+            let elapsed_ms = swap.plan.elapsed_ms();
+            self.reply_reload_waiters(
+                swap.plan.waiters,
                 ReloadOutcome::failed(
                     swap.old_worker_pid,
                     0,
-                    swap.started_at.elapsed().as_millis() as u64,
+                    elapsed_ms,
                     "supervisor shutting down",
                 ),
             );
         }
         self.fail_followup_reloads(self.active.pid, 0, "supervisor shutting down");
-        self.active.reader_task.abort();
-        (self.active.shutdown)(self.active.stdin).await;
-        let _ = tokio::time::timeout(Duration::from_secs(3), async {
-            while self.teardown_tasks.join_next().await.is_some() {}
-        })
-        .await;
+        drop(self.host_writer);
+        self.active.retire(&mut self.teardown_tasks);
+        // Each retired worker already owns its shutdown deadline. Dropping the JoinSet
+        // early kills children that may still be draining IPC cancellation and rollback.
+        let mut shutdown_result = Ok(());
+        while let Some(result) = self.teardown_tasks.join_next().await {
+            shutdown_result = shutdown_result.and(result.map_err(io::Error::other));
+        }
         if let Some(ctrl) = self.control.take() {
             ctrl.shutdown().await;
         }
-    }
-}
-
-pub(super) fn reply_reload_waiters(
-    waiters: Vec<oneshot::Sender<ReloadOutcome>>,
-    outcome: ReloadOutcome,
-) {
-    for waiter in waiters {
-        let _ = waiter.send(outcome.clone());
+        shutdown_result
     }
 }
 
@@ -427,7 +489,8 @@ mod tests {
     async fn record_drain_status_preserves_and_clears_ambiguous_session_roots() {
         let (worker_tx, _worker_rx) = mpsc::channel(4);
         let mut ctx = ProxyCtx {
-            host_writer: tokio::io::sink(),
+            host_writer: mpsc::channel(1).0,
+            pending_output: PendingOutput::default(),
             host_input_closed: CancellationToken::new(),
             host_format: Some(WireFormat::Ndjson),
             spawner: Arc::new(NoopSpawner),
@@ -439,8 +502,8 @@ mod tests {
                 pid: 1,
                 sha256: None,
                 file_stamp: None,
-                shutdown: Box::new(|_| Box::pin(async {})),
-                reader_task: tokio::spawn(async {}),
+                shutdown: Some(Box::pin(async {})),
+                reader_task: Some(tokio::spawn(async {})),
             },
             next_gen: 1,
             sup_seq: 0,
@@ -457,6 +520,7 @@ mod tests {
             swap_in_flight: None,
             followup_reloads: Vec::new(),
             active_exited_during_swap: false,
+            ipc_pause_requested: false,
             teardown_tasks: JoinSet::new(),
             last_active_jobs: None,
             last_has_checkpoints: false,
@@ -466,6 +530,7 @@ mod tests {
             last_ambiguous_session_roots: Vec::new(),
             last_checkpoint_sessions: Default::default(),
             last_drift_check: Instant::now(),
+            fingerprints: JoinSet::new(),
             crash_times: VecDeque::new(),
         };
 
@@ -531,6 +596,116 @@ mod tests {
         assert!(ctx.last_session_default_root.is_none());
         assert!(ctx.cached_restore_roots().is_none());
 
-        ctx.active.reader_task.abort();
+        ctx.active.reader_task.unwrap().abort();
+    }
+
+    #[tokio::test]
+    async fn reload_plan_force_clears_sha_and_shutdown_fails_checking_hash_waiters() {
+        let (tx1, _rx1) = tokio::sync::oneshot::channel();
+        let (tx2, _rx2) = tokio::sync::oneshot::channel();
+        let mut plan = ReloadPlan::new(
+            Some("aaa".to_string()),
+            vec![ReloadRequest {
+                force: false,
+                expected_sha256: Some("aaa".to_string()),
+                reply: tx1,
+            }],
+        );
+        plan.push(ReloadRequest {
+            force: true,
+            expected_sha256: None,
+            reply: tx2,
+        });
+        assert_eq!(plan.expected_sha256, None);
+
+        let (worker_tx, _worker_rx) = mpsc::channel(4);
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        let (wait_tx, wait_rx) = tokio::sync::oneshot::channel();
+        let mut fingerprints = JoinSet::new();
+        fingerprints.spawn(async move {
+            let _ = wait_rx.await;
+            (1u64, [1u64, 2, 3], Some("same-sha".to_string()))
+        });
+        let mut ctx = ProxyCtx {
+            host_writer: mpsc::channel(1).0,
+            pending_output: PendingOutput::default(),
+            host_input_closed: CancellationToken::new(),
+            host_format: Some(WireFormat::Ndjson),
+            spawner: Arc::new(NoopSpawner),
+            control: None,
+            worker_tx,
+            active: ActiveWorker {
+                generation: 1,
+                stdin: Some(Box::pin(tokio::io::sink())),
+                pid: 42,
+                sha256: None,
+                file_stamp: None,
+                shutdown: Some(Box::pin(async {})),
+                reader_task: Some(tokio::spawn(async {})),
+            },
+            next_gen: 1,
+            sup_seq: 0,
+            outbound_seq: 0,
+            first_host_frame: false,
+            bootstrap: BootstrapState::default(),
+            in_flight_client_reqs: HashSet::new(),
+            pending_init_reqs: HashSet::new(),
+            pending_tools_list_reqs: HashSet::new(),
+            reply_on_cancel_reqs: HashSet::new(),
+            outbound_worker_reqs: HashMap::new(),
+            pending_host_queue: VecDeque::new(),
+            state: ProxyState::ReloadDeferred {
+                expected_sha256: Some("target-sha".to_string()),
+                next_probe_at: Instant::now() + std::time::Duration::from_secs(30),
+            },
+            swap_in_flight: None,
+            followup_reloads: Vec::new(),
+            active_exited_during_swap: false,
+            ipc_pause_requested: false,
+            teardown_tasks: JoinSet::new(),
+            last_active_jobs: None,
+            last_has_checkpoints: false,
+            last_workspace_roots: Vec::new(),
+            last_active_roots: Vec::new(),
+            last_session_default_root: None,
+            last_ambiguous_session_roots: Vec::new(),
+            last_checkpoint_sessions: Default::default(),
+            last_drift_check: Instant::now(),
+            fingerprints,
+            crash_times: VecDeque::new(),
+        };
+
+        // Reload with SHA while ReloadDeferred + pending fingerprint must NOT enter CheckingHash.
+        let (def_tx, def_rx) = tokio::sync::oneshot::channel();
+        ctx.handle_control_command(super::super::control::ControlCommand::Reload(
+            ReloadRequest {
+                force: false,
+                expected_sha256: Some("same-sha".to_string()),
+                reply: def_tx,
+            },
+        ))
+        .await
+        .expect("handle deferred reload");
+        assert!(
+            !matches!(ctx.state, ProxyState::CheckingHash { .. }),
+            "ReloadDeferred must not be overwritten by CheckingHash"
+        );
+        // Shutdown must reply to any in-state waiters instead of dropping them.
+        ctx.state = ProxyState::CheckingHash {
+            plan: ReloadPlan::new(
+                Some("sha".to_string()),
+                vec![ReloadRequest {
+                    force: false,
+                    expected_sha256: Some("sha".to_string()),
+                    reply: reply_tx,
+                }],
+            ),
+            deadline: Instant::now() + std::time::Duration::from_secs(5),
+        };
+        let _ = wait_tx.send(());
+        ctx.shutdown().await.expect("shutdown");
+        let outcome = reply_rx.await.expect("shutdown must reply to waiter");
+        assert_eq!(outcome.error.as_deref(), Some("supervisor shutting down"));
+        drop(def_rx);
     }
 }

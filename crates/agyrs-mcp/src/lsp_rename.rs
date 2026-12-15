@@ -4,7 +4,7 @@ use crate::edit_services::EditServices;
 use crate::lsp_tools::{
     LspTargetPos, await_with_cancel, build_allowed_roots, check_range, deserialize_lsp_args,
     deserialize_null_default_bool, deserialize_trimmed_opt_string, resolve_lsp_target,
-    trim_opt_str,
+    trim_opt_str, within_lsp_budget,
 };
 use crate::protocol::ToolCallOverrides;
 use agyrs_core::args::parse_maybe_json_array;
@@ -383,17 +383,21 @@ async fn run_rename_symbol_inner(
     )
     .map_err(ToolOutput::err)?;
 
-    let timeout_budget = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 60));
+    let total = Duration::from_secs(
+        cfg.call_timeout_secs
+            .min(agyrs_core::limits::MCP_CALL_BUDGET_SEC),
+    );
     let source_rev = agyrs_core::rev::content_rev(&target.source_text);
+    let query = LspManager::global().prepare_and_rename_checked(
+        &target.abs_path,
+        (target.pos0, Some(&source_rev)),
+        &parsed.new_name,
+        &allowed_roots,
+        target.boundary_root,
+        Some(total.min(Duration::from_secs(120))),
+    );
     let plan_res = await_with_cancel(
-        LspManager::global().prepare_and_rename_checked(
-            &target.abs_path,
-            (target.pos0, Some(&source_rev)),
-            &parsed.new_name,
-            &allowed_roots,
-            target.boundary_root,
-            Some(timeout_budget),
-        ),
+        within_lsp_budget("rename_symbol", total, query),
         call.cancel.as_ref(),
         "Cancelled while waiting for LSP rename_symbol. [effects: none]",
     )
@@ -415,6 +419,23 @@ async fn run_rename_symbol_inner(
     }
 
     let changed_paths = collect_plan_changed_paths(&plan.ops);
+    let created = plan
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            LspWorkspaceFileOp::Create {
+                path,
+                overwrite: false,
+                ..
+            } => Some(path.clone()),
+            LspWorkspaceFileOp::Rename {
+                rename_to,
+                overwrite: false,
+                ..
+            } => Some(rename_to.clone()),
+            _ => None,
+        })
+        .collect();
     let edit_inputs = ops_to_edit_inputs(cwd, plan.ops);
 
     let verify_timeout_ms = parsed.verify.as_ref().and_then(|v| v.timeout_ms);
@@ -438,7 +459,13 @@ async fn run_rename_symbol_inner(
         .apply_request_with_cancel(req, cwd, cfg, analyzer, &call)
         .await;
     if !parsed.dry_run && output_mutated_disk(&out) {
-        notify_lsp_after_write(&changed_paths, call.cancel.as_ref()).await;
+        notify_after_write(
+            &changed_paths,
+            created,
+            call.notify_peer.then_some(cwd),
+            call.cancel.as_ref(),
+        )
+        .await;
         if notify_external {
             crate::ipc::client::notify_external_writes(cwd, &changed_paths).await;
         }
@@ -457,16 +484,28 @@ async fn run_rename_symbol_inner(
 /// A slow language server must not consume the cancellation grace period for
 /// an already committed write. The task finishes delivering the change even
 /// if the request times out or its caller goes away.
-pub(crate) async fn notify_lsp_after_write(
+pub(crate) async fn notify_after_write(
     paths: &[PathBuf],
+    created: Vec<PathBuf>,
+    peer_root: Option<&Path>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) {
     if paths.is_empty() {
         return;
     }
     let paths = paths.to_vec();
+    let peer_root = peer_root.map(Path::to_owned);
     let delivery = tokio::spawn(async move {
-        LspManager::global().notify_paths_changed(&paths).await;
+        let peer = async {
+            if let Some(root) = peer_root {
+                crate::ipc::client::notify_peer_writes(&root, &paths).await;
+            }
+        };
+        let lsp = LspManager::global();
+        tokio::join!(
+            peer,
+            lsp.notify_paths_changed_with_creations(&paths, &created)
+        );
     });
     if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
         return;
@@ -483,10 +522,11 @@ pub(crate) async fn notify_lsp_after_write(
     }
 }
 
-pub(crate) async fn notify_lsp_after_apply(
+pub(crate) async fn notify_after_apply(
     cwd: &Path,
     args: &Value,
     out: &ToolOutput,
+    notify_peer: bool,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) {
     if args.get("dry_run").and_then(Value::as_bool) == Some(true) || !output_mutated_disk(out) {
@@ -496,21 +536,30 @@ pub(crate) async fn notify_lsp_after_apply(
         return;
     };
     let mut changed = Vec::new();
+    let mut created = Vec::new();
     for entry in items {
         let Some(obj) = entry.as_object() else {
             continue;
         };
         for key in ["path", "rename_to"] {
             if let Some(p) = resolve_changed_value_path(obj.get(key), cwd) {
+                if !out.is_error
+                    && args["best_effort"] != true
+                    && obj.get("overwrite").and_then(Value::as_bool) != Some(true)
+                    && (key == "rename_to" || obj.get("create").is_some_and(Value::is_string))
+                {
+                    created.push(p.clone());
+                }
                 changed.push(p);
             }
         }
     }
-    notify_lsp_after_write(&changed, cancel).await;
+    notify_after_write(&changed, created, notify_peer.then_some(cwd), cancel).await;
 }
 
-pub(crate) async fn notify_lsp_after_checkpoint(
+pub(crate) async fn notify_after_checkpoint(
     out: &mut ToolOutput,
+    peer_root: Option<&Path>,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) {
     let Some(data) = out
@@ -533,7 +582,7 @@ pub(crate) async fn notify_lsp_after_checkpoint(
         .filter_map(Value::as_str)
         .map(PathBuf::from)
         .collect();
-    notify_lsp_after_write(&paths, cancel).await;
+    notify_after_write(&paths, Vec::new(), peer_root, cancel).await;
 }
 
 #[cfg(test)]

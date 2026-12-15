@@ -141,7 +141,7 @@ impl RegistryInner {
     }
 
     pub(super) fn remove_settled_descendants(&self, job: &Arc<JobRecord>) {
-        if probe_windows_descendants(job) != Some(false) {
+        if job.handle.probe_live_descendants() != Some(false) {
             return;
         }
         let mut st = self.state.lock();
@@ -172,38 +172,6 @@ fn spill_size(handle: &ProcessHandle) -> u64 {
 pub(super) fn remove_job_spill_files(job: &JobRecord) {
     job.handle.stdout().remove_spill_file();
     job.handle.stderr().remove_spill_file();
-}
-
-/// Probe whether a Windows `CommandJob` still owns at least one real live descendant process.
-///
-/// Ignores already-dead PIDs whose kernel accounting hasn't drained yet and Windows' own transient
-/// `conhost.exe` and `openconsole.exe` console hosts created by `CREATE_NEW_CONSOLE`.
-fn probe_windows_descendants(job: &JobRecord) -> Option<bool> {
-    let cmd_job = job.handle.command_job()?;
-    match cmd_job.job_pids() {
-        Ok(pids) => {
-            for pid in pids {
-                if pid == 0 {
-                    continue;
-                }
-                if !crate::win32::is_pid_alive(pid) {
-                    continue;
-                }
-                if let Some(meta) = crate::win32::query_process_metadata(pid)
-                    && crate::win32::is_transient_console_host_name(&meta.name)
-                {
-                    continue;
-                }
-                return Some(true);
-            }
-            Some(false)
-        }
-        Err(_) => match cmd_job.active_processes() {
-            Ok(0) => Some(false),
-            Ok(_) => Some(true),
-            Err(_) => None,
-        },
-    }
 }
 
 fn evict_history_job(st: &mut RegistryState, id: &str, actions: &mut Vec<EvictionPostAction>) {
@@ -383,7 +351,7 @@ pub(super) fn finalize_job_record(
 
     // Synchronously seed Windows retained-descendant flag before notifying waiters so
     // `active_total` reflects live descendants immediately upon settlement.
-    if job.handle.command_job().is_some() && probe_windows_descendants(job) == Some(true) {
+    if job.handle.has_live_descendants() {
         job.retained_descendants.store(true, Ordering::Release);
     }
 

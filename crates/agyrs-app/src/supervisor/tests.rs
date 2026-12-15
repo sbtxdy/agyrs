@@ -3,7 +3,7 @@
 use super::control::{ControlCommand, ReloadRequest, StatusRequest};
 use super::protocol::{compute_tools_digest, write_framed};
 use super::run_proxy;
-use super::worker::{WorkerIo, WorkerSpawner};
+use super::worker::{FileStamp, WorkerIo, WorkerSpawner};
 use agyrs_core::mcp_proto::{MAX_MCP_FRAME_BYTES, ReadFrame, WireFormat, read_frame};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -17,6 +17,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Duration, timeout};
 use tokio_util::sync::CancellationToken;
+
+mod lifecycle;
 
 type ScriptFn = Arc<
     dyn Fn(
@@ -32,12 +34,14 @@ type MockWorkerSpec = (u32, Option<String>, ScriptFn);
 
 struct MockSpawner {
     scripts: Mutex<VecDeque<io::Result<MockWorkerSpec>>>,
+    ipc_starts_paused: bool,
 }
 
 impl MockSpawner {
     fn new(items: Vec<io::Result<MockWorkerSpec>>) -> Self {
         Self {
             scripts: Mutex::new(VecDeque::from(items)),
+            ipc_starts_paused: false,
         }
     }
 }
@@ -63,13 +67,13 @@ impl WorkerSpawner for MockSpawner {
                 stdin: Box::pin(sup_in_write),
                 stdout: Box::pin(BufReader::new(sup_out_read)),
                 pid,
+                ipc_starts_paused: self.ipc_starts_paused,
                 sha256,
-                file_stamp: Some((100, pid as u128)),
-                shutdown: Box::new(move |stdin| {
-                    Box::pin(async move {
-                        drop(stdin);
-                        let _ = timeout(Duration::from_secs(2), handle).await;
-                    })
+                file_stamp: Some([1, u64::from(pid), 100]),
+                shutdown: Box::pin(async move {
+                    if let Err(err) = handle.await {
+                        std::panic::resume_unwind(err.into_panic());
+                    }
                 }),
             })
         })
@@ -316,8 +320,12 @@ async fn host_exit_drains_proxy_while_stdio_stays_open() {
 
 impl ProxyHost {
     async fn start(spawner: Arc<dyn WorkerSpawner>) -> Self {
+        Self::with_buffer(spawner, 64 * 1024).await
+    }
+
+    async fn with_buffer(spawner: Arc<dyn WorkerSpawner>, bytes: usize) -> Self {
         let worker = spawner.spawn_worker().await.expect("initial worker");
-        let (host, supervisor) = tokio::io::duplex(64 * 1024);
+        let (host, supervisor) = tokio::io::duplex(bytes);
         let (reader, writer) = tokio::io::split(host);
         let (input, output) = tokio::io::split(supervisor);
         let (commands, receiver) = mpsc::channel(8);
@@ -1919,7 +1927,7 @@ async fn supervisor_recovers_from_active_worker_broken_pipe_without_exiting() {
                         write_framed(&mut write_half, WireFormat::Ndjson, reply.to_string()).await;
                     if method == "ping" {
                         // Drop stdin read half while keeping stdout open so the next active.stdin
-                        // write deterministically hits BrokenPipe before WorkerFrame::Eof arrives.
+                        // write deterministically hits BrokenPipe before the reader reaches EOF.
                         drop(reader);
                         stdin_closed.notify_one();
                         release_stdout.notified().await;
@@ -2100,7 +2108,7 @@ fn mixed_reload_reports_only_workers_that_actually_switched() {
 }
 
 struct MockDiskState {
-    stamp: (u64, u128),
+    stamp: FileStamp,
     sha256: String,
 }
 
@@ -2110,7 +2118,7 @@ struct DriftMockSpawner {
 }
 
 impl DriftMockSpawner {
-    fn set_disk(&self, stamp: (u64, u128), sha256: impl Into<String>) {
+    fn set_disk(&self, stamp: FileStamp, sha256: impl Into<String>) {
         *self.disk.lock() = Some(MockDiskState {
             stamp,
             sha256: sha256.into(),
@@ -2123,7 +2131,7 @@ impl WorkerSpawner for DriftMockSpawner {
         self.inner.spawn_worker()
     }
 
-    fn disk_stamp(&self) -> Option<(u64, u128)> {
+    fn disk_stamp(&self) -> Option<FileStamp> {
         self.disk.lock().as_ref().map(|d| d.stamp)
     }
 
@@ -2153,7 +2161,7 @@ async fn passive_drift_check_triggers_blue_green_reload_after_regular_tools_call
             )),
         ]),
         disk: Mutex::new(Some(MockDiskState {
-            stamp: (100, 510),
+            stamp: [1, 510, 100],
             sha256: "sha_v1".into(),
         })),
     });
@@ -2203,7 +2211,7 @@ async fn passive_drift_check_triggers_blue_green_reload_after_regular_tools_call
 
     // Simulate external binary replacement on disk without any Named Pipe Reload command
     // or idle notification; only a regular tools/call round-trip follows after the interval.
-    spawner.set_disk((100, 520), "sha_v2");
+    spawner.set_disk([1, 520, 100], "sha_v2");
     tokio::time::sleep(super::traffic::DRIFT_STAT_INTERVAL + Duration::from_millis(30)).await;
 
     write_framed(
@@ -2351,6 +2359,8 @@ async fn reload_control_propagates_and_respects_custom_timeout_ms() {
         pid: 1,
         old_worker_pid: 10,
         new_worker_pid: Some(20),
+        requested_sha: None,
+        active_sha: None,
         active_jobs: 0,
         running_foreground: 0,
         checkpoints_reset: false,

@@ -7,17 +7,18 @@ use super::control::{
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
 use agyrs_mcp::cli::CliOutcome;
 use agyrs_mcp::detect_plugin_root_from_exe;
+pub(super) use agyrs_mcp::ipc::is_owned_process_record_alive;
 use agyrs_mcp::ipc::{
     IPC_PROTOCOL_VERSION, MAX_DISCOVERY_SCAN_FILES, MAX_IPC_FRAME_BYTES, STALE_DISCOVERY_GRACE_MS,
     collect_discovery_files_newest_first, connect_named_pipe, now_unix_ms,
     read_bounded_ndjson_line_buf, reclaim_stale_discovery_file_if_unchanged,
     resolve_ipc_runtime_dir, write_ndjson_value,
 };
-use agyrs_win32::win32::{is_owned_pid_alive, is_same_process_alive, process_start_ms};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use tokio::io::BufReader;
 use tokio::time::{Duration, Instant, timeout};
 
@@ -147,48 +148,6 @@ where
     matched
 }
 
-pub(super) fn is_owned_process_record_alive_with<FOwned, FSame, FStart>(
-    pid: u32,
-    created_at_ms: u64,
-    creation_100ns: Option<u64>,
-    owned_alive: FOwned,
-    same_alive: FSame,
-    start_ms_fn: FStart,
-) -> bool
-where
-    FOwned: FnOnce(u32) -> bool,
-    FSame: FnOnce(u32, u64) -> bool,
-    FStart: FnOnce(u32) -> Option<u64>,
-{
-    const PID_REUSE_CLOCK_SKEW_MS: u64 = 2_000;
-    if let Some(expected) = creation_100ns.filter(|&v| v != 0) {
-        return same_alive(pid, expected);
-    }
-    if !owned_alive(pid) {
-        return false;
-    }
-    if created_at_ms == 0 {
-        return true;
-    }
-    !start_ms_fn(pid)
-        .is_some_and(|start_ms| start_ms > created_at_ms.saturating_add(PID_REUSE_CLOCK_SKEW_MS))
-}
-
-pub(crate) fn is_owned_process_record_alive(
-    pid: u32,
-    created_at_ms: u64,
-    creation_100ns: Option<u64>,
-) -> bool {
-    is_owned_process_record_alive_with(
-        pid,
-        created_at_ms,
-        creation_100ns,
-        is_owned_pid_alive,
-        is_same_process_alive,
-        process_start_ms,
-    )
-}
-
 fn skip_dead_record(
     path: &Path,
     rec: &SupervisorDiscoveryRecord,
@@ -288,23 +247,44 @@ async fn send_control_request(
     }
 }
 
+async fn request_supervisors(
+    records: Vec<(PathBuf, SupervisorDiscoveryRecord)>,
+    opts: &Arc<CliOpts>,
+) -> Vec<Value> {
+    // Discovery is capped at MAX_DISCOVERY_SCAN_FILES. Start all pipe exchanges before
+    // awaiting any one window, then collect in the original discovery order.
+    let mut requests = Vec::with_capacity(records.len());
+    for (path, rec) in records {
+        let opts = Arc::clone(opts);
+        let pid = rec.pid;
+        let request = tokio::spawn(async move { send_control_request(&path, &rec, &opts).await });
+        requests.push((pid, request));
+    }
+    let mut results = Vec::with_capacity(requests.len());
+    for (pid, request) in requests {
+        match request.await {
+            Ok(Some(res)) => results.push(res),
+            Ok(None) => {}
+            Err(err) => results.push(json!({
+                "ok": false, "status": "failed", "pid": pid,
+                "error": format!("supervisor request failed: {err}"),
+            })),
+        }
+    }
+
+    results
+}
+
 /// Runs `agyrs reload ...` against live local hot-reload supervisors.
 pub async fn run_reload_cli(args: &[String]) -> CliOutcome {
     let opts = match parse_reload_args(args) {
-        Ok(Some(o)) => o,
+        Ok(Some(o)) => Arc::new(o),
         Ok(None) => return CliOutcome::ok(RELOAD_USAGE),
         Err(msg) => return CliOutcome::usage_err(msg),
     };
     let target_dir = opts.plugin_dir.clone().or_else(detect_plugin_root_from_exe);
     let records = collect_supervisor_records(target_dir.as_deref(), opts.status_only);
-
-    let mut results = Vec::new();
-    for (path, rec) in records {
-        if let Some(res) = send_control_request(&path, &rec, &opts).await {
-            results.push(res);
-        }
-    }
-
+    let results = request_supervisors(records, &opts).await;
     let all_ok = results
         .iter()
         .all(|r| r.get("ok").and_then(Value::as_bool) == Some(true));
@@ -466,76 +446,74 @@ pub(super) fn format_human_line(r: &Value, status_only: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::control::SupervisorDiscoveryRecord;
-    use super::{collect_supervisor_records_in_dir, is_owned_process_record_alive_with};
+    use super::collect_supervisor_records_in_dir;
     use agyrs_mcp::ipc::{IPC_PROTOCOL_VERSION, now_unix_ms};
     use std::fs;
 
-    #[test]
-    fn legacy_record_reclaimed_when_owned_pid_returns_false_on_elevated_reuse() {
-        assert!(!is_owned_process_record_alive_with(
-            10348,
-            10_000,
-            None,
-            |_| false,
-            |_, _| unreachable!("legacy path uses owned_alive"),
-            |_| None,
-        ));
-    }
+    #[tokio::test]
+    async fn concurrent_reload_waits_for_all_windows_and_preserves_discovery_order() {
+        use super::{parse_reload_args, request_supervisors};
+        use std::sync::Arc;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::windows::named_pipe::ServerOptions;
+        use tokio::sync::Barrier;
+        use tokio::time::{Duration, timeout};
 
-    #[test]
-    fn legacy_record_detects_same_user_pid_reuse_via_start_ms() {
-        assert!(!is_owned_process_record_alive_with(
-            42,
-            10_000,
-            None,
-            |_| true,
-            |_, _| unreachable!("legacy path"),
-            |_| Some(12_500),
-        ));
-        assert!(is_owned_process_record_alive_with(
-            42,
-            10_000,
-            None,
-            |_| true,
-            |_, _| unreachable!("legacy path"),
-            |_| Some(11_000),
-        ));
-        assert!(is_owned_process_record_alive_with(
-            42,
-            0,
-            None,
-            |_| true,
-            |_, _| unreachable!("legacy path"),
-            |_| Some(1_700_000_000_000),
-        ));
-        assert!(!is_owned_process_record_alive_with(
-            42,
-            0,
-            None,
-            |_| false,
-            |_, _| unreachable!("legacy path"),
-            |_| None,
-        ));
-    }
-
-    #[test]
-    fn creation_100ns_record_uses_exact_process_identity() {
-        assert!(is_owned_process_record_alive_with(
-            42,
-            10_000,
-            Some(999_111),
-            |_| unreachable!("creation_100ns skips owned_alive"),
-            |pid, ts| pid == 42 && ts == 999_111,
-            |_| unreachable!("creation_100ns skips start_ms"),
-        ));
-        assert!(!is_owned_process_record_alive_with(
-            42,
-            10_000,
-            Some(999_111),
-            |_| unreachable!("creation_100ns skips owned_alive"),
-            |_, _| false,
-            |_| unreachable!("creation_100ns skips start_ms"),
-        ));
+        let ready = Arc::new(Barrier::new(2));
+        let mut windows = Vec::new();
+        let mut records = Vec::new();
+        for pid in [42, 13] {
+            let endpoint = format!(r"\\.\pipe\agyrs-reload-test-{}-{pid}", std::process::id());
+            let mut pipe = ServerOptions::new()
+                .first_pipe_instance(true)
+                .reject_remote_clients(true)
+                .create(&endpoint)
+                .unwrap();
+            let both_windows = Arc::clone(&ready);
+            windows.push(tokio::spawn(async move {
+                pipe.connect().await.unwrap();
+                let mut line = String::new();
+                BufReader::new(&mut pipe)
+                    .read_line(&mut line)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&line).unwrap()["op"],
+                    "reload"
+                );
+                both_windows.wait().await;
+                pipe.write_all(format!("{{\"ok\":true,\"pid\":{pid}}}\n").as_bytes())
+                    .await
+                    .unwrap();
+            }));
+            records.push((
+                std::path::PathBuf::new(),
+                SupervisorDiscoveryRecord {
+                    version: IPC_PROTOCOL_VERSION,
+                    pid,
+                    endpoint,
+                    token: "reload-fixture-token".into(),
+                    exe_path: String::new(),
+                    plugin_root: None,
+                    worker_pid: pid + 1,
+                    worker_sha256: None,
+                    created_at_ms: now_unix_ms(),
+                    process_creation_100ns: None,
+                },
+            ));
+        }
+        let opts = Arc::new(parse_reload_args(&[]).unwrap().unwrap());
+        let replies = timeout(Duration::from_secs(3), request_supervisors(records, &opts))
+            .await
+            .expect("both windows must receive reload before either replies");
+        for window in windows {
+            window.await.unwrap();
+        }
+        assert_eq!(replies.len(), 2);
+        assert_eq!(replies[0]["ok"], true);
+        assert_eq!(replies[0]["pid"], 42);
+        assert_eq!(replies[1]["ok"], true);
+        assert_eq!(replies[1]["pid"], 13);
     }
 
     #[test]

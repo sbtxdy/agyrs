@@ -1,15 +1,15 @@
 //! OS file-watcher lifecycle, dirty event ingestion, write-through queuing, and path keys.
 
-use super::ast_cache::FileFingerprint;
-use super::repo::RepoHandle;
+use super::repo::{RepoHandle, overlaps_path};
+use super::sync::run_on_sync_pool;
 use crate::paths::{
-    DEFAULT_IGNORE_DIRS, canonicalize_best_effort, normalize_lexical, rel_posix_under,
-    strip_windows_verbatim, to_posix_path,
+    canonicalize_best_effort, default_ignored_dir, is_output_dir, normalize_lexical,
+    rel_posix_under, strip_windows_verbatim, to_posix_path,
 };
 use notify::event::{CreateKind, ModifyKind, RemoveKind};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,12 +20,120 @@ const DIRTY_PATH_PROMOTE_THRESHOLD: usize = 256;
 const MAX_FORCED_REHASH_PATHS: usize = 512;
 const MAX_UNREADABLE_RETRY_ATTEMPTS: u8 = 8;
 
+pub(super) fn prunes_directory(path: &Path, overrides: &crate::ignore_rules::RootIgnore) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(default_ignored_dir)
+        && !overrides.allows_default_dir(path)
+}
+
+pub(super) fn in_pruned_directory(
+    path: &Path,
+    relative: &str,
+    is_directory: bool,
+    overrides: &crate::ignore_rules::RootIgnore,
+) -> bool {
+    relative.split('/').any(default_ignored_dir)
+        && path
+            .ancestors()
+            .take(relative.split('/').count())
+            .skip(usize::from(!is_directory))
+            .any(|part| prunes_directory(part, overrides))
+}
+
+/// Git can track files even under default-pruned directories. Resolve only these two
+/// high-volume prefixes, lazily on the sync pool, never from the OS notification thread.
+enum TrackedOutputs {
+    Known(BTreeSet<PathBuf>),
+    Uncertain,
+}
+
+impl TrackedOutputs {
+    fn load(root: &Path) -> Self {
+        let Some(git_root) = crate::paths::find_git_root(root) else {
+            return Self::Known(BTreeSet::new());
+        };
+        // A linked worktree's index is outside this watch. Do not cache a negative answer.
+        if git_root != root
+            || !root
+                .join(".git")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_dir())
+            || [
+                "GIT_DIR",
+                "GIT_WORK_TREE",
+                "GIT_INDEX_FILE",
+                "GIT_LITERAL_PATHSPECS",
+                "GIT_NOGLOB_PATHSPECS",
+            ]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some())
+        {
+            return Self::Uncertain;
+        }
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        else {
+            return Self::Uncertain;
+        };
+        const LIMIT: usize = 2 * 1024 * 1024;
+        let out = runtime.block_on(crate::git::exec_hardened_git_raw_async(
+            &[
+                "ls-files",
+                "--cached",
+                "-z",
+                "--",
+                ":(icase,glob)**/target/**",
+                ":(icase,glob)**/node_modules/**",
+                ":(icase,glob)**/target",
+                ":(icase,glob)**/node_modules",
+            ],
+            root,
+            1_000,
+            LIMIT + 1,
+            1024,
+        ));
+        if out.exit_code != Some(0)
+            || out.timed_out
+            || out.error.is_some()
+            || !out.stderr.is_empty()
+            || out.stdout.len() > LIMIT
+            || (!out.stdout.is_empty() && !out.stdout.ends_with(&[0]))
+        {
+            return Self::Uncertain;
+        }
+        let Ok(paths) = std::str::from_utf8(&out.stdout) else {
+            return Self::Uncertain;
+        };
+        Self::Known(
+            paths
+                .split_terminator('\0')
+                .map(|rel| PathBuf::from(rel.to_lowercase()))
+                .collect(),
+        )
+    }
+
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Known(paths) if paths.is_empty())
+    }
+
+    fn overlaps(&self, key: &Path) -> bool {
+        let Self::Known(paths) = self else {
+            return true;
+        };
+        overlaps_path(paths, key)
+    }
+}
+
 /// Explicit write-through paths that must bypass `(len, mtime_ns)` reuse on full catalog sync
 /// so equal-length same-tick edits are never masked by stale fingerprints.
 #[derive(Debug, Default)]
 pub(super) struct ForcedRehash {
     pub(super) all: bool,
     pub(super) keys: HashSet<PathBuf>,
+    /// Entries without resident content may still have a cached parse from before the gap.
+    pub(super) after_idle: bool,
 }
 
 impl ForcedRehash {
@@ -54,8 +162,53 @@ pub(super) struct DirtyState {
     pub(super) pending_unreadable: HashMap<PathBuf, (PathBuf, Instant, u8)>,
     pub(super) git_meta_dirty: bool,
     pub(super) worktree_event_dirty: bool,
+    tracked_outputs: Option<TrackedOutputs>,
+    output_index_generation: u64,
+    pending_outputs: HashSet<PathBuf>,
+    pending_outputs_overflow: bool,
     pub(super) root_removed: bool,
     pub(super) restart_watcher: bool,
+}
+
+impl DirtyState {
+    pub(super) fn has_pending_outputs(&self) -> bool {
+        !self.pending_outputs.is_empty()
+    }
+
+    fn forget_tracked_outputs(&mut self) {
+        self.output_index_generation = self.output_index_generation.wrapping_add(1);
+        self.tracked_outputs = None;
+    }
+
+    fn note_worktree_event(&mut self, rel: &str, known_file: bool) {
+        if self.worktree_event_dirty {
+            return;
+        }
+        let directories = if known_file {
+            rel.rsplit_once('/').map_or("", |(parent, _)| parent)
+        } else {
+            rel
+        };
+        if !directories.split('/').any(is_output_dir) {
+            self.worktree_event_dirty = true;
+            return;
+        }
+        if self
+            .tracked_outputs
+            .as_ref()
+            .is_some_and(TrackedOutputs::is_empty)
+        {
+            return;
+        }
+        let key = PathBuf::from(rel.to_lowercase());
+        if let Some(tracked) = &self.tracked_outputs {
+            self.worktree_event_dirty = tracked.overlaps(&key);
+        } else if self.pending_outputs.len() < DIRTY_PATH_PROMOTE_THRESHOLD {
+            self.pending_outputs.insert(key);
+        } else {
+            self.pending_outputs_overflow = true;
+        }
+    }
 }
 
 fn unreadable_retry_delay(prev_attempts: u8) -> Duration {
@@ -74,6 +227,33 @@ fn unreadable_retry_delay(prev_attempts: u8) -> Duration {
 pub(super) type RepoWatcher = RecommendedWatcher;
 
 impl RepoHandle {
+    /// Serialize classification with normal dirty draining, but release the callback mutex
+    /// for Git I/O. A concurrent index replacement makes the entire batch uncertain.
+    pub(super) fn lock_dirty_for_sync(&self) -> parking_lot::MutexGuard<'_, DirtyState> {
+        let mut d = self.dirty.lock();
+        if !d.has_pending_outputs() {
+            return d;
+        }
+        if !d.worktree_event_dirty {
+            let generation = d.output_index_generation;
+            drop(d);
+            let root = self.root.clone();
+            let tracked = run_on_sync_pool(move || TrackedOutputs::load(&root));
+            d = self.dirty.lock();
+            if generation == d.output_index_generation {
+                let hit = d.pending_outputs.iter().any(|p| tracked.overlaps(p))
+                    || (d.pending_outputs_overflow && !tracked.is_empty());
+                d.worktree_event_dirty |= hit;
+                d.tracked_outputs = Some(tracked);
+            } else {
+                d.worktree_event_dirty = true;
+            }
+        }
+        d.pending_outputs.clear();
+        d.pending_outputs_overflow = false;
+        d
+    }
+
     pub(super) fn has_watcher_or_needs_restart(&self) -> bool {
         self.state.read().watcher_active || self.dirty.lock().restart_watcher
     }
@@ -83,22 +263,21 @@ impl RepoHandle {
             return None;
         }
         let watcher = self.watcher.lock().take()?;
-        let mut state = self.state.write();
-        state.watcher_active = false;
-        // Files may be replaced with the same size and mtime while nobody is listening.
-        for file in &mut state.files {
-            file.fingerprint = FileFingerprint::INVALID;
-        }
-        state.refresh_decode_skip_indices();
-        #[cfg(debug_assertions)]
-        state.debug_assert_invariants();
-        drop(state);
-        self.ast_cache.invalidate_root(&self.root);
+        // Keep the pre-gap fingerprints and change stamps for the watch-before-walk restart.
+        self.state.write().watcher_active = false;
         let mut dirty = self.dirty.lock();
+        dirty.forget_tracked_outputs();
         dirty.full_rescan = true;
         dirty.restart_watcher = true;
         dirty.worktree_event_dirty = true;
         dirty.git_meta_dirty = true;
+        Some(watcher)
+    }
+
+    /// Takes the OS watcher handle without dropping it under the registry lock.
+    pub(super) fn take_watcher(&self) -> Option<RepoWatcher> {
+        let watcher = self.watcher.lock().take()?;
+        self.state.write().watcher_active = false;
         Some(watcher)
     }
 
@@ -117,6 +296,7 @@ impl RepoHandle {
     /// Marks the repository for a full catalog rescan (e.g. after external git drift).
     pub(super) fn mark_full_rescan(&self) {
         let mut d = self.dirty.lock();
+        d.forget_tracked_outputs();
         d.full_rescan = true;
         d.force_rehash_all = true;
         d.forced_rehash_paths.clear();
@@ -166,6 +346,7 @@ impl RepoHandle {
         d.worktree_event_dirty = true;
         for norm in normalized {
             if path_is_under_dir(&self.root, &norm) {
+                d.forget_tracked_outputs();
                 d.force_rehash_all = true;
                 d.forced_rehash_paths.clear();
                 d.full_rescan = true;
@@ -292,6 +473,7 @@ pub(super) fn handle_notify_event(
 ) {
     let Ok(event) = res else {
         let mut d = dirty.lock();
+        d.forget_tracked_outputs();
         d.full_rescan = true;
         d.git_meta_dirty = true;
         d.worktree_event_dirty = true;
@@ -300,6 +482,7 @@ pub(super) fn handle_notify_event(
 
     if event.need_rescan() {
         let mut d = dirty.lock();
+        d.forget_tracked_outputs();
         d.full_rescan = true;
         d.git_meta_dirty = true;
         d.worktree_event_dirty = true;
@@ -309,6 +492,12 @@ pub(super) fn handle_notify_event(
     let is_structural = matches!(
         event.kind,
         EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
+    );
+    let known_file = matches!(
+        event.kind,
+        EventKind::Create(CreateKind::File)
+            | EventKind::Remove(RemoveKind::File)
+            | EventKind::Modify(ModifyKind::Data(_))
     );
     let is_lifecycle_or_rename = matches!(
         event.kind,
@@ -342,6 +531,13 @@ pub(super) fn handle_notify_event(
             if rel_cmp == ".git/info/exclude" {
                 d.full_rescan = true;
             }
+            if matches!(
+                rel_cmp.as_str(),
+                ".git" | ".git/index" | ".git/config" | ".git/config.worktree"
+            ) || rel_cmp.starts_with(".git/sharedindex.")
+            {
+                d.forget_tracked_outputs();
+            }
             d.git_meta_dirty = true;
             continue;
         }
@@ -351,25 +547,13 @@ pub(super) fn handle_notify_event(
             continue;
         }
 
-        // Any non-`.git` non-transient path change (including tracked files inside `vendor/`,
-        // `dist/`, `.github/`, or force-added gitignored files) invalidates worktree diff caches
-        // without triggering unnecessary catalog rescans.
-        d.worktree_event_dirty = true;
+        // Diff visibility and catalog membership are independent. `dist/` and `vendor/`
+        // still invalidate worktree diffs even when the walk prunes the entire directory.
+        d.note_worktree_event(&rel_posix, known_file);
 
-        // Ignore catalog churn under DEFAULT_IGNORE_DIRS (node_modules, target, dist, etc.).
-        let ignored_dir_hit = rel_posix
-            .split('/')
-            .any(|seg| DEFAULT_IGNORE_DIRS.contains(&seg))
-            && path
-                .ancestors()
-                .take_while(|part| *part != root)
-                .any(|part| {
-                    part.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| DEFAULT_IGNORE_DIRS.contains(&name))
-                        && !d.directory_overrides.allows_default_dir(part)
-                });
-        if ignored_dir_hit {
+        // The walk prunes directories only. Leave ambiguous leaf events to the stat pass:
+        // a regular file or a symlink can also be called `target` or `vendor`.
+        if in_pruned_directory(&path, &rel_posix, is_structural, &d.directory_overrides) {
             continue;
         }
 

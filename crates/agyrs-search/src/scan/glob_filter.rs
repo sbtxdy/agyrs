@@ -2,7 +2,7 @@
 
 use crate::parse::types::{GlobKind, SearchQuery, SearchQueryType};
 use agyrs_core::lang::{is_lockfile_path, is_minified_asset_path, is_sourcemap_path};
-use agyrs_core::paths::{DEFAULT_IGNORE_DIRS, to_posix_path};
+use agyrs_core::paths::{DEFAULT_IGNORE_DIRS, is_output_dir, to_posix_path};
 use globset::{GlobBuilder, GlobMatcher};
 use std::collections::HashSet;
 use std::path::Path;
@@ -112,7 +112,7 @@ impl ParsedGlobFilter {
 
     pub fn targets_dir(&self, dir: &str) -> bool {
         self.positives.iter().any(|rule| {
-            if self.case_sensitive {
+            if self.case_sensitive && !is_output_dir(dir) {
                 glob_targets_dir(&rule.pattern, dir)
             } else {
                 to_posix_path(&rule.pattern)

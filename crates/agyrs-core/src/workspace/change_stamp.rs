@@ -3,38 +3,12 @@ use super::FileFingerprint;
 use std::fs::File;
 use std::path::Path;
 
-#[cfg(windows)]
-type ChangeProbe = fn(&File) -> Option<[u64; 3]>;
-#[cfg(windows)]
-static PROBE: std::sync::OnceLock<ChangeProbe> = std::sync::OnceLock::new();
-
-/// The Windows host supplies the native handle query before starting any workers.
-#[cfg(windows)]
-pub fn register_file_change_probe(probe: ChangeProbe) {
-    let _ = PROBE.set(probe);
-}
-
-// The core test executable has no Windows host. Fixtures that need a reusable
-// identity supply this probe. The ZIP workflow exercises the native change clock.
-#[cfg(all(test, windows))]
-pub(super) fn register_fixture_probe() {
-    register_file_change_probe(|file| {
-        use std::os::windows::fs::MetadataExt;
-        Some([1, 1, file.metadata().ok()?.creation_time()])
-    });
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FileChangeStamp(pub(super) [u64; 3]);
 
 impl FileChangeStamp {
-    pub fn has_probe() -> bool {
-        #[cfg(windows)]
-        {
-            PROBE.get().is_some()
-        }
-        #[cfg(not(windows))]
-        false
+    pub const fn has_probe() -> bool {
+        cfg!(windows)
     }
 
     /// Capture the change clock on the same handle used to read a snapshot.
@@ -42,9 +16,7 @@ impl FileChangeStamp {
     pub fn capture(_file: &File) -> Self {
         #[cfg(windows)]
         {
-            PROBE
-                .get()
-                .and_then(|probe| probe(_file))
+            agyrs_win32::win32::file_change_stamp(_file)
                 .filter(|s| s[2] != 0)
                 .map(Self)
                 .unwrap_or_default()
@@ -58,12 +30,6 @@ impl FileChangeStamp {
     pub fn probe_regular_file(path: &Path) -> Option<(FileFingerprint, Self)> {
         #[cfg(windows)]
         {
-            if PROBE.get().is_none() {
-                let meta = std::fs::symlink_metadata(path).ok()?;
-                return meta
-                    .is_file()
-                    .then(|| (FileFingerprint::from_metadata(&meta), Self::default()));
-            }
             use std::os::windows::fs::OpenOptionsExt;
             const FILE_READ_ATTRIBUTES: u32 = 0x80;
             const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;

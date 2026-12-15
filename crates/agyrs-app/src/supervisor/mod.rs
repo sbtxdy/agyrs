@@ -1,6 +1,7 @@
 //! Thin stdio supervisor implementing blue-green MCP hot-reload and busy-defer handover.
 
 pub mod control;
+mod output;
 pub mod protocol;
 mod proxy;
 pub mod reload_cli;
@@ -13,7 +14,8 @@ use agyrs_core::mcp_proto::{
     WireFormat, read_frame,
 };
 use control::{ControlCommand, SupervisorControl};
-use protocol::{BootstrapState, SwappedWorker};
+use output::{finish_host_writer, write_host_frames};
+use protocol::BootstrapState;
 use proxy::{ActiveWorker, ProxyCtx, ProxyState, SwapInFlight};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -83,7 +85,7 @@ pub async fn run_proxy<R, W>(
 ) -> io::Result<()>
 where
     R: AsyncBufRead + Unpin + Send + 'static,
-    W: AsyncWrite + Unpin,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     let (host_tx, mut host_rx) = mpsc::channel::<HostReadEvent>(16);
     let input_closed = CancellationToken::new();
@@ -126,10 +128,17 @@ where
         }
     });
 
+    let (output_tx, output_rx) = mpsc::channel(16);
+    let writer = tokio::spawn(write_host_frames(
+        host_writer,
+        output_rx,
+        input_closed.clone(),
+    ));
     let (worker_tx, mut worker_rx) = mpsc::channel::<WorkerReadEvent>(32);
     let initial_reader = spawn_worker_reader(1, initial_worker.stdout, worker_tx.clone());
     let mut ctx = ProxyCtx {
-        host_writer,
+        host_writer: output_tx.clone(),
+        pending_output: Default::default(),
         host_input_closed: input_closed.clone(),
         host_format: None,
         spawner,
@@ -141,8 +150,8 @@ where
             pid: initial_worker.pid,
             sha256: initial_worker.sha256,
             file_stamp: initial_worker.file_stamp,
-            shutdown: initial_worker.shutdown,
-            reader_task: initial_reader,
+            shutdown: Some(initial_worker.shutdown),
+            reader_task: Some(initial_reader),
         },
         next_gen: 1,
         sup_seq: 0,
@@ -159,6 +168,7 @@ where
         swap_in_flight: None,
         followup_reloads: Vec::new(),
         active_exited_during_swap: false,
+        ipc_pause_requested: initial_worker.ipc_starts_paused,
         teardown_tasks: JoinSet::new(),
         last_active_jobs: None,
         last_has_checkpoints: false,
@@ -168,13 +178,23 @@ where
         last_ambiguous_session_roots: Vec::new(),
         last_checkpoint_sessions: Default::default(),
         last_drift_check: Instant::now(),
+        fingerprints: JoinSet::new(),
         crash_times: VecDeque::new(),
     };
+    if ctx.active.sha256.is_none()
+        && let Some(stamp) = ctx.active.file_stamp
+    {
+        ctx.start_fingerprint(stamp);
+    }
 
     let worker_input_closed = CancellationToken::new();
     let proxy = async {
         let mut draining = false;
+        if ctx.enable_active_ipc().await.is_err() {
+            ctx.recover_unexpected_worker_exit().await?;
+        }
         loop {
+            ctx.pump_host_output();
             let has_swap = ctx.swap_in_flight.is_some();
             if draining && !has_swap && ctx.pending_host_queue.is_empty() {
                 if ctx.in_flight_client_reqs.is_empty() {
@@ -182,15 +202,37 @@ where
                 }
                 // Closing the pipe starts the worker's cancellation and rollback grace.
                 // Keep its stdout reader alive until the last outstanding reply arrives.
-                if ctx.active.stdin.take().is_some() {
+                if ctx.active.stdin.is_some() {
+                    ctx.active.close_input(&mut ctx.teardown_tasks);
                     worker_input_closed.cancel();
+                }
+            }
+            let reader_done = ctx.active.reader_task.is_none();
+            if reader_done
+                && worker_rx.is_empty()
+                && !ctx.active_exited_during_swap
+                && !matches!(ctx.state, ProxyState::Recovering)
+            {
+                if has_swap {
+                    ctx.active_exited_during_swap = true;
+                } else if ctx.active.stdin.is_none() {
+                    break Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "Worker exited with pending replies",
+                    ));
+                } else {
+                    ctx.recover_unexpected_worker_exit().await?;
+                    continue;
                 }
             }
             let deadline = ctx.state.deadline().filter(|_| ctx.active.stdin.is_some());
             let has_teardowns = !ctx.teardown_tasks.is_empty();
+            let backpressured = !ctx.pending_output.is_empty();
+            let pause_host = backpressured && !input_closed.is_cancelled();
+            let process_exited = ctx.active.stdin.is_some() && ctx.active.shutdown.is_none();
 
             tokio::select! {
-                ev = host_rx.recv(), if !draining => {
+                ev = host_rx.recv(), if !draining && !pause_host => {
                     match ev {
                         None | Some(HostReadEvent::Eof) => {
                             cmd_rx.close();
@@ -214,9 +256,7 @@ where
                                 "error": rpc_err.to_json_error(),
                             })
                             .to_string();
-                            if let Err(err) = ctx.send_to_host(err_json).await {
-                                break Err(err);
-                            }
+                            ctx.send_to_host(err_json)?;
                         }
                         Some(HostReadEvent::Message(fmt, bytes)) => {
                             if !bytes.iter().all(u8::is_ascii_whitespace) {
@@ -228,20 +268,32 @@ where
                         }
                     }
                 }
-                Some(ev) = worker_rx.recv() => {
-                    if ev.generation != ctx.active.generation {
+                // EOF wakes us even when ordinary input is backpressured. The host
+                // reader can only have its bounded channel left to hand over then.
+                () = input_closed.cancelled(), if pause_host => {}
+                permit = output_tx.reserve(), if backpressured => {
+                    let Ok(permit) = permit else { break Ok(()) };
+                    ctx.pending_output.send_next(permit);
+                }
+                result = async {
+                    ctx.active.reader_task.as_mut().expect("live worker reader guarded by !reader_done").await
+                }, if !reader_done => {
+                    ctx.active.reader_task.take();
+                    result.map_err(io::Error::other)?;
+                }
+                // A dead child may have filled the reader channel before the reader
+                // could reach EOF. Observe exit separately and drain in wire order.
+                () = async {
+                    ctx.active.shutdown.as_mut().expect("child exit watch is enabled only before shutdown is taken").await
+                },
+                    if backpressured && !reader_done && ctx.active.shutdown.is_some() => {
+                    ctx.active.shutdown.take();
+                }
+                Some(ev) = worker_rx.recv(), if !backpressured || reader_done || process_exited => {
+                    if ev.generation != ctx.active.generation || matches!(ctx.state, ProxyState::Recovering) {
                         continue;
                     }
                     match ev.frame {
-                        WorkerFrame::Eof => {
-                            if has_swap {
-                                ctx.active_exited_during_swap = true;
-                            } else if ctx.active.stdin.is_none() {
-                                break Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Worker exited with pending replies"));
-                            } else if let Err(err) = ctx.recover_unexpected_worker_exit().await {
-                                break Err(err);
-                            }
-                        }
                         WorkerFrame::Invalid => {}
                         WorkerFrame::Message(bytes) => {
                             if let Err(err) = ctx.handle_worker_bytes(&bytes).await {
@@ -265,13 +317,28 @@ where
                         break Err(err);
                     }
                 }
-                Some(_) = ctx.teardown_tasks.join_next(), if has_teardowns => {}
+                Some(result) = ctx.teardown_tasks.join_next(), if has_teardowns => {
+                    result.map_err(io::Error::other)?;
+                }
+                Some(hash) = ctx.fingerprints.join_next(), if !ctx.fingerprints.is_empty() => {
+                    if let Ok((generation, stamp, Some(digest))) = hash
+                        && generation == ctx.active.generation && !draining
+                    {
+                        ctx.handle_fingerprint(stamp, digest).await?;
+                    }
+                    if matches!(ctx.state, ProxyState::CheckingHash { .. })
+                        && (ctx.active.sha256.is_some() || ctx.fingerprints.is_empty())
+                    {
+                        ctx.resolve_hash_check().await?;
+                    }
+                }
             }
         }
     };
     let loop_res = tokio::select! {
         biased;
         () = host_exit.cancelled() => Ok(()),
+        () = output_tx.closed() => Ok(()), // Propagate the writer's transport error below.
         result = proxy => result,
         // Bound queue handover separately so even a slow swap leaves the worker its
         // full request and output drain windows. Each blocked host write has its own cap.
@@ -284,13 +351,17 @@ where
     };
 
     host_reader_task.abort();
-    ctx.shutdown().await;
-    loop_res
+    let pending = std::mem::take(&mut ctx.pending_output);
+    let (output_result, shutdown_result) = tokio::join!(
+        finish_host_writer(writer, output_tx, pending, host_exit),
+        ctx.shutdown()
+    );
+    shutdown_result.and(output_result).and(loop_res)
 }
 
 async fn await_opt_swap(
     swap: &mut Option<SwapInFlight>,
-) -> Result<Result<SwappedWorker, String>, tokio::task::JoinError> {
+) -> Result<reload_flow::SwapResult, tokio::task::JoinError> {
     match swap.as_mut() {
         Some(in_flight) => (&mut in_flight.task).await,
         None => std::future::pending().await,

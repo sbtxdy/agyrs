@@ -4,8 +4,9 @@ use super::FileChangeStamp;
 use super::ast_cache::FileFingerprint;
 use super::repo::{
     IndexedDecodeKind, IndexedDir, MAX_INDEXED_FILE_BYTES, MAX_INDEXED_FILES, cmp_dfs_posix,
-    is_agy_transient_file,
+    is_agy_transient_file, symlink_key,
 };
+use super::repo_watch::prunes_directory;
 use super::trigram::extract_unique_trigrams;
 use crate::encoding::{
     BoundedBytesRead, DetectedEncoding, RequestedEncoding, TextEncodingError, decode_text_vec_core,
@@ -24,7 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Maximum walk depth matching `agyrs-search` / `agyrs-analyze`.
-const MAX_WALK_DEPTH: usize = 32;
+pub(super) const MAX_WALK_DEPTH: usize = 32;
 /// Maximum sampled blind-spot / unreadable paths recorded per catalog walk (matching `agyrs-search`).
 const MAX_WALK_SKIP_SAMPLES: usize = 5;
 
@@ -211,7 +212,7 @@ pub(super) struct WalkedCatalogFile {
 pub(super) struct WalkedCatalog {
     pub(super) files: Vec<WalkedCatalogFile>,
     pub(super) dirs: Vec<IndexedDir>,
-    pub(super) has_symlinks: bool,
+    pub(super) symlink_paths: BTreeSet<PathBuf>,
     pub(super) truncated: bool,
     pub(super) unreachable_dirs: usize,
     pub(super) unreachable_dir_samples: Vec<String>,
@@ -286,14 +287,15 @@ pub(super) fn walk_workspace_catalog(
     in_git_repo: bool,
     overrides: Arc<RootIgnore>,
 ) -> WalkedCatalog {
-    let builder = repo_walk_with_overrides(root, MAX_WALK_DEPTH, in_git_repo, overrides);
+    let builder =
+        repo_walk_with_overrides(root, MAX_WALK_DEPTH, in_git_repo, Arc::clone(&overrides));
 
     type WalkErrorBatch = Vec<(bool, String)>;
 
     let file_batches: Arc<Mutex<Vec<Vec<WalkedCatalogFile>>>> = Arc::new(Mutex::new(Vec::new()));
     let dir_batches: Arc<Mutex<Vec<Vec<IndexedDir>>>> = Arc::new(Mutex::new(Vec::new()));
     let error_batches: Arc<Mutex<Vec<WalkErrorBatch>>> = Arc::new(Mutex::new(Vec::new()));
-    let has_symlinks = Arc::new(AtomicBool::new(false));
+    let symlink_paths = Arc::new(Mutex::new(BTreeSet::new()));
     let truncated = Arc::new(AtomicBool::new(false));
     let file_count = Arc::new(AtomicU64::new(0));
     let root_owned = root.to_path_buf();
@@ -302,7 +304,8 @@ pub(super) fn walk_workspace_catalog(
         let f_batches = Arc::clone(&file_batches);
         let d_batches = Arc::clone(&dir_batches);
         let e_batches = Arc::clone(&error_batches);
-        let syms = Arc::clone(&has_symlinks);
+        let syms = Arc::clone(&symlink_paths);
+        let overrides = Arc::clone(&overrides);
         let trunc = Arc::clone(&truncated);
         let cnt = Arc::clone(&file_count);
         let root_ref = root_owned.clone();
@@ -349,13 +352,6 @@ pub(super) fn walk_workspace_catalog(
             if entry.depth() == 0 {
                 return WalkState::Continue;
             }
-            if entry.path_is_symlink() {
-                syms.store(true, Ordering::Relaxed);
-                return WalkState::Continue;
-            }
-            let Some(ft) = entry.file_type() else {
-                return WalkState::Continue;
-            };
             let path = entry.path();
             let Ok(rel) = path.strip_prefix(&root_ref) else {
                 return WalkState::Continue;
@@ -364,8 +360,19 @@ pub(super) fn walk_workspace_catalog(
             if rel_posix.is_empty() {
                 return WalkState::Continue;
             }
+            if entry.path_is_symlink() {
+                syms.lock().insert(symlink_key(&rel_posix));
+                return WalkState::Skip;
+            }
+            let Some(ft) = entry.file_type() else {
+                return WalkState::Continue;
+            };
 
             if ft.is_dir() {
+                // Match the watcher's ASCII-folded output directories even on a fresh walk.
+                if prunes_directory(path, &overrides) {
+                    return WalkState::Skip;
+                }
                 let mtime_ns = entry
                     .metadata()
                     .ok()
@@ -449,7 +456,7 @@ pub(super) fn walk_workspace_catalog(
     WalkedCatalog {
         files,
         dirs,
-        has_symlinks: has_symlinks.load(Ordering::Relaxed),
+        symlink_paths: std::mem::take(&mut *symlink_paths.lock()),
         truncated: truncated.load(Ordering::Relaxed),
         unreachable_dirs,
         unreachable_dir_samples,

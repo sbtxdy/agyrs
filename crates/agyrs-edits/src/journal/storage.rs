@@ -1,4 +1,7 @@
 mod reload;
+mod retention;
+
+pub(crate) use retention::sweep_expired_checkpoints_with_ttl;
 
 use super::registry::CheckpointScope;
 use super::{Record, digest, now_ms};
@@ -26,6 +29,7 @@ pub const MAX_CHECKPOINT_MAX_BYTES: usize = 1024 * 1024 * 1024;
 pub(super) const SESSION_META_VERSION: u32 = 1;
 const PERSISTENT_CHECKPOINT_TTL: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const PERIODIC_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_SESSION_RECORDS: usize = 512;
 const SWEEP_STAMP_FILE: &str = ".sweep-stamp";
 const DIRECTORY_LOCK: &str = ".directories.lock";
 const SESSION_LEASE: &str = "session.lock";
@@ -246,6 +250,33 @@ fn open_lock(path: &Path) -> io::Result<File> {
         .open(path)
 }
 
+fn try_shared_existing(path: &Path) -> io::Result<Option<File>> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(io::Error::other("invalid checkpoint lock file")),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let lease = File::open(path)?;
+    lease.try_lock_shared()?;
+    Ok(Some(lease))
+}
+
+pub(super) fn try_read_directories(dir: &Path) -> io::Result<Option<File>> {
+    let root = dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| io::Error::other("missing checkpoint root"))?;
+    try_shared_existing(&root.join(DIRECTORY_LOCK))
+}
+
+pub(super) fn try_read_lease(dir: &Path) -> io::Result<Option<File>> {
+    match try_shared_existing(&dir.join(SESSION_LEASE))? {
+        Some(lease) => Ok(Some(lease)),
+        None => try_read_directories(dir),
+    }
+}
+
 const ORPHAN_TX_GRACE: Duration = Duration::from_secs(60);
 fn collect_orphans(base: &Path) {
     collect_orphans_with_grace(base, ORPHAN_TX_GRACE);
@@ -302,98 +333,24 @@ fn resolve_tx_store_dir() -> Option<PathBuf> {
         .map(|base| base.join("agyrs").join("tx"))
 }
 
-fn is_session_dir_expired(session_dir: &Path, dir_meta: &fs::Metadata, ttl: Duration) -> bool {
-    let meta_path = session_dir.join("meta.json");
-    match retry_windows_sharing(|| fs::read(&meta_path)) {
-        Ok(bytes) => {
-            if let Ok(meta) = serde_json::from_slice::<SessionMeta>(&bytes) {
-                return now_ms().saturating_sub(meta.updated_at_ms) > ttl.as_millis();
-            }
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return false,
-    }
-    dir_meta
-        .modified()
-        .ok()
-        .and_then(|t| t.elapsed().ok())
-        .is_some_and(|elapsed| elapsed > ttl)
-}
-
-fn try_lock_existing(path: &Path) -> io::Result<Option<File>> {
-    let file = match File::open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    file.try_lock()?;
-    Ok(Some(file))
-}
-
-// Windows may need both inner handles closed before removal. Return the outer
-// lock so an opener cannot reuse the session path until removal has finished.
-fn claim_expired_session(dir: &Path, ttl: Duration, lock_path: &Path) -> io::Result<Option<File>> {
-    let directories = open_lock(lock_path)?;
-    directories.try_lock()?;
-    let _lease = try_lock_existing(&dir.join(SESSION_LEASE))?;
-    let _tx = try_lock_existing(&dir.join("tx.lock"))?;
-    let meta = fs::symlink_metadata(dir)?;
-    Ok((meta.is_dir() && is_session_dir_expired(dir, &meta, ttl)).then_some(directories))
-}
-
-pub(crate) fn sweep_expired_checkpoints_with_ttl(
-    checkpoints_root: &Path,
-    ttl: Duration,
-    skip_dir: Option<&Path>,
-) {
-    let Ok(root_meta) = fs::symlink_metadata(checkpoints_root) else {
+/// Sweeps orphaned temporary transactions and enforces persistent checkpoint retention.
+pub(super) fn maybe_periodic_sweep_for_scope(scope: &CheckpointScope) {
+    let Some(plugin_data) = resolve_plugin_data_dir() else {
         return;
     };
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
-        return;
-    }
-    let Ok(ws_entries) = fs::read_dir(checkpoints_root) else {
-        return;
-    };
-    let lock_path = checkpoints_root.join(DIRECTORY_LOCK);
-    for ws_entry in ws_entries.flatten() {
-        let ws_path = ws_entry.path();
-        let Ok(ws_meta) = fs::symlink_metadata(&ws_path) else {
-            continue;
-        };
-        if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() {
-            continue;
-        }
-        let Ok(sess_entries) = fs::read_dir(&ws_path) else {
-            continue;
-        };
-        for sess_entry in sess_entries.flatten() {
-            let sess_path = sess_entry.path();
-            if skip_dir.is_some_and(|skip| skip == sess_path.as_path()) {
-                continue;
-            }
-            let Ok(sess_meta) = fs::symlink_metadata(&sess_path) else {
-                continue;
-            };
-            if sess_meta.file_type().is_symlink()
-                || !sess_meta.is_dir()
-                || !is_session_dir_expired(&sess_path, &sess_meta, ttl)
-            {
-                continue;
-            }
-            if let Ok(Some(_guard)) = claim_expired_session(&sess_path, ttl, &lock_path) {
-                let _ = fs::remove_dir_all(&sess_path);
-            }
-        }
-        if let Ok(directories) = open_lock(&lock_path)
-            && directories.try_lock().is_ok()
-        {
-            let _ = fs::remove_dir(&ws_path);
-        }
+    let checkpoints_root = plugin_data.join("checkpoints");
+    if let Some(_guard) = claim_periodic_sweep(&checkpoints_root) {
+        let current_dir = checkpoints_root
+            .join(&scope.workspace_key)
+            .join(&scope.session_key);
+        sweep_expired_checkpoints_with_ttl(
+            &checkpoints_root,
+            PERSISTENT_CHECKPOINT_TTL,
+            Some(&current_dir),
+        );
     }
 }
 
-/// Sweeps orphaned temporary transaction directories and expired persistent checkpoint scopes (>7 days).
 pub fn sweep_orphan_tx_dirs(workspace_root: &Path) {
     if let Some(store) = resolve_tx_store_dir() {
         let parent_ok = store.parent().is_none_or(|parent| {
@@ -444,7 +401,10 @@ pub(super) fn write_atomic_file(dir: &Path, target_name: &str, bytes: &[u8]) -> 
         return Err(err);
     }
     drop(file);
-    if let Err(err) = retry_windows_sharing(|| fs::rename(&tmp, dir.join(target_name))) {
+    let target = dir.join(target_name);
+    if let Err(err) =
+        retry_windows_sharing(|| agyrs_win32::win32::replace_file_posix(&tmp, &target))
+    {
         let _ = fs::remove_file(&tmp);
         return Err(err);
     }
@@ -650,6 +610,19 @@ impl Session {
         write_new(&path, bytes)
     }
 
+    // PreToolUse and PostToolUse can be separate processes. A before image can
+    // even reuse a blob from an old journal without changing any directory entry.
+    pub(super) fn protect_external_snapshot(&mut self) -> io::Result<()> {
+        if self.persistent {
+            let meta: SessionMeta = serde_json::from_slice(&self.last_meta_bytes)?;
+            if now_ms().saturating_sub(meta.updated_at_ms) > retention::EMPTY_GRACE.as_millis() / 2
+            {
+                self.write_meta_locked()?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn verify_pre_blob(&self, hash: &str) -> io::Result<Vec<u8>> {
         let path = self.dir.join(hash);
         let (bytes, _) = read_file_bytes_capped(&path, self.limit as u64).map_err(|err| {
@@ -789,7 +762,7 @@ impl Session {
                     "checkpoint storage is waiting for locked files to be removed",
                 ));
             }
-            if self.bytes + needed <= self.limit {
+            if self.bytes + needed <= self.limit && self.records.len() < MAX_SESSION_RECORDS {
                 break;
             }
             let id = self
@@ -954,9 +927,12 @@ mod limit_tests {
 
     #[test]
     fn ttl_sweep_claim_excludes_reopen_until_old_directory_is_gone() {
-        use crate::tests::TestDir;
+        use crate::tests::{TestDir, isolated_plugin_data};
         use std::sync::mpsc;
 
+        if !isolated_plugin_data::in_child() {
+            return;
+        }
         let dir = TestDir::new("ttl-claim");
         let root = dir.path().join("checkpoints");
         let ws = dir.path().join("ws");
@@ -978,9 +954,10 @@ mod limit_tests {
         )
         .unwrap();
         let path = root.join(DIRECTORY_LOCK);
-        let claim = || claim_expired_session(&session, PERSISTENT_CHECKPOINT_TTL, &path);
         let reader = open_lock(&session.join("tx.lock")).unwrap();
         reader.lock_shared().unwrap();
+        let candidate = retention::Candidate::scan(&session).unwrap();
+        let claim = || candidate.claim(&path);
         assert!(claim().is_err());
         drop(reader);
 
@@ -1068,6 +1045,34 @@ mod limit_tests {
             "caller after interval elapses must be allowed to sweep again"
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn store_record_evicts_oldest_when_max_session_records_is_reached() {
+        let dir = std::env::temp_dir().join(format!(
+            "ag-max-records-{}-{}",
+            std::process::id(),
+            now_ms() % 100_000
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let mut session = Session::open_in(&dir, DEFAULT_CHECKPOINT_MAX_BYTES).unwrap();
+        let empty_blobs = HashMap::new();
+        let empty_pre = HashMap::new();
+        for id in 1..=(MAX_SESSION_RECORDS as u64 + 3) {
+            let rec = Record {
+                id,
+                root: dir.clone(),
+                ..Default::default()
+            };
+            session
+                .store_record(rec, &empty_blobs, &empty_pre)
+                .expect("store record");
+        }
+        assert_eq!(session.records.len(), MAX_SESSION_RECORDS);
+        assert_eq!(session.records.front().map(|r| r.id), Some(4));
+        drop(session);
         let _ = fs::remove_dir_all(&dir);
     }
 }

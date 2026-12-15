@@ -25,6 +25,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, Metadata};
 use std::io;
 use std::path::{Path, PathBuf};
+use tokio_util::sync::CancellationToken;
 
 pub(crate) fn cas_meta_from_fs(meta: &Metadata) -> CasMetadata {
     // Metadata-only callers have no handle-bound stamp and must compare bytes.
@@ -57,7 +58,7 @@ pub(crate) struct PlannedTextHunks {
 pub(crate) struct HunkOptions<'a> {
     pub(crate) strict_rev: bool,
     pub(crate) analyzer: Option<&'a dyn agyrs_core::AstAnalyzer>,
-    pub(crate) cancel: Option<&'a tokio_util::sync::CancellationToken>,
+    pub(crate) cancel: Option<&'a CancellationToken>,
 }
 
 fn scoped_hunks<'a>(
@@ -259,7 +260,7 @@ pub(crate) fn read_and_plan_text_hunks(
     options: HunkOptions<'_>,
     conflicts: &LockConflicts,
 ) -> Result<PlannedTextHunks, Vec<String>> {
-    let (raw_bytes, meta) = read_file_for_plan(src_path).map_err(|err| {
+    let (raw_bytes, meta) = read_file_for_plan(src_path, options.cancel).map_err(|err| {
         vec![format_capped_read_error(
             &item.rel_path,
             src_path,
@@ -480,6 +481,7 @@ pub(crate) fn plan_delete_entry(
     errors: &mut Vec<String>,
     conflicts: &LockConflicts,
     dir_cache: &DirCaseCache,
+    cancel: Option<&CancellationToken>,
 ) {
     let actual_path = dir_cache
         .resolve_actual_disk_path(&item.write_target_path)
@@ -534,7 +536,7 @@ pub(crate) fn plan_delete_entry(
         errors.push(err);
         return;
     }
-    let (orig_buf, read_meta) = match read_file_for_plan(&actual_path) {
+    let (orig_buf, read_meta) = match read_file_for_plan(&actual_path, cancel) {
         Ok(pair) => pair,
         Err(err) => {
             errors.push(format_capped_read_error(
@@ -578,6 +580,7 @@ fn inspect_existing_create_target(
     item: &MergedEditEntry,
     confirmed_vacated_keys: &HashSet<String>,
     conflicts: &LockConflicts,
+    cancel: Option<&CancellationToken>,
 ) -> Result<DiskSnapshot, String> {
     let lst = match fs::symlink_metadata(&item.write_target_path) {
         Ok(m) => m,
@@ -649,6 +652,7 @@ fn inspect_existing_create_target(
         lst.len(),
         &item.rel_path,
         conflicts,
+        cancel,
     )?;
     Ok(DiskSnapshot::regular(orig_bytes, Some(read_meta)))
 }
@@ -802,6 +806,7 @@ pub(crate) fn plan_create_entry(
     errors: &mut Vec<String>,
     conflicts: &LockConflicts,
     dir_cache: &DirCaseCache,
+    cancel: Option<&CancellationToken>,
 ) {
     let Some(create_text) = item.create.as_deref() else {
         return;
@@ -819,7 +824,7 @@ pub(crate) fn plan_create_entry(
     let source_snapshot = if vacated_in_batch {
         DiskSnapshot::VacatedInBatch
     } else {
-        match inspect_existing_create_target(item, confirmed_vacated_keys, conflicts) {
+        match inspect_existing_create_target(item, confirmed_vacated_keys, conflicts, cancel) {
             Ok(snap) => {
                 if snap.existed()
                     && let Some(actual) =
@@ -906,6 +911,7 @@ pub(crate) fn plan_batch_entries(
             &mut errors,
             conflicts,
             &dir_cache,
+            options.cancel,
         );
     }
     if !renames.is_empty() {
@@ -946,6 +952,7 @@ pub(crate) fn plan_batch_entries(
             &mut e,
             conflicts,
             &dir_cache,
+            options.cancel,
         );
         (p, e)
     };

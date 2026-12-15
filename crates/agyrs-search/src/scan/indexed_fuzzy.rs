@@ -4,8 +4,8 @@ use super::fuzzy::{format_fuzzy_matches, parse_fuzzy_terms, push_fuzzy_candidate
 use super::glob::prepend_scan_banner;
 use super::glob_filter::parse_glob_filter;
 use super::indexed_glob::{
-    align_indexed_sub_prefix, has_blind_spot_scope_mismatch, is_indexed_subdir_tracked,
-    resolve_indexed_repo, strip_sub_prefix, within_max_depth,
+    align_indexed_sub_prefix, has_blind_spot_scope_mismatch, resolve_indexed_repo,
+    strip_sub_prefix, within_max_depth,
 };
 use super::matcher::FileTypeMatcher;
 use super::walk::WalkResult;
@@ -55,18 +55,8 @@ pub(crate) fn try_run_indexed_fuzzy(
     )?;
 
     let state = repo.read_state();
-    let sub_prefix =
-        if cfg!(windows) && !sub_prefix.is_empty() && state.initialized && !state.has_symlinks {
-            align_indexed_sub_prefix(&state, &sub_prefix).unwrap_or(sub_prefix)
-        } else {
-            sub_prefix
-        };
-    if !state.initialized
-        || state.has_symlinks
-        || state.catalog_truncated
-        || !is_indexed_subdir_tracked(&state, &sub_prefix)
-        || has_blind_spot_scope_mismatch(&state, &sub_prefix, query, &[glob_filter.as_ref()])
-    {
+    let sub_prefix = align_indexed_sub_prefix(&state, &sub_prefix)?;
+    if has_blind_spot_scope_mismatch(&state, &sub_prefix, query, &[glob_filter.as_ref()]) {
         return None;
     }
 

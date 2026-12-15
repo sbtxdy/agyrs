@@ -18,6 +18,14 @@ pub(crate) struct RollbackFailure {
     pub(crate) reason: String,
 }
 
+impl fmt::Display for RollbackFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path, self.reason)
+    }
+}
+
+impl std::error::Error for RollbackFailure {}
+
 #[derive(Debug)]
 pub(crate) struct CommitWriteError {
     pub(crate) primary_message: String,
@@ -34,7 +42,7 @@ impl fmt::Display for CommitWriteError {
             let details = self
                 .rollback_failures
                 .iter()
-                .map(|r| format!("{}: {}", r.path, r.reason))
+                .map(ToString::to_string)
                 .collect::<Vec<_>>()
                 .join("; ");
             write!(

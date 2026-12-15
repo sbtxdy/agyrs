@@ -4,6 +4,15 @@ use serde_json::Value;
 use std::borrow::Cow;
 use std::path::{Component, Path, PathBuf};
 
+/// Output directories can be spelled with mixed case in Windows watcher events.
+pub fn is_output_dir(name: &str) -> bool {
+    name.eq_ignore_ascii_case("target") || name.eq_ignore_ascii_case("node_modules")
+}
+
+pub fn default_ignored_dir(name: &str) -> bool {
+    is_output_dir(name) || DEFAULT_IGNORE_DIRS.contains(&name)
+}
+
 /// Shared default directory names ignored by `batch_search`, `agyrs-analyze`, and `session-start`.
 pub const DEFAULT_IGNORE_DIRS: &[&str] = &[
     ".git",

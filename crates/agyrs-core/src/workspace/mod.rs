@@ -23,8 +23,6 @@ pub use catalog::{
     walk_snapshot,
 };
 pub use change_stamp::FileChangeStamp;
-#[cfg(windows)]
-pub use change_stamp::register_file_change_probe;
 pub use content_scope::SearchContentScope;
 pub use repo::{
     IndexedDecodeKind, IndexedDir, IndexedFile, RepoHandle, RepoState, cmp_dfs_posix,

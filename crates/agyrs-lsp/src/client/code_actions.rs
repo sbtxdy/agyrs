@@ -30,6 +30,15 @@ fn rejected(message: &str) -> LspError {
     }
 }
 
+fn requested_kind(kind: &str) -> bool {
+    ["quickfix", "source.addMissingImports"].iter().any(|base| {
+        kind == *base
+            || kind
+                .strip_prefix(base)
+                .is_some_and(|suffix| suffix.starts_with('.'))
+    })
+}
+
 fn parse_actions(
     value: &Value,
     allowed_roots: &[PathBuf],
@@ -47,12 +56,7 @@ fn parse_actions(
             refusal = Some(rejected("refused action without kind"));
             continue;
         };
-        if !["quickfix", "source.addMissingImports"].iter().any(|base| {
-            kind == *base
-                || kind
-                    .strip_prefix(base)
-                    .is_some_and(|suffix| suffix.starts_with('.'))
-        }) {
+        if !requested_kind(kind) {
             continue;
         }
         match parse_text_action(item, allowed_roots) {
@@ -152,6 +156,55 @@ fn validate_text_fix_ops(ops: &[LspWorkspaceFileOp], source: &Path) -> Result<()
 }
 
 impl LspClient {
+    async fn request_text_actions(
+        &self,
+        params: Value,
+        allowed_roots: &[PathBuf],
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<Vec<(String, WorkspaceEdit)>, LspError> {
+        let mut result = self
+            .request_with_retry(METHOD, params, deadline, timeout)
+            .await?;
+        if self.caps.supports_code_action_resolve
+            && let Some(items) = result.as_array_mut()
+        {
+            let mut requests = 0;
+            for action in items {
+                if !action["edit"].is_null()
+                    || !action["command"].is_null()
+                    || !action["disabled"].is_null()
+                    || !action["kind"].as_str().is_some_and(requested_kind)
+                    || action["title"]
+                        .as_str()
+                        .is_none_or(|title| title.trim().is_empty())
+                {
+                    continue;
+                }
+                requests += 1;
+                if requests > MAX_ACTIONS {
+                    return Err(rejected(
+                        "too many unresolved code actions; narrow the target",
+                    ));
+                }
+                let resolved = match self
+                    .request_with_retry("codeAction/resolve", action.clone(), deadline, timeout)
+                    .await
+                {
+                    Ok(item) => item,
+                    Err(LspError::Rpc { .. }) => continue,
+                    Err(error) => return Err(error),
+                };
+                // Only the edit was advertised as resolvable. Reapply the same
+                // command, resource, root and CAS checks to the full response.
+                if resolved["title"] == action["title"] && resolved["kind"] == action["kind"] {
+                    *action = resolved;
+                }
+            }
+        }
+        parse_actions(&result, allowed_roots)
+    }
+
     async fn action_diagnostics(
         &self,
         uri: &str,
@@ -241,12 +294,9 @@ impl LspClient {
                 raw_rev: cursor_rev.to_owned(),
             },
         )]);
-        let mut actions = parse_actions(
-            &self
-                .request_with_retry(METHOD, params.clone(), deadline, timeout)
-                .await?,
-            allowed_roots,
-        )?;
+        let mut actions = self
+            .request_text_actions(params.clone(), allowed_roots, deadline, timeout)
+            .await?;
         let mut refusal = None;
         for (_, edit) in &actions {
             let inputs = edit.existing_inputs();
@@ -279,12 +329,9 @@ impl LspClient {
             }
         }
         if revisions.len() > 1 {
-            actions = parse_actions(
-                &self
-                    .request_with_retry(METHOD, params, deadline, timeout)
-                    .await?,
-                allowed_roots,
-            )?;
+            actions = self
+                .request_text_actions(params, allowed_roots, deadline, timeout)
+                .await?;
         }
         if !self.document_is_current(&source, version, cursor_rev) {
             return Err(rejected("source changed during code action; preview again"));

@@ -241,6 +241,9 @@ fn checkpoint_dir(
 }
 
 fn lock_checkpoint(dir: &Path) -> Result<File, String> {
+    // A retiring session must close tx.lock before Windows lets it detach the
+    // directory. Join the openers' gate until the transaction lock is held.
+    let _directories = storage::try_read_directories(dir).map_err(|err| err.to_string())?;
     let lock_path = dir.join("tx.lock");
     if !fs::symlink_metadata(&lock_path).is_ok_and(|meta| meta.is_file()) {
         return Err("Checkpoint lock unavailable".into());
@@ -280,6 +283,9 @@ pub fn read_checkpoint_evidence<T>(
     let lock = lock_checkpoint(&dir)?;
     let mut session =
         Session::persistent_unopened(&dir, storage::configured_checkpoint_max_bytes());
+    // Keep the journal alive while observe runs without tx.lock. Older journals
+    // may lack a lease; a read-only query must not create one.
+    session.owner = storage::try_read_lease(&dir).map_err(|err| err.to_string())?;
     *session.pending.lock() = registry::pending_snapshot(&scope);
     session
         .load_records_locked(true)
@@ -287,9 +293,8 @@ pub fn read_checkpoint_evidence<T>(
     let mut evidence = session.evidence(&root, target, scope.session_key, verify_session)?;
     drop(lock);
     let current = observe(&root);
-    let stable = File::open(dir.join("tx.lock")).is_ok_and(|lock| {
-        lock.try_lock_shared().is_ok() && matches!(session.persistent_changed_locked(), Ok(false))
-    });
+    let stable = lock_checkpoint(&dir)
+        .is_ok_and(|_lock| matches!(session.persistent_changed_locked(), Ok(false)));
     evidence.partial |= !stable;
     Ok((evidence, current))
 }

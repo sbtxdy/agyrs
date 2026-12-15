@@ -1,20 +1,24 @@
-//! Process-local commit ordering and cross-process advisory locks in the OS temp directory.
+//! Process-local commit ordering and per-user advisory locks shared by both hosts.
 
-use crate::commit::fs_ops::{canonicalize_target_path, normalize_path_key};
+use crate::commit::fs_ops::{
+    canonicalize_target_path, normalize_path_key, resolve_windows_short_alias_path,
+    retry_windows_sharing_cancellable,
+};
 use crate::lock_diagnostics::format_io_error;
 use crate::types::{DiskSnapshot, PlanOp, PlannedWrite};
 use agyrs_core::paths::is_windows_unc_path;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions, TryLockError};
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const LOCK_SLOTS: usize = 256;
 pub(crate) const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -94,6 +98,8 @@ pub(crate) async fn dispatch_commit<T: Send + 'static>(
         .unwrap_or_default();
     let _cancel_on_drop = cancel.clone().drop_guard();
     let cancel_bg = cancel.clone();
+    #[cfg(test)]
+    let commit = tests::with_swap_scope(commit);
     let queued = Arc::new(parking_lot::Mutex::new(Some(commit)));
     let worker = Arc::downgrade(&queued);
     let mut task = tokio::task::spawn_blocking(move || {
@@ -166,12 +172,33 @@ fn slot_for_path(path: &Path, parent_canon_map: &HashMap<&Path, PathBuf>) -> usi
         }
         _ => path.to_path_buf(),
     };
+    // The directory entry stays stable across atomic replacements, unlike a file ID.
+    if link_path
+        .file_name()
+        .is_some_and(|name| name.to_string_lossy().contains('~'))
+        && let Some(long_path) = resolve_windows_short_alias_path(&link_path)
+    {
+        return slot_for_entry(&long_path);
+    }
     slot_for_entry(&link_path)
 }
 
 fn slot_for_entry(path: &Path) -> usize {
     let key = normalize_path_key(path);
     (fnv1a_64(key.as_bytes()) as usize) & (LOCK_SLOTS - 1)
+}
+
+fn shared_lock_dir(local: Option<std::ffi::OsString>) -> Result<PathBuf, LockAcquireError> {
+    // Host-private plugin data and sandbox-specific TEMP paths would split a lock.
+    let root = local
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| {
+            LockAcquireError::Failed(
+                "Cross-process edit locks require an absolute LOCALAPPDATA directory".to_owned(),
+            )
+        })?;
+    Ok(root.join("agyrs-shared").join("locks"))
 }
 
 pub(crate) fn collect_plan_lock_paths(plans: &[PlannedWrite]) -> Vec<PathBuf> {
@@ -248,14 +275,9 @@ pub(crate) fn acquire_for_paths_with_timeout_cancellable(
     slots.sort_unstable();
     slots.dedup();
 
-    static LOCK_DIR: OnceLock<PathBuf> = OnceLock::new();
-    let lock_dir = LOCK_DIR.get_or_init(|| {
-        let dir = std::env::temp_dir().join("agyrs-locks");
-        let _ = fs::create_dir_all(&dir);
-        dir
-    });
+    let lock_dir = shared_lock_dir(std::env::var_os("LOCALAPPDATA"))?;
     if !lock_dir.is_dir() {
-        fs::create_dir_all(lock_dir).map_err(|err| {
+        fs::create_dir_all(&lock_dir).map_err(|err| {
             LockAcquireError::Failed(format!(
                 "Failed to initialize cross-process edit lock directory {}: {}",
                 lock_dir.display(),
@@ -266,44 +288,39 @@ pub(crate) fn acquire_for_paths_with_timeout_cancellable(
 
     let start = Instant::now();
     let mut held: Vec<File> = Vec::with_capacity(slots.len());
+    // Allow other contenders to open the same slot, but keep its name bound to
+    // the locked file until every holder and waiter has closed their handle.
+    const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
+    let mut options = OpenOptions::new();
+    options
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(FILE_SHARE_READ_WRITE);
 
     for slot in slots {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(LockAcquireError::Cancelled);
         }
         let slot_path = lock_dir.join(format!("slot-{slot:02x}.lock"));
-        let file = match OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&slot_path)
-        {
-            Ok(f) => f,
+        let file = retry_windows_sharing_cancellable(cancel, || match options.open(&slot_path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let _ = fs::create_dir_all(lock_dir);
-                OpenOptions::new()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .truncate(false)
-                    .open(&slot_path)
-                    .map_err(|e| {
-                        LockAcquireError::Failed(format!(
-                            "Failed to open cross-process edit lock {}: {}",
-                            slot_path.display(),
-                            format_io_error(&e)
-                        ))
-                    })?
+                fs::create_dir_all(&lock_dir)?;
+                options.open(&slot_path)
             }
-            Err(err) => {
-                return Err(LockAcquireError::Failed(format!(
-                    "Failed to open cross-process edit lock {}: {}",
-                    slot_path.display(),
-                    format_io_error(&err)
-                )));
+            result => result,
+        })
+        .map_err(|err| {
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                return LockAcquireError::Cancelled;
             }
-        };
+            LockAcquireError::Failed(format!(
+                "Failed to open cross-process edit lock {}: {}",
+                slot_path.display(),
+                format_io_error(&err)
+            ))
+        })?;
 
         let mut backoff = INITIAL_BACKOFF;
         loop {

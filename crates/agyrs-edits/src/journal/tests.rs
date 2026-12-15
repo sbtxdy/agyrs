@@ -3739,9 +3739,12 @@ async fn quota_eviction_preserves_same_session_label_in_other_workspace() {
 fn ttl_sweep_protects_reopened_session_between_transactions() {
     use std::time::Duration;
 
+    if !isolated_plugin_data::in_child() {
+        return;
+    }
     let dir = TestDir::new("ttl-reopen");
     let root = dir.path().join("checkpoints");
-    let session = root.join("workspace").join("session");
+    let session = root.join("0123456789abcdef").join("fedcba9876543210");
     let ws = dir.path().join("ws");
     fs::create_dir(&ws).unwrap();
     let open = || Session::open_persistent_in(&session, &ws, 64 * 1024).unwrap();
@@ -3842,10 +3845,13 @@ fn checkpoint_metadata_failure_preserves_history_and_does_not_publish_failed_mar
 
 #[tokio::test]
 async fn persistent_checkpoint_reopens_without_long_lock_recovers_corrupt_blob_and_sweeps_ttl() {
+    if !isolated_plugin_data::in_child() {
+        return;
+    }
     let dir = TestDir::new("persistent-ckpt");
     let ws = dir.path().join("ws");
     let ckpt_root = dir.path().join("ckpt");
-    let ckpt_dir = ckpt_root.join("wskey").join("sesskey");
+    let ckpt_dir = ckpt_root.join("0123456789abcdef").join("fedcba9876543210");
     fs::create_dir_all(&ws).expect("mkdir ws");
     let (norm_ws, canon_ws) = crate::commit::fs_ops::anchor_workspace_boundary(&ws);
     let target = ws.join("f.txt");
@@ -3940,7 +3946,7 @@ async fn persistent_checkpoint_reopens_without_long_lock_recovers_corrupt_blob_a
     drop(s3);
 
     // 4. TTL sweep cleans expired scope dir (>7 days) while preserving fresh dir.
-    let stale_dir = ckpt_root.join("wskey").join("stale");
+    let stale_dir = ckpt_root.join("0123456789abcdef").join("1111111111111111");
     fs::create_dir_all(&stale_dir).expect("mkdir stale");
     let stale_meta = storage::SessionMeta {
         proofs: Vec::new(),

@@ -629,6 +629,52 @@ async fn worker_mode_enables_list_changed_and_drain_status() {
 }
 
 #[tokio::test]
+async fn worker_pause_is_visible_to_the_immediately_following_drain_probe() {
+    use agyrs_core::mcp_proto::WORKER_IPC_PAUSE;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+    let (peer, driver) = create_peer();
+    let registry = Registry::select(Profile::Code, None, None, false).unwrap();
+    let worker = Arc::new(UnifiedSession::new(peer, registry, None, true));
+    let counter = Arc::new(AtomicUsize::new(0));
+    worker.attach_ipc_in_flight(Arc::clone(&counter));
+    // Model a connection crossing the admission boundary just as the gate closes.
+    assert!(
+        worker
+            .ipc_accept_pause
+            .set(Arc::new(move |paused| {
+                counter.store(usize::from(paused), Ordering::Release);
+            }))
+            .is_ok()
+    );
+    let (host, server) = tokio::io::duplex(8192);
+    let (input, output) = tokio::io::split(server);
+    let task = tokio::spawn(driver.run(BufReader::new(input), output, Arc::clone(&worker)));
+    let (reader, mut writer) = tokio::io::split(host);
+    let mut replies = BufReader::new(reader).lines();
+    for paused in [true, false] {
+        let notification =
+            json!({"jsonrpc":"2.0", "method":WORKER_IPC_PAUSE, "params":{"paused":paused}});
+        let probe = json!({"jsonrpc":"2.0", "method":"agyrs/drainStatus", "id":1});
+        writer
+            .write_all(format!("{notification}\n{probe}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(2), replies.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["result"]["ipc_paused"], paused);
+        assert_eq!(reply["result"]["running_ipc"], usize::from(paused));
+    }
+    writer.shutdown().await.unwrap();
+    task.await.unwrap().unwrap();
+    worker.shell.close().await;
+}
+
+#[tokio::test]
 async fn drain_status_counts_active_ipc_and_inline_verify_calls() {
     use agyrs_shell::session::InlineVerifyRequest;
 
@@ -708,9 +754,11 @@ async fn drain_status_counts_active_ipc_and_inline_verify_calls() {
 
 #[tokio::test]
 async fn worker_mode_stdin_eof_drains_in_flight_ipc_inline_verify_before_closing_shell() {
+    use agyrs_core::mcp_proto::WORKER_IPC_PAUSE;
     use agyrs_mcp::ipc::client::try_forward_tool_in_dir;
     use agyrs_shell::env::detect_bash;
     use serde_json::Map;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
     struct TempDirGuard(PathBuf);
     impl Drop for TempDirGuard {
@@ -744,8 +792,8 @@ async fn worker_mode_stdin_eof_drains_in_flight_ipc_inline_verify_before_closing
         "echo started > verify_started.txt && ping -n 2 127.0.0.1 > nul && echo done > verify_done.txt"
     };
 
-    let (stdin_client, stdin_server) = tokio::io::duplex(4096);
-    let (stdout_server, _stdout_client) = tokio::io::duplex(4096);
+    let (mut stdin_client, stdin_server) = tokio::io::duplex(4096);
+    let (stdout_server, stdout_client) = tokio::io::duplex(4096);
     let registry = Registry::select(Profile::All, None, None, false).expect("valid profile");
     let serve_task = tokio::spawn(serve_io(
         BufReader::new(stdin_server),
@@ -784,6 +832,39 @@ async fn worker_mode_stdin_eof_drains_in_flight_ipc_inline_verify_before_closing
         discovery_ready.is_ok(),
         "worker IPC discovery file must appear"
     );
+
+    let mut replies = BufReader::new(stdout_client).lines();
+    for paused in [true, false] {
+        if !paused {
+            let activate =
+                json!({"jsonrpc":"2.0", "method":WORKER_IPC_PAUSE, "params":{"paused":false}});
+            stdin_client
+                .write_all(format!("{activate}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+        let probe = json!({"jsonrpc":"2.0", "method":"agyrs/drainStatus", "id":1});
+        stdin_client
+            .write_all(format!("{probe}\n").as_bytes())
+            .await
+            .unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(5), replies.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["result"]["ipc_paused"], paused);
+        if paused {
+            let early =
+                try_forward_tool_in_dir("batch_search", &Map::new(), &ws, 9_800, 1, Some(&ipc_dir))
+                    .await;
+            assert!(
+                early.is_none(),
+                "a candidate admitted IPC before activation"
+            );
+        }
+    }
 
     let mut args = Map::new();
     args.insert(

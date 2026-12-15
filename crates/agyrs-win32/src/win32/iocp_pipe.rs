@@ -151,7 +151,12 @@ struct OverlappedRead {
 /// the kernel-owned buffer while an overlapped `ReadFile` is in flight.
 pub(super) struct PinnedOverlappedRead {
     ptr: NonNull<OverlappedRead>,
+    in_flight: bool,
 }
+
+// SAFETY: Only the uniquely owning pointer moves between workers. The allocation remains
+// pinned and a cancelled read is neither accessed nor freed until its IOCP packet is dequeued.
+unsafe impl Send for PinnedOverlappedRead {}
 
 impl PinnedOverlappedRead {
     pub(super) fn new() -> Self {
@@ -165,15 +170,23 @@ impl PinnedOverlappedRead {
         let initialized = unsafe { uninit.assume_init() };
         // SAFETY: `Box::into_raw` always returns a non-null pointer.
         let ptr = unsafe { NonNull::new_unchecked(Box::into_raw(initialized)) };
-        Self { ptr }
+        Self {
+            ptr,
+            in_flight: false,
+        }
     }
 
-    pub(super) fn zero_overlapped(&mut self) {
-        let overlapped_ptr = self.overlapped_ptr();
-        // SAFETY: Caller ensures `!in_flight`, so no kernel I/O accesses `overlapped`.
-        unsafe {
-            ptr::write(overlapped_ptr, OVERLAPPED::default());
+    pub(super) fn in_flight(&self) -> bool {
+        self.in_flight
+    }
+
+    /// Accept only the completion for this slot, or a synchronous error from its `ReadFile`.
+    pub(super) fn complete(&mut self, overlapped: *mut OVERLAPPED) -> bool {
+        if !self.in_flight || self.overlapped_ptr() != overlapped {
+            return false;
         }
+        self.in_flight = false;
+        true
     }
 
     pub(super) fn overlapped_ptr(&self) -> *mut OVERLAPPED {
@@ -181,10 +194,15 @@ impl PinnedOverlappedRead {
         unsafe { &raw mut (*self.ptr.as_ptr()).overlapped }
     }
 
-    pub(super) fn read_args(&mut self) -> (*mut OVERLAPPED, *mut u8, u32) {
+    pub(super) fn begin_read(&mut self) -> (*mut OVERLAPPED, *mut u8, u32) {
+        assert!(!self.in_flight, "cannot reuse an outstanding OVERLAPPED");
+        self.in_flight = true;
         let raw = self.ptr.as_ptr();
-        // SAFETY: `raw` points to a live heap-allocated `OverlappedRead`.
-        let overlapped = unsafe { &raw mut (*raw).overlapped };
+        let overlapped = self.overlapped_ptr();
+        // SAFETY: The previous request has completed and this read has not yet been issued.
+        unsafe {
+            ptr::write(overlapped, OVERLAPPED::default());
+        }
         // SAFETY: `raw` points to a live heap-allocated `OverlappedRead`; `buf` is disjoint from `overlapped`.
         let buf = unsafe { &raw mut (*raw).buf }.cast::<u8>();
         (overlapped, buf, PIPE_BUFFER_BYTES)
@@ -202,6 +220,11 @@ impl PinnedOverlappedRead {
 
 impl Drop for PinnedOverlappedRead {
     fn drop(&mut self) {
+        // Recovery parks outstanding allocations for a later dequeue. Even if the reactor
+        // itself is torn down, abandoning an unacknowledged allocation is safer than freeing it.
+        if self.in_flight {
+            return;
+        }
         // SAFETY: `self.ptr` was created from `Box::into_raw` and is only dropped after any
         // in-flight overlapped operation has drained from IOCP.
         unsafe {

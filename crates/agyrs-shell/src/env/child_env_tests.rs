@@ -77,6 +77,30 @@ fn enforces_non_interactive_overrides_defaults_and_omissions() {
 }
 
 #[test]
+fn telemetry_and_pip_defaults_respect_host_values_but_gcm_stays_non_interactive() {
+    let defaults = [
+        "POWERSHELL_TELEMETRY_OPTOUT",
+        "DOTNET_CLI_TELEMETRY_OPTOUT",
+        "PIP_DISABLE_PIP_VERSION_CHECK",
+    ];
+    let mut host = vec![pair("gcm_interactive", "always")];
+    for key in defaults {
+        host.push(pair(&key.to_ascii_lowercase(), "0"));
+    }
+    for for_bash in [false, true] {
+        let built = build_child_env_from(&[], None, None, for_bash);
+        let overridden = build_child_env_from(&host, None, None, for_bash);
+        for key in defaults {
+            assert_eq!(built.get(key), Some("1"), "{key}");
+            assert_eq!(overridden.get(key), Some("0"), "{key}");
+            assert!(overridden.vars.iter().any(|(name, _)| name == key));
+        }
+        assert_eq!(built.get("GCM_INTERACTIVE"), Some("never"));
+        assert_eq!(overridden.get("GCM_INTERACTIVE"), Some("never"));
+    }
+}
+
+#[test]
 fn host_only_variables_are_not_inherited_even_when_preserved() {
     for scrub in ["0", "1"] {
         let built = build_child_env_from(

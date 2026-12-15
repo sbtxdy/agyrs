@@ -1,23 +1,25 @@
 //! Worker process lifecycle, immutable executable path tracking, and SHA-256 fingerprinting.
 
 use agyrs_core::mcp_proto::{MAX_MCP_FRAME_BYTES, ReadFrame, read_frame};
-use agyrs_win32::win32::CREATE_NO_WINDOW;
+use agyrs_win32::win32::{CREATE_NO_WINDOW, file_change_stamp};
 use std::fs;
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::Instant;
 
-const SERIAL_SHUTDOWN_DRAIN_SECS: u64 =
-    agyrs_mcp::ipc::server::IPC_SHUTDOWN_ACCEPT_STOP_TIMEOUT_SECS
-        + agyrs_mcp::ipc::server::IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS
-        + agyrs_mcp::ipc::server::IPC_SHUTDOWN_CANCEL_GRACE_SECS
-        + crate::session::SHUTDOWN_CLEANUP_TIMEOUT_SECS;
+const SERIAL_SHUTDOWN_DRAIN_SECS: u64 = agyrs_core::mcp_proto::MCP_REQUEST_DRAIN_TIMEOUT.as_secs()
+    + agyrs_core::mcp_proto::MCP_OUTPUT_DRAIN_TIMEOUT.as_secs()
+    + agyrs_mcp::ipc::server::IPC_SHUTDOWN_ACCEPT_STOP_TIMEOUT_SECS
+    + agyrs_mcp::ipc::server::IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS
+    + agyrs_mcp::ipc::server::IPC_SHUTDOWN_CANCEL_GRACE_SECS
+    + crate::session::SHUTDOWN_CLEANUP_TIMEOUT_SECS;
 
 pub(crate) const WORKER_SHUTDOWN_GRACE: Duration =
     Duration::from_secs(SERIAL_SHUTDOWN_DRAIN_SECS + 2);
@@ -25,7 +27,6 @@ pub(crate) const WORKER_SHUTDOWN_GRACE: Duration =
 pub enum WorkerFrame {
     Message(Vec<u8>),
     Invalid,
-    Eof,
 }
 
 pub struct WorkerReadEvent {
@@ -43,15 +44,9 @@ pub fn spawn_worker_reader(
         loop {
             buf.clear();
             let frame = match read_frame(&mut stdout, &mut buf, MAX_MCP_FRAME_BYTES).await {
-                Ok(ReadFrame::Eof) | Err(_) => {
-                    let _ = tx
-                        .send(WorkerReadEvent {
-                            generation,
-                            frame: WorkerFrame::Eof,
-                        })
-                        .await;
-                    break;
-                }
+                // The supervisor observes completion independently of the bounded
+                // data channel, then consumes its tail before classifying failures.
+                Ok(ReadFrame::Eof) | Err(_) => break,
                 Ok(ReadFrame::Invalid(_, _)) => WorkerFrame::Invalid,
                 Ok(ReadFrame::Message(_)) => WorkerFrame::Message(std::mem::take(&mut buf)),
             };
@@ -68,17 +63,30 @@ pub fn spawn_worker_reader(
 
 pub type BoxAsyncWrite = Pin<Box<dyn AsyncWrite + Send + Unpin>>;
 pub type BoxAsyncBufRead = Pin<Box<dyn AsyncBufRead + Send + Unpin>>;
-pub type WorkerExitFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
-/// The input pipe may have already been closed to trigger cancellation and drain replies.
-pub type WorkerShutdown = Box<dyn FnOnce(Option<BoxAsyncWrite>) -> WorkerExitFuture + Send>;
+pub type WorkerShutdown = Pin<Box<dyn Future<Output = ()> + Send>>;
+/// Volume, file ID and change time distinguish same-size replacements with a preserved mtime.
+pub type FileStamp = [u64; 3];
+
+/// Start the deadline once, when the input pipe closes. Joining the supervisor later
+/// neither shortens the grace period nor grants another one. A timed-out process is
+/// killed by the child handle's kill_on_drop setting.
+pub(super) fn schedule_shutdown(tasks: &mut JoinSet<()>, pid: u32, shutdown: WorkerShutdown) {
+    let deadline = Instant::now() + WORKER_SHUTDOWN_GRACE;
+    tasks.spawn(async move {
+        if tokio::time::timeout_at(deadline, shutdown).await.is_err() {
+            eprintln!("Warning: worker {pid} exceeded its shutdown deadline [effects: unknown]");
+        }
+    });
+}
 
 /// Live worker stdio transport and lifecycle handle owned by the supervisor loop.
 pub struct WorkerIo {
     pub stdin: BoxAsyncWrite,
     pub stdout: BoxAsyncBufRead,
     pub pid: u32,
+    pub ipc_starts_paused: bool,
     pub sha256: Option<String>,
-    pub file_stamp: Option<(u64, u128)>,
+    pub file_stamp: Option<FileStamp>,
     pub shutdown: WorkerShutdown,
 }
 
@@ -86,12 +94,22 @@ pub struct WorkerIo {
 pub trait WorkerSpawner: Send + Sync {
     fn spawn_worker(&self) -> Pin<Box<dyn Future<Output = io::Result<WorkerIo>> + Send + '_>>;
 
-    fn disk_stamp(&self) -> Option<(u64, u128)> {
+    fn disk_stamp(&self) -> Option<FileStamp> {
         None
     }
 
     fn disk_sha256(&self) -> Option<String> {
         None
+    }
+
+    /// Run on the blocking pool. Never attribute a digest to a different worker image
+    /// if sync renamed/replaced the target while the hash was pending or in progress.
+    fn sha256_at(&self, stamp: FileStamp) -> Option<String> {
+        if self.disk_stamp() != Some(stamp) {
+            return None;
+        }
+        let digest = self.disk_sha256()?;
+        (self.disk_stamp() == Some(stamp)).then_some(digest)
     }
 }
 
@@ -126,15 +144,6 @@ impl ProcessWorkerSpawner {
 impl WorkerSpawner for ProcessWorkerSpawner {
     fn spawn_worker(&self) -> Pin<Box<dyn Future<Output = io::Result<WorkerIo>> + Send + '_>> {
         Box::pin(async move {
-            let exe_for_hash = self.target_exe.clone();
-            let (file_stamp, sha256) = tokio::task::spawn_blocking(move || {
-                let stamp = read_file_stamp(&exe_for_hash);
-                let hash = sha256_file(&exe_for_hash).ok();
-                (stamp, hash)
-            })
-            .await
-            .unwrap_or((None, None));
-
             let mut cmd = tokio::process::Command::new(&self.target_exe);
             cmd.args(&self.worker_args)
                 .env_remove("AGYRS_HOT_RELOAD")
@@ -144,7 +153,9 @@ impl WorkerSpawner for ProcessWorkerSpawner {
                 .kill_on_drop(true)
                 .creation_flags(CREATE_NO_WINDOW);
 
+            let before = self.disk_stamp();
             let mut child = cmd.spawn()?;
+            let file_stamp = before.filter(|_| self.disk_stamp() == before);
             let pid = child.id().unwrap_or(0);
             let child_stdin = child
                 .stdin
@@ -161,57 +172,37 @@ impl WorkerSpawner for ProcessWorkerSpawner {
                 .filter(|n| n.eq_ignore_ascii_case("agyrs.exe"))
                 .and_then(|_| self.target_exe.parent().map(Path::to_path_buf));
 
-            let shutdown: WorkerShutdown = Box::new(move |stdin_handle| {
-                Box::pin(async move {
-                    drop(stdin_handle);
-                    if tokio::time::timeout(WORKER_SHUTDOWN_GRACE, child.wait())
-                        .await
-                        .is_err()
-                    {
-                        let _ = child.start_kill();
-                        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                    }
-                    if let Some(dir) = bin_dir {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            cleanup_stale_old_binaries_in_dir(&dir);
-                        })
-                        .await;
-                    }
-                })
+            let shutdown: WorkerShutdown = Box::pin(async move {
+                if let Err(err) = child.wait().await {
+                    eprintln!("Warning: failed to wait for worker {pid}: {err}");
+                }
+                if let Some(dir) = bin_dir {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        cleanup_stale_old_binaries_in_dir(&dir);
+                    })
+                    .await;
+                }
             });
 
             Ok(WorkerIo {
                 stdin: Box::pin(child_stdin),
                 stdout: Box::pin(BufReader::new(child_stdout)),
                 pid,
-                sha256,
+                ipc_starts_paused: self.worker_args.iter().any(|arg| arg == "--ipc"),
+                sha256: None,
                 file_stamp,
                 shutdown,
             })
         })
     }
 
-    fn disk_stamp(&self) -> Option<(u64, u128)> {
-        read_file_stamp(&self.target_exe)
+    fn disk_stamp(&self) -> Option<FileStamp> {
+        file_change_stamp(&fs::File::open(&self.target_exe).ok()?)
     }
 
     fn disk_sha256(&self) -> Option<String> {
-        sha256_file(&self.target_exe).ok()
+        agyrs_core::rev::sha256_file(&self.target_exe).ok()
     }
-}
-
-pub fn read_file_stamp(path: &Path) -> Option<(u64, u128)> {
-    let meta = fs::metadata(path).ok()?;
-    let mtime_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    Some((meta.len(), mtime_nanos))
-}
-
-pub fn sha256_file(path: &Path) -> io::Result<String> {
-    agyrs_core::rev::sha256_file(path)
 }
 
 pub(crate) fn cleanup_stale_old_binaries_in_dir(bin_dir: &Path) {
@@ -243,12 +234,14 @@ mod tests {
     #[test]
     fn worker_shutdown_grace_exceeds_ipc_drain_timeout() {
         let serial_drain_budget = Duration::from_secs(
-            agyrs_mcp::ipc::server::IPC_SHUTDOWN_ACCEPT_STOP_TIMEOUT_SECS
+            agyrs_core::mcp_proto::MCP_REQUEST_DRAIN_TIMEOUT.as_secs()
+                + agyrs_core::mcp_proto::MCP_OUTPUT_DRAIN_TIMEOUT.as_secs()
+                + agyrs_mcp::ipc::server::IPC_SHUTDOWN_ACCEPT_STOP_TIMEOUT_SECS
                 + agyrs_mcp::ipc::server::IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS
                 + agyrs_mcp::ipc::server::IPC_SHUTDOWN_CANCEL_GRACE_SECS
                 + crate::session::SHUTDOWN_CLEANUP_TIMEOUT_SECS,
         );
-        assert_eq!(WORKER_SHUTDOWN_GRACE, Duration::from_secs(40));
+        assert_eq!(WORKER_SHUTDOWN_GRACE, Duration::from_secs(48));
         assert!(
             WORKER_SHUTDOWN_GRACE > serial_drain_budget,
             "WORKER_SHUTDOWN_GRACE ({WORKER_SHUTDOWN_GRACE:?}) must exceed serial drain+cleanup budget ({serial_drain_budget:?})"

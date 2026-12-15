@@ -2,7 +2,7 @@
 //!
 //! Strictly conservative: any query using options outside the default workspace snapshot
 //! (`include_ignored`, hidden/unignored-dir globs, non-UTF-8 explicit encodings, symlinked
-//! repos, or repos exceeding the 512 MiB default content ceiling (overridable via
+//! scopes, or repos exceeding the 512 MiB default content ceiling (overridable via
 //! `AGYRS_MAX_ENGINE_BYTES`, `content_partial`) / 100_000-file engine cap (`catalog_truncated`))
 //! returns `None` and transparently falls back to the parallel disk scanner with zero
 //! behavioral change.
@@ -17,15 +17,16 @@ use super::glob_filter::{
     build_bare_dir_glob_hint, build_glob_path_mismatch_hint, parse_glob_filter,
 };
 pub(crate) use super::indexed_fuzzy::try_run_indexed_fuzzy;
-pub(crate) use super::indexed_glob::{
-    align_indexed_sub_prefix, effective_repo_seed, eligible_repo_sub_prefix,
-    eligible_repo_sub_prefix_fast, query_requires_cold_scan, try_run_indexed_glob,
-};
 use super::indexed_glob::{
-    has_blind_spot_scope_mismatch, is_indexed_subdir_tracked, resolve_indexed_repo,
+    align_indexed_sub_prefix, has_blind_spot_scope_mismatch, resolve_indexed_repo,
     strip_sub_prefix, within_max_depth,
 };
+pub(crate) use super::indexed_glob::{
+    effective_repo_seed, eligible_repo_sub_prefix, eligible_repo_sub_prefix_fast,
+    query_requires_cold_scan, try_run_indexed_glob,
+};
 use super::matcher::{FileTypeMatcher, compile_matcher};
+use crate::ast::AstSourceVersion;
 use crate::ast::ast_filter::{AstBatchFilter, AstCaches, AstPostprocessStats};
 use crate::parse::types::{
     QueryBudget, SearchQuery, SearchQueryType, SkipTracker, SortBy, TextSearchResult,
@@ -34,7 +35,8 @@ use crate::parse::types::{
 use agyrs_core::AstAnalyzer;
 use agyrs_core::encoding::RequestedEncoding;
 use agyrs_core::workspace::{
-    FileFingerprint, IndexedDecodeKind, RepoHandle, TrigramQueryResult, WorkspaceEngine,
+    FileChangeStamp, FileFingerprint, IndexedDecodeKind, RepoHandle, RepoState, TrigramQueryResult,
+    WorkspaceEngine,
 };
 use grep_matcher::Matcher;
 use parking_lot::Mutex;
@@ -71,6 +73,7 @@ impl SharedIndexedRevs {
 struct CandidateTarget {
     decode_kind: IndexedDecodeKind,
     fingerprint: FileFingerprint,
+    stamp: FileChangeStamp,
     text: Option<Arc<str>>,
     rel_sub: String,
 }
@@ -88,10 +91,34 @@ pub(crate) struct IndexedTextSearchParams<'a> {
     pub(crate) shared_revs: Option<&'a SharedIndexedRevs>,
 }
 
+type IndexedTextResult = (TextSearchResult, AstPostprocessStats, AstCaches);
+
+enum IndexedFailure {
+    Fallback,
+    Changed,
+    Error(String),
+}
+
 /// Attempts to execute a directory `text` / `regex` query from the live trigram-indexed RAM store.
 pub(crate) fn try_run_indexed_text_or_regex(
     p: &IndexedTextSearchParams<'_>,
-) -> Option<Result<(TextSearchResult, AstPostprocessStats), String>> {
+) -> Option<Result<IndexedTextResult, String>> {
+    // Retry only a torn snapshot, once, using the original deadline and cancellation token.
+    let mut result = search_indexed_snapshot(p, false);
+    if matches!(result, Err(IndexedFailure::Changed)) && !p.budget.is_expired() {
+        result = search_indexed_snapshot(p, true);
+    }
+    match result {
+        Ok(result) => Some(Ok(result)),
+        Err(IndexedFailure::Error(message)) => Some(Err(message)),
+        Err(IndexedFailure::Changed | IndexedFailure::Fallback) => None,
+    }
+}
+
+fn search_indexed_snapshot(
+    p: &IndexedTextSearchParams<'_>,
+    retry: bool,
+) -> Result<IndexedTextResult, IndexedFailure> {
     let IndexedTextSearchParams {
         query,
         search_root,
@@ -105,28 +132,20 @@ pub(crate) fn try_run_indexed_text_or_regex(
         shared_revs,
     } = *p;
     if budget.is_cancelled() {
-        return Some(Err("Search cancelled.".to_string()));
+        return Err(IndexedFailure::Error("Search cancelled.".into()));
     }
     if !matches!(
         query.encoding,
         RequestedEncoding::Auto | RequestedEncoding::Utf8
     ) {
-        return None;
+        return Err(IndexedFailure::Fallback);
     }
 
-    let type_matcher = match FileTypeMatcher::build(query.file_type.as_deref()) {
-        Ok(m) => m,
-        Err(e) => return Some(Err(e)),
-    };
-    let glob_filter = match parse_glob_filter(query.glob.as_deref(), false) {
-        Ok(f) => f,
-        Err(e) => return Some(Err(e)),
-    };
-
-    let compiled = match compile_matcher(query) {
-        Ok(c) => c,
-        Err(e) => return Some(Err(e)),
-    };
+    let type_matcher =
+        FileTypeMatcher::build(query.file_type.as_deref()).map_err(IndexedFailure::Error)?;
+    let glob_filter =
+        parse_glob_filter(query.glob.as_deref(), false).map_err(IndexedFailure::Error)?;
+    let compiled = compile_matcher(query).map_err(IndexedFailure::Error)?;
     let (repo, sub_prefix) = resolve_indexed_repo(
         query,
         search_root,
@@ -135,25 +154,19 @@ pub(crate) fn try_run_indexed_text_or_regex(
         engine,
         pre_synced_repo.map(|r| (r, pre_sub_prefix)),
         true,
-    )?;
+    )
+    .ok_or(IndexedFailure::Fallback)?;
+    let read_token = engine.ast_cache().read_token();
     let state = repo.read_state();
     let sub_prefix =
-        if cfg!(windows) && !sub_prefix.is_empty() && state.initialized && !state.has_symlinks {
-            align_indexed_sub_prefix(&state, &sub_prefix).unwrap_or(sub_prefix)
-        } else {
-            sub_prefix
-        };
-    if !state.initialized
-        || state.has_symlinks
-        || state.catalog_truncated
-        || !state.covers_search_content(&sub_prefix, query.file_type.as_deref())
+        align_indexed_sub_prefix(&state, &sub_prefix).ok_or(IndexedFailure::Fallback)?;
+    if !state.covers_search_content(&sub_prefix, query.file_type.as_deref())
         || state.content_partial
         || has_blind_spot_scope_mismatch(&state, &sub_prefix, query, &[glob_filter.as_ref()])
-        || !is_indexed_subdir_tracked(&state, &sub_prefix)
     {
-        return None;
+        return Err(IndexedFailure::Fallback);
     }
-    let trigrams = state.trigrams.as_ref()?;
+    let trigrams = state.trigrams.as_ref().ok_or(IndexedFailure::Fallback)?;
 
     let rel_prefix = relative_prefix_with_index(base_cwd, search_root, Some(&sub_prefix));
     let external_base = rel_prefix.is_none().then(|| abs_posix_display(search_root));
@@ -162,7 +175,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
     let tri_res = match query.query_type {
         SearchQueryType::Text => trigrams.query_literal(&query.pattern, query.case_sensitive),
         SearchQueryType::Regex => trigrams.query_regex(&query.pattern, query.case_sensitive),
-        _ => return None,
+        _ => return Err(IndexedFailure::Fallback),
     };
 
     let already_lex_sorted: bool;
@@ -283,7 +296,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
             None
         };
         drop(state);
-        return Some(Ok((
+        return Ok((
             TextSearchResult {
                 external_base,
                 empty_hint,
@@ -292,29 +305,28 @@ pub(crate) fn try_run_indexed_text_or_regex(
                 ..TextSearchResult::default()
             },
             AstPostprocessStats::default(),
-        )));
+            ast_caches.isolated(),
+        ));
     }
 
-    let materialize_into = |state_guard: &agyrs_core::workspace::RepoState,
-                            idxs: &[usize],
-                            out: &mut Vec<CandidateTarget>| {
-        out.clear();
-        if out.capacity() < idxs.len() {
-            out.reserve(idxs.len() - out.capacity());
-        }
-        for &idx in idxs {
-            let f = &state_guard.files[idx];
-            let Some(rel_sub) = strip_sub_prefix(&f.rel_posix, &sub_prefix) else {
-                continue;
-            };
-            out.push(CandidateTarget {
-                decode_kind: f.decode_kind,
-                fingerprint: f.fingerprint,
-                text: f.text.clone(),
-                rel_sub: rel_sub.to_string(),
-            });
-        }
-    };
+    let materialize_into =
+        |state_guard: &RepoState, idxs: &[usize], out: &mut Vec<CandidateTarget>| {
+            out.clear();
+            out.reserve(idxs.len());
+            for &idx in idxs {
+                let f = &state_guard.files[idx];
+                let Some(rel_sub) = strip_sub_prefix(&f.rel_posix, &sub_prefix) else {
+                    continue;
+                };
+                out.push(CandidateTarget {
+                    decode_kind: f.decode_kind,
+                    fingerprint: f.fingerprint,
+                    stamp: f.stamp,
+                    text: f.text.clone(),
+                    rel_sub: rel_sub.to_string(),
+                });
+            }
+        };
 
     // For small/medium candidate sets (`<= 256`), materialize everything in one pass and never
     // re-lock `state`. For large sets (e.g. `All` on 4k+ files), materialize lazily per batch.
@@ -330,14 +342,36 @@ pub(crate) fn try_run_indexed_text_or_regex(
     // so work-stealing on the global Rayon pool can never deadlock with a waiting writer.
     drop(state);
 
+    let materialize_batch = |indices: &[usize], out: &mut Vec<CandidateTarget>| {
+        let state = repo.read_state();
+        if state.catalog_generation != expected_generation
+            || state.content_generation != expected_content_gen
+            || !state.covers_search_content(&sub_prefix, query.file_type.as_deref())
+            || state.content_partial
+            || state.has_symlinks_in_scope(&sub_prefix)
+            || state.catalog_truncated
+        {
+            return false;
+        }
+        materialize_into(&state, indices, out);
+        true
+    };
+
     let has_ast_filters = query.has_ast_filters();
-    let ast_filter = has_ast_filters.then(|| AstBatchFilter::new(query, ast_analyzer, ast_caches));
+    // A retry can cross the eager threshold. Keep it independent of both the
+    // discarded lazy attempt and sibling queries that saw the previous generation.
+    let ast_caches = if retry || (!eager_all && (has_ast_filters || query.enclosing)) {
+        ast_caches.isolated()
+    } else {
+        ast_caches.clone()
+    };
+    let ast_filter = has_ast_filters.then(|| AstBatchFilter::new(query, ast_analyzer, &ast_caches));
     let (ctx, post_per_file_cap) = ScanContext::for_query(
         query,
         &compiled,
         false,
         ast_analyzer,
-        ast_caches,
+        &ast_caches,
         ast_filter.as_ref(),
         budget,
     );
@@ -403,6 +437,11 @@ pub(crate) fn try_run_indexed_text_or_regex(
                 let (rel, abs) =
                     map_walked_display_path(search_root, rel_prefix_ref, &cand.rel_sub);
                 let target = TargetFile { rel, abs };
+                let version = AstSourceVersion {
+                    fingerprint: cand.fingerprint,
+                    token: read_token,
+                    stamp: cand.stamp,
+                };
                 let shared_rev = (!scan_ctx.probe_files_only
                     && scan_ctx.query.result_page.is_some())
                 .then(|| shared_revs.map(|revs| revs.cell_for(text)))
@@ -411,7 +450,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
                     scan_decoded_content(
                         &target,
                         text,
-                        Some((cand.fingerprint, text)),
+                        Some((version, text)),
                         shared_rev.as_deref(),
                         scan_ctx,
                         searcher,
@@ -428,7 +467,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
     let mut lazy_batch_buf: Vec<CandidateTarget> = Vec::new();
     while cursor < total_targets {
         if budget.is_cancelled() || acc.cancelled {
-            return Some(Err("Search cancelled.".to_string()));
+            return Err(IndexedFailure::Error("Search cancelled.".into()));
         }
         if acc.truncated {
             acc.next_unscanned_offset = cursor;
@@ -448,24 +487,9 @@ pub(crate) fn try_run_indexed_text_or_regex(
         let chunk: &[CandidateTarget] = if eager_all {
             &eager_targets[cursor..end]
         } else {
-            let state_guard = repo.read_state();
-            if state_guard.catalog_generation != expected_generation
-                || !state_guard.covers_search_content(&sub_prefix, query.file_type.as_deref())
-                || state_guard.content_partial
-                || state_guard.has_symlinks
-                || state_guard.catalog_truncated
-                || (query.sort_by == SortBy::Mtime
-                    && state_guard.content_generation != expected_content_gen)
-            {
-                drop(state_guard);
-                return None;
+            if !materialize_batch(&filtered_indices[cursor..end], &mut lazy_batch_buf) {
+                return Err(IndexedFailure::Changed);
             }
-            materialize_into(
-                &state_guard,
-                &filtered_indices[cursor..end],
-                &mut lazy_batch_buf,
-            );
-            drop(state_guard);
             &lazy_batch_buf
         };
         let use_par = if has_ast_filters {
@@ -487,7 +511,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
         }
         cursor = end;
         if acc.cancelled || budget.is_cancelled() {
-            return Some(Err("Search cancelled.".to_string()));
+            return Err(IndexedFailure::Error("Search cancelled.".into()));
         }
         if broke_on_timeout {
             break;
@@ -512,32 +536,14 @@ pub(crate) fn try_run_indexed_text_or_regex(
                 let mut probe_budget = budget.clone();
                 probe_budget.deadline = probe_deadline;
                 let probe_ctx = ctx.for_probe(&probe_budget);
+                let range = acc.next_unscanned_offset..acc.next_unscanned_offset + probe_end;
                 let probe_slice: &[CandidateTarget] = if eager_all {
-                    &eager_targets[acc.next_unscanned_offset..acc.next_unscanned_offset + probe_end]
+                    &eager_targets[range]
+                } else if materialize_batch(&filtered_indices[range], &mut lazy_batch_buf) {
+                    &lazy_batch_buf
                 } else {
-                    let state_guard = repo.read_state();
-                    if state_guard.catalog_generation != expected_generation
-                        || !state_guard
-                            .covers_search_content(&sub_prefix, query.file_type.as_deref())
-                        || state_guard.content_partial
-                        || state_guard.has_symlinks
-                        || state_guard.catalog_truncated
-                        || (query.sort_by == SortBy::Mtime
-                            && state_guard.content_generation != expected_content_gen)
-                    {
-                        drop(state_guard);
-                        acc.probe_incomplete = true;
-                        &[]
-                    } else {
-                        materialize_into(
-                            &state_guard,
-                            &filtered_indices
-                                [acc.next_unscanned_offset..acc.next_unscanned_offset + probe_end],
-                            &mut lazy_batch_buf,
-                        );
-                        drop(state_guard);
-                        &lazy_batch_buf
-                    }
+                    acc.probe_incomplete = true;
+                    &[]
                 };
                 if !probe_slice.is_empty() {
                     let probe_outcomes: Vec<FileScanOutcome> = if probe_slice.len() >= 16 {
@@ -554,7 +560,7 @@ pub(crate) fn try_run_indexed_text_or_regex(
                     for outcome in probe_outcomes {
                         acc.fold_probe_outcome(outcome);
                         if acc.cancelled {
-                            return Some(Err("Search cancelled.".to_string()));
+                            return Err(IndexedFailure::Error("Search cancelled.".into()));
                         }
                     }
                 }
@@ -574,14 +580,15 @@ pub(crate) fn try_run_indexed_text_or_regex(
         None
     };
 
-    Some(Ok(acc.finish(
+    let (result, stats) = acc.finish(
         total_targets,
         false,
         false,
         external_base,
         empty_hint,
         skipped_default_noise,
-    )))
+    );
+    Ok((result, stats, ast_caches))
 }
 
 #[cfg(test)]
@@ -591,6 +598,7 @@ mod tests {
     use agyrs_core::OutlineSymbol;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct NoopAstAnalyzer;
     impl AstAnalyzer for NoopAstAnalyzer {
@@ -619,6 +627,221 @@ mod tests {
         SearchQuery::new(SearchQueryType::Text, pattern)
     }
 
+    // Enclosing annotation checks support after the match but before the next lazy
+    // batch. Synchronize a real writer at that point without production test hooks.
+    struct ChangeAfterMatch<'a> {
+        engine: &'a WorkspaceEngine,
+        repo: &'a RepoHandle,
+        changes: usize,
+        attempts: AtomicUsize,
+    }
+
+    fn write_first_target(path: &Path, revision: usize) {
+        fs::write(path, format!("fn needle_{revision}() {{}}\n")).unwrap();
+        // Guarantee the same first candidate under both sorts, independent of clock resolution.
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(60))
+            .unwrap();
+    }
+
+    impl AstAnalyzer for ChangeAfterMatch<'_> {
+        fn is_supported_path(&self, path: &Path) -> bool {
+            if path.ends_with("000.rs") {
+                let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+                if attempt < self.changes {
+                    std::thread::scope(|scope| {
+                        scope.spawn(|| {
+                            let (catalog, content) = {
+                                let state = self.repo.read_state();
+                                (state.catalog_generation, state.content_generation)
+                            };
+                            write_first_target(path, attempt + 1);
+                            self.engine.invalidate_paths(&[path.to_path_buf()]);
+                            let state = self.repo.read_state();
+                            assert_eq!(state.catalog_generation, catalog);
+                            assert_ne!(state.content_generation, content);
+                        });
+                    });
+                }
+            }
+            true
+        }
+
+        fn extract_symbols(&self, path: &Path, lines: &[&str]) -> Vec<OutlineSymbol> {
+            crate::tests::MockAstAnalyzer::new().extract_symbols(path, lines)
+        }
+
+        fn extract_noise_spans(&self, path: &Path, source: &str) -> Vec<agyrs_core::NoiseSpan> {
+            crate::tests::MockAstAnalyzer::new().extract_noise_spans(path, source)
+        }
+    }
+
+    fn search_while_changing(
+        sort: SortBy,
+        max_results: usize,
+        changes: usize,
+    ) -> (Option<TextSearchResult>, usize) {
+        let ws = crate::tests::TempWorkspace::new("lazy-generation");
+        for i in 1..=256 {
+            ws.write_file(&format!("f{i:03}.rs"), "fn needle_stable() {}\n");
+        }
+        write_first_target(&ws.root.join("000.rs"), 0);
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(&ws.root);
+        repo.sync_if_needed(true);
+        let analyzer = ChangeAfterMatch {
+            engine: &engine,
+            repo: &repo,
+            changes,
+            attempts: AtomicUsize::new(0),
+        };
+        let mut query = base_text_query("needle");
+        query.enclosing = true;
+        query.sort_by = sort;
+        query.max_results = max_results;
+        let result = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
+            query: &query,
+            search_root: &ws.root,
+            base_cwd: &ws.root,
+            budget: &QueryBudget::from_timeout_secs(30),
+            ast_analyzer: &analyzer,
+            ast_caches: &AstCaches::default(),
+            engine: &engine,
+            pre_synced_repo: Some(&repo),
+            pre_sub_prefix: Some(""),
+            shared_revs: None,
+        });
+        let result = result.map(|result| {
+            let (result, _, caches) = result.expect("indexed scan");
+            let first = &result.files[0];
+            let symbols = caches
+                .entry(&first.abs_path, query.encoding)
+                .symbols(
+                    &first.abs_path,
+                    query.encoding,
+                    &crate::tests::MockAstAnalyzer::new(),
+                )
+                .unwrap();
+            assert!(
+                first.lines[0].text.contains(&symbols[0].name),
+                "AST came from a discarded attempt"
+            );
+            result
+        });
+        (result, analyzer.attempts.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn lazy_generation_restart_rebuilds_matches_and_ast_for_both_sorts() {
+        for sort in [SortBy::Path, SortBy::Mtime] {
+            let (result, attempts) = search_while_changing(sort, 300, 1);
+            let result = result.expect("one content change should recover in RAM");
+            assert_eq!(attempts, 2);
+            assert_eq!(result.files.len(), 257);
+            assert!(result.files[0].lines[0].text.contains("needle_1"));
+            assert!(!result.truncated);
+        }
+    }
+
+    #[test]
+    fn lazy_retry_crossing_to_256_keeps_noise_and_enclosing_separate_from_siblings() {
+        let ws = crate::tests::TempWorkspace::new("lazy-to-eager");
+        write_first_target(&ws.root.join("000.rs"), 0);
+        let changed = ws.write_file(
+            "001.rs",
+            "fn warm_old() {\n//needle_0();\n  needle_0();\n}\n",
+        );
+        let stable = ws.write_file("002.rs", "fn warm_peer() {\n  needle_0();\n}\n");
+        for i in 3..=256 {
+            ws.write_file(&format!("{i:03}.rs"), "fn needle_0() {}\n");
+        }
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(&ws.root);
+        repo.sync_if_needed(true);
+        let analyzer = ChangeAfterMatch {
+            engine: &engine,
+            repo: &repo,
+            changes: 1,
+            attempts: AtomicUsize::new(0),
+        };
+        let batch = AstCaches::default();
+        let mut query = base_text_query("warm");
+        query.exclude_comments = true;
+        query.enclosing = true;
+        query.max_results = 300;
+        let params = IndexedTextSearchParams {
+            query: &query,
+            search_root: &ws.root,
+            base_cwd: &ws.root,
+            budget: &QueryBudget::from_timeout_secs(30),
+            ast_analyzer: &analyzer,
+            ast_caches: &batch,
+            engine: &engine,
+            pre_synced_repo: Some(&repo),
+            pre_sub_prefix: Some(""),
+            shared_revs: None,
+        };
+        let (warm, _, sibling) = try_run_indexed_text_or_regex(&params).unwrap().unwrap();
+        assert_eq!(warm.files.len(), 2);
+        assert_eq!(analyzer.attempts.load(Ordering::SeqCst), 0);
+
+        // The sibling saw the old comment and function. The first lazy pass sees
+        // 257 candidates until the writer changes 000.rs from needle_0 to needle_1.
+        fs::write(
+            &changed,
+            "fn warm_new() {\n  needle_0();\n//needle_0();\n}\n",
+        )
+        .unwrap();
+        engine.invalidate_paths(std::slice::from_ref(&changed));
+        let mut next = query.clone();
+        next.pattern = "needle_0".into();
+        let (result, stats, retry) = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
+            query: &next,
+            ..params
+        })
+        .expect("retry should succeed in memory")
+        .unwrap();
+        assert_eq!(analyzer.attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(result.files.len(), 256);
+        assert_eq!(stats.filtered_noise, 1);
+        let first = &result.files[0];
+        assert_eq!(first.file, "001.rs");
+        assert_eq!(first.lines.len(), 1);
+        assert_eq!(first.lines[0].line_number, 2);
+        assert!(matches!(
+            &first.lines[0].annotation,
+            Some(crate::parse::types::EnclosingTag::RefIn { name, .. }) if name == "warm_new"
+        ));
+        // An unchanged file also gets a fresh per-attempt entry, even at exactly 256.
+        assert!(!Arc::ptr_eq(
+            &sibling.entry(&stable, query.encoding),
+            &retry.entry(&stable, query.encoding),
+        ));
+    }
+
+    #[test]
+    fn lazy_generation_repeated_changes_fall_back_after_one_retry() {
+        let (result, attempts) = search_while_changing(SortBy::Path, 300, 3);
+        assert_eq!(attempts, 2);
+        assert!(result.is_none(), "the caller must fall back to disk");
+    }
+
+    #[test]
+    fn lazy_generation_probe_reports_a_lower_bound_for_both_sorts() {
+        for sort in [SortBy::Path, SortBy::Mtime] {
+            let (result, attempts) = search_while_changing(sort, 1, 1);
+            let result = result.expect("the first batch is a valid snapshot");
+            assert_eq!(attempts, 1);
+            assert!(result.files[0].lines[0].text.contains("needle_0"));
+            assert!(result.total_matched_files_lower_bound);
+            assert_eq!(result.total_matched_files, Some(SCAN_BATCH_SIZE));
+            assert_eq!(result.omitted_files.len(), SCAN_BATCH_SIZE - 1);
+        }
+    }
+
     #[test]
     fn indexed_search_matches_disk_on_glob_case_utf16_path_sort_and_glob_all() {
         let root = make_temp_search_dir("parity");
@@ -642,7 +865,7 @@ mod tests {
         // 1) Uppercase glob `*.RS` must match lowercase `.rs` files even when `case_sensitive: true`.
         let mut q_glob = base_text_query("needle_order_token");
         q_glob.glob = Some("*.RS".to_string());
-        let (res_glob, _) = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
+        let (res_glob, _, _) = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
             query: &q_glob,
             search_root: &root,
             base_cwd: &root,
@@ -663,7 +886,7 @@ mod tests {
         // 2) UTF-16 BOM file must still match under `encoding: "utf8"` (matching `decode.rs`).
         let mut q_utf16 = base_text_query("utf16_needle_token");
         q_utf16.encoding = RequestedEncoding::Utf8;
-        let (res_utf16, _) = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
+        let (res_utf16, _, _) = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
             query: &q_utf16,
             search_root: &root,
             base_cwd: &root,

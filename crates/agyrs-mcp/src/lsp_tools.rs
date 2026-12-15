@@ -19,10 +19,12 @@ use agyrs_core::budget::truncate_with_char_notice;
 use agyrs_core::encoding::{
     BoundedTextReadWithMeta, RequestedEncoding, read_text_file_bounded_auto_gb_with_meta,
 };
+use agyrs_core::limits::MCP_CALL_BUDGET_SEC;
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under, resolve_checked_path};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_lsp::{
-    LspDiagnostic, LspDiagnosticRelated, LspDiagnosticSeverity, LspLanguage, LspManager,
+    LspDiagnostic, LspDiagnosticRelated, LspDiagnosticSeverity, LspError, LspFileDiagnostics,
+    LspLanguage, LspManager,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -169,6 +171,19 @@ pub(crate) async fn await_with_cancel<T>(
     } else {
         Ok(fut.await)
     }
+}
+
+pub(crate) async fn within_lsp_budget<T>(
+    method: &str,
+    budget: Duration,
+    query: impl Future<Output = Result<T, LspError>>,
+) -> Result<T, LspError> {
+    tokio::time::timeout(budget, query)
+        .await
+        .map_err(|_| LspError::Timeout {
+            method: method.into(),
+            timeout_ms: budget.as_millis() as u64,
+        })?
 }
 
 fn clamp_max_chars(text: String, max_chars: Option<usize>) -> String {
@@ -377,8 +392,8 @@ pub(crate) async fn run_diagnostics_tool_with_roots(
         Ok(parsed) => parsed,
         Err(out) => return out,
     };
-    let per_file_cap = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 30));
-    let total_budget = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 90));
+    let total_budget = Duration::from_secs(cfg.call_timeout_secs.min(MCP_CALL_BUDGET_SEC));
+    let per_file_cap = total_budget.min(Duration::from_secs(120));
     match run_diagnostics_inner(
         parsed,
         cwd,
@@ -403,6 +418,7 @@ async fn run_diagnostics_inner(
     client_workspace_roots: &[PathBuf],
     manager: &LspManager,
 ) -> Result<ToolOutput, ToolOutput> {
+    let deadline = std::time::Instant::now() + total_budget;
     let ParsedDiagnosticsArgs {
         mut paths,
         min_sev,
@@ -420,7 +436,7 @@ async fn run_diagnostics_inner(
     let mut lines_out = Vec::new();
     if paths.is_empty() {
         let dirty = await_with_cancel(
-            agyrs_analyze::inspection::dirty_paths(cwd, std::time::Instant::now() + total_budget),
+            agyrs_analyze::inspection::dirty_paths(cwd, deadline),
             cancel.as_ref(),
             "Cancelled while checking git dirty paths.",
         )
@@ -463,8 +479,9 @@ async fn run_diagnostics_inner(
         .iter()
         .map(|(abs, boundary_root, _)| (abs.as_path(), *boundary_root))
         .collect();
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     let batch_results = await_with_cancel(
-        manager.diagnostics_for_files(&target_refs, per_file_cap, total_budget),
+        manager.diagnostics_for_files_with_status(&target_refs, per_file_cap, remaining),
         cancel.as_ref(),
         "Cancelled while waiting for LSP diagnostics.",
     )
@@ -474,6 +491,7 @@ async fn run_diagnostics_inner(
     let mut total_hits = 0usize;
     let mut succeeded = 0usize;
     let mut fallback_read_errors = 0usize;
+    let mut pending_paths = Vec::new();
 
     for ((abs, _boundary_root, rel), diag_res) in resolved.into_iter().zip(batch_results) {
         if cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
@@ -482,8 +500,16 @@ async fn run_diagnostics_inner(
             ));
         }
         match diag_res {
-            Ok((server_name, diags)) => {
+            Ok(LspFileDiagnostics {
+                server_name,
+                diagnostics: diags,
+                flycheck_pending,
+            }) => {
                 succeeded += 1;
+                if flycheck_pending {
+                    pending_paths.push(rel.clone());
+                    lines_out.push(format!("[partial] [{rel}] Rust flycheck pending; compiler diagnostics may be incomplete."));
+                }
                 let filtered: Vec<&LspDiagnostic> = diags
                     .iter()
                     .filter(|d| severity_passes(d.severity, min_sev))
@@ -573,10 +599,14 @@ async fn run_diagnostics_inner(
             "[partial] ... truncated to {max_results} of {total_hits} diagnostics."
         ));
     }
+    let mut structured = json!({ "total": total_hits, "diagnostics": json_items });
+    if !pending_paths.is_empty() {
+        structured["flycheck_pending"] = json!(pending_paths);
+    }
     Ok(ToolOutput {
         text: clamp_max_chars(lines_out.join("\n"), max_chars),
         is_error: false,
-        structured_content: Some(json!({ "total": total_hits, "diagnostics": json_items })),
+        structured_content: Some(structured),
     })
 }
 
@@ -665,6 +695,7 @@ async fn run_semantic_refs_inner(
     client_workspace_roots: &[PathBuf],
     manager: &LspManager,
 ) -> Result<ToolOutput, ToolOutput> {
+    let started = std::time::Instant::now();
     let mut parsed = parse_semantic_refs_args(args, cfg.inline_max_bytes)?;
     let max_results = parsed.max_results.unwrap_or(DEFAULT_LSP_RESULTS);
     let allowed_roots = build_allowed_roots(cwd, client_workspace_roots);
@@ -672,15 +703,17 @@ async fn run_semantic_refs_inner(
     let target = scope.resolve_target(&parsed, cwd, &allowed_roots, analyzer.as_ref())?;
     let mut fallback_reason = "no LSP cursor available; provide 'path' for a target".to_string();
     if let Some(target) = target {
-        let timeout_budget = Duration::from_secs(cfg.call_timeout_secs.clamp(5, 30));
+        let total = Duration::from_secs(cfg.call_timeout_secs.min(MCP_CALL_BUDGET_SEC));
+        let remaining = total.saturating_sub(started.elapsed());
+        let query = manager.references_at(
+            &target.abs_path,
+            target.pos0,
+            parsed.include_declaration,
+            target.boundary_root,
+            Some(remaining.min(Duration::from_secs(120))),
+        );
         let result = await_with_cancel(
-            manager.references_at(
-                &target.abs_path,
-                target.pos0,
-                parsed.include_declaration,
-                target.boundary_root,
-                Some(timeout_budget),
-            ),
+            within_lsp_budget("semantic_refs", remaining, query),
             cancel.as_ref(),
             "Cancelled while waiting for LSP semantic_refs.",
         )

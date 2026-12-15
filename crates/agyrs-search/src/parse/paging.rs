@@ -128,11 +128,13 @@ impl ResultPage {
     ) -> Result<Option<Value>, &'static str> {
         let partial = result.budget_exceeded
             || result.discovery_truncated
+            || result.total_matched_files_lower_bound
             || result.skip_notes.unreachable_dirs > 0
             || result.skip_notes.skipped_errors > 0;
         let has_more = result.truncated
             && result.total_matches == query.max_results
             && (!result.omitted_files.is_empty()
+                || result.total_matched_files_lower_bound
                 || result
                     .files
                     .last()

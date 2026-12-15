@@ -3,10 +3,13 @@
 
 use super::{KillReason, LifecycleState, ProcessHandle, StopResult};
 use crate::shared::limits::{KILL_GRACE_MS, MAX_GRACEFUL_MS};
-use crate::win32::{StopOutcome, query_process_names};
+use crate::win32::{
+    CommandJob, StopOutcome, is_pid_alive, is_transient_console_host_name, query_process_names,
+};
+use std::io;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 
 struct StopInFlightGuard<'a> {
     tx: &'a watch::Sender<bool>,
@@ -24,13 +27,81 @@ enum RawTreeStop {
     Failed(String),
 }
 
+fn is_live_command_process((pid, name): &(u32, Option<String>)) -> bool {
+    !name.as_deref().is_some_and(is_transient_console_host_name) && is_pid_alive(*pid)
+}
+
+fn first_live_member(job: &CommandJob) -> io::Result<Option<u32>> {
+    let pids = job.job_pids()?;
+    // A liveness probe can stop at the first real process even for a large build tree.
+    Ok(pids
+        .chunks(16)
+        .flat_map(query_process_names)
+        .find(is_live_command_process)
+        .map(|(pid, _)| pid))
+}
+
+fn summarize_processes(mut processes: Vec<(u32, Option<String>)>) -> Option<String> {
+    const MAX_SHOWN: usize = 5;
+    processes.retain(is_live_command_process);
+    let total = processes.len();
+    if total == 0 {
+        return None;
+    }
+    let labels: Vec<String> = processes
+        .into_iter()
+        .take(MAX_SHOWN)
+        .map(|(pid, name)| match name {
+            Some(exe) if !exe.is_empty() => format!("{exe} ({pid})"),
+            _ => format!("pid {pid}"),
+        })
+        .collect();
+    let overflow = if total > MAX_SHOWN {
+        format!(", +{} more", total - MAX_SHOWN)
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "Active processes ({total}): {}{overflow}",
+        labels.join(", ")
+    ))
+}
+
 impl ProcessHandle {
-    /// Returns `true` when managed descendants are confirmed still active inside the Windows `CommandJob`.
-    pub fn has_live_descendants(&self) -> bool {
-        if let Some(ref job) = self.job {
-            return job.active_processes().is_ok_and(|count| count > 0);
+    /// Retain the unknown state when checking whether an evicted job can be discarded.
+    pub(crate) fn probe_live_descendants(&self) -> Option<bool> {
+        let job = self.command_job()?;
+        let active = job.active_processes().ok();
+        if active == Some(0) {
+            return Some(false);
         }
-        false
+        match first_live_member(job) {
+            Ok(member) => Some(member.is_some()),
+            Err(_) => active.map(|count| count > 0),
+        }
+    }
+
+    /// Includes the direct child while running, but excludes Windows console hosts.
+    pub fn has_live_descendants(&self) -> bool {
+        self.probe_live_descendants() == Some(true)
+    }
+
+    /// The direct child has settled and released its IOCP watch. One registered wait
+    /// suffices: the tree cannot empty until this member exits. Re-enumerate then to
+    /// include descendants it spawned after the previous snapshot.
+    pub(crate) async fn wait_for_descendants(&self) -> io::Result<()> {
+        let Some(job) = self.command_job() else {
+            return Ok(());
+        };
+        let exited = Arc::new(Notify::new());
+        while let Some(pid) = first_live_member(job)? {
+            let wake = Arc::clone(&exited);
+            if let Some(_watch) = job.watch_member_exit(pid, move || wake.notify_one())? {
+                // notify_one retains a permit even if the member already exited at registration.
+                exited.notified().await;
+            }
+        }
+        Ok(())
     }
 
     /// Returns `true` while pipe drain must not give up on `idle_budget` (an IOCP pipe reader
@@ -93,39 +164,18 @@ impl ProcessHandle {
     /// Formats a bounded single-line summary of live processes inside this handle's Windows
     /// Job Object (up to 5 entries) to aid stall and handoff diagnosis.
     pub fn active_process_tree_summary(&self) -> Option<String> {
-        const MAX_SHOWN: usize = 5;
         let mut pids: Vec<u32> = match self.job.as_ref() {
             Some(job) => match job.job_pids() {
-                Ok(found) => found.into_iter().filter(|&pid| pid != 0).collect(),
+                Ok(found) => found,
                 Err(_) if !self.is_exited() && self.pid != 0 => vec![self.pid],
                 Err(_) => Vec::new(),
             },
             None if !self.is_exited() && self.pid != 0 => vec![self.pid],
             None => Vec::new(),
         };
-        if pids.is_empty() {
-            return None;
-        }
         pids.sort_unstable();
         pids.dedup();
-        let total = pids.len();
-        let shown: Vec<u32> = pids.into_iter().take(MAX_SHOWN).collect();
-        let labels: Vec<String> = query_process_names(&shown)
-            .into_iter()
-            .map(|(pid, name)| match name {
-                Some(exe) if !exe.is_empty() => format!("{exe} ({pid})"),
-                _ => format!("pid {pid}"),
-            })
-            .collect();
-        let overflow = if total > MAX_SHOWN {
-            format!(", +{} more", total - MAX_SHOWN)
-        } else {
-            String::new()
-        };
-        Some(format!(
-            "Active processes ({total}): {}{overflow}",
-            labels.join(", ")
-        ))
+        summarize_processes(query_process_names(&pids))
     }
 
     pub fn is_kill_pending(&self) -> bool {
@@ -363,5 +413,33 @@ impl ProcessHandle {
             Ok(Err(err)) => RawTreeStop::Failed(format!("Windows Job Object stop failed: {err}")),
             Err(join_err) => RawTreeStop::Failed(format!("stop worker panicked: {join_err}")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn console_hosts_and_dead_pids_are_excluded_before_counting_or_limiting_the_tree() {
+        let pid = std::process::id();
+        let hosts = vec![
+            (pid, Some("ConHost.EXE".into())),
+            (pid, Some("OPENCONSOLE.exe".into())),
+            (0, None),
+        ];
+        assert!(hosts.iter().all(|item| !is_live_command_process(item)));
+        assert_eq!(summarize_processes(hosts.clone()), None);
+
+        let mut mixed = hosts;
+        mixed.push((pid, None));
+        mixed.extend((1..=5).map(|i| (pid, Some(format!("tool{i}.exe")))));
+        let summary = summarize_processes(mixed).unwrap();
+        assert_eq!(
+            summary,
+            format!(
+                "Active processes (6): pid {pid}, tool1.exe ({pid}), tool2.exe ({pid}), tool3.exe ({pid}), tool4.exe ({pid}), +1 more"
+            )
+        );
     }
 }

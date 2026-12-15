@@ -10,6 +10,7 @@ use super::matcher::{
     CompiledMatcher, FileTypeMatcher, LineCollectSink, MultilineScanParams, build_searcher,
     compile_matcher, scan_multiline_content, trim_lines_to_matches,
 };
+use crate::ast::AstSourceVersion;
 use crate::ast::ast_filter::{
     AstBatchFilter, AstCaches, AstPostprocessStats, annotate_enclosing_postpass,
     count_defs_and_refs_in_lines,
@@ -21,7 +22,7 @@ use crate::parse::types::{
 };
 use crate::render::format::format_text_or_regex_section;
 use agyrs_core::AstAnalyzer;
-use agyrs_core::workspace::FileFingerprint;
+use agyrs_core::workspace::{FileAstCache, FileChangeStamp, FileFingerprint};
 use grep_matcher::Matcher;
 use grep_searcher::Searcher;
 use rayon::prelude::*;
@@ -65,7 +66,7 @@ pub(crate) fn with_pooled_searcher<R>(
 }
 
 pub(crate) enum RawReadResult {
-    Bytes(Vec<u8>, FileFingerprint),
+    Bytes(Vec<u8>, AstSourceVersion),
     NoMatch,
     Oversized(String),
     Unreadable(String),
@@ -258,7 +259,9 @@ pub(crate) fn read_file_bytes_bounded(
     abs: &Path,
     rel: &str,
     max_file_bytes: usize,
+    cache: Option<&FileAstCache>,
 ) -> RawReadResult {
+    let token = cache.map_or(0, FileAstCache::read_token);
     let mut file = match File::open(abs) {
         Ok(f) => f,
         Err(e) => {
@@ -280,18 +283,24 @@ pub(crate) fn read_file_bytes_bounded(
     if meta.len() > max_file_bytes as u64 {
         return RawReadResult::Oversized(rel.to_string());
     }
-    let fp = FileFingerprint::from_metadata(&meta);
+    let version = AstSourceVersion {
+        fingerprint: FileFingerprint::from_metadata(&meta),
+        token,
+        stamp: cache
+            .map(|_| FileChangeStamp::capture(&file))
+            .unwrap_or_default(),
+    };
     let mut raw_bytes = Vec::with_capacity((meta.len() as usize).saturating_add(1));
     if let Err(e) = file.read_to_end(&mut raw_bytes) {
         return classify_raw_io_error(rel, &e);
     }
-    RawReadResult::Bytes(raw_bytes, fp)
+    RawReadResult::Bytes(raw_bytes, version)
 }
 
 pub(crate) fn scan_decoded_content(
     target: &TargetFile,
     content: &str,
-    ram_seed: Option<(FileFingerprint, &std::sync::Arc<str>)>,
+    ram_seed: Option<(AstSourceVersion, &std::sync::Arc<str>)>,
     shared_rev: Option<&OnceLock<String>>,
     ctx: &ScanContext<'_>,
     searcher: &mut Searcher,
@@ -390,11 +399,11 @@ pub(crate) fn scan_decoded_content(
         && (ctx.ast_filter.is_some() || ctx.query.enclosing)
         && ctx.ast_analyzer.is_supported_path(&target.abs)
     {
-        if let Some((fp, src_arc)) = ram_seed {
-            ctx.ast_caches.seed_arc_and_fingerprint(
+        if let Some((version, src_arc)) = ram_seed {
+            ctx.ast_caches.seed_snapshot(
                 &target.abs,
                 ctx.query.encoding,
-                fp,
+                version,
                 std::sync::Arc::clone(src_arc),
             );
         } else {
@@ -464,9 +473,15 @@ fn scan_single_file(target: &TargetFile, ctx: &ScanContext<'_>) -> FileScanOutco
     if ctx.budget.is_expired() {
         return FileScanOutcome::TimedOut;
     }
-    let (raw_bytes, fp) =
-        match read_file_bytes_bounded(&target.abs, &target.rel, ctx.max_file_bytes) {
-            RawReadResult::Bytes(b, fp) => (b, fp),
+    let needs_ast = !ctx.probe_files_only && (ctx.ast_filter.is_some() || ctx.query.enclosing);
+    let cache = if needs_ast {
+        ctx.ast_caches.file_cache()
+    } else {
+        None
+    };
+    let (raw_bytes, version) =
+        match read_file_bytes_bounded(&target.abs, &target.rel, ctx.max_file_bytes, cache) {
+            RawReadResult::Bytes(b, version) => (b, version),
             RawReadResult::NoMatch => return FileScanOutcome::NoMatch,
             RawReadResult::Oversized(rel) => return FileScanOutcome::Oversized(rel),
             RawReadResult::Unreadable(s) => return FileScanOutcome::Unreadable(s),
@@ -479,15 +494,14 @@ fn scan_single_file(target: &TargetFile, ctx: &ScanContext<'_>) -> FileScanOutco
         Err(DecodeSkip::Unreadable(s)) => return FileScanOutcome::Unreadable(s),
     };
 
-    let src_arc: Option<std::sync::Arc<str>> = (!ctx.probe_files_only
-        && (ctx.ast_filter.is_some() || ctx.query.enclosing)
+    let src_arc: Option<std::sync::Arc<str>> = (needs_ast
         && ctx.ast_analyzer.is_supported_path(&target.abs))
     .then(|| std::sync::Arc::from(content.as_ref()));
     with_pooled_searcher(ctx.query.context_lines, ctx.query.output_mode, |searcher| {
         scan_decoded_content(
             target,
             &content,
-            src_arc.as_ref().map(|arc| (fp, arc)),
+            src_arc.as_ref().map(|arc| (version, arc)),
             None,
             ctx,
             searcher,

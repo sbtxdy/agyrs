@@ -65,6 +65,30 @@ pub struct ReloadRequest {
     pub reply: oneshot::Sender<ReloadOutcome>,
 }
 
+impl ReloadRequest {
+    pub(super) fn matches(&self, sha256: Option<&str>) -> bool {
+        self.expected_sha256.as_deref().is_none_or(|expected| {
+            sha256.is_some_and(|actual| actual.eq_ignore_ascii_case(expected))
+        })
+    }
+
+    pub(super) fn complete(self, mut outcome: ReloadOutcome, active_sha: Option<&str>) {
+        // Coalescing the operation must never coalesce distinct build requirements.
+        if outcome.ok && outcome.status != "deferred" && !self.matches(active_sha) {
+            outcome.ok = false;
+            outcome.status = "failed";
+            outcome.error = Some(format!(
+                "requested SHA-256 {} does not match active worker {}",
+                self.expected_sha256.as_deref().unwrap_or_default(),
+                active_sha.unwrap_or("unknown"),
+            ));
+        }
+        outcome.requested_sha = self.expected_sha256;
+        outcome.active_sha = active_sha.map(str::to_owned);
+        let _ = self.reply.send(outcome);
+    }
+}
+
 pub struct StatusRequest {
     pub reply: oneshot::Sender<StatusOutcome>,
 }
@@ -81,6 +105,8 @@ pub struct ReloadOutcome {
     pub pid: u32,
     pub old_worker_pid: u32,
     pub new_worker_pid: Option<u32>,
+    pub requested_sha: Option<String>,
+    pub active_sha: Option<String>,
     pub active_jobs: u64,
     pub running_foreground: u64,
     pub checkpoints_reset: bool,
@@ -102,6 +128,8 @@ impl ReloadOutcome {
             pid: std::process::id(),
             old_worker_pid,
             new_worker_pid: None,
+            requested_sha: None,
+            active_sha: None,
             active_jobs: 0,
             running_foreground,
             checkpoints_reset: false,
@@ -122,6 +150,8 @@ impl ReloadOutcome {
             pid: std::process::id(),
             old_worker_pid,
             new_worker_pid: None,
+            requested_sha: None,
+            active_sha: None,
             active_jobs,
             running_foreground,
             checkpoints_reset: false,
@@ -143,6 +173,12 @@ pub struct StatusOutcome {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub running_foreground: Option<u64>,
     pub reload_pending: bool,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub output_capacity: usize,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub queued_frames: usize,
 }
 
 /// Active supervisor Named Pipe control listener and `supervisor-<pid>.json` registration.

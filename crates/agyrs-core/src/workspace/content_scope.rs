@@ -221,6 +221,8 @@ impl RepoState {
             .take()
             .map(|tri| batch_update_trigrams_on_sync_pool(tri, ids, Vec::new()));
         self.refresh_decode_skip_indices();
+        // Readers can observe this trimmed state before the new scope finishes loading.
+        self.content_generation += 1;
     }
 
     pub(super) fn covers_request(&self, scopes: &[SearchContentScope]) -> bool {

@@ -884,7 +884,7 @@ fn oversized_extended_config_invalidates_on_removal_or_recovery() {
 #[cfg(windows)]
 #[tokio::test]
 async fn dep_graph_invalidates_same_size_same_mtime_source_edits_for_deps_and_rdeps() {
-    use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine, register_file_change_probe};
+    use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
     use std::fs::{File, FileTimes};
     use std::os::windows::fs::FileTimesExt;
     use std::time::{Duration, UNIX_EPOCH};
@@ -894,14 +894,6 @@ async fn dep_graph_invalidates_same_size_same_mtime_source_edits_for_deps_and_rd
     }
 
     const MODIFIED: u64 = 1_610_003_258;
-    register_file_change_probe(|file| {
-        let meta = file.metadata().ok()?;
-        if meta.modified().ok()? != UNIX_EPOCH + Duration::from_secs(MODIFIED) {
-            return None;
-        }
-        let stamp = meta.created().ok()?.duration_since(UNIX_EPOCH).ok()?;
-        Some([1, 1, stamp.as_secs()])
-    });
 
     let ws = TempDirGuard::new("dep-graph-same-fp-source");
     let root = agyrs_core::paths::canonicalize_best_effort(ws.path());

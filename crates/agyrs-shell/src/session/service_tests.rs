@@ -91,6 +91,75 @@ async fn native_exec_blocks_risky_argv_before_lookup_and_audits_rejections() {
 }
 
 #[tokio::test]
+async fn private_console_is_reserved_for_killable_background_and_handoff_jobs() {
+    if crate::env::detect_python(false, Duration::from_secs(3), CancellationToken::new())
+        .await
+        .is_err()
+    {
+        let _ = crate::shared::require_env_test("console policy test: Python unavailable");
+        return;
+    }
+    let all = ReachableExits::all_mcp();
+    let no_wait = ReachableExits {
+        job_wait: false,
+        ..all
+    };
+    let no_kill = ReachableExits {
+        job_kill: false,
+        ..all
+    };
+    for (exits, one_shot, background, expected) in [
+        (all, true, false, "0"),
+        (no_wait, false, false, "0"),
+        (no_kill, false, false, "0"),
+        (all, false, false, "1"),
+        (no_wait, false, true, "1"),
+    ] {
+        let service = ExecutionService::with_config(ExecutionServiceConfig {
+            jobs: Arc::new(JobRegistry::with_limits(RegistryLimits {
+                audit_target: AuditTarget::Disabled,
+                reachable_exits: exits,
+                ..Default::default()
+            })),
+            audit_target: AuditTarget::Disabled,
+            reachable_exits: Some(exits),
+            ..Default::default()
+        });
+        let request = ExecuteRequest {
+            shell: crate::exec::Runtime::Python,
+            command: "import ctypes\nprint(int(bool(ctypes.windll.kernel32.GetConsoleWindow())))"
+                .into(),
+            one_shot,
+            run_in_background: background,
+            ..Default::default()
+        };
+        let output = service
+            .execute(request, CancellationToken::new(), None, None)
+            .await
+            .unwrap();
+        let stdout = if background {
+            let id = output["job_id"]
+                .as_str()
+                .unwrap_or_else(|| panic!("{output}"));
+            let job = service.jobs().get_job(id).unwrap();
+            tokio::time::timeout(Duration::from_secs(10), job.wait_finished())
+                .await
+                .expect("background console probe");
+            String::from_utf8(job.handle.stdout().memory_head()).unwrap()
+        } else {
+            assert_eq!(output["exit_code"], 0, "{output}");
+            output["stdout"].as_str().unwrap().to_owned()
+        };
+        service.close().await;
+        assert_eq!(
+            stdout.trim(),
+            expected,
+            "{exits:?}, {one_shot}, {background}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn native_exec_preserves_windows_argv_exit_logs_timeout_and_cancel() {
     let Ok(executable) =
         crate::env::detect_python(false, Duration::from_secs(3), CancellationToken::new()).await

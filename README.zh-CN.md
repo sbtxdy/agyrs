@@ -141,6 +141,7 @@ node scripts/verify-install.mjs --check-source
 
 - **常驻内存与工作区外 `PLUGIN_DATA` 持久化引擎**：OS 文件监听（`notify`）+ 分片 Trigram 倒排索引 + LRU 内容与 AST 缓存，编辑提交/回滚时同步写穿失效。磁盘索引目录缓存（`AGYRS_INDEX_DISK_CACHE`，`PLUGIN_DATA/index-cache`）、`workspace + session` 回滚检查点（`PLUGIN_DATA`）与只读大结果转存文件（`PLUGIN_DATA/results`）均存于仓库外部，绝不向仓库写入 `.agyrs`。支持 `cwd` 的工具始终传绝对路径：即便只看见一个窗口，服务端也可能与其他工作区共享。
   - 完整索引默认使用磁盘缓存。在 Windows 上设置 `AGYRS_INDEX_DISK_CACHE=1` 后，局部搜索也可复用同一工作区、同一私有数据目录下其他窗口发布的完整快照。这能减少文件读取次数，但校验整份快照可能增加冷查询耗时。设置为 `0` 可关闭磁盘缓存。
+  - 发布快照时会清理超过 24 小时的旧版 V1 索引文件。Antigravity 和 Codex 使用默认 IPC 目录时，已验证的同一工作区可互发路径失效通知。工具调用和会话各自隔离，写文件时共用 `%LOCALAPPDATA%\agyrs-shared\locks` 下的用户锁。
 - **Tree-sitter 与按需启动的 LSP** 支持 33 种语言的符号大纲、模糊路径排序、按预算提取骨架和 AST 去噪。`analyze` 统一提供静态任务导航、仓库分析和按需启动的 `diagnostics`、`semantic_refs`。后两项在本机无可用语言服务器时降级至静态分析。`rename_symbol` 将 LSP 重命名结果转为 CAS `apply_edits` 原子提交。
 - **多文件原子事务编辑**：两阶段 CAS 提交（`expected_rev`）、`replace_symbol` 与 `insert_symbol` 符号级编辑、跨进程写锁、受执行权限门控的落盘前 `format: true` 格式化（保留原编码/BOM/行尾）、Tree-sitter 检查（`syntax_check` 默认 `warn`，`strict` 拦截新增语法错误）、逆序回滚、默认 `cwd` 写入与 `verify_cwd` 隔离（`--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1`）、跨 `--hot-reload` 保留的 `PLUGIN_DATA` 会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify`（`rollback_on_verify_fail: true` 校验失败时撤回编辑，默认 `false`）。
 - **原生 Windows 进程、钩子与审计**：三运行时干净冷启（`bash`、`pwsh`、`python`）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object、`HOST_APPROVAL_REQUIRED` 安全门禁（高危不可逆命令与 `ANTIGRAVITY_*` 宿主令牌命令交回宿主确认）、审计日志脱敏、子进程环境清洗（`AGYRS_SHELL_SCRUB_ENV=1` / `-ScrubEnv`）、布尔环境变量失败即闭（fail-closed）校验、4 项生命周期钩子（`SessionStart`、`PreToolUse`、`PostToolUse`、`PreInvocation` 联动内置 `edit_file|write_file`）、按 profile 与只读权限作用域裁剪的 2 份整合 MCP Skill Prompt/Resource（`agyrs-code-intel`、`agyrs-edit-shell`；`skill://agyrs-*/SKILL.md`），以及有等待上限的 Win32 端口和文件锁 CLI 诊断。
@@ -246,7 +247,7 @@ Tree-sitter 支持 `rs`、`js`、`ts`、`tsx`、`py` 的单条表达式或语句
 **读取范围与等待时间**
 
 - `trace` 最多扫描 10,000 个文件，仍受 32 MiB 总量和截止时间约束。`pack_context` 单文件上限为 512 KiB，最终输出预算不变。可在工作区根目录 `.ignore` 或 `.antigravityignore` 中写 `!vendor/` 或 `!/build/`，分别放行各层 `vendor` 或仅根 `build`，不改变其他默认排除目录。
-- `AGYRS_LSP_START_TIMEOUT_SECS` 设置冷启动等待时间（默认 35 秒），`AGYRS_LSP_QUERY_TIMEOUT_SECS` 设置查询等待时间（调用方未指定时默认 15 秒）。两者接受 1–120 的整数，超上限取 120，零或无效值沿用原预算；不延长调用方显式的查询上限或总截止时间。
+- `AGYRS_LSP_START_TIMEOUT_SECS` 设置固定的冷启动等待时间。Rust 默认等待 60 秒，近期有进度时可延长至 90 秒，其他语言默认等待 35 秒。`AGYRS_LSP_QUERY_TIMEOUT_SECS` 设置查询等待时间，默认 15 秒。两者接受 1–120 的整数，超上限取 120，零或无效值沿用默认设置。调用方指定的查询上限和总截止时间仍然生效。
 - **Shell 输出不做凭据替换**，包括作业日志和验证结果。外发前请在宿主配置脱敏。审计记录、命令预览和诊断仍脱敏。`AGYRS_SHELL_SCRUB_ENV` 只过滤子进程继承的环境变量（Codex 默认 `1`，Antigravity 和 CLI 默认 `0`）。
 - Windows Shell 的独立和内联验证与 `exec` 共用命令检查。子进程不继承 `ANTIGRAVITY_*`，即使显式保留也不例外。内联验证在写入后运行，遇到 `HOST_APPROVAL_REQUIRED` 请先看 `write` 和 `rollback`，不要重复应用已成功的修改。
 

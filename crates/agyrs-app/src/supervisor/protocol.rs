@@ -51,8 +51,12 @@ pub async fn handshake_and_probe_worker(
         .await
         .map_err(|e| format!("failed to spawn replacement worker: {e}"))?;
 
+    let fingerprint = worker
+        .file_stamp
+        .filter(|_| worker.sha256.is_none())
+        .map(|stamp| tokio::task::spawn_blocking(move || spawner.sha256_at(stamp)));
     let probe_res = tokio::time::timeout(SWAP_HANDSHAKE_TIMEOUT, async {
-        match init {
+        let tools_digest = match init {
             None => {
                 let ping_req = json!({
                     "jsonrpc": "2.0",
@@ -65,7 +69,7 @@ pub async fn handshake_and_probe_worker(
                     .map_err(|e| format!("worker ping write failed: {e}"))?;
                 let _ = read_worker_rpc_reply(&mut worker.stdout, "__agyrs_sup_ping").await?;
                 send_restore_roots(&mut worker.stdin, &mut worker.stdout, restore_roots).await?;
-                Ok(None)
+                None
             }
             Some(init) => {
                 let method = match init.era {
@@ -110,9 +114,13 @@ pub async fn handshake_and_probe_worker(
                     .map_err(|e| format!("worker tools/list write failed: {e}"))?;
                 let tools_res =
                     read_worker_rpc_reply(&mut worker.stdout, "__agyrs_sup_tools").await?;
-                Ok(compute_tools_digest(tools_res.get("tools")))
+                compute_tools_digest(tools_res.get("tools"))
             }
+        };
+        if let Some(hash) = fingerprint {
+            worker.sha256 = hash.await.ok().flatten();
         }
+        Ok::<_, String>(tools_digest)
     })
     .await;
 
@@ -126,8 +134,8 @@ pub async fn handshake_and_probe_worker(
         Ok(Err(err)) => err,
         Err(_) => "replacement worker handshake timed out after 5s".to_string(),
     };
-    let shutdown = (worker.shutdown)(Some(worker.stdin));
-    let _ = tokio::time::timeout(Duration::from_secs(2), shutdown).await;
+    drop(worker.stdin);
+    let _ = tokio::time::timeout(Duration::from_secs(2), worker.shutdown).await;
     Err(err)
 }
 
@@ -523,6 +531,8 @@ fn classify_host_item(
     }
 
     match method.as_str() {
+        // Only the supervisor may change IPC admission. This includes batch notifications.
+        agyrs_core::mcp_proto::WORKER_IPC_PAUSE => HostItemAction::DropStale,
         "notifications/initialized" => {
             bootstrap.initialized_sent = true;
             HostItemAction::Queue(val)
@@ -662,6 +672,27 @@ mod tests {
         send_restore_roots(&mut Vec::new(), &mut input.as_bytes(), Some(legacy))
             .await
             .unwrap();
+    }
+
+    #[test]
+    fn only_supervisor_can_send_the_ipc_pause_notification() {
+        let pause =
+            json!({"method":agyrs_core::mcp_proto::WORKER_IPC_PAUSE, "params":{"paused":true}});
+        let ping = json!({"method":"ping", "id":91});
+        let batch = json!([pause, ping]);
+        let plan = inspect_host_frame(
+            batch.to_string().as_bytes(),
+            false,
+            &mut BootstrapState::default(),
+            &mut HashMap::new(),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.forward_or_queue.unwrap().raw_json,
+            json!([ping]).to_string()
+        );
+        assert!(plan.immediate_to_active.is_empty());
     }
 
     #[test]

@@ -10,7 +10,6 @@ impl LspManager {
         let mut stopped = client.idle_timer_cancelled();
         let slot = Arc::downgrade(slot);
         let client = Arc::downgrade(client);
-        let retiring = Arc::downgrade(&self.retiring);
         let idle = self.idle_timeout.max(Duration::from_millis(1));
         tokio::spawn(async move {
             let mut delay = idle;
@@ -19,7 +18,7 @@ impl LspManager {
                     _ = &mut stopped => return,
                     () = tokio::time::sleep(delay) => {}
                 }
-                let (Some(slot), Some(retiring)) = (slot.upgrade(), retiring.upgrade()) else {
+                let Some(slot) = slot.upgrade() else {
                     return;
                 };
                 let victim = {
@@ -38,9 +37,6 @@ impl LspManager {
                     if !delay.is_zero() {
                         continue;
                     }
-                    let mut retiring = retiring.lock();
-                    retiring.retain(|item| item.strong_count() > 0);
-                    retiring.push(client);
                     *slot.state.lock() = LspServerState::Stopped;
                     current.take()
                 };
@@ -67,7 +63,6 @@ impl LspManager {
                     out.push(client);
                 }
             }
-            self.track_retiring(&out);
             out
         };
         for client in victims {
@@ -96,8 +91,7 @@ impl LspManager {
             }
         }
         idle.sort_by_key(|slot| slot.last_used_tick.load(Ordering::Relaxed));
-        let victims: Vec<_> = idle
-            .into_iter()
+        idle.into_iter()
             .filter_map(|slot| {
                 let mut current = slot.client.lock();
                 // Notifications can lease a candidate after the LRU snapshot.
@@ -109,16 +103,6 @@ impl LspManager {
                 Some(client)
             })
             .take(active.saturating_sub(self.max_servers))
-            .collect();
-        self.track_retiring(&victims);
-        victims
-    }
-
-    pub(super) fn track_retiring(&self, victims: &[Arc<LspClient>]) {
-        if !victims.is_empty() {
-            let mut retiring = self.retiring.lock();
-            retiring.retain(|client| client.strong_count() > 0);
-            retiring.extend(victims.iter().map(Arc::downgrade));
-        }
+            .collect()
     }
 }

@@ -344,8 +344,10 @@ impl ProcessHandle {
 
         let settle_handle = Arc::clone(&handle);
         let settle_fut = async move {
-            let code = exit_rx.await.unwrap_or(-1);
-            settle_handle.on_direct_process_exit(code).await;
+            let code = iocp::confirmed_exit_code(&settle_handle, proc_handle, exit_rx).await;
+            if let Some(code) = code {
+                settle_handle.on_direct_process_exit(code).await;
+            }
         };
         if let Some(rt) = rt {
             rt.spawn(settle_fut);

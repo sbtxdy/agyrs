@@ -299,7 +299,9 @@ impl Context {
         } else {
             // Leave room for the static report even when startup exhausts its budget.
             let remaining = self.deadline.saturating_duration_since(Instant::now());
-            let budget = Duration::from_millis(timeout.unwrap_or(30_000) as u64)
+            // The manager budgets server startup and the query separately. Only
+            // an explicit caller limit or the tool deadline should shorten startup.
+            let budget = Duration::from_millis(timeout.unwrap_or(MAX_TIMEOUT_MS) as u64)
                 .min(remaining.saturating_sub(remaining.min(Duration::from_secs(2)) / 2));
             let rev = content_rev(&target.source);
             let request = manager.inspect_with_options(
@@ -357,7 +359,7 @@ pub(crate) async fn run_inspect_tool(
         analyzer,
         limit,
         chars,
-        deadline: Instant::now() + Duration::from_secs(cfg.call_timeout_secs.clamp(5, 300)),
+        deadline: Instant::now() + Duration::from_secs(cfg.call_timeout_secs.clamp(1, 300)),
         cancel: cancel.clone(),
     };
     let result = await_with_cancel(

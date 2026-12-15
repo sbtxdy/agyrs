@@ -93,7 +93,9 @@ pub fn capture_external_before_blob(
                 .write_blob_if_missing(hash, &bytes)
                 .map_err(|e| e.to_string())?;
         }
-        Ok(())
+        session
+            .protect_external_snapshot()
+            .map_err(|e| e.to_string())
     })?;
     let (link_target, blob_hash) = match &image {
         Image::Link(target) => (Some(target.clone()), None),

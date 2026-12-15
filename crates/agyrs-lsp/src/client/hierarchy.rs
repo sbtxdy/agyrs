@@ -15,6 +15,8 @@ pub struct CallTarget {
     pub path: PathBuf,
     pub line: usize,
     pub column0: usize,
+    /// Exclusive (1-based line, 0-based column) in the negotiated encoding.
+    pub selection_end: Option<(usize, usize)>,
     pub utf16: bool,
 }
 
@@ -39,6 +41,25 @@ fn item_uri_matches_target(item_uri: &str, target_path: &Path) -> bool {
         == open_doc_key(&canonicalize_best_effort(target_path))
 }
 
+type Position = (u32, u32);
+
+fn selection(item: &Value) -> Option<(Position, Option<Position>)> {
+    let range = &item["selectionRange"];
+    let start = parse_pos(range.get("start"))?;
+    let end = match range.get("end") {
+        Some(raw) => Some(parse_pos(Some(raw))?),
+        None => None,
+    };
+    end.is_none_or(|end| end >= start).then_some((start, end))
+}
+
+fn contains_position(item: &Value, position: Position) -> bool {
+    let Some((start, end)) = selection(item) else {
+        return false;
+    };
+    position == start || (start < position && end.is_some_and(|end| position < end))
+}
+
 fn parse_calls(
     result: &Value,
     incoming: bool,
@@ -56,12 +77,12 @@ fn parse_calls(
             .and_then(file_uri_to_path)
             .filter(|path| path.is_absolute())
             .map(|path| canonicalize_best_effort(&path));
-        let start = parse_pos(item.pointer("/selectionRange/start"));
-        if let (Some(path), Some((line0, column0))) = (path, start) {
+        if let (Some(path), Some(((line0, column0), end))) = (path, selection(item)) {
             output.targets.push(CallTarget {
                 path,
                 line: line0 as usize + 1,
                 column0: column0 as usize,
+                selection_end: end.map(|(line, column)| (line as usize + 1, column as usize)),
                 utf16: encoding == PositionEncoding::Utf16,
             });
         } else {
@@ -103,15 +124,23 @@ impl LspClient {
         let prepared = self
             .request_with_retry(PREPARE, params, deadline, timeout)
             .await?;
-        let Some([item]) = prepared.as_array().map(Vec::as_slice) else {
-            return Err(invalid("missing or ambiguous declaration"));
-        };
-        if !item["uri"]
-            .as_str()
-            .is_some_and(|item_uri| item_uri_matches_target(item_uri, &target_path))
-            || parse_pos(item.pointer("/selectionRange/start")) != Some(position)
-        {
-            return Err(invalid("Call Hierarchy returned a different declaration"));
+        let candidates = prepared
+            .as_array()
+            .ok_or_else(|| invalid("missing declaration"))?;
+        if candidates.len() > MAX_TARGETS {
+            return Err(invalid("too many candidate declarations"));
+        }
+        let mut matches = candidates.iter().filter(|item| {
+            contains_position(item, position)
+                && item["uri"]
+                    .as_str()
+                    .is_some_and(|uri| item_uri_matches_target(uri, &target_path))
+        });
+        let item = matches
+            .next()
+            .ok_or_else(|| invalid("Call Hierarchy returned a different declaration"))?;
+        if matches.next().is_some() {
+            return Err(invalid("ambiguous declaration"));
         }
         let method = if incoming {
             "callHierarchy/incomingCalls"
@@ -132,6 +161,27 @@ impl LspClient {
 mod tests {
     use super::*;
     use agyrs_core::paths::path_to_file_uri;
+
+    #[test]
+    fn matches_only_the_half_open_selection_or_an_exact_point() {
+        let item = json!({"selectionRange": {
+            "start": {"line": 2, "character": 3}, "end": {"line": 3, "character": 8}
+        }});
+        for point in [(2, 3), (2, 10), (3, 7)] {
+            assert!(contains_position(&item, point));
+        }
+        for point in [(2, 2), (3, 8), (4, 0)] {
+            assert!(!contains_position(&item, point));
+        }
+        let start = json!({"line": 1, "character": 4});
+        for range in [json!({"start":start}), json!({"start":start,"end":start})] {
+            let item = json!({"selectionRange":range});
+            assert!(contains_position(&item, (1, 4)));
+            assert!(!contains_position(&item, (1, 5)));
+        }
+        let invalid = json!({"selectionRange":{"start":start,"end":{"line":0,"character":3}}});
+        assert!(!contains_position(&invalid, (1, 4)));
+    }
 
     #[test]
     fn trace_validates_incoming_outgoing_and_malformed_calls() {

@@ -135,6 +135,54 @@ fn spawn_process_captures_stdout_stderr_and_stdin() {
     assert!(echoed.contains("piped-line"), "echoed was: {echoed:?}");
 }
 
+fn spawn_waiting_findstr(private_console: bool) -> SpawnedProcess {
+    let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+    let spec = SpawnSpec {
+        executable: PathBuf::from(root).join("System32").join("findstr.exe"),
+        args: vec!["needle".into()],
+        cwd: std::env::temp_dir(),
+        env: Vec::new(),
+        has_stdin: true,
+        merge_stderr: true,
+        use_job: true,
+    };
+    spec.spawn(private_console).expect("launch findstr")
+}
+
+#[test]
+fn private_console_allows_graceful_job_stop_with_stdin_still_open() {
+    let child = spawn_waiting_findstr(true);
+    let job = child.job.as_ref().expect("private console has a job");
+    let outcome = job.graceful_stop(5_000).expect("send CTRL_BREAK_EVENT");
+    assert_eq!(outcome, crate::win32::StopOutcome::Graceful);
+    assert_eq!(job.active_processes().unwrap(), 0);
+}
+
+#[test]
+fn windowless_spawn_keeps_job_membership_and_notifies_on_natural_exit() {
+    let mut child = spawn_waiting_findstr(false);
+    let job = child.job.as_ref().expect("windowless launch has a job");
+    assert_eq!(job.contains_pid(child.pid), Some(true));
+    let other = job.watch_member_exit(std::process::id(), || {}).unwrap();
+    assert!(
+        other.is_none(),
+        "an unrelated process must never be watched"
+    );
+    let (send, receive) = std::sync::mpsc::channel();
+    let _watch = job
+        .watch_member_exit(child.pid, move || {
+            let _ = send.send(());
+        })
+        .unwrap()
+        .expect("findstr waits for stdin");
+    assert!(receive.try_recv().is_err());
+    drop(child.stdin.take());
+    receive
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .expect("closing stdin lets findstr exit naturally");
+    assert_eq!(wait_process_handle(&child.process_handle).unwrap(), 1);
+}
+
 #[test]
 fn spawn_process_does_not_inherit_unrelated_inheritable_handles() {
     use std::io::Read;

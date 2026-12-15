@@ -491,8 +491,7 @@ async fn windows_transient_read_share_lock_retries_and_commits_cleanly() {
     let target = dir.path().join("transient.txt");
     fs::write(&target, "before_retry\r\n").expect("seed target");
 
-    // Hold FILE_SHARE_READ without FILE_SHARE_DELETE briefly (10ms) so initial rename hits
-    // ERROR_SHARING_VIOLATION and succeeds inside the bounded 35ms retry window.
+    // Hold FILE_SHARE_READ without FILE_SHARE_DELETE past the former 75ms budget.
     let read_handle = OpenOptions::new()
         .read(true)
         .share_mode(1)
@@ -503,7 +502,7 @@ async fn windows_transient_read_share_lock_retries_and_commits_cleanly() {
     let b2 = std::sync::Arc::clone(&barrier);
     let releaser = std::thread::spawn(move || {
         b2.wait();
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(Duration::from_millis(160));
         drop(read_handle);
     });
     barrier.wait();

@@ -10,7 +10,7 @@ use crate::session_helpers::{
 use agyrs_core::limits::HostKind;
 use agyrs_core::mcp_proto::DEFAULT_CACHE_TTL_MS;
 use agyrs_core::paths::should_request_roots_for_args;
-use agyrs_mcp::ipc::server::{IpcServerOptions, start_ipc_server_for_tools};
+use agyrs_mcp::ipc::server::IpcServerOptions;
 use agyrs_mcp::protocol::{
     CodeTools, ToolCallOverrides, parse_tool_arguments_owned, tool_result_for_host,
 };
@@ -27,12 +27,14 @@ use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+
+mod ipc;
 
 pub(crate) const SHUTDOWN_CLEANUP_TIMEOUT_SECS: u64 = 15;
 
@@ -48,6 +50,8 @@ struct UnifiedSession {
     plugin_root: Option<PathBuf>,
     worker_mode: bool,
     ipc_in_flight: OnceLock<Arc<AtomicUsize>>,
+    ipc_accept_pause: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
+    ipc_paused: AtomicBool,
     ipc_server_roots_sync: OnceLock<Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>>,
 }
 
@@ -124,6 +128,8 @@ impl UnifiedSession {
             worker_mode,
             tools_json_cache: [OnceLock::new(), OnceLock::new(), OnceLock::new()],
             ipc_in_flight: OnceLock::new(),
+            ipc_accept_pause: OnceLock::new(),
+            ipc_paused: AtomicBool::new(worker_mode),
             ipc_server_roots_sync: OnceLock::new(),
         }
     }
@@ -273,6 +279,15 @@ impl McpHandler for UnifiedSession {
         build_unified_capabilities(has_guides, self.worker_mode, shell_caps)
     }
 
+    fn set_worker_ipc_paused(&self, paused: bool) {
+        if self.worker_mode
+            && let Some(set_paused) = self.ipc_accept_pause.get()
+        {
+            set_paused(paused);
+            self.ipc_paused.store(paused, Ordering::Release);
+        }
+    }
+
     fn drain_status(&self) -> Option<Value> {
         if !self.worker_mode {
             return None;
@@ -296,6 +311,7 @@ impl McpHandler for UnifiedSession {
             "active_jobs": self.shell.execution().jobs().active_total(),
             "running_foreground": shell_fg + verify_pending + ipc_in_flight,
             "running_ipc": ipc_in_flight,
+            "ipc_paused": self.ipc_accept_pause.get().map(|_| self.ipc_paused.load(Ordering::Acquire)),
             "running_inline_verify": verify_in_flight,
             "has_checkpoints": agyrs_edits::has_ephemeral_checkpoints(),
             "workspace_roots": workspace_roots,
@@ -585,46 +601,7 @@ where
         let initial_roots = session.roots_rx.borrow().clone();
         session.sync_hook_policy_for_roots(&initial_roots);
     }
-    let listener = if session.registry.has_code()
-        && let Some(mut options) = ipc_options
-    {
-        if options.plugin_root.is_none() {
-            options.plugin_root = session.plugin_root.clone();
-        }
-        if options.process_creation_100ns.is_none() {
-            options.process_creation_100ns =
-                agyrs_win32::win32::process_creation_time_100ns(std::process::id());
-        }
-        if options.on_session_registered.is_none() {
-            let session_ref = Arc::clone(&session);
-            options.on_session_registered = Some(Arc::new(move |roots, _conv_id| {
-                let has_verified_client_roots = !session_ref.roots_rx.borrow().is_empty();
-                if session_ref.workspace.is_none() && !has_verified_client_roots {
-                    session_ref.shell.workspace().register_session_roots(roots);
-                }
-                session_ref.sync_hook_policy_for_roots(roots);
-            }));
-        }
-        match start_ipc_server_for_tools(
-            Arc::clone(&session.code),
-            session.shell.workspace().subscribe_roots(),
-            options,
-        )
-        .await
-        {
-            Ok(handle) => {
-                session.attach_ipc_in_flight(handle.in_flight_counter());
-                session.attach_ipc_server_roots_sync(handle.server_roots_sync_hook());
-                Some(handle)
-            }
-            Err(err) => {
-                eprintln!("Warning: failed to start agyrs session IPC listener: {err}");
-                None
-            }
-        }
-    } else {
-        None
-    };
+    let listener = ipc::start_listener(&session, ipc_options).await;
     let shell_shutdown = if worker_mode {
         CancellationToken::new()
     } else {
@@ -654,8 +631,7 @@ where
         .run_with_output_shutdown(reader, writer, session, output_shutdown)
         .await;
     if worker_mode {
-        // Under supervisor hot-reload, stop IPC discovery/accepts first and let any IPC calls
-        // that slipped in during `Swapping` finish before cancelling shell verify processes.
+        // Finish calls admitted before the pause or host EOF before cancelling shell verify.
         if let Some(handle) = listener {
             handle.drain_then_shutdown().await;
         }

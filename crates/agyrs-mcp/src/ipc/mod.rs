@@ -10,9 +10,11 @@
 
 pub mod client;
 mod connection;
+mod process;
 pub mod server;
 
 pub use client::{connect_named_pipe, try_forward_tool};
+pub use process::is_owned_process_record_alive;
 
 use agyrs_core::paths::{
     canonicalize_best_effort, is_windows_unc_path, normalize_lexical, normalize_msys_path,
@@ -41,40 +43,15 @@ pub const MAX_DISCOVERY_SCAN_FILES: usize = 64;
 pub const MAX_DISCOVERY_DIR_ENTRIES: usize = 1024;
 pub const STALE_DISCOVERY_GRACE_MS: u64 = 2_000;
 
-pub type OwnedProcessAliveFn = fn(u32, u64, Option<u64>) -> bool;
-
 type ProcessKey = (u32, u64);
 struct HostProcesses {
     identify: fn(u32) -> Option<ProcessKey>,
     terminal_peer: fn(ProcessKey, ProcessKey) -> bool,
 }
-static HOST_PROCESS: std::sync::OnceLock<HostProcesses> = std::sync::OnceLock::new();
-
-pub fn register_host_process_identity(
-    identify: fn(u32) -> Option<ProcessKey>,
-    terminal_peer: fn(ProcessKey, ProcessKey) -> bool,
-) {
-    let _ = HOST_PROCESS.set(HostProcesses {
-        identify,
-        terminal_peer,
-    });
-}
-
-fn host_process(pid: u32) -> Option<ProcessKey> {
-    (HOST_PROCESS.get()?.identify)(pid)
-}
-
-static OWNED_PROCESS_ALIVE_HOOK: std::sync::OnceLock<OwnedProcessAliveFn> =
-    std::sync::OnceLock::new();
-
-/// Registers the host platform's owned-process liveness check (`pid`, `created_at_ms`, `process_creation_100ns`).
-pub fn register_owned_process_alive(checker: OwnedProcessAliveFn) {
-    let _ = OWNED_PROCESS_ALIVE_HOOK.set(checker);
-}
-
-pub(crate) fn owned_process_alive_hook() -> Option<OwnedProcessAliveFn> {
-    OWNED_PROCESS_ALIVE_HOOK.get().copied()
-}
+const HOST_PROCESS: HostProcesses = HostProcesses {
+    identify: agyrs_win32::win32::host_process_identity,
+    terminal_peer: agyrs_win32::win32::is_antigravity_terminal_peer,
+};
 
 pub const ENV_SESSION_IPC: &str = "AGYRS_SESSION_IPC";
 pub const ENV_NO_IPC: &str = "AGYRS_NO_IPC";

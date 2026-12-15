@@ -14,6 +14,8 @@ fn make_local_test_dir(tag: &str) -> PathBuf {
     base
 }
 
+mod watcher;
+
 #[test]
 fn snapshot_read_requires_a_complete_regular_file_within_root_and_budget() {
     let root = canonicalize_best_effort(&make_local_test_dir("snapshot"));
@@ -1589,6 +1591,10 @@ fn dirty_refresh_marks_has_symlinks_when_tracked_entry_replaced_by_junction_or_s
         String::from_utf8_lossy(&mklink.stderr)
     );
 
+    assert!(
+        repo.apply_incremental_dirty_paths(&HashSet::from([sub.join("orig.rs")])),
+        "a child-only notification must detect that its parent became a junction"
+    );
     let dirty_set: HashSet<PathBuf> = HashSet::from([sub.clone()]);
     assert!(
         repo.apply_incremental_dirty_paths(&dirty_set),
@@ -1608,6 +1614,11 @@ fn dirty_refresh_marks_has_symlinks_when_tracked_entry_replaced_by_junction_or_s
             st.has_symlinks,
             "replacing tracked directory with NTFS junction must set has_symlinks"
         );
+        assert!(st.has_symlinks_in_scope(""));
+        assert!(st.has_symlinks_in_scope("SUB"));
+        assert!(st.has_symlinks_in_scope("sub/nested"));
+        assert!(!st.has_symlinks_in_scope("submarine"));
+        assert!(!st.has_symlinks_in_scope("keep.rs"));
         assert!(!st.path_to_idx.contains_key("sub/orig.rs"));
         assert!(!st.path_to_idx.contains_key("sub/secret.rs"));
         assert!(!st.dirs.iter().any(|d| d.rel_posix == "sub"));
@@ -1616,7 +1627,10 @@ fn dirty_refresh_marks_has_symlinks_when_tracked_entry_replaced_by_junction_or_s
 
     // Remove the junction cleanly before testing optional file-symlink replacement.
     fs::remove_dir(&sub).unwrap();
-    repo.full_catalog_sync(true, true);
+    repo.deliver_notify_event_for_test(
+        Event::new(EventKind::Remove(notify::event::RemoveKind::Any)).add_path(sub),
+    );
+    repo.sync_if_needed(true);
     assert!(!repo.read_state().has_symlinks);
 
     // File symlink replacement when Developer Mode / SeCreateSymbolicLinkPrivilege is enabled.
@@ -1934,18 +1948,15 @@ fn invalidate_paths_with_repo_root_triggers_full_rescan_and_clears_ast_cache_sub
     let fp_a = FileFingerprint::from_path(&file_a).expect("stat a");
     let fp_b = FileFingerprint::from_path(&file_b).expect("stat b");
     let fp_other = FileFingerprint::from_path(&other_file).expect("stat other");
-    engine
-        .ast_cache()
-        .put_outline_canonical(&file_a, fp_a, Arc::from("cached a"), Arc::from([]));
-    engine
-        .ast_cache()
-        .put_outline_canonical(&file_b, fp_b, Arc::from("cached b"), Arc::from([]));
-    engine.ast_cache().put_outline_canonical(
-        &other_file,
-        fp_other,
-        Arc::from("cached other"),
-        Arc::from([]),
-    );
+    let seed_outline = |path: &Path, fp| {
+        let source = fs::read_to_string(path).expect("read outline source");
+        engine
+            .ast_cache()
+            .put_outline_canonical(path, fp, Arc::from(source), Arc::from([]));
+    };
+    seed_outline(&file_a, fp_a);
+    seed_outline(&file_b, fp_b);
+    seed_outline(&other_file, fp_other);
     assert!(
         engine
             .ast_cache()
@@ -2057,9 +2068,13 @@ fn invalidate_paths_with_repo_root_triggers_full_rescan_and_clears_ast_cache_sub
 
     // Passing an enclosing ancestor directory must also invalidate and rescan child repos.
     let fp_c = FileFingerprint::from_path(&file_c).expect("stat c");
-    engine
-        .ast_cache()
-        .put_outline_canonical(&file_c, fp_c, Arc::from("cached c"), Arc::from([]));
+    seed_outline(&file_c, fp_c);
+    assert!(
+        engine
+            .ast_cache()
+            .get_outline_canonical(&file_c, fp_c)
+            .is_some()
+    );
     let syncs_before_parent = repo.full_sync_count();
     engine.invalidate_paths(std::slice::from_ref(&base));
     assert_eq!(repo.full_sync_count(), syncs_before_parent + 1);
@@ -2075,8 +2090,6 @@ fn invalidate_paths_with_repo_root_triggers_full_rescan_and_clears_ast_cache_sub
 
 #[test]
 fn write_through_during_pending_full_rescan_forces_rehash_for_same_size_same_mtime_edit() {
-    #[cfg(windows)]
-    super::change_stamp::register_fixture_probe();
     let root = make_local_test_dir("forced-rehash");
     fs::create_dir_all(root.join("src")).expect("mkdir src");
     let canon_root = canonicalize_best_effort(&root);

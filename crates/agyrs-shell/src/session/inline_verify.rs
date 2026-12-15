@@ -14,6 +14,7 @@ use crate::session::service::{ExecutionService, ensure_server_job_attached, new_
 use crate::shared::limits::{
     EXIT_DRAIN_HARD_CAP_MS, KILL_GRACE_MS, MAX_INLINE_VERIFY_STREAM_BYTES,
 };
+#[cfg(test)]
 use crate::shared::tools::ReachableExits;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -369,7 +370,7 @@ impl ExecutionService {
                 strip_ansi: Some(false),
                 ..ExecOptions::default()
             },
-            reachable_exits: ReachableExits::cli_only(),
+            reachable_exits: self.effective_exits(req.foreground_wait_ms.is_none()),
             spill_dir: self.spill_dir.clone(),
             stdout_tap: Some(stdout.capture_tap(self.stdout_tap.clone())),
             stderr_tap: Some(stderr.capture_tap(self.stderr_tap.clone())),

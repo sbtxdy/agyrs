@@ -120,11 +120,11 @@ export function checkCrateDependencyBoundaries(members, cargoDepsByCrate) {
     }
     if (CODE_ENGINE_CRATE_SET.has(crateName)) {
       for (const dep of allWorkspaceDeps) {
-        if (WINDOWS_ONLY_CRATES.has(dep)) {
+        if (WINDOWS_ONLY_CRATES.has(dep) && dep !== "agyrs-win32") {
           issues.push({
             rule: "CROSS_ENGINE_REVERSE_DEP",
-            location: `${member}/Cargo.toml reverse-depends on Windows-only crate ${dep}`,
-            fix: "Remove Windows-only dependencies from code-engine crates; wire Windows integrations in agyrs-app.",
+            location: `${member}/Cargo.toml reverse-depends on ${dep}`,
+            fix: "Use the agyrs-win32 base layer for native APIs. Keep shell and application wiring out of code-engine crates.",
           });
         }
       }

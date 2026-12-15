@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
-use windows_sys::Win32::Foundation::{ERROR_IO_PENDING, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{
+    ERROR_IO_PENDING, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::Storage::FileSystem::ReadFile;
 use windows_sys::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, GetQueuedCompletionStatus, OVERLAPPED,
@@ -23,12 +25,15 @@ use windows_sys::Win32::System::SystemServices::{
     JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS, JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO,
     JOB_OBJECT_MSG_EXIT_PROCESS,
 };
-use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
 
 use super::handle::{OwnedHandle, last_error_code, last_os_error};
 use super::iocp_pipe::{OverlappedPipe, PIPE_BUFFER_BYTES, PinnedOverlappedRead, is_pipe_eof};
 use super::job::CommandJob;
 use super::spawn::wait_process_handle;
+
+#[path = "iocp_worker.rs"]
+mod worker;
 
 const KEY_CONTROL: usize = 1;
 const TAG_MASK: usize = 0b11;
@@ -66,6 +71,14 @@ impl PipeRearmHandle {
             let _ = reactor.enqueue(ReactorCmd::RearmPipe(self.key), false);
         }
     }
+
+    /// Stop this paused read when the consumer could not deliver its chunk. The reactor
+    /// owns cancellation, the single terminal callback and any outstanding read buffer.
+    pub fn interrupt(self) {
+        if let Ok(reactor) = get_reactor() {
+            let _ = reactor.enqueue(ReactorCmd::CancelPipe(self.key), false);
+        }
+    }
 }
 
 /// RAII registration for an overlapped pipe monitored by the IOCP reactor.
@@ -80,10 +93,8 @@ pub struct PipeRegistration {
 impl PipeRegistration {
     /// Cancels monitoring for this pipe, aborting any in-flight overlapped `ReadFile` via `CancelIoEx`.
     pub fn cancel(&self) {
-        if !self.cancelled.swap(true, Ordering::AcqRel)
-            && let Ok(reactor) = get_reactor()
-        {
-            let _ = reactor.enqueue(ReactorCmd::CancelPipe(self.key), false);
+        if !self.cancelled.swap(true, Ordering::AcqRel) {
+            PipeRearmHandle { key: self.key }.interrupt();
         }
     }
 }
@@ -100,13 +111,17 @@ pub trait JobWatchSink: Send + Sync + 'static {
     fn on_target_exit(&self, exit_code: i32);
     /// Invoked when the Job Object reports zero active processes (`JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO`).
     fn on_active_zero(&self);
+    /// The reactor failed before delivering an exit code. A live process may still need waiting.
+    fn on_interrupted(&self) {
+        self.on_target_exit(-1);
+    }
 }
 
 /// RAII registration for a [`CommandJob`] associated with the shared IOCP reactor.
 #[derive(Debug)]
 pub struct JobWatchRegistration {
     key: usize,
-    unregistered: AtomicBool,
+    unregistered: Arc<AtomicBool>,
 }
 
 impl JobWatchRegistration {
@@ -144,9 +159,7 @@ enum ReactorCmd {
     CancelPipe(usize),
     RegisterJob {
         key: usize,
-        target_pid: u32,
-        proc_handle: Arc<OwnedHandle>,
-        sink: Arc<dyn JobWatchSink>,
+        slot: JobSlot,
         initial_active_zero: bool,
         target_left_job: bool,
     },
@@ -157,6 +170,8 @@ enum ReactorCmd {
 struct ReactorShared {
     worker_running: bool,
     pending_cmds: VecDeque<ReactorCmd>,
+    // A failed port may not even deliver cancellation packets. The next worker resumes reaping.
+    undrained: HashMap<usize, PinnedOverlappedRead>,
     active_pipes: usize,
     active_jobs: usize,
 }
@@ -216,13 +231,7 @@ fn alloc_key(tag: usize) -> io::Result<usize> {
     Ok(shifted | tag)
 }
 
-/// Registers an [`OverlappedPipe`] with the global IOCP reactor for event-driven reads.
-pub fn register_overlapped_pipe(
-    pipe: OverlappedPipe,
-    sink: Box<dyn PipeEventSink>,
-) -> io::Result<PipeRegistration> {
-    let reactor = get_reactor()?;
-    let key = alloc_key(TAG_PIPE)?;
+fn bind_pipe(reactor: &IocpReactor, pipe: OverlappedPipe, key: usize) -> io::Result<OwnedHandle> {
     let handle = pipe.into_owned_handle();
     // SAFETY: `handle` is an exclusively owned overlapped pipe handle, `reactor.iocp` is a valid
     // IOCP handle, and `key` is uniquely tagged with `TAG_PIPE`.
@@ -230,6 +239,17 @@ pub fn register_overlapped_pipe(
     if bound.is_null() {
         return Err(last_os_error());
     }
+    Ok(handle)
+}
+
+/// Registers an [`OverlappedPipe`] with the global IOCP reactor for event-driven reads.
+pub fn register_overlapped_pipe(
+    pipe: OverlappedPipe,
+    sink: Box<dyn PipeEventSink>,
+) -> io::Result<PipeRegistration> {
+    let reactor = get_reactor()?;
+    let key = alloc_key(TAG_PIPE)?;
+    let handle = bind_pipe(reactor, pipe, key)?;
     reactor.enqueue(ReactorCmd::RegisterPipe { key, handle, sink }, true)?;
     Ok(PipeRegistration {
         key,
@@ -250,6 +270,8 @@ pub fn register_job_watch(
 ) -> io::Result<JobWatchRegistration> {
     let reactor = get_reactor()?;
     let key = alloc_key(TAG_JOB)?;
+    let slot = JobSlot::new(target_pid, proc_handle, Arc::from(sink));
+    let unregistered = Arc::clone(&slot.cancelled);
     {
         let mut shared = reactor.shared.lock();
         let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
@@ -280,9 +302,7 @@ pub fn register_job_watch(
             !initial_active_zero && job.job_pids().is_ok_and(|pids| !pids.contains(&target_pid));
         shared.pending_cmds.push_back(ReactorCmd::RegisterJob {
             key,
-            target_pid,
-            proc_handle,
-            sink: Arc::from(sink),
+            slot,
             initial_active_zero,
             target_left_job,
         });
@@ -291,10 +311,7 @@ pub fn register_job_watch(
     unsafe {
         PostQueuedCompletionStatus(reactor.iocp.as_raw(), 0, KEY_CONTROL, ptr::null_mut());
     }
-    Ok(JobWatchRegistration {
-        key,
-        unregistered: AtomicBool::new(false),
-    })
+    Ok(JobWatchRegistration { key, unregistered })
 }
 
 /// Returns a point-in-time snapshot of the shared IOCP reactor's active registrations and worker state.
@@ -318,12 +335,22 @@ struct PipeSlot {
     handle: OwnedHandle,
     overlapped: PinnedOverlappedRead,
     sink: Box<dyn PipeEventSink>,
-    in_flight: bool,
     cancelled: bool,
     eof_emitted: bool,
 }
 
 impl PipeSlot {
+    fn cancel_io(&mut self) {
+        if !self.cancelled && self.overlapped.in_flight() {
+            // SAFETY: The slot owns this handle and its outstanding read. Both normal cancellation
+            // and worker recovery retain the pinned allocation until the matching completion.
+            unsafe {
+                CancelIoEx(self.handle.as_raw(), self.overlapped.overlapped_ptr());
+            }
+        }
+        self.cancelled = true;
+    }
+
     fn fire_end_once(&mut self, complete: bool) {
         if !self.eof_emitted {
             self.eof_emitted = true;
@@ -336,21 +363,37 @@ impl PipeSlot {
     }
 
     fn issue_read(&mut self) -> Result<(), u32> {
-        self.overlapped.zero_overlapped();
-        let (ov_ptr, buf_ptr, buf_len) = self.overlapped.read_args();
+        let (ov_ptr, buf_ptr, buf_len) = self.overlapped.begin_read();
         let h = self.handle.as_raw();
         // SAFETY: `h` is bound to IOCP, `ov_ptr`/`buf_ptr` point to the pinned heap buffer, and
-        // this slot stays in `local_pipes` until GQCS dequeues `ov_ptr`.
+        // the reactor retains the pinned buffer until GQCS dequeues `ov_ptr`.
         let ok = unsafe { ReadFile(h, buf_ptr, buf_len, ptr::null_mut(), ov_ptr) };
         if ok == 0 {
             let code = last_error_code();
             if code != ERROR_IO_PENDING {
-                self.in_flight = false;
+                self.overlapped.complete(ov_ptr);
                 return Err(code);
             }
         }
-        self.in_flight = true;
         Ok(())
+    }
+}
+
+impl OwnedHandle {
+    /// Poll a process handle with SYNCHRONIZE access without blocking the calling thread.
+    /// Only a signalled process can return an exit code, including a genuine STILL_ACTIVE (259).
+    pub fn try_wait_process(&self) -> io::Result<Option<i32>> {
+        // SAFETY: `self` keeps the handle alive for the duration of this zero-time wait.
+        match unsafe { WaitForSingleObject(self.as_raw(), 0) } {
+            WAIT_TIMEOUT => return Ok(None),
+            WAIT_OBJECT_0 => {}
+            _ => return Err(last_os_error()),
+        }
+        let mut exit_code = 0u32;
+        // SAFETY: The handle is live and `exit_code` is writable. The wait already proved exit
+        // even if the handle lacks permission to query its numerical exit code.
+        let ok = unsafe { GetExitCodeProcess(self.as_raw(), &mut exit_code) };
+        Ok(Some(if ok != 0 { exit_code as i32 } else { -1 }))
     }
 }
 
@@ -365,22 +408,44 @@ struct JobSlot {
 }
 
 impl JobSlot {
+    fn new(target_pid: u32, proc_handle: Arc<OwnedHandle>, sink: Arc<dyn JobWatchSink>) -> Self {
+        Self {
+            target_pid,
+            proc_handle,
+            sink,
+            exit_emitted: Arc::new(AtomicBool::new(false)),
+            active_zero_emitted: false,
+            probe_spawned: false,
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn interrupt(&self) {
+        if !self.cancelled.load(Ordering::Acquire)
+            && !self.exit_emitted.swap(true, Ordering::AcqRel)
+        {
+            self.sink.on_interrupted();
+        }
+    }
+
     fn try_emit_target_exit(&mut self, spawn_probe_on_timeout: bool) {
-        if self.exit_emitted.load(Ordering::Acquire) {
+        if self.cancelled.load(Ordering::Acquire) || self.exit_emitted.load(Ordering::Acquire) {
             return;
         }
-        // SAFETY: `proc_handle` is a valid owned process handle and timeout 0 is a non-blocking poll.
-        if unsafe { WaitForSingleObject(self.proc_handle.as_raw(), 0) } == WAIT_OBJECT_0 {
-            let mut exit_code: u32 = 0;
-            // SAFETY: `proc_handle` is valid and `exit_code` is writable.
-            let ok = unsafe { GetExitCodeProcess(self.proc_handle.as_raw(), &mut exit_code) };
-            let code = if ok != 0 { exit_code as i32 } else { -1 };
-            if !self.cancelled.load(Ordering::Acquire)
-                && !self.exit_emitted.swap(true, Ordering::AcqRel)
-            {
-                self.sink.on_target_exit(code);
+        match self.proc_handle.try_wait_process() {
+            Ok(Some(code)) => {
+                if !self.cancelled.load(Ordering::Acquire)
+                    && !self.exit_emitted.swap(true, Ordering::AcqRel)
+                {
+                    self.sink.on_target_exit(code);
+                }
+                return;
             }
-            return;
+            Err(_) => {
+                self.interrupt();
+                return;
+            }
+            Ok(None) => {}
         }
         if spawn_probe_on_timeout && !self.probe_spawned {
             self.probe_spawned = true;
@@ -388,21 +453,27 @@ impl JobSlot {
             let sink = Arc::clone(&self.sink);
             let exit_emitted = Arc::clone(&self.exit_emitted);
             let cancelled = Arc::clone(&self.cancelled);
-            let _ = std::thread::Builder::new()
+            let probe = std::thread::Builder::new()
                 .name(format!("agyrs-exit-probe-{}", self.target_pid))
                 .spawn(move || {
-                    let code = wait_process_handle(&proc_handle).map_or(-1, |raw| raw as i32);
+                    let exit = wait_process_handle(&proc_handle);
                     if !cancelled.load(Ordering::Acquire)
                         && !exit_emitted.swap(true, Ordering::AcqRel)
                     {
-                        sink.on_target_exit(code);
+                        match exit {
+                            Ok(raw) => sink.on_target_exit(raw as i32),
+                            Err(_) => sink.on_interrupted(),
+                        }
                     }
                 });
+            if probe.is_err() {
+                self.interrupt();
+            }
         }
     }
 
     fn emit_active_zero_once(&mut self) {
-        if !self.active_zero_emitted {
+        if !self.active_zero_emitted && !self.cancelled.load(Ordering::Acquire) {
             self.active_zero_emitted = true;
             self.sink.on_active_zero();
         }
@@ -422,26 +493,23 @@ fn handle_cmd(
 ) {
     match cmd {
         ReactorCmd::RegisterPipe { key, handle, sink } => {
-            let mut slot = PipeSlot {
+            // Register before calling the sink so unwinding cannot orphan this waiter.
+            let slot = local_pipes.entry(key).or_insert_with(|| PipeSlot {
                 handle,
                 overlapped: PinnedOverlappedRead::new(),
                 sink,
-                in_flight: false,
                 cancelled: false,
                 eof_emitted: false,
-            };
+            });
             slot.sink.on_armed();
-            match slot.issue_read() {
-                Ok(()) => {
-                    local_pipes.insert(key, slot);
-                }
-                Err(code) => slot.fire_end_once(is_pipe_eof(code)),
+            if let Err(code) = slot.issue_read() {
+                close_pipe_slot(key, is_pipe_eof(code), local_pipes);
             }
         }
         ReactorCmd::RearmPipe(key) => {
             if let Some(slot) = local_pipes.get_mut(&key)
                 && !slot.cancelled
-                && !slot.in_flight
+                && !slot.overlapped.in_flight()
                 && let Err(code) = slot.issue_read()
             {
                 close_pipe_slot(key, is_pipe_eof(code), local_pipes);
@@ -451,44 +519,23 @@ fn handle_cmd(
             let Some(slot) = local_pipes.get_mut(&key) else {
                 return;
             };
-            if slot.cancelled {
-                return;
-            }
-            slot.cancelled = true;
+            slot.cancel_io();
             slot.fire_end_once(false);
-            if slot.in_flight {
-                let ov_ptr = slot.overlapped.overlapped_ptr();
-                // SAFETY: `slot.handle` is a valid overlapped pipe handle and `ov_ptr` points to
-                // the in-flight `OVERLAPPED`; `slot` stays in `local_pipes` until GQCS returns `ov_ptr`.
-                unsafe {
-                    CancelIoEx(slot.handle.as_raw(), ov_ptr);
-                }
-            } else {
+            if !slot.overlapped.in_flight() {
                 local_pipes.remove(&key);
             }
         }
         ReactorCmd::RegisterJob {
             key,
-            target_pid,
-            proc_handle,
-            sink,
+            slot,
             initial_active_zero,
             target_left_job,
         } => {
-            let mut slot = JobSlot {
-                target_pid,
-                proc_handle,
-                sink,
-                exit_emitted: Arc::new(AtomicBool::new(false)),
-                active_zero_emitted: false,
-                probe_spawned: false,
-                cancelled: Arc::new(AtomicBool::new(false)),
-            };
+            let slot = local_jobs.entry(key).or_insert(slot);
             slot.try_emit_target_exit(initial_active_zero || target_left_job);
             if initial_active_zero {
                 slot.emit_active_zero_once();
             }
-            local_jobs.insert(key, slot);
         }
         ReactorCmd::UnregisterJob(key) => {
             if let Some(slot) = local_jobs.remove(&key) {
@@ -505,13 +552,12 @@ fn handle_pipe_completion(
     ov_ptr: *mut OVERLAPPED,
     local_pipes: &mut HashMap<usize, PipeSlot>,
 ) {
-    if ov_ptr.is_null() {
-        return;
-    }
     let Some(slot) = local_pipes.get_mut(&key) else {
         return;
     };
-    slot.in_flight = false;
+    if !slot.overlapped.complete(ov_ptr) {
+        return;
+    }
     if slot.cancelled {
         local_pipes.remove(&key);
         return;
@@ -521,7 +567,7 @@ fn handle_pipe_completion(
         return;
     }
     let len = (bytes as usize).min(PIPE_BUFFER_BYTES as usize);
-    // SAFETY: `slot.in_flight` is false after GQCS completed `ov_ptr`, and `len <= PIPE_BUFFER_BYTES`.
+    // SAFETY: GQCS completed this exact read and `len <= PIPE_BUFFER_BYTES`.
     let chunk = unsafe { slot.overlapped.slice(len) };
     let immediate_rearm = slot.sink.on_data(chunk, PipeRearmHandle { key });
     if immediate_rearm
@@ -553,63 +599,32 @@ fn handle_job_completion(
     }
 }
 
-fn worker_loop(reactor: &'static IocpReactor) {
-    let mut local_pipes: HashMap<usize, PipeSlot> = HashMap::new();
-    let mut local_jobs: HashMap<usize, JobSlot> = HashMap::new();
-
-    loop {
-        let cmds = {
-            let mut shared = reactor.shared.lock();
-            shared.active_pipes = local_pipes.len();
-            shared.active_jobs = local_jobs.len();
-            if shared.pending_cmds.is_empty() {
-                if local_pipes.is_empty() && local_jobs.is_empty() {
-                    shared.worker_running = false;
-                    break;
-                }
-                Vec::new()
-            } else {
-                shared.pending_cmds.drain(..).collect::<Vec<_>>()
-            }
-        };
-
-        if !cmds.is_empty() {
-            for cmd in cmds {
-                handle_cmd(cmd, &mut local_pipes, &mut local_jobs);
-            }
-            continue;
-        }
-
-        let port = reactor.iocp.as_raw();
-        let (mut bytes, mut key, mut ov_ptr) = (0u32, 0usize, ptr::null_mut());
-        // SAFETY: `port` is a valid persistent IOCP handle and all output pointers are writable.
-        let ok =
-            unsafe { GetQueuedCompletionStatus(port, &mut bytes, &mut key, &mut ov_ptr, INFINITE) };
-        let error = (ok == 0).then(last_error_code);
-        if error.is_some() && ov_ptr.is_null() {
-            let mut shared = reactor.shared.lock();
-            shared.active_pipes = 0;
-            shared.active_jobs = 0;
-            shared.worker_running = false;
-            break;
-        }
-        if key == KEY_CONTROL {
-            continue;
-        }
-        match key & TAG_MASK {
-            TAG_PIPE => handle_pipe_completion(error, bytes, key, ov_ptr, &mut local_pipes),
-            TAG_JOB => {
-                if !local_jobs.contains_key(&key) {
-                    let pending: Vec<_> = reactor.shared.lock().pending_cmds.drain(..).collect();
-                    for cmd in pending {
-                        handle_cmd(cmd, &mut local_pipes, &mut local_jobs);
-                    }
-                }
-                handle_job_completion(bytes, key, ov_ptr, &mut local_jobs);
-            }
-            _ => {}
-        }
+fn dequeue(reactor: &IocpReactor, timeout: u32) -> Option<worker::Completion> {
+    let (mut bytes, mut key, mut ov_ptr) = (0u32, 0usize, ptr::null_mut());
+    // SAFETY: The reactor owns the persistent IOCP handle and all output pointers are writable.
+    let ok = unsafe {
+        GetQueuedCompletionStatus(
+            reactor.iocp.as_raw(),
+            &mut bytes,
+            &mut key,
+            &mut ov_ptr,
+            timeout,
+        )
+    };
+    let error = (ok == 0).then(last_error_code);
+    if error.is_some() && ov_ptr.is_null() {
+        return None;
     }
+    Some(worker::Completion {
+        bytes,
+        key,
+        ov_ptr,
+        error,
+    })
+}
+
+fn worker_loop(reactor: &IocpReactor) {
+    worker::run(reactor, |timeout| dequeue(reactor, timeout));
 }
 
 #[cfg(test)]

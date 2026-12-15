@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
 struct RenameDestInfo {
@@ -50,6 +51,7 @@ fn inspect_rename_destination(
     effective_dest_path: &Path,
     conflicts: &LockConflicts,
     dir_cache: &DirCaseCache,
+    cancel: Option<&CancellationToken>,
 ) -> Result<RenameDestInfo, String> {
     let rename_rel = item.rename_rel_path.as_deref().unwrap_or(&item.rel_path);
     let dst_lst = match fs::symlink_metadata(effective_dest_path) {
@@ -105,7 +107,7 @@ fn inspect_rename_destination(
         &item.rel_path,
         &format!("overwrite rename destination '{rename_rel}' on"),
     )?;
-    let (bytes, read_meta) = read_file_for_plan(effective_dest_path).map_err(|err| {
+    let (bytes, read_meta) = read_file_for_plan(effective_dest_path, cancel).map_err(|err| {
         format_capped_read_error(
             &item.rel_path,
             effective_dest_path,
@@ -179,16 +181,17 @@ fn inspect_rename_source(
             reject_if_hardlinked(&effective_src_path, false, &item.rel_path, "rename")
                 .map_err(|e| vec![e])?;
         }
-        let (orig_buf, read_meta) = read_file_for_plan(&effective_src_path).map_err(|err| {
-            vec![format_capped_read_error(
-                &item.rel_path,
-                &effective_src_path,
-                "refusing to rename a directory",
-                "File",
-                err,
-                conflicts,
-            )]
-        })?;
+        let (orig_buf, read_meta) = read_file_for_plan(&effective_src_path, options.cancel)
+            .map_err(|err| {
+                vec![format_capped_read_error(
+                    &item.rel_path,
+                    &effective_src_path,
+                    "refusing to rename a directory",
+                    "File",
+                    err,
+                    conflicts,
+                )]
+            })?;
         if item.expected_rev.is_some() {
             let text = crate::plan::planner::decode_optional_diff_text(&orig_buf, &item.rel_path);
             crate::plan::planner::check_whole_file_rev(item, text.as_deref())
@@ -420,8 +423,15 @@ fn resolve_move_destination(
     errors: &mut Vec<String>,
     conflicts: &LockConflicts,
     dir_cache: &DirCaseCache,
+    cancel: Option<&CancellationToken>,
 ) {
-    match inspect_rename_destination(state.item, &state.effective_dest_path, conflicts, dir_cache) {
+    match inspect_rename_destination(
+        state.item,
+        &state.effective_dest_path,
+        conflicts,
+        dir_cache,
+        cancel,
+    ) {
         Ok(info) => {
             state.dest_info = Some(info);
             state.status = MoveStatus::Ready;
@@ -493,7 +503,7 @@ pub(crate) fn plan_rename_batch(
             state.dep_src_key = Some(state.dst_key.clone());
             state.status = MoveStatus::PendingDep;
         } else {
-            resolve_move_destination(state, errors, conflicts, dir_cache);
+            resolve_move_destination(state, errors, conflicts, dir_cache, options.cancel);
         }
     }
 
@@ -509,7 +519,13 @@ pub(crate) fn plan_rename_batch(
                 .and_then(|k| idx_by_src_key.get(k))
                 .is_none_or(|&dep_idx| move_states[dep_idx].status == MoveStatus::Failed);
             if dep_failed {
-                resolve_move_destination(&mut move_states[i], errors, conflicts, dir_cache);
+                resolve_move_destination(
+                    &mut move_states[i],
+                    errors,
+                    conflicts,
+                    dir_cache,
+                    options.cancel,
+                );
                 changed = true;
             }
         }

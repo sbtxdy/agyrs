@@ -469,7 +469,7 @@ pub(crate) fn discover_definitions_with_cap(
             }
             repo.sync_if_needed(false);
             let state = repo.read_state();
-            if state.has_symlinks {
+            if state.has_symlinks_in_scope(def_rel) {
                 return None;
             }
             let idx = *state.path_to_idx.get(def_rel)?;

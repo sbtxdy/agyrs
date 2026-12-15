@@ -7,8 +7,8 @@ use super::fuzzy::{clamp_fuzzy_line, is_subsequence, starts_word};
 use super::glob_filter::parse_glob_filter;
 use super::indexed::IndexedTextSearchParams;
 use super::indexed_glob::{
-    align_indexed_sub_prefix, has_blind_spot_scope_mismatch, is_indexed_subdir_tracked,
-    resolve_indexed_repo, strip_sub_prefix, within_max_depth,
+    align_indexed_sub_prefix, has_blind_spot_scope_mismatch, resolve_indexed_repo,
+    strip_sub_prefix, within_max_depth,
 };
 use super::matcher::FileTypeMatcher;
 use crate::ast::enclosing::{IndexedOutlineSymbol, flatten_outline_symbols};
@@ -17,11 +17,10 @@ use crate::parse::types::{
     abs_posix_display, is_non_prod_path, relative_prefix_with_index,
 };
 use agyrs_core::budget::slice_safe_chars;
-use agyrs_core::encoding::{
-    BoundedTextReadWithMeta, RequestedEncoding, normalize_crlf_cow,
-    read_text_file_bounded_auto_gb_with_meta,
+use agyrs_core::encoding::normalize_crlf_cow;
+use agyrs_core::workspace::{
+    FileAstCache, SymbolSearchIndex, SymbolSearchRow, read_stamped_text_auto_gb,
 };
-use agyrs_core::workspace::{FileAstCache, FileFingerprint, SymbolSearchIndex, SymbolSearchRow};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol};
 use rayon::prelude::*;
 use std::cmp::Reverse;
@@ -149,37 +148,22 @@ fn file_index(
     analyzer: &dyn AstAnalyzer,
     cache: Option<&FileAstCache>,
 ) -> Option<Arc<SymbolSearchIndex>> {
-    if let Some(cache) = cache {
-        let fingerprint = FileFingerprint::from_path(&target.abs)?;
-        if fingerprint.len > max_bytes {
-            return None;
-        }
-        if let Some(index) = cache.get_symbol_index(&target.abs, fingerprint) {
-            return Some(index);
-        }
-        if let Some(outline) = cache.get_outline(&target.abs, fingerprint) {
-            let index = build_index(target, &outline.source_text, &outline.symbols);
-            cache.put_symbol_index(&target.abs, fingerprint, Arc::clone(&index));
-            return Some(index);
-        }
+    let token = cache.map_or(0, FileAstCache::read_token);
+    if let Some(cache) = cache
+        && let Some(index) =
+            cache.get_verified_symbol_index(&target.abs, max_bytes, token, |outline| {
+                build_index(target, &outline.source_text, &outline.symbols)
+            })
+    {
+        return Some(index);
     }
-    let BoundedTextReadWithMeta::Ok(decoded, metadata) = read_text_file_bounded_auto_gb_with_meta(
-        &target.abs,
-        max_bytes,
-        RequestedEncoding::Auto,
-        false,
-    )
-    .ok()?
-    else {
-        return None;
-    };
-    let source = normalize_crlf_cow(&decoded.raw_content);
+    let (text, fingerprint, stamp) = read_stamped_text_auto_gb(&target.abs, max_bytes)?;
+    let source = normalize_crlf_cow(&text);
     let Some(cache) = cache else {
         let symbols = analyzer.extract_symbols_from_str(&target.abs, &source);
         return Some(build_index(target, &source, &symbols));
     };
-    let fingerprint = FileFingerprint::from_metadata(&metadata);
-    let bundle = cache.get_or_compute_bundle(
+    let bundle = cache.get_or_compute_bundle_for_read(
         &target.abs,
         fingerprint,
         &source,
@@ -188,9 +172,10 @@ fn file_index(
             symbols: true,
             ..Default::default()
         },
+        (token, stamp),
     );
     let index = build_index(target, &source, bundle.symbols.as_deref()?);
-    cache.put_symbol_index(&target.abs, fingerprint, Arc::clone(&index));
+    cache.put_symbol_index_for_read(&target.abs, fingerprint, Arc::clone(&index), token);
     Some(index)
 }
 
@@ -395,6 +380,11 @@ fn rank(
 pub(crate) fn run_symbol_search(params: &TextSearchParams<'_>) -> Result<SearchBody, String> {
     let query = params.query;
     let single = params.target_meta.is_file();
+    let _lease = if single {
+        params.ast_caches.sync_tracked_path(params.search_root)
+    } else {
+        None
+    };
     let discovery = match discover_static_targets(params)? {
         SingleFileDiscovery::Ready(result) => result,
         SingleFileDiscovery::EarlyReturn(result) => {
@@ -453,17 +443,8 @@ pub(crate) fn try_run_indexed_symbol(
         false,
     )?;
     let state = repo.read_state();
-    if !state.initialized || state.has_symlinks || state.catalog_truncated {
-        return None;
-    }
-    let sub = if cfg!(windows) && !sub.is_empty() {
-        align_indexed_sub_prefix(&state, &sub)?
-    } else {
-        sub
-    };
-    if !is_indexed_subdir_tracked(&state, &sub)
-        || has_blind_spot_scope_mismatch(&state, &sub, query, &[glob.as_ref()])
-    {
+    let sub = align_indexed_sub_prefix(&state, &sub)?;
+    if has_blind_spot_scope_mismatch(&state, &sub, query, &[glob.as_ref()]) {
         return None;
     }
     let prefix = relative_prefix_with_index(params.base_cwd, params.search_root, Some(&sub));

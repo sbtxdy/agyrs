@@ -2,35 +2,51 @@ pub(crate) mod code_actions;
 mod diagnostics;
 pub(crate) mod hierarchy;
 pub(crate) mod inspection;
+mod watched;
 
-use crate::client_ready::{
-    self, ProgressSettle, StartCancelToken, build_initialize_params, indexing_timeout,
-};
+use crate::client_ready::{self, ProgressSettle, StartCancelToken, indexing_timeout};
 use crate::diag_parse::{parse_reference_locations, to_lsp_col};
 use crate::edit_plan::{DocumentRevision, WorkspaceEdit, workspace_edit_to_plan};
 use crate::position::PositionEncoding;
-use crate::transport::LspTransport;
+use crate::timeouts::StartTimeout;
+use crate::transport::{LspTransport, TransportRegistry};
 use crate::types::{LspDetectedServer, LspError, LspLocation, LspRenamePlan};
-use agyrs_core::encoding::{
-    BoundedTextReadWithMeta, RequestedEncoding, read_text_file_bounded_auto_gb_with_meta,
-};
 use agyrs_core::paths::{
     canonicalize_best_effort, normalize_lexical, path_to_file_uri, strip_windows_verbatim,
     to_posix_path,
 };
 use agyrs_core::rev::content_rev;
-use agyrs_core::workspace::FileFingerprint;
+use agyrs_core::workspace::{FileChangeStamp, FileFingerprint, read_stamped_text_auto_gb};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::Mutex as AsyncMutex;
 
 const MAX_SYNC_DOC_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_OPEN_DOCS: usize = 64;
 const RECENT_WORKSPACE_CHANGE_WINDOW: Duration = Duration::from_millis(1_500);
+
+fn sync_read_error(path: &Path) -> LspError {
+    let message = match std::fs::metadata(path) {
+        Ok(meta) if meta.len() > MAX_SYNC_DOC_BYTES => format!(
+            "File {} exceeds {} bytes ({})",
+            path.display(),
+            MAX_SYNC_DOC_BYTES,
+            meta.len()
+        ),
+        Ok(meta) if !meta.is_file() => format!("Path {} is not a regular file", path.display()),
+        Ok(_) => format!("Cannot read or decode {}", path.display()),
+        Err(err) => format!("{}: {err}", path.display()),
+    };
+    LspError::Protocol {
+        method: "sync_document".into(),
+        message,
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 struct WorkspaceChangeMark {
@@ -53,9 +69,14 @@ pub(crate) fn open_doc_key(path: &Path) -> String {
 struct OpenDocState {
     path: PathBuf,
     uri: String,
+    // A rename holds another reference across both RPCs. Reopening the same
+    // URI gets a distinct identity even when the version restarts at one.
+    open_instance: Arc<()>,
     version: i64,
-    len: u64,
-    mtime_ns: i128,
+    fingerprint: FileFingerprint,
+    stamp: FileChangeStamp,
+    raw_content: Arc<str>,
+    last_used: u64,
     rev: String,
     sync_pending: bool,
     diagnostics_floor: u64,
@@ -67,7 +88,7 @@ struct SyncedDoc {
     path: PathBuf,
     uri: String,
     version: i64,
-    raw_content: String,
+    raw_content: Arc<str>,
     before_seq: u64,
     target_changed: bool,
 }
@@ -88,6 +109,7 @@ impl Drop for TransportGuard {
 
 #[derive(Debug, Default, Clone)]
 struct ServerCapabilitiesSummary {
+    supports_code_action_resolve: bool,
     supports_inlay_hints: bool,
     supports_call_hierarchy: bool,
     supports_pull_diagnostics: bool,
@@ -101,6 +123,8 @@ pub struct LspClient {
     transport: Arc<LspTransport>,
     caps: ServerCapabilitiesSummary,
     open_docs: Mutex<HashMap<String, OpenDocState>>,
+    doc_tick: AtomicU64,
+    watched: Mutex<watched::WatchedFiles>,
     doc_sync_lock: AsyncMutex<()>,
     started_at: Instant,
     initial_ready_settled: AtomicBool,
@@ -110,7 +134,7 @@ pub struct LspClient {
 impl Drop for LspClient {
     fn drop(&mut self) {
         // Cancellation can also discard a batch of evicted clients before their first poll.
-        if !self.transport.is_reaped() {
+        if !self.is_reaped() {
             self.transport.force_kill_now();
         }
     }
@@ -119,13 +143,15 @@ impl Drop for LspClient {
 impl LspClient {
     pub async fn start(
         detected: LspDetectedServer,
-        timeout: Duration,
+        timeout: StartTimeout,
         cancel: StartCancelToken,
+        transports: &TransportRegistry,
     ) -> Result<Arc<Self>, LspError> {
         if cancel.is_cancelled() {
             return Err(LspError::Disabled);
         }
-        let transport = LspTransport::spawn(&detected)?;
+        let watch_start = SystemTime::now();
+        let transport = transports.spawn(&detected)?;
         let mut initializing = TransportGuard(Some(Arc::clone(&transport)));
         if cancel.is_cancelled() {
             return Err(LspError::Disabled);
@@ -138,12 +164,11 @@ impl LspClient {
                     detected.project_root.display()
                 ),
             })?;
-        let init_params = build_initialize_params(&detected, &root_uri);
-
+        let initial_ready_settled = AtomicBool::new(false);
         let init_result = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(LspError::Disabled),
-            res = transport.request("initialize", init_params, timeout) => res?,
+            res = client_ready::initialize(&transport, &detected, &root_uri, timeout, &initial_ready_settled) => res?,
         };
 
         let server_caps = init_result.get("capabilities").unwrap_or(&Value::Null);
@@ -164,11 +189,6 @@ impl LspClient {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(LspError::Disabled),
-            res = transport.notify("initialized", json!({})) => res?,
-        };
         initializing.0 = None;
 
         Ok(Arc::new(Self {
@@ -176,6 +196,9 @@ impl LspClient {
             detected,
             transport,
             caps: ServerCapabilitiesSummary {
+                supports_code_action_resolve: server_caps
+                    .pointer("/codeActionProvider/resolveProvider")
+                    == Some(&Value::Bool(true)),
                 supports_inlay_hints: server_caps
                     .get("inlayHintProvider")
                     .is_some_and(|provider| provider == true || provider.is_object()),
@@ -185,9 +208,11 @@ impl LspClient {
                 position_encoding,
             },
             open_docs: Mutex::new(HashMap::new()),
+            doc_tick: AtomicU64::new(1),
+            watched: Mutex::new(watched::WatchedFiles::new(watch_start)),
             doc_sync_lock: AsyncMutex::new(()),
             started_at: Instant::now(),
-            initial_ready_settled: AtomicBool::new(false),
+            initial_ready_settled,
             last_workspace_change: Mutex::new(None),
         }))
     }
@@ -198,6 +223,11 @@ impl LspClient {
 
     pub fn is_dead(&self) -> bool {
         self.transport.is_dead()
+    }
+
+    pub(crate) fn crash_time(&self) -> Option<(Instant, Duration)> {
+        let died_at = self.transport.died_at()?;
+        Some((died_at, died_at.saturating_duration_since(self.started_at)))
     }
 
     pub fn is_reaped(&self) -> bool {
@@ -216,11 +246,13 @@ impl LspClient {
         self.transport.active_progress_count()
     }
 
+    pub(crate) fn flycheck_pending(&self) -> bool {
+        self.transport.flycheck_pending()
+    }
+
     pub(crate) fn is_ready(&self) -> bool {
         !self.is_dead()
-            && self
-                .initial_ready_settled
-                .load(std::sync::atomic::Ordering::Acquire)
+            && self.initial_ready_settled.load(Ordering::Acquire)
             && self.active_progress_count() == 0
     }
 
@@ -382,27 +414,19 @@ impl LspClient {
         let seq_before = self.transport.diagnostic_sequence();
         let mut mutated = false;
         for other in other_open {
-            if other.is_file() {
-                let prev_state = self
-                    .open_docs
-                    .lock()
-                    .get(&open_doc_key(&other))
-                    .map(|d| (d.uri.clone(), d.version));
-                match self.sync_document_inner(&other).await {
-                    Ok((new_uri, new_ver, _, _)) => {
-                        if prev_state.as_ref() != Some(&(new_uri, new_ver)) {
-                            mutated = true;
-                        }
-                    }
-                    Err(_) if !other.is_file() => {
-                        if self.close_document_inner(&other).await.is_some() {
-                            mutated = true;
-                        }
-                    }
-                    Err(_) => {}
+            let prev_state = self
+                .open_docs
+                .lock()
+                .get(&open_doc_key(&other))
+                .map(|d| (d.uri.clone(), d.version));
+            match self.sync_document(&other, false).await {
+                Ok((new_uri, new_ver, _, _)) => {
+                    mutated |= prev_state.as_ref() != Some(&(new_uri, new_ver));
                 }
-            } else if self.close_document_inner(&other).await.is_some() {
-                mutated = true;
+                Err(_) if !other.is_file() => {
+                    mutated |= self.close_document_inner(&other).await.is_some();
+                }
+                Err(_) => {}
             }
         }
         if mutated {
@@ -423,7 +447,7 @@ impl LspClient {
             // when the file has become unreadable or exceeds the synchronization cap.
             doc.sync_pending = true;
         }
-        let _ = self.sync_document_inner(&canon).await?;
+        self.sync_document(&canon, false).await?;
         Ok(())
     }
 
@@ -440,6 +464,7 @@ impl LspClient {
                 .or_else(|| docs.remove(&open_doc_key(path)))
         }?;
         self.transport.clear_superseded_uri(&removed.uri);
+        self.transport.clear_published_diagnostics(&removed.uri);
         let _ = self
             .transport
             .notify(
@@ -453,7 +478,17 @@ impl LspClient {
     async fn sync_document_inner(
         &self,
         path: &Path,
-    ) -> Result<(String, i64, String, u64), LspError> {
+    ) -> Result<(String, i64, Arc<str>, u64), LspError> {
+        self.sync_document(path, true).await
+    }
+
+    // Only a direct query promotes a document. Background refreshes visit every
+    // open sibling and must not turn hash iteration order into the eviction order.
+    async fn sync_document(
+        &self,
+        path: &Path,
+        promote: bool,
+    ) -> Result<(String, i64, Arc<str>, u64), LspError> {
         let canon = canonicalize_best_effort(path);
         let doc_key = open_doc_key(&canon);
         let uri = path_to_file_uri(&canon).ok_or_else(|| LspError::Protocol {
@@ -461,45 +496,39 @@ impl LspClient {
             message: format!("Cannot convert path to file URI: {}", canon.display()),
         })?;
 
-        let read_res = read_text_file_bounded_auto_gb_with_meta(
-            &canon,
-            MAX_SYNC_DOC_BYTES,
-            RequestedEncoding::Auto,
-            false,
-        )
-        .map_err(|err| LspError::Protocol {
-            method: "sync_document".into(),
-            message: err.to_string(),
-        })?;
-
-        let (decoded, meta) = match read_res {
-            BoundedTextReadWithMeta::Ok(d, m) => (d, m),
-            BoundedTextReadWithMeta::TooLarge(len) => {
-                return Err(LspError::Protocol {
-                    method: "sync_document".into(),
-                    message: format!(
-                        "File {} exceeds {} bytes ({len})",
-                        canon.display(),
-                        MAX_SYNC_DOC_BYTES
-                    ),
-                });
+        let probe = FileChangeStamp::probe_regular_file(&canon);
+        let mut existing = {
+            let mut docs = self.open_docs.lock();
+            let doc = docs.get_mut(&doc_key);
+            if let Some(doc) = doc {
+                if promote {
+                    doc.last_used = self.doc_tick.fetch_add(1, Ordering::Relaxed);
+                }
+                if !doc.sync_pending
+                    && doc.uri == uri
+                    && doc.stamp != FileChangeStamp::default()
+                    && probe == Some((doc.fingerprint, doc.stamp))
+                {
+                    return Ok((
+                        doc.uri.clone(),
+                        doc.version,
+                        Arc::clone(&doc.raw_content),
+                        doc.diagnostics_floor,
+                    ));
+                }
             }
-            BoundedTextReadWithMeta::NotRegularFile => {
-                return Err(LspError::Protocol {
-                    method: "sync_document".into(),
-                    message: format!("Path {} is not a regular file", canon.display()),
-                });
-            }
+            docs.get(&doc_key).cloned()
         };
-
-        let fp = FileFingerprint::from_metadata(&meta);
-        let new_rev = content_rev(&decoded.raw_content);
-        let mut existing = self.open_docs.lock().get(&doc_key).cloned();
+        let (content, fingerprint, stamp) = read_stamped_text_auto_gb(&canon, MAX_SYNC_DOC_BYTES)
+            .ok_or_else(|| sync_read_error(&canon))?;
+        let raw_content: Arc<str> = content.into();
+        let new_rev = content_rev(&raw_content);
         if existing.as_ref().is_some_and(|prev| prev.uri != uri)
             && let Some(prev) = existing.take()
         {
             self.open_docs.lock().remove(&doc_key);
             self.transport.mark_superseded_uri(&prev.uri, &uri);
+            self.transport.clear_published_diagnostics(&prev.uri);
             let _ = self
                 .transport
                 .notify(
@@ -508,23 +537,28 @@ impl LspClient {
                 )
                 .await;
         }
-        if let Some(prev) = &existing
-            && !prev.sync_pending
-            && prev.len == fp.len
-            && prev.mtime_ns == fp.mtime_ns
-            && prev.rev == new_rev
-        {
-            return Ok((
-                prev.uri.clone(),
-                prev.version,
-                decoded.raw_content,
-                prev.diagnostics_floor,
-            ));
-        }
-
         let before_seq = self.transport.diagnostic_sequence();
         match existing {
             None => {
+                let victim = {
+                    let docs = self.open_docs.lock();
+                    if docs.len() >= MAX_OPEN_DOCS {
+                        let victim = docs
+                            .values()
+                            .filter(|doc| Arc::strong_count(&doc.open_instance) == 1)
+                            .min_by_key(|doc| doc.last_used)
+                            .ok_or_else(|| LspError::Protocol {
+                                method: "sync_document".into(),
+                                message: "All open documents are in use by active renames".into(),
+                            })?;
+                        Some(victim.path.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(path) = victim {
+                    self.close_document_inner(&path).await;
+                }
                 self.transport.clear_superseded_uri_if_matches(&uri);
                 let version = 1i64;
                 let lang_id = self.detected.language.language_id_for_path(&canon);
@@ -536,7 +570,7 @@ impl LspClient {
                                 "uri": uri,
                                 "languageId": lang_id,
                                 "version": version,
-                                "text": decoded.raw_content,
+                                "text": raw_content.as_ref(),
                             }
                         }),
                     )
@@ -546,28 +580,32 @@ impl LspClient {
                     OpenDocState {
                         path: canon,
                         uri: uri.clone(),
+                        open_instance: Arc::new(()),
                         version,
-                        len: fp.len,
-                        mtime_ns: fp.mtime_ns,
+                        fingerprint,
+                        stamp,
+                        raw_content: Arc::clone(&raw_content),
+                        last_used: self.doc_tick.fetch_add(1, Ordering::Relaxed),
                         rev: new_rev,
                         sync_pending: false,
                         diagnostics_floor: before_seq,
                         diagnostic_baseline: None,
                     },
                 );
-                Ok((uri, version, decoded.raw_content, before_seq))
+                Ok((uri, version, raw_content, before_seq))
             }
             Some(mut prev) => {
                 prev.sync_pending = false;
+                prev.path = canon;
+                prev.fingerprint = fingerprint;
+                prev.stamp = stamp;
+                prev.raw_content = Arc::clone(&raw_content);
                 if prev.rev == new_rev {
-                    prev.path = canon;
-                    prev.len = fp.len;
-                    prev.mtime_ns = fp.mtime_ns;
                     let doc_uri = prev.uri.clone();
                     let version = prev.version;
                     let floor = prev.diagnostics_floor;
                     self.open_docs.lock().insert(doc_key, prev);
-                    return Ok((doc_uri, version, decoded.raw_content, floor));
+                    return Ok((doc_uri, version, raw_content, floor));
                 }
                 let next_version = prev.version.saturating_add(1);
                 let doc_uri = prev.uri.clone();
@@ -576,14 +614,11 @@ impl LspClient {
                         "textDocument/didChange",
                         json!({
                             "textDocument": { "uri": doc_uri, "version": next_version },
-                            "contentChanges": [{ "text": decoded.raw_content }],
+                            "contentChanges": [{ "text": raw_content.as_ref() }],
                         }),
                     )
                     .await?;
-                prev.path = canon;
                 prev.version = next_version;
-                prev.len = fp.len;
-                prev.mtime_ns = fp.mtime_ns;
                 prev.rev = new_rev;
                 prev.diagnostics_floor = before_seq;
                 self.open_docs.lock().insert(doc_key, prev);
@@ -594,79 +629,8 @@ impl LspClient {
                         json!({ "textDocument": { "uri": doc_uri } }),
                     )
                     .await;
-                Ok((doc_uri, next_version, decoded.raw_content, before_seq))
+                Ok((doc_uri, next_version, raw_content, before_seq))
             }
-        }
-    }
-
-    /// Synchronizes mutated files (or sends didClose on deletion) plus `didChangeWatchedFiles`.
-    pub async fn notify_files_changed(&self, paths: &[PathBuf]) {
-        if self.is_dead() || paths.is_empty() {
-            return;
-        }
-        let seq_before = self.transport.diagnostic_sequence();
-        let mut events = Vec::new();
-        for path in paths {
-            let canon = canonicalize_best_effort(path);
-            if canon.is_dir() {
-                if let Some(dir_uri) = path_to_file_uri(&canon) {
-                    events.push(json!({ "uri": dir_uri, "type": 2 }));
-                }
-                let open_under: Vec<PathBuf> = self
-                    .open_docs
-                    .lock()
-                    .values()
-                    .map(|doc| &doc.path)
-                    .filter(|doc| agyrs_core::paths::rel_posix_under(&canon, doc).is_some())
-                    .cloned()
-                    .collect();
-                for doc_path in open_under {
-                    if doc_path.is_file() {
-                        let _ = self.sync_document_if_open(&doc_path).await;
-                        if let Some(uri) = path_to_file_uri(&doc_path) {
-                            events.push(json!({ "uri": uri, "type": 2 }));
-                        }
-                    } else if self.close_document(&doc_path).await.is_some()
-                        && let Some(uri) = path_to_file_uri(&doc_path)
-                    {
-                        events.push(json!({ "uri": uri, "type": 3 }));
-                    }
-                }
-                continue;
-            }
-            if canon.is_file() {
-                let _ = self.sync_document_if_open(&canon).await;
-                if let Some(uri) = path_to_file_uri(&canon) {
-                    if cfg!(windows)
-                        && let (Some(old_name), Some(new_name)) =
-                            (path.file_name(), canon.file_name())
-                        && old_name != new_name
-                        && old_name
-                            .to_string_lossy()
-                            .eq_ignore_ascii_case(&new_name.to_string_lossy())
-                        && let Some(old_uri) = path_to_file_uri(path)
-                        && old_uri != uri
-                    {
-                        events.push(json!({ "uri": old_uri, "type": 3 }));
-                    }
-                    events.push(json!({ "uri": uri, "type": 2 }));
-                }
-            } else {
-                let _ = self.close_document(&canon).await;
-                if let Some(uri) = path_to_file_uri(&canon) {
-                    events.push(json!({ "uri": uri, "type": 3 }));
-                }
-            }
-        }
-        if !events.is_empty() {
-            let _ = self
-                .transport
-                .notify(
-                    "workspace/didChangeWatchedFiles",
-                    json!({ "changes": events }),
-                )
-                .await;
-            self.record_workspace_change(seq_before);
         }
     }
 
@@ -809,8 +773,15 @@ impl LspClient {
     ) -> Result<LspRenamePlan, LspError> {
         let deadline = tokio::time::Instant::now() + timeout;
         let _guard = self.doc_sync_lock.lock().await;
-        let (uri, version, raw_content, _) = self.sync_document_inner(path).await?;
         let source = canonicalize_best_effort(path);
+        let (uri, version, raw_content, _) = self.sync_document_inner(&source).await?;
+        let source_key = open_doc_key(&source);
+        let source_instance = self
+            .open_docs
+            .lock()
+            .get(&source_key)
+            .map(|doc| Arc::clone(&doc.open_instance))
+            .ok_or_else(|| LspError::CannotRename("Source closed before rename".into()))?;
         if cursor_rev.is_some_and(|expected| expected != content_rev(&raw_content)) {
             return Err(LspError::CannotRename(format!(
                 "{} changed after resolving rename position; retry",
@@ -919,11 +890,18 @@ impl LspClient {
         }
         // The initiating document may have no edits (e.g. a rename from an
         // import site). Its cursor must still identify the original symbol.
-        let (_, current_version, current_text, _) = {
+        let source_unchanged = {
             let _guard = self.doc_sync_lock.lock().await;
-            self.sync_document_inner(&source).await?
+            let (_, current_version, current_text, _) = self.sync_document_inner(&source).await?;
+            current_version == version
+                && current_text == raw_content
+                && self
+                    .open_docs
+                    .lock()
+                    .get(&source_key)
+                    .is_some_and(|doc| Arc::ptr_eq(&source_instance, &doc.open_instance))
         };
-        if current_version != version || current_text != raw_content {
+        if !source_unchanged {
             return Err(LspError::CannotRename(format!(
                 "{} changed during rename; retry",
                 source.display()

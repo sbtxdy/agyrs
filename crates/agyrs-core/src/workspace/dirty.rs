@@ -1,21 +1,121 @@
 //! Incremental dirty-path classification and atomic in-place state application.
 
 use super::ast_cache::FileFingerprint;
-use super::catalog::{LoadedFileContent, read_and_decode_for_index};
+use super::catalog::{LoadedFileContent, MAX_WALK_DEPTH, read_and_decode_for_index};
 use super::repo::{
-    IndexedDecodeKind, RepoHandle, abs_lookup_key, is_manifest_rel_path, normalize_event_path,
+    IndexedDecodeKind, IndexedFile, MAX_INDEXED_FILES, RepoHandle, RepoState, abs_lookup_key,
+    cmp_dfs_posix, is_agy_transient_file, is_manifest_rel_path, normalize_event_path, symlink_key,
 };
+use super::repo_watch::in_pruned_directory;
 use super::sync::{batch_update_trigrams_on_sync_pool, run_on_sync_pool};
+use crate::ignore_rules::repo_walk_with_overrides;
 use crate::paths::rel_posix_under;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
+
+struct PendingUpdate {
+    idx: usize,
+    file_id: u32,
+    rel_posix: String,
+    abs_path: PathBuf,
+    new_fp: FileFingerprint,
+    load_content: bool,
+}
+
+impl PendingUpdate {
+    fn new_leaf(
+        state: &RepoState,
+        abs_path: PathBuf,
+        rel: String,
+        meta: &std::fs::Metadata,
+    ) -> Option<Self> {
+        if state.catalog_truncated
+            || state.files.len() >= MAX_INDEXED_FILES
+            || state.id_to_idx.contains_key(&state.next_file_id)
+            || state.lookup_dir_idx(&rel).is_some()
+        {
+            return None;
+        }
+        if let Some((parent, _)) = rel.rsplit_once('/') {
+            let idx = state.lookup_dir_idx(parent)?;
+            if state.dirs[idx].rel_posix != parent {
+                return None;
+            }
+        }
+        let idx = state
+            .files
+            .binary_search_by(|f| cmp_dfs_posix(&f.rel_posix, &rel))
+            .err()?;
+        Some(Self {
+            idx,
+            file_id: state.next_file_id,
+            load_content: state.content_loaded
+                || state.search_scopes.iter().any(|s| s.matches(&rel)),
+            rel_posix: rel,
+            abs_path,
+            new_fp: FileFingerprint::from_metadata(meta),
+        })
+    }
+
+    /// The parent is already in the catalog, so it has passed the walk's custom directory
+    /// predicate. The incremental matcher covers depth, hidden files and nested ignores.
+    fn accepted_by_walk(
+        &self,
+        root: &Path,
+        in_git_repo: bool,
+        overrides: Arc<crate::ignore_rules::RootIgnore>,
+    ) -> Option<bool> {
+        let canonical = std::fs::canonicalize(&self.abs_path).ok()?;
+        if rel_posix_under(root, &canonical)? != self.rel_posix {
+            return None;
+        }
+        let builder = repo_walk_with_overrides(root, MAX_WALK_DEPTH, in_git_repo, overrides);
+        let mut matcher = builder.build_matchers().pop()?;
+        let (matched, error) = matcher.matched_with_errors(&self.rel_posix, false);
+        let name = self.rel_posix.rsplit('/').next()?;
+        error
+            .is_none()
+            .then(|| !matched.is_ignore() && !is_agy_transient_file(name))
+    }
+}
+
+impl RepoState {
+    /// Insert into both orderings without re-normalizing every path or sorting the catalog.
+    /// The caller updates the content, skip lists and postings in the same write transaction.
+    fn insert_catalog_file(&mut self, idx: usize, file: IndexedFile) {
+        let rank = self
+            .lex_order_indices
+            .partition_point(|&i| self.files[i].rel_posix < file.rel_posix);
+        for pos in self
+            .path_to_idx
+            .values_mut()
+            .chain(self.abs_to_idx.values_mut())
+            .chain(self.id_to_idx.values_mut())
+            .chain(self.lex_order_indices.iter_mut())
+        {
+            if *pos >= idx {
+                *pos += 1;
+            }
+        }
+        self.path_to_idx.insert(file.rel_posix.clone(), idx);
+        self.abs_to_idx.insert(abs_lookup_key(&file.abs_path), idx);
+        self.id_to_idx.insert(file.id, idx);
+        self.next_file_id = file.id.wrapping_add(1).max(1);
+        self.files.insert(idx, file);
+        self.lex_order_indices.insert(rank, idx);
+        self.lex_rank.push(0);
+        for (rank, &i) in self.lex_order_indices.iter().enumerate() {
+            self.lex_rank[i] = rank;
+        }
+    }
+}
 
 impl RepoHandle {
     /// Attempts to incrementally apply `dirty_paths`. Returns `true` if a full catalog diff is
-    /// required (e.g. a brand-new file or directory appeared/disappeared that must be filtered
-    /// through `.gitignore` rules or reflected in `state.dirs`).
+    /// required (e.g. directory topology changed, or an addition needs a new parent directory).
     ///
     /// Runs metadata probing and file reading/decoding/trigram extraction OUTSIDE `state.write()`
     /// in parallel, then commits all updates, removals, and sharded trigram deltas atomically
@@ -31,15 +131,6 @@ impl RepoHandle {
         structural_dirty_paths: &HashSet<PathBuf>,
         due_attempts: &HashMap<PathBuf, u8>,
     ) -> bool {
-        struct PendingUpdate {
-            idx: usize,
-            file_id: u32,
-            rel_posix: String,
-            abs_path: PathBuf,
-            new_fp: FileFingerprint,
-            load_content: bool,
-        }
-
         struct PendingRemove {
             file_id: u32,
             rel_posix: String,
@@ -62,76 +153,103 @@ impl RepoHandle {
             .map(|raw_path| abs_lookup_key(&normalize_event_path(raw_path, &self.root)))
             .collect();
 
-        // Stat dirty paths in parallel using `symlink_metadata` so symlinks/junctions are never
-        // silently followed and indexed as regular files or directories.
-        let stat_results: Vec<(PathBuf, PathBuf, Option<std::fs::Metadata>)> = if paths.len() >= 4 {
-            run_on_sync_pool(move || {
-                paths
-                    .into_par_iter()
-                    .map(|(norm, key)| {
-                        let meta = std::fs::symlink_metadata(&norm).ok();
-                        (norm, key, meta)
-                    })
-                    .collect()
-            })
+        // A child-only event can arrive before notice that a parent became a junction.
+        // Check each containing directory once, before reading any indexed bytes.
+        let parents: HashSet<_> = paths.iter().filter_map(|(path, _)| path.parent()).collect();
+        for parent in parents {
+            if parent != self.root {
+                match std::fs::canonicalize(parent) {
+                    Ok(canonical) if abs_lookup_key(&canonical) == abs_lookup_key(parent) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        // Some backends report only a child removal for a whole subtree.
+                        let Some(rel) = rel_posix_under(&self.root, parent) else {
+                            return true;
+                        };
+                        if self.state.read().lookup_dir_idx(&rel).is_some() {
+                            return true;
+                        }
+                    }
+                    _ => return true,
+                }
+            }
+        }
+        let stat = |(norm, key): (PathBuf, PathBuf)| {
+            let meta = std::fs::symlink_metadata(&norm);
+            (norm, key, meta)
+        };
+        let stat_results: Vec<_> = if paths.len() >= 4 {
+            run_on_sync_pool(move || paths.into_par_iter().map(stat).collect())
         } else {
-            paths
-                .into_iter()
-                .map(|(norm, key)| {
-                    let meta = std::fs::symlink_metadata(&norm).ok();
-                    (norm, key, meta)
-                })
-                .collect()
+            paths.into_iter().map(stat).collect()
         };
 
         let root_key = abs_lookup_key(&self.root);
         let mut updates: Vec<PendingUpdate> = Vec::with_capacity(stat_results.len());
         let mut removals: Vec<PendingRemove> = Vec::new();
+        let mut addition = None;
+        let mut dir_mtimes = HashMap::new();
+        let overrides = Arc::clone(&self.dirty.lock().directory_overrides);
         let content_loaded;
-        let has_symlinks;
+        let in_git_repo;
 
         // Pass 1: classify under a shared read lock without mutating `state.files`.
-        // Deduplicate by `file_id` (not just lexical path) so 8.3 short paths or symlink aliases
-        // targeting the same file never emit duplicate/conflicting trigram updates.
+        // Deduplicate by ID so alternate spellings cannot create conflicting trigram updates.
         {
             let state = self.state.read();
             content_loaded = state.trigrams.is_some();
-            has_symlinks = state.has_symlinks;
+            in_git_repo = state.in_git_repo;
             let mut seen_update_ids: HashSet<u32> = HashSet::with_capacity(stat_results.len());
             let mut seen_remove_ids: HashSet<u32> = HashSet::new();
 
-            for (norm, norm_key, maybe_meta) in stat_results {
+            for (norm, norm_key, result) in stat_results {
+                let Some(rel) = rel_posix_under(&self.root, &norm) else {
+                    return true;
+                };
+                let maybe_meta = match result {
+                    Ok(meta) => Some(meta),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(_) => return true,
+                };
                 let is_symlink = maybe_meta
                     .as_ref()
                     .is_some_and(|m| m.file_type().is_symlink());
-                if has_symlinks || is_symlink {
+                if is_symlink || (state.has_symlinks && state.traverses_symlink(&symlink_key(&rel)))
+                {
+                    // Links can be replaced or removed without any descendant event.
                     self.ast_cache.invalidate_path(&norm);
-                } else {
-                    self.ast_cache.invalidate_canonical_path(&norm);
-                }
-                if is_symlink {
-                    // Symlink or NTFS junction appeared or replaced a tracked entry: promote to
-                    // full catalog sync so `has_symlinks` is set and symlinked entries are never
-                    // indexed as regular files (matching `walk_workspace_catalog`).
                     return true;
                 }
+                self.ast_cache.invalidate_canonical_path(&norm);
 
-                let maybe_idx = state.lookup_abs_idx(&norm);
+                let maybe_idx = state.abs_to_idx.get(&norm_key).copied();
+                // Explicit invalidations can bypass the watcher filter. Do not require a
+                // cataloged parent for a leaf beneath a directory the walk always prunes.
+                if maybe_idx.is_none()
+                    && in_pruned_directory(
+                        &norm,
+                        &rel,
+                        maybe_meta.as_ref().is_some_and(|meta| meta.is_dir()),
+                        &overrides,
+                    )
+                {
+                    continue;
+                }
                 match maybe_meta {
                     Some(meta) if meta.is_file() => {
                         let Some(idx) = maybe_idx else {
-                            // Unknown new file -> full catalog diff honors `.gitignore` 100%.
-                            return true;
+                            if addition.is_some() {
+                                return true;
+                            }
+                            addition = PendingUpdate::new_leaf(&state, norm, rel, &meta);
+                            if addition.is_none() {
+                                return true;
+                            }
+                            continue;
                         };
                         let f = &state.files[idx];
                         // A folded lookup may find an entry under its previous spelling.
                         // Rewalk when the in-repo relative casing changed (ignoring drive-letter case).
-                        let rel_case_changed =
-                            rel_posix_under(&self.root, &norm).is_none_or(|rel| rel != f.rel_posix);
-                        if f.abs_path != norm
-                            && norm_key == abs_lookup_key(&f.abs_path)
-                            && rel_case_changed
-                        {
+                        if rel != f.rel_posix {
                             return true;
                         }
                         if seen_remove_ids.contains(&f.id) {
@@ -150,15 +268,16 @@ impl RepoHandle {
                         }
                     }
                     Some(meta) if meta.is_dir() => {
-                        if norm_key != root_key
-                            && (structural_keys.contains(&norm_key)
-                                || !state
-                                    .dirs
-                                    .iter()
-                                    .any(|d| abs_lookup_key(&d.abs_path) == norm_key))
-                        {
+                        if norm_key == root_key {
+                            continue;
+                        }
+                        let Some(idx) = state.lookup_dir_idx(&rel) else {
+                            return true;
+                        };
+                        if structural_keys.contains(&norm_key) || state.dirs[idx].rel_posix != rel {
                             return true;
                         }
+                        dir_mtimes.insert(idx, FileFingerprint::from_metadata(&meta).mtime_ns);
                     }
                     _ => {
                         if let Some(idx) = maybe_idx {
@@ -173,16 +292,55 @@ impl RepoHandle {
                                     abs_path: f.abs_path.clone(),
                                 });
                             }
-                        } else if state
-                            .dirs
-                            .iter()
-                            .any(|d| abs_lookup_key(&d.abs_path) == norm_key)
+                        } else if state.lookup_dir_idx(&rel).is_some()
+                            || (cfg!(windows) && rel.contains('~'))
                         {
-                            // Deleted directory must purge `state.dirs` + subtree.
+                            // Deleted directory must purge `state.dirs` + subtree; a Windows 8.3
+                            // short-name delete may not match tracked long names once removed.
                             return true;
                         }
                     }
                 }
+            }
+        }
+
+        // A single new leaf under a cataloged parent can use exactly the walk's matcher.
+        // Mixed replacements need a coherent snapshot before any old fingerprint is changed.
+        let mut insertion = None;
+        if let Some(new) = addition {
+            if !updates.is_empty() || !removals.is_empty() {
+                return true;
+            }
+            let Some(accepted) = new.accepted_by_walk(&self.root, in_git_repo, overrides) else {
+                return true;
+            };
+            if accepted {
+                if let Some((parent, _)) = new.rel_posix.rsplit_once('/') {
+                    let Some(idx) = self.state.read().lookup_dir_idx(parent) else {
+                        return true;
+                    };
+                    let Ok(meta) = self.root.join(parent).symlink_metadata() else {
+                        return true;
+                    };
+                    if !meta.is_dir() || meta.file_type().is_symlink() {
+                        return true;
+                    }
+                    dir_mtimes.insert(idx, FileFingerprint::from_metadata(&meta).mtime_ns);
+                }
+                insertion = Some((
+                    new.idx,
+                    IndexedFile {
+                        id: new.file_id,
+                        rel_posix: new.rel_posix.clone(),
+                        abs_path: new.abs_path.clone(),
+                        fingerprint: new.new_fp,
+                        stamp: Default::default(),
+                        version: 0,
+                        decode_kind: IndexedDecodeKind::Unloaded,
+                        text: None,
+                    },
+                ));
+                updates.push(new);
             }
         }
 
@@ -211,6 +369,13 @@ impl RepoHandle {
         let mut still_unreadable: Vec<PathBuf> = Vec::new();
         let schedule_retries = {
             let mut state = self.state.write();
+            for (idx, mtime_ns) in dir_mtimes {
+                state.dirs[idx].mtime_ns = mtime_ns;
+            }
+            if let Some((idx, file)) = insertion {
+                state.insert_catalog_file(idx, file);
+                state.catalog_generation += 1;
+            }
             let mut removed_any = false;
             let mut content_changed = false;
             let mut manifest_changed = false;
@@ -318,34 +483,29 @@ impl RepoHandle {
                 }
             }
 
-            if budget_exceeded {
-                state.clear_content(true);
-            } else if !tri_remove_ids.is_empty() || !tri_upserts.is_empty() {
+            if !budget_exceeded
+                && (!tri_remove_ids.is_empty() || !tri_upserts.is_empty())
+                && let Some(tri) = state.trigrams.take()
+            {
                 let content_bytes = state.content_bytes;
-                let over_after_tri = if let Some(tri) = state.trigrams.take() {
-                    let tri = batch_update_trigrams_on_sync_pool(tri, tri_remove_ids, tri_upserts);
-                    let over =
-                        content_bytes.saturating_add(tri.approx_bytes()) > self.max_content_bytes;
-                    if !over {
-                        state.trigrams = Some(tri);
-                    }
-                    over
-                } else {
-                    false
-                };
-                if over_after_tri {
-                    state.clear_content(true);
+                let tri = batch_update_trigrams_on_sync_pool(tri, tri_remove_ids, tri_upserts);
+                budget_exceeded =
+                    content_bytes.saturating_add(tri.approx_bytes()) > self.max_content_bytes;
+                if !budget_exceeded {
+                    state.trigrams = Some(tri);
                 }
             }
 
-            if content_changed && !removed_any {
-                state.refresh_decode_skip_indices();
+            if budget_exceeded {
+                state.clear_content(true);
+            } else if content_changed {
+                if !removed_any {
+                    state.refresh_decode_skip_indices();
+                }
+                state.content_generation += 1;
             }
             if removed_any {
                 state.catalog_generation += 1;
-            }
-            if content_changed {
-                state.content_generation += 1;
             }
             if manifest_changed {
                 state.manifest_generation += 1;

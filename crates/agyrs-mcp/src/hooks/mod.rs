@@ -45,7 +45,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::time::Duration;
 
 const PENDING_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const STALE_HOOK_STATE_TTL: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 const MAX_PENDING_SCAN_FILES: usize = 256;
+const MAX_HOOK_STATE_SCAN_ENTRIES: usize = 4096;
 const MAX_NOTICE_LINES: usize = 6;
 const MAX_NOTICE_LINE_CHARS: usize = 320;
 const HOOK_STATE_DIR_NAME: &str = "hook-state";
@@ -199,30 +201,44 @@ fn cleanup_stale_pending_files(state_dir: &Path) {
         return;
     };
     let now = SystemTime::now();
-    for entry in entries.take(MAX_PENDING_SCAN_FILES).flatten() {
+    let mut removed = 0usize;
+    for entry in entries.take(MAX_HOOK_STATE_SCAN_ENTRIES).flatten() {
+        if removed >= MAX_PENDING_SCAN_FILES {
+            break;
+        }
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
-        let is_pending = (name_str.starts_with("pending-")
-            || name_str.starts_with("patch-")
-            || name_str.starts_with("reads-"))
-            && name_str.ends_with(".json");
-        let is_stale_tmp = name_str.contains(".tmp.") || name_str.contains(".claim.");
-        if !is_pending && !is_stale_tmp {
+        let ttl = if name_str.ends_with(".json")
+            && (name_str.starts_with("pending-") || name_str.starts_with("patch-"))
+        {
+            PENDING_TTL
+        } else if name_str.starts_with("reads-") && name_str.ends_with(".json") {
+            reads::TTL
+        } else if name_str.contains(".tmp.") || name_str.contains(".claim.") {
+            PENDING_TTL
+        } else if name_str.ends_with(".json")
+            && (name_str.starts_with(SESSION_ANNOUNCE_PREFIX)
+                || name_str.starts_with("drift-")
+                || name_str.starts_with("policy-")
+                || name_str.starts_with("notice-"))
+        {
+            STALE_HOOK_STATE_TTL
+        } else {
             continue;
-        }
+        };
         let Ok(meta) = entry.metadata() else {
             continue;
         };
+        if !meta.is_file() {
+            continue;
+        }
         let Ok(modified) = meta.modified() else {
             continue;
         };
-        let ttl = if name_str.starts_with("reads-") {
-            reads::TTL
-        } else {
-            PENDING_TTL
-        };
-        if now.duration_since(modified).is_ok_and(|age| age > ttl) {
-            let _ = fs::remove_file(entry.path());
+        if now.duration_since(modified).is_ok_and(|age| age > ttl)
+            && fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
         }
     }
 }
@@ -280,15 +296,18 @@ fn clamp_notice_line(line: &str) -> String {
     }
 }
 
-// A stable lock file survives queue replacement and is released by the OS on process exit.
-fn lock_notice_queue(state_dir: &Path) -> std::io::Result<fs::File> {
+// Notice and read state share a stable workspace/session lock across atomic replacements.
+fn lock_notice_queue(state_dir: &Path, scope: &str) -> std::io::Result<fs::File> {
     ensure_state_dir(state_dir)?;
+    // Keep persistent lock files out of the bounded pending-snapshot scan.
+    let locks = state_dir.join("notice-locks");
+    ensure_state_dir(&locks)?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(state_dir.join("notices.lock"))?;
+        .open(locks.join(format!("{scope}.lock")))?;
     file.lock()?;
     Ok(file)
 }
@@ -302,7 +321,7 @@ fn append_notice(
     if line.is_none() && warm.is_none() {
         return;
     }
-    let _guard = match lock_notice_queue(state_dir) {
+    let _guard = match lock_notice_queue(state_dir, conv_hash) {
         Ok(guard) => guard,
         Err(err) => {
             log_hook_failure("lock notice queue", state_dir, &err);
@@ -331,17 +350,18 @@ fn append_notice(
 }
 
 fn drain_notices(state_dir: &Path, conv_hash: &str) -> NoticeQueue {
-    if !state_dir.is_dir() {
+    let path = state_dir.join(format!("notice-{conv_hash}.json"));
+    if !path.is_file() {
         return NoticeQueue::default();
     }
-    let _guard = match lock_notice_queue(state_dir) {
+    let _guard = match lock_notice_queue(state_dir, conv_hash) {
         Ok(guard) => guard,
         Err(err) => {
             log_hook_failure("lock notice queue", state_dir, &err);
             return NoticeQueue::default();
         }
     };
-    consume_file_atomic(&state_dir.join(format!("notice-{conv_hash}.json")))
+    consume_file_atomic(&path)
         .and_then(|raw| serde_json::from_str::<NoticeQueue>(&raw).ok())
         .unwrap_or_default()
 }
@@ -350,12 +370,20 @@ pub(crate) fn run_hook_pre_tool_sync(raw: &str, state_dir_override: Option<&Path
     let trimmed = raw.trim_start_matches('\u{feff}').trim();
     let ctx = match serde_json::from_str::<Value>(trimmed) {
         Ok(payload) => {
-            if let Some(tool_name) = extract_hook_tool_name(&payload)
+            let tool_name = extract_hook_tool_name(&payload);
+            if let Some(tool_name) = tool_name
                 && !PRE_TOOL_GUARDED_TOOLS.contains(&tool_name)
             {
                 return ALLOW_JSON.to_string();
             }
             let Some(ctx) = resolve_hook_context_from_value(&payload) else {
+                if tool_name.is_some() {
+                    return json!({
+                        "decision": "deny",
+                        "reason": "Cannot verify target path for guarded edit tool."
+                    })
+                    .to_string();
+                }
                 return ALLOW_JSON.to_string();
             };
             ctx
@@ -501,8 +529,9 @@ fn consume_truncated_pending(
     }
     let target = normalized_target_key(&ctx.ws_root.join(&ctx.target_path));
     let mut candidate = None;
+    let mut pending_seen = 0usize;
     for (i, entry) in fs::read_dir(dir).ok()?.enumerate() {
-        if i == MAX_PENDING_SCAN_FILES {
+        if i == MAX_HOOK_STATE_SCAN_ENTRIES {
             return None;
         }
         let entry = entry.ok()?;
@@ -511,6 +540,10 @@ fn consume_truncated_pending(
         if !name.starts_with("pending-") || !name.ends_with(".json") {
             continue;
         }
+        if pending_seen == MAX_PENDING_SCAN_FILES {
+            return None;
+        }
+        pending_seen += 1;
         let raw = fs::read_to_string(entry.path()).ok()?;
         let pending: PendingHookState = serde_json::from_str(&raw).ok()?;
         if now_unix_ms().saturating_sub(pending.created_at_ms) > PENDING_TTL.as_millis() as u64
@@ -787,13 +820,7 @@ pub(crate) async fn run_hook_pre_invocation_with(
             .and_then(|raw| serde_json::from_str::<GitDriftFingerprint>(&raw).ok());
         match prev_fp {
             Some(prev) if prev != current_fp => {
-                if crate::ipc::client::notify_with_ack(
-                    &repo_root,
-                    std::slice::from_ref(&repo_root),
-                    ipc_dir_override,
-                    Duration::from_secs(4),
-                )
-                .await
+                if crate::ipc::client::notify_git_drift_with_ack(&repo_root, ipc_dir_override).await
                     && let Err(err) = write_json_atomic(&drift_path, &current_fp)
                 {
                     log_hook_failure("write git drift fingerprint", &drift_path, &err);
@@ -863,6 +890,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn notice_locks_isolate_workspaces_and_sessions() {
+        let sb = HookSandbox::new("notice-scope");
+        let first = sb.0.join("repo-a");
+        let second = sb.0.join("repo-b");
+        let held = scoped_notice_hash(&first, Some("alpha"));
+        let other_session = scoped_notice_hash(&first, Some("beta"));
+        let other_root = scoped_notice_hash(&second, Some("alpha"));
+        let guard = lock_notice_queue(&sb.0, &held).expect("lock first queue");
+        std::thread::scope(|scope| {
+            let (done, ready) = std::sync::mpsc::channel();
+            let dir = &sb.0;
+            scope.spawn(move || {
+                for key in [other_session, other_root] {
+                    append_notice(dir, &key, Some(key.clone()), None);
+                    assert_eq!(drain_notices(dir, &key).lines, [key]);
+                }
+                done.send(()).expect("report completion");
+            });
+            let result = ready.recv_timeout(Duration::from_secs(5));
+            drop(guard);
+            result.expect("other scopes must make progress before the first lock is released");
+        });
     }
 
     #[test]
@@ -1530,5 +1582,83 @@ mod tests {
 
         h_b.shutdown().await;
         h_a.shutdown().await;
+    }
+
+    #[test]
+    fn guarded_complete_json_without_target_denies_pre_tool_use() {
+        let sb = HookSandbox::new("pre-guarded-missing");
+        let state = sb.0.join("state");
+        fs::create_dir_all(&state).unwrap();
+        let guarded_no_path = json!({
+            "toolCall": { "name": "edit_file", "args": { "content": "x" } }
+        })
+        .to_string();
+        let denied: Value =
+            serde_json::from_str(&run_hook_pre_tool_sync(&guarded_no_path, Some(&state)))
+                .expect("json");
+        assert_eq!(denied["decision"], "deny");
+        assert_eq!(run_hook_pre_tool_sync("{}", Some(&state)), ALLOW_JSON);
+    }
+
+    #[test]
+    fn hook_state_cleanup_and_truncated_pending_scan_do_not_starve_behind_256_state_files() {
+        let sb = HookSandbox::new("state-starve");
+        let state = sb.0.join("state");
+        let ws = sb.0.join("repo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let target = ws.join("app.rs");
+        fs::write(&target, "fn main() {}\n").unwrap();
+
+        for idx in 0..260 {
+            let p = state.join(format!("announce-{idx:04}.json"));
+            fs::write(&p, "{}").unwrap();
+        }
+        let stale_announce = state.join("announce-stale.json");
+        fs::write(&stale_announce, "{}").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&stale_announce)
+            .unwrap()
+            .set_modified(
+                SystemTime::now() - STALE_HOOK_STATE_TTL - std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+
+        let expired_pending = state.join("pending-expired.json");
+        fs::write(&expired_pending, "{}").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&expired_pending)
+            .unwrap()
+            .set_modified(SystemTime::now() - PENDING_TTL - std::time::Duration::from_secs(60))
+            .unwrap();
+
+        let payload = json!({
+            "cwd": ws,
+            "conversationId": "conv-live",
+            "toolCall": { "id": "call-live", "name": "edit_file", "args": { "path": target } }
+        })
+        .to_string();
+        assert_eq!(run_hook_pre_tool_sync(&payload, Some(&state)), ALLOW_JSON);
+        assert!(
+            !stale_announce.exists(),
+            "stale announce file must be removed"
+        );
+        assert!(
+            !expired_pending.exists(),
+            "expired pending file must not be starved behind >256 announce files"
+        );
+
+        let truncated_post = format!(
+            r#"{{"cwd":{},"conversationId":"conv-live","toolCall":{{"args":{{"path":{},"content":"cut"#,
+            json!(ws),
+            json!(target)
+        );
+        let ctx = payload::resolve_truncated_post_tool(&truncated_post).expect("truncated ctx");
+        assert!(
+            consume_truncated_pending(&state, &ctx).is_some(),
+            "truncated pending scan must find live pending file behind >256 announce files"
+        );
     }
 }

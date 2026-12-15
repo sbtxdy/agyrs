@@ -41,11 +41,6 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-// Process-wide outer Job Object guarding the entire server process. Stored in a `static OnceLock`
-// so dropping an individual `ExecutionService` (e.g. in tests or embedded sessions) never closes
-// the `KILL_ON_JOB_CLOSE` handle while the current process is still running.
-static OUTER_SERVER_JOB: OnceLock<Option<ServerJob>> = OnceLock::new();
-
 fn validate_synchronous_limits(
     foreground_wait_ms: Option<u64>,
     timeout_ms: Option<u64>,
@@ -63,17 +58,15 @@ fn validate_synchronous_limits(
     Ok(())
 }
 
-pub(super) fn ensure_server_job_attached() {
-    let _ = OUTER_SERVER_JOB.get_or_init(|| {
+/// Attach once per process, shared by MCP startup and standalone shell execution.
+pub fn ensure_server_job_attached() {
+    static INIT: std::sync::Once = std::sync::Once::new();
+    INIT.call_once(|| {
         suppress_wer_dialogs();
-        match ServerJob::attach_current_process() {
-            Ok(job) => Some(job),
-            Err(err) => {
-                eprintln!(
-                    "agyrs-shell: Windows ServerJob unavailable (falling back to per-command stop): {err}"
-                );
-                None
-            }
+        if let Err(err) = ServerJob::ensure_attached() {
+            eprintln!(
+                "agyrs-shell: Windows ServerJob unavailable (falling back to per-command stop): {err}"
+            );
         }
     });
 }
@@ -596,7 +589,7 @@ impl ExecutionService {
         !self.one_shot_default && self.reachable_exits.job_wait
     }
 
-    fn effective_exits(&self, one_shot: bool) -> ReachableExits {
+    pub(super) fn effective_exits(&self, one_shot: bool) -> ReachableExits {
         if one_shot {
             ReachableExits::cli_only()
         } else {
@@ -611,6 +604,9 @@ impl ExecutionService {
         one_shot: bool,
         extra_env: Vec<(String, String)>,
     ) -> LaunchRequest {
+        let mut reachable_exits = self.effective_exits(one_shot);
+        // Only job_start can expose a killable job when foreground handoff is disabled.
+        reachable_exits.job_kill &= req.effective_background() || reachable_exits.job_wait;
         LaunchRequest {
             runtime: admitted.runtime,
             executable: admitted.executable.clone(),
@@ -621,7 +617,7 @@ impl ExecutionService {
             stdin: req.stdin.clone(),
             login: req.login,
             options: req.options.clone(),
-            reachable_exits: self.effective_exits(one_shot),
+            reachable_exits,
             spill_dir: self.spill_dir.clone(),
             stdout_tap: self.stdout_tap.clone(),
             stderr_tap: self.stderr_tap.clone(),

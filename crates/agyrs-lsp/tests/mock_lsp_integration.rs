@@ -1,3 +1,7 @@
+#[cfg(windows)]
+#[path = "mock_lsp_integration/lifecycle.rs"]
+mod lifecycle;
+
 use agyrs_lsp::{
     LspDetectedServer, LspDiagnostic, LspDiagnosticRelated, LspDiagnosticSeverity, LspError,
     LspLanguage, LspLocation, LspManager, LspRenamePlan, LspServerState, LspServerStatusSnapshot,

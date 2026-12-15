@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{FALSE, TRUE};
+use windows_sys::Win32::Foundation::{ERROR_INVALID_HANDLE, FALSE, TRUE};
 use windows_sys::Win32::System::Console::{
     AttachConsole, CTRL_BREAK_EVENT, FreeConsole, GenerateConsoleCtrlEvent, GetConsoleProcessList,
     SetConsoleCtrlHandler,
@@ -160,6 +160,28 @@ fn console_process_list() -> Option<Vec<u32>> {
     None
 }
 
+// CreateProcess can return before Windows has attached the child's new console.
+// Keep the process object alive across retries so its PID cannot be reused.
+fn attach_ready_console(pid: u32, deadline: Instant) -> bool {
+    let process = super::handle::open_process_query(pid);
+    loop {
+        // SAFETY: Only the isolated helper thread switches consoles.
+        if unsafe { AttachConsole(pid) } != 0 {
+            return true;
+        }
+        if super::handle::last_error_code() != ERROR_INVALID_HANDLE
+            || process.is_none()
+            || Instant::now() >= deadline
+            || !super::is_owned_pid_alive(pid)
+        {
+            return false;
+        }
+        std::thread::sleep(
+            Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
+        );
+    }
+}
+
 /// Entrypoint invoked by `main.rs` when spawned with [`CONSOLE_BREAK_HELPER_ARG`].
 ///
 /// Expects `["__win32-console-break", "<grace_ms>", "<pid1>", ...]`.
@@ -180,6 +202,7 @@ pub fn run_console_break_helper(args: &[String]) -> i32 {
     let self_pid = unsafe { GetCurrentProcessId() };
     let start = Instant::now();
     let budget = Duration::from_millis(grace_ms);
+    let attach_deadline = start + budget.min(Duration::from_millis(200));
     let mut any_sent = false;
 
     while !pending.is_empty() && start.elapsed() < budget {
@@ -189,8 +212,7 @@ pub fn run_console_break_helper(args: &[String]) -> i32 {
         unsafe {
             FreeConsole();
         }
-        // SAFETY: Isolated helper process; attaching to a target child console only affects this helper.
-        if unsafe { AttachConsole(pid) } == 0 {
+        if !attach_ready_console(pid, attach_deadline) {
             continue;
         }
         // SAFETY: `observe_break_handler` is a valid `extern "system"` console handler for this process.

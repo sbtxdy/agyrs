@@ -496,7 +496,7 @@ fn cas_rejects_same_size_tampering_with_restored_aged_fresh_and_future_mtimes() 
 
     let dir = TestDir::new("cas-fast-window");
 
-    // 1. Without a native stamp even an aged file needs a full byte comparison.
+    // 1. An aged file must detect an in-place rewrite even after restoring mtime.
     let aged = dir.path().join("aged.txt");
     fs::write(&aged, "alpha\n").expect("write aged");
     let old_mtime = SystemTime::now()
@@ -611,21 +611,10 @@ fn cas_rejects_same_size_tampering_with_restored_aged_fresh_and_future_mtimes() 
 #[cfg(windows)]
 #[test]
 fn cas_fast_window_requires_matching_handle_stamps_and_falls_back_when_unavailable() {
-    use crate::types::PlanOp;
-    use agyrs_core::workspace::{FileChangeStamp, register_file_change_probe};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use crate::types::{DiskSnapshot, PlanOp};
+    use agyrs_core::workspace::FileChangeStamp;
     use std::time::SystemTime;
 
-    // The host's probe is process-wide and can only be registered once.
-    if !super::isolated_plugin_data::in_child() {
-        return;
-    }
-    static CHANGE_TIME: AtomicU64 = AtomicU64::new(1);
-    register_file_change_probe(|file| {
-        let clock = CHANGE_TIME.load(Ordering::Relaxed);
-        let len = file.metadata().ok()?.len();
-        (clock != 0).then_some([1, len, clock])
-    });
     let dir = TestDir::new("cas-stamp");
     let write_aged = |name: &str, body: &str| {
         let path = dir.path().join(name);
@@ -640,8 +629,7 @@ fn cas_fast_window_requires_matching_handle_stamps_and_falls_back_when_unavailab
     for name in ["edit", "replace", "delete", "dst"] {
         write_aged(name, "alpha");
     }
-    // The fixture uses length as identity. The two rename snapshots must be distinct.
-    write_aged("src", "source");
+    write_aged("src", "other");
     let args = json!({"edits": [
         {"path": "edit", "target": "alpha", "replacement": "delta"},
         {"path": "replace", "create": "delta", "overwrite": true},
@@ -656,27 +644,52 @@ fn cas_fast_window_requires_matching_handle_stamps_and_falls_back_when_unavailab
     for plan in &plans {
         let stamp = plan.source.meta().expect("source metadata").stamp;
         assert_ne!(stamp, FileChangeStamp::default());
+        let file = fs::File::open(&plan.write_target_path).expect("open source");
+        assert_eq!(stamp, FileChangeStamp::capture(&file));
         if let PlanOp::MoveRename(dest) = &plan.op {
             let destination = dest.snapshot.meta().expect("destination metadata");
             assert_ne!(destination.stamp, FileChangeStamp::default());
             assert_ne!(destination.stamp, stamp);
         }
     }
-    let verify = || verify_plans_unchanged_on_disk(plans.clone(), &Default::default());
-    assert_eq!(verify().fresh_plans.len(), 4);
+    let verify = |plans| verify_plans_unchanged_on_disk(plans, &Default::default());
+    assert_eq!(verify(plans.clone()).fresh_plans.len(), 4);
 
-    // A changed stamp invalidates both the same-length overwrite and the untouched bytes.
-    write_aged("replace", "omega");
-    CHANGE_TIME.store(2, Ordering::Relaxed);
-    assert_eq!(verify().stale_count, 4);
-    // Losing the probe mid-transaction still allows an exact byte match.
-    CHANGE_TIME.store(0, Ordering::Relaxed);
-    let missing_source = verify();
+    // Replace real entries with equal length and mtime. A new file ID is observable
+    // even when two writes land in the same clock tick and the bytes are identical.
+    for name in ["edit", "replace", "delete", "dst"] {
+        write_aged("staged", if name == "replace" { "omega" } else { "alpha" });
+        crate::commit::fs_ops::rename_with_retry(
+            &dir.path().join("staged"),
+            &dir.path().join(name),
+        )
+        .expect("replace with aged sibling");
+    }
+    assert_eq!(verify(plans.clone()).stale_count, 4);
+
+    // Metadata-only snapshots still require an exact byte comparison.
+    let clear_stamp = |snapshot: &mut DiskSnapshot| {
+        let DiskSnapshot::RegularFile {
+            meta: Some(meta), ..
+        } = snapshot
+        else {
+            panic!("expected regular-file snapshot");
+        };
+        meta.stamp = FileChangeStamp::default();
+    };
+    let mut unstamped = plans;
+    for plan in &mut unstamped {
+        clear_stamp(&mut plan.source);
+        if let PlanOp::MoveRename(dest) = &mut plan.op {
+            clear_stamp(&mut dest.snapshot);
+        }
+    }
+    let missing_source = verify(unstamped.clone());
     assert_eq!(missing_source.fresh_plans.len(), 3);
     assert!(missing_source.errors[0].contains("replace changed on disk since planning"));
     write_aged("replace", "alpha");
     write_aged("dst", "omega");
-    let missing = verify();
+    let missing = verify(unstamped);
     assert_eq!(missing.stale_count, 1);
     assert!(missing.errors[0].contains("dst changed on disk since planning"));
 }
@@ -768,6 +781,11 @@ async fn sig_impact_reuses_ast_cache_in_parallel_and_verify_pass_preserves_warm_
         engine
             .ast_cache()
             .put_outline(&file, fp, Arc::from(src.as_str()), Arc::from(pre_syms));
+        let hit = engine
+            .ast_cache()
+            .get_outline(&file, fp)
+            .expect("pre-edit outline");
+        assert_eq!(hit.source_text.as_ref(), src);
         paths.push(file);
         edits.push(json!({
             "path": name,
@@ -823,7 +841,12 @@ async fn sig_impact_reuses_ast_cache_in_parallel_and_verify_pass_preserves_warm_
         let text = fs::read_to_string(file).expect("read post");
         engine
             .ast_cache()
-            .put_outline(file, fp, Arc::from(text), Arc::from([]));
+            .put_outline(file, fp, Arc::from(text.as_str()), Arc::from([]));
+        let hit = engine
+            .ast_cache()
+            .get_outline(file, fp)
+            .expect("post-edit outline");
+        assert_eq!(hit.source_text.as_ref(), text);
     }
     let warm_bytes_with_five = engine.ast_cache().approx_bytes();
     assert!(warm_bytes_with_five > 0);
@@ -1028,6 +1051,7 @@ fn publish_exclusive_new_file_fallback_does_not_delete_existing_target() {
         &tmp_existing,
         &existing,
         b"new-content\n",
+        None,
         |_src, _dst| {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -1050,17 +1074,76 @@ fn publish_exclusive_new_file_fallback_does_not_delete_existing_target() {
     let tmp_fresh = dir.path().join("staged-fresh.tmp");
     let fresh_bytes = b"fresh-content\r\n";
     fs::write(&tmp_fresh, fresh_bytes).expect("seed fresh temp");
-    let extra =
-        publish_exclusive_new_file_with_link(&tmp_fresh, &fresh, fresh_bytes, |_src, _dst| {
+    let extra = publish_exclusive_new_file_with_link(
+        &tmp_fresh,
+        &fresh,
+        fresh_bytes,
+        None,
+        |_src, _dst| {
             Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "simulated unsupported hard_link",
             ))
-        })
-        .expect("fallback create_new should succeed for absent target");
+        },
+    )
+    .expect("fallback create_new should succeed for absent target");
     assert!(extra.is_none());
     assert!(!tmp_fresh.exists());
     assert_eq!(fs::read(&fresh).expect("read fresh"), fresh_bytes);
+}
+
+#[test]
+fn exclusive_publication_retries_sharing_but_falls_back_immediately_on_invalid_flags() {
+    use crate::commit::transaction::publish_exclusive_new_file_with_link;
+
+    let dir = TestDir::new("exclusive-link-retry");
+    let tmp = dir.path().join("staged.tmp");
+    let target = dir.path().join("target.txt");
+    fs::write(&tmp, b"staged").expect("stage");
+    let mut attempts = 0;
+    let extra = publish_exclusive_new_file_with_link(&tmp, &target, b"staged", None, |src, dst| {
+        attempts += 1;
+        if attempts == 1 {
+            return Err(io::Error::from_raw_os_error(32));
+        }
+        fs::hard_link(src, dst)
+    })
+    .expect("retry hard_link");
+    assert_eq!(attempts, 2);
+    assert!(extra.is_none() && !tmp.exists());
+    assert_eq!(fs::read(&target).expect("published"), b"staged");
+
+    let fallback = dir.path().join("fallback.txt");
+    fs::write(&tmp, b"fallback").expect("stage fallback");
+    let mut attempts = 0;
+    publish_exclusive_new_file_with_link(&tmp, &fallback, b"fallback", None, |_, _| {
+        attempts += 1;
+        Err(io::Error::from_raw_os_error(1004)) // ERROR_INVALID_FLAGS
+    })
+    .expect("exclusive fallback");
+    assert_eq!(attempts, 1);
+    assert!(!tmp.exists());
+    assert_eq!(fs::read(fallback).expect("fallback"), b"fallback");
+}
+
+#[test]
+fn cancelled_hardlink_retry_cleans_staging_without_fallback_creation() {
+    use crate::commit::transaction::publish_exclusive_new_file_with_link;
+    use tokio_util::sync::CancellationToken;
+
+    let dir = TestDir::new("exclusive-link-cancel");
+    let tmp = dir.path().join("staged.tmp");
+    let target = dir.path().join("target.txt");
+    fs::write(&tmp, b"staged").expect("stage");
+    let cancel = CancellationToken::new();
+    let err =
+        publish_exclusive_new_file_with_link(&tmp, &target, b"staged", Some(&cancel), |_, _| {
+            cancel.cancel();
+            Err(io::Error::from_raw_os_error(32))
+        })
+        .expect_err("cancel link retry");
+    assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+    assert!(!tmp.exists() && !target.exists());
 }
 
 #[test]
@@ -1084,6 +1167,11 @@ fn partial_commit_rollback_failure_invalidates_workspace_ast_cache() {
         engine
             .ast_cache()
             .put_outline(path, fp, Arc::from(src), Arc::from([]));
+        let hit = engine
+            .ast_cache()
+            .get_outline(path, fp)
+            .expect("pre-rollback outline");
+        assert_eq!(hit.source_text.as_ref(), src);
     }
     assert!(engine.ast_cache().approx_bytes() > 0);
 

@@ -14,9 +14,6 @@ use agyrs_shell::cli::run_cli_as_with_compactor;
 use agyrs_win32::win32;
 use std::io::Write;
 
-static SUPERVISOR_SERVER_JOB: std::sync::OnceLock<Option<win32::ServerJob>> =
-    std::sync::OnceLock::new();
-
 fn usage(message: impl Into<String>) -> ! {
     emit_cli_outcome_sync(CliOutcome::usage_err(message))
 }
@@ -35,14 +32,6 @@ pub fn run(args: Vec<String>) -> ! {
         }
         run_code_entry(args);
     }
-    agyrs_core::workspace::register_file_change_probe(win32::file_change_stamp);
-    agyrs_mcp::ipc::register_host_process_identity(
-        win32::host_process_identity,
-        win32::is_antigravity_terminal_peer,
-    );
-    agyrs_mcp::ipc::register_owned_process_alive(
-        supervisor::reload_cli::is_owned_process_record_alive,
-    );
     if matches!(
         first,
         Some(
@@ -112,7 +101,6 @@ pub fn run(args: Vec<String>) -> ! {
     }
 
     win32::suppress_wer_dialogs();
-    crate::edit_backend::install_windows_platform_fs();
     if sub == "reload" {
         let runtime = build_cli_runtime();
         let outcome = runtime.block_on(supervisor::reload_cli::run_reload_cli(&options.args));
@@ -140,10 +128,11 @@ pub fn run(args: Vec<String>) -> ! {
         if !options.hot_reload_worker {
             cleanup_stale_old_binaries();
         }
+        // Workers own a nested job so replacing one also releases its descendants.
+        // Code-only servers may never construct a shell execution service.
+        agyrs_shell::session::ensure_server_job_attached();
         let runtime = build_mcp_runtime();
         let result = if options.hot_reload && !options.hot_reload_worker {
-            let _ = SUPERVISOR_SERVER_JOB
-                .get_or_init(|| win32::ServerJob::attach_current_process().ok());
             let target_exe = std::env::current_exe().unwrap_or_else(|err| {
                 emit_cli_outcome_sync(CliOutcome::tool_err(format!(
                     "Cannot resolve current executable path: {err}"

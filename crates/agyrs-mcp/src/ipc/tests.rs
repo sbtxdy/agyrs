@@ -1505,7 +1505,7 @@ async fn build_profile_isolates_tool_forwarding_while_keeping_cross_profile_inva
     let canon_a = canonicalize_best_effort(&file_a);
     let fp_a = FileFingerprint::from_path(&canon_a).expect("stat a");
     let ast_cache = WorkspaceEngine::global().ast_cache();
-    ast_cache.put_outline_canonical(&canon_a, fp_a, Arc::from("cached"), Arc::from([]));
+    ast_cache.put_outline_canonical(&canon_a, fp_a, Arc::from("v1\n"), Arc::from([]));
     assert!(ast_cache.get_outline_canonical(&canon_a, fp_a).is_some());
 
     notify_external_writes_in_dir(&ws, &[PathBuf::from("a.txt")], Some(&other_only_dir)).await;
@@ -1951,16 +1951,14 @@ async fn pre_invocation_reannounces_until_a_live_server_acknowledges() {
     let _ = fs::remove_dir_all(&base);
 }
 
-#[tokio::test]
-async fn notify_external_writes_notifies_both_parent_and_subworkspace_resident_servers() {
-    use crate::ipc::client::notify_external_writes_in_dir;
-    use agyrs_core::paths::is_same_dir;
+mod mock_invalidation {
+    use super::*;
     use parking_lot::Mutex;
     use std::sync::Arc;
     use tokio::net::windows::named_pipe::ServerOptions;
     use tokio_util::sync::CancellationToken;
 
-    async fn spawn_mock_invalidate_peer(
+    pub(super) async fn spawn_mock_invalidate_peer(
         tag: &str,
         roots: &[PathBuf],
         ipc_dir: &Path,
@@ -2038,6 +2036,169 @@ async fn notify_external_writes_notifies_both_parent_and_subworkspace_resident_s
         });
         (received, task, stop)
     }
+}
+
+#[tokio::test]
+async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
+    use client::{
+        notify_external_writes_in_dir, notify_session_start_in_dir, try_forward_tool_in_dir,
+    };
+    use mock_invalidation::spawn_mock_invalidate_peer;
+
+    // Each mode gets private defaults, including Codex's explicit AGYRS_IPC_DIR.
+    // Never mutate the test runner's process environment or contact an installed host.
+    const CHILD: &str = "AGYRS_TEST_INVALIDATION_HOST";
+    let Ok(mode) = std::env::var(CHILD) else {
+        let thread = std::thread::current();
+        let test = thread.name().expect("libtest case name");
+        for mode in ["agyrs", "agyrs-codex", "custom", "endpoint", "disabled"] {
+            let local = short_ipc_test_base(mode);
+            fs::create_dir(&local).expect("exclusive private LocalAppData");
+            let mut child = std::process::Command::new(std::env::current_exe().expect("test exe"));
+            child
+                .args(["--exact", test])
+                .current_dir(&local)
+                .env(CHILD, mode)
+                .env("LOCALAPPDATA", &local)
+                .env_remove(ENV_NO_IPC)
+                .env_remove(ENV_IPC_DIR)
+                .env_remove(ENV_IPC_ENDPOINT)
+                .env_remove(ENV_IPC_TOKEN);
+            if mode == "agyrs-codex" {
+                child.env(ENV_IPC_DIR, local.join("agyrs-codex/ipc"));
+            } else if mode == "custom" {
+                child.env(ENV_IPC_DIR, local.join("private/agyrs/ipc"));
+            } else if mode == "endpoint" {
+                let name = format!(r"\\.\pipe\agyrs-test-{}", generate_session_token());
+                child
+                    .env(ENV_IPC_ENDPOINT, name)
+                    .env(ENV_IPC_TOKEN, generate_session_token());
+            } else if mode == "disabled" {
+                child.env(ENV_NO_IPC, "1");
+            }
+            let result = child.output().expect("run isolated IPC test");
+            fs::remove_dir_all(&local).expect("remove private fixture");
+            let stdout = String::from_utf8_lossy(&result.stdout);
+            assert!(
+                result.status.success() && stdout.contains("1 passed"),
+                "{mode}: {stdout} {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        return;
+    };
+
+    let local = std::env::current_dir().expect("private LocalAppData");
+    assert!(agyrs_core::paths::is_same_dir(
+        &local,
+        Path::new(&std::env::var_os("LOCALAPPDATA").expect("private IPC fixture")),
+    ));
+    let root = local.join("repo");
+    fs::create_dir(&root).expect("workspace");
+    let peer = if mode == "agyrs-codex" {
+        "agyrs"
+    } else {
+        "agyrs-codex"
+    };
+    let peer_dir = local.join(peer).join("ipc");
+    let roots = std::slice::from_ref(&root);
+    let (frames, task, stop) =
+        spawn_mock_invalidate_peer("peer", roots, &peer_dir, "session-peer.json").await;
+    let record = fs::read_to_string(peer_dir.join("session-peer.json")).expect("peer record");
+    let mut peer_record = SessionDiscoveryRecord::from_json_str(&record).expect("peer");
+    let path = peer_dir.join("session-peer.json");
+    if mode == "custom" {
+        let sibling = local.join("private/agyrs-codex/ipc/session-peer.json");
+        write_discovery_file_atomic(&sibling, &peer_record).expect("private lookalike");
+    }
+    let changed = [PathBuf::from("src/lib.rs")];
+    let local_dir = resolve_ipc_runtime_dir().expect("local IPC directory");
+    notify_external_writes_in_dir(&root, &changed, Some(&local_dir)).await;
+    assert!(
+        frames.lock().is_empty(),
+        "explicit directory must stay local"
+    );
+    if mode != "endpoint" {
+        notify_session_start_in_dir(roots, Some("local-session"), None).await;
+        let args = serde_json::Map::new();
+        assert!(
+            try_forward_tool_in_dir("batch_search", &args, &root, 9800, 1, None)
+                .await
+                .is_none()
+        );
+        assert!(frames.lock().is_empty(), "tool or session reached the peer");
+        assert!(!client::notify_git_drift_with_ack(&root, None).await);
+        assert!(frames.lock().is_empty(), "Git drift ACK must be local");
+    }
+    for (advertised, verified) in [
+        (&root, false),
+        (&local, true),
+        (&local.join("repo-other"), true),
+        (&PathBuf::from("repo"), true),
+    ] {
+        peer_record.roots = vec![advertised.to_string_lossy().into_owned()];
+        peer_record.roots_verified = verified;
+        write_discovery_file_atomic(&path, &peer_record).expect("publish other scope");
+        notify_external_writes_in_dir(&root, &changed, None).await;
+        assert!(frames.lock().is_empty(), "unrelated or unverified peer");
+    }
+    peer_record.roots = vec![root.to_string_lossy().into_owned()];
+    peer_record.roots_verified = true;
+    peer_record.build_profile = Some("other-build".to_owned());
+    write_discovery_file_atomic(&path, &peer_record).expect("publish verified peer");
+    notify_external_writes_in_dir(&root, &["../outside.txt"], None).await;
+    assert!(frames.lock().is_empty(), "outside path reached the peer");
+    let (local_frames, local_task, local_stop) =
+        spawn_mock_invalidate_peer("local", roots, &local_dir, "session-local.json").await;
+    if matches!(mode.as_str(), "agyrs" | "agyrs-codex") {
+        write_discovery_file_atomic(&peer_dir.join("session-duplicate.json"), &peer_record)
+            .expect("duplicate peer record");
+    }
+    notify_external_writes_in_dir(&root, &changed, None).await;
+    let applied = agyrs_core::ToolOutput {
+        structured_content: Some(json!({"effects": "applied"})),
+        ..agyrs_core::ToolOutput::ok("written")
+    };
+    let args = json!({"edits": [{"path": "src/lib.rs", "create": "updated"}]});
+    crate::lsp_rename::notify_after_apply(&root, &args, &applied, false, None).await;
+    crate::lsp_rename::notify_after_apply(&root, &args, &applied, true, None).await;
+    let mut rollback = agyrs_core::ToolOutput {
+        structured_content: Some(json!({"changed_paths": [root.join("before.rs")]})),
+        ..agyrs_core::ToolOutput::ok("rolled back")
+    };
+    crate::lsp_rename::notify_after_checkpoint(&mut rollback, Some(&root), None).await;
+    assert!(rollback.structured_content.is_none());
+    stop.cancel();
+    local_stop.cancel();
+    task.await.expect("stop peer");
+    local_task.await.expect("stop local host");
+    let local_count = usize::from(!matches!(mode.as_str(), "endpoint" | "disabled"));
+    assert_eq!(local_frames.lock().len(), local_count);
+    let frames = frames.lock();
+    if matches!(mode.as_str(), "agyrs" | "agyrs-codex") {
+        assert_eq!(frames.len(), 3);
+        let applied_paths: Vec<PathBuf> =
+            serde_json::from_value(frames[1]["paths"].clone()).unwrap();
+        assert_eq!(applied_paths, [root.join("src/lib.rs")]);
+        assert_eq!(frames[2]["paths"], json!([root.join("before.rs")]));
+        assert_eq!(frames[0]["op"], INVALIDATE_PATHS_OP);
+        assert_eq!(frames[0]["paths"], json!(changed));
+        assert_eq!(frames[0]["cwd"], json!(root));
+        assert_eq!(frames[0]["token"], peer_record.token);
+        assert_eq!(frames[0].as_object().expect("invalidation frame").len(), 5);
+    } else {
+        assert!(
+            frames.is_empty(),
+            "private IPC scope reached a default host"
+        );
+    }
+}
+
+#[tokio::test]
+async fn notify_external_writes_notifies_both_parent_and_subworkspace_resident_servers() {
+    use crate::ipc::client::notify_external_writes_in_dir;
+    use agyrs_core::paths::is_same_dir;
+    use mock_invalidation::spawn_mock_invalidate_peer;
 
     let base = short_ipc_test_base("parent-sub-inv");
     let parent = base.join("parent");

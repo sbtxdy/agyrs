@@ -12,6 +12,7 @@ readme.workspace = true
 workspace = true
 
 [dependencies]
+agyrs-win32.workspace = true
 encoding_rs.workspace = true
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 ignore.workspace = true

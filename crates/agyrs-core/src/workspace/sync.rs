@@ -1,5 +1,7 @@
 //! Full catalog diff-merge and RAM content/trigram population on an isolated Rayon pool.
 
+mod revalidate;
+
 use super::FileChangeStamp;
 use super::SearchContentScope;
 use super::ast_cache::FileFingerprint;
@@ -366,59 +368,11 @@ impl RepoHandle {
 
         // A full rescan can race a watcher or follow a lost event. Verify retained
         // postings independently of the event stream and avoid reading new scopes.
-        if load_content && has_old_trigrams {
+        let after_idle = forced_rehash.after_idle;
+        if (load_content && has_old_trigrams) || after_idle {
             let (checked, files, reads) = run_on_sync_pool(move || {
-                let reads = std::sync::atomic::AtomicU64::new(0);
-                let updates: Vec<_> = walked
-                    .files
-                    .par_iter()
-                    .filter_map(|file| {
-                        let (old, _) = old_by_rel.get(&file.rel_posix)?;
-                        if (old.fingerprint != FileFingerprint::INVALID
-                            && old.fingerprint != file.fingerprint)
-                            || (old.text.is_none() && old.decode_kind != IndexedDecodeKind::Binary)
-                        {
-                            return None;
-                        }
-                        if old.fingerprint == file.fingerprint
-                            && old.stamp != FileChangeStamp::default()
-                        {
-                            // A changed stamp takes the regular load path below. Avoid
-                            // reading, decoding and then discarding its new bytes here.
-                            return (FileChangeStamp::for_path(&file.abs_path, file.fingerprint)
-                                != Some(old.stamp))
-                            .then_some((
-                                &file.rel_posix,
-                                FileFingerprint::INVALID,
-                                FileChangeStamp::default(),
-                            ));
-                        }
-                        reads.fetch_add(1, Ordering::Relaxed);
-                        let current = super::catalog::decode_indexed_file(
-                            &file.abs_path,
-                            &file.rel_posix,
-                            file.fingerprint.len,
-                        );
-                        // Idle release poisons fingerprints. Only a fresh handle and equal
-                        // decoded bytes can restore one without rebuilding the postings.
-                        let verified = current.fingerprint == Some(file.fingerprint)
-                            && current.decode_kind == old.decode_kind
-                            && current.text == old.text;
-                        let fingerprint = if verified {
-                            file.fingerprint
-                        } else {
-                            FileFingerprint::INVALID
-                        };
-                        Some((&file.rel_posix, fingerprint, current.stamp))
-                    })
-                    .collect();
-                for (rel, fingerprint, stamp) in updates {
-                    if let Some((old, _)) = old_by_rel.get_mut(rel) {
-                        old.fingerprint = fingerprint;
-                        old.stamp = stamp;
-                    }
-                }
-                (old_by_rel, walked.files, reads.into_inner())
+                let reads = revalidate::retained_files(&walked.files, &mut old_by_rel, after_idle);
+                (old_by_rel, walked.files, reads)
             });
             self.content_read_count.fetch_add(reads, Ordering::Relaxed);
             old_by_rel = checked;
@@ -558,6 +512,7 @@ impl RepoHandle {
                     })
                     .map(|&idx| LoadTarget::new(idx, &new_files[idx], &excluded))
                     .collect();
+                prev_content_changed |= !load_targets.is_empty();
                 if !scopes.is_empty() {
                     // The old index stays resident until commit. Its allocated postings
                     // can exceed the per-file estimate for the retained content.
@@ -665,6 +620,15 @@ impl RepoHandle {
             }
         }
 
+        #[cfg(windows)]
+        let folded_dirs = {
+            let mut folded = HashMap::with_capacity(walked.dirs.len());
+            for (idx, dir) in walked.dirs.iter().enumerate() {
+                folded.entry(dir.rel_posix.to_lowercase()).or_insert(idx);
+            }
+            folded
+        };
+
         // Phase 2: single atomic write lock committing catalog, texts, lookups, and trigrams.
         {
             let mut state = self.state.write();
@@ -721,10 +685,18 @@ impl RepoHandle {
                 || state.skipped_errors != walked.skipped_errors
                 || state.unreachable_dir_samples != walked.unreachable_dir_samples
                 || state.skipped_samples != walked.skipped_samples;
+            let layout_changed = state.symlink_paths != walked.symlink_paths
+                || state.catalog_truncated != walked.truncated
+                || state
+                    .dirs
+                    .iter()
+                    .map(|d| &d.rel_posix)
+                    .ne(walked.dirs.iter().map(|d| &d.rel_posix));
             state.in_git_repo = in_git_repo;
             state.initialized = true;
             state.watcher_active = watcher_active;
-            state.has_symlinks = walked.has_symlinks;
+            state.has_symlinks = !walked.symlink_paths.is_empty();
+            state.symlink_paths = walked.symlink_paths;
             state.catalog_truncated = walked.truncated;
             state.unreachable_dirs = walked.unreachable_dirs;
             state.unreachable_dir_samples = walked.unreachable_dir_samples;
@@ -735,6 +707,10 @@ impl RepoHandle {
             state.disk_cache_exclusions = excluded;
             state.files = new_files;
             state.dirs = walked.dirs;
+            #[cfg(windows)]
+            {
+                state.folded_dirs = folded_dirs;
+            }
             if !can_keep_lookups {
                 // `walk_workspace_catalog` already sorted `files` and `dirs` in DFS order.
                 state.rebuild_lookups_sorted();
@@ -752,10 +728,18 @@ impl RepoHandle {
             }
             state.content_bytes = total_content_bytes;
             state.trigrams = final_trigrams;
-            if prev_catalog_changed || catalog_changed_by_len || walk_errors_changed {
+            if prev_catalog_changed
+                || catalog_changed_by_len
+                || walk_errors_changed
+                || layout_changed
+            {
                 state.catalog_generation += 1;
             }
-            if prev_content_changed || prev_catalog_changed || catalog_changed_by_len {
+            if prev_content_changed
+                || prev_catalog_changed
+                || catalog_changed_by_len
+                || has_old_trigrams != state.trigrams.is_some()
+            {
                 state.content_generation += 1;
             }
             if prev_manifest_changed {
@@ -983,6 +967,9 @@ impl RepoHandle {
             state.content_loaded = scopes.is_empty();
             state.search_scopes = scopes.to_vec();
             state.trigrams = Some(index);
+            if previous_index_bytes.is_none() || target_count != 0 {
+                state.content_generation += 1;
+            }
             #[cfg(debug_assertions)]
             state.debug_assert_invariants();
             state.watcher_active

@@ -16,7 +16,7 @@ use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::HEARTBEAT_MS;
 use crate::shared::tools::ReachableExits;
 use crate::shared::win_path::is_batch_path;
-use crate::win32::{SpawnSpec, spawn_cmd_batch, spawn_cmd_command, spawn_process};
+use crate::win32::SpawnSpec;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -146,6 +146,8 @@ pub(crate) async fn launch_with_interpreter(
     let cwd_owned = req.cwd.clone();
     let login = req.login;
     let stdin_owned = req.stdin.take();
+    // A handed-off process keeps the same handles, so reserve its console before launch.
+    let private_console = req.reachable_exits.job_kill;
     let spawn_res = tokio::task::spawn_blocking(move || {
         // Admission precedes FIFO queuing. Reject a link that changed while waiting.
         if let Some(target) = native_target
@@ -158,9 +160,11 @@ pub(crate) async fn launch_with_interpreter(
         }
         if let Some(direct) = direct_spec {
             let attempt = match direct {
-                DirectSpawnPlan::Native(spec) => spawn_process(&spec)
+                DirectSpawnPlan::Native(spec) => spec
+                    .spawn(private_console)
                     .inspect_err(|_| invalidate_direct_exec_path(&spec.executable)),
-                DirectSpawnPlan::Batch { spec, batch_path } => spawn_cmd_batch(&spec, &batch_path)
+                DirectSpawnPlan::Batch { spec, batch_path } => spec
+                    .spawn_cmd_batch(&batch_path, private_console)
                     .inspect_err(|_| invalidate_direct_exec_path(&batch_path)),
             };
             match attempt {
@@ -180,9 +184,9 @@ pub(crate) async fn launch_with_interpreter(
                 use_job: true,
             };
             let proc = if cmd_fallback {
-                spawn_cmd_command(&spec, &cmd_owned)?
+                spec.spawn_cmd_command(&cmd_owned, private_console)?
             } else {
-                spawn_process(&spec)
+                spec.spawn(private_console)
                     .inspect_err(|_| invalidate_direct_exec_path(&spec.executable))?
             };
             return Ok((proc, stdin_owned.map(String::into_bytes), None));
@@ -205,7 +209,7 @@ pub(crate) async fn launch_with_interpreter(
             }
             Runtime::Native => unreachable!("native argv already dispatched"),
         }?;
-        match spawn_process(&prepared.spec) {
+        match prepared.spec.spawn(private_console) {
             Ok(proc) => Ok((
                 proc,
                 stdin_owned.map(String::into_bytes),

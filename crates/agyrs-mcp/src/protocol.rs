@@ -58,6 +58,8 @@ pub(crate) fn blank_read_session(value: &Value) -> bool {
 #[derive(Debug, Clone, Default)]
 pub struct ToolCallOverrides {
     pub mcp_response: bool,
+    /// Set by the resident only while its default IPC endpoint is attached.
+    pub notify_peer: bool,
     pub inline_max_bytes: Option<usize>,
     pub read_soft_bytes: Option<usize>,
     pub call_timeout_secs: Option<u64>,
@@ -138,6 +140,11 @@ pub type ToolHandler = Arc<
 >;
 pub type RootsSyncHook = Arc<dyn Fn(&[PathBuf], &[PathBuf]) + Send + Sync>;
 
+pub(crate) struct IpcBinding {
+    pub sync: RootsSyncHook,
+    pub default_runtime: bool,
+}
+
 #[derive(Clone)]
 pub struct RegisteredTool {
     pub name: String,
@@ -165,7 +172,7 @@ pub struct CodeTools {
     active_roots: SyncMutex<Vec<PathBuf>>,
     seen_active_inputs: SyncMutex<HashSet<PathBuf>>,
     active_roots_tx: watch::Sender<Vec<PathBuf>>,
-    ipc_roots_sync: SyncRwLock<Option<RootsSyncHook>>,
+    ipc_binding: SyncRwLock<Option<IpcBinding>>,
     ipc_sync_gate: SyncMutex<()>,
 }
 
@@ -184,7 +191,7 @@ impl CodeTools {
             active_roots: SyncMutex::new(Vec::new()),
             seen_active_inputs: SyncMutex::new(HashSet::new()),
             active_roots_tx,
-            ipc_roots_sync: SyncRwLock::new(None),
+            ipc_binding: SyncRwLock::new(None),
             ipc_sync_gate: SyncMutex::new(()),
         }
     }
@@ -260,16 +267,20 @@ impl CodeTools {
             .is_some_and(|root| rel_posix_under(root, dir).is_some())
     }
 
-    pub(crate) fn attach_ipc_roots_sync(&self, sync: Option<RootsSyncHook>) {
-        if sync.is_none() {
+    pub(crate) fn attach_ipc(&self, binding: Option<IpcBinding>) {
+        if binding.is_none() {
             self.sessions.set_default_scope_guard(None);
         }
-        *self.ipc_roots_sync.write() = sync;
+        *self.ipc_binding.write() = binding;
     }
 
     pub fn sync_ipc_roots(&self) {
         let _gate = self.ipc_sync_gate.lock();
-        let sync = self.ipc_roots_sync.read().clone();
+        let sync = self
+            .ipc_binding
+            .read()
+            .as_ref()
+            .map(|ipc| Arc::clone(&ipc.sync));
         let Some(sync) = sync else {
             return;
         };
@@ -425,6 +436,12 @@ impl CodeTools {
             Arc::clone(&self.sessions)
         };
         overrides.sessions = Some(Arc::clone(&sessions));
+        overrides.notify_peer = (is_file_write_tool(&tool.name) || tool.name == "checkpoint")
+            && self
+                .ipc_binding
+                .read()
+                .as_ref()
+                .is_some_and(|ipc| ipc.default_runtime);
         let candidate_roots =
             extract_candidate_roots_for_tool(&tool.name, &args, default_root.as_deref());
         let output = self
@@ -1925,9 +1942,12 @@ mod tests {
         let tools = CodeTools::new(Vec::new(), true);
         let synced: Arc<SyncMutex<Vec<Vec<PathBuf>>>> = Arc::new(SyncMutex::new(Vec::new()));
         let synced_hook = Arc::clone(&synced);
-        tools.attach_ipc_roots_sync(Some(Arc::new(move |active, _tracked| {
-            synced_hook.lock().push(active.to_vec());
-        })));
+        tools.attach_ipc(Some(IpcBinding {
+            sync: Arc::new(move |active, _tracked| {
+                synced_hook.lock().push(active.to_vec());
+            }),
+            default_runtime: false,
+        }));
 
         let rx = tools.subscribe_active_roots();
         tools.seed_active_roots(&[dir_a.clone(), missing, dir_a.clone(), dir_b.clone()]);

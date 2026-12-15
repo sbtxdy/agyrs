@@ -517,12 +517,14 @@ pub(super) fn expand_one_hop_barrels(
         }
         repo.sync_if_needed(false);
         let state = repo.read_state();
-        if !state.initialized || state.has_symlinks || !state.content_loaded {
+        if !state.initialized || !state.content_loaded {
             return None;
         }
         let mut map = HashMap::new();
         for barrel_rel in by_barrel.keys() {
-            if let Some(&idx) = state.path_to_idx.get(barrel_rel) {
+            if !state.has_symlinks_in_scope(barrel_rel)
+                && let Some(&idx) = state.path_to_idx.get(barrel_rel)
+            {
                 let f = &state.files[idx];
                 if f.fingerprint.len <= MAX_CALLER_FILE_BYTES
                     && let Some(ref text) = f.text

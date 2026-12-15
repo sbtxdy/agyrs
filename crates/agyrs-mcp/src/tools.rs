@@ -152,11 +152,13 @@ async fn dispatch_tool(
         }
         "apply_edits" => {
             let cancel = ctx.call.cancel.clone();
+            let notify_peer = ctx.call.notify_peer;
             let out = ctx
                 .edits
                 .apply(args.clone(), &cwd, cfg, ctx.analyzer, ctx.call)
                 .await;
-            crate::lsp_rename::notify_lsp_after_apply(&cwd, &args, &out, cancel.as_ref()).await;
+            crate::lsp_rename::notify_after_apply(&cwd, &args, &out, notify_peer, cancel.as_ref())
+                .await;
             out
         }
         "rename_symbol" => {
@@ -176,8 +178,9 @@ async fn dispatch_tool(
         }
         "checkpoint" => {
             let cancel = ctx.call.cancel.clone();
+            let peer_root = ctx.call.notify_peer.then_some(cwd.as_path());
             let mut out = ctx.edits.checkpoint(args, &cwd, cfg, ctx.call).await;
-            crate::lsp_rename::notify_lsp_after_checkpoint(&mut out, cancel.as_ref()).await;
+            crate::lsp_rename::notify_after_checkpoint(&mut out, peer_root, cancel.as_ref()).await;
             out
         }
         "read_slices" => crate::hooks::read_slices(args, &cwd, cfg, ctx.call).await,

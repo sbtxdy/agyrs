@@ -1305,7 +1305,7 @@ async fn indexed_search_discloses_walk_blind_spots_like_cold_scan() {
     let budget = QueryBudget::from_timeout_secs(10);
     let caches = AstCaches::with_workspace_engine(Some(engine));
     let q_hit = SearchQuery::new(SearchQueryType::Text, "visible_blindspot_marker");
-    let (res_hit, _) = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
+    let (res_hit, _, _) = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
         query: &q_hit,
         search_root: &ws.root,
         base_cwd: &ws.root,
@@ -1326,7 +1326,7 @@ async fn indexed_search_discloses_walk_blind_spots_like_cold_scan() {
     );
 
     let q_miss = SearchQuery::new(SearchQueryType::Text, "ABSENT_BLINDSPOT_TOKEN");
-    let (res_miss, _) = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
+    let (res_miss, _, _) = try_run_indexed_text_or_regex(&IndexedTextSearchParams {
         query: &q_miss,
         search_root: &ws.root,
         base_cwd: &ws.root,
@@ -1735,7 +1735,7 @@ async fn windows_hot_index_aligns_mismatched_sub_prefix_casing_and_keeps_search_
     let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
     let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
     let repo = engine.get_or_create_repo(&ws.root);
-    // Warm catalog-only state first so `existing_no_symlinks` is true and `state.dirs` holds
+    // Warm catalog-only state first so `state.dirs` holds
     // the exact indexed casing `crates/core` before any content is loaded.
     repo.sync_if_needed(false);
     assert!(

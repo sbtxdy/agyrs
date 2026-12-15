@@ -1,6 +1,6 @@
 use super::{
     MAX_NOTICE_LINES, clamp_notice_line, lock_notice_queue, now_unix_ms,
-    resolve_safe_hook_state_dir, write_json_atomic,
+    resolve_safe_hook_state_dir, scoped_notice_hash, write_json_atomic,
 };
 use crate::protocol::ToolCallOverrides;
 use agyrs_core::encoding::{
@@ -22,6 +22,27 @@ use std::time::{Duration, Instant};
 pub(super) const TTL: Duration = Duration::from_secs(30 * 60);
 const READ_LIMIT: usize = 16;
 const FILE_LIMIT: u64 = 512 * 1024;
+
+struct CheckBudget {
+    deadline: Instant,
+    per_journal: Duration,
+}
+
+impl CheckBudget {
+    fn starting_at(start: Instant) -> Self {
+        Self {
+            deadline: start + Duration::from_millis(180),
+            per_journal: Duration::from_millis(60),
+        }
+    }
+
+    fn journal_deadline(&self, now: Instant) -> Instant {
+        // Keep time for disk comparisons even when several journals are slow or damaged.
+        const DISK_RESERVE: Duration = Duration::from_millis(40);
+        let remaining = self.deadline.saturating_duration_since(now);
+        now + self.per_journal.min(remaining.saturating_sub(DISK_RESERVE))
+    }
+}
 
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Read {
@@ -104,7 +125,7 @@ fn record(
                 anchor: ReadJournal::anchor(cwd, session)?,
             })
         });
-    let Some(_guard) = lock_notice_queue(dir).ok() else {
+    let Some(_guard) = lock_notice_queue(dir, &scoped_notice_hash(root, Some(session))).ok() else {
         return;
     };
     let mut entries = load(&file);
@@ -262,29 +283,38 @@ pub(super) fn collect_changes(
     session: &str,
     notices: &mut Vec<String>,
 ) {
-    let deadline = Instant::now() + Duration::from_millis(60);
+    let budget = CheckBudget::starting_at(Instant::now());
+    collect_changes_with_budget(dir, roots, session, notices, budget);
+}
+
+fn collect_changes_with_budget(
+    dir: &Path,
+    roots: &[PathBuf],
+    session: &str,
+    notices: &mut Vec<String>,
+    budget: CheckBudget,
+) {
     for root in roots.iter().take(4) {
-        if Instant::now() >= deadline || notices.len() >= MAX_NOTICE_LINES {
+        if Instant::now() >= budget.deadline || notices.len() >= MAX_NOTICE_LINES {
             break;
         }
         let root = canonicalize_best_effort(root);
         let file = state_path(dir, &root, session);
         let entries = load(&file);
-        // Always reserve time for the original disk checks, even for a long
-        // or damaged journal. A refresh never spends a notice slot.
-        let journal_deadline = deadline.min(Instant::now() + Duration::from_millis(20));
+        // Each journal gets a fresh window, capped by the overall hook deadline.
+        let journal_deadline = || budget.journal_deadline(Instant::now());
         let journal = entries
             .iter()
             .filter_map(|read| read.journal_anchor)
             .min()
-            .and_then(|anchor| ReadJournal::since(&root, session, anchor, journal_deadline));
+            .and_then(|anchor| ReadJournal::since(&root, session, anchor, journal_deadline()));
         let mut updates = Vec::new();
         let mut slots = MAX_NOTICE_LINES - notices.len();
         // All slices from a single read are consecutive and share an anchor.
         // Keep at most one additional journal and its decoded blobs in memory.
         let mut cached: Option<(Subdirectory, Option<ReadJournal>)> = None;
         for read in entries {
-            if Instant::now() >= deadline || slots == 0 {
+            if Instant::now() >= budget.deadline || slots == 0 {
                 break;
             }
             if let Some(subdir) = &read.cwd_journal
@@ -292,8 +322,11 @@ pub(super) fn collect_changes(
             {
                 cached = Some((
                     subdir.clone(),
-                    subdir.journal(&root, session, journal_deadline),
+                    subdir.journal(&root, session, journal_deadline()),
                 ));
+                if Instant::now() >= budget.deadline {
+                    break;
+                }
             }
             let local = cached.as_ref().and_then(|(_, journal)| journal.as_ref());
             if let Some(update) = change(&root, &read, journal.as_ref(), local) {
@@ -306,7 +339,8 @@ pub(super) fn collect_changes(
         if updates.is_empty() {
             continue;
         }
-        let Some(_guard) = lock_notice_queue(dir).ok() else {
+        let scope = scoped_notice_hash(&root, Some(session));
+        let Some(_guard) = lock_notice_queue(dir, &scope).ok() else {
             continue;
         };
         let mut current = load(&file);
@@ -353,8 +387,60 @@ mod tests {
 
     fn notices(dir: &Path, root: &Path, session: &str) -> Vec<String> {
         let mut lines = Vec::new();
-        collect_changes(dir, &[root.to_owned()], session, &mut lines);
+        // Exercise the evidence chain independently of scheduler and filesystem latency.
+        let budget = CheckBudget {
+            deadline: Instant::now() + Duration::from_secs(30),
+            per_journal: Duration::from_secs(10),
+        };
+        collect_changes_with_budget(dir, &[root.to_owned()], session, &mut lines, budget);
         lines
+    }
+
+    #[test]
+    fn journal_windows_restart_and_preserve_the_disk_reserve() {
+        let start = Instant::now();
+        let budget = CheckBudget::starting_at(start);
+        let workspace_end = budget.journal_deadline(start);
+        let cwd_end = budget.journal_deadline(workspace_end);
+        assert_eq!(workspace_end - start, budget.per_journal);
+        assert_eq!(cwd_end - workspace_end, budget.per_journal);
+        let cutoff = budget.journal_deadline(cwd_end);
+        assert_eq!(budget.deadline - cutoff, Duration::from_millis(40));
+        assert_eq!(budget.journal_deadline(cutoff), cutoff);
+    }
+
+    #[tokio::test]
+    async fn expired_check_defers_the_watch_and_expired_journal_falls_back_to_disk() {
+        if !crate::isolated_plugin_data::in_child() {
+            return;
+        }
+        let sandbox = HookSandbox::new("read-timeout");
+        let root = &sandbox.0;
+        let state = resolve_safe_hook_state_dir(Some(root), None).expect("private state");
+        let path = root.join("file.txt");
+        fs::write(&path, "before").expect("seed");
+        watch(root, "alpha").await;
+        let before = agyrs_edits::capture_external_before_blob(root, Some("alpha"), &path)
+            .expect("before snapshot");
+        fs::write(&path, "after").expect("edit");
+        agyrs_edits::commit_external_after_snapshot(root, Some("alpha"), &path, before)
+            .expect("completed edit");
+        let file = state_path(&state, root, "alpha");
+        let mut lines = Vec::new();
+        let collect = |total, lines: &mut Vec<String>| {
+            let budget = CheckBudget {
+                deadline: Instant::now() + total,
+                per_journal: Duration::ZERO,
+            };
+            collect_changes_with_budget(&state, std::slice::from_ref(root), "alpha", lines, budget);
+        };
+        collect(Duration::ZERO, &mut lines);
+        assert!(lines.is_empty());
+        assert_eq!(load(&file)[0].rev, content_rev("before"));
+        collect(Duration::from_secs(10), &mut lines);
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].ends_with("file.txt"));
+        assert!(load(&file).is_empty());
     }
 
     async fn watch(root: &Path, session: &str) {
