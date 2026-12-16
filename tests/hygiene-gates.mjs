@@ -368,19 +368,28 @@ test("plugin sync isolates Antigravity discovery and counts only confirmed reloa
     $preview = $true
     $code = 0
     $json = '{"matched":1,"results":[{"ok":true,"reload_pending":true}]}'
-    Show-AntigravityReload 'stub' $configured -StatusOnly
+    Invoke-PluginReload 'stub' $configured -StatusOnly
     $preview = $false
     $code = 1
     $json = '{"matched":4,"results":[{"ok":true,"status":"reloaded"},{"ok":true,"status":"unchanged"},{"ok":true,"status":"deferred"},{"ok":false,"status":"failed"}]}'
-    Show-AntigravityReload 'stub' $configured -ExpectedSha 'fixture'
+    Invoke-PluginReload 'stub' $configured -ExpectedSha 'fixture'
     $json = 'bad json'
-    Show-AntigravityReload 'stub' $configured -ExpectedSha 'fixture'
+    Invoke-PluginReload 'stub' $configured -ExpectedSha 'fixture'
+    function Invoke-PluginEngine($Image, $Arguments, $HostProfile, $ServerEnv) {
+        if ($HostProfile -cne 'codex' -or $ServerEnv.AGYRS_IPC_DIR -ne 'custom ipc' -or
+            ($Arguments -join ' ') -cne 'reload --codex-version managed --json --expected-sha256 verified') {
+            throw 'wrong target'
+        }
+        [pscustomobject]@{ ExitCode=0; Stdout='{"matched":1,"results":[{"ok":true,"status":"reloaded"}]}' }
+    }
+    Invoke-PluginReload 'stub' ([pscustomobject]@{AGYRS_IPC_DIR='custom ipc'}) -ExpectedSha verified -CodexVersion managed
     if (Test-Path -LiteralPath $target) { throw 'dry run created a plugin' }
   `], { cwd: REPO_ROOT, encoding: "utf8", env, timeout: 15_000 });
   assert.equal(run.status, 0, run.stderr);
   assert.match(run.stdout, /Reload status only: pending 1, failed 0/);
   assert.match(run.stdout, /active sessions: at least 3 \(matched 4/);
   assert.match(run.stdout, /switched 1, unchanged 1, deferred 1, failed 1/);
+  assert.match(run.stdout, /Codex reload: switched 1, unchanged 0, deferred 0, failed 0/);
   assert.match(run.stdout, /Hot-reload reported failures/);
   assert.match(run.stdout, /reload state unknown/);
   assert.doesNotMatch(run.stdout, /completed cleanly|wrong target|incorrect status/);
@@ -1208,13 +1217,22 @@ test("CODEX_MANIFEST_LOCKSTEP, HOST_EAGER_LOCKSTEP, and HOST_SKILLS_LOCKSTEP cat
     []
   );
 
+  const optIn = JSON.parse(realBundle.mcpJson);
+  optIn.mcpServers.agyrs.args = ["mcp", "--ipc", "--hot-reload", "--tools", "__TOOLS__"];
+  const checkOptIn = () => checkCodexAndHostProfilesLockstep(
+    ssot, { ...realBundle, mcpJson: JSON.stringify(optIn) }, profiles, realBudget, realSyncCodex, skills, realAgyBundle
+  );
+  assert.deepEqual(checkOptIn(), []);
+  optIn.mcpServers.agyrs.args[2] = "--hot-reload-worker";
+  assert.ok(checkOptIn().some(i => i.location.includes("mcp.json args")));
+
   // Reject a wrapper, lost overrides, missing timeouts and misrouted hook events independently.
   const badMcp = JSON.parse(realBundle.mcpJson);
   const server = badMcp.mcpServers.agyrs;
   server.env.AGYRS_SHELL_SCRUB_ENV = "0";
   server.command = "cmd.exe";
   server.args = ["/c", "bin\\start-mcp.cmd"];
-  server.env_vars = server.env_vars.filter(key => key !== "AGYRS_IPC_DIR");
+  server.env_vars = server.env_vars.filter(key => !["AGYRS_IPC_DIR", "AGYRS_HOT_RELOAD", "CODEX_HOME"].includes(key));
   delete server.startup_timeout_sec;
   server.tool_timeout_sec = 30;
   const badHooks = JSON.parse(realBundle.hooksJson);
@@ -1230,7 +1248,7 @@ test("CODEX_MANIFEST_LOCKSTEP, HOST_EAGER_LOCKSTEP, and HOST_SKILLS_LOCKSTEP cat
     realAgyBundle
   );
   for (const field of ["AGYRS_SHELL_SCRUB_ENV", "mcp.json command", "mcp.json args", "AGYRS_IPC_DIR",
-    "startup_timeout_sec", "tool_timeout_sec", "hooks.json PreToolUse", "hooks.json PostToolUse"]) {
+    "AGYRS_HOT_RELOAD", "CODEX_HOME", "startup_timeout_sec", "tool_timeout_sec", "hooks.json PreToolUse", "hooks.json PostToolUse"]) {
     assert.ok(manifestIssues.some(i => i.rule === "CODEX_MANIFEST_LOCKSTEP" && i.location.includes(field)),
       JSON.stringify(manifestIssues));
   }

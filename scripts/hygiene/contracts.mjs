@@ -541,9 +541,10 @@ export function checkCodexAndHostProfilesLockstep(
   const mcpJson = parseJson("codex/mcp.json", codexBundle.mcpJson);
   if (mcpJson) {
     const srv = mcpJson?.mcpServers?.agyrs ?? {};
+    const reload = srv.args?.[2] === "--hot-reload" ? ["--hot-reload"] : [];
     for (const [key, expected] of [
       ["command", "./bin/agyrs.exe"],
-      ["args", ["mcp", "--ipc", "--tools", "__TOOLS__"]],
+      ["args", ["mcp", "--ipc", ...reload, "--tools", "__TOOLS__"]],
       ["cwd", "."],
       ["startup_timeout_sec", 30],
       ["tool_timeout_sec", 180],
@@ -556,7 +557,9 @@ export function checkCodexAndHostProfilesLockstep(
         });
       }
     }
-    for (const key of ["LOCALAPPDATA", "CODEX_THREAD_ID", "AGYRS_SESSION_ID", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA",
+    for (const key of ["LOCALAPPDATA", "CODEX_HOME", "USERPROFILE", "CODEX_THREAD_ID", "AGYRS_SESSION_ID", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA",
+      "AGYRS_HOT_RELOAD", "AGYRS_INDEX_SHARED", "AGYRS_INDEX_USN", "AGYRS_INDEX_DISK_CACHE", "AGYRS_WORKSPACE_BROKER",
+      "AGYRS_LSP_DISABLE", "AGYRS_NATIVE_SCAN", "AGYRS_NATIVE_WATCH",
       "AGYRS_MAX_INLINE_BYTES", "AGYRS_OUTPUT_DEDUP", "AGYRS_READ_EXPAND"]) {
       if (!Array.isArray(srv.env_vars) || !srv.env_vars.includes(key)) {
         issues.push({

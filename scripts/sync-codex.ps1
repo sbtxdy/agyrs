@@ -257,7 +257,9 @@ function Read-CodexCandidate {
     }
     $mcp = [IO.File]::ReadAllText((Join-Path $RepoRoot 'codex\mcp.json')).Replace('__TOOLS__', $tools)
     $server = ($mcp | ConvertFrom-Json).mcpServers.agyrs
-    if ($server.command -cne './bin/agyrs.exe' -or ($server.args -join ' ') -cne "mcp --ipc --tools $tools" -or
+    $allowedArgs = @("mcp --ipc --tools $tools", "mcp --ipc --hot-reload --tools $tools")
+    if ($server.command -cne './bin/agyrs.exe' -or ($server.args -join ' ') -cnotin $allowedArgs -or
+        $server.env_vars -cnotcontains 'AGYRS_HOT_RELOAD' -or $server.env_vars -cnotcontains 'CODEX_HOME' -or
         $server.startup_timeout_sec -ne 30 -or $server.tool_timeout_sec -ne 180 -or $server.env.AGYRS_HOST_PROFILE -cne 'codex') {
         throw 'Unexpected Codex MCP launch configuration in codex/mcp.json.'
     }
@@ -411,16 +413,23 @@ function Sync-CodexMarketplace {
         return
     }
     $managed = @($files.Keys | Where-Object { $_ -ne $market }) + @($generated.Keys)
-    if (-not $Verify) {
+    $install = @{ Package = $package; PackageVersion = $packageVersion; ManagedFiles = $managed }
+    if ($Verify) {
+        Test-CodexInstall @install
+        return
+    }
+    if ($script:CodexRegistered -and (Test-CodexInstall @install -Probe)) {
+        Write-Host 'Codex cache matches. Skipping reinstall.'
+    } else {
         if (-not $script:CodexRegistered) {
             codex plugin marketplace add $CodexDir
             if ($LASTEXITCODE -ne 0) { throw "Codex marketplace registration failed." }
-        } elseif (Test-CodexInstall -Package $package -PackageVersion $packageVersion -ManagedFiles $managed -Probe) {
-            Write-Host 'Codex cache matches. Skipping reinstall.'
-            return
         }
         codex plugin add agyrs@agyrs-local
         if ($LASTEXITCODE -ne 0) { throw "Codex plugin installation failed." }
+        Test-CodexInstall @install
     }
-    Test-CodexInstall -Package $package -PackageVersion $packageVersion -ManagedFiles $managed
+    # Retry a deferred or missed handoff even when the verified package was already installed.
+    $reloadEnv = [pscustomobject]@{ AGYRS_IPC_DIR = $env:AGYRS_IPC_DIR }
+    Invoke-PluginReload $engine $reloadEnv -CodexVersion $packageVersion -ExpectedSha $hashes[$engine]
 }

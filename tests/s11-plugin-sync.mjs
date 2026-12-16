@@ -38,6 +38,7 @@ function runSyncScript({
   skipShell = false,
   skipChecks = true,
   skipRules = false,
+  noReload = false,
   dryRun = false,
   verify = false,
   forceTemplates = false,
@@ -82,6 +83,7 @@ function runSyncScript({
   if (skipShell) args.push("-SkipShell");
   if (skipChecks) args.push("-SkipChecks");
   if (skipRules) args.push("-SkipRules");
+  if (noReload) args.push("-NoReload");
   if (dryRun) args.push("-DryRun");
   if (verify) args.push("-Verify");
   if (forceTemplates) args.push("-ForceTemplates");
@@ -459,6 +461,7 @@ export async function s11PluginPackagingAndSync({
     assert.equal(fs.existsSync(codexHome), false);
     const synced = runSync({ ...defaults, toolLoading: "eager" });
     assert.match(synced, /Codex installation consistency: passed/);
+    assert.match(synced, /Codex reload: switched 0, unchanged 0, deferred 0, failed 0/);
     assert.match(synced, /Codex plugin enabled: true/);
     assert.match(synced, /Codex hook trust drift: unknown/);
     assert.match(synced, /Codex hook trigger: unverified/);
@@ -466,9 +469,14 @@ export async function s11PluginPackagingAndSync({
     assert.doesNotMatch(synced, /Plugin sync completed cleanly/);
     assert.match(synced, /agyrs install verify PASSED/);
     rejectSetting({ hostTarget: "Codex", verify: true }, "AGYRS_OUTPUT_DEDUP");
-    assert.match(runSync({ ...defaults, hostTarget: "Codex" }, {
+    const repeatSync = runSync({ ...defaults, hostTarget: "Codex" }, {
       AGYRS_OUTPUT_PROFILE: "invalid-parent", AGYRS_OUTPUT_DEDUP: "0", AGYRS_READ_EXPAND: "0", AGYRS_MAX_INLINE_BYTES: "4096",
-    }), /Skipping reinstall/);
+    });
+    assert.match(repeatSync, /Skipping reinstall/);
+    assert.match(repeatSync, /Codex reload: switched 0, unchanged 0, deferred 0, failed 0/);
+    const skipped = runSync({ ...defaults, hostTarget: "Codex", noReload: true });
+    assert.match(skipped, /Codex active sessions: unknown .*skipped with -NoReload/);
+    assert.doesNotMatch(skipped, /Codex reload:/);
     const mismatch = path.join(baseTmp, "different engine");
     fs.mkdirSync(path.join(mismatch, "bin"), { recursive: true });
     fs.writeFileSync(path.join(mismatch, "bin", binName), "old engine");
@@ -502,6 +510,7 @@ export async function s11PluginPackagingAndSync({
     }, { CODEX_THREAD_ID: thread, AGYRS_SESSION_ID: "parent-thread" });
     const receipt = verifyReceipt();
     assert.match(receipt, /Codex hook trust drift: unknown .*4 saved records/);
+    assert.doesNotMatch(receipt, /Codex reload:|Codex active sessions:/);
     assert.match(receipt, /Codex hook trigger: observed .*t001.*version unverified/);
     assert.match(receipt, /Codex transaction ownership: matched .*t001/);
     const subdir = path.join(baseTmp, "sub project", "src");
@@ -551,8 +560,9 @@ export async function s11PluginPackagingAndSync({
     assert.equal(codexServer.cwd, ".");
     assert.equal(codexServer.startup_timeout_sec, 30);
     assert.equal(codexServer.tool_timeout_sec, 180);
-    const codexTools = codexServer.args[3];
-    assert.deepEqual(codexServer.args, ["mcp", "--ipc", "--tools", codexTools]);
+    const codexTools = codexServer.args.at(-1);
+    const reloadArgs = codexServer.args.includes("--hot-reload") ? ["--hot-reload"] : [];
+    assert.deepEqual(codexServer.args, ["mcp", "--ipc", ...reloadArgs, "--tools", codexTools]);
     assert.equal(new Set(codexTools.split(",")).size, 19);
     assert.ok(codexTools.split(",").includes("job_wait"));
     assert.equal(fs.existsSync(path.join(codexPackage, "hooks", "codex_hook.py")), false);
@@ -570,7 +580,9 @@ export async function s11PluginPackagingAndSync({
     assert.doesNotMatch(codexEditSkill, /Antigravity|`run_command`|`manage_task`|`edit_file`|`write_file`|-ScrubEnv|-ShellTools/);
     assert.equal(codexServer.env.AGYRS_HOST_PROFILE, "codex");
     assert.equal(codexServer.env.AGYRS_OUTPUT_PROFILE, "adaptive");
-    for (const key of ["AGYRS_MAX_INLINE_BYTES", "AGYRS_OUTPUT_DEDUP", "AGYRS_READ_EXPAND"]) {
+    for (const key of ["AGYRS_MAX_INLINE_BYTES", "AGYRS_OUTPUT_DEDUP", "AGYRS_READ_EXPAND",
+      "AGYRS_HOT_RELOAD", "CODEX_HOME", "AGYRS_WORKSPACE_BROKER", "AGYRS_LSP_DISABLE",
+      "AGYRS_INDEX_SHARED", "AGYRS_INDEX_USN", "AGYRS_NATIVE_SCAN", "AGYRS_NATIVE_WATCH"]) {
       assert.ok(codexServer.env_vars.includes(key), key);
     }
     assert.equal(codexServer.env.AGYRS_SHELL_SCRUB_ENV, "1");
@@ -625,7 +637,25 @@ export async function s11PluginPackagingAndSync({
     const customizedCodexHooks = readJsonNoBom(codexHooksPath).parsed;
     customizedCodexHooks.customSetting = true;
     fs.writeFileSync(codexHooksPath, JSON.stringify(customizedCodexHooks), "utf8");
-    runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex" });
+    // A hooks-only package revision has the same image SHA. The live proxy must
+    // still move to the new version, then recognize that version on a retry.
+    const proxyEnv = { ...isolatedEnv, ...codexServer.env, AGYRS_HOT_RELOAD: "1" };
+    const proxy = await spawnLockedMcpProcess(path.join(cache, "bin", binName), codexServer.args, proxyEnv);
+    try {
+      proxy.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
+      const syncCodex = () => runSync({ ...defaults, hostTarget: "Codex" });
+      assert.match(syncCodex(), /Codex reload: switched 1, unchanged 0, deferred 0, failed 0/);
+      const nextVersion = fs.readFileSync(path.join(codexHome, "version"), "utf8");
+      assert.notEqual(nextVersion, installedVersion);
+      const status = JSON.parse(execFileSync(path.join(cache, "bin", binName),
+        ["reload", "--status", "--plugin-dir", path.join(path.dirname(cache), nextVersion), "--json"],
+        { env: proxyEnv, encoding: "utf8", timeout: 15_000 }));
+      assert.equal(status.matched, 1);
+      assert.equal(status.codex_version, nextVersion);
+      assert.match(syncCodex(), /Codex reload: switched 0, unchanged 1, deferred 0, failed 0/);
+    } finally {
+      await stopChild(proxy);
+    }
     assert.equal(readJsonNoBom(codexHooksPath).parsed.customSetting, true);
     runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex", verify: true });
     runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex", forceTemplates: true });

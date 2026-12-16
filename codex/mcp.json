@@ -5,7 +5,13 @@
       "args": ["mcp", "--ipc", "--tools", "__TOOLS__"],
       "startup_timeout_sec": 30,
       "tool_timeout_sec": 180,
-      "env_vars": ["LOCALAPPDATA", "CODEX_THREAD_ID", "AGYRS_SESSION_ID", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA", "AGYRS_MAX_INLINE_BYTES", "AGYRS_OUTPUT_DEDUP", "AGYRS_READ_EXPAND"],
+      "env_vars": [
+        "LOCALAPPDATA", "CODEX_HOME", "USERPROFILE", "CODEX_THREAD_ID",
+        "AGYRS_SESSION_ID", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA", "AGYRS_HOT_RELOAD",
+        "AGYRS_MAX_INLINE_BYTES", "AGYRS_OUTPUT_DEDUP", "AGYRS_READ_EXPAND",
+        "AGYRS_INDEX_SHARED", "AGYRS_INDEX_USN", "AGYRS_INDEX_DISK_CACHE",
+        "AGYRS_WORKSPACE_BROKER", "AGYRS_LSP_DISABLE", "AGYRS_NATIVE_SCAN", "AGYRS_NATIVE_WATCH"
+      ],
       "env": {
         "AGYRS_HOST_PROFILE": "codex",
         "AGYRS_OUTPUT_PROFILE": "adaptive",

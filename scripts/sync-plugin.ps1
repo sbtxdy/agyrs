@@ -5,6 +5,7 @@
     Hot-swap bin/agyrs.exe, render mcp_config.json and hooks.json, and sync skills and routing rules.
     -HostTarget selects a single host. -InstallCodex:$false limits Codex to the marketplace.
     -SkipShell selects Antigravity code-only. -Verify checks existing installs without writing.
+    -NoReload skips signaling active supervisors on both hosts. Codex requires opt-in at startup.
     -ToolLoading lazy removes per-tool eager settings; -ToolLoading eager enables preloading.
 #>
 [CmdletBinding()]
@@ -248,13 +249,18 @@ function Read-ToolManifest {
     return $catalog
 }
 
-function Show-AntigravityReload {
-    param([string]$Image, $ServerEnv, [string]$ExpectedSha, [switch]$StatusOnly)
+function Invoke-PluginReload {
+    param([string]$Image, $ServerEnv, [string]$ExpectedSha, [switch]$StatusOnly, [string]$CodexVersion)
+    $hostName = if ($CodexVersion) { 'Codex' } else { 'Antigravity' }
     if ($NoReload) {
-        Write-Host 'Antigravity active sessions: unknown (skipped with -NoReload).'
+        Write-Host "$hostName active sessions: unknown (skipped with -NoReload)."
         return
     }
-    $reloadArgs = @('reload', '--plugin-dir', $PluginDir, '--json')
+    $reloadArgs = if ($CodexVersion) {
+        @('reload', '--codex-version', $CodexVersion, '--json')
+    } else {
+        @('reload', '--plugin-dir', $PluginDir, '--json')
+    }
     if ($StatusOnly) {
         $reloadArgs += '--status'
     } else {
@@ -262,7 +268,7 @@ function Show-AntigravityReload {
         $reloadArgs += @('--expected-sha256', $ExpectedSha)
     }
     try {
-        $reply = Invoke-PluginEngine $Image $reloadArgs 'antigravity' $ServerEnv
+        $reply = Invoke-PluginEngine $Image $reloadArgs $hostName.ToLowerInvariant() $ServerEnv
         $report = $reply.Stdout | ConvertFrom-Json
         $results = $report.results
         if ($results -isnot [array] -or $report.matched -ne $results.Count) {
@@ -271,7 +277,7 @@ function Show-AntigravityReload {
         $confirmed = @($results | Where-Object { (Get-ConfigField $_ ok) -is [bool] -and $_.ok })
         $failed = $results.Count - $confirmed.Count
         $active = if ($failed) { "at least $($confirmed.Count)" } else { $confirmed.Count }
-        Write-Host "Antigravity active sessions: $active (matched $($results.Count) hot-reload supervisors)."
+        Write-Host "$hostName active sessions: $active (matched $($results.Count) hot-reload supervisors)."
         if ($StatusOnly) {
             $pending = @($confirmed | Where-Object { (Get-ConfigField $_ reload_pending) -eq $true }).Count
             Write-Host "[DryRun] Reload status only: pending $pending, failed $failed."
@@ -280,7 +286,7 @@ function Show-AntigravityReload {
             $unchanged = @($confirmed | Where-Object status -eq 'unchanged').Count
             $deferred = @($confirmed | Where-Object status -eq 'deferred').Count
             $failed = $results.Count - $switched - $unchanged - $deferred
-            Write-Host "Antigravity reload: switched $switched, unchanged $unchanged, deferred $deferred, failed $failed."
+            Write-Host "$hostName reload: switched $switched, unchanged $unchanged, deferred $deferred, failed $failed."
             if ($deferred) { Write-Host '    Deferred workers will swap automatically when idle.' -ForegroundColor Yellow }
             $reset = @($results | Where-Object { (Get-ConfigField $_ checkpoints_reset) -eq $true }).Count
             if ($reset -or (Get-ConfigField $report checkpoints_reset) -eq $true) {
@@ -288,10 +294,10 @@ function Show-AntigravityReload {
             }
         }
         if ($failed -or $reply.ExitCode -ne 0 -or (Get-ConfigField $report ok) -eq $false) {
-            Write-Warning "Hot-reload reported failures (exit=$($reply.ExitCode)). Check the host before retrying."
+            Write-Warning "$hostName Hot-reload reported failures (exit=$($reply.ExitCode)). Check the host before retrying."
         }
     } catch {
-        Write-Warning "Antigravity active sessions and reload state unknown: $($_.Exception.Message)"
+        Write-Warning "$hostName active sessions and reload state unknown: $($_.Exception.Message)"
     }
 }
 
@@ -1386,11 +1392,11 @@ try {
                 Write-Warning '[DryRun] Antigravity disk version unknown.'
             }
             $statusImage = if ($BinaryPath) { $BinaryPath } else { $TargetExe }
-            Show-AntigravityReload $statusImage $serverEnv -StatusOnly
+            Invoke-PluginReload $statusImage $serverEnv -StatusOnly
         } else {
             Write-Host '[DryRun] Antigravity disk version: missing.'
             if (Test-Path -LiteralPath $ReleaseExe -PathType Leaf) {
-                Show-AntigravityReload $ReleaseExe $serverEnv -StatusOnly
+                Invoke-PluginReload $ReleaseExe $serverEnv -StatusOnly
             } else {
                 Write-Host '[DryRun] Antigravity active sessions: unknown (no engine available for --status).'
             }
@@ -1607,7 +1613,7 @@ try {
     Write-Utf8NoBom -Path $TargetInstallManifest -Content $manifestJson
     Write-Host "==> Wrote install manifest -> $TargetInstallManifest (bundle=$($bundleFp.bundle_sha256.Substring(0, 12)))" -ForegroundColor Cyan
 
-    Show-AntigravityReload $TargetExe $serverEnv -ExpectedSha $binariesMap.agyrs.sha256
+    Invoke-PluginReload $TargetExe $serverEnv -ExpectedSha $binariesMap.agyrs.sha256
 
     if ($HostTarget -eq "All") {
         Sync-CodexMarketplace -Candidate $codexCandidate
