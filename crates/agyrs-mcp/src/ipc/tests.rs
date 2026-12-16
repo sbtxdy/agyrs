@@ -2160,8 +2160,12 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
         ..agyrs_core::ToolOutput::ok("written")
     };
     let args = json!({"edits": [{"path": "src/lib.rs", "create": "updated"}]});
-    crate::lsp_rename::notify_after_apply(&root, &args, &applied, false, None).await;
-    crate::lsp_rename::notify_after_apply(&root, &args, &applied, true, None).await;
+    let peer_call = || crate::protocol::ToolCallOverrides {
+        notify_peer: true,
+        ..Default::default()
+    };
+    crate::lsp_rename::notify_after_apply(&root, &args, &applied, Default::default()).await;
+    crate::lsp_rename::notify_after_apply(&root, &args, &applied, peer_call()).await;
     // Replaying a cached preview must invalidate the same peer as an explicit edit.
     let tool = crate::tools::register_tools_with_mode(None, false, None)
         .into_iter()
@@ -2171,10 +2175,7 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
         (tool.handler)(
             payload.as_object().unwrap().clone(),
             Some(root.clone()),
-            crate::protocol::ToolCallOverrides {
-                notify_peer: true,
-                ..Default::default()
-            },
+            peer_call(),
         )
     };
     let preview = apply(json!({"dry_run":true,"session_id":"peer-replay",
@@ -2190,7 +2191,7 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
         structured_content: Some(json!({"changed_paths": [root.join("before.rs")]})),
         ..agyrs_core::ToolOutput::ok("rolled back")
     };
-    crate::lsp_rename::notify_after_checkpoint(&mut rollback, &root, true, None).await;
+    crate::lsp_rename::notify_after_checkpoint(&mut rollback, &root, peer_call()).await;
     assert!(rollback.structured_content.is_none());
     stop.cancel();
     local_stop.cancel();

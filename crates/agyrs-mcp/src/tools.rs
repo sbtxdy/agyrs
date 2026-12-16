@@ -160,14 +160,11 @@ async fn dispatch_tool(
         "apply_edits" => {
             // The resident cache fills in omitted edits before the write. Notify from that same request.
             let mut args = args;
-            let cancel = ctx.call.cancel.clone();
-            let notify_peer = ctx.call.notify_peer;
             let out = ctx
                 .edits
-                .apply(&mut args, &cwd, cfg, ctx.analyzer, ctx.call)
+                .apply(&mut args, &cwd, cfg, ctx.analyzer, ctx.call.clone())
                 .await;
-            crate::lsp_rename::notify_after_apply(&cwd, &args, &out, notify_peer, cancel.as_ref())
-                .await;
+            crate::lsp_rename::notify_after_apply(&cwd, &args, &out, ctx.call).await;
             out
         }
         "rename_symbol" => {
@@ -186,16 +183,11 @@ async fn dispatch_tool(
             crate::changes::run_changes(args, &cwd, cfg, ctx.call, ctx.include_verification).await
         }
         "checkpoint" => {
-            let cancel = ctx.call.cancel.clone();
-            let notify_peer = ctx.call.notify_peer;
-            let mut out = ctx.edits.checkpoint(args, &cwd, cfg, ctx.call).await;
-            crate::lsp_rename::notify_after_checkpoint(
-                &mut out,
-                &cwd,
-                notify_peer,
-                cancel.as_ref(),
-            )
-            .await;
+            let mut out = ctx
+                .edits
+                .checkpoint(args, &cwd, cfg, ctx.call.clone())
+                .await;
+            crate::lsp_rename::notify_after_checkpoint(&mut out, &cwd, ctx.call).await;
             out
         }
         "read_slices" => crate::hooks::read_slices(args, &cwd, cfg, ctx.call).await,

@@ -505,14 +505,7 @@ async fn run_rename_symbol_inner(
         .apply_request_with_cancel(req, cwd, cfg, analyzer, &call)
         .await;
     if !dry_run && output_mutated_disk(&out) {
-        notify_after_write(
-            &changed_paths,
-            created,
-            cwd,
-            call.notify_peer,
-            call.cancel.as_ref(),
-        )
-        .await;
+        notify_after_write(&changed_paths, created, cwd, call).await;
         if notify_external {
             crate::ipc::client::notify_external_writes(cwd, &changed_paths).await;
         }
@@ -535,14 +528,19 @@ pub(crate) async fn notify_after_write(
     paths: &[PathBuf],
     created: Vec<PathBuf>,
     cwd: &Path,
-    notify_peer: bool,
-    cancel: Option<&tokio_util::sync::CancellationToken>,
+    call: ToolCallOverrides,
 ) {
     if paths.is_empty() {
         return;
     }
     let paths = paths.to_vec();
     let cwd = cwd.to_owned();
+    let ToolCallOverrides {
+        notify_peer,
+        client_workspace_roots,
+        cancel,
+        ..
+    } = call;
     let notify_broker = crate::ipc::broker::eligible(LspManager::global());
     let delivery = tokio::spawn(async move {
         let peer = async {
@@ -556,15 +554,23 @@ pub(crate) async fn notify_after_write(
             lsp.notify_paths_changed_with_creations(&paths, &created),
             async {
                 if notify_broker
-                    && let Err(reason) =
-                        crate::ipc::broker::invalidate(&cwd, &paths, &created).await
+                    && let Err(reason) = crate::ipc::broker::invalidate(
+                        &cwd,
+                        &client_workspace_roots,
+                        &paths,
+                        &created,
+                    )
+                    .await
                 {
                     eprintln!("agyrs: {reason}");
                 }
             }
         );
     });
-    if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
+    if cancel
+        .as_ref()
+        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+    {
         return;
     }
     let wait = tokio::time::timeout(std::time::Duration::from_secs(1), delivery);
@@ -583,8 +589,7 @@ pub(crate) async fn notify_after_apply(
     cwd: &Path,
     args: &Value,
     out: &ToolOutput,
-    notify_peer: bool,
-    cancel: Option<&tokio_util::sync::CancellationToken>,
+    call: ToolCallOverrides,
 ) {
     if args.get("dry_run").and_then(Value::as_bool) == Some(true) || !output_mutated_disk(out) {
         return;
@@ -611,14 +616,13 @@ pub(crate) async fn notify_after_apply(
             }
         }
     }
-    notify_after_write(&changed, created, cwd, notify_peer, cancel).await;
+    notify_after_write(&changed, created, cwd, call).await;
 }
 
 pub(crate) async fn notify_after_checkpoint(
     out: &mut ToolOutput,
     cwd: &Path,
-    notify_peer: bool,
-    cancel: Option<&tokio_util::sync::CancellationToken>,
+    call: ToolCallOverrides,
 ) {
     let Some(data) = out
         .structured_content
@@ -640,7 +644,7 @@ pub(crate) async fn notify_after_checkpoint(
         .filter_map(Value::as_str)
         .map(PathBuf::from)
         .collect();
-    notify_after_write(&paths, Vec::new(), cwd, notify_peer, cancel).await;
+    notify_after_write(&paths, Vec::new(), cwd, call).await;
 }
 
 #[cfg(test)]

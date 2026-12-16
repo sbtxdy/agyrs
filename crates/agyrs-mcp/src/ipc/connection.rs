@@ -180,7 +180,11 @@ async fn dispatch_call_frame(
     }
 }
 
-async fn invalidate_paths_frame(frame: &Map<String, Value>, shutdown: &CancellationToken) -> Value {
+async fn invalidate_paths_frame(
+    frame: &Map<String, Value>,
+    declared: Vec<PathBuf>,
+    shutdown: &CancellationToken,
+) -> Value {
     let Some(cwd) = frame
         .get("cwd")
         .and_then(Value::as_str)
@@ -217,7 +221,7 @@ async fn invalidate_paths_frame(frame: &Map<String, Value>, shutdown: &Cancellat
         move |paths| async move {
             let (local, shared) = tokio::join!(
                 agyrs_lsp::LspManager::global().flush_paths_changed(&paths, &[]),
-                super::broker::invalidate(&workspace, &paths, &[]),
+                super::broker::invalidate(&workspace, &declared, &paths, &[]),
             );
             local.map_err(|_| "LSP invalidation failed")?;
             shared
@@ -443,7 +447,10 @@ pub(crate) async fn handle_ipc_connection_with_session_hook<S>(
     if op == Some(super::INVALIDATE_PATHS_OP) {
         let response = match validate_version_and_token(first_obj, &token) {
             Err(err) => err,
-            Ok(()) => invalidate_paths_frame(first_obj, &shutdown).await,
+            Ok(()) => {
+                let declared = roots_rx.borrow().clone();
+                invalidate_paths_frame(first_obj, declared, &shutdown).await
+            }
         };
         let _ = write_ndjson_value(&mut write_half, &response).await;
         return;

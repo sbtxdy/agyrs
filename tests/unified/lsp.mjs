@@ -183,6 +183,9 @@ async function checkBroker(t, hotReload) {
   const mock = writeMockServer(state, events)
   writeFileSync(join(dir, 'tsconfig.json'), '{}')
   writeFileSync(join(dir, 'a.ts'), 'export function firstName() { return 1 }\n')
+  const nested = join(dir, 'src')
+  mkdirSync(nested)
+  writeFileSync(join(nested, 'a.ts'), 'export function secondName() { return 1 }\n')
   async function open(profile, extra = {}) {
     const client = new NativeStdioMcpClient({ name: profile, version: '1' })
     clients.push(client)
@@ -223,11 +226,15 @@ async function checkBroker(t, hotReload) {
   }
   // Neither the status probe nor the first write should require prior warmup here.
   assert.ok((await status(peer)).includes('pid=Some(' + pid + ')'))
+  // The other host warmed the declared root. This host has no persistent
+  // client there, and the CLI's subdirectory has no broker of its own.
+  await checkBrokerIpcWrites(peer, peerProfile, nested, state, history, pid)
+  const before = history().length
   const edit = await call(peer, 'apply_edits', {
     cwd: dir, edits: [{ path: 'a.ts', target: 'firstName', replacement: 'secondName' }],
   })
   assert.equal(Boolean(edit.isError), false, text(edit))
-  await until(() => history().includes(pid + ' workspace/didChangeWatchedFiles'), 5000, 'missing broker invalidation')
+  await until(() => history().slice(before).includes(pid + ' workspace/didChangeWatchedFiles'), 5000, 'missing broker invalidation')
   assert.match(await warm(peer), /Ready/)
   await first.close()
   assert.match(await warm(peer), /Ready/)
@@ -239,8 +246,7 @@ async function checkBroker(t, hotReload) {
 }
 
 async function checkBrokerIpcWrites(peer, profile, dir, state, history, pid) {
-  // Only this remaining host can resolve the cached plan and notify its broker.
-  // A local CLI fallback or another host's cross-IPC delivery must not mask a miss.
+  // Only this host can resolve the cached plan. A local CLI fallback would mask a miss.
   const session = 'broker-ipc'
   const preview = await call(peer, 'apply_edits', {
     cwd: dir, session_id: session, dry_run: true,

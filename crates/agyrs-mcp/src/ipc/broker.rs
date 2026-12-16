@@ -14,7 +14,7 @@ use agyrs_win32::win32::BrokerPipe;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 pub use server::serve;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
@@ -280,42 +280,36 @@ pub(crate) async fn append_status(
 
 pub(crate) async fn invalidate(
     workspace: &Path,
+    declared: &[PathBuf],
     paths: &[PathBuf],
     created: &[PathBuf],
 ) -> Result<(), &'static str> {
     if !enabled() {
         return Ok(());
     }
-    // The first operation in this host can be a write while a peer owns the index.
-    let mut clients: Vec<_> = CLIENTS.lock().keys().cloned().collect();
-    let workspace = canonicalize_best_effort(workspace);
-    if !clients.contains(&workspace) {
-        clients.push(workspace);
-    }
+    // The first write may be from a subdirectory or span sibling roots while
+    // only a peer has a warm client. Never infer an undeclared ancestor.
+    let mut clients: HashSet<_> = CLIENTS.lock().keys().cloned().collect();
+    clients.insert(canonicalize_best_effort(workspace));
+    clients.extend(
+        declared
+            .iter()
+            .filter(|root| root.is_absolute())
+            .map(|root| canonicalize_best_effort(root)),
+    );
+    let canonical = |paths: &[PathBuf]| {
+        paths
+            .iter()
+            .map(|p| canonicalize_best_effort(p))
+            .collect::<Vec<_>>()
+    };
+    let paths = canonical(paths);
+    let created = canonical(created);
     let mut result = Ok(());
     for root in clients {
-        let mut matching = Vec::new();
-        for path in paths {
-            let path = canonicalize_best_effort(path);
-            if rel_posix_under(&root, &path).is_some() {
-                matching.push(path);
-            } else if rel_posix_under(&path, &root).is_some() {
-                matching.push(root.clone());
-            }
-        }
-        if matching.is_empty() {
+        let Some(frame) = invalidation_frame(root, &paths, &created) else {
             continue;
-        }
-        let created = created
-            .iter()
-            .map(|path| canonicalize_best_effort(path))
-            .filter(|path| matching.contains(path))
-            .collect();
-        let query = Query::InvalidatePaths {
-            paths: matching,
-            created,
         };
-        let frame = Frame { root, query };
         if !matches!(
             timeout(Duration::from_secs(3), invalidate_root(frame)).await,
             Ok(true)
@@ -324,6 +318,30 @@ pub(crate) async fn invalidate(
         }
     }
     result
+}
+
+fn invalidation_frame(root: PathBuf, paths: &[PathBuf], created: &[PathBuf]) -> Option<Frame> {
+    let mut matching = Vec::new();
+    for path in paths {
+        if rel_posix_under(&root, path).is_some() {
+            matching.push(path.clone());
+        } else if rel_posix_under(path, &root).is_some() {
+            matching.push(root.clone());
+        }
+    }
+    if matching.is_empty() {
+        return None;
+    }
+    let created = created
+        .iter()
+        .filter(|path| matching.contains(path))
+        .cloned()
+        .collect();
+    let query = Query::InvalidatePaths {
+        paths: matching,
+        created,
+    };
+    Some(Frame { root, query })
 }
 
 // Use a short connection so an in-flight query cannot delay the ACK. Retry a

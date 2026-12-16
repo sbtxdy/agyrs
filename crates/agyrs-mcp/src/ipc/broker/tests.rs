@@ -52,6 +52,28 @@ async fn only_ipc_write_entries_get_resident_invalidation_scope() {
     }
 }
 
+#[test]
+fn invalidation_frames_keep_each_declared_roots_changes_private() {
+    let first = PathBuf::from("C:/ws/first");
+    let second = PathBuf::from("C:/ws/second");
+    let paths = [first.join("src/a.ts"), second.join("b.ts")];
+    let created = &paths[1..];
+    for (root, changed, new) in [
+        (&first, &paths[..1], &paths[..0]),
+        (&second, &paths[1..], created),
+    ] {
+        let frame = invalidation_frame(root.clone(), &paths, created).expect("changed root");
+        assert_eq!(
+            json!(frame),
+            json!({
+                "root": root,
+                "query": {"InvalidatePaths": {"paths": changed, "created": new}}
+            })
+        );
+    }
+    assert!(invalidation_frame(PathBuf::from("C:/ws/other"), &paths, created).is_none());
+}
+
 #[tokio::test]
 async fn invalidation_retries_busy_listener_and_requires_an_ack() {
     let root = std::env::temp_dir().join(super::super::generate_session_token());
