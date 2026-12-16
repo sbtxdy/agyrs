@@ -734,7 +734,7 @@ fn save_repo_cache_with_gen(
     if !is_latest_save_generation(workspace_root, save_gen) {
         return SaveOutcome::Uncacheable;
     }
-    let _guard = if location.shared.is_some() {
+    let snapshot_dir = if location.shared.is_some() {
         let Ok(guard) = agyrs_win32::win32::ensure_snapshot_dir(cache_dir, true) else {
             return SaveOutcome::Retry;
         };
@@ -761,13 +761,15 @@ fn save_repo_cache_with_gen(
     };
     let salt = RandomState::new().hash_one((std::process::id(), SystemTime::now()));
     let tmp_path = cache_dir.join(format!(".tmp-{}-{salt:016x}.bin", std::process::id()));
-    let Ok(mut staged) = OpenOptions::new()
-        .create_new(true)
-        .read(location.shared.is_some())
-        .write(true)
-        .share_mode(FILE_SHARE_READ_WRITE)
-        .open(&tmp_path)
-    else {
+    let staged = match &snapshot_dir {
+        Some(dir) => dir.create_staged_file(&tmp_path),
+        None => OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .share_mode(FILE_SHARE_READ_WRITE)
+            .open(&tmp_path),
+    };
+    let Ok(mut staged) = staged else {
         return SaveOutcome::Retry;
     };
     let write_res = (|| -> std::io::Result<(LegacyCacheStats, Vec<LegacyCacheCandidate>)> {

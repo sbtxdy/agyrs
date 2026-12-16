@@ -197,7 +197,7 @@ fn to_raw_wide_null(path: &Path) -> io::Result<Vec<u16>> {
     Ok(wide)
 }
 
-fn to_win32_path_wide_null(path: &Path) -> io::Result<Vec<u16>> {
+pub(super) fn to_win32_path_wide_null(path: &Path) -> io::Result<Vec<u16>> {
     let wide = to_raw_wide_null(path)?;
     if is_verbatim_or_device_wide(&wide) {
         return Ok(wide);
