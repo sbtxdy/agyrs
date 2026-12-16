@@ -162,7 +162,12 @@ async function checkLocalClient(dir, mcpClient, fileA, fileB, lspEnv) {
   }
 }
 
-test('workspace broker shares one language server, invalidates writes and exits with its clients', options, async t => {
+test('workspace broker shares one language server, invalidates writes and exits with its clients', options,
+  t => checkBroker(t, false))
+test('workspace broker outlives a hot-reload supervisor while another host stays connected', options,
+  t => checkBroker(t, true))
+
+async function checkBroker(t, hotReload) {
   const dir = mkdtempSync(join(tmpdir(), 'agyrs-broker-ws-'))
   const state = mkdtempSync(join(tmpdir(), 'agyrs-broker-state-'))
   const clients = []
@@ -188,14 +193,15 @@ test('workspace broker shares one language server, invalidates writes and exits 
       env: buildIsolatedEnv(join(state, profile + '-' + clients.length), {
         LOCALAPPDATA: state,
         AGYRS_IPC_DIR: join(state, profile === 'codex' ? 'agyrs-codex' : 'agyrs', 'ipc'),
-        AGYRS_HOST_PROFILE: profile, AGYRS_WORKSPACE_BROKER: '1', AGYRS_NO_IPC: '0',
+        AGYRS_HOST_PROFILE: profile, AGYRS_WORKSPACE_BROKER: '1', AGYRS_NO_IPC: '0', AGYRS_HOT_RELOAD: '0',
         AGYRS_LSP_TS_BIN: mock, AGYRS_LSP_DISABLE: '0', AGYRS_LSP_IDLE_TIMEOUT_SECS: '30', ...extra,
       }),
     })
     return client
   }
-  const first = await open('codex')
-  const peer = await open('antigravity')
+  const first = hotReload ? await open('antigravity', { AGYRS_HOT_RELOAD: '1' }) : await open('codex')
+  const peerProfile = hotReload ? 'codex' : 'antigravity'
+  const peer = await open(peerProfile)
   const status = async client => text(await call(client, 'analyze', {
     cwd: dir, action: 'lsp_status', language: 'typescript',
   }))
@@ -227,6 +233,35 @@ test('workspace broker shares one language server, invalidates writes and exits 
   assert.match(await warm(peer), /Ready/)
   assert.equal(history().split(' initialize\n').length - 1, 1)
   assert.ok(pidAlive(pid))
+  await checkBrokerIpcWrites(peer, peerProfile, dir, state, history, pid)
   await peer.close()
   await until(() => !pidAlive(pid), 5000, 'broker leaked the shared language server')
-})
+}
+
+async function checkBrokerIpcWrites(peer, profile, dir, state, history, pid) {
+  // Only this remaining host can resolve the cached plan and notify its broker.
+  // A local CLI fallback or another host's cross-IPC delivery must not mask a miss.
+  const session = 'broker-ipc'
+  const preview = await call(peer, 'apply_edits', {
+    cwd: dir, session_id: session, dry_run: true,
+    edits: [{ path: 'a.ts', target: 'secondName', replacement: 'thirdName' }],
+  })
+  assert.equal(preview.structuredContent?.edits_cached, true, text(preview))
+  const notifications = () => history().split(pid + ' workspace/didChangeWatchedFiles\n').length - 1
+  const env = buildIsolatedEnv(join(state, 'cli'), {
+    LOCALAPPDATA: state, AGYRS_HOST_PROFILE: profile, AGYRS_NO_IPC: '0',
+    AGYRS_IPC_DIR: join(state, profile === 'codex' ? 'agyrs-codex' : 'agyrs', 'ipc'),
+  })
+  for (const [args, name] of [
+    [['apply', '--plan-id', preview.structuredContent.plan_id], /thirdName/],
+    [['checkpoint', 'rollback', 'last'], /secondName/],
+  ]) {
+    const before = notifications()
+    const result = spawnSync(executable, [...args, '--session-id', session], {
+      cwd: dir, env, input: '', encoding: 'utf8', windowsHide: true, timeout: 10_000,
+    })
+    assert.equal(result.status, 0, result.stderr || result.stdout)
+    assert.match(readFileSync(join(dir, 'a.ts'), 'utf8'), name)
+    await until(() => notifications() > before, 5000, 'missing IPC broker invalidation for ' + args[0])
+  }
+}

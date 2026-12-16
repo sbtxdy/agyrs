@@ -1,4 +1,5 @@
 //! One persistent connection per resident workspace, scoped to explicit stdio tool calls.
+//! IPC writes can invalidate an existing broker without launching one for CLI reads.
 //! A cancelled exchange drops its stream, so a late response cannot answer another call.
 pub(crate) mod index;
 mod server;
@@ -38,11 +39,30 @@ pub async fn resident_call<T>(call: impl Future<Output = T>) -> T {
     RESIDENT.scope((), call).await
 }
 
+pub(super) async fn ipc_call<T>(tool: &str, call: impl Future<Output = T>) -> T {
+    if crate::protocol::is_file_write_tool(tool) || tool == "checkpoint" {
+        resident_call(call).await
+    } else {
+        call.await
+    }
+}
+
 fn enabled() -> bool {
     agyrs_core::env_flags::env_var_is_truthy("AGYRS_WORKSPACE_BROKER")
         && !agyrs_lsp::is_lsp_disabled()
         && !super::ipc_disabled_by_env()
         && super::client::peer_invalidation_dir(None).is_some()
+}
+
+/// A worker must never publish a shared broker tied to the relay's lifetime.
+/// On a restricted host keep serving with a private index and language servers.
+pub fn configure_worker(command: &mut tokio::process::Command) {
+    if enabled()
+        && let Err(err) = agyrs_win32::win32::ServerJob::permit_supervised_brokers()
+    {
+        command.env_remove("AGYRS_WORKSPACE_BROKER");
+        eprintln!("agyrs: workspace broker unavailable in supervisor job: {err}");
+    }
 }
 
 pub(crate) fn eligible(manager: &LspManager) -> bool {
@@ -295,24 +315,28 @@ pub(crate) async fn invalidate(
             paths: matching,
             created,
         };
-        // Use a separate short connection, so an in-flight query cannot delay the ACK.
-        let pipe = match BrokerPipe::new(&root).and_then(|endpoint| endpoint.open()) {
-            Ok(pipe) => pipe,
-            // An expired broker has no derived state left to invalidate.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(_) => {
-                result = Err("Broker invalidation unconfirmed");
-                continue;
-            }
-        };
-        let connection = Arc::new(Mutex::new(Some(BufReader::new(pipe))));
         let frame = Frame { root, query };
         if !matches!(
-            timeout(Duration::from_secs(3), exchange(&connection, frame, false)).await,
-            Ok(Some(Value::Bool(true)))
+            timeout(Duration::from_secs(3), invalidate_root(frame)).await,
+            Ok(true)
         ) {
             result = Err("Broker invalidation unconfirmed");
         }
     }
     result
+}
+
+// Use a short connection so an in-flight query cannot delay the ACK. Retry a
+// busy listener within the same deadline, never start a broker or replay a write.
+async fn invalidate_root(frame: Frame) -> bool {
+    let pipe = match connect(&frame.root, false).await {
+        Ok(pipe) => pipe,
+        // An expired broker has no derived state left to invalidate.
+        Err(error) => return error.kind() == io::ErrorKind::NotFound,
+    };
+    let connection = Arc::new(Mutex::new(Some(BufReader::new(pipe))));
+    matches!(
+        exchange(&connection, frame, false).await,
+        Some(Value::Bool(true))
+    )
 }

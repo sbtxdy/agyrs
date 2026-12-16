@@ -149,23 +149,21 @@ async fn dispatch_call_frame(
         Vec::new()
     };
 
-    match server
-        .call_ipc(
-            tool_name,
-            args,
-            cwd,
-            ToolCallOverrides {
-                mcp_response: false,
-                inline_max_bytes: max_bytes,
-                call_timeout_secs: timeout_secs,
-                entered_at: Some(std::time::Instant::now()),
-                client_workspace_roots,
-                cancel: Some(cancel),
-                ..Default::default()
-            },
-        )
-        .await
-    {
+    let call = server.call_ipc(
+        tool_name,
+        args,
+        cwd,
+        ToolCallOverrides {
+            mcp_response: false,
+            inline_max_bytes: max_bytes,
+            call_timeout_secs: timeout_secs,
+            entered_at: Some(std::time::Instant::now()),
+            client_workspace_roots,
+            cancel: Some(cancel),
+            ..Default::default()
+        },
+    );
+    match super::broker::ipc_call(tool_name, call).await {
         Ok(out) => {
             let mut reply = json!({
                 "v": IPC_PROTOCOL_VERSION,

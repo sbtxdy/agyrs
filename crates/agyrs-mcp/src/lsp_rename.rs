@@ -555,8 +555,11 @@ pub(crate) async fn notify_after_write(
             peer,
             lsp.notify_paths_changed_with_creations(&paths, &created),
             async {
-                if notify_broker {
-                    let _ = crate::ipc::broker::invalidate(&cwd, &paths, &created).await;
+                if notify_broker
+                    && let Err(reason) =
+                        crate::ipc::broker::invalidate(&cwd, &paths, &created).await
+                {
+                    eprintln!("agyrs: {reason}");
                 }
             }
         );

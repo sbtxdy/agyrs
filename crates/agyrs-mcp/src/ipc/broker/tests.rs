@@ -36,6 +36,76 @@ async fn only_resident_requests_are_eligible() {
     assert!(RESIDENT.try_with(|_| ()).is_err());
 }
 
+#[tokio::test]
+async fn only_ipc_write_entries_get_resident_invalidation_scope() {
+    for name in super::super::IPC_FORWARDABLE_TOOLS {
+        let resident = ipc_call(name, async { RESIDENT.try_with(|_| ()).is_ok() }).await;
+        assert_eq!(
+            resident,
+            matches!(
+                *name,
+                "apply_edits" | "rename_symbol" | "code_actions" | "checkpoint"
+            ),
+            "{name}"
+        );
+        assert!(RESIDENT.try_with(|_| ()).is_err());
+    }
+}
+
+#[tokio::test]
+async fn invalidation_retries_busy_listener_and_requires_an_ack() {
+    let root = std::env::temp_dir().join(super::super::generate_session_token());
+    let endpoint = BrokerPipe::new(&root).expect("endpoint");
+    let frame = || Frame {
+        root: root.clone(),
+        query: Query::InvalidatePaths {
+            paths: vec![root.join("lib.rs")],
+            created: Vec::new(),
+        },
+    };
+    assert!(
+        invalidate_root(frame()).await,
+        "missing broker needs no flush"
+    );
+    let busy = endpoint.listen(true).expect("initial listener");
+    let _occupied = endpoint.open().expect("occupy listener");
+    busy.connect().await.expect("connected");
+    assert_eq!(endpoint.open().expect_err("busy").raw_os_error(), Some(231));
+
+    for ack in [true, false] {
+        let delivery = invalidate_root(frame());
+        tokio::pin!(delivery);
+        assert!(
+            timeout(Duration::from_millis(30), &mut delivery)
+                .await
+                .is_err()
+        );
+        let respond = async {
+            let listener = endpoint.listen(false).expect("next instance");
+            listener.connect().await.expect("connected");
+            let mut reader = BufReader::new(listener);
+            let request = read_bounded_ndjson_line_buf(&mut reader, MAX_IPC_FRAME_BYTES)
+                .await
+                .expect("frame")
+                .expect("request");
+            assert_eq!(
+                serde_json::from_str::<Value>(&request).expect("json"),
+                json!(frame())
+            );
+            write_ndjson_value(reader.get_mut(), &json!(ack))
+                .await
+                .expect("reply");
+            reader
+        };
+        let (confirmed, _socket) = timeout(Duration::from_secs(3), async {
+            tokio::join!(delivery, respond)
+        })
+        .await
+        .expect("delivery after busy listener");
+        assert_eq!(confirmed, ack);
+    }
+}
+
 #[test]
 fn shared_index_reuses_content_and_recovers_after_missed_invalidation() {
     let root = std::env::temp_dir().join(format!(
