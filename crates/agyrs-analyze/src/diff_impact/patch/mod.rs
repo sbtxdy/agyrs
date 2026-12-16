@@ -11,9 +11,14 @@ use super::{
 };
 use crate::workspace_io::{DualBudget, Report, compute_checks_budget, validate_checked_cwd};
 use agyrs_core::args::parse_strict_optional_usize;
-use agyrs_core::budget::enforce_char_and_byte_budget;
+use agyrs_core::budget::{
+    MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, enforce_char_and_byte_budget,
+    slice_prefix_for_json_budget,
+};
+use agyrs_core::continuation;
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::is_code_file_for_callers;
+use agyrs_core::limits::MIN_INLINE_MAX_BYTES;
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::rev::content_rev;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
@@ -82,16 +87,18 @@ fn check_syntax(
     }
 }
 
+const VERSION_HEADER: &str = "\n\nSource versions";
+
 // Reserve complete path/revision pairs before rendering optional details. A
 // truncated hash is not a usable version, even when only the byte cap is tight.
-fn source_versions(rows: Vec<String>, budget: DualBudget) -> Report {
+fn source_versions(rows: &[String], budget: DualBudget) -> Report {
     if rows.is_empty() {
         return Report::complete("");
     }
     let mut text = rows.concat();
     if budget.fits(&text) {
-        if budget.sub(&text).fits("\n\nSource versions") {
-            text.insert_str(0, "\n\nSource versions");
+        if budget.sub(&text).fits(VERSION_HEADER) {
+            text.insert_str(0, VERSION_HEADER);
         }
         return Report::complete(text);
     }
@@ -101,14 +108,51 @@ fn source_versions(rows: Vec<String>, budget: DualBudget) -> Report {
     report.coverage.omit("source_versions_omitted");
     report.coverage.omit("output_budget");
     for row in rows {
-        if budget.sub(&report.text).fits(&row) {
-            report.text.push_str(&row);
+        if budget.sub(&report.text).fits(row) {
+            report.text.push_str(row);
         }
     }
     if budget.sub(&report.text).fits(" Source versions") {
         report.text.insert_str(heading, " Source versions");
     }
     Report::bounded(report.text, budget, report.coverage)
+}
+
+fn fit_preview(
+    mut body: Report,
+    rows: &[String],
+    mut versions: Report,
+    mut budget: DualBudget,
+) -> Report {
+    let inline = budget.bytes;
+    loop {
+        body.coverage.merge(&versions.coverage);
+        body = Report::bounded(body.text, budget.sub(&versions.text), body.coverage);
+        // Smaller in-process budgets limit plain text only. MCP hosts always
+        // reserve the envelope, coverage metadata and JSON escapes as well.
+        if inline >= MIN_INLINE_MAX_BYTES {
+            let json_bytes = inline
+                .saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES)
+                .saturating_sub(continuation::overhead(&body.coverage.metadata()));
+            // Measure rows before the optional heading and impact details.
+            // Each overflow strictly reduces the raw cap, even if adding an
+            // omission reason changes the metadata on the next pass.
+            let (rows_first, heading) = versions
+                .text
+                .strip_prefix(VERSION_HEADER)
+                .map_or((versions.text.as_str(), ""), |s| (s, VERSION_HEADER));
+            let priority = [rows_first, heading, &body.text].concat();
+            let bytes = slice_prefix_for_json_budget(&priority, json_bytes).len();
+            if bytes < priority.len() {
+                budget.bytes = bytes;
+                body.coverage.omit("output_budget");
+                versions = source_versions(rows, budget);
+                continue;
+            }
+        }
+        body.text.push_str(&versions.text);
+        return body;
+    }
 }
 
 fn preview(
@@ -134,8 +178,8 @@ fn preview(
         check_syntax(root, pair, analyzer, &mut notes);
         summaries.push(analyze_file_symbols(pair, root, analyzer));
     }
-    let revisions = source_versions(revisions, budget);
-    let budget = budget.sub(&revisions.text);
+    let versions = source_versions(&revisions, budget);
+    let remaining = budget.sub(&versions.text);
     let targets = collect_caller_targets(if request.with_callers {
         &summaries
     } else {
@@ -163,7 +207,7 @@ fn preview(
             notes.coverage.scan_complete(),
             analyzer,
             deadline,
-            DualBudget::new(budget.chars / 3, budget.bytes / 3),
+            DualBudget::new(remaining.chars / 3, remaining.bytes / 3),
         )
     } else {
         Report::complete("")
@@ -190,7 +234,7 @@ fn preview(
     };
     overlay::validate_sources(root, &pairs, &snapshot, deadline)?;
     // Replacing "Diff" with "Patch" below adds one ASCII character.
-    let main = budget.sub(&notes.text).sub(&tests.text).sub(" ");
+    let main = remaining.sub(&notes.text).sub(&tests.text).sub(" ");
     let mut report = format_diff_impact_output(&DiffImpactRenderInput {
         scope_label: "read-only patch preview",
         summaries: &summaries,
@@ -210,10 +254,7 @@ fn preview(
     report.text = report.text.replacen("Diff Impact", "Patch Impact", 1);
     report.text.insert_str(0, &notes.text);
     report.text.push_str(&tests.text);
-    let mut report = Report::bounded(report.text, budget, report.coverage);
-    report.coverage.merge(&revisions.coverage);
-    report.text.push_str(&revisions.text);
-    Ok(report)
+    Ok(fit_preview(report, &revisions, versions, budget))
 }
 
 pub(crate) async fn run(

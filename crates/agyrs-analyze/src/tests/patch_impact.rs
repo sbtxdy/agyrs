@@ -262,6 +262,62 @@ async fn patch_impact_reserves_whole_source_versions_under_both_limits() {
 }
 
 #[tokio::test]
+async fn patch_impact_reserves_versions_through_the_mcp_wire_clamp() {
+    use agyrs_core::budget::clamp_tool_output_to_wire_bytes;
+
+    const INLINE: usize = 1024;
+    let ws = TempDirGuard::new("patch-wire-budget");
+    for count in [8, 10, 12, 18] {
+        let mut patch = String::from("*** Begin Patch\n");
+        let mut rows = Vec::new();
+        for i in 0..count {
+            let path = format!("src/长路径/module_{i:02}_with_a_long_name.ts");
+            let source = format!("export function f{i}() {{}}\n");
+            ws.write(&path, &source);
+            patch.push_str(&format!(
+                "*** Update File: {path}\n@@\n-{source}+export function f{i}(s = \"test\") {{}}\n"
+            ));
+            let rev = agyrs_core::rev::content_rev(&source);
+            rows.push(format!("- {path} rev={rev}"));
+        }
+        patch.push_str("*** End Patch");
+        let out = run_analyze(
+            json!({"action":"patch_impact", "patch":patch, "with_tests":true, "max_chars":INLINE}),
+            ws.path(),
+            ToolRuntimeConfig {
+                spill_enabled: true,
+                ..ToolRuntimeConfig::with_inline_max_bytes(INLINE)
+            },
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert!(
+            !out.is_error && !out.text.contains("spilled"),
+            "{}",
+            out.text
+        );
+        let wire = clamp_tool_output_to_wire_bytes(out.clone(), INLINE);
+        assert_eq!(wire, out);
+        let shown: Vec<_> = wire.text.lines().filter(|s| s.contains(" rev=")).collect();
+        // Each escaped row costs 64 bytes. Ten rows fit with the envelope,
+        // metadata and partial marker, but an eleventh does not.
+        assert_eq!(shown, rows[..count.min(10)], "{}", wire.text);
+        let meta = wire.structured_content.unwrap();
+        assert_eq!(meta["complete"], false);
+        assert_eq!(meta["results_omitted"], true);
+        assert_eq!(
+            meta["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("source_versions_omitted")),
+            shown.len() < count,
+            "{}",
+            wire.text
+        );
+    }
+}
+
+#[tokio::test]
 async fn patch_impact_reports_skipped_grammars_in_unchanged_files() {
     let ws = TempDirGuard::new("patch-grammar");
     ws.write("api.ts", "export function greet() {}\n");
