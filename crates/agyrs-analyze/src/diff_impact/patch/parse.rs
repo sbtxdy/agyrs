@@ -188,11 +188,12 @@ fn update(
         if !changed || end == 0 {
             return Err(format!("hunk {hunk}: missing changes"));
         }
-        // An insertion without old text appends at EOF, leaving the next search
-        // at the previous match (or just after this hunk's anchor).
+        // Only an explicit anchor advances from beyond the previous cursor.
+        // A bare append must not move the next search to EOF.
         let mut pos = if expected.is_empty() {
+            let anchored = from > cursor;
             cursor = from;
-            lines.len()
+            if anchored { from } else { lines.len() }
         } else {
             let pos = locate(&lines, &expected, from, eof, deadline)
                 .map_err(|e| format!("hunk {hunk}: {e}"))?;

@@ -82,6 +82,35 @@ fn check_syntax(
     }
 }
 
+// Reserve complete path/revision pairs before rendering optional details. A
+// truncated hash is not a usable version, even when only the byte cap is tight.
+fn source_versions(rows: Vec<String>, budget: DualBudget) -> Report {
+    if rows.is_empty() {
+        return Report::complete("");
+    }
+    let mut text = rows.concat();
+    if budget.fits(&text) {
+        if budget.sub(&text).fits("\n\nSource versions") {
+            text.insert_str(0, "\n\nSource versions");
+        }
+        return Report::complete(text);
+    }
+
+    let mut report = Report::complete("\n\n[partial]");
+    let heading = report.text.len();
+    report.coverage.omit("source_versions_omitted");
+    report.coverage.omit("output_budget");
+    for row in rows {
+        if budget.sub(&report.text).fits(&row) {
+            report.text.push_str(&row);
+        }
+    }
+    if budget.sub(&report.text).fits(" Source versions") {
+        report.text.insert_str(heading, " Source versions");
+    }
+    Report::bounded(report.text, budget, report.coverage)
+}
+
 fn preview(
     root: &Path,
     patch: &str,
@@ -92,7 +121,7 @@ fn preview(
 ) -> Result<Report, String> {
     let pairs = overlay::apply(root, patch, analyzer, deadline)?;
     let mut notes = Report::complete("");
-    let mut revisions = String::new();
+    let mut revisions = Vec::new();
     let mut summaries = Vec::new();
     for pair in &pairs {
         if Instant::now() >= deadline {
@@ -100,14 +129,13 @@ fn preview(
         }
         if let Some(source) = &pair.old_text {
             let rev = content_rev(&normalize_crlf_cow(source));
-            let _ = write!(revisions, "\n- {} rev={rev}", pair.diff.old_path);
+            revisions.push(format!("\n- {} rev={rev}", pair.diff.old_path));
         }
         check_syntax(root, pair, analyzer, &mut notes);
         summaries.push(analyze_file_symbols(pair, root, analyzer));
     }
-    if !revisions.is_empty() {
-        revisions.insert_str(0, "\n\nSource versions");
-    }
+    let revisions = source_versions(revisions, budget);
+    let budget = budget.sub(&revisions.text);
     let targets = collect_caller_targets(if request.with_callers {
         &summaries
     } else {
@@ -161,13 +189,8 @@ fn preview(
         CallerScanResult::default()
     };
     overlay::validate_sources(root, &pairs, &snapshot, deadline)?;
-    let spare = budget.sub(&notes.text).sub(&tests.text);
-    let main = if revisions.len() <= spare.bytes / 3 && revisions.chars().count() <= spare.chars / 3
-    {
-        spare.sub(&revisions)
-    } else {
-        spare
-    };
+    // Replacing "Diff" with "Patch" below adds one ASCII character.
+    let main = budget.sub(&notes.text).sub(&tests.text).sub(" ");
     let mut report = format_diff_impact_output(&DiffImpactRenderInput {
         scope_label: "read-only patch preview",
         summaries: &summaries,
@@ -187,8 +210,10 @@ fn preview(
     report.text = report.text.replacen("Diff Impact", "Patch Impact", 1);
     report.text.insert_str(0, &notes.text);
     report.text.push_str(&tests.text);
-    report.text.push_str(&revisions);
-    Ok(Report::bounded(report.text, budget, report.coverage))
+    let mut report = Report::bounded(report.text, budget, report.coverage);
+    report.coverage.merge(&revisions.coverage);
+    report.text.push_str(&revisions.text);
+    Ok(report)
 }
 
 pub(crate) async fn run(

@@ -183,6 +183,85 @@ async fn patch_impact_keeps_the_original_search_position_after_an_append() {
 }
 
 #[tokio::test]
+async fn patch_impact_inserts_after_the_anchor_and_keeps_bare_appends_at_eof() {
+    let ws = TempDirGuard::new("patch-anchored-insert");
+    let input = "export function greet() {\r\n  return 1;\r\n}\r\n";
+    ws.write("api.ts", input);
+    let patch = "*** Begin Patch
+*** Update File: api.ts
+@@ export function greet() {
++  log();
+@@
++export function tail() {}
+*** End Patch";
+    let out = preview(&ws, patch, 4000).await;
+    assert!(!out.is_error, "{}", out.text);
+    for needle in ["greet [body]", "tail (L5)", "+2/-0"] {
+        assert!(out.text.contains(needle), "missing {needle}: {}", out.text);
+    }
+    assert_eq!(
+        std::fs::read(ws.path().join("api.ts")).unwrap(),
+        input.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn patch_impact_reserves_whole_source_versions_under_both_limits() {
+    let ws = TempDirGuard::new("patch-revision-budget");
+    let mut patch = String::from("*** Begin Patch\n");
+    let mut rows = Vec::new();
+    for i in 0..6 {
+        let path = format!("模块{i}.ts");
+        let source = format!("export function greet{i}() {{}}\n");
+        ws.write(&path, &source);
+        patch.push_str(&format!("*** Delete File: {path}\n"));
+        let rev = agyrs_core::rev::content_rev(&source);
+        rows.push(format!("- {path} rev={rev}"));
+    }
+    patch.push_str("*** End Patch");
+    for (max_chars, max_bytes, all_fit) in [
+        (330, 4000, true),
+        (4000, 250, true),
+        (90, 4000, false),
+        (45, 4000, false),
+        (4000, 100, false),
+    ] {
+        let out = run_analyze(
+            json!({"action":"patch_impact", "patch":patch, "with_tests":true, "max_chars":max_chars}),
+            ws.path(),
+            ToolRuntimeConfig {
+                inline_max_bytes: max_bytes,
+                ..Default::default()
+            },
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.chars().count() <= max_chars, "{}", out.text);
+        assert!(out.text.len() <= max_bytes, "{}", out.text);
+        let shown: Vec<_> = out.text.lines().filter(|s| s.contains(" rev=")).collect();
+        assert!(!shown.is_empty(), "{}", out.text);
+        assert_eq!(shown.len() == rows.len(), all_fit, "{}", out.text);
+        assert_eq!(shown, rows[..shown.len()], "{}", out.text);
+        let meta = out.structured_content.unwrap();
+        assert_eq!(meta["complete"], false);
+        assert_eq!(meta["results_omitted"], true);
+        assert_eq!(
+            meta["reasons"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("source_versions_omitted")),
+            !all_fit,
+            "{}",
+            out.text
+        );
+        if !all_fit {
+            assert!(out.text.contains("[partial]"), "{}", out.text);
+        }
+    }
+}
+
+#[tokio::test]
 async fn patch_impact_reports_skipped_grammars_in_unchanged_files() {
     let ws = TempDirGuard::new("patch-grammar");
     ws.write("api.ts", "export function greet() {}\n");
