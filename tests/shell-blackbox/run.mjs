@@ -303,8 +303,7 @@ test('Running compact snapshot retains late stderr on cursor replay', async () =
   try {
     const job = await session.call('exec', {
       foreground_wait_ms: 100, timeout_ms: 20000,
-      // Inline write literals are resolved against cwd, which can be a protected .codex checkout.
-      cwd: tempRoot, program: process.execPath, args: ['-e', `
+      cwd: repoRoot, program: process.execPath, args: ['-e', `
         process.stdout.write('X'.repeat(9000) + 'ready\\n')
         const timer = setInterval(() => {
           if (require('node:fs').existsSync(${JSON.stringify(signal)})) {
@@ -344,7 +343,7 @@ test('Codex compact snapshots replay fitted tail lines and bytes through the adv
     const line = 'X'.repeat(99) + '\n'
     const output = line.repeat(90)
     const result = await session.call('exec', {
-      cwd: tempRoot, program: process.execPath, args: ['-e', `process.stdout.write(${JSON.stringify(line)}.repeat(90))`],
+      cwd: repoRoot, program: process.execPath, args: ['-e', `process.stdout.write(${JSON.stringify(line)}.repeat(90))`],
     })
     assert.equal(result.raw.structuredContent, undefined)
     assert.ok(Buffer.byteLength(result.text) <= 4096)
@@ -933,6 +932,50 @@ test('16. CLI schema introspection and exec named/positional/stdin JSON modes wi
       env: buildIsolatedEnv(auditHome),
     })
     assert.equal(res.status, 1, `expected exit 1 for ${JSON.stringify(badExec)}, got ${res.status}`)
+  }
+})
+
+test('Codex worktree operations stay local and preserve read-only roots', async () => {
+  const home = mkdtempSync(join(tempRoot, 'profile-'))
+  const codex = join(home, '.codex')
+  const cwd = join(codex, 'worktrees', 'id', 'repo')
+  const readOnly = join(cwd, 'readonly')
+  mkdirSync(readOnly, { recursive: true })
+  const settings = join(codex, 'settings')
+  mkdirSync(settings)
+  symlinkSync(settings, join(cwd, 'alias'), 'junction')
+  mkdirSync(join(cwd, 'src'))
+  symlinkSync(join(cwd, 'src'), join(cwd, 'local-link'), 'junction')
+  const session = await openClient({ USERPROFILE: home, AGYRS_READ_ONLY_DIRS: readOnly })
+  try {
+    const run = command => session.call('exec', { cwd, shell: 'pwsh', command })
+    const created = await run('Set-Content note.txt ok')
+    assert.equal(created.json.exit_code, 0, created.text)
+    assert.ok(existsSync(join(cwd, 'note.txt')))
+    const deleted = await run('Remove-Item note.txt')
+    assert.equal(deleted.json.exit_code, 0, deleted.text)
+    assert.ok(!existsSync(join(cwd, 'note.txt')))
+    for (const path of ['../../../config.toml', 'alias/config.toml', 'local-link/file', 'readonly/note.txt', '.git']) {
+      const denied = await run(`Set-Content ${path} bad`)
+      assert.equal(denied.json.error_code, 'HOST_APPROVAL_REQUIRED', denied.text)
+      assert.ok(!existsSync(join(cwd, path)))
+    }
+    const output = await session.call('exec', {
+      cwd: readOnly, program: process.execPath, args: ['-e', `
+        function emit() { return process.stdout.write('o') }
+        emit()
+        const n = 1
+        process.stdout.write('k'.repeat(n))`],
+    })
+    assert.equal(output.json.stdout, 'ok', output.text)
+    const mixed = await session.call('exec', {
+      cwd: readOnly, program: process.execPath, args: ['-e',
+        "process.stdout.write('ok'); require('node:fs').writeFileSync('note.txt', 'bad')"],
+    })
+    assert.equal(mixed.json.error_code, 'HOST_APPROVAL_REQUIRED', mixed.text)
+    assert.ok(!existsSync(join(readOnly, 'note.txt')))
+  } finally {
+    await session.close()
   }
 })
 

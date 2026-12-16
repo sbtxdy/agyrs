@@ -13,7 +13,8 @@ use super::policy_subshell::{
     is_dynamic_arg_sensitive_cmd, unescaped_cmd_script,
 };
 use super::policy_targets::{
-    check_protected_target, check_write_delete_targets, collect_protected_roots, is_pwsh_writer,
+    ProtectedRoot, check_protected_target, check_write_delete_targets, collect_protected_roots,
+    is_pwsh_writer,
 };
 use crate::exec::Runtime;
 use crate::shared::shell_lex::{QuoteDialect, QuoteMode, step_quote_chars, try_open_quote};
@@ -85,7 +86,7 @@ pub(super) fn check_native_policy(
         &tokens,
         false,
         cwd,
-        &collect_protected_roots(cwd, read_only_dirs),
+        &collect_protected_roots(cwd, read_only_dirs, args),
         0,
     )
 }
@@ -96,7 +97,7 @@ pub(in crate::session) fn check_command_policy(
     cwd: &Path,
     read_only_dirs: &[PathBuf],
 ) -> Result<(), String> {
-    let protected = collect_protected_roots(cwd, read_only_dirs);
+    let protected = collect_protected_roots(cwd, read_only_dirs, &[command]);
     if runtime == Runtime::Python {
         return check_inline_script(command, ScriptLang::Python, cwd, &protected);
     }
@@ -107,7 +108,7 @@ fn check_segments(
     command: &str,
     pwsh: bool,
     cwd: &Path,
-    protected: &[(PathBuf, PathBuf)],
+    protected: &[ProtectedRoot],
     depth: usize,
 ) -> Result<(), String> {
     if depth > MAX_SHELL_NESTING_DEPTH {
@@ -127,7 +128,7 @@ fn check_segment_tokens(
     tokens: &[SegToken],
     pwsh: bool,
     cwd: &Path,
-    protected: &[(PathBuf, PathBuf)],
+    protected: &[ProtectedRoot],
     depth: usize,
 ) -> Result<(), String> {
     for tok in tokens {
@@ -334,7 +335,7 @@ fn check_quoted_subshell_positional(
     trailing: &[SegToken],
     inner_pwsh: bool,
     cwd: &Path,
-    protected: &[(PathBuf, PathBuf)],
+    protected: &[ProtectedRoot],
     depth: usize,
 ) -> Result<(), String> {
     if inner_pwsh {

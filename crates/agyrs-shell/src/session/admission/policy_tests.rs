@@ -559,6 +559,85 @@ fn blocks_recursive_forced_deletes_disk_ops_and_system_publish_commands() {
 }
 
 #[test]
+fn codex_checkout_is_writable_only_within_its_own_tree() {
+    let codex = agyrs_core::paths::get_home_dir().unwrap().join(".codex");
+    let id = Uuid::new_v4().to_string();
+    let repo = codex.join("worktrees").join(&id).join("repo");
+    let cwd = repo.join("src");
+    for (command, runtime) in [
+        ("printf ok > out.txt", Runtime::Bash),
+        ("rm ../out.txt", Runtime::Bash),
+        (r"Set-Content .\out.txt ok", Runtime::Pwsh),
+        ("Set-Content out.txt cd", Runtime::Pwsh),
+        ("import os; os.remove('out.txt')", Runtime::Python),
+    ] {
+        let result = check_command_policy(command, runtime, &cwd, &[]);
+        assert!(result.is_ok(), "{command}: {result:?}");
+    }
+    let absolute = format!("echo ok > '{}/out.txt'", repo.display());
+    assert!(check_command_policy(&absolute, Runtime::Pwsh, &cwd, &[]).is_ok());
+    assert!(check_command_policy(&absolute, Runtime::Pwsh, &codex, &[]).is_err());
+    for alias in ["~", "$HOME", "$env:USERPROFILE", "%USERPROFILE%"] {
+        let expanded = format!("Set-Content {alias}/.CoDeX/WORKTREES/{id}/repo/out.txt ok");
+        let result = check_command_policy(&expanded, Runtime::Pwsh, &cwd, &[]);
+        assert!(result.is_ok(), "{expanded}: {result:?}");
+        assert!(check_command_policy(&expanded, Runtime::Pwsh, &codex, &[]).is_err());
+    }
+    for command in [
+        "rm ..",
+        "rm ../../other/src/foo",
+        "rm ../../../other/repo/src/foo",
+        "echo bad > ../../../../config.toml",
+        "echo bad > ~/.codex/auth.json",
+        "echo bad > ../.GIT/config",
+        "cd ../../../.. && echo bad > config.toml",
+        "env -C ../../../.. rm config.toml",
+        "echo bad > $path",
+        "rm -rf output",
+    ] {
+        let result = check_command_policy(command, Runtime::Bash, &cwd, &[]);
+        assert!(result.is_err(), "{command}");
+    }
+    for protected in [codex, repo, cwd.join("out.txt")] {
+        assert!(check_command_policy("rm out.txt", Runtime::Bash, &cwd, &[protected]).is_err());
+    }
+}
+
+#[test]
+fn node_stdio_is_not_a_file_write_and_does_not_hide_other_operations() {
+    let cwd = Path::new(r"C:\work\readonly");
+    let check = |script: &str| {
+        let args = ["-e".to_owned(), script.to_owned()];
+        check_native_policy("node.exe", &args, cwd, &[cwd.to_owned()])
+    };
+    for script in [
+        "process.stdout.write('x'.repeat(9000))",
+        "process . stderr . write ('warning')",
+        "process.stdout.write('out'); process.stderr.write('err')",
+        "const n = 1\nprocess.stdout.write('x'.repeat(n))",
+        "function f() { return process.stdout.write('ok') }",
+        "process.stdout.write(String(process.stderr.write('ok')))",
+    ] {
+        let result = check(script);
+        assert!(result.is_ok(), "{script}: {result:?}");
+    }
+    for script in [
+        "log.write('out')",
+        "another_process.stdout.write('out')",
+        "$process.stdout.write('out')",
+        "obj.process.stdout.write('out')",
+        "obj. process.stdout.write('out')",
+        "process.stdout.write('x'); log.write('out')",
+        "process.stdout.write(require('fs').writeFileSync('out', 'x'))",
+        "require('fs').writeFileSync('out', 'x'); process.stdout.write('ok')",
+        "process.stderr.write('x'); require('fs').unlinkSync('out')",
+        "process.stdout.write(process.env.ANTIGRAVITY_TOKEN)",
+    ] {
+        assert!(check(script).is_err(), "{script}");
+    }
+}
+
+#[test]
 fn blocks_writes_and_redirects_to_read_only_dirs_and_sensitive_paths() {
     let base = std::env::temp_dir().join(format!("agyrs-policy-ro-{}", Uuid::new_v4()));
     let ro = base.join("readonly");

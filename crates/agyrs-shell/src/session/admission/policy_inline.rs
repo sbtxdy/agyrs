@@ -1,13 +1,13 @@
 //! Inline script policy inspection, `ANTIGRAVITY_*` token guards, and POSIX positional expansion.
 
 use super::policy::SegToken;
-use super::policy_targets::check_protected_target;
+use super::policy_targets::{ProtectedRoot, check_protected_target};
 use agyrs_core::paths::{
     canonicalize_best_effort, has_windows_ntfs_ads, is_windows_reserved_device_path,
     rel_posix_under, resolve_checked_path,
 };
 use regex::Regex;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::LazyLock;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +70,8 @@ static SCRIPT_DESTRUCTIVE_RE: LazyLock<Regex> = LazyLock::new(|| {
 
 static SCRIPT_WRITE_OP_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
-        r"\.\s*(?:write(?:_text|_bytes|lines)?|truncate|touch|rename|chmod)\s*\(",
+        r"(?P<stdio>\bprocess\s*\.\s*std(?:out|err)\s*\.\s*write\s*\()",
+        r"|\.\s*(?:write(?:_text|_bytes|lines)?|truncate|touch|rename|chmod)\s*\(",
         r"|\bPath\s*\([^)]*\)\s*\.\s*replace\s*\(",
         r"|\bshutil\s*\.\s*(?:copy|copy2|copyfile|copytree|move)\b",
         r"|\bos\s*\.\s*(?:replace|rename|renames|chmod|truncate|open)\b",
@@ -501,7 +502,7 @@ static SINGLE_PYTHON_REMOVE: LazyLock<Regex> = LazyLock::new(|| {
 fn check_single_remove(
     script: &str,
     cwd: &Path,
-    protected: &[(PathBuf, PathBuf)],
+    protected: &[ProtectedRoot],
 ) -> Result<(), String> {
     let denied = || "inline script destructive operation".to_owned();
     let captures = SINGLE_PYTHON_REMOVE.captures(script).ok_or_else(denied)?;
@@ -549,7 +550,7 @@ pub(super) fn check_inline_script(
     script: &str,
     lang: ScriptLang,
     cwd: &Path,
-    protected: &[(PathBuf, PathBuf)],
+    protected: &[ProtectedRoot],
 ) -> Result<(), String> {
     check_antigravity_env_ref(script)?;
     if prints_literal(script, lang) {
@@ -568,7 +569,16 @@ pub(super) fn check_inline_script(
         }
         return Err("inline script destructive operation".into());
     }
-    if SCRIPT_WRITE_OP_RE.is_match(script) || SCRIPT_OPEN_WRITE_RE.is_match(script) {
+    // Skip only the stream call itself. Nested arguments and subsequent file writes still count.
+    let writes = SCRIPT_WRITE_OP_RE.captures_iter(script).any(|op| {
+        lang != ScriptLang::Js
+            || op.name("stdio").is_none_or(|call| {
+                // A property or a longer JS identifier is not the global process object.
+                let prefix = &script[..call.start()];
+                prefix.ends_with(['$', '#']) || prefix.trim_end().ends_with('.')
+            })
+    });
+    if writes || SCRIPT_OPEN_WRITE_RE.is_match(script) {
         for lit in extract_script_literals(script) {
             if is_sensitive_script_write_literal(&lit) {
                 return Err(format!(
