@@ -156,7 +156,8 @@ fn read_group(
         text = None;
     }
 
-    let mut symbol_load_error: Option<String> = None;
+    let mut symbol_load_error = agyrs_core::lang::missing_grammar(&TreeSitterAstAnalyzer, path)
+        .map(agyrs_core::lang::grammar_unavailable);
     if wants_symbols || fp.len <= history::FILE_CAP as u64 {
         if text.is_none() {
             // The shared AST analyzer takes contiguous UTF-8. Line reads have no such limit.

@@ -7,7 +7,8 @@ use std::path::Path;
 use crate::{lightweight, ts};
 
 pub(crate) fn is_supported_outline_path(path: &Path) -> bool {
-    detect_file_lang(path).is_some()
+    detect_file_lang(path)
+        .is_some_and(|lang| lang.optional_grammar().is_none() || ts::extract::is_ts_lang(lang))
 }
 
 pub(crate) fn normalize_lines<'a>(lines: &'a [&'a str]) -> Vec<&'a str> {

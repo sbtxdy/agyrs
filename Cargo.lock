@@ -231,6 +231,7 @@ dependencies = [
 name = "agyrs-win32"
 version = "5.0.0"
 dependencies = [
+ "memmap2",
  "parking_lot 0.13.0",
  "sha2",
  "thiserror",

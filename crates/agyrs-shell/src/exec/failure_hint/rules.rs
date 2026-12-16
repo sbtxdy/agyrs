@@ -35,13 +35,6 @@ static WINDOWSAPPS_PY_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)WindowsApps[\\/]python(?:3)?\.exe\b").expect("valid WindowsApps python regex")
 });
 
-static FILE_LOCK_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"\bEBUSY\b|(?i:Device or resource busy|Text file busy|sharing violation|另一个程序正在使用|being used by another process|正由另一进程使用)",
-    )
-    .expect("valid file lock regex")
-});
-
 static WINSOCK_10013_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
         r"\b(?:EACCES|WSAEACCES)\b|(?i:\b(?:WinError|os error) 10013\b|an attempt was made to access a socket in a way forbidden by its access permissions|以一种访问权限不允许的方式做了一个访问套接字的尝试)",
@@ -194,18 +187,7 @@ pub(super) fn match_runtime_hint(
     None
 }
 
-pub(super) fn match_permission_lock_path_hint(detail: &str) -> Option<String> {
-    // File locked / sharing violation (`EBUSY`)
-    if detail
-        .split(['\r', '\n'])
-        .any(|line| FILE_LOCK_RE.is_match(line))
-    {
-        let lookup = "Run agyrs file-locks FILE --json with the absolute file path";
-        return Some(format!(
-            "{lookup} to check which process holds the file. Retry after it releases the handle."
-        ));
-    }
-
+pub(super) fn match_permission_path_hint(detail: &str) -> Option<String> {
     // Windows 10013 / WSAEACCES on a listener (MUST have `listen` or `bind` on the SAME line!)
     if detail
         .split(['\r', '\n'])

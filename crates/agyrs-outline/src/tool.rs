@@ -156,6 +156,13 @@ fn load_file_target(
     opts: &OutlineExecutionOpts,
 ) -> LoadedTarget {
     let analyzer = TreeSitterAstAnalyzer;
+    if let Some(name) = agyrs_core::lang::missing_grammar(&analyzer, &abs_path) {
+        let error = agyrs_core::lang::grammar_unavailable(name);
+        return LoadedTarget::Static {
+            text: format!("## Outline: {rel_display}\nERROR: {error}"),
+            failed: true,
+        };
+    }
     let supported = analyzer.is_supported_path(&abs_path);
 
     // Directory expansion only snapshots RAM under the catalog lock. Verify the

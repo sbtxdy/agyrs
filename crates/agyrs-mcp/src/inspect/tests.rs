@@ -35,6 +35,7 @@ impl Fixture {
 
     fn ctx(&self) -> Context {
         Context {
+            index: None,
             cwd: self.0.clone(),
             roots: vec![self.0.clone()],
             config: ToolRuntimeConfig::default(),

@@ -1,8 +1,6 @@
-//! Private persistent workspace catalog cache under `PLUGIN_DATA/index-cache`.
-//!
-//! Caches `(rel_posix, FileFingerprint, IndexedDecodeKind, Option<Arc<str>>)` outside the
-//! repository with SHA-256 trailer verification so cold restarts skip reading unchanged content
-//! while rebuilding `TrigramIndex` cleanly on `workspace_sync_pool()`.
+//! Private V2 catalog and opt-in V3 shared, immutable workspace generations.
+
+mod shared;
 
 use super::FileChangeStamp;
 use super::ast_cache::FileFingerprint;
@@ -16,7 +14,7 @@ use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::hash::BuildHasher;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -58,12 +56,12 @@ fn is_latest_save_generation(canon_root: &Path, save_gen: u64) -> bool {
         .is_some_and(|&latest| latest == save_gen)
 }
 
-#[derive(Debug, Clone)]
 pub(super) struct DiskCacheEntry {
     pub(super) fingerprint: FileFingerprint,
     pub(super) stamp: FileChangeStamp,
     pub(super) decode_kind: IndexedDecodeKind,
     pub(super) text: Option<Arc<str>>,
+    pub(super) derived: Option<shared::Derived>,
 }
 
 #[derive(Debug, Clone)]
@@ -93,23 +91,47 @@ fn is_disk_cache_enabled(enabled_by_default: bool) -> bool {
     resolve_disk_cache_flag(raw, enabled_by_default)
 }
 
+pub(super) struct CacheDir {
+    path: PathBuf,
+    shared: Option<Box<shared::Context>>,
+}
+
+impl From<PathBuf> for CacheDir {
+    fn from(path: PathBuf) -> Self {
+        Self { path, shared: None }
+    }
+}
+
+impl CacheDir {
+    pub(super) fn load(&self, root: &Path) -> HashMap<String, DiskCacheEntry> {
+        match &self.shared {
+            Some(ctx) => ctx.load(&self.path, root, None, MAX_REPO_CACHE_BYTES),
+            None => load_repo_cache_in(&self.path, root),
+        }
+    }
+}
+
 impl RepoHandle {
     pub(super) fn disk_cache_dir(
         &self,
         explicit: Option<&Path>,
         enabled_by_default: bool,
-    ) -> Option<PathBuf> {
+    ) -> Option<CacheDir> {
         if let Some(dir) = explicit {
-            return Some(dir.to_owned());
+            return Some(dir.to_owned().into());
         }
-        if !is_disk_cache_enabled(enabled_by_default) {
+        let shared = crate::env_flags::env_var_is_truthy("AGYRS_INDEX_SHARED");
+        if !is_disk_cache_enabled(enabled_by_default || shared) {
             return None;
+        }
+        if shared && let Some(parser) = self.ast_cache.snapshot_parser.get() {
+            return shared::directory(&self.root, Arc::clone(parser));
         }
         let cache_dir = resolve_plugin_data_dir()?.join("index-cache");
         if !is_safe_private_storage_dir(&cache_dir, &self.root) {
             return None;
         }
-        Some(cache_dir)
+        Some(cache_dir.into())
     }
 
     pub(super) fn scoped_cache<'a>(
@@ -129,8 +151,20 @@ impl RepoHandle {
         let Some(dir) = self.disk_cache_dir(explicit, false) else {
             return HashMap::new();
         };
+        if let Some(ctx) = &dir.shared {
+            let wanted = candidates
+                .filter(|&(_, len)| len <= MAX_INDEXED_FILE_BYTES)
+                .map(|(rel, _)| rel)
+                .collect();
+            return ctx.load(
+                &dir.path,
+                &self.root,
+                Some(&wanted),
+                self.max_content_bytes - used_bytes,
+            );
+        }
         load_scoped_repo_cache_in(
-            &dir,
+            &dir.path,
             &self.root,
             candidates,
             self.max_content_bytes - used_bytes,
@@ -264,6 +298,7 @@ fn deserialize_repo_cache(
                 stamp,
                 decode_kind,
                 text: text.map(Arc::from),
+                derived: None,
             },
         );
     }
@@ -380,16 +415,16 @@ enum CacheKind {
     Temporary,
 }
 
-fn cache_kind(name: &str) -> Option<CacheKind> {
-    // Both generations used the first 16 lowercase hex characters of SHA-256.
+fn cache_kind(name: &str, shared: bool) -> Option<CacheKind> {
+    // All generations use a 16-character SHA-256 prefix in the file name.
     let is_key =
         |key: &str| key.len() == 16 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
     if let Some((key, version)) = name.split_once('.')
         && is_key(key)
     {
-        return match version {
-            "v1.bin" => Some(CacheKind::Legacy),
-            "v2.bin" => Some(CacheKind::Current),
+        return match (version, shared) {
+            ("v1.bin", false) => Some(CacheKind::Legacy),
+            ("v2.bin", false) | ("v3.bin", true) => Some(CacheKind::Current),
             _ => None,
         };
     }
@@ -463,6 +498,7 @@ fn enforce_total_cache_cap_locked(
     keep_file: &Path,
     now: SystemTime,
     max_bytes: u64,
+    shared: bool,
 ) -> (LegacyCacheStats, Vec<LegacyCacheCandidate>) {
     let mut legacy = LegacyCacheStats::default();
     let mut legacy_removals: Vec<LegacyCacheCandidate> = Vec::new();
@@ -472,7 +508,11 @@ fn enforce_total_cache_cap_locked(
     let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
     let mut total: u64 = 0;
     for ent in entries.flatten() {
-        let Some(kind) = ent.file_name().to_str().and_then(cache_kind) else {
+        let Some(kind) = ent
+            .file_name()
+            .to_str()
+            .and_then(|name| cache_kind(name, shared))
+        else {
             continue;
         };
         let Ok(meta) = ent.metadata() else {
@@ -537,13 +577,13 @@ fn enforce_total_cache_cap(
     max_bytes: u64,
 ) -> LegacyCacheStats {
     let (mut legacy, legacy_removals) =
-        enforce_total_cache_cap_locked(cache, keep_file, now, max_bytes);
+        enforce_total_cache_cap_locked(cache, keep_file, now, max_bytes, false);
     remove_legacy_cache_candidates(legacy_removals, &mut legacy, usize::MAX);
     legacy
 }
 
 struct Snapshot {
-    dir: PathBuf,
+    dir: CacheDir,
     root: PathBuf,
     entries: Vec<DiskCacheWriteEntry>,
     generation: u64,
@@ -607,7 +647,7 @@ impl SaveQueue {
 }
 
 pub(super) fn save_repo_cache(
-    dir: PathBuf,
+    dir: impl Into<CacheDir>,
     workspace_root: &Path,
     entries: Vec<DiskCacheWriteEntry>,
     synchronous: bool,
@@ -626,7 +666,7 @@ pub(super) fn save_repo_cache(
         generation: next_save_generation(root.clone()),
         retry: Some(dirty),
         root,
-        dir,
+        dir: dir.into(),
         entries,
     };
     if synchronous {
@@ -670,18 +710,23 @@ pub(super) fn save_repo_cache(
 }
 
 fn save_repo_cache_with_gen(
-    cache_dir: &Path,
+    location: &CacheDir,
     workspace_root: &Path,
     entries: &[DiskCacheWriteEntry],
     save_gen: u64,
 ) -> SaveOutcome {
+    let cache_dir = &location.path;
     if !is_safe_private_storage_dir(cache_dir, workspace_root) {
         return SaveOutcome::Retry;
     }
     if !is_latest_save_generation(workspace_root, save_gen) {
         return SaveOutcome::Uncacheable;
     }
-    let Some(encoded) = serialize_repo_cache(entries) else {
+    let encoded = match &location.shared {
+        Some(ctx) => ctx.serialize(cache_dir, workspace_root, entries),
+        None => serialize_repo_cache(entries),
+    };
+    let Some(encoded) = encoded else {
         // Path and metadata overhead also count toward the serialized limit.
         // Only a changed snapshot can become eligible again.
         return SaveOutcome::Uncacheable;
@@ -689,9 +734,20 @@ fn save_repo_cache_with_gen(
     if !is_latest_save_generation(workspace_root, save_gen) {
         return SaveOutcome::Uncacheable;
     }
-    if fs::create_dir_all(cache_dir).is_err() {
-        return SaveOutcome::Retry;
-    }
+    let _guard = if location.shared.is_some() {
+        let Ok(guard) = agyrs_win32::win32::ensure_snapshot_dir(cache_dir, true) else {
+            return SaveOutcome::Retry;
+        };
+        if !is_safe_private_storage_dir(cache_dir, workspace_root) {
+            return SaveOutcome::Retry;
+        }
+        Some(guard)
+    } else {
+        if fs::create_dir_all(cache_dir).is_err() {
+            return SaveOutcome::Retry;
+        }
+        None
+    };
     let Ok(dir_meta) = fs::symlink_metadata(cache_dir) else {
         return SaveOutcome::Retry;
     };
@@ -699,11 +755,15 @@ fn save_repo_cache_with_gen(
         return SaveOutcome::Retry;
     }
 
-    let final_path = cache_file_path(cache_dir, workspace_root);
+    let final_path = match &location.shared {
+        Some(ctx) => ctx.file_path(cache_dir),
+        None => cache_file_path(cache_dir, workspace_root),
+    };
     let salt = RandomState::new().hash_one((std::process::id(), SystemTime::now()));
     let tmp_path = cache_dir.join(format!(".tmp-{}-{salt:016x}.bin", std::process::id()));
     let Ok(mut staged) = OpenOptions::new()
         .create_new(true)
+        .read(location.shared.is_some())
         .write(true)
         .share_mode(FILE_SHARE_READ_WRITE)
         .open(&tmp_path)
@@ -713,6 +773,16 @@ fn save_repo_cache_with_gen(
     let write_res = (|| -> std::io::Result<(LegacyCacheStats, Vec<LegacyCacheCandidate>)> {
         staged.write_all(&encoded)?;
         staged.flush()?;
+        if location.shared.is_some() {
+            staged.rewind()?;
+            let mut buffer = vec![0; 64 * 1024];
+            for block in encoded.chunks(buffer.len()) {
+                staged.read_exact(&mut buffer[..block.len()])?;
+                if &buffer[..block.len()] != block {
+                    return Err(std::io::Error::other("index staging mismatch"));
+                }
+            }
+        }
         // Keep the staged name pinned against stale-temp cleanup until we own
         // the directory. Contention leaves the newest snapshot dirty for retry.
         let cache = try_lock_cache_dir(cache_dir)?;
@@ -726,6 +796,7 @@ fn save_repo_cache_with_gen(
             &final_path,
             SystemTime::now(),
             MAX_TOTAL_CACHE_BYTES as u64,
+            location.shared.is_some(),
         ))
     })();
     match write_res {
@@ -767,7 +838,7 @@ mod tests {
         let mut queue = SaveQueue::default();
         let snapshot = |root: &str, generation| Snapshot {
             retry: None,
-            dir: "data".into(),
+            dir: PathBuf::from("data").into(),
             root: root.into(),
             entries: Vec::new(),
             generation,
@@ -808,7 +879,7 @@ mod tests {
             queue.pending.push_back(Snapshot {
                 retry: None,
                 root: id.to_string().into(),
-                dir: "data".into(),
+                dir: PathBuf::from("data").into(),
                 entries: Vec::new(),
                 generation: 1,
             });
@@ -831,7 +902,7 @@ mod tests {
         let correction = Snapshot {
             retry: None,
             root: root.clone(),
-            dir: dir.clone(),
+            dir: dir.clone().into(),
             entries: entries("fresh"),
             generation: next_save_generation(root.clone()),
         };
@@ -923,6 +994,29 @@ mod tests {
         assert!(fresh_temp.is_file() && folder.is_dir());
         assert!(unrelated.iter().all(|p| p.is_file()));
         drop(cache);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shared_quota_only_evicts_shared_generations() {
+        let dir = make_temp_dir("shared-quota");
+        let publish = |key: &str, version: u8| {
+            let path = dir.join(format!("{key}.v{version}.bin"));
+            fs::write(&path, b"1234").unwrap();
+            path
+        };
+        let legacy = publish("0123456789abcdef", 1);
+        let private = publish("0123456789abcdef", 2);
+        let old = publish("0123456789abcdef", 3);
+        let keep = publish("fedcba9876543210", 3);
+        let lock = try_lock_cache_dir(&dir).unwrap();
+        let (stats, removals) =
+            enforce_total_cache_cap_locked(&lock, &keep, SystemTime::now(), 4, true);
+        assert!(removals.is_empty());
+        assert_eq!(stats.files, 0);
+        assert!(!old.exists());
+        assert!(keep.is_file() && legacy.is_file() && private.is_file());
+        drop(lock);
         fs::remove_dir_all(dir).unwrap();
     }
 

@@ -50,6 +50,15 @@ pub(crate) fn format_path_io_error(err: &std::io::Error, display: &str) -> Strin
 pub struct TreeSitterAstAnalyzer;
 
 impl AstAnalyzer for TreeSitterAstAnalyzer {
+    fn snapshot_abi(&self) -> Option<&'static str> {
+        // Bump when grammar revisions or outline semantics change between releases.
+        Some(if cfg!(feature = "full") {
+            concat!(env!("CARGO_PKG_VERSION"), "/outline-1/full")
+        } else {
+            concat!(env!("CARGO_PKG_VERSION"), "/outline-1/slim")
+        })
+    }
+
     fn extract_call_graph(&self, path: &Path, source: &str) -> Option<agyrs_core::CallGraphFile> {
         trace::extract(path, source)
     }
@@ -100,6 +109,9 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
         path: &Path,
         source: &str,
     ) -> Result<(usize, usize), String> {
+        if let Some(name) = agyrs_core::lang::missing_grammar(self, path) {
+            return Err(agyrs_core::lang::grammar_unavailable(name));
+        }
         let rust_source = path
             .extension()
             .is_some_and(|ext| ext == "rs")
@@ -228,6 +240,7 @@ mod grammar_smoke_tests {
                 tree_sitter_java::LANGUAGE.into(),
                 "public class A { void f() {} }",
             ),
+            #[cfg(feature = "full")]
             (
                 "csharp",
                 tree_sitter_c_sharp::LANGUAGE.into(),
@@ -242,6 +255,11 @@ mod grammar_smoke_tests {
                 "css",
                 tree_sitter_css::LANGUAGE.into(),
                 ".btn { color: red; }",
+            ),
+            (
+                "powershell",
+                tree_sitter_powershell::LANGUAGE.into(),
+                "Get-Item .",
             ),
             ("json", tree_sitter_json::LANGUAGE.into(), r#"{"a": 1}"#),
             (
@@ -259,11 +277,13 @@ mod grammar_smoke_tests {
                 tree_sitter_bash::LANGUAGE.into(),
                 "hello() { echo hi; }\n",
             ),
+            #[cfg(feature = "full")]
             (
                 "php",
                 tree_sitter_php::LANGUAGE_PHP.into(),
                 "<?php function f() {} ?>",
             ),
+            #[cfg(feature = "full")]
             (
                 "ruby",
                 tree_sitter_ruby::LANGUAGE.into(),

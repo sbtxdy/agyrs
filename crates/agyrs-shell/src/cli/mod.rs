@@ -3,6 +3,7 @@
 
 mod audit_cmd;
 mod doctor_cmd;
+mod doctor_performance;
 mod exec_args;
 mod exec_cmd;
 mod schema_cmd;
@@ -53,7 +54,7 @@ enum CliCommand {
     /// Print MCP JSON Schema for all tools or one tool
     Schema(SchemaArgs),
 
-    /// Diagnose local host Bash/PowerShell environment
+    /// Diagnose Bash/PowerShell or sample plugin host performance
     Doctor(DoctorArgs),
 
     /// Inspect local Windows TCP listeners on a port (alias: port_listeners)
@@ -151,6 +152,14 @@ pub async fn run_cli_as_with_compactor(
                 print!("{err}");
                 return 0;
             }
+            // Clap can quote arbitrary input in errors, including a path passed as a host.
+            if args.first().is_some_and(|cmd| cmd == "doctor")
+                && args
+                    .iter()
+                    .any(|arg| matches!(arg.split('=').next(), Some("--host" | "--performance")))
+            {
+                return emit_cli_error(&args, doctor_performance::USAGE);
+            }
             let message = err.to_string();
             return emit_cli_error(&args, message.trim_end());
         }
@@ -200,6 +209,30 @@ mod tests {
 
     async fn run_cli(args: Vec<String>) -> i32 {
         run_cli_as_with_compactor(PACKAGE_NAME, args, None).await
+    }
+
+    #[test]
+    fn doctor_performance_requires_a_known_host_and_excludes_shell_probes() {
+        for host in ["codex", "antigravity"] {
+            for json in [false, true] {
+                let mut args = vec!["doctor", "--host", host, "--performance"];
+                if json {
+                    args.push("--json");
+                }
+                let Some(CliCommand::Doctor(parsed)) = parse(&args).unwrap().command else {
+                    panic!("expected doctor");
+                };
+                assert!(parsed.performance);
+                assert!(parsed.host.is_some());
+                assert_eq!(parsed.json, json);
+            }
+        }
+        assert!(parse(&["doctor", "--host", "codex"]).is_err());
+        assert!(parse(&["doctor", "--performance"]).is_err());
+        assert!(parse(&["doctor", "--performance", "--host=generic"]).is_err());
+        for arg in ["--which=git", "--which-shell=pwsh", "--cwd=."] {
+            assert!(parse(&["doctor", "--host=codex", "--performance", arg]).is_err());
+        }
     }
 
     #[test]

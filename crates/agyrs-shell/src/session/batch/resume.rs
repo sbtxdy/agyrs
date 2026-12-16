@@ -73,11 +73,18 @@ fn settled(slot: &BatchSlot) -> Option<BatchSlot> {
 
 /// Save diagnostics before screen fitting can trim the original streams.
 pub(super) fn snapshot(slots: &[BatchSlot]) -> Option<Vec<Option<BatchSlot>>> {
+    // A failed synchronous stop has no job to check on replay. Its tag cannot be released.
+    if slots
+        .iter()
+        .any(|slot| slot.value["still_running"] == true && slot.value["job_id"].is_null())
+    {
+        return None;
+    }
     let pending = slots.iter().any(|slot| {
         slot.value["status"] == "not_started"
             && matches!(
                 slot.value["reason"].as_str(),
-                Some("waiting_upstream" | "finalizer_pending" | "deadline")
+                Some("waiting_upstream" | "waiting_mutex" | "finalizer_pending" | "deadline")
             )
     });
     pending.then(|| slots.iter().map(settled).collect())

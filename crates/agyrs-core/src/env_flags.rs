@@ -19,8 +19,13 @@ pub const APP_BOOL_ENV_VARS: &[&str] = &[
     "AGYRS_NO_IPC",
     "AGYRS_ALLOW_OUTSIDE_CWD",
     "AGYRS_INDEX_DISK_CACHE",
+    "AGYRS_INDEX_SHARED",
+    "AGYRS_INDEX_USN",
+    "AGYRS_NATIVE_SCAN",
+    "AGYRS_NATIVE_WATCH",
     "AGYRS_CODEX_PATCH_RECEIPT",
     "AGYRS_LSP_DISABLE",
+    "AGYRS_WORKSPACE_BROKER",
 ];
 
 /// Parses a boolean environment variable value fail-closed.

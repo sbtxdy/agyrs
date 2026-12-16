@@ -3,7 +3,7 @@
 use agyrs_core::limits::{HostKind, HostProfile};
 use agyrs_win32::win32::set_startup_env;
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) fn configure(command: Option<&str>) {
     let codex_mcp = matches!(command, None | Some("mcp"))
@@ -20,18 +20,37 @@ pub(super) fn configure(command: Option<&str>) {
     }
 }
 
+fn default_directory(
+    get: &impl Fn(&str) -> Option<OsString>,
+    name: &str,
+    leaf: &str,
+) -> Option<PathBuf> {
+    if get(name).is_some_and(|path| Path::new(&path).is_absolute()) {
+        return None;
+    }
+    let local = PathBuf::from(get("LOCALAPPDATA")?);
+    local
+        .is_absolute()
+        .then(|| local.join("agyrs-codex").join(leaf))
+}
+
+pub(super) fn ipc_directory() -> Option<PathBuf> {
+    default_directory(
+        &|name| std::env::var_os(name),
+        agyrs_mcp::ipc::ENV_IPC_DIR,
+        "ipc",
+    )
+    .or_else(agyrs_mcp::ipc::resolve_ipc_runtime_dir)
+}
+
 fn configure_directories(
     get: impl Fn(&str) -> Option<OsString>,
     mut set: impl FnMut(&str, &OsStr),
 ) {
-    let Some(local) = get("LOCALAPPDATA").filter(|path| Path::new(path).is_absolute()) else {
-        return;
-    };
-    let root = Path::new(&local).join("agyrs-codex");
     // Both processes must agree even when the host also supplies its own PLUGIN_DATA.
     for (name, leaf) in [("AGYRS_IPC_DIR", "ipc"), ("AGYRS_PLUGIN_DATA", "data")] {
-        if !get(name).is_some_and(|path| Path::new(&path).is_absolute()) {
-            set(name, root.join(leaf).as_os_str());
+        if let Some(path) = default_directory(&get, name, leaf) {
+            set(name, path.as_os_str());
         }
     }
 }

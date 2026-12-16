@@ -373,6 +373,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
         &[
             ("action", "--action"),
             ("query", "--query"),
+            ("patch", "--patch"),
             ("since_rev", "--since-rev"),
             ("history_impact", "--history-impact"),
             ("cwd", "--cwd"),

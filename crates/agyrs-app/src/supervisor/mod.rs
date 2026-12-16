@@ -1,11 +1,13 @@
 //! Thin stdio supervisor implementing blue-green MCP hot-reload and busy-defer handover.
 
+mod codex;
 pub mod control;
 mod output;
 pub mod protocol;
 mod proxy;
 pub mod reload_cli;
 mod reload_flow;
+mod reload_requests;
 mod traffic;
 pub mod worker;
 
@@ -239,7 +241,7 @@ where
                             draining = true;
                             while let Ok(cmd) = cmd_rx.try_recv() {
                                 match cmd {
-                                    ControlCommand::Reload(req) => ctx.followup_reloads.push(req),
+                                    ControlCommand::Reload(req) | ControlCommand::ReloadCodex { request: req, .. } => ctx.followup_reloads.push(req),
                                     ControlCommand::Status(_) => ctx.handle_control_command(cmd).await?,
                                 }
                             }

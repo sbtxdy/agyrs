@@ -163,6 +163,10 @@ async fn native_batch_mcp_schema_and_synchronous_admission_agree() {
         json!({"program":"git", "args":[1]}),
         json!({"program":"git", "args":[], "unknown":true}),
         json!({"command":"git", "shell":"native"}),
+        json!({"command":"git", "mutex":""}),
+        json!({"command":"git", "mutex":"1bad"}),
+        json!({"command":"git", "mutex":"bad-tag"}),
+        json!({"command":"git", "mutex":"x".repeat(33)}),
         json!({"program":"git", "args":[], "timeout_ms":FOREGROUND_MS + 1}),
     ] {
         let reply = call(json!({
@@ -255,6 +259,168 @@ async fn native_batch_cancel_skips_launch_and_finalizer_without_resume() {
         assert_eq!(out["results"][i]["error_code"], "EXEC_CANCELLED");
     }
     assert!(out.get("resume_id").is_none());
+}
+
+#[test]
+fn mutex_cannot_resume_when_a_synchronous_stop_is_unconfirmed() {
+    let slots = [
+        BatchSlot {
+            value: json!({"still_running":true,"kill_failed":true}),
+            clean_success: false,
+        },
+        BatchSlot {
+            value: json!({"status":"not_started", "reason":"waiting_mutex"}),
+            clean_success: false,
+        },
+    ];
+    assert!(resume::snapshot(&slots).is_none());
+}
+
+#[tokio::test]
+async fn mutex_cancel_hands_off_only_the_owner_and_stops_dispatch() {
+    if crate::env::detect_python(false, Duration::from_secs(3), CancellationToken::new())
+        .await
+        .is_err()
+    {
+        let _ = crate::shared::require_env_test("batch mutex cancel: Python unavailable");
+        return;
+    }
+    let svc = ExecutionService::with_config(execution_config());
+    let req = serde_json::from_value(json!({
+        "cwd":std::env::temp_dir(), "concurrency":3, "fail_fast":true,
+        "commands":[
+            {"mutex":"m", "shell":"python", "command":"import time; time.sleep(10)"},
+            {"mutex":"M", "program":"missing.exe", "args":[]},
+            {"mutex":"m", "program":"cleanup.exe", "args":[], "finally":true}
+        ]
+    }))
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let stop = async {
+        while svc.in_flight_count() == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        cancel.cancel();
+    };
+    let run = svc.execute_batch(req, cancel.clone(), None, None);
+    let (out, ()) = tokio::time::timeout(Duration::from_secs(8), async { tokio::join!(run, stop) })
+        .await
+        .unwrap();
+    svc.close().await;
+    let out = out.unwrap();
+    assert_eq!(out["handed_off"], 1, "{out}");
+    assert_eq!(out["not_started"], 2);
+    assert!(out["results"][0]["job_id"].is_string());
+    for idx in [1, 2] {
+        assert_eq!(out["results"][idx]["error_code"], "EXEC_CANCELLED");
+    }
+    assert!(out.get("resume_id").is_none());
+}
+
+#[tokio::test]
+async fn mutex_resume_restores_dag_files_and_runs_finalizer_after_waiters() {
+    if crate::env::detect_python(false, Duration::from_secs(3), CancellationToken::new())
+        .await
+        .is_err()
+    {
+        let _ = crate::shared::require_env_test("batch mutex resume: Python unavailable");
+        return;
+    }
+    let svc = ExecutionService::with_config(execution_config());
+    let mut req: BatchRequest = serde_json::from_value(json!({
+        "cwd":std::env::temp_dir(), "foreground_wait_ms":1000, "shell":"python",
+        "commands":[
+            {"id":"src", "mutex":"build", "raw_file":true, "command":"import time; time.sleep(2); print('abc', end='')"},
+            {"id":"peer", "mutex":"build", "command":"print('peer', end='')"},
+            {"id":"read", "mutex":"build", "inputs":["src","peer"],
+             "command":"import os; print(os.environ['OUT_src'], open(os.environ['FILE_src'], 'rb').read().hex(), os.environ['OUT_peer'], end='')"},
+            {"finally":true, "mutex":"build", "inputs":["read"], "command":"import os; print(os.environ['OUT_read'])"}
+        ]
+    })).unwrap();
+    let run = |req| svc.execute_batch(req, CancellationToken::new(), None, None);
+    let first = run(req.clone()).await.unwrap();
+    assert_eq!(first["handed_off"], 1, "{first}");
+    assert_eq!(first["results"][1]["reason"], "waiting_mutex");
+    assert_eq!(first["results"][2]["reason"], "waiting_upstream");
+    assert_eq!(first["results"][3]["reason"], "finalizer_pending");
+    let job = svc
+        .jobs()
+        .get_job(first["results"][0]["job_id"].as_str().unwrap())
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), job.wait_finished())
+        .await
+        .unwrap();
+    req.resume_id = Some(first["resume_id"].as_str().unwrap().to_owned());
+    req.foreground_wait_ms = None;
+    let resumed = run(req).await.unwrap();
+    svc.close().await;
+    assert_eq!(resumed["ok"], true, "{resumed}");
+    assert_eq!(resumed["results"][0]["reused"], true);
+    assert_eq!(
+        resumed["results"][3]["stdout"].as_str().unwrap().trim(),
+        "abc 616263 peer"
+    );
+}
+
+#[tokio::test]
+async fn mutex_without_ids_waits_for_handoff_timeout_and_resumes_only_its_peers() {
+    let Ok(python) =
+        crate::env::detect_python(false, Duration::from_secs(3), CancellationToken::new()).await
+    else {
+        let _ = crate::shared::require_env_test("batch mutex: Python unavailable");
+        return;
+    };
+    let svc = ExecutionService::with_config(execution_config());
+    let mut req: BatchRequest = serde_json::from_value(json!({
+        "cwd":std::env::temp_dir(), "concurrency":2, "foreground_wait_ms":1200,
+        "commands":[
+            {"mutex":"Build", "program":python, "args":["-c", "import time; time.sleep(10)"], "timeout_ms":3000},
+            {"mutex":"build", "shell":"python", "command":"print('second')"},
+            {"mutex":"BUILD", "program":python, "args":["-c", "print('third')"]},
+            {"program":python, "args":["-c", "print('free')"]}
+        ]
+    })).unwrap();
+    let run = |req| {
+        svc.execute_batch(
+            req,
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+    };
+    let first = run(req.clone()).await.unwrap();
+    assert_eq!(first["handed_off"], 1, "{first}");
+    assert_eq!(first["succeeded"], 1);
+    assert_eq!(first["not_started"], 2);
+    for idx in [1, 2] {
+        assert_eq!(first["results"][idx]["reason"], "waiting_mutex");
+        assert!(first["results"][idx].get("audit_id").is_none());
+    }
+    let job_id = first["results"][0]["job_id"].as_str().unwrap();
+    let job = svc.jobs().get_job(job_id).unwrap();
+    req.resume_id = Some(first["resume_id"].as_str().unwrap().to_owned());
+    req.foreground_wait_ms = None;
+    let mut changed = req.clone();
+    changed.commands[1].mutex = None;
+    assert!(run(changed).await.unwrap_err().contains("changed"));
+    assert!(run(req.clone()).await.unwrap_err().contains("Waiting"));
+    tokio::time::timeout(Duration::from_secs(15), job.wait_finished())
+        .await
+        .unwrap();
+    let resumed = run(req).await.unwrap();
+    svc.close().await;
+    assert_eq!(resumed["failed"], 1, "{resumed}");
+    assert_eq!(resumed["succeeded"], 3);
+    assert_eq!(resumed["results"][0]["timed_out"], true);
+    assert_eq!(resumed["results"][0]["prior_job_id"], job_id);
+    assert_eq!(resumed["results"][3]["reused"], true);
+    for (idx, expected) in [(1, "second"), (2, "third")] {
+        assert_eq!(
+            resumed["results"][idx]["stdout"].as_str().unwrap().trim(),
+            expected
+        );
+    }
+    assert!(resumed.get("resume_id").is_none());
 }
 
 #[tokio::test]

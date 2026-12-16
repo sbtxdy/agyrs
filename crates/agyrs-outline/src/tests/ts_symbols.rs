@@ -177,14 +177,17 @@ fn extracts_cpp_java_csharp_php_ruby_and_config_markup() {
     assert!(java[0].children[0].exported);
     assert!(!java[0].children[1].exported);
 
-    let cs = extract(
-        "Service.cs",
-        "namespace MyApp {\n  public class Service {\n    public void Run() {}\n    private void Secret() {}\n  }\n}\n",
-    );
-    assert_eq!(cs.len(), 1);
-    assert_eq!(cs[0].kind, "namespace");
-    assert_eq!(cs[0].children.len(), 1);
-    assert_eq!(cs[0].children[0].children.len(), 2);
+    #[cfg(feature = "full")]
+    {
+        let cs = extract(
+            "Service.cs",
+            "namespace MyApp {\n  public class Service {\n    public void Run() {}\n    private void Secret() {}\n  }\n}\n",
+        );
+        assert_eq!(cs.len(), 1);
+        assert_eq!(cs[0].kind, "namespace");
+        assert_eq!(cs[0].children.len(), 1);
+        assert_eq!(cs[0].children[0].children.len(), 2);
+    }
 
     let json_syms = extract(
         "config.jsonc",
@@ -238,23 +241,26 @@ fn extracts_cpp_java_csharp_php_ruby_and_config_markup() {
     assert_eq!(bash_syms[0].name, "build");
     assert_eq!(bash_syms[1].name, "clean");
 
-    let php_syms = extract(
-        "User.php",
-        "<?php\nclass User {\n  public function save() {}\n  private function hash() {}\n}\n",
-    );
-    assert_eq!(php_syms.len(), 1);
-    assert_eq!(php_syms[0].children.len(), 2);
-    assert!(php_syms[0].children[0].exported);
-    assert!(!php_syms[0].children[1].exported);
+    #[cfg(feature = "full")]
+    {
+        let php_syms = extract(
+            "User.php",
+            "<?php\nclass User {\n  public function save() {}\n  private function hash() {}\n}\n",
+        );
+        assert_eq!(php_syms.len(), 1);
+        assert_eq!(php_syms[0].children.len(), 2);
+        assert!(php_syms[0].children[0].exported);
+        assert!(!php_syms[0].children[1].exported);
 
-    let ruby_syms = extract(
-        "worker.rb",
-        "class Worker\n  def run\n    1\n  end\n  private\n  def secret\n    2\n  end\nend\n",
-    );
-    assert_eq!(ruby_syms.len(), 1);
-    assert_eq!(ruby_syms[0].children.len(), 2);
-    assert!(ruby_syms[0].children[0].exported);
-    assert!(!ruby_syms[0].children[1].exported);
+        let ruby_syms = extract(
+            "worker.rb",
+            "class Worker\n  def run\n    1\n  end\n  private\n  def secret\n    2\n  end\nend\n",
+        );
+        assert_eq!(ruby_syms.len(), 1);
+        assert_eq!(ruby_syms[0].children.len(), 2);
+        assert!(ruby_syms[0].children[0].exported);
+        assert!(!ruby_syms[0].children[1].exported);
+    }
 }
 
 #[test]
@@ -443,8 +449,10 @@ public class Outer {
     assert!(!hidden.exported);
     assert!(hidden.children.iter().all(|c| !c.exported));
 
-    // C# interfaces: methods and properties inherit public semantics unless private/internal/protected
-    let cs_src = "\
+    #[cfg(feature = "full")]
+    {
+        // C# interfaces: methods and properties inherit public semantics unless private/internal/protected
+        let cs_src = "\
 namespace Demo {
     public interface IUserRepo {
         string Get(int id);
@@ -459,50 +467,51 @@ namespace Demo {
     }
 }
 ";
-    let cs = extract("Repo.cs", cs_src);
-    let ns = &cs[0];
-    let repo = ns
-        .children
-        .iter()
-        .find(|s| s.name == "IUserRepo")
-        .expect("IUserRepo");
-    assert!(repo.exported);
-    assert!(
-        repo.children
-            .iter()
-            .any(|c| c.kind == "method" && c.name == "Get" && c.exported)
-    );
-    assert!(
-        repo.children
-            .iter()
-            .any(|c| c.kind == "property" && c.name == "Name" && c.exported)
-    );
-    assert!(
-        repo.children
-            .iter()
-            .any(|c| c.name == "Audit" && !c.exported)
-    );
-
-    let local_repo = ns
-        .children
-        .iter()
-        .find(|s| s.name == "ILocalRepo")
-        .expect("ILocalRepo");
-    assert!(local_repo.exported);
-    assert!(
-        local_repo
+        let cs = extract("Repo.cs", cs_src);
+        let ns = &cs[0];
+        let repo = ns
             .children
             .iter()
-            .any(|c| c.name == "Ping" && c.exported)
-    );
+            .find(|s| s.name == "IUserRepo")
+            .expect("IUserRepo");
+        assert!(repo.exported);
+        assert!(
+            repo.children
+                .iter()
+                .any(|c| c.kind == "method" && c.name == "Get" && c.exported)
+        );
+        assert!(
+            repo.children
+                .iter()
+                .any(|c| c.kind == "property" && c.name == "Name" && c.exported)
+        );
+        assert!(
+            repo.children
+                .iter()
+                .any(|c| c.name == "Audit" && !c.exported)
+        );
 
-    let internal_repo = ns
-        .children
-        .iter()
-        .find(|s| s.name == "IInternalRepo")
-        .expect("IInternalRepo");
-    assert!(!internal_repo.exported);
-    assert!(internal_repo.children.iter().all(|c| !c.exported));
+        let local_repo = ns
+            .children
+            .iter()
+            .find(|s| s.name == "ILocalRepo")
+            .expect("ILocalRepo");
+        assert!(local_repo.exported);
+        assert!(
+            local_repo
+                .children
+                .iter()
+                .any(|c| c.name == "Ping" && c.exported)
+        );
+
+        let internal_repo = ns
+            .children
+            .iter()
+            .find(|s| s.name == "IInternalRepo")
+            .expect("IInternalRepo");
+        assert!(!internal_repo.exported);
+        assert!(internal_repo.children.iter().all(|c| !c.exported));
+    }
 
     // Python: dunder methods in public classes are exported; _private and __mangled stay private
     let py_src = "\
@@ -733,7 +742,9 @@ public class L1 {
             .any(|m| m.kind == "method" && m.name == "hide" && !m.exported)
     );
 
-    let cs_src = "\
+    #[cfg(feature = "full")]
+    {
+        let cs_src = "\
 namespace N1 {
   namespace N2 {
     public class C1 {
@@ -746,17 +757,18 @@ namespace N1 {
   }
 }
 ";
-    let cs = extract("Deep.cs", cs_src);
-    let n1 = cs.iter().find(|s| s.name == "N1").expect("N1");
-    let n2 = n1.children.iter().find(|s| s.name == "N2").expect("N2");
-    let c1 = n2.children.iter().find(|s| s.name == "C1").expect("C1");
-    let c2 = c1.children.iter().find(|s| s.name == "C2").expect("C2");
-    let c3 = c2.children.iter().find(|s| s.name == "C3").expect("C3");
-    assert!(
-        c3.children
-            .iter()
-            .any(|m| m.kind == "method" && m.name == "Execute" && m.exported)
-    );
+        let cs = extract("Deep.cs", cs_src);
+        let n1 = cs.iter().find(|s| s.name == "N1").expect("N1");
+        let n2 = n1.children.iter().find(|s| s.name == "N2").expect("N2");
+        let c1 = n2.children.iter().find(|s| s.name == "C1").expect("C1");
+        let c2 = c1.children.iter().find(|s| s.name == "C2").expect("C2");
+        let c3 = c2.children.iter().find(|s| s.name == "C3").expect("C3");
+        assert!(
+            c3.children
+                .iter()
+                .any(|m| m.kind == "method" && m.name == "Execute" && m.exported)
+        );
+    }
 }
 
 #[test]
@@ -818,7 +830,9 @@ public class PublicOuter {
         priv_inner.children
     );
 
-    let cs_src = "\
+    #[cfg(feature = "full")]
+    {
+        let cs_src = "\
 namespace Demo {
     internal class InternalSvc {
         public void Help() {}
@@ -838,48 +852,49 @@ namespace Demo {
     }
 }
 ";
-    let cs = extract("Svc.cs", cs_src);
-    let ns = cs.iter().find(|s| s.name == "Demo").expect("Demo");
-    let internal_svc = ns
-        .children
-        .iter()
-        .find(|s| s.name == "InternalSvc")
-        .expect("InternalSvc");
-    assert!(!internal_svc.exported);
-    assert!(
-        internal_svc.children.iter().all(|c| !c.exported),
-        "public members/delegates inside internal C# class must not be exported: {:?}",
-        internal_svc.children
-    );
-    let cs_nested = internal_svc
-        .children
-        .iter()
-        .find(|c| c.name == "NestedPublic")
-        .expect("NestedPublic");
-    assert!(!cs_nested.exported);
-    assert!(cs_nested.children.iter().all(|c| !c.exported));
-
-    let pub_svc = ns
-        .children
-        .iter()
-        .find(|s| s.name == "PublicSvc")
-        .expect("PublicSvc");
-    assert!(pub_svc.exported);
-    assert!(
-        pub_svc
+        let cs = extract("Svc.cs", cs_src);
+        let ns = cs.iter().find(|s| s.name == "Demo").expect("Demo");
+        let internal_svc = ns
             .children
             .iter()
-            .any(|c| c.kind == "delegate" && c.name == "PublicCb" && c.exported)
-    );
-    let hidden = pub_svc
-        .children
-        .iter()
-        .find(|c| c.name == "Hidden")
-        .expect("Hidden");
-    assert!(!hidden.exported);
-    assert!(
-        hidden.children.iter().all(|c| !c.exported),
-        "public members/delegates inside private C# class must not be exported: {:?}",
-        hidden.children
-    );
+            .find(|s| s.name == "InternalSvc")
+            .expect("InternalSvc");
+        assert!(!internal_svc.exported);
+        assert!(
+            internal_svc.children.iter().all(|c| !c.exported),
+            "public members/delegates inside internal C# class must not be exported: {:?}",
+            internal_svc.children
+        );
+        let cs_nested = internal_svc
+            .children
+            .iter()
+            .find(|c| c.name == "NestedPublic")
+            .expect("NestedPublic");
+        assert!(!cs_nested.exported);
+        assert!(cs_nested.children.iter().all(|c| !c.exported));
+
+        let pub_svc = ns
+            .children
+            .iter()
+            .find(|s| s.name == "PublicSvc")
+            .expect("PublicSvc");
+        assert!(pub_svc.exported);
+        assert!(
+            pub_svc
+                .children
+                .iter()
+                .any(|c| c.kind == "delegate" && c.name == "PublicCb" && c.exported)
+        );
+        let hidden = pub_svc
+            .children
+            .iter()
+            .find(|c| c.name == "Hidden")
+            .expect("Hidden");
+        assert!(!hidden.exported);
+        assert!(
+            hidden.children.iter().all(|c| !c.exported),
+            "public members/delegates inside private C# class must not be exported: {:?}",
+            hidden.children
+        );
+    }
 }

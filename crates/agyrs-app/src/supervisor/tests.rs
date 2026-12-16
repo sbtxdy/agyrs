@@ -243,6 +243,9 @@ fn scripted_worker(tools: Vec<Value>, active_jobs: Arc<AtomicU64>, mode: &'stati
                     }),
                 };
                 let _ = write_framed(&mut write_half, WireFormat::Ndjson, reply.to_string()).await;
+                if mode == "exit_after_tools" && method == "tools/list" {
+                    break;
+                }
                 if mode == "crash_after_drain" && method == "agyrs/drainStatus" {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                     break;

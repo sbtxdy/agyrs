@@ -508,7 +508,8 @@ async fn run_rename_symbol_inner(
         notify_after_write(
             &changed_paths,
             created,
-            call.notify_peer.then_some(cwd),
+            cwd,
+            call.notify_peer,
             call.cancel.as_ref(),
         )
         .await;
@@ -533,24 +534,31 @@ async fn run_rename_symbol_inner(
 pub(crate) async fn notify_after_write(
     paths: &[PathBuf],
     created: Vec<PathBuf>,
-    peer_root: Option<&Path>,
+    cwd: &Path,
+    notify_peer: bool,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) {
     if paths.is_empty() {
         return;
     }
     let paths = paths.to_vec();
-    let peer_root = peer_root.map(Path::to_owned);
+    let cwd = cwd.to_owned();
+    let notify_broker = crate::ipc::broker::eligible(LspManager::global());
     let delivery = tokio::spawn(async move {
         let peer = async {
-            if let Some(root) = peer_root {
-                crate::ipc::client::notify_peer_writes(&root, &paths).await;
+            if notify_peer {
+                crate::ipc::client::notify_peer_writes(&cwd, &paths).await;
             }
         };
         let lsp = LspManager::global();
         tokio::join!(
             peer,
-            lsp.notify_paths_changed_with_creations(&paths, &created)
+            lsp.notify_paths_changed_with_creations(&paths, &created),
+            async {
+                if notify_broker {
+                    let _ = crate::ipc::broker::invalidate(&cwd, &paths, &created).await;
+                }
+            }
         );
     });
     if cancel.is_some_and(tokio_util::sync::CancellationToken::is_cancelled) {
@@ -600,12 +608,13 @@ pub(crate) async fn notify_after_apply(
             }
         }
     }
-    notify_after_write(&changed, created, notify_peer.then_some(cwd), cancel).await;
+    notify_after_write(&changed, created, cwd, notify_peer, cancel).await;
 }
 
 pub(crate) async fn notify_after_checkpoint(
     out: &mut ToolOutput,
-    peer_root: Option<&Path>,
+    cwd: &Path,
+    notify_peer: bool,
     cancel: Option<&tokio_util::sync::CancellationToken>,
 ) {
     let Some(data) = out
@@ -628,7 +637,7 @@ pub(crate) async fn notify_after_checkpoint(
         .filter_map(Value::as_str)
         .map(PathBuf::from)
         .collect();
-    notify_after_write(&paths, Vec::new(), peer_root, cancel).await;
+    notify_after_write(&paths, Vec::new(), cwd, notify_peer, cancel).await;
 }
 
 #[cfg(test)]

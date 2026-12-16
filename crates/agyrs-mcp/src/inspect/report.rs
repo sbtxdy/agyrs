@@ -1,4 +1,5 @@
 use super::{Context, Mode, Target, display_rel_path, inspection, read_text_for_lsp};
+use crate::ipc::broker::index::{Lookup, Usage};
 use crate::lsp_pos::{call_tokens, masked_source, outline_short_member as short_name};
 use agyrs_analyze::inspection::SiteKind;
 use agyrs_core::budget::{enforce_char_and_byte_budget, fit_sections};
@@ -259,15 +260,39 @@ impl Context {
             };
             let root = self.root(&def.path)?;
             let rel = display_rel_path(root, &def.path);
-            let (sites, truncated) = inspection::classified_uses(
-                root,
-                &target.symbol,
-                (&rel, def.line, def.free),
-                self.analyzer.as_ref(),
-                self.config.workspace_engine,
-                self.deadline,
-                max_sites,
-            )?;
+            let shared = self.index.as_ref().and_then(|index| {
+                let query = Lookup::Uses {
+                    symbol: target.symbol.clone(),
+                    file: def.path.clone(),
+                    line: def.line,
+                    free: def.free,
+                    limit: max_sites,
+                };
+                index.lookup::<(Vec<Usage>, bool)>(root, query, self.deadline)
+            });
+            let (sites, truncated) = if let Some((hits, truncated)) = shared {
+                let sites = hits
+                    .into_iter()
+                    .filter(|s| self.root(&s.path).is_ok())
+                    .map(|s| inspection::UsageSite {
+                        path: s.path,
+                        line: s.line,
+                        kind: s.kind,
+                        snippet: s.snippet,
+                    })
+                    .collect();
+                (sites, truncated)
+            } else {
+                inspection::classified_uses(
+                    root,
+                    &target.symbol,
+                    (&rel, def.line, def.free),
+                    self.analyzer.as_ref(),
+                    self.config.workspace_engine,
+                    self.deadline,
+                    max_sites,
+                )?
+            };
             scan_incomplete = truncated;
             for site in sites {
                 by_file
@@ -423,13 +448,24 @@ impl Context {
         };
         self.check()?;
         let root = self.root(&def.path)?;
-        let checks = inspection::tier_one_checks(
-            root,
-            display_rel_path(root, &def.path),
-            self.analyzer.as_ref(),
-            self.config.workspace_engine,
-            self.deadline,
-        );
+        let shared = self.index.as_ref().and_then(|index| {
+            index.lookup::<Vec<String>>(
+                root,
+                Lookup::Tests {
+                    file: def.path.clone(),
+                },
+                self.deadline,
+            )
+        });
+        let checks = shared.unwrap_or_else(|| {
+            inspection::tier_one_checks(
+                root,
+                display_rel_path(root, &def.path),
+                self.analyzer.as_ref(),
+                self.config.workspace_engine,
+                self.deadline,
+            )
+        });
         let mut section = "[static] Tier-1 tests".to_string();
         if root != self.cwd {
             section.push_str(&format!(" (cwd {})", root.display()));

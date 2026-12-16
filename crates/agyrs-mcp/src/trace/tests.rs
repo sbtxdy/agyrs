@@ -200,6 +200,7 @@ async fn trace_marks_deferred_bodies_and_warns_on_implicit_receivers() {
             "class Main { void outer(){ next(); } void next(){} }",
             Some("-> Main::next"),
         ),
+        #[cfg(feature = "full")]
         (
             "next.rb",
             "def outer\n next_fn()\nend\ndef next_fn\nend\n",

@@ -27,7 +27,7 @@ const DEFAULT_SERVER_RELOAD_TIMEOUT_MS: u64 = 22_000;
 pub(super) const MIN_RELOAD_TIMEOUT_MS: u64 = 200;
 pub(super) const MAX_RELOAD_TIMEOUT_MS: u64 = 60_000;
 pub(super) const PIPE_CONNECT_BUDGET_MS: u64 = 300;
-pub(super) const RELOAD_USAGE: &str = "Usage: agyrs reload [--plugin-dir DIR] [--expected-sha256 HEX] [--force] [--status] [--timeout-ms N] [--json]";
+pub(super) const RELOAD_USAGE: &str = "Usage: agyrs reload [--plugin-dir DIR] [--codex-version VERSION] [--expected-sha256 HEX] [--force] [--status] [--timeout-ms N] [--json]";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupervisorDiscoveryRecord {
@@ -95,6 +95,10 @@ pub struct StatusRequest {
 
 pub enum ControlCommand {
     Reload(ReloadRequest),
+    ReloadCodex {
+        version: String,
+        request: ReloadRequest,
+    },
     Status(StatusRequest),
 }
 
@@ -473,7 +477,7 @@ pub(super) async fn handle_control_conn<S>(
 
     let op = req.get("op").and_then(Value::as_str).unwrap_or("");
     let resp = match op {
-        "reload" => {
+        "reload" | "reload_codex" => {
             let expected_sha256 = req
                 .get("expected_sha256")
                 .and_then(Value::as_str)
@@ -484,15 +488,35 @@ pub(super) async fn handle_control_conn<S>(
             let wait_timeout = resolve_reload_wait_timeout(&req);
             let started = Instant::now();
             let (tx, rx) = oneshot::channel();
+            let request = ReloadRequest {
+                expected_sha256,
+                force,
+                reply: tx,
+            };
+            let command = if op == "reload_codex" {
+                let version = req
+                    .get("codex_version")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if let Err(error) =
+                    super::codex::validate(version, request.expected_sha256.as_deref())
+                {
+                    let _ = write_ndjson_value(
+                        &mut write_half,
+                        &json!({"ok": false, "status": "failed", "error": error}),
+                    )
+                    .await;
+                    return;
+                }
+                ControlCommand::ReloadCodex {
+                    version: version.to_owned(),
+                    request,
+                }
+            } else {
+                ControlCommand::Reload(request)
+            };
             let send_res = cmd_tx
-                .send_timeout(
-                    ControlCommand::Reload(ReloadRequest {
-                        expected_sha256,
-                        force,
-                        reply: tx,
-                    }),
-                    wait_timeout.min(Duration::from_secs(1)),
-                )
+                .send_timeout(command, wait_timeout.min(Duration::from_secs(1)))
                 .await;
             if send_res.is_err() {
                 json!({"ok": false, "status": "failed", "error": "supervisor shutting down"})

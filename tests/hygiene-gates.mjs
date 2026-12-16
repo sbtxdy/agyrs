@@ -720,13 +720,24 @@ test("APP_BOOL_ENV_LOCKSTEP enforces registration in agyrs-snapshot except AGYRS
     rel: "crates/agyrs-mcp/src/hooks/codex.rs",
     text: 'read_optional_env_bool("AGYRS_CODEX_PATCH_RECEIPT")',
   };
+  const workspaceRefs = [
+    {
+      rel: "crates/agyrs-core/src/workspace/disk_cache.rs",
+      text: '"AGYRS_INDEX_DISK_CACHE" "AGYRS_INDEX_SHARED"',
+    },
+    { rel: "crates/agyrs-core/src/workspace/usn.rs", text: '"AGYRS_INDEX_USN"' },
+    { rel: "crates/agyrs-core/src/workspace/catalog.rs", text: '"AGYRS_NATIVE_SCAN"' },
+    { rel: "crates/agyrs-core/src/workspace/repo_watch.rs", text: '"AGYRS_NATIVE_WATCH"' },
+  ];
+  const brokerRefs = {
+    rel: "crates/agyrs-mcp/src/ipc/broker.rs",
+    text: 'env_var_is_truthy("AGYRS_WORKSPACE_BROKER")',
+  };
   const snapshotAllowed = checkAppBoolEnvLockstep(envFlagsSrc, [
     appRefs,
     codexRefs,
-    {
-      rel: "crates/agyrs-core/src/workspace/disk_cache.rs",
-      text: '"AGYRS_INDEX_DISK_CACHE"',
-    },
+    brokerRefs,
+    ...workspaceRefs,
     {
       rel: "crates/agyrs-snapshot/src/lib.rs",
       text: 'parse_env_bool("AGYRS_STABLE_PREFIX_ONLY", v)',
@@ -737,10 +748,8 @@ test("APP_BOOL_ENV_LOCKSTEP enforces registration in agyrs-snapshot except AGYRS
   const snapshotUnregistered = checkAppBoolEnvLockstep(envFlagsSrc, [
     appRefs,
     codexRefs,
-    {
-      rel: "crates/agyrs-core/src/workspace/disk_cache.rs",
-      text: '"AGYRS_INDEX_DISK_CACHE"',
-    },
+    brokerRefs,
+    ...workspaceRefs,
     {
       rel: "crates/agyrs-snapshot/src/lib.rs",
       text: 'parse_env_bool("AGYRS_STABLE_PREFIX_ONLY", v)\nenv_var_is_truthy("AGYRS_SNAPSHOT_UNREGISTERED")',

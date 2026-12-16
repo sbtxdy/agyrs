@@ -1,0 +1,231 @@
+//! Read-only preview for Codex native patches. The caller scan consumes only the proposed texts.
+mod overlay;
+mod parse;
+mod tests_impact;
+
+use super::callers::{CallerScanResult, CallerSource};
+use super::{
+    DiffImpactRenderInput, DiffImpactRequest, FileDiffStatus, FileVersionPair,
+    MAX_CALLERS_PER_SYMBOL, MIN_CALLERS_PER_SYMBOL, ParsedFileDiff, analyze_file_symbols,
+    collect_caller_targets, format_diff_impact_output, parse_diff_impact_from_json, scan_callers,
+};
+use crate::workspace_io::{DualBudget, Report, compute_checks_budget, validate_checked_cwd};
+use agyrs_core::args::parse_strict_optional_usize;
+use agyrs_core::budget::enforce_char_and_byte_budget;
+use agyrs_core::encoding::normalize_crlf_cow;
+use agyrs_core::lang::is_code_file_for_callers;
+use agyrs_core::rayon_bridge::spawn_rayon;
+use agyrs_core::rev::content_rev;
+use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
+use serde_json::Value;
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+fn is_config(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    name.ends_with(".json")
+        || name.ends_with(".jsonc")
+        || matches!(
+            name.as_str(),
+            "cargo.toml"
+                | "go.mod"
+                | "go.work"
+                | "pnpm-workspace.yaml"
+                | "pyproject.toml"
+                | "setup.py"
+                | "setup.cfg"
+                | ".gitignore"
+                | ".ignore"
+        )
+}
+
+fn check_syntax(
+    root: &Path,
+    pair: &FileVersionPair,
+    analyzer: &dyn AstAnalyzer,
+    notes: &mut Report,
+) {
+    for (side, rel, source) in [
+        ("before", &pair.diff.old_path, &pair.old_text),
+        ("after", &pair.diff.new_path, &pair.new_text),
+    ] {
+        let Some(text) = source else { continue };
+        let path = root.join(rel);
+        if !analyzer.is_supported_path(&path) {
+            notes.coverage.scan_gap("unsupported_ast");
+            if agyrs_core::lang::missing_grammar(analyzer, &path).is_some() {
+                notes.coverage.scan_gap("missing_grammar");
+            }
+            continue;
+        }
+        let syntax = analyzer.check_syntax(&path, text);
+        if let Some(issue) = syntax.issues.first() {
+            notes.coverage.scan_gap("syntax_error");
+            let _ = writeln!(
+                notes.text,
+                "[partial] Syntax error {side} {rel}:{}:{} ({})",
+                issue.line, issue.column, issue.kind
+            );
+        } else if !syntax.supported {
+            notes.coverage.scan_gap("syntax_unavailable");
+            let _ = writeln!(
+                notes.text,
+                "[partial] Syntax check unavailable {side} {rel}"
+            );
+        }
+    }
+}
+
+fn preview(
+    root: &Path,
+    patch: &str,
+    request: DiffImpactRequest,
+    analyzer: &dyn AstAnalyzer,
+    deadline: Instant,
+    budget: DualBudget,
+) -> Result<Report, String> {
+    let pairs = overlay::apply(root, patch, analyzer, deadline)?;
+    let mut notes = Report::complete("");
+    let mut revisions = String::new();
+    let mut summaries = Vec::new();
+    for pair in &pairs {
+        if Instant::now() >= deadline {
+            return Err("preview deadline exceeded during symbol extraction".into());
+        }
+        if let Some(source) = &pair.old_text {
+            let rev = content_rev(&normalize_crlf_cow(source));
+            let _ = write!(revisions, "\n- {} rev={rev}", pair.diff.old_path);
+        }
+        check_syntax(root, pair, analyzer, &mut notes);
+        summaries.push(analyze_file_symbols(pair, root, analyzer));
+    }
+    if !revisions.is_empty() {
+        revisions.insert_str(0, "\n\nSource versions");
+    }
+    let targets = collect_caller_targets(if request.with_callers {
+        &summaries
+    } else {
+        &[]
+    });
+    let need_callers = !targets.targets.is_empty();
+    let mut snapshot = if request.with_tests || need_callers {
+        overlay::snapshot(root, &pairs, analyzer, deadline)
+    } else {
+        overlay::Snapshot::default()
+    };
+    for name in &snapshot.missing_grammars {
+        notes.coverage.scan_gap("missing_grammar");
+        let _ = writeln!(
+            notes.text,
+            "[partial] {}",
+            agyrs_core::lang::grammar_unavailable(name)
+        );
+    }
+    let tests = if request.with_tests {
+        tests_impact::suggest(
+            root,
+            &pairs,
+            &snapshot,
+            notes.coverage.scan_complete(),
+            analyzer,
+            deadline,
+            DualBudget::new(budget.chars / 3, budget.bytes / 3),
+        )
+    } else {
+        Report::complete("")
+    };
+    let scan = if need_callers {
+        snapshot.files.retain(|(rel, _)| {
+            is_code_file_for_callers(Path::new(rel)) && analyzer.is_supported_path(Path::new(rel))
+        });
+        scan_callers(
+            root,
+            &targets.targets,
+            request
+                .max_callers_per_symbol
+                .clamp(MIN_CALLERS_PER_SYMBOL, MAX_CALLERS_PER_SYMBOL),
+            analyzer,
+            CallerSource::Snapshot {
+                files: std::mem::take(&mut snapshot.files),
+                partial: snapshot.partial,
+            },
+            deadline,
+        )
+    } else {
+        CallerScanResult::default()
+    };
+    overlay::validate_sources(root, &pairs, &snapshot, deadline)?;
+    let spare = budget.sub(&notes.text).sub(&tests.text);
+    let main = if revisions.len() <= spare.bytes / 3 && revisions.chars().count() <= spare.chars / 3
+    {
+        spare.sub(&revisions)
+    } else {
+        spare
+    };
+    let mut report = format_diff_impact_output(&DiffImpactRenderInput {
+        scope_label: "read-only patch preview",
+        summaries: &summaries,
+        caller_reports: &scan.reports,
+        with_callers: request.with_callers,
+        caller_scan_truncated: scan.truncated,
+        skipped_caller_symbols: &targets.skipped_symbols,
+        noise_skipped_symbols: &targets.noise_skipped_symbols,
+        diff_truncated: false,
+        untracked_files: &[],
+        untracked_incomplete_reason: None,
+        max_chars: main.chars,
+        max_bytes: main.bytes,
+    });
+    report.coverage.merge(&notes.coverage);
+    report.coverage.merge(&tests.coverage);
+    report.text = report.text.replacen("Diff Impact", "Patch Impact", 1);
+    report.text.insert_str(0, &notes.text);
+    report.text.push_str(&tests.text);
+    report.text.push_str(&revisions);
+    Ok(Report::bounded(report.text, budget, report.coverage))
+}
+
+pub(crate) async fn run(
+    mut args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    analyzer: Arc<dyn AstAnalyzer>,
+) -> ToolOutput {
+    let patch = args.as_object_mut().and_then(|m| m.remove("patch"));
+    // Even a malformed option must respect the caller's output ceiling.
+    let requested = parse_strict_optional_usize(args.get("max_chars"), "max_chars")
+        .ok()
+        .flatten();
+    let (budget, deadline) = compute_checks_budget(&config, requested);
+    let error = |message: &str| {
+        ToolOutput::err(enforce_char_and_byte_budget(
+            message,
+            budget.chars,
+            budget.bytes,
+        ))
+    };
+    let Some(Value::String(patch)) = patch else {
+        return error("patch_impact requires 'patch' containing a Codex *** Begin Patch block");
+    };
+    let request = match parse_diff_impact_from_json(&args) {
+        Ok(request) => request,
+        Err(err) => return error(&err.text),
+    };
+    let root = match validate_checked_cwd(base_cwd) {
+        Ok(root) => root,
+        Err(err) => return error(&err.text),
+    };
+    match spawn_rayon(move || preview(&root, &patch, request, analyzer.as_ref(), deadline, budget))
+        .await
+    {
+        Some(Ok(report)) => report.into_output(),
+        Some(Err(message)) => error(&format!("patch_impact: {message}")),
+        None => error("Internal error: patch_impact worker panicked."),
+    }
+}

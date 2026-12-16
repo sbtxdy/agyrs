@@ -1,16 +1,19 @@
 //! Blue-green reload transitions, worker crash recovery, and supervisor shutdown.
 
-use super::control::{ControlCommand, ReloadOutcome, StatusOutcome};
-use super::protocol::{SwappedWorker, compute_tools_digest, handshake_and_probe_worker};
+use super::control::ReloadOutcome;
+use super::protocol::{
+    SwappedWorker, ToolsDigest, compute_tools_digest, handshake_and_probe_worker, write_framed,
+};
 use super::proxy::{ActiveWorker, ProxyCtx, ProxyState, ReloadPlan, SwapInFlight};
 use super::worker::{WorkerIo, schedule_shutdown, spawn_worker_reader};
+use agyrs_core::mcp_proto::WireFormat;
 use serde_json::{Map, Value, json};
 use std::io;
 use std::sync::Arc;
 use tokio::time::{Duration, Instant};
 
 pub(super) const DRAIN_QUEUE_TIMEOUT: Duration = Duration::from_secs(10);
-const DRAIN_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub(super) const DRAIN_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const TOOLS_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub(super) const DEFER_RECHECK_INTERVAL: Duration = Duration::from_secs(2);
 const CRASH_WINDOW: Duration = Duration::from_secs(10);
@@ -80,6 +83,53 @@ async fn recover_worker<T, F: Future<Output = Result<T, String>>>(
         .map_err(|_| "worker recovery exceeded its total deadline".to_owned())?
 }
 
+fn ipc_notification(paused: bool) -> String {
+    json!({
+        "jsonrpc": "2.0", "method": agyrs_core::mcp_proto::WORKER_IPC_PAUSE,
+        "params": { "paused": paused },
+    })
+    .to_string()
+}
+
+impl ReloadPlan {
+    async fn prepare_candidate(
+        &self,
+        candidate: &mut SwappedWorker,
+        active: Option<ToolsDigest>,
+        activate: bool,
+    ) -> Result<(), String> {
+        let worker = &mut candidate.worker;
+        if !self.accepts(worker.sha256.as_deref()) {
+            return Err(format!(
+                "replacement SHA-256 {} did not match requested build",
+                worker.sha256.as_deref().unwrap_or("unknown")
+            ));
+        }
+        if self.codex_target.is_some() {
+            let current = active.and_then(|digest| digest.contract);
+            let next = candidate.tools_digest.and_then(|digest| digest.contract);
+            if current.is_none() || current != next {
+                return Err("Codex tool set or schema is incompatible or unavailable".into());
+            }
+        }
+        // Preserve the serving worker and restart path if the replacement closes
+        // stdin immediately after the handshake. Recovery has its own handoff budget.
+        if activate && worker.ipc_starts_paused {
+            let resume = write_framed(
+                &mut worker.stdin,
+                WireFormat::Ndjson,
+                ipc_notification(false),
+            );
+            tokio::time::timeout(DRAIN_PROBE_TIMEOUT, resume)
+                .await
+                .map_err(|_| "replacement IPC activation timed out")?
+                .map_err(|err| format!("replacement IPC activation failed: {err}"))?;
+            worker.ipc_starts_paused = false;
+        }
+        Ok(())
+    }
+}
+
 impl ProxyCtx {
     fn attach_worker(&mut self, worker: WorkerIo) {
         self.fingerprints.abort_all();
@@ -109,7 +159,7 @@ impl ProxyCtx {
 
     async fn publish_active_worker(
         &mut self,
-        new_tools_digest: Option<[u8; 32]>,
+        new_tools_digest: Option<ToolsDigest>,
     ) -> io::Result<()> {
         self.last_active_jobs = Some(0);
         self.last_has_checkpoints = false;
@@ -146,11 +196,7 @@ impl ProxyCtx {
 
     async fn set_ipc_paused(&mut self, paused: bool) -> io::Result<()> {
         if self.ipc_pause_requested != paused {
-            let notification = json!({
-                "jsonrpc": "2.0", "method": agyrs_core::mcp_proto::WORKER_IPC_PAUSE,
-                "params": { "paused": paused },
-            });
-            self.send_to_active_worker(notification.to_string()).await?;
+            self.send_to_active_worker(ipc_notification(paused)).await?;
             self.ipc_pause_requested = paused;
         }
         Ok(())
@@ -172,6 +218,13 @@ impl ProxyCtx {
     }
 
     pub(super) async fn initiate_reload(&mut self, plan: ReloadPlan) -> io::Result<()> {
+        if plan.codex_target.is_some() && self.bootstrap.init_request.is_none() {
+            self.fail_reload(
+                plan,
+                "Codex version changes require an initialized MCP session",
+            );
+            return Ok(());
+        }
         if self.in_flight_client_reqs.is_empty() {
             self.start_drain_probe(plan).await
         } else {
@@ -184,7 +237,7 @@ impl ProxyCtx {
     }
 
     fn spawn_swap_task(&mut self, plan: ReloadPlan, mut recovery: Option<RecoveryBudget>) {
-        let spawner = Arc::clone(&self.spawner);
+        let spawner = Arc::clone(plan.codex_target.as_ref().unwrap_or(&self.spawner));
         let init = self.bootstrap.init_request.clone();
         let initialized_sent = self.bootstrap.initialized_sent;
         let restore_roots = self.cached_restore_roots();
@@ -234,7 +287,7 @@ impl ProxyCtx {
         self.flush_queued_to_active().await
     }
 
-    async fn defer_reload(&mut self, plan: ReloadPlan, foreground: u64) -> io::Result<()> {
+    async fn defer_reload(&mut self, mut plan: ReloadPlan, foreground: u64) -> io::Result<()> {
         let outcome = ReloadOutcome::deferred(
             self.active.pid,
             self.last_active_jobs.unwrap_or(0),
@@ -248,9 +301,9 @@ impl ProxyCtx {
             );
             return self.recover_unexpected_worker_exit().await;
         }
-        self.reply_reload_waiters(plan.waiters, outcome);
+        self.reply_reload_waiters(std::mem::take(&mut plan.waiters), outcome);
         self.state = ProxyState::ReloadDeferred {
-            expected_sha256: plan.expected_sha256,
+            plan,
             next_probe_at: Instant::now() + DEFER_RECHECK_INTERVAL,
         };
         Ok(())
@@ -335,22 +388,8 @@ impl ProxyCtx {
             }
             Err(format!("swap task failed: {err}"))
         });
-        let (swapped, recovery) = match result {
-            Ok((candidate, budget)) if swap.plan.accepts(candidate.worker.sha256.as_deref()) => {
-                (candidate, budget)
-            }
-            Ok((candidate, _)) => {
-                let worker = candidate.worker;
-                let reason = format!(
-                    "replacement SHA-256 {} did not match requested build",
-                    worker.sha256.as_deref().unwrap_or("unknown")
-                );
-                drop(worker.stdin);
-                schedule_shutdown(&mut self.teardown_tasks, worker.pid, worker.shutdown);
-                self.fail_reload(swap.plan, &reason);
-                self.fail_followup_reloads(self.active.pid, elapsed_ms, &reason);
-                return self.resume_active().await;
-            }
+        let (mut swapped, recovery) = match result {
+            Ok(candidate) => candidate,
             Err(error) => {
                 let recovering = matches!(self.state, ProxyState::Recovering);
                 self.fail_reload(swap.plan, &error);
@@ -362,6 +401,25 @@ impl ProxyCtx {
                 return self.resume_active().await;
             }
         };
+        if let Err(reason) = swap
+            .plan
+            .prepare_candidate(
+                &mut swapped,
+                self.bootstrap.tools_digest,
+                recovery.is_none() && !self.host_input_closed.is_cancelled(),
+            )
+            .await
+        {
+            let worker = swapped.worker;
+            drop(worker.stdin);
+            schedule_shutdown(&mut self.teardown_tasks, worker.pid, worker.shutdown);
+            self.fail_reload(swap.plan, &reason);
+            self.fail_followup_reloads(self.active.pid, elapsed_ms, &reason);
+            return self.resume_active().await;
+        }
+        if let Some(target) = swap.plan.codex_target.as_ref() {
+            self.spawner = Arc::clone(target);
+        }
         self.attach_worker(swapped.worker);
         if let Some(budget) = recovery {
             // Preserve the original deadline even if stdin blocks after a successful
@@ -372,12 +430,6 @@ impl ProxyCtx {
             if !budget.finish_handoff(handoff).await {
                 return self.restart_worker(budget).await;
             }
-        } else if let Err(err) = self.enable_active_ipc().await {
-            self.fail_reload(
-                swap.plan,
-                format!("replacement IPC activation failed: {err}"),
-            );
-            return self.recover_unexpected_worker_exit().await;
         }
         self.publish_active_worker(swapped.tools_digest).await?;
         let outcome = ReloadOutcome {
@@ -452,15 +504,13 @@ impl ProxyCtx {
             ProxyState::ProbingW1Tools { plan, .. } => {
                 self.spawn_swap_task(plan, None);
             }
-            ProxyState::ReloadDeferred {
-                expected_sha256, ..
-            } => {
+            ProxyState::ReloadDeferred { mut plan, .. } => {
                 if self.in_flight_client_reqs.is_empty() {
-                    self.start_drain_probe(ReloadPlan::new(expected_sha256, Vec::new()))
-                        .await?;
+                    plan.started_at = Instant::now();
+                    self.start_drain_probe(plan).await?;
                 } else {
                     self.state = ProxyState::ReloadDeferred {
-                        expected_sha256,
+                        plan,
                         next_probe_at: Instant::now() + DEFER_RECHECK_INTERVAL,
                     };
                 }
@@ -468,117 +518,6 @@ impl ProxyCtx {
             other => {
                 self.state = other;
             }
-        }
-        Ok(())
-    }
-
-    pub(super) async fn handle_control_command(&mut self, cmd: ControlCommand) -> io::Result<()> {
-        match cmd {
-            ControlCommand::Status(req) => {
-                let _ = req.reply.send(StatusOutcome {
-                    ok: true,
-                    pid: std::process::id(),
-                    state: self.state.as_str(),
-                    worker_pid: self.active.pid,
-                    worker_sha256: self.active.sha256.clone(),
-                    active_jobs: self.last_active_jobs,
-                    running_foreground: Some(self.in_flight_client_reqs.len() as u64),
-                    reload_pending: !matches!(self.state, ProxyState::Running),
-                    #[cfg(test)]
-                    output_capacity: self.host_writer.capacity(),
-                    #[cfg(test)]
-                    queued_frames: self.pending_host_queue.len(),
-                });
-            }
-            ControlCommand::Reload(req) => match &mut self.state {
-                ProxyState::Running => {
-                    let check_sha = !req.force && req.expected_sha256.is_some();
-                    if check_sha && req.matches(self.active.sha256.as_deref()) {
-                        self.reply_unchanged(req);
-                    } else if check_sha
-                        && self.active.sha256.is_none()
-                        && !self.fingerprints.is_empty()
-                    {
-                        // An early sync can arrive before the startup hash. Keep forwarding
-                        // normal traffic and let only these reload callers wait for it.
-                        self.state = ProxyState::CheckingHash {
-                            plan: ReloadPlan::new(req.expected_sha256.clone(), vec![req]),
-                            deadline: Instant::now() + DRAIN_PROBE_TIMEOUT,
-                        };
-                    } else {
-                        let plan = ReloadPlan::new(req.expected_sha256.clone(), vec![req]);
-                        self.initiate_reload(plan).await?;
-                    }
-                }
-                ProxyState::ReloadDeferred {
-                    expected_sha256, ..
-                } => {
-                    let check_sha = !req.force && req.expected_sha256.is_some();
-                    if check_sha && req.matches(self.active.sha256.as_deref()) {
-                        self.reply_unchanged(req);
-                    } else {
-                        let merged_sha = if req.force && req.expected_sha256.is_none() {
-                            None
-                        } else {
-                            req.expected_sha256
-                                .clone()
-                                .or_else(|| expected_sha256.clone())
-                        };
-                        let plan = ReloadPlan::new(merged_sha, vec![req]);
-                        self.initiate_reload(plan).await?;
-                    }
-                }
-                ProxyState::CheckingHash { plan, .. }
-                | ProxyState::Draining { plan, .. }
-                | ProxyState::ProbingDrain { plan, .. }
-                | ProxyState::ProbingW1Tools { plan, .. } => {
-                    plan.push(req);
-                }
-                ProxyState::Swapping | ProxyState::Recovering => {
-                    self.followup_reloads.push(req);
-                }
-            },
-        }
-        Ok(())
-    }
-
-    fn reply_unchanged(&self, req: super::control::ReloadRequest) {
-        let outcome = ReloadOutcome {
-            ok: true,
-            status: "unchanged",
-            pid: std::process::id(),
-            old_worker_pid: self.active.pid,
-            new_worker_pid: Some(self.active.pid),
-            requested_sha: None,
-            active_sha: None,
-            active_jobs: 0,
-            running_foreground: self.in_flight_client_reqs.len() as u64,
-            checkpoints_reset: false,
-            elapsed_ms: 0,
-            error: None,
-        };
-        req.complete(outcome, self.active.sha256.as_deref());
-    }
-
-    pub(super) async fn resolve_hash_check(&mut self) -> io::Result<()> {
-        let ProxyState::CheckingHash { mut plan, .. } =
-            std::mem::replace(&mut self.state, ProxyState::Running)
-        else {
-            return Ok(());
-        };
-        plan.expected_sha256 = None;
-        for req in std::mem::take(&mut plan.waiters) {
-            if !req.force
-                && req.expected_sha256.is_some()
-                && req.matches(self.active.sha256.as_deref())
-            {
-                self.reply_unchanged(req);
-            } else {
-                plan.push(req);
-            }
-        }
-        if !plan.waiters.is_empty() {
-            self.initiate_reload(plan).await?;
         }
         Ok(())
     }
@@ -636,32 +575,11 @@ impl ProxyCtx {
             ProxyState::Draining { plan, .. } => {
                 self.start_drain_probe(plan).await?;
             }
-            ProxyState::ReloadDeferred {
-                expected_sha256, ..
-            } => {
-                self.start_drain_probe(ReloadPlan::new(expected_sha256, Vec::new()))
-                    .await?;
+            ProxyState::ReloadDeferred { mut plan, .. } => {
+                plan.started_at = Instant::now();
+                self.start_drain_probe(plan).await?;
             }
             other => self.state = other,
-        }
-        Ok(())
-    }
-
-    async fn process_followup_reloads(&mut self, latest: &ReloadOutcome) -> io::Result<()> {
-        let followups = std::mem::take(&mut self.followup_reloads);
-        if followups.is_empty() {
-            return Ok(());
-        }
-        let mut remaining = ReloadPlan::new(None, Vec::new());
-        for req in followups {
-            if !req.force && req.matches(self.active.sha256.as_deref()) {
-                req.complete(latest.clone(), self.active.sha256.as_deref());
-            } else {
-                remaining.push(req);
-            }
-        }
-        if !remaining.waiters.is_empty() {
-            self.initiate_reload(remaining).await?;
         }
         Ok(())
     }

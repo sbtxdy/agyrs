@@ -10,47 +10,22 @@ use super::fields::{
     extract_go_type_fields, extract_python_class_fields, extract_rust_enum_variants,
     extract_rust_struct_fields,
 };
-use super::walk::tree_sitter_language;
+use super::walk::grammar;
 use super::{c_oo, js};
 
 #[cfg(test)]
 #[path = "../tests/long_symbol_names.rs"]
 mod long_symbol_names;
 
-const TS_PARSER_SLOTS: usize = 19;
+const TS_PARSER_SLOTS: usize = if cfg!(feature = "full") { 19 } else { 16 };
 
 thread_local! {
     static TS_PARSERS: RefCell<[Option<Parser>; TS_PARSER_SLOTS]> =
         const { RefCell::new([const { None }; TS_PARSER_SLOTS]) };
 }
 
-fn ts_lang_slot(lang: FileLang) -> Option<usize> {
-    match lang {
-        FileLang::TypeScript => Some(0),
-        FileLang::Tsx => Some(1),
-        FileLang::JavaScript => Some(2),
-        FileLang::Rust => Some(3),
-        FileLang::Python => Some(4),
-        FileLang::Go => Some(5),
-        FileLang::C => Some(6),
-        FileLang::Cpp => Some(7),
-        FileLang::Java => Some(8),
-        FileLang::CSharp => Some(9),
-        FileLang::Html => Some(10),
-        FileLang::Css => Some(11),
-        FileLang::Json => Some(12),
-        FileLang::Toml => Some(13),
-        FileLang::Yaml => Some(14),
-        FileLang::Bash => Some(15),
-        FileLang::Php => Some(16),
-        FileLang::Ruby => Some(17),
-        FileLang::PowerShell => Some(18),
-        _ => None,
-    }
-}
-
 pub(crate) fn is_ts_lang(lang: FileLang) -> bool {
-    ts_lang_slot(lang).is_some()
+    grammar(lang).is_some()
 }
 
 pub(crate) const MAX_CONTAINER_DEPTH: usize = 8;
@@ -86,25 +61,24 @@ impl<'a> TsCtx<'a> {
     }
 }
 
-fn new_parser_for_lang(lang: FileLang) -> Option<Parser> {
-    let ts_lang = tree_sitter_language(lang)?;
+fn new_parser(language: impl Into<tree_sitter::Language>) -> Option<Parser> {
     let mut parser = Parser::new();
-    parser.set_language(&ts_lang).ok()?;
+    parser.set_language(&language.into()).ok()?;
     Some(parser)
 }
 
 /// Parses `source` using a thread-local `Parser` already configured for `lang`.
 pub(crate) fn parse_tree_for_lang(lang: FileLang, source: &str) -> Option<Tree> {
-    let slot_idx = ts_lang_slot(lang)?;
+    let (slot_idx, language) = grammar(lang)?;
     TS_PARSERS.with(|cell| {
         if let Ok(mut pool) = cell.try_borrow_mut() {
             let slot = &mut pool[slot_idx];
             if slot.is_none() {
-                *slot = Some(new_parser_for_lang(lang)?);
+                *slot = Some(new_parser(language)?);
             }
             return slot.as_mut()?.parse(source, None);
         }
-        new_parser_for_lang(lang)?.parse(source, None)
+        new_parser(language)?.parse(source, None)
     })
 }
 

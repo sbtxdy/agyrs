@@ -17,6 +17,7 @@ use std::path::PathBuf;
 pub(crate) struct ScanStats {
     pub ast: AstPostprocessStats,
     pub definition_page: Option<DefinitionPage>,
+    pub missing_grammars: std::collections::BTreeSet<&'static str>,
 }
 
 pub(crate) struct MatchedFileOutcome {
@@ -40,6 +41,7 @@ pub(crate) enum FileScanOutcome {
     BinarySkip,
     Oversized(String),
     EncodingSkip(String),
+    MissingGrammar(&'static str),
     Unreadable(String),
     TimedOut,
     Cancelled,
@@ -80,6 +82,7 @@ pub(crate) struct QueryAccumulator<'a> {
     pub(crate) per_file_cap_files: Vec<String>,
     pub(crate) omitted_names: Vec<String>,
     pub(crate) ast_stats: AstPostprocessStats,
+    missing_grammars: std::collections::BTreeSet<&'static str>,
     pub(crate) saw_raw_match: bool,
     pub(crate) total_matches: usize,
     pub(crate) truncated: bool,
@@ -121,6 +124,7 @@ impl<'a> QueryAccumulator<'a> {
             per_file_cap_files: Vec::new(),
             omitted_names: Vec::new(),
             ast_stats: AstPostprocessStats::default(),
+            missing_grammars: Default::default(),
             saw_raw_match: false,
             total_matches: 0,
             truncated: false,
@@ -149,6 +153,9 @@ impl<'a> QueryAccumulator<'a> {
             FileScanOutcome::BinarySkip => self.skips.record_binary(),
             FileScanOutcome::Oversized(rel) => self.skips.record_oversized(rel),
             FileScanOutcome::EncodingSkip(rel) => self.skips.record_encoding_skip(rel),
+            FileScanOutcome::MissingGrammar(name) => {
+                self.missing_grammars.insert(name);
+            }
             FileScanOutcome::Unreadable(s) => self.skips.record_unreadable(s),
             FileScanOutcome::Cancelled => {
                 self.cancelled = true;
@@ -296,6 +303,9 @@ impl<'a> QueryAccumulator<'a> {
             FileScanOutcome::BinarySkip => self.skips.record_binary(),
             FileScanOutcome::Oversized(rel) => self.skips.record_oversized(rel),
             FileScanOutcome::EncodingSkip(rel) => self.skips.record_encoding_skip(rel),
+            FileScanOutcome::MissingGrammar(name) => {
+                self.missing_grammars.insert(name);
+            }
             FileScanOutcome::Unreadable(s) => self.skips.record_unreadable(s),
             FileScanOutcome::TimedOut => self.probe_incomplete = true,
             FileScanOutcome::Cancelled => self.cancelled = true,
@@ -370,6 +380,7 @@ impl<'a> QueryAccumulator<'a> {
                         AstPostprocessStats::default()
                     },
                     definition_page: None,
+                    missing_grammars: self.missing_grammars,
                 },
             );
         }
@@ -415,6 +426,7 @@ impl<'a> QueryAccumulator<'a> {
             result,
             ScanStats {
                 ast: self.ast_stats,
+                missing_grammars: self.missing_grammars,
                 definition_page,
             },
         )

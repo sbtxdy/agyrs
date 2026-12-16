@@ -647,7 +647,18 @@ fn sequence_parent(node: Node<'_>) -> Result<Node<'_>, String> {
 }
 
 pub(super) fn compile(language: &str, pattern: &str) -> Result<Box<dyn StructuralPattern>, String> {
-    let (language, _) = agyrs_core::structural::structural_language(language)?;
+    let (language, _) = agyrs_core::structural::structural_language(language).map_err(|error| {
+        if cfg!(feature = "full") {
+            error
+        } else {
+            "unsupported AST language in slim build; use rs, js, ts, tsx, py, go, c, cpp, ps1, java or bash (c-sharp, php and ruby grammars omitted)".into()
+        }
+    })?;
+    if let Some(name) = language.optional_grammar()
+        && !crate::ts::extract::is_ts_lang(language)
+    {
+        return Err(agyrs_core::lang::grammar_unavailable(name));
+    }
     if pattern.len() > MAX_PATTERN_BYTES || pattern.trim().is_empty() || pattern.contains('\0') {
         return Err("AST pattern must be nonempty, fit 4 KiB and contain no NUL".into());
     }

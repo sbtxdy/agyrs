@@ -1,5 +1,7 @@
 //! Workspace walks and bounded file reads for snapshots and the trigram index.
 
+mod native;
+
 use super::FileChangeStamp;
 use super::ast_cache::FileFingerprint;
 use super::repo::{
@@ -298,6 +300,15 @@ pub(super) fn walk_workspace_catalog(
     in_git_repo: bool,
     overrides: Arc<RootIgnore>,
 ) -> WalkedCatalog {
+    if crate::env_flags::env_var_is_truthy("AGYRS_NATIVE_SCAN")
+        && let Some(catalog) = native::walk(root, in_git_repo, &overrides)
+    {
+        return catalog;
+    }
+    walk_with_ignore(root, in_git_repo, overrides)
+}
+
+fn walk_with_ignore(root: &Path, in_git_repo: bool, overrides: Arc<RootIgnore>) -> WalkedCatalog {
     let builder =
         repo_walk_with_overrides(root, MAX_WALK_DEPTH, in_git_repo, Arc::clone(&overrides));
 

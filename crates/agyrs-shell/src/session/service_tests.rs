@@ -229,6 +229,117 @@ async fn native_exec_preserves_windows_argv_exit_logs_timeout_and_cancel() {
     service.close().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn file_lock_attribution_reaches_foreground_and_handed_off_exec_receipts() {
+    use crate::jobs::{ReadJobRequest, read_job};
+    use std::os::windows::fs::OpenOptionsExt;
+
+    if crate::env::detect_pwsh(false, Duration::from_secs(3), CancellationToken::new())
+        .await
+        .is_err()
+    {
+        let _ = crate::shared::require_env_test("file lock attribution: PowerShell unavailable");
+        return;
+    }
+    let dir = std::env::temp_dir();
+    let name = format!("private lock {}.bin", Uuid::new_v4());
+    let path = dir.join(&name);
+    let held = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .share_mode(0)
+        .open(&path)
+        .unwrap();
+    let service = test_service(dir);
+    let mut receipts = Vec::new();
+    for handoff in [false, true] {
+        let stream = if handoff { "Out" } else { "Error" };
+        let req = ExecuteRequest {
+            shell: crate::exec::Runtime::Pwsh,
+            command: format!(
+                r#"try {{ [IO.File]::OpenRead((Join-Path $PWD '{name}')).Dispose() }} catch {{
+                    $code = $_.Exception.GetBaseException().HResult -band 65535
+                    [Console]::Error.WriteLine('driver message')
+                    [Console]::{stream}.WriteLine("failed to open '{name}' (os error $code)")
+                    exit 23
+                }}"#
+            ),
+            foreground_wait_ms: handoff.then_some(1),
+            ..Default::default()
+        };
+        let mut receipt = service
+            .execute(
+                req,
+                CancellationToken::new(),
+                None,
+                Some(COMPACT_SCREEN_BYTES),
+            )
+            .await
+            .unwrap();
+        if handoff {
+            let wait = ReadJobRequest {
+                job_id: Some(receipt["job_id"].as_str().unwrap().to_string()),
+                wait_ms: Some(10_000),
+                ..Default::default()
+            };
+            receipt = read_job(
+                &wait,
+                service.jobs(),
+                CancellationToken::new(),
+                None,
+                Some(COMPACT_SCREEN_BYTES),
+            )
+            .await
+            .unwrap();
+        }
+        receipts.push(receipt);
+    }
+    // A batch item goes through the same launch path but only gets the manual CLI hint.
+    let batch = service
+        .execute_batch(
+            BatchRequest {
+                commands: vec![BatchCommandItem {
+                    shell: Some(crate::exec::Runtime::Pwsh),
+                    command: format!(r#"[Console]::Error.WriteLine("EBUSY: '{name}'"); exit 4"#),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    service.close().await;
+    drop(held);
+    std::fs::remove_file(path).unwrap();
+
+    let item = &batch["results"][0];
+    assert_eq!(item["exit_code"], 4, "{batch}");
+    assert!(
+        item["hint"]
+            .as_str()
+            .unwrap()
+            .contains("agyrs file-locks FILE"),
+        "{item}"
+    );
+    for (receipt, stream) in receipts.iter().zip(["stderr", "stdout"]) {
+        assert_eq!(receipt["exit_code"], 23, "{receipt}");
+        let error = receipt[stream].as_str().unwrap();
+        assert!(
+            error.contains(&format!("failed to open '{name}' (os error 32)")),
+            "{receipt}"
+        );
+        let hint = receipt["hint"].as_str().unwrap();
+        assert!(
+            hint.contains("locked_by=") && hint.contains(&format!("PID {}", std::process::id())),
+            "{receipt}"
+        );
+        assert!(!hint.contains(&name));
+    }
+}
+
 #[tokio::test]
 async fn real_git_bash_foreground_completion_and_timeout_handoff() {
     let Some(_git_bash_guard) = real_git_bash_guard().await else {

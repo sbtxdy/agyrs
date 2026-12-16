@@ -7,7 +7,6 @@ use crate::exec::ExecOptions;
 use crate::jobs::JobRegistry;
 use crate::output::{OutputChannel, RawReader, decode_bytes, has_ansi_introducer, strip_ansi};
 use crate::session::batch::{BatchCommandItem, PreparedBatchItem};
-use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::MAX_BATCH_COMMANDS;
 use parking_lot::Mutex;
 use serde_json::Value;
@@ -115,7 +114,10 @@ impl DagCapture {
 pub(crate) enum DagOutcome {
     Succeeded,
     Failed,
+    /// A process is still outstanding and retains its tag until a verified resume.
     HandedOff,
+    /// No process started, but dependents must wait for a later dispatch.
+    Deferred,
     NotStarted,
 }
 
@@ -235,6 +237,15 @@ fn legacy_input_referenced(item: &BatchCommandItem, id: &str) -> bool {
 pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<ValidatedDag, String> {
     let n = items.len();
     for (idx, item) in items.iter().enumerate() {
+        if item
+            .mutex
+            .as_deref()
+            .is_some_and(|tag| !is_valid_dag_id(tag))
+        {
+            return Err(format!(
+                "commands[{idx}]: mutex must be a 1 to {MAX_DAG_ID_LEN} character ASCII identifier ([A-Za-z_][A-Za-z0-9_]*)."
+            ));
+        }
         if item.raw_file == Some(true) && item.id.is_none() {
             return Err(format!(
                 "commands[{idx}]: raw_file requires 'id' and at least one downstream dependent."
@@ -410,14 +421,61 @@ pub(crate) fn materialize_dep_env(
     Ok(env)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DagSkip {
+    DependencyFailed,
+    WaitingUpstream,
+    WaitingMutex,
+}
+
+impl DagSkip {
+    pub(super) fn hint(self) -> &'static str {
+        match self {
+            Self::DependencyFailed => "Skipped because an upstream dependency did not succeed.",
+            Self::WaitingUpstream => {
+                "Waiting for an upstream exit. Resume this batch once the job settles."
+            }
+            Self::WaitingMutex => "Waiting for a command with the same mutex to exit.",
+        }
+    }
+}
+
+enum MutexOwner {
+    Running,
+    HandedOff,
+}
+
 struct DagState {
-    waiting: Vec<bool>,
+    mutexes: HashMap<Arc<str>, MutexOwner>,
     remaining_deps: Vec<usize>,
     ready: VecDeque<usize>,
-    dep_skip: Vec<Option<(ErrorCode, &'static str)>>,
+    dep_skip: Vec<Option<DagSkip>>,
     outputs: Vec<Option<Result<DagNodeOutput, String>>>,
     settled_count: usize,
     total: usize,
+}
+
+impl DagState {
+    /// Claim a tag under the ready-queue lock. A busy tag must not occupy a worker
+    /// or create an ordering edge that could conflict with an explicit dependency.
+    fn take_ready(&mut self, items: &[PreparedBatchItem]) -> Option<(usize, Option<DagSkip>)> {
+        for (pos, &idx) in self.ready.iter().enumerate() {
+            if self.dep_skip[idx].is_none()
+                && let Some(tag) = &items[idx].mutex
+            {
+                match self.mutexes.get(tag) {
+                    Some(MutexOwner::Running) => continue,
+                    Some(MutexOwner::HandedOff) => self.dep_skip[idx] = Some(DagSkip::WaitingMutex),
+                    None => {
+                        self.mutexes.insert(Arc::clone(tag), MutexOwner::Running);
+                    }
+                }
+            }
+            self.ready.remove(pos);
+            return Some((idx, self.dep_skip[idx]));
+        }
+        None
+    }
 }
 
 /// Concurrent DAG work scheduler driving `exec_batch` workers without lost wakeups.
@@ -456,7 +514,7 @@ impl DagScheduler {
             items,
             dependents,
             state: Mutex::new(DagState {
-                waiting: vec![false; n],
+                mutexes: HashMap::new(),
                 remaining_deps,
                 ready,
                 dep_skip: vec![None; n],
@@ -470,13 +528,13 @@ impl DagScheduler {
         }
     }
 
-    pub(crate) async fn pop_ready(&self) -> Option<(usize, Option<(ErrorCode, &'static str)>)> {
+    pub(super) async fn pop_ready(&self) -> Option<(usize, Option<DagSkip>)> {
         let mut rx = self.seq_rx.clone();
         loop {
             let next = {
                 let mut st = self.state.lock();
-                if let Some(idx) = st.ready.pop_front() {
-                    Some(Some((idx, st.dep_skip[idx])))
+                if let Some(next) = st.take_ready(&self.items) {
+                    Some(Some(next))
                 } else if st.settled_count == st.total {
                     Some(None)
                 } else {
@@ -499,10 +557,6 @@ impl DagScheduler {
         let item = &self.items[idx];
         let outputs = self.state.lock().outputs.clone();
         materialize_dep_env(&item.inputs, &outputs, &self.items, &mut self.spill.lock())
-    }
-
-    pub(super) fn waiting_upstream(&self, idx: usize) -> bool {
-        self.state.lock().waiting[idx]
     }
 
     pub(super) fn resume_outputs(&self) -> Vec<Option<Result<DagNodeOutput, String>>> {
@@ -537,25 +591,28 @@ impl DagScheduler {
         stdout: Option<Result<DagNodeOutput, String>>,
     ) {
         let mut st = self.state.lock();
+        if st.dep_skip[idx].is_none()
+            && let Some(tag) = &self.items[idx].mutex
+        {
+            if outcome == DagOutcome::HandedOff {
+                st.mutexes.insert(Arc::clone(tag), MutexOwner::HandedOff);
+            } else {
+                st.mutexes.remove(tag);
+            }
+        }
         st.outputs[idx] = stdout;
         st.settled_count += 1;
         for &(dep, require_success) in &self.dependents[idx] {
             // A confirmed failure on `after` permanently blocks the dependent, even
             // when another upstream hands off later. Keep the reason order-independent.
-            if outcome == DagOutcome::HandedOff && st.dep_skip[dep].is_none() {
-                st.waiting[dep] = true;
-                st.dep_skip[dep] = Some((
-                    ErrorCode::BatchDepFailed,
-                    "Waiting for an upstream exit. Resume this batch once the job settles.",
-                ));
+            if matches!(outcome, DagOutcome::HandedOff | DagOutcome::Deferred)
+                && st.dep_skip[dep].is_none()
+            {
+                st.dep_skip[dep] = Some(DagSkip::WaitingUpstream);
             } else if require_success
                 && matches!(outcome, DagOutcome::Failed | DagOutcome::NotStarted)
             {
-                st.waiting[dep] = false;
-                st.dep_skip[dep] = Some((
-                    ErrorCode::BatchDepFailed,
-                    "Skipped because an upstream dependency did not succeed.",
-                ));
+                st.dep_skip[dep] = Some(DagSkip::DependencyFailed);
             }
             st.remaining_deps[dep] -= 1;
             if st.remaining_deps[dep] == 0 {
@@ -602,6 +659,10 @@ pub(crate) fn settle_dag_node_outcome(
             let guard = Arc::clone(&sched.spill);
             job.attach_runtime_guard(guard);
         }
+        return DagOutcome::HandedOff;
+    }
+    // A synchronous stop can fail without a reachable job handle.
+    if tagged["still_running"] == true {
         return DagOutcome::HandedOff;
     }
     if clean_success {

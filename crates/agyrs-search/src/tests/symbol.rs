@@ -23,6 +23,55 @@ fn warm() -> ToolRuntimeConfig {
 }
 
 #[tokio::test]
+async fn grammar_profile_preserves_text_and_marks_incomplete_ast_results() {
+    let workspace = TempWorkspace::new("grammar-profile-search");
+    workspace.write_file("api.rb", "def lookup\nend\n");
+    workspace.write_file("lib.rs", "pub fn lookup() {}\n");
+    let full = cfg!(feature = "full");
+    for config in [ToolRuntimeConfig::default(), warm()] {
+        let text = search(
+            &workspace,
+            json!({"queries":[{"type":"text","pattern":"lookup"}]}),
+            config,
+        )
+        .await;
+        assert!(
+            text.text.contains("api.rb") && !text.text.contains("unavailable"),
+            "{}",
+            text.text
+        );
+        for query in [
+            json!({"type":"symbol", "pattern":"lookup"}),
+            json!({"type":"text", "pattern":"lookup", "definition_body":true}),
+            json!({"type":"regex", "pattern":"lookup", "enclosing_role":"def"}),
+        ] {
+            let out = search(&workspace, json!({"queries":[query]}), config).await;
+            assert!(!out.is_error && out.text.contains("lib.rs"), "{}", out.text);
+            assert_eq!(out.text.contains("grammar 'ruby'"), !full, "{}", out.text);
+            assert_eq!(out.text.contains("api.rb"), full, "{}", out.text);
+            let mut single = query;
+            single["path"] = json!("api.rb");
+            let only = search(&workspace, json!({"queries":[single]}), config).await;
+            assert_eq!(only.is_error, !full, "{}", only.text);
+            assert_eq!(only.text.contains("grammar 'ruby'"), !full, "{}", only.text);
+        }
+        let ast = search(
+            &workspace,
+            json!({"queries":[{"type":"ast", "language":"cs", "pattern":"lookup($X)"}]}),
+            config,
+        )
+        .await;
+        assert_eq!(ast.is_error, !full, "{}", ast.text);
+        assert_eq!(
+            ast.text.contains("grammar 'c-sharp'"),
+            !full,
+            "{}",
+            ast.text
+        );
+    }
+}
+
+#[tokio::test]
 async fn symbol_prefers_implementation_but_preserves_exact_test_lookups() {
     let workspace = TempWorkspace::new("symbol-implementation");
     workspace.write_file("src/a/tests.rs", "fn log_read_paging() {}\n");

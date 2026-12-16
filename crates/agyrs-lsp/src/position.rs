@@ -1,7 +1,7 @@
 use crate::types::LspError;
 
 /// Negotiated LSP offset encoding unit (`utf-16` default per LSP 3.16, `utf-8` when negotiated).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum PositionEncoding {
     #[default]
     Utf16,

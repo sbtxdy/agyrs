@@ -10,7 +10,7 @@ use std::time::Duration;
 const MAX_TARGETS: usize = 512;
 const PREPARE: &str = "textDocument/prepareCallHierarchy";
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct CallTarget {
     pub path: PathBuf,
     pub line: usize,
@@ -20,7 +20,7 @@ pub struct CallTarget {
     pub utf16: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct CallHierarchy {
     pub targets: Vec<CallTarget>,
     pub partial: bool,

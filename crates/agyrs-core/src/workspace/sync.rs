@@ -8,7 +8,7 @@ use super::ast_cache::FileFingerprint;
 use super::catalog::{
     LoadedFileContent, directory_mtime, read_and_decode_for_index, walk_workspace_catalog,
 };
-use super::disk_cache::{self, DiskCacheEntry, DiskCacheWriteEntry};
+use super::disk_cache::{self, CacheDir, DiskCacheEntry, DiskCacheWriteEntry};
 use super::repo::{IndexedDecodeKind, IndexedFile, RepoHandle, is_manifest_rel_path};
 use super::repo_watch::ForcedRehash;
 use super::trigram::{TrigramIndex, extract_unique_trigrams};
@@ -166,8 +166,9 @@ fn split_load_batches(targets: Vec<LoadTarget>) -> Vec<Vec<LoadTarget>> {
 fn load_with_cache(
     batch: Vec<LoadTarget>,
     cache: &mut HashMap<String, DiskCacheEntry>,
-    reads: &std::sync::atomic::AtomicU64,
+    repo: &RepoHandle,
 ) -> Vec<(LoadTarget, LoadedFileContent)> {
+    let reads = &repo.content_read_count;
     if cache.is_empty() {
         reads.fetch_add(batch.len() as u64, Ordering::Relaxed);
         return run_on_sync_pool(move || batch.into_par_iter().map(LoadTarget::load).collect());
@@ -187,6 +188,8 @@ fn load_with_cache(
             (target, cached)
         })
         .collect();
+    let ast_cache = Arc::clone(&repo.ast_cache);
+    let token = ast_cache.read_token();
     let (loaded, count) = run_on_sync_pool(move || {
         let count = std::sync::atomic::AtomicU64::new(0);
         let loaded = targets
@@ -203,10 +206,17 @@ fn load_with_cache(
                         fingerprint: Some(entry.fingerprint),
                         stamp: entry.stamp,
                         decode_kind: entry.decode_kind,
-                        trigrams: entry
-                            .text
-                            .as_ref()
-                            .and_then(|text| extract_unique_trigrams(text.as_bytes())),
+                        trigrams: match (entry.text.as_ref(), entry.derived) {
+                            (Some(text), Some(derived)) => derived.restore(
+                                &ast_cache,
+                                &target.abs_path,
+                                text,
+                                entry.fingerprint,
+                                (token, entry.stamp),
+                            ),
+                            (Some(text), None) => extract_unique_trigrams(text.as_bytes()),
+                            (None, _) => None,
+                        },
                         text: entry.text,
                     };
                     (target, item)
@@ -371,7 +381,7 @@ impl RepoHandle {
         let mut cached_by_rel = if let Some(dir) = &cache_dir
             && (!was_initialized || extending)
         {
-            disk_cache::load_repo_cache_in(dir, &self.root)
+            dir.load(&self.root)
         } else {
             HashMap::new()
         };
@@ -539,8 +549,7 @@ impl RepoHandle {
                     if content_partial {
                         break;
                     }
-                    let loaded =
-                        load_with_cache(batch, &mut cached_by_rel, &self.content_read_count);
+                    let loaded = load_with_cache(batch, &mut cached_by_rel, self);
                     for (target, item) in loaded {
                         let f = &mut new_files[target.idx];
                         if item.decode_kind == IndexedDecodeKind::Unreadable {
@@ -788,7 +797,7 @@ impl RepoHandle {
         }
     }
 
-    fn save_healthy_cache(&self, dir: PathBuf, synchronous: bool) {
+    fn save_healthy_cache(&self, dir: CacheDir, synchronous: bool) {
         let dirty;
         let write_entries: Option<Vec<DiskCacheWriteEntry>> = {
             let state = self.state.read();
@@ -857,8 +866,8 @@ impl RepoHandle {
         let (cache_dir, mut cache) = if scopes.is_empty() {
             let dir = self.disk_cache_dir(explicit_cache_dir, true);
             let cache = dir
-                .as_deref()
-                .map(|dir| disk_cache::load_repo_cache_in(dir, &self.root))
+                .as_ref()
+                .map(|dir| dir.load(&self.root))
                 .unwrap_or_default();
             (dir, cache)
         } else {
@@ -882,7 +891,7 @@ impl RepoHandle {
             if partial {
                 break;
             }
-            let loaded = load_with_cache(batch, &mut cache, &self.content_read_count);
+            let loaded = load_with_cache(batch, &mut cache, self);
             for (target, mut item) in loaded {
                 let idx = target.idx;
                 let id = target.id;

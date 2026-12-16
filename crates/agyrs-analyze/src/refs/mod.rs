@@ -30,9 +30,10 @@ use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::workspace::{FileFingerprint, TrigramQueryResult, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol, ToolOutput, ToolRuntimeConfig};
 use format::{DiscoveredDef, RefsRenderInput, render_symbol_refs};
+use parking_lot::Mutex;
 use rayon::prelude::*;
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -275,6 +276,7 @@ struct DefExtractCtx<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct DefDiscoverOpts<'a> {
     pub(crate) max_scan_files: usize,
+    pub(crate) missing_grammars: Option<&'a Mutex<BTreeSet<&'static str>>>,
     pub(crate) exclude_tests: bool,
     pub(crate) file_filter: Option<&'a (dyn Fn(&Path) -> bool + Sync)>,
 }
@@ -283,6 +285,7 @@ impl Default for DefDiscoverOpts<'_> {
     fn default() -> Self {
         Self {
             max_scan_files: MAX_CALLER_SCAN_FILES,
+            missing_grammars: None,
             exclude_tests: false,
             file_filter: None,
         }
@@ -356,8 +359,9 @@ pub(crate) fn discover_definitions(
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
     exclude_tests: bool,
-) -> (Vec<DiscoveredDef>, bool) {
-    discover_definitions_with_cap(
+) -> (Vec<DiscoveredDef>, bool, Vec<String>) {
+    let missing = Mutex::default();
+    let (defs, truncated) = discover_definitions_with_cap(
         root,
         explicit_def,
         query,
@@ -366,9 +370,16 @@ pub(crate) fn discover_definitions(
         deadline,
         DefDiscoverOpts {
             exclude_tests,
+            missing_grammars: Some(&missing),
             ..Default::default()
         },
-    )
+    );
+    let notes = missing
+        .into_inner()
+        .into_iter()
+        .map(agyrs_core::lang::grammar_unavailable)
+        .collect();
+    (defs, truncated, notes)
 }
 
 pub(crate) fn discover_definitions_with_cap(
@@ -418,10 +429,21 @@ pub(crate) fn discover_definitions_with_cap(
 
     // Only eligible sources can consume the scan budget or make discovery incomplete.
     let is_candidate = |abs: &Path, rel: &str| {
-        ast_analyzer.is_supported_path(abs)
-            && is_code_file_for_callers(abs)
-            && (!exclude_tests || !is_test_path(Path::new(rel)))
-            && opts.file_filter.is_none_or(|accept| accept(abs))
+        if !is_code_file_for_callers(abs)
+            || (exclude_tests && is_test_path(Path::new(rel)))
+            || opts.file_filter.is_some_and(|accept| !accept(abs))
+        {
+            return false;
+        }
+        if ast_analyzer.is_supported_path(abs) {
+            return true;
+        }
+        if let Some(missing) = opts.missing_grammars
+            && let Some(name) = agyrs_core::lang::missing_grammar(ast_analyzer, abs)
+        {
+            missing.lock().insert(name);
+        }
+        false
     };
     let mut defs_truncated = false;
     let mut candidates: Option<Vec<DefCandidateFile>> = None;
@@ -683,6 +705,9 @@ async fn run_refs(
                 root.display()
             ));
         };
+        if let Some(name) = agyrs_core::lang::missing_grammar(ast_analyzer.as_ref(), &abs) {
+            return ToolOutput::err(agyrs_core::lang::grammar_unavailable(name));
+        }
         Some((abs, rel))
     } else {
         None
@@ -732,7 +757,7 @@ async fn run_refs(
         let def_refs = explicit_def
             .as_ref()
             .map(|(abs, rel)| (abs.as_path(), rel.as_str()));
-        let (mut defs, defs_truncated) = discover_definitions(
+        let (mut defs, defs_truncated, mut grammar_notes) = discover_definitions(
             &root,
             def_refs,
             &query,
@@ -801,7 +826,13 @@ async fn run_refs(
                 exclude_inline_tests: exclude_tests,
             },
         );
-        scan_truncated |= defs_truncated;
+        scan_truncated |= defs_truncated || !grammar_notes.is_empty();
+        let scope_note = if grammar_notes.is_empty() {
+            scope_note
+        } else {
+            grammar_notes.extend(scope_note);
+            Some(grammar_notes.join(", "))
+        };
         let report = reports.pop();
         let mut hits: Vec<CallerHit> = report
             .map(|r| r.hits)

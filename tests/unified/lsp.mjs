@@ -7,7 +7,7 @@ import test from 'node:test'
 import { NativeStdioMcpClient } from '../shell-blackbox/client.mjs'
 import { buildIsolatedEnv } from '../sandbox-env.mjs'
 import {
-  executable, options, call, text,
+  executable, options, call, text, until, pidAlive,
 } from './support.mjs'
 
 test('lazy LSP proxy CLI diagnostics/semantic-refs and atomic rename_symbol + checkpoint rollback work end-to-end', options, async t => {
@@ -27,6 +27,12 @@ test('lazy LSP proxy CLI diagnostics/semantic-refs and atomic rename_symbol + ch
   writeFileSync(fileA, 'export function oldSym(): number {\n  return 1;\n}\n')
   writeFileSync(fileB, 'import { oldSym } from "./a";\nexport const v = oldSym();\n')
 
+  const mockLsp = writeMockServer(state)
+  const lspEnv = buildIsolatedEnv(state, { AGYRS_LSP_TS_BIN: mockLsp, AGYRS_NO_IPC: '1' })
+  await checkLocalClient(dir, mcpClient, fileA, fileB, lspEnv)
+})
+
+function writeMockServer(state, events) {
   const mockLsp = join(state, 'mock-ts-lsp.mjs')
   writeFileSync(mockLsp, [
     'import fs from "node:fs";',
@@ -41,6 +47,7 @@ test('lazy LSP proxy CLI diagnostics/semantic-refs and atomic rename_symbol + ch
     '};',
     'const uriToFs = (u) => fileURLToPath(u);',
     'const handle = (m) => {',
+    ...(events ? ['  fs.appendFileSync(' + JSON.stringify(events) + ', process.pid + " " + m.method + "\\n");'] : []),
     '  if (JSON.stringify(m.params || {}).includes("virtualOnly")) previewSeen = true;',
     '  if (previewSeen) process.exit(71);',
     '  if (m.method === "initialize") {',
@@ -85,8 +92,10 @@ test('lazy LSP proxy CLI diagnostics/semantic-refs and atomic rename_symbol + ch
     '  }',
     '});',
   ].join('\n'))
+  return mockLsp
+}
 
-  const lspEnv = buildIsolatedEnv(state, { AGYRS_LSP_TS_BIN: mockLsp, AGYRS_NO_IPC: '1' })
+async function checkLocalClient(dir, mcpClient, fileA, fileB, lspEnv) {
   const lspCli = spawnSync(executable, ['lsp', '--cwd', dir], {
     cwd: dir, env: lspEnv, encoding: 'utf8', windowsHide: true, timeout: 10_000,
   })
@@ -151,4 +160,73 @@ test('lazy LSP proxy CLI diagnostics/semantic-refs and atomic rename_symbol + ch
     writeFileSync(fileA, originalA)
     writeFileSync(fileB, originalB)
   }
+}
+
+test('workspace broker shares one language server, invalidates writes and exits with its clients', options, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'agyrs-broker-ws-'))
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-broker-state-'))
+  const clients = []
+  t.after(async () => {
+    try { await Promise.all(clients.map(client => client.close())) } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+      rmSync(state, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    }
+  })
+  const events = join(state, 'events.txt')
+  const history = () => readFileSync(events, 'utf8')
+  writeFileSync(events, '')
+  const mock = writeMockServer(state, events)
+  writeFileSync(join(dir, 'tsconfig.json'), '{}')
+  writeFileSync(join(dir, 'a.ts'), 'export function firstName() { return 1 }\n')
+  async function open(profile, extra = {}) {
+    const client = new NativeStdioMcpClient({ name: profile, version: '1' })
+    clients.push(client)
+    await client.connect({
+      command: executable,
+      args: ['mcp', '--workspace', dir, '--profile', 'code', '--ipc'],
+      cwd: dir,
+      env: buildIsolatedEnv(join(state, profile + '-' + clients.length), {
+        LOCALAPPDATA: state,
+        AGYRS_IPC_DIR: join(state, profile === 'codex' ? 'agyrs-codex' : 'agyrs', 'ipc'),
+        AGYRS_HOST_PROFILE: profile, AGYRS_WORKSPACE_BROKER: '1', AGYRS_NO_IPC: '0',
+        AGYRS_LSP_TS_BIN: mock, AGYRS_LSP_DISABLE: '0', AGYRS_LSP_IDLE_TIMEOUT_SECS: '30', ...extra,
+      }),
+    })
+    return client
+  }
+  const first = await open('codex')
+  const peer = await open('antigravity')
+  const status = async client => text(await call(client, 'analyze', {
+    cwd: dir, action: 'lsp_status', language: 'typescript',
+  }))
+  const warm = async client => text(await call(client, 'inspect', { cwd: dir, warmup: true, path: 'a.ts' }))
+  assert.match(await status(first), /pid=None/)
+  assert.equal(history(), '')
+  assert.match(await warm(first), /Ready/)
+  const pid = Number(history().split(' ')[0])
+  assert.ok(pid > 0 && pidAlive(pid))
+  for (const overrides of [
+    { AGYRS_IPC_DIR: join(state, 'private') },
+    { AGYRS_IPC_ENDPOINT: 'private' },
+    { AGYRS_LSP_IDLE_TIMEOUT_SECS: '5' },
+    { AGYRS_LSP_DISABLE: '1' },
+  ]) {
+    const isolated = await open('codex', overrides)
+    assert.match(await status(isolated), /pid=None/)
+    await isolated.close()
+  }
+  // Neither the status probe nor the first write should require prior warmup here.
+  assert.ok((await status(peer)).includes('pid=Some(' + pid + ')'))
+  const edit = await call(peer, 'apply_edits', {
+    cwd: dir, edits: [{ path: 'a.ts', target: 'firstName', replacement: 'secondName' }],
+  })
+  assert.equal(Boolean(edit.isError), false, text(edit))
+  await until(() => history().includes(pid + ' workspace/didChangeWatchedFiles'), 5000, 'missing broker invalidation')
+  assert.match(await warm(peer), /Ready/)
+  await first.close()
+  assert.match(await warm(peer), /Ready/)
+  assert.equal(history().split(' initialize\n').length - 1, 1)
+  assert.ok(pidAlive(pid))
+  await peer.close()
+  await until(() => !pidAlive(pid), 5000, 'broker leaked the shared language server')
 })

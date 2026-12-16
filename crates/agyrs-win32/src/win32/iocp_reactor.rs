@@ -1,4 +1,4 @@
-//! Shared single-worker Win32 I/O Completion Port reactor for overlapped pipes and Job Objects.
+//! Shared Win32 completion port for overlapped pipes, NTFS directory watches and Job Objects.
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::c_void;
@@ -32,11 +32,18 @@ use super::iocp_pipe::{OverlappedPipe, PIPE_BUFFER_BYTES, PinnedOverlappedRead, 
 use super::job::CommandJob;
 use super::spawn::wait_process_handle;
 
+#[path = "iocp_directory.rs"]
+mod directory;
+use directory::DirectorySlot;
+pub use directory::{
+    DirectoryAction, DirectoryChange, DirectoryEvent, DirectoryWatch, register_directory_watch,
+};
 #[path = "iocp_worker.rs"]
 mod worker;
 
 const KEY_CONTROL: usize = 1;
 const TAG_MASK: usize = 0b11;
+const TAG_DIRECTORY: usize = 0; // Slot IDs start at one, so every directory key is nonzero.
 const TAG_PIPE: usize = 2;
 const TAG_JOB: usize = 3;
 
@@ -155,6 +162,12 @@ enum ReactorCmd {
         handle: OwnedHandle,
         sink: Box<dyn PipeEventSink>,
     },
+    RegisterDirectory {
+        key: usize,
+        slot: DirectorySlot,
+        ready: std::sync::mpsc::Sender<io::Result<()>>,
+    },
+    CancelDirectory(usize),
     RearmPipe(usize),
     CancelPipe(usize),
     RegisterJob {
@@ -232,9 +245,16 @@ fn alloc_key(tag: usize) -> io::Result<usize> {
 }
 
 fn bind_pipe(reactor: &IocpReactor, pipe: OverlappedPipe, key: usize) -> io::Result<OwnedHandle> {
-    let handle = pipe.into_owned_handle();
-    // SAFETY: `handle` is an exclusively owned overlapped pipe handle, `reactor.iocp` is a valid
-    // IOCP handle, and `key` is uniquely tagged with `TAG_PIPE`.
+    bind_overlapped(reactor, pipe.into_owned_handle(), key)
+}
+
+fn bind_overlapped(
+    reactor: &IocpReactor,
+    handle: OwnedHandle,
+    key: usize,
+) -> io::Result<OwnedHandle> {
+    // SAFETY: This exclusively owned overlapped handle is being associated with the
+    // persistent completion port for the first time, using a uniquely tagged key.
     let bound = unsafe { CreateIoCompletionPort(handle.as_raw(), reactor.iocp.as_raw(), key, 0) };
     if bound.is_null() {
         return Err(last_os_error());
@@ -490,8 +510,17 @@ fn handle_cmd(
     cmd: ReactorCmd,
     local_pipes: &mut HashMap<usize, PipeSlot>,
     local_jobs: &mut HashMap<usize, JobSlot>,
+    directories: &mut HashMap<usize, DirectorySlot>,
 ) {
     match cmd {
+        ReactorCmd::RegisterDirectory { key, slot, ready } => {
+            directory::arm(directories, key, slot, ready);
+        }
+        ReactorCmd::CancelDirectory(key) => {
+            if let Some(slot) = directories.get(&key) {
+                slot.cancel_io();
+            }
+        }
         ReactorCmd::RegisterPipe { key, handle, sink } => {
             // Register before calling the sink so unwinding cannot orphan this waiter.
             let slot = local_pipes.entry(key).or_insert_with(|| PipeSlot {

@@ -1,6 +1,8 @@
 use super::*;
 use crate::session::validate::ExecuteRequest;
 use proptest::prelude::*;
+use std::future::Future;
+use std::task::{Context, Poll, Waker};
 
 fn cmd_item(
     id: Option<&str>,
@@ -20,6 +22,7 @@ fn prep_item(id: Option<&str>, after: Vec<usize>, after_any: Vec<usize>) -> Prep
     PreparedBatchItem {
         id: id.map(str::to_string),
         name: None,
+        mutex: None,
         request: ExecuteRequest::default(),
         filter: None,
         after,
@@ -117,6 +120,81 @@ fn validates_dag_ids_references_disjointness_and_cycles() {
     assert!(val.inputs.iter().all(Vec::is_empty));
 }
 
+fn poll_ready(scheduler: &DagScheduler) -> Poll<Option<(usize, Option<DagSkip>)>> {
+    std::pin::pin!(scheduler.pop_ready())
+        .as_mut()
+        .poll(&mut Context::from_waker(Waker::noop()))
+}
+
+#[test]
+fn mutex_schedules_ready_peers_without_imposing_dependency_order() {
+    let req = serde_json::from_value(serde_json::json!({"commands":[
+        {"command":"echo dependent", "mutex":"build", "after_any":["late"]},
+        {"command":"echo first", "mutex":"BUILD"},
+        {"command":"echo second", "mutex":"build", "id":"late"},
+        {"command":"echo other", "mutex":"tests"},
+        {"command":"echo free"},
+        {"command":"echo cleanup", "mutex":"build", "finally":true}
+    ]}))
+    .unwrap();
+    let items = crate::session::prepare_batch_items(&req).unwrap();
+    let scheduler = DagScheduler::from_prepared(items.into());
+    let poll = || poll_ready(&scheduler);
+    for idx in [1, 3, 4] {
+        assert_eq!(poll(), Poll::Ready(Some((idx, None))));
+    }
+    assert_eq!(poll(), Poll::Pending);
+    scheduler.finish_node(1, DagOutcome::Failed, None);
+    assert_eq!(poll(), Poll::Ready(Some((2, None))));
+    scheduler.finish_node(2, DagOutcome::HandedOff, None);
+    assert_eq!(
+        poll(),
+        Poll::Ready(Some((0, Some(DagSkip::WaitingUpstream))))
+    );
+    scheduler.finish_node(0, DagOutcome::Deferred, None);
+    scheduler.finish_node(3, DagOutcome::Succeeded, None);
+    scheduler.finish_node(4, DagOutcome::Succeeded, None);
+    assert_eq!(
+        poll(),
+        Poll::Ready(Some((5, Some(DagSkip::WaitingUpstream))))
+    );
+    scheduler.finish_node(5, DagOutcome::Deferred, None);
+    assert_eq!(poll(), Poll::Ready(None));
+}
+
+#[test]
+fn deferred_node_neither_claims_nor_releases_another_nodes_mutex() {
+    let req = serde_json::from_value(serde_json::json!({"commands":[
+        {"command":"echo source", "id":"src"},
+        {"command":"echo owner", "mutex":"m"},
+        {"command":"echo skipped", "mutex":"m", "after":["src"]},
+        {"command":"echo peer", "mutex":"m", "id":"peer"},
+        {"command":"echo downstream", "after_any":["peer"]}
+    ]}))
+    .unwrap();
+    let items = crate::session::prepare_batch_items(&req).unwrap();
+    let scheduler = DagScheduler::from_prepared(items.into());
+    let poll = || poll_ready(&scheduler);
+    assert_eq!(poll(), Poll::Ready(Some((0, None))));
+    assert_eq!(poll(), Poll::Ready(Some((1, None))));
+    scheduler.finish_node(0, DagOutcome::HandedOff, None);
+    assert_eq!(
+        poll(),
+        Poll::Ready(Some((2, Some(DagSkip::WaitingUpstream))))
+    );
+    scheduler.finish_node(2, DagOutcome::Deferred, None);
+    assert_eq!(poll(), Poll::Pending);
+    scheduler.finish_node(1, DagOutcome::HandedOff, None);
+    assert_eq!(poll(), Poll::Ready(Some((3, Some(DagSkip::WaitingMutex)))));
+    scheduler.finish_node(3, DagOutcome::Deferred, None);
+    assert_eq!(
+        poll(),
+        Poll::Ready(Some((4, Some(DagSkip::WaitingUpstream))))
+    );
+    scheduler.finish_node(4, DagOutcome::Deferred, None);
+    assert_eq!(poll(), Poll::Ready(None));
+}
+
 proptest! {
     #[test]
     fn dag_scheduler_matches_settlement_model(
@@ -124,9 +202,6 @@ proptest! {
             (prop::collection::vec(0..3u8, 12), 0..4u8, any::<usize>()), 1..=12
         )
     ) {
-        use std::future::Future;
-        use std::task::{Context, Poll, Waker};
-
         let items: Arc<[_]> = nodes.iter().enumerate().map(|(idx, (edges, _, _))| {
             let mut after = Vec::new();
             let mut after_any = Vec::new();
@@ -140,11 +215,7 @@ proptest! {
             prep_item(None, after, after_any)
         }).collect();
         let scheduler = DagScheduler::from_prepared(Arc::clone(&items));
-        let poll_ready = || {
-            std::pin::pin!(scheduler.pop_ready())
-                .as_mut()
-                .poll(&mut Context::from_waker(Waker::noop()))
-        };
+        let poll_ready = || poll_ready(&scheduler);
         let mut settled = vec![None; nodes.len()];
         let mut started = vec![false; nodes.len()];
         let mut running = Vec::new();
@@ -158,16 +229,29 @@ proptest! {
                     return Err(proptest::test_runner::TestCaseError::fail("ready node not scheduled"));
                 };
                 prop_assert!(expected.remove(&idx));
-                let blocked = items[idx].after.iter().any(|&p| settled[p] != Some(DagOutcome::Succeeded))
-                    || items[idx].after_any.iter().any(|&p| settled[p] == Some(DagOutcome::HandedOff));
-                prop_assert_eq!(skip.map(|(code, _)| code), blocked.then_some(ErrorCode::BatchDepFailed));
+                let failed = items[idx].after.iter().any(|&p| {
+                    matches!(settled[p], Some(DagOutcome::Failed | DagOutcome::NotStarted))
+                });
+                let waiting = items[idx].after.iter().chain(&items[idx].after_any).any(|&p| {
+                    matches!(settled[p], Some(DagOutcome::HandedOff | DagOutcome::Deferred))
+                });
+                let expected_skip = if failed {
+                    Some(DagSkip::DependencyFailed)
+                } else if waiting {
+                    Some(DagSkip::WaitingUpstream)
+                } else {
+                    None
+                };
+                prop_assert_eq!(skip, expected_skip);
                 started[idx] = true;
-                running.push((idx, blocked));
+                running.push((idx, expected_skip));
             }
             prop_assert!(poll_ready().is_pending());
             prop_assert!(!running.is_empty());
-            let (idx, blocked) = running.swap_remove(*next % running.len());
-            let outcome = if blocked {
+            let (idx, skip) = running.swap_remove(*next % running.len());
+            let outcome = if skip == Some(DagSkip::WaitingUpstream) {
+                DagOutcome::Deferred
+            } else if skip.is_some() {
                 DagOutcome::NotStarted
             } else {
                 match nodes[idx].1 {

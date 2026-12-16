@@ -2190,7 +2190,7 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
         structured_content: Some(json!({"changed_paths": [root.join("before.rs")]})),
         ..agyrs_core::ToolOutput::ok("rolled back")
     };
-    crate::lsp_rename::notify_after_checkpoint(&mut rollback, Some(&root), None).await;
+    crate::lsp_rename::notify_after_checkpoint(&mut rollback, &root, true, None).await;
     assert!(rollback.structured_content.is_none());
     stop.cancel();
     local_stop.cancel();

@@ -23,6 +23,10 @@ pub fn run(args: Vec<String>) -> ! {
     if first == Some(win32::CONSOLE_BREAK_HELPER_ARG) {
         std::process::exit(win32::run_console_break_helper(&args));
     }
+    if first == Some(agyrs_mcp::ipc::broker::WORKER_ARG) {
+        let result = build_mcp_runtime().block_on(agyrs_mcp::ipc::broker::serve(&args));
+        std::process::exit(i32::from(result.is_err()));
+    }
     if matches!(first, Some("--version" | "-V" | "-v" | "--build-info")) {
         if args.len() != 1 {
             usage("Version and build information require a standalone invocation.");

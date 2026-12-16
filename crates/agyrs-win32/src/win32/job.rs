@@ -48,6 +48,14 @@ fn create_job_with_limit(flags: u32, strict: bool) -> io::Result<OwnedHandle> {
     // SAFETY: Ownership of the newly created job handle transfers exclusively to `OwnedHandle`.
     let handle = unsafe { OwnedHandle::from_raw(raw) }.ok_or_else(last_os_error)?;
 
+    let result = set_limits(&handle, flags);
+    if strict {
+        result?;
+    }
+    Ok(handle)
+}
+
+fn set_limits(handle: &OwnedHandle, flags: u32) -> io::Result<()> {
     let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
         BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
             LimitFlags: flags,
@@ -64,13 +72,54 @@ fn create_job_with_limit(flags: u32, strict: bool) -> io::Result<OwnedHandle> {
             size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
         )
     };
-    if strict && ok == 0 {
+    if ok == 0 {
         return Err(last_os_error());
     }
-    Ok(handle)
+    Ok(())
+}
+
+fn active_processes(handle: &OwnedHandle) -> io::Result<u32> {
+    let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+    // SAFETY: `handle` is a valid job handle and `info` is writable for its exact struct size.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            handle.as_raw(),
+            JobObjectBasicAccountingInformation,
+            (&raw mut info).cast(),
+            size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
+            ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return Err(last_os_error());
+    }
+    Ok(info.ActiveProcesses)
+}
+
+/// Restore the private host job's original limits on both spawn failure and success.
+pub(super) struct BrokerLaunchPermit<'a>(&'a ServerJob);
+
+impl Drop for BrokerLaunchPermit<'_> {
+    fn drop(&mut self) {
+        // Do not let the host continue with an unintended job policy.
+        if set_limits(&self.0._handle, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).is_err() {
+            std::process::abort();
+        }
+    }
 }
 
 impl ServerJob {
+    pub(super) fn broker_launch_permit(&self) -> io::Result<BrokerLaunchPermit<'_>> {
+        use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        if active_processes(&self._handle)? != 1 {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        set_limits(
+            &self._handle,
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK,
+        )?;
+        Ok(BrokerLaunchPermit(self))
+    }
     /// Children inherit this outer job at creation, before any per-child setup.
     /// Its last handle must live until process exit, including for one-shot CLIs.
     pub fn ensure_attached() -> Result<&'static Self, &'static io::Error> {
@@ -140,21 +189,7 @@ impl CommandJob {
 
     /// Returns the number of currently active processes in this job (`JobObjectBasicAccountingInformation`).
     pub fn active_processes(&self) -> io::Result<u32> {
-        let mut info = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
-        // SAFETY: `self.handle` is a valid job handle and `info` is writable for its exact struct size.
-        let ok = unsafe {
-            QueryInformationJobObject(
-                self.handle.as_raw(),
-                JobObjectBasicAccountingInformation,
-                (&raw mut info).cast(),
-                size_of::<JOBOBJECT_BASIC_ACCOUNTING_INFORMATION>() as u32,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(last_os_error());
-        }
-        Ok(info.ActiveProcesses)
+        active_processes(&self.handle)
     }
 
     /// Enumerates all active PIDs in this job (`JobObjectBasicProcessIdList`), growing the query buffer dynamically.

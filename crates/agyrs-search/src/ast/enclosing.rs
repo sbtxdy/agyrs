@@ -404,6 +404,9 @@ pub fn annotate_enclosing_matches(
     res.files
         .par_iter_mut()
         .map(|fm| {
+            if agyrs_core::lang::missing_grammar(analyzer, &fm.abs_path).is_some() {
+                return (0, 0);
+            }
             let entry = caches.entry(&fm.abs_path, query.encoding);
             let loaded_symbols = entry.symbols(&fm.abs_path, query.encoding, analyzer);
             if loaded_symbols.is_none() && analyzer.is_supported_path(&fm.abs_path) {

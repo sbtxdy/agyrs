@@ -12,6 +12,7 @@ mod repo_watch;
 mod sync;
 mod trigram;
 mod trigram_hash;
+mod usn;
 mod watcher_idle;
 
 pub use ast_cache::{
@@ -197,6 +198,13 @@ impl WorkspaceEngine {
         &self.ast_cache
     }
 
+    /// Bind one parser to the resident engine. Does no disk I/O or background work.
+    pub fn register_snapshot_parser(&self, parser: Arc<dyn crate::AstAnalyzer>) {
+        if parser.snapshot_abi().is_some() {
+            let _ = self.ast_cache.snapshot_parser.set(parser);
+        }
+    }
+
     /// Resolves the canonical workspace root to track for `target_dir`: prefers an already-tracked
     /// ancestor repo or the enclosing git root so subdirectory queries share one live index.
     pub fn resolve_tracked_root(&self, target_dir: &Path) -> PathBuf {
@@ -220,7 +228,12 @@ impl WorkspaceEngine {
 
     /// Gets or creates the live `RepoHandle` for `dir` (reusing an enclosing tracked repo if any).
     pub fn get_or_create_repo(&self, dir: &Path) -> Arc<RepoHandle> {
-        let root = self.resolve_tracked_root(dir);
+        self.get_or_create_repo_at_root(self.resolve_tracked_root(dir))
+    }
+
+    /// Pin an explicitly authorized canonical root without walking up to an enclosing Git repo.
+    /// A workspace broker calls this before any ordinary lookups on its dedicated engine.
+    pub fn get_or_create_repo_at_root(&self, root: PathBuf) -> Arc<RepoHandle> {
         let tick = self.registry.next_tick();
 
         {

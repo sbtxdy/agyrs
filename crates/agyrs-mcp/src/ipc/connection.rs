@@ -199,6 +199,7 @@ async fn invalidate_paths_frame(frame: &Map<String, Value>, shutdown: &Cancellat
         return protocol_error("Expected non-empty paths array");
     };
     let cwd = cwd.to_owned();
+    let workspace = cwd.clone();
     let raw = raw.clone();
     let refresh = move || {
         let paths = super::extract_validated_invalidate_paths(&cwd, &raw)?;
@@ -215,10 +216,13 @@ async fn invalidate_paths_frame(frame: &Map<String, Value>, shutdown: &Cancellat
         shutdown,
         Duration::from_secs(3),
         refresh,
-        |paths| async move {
-            agyrs_lsp::LspManager::global()
-                .notify_paths_changed(&paths)
-                .await;
+        move |paths| async move {
+            let (local, shared) = tokio::join!(
+                agyrs_lsp::LspManager::global().flush_paths_changed(&paths, &[]),
+                super::broker::invalidate(&workspace, &paths, &[]),
+            );
+            local.map_err(|_| "LSP invalidation failed")?;
+            shared
         },
     )
     .await
@@ -231,7 +235,7 @@ async fn run_invalidation<F>(
     flush: impl FnOnce(Vec<PathBuf>) -> F + Send + 'static,
 ) -> Value
 where
-    F: Future<Output = ()> + Send + 'static,
+    F: Future<Output = Result<(), &'static str>> + Send + 'static,
 {
     if shutdown.is_cancelled() {
         return protocol_error("Server shutting down");
@@ -240,8 +244,7 @@ where
     let abort = worker.abort_handle();
     let mut invalidation = Box::pin(async move {
         let paths = worker.await.map_err(|_| "Cache refresh failed")??;
-        flush(paths).await;
-        Ok::<_, &'static str>(())
+        flush(paths).await
     });
     tokio::select! {
         biased;
@@ -574,6 +577,7 @@ mod tests {
                 };
                 run_invalidation(&worker_shutdown, budget, refresh, move |paths| async move {
                     let _ = flushed.send(paths);
+                    Ok(())
                 })
                 .await
             });
@@ -604,6 +608,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalidation_never_acknowledges_a_failed_flush() {
+        let reply = run_invalidation(
+            &CancellationToken::new(),
+            Duration::from_secs(1),
+            || Ok(vec![PathBuf::from("changed.rs")]),
+            |_| async { Err("Broker invalidation unconfirmed") },
+        )
+        .await;
+        assert_eq!(reply, protocol_error("Broker invalidation unconfirmed"));
+    }
+
+    #[tokio::test]
     async fn invalidation_timeout_resumes_an_in_progress_flush() {
         let shutdown = CancellationToken::new();
         let (started, flushing) = tokio::sync::oneshot::channel();
@@ -619,6 +635,7 @@ mod tests {
                 finished
                     .send(paths[1].clone())
                     .expect("second notification");
+                Ok(())
             },
         );
         let reply = timeout(Duration::from_secs(3), call)

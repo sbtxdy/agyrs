@@ -433,35 +433,38 @@ from pkg import *
     assert_eq!(java_imps[0].specifier, "java.util.List");
     assert_eq!(java_imps[1].specifier, "java.io.*");
 
-    let cs_imps = analyzer.extract_imports(
-        Path::new("Program.cs"),
-        "using System.Text;\nusing IO = System.IO;\n",
-    );
-    assert_eq!(cs_imps.len(), 2);
-    assert_eq!(cs_imps[0].specifier, "System.Text");
-    assert_eq!(cs_imps[1].specifier, "System.IO");
+    #[cfg(feature = "full")]
+    {
+        let cs_imps = analyzer.extract_imports(
+            Path::new("Program.cs"),
+            "using System.Text;\nusing IO = System.IO;\n",
+        );
+        assert_eq!(cs_imps.len(), 2);
+        assert_eq!(cs_imps[0].specifier, "System.Text");
+        assert_eq!(cs_imps[1].specifier, "System.IO");
 
-    let php_imps = analyzer.extract_imports(
-        Path::new("index.php"),
-        "<?php\nuse App\\Models\\{User, Post as BlogPost};\nrequire_once 'bootstrap.php';\n",
-    );
-    assert_import(&php_imps, "App\\Models\\User", "use", None, None);
-    assert_import(&php_imps, "App\\Models\\Post", "use", None, None);
-    assert_import(&php_imps, "bootstrap.php", "require", None, None);
+        let php_imps = analyzer.extract_imports(
+            Path::new("index.php"),
+            "<?php\nuse App\\Models\\{User, Post as BlogPost};\nrequire_once 'bootstrap.php';\n",
+        );
+        assert_import(&php_imps, "App\\Models\\User", "use", None, None);
+        assert_import(&php_imps, "App\\Models\\Post", "use", None, None);
+        assert_import(&php_imps, "bootstrap.php", "require", None, None);
 
-    let rb_imps = analyzer.extract_imports(
-        Path::new("app.rb"),
-        "require 'json'\nrequire_relative './helper'\n",
-    );
-    assert_eq!(rb_imps.len(), 2);
-    assert_eq!(
-        (rb_imps[0].specifier.as_str(), rb_imps[0].kind.as_str()),
-        ("json", "require")
-    );
-    assert_eq!(
-        (rb_imps[1].specifier.as_str(), rb_imps[1].kind.as_str()),
-        ("./helper", "require_relative")
-    );
+        let rb_imps = analyzer.extract_imports(
+            Path::new("app.rb"),
+            "require 'json'\nrequire_relative './helper'\n",
+        );
+        assert_eq!(rb_imps.len(), 2);
+        assert_eq!(
+            (rb_imps[0].specifier.as_str(), rb_imps[0].kind.as_str()),
+            ("json", "require")
+        );
+        assert_eq!(
+            (rb_imps[1].specifier.as_str(), rb_imps[1].kind.as_str()),
+            ("./helper", "require_relative")
+        );
+    }
 }
 
 #[test]

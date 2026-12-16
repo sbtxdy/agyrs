@@ -68,6 +68,7 @@ struct DirWalkOutcome {
     dirs_cap_hit: bool,
     timed_out: bool,
     skipped_errors: usize,
+    missing_grammars: std::collections::BTreeSet<&'static str>,
 }
 
 #[inline]
@@ -210,6 +211,7 @@ fn try_walk_dir_from_workspace(
         || rel_posix_under(&canon_base, repo.root()).is_some_and(|r| r.is_empty());
 
     let mut files: Vec<WalkedOutlineFile> = Vec::with_capacity(MAX_DIR_OUTLINE_FILES.min(256));
+    let mut missing_grammars = std::collections::BTreeSet::new();
     let mut file_count = 0usize;
     let mut candidate_cap_hit = false;
 
@@ -225,10 +227,13 @@ fn try_walk_dir_from_workspace(
         if rel_under_dir.bytes().filter(|&b| b == b'/').count() >= MAX_DIR_OUTLINE_DEPTH {
             continue;
         }
-        if is_lockfile_path(&f.abs_path)
-            || is_minified_asset_path(&f.abs_path)
-            || !analyzer.is_supported_path(&f.abs_path)
-        {
+        if is_lockfile_path(&f.abs_path) || is_minified_asset_path(&f.abs_path) {
+            continue;
+        }
+        if !analyzer.is_supported_path(&f.abs_path) {
+            if let Some(name) = agyrs_core::lang::missing_grammar(analyzer, &f.abs_path) {
+                missing_grammars.insert(name);
+            }
             continue;
         }
         file_count += 1;
@@ -274,6 +279,7 @@ fn try_walk_dir_from_workspace(
         dirs_cap_hit: false,
         timed_out: false,
         skipped_errors: 0,
+        missing_grammars,
     })
 }
 
@@ -356,6 +362,7 @@ fn walk_supported_dir_with_candidate_cap(
 
     let mut files: Vec<WalkedOutlineFile> = Vec::new();
     let mut dir_count = 0usize;
+    let mut missing_grammars = std::collections::BTreeSet::new();
     let mut file_count = 0usize;
     let mut skipped_errors = 0usize;
     let mut candidate_cap_hit = false;
@@ -402,10 +409,13 @@ fn walk_supported_dir_with_candidate_cap(
         }
 
         let path = entry.path();
-        if is_lockfile_path(path)
-            || is_minified_asset_path(path)
-            || !analyzer.is_supported_path(path)
-        {
+        if is_lockfile_path(path) || is_minified_asset_path(path) {
+            continue;
+        }
+        if !analyzer.is_supported_path(path) {
+            if let Some(name) = agyrs_core::lang::missing_grammar(analyzer, path) {
+                missing_grammars.insert(name);
+            }
             continue;
         }
 
@@ -439,6 +449,7 @@ fn walk_supported_dir_with_candidate_cap(
         dirs_cap_hit,
         timed_out,
         skipped_errors,
+        missing_grammars,
     }
 }
 
@@ -587,6 +598,17 @@ pub(crate) fn expand_outline_paths_with_caps_and_engine(
             hit_dirs_cap |= walk.dirs_cap_hit;
             hit_timeout |= walk.timed_out;
             walk_errors += walk.skipped_errors;
+            for &name in &walk.missing_grammars {
+                let error = agyrs_core::lang::grammar_unavailable(name);
+                if walk.files.is_empty() {
+                    out.targets.push(OutlineTarget::Invalid {
+                        header_label: display_path.clone(),
+                        error,
+                    });
+                } else if !out.incomplete_reasons.contains(&error) {
+                    out.incomplete_reasons.push(error);
+                }
+            }
 
             let single_input = raw_paths.len() == 1;
             let mut added_for_this_dir = 0usize;
@@ -644,6 +666,7 @@ pub(crate) fn expand_outline_paths_with_caps_and_engine(
                 && !walk.dirs_cap_hit
                 && !walk.timed_out
                 && walk.skipped_errors == 0
+                && walk.missing_grammars.is_empty()
             {
                 out.targets.push(OutlineTarget::EmptyDir { display_path });
             }

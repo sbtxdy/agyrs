@@ -12,6 +12,7 @@ mod diff_impact_fixes;
 mod diff_impact_new;
 mod diff_parse_props;
 mod pack;
+mod patch_impact;
 mod refs;
 mod repo_map;
 

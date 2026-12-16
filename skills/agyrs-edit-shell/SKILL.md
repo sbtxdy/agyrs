@@ -89,6 +89,7 @@ Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. Use `current_i
 - Without `foreground_wait_ms` in the schema the synchronous ceiling is 120,000 ms including batch deadlines.
 - Use `program` and literal `args` (`[]` for none) for local `.exe`, `.cmd` or `.bat` by absolute path or `PATH` name. Omit `shell` and `login`. Admission checks name and target, blocking interpreters and wrappers. WinGet `.exe` links keep the link path in `argv[0]`.
 - A missing program returns `PROGRAM_NOT_FOUND`. Batch arguments containing `"` or a newline return `SPAWN_FAILED` without shell fallback.
+- File contention errors can include `locked_by` from a bounded Restart Manager lookup. Check the original exit code and output.
 
 ## `exec_batch` — Dependencies and parallelism
 
@@ -96,6 +97,7 @@ Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. Use `current_i
 Search for `agyrs exec_batch`.
 <!-- agyrs:end -->
 - Put `{"program":"node","args":["--version"]}` in `commands[]` for literal argv. Omit `shell` and `login` on the batch and native items. Set runtimes on individual shell items.
+- Set the same `mutex` identifier on commands to prevent overlap within one batch. Tags ignore case. Use `after` for ordering.
 - After handoffs exit, replay the batch with `resume_id` on this connection. Only unstarted nodes run. Check reused failures for `verify_summary` and `log_id`.
 - Run 1-16 commands. Read `$OUT_<id>` or `$FILE_<id>` (`raw_file:true` or spill above 4 KiB / 24 KiB total). In `pwsh` use `$env:OUT_<id>` / `$env:FILE_<id>`.
 - `after` requires success, `after_any` termination. `inputs:["id"]` requires complete stdout even on nonzero exit. Omit to infer direct `OUT_`/`FILE_` references, `[]` for none. `finally:true` without `after` survives `fail_fast`. Cancellation, handoff, deadline or missing inputs can block cleanup.

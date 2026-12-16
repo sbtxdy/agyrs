@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct InspectionSite {
     pub path: PathBuf,
     pub line: usize,
@@ -29,14 +29,14 @@ impl InspectionSite {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct TypeHint {
     pub line: usize,
     pub character: u32,
     pub label: String,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct LspInspection {
     pub server: String,
     pub definitions: Result<Option<Vec<InspectionSite>>, LspError>,

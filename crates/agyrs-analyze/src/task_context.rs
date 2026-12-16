@@ -350,6 +350,9 @@ pub(super) async fn run(
             let Some(relative) = rel_posix_under(&root, &path) else {
                 return ToolOutput::err("'def_file' is outside the workspace.");
             };
+            if let Some(name) = agyrs_core::lang::missing_grammar(analyzer.as_ref(), &path) {
+                return ToolOutput::err(agyrs_core::lang::grammar_unavailable(name));
+            }
             Some((path, relative))
         }
         _ => return ToolOutput::err("'def_file' requires 'symbol' and a file path."),
@@ -371,8 +374,9 @@ pub(super) async fn run(
         if request.is_closed() {
             return ToolOutput::err("Cancelled before task_context scan.");
         }
-        let sections = if let Some(symbol) = symbol {
-            let (defs, truncated) = discover_definitions(
+        let mut grammar_notes = Vec::new();
+        let mut sections = if let Some(symbol) = symbol {
+            let (defs, truncated, notes) = discover_definitions(
                 &root,
                 explicit
                     .as_ref()
@@ -383,6 +387,7 @@ pub(super) async fn run(
                 deadline,
                 true,
             );
+            grammar_notes = notes;
             context.incomplete |= truncated;
             let code = defs
                 .iter()
@@ -415,6 +420,16 @@ pub(super) async fn run(
             });
             context.incomplete |= files.truncated;
             if let Some(query) = query {
+                grammar_notes = files
+                    .files
+                    .iter()
+                    .filter_map(|file| {
+                        agyrs_core::lang::missing_grammar(analyzer.as_ref(), &file.abs_path)
+                    })
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .map(agyrs_core::lang::grammar_unavailable)
+                    .collect();
                 context.sections(&files.files, &query)
             } else {
                 vec![(
@@ -423,6 +438,10 @@ pub(super) async fn run(
                 )]
             }
         };
+        if !grammar_notes.is_empty() {
+            context.incomplete = true;
+            sections.insert(0, ("Unavailable grammars", grammar_notes));
+        }
         let scope = format!(
             "{}\0{}\0{}\0{}",
             root.display(),

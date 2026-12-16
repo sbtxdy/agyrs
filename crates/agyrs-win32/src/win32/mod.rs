@@ -6,9 +6,11 @@
 #![allow(unsafe_code, reason = "L0 Windows FFI quarantine module")]
 
 mod attr_list;
+mod broker;
 mod cmd_batch;
 mod codepage;
 mod console_break;
+mod directory;
 mod file_locks;
 mod fs_native;
 mod handle;
@@ -21,14 +23,19 @@ mod pipe_lock;
 mod proc_info;
 mod registry;
 mod reparse;
+mod snapshot;
 mod spawn;
 mod tcp;
+mod user_sid;
+mod usn;
 
+pub use broker::BrokerPipe;
 pub use cmd_batch::{
     MAX_CMD_EXE_CMDLINE_UTF16, MAX_WIN32_CMDLINE_UTF16, build_cmd_batch_command_line,
 };
 pub use codepage::{WindowsCodePages, chinese_system_locale_code_page, system_code_pages};
 pub use console_break::{CONSOLE_BREAK_HELPER_ARG, run_console_break_helper};
+pub use directory::{DirectoryEntry, visit_directory};
 pub use file_locks::{
     FILE_LOCK_QUERY_TIMEOUT, FileLockOwner, FileLockScan, FileLocksInfo, MAX_LOCK_SCAN_DEPTH,
     query_file_locks, query_path_locks,
@@ -40,8 +47,9 @@ pub use fs_native::{
 pub use handle::OwnedHandle;
 pub use iocp_pipe::OverlappedPipe;
 pub use iocp_reactor::{
-    IocpReactorStats, JobWatchRegistration, JobWatchSink, PipeEventSink, PipeRearmHandle,
-    PipeRegistration, iocp_reactor_stats, register_job_watch, register_overlapped_pipe,
+    DirectoryAction, DirectoryChange, DirectoryEvent, DirectoryWatch, IocpReactorStats,
+    JobWatchRegistration, JobWatchSink, PipeEventSink, PipeRearmHandle, PipeRegistration,
+    iocp_reactor_stats, register_directory_watch, register_job_watch, register_overlapped_pipe,
 };
 pub use job::{CommandJob, ServerJob, StopOutcome};
 pub use managed_child::spawn_in_job;
@@ -55,6 +63,7 @@ pub use proc_info::{
 };
 pub use registry::{RegistryPathSnapshot, read_long_paths_enabled, read_registry_paths};
 pub use reparse::read_link_or_app_exec_target;
+pub use snapshot::{ReadOnlySnapshot, SnapshotDirectory, ensure_snapshot_dir, pin_directory};
 pub use spawn::{
     SpawnSpec, SpawnedProcess, spawn_cmd_batch, spawn_cmd_command, spawn_process,
     terminate_process_handle, wait_process_handle,
@@ -63,6 +72,8 @@ pub use tcp::{
     PortOwnerInfo, TcpListenerInfo, enumerate_tcp_listeners, enumerate_tcp_listeners_filtered,
     lookup_port_owner, probe_loopback_port_owners,
 };
+pub use user_sid::current_user_sid;
+pub use usn::{JournalCursor, NtfsJournal};
 
 pub use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 

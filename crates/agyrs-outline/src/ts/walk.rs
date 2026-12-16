@@ -49,31 +49,38 @@ pub(super) fn walk_tree_with_context<'tree, T: Copy>(
     }
 }
 
-/// Maps all 18 supported Tree-sitter languages to their compiled grammar.
-pub(crate) fn tree_sitter_language(lang: FileLang) -> Option<Language> {
-    let ts_lang = match lang {
-        FileLang::TypeScript => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
-        FileLang::Tsx => tree_sitter_typescript::LANGUAGE_TSX.into(),
-        FileLang::JavaScript => tree_sitter_javascript::LANGUAGE.into(),
-        FileLang::Rust => tree_sitter_rust::LANGUAGE.into(),
-        FileLang::Python => tree_sitter_python::LANGUAGE.into(),
-        FileLang::Go => tree_sitter_go::LANGUAGE.into(),
-        FileLang::C => tree_sitter_c::LANGUAGE.into(),
-        FileLang::Cpp => tree_sitter_cpp::LANGUAGE.into(),
-        FileLang::Java => tree_sitter_java::LANGUAGE.into(),
-        FileLang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
-        FileLang::Html => tree_sitter_html::LANGUAGE.into(),
-        FileLang::Css => tree_sitter_css::LANGUAGE.into(),
-        FileLang::Json => tree_sitter_json::LANGUAGE.into(),
-        FileLang::Toml => tree_sitter_toml_ng::LANGUAGE.into(),
-        FileLang::Yaml => tree_sitter_yaml::LANGUAGE.into(),
-        FileLang::Bash => tree_sitter_bash::LANGUAGE.into(),
-        FileLang::PowerShell => tree_sitter_powershell::LANGUAGE.into(),
-        FileLang::Php => tree_sitter_php::LANGUAGE_PHP.into(),
-        FileLang::Ruby => tree_sitter_ruby::LANGUAGE.into(),
+/// Keep each parser slot paired with its grammar. Resolving a slot on a warm
+/// parse only copies the language constructor, without loading the grammar.
+pub(super) fn grammar(lang: FileLang) -> Option<(usize, impl Into<Language>)> {
+    Some(match lang {
+        FileLang::TypeScript => (0, tree_sitter_typescript::LANGUAGE_TYPESCRIPT),
+        FileLang::Tsx => (1, tree_sitter_typescript::LANGUAGE_TSX),
+        FileLang::JavaScript => (2, tree_sitter_javascript::LANGUAGE),
+        FileLang::Rust => (3, tree_sitter_rust::LANGUAGE),
+        FileLang::Python => (4, tree_sitter_python::LANGUAGE),
+        FileLang::Go => (5, tree_sitter_go::LANGUAGE),
+        FileLang::C => (6, tree_sitter_c::LANGUAGE),
+        FileLang::Cpp => (7, tree_sitter_cpp::LANGUAGE),
+        FileLang::Java => (8, tree_sitter_java::LANGUAGE),
+        FileLang::Html => (9, tree_sitter_html::LANGUAGE),
+        FileLang::Css => (10, tree_sitter_css::LANGUAGE),
+        FileLang::Json => (11, tree_sitter_json::LANGUAGE),
+        FileLang::Toml => (12, tree_sitter_toml_ng::LANGUAGE),
+        FileLang::Yaml => (13, tree_sitter_yaml::LANGUAGE),
+        FileLang::Bash => (14, tree_sitter_bash::LANGUAGE),
+        FileLang::PowerShell => (15, tree_sitter_powershell::LANGUAGE),
+        #[cfg(feature = "full")]
+        FileLang::CSharp => (16, tree_sitter_c_sharp::LANGUAGE),
+        #[cfg(feature = "full")]
+        FileLang::Php => (17, tree_sitter_php::LANGUAGE_PHP),
+        #[cfg(feature = "full")]
+        FileLang::Ruby => (18, tree_sitter_ruby::LANGUAGE),
         _ => return None,
-    };
-    Some(ts_lang)
+    })
+}
+
+pub(crate) fn tree_sitter_language(lang: FileLang) -> Option<Language> {
+    grammar(lang).map(|(_, language)| language.into())
 }
 
 #[derive(Clone, Copy)]

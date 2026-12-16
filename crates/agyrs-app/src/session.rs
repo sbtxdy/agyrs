@@ -481,11 +481,11 @@ impl McpHandler for UnifiedSession {
                         cancel: Some(ctx.cancel),
                         ..Default::default()
                     };
-                    let mut output = self
-                        .code
-                        .call(entry.name, args, root, call)
-                        .await
-                        .expect("registry and code dispatch share the same tool selection");
+                    let mut output = agyrs_mcp::ipc::broker::resident_call(
+                        self.code.call(entry.name, args, root, call),
+                    )
+                    .await
+                    .expect("registry and code dispatch share the same tool selection");
                     if self.registry.find("read_slices").is_none() {
                         agyrs_core::spill::use_host_reader(&mut output, host.kind);
                     }

@@ -444,7 +444,12 @@ impl LspClient {
                     mutated |= prev_state.as_ref() != Some(&(new_uri, new_ver));
                 }
                 Err(_) if !other.is_file() => {
-                    mutated |= self.close_document_inner(&other).await.is_some();
+                    mutated |= self
+                        .close_document_inner(&other)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some();
                 }
                 Err(_) => {}
             }
@@ -471,28 +476,30 @@ impl LspClient {
         Ok(())
     }
 
-    async fn close_document(&self, path: &Path) -> Option<String> {
+    async fn close_document(&self, path: &Path) -> Result<Option<String>, LspError> {
         let _guard = self.doc_sync_lock.lock().await;
         self.close_document_inner(path).await
     }
 
-    async fn close_document_inner(&self, path: &Path) -> Option<String> {
+    async fn close_document_inner(&self, path: &Path) -> Result<Option<String>, LspError> {
         let canon = canonicalize_best_effort(path);
         let removed = {
             let mut docs = self.open_docs.lock();
             docs.remove(&open_doc_key(&canon))
                 .or_else(|| docs.remove(&open_doc_key(path)))
-        }?;
+        };
+        let Some(removed) = removed else {
+            return Ok(None);
+        };
         self.transport.clear_superseded_uri(&removed.uri);
         self.transport.clear_published_diagnostics(&removed.uri);
-        let _ = self
-            .transport
+        self.transport
             .notify(
                 "textDocument/didClose",
                 json!({ "textDocument": { "uri": removed.uri } }),
             )
-            .await;
-        Some(removed.uri)
+            .await?;
+        Ok(Some(removed.uri))
     }
 
     async fn sync_document_inner(
@@ -588,7 +595,7 @@ impl LspClient {
                     }
                 };
                 if let Some(path) = victim {
-                    self.close_document_inner(&path).await;
+                    self.close_document_inner(&path).await?;
                 }
                 self.transport.clear_superseded_uri_if_matches(&uri);
                 let version = 1i64;

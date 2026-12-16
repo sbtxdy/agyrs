@@ -396,7 +396,9 @@ impl ExecutionService {
         let launch_req = self.build_launch_request(req, admitted, fg_opts.one_shot, extra_env);
         let service = Arc::clone(self);
         let request = req.clone();
-        let admission = admitted.clone();
+        let mut admission = admitted.clone();
+        // Keep the per-exec lookup out of shared batch deadlines, including after handoff.
+        admission.failure_hints.lookup_file_locks = admission.batch_deadline.is_none();
         let launch = tokio::spawn(async move {
             let req = &request;
             let admitted = &admission;

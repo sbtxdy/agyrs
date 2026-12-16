@@ -39,10 +39,10 @@ fn format_file_tags(s: &FileImpactSummary) -> String {
     tags.push(format!("+{}/-{}", s.added_lines, s.removed_lines));
     if s.is_binary {
         tags.push("binary".to_string());
-    } else if !s.ast_supported {
-        tags.push("non-AST".to_string());
     } else if let Some(ref reason) = s.skipped_reason {
         tags.push(format!("skipped: {reason}"));
+    } else if !s.ast_supported {
+        tags.push("non-AST".to_string());
     }
     tags.join(", ")
 }

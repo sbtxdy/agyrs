@@ -351,7 +351,7 @@ fn indexed_method_declarations_do_not_hide_calls_in_other_functions() {
         &[target],
         512,
         &TreeSitterAstAnalyzer,
-        CallerSource::Git {
+        CallerSource::Snapshot {
             files: vec![("src/sites.ts".into(), sites)],
             partial: false,
         },

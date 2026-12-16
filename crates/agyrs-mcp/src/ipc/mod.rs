@@ -8,6 +8,7 @@
 //! - Bounded framing (`<= 4 MiB`), 128-bit random session token checked in constant time,
 //!   `<= 50 ms` CLI connect+handshake budget with silent fallback to local execution.
 
+pub mod broker;
 pub mod client;
 mod connection;
 mod process;

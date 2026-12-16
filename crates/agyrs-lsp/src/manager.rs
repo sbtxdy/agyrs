@@ -613,7 +613,7 @@ impl LspManager {
     }
 
     pub async fn notify_paths_changed(&self, paths: &[PathBuf]) {
-        self.notify_paths_changed_with_creations(paths, &[]).await;
+        let _ = self.flush_paths_changed(paths, &[]).await;
     }
 
     pub async fn notify_paths_changed_with_creations(
@@ -621,8 +621,17 @@ impl LspManager {
         paths: &[PathBuf],
         created: &[PathBuf],
     ) {
+        let _ = self.flush_paths_changed(paths, created).await;
+    }
+
+    /// Only acknowledge external writes after all affected live clients have flushed.
+    pub async fn flush_paths_changed(
+        &self,
+        paths: &[PathBuf],
+        created: &[PathBuf],
+    ) -> Result<(), LspError> {
         if paths.is_empty() || self.is_disabled() {
-            return;
+            return Ok(());
         }
         let created = created
             .iter()
@@ -640,7 +649,7 @@ impl LspManager {
                 })
                 .collect()
         };
-        let mut notifications: Vec<BoxedGroupFuture<'_, ()>> = Vec::new();
+        let mut notifications: Vec<BoxedGroupFuture<'_, Result<(), LspError>>> = Vec::new();
         for (root, client, slot) in active_clients {
             let matching: Vec<PathBuf> = paths
                 .iter()
@@ -666,11 +675,16 @@ impl LspManager {
                 let created = &created;
                 notifications.push(Box::pin(async move {
                     let _lease = lease;
-                    client.notify_files_changed(&matching, created).await;
+                    let result = client.notify_files_changed(&matching, created).await;
+                    if result.is_err() {
+                        // A partially synchronized client must never serve a stale reply.
+                        client.force_kill_now();
+                    }
+                    result
                 }));
             }
         }
-        join_all_boxed(notifications).await;
+        join_all_boxed(notifications).await.into_iter().collect()
     }
 
     pub async fn shutdown_all(&self) {

@@ -220,7 +220,30 @@ pub(crate) fn finalize_text_or_regex_section(
     } else {
         "[lexical]"
     };
-    let section_header = format!("{header}{suffix} {evidence}");
+    let mut section_header = format!("{header}{suffix} {evidence}");
+    let mut missing = stats.missing_grammars;
+    if query.enclosing {
+        missing.extend(
+            res.files
+                .iter()
+                .filter_map(|file| agyrs_core::lang::missing_grammar(ast_analyzer, &file.abs_path)),
+        );
+    }
+    if res.files.is_empty() && !missing.is_empty() {
+        let message = missing
+            .into_iter()
+            .map(agyrs_core::lang::grammar_unavailable)
+            .collect::<Vec<_>>()
+            .join("\n");
+        return ExecutedQuerySection::err(header, &message);
+    }
+    for name in missing {
+        coverage.scan_gap("missing_grammar");
+        section_header.push_str(&format!(
+            " [partial: {}]",
+            agyrs_core::lang::grammar_unavailable(name)
+        ));
+    }
     if res.budget_exceeded {
         coverage.scan_gap("scan_budget");
     }
@@ -320,6 +343,11 @@ pub(crate) fn scan_decoded_content(
         return FileScanOutcome::NoMatch;
     }
 
+    if ctx.ast_filter.is_some()
+        && let Some(name) = agyrs_core::lang::missing_grammar(ctx.ast_analyzer, &target.abs)
+    {
+        return FileScanOutcome::MissingGrammar(name);
+    }
     let effective_output_mode = if ctx.probe_files_only {
         OutputMode::FilesWithMatches
     } else {

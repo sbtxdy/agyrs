@@ -15,6 +15,11 @@ path = "src/main.rs"
 [lints]
 workspace = true
 
+[features]
+default = ["full"]
+full = ["agyrs-edits/full", "agyrs-mcp/full"]
+slim = ["agyrs-edits/slim", "agyrs-mcp/slim"]
+
 [dependencies]
 agyrs-core.workspace = true
 agyrs-edits.workspace = true

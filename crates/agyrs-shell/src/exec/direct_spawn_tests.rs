@@ -86,6 +86,25 @@ fn tokenizes_literal_commands_and_rejects_shell_syntax_or_builtins() {
             .is_none()
     );
 
+    // Bash can truncate Windows exit 256 to success, && shares stdin, and an
+    // early head exit can break the producer's pipe. Preserve the complete source.
+    for runtime in [Runtime::Bash, Runtime::Pwsh] {
+        for command in [
+            "git --version && git status",
+            "git ls-files | head -n 1",
+            "git ls-files | tail -n 1",
+            "git ls-files | rg Cargo",
+            "rg -q first && rg second",
+            "node -e 'process.exit(256)' && git --version",
+        ] {
+            let req = make_request(runtime, command, env.clone());
+            assert!(
+                try_prepare_direct_spawn(&req).is_none(),
+                "{runtime:?}: {command}"
+            );
+        }
+    }
+
     // Rejects metacharacters, newlines, expanded assignments, paths, and expansions.
     for bad in [
         "git status | head",

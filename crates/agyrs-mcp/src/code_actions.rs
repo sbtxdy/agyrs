@@ -269,7 +269,8 @@ impl ActionContext<'_> {
             crate::lsp_rename::notify_after_write(
                 &paths,
                 Vec::new(),
-                self.call.notify_peer.then_some(self.cwd),
+                self.cwd,
+                self.call.notify_peer,
                 self.call.cancel.as_ref(),
             )
             .await;

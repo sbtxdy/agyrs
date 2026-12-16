@@ -37,7 +37,7 @@ impl RestoreRootsPayload {
 
 pub struct SwappedWorker {
     pub worker: WorkerIo,
-    pub tools_digest: Option<[u8; 32]>,
+    pub tools_digest: Option<ToolsDigest>,
 }
 
 pub async fn handshake_and_probe_worker(
@@ -261,7 +261,7 @@ pub struct BootstrapInit {
 pub struct BootstrapState {
     pub init_request: Option<BootstrapInit>,
     pub initialized_sent: bool,
-    pub tools_digest: Option<[u8; 32]>,
+    pub tools_digest: Option<ToolsDigest>,
 }
 
 #[derive(Debug, Clone)]
@@ -281,10 +281,40 @@ pub struct HostDispatchPlan {
     pub roots_list_changed: bool,
 }
 
-pub fn compute_tools_digest(tools: Option<&Value>) -> Option<[u8; 32]> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ToolsDigest {
+    // Description and ordering changes still require a tools/list_changed event.
+    listing: [u8; 32],
+    pub(super) contract: Option<[u8; 32]>,
+}
+
+fn contract_digest(tools: &[Value]) -> Option<[u8; 32]> {
+    let mut signatures = std::collections::BTreeMap::new();
+    for tool in tools {
+        let name = tool.get("name")?.as_str()?;
+        let input = tool.get("inputSchema")?.as_object()?;
+        let mut signature = json!([
+            input,
+            tool.get("outputSchema"),
+            tool.get("annotations"),
+            tool.get("execution")
+        ]);
+        signature.sort_all_objects();
+        if name.is_empty() || name.trim() != name || signatures.insert(name, signature).is_some() {
+            return None;
+        }
+    }
+    Some(agyrs_core::rev::sha256_bytes(
+        &serde_json::to_vec(&signatures).ok()?,
+    ))
+}
+
+pub fn compute_tools_digest(tools: Option<&Value>) -> Option<ToolsDigest> {
     let arr = tools?.as_array()?;
-    let canonical = serde_json::to_vec(arr).ok()?;
-    Some(agyrs_core::rev::sha256_bytes(&canonical))
+    Some(ToolsDigest {
+        listing: agyrs_core::rev::sha256_bytes(&serde_json::to_vec(arr).ok()?),
+        contract: contract_digest(arr),
+    })
 }
 
 pub fn jsonrpc_error_frame(id: &Value, code: i64, message: &str) -> String {

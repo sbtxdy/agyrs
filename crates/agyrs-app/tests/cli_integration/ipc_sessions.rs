@@ -1,4 +1,4 @@
-use super::{TempDirGuard, sandboxed_bin_cmd, stderr_str, stdout_str};
+use super::{TempDirGuard, configure_sandbox_env, stderr_str, stdout_str};
 use agyrs_core::paths::{canonicalize_best_effort, short_str_hash};
 use agyrs_mcp::ipc::{MAX_IPC_FRAME_BYTES, read_bounded_ndjson_line_buf, write_ndjson_value};
 use agyrs_win32::win32::{is_same_process_alive, process_creation_time_100ns};
@@ -14,7 +14,13 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(45);
 
 fn command(state: &Path, cwd: &Path) -> Command {
-    let mut cmd = Command::from(sandboxed_bin_cmd(state));
+    package_command(Path::new(super::BIN), state, cwd)
+}
+
+fn package_command(executable: &Path, state: &Path, cwd: &Path) -> Command {
+    let mut process = std::process::Command::new(executable);
+    configure_sandbox_env(&mut process, state);
+    let mut cmd = Command::from(process);
     // Only the resident's SessionStart registrations should supply a session ID.
     cmd.current_dir(cwd)
         .env_remove("CODEX_THREAD_ID")
@@ -53,7 +59,11 @@ struct IpcHost {
 impl IpcHost {
     async fn start(root: &Path, extra: &[&str]) -> Self {
         let state = TempDirGuard::new("ipc-sessions");
-        let mut child = command(state.path(), root)
+        Self::spawn(command(state.path(), root), state, root, extra).await
+    }
+
+    async fn spawn(mut cmd: Command, state: TempDirGuard, root: &Path, extra: &[&str]) -> Self {
+        let mut child = cmd
             .args(["mcp", "--ipc", "--profile", "code", "--workspace"])
             .arg(root)
             .args(extra)
@@ -246,6 +256,120 @@ async fn blank_read_session_forwards_the_callers_history_over_ipc() {
     assert!(caller.contains("Unchanged"), "{caller}");
     let resident = host.cli(root, &["read", "--dedup", "file.txt"]).await;
     assert!(resident.contains("caller text"), "{resident}");
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn codex_reload_checks_package_and_sha_then_switches_the_live_worker() {
+    let ws = TempDirGuard::new("codex-reload");
+    let root = ws.path();
+    let state = TempDirGuard::new("codex-packages");
+    let cache = state.path().join(".codex/plugins/cache/agyrs-local/agyrs");
+    let first = "5.0.1-local.100.h0123456789ab";
+    let second = "5.0.1-local.101.habcdef012345";
+    let manifest = |version: &str| cache.join(version).join(".codex-plugin/plugin.json");
+    let image = |version: &str| cache.join(version).join("bin/agyrs.exe");
+    for version in [first, second] {
+        fs::create_dir_all(cache.join(version).join(".codex-plugin")).unwrap();
+        fs::create_dir_all(cache.join(version).join("bin")).unwrap();
+        fs::write(
+            manifest(version),
+            json!({"name":"agyrs","version":version}).to_string(),
+        )
+        .unwrap();
+        fs::copy(super::BIN, image(version)).unwrap();
+    }
+    let sha = agyrs_core::rev::sha256_file(&image(second)).unwrap();
+    let mut cmd = package_command(&image(first), state.path(), root);
+    let sandbox = state.path().to_owned();
+    let ipc = sandbox.join("localappdata/agyrs-codex/ipc");
+    cmd.env_remove("CODEX_HOME")
+        .env_remove("AGYRS_IPC_DIR")
+        .env("USERPROFILE", state.path())
+        .env("AGYRS_HOST_PROFILE", "codex");
+    let mut host = IpcHost::spawn(cmd, state, root, &["--hot-reload"]).await;
+    let control = |flag: &str| {
+        let mut cli = command(&sandbox, root);
+        cli.env("AGYRS_IPC_DIR", &ipc)
+            .args(["reload", flag, "--json"]);
+        async move {
+            let out = timeout(CALL_TIMEOUT, cli.output()).await.unwrap().unwrap();
+            assert!(out.status.success(), "{}", stderr_str(&out));
+            serde_json::from_slice::<Value>(&out.stdout).unwrap()
+        }
+    };
+    let status = control("--status").await;
+    assert_eq!(status["matched"], 1, "{status}");
+    let original = &status["worker_pid"];
+    let switch = |expected: &str, explicit: bool| {
+        let mut cli = command(&sandbox, root);
+        if explicit {
+            cli.env("AGYRS_IPC_DIR", &ipc);
+        } else {
+            cli.env_remove("AGYRS_IPC_DIR");
+        }
+        cli.args(["reload", "--json", "--plugin-dir"])
+            .arg(cache.join(first))
+            .args(["--codex-version", second, "--expected-sha256", expected]);
+        async move {
+            let out = timeout(CALL_TIMEOUT, cli.output()).await.unwrap().unwrap();
+            let reply: Value = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|_| panic!("{}{}", stdout_str(&out), stderr_str(&out)));
+            assert_eq!(out.status.success(), reply["ok"], "{reply}");
+            reply
+        }
+    };
+    let mismatch = switch(&"0".repeat(64), false).await;
+    assert_eq!(mismatch["status"], "failed", "{mismatch}");
+    assert!(
+        mismatch["error"]
+            .as_str()
+            .unwrap()
+            .contains("SHA-256 mismatch before launch"),
+        "{mismatch}"
+    );
+    fs::write(
+        manifest(second),
+        json!({"name":"other","version":second}).to_string(),
+    )
+    .unwrap();
+    let other = switch(&sha, true).await;
+    assert_eq!(other["status"], "failed", "{other}");
+    assert!(
+        other["error"]
+            .as_str()
+            .unwrap()
+            .contains("managed agyrs Codex package"),
+        "{other}"
+    );
+    fs::write(
+        manifest(second),
+        json!({"name":"agyrs","version":second}).to_string(),
+    )
+    .unwrap();
+    // Identical image hashes must still move the worker to the requested cache version.
+    let changed = switch(&sha, false).await;
+    assert_eq!(changed["status"], "reloaded", "{changed}");
+    assert_eq!(&changed["old_worker_pid"], original);
+    assert_ne!(&changed["new_worker_pid"], original);
+    assert_eq!(changed["active_sha"], sha);
+    assert_eq!(changed["pid"], host.child.id().unwrap());
+    let repeated = switch(&sha, false).await;
+    assert_eq!(repeated["status"], "unchanged", "{repeated}");
+    assert_eq!(repeated["new_worker_pid"], changed["new_worker_pid"]);
+    let tools = host
+        .rpc(json!({"jsonrpc":"2.0", "id":2, "method":"tools/list"}))
+        .await;
+    assert!(!tools["tools"].as_array().unwrap().is_empty());
+    // A later same-path reload must use the new version even after the original package moves.
+    fs::rename(
+        image(first),
+        cache.join(first).join("bin/agyrs.exe.old.test"),
+    )
+    .unwrap();
+    let reloaded = control("--force").await;
+    assert_eq!(reloaded["status"], "reloaded", "{reloaded}");
+    assert_eq!(reloaded["old_worker_pid"], changed["new_worker_pid"]);
     host.shutdown().await;
 }
 

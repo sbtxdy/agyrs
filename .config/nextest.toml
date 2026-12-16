@@ -24,6 +24,11 @@ test-group = 'msys2-serial'
 filter = '(package(agyrs-shell) & (test(/port_wait/) | test(/process_handle/) | test(/spawn/) | test(/real_/))) | package(agyrs-lsp) | (package(agyrs-app) & binary(cli_integration)) | (package(agyrs-mcp) & (test(/^hooks::tests::/) | test(/^ipc::/)))'
 test-group = 'win32-process-probes'
 
+# The real Restart Manager probe must return a PID within the 300 ms exec budget.
+# Avoid concurrent process churn while Windows enumerates open handles.
+[[profile.default.overrides]]
+filter = 'package(agyrs-shell) & test(=session::service::tests::file_lock_attribution_reaches_foreground_and_handed_off_exec_receipts)'
+threads-required = "num-cpus"
 # These DAGs need short Python processes to settle before the 1.5 s handoff deadline.
 [[profile.default.overrides]]
 filter = 'package(agyrs-shell) & test(/native_batch_(handoff_binds_argv|resume_keeps_deferred)/)'

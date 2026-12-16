@@ -119,5 +119,5 @@ pub(super) async fn load_revision_callers(
             _ => partial = true,
         }
     }
-    CallerSource::Git { files, partial }
+    CallerSource::Snapshot { files, partial }
 }

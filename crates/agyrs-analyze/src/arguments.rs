@@ -20,6 +20,15 @@ const ACTIONS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "patch_impact",
+        &[
+            "patch",
+            "with_callers",
+            "with_tests",
+            "max_callers_per_symbol",
+        ],
+    ),
+    (
         "dep_graph",
         &[
             "paths",

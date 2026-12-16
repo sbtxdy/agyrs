@@ -160,7 +160,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                     agyrs outline --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
              Extracts symbol/section outlines for 1..=40 file or directory paths (dirs auto-expand up to 200 files;\n\
-             19 Tree-sitter + 16 lightweight formats, including PowerShell .ps1, .psm1 and .psd1).\n\
+             19 Tree-sitter grammars (16 in slim) + 16 lightweight formats, including PowerShell .ps1, .psm1 and .psd1).\n\
              \n\
              Options:\n\
                --cwd <DIR>              Base directory for relative paths (default: current dir)\n\
@@ -285,7 +285,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --fuzzy                  Rank paths by basename, contiguous text and word initials (top 5, MCP fuzzy defaults to 10).\n\
                                         Supports --path, --max-results, --max-depth and --include-ignored.\n\
                -t, --type <KIND>        text (default) | regex | glob | git | fuzzy | symbol (name, path, docs) | ast\n\
-               --language <LANG>        Required for ast (rs/js/ts/tsx/py/go/c/cpp/cs/ps1/java/bash).\n\
+               --language <LANG>        Required for ast (rs/js/ts/tsx/py/go/c/cpp/ps1/java/bash, cs in full builds).\n\
                                         'pair($X,$X)' matches equal nodes, $_ any node, $$$ARGS a list. Half-open UTF-8 bytes on LF text.\n\
                -p, --path <PATH>        Restrict search to file or subdirectory\n\
                -g, --glob <EXPR>        Glob filter (repeatable; supports !exclusions)\n\

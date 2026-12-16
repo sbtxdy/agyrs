@@ -26,6 +26,10 @@ use std::sync::Arc;
 
 const ACTION_FLAGS: &[(&str, &str)] = &[
     (
+        "patch",
+        "--patch <TEXT>           Preview a Codex *** Begin Patch block in memory",
+    ),
+    (
         "query",
         "--query <TEXT>           Task keywords, omit query and symbol for module map",
     ),
@@ -167,6 +171,7 @@ pub(super) fn help_text(action: Option<&str>) -> String {
         Some(name) => {
             let usage = match name {
                 "dep_graph" => " <PATHS...>",
+                "patch_impact" => " --patch <TEXT>",
                 "task_context" => " [--query TEXT | --symbol NAME [--def-file FILE]]",
                 "lsp_status" => " [--path FILE]",
                 "symbol_refs" => " --symbol NAME [PATHS...]",
@@ -228,6 +233,8 @@ struct AnalyzeCliArgs {
     action: Option<String>,
     #[arg(long)]
     query: Option<String>,
+    #[arg(long)]
+    patch: Option<String>,
     #[arg(long)]
     since_rev: Option<String>,
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_parser = super::options::parse_cli_bool)]
@@ -296,6 +303,7 @@ fn parse_analyze_cli(args: &[String]) -> Result<Option<ParsedAnalyzeCli>, CliOut
     let mut overrides = Map::new();
     insert_opt(&mut overrides, "language", cli.language);
     insert_opt(&mut overrides, "query", cli.query);
+    insert_opt(&mut overrides, "patch", cli.patch);
     insert_opt(&mut overrides, "since_rev", cli.since_rev);
     insert_opt(&mut overrides, "history_impact", cli.history_impact);
     cli.git.insert_into_payload(&mut overrides);

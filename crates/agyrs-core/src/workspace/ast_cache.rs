@@ -13,8 +13,8 @@ use std::collections::HashMap;
 use std::fs::Metadata;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::UNIX_EPOCH;
 
 /// Compact file state fingerprint (`len`, `mtime_ns`) used for O(1) cache verification.
@@ -145,6 +145,7 @@ struct AstCacheEntry {
     published_at: u64,
     source_text: Option<Arc<str>>,
     symbols: Option<Arc<[OutlineSymbol]>>,
+    encoded_symbols: Option<Arc<[u8]>>,
     search_index: Option<Arc<SymbolSearchIndex>>,
     noise_spans: Option<Arc<[NoiseSpan]>>,
     imports: Option<Arc<[ImportedModule]>>,
@@ -170,6 +171,7 @@ struct AstCacheShard {
 
 /// Thread-safe, sharded, LRU-evicting per-file AST cache shared across all MCP tools.
 pub struct FileAstCache {
+    pub(super) snapshot_parser: OnceLock<Arc<dyn AstAnalyzer>>,
     max_bytes: usize,
     shards: [Mutex<AstCacheShard>; AST_CACHE_SHARDS],
     total_bytes: AtomicUsize,
@@ -180,6 +182,7 @@ pub struct FileAstCache {
 impl FileAstCache {
     pub(super) fn new(max_bytes: usize) -> Self {
         Self {
+            snapshot_parser: OnceLock::new(),
             max_bytes,
             shards: std::array::from_fn(|_| {
                 Mutex::new(AstCacheShard {
@@ -228,6 +231,49 @@ impl FileAstCache {
         }
     }
 
+    // V3 stores symbol bundles separately from source text. A text-only search
+    // never needs to build thousands of OutlineSymbol trees. Decode outside the
+    // shard lock, then promote only the exact bytes we observed before unlocking.
+    fn shard_for_read(
+        &self,
+        key: &Path,
+        symbols: bool,
+    ) -> parking_lot::MutexGuard<'_, AstCacheShard> {
+        let shard = self.shard_for_key(key);
+        let mut guard = shard.lock();
+        if !symbols {
+            return guard;
+        }
+        let Some(bytes) = guard
+            .entries
+            .get(key)
+            .and_then(|e| e.encoded_symbols.clone())
+        else {
+            return guard;
+        };
+        drop(guard);
+        let decoded = serde_json::from_slice::<Vec<OutlineSymbol>>(&bytes).ok();
+        guard = shard.lock();
+        if let Some(entry) = guard.entries.get_mut(key)
+            && entry
+                .encoded_symbols
+                .as_ref()
+                .is_some_and(|b| Arc::ptr_eq(b, &bytes))
+        {
+            entry.encoded_symbols = None;
+            entry.symbols = decoded.map(Arc::from);
+            entry.last_used = self.next_clock();
+            let new_bytes = estimate_entry_bytes(entry);
+            self.adjust_total_bytes(entry.approx_bytes, new_bytes);
+            entry.approx_bytes = new_bytes;
+            if self.approx_bytes() > self.max_bytes {
+                drop(guard);
+                self.evict_if_over_cap();
+                return shard.lock();
+            }
+        }
+        guard
+    }
     fn lookup_bundle_by_key(
         &self,
         cache_key: &Path,
@@ -238,7 +284,7 @@ impl FileAstCache {
         let mut missing = AstBundleRequest::default();
         let mut cached = CachedAstBundle::default();
         let now = self.next_clock();
-        let mut guard = self.shard_for_key(cache_key).lock();
+        let mut guard = self.shard_for_read(cache_key, want.symbols);
         if let Some(entry) = guard.entries.get_mut(cache_key)
             && entry.version.fingerprint == fingerprint
             && source_rev.is_none_or(|rev| entry.version.source_rev == rev)
@@ -294,6 +340,7 @@ impl FileAstCache {
                 published_at: now,
                 source_text: None,
                 symbols: None,
+                encoded_symbols: None,
                 search_index: None,
                 noise_spans: None,
                 imports: None,
@@ -316,6 +363,9 @@ impl FileAstCache {
             };
             entry.last_used = now;
             update(entry);
+            if entry.symbols.is_some() {
+                entry.encoded_symbols = None;
+            }
             let new_bytes = estimate_entry_bytes(entry);
             entry.approx_bytes = new_bytes;
             self.adjust_total_bytes(old_bytes, new_bytes);
@@ -495,7 +545,7 @@ impl FileAstCache {
         let key = lexical_ast_cache_key(abs_path);
         let source_rev = content_rev(normalized_source);
         let cached_symbols = {
-            let mut guard = self.shard_for_key(&key).lock();
+            let mut guard = self.shard_for_read(&key, true);
             if let Some(entry) = guard.entries.get_mut(&key)
                 && entry.version.fingerprint == fingerprint
                 && entry.version.source_rev == source_rev
@@ -541,7 +591,7 @@ impl FileAstCache {
         select: impl Fn(&AstCacheEntry) -> Option<T>,
     ) -> Option<T> {
         let lookup = |key: &Path| {
-            let mut guard = self.shard_for_key(key).lock();
+            let mut guard = self.shard_for_read(key, true);
             let entry = guard.entries.get_mut(key)?;
             let snapshot = select(entry)?;
             entry.last_used = self.next_clock();
@@ -667,7 +717,7 @@ impl FileAstCache {
         fingerprint: FileFingerprint,
     ) -> Option<CachedOutlineEntry> {
         let now = self.next_clock();
-        let mut guard = self.shard_for_key(cache_key).lock();
+        let mut guard = self.shard_for_read(cache_key, true);
         let entry = guard.entries.get_mut(cache_key)?;
         if entry.version.fingerprint != fingerprint {
             return None;
@@ -723,6 +773,29 @@ impl FileAstCache {
         });
     }
 
+    pub(super) fn put_snapshot_outline(
+        &self,
+        path: &Path,
+        fingerprint: FileFingerprint,
+        source_text: Arc<str>,
+        bytes: &[u8],
+        (token, stamp): (u64, FileChangeStamp),
+    ) {
+        // Catalog paths already belong to the canonical root. Copy only this
+        // record, so evicting one file never keeps an older generation mapped.
+        let version = AstVersion {
+            fingerprint,
+            source_rev: content_rev(&normalize_crlf_cow(&source_text)),
+            stamp,
+        };
+        let encoded = Arc::from(bytes);
+        self.publish(lexical_ast_cache_key(path), token, version, |entry| {
+            entry.source_text = Some(source_text);
+            if entry.symbols.is_none() {
+                entry.encoded_symbols = Some(encoded);
+            }
+        });
+    }
     /// Inserts or updates a cached `(source_text, symbols)` pair for `quick_outline`.
     pub fn put_outline(
         &self,
@@ -887,6 +960,10 @@ fn estimate_entry_bytes(entry: &AstCacheEntry) -> usize {
         .map_or(0, |index| index.approx_bytes());
     text_bytes
         + sym_bytes
+        + entry
+            .encoded_symbols
+            .as_ref()
+            .map_or(0, |bytes| bytes.len())
         + noise_bytes
         + imp_bytes
         + index_bytes
@@ -1014,6 +1091,44 @@ mod tests {
             fields: Vec::new(),
             children: Vec::new(),
         }
+    }
+
+    #[test]
+    fn snapshot_outlines_decode_on_demand_and_obey_invalidation_and_memory_limits() {
+        let dir = fixture_dir("snapshot");
+        let file = dir.join("a.rs");
+        let key = lexical_ast_cache_key(&file);
+        let text: Arc<str> = Arc::from("fn demo() {}");
+        fs::write(&file, text.as_bytes()).unwrap();
+        let (fp, stamp) = FileChangeStamp::probe_regular_file(&file).unwrap();
+        let cache = FileAstCache::new(4096);
+        let encoded = serde_json::to_vec(&[sample_symbol("demo")]).unwrap();
+        let token = cache.read_token();
+        cache.put_snapshot_outline(&file, fp, Arc::clone(&text), &encoded, (token, stamp));
+        {
+            let guard = cache.shard_for_key(&key).lock();
+            let entry = &guard.entries[&key];
+            assert!(entry.symbols.is_none());
+            assert_eq!(entry.encoded_symbols.as_deref(), Some(encoded.as_slice()));
+            assert_eq!(cache.approx_bytes(), entry.approx_bytes);
+        }
+        assert_eq!(
+            cache.get_outline(&file, fp).unwrap().symbols[0].name,
+            "demo"
+        );
+        {
+            let guard = cache.shard_for_key(&key).lock();
+            let entry = &guard.entries[&key];
+            assert!(entry.encoded_symbols.is_none());
+            assert_eq!(cache.approx_bytes(), estimate_entry_bytes(entry));
+        }
+        cache.invalidate_path(&file);
+        cache.put_snapshot_outline(&file, fp, Arc::clone(&text), &encoded, (token, stamp));
+        assert!(cache.get_outline(&file, fp).is_none());
+        assert_eq!(cache.approx_bytes(), 0);
+        cache.put_snapshot_outline(&file, fp, text, b"[", (cache.read_token(), stamp));
+        assert!(cache.get_outline(&file, fp).is_none());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

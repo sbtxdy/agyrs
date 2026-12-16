@@ -1,4 +1,5 @@
 use super::{Graph, Instant, LspManager, Request, ToolOutput, label};
+use crate::ipc::broker::{self, Semantic};
 use crate::lsp_tools::read_text_for_lsp;
 use agyrs_analyze::trace::Edge;
 use agyrs_core::paths::canonicalize_best_effort;
@@ -131,13 +132,28 @@ impl<'graph> Evidence<'graph> {
         let def = &function.definition;
         let position = ((def.line - 1) as u32, def.byte_column0 as u32);
         let timeout = request.deadline.saturating_duration_since(Instant::now());
-        let query = manager.call_hierarchy_at(
-            &source.path,
-            (position, &source.revision),
-            &source.root,
-            request.reverse,
-            timeout,
-        );
+        let query = async {
+            let op = Semantic::Hierarchy {
+                position,
+                revision: source.revision.clone(),
+                incoming: request.reverse,
+                budget: timeout,
+            };
+            match broker::semantic(manager, &source.root, &source.path, op).await {
+                Some(reply) => reply,
+                None => {
+                    manager
+                        .call_hierarchy_at(
+                            &source.path,
+                            (position, &source.revision),
+                            &source.root,
+                            request.reverse,
+                            timeout,
+                        )
+                        .await
+                }
+            }
+        };
         match tokio::time::timeout(timeout, query).await {
             Ok(Ok(hierarchy)) => {
                 self.remaining = Some(remaining - 1);

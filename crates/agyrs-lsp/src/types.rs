@@ -227,7 +227,7 @@ pub struct LspStatusSnapshot {
     pub servers: Vec<LspServerStatusSnapshot>,
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug, Error, serde::Serialize, serde::Deserialize)]
 pub enum LspError {
     #[error("LSP integration is disabled via AGYRS_LSP_DISABLE")]
     Disabled,
@@ -248,7 +248,25 @@ pub enum LspError {
     #[error("Refusing out-of-workspace edit target returned by LSP: {0}")]
     OutOfWorkspace(String),
     #[error("I/O error: {0}")]
-    Io(#[from] std::io::Error),
+    Io(
+        #[from]
+        #[serde(with = "io_message")]
+        std::io::Error,
+    ),
+}
+
+// IO errors may carry a process-local source. Only their display text crosses the pipe.
+mod io_message {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::io;
+
+    pub fn serialize<S: Serializer>(error: &io::Error, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(error)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<io::Error, D::Error> {
+        String::deserialize(deserializer).map(io::Error::other)
+    }
 }
 
 impl LspError {

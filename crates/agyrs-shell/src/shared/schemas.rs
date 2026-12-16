@@ -354,6 +354,10 @@ fn build_base_tool_definitions() -> Vec<Value> {
             }),
         )
         .bool("raw_file", "Always export raw stdout path as FILE_<id> (pwsh: $env:FILE_<id>).")
+        .p("mutex", json!({
+            "type": "string", "minLength": 1, "maxLength": 32, "pattern": NODE_ID_PATTERN,
+            "description": "Equal tags serialize ready items in this batch through exit (case-insensitive).",
+        }))
         .str_len("name", 1, 64, "Display label.")
         .nonempty("command", "Shell command.")
         .nonempty("program", "Local .exe/.cmd/.bat by absolute path or PATH. Omit shell/login at both levels.")
@@ -758,6 +762,9 @@ mod tests {
         let batch_def = tool_definition_by_name("exec_batch").expect("exec_batch must exist");
         let item_props = &batch_def["inputSchema"]["properties"]["commands"]["items"]["properties"];
         assert_eq!(item_props["id"]["pattern"], json!(EXPECTED_PATTERN));
+        for field in ["type", "pattern", "minLength", "maxLength"] {
+            assert_eq!(item_props["mutex"][field], item_props["id"][field]);
+        }
         assert_eq!(
             item_props["after"]["items"]["pattern"],
             json!(EXPECTED_PATTERN)

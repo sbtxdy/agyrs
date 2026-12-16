@@ -20,6 +20,7 @@ pub(super) struct ReloadPlan {
     pub(super) started_at: Instant,
     pub(super) expected_sha256: Option<String>,
     pub(super) waiters: Vec<ReloadRequest>,
+    pub(super) codex_target: Option<Arc<dyn WorkerSpawner>>,
 }
 
 impl ReloadPlan {
@@ -28,6 +29,7 @@ impl ReloadPlan {
             started_at: Instant::now(),
             expected_sha256,
             waiters,
+            codex_target: None,
         }
     }
 
@@ -76,7 +78,7 @@ pub(super) enum ProxyState {
         plan: ReloadPlan,
     },
     ReloadDeferred {
-        expected_sha256: Option<String>,
+        plan: ReloadPlan,
         next_probe_at: Instant,
     },
     Swapping,
@@ -655,7 +657,7 @@ mod tests {
             outbound_worker_reqs: HashMap::new(),
             pending_host_queue: VecDeque::new(),
             state: ProxyState::ReloadDeferred {
-                expected_sha256: Some("target-sha".to_string()),
+                plan: ReloadPlan::new(Some("target-sha".to_string()), Vec::new()),
                 next_probe_at: Instant::now() + std::time::Duration::from_secs(30),
             },
             swap_in_flight: None,

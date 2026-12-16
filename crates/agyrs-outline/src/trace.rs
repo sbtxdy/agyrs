@@ -431,18 +431,18 @@ mod tests {
 
     #[test]
     fn trace_distinguishes_implicit_and_explicit_receivers() {
-        for (path, source) in [
-            (
-                "demo.java",
-                "class Main { void root() { next(); obj.next(); } }",
-            ),
-            ("demo.rb", "def root\n  next_fn()\n  obj.next_fn()\nend"),
-        ] {
+        fn check(path: &str, source: &str) {
             let file = extract(Path::new(path), source).unwrap();
             let calls = &file.functions[0].calls;
             assert_eq!(calls[0].dispatch, CallDispatch::Direct, "{path}: {file:?}");
             assert_eq!(calls[1].dispatch, CallDispatch::Dynamic, "{path}: {file:?}");
         }
+        check(
+            "demo.java",
+            "class Main { void root() { next(); obj.next(); } }",
+        );
+        #[cfg(feature = "full")]
+        check("demo.rb", "def root\n  next_fn()\n  obj.next_fn()\nend");
     }
 
     #[test]
@@ -453,8 +453,11 @@ mod tests {
             ("demo.c", "void root() { next(); }"),
             ("demo.go", "package demo\nfunc root() { next() }\n"),
             ("demo.java", "class Main { void root() { next(); } }"),
+            #[cfg(feature = "full")]
             ("demo.cs", "class Main { void root() { next(); } }"),
+            #[cfg(feature = "full")]
             ("demo.php", "<?php function root() { next(); }"),
+            #[cfg(feature = "full")]
             ("demo.rb", "def root\n  next_fn()\nend"),
             ("demo.ps1", "function root { next-function }"),
         ] {

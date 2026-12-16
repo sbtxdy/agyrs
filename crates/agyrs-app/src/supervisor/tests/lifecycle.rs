@@ -5,6 +5,7 @@ use crate::supervisor::control::{ReloadOutcome, StatusOutcome};
 use agyrs_core::mcp_proto::WORKER_IPC_PAUSE;
 
 mod backpressure;
+mod versions;
 
 async fn reload(host: &ProxyHost, sha: Option<&str>) -> oneshot::Receiver<ReloadOutcome> {
     let (reply, receiver) = oneshot::channel();
@@ -50,64 +51,6 @@ async fn wait_for_status(
 
 fn normal() -> ScriptFn {
     scripted_worker(Vec::new(), Arc::new(AtomicU64::new(0)), "normal")
-}
-
-#[tokio::test]
-async fn startup_fingerprint_keeps_stdio_live_and_avoids_reloading_the_same_build() {
-    struct SlowHash {
-        worker: MockSpawner,
-        entered: CancellationToken,
-        release: Mutex<std::sync::mpsc::Receiver<()>>,
-    }
-
-    impl WorkerSpawner for SlowHash {
-        fn spawn_worker(&self) -> Pin<Box<dyn Future<Output = io::Result<WorkerIo>> + Send + '_>> {
-            self.worker.spawn_worker()
-        }
-
-        fn disk_stamp(&self) -> Option<FileStamp> {
-            Some([1, 1, 100])
-        }
-
-        fn disk_sha256(&self) -> Option<String> {
-            self.entered.cancel();
-            self.release
-                .lock()
-                .recv_timeout(Duration::from_secs(5))
-                .ok()?;
-            Some("current".to_string())
-        }
-    }
-
-    let entered = CancellationToken::new();
-    let (release, wait) = std::sync::mpsc::sync_channel(1);
-    let mut host = ProxyHost::start(Arc::new(SlowHash {
-        worker: MockSpawner::new(vec![Ok((1, None, normal()))]),
-        entered: entered.clone(),
-        release: Mutex::new(wait),
-    }))
-    .await;
-    timeout(Duration::from_secs(2), entered.cancelled())
-        .await
-        .unwrap();
-    let response = reload(&host, Some("CURRENT")).await;
-    assert_eq!(status(&host.commands).await.state, "checking_hash");
-    host.writer
-        .write_all(b"{\"id\":7,\"method\":\"ping\"}\n")
-        .await
-        .unwrap();
-    assert_eq!(
-        read_host_msg(&mut host.reader, WireFormat::Ndjson).await["id"],
-        7
-    );
-    release.send(()).unwrap();
-    let result = timeout(Duration::from_secs(2), response)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(result.status, "unchanged");
-    assert_eq!(result.active_sha.as_deref(), Some("current"));
-    host.close().await;
 }
 
 #[tokio::test]

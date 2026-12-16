@@ -269,6 +269,10 @@ fn watcher_never_inserts_a_leaf_over_a_directory_or_under_an_unseen_parent() {
 #[test]
 fn watcher_prunes_directories_but_keeps_regular_files_and_vendor_overrides() {
     let root = make_local_test_dir("watch-pruning");
+    // A temporary directory inside another checkout otherwise inherits an unknown index.
+    if crate::paths::find_git_root(&root).is_some() {
+        fixture_git(&root, &["init", "-q"]);
+    }
     fs::create_dir(root.join("vendor")).unwrap();
     fs::write(root.join(".ignore"), "!vendor/\n").unwrap();
     let repo = watched_repo(&root, true);
@@ -314,26 +318,28 @@ fn watcher_child_removal_alone_purges_a_missing_parent_and_its_siblings() {
     fs::remove_dir_all(root).unwrap();
 }
 
+fn fixture_git(root: &Path, args: &[&str]) {
+    let output = std::process::Command::new("git")
+        .current_dir(root)
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_COMMON_DIR")
+        .args(crate::git::HARDENED_GIT_BASE_ARGS)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn watcher_distinguishes_tracked_and_untracked_generated_files_after_index_replacement() {
     let root = make_local_test_dir("watch-git");
-    let git = |args: &[&str]| {
-        let output = std::process::Command::new("git")
-            .current_dir(&root)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .env_remove("GIT_COMMON_DIR")
-            .args(crate::git::HARDENED_GIT_BASE_ARGS)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-    };
+    let git = |args: &[&str]| fixture_git(&root, args);
     git(&["init", "-q"]);
     fs::write(
         root.join(".gitignore"),

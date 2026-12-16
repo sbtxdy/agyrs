@@ -57,16 +57,26 @@ impl Drop for RmSession {
 /// entries (`truncated: true` when `total > 16`), and verifies each owner's `FILETIME` creation
 /// timestamp before attributing process metadata to guard against PID reuse.
 pub fn query_file_locks(path: &Path) -> io::Result<FileLocksInfo> {
-    let path = path.to_owned();
-    bounded_query(FILE_LOCK_QUERY_TIMEOUT, move || {
-        if std::fs::metadata(&path)?.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "Expected an existing file.",
-            ));
-        }
-        query_file_locks_inner(&[path])
-    })
+    FileLocksInfo::query_with_timeout(path, FILE_LOCK_QUERY_TIMEOUT)
+}
+
+impl FileLocksInfo {
+    /// Query a single file under one wait budget, including metadata lookup and worker startup.
+    /// The wait is capped at the CLI limit. A timed-out worker retains its slot until Windows
+    /// releases the Restart Manager session.
+    pub fn query_with_timeout(path: &Path, timeout: Duration) -> io::Result<Self> {
+        let path = path.to_owned();
+        bounded_query(timeout.min(FILE_LOCK_QUERY_TIMEOUT), move |deadline| {
+            check_deadline(deadline)?;
+            if std::fs::metadata(&path)?.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Expected an existing file.",
+                ));
+            }
+            query_file_locks_inner(&[path], deadline)
+        })
+    }
 }
 
 pub const MAX_LOCK_SCAN_DEPTH: u8 = 8;
@@ -97,16 +107,12 @@ pub fn query_path_locks(
         ));
     }
     let root = path.to_owned();
-    let deadline = Instant::now() + FILE_LOCK_QUERY_TIMEOUT;
-    bounded_query(FILE_LOCK_QUERY_TIMEOUT, move || {
+    bounded_query(FILE_LOCK_QUERY_TIMEOUT, move |deadline| {
         let check = || {
             if cancelled() {
                 return Err(io::ErrorKind::Interrupted.into());
             }
-            if Instant::now() >= deadline {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            Ok(())
+            check_deadline(deadline)
         };
         check()?;
         let meta = std::fs::symlink_metadata(&root)?;
@@ -120,11 +126,11 @@ pub fn query_path_locks(
         }
         if !meta.is_dir() {
             check()?;
-            return Ok((query_file_locks_inner(&[root])?, None));
+            return Ok((query_file_locks_inner(&[root], deadline)?, None));
         }
         let (files, scan) = collect_lock_files(root, max_depth, &check)?;
         check()?;
-        Ok((query_file_locks_inner(&files)?, Some(scan)))
+        Ok((query_file_locks_inner(&files, deadline)?, Some(scan)))
     })
 }
 
@@ -183,7 +189,7 @@ fn collect_lock_files(
 // dedicated thread until Windows returns, even after the caller has stopped waiting.
 fn bounded_query<T: Send + 'static>(
     timeout: Duration,
-    query: impl FnOnce() -> io::Result<T> + Send + 'static,
+    query: impl FnOnce(Instant) -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
     static ACTIVE: AtomicUsize = AtomicUsize::new(0);
     struct QuerySlot;
@@ -193,6 +199,10 @@ fn bounded_query<T: Send + 'static>(
         }
     }
 
+    if timeout.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    let deadline = Instant::now() + timeout;
     ACTIVE
         .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
             (count < MAX_RM_QUERIES).then_some(count + 1)
@@ -209,23 +219,35 @@ fn bounded_query<T: Send + 'static>(
         .name("agyrs-file-locks".into())
         .spawn(move || {
             let _slot = slot;
-            let _ = send.send(query());
+            let _ = send.send(query(deadline));
         })?;
-    receive.recv_timeout(timeout).map_err(|error| match error {
-        mpsc::RecvTimeoutError::Timeout => io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!(
-                "Restart Manager timed out after {} ms. File lock ownership is unknown.",
-                timeout.as_millis()
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    receive
+        .recv_timeout(remaining)
+        .map_err(|error| match error {
+            mpsc::RecvTimeoutError::Timeout => io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "Restart Manager timed out after {} ms. File lock ownership is unknown.",
+                    timeout.as_millis()
+                ),
             ),
-        ),
-        mpsc::RecvTimeoutError::Disconnected => {
-            io::Error::other("Restart Manager query worker exited without a result.")
-        }
-    })?
+            mpsc::RecvTimeoutError::Disconnected => {
+                io::Error::other("Restart Manager query worker exited without a result.")
+            }
+        })?
 }
 
-fn query_file_locks_inner(paths: &[PathBuf]) -> io::Result<FileLocksInfo> {
+// A Windows call already in progress can outlive the waiter. Never start the next
+// probe after the same deadline, including after metadata lookup or a list resize.
+fn check_deadline(deadline: Instant) -> io::Result<()> {
+    if Instant::now() >= deadline {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    Ok(())
+}
+
+fn query_file_locks_inner(paths: &[PathBuf], deadline: Instant) -> io::Result<FileLocksInfo> {
     if paths.is_empty() {
         return Ok(FileLocksInfo {
             total: 0,
@@ -235,6 +257,7 @@ fn query_file_locks_inner(paths: &[PathBuf]) -> io::Result<FileLocksInfo> {
     }
     let mut session_handle: u32 = 0;
     let mut session_key = [0u16; (CCH_RM_SESSION_KEY as usize) + 1];
+    check_deadline(deadline)?;
     // SAFETY: `session_key` has `CCH_RM_SESSION_KEY + 1` writable UTF-16 code units as required.
     let err = unsafe { RmStartSession(&mut session_handle, 0, session_key.as_mut_ptr()) };
     if err != ERROR_SUCCESS {
@@ -247,6 +270,7 @@ fn query_file_locks_inner(paths: &[PathBuf]) -> io::Result<FileLocksInfo> {
         .map(|path| os_str_to_wide_null(path.as_os_str()))
         .collect();
     let files: Vec<_> = wide_paths.iter().map(|path| path.as_ptr()).collect();
+    check_deadline(deadline)?;
     // SAFETY: The active session and all NUL-terminated paths outlive this call. Count is bounded by MAX_SCAN_FILES.
     let err = unsafe {
         RmRegisterResources(
@@ -278,6 +302,7 @@ fn query_file_locks_inner(paths: &[PathBuf]) -> io::Result<FileLocksInfo> {
             raw_owners.as_mut_ptr()
         };
 
+        check_deadline(deadline)?;
         // SAFETY: `owners_ptr` is null when `count == 0`, or writable for `count` `RM_PROCESS_INFO` elements.
         let err = unsafe {
             RmGetList(
@@ -304,6 +329,7 @@ fn query_file_locks_inner(paths: &[PathBuf]) -> io::Result<FileLocksInfo> {
             let pid = entry.Process.dwProcessId;
             let started_100ns = filetime_to_u64(entry.Process.ProcessStartTime);
             let expected = (started_100ns != 0).then_some(started_100ns);
+            check_deadline(deadline)?;
             let proc_meta = query_process_metadata_with_filetime(pid, expected);
             let (name, image_path, command_line) = match proc_meta {
                 Some(m) => (m.name, m.image_path, m.command_line),
@@ -338,7 +364,7 @@ mod tests {
     #[test]
     fn blocked_restart_manager_does_not_hold_up_the_caller() {
         let (release, blocked) = mpsc::channel();
-        let result = bounded_query::<()>(Duration::from_millis(20), move || {
+        let result = bounded_query::<()>(Duration::from_millis(20), move |_| {
             let _ = blocked.recv_timeout(Duration::from_secs(2));
             Err(io::Error::other("worker resumed"))
         });
@@ -346,6 +372,23 @@ mod tests {
         let err = result.unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(err.to_string().contains("20 ms"));
+    }
+
+    #[test]
+    fn exhausted_file_lock_budget_skips_even_the_metadata_lookup() {
+        let err = FileLocksInfo::query_with_timeout(&std::env::temp_dir(), Duration::ZERO)
+            .expect_err("an expired query must not start a worker");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(FILE_LOCK_QUERY_TIMEOUT, Duration::from_secs(4));
+    }
+
+    #[test]
+    fn expired_budget_after_metadata_stops_before_restart_manager() {
+        let path = std::env::current_exe().unwrap();
+        let deadline = Instant::now();
+        assert!(std::fs::metadata(&path).unwrap().is_file());
+        let err = query_file_locks_inner(&[path], deadline).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

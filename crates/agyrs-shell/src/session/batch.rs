@@ -5,7 +5,7 @@
 use crate::exec::{ExecOptions, Heartbeat, Runtime};
 use crate::session::admission::elapsed_ms_since;
 use crate::session::batch_dag::{
-    DagNodeOutput, DagOutcome, DagScheduler, build_node_dep_env, settle_dag_node_outcome,
+    DagNodeOutput, DagOutcome, DagScheduler, DagSkip, build_node_dep_env, settle_dag_node_outcome,
     validate_dag_graph,
 };
 use crate::session::batch_fit::fit_batch_to_compact_screen;
@@ -53,6 +53,9 @@ use summary::{strip_passing_body, tag_result};
 pub struct BatchCommandItem {
     #[serde(default)]
     pub id: Option<String>,
+    /// Case-insensitive exclusion tag, scoped to this batch and its continuations.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mutex: Option<String>,
     pub name: Option<String>,
     #[serde(
         default,
@@ -104,6 +107,7 @@ pub struct BatchRequest {
 pub struct PreparedBatchItem {
     pub id: Option<String>,
     pub name: Option<String>,
+    pub(crate) mutex: Option<Arc<str>>,
     pub request: ExecuteRequest,
     pub filter: Option<Regex>,
     pub(crate) after: Vec<usize>,
@@ -185,6 +189,10 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
             .map_err(|msg| format!("commands[{index}]: {msg}"))?;
         prepared.push(PreparedBatchItem {
             id: item.id.clone(),
+            mutex: item
+                .mutex
+                .as_ref()
+                .map(|tag| Arc::from(tag.to_ascii_lowercase())),
             name: item.name.clone(),
             request: effective,
             filter: validated.filter,
@@ -249,7 +257,7 @@ struct BatchWorkerShared {
 
 fn compute_skip_reason(
     shared: &BatchWorkerShared,
-    dep_skip: Option<(ErrorCode, &'static str)>,
+    dep_skip: Option<DagSkip>,
     fail_fast: bool,
 ) -> Option<(ErrorCode, &'static str)> {
     if shared.shutdown.is_cancelled() {
@@ -263,7 +271,7 @@ fn compute_skip_reason(
             "This item was not dispatched. It can be retried individually.",
         ))
     } else if let Some(reason) = dep_skip {
-        Some(reason)
+        Some((ErrorCode::BatchDepFailed, reason.hint()))
     } else if shared
         .batch_deadline
         .saturating_duration_since(Instant::now())
@@ -286,7 +294,7 @@ fn compute_skip_reason(
 async fn dispatch_or_skip_item(
     shared: &BatchWorkerShared,
     idx: usize,
-    dep_skip: Option<(ErrorCode, &'static str)>,
+    dep_skip: Option<DagSkip>,
     scheduler: Option<&Arc<DagScheduler>>,
 ) -> (DagOutcome, Option<Result<DagNodeOutput, String>>) {
     let item = &shared.items[idx];
@@ -318,25 +326,25 @@ async fn dispatch_or_skip_item(
             hint,
         }
         .into_value();
-        let waiting = error_code == ErrorCode::BatchDepFailed
-            && scheduler.is_some_and(|dag| dag.waiting_upstream(idx));
-        let deferred = waiting || error_code == ErrorCode::BatchDeadline;
+        let (reason, deferred) = match (error_code, dep_skip) {
+            (ErrorCode::BatchDepFailed, Some(DagSkip::WaitingMutex)) => ("waiting_mutex", true),
+            (ErrorCode::BatchDepFailed, Some(DagSkip::WaitingUpstream)) => {
+                ("waiting_upstream", true)
+            }
+            (ErrorCode::BatchDepFailed, _) => ("dependency_failed", false),
+            (ErrorCode::BatchDeadline, _) => ("deadline", true),
+            _ => ("not_dispatched", false),
+        };
         v["reason"] = json!(if item.finally && deferred {
             "finalizer_pending"
-        } else if waiting {
-            "waiting_upstream"
-        } else if error_code == ErrorCode::BatchDepFailed {
-            "dependency_failed"
-        } else if deferred {
-            "deadline"
         } else {
-            "not_dispatched"
+            reason
         });
         store_slot(shared, idx, v, false);
         // Propagate an unsettled dependency through after_any as well as after.
         return (
             if deferred {
-                DagOutcome::HandedOff
+                DagOutcome::Deferred
             } else {
                 DagOutcome::NotStarted
             },
@@ -394,7 +402,7 @@ async fn dispatch_or_skip_item(
             "deadline"
         });
         store_slot(shared, idx, tagged, false);
-        return (DagOutcome::HandedOff, None);
+        return (DagOutcome::Deferred, None);
     }
     let dag_outcome = settle_dag_node_outcome(
         scheduler,
@@ -513,9 +521,9 @@ pub(crate) async fn run_batch_with_ctx(
             }
         }
     }
-    let has_dag = items
-        .iter()
-        .any(|it| it.id.is_some() || !it.after.is_empty() || !it.after_any.is_empty());
+    let has_dag = items.iter().any(|it| {
+        it.mutex.is_some() || it.id.is_some() || !it.after.is_empty() || !it.after_any.is_empty()
+    });
     let mut dag = has_dag.then(|| DagScheduler::from_prepared(Arc::clone(&items)));
     let previous = service
         .pending_batches

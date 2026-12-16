@@ -245,7 +245,9 @@ public record UserDto(String id) {}
     let user_dto = java.iter().find(|s| s.name == "UserDto").expect("UserDto");
     assert_eq!((user_dto.start_line, user_dto.decl_line), (12, 13));
 
-    let cs_src = "\
+    #[cfg(feature = "full")]
+    {
+        let cs_src = "\
 [ApiController]
 public class ItemsController {
     [HttpGet]
@@ -258,22 +260,23 @@ public class ItemsController {
 [Serializable]
 public record Order(int Id);
 ";
-    let cs = extract("ItemsController.cs", cs_src);
-    let ctrl = cs
-        .iter()
-        .find(|s| s.name == "ItemsController")
-        .expect("ItemsController");
-    assert_eq!((ctrl.start_line, ctrl.decl_line), (1, 2));
-    let bar = ctrl.children.iter().find(|m| m.name == "Bar").expect("Bar");
-    assert_eq!((bar.start_line, bar.decl_line), (3, 4));
-    let count = ctrl
-        .children
-        .iter()
-        .find(|m| m.name == "Count")
-        .expect("Count");
-    assert_eq!((count.start_line, count.decl_line), (6, 7));
-    let order = cs.iter().find(|s| s.name == "Order").expect("Order");
-    assert_eq!((order.start_line, order.decl_line), (10, 11));
+        let cs = extract("ItemsController.cs", cs_src);
+        let ctrl = cs
+            .iter()
+            .find(|s| s.name == "ItemsController")
+            .expect("ItemsController");
+        assert_eq!((ctrl.start_line, ctrl.decl_line), (1, 2));
+        let bar = ctrl.children.iter().find(|m| m.name == "Bar").expect("Bar");
+        assert_eq!((bar.start_line, bar.decl_line), (3, 4));
+        let count = ctrl
+            .children
+            .iter()
+            .find(|m| m.name == "Count")
+            .expect("Count");
+        assert_eq!((count.start_line, count.decl_line), (6, 7));
+        let order = cs.iter().find(|s| s.name == "Order").expect("Order");
+        assert_eq!((order.start_line, order.decl_line), (10, 11));
+    }
 
     let cpp_src = "\
 template <typename T>
@@ -1433,12 +1436,15 @@ def py_fn(x):
         assert_eq!(resolved, (start, end));
     }
 
-    let php_src = "<?php\nfunction php_fn() {\n  return 1;\n}\n";
-    let php_syms = extract("funcs.php", php_src);
-    assert_eq!(
-        analyzer.resolve_symbol_range("php_fn", &php_syms, Path::new("funcs.php"), php_src),
-        Ok((2, 4))
-    );
+    #[cfg(feature = "full")]
+    {
+        let php_src = "<?php\nfunction php_fn() {\n  return 1;\n}\n";
+        let php_syms = extract("funcs.php", php_src);
+        assert_eq!(
+            analyzer.resolve_symbol_range("php_fn", &php_syms, Path::new("funcs.php"), php_src),
+            Ok((2, 4))
+        );
+    }
 
     let bash_src = "bash_fn() {\n  echo ok\n}\n";
     let bash_syms = extract("funcs.sh", bash_src);
@@ -1447,8 +1453,10 @@ def py_fn(x):
         Ok((1, 3))
     );
 
-    // 4. Ruby singleton_class and singleton_method.
-    let rb_src = "\
+    #[cfg(feature = "full")]
+    {
+        // 4. Ruby singleton_class and singleton_method.
+        let rb_src = "\
 class Builder
   class << self
     def build
@@ -1460,16 +1468,17 @@ class Builder
   end
 end
 ";
-    let rb_syms = extract("builder.rb", rb_src);
-    for (sym, start, end) in [("<< self", 2, 6), ("self.create", 7, 9)] {
-        assert!(
-            owns_complete_lines(Path::new("builder.rb"), rb_src, &rb_syms, start, end),
-            "expected Ruby owns_complete_lines for {sym} ({start}..={end})"
-        );
-        let resolved = analyzer
-            .resolve_symbol_range(sym, &rb_syms, Path::new("builder.rb"), rb_src)
-            .unwrap_or_else(|e| panic!("Ruby resolve_symbol_range failed for {sym}: {e}"));
-        assert_eq!(resolved, (start, end));
+        let rb_syms = extract("builder.rb", rb_src);
+        for (sym, start, end) in [("<< self", 2, 6), ("self.create", 7, 9)] {
+            assert!(
+                owns_complete_lines(Path::new("builder.rb"), rb_src, &rb_syms, start, end),
+                "expected Ruby owns_complete_lines for {sym} ({start}..={end})"
+            );
+            let resolved = analyzer
+                .resolve_symbol_range(sym, &rb_syms, Path::new("builder.rb"), rb_src)
+                .unwrap_or_else(|e| panic!("Ruby resolve_symbol_range failed for {sym}: {e}"));
+            assert_eq!(resolved, (start, end));
+        }
     }
 }
 

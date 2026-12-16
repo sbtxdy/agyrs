@@ -31,6 +31,16 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Describe the parser actually linked into this binary, including feature unification.
+pub fn tree_sitter_manifest() -> Value {
+    let (available, omitted) = TreeSitterAstAnalyzer::grammar_names();
+    json!({
+        "profile": TreeSitterAstAnalyzer::GRAMMAR_PROFILE,
+        "available": available,
+        "omitted": omitted,
+    })
+}
+
 struct DispatchContext {
     analyzer: Arc<dyn AstAnalyzer>,
     edits: EditServices,
@@ -177,9 +187,15 @@ async fn dispatch_tool(
         }
         "checkpoint" => {
             let cancel = ctx.call.cancel.clone();
-            let peer_root = ctx.call.notify_peer.then_some(cwd.as_path());
+            let notify_peer = ctx.call.notify_peer;
             let mut out = ctx.edits.checkpoint(args, &cwd, cfg, ctx.call).await;
-            crate::lsp_rename::notify_after_checkpoint(&mut out, peer_root, cancel.as_ref()).await;
+            crate::lsp_rename::notify_after_checkpoint(
+                &mut out,
+                &cwd,
+                notify_peer,
+                cancel.as_ref(),
+            )
+            .await;
             out
         }
         "read_slices" => crate::hooks::read_slices(args, &cwd, cfg, ctx.call).await,
@@ -465,6 +481,7 @@ fn build_analyze_definition(inline_max_bytes: usize) -> Value {
             s_enum(&ANALYZE_ACTIONS, "Analysis action to run."),
         ),
         ("cwd", s_str("Repository root.")),
+        ("patch", s_str("Codex *** Begin Patch text (patch_impact).")),
         (
             "query",
             s_str("Task keywords. Omit query and symbol for module map."),
@@ -504,8 +521,8 @@ fn build_analyze_definition(inline_max_bytes: usize) -> Value {
         ),
         ("base", s_str("Git ref or range.")),
         ("staged", s_bool("Inspect staged changes.")),
-        ("with_callers", s_bool("Include callers (diff_impact).")),
-        ("with_tests", s_bool("Suggest tests (diff_impact).")),
+        ("with_callers", s_bool("Include callers (diff/patch).")),
+        ("with_tests", s_bool("Suggest tests (diff/patch).")),
         (
             "max_callers_per_symbol",
             s_int(
@@ -662,7 +679,11 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         compute_default_max_chars(inline_max_bytes, DEFAULT_SEARCH_MIN_MAX_CHARS);
     let query_props = json!({
         "type": s_enum(&["text", "regex", "glob", "git", "fuzzy", "symbol", "ast"], "fuzzy: paths; symbol: name, path and doc terms."),
-        "language": s_str("ast ($X, $_, $$$ARGS): rs/js/ts/tsx/py/go/c/cpp/cs/ps1/java/bash."),
+        "language": s_str(if TreeSitterAstAnalyzer::GRAMMAR_PROFILE == "full" {
+            "ast ($X, $_, $$$ARGS): rs/js/ts/tsx/py/go/c/cpp/cs/ps1/java/bash."
+        } else {
+            "ast ($X, $_, $$$ARGS): rs/js/ts/tsx/py/go/c/cpp/ps1/java/bash."
+        }),
         "pattern": s_str("Pattern, terms, or read-only git args."),
         "path": s_str("File or directory."),
         "glob": s_str("Glob; !dir/ excludes."),
@@ -761,11 +782,14 @@ struct ToolRegisterEnv {
 
 impl ToolRegisterEnv {
     fn new(plugin_root: Option<PathBuf>, edits: EditServices) -> Self {
+        let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+        let workspace_engine = agyrs_core::workspace::WorkspaceEngine::global();
+        workspace_engine.register_snapshot_parser(Arc::clone(&analyzer));
         Self {
             inline_max_bytes: resolve_inline_max_bytes(None),
             include_verification: false,
-            analyzer: Arc::new(TreeSitterAstAnalyzer),
-            workspace_engine: agyrs_core::workspace::WorkspaceEngine::global(),
+            analyzer,
+            workspace_engine,
             plugin_root: Arc::new(plugin_root),
             edits,
         }

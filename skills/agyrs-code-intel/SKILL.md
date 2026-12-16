@@ -22,6 +22,7 @@ description: Explore code with agyrs batch_search, quick_outline, read_slices, i
 - For impact pass `symbol` and optional `def_file`. Separate calls, registrations, function values and uncertain references. Reuse `view_rev` as `since_rev` only for the same query, never for edits.
 - Check `scan_complete`, `results_omitted` and `reasons` after paging. `complete` covers the report or spill read. Check truncation notices.
 - Before editing use `affected_tests` with `paths`. `history_impact:true` adds Git co-change leads. Afterward use `diff_impact` with `with_tests:true`. Zero tests means compilation only.
+- For a read-only `patch_impact` preview, pass a `*** Begin Patch` … `*** End Patch` block as `patch`. Use `with_tests:true` for candidate tests. Check source revisions and partial coverage.
 - Use `dep_graph` for imports, `repo_map` for ranking, `symbol_refs` for static references. Check `pack_context` tree tags `[full]`, `[skeleton]`, `[omitted]`.
 - `lsp_status` reads server state without startup. `semantic_refs` and `diagnostics` request LSP with labeled AST fallback. Diagnostics default to 20 dirty files. Check `allowed` or `agyrs analyze <action> --help` for valid fields.
 - `semantic_refs` uses `path` for position and `paths` for scope (CLI `--scope`). A lone `paths` file with a definition or `line` searches workspace-wide. A caller with only `symbol` stays scoped and can miss. Set both to scope a definition.

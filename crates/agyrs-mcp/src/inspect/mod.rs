@@ -2,6 +2,8 @@ mod report;
 #[cfg(test)]
 mod tests;
 
+use crate::ipc::broker::index::{Definitions, IndexClient, Lookup};
+use crate::ipc::broker::{self, Semantic};
 use crate::lsp_pos::inspect_position;
 use crate::lsp_tools::{
     MAX_RESULTS_CEILING, await_with_cancel, build_allowed_roots, check_range, deserialize_lsp_args,
@@ -98,6 +100,7 @@ struct Target {
 
 #[derive(Clone)]
 struct Context {
+    index: Option<IndexClient>,
     cwd: PathBuf,
     roots: Vec<PathBuf>,
     config: ToolRuntimeConfig,
@@ -137,6 +140,27 @@ impl Context {
         let mut incomplete = false;
         for root in &self.roots {
             self.check()?;
+            let shared = self.index.as_ref().and_then(|index| {
+                let caller_name = caller.map(|target| target.path.to_string_lossy().into_owned());
+                index.lookup::<Definitions>(
+                    root,
+                    Lookup::Definitions {
+                        symbol: symbol.into(),
+                        caller_name,
+                    },
+                    self.deadline,
+                )
+            });
+            if let Some((rows, partial)) = shared {
+                incomplete |= partial;
+                for (relative, line, kind) in rows {
+                    let path = canonicalize_best_effort(&root.join(relative));
+                    if rel_posix_under(root, &path).is_some() {
+                        found.push((path, line, kind));
+                    }
+                }
+                continue;
+            }
             let (defs, partial) = inspection::definitions_with_filter(
                 root,
                 symbol,
@@ -226,6 +250,13 @@ impl Context {
         };
         let path = canonicalize_best_effort(&path);
         self.root(&path)?;
+        if (args.mode == Mode::Static
+            || args.line.is_none()
+            || LspLanguage::from_path(&path).is_none())
+            && let Some(name) = agyrs_core::lang::missing_grammar(self.analyzer.as_ref(), &path)
+        {
+            return Err(agyrs_core::lang::grammar_unavailable(name));
+        }
         let source = read_text_for_lsp(&path)?;
         let (pos, symbol) = inspect_position(
             &path,
@@ -272,10 +303,15 @@ impl Context {
             if let Some(ms) = timeout {
                 budget = budget.min(Duration::from_millis(ms as u64));
             }
-            let state = tokio::time::timeout(budget, manager.warmup_at(&path, root, lang))
-                .await
-                .map_err(|_| format!("LSP warmup timed out after {}ms", budget.as_millis()))?
-                .map_err(|err| format!("LSP warmup failed: {err}"))?;
+            let state = tokio::time::timeout(budget, async {
+                match broker::semantic(manager, root, &path, Semantic::Warmup).await {
+                    Some(reply) => reply,
+                    None => manager.warmup_at(&path, root, lang).await,
+                }
+            })
+            .await
+            .map_err(|_| format!("LSP warmup timed out after {}ms", budget.as_millis()))?
+            .map_err(|err| format!("LSP warmup failed: {err}"))?;
             let text = format!(
                 "LSP warmup: {} {:?} ({})",
                 state.server_name, state.state, state.project_root
@@ -309,14 +345,32 @@ impl Context {
             let budget = Duration::from_millis(timeout.unwrap_or(MAX_TIMEOUT_MS) as u64)
                 .min(remaining.saturating_sub(remaining.min(Duration::from_secs(2)) / 2));
             let rev = content_rev(&target.source);
-            let request = manager.inspect_with_options(
-                &target.path,
-                (target.pos, &rev),
-                self.root(&target.path)?,
-                Some(budget),
-                target.mode == Mode::Warm,
-                target.hint_lines,
-            );
+            let root = self.root(&target.path)?;
+            let request = async {
+                let query = Semantic::Inspect {
+                    position: target.pos,
+                    revision: rev.clone(),
+                    budget,
+                    warm_only: target.mode == Mode::Warm,
+                    hint_lines: target.hint_lines,
+                };
+                let local = || {
+                    manager.inspect_with_options(
+                        &target.path,
+                        (target.pos, &rev),
+                        root,
+                        Some(budget),
+                        target.mode == Mode::Warm,
+                        target.hint_lines,
+                    )
+                };
+                match broker::semantic(manager, root, &target.path, query).await {
+                    // A local write tool may have warmed this project independently.
+                    Some(Err(err)) if target.mode == Mode::Warm => local().await.or(Err(err)),
+                    Some(reply) => reply,
+                    None => local().await,
+                }
+            };
             Some(
                 tokio::time::timeout(budget, Box::pin(request))
                     .await
@@ -379,6 +433,9 @@ pub(crate) async fn run_inspect_tool_scoped(
         (Err(err), _) | (_, Err(err)) => return ToolOutput::err(err),
     };
     let ctx = Context {
+        index: (parsed.mode != Mode::Warm)
+            .then(IndexClient::current)
+            .flatten(),
         cwd: cwd.to_path_buf(),
         roots: build_allowed_roots(cwd, client_workspace_roots),
         config: cfg,

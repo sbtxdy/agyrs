@@ -160,7 +160,8 @@ struct CallerScanFile {
 
 pub(crate) enum CallerSource<'a> {
     Workspace(Option<&'a WorkspaceEngine>),
-    Git {
+    /// All files are from the same Git version or in-memory patch preview.
+    Snapshot {
         files: Vec<(String, String)>,
         partial: bool,
     },
@@ -335,10 +336,10 @@ fn scan(
         truncated: bool,
         reused_resolver: Option<Arc<ImportResolver>>,
     }
-    let historical = matches!(&source, CallerSource::Git { .. });
+    let historical = matches!(&source, CallerSource::Snapshot { .. });
     let (workspace_engine, mut scan_files) = match source {
         CallerSource::Workspace(engine) => (engine, None),
-        CallerSource::Git { files, partial } => {
+        CallerSource::Snapshot { files, partial } => {
             let files = files
                 .into_iter()
                 .map(|(rel_path, text)| CallerScanFile {

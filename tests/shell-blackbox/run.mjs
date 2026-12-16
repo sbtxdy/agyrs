@@ -303,7 +303,8 @@ test('Running compact snapshot retains late stderr on cursor replay', async () =
   try {
     const job = await session.call('exec', {
       foreground_wait_ms: 100, timeout_ms: 20000,
-      cwd: repoRoot, program: process.execPath, args: ['-e', `
+      // Inline write literals are resolved against cwd, which can be a protected .codex checkout.
+      cwd: tempRoot, program: process.execPath, args: ['-e', `
         process.stdout.write('X'.repeat(9000) + 'ready\\n')
         const timer = setInterval(() => {
           if (require('node:fs').existsSync(${JSON.stringify(signal)})) {
@@ -343,11 +344,11 @@ test('Codex compact snapshots replay fitted tail lines and bytes through the adv
     const line = 'X'.repeat(99) + '\n'
     const output = line.repeat(90)
     const result = await session.call('exec', {
-      cwd: repoRoot, program: process.execPath, args: ['-e', `process.stdout.write(${JSON.stringify(line)}.repeat(90))`],
+      cwd: tempRoot, program: process.execPath, args: ['-e', `process.stdout.write(${JSON.stringify(line)}.repeat(90))`],
     })
     assert.equal(result.raw.structuredContent, undefined)
     assert.ok(Buffer.byteLength(result.text) <= 4096)
-    assert.ok(result.json.log_id)
+    assert.ok(result.json.log_id, result.text)
     for (const options of [{ tail_lines: 90 }, { tail_bytes: 9000 }]) {
       const snapshot = await session.call('log_read', { log_id: result.json.log_id, stream: 'stdout', options })
       assert.ok(Buffer.byteLength(snapshot.text) <= 4096)

@@ -36,6 +36,7 @@ macro_rules! static_actions {
 
 static_actions! {
     DiffImpact: "diff_impact" => crate::run_diff_impact,
+    PatchImpact: "patch_impact" => crate::diff_impact::patch::run,
     DepGraph: "dep_graph" => crate::run_dep_graph,
     AffectedTests: "affected_tests" => crate::run_affected_tests_json,
     SymbolRefs: "symbol_refs" => crate::run_symbol_refs,
@@ -88,8 +89,11 @@ pub(crate) async fn execute_analyze(
         Err(err) => return err,
     };
 
-    // Pack needs the original wire limits while it still owns the collected files.
-    if matches!(action, AnalyzeAction::PackContext) {
+    // Pack owns its wire limits. Patch previews must stay in memory even on overflow.
+    if matches!(
+        action,
+        AnalyzeAction::PackContext | AnalyzeAction::PatchImpact
+    ) {
         return action
             .run(Value::Object(forwarded_map), cwd, cfg, analyzer)
             .await;

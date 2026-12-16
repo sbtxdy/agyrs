@@ -296,7 +296,7 @@ fn narrow_subworkspace_dir(cwd: &Path, paths: &[String]) -> Option<(PathBuf, Vec
 
 // Codex sets AGYRS_IPC_DIR even for its default. Only the two exact per-user defaults
 // participate. A caller-provided runtime directory or endpoint denotes a private scope.
-fn peer_invalidation_dir(runtime_dir_override: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn peer_invalidation_dir(runtime_dir_override: Option<&Path>) -> Option<PathBuf> {
     if runtime_dir_override.is_some()
         || std::env::var_os(ENV_IPC_ENDPOINT).is_some()
         || std::env::var_os(ENV_IPC_TOKEN).is_some()

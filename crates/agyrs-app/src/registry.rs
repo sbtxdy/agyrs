@@ -408,6 +408,7 @@ impl Registry {
             .collect();
         json!({
             "schema_version": 1,
+            "tree_sitter": agyrs_mcp::tools::tree_sitter_manifest(),
             "tools": tools,
             "profiles": {
                 "all": all.tool_names(),
@@ -855,6 +856,19 @@ mod tests {
             serde_json::to_string_pretty(&data).expect("pretty")
         );
         assert_eq!(data["schema_version"], 1);
+        let grammars = &data["tree_sitter"];
+        let available = grammars["available"].as_array().expect("grammar list");
+        assert!(available.contains(&json!("powershell")));
+        if cfg!(feature = "full") {
+            assert_eq!(grammars["profile"], "full");
+            assert_eq!(available.len(), 19);
+            assert_eq!(grammars["omitted"], json!([]));
+            assert!(available.contains(&json!("c-sharp")));
+        } else {
+            assert_eq!(grammars["profile"], "slim");
+            assert_eq!(available.len(), 16);
+            assert_eq!(grammars["omitted"], json!(["c-sharp", "php", "ruby"]));
+        }
         assert_eq!(data["profiles"]["all"], json!(defaults.tool_names()));
         assert_eq!(
             data["default_unified_shell_tools"],

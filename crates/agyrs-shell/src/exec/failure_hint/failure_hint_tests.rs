@@ -34,10 +34,10 @@ fn diagnoses_apply_patch_and_ignores_unknown_missing_tools() {
     assert!(hint.contains("git apply"), "hint={hint}");
     assert!(!hint.contains("edit_file") && !hint.contains("apply_patch"));
 
-    let codex = diagnose_for_host(&patch, HostKind::Codex).unwrap();
+    let codex = diagnose_for_host(&patch, HostKind::Codex, None).unwrap();
     assert!(codex.contains("apply_patch tool") && codex.contains("apply_edits"));
     assert!(!codex.contains("edit_file") && !codex.contains("write_file"));
-    let agy = diagnose_for_host(&patch, HostKind::Antigravity).unwrap();
+    let agy = diagnose_for_host(&patch, HostKind::Antigravity, None).unwrap();
     assert!(agy.contains("edit_file") && agy.contains("write_file") && agy.contains("apply_edits"));
     assert!(!agy.contains("apply_patch"));
 }
@@ -58,26 +58,193 @@ fn reports_only_the_filtered_count_on_failure_and_preserves_diagnostics() {
         false,
     );
     let settings = FailureHintSettings::new(HostKind::Codex, &env);
+    let cwd = Path::new(r"C:\work");
     let mut ctx = base_ctx("tool", "");
     assert_eq!(settings.scrubbed_count(1), Some(2));
     assert_eq!(
-        settings.settled_hint(&ctx).unwrap(),
+        settings.settled_hint(&ctx, cwd).unwrap(),
         "Child environment filtered (scrubbed_env_count=2)."
     );
-    assert_eq!(FailureHintSettings::default().settled_hint(&ctx), None);
+    assert_eq!(FailureHintSettings::default().settled_hint(&ctx, cwd), None);
     for code in [0, -1] {
         ctx.exit_code = code;
-        assert_eq!(settings.settled_hint(&ctx), None);
+        assert_eq!(settings.settled_hint(&ctx, cwd), None);
     }
     ctx.exit_code = 137;
-    let crash = settings.settled_hint(&ctx).unwrap();
+    let crash = settings.settled_hint(&ctx, cwd).unwrap();
     assert!(crash.contains("SIGKILL") && crash.contains("scrubbed_env_count=2"));
     ctx.exit_code = 127;
     ctx.command = "apply_patch";
     ctx.stderr = "bash: apply_patch: command not found\n";
-    let hint = settings.settled_hint(&ctx).unwrap();
+    let hint = settings.settled_hint(&ctx, cwd).unwrap();
     assert!(hint.contains("apply_patch tool") && hint.contains("scrubbed_env_count=2"));
     assert!(!hint.contains("TEST_") && !hint.contains("synthetic"));
+}
+
+#[test]
+fn file_lock_errors_resolve_one_local_file_within_the_shared_budget() {
+    let cwd = Some(Path::new(r"C:\work\build"));
+    for (error, expected) in [
+        (
+            r"LINK : fatal error LNK1104: cannot open file '..\a b.lib'",
+            r"C:\work\a b.lib",
+        ),
+        (r"EBUSY: unlink '/d/project/out.js'", r"D:\project\out.js"),
+        (
+            r#"Task "build.log" failed: EBUSY: unlink 'target.exe'"#,
+            r"C:\work\build\target.exe",
+        ),
+        (
+            r#"Task "build.log" failed to open 'target.exe' (os error 32) [log 'details.log']"#,
+            r"C:\work\build\target.exe",
+        ),
+        (
+            r#"Task "build.log" failed: EBUSY: unlink D:\bin\target.exe"#,
+            r"D:\bin\target.exe",
+        ),
+        (
+            r"[WinError 32] 'relative.txt'",
+            r"C:\work\build\relative.txt",
+        ),
+        (r"C:\bin\app.exe: sharing violation", r"C:\bin\app.exe"),
+        (r"另一个程序正在使用“D:\工具.exe”", r"D:\工具.exe"),
+        (
+            "failed to remove file `target/app.exe`\r\n\r\nCaused by:\r\n  (os error 32)",
+            r"C:\work\build\target\app.exe",
+        ),
+    ] {
+        let hint = file_lock::hint(error, "LNK1104: 'second.txt'", cwd, |path, budget| {
+            assert_eq!(path, Path::new(expected), "{error}");
+            assert!(!budget.is_zero() && budget <= Duration::from_millis(300));
+            let owner = |pid, name: &str| crate::win32::FileLockOwner {
+                pid,
+                name: name.into(),
+                image_path: r"C:\private\image.exe".into(),
+                command_line: "tool --token secret".into(),
+            };
+            Ok(FileLocksInfo {
+                total: 4,
+                owners: vec![
+                    owner(11, "build.exe"),
+                    owner(12, r"C:\private\path.exe"),
+                    owner(13, "token=secret.exe"),
+                    owner(14, "more.exe"),
+                ],
+                truncated: false,
+            })
+        });
+        assert_eq!(
+            hint.as_deref(),
+            Some("locked_by=build.exe (PID 11), PID 12, PID 13, +1 more.")
+        );
+    }
+}
+
+#[test]
+fn file_lock_lookup_skips_unrelated_errors_unsafe_paths_and_success() {
+    let cwd = Path::new(r"C:\work");
+    let unexpected = |_: &Path, _: Duration| panic!("unexpected Restart Manager probe");
+    for error in [
+        "access denied: 'out.exe' (os error 5)",
+        "os error 320: 'out.exe'",
+        "LNK11040: 'out.exe'",
+        "NOT_EBUSY: 'out.exe'",
+        "sharing violations: 'out.exe'",
+    ] {
+        assert_eq!(file_lock::hint(error, "", Some(cwd), unexpected), None);
+    }
+    for path in [
+        r"\\server\share\a.txt",
+        r"\\?\UNC\server\share\a.txt",
+        r"\\.\pipe\demo",
+        r"C:relative",
+        r"\drive-rooted",
+        r"C:\file:stream",
+        r"C:\nul.txt",
+        "a\0b",
+    ] {
+        let error = format!("EBUSY: '{path}'");
+        let hint = file_lock::hint(&error, "", Some(cwd), unexpected).unwrap();
+        assert!(hint.contains("agyrs file-locks FILE") && !hint.contains(path));
+    }
+    let unrelated = "failed to open 'unrelated.txt'";
+    let hint = file_lock::hint(unrelated, "os error 32", Some(cwd), unexpected).unwrap();
+    assert!(hint.contains("agyrs file-locks FILE"));
+    let mut ctx = base_ctx("link", "LNK1104: 'out.exe'");
+    for code in [0, -1] {
+        ctx.exit_code = code;
+        assert_eq!(FailureHintSettings::default().settled_hint(&ctx, cwd), None);
+    }
+}
+
+#[test]
+fn linker_open_failure_without_an_owner_is_not_a_lock_diagnosis() {
+    let error = "LINK : fatal error LNK1104: cannot open file 'missing.lib'";
+    let hint = file_lock::hint(error, "", Some(Path::new(r"C:\work")), |path, _| {
+        assert_eq!(path, Path::new(r"C:\work\missing.lib"));
+        Err(std::io::ErrorKind::NotFound.into())
+    });
+    assert!(hint.is_none());
+}
+
+#[test]
+fn file_lock_prefers_explicit_conflicts_over_linker_open_failures() {
+    let cwd = Some(Path::new(r"C:\work"));
+    let linker = "LINK : fatal error LNK1104: cannot open file 'missing.lib'";
+    let busy = "EBUSY: unlink 'locked.exe'";
+    for (stderr, stdout) in [
+        (format!("{linker}\n{busy}"), ""),
+        (format!("{busy}\n{linker}"), ""),
+        (format!("{linker}; {busy}"), ""),
+        (
+            format!("{linker}; failed to open 'locked.exe' (os error 32)"),
+            "",
+        ),
+        (linker.to_owned(), busy),
+        (busy.to_owned(), linker),
+        (busy.to_owned(), "EBUSY: 'second.txt'"),
+    ] {
+        let mut queried = false;
+        let hint = file_lock::hint(&stderr, stdout, cwd, |path, _| {
+            queried = true;
+            assert_eq!(path, Path::new(r"C:\work\locked.exe"));
+            Err(io::ErrorKind::TimedOut.into())
+        });
+        assert!(queried);
+        assert!(hint.unwrap().contains("agyrs file-locks FILE"));
+    }
+    for error in [format!("{linker}\nEBUSY"), format!("EBUSY\n{linker}")] {
+        let hint = file_lock::hint(&error, "", cwd, |_, _| panic!("unrelated query"));
+        assert!(hint.unwrap().contains("agyrs file-locks FILE"));
+    }
+}
+
+#[test]
+fn file_lock_timeout_or_missing_owners_preserves_the_original_diagnostic() {
+    let error = "EBUSY: open 'private.txt'";
+    let original = diagnose_failure_hint(&base_ctx("tool", error)).unwrap();
+    assert!(original.contains("agyrs file-locks FILE"));
+    for result in [
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "private query detail",
+        )),
+        Err(io::ErrorKind::WouldBlock.into()),
+        Ok(FileLocksInfo {
+            total: 0,
+            owners: vec![],
+            truncated: false,
+        }),
+    ] {
+        let mut queried = false;
+        let hint = file_lock::hint(error, "", Some(Path::new(r"C:\work")), |path, _| {
+            queried = true;
+            assert_eq!(path, Path::new(r"C:\work\private.txt"));
+            result
+        });
+        assert!(queried);
+        assert_eq!(hint.as_ref(), Some(&original));
+    }
 }
 
 #[test]

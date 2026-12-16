@@ -146,6 +146,13 @@ node scripts/verify-install.mjs --check-source
 - **多文件原子事务编辑**：两阶段 CAS 提交（`expected_rev`）、`replace_symbol` 与 `insert_symbol` 符号级编辑、跨进程写锁、受执行权限门控的落盘前 `format: true` 格式化（保留原编码/BOM/行尾）、Tree-sitter 检查（`syntax_check` 默认 `warn`，`strict` 拦截新增语法错误）、逆序回滚、默认 `cwd` 写入与 `verify_cwd` 隔离（`--writable-dir`、`AGYRS_WRITABLE_DIRS`、多根工作区兄弟根或 `AGYRS_ALLOW_OUTSIDE_CWD=1`）、跨 `--hot-reload` 保留的 `PLUGIN_DATA` 会话检查点（默认 `128 MiB`，可通过 `AGYRS_CHECKPOINT_MAX_BYTES` 调节），以及内联 `verify`（`rollback_on_verify_fail: true` 校验失败时撤回编辑，默认 `false`）。
 - **原生 Windows 进程、钩子与审计**：三运行时干净冷启（`bash`、`pwsh`、`python`）、`PROC_THREAD_ATTRIBUTE_HANDLE_LIST` 句柄白名单、单命令与服务端双层 Job Object、`HOST_APPROVAL_REQUIRED` 安全门禁（高危不可逆命令与 `ANTIGRAVITY_*` 宿主令牌命令交回宿主确认）、审计日志脱敏、子进程环境清洗（`AGYRS_SHELL_SCRUB_ENV=1` / `-ScrubEnv`）、布尔环境变量失败即闭（fail-closed）校验、4 项生命周期钩子（`SessionStart`、`PreToolUse`、`PostToolUse`、`PreInvocation` 联动内置 `edit_file|write_file`）、按宿主与权限裁剪的 2 份技能指南（`agyrs-code-intel`、`agyrs-edit-shell`；`skill://agyrs-*/SKILL.md`），以及有等待上限的 Win32 端口和文件锁 CLI 诊断。
 
+### Windows 可选功能
+
+- 在两个宿主中设置 `AGYRS_INDEX_SHARED=1`，可复用 `%LOCALAPPDATA%\agyrs-shared\index-cache` 下的 V3 只读快照。快照包含源码、三元组和符号，目录限当前用户访问。局部搜索按需校验记录。设置 `AGYRS_INDEX_DISK_CACHE=0` 可关闭磁盘缓存。共享缓存开启时，设置 `AGYRS_INDEX_USN=1` 可利用 NTFS 变更日志排除过期记录，游标保存在各宿主的 `PLUGIN_DATA`，复用前仍会核对文件变更标记。
+- 两个常驻宿主都设置 `AGYRS_WORKSPACE_BROKER=1` 后，可按需共享工作区索引和配置匹配的语言服务。最后一个客户端断开或空闲超时后，Broker 自动退出。`AGYRS_LSP_DISABLE=1` 也会禁用 Broker。
+- 设置 `AGYRS_NATIVE_SCAN=1` 启用批量目录枚举，设置 `AGYRS_NATIVE_WATCH=1` 启用 IOCP 目录监听。文件系统不支持时回退到常规扫描或监听。
+- 默认构建包含所有语法。使用 `cargo build --release -p agyrs-app --no-default-features --features slim` 可省略 C#、PHP、Ruby。用 `agyrs schema --manifest` 查看实际编入的语法。
+- 对启用了 `--hot-reload` 的 Codex 代理，运行 `agyrs reload --plugin-dir <启动代理的原版本目录> --codex-version <目标版本目录名> --expected-sha256 <十六进制摘要>` 可切换到同级受管版本。代理会先核对程序哈希和工具 Schema。
 ## 工具能力一览
 
 默认统一暴露 **15 个 MCP 工具**（Generic **5 常驻**：`batch_search`、`apply_edits`、`quick_outline`、`read_slices`、`exec`；**10 懒加载**：`analyze`、`checkpoint`、`changes`、`rename_symbol`、`inspect`、`code_actions`、`trace`、`verify_delta`、`exec_batch`、`log_read`），可通过 `-ShellTools` 选装 `job_*`，配 **2 份整合技能**与 **4 项生命周期钩子**。`agyrs schema --manifest` 列出内置工具、各配置默认集合、常驻集合、内联上限和分析动作。当前所选配置的参数见 `agyrs schema [TOOL] --pretty`。不可退让契约见 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
@@ -164,7 +171,7 @@ node scripts/verify-install.mjs --check-source
 | `trace` / `agyrs trace` | MCP 懒加载 | `agyrs trace parse --to emit` 查两点路径，`agyrs trace emit --direction reverse` 查调用方，默认正向。重名用 `path`/`line` 限定。深度 1–8，结果 1–200。默认仅 AST；`semantic:true` / `--semantic` 才请求 LSP Call Hierarchy。宏、动态分发和预算截断会影响完整性。 |
 | `verify_delta` / `agyrs verify-delta` | MCP 懒加载 | 仅 `all` 和 `code+verify` 可见，只比较已记录结果。该工具和 `code+verify` 都不授予执行权限。 |
 | `checkpoint` / `agyrs checkpoint` | MCP 懒加载 | 存于 `PLUGIN_DATA` 的 `workspace + session` 持久化撤回流水（`mark`/`list`/`diff`/`rollback`），经钩子纳管内置 `edit_file\|write_file` 改写、跨 `--hot-reload` 保留、手改冲突检测 |
-| `analyze` / `agyrs analyze` | MCP 懒加载 | 静态 `task_context`、`diff_impact`、`dep_graph`、`affected_tests`、`symbol_refs`、`repo_map`、`pack_context`，只读 `lsp_status` 和懒启 LSP 的 `diagnostics`、`semantic_refs`。可用参数见 `agyrs analyze <action> --help` 或参数报错中的 `allowed` 列表。 |
+| `analyze` / `agyrs analyze` | MCP 懒加载 | 静态 `task_context`、`diff_impact`、`patch_impact`（在 `patch` 中传入 Codex 补丁，只读预演）、`dep_graph`、`affected_tests`、`symbol_refs`、`repo_map`、`pack_context`，只读 `lsp_status` 和懒启 LSP 的 `diagnostics`、`semantic_refs`。可用参数见 `agyrs analyze <action> --help` 或参数报错中的 `allowed` 列表。 |
 | `rename_symbol` / `agyrs rename-symbol` | MCP 懒加载 | 跨文件重命名需要本机 LSP（`rust-analyzer`、`typescript-language-server` / `tsgo` / TS 7、`pyright` / `basedpyright`、`gopls`、`clangd`）。预览后用原重命名请求附 `plan_id` 提交，CAS 默认 `strict_rev:true`，支持 `auto_mark`、检查点及同步 `verify` 失败时的 `rollback_on_verify_fail`。 |
 | `agyrs verify` | 仅 CLI | 压缩噪声的构建/测试校验器（受控 `CI=1 NO_COLOR=1` 捕获、Cargo 多目标汇总、按根因折叠并附多处源码上下文） |
 | `session-start` / `hook-pre-tool` / `hook-post-tool` / `hook-pre-invocation` | 4 项钩子 | `SessionStart` 快照、`PreToolUse` 只读目录拦截与 `edit_file\|write_file` 改前快照、`PostToolUse` `--ipc` 缓存失效、外部编辑记入 `checkpoint` 与 AST 提醒入队、`PreInvocation` 挂起提醒与 Git 漂移提示 |
@@ -174,7 +181,7 @@ node scripts/verify-install.mjs --check-source
 | 工具（MCP / CLI） | 暴露形式 | 核心功能与关键特性 |
 | :--- | :--- | :--- |
 | `exec` / `agyrs exec` | MCP 常驻 | 三壳干净冷启（`bash`/`pwsh`/`python`）、`direct_spawn` 直启、按流识别 UTF-8、GB18030 和带 BOM 的 UTF-16LE/BE 流式防乱码、`HOST_APPROVAL_REQUIRED` 安全拦截、`options.verify_compact` 与 `options.digest`；`foreground_wait_ms` 到期移交后台（启用 `job_wait` 时）或 `timeout_ms` 整树终止 |
-| `exec_batch` | MCP 懒加载 | 并发执行或串行门禁（`concurrency`、`fail_fast`、`omit_passing_output`）、轻量 DAG 编排（`id`/`after`/`after_any`、`$OUT_<id>`/`$FILE_<id>`）、逐项 `options`（`verify_compact`、`digest`） |
+| `exec_batch` | MCP 懒加载 | 并发执行或串行门禁（`concurrency`、`fail_fast`、`omit_passing_output`）、同批次 `mutex` 相同的命令串行执行（忽略大小写）、轻量 DAG 编排（`id`/`after`/`after_any`、`$OUT_<id>`/`$FILE_<id>`）、逐项 `options`（`verify_compact`、`digest`） |
 | `log_read` | MCP 懒加载 | 转存日志分页、动态紧凑首屏拟合、RE2 `filter_regex`、`verify_compact` / `digest`、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
 | `job_start` / `job_wait` / `job_list` / `job_kill` | MCP 选装（`-ShellTools`） | 托管后台作业生命周期（`ready.text` / `ready.port` 内核校验、`abort_on_text` / `abort_on_error`、`CTRL_BREAK_EVENT` 优雅停机与整树清理） |
 | `agyrs doctor` / `port-listeners` / `file-locks` | 仅 CLI | 只读脱敏 Windows 诊断（`--json`）。检查宿主环境、指定端口或 `--all` 的 TCP 监听者（可按 `--pid`、`--process`、`--address` 过滤），用文件或目录绝对路径查询 Restart Manager 文件锁（`--max-depth` 0–8，默认 1）。 |
@@ -285,6 +292,8 @@ agyrs schema --profile code --skills --pretty
 
 # Windows 终端与诊断 CLI
 agyrs doctor --json
+agyrs doctor --host codex --performance --json
+agyrs doctor --host antigravity --performance
 agyrs port-listeners 8080 --check-excluded --json
 agyrs port-listeners --all --process node --json
 agyrs file-locks "D:\work\build" --max-depth 2 --json

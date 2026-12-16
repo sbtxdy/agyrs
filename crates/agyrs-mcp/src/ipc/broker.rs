@@ -1,0 +1,318 @@
+//! One persistent connection per resident workspace, scoped to explicit stdio tool calls.
+//! A cancelled exchange drops its stream, so a late response cannot answer another call.
+pub(crate) mod index;
+mod server;
+#[cfg(test)]
+mod tests;
+mod wire;
+
+use super::{MAX_IPC_FRAME_BYTES, read_bounded_ndjson_line_buf, write_ndjson_value};
+use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
+use agyrs_lsp::{LspError, LspFileDiagnostics, LspManager, LspStatusSnapshot};
+use agyrs_win32::win32::BrokerPipe;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+pub use server::serve;
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+use tokio::io::BufReader;
+use tokio::net::windows::named_pipe::NamedPipeClient;
+use tokio::sync::Mutex;
+use tokio::time::{sleep, timeout};
+pub(crate) use wire::Semantic;
+use wire::{Frame, Query, Slot, Status};
+
+pub const WORKER_ARG: &str = BrokerPipe::WORKER_ARG;
+const MAX_REQUEST: Duration = Duration::from_secs(180);
+const MAX_ROOTS: usize = 32;
+type Connection = Arc<Mutex<Option<BufReader<NamedPipeClient>>>>;
+static CLIENTS: LazyLock<parking_lot::Mutex<HashMap<PathBuf, Connection>>> =
+    LazyLock::new(Default::default);
+
+tokio::task_local! { static RESIDENT: (); }
+
+pub async fn resident_call<T>(call: impl Future<Output = T>) -> T {
+    RESIDENT.scope((), call).await
+}
+
+fn enabled() -> bool {
+    agyrs_core::env_flags::env_var_is_truthy("AGYRS_WORKSPACE_BROKER")
+        && !agyrs_lsp::is_lsp_disabled()
+        && !super::ipc_disabled_by_env()
+        && super::client::peer_invalidation_dir(None).is_some()
+}
+
+pub(crate) fn eligible(manager: &LspManager) -> bool {
+    RESIDENT.try_with(|_| ()).is_ok() && enabled() && std::ptr::eq(manager, LspManager::global())
+}
+
+async fn connect(root: &Path, start: bool) -> io::Result<NamedPipeClient> {
+    let endpoint = BrokerPipe::new(root)?;
+    let mut launched = false;
+    loop {
+        match endpoint.open() {
+            Ok(client) => return Ok(client),
+            Err(err) if err.kind() == io::ErrorKind::NotFound && start => {
+                if !launched {
+                    BrokerPipe::launch(root)?;
+                    launched = true;
+                }
+            }
+            Err(err) if err.raw_os_error() == Some(231) => {} // ERROR_PIPE_BUSY
+            Err(err) => return Err(err),
+        }
+        sleep(Duration::from_millis(15)).await;
+    }
+}
+
+async fn exchange(connection: &Connection, frame: Frame, start: bool) -> Option<Value> {
+    let payload = serde_json::to_value(&frame).ok()?;
+    let mut guard = connection.lock().await;
+    // Only retry a dropped idle connection, and only for idempotent reads.
+    for _ in 0..2 {
+        let existing = guard.is_some();
+        let mut pipe = match guard.take() {
+            Some(pipe) => pipe,
+            None => BufReader::new(
+                timeout(Duration::from_secs(2), connect(&frame.root, start))
+                    .await
+                    .ok()?
+                    .ok()?,
+            ),
+        };
+        if write_ndjson_value(pipe.get_mut(), &payload).await.is_ok()
+            && let Ok(Some(line)) =
+                read_bounded_ndjson_line_buf(&mut pipe, MAX_IPC_FRAME_BYTES).await
+        {
+            let reply: Option<Value> = serde_json::from_str(&line).ok()?;
+            *guard = Some(pipe);
+            return reply;
+        }
+        if !existing || !start {
+            break;
+        }
+    }
+    None
+}
+
+async fn request<T: DeserializeOwned>(root: &Path, query: Query, start: bool) -> Option<T> {
+    let root = canonicalize_best_effort(root);
+    let connection = if start {
+        let mut clients = CLIENTS.lock();
+        if !clients.contains_key(&root) && clients.len() >= MAX_ROOTS {
+            // Bound the number of persistent handles even in a long-lived multi-root host.
+            let unused = clients
+                .iter()
+                .find(|(_, pipe)| Arc::strong_count(pipe) == 1)?
+                .0
+                .clone();
+            clients.remove(&unused);
+        }
+        Arc::clone(clients.entry(root.clone()).or_default())
+    } else {
+        // A different host may already own a warm server. Probe it without launching
+        // a process or keeping an idle connection just to report status.
+        Connection::default()
+    };
+    let reply = timeout(
+        MAX_REQUEST,
+        exchange(&connection, Frame { root, query }, start),
+    )
+    .await
+    .ok()??;
+    serde_json::from_value(reply).ok()
+}
+
+pub(crate) async fn semantic<T: DeserializeOwned>(
+    manager: &LspManager,
+    root: &Path,
+    file: &Path,
+    query: Semantic,
+) -> Option<T> {
+    if !eligible(manager) {
+        return None;
+    }
+    let start = !matches!(
+        query,
+        Semantic::Inspect {
+            warm_only: true,
+            ..
+        }
+    );
+    let root = canonicalize_best_effort(root);
+    let slot = Slot::resolve(&root, file)?;
+    request(
+        &root,
+        Query::Semantic {
+            slot,
+            request: query,
+        },
+        start,
+    )
+    .await
+}
+
+type Diagnostics = Vec<Result<LspFileDiagnostics, LspError>>;
+
+/// The manager groups files by language and nested project. Split only at the
+/// workspace boundary, keeping the caller's order when replies are interleaved.
+pub(crate) async fn diagnostics(
+    manager: &LspManager,
+    targets: &[(&Path, &Path)],
+    per_file: Duration,
+    deadline: std::time::Instant,
+) -> Diagnostics {
+    let remaining = || deadline.saturating_duration_since(std::time::Instant::now());
+    if !eligible(manager) {
+        return manager
+            .diagnostics_for_files_with_status(targets, per_file, remaining())
+            .await;
+    }
+    let mut groups = HashMap::<PathBuf, Vec<(usize, Slot)>>::new();
+    for (i, &(file, root)) in targets.iter().enumerate() {
+        let root = canonicalize_best_effort(root);
+        if let Some(slot) = Slot::resolve(&root, file) {
+            groups.entry(root).or_default().push((i, slot));
+        }
+    }
+    let mut pending = tokio::task::JoinSet::new();
+    for (root, group) in groups {
+        let (indices, targets): (Vec<_>, Vec<_>) = group.into_iter().unzip();
+        let budget = remaining();
+        pending.spawn(async move {
+            let query = Query::Diagnostics {
+                targets,
+                per_file,
+                budget,
+            };
+            let reply = timeout(budget, request::<Diagnostics>(&root, query, true)).await;
+            (indices, reply)
+        });
+    }
+    let mut results: Vec<_> = (0..targets.len()).map(|_| None).collect();
+    while let Some(done) = pending.join_next().await {
+        if let Ok((indices, Ok(Some(reply)))) = done
+            && indices.len() == reply.len()
+        {
+            for (i, diagnostic) in indices.into_iter().zip(reply) {
+                results[i] = Some(diagnostic);
+            }
+        }
+    }
+    let local: Vec<_> = targets
+        .iter()
+        .copied()
+        .zip(&results)
+        .filter_map(|(target, result)| result.is_none().then_some(target))
+        .collect();
+    let mut fallback = manager
+        .diagnostics_for_files_with_status(&local, per_file, remaining())
+        .await
+        .into_iter();
+    results
+        .into_iter()
+        .map(|result| {
+            result.or_else(|| fallback.next()).unwrap_or_else(|| {
+                Err(LspError::Protocol {
+                    method: "diagnostics".into(),
+                    message: "Missing batch diagnostics slot".into(),
+                })
+            })
+        })
+        .collect()
+}
+
+pub(crate) async fn append_status(
+    manager: &LspManager,
+    roots: &[PathBuf],
+    snapshot: &mut LspStatusSnapshot,
+) {
+    if !eligible(manager) {
+        return;
+    }
+    for root in roots {
+        let reply = timeout(
+            Duration::from_millis(250),
+            request::<Status>(root, Query::Status, false),
+        )
+        .await;
+        let Ok(Some(status)) = reply else { continue };
+        for (config, server) in status.servers {
+            let project = Path::new(&server.project_root);
+            if server.pid.is_none()
+                || rel_posix_under(root, project).is_none()
+                || wire::fingerprint(server.language, project).as_ref() != Some(&config)
+            {
+                continue;
+            }
+            snapshot.servers.retain(|s| {
+                s.language != server.language
+                    || s.project_root != server.project_root
+                    || s.pid.is_some()
+            });
+            snapshot.servers.push(server);
+        }
+    }
+}
+
+pub(crate) async fn invalidate(
+    workspace: &Path,
+    paths: &[PathBuf],
+    created: &[PathBuf],
+) -> Result<(), &'static str> {
+    if !enabled() {
+        return Ok(());
+    }
+    // The first operation in this host can be a write while a peer owns the index.
+    let mut clients: Vec<_> = CLIENTS.lock().keys().cloned().collect();
+    let workspace = canonicalize_best_effort(workspace);
+    if !clients.contains(&workspace) {
+        clients.push(workspace);
+    }
+    let mut result = Ok(());
+    for root in clients {
+        let mut matching = Vec::new();
+        for path in paths {
+            let path = canonicalize_best_effort(path);
+            if rel_posix_under(&root, &path).is_some() {
+                matching.push(path);
+            } else if rel_posix_under(&path, &root).is_some() {
+                matching.push(root.clone());
+            }
+        }
+        if matching.is_empty() {
+            continue;
+        }
+        let created = created
+            .iter()
+            .map(|path| canonicalize_best_effort(path))
+            .filter(|path| matching.contains(path))
+            .collect();
+        let query = Query::InvalidatePaths {
+            paths: matching,
+            created,
+        };
+        // Use a separate short connection, so an in-flight query cannot delay the ACK.
+        let pipe = match BrokerPipe::new(&root).and_then(|endpoint| endpoint.open()) {
+            Ok(pipe) => pipe,
+            // An expired broker has no derived state left to invalidate.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => {
+                result = Err("Broker invalidation unconfirmed");
+                continue;
+            }
+        };
+        let connection = Arc::new(Mutex::new(Some(BufReader::new(pipe))));
+        let frame = Frame { root, query };
+        if !matches!(
+            timeout(Duration::from_secs(3), exchange(&connection, frame, false)).await,
+            Ok(Some(Value::Bool(true)))
+        ) {
+            result = Err("Broker invalidation unconfirmed");
+        }
+    }
+    result
+}

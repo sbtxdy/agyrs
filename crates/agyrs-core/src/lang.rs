@@ -157,7 +157,27 @@ pub fn symbol_name_eq(lang: Option<FileLang>, a: &str, b: &str) -> bool {
         || (!a.is_ascii() || !b.is_ascii()) && a.to_lowercase() == b.to_lowercase()
 }
 
+/// A recognized source language can lack a parser in a reduced build.
+/// File detection, text search and project discovery still recognize its paths.
+pub fn missing_grammar(analyzer: &dyn crate::AstAnalyzer, path: &Path) -> Option<&'static str> {
+    let name = detect_file_lang(path)?.optional_grammar()?;
+    (!analyzer.is_supported_path(path)).then_some(name)
+}
+
+pub fn grammar_unavailable(name: &str) -> String {
+    format!("Tree-sitter grammar '{name}' unavailable in this build (use the full build)")
+}
+
 impl FileLang {
+    pub const fn optional_grammar(self) -> Option<&'static str> {
+        match self {
+            Self::CSharp => Some("c-sharp"),
+            Self::Php => Some("php"),
+            Self::Ruby => Some("ruby"),
+            _ => None,
+        }
+    }
+
     /// Returns true for executable source code languages that can define or invoke symbols
     /// (excludes docs, markup, stylesheets, lockfiles, and structured data/build files).
     pub const fn is_executable_code(self) -> bool {

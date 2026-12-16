@@ -16,7 +16,7 @@ pub(super) const MAX_SOURCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_SEEDS_PER_SCC: usize = 5;
 
 #[derive(Default, PartialEq, Eq)]
-pub(super) struct ResolvedFileEdges {
+pub(crate) struct ResolvedFileEdges {
     pub locals: BTreeSet<String>,
     /// Local edges excluding structural Rust `mod` parent-to-child declarations, used for cycle detection.
     pub cycle_locals: BTreeSet<String>,
@@ -74,7 +74,7 @@ pub(super) struct DetectedCycle {
     pub touches_focus: bool,
 }
 
-pub(super) fn resolve_imports_to_edges(
+pub(crate) fn resolve_imports_to_edges(
     rel_path: &str,
     imports: &[ImportedModule],
     resolver: &ImportResolver,
@@ -412,7 +412,7 @@ fn bfs_visit(
     }
 }
 
-pub(super) fn reverse_distances(
+pub(crate) fn reverse_distances(
     seeds: &[String],
     edges: &BTreeMap<String, BTreeSet<String>>,
     depth: usize,

@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::sync::{Barrier, mpsc};
 use std::time::{Duration, Instant};
 
-static REACTOR_TEST_SERIAL: Mutex<()> = Mutex::new(());
+pub(super) static REACTOR_TEST_SERIAL: Mutex<()> = Mutex::new(());
 
-fn wait_for_reactor_idle(timeout: Duration) -> IocpReactorStats {
+pub(super) fn wait_for_reactor_idle(timeout: Duration) -> IocpReactorStats {
     let deadline = Instant::now() + timeout;
     loop {
         let stats = iocp_reactor_stats();
@@ -111,7 +111,7 @@ impl PipeEventSink for InterruptedPipe {
     }
 }
 
-fn test_pipe(
+pub(super) fn test_pipe(
     reactor: &IocpReactor,
     panic_on_arm: bool,
 ) -> (ReactorCmd, OwnedHandle, mpsc::Receiver<&'static str>) {

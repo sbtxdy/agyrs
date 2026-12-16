@@ -394,6 +394,11 @@ impl<'a> Scan<'a> {
         cancelled: &'a dyn Fn() -> bool,
     ) -> Result<Self, String> {
         let check = || check_budget(deadline, cancelled);
+        for path in options.start_path.into_iter().chain(options.target_path) {
+            if let Some(name) = agyrs_core::lang::missing_grammar(analyzer, path) {
+                return Err(agyrs_core::lang::grammar_unavailable(name));
+            }
+        }
         let mut inputs = Inputs {
             files: Vec::new(),
             indexed_bytes: 0,

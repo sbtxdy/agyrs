@@ -13,7 +13,7 @@ use std::cell::RefCell;
 /// Maximum number of unique trigrams indexed per single file. Files exceeding this
 /// (e.g. giant minified bundles with high entropy) are recorded in `overflow_files`
 /// and always included in candidate sets so pruning remains 100% sound.
-const MAX_TRIGRAMS_PER_FILE: usize = 40_000;
+pub(super) const MAX_TRIGRAMS_PER_FILE: usize = 40_000;
 const POSTING_SHARDS: usize = 16;
 
 thread_local! {

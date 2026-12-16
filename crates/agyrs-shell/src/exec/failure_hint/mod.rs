@@ -2,6 +2,7 @@
 //! file locks, access denied, long paths, Bash CRLF, Windows 10013/10048 socket errors,
 //! Store Python alias detection, TAP filtering, standalone sleep advice, and encoding hints.
 
+mod file_lock;
 mod rules;
 
 pub use rules::is_long_standalone_sleep;
@@ -16,6 +17,7 @@ use crate::output::{
     read_retained_tail_text,
 };
 use crate::shared::limits::{FAILURE_TAIL_BYTES, OUTPUT_CAP_BYTES, SPAWN_PATH_CHECK_MS};
+use crate::win32::FileLocksInfo;
 use agyrs_core::limits::HostKind;
 use regex::Regex;
 use std::io;
@@ -36,6 +38,7 @@ pub struct SpawnFailureDescription {
 pub(crate) struct FailureHintSettings {
     host: HostKind,
     scrubbed_env_count: usize,
+    pub(crate) lookup_file_locks: bool,
 }
 
 impl Default for FailureHintSettings {
@@ -43,6 +46,7 @@ impl Default for FailureHintSettings {
         Self {
             host: HostKind::Generic,
             scrubbed_env_count: 0,
+            lookup_file_locks: true,
         }
     }
 }
@@ -52,6 +56,7 @@ impl FailureHintSettings {
         Self {
             host,
             scrubbed_env_count: env.scrubbed_credentials.len(),
+            ..Self::default()
         }
     }
 
@@ -60,8 +65,9 @@ impl FailureHintSettings {
             .then_some(self.scrubbed_env_count)
     }
 
-    fn settled_hint(self, ctx: &FailureHintContext<'_>) -> Option<String> {
-        let hint = diagnose_for_host(ctx, self.host).or_else(|| {
+    fn settled_hint(self, ctx: &FailureHintContext<'_>, cwd: &Path) -> Option<String> {
+        let lookup_dir = self.lookup_file_locks.then_some(cwd);
+        let hint = diagnose_for_host(ctx, self.host, lookup_dir).or_else(|| {
             describe_fatal_exit_code(Some(ctx.exit_code)).map(|fatal| {
                 format!(
                     "Process terminated abnormally ({fatal}). Prior side effects may exist; inspect state before retrying."
@@ -281,10 +287,14 @@ fn strip_outer_quotes(s: &str) -> &str {
 /// Inspect a failed command's output streams and return a targeted repair hint if a known
 /// failure pattern is recognized.
 pub fn diagnose_failure_hint(ctx: &FailureHintContext<'_>) -> Option<String> {
-    diagnose_for_host(ctx, HostKind::Generic)
+    diagnose_for_host(ctx, HostKind::Generic, None)
 }
 
-fn diagnose_for_host(ctx: &FailureHintContext<'_>, host: HostKind) -> Option<String> {
+fn diagnose_for_host(
+    ctx: &FailureHintContext<'_>,
+    host: HostKind,
+    cwd: Option<&Path>,
+) -> Option<String> {
     // Skip clean exits (0) and pre-launch/admission sentinel (-1), while allowing negative Windows NTSTATUS crash codes.
     if ctx.exit_code == 0 || ctx.exit_code == -1 {
         return None;
@@ -304,11 +314,16 @@ fn diagnose_for_host(ctx: &FailureHintContext<'_>, host: HostKind) -> Option<Str
         return Some(hint);
     }
 
-    // 2. Windows DLL/MSYS crashes, CRLF, Store Python alias, locks, 10013/10048,
-    //    access denied, path too long, and GB18030 auto-decoding fallback.
+    // Linkers can report failures on stdout even when the driver warns on stderr.
+    let stdout = if ctx.merge_stderr {
+        String::new()
+    } else {
+        failure_detail(ctx.stdout, ctx.stdout_tail)
+    };
     rules::match_windows_crash_hint(ctx, &detail)
         .or_else(|| rules::match_runtime_hint(ctx, &detail, &programs))
-        .or_else(|| rules::match_permission_lock_path_hint(&detail))
+        .or_else(|| file_lock::hint(&detail, &stdout, cwd, FileLocksInfo::query_with_timeout))
+        .or_else(|| rules::match_permission_path_hint(&detail))
         .or_else(|| rules::match_port_conflict_hint(&detail))
         .or_else(|| {
             if ctx.runtime != Runtime::Bash {
@@ -318,7 +333,7 @@ fn diagnose_for_host(ctx: &FailureHintContext<'_>, host: HostKind) -> Option<Str
                 && ctx.stderr.is_empty()
                 && ctx.stderr_tail.is_none_or(str::is_empty)
             {
-                return git_bash_path_hint(&failure_detail(ctx.stdout, ctx.stdout_tail));
+                return git_bash_path_hint(&stdout);
             }
             git_bash_path_hint(&detail)
         })
@@ -348,9 +363,7 @@ pub fn diagnose_handle_failure_hint(
         true,
     );
     let effective_tail = tail_bytes.max(FAILURE_TAIL_BYTES);
-    let use_stdout = handle.merge_stderr()
-        || (handle.runtime() == Runtime::Bash && handle.stderr().total_bytes() == 0);
-    let stdout_tail = if use_stdout && handle.stdout().total_bytes() > OUTPUT_CAP_BYTES as u64 {
+    let stdout_tail = if handle.stdout().total_bytes() > OUTPUT_CAP_BYTES as u64 {
         read_retained_tail_text(handle.stdout(), effective_tail, false)
     } else {
         None
@@ -374,7 +387,7 @@ pub fn diagnose_handle_failure_hint(
         stderr_channel: Some(handle.stderr()),
         known_python_dir,
     };
-    handle.failure_hints.settled_hint(&ctx)
+    handle.failure_hints.settled_hint(&ctx, handle.cwd())
 }
 
 #[cfg(test)]

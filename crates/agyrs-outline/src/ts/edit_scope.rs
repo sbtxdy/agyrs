@@ -393,27 +393,27 @@ mod tests {
     fn edit_range_matches_full_go_and_ruby_method_names_and_receivers() {
         let receiver = "Service".repeat(14);
         let method = "perform".repeat(14);
-        for (file, source, name, range) in [
-            (
-                "api.go",
-                format!("package api\nfunc (s *{receiver}) {method}() {{}}\n"),
-                format!("(s *{receiver}) {method}"),
-                (2, 2),
-            ),
-            (
-                "api.rb",
-                format!("class {receiver}\n  def {receiver}.{method}\n  end\nend\n"),
-                format!("{receiver}.{method}"),
-                (2, 3),
-            ),
-        ] {
+        fn check(file: &str, source: &str, name: &str, range: (usize, usize)) {
             let path = Path::new(file);
-            let symbols = TreeSitterAstAnalyzer.extract_symbols_from_str(path, &source);
+            let symbols = TreeSitterAstAnalyzer.extract_symbols_from_str(path, source);
             assert_eq!(
-                TreeSitterAstAnalyzer.resolve_symbol_range(&name, &symbols, path, &source),
+                TreeSitterAstAnalyzer.resolve_symbol_range(name, &symbols, path, source),
                 Ok(range),
                 "{file}: {symbols:?}"
             );
         }
+        check(
+            "api.go",
+            &format!("package api\nfunc (s *{receiver}) {method}() {{}}\n"),
+            &format!("(s *{receiver}) {method}"),
+            (2, 2),
+        );
+        #[cfg(feature = "full")]
+        check(
+            "api.rb",
+            &format!("class {receiver}\n  def {receiver}.{method}\n  end\nend\n"),
+            &format!("{receiver}.{method}"),
+            (2, 3),
+        );
     }
 }

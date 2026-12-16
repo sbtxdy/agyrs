@@ -2,8 +2,9 @@
 //! release its corresponding read buffer, including after cancellation or a sink panic.
 
 use super::{
-    IocpReactor, JobSlot, PinnedOverlappedRead, PipeSlot, ReactorCmd, TAG_JOB, TAG_MASK, TAG_PIPE,
-    handle_cmd, handle_job_completion, handle_pipe_completion,
+    DirectorySlot, IocpReactor, JobSlot, PinnedOverlappedRead, PipeSlot, ReactorCmd, TAG_DIRECTORY,
+    TAG_JOB, TAG_MASK, TAG_PIPE, directory, handle_cmd, handle_job_completion,
+    handle_pipe_completion,
 };
 use std::collections::{HashMap, VecDeque};
 use std::mem;
@@ -22,6 +23,7 @@ pub(super) struct Completion {
 struct Worker {
     pipes: HashMap<usize, PipeSlot>,
     jobs: HashMap<usize, JobSlot>,
+    directories: HashMap<usize, DirectorySlot>,
     commands: VecDeque<ReactorCmd>,
     draining: HashMap<usize, PinnedOverlappedRead>,
 }
@@ -44,8 +46,20 @@ pub(super) fn run(reactor: &IocpReactor, mut dequeue: impl FnMut(u32) -> Option<
 impl Worker {
     fn handle_commands(&mut self) {
         while let Some(command) = self.commands.pop_front() {
-            handle_cmd(command, &mut self.pipes, &mut self.jobs);
+            handle_cmd(
+                command,
+                &mut self.pipes,
+                &mut self.jobs,
+                &mut self.directories,
+            );
         }
+    }
+
+    fn draining_pipes(&self) -> usize {
+        self.draining
+            .keys()
+            .filter(|&&key| key & TAG_MASK == TAG_PIPE)
+            .count()
     }
 
     /// `true` means a clean idle transition. `false` means no packet could be dequeued.
@@ -55,10 +69,10 @@ impl Worker {
         dequeue: &mut impl FnMut(u32) -> Option<Completion>,
     ) -> bool {
         loop {
-            let idle = self.pipes.is_empty() && self.jobs.is_empty();
+            let idle = self.pipes.is_empty() && self.jobs.is_empty() && self.directories.is_empty();
             {
                 let mut shared = reactor.shared.lock();
-                shared.active_pipes = self.pipes.len() + self.draining.len();
+                shared.active_pipes = self.pipes.len() + self.draining_pipes();
                 shared.active_jobs = self.jobs.len();
                 if idle && self.draining.is_empty() && shared.pending_cmds.is_empty() {
                     shared.worker_running = false;
@@ -81,18 +95,17 @@ impl Worker {
                 ov_ptr,
                 error,
             } = packet;
-            match key & TAG_MASK {
-                TAG_PIPE => {
-                    if self
-                        .draining
-                        .get_mut(&key)
-                        .is_some_and(|read| read.complete(ov_ptr))
-                    {
-                        self.draining.remove(&key);
-                    } else {
-                        handle_pipe_completion(error, bytes, key, ov_ptr, &mut self.pipes);
-                    }
+            if let Some(read) = self.draining.get_mut(&key) {
+                if read.complete(ov_ptr) {
+                    self.draining.remove(&key);
                 }
+                continue;
+            }
+            match key & TAG_MASK {
+                TAG_DIRECTORY => {
+                    directory::complete(&mut self.directories, key, ov_ptr, error, bytes)
+                }
+                TAG_PIPE => handle_pipe_completion(error, bytes, key, ov_ptr, &mut self.pipes),
                 TAG_JOB => {
                     if !self.jobs.contains_key(&key) {
                         // The job can signal before the registration's control packet arrives.
@@ -109,6 +122,10 @@ impl Worker {
     fn interrupt(&mut self, reactor: &IocpReactor) -> bool {
         let drain_failed = !self.draining.is_empty();
         let mut interrupted = Vec::new();
+        let mut interrupted_directories = Vec::new();
+        for (key, slot) in self.directories.drain() {
+            interrupted_directories.push(slot.interrupt(key, &mut self.draining));
+        }
         for (key, mut slot) in self.pipes.drain() {
             slot.cancel_io();
             if slot.overlapped.in_flight() {
@@ -124,7 +141,7 @@ impl Worker {
             let mut shared = reactor.shared.lock();
             self.commands.append(&mut shared.pending_cmds);
             shared.active_jobs = 0;
-            shared.active_pipes = self.draining.len();
+            shared.active_pipes = self.draining_pipes();
             if drain_failed {
                 shared.undrained = mem::take(&mut self.draining);
                 shared.worker_running = false;
@@ -133,6 +150,9 @@ impl Worker {
 
         // A failing sink must not prevent notification of any other waiter. No reactor lock is
         // held while calling sinks, which can themselves drop registrations or enqueue work.
+        for interrupt in interrupted_directories {
+            let _ = catch_unwind(AssertUnwindSafe(interrupt));
+        }
         for sink in interrupted {
             let _ = catch_unwind(AssertUnwindSafe(move || sink.on_interrupted()));
         }

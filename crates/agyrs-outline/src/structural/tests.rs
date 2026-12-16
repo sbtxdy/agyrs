@@ -362,6 +362,7 @@ fn linked_grammars_match_expressions_and_keep_native_shell_variables() {
             "before(other(2))",
             "other(2)",
         ),
+        #[cfg(feature = "full")]
         (
             "cs",
             "Main.cs",
@@ -589,6 +590,7 @@ fn variadics_handle_empty_repeated_nested_and_wrapped_lists() {
             "log($$$ARGS)",
             "package p\nfunc f() { log(); log(1, 2) }\n",
         ),
+        #[cfg(feature = "full")]
         (
             "cs",
             "a.cs",
@@ -768,12 +770,16 @@ fn large_tree_is_pinned_for_the_batch_and_only_its_verdict_survives_eviction() {
 
 #[test]
 fn repeated_metavariables_match_across_wrapped_argument_sites() {
-    let cs = compile("cs", "$X = Foo($X)");
-    let cs_source = "class T { void M(int a, int b) { a = Foo(a); a = Foo(b); a = Foo(ref a); } }";
-    let cs_hits = find(&*cs, "Test.cs", cs_source);
-    assert_eq!(cs_hits.matches.len(), 1, "{:?}", cs_hits.matches);
-    assert_eq!(&cs_source[cs_hits.matches[0].range.clone()], "a = Foo(a)");
-    assert_eq!(&cs_source[cs_hits.matches[0].captures["X"].clone()], "a");
+    #[cfg(feature = "full")]
+    {
+        let cs = compile("cs", "$X = Foo($X)");
+        let cs_source =
+            "class T { void M(int a, int b) { a = Foo(a); a = Foo(b); a = Foo(ref a); } }";
+        let cs_hits = find(&*cs, "Test.cs", cs_source);
+        assert_eq!(cs_hits.matches.len(), 1, "{:?}", cs_hits.matches);
+        assert_eq!(&cs_source[cs_hits.matches[0].range.clone()], "a = Foo(a)");
+        assert_eq!(&cs_source[cs_hits.matches[0].captures["X"].clone()], "a");
+    }
 
     let ps = compile("ps1", "if ($X) { Write-Host $X }");
     let ps_source = "if ($msg) { Write-Host $msg }\nif ($msg) { Write-Host $other }\n";

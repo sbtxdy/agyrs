@@ -12,6 +12,7 @@ pub(crate) mod diff_parse;
 pub(crate) mod format;
 pub(crate) mod git;
 mod odb;
+pub(crate) mod patch;
 pub use odb::evidence::{WorktreeEvidence, capture_worktree_evidence};
 pub(crate) mod signature;
 pub(crate) mod symbols;
@@ -26,7 +27,7 @@ use agyrs_core::args::{
 };
 use agyrs_core::budget::slice_utf8_bytes;
 use agyrs_core::lang::is_lockfile_path;
-use agyrs_core::paths::{infer_common_existing_dir, is_full_abs_path, rel_posix_under};
+use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use caller_targets::collect_caller_targets;
@@ -36,7 +37,7 @@ use format::{DiffImpactRenderInput, format_diff_impact_output, format_no_diff_ou
 use git::{
     BaseRefSpec, ContentSource, GIT_DIFF_TIMEOUT_MS, MAX_DIFF_OUTPUT_BYTES, UntrackedScanResult,
     build_diff_pathspec_args, format_git_failure, git_has_head, git_merge_base, git_ok,
-    list_untracked_files, remaining_timeout_ms, resolve_repo_root, run_git,
+    list_untracked_files, remaining_timeout_ms, resolve_target_repo_root, run_git,
     unborn_staged_hint_if_needed, validate_base_and_staged_spec,
 };
 use odb::{BlobFetchRequest, WorktreeBatchLoad, batch_load_git_blobs, batch_load_worktree_files};
@@ -44,9 +45,8 @@ use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
 use symbols::{FileImpactSummary, FileVersionPair, analyze_file_symbols};
 
 pub const EXAMPLE_DIFF_IMPACT: &str =
@@ -59,60 +59,6 @@ pub const DEFAULT_CALLERS_PER_SYMBOL: usize = 8;
 const MAX_AST_FILES: usize = 200;
 const FALLBACK_ADVICE: &str =
     "fall back to `batch_search` git diff queries and `quick_outline` on changed files.";
-
-async fn resolve_target_repo_root(
-    validated_cwd: &Path,
-    raw_paths: &[String],
-    deadline: Instant,
-) -> Result<PathBuf, String> {
-    let all_abs = !raw_paths.is_empty() && raw_paths.iter().all(|p| is_full_abs_path(p));
-    let abs_targets = if all_abs {
-        resolve_canonical_paths(raw_paths, validated_cwd)?
-    } else {
-        Vec::new()
-    };
-    let inferred = all_abs
-        .then(|| infer_common_existing_dir(&abs_targets, None))
-        .flatten();
-    let has_external = abs_targets
-        .iter()
-        .any(|t| rel_posix_under(validated_cwd, t).is_none());
-
-    if has_external
-        && let Some(ref dir) = inferred
-        && let Ok(root) = resolve_repo_root(dir, deadline).await
-    {
-        return Ok(root);
-    }
-
-    match resolve_repo_root(validated_cwd, deadline).await {
-        Ok(root) => Ok(root),
-        Err(cwd_err) => {
-            let fallback_dir = inferred
-                .as_deref()
-                .filter(|d| *d != validated_cwd)
-                .or_else(|| {
-                    has_external
-                        .then(|| {
-                            abs_targets.first().map(|t| {
-                                if t.is_dir() {
-                                    t.as_path()
-                                } else {
-                                    t.parent().unwrap_or(t.as_path())
-                                }
-                            })
-                        })
-                        .flatten()
-                });
-            if let Some(dir) = fallback_dir
-                && let Ok(root) = resolve_repo_root(dir, deadline).await
-            {
-                return Ok(root);
-            }
-            Err(cwd_err)
-        }
-    }
-}
 
 fn skipped_pair(
     diff: ParsedFileDiff,
@@ -724,7 +670,9 @@ pub(crate) async fn run_diff_analysis(
         let ast_supported = ast_analyzer.is_supported_path(&probe_path);
 
         if diff.is_binary || !ast_supported {
-            pairs.push(skipped_pair(diff, ast_supported, None));
+            let reason = agyrs_core::lang::missing_grammar(ast_analyzer.as_ref(), &probe_path)
+                .map(agyrs_core::lang::grammar_unavailable);
+            pairs.push(skipped_pair(diff, ast_supported, reason));
             continue;
         }
         if is_lockfile_path(&probe_path) {
@@ -757,6 +705,7 @@ pub(crate) async fn run_diff_analysis(
         pair_fetch_slots.push((pair_idx, old_slot, new_slot));
     }
 
+    let mut missing_grammars = std::collections::BTreeSet::new();
     let mut remaining_untracked: Vec<String> = Vec::new();
     let mut untracked_candidates: Vec<(String, usize)> = Vec::new();
     for rel in untracked_files {
@@ -768,6 +717,11 @@ pub(crate) async fn run_diff_analysis(
             continue;
         }
         if !ast_analyzer.is_supported_path(&probe_path) {
+            if let Some(name) =
+                agyrs_core::lang::missing_grammar(ast_analyzer.as_ref(), &probe_path)
+            {
+                missing_grammars.insert(name);
+            }
             remaining_untracked.push(rel);
             continue;
         }
@@ -877,6 +831,21 @@ pub(crate) async fn run_diff_analysis(
         }
     }
 
+    let untracked_incomplete_reason = if missing_grammars.is_empty() {
+        untracked_incomplete_reason
+    } else {
+        coverage.scan_gap("missing_grammar");
+        let notes = missing_grammars
+            .into_iter()
+            .map(agyrs_core::lang::grammar_unavailable);
+        Some(
+            untracked_incomplete_reason
+                .into_iter()
+                .chain(notes)
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    };
     if remaining_untracked.len() > 5 {
         coverage.omit("untracked_preview_limit");
     }

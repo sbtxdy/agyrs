@@ -32,7 +32,7 @@ function fixture(t) {
   utimesSync(file, modified, modified)
   writeFileSync(join(cwd, 'outside.txt'), pattern)
 
-  async function open(name, flag, owner = name) {
+  async function open(name, flag, owner = name, overrides = {}) {
     const state = join(sandbox, name)
     const pluginData = join(sandbox, owner, 'plugin-data')
     const temp = join(state, 'temp')
@@ -44,6 +44,7 @@ function fixture(t) {
       env: buildIsolatedEnv(state, {
         TEMP: temp, TMP: temp, AGYRS_INDEX_DISK_CACHE: flag, AGYRS_HOT_RELOAD: '0',
         AGYRS_LSP_DISABLE: '1', AGYRS_WATCHER_IDLE_SECS: '180', AGYRS_PLUGIN_DATA: pluginData, PLUGIN_DATA: pluginData,
+        ...overrides,
       }),
     })
     return client
@@ -76,7 +77,7 @@ function fixture(t) {
       mtime: statSync(path, { bigint: true }).mtimeNs,
     }
   }
-  return { file, open, close, search, snapshot }
+  return { sandbox, cwd, file, open, close, search, snapshot }
 }
 
 // A scoped search has the same result with or without reuse. Count source reads to distinguish them.
@@ -161,4 +162,50 @@ test('watchers and a restarted scoped reader reject stale content after a same-s
   assert.ok(refreshed.includes(updated), refreshed)
   assert.ok(readOperations([restarted])[0] - start < files, 'unchanged files must still reuse the snapshot')
   assert.doesNotMatch(await search(restarted), /module_0\.rs/)
+})
+
+test('independent hosts reuse a V3 generation and reject changed sources and damaged snapshots', options, async t => {
+  const { sandbox, cwd, file, open, close, search, snapshot } = fixture(t)
+  const shared = join(sandbox, 'agyrs-shared', 'index-cache')
+  const start = (name, profile, flag = '1') => open(name, flag, name, {
+    LOCALAPPDATA: sandbox, AGYRS_HOST_PROFILE: profile, AGYRS_INDEX_SHARED: '1',
+    AGYRS_NATIVE_WATCH: '1', AGYRS_NATIVE_SCAN: '1',
+  })
+  const writer = await start('writer', 'antigravity')
+  assert.match(await search(writer, pattern, false), /module_0\.rs/)
+  const name = await until(() => existsSync(shared) && readdirSync(shared).find(f => f.endsWith('.v3.bin')), 10000, 'missing V3 snapshot')
+  const path = join(shared, name)
+  const bytes = readFileSync(path)
+  assert.equal(bytes.toString('ascii', 0, 8), 'AGYIC003')
+  assert.equal(bytes.readUInt32LE(40), files + 1)
+  assert.equal(snapshot('writer'), null)
+  await close(writer)
+  const peer = await start('peer', 'codex')
+  const disabled = await start('disabled', 'codex', '0')
+  const readers = [peer, disabled]
+  const before = readOperations(readers)
+  const results = await Promise.all(readers.map(client => search(client)))
+  assert.match(results[0], /module_0\.rs/)
+  assert.equal(results[0], results[1])
+  const [reused, cold] = readOperations(readers).map((v, i) => v - before[i])
+  assert.ok(cold - reused >= files, 'V3 scoped reuse: ' + [reused, cold])
+  await Promise.all(readers.map(close))
+  assert.equal(snapshot('peer'), null)
+  assert.deepEqual(readFileSync(path), bytes)
+  const prior = statSync(file)
+  writeFileSync(file, readFileSync(file, 'utf8').replace(pattern, updated))
+  utimesSync(file, modified, modified)
+  assert.equal(statSync(file).size, prior.size)
+  assert.equal(statSync(file).mtimeMs, prior.mtimeMs)
+  const restart = await start('restart', 'codex')
+  assert.match(await search(restart, updated), /module_0\.rs/)
+  assert.doesNotMatch(await search(restart), /module_0\.rs/)
+  await close(restart)
+  bytes[44] ^= 1
+  writeFileSync(path, bytes)
+  const damaged = await start('damaged', 'antigravity')
+  assert.match(await search(damaged, updated), /module_0\.rs/)
+  assert.doesNotMatch(await search(damaged), /module_0\.rs/)
+  await close(damaged)
+  assert.equal(existsSync(join(cwd, '.agyrs')), false)
 })

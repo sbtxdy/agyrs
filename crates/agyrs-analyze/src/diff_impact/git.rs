@@ -1,5 +1,6 @@
 //! Git ref validation, subprocess execution, and blob/worktree file loading for `diff_impact`.
 
+use crate::workspace_io::resolve_canonical_paths;
 use agyrs_core::args::parse_strict_optional_bool;
 #[cfg(test)]
 use agyrs_core::encoding::read_text_file;
@@ -9,7 +10,9 @@ use agyrs_core::git::{
     hardened_git_env_for_dir,
 };
 use agyrs_core::lang::LOCKFILE_NAMES;
-use agyrs_core::paths::canonicalize_best_effort;
+use agyrs_core::paths::{
+    canonicalize_best_effort, infer_common_existing_dir, is_full_abs_path, rel_posix_under,
+};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -286,6 +289,59 @@ pub(super) fn map_decoded_text(
     }
 }
 
+pub(super) async fn resolve_target_repo_root(
+    validated_cwd: &Path,
+    raw_paths: &[String],
+    deadline: Instant,
+) -> Result<PathBuf, String> {
+    let all_abs = !raw_paths.is_empty() && raw_paths.iter().all(|p| is_full_abs_path(p));
+    let abs_targets = if all_abs {
+        resolve_canonical_paths(raw_paths, validated_cwd)?
+    } else {
+        Vec::new()
+    };
+    let inferred = all_abs
+        .then(|| infer_common_existing_dir(&abs_targets, None))
+        .flatten();
+    let has_external = abs_targets
+        .iter()
+        .any(|t| rel_posix_under(validated_cwd, t).is_none());
+
+    if has_external
+        && let Some(ref dir) = inferred
+        && let Ok(root) = resolve_repo_root(dir, deadline).await
+    {
+        return Ok(root);
+    }
+
+    match resolve_repo_root(validated_cwd, deadline).await {
+        Ok(root) => Ok(root),
+        Err(cwd_err) => {
+            let fallback_dir = inferred
+                .as_deref()
+                .filter(|d| *d != validated_cwd)
+                .or_else(|| {
+                    has_external
+                        .then(|| {
+                            abs_targets.first().map(|t| {
+                                if t.is_dir() {
+                                    t.as_path()
+                                } else {
+                                    t.parent().unwrap_or(t.as_path())
+                                }
+                            })
+                        })
+                        .flatten()
+                });
+            if let Some(dir) = fallback_dir
+                && let Ok(root) = resolve_repo_root(dir, deadline).await
+            {
+                return Ok(root);
+            }
+            Err(cwd_err)
+        }
+    }
+}
 pub(crate) async fn resolve_repo_root(cwd: &Path, deadline: Instant) -> Result<PathBuf, String> {
     if let Some(fast_root) = super::odb::try_fast_repo_root(cwd) {
         return Ok(fast_root);

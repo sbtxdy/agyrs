@@ -453,7 +453,7 @@ pub(crate) fn infer_dep_graph_probe_start(
     }
 }
 
-fn is_dep_graph_source_path(path: &Path, ast_analyzer: &dyn AstAnalyzer) -> bool {
+pub(crate) fn is_dep_graph_source_path(path: &Path, ast_analyzer: &dyn AstAnalyzer) -> bool {
     !is_lockfile_path(path)
         && detect_file_lang(path).is_some_and(|lang| lang.dep_family().is_some())
         && ast_analyzer.is_supported_path(path)

@@ -8,6 +8,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::mpsc;
@@ -94,6 +95,14 @@ pub struct WorkerIo {
 pub trait WorkerSpawner: Send + Sync {
     fn spawn_worker(&self) -> Pin<Box<dyn Future<Output = io::Result<WorkerIo>> + Send + '_>>;
 
+    fn codex_version(&self) -> Option<&str> {
+        None
+    }
+
+    fn codex_target(&self, _version: &str, _sha: &str) -> Result<Arc<dyn WorkerSpawner>, String> {
+        Err("worker does not support Codex version changes".into())
+    }
+
     fn disk_stamp(&self) -> Option<FileStamp> {
         None
     }
@@ -113,16 +122,20 @@ pub trait WorkerSpawner: Send + Sync {
     }
 }
 
-/// Spawns `agyrs.exe mcp --hot-reload-worker ...` from the immutable startup `target_exe` path.
+/// A successful Codex handoff replaces the whole spawner, including its launch path.
 #[derive(Debug, Clone)]
 pub struct ProcessWorkerSpawner {
     target_exe: PathBuf,
     worker_args: Vec<String>,
+    codex_cache: Option<PathBuf>,
+    managed_sha: Option<String>,
 }
 
 impl ProcessWorkerSpawner {
     pub fn new(target_exe: PathBuf, worker_args: Vec<String>) -> Self {
         Self {
+            codex_cache: super::codex::managed_cache(&target_exe),
+            managed_sha: None,
             target_exe,
             worker_args,
         }
@@ -134,7 +147,7 @@ impl ProcessWorkerSpawner {
             return Some(parent.to_path_buf());
         }
         let grand = parent.parent()?;
-        if grand.join("plugin.json").is_file() {
+        if self.codex_cache.is_some() || grand.join("plugin.json").is_file() {
             return Some(grand.to_path_buf());
         }
         None
@@ -142,6 +155,24 @@ impl ProcessWorkerSpawner {
 }
 
 impl WorkerSpawner for ProcessWorkerSpawner {
+    fn codex_version(&self) -> Option<&str> {
+        self.codex_cache.as_ref()?;
+        self.target_exe.ancestors().nth(2)?.file_name()?.to_str()
+    }
+
+    fn codex_target(&self, version: &str, sha: &str) -> Result<Arc<dyn WorkerSpawner>, String> {
+        super::codex::validate(version, Some(sha))?;
+        let cache = self
+            .codex_cache
+            .as_ref()
+            .ok_or("not a managed Codex supervisor")?;
+        Ok(Arc::new(Self {
+            target_exe: cache.join(version).join("bin/agyrs.exe"),
+            managed_sha: Some(sha.to_owned()),
+            ..self.clone()
+        }))
+    }
+
     fn spawn_worker(&self) -> Pin<Box<dyn Future<Output = io::Result<WorkerIo>> + Send + '_>> {
         Box::pin(async move {
             let mut cmd = tokio::process::Command::new(&self.target_exe);
@@ -153,6 +184,22 @@ impl WorkerSpawner for ProcessWorkerSpawner {
                 .kill_on_drop(true)
                 .creation_flags(CREATE_NO_WINDOW);
 
+            // Keep the verified image and all its package directories stable through CreateProcess.
+            let _pins = if let Some(sha) = self.managed_sha.clone() {
+                let cache = self
+                    .codex_cache
+                    .clone()
+                    .ok_or_else(|| io::Error::other("missing Codex cache"))?;
+                let exe = self.target_exe.clone();
+                Some(
+                    tokio::task::spawn_blocking(move || {
+                        super::codex::pin_image(&cache, &exe, &sha)
+                    })
+                    .await??,
+                )
+            } else {
+                None
+            };
             let before = self.disk_stamp();
             let mut child = cmd.spawn()?;
             let file_stamp = before.filter(|_| self.disk_stamp() == before);

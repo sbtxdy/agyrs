@@ -322,6 +322,50 @@ fn symbol_refs_scoped_or_test_excluded_does_not_drop_hits_past_500() {
 }
 
 #[tokio::test]
+async fn grammar_profile_reports_missing_definition_parsers() {
+    let dir = TempDirGuard::new("refs-grammar");
+    dir.write("api.php", "<?php function lookup() {}\n");
+    dir.write("lib.rs", "pub fn lookup() {}\n");
+    let full = cfg!(feature = "full");
+    for engine in [None, Some(WorkspaceEngine::global())] {
+        let config = ToolRuntimeConfig::default().with_workspace_engine(engine);
+        let mixed = run_symbol_refs_request(
+            SymbolRefsRequest {
+                symbol: "lookup".into(),
+                ..Default::default()
+            },
+            dir.path(),
+            config,
+            analyzer(),
+        )
+        .await;
+        assert!(
+            !mixed.is_error && mixed.text.contains("lib.rs"),
+            "{}",
+            mixed.text
+        );
+        assert_eq!(
+            mixed.text.contains("grammar 'php'"),
+            !full,
+            "{}",
+            mixed.text
+        );
+        assert_eq!(mixed.structured_content.unwrap()["scan_complete"], full);
+        for action in ["symbol_refs", "task_context"] {
+            let out = crate::run_analyze(
+                json!({"action":action,"symbol":"lookup","def_file":"api.php"}),
+                dir.path(),
+                config,
+                analyzer(),
+            )
+            .await;
+            assert_eq!(out.is_error, !full, "{}", out.text);
+            assert_eq!(out.text.contains("grammar 'php'"), !full, "{}", out.text);
+        }
+    }
+}
+
+#[tokio::test]
 async fn symbol_refs_reports_oversized_candidates_on_disk_and_in_the_index() {
     let dir = TempDirGuard::new("refs-oversized");
     dir.write("small.rs", "pub fn find_me() {}\n");

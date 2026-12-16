@@ -64,29 +64,32 @@ fn old_case_uri(path: &Path, canon: &Path) -> Option<String> {
 }
 
 impl LspClient {
-    pub(crate) async fn notify_files_changed(&self, paths: &[PathBuf], created: &HashSet<String>) {
+    pub(crate) async fn notify_files_changed(
+        &self,
+        paths: &[PathBuf],
+        created: &HashSet<String>,
+    ) -> Result<(), super::LspError> {
         if self.is_dead() || paths.is_empty() {
-            return;
+            return Ok(());
         }
         let seq_before = self.transport.diagnostic_sequence();
         let mut events = Vec::new();
         let mut seen = HashSet::new();
         for path in paths {
             let canon = canonicalize_best_effort(path);
-            let Some(uri) = path_to_file_uri(&canon) else {
-                continue;
-            };
+            let uri = path_to_file_uri(&canon)
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
             let metadata = match std::fs::metadata(&canon) {
                 Ok(metadata) => metadata,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    self.close_document(&canon).await;
+                    self.close_document(&canon).await?;
                     self.watched
                         .lock()
                         .observe(open_doc_key(&canon), false, None, false);
                     events.push(json!({"uri": uri, "type": DELETED}));
                     continue;
                 }
-                Err(_) => continue,
+                Err(error) => return Err(error.into()),
             };
             if metadata.is_dir() {
                 events.push(json!({"uri": uri, "type": CHANGED}));
@@ -99,11 +102,11 @@ impl LspClient {
                     .collect();
                 for doc_path in open_under {
                     if doc_path.is_file() {
-                        let _ = self.sync_document_if_open(&doc_path).await;
+                        self.sync_document_if_open(&doc_path).await?;
                         if let Some(uri) = path_to_file_uri(&doc_path) {
                             events.push(json!({"uri": uri, "type": CHANGED}));
                         }
-                    } else if let Some(uri) = self.close_document(&doc_path).await {
+                    } else if let Some(uri) = self.close_document(&doc_path).await? {
                         events.push(json!({"uri": uri, "type": DELETED}));
                     }
                 }
@@ -124,18 +127,18 @@ impl LspClient {
                 .lock()
                 .observe(key, true, metadata.created().ok(), open);
             let kind = if explicit_create { CREATED } else { observed };
-            let _ = self.sync_document_if_open(&canon).await;
+            self.sync_document_if_open(&canon).await?;
             events.push(json!({"uri": uri, "type": kind}));
         }
         if !events.is_empty() {
-            let _ = self
-                .transport
+            self.transport
                 .notify(
                     "workspace/didChangeWatchedFiles",
                     json!({ "changes": events }),
                 )
-                .await;
+                .await?;
             self.record_workspace_change(seq_before);
         }
+        Ok(())
     }
 }

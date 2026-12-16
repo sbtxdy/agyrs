@@ -334,6 +334,7 @@ struct Hit {
 #[derive(Default)]
 struct Ranked {
     hits: BinaryHeap<Hit>,
+    missing_grammars: std::collections::BTreeSet<&'static str>,
     count: usize,
     skipped: usize,
     timed_out: bool,
@@ -353,6 +354,7 @@ impl Ranked {
         }
         self.count += other.count;
         self.skipped += other.skipped;
+        self.missing_grammars.extend(other.missing_grammars);
         self.timed_out |= other.timed_out;
         self
     }
@@ -386,7 +388,14 @@ fn rank(
         .par_iter()
         .fold(Ranked::default, |mut ranked, candidate| {
             let target = &candidate.file;
-            if budget.is_cancelled() || !analyzer.is_supported_path(&target.abs) {
+            if budget.is_cancelled() {
+                return ranked;
+            }
+            if !analyzer.is_supported_path(&target.abs) {
+                if let Some(name) = agyrs_core::lang::missing_grammar(analyzer, &target.abs) {
+                    ranked.missing_grammars.insert(name);
+                    ranked.skipped += 1;
+                }
                 return ranked;
             }
             if budget.is_expired() {
@@ -453,6 +462,13 @@ fn rank(
     let mut lines = Vec::new();
     let partial = scope.partial || ranked.timed_out || ranked.skipped != 0;
     let mut coverage = agyrs_core::continuation::Coverage::default();
+    for name in &ranked.missing_grammars {
+        coverage.scan_gap("missing_grammar");
+        lines.push(agyrs_core::lang::grammar_unavailable(name));
+    }
+    if ranked.hits.is_empty() && !ranked.missing_grammars.is_empty() {
+        return Err(lines.join("\n"));
+    }
     if scope.partial {
         coverage.scan_gap("discovery_limit");
     }

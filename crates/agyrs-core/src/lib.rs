@@ -314,6 +314,11 @@ pub enum SkeletonMode {
 /// can consume Tree-sitter symbols, syntax checks, noise spans, and imports without depending
 /// directly on `agyrs-outline` or its C grammars.
 pub trait AstAnalyzer: Send + Sync {
+    /// Persistent symbol compatibility. Providers opt in only for stable, deterministic grammars.
+    fn snapshot_abi(&self) -> Option<&'static str> {
+        None
+    }
+
     fn is_supported_path(&self, path: &Path) -> bool;
     fn extract_symbols(&self, path: &Path, lines: &[&str]) -> Vec<OutlineSymbol>;
 

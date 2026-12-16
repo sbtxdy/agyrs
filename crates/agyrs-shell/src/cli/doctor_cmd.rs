@@ -1,5 +1,6 @@
 //! `agyrs doctor`, `port-listeners`, and `file-locks` local CLI diagnostics.
 
+use super::doctor_performance::{self, PerformanceHost};
 use crate::diag::{
     DoctorQuery, DoctorReport, ListenerFilter, WhichShell, check_file_lock_path,
     check_program_name, compact_doctor_value, diagnose_filtered_port_listeners, diagnose_host,
@@ -15,6 +16,12 @@ use tokio_util::sync::CancellationToken;
 /// CLI flags for `agyrs doctor`.
 #[derive(Debug, Clone, Default, Args)]
 pub struct DoctorArgs {
+    /// Select the plugin profile and its default IPC directory for --performance
+    #[arg(long, value_enum, requires = "performance")]
+    pub host: Option<PerformanceHost>,
+    /// Sample plugin output limits, CPU parallelism and default IPC discovery metadata (250 ms)
+    #[arg(long, requires = "host", conflicts_with_all = ["cwd", "which", "which_shell"])]
+    pub performance: bool,
     /// Working directory for local Bash/PowerShell diagnostics
     #[arg(long, value_name = "DIR")]
     pub cwd: Option<String>,
@@ -159,6 +166,11 @@ pub(crate) async fn run_doctor_core(
     args: DoctorArgs,
     cancel: CancellationToken,
 ) -> Result<(String, i32), String> {
+    if args.performance {
+        let host = args.host.ok_or(doctor_performance::USAGE)?;
+        return doctor_performance::run(host, args.json, cancel).await;
+    }
+
     let which_shell = match args.which_shell.as_deref() {
         None => None,
         Some(raw) => match WhichShell::parse(raw) {

@@ -24,6 +24,7 @@ use tokio::time::{Duration, Instant, timeout};
 
 pub(super) struct CliOpts {
     pub(super) plugin_dir: Option<PathBuf>,
+    pub(super) codex_version: Option<String>,
     pub(super) expected_sha256: Option<String>,
     pub(super) force: bool,
     pub(super) status_only: bool,
@@ -34,6 +35,7 @@ pub(super) struct CliOpts {
 pub(super) fn parse_reload_args(args: &[String]) -> Result<Option<CliOpts>, String> {
     let mut opts = CliOpts {
         plugin_dir: None,
+        codex_version: None,
         expected_sha256: None,
         force: false,
         status_only: false,
@@ -57,6 +59,7 @@ pub(super) fn parse_reload_args(args: &[String]) -> Result<Option<CliOpts>, Stri
         match flag {
             "-h" | "--help" if inline.is_none() => return Ok(None),
             "--plugin-dir" => opts.plugin_dir = Some(PathBuf::from(take(&mut i)?)),
+            "--codex-version" => opts.codex_version = Some(take(&mut i)?),
             "--expected-sha256" => opts.expected_sha256 = Some(take(&mut i)?),
             "--force" if inline.is_none() => opts.force = true,
             "--status" if inline.is_none() => opts.status_only = true,
@@ -77,6 +80,12 @@ pub(super) fn parse_reload_args(args: &[String]) -> Result<Option<CliOpts>, Stri
         }
         i += 1;
     }
+    if let Some(version) = &opts.codex_version {
+        if opts.status_only {
+            return Err("--codex-version cannot be used with --status".into());
+        }
+        super::codex::validate(version, opts.expected_sha256.as_deref())?;
+    }
     Ok(Some(opts))
 }
 
@@ -93,15 +102,20 @@ fn matches_target_dir(rec: &SupervisorDiscoveryRecord, target_dir: &Path) -> boo
 
 fn collect_supervisor_records(
     target_dir: Option<&Path>,
-    status_only: bool,
+    opts: &CliOpts,
 ) -> Vec<(PathBuf, SupervisorDiscoveryRecord)> {
-    let Some(dir) = resolve_ipc_runtime_dir() else {
+    let runtime = if opts.codex_version.is_some() {
+        crate::codex_startup::ipc_directory()
+    } else {
+        resolve_ipc_runtime_dir()
+    };
+    let Some(dir) = runtime else {
         return Vec::new();
     };
     collect_supervisor_records_in_dir(
         &dir,
         target_dir,
-        status_only,
+        opts.status_only,
         now_unix_ms(),
         is_owned_process_record_alive,
     )
@@ -174,14 +188,21 @@ pub(super) fn build_control_frame(token: &str, opts: &CliOpts) -> Value {
             "token": token,
         })
     } else {
-        json!({
+        let mut frame = json!({
             "v": IPC_PROTOCOL_VERSION,
             "op": "reload",
             "token": token,
             "expected_sha256": opts.expected_sha256,
             "force": opts.force,
             "timeout_ms": opts.timeout_ms,
-        })
+        });
+        // Older supervisors must reject this operation instead of silently
+        // reloading their startup image and ignoring the version selector.
+        if let Some(version) = &opts.codex_version {
+            frame["op"] = json!("reload_codex");
+            frame["codex_version"] = json!(version);
+        }
+        frame
     }
 }
 
@@ -282,8 +303,15 @@ pub async fn run_reload_cli(args: &[String]) -> CliOutcome {
         Ok(None) => return CliOutcome::ok(RELOAD_USAGE),
         Err(msg) => return CliOutcome::usage_err(msg),
     };
-    let target_dir = opts.plugin_dir.clone().or_else(detect_plugin_root_from_exe);
-    let records = collect_supervisor_records(target_dir.as_deref(), opts.status_only);
+    let target_dir = if opts.codex_version.is_some() {
+        let Some(dir) = opts.plugin_dir.clone().or_else(super::codex::cache_dir) else {
+            return CliOutcome::usage_err("Cannot locate Codex plugin cache.");
+        };
+        Some(dir)
+    } else {
+        opts.plugin_dir.clone().or_else(detect_plugin_root_from_exe)
+    };
+    let records = collect_supervisor_records(target_dir.as_deref(), &opts);
     let results = request_supervisors(records, &opts).await;
     let all_ok = results
         .iter()
@@ -449,6 +477,38 @@ mod tests {
     use super::collect_supervisor_records_in_dir;
     use agyrs_mcp::ipc::{IPC_PROTOCOL_VERSION, now_unix_ms};
     use std::fs;
+
+    #[test]
+    fn codex_reload_requires_a_managed_version_and_sha_on_a_distinct_control_op() {
+        use super::{build_control_frame, parse_reload_args};
+        let sha = "a".repeat(64);
+        let version = "5.0.1-local.123.habcdef012345";
+        let args = |v: &str, digest: &str| {
+            [
+                "--codex-version".into(),
+                v.into(),
+                "--expected-sha256".into(),
+                digest.into(),
+            ]
+        };
+        for invalid in [
+            "",
+            "..",
+            "D:/agyrs",
+            "../5.0.1-local.123.habcdef012345",
+            "5.0.1-local.123.habcdef012345:stream",
+        ] {
+            assert!(parse_reload_args(&args(invalid, &sha)).is_err());
+        }
+        assert!(parse_reload_args(&args(version, "abcd")).is_err());
+        assert!(parse_reload_args(&args(version, &"x".repeat(64))).is_err());
+        assert!(parse_reload_args(&args(version, &sha)[..2]).is_err());
+        let opts = parse_reload_args(&args(version, &sha)).unwrap().unwrap();
+        let frame = build_control_frame("fixture", &opts);
+        assert_eq!(frame["op"], "reload_codex");
+        assert_eq!(frame["codex_version"], version);
+        assert_eq!(frame["expected_sha256"], sha);
+    }
 
     #[tokio::test]
     async fn concurrent_reload_waits_for_all_windows_and_preserves_discovery_order() {

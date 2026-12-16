@@ -6,7 +6,10 @@ use crate::paths::{
     canonicalize_best_effort, default_ignored_dir, is_output_dir, normalize_lexical,
     rel_posix_under, strip_windows_verbatim, to_posix_path,
 };
-use notify::event::{CreateKind, ModifyKind, RemoveKind};
+use agyrs_win32::win32::{
+    DirectoryAction, DirectoryChange, DirectoryEvent, DirectoryWatch, register_directory_watch,
+};
+use notify::event::{CreateKind, ModifyKind, RemoveKind, RenameMode};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -16,6 +19,9 @@ use std::time::{Duration, Instant};
 
 /// If dirty paths exceed this threshold between syncs, promote to a full catalog rescan (`full_rescan`).
 const DIRTY_PATH_PROMOTE_THRESHOLD: usize = 256;
+/// Count raw records separately from distinct dirty paths. One 64 KiB extended packet
+/// can carry over 700 records, including filtered output paths and rename pairs.
+const MAX_NATIVE_PENDING_CHANGES: usize = 1024;
 /// Upper bound on explicit write-through paths tracked for forced content reload during a full rescan.
 const MAX_FORCED_REHASH_PATHS: usize = 512;
 const MAX_UNREADABLE_RETRY_ATTEMPTS: u8 = 8;
@@ -164,6 +170,7 @@ pub(super) struct DirtyState {
     pub(super) worktree_event_dirty: bool,
     tracked_outputs: Option<TrackedOutputs>,
     output_index_generation: u64,
+    native: Option<Arc<Mutex<NativeBatch>>>,
     pending_outputs: HashSet<PathBuf>,
     pending_outputs_overflow: bool,
     pub(super) root_removed: bool,
@@ -171,8 +178,46 @@ pub(super) struct DirtyState {
 }
 
 impl DirtyState {
+    // The warm fast path also needs to observe unclassified IOCP packets.
     pub(super) fn has_pending_outputs(&self) -> bool {
         !self.pending_outputs.is_empty()
+            || self
+                .native
+                .as_ref()
+                .is_some_and(|batch| batch.lock().pending())
+    }
+
+    fn mark_full_rescan(&mut self) {
+        self.forget_tracked_outputs();
+        self.full_rescan = true;
+        self.force_rehash_all = true;
+        self.forced_rehash_paths.clear();
+        self.worktree_event_dirty = true;
+        self.git_meta_dirty = true;
+        self.dirty_paths.clear();
+        self.structural_dirty_paths.clear();
+    }
+
+    /// Returns true if the stream must be replaced before the recovery walk.
+    fn drain_native(&mut self, root: &Path) -> bool {
+        let Some(native) = &self.native else {
+            return false;
+        };
+        let batch = std::mem::take(&mut *native.lock());
+        if batch.rescan {
+            self.root_removed |= batch.root_removed;
+            self.mark_full_rescan();
+            return !self.root_removed;
+        }
+        for change in batch.changes {
+            record_paths(
+                native_kind(&change),
+                [root.join(change.relative_path)],
+                root,
+                self,
+            );
+        }
+        false
     }
 
     fn forget_tracked_outputs(&mut self) {
@@ -223,15 +268,73 @@ fn unreadable_retry_delay(prev_attempts: u8) -> Duration {
     }
 }
 
-/// Live repository watcher handle (`ReadDirectoryChangesW` on Windows).
-pub(super) type RepoWatcher = RecommendedWatcher;
+/// The registration lives until idle collection, eviction or a backend change.
+pub(super) enum RepoWatcher {
+    Notify { _watcher: RecommendedWatcher },
+    Native { _watcher: DirectoryWatch },
+}
+
+/// The shared IOCP worker only appends bounded batches. Path classification, Git I/O
+/// and starting a replacement watcher belong to the next repository sync.
+#[derive(Default)]
+struct NativeBatch {
+    changes: Vec<DirectoryChange>,
+    rescan: bool,
+    root_removed: bool,
+}
+
+impl NativeBatch {
+    fn pending(&self) -> bool {
+        self.rescan || !self.changes.is_empty()
+    }
+
+    fn push(&mut self, event: DirectoryEvent) {
+        match event {
+            DirectoryEvent::Changes(changes)
+                if !self.rescan
+                    && self.changes.len() + changes.len() <= MAX_NATIVE_PENDING_CHANGES =>
+            {
+                self.changes.extend(changes);
+                return;
+            }
+            DirectoryEvent::RootRemoved => self.root_removed = true,
+            // Buffer exhaustion, malformed packets and unexpected cancellation all leave a gap.
+            _ => {}
+        }
+        self.changes.clear();
+        self.rescan = true;
+    }
+}
+
+fn native_kind(change: &DirectoryChange) -> EventKind {
+    // The two halves of a rename can cross packet and watch boundaries.
+    match (change.action, change.is_directory) {
+        (DirectoryAction::Added, true) => EventKind::Create(CreateKind::Folder),
+        (DirectoryAction::Removed, true) => EventKind::Remove(RemoveKind::Folder),
+        (DirectoryAction::Added, false) => EventKind::Create(CreateKind::File),
+        (DirectoryAction::Removed, false) => EventKind::Remove(RemoveKind::File),
+        (DirectoryAction::Modified, _) => EventKind::Modify(ModifyKind::Any),
+        (DirectoryAction::RenamedFrom, _) => EventKind::Modify(ModifyKind::Name(RenameMode::From)),
+        (DirectoryAction::RenamedTo, _) => EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+    }
+}
 
 impl RepoHandle {
     /// Serialize classification with normal dirty draining, but release the callback mutex
     /// for Git I/O. A concurrent index replacement makes the entire batch uncertain.
     pub(super) fn lock_dirty_for_sync(&self) -> parking_lot::MutexGuard<'_, DirtyState> {
         let mut d = self.dirty.lock();
-        if !d.has_pending_outputs() {
+        if d.drain_native(&self.root) {
+            // The sync already sampled watcher_active. Arm notify before the walk, or
+            // retain the loss marker so the next access retries and cannot serve stale data.
+            drop(d);
+            let replaced = self.start_notify_watcher();
+            d = self.dirty.lock();
+            if !replaced && let Some(native) = &d.native {
+                native.lock().push(DirectoryEvent::Interrupted);
+            }
+        }
+        if d.pending_outputs.is_empty() {
             return d;
         }
         if !d.worktree_event_dirty {
@@ -262,9 +365,8 @@ impl RepoHandle {
         if self.last_watcher_access.lock().elapsed() < idle {
             return None;
         }
-        let watcher = self.watcher.lock().take()?;
+        let watcher = self.take_watcher()?;
         // Keep the pre-gap fingerprints and change stamps for the watch-before-walk restart.
-        self.state.write().watcher_active = false;
         let mut dirty = self.dirty.lock();
         dirty.forget_tracked_outputs();
         dirty.full_rescan = true;
@@ -278,32 +380,38 @@ impl RepoHandle {
     pub(super) fn take_watcher(&self) -> Option<RepoWatcher> {
         let watcher = self.watcher.lock().take()?;
         self.state.write().watcher_active = false;
+        let mut dirty = self.dirty.lock();
+        if let Some(native) = dirty.native.take() {
+            let batch = native.lock();
+            if batch.rescan {
+                dirty.root_removed |= batch.root_removed;
+                dirty.mark_full_rescan();
+            }
+        }
         Some(watcher)
     }
 
     /// Drops the OS watcher handle (used on eviction or when root disappears).
     pub fn stop_watcher(&self) {
-        let mut w = self.watcher.lock();
-        *w = None;
+        let watcher = self.watcher.lock().take();
         self.state.write().watcher_active = false;
+        self.dirty.lock().native = None;
+        drop(watcher);
     }
 
     /// Returns true if the watched root directory was removed on disk.
     pub(super) fn is_root_removed(&self) -> bool {
-        self.dirty.lock().root_removed
+        let dirty = self.dirty.lock();
+        dirty.root_removed
+            || dirty
+                .native
+                .as_ref()
+                .is_some_and(|batch| batch.lock().root_removed)
     }
 
     /// Marks the repository for a full catalog rescan (e.g. after external git drift).
     pub(super) fn mark_full_rescan(&self) {
-        let mut d = self.dirty.lock();
-        d.forget_tracked_outputs();
-        d.full_rescan = true;
-        d.force_rehash_all = true;
-        d.forced_rehash_paths.clear();
-        d.worktree_event_dirty = true;
-        d.git_meta_dirty = true;
-        d.dirty_paths.clear();
-        d.structural_dirty_paths.clear();
+        self.dirty.lock().mark_full_rescan();
     }
 
     /// Synchronously records write-through dirty paths right after `apply_edits` commits on disk.
@@ -450,6 +558,27 @@ impl RepoHandle {
     }
 
     pub(super) fn start_watcher(&self) -> bool {
+        if crate::env_flags::env_var_is_truthy("AGYRS_NATIVE_WATCH") && self.start_native_watcher()
+        {
+            return true;
+        }
+        self.start_notify_watcher()
+    }
+
+    fn start_native_watcher(&self) -> bool {
+        let batch = Arc::new(Mutex::new(NativeBatch::default()));
+        let sink = Arc::clone(&batch);
+        let Ok(watcher) =
+            register_directory_watch(&self.root, move |event| sink.lock().push(event))
+        else {
+            return false;
+        };
+        self.dirty.lock().native = Some(batch);
+        *self.watcher.lock() = Some(RepoWatcher::Native { _watcher: watcher });
+        true
+    }
+
+    fn start_notify_watcher(&self) -> bool {
         let dirty = Arc::clone(&self.dirty);
         let root_for_cb = self.root.clone();
         let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
@@ -461,7 +590,8 @@ impl RepoHandle {
         if watcher.watch(&self.root, RecursiveMode::Recursive).is_err() {
             return false;
         }
-        *self.watcher.lock() = Some(watcher);
+        self.dirty.lock().native = None;
+        *self.watcher.lock() = Some(RepoWatcher::Notify { _watcher: watcher });
         true
     }
 }
@@ -471,36 +601,33 @@ pub(super) fn handle_notify_event(
     root: &Path,
     dirty: &Arc<Mutex<DirtyState>>,
 ) {
-    let Ok(event) = res else {
-        let mut d = dirty.lock();
-        d.forget_tracked_outputs();
-        d.full_rescan = true;
-        d.git_meta_dirty = true;
-        d.worktree_event_dirty = true;
-        return;
-    };
-
-    if event.need_rescan() {
-        let mut d = dirty.lock();
-        d.forget_tracked_outputs();
-        d.full_rescan = true;
-        d.git_meta_dirty = true;
-        d.worktree_event_dirty = true;
-        return;
+    let mut dirty = dirty.lock();
+    match res {
+        Ok(event) if !event.need_rescan() => {
+            record_paths(event.kind, event.paths, root, &mut dirty)
+        }
+        _ => dirty.mark_full_rescan(),
     }
+}
 
+fn record_paths(
+    kind: EventKind,
+    paths: impl IntoIterator<Item = PathBuf>,
+    root: &Path,
+    d: &mut DirtyState,
+) {
     let is_structural = matches!(
-        event.kind,
+        kind,
         EventKind::Create(CreateKind::Folder) | EventKind::Remove(RemoveKind::Folder)
     );
     let known_file = matches!(
-        event.kind,
+        kind,
         EventKind::Create(CreateKind::File)
             | EventKind::Remove(RemoveKind::File)
             | EventKind::Modify(ModifyKind::Data(_))
     );
     let is_lifecycle_or_rename = matches!(
-        event.kind,
+        kind,
         EventKind::Any
             | EventKind::Create(_)
             | EventKind::Remove(_)
@@ -508,14 +635,13 @@ pub(super) fn handle_notify_event(
             | EventKind::Other
     );
 
-    let mut d = dirty.lock();
-    for raw_path in event.paths {
+    for raw_path in paths {
         let path = strip_windows_verbatim(raw_path);
         let Some(rel_posix) = rel_posix_under(root, &path) else {
             continue;
         };
         if rel_posix.is_empty() {
-            if matches!(event.kind, EventKind::Remove(_)) {
+            if matches!(kind, EventKind::Remove(_)) {
                 d.root_removed = true;
                 d.full_rescan = true;
             }
@@ -662,3 +788,7 @@ pub(super) fn is_manifest_rel_path(rel_posix: &str) -> bool {
     ) || (file_name.ends_with(".json")
         && (file_name.starts_with("tsconfig") || file_name.starts_with("jsconfig")))
 }
+
+#[cfg(test)]
+#[path = "repo_watch_tests.rs"]
+mod tests;

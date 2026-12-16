@@ -13,6 +13,7 @@ pub(crate) use args::{
 };
 use args::{default_true, deserialize_null_default_true};
 
+use crate::ipc::broker::{self, Semantic};
 use crate::lsp_pos::resolve_pos0;
 use crate::roots::{canonical_paths_eq, sibling_workspace_roots};
 use agyrs_analyze::SymbolRefsRequest;
@@ -448,7 +449,9 @@ async fn run_diagnostics_inner(
         paths = dirty
             .into_iter()
             .filter(|path| {
-                LspLanguage::from_path(path).is_some() || analyzer.is_supported_path(path)
+                LspLanguage::from_path(path).is_some()
+                    || analyzer.is_supported_path(path)
+                    || agyrs_core::lang::missing_grammar(analyzer.as_ref(), path).is_some()
             })
             .map(|path| path.to_string_lossy().into_owned())
             .collect();
@@ -482,9 +485,8 @@ async fn run_diagnostics_inner(
         .iter()
         .map(|(abs, boundary_root, _)| (abs.as_path(), *boundary_root))
         .collect();
-    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     let batch_results = await_with_cancel(
-        manager.diagnostics_for_files_with_status(&target_refs, per_file_cap, remaining),
+        broker::diagnostics(manager, &target_refs, per_file_cap, deadline),
         cancel.as_ref(),
         "Cancelled while waiting for LSP diagnostics.",
     )
@@ -494,6 +496,7 @@ async fn run_diagnostics_inner(
     let mut total_hits = 0usize;
     let mut succeeded = 0usize;
     let mut fallback_read_errors = 0usize;
+    let mut unavailable = Vec::new();
     let mut pending_paths = Vec::new();
 
     for ((abs, _boundary_root, rel), diag_res) in resolved.into_iter().zip(batch_results) {
@@ -550,6 +553,14 @@ async fn run_diagnostics_inner(
             }
             Err(err) => match read_text_for_lsp(&abs) {
                 Ok(source) => {
+                    if let Some(name) = agyrs_core::lang::missing_grammar(analyzer.as_ref(), &abs) {
+                        unavailable.push(json!({"path": rel, "grammar": name}));
+                        lines_out.push(format!(
+                            "[partial] [{rel}] {}",
+                            agyrs_core::lang::grammar_unavailable(name)
+                        ));
+                        continue;
+                    }
                     succeeded += 1;
                     let report = analyzer.check_syntax(&abs, &source);
                     lines_out.push(format!(
@@ -591,7 +602,7 @@ async fn run_diagnostics_inner(
         }
     }
 
-    if succeeded == 0 && fallback_read_errors > 0 {
+    if succeeded == 0 && (fallback_read_errors > 0 || !unavailable.is_empty()) {
         return Err(ToolOutput::err(clamp_max_chars(
             lines_out.join("\n"),
             max_chars,
@@ -603,6 +614,9 @@ async fn run_diagnostics_inner(
         ));
     }
     let mut structured = json!({ "total": total_hits, "diagnostics": json_items });
+    if !unavailable.is_empty() {
+        structured["missing_grammars"] = json!(unavailable);
+    }
     if !pending_paths.is_empty() {
         structured["flycheck_pending"] = json!(pending_paths);
     }
@@ -709,13 +723,28 @@ async fn run_semantic_refs_inner(
     if let Some(target) = target {
         let total = Duration::from_secs(cfg.call_timeout_secs.min(MCP_CALL_BUDGET_SEC));
         let remaining = total.saturating_sub(started.elapsed());
-        let query = manager.references_at(
-            &target.abs_path,
-            target.pos0,
-            parsed.include_declaration,
-            target.boundary_root,
-            Some(remaining.min(Duration::from_secs(120))),
-        );
+        let query = async {
+            let budget = remaining.min(Duration::from_secs(120));
+            let op = Semantic::References {
+                position: target.pos0,
+                include_declaration: parsed.include_declaration,
+                budget,
+            };
+            match broker::semantic(manager, target.boundary_root, &target.abs_path, op).await {
+                Some(reply) => reply,
+                None => {
+                    manager
+                        .references_at(
+                            &target.abs_path,
+                            target.pos0,
+                            parsed.include_declaration,
+                            target.boundary_root,
+                            Some(budget),
+                        )
+                        .await
+                }
+            }
+        };
         let result = await_with_cancel(
             within_lsp_budget("semantic_refs", remaining, query),
             cancel.as_ref(),
@@ -923,6 +952,9 @@ async fn run_lsp_status_inner(
         }
     }
     let mut snap = mgr.status_snapshot(&roots);
+    if action == "status" {
+        broker::append_status(mgr, &roots, &mut snap).await;
+    }
     if action == "status"
         && parsed.language.is_some()
         && let Some(filter_lang) = lang

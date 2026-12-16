@@ -9,6 +9,79 @@ use agyrs_core::encoding::RequestedEncoding;
 use serde_json::json;
 
 #[test]
+fn grammar_profile_matches_file_directory_and_slice_queries() {
+    use agyrs_core::AstAnalyzer;
+    use agyrs_core::workspace::WorkspaceEngine;
+    use std::path::Path;
+
+    let ws = TempWorkspace::new("grammar-profile");
+    let full = cfg!(feature = "full");
+    let cases = [
+        ("extra/Main.cs", "c-sharp", "public class Main {}"),
+        ("extra/api.php", "php", "<?php function serve() {}"),
+        ("extra/api.rb", "ruby", "def serve\nend"),
+        ("extra/Gemfile", "ruby", "def serve\nend"),
+    ];
+    for (path, name, source) in cases {
+        ws.write(path, source);
+        assert_eq!(
+            TreeSitterAstAnalyzer.is_supported_path(Path::new(path)),
+            full
+        );
+        assert_eq!(
+            TreeSitterAstAnalyzer
+                .check_syntax(Path::new(path), source)
+                .supported,
+            full
+        );
+        let out = block_on(run_quick_outline(
+            json!({"paths":[path]}),
+            &ws.dir,
+            ToolRuntimeConfig::default(),
+        ));
+        assert_eq!(out.is_error, !full, "{}", out.text);
+        if !full {
+            assert!(
+                out.text.contains(name) && out.text.contains("full build"),
+                "{}",
+                out.text
+            );
+        }
+    }
+    ws.write("lib.rs", "pub fn retained() {}\n");
+    for engine in [None, Some(WorkspaceEngine::global())] {
+        let config = ToolRuntimeConfig::default().with_workspace_engine(engine);
+        let only = block_on(run_quick_outline(
+            json!({"paths":["extra"]}),
+            &ws.dir,
+            config,
+        ));
+        assert_eq!(only.is_error, !full, "{}", only.text);
+        let mixed = block_on(run_quick_outline(json!({"paths":["."]}), &ws.dir, config));
+        assert!(
+            !mixed.is_error && mixed.text.contains("retained"),
+            "{}",
+            mixed.text
+        );
+        for name in ["c-sharp", "php", "ruby"] {
+            let note = agyrs_core::lang::grammar_unavailable(name);
+            assert_eq!(only.text.contains(&note), !full, "{}", only.text);
+            assert_eq!(mixed.text.contains(&note), !full, "{}", mixed.text);
+        }
+        let read = block_on(crate::run_read_slices(
+            json!({"slices":[
+                {"path":"extra/api.rb","symbol":"serve"},
+                {"path":"extra/api.rb","start_line":1,"end_line":1}
+            ]}),
+            &ws.dir,
+            config,
+        ));
+        assert!(read.text.contains("def serve"), "{}", read.text);
+        assert_eq!(read.text.contains("grammar 'ruby'"), !full, "{}", read.text);
+    }
+}
+
+#[test]
 fn directory_paths_expand_respect_ignores_and_deduplicate() {
     let ws = TempWorkspace::new("dir_expand");
     ws.write(".gitignore", "ignored_dir/\n*.gen.rs\n");
@@ -1060,6 +1133,7 @@ fn names_view_passes_through_scope_containers_and_excludes_impl_from_private_cou
         cfg,
     ));
     assert!(!poly.is_error, "{}", poly.text);
+    #[cfg(feature = "full")]
     assert!(
         poly.text.contains("MyApp.Service"),
         "C# namespace should pass through to Service:\n{}",
@@ -1070,11 +1144,13 @@ fn names_view_passes_through_scope_containers_and_excludes_impl_from_private_cou
         "C++ namespace should pass through to Engine:\n{}",
         poly.text
     );
+    #[cfg(feature = "full")]
     assert!(
         poly.text.contains("User"),
         "PHP namespace should pass through to User:\n{}",
         poly.text
     );
+    #[cfg(feature = "full")]
     assert!(
         poly.text.contains("Billing.Worker"),
         "Ruby module should pass through to Worker:\n{}",
@@ -1332,11 +1408,13 @@ function helper() {}
     ));
     assert!(!folded_default.is_error, "{}", folded_default.text);
     assert!(
-        folded_default.text.contains("Service")
-            && folded_default.text.contains("Worker")
-            && folded_default.text.contains("App.User"),
+        folded_default.text.contains("Service") && folded_default.text.contains("Worker"),
         "{}",
         folded_default.text
+    );
+    assert_eq!(
+        folded_default.text.contains("App.User"),
+        cfg!(feature = "full")
     );
     assert!(
         !folded_default.text.contains("exported_only: false")
