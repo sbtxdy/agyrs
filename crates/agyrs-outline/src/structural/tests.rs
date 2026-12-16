@@ -17,6 +17,35 @@ fn find(pattern: &dyn StructuralPattern, path: &str, source: &str) -> Structural
 }
 
 #[test]
+fn grammar_profile_distinguishes_unsupported_languages_from_missing_parsers() {
+    for language in ["php", "ruby", "md"] {
+        let Err(message) = TreeSitterAstAnalyzer.compile_ast(language, "f($X)") else {
+            panic!("unexpected AST support for {language}");
+        };
+        assert!(
+            message.starts_with("unsupported AST language;"),
+            "{message}"
+        );
+        assert!(
+            !message.contains("slim") && !message.contains("omitted"),
+            "{message}"
+        );
+        assert_eq!(
+            message.contains(", cs,"),
+            cfg!(feature = "full"),
+            "{message}"
+        );
+    }
+    for language in ["c#", "cs", "csharp"] {
+        let result = TreeSitterAstAnalyzer.compile_ast(language, "f($X)");
+        assert_eq!(result.is_ok(), cfg!(feature = "full"));
+        if let Err(message) = result {
+            assert_eq!(message, agyrs_core::lang::grammar_unavailable("c-sharp"));
+        }
+    }
+}
+
+#[test]
 fn all_grammars_match_a_whole_subtree_in_source_coordinates() {
     for (language, path, source) in [
         ("rust", "lib.rs", "fn f() { let 名 = before(调用(2)); }"),

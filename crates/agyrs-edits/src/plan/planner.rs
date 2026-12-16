@@ -61,6 +61,24 @@ pub(crate) struct HunkOptions<'a> {
     pub(crate) cancel: Option<&'a CancellationToken>,
 }
 
+impl<'a> HunkOptions<'a> {
+    fn symbol_analyzer(
+        self,
+        path: &Path,
+        unsupported: &str,
+    ) -> Result<&'a dyn agyrs_core::AstAnalyzer, String> {
+        if let Some(analyzer) = self.analyzer {
+            if analyzer.is_supported_path(path) {
+                return Ok(analyzer);
+            }
+            if let Some(name) = agyrs_core::lang::missing_grammar(analyzer, path) {
+                return Err(agyrs_core::lang::grammar_unavailable(name));
+            }
+        }
+        Err(unsupported.into())
+    }
+}
+
 fn scoped_hunks<'a>(
     path: &Path,
     source: &str,
@@ -78,9 +96,8 @@ fn scoped_hunks<'a>(
         )]
     };
     let analyzer = options
-        .analyzer
-        .filter(|a| a.is_supported_path(path))
-        .ok_or_else(|| rev_error("symbol scope is unsupported for this file".into()))?;
+        .symbol_analyzer(path, "symbol scope is unsupported for this file")
+        .map_err(rev_error)?;
     let symbols = analyzer.extract_symbols_from_str(path, source);
     let mut ranges = std::collections::HashMap::new();
     let mut hunks = item.hunks.clone();
@@ -121,9 +138,8 @@ fn resolve_symbol_spans(
         )]
     };
     let analyzer = options
-        .analyzer
-        .filter(|a| a.is_supported_path(src_path))
-        .ok_or_else(|| rev_error("symbol operations are unsupported for this file".into()))?;
+        .symbol_analyzer(src_path, "symbol operations are unsupported for this file")
+        .map_err(rev_error)?;
     if item.symbol_ops.len() > crate::MAX_EDITS_PER_CALL {
         return Err(rev_error(format!(
             "at most {} symbol edits per file",

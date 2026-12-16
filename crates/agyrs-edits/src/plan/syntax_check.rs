@@ -18,9 +18,14 @@ const ANALYZER_ISSUE_CAP: usize = 512;
 
 #[derive(Debug, Clone)]
 pub(crate) struct SyntaxWarningEntry {
-    pub(crate) target_key: String,
-    pub(crate) rel_path: String,
-    pub(crate) issue: SyntaxIssue,
+    target_key: String,
+    pub(crate) message: String,
+}
+
+enum PlanSyntax {
+    Skipped,
+    MissingGrammar(&'static str),
+    Checked(Vec<SyntaxIssue>),
 }
 
 pub(crate) struct SyntaxPreflightResult {
@@ -206,59 +211,53 @@ fn suppress_horizon_exposed_issues(
     kept
 }
 
-pub(crate) fn format_issue_line(
-    prefix: &str,
-    rel_path: &str,
-    issue: &SyntaxIssue,
-    sep: &str,
-) -> String {
+fn format_issue_line(rel_path: &str, issue: &SyntaxIssue, sep: &str) -> String {
     if issue.snippet.is_empty() {
         format!(
-            "{prefix}{rel_path}:{}:{} [{}]",
+            "{rel_path}:{}:{} [{}]",
             issue.line, issue.column, issue.kind
         )
     } else {
         format!(
-            "{prefix}{rel_path}:{}:{} [{}]{sep}{}",
+            "{rel_path}:{}:{} [{}]{sep}{}",
             issue.line, issue.column, issue.kind, issue.snippet
         )
     }
 }
 
-fn check_plan_net_new_issues(
-    plan: &PlannedWrite,
-    analyzer: &dyn AstAnalyzer,
-) -> Option<Vec<SyntaxIssue>> {
+fn check_plan_net_new_issues(plan: &PlannedWrite, analyzer: &dyn AstAnalyzer) -> PlanSyntax {
     if plan.is_delete()
         || plan.is_no_op
         || (plan.is_rename() && plan.source.symlink_target().is_some())
     {
-        return None;
+        return PlanSyntax::Skipped;
     }
 
     let target_path = plan.effective_path();
     if !analyzer.is_supported_path(target_path) {
-        return None;
+        return agyrs_core::lang::missing_grammar(analyzer, target_path)
+            .map_or(PlanSyntax::Skipped, PlanSyntax::MissingGrammar);
     }
     let display_path = plan.effective_rel_path();
     let new_text: Cow<'_, str> = if let Some(ref pre) = plan.diff_new_text {
         Cow::Borrowed(pre.as_str())
     } else {
-        let new_decoded = decode_text_buffer_with_gb_fallback(
+        let Ok(new_decoded) = decode_text_buffer_with_gb_fallback(
             &plan.new_bytes,
             display_path,
             RequestedEncoding::Auto,
             true,
-        )
-        .ok()?;
+        ) else {
+            return PlanSyntax::Skipped;
+        };
         Cow::Owned(new_decoded.raw_content)
     };
     let new_report = analyzer.check_syntax(target_path, &new_text);
     if !new_report.supported {
-        return None;
+        return PlanSyntax::Skipped;
     }
     if new_report.issues.is_empty() {
-        return Some(Vec::new());
+        return PlanSyntax::Checked(Vec::new());
     }
 
     let old_text: Option<Cow<'_, str>> = if plan.source.existed() {
@@ -296,7 +295,7 @@ fn check_plan_net_new_issues(
         && !net_new.is_empty()
         && let Some(ref old_src) = old_text
     {
-        Some(suppress_horizon_exposed_issues(
+        PlanSyntax::Checked(suppress_horizon_exposed_issues(
             old_src,
             &new_text,
             &old_issues,
@@ -304,7 +303,7 @@ fn check_plan_net_new_issues(
             unmatched_old,
         ))
     } else {
-        Some(net_new)
+        PlanSyntax::Checked(net_new)
     }
 }
 
@@ -334,7 +333,10 @@ pub(crate) fn run_syntax_preflight(
             .collect()
     };
 
-    let checked = issues_per_plan.iter().flatten().count();
+    let checked = issues_per_plan
+        .iter()
+        .filter(|result| matches!(result, PlanSyntax::Checked(_)))
+        .count();
     let status = if checked == 0 {
         "not_run"
     } else if checked
@@ -351,19 +353,26 @@ pub(crate) fn run_syntax_preflight(
         SyntaxCheckMode::Off => unreachable!(),
         SyntaxCheckMode::Warn => {
             let mut warnings = Vec::new();
-            for (plan, net_new) in plans.iter().zip(issues_per_plan) {
-                let Some(net_new) = net_new else { continue };
-                if net_new.is_empty() {
-                    continue;
-                }
-                let rel_path = plan.effective_rel_path().to_string();
-                let target_key = plan_target_key(plan);
-                for issue in net_new.into_iter().take(MAX_REPORTED_SYNTAX_ISSUES) {
-                    warnings.push(SyntaxWarningEntry {
-                        target_key: target_key.clone(),
-                        rel_path: rel_path.clone(),
-                        issue,
-                    });
+            for (plan, result) in plans.iter().zip(issues_per_plan) {
+                let rel_path = plan.effective_rel_path();
+                match result {
+                    PlanSyntax::MissingGrammar(name) => warnings.push(SyntaxWarningEntry {
+                        target_key: plan_target_key(plan),
+                        message: format!(
+                            "{rel_path}: {}",
+                            agyrs_core::lang::grammar_unavailable(name)
+                        ),
+                    }),
+                    PlanSyntax::Checked(issues) if !issues.is_empty() => {
+                        let target_key = plan_target_key(plan);
+                        for issue in issues.iter().take(MAX_REPORTED_SYNTAX_ISSUES) {
+                            warnings.push(SyntaxWarningEntry {
+                                target_key: target_key.clone(),
+                                message: format_issue_line(rel_path, issue, ": "),
+                            });
+                        }
+                    }
+                    _ => {}
                 }
             }
             SyntaxPreflightResult {
@@ -382,28 +391,31 @@ pub(crate) fn run_syntax_preflight(
             let mut errors = Vec::new();
             let mut dropped_vacator_keys: HashMap<String, String> = HashMap::new();
 
-            for (plan, net_new) in plans.into_iter().zip(issues_per_plan) {
-                if plan.has_ast && !plan.is_no_op && net_new.is_none() {
-                    errors.push(format!(
-                        "{}: AST rewrite requires an available syntax check",
-                        plan.effective_rel_path()
-                    ));
-                    continue;
-                }
-                let net_new = net_new.unwrap_or_default();
-                if net_new.is_empty() {
-                    valid_plans.push(plan);
-                    continue;
-                }
+            for (plan, result) in plans.into_iter().zip(issues_per_plan) {
                 let rel_path = plan.effective_rel_path();
-                for issue in net_new.iter().take(MAX_REPORTED_SYNTAX_ISSUES) {
-                    errors.push(format_issue_line("", rel_path, issue, " "));
-                }
-                if net_new.len() > MAX_REPORTED_SYNTAX_ISSUES {
-                    errors.push(format!(
-                        "{rel_path}: ... (+{} more syntax issue(s))",
-                        net_new.len() - MAX_REPORTED_SYNTAX_ISSUES
-                    ));
+                match result {
+                    PlanSyntax::MissingGrammar(name) => errors.push(format!(
+                        "{rel_path}: {}",
+                        agyrs_core::lang::grammar_unavailable(name)
+                    )),
+                    PlanSyntax::Skipped if plan.has_ast && !plan.is_no_op => errors.push(format!(
+                        "{rel_path}: AST rewrite requires an available syntax check"
+                    )),
+                    PlanSyntax::Checked(issues) if !issues.is_empty() => {
+                        for issue in issues.iter().take(MAX_REPORTED_SYNTAX_ISSUES) {
+                            errors.push(format_issue_line(rel_path, issue, " "));
+                        }
+                        if issues.len() > MAX_REPORTED_SYNTAX_ISSUES {
+                            errors.push(format!(
+                                "{rel_path}: ... (+{} more syntax issue(s))",
+                                issues.len() - MAX_REPORTED_SYNTAX_ISSUES
+                            ));
+                        }
+                    }
+                    _ => {
+                        valid_plans.push(plan);
+                        continue;
+                    }
                 }
                 if best_effort && matches!(plan.op, PlanOp::MoveRename(_)) {
                     insert_dropped_vacator_keys(

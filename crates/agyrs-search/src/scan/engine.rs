@@ -343,17 +343,18 @@ pub(crate) fn scan_decoded_content(
         return FileScanOutcome::NoMatch;
     }
 
-    if ctx.ast_filter.is_some()
-        && let Some(name) = agyrs_core::lang::missing_grammar(ctx.ast_analyzer, &target.abs)
-    {
-        return FileScanOutcome::MissingGrammar(name);
-    }
-    let effective_output_mode = if ctx.probe_files_only {
+    // A missing parser matters only if the lexical query hits this file.
+    // Probe for one hit, as a warm trigram index may skip it entirely.
+    let missing = ctx
+        .ast_filter
+        .and_then(|_| agyrs_core::lang::missing_grammar(ctx.ast_analyzer, &target.abs));
+    let probe = ctx.probe_files_only || missing.is_some();
+    let effective_output_mode = if probe {
         OutputMode::FilesWithMatches
     } else {
         ctx.query.output_mode
     };
-    let effective_collect_lines = !ctx.probe_files_only && ctx.collect_lines;
+    let effective_collect_lines = !probe && ctx.collect_lines;
     let source_revision = || {
         let compute = || {
             #[cfg(test)]
@@ -367,7 +368,7 @@ pub(crate) fn scan_decoded_content(
     };
     let definition_scan = || {
         ctx.ast_filter
-            .filter(|_| ctx.query.definition_body)
+            .filter(|_| !probe && ctx.query.definition_body)
             .map(|filter| {
                 DefinitionScan::new(
                     target,
@@ -479,6 +480,10 @@ pub(crate) fn scan_decoded_content(
             (ml.lines, ml.count, ml.file_truncated)
         }
     };
+
+    if let Some(name) = missing {
+        return FileScanOutcome::MissingGrammar(name);
+    }
 
     if !ctx.probe_files_only
         && (ctx.ast_filter.is_some() || ctx.query.enclosing)

@@ -1,7 +1,7 @@
 //! Result summary, error bullet packing, best-effort partial output, and write-failure formatting.
 
 use crate::commit::{CommitWriteError, RollbackFailure};
-use crate::plan::syntax_check::{SyntaxWarningEntry, format_issue_line};
+use crate::plan::syntax_check::SyntaxWarningEntry;
 use crate::types::{EditEffects, PlanOp, PlannedWrite};
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{CorruptedItem, format_corrupted_array_error};
@@ -628,7 +628,7 @@ pub(crate) fn format_syntax_warnings_section(
     let heading = format!("\n\nSyntax warnings ({} issue(s)):", warnings.len());
     let bullets: Vec<String> = warnings
         .iter()
-        .map(|w| format_issue_line("- ", &w.rel_path, &w.issue, ": "))
+        .map(|w| format!("- {}", w.message))
         .collect();
     format_warning_bullets_section(&heading, &bullets, "syntax warning(s)", max_bytes)
 }

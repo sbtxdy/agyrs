@@ -651,7 +651,8 @@ pub(super) fn compile(language: &str, pattern: &str) -> Result<Box<dyn Structura
         if cfg!(feature = "full") {
             error
         } else {
-            "unsupported AST language in slim build; use rs, js, ts, tsx, py, go, c, cpp, ps1, java or bash (c-sharp, php and ruby grammars omitted)".into()
+            "unsupported AST language; use rs, js, ts, tsx, py, go, c, cpp, ps1, java or bash"
+                .into()
         }
     })?;
     if let Some(name) = language.optional_grammar()

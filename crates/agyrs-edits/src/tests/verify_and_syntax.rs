@@ -705,6 +705,42 @@ async fn sig_impact_handles_single_quoted_strings_python_comments_and_rust_lifet
 }
 
 #[tokio::test]
+async fn missing_grammar_rejects_dependent_renames_even_with_best_effort() {
+    let dir = TestDir::new("grammar-rename");
+    let original = dir.path().join("original.txt");
+    fs::write(&original, "class Api {}\n").unwrap();
+    for best_effort in [false, true] {
+        let out = run_with_syntax(
+            json!({"syntax_check":"strict", "best_effort":best_effort, "edits":[
+                {"path":"original.txt", "rename_to":"Api.cs"},
+                {"path":"original.txt/nested.rs", "create":"fn nested() {}"},
+                {"path":"safe.rs", "create":"fn safe() {}"}
+            ]}),
+            &dir,
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            out.is_error && out.text.contains("Api.cs: Tree-sitter grammar 'c-sharp'"),
+            "{}",
+            out.text
+        );
+        assert_eq!(fs::read_to_string(&original).unwrap(), "class Api {}\n");
+        assert!(!dir.path().join("Api.cs").exists());
+        assert!(!original.join("nested.rs").exists());
+        assert_eq!(dir.path().join("safe.rs").exists(), best_effort);
+        if best_effort {
+            assert!(
+                out.text
+                    .contains("vacating rename 'original.txt' failed syntax check"),
+                "{}",
+                out.text
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn best_effort_strict_syntax_drops_descendant_create_of_failed_rename() {
     let dir = TestDir::new("best-effort-failed-rename-descendant");
     let mod_file = dir.path().join("mod_file.rs");

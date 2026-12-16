@@ -72,6 +72,46 @@ async fn grammar_profile_preserves_text_and_marks_incomplete_ast_results() {
 }
 
 #[tokio::test]
+async fn grammar_profile_only_reports_missing_parsers_for_lexical_hits() {
+    let workspace = TempWorkspace::new("grammar-profile-lexical");
+    workspace.write_file("api.rb", "def unrelated\nend\n");
+    workspace.write_file("lib.rs", "pub fn retained() {}\n");
+    for config in [ToolRuntimeConfig::default(), warm()] {
+        for query in [
+            json!({"type":"text", "pattern":"retained", "definition_body":true}),
+            json!({"type":"regex", "pattern":"retained", "enclosing_role":"def"}),
+            json!({"type":"regex", "pattern":"retained", "definition_body":true, "multiline":true}),
+            json!({"type":"text", "pattern":"retained", "exclude_comments":true, "multiline":true}),
+        ] {
+            let mixed = search(&workspace, json!({"queries":[query]}), config).await;
+            assert!(
+                !mixed.is_error && mixed.text.contains("lib.rs"),
+                "{}",
+                mixed.text
+            );
+            assert!(!mixed.text.contains("unavailable"), "{}", mixed.text);
+            let mut single = query;
+            single["path"] = json!("api.rb");
+            let empty = search(&workspace, json!({"queries":[single]}), config).await;
+            assert!(
+                !empty.is_error && !empty.text.contains("unavailable"),
+                "{}",
+                empty.text
+            );
+            single["pattern"] = json!("unrelated");
+            let hit = search(&workspace, json!({"queries":[single]}), config).await;
+            assert_eq!(hit.is_error, !cfg!(feature = "full"), "{}", hit.text);
+            assert_eq!(
+                hit.text.contains("grammar 'ruby'"),
+                !cfg!(feature = "full"),
+                "{}",
+                hit.text
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn symbol_prefers_implementation_but_preserves_exact_test_lookups() {
     let workspace = TempWorkspace::new("symbol-implementation");
     workspace.write_file("src/a/tests.rs", "fn log_read_paging() {}\n");
