@@ -269,8 +269,11 @@ impl Context {
         let Some(view) = View::open(&file, &self.key) else {
             return HashMap::new();
         };
-        let mut entries = view.collect(wanted, budget).unwrap_or_default();
-        if let Some(changed) = crate::workspace::usn::changed_file_ids(root) {
+        let Some(mut entries) = view.collect(wanted, budget) else {
+            return HashMap::new();
+        };
+        // A scoped load may use the interval but cannot consume it for other files.
+        if let Some(changed) = crate::workspace::usn::changed_file_ids(root, wanted.is_none()) {
             entries.retain(|_, entry| !changed.contains(&entry.stamp.0[1]));
         }
         entries

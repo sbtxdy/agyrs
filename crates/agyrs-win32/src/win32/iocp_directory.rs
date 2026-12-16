@@ -265,7 +265,7 @@ pub(super) struct DirectorySlot {
 }
 
 impl DirectorySlot {
-    fn issue_read(&mut self) -> io::Result<()> {
+    fn issue_read(&mut self) -> Result<(), u32> {
         let (overlapped, buffer, capacity) = self.read.begin_read();
         // SAFETY: The IOCP-bound directory and DWORD-aligned pinned storage are live until
         // the matching completion. A null completion routine selects IOCP delivery.
@@ -286,7 +286,7 @@ impl DirectorySlot {
             let code = last_error_code();
             if code != ERROR_IO_PENDING {
                 self.read.complete(overlapped);
-                return Err(win32_error(code));
+                return Err(code);
             }
         }
         Ok(())
@@ -336,11 +336,20 @@ impl DirectorySlot {
         ok != 0 && info.DeletePending
     }
 
+    // Deletion can fail either the outstanding read or the next read after a
+    // queued child change. Access denial alone does not prove root removal.
+    fn terminal_event(&self, code: u32) -> DirectoryEvent {
+        if code == ERROR_ACCESS_DENIED && self.delete_pending() {
+            DirectoryEvent::RootRemoved
+        } else {
+            DirectoryEvent::Interrupted
+        }
+    }
+
     fn event(&self, error: Option<u32>, bytes: u32) -> DirectoryEvent {
         match error {
-            Some(ERROR_ACCESS_DENIED) if self.delete_pending() => DirectoryEvent::RootRemoved,
             Some(ERROR_NOTIFY_ENUM_DIR) => DirectoryEvent::Rescan,
-            Some(_) => DirectoryEvent::Interrupted,
+            Some(code) => self.terminal_event(code),
             None if bytes == 0 => DirectoryEvent::Rescan,
             None if bytes > PIPE_BUFFER_BYTES => DirectoryEvent::Interrupted,
             None => {
@@ -362,7 +371,7 @@ pub(super) fn arm(
         return;
     }
     let slot = slots.entry(key).or_insert(slot);
-    let result = slot.issue_read();
+    let result = slot.issue_read().map_err(win32_error);
     if result.is_err() {
         slots.remove(&key);
     }
@@ -388,12 +397,12 @@ pub(super) fn complete(
     }
     let mut event = slot.event(error, bytes);
     if matches!(event, DirectoryEvent::Changes(_) | DirectoryEvent::Rescan) {
-        if slot.issue_read().is_ok() {
+        let Err(code) = slot.issue_read() else {
             // Re-arm before the callback. A panic still leaves the read in the worker's map.
             slot.emit(event);
             return;
-        }
-        event = DirectoryEvent::Interrupted;
+        };
+        event = slot.terminal_event(code);
     }
     if let Some(slot) = slots.remove(&key) {
         slot.emit(event);

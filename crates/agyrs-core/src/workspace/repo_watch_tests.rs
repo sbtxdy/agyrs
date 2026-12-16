@@ -104,6 +104,34 @@ fn resident_watch_observes_writes_atomic_rename_and_idle_gap() {
 }
 
 #[test]
+fn native_deletion_of_populated_root_retires_the_cached_repo() {
+    let root = Fixture::new();
+    if let Err(error) = register_directory_watch(&root.0, |_| {}) {
+        assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
+        return;
+    }
+    let file = root.0.join("main.rs");
+    fs::write(&file, "old").expect("seed");
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo_at_root(root.0.clone());
+    assert!(repo.start_native_watcher());
+    repo.full_catalog_sync(true, true);
+    fs::remove_file(file).expect("remove child");
+    fs::remove_dir(root.0.join(".git")).expect("remove marker");
+    fs::remove_dir(&root.0).expect("remove root");
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !repo.is_root_removed() {
+        assert!(Instant::now() < deadline, "missing native root removal");
+        std::thread::yield_now();
+    }
+    let next = engine.get_or_create_repo_at_root(root.0.clone());
+    assert!(!Arc::ptr_eq(&repo, &next));
+    assert!(!repo.read_state().watcher_active);
+    assert!(repo.watcher.lock().is_none());
+}
+
+#[test]
 fn notify_loss_also_requires_fresh_fingerprints() {
     let root = Path::new(r"C:project");
     for result in [

@@ -212,6 +212,43 @@ fn test_slot(
 }
 
 #[test]
+fn ntfs_root_deletion_while_child_completion_is_queued_is_terminal() {
+    let Some(dir) = TestDir::ntfs() else { return };
+    let child = dir.0.join("child.rs");
+    fs::write(&child, "first").expect("seed");
+    let reactor = IocpReactor::new().expect("isolated port");
+    let (key, slot, rx) = test_slot(&reactor, &dir);
+    assert_eq!(
+        slot.event(Some(ERROR_ACCESS_DENIED), 0),
+        DirectoryEvent::Interrupted
+    );
+    let (ready, armed) = mpsc::channel();
+    let mut slots = HashMap::new();
+    arm(&mut slots, key, slot, ready);
+    armed.recv_timeout(WAIT).expect("ack").expect("arm");
+
+    // Delay dispatch so the first read completes for the child, then the root
+    // is deleted before the worker can arm its next read.
+    fs::remove_file(child).expect("delete child");
+    let packet = dequeue(&reactor, 3000).expect("child packet");
+    assert_eq!(packet.error, None);
+    assert!(packet.bytes > 0);
+    fs::remove_dir(&dir.0).expect("delete watched root");
+    complete(&mut slots, key, packet.ov_ptr, packet.error, packet.bytes);
+    if slots.contains_key(&key) {
+        // Some systems report deletion asynchronously on the second read.
+        assert!(matches!(
+            rx.recv_timeout(WAIT),
+            Ok(DirectoryEvent::Changes(_))
+        ));
+        let packet = dequeue(&reactor, 3000).expect("root packet");
+        complete(&mut slots, key, packet.ov_ptr, packet.error, packet.bytes);
+    }
+    assert_eq!(rx.recv_timeout(WAIT), Ok(DirectoryEvent::RootRemoved));
+    assert!(slots.is_empty());
+}
+
+#[test]
 fn ntfs_failed_worker_drains_directory_and_pipe_without_mixing_counts() {
     use super::super::{tests::test_pipe, worker};
     let Some(dir) = TestDir::ntfs() else { return };

@@ -16,6 +16,15 @@ pub(super) fn walk(
     in_git_repo: bool,
     overrides: &Arc<RootIgnore>,
 ) -> Option<WalkedCatalog> {
+    walk_with_limit(root, in_git_repo, overrides, MAX_INDEXED_FILES)
+}
+
+fn walk_with_limit(
+    root: &Path,
+    in_git_repo: bool,
+    overrides: &Arc<RootIgnore>,
+    file_limit: usize,
+) -> Option<WalkedCatalog> {
     // IncrementalIgnore's Windows hidden check would stat each file. Use the same
     // precedence with the FILE_ATTRIBUTE_HIDDEN bit from the directory record.
     let mut builder =
@@ -64,7 +73,7 @@ pub(super) fn walk(
                     mtime_ns,
                 });
             } else if !is_agy_transient_file(&name) {
-                if files.len() >= MAX_INDEXED_FILES {
+                if files.len() >= file_limit {
                     truncated = true;
                     return Ok(false);
                 }
@@ -85,6 +94,12 @@ pub(super) fn walk(
             dirs[i].mtime_ns = FileFingerprint::from_metadata(&metadata).mtime_ns;
         }
         if truncated {
+            // Pending siblings will not get a visit. Probe each directory
+            // itself, as the parent entry can contain an older timestamp.
+            for (_, index) in pending {
+                let dir = &mut dirs[index?];
+                dir.mtime_ns = directory_mtime(&dir.abs_path)?;
+            }
             break;
         }
     }
@@ -106,6 +121,31 @@ pub(super) fn walk(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn truncated_scan_keeps_directory_stamps_for_unvisited_siblings() {
+        let root = std::env::temp_dir().join(format!(
+            "agyrs-scan-limit-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        // Whichever sibling is visited first reaches the file limit.
+        for dir in ["one", "two"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            for file in ["a.rs", "b.rs"] {
+                fs::write(root.join(dir).join(file), "").unwrap();
+            }
+        }
+        let overrides = Arc::new(RootIgnore::directory_overrides(&root));
+        let catalog = walk_with_limit(&root, false, &overrides, 1).expect("truncated traversal");
+        assert!(catalog.truncated);
+        assert_eq!(catalog.files.len(), 1);
+        assert_eq!(catalog.dirs.len(), 2);
+        for dir in catalog.dirs {
+            assert_eq!(Some(dir.mtime_ns), directory_mtime(&dir.abs_path));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn native_scan_matches_ignored_hidden_negated_and_nested_catalogs() {
