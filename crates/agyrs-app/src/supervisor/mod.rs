@@ -8,6 +8,7 @@ mod proxy;
 pub mod reload_cli;
 mod reload_flow;
 mod reload_requests;
+mod tool_contract;
 mod traffic;
 pub mod worker;
 
