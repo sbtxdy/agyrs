@@ -27,7 +27,20 @@ const DEFAULT_SERVER_RELOAD_TIMEOUT_MS: u64 = 22_000;
 pub(super) const MIN_RELOAD_TIMEOUT_MS: u64 = 200;
 pub(super) const MAX_RELOAD_TIMEOUT_MS: u64 = 60_000;
 pub(super) const PIPE_CONNECT_BUDGET_MS: u64 = 300;
-pub(super) const RELOAD_USAGE: &str = "Usage: agyrs reload [--plugin-dir DIR] [--codex-version VERSION] [--expected-sha256 HEX] [--force] [--status] [--timeout-ms N] [--json]";
+pub(super) const RELOAD_USAGE: &str = "\
+Usage: agyrs reload [--plugin-dir DIR] [--timeout-ms N] [--json] [--status]
+       agyrs reload [--plugin-dir DIR] [--timeout-ms N] [--json] [--force] [--expected-sha256 HEX]
+       agyrs reload [--plugin-dir DIR] [--timeout-ms N] [--json] [--force] --codex-version VERSION --expected-sha256 HEX
+
+Only sessions started with --hot-reload or AGYRS_HOT_RELOAD=1 can reload.
+  --status             Read state only. Incompatible with --force, --codex-version and --expected-sha256.
+  --plugin-dir DIR     Select the original supervisor directory or the active worker directory.
+  --codex-version VER  Switch managed Codex workers to X.Y.Z-local.REVISION.h<12 hex digits>.
+                       Defaults to all versions in the current agyrs-local/agyrs cache.
+  --expected-sha256 HEX  Require 64 hex digits. Mandatory for --codex-version.
+  --force              Reload even if the requested SHA matches the active worker.
+  --timeout-ms N       Wait 200 to 60000 ms per supervisor (default 20000).
+  --json               Emit per-supervisor results and counts.";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SupervisorDiscoveryRecord {
@@ -35,6 +48,7 @@ pub struct SupervisorDiscoveryRecord {
     pub pid: u32,
     pub endpoint: String,
     pub token: String,
+    /// Original supervisor image, retained when the worker changes packages.
     pub exe_path: String,
     #[serde(default)]
     pub plugin_root: Option<String>,
@@ -173,6 +187,8 @@ pub struct StatusOutcome {
     pub worker_pid: u32,
     pub worker_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub active_jobs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub running_foreground: Option<u64>,
@@ -269,11 +285,20 @@ impl SupervisorControl {
         })
     }
 
-    pub async fn update_worker(&self, worker_pid: u32, worker_sha256: Option<String>) {
+    pub async fn update_worker(
+        &self,
+        worker_pid: u32,
+        worker_sha256: Option<String>,
+        codex_root: Option<&Path>,
+    ) {
+        let root = codex_root.map(|p| canonicalize_best_effort(p).to_string_lossy().into_owned());
         let snapshot = {
             let mut guard = self.record.lock();
             guard.worker_pid = worker_pid;
             guard.worker_sha256 = worker_sha256;
+            if root.is_some() {
+                guard.plugin_root = root;
+            }
             guard.clone()
         };
         if let Err(err) = write_discovery_atomic(&self.discovery_path, &snapshot).await {

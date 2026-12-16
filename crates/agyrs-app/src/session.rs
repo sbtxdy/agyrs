@@ -320,6 +320,7 @@ impl McpHandler for UnifiedSession {
             "checkpoint_sessions": self.code.sessions().snapshot(),
             "pid": std::process::id(),
             "build_git_sha": agyrs_mcp::build_git_sha(),
+            "tree_sitter": agyrs_mcp::tools::tree_sitter_manifest(),
         }))
     }
 

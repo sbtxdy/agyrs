@@ -218,7 +218,8 @@ fn scripted_worker(tools: Vec<Value>, active_jobs: Arc<AtomicU64>, mode: &'stati
                             "running_foreground": 0,
                             "has_checkpoints": mode == "has_checkpoints",
                             "pid": pid,
-                            "build_git_sha": "testsha"
+                            "build_git_sha": "testsha",
+                            "tree_sitter": {"profile": if mode == "slim" { "slim" } else { "full" }}
                         }
                     }),
                     "ping" => json!({
@@ -1665,6 +1666,18 @@ async fn concurrent_reload_during_swap_verifies_expected_sha256_and_chains() {
         .await
         .unwrap();
 
+    // An unqualified force already observes W1 -> W2. Only the caller
+    // requiring a different SHA should wait for a second replacement.
+    let (reply, forced) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply,
+        }))
+        .await
+        .unwrap();
+
     // While Swapping to sha_v2 is in flight, a second reload arrives demanding sha_v3.
     let (tx2, rx2) = oneshot::channel();
     host.commands
@@ -1687,6 +1700,12 @@ async fn concurrent_reload_during_swap_verifies_expected_sha256_and_chains() {
     let out1 = timeout(Duration::from_secs(3), rx1).await.unwrap().unwrap();
     assert!(out1.ok);
     assert_eq!(out1.new_worker_pid, Some(812));
+    let forced = timeout(Duration::from_secs(3), forced)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(forced.ok);
+    assert_eq!(forced.new_worker_pid, Some(812));
 
     let out2 = timeout(Duration::from_secs(3), rx2).await.unwrap().unwrap();
     assert!(out2.ok);

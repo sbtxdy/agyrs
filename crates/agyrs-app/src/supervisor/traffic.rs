@@ -137,7 +137,11 @@ impl ProxyCtx {
             self.active.sha256 = Some(digest);
             if let Some(control) = &self.control {
                 control
-                    .update_worker(self.active.pid, self.active.sha256.clone())
+                    .update_worker(
+                        self.active.pid,
+                        self.active.sha256.clone(),
+                        self.spawner.codex_root(),
+                    )
                     .await;
             }
         } else if self.active.sha256.as_deref() == Some(digest.as_str()) {

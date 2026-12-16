@@ -16,11 +16,17 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+pub(super) struct CodexTarget {
+    pub(super) version: String,
+    pub(super) spawner: Arc<dyn WorkerSpawner>,
+    pub(super) handoff: super::protocol::CodexHandoff,
+}
+
 pub(super) struct ReloadPlan {
     pub(super) started_at: Instant,
     pub(super) expected_sha256: Option<String>,
     pub(super) waiters: Vec<ReloadRequest>,
-    pub(super) codex_target: Option<Arc<dyn WorkerSpawner>>,
+    pub(super) codex_target: Option<CodexTarget>,
 }
 
 impl ReloadPlan {
@@ -181,6 +187,7 @@ pub(super) struct ProxyCtx {
     pub(super) state: ProxyState,
     pub(super) swap_in_flight: Option<SwapInFlight>,
     pub(super) followup_reloads: Vec<ReloadRequest>,
+    pub(super) pending_versions: VecDeque<(CodexTarget, ReloadRequest)>,
     pub(super) active_exited_during_swap: bool,
     pub(super) ipc_pause_requested: bool,
     pub(super) teardown_tasks: JoinSet<()>,
@@ -320,7 +327,11 @@ impl ProxyCtx {
     }
 
     pub(super) async fn defer_reload_at_eof(&mut self) -> io::Result<()> {
-        for request in self.followup_reloads.drain(..) {
+        for request in self
+            .followup_reloads
+            .drain(..)
+            .chain(self.pending_versions.drain(..).map(|(_, req)| req))
+        {
             request.complete(
                 ReloadOutcome::deferred(
                     self.active.pid,
@@ -440,6 +451,8 @@ impl ProxyCtx {
                 ),
             );
         }
+        self.followup_reloads
+            .extend(self.pending_versions.drain(..).map(|(_, req)| req));
         self.fail_followup_reloads(self.active.pid, 0, "supervisor shutting down");
         drop(self.host_writer);
         self.active.retire(&mut self.teardown_tasks);
@@ -521,6 +534,7 @@ mod tests {
             state: ProxyState::Running,
             swap_in_flight: None,
             followup_reloads: Vec::new(),
+            pending_versions: VecDeque::new(),
             active_exited_during_swap: false,
             ipc_pause_requested: false,
             teardown_tasks: JoinSet::new(),
@@ -662,6 +676,7 @@ mod tests {
             },
             swap_in_flight: None,
             followup_reloads: Vec::new(),
+            pending_versions: VecDeque::new(),
             active_exited_during_swap: false,
             ipc_pause_requested: false,
             teardown_tasks: JoinSet::new(),

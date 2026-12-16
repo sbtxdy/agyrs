@@ -165,8 +165,12 @@ impl ProxyCtx {
         self.last_has_checkpoints = false;
         self.state = ProxyState::Running;
         if let Some(ref ctrl) = self.control {
-            ctrl.update_worker(self.active.pid, self.active.sha256.clone())
-                .await;
+            ctrl.update_worker(
+                self.active.pid,
+                self.active.sha256.clone(),
+                self.spawner.codex_root(),
+            )
+            .await;
         }
 
         if self.bootstrap.init_request.is_some()
@@ -237,7 +241,10 @@ impl ProxyCtx {
     }
 
     fn spawn_swap_task(&mut self, plan: ReloadPlan, mut recovery: Option<RecoveryBudget>) {
-        let spawner = Arc::clone(plan.codex_target.as_ref().unwrap_or(&self.spawner));
+        let (spawner, codex) = match &plan.codex_target {
+            Some(target) => (Arc::clone(&target.spawner), Some(target.handoff.clone())),
+            None => (Arc::clone(&self.spawner), None),
+        };
         let init = self.bootstrap.init_request.clone();
         let initialized_sent = self.bootstrap.initialized_sent;
         let restore_roots = self.cached_restore_roots();
@@ -249,6 +256,7 @@ impl ProxyCtx {
         let handshake = move || {
             handshake_and_probe_worker(
                 Arc::clone(&spawner),
+                codex.clone(),
                 init.clone(),
                 initialized_sent,
                 restore_roots.clone(),
@@ -310,7 +318,7 @@ impl ProxyCtx {
     }
 
     async fn complete_drain_probe(&mut self, outcome: Result<Value, Value>) -> io::Result<()> {
-        let ProxyState::ProbingDrain { plan, .. } =
+        let ProxyState::ProbingDrain { mut plan, .. } =
             std::mem::replace(&mut self.state, ProxyState::Running)
         else {
             return Ok(());
@@ -320,6 +328,21 @@ impl ProxyCtx {
             .ok()
             .and_then(|val| val.get("ipc_paused"))
             .and_then(Value::as_bool);
+        if let Some(target) = &mut plan.codex_target {
+            let Some(manifest) = outcome
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("tree_sitter"))
+                .filter(|m| m.get("profile").and_then(Value::as_str).is_some())
+            else {
+                self.fail_reload(
+                    plan,
+                    "active Codex worker did not report its Tree-sitter grammars",
+                );
+                return self.resume_active().await;
+            };
+            target.handoff.tree_sitter = manifest.clone();
+        }
         let status = outcome.and_then(|val| self.record_drain_status(&val));
         let (jobs, foreground, in_flight, has_checkpoints) = match status {
             Ok(status) => status,
@@ -418,7 +441,7 @@ impl ProxyCtx {
             return self.resume_active().await;
         }
         if let Some(target) = swap.plan.codex_target.as_ref() {
-            self.spawner = Arc::clone(target);
+            self.spawner = Arc::clone(&target.spawner);
         }
         self.attach_worker(swapped.worker);
         if let Some(budget) = recovery {

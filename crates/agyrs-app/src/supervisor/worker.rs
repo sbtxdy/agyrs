@@ -95,7 +95,18 @@ pub struct WorkerIo {
 pub trait WorkerSpawner: Send + Sync {
     fn spawn_worker(&self) -> Pin<Box<dyn Future<Output = io::Result<WorkerIo>> + Send + '_>>;
 
+    fn spawn_candidate(
+        &self,
+        _expected: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<WorkerIo>> + Send + '_>> {
+        self.spawn_worker()
+    }
+
     fn codex_version(&self) -> Option<&str> {
+        None
+    }
+
+    fn codex_root(&self) -> Option<&Path> {
         None
     }
 
@@ -122,20 +133,24 @@ pub trait WorkerSpawner: Send + Sync {
     }
 }
 
-/// A successful Codex handoff replaces the whole spawner, including its launch path.
+/// The persistent spawner carries a package path. A SHA belongs to one launch only.
 #[derive(Debug, Clone)]
 pub struct ProcessWorkerSpawner {
     target_exe: PathBuf,
     worker_args: Vec<String>,
     codex_cache: Option<PathBuf>,
-    managed_sha: Option<String>,
 }
 
 impl ProcessWorkerSpawner {
     pub fn new(target_exe: PathBuf, worker_args: Vec<String>) -> Self {
+        let codex_cache = super::codex::managed_cache(&target_exe);
+        let target_exe = if codex_cache.is_some() {
+            agyrs_core::paths::canonicalize_best_effort(&target_exe)
+        } else {
+            target_exe
+        };
         Self {
-            codex_cache: super::codex::managed_cache(&target_exe),
-            managed_sha: None,
+            codex_cache,
             target_exe,
             worker_args,
         }
@@ -156,8 +171,12 @@ impl ProcessWorkerSpawner {
 
 impl WorkerSpawner for ProcessWorkerSpawner {
     fn codex_version(&self) -> Option<&str> {
+        self.codex_root()?.file_name()?.to_str()
+    }
+
+    fn codex_root(&self) -> Option<&Path> {
         self.codex_cache.as_ref()?;
-        self.target_exe.ancestors().nth(2)?.file_name()?.to_str()
+        self.target_exe.ancestors().nth(2)
     }
 
     fn codex_target(&self, version: &str, sha: &str) -> Result<Arc<dyn WorkerSpawner>, String> {
@@ -168,12 +187,18 @@ impl WorkerSpawner for ProcessWorkerSpawner {
             .ok_or("not a managed Codex supervisor")?;
         Ok(Arc::new(Self {
             target_exe: cache.join(version).join("bin/agyrs.exe"),
-            managed_sha: Some(sha.to_owned()),
             ..self.clone()
         }))
     }
 
     fn spawn_worker(&self) -> Pin<Box<dyn Future<Output = io::Result<WorkerIo>> + Send + '_>> {
+        self.spawn_candidate(None)
+    }
+
+    fn spawn_candidate(
+        &self,
+        expected: Option<String>,
+    ) -> Pin<Box<dyn Future<Output = io::Result<WorkerIo>> + Send + '_>> {
         Box::pin(async move {
             let mut cmd = tokio::process::Command::new(&self.target_exe);
             cmd.args(&self.worker_args)
@@ -183,22 +208,17 @@ impl WorkerSpawner for ProcessWorkerSpawner {
                 .stderr(Stdio::inherit())
                 .kill_on_drop(true)
                 .creation_flags(CREATE_NO_WINDOW);
+            agyrs_mcp::ipc::broker::configure_worker(&mut cmd);
 
             // Keep the verified image and all its package directories stable through CreateProcess.
-            let _pins = if let Some(sha) = self.managed_sha.clone() {
-                let cache = self
-                    .codex_cache
-                    .clone()
-                    .ok_or_else(|| io::Error::other("missing Codex cache"))?;
+            let (_pins, sha256) = if let Some(cache) = self.codex_cache.clone() {
                 let exe = self.target_exe.clone();
-                Some(
-                    tokio::task::spawn_blocking(move || {
-                        super::codex::pin_image(&cache, &exe, &sha)
-                    })
-                    .await??,
-                )
+                tokio::task::spawn_blocking(move || super::codex::pin_image(&cache, &exe, expected))
+                    .await??
+            } else if expected.is_some() {
+                return Err(io::Error::other("missing Codex cache"));
             } else {
-                None
+                (Vec::new(), None)
             };
             let before = self.disk_stamp();
             let mut child = cmd.spawn()?;
@@ -236,7 +256,7 @@ impl WorkerSpawner for ProcessWorkerSpawner {
                 stdout: Box::pin(BufReader::new(child_stdout)),
                 pid,
                 ipc_starts_paused: self.worker_args.iter().any(|arg| arg == "--ipc"),
-                sha256: None,
+                sha256,
                 file_stamp,
                 shutdown,
             })

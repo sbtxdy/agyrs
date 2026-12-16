@@ -285,12 +285,15 @@ async fn codex_reload_checks_package_and_sha_then_switches_the_live_worker() {
     let ipc = sandbox.join("localappdata/agyrs-codex/ipc");
     cmd.env_remove("CODEX_HOME")
         .env_remove("AGYRS_IPC_DIR")
-        .env("USERPROFILE", state.path())
+        .env(
+            "USERPROFILE",
+            state.path().to_string_lossy().to_ascii_uppercase(),
+        )
         .env("AGYRS_HOST_PROFILE", "codex");
     let mut host = IpcHost::spawn(cmd, state, root, &["--hot-reload"]).await;
     let control = |flag: &str| {
         let mut cli = command(&sandbox, root);
-        cli.env("AGYRS_IPC_DIR", &ipc)
+        cli.env_remove("AGYRS_IPC_DIR")
             .args(["reload", flag, "--json"]);
         async move {
             let out = timeout(CALL_TIMEOUT, cli.output()).await.unwrap().unwrap();
@@ -354,6 +357,25 @@ async fn codex_reload_checks_package_and_sha_then_switches_the_live_worker() {
     assert_ne!(&changed["new_worker_pid"], original);
     assert_eq!(changed["active_sha"], sha);
     assert_eq!(changed["pid"], host.child.id().unwrap());
+    // Both the active package's CLI and an explicit active --plugin-dir
+    // discover the original supervisor without an IPC directory override.
+    for packaged_cli in [false, true] {
+        let mut cli = if packaged_cli {
+            package_command(&image(second), &sandbox, root)
+        } else {
+            command(&sandbox, root)
+        };
+        cli.env_remove("AGYRS_IPC_DIR")
+            .args(["reload", "--status", "--json"]);
+        if !packaged_cli {
+            cli.arg("--plugin-dir").arg(cache.join(second));
+        }
+        let out = timeout(CALL_TIMEOUT, cli.output()).await.unwrap().unwrap();
+        assert!(out.status.success(), "{}", stderr_str(&out));
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(reply["worker_pid"], changed["new_worker_pid"], "{reply}");
+        assert_eq!(reply["codex_version"], second, "{reply}");
+    }
     let repeated = switch(&sha, false).await;
     assert_eq!(repeated["status"], "unchanged", "{repeated}");
     assert_eq!(repeated["new_worker_pid"], changed["new_worker_pid"]);
@@ -367,7 +389,25 @@ async fn codex_reload_checks_package_and_sha_then_switches_the_live_worker() {
         cache.join(first).join("bin/agyrs.exe.old.test"),
     )
     .unwrap();
+    // A valid PE overlay changes the digest without changing executable behavior.
+    fs::rename(
+        image(second),
+        cache.join(second).join("bin/agyrs.exe.old.test"),
+    )
+    .unwrap();
+    fs::copy(super::BIN, image(second)).unwrap();
+    std::io::Write::write_all(
+        &mut fs::OpenOptions::new()
+            .append(true)
+            .open(image(second))
+            .unwrap(),
+        b"same-version rebuild",
+    )
+    .unwrap();
+    let replacement = agyrs_core::rev::sha256_file(&image(second)).unwrap();
+    assert_ne!(sha, replacement);
     let reloaded = control("--force").await;
+    assert_eq!(reloaded["active_sha"], replacement, "{reloaded}");
     assert_eq!(reloaded["status"], "reloaded", "{reloaded}");
     assert_eq!(reloaded["old_worker_pid"], changed["new_worker_pid"]);
     host.shutdown().await;

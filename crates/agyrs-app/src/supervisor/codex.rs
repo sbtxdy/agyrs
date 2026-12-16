@@ -3,7 +3,7 @@
 use agyrs_core::limits::{HostKind, HostProfile};
 use agyrs_core::paths::{get_home_dir, is_windows_unc_path, strip_windows_verbatim};
 use agyrs_win32::win32;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -46,6 +46,19 @@ pub(super) fn cache_dir() -> Option<PathBuf> {
         .or_else(|| get_home_dir().map(|home| home.join(".codex")))?;
     let home = strip_windows_verbatim(home);
     (home.is_absolute() && !is_windows_unc_path(&home.to_string_lossy())).then(|| home.join(CACHE))
+}
+
+pub(super) fn in_managed_cache(path: &Path) -> bool {
+    agyrs_core::paths::canonicalize_best_effort(path)
+        .ancestors()
+        .any(|ancestor| ancestor.ends_with(CACHE))
+}
+
+pub(super) fn cli_package_root() -> Option<PathBuf> {
+    let exe = fs::canonicalize(std::env::current_exe().ok()?).ok()?;
+    let root = exe.ancestors().nth(2)?;
+    (valid_version(root.file_name()?.to_str()?) && in_managed_cache(root))
+        .then(|| strip_windows_verbatim(root.to_owned()))
 }
 
 pub(super) fn managed_cache(exe: &Path) -> Option<PathBuf> {
@@ -92,14 +105,8 @@ fn pin_package(cache: &Path, exe: &Path) -> io::Result<Vec<File>> {
     let invalid = || io::Error::other("expected a managed agyrs Codex package");
     let exe = strip_windows_verbatim(exe.to_path_buf());
     let root = exe.ancestors().nth(2).ok_or_else(invalid)?;
-    let version = root
-        .file_name()
-        .and_then(|v| v.to_str())
-        .ok_or_else(invalid)?;
-    if !valid_version(version) || exe != cache.join(version).join(BINARY) {
-        return Err(invalid());
-    }
-    // Pin each directory below the Codex home before opening the next one.
+    // Pin the original path before canonicalizing it. Resolving a junction first
+    // would skip the reparse-point checks on the managed directory chain.
     let mut guards = Vec::new();
     for dir in cache
         .ancestors()
@@ -111,6 +118,16 @@ fn pin_package(cache: &Path, exe: &Path) -> io::Result<Vec<File>> {
         guards.push(pin_directory(dir)?);
     }
     guards.push(pin_directory(root)?);
+    let canonical_root = fs::canonicalize(root)?;
+    let version = canonical_root
+        .file_name()
+        .and_then(|v| v.to_str())
+        .ok_or_else(invalid)?;
+    if !valid_version(version)
+        || canonical_root.parent() != Some(fs::canonicalize(cache)?.as_path())
+    {
+        return Err(invalid());
+    }
     guards.push(pin_directory(&root.join(".codex-plugin"))?);
     let manifest = pin_file(&root.join(".codex-plugin/plugin.json"))?;
     if manifest.metadata()?.len() > 64 * 1024 {
@@ -123,15 +140,28 @@ fn pin_package(cache: &Path, exe: &Path) -> io::Result<Vec<File>> {
     guards.push(manifest);
     guards.push(pin_directory(&root.join("bin"))?);
     guards.push(pin_file(&exe)?);
+    if fs::canonicalize(&exe)? != fs::canonicalize(root.join(BINARY))? {
+        return Err(invalid());
+    }
     Ok(guards)
 }
 
-pub(super) fn pin_image(cache: &Path, exe: &Path, expected: &str) -> io::Result<Vec<File>> {
+pub(super) fn pin_image(
+    cache: &Path,
+    exe: &Path,
+    expected: Option<String>,
+) -> io::Result<(Vec<File>, Option<String>)> {
     let guards = pin_package(cache, exe)?;
-    if !agyrs_core::rev::sha256_file(exe)?.eq_ignore_ascii_case(expected) {
+    let digest = expected
+        .as_ref()
+        .map(|_| agyrs_core::rev::sha256_file(exe))
+        .transpose()?;
+    if let (Some(digest), Some(expected)) = (&digest, &expected)
+        && !digest.eq_ignore_ascii_case(expected)
+    {
         return Err(io::Error::other(
             "Codex package SHA-256 mismatch before launch",
         ));
     }
-    Ok(guards)
+    Ok((guards, digest))
 }

@@ -169,6 +169,7 @@ where
         state: ProxyState::Running,
         swap_in_flight: None,
         followup_reloads: Vec::new(),
+        pending_versions: VecDeque::new(),
         active_exited_during_swap: false,
         ipc_pause_requested: initial_worker.ipc_starts_paused,
         teardown_tasks: JoinSet::new(),
@@ -196,6 +197,9 @@ where
             ctx.recover_unexpected_worker_exit().await?;
         }
         loop {
+            if !input_closed.is_cancelled() {
+                ctx.advance_pending_versions().await?;
+            }
             ctx.pump_host_output();
             let has_swap = ctx.swap_in_flight.is_some();
             if draining && !has_swap && ctx.pending_host_queue.is_empty() {

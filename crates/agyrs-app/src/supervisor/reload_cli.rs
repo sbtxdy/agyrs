@@ -4,6 +4,7 @@ use super::control::{
     DEFAULT_RELOAD_TIMEOUT_MS, MAX_RELOAD_TIMEOUT_MS, MIN_RELOAD_TIMEOUT_MS,
     PIPE_CONNECT_BUDGET_MS, RELOAD_USAGE, SUPERVISOR_DISCOVERY_PREFIX, SupervisorDiscoveryRecord,
 };
+use agyrs_core::limits::{HostKind, HostProfile};
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
 use agyrs_mcp::cli::CliOutcome;
 use agyrs_mcp::detect_plugin_root_from_exe;
@@ -47,13 +48,13 @@ pub(super) fn parse_reload_args(args: &[String]) -> Result<Option<CliOpts>, Stri
         let arg = args[i].as_str();
         let (flag, inline) = agyrs_mcp::cli::split_flag(arg);
         let take = |i: &mut usize| -> Result<String, String> {
-            if let Some(val) = inline {
-                return Ok(val.to_string());
-            }
-            *i += 1;
-            args.get(*i)
-                .cloned()
-                .filter(|s| !s.trim().is_empty())
+            inline
+                .or_else(|| {
+                    *i += 1;
+                    args.get(*i).map(String::as_str)
+                })
+                .filter(|s| !s.trim().is_empty() && !s.starts_with("--"))
+                .map(str::to_owned)
                 .ok_or_else(|| format!("{flag} requires a non-empty value."))
         };
         match flag {
@@ -80,11 +81,19 @@ pub(super) fn parse_reload_args(args: &[String]) -> Result<Option<CliOpts>, Stri
         }
         i += 1;
     }
+    if opts.status_only
+        && (opts.force || opts.codex_version.is_some() || opts.expected_sha256.is_some())
+    {
+        return Err(
+            "--status cannot be used with --force, --codex-version or --expected-sha256".into(),
+        );
+    }
     if let Some(version) = &opts.codex_version {
-        if opts.status_only {
-            return Err("--codex-version cannot be used with --status".into());
-        }
         super::codex::validate(version, opts.expected_sha256.as_deref())?;
+    } else if let Some(sha) = &opts.expected_sha256
+        && (sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err("--expected-sha256 requires 64 hex digits".into());
     }
     Ok(Some(opts))
 }
@@ -92,7 +101,7 @@ pub(super) fn parse_reload_args(args: &[String]) -> Result<Option<CliOpts>, Stri
 fn matches_target_dir(rec: &SupervisorDiscoveryRecord, target_dir: &Path) -> bool {
     let canon_target = canonicalize_best_effort(target_dir);
     if let Some(ref root) = rec.plugin_root
-        && canonicalize_best_effort(Path::new(root)) == canon_target
+        && rel_posix_under(&canon_target, &canonicalize_best_effort(Path::new(root))).is_some()
     {
         return true;
     }
@@ -104,21 +113,37 @@ fn collect_supervisor_records(
     target_dir: Option<&Path>,
     opts: &CliOpts,
 ) -> Vec<(PathBuf, SupervisorDiscoveryRecord)> {
-    let runtime = if opts.codex_version.is_some() {
-        crate::codex_startup::ipc_directory()
-    } else {
-        resolve_ipc_runtime_dir()
+    let scan = |dir: PathBuf| {
+        collect_supervisor_records_in_dir(
+            &dir,
+            target_dir,
+            opts.status_only,
+            now_unix_ms(),
+            is_owned_process_record_alive,
+        )
     };
-    let Some(dir) = runtime else {
-        return Vec::new();
-    };
-    collect_supervisor_records_in_dir(
-        &dir,
-        target_dir,
-        opts.status_only,
-        now_unix_ms(),
-        is_owned_process_record_alive,
-    )
+    let host = HostProfile::environment_override().map(|p| p.kind);
+    if opts.codex_version.is_some()
+        || host == Some(HostKind::Codex)
+        || target_dir.is_some_and(super::codex::in_managed_cache)
+    {
+        return crate::codex_startup::ipc_directory()
+            .map(scan)
+            .unwrap_or_default();
+    }
+    let records = resolve_ipc_runtime_dir().map(scan).unwrap_or_default();
+    // A standalone CLI can lack package and host information. Never send
+    // --force to both hosts or fall through from an explicit IPC directory.
+    if records.is_empty()
+        && target_dir.is_none()
+        && host.is_none()
+        && std::env::var_os(agyrs_mcp::ipc::ENV_IPC_DIR).is_none()
+    {
+        return crate::codex_startup::ipc_directory()
+            .map(scan)
+            .unwrap_or_default();
+    }
+    records
 }
 
 fn collect_supervisor_records_in_dir<F>(
@@ -309,7 +334,10 @@ pub async fn run_reload_cli(args: &[String]) -> CliOutcome {
         };
         Some(dir)
     } else {
-        opts.plugin_dir.clone().or_else(detect_plugin_root_from_exe)
+        opts.plugin_dir
+            .clone()
+            .or_else(super::codex::cli_package_root)
+            .or_else(detect_plugin_root_from_exe)
     };
     let records = collect_supervisor_records(target_dir.as_deref(), &opts);
     let results = request_supervisors(records, &opts).await;
@@ -508,6 +536,30 @@ mod tests {
         assert_eq!(frame["op"], "reload_codex");
         assert_eq!(frame["codex_version"], version);
         assert_eq!(frame["expected_sha256"], sha);
+    }
+
+    #[test]
+    fn status_rejects_every_mutating_selector_and_bad_hashes_are_never_silent() {
+        use super::{RELOAD_USAGE, parse_reload_args};
+        let sha = "a".repeat(64);
+        for raw in [
+            vec!["--force", "--status"],
+            vec!["--status", "--expected-sha256", &sha],
+            vec![
+                "--status",
+                "--codex-version",
+                "5.0.1-local.123.habcdef012345",
+            ],
+            vec!["--plugin-dir="],
+            vec!["--plugin-dir", "--force"],
+            vec!["--expected-sha256", "abcdef"],
+        ] {
+            let args: Vec<_> = raw.into_iter().map(str::to_owned).collect();
+            assert!(parse_reload_args(&args).is_err(), "{args:?}");
+        }
+        assert!(parse_reload_args(&["--status".into(), "--timeout-ms=400".into()]).is_ok());
+        assert!(RELOAD_USAGE.contains("Mandatory for --codex-version"));
+        assert!(RELOAD_USAGE.contains("AGYRS_HOT_RELOAD=1"));
     }
 
     #[tokio::test]

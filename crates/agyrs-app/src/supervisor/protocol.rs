@@ -40,14 +40,21 @@ pub struct SwappedWorker {
     pub tools_digest: Option<ToolsDigest>,
 }
 
-pub async fn handshake_and_probe_worker(
+#[derive(Clone)]
+pub(super) struct CodexHandoff {
+    pub(super) expected_sha256: String,
+    pub(super) tree_sitter: Value,
+}
+
+pub(super) async fn handshake_and_probe_worker(
     spawner: Arc<dyn WorkerSpawner>,
+    codex: Option<CodexHandoff>,
     init: Option<BootstrapInit>,
     initialized_sent: bool,
     restore_roots: Option<RestoreRootsPayload>,
 ) -> Result<SwappedWorker, String> {
     let mut worker = spawner
-        .spawn_worker()
+        .spawn_candidate(codex.as_ref().map(|target| target.expected_sha256.clone()))
         .await
         .map_err(|e| format!("failed to spawn replacement worker: {e}"))?;
 
@@ -102,6 +109,25 @@ pub async fn handshake_and_probe_worker(
                 }
 
                 send_restore_roots(&mut worker.stdin, &mut worker.stdout, restore_roots).await?;
+
+                if let Some(handoff) = &codex {
+                    // Grammar availability is a worker property, even when the
+                    // host has disabled batch_search or all its descriptions.
+                    let probe = json!({
+                        "jsonrpc": "2.0", "id": "__agyrs_sup_grammars",
+                        "method": "agyrs/drainStatus", "params": {}
+                    });
+                    write_framed(&mut worker.stdin, WireFormat::Ndjson, probe.to_string())
+                        .await
+                        .map_err(|e| format!("Codex grammar probe write failed: {e}"))?;
+                    let status =
+                        read_worker_rpc_reply(&mut worker.stdout, "__agyrs_sup_grammars").await?;
+                    if status.get("tree_sitter") != Some(&handoff.tree_sitter) {
+                        return Err(
+                            "Codex Tree-sitter grammars are incompatible or unavailable".into()
+                        );
+                    }
+                }
 
                 let tools_req = json!({
                     "jsonrpc": "2.0",
@@ -288,6 +314,47 @@ pub struct ToolsDigest {
     pub(super) contract: Option<[u8; 32]>,
 }
 
+// Only strip JSON Schema annotations. A property named "description", a
+// literal in an enum or default, and tool metadata are part of the contract.
+fn strip_schema_descriptions(schema: &mut Value) {
+    let Some(object) = schema.as_object_mut() else {
+        return;
+    };
+    object.remove("description");
+    for (key, value) in object {
+        match key.as_str() {
+            "properties" | "patternProperties" | "dependentSchemas" | "dependencies"
+            | "definitions" | "$defs" => {
+                if let Some(map) = value.as_object_mut() {
+                    for child in map.values_mut() {
+                        strip_schema_descriptions(child);
+                    }
+                }
+            }
+            "items" | "prefixItems" | "allOf" | "anyOf" | "oneOf" if value.is_array() => {
+                if let Some(children) = value.as_array_mut() {
+                    for child in children {
+                        strip_schema_descriptions(child);
+                    }
+                }
+            }
+            "items"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "contains"
+            | "propertyNames"
+            | "additionalProperties"
+            | "additionalItems"
+            | "unevaluatedProperties"
+            | "unevaluatedItems"
+            | "contentSchema" => strip_schema_descriptions(value),
+            _ => {}
+        }
+    }
+}
+
 fn contract_digest(tools: &[Value]) -> Option<[u8; 32]> {
     let mut signatures = std::collections::BTreeMap::new();
     for tool in tools {
@@ -297,8 +364,11 @@ fn contract_digest(tools: &[Value]) -> Option<[u8; 32]> {
             input,
             tool.get("outputSchema"),
             tool.get("annotations"),
-            tool.get("execution")
+            tool.get("execution"),
+            tool.get("_meta")
         ]);
+        strip_schema_descriptions(&mut signature[0]);
+        strip_schema_descriptions(&mut signature[1]);
         signature.sort_all_objects();
         if name.is_empty() || name.trim() != name || signatures.insert(name, signature).is_some() {
             return None;

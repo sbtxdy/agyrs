@@ -1,18 +1,17 @@
 //! Handle supervisor control requests and coalesce pending reloads by build identity.
 
 use super::control::{ControlCommand, ReloadOutcome, ReloadRequest, StatusOutcome};
-use super::proxy::{ProxyCtx, ProxyState, ReloadPlan};
+use super::protocol::CodexHandoff;
+use super::proxy::{CodexTarget, ProxyCtx, ProxyState, ReloadPlan};
 use super::reload_flow::DRAIN_PROBE_TIMEOUT;
-use super::worker::WorkerSpawner;
 use std::io;
-use std::sync::Arc;
 use tokio::time::Instant;
 
 impl ProxyCtx {
     async fn start_requested_reload(
         &mut self,
         request: ReloadRequest,
-        codex_target: Option<Arc<dyn WorkerSpawner>>,
+        codex_target: Option<CodexTarget>,
         same_version: bool,
     ) -> io::Result<()> {
         // Matching hashes alone do not establish the requested version path.
@@ -34,6 +33,87 @@ impl ProxyCtx {
         self.initiate_reload(plan).await
     }
 
+    // Keep each version bound to its own SHA. Only identical managed launches
+    // may share a plan. A later version waits for the current attempt to finish.
+    fn enqueue_version(&mut self, version: String, request: ReloadRequest) {
+        if request.reply.is_closed() {
+            return;
+        }
+        self.pending_versions
+            .retain(|(_, req)| !req.reply.is_closed());
+        let expected_sha256 = request.expected_sha256.clone().unwrap_or_default();
+        let target = self.spawner.codex_target(&version, &expected_sha256);
+        let spawner = match target {
+            Ok(spawner) => spawner,
+            Err(error) => {
+                request.complete(
+                    ReloadOutcome::failed(self.active.pid, 0, 0, error),
+                    self.active.sha256.as_deref(),
+                );
+                return;
+            }
+        };
+        let active = match &mut self.state {
+            ProxyState::CheckingHash { plan, .. }
+            | ProxyState::Draining { plan, .. }
+            | ProxyState::ProbingDrain { plan, .. }
+            | ProxyState::ProbingW1Tools { plan, .. } => Some(plan),
+            ProxyState::Swapping => self.swap_in_flight.as_mut().map(|s| &mut s.plan),
+            _ => None,
+        };
+        if self.pending_versions.is_empty()
+            && let Some(plan) = active
+            && let Some(target) = &plan.codex_target
+            && target.version == version
+            && target
+                .handoff
+                .expected_sha256
+                .eq_ignore_ascii_case(&expected_sha256)
+        {
+            plan.waiters.push(request);
+            return;
+        }
+        if self.pending_versions.len() >= 32 {
+            request.complete(
+                ReloadOutcome::failed(self.active.pid, 0, 0, "Codex reload queue is full"),
+                self.active.sha256.as_deref(),
+            );
+            return;
+        }
+        self.pending_versions.push_back((
+            CodexTarget {
+                version,
+                spawner,
+                handoff: CodexHandoff {
+                    expected_sha256,
+                    tree_sitter: serde_json::Value::Null,
+                },
+            },
+            request,
+        ));
+    }
+
+    pub(super) async fn advance_pending_versions(&mut self) -> io::Result<()> {
+        while matches!(
+            self.state,
+            ProxyState::Running | ProxyState::ReloadDeferred { .. }
+        ) && let Some((target, request)) = self.pending_versions.pop_front()
+        {
+            // A control timeout drops the reply receiver. Never let an
+            // unstarted, expired request replace an acknowledged deferred plan.
+            if request.reply.is_closed() {
+                continue;
+            }
+            // Deferred callers have already been notified. A newer explicit
+            // version supersedes that unlaunched plan, including on unchanged.
+            self.state = ProxyState::Running;
+            let same_version = self.spawner.codex_version() == Some(&target.version);
+            self.start_requested_reload(request, Some(target), same_version)
+                .await?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn handle_control_command(&mut self, cmd: ControlCommand) -> io::Result<()> {
         match cmd {
             ControlCommand::Status(req) => {
@@ -43,9 +123,11 @@ impl ProxyCtx {
                     state: self.state.as_str(),
                     worker_pid: self.active.pid,
                     worker_sha256: self.active.sha256.clone(),
+                    codex_version: self.spawner.codex_version().map(str::to_owned),
                     active_jobs: self.last_active_jobs,
                     running_foreground: Some(self.in_flight_client_reqs.len() as u64),
-                    reload_pending: !matches!(self.state, ProxyState::Running),
+                    reload_pending: !matches!(self.state, ProxyState::Running)
+                        || !self.pending_versions.is_empty(),
                     #[cfg(test)]
                     output_capacity: self.host_writer.capacity(),
                     #[cfg(test)]
@@ -53,44 +135,16 @@ impl ProxyCtx {
                 });
             }
             ControlCommand::ReloadCodex { version, request } => {
-                let target = if !matches!(self.state, ProxyState::Running) {
-                    Err("another reload is pending".to_owned())
-                } else {
-                    self.spawner.codex_target(
-                        &version,
-                        request.expected_sha256.as_deref().unwrap_or_default(),
-                    )
-                };
-                match target {
-                    Ok(target) => {
-                        let same_version = self.spawner.codex_version() == Some(&version);
-                        self.start_requested_reload(request, Some(target), same_version)
-                            .await?;
-                    }
-                    Err(error) => request.complete(
-                        ReloadOutcome::failed(self.active.pid, 0, 0, error),
-                        self.active.sha256.as_deref(),
-                    ),
-                }
+                self.enqueue_version(version, request);
+                self.advance_pending_versions().await?;
+            }
+            ControlCommand::Reload(req) if self.version_change_pending() => {
+                req.complete(
+                    ReloadOutcome::failed(self.active.pid, 0, 0, "Codex version change pending"),
+                    self.active.sha256.as_deref(),
+                );
             }
             ControlCommand::Reload(req) => match &mut self.state {
-                ProxyState::CheckingHash { plan, .. }
-                | ProxyState::ReloadDeferred { plan, .. }
-                | ProxyState::Draining { plan, .. }
-                | ProxyState::ProbingDrain { plan, .. }
-                | ProxyState::ProbingW1Tools { plan, .. }
-                    if plan.codex_target.is_some() =>
-                {
-                    req.complete(
-                        ReloadOutcome::failed(
-                            self.active.pid,
-                            0,
-                            0,
-                            "Codex version change pending",
-                        ),
-                        self.active.sha256.as_deref(),
-                    );
-                }
                 ProxyState::Running => self.start_requested_reload(req, None, true).await?,
                 ProxyState::ReloadDeferred { plan, .. } => {
                     let check_sha = !req.force && req.expected_sha256.is_some();
@@ -120,6 +174,22 @@ impl ProxyCtx {
             },
         }
         Ok(())
+    }
+
+    fn version_change_pending(&self) -> bool {
+        !self.pending_versions.is_empty()
+            || match &self.state {
+                ProxyState::CheckingHash { plan, .. }
+                | ProxyState::ReloadDeferred { plan, .. }
+                | ProxyState::Draining { plan, .. }
+                | ProxyState::ProbingDrain { plan, .. }
+                | ProxyState::ProbingW1Tools { plan, .. } => plan.codex_target.is_some(),
+                ProxyState::Swapping => self
+                    .swap_in_flight
+                    .as_ref()
+                    .is_some_and(|s| s.plan.codex_target.is_some()),
+                _ => false,
+            }
     }
 
     fn reply_unchanged(&self, req: ReloadRequest) {
@@ -173,7 +243,8 @@ impl ProxyCtx {
         }
         let mut remaining = ReloadPlan::new(None, Vec::new());
         for req in followups {
-            if !req.force && req.matches(self.active.sha256.as_deref()) {
+            // Even --force has observed a replacement since it arrived.
+            if req.matches(self.active.sha256.as_deref()) {
                 req.complete(latest.clone(), self.active.sha256.as_deref());
             } else {
                 remaining.push(req);

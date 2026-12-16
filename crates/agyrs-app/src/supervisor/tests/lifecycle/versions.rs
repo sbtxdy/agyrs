@@ -2,36 +2,128 @@
 
 use super::*;
 
+const SECOND: &str = "5.0.1-local.101.habcdef012345";
+const THIRD: &str = "5.0.1-local.102.habcdef012346";
+
+struct Managed {
+    current: MockSpawner,
+    next: Arc<MockSpawner>,
+}
+
+impl WorkerSpawner for Managed {
+    fn spawn_worker(&self) -> Pin<Box<dyn Future<Output = io::Result<WorkerIo>> + Send + '_>> {
+        self.current.spawn_worker()
+    }
+
+    fn codex_target(&self, _: &str, _: &str) -> Result<Arc<dyn WorkerSpawner>, String> {
+        Ok(Arc::<MockSpawner>::clone(&self.next))
+    }
+}
+
+async fn request_version(
+    host: &ProxyHost,
+    version: &str,
+    sha: &str,
+) -> oneshot::Receiver<ReloadOutcome> {
+    let (reply, rx) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::ReloadCodex {
+            version: version.to_owned(),
+            request: ReloadRequest {
+                expected_sha256: Some(sha.repeat(64)),
+                force: false,
+                reply,
+            },
+        })
+        .await
+        .unwrap();
+    rx
+}
+
+#[tokio::test]
+async fn codex_handoffs_coalesce_only_identical_targets_and_queue_other_versions() {
+    let entered = CancellationToken::new();
+    let release = CancellationToken::new();
+    let started = entered.clone();
+    let permit = release.clone();
+    let tools = vec![json!({"name":"read", "inputSchema":{"type":"object"}})];
+    let serve = || scripted_worker(tools.clone(), Arc::new(AtomicU64::new(0)), "normal");
+    let delayed = serve();
+    let slow: ScriptFn = Arc::new(move |pid, input, output| {
+        let worker = delayed(pid, input, output);
+        let permit = permit.clone();
+        started.cancel();
+        Box::pin(async move {
+            permit.cancelled().await;
+            worker.await;
+        })
+    });
+    let mut host = ProxyHost::start(Arc::new(Managed {
+        current: MockSpawner::new(vec![Ok((1, Some("0".repeat(64)), serve()))]),
+        next: Arc::new(MockSpawner::new(vec![
+            Ok((2, Some("a".repeat(64)), slow)),
+            Ok((3, Some("b".repeat(64)), serve())),
+        ])),
+    }))
+    .await;
+    host.writer
+        .write_all(b"{\"id\":1,\"method\":\"initialize\"}\n")
+        .await
+        .unwrap();
+    read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
+    let first = request_version(&host, SECOND, "a").await;
+    timeout(Duration::from_secs(2), entered.cancelled())
+        .await
+        .unwrap();
+    let duplicate = request_version(&host, SECOND, "A").await;
+    let (reply, plain) = oneshot::channel();
+    host.commands
+        .send(ControlCommand::Reload(ReloadRequest {
+            expected_sha256: None,
+            force: true,
+            reply,
+        }))
+        .await
+        .unwrap();
+    let expired = request_version(&host, THIRD, "c").await;
+    let third = request_version(&host, THIRD, "b").await;
+    assert_eq!(status(&host.commands).await.state, "swapping");
+    let plain = timeout(Duration::from_secs(1), plain)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(plain.status, "failed");
+    assert!(
+        plain
+            .error
+            .unwrap()
+            .contains("Codex version change pending")
+    );
+    // The timed-out request must not consume the only remaining candidate.
+    drop(expired);
+    release.cancel();
+    for (reply, pid) in [(first, 2), (duplicate, 2), (third, 3)] {
+        let outcome = timeout(Duration::from_secs(2), reply)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome.status, "reloaded", "{outcome:?}");
+        assert_eq!(outcome.new_worker_pid, Some(pid));
+    }
+    assert_eq!(status(&host.commands).await.worker_pid, 3);
+    host.close().await;
+}
+
 #[tokio::test]
 async fn managed_handoff_rejects_contract_or_digest_drift_and_preserves_deferred_target() {
-    struct Managed {
-        current: MockSpawner,
-        next: Arc<MockSpawner>,
-    }
-
-    impl WorkerSpawner for Managed {
-        fn spawn_worker(&self) -> Pin<Box<dyn Future<Output = io::Result<WorkerIo>> + Send + '_>> {
-            self.current.spawn_worker()
-        }
-        fn codex_target(&self, _: &str, _: &str) -> Result<Arc<dyn WorkerSpawner>, String> {
-            Ok(Arc::<MockSpawner>::clone(&self.next))
-        }
-    }
-
     async fn switch(host: &ProxyHost) -> ReloadOutcome {
-        let (reply, rx) = oneshot::channel();
-        host.commands
-            .send(ControlCommand::ReloadCodex {
-                version: "5.0.1-local.101.habcdef012345".to_owned(),
-                request: ReloadRequest {
-                    expected_sha256: Some("a".repeat(64)),
-                    force: false,
-                    reply,
-                },
-            })
-            .await
-            .unwrap();
-        timeout(Duration::from_secs(2), rx).await.unwrap().unwrap()
+        timeout(
+            Duration::from_secs(2),
+            request_version(host, SECOND, "a").await,
+        )
+        .await
+        .unwrap()
+        .unwrap()
     }
 
     let jobs = Arc::new(AtomicU64::new(0));
@@ -54,6 +146,11 @@ async fn managed_handoff_rejects_contract_or_digest_drift_and_preserves_deferred
             Ok((2, Some("a".repeat(64)), script("write", "string"))),
             Ok((3, Some("a".repeat(64)), script("read", "number"))),
             Ok((4, Some("b".repeat(64)), script("read", "string"))),
+            Ok((9, Some("a".repeat(64)), scripted_worker(
+                vec![json!({"name":"read","inputSchema":{"type":"object","properties":{"value":{"type":"string"}}}})],
+                Arc::clone(&jobs),
+                "slim",
+            ))),
             Ok((5, Some("a".repeat(64)), script("read", "string"))),
         ])),
     }))
@@ -62,7 +159,7 @@ async fn managed_handoff_rejects_contract_or_digest_drift_and_preserves_deferred
         "jsonrpc":"2.0", "id":1, "method":"initialize", "params":{"protocolVersion":"2025-11-25"}
     }).to_string()).await.unwrap();
     read_host_msg(&mut host.reader, WireFormat::Ndjson).await;
-    for message in ["schema", "schema", "SHA-256"] {
+    for message in ["schema", "schema", "SHA-256", "Tree-sitter"] {
         let rejected = switch(&host).await;
         assert_eq!(rejected.status, "failed");
         assert!(
@@ -72,6 +169,7 @@ async fn managed_handoff_rejects_contract_or_digest_drift_and_preserves_deferred
         assert_eq!(status(&host.commands).await.worker_pid, 1);
     }
     jobs.store(1, Ordering::SeqCst);
+    assert_eq!(switch(&host).await.status, "deferred");
     assert_eq!(switch(&host).await.status, "deferred");
     assert_eq!(reload(&host, None).await.await.unwrap().status, "failed");
     assert_eq!(status(&host.commands).await.worker_pid, 1);
@@ -132,6 +230,33 @@ async fn managed_handoff_rejects_contract_or_digest_drift_and_preserves_deferred
     let retry = reload(&host, None).await.await.unwrap();
     assert_eq!(retry.new_worker_pid, Some(8), "{retry:?}");
     host.close().await;
+}
+
+#[test]
+fn tool_contract_ignores_prose_but_preserves_meta_and_literal_description_keys() {
+    let mut tools = json!([{
+        "name": "read",
+        "inputSchema": {"type":"object", "properties": {
+            "description": {"type":"integer", "description":"Nested input"},
+            "args": {"type":"array","items":{"oneOf":[{"type":"string", "description":"Element"}]}}
+        }},
+        "outputSchema": {"$defs": {"item": {"description":"Output", "type":"object"}}},
+        "_meta": {"anthropic/alwaysLoad": true}
+    }]);
+    let digest = |tools: &Value| compute_tools_digest(Some(tools)).unwrap();
+    let first = digest(&tools);
+    assert!(first.contract.is_some());
+    tools[0]["inputSchema"]["properties"]["description"]["description"] = json!("Updated");
+    tools[0]["inputSchema"]["properties"]["args"]["items"]["oneOf"][0]["description"] =
+        json!("Changed");
+    tools[0]["outputSchema"]["$defs"]["item"]["description"] = json!("Changed");
+    assert_ne!(first, digest(&tools));
+    assert_eq!(first.contract, digest(&tools).contract);
+    tools[0]["_meta"]["anthropic/alwaysLoad"] = json!(false);
+    assert_ne!(first.contract, digest(&tools).contract);
+    tools[0]["_meta"]["anthropic/alwaysLoad"] = json!(true);
+    tools[0]["inputSchema"]["properties"]["description"]["type"] = json!("string");
+    assert_ne!(first.contract, digest(&tools).contract);
 }
 
 #[tokio::test]
