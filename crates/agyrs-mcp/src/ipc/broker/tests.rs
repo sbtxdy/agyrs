@@ -147,7 +147,8 @@ fn shared_index_reuses_content_and_recovers_after_missed_invalidation() {
             caller_name: None,
         };
         let value = index::lookup(&root, query, Duration::from_secs(10)).expect("shared query");
-        let (rows, partial): Definitions = serde_json::from_value(value).expect("definition rows");
+        let Definitions { rows, partial, .. } =
+            serde_json::from_value(value).expect("definition rows");
         assert!(!partial);
         rows.len()
     };

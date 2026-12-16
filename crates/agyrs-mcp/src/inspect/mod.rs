@@ -96,6 +96,15 @@ struct Target {
     source: String,
     mode: Mode,
     hint_lines: Option<(usize, usize)>,
+    missing_grammars: Vec<String>,
+}
+
+pub(super) fn format_missing_grammars(missing: &[String]) -> String {
+    missing
+        .iter()
+        .map(|name| agyrs_core::lang::grammar_unavailable(name))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 #[derive(Clone)]
@@ -134,11 +143,11 @@ impl Context {
         &self,
         symbol: &str,
         caller: Option<&Target>,
-    ) -> Result<(PathBuf, usize), String> {
+    ) -> Result<(PathBuf, usize, Vec<String>), String> {
         let caller_lang = caller.and_then(|site| detect_file_lang(&site.path));
         let mut found = Vec::new();
         let mut incomplete = false;
-        let mut diagnostics = std::collections::BTreeSet::new();
+        let mut missing_grammars = std::collections::BTreeSet::<String>::new();
         for root in &self.roots {
             self.check()?;
             let shared = self.index.as_ref().and_then(|index| {
@@ -152,8 +161,14 @@ impl Context {
                     self.deadline,
                 )
             });
-            if let Some((rows, partial)) = shared {
+            if let Some(Definitions {
+                rows,
+                partial,
+                missing_grammars: skipped,
+            }) = shared
+            {
                 incomplete |= partial;
+                missing_grammars.extend(skipped);
                 for (relative, line, kind) in rows {
                     let path = canonicalize_best_effort(&root.join(relative));
                     if rel_posix_under(root, &path).is_some() {
@@ -162,29 +177,24 @@ impl Context {
                 }
                 continue;
             }
-            let (defs, partial) = match inspection::definitions_with_filter(
+            let scan = inspection::definitions_with_filter(
                 root,
                 symbol,
                 self.analyzer.as_ref(),
                 self.config.workspace_engine,
                 self.deadline,
                 Some(&|path| caller.is_none() || inspection::compatible_source(caller_lang, path)),
-            ) {
-                Ok(result) => result,
-                Err(error) => {
-                    // A missing grammar in one root must not hide matches in another.
-                    diagnostics.insert(error);
-                    continue;
-                }
-            };
-            incomplete |= partial;
-            for def in defs {
+            )?;
+            incomplete |= scan.partial;
+            missing_grammars.extend(scan.missing_grammars.into_iter().map(str::to_owned));
+            for def in scan.defs {
                 let path = canonicalize_best_effort(&root.join(def.rel_path));
                 if self.root(&path).is_ok() {
                     found.push((path, def.start_line, def.kind));
                 }
             }
         }
+        let missing: Vec<String> = missing_grammars.into_iter().collect();
         if found
             .iter()
             .any(|(_, _, kind)| !matches!(kind.as_str(), "impl" | "reexport"))
@@ -194,10 +204,14 @@ impl Context {
         found.sort();
         found.dedup();
         if incomplete {
-            return Err(
-                "[partial] Definition scan incomplete; specify a path to avoid ambiguity."
-                    .to_string(),
-            );
+            let suffix = if missing.is_empty() {
+                String::new()
+            } else {
+                format!(" {}", format_missing_grammars(&missing))
+            };
+            return Err(format!(
+                "[partial] Definition scan incomplete; specify a path to avoid ambiguity.{suffix}"
+            ));
         }
         if let Some(caller) = caller.filter(|_| caller_lang == Some(FileLang::PowerShell)) {
             let root = self.root(&caller.path)?;
@@ -224,13 +238,14 @@ impl Context {
             }
         }
         match found.as_slice() {
-            [] if !diagnostics.is_empty() => {
-                Err(diagnostics.into_iter().collect::<Vec<_>>().join("\n"))
-            }
+            [] if !missing.is_empty() => Err(format!(
+                "[partial] No definition for '{symbol}' in scanned sources. {}",
+                format_missing_grammars(&missing)
+            )),
             [] => Err(format!(
                 "[static] Definition of '{symbol}' not found; specify path and line."
             )),
-            [(path, line, _)] => Ok((path.clone(), *line)),
+            [(path, line, _)] => Ok((path.clone(), *line, missing)),
             _ => {
                 let choices = found
                     .iter()
@@ -238,25 +253,33 @@ impl Context {
                     .map(|(path, line, _)| format!("{}:{line}", display_rel_path(&self.cwd, path)))
                     .collect::<Vec<_>>()
                     .join(", ");
+                let suffix = if missing.is_empty() {
+                    String::new()
+                } else {
+                    format!(" {}", format_missing_grammars(&missing))
+                };
                 Err(format!(
-                    "[static] Ambiguous symbol '{symbol}': {choices}. Specify path and line."
+                    "[static] Ambiguous symbol '{symbol}': {choices}. Specify path and line.{suffix}"
                 ))
             }
         }
     }
 
     fn resolve(&self, args: InspectArgs) -> Result<Target, String> {
-        let path = match args.path.as_deref() {
-            Some(raw) => resolve_path_in_allowed_roots(raw, &self.cwd, &self.roots)?.0,
+        let (path, missing_grammars) = match args.path.as_deref() {
+            Some(raw) => (
+                resolve_path_in_allowed_roots(raw, &self.cwd, &self.roots)?.0,
+                Vec::new(),
+            ),
             None if args.line.is_some() => return Err("Error: 'line' requires 'path'.".to_string()),
             None => {
-                self.unique_definition(
+                let (path, _, missing) = self.unique_definition(
                     args.symbol
                         .as_deref()
                         .ok_or("Error: provide 'symbol' or 'path' + 'line'.")?,
                     None,
-                )?
-                .0
+                )?;
+                (path, missing)
             }
         };
         let path = canonicalize_best_effort(&path);
@@ -289,6 +312,7 @@ impl Context {
             source,
             mode: args.mode,
             hint_lines,
+            missing_grammars,
         })
     }
 

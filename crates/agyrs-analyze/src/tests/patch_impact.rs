@@ -357,6 +357,62 @@ async fn patch_impact_reports_skipped_grammars_in_unchanged_files() {
 }
 
 #[tokio::test]
+async fn patch_impact_keeps_missing_grammar_notice_under_tight_budget() {
+    let ws = TempDirGuard::new("patch-grammar-tight");
+    let source = "class Api { void Greet() {} }\n";
+    ws.write("Api.cs", source);
+    let rev = agyrs_core::rev::content_rev(source);
+    let patch = "*** Begin Patch
+*** Update File: Api.cs
+@@
+-class Api { void Greet() {} }
++class Api { void Greet(string name) {} }
+*** End Patch";
+    let full = cfg!(feature = "full");
+    for (with_tests, max_chars) in [(false, 260), (true, 300)] {
+        let out = run_analyze(
+            json!({
+                "action": "patch_impact",
+                "patch": patch,
+                "with_callers": false,
+                "with_tests": with_tests,
+                "max_chars": max_chars,
+            }),
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            out.text.contains(&format!("- Api.cs rev={rev}")),
+            "{}",
+            out.text
+        );
+        let metadata = out.structured_content.unwrap();
+        if full {
+            assert_eq!(metadata["scan_complete"], true, "{}", out.text);
+            assert!(!out.text.contains("grammar 'c-sharp'"), "{}", out.text);
+        } else {
+            assert!(
+                out.text.contains("[partial]") && out.text.contains("grammar 'c-sharp'"),
+                "{}",
+                out.text
+            );
+            assert_eq!(metadata["scan_complete"], false, "{}", out.text);
+            assert!(
+                metadata["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("missing_grammar")),
+                "{}",
+                out.text
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn patch_impact_ignores_removed_pnpm_workspace_when_ranking_tests() {
     let ws = TempDirGuard::new("patch-pnpm");
     ws.write("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n");

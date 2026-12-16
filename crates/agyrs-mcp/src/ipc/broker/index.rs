@@ -32,7 +32,13 @@ pub(crate) enum Lookup {
     },
 }
 
-pub(crate) type Definitions = (Vec<(String, usize, String)>, bool);
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Definitions {
+    pub rows: Vec<(String, usize, String)>,
+    pub partial: bool,
+    #[serde(default)]
+    pub missing_grammars: Vec<String>,
+}
 
 #[derive(Serialize, Deserialize)]
 #[serde(remote = "SiteKind")]
@@ -120,7 +126,7 @@ pub(super) fn lookup(root: &Path, lookup: Lookup, budget: Duration) -> Option<Va
             let language = caller_name
                 .as_deref()
                 .and_then(|name| detect_file_lang(Path::new(name)));
-            let (defs, partial) = inspection::definitions_with_filter(
+            let scan = inspection::definitions_with_filter(
                 root,
                 &symbol,
                 ast,
@@ -131,11 +137,22 @@ pub(super) fn lookup(root: &Path, lookup: Lookup, budget: Duration) -> Option<Va
                 }),
             )
             .ok()?;
-            let rows: Vec<_> = defs
+            let rows: Vec<_> = scan
+                .defs
                 .into_iter()
                 .map(|d| (d.rel_path, d.start_line, d.kind))
                 .collect();
-            serde_json::to_value((rows, partial)).ok()
+            let missing_grammars: Vec<_> = scan
+                .missing_grammars
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            serde_json::to_value(Definitions {
+                rows,
+                partial: scan.partial,
+                missing_grammars,
+            })
+            .ok()
         }
         Lookup::Uses {
             symbol,

@@ -24,6 +24,7 @@ struct Definition {
     header: String,
     source: String,
     section: String,
+    missing_grammars: Vec<String>,
 }
 
 fn enclosing<'a>(
@@ -140,7 +141,7 @@ impl Context {
         let name_matches = |sym: &OutlineSymbol| {
             symbol_name_eq(language, short_name(&sym.name), short_name(&target.symbol))
         };
-        let (path, line, mode) = match sites {
+        let (path, line, mode, missing_grammars) = match sites {
             [] => {
                 let symbols = self
                     .analyzer
@@ -150,17 +151,23 @@ impl Context {
                 })
                 .is_some()
                 {
-                    (target.path.clone(), local_line, "static")
+                    (target.path.clone(), local_line, "static", Vec::new())
                 } else {
-                    let (path, line) = self.unique_definition(&target.symbol, Some(target))?;
-                    (path, line, "static")
+                    let (path, line, missing) =
+                        self.unique_definition(&target.symbol, Some(target))?;
+                    (path, line, "static", missing)
                 }
             }
             [only] => {
                 if self.root(&only.path).is_err() {
                     return Err("[semantic] Definition: [external]".into());
                 }
-                (canonicalize_best_effort(&only.path), only.line, "semantic")
+                (
+                    canonicalize_best_effort(&only.path),
+                    only.line,
+                    "semantic",
+                    Vec::new(),
+                )
             }
             _ => {
                 return Err(format!(
@@ -223,6 +230,7 @@ impl Context {
             header: header.clone(),
             source,
             section: format!("{header}\n{body}"),
+            missing_grammars,
         })
     }
 
@@ -578,11 +586,25 @@ impl Context {
         {
             return Err("[partial] Definition changed during inspection; retry.".into());
         }
+        let mut missing_grammars: BTreeSet<String> =
+            target.missing_grammars.iter().cloned().collect();
+        if let Some(def) = def {
+            missing_grammars.extend(def.missing_grammars.iter().cloned());
+        }
+        let missing_grammars: Vec<String> = missing_grammars.into_iter().collect();
         let (body, definition) = match definition {
             Ok(mut def) => (std::mem::take(&mut def.section), Some(def)),
             Err(reason) => (reason, None),
         };
-        let mut sections = vec![status, body];
+        let mut sections = vec![status];
+        if !missing_grammars.is_empty() {
+            coverage.scan_gap("missing_grammar");
+            sections.push(format!(
+                "[partial] {}",
+                super::format_missing_grammars(&missing_grammars)
+            ));
+        }
+        sections.push(body);
         if target.mode != Mode::Static {
             sections.extend([hover, implementations]);
         }

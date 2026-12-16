@@ -46,13 +46,19 @@ pub fn compatible_source(language: Option<FileLang>, candidate: &Path) -> bool {
             .is_some_and(|family| other.dep_family() == Some(family))
 }
 
+pub struct DefinitionScan {
+    pub defs: Vec<DiscoveredDef>,
+    pub partial: bool,
+    pub missing_grammars: Vec<&'static str>,
+}
+
 pub fn definitions(
     root: &Path,
     symbol: &str,
     analyzer: &dyn AstAnalyzer,
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
-) -> Result<(Vec<DiscoveredDef>, bool), String> {
+) -> Result<DefinitionScan, String> {
     definitions_with_filter(root, symbol, analyzer, engine, deadline, None)
 }
 
@@ -63,7 +69,7 @@ pub fn definitions_with_filter(
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
     file_filter: Option<&(dyn Fn(&Path) -> bool + Sync)>,
-) -> Result<(Vec<DiscoveredDef>, bool), String> {
+) -> Result<DefinitionScan, String> {
     let query = parse_symbol_query(symbol)?;
     let missing = parking_lot::Mutex::default();
     let (defs, partial) = discover_definitions_with_cap(
@@ -79,18 +85,11 @@ pub fn definitions_with_filter(
             ..Default::default()
         },
     );
-    let missing = missing.into_inner();
-    if !partial && defs.is_empty() && !missing.is_empty() {
-        let notes = missing
-            .into_iter()
-            .map(agyrs_core::lang::grammar_unavailable)
-            .collect::<Vec<_>>()
-            .join("; ");
-        return Err(format!(
-            "[partial] No definition for '{symbol}' in scanned sources. {notes}"
-        ));
-    }
-    Ok((defs, partial))
+    Ok(DefinitionScan {
+        defs,
+        partial,
+        missing_grammars: missing.into_inner().into_iter().collect(),
+    })
 }
 
 pub struct UsageLines {

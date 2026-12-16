@@ -23,6 +23,7 @@ use agyrs_core::rayon_bridge::spawn_rayon;
 use agyrs_core::rev::content_rev;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
@@ -55,6 +56,7 @@ fn check_syntax(
     pair: &FileVersionPair,
     analyzer: &dyn AstAnalyzer,
     notes: &mut Report,
+    missing_grammars: &mut BTreeSet<&'static str>,
 ) {
     for (side, rel, source) in [
         ("before", &pair.diff.old_path, &pair.old_text),
@@ -64,8 +66,8 @@ fn check_syntax(
         let path = root.join(rel);
         if !analyzer.is_supported_path(&path) {
             notes.coverage.scan_gap("unsupported_ast");
-            if agyrs_core::lang::missing_grammar(analyzer, &path).is_some() {
-                notes.coverage.scan_gap("missing_grammar");
+            if let Some(name) = agyrs_core::lang::missing_grammar(analyzer, &path) {
+                missing_grammars.insert(name);
             }
             continue;
         }
@@ -165,6 +167,7 @@ fn preview(
 ) -> Result<Report, String> {
     let pairs = overlay::apply(root, patch, analyzer, deadline)?;
     let mut notes = Report::complete("");
+    let mut missing_grammars = BTreeSet::new();
     let mut revisions = Vec::new();
     let mut summaries = Vec::new();
     for pair in &pairs {
@@ -175,7 +178,7 @@ fn preview(
             let rev = content_rev(&normalize_crlf_cow(source));
             revisions.push(format!("\n- {} rev={rev}", pair.diff.old_path));
         }
-        check_syntax(root, pair, analyzer, &mut notes);
+        check_syntax(root, pair, analyzer, &mut notes, &mut missing_grammars);
         summaries.push(analyze_file_symbols(pair, root, analyzer));
     }
     let versions = source_versions(&revisions, budget);
@@ -191,7 +194,8 @@ fn preview(
     } else {
         overlay::Snapshot::default()
     };
-    for name in &snapshot.missing_grammars {
+    missing_grammars.extend(snapshot.missing_grammars.iter().copied());
+    for name in &missing_grammars {
         notes.coverage.scan_gap("missing_grammar");
         let _ = writeln!(
             notes.text,

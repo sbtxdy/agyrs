@@ -84,8 +84,16 @@ fn inspect_reports_missing_grammars_without_masking_other_roots() {
     fs::write(second.0.join("other.rs"), "pub fn other_only() {}\n").unwrap();
     let mut ctx = first.ctx();
     ctx.roots.push(second.0.clone());
-    let (path, _) = ctx.unique_definition("other_only", None).unwrap();
+    let (path, _, missing) = ctx.unique_definition("other_only", None).unwrap();
     assert_eq!(path, canonicalize_best_effort(&second.0.join("other.rs")));
+    assert_eq!(
+        missing,
+        if cfg!(feature = "full") {
+            Vec::<String>::new()
+        } else {
+            vec!["php".to_owned()]
+        }
+    );
     let php = ctx.unique_definition("php_only", None);
     if cfg!(feature = "full") {
         assert_eq!(
@@ -95,6 +103,45 @@ fn inspect_reports_missing_grammars_without_masking_other_roots() {
     } else {
         let error = php.unwrap_err();
         assert!(error.contains("grammar 'php'"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn inspect_mixed_language_root_reports_missing_grammars_alongside_definition() {
+    let fixture = Fixture::new();
+    fs::write(
+        fixture.0.join("Service.cs"),
+        "class Service { int parse_id(int input) { return input; } }\n",
+    )
+    .unwrap();
+    let output = run_inspect_tool(
+        json!({"symbol":"parse_id", "mode":"static"}),
+        &fixture.0,
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+        None,
+        &[],
+    )
+    .await;
+    if cfg!(feature = "full") {
+        assert!(output.is_error, "{}", output.text);
+        assert!(output.text.contains("Ambiguous symbol"), "{}", output.text);
+    } else {
+        assert!(!output.is_error, "{}", output.text);
+        assert!(
+            output.text.contains("Definition src/lib.rs:1-3"),
+            "{}",
+            output.text
+        );
+        assert!(
+            output.text.contains("[partial]") && output.text.contains("grammar 'c-sharp'"),
+            "{}",
+            output.text
+        );
+        let data = output.structured_content.unwrap();
+        assert_eq!(data["complete"], false);
+        assert_eq!(data["scan_complete"], false);
+        assert_eq!(data["reasons"], json!(["missing_grammar"]));
     }
 }
 
