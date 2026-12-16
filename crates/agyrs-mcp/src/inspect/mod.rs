@@ -138,6 +138,7 @@ impl Context {
         let caller_lang = caller.and_then(|site| detect_file_lang(&site.path));
         let mut found = Vec::new();
         let mut incomplete = false;
+        let mut diagnostics = std::collections::BTreeSet::new();
         for root in &self.roots {
             self.check()?;
             let shared = self.index.as_ref().and_then(|index| {
@@ -161,14 +162,21 @@ impl Context {
                 }
                 continue;
             }
-            let (defs, partial) = inspection::definitions_with_filter(
+            let (defs, partial) = match inspection::definitions_with_filter(
                 root,
                 symbol,
                 self.analyzer.as_ref(),
                 self.config.workspace_engine,
                 self.deadline,
                 Some(&|path| caller.is_none() || inspection::compatible_source(caller_lang, path)),
-            )?;
+            ) {
+                Ok(result) => result,
+                Err(error) => {
+                    // A missing grammar in one root must not hide matches in another.
+                    diagnostics.insert(error);
+                    continue;
+                }
+            };
             incomplete |= partial;
             for def in defs {
                 let path = canonicalize_best_effort(&root.join(def.rel_path));
@@ -216,6 +224,9 @@ impl Context {
             }
         }
         match found.as_slice() {
+            [] if !diagnostics.is_empty() => {
+                Err(diagnostics.into_iter().collect::<Vec<_>>().join("\n"))
+            }
             [] => Err(format!(
                 "[static] Definition of '{symbol}' not found; specify path and line."
             )),

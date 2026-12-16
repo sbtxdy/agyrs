@@ -234,6 +234,7 @@ pub struct Graph {
     pub sources: Vec<Source>,
     pub functions: Vec<Function>,
     pub partial: bool,
+    pub missing_grammars: BTreeSet<&'static str>,
     pub reverse_issues: BTreeSet<&'static str>,
 }
 

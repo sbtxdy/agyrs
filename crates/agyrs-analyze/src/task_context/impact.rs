@@ -156,6 +156,7 @@ impl Context<'_> {
                     },
                 );
                 self.incomplete |= results.truncated;
+                self.missing_grammars.extend(results.missing_grammars);
                 reports.extend(results.reports);
             }
             let mut seen = HashSet::new();

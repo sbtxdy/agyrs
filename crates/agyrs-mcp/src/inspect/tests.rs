@@ -72,6 +72,32 @@ async fn disabled(ctx: Context, args: Value) -> Result<String, String> {
         .map(|report| report.output.text)
 }
 
+#[test]
+fn inspect_reports_missing_grammars_without_masking_other_roots() {
+    let first = Fixture::new();
+    let second = Fixture::new();
+    fs::write(
+        first.0.join("service.php"),
+        "<?php function php_only() {}\n",
+    )
+    .unwrap();
+    fs::write(second.0.join("other.rs"), "pub fn other_only() {}\n").unwrap();
+    let mut ctx = first.ctx();
+    ctx.roots.push(second.0.clone());
+    let (path, _) = ctx.unique_definition("other_only", None).unwrap();
+    assert_eq!(path, canonicalize_best_effort(&second.0.join("other.rs")));
+    let php = ctx.unique_definition("php_only", None);
+    if cfg!(feature = "full") {
+        assert_eq!(
+            php.unwrap().0,
+            canonicalize_best_effort(&first.0.join("service.php"))
+        );
+    } else {
+        let error = php.unwrap_err();
+        assert!(error.contains("grammar 'php'"), "{error}");
+    }
+}
+
 #[tokio::test]
 async fn symbol_and_call_site_share_static_body_grouped_callers_and_tier_one() {
     let fixture = Fixture::new();

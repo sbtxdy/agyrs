@@ -15,6 +15,7 @@ mod pack;
 mod patch_impact;
 mod refs;
 mod repo_map;
+mod slim;
 
 use agyrs_core::git::NON_INTERACTIVE_GIT_ENV;
 use std::path::{Path, PathBuf};

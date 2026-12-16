@@ -658,24 +658,32 @@ pub(crate) async fn run_diff_analysis(
             }
         };
 
+    let mut missing_grammars = BTreeSet::new();
     for diff in parsed_files {
         if !diff.new_path.is_empty() {
             seen_paths.insert(diff.new_path.clone());
         }
-        let probe_path = if !diff.new_path.is_empty() {
-            repo_root.join(&diff.new_path)
-        } else {
-            repo_root.join(&diff.old_path)
-        };
-        let ast_supported = ast_analyzer.is_supported_path(&probe_path);
-
+        // A rename can switch languages. Both versions need a parser before
+        // either side's symbols can be treated as a complete set.
+        let old = (!diff.old_path.is_empty() && diff.old_path != diff.new_path)
+            .then(|| repo_root.join(&diff.old_path));
+        let new = (!diff.new_path.is_empty()).then(|| repo_root.join(&diff.new_path));
+        let mut sides = old.iter().chain(&new);
+        let ast_supported = sides
+            .clone()
+            .all(|path| ast_analyzer.is_supported_path(path));
         if diff.is_binary || !ast_supported {
-            let reason = agyrs_core::lang::missing_grammar(ast_analyzer.as_ref(), &probe_path)
-                .map(agyrs_core::lang::grammar_unavailable);
+            let mut reason = None;
+            for path in sides {
+                if let Some(name) = agyrs_core::lang::missing_grammar(ast_analyzer.as_ref(), path) {
+                    missing_grammars.insert(name);
+                    reason = Some("grammar unavailable in this build".to_owned());
+                }
+            }
             pairs.push(skipped_pair(diff, ast_supported, reason));
             continue;
         }
-        if is_lockfile_path(&probe_path) {
+        if sides.any(|path| is_lockfile_path(path)) {
             pairs.push(skipped_pair(diff, true, Some("lockfile".to_string())));
             continue;
         }
@@ -705,7 +713,6 @@ pub(crate) async fn run_diff_analysis(
         pair_fetch_slots.push((pair_idx, old_slot, new_slot));
     }
 
-    let mut missing_grammars = std::collections::BTreeSet::new();
     let mut remaining_untracked: Vec<String> = Vec::new();
     let mut untracked_candidates: Vec<(String, usize)> = Vec::new();
     for rel in untracked_files {
@@ -831,25 +838,26 @@ pub(crate) async fn run_diff_analysis(
         }
     }
 
-    let untracked_incomplete_reason = if missing_grammars.is_empty() {
-        untracked_incomplete_reason
-    } else {
-        coverage.scan_gap("missing_grammar");
-        let notes = missing_grammars
-            .into_iter()
-            .map(agyrs_core::lang::grammar_unavailable);
-        Some(
-            untracked_incomplete_reason
-                .into_iter()
-                .chain(notes)
-                .collect::<Vec<_>>()
-                .join(", "),
-        )
-    };
+    let scan_warning =
+        move |names: BTreeSet<&'static str>, coverage: &mut agyrs_core::continuation::Coverage| {
+            if names.is_empty() {
+                return untracked_incomplete_reason;
+            }
+            coverage.scan_gap("missing_grammar");
+            let notes = names.into_iter().map(agyrs_core::lang::grammar_unavailable);
+            Some(
+                untracked_incomplete_reason
+                    .into_iter()
+                    .chain(notes)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            )
+        };
     if remaining_untracked.len() > 5 {
         coverage.omit("untracked_preview_limit");
     }
     if pairs.is_empty() {
+        let untracked_incomplete_reason = scan_warning(missing_grammars, &mut coverage);
         let mut msg =
             format_no_diff_output(&remaining_untracked, untracked_incomplete_reason.as_deref());
         let hint =
@@ -889,6 +897,7 @@ pub(crate) async fn run_diff_analysis(
                 &new_source,
                 &collected.targets,
                 ast_analyzer.as_ref(),
+                &mut missing_grammars,
                 deadline,
             )
             .await
@@ -919,8 +928,9 @@ pub(crate) async fn run_diff_analysis(
                 (callers::CallerScanResult::default(), Vec::new(), Vec::new())
             };
 
-        let untracked_incomplete = untracked_incomplete_reason.is_some();
-        let rendered = format_diff_impact_output(&DiffImpactRenderInput {
+        missing_grammars.extend(caller_scan.missing_grammars);
+        let warning = scan_warning(missing_grammars, &mut coverage);
+        let mut rendered = format_diff_impact_output(&DiffImpactRenderInput {
             scope_label: &scope_label,
             summaries: &summaries,
             caller_reports: &caller_scan.reports,
@@ -930,21 +940,21 @@ pub(crate) async fn run_diff_analysis(
             noise_skipped_symbols: &noise_skipped_symbols,
             diff_truncated,
             untracked_files: &remaining_untracked,
-            untracked_incomplete_reason: untracked_incomplete_reason.as_deref(),
+            untracked_incomplete_reason: warning.as_deref(),
             max_chars,
             max_bytes,
         });
+        rendered.coverage.merge(&coverage);
         let cacheable = !caller_scan.truncated
             && !caller_scan.stale_ram_detected
             && !diff_truncated
-            && !untracked_incomplete;
+            && warning.is_none();
         (rendered, cacheable)
     })
     .await;
 
     match compute_result {
         Some((mut report, cacheable)) => {
-            report.coverage.merge(&coverage);
             report.text = append_checks(report.text);
             if cacheable
                 && report.coverage.complete()

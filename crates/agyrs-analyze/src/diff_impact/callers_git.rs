@@ -7,6 +7,7 @@ use super::odb::batch_cat_file;
 use agyrs_core::AstAnalyzer;
 use agyrs_core::lang::{FileLang, detect_file_lang, is_code_file_for_callers};
 use agyrs_core::paths::default_ignored_dir;
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Instant;
 
@@ -18,6 +19,7 @@ pub(super) async fn load_revision_callers(
     source: &ContentSource,
     targets: &[CallerTarget],
     analyzer: &dyn AstAnalyzer,
+    missing_grammars: &mut BTreeSet<&'static str>,
     deadline: Instant,
 ) -> CallerSource<'static> {
     let args = match source {
@@ -52,7 +54,6 @@ pub(super) async fn load_revision_callers(
         };
         let path = Path::new(rel);
         if !is_code_file_for_callers(path)
-            || !analyzer.is_supported_path(path)
             || rel
                 .split('/')
                 .any(|name| name.starts_with('.') || default_ignored_dir(name))
@@ -61,6 +62,12 @@ pub(super) async fn load_revision_callers(
         }
         let mut fields = header.split_ascii_whitespace();
         if !matches!(fields.next(), Some("100644" | "100755")) {
+            continue;
+        }
+        if !analyzer.is_supported_path(path) {
+            if let Some(name) = agyrs_core::lang::missing_grammar(analyzer, path) {
+                missing_grammars.insert(name);
+            }
             continue;
         }
         let oid = match (fields.next(), fields.next()) {

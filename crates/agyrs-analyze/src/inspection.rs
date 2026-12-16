@@ -65,7 +65,8 @@ pub fn definitions_with_filter(
     file_filter: Option<&(dyn Fn(&Path) -> bool + Sync)>,
 ) -> Result<(Vec<DiscoveredDef>, bool), String> {
     let query = parse_symbol_query(symbol)?;
-    Ok(discover_definitions_with_cap(
+    let missing = parking_lot::Mutex::default();
+    let (defs, partial) = discover_definitions_with_cap(
         root,
         None,
         &query,
@@ -74,9 +75,22 @@ pub fn definitions_with_filter(
         deadline,
         DefDiscoverOpts {
             file_filter,
+            missing_grammars: Some(&missing),
             ..Default::default()
         },
-    ))
+    );
+    let missing = missing.into_inner();
+    if !partial && defs.is_empty() && !missing.is_empty() {
+        let notes = missing
+            .into_iter()
+            .map(agyrs_core::lang::grammar_unavailable)
+            .collect::<Vec<_>>()
+            .join("; ");
+        return Err(format!(
+            "[partial] No definition for '{symbol}' in scanned sources. {notes}"
+        ));
+    }
+    Ok((defs, partial))
 }
 
 pub struct UsageLines {

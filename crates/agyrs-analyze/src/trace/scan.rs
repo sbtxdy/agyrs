@@ -48,8 +48,7 @@ pub struct Scan<'a> {
     graph: Graph,
     syntax: Vec<Arc<[CallFunction]>>,
     positions: Vec<usize>,
-    inputs: Inputs,
-    analyzer: &'a dyn AstAnalyzer,
+    inputs: Inputs<'a>,
     cache_links: bool,
     exact: Option<ExactKey>,
     deadline: Instant,
@@ -77,7 +76,9 @@ struct Input {
     catalog_version: Option<u64>,
 }
 
-struct Inputs {
+struct Inputs<'a> {
+    analyzer: &'a dyn AstAnalyzer,
+    missing_grammars: BTreeSet<&'static str>,
     files: Vec<Input>,
     indexed_bytes: u64,
     contexts: Vec<Context>,
@@ -86,10 +87,9 @@ struct Inputs {
     partial: bool,
 }
 
-impl Inputs {
+impl Inputs<'_> {
     fn load_calls(
         &self,
-        analyzer: &dyn AstAnalyzer,
         source: &mut Source,
         syntax: &mut Arc<[CallFunction]>,
         compact: bool,
@@ -101,7 +101,7 @@ impl Inputs {
         let cx = &self.contexts[input.root];
         let bound = input
             .read(cx, false)
-            .and_then(|data| input.parse(cx, analyzer, data, compact))
+            .and_then(|data| input.parse(cx, self.analyzer, data, compact))
             .filter(|bound| {
                 bound.revision == source.revision && bound.parsed.functions.len() == syntax.len()
             })
@@ -134,6 +134,12 @@ impl Inputs {
         if self.family.is_some_and(|wanted| wanted != family)
             || self.exclude_tests && is_test_path(Path::new(rel))
         {
+            return true;
+        }
+        if let Some(name) = family.optional_grammar()
+            && !self.analyzer.is_supported_path(path)
+        {
+            self.missing_grammars.insert(name);
             return true;
         }
         if self.files.len() == MAX_FILES {
@@ -400,6 +406,8 @@ impl<'a> Scan<'a> {
             }
         }
         let mut inputs = Inputs {
+            analyzer,
+            missing_grammars: BTreeSet::new(),
             files: Vec::new(),
             indexed_bytes: 0,
             contexts: Vec::new(),
@@ -460,14 +468,14 @@ impl<'a> Scan<'a> {
         });
         let mut scan = Self {
             graph: Graph {
-                partial: inputs.partial,
+                partial: inputs.partial || !inputs.missing_grammars.is_empty(),
+                missing_grammars: std::mem::take(&mut inputs.missing_grammars),
                 timings,
                 ..Default::default()
             },
             syntax: Vec::new(),
             positions: Vec::new(),
             inputs,
-            analyzer,
             cache_links: false,
             exact,
             deadline,
@@ -647,12 +655,8 @@ impl<'a> Scan<'a> {
                 continue;
             }
             let file = function.file;
-            self.inputs.load_calls(
-                self.analyzer,
-                &mut self.graph.sources[file],
-                &mut self.syntax[file],
-                false,
-            )?;
+            self.inputs
+                .load_calls(&mut self.graph.sources[file], &mut self.syntax[file], false)?;
             let calls = &self.syntax[file][self.positions[caller]].calls;
             self.graph.resolve_calls(caller, calls, &names);
             for index in 0..self.graph.functions[caller].outgoing.len() {
@@ -707,8 +711,7 @@ impl<'a> Scan<'a> {
                         .par_iter_mut()
                         .zip(syntax.par_iter_mut())
                         .try_for_each(|(source, calls)| {
-                            self.inputs
-                                .load_calls(self.analyzer, source, calls, compact)
+                            self.inputs.load_calls(source, calls, compact)
                         })?;
                 }
                 self.graph

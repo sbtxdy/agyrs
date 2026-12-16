@@ -55,6 +55,7 @@ fn task_context_deadline_keeps_only_bounded_observed_lines_and_marks_partial() {
         deadline: Instant::now() + Duration::from_secs(30),
         request: &request,
         incomplete: false,
+        missing_grammars: Default::default(),
         last_source: None,
     };
     let query = Query::parse("settle_invoices").unwrap();

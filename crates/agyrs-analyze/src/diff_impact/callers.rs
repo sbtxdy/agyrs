@@ -24,7 +24,7 @@ use agyrs_core::{AstAnalyzer, AstBundleRequest};
 use rayon::prelude::*;
 use regex::Regex;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -172,6 +172,7 @@ pub(crate) struct CallerScanResult {
     pub reports: Vec<CallerReport>,
     pub truncated: bool,
     pub stale_ram_detected: bool,
+    pub missing_grammars: BTreeSet<&'static str>,
 }
 
 pub(super) fn read_caller_text<'a>(
@@ -336,6 +337,23 @@ fn scan(
         truncated: bool,
         reused_resolver: Option<Arc<ImportResolver>>,
     }
+    // Both inventories must record unavailable grammars before trigram pruning.
+    // Out-of-scope files can still be useful to the import resolver.
+    let missing_grammars = parking_lot::Mutex::new(BTreeSet::new());
+    let is_caller_code = |path: &Path, rel: &str| {
+        if !is_code_file_for_callers(path) {
+            return false;
+        }
+        if ast_analyzer.is_supported_path(path) {
+            return true;
+        }
+        if file_filter.is_none_or(|pred| pred(rel))
+            && let Some(name) = agyrs_core::lang::missing_grammar(ast_analyzer, path)
+        {
+            missing_grammars.lock().insert(name);
+        }
+        false
+    };
     let historical = matches!(&source, CallerSource::Snapshot { .. });
     let (workspace_engine, mut scan_files) = match source {
         CallerSource::Workspace(engine) => (engine, None),
@@ -375,10 +393,8 @@ fn scan(
                 let mut eligible_indices: Vec<usize> = Vec::new();
                 let mut truncated = false;
                 for (idx, f) in state.files.iter().enumerate() {
-                    let is_caller_code = ast_analyzer.is_supported_path(&f.abs_path)
-                        && is_code_file_for_callers(&f.abs_path);
                     let is_manifest = has_source_paths && is_resolver_manifest_path(&f.abs_path);
-                    if is_caller_code {
+                    if is_caller_code(&f.abs_path, &f.rel_posix) {
                         if has_source_paths {
                             known_files.insert(f.rel_posix.clone());
                         }
@@ -476,8 +492,7 @@ fn scan(
                 max_scan_files,
                 deadline,
                 |abs_path, rel_path| {
-                    (ast_analyzer.is_supported_path(abs_path)
-                        && is_code_file_for_callers(abs_path)
+                    (is_caller_code(abs_path, rel_path)
                         && file_filter.is_none_or(|pred| pred(rel_path)))
                         || (has_source_paths && is_resolver_manifest_path(abs_path))
                 },
@@ -961,5 +976,6 @@ fn scan(
         reports,
         truncated: walked_truncated || incomplete.load(Ordering::Relaxed),
         stale_ram_detected: stale_ram_detected.load(Ordering::Relaxed),
+        missing_grammars: missing_grammars.into_inner(),
     }
 }

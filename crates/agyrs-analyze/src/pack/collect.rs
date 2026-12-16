@@ -8,7 +8,7 @@ use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol, SkeletonMode};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -27,6 +27,14 @@ pub enum PackCompressMode {
 }
 
 impl PackCompressMode {
+    fn wants_skeleton(self, origin: PackOrigin) -> bool {
+        match self {
+            Self::None => false,
+            Self::Deps => matches!(origin, PackOrigin::Dep(_)),
+            Self::Skeleton => true,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
@@ -66,6 +74,7 @@ pub(crate) struct CollectResult {
     pub skipped: Vec<SkippedFile>,
     pub total_candidates: usize,
     pub graph_scanned_files: Option<usize>,
+    pub missing_grammars: BTreeSet<&'static str>,
     pub scan_truncated: bool,
     pub files_capped: bool,
 }
@@ -349,6 +358,7 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
     let total_candidates = ordered.len();
     let ram_map = build_ram_map(args.root, args.workspace_engine);
     let mut skipped: Vec<SkippedFile> = Vec::new();
+    let mut missing_grammars = BTreeSet::new();
     let mut eligible: Vec<(String, PackOrigin)> = Vec::with_capacity(ordered.len());
 
     for (rel, origin) in ordered {
@@ -375,6 +385,16 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
                 });
                 continue;
             }
+        }
+        if args.compress.wants_skeleton(origin)
+            && let Some(name) = agyrs_core::lang::missing_grammar(args.ast_analyzer, &abs)
+        {
+            missing_grammars.insert(name);
+            skipped.push(SkippedFile {
+                rel_path: rel,
+                reason: "grammar unavailable in this build",
+            });
+            continue;
         }
         eligible.push((rel, origin));
     }
@@ -408,12 +428,6 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
                 let normalized = normalize_crlf_cow(&raw);
                 let raw_lines = normalized.split('\n').count();
 
-                let want_skeleton = match args.compress {
-                    PackCompressMode::None => false,
-                    PackCompressMode::Deps => matches!(origin, PackOrigin::Dep(_)),
-                    PackCompressMode::Skeleton => true,
-                };
-
                 let extract_pack_symbols = || -> Arc<[OutlineSymbol]> {
                     if let Some(eng) = args.workspace_engine {
                         eng.ast_cache()
@@ -440,6 +454,7 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
                     }
                 };
 
+                let want_skeleton = args.compress.wants_skeleton(origin);
                 let (body, skeletonized, fallback_skeleton) = if want_skeleton {
                     if args.ast_analyzer.is_supported_path(&abs) {
                         let symbols_arc = extract_pack_symbols();
@@ -531,6 +546,7 @@ pub(crate) fn collect_and_pack_files(args: CollectPackArgs<'_>) -> CollectResult
         skipped,
         total_candidates,
         graph_scanned_files,
+        missing_grammars,
         scan_truncated,
         files_capped,
     }

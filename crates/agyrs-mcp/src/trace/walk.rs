@@ -80,9 +80,11 @@ impl<'graph> Evidence<'graph> {
         }
         let mut issues = BTreeSet::new();
         if graph.partial {
-            issues.insert(
-                "workspace scan incomplete (unowned callbacks, read, syntax or size limit)",
-            );
+            issues.insert(if graph.missing_grammars.is_empty() {
+                "workspace scan incomplete (unowned callbacks, read, syntax or size limit)"
+            } else {
+                "workspace scan incomplete"
+            });
         }
         if request.reverse {
             issues.extend(&graph.reverse_issues);

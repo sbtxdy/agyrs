@@ -359,7 +359,7 @@ pub(crate) fn discover_definitions(
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
     exclude_tests: bool,
-) -> (Vec<DiscoveredDef>, bool, Vec<String>) {
+) -> (Vec<DiscoveredDef>, bool, BTreeSet<&'static str>) {
     let missing = Mutex::default();
     let (defs, truncated) = discover_definitions_with_cap(
         root,
@@ -374,12 +374,7 @@ pub(crate) fn discover_definitions(
             ..Default::default()
         },
     );
-    let notes = missing
-        .into_inner()
-        .into_iter()
-        .map(agyrs_core::lang::grammar_unavailable)
-        .collect();
-    (defs, truncated, notes)
+    (defs, truncated, missing.into_inner())
 }
 
 pub(crate) fn discover_definitions_with_cap(
@@ -757,7 +752,7 @@ async fn run_refs(
         let def_refs = explicit_def
             .as_ref()
             .map(|(abs, rel)| (abs.as_path(), rel.as_str()));
-        let (mut defs, defs_truncated, mut grammar_notes) = discover_definitions(
+        let (mut defs, defs_truncated, mut missing) = discover_definitions(
             &root,
             def_refs,
             &query,
@@ -811,7 +806,8 @@ async fn run_refs(
             |rel: &str| scope.matches(rel) && (!exclude_tests || !is_test_path(Path::new(rel)));
         let crate::diff_impact::callers::CallerScanResult {
             mut reports,
-            truncated: mut scan_truncated,
+            truncated: scan_truncated,
+            missing_grammars,
             ..
         } = scan_callers_with_filter_and_cap(
             &root,
@@ -826,12 +822,14 @@ async fn run_refs(
                 exclude_inline_tests: exclude_tests,
             },
         );
-        scan_truncated |= defs_truncated || !grammar_notes.is_empty();
-        let scope_note = if grammar_notes.is_empty() {
+        missing.extend(missing_grammars);
+        let scope_note = if missing.is_empty() {
             scope_note
         } else {
-            grammar_notes.extend(scope_note);
-            Some(grammar_notes.join(", "))
+            let notes = missing
+                .iter()
+                .map(|name| agyrs_core::lang::grammar_unavailable(name));
+            Some(notes.chain(scope_note).collect::<Vec<_>>().join(", "))
         };
         let report = reports.pop();
         let mut hits: Vec<CallerHit> = report
@@ -868,20 +866,23 @@ async fn run_refs(
             }
             DeclarationDisplay::Hidden => None,
         };
-        render_symbol_refs(
+        let mut rendered = render_symbol_refs(
             &RefsRenderInput {
                 display_name: &display_name,
                 defs: displayed_defs,
                 hits: &hits,
                 total_hits,
                 include_imports,
-                scan_truncated,
+                scan_truncated: scan_truncated || defs_truncated,
                 results_capped,
                 scope_note: scope_note.as_deref(),
             },
             budget,
-        )
-        .into_output()
+        );
+        if !missing.is_empty() {
+            rendered.coverage.scan_gap("missing_grammar");
+        }
+        rendered.into_output()
     })
     .await
     .unwrap_or_else(|| ToolOutput::err("Internal error: symbol_refs worker panicked."))

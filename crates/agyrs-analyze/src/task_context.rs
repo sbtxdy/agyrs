@@ -25,6 +25,7 @@ use agyrs_core::workspace::{FileFingerprint, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol, ToolOutput, ToolRuntimeConfig};
 use rank::{Group, Query};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -39,6 +40,7 @@ struct Context<'a> {
     deadline: Instant,
     request: &'a tokio::sync::oneshot::Sender<()>,
     incomplete: bool,
+    missing_grammars: BTreeSet<&'static str>,
     last_source: Option<Source>,
 }
 
@@ -369,14 +371,14 @@ pub(super) async fn run(
             engine: config.workspace_engine,
             deadline,
             incomplete: false,
+            missing_grammars: BTreeSet::new(),
             last_source: None,
         };
         if request.is_closed() {
             return ToolOutput::err("Cancelled before task_context scan.");
         }
-        let mut grammar_notes = Vec::new();
         let mut sections = if let Some(symbol) = symbol {
-            let (defs, truncated, notes) = discover_definitions(
+            let (defs, truncated, missing) = discover_definitions(
                 &root,
                 explicit
                     .as_ref()
@@ -387,7 +389,7 @@ pub(super) async fn run(
                 deadline,
                 true,
             );
-            grammar_notes = notes;
+            context.missing_grammars = missing;
             context.incomplete |= truncated;
             let code = defs
                 .iter()
@@ -420,16 +422,11 @@ pub(super) async fn run(
             });
             context.incomplete |= files.truncated;
             if let Some(query) = query {
-                grammar_notes = files
-                    .files
-                    .iter()
-                    .filter_map(|file| {
+                context
+                    .missing_grammars
+                    .extend(files.files.iter().filter_map(|file| {
                         agyrs_core::lang::missing_grammar(analyzer.as_ref(), &file.abs_path)
-                    })
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .into_iter()
-                    .map(agyrs_core::lang::grammar_unavailable)
-                    .collect();
+                    }));
                 context.sections(&files.files, &query)
             } else {
                 vec![(
@@ -438,9 +435,14 @@ pub(super) async fn run(
                 )]
             }
         };
-        if !grammar_notes.is_empty() {
+        if !context.missing_grammars.is_empty() {
             context.incomplete = true;
-            sections.insert(0, ("Unavailable grammars", grammar_notes));
+            let notes = context
+                .missing_grammars
+                .iter()
+                .map(|name| agyrs_core::lang::grammar_unavailable(name))
+                .collect();
+            sections.insert(0, ("Unavailable grammars", notes));
         }
         let scope = format!(
             "{}\0{}\0{}\0{}",
@@ -449,14 +451,17 @@ pub(super) async fn run(
             args["symbol"],
             args["def_file"]
         );
-        render(
+        let mut report = render(
             sections,
             &scope,
             previous.as_deref(),
             context.incomplete || context.expired(),
             budget,
-        )
-        .into_output()
+        );
+        if !context.missing_grammars.is_empty() {
+            report.coverage.scan_gap("missing_grammar");
+        }
+        report.into_output()
     })
     .await
     .unwrap_or_else(|| ToolOutput::err("Internal error: task_context worker panicked."))

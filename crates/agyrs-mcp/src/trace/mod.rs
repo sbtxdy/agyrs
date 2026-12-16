@@ -175,6 +175,25 @@ fn label(graph: &Graph, index: usize) -> String {
     )
 }
 
+fn report_grammar_gaps(mut output: ToolOutput, graph: &Graph) -> ToolOutput {
+    if graph.missing_grammars.is_empty() {
+        return output;
+    }
+    for name in &graph.missing_grammars {
+        output.text.push_str("\n[partial] ");
+        output
+            .text
+            .push_str(&agyrs_core::lang::grammar_unavailable(name));
+    }
+    let mut coverage = agyrs_core::continuation::Coverage::default();
+    coverage.scan_gap("missing_grammar");
+    let metadata = output.structured_content.get_or_insert_with(|| json!({}));
+    coverage.attach(metadata);
+    metadata["complete"] = json!(false);
+    metadata["missing_grammars"] = json!(graph.missing_grammars);
+    output
+}
+
 struct Request {
     start: Selector,
     target: Option<Selector>,
@@ -223,7 +242,7 @@ impl Request {
         cancel: Option<CancellationToken>,
         manager: &LspManager,
         engine: Option<&'static agyrs_core::workspace::WorkspaceEngine>,
-    ) -> Result<ToolOutput, String> {
+    ) -> Result<ToolOutput, ToolOutput> {
         let (request, graph, start, target) = spawn_rayon(move || {
             let cancelled = || cancel.as_ref().is_some_and(CancellationToken::is_cancelled);
             let forward = !self.semantic && !self.reverse && self.target.is_none();
@@ -244,24 +263,29 @@ impl Request {
                 options,
                 self.deadline,
                 &cancelled,
-            )?;
-            let start = self.start.resolve(scan.graph())?;
-            let target = self
-                .target
-                .as_ref()
-                .map(|selector| selector.resolve(scan.graph()))
-                .transpose()?;
+            )
+            .map_err(ToolOutput::err)?;
+            let resolve = |selector: &Selector| {
+                selector
+                    .resolve(scan.graph())
+                    .map_err(|error| report_grammar_gaps(ToolOutput::err(error), scan.graph()))
+            };
+            let start = resolve(&self.start)?;
+            let target = self.target.as_ref().map(resolve).transpose()?;
             let forward_query = forward.then_some(Forward {
                 start,
                 depth: self.depth,
                 limit: self.limit,
             });
-            let graph = scan.finish(forward_query)?;
-            Ok::<_, String>((self, graph, start, target))
+            let graph = scan.finish(forward_query).map_err(ToolOutput::err)?;
+            Ok::<_, ToolOutput>((self, graph, start, target))
         })
         .await
-        .ok_or("Trace worker failed.")??;
-        walk::trace(&graph, &request, start, target, manager).await
+        .ok_or_else(|| ToolOutput::err("Trace worker failed."))??;
+        walk::trace(&graph, &request, start, target, manager)
+            .await
+            .map(|out| report_grammar_gaps(out, &graph))
+            .map_err(ToolOutput::err)
     }
 }
 
@@ -288,7 +312,8 @@ pub(crate) async fn run_trace_tool(
         .collect::<Vec<_>>();
     let deadline = Instant::now() + Duration::from_secs(cfg.call_timeout_secs.clamp(1, 300));
     let task = async {
-        Request::parse(parsed, &roots, deadline)?
+        Request::parse(parsed, &roots, deadline)
+            .map_err(ToolOutput::err)?
             .run(
                 roots,
                 analyzer,
@@ -300,8 +325,7 @@ pub(crate) async fn run_trace_tool(
     };
     let out = match await_with_cancel(task, cancel.as_ref(), CANCELLED).await {
         Ok(Ok(out)) => out,
-        Ok(Err(err)) => ToolOutput::err(err),
-        Err(out) => out,
+        Ok(Err(out)) | Err(out) => out,
     };
     report_output("trace", cwd, cfg, chars, out, enforce_char_and_byte_budget)
 }

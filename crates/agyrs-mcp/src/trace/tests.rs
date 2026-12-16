@@ -66,6 +66,76 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn trace_reports_missing_grammars_in_cross_language_scans_only() {
+    let fixture = Fixture::new();
+    for (file, source) in [
+        ("Service.cs", "class Service {}\n"),
+        ("service.php", "<?php echo 1;\n"),
+        ("service.rb", "puts 'ok'\n"),
+    ] {
+        fs::write(fixture.0.join(file), source).unwrap();
+    }
+    for args in [
+        json!({"symbol":"entry"}),
+        json!({"symbol":"entry","path":"main.rs","to":"mid"}),
+        json!({"symbol":"unknown"}),
+    ] {
+        let out = fixture.query(args.clone()).await;
+        assert_eq!(out.is_error, args["symbol"] == "unknown", "{}", out.text);
+        if !out.is_error {
+            assert!(out.text.contains("mid"), "{}", out.text);
+        }
+        for name in ["c-sharp", "php", "ruby"] {
+            assert_eq!(
+                out.text.contains(&format!("grammar '{name}'")),
+                !cfg!(feature = "full"),
+                "{}",
+                out.text
+            );
+        }
+        if !cfg!(feature = "full") {
+            let data = out.structured_content.unwrap();
+            assert_eq!(data["scan_complete"], false, "{data}: {}", out.text);
+            assert!(
+                data["reasons"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("missing_grammar"))
+            );
+        }
+    }
+    let tiny = run_trace_tool(
+        json!({"symbol":"entry","max_chars":64}),
+        &fixture.0,
+        ToolRuntimeConfig::default()
+            .with_workspace_engine(Some(agyrs_core::workspace::WorkspaceEngine::global())),
+        Arc::new(TreeSitterAstAnalyzer),
+        None,
+        &[],
+    )
+    .await;
+    assert!(
+        !tiny.is_error && tiny.text.chars().count() <= 64,
+        "{}",
+        tiny.text
+    );
+    let data = tiny.structured_content.unwrap();
+    assert_timings(&data);
+    if cfg!(feature = "full") {
+        assert!(data.get("missing_grammars").is_none(), "{data}");
+    } else {
+        assert_eq!(data["missing_grammars"], json!(["c-sharp", "php", "ruby"]));
+        assert_eq!(data["scan_complete"], false);
+        assert_eq!(data["results_omitted"], true);
+    }
+    let scoped = fixture
+        .query(json!({"symbol":"entry","path":"main.rs"}))
+        .await;
+    assert!(!scoped.text.contains("grammar"), "{}", scoped.text);
+    assert_eq!(scoped.structured_content.unwrap()["complete"], true);
+}
+
+#[tokio::test]
 async fn powershell_trace_prefers_static_imports_over_unrelated_names() {
     let fixture = Fixture::new();
     fs::write(

@@ -212,6 +212,10 @@ pub(super) fn render(
         coverage.scan_gap("incomplete_scan");
         flags.push("incomplete scan".to_string());
     }
+    for name in &result.missing_grammars {
+        coverage.scan_gap("missing_grammar");
+        flags.push(agyrs_core::lang::grammar_unavailable(name));
+    }
     if result.files_capped {
         coverage.omit("max_files");
         flags.push(format!("capped at {}", result.files.len()));
