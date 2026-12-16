@@ -60,7 +60,7 @@ fn location(
         || !is_safe_private_storage_dir(root, &path)
         || !is_safe_private_storage_dir(&path, private)
         || !is_safe_private_storage_dir(private, &path)
-        || canonicalize_best_effort(&path) != path
+        || strip_windows_verbatim(canonicalize_best_effort(&path)) != path
     {
         return None;
     }
@@ -538,6 +538,36 @@ mod tests {
             decode_kind: IndexedDecodeKind::Utf8,
             text: Some(text.into()),
         }
+    }
+
+    #[test]
+    fn long_local_paths_keep_shared_generations_outside_private_storage() {
+        let base = std::env::temp_dir().join(format!(
+            "agyrs-v3-long-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let root = base.join("repo");
+        let local = base.join("x".repeat(100)).join("y".repeat(100));
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let parser = || Arc::new(Parser("test/long", AtomicUsize::new(0))) as Arc<dyn AstAnalyzer>;
+        let host = base.join("host");
+        let writer = location(&local, &host, &root, parser()).expect("long local directory");
+        let dirty = Arc::new(AtomicBool::new(true));
+        save_repo_cache(
+            writer,
+            &root,
+            vec![write_entry(&root, "lib.rs", "fn example() {}")],
+            true,
+            Arc::clone(&dirty),
+        );
+        assert!(!dirty.load(Ordering::Acquire));
+        let reader = location(&local, &host, &root, parser()).expect("existing long directory");
+        assert_eq!(reader.load(&root).len(), 1);
+        assert!(location(&local, &reader.path, &root, parser()).is_none());
+        assert!(location(&local, &host, &local, parser()).is_none());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
