@@ -4,6 +4,21 @@ All notable changes to `agyrs` will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Wave 4 introduces optional Windows features for sharing a read-only V3 index, reusing workspace and language services across hosts, checking NTFS journal changes, enumerating directories in batches and receiving IOCP directory notifications. Each feature is opt-in.
+- Added read-only `analyze(action: "patch_impact")` previews with input revisions, caller analysis and suggested tests. Added bounded `doctor --performance` diagnostics and file-lock attribution on matching command failures.
+- Added an optional `slim` build that omits the C#, PHP and Ruby parsers. `schema --manifest` reports the compiled grammars.
+- Codex supervisors started with `AGYRS_HOT_RELOAD=1` can switch managed versions during plugin sync. They check the executable SHA-256, tool schemas, metadata and grammar support before handing off. Use `-NoReload` to skip signaling both hosts.
+
+### Fixed
+- Kept the shared broker alive when the initiating hot-reload host exits. Forwarded IPC writes now invalidate shared state, including when the broker pipe is briefly busy.
+- Fixed version discovery, repeated reloads and concurrent Codex switches. Compatible changes to parameter descriptions no longer block a switch.
+- Reported missing grammars in analysis, search and edit results. Strict syntax checks reject affected writes before publication. Preserved input revisions under tight patch preview budgets and honored anchors on insertion-only hunks.
+- Restored ordinary file operations within the active Codex worktree and recognized JavaScript standard output writes. Explicit read-only roots and protected paths remain guarded.
+- Fixed nonempty root removal notifications, directory timestamps on truncated scans and concurrent USN cursor writes. Scoped reads leave the full-scan cursor intact. Shared snapshots explicitly use the current user's SID as owner.
+
 ## [5.0.0] - 2026-12-13
 
 Major platform, intelligence, and dual-host release introducing lazy multi-language LSP (`rename_symbol`, `inspect`, `trace`, `code_actions`, `diagnostics`, `semantic_refs`), a unified 15-tool MCP surface with host profiles (Antigravity + Codex), out-of-workspace `PLUGIN_DATA` persistence & 4 lifecycle hooks, built-in `HOST_APPROVAL_REQUIRED` gating, Win32 IOCP process handling, and removal of the legacy WSL 2 runtime and standalone `agyrs-shell` binary.

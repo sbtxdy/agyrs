@@ -151,8 +151,10 @@ node scripts/verify-install.mjs --check-source
 - 在两个宿主中设置 `AGYRS_INDEX_SHARED=1`，可复用 `%LOCALAPPDATA%\agyrs-shared\index-cache` 下的 V3 只读快照。快照包含源码、三元组和符号，目录限当前用户访问。局部搜索按需校验记录。设置 `AGYRS_INDEX_DISK_CACHE=0` 可关闭磁盘缓存。共享缓存开启时，设置 `AGYRS_INDEX_USN=1` 可利用 NTFS 变更日志排除过期记录，游标保存在各宿主的 `PLUGIN_DATA`，复用前仍会核对文件变更标记。
 - 两个常驻宿主都设置 `AGYRS_WORKSPACE_BROKER=1` 后，可按需共享工作区索引和配置匹配的语言服务。最后一个客户端断开或空闲超时后，Broker 自动退出。`AGYRS_LSP_DISABLE=1` 也会禁用 Broker。
 - 设置 `AGYRS_NATIVE_SCAN=1` 启用批量目录枚举，设置 `AGYRS_NATIVE_WATCH=1` 启用 IOCP 目录监听。文件系统不支持时回退到常规扫描或监听。
-- 默认构建包含所有语法。使用 `cargo build --release -p agyrs-app --no-default-features --features slim` 可省略 C#、PHP、Ruby。用 `agyrs schema --manifest` 查看实际编入的语法。
-- 对启用了 `--hot-reload` 的 Codex 代理，运行 `agyrs reload --plugin-dir <启动代理的原版本目录> --codex-version <目标版本目录名> --expected-sha256 <十六进制摘要>` 可切换到同级受管版本。代理会先核对程序哈希和工具 Schema。
+- 默认构建包含所有语法。使用 `cargo build --release -p agyrs-app --no-default-features --features slim` 可省略 C#、PHP、Ruby。用 `agyrs schema --manifest` 查看实际编入的语法。纯文本搜索仍可用。对缺少语法的文件，`apply_edits` 在严格模式下拒绝写入，警告模式下提示缺口，关闭语法检查时跳过检查。
+- 启动 Codex 前设置 `AGYRS_HOT_RELOAD=1` 可开启热重载。同步脚本校验安装包后，会通知已开启的代理在空闲时切换。加 `-NoReload` 可跳过本次双端通知。未开启代理的旧会话需要重启才能加载新程序。
+- 从 Codex 受管版本目录运行 `agyrs reload --status --json` 可查看当前工作进程。手动切换用 `agyrs reload --codex-version <目标版本目录名> --expected-sha256 <64位十六进制摘要>`，可加 `--plugin-dir <原始或当前版本目录>` 限定代理。代理会核对程序哈希、工具契约与语法集合，不兼容时保留原进程。
+
 ## 工具能力一览
 
 默认统一暴露 **15 个 MCP 工具**（Generic **5 常驻**：`batch_search`、`apply_edits`、`quick_outline`、`read_slices`、`exec`；**10 懒加载**：`analyze`、`checkpoint`、`changes`、`rename_symbol`、`inspect`、`code_actions`、`trace`、`verify_delta`、`exec_batch`、`log_read`），可通过 `-ShellTools` 选装 `job_*`，配 **2 份整合技能**与 **4 项生命周期钩子**。`agyrs schema --manifest` 列出内置工具、各配置默认集合、常驻集合、内联上限和分析动作。当前所选配置的参数见 `agyrs schema [TOOL] --pretty`。不可退让契约见 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)。
@@ -337,7 +339,9 @@ Shell 紧凑纯文本首屏取内联预算和 `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES
 <details>
 <summary><b>正在运行 MCP 服务时如何安全升级 <code>agyrs.exe</code>？</b></summary>
 
-运行 `pwsh -File scripts/sync-plugin.ps1` 即可完成双端升级并自动核对两端文件与二进制指纹（仅升级 Antigravity 时加 `-HostTarget Antigravity`，需要只读核对时再运行 `pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity -Verify`）。脚本通过同目录改名旧映像实现锁安全热替换，保留用户自定义规则与配置（若旧版 `mcp_config.json` 或 `hooks.json` 缺少 `--ipc` 或 `PreToolUse`/`PostToolUse`/`PreInvocation` 等新默认项会给出非破坏性 `NOTICE` 提示），自动清理已退役旧技能目录，并通知常驻 `--hot-reload` 代理在空闲时蓝绿切换新进程，而 `PLUGIN_DATA` 持久化检查点会跨重启保留（`-NoReload` 仅跳过本次信号，`AGYRS_HOT_RELOAD=0` 可关闭常驻代理，也可通过 `agyrs reload --status` / `agyrs reload` 手动控制）。
+运行 `pwsh -File scripts/sync-plugin.ps1` 即可升级并校验两端。加 `-HostTarget Antigravity` 或 `-HostTarget Codex` 可指定单端，加 `-Verify` 可做只读校验。脚本通过同目录改名替换被占用的程序，保留自定义规则与配置，对缺少 IPC 或默认钩子的旧配置给出 `NOTICE` 提示，并清理已退役的技能目录。
+
+Antigravity 默认启用热重载。Codex 需要在启动前设置 `AGYRS_HOT_RELOAD=1`。代理会在空闲时切换工作进程，保留 `PLUGIN_DATA` 中的检查点。用 `-NoReload` 跳过本次通知，用 `AGYRS_HOT_RELOAD=0` 在启动时关闭代理，用 `agyrs reload --status` 查看切换进度。
 
 </details>
 
