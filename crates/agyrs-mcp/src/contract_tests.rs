@@ -287,6 +287,7 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("encoding", "--encoding"),
             ("max_chars", "--max-chars"),
             ("skeleton_fallback", "--skeleton-fallback"),
+            ("preview_lines", "--preview-lines"),
         ],
     );
 
@@ -786,6 +787,33 @@ async fn inline_semantic_tools_validate_against_the_call_budget_before_target_lo
                 out.text
             );
         }
+    }
+}
+
+#[tokio::test]
+async fn standalone_analysis_path_errors_identify_the_actual_argument() {
+    let max = agyrs_analyze::MAX_REPO_MAP_PATHS;
+    let mut too_many = vec!["--no-ipc".to_owned()];
+    for _ in 0..=max {
+        too_many.extend(["--focus".to_owned(), "src".to_owned()]);
+    }
+    let out = crate::cli::run_cli_subcommand("repo-map", &too_many, None).await;
+    assert_eq!(out.exit_code, 1, "{out:?}");
+    assert!(
+        out.stderr.contains("focus") && out.stderr.contains(&max.to_string()),
+        "{out:?}"
+    );
+
+    for (command, flags, field) in [
+        ("repo-map", vec!["--focus"], "focus[0]"),
+        ("refs", vec!["Symbol", "--def-file"], "def_file"),
+        ("repo-map", vec!["--path"], "paths[0]"),
+    ] {
+        let mut args: Vec<_> = flags.into_iter().map(str::to_owned).collect();
+        args.extend(["C:relative".to_owned(), "--no-ipc".to_owned()]);
+        let out = crate::cli::run_cli_subcommand(command, &args, None).await;
+        assert_eq!(out.exit_code, 1, "{out:?}");
+        assert!(out.stderr.contains(field), "{out:?}");
     }
 }
 
@@ -1959,6 +1987,22 @@ fn cli_help_numeric_bounds_match_domain_ssot() {
 
     // repo-map
     let repo_map = subcommand_help_text("repo-map").expect("repo-map help");
+    for (command, flag, max) in [
+        (
+            "repo-map",
+            "--path <PATH>",
+            agyrs_analyze::MAX_REPO_MAP_PATHS,
+        ),
+        (
+            "repo-map",
+            "--focus <PATH>",
+            agyrs_analyze::MAX_REPO_MAP_PATHS,
+        ),
+        ("pack", "--path <PATH>", agyrs_analyze::MAX_PACK_PATHS),
+    ] {
+        let line = find_help_line(subcommand_help_text(command).unwrap(), command, flag);
+        assert!(line.contains(&format!("max {max}")), "{line}");
+    }
     let rm_files = find_help_line(repo_map, "repo-map", "--max-files <N>");
     assert_eq!(
         parse_range_bounds_on_line(rm_files, "repo-map --max-files"),
@@ -2060,6 +2104,28 @@ fn cli_help_numeric_bounds_match_domain_ssot() {
 
 #[test]
 fn cli_help_and_schema_wording_match_actual_behavior() {
+    let root = root_help_text();
+    for usage in [
+        "code-actions --path FILE (--line N | --symbol NAME)",
+        "semantic-refs <FILE> (SYMBOL | --line N)",
+        "semantic-refs --symbol NAME [--scope PATH]",
+        "JSON on stdout",
+        "child exit code",
+        "124 on timeout",
+    ] {
+        assert!(root.contains(usage), "root help missing {usage}");
+    }
+
+    let checkpoint = subcommand_help_text("checkpoint").unwrap();
+    assert!(checkpoint.contains("`last` selects the latest transaction"));
+    assert!(checkpoint.contains("`initial` selects all transactions"));
+
+    let refs = subcommand_help_text("semantic-refs").unwrap();
+    assert!(refs.contains("Use --scope to limit results"));
+    assert!(refs.lines().any(|line| line.contains("--exclude-tests")
+        && line.contains("LSP")
+        && line.contains("AST")));
+
     let search_help = subcommand_help_text("search").expect("search help");
     assert!(
         !search_help.contains("\n\\"),
@@ -2075,6 +2141,10 @@ fn cli_help_and_schema_wording_match_actual_behavior() {
         !apply_help.contains("after commit"),
         "apply --format runs before commit"
     );
+
+    assert!(apply_help.contains("Language defaults to the file type"));
+    assert!(apply_help.contains("--format is supported with execution permission"));
+    assert!(apply_help.contains("AST rewrites reject --best-effort"));
 
     let apply_schema = registered_schema_by_name("apply_edits");
     let format_desc = apply_schema["properties"]["format"]["description"]

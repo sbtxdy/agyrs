@@ -764,7 +764,7 @@ impl McpHandler for McpServer {
             .map_err(RpcError::invalid_params)
     }
 
-    fn report_cancelled_tool(&self, name: &str) -> bool {
+    fn report_cancelled_tool(&self, name: &str, _args: &Value) -> bool {
         is_file_write_tool(name) || name == "checkpoint"
     }
 

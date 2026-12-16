@@ -17,6 +17,134 @@ fn base_ctx<'a>(command: &'a str, stderr: &'a str) -> FailureHintContext<'a> {
 }
 
 #[test]
+fn empty_search_requires_an_unambiguous_command_and_complete_silent_streams() {
+    for (command, runtime) in [
+        ("rg -n 'not|here' src", Runtime::Bash),
+        ("grep -q needle 'with spaces.txt'", Runtime::Bash),
+        ("git grep -F missing", Runtime::Bash),
+        ("rg -nL -g '*.rs' missing", Runtime::Bash),
+        ("grep -nevalue -- -L", Runtime::Bash),
+        ("git grep --fixed-strings -- -v", Runtime::Bash),
+        ("RG.EXE -e missing", Runtime::Pwsh),
+        (r"'C:/Program Files/bin/grep.exe' abc", Runtime::Bash),
+    ] {
+        let mut ctx = base_ctx(command, "");
+        ctx.runtime = runtime;
+        assert!(
+            diagnose_failure_hint(&ctx)
+                .unwrap()
+                .starts_with("No matches."),
+            "{command}"
+        );
+        ctx.merge_stderr = true;
+        assert!(diagnose_failure_hint(&ctx).is_some(), "{command}");
+        ctx.stdout = "error";
+        assert_eq!(diagnose_failure_hint(&ctx), None, "{command}");
+    }
+    for command in [
+        "rg",
+        "rg --files src",
+        "rg --type-list",
+        "rg --files-without-match agyrs README.md",
+        "rg --invert-match agyrs README.md",
+        "rg -iv agyrs README.md",
+        "rg -e -- -v README.md",
+        "rg --max-count=0 agyrs README.md",
+        "grep -im0 agyrs README.md",
+        "grep -Tv agyrs README.md",
+        "grep -inL agyrs README.md",
+        "grep --files-without-match agyrs README.md",
+        "git grep -L agyrs -- README.md",
+        "git grep -niL agyrs -- README.md",
+        "git grep --files-without agyrs -- README.md",
+        "git grep --not -e agyrs -- README.md",
+        "rgx test",
+        "git status",
+        "git grep",
+        "echo rg",
+        "rg abc || false",
+        "rg abc && false",
+        "rg abc | grep xyz",
+        "grep abc 2>/dev/null",
+        "rg abc; exit 1",
+        "rg $pattern",
+        "rg abc\nexit 1",
+        "rg.cmd missing",
+        "python -c 'rg abc'",
+    ] {
+        assert_eq!(
+            diagnose_failure_hint(&base_ctx(command, "")),
+            None,
+            "{command}"
+        );
+    }
+    let mut ctx = base_ctx("rg absent", "");
+    for code in [0, -1, 2, 127] {
+        ctx.exit_code = code;
+        assert_eq!(diagnose_failure_hint(&ctx), None, "exit={code}");
+    }
+    ctx.exit_code = 1;
+    ctx.runtime = Runtime::Python;
+    assert_eq!(diagnose_failure_hint(&ctx), None);
+    ctx.runtime = Runtime::Bash;
+    ctx.stderr_tail = Some("error");
+    assert_eq!(diagnose_failure_hint(&ctx), None);
+    ctx.stderr_tail = None;
+    ctx.stderr = "permission denied";
+    assert!(
+        diagnose_failure_hint(&ctx)
+            .unwrap()
+            .contains("refused access")
+    );
+    ctx.stderr = "";
+    let partial = OutputChannel::new(StreamEncoding::Auto, true);
+    partial.finish_interrupted();
+    ctx.stderr_channel = Some(&partial);
+    assert_eq!(diagnose_failure_hint(&ctx), None);
+    let raw = OutputChannel::new(StreamEncoding::Auto, true);
+    raw.push(b"\x1b[0m");
+    raw.finish();
+    ctx.stderr_channel = Some(&raw);
+    assert_eq!(diagnose_failure_hint(&ctx), None);
+    let empty = OutputChannel::new(StreamEncoding::Auto, true);
+    empty.finish();
+    ctx.stderr_channel = Some(&empty);
+    assert!(diagnose_failure_hint(&ctx).is_some());
+}
+
+#[test]
+fn native_search_classification_uses_argv_without_retaining_or_echoing_it() {
+    let cwd = Path::new(r"C:\work");
+    let mut ctx = base_ctx("git", "");
+    ctx.runtime = Runtime::Native;
+    let mut settings = FailureHintSettings::default();
+    for (program, args, expected) in [
+        ("git.exe", vec!["grep", "private-pattern"], true),
+        ("git.exe", vec!["diff", "--exit-code"], false),
+        ("git.exe", vec!["grep", "-inL", "private-pattern"], false),
+        ("grep.exe", vec!["-iv", "private-pattern"], false),
+        (
+            "rg.exe",
+            vec!["--files-without-match", "private-pattern"],
+            false,
+        ),
+        ("rg.exe", vec!["-nL", "private-pattern"], true),
+        ("grep.exe", vec!["private-pattern"], true),
+        ("rg.exe", vec!["--files", "private-pattern"], false),
+        ("rg.exe", vec!["private-pattern"], true),
+        ("rg.cmd", vec!["private-pattern"], false),
+    ] {
+        settings.set_native_search(
+            &cwd.join(program),
+            &args.into_iter().map(String::from).collect::<Vec<_>>(),
+        );
+        let hint = settings.settled_hint(&ctx, cwd);
+        assert_eq!(hint.is_some(), expected, "{program}");
+        assert!(!format!("{settings:?}{hint:?}").contains("private-pattern"));
+    }
+}
+
+#[test]
 fn diagnoses_apply_patch_and_ignores_unknown_missing_tools() {
     let mut unknown = base_ctx(
         "totally_custom_tool",
@@ -34,10 +162,10 @@ fn diagnoses_apply_patch_and_ignores_unknown_missing_tools() {
     assert!(hint.contains("git apply"), "hint={hint}");
     assert!(!hint.contains("edit_file") && !hint.contains("apply_patch"));
 
-    let codex = diagnose_for_host(&patch, HostKind::Codex, None).unwrap();
+    let codex = diagnose_for_host(&patch, HostKind::Codex, None, false).unwrap();
     assert!(codex.contains("apply_patch tool") && codex.contains("apply_edits"));
     assert!(!codex.contains("edit_file") && !codex.contains("write_file"));
-    let agy = diagnose_for_host(&patch, HostKind::Antigravity, None).unwrap();
+    let agy = diagnose_for_host(&patch, HostKind::Antigravity, None, false).unwrap();
     assert!(agy.contains("edit_file") && agy.contains("write_file") && agy.contains("apply_edits"));
     assert!(!agy.contains("apply_patch"));
 }

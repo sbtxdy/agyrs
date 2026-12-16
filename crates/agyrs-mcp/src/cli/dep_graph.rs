@@ -74,7 +74,7 @@ impl DepGraphFlags {
 }
 
 #[derive(Debug, Parser)]
-struct DepGraphCliArgs {
+pub(super) struct DepGraphCliArgs {
     #[command(flatten)]
     flags: DepGraphFlags,
     #[command(flatten)]

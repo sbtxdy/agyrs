@@ -1,0 +1,16 @@
+{
+  "agyrs-read-preview": {
+    "PostToolUse": [
+      {
+        "matcher": "^read_file$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "__AGYRS_BIN_CMD__ hook-post-tool --preview-lines __AGYRS_READ_PREVIEW_LINES__",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

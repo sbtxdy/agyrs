@@ -8,6 +8,9 @@
 mod dispatch;
 mod framing;
 mod inbound;
+mod order;
+
+pub use order::{CallQueue, CallTurn};
 
 pub use dispatch::{META_PROTOCOL_VERSION_KEY, META_SERVER_INFO_KEY};
 pub use framing::{
@@ -165,6 +168,7 @@ pub struct RequestContext {
     pub peer: PeerHandle,
     pub modern_2026: bool,
     pub entered_at: std::time::Instant,
+    pub turn: Option<CallTurn>,
 }
 
 /// Application-level MCP session handler invoked by [`PeerDriver`].
@@ -229,8 +233,13 @@ pub trait McpHandler: Send + Sync + 'static {
     fn list_tools_raw_json_2026(&self) -> Option<&str> {
         None
     }
-    /// An accepted transaction can return its final effects after explicit cancellation.
-    fn report_cancelled_tool(&self, _name: &str) -> bool {
+    /// Called on the reader before spawning a handler. Only reserve a position,
+    /// with no waiting, I/O or argument cloning on this path.
+    fn reserve_tool_call(&self, _name: &str, _arguments: &Value) -> Option<CallTurn> {
+        None
+    }
+    /// An accepted operation can return its final effects after explicit cancellation.
+    fn report_cancelled_tool(&self, _name: &str, _arguments: &Value) -> bool {
         false
     }
     fn server_name(&self) -> &'static str {

@@ -3,8 +3,8 @@
 use super::ExecutionService;
 use crate::exec::Heartbeat;
 use crate::jobs::{
-    JobListRequest, PreparedRead, ReadJobRequest, StopJobRequest, StopJobsRequest,
-    list_job_summaries, prepare_read, read_prepared_job, stop_job, stop_jobs,
+    JobListRequest, PreparedRead, ReadJobRequest, StopJobRequest, StopJobsRequest, WriteJobRequest,
+    list_job_summaries, prepare_read, read_prepared_job, stop_job, stop_jobs, write_job,
 };
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
@@ -39,6 +39,15 @@ impl ExecutionService {
     /// `job_list` query against this session's jobs and retained foreground logs.
     pub fn list_jobs(&self, req: &JobListRequest, compact_screen_budget: Option<usize>) -> Value {
         list_job_summaries(&self.jobs, req, compact_screen_budget)
+    }
+
+    /// Write only to a job started with interactive stdin in this session.
+    pub(crate) async fn write_job(
+        &self,
+        req: &WriteJobRequest,
+        cancel: CancellationToken,
+    ) -> Value {
+        write_job(req, &self.jobs, &cancel, &self.shutdown).await
     }
 
     /// Stop one job's owned process tree in this session.

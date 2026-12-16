@@ -22,6 +22,7 @@ function findWindowsShell() {
 }
 
 function runSyncScript({
+  shell,
   repoRoot,
   cwd = repoRoot,
   pluginDir,
@@ -32,6 +33,7 @@ function runSyncScript({
   shellTools = "",
   shellEagerTools = "",
   toolLoading = "",
+  readPreviewLines,
   shellBashPath = "",
   scrubEnv = undefined,
   preserveEnv = "",
@@ -46,7 +48,6 @@ function runSyncScript({
   env,
 }) {
   assert.ok(env, "runSyncScript must receive an explicit sandboxed env");
-  const shell = findWindowsShell();
   const script = path.join(repoRoot, "scripts", "sync-plugin.ps1");
   const args = [
     "-NoProfile",
@@ -69,6 +70,7 @@ function runSyncScript({
     args.push("-ShellEagerTools", shellEagerTools);
   }
   if (toolLoading) args.push("-ToolLoading", toolLoading);
+  if (readPreviewLines !== undefined) args.push("-ReadPreviewLines", String(readPreviewLines));
   if (shellBashPath) {
     args.push("-ShellBashPath", shellBashPath);
   }
@@ -96,6 +98,11 @@ function runSyncScript({
     stdio: ["ignore", "pipe", "pipe"],
   });
   return stdout;
+}
+
+function createSyncRunner(isolatedEnv) {
+  const shell = findWindowsShell();
+  return (opts, session = {}) => runSyncScript({ ...opts, shell, env: { ...isolatedEnv, ...session } });
 }
 
 function sha256File(filePath) {
@@ -259,6 +266,101 @@ function stopChild(child) {
   });
 }
 
+export function readPreviewSync({ repoRoot, binPath, baseTmp, runVerifyInstall }) {
+  const root = path.join(baseTmp, "read preview");
+  const state = path.join(root, "state");
+  const pluginDir = path.join(root, "preview $& $$ plugin");
+  const bin = path.join(pluginDir, "bin", "agyrs.exe");
+  const hooks = path.join(pluginDir, "hooks.json");
+  const manifest = path.join(pluginDir, ".install-manifest.json");
+  const previewEnv = buildIsolatedEnv(state, {
+    HOME: root, USERPROFILE: root, APPDATA: state, CODEX_HOME: path.join(state, "codex"),
+  });
+  const runSync = createSyncRunner(previewEnv);
+  const verifyInstall = () =>
+    runVerifyInstall(["--plugin-dir", pluginDir, "--mode", "code-only", "--json"], previewEnv);
+  const sync = (readPreviewLines, opts = {}) => runSync({
+    repoRoot, pluginDir, binPath, readPreviewLines, skipShell: true, noReload: true, ...opts,
+  });
+  for (const invalid of ["-1", "1.5", "1 --unexpected", "18446744073709551616"]) {
+    assert.throws(() => sync(invalid, { dryRun: true }), error =>
+      error.status !== 0 && /ReadPreviewLines requires a positive decimal integer/.test(error.stderr));
+  }
+  assert.throws(() => sync(150, { hostTarget: "Codex", skipShell: false, dryRun: true }), /only to Antigravity/);
+  const dryRun = sync(150, { hostTarget: null, skipShell: false, dryRun: true });
+  assert.match(dryRun, /\[DryRun\] Antigravity read_file preview: -ReadPreviewLines 150/);
+  assert.doesNotMatch(dryRun, /Would install and verify the Codex plugin/);
+  assert.equal(fs.existsSync(pluginDir), false);
+  sync(150);
+  const { raw, parsed } = readJsonNoBom(hooks);
+  const quotedBin = `"${bin}"`;
+  const base = fs.readFileSync(path.join(repoRoot, "plugin", "hooks.template.json"), "utf8")
+    .replaceAll("__AGYRS_BIN_CMD__", () => JSON.stringify(quotedBin).slice(1, -1));
+  assert.deepEqual(parsed, {
+    ...JSON.parse(base),
+    "agyrs-read-preview": { PostToolUse: [{
+      matcher: "^read_file$",
+      hooks: [{ type: "command", command: `${quotedBin} hook-post-tool --preview-lines 150`, timeout: 5 }],
+    }] },
+  });
+  assert.match(sync(150, { verify: true }), /Verified Antigravity read_file preview/);
+  assert.equal(JSON.parse(verifyInstall()).ok, true);
+  for (const [label, mutated, pattern] of [
+    [
+      "unrendered placeholder",
+      raw.replace("--preview-lines 150", "--preview-lines __AGYRS_READ_PREVIEW_LINES__"),
+      /__AGYRS_READ_PREVIEW_LINES__/,
+    ],
+    [
+      "zero preview limit",
+      raw.replace("--preview-lines 150", "--preview-lines 0"),
+      /hook-post-tool --preview-lines <positive integer>/,
+    ],
+    [
+      "wrong matcher",
+      raw.replace('"matcher": "^read_file$"', '"matcher": "read_file"'),
+      /requires matcher '\^read_file\$'/,
+    ],
+  ]) {
+    fs.writeFileSync(hooks, mutated);
+    let failed = false;
+    try {
+      verifyInstall();
+    } catch (err) {
+      failed = true;
+      const report = JSON.parse(err.stdout || "{}");
+      assert.equal(report.ok, false, `${label} must fail verify-install`);
+      assert.ok(
+        (report.errors || []).some(msg => pattern.test(msg)),
+        `${label} missing expected error: ${JSON.stringify(report.errors)}`,
+      );
+    }
+    assert.ok(failed, `verify-install must reject ${label}`);
+  }
+  fs.writeFileSync(hooks, raw);
+  assert.throws(() => sync(0, { verify: true }), /read_file preview mismatch/);
+  sync(undefined);
+  assert.equal(readJsonNoBom(hooks).raw, raw);
+  assert.equal(readJsonNoBom(manifest).parsed.hooks_customized, false);
+  const crlf = text => text.replace(/\r?\n/g, "\r\n");
+  fs.writeFileSync(hooks, crlf(raw));
+  sync(80);
+  assert.equal(readJsonNoBom(hooks).raw, crlf(raw).replace("--preview-lines 150", "--preview-lines 80"));
+  sync(0);
+  assert.equal(readJsonNoBom(hooks).raw, crlf(base));
+  assert.match(sync(0, { verify: true }), /Verified Antigravity read_file preview/);
+  sync(150);
+  assert.equal(readJsonNoBom(hooks).raw, crlf(raw));
+  const custom = raw.replace("hook-pre-tool", "hook-pre-tool --custom");
+  fs.writeFileSync(hooks, custom);
+  const priorManifest = sha256File(manifest);
+  for (const opts of [{ dryRun: true }, { forceTemplates: true }, { verify: true }]) {
+    assert.throws(() => sync(0, opts), /Custom hooks.json preserved/);
+    assert.equal(readJsonNoBom(hooks).raw, custom);
+    assert.equal(sha256File(manifest), priorManifest);
+  }
+}
+
 /**
  * S11: End-to-end verification of `scripts/sync-plugin.ps1` (Windows) in an
  * isolated temp directory with spaces in its path — never touching the user's
@@ -274,12 +376,12 @@ export async function s11PluginPackagingAndSync({
   const stateDir = path.join(baseTmp, "state");
   const codexHome = path.join(stateDir, "codex-home");
   const isolatedEnv = buildIsolatedEnv(stateDir, { CODEX_HOME: codexHome, PATH: `${stateDir};${process.env.PATH}` });
-  const runSync = (opts, session = {}) => runSyncScript({ ...opts, env: { ...isolatedEnv, ...session } });
+  const runSync = createSyncRunner(isolatedEnv);
   const verifyScript = path.join(repoRoot, "scripts", "verify-install.mjs");
-  const runVerifyInstall = (verifyArgs) =>
+  const runVerifyInstall = (verifyArgs, session = {}) =>
     execFileSync(process.execPath, [verifyScript, ...verifyArgs], {
       cwd: repoRoot,
-      env: isolatedEnv,
+      env: { ...isolatedEnv, ...session },
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -302,6 +404,7 @@ export async function s11PluginPackagingAndSync({
   let lockHolder = null;
   let sourceLockHolder = null;
   try {
+    readPreviewSync({ repoRoot, binPath, baseTmp, runVerifyInstall });
     // 1. Dry-run (code-only via -SkipShell) must not mutate disk.
     const dryOut = runSync({
       repoRoot,
@@ -353,6 +456,25 @@ export async function s11PluginPackagingAndSync({
     assert.match(codeVerify.checks.hook_trigger, /^unverified/);
     assert.match(codeVerify.checks.transaction_ownership, /^unverified/);
     assert.equal(codeVerify.errors.length, 0);
+
+    // A stale Cargo build must not override an explicit candidate, even from a different cwd.
+    const cargoTarget = path.join(baseTmp, "cargo target");
+    const otherBin = path.join(cargoTarget, "release", binName);
+    fs.mkdirSync(path.dirname(otherBin), { recursive: true });
+    fs.writeFileSync(otherBin, "hash this file without executing it");
+    const targetEnv = { CARGO_TARGET_DIR: path.relative(repoRoot, cargoTarget) };
+    const verifyOpts = { repoRoot, cwd: stateDir, pluginDir, verify: true };
+    const buildMismatch = /Binary SHA-256 mismatch against .*cargo target/;
+    assert.match(runSync(verifyOpts, targetEnv), buildMismatch);
+    assert.doesNotMatch(runSync({ ...verifyOpts, binPath }, targetEnv), buildMismatch);
+    assert.throws(
+      () => runSync({ ...verifyOpts, binPath: otherBin }),
+      error => error.status === 1 && buildMismatch.test(error.stderr),
+    );
+    assert.throws(
+      () => runVerifyInstall(["--plugin-dir", pluginDir, "--strict-source", "--json"], targetEnv),
+      error => error.status === 1 && JSON.parse(error.stdout).errors.some(issue => buildMismatch.test(issue)),
+    );
 
     assert.ok(fs.existsSync(targetBin), `Missing installed binary: ${targetBin}`);
     assert.ok(fs.existsSync(path.join(pluginDir, "plugin.json")), "Missing plugin.json");
@@ -563,7 +685,8 @@ export async function s11PluginPackagingAndSync({
     const codexTools = codexServer.args.at(-1);
     const reloadArgs = codexServer.args.includes("--hot-reload") ? ["--hot-reload"] : [];
     assert.deepEqual(codexServer.args, ["mcp", "--ipc", ...reloadArgs, "--tools", codexTools]);
-    assert.equal(new Set(codexTools.split(",")).size, 19);
+    assert.equal(new Set(codexTools.split(",")).size, 20);
+    assert.ok(codexTools.split(",").includes("job_write"));
     assert.ok(codexTools.split(",").includes("job_wait"));
     assert.equal(fs.existsSync(path.join(codexPackage, "hooks", "codex_hook.py")), false);
     assert.equal(fs.existsSync(path.join(codexPackage, "bin", "start-mcp.cmd")), false);

@@ -9,6 +9,7 @@ pub(crate) struct TestEvidence {
     pub ran: Option<bool>,
     pub count: Option<u64>,
     pub ambiguous: bool,
+    pub empty_go_packages: usize,
 }
 
 fn count(line: &str) -> Option<u64> {
@@ -67,7 +68,7 @@ fn count(line: &str) -> Option<u64> {
 }
 
 // pytest (including quiet output). Never count a collection line as execution.
-fn pytest_count(line: &str) -> Option<u64> {
+pub(super) fn pytest_count(line: &str) -> Option<u64> {
     let summary = line.trim_matches('=').trim();
     if !summary.starts_with(|c: char| c.is_ascii_digit()) {
         return None;
@@ -112,9 +113,12 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
     let mut incomplete_count = has_gap || node.ambiguous;
     let mut collection = false;
     let mut go_outcomes = 0u64;
+    let mut empty_go_packages = 0;
     for &line in lines {
         if let Some(value) = parse_go_test_summary_count(line) {
             if value == 0 {
+                // Count package rows, not their optional "testing: warning" preambles.
+                empty_go_packages += usize::from(line.contains('\t'));
                 zero = true;
                 continue;
             }
@@ -168,6 +172,7 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
         ran,
         count,
         ambiguous: node.ambiguous && ran.is_none(),
+        empty_go_packages,
     }
 }
 

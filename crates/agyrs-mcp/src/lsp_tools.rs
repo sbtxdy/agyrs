@@ -39,7 +39,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const MAX_READ_BYTES_FOR_LSP: u64 = 4 * 1024 * 1024;
-const MAX_DIAG_PATHS: usize = 20;
+pub(crate) const MAX_DIAG_PATHS: usize = 20;
 pub(crate) const DEFAULT_LSP_RESULTS: usize = 60;
 pub(crate) const MAX_RESULTS_CEILING: usize = 200;
 pub(crate) const MIN_LSP_CHARS: usize = 64;

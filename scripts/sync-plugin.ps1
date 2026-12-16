@@ -5,6 +5,9 @@
     Hot-swap bin/agyrs.exe, render mcp_config.json and hooks.json, and sync skills and routing rules.
     -HostTarget selects a single host. -InstallCodex:$false limits Codex to the marketplace.
     -SkipShell selects Antigravity code-only. -Verify checks existing installs without writing.
+    -ReadPreviewLines N opts Antigravity read_file into previews. Use 0 to disable.
+    This option selects Antigravity unless -HostTarget All is explicit. Custom hooks stay untouched.
+    -BinaryPath selects an existing engine. With -Verify its SHA-256 must match the selected installation.
     -NoReload skips signaling active supervisors on both hosts. Codex requires opt-in at startup.
     -ToolLoading lazy removes per-tool eager settings; -ToolLoading eager enables preloading.
 #>
@@ -31,7 +34,8 @@ param(
     [ValidateSet("Antigravity", "Codex", "All")]
     [string]$HostTarget = "All",
     [string]$CodexDir = "",
-    [switch]$InstallCodex
+    [switch]$InstallCodex,
+    [string]$ReadPreviewLines
 )
 
 Set-StrictMode -Version Latest
@@ -39,7 +43,15 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $PSScriptRoot "build-snapshot.ps1")
 . (Join-Path $PSScriptRoot "test-guards.ps1")
 
-if (-not $PSBoundParameters.ContainsKey('HostTarget') -and ($SkipShell -or $SkipSkills)) {
+$ExplicitReadPreview = $PSBoundParameters.ContainsKey('ReadPreviewLines')
+if ($ExplicitReadPreview) {
+    $count = [uint64]0
+    if ($ReadPreviewLines -cnotmatch '\A(?:0|[1-9][0-9]{0,19})\z' -or -not [uint64]::TryParse($ReadPreviewLines, [ref]$count)) {
+        throw '-ReadPreviewLines requires a positive decimal integer, or 0 to disable.'
+    }
+    if ($HostTarget -eq 'Codex') { throw '-ReadPreviewLines applies only to Antigravity.' }
+}
+if (-not $PSBoundParameters.ContainsKey('HostTarget') -and ($SkipShell -or $SkipSkills -or $ExplicitReadPreview)) {
     $HostTarget = 'Antigravity'
 }
 if (-not $PSBoundParameters.ContainsKey('InstallCodex')) {
@@ -116,6 +128,7 @@ $SourceManifestPath = Join-Path $SourcePluginDir "plugin.json"
 $SourceAssetsDir = Join-Path $SourcePluginDir "assets"
 $SourceMcpTemplate = Join-Path $SourcePluginDir "mcp_config.template.json"
 $SourceHooksTemplate = Join-Path $SourcePluginDir "hooks.template.json"
+$SourceReadPreviewTemplate = Join-Path $SourcePluginDir "hooks.read-preview.template.json"
 $SourceRulesDir = Join-Path $SourcePluginDir "rules"
 $SourceWindowsRulePath = Join-Path $SourceRulesDir "AGENTS.windows.md"
 $SourceWindowsCodeRulePath = Join-Path $SourceRulesDir "AGENTS.windows-code.md"
@@ -301,6 +314,76 @@ function Invoke-PluginReload {
     }
 }
 
+function ConvertTo-JsonStringContent {
+    param([string]$Value)
+    return $Value.Replace('\', '\\').Replace('"', '\"')
+}
+
+function Get-RenderedHooks {
+    param([string]$Lines, [string]$Eol = "`n")
+    $text = [IO.File]::ReadAllText($SourceHooksTemplate).Replace("`r`n", "`n")
+    if ($Lines -ne '0') {
+        # Join the two known objects as text. Only the optional top-level
+        # group changes, including on Windows PowerShell 5.1.
+        $fragment = [IO.File]::ReadAllText($SourceReadPreviewTemplate).Replace("`r`n", "`n")
+        $fragment = $fragment.Replace('__AGYRS_READ_PREVIEW_LINES__', $Lines)
+        $text = $text.Substring(0, $text.LastIndexOf('}')).TrimEnd() + ",`n" + $fragment.Substring(1).TrimStart("`n")
+    }
+    $hookCmdBin = if ($TargetExe -match '\s') { "`"$TargetExe`"" } else { $TargetExe }
+    $jsonHookBin = ConvertTo-JsonStringContent -Value $hookCmdBin
+    return $text.Replace('__AGYRS_BIN_CMD__', $jsonHookBin).Replace("`n", $Eol)
+}
+
+function Get-AntigravityHookPlan {
+    $exists = Test-Path -LiteralPath $TargetHooksConfig
+    $plan = @{ Render = $false; Customized = $false; Previous = $null; Text = $null }
+    if (-not $ExplicitReadPreview -and -not (Test-Path -LiteralPath $SourceHooksTemplate -PathType Leaf)) {
+        $plan.Customized = $exists
+        return $plan
+    }
+    $current = '0'
+    $eol = "`n"
+    if ($exists -and ($ExplicitReadPreview -or -not $ForceTemplates)) {
+        # Match the entire rendered file. A recognisable group or manifest
+        # flag alone must never grant permission to replace user changes.
+        $installed = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($TargetHooksConfig))
+        if ($installed.Contains("`r`n")) { $eol = "`r`n" }
+        if ($installed -cmatch ' hook-post-tool --preview-lines ([1-9][0-9]{0,19})"') { $current = $Matches[1] }
+        $plan.Previous = $installed
+        $plan.Customized = ($current -ne '0' -and -not (Test-Path -LiteralPath $SourceReadPreviewTemplate -PathType Leaf)) -or
+            -not $installed.Equals((Get-RenderedHooks $current $eol), [StringComparison]::Ordinal)
+        if ($ExplicitReadPreview -and $plan.Customized) {
+            throw "Custom hooks.json preserved at $TargetHooksConfig. Manually merge only agyrs-read-preview from $SourceReadPreviewTemplate (use the JSON-escaped binary command from agyrs-invalidate for __AGYRS_BIN_CMD__ and the line count for __AGYRS_READ_PREVIEW_LINES__), or remove that group to disable."
+        }
+    }
+    if ($ExplicitReadPreview) {
+        $plan.Text = Get-RenderedHooks $ReadPreviewLines $eol
+        $plan.Render = -not $exists -or $current -cne $ReadPreviewLines
+        if ($Verify -and $plan.Render) {
+            throw "Antigravity read_file preview mismatch. Expected -ReadPreviewLines $ReadPreviewLines in $TargetHooksConfig."
+        }
+        if ($DryRun) { Write-Host "[DryRun] Antigravity read_file preview: -ReadPreviewLines $ReadPreviewLines (0 disables)." }
+    } elseif ($ForceTemplates -or -not $exists) {
+        $plan.Text = Get-RenderedHooks '0'
+        $plan.Render = $true
+    }
+    return $plan
+}
+
+function Test-ReadPreviewEngine {
+    param([string]$Image)
+    if (-not $ExplicitReadPreview -or $ReadPreviewLines -eq '0') { return }
+    $sample = '{"hookEventName":"PostToolUse","toolCall":{"name":"read_file","args":{"Path":"probe.rs"}},"result":"Showing lines 1-2 of 2\n1: first\n2: second"}'
+    $reply = Invoke-PluginEngine $Image @('hook-post-tool', '--preview-lines', '1') 'antigravity' $null $sample
+    if ($reply.ExitCode -ne 0 -or -not $reply.Stdout -or
+        (Get-ConfigField ($reply.Stdout | ConvertFrom-Json) 'overwriteResult') -notlike 'Showing lines 1-1 of 2*') {
+        throw 'This agyrs engine does not support read_file previews. Rebuild before enabling -ReadPreviewLines.'
+    }
+}
+
+if ($HostTarget -ne 'Codex' -and ($ExplicitReadPreview -or -not $Verify)) {
+    $hooksPlan = Get-AntigravityHookPlan
+}
 if ($HostTarget -ne "Antigravity") {
     if (-not $CodexDir) { $CodexDir = Join-Path (Split-Path $RepoRoot -Parent) "agyrs-codex" }
     $CodexDir = Resolve-CallerAbsolutePath -InputPath $CodexDir -BaseDir $CallerCwd
@@ -335,6 +418,9 @@ function Test-AntigravityInstall {
         throw "Node.js (`node`) is required for -Verify."
     }
     $verifyArgs = @($VerifyScriptPath, "--plugin-dir", $PluginDir)
+    if ($BinaryPath) {
+        $verifyArgs += @("--binary-path", $BinaryPath)
+    }
     if ($HasCargoToml) {
         $verifyArgs += "--check-source"
     }
@@ -343,6 +429,13 @@ function Test-AntigravityInstall {
     }
     & $nodeCmd.Source @verifyArgs
     if ($LASTEXITCODE -ne 0) { throw "Antigravity installation verification failed." }
+    if ($ExplicitReadPreview) {
+        if (-not [IO.File]::ReadAllText($TargetHooksConfig).Equals($hooksPlan.Text, [StringComparison]::Ordinal)) {
+            throw 'Antigravity hooks.json changed during verification.'
+        }
+        Test-ReadPreviewEngine $TargetExe
+        Write-Host "Verified Antigravity read_file preview: -ReadPreviewLines $ReadPreviewLines (0 disables)."
+    }
 }
 
 if ($Verify) {
@@ -380,11 +473,6 @@ function Invoke-Step {
             throw "Step '$Label' $($_.Exception.Message)."
         }
     }
-}
-
-function ConvertTo-JsonStringContent {
-    param([string]$Value)
-    return $Value.Replace('\', '\\').Replace('"', '\"')
 }
 
 function Write-Utf8NoBom {
@@ -1303,12 +1391,7 @@ try {
         $SourceWindowsCodeRulePath
     }
 
-    $hookCmdBin = if ($TargetExe -match '\s') { "`"$TargetExe`"" } else { $TargetExe }
-    $jsonHookBin = ConvertTo-JsonStringContent -Value $hookCmdBin
-    $defaultHooks = if (Test-Path -LiteralPath $SourceHooksTemplate -PathType Leaf) {
-        (Get-Content -LiteralPath $SourceHooksTemplate -Raw -Encoding UTF8).Replace("__AGYRS_BIN_CMD__", $jsonHookBin)
-    }
-    $renderHooks = ($null -ne $defaultHooks -and ($ForceTemplates -or -not (Test-Path -LiteralPath $TargetHooksConfig)))
+    Test-ReadPreviewEngine $ReleaseExe
 
     if ($DryRun) {
         if ($AutoDetectedSiblingBinary) {
@@ -1347,7 +1430,7 @@ try {
                 Write-Host "[DryRun] NOTICE: Review preserved settings ($($hintNames -join '; '))." -ForegroundColor Yellow
             }
         }
-        if ($renderHooks) {
+        if ($hooksPlan.Render) {
             Write-Host "[DryRun] Would render $SourceHooksTemplate -> $TargetHooksConfig" -ForegroundColor Yellow
         } elseif (Test-Path -LiteralPath $TargetHooksConfig -PathType Leaf) {
             $hookHints = @(Get-PreservedHooksUpgradeHints -HooksPath $TargetHooksConfig)
@@ -1481,13 +1564,26 @@ try {
         Sync-DirectoryInPlace -SourceDir $SourceAssetsDir -DestDir $TargetAssetsDir
     }
 
-    $hooksCustomized = $false
-    if ($renderHooks) {
+    if ($hooksPlan.Render) {
         Write-Host "==> Rendering hooks.json -> $TargetHooksConfig" -ForegroundColor Cyan
-        Write-Utf8NoBom -Path $TargetHooksConfig -Content $defaultHooks
+        $pendingHooks = "$TargetHooksConfig.tmp.$([guid]::NewGuid().ToString('N'))"
+        try {
+            Write-Utf8NoBom -Path $pendingHooks -Content $hooksPlan.Text
+            if ($null -ne $hooksPlan.Previous) {
+                $current = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($TargetHooksConfig))
+                if (-not $current.Equals($hooksPlan.Previous, [StringComparison]::Ordinal)) {
+                    throw 'hooks.json changed during sync. Preserving it. Review before retrying.'
+                }
+            }
+            if ($null -ne $hooksPlan.Previous -or ($ForceTemplates -and -not $ExplicitReadPreview -and (Test-Path -LiteralPath $TargetHooksConfig))) {
+                [IO.File]::Replace($pendingHooks, $TargetHooksConfig, [NullString]::Value)
+            } else {
+                [IO.File]::Move($pendingHooks, $TargetHooksConfig)
+            }
+        } finally {
+            if (Test-Path -LiteralPath $pendingHooks) { Remove-Item -LiteralPath $pendingHooks -Force }
+        }
     } elseif (Test-Path -LiteralPath $TargetHooksConfig -PathType Leaf) {
-        $installedHooks = Get-Content -LiteralPath $TargetHooksConfig -Raw -Encoding UTF8
-        $hooksCustomized = ($installedHooks -replace "\r\n", "`n") -cne ($defaultHooks -replace "\r\n", "`n")
         $hookHints = @(Get-PreservedHooksUpgradeHints -HooksPath $TargetHooksConfig)
         if ($hookHints.Count -gt 0) {
             Write-Host "NOTICE: Existing hooks.json was preserved without overwriting ($($hookHints -join '; ')). Pass -ForceTemplates or update hooks.json manually to enable." -ForegroundColor Yellow
@@ -1606,7 +1702,7 @@ try {
         binaries = $binariesMap
         bundle_sha256 = $bundleFp.bundle_sha256
         rules_customized = $RulesCustomized
-        hooks_customized = $hooksCustomized
+        hooks_customized = $hooksPlan.Customized
         managed_files = $bundleFp.files
     }
     $manifestJson = ($installManifestObj | ConvertTo-Json -Depth 10).Replace("`r`n", "`n") + "`n"

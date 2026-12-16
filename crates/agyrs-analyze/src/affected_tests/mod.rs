@@ -666,7 +666,7 @@ fn render_checks(
     mut coverage: agyrs_core::continuation::Coverage,
 ) -> Report {
     const HEADER: &str = "Suggested Checks (run each command from the workspace root)";
-    const CARGO_NOTE: &str = " (0 tests total = compilation only)";
+    const CARGO_NOTE: &str = " (Cargo success with 0 tests confirms compilation only)";
     let mut out = String::from(HEADER);
     if ranked.is_empty() {
         out.push_str("\nNo matching test command found within the scan and output limits.");

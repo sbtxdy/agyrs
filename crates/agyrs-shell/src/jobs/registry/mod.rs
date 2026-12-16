@@ -437,6 +437,8 @@ impl JobRegistry {
             jobs
         };
 
+        let drain_budget = Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS + KILL_GRACE_MS);
+        let finish_deadline = tokio::time::Instant::now() + drain_budget;
         let mut join_set = JoinSet::new();
         for job in &all_jobs {
             let needs_stop = job.is_running()
@@ -451,11 +453,8 @@ impl JobRegistry {
                 let was_running = job_clone.is_running();
                 let mut res = job_clone.handle.stop(KillReason::Shutdown, 0).await;
                 if was_running {
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(EXIT_DRAIN_HARD_CAP_MS + KILL_GRACE_MS),
-                        job_clone.handle.wait_settled(),
-                    )
-                    .await;
+                    let _ =
+                        tokio::time::timeout(drain_budget, job_clone.handle.wait_settled()).await;
                     if job_clone.handle.is_exited()
                         && job_clone.handle.command_job().is_some()
                         && job_clone.handle.has_live_descendants()
@@ -476,6 +475,20 @@ impl JobRegistry {
                 && ok
             {
                 stopped_evicted.push(id);
+            }
+        }
+
+        // A settled process can still have a pending check and finish audit. Drain
+        // observers outside the registry lock, sharing the original deadline so
+        // neither an unresponsive check nor the number of jobs extends teardown.
+        for job in &all_jobs {
+            if job.handle.is_settled()
+                && tokio::time::timeout_at(finish_deadline, job.wait_finished())
+                    .await
+                    .is_err()
+            {
+                eprintln!("agyrs-shell: shutdown deadline reached before all job records finished");
+                break;
             }
         }
 

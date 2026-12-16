@@ -63,7 +63,7 @@ fn parse_positive_limit(raw: &str) -> Result<usize, String> {
     Err("--limit requires a positive integer.".to_string())
 }
 
-fn build_audit_filter(args: &AuditQueryArgs) -> Result<AuditFilter, String> {
+pub(super) fn build_audit_filter(args: &AuditQueryArgs) -> Result<AuditFilter, String> {
     let id = match args.id.as_deref() {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -152,6 +152,9 @@ fn format_summary_line(rec: &AuditRecord) -> String {
     };
 
     let mut parts = vec![when, tool.to_string(), outcome];
+    if let Some(reason) = rec.lifecycle_reason() {
+        parts.push(format!("reason={reason}"));
+    }
     if let Some(ms) = rec.duration_ms {
         parts.push(format!("{ms}ms"));
     }
@@ -188,6 +191,7 @@ fn format_trace_lines(id: &str, rows: &[AuditRecord]) -> String {
             ("tool", r.tool.as_deref()),
             ("phase", r.phase.as_deref()),
             ("status", r.status.as_deref()),
+            ("reason", r.lifecycle_reason()),
             ("job_id", r.job_id.as_deref()),
         ] {
             if let Some(v) = val {
@@ -364,6 +368,26 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agyrs-cli-audit-{tag}-{}", Uuid::new_v4()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn audit_summaries_and_traces_show_fixed_handoff_reasons_only() {
+        let mut rec = AuditRecord {
+            phase: Some("handoff".into()),
+            ..AuditRecord::now_utc()
+        };
+        for (reason, shown) in [
+            ("mcp_cancelled", true),
+            ("foreground_wait_elapsed", true),
+            ("private diagnostic", false),
+        ] {
+            rec.reason = Some(reason.to_owned());
+            let trace = format_trace_lines("test", std::slice::from_ref(&rec));
+            for text in [trace, format_summary_line(&rec)] {
+                assert_eq!(text.contains(&format!("reason={reason}")), shown, "{text}");
+                assert!(!text.contains("private diagnostic"));
+            }
+        }
     }
 
     #[test]

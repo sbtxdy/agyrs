@@ -1,6 +1,11 @@
 //! Root and per-subcommand CLI help text.
 
 use crate::tools::TOOL_SPECS;
+use agyrs_analyze::{
+    DEFAULT_PACK_FILES, DEFAULT_REPO_MAP_FILES, MAX_DEP_GRAPH_DEPTH, MAX_PACK_FILES,
+    MAX_PACK_PATHS, MAX_REPO_MAP_FILES, MAX_REPO_MAP_PATHS, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES,
+    MIN_REPO_MAP_FILES,
+};
 use std::sync::OnceLock;
 
 fn code_tool_names() -> Vec<&'static str> {
@@ -33,9 +38,10 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs inspect --symbol NAME | --path FILE --line N       Definition, type, implementations, callers and tests\n\
            agyrs trace SYMBOL [--to SYMBOL]                         Static call graph; opt in to semantic evidence\n\
            agyrs verify-delta [--checkpoint LABEL]                  Compare recorded runs without executing commands\n\
-           agyrs code-actions --path FILE --line N | --symbol NAME  Preview or apply a bound LSP quick fix\n\
+           agyrs code-actions --path FILE (--line N | --symbol NAME) Preview or apply a bound LSP quick fix\n\
            agyrs diagnostics [OPTIONS] [PATHS...]                   LSP diagnostics (defaults to Git dirty files)\n\
-           agyrs semantic-refs [OPTIONS] <PATH> [SYMBOL]            LSP semantic references (AST fallback)\n\
+           agyrs semantic-refs <FILE> (SYMBOL | --line N)           LSP semantic references (AST fallback)\n\
+           agyrs semantic-refs --symbol NAME [--scope PATH]         Find references by name with optional scope\n\
            agyrs lsp [status|warmup|restart|stop] [LANG]            Inspect or control lazy LSP servers\n\
            agyrs verify [OPTIONS] [--] <COMMAND...>                 Run command with noise-compacted output\n\
            agyrs diff-impact [OPTIONS] [PATHS...]                   AST-level git diff & caller blast radius\n\
@@ -43,8 +49,11 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs refs [OPTIONS] <SYMBOL> [PATHS...]                 Zero-LSP definitions & import-ranked references\n\
            agyrs repo-map [OPTIONS] [PATHS...]                      PageRank-ranked repository AST skeleton map\n\
            agyrs pack [OPTIONS] [PATHS...]                          Pack filtered files & deps with token stats\n\
-           agyrs exec --command <CMD> | --program EXE | --stdin-json | <JSON|->  Run shell or native argv\n\
-           agyrs doctor | port-listeners | file-locks               Read-only Windows host diagnostics (--json)\n\
+           agyrs exec --command <CMD> | --stdin-json | <JSON|->     Run a foreground command\n\
+           agyrs exec --program <PROGRAM> [--arg VALUE]...          Run a local .exe, .cmd or .bat with literal arguments\n\
+           agyrs doctor [--host HOST --performance] [--json]        Check Windows shell or plugin host settings\n\
+           agyrs port-listeners (<PORT> | --all) [--json]           Inspect local TCP listeners\n\
+           agyrs file-locks <PATH> [--max-depth N] [--json]         Check locks on a file or files in a directory\n\
            agyrs audit [OPTIONS]                                    Query or inspect local execution audit logs\n\
            agyrs reload [OPTIONS]                                   Hot-reload an active --hot-reload MCP supervisor\n\
            agyrs schema [TOOL|--skills|--manifest] [--host HOST] [--pretty]    Print tool schemas, metadata or skills\n\
@@ -56,10 +65,14 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            --read-only-dir DIR  --writable-dir DIR  --workspace DIR  --ipc  --hot-reload\n\
            Available --tools: {tools_csv}\n\
          \n\
-         Exit codes:\n\
+         Exit codes for code commands:\n\
            0  Success (result on stdout)\n\
            1  Tool/business failure (diagnostics on stderr)\n\
-           2  CLI usage, argument, or JSON input error (details on stderr)",
+           2  CLI usage, argument, or JSON input error (details on stderr)\n\
+         \n\
+         exec and run print JSON on stdout, including errors. They return the child exit code\n\
+         on normal exit, 124 on timeout and 1 for invalid arguments.\n\
+         Windows diagnostics and audit also report errors on stdout with --json.",
         env!("CARGO_PKG_VERSION")
     )
 }
@@ -97,6 +110,8 @@ pub fn mcp_help_text_for_tools(tool_names: &[&str]) -> String {
 pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
     static MCP_HELP: OnceLock<String> = OnceLock::new();
     static ANALYZE_HELP: OnceLock<String> = OnceLock::new();
+    static REPO_MAP_HELP: OnceLock<String> = OnceLock::new();
+    static PACK_HELP: OnceLock<String> = OnceLock::new();
     match subcmd {
         "mcp" => Some(
             MCP_HELP
@@ -124,11 +139,13 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help",
         ),
         "hook-post-tool" => Some(
-            "Usage: agyrs hook-post-tool\n\
+            "Usage: agyrs hook-post-tool [--preview-lines N]\n\
              \n\
              Reads PostToolUse hook JSON from stdin, invalidates modified file caches in a resident\n\
              `agyrs mcp --ipc` session, commits pending external checkpoints, and queues AST notices.\n\
              Writes `{}` to stdout and fails open on errors.\n\
+             Use --preview-lines N only in a separate read_file PostToolUse matcher. It returns\n\
+             overwriteResult for unbounded source reads and `{}` for unknown formats or explicit ranges.\n\
              \n\
              Options:\n\
                -h, --help               Show this help",
@@ -200,7 +217,9 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
             "Usage: agyrs checkpoint [OPTIONS] mark LABEL | list | diff TARGET [--path FILE]... | rollback TARGET [--path FILE]... [--dry-run | --plan-rev REV] [--force]\n\
              \n\
              Inspects or undoes edits recorded in a resident `agyrs mcp --ipc` session.\n\
-             TARGET is a transaction ID, checkpoint label, or `last` (exclusive baseline; rollback restores changes after TARGET).\n\
+             A transaction ID or checkpoint label selects only transactions after that baseline.\n\
+             `last` selects the latest transaction in this workspace. `initial` selects all transactions\n\
+             since session start and expires if earlier history has been evicted.\n\
              Journal budget defaults to 128 MiB (AGYRS_CHECKPOINT_MAX_BYTES, 16 MiB..=1 GiB).\n\
              \n\
              Options:\n\
@@ -262,6 +281,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -C, --context <N>        Default context lines around symbol slices (0..=200)\n\
                --encoding <ENC>         auto | utf-8 | utf-16le | utf-16be | gb18030 | gbk\n\
                --skeleton-fallback      Return AST skeleton instead of truncated head when exceeding budget\n\
+               --preview-lines <N>      Show up to N leading lines of one plain path, omitted names and a cursor\n\
                --max-chars <N>          Character budget within max-bytes (minimum: 64)\n\
                --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
                --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
@@ -334,7 +354,9 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
              Single-hunk entries may flatten {path,target,replacement,...} in place of hunks[].\n\
              All hunks match against original file content; regex replacements support $1 and \\1.\n\
              Hunk modes: end_target replaces a whole-line range; insert=before|after inserts whole lines.\n\
-             JSON edits[].ast: language, pattern and replacement ($X). Requires expected_rev, strict syntax, no format/best_effort.\n\
+             JSON edits[].ast requires pattern and replacement ($X). Language defaults to the file type.\n\
+             Supply expected_rev on the edit. AST rewrites enforce strict revisions and syntax checks.\n\
+             --format is supported with execution permission. AST rewrites reject --best-effort.\n\
              ast.expected_matches checks total hits before ast.match_id selects one hit. Omit match_id to edit all disjoint hits.\n\
              symbol_edits[] accepts replace_symbol/insert_symbol/delete_symbol with the same replacement and insert options.\n\
              config_path selects an existing JSON/JSONC/TOML value by JSON Pointer. Supply a replacement literal in that format.\n\
@@ -465,20 +487,20 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",
         ),
-        "repo-map" => Some(
+        "repo-map" => Some(REPO_MAP_HELP.get_or_init(|| format!(
             "Usage: agyrs repo-map [OPTIONS] [PATHS...]\n\
                     agyrs repo-map --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
              Builds a Personalized PageRank-ranked repository AST skeleton map.\n\
              \n\
              Options:\n\
-               -p, --path <PATH>        Scope output files to path/directory (repeatable; ranks full graph)\n\
-               --focus <PATH>           Seed Personalized PageRank from file or directory (repeatable)\n\
+               -p, --path <PATH>        Scope output to files or directories (max {MAX_REPO_MAP_PATHS}, ranks full graph)\n\
+               --focus <PATH>           Seed Personalized PageRank from files or directories (max {MAX_REPO_MAP_PATHS})\n\
                --diff                   Seed Personalized PageRank from git working tree/HEAD changes\n\
                --base <REF>             Seed from git diff against <REF> (implies --diff)\n\
                --staged, --cached       Seed from staged git changes (implies --diff)\n\
                -m, --mode <MODE>        auto (default) | signatures | names\n\
-               --max-files <N>          Max files to render (1..=100, default: 30)\n\
+               --max-files <N>          Max files to render ({MIN_REPO_MAP_FILES}..={MAX_REPO_MAP_FILES}, default: {DEFAULT_REPO_MAP_FILES})\n\
                --exported-only[=bool]   Prefer exported symbols only (default: true)\n\
                --all-symbols            Include non-exported symbols (--exported-only=false)\n\
                --exclude-tests          Skip conventional test files\n\
@@ -489,29 +511,29 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --json-file <FILE>       Read JSON payload from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
-               -h, --help               Show this help",
-        ),
-        "pack" => Some(
+               -h, --help               Show this help"
+        ))),
+        "pack" => Some(PACK_HELP.get_or_init(|| format!(
             "Usage: agyrs pack [OPTIONS] [PATHS...]\n\
                     agyrs pack --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
              Packs target modules, globs, git-diff files, and static dependencies into a token-estimated context bundle.\n\
              \n\
              Options:\n\
-               -p, --path <PATH>        Target file or directory seed (repeatable)\n\
+               -p, --path <PATH>        Target file or directory seed (repeatable, max {MAX_PACK_PATHS})\n\
                --include <GLOB>         Include glob filter (repeatable, e.g. \"*.rs\")\n\
                --exclude <GLOB>         Exclude glob filter (repeatable)\n\
                --diff                   Seed from git working tree/HEAD changes\n\
                --base <REF>             Seed from git diff against <REF> (implies --diff)\n\
                --staged, --cached       Seed from staged git changes (implies --diff)\n\
-               --from-deps[=<N>]        Expand static dependency closure by N hops (1..=5, default: 1)\n\
+               --from-deps[=<N>]        Expand static dependency closure by N hops ({MIN_DEP_GRAPH_DEPTH}..={MAX_DEP_GRAPH_DEPTH}, default: 1)\n\
                --deps                   Alias for --from-deps 1\n\
                --include-rdeps          Also expand reverse dependents in --from-deps\n\
                --compress <MODE>        none (default) | deps (skeletonize deps) | skeleton (skeletonize all)\n\
                --line-numbers[=bool]    Prefix packed lines with numbers (default: true)\n\
                --no-line-numbers        Omit line numbers\n\
                --exclude-tests          Skip conventional test files\n\
-               --max-files <N>          Max files to include (1..=200, default: 60)\n\
+               --max-files <N>          Max files to include ({MIN_PACK_FILES}..={MAX_PACK_FILES}, default: {DEFAULT_PACK_FILES})\n\
                -o, --out <FILE>         Write packed output to file (relative to --cwd; raises default budget to 512 KiB)\n\
                --cwd <DIR>              Repository root (default: current dir)\n\
                --max-chars <N>          Character budget within max-bytes\n\
@@ -520,8 +542,8 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --json-file <FILE>       Read JSON payload from file\n\
                --json-stdin             Read JSON payload from stdin\n\
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
-               -h, --help               Show this help",
-        ),
+               -h, --help               Show this help"
+        ))),
         "rename-symbol" => Some(
             "Usage: agyrs rename-symbol [OPTIONS] <PATH> <NEW_NAME>\n\
                     agyrs rename-symbol --json-stdin|--json-file <FILE> [OPTIONS]\n\
@@ -598,22 +620,22 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help",
         ),
         "semantic-refs" => Some(
-            "Usage: agyrs semantic-refs [OPTIONS] <PATH> [SYMBOL]\n\
-                    agyrs semantic-refs --symbol <NAME> [--scope <PATH>] [OPTIONS]\n\
+            "Usage: agyrs semantic-refs [OPTIONS] <FILE> (SYMBOL | --line N [--character COL])\n\
+                    agyrs semantic-refs [--path <FILE>] --symbol <NAME> [--scope <PATH>] [OPTIONS]\n\
                     agyrs semantic-refs --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
              Queries LSP semantic references at a symbol position (falling back to AST symbol_refs).\n\
              \n\
              Options:\n\
-               --path <FILE>            Target file\n\
+               --path <FILE>            Locate the symbol in this file. Use --scope to limit results.\n\
                --line <N>               1-based line number\n\
                --character <N>          0-based UTF-16 column\n\
-               --symbol <NAME>          Symbol name (required if position or LSP unavailable)\n\
+               --symbol <NAME>          Symbol name (required without a line or if fallback cannot infer it)\n\
                --include-declaration[=bool] Include declaration (default: true)\n\
                --max-results <N>        Max references (1..=200, default: 60)\n\
                --scope <PATH>           Restrict reference search scope (repeatable)\n\
                --def-file <FILE>        Defining file for fallback priority\n\
-               --exclude-tests          Skip test files in fallback\n\
+               --exclude-tests          Skip test files in both LSP and AST results\n\
                --max-chars <N>          Character budget within max-bytes (64..=200000)\n\
                --cwd <DIR>              Workspace root\n\
                --max-bytes <N>          UTF-8 byte ceiling\n\

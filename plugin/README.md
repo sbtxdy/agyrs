@@ -1,16 +1,22 @@
 # agyrs Plugin Bundle
 
-This directory holds the Antigravity plugin manifest (`plugin.json`), logo (`assets/logo.svg`), exception-driven Windows tool routing rules (`rules/AGENTS.windows.md`, `rules/AGENTS.windows-code.md`), and path-independent config templates (`mcp_config.template.json`, `hooks.template.json`).
+This directory holds the Antigravity plugin manifest (`plugin.json`), logo (`assets/logo.svg`), Windows routing rules for the [unified profile](rules/AGENTS.windows.md) and [code-only profile](rules/AGENTS.windows-code.md), and path-independent config templates (`mcp_config.template.json`, `hooks.template.json`).
 
-## Default Surface
+## Antigravity defaults
 
-- **15 default MCP tools** (plus optional `job_start`/`job_wait`/`job_list`/`job_kill` via `-ShellTools`):
+- **15 default MCP tools** (plus optional `job_start`/`job_wait`/`job_list`/`job_kill`/`job_write` via `-ShellTools`):
   - **5 eager**: `batch_search`, `apply_edits`, `quick_outline`, `read_slices`, `exec`
   - **10 lazy** tools include `analyze` (static `task_context` and repository analysis, LSP `diagnostics`/`semantic_refs`), `inspect` (definition, type, implementations, callers, tests), `trace` (function paths), `verify_delta` (recorded results only, available in `all` and `code+verify`), `code_actions` (quick fix preview and CAS), `checkpoint` (unified session rollback), `changes` (read-only task evidence), `rename_symbol` (cross-file LSP + CAS edit), `exec_batch` (DAG runner), `log_read` (retained log paging)
 - **Lazy LSP Proxy CLI (`AGYRS_LSP_DISABLE=1` to opt out)**: Auto-detects `rust-analyzer`, `typescript-language-server` / `tsgo` / TS 7 `tsc.exe --lsp`, `pyright` / `basedpyright`, `gopls`, and `clangd` on demand for `inspect`, `code_actions`, `trace(semantic: true)`, `agyrs diagnostics`, `agyrs semantic-refs`, `agyrs lsp`, and atomic `rename_symbol`. For C/C++, agyrs searches absolute local `PATH` entries outside the project for `clangd.exe` with `--enable-config=false`. Set `AGYRS_LSP_CPP_BIN` to a trusted absolute executable path to override discovery.
-- **2 consolidated skills**: `agyrs-code-intel` (snapshot, search, AST slicing, `analyze`, read-only & LSP CLI) and `agyrs-edit-shell` (atomic edits, `rename_symbol`, checkpoints, Windows shell, diagnostics CLI).
+- The two skills are [`agyrs-code-intel`](../skills/agyrs-code-intel/SKILL.md) for snapshots, search, AST slices, `analyze` and LSP queries, and [`agyrs-edit-shell`](../skills/agyrs-edit-shell/SKILL.md) for atomic edits, `rename_symbol`, checkpoints, Windows shell commands and diagnostics.
 - **4 lifecycle hooks** (`hooks.template.json`): `SessionStart` (`session-start`), `PreToolUse` (`hook-pre-tool` on `edit_file|write_file`), `PostToolUse` (`hook-post-tool` on `edit_file|write_file`), and `PreInvocation` (`hook-pre-invocation`).
 - **Default Antigravity MCP `env`**: `AGYRS_MAX_INLINE_BYTES=10200`, `AGYRS_SHELL_COMPACT_DEFAULT=1`, `AGYRS_SHELL_STRUCTURED_CONTENT=0`, `AGYRS_SHELL_REQUIRE_CWD=0`, `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES=10200`, and `AGYRS_SHELL_SCRUB_ENV=0` (opt in via `-ScrubEnv`). For client-specific defaults, omit both byte overrides. Neither host template masks command output; configure redaction in the host before sharing logs.
+
+## Codex defaults
+
+[Codex](../codex/mcp.json) starts `./bin/agyrs.exe` from the plugin root. It enables 20 MCP tools including the five `job_*` tools and marks `batch_search`, `read_slices` and `exec` eager. It defaults to `AGYRS_OUTPUT_PROFILE=adaptive`, `AGYRS_SHELL_REQUIRE_CWD=1` and `AGYRS_SHELL_SCRUB_ENV=1`.
+
+The [managed hooks](../codex/hooks.json) call `agyrs.exe hook-codex <Event>` from `$env:PLUGIN_ROOT\bin`. They handle `SessionStart`, `UserPromptSubmit`, and the `PreToolUse` and `PostToolUse` events for `apply_patch`.
 
 ## Maintaining skill guides
 
@@ -20,23 +26,57 @@ After rebuilding, run `node scripts/prefix-budget.mjs --bin target/debug/agyrs.e
 
 ## Installing the Plugin
 
-Run the Windows installer from the repository root (or an extracted Release ZIP) to build once, install, and verify both Antigravity (`~/.gemini/config/plugins/agyrs/`) and Codex (`agyrs-codex` marketplace + installed plugin cache) by default. The dual-host installer requires Node.js and the Codex CLI. Codex starts `./bin/agyrs.exe` from the plugin root for MCP. Its PowerShell session invokes `agyrs.exe hook-codex <Event>` from `$env:PLUGIN_ROOT\bin` for each managed hook.
+Run the installer in PowerShell from the repository root or an extracted Windows Release ZIP. The ZIP uses its bundled `agyrs.exe`. A source checkout builds once with Rust and a C compiler. The default source checks require Node.js even for a single host. Installing or verifying the Codex cache also requires the Codex CLI.
 
-- **Windows (PowerShell)** — builds and lock-safe hot-swaps `agyrs.exe` (`mcpServers.agyrs`), installs both consolidated skills (`agyrs-code-intel`, `agyrs-edit-shell`), all 4 lifecycle hooks, and `rules/AGENTS.md` (from `plugin/rules/AGENTS.windows.md`), and syncs/verifies Codex unless scoped via `-HostTarget`:
-  ```powershell
-  # Default: Antigravity + Codex (requires Node.js + Codex CLI)
-  pwsh -File scripts/sync-plugin.ps1
+```powershell
+# Install and verify both hosts, including an engine hash comparison
+pwsh -File scripts/sync-plugin.ps1
 
-  # Antigravity only (no Codex CLI required)
-  pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity
-  ```
-  Optional flags: `-HostTarget <All|Antigravity|Codex>` (default `All`; automatically selects `Antigravity` when `-SkipShell` or `-SkipSkills` is passed without `-HostTarget`), `-CodexDir <dir>` (override sibling `agyrs-codex` marketplace path), `-InstallCodex` / `-InstallCodex:$false` (default `$true` unless `-HostTarget Antigravity`; pass `-HostTarget Codex -InstallCodex:$false` to build only the marketplace bundle), `-PluginDir <dir>` (Antigravity installation target, also used by `-Verify`), `-BinaryPath <exe>`, `-SkipShell` (Antigravity code-only install using `AGENTS.windows-code.md`), `-ShellTools <csv>` (subset of `exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill`; diagnostics run via `agyrs` CLI only), `-ShellEagerTools <csv|none>` (default `exec`), `-ToolLoading <eager|lazy>` (`lazy` removes the `tools` block and passes `--eager-tools none` for Antigravity ACP; `eager` restores eager preloading), `-ShellBashPath <bash.exe>`, `-ScrubEnv` / `-ScrubEnv:$false` (`AGYRS_SHELL_SCRUB_ENV=0` is the default to preserve toolchains; pass `-ScrubEnv` to opt in), `-PreserveEnv <csv>` (set `AGYRS_SHELL_PRESERVE_ENV` allowlist), `-SkipChecks`, `-SkipSkills`, `-SkipRules`, `-ForceTemplates`, `-ForceRules`, `-NoReload` (skip signalling active `--hot-reload` supervisors), `-DryRun` (preview changes under `mcpServers.agyrs` and `rules/AGENTS.md`, with environment values redacted), `-Verify` (verify existing installations without writing).
+# To install in just one host, choose one of these commands
+# pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity
+# pwsh -File scripts/sync-plugin.ps1 -HostTarget Codex
 
-  Windows MCP registrations enable `--hot-reload` by default. To disable the persistent `--hot-reload` supervisor, set `"AGYRS_HOT_RELOAD": "0"` in `env` of `mcp_config.json`. You can inspect or trigger a live swap manually with `agyrs reload --status` or `agyrs reload`.
+# To build the Codex marketplace only
+# pwsh -File scripts/sync-plugin.ps1 -HostTarget Codex -InstallCodex:$false
+```
 
-Existing unrelated MCP entries, customized `hooks.json`, and locally customized `rules/AGENTS.md` files are preserved on upgrades unless you pass `-ForceTemplates`/`-ForceRules`.
+| Target | Installation and verification |
+| --- | --- |
+| `All` (default) | Installs the plugin in both hosts, checks the Codex bundle and cache, compares engine hashes and runs the Antigravity verifier. Requires Node.js. |
+| `Antigravity` | Installs under `~/.gemini/config/plugins/agyrs/` and smoke-tests the engine. Use `-Verify` for a separate full installation check with Node.js. |
+| `Codex` | Updates the sibling `agyrs-codex` marketplace, installs the plugin and verifies the cache. Open a new Codex session to review hook trust in `/hooks`. |
 
-Run `agyrs doctor --json` from the installed bundle to compare `server.plugin_version` from the plugin manifest with `server.package_version` and `server.git_sha` from the running binary.
+Use `-PluginDir <dir>` for the Antigravity installation and `-CodexDir <dir>` for the dedicated marketplace. `-InstallCodex:$false` skips Codex cache installation and verification. `-SkipShell`, `-SkipSkills` or `-ReadPreviewLines` selects Antigravity when `-HostTarget` is omitted. Codex requires the full plugin.
+
+### Antigravity settings
+
+- `-SkipShell` selects the code-only profile and `AGENTS.windows-code.md`. The unified profile uses `AGENTS.windows.md`.
+- `-ReadPreviewLines 150` enables the optional preview for unbounded, numbered source reads. New installs default to off. Use `0` to disable it, `-DryRun` to preview or `-Verify` to check. A normal upgrade without the option preserves existing hooks. With this option, the installer refuses to overwrite custom hooks even with `-ForceTemplates`. To merge by hand, copy the top-level `agyrs-read-preview` group from [the template](hooks.read-preview.template.json) alongside `agyrs-invalidate` in `hooks.json`. Replace `__AGYRS_BIN_CMD__` with the same JSON-escaped executable path used by `agyrs-invalidate` and `__AGYRS_READ_PREVIEW_LINES__` with a positive line count. Remove just the preview group to disable it.
+- `-ShellTools <csv>` selects a subset of `exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill,job_write`. Enable both `job_start` and `job_write` to opt into interactive stdin. Keep `job_wait` and `job_kill` available to read and stop the child. Use `-ShellEagerTools <csv|none>` to change the default eager selection of `exec`. Windows host diagnostics run through the CLI.
+- For ACP eager-loading errors, use `pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity -ToolLoading lazy`. This removes the `tools` block and passes `--eager-tools none`. Review any custom per-tool settings first. Use `-ToolLoading eager` to restore preloading.
+- `-ShellBashPath <bash.exe>` selects Git Bash. `-ScrubEnv` filters inherited variables and `-PreserveEnv <csv>` adds exceptions while filtering is active. `ANTIGRAVITY_*` stays excluded. Use `-ScrubEnv:$false` to restore the default.
+
+### Upgrade and file ownership
+
+Use `-DryRun` to preview installation targets, Antigravity configuration changes and stale rules and skills. The preview redacts environment values. Supply `-BinaryPath <exe>` for a full tool-selection preview when the source tree has no release build. `-SkipChecks` skips source quality checks.
+
+Keep personal rules and skills outside the agyrs installation. By default, the Antigravity installer preserves customized `rules/AGENTS.md` and removes other visible entries under `rules/`. It removes skill directories outside the active selection and mirrors files inside managed skills and `assets/`. Mirroring also removes extra files. `-SkipRules` and `-SkipSkills` skip the corresponding updates. `-ForceRules` replaces customized `rules/AGENTS.md`.
+
+The installer preserves unrelated Antigravity MCP entries and custom hooks in the Antigravity installation and Codex marketplace. `-ForceTemplates` rebuilds the Antigravity registration and replaces hooks for the selected hosts. Codex generates its MCP registration from [codex/mcp.json](../codex/mcp.json) on each sync. Edit the source template to change fixed `env` values such as `AGYRS_SHELL_STRUCTURED_CONTENT`. Settings in `env_vars` can be supplied before starting Codex.
+
+### Verify an existing installation
+
+`-Verify` checks the selected installations without updating them. Use `-BinaryPath <exe>` to reuse an existing engine for installation or require an exact SHA-256 match during verification. Relative binary paths resolve from the caller's directory.
+
+For Antigravity alone, `node scripts/verify-install.mjs --binary-path <exe>` checks the installed engine against a specific file, including from a ZIP. In a source checkout, `--check-source` also checks managed files and reports Git revision drift. Without an explicit binary, it compares the local `release/agyrs.exe` if present under `CARGO_TARGET_DIR` (default `target`, relative to the repository root). `--strict-source` makes Git revision and local build hash differences fail verification.
+
+### Hot reload
+
+Antigravity enables `--hot-reload` by default. Set `"AGYRS_HOT_RELOAD": "0"` in the `env` block of `mcp_config.json` to opt out. Codex requires `AGYRS_HOT_RELOAD=1` **before startup**. Use `-NoReload` to skip notifications for one sync. Active supervisors switch compatible workers when idle. Sessions without a supervisor need a restart to load the new engine.
+
+From the Antigravity installation root or a managed Codex version directory, use `.\bin\agyrs.exe reload --status --json` to check that package. For a manual Codex switch, use `.\bin\agyrs.exe reload --codex-version <target-version-name> --expected-sha256 <64-hex-digits>`. Add `--plugin-dir <original-or-active-version-directory>` to limit the supervisors selected.
+
+Run `.\bin\agyrs.exe doctor --json` to inspect `server.plugin_version`, `server.package_version` and `server.git_sha`. The Codex manifest uses a generated version with a content fingerprint, so its version can differ from the engine's package version.
 
 ## Attribution
 

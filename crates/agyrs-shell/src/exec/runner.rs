@@ -4,7 +4,7 @@
 use crate::env::{invalidate_direct_exec_path, merge_extra_env_case_insensitive};
 use crate::exec::bash_process::prepare_bash_spawn;
 use crate::exec::direct_spawn::{
-    DirectSpawnPlan, prepare_batch_shim_plan, try_prepare_direct_spawn,
+    DirectSpawnPlan, prepare_bash_micro, prepare_batch_shim_plan, try_prepare_direct_spawn,
 };
 use crate::exec::failure_hint::{FailureHintSettings, describe_spawn_failure};
 use crate::exec::inputs::{ExecOptions, validate_command_and_stdin};
@@ -98,10 +98,33 @@ pub async fn launch(req: LaunchRequest) -> Result<Arc<ProcessHandle>, LaunchErro
 
 /// The cmd.exe fallback is private to inline verification when Git Bash is absent.
 pub(crate) async fn launch_with_interpreter(
+    req: LaunchRequest,
+    cmd_fallback: bool,
+    native: Option<(Vec<String>, PathBuf)>,
+    failure_hints: FailureHintSettings,
+) -> Result<Arc<ProcessHandle>, LaunchError> {
+    launch_inner(req, cmd_fallback, native, failure_hints, false).await
+}
+
+pub(crate) async fn launch_background(
+    mut req: LaunchRequest,
+    failure_hints: FailureHintSettings,
+    interactive: bool,
+) -> Result<Arc<ProcessHandle>, LaunchError> {
+    if interactive {
+        // Reserve the pipe even without initial bytes. The background service
+        // delivers any initial input in order and reports a failed write.
+        req.stdin = Some(String::new());
+    }
+    launch_inner(req, false, None, failure_hints, interactive).await
+}
+
+async fn launch_inner(
     mut req: LaunchRequest,
     cmd_fallback: bool,
     native: Option<(Vec<String>, PathBuf)>,
     failure_hints: FailureHintSettings,
+    interactive: bool,
 ) -> Result<Arc<ProcessHandle>, LaunchError> {
     let spawn_invalid = |msg: String| LaunchError {
         code: ErrorCode::SpawnFailed,
@@ -171,6 +194,18 @@ pub(crate) async fn launch_with_interpreter(
                 Ok(proc) => return Ok((proc, stdin_owned.map(String::into_bytes), None)),
                 Err(err) if runtime == Runtime::Native => return Err(err),
                 Err(_) => {}
+            }
+        } else if !cmd_fallback
+            && runtime == Runtime::Bash
+            && !login
+            && !has_stdin
+            && !interactive
+            && let Some((spec, input)) =
+                prepare_bash_micro(&exe, &cmd_owned, &cwd_owned, &env, merge_stderr)
+        {
+            match spec.spawn(private_console) {
+                Ok(proc) => return Ok((proc, input, None)),
+                Err(_) => invalidate_direct_exec_path(&spec.executable),
             }
         }
         if cmd_fallback || native_args.is_some() {
@@ -243,10 +278,12 @@ pub(crate) async fn launch_with_interpreter(
         stdin_bytes,
         temp_script,
     };
-    ProcessHandle::from_spawned_with_hints(handle_args, failure_hints).map_err(|err| LaunchError {
-        code: ErrorCode::SpawnFailed,
-        message: err.to_string(),
-        hint: Some(format!("Failed to initialize process I/O threads: {err}")),
+    ProcessHandle::from_spawned_with_hints(handle_args, failure_hints, interactive).map_err(|err| {
+        LaunchError {
+            code: ErrorCode::SpawnFailed,
+            message: err.to_string(),
+            hint: Some(format!("Failed to initialize process I/O threads: {err}")),
+        }
     })
 }
 

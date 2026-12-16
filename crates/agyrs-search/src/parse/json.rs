@@ -197,7 +197,7 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
             .as_deref()
             .is_none_or(|name| name.trim().is_empty())
         {
-            return Err("ast requires an explicit language (rs, js, ts, tsx, py, go, c, cpp, cs, ps1, java, bash)".into());
+            return Err("ast requires an explicit language (for example, ts or rs). See the batch_search schema for available languages.".into());
         }
     } else if language.is_some() {
         return Err("language is only supported for type: \"ast\"".into());

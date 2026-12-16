@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use std::sync::Arc;
 
 #[derive(Debug, Parser)]
-struct TraceArgs {
+pub(super) struct TraceArgs {
     symbol: Option<String>,
     #[arg(long)]
     path: Option<String>,

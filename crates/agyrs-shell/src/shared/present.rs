@@ -47,6 +47,7 @@ const OUTCOME_TRAILING_KEYS: &[&str] = &[
     "match",
     "verify_summary",
     "digest",
+    "omitted",
     "stderr",
     "warnings",
     "command",

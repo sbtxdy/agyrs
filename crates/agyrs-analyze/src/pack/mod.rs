@@ -20,8 +20,8 @@ use crate::workspace_io::{
     validate_request_paths,
 };
 use agyrs_core::args::{
-    PathListOptions, parse_path_list, parse_strict_optional_bool, parse_strict_optional_usize,
-    with_validation_example,
+    PathListOptions, parse_named_path_list, parse_path_list, parse_strict_optional_bool,
+    parse_strict_optional_usize, with_validation_example,
 };
 use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rayon_bridge::spawn_rayon;
@@ -139,8 +139,9 @@ pub fn parse_pack_from_json(args: &Value) -> Result<PackRequest, ToolOutput> {
     };
     let include = match obj.get("include") {
         None | Some(Value::Null) => Vec::new(),
-        Some(raw) => parse_path_list(
+        Some(raw) => parse_named_path_list(
             raw,
+            "include",
             &PathListOptions {
                 tool_name: "pack_context",
                 example_json: EXAMPLE_PACK_CONTEXT,
@@ -153,8 +154,9 @@ pub fn parse_pack_from_json(args: &Value) -> Result<PackRequest, ToolOutput> {
     };
     let exclude = match obj.get("exclude") {
         None | Some(Value::Null) => Vec::new(),
-        Some(raw) => parse_path_list(
+        Some(raw) => parse_named_path_list(
             raw,
+            "exclude",
             &PathListOptions {
                 tool_name: "pack_context",
                 example_json: EXAMPLE_PACK_CONTEXT,

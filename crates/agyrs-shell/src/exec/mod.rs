@@ -17,6 +17,7 @@ pub use bash_process::{
     MAX_DIRECT_COMMAND_BYTES, MSYS_EXEC_ARGUMENT_BYTES, PreparedCommand, prepare_bash_spawn,
 };
 pub(crate) use direct_git::DirectGit;
+pub(crate) use direct_spawn::parse_simple_command;
 pub(crate) use failure_hint::FailureHintSettings;
 pub use failure_hint::{
     FailureHintContext, SpawnFailureDescription, describe_spawn_failure, diagnose_failure_hint,
@@ -35,9 +36,9 @@ pub use preflight::{PreflightError, check_windows_cwd, normalize_windows_cwd};
 #[cfg(test)]
 pub(crate) use process_handle::ProcessHandleArgs;
 pub use process_handle::{ExitSnapshot, KillReason, ProcessHandle, StopResult};
-pub(crate) use runner::launch_with_interpreter;
 pub use runner::{
     ForegroundOutcome, Heartbeat, LaunchError, LaunchRequest, format_heartbeat_detail, launch,
     run_with_foreground_budget, run_with_foreground_budget_abortable,
 };
+pub(crate) use runner::{launch_background, launch_with_interpreter};
 pub use runtimes::Runtime;

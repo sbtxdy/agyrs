@@ -2,6 +2,9 @@
 //! implemented on [`ExecutionService`]: process launch, foreground budget waiting, and
 //! completion or handoff settlement.
 
+#[cfg(test)]
+#[path = "foreground/audit_tests.rs"]
+mod audit_tests;
 mod completion;
 
 #[cfg(test)]
@@ -399,6 +402,11 @@ impl ExecutionService {
         let mut admission = admitted.clone();
         // Keep the per-exec lookup out of shared batch deadlines, including after handoff.
         admission.failure_hints.lookup_file_locks = admission.batch_deadline.is_none();
+        if let Some(args) = req.native_args.as_deref() {
+            admission
+                .failure_hints
+                .set_native_search(&admission.executable, args);
+        }
         let launch = tokio::spawn(async move {
             let req = &request;
             let admitted = &admission;
@@ -516,7 +524,7 @@ impl ExecutionService {
         admitted: &AdmittedLaunch,
         active: ActiveForeground,
         fg_opts: &ForegroundRunOpts,
-        timed_out: bool,
+        wait_expired: bool,
         kill_failed: bool,
     ) -> BatchItemExecResult {
         let ActiveForeground {
@@ -581,6 +589,17 @@ impl ExecutionService {
         let mut ho_rec = base_exec_audit(admitted, req, "handoff");
         ho_rec.job_id = Some(job.job_id.clone());
         ho_rec.pid = Some(job.pid());
+        // The runner reports foreground budget expiry separately from a process
+        // timeout. Use that decision even if cancellation races with registration.
+        let trigger = if kill_failed {
+            crate::audit::STOP_FAILED
+        } else if wait_expired {
+            crate::audit::FOREGROUND_WAIT_ELAPSED
+        } else {
+            crate::audit::MCP_CANCELLED
+        };
+        ho_rec.reason = Some(trigger.to_owned());
+        ho_rec.duration_ms = Some(handle.elapsed_ms());
         spawn_session_audit(&self.audit_target, ho_rec);
 
         if kill_failed {
@@ -602,7 +621,7 @@ impl ExecutionService {
             req,
             fg_opts,
             HandoffStatus {
-                cancelled: !timed_out && !kill_failed,
+                cancelled: !wait_expired && !kill_failed,
                 kill_failed,
                 verify_record: receipt,
             },
@@ -627,6 +646,89 @@ mod tests {
     use crate::session::admission::StaticWorkspaceProvider;
     use crate::session::service::ExecutionServiceConfig;
     use std::path::Path;
+
+    #[tokio::test]
+    async fn no_match_hints_preserve_real_grep_job_and_batch_exit_codes() {
+        use crate::session::{BatchCommandItem, BatchRequest};
+
+        if detect_bash(false, Duration::from_secs(5), CancellationToken::new())
+            .await
+            .is_err()
+        {
+            let _ = crate::shared::require_env_test("no_match_hints: Git Bash unavailable");
+            return;
+        }
+        let svc = ExecutionService::with_config(ExecutionServiceConfig {
+            jobs: Arc::new(JobRegistry::with_limits(RegistryLimits {
+                audit_target: AuditTarget::Disabled,
+                ..Default::default()
+            })),
+            audit_target: AuditTarget::Disabled,
+            workspace: Arc::new(StaticWorkspaceProvider::new(std::env::temp_dir())),
+            ..Default::default()
+        });
+        let search = ExecuteRequest {
+            command: "grep -q needle".into(),
+            stdin: Some("haystack\n".into()),
+            run_in_background: true,
+            timeout_ms: Some(15_000),
+            ..Default::default()
+        };
+        let started = svc
+            .execute(search.clone(), CancellationToken::new(), None, None)
+            .await
+            .unwrap();
+        let job = svc
+            .jobs()
+            .get_job(started["job_id"].as_str().unwrap())
+            .unwrap();
+        job.wait_finished().await;
+        let state = job.state_snapshot();
+        assert_eq!(state.exit_code, Some(1));
+        assert!(state.hint.unwrap().contains("No matches."));
+        let batch = svc
+            .execute_batch(
+                BatchRequest {
+                    commands: vec![
+                        BatchCommandItem {
+                            command: search.command,
+                            stdin: search.stdin,
+                            ..Default::default()
+                        },
+                        BatchCommandItem {
+                            command: "grep -q needle || exit 1".into(),
+                            stdin: Some("haystack\n".into()),
+                            ..Default::default()
+                        },
+                        BatchCommandItem {
+                            command: "grep -iv haystack".into(),
+                            stdin: Some("haystack\n".into()),
+                            ..Default::default()
+                        },
+                    ],
+                    fail_fast: Some(false),
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        svc.close().await;
+        assert_eq!(batch["failed"], 3, "{batch}");
+        for index in 0..3 {
+            let item = &batch["results"][index];
+            assert_eq!(item["exit_code"], 1, "{item}");
+            assert_eq!(
+                item["hint"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("No matches.")),
+                index == 0,
+                "{item}"
+            );
+        }
+    }
 
     async fn launch_sleep_handle(bash: &Path, cwd: &Path) -> Arc<ProcessHandle> {
         launch(LaunchRequest {

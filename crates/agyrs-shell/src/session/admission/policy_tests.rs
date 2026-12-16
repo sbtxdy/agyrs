@@ -5,6 +5,106 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use uuid::Uuid;
 
 #[test]
+fn interactive_stdin_rejects_command_consumers_but_allows_data_readers() {
+    for (command, runtime) in [
+        ("bash -s", Runtime::Bash),
+        ("echo ready && exec env A=B sh", Runtime::Bash),
+        ("cat | cmd.exe /q", Runtime::Bash),
+        ("read op; \"$op\"", Runtime::Bash),
+        ("source /dev/stdin", Runtime::Bash),
+        ("pwsh -NoProfile -", Runtime::Pwsh),
+        ("& 'C:\\Path With Spaces\\python.exe' -", Runtime::Pwsh),
+        ("python -ui -c 'print(1)'", Runtime::Bash),
+        ("python -X dev", Runtime::Bash),
+        ("python -X utf8 -i -c 'print(1)'", Runtime::Bash),
+        ("python -W ignore -uic 'print(1)'", Runtime::Bash),
+        (
+            "py -3.11 --check-hash-based-pycs default -i tool.py",
+            Runtime::Pwsh,
+        ),
+        (
+            "$command = [Console]::ReadLine(); & $command",
+            Runtime::Pwsh,
+        ),
+        ("& \"${command}\"", Runtime::Pwsh),
+        ("& ([Console]::ReadLine())", Runtime::Pwsh),
+        ("node --interactive", Runtime::Bash),
+        ("node -r util -i -e 'console.log(1)'", Runtime::Bash),
+        (
+            "node --title demo --eval 'console.log(1)' --interactive",
+            Runtime::Pwsh,
+        ),
+        ("node -e 'eval(payload)'", Runtime::Bash),
+        ("node -ie 'console.log(1)'", Runtime::Bash),
+        ("node -ei '//.js'", Runtime::Bash),
+        ("node -e \"require('repl').start()\"", Runtime::Bash),
+        (
+            "node -e \"new Function(require('fs').readFileSync(0,'utf8'))()\"",
+            Runtime::Bash,
+        ),
+        (
+            "node -e \"require('vm').runInThisContext('1+1')\"",
+            Runtime::Bash,
+        ),
+        ("if false; then :; elif bash -s; then :; fi", Runtime::Bash),
+        ("until bash -s; do :; done", Runtime::Bash),
+        ("coproc bash -s", Runtime::Bash),
+        ("x=sh; ba$x -s", Runtime::Bash),
+        ("x=bash; /usr/bin/$x -s", Runtime::Bash),
+        (
+            "$ExecutionContext.InvokeCommand.InvokeScript([Console]::In.ReadToEnd())",
+            Runtime::Pwsh,
+        ),
+        (
+            "([scriptblock]::Create([Console]::In.ReadToEnd())).Invoke()",
+            Runtime::Pwsh,
+        ),
+        ("perl -ne 'eval'", Runtime::Bash),
+        ("perl -e 'eval <>'", Runtime::Bash),
+        ("ruby -e 'eval gets'", Runtime::Bash),
+        ("php -a dummy.php", Runtime::Bash),
+        ("print(eval(input()))", Runtime::Python),
+        ("exec(input())", Runtime::Python),
+        ("compile(sys.stdin.read(), 'text', 'exec')", Runtime::Python),
+        ("code.interact()", Runtime::Python),
+    ] {
+        assert!(
+            check_interactive_input(command, runtime).is_err(),
+            "{command}"
+        );
+    }
+    for (command, runtime) in [
+        ("read -r answer; printf '%s' \"$answer\"", Runtime::Bash),
+        ("exec cat", Runtime::Bash),
+        ("[Console]::ReadLine()", Runtime::Pwsh),
+        ("print(input(), flush=True)", Runtime::Python),
+        ("python -u -c 'print(input())'", Runtime::Bash),
+        (
+            "python -X utf8 -W ignore -c 'print(input())' -i",
+            Runtime::Bash,
+        ),
+        ("python -Wignore -Xu foo.py -i", Runtime::Bash),
+        (
+            "$answer = [Console]::ReadLine(); Write-Output $answer",
+            Runtime::Pwsh,
+        ),
+        ("& 'cat.exe' $file", Runtime::Pwsh),
+        ("Write-Output 'literal & $value'", Runtime::Pwsh),
+        ("node ./tool.js", Runtime::Bash),
+        ("node -r util ./tool.js -i", Runtime::Bash),
+        ("node --title demo -e 'console.log(1)'", Runtime::Pwsh),
+        ("perl -ne 'print'", Runtime::Bash),
+        ("ruby -e 'puts gets'", Runtime::Bash),
+        ("php ./tool.php", Runtime::Bash),
+    ] {
+        assert!(
+            check_interactive_input(command, runtime).is_ok(),
+            "{command}"
+        );
+    }
+}
+
+#[test]
 fn protects_configuration_and_bulk_operations_but_allows_inspection() {
     let cwd = std::env::temp_dir();
     for command in [

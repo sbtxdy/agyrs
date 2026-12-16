@@ -26,6 +26,7 @@ pub(crate) fn resolve_schema_tool_name(raw: &str) -> Option<&'static str> {
         "job_wait" | "job-wait" => Some("job_wait"),
         "job_list" | "job-list" => Some("job_list"),
         "job_kill" | "job-kill" => Some("job_kill"),
+        "job_write" | "job-write" => Some("job_write"),
         _ => None,
     }
 }
@@ -75,7 +76,7 @@ mod tests {
         assert!(!compact.contains('\n'));
         let parsed: Value = serde_json::from_str(&compact).unwrap();
         let tools = parsed["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 8);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, TOOL_NAMES);
 
@@ -95,6 +96,7 @@ mod tests {
             ("job-wait", "job_wait"),
             ("job-list", "job_list"),
             ("job-kill", "job_kill"),
+            ("job-write", "job_write"),
         ];
 
         for (alias, canonical) in alias_pairs {
@@ -111,7 +113,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_tool_name_listing_all_7_valid_tools() {
+    fn rejects_unknown_tool_name_listing_all_valid_tools() {
         let err = render_schema_json(Some("not-a-tool"), false).unwrap_err();
         assert!(err.contains("not-a-tool"), "err={err}");
         for valid in TOOL_NAMES {

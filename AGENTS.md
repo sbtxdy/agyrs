@@ -29,5 +29,5 @@
 - **迭代**：`pwsh -File scripts/check.ps1 fast <crate> -Compact` 只跑单元测试，不代替日常检查或终检。
 - **日常**：`pwsh -File scripts/check.ps1 l1|l2 <crate> -Compact` ｜ `pwsh -File scripts/check.ps1 hygiene -Compact`
 - **终检**：`pwsh -File scripts/check.ps1 l3 -WithE2e -Compact`（快速演练加 `-E2eProfile drill`，全工具加 `-StrictTools`）
-- **实机宿主**：`node scripts/verify-antigravity.mjs --workflows`（或 `--oracle`）｜ `node scripts/verify-install.mjs`
+- **实机宿主**：`node scripts/verify-antigravity.mjs --workflows`（或 `--oracle output-oracle.json`）｜ `node scripts/verify-install.mjs`
 - **同步** 用户说“同步插件”时运行 `pwsh -File scripts/sync-plugin.ps1`，一次构建，安装并校验 Antigravity 和 Codex。仅在指定单端时加 `-HostTarget Antigravity` 或 `-HostTarget Codex`。`-SkipShell` 仅装 Antigravity 纯代码版。`-Verify` 只核对两端。维护 `plugin/`、`codex/` 和共用 `skills/`，不要手改生成的市场包。

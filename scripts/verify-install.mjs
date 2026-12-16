@@ -6,10 +6,10 @@
  *   1. `.install-manifest.json` integrity (UTF-8 no BOM, schema v1, plugin identity/version).
  *   2. On-disk managed file fingerprints (CRLF->LF normalized SHA-256 + aggregate `bundle_sha256`).
  *   3. Installed binary raw byte SHA-256, byte length, live `--version` and `--build-info` execution.
- *   4. Cross-engine provenance lockstep (`agyrs --build-info` and `--version` identity).
+ *   4. Optional `--binary-path`: require the installed engine to match the selected file's SHA-256.
  *   5. `mcp_config.json` / `hooks.json` validity & referenced binary existence, plus leftover `.old.*` warnings.
  *   6. Optional `--check-source`: reconciles installed plugin against repo `Cargo.toml`, `plugin/`, `skills/`,
- *      `target/release/*` (if built), and current git `HEAD`.
+ *      the selected Cargo release build (if present and no explicit file), and current git `HEAD`.
  */
 
 import crypto from "node:crypto";
@@ -84,6 +84,7 @@ const NORMALIZED_TEXT_EXTS = new Set([
 function parseArgs(argv) {
   const opts = {
     pluginDir: path.join(os.homedir(), ".gemini", "config", "plugins", "agyrs"),
+    binaryPath: null,
     mode: "auto",
     checkSource: false,
     strictSource: false,
@@ -97,6 +98,11 @@ function parseArgs(argv) {
         throw new Error("--plugin-dir requires a non-empty directory path");
       }
       opts.pluginDir = path.resolve(argv[++i]);
+    } else if (arg === "--binary-path") {
+      if (!argv[i + 1]?.trim() || argv[i + 1].startsWith("--")) {
+        throw new Error("--binary-path requires a file path");
+      }
+      opts.binaryPath = path.resolve(argv[++i]);
     } else if (arg === "--mode") {
       if (i + 1 >= argv.length || !argv[i + 1]) {
         throw new Error("--mode requires one of: auto, unified, code-only");
@@ -300,8 +306,12 @@ function verifyHooks(hooksPath, binary, errors, diagnostics) {
     errors.push("hooks.json must contain an object with lifecycle hook registrations");
     return;
   }
-  if (JSON.stringify(doc).includes("__AGYRS_BIN_CMD__")) {
+  const rawDoc = JSON.stringify(doc);
+  if (rawDoc.includes("__AGYRS_BIN_CMD__")) {
     errors.push("hooks.json still contains unrendered __AGYRS_BIN_CMD__ placeholder");
+  }
+  if (rawDoc.includes("__AGYRS_READ_PREVIEW_LINES__")) {
+    errors.push("hooks.json still contains unrendered __AGYRS_READ_PREVIEW_LINES__ placeholder");
   }
   const exe = /\s/.test(binary) ? `"${binary}"` : binary;
   for (const [group, event, subcommand, matcher] of LIFECYCLE_HOOKS) {
@@ -318,6 +328,32 @@ function verifyHooks(hooksPath, binary, errors, diagnostics) {
     const commands = matcher ? matching.flatMap((entry) => entry.hooks ?? []) : matching;
     if (!commands.some((entry) => entry?.type === "command" && entry.command === `${exe} ${subcommand}`)) {
       diagnostics.push(`hooks.json ${event} must invoke the installed binary with '${subcommand}'`);
+    }
+  }
+  if (Object.hasOwn(doc, "agyrs-read-preview")) {
+    const entries = doc["agyrs-read-preview"]?.PostToolUse;
+    if (!Array.isArray(entries) || !entries.length) {
+      diagnostics.push("hooks.json agyrs-read-preview.PostToolUse must be a non-empty array");
+    } else {
+      const matching = entries.filter((entry) => entry?.matcher === "^read_file$");
+      if (!matching.length) {
+        diagnostics.push("hooks.json agyrs-read-preview PostToolUse requires matcher '^read_file$'");
+      } else {
+        const prefix = `${exe} hook-post-tool --preview-lines `;
+        const commands = matching.flatMap((entry) => entry.hooks ?? []);
+        const valid = commands.some((entry) => {
+          if (entry?.type !== "command" || typeof entry.command !== "string" || !entry.command.startsWith(prefix)) {
+            return false;
+          }
+          const rawLimit = entry.command.slice(prefix.length);
+          return /^[1-9]\d*$/.test(rawLimit) && Number.isSafeInteger(Number(rawLimit));
+        });
+        if (!valid) {
+          diagnostics.push(
+            "hooks.json agyrs-read-preview PostToolUse must invoke the installed binary with 'hook-post-tool --preview-lines <positive integer>'",
+          );
+        }
+      }
     }
   }
 }
@@ -522,6 +558,30 @@ function verifyBinaryEntry({
   };
 }
 
+// Always compare an explicit file, including when verifying a release ZIP. A source checkout may have no local build.
+function compareSelectedBinary(opts, installedSha, errors, warnings) {
+  if (!installedSha || (!opts.binaryPath && !opts.checkSource)) return;
+  const binary = opts.binaryPath ?? path.resolve(
+    REPO_ROOT, process.env.CARGO_TARGET_DIR || "target", "release", "agyrs.exe",
+  );
+  try {
+    const stat = fs.statSync(binary, { throwIfNoEntry: false });
+    if (!stat && !opts.binaryPath) return;
+    if (!stat?.isFile()) {
+      errors.push(`Expected agyrs binary not found: ${binary}`);
+      return;
+    }
+    const selectedSha = sha256RawFile(binary);
+    if (selectedSha !== installedSha) {
+      (opts.binaryPath || opts.strictSource ? errors : warnings).push(
+        `Binary SHA-256 mismatch against ${binary} (selected=${selectedSha.slice(0, 12)}, installed=${installedSha.slice(0, 12)})`,
+      );
+    }
+  } catch (error) {
+    errors.push(`Cannot compare installed agyrs with ${binary}: ${error.message}`);
+  }
+}
+
 function main() {
   let opts;
   try {
@@ -539,8 +599,10 @@ function main() {
         "Options:",
         "  --plugin-dir <DIR>    Installed plugin directory (default: ~/.gemini/config/plugins/agyrs)",
         "  --mode <MODE>         auto (default) | unified | code-only",
-        "  --check-source        Reconcile installed files and binaries against this repository",
-        "  --strict-source       Also fail if installed binary git_sha lags current git HEAD",
+        "  --binary-path <FILE>  Require the installed engine to match this file's SHA-256",
+        "  --check-source        Compare with this checkout. Without --binary-path, also compare",
+        "                        release/agyrs.exe under CARGO_TARGET_DIR (default: target) if built.",
+        "  --strict-source       Run --check-source and fail on git_sha or local build SHA-256 drift",
         "  --json                Output machine-readable JSON report",
         "  -h, --help            Show this help",
       ].join("\n"),
@@ -635,8 +697,9 @@ function main() {
       errors,
       warnings,
     });
+    compareSelectedBinary(opts, liveBinaries.agyrs?.sha256, errors, warnings);
     if (Object.keys(manifest.binaries || {}).some((key) => key !== "agyrs")) {
-      errors.push("Expected one managed binary, bin/agyrs");
+      errors.push("Expected one managed binary, bin/agyrs.exe");
     }
   }
 
@@ -763,15 +826,6 @@ function main() {
         } else {
           warnings.push(msg);
         }
-      }
-
-      // If local target/release binary exists, detect unsynced rebuilds immediately.
-      const releaseBin = path.join(REPO_ROOT, "target", "release", "agyrs.exe");
-      if (fs.existsSync(releaseBin) && liveBinaries.agyrs?.sha256 &&
-          sha256RawFile(releaseBin) !== liveBinaries.agyrs.sha256) {
-        (opts.strictSource ? errors : warnings).push(
-          "Local release build differs from the installed agyrs binary (re-run sync script)",
-        );
       }
 
       sourceSummary = {

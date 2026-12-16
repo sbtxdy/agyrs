@@ -320,6 +320,9 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--maxChars" | "--max_chars" if subcmd == "checkpoint" => {
             Some("Hint: `checkpoint` uses '--max-bytes <N>'.")
         }
+        "--maxBytes" | "--max_bytes" if subcmd == "verify-delta" => {
+            Some("Hint: omit the byte limit for verify-delta.")
+        }
         "--maxBytes" | "--max_bytes" => Some("Hint: use '--max-bytes'."),
         "--toolSummary" | "--tool_summary" => {
             Some("Hint: 'toolSummary' is MCP-only metadata; omit it in CLI.")
@@ -479,7 +482,10 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         {
             Some("Hint: use '--exclude-tests'.")
         }
-        "--fromDeps" | "--from_deps" if matches!(subcmd, "pack" | "analyze") => {
+        "--fromDeps" | "--from_deps" if subcmd == "analyze" => {
+            Some("Hint: use '--from-deps[=<N>]' with pack_context.")
+        }
+        "--fromDeps" | "--from_deps" if subcmd == "pack" => {
             Some("Hint: use '--from-deps[=<N>]' or '--deps'.")
         }
         "--includeRdeps" | "--include_rdeps" if matches!(subcmd, "pack" | "analyze") => {
@@ -1058,6 +1064,25 @@ mod tests {
             bad_payload.insert("max_chars".to_string(), bad);
             flags.raise_default_max_bytes_for_json_max_chars(&bad_payload);
             assert_eq!(flags.runtime_config().inline_max_bytes, baseline);
+        }
+    }
+
+    #[test]
+    fn option_hints_respect_command_specific_flags() {
+        for flag in ["--fromDeps", "--from_deps"] {
+            let analyze = unknown_option_error("analyze", flag);
+            assert!(analyze.stderr.contains("--from-deps"));
+            assert!(!analyze.stderr.contains("--deps"));
+            assert!(unknown_option_error("pack", flag).stderr.contains("--deps"));
+        }
+        for flag in ["--maxBytes", "--max_bytes"] {
+            let delta = unknown_option_error("verify-delta", flag);
+            assert!(!delta.stderr.contains("--max-bytes"));
+            assert!(
+                unknown_option_error("verify", flag)
+                    .stderr
+                    .contains("--max-bytes")
+            );
         }
     }
 

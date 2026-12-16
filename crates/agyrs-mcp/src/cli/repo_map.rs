@@ -49,7 +49,7 @@ impl RepoMapFlags {
 }
 
 #[derive(Debug, Parser)]
-struct RepoMapCliArgs {
+pub(super) struct RepoMapCliArgs {
     #[command(flatten)]
     path_flags: PathFlagsArgs,
     #[command(flatten)]
@@ -77,16 +77,10 @@ enum PrepareRepoMapOutcome {
     Immediate(CliOutcome),
 }
 
-async fn prepare_repo_map_cli(
-    args: &[String],
-    stdin_override: Option<&str>,
-) -> Result<PrepareRepoMapOutcome, CliOutcome> {
+pub(super) fn parse_repo_map_args(args: &[String]) -> Result<Option<RepoMapCliArgs>, CliOutcome> {
     let Some(cli) = parse_subcommand_args::<RepoMapCliArgs>("repo-map", args)? else {
-        return Ok(PrepareRepoMapOutcome::Immediate(CliOutcome::ok(
-            subcommand_help_text("repo-map").unwrap_or(""),
-        )));
+        return Ok(None);
     };
-
     if let Some(mf) = cli.max_files.max_files
         && !(MIN_REPO_MAP_FILES..=MAX_REPO_MAP_FILES).contains(&mf)
     {
@@ -94,6 +88,18 @@ async fn prepare_repo_map_cli(
             "Error: option '--max-files' must be in range {MIN_REPO_MAP_FILES}..={MAX_REPO_MAP_FILES} (got {mf})."
         )));
     }
+    Ok(Some(cli))
+}
+
+async fn prepare_repo_map_cli(
+    args: &[String],
+    stdin_override: Option<&str>,
+) -> Result<PrepareRepoMapOutcome, CliOutcome> {
+    let Some(cli) = parse_repo_map_args(args)? else {
+        return Ok(PrepareRepoMapOutcome::Immediate(CliOutcome::ok(
+            subcommand_help_text("repo-map").unwrap_or(""),
+        )));
+    };
 
     let mut paths = cli.path_flags.path_flags;
     paths.extend(cli.paths);

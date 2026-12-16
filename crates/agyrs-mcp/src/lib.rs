@@ -179,8 +179,20 @@ pub fn run_code_entry(args: Vec<String>) -> ! {
             if let Some(outcome) = try_hook_help("hook-post-tool", &args) {
                 emit_cli_outcome_sync(outcome);
             }
+            let preview_lines = match &args[1..] {
+                [] => None,
+                [flag, value] if flag == "--preview-lines" => match value.parse() {
+                    Ok(lines) => Some(lines),
+                    Err(_) => emit_cli_outcome_sync(CliOutcome::usage_err(
+                        "--preview-lines requires a positive integer.",
+                    )),
+                },
+                _ => emit_cli_outcome_sync(CliOutcome::usage_err(
+                    "Usage: agyrs hook-post-tool [--preview-lines N]",
+                )),
+            };
             let rt = build_cli_runtime();
-            let out = rt.block_on(hooks::run_hook_post_tool_cli());
+            let out = rt.block_on(hooks::run_hook_post_tool_cli(preview_lines));
             emit_cli_outcome_sync(CliOutcome::ok(out));
         }
         Some("hook-pre-invocation") => {

@@ -23,6 +23,8 @@ mod options;
 mod outline;
 mod pack;
 mod read;
+#[cfg(test)]
+mod readme_tests;
 mod refs;
 mod rename_symbol;
 mod repo_map;

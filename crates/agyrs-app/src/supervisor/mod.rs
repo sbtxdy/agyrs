@@ -5,6 +5,8 @@ pub mod control;
 mod output;
 pub mod protocol;
 mod proxy;
+#[cfg(test)]
+mod readme_tests;
 pub mod reload_cli;
 mod reload_flow;
 mod reload_requests;

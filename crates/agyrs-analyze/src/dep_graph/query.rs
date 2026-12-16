@@ -15,12 +15,13 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOutput> {
-    let Some(obj) = args.as_object() else {
-        return Err(ToolOutput::err(with_validation_example(
-            "Error: provide 1-20 file or directory paths in 'paths'.",
+    let missing_paths = || {
+        ToolOutput::err(with_validation_example(
+            &format!("Error: provide 1-{MAX_DEP_GRAPH_PATHS} file or directory paths in 'paths'."),
             EXAMPLE_DEP_GRAPH,
-        )));
+        ))
     };
+    let obj = args.as_object().ok_or_else(missing_paths)?;
 
     const TOP_LEVEL_KEYS: &[&str] = &[
         "cwd",
@@ -34,12 +35,7 @@ pub fn parse_dep_graph_from_json(args: &Value) -> Result<DepGraphRequest, ToolOu
     ];
     reject_unknown_keys(obj, TOP_LEVEL_KEYS, "dep_graph")?;
 
-    let Some(raw_paths_val) = obj.get("paths") else {
-        return Err(ToolOutput::err(with_validation_example(
-            "Error: provide 1-20 file or directory paths in 'paths'.",
-            EXAMPLE_DEP_GRAPH,
-        )));
-    };
+    let raw_paths_val = obj.get("paths").ok_or_else(missing_paths)?;
 
     let path_opts = PathListOptions {
         tool_name: "dep_graph",

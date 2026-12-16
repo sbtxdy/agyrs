@@ -10,15 +10,23 @@ use super::diagnostics::DiagnosticsFlags;
 use super::diff_impact::DiffImpactFlags;
 use super::help::subcommand_help_text;
 use super::options::{
-    CliOutcome, CommonCliFlags, insert_opt, resolve_cli_cwd, try_forward_cli_ipc,
+    CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags, insert_opt, resolve_cli_cwd,
+    try_forward_cli_ipc,
 };
 use super::pack::PackFlags;
 use super::refs::RefsFlags;
 use super::repo_map::RepoMapFlags;
 use super::semantic_refs::SemanticRefsFlags;
-use crate::lsp_tools::DEFAULT_LSP_RESULTS;
-use crate::tools::ANALYZE_ACTIONS;
-use agyrs_analyze::{DEFAULT_REFS_RESULTS, MAX_REFS_RESULTS, MIN_REFS_RESULTS, run_analyze};
+use crate::lsp_tools::{DEFAULT_LSP_RESULTS, MAX_LSP_CHARS, MAX_RESULTS_CEILING, MIN_LSP_CHARS};
+use crate::tools::{ANALYZE_ACTIONS, ANALYZE_PATH_LIMITS};
+use agyrs_analyze::{
+    DEFAULT_CALLERS_PER_SYMBOL, DEFAULT_DEP_GRAPH_DEPTH, DEFAULT_PACK_FILES, DEFAULT_REFS_RESULTS,
+    DEFAULT_REPO_MAP_FILES, MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_PACK_FILES,
+    MAX_PACK_GLOBS, MAX_REFS_RESULTS, MAX_REPO_MAP_FILES, MAX_REPO_MAP_PATHS,
+    MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES, MIN_REFS_RESULTS,
+    MIN_REPO_MAP_FILES, run_analyze,
+};
+use agyrs_core::limits::{DEFAULT_INLINE_MAX_BYTES, MCP_CALL_BUDGET_SEC, MIN_INLINE_MAX_BYTES};
 use agyrs_outline::TreeSitterAstAnalyzer;
 use clap::{FromArgMatches, Parser};
 use serde_json::{Map, Value, json};
@@ -36,10 +44,6 @@ const ACTION_FLAGS: &[(&str, &str)] = &[
     (
         "since_rev",
         "--since-rev <REV>        Show changed task_context sections since view_rev",
-    ),
-    (
-        "paths",
-        "-p, --path <PATH>        Target file or directory scope (repeatable; or positional [PATHS...])",
     ),
     (
         "language",
@@ -81,7 +85,7 @@ const ACTION_FLAGS: &[(&str, &str)] = &[
     ),
     (
         "max_callers_per_symbol",
-        "--max-callers <N>        Max callers per impacted symbol (1..=30, default: 8)",
+        "--max-callers <N>        Max callers per impacted symbol",
     ),
     (
         "direction",
@@ -89,7 +93,7 @@ const ACTION_FLAGS: &[(&str, &str)] = &[
     ),
     (
         "depth",
-        "--depth <N>              Dependency expansion hops (1..=5, default: 1)",
+        "--depth <N>              Dependency expansion hops",
     ),
     (
         "detect_cycles",
@@ -122,14 +126,11 @@ const ACTION_FLAGS: &[(&str, &str)] = &[
     ),
     (
         "focus",
-        "--focus <PATH>           PageRank seed file or directory (repeatable)",
+        "--focus <PATH>           PageRank seed file or directory",
     ),
     ("diff", "--diff[=bool]            Seed from git diff"),
     ("mode", "-m, --mode <MODE>        auto | signatures | names"),
-    (
-        "max_files",
-        "--max-files <N>          Max files to render (1..=200)",
-    ),
+    ("max_files", "--max-files <N>          Max files to render"),
     (
         "exported_only",
         "--exported-only[=bool]   Prefer exported symbols only",
@@ -138,17 +139,11 @@ const ACTION_FLAGS: &[(&str, &str)] = &[
         "exported_only",
         "--all-symbols            Include non-exported symbols",
     ),
-    (
-        "include",
-        "--include <GLOB>         Include glob filter (repeatable)",
-    ),
-    (
-        "exclude",
-        "--exclude <GLOB>         Exclude glob filter (repeatable)",
-    ),
+    ("include", "--include <GLOB>         Include glob filter"),
+    ("exclude", "--exclude <GLOB>         Exclude glob filter"),
     (
         "from_deps",
-        "--from-deps[=<N>]        Expand dependency closure by N hops (1..=5, pack_context)",
+        "--from-deps[=<N>]        Expand dependency closure by N hops",
     ),
     (
         "include_rdeps",
@@ -165,12 +160,58 @@ const ACTION_FLAGS: &[(&str, &str)] = &[
     ("line_numbers", "--no-line-numbers        Omit line numbers"),
 ];
 
+fn path_help(action: Option<&str>) -> String {
+    match action {
+        Some("lsp_status") => "  -p, --path <FILE>        Resolve one nested project for the read-only snapshot\n".into(),
+        None => "  -p, --path <PATH>        Repeat or supply [PATHS...]. See each action's help for scope and limits.\n".into(),
+        Some(action) => {
+            let Some((_, limit)) = ANALYZE_PATH_LIMITS.iter().find(|(name, _)| *name == action) else {
+                return String::new();
+            };
+            match action {
+                "diagnostics" => format!("  -p, --path <FILE>        Up to {limit} files. Omit to check supported Git dirty files.\n"),
+                "semantic_refs" => format!("  -p, --path <PATH>        Up to {limit} paths. A single file with a definition or --line searches workspace-wide.\n                           Use agyrs semantic-refs --scope <PATH> to restrict results.\n"),
+                _ => format!("  -p, --path <PATH>        Repeat or supply [PATHS...] (max {limit})\n"),
+            }
+        }
+    }
+}
+
+fn flag_limits(field: &str, action: Option<&str>) -> String {
+    match field {
+        "max_callers_per_symbol" => format!(
+            " ({MIN_CALLERS_PER_SYMBOL}..={MAX_CALLERS_PER_SYMBOL}, default: {DEFAULT_CALLERS_PER_SYMBOL})"
+        ),
+        "depth" => format!(
+            " ({MIN_DEP_GRAPH_DEPTH}..={MAX_DEP_GRAPH_DEPTH}, default: {DEFAULT_DEP_GRAPH_DEPTH})"
+        ),
+        "from_deps" => format!(" ({MIN_DEP_GRAPH_DEPTH}..={MAX_DEP_GRAPH_DEPTH}, pack_context)"),
+        "focus" => format!(" (repeatable, max {MAX_REPO_MAP_PATHS})"),
+        "include" | "exclude" => format!(" (repeatable, max {MAX_PACK_GLOBS})"),
+        "max_files" => match action {
+            Some("repo_map") => format!(
+                " ({MIN_REPO_MAP_FILES}..={MAX_REPO_MAP_FILES}, default: {DEFAULT_REPO_MAP_FILES})"
+            ),
+            Some("pack_context") => {
+                format!(" ({MIN_PACK_FILES}..={MAX_PACK_FILES}, default: {DEFAULT_PACK_FILES})")
+            }
+            _ => format!(
+                " ({}..={}, repo_map max {MAX_REPO_MAP_FILES}, pack_context max {MAX_PACK_FILES})",
+                MIN_REPO_MAP_FILES.min(MIN_PACK_FILES),
+                MAX_REPO_MAP_FILES.max(MAX_PACK_FILES)
+            ),
+        },
+        _ => String::new(),
+    }
+}
+
 pub(super) fn help_text(action: Option<&str>) -> String {
     let fields = action.and_then(agyrs_analyze::arguments::fields);
     let mut text = match action {
         Some(name) => {
             let usage = match name {
                 "dep_graph" => " <PATHS...>",
+                "diagnostics" => " [FILES...]",
                 "patch_impact" => " --patch <TEXT>",
                 "task_context" => " [--query TEXT | --symbol NAME [--def-file FILE]]",
                 "lsp_status" => " [--path FILE]",
@@ -195,18 +236,29 @@ pub(super) fn help_text(action: Option<&str>) -> String {
                 "symbol_refs: {DEFAULT_REFS_RESULTS}, semantic_refs/diagnostics: {DEFAULT_LSP_RESULTS}"
             ),
         };
-        text.push_str(&format!("  --max-results <N>        Max hits ({MIN_REFS_RESULTS}..={MAX_REFS_RESULTS}, {defaults})\n"));
+        let upper = match action {
+            Some("diagnostics" | "semantic_refs") => MAX_RESULTS_CEILING,
+            _ => MAX_REFS_RESULTS,
+        };
+        text.push_str(&format!(
+            "  --max-results <N>        Max hits ({MIN_REFS_RESULTS}..={upper}, {defaults})\n"
+        ));
     }
+    text.push_str(&path_help(action));
     for &(field, line) in ACTION_FLAGS {
-        if field == "paths" && action == Some("lsp_status") {
-            text.push_str("  -p, --path <FILE>        Resolve one nested project for the read-only snapshot\n");
-        } else if fields.is_none_or(|keys| keys.contains(&field)) {
+        if fields.is_none_or(|keys| keys.contains(&field)) {
             text.push_str("  ");
             text.push_str(line);
+            text.push_str(&flag_limits(field, action));
             text.push('\n');
         }
     }
-    text.push_str("  --cwd <DIR>              Repository root (default: current dir)\n  --max-chars <N>          Character budget within max-bytes\n  --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n  --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n  --json-file <FILE>       Read JSON payload ({action,...}) from file\n  --json-stdin             Read JSON payload from stdin\n  --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n  -h, --help               Show this help");
+    text.push_str("  --cwd <DIR>              Repository root (default: current dir)\n  --max-chars <N>          Character budget within max-bytes");
+    if matches!(action, Some("diagnostics" | "semantic_refs" | "lsp_status")) {
+        text.push_str(&format!(" ({MIN_LSP_CHARS}..={MAX_LSP_CHARS})"));
+    }
+    text.push_str(&format!("\n  --max-bytes <N>          UTF-8 byte ceiling ({MIN_INLINE_MAX_BYTES}..={CLI_MAX_BYTES_CEILING}, default: {DEFAULT_INLINE_MAX_BYTES} / env)\n  --timeout <SEC>          Timeout budget in seconds (1..=600, default: {MCP_CALL_BUDGET_SEC})\n"));
+    text.push_str("  --json-file <FILE>       Read JSON payload ({action,...}) from file\n  --json-stdin             Read JSON payload from stdin\n  --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n  -h, --help               Show this help");
     text
 }
 
@@ -333,6 +385,51 @@ fn parse_analyze_cli(args: &[String]) -> Result<Option<ParsedAnalyzeCli>, CliOut
     }))
 }
 
+fn insert_analyze_paths(
+    payload: &mut Map<String, Value>,
+    paths: &[String],
+) -> Result<(), CliOutcome> {
+    if payload.get("action").and_then(Value::as_str) == Some("lsp_status") {
+        match paths {
+            [] => {}
+            [path] => {
+                payload.insert("path".to_owned(), json!(path));
+            }
+            _ => {
+                return Err(CliOutcome::usage_err(
+                    "Error: lsp_status accepts at most one path.",
+                ));
+            }
+        }
+    } else if !paths.is_empty() {
+        payload.insert("paths".to_string(), json!(paths));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(super) fn parse_readme_args(args: &[String]) -> Result<(), CliOutcome> {
+    let Some(ParsedAnalyzeCli {
+        help: false,
+        action: Some(action),
+        paths,
+        mut overrides,
+        common,
+    }) = parse_analyze_cli(args)?
+    else {
+        return Err(CliOutcome::usage_err("expected an analyze action"));
+    };
+    if common.wants_json(true, None) {
+        return Err(CliOutcome::usage_err(
+            "add a fixture for analyze JSON input",
+        ));
+    }
+    overrides.insert("action".into(), json!(action));
+    insert_analyze_paths(&mut overrides, &paths)?;
+    agyrs_analyze::arguments::validate(&action, &overrides)
+        .map_err(|error| CliOutcome::usage_err(error.text))
+}
+
 pub(super) async fn run_analyze_cli(
     args: &[String],
     stdin_override: Option<&str>,
@@ -381,21 +478,7 @@ pub(super) async fn run_analyze_cli(
     };
 
     insert_opt(&mut payload, "action", action);
-    if payload.get("action").and_then(Value::as_str) == Some("lsp_status") {
-        match paths.as_slice() {
-            [] => {}
-            [path] => {
-                payload.insert("path".to_owned(), json!(path));
-            }
-            _ => {
-                return Err(CliOutcome::usage_err(
-                    "Error: lsp_status accepts at most one path.",
-                ));
-            }
-        }
-    } else if !paths.is_empty() {
-        payload.insert("paths".to_string(), json!(paths));
-    }
+    insert_analyze_paths(&mut payload, &paths)?;
     payload.extend(overrides);
 
     let cfg = if matches!(
@@ -447,6 +530,57 @@ mod tests {
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn analyze_help_uses_action_specific_limits_and_distinguishes_scope_from_target() {
+        for (action, min, max, default) in [
+            (
+                "repo_map",
+                MIN_REPO_MAP_FILES,
+                MAX_REPO_MAP_FILES,
+                DEFAULT_REPO_MAP_FILES,
+            ),
+            (
+                "pack_context",
+                MIN_PACK_FILES,
+                MAX_PACK_FILES,
+                DEFAULT_PACK_FILES,
+            ),
+        ] {
+            let help = help_text(Some(action));
+            let limits = format!("({min}..={max}, default: {default})");
+            assert!(
+                help.lines()
+                    .any(|line| line.contains("--max-files <N>") && line.contains(&limits)),
+                "{help}"
+            );
+        }
+        for (action, flag, limit) in [
+            ("repo_map", "--focus <PATH>", MAX_REPO_MAP_PATHS),
+            ("pack_context", "--include <GLOB>", MAX_PACK_GLOBS),
+            ("pack_context", "--exclude <GLOB>", MAX_PACK_GLOBS),
+        ] {
+            let help = help_text(Some(action));
+            assert!(
+                help.lines()
+                    .any(|line| line.contains(flag) && line.contains(&format!("max {limit}"))),
+                "{help}"
+            );
+        }
+        for &(action, limit) in ANALYZE_PATH_LIMITS {
+            let help = help_text(Some(action));
+            assert!(
+                help.lines()
+                    .any(|line| line.contains("--path ") && line.contains(&limit.to_string())),
+                "{help}"
+            );
+        }
+        let diagnostics = help_text(Some("diagnostics"));
+        assert!(diagnostics.contains("--path <FILE>") && diagnostics.contains("Git dirty files"));
+        assert!(!diagnostics.contains("or directory"));
+        let refs = help_text(Some("semantic_refs"));
+        assert!(refs.contains("workspace-wide") && refs.contains("agyrs semantic-refs --scope"));
     }
 
     #[tokio::test]

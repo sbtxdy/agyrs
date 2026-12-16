@@ -28,6 +28,7 @@ pub(in crate::session) struct HeadTailRender {
     pub(in crate::session) truncated: bool,
     pub(in crate::session) exceeded_streams: Vec<&'static str>,
     pub(in crate::session) gap_unread_streams: Vec<&'static str>,
+    pub(super) gaps: StreamPair<std::ops::Range<u64>>,
 }
 
 /// Render head+tail previews for `streams` into `outcome`, tracking overlap ranges, continuous
@@ -47,6 +48,7 @@ pub(in crate::session) fn render_head_tail_streams(
         truncated: false,
         exceeded_streams: Vec::with_capacity(streams.len()),
         gap_unread_streams: Vec::with_capacity(streams.len()),
+        gaps: StreamPair::default(),
     };
 
     for &stream in streams {
@@ -99,6 +101,11 @@ pub(in crate::session) fn render_head_tail_streams(
             };
         if has_gap {
             render.gap_unread_streams.push(stream);
+            if let Some(end) = prev.tail_offset
+                && prev.head_next_offset < end
+            {
+                render.gaps.set(stream, prev.head_next_offset..end);
+            }
         }
     }
 
@@ -115,7 +122,7 @@ fn outcome_measure_value(outcome: &ExecOutcome, overlap: Option<&PreviewOverlap>
     val
 }
 
-fn compact_screen_outcome_len(outcome: &ExecOutcome, overlap: &PreviewOverlap) -> usize {
+pub(super) fn compact_screen_outcome_len(outcome: &ExecOutcome, overlap: &PreviewOverlap) -> usize {
     compact_wire_len(&outcome_measure_value(outcome, Some(overlap)), false)
 }
 
@@ -164,9 +171,7 @@ pub(in crate::session) fn search_head_tail_fit<T>(
 
 struct FitCandidate {
     outcome: ExecOutcome,
-    overlap: PreviewOverlap,
-    head_next_offsets: (Option<u64>, Option<u64>),
-    gap_unread_streams: Vec<&'static str>,
+    rendered: HeadTailRender,
 }
 
 fn try_fit_candidate(
@@ -214,9 +219,7 @@ fn try_fit_candidate(
     Some((
         FitCandidate {
             outcome: candidate,
-            overlap: rendered.overlap,
-            head_next_offsets: rendered.head_next_offsets,
-            gap_unread_streams: rendered.gap_unread_streams,
+            rendered,
         },
         wire_len,
     ))
@@ -230,9 +233,7 @@ pub(super) fn fit_outcome_to_compact_screen(
     ctx: &CompletedResultContext<'_>,
     snapshot: &ExitSnapshot,
     outcome: &mut ExecOutcome,
-    overlap: &mut PreviewOverlap,
-    head_next_offsets: &mut (Option<u64>, Option<u64>),
-) -> Option<Vec<&'static str>> {
+) -> Option<HeadTailRender> {
     let budget = ctx.compact_screen_budget()?;
     let preview_budget = effective_preview_budget(&ctx.req.options);
 
@@ -252,9 +253,7 @@ pub(super) fn fit_outcome_to_compact_screen(
     })?;
 
     *outcome = best.outcome;
-    *overlap = best.overlap;
-    *head_next_offsets = best.head_next_offsets;
-    Some(best.gap_unread_streams)
+    Some(best.rendered)
 }
 
 fn compact_handoff_len(outcome: &ExecOutcome) -> usize {

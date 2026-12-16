@@ -202,10 +202,10 @@ async fn handshake_tools_list_prompts_and_protocol_errors() {
             let ping = client.request("ping", json!({})).await;
             assert_eq!(ping["result"], json!({}));
 
-            // tools/list: 11 inline closed tools, 0 $ref, 0 outputSchema, 3 alwaysLoad.
+            // All schemas are closed and inline, with three eager tools.
             let listed = client.request("tools/list", json!({})).await;
             let tools = listed["result"]["tools"].as_array().unwrap();
-            assert_eq!(tools.len(), 7);
+            assert_eq!(tools.len(), 8);
             let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
             names.sort_unstable();
             let mut expected = TOOL_NAMES.to_vec();

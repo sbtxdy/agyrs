@@ -39,9 +39,9 @@ fn assert_closed_inline_objects(val: &Value, path: &str) {
 }
 
 #[test]
-fn tool_definitions_cover_exactly_7_closed_inline_tools_with_three_eager() {
+fn tool_definitions_cover_exactly_8_closed_inline_tools_with_three_eager() {
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 7);
+    assert_eq!(defs.len(), 8);
 
     let names: Vec<&str> = defs.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, TOOL_NAMES);
@@ -109,6 +109,76 @@ fn removed_tool_arguments_are_absent_and_rejected() {
     assert!(
         err_ci.contains("did you mean 'case_sensitive'?"),
         "{err_ci}"
+    );
+}
+
+#[test]
+fn interactive_is_limited_to_explicit_job_starts_with_writer_access() {
+    let filter = ToolFilter::parse(Some("job_start,job_wait"), None).unwrap();
+    let defs = tool_definitions_for(&filter);
+    assert_eq!(defs[0]["name"], "job_start");
+    assert!(!defs[0].to_string().contains("interactive"));
+    assert!(!defs[0].to_string().contains("job_write"));
+    let exposed = tool_definition_by_name("job_start").unwrap();
+    assert_eq!(
+        exposed["inputSchema"]["properties"]["interactive"]["type"],
+        "boolean"
+    );
+
+    let args = json!({"command":"cat","interactive":true});
+    assert!(parse_exec_args(args.clone()).is_err());
+    assert!(parse_exec_batch_args(json!({"commands":[args]})).is_err());
+    assert!(parse_job_start_args(args).unwrap().interactive);
+    assert!(
+        !parse_job_start_args(json!({"command":"cat"}))
+            .unwrap()
+            .interactive
+    );
+}
+
+#[test]
+fn invalid_job_writes_are_rejected_before_looking_up_a_job() {
+    for args in [
+        json!({"job_id":"x"}),
+        json!({"job_id":" ", "stdin":"input"}),
+        json!({"job_id":"a".repeat(129), "close_stdin":true}),
+        json!({"job_id":"a\nb", "close_stdin":true}),
+        json!({"job_id":"x", "stdin":"", "close_stdin":false}),
+        json!({"job_id":"x", "stdin":"s", "timeout_ms":0}),
+        json!({"job_id":"x", "stdin":"s", "timeout_ms":crate::shared::limits::MAX_JOB_WAIT_MS+1}),
+    ] {
+        assert!(parse_job_write_args(args).is_err());
+    }
+    let unicode = "界".repeat(crate::shared::limits::MAX_STDIN_BYTES / 3);
+    let accepted = parse_job_write_args(json!({"job_id":"x","stdin":unicode,"timeout_ms":1}));
+    assert!(accepted.is_ok());
+    assert!(parse_job_write_args(json!({"job_id":"x","stdin":unicode + "界"})).is_err());
+}
+
+#[test]
+fn foreground_schemas_distinguish_auto_from_explicit_log_reads() {
+    let single = tool_definition_by_name("exec").unwrap();
+    let batch = tool_definition_by_name("exec_batch").unwrap();
+    let props = &batch["inputSchema"]["properties"];
+    let item = &props["commands"]["items"]["properties"];
+    let expected = json!(["auto", "always", "off", "on_fail"]);
+    for options in [
+        &single["inputSchema"]["properties"]["options"],
+        &props["options"],
+        &item["options"],
+    ] {
+        assert_eq!(options["properties"]["verify_compact"]["enum"], expected);
+    }
+    assert_eq!(item["reserve_output_bytes"]["minimum"], 1);
+    assert_eq!(
+        item["reserve_output_bytes"]["maximum"],
+        crate::shared::limits::OUTPUT_CAP_BYTES
+    );
+    assert!(props.get("reserve_output_bytes").is_none());
+    let read = tool_definition_by_name("log_read").unwrap();
+    assert_eq!(
+        read["inputSchema"]["properties"]["options"]["properties"]["verify_compact"]["enum"],
+        json!(["always", "off", "on_fail"])
     );
 }
 
@@ -261,12 +331,14 @@ fn published_shell_limits_match_request_validation() {
 fn parse_tool_canonical(name: &str, args: Value) -> Result<Value, String> {
     match name {
         "exec" => Ok(json!(parse_exec_args(args)?)),
+        "exec_batch" if !args["result_cursor"].is_null() => Ok(json!(parse_batch_page_args(args)?)),
         "exec_batch" => Ok(json!(parse_exec_batch_args(args)?)),
         "job_start" => Ok(json!(parse_job_start_args(args)?)),
         "log_read" => Ok(json!(parse_log_read_args(args)?)),
         "job_wait" if !args["job_ids"].is_null() => Ok(json!(super::parse_multi_wait(args)?)),
         "job_wait" => Ok(json!(parse_job_wait_args(args)?)),
         "job_list" => Ok(json!(parse_job_list_args(args)?)),
+        "job_write" => Ok(json!(parse_job_write_args(args)?)),
         "job_kill" => {
             let parsed = parse_job_kill_args(args, false)?;
             let target = match parsed {
@@ -306,12 +378,24 @@ fn minimal_tool_bases(name: &str, schema: &Value) -> Vec<Map<String, Value>> {
             base.insert("args".into(), json!(["status"]));
             vec![shell, base]
         }
+        "exec_batch" => {
+            let mut run = base.clone();
+            run.insert("commands".into(), minimal_required_value("commands"));
+            base.insert("result_cursor".into(), json!("a".repeat(32)));
+            vec![run, base]
+        }
         "log_read" => {
             let mut by_job = base.clone();
             by_job.insert("job_id".to_string(), json!("job-1"));
             let mut by_log = base;
             by_log.insert("log_id".to_string(), json!("log-1"));
             vec![by_job, by_log]
+        }
+        "job_write" => {
+            let mut eof = base.clone();
+            eof.insert("close_stdin".into(), json!(true));
+            base.insert("stdin".into(), json!("ok\n"));
+            vec![base, eof]
         }
         "job_kill" | "job_wait" => {
             let mut single = base.clone();
@@ -403,7 +487,7 @@ fn schema_parser_bidirectional_consistency_accepts_optional_nulls_and_rejects_un
     use crate::session::OneShotExecInput;
 
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 7);
+    assert_eq!(defs.len(), 8);
 
     for tool in &defs {
         let name = tool["name"].as_str().unwrap();

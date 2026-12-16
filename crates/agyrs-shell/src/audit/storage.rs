@@ -69,6 +69,23 @@ pub struct AuditRecord {
 }
 
 impl AuditRecord {
+    /// Only these fixed lifecycle tags may be copied into oversized summaries or
+    /// rendered by the CLI. Other reasons can contain free-form diagnostics.
+    pub(crate) fn lifecycle_reason(&self) -> Option<&str> {
+        let reason = self.reason.as_deref()?;
+        match (self.phase.as_deref()?, reason) {
+            (
+                "handoff",
+                super::MCP_CANCELLED | super::FOREGROUND_WAIT_ELAPSED | super::STOP_FAILED,
+            )
+            | (
+                "finish" | "session-closed" | "stop-failed" | "error",
+                "timeout" | "kill" | "shutdown",
+            ) => Some(reason),
+            _ => None,
+        }
+    }
+
     /// Create a new record stamped with the current UTC RFC3339 millisecond timestamp.
     pub fn now_utc() -> Self {
         Self {
@@ -158,7 +175,7 @@ fn build_truncated_summary(record: &AuditRecord) -> AuditRecord {
         pid: record.pid,
         stdout_log_path: None,
         stderr_log_path: None,
-        reason: None,
+        reason: record.lifecycle_reason().map(str::to_owned),
         record_truncated: true,
     }
 }

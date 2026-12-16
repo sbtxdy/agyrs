@@ -241,7 +241,7 @@ pub fn shell_instructions_for(filter: &ToolFilter) -> String {
     if filter.is_enabled("exec_batch") {
         workflow_clauses.push("exec_batch for 1-16 commands (parallel or DAG)".to_string());
     }
-    let bg_tools: Vec<&str> = ["job_start", "job_wait", "job_list", "job_kill"]
+    let bg_tools: Vec<&str> = ["job_start", "job_wait", "job_list", "job_kill", "job_write"]
         .into_iter()
         .filter(|name| filter.is_enabled(name))
         .collect();
@@ -258,7 +258,7 @@ pub fn shell_instructions_for(filter: &ToolFilter) -> String {
     };
     let mut lines = if can_exec {
         vec!["Windows native shell (Git Bash, PowerShell 7, Python) MCP server. Runs with full user permissions outside any sandbox.".to_string()]
-    } else if filter.is_enabled("job_kill") {
+    } else if filter.is_enabled("job_kill") || filter.is_enabled("job_write") {
         vec!["Windows native shell (job management mode).".to_string()]
     } else {
         vec!["Windows native shell (read-only inspection mode).".to_string()]

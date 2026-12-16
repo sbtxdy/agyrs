@@ -134,15 +134,16 @@ pub(super) fn extract_inline_scripts(
     cmd: &str,
     args: &[SegToken],
 ) -> Option<(ScriptLang, Vec<String>)> {
-    if matches!(cmd, "python" | "python2" | "python3" | "pythonw" | "py")
-        || cmd.strip_prefix("python").is_some_and(|rest| {
-            !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-        })
-    {
-        return extract_python_inline(args).map(|code| (ScriptLang::Python, vec![code]));
+    if is_python_command(cmd) {
+        return python_invocation(args)
+            .code
+            .map(|code| (ScriptLang::Python, vec![code.to_owned()]));
     }
     match cmd {
-        "node" | "nodejs" | "bun" => extract_node_like_inline(args),
+        "node" | "nodejs" | "bun" => {
+            let scripts = node_invocation(args).scripts;
+            (!scripts.is_empty()).then_some((ScriptLang::Js, scripts))
+        }
         "deno" => extract_deno_inline(args),
         "ruby" => extract_short_flag_inline(
             args,
@@ -169,60 +170,92 @@ pub(super) fn extract_inline_scripts(
     }
 }
 
-fn extract_python_inline(args: &[SegToken]) -> Option<String> {
-    let mut i = 0usize;
-    while i < args.len() {
-        let raw = args[i].text.as_str();
-        if raw == "--" {
-            break;
-        }
-        if raw == "-c" {
-            return args.get(i + 1).map(|t| t.text.clone());
-        }
-        if matches!(raw, "-W" | "-X" | "--check-hash-based-pycs") {
-            i += 2;
-            continue;
-        }
-        if raw.starts_with("-m") {
-            break;
-        }
-        if raw.starts_with("-W") || raw.starts_with("-X") || raw.starts_with("--") {
-            i += 1;
-            continue;
-        }
-        if let Some(cluster) = raw.strip_prefix('-')
-            && !cluster.is_empty()
-        {
-            if let Some(c_pos) = cluster.find('c') {
-                let prefix = &cluster[..c_pos];
-                if prefix.bytes().all(|b| b.is_ascii_alphabetic()) {
-                    let tail = &cluster[c_pos + 1..];
-                    if !tail.is_empty() {
-                        return Some(tail.to_owned());
-                    }
-                    return args.get(i + 1).map(|t| t.text.clone());
-                }
-                break;
-            }
-            i += 1;
-            continue;
-        }
-        break;
-    }
-    None
+pub(super) fn is_python_command(cmd: &str) -> bool {
+    matches!(cmd, "py" | "pythonw")
+        || cmd
+            .strip_prefix("python")
+            .is_some_and(|version| version.bytes().all(|b| b.is_ascii_digit() || b == b'.'))
 }
 
-fn extract_node_like_inline(args: &[SegToken]) -> Option<(ScriptLang, Vec<String>)> {
-    let mut scripts = Vec::new();
+#[derive(Default)]
+pub(super) struct PythonInvocation<'a> {
+    pub code: Option<&'a str>,
+    pub script: Option<&'a str>,
+    pub interactive: bool,
+}
+
+/// Both policy checks must stop at the same script boundary and skip values
+/// consumed by interpreter options, including clustered short switches.
+pub(super) fn python_invocation(args: &[SegToken]) -> PythonInvocation<'_> {
+    let mut parsed = PythonInvocation::default();
+    let mut words = args.iter().map(|t| t.text.as_str());
+    'options: while let Some(raw) = words.next() {
+        if raw == "--" {
+            parsed.script = words.next();
+            break;
+        }
+        if raw.starts_with("--") {
+            match raw {
+                "--check-hash-based-pycs" => {
+                    words.next();
+                }
+                "--interactive" => parsed.interactive = true,
+                _ => {}
+            }
+            continue;
+        }
+        let Some(flags) = raw.strip_prefix('-').filter(|s| !s.is_empty()) else {
+            parsed.script = Some(raw);
+            break;
+        };
+        for (i, flag) in flags.bytes().enumerate() {
+            match flag {
+                b'i' => parsed.interactive = true,
+                b'c' => {
+                    parsed.code = flags
+                        .get(i + 1..)
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| words.next());
+                    break 'options;
+                }
+                b'm' => break 'options,
+                b'W' | b'X' => {
+                    if i + 1 == flags.len() {
+                        words.next();
+                    }
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    parsed
+}
+
+#[derive(Default)]
+pub(super) struct NodeInvocation<'a> {
+    pub scripts: Vec<String>,
+    pub script: Option<&'a str>,
+    pub interactive: bool,
+}
+
+pub(super) fn node_invocation(args: &[SegToken]) -> NodeInvocation<'_> {
+    let mut parsed = NodeInvocation::default();
     let mut i = 0usize;
     while i < args.len() {
         let raw = args[i].text.as_str();
         if raw == "--" {
+            parsed.script = args.get(i + 1).map(|t| t.text.as_str());
             break;
+        }
+        if matches!(raw, "-i" | "--interactive") {
+            parsed.interactive = true;
+            i += 1;
+            continue;
         }
         if matches!(raw, "-e" | "--eval" | "-p" | "--print") {
             if let Some(code) = args.get(i + 1) {
-                scripts.push(code.text.clone());
+                parsed.scripts.push(code.text.clone());
             }
             i += 2;
             continue;
@@ -231,7 +264,7 @@ fn extract_node_like_inline(args: &[SegToken]) -> Option<(ScriptLang, Vec<String
             .strip_prefix("--eval=")
             .or_else(|| raw.strip_prefix("--print="))
         {
-            scripts.push(code.to_owned());
+            parsed.scripts.push(code.to_owned());
             i += 1;
             continue;
         }
@@ -257,21 +290,30 @@ fn extract_node_like_inline(args: &[SegToken]) -> Option<(ScriptLang, Vec<String
         }
         if !raw.starts_with("--")
             && let Some(cluster) = raw.strip_prefix('-')
-            && matches!(cluster, "pe" | "ep")
+            && !cluster.is_empty()
+            && cluster.bytes().all(|b| matches!(b, b'i' | b'e' | b'p'))
         {
-            if let Some(code) = args.get(i + 1) {
-                scripts.push(code.text.clone());
+            if cluster.contains('i') {
+                parsed.interactive = true;
             }
-            i += 2;
+            if cluster.contains('e') || cluster.contains('p') {
+                if let Some(code) = args.get(i + 1) {
+                    parsed.scripts.push(code.text.clone());
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
             continue;
         }
         if raw.starts_with('-') {
             i += 1;
             continue;
         }
+        parsed.script = Some(raw);
         break;
     }
-    (!scripts.is_empty()).then_some((ScriptLang::Js, scripts))
+    parsed
 }
 
 fn extract_deno_inline(args: &[SegToken]) -> Option<(ScriptLang, Vec<String>)> {

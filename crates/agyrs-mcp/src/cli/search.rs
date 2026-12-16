@@ -471,6 +471,18 @@ pub(crate) async fn run_search_cli(
 }
 
 #[cfg(test)]
+pub(super) fn parse_readme_args(args: &[String]) -> Result<(), CliOutcome> {
+    let parsed = match parse_search_cli_args(args)? {
+        SearchCliParseOutcome::Ready(parsed) => *parsed,
+        SearchCliParseOutcome::Immediate(out) => return Err(out),
+    };
+    if !parsed.fuzzy {
+        parsed.query.positional_query(&parsed.positionals)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

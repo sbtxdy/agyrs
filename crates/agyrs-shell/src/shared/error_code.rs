@@ -51,11 +51,30 @@ define_error_codes! {
     TooManyJobs => "TOO_MANY_JOBS",
     ProcessReadyTimeout => "PROCESS_READY_TIMEOUT",
     JobNotFound => "JOB_NOT_FOUND",
+    JobNotInteractive => "JOB_NOT_INTERACTIVE",
+    JobStdinClosed => "JOB_STDIN_CLOSED",
+    JobWriteTimeout => "JOB_WRITE_TIMEOUT",
+    JobWriteQueueFull => "JOB_WRITE_QUEUE_FULL",
+    JobWriteFailed => "JOB_WRITE_FAILED",
     LogNotFound => "LOG_NOT_FOUND",
     ServerClosed => "SERVER_CLOSED",
     Cancelled => "CANCELLED",
     FileLockQueryFailed => "FILE_LOCK_QUERY_FAILED",
     HostApprovalRequired => "HOST_APPROVAL_REQUIRED",
+}
+
+/// A mixed batch may already have run commands. Classify all rows together,
+/// before paging, so a page of denials cannot invite replay of the whole batch.
+pub(crate) fn all_batch_items_rejected(rows: &[serde_json::Value]) -> bool {
+    !rows.is_empty()
+        && rows.iter().all(|row| {
+            matches!(
+                row["error_code"]
+                    .as_str()
+                    .and_then(ErrorCode::from_code_str),
+                Some(ErrorCode::JobNotFound | ErrorCode::HostApprovalRequired)
+            )
+        })
 }
 
 impl ErrorCode {
@@ -64,6 +83,11 @@ impl ErrorCode {
     pub const fn is_tool_level_error(self) -> bool {
         match self {
             Self::JobNotFound
+            | Self::JobNotInteractive
+            | Self::JobStdinClosed
+            | Self::JobWriteTimeout
+            | Self::JobWriteQueueFull
+            | Self::JobWriteFailed
             | Self::LogNotFound
             | Self::CwdRequired
             | Self::InvalidCwd

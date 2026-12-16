@@ -2,14 +2,13 @@
 
 use super::{
     ALL_SUPPORTED_PROTOCOL_VERSIONS, DEFAULT_CACHE_TTL_MS, DEFAULT_PROTOCOL_VERSION, InFlightEntry,
-    McpHandler, PROTOCOL_VERSION_2026, PeerHandle, RequestContext, RequestIdKey, RpcError,
+    McpHandler, PROTOCOL_VERSION_2026, RequestContext, RequestIdKey, RpcError,
     SUPPORTED_PROTOCOL_VERSIONS,
 };
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use tokio_util::sync::CancellationToken;
 
 pub const META_PROTOCOL_VERSION_KEY: &str = "io.modelcontextprotocol/protocolVersion";
 pub const META_SERVER_INFO_KEY: &str = "io.modelcontextprotocol/serverInfo";
@@ -234,13 +233,11 @@ fn handle_restore_roots<H: McpHandler>(
 }
 
 pub(super) async fn handle_client_request<H: McpHandler>(
-    peer: &PeerHandle,
     handler: &H,
     id: Value,
     method: &str,
     params: Option<Value>,
-    cancel: CancellationToken,
-    entered_at: std::time::Instant,
+    mut ctx: RequestContext,
 ) -> Option<String> {
     let era = match resolve_request_era(handler, method, params.as_ref()) {
         Ok(era) => era,
@@ -257,19 +254,10 @@ pub(super) async fn handle_client_request<H: McpHandler>(
     {
         handler.on_client_info(name);
     }
-    let ctx = |progress_token| RequestContext {
-        cancel: cancel.clone(),
-        peer: peer.clone(),
-        progress_token,
-        modern_2026: era == ProtocolEra::Modern2026,
-        entered_at,
-    };
-    let report_after_cancellation = method == "tools/call"
-        && params
-            .as_ref()
-            .and_then(|p| p.get("name"))
-            .and_then(Value::as_str)
-            .is_some_and(|name| handler.report_cancelled_tool(name));
+    ctx.modern_2026 = era == ProtocolEra::Modern2026;
+    let cancel = ctx.cancel.clone();
+    let peer = ctx.peer.clone();
+    let mut report_after_cancellation = false;
     let outcome: Result<Value, RpcError> = match method {
         "initialize" => handle_initialize(handler, params),
         "server/discover" => handle_server_discover(handler, params.as_ref()),
@@ -358,7 +346,7 @@ pub(super) async fn handle_client_request<H: McpHandler>(
                         Some((0, "private"))
                     };
                     handler
-                        .read_resource_async(uri, ctx(None))
+                        .read_resource_async(uri, ctx)
                         .await
                         .map(|val| decorate_result(val, era, cache))
                 }
@@ -372,11 +360,11 @@ pub(super) async fn handle_client_request<H: McpHandler>(
         },
         "tools/call" => match parse_tool_call_params(params) {
             Ok((name, arguments, progress_token)) => {
+                report_after_cancellation = handler.report_cancelled_tool(&name, &arguments);
+                ctx.progress_token = progress_token;
                 match handler.prepare_arguments(&name, arguments) {
                     Ok(arguments) => Ok(decorate_result(
-                        handler
-                            .call_tool(name, arguments, ctx(progress_token))
-                            .await,
+                        handler.call_tool(name, arguments, ctx).await,
                         era,
                         None,
                     )),

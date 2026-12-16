@@ -1109,6 +1109,200 @@ fn compacts_cascading_e0308_and_ts2345_preserving_distinct_root_causes() {
 }
 
 #[test]
+fn long_build_previews_preserve_skips_and_empty_targets() {
+    let progress = "test parser::case ... ok\n".repeat(120);
+    let cargo = format!(
+        "{progress}test result: ok. 120 passed; 0 failed; 0 ignored\ntest result: ok. 0 passed; 0 failed; 4 ignored\n"
+    );
+    let go = format!(
+        "--- SKIP: TestPreview (0.01s)\n{}ok  \tmod/app\t0.001s\n",
+        "--- PASS: TestRun (0.01s)\n".repeat(120)
+    );
+    let pytest = format!(
+        "{}==== 23 skipped in 0.03s ====\n",
+        "warnings summary\n".repeat(140)
+    );
+    for (log, expected) in [
+        (cargo, "4 ignored, zero tests in 1/2 targets"),
+        (go, "Go tests/subtests skipped in captured output: 1"),
+        (pytest, "23 skipped in 0.03s"),
+    ] {
+        let result = prepare_compact_command_output(&log, "", Some(0), false, None);
+        let preview = render_prepared_to_bytes(&result, 600, 600);
+        assert!(preview.contains(expected), "{preview}");
+    }
+}
+
+#[test]
+fn failed_workspace_keeps_earlier_zero_ignored_and_filtered_results() {
+    let mut log = String::from(concat!(
+        "running 0 tests\n\n",
+        "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.0s\n\n\n",
+        "running 1001 tests\n"
+    ));
+    for i in 0..1000 {
+        let _ = writeln!(log, "test ordinary_{i} ... ok");
+    }
+    log.push_str(concat!(
+        "test unexpected ... FAILED\n\nfailures:\n\n---- unexpected stdout ----\n\n",
+        "thread 'unexpected' panicked at src/lib.rs:42:19:\nassertion failed: missing_key\n\n",
+        "failures:\n    unexpected\n\n",
+        "test result: FAILED. 1000 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n"
+    ));
+    for (prefix, expected) in [
+        ("", "running 0 tests"),
+        (
+            "test result: ok. 8 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out\n",
+            "2 ignored",
+        ),
+        (
+            "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out\n",
+            "7 filtered out",
+        ),
+    ] {
+        let result =
+            prepare_compact_command_output(&format!("{prefix}{log}"), "", Some(101), false, None);
+        let preview = render_prepared_to_bytes(&result, 600, 600);
+        for required in [
+            expected,
+            "12 filtered out",
+            "src/lib.rs:42:19",
+            "missing_key",
+            "1 failed",
+        ] {
+            assert!(preview.contains(required), "missing {required}:\n{preview}");
+        }
+        assert!(!preview.contains("report zero tests run"), "{preview}");
+    }
+}
+
+#[test]
+fn tight_cargo_excerpt_counts_only_retained_targets_and_keeps_the_actual_panic() {
+    for n in [8, 18, 64] {
+        let mut log = String::from(concat!(
+            "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s\n\n",
+            "running 5 tests\ntest result: ok. 3 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s\n\n"
+        ));
+        if n == 64 {
+            // This all-green target is folded away before the excerpt is made.
+            log.push_str("running 80 tests\n");
+            for i in 0..80 {
+                let _ = writeln!(log, "test successful_{i} ... ok");
+            }
+            log.push_str("test result: ok. 80 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n");
+        }
+        for i in 1..=n {
+            let _ = writeln!(
+                log,
+                "running {i} tests\ntest result: ok. {i} passed; 0 failed; {i} ignored; 0 measured; {} filtered out; finished in 0.01s\n",
+                i + 4
+            );
+        }
+        log.push_str("running 91 tests\ntest probe_case_broken_parser ... FAILED\n");
+        for i in 0..90 {
+            let _ = writeln!(log, "test case_{i} ... ok");
+        }
+        log.push_str(concat!(
+            "\nfailures:\n\n---- probe_case_broken_parser stdout ----\n\n",
+            "thread 'probe_case_broken_parser' (25776) panicked at late.rs:239:39:\n",
+            "assertion `left == right` failed\n  left: 13\n right: 42\n",
+            "\nfailures:\n    probe_case_broken_parser\n\n",
+            "test result: FAILED. 90 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s\n\n",
+            "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+        ));
+        let result = prepare_compact_command_output(
+            &log,
+            "error: 1 target failed:\nmbx[savings]: wrapper status\n",
+            Some(101),
+            false,
+            None,
+        );
+        let sum = n * (n + 1) / 2;
+        for budget in [320, 400] {
+            let view = render_prepared_to_bytes(&result, budget, budget);
+            assert!(view.len() <= budget);
+            let scope = format!("Cargo excerpt ({} targets, 2 with 0 tests)", n + 4);
+            let counts = format!(
+                "1 failed, {} ignored, {} filtered out",
+                sum + 2,
+                sum + 4 * n + 12
+            );
+            for evidence in [
+                &scope[..],
+                &counts,
+                "late.rs:239:39",
+                "left: 13",
+                "right: 42",
+            ] {
+                assert!(
+                    view.contains(evidence),
+                    "missing {evidence} at {budget} B:\n{view}"
+                );
+            }
+            assert!(!view.contains(" passed"), "{view}");
+        }
+    }
+}
+
+#[test]
+fn failed_go_run_keeps_earlier_empty_packages_and_skips() {
+    let mut log = String::from(concat!(
+        "?   \texample/empty\t[no test files]\n",
+        "ok  \texample/filtered\t0.15s [no tests to run]\n",
+        "--- SKIP: TestNothing (0.002s)\n"
+    ));
+    for n in 0..145 {
+        let _ = writeln!(log, "ok  \texample/p{n}\t0.12s");
+    }
+    log.push_str(concat!(
+        "--- FAIL: TestBroken (0.00s)\n    fail_test.go:32: expected 42, got 7\n",
+        "FAIL\nFAIL\texample/error\t0.125s\nFAIL\n"
+    ));
+    let result = prepare_compact_command_output(&log, "", Some(1), false, None);
+    let preview = render_prepared_to_bytes(&result, 360, 360);
+    for required in [
+        "[no test files]",
+        "[no tests to run]",
+        "SKIP: TestNothing",
+        "TestBroken",
+        "expected 42, got 7",
+    ] {
+        assert!(preview.contains(required), "missing {required}:\n{preview}");
+    }
+}
+
+#[test]
+fn long_go_previews_distinguish_empty_packages_from_an_empty_run() {
+    let progress = (0..145)
+        .map(|n| format!("ok  \texample/p{n}\t0.1s\n"))
+        .collect::<String>();
+    for (empty, count) in [
+        ("?   \texample/no_test\t[no test files]\n", 1),
+        (
+            "testing: warning: no tests to run\nok  \texample/empty\t0.15s [no tests to run]\n",
+            1,
+        ),
+        (
+            "?   \texample/no_test\t[no test files]\nok  \texample/empty\t0.15s [no tests to run]\n",
+            2,
+        ),
+    ] {
+        let log = format!("{empty}{progress}");
+        let result = prepare_compact_command_output(&log, "", Some(0), false, None);
+        let preview = render_prepared_to_bytes(&result, 240, 240);
+        assert!(
+            preview.contains(&format!(
+                "Go packages with zero tests in captured output: {count}"
+            )),
+            "{preview}"
+        );
+        assert!(!preview.contains("report zero tests run"), "{preview}");
+        assert_eq!(result.tests.ran, Some(true));
+        assert_eq!(result.tests.count, None);
+    }
+}
+
+#[test]
 fn go_test_passing_summary_and_zero_tests_warning_behave_accurately() {
     const NOTICE: &str = "Warning: test summaries report zero tests run.";
     let pass_log = (0..25)

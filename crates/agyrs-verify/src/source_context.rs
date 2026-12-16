@@ -1046,6 +1046,78 @@ mod tests {
     }
 
     #[test]
+    fn tight_cargo_failure_keeps_target_results_and_runtime_values_before_source() {
+        use crate::{prepare_compact_command_output, render_prepared_to_bytes};
+
+        let work = TempDir::new("cargo-targets");
+        let mut source = (0..238)
+            .map(|n| format!("#[test] fn probe_case_later_{n}(){{assert_eq!(2+2,4);}}\n"))
+            .collect::<String>();
+        source.push_str("#[test] fn probe_case_broken_parser(){assert_eq!(13,42);}");
+        fs::write(work.path().join("late.rs"), source).expect("test source");
+
+        let mut stdout = String::from(concat!(
+            "running 0 tests\n\n",
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 12 filtered out; finished in 0.00s\n\n",
+            "running 138 tests\n"
+        ));
+        for n in 0..138 {
+            let status = if n < 136 { "ok" } else { "ignored" };
+            let _ = writeln!(stdout, "test probe_case_early_{n} ... {status}");
+        }
+        stdout.push_str(concat!(
+            "test result: ok. 136 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.03s\n\n",
+            "running 239 tests\ntest probe_case_broken_parser ... FAILED\n"
+        ));
+        for n in 0..238 {
+            let _ = writeln!(stdout, "test probe_case_later_{n} ... ok");
+        }
+        stdout.push_str(concat!(
+            "\nfailures:\n\n---- probe_case_broken_parser stdout ----\n\n",
+            "thread 'probe_case_broken_parser' (25776) panicked at late.rs:239:39:\n",
+            "assertion `left == right` failed\n  left: 13\n right: 42\n",
+            "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n",
+            "\nfailures:\n    probe_case_broken_parser\n\n",
+            "test result: FAILED. 238 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s\n\n",
+            "running 0 tests\n\n",
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+        ));
+        let stderr = concat!(
+            "    Finished test profile in 0.23s\n     Running unittests suite.rs\n",
+            "     Running alpha.rs\n     Running late.rs\n",
+            "error: test failed, to rerun pass `--test late_error`\n   Doc-tests local_failure_context\n",
+            "error: 1 target failed:\n    `--test late_error`\n",
+            "mbx[cache]: 0 hits, 0 misses, 4 not looked up, 1 bypassed; 0 B downloaded, 0 B uploaded, 7.8 MiB stored locally\n",
+            "mbx[savings]: 171.1 GiB logical of outputs had survived their checkouts. an unnatural state, now corrected.\n"
+        );
+        let mut prepared = prepare_compact_command_output(&stdout, stderr, Some(101), false, None);
+        prepared.attach_source_context_with_budget(work.path(), 640);
+        assert!(prepared.source_context.is_some());
+        // A 1 KiB MCP envelope starts at 640 bytes and may retry down to 320.
+        for budget in [640, 520, 435, 320] {
+            let view = render_prepared_to_bytes(&prepared, budget, budget);
+            assert!(view.len() <= budget);
+            let diagnostics = view.split("\n\nSource context").next().unwrap();
+            for evidence in [
+                "0 tests",
+                "12 filtered out",
+                "2 ignored",
+                "1 failed",
+                "late.rs:239:39",
+                "assertion `left == right` failed",
+                "left: 13",
+                "right: 42",
+            ] {
+                assert!(
+                    diagnostics.contains(evidence),
+                    "missing {evidence} at {budget} B:\n{view}"
+                );
+            }
+            assert!(!diagnostics.contains("mbx[savings]"), "{view}");
+        }
+    }
+
+    #[test]
     fn uncoded_rust_error_precedes_other_diagnostics_in_mixed_logs() {
         let work = TempDir::new("syntax");
         fs::write(work.path().join("bad macro.rs"), "bad syntax\n").expect("fixture");

@@ -32,12 +32,12 @@ pub(crate) use compact::capture_channel_for_compact;
 pub use compact::{BuildOutputCompactor, CompactCommandInput};
 pub(crate) use compact::{
     CompactChannelsArgs, MISSING_COMPACTOR_WARN, capture_verify_preview,
-    compact_channels_to_budget, shrink_summary_with,
+    compact_channels_to_budget, compact_channels_to_budget_if, shrink_summary_with,
 };
 pub(crate) use digest::{DigestChannelsArgs, digest_channels_to_budget};
 pub(crate) use encoding::{
     StreamEncoding, bytes_through_text_with_fallback, decode_bytes, decode_bytes_with_fallback,
-    legacy_fallback_encoding_name, starts_with_utf8_bom,
+    decode_bytes_with_loss, legacy_fallback_encoding_name, starts_with_utf8_bom,
 };
 pub(crate) use git_bash_path::{failure_detail, git_bash_path_hint};
 pub(crate) use line_scan::{RawReader, index_at_byte, rewind_to_line_start, strip_line_ending};
@@ -48,10 +48,12 @@ pub(crate) use log_lines::{
 pub(crate) use read_hint::{
     ReadHintArgs, ReadHintHandle, build_read_hint, screen_page_bytes_for_budget_with_encoding,
 };
+pub(crate) use sanitize::detect_binary_stream;
 pub(crate) use silence::{SilenceDiagnosis, probe_silence_with_elapsed};
 pub(crate) use spill::{
     clean_spill_dir, clean_spill_dir_at, maybe_spawn_auto_spill_gc, write_command_script,
 };
+pub(crate) use terminal_line::render_terminal_line_streaming;
 pub(crate) use window_read::ansi_state_at_with_fallback;
 pub(crate) use window_read::{
     preview_head_and_tail, read_rendered_log_window, read_retained_tail_text,

@@ -5,6 +5,7 @@ mod dir_scan;
 mod lang;
 mod lightweight;
 mod parse;
+mod preview;
 mod render;
 mod sfc;
 mod slices;
@@ -24,6 +25,7 @@ use agyrs_core::{
 use std::path::Path;
 
 pub use dir_scan::MAX_DIR_OUTLINE_FILES;
+pub use preview::ReadPreview;
 pub use slices::coverage;
 #[cfg(test)]
 pub(crate) use slices::parse_read_slices_from_json;

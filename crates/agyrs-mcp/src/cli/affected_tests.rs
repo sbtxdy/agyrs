@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Debug, Parser)]
-struct AffectedTestsCliArgs {
+pub(super) struct AffectedTestsCliArgs {
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_parser = super::options::parse_cli_bool)]
     history_impact: Option<bool>,
     #[command(flatten)]

@@ -192,6 +192,7 @@ impl Default for ExecutionServiceConfig {
 /// workspace provider, and shutdown lifecycle.
 pub struct ExecutionService {
     pub(super) pending_batches: super::batch::PendingBatches,
+    pub(super) batch_pages: super::batch::BatchPages,
     host: OnceLock<HostProfile>,
     pub(super) verify_slots: FifoSemaphore,
     pub(super) verify_in_flight: AtomicUsize,
@@ -262,6 +263,7 @@ impl ExecutionService {
             .unwrap_or_else(|| ReachableExits::from_one_shot(cfg.one_shot));
         Arc::new(Self {
             pending_batches: Default::default(),
+            batch_pages: Default::default(),
             host: HostProfile::environment_override()
                 .map(OnceLock::from)
                 .unwrap_or_default(),
@@ -361,6 +363,9 @@ impl ExecutionService {
     ) -> Result<Value, String> {
         let validated = validate_execute_request(&req)?;
         let one_shot = req.one_shot || self.one_shot_default;
+        if req.interactive && one_shot {
+            return Err("interactive requires an active MCP session.".into());
+        }
         if !one_shot && !req.effective_background() && !self.can_handoff() {
             validate_synchronous_limits(req.foreground_wait_ms, req.timeout_ms)?;
         }
@@ -485,6 +490,7 @@ impl ExecutionService {
             cwd: req.cwd.clone(),
             timeout_ms: req.timeout_ms,
             run_in_background,
+            interactive: req.interactive,
             audit_id: new_audit_id(),
             batch_deadline: fg_opts.batch_deadline,
             no_roots: !call.allow_roots,
@@ -612,9 +618,10 @@ impl ExecutionService {
             executable: admitted.executable.clone(),
             command: req.command.clone(),
             cwd: admitted.cwd.clone(),
-            env: admitted.env.clone(),
+            env: super::batch_dag::inherited_env(&admitted.env, &extra_env),
             extra_env,
-            stdin: req.stdin.clone(),
+            // Initial interactive bytes are delivered after registration.
+            stdin: req.stdin.as_ref().filter(|_| !req.interactive).cloned(),
             login: req.login,
             options: req.options.clone(),
             reachable_exits,
@@ -657,6 +664,9 @@ impl Drop for ExecutionService {
     }
 }
 
+#[cfg(test)]
+#[path = "interactive_tests.rs"]
+mod interactive_tests;
 #[cfg(test)]
 #[path = "service_tests.rs"]
 mod tests;

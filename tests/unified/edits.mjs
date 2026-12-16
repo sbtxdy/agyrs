@@ -530,6 +530,9 @@ test('inline verification and verify_delta count actual Node TAP cases across fi
     assert.equal(record.tests, tests, text(delta))
     if (tests === 'zero') {
       assert.equal(record.state, '0-test', text(delta))
+      const message = record.text ?? text(delta)
+      assert.match(message, /no tests ran/)
+      assert.doesNotMatch(message, /compilation/i)
       assert.equal(record.summary, null)
     } else if (status === 'passed') {
       assert.equal(record.test_count, 1, text(delta))

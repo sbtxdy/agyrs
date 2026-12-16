@@ -26,6 +26,12 @@ For a quick feedback loop, `pwsh -File scripts/check.ps1 fast agyrs-edits -Compa
 
 `check.ps1` and source builds in `sync-plugin.ps1` capture the Git SHA and dirty state before the first Cargo step. Clippy, tests and the release build share that snapshot, so a Git index refresh cannot invalidate those compiler inputs mid-run. Checks include untracked files; sync builds count only tracked changes. Explicit `AGYRS_BUILD_GIT_SHA` / `AGYRS_BUILD_GIT_DIRTY` overrides take precedence. Start another run after editing; plain Cargo builds still probe Git by default.
 
+## Updating documentation
+
+Put new changes under `[Unreleased]` in `CHANGELOG.md`. The hygiene check compares the published history with the latest reachable release tag. Source archives and checkouts without tags use a saved digest of the history published in v5.0.0.
+
+Keep both README quickstarts in sync. The Rust tests parse their CLI examples without executing them. When changing an analysis limit, update the domain constant and test the corresponding CLI help, MCP schema and runtime boundary together.
+
 ## License
 
 By contributing, you agree that your contributions will be licensed under the [MIT License](LICENSE).

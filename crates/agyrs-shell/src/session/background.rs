@@ -1,9 +1,10 @@
 //! Background job launch (`job_start`) and optional startup readiness observation
 //! (`ready.text` / `ready.port`) implemented on [`ExecutionService`].
 
-use crate::exec::{KillReason, launch_with_interpreter};
+use crate::exec::{KillReason, launch_background};
 use crate::jobs::{
     JobMode, JobRecord, PreparedRead, ReadJobRequest, ReadOptions, ReadTarget, read_prepared_job,
+    write_failure,
 };
 use crate::session::admission::{AdmittedLaunch, spawn_session_audit};
 use crate::session::outcomes::{BackgroundStartedOutcome, ExecOutcome};
@@ -17,6 +18,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 impl ExecutionService {
     pub(super) async fn run_background(
@@ -31,8 +33,14 @@ impl ExecutionService {
         let service = Arc::clone(self);
         let request = req.clone();
         let audit_id = admitted.audit_id.clone();
+        // Spawning itself is not interruptible. A dropped RPC must still signal
+        // the owning task so unpublished interactive children are reaped.
+        let cancel = call.cancel.child_token();
+        let _cancel_on_drop = cancel.clone().drop_guard();
         let start =
-            tokio::spawn(async move { service.start_background(&request, &admitted).await });
+            tokio::spawn(
+                async move { service.start_background(&request, &admitted, &cancel).await },
+            );
         let job = match start.await {
             Ok(Ok(job)) => job,
             Ok(Err(failure)) => return failure,
@@ -51,7 +59,7 @@ impl ExecutionService {
                 .await;
         }
 
-        BackgroundStartedOutcome {
+        let mut result = BackgroundStartedOutcome {
             job_id: job.job_id.clone(),
             status: "running",
             still_running: true,
@@ -65,15 +73,21 @@ impl ExecutionService {
             audit_id,
             warnings: job.warnings.clone(),
         }
-        .into_value()
+        .into_value();
+        if let Some(closed) = job.handle.stdin_closed() {
+            result["interactive"] = json!(true);
+            result["stdin_closed"] = json!(closed);
+        }
+        result
     }
 
     async fn start_background(
         &self,
         req: &ExecuteRequest,
         admitted: &AdmittedLaunch,
+        cancel: &CancellationToken,
     ) -> Result<Arc<JobRecord>, Value> {
-        let _launch = self.launches.read().await;
+        let launch_guard = self.launches.read().await;
         if self.shutdown.is_cancelled() {
             let out = ExecOutcome::server_closed(
                 &admitted.audit_id,
@@ -81,13 +95,17 @@ impl ExecutionService {
             );
             return Err(self.record_post_admit_failure(admitted, req, out, "session-closed"));
         }
+        if req.interactive && cancel.is_cancelled() {
+            let out = ExecOutcome::cancelled_before_start(&admitted.audit_id);
+            return Err(self.record_post_admit_failure(admitted, req, out, "preflight-cancelled"));
+        }
         if let Some(full) = self.capacity_failure(&admitted.audit_id, true) {
             return Err(self.record_post_admit_failure(admitted, req, full, "not-accepted"));
         }
 
         ensure_server_job_attached();
         let launch_req = self.build_launch_request(req, admitted, false, Vec::new());
-        let process = launch_with_interpreter(launch_req, false, None, admitted.failure_hints);
+        let process = launch_background(launch_req, admitted.failure_hints, req.interactive);
         let handle = match process.await {
             Ok(h) => h,
             Err(err) => {
@@ -115,6 +133,21 @@ impl ExecutionService {
             return Err(self.record_post_admit_failure(admitted, req, out, "session-closed"));
         }
 
+        // An unpublished interactive job cannot be addressed by the caller.
+        // Stop it before any initial input. Keep ownership via the registry
+        // if Windows cannot confirm termination.
+        let cancelled = req.interactive && cancel.is_cancelled();
+        if cancelled && !handle.stop(KillReason::Kill, 0).await.kill_failed {
+            let mut out = ExecOutcome::failure(
+                ErrorCode::ExecCancelled,
+                "The interactive launch was cancelled after spawn. No input was sent.",
+            )
+            .with_audit_id(&admitted.audit_id);
+            out.pid = Some(handle.pid());
+            out.duration_ms = handle.elapsed_ms();
+            return Err(self.record_post_admit_failure(admitted, req, out, "launch-cancelled"));
+        }
+
         // Explicit background jobs default to unlimited lifetime unless caller passed `timeout_ms`.
         let bg_timeout_ms = if admitted.explicit_timeout {
             admitted.requested_timeout_ms
@@ -125,6 +158,15 @@ impl ExecutionService {
             handle.arm_timeout(Duration::from_millis(bg_timeout_ms));
         }
 
+        let initial = req
+            .stdin
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|text| {
+                let mut writer = handle.stdin_writer()?;
+                writer.reserve_initial();
+                Some((writer, text))
+            });
         let reg = build_job_registration(
             admitted,
             &req.command,
@@ -161,6 +203,31 @@ impl ExecutionService {
         start_rec.job_id = Some(job.job_id.clone());
         start_rec.pid = Some(job.pid());
         spawn_session_audit(&self.audit_target, start_rec);
+        drop(launch_guard);
+        if cancelled {
+            let mut result = write_failure(&job, ErrorCode::ExecCancelled, 0);
+            result["interactive"] = json!(true);
+            result["audit_id"] = json!(admitted.audit_id);
+            result["kill_failed"] = json!(true);
+            result["still_running"] = json!(job.is_running());
+            result["hint"] = json!(
+                "Cancelled launch could not confirm termination. Check this job_id before retrying."
+            );
+            return Err(result);
+        }
+
+        // The job is now visible to wait/kill and owned by session shutdown.
+        if let Some((writer, text)) = initial
+            && let Err((code, n)) = writer
+                .send(text, false, DEFAULT_JOB_WAIT_MS, cancel, &self.shutdown)
+                .await
+        {
+            let mut result = write_failure(&job, code, n);
+            result["interactive"] = json!(true);
+            result["audit_id"] = json!(admitted.audit_id);
+            result["still_running"] = json!(job.is_running());
+            return Err(result);
+        }
 
         Ok(job)
     }

@@ -49,6 +49,31 @@ fn audit_timestamps_keep_three_utc_fraction_digits_and_preserve_existing_values(
 }
 
 #[test]
+fn oversized_audit_preserves_only_fixed_lifecycle_reasons() {
+    for (phase, reason, keep) in [
+        ("handoff", "mcp_cancelled", true),
+        ("handoff", "foreground_wait_elapsed", true),
+        ("handoff", "stop_failed", true),
+        ("finish", "timeout", true),
+        ("session-closed", "shutdown", true),
+        ("handoff", "timeout", false),
+        ("handoff", "private diagnostic", false),
+        ("finish", "private diagnostic", false),
+    ] {
+        let row = AuditRecord {
+            phase: Some(phase.into()),
+            command: Some("x".repeat(AUDIT_RECORD_MAX_BYTES + 1)),
+            reason: Some(reason.into()),
+            ..AuditRecord::now_utc()
+        };
+        let line = format_audit_line(row).unwrap();
+        let saved: AuditRecord = serde_json::from_str(&line).unwrap();
+        assert!(saved.record_truncated);
+        assert_eq!(saved.reason.as_deref(), keep.then_some(reason));
+    }
+}
+
+#[test]
 fn truncates_oversized_records_above_64_kib_to_correlatable_summary() {
     let mut rec = AuditRecord::now_utc();
     rec.audit_id = Some("aud-big".to_string());

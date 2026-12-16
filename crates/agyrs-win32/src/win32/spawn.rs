@@ -13,7 +13,7 @@ use std::sync::{Arc, LazyLock};
 
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH,
-    ERROR_GEN_FAILURE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, FALSE, GENERIC_READ, HANDLE,
+    ERROR_GEN_FAILURE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, GENERIC_READ, HANDLE,
     HANDLE_FLAG_INHERIT, SetHandleInformation, TRUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -21,7 +21,6 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     GetShortPathNameW, OPEN_EXISTING,
 };
-use windows_sys::Win32::System::Pipes::CreatePipe;
 use windows_sys::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED,
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, EXTENDED_STARTUPINFO_PRESENT, GetCurrentProcess,
@@ -38,8 +37,12 @@ use super::handle::{
     OwnedHandle, ensure_no_interior_nul, ensure_os_str_no_interior_nul, last_os_error,
     os_str_to_wide_null, to_wide_null,
 };
-use super::iocp_pipe::{OverlappedPipe, PIPE_BUFFER_BYTES, create_overlapped_pipe_pair};
+use super::iocp_pipe::{OverlappedPipe, create_overlapped_pipe_pair};
 use super::job::CommandJob;
+
+#[path = "spawn_stdin.rs"]
+mod stdin;
+use stdin::create_pipe_pair;
 
 const SW_HIDE: u16 = 0;
 
@@ -231,29 +234,6 @@ fn build_environment_block_cached(env: &[(String, String)]) -> io::Result<Arc<[u
         );
     }
     Ok(block)
-}
-
-fn create_pipe_pair() -> io::Result<(OwnedHandle, OwnedHandle)> {
-    let sa = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: ptr::null_mut(),
-        // Start non-inheritable; only child ends are transiently marked inheritable inside SPAWN_INHERIT_LOCK.
-        bInheritHandle: FALSE,
-    };
-    let mut read_raw = ptr::null_mut();
-    let mut write_raw = ptr::null_mut();
-    // SAFETY: `read_raw`, `write_raw`, and `sa` are valid pointers for `CreatePipe`.
-    let ok = unsafe { CreatePipe(&mut read_raw, &mut write_raw, &sa, PIPE_BUFFER_BYTES) };
-    if ok == 0 {
-        return Err(last_os_error());
-    }
-    // SAFETY: `CreatePipe` succeeded and returned two freshly created owned pipe handles.
-    let read = unsafe { OwnedHandle::from_raw(read_raw) }
-        .ok_or_else(|| io::Error::other("CreatePipe returned invalid read handle"))?;
-    // SAFETY: `write_raw` is the matching owned write handle from `CreatePipe`.
-    let write = unsafe { OwnedHandle::from_raw(write_raw) }
-        .ok_or_else(|| io::Error::other("CreatePipe returned invalid write handle"))?;
-    Ok((read, write))
 }
 
 fn set_inheritable(handle: &OwnedHandle, inherit: bool) -> io::Result<()> {

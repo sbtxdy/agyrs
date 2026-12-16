@@ -29,6 +29,7 @@ fn prep_item(id: Option<&str>, after: Vec<usize>, after_any: Vec<usize>) -> Prep
         after_any,
         capture_stdout: true,
         inputs: vec![],
+        input_refs: InputRefs::default(),
         finally: false,
         raw_file: false,
     }
@@ -377,6 +378,197 @@ fn dag_capture_rejects_incomplete_retention_only_for_data_edges() {
 }
 
 #[test]
+fn batch_unbound_reads_warn_without_injecting_implicit_dependencies() {
+    let req = serde_json::from_value(serde_json::json!({
+        "commands": [
+            {"id":"src", "command":"echo src"},
+            {"command":"echo ${OUT_src}"},
+            {"command":"$env:FILE_src", "shell":"pwsh"},
+            {"command":"import os; print(os.environ['OUT_src'])", "shell":"python"},
+            {"command":"echo $OUT_src", "inputs":[]},
+            {"command":"echo '$OUT_src'"},
+            {"command":"echo $OUT_src_suffix"},
+            {"command":"echo OUT_src"},
+            {"command":"echo $OUT_src", "after":["src"]},
+            {"command":"echo $OUT_SRC", "after":["src"]},
+            {"command":"echo ${OUT_src}", "finally":true},
+            {"program":"reader.exe", "args":["process.env.FILE_src"]},
+            {"command":"echo $OUT_src", "shell":"pwsh", "inputs":["src"]},
+            {"command":"echo $env:OUT_src", "shell":"bash", "inputs":["src"]}
+        ]
+    }))
+    .unwrap();
+    let items = crate::session::prepare_batch_items(&req).unwrap();
+    assert_eq!(items[8].inputs, [0]);
+    assert_eq!(items[9].inputs, [0]);
+    let scheduler = DagScheduler::from_prepared(Arc::from(items));
+    for index in [1, 2, 3, 10, 11] {
+        assert!(scheduler.items[index].inputs.is_empty());
+        let note = scheduler.input_warning(index, &[]).unwrap();
+        assert!(
+            note.contains("inputs") && note.contains("src"),
+            "{index} {note}"
+        );
+    }
+    for index in [4, 5, 6, 7] {
+        assert!(scheduler.input_warning(index, &[]).is_none(), "{index}");
+    }
+    assert!(
+        scheduler
+            .input_warning(9, &[])
+            .unwrap()
+            .contains("case-sensitive")
+    );
+    assert!(
+        scheduler
+            .input_warning(12, &[])
+            .unwrap()
+            .contains("$env:OUT_src")
+    );
+    assert!(
+        scheduler
+            .input_warning(13, &[])
+            .unwrap()
+            .contains("$OUT_src")
+    );
+}
+
+#[test]
+fn batch_diagnostics_follow_actual_input_channels_and_never_expose_values() {
+    let request = serde_json::from_value(serde_json::json!({
+        "commands": [
+            {"id":"big", "command":"true"},
+            {"id":"medium", "command":"true"},
+            {"id":"extra", "command":"true"},
+            {"id":"nul", "command":"true"},
+            {"command":"echo $OUT_big", "after":["big"]},
+            {"command":"echo $OUT_medium $OUT_extra", "inputs":["medium","extra"]},
+            {"command":"echo $OUT_extra", "inputs":["extra"]},
+            {"command":"echo $FILE_nul", "after":["nul"]},
+            {"command":"echo $OUT_nul", "after":["nul"]},
+            {"command":"cat \"$FILE_big\"", "after":["big"]},
+            {"command":"echo ${OUT_big:-$FILE_big}", "after":["big"]}
+        ]
+    }))
+    .unwrap();
+    let items = crate::session::prepare_batch_items(&request).unwrap();
+    let scheduler = DagScheduler::from_prepared(Arc::from(items));
+    let inputs = text_outputs(
+        &scheduler.items[..4],
+        &[
+            "x".repeat(DAG_OUT_ENV_MAX_BYTES + 1),
+            "y".repeat(DAG_OUT_ENV_MAX_BYTES),
+            "z".repeat(DAG_TOTAL_OUT_ENV_CAP_BYTES - DAG_OUT_ENV_MAX_BYTES + 1),
+            "super\0secret\r\n".to_owned(),
+        ],
+        &scheduler.spill,
+    );
+    for (idx, output) in inputs.into_iter().enumerate() {
+        scheduler.finish_node(idx, DagOutcome::Succeeded, output);
+    }
+    let diagnostic = |index| {
+        let env = scheduler.build_dep_env(index).unwrap();
+        scheduler.input_warning(index, &env)
+    };
+    for (index, key, suggestion) in [
+        (4, "OUT_big", "FILE_big"),
+        (5, "OUT_extra", "24576 bytes total"),
+        (7, "FILE_nul", "raw_file"),
+        (8, "OUT_nul", "NUL"),
+    ] {
+        let note = diagnostic(index).unwrap();
+        assert!(note.contains(key) && note.contains(suggestion), "{note}");
+        assert!(!note.contains("secret"));
+    }
+    for index in [6, 9, 10] {
+        assert!(diagnostic(index).is_none(), "{index}");
+    }
+}
+
+#[test]
+fn dag_decoding_warnings_distinguish_raw_files_from_decoded_text() {
+    use crate::output::StreamEncoding;
+    for raw_file in [false, true] {
+        let request = serde_json::from_value(serde_json::json!({
+            "commands":[
+                {"id":"x", "command":"true", "raw_file":raw_file},
+                {"command":"echo $OUT_x", "inputs":["x"]},
+                {"command":"cat \"$FILE_x\"", "inputs":["x"]},
+                {"command":"reader", "inputs":["x"]}
+            ]
+        }))
+        .unwrap();
+        let items = crate::session::prepare_batch_items(&request).unwrap();
+        for (raw, encoding, loss) in [
+            (b"A\0B".to_vec(), StreamEncoding::Utf16Le, true),
+            (b"X\xffY".to_vec(), StreamEncoding::Gb18030, true),
+            (
+                "X\u{fffd}Y".as_bytes().to_vec(),
+                StreamEncoding::Auto,
+                false,
+            ),
+            (
+                [b"B\0".repeat(5000), b"C".to_vec()].concat(),
+                StreamEncoding::Utf16Le,
+                true,
+            ),
+        ] {
+            let scheduler = DagScheduler::from_prepared(Arc::from(items.clone()));
+            let channel = OutputChannel::new(Default::default(), true);
+            channel.push(&raw);
+            channel.finish();
+            let opts = ExecOptions {
+                encoding: Some(encoding),
+                ..Default::default()
+            };
+            let output = scheduler.capture_for(0).unwrap().capture(&channel, &opts);
+            scheduler.finish_node(0, DagOutcome::Succeeded, Some(output));
+            for idx in [1, 2, 3] {
+                let env = scheduler.build_dep_env(idx).unwrap();
+                let warning = scheduler.input_warning(idx, &env);
+                if idx == 2 && raw_file {
+                    assert!(warning.is_none());
+                    let path = &env.iter().find(|(key, _)| key == "FILE_x").unwrap().1;
+                    assert_eq!(std::fs::read(path).unwrap(), raw);
+                } else if idx == 2 && !env.iter().any(|(key, _)| key == "FILE_x") {
+                    assert!(warning.unwrap().contains("raw_file:true"));
+                } else if loss {
+                    let message = warning.expect("decoding loss must be disclosed");
+                    assert!(
+                        message.contains("decoding") && message.contains("FILE_x"),
+                        "{message}"
+                    );
+                    assert_eq!(message.contains("raw_file:true"), !raw_file);
+                } else {
+                    assert!(warning.is_none(), "{warning:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn batch_input_pairs_cannot_inherit_a_stale_alternative_channel() {
+    let pairs = |keys: &[&str]| {
+        keys.iter()
+            .map(|k| (k.to_string(), "value".to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let parent = pairs(&[
+        "OUT_source",
+        "file_SOURCE",
+        "FILE_other",
+        "out_other",
+        "OUT_distinct",
+        "TEMP",
+    ]);
+    assert_eq!(inherited_env(&parent, &[]), parent);
+    let extra = pairs(&["FILE_Source", "OUT_other"]);
+    let filtered = inherited_env(&parent, &extra);
+    assert_eq!(filtered, pairs(&["OUT_distinct", "TEMP"]));
+}
+
+#[test]
 fn validates_data_and_cleanup_edges_before_dispatch() {
     let request = |commands| {
         let request = serde_json::from_value(serde_json::json!({"commands":commands})).unwrap();
@@ -649,4 +841,75 @@ proptest! {
             prop_assert!(!env.contains_key("OUT_p"));
         }
     }
+}
+
+#[test]
+fn raw_file_rejects_order_only_downstream_without_data_edge() {
+    let mut producer = cmd_item(Some("src"), None, None);
+    producer.raw_file = Some(true);
+    let consumer = BatchCommandItem {
+        inputs: Some(vec![]),
+        ..cmd_item(None, Some(vec!["src"]), None)
+    };
+    let err = validate_dag_graph(&[producer, consumer]).unwrap_err();
+    assert!(err.contains("raw_file has no effect"), "{err}");
+}
+
+#[test]
+fn input_scan_tracks_quotes_and_preserves_mixed_style_warnings() {
+    let single_quoted = BatchCommandItem {
+        command: "echo 'literal $OUT_build'".to_owned(),
+        ..cmd_item(None, None, None)
+    };
+    let validated_sq =
+        validate_dag_graph(&[cmd_item(Some("build"), None, None), single_quoted]).unwrap();
+    let sched_sq = DagScheduler::from_prepared(Arc::from(vec![
+        prep_item(Some("build"), vec![], vec![]),
+        PreparedBatchItem {
+            input_refs: validated_sq.input_refs[1],
+            ..prep_item(None, vec![], vec![])
+        },
+    ]));
+    assert!(
+        sched_sq.input_warning(1, &[]).is_none(),
+        "single-quoted literal must not trigger unbound OUT_build warning"
+    );
+
+    let double_with_single = BatchCommandItem {
+        command: "echo \"val '$OUT_build'\"".to_owned(),
+        ..cmd_item(None, None, None)
+    };
+    let validated_nested =
+        validate_dag_graph(&[cmd_item(Some("build"), None, None), double_with_single]).unwrap();
+    let sched = DagScheduler::from_prepared(Arc::from(vec![
+        prep_item(Some("build"), vec![], vec![]),
+        PreparedBatchItem {
+            input_refs: validated_nested.input_refs[1],
+            ..prep_item(None, vec![], vec![])
+        },
+    ]));
+    let warn = sched
+        .input_warning(1, &[])
+        .expect("unbound inside double quotes");
+    assert!(warn.contains("OUT_build was not bound"), "{warn}");
+
+    let mixed_pwsh = BatchCommandItem {
+        command: "echo $OUT_build; echo $env:OUT_build".to_owned(),
+        inputs: Some(vec!["build".to_owned()]),
+        ..cmd_item(None, None, None)
+    };
+    let validated_mixed =
+        validate_dag_graph(&[cmd_item(Some("build"), None, None), mixed_pwsh]).unwrap();
+    let mut consumer = prep_item(None, vec![], vec![]);
+    consumer.request.shell = crate::exec::Runtime::Pwsh;
+    consumer.inputs = vec![0];
+    consumer.input_refs = validated_mixed.input_refs[1];
+    let sched_mixed = DagScheduler::from_prepared(Arc::from(vec![
+        prep_item(Some("build"), vec![], vec![]),
+        consumer,
+    ]));
+    let warn_mixed = sched_mixed
+        .input_warning(1, &[("OUT_build".to_owned(), "ok".to_owned())])
+        .expect("pwsh bash-style warning must not be overwritten");
+    assert!(warn_mixed.contains("Use $env:OUT_build"), "{warn_mixed}");
 }
