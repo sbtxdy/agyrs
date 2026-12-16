@@ -39,8 +39,8 @@ pub(super) fn build_handoff_hint(args: HandoffHintArgs<'_>) -> String {
             format!("{}, or stop the process by its pid", actions.join(" and "))
         };
         format!(
-            "the command outlived its {}ms timeout_ms, but the tree kill could not stop it (kill_failed: true), so it keeps running as {}. Its process may still be alive: {follow_up}.",
-            args.requested_timeout_ms, args.job_id
+            "Could not confirm that the process tree stopped (kill_failed: true). Job {} may still be running. The requested timeout_ms was {}. You can {follow_up}.",
+            args.job_id, args.requested_timeout_ms
         )
     } else if let Some(diag) = args.silence_diag {
         let action = if exits.log_read {

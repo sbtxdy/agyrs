@@ -14,6 +14,7 @@ mod text_wait;
 mod verify_compact;
 mod wait;
 mod wait_many;
+mod write;
 
 pub(crate) use kill::{StopJobRequest, StopJobsRequest, stop_job, stop_jobs};
 pub(crate) use list::{JobListRequest, JobListStatus, list_job_summaries};
@@ -31,3 +32,4 @@ pub(crate) use service::{
 pub(crate) use text_wait::error_abort_regex;
 pub(crate) use wait::validate_readiness;
 pub(crate) use wait_many::wait_many as wait_for_exits;
+pub(crate) use write::{WriteJobRequest, write_failure, write_job};

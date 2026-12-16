@@ -10,6 +10,7 @@ fn sample_req(command: &str, cwd: Option<&str>) -> AdmissionRequest {
         cwd: cwd.map(str::to_string),
         timeout_ms: None,
         run_in_background: false,
+        interactive: false,
         audit_id: "audit-test-1".to_string(),
         batch_deadline: None,
         no_roots: false,

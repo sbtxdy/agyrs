@@ -17,9 +17,12 @@ pub enum VerifyCompact {
     Off,
     Always,
     OnFail,
+    /// Only a completed exec with its original command and output can opt into Auto.
+    Auto,
 }
 
 impl VerifyCompact {
+    /// Forced modes can be resolved without examining a command or its output.
     pub fn applies(self, failed: bool) -> bool {
         matches!(self, Self::Always) || (failed && matches!(self, Self::OnFail))
     }
@@ -34,7 +37,8 @@ impl TryFrom<serde_json::Value> for VerifyCompact {
             serde_json::Value::String(s) if s == "always" => Ok(Self::Always),
             serde_json::Value::String(s) if s == "off" => Ok(Self::Off),
             serde_json::Value::String(s) if s == "on_fail" => Ok(Self::OnFail),
-            _ => Err("verify_compact must be always, off, or on_fail"),
+            serde_json::Value::String(s) if s == "auto" => Ok(Self::Auto),
+            _ => Err("verify_compact must be auto, always, off, or on_fail"),
         }
     }
 }
@@ -45,6 +49,7 @@ impl From<VerifyCompact> for serde_json::Value {
             VerifyCompact::Off => Self::from("off"),
             VerifyCompact::Always => Self::from("always"),
             VerifyCompact::OnFail => Self::from("on_fail"),
+            VerifyCompact::Auto => Self::from("auto"),
         }
     }
 }

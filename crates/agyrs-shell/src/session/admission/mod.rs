@@ -47,6 +47,7 @@ pub struct AdmissionRequest {
     pub cwd: Option<String>,
     pub timeout_ms: Option<u64>,
     pub run_in_background: bool,
+    pub interactive: bool,
     pub audit_id: String,
     pub batch_deadline: Option<Instant>,
     pub no_roots: bool,
@@ -602,6 +603,11 @@ pub(crate) async fn admit_execution_with_policy(
     } else {
         if let Err(reason) =
             policy::check_command_policy(&req.command, req.runtime, &cwd_path, read_only_dirs)
+        {
+            return ctx.reject_host_approval_required(&reason);
+        }
+        if req.interactive
+            && let Err(reason) = policy::check_interactive_input(&req.command, req.runtime)
         {
             return ctx.reject_host_approval_required(&reason);
         }

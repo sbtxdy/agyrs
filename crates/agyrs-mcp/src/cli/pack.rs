@@ -85,7 +85,7 @@ impl PackFlags {
 }
 
 #[derive(Debug, Parser)]
-struct PackCliArgs {
+pub(super) struct PackCliArgs {
     #[command(flatten)]
     path_flags: PathFlagsArgs,
     #[command(flatten)]
@@ -220,17 +220,11 @@ fn write_packed_output_atomic(path: &Path, content: &str) -> Result<usize, Strin
     Ok(byte_len)
 }
 
-async fn prepare_pack_cli(
-    args: &[String],
-    stdin_override: Option<&str>,
-) -> Result<PreparePackOutcome, CliOutcome> {
+pub(super) fn parse_pack_args(args: &[String]) -> Result<Option<PackCliArgs>, CliOutcome> {
     let normalized = normalize_from_deps_args(args);
     let Some(cli) = parse_subcommand_args::<PackCliArgs>("pack", &normalized)? else {
-        return Ok(PreparePackOutcome::Immediate(CliOutcome::ok(
-            subcommand_help_text("pack").unwrap_or(""),
-        )));
+        return Ok(None);
     };
-
     if let Some(mf) = cli.max_files.max_files
         && !(MIN_PACK_FILES..=MAX_PACK_FILES).contains(&mf)
     {
@@ -238,6 +232,18 @@ async fn prepare_pack_cli(
             "Error: option '--max-files' must be in range {MIN_PACK_FILES}..={MAX_PACK_FILES} (got {mf})."
         )));
     }
+    Ok(Some(cli))
+}
+
+async fn prepare_pack_cli(
+    args: &[String],
+    stdin_override: Option<&str>,
+) -> Result<PreparePackOutcome, CliOutcome> {
+    let Some(cli) = parse_pack_args(args)? else {
+        return Ok(PreparePackOutcome::Immediate(CliOutcome::ok(
+            subcommand_help_text("pack").unwrap_or(""),
+        )));
+    };
 
     let mut paths = cli.path_flags.path_flags;
     paths.extend(cli.paths);

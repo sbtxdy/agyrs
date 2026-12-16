@@ -17,7 +17,7 @@ const repoRoot = resolve(here, '..', '..')
 const binPath = process.env.AGYRS_SHELL_BIN || join(repoRoot, 'target', 'debug', 'agyrs.exe')
 assert.ok(existsSync(binPath), `Missing compiled binary at ${binPath}. Run cargo build first.`)
 
-const shellNames = 'exec,exec_batch,job_start,log_read,job_wait,job_list,job_kill'
+const shellNames = 'exec,exec_batch,job_start,log_read,job_wait,job_list,job_kill,job_write'
 const shellSurface = ['--tools', shellNames, '--eager-tools', 'exec,exec_batch,log_read']
 function shellProfile(args = []) {
   return ['--profile', 'shell', ...(args.length ? args : shellSurface)]
@@ -56,7 +56,7 @@ test.after(() => {
   try { rmSync(tempRoot, { recursive: true, force: true }) } catch { /* best-effort cleanup */ }
 })
 
-test('1. MCP stdio handshake, 7 tools, eager _meta, inline schemas, and prompt', async () => {
+test('1. MCP stdio handshake, 8 tools, eager _meta, inline schemas, and prompt', async () => {
   const session = await openClient()
   try {
     const info = session.client.getServerVersion()
@@ -69,7 +69,7 @@ test('1. MCP stdio handshake, 7 tools, eager _meta, inline schemas, and prompt',
     const names = tools.map(t => t.name)
     assert.deepEqual(names, [
       'exec', 'exec_batch', 'job_start',
-      'log_read', 'job_wait', 'job_list', 'job_kill',
+      'log_read', 'job_wait', 'job_list', 'job_kill', 'job_write',
     ])
     const eager = tools.filter(t => t._meta?.['anthropic/alwaysLoad'] === true).map(t => t.name)
     assert.deepEqual(eager, ['exec', 'exec_batch', 'log_read'])

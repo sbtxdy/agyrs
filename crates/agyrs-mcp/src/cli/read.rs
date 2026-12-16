@@ -10,7 +10,7 @@ fn parse_context_lines(raw: &str) -> Result<usize, String> {
 }
 
 #[derive(Debug, Parser)]
-struct ReadCliArgs {
+pub(super) struct ReadCliArgs {
     #[arg(long)]
     since_rev: Option<String>,
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true", value_parser = parse_cli_bool)]
@@ -29,6 +29,8 @@ struct ReadCliArgs {
         value_parser = parse_cli_bool
     )]
     skeleton_fallback: Option<bool>,
+    #[arg(long)]
+    preview_lines: Option<std::num::NonZeroUsize>,
     #[arg(short = 'C', long, value_parser = parse_context_lines)]
     context: Option<usize>,
     #[command(flatten)]
@@ -251,6 +253,7 @@ pub(super) async fn run_read_cli(
     insert_opt(&mut payload, "dedup", cli.dedup);
     insert_opt(&mut payload, "session_id", cli.session_id);
     insert_opt(&mut payload, "skeleton_fallback", cli.skeleton_fallback);
+    insert_opt(&mut payload, "preview_lines", cli.preview_lines);
     let cwd = resolve_cli_cwd(common.cwd.as_deref(), json_cwd.as_deref())?;
     let cfg = common.runtime_config();
     payload.insert("cwd".into(), json!(cwd.to_string_lossy()));
@@ -650,6 +653,28 @@ mod tests {
             "stderr: {}",
             err.stderr
         );
+    }
+
+    #[tokio::test]
+    async fn read_preview_lines_is_opt_in_and_rejects_zero() {
+        let mut args = vec![
+            "--no-ipc".into(),
+            "--cwd".into(),
+            env!("CARGO_MANIFEST_DIR").into(),
+            "--preview-lines".into(),
+            "1".into(),
+            "src/cli/read.rs".into(),
+        ];
+        let out = run_read_cli(&args, None)
+            .await
+            .expect("read --preview-lines");
+        assert_eq!(out.exit_code, 0, "{out:?}");
+        assert!(out.stdout.contains("showing L1-1 of "), "{out:?}");
+        assert!(out.stdout.contains("lines omitted") && out.stdout.contains("read_slices"));
+        args[4] = "0".into();
+        let err = run_read_cli(&args, None).await.unwrap_err();
+        assert_eq!(err.exit_code, 2);
+        assert!(err.stderr.contains("--preview-lines"));
     }
 
     #[tokio::test]

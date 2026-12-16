@@ -14,8 +14,8 @@ use crate::symbol_query::clean_owner_segment;
 pub(crate) use crate::symbol_query::{ParsedSymbolQuery, SymbolSep, parse_symbol_query};
 use crate::workspace_io::{
     compute_analyze_budget, is_posix_path_in_dir, push_unique_str, read_current_text,
-    reject_unknown_keys, resolve_canonical_paths, validate_checked_cwd, validate_request_paths,
-    walk_repo_files,
+    reject_unknown_keys, resolve_canonical_paths, validate_checked_cwd, validate_request_path,
+    validate_request_paths, walk_repo_files,
 };
 use agyrs_core::args::{
     PathListOptions, parse_path_list, parse_strict_optional_bool, parse_strict_optional_usize,
@@ -653,12 +653,10 @@ async fn run_refs(
         };
     let raw_def_file = match request.def_file.as_deref().map(str::trim) {
         Some(df) if !df.is_empty() => {
-            let single =
-                match validate_request_paths(&[df.to_string()], 1, EXAMPLE_SYMBOL_REFS, true) {
-                    Ok(v) => v,
-                    Err(err) => return err,
-                };
-            single.into_iter().next()
+            match validate_request_path(df, "def_file", EXAMPLE_SYMBOL_REFS) {
+                Ok(path) => Some(path),
+                Err(err) => return err,
+            }
         }
         _ => None,
     };

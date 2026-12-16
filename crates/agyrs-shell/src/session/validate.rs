@@ -88,6 +88,7 @@ impl OneShotExecInput {
             verify_record: self.verify_record,
             options: self.options,
             run_in_background: false,
+            interactive: false,
             ready: None,
             compact: None,
             one_shot: true,
@@ -115,6 +116,9 @@ pub struct ExecuteRequest {
     pub options: ExecOptions,
     #[serde(default)]
     pub run_in_background: bool,
+    /// Keep stdin open for ordered writes on an explicitly started background job.
+    #[serde(default)]
+    pub interactive: bool,
     pub ready: Option<JobStartReady>,
     pub compact: Option<bool>,
     #[serde(default)]
@@ -170,6 +174,9 @@ pub(crate) fn validate_execute_request_with_cache(
         ));
     }
 
+    if req.interactive && (!req.run_in_background || req.one_shot) {
+        return Err("interactive is only supported by job_start.".into());
+    }
     if req.one_shot && req.ready.is_some() {
         return Err("ready is not supported in one-shot execution.".to_string());
     }

@@ -186,12 +186,14 @@ fn exec_options_schema() -> Value {
             "Max leading bytes.",
         )
         .bool("merge_stderr", DESC_MERGE_STDERR)
-        .verify_compact(
-            "Compact build/test summary + first error (keeps log_id; excludes filter_regex/tail_*).",
+        .enm(
+            "verify_compact",
+            &["auto", "always", "off", "on_fail"],
+            "Auto summarizes large build logs with log_id. Use off for raw previews. Forced modes exclude filter_regex/tail_*.",
         )
         .bool(
             "digest",
-            "JSON/CSV/text summary (keeps log_id; excludes verify_compact/filter_regex/tail_*).",
+            "Data summary + log_id. Excludes forced verify_compact, filter_regex and tail_*.",
         )
         .enm(
             "encoding",
@@ -331,7 +333,7 @@ fn tool_entry(
     Value::Object(obj)
 }
 
-/// Build base MCP `tools/list` definitions for all seven tools (without `_meta`, applied per [`ToolFilter`]).
+/// Build base MCP `tools/list` definitions for all shell tools (without `_meta`, applied per [`ToolFilter`]).
 fn build_base_tool_definitions() -> Vec<Value> {
     let fg_timeout_desc = format!(
         "Timeout in ms (default {DEFAULT_TIMEOUT_MS}); handoff keeps only explicit timeouts."
@@ -350,7 +352,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 "minLength": 1,
                 "maxLength": 32,
                 "pattern": NODE_ID_PATTERN,
-                "description": "Node ID exporting OUT_<id> (FILE_<id> on raw_file or >4KiB/total >24KiB; pwsh: $env:OUT_<id>/$env:FILE_<id>).",
+                "description": "OUT_<id> up to 16KiB each, 24KiB total. FILE_<id> over 4KiB, on overflow or raw_file. In pwsh use $env:OUT_<id>/$env:FILE_<id>.",
             }),
         )
         .bool("raw_file", "Always export raw stdout path as FILE_<id> (pwsh: $env:FILE_<id>).")
@@ -358,6 +360,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
             "type": "string", "minLength": 1, "maxLength": 32, "pattern": NODE_ID_PATTERN,
             "description": "Equal tags serialize ready items in this batch through exit (case-insensitive).",
         }))
+        .int("reserve_output_bytes", 1, OUTPUT_CAP_BYTES as u64, "Prioritize this preview within the batch cap. Check reserve_shortfall_bytes.")
         .str_len("name", 1, 64, "Display label.")
         .nonempty("command", "Shell command.")
         .nonempty("program", "Local .exe/.cmd/.bat by absolute path or PATH. Omit shell/login at both levels.")
@@ -407,7 +410,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "exec",
             "Run foreground command",
-            "Either shell command or native program + args. Use options.verify_compact for builds; handoffs use job_wait/log_read.",
+            "Run command or program + args. Use job_wait/log_read after handoff.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .exec_target(&fg_timeout_desc)
@@ -426,11 +429,12 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "exec_batch",
             "Run batch commands",
-            "Run 1-16 commands in parallel (up to 8 concurrent; optional DAG via OUT_<id>/FILE_<id>). Failures set ok=false and failure_summary.",
+            "Supply 1-16 commands (8 concurrent, DAG via OUT_<id>/FILE_<id>) or result_cursor alone. Failures set ok=false with failure_summary.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .p("commands", batch_commands)
                 .nonempty("resume_id", "Replay the original batch after exits. Only unstarted nodes run.")
+                .str_len("result_cursor", 32, 32, "Read the next receipt page without rerunning commands. Supply alone.")
                 .int(
                     "concurrency",
                     1,
@@ -450,7 +454,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 .timeout(&fg_timeout_desc)
                 .bool("login", "Run bash as login shell (-lc).")
                 .p("options", exec_options_schema())
-                .build_req(&["commands"]),
+                .build(),
         ),
         tool_entry(
             "job_start",
@@ -540,6 +544,18 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 .bool("discard", "Free job metadata and spill logs.")
                 .build(),
         ),
+        tool_entry(
+            "job_write",
+            "Write to job stdin",
+            "Send UTF-8 input or EOF to an interactive job in this session. Check bytes_written before retrying.",
+            MUTATING_OPEN_WORLD_ANNOTATIONS,
+            Obj::new()
+                .str_len("job_id", 1, 128, "Target job ID.")
+                .str_len("stdin", 0, MAX_STDIN_BYTES, "Up to 1 MiB. Include any newline.")
+                .bool("close_stdin", "Send EOF after the input. Required if input is empty.")
+                .int("timeout_ms", 1, MAX_JOB_WAIT_MS, format!("Write timeout in ms (default {DEFAULT_JOB_WAIT_MS})."))
+                .build_req(&["job_id"]),
+        ),
     ]
 }
 
@@ -569,6 +585,15 @@ pub fn tool_definition_for(name: &str, filter: &ToolFilter) -> Option<Value> {
     if filter.is_eager(name) {
         tool["_meta"] = json!({"anthropic/alwaysLoad": true});
     }
+    if name == "job_start" && filter.is_enabled("job_write") {
+        let props = &mut tool["inputSchema"]["properties"];
+        props["interactive"] = json!({
+            "type": "boolean",
+            "description": "Keep stdin open for job_write (default false)."
+        });
+        props["stdin"]["description"] =
+            json!("Initial UTF-8 input (<=1 MiB). Closed unless interactive.");
+    }
     if !filter.is_enabled("job_wait") && matches!(name, "exec" | "exec_batch") {
         let props = &mut tool["inputSchema"]["properties"];
         props.as_object_mut()?.remove("foreground_wait_ms");
@@ -583,17 +608,16 @@ pub fn tool_definition_for(name: &str, filter: &ToolFilter) -> Option<Value> {
                 "Run after ordinary nodes despite fail_fast. Skipped on cancellation or deadline. No after."
             );
         } else {
-            tool["description"] = json!(
-                "Run shell command or native program + args synchronously. Use options.verify_compact for builds."
-            );
+            tool["description"] = json!("Run command or program + args synchronously.");
         }
     }
     if !filter.is_enabled("log_read") {
         if matches!(name, "exec" | "exec_batch") {
             let props = &mut tool["inputSchema"]["properties"];
             let options = &mut props["options"]["properties"];
-            options["verify_compact"]["description"] =
-                json!("Compact build/test summary + first error (excludes filter_regex/tail_*).");
+            options["verify_compact"]["description"] = json!(
+                "Build/test summary. Auto disabled without log access. Forced modes exclude filters/tails."
+            );
             options["digest"]["description"] =
                 json!("JSON/CSV/text summary (excludes verify_compact/filter_regex/tail_*).");
             if name == "exec_batch" {
@@ -614,7 +638,7 @@ pub fn tool_definition_for(name: &str, filter: &ToolFilter) -> Option<Value> {
     Some(tool)
 }
 
-/// Return the cached JSON definitions for all seven MCP tools using the default eager set.
+/// Return the cached JSON definitions for all shell MCP tools using the default eager set.
 pub fn tool_definitions() -> Vec<Value> {
     DEFAULT_TOOL_DEFINITIONS.clone()
 }

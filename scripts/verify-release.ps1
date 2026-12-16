@@ -32,6 +32,7 @@ $releaseScripts = @(
     "test-guards.ps1"
     "verify-install.mjs"
     "verify-antigravity.mjs"
+    "antigravity-boundary.mjs"
     "child-env.mjs"
     "verify-release.ps1"
 )
@@ -266,6 +267,7 @@ $requiredFiles = @(
     "plugin/assets/logo.svg"
     "plugin/mcp_config.template.json"
     "plugin/hooks.template.json"
+    "plugin/hooks.read-preview.template.json"
     "plugin/rules/AGENTS.windows.md"
     "plugin/rules/AGENTS.windows-code.md"
     "codex/plugin.json"

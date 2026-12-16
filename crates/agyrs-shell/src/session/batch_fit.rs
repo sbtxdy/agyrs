@@ -1,13 +1,18 @@
 //! Compact-screen fitting for `exec_batch`: deferred log
 //! retention, single-item head/tail refit, passing-item compaction, and failure-priority tail shrinking.
 
+mod floor;
 mod passing;
+mod reserve;
+
+use floor::shrink_skeleton_to_budget;
 
 use crate::exec::ProcessHandle;
 use crate::jobs::JobRegistry;
+use crate::session::batch::BatchCommandItem;
 use crate::session::foreground_result::{
-    BatchRefitContext, DeferredScreenLog, active_streams, build_fit_read_hint,
-    render_head_tail_streams, search_head_tail_fit,
+    BatchRefitContext, DeferredScreenLog, HeadTailRender, active_streams, attach_batch_navigation,
+    build_fit_read_hint, render_head_tail_streams, search_head_tail_fit,
 };
 use crate::session::outcomes::{BatchFailureRow, BatchOutcome, BatchSuccessLogRow, ExecOutcome};
 use crate::shared::present::{compact_wire_len, exceeds_screen_budget};
@@ -33,6 +38,7 @@ pub(super) fn fit_batch_to_compact_screen(
     registry: &JobRegistry,
     omit_passing_output: bool,
     budget: usize,
+    commands: &[BatchCommandItem],
 ) -> Value {
     let initial =
         serde_json::to_value(&*outcome).expect("BatchOutcome serialization is infallible");
@@ -48,6 +54,16 @@ pub(super) fn fit_batch_to_compact_screen(
         return val;
     }
 
+    if commands.iter().zip(&outcome.results).any(|(cmd, row)| {
+        cmd.reserve_output_bytes.is_some()
+            && INLINE_STREAM_KEYS
+                .iter()
+                .any(|key| non_empty_str_len(row, key) > 0)
+    }) {
+        reserve::fit(outcome, commands, budget);
+        return serialize_outcome(outcome);
+    }
+
     // Step 1.5: If exactly one item already underwent head+tail screen fitting and refitting it
     // alone fits the full batch cleanly (e.g. one overflowed item + one short sibling), shrink
     // that item's head+tail preview in place to preserve per-item read_hint offsets & stderr.
@@ -57,6 +73,17 @@ pub(super) fn fit_batch_to_compact_screen(
         return fitted;
     }
 
+    // An optional map of omitted text must never displace errors or log handles.
+    let mut removed = false;
+    for obj in outcome.results.iter_mut().filter_map(Value::as_object_mut) {
+        removed |= obj.remove("omitted").is_some();
+    }
+    if removed {
+        let payload = serialize_outcome(outcome);
+        if !exceeds_screen_budget(&payload, budget, false) {
+            return payload;
+        }
+    }
     // Reserve the existing failures and handoffs, then share the remaining wire budget among successes.
     passing::fit_passing_items(
         outcome,
@@ -179,11 +206,12 @@ fn refit_item_to_budget(
         return false;
     };
     let streams = active_streams(ctx.handle.merge_stderr());
-    let Some(best) =
+    let Some((mut best, rendered)) =
         search_head_tail_fit(ctx.handle, ctx.preview_budget, item_budget, |fit_budget| {
             let mut cand = target.clone();
             let obj = cand.as_object_mut()?;
-            let (head_offsets, gap_unread) = render_head_tail_into_map(
+            obj.remove("omitted");
+            let rendered = render_head_tail_into_map(
                 ctx.handle,
                 streams,
                 fit_budget,
@@ -195,8 +223,8 @@ fn refit_item_to_budget(
                 && let Some(hint) = build_fit_read_hint(
                     ctx.handle,
                     &log_rec,
-                    &gap_unread,
-                    head_offsets,
+                    &rendered.gap_unread_streams,
+                    rendered.head_next_offsets,
                     ctx.fit_screen_budget,
                     ctx.strip_ansi,
                 )
@@ -204,11 +232,12 @@ fn refit_item_to_budget(
                 obj.insert("read_hint".to_string(), json!(hint));
             }
             let wire_len = compact_wire_len(&cand, false);
-            (wire_len <= item_budget).then_some((cand, wire_len))
+            (wire_len <= item_budget).then_some(((cand, rendered), wire_len))
         })
     else {
         return false;
     };
+    attach_batch_navigation(ctx, &log_rec, &mut best, &rendered, item_budget);
     *target = best;
     true
 }
@@ -220,7 +249,7 @@ fn render_head_tail_into_map(
     failed: bool,
     strip_ansi_out: bool,
     obj: &mut Map<String, Value>,
-) -> ((Option<u64>, Option<u64>), Vec<&'static str>) {
+) -> HeadTailRender {
     let mut temp = ExecOutcome::default();
     let rendered = render_head_tail_streams(
         handle,
@@ -243,7 +272,7 @@ fn render_head_tail_into_map(
             obj.remove(key);
         }
     }
-    if let Some(ov) = rendered.overlap.into_option() {
+    if let Some(ov) = rendered.overlap.clone().into_option() {
         obj.insert("previewOverlap".to_string(), json!(ov));
     } else {
         obj.remove("previewOverlap");
@@ -251,7 +280,7 @@ fn render_head_tail_into_map(
     if rendered.truncated {
         obj.insert("truncated".to_string(), json!(true));
     }
-    (rendered.head_next_offsets, rendered.gap_unread_streams)
+    rendered
 }
 
 fn non_empty_str_len(item: &Value, key: &str) -> usize {
@@ -427,58 +456,6 @@ fn shrink_remaining_items_to_budget(outcome: &mut BatchOutcome, budget: usize) {
         }
     }
     shrink_skeleton_to_budget(outcome, budget);
-}
-
-/// Phase 3d: When the streamless skeleton alone exceeds `budget` (e.g., 16 failing commands with
-/// long CJK names/hints under a 9.2 KiB compact screen), trim redundant per-item metadata while
-/// preserving `index`, `exit_code`, `log_id`, and `failure_summary`, then proportionally tighten
-/// `failure_summary[].diagnostic` as a final floor.
-fn shrink_skeleton_to_budget(outcome: &mut BatchOutcome, budget: usize) {
-    if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
-        return;
-    }
-    strip_log_read_hints(outcome);
-    if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
-        return;
-    }
-    for item in &mut outcome.results {
-        if let Some(obj) = item.as_object_mut() {
-            obj.remove("hint");
-        }
-    }
-    if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
-        return;
-    }
-    let summarized: std::collections::HashSet<usize> = outcome
-        .failure_summary
-        .iter()
-        .filter_map(|row| row.index.and_then(|v| usize::try_from(v).ok()))
-        .chain(outcome.handoff_summary.iter().map(|row| row.index))
-        .chain(outcome.not_started_summary.iter().map(|row| row.index))
-        .collect();
-    for item in &mut outcome.results {
-        if let Some(obj) = item.as_object_mut() {
-            let idx = obj
-                .get("index")
-                .and_then(Value::as_u64)
-                .and_then(|v| usize::try_from(v).ok());
-            if idx.is_some_and(|i| summarized.contains(&i)) {
-                obj.remove("name");
-            } else if let Some(name) = obj.get("name").and_then(Value::as_str) {
-                let (clipped, did_clip) = clip_json_utf8_bytes(name, 48);
-                if did_clip {
-                    obj.insert("name".to_string(), json!(clipped));
-                }
-            }
-        }
-    }
-    if compact_wire_len(&serialize_outcome(outcome), false) <= budget {
-        return;
-    }
-    shrink_failure_summary_field(outcome, budget, 16, |r| &mut r.diagnostic);
-    // Step 5: Extreme low-budget floor (e.g., 16 long CJK names under the compact screen floor):
-    // tighten `failure_summary[].name` while keeping `index`, `exit_code`, and `log_id` intact.
-    shrink_failure_summary_field(outcome, budget, 12, |r| &mut r.name);
 }
 
 fn shrink_failure_summary_field<F>(

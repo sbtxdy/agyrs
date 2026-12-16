@@ -27,8 +27,8 @@ pub struct ExecArgs {
     pub command: Option<String>,
     #[arg(
         long,
-        value_name = "EXE",
-        help = "Native .exe instead of --command; no shell or login"
+        value_name = "PROGRAM",
+        help = "Local .exe, .cmd or .bat by absolute path or PATH name. Omit --shell and --login."
     )]
     pub program: Option<String>,
     #[arg(
@@ -89,6 +89,9 @@ pub struct ExecArgs {
     /// Preserve successful stdout and compact only failing build/test logs.
     #[arg(long, conflicts_with = "verify_compact")]
     pub verify_compact_on_fail: bool,
+    /// Compact recognized long build/test logs. Use --log-dir to retain raw bytes.
+    #[arg(long, conflicts_with_all = ["verify_compact", "verify_compact_on_fail"])]
+    pub verify_compact_auto: bool,
     /// Render structural digest for JSON/CSV/markdown/long-text output (excludes --verify-compact/--filter-regex/--tail-*).
     #[arg(long, conflicts_with_all = ["verify_compact", "verify_compact_on_fail"])]
     pub digest: bool,
@@ -117,6 +120,7 @@ impl ExecArgs {
             || self.verify_compact
             || self.verify_record
             || self.verify_compact_on_fail
+            || self.verify_compact_auto
             || self.digest
     }
 }
@@ -181,7 +185,7 @@ pub(crate) fn parse_request_bytes(
 
 fn build_named_request(args: &ExecArgs) -> Result<ExecuteRequest, String> {
     if args.command.is_none() && args.program.is_none() {
-        return Err("Named execution mode requires --command <CMD> or --program <EXE>.".into());
+        return Err("Named execution mode requires --command <CMD> or --program <PROGRAM>.".into());
     }
     let shell = args
         .shell
@@ -220,6 +224,8 @@ fn build_named_request(args: &ExecArgs) -> Result<ExecuteRequest, String> {
         merge_stderr: args.merge_stderr.then_some(true),
         verify_compact: if args.verify_compact_on_fail {
             Some(crate::exec::VerifyCompact::OnFail)
+        } else if args.verify_compact_auto {
+            Some(crate::exec::VerifyCompact::Auto)
         } else {
             args.verify_compact
                 .then_some(crate::exec::VerifyCompact::Always)
@@ -255,7 +261,7 @@ pub(crate) fn resolve_exec_input(args: &ExecArgs) -> Result<ResolvedExecInput, S
         usize::from(has_stdin_flag) + usize::from(has_positional) + usize::from(has_named);
     if mode_count == 0 {
         return Err(
-            "Specify one input mode: --stdin-json (or positional '-'), positional JSON, --command <CMD>, or --program <EXE> [--arg <VALUE>]..."
+            "Specify one input mode: --stdin-json (or positional '-'), positional JSON, --command <CMD>, or --program <PROGRAM> [--arg <VALUE>]..."
                 .to_string(),
         );
     }
@@ -497,6 +503,30 @@ mod tests {
             })
             .unwrap_err()
             .contains("16 MiB")
+        );
+    }
+
+    #[test]
+    fn verify_compact_auto_is_opt_in_for_one_shot_exec() {
+        let mut args = ExecArgs {
+            command: Some("cargo test".into()),
+            ..ExecArgs::default()
+        };
+        assert_eq!(
+            build_named_request(&args).unwrap().options.verify_compact,
+            None
+        );
+        args.verify_compact_auto = true;
+        let named = build_named_request(&args).unwrap();
+        let json = parse_request_bytes(
+            br#"{"command":"cargo test","options":{"verify_compact":"auto"}}"#,
+            JsonOrigin::Stdin,
+        )
+        .unwrap();
+        assert_eq!(named.options, json.options);
+        assert_eq!(
+            serde_json::to_value(&json.options).unwrap()["verify_compact"],
+            "auto"
         );
     }
 

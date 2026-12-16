@@ -15,7 +15,7 @@ use agyrs_edits::environment_session_id as environment_session;
 use agyrs_verify::StandaloneVerifyConfig;
 
 #[derive(clap::Parser)]
-struct DeltaArgs {
+pub(super) struct DeltaArgs {
     #[arg(long)]
     no_ipc: bool,
     #[arg(long)]
@@ -72,10 +72,17 @@ pub(crate) async fn run_verify_cli(args: &[String]) -> Result<CliOutcome, CliOut
     run_verify_cli_with_services(args, &EditServices::default()).await
 }
 
-pub(super) async fn run_verify_cli_with_services(
-    args: &[String],
-    services: &EditServices,
-) -> Result<CliOutcome, CliOutcome> {
+pub(super) struct VerifyArgs {
+    cwd: Option<String>,
+    record: bool,
+    no_ipc: bool,
+    session_id: Option<String>,
+    config: StandaloneVerifyConfig,
+    max_bytes_explicit: bool,
+    command: String,
+}
+
+pub(super) fn parse_verify_args(args: &[String]) -> Result<Option<VerifyArgs>, CliOutcome> {
     let mut cwd: Option<String> = None;
     let mut record = false;
     let mut no_ipc = false;
@@ -94,9 +101,7 @@ pub(super) async fn run_verify_cli_with_services(
         }
         let (flag, inline_val) = split_flag(&args[i]);
         match flag {
-            "-h" | "--help" => {
-                return Ok(CliOutcome::ok(subcommand_help_text("verify").unwrap_or("")));
-            }
+            "-h" | "--help" => return Ok(None),
             "--cwd" => cwd = Some(take_value(args, &mut i, inline_val, "--cwd")?),
             "--record" if inline_val.is_none() => record = true,
             "--no-ipc" if inline_val.is_none() => no_ipc = true,
@@ -158,7 +163,37 @@ pub(super) async fn run_verify_cli_with_services(
             "Use a nonempty --session-id with --record.",
         ));
     }
-    let command = join_shell_tokens(&cmd_parts);
+    Ok(Some(VerifyArgs {
+        cwd,
+        record,
+        no_ipc,
+        session_id,
+        config: StandaloneVerifyConfig {
+            timeout_sec,
+            max_chars,
+            max_bytes,
+        },
+        max_bytes_explicit,
+        command: join_shell_tokens(&cmd_parts),
+    }))
+}
+
+pub(super) async fn run_verify_cli_with_services(
+    args: &[String],
+    services: &EditServices,
+) -> Result<CliOutcome, CliOutcome> {
+    let Some(VerifyArgs {
+        cwd,
+        record,
+        no_ipc,
+        mut session_id,
+        mut config,
+        max_bytes_explicit,
+        command,
+    }) = parse_verify_args(args)?
+    else {
+        return Ok(CliOutcome::ok(subcommand_help_text("verify").unwrap_or("")));
+    };
     let base_cwd = resolve_cli_cwd(cwd.as_deref(), None)?;
     if record && session_id.is_none() && environment_session().is_none() && !no_ipc {
         let mut scope = serde_json::Map::new();
@@ -167,7 +202,7 @@ pub(super) async fn run_verify_cli_with_services(
             "verify_delta",
             &scope,
             &base_cwd,
-            max_bytes,
+            config.max_bytes,
             2,
             false,
         )
@@ -182,23 +217,14 @@ pub(super) async fn run_verify_cli_with_services(
         }
     }
     if !max_bytes_explicit {
-        max_bytes = max_bytes
-            .max(max_chars.saturating_add(512))
+        config.max_bytes = config
+            .max_bytes
+            .max(config.max_chars.saturating_add(512))
             .min(CLI_MAX_BYTES_CEILING);
     }
 
     let out = services
-        .standalone_verify(
-            &command,
-            &base_cwd,
-            record,
-            session_id.as_deref(),
-            StandaloneVerifyConfig {
-                timeout_sec,
-                max_chars,
-                max_bytes,
-            },
-        )
+        .standalone_verify(&command, &base_cwd, record, session_id.as_deref(), config)
         .await;
     Ok(CliOutcome::from_tool_output(out))
 }

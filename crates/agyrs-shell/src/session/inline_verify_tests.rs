@@ -110,6 +110,17 @@ async fn verify_handoff_owns_the_same_process_and_preserves_the_hard_deadline() 
         );
     }
     svc.close().await;
+    let events = crate::audit::query_audit(&dir.join("audit.jsonl"), &Default::default()).unwrap();
+    let handoffs = events
+        .iter()
+        .filter(|rec| rec.phase.as_deref() == Some("handoff"))
+        .collect::<Vec<_>>();
+    assert_eq!(handoffs.len(), 2, "{events:?}");
+    assert!(handoffs.iter().all(
+        |rec| rec.reason.as_deref() == Some("foreground_wait_elapsed")
+            && rec.duration_ms.is_some()
+            && rec.job_id.is_some()
+    ));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

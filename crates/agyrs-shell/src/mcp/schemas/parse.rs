@@ -1,9 +1,9 @@
-//! Strict `#[serde(deny_unknown_fields)]` argument parsers and cross-field validators for all seven MCP tools.
+//! Strict `#[serde(deny_unknown_fields)]` argument parsers and cross-field validators for shell MCP tools.
 
 use crate::exec::{ExecOptions, Runtime};
 use crate::jobs::{
     JobListRequest, JobListStatus, ReadJobRequest, ReadOptions, ReadySpec, StopJobRequest,
-    StopJobsRequest, StreamSelection,
+    StopJobsRequest, StreamSelection, WriteJobRequest,
 };
 use crate::output::StreamEncoding;
 use crate::session::{BatchRequest, ExecuteRequest, JobStartReady, OneShotExecInput};
@@ -72,6 +72,8 @@ struct JobStartArgs {
     shell: Runtime,
     cwd: Option<String>,
     stdin: Option<String>,
+    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
+    interactive: bool,
     timeout_ms: Option<u64>,
     #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     login: bool,
@@ -177,6 +179,7 @@ pub fn parse_job_start_args(args: Value) -> Result<ExecuteRequest, String> {
         shell: parsed.shell,
         cwd: parsed.cwd,
         stdin: parsed.stdin,
+        interactive: parsed.interactive,
         login: parsed.login,
         timeout_ms: parsed.timeout_ms,
         foreground_wait_ms: None,
@@ -190,7 +193,58 @@ pub fn parse_job_start_args(args: Value) -> Result<ExecuteRequest, String> {
     Ok(req)
 }
 
-pub fn parse_exec_batch_args(args: Value) -> Result<BatchRequest, String> {
+pub(crate) fn parse_job_write_args(args: Value) -> Result<WriteJobRequest, String> {
+    let req: WriteJobRequest = parse_strict(args)?;
+    req.validate()?;
+    Ok(req)
+}
+
+pub(crate) fn parse_batch_page_args(mut args: Value) -> Result<String, String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Page {
+        result_cursor: String,
+        options: Option<ExecOptions>,
+        #[serde(rename = "cwd")]
+        _cwd: Option<String>,
+    }
+
+    // Tolerate optional nulls from hosts. A cursor can never launch commands.
+    if let Some(map) = args.as_object_mut() {
+        map.retain(|key, value| match key.as_str() {
+            "commands"
+            | "resume_id"
+            | "concurrency"
+            | "foreground_wait_ms"
+            | "fail_fast"
+            | "omit_passing_output"
+            | "shell"
+            | "timeout_ms"
+            | "login" => !value.is_null(),
+            _ => true,
+        });
+    }
+    let page: Page = parse_strict(args)
+        .map_err(|err| format!("Pass result_cursor alone to read a batch page. {err}"))?;
+    if page
+        .options
+        .is_some_and(|options| options != ExecOptions::default())
+    {
+        return Err("Pass result_cursor without execution options.".into());
+    }
+    if page.result_cursor.len() != 32 || !page.result_cursor.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("Expected the result_cursor from the preceding batch page.".into());
+    }
+    Ok(page.result_cursor)
+}
+
+pub fn parse_exec_batch_args(mut args: Value) -> Result<BatchRequest, String> {
+    if let Some(map) = args.as_object_mut()
+        && map.get("result_cursor") == Some(&Value::Null)
+    {
+        map.remove("result_cursor");
+    }
     if let Some(items) = args.get("commands").and_then(Value::as_array)
         && let Some(index) = items.iter().position(Value::is_string)
     {

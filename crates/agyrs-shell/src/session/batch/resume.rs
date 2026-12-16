@@ -5,7 +5,7 @@ use super::{
 };
 use crate::jobs::JobRecord;
 use crate::output::capture_verify_preview;
-use crate::session::batch_dag::DagTempDir;
+use crate::session::batch_dag::{DagTempDir, INPUT_WARNING_PREFIX};
 use crate::shared::limits::{FAILURE_TAIL_BYTES, OUTPUT_CAP_BYTES};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -60,6 +60,15 @@ fn settled(slot: &BatchSlot) -> Option<BatchSlot> {
             value[key] = field.clone();
         }
     }
+    if let Some(warning) = slot.value["warnings"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .find(|text| text.starts_with(INPUT_WARNING_PREFIX))
+    {
+        value["warnings"] = json!([warning]);
+    }
     if super::is_batch_failure(&slot.value, slot.clean_success)
         && let Some(diagnostic) = super::summarize_failure_row(&slot.value).diagnostic
     {
@@ -105,6 +114,7 @@ pub(super) fn check_log_ids(result: &mut Value, service: &ExecutionService, log_
                 let map = row.as_object_mut().expect("batch row");
                 map.remove("log_id");
                 map.remove("read_hint");
+                map.remove("omitted");
             }
         }
     }

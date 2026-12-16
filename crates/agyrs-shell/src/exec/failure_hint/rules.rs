@@ -1,6 +1,8 @@
 //! Compiled diagnostic regexes and ordered domain matchers for [`super::diagnose_failure_hint`].
 
 use super::FailureHintContext;
+use crate::exec::MAX_DIRECT_COMMAND_BYTES;
+use crate::exec::direct_spawn::parse_simple_command;
 use crate::exec::runtimes::Runtime;
 use crate::output::{StreamEncoding, decode_bytes, strip_ansi};
 use crate::shared::limits::MAX_PORT;
@@ -100,16 +102,98 @@ static PWSH_SLEEP_RE: LazyLock<Regex> = LazyLock::new(|| {
     .expect("valid pwsh sleep regex")
 });
 
+fn program_stem(program: &str) -> &str {
+    let base = program.rsplit(['/', '\\']).next().unwrap_or(program);
+    match base.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("exe") => stem,
+        _ => base,
+    }
+}
+
 fn program_base_in(programs: &[String], names: &[&str]) -> bool {
     programs.iter().any(|word| {
-        let base = word
-            .rsplit(['/', '\\'])
-            .next()
-            .unwrap_or(word)
-            .to_ascii_lowercase();
-        let stem = base.strip_suffix(".exe").unwrap_or(&base);
-        names.contains(&stem)
+        let stem = program_stem(word);
+        names.iter().any(|name| name.eq_ignore_ascii_case(stem))
     })
+}
+
+pub(super) fn is_search(program: &str, args: &[String]) -> bool {
+    let stem = program_stem(program);
+    let args = if stem.eq_ignore_ascii_case("rg") || stem.eq_ignore_ascii_case("grep") {
+        args
+    } else if stem.eq_ignore_ascii_case("git") && args.first().is_some_and(|cmd| cmd == "grep") {
+        &args[1..]
+    } else {
+        return false;
+    };
+    // A silent status 1 can mean every file matched (-L), all lines matched
+    // (-v), or no search ran (-m0). Only infer a miss for known positive
+    // searches. Unknown options include abbreviated long flags in Git/grep.
+    let ripgrep = stem.eq_ignore_ascii_case("rg");
+    let mut words = args.iter();
+    while let Some(arg) = words.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let name = long.split('=').next().unwrap_or_default();
+            match name {
+                "ignore-case" | "case-sensitive" | "smart-case" | "fixed-strings"
+                | "line-number" | "no-line-number" | "with-filename" | "no-filename"
+                | "word-regexp" | "line-regexp" | "quiet" | "silent" | "text"
+                | "files-with-matches" | "hidden" | "no-ignore" | "no-heading" | "heading"
+                | "no-index" | "color" | "no-color" | "pcre2" => {}
+                "regexp" | "file" | "glob" | "iglob" | "type" | "type-not" | "after-context"
+                | "before-context" | "context" => {
+                    if !long.contains('=') && words.next().is_none() {
+                        return false;
+                    }
+                }
+                _ => return false,
+            }
+        } else if let Some(short) = arg.strip_prefix('-') {
+            let mut flags = short.chars();
+            while let Some(flag) = flags.next() {
+                match flag {
+                    'L' if ripgrep => {} // Follow symlinks, unlike grep -L.
+                    'g' | 't' | 'T' if !ripgrep => return false,
+                    'e' | 'f' | 'g' | 't' | 'T' | 'A' | 'B' | 'C' => {
+                        if flags.as_str().is_empty() && words.next().is_none() {
+                            return false;
+                        }
+                        break;
+                    }
+                    'a' | 'E' | 'F' | 'G' | 'h' | 'H' | 'i' | 'I' | 'l' | 'n' | 'N' | 'P' | 'q'
+                    | 'r' | 'R' | 's' | 'S' | 'u' | 'w' | 'x' => {}
+                    _ => return false,
+                }
+            }
+        }
+    }
+    !args.is_empty()
+}
+
+pub(super) fn is_empty_search(ctx: &FailureHintContext<'_>, native_search: bool) -> bool {
+    // A blank preview alone is insufficient if decoding, filtering or an
+    // interrupted drain could have hidden diagnostics.
+    if ctx.exit_code != 1
+        || !ctx.stdout.is_empty()
+        || !ctx.stderr.is_empty()
+        || ctx.stdout_tail.is_some_and(|s| !s.is_empty())
+        || ctx.stderr_tail.is_some_and(|s| !s.is_empty())
+        || [ctx.stdout_channel, ctx.stderr_channel]
+            .into_iter()
+            .flatten()
+            .any(|ch| ch.total_bytes() != 0 || !ch.reached_eof())
+    {
+        return false;
+    }
+    if ctx.runtime == Runtime::Native {
+        return native_search;
+    }
+    ctx.command.len() <= MAX_DIRECT_COMMAND_BYTES
+        && parse_simple_command(ctx.command, ctx.runtime)
+            .is_some_and(|(program, args, _)| is_search(&program, &args))
 }
 
 fn carriage_return_hint(detail: &str) -> Option<String> {

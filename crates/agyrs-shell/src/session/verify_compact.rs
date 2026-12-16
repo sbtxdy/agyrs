@@ -4,14 +4,62 @@
 //! `agyrs-app` host injects an [`agyrs_verify`]-backed [`BuildOutputCompactor`] via
 //! [`crate::session::ExecutionServiceConfig::output_compactor`].
 
-use crate::exec::{ExitSnapshot, ProcessHandle};
+mod auto;
+
+use crate::exec::{ExitSnapshot, ProcessHandle, VerifyCompact};
 use crate::output::{
-    CompactChannelsArgs, DigestChannelsArgs, MISSING_COMPACTOR_WARN, compact_channels_to_budget,
+    CompactChannelsArgs, DigestChannelsArgs, MISSING_COMPACTOR_WARN, compact_channels_to_budget_if,
     digest_channels_to_budget, shrink_summary_with,
 };
 use crate::session::foreground_result::CompletedResultContext;
 use crate::session::outcomes::ExecOutcome;
 use crate::shared::present::compact_wire_len;
+
+/// Reject structured payloads before replacing previews or describing an omitted region.
+/// Inspect an ANSI-free prefix. Package status lines in Go use tabs too.
+pub(super) fn looks_machine_readable(text: &str) -> bool {
+    let mut lines = text
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    is_structured_record(first)
+        || lines.next().is_some_and(|second| {
+            !first.starts_with("test result:")
+                && !first.starts_with("diff --git ")
+                && !auto::Runner::Go.is_marker(first)
+                && table_separator(first).is_some_and(|sep| second.contains(sep))
+        })
+}
+
+fn is_structured_record(line: &str) -> bool {
+    let line = line.trim_start_matches('\u{feff}');
+    line.starts_with(['{', '"'])
+        || line.starts_with("<?xml")
+        || line.starts_with("<testsuite")
+        || line.contains('\0')
+        || line.strip_prefix('[').is_some_and(|tail| {
+            let value = tail.trim_start();
+            value.is_empty()
+                || value.starts_with(['{', '"', '[', ']', '-'])
+                || value.starts_with(|c: char| c.is_ascii_digit())
+                || ["true", "false", "null"]
+                    .iter()
+                    .any(|s| value.starts_with(s))
+        })
+}
+
+fn table_separator(line: &str) -> Option<char> {
+    let index = line.find([',', '\t', ';'])?;
+    // A pair of progress lines such as mbx[...], or compiler diagnostics with
+    // locations and punctuation, is not a table of field names.
+    let first = line[..index].trim();
+    (!first.is_empty() && !first.contains(['[', ']', ':']) && index + 1 < line.len())
+        .then_some(line.as_bytes()[index] as char)
+}
 
 /// Which compacted summary field replaced raw `stdout`/`stderr` previews on an [`ExecOutcome`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,12 +108,34 @@ pub(crate) fn apply_verify_compact(
     ctx: &CompletedResultContext<'_>,
     outcome: &mut ExecOutcome,
 ) -> bool {
+    let mode = ctx
+        .req
+        .options
+        .verify_compact
+        .unwrap_or(VerifyCompact::Auto);
+    let failed = snapshot.exit_code != 0
+        || snapshot.kill_failed
+        || snapshot.timed_out
+        || snapshot.killed_by.is_some();
+    if mode != VerifyCompact::Auto && !mode.applies(failed) {
+        return false;
+    }
     let Some(compactor) = ctx.compactor else {
-        outcome.warnings.push(MISSING_COMPACTOR_WARN.to_string());
+        if ctx.req.options.verify_compact.is_some() {
+            outcome.warnings.push(MISSING_COMPACTOR_WARN.to_string());
+        }
         return false;
     };
+    let runner = if mode == VerifyCompact::Auto {
+        let Some(runner) = auto::Runner::for_preview(ctx, handle, snapshot) else {
+            return false;
+        };
+        Some(runner)
+    } else {
+        None
+    };
 
-    let Some(summary) = compact_channels_to_budget(
+    let Some(summary) = compact_channels_to_budget_if(
         &CompactChannelsArgs {
             stdout: handle.stdout(),
             stderr: handle.stderr(),
@@ -79,11 +149,28 @@ pub(crate) fn apply_verify_compact(
             screen_budget: ctx.compact_screen_budget(),
             encoding: None,
         },
+        |out, err| runner.is_none_or(|runner| runner.matches(out, err)),
         |cand| probe_summary_wire_len(outcome, SummaryKind::VerifySummary, true, Some(cand)),
     ) else {
         return false;
     };
 
+    if runner.is_some() {
+        // Allow for the log handle, read hint and envelope before replacing useful text.
+        let raw_bytes = handle
+            .stdout()
+            .total_bytes()
+            .saturating_add(handle.stderr().total_bytes());
+        if summary.len() as u64 + 384 >= raw_bytes
+            || ctx
+                .req
+                .options
+                .max_output_bytes
+                .is_some_and(|cap| summary.len() > cap)
+        {
+            return false;
+        }
+    }
     clear_raw_previews(outcome);
     outcome.verify_summary = Some(summary);
     true

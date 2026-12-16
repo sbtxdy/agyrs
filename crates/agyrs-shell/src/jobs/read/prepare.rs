@@ -10,6 +10,9 @@ use crate::shared::limits::MAX_MATCHES_CAP;
 
 fn validate_read_options(opts: &ReadOptions) -> Result<(), String> {
     validate_common_option_bounds(None, opts.tail_bytes, opts.tail_lines, opts.context_lines)?;
+    if opts.verify_compact == Some(crate::exec::VerifyCompact::Auto) {
+        return Err("verify_compact auto is only available for exec and exec_batch.".into());
+    }
     if let Some(n) = opts.max_matches
         && (n == 0 || n > MAX_MATCHES_CAP)
     {

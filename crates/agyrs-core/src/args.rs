@@ -362,6 +362,15 @@ pub struct PathListOptions<'a> {
 
 /// Validates a string-or-JSON-array `paths` field with host-corruption diagnostics and item limits.
 pub fn parse_path_list(raw: &Value, opts: &PathListOptions<'_>) -> Result<Vec<String>, String> {
+    parse_named_path_list(raw, "paths", opts)
+}
+
+/// Keep the original argument name in errors for fields such as `focus` and `include`.
+pub fn parse_named_path_list(
+    raw: &Value,
+    field: &str,
+    opts: &PathListOptions<'_>,
+) -> Result<Vec<String>, String> {
     let corrupt_err = |items: &[CorruptedItem]| {
         format_corrupted_array_error(
             "Validation failed",
@@ -378,7 +387,7 @@ pub fn parse_path_list(raw: &Value, opts: &PathListOptions<'_>) -> Result<Vec<St
             for (i, item) in items.iter().enumerate() {
                 if matches!(item, Value::Null | Value::Bool(_)) {
                     corrupted_items.push(CorruptedItem {
-                        label: format!("paths[{i}]"),
+                        label: format!("{field}[{i}]"),
                         value: item.clone(),
                         expected: format!("a non-empty {}", opts.item_label),
                     });
@@ -387,7 +396,10 @@ pub fn parse_path_list(raw: &Value, opts: &PathListOptions<'_>) -> Result<Vec<St
                     valid.push(trimmed.to_string());
                 } else if format_error.is_none() {
                     format_error = Some(with_validation_example(
-                        &format!("Error: paths[{i}] must be a non-empty {}.", opts.item_label),
+                        &format!(
+                            "Error: {field}[{i}] must be a non-empty {}.",
+                            opts.item_label
+                        ),
                         opts.example_json,
                     ));
                 }
@@ -402,14 +414,14 @@ pub fn parse_path_list(raw: &Value, opts: &PathListOptions<'_>) -> Result<Vec<St
         }
         Err(ArrayParseError::CorruptedLiteral { value, .. }) => {
             return Err(corrupt_err(&[CorruptedItem {
-                label: "paths".to_string(),
+                label: field.to_string(),
                 value,
                 expected: format!("an array of {}s", opts.item_label),
             }]));
         }
         Err(ArrayParseError::WrongType { .. }) if matches!(raw, Value::Null | Value::Bool(_)) => {
             return Err(corrupt_err(&[CorruptedItem {
-                label: "paths".to_string(),
+                label: field.to_string(),
                 value: raw.clone(),
                 expected: format!("an array of {}s", opts.item_label),
             }]));
@@ -423,7 +435,7 @@ pub fn parse_path_list(raw: &Value, opts: &PathListOptions<'_>) -> Result<Vec<St
             };
             return Err(with_validation_example(
                 &format!(
-                    "Error: 'paths' must be an array of non-empty {}s ({detail}).",
+                    "Error: '{field}' must be an array of non-empty {}s ({detail}).",
                     opts.item_label
                 ),
                 opts.example_json,
@@ -432,12 +444,18 @@ pub fn parse_path_list(raw: &Value, opts: &PathListOptions<'_>) -> Result<Vec<St
     };
 
     if parsed.len() > opts.max_items {
-        return Err(format!(
-            "Error: limit exceeded (max {} paths per call).",
-            opts.max_items
-        ));
+        return Err(path_list_limit_error(field, opts.max_items));
     }
     Ok(parsed)
+}
+
+/// Use the same field names for JSON payloads and typed CLI requests.
+pub fn path_list_limit_error(field: &str, max: usize) -> String {
+    if field == "paths" {
+        format!("Error: limit exceeded (max {max} paths per call).")
+    } else {
+        format!("Error: '{field}' limit exceeded (max {max} items per call).")
+    }
 }
 
 #[cfg(test)]

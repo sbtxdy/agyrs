@@ -532,13 +532,19 @@ fn classify_host_item(
                     accum.tools_list_keys.push(key.clone());
                 }
                 "tools/call" => {
-                    if let Some(name) = obj
-                        .get("params")
-                        .and_then(|p| p.get("name"))
-                        .and_then(Value::as_str)
+                    if let Some(params) = obj.get("params")
+                        && let Some(name) = params.get("name").and_then(Value::as_str)
                         && {
                             let bare = name.strip_prefix("agyrs_agyrs_").unwrap_or(name);
-                            agyrs_mcp::protocol::is_file_write_tool(bare) || bare == "checkpoint"
+                            agyrs_mcp::protocol::is_file_write_tool(bare)
+                                || bare == "checkpoint"
+                                || bare == "job_write"
+                                || (bare == "job_start"
+                                    && params
+                                        .get("arguments")
+                                        .and_then(|args| args.get("interactive"))
+                                        .and_then(Value::as_bool)
+                                        == Some(true))
                         }
                     {
                         accum.reply_on_cancel_keys.push(key.clone());
@@ -758,19 +764,50 @@ mod tests {
         let mut bootstrap = BootstrapState::default();
         let mut outbound = HashMap::new();
 
-        for (id, tool_name, expected_tracked) in [
-            (1, "apply_edits", true),
-            (2, "checkpoint", true),
-            (3, "rename_symbol", true),
-            (4, "agyrs_agyrs_rename_symbol", true),
-            (5, "batch_search", false),
-            (6, "read_slices", false),
+        for (id, tool_name, arguments, expected_tracked) in [
+            (1, "apply_edits", json!({}), true),
+            (2, "checkpoint", json!({}), true),
+            (3, "rename_symbol", json!({}), true),
+            (4, "agyrs_agyrs_rename_symbol", json!({}), true),
+            (
+                5,
+                "job_write",
+                json!({ "job_id": "job-1", "stdin": "ok\n" }),
+                true,
+            ),
+            (
+                6,
+                "agyrs_agyrs_job_write",
+                json!({ "job_id": "job-1" }),
+                true,
+            ),
+            (
+                7,
+                "job_start",
+                json!({ "command": "cat", "interactive": true }),
+                true,
+            ),
+            (
+                8,
+                "agyrs_agyrs_job_start",
+                json!({ "command": "cat", "interactive": true }),
+                true,
+            ),
+            (
+                9,
+                "job_start",
+                json!({ "command": "cat", "interactive": false }),
+                false,
+            ),
+            (10, "job_start", json!({ "command": "cat" }), false),
+            (11, "batch_search", json!({}), false),
+            (12, "read_slices", json!({}), false),
         ] {
             let req = json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "method": "tools/call",
-                "params": { "name": tool_name, "arguments": {} }
+                "params": { "name": tool_name, "arguments": arguments }
             })
             .to_string();
             let plan = inspect_host_frame(req.as_bytes(), false, &mut bootstrap, &mut outbound, 1)

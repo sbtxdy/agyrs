@@ -1,4 +1,4 @@
-//! MCP session composition, seven-tool dispatch (filtered by [`ToolFilter`]),
+//! MCP session composition, tool dispatch (filtered by [`ToolFilter`]),
 //! diagnostic workspace resolution, and coordinated shutdown.
 
 use crate::exec::Heartbeat;
@@ -10,20 +10,22 @@ use crate::mcp::responses::{
 };
 use crate::mcp::schemas::{
     ParsedJobKill, parse_exec_args, parse_exec_batch_args, parse_job_kill_args,
-    parse_job_list_args, parse_job_start_args, parse_job_wait_args, parse_log_read_args,
-    tool_definitions_for,
+    parse_job_list_args, parse_job_start_args, parse_job_wait_args, parse_job_write_args,
+    parse_log_read_args, tool_definitions_for,
 };
 use crate::mcp::workspace::{McpWorkspaceResolver, RootsFetcher};
 use crate::session::{
     BatchRequest, BuildOutputCompactor, ExecuteRequest, ExecutionService, ExecutionServiceConfig,
 };
+use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{
-    ROOTS_CACHE_TTL_MS, ROOTS_LIST_CHANGED_CACHE_TTL_MS, ROOTS_TIMEOUT_MS,
+    DEFAULT_JOB_WAIT_MS, MAX_STDIN_BYTES, ROOTS_CACHE_TTL_MS, ROOTS_LIST_CHANGED_CACHE_TTL_MS,
+    ROOTS_TIMEOUT_MS,
 };
 use crate::shared::settings::use_compact;
 use crate::shared::tools::{ReachableExits, ToolFilter};
 use agyrs_core::limits::HostProfile;
-use agyrs_core::mcp_proto::{McpHandler, PeerHandle, RequestContext};
+use agyrs_core::mcp_proto::{CallQueue, CallTurn, McpHandler, PeerHandle, RequestContext};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::PathBuf;
@@ -76,6 +78,7 @@ pub struct McpSession {
     workspace: McpWorkspaceResolver,
     execution: Arc<ExecutionService>,
     close_once: OnceCell<()>,
+    writes: CallQueue,
 }
 
 impl McpSession {
@@ -123,6 +126,7 @@ impl McpSession {
             workspace,
             execution,
             close_once: OnceCell::new(),
+            writes: CallQueue::new(64, 8 * MAX_STDIN_BYTES),
         })
     }
 
@@ -177,7 +181,14 @@ impl McpSession {
             }
             "job_start" => {
                 let req = parse_job_start_args(arguments)?;
+                if req.interactive && !self.tool_filter.is_enabled("job_write") {
+                    return Err("interactive requires job_write in the enabled tools.".into());
+                }
                 self.run_exec(ExecCall::Single(req), ctx).await
+            }
+            "exec_batch" if !arguments["result_cursor"].is_null() => {
+                let token = super::schemas::parse_batch_page_args(arguments)?;
+                Ok(self.action_result(self.execution.read_batch_page(&token)?))
             }
             "exec_batch" => {
                 let req = parse_exec_batch_args(arguments)?;
@@ -211,17 +222,46 @@ impl McpSession {
                 let payload = self.execution.list_jobs(&req, self.screen_budget());
                 Ok(tool_ok_json(payload, self.host_profile()))
             }
+            "job_write" => {
+                let mut req = parse_job_write_args(arguments)?;
+                let limit = req.timeout_ms.unwrap_or(DEFAULT_JOB_WAIT_MS);
+                let deadline = ctx.entered_at + Duration::from_millis(limit);
+                let admitted = match &ctx.turn {
+                    Some(CallTurn::Full) => {
+                        return Ok(self.action_result(json!({
+                            "job_id": req.job_id, "bytes_written": 0,
+                            "error_code": ErrorCode::JobWriteQueueFull,
+                            "hint": "Too many pending writes. Wait for earlier receipts."
+                        })));
+                    }
+                    Some(CallTurn::Reserved(ticket)) => {
+                        tokio::select! {
+                            biased;
+                            () = ctx.cancel.cancelled() => false,
+                            () = tokio::time::sleep_until(deadline.into()) => false,
+                            () = ticket.wait() => true,
+                        }
+                    }
+                    None => true,
+                };
+                // Charge queue time to this write. Expired and cancelled calls
+                // use the same zero-byte receipt path as a blocked pipe.
+                req.timeout_ms = Some(if admitted {
+                    limit.saturating_sub(ctx.entered_at.elapsed().as_millis() as u64)
+                } else {
+                    0
+                });
+                let payload = self.execution.write_job(&req, ctx.cancel).await;
+                drop(ctx.turn);
+                Ok(self.action_result(payload))
+            }
             "job_kill" => {
                 let parsed = parse_job_kill_args(arguments, !use_compact(None))?;
                 let payload = match parsed {
                     ParsedJobKill::Single(req) => self.execution.stop_job(&req).await,
                     ParsedJobKill::Batch(req) => self.execution.stop_jobs(&req).await,
                 };
-                if is_tool_level_error_payload(&payload) {
-                    Ok(tool_error_json(payload, None))
-                } else {
-                    Ok(tool_ok_json(payload, self.host_profile()))
-                }
+                Ok(self.action_result(payload))
             }
             other => Ok(tool_not_found(other)),
         }
@@ -253,10 +293,14 @@ impl McpSession {
             }
         };
         drop(hb);
+        Ok(self.action_result(payload))
+    }
+
+    fn action_result(&self, payload: Value) -> Value {
         if is_tool_level_error_payload(&payload) {
-            Ok(tool_error_json(payload, None))
+            tool_error_json(payload, None)
         } else {
-            Ok(tool_ok_json(payload, self.host_profile()))
+            tool_ok_json(payload, self.host_profile())
         }
     }
 
@@ -333,6 +377,23 @@ impl McpSession {
 }
 
 impl McpHandler for McpSession {
+    fn reserve_tool_call(&self, name: &str, args: &Value) -> Option<CallTurn> {
+        if name != "job_write" || !self.tool_filter.is_enabled(name) {
+            return None;
+        }
+        let key = args.get("job_id")?.as_str()?;
+        let bytes = args
+            .get("stdin")
+            .and_then(Value::as_str)
+            .map_or(0, str::len);
+        // Oversized arguments are rejected during parsing and never written.
+        (key.len() <= 128 && bytes <= MAX_STDIN_BYTES).then(|| self.writes.reserve(key, bytes))
+    }
+
+    fn report_cancelled_tool(&self, name: &str, args: &Value) -> bool {
+        name == "job_write" || (name == "job_start" && args["interactive"] == true)
+    }
+
     fn on_client_info(&self, name: &str) {
         self.execution.on_client_info(name);
     }

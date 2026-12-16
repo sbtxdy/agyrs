@@ -2,6 +2,7 @@
 //! timeout timers, Job Object tree stopping, and temp-script cleanup.
 
 mod iocp;
+mod stdin;
 mod stop;
 
 use crate::exec::failure_hint::FailureHintSettings;
@@ -16,15 +17,11 @@ use jiff::Timestamp;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::fs::File;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, watch};
-
-const STDIN_WRITE_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Cause of an explicit or automatic process-tree termination.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -145,6 +142,7 @@ pub struct ProcessHandle {
     started_at: Timestamp,
     started_instant: Instant,
     job: Option<CommandJob>,
+    interactive_stdin: Option<stdin::InteractiveStdin>,
     pipe_guards: Mutex<Vec<PipeRegistration>>,
     job_watch: Mutex<Option<JobWatchRegistration>>,
     job_active_zero: AtomicBool,
@@ -191,12 +189,13 @@ impl Drop for ProcessHandle {
 impl ProcessHandle {
     #[cfg(test)]
     pub(crate) fn from_spawned(args: ProcessHandleArgs) -> std::io::Result<Arc<Self>> {
-        Self::from_spawned_with_hints(args, FailureHintSettings::default())
+        Self::from_spawned_with_hints(args, FailureHintSettings::default(), false)
     }
 
     pub(super) fn from_spawned_with_hints(
         args: ProcessHandleArgs,
         failure_hints: FailureHintSettings,
+        interactive: bool,
     ) -> std::io::Result<Arc<Self>> {
         let ProcessHandleArgs {
             mut spawned,
@@ -243,8 +242,16 @@ impl ProcessHandle {
         let (kill_fail_tx, kill_fail_rx) = watch::channel(0u64);
         let (stop_in_flight_tx, stop_in_flight_rx) = watch::channel(false);
 
+        // Route setup failures through abort_child just like failed stdout
+        // registration. No process may survive a failed interactive launch.
+        let stdin_setup = interactive.then(|| spawned.set_stdin_nonblocking());
         let handle = Arc::new(Self {
             pid: spawned.pid,
+            interactive_stdin: if interactive {
+                spawned.stdin.take().map(stdin::InteractiveStdin::new)
+            } else {
+                None
+            },
             runtime,
             failure_hints,
             cwd,
@@ -302,12 +309,15 @@ impl ProcessHandle {
 
         let rt = tokio::runtime::Handle::try_current().ok();
 
-        // 1. Async stdin delivery thread (always closes pipe after writing; swallows BrokenPipe).
+        // 1. Only ordinary executions use the one-shot writer thread.
+        if let Some(result) = stdin_setup {
+            result.map_err(&abort_child)?;
+        }
         if let Some(stdin_file) = spawned.stdin.take() {
             let payload = stdin_bytes.unwrap_or_default();
             std::thread::Builder::new()
                 .name(format!("agyrs-stdin-{}", handle.pid))
-                .spawn(move || write_stdin_and_close(stdin_file, payload))
+                .spawn(move || stdin::write_stdin_and_close(stdin_file, payload))
                 .map_err(&abort_child)?;
         }
 
@@ -479,6 +489,7 @@ impl ProcessHandle {
                     && st.lifecycle != LifecycleState::Settled
                     && !st.direct_exited;
                 if eligible {
+                    handle.seal_interactive_stdin();
                     st.kill_queued += 1;
                     st.kill_pending = true;
                     st.kill_failed = false;
@@ -618,6 +629,7 @@ impl ProcessHandle {
                 st.lifecycle = LifecycleState::Draining;
             }
         }
+        self.close_interactive_stdin();
         // Wait until an in-flight graceful stop releases before cutting off stream drain.
         let mut in_flight_rx = self.stop_in_flight_rx.clone();
         if *in_flight_rx.borrow() {
@@ -638,6 +650,7 @@ impl ProcessHandle {
     }
 
     fn finalize_settlement(&self, observed_code: Option<i32>) {
+        self.close_interactive_stdin();
         // Detach IOCP pipe/job watches without terminating `CommandJob` or background grandchildren,
         // then flush and seal output channels before publishing the terminal snapshot.
         self.release_iocp_registrations();
@@ -678,22 +691,6 @@ impl ProcessHandle {
 
         let _ = self.done_tx.send(Some(snapshot));
     }
-}
-
-fn write_stdin_and_close(mut file: File, bytes: Vec<u8>) {
-    let mut offset = 0usize;
-    while offset < bytes.len() {
-        let end = (offset + STDIN_WRITE_CHUNK_BYTES).min(bytes.len());
-        match file.write(&bytes[offset..end]) {
-            Ok(0) => break,
-            Ok(n) => offset += n,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-            // Child may exit early (e.g. syntax error or `head -n 1`) -> swallow BrokenPipe cleanly.
-            Err(_) => break,
-        }
-    }
-    let _ = file.flush();
-    drop(file);
 }
 
 #[cfg(test)]

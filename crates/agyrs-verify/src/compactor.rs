@@ -1,5 +1,7 @@
 //! Failure-line candidate compaction and budget-convergent command output rendering.
 
+mod cargo;
+
 use crate::line_budget::{
     clamp_head, clip_tail, collect_narrow_tail, decimal_digits, fits, fold_oversized_line, gap_sep,
     omitted_marker_len, pack_tail, render_indices, render_indices_with, rendered_indices_bytes,
@@ -548,6 +550,10 @@ fn pack_diagnostic_headers(
         }
     }
     essential_anchors.insert(lines.len() - 1);
+    let budget = (max_chars, max_bytes);
+    if let Some(text) = cargo::pack_tight(lines, &slots, &essential_anchors, budget) {
+        return Some(text);
+    }
 
     // Progressive packing: (0, full gaps) full core + diffs, (1, full gaps) drop outside Error
     // noise & demote hints, (1, compact gaps) preserve every block's primary + diffs before
@@ -606,7 +612,7 @@ fn pack_diagnostic_headers(
         end,
         &essential_anchors,
         &trailing_root,
-        (max_chars, max_bytes),
+        budget,
     )
 }
 

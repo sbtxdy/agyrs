@@ -211,6 +211,37 @@ fn utf8_beta_fallback_is_per_stream_and_respects_user_and_system_code_pages() {
 }
 
 #[test]
+fn decoding_reports_only_actual_substitutions_across_bom_and_mixed_lines() {
+    for (raw, encoding, fallback, loss) in [
+        (&b"X\xffY"[..], StreamEncoding::Auto, UTF_8, true),
+        ("X\u{fffd}Y".as_bytes(), StreamEncoding::Auto, UTF_8, false),
+        (b"A\0B", StreamEncoding::Utf16Le, GB18030, true),
+        (b"\xff\xfe\xfd\xff", StreamEncoding::Auto, UTF_8, false),
+        (b"\xfe\xff\xd8\0", StreamEncoding::Auto, UTF_8, true),
+        (b"\x81", StreamEncoding::Gb18030, UTF_8, true),
+        (
+            b"\xe4\xb8\xad\n\xd6\xd0\n",
+            StreamEncoding::Auto,
+            GB18030,
+            false,
+        ),
+        (
+            b"\xe4\xb8\xad\n\xd6\xd0\n\x81",
+            StreamEncoding::Auto,
+            GB18030,
+            true,
+        ),
+    ] {
+        let (text, had_errors) = decode_bytes_with_loss(raw, encoding, true, fallback);
+        assert_eq!(had_errors, loss, "{raw:?}: {text:?}");
+        assert_eq!(
+            text,
+            decode_bytes_with_fallback(raw, encoding, true, fallback)
+        );
+    }
+}
+
+#[test]
 fn decodes_utf8_bom_only_at_stream_start() {
     let with_bom = b"\xEF\xBB\xBFhello";
     assert_eq!(

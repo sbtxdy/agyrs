@@ -18,7 +18,7 @@ fn parse_git_timeout_ms(raw: &str) -> Result<u64, String> {
 }
 
 #[derive(Debug, Parser)]
-struct SnapshotCliArgs {
+pub(super) struct SnapshotCliArgs {
     #[arg(long, allow_hyphen_values = true)]
     cwd: Option<String>,
     #[arg(long, value_parser = parse_snapshot_max_bytes)]

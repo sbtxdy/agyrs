@@ -1,0 +1,145 @@
+//! Page an exceptionally crowded batch when even the receipts exceed the
+//! negotiated screen. Reading a cursor has no path to command scheduling.
+
+use super::{ExecutionService, can_read_logs, resume};
+use crate::shared::error_code::all_batch_items_rejected;
+use crate::shared::present::compact_wire_len;
+use agyrs_core::continuation;
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use uuid::Uuid;
+
+const SUMMARY_KEYS: [&str; 4] = [
+    "failure_summary",
+    "handoff_summary",
+    "not_started_summary",
+    "success_log_summary",
+];
+
+type CachedPages = Vec<(String, Value)>;
+
+// At most 8 batches of 16 receipts, never another copy of the raw logs.
+#[derive(Default)]
+pub(in crate::session) struct BatchPages(Mutex<VecDeque<CachedPages>>);
+
+fn page(src: &Value, indexes: &[usize], next: &str, remaining: usize) -> Value {
+    let mut page = if remaining == 0 {
+        continuation::end(true)
+    } else {
+        continuation::page(
+            "exec_batch",
+            json!({"result_cursor": next}),
+            remaining as u64,
+        )
+    };
+    for key in [
+        "ok",
+        "all_rejected",
+        "total",
+        "succeeded",
+        "failed",
+        "not_started",
+        "handed_off",
+        "duration_ms",
+        "resume_id",
+    ] {
+        if let Some(value) = src.get(key) {
+            page[key] = value.clone();
+        }
+    }
+    page["results"] = Value::Array(
+        indexes
+            .iter()
+            .map(|&idx| src["results"][idx].clone())
+            .collect(),
+    );
+    for key in SUMMARY_KEYS {
+        if let Some(rows) = src[key].as_array() {
+            let selected: Vec<_> = rows
+                .iter()
+                .filter(|row| {
+                    row["index"]
+                        .as_u64()
+                        .is_some_and(|idx| indexes.contains(&(idx as usize)))
+                })
+                .cloned()
+                .collect();
+            if !selected.is_empty() {
+                page[key] = Value::Array(selected);
+            }
+        }
+    }
+    page
+}
+
+impl BatchPages {
+    pub(super) fn first(&self, mut src: Value, budget: usize) -> Value {
+        if compact_wire_len(&src, false) <= budget {
+            return src;
+        }
+        let Some(rows) = src["results"].as_array().filter(|rows| !rows.is_empty()) else {
+            return src;
+        };
+        // Keep the original indexes. Bring failures and priority requests to
+        // the first page before successes that did not request a reservation.
+        let mut order: Vec<_> = (0..rows.len()).collect();
+        order.sort_by_key(|&i| {
+            let failed = src["failure_summary"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|row| row["index"] == i));
+            (!failed, rows[i].get("reserve_shortfall_bytes").is_none())
+        });
+        if all_batch_items_rejected(rows) {
+            src["all_rejected"] = json!(true);
+        }
+        let mut start = 0;
+        let mut pages = Vec::new();
+        let mut key = String::new();
+        while start < order.len() {
+            let next = Uuid::new_v4().simple().to_string();
+            let mut end = start + 1;
+            let mut current = page(&src, &order[start..end], &next, order.len() - end);
+            while end < order.len() {
+                let trial = page(&src, &order[start..=end], &next, order.len() - end - 1);
+                if compact_wire_len(&trial, false) > budget {
+                    break;
+                }
+                current = trial;
+                end += 1;
+            }
+            pages.push((key, current));
+            // Only the initial receipt offers to resume execution.
+            src.as_object_mut().expect("batch").remove("resume_id");
+            key = next;
+            start = end;
+        }
+        let (_, first) = pages.remove(0);
+        if !pages.is_empty() {
+            let mut cache = self.0.lock();
+            cache.push_back(pages);
+            if cache.len() > 8 {
+                cache.pop_front();
+            }
+        }
+        first
+    }
+}
+
+impl ExecutionService {
+    pub(crate) fn read_batch_page(&self, token: &str) -> Result<Value, String> {
+        let mut page = self
+            .batch_pages
+            .0
+            .lock()
+            .iter()
+            .flatten()
+            .find(|(key, _)| key == token)
+            .map(|(_, value)| value.clone())
+            .ok_or(
+                "Unknown or expired result_cursor. Use the original connection. No commands ran.",
+            )?;
+        resume::check_log_ids(&mut page, self, can_read_logs(self));
+        Ok(page)
+    }
+}

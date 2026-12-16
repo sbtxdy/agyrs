@@ -8,6 +8,7 @@ use crate::session_helpers::{
     sync_hook_policy_for_roots, validate_session_fallback,
 };
 use agyrs_core::limits::HostKind;
+use agyrs_core::mcp_proto::CallTurn;
 use agyrs_core::paths::should_request_roots_for_args;
 use agyrs_mcp::ipc::server::IpcServerOptions;
 use agyrs_mcp::protocol::{
@@ -192,10 +193,20 @@ impl UnifiedSession {
 }
 
 impl McpHandler for UnifiedSession {
-    fn report_cancelled_tool(&self, name: &str) -> bool {
+    fn reserve_tool_call(&self, name: &str, args: &Value) -> Option<CallTurn> {
+        let entry = self.registry.find(name)?;
+        match entry.engine {
+            Engine::Shell => self.shell.reserve_tool_call(entry.name, args),
+            Engine::Code(_) => None,
+        }
+    }
+    fn report_cancelled_tool(&self, name: &str, args: &Value) -> bool {
         self.registry
             .find(name)
-            .is_some_and(|entry| matches!(entry.engine, Engine::Code(spec) if !spec.read_only))
+            .is_some_and(|entry| match entry.engine {
+                Engine::Code(spec) => !spec.read_only,
+                Engine::Shell => self.shell.report_cancelled_tool(entry.name, args),
+            })
     }
     fn server_name(&self) -> &'static str {
         "agyrs"

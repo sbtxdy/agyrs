@@ -58,6 +58,7 @@ fn test_session_with_options(
         peer,
         modern_2026: true,
         entered_at: Instant::now(),
+        turn: None,
     };
     (session, ctx)
 }
@@ -101,6 +102,7 @@ async fn session_edit_call_rejects_configured_read_only_path() {
         peer,
         modern_2026: true,
         entered_at: Instant::now(),
+        turn: None,
     };
 
     let result = session
@@ -379,6 +381,7 @@ async fn rename_symbol_only_session_omits_read_only_and_exposes_edit_shell_guide
         peer,
         modern_2026: true,
         entered_at: Instant::now(),
+        turn: None,
     };
     let instr = session.instructions().expect("rename_symbol instructions");
     assert!(
@@ -1391,6 +1394,7 @@ async fn shared_worker_multi_root_guard_allows_single_blocks_ambiguous_and_permi
         peer,
         modern_2026: true,
         entered_at: Instant::now(),
+        turn: None,
     };
 
     // 1. Single root pins session default without ambiguity; drain_status emits [].

@@ -6,6 +6,9 @@ mod doctor_cmd;
 mod doctor_performance;
 mod exec_args;
 mod exec_cmd;
+#[cfg(test)]
+#[path = "readme_tests.rs"]
+mod readme_tests;
 mod schema_cmd;
 
 use crate::session::BuildOutputCompactor;
@@ -61,7 +64,7 @@ enum CliCommand {
     #[command(name = "port-listeners", alias = "port_listeners")]
     PortListeners(PortListenersArgs),
 
-    /// List Windows processes holding open handles on an absolute file path (alias: file_locks)
+    /// Find processes using a file or files in a directory by absolute path (alias: file_locks)
     #[command(name = "file-locks", alias = "file_locks")]
     FileLocks(FileLocksArgs),
 
@@ -209,6 +212,18 @@ mod tests {
 
     async fn run_cli(args: Vec<String>) -> i32 {
         run_cli_as_with_compactor(PACKAGE_NAME, args, None).await
+    }
+
+    #[test]
+    fn help_includes_batch_programs_and_directory_lock_checks() {
+        for (command, expected) in [
+            ("exec", ".exe, .cmd or .bat"),
+            ("file-locks", "files in a directory"),
+        ] {
+            let help = parse(&[command, "--help"]).unwrap_err();
+            assert_eq!(help.kind(), ErrorKind::DisplayHelp);
+            assert!(help.to_string().contains(expected), "{help}");
+        }
     }
 
     #[test]

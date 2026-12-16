@@ -40,7 +40,7 @@ impl RefsFlags {
 }
 
 #[derive(Debug, Parser)]
-struct RefsCliArgs {
+pub(super) struct RefsCliArgs {
     #[command(flatten)]
     def_file: DefFileArg,
     #[command(flatten)]

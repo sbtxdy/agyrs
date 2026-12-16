@@ -5,6 +5,7 @@ pub(crate) mod codex;
 mod git_drift;
 mod payload;
 mod policy;
+mod read_preview;
 mod reads;
 mod warm;
 pub use policy::publish_hook_policy;
@@ -851,8 +852,13 @@ pub(crate) async fn run_hook_pre_tool_cli() -> String {
     run_hook_pre_tool_sync(&raw, None)
 }
 
-pub(crate) async fn run_hook_post_tool_cli() -> String {
+pub(crate) async fn run_hook_post_tool_cli(
+    preview_lines: Option<std::num::NonZeroUsize>,
+) -> String {
     let raw = read_hook_stdin(Duration::from_millis(500), HOOK_TOOL_STDIN_CAP).await;
+    if let Some(lines) = preview_lines {
+        return read_preview::post_tool(&raw, lines.get());
+    }
     run_hook_post_tool_with(&raw, None, None).await
 }
 

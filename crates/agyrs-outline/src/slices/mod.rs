@@ -364,19 +364,22 @@ fn read_group(
     } else {
         None
     };
-    let file = (!finished.windows.is_empty()).then_some(FileResult {
-        source,
-        display: group.display.clone(),
-        encoded_source: requested.map(|(_, label)| {
-            (
-                to_posix_path(&strip_windows_verbatim(path.clone()).to_string_lossy()),
-                label.clone(),
-            )
-        }),
-        rev: finished.rev,
-        lines: finished.lines,
-        windows: finished.windows,
-    });
+    // A shortened file can invalidate every pending line. Keep its revision so
+    // the replay reports drift before a misleading out-of-range diagnostic.
+    let file =
+        (!finished.windows.is_empty() || group.expected_rev.is_some()).then_some(FileResult {
+            source,
+            display: group.display.clone(),
+            encoded_source: requested.map(|(_, label)| {
+                (
+                    to_posix_path(&strip_windows_verbatim(path.clone()).to_string_lossy()),
+                    label.clone(),
+                )
+            }),
+            rev: finished.rev,
+            lines: finished.lines,
+            windows: finished.windows,
+        });
     GroupOutcome {
         file,
         skeleton,
@@ -480,7 +483,11 @@ fn execute(
         }
         group.items.push((index, slice.selector.clone()));
     }
-    let window_byte_cap = if cfg.spill_enabled {
+    // A streamed file has no history snapshot for declaration lookup. Retain
+    // at most one extra 64 KiB prefix in preview mode, never a full spill.
+    let window_byte_cap = if request.preview_lines.is_some() {
+        cfg.inline_max_bytes.max(crate::ReadPreview::PREFIX_BYTES)
+    } else if cfg.spill_enabled {
         cfg.spill_max_chars
             .saturating_mul(4)
             .clamp(cfg.inline_max_bytes, MAX_COLLECT_SPILL_BYTES)
@@ -575,7 +582,17 @@ fn execute(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let renderer = render::Renderer::new(&files, &skeletons, &errors, &input_indices, scope);
-    let render_inline = |chars, bytes| renderer.render(chars, bytes, request.skeleton_fallback);
+    let preview = request.preview_lines.and_then(|limit| {
+        let (file, path) = files.first().zip(paths.first())?;
+        Some(match file.source.as_deref() {
+            Some(source) => crate::ReadPreview::new(limit, path, source, file.lines),
+            None => crate::ReadPreview::from_rows(limit, path, &file.windows.first()?.rows),
+        })
+    });
+    let render_inline = |chars, bytes| match preview.as_ref() {
+        Some(preview) => renderer.preview(chars, bytes, preview),
+        None => renderer.render(chars, bytes, request.skeleton_fallback),
+    };
     let mut page = render_inline(max_chars, ceiling);
     if ceiling < hard_limit {
         let room =
@@ -594,6 +611,7 @@ fn execute(
     // A validated line-range replay still offers its complete remaining rows.
     // Avoid spilling a new copy of a long line on every character continuation.
     if cfg.spill_enabled
+        && preview.is_none()
         && !replaying_errors
         && request.slices.iter().all(|slice| slice.start_char == 0)
         && page.partial()

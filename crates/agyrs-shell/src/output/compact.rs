@@ -451,6 +451,15 @@ pub fn compact_channels_to_budget(
     args: &CompactChannelsArgs<'_>,
     measure_wire_len: impl FnMut(&str) -> usize,
 ) -> Option<String> {
+    compact_channels_to_budget_if(args, |_, _| true, measure_wire_len)
+}
+
+/// Inspect decoded streams once before any rendering, even if the budget requires refitting.
+pub(crate) fn compact_channels_to_budget_if(
+    args: &CompactChannelsArgs<'_>,
+    accept: impl FnOnce(&str, &str) -> bool,
+    measure_wire_len: impl FnMut(&str) -> usize,
+) -> Option<String> {
     let (stdout_raw, stderr_raw) = capture_stream_pair(
         args.stdout,
         args.stderr,
@@ -459,6 +468,9 @@ pub fn compact_channels_to_budget(
         args.encoding,
         false,
     );
+    if !accept(&stdout_raw.text, &stderr_raw.text) {
+        return None;
+    }
     let coverage = coverage_note(&stdout_raw, &stderr_raw);
     fit_summary_to_screen_budget(
         args.screen_budget,

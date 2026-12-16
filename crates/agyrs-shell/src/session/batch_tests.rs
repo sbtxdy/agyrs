@@ -79,6 +79,25 @@ fn prepare_batch_validates_bounds_and_tags_item_index() {
 }
 
 #[test]
+fn batch_reservation_bounds_are_checked_before_dispatch() {
+    for reserve in [0, 1, OUTPUT_CAP_BYTES, OUTPUT_CAP_BYTES + 1] {
+        let req: BatchRequest = serde_json::from_value(json!({
+            "commands": [{"command":"echo first"}, {"command":"echo second", "reserve_output_bytes":reserve}]
+        })).unwrap();
+        assert_eq!(req.commands[1].reserve_output_bytes, Some(reserve));
+        if (1..=OUTPUT_CAP_BYTES).contains(&reserve) {
+            assert!(prepare_batch_items(&req).is_ok());
+        } else {
+            let err = prepare_batch_items(&req).unwrap_err();
+            assert!(
+                err.starts_with("commands[1]: reserve_output_bytes"),
+                "{err}"
+            );
+        }
+    }
+}
+
+#[test]
 fn item_options_override_fields_and_validate_the_combination_before_launch() {
     let make_request = |item_options| {
         serde_json::from_value::<BatchRequest>(serde_json::json!({
@@ -269,6 +288,7 @@ fn compact_batch_preserves_short_success_and_failure_before_large_successes() {
             &reg,
             omit,
             COMPACT_SCREEN_BYTES,
+            &[],
         );
         assert!(compact_wire_len(&fitted, false) <= COMPACT_SCREEN_BYTES);
         let items = &fitted["results"];
@@ -331,6 +351,7 @@ async fn exec_batch_fits_multiple_handoffs_within_compact_screen_budget() {
         &reg,
         false,
         DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES,
+        &[],
     );
     let wire = serde_json::to_string(&fitted).expect("fitted batch must serialize to valid JSON");
     assert!(
@@ -682,7 +703,7 @@ async fn compact_batch_with_deferred_logs_preserves_medium_success_head_and_tail
             results,
         };
         let fitted =
-            fit_batch_to_compact_screen(&mut outcome, &deferred_entries, &reg, false, budget);
+            fit_batch_to_compact_screen(&mut outcome, &deferred_entries, &reg, false, budget, &[]);
         let wire_len = compact_wire_len(&fitted, false);
         assert!(
             wire_len <= budget,
@@ -710,6 +731,216 @@ async fn compact_batch_with_deferred_logs_preserves_medium_success_head_and_tail
             assert_eq!(item["truncated"], json!(true));
         }
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn single_item_refit_recomputes_stale_omitted_navigation() {
+    use crate::env::system_tool;
+    use crate::exec::{ProcessHandle, ProcessHandleArgs};
+    use crate::jobs::{AuditTarget, JobRegistry, RegistryLimits};
+    use crate::session::admission::AdmittedLaunch;
+    use crate::session::foreground::ForegroundRunOpts;
+    use crate::session::foreground_result::{CompletedResultContext, assemble_completed_result};
+    use crate::shared::present::compact_wire_len;
+    use crate::shared::tools::ReachableExits;
+    use crate::win32::{SpawnSpec, spawn_process};
+
+    let dir = std::env::temp_dir().join(format!("agyrs-single-refit-nav-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let mut diff_body = String::new();
+    for file_idx in 0..10 {
+        diff_body.push_str(&format!(
+            "diff --git a/src/mod_{file_idx}.rs b/src/mod_{file_idx}.rs\r\n\
+             --- a/src/mod_{file_idx}.rs\r\n\
+             +++ b/src/mod_{file_idx}.rs\r\n\
+             @@ -1,3 +1,6 @@\r\n"
+        ));
+        for line_idx in 0..14 {
+            diff_body.push_str(&format!(
+                "+pub fn file_{file_idx}_item_{line_idx}() -> usize {{ {line_idx} }}\r\n"
+            ));
+        }
+    }
+    let fname = "large.diff".to_string();
+    std::fs::write(dir.join(&fname), &diff_body).expect("write diff fixture");
+
+    let spawned = spawn_process(&SpawnSpec {
+        executable: system_tool(&["cmd.exe"]),
+        args: vec![
+            "/d".to_string(),
+            "/c".to_string(),
+            "type".to_string(),
+            fname,
+        ],
+        cwd: dir.clone(),
+        env: Vec::new(),
+        has_stdin: false,
+        merge_stderr: false,
+        use_job: true,
+    })
+    .expect("spawn cmd type");
+    let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
+        spawned,
+        runtime: Runtime::Bash,
+        cwd: dir.clone(),
+        merge_stderr: false,
+        stdout_encoding: StreamEncoding::Auto,
+        stderr_encoding: StreamEncoding::Auto,
+        strip_ansi: true,
+        spill_dir: None,
+        stdout_tap: None,
+        stderr_tap: None,
+        stdin_bytes: None,
+        temp_script: None,
+    })
+    .expect("ProcessHandle::from_spawned");
+    let snap = handle.wait_settled().await;
+    assert_eq!(snap.exit_code, 0);
+
+    let budget = COMPACT_SCREEN_BYTES;
+    let reg = JobRegistry::with_limits(RegistryLimits {
+        audit_target: AuditTarget::Disabled,
+        ..RegistryLimits::default()
+    });
+    let fg_opts = ForegroundRunOpts {
+        compact_screen_budget: Some(budget),
+        defer_screen_log: true,
+        reachable_exits: ReachableExits::all_mcp(),
+        ..ForegroundRunOpts::default()
+    };
+    let admitted = AdmittedLaunch {
+        runtime: Runtime::Bash,
+        native_target: None,
+        executable: system_tool(&["cmd.exe"]),
+        cwd: dir.clone(),
+        cwd_display: dir.to_string_lossy().into_owned(),
+        cwd_verified: true,
+        env: Vec::new(),
+        failure_hints: Default::default(),
+        known_python_dir: None,
+        warnings: Vec::new(),
+        audit_id: "aud-single-refit-nav".to_string(),
+        requested_timeout_ms: 5_000,
+        explicit_timeout: true,
+        foreground_budget_ms: 5_000,
+        call_start: Instant::now(),
+        batch_deadline: None,
+    };
+    let req = ExecuteRequest::default();
+    let assembly = assemble_completed_result(
+        &handle,
+        &snap,
+        &CompletedResultContext {
+            admitted: &admitted,
+            req: &req,
+            fg_opts: &fg_opts,
+            queued_ms: 0,
+            registry: &reg,
+            shutdown_cancelled: false,
+            allow_screen_retention: true,
+            compactor: None,
+            verify_record: None,
+        },
+    );
+    let deferred = assembly
+        .deferred_log
+        .expect("large output must produce DeferredScreenLog");
+    assert!(
+        deferred
+            .refit_context()
+            .is_some_and(|ctx| ctx.was_fitted_for_screen),
+        "single item must start pre-fitted for screen"
+    );
+    let initial_omitted = assembly.payload["omitted"]
+        .as_str()
+        .expect("initial single item should attach omitted navigation")
+        .to_string();
+    let initial_head_len = assembly.payload["stdout"]
+        .as_str()
+        .unwrap_or_default()
+        .len();
+
+    let sibling = tag_result(
+        BatchItemIdentity {
+            index: 1,
+            id: None,
+            name: Some("sibling"),
+        },
+        json!({
+            "exit_code": 0,
+            "stdout": "S".repeat(1_200),
+            "duration_ms": 2,
+        }),
+    );
+    let mut outcome = BatchOutcome {
+        ok: true,
+        total: 2,
+        succeeded: 2,
+        failed: 0,
+        handed_off: 0,
+        not_started: 0,
+        duration_ms: 12,
+        handoff_summary: Vec::new(),
+        not_started_summary: Vec::new(),
+        failure_summary: Vec::new(),
+        success_log_summary: Vec::new(),
+        results: vec![
+            tag_result(
+                BatchItemIdentity {
+                    index: 0,
+                    id: None,
+                    name: Some("diff"),
+                },
+                assembly.payload,
+            ),
+            sibling,
+        ],
+    };
+    let deferred_entries = vec![(0, deferred)];
+    let fitted =
+        fit_batch_to_compact_screen(&mut outcome, &deferred_entries, &reg, false, budget, &[]);
+    let wire_len = compact_wire_len(&fitted, false);
+    assert!(
+        wire_len <= budget,
+        "single-item refit exceeded budget {budget}: got {wire_len}"
+    );
+    let item0 = &fitted["results"][0];
+    let refitted_head = item0["stdout"].as_str().unwrap_or_default();
+    assert!(
+        refitted_head.len() < initial_head_len,
+        "expected try_single_item_refit to shrink head preview"
+    );
+    let refitted_omitted = item0["omitted"]
+        .as_str()
+        .expect("refitted single item should recompute omitted navigation");
+    assert_ne!(
+        refitted_omitted, initial_omitted,
+        "refitted omitted navigation must not keep stale pre-refit ranges"
+    );
+    // Any mod file whose header disappeared from the shrunk head/tail must now be indexed in
+    // `omitted` (or omitted only after `navigation` switches to a `partial` budget summary).
+    let refitted_tail = item0["stdout_tail"].as_str().unwrap_or_default();
+    let mut newly_indexed = 0usize;
+    for file_idx in 0..10 {
+        let marker = format!("src/mod_{file_idx}.rs");
+        if !refitted_head.contains(&marker) && !refitted_tail.contains(&marker) {
+            if refitted_omitted.contains(&marker) {
+                newly_indexed += 1;
+            } else {
+                assert!(
+                    refitted_omitted.starts_with("partial "),
+                    "newly omitted file {marker} missing from non-partial refitted navigation: {refitted_omitted}"
+                );
+            }
+        }
+    }
+    assert!(
+        newly_indexed >= 2,
+        "expected refitted navigation to index omitted diff files: {refitted_omitted}"
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }

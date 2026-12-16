@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 use std::path::PathBuf;
 
 #[derive(Debug, Parser)]
-struct OutlineCliArgs {
+pub(super) struct OutlineCliArgs {
     #[arg(short = 'f', long, allow_hyphen_values = true)]
     filter: Option<String>,
     #[arg(short = 's', long = "symbol", alias = "symbols")]

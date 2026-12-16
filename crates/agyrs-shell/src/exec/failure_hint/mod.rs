@@ -38,6 +38,7 @@ pub struct SpawnFailureDescription {
 pub(crate) struct FailureHintSettings {
     host: HostKind,
     scrubbed_env_count: usize,
+    native_search: bool,
     pub(crate) lookup_file_locks: bool,
 }
 
@@ -46,6 +47,7 @@ impl Default for FailureHintSettings {
         Self {
             host: HostKind::Generic,
             scrubbed_env_count: 0,
+            native_search: false,
             lookup_file_locks: true,
         }
     }
@@ -60,6 +62,13 @@ impl FailureHintSettings {
         }
     }
 
+    /// Native argv is unavailable after handoff. Keep only the classification.
+    pub(crate) fn set_native_search(&mut self, executable: &Path, args: &[String]) {
+        self.native_search = executable
+            .to_str()
+            .is_some_and(|program| rules::is_search(program, args));
+    }
+
     pub(crate) fn scrubbed_count(self, exit_code: i32) -> Option<usize> {
         (!matches!(exit_code, 0 | -1) && self.scrubbed_env_count > 0)
             .then_some(self.scrubbed_env_count)
@@ -67,7 +76,7 @@ impl FailureHintSettings {
 
     fn settled_hint(self, ctx: &FailureHintContext<'_>, cwd: &Path) -> Option<String> {
         let lookup_dir = self.lookup_file_locks.then_some(cwd);
-        let hint = diagnose_for_host(ctx, self.host, lookup_dir).or_else(|| {
+        let hint = diagnose_for_host(ctx, self.host, lookup_dir, self.native_search).or_else(|| {
             describe_fatal_exit_code(Some(ctx.exit_code)).map(|fatal| {
                 format!(
                     "Process terminated abnormally ({fatal}). Prior side effects may exist; inspect state before retrying."
@@ -287,17 +296,22 @@ fn strip_outer_quotes(s: &str) -> &str {
 /// Inspect a failed command's output streams and return a targeted repair hint if a known
 /// failure pattern is recognized.
 pub fn diagnose_failure_hint(ctx: &FailureHintContext<'_>) -> Option<String> {
-    diagnose_for_host(ctx, HostKind::Generic, None)
+    diagnose_for_host(ctx, HostKind::Generic, None, false)
 }
 
 fn diagnose_for_host(
     ctx: &FailureHintContext<'_>,
     host: HostKind,
     cwd: Option<&Path>,
+    native_search: bool,
 ) -> Option<String> {
     // Skip clean exits (0) and pre-launch/admission sentinel (-1), while allowing negative Windows NTSTATUS crash codes.
     if ctx.exit_code == 0 || ctx.exit_code == -1 {
         return None;
+    }
+
+    if rules::is_empty_search(ctx, native_search) {
+        return Some("No matches. This search returns exit code 1 for an empty result.".into());
     }
 
     let (stream_head, stream_tail) = if ctx.merge_stderr {

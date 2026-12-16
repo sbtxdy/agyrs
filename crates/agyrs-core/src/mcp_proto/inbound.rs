@@ -5,7 +5,7 @@ use super::dispatch::{
 };
 use super::framing::WireFormat;
 use super::{
-    InFlightEntry, InFlightGuard, McpHandler, PeerHandle, RequestIdKey, RpcError,
+    InFlightEntry, InFlightGuard, McpHandler, PeerHandle, RequestContext, RequestIdKey, RpcError,
     route_client_response,
 };
 use parking_lot::Mutex;
@@ -259,6 +259,24 @@ impl<H: McpHandler> Requests<H> {
                     ));
                     return;
                 }
+                // Task scheduling order can differ from input order, including
+                // between members of one JSON-RPC batch.
+                let turn = if method == "tools/call" {
+                    params.as_ref().and_then(|p| {
+                        let name = p.get("name")?.as_str()?;
+                        self.handler.reserve_tool_call(name, &p["arguments"])
+                    })
+                } else {
+                    None
+                };
+                let ctx = RequestContext {
+                    peer: peer.clone(),
+                    entered_at: entered,
+                    cancel: cancel.clone(),
+                    progress_token: None,
+                    modern_2026: false,
+                    turn,
+                };
                 if matches!(method.as_str(), "initialize" | "server/discover")
                     || is_sync_inline_method(&method)
                 {
@@ -267,16 +285,8 @@ impl<H: McpHandler> Requests<H> {
                             .store(format == WireFormat::ContentLength, Ordering::Relaxed);
                     }
                     reply.finish(
-                        handle_client_request(
-                            peer,
-                            self.handler.as_ref(),
-                            id,
-                            &method,
-                            params,
-                            cancel,
-                            entered,
-                        )
-                        .await,
+                        handle_client_request(self.handler.as_ref(), id, &method, params, ctx)
+                            .await,
                     );
                     return;
                 }
@@ -295,7 +305,6 @@ impl<H: McpHandler> Requests<H> {
                     map: Arc::clone(&self.in_flight),
                 };
                 let active = self.active.clone();
-                let peer = peer.clone();
                 let handler = Arc::clone(&self.handler);
                 let fallback_id = id.clone();
                 tokio::spawn(async move {
@@ -305,16 +314,8 @@ impl<H: McpHandler> Requests<H> {
                         reply: Some(reply),
                         fallback_id: Some(fallback_id),
                     };
-                    let message = handle_client_request(
-                        &peer,
-                        handler.as_ref(),
-                        id,
-                        &method,
-                        params,
-                        cancel,
-                        entered,
-                    )
-                    .await;
+                    let message =
+                        handle_client_request(handler.as_ref(), id, &method, params, ctx).await;
                     panic_guard.complete(message);
                 });
             }

@@ -369,7 +369,7 @@ test('prefix budget counts rendered headers and instructions but excludes on-dem
   for (const [name, count, rule] of [
     ['antigravity', 15, 'plugin/rules/AGENTS.windows.md'],
     ['antigravity-code', 11, 'plugin/rules/AGENTS.windows-code.md'],
-    ['codex', 19, null],
+    ['codex', 20, null],
   ]) {
     const { mcp, skills, sessionStart, turn0Summary } = report.profiles[name]
     assert.equal(mcp.toolCount, count)
@@ -481,10 +481,10 @@ test('host profile scopes skill guides across CLI export, prompts and resources'
   }
 })
 
-test('read-only shell guides advertise exactly the selected inspection tools', options, async t => {
+test('restricted shell guides advertise exactly the selected job and inspection tools', options, async t => {
   const inspect = ['log_read', 'job_wait', 'job_list']
-  for (const enabled of [['job_list'], ['log_read', 'job_wait'], inspect, ['job_kill']]) {
-    const readOnly = !enabled.includes('job_kill')
+  for (const enabled of [['job_list'], ['log_read', 'job_wait'], inspect, ['job_kill'], ['job_write']]) {
+    const readOnly = enabled.every(tool => inspect.includes(tool))
     const args = readOnly ? ['--read-only'] : []
     const selection = [...args, '--tools', enabled.join(',')]
     const { client, dir, state } = await connect(t, selection)
@@ -509,7 +509,7 @@ test('read-only shell guides advertise exactly the selected inspection tools', o
       assert.doesNotMatch(client.instructions, /read-only inspection mode/)
       assert.doesNotMatch(body, /read-only mode/)
     }
-    for (const tool of [...inspect, 'job_kill']) {
+    for (const tool of [...inspect, 'job_kill', 'job_write']) {
       for (const field of [client.instructions, promptEntry.description, prompt.description, metadata.description, body]) {
         assert.equal(field.includes(tool), enabled.includes(tool), `${enabled}: ${tool} in ${field}`)
       }

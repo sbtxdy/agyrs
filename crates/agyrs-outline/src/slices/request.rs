@@ -94,6 +94,7 @@ pub(crate) struct ReadSlicesRequest {
     pub(crate) encoding: Option<(RequestedEncoding, String)>,
     pub(crate) max_chars: Option<usize>,
     pub(crate) skeleton_fallback: bool,
+    pub(super) preview_lines: Option<usize>,
 }
 
 fn number(obj: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> {
@@ -244,6 +245,7 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
             "session_id",
             "encoding",
             "max_chars",
+            "preview_lines",
             "skeleton_fallback",
         ],
         HOST_TOP_LEVEL_EXTRA_KEYS,
@@ -353,6 +355,21 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
             ));
         }
     };
+    let preview_lines = number(obj, "preview_lines").map_err(ToolOutput::err)?;
+    if preview_lines == Some(0) {
+        return Err(ToolOutput::err("Error: preview_lines must be positive"));
+    }
+    if preview_lines.is_some()
+        && (since_rev.is_some()
+            || slice_objs.len() != 1
+            || slice_objs[0].1.iter().any(|(key, value)| {
+                !value.is_null() && !matches!(key.as_str(), "path" | "expected_rev")
+            }))
+    {
+        return Err(ToolOutput::err(
+            "Error: preview_lines requires one path without since_rev or other selectors",
+        ));
+    }
     let has_since_rev = since_rev.is_some();
     let dedup = parse_strict_optional_bool(obj.get("dedup"), "dedup")
         .map_err(ToolOutput::err)?
@@ -435,6 +452,7 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
         session_id,
         encoding,
         max_chars,
+        preview_lines,
         skeleton_fallback,
     })
 }

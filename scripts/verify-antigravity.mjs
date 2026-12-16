@@ -7,11 +7,12 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { buildRegistrationEnv } from './child-env.mjs'
+import { antigravityBudget, measureBoundary } from './antigravity-boundary.mjs'
 
 const server = 'agyrs_agyrs'
 const script = fileURLToPath(import.meta.url)
-const pluginDir = join(homedir(), '.gemini', 'config', 'plugins', 'agyrs')
-const definitionsDir = join(homedir(), '.gemini', 'antigravity-cli', 'mcp', server)
+const defaultPluginDir = join(homedir(), '.gemini', 'config', 'plugins', 'agyrs')
+const defaultDefinitionsDir = join(homedir(), '.gemini', 'antigravity-cli', 'mcp', server)
 
 // Calling agy from Codex must not select the caller's text deduplication, IPC or session.
 export function antigravityEnv(serverEnv = {}, base = process.env) {
@@ -40,7 +41,7 @@ function run(command, args, options) {
 // footer naming that file; the one-shot `--no-ipc` CLI never does, so compare the reply without it.
 const HOST_SPILL_FOOTER = /\n\[full output spilled \([^)\n]+\): [^\n]+ \u2014 (?:read_slices by line range|read ranges with read_file)\]$/
 
-export function verifyHostEvents(events, workspace, expected) {
+export function verifyHostEvents(events, workspace, expected, definitionsDir = defaultDefinitionsDir) {
   const last = events.at(-1)
   if (last?.event !== 'result' || last.result?.status !== 'SUCCESS' || last.result?.denied_actions?.length) {
     throw new Error('Host result missing, unsuccessful, or contains denied_actions')
@@ -192,20 +193,64 @@ function verifyWorkflowOutputs(requests, workspace) {
     throw new Error('Symbol-scoped edit preview did not report its source revision')
   }
 }
-function main(argv) {
+
+export function parseHostArgs(argv) {
   const { values, positionals } = parseArgs({
     args: argv, allowPositionals: true,
-    options: { help: { type: 'boolean' }, oracle: { type: 'string' }, workflows: { type: 'boolean' } },
+    options: {
+      help: { type: 'boolean' }, oracle: { type: 'string' }, workflows: { type: 'boolean' },
+      boundary: { type: 'boolean' }, bin: { type: 'string' }, agy: { type: 'string' },
+      'plugin-dir': { type: 'string' }, 'definitions-dir': { type: 'string' },
+    },
   })
-  if (values.help) {
-    console.log('Usage: node scripts/verify-antigravity.mjs [agyrs-workspace] [--oracle output-oracle.json | --workflows]')
-    return
+  for (const [key, value] of Object.entries(values)) {
+    if (typeof value === 'string' && (!value.trim() || value.startsWith('--'))) {
+      throw new Error('--' + key + ' requires a path')
+    }
   }
   if (positionals.length > 1) throw new Error('Expected one agyrs source workspace')
-  const workspace = realpathSync.native(resolve(positionals[0] ?? join(dirname(script), '..')))
-  const config = JSON.parse(readFileSync(join(pluginDir, 'mcp_config.json'), 'utf8')).mcpServers.agyrs
-  const golden = values.oracle ? JSON.parse(readFileSync(values.oracle, 'utf8')) : null
   if (values.workflows && values.oracle) throw new Error('--oracle applies to the baseline scenario')
+  if (values.boundary && (values.workflows || values.oracle || positionals.length || values['definitions-dir'])) {
+    throw new Error('--boundary uses a synthetic workspace and cannot run other scenarios')
+  }
+  if (values.bin && (!values.boundary || values['plugin-dir'])) {
+    throw new Error('--bin is only for --boundary and replaces --plugin-dir')
+  }
+  return {
+    ...values, workspace: positionals[0], agy: values.agy ? resolve(values.agy) : 'agy',
+    pluginDir: resolve(values['plugin-dir'] ?? defaultPluginDir),
+    definitionsDir: resolve(values['definitions-dir'] ?? defaultDefinitionsDir),
+  }
+}
+
+async function main(argv) {
+  const values = parseHostArgs(argv)
+  if (values.help) {
+    console.log(`Usage: node scripts/verify-antigravity.mjs [agyrs-workspace] [--oracle output-oracle.json | --workflows]
+       [--plugin-dir DIR] [--definitions-dir DIR] [--agy PATH]
+       node scripts/verify-antigravity.mjs --boundary [--bin PATH | --plugin-dir DIR] [--agy PATH]
+
+--plugin-dir selects the installed mcp_config.json for comparison. --definitions-dir selects
+the exact server schema directory for allowed lazy reads. Neither changes agy's registrations.
+--boundary runs the real CLI with synthetic files, a temporary profile, a read-only agyrs
+registration and a loopback Gemini test peer. No sign-in or external model is required.`)
+    return
+  }
+  const config = values.bin ? null :
+    JSON.parse(readFileSync(join(values.pluginDir, 'mcp_config.json'), 'utf8')).mcpServers?.agyrs
+  const command = values.bin ? resolve(values.bin) : config?.command
+  if (typeof command !== 'string' || !command.trim()) throw new Error('Missing agyrs command in mcp_config.json')
+  if (values.boundary) {
+    if (!isAbsolute(command)) throw new Error('Use --bin PATH to select the agyrs executable for --boundary')
+    const report = await measureBoundary(values.agy, command)
+    console.log(JSON.stringify(report, null, 2))
+    if (report.samples.some(sample => sample.expectedBytes <= antigravityBudget && !sample.exact)) {
+      throw new Error('Antigravity clipped a sample within the 10200-byte budget')
+    }
+    return
+  }
+  const workspace = realpathSync.native(resolve(values.workspace ?? join(dirname(script), '..')))
+  const golden = values.oracle ? JSON.parse(readFileSync(values.oracle, 'utf8')) : null
   const includeExecBatch = !values.workflows || isExecBatchEnabled(config)
   const skipped = values.workflows && !includeExecBatch
     ? ['exec_batch (code-only / disabled in mcp_config.json)']
@@ -219,7 +264,7 @@ function main(argv) {
   }
   for (const req of Object.values(requests)) {
     if (req.validate) continue
-    const direct = inputs => run(config.command, [req.cli, '--json-stdin', '--no-ipc'], {
+    const direct = inputs => run(command, [req.cli, '--json-stdin', '--no-ipc'], {
       cwd: workspace, env: antigravityEnv(config.env), input: JSON.stringify({ cwd: workspace, ...inputs }),
     }).replace(/\r?\n$/, '')
     req.output = direct(req.inputs)
@@ -243,17 +288,17 @@ function main(argv) {
     calls.join('\n')
   const settings = { permissions: { allow: Object.keys(requests).map(name => 'mcp(' + server + '/' + name + ')') } }
   const start = performance.now()
-  const stdout = run('agy', [
+  const stdout = run(values.agy, [
     '--print', prompt, '--settings', JSON.stringify(settings), '--output-format', 'stream-json', '--print-timeout', '100s',
   ], { cwd: workspace, env: antigravityEnv() })
-  verifyHostEvents(stdout.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)), workspace, requests)
+  verifyHostEvents(stdout.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)), workspace, requests, values.definitionsDir)
   const skipNote = skipped.length > 0 ? '; skipped: ' + skipped.join(', ') : ''
   console.log('Verified ' + Object.keys(requests).join(', ') + ' through agy (' + Math.round(performance.now() - start) + ' ms)' + skipNote)
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === script) {
   try {
-    main(process.argv.slice(2))
+    await main(process.argv.slice(2))
   } catch (error) {
     console.error(error.message)
     process.exitCode = 1

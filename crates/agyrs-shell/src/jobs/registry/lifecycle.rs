@@ -384,9 +384,8 @@ pub(super) fn finalize_job_record(
     };
 
     job.clear_runtime_guards();
-    job.notify_finished();
-    execute_eviction_actions(inner, actions);
-
+    // Session close may flush audit writes as soon as wait_finished resolves.
+    // Register this write first, without holding the registry lock.
     emit_finish_audit(
         &inner.limits.audit_target,
         job,
@@ -395,6 +394,8 @@ pub(super) fn finalize_job_record(
         error_code,
         hint.as_deref(),
     );
+    job.notify_finished();
+    execute_eviction_actions(inner, actions);
 }
 
 fn base_job_audit(job: &JobRecord, phase: &str) -> AuditRecord {
@@ -436,9 +437,11 @@ fn emit_finish_audit(
         .stderr()
         .spill_path()
         .map(|p| p.to_string_lossy().into_owned());
-    if error_code.is_some() {
-        rec.reason = hint.map(str::to_string);
-    }
+    rec.reason = if error_code.is_some() {
+        hint.map(str::to_string)
+    } else {
+        snapshot.killed_by.map(|reason| reason.to_string())
+    };
     spawn_audit_write(target.clone(), rec);
 }
 

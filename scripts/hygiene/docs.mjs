@@ -1,3 +1,5 @@
+import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
@@ -32,7 +34,56 @@ const FORBIDDEN_WORKSPACE_DIRS = ["plans", "archives", "specs/changes"];
 // ---------------------------------------------------------------------------
 // 1. Root constitution, rule size limits, forbidden shadow docs, version sync
 // ---------------------------------------------------------------------------
+// The history in the newest reachable release includes all earlier releases.
+// A source archive or tagless checkout can still check the published v5.0.0 suffix.
+const ARCHIVE_HISTORY = {
+  tag: "v5.0.0",
+  sha256: "7eef3c84a146489ebeac0c786ab8e6b8457dc55018fd8e1106d23f3974c15073",
+};
+
+function historyDigest(text, tag) {
+  const normalized = "\n" + text.replaceAll("\r\n", "\n");
+  const heading = "\n## [" + tag.slice(1) + "]";
+  const offset = normalized.indexOf(heading);
+  if (offset < 0) return null;
+  // A copied older heading above the protected suffix must not masquerade as a new release.
+  const versions = new Set();
+  for (const [, version] of normalized.matchAll(/^## \[(\d+\.\d+\.\d+)\]/gm)) {
+    if (versions.has(version)) return null;
+    if (!versions.has(tag.slice(1)) && version.localeCompare(tag.slice(1), "en", { numeric: true }) < 0) {
+      return null;
+    }
+    versions.add(version);
+  }
+  return createHash("sha256").update(normalized.slice(offset + 1)).digest("hex");
+}
+
+function latestPublishedHistory() {
+  if (!fs.existsSync(path.join(ROOT, ".git"))) return ARCHIVE_HISTORY;
+  const git = (...args) => execFileSync("git", ["--no-optional-locks", ...args], {
+    cwd: ROOT, windowsHide: true, encoding: "utf8", timeout: 10_000,
+  });
+  const tag = git("tag", "--merged", "HEAD", "--sort=-version:refname", "--list", "v[0-9]*")
+    .split(/\r?\n/).find(name => /^v\d+\.\d+\.\d+$/.test(name));
+  if (!tag) return ARCHIVE_HISTORY;
+  const released = git("cat-file", "blob", "refs/tags/" + tag + ":CHANGELOG.md");
+  return { tag, sha256: historyDigest(released, tag) };
+}
+
+export function checkPublishedChangelog(text, baseline = latestPublishedHistory()) {
+  const { tag, sha256 } = baseline;
+  if (sha256 && historyDigest(text, tag) === sha256) return [];
+  return [{
+    rule: "RELEASED_CHANGELOG",
+    location: "CHANGELOG.md history starting at " + tag + " differs from the release",
+    fix: "Restore the published sections from " + tag + ":CHANGELOG.md and put new entries under [Unreleased].",
+  }];
+}
+
 export function checkDocsAndManifests(rootCargo) {
+  const changelog = path.join(ROOT, "CHANGELOG.md");
+  addIssues(checkPublishedChangelog(fs.existsSync(changelog) ? readUtf8(changelog) : ""));
+
   const agentsPath = path.join(ROOT, "AGENTS.md");
   if (!fs.existsSync(agentsPath)) {
     addError(

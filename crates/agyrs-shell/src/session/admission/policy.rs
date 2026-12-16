@@ -1,5 +1,8 @@
 //! Lexical command-policy gate handing high-risk operations to the host for approval.
 
+#[path = "policy_interactive.rs"]
+mod interactive;
+
 use super::policy_inline::{
     ScriptLang, check_antigravity_env_ref, check_inline_script, contains_shell_word,
     extract_inline_scripts,
@@ -18,6 +21,7 @@ use super::policy_targets::{
 };
 use crate::exec::Runtime;
 use crate::shared::shell_lex::{QuoteDialect, QuoteMode, step_quote_chars, try_open_quote};
+pub(super) use interactive::check_interactive_input;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -31,6 +35,7 @@ struct Segment {
     tokens: Vec<SegToken>,
     redirects: Vec<String>,
     pwsh_writer: bool,
+    pwsh_call: bool,
 }
 
 const PRINT_OR_SEARCH: &[&str] = &[
@@ -444,7 +449,7 @@ fn tokenize_segments(input: &str, pwsh: bool, windows_paths: bool) -> Vec<Segmen
     };
     let end_seg = |out: &mut Vec<Segment>, seg: &mut Segment, tok: &mut String, q: &mut bool| {
         push_tok(seg, tok, q);
-        if !seg.tokens.is_empty() || !seg.redirects.is_empty() {
+        if seg.pwsh_call || !seg.tokens.is_empty() || !seg.redirects.is_empty() {
             out.push(std::mem::take(seg));
         }
     };
@@ -550,6 +555,7 @@ fn tokenize_segments(input: &str, pwsh: bool, windows_paths: bool) -> Vec<Segmen
             let dbl =
                 (chars.get(i + 1) == Some(&ch)) || (ch == '|' && chars.get(i + 1) == Some(&'&'));
             end_seg(&mut out, &mut seg, &mut tok, &mut tok_q);
+            seg.pwsh_call = pwsh && ch == '&' && !dbl;
             i += if dbl { 2 } else { 1 };
         } else if ch.is_whitespace() {
             push_tok(&mut seg, &mut tok, &mut tok_q);

@@ -155,6 +155,7 @@ async fn native_batch_mcp_schema_and_synchronous_admission_agree() {
                 progress_token: None,
                 modern_2026: true,
                 entered_at: Instant::now(),
+                turn: None,
             },
         )
     };
@@ -507,10 +508,123 @@ async fn native_batch_handoff_binds_argv_and_resumes_mixed_dag_once() {
 }
 
 #[tokio::test]
+async fn batch_reserves_without_substituting_previews_for_dag_data_or_hiding_warnings() {
+    if crate::env::detect_python(false, Duration::from_secs(3), CancellationToken::new())
+        .await
+        .is_err()
+    {
+        let _ = crate::shared::require_env_test("batch reservation: Python unavailable");
+        return;
+    }
+    let svc = ExecutionService::with_config(execution_config());
+    let mut req: BatchRequest = serde_json::from_value(json!({
+        "cwd":std::env::temp_dir(), "concurrency":3, "shell":"python",
+        "commands":[
+            {"id":"src","raw_file":true,"command":"import sys; sys.stdout.buffer.write(b'a'*17500+b'\\0END  \\r\\n\\r\\n')", "options":{"digest":true}},
+            {"inputs":["src"],"command":"import os; b=open(os.environ['FILE_src'],'rb').read(); print(len(b),b[-10:].hex(),end='')", "reserve_output_bytes":100},
+            {"inputs":["src"],"command":"import os; print(os.environ.get('OUT_' + 'src', 'EMPTY'),end='')"},
+            {"command":"import os; print(os.environ.get('OUT_src','no input'))"},
+            {"command":"print('noise'*1300)"},
+            {"command":"print('key'*1700)", "reserve_output_bytes":1200}
+        ]
+    })).unwrap();
+    let run = |req| {
+        svc.execute_batch(
+            req,
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+    };
+    let out = run(req.clone()).await.unwrap();
+    assert_eq!(out["ok"], true, "{out}");
+    assert!(compact_wire_len(&out, false) <= COMPACT_SCREEN_BYTES);
+    let rows = &out["results"];
+    assert_eq!(rows[1]["stdout"], "17510 00454e4420200d0a0d0a");
+    assert_eq!(rows[2]["stdout"], "EMPTY");
+    assert!(rows[2]["warnings"].to_string().contains("FILE_src"));
+    assert!(rows[3]["warnings"].to_string().contains("inputs"));
+    let kept = ["stdout", "stdout_tail"]
+        .iter()
+        .map(|key| rows[5][key].as_str().map_or(0, str::len))
+        .sum::<usize>();
+    assert!(kept >= 1200, "{out}");
+    let log = svc
+        .jobs()
+        .get_log(rows[5]["log_id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(
+        crate::output::capture_channel_for_compact(&log.stdout).trim_end(),
+        "key".repeat(1700)
+    );
+
+    req.omit_passing_output = Some(true);
+    let omitted = run(req).await.unwrap();
+    svc.close().await;
+    assert_eq!(omitted["ok"], true, "{omitted}");
+    assert!(omitted["results"][5].get("stdout").is_none());
+    assert!(
+        omitted["results"][2]["warnings"]
+            .to_string()
+            .contains("FILE_src")
+    );
+    assert!(
+        omitted["results"][3]["warnings"]
+            .to_string()
+            .contains("inputs")
+    );
+}
+
+#[tokio::test]
+async fn batch_warns_when_decoding_malformed_python_stdout_for_inputs() {
+    if crate::env::detect_python(false, Duration::from_secs(3), CancellationToken::new())
+        .await
+        .is_err()
+    {
+        let _ = crate::shared::require_env_test("batch decoding: Python unavailable");
+        return;
+    }
+    let svc = ExecutionService::with_config(execution_config());
+    let req = serde_json::from_value(json!({
+        "cwd":std::env::temp_dir(), "shell":"python", "concurrency":2,
+        "commands":[
+            {"id":"x", "command":"import sys;sys.stdout.buffer.write(b'X\\xffY')"},
+            {"id":"u", "command":"import sys;sys.stdout.buffer.write(b'A\\x00B')","options":{"encoding":"utf-16le"}},
+            {"inputs":["x"], "command":"import os;print(os.environ['OUT_x'].encode().hex(),end='')"},
+            {"inputs":["u"], "command":"import os;print(os.environ['OUT_u'].encode().hex(),end='')"}
+        ]
+    })).unwrap();
+    let out = svc
+        .execute_batch(
+            req,
+            CancellationToken::new(),
+            None,
+            Some(COMPACT_SCREEN_BYTES),
+        )
+        .await
+        .unwrap();
+    svc.close().await;
+    assert_eq!(out["ok"], true, "{out}");
+    let rows = &out["results"];
+    assert_eq!(rows[3]["stdout"], "41efbfbd", "{out}");
+    assert!(
+        rows[3]["warnings"].to_string().contains("raw_file:true"),
+        "{out}"
+    );
+    // A legacy code page may decode 0xff cleanly. Warn only when the active
+    // decoder actually had to replace a malformed sequence.
+    assert_eq!(
+        rows[2]["warnings"].to_string().contains("raw_file:true"),
+        rows[2]["stdout"] == "58efbfbd59",
+        "{out}"
+    );
+}
+
+#[tokio::test]
 async fn expired_batch_logs_drop_handles_and_keep_failure_diagnostics() {
     let svc = ExecutionService::with_config(execution_config());
     let mut result = json!({
-        "results":[{"log_id":"log-expired", "read_hint":"stale"}, {"log_id":"log-evicted"}],
+        "results":[{"log_id":"log-expired", "read_hint":"stale", "omitted":"stale map"}, {"log_id":"log-evicted"}],
         "failure_summary":[{"index":0, "log_id":"log-expired", "diagnostic":"error: first"}],
         "success_log_summary":[{"index":1, "log_id":"log-evicted"}]
     });

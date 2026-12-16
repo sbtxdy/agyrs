@@ -1,10 +1,12 @@
-//! Conservative direct-spawn fast-path parser for trivial single-command Bash/Pwsh runs.
+//! Conservative direct-spawn plans for simple commands and bounded Git Bash pipelines.
 //!
 //! Launches native Windows `.exe`/`.com` executables directly via `CreateProcessW` and safe
 //! `.cmd`/`.bat` shims via `cmd.exe` batch quoting when argv tokenization is unambiguously
 //! literal and no shell builtins, aliases, cmdlets, metacharacters, `login`, `BASH_ENV`, `CD`
 //! variable hazards, or MSYS2 POSIX path-conversion hazards are present.
 
+#[path = "direct_micro.rs"]
+mod micro;
 use crate::env::{
     DirectResolveMode, DirectTarget, is_bare_versioned_name, is_windowsapps_dir,
     merge_extra_env_case_insensitive, resolve_direct_target,
@@ -27,6 +29,7 @@ use agyrs_core::paths::{
     has_windows_ntfs_ads, is_windows_reserved_device_path, normalize_msys_path, rel_posix_under,
     strip_windows_verbatim, to_posix_path,
 };
+pub(super) use micro::prepare_bash_micro;
 use std::fs::File;
 use std::io::Read;
 use std::os::windows::fs::OpenOptionsExt;
@@ -47,6 +50,28 @@ pub(super) fn env_value<'a>(env: &'a [(String, String)], key: &str) -> Option<&'
         .rev()
         .find(|(k, _)| k.eq_ignore_ascii_case(key))
         .map(|(_, v)| v.as_str())
+}
+
+// Even non-login Bash can read ~/.bashrc when it detects an SSH client.
+// Startup may also emit compatibility, descriptor and nesting diagnostics.
+fn requires_bash_startup(env: &[(String, String)]) -> bool {
+    const MARKERS: [&str; 4] = ["BASH_COMPAT", "BASH_XTRACEFD", "SSH_CLIENT", "SSH2_CLIENT"];
+
+    // Bash increments SHLVL before warning at 1000. Reject unusual spellings.
+    fn safe_level(value: &str) -> bool {
+        (1..=3).contains(&value.len())
+            && value.bytes().all(|b| b.is_ascii_digit())
+            && value.parse::<u16>().is_ok_and(|level| level < 999)
+    }
+
+    if env.is_empty() {
+        return MARKERS.iter().any(|key| std::env::var_os(key).is_some())
+            || std::env::var_os("SHLVL").is_some_and(|v| !v.to_str().is_some_and(safe_level));
+    }
+    env.iter().any(|(key, value)| {
+        MARKERS.iter().any(|name| key.eq_ignore_ascii_case(name))
+            || (key.eq_ignore_ascii_case("SHLVL") && !safe_level(value))
+    })
 }
 
 // A quoted/escaped assignment is not an unquoted policy prefix. Inspect the original
@@ -498,6 +523,7 @@ pub(crate) fn try_prepare_direct_spawn(req: &LaunchRequest) -> Option<DirectSpaw
         if has_non_empty_env(&req.env, &format!("BASH_FUNC_{cmd_name}%%"))
             || has_non_empty_env(&req.env, "SHELLOPTS")
             || has_non_empty_env(&req.env, "BASHOPTS")
+            || requires_bash_startup(&req.env)
         {
             return None;
         }

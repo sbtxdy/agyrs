@@ -100,8 +100,10 @@ async fn ordered_parallel_ast_pages_match_repeated_scans() {
 async fn structural_rejects_invalid_language_syntax_and_non_ast_options() {
     let root = TempWorkspace::new("ast-invalid");
     root.write_file("broken.py", "call(\n");
+    let missing = run(&root, json!({"queries":[{"type":"ast","pattern":"foo"}]})).await;
+    assert!(missing.is_error && missing.text.contains("explicit language"));
+    assert!(missing.text.contains("batch_search schema"));
     for query in [
-        json!({"type":"ast","pattern":"foo"}),
         json!({"type":"text","language":"js","pattern":"foo"}),
         json!({"type":"ast","language":"xml","pattern":"foo"}),
         json!({"type":"ast","language":"js","pattern":"foo(","path":"."}),

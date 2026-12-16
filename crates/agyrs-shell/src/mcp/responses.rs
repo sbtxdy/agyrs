@@ -4,7 +4,7 @@
 //! canonical key ordering, and compact screen checks live in [`crate::shared::present`].
 
 use crate::jobs::StreamSelection;
-use crate::shared::error_code::ErrorCode;
+use crate::shared::error_code::{ErrorCode, all_batch_items_rejected};
 use crate::shared::present::{PresentOptions, present_value};
 use crate::shared::settings::{
     configured_preview_bytes, configured_structured_content, use_compact,
@@ -155,14 +155,15 @@ pub(crate) fn is_tool_level_error_payload(payload: &Value) -> bool {
     }
     if obj.get("ok") == Some(&Value::Bool(false))
         && let Some(results) = obj.get("results").and_then(Value::as_array)
-        && !results.is_empty()
     {
-        return results.iter().all(|item| {
-            matches!(
-                item.get("error_code").and_then(Value::as_str),
-                Some("JOB_NOT_FOUND" | "HOST_APPROVAL_REQUIRED")
-            )
-        });
+        if obj
+            .get("total")
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > results.len() as u64)
+        {
+            return payload["all_rejected"] == true;
+        }
+        return all_batch_items_rejected(results);
     }
     false
 }

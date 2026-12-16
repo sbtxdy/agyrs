@@ -5,7 +5,9 @@
 
 use crate::exec::ExecOptions;
 use crate::jobs::JobRegistry;
-use crate::output::{OutputChannel, RawReader, decode_bytes, has_ansi_introducer, strip_ansi};
+use crate::output::{
+    OutputChannel, RawReader, decode_bytes_with_loss, has_ansi_introducer, strip_ansi,
+};
 use crate::session::batch::{BatchCommandItem, PreparedBatchItem};
 use crate::shared::limits::MAX_BATCH_COMMANDS;
 use parking_lot::Mutex;
@@ -16,6 +18,10 @@ use std::sync::Arc;
 use tokio::sync::watch;
 use uuid::Uuid;
 
+mod inputs;
+pub(super) use inputs::{InputRefs, append_warning, inherited_env};
+
+pub(super) const INPUT_WARNING_PREFIX: &str = "Batch input ";
 pub(crate) const MAX_DAG_ID_LEN: usize = 32;
 pub(crate) const DAG_OUT_ENV_MAX_BYTES: usize = 16_384;
 pub(crate) const DAG_FILE_SPILL_THRESHOLD_BYTES: usize = 4_096;
@@ -27,12 +33,15 @@ pub(crate) struct ValidatedDag {
     pub(crate) after: Vec<Vec<usize>>,
     pub(crate) after_any: Vec<Vec<usize>>,
     pub(crate) inputs: Vec<Vec<usize>>,
+    pub(crate) input_refs: Vec<InputRefs>,
 }
 
 /// Only small text stays in the scheduler after a producer settles.
 #[derive(Debug, Clone)]
 pub(crate) struct DagNodeOutput {
     inline: Option<Box<str>>,
+    stripped_nul: bool,
+    decode_loss: bool,
     file: DagFile,
 }
 
@@ -82,7 +91,9 @@ impl DagCapture {
             ));
         }
 
-        let mut text = decode_bytes(&bytes, opts.encoding.unwrap_or_else(|| ch.encoding()), true);
+        let encoding = opts.encoding.unwrap_or_else(|| ch.encoding());
+        let (mut text, decode_loss) =
+            decode_bytes_with_loss(&bytes, encoding, true, encoding.fallback_encoding());
         let raw_file = self.raw_file.then_some(bytes);
         if opts.effective_strip_ansi() && has_ansi_introducer(&text) {
             text = strip_ansi(&text);
@@ -95,6 +106,9 @@ impl DagCapture {
             .count()
             <= DAG_OUT_ENV_MAX_BYTES)
             .then(|| trimmed.replace('\0', "").into_boxed_str());
+        let stripped_nul = inline
+            .as_ref()
+            .is_some_and(|value| value.len() < trimmed.len());
         let file = if self.raw_file || text.len() > DAG_FILE_SPILL_THRESHOLD_BYTES {
             let contents = raw_file.as_deref().unwrap_or(text.as_bytes());
             DagFile::Spilled(
@@ -105,7 +119,12 @@ impl DagCapture {
         } else {
             DagFile::Small(text.into_boxed_str())
         };
-        Ok(DagNodeOutput { inline, file })
+        Ok(DagNodeOutput {
+            inline,
+            stripped_nul,
+            decode_loss,
+            file,
+        })
     }
 }
 
@@ -223,19 +242,13 @@ fn resolve_dep_list(
     Ok(resolved)
 }
 
-fn legacy_input_referenced(item: &BatchCommandItem, id: &str) -> bool {
-    let output = format!("OUT_{id}");
-    let file = format!("FILE_{id}");
-    // A native program can read its environment from a script argument. Keep argv literal.
-    std::iter::once(item.command.as_str())
-        .chain(item.args.iter().flatten().map(String::as_str))
-        .chain(item.stdin.as_deref())
-        .flat_map(|text| text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_'))
-        .any(|word| word.eq_ignore_ascii_case(&output) || word.eq_ignore_ascii_case(&file))
-}
-
 pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<ValidatedDag, String> {
     let n = items.len();
+    if n > MAX_BATCH_COMMANDS {
+        return Err(format!(
+            "A DAG supports up to {MAX_BATCH_COMMANDS} commands."
+        ));
+    }
     for (idx, item) in items.iter().enumerate() {
         if item
             .mutex
@@ -275,6 +288,7 @@ pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<Validated
     let mut dependents = vec![Vec::new(); n];
     let mut in_degree = vec![0usize; n];
     let mut inputs = Vec::with_capacity(n);
+    let mut input_refs = Vec::with_capacity(n);
 
     for (idx, item) in items.iter().enumerate() {
         let req_deps = resolve_dep_list(item.after.as_deref(), idx, "after", &id_map)?;
@@ -287,6 +301,7 @@ pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<Validated
                 ));
             }
         }
+        let refs = inputs::scan(item, &id_map);
         let sources = if item.inputs.is_some() {
             resolve_dep_list(item.inputs.as_deref(), idx, "inputs", &id_map)?
         } else {
@@ -294,12 +309,7 @@ pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<Validated
                 .iter()
                 .chain(&any_deps)
                 .copied()
-                .filter(|&source| {
-                    items[source]
-                        .id
-                        .as_deref()
-                        .is_some_and(|id| legacy_input_referenced(item, id))
-                })
+                .filter(|&source| refs[source].mentioned)
                 .collect()
         };
         for &source in &sources {
@@ -332,6 +342,7 @@ pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<Validated
             dependents[source].push(idx);
         }
         inputs.push(sources);
+        input_refs.push(refs);
         after.push(req_deps);
         after_any.push(any_deps);
     }
@@ -371,7 +382,10 @@ pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<Validated
     }
 
     for (idx, item) in items.iter().enumerate() {
-        if item.raw_file == Some(true) && dependents[idx].is_empty() {
+        let has_potential_consumer = dependents[idx]
+            .iter()
+            .any(|&dep| items[dep].inputs.is_none() || inputs[dep].contains(&idx));
+        if item.raw_file == Some(true) && !has_potential_consumer {
             let id = item.id.as_deref().unwrap_or("?");
             return Err(format!(
                 "commands[{idx}]: raw_file has no effect because no downstream command depends on '{id}'."
@@ -383,6 +397,7 @@ pub(crate) fn validate_dag_graph(items: &[BatchCommandItem]) -> Result<Validated
         after,
         after_any,
         inputs,
+        input_refs,
     })
 }
 
@@ -400,7 +415,9 @@ pub(crate) fn materialize_dep_env(
             continue;
         };
         let Some(ref out) = outputs[u] else {
-            return Err(format!("No complete stdout for dependency '{id}'."));
+            return Err(format!(
+                "No complete stdout for dependency '{id}'. Check its status and timeout, or use after_any with inputs:[] for ordering only."
+            ));
         };
         let out = out.as_ref().map_err(String::clone)?;
         let inline = out

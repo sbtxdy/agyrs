@@ -659,6 +659,32 @@ fn should_bypass_ipc_for_dir_policy(
 }
 
 #[cfg(test)]
+pub(super) async fn parse_readme_args(args: &[String]) -> Result<(), CliOutcome> {
+    // Keep the real file/pipe options, but never read paths or stdin supplied by documentation.
+    const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/readme_apply.json");
+    let mut args = args.to_vec();
+    for i in 0..args.len() {
+        if args[i] == "--json-file" {
+            let path = args
+                .get_mut(i + 1)
+                .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                .ok_or_else(|| CliOutcome::usage_err("missing --json-file value"))?;
+            *path = FIXTURE.into();
+        } else if let Some(path) = args[i].strip_prefix("--json-file=") {
+            if path.is_empty() {
+                return Err(CliOutcome::usage_err("missing --json-file value"));
+            }
+            args[i] = format!("--json-file={FIXTURE}");
+        }
+    }
+    let stdin = include_str!("../../../../tests/readme_apply.json");
+    match prepare_apply_cli(&args, Some(stdin), true).await? {
+        PrepareApplyOutcome::Ready(_) => Ok(()),
+        PrepareApplyOutcome::Immediate(out) => Err(out),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;

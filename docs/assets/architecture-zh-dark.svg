@@ -34,18 +34,18 @@
     <path d="M9 14L17 21.5L9 29" stroke="#F8FAFC" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
     <path d="M15.5 32.5H21.5" stroke="#38BDF8" stroke-width="2.8" stroke-linecap="round"/>
     <path d="M30 8.5L21 22.5H26.5L24.5 35.5L33.5 21.5H28L30 8.5Z" fill="#FACC15"/>
-    <text x="54" y="21" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="20" font-weight="800" fill="#F8FAFC">agyrs v5.0.0 — 原生 Rust 双引擎混合执行架构</text>
-    <text x="54" y="41" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="13" fill="#94A3B8">零外部 rg / LSP / Node.js 运行时依赖 · 单一二进制提供 MCP 服务与 CLI · 耗时数据实测于 v2.0.0</text>
+    <text x="54" y="21" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="20" font-weight="800" fill="#F8FAFC">agyrs — 原生 Rust 双引擎混合执行架构</text>
+    <text x="54" y="41" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="13" fill="#94A3B8">静态分析可独立运行 · 语义功能使用本机语言服务器 · MCP 与 CLI 共用程序 · 耗时实测于 v2.0.0</text>
   </g>
 
   <!-- Top Layer: Host Client + Fast Path -->
   <g transform="translate(36, 86)">
     <!-- Host Card -->
     <rect x="0" y="0" width="688" height="86" rx="14" fill="#111824" stroke="#283548" stroke-width="1.5"/>
-    <text x="22" y="30" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="16" font-weight="800" fill="#F8FAFC">AI 编程代理宿主（Antigravity / 任意 MCP 客户端）</text>
+    <text x="22" y="30" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="16" font-weight="800" fill="#F8FAFC">AI 编程代理宿主（以 Antigravity 分流规则为例）</text>
     <text x="22" y="52" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#94A3B8">按操作形态智能分流：轻量单点直走内置工具，复合/高危/终端任务汇聚到本地常驻 Rust 引擎</text>
     <rect x="22" y="60" width="450" height="20" rx="10" fill="rgba(34,197,94,0.14)" stroke="rgba(74,222,128,0.45)" stroke-width="1"/>
-    <text x="247" y="74" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11" font-weight="700" fill="#4ADE80">4 项生命周期钩子 · SessionStart / 读写拦截 / 漂移提醒</text>
+    <text x="247" y="74" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11" font-weight="700" fill="#4ADE80">4 项 Antigravity 钩子 · 会话快照 / 写前检查 / 写后失效 / 漂移提醒</text>
 
     <!-- Connector Host -> Fast Path -->
     <line x1="688" y1="43" x2="732" y2="43" stroke="#64748B" stroke-width="2" stroke-dasharray="4 4" marker-end="url(#arrMuted)"/>
@@ -53,7 +53,7 @@
     <!-- Native Fast Path Card -->
     <rect x="740" y="0" width="308" height="86" rx="14" fill="#0F1722" stroke="#334155" stroke-width="1.5" stroke-dasharray="5 4"/>
     <text x="756" y="22" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="13.5" font-weight="800" fill="#F8FAFC">原生轻量直通路径</text>
-    <text x="756" y="40" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="10.8" fill="#94A3B8">• 单文件 ≤800 行 / 已知行段 → read_file</text>
+    <text x="756" y="40" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="10.8" fill="#94A3B8">• 小文件或已知行段 → read_file</text>
     <text x="756" y="55" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="10.8" fill="#94A3B8">• 单处局部改写 → edit_file / write_file</text>
     <text x="756" y="70" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="10.8" fill="#94A3B8">• 单条极简只读 git → run_command</text>
   </g>
@@ -65,7 +65,7 @@
   <g transform="translate(36, 210)">
     <rect x="0" y="0" width="1048" height="62" rx="14" fill="#111824" stroke="url(#hubGrad)" stroke-width="2"/>
     <text x="24" y="27" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="16.5" font-weight="800" fill="#F8FAFC">agyrs 单一 Rust 二进制（MCP 常驻 9.7 ms 冷启 · CLI 双壳互通）</text>
-    <text x="24" y="47" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="12.5" font-weight="600" fill="#FDE047">工具常驻或按需加载 · 选装 job_* · 按宿主调整内联预算 · --hot-reload</text>
+    <text x="24" y="47" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="12.5" font-weight="600" fill="#FDE047">工具常驻或按需加载 · 按宿主调整工具集与内联预算 · --hot-reload</text>
   </g>
 
   <!-- Dual Connectors Hub -> Code Engine & Shell Engine -->
@@ -95,7 +95,7 @@
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#0C121C" stroke="#1F2C3D" stroke-width="1"/>
       <rect x="6" y="5" width="166" height="24" rx="6" fill="rgba(249,115,22,0.18)" stroke="rgba(250,204,21,0.5)" stroke-width="1"/>
       <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#FDE047">outline / read_slices</text>
-      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#F8FAFC">32 语言签名骨架 · 带版本符号切片读取</text>
+      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#F8FAFC">签名骨架与带版本号的符号切片</text>
     </g>
     <g transform="translate(22, 192)">
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#0C121C" stroke="#1F2C3D" stroke-width="1"/>
@@ -107,7 +107,7 @@
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#0C121C" stroke="#1F2C3D" stroke-width="1"/>
       <rect x="6" y="5" width="166" height="24" rx="6" fill="rgba(249,115,22,0.18)" stroke="rgba(250,204,21,0.5)" stroke-width="1"/>
       <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#FDE047">analyze（MCP + CLI）</text>
-      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#F8FAFC">9 项分析 · 7 项 AST/依赖图 + 2 项懒启 LSP</text>
+      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#F8FAFC">11 项分析 · 8 静态 + 1 状态 + 2 懒启 LSP</text>
     </g>
   </g>
 
@@ -139,8 +139,8 @@
     <g transform="translate(22, 192)">
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#0C121C" stroke="#1F2C3D" stroke-width="1"/>
       <rect x="6" y="5" width="166" height="24" rx="6" fill="rgba(56,189,248,0.15)" stroke="rgba(56,189,248,0.45)" stroke-width="1"/>
-      <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#7DD3FC">job_*（选装）</text>
-      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#F8FAFC">选装后台作业（-ShellTools）· CTRL_BREAK 清理</text>
+      <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#7DD3FC">job_*</text>
+      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#F8FAFC">Codex 默认 · Antigravity 用 -ShellTools 启用</text>
     </g>
     <g transform="translate(22, 234)">
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#0C121C" stroke="#1F2C3D" stroke-width="1"/>
@@ -151,5 +151,5 @@
   </g>
 
   <!-- Footer -->
-  <text x="560" y="620" text-anchor="middle" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12" fill="#64748B">Windows 统一单二进制（agyrs.exe）· 可选纯代码模式（-SkipShell）· 边界取舍见 specs/NON_GOALS.md</text>
+  <text x="560" y="620" text-anchor="middle" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12" fill="#64748B">Windows 统一单二进制（agyrs.exe）· Antigravity 可选纯代码模式（-SkipShell）· 边界取舍见 specs/NON_GOALS.md</text>
 </svg>

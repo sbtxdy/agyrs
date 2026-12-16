@@ -267,6 +267,7 @@ fn unified_help_and_hook_post_tool_help_work_without_blocking() {
         "job_wait",
         "job_list",
         "job_kill",
+        "job_write",
         "--hot-reload",
     ] {
         assert!(
@@ -292,6 +293,7 @@ fn unified_help_and_hook_post_tool_help_work_without_blocking() {
             "checkpoint",
             "exec",
             "job_kill",
+            "job_write",
         ] {
             assert!(
                 mcp_out.contains(token),

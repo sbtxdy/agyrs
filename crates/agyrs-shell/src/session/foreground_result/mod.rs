@@ -4,11 +4,15 @@
 
 mod deferred_log;
 mod handoff_hint;
+mod navigation;
 mod screen_fit;
 
 pub use deferred_log::DeferredScreenLog;
 pub(in crate::session) use deferred_log::{BatchRefitContext, build_fit_read_hint};
-pub(in crate::session) use screen_fit::{render_head_tail_streams, search_head_tail_fit};
+pub(in crate::session) use navigation::attach_batch_navigation;
+pub(in crate::session) use screen_fit::{
+    HeadTailRender, render_head_tail_streams, search_head_tail_fit,
+};
 
 use crate::exec::{
     ExecOptions, ExitSnapshot, KillReason, ProcessHandle, diagnose_handle_failure_hint,
@@ -245,6 +249,7 @@ pub(crate) fn assemble_completed_result(
     let mut head_next_offsets: (Option<u64>, Option<u64>) = (None, None);
     let mut clipped_starts: (Option<u64>, Option<u64>) = (None, None);
     let mut overlap = PreviewOverlap::default();
+    let mut gaps = StreamPair::default();
     let mut compacted_summary: Option<SummaryKind> = None;
 
     if !one_shot && ctx.omit_passing_output() && !failed {
@@ -260,12 +265,7 @@ pub(crate) fn assemble_completed_result(
                 spill_errors.set(stream, err);
             }
         }
-    } else if options
-        .verify_compact
-        .unwrap_or_default()
-        .applies(failed || snapshot.killed_by.is_some())
-        && apply_verify_compact(handle, snapshot, ctx, &mut outcome)
-    {
+    } else if apply_verify_compact(handle, snapshot, ctx, &mut outcome) {
         compacted_summary = Some(SummaryKind::VerifySummary);
         unread_streams = captured_streams(handle);
         any_truncated |= !unread_streams.is_empty();
@@ -365,6 +365,7 @@ pub(crate) fn assemble_completed_result(
         unread_streams.extend(rendered.exceeded_streams);
         head_next_offsets = rendered.head_next_offsets;
         overlap = rendered.overlap;
+        gaps = rendered.gaps;
     }
 
     outcome.truncated = any_truncated;
@@ -427,17 +428,14 @@ pub(crate) fn assemble_completed_result(
         {
             // Non-head-offset modes have no continuous raw head prefix and fall straight through to offset 0.
             if use_head_offsets
-                && let Some(gap_unread) = fit_outcome_to_compact_screen(
-                    handle,
-                    ctx,
-                    snapshot,
-                    &mut outcome,
-                    &mut overlap,
-                    &mut head_next_offsets,
-                )
+                && let Some(rendered) =
+                    fit_outcome_to_compact_screen(handle, ctx, snapshot, &mut outcome)
             {
                 screen_fit = ScreenFitState::FittedHeadTail;
-                fit_unread_streams = gap_unread;
+                fit_unread_streams = rendered.gap_unread_streams;
+                overlap = rendered.overlap;
+                head_next_offsets = rendered.head_next_offsets;
+                gaps = rendered.gaps;
             } else {
                 screen_fit = ScreenFitState::FallbackRetained;
                 retain_completed_log(
@@ -457,12 +455,21 @@ pub(crate) fn assemble_completed_result(
             }
         }
 
+        if !fit_unread_streams.is_empty() {
+            unread_streams = fit_unread_streams;
+        }
+        if !gaps.is_empty() && screen_fit != ScreenFitState::FallbackRetained {
+            navigation::attach(
+                handle,
+                ctx,
+                &mut outcome,
+                &overlap,
+                &gaps,
+                &mut head_next_offsets,
+                &unread_streams,
+            );
+        }
         if ctx.defer_screen_log() && !captured.is_empty() {
-            let deferred_unread = if !fit_unread_streams.is_empty() {
-                fit_unread_streams
-            } else {
-                unread_streams
-            };
             deferred_log = Some(DeferredScreenLog::from_completed(
                 handle,
                 ctx,
@@ -473,7 +480,7 @@ pub(crate) fn assemble_completed_result(
                     preview_budget,
                     head_next_offsets,
                     clipped_starts,
-                    unread_streams: deferred_unread,
+                    unread_streams,
                 },
             ));
         }

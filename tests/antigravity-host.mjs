@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { homedir } from 'node:os'
-import { join, resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
-import { antigravityEnv, isExecBatchEnabled, verifyHostEvents } from '../scripts/verify-antigravity.mjs'
+import { antigravityEnv, isExecBatchEnabled, parseHostArgs, verifyHostEvents } from '../scripts/verify-antigravity.mjs'
+import { boundaryResults, controlResults } from '../scripts/antigravity-boundary.mjs'
 
 const workspace = resolve('workspace-源码')
 const definitionsDir = join(homedir(), '.gemini', 'antigravity-cli', 'mcp', 'agyrs_agyrs')
@@ -152,4 +153,80 @@ test('budgeted host reads re-render with the exact spill footer cost, without ac
   verifyHostEvents(events, workspace, { ...expected, read_slices })
   info.output = 'budgeted' + footer
   assert.throws(() => verifyHostEvents(events, workspace, { ...expected, read_slices }), /output differs/)
+})
+
+test('alternate plugin, executable and lazy schema paths remain independent and precise', () => {
+  const options = parseHostArgs(['--workflows', '源目录', '--plugin-dir', '安装 A', '--agy', 'cli A/agy.exe',
+    '--definitions-dir', 'schema B/agyrs_agyrs'])
+  assert.equal(options.workspace, '源目录')
+  assert.equal(options.pluginDir, resolve('安装 A'))
+  assert.equal(options.agy, resolve('cli A/agy.exe'))
+  assert.equal(options.definitionsDir, resolve('schema B/agyrs_agyrs'))
+  const events = successfulEvents()
+  assert.throws(() => verifyHostEvents(events, workspace, expected, options.definitionsDir), /Unexpected/)
+  events[3].step_update.tool_info.parameters.Path = join(options.definitionsDir, 'analyze.json')
+  verifyHostEvents(events, workspace, expected, options.definitionsDir)
+  events[3].step_update.tool_info.parameters.Path = join(options.definitionsDir, 'exec.json')
+  assert.throws(() => verifyHostEvents(events, workspace, expected, options.definitionsDir), /Unexpected/)
+})
+
+test('the synthetic boundary scenario cannot select a real workspace, workflow or oracle', () => {
+  const options = parseHostArgs(['--boundary', '--bin', 'target/release/agyrs.exe'])
+  assert.ok(options.boundary)
+  assert.equal(options.bin, 'target/release/agyrs.exe')
+  for (const extra of [['repo'], ['--workflows'], ['--oracle', 'oracle.json'], ['--definitions-dir', 'defs']]) {
+    assert.throws(() => parseHostArgs(['--boundary', ...extra]), /synthetic workspace/)
+  }
+  assert.throws(() => parseHostArgs(['--boundary', '--bin', 'a', '--plugin-dir', 'b']), /replaces/)
+  assert.throws(() => parseHostArgs(['--workflows', '--bin', 'a']), /only for/)
+  assert.throws(() => parseHostArgs(['--plugin-dir', ' ']), /requires a path/)
+})
+
+function boundaryProbe(output) {
+  const expected = '测🙂"\\'.repeat(1138)
+  const args = { cwd: workspace, slices: [{ path: 'sample.txt', start_line: 1, end_line: 1 }] }
+  return {
+    calls: [{ args, expected, kind: 'unicode+escapes' }],
+    events: [event('mcp_agyrs_agyrs_read_slices', args, output ?? expected)],
+    outputs: [output ?? expected],
+  }
+}
+
+test('boundary checks count UTF-8 tool text, distinguishing host clipping from generic mismatches', () => {
+  const sample = boundaryResults(boundaryProbe())[0]
+  assert.deepEqual(sample, { kind: 'unicode+escapes', expectedBytes: 10242, receivedBytes: 10242, exact: true })
+  const clipped = "The tool's output was truncated due to being too long. Partial text"
+  assert.deepEqual(boundaryResults(boundaryProbe(clipped))[0],
+    { ...sample, exact: false, receivedBytes: Buffer.byteLength(clipped) })
+  assert.throws(() => boundaryResults(boundaryProbe('... [truncated for wire budget]')), /Unrecognized/)
+})
+
+test('a host event alone cannot certify what reached the model', () => {
+  const probe = boundaryProbe()
+  assert.throws(() => boundaryResults({ ...probe, outputs: [] }), /missing/)
+  assert.throws(() => boundaryResults({ ...probe, outputs: ['modified'] }), /differ/)
+  assert.throws(() => boundaryResults({ ...probe, events: [...probe.events, ...probe.events] }), /Unexpected/)
+  probe.events[0].step_update.tool_info.parameters = { cwd: workspace, slices: [] }
+  assert.throws(() => boundaryResults(probe), /Arguments/)
+})
+
+test('normal-budget reads must replay the exact cursor and recover every source character', () => {
+  const rev = '0123456789ab'
+  const slice = { path: 'sample.txt', start_line: 1, end_line: 1 }
+  const initial = { cwd: workspace, slices: [slice] }
+  const resume = { cwd: workspace, slices: [{ ...slice, expected_rev: rev, start_char: 2 }] }
+  const header = 'sample.txt [rev:' + rev + ', 1L]\n1:'
+  const probe = (head = '测🙂', tail = 'tail', next = resume) => {
+    const outputs = [header + head + '\n[resume request: ' + JSON.stringify(next) + ']', header + tail]
+    const calls = [{ args: initial, expected: '测🙂tail', kind: 'mixed' }, { args: resume }]
+    const events = calls.map((call, i) => event('mcp_agyrs_agyrs_read_slices', call.args, outputs[i]))
+    return { outputs, calls, events }
+  }
+  const result = controlResults(probe())[0]
+  assert.equal(result.firstChars, 2)
+  assert.equal(result.totalChars, 6)
+  assert.equal(result.recovered, true)
+  assert.throws(() => controlResults(probe('测')), /budgeted read/)
+  assert.throws(() => controlResults(probe('测🙂', 'ail')), /recover the source/)
+  assert.throws(() => controlResults(probe('测🙂', 'tail', { ...resume, cwd: dirname(workspace) })), /budgeted read/)
 })

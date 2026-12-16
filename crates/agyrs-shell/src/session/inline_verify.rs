@@ -443,6 +443,9 @@ impl ExecutionService {
                             return InlineVerifyOutput::stopped(KillReason::Shutdown);
                         }
                         audit.phase = Some("handoff".into());
+                        audit.ts = AuditRecord::now_utc().ts;
+                        audit.reason = Some(crate::audit::FOREGROUND_WAIT_ELAPSED.into());
+                        audit.duration_ms = Some(handle.elapsed_ms());
                         audit.job_id = Some(job.job_id.clone());
                         spawn_session_audit(&self.audit_target, audit);
                         return InlineVerifyOutput { job_id: Some(job.job_id.clone()), ..Default::default() };

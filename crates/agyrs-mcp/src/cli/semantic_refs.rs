@@ -31,7 +31,7 @@ impl SemanticRefsFlags {
 }
 
 #[derive(Debug, Parser)]
-struct SemanticRefsCliArgs {
+pub(super) struct SemanticRefsCliArgs {
     #[arg(long, allow_hyphen_values = true)]
     path: Option<String>,
     #[command(flatten)]

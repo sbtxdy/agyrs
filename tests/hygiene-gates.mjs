@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -29,6 +30,7 @@ import {
   getManagedDocFiles,
   loadCargoMetadataDeps,
 } from "../scripts/check-hygiene.mjs";
+import { checkPublishedChangelog } from "../scripts/hygiene/docs.mjs";
 import { checkNativeBoundaries } from "../scripts/hygiene/rust.mjs";
 import { stripRustLex } from "../scripts/hygiene/source.mjs";
 import { parseToolManifest, resolveToolManifestBinary } from "../scripts/hygiene/manifest.mjs";
@@ -856,6 +858,37 @@ test("UNUSED_LIB_PUB_EXPORT catches unused lib exports and allows cross-crate, t
     "test_only_helper",
   ]) {
     assert.ok(!locations.some((l) => l.includes(`'${okSym}'`)), `unexpected unused: ${okSym} -> ${JSON.stringify(issues)}`);
+  }
+});
+
+test("published changelog permits new entries but protects every released section", () => {
+  const history = "## [2.0.0] - 2026-01-02\n\n- Feature\n\n## [1.0.0] - 2026-01-01\n\n- First release\n";
+  const baseline = { tag: "v2.0.0", sha256: createHash("sha256").update(history).digest("hex") };
+  const pending = "# Changelog\n\n## [Unreleased]\n\n- Next change\n\n";
+  assert.deepEqual(checkPublishedChangelog(pending + history.replaceAll("\n", "\r\n"), baseline), []);
+  assert.deepEqual(checkPublishedChangelog("## [10.0.0] - 2026-01-03\n\n" + history, baseline), []);
+  for (const changed of [
+    "", history.slice(history.indexOf("## [1.")), history + history,
+    "## [1.0.0] - 2026-01-01\n\n- Copied\n\n" + history,
+    "## [1.9.0] - 2026-01-01\n\n- Backdated\n\n" + history,
+    history.replace("- Feature", "- New feature\n- Feature"),
+    history.replace("First release", "Edited earlier release"),
+  ]) {
+    const [issue] = checkPublishedChangelog(pending + changed, baseline);
+    assert.equal(issue?.rule, "RELEASED_CHANGELOG");
+    assert.match(issue.fix, /v2\.0\.0.*Unreleased/);
+  }
+});
+
+test("architecture diagrams match the registered analyze action count", () => {
+  const count = parseToolManifest(readSchema(["--manifest"])).analyzeActions.length;
+  for (const lang of ["en", "zh"]) {
+    for (const theme of ["light", "dark"]) {
+      const file = `architecture-${lang}-${theme}.svg`;
+      const svg = fs.readFileSync(path.join(REPO_ROOT, "docs", "assets", file), "utf8");
+      const label = lang === "en" ? /(\d+) actions\b/ : /(\d+) 项分析/;
+      assert.equal(svg.match(label)?.[1], String(count), file);
+    }
   }
 });
 

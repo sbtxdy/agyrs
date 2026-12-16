@@ -171,6 +171,7 @@ async function s1McpFramingAndConcurrency() {
           "job_wait",
           "job_list",
           "job_kill",
+          "job_write",
         ],
       );
     } finally {

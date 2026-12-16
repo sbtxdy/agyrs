@@ -489,7 +489,7 @@ impl Context {
             .take(self.limit)
             .any(|command| command.contains("cargo test -p "))
         {
-            section.push_str("\n  (0 tests total = compilation only)");
+            section.push_str("\n  (Cargo success with 0 tests confirms compilation only)");
         }
         let scan_incomplete = Instant::now() >= self.deadline;
         let limited = checks.len() > self.limit;

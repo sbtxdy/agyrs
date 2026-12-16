@@ -20,7 +20,7 @@ fn schema_codex_host_and_qualified_names_follow_the_plugin_and_explicit_filters(
         &[("AGYRS_HOST_PROFILE", "generic")],
     );
     let tools = all["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 19);
+    assert_eq!(tools.len(), 20);
     let tool = |name: &str| {
         tools
             .iter()
@@ -54,6 +54,20 @@ fn schema_codex_host_and_qualified_names_follow_the_plugin_and_explicit_filters(
             &[]
         ),
         *tool("inspect")
+    );
+    assert_eq!(
+        schema(&["schema", "mcp__agyrs__job_write"], &[]),
+        *tool("job_write")
+    );
+    assert!(
+        tool("job_write")["_meta"]
+            .get("anthropic/alwaysLoad")
+            .is_none()
+    );
+    assert_eq!(tool("job_write")["annotations"]["readOnlyHint"], false);
+    assert_eq!(
+        tool("job_start")["inputSchema"]["properties"]["interactive"]["type"],
+        "boolean"
     );
     let filtered = schema(&["schema", "--host=codex", "--tools", "exec", "exec"], &[]);
     assert!(

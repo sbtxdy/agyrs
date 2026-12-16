@@ -6,7 +6,7 @@ use clap::Parser;
 use serde_json::{Map, Value, json};
 
 #[derive(Debug, Parser)]
-struct ChangesCliArgs {
+pub(super) struct ChangesCliArgs {
     #[arg(long)]
     target: Option<String>,
     #[arg(long)]
@@ -86,6 +86,43 @@ struct CheckpointCliArgs {
     words: Vec<String>,
 }
 
+fn checkpoint_action(words: &[String]) -> Result<Map<String, Value>, CliOutcome> {
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let mut payload = Map::new();
+    let action = match words.as_slice() {
+        ["list"] => "list",
+        ["mark", label] => {
+            payload.insert("label".into(), json!(label));
+            "mark"
+        }
+        ["rollback", target] => {
+            payload.insert("target".into(), json!(target));
+            "rollback"
+        }
+        ["diff", target] => {
+            payload.insert("target".into(), json!(target));
+            "diff"
+        }
+        _ => {
+            return Err(CliOutcome::usage_err(
+                "Use mark LABEL, list, diff TARGET or rollback TARGET.",
+            ));
+        }
+    };
+    payload.insert("action".into(), json!(action));
+    Ok(payload)
+}
+
+#[cfg(test)]
+pub(super) fn parse_readme_args(args: &[String]) -> Result<(), CliOutcome> {
+    let cli = parse_subcommand_args::<CheckpointCliArgs>("checkpoint", args)?
+        .ok_or_else(|| CliOutcome::usage_err("expected a checkpoint action"))?;
+    if cli.common.into_common_flags().wants_json(true, None) {
+        return Err(CliOutcome::usage_err("expected a positional action"));
+    }
+    checkpoint_action(&cli.words).map(|_| ())
+}
+
 pub(super) async fn run_checkpoint_cli(
     args: &[String],
     stdin: Option<&str>,
@@ -113,30 +150,7 @@ pub(super) async fn run_checkpoint_cli(
             )
             .await?
     } else {
-        let words: Vec<&str> = cli.words.iter().map(String::as_str).collect();
-        let mut payload = Map::new();
-        let action = match words.as_slice() {
-            ["list"] => "list",
-            ["mark", label] => {
-                payload.insert("label".into(), json!(label));
-                "mark"
-            }
-            ["rollback", target] => {
-                payload.insert("target".into(), json!(target));
-                "rollback"
-            }
-            ["diff", target] => {
-                payload.insert("target".into(), json!(target));
-                "diff"
-            }
-            _ => {
-                return Err(CliOutcome::usage_err(
-                    "Use mark LABEL, list, diff TARGET or rollback TARGET.",
-                ));
-            }
-        };
-        payload.insert("action".into(), json!(action));
-        (payload, None)
+        (checkpoint_action(&cli.words)?, None)
     };
     insert_opt(&mut payload, "plan_rev", cli.plan_rev);
     if let Some(val) = cli.dry_run {

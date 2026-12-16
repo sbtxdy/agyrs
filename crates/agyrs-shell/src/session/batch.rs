@@ -5,8 +5,8 @@
 use crate::exec::{ExecOptions, Heartbeat, Runtime};
 use crate::session::admission::elapsed_ms_since;
 use crate::session::batch_dag::{
-    DagNodeOutput, DagOutcome, DagScheduler, DagSkip, build_node_dep_env, settle_dag_node_outcome,
-    validate_dag_graph,
+    DagNodeOutput, DagOutcome, DagScheduler, DagSkip, InputRefs, append_warning,
+    build_node_dep_env, settle_dag_node_outcome,
 };
 use crate::session::batch_fit::fit_batch_to_compact_screen;
 use crate::session::foreground_result::DeferredScreenLog;
@@ -14,14 +14,11 @@ use crate::session::outcomes::{
     BatchFailureRow, BatchHandoffRow, BatchNotStartedItem, BatchNotStartedRow, BatchOutcome,
     ExecOutcome,
 };
-use crate::session::service::{
-    BatchItemExecOpts, ExecuteRequest, ExecutionService, OneShotExecInput,
-    validate_execute_request_with_cache,
-};
+use crate::session::service::{BatchItemExecOpts, ExecuteRequest, ExecutionService};
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{
-    FOREGROUND_MS, HEARTBEAT_MS, MAX_BATCH_COMMANDS, MAX_CONCURRENCY, MAX_TIMEOUT_MS,
-    MIN_TIMEOUT_MS, OUTPUT_CAP_BYTES, QUEUE_FLOOR_MS,
+    FOREGROUND_MS, HEARTBEAT_MS, MAX_BATCH_COMMANDS, MAX_CONCURRENCY, OUTPUT_CAP_BYTES,
+    QUEUE_FLOOR_MS,
 };
 use parking_lot::Mutex;
 use regex::Regex;
@@ -34,11 +31,13 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-const MAX_ITEM_NAME_UTF16: usize = 64;
-
 mod deserialize;
+mod pages;
+mod prepare;
 mod resume;
 mod summary;
+pub(super) use pages::BatchPages;
+pub use prepare::prepare_batch_items;
 pub(super) use resume::PendingBatches;
 pub(crate) use summary::summarize_failure_row;
 #[cfg(test)]
@@ -73,6 +72,9 @@ pub struct BatchCommandItem {
     pub timeout_ms: Option<u64>,
     pub login: Option<bool>,
     pub options: Option<ExecOptions>,
+    /// Best-effort priority for this preview within the shared compact response budget.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reserve_output_bytes: Option<usize>,
     #[serde(default)]
     pub raw_file: Option<bool>,
     #[serde(default)]
@@ -113,99 +115,10 @@ pub struct PreparedBatchItem {
     pub(crate) after: Vec<usize>,
     pub(crate) after_any: Vec<usize>,
     pub(crate) inputs: Vec<usize>,
+    pub(crate) input_refs: InputRefs,
     pub(crate) capture_stdout: bool,
     pub(crate) finally: bool,
     pub(crate) raw_file: bool,
-}
-
-/// Validate batch-level settings and every command item BEFORE dispatching the first item.
-///
-/// Batch-level errors report the top-level field name; per-item validation errors are
-/// prefixed with `commands[<0-based index>]: `.
-pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>, String> {
-    if req.commands.is_empty() || req.commands.len() > MAX_BATCH_COMMANDS {
-        return Err(format!(
-            "commands must contain between 1 and {MAX_BATCH_COMMANDS} items."
-        ));
-    }
-    if let Some(c) = req.concurrency
-        && (c == 0 || c > MAX_CONCURRENCY)
-    {
-        return Err(format!(
-            "concurrency must be between 1 and {MAX_CONCURRENCY}."
-        ));
-    }
-    if let Some(fms) = req.foreground_wait_ms
-        && (fms <= QUEUE_FLOOR_MS || fms > FOREGROUND_MS)
-    {
-        return Err(format!(
-            "foreground_wait_ms must be between {} and {FOREGROUND_MS}.",
-            QUEUE_FLOOR_MS + 1
-        ));
-    }
-    if let Some(tms) = req.timeout_ms
-        && !(MIN_TIMEOUT_MS..=MAX_TIMEOUT_MS).contains(&tms)
-    {
-        return Err(format!(
-            "timeout_ms must be between {MIN_TIMEOUT_MS} and {MAX_TIMEOUT_MS}."
-        ));
-    }
-    if let Some(ref shared_opts) = req.options {
-        shared_opts.validate_bounds_only()?;
-    }
-    let dag = validate_dag_graph(&req.commands)?;
-
-    let mut filter_cache: HashMap<(String, bool), Regex> = HashMap::new();
-    let mut prepared = Vec::with_capacity(req.commands.len());
-
-    for (index, item) in req.commands.iter().enumerate() {
-        if let Some(ref name) = item.name {
-            let len = name.encode_utf16().count();
-            if name.is_empty() || len > MAX_ITEM_NAME_UTF16 {
-                return Err(format!(
-                    "commands[{index}]: name must be 1 to {MAX_ITEM_NAME_UTF16} characters."
-                ));
-            }
-        }
-        let mut effective = OneShotExecInput {
-            command: (!item.command.is_empty()).then(|| item.command.clone()),
-            program: item.program.clone(),
-            args: item.args.clone(),
-            shell: item.shell.or(req.shell),
-            cwd: item.cwd.clone().or_else(|| req.cwd.clone()),
-            stdin: item.stdin.clone(),
-            login: item.login.or(req.login),
-            timeout_ms: item.timeout_ms.or(req.timeout_ms),
-            verify_record: None,
-            options: item.options.as_ref().map_or_else(
-                || req.options.clone().unwrap_or_default(),
-                |options| options.with_defaults(req.options.as_ref()),
-            ),
-        }
-        .into_execute_request()
-        .map_err(|msg| format!("commands[{index}]: {msg}"))?;
-        effective.one_shot = false;
-        let validated = validate_execute_request_with_cache(&effective, &mut filter_cache)
-            .map_err(|msg| format!("commands[{index}]: {msg}"))?;
-        prepared.push(PreparedBatchItem {
-            id: item.id.clone(),
-            mutex: item
-                .mutex
-                .as_ref()
-                .map(|tag| Arc::from(tag.to_ascii_lowercase())),
-            name: item.name.clone(),
-            request: effective,
-            filter: validated.filter,
-            after: dag.after[index].clone(),
-            after_any: dag.after_any[index].clone(),
-            inputs: dag.inputs[index].clone(),
-            capture_stdout: dag.inputs.iter().any(|sources| sources.contains(&index)),
-            finally: item.finally.unwrap_or(false),
-            raw_file: item.raw_file.unwrap_or(false),
-        });
-    }
-
-    Ok(prepared)
 }
 
 fn can_read_logs(service: &ExecutionService) -> bool {
@@ -368,6 +281,7 @@ async fn dispatch_or_skip_item(
         }
     };
     let has_dep_env = !extra_env.is_empty();
+    let warning = scheduler.and_then(|s| s.input_warning(idx, &extra_env));
     let res = shared
         .svc
         .execute_batch_item(
@@ -395,6 +309,9 @@ async fn dispatch_or_skip_item(
     } else {
         tag_result(ident, res.payload)
     };
+    if !is_not_started && let Some(warning) = warning {
+        append_warning(&mut tagged, warning);
+    }
     if is_not_started && tagged["timed_out"] == true {
         tagged["reason"] = json!(if item.finally {
             "finalizer_pending"
@@ -604,10 +521,13 @@ pub(crate) async fn run_batch_with_ctx(
     if !log_read {
         deferred_entries.clear();
     } else if snapshot.is_some() {
-        // A short failure can fit inline now, but the continuation drops both streams.
+        // The continuation drops both streams. Keep logs for failures and priority items.
         for (idx, retainer) in &deferred_entries {
             let slot = &mut slots[*idx];
-            if is_batch_failure(&slot.value, slot.clean_success) && slot.value["log_id"].is_null() {
+            if (is_batch_failure(&slot.value, slot.clean_success)
+                || req.commands[*idx].reserve_output_bytes.is_some())
+                && slot.value["log_id"].is_null()
+            {
                 retainer.retain_into(service.jobs(), &mut slot.value);
             }
         }
@@ -673,6 +593,7 @@ pub(crate) async fn run_batch_with_ctx(
             service.jobs(),
             omit_passing_output,
             budget.saturating_sub(if snapshot.is_some() { 64 } else { 0 }),
+            &req.commands,
         )
     } else {
         outcome.into_value()
@@ -684,6 +605,9 @@ pub(crate) async fn run_batch_with_ctx(
             .pending_batches
             .save(req, slots, &result["results"], dag.as_deref());
         result["resume_id"] = json!(id);
+    }
+    if let Some(budget) = compact_screen_budget {
+        result = service.batch_pages.first(result, budget);
     }
     Ok(result)
 }

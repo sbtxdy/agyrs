@@ -3,7 +3,7 @@
 use serde::Serialize;
 use std::borrow::Cow;
 
-pub const TOOL_NAMES: [&str; 7] = [
+pub const TOOL_NAMES: [&str; 8] = [
     "exec",
     "exec_batch",
     "job_start",
@@ -11,6 +11,7 @@ pub const TOOL_NAMES: [&str; 7] = [
     "job_wait",
     "job_list",
     "job_kill",
+    "job_write",
 ];
 
 pub const EAGER_TOOLS: [&str; 3] = ["exec", "exec_batch", "log_read"];
@@ -52,6 +53,9 @@ pub fn inspection_guide_body(filter: &ToolFilter) -> Cow<'static, str> {
         return Cow::Borrowed(READ_ONLY_SHELL_GUIDE);
     }
     let mut body = String::from("# agyrs-edit-shell\n\n## Tools\n");
+    if filter.is_enabled("job_write") {
+        body.push_str("- `job_write`: Send UTF-8 input or EOF to an interactive job.\n");
+    }
     if filter.is_enabled("job_kill") {
         body.push_str("- `job_kill`: Stop selected jobs.\n");
     }
@@ -148,7 +152,7 @@ fn canonical_tool_name(raw: &str) -> Option<&'static str> {
 impl ToolFilter {
     /// Parse optional `--tools` and `--eager-tools` comma-separated tool lists.
     ///
-    /// - `tools = None` enables all seven tools in canonical order.
+    /// - `tools = None` enables all shell tools in canonical order.
     /// - `eager_tools = None` marks enabled tools in [`EAGER_TOOLS`] as eager.
     /// - `eager_tools = Some("none")` marks all enabled tools as lazy (on-demand).
     pub fn parse(tools: Option<&str>, eager_tools: Option<&str>) -> Result<Self, String> {
@@ -368,7 +372,8 @@ mod tests {
         assert!(default.is_eager("exec_batch"));
         assert!(default.is_eager("log_read"));
         assert!(!default.is_eager("job_start"));
-        assert_eq!(TOOL_NAMES.len(), 7);
+        assert!(!default.is_eager("job_write"));
+        assert_eq!(TOOL_NAMES.len(), 8);
     }
 
     #[test]
@@ -407,6 +412,12 @@ mod tests {
         assert_eq!(ro_all.eager_tools(), &["log_read"]);
         assert!(!ro_all.is_enabled("exec"));
         assert!(!ro_all.is_enabled("job_kill"));
+        assert!(!ro_all.is_enabled("job_write"));
+        assert!(
+            !ToolFilter::parse(Some("job_write"), None)
+                .unwrap()
+                .can_execute()
+        );
 
         let ro_sub =
             ToolFilter::parse_with_read_only(Some("exec,job_wait,log_read"), None, true).unwrap();
@@ -426,7 +437,7 @@ mod tests {
         );
 
         let plugin_default = ToolFilter::parse(
-            Some("exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill"),
+            Some("exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill,job_write"),
             Some("exec"),
         )
         .unwrap();

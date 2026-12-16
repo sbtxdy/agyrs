@@ -34,18 +34,18 @@
     <path d="M9 14L17 21.5L9 29" stroke="#F8FAFC" stroke-width="3.2" stroke-linecap="round" stroke-linejoin="round"/>
     <path d="M15.5 32.5H21.5" stroke="#38BDF8" stroke-width="2.8" stroke-linecap="round"/>
     <path d="M30 8.5L21 22.5H26.5L24.5 35.5L33.5 21.5H28L30 8.5Z" fill="#FACC15"/>
-    <text x="54" y="21" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="20" font-weight="800" fill="#0F172A">agyrs v5.0.0 — Native Rust Dual-Engine Hybrid Architecture</text>
-    <text x="54" y="41" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="13" fill="#475569">Zero external rg / LSP / Node.js runtime dependencies · Single binary for MCP and CLI · Timings measured with v2.0.0</text>
+    <text x="54" y="21" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="20" font-weight="800" fill="#0F172A">agyrs — Native Rust Dual-Engine Hybrid Architecture</text>
+    <text x="54" y="41" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="13" fill="#475569">Self-contained static analysis · Local language servers for semantics · One binary for MCP and CLI · Timings from v2.0.0</text>
   </g>
 
   <!-- Top Layer: Host Client + Fast Path -->
   <g transform="translate(36, 86)">
     <!-- Host Card -->
     <rect x="0" y="0" width="688" height="86" rx="14" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.5"/>
-    <text x="22" y="30" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="16" font-weight="800" fill="#0F172A">AI Coding Host (Antigravity / Any Standard MCP Client)</text>
+    <text x="22" y="30" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="16" font-weight="800" fill="#0F172A">AI Coding Host (Antigravity routing example)</text>
     <text x="22" y="52" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="12.5" fill="#475569">Hybrid routing: keep lightweight single-file reads native, batch complex search/edit/shell work into Rust</text>
     <rect x="22" y="60" width="450" height="20" rx="10" fill="rgba(22,163,74,0.11)" stroke="rgba(22,163,74,0.38)" stroke-width="1"/>
-    <text x="247" y="74" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11" font-weight="700" fill="#15803D">4 Lifecycle Hooks · SessionStart / Pre/PostTool / PreInvocation</text>
+    <text x="247" y="74" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11" font-weight="700" fill="#15803D">4 Antigravity hooks · SessionStart / Pre/PostToolUse / PreInvocation</text>
 
     <!-- Connector Host -> Fast Path -->
     <line x1="688" y1="43" x2="732" y2="43" stroke="#94A3B8" stroke-width="2" stroke-dasharray="4 4" marker-end="url(#arrMuted)"/>
@@ -53,7 +53,7 @@
     <!-- Native Fast Path Card -->
     <rect x="740" y="0" width="308" height="86" rx="14" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5" stroke-dasharray="5 4"/>
     <text x="756" y="22" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="13.5" font-weight="800" fill="#0F172A">Native Fast-Path</text>
-    <text x="756" y="40" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="10.8" fill="#475569">• Single file ≤800L / known ranges → read_file</text>
+    <text x="756" y="40" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="10.8" fill="#475569">• Small files or ranges → read_file</text>
     <text x="756" y="55" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="10.8" fill="#475569">• Single-block tweak → edit_file / write_file</text>
     <text x="756" y="70" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="10.8" fill="#475569">• 1 compact read-only git cmd → run_command</text>
   </g>
@@ -65,7 +65,7 @@
   <g transform="translate(36, 210)">
     <rect x="0" y="0" width="1048" height="62" rx="14" fill="#FFFFFF" stroke="url(#hubGrad)" stroke-width="2"/>
     <text x="24" y="27" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="16.5" font-weight="800" fill="#0F172A">agyrs Unified Rust Binary (9.7 ms MCP Cold Start · Dual MCP + CLI)</text>
-    <text x="24" y="47" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="12.5" font-weight="600" fill="#B45309">Eager and lazy tool loading · Opt-in job_* · Host-specific inline budget · --hot-reload</text>
+    <text x="24" y="47" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="12.5" font-weight="600" fill="#B45309">Eager and lazy tool loading · Host-specific tool sets and inline budgets · --hot-reload</text>
   </g>
 
   <!-- Dual Connectors Hub -> Code Engine & Shell Engine -->
@@ -95,7 +95,7 @@
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
       <rect x="6" y="5" width="166" height="24" rx="6" fill="rgba(245,158,11,0.14)" stroke="rgba(217,119,6,0.45)" stroke-width="1"/>
       <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#B45309">outline / read_slices</text>
-      <text x="184" y="21.5" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="12.5" fill="#0F172A">32-lang API skeletons · rev-aware symbol slices</text>
+      <text x="184" y="21.5" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="12.5" fill="#0F172A">API skeletons · revisioned symbol slices</text>
     </g>
     <g transform="translate(22, 192)">
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
@@ -107,7 +107,7 @@
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
       <rect x="6" y="5" width="166" height="24" rx="6" fill="rgba(245,158,11,0.14)" stroke="rgba(217,119,6,0.45)" stroke-width="1"/>
       <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#B45309">analyze (MCP + CLI)</text>
-      <text x="184" y="21.5" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="12.5" fill="#0F172A">9 actions · 7 AST/graph + 2 lazy LSP</text>
+      <text x="184" y="21.5" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="12.5" fill="#0F172A">11 actions · 8 static + 1 status + 2 lazy LSP</text>
     </g>
   </g>
 
@@ -139,8 +139,8 @@
     <g transform="translate(22, 192)">
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
       <rect x="6" y="5" width="166" height="24" rx="6" fill="rgba(2,132,199,0.11)" stroke="rgba(2,132,199,0.4)" stroke-width="1"/>
-      <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#0369A1">job_* (opt-in)</text>
-      <text x="184" y="21.5" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="12.5" fill="#0F172A">Optional bg handoff (-ShellTools) · CTRL_BREAK</text>
+      <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#0369A1">job_*</text>
+      <text x="184" y="21.5" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="12.5" fill="#0F172A">Codex default · Antigravity via -ShellTools</text>
     </g>
     <g transform="translate(22, 234)">
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
@@ -151,5 +151,5 @@
   </g>
 
   <!-- Footer -->
-  <text x="560" y="620" text-anchor="middle" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="12" fill="#64748B">Windows unified single binary (agyrs.exe) · Optional code-only profile (-SkipShell) · Non-goals in specs/NON_GOALS.md</text>
+  <text x="560" y="620" text-anchor="middle" font-family="'Segoe UI', 'Inter', system-ui, -apple-system, sans-serif" font-size="12" fill="#64748B">Windows unified single binary (agyrs.exe) · Antigravity code-only profile (-SkipShell) · Non-goals in specs/NON_GOALS.md</text>
 </svg>

@@ -9,7 +9,8 @@ body:
       options:
         - Unified Windows MCP server (agyrs)
         - Standalone CLI
-        - Lifecycle hook (SessionStart / PreToolUse / PostToolUse / PreInvocation)
+        - Antigravity hook (SessionStart / PreToolUse / PostToolUse / PreInvocation)
+        - Codex hook (SessionStart / UserPromptSubmit / PreToolUse / PostToolUse)
         - Plugin install script
     validations:
       required: true
@@ -26,7 +27,7 @@ body:
     id: repro
     attributes:
       label: Steps to reproduce
-      description: Include the exact CLI command or MCP JSON arguments and minimal fixture if possible.
+      description: Share a minimal example. Replace tokens, credentials and private data in commands and MCP arguments with placeholders.
     validations:
       required: true
 
@@ -34,6 +35,9 @@ body:
     id: actual_expected
     attributes:
       label: Actual vs expected behavior
-      description: Paste full error output or unexpected diff/outline/search results.
+      description: |
+        Include only the relevant excerpt. Shell output and verification logs can contain unmasked credentials.
+        Redact secrets, private paths and sensitive source code before posting.
+        Report security vulnerabilities privately through GitHub Security Advisories.
     validations:
       required: true

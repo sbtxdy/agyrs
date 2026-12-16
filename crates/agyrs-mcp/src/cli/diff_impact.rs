@@ -62,7 +62,7 @@ impl DiffImpactFlags {
 }
 
 #[derive(Debug, Parser)]
-struct DiffImpactCliArgs {
+pub(super) struct DiffImpactCliArgs {
     #[command(flatten)]
     git_base: GitDiffBaseArgs,
     #[command(flatten)]

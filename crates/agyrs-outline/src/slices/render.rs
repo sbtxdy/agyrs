@@ -5,6 +5,7 @@ use agyrs_core::budget::{
     json_string_encoded_len, slice_prefix_for_json_budget, slice_safe_chars,
 };
 mod page;
+mod preview;
 use page::{Page, PendingPage};
 pub(super) use page::{PageError, Scope};
 

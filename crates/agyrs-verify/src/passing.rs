@@ -160,6 +160,8 @@ pub(crate) fn prepare_passing_output(
     }
 
     let mut cargo_targets = 0usize;
+    let mut empty_cargo_targets = 0usize;
+    let mut go_skips = 0usize;
     let mut totals = CargoTestResult::default();
     let tests = test_evidence(&lines, has_gap);
     let mut other_summaries: Vec<&str> = Vec::new();
@@ -183,11 +185,16 @@ pub(crate) fn prepare_passing_output(
         }
         if let Some(res) = parse_cargo_test_result_line(line) {
             cargo_targets += 1;
+            if res.passed == 0 && res.failed == 0 && res.measured == 0 {
+                empty_cargo_targets += 1;
+            }
             totals.passed = totals.passed.saturating_add(res.passed);
             totals.failed = totals.failed.saturating_add(res.failed);
             totals.ignored = totals.ignored.saturating_add(res.ignored);
             totals.measured = totals.measured.saturating_add(res.measured);
             totals.filtered = totals.filtered.saturating_add(res.filtered);
+        } else if !verbatim && line.starts_with("--- SKIP: ") {
+            go_skips += 1;
         } else if !verbatim && is_summary_line(line) {
             other_summaries.push(line);
         }
@@ -210,6 +217,12 @@ pub(crate) fn prepare_passing_output(
         }
         if totals.filtered > 0 {
             let _ = write!(s, ", {} filtered out", totals.filtered);
+        }
+        if empty_cargo_targets > 0 && empty_cargo_targets < cargo_targets {
+            let _ = write!(
+                s,
+                ", zero tests in {empty_cargo_targets}/{cargo_targets} targets"
+            );
         }
         let tail_start = other_summaries
             .len()
@@ -241,6 +254,19 @@ pub(crate) fn prepare_passing_output(
     let mut banner = String::new();
     if tests.ran == Some(false) {
         banner.push_str("Warning: test summaries report zero tests run.\n");
+    }
+    if !verbatim && tests.empty_go_packages > 0 {
+        let _ = writeln!(
+            banner,
+            "Go packages with zero tests in captured output: {}",
+            tests.empty_go_packages
+        );
+    }
+    if go_skips > 0 {
+        let _ = writeln!(
+            banner,
+            "Go tests/subtests skipped in captured output: {go_skips}"
+        );
     }
     if !verbatim && let Some(first) = first_warning {
         banner.push_str(&format_passing_warning_banner(warning_count, &first));

@@ -275,6 +275,10 @@ pub(super) fn job_metadata(
         audit_id: job.audit_id.as_deref(),
         warnings: &job.warnings,
     });
+    if let Some(closed) = job.handle.stdin_closed() {
+        map.insert("interactive".into(), json!(true));
+        map.insert("stdin_closed".into(), json!(closed));
+    }
     if let Some(receipt) = job.verification.get() {
         map.insert("verify_record".into(), receipt.clone());
     }

@@ -37,6 +37,72 @@ fn test_limits(max_retained_jobs: usize, max_spill: u64) -> RegistryLimits {
 }
 
 #[tokio::test]
+async fn shutdown_waits_for_delayed_finish_audit_before_flushing() {
+    let file = std::env::temp_dir().join(format!("agyrs-audit-drain-{}.jsonl", Uuid::new_v4()));
+    let reg = JobRegistry::with_limits(RegistryLimits {
+        audit_target: AuditTarget::Path(file.clone()),
+        ..test_limits(8, MAX_RETAINED_SPILL_BYTES)
+    });
+    let (entered, recording) = tokio::sync::oneshot::channel();
+    let (release, resume) = tokio::sync::oneshot::channel();
+    let check = crate::output::PendingCheck {
+        id: "pending".to_string(),
+        finish: Box::new(move |_| {
+            Box::pin(async move {
+                entered.send(()).unwrap();
+                resume.await.unwrap();
+                "failed".to_owned()
+            })
+        }),
+    };
+    let job = reg
+        .register_job_with_check(
+            JobRegistration {
+                mode: JobMode::Foreground,
+                audit_id: Some("aud-shutdown".into()),
+                runtime: Runtime::Bash,
+                command: "ping".into(),
+                cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+                handle: spawn_ping_handle(30),
+                requested_timeout_ms: 0,
+                queued_ms: 0,
+                warnings: Vec::new(),
+                spawn_error: None,
+            },
+            0,
+            Some(check),
+        )
+        .unwrap();
+    let mut shutdown = tokio::spawn(async move {
+        reg.kill_all_jobs().await;
+        crate::audit::flush_audit().await;
+    });
+    tokio::time::timeout(Duration::from_secs(5), recording)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(job.handle.is_settled());
+    assert!(job.is_running());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut shutdown)
+            .await
+            .is_err()
+    );
+    release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), shutdown)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let rows = crate::audit::query_audit(&file, &Default::default()).unwrap();
+    fs::remove_file(file).unwrap();
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0].phase.as_deref(), Some("finish"));
+    assert_eq!(rows[0].reason.as_deref(), Some("shutdown"));
+    assert_eq!(rows[0].job_id.as_deref(), Some(job.job_id.as_str()));
+}
+
+#[tokio::test]
 async fn enforces_background_and_active_quotas_while_allowing_foreground_handoff() {
     let reg = JobRegistry::with_limits(test_limits(8, MAX_RETAINED_SPILL_BYTES));
 

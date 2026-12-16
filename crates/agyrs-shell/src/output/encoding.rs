@@ -279,16 +279,12 @@ pub fn complete_utf16_end(bytes: &[u8], encoding: StreamEncoding) -> usize {
 
 /// Strip only a matching signature at the start of the stream.
 pub fn decode_utf16(bytes: &[u8], encoding: StreamEncoding, is_stream_start: bool) -> String {
-    let slice = if is_stream_start && encoding.has_utf16_bom(bytes) {
-        &bytes[2..]
-    } else {
-        bytes
-    };
-    encoding
-        .fallback_encoding()
-        .decode_without_bom_handling(slice)
-        .0
-        .into_owned()
+    decode_bytes_with_fallback(
+        bytes,
+        encoding,
+        is_stream_start,
+        encoding.fallback_encoding(),
+    )
 }
 
 /// Byte width of the GB18030 character at `bytes[i]`.
@@ -415,8 +411,18 @@ pub fn decode_bytes_with_fallback(
     is_stream_start: bool,
     fallback: &'static Encoding,
 ) -> String {
+    decode_bytes_with_loss(bytes, encoding, is_stream_start, fallback).0
+}
+
+/// Report decoder substitutions separately from genuine U+FFFD characters.
+pub(crate) fn decode_bytes_with_loss(
+    bytes: &[u8],
+    encoding: StreamEncoding,
+    is_stream_start: bool,
+    fallback: &'static Encoding,
+) -> (String, bool) {
     if bytes.is_empty() {
-        return String::new();
+        return (String::new(), false);
     }
     let encoding = if is_stream_start {
         encoding.resolve_bom(bytes)
@@ -424,17 +430,24 @@ pub fn decode_bytes_with_fallback(
         encoding
     };
     match encoding {
-        StreamEncoding::Utf16Le | StreamEncoding::Utf16Be => {
-            decode_utf16(bytes, encoding, is_stream_start)
+        StreamEncoding::Utf16Le | StreamEncoding::Utf16Be | StreamEncoding::Gb18030 => {
+            let bytes = if is_stream_start && encoding.has_utf16_bom(bytes) {
+                &bytes[2..]
+            } else {
+                bytes
+            };
+            let (text, had_errors) = encoding
+                .fallback_encoding()
+                .decode_without_bom_handling(bytes);
+            (text.into_owned(), had_errors)
         }
-        StreamEncoding::Gb18030 => GB18030.decode_without_bom_handling(bytes).0.into_owned(),
         StreamEncoding::Auto => {
             let bytes = if is_stream_start && starts_with_utf8_bom(bytes) {
                 &bytes[3..]
             } else {
                 bytes
             };
-            decode_auto_lines(bytes, bytes.len(), fallback)
+            decode_auto_lines_with_loss(bytes, bytes.len(), fallback)
         }
     }
 }
@@ -442,19 +455,26 @@ pub fn decode_bytes_with_fallback(
 /// Only emit bytes through `end`. A window may supply additional lookahead to
 /// identify a header split across lines at the page boundary.
 pub(super) fn decode_auto_lines(source: &[u8], end: usize, fallback: &'static Encoding) -> String {
+    decode_auto_lines_with_loss(source, end, fallback).0
+}
+
+fn decode_auto_lines_with_loss(
+    source: &[u8],
+    end: usize,
+    fallback: &'static Encoding,
+) -> (String, bool) {
     let bytes = &source[..end];
     // Fast path: strictly valid UTF-8.
     if let Ok(s) = std::str::from_utf8(bytes) {
-        return s.to_string();
+        return (s.to_string(), false);
     }
     if fallback == UTF_8 {
-        return String::from_utf8_lossy(bytes).into_owned();
+        return (String::from_utf8_lossy(bytes).into_owned(), true);
     }
     if !bytes.contains(&b'\n') {
-        return auto_line_fallback(source, end, fallback)
-            .decode_without_bom_handling(bytes)
-            .0
-            .into_owned();
+        let (text, had_errors) =
+            auto_line_fallback(source, end, fallback).decode_without_bom_handling(bytes);
+        return (text.into_owned(), had_errors);
     }
     let mut start = 0;
     let lines = bytes.split_inclusive(|&b| b == b'\n').map(move |line| {
@@ -466,18 +486,21 @@ pub(super) fn decode_auto_lines(source: &[u8], end: usize, fallback: &'static En
     if !has_valid_multibyte_utf8_line(bytes) && lines.clone().all(|(_, decoder)| decoder != UTF_8) {
         let (decoded, had_errors) = fallback.decode_without_bom_handling(bytes);
         if !had_errors {
-            return decoded.into_owned();
+            return (decoded.into_owned(), false);
         }
     }
+    let mut had_errors = false;
     let mut out = String::with_capacity(bytes.len());
     for (line, decoder) in lines {
         if let Ok(s) = std::str::from_utf8(line) {
             out.push_str(s);
         } else {
-            out.push_str(&decoder.decode_without_bom_handling(line).0);
+            let (text, replaced) = decoder.decode_without_bom_handling(line);
+            had_errors |= replaced;
+            out.push_str(&text);
         }
     }
-    out
+    (out, had_errors)
 }
 
 fn advance_gb_chars(raw: &[u8], text: &str) -> usize {

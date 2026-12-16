@@ -50,7 +50,7 @@ fn version_warning(output: &str) -> Option<String> {
         parts.next()?.parse::<u32>().ok()?,
     );
     (parts.next().is_none() && tuple >= (1, 5, 25)).then(|| format!(
-        "Antigravity CLI {version} and eager tools detected. If ACP reports a tool is not enabled, run sync-plugin.ps1 -ToolLoading lazy and start a new host session."
+        "Antigravity CLI {version} and eager tools detected. If ACP reports a tool is not enabled, run pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity -ToolLoading lazy and start a new host session."
     ))
 }
 
@@ -92,7 +92,11 @@ mod tests {
         )));
         assert!(version_warning("1.5.24").is_none());
         assert!(version_warning("unavailable").is_none());
-        assert!(version_warning("v1.5.25\r\n").is_some());
+        assert!(
+            version_warning("v1.5.25\r\n")
+                .unwrap()
+                .contains("-HostTarget Antigravity -ToolLoading lazy")
+        );
         assert!(version_warning("1.10.0").is_some());
     }
 }

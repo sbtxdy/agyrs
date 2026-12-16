@@ -172,7 +172,7 @@ impl ExecutionService {
         } else {
             let mut o = ExecOutcome::base_failure().with_audit_id(&admitted.audit_id);
             o.hint = Some(
-                "The command outlived its timeout and the tree kill could not be confirmed. Check the process by pid."
+                "Could not confirm that the process tree stopped. Check the process by pid."
                     .to_string(),
             );
             o
@@ -187,6 +187,14 @@ impl ExecutionService {
         sf_rec.pid = Some(handle.pid());
         sf_rec.duration_ms = Some(out.duration_ms);
         sf_rec.error_code = out.error_code.map(|c| c.as_str().to_string());
+        sf_rec.reason = Some(
+            if self.shutdown.is_cancelled() {
+                "Session closed before process tree stop could be confirmed."
+            } else {
+                "Process tree stop could not be confirmed."
+            }
+            .to_string(),
+        );
         spawn_session_audit(&self.audit_target, sf_rec);
 
         out.verify_record = check.map(|check| check.receipt("unknown"));
@@ -223,6 +231,7 @@ impl ExecutionService {
         };
         let mut rec = base_exec_audit(admitted, req, phase);
         rec.exit_code = Some(snapshot.exit_code);
+        rec.reason = snapshot.killed_by.map(|reason| reason.to_string());
         rec.error_code = error_code;
         rec.duration_ms = Some(snapshot.duration_ms);
         rec.pid = Some(handle.pid());

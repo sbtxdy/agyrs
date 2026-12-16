@@ -93,7 +93,7 @@ pub(crate) async fn run(args: Value, cwd: &Path, session: Option<&str>) -> ToolO
         report.verify,
         report.tests,
         if report.tests == "zero" {
-            " (0-test; compilation only)"
+            " (no tests ran)"
         } else {
             ""
         },

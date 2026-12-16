@@ -1,4 +1,4 @@
-//! Tier 6 MCP session adapter, seven-tool strict schemas, workspace
+//! Tier 6 MCP session adapter, strict tool schemas, workspace
 //! `roots/list` resolver, and rate-limited progress heartbeats.
 
 mod progress;

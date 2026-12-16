@@ -11,11 +11,12 @@ use crate::diff_impact::git::{
 };
 use crate::workspace_io::{
     compute_analyze_budget, is_posix_path_in_dir, read_current_text, reject_unknown_keys,
-    resolve_canonical_paths, validate_checked_cwd, validate_request_paths,
+    resolve_canonical_paths, validate_checked_cwd, validate_named_request_paths,
+    validate_request_paths,
 };
 use agyrs_core::args::{
-    PathListOptions, parse_path_list, parse_strict_optional_bool, parse_strict_optional_usize,
-    with_validation_example,
+    PathListOptions, parse_named_path_list, parse_path_list, parse_strict_optional_bool,
+    parse_strict_optional_usize, with_validation_example,
 };
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::is_test_path;
@@ -129,8 +130,9 @@ pub fn parse_repo_map_from_json(args: &Value) -> Result<RepoMapRequest, ToolOutp
     };
     let focus = match obj.get("focus") {
         None | Some(Value::Null) => Vec::new(),
-        Some(raw) => parse_path_list(
+        Some(raw) => parse_named_path_list(
             raw,
+            "focus",
             &PathListOptions {
                 tool_name: "repo_map",
                 example_json: EXAMPLE_REPO_MAP,
@@ -337,11 +339,15 @@ pub async fn run_repo_map_request(
             Ok(p) => p,
             Err(err) => return err,
         };
-    let raw_focus =
-        match validate_request_paths(&request.focus, MAX_REPO_MAP_PATHS, EXAMPLE_REPO_MAP, false) {
-            Ok(p) => p,
-            Err(err) => return err,
-        };
+    let raw_focus = match validate_named_request_paths(
+        "focus",
+        &request.focus,
+        MAX_REPO_MAP_PATHS,
+        EXAMPLE_REPO_MAP,
+    ) {
+        Ok(p) => p,
+        Err(err) => return err,
+    };
     let want_diff = request.diff || request.base.is_some() || request.staged;
     if want_diff
         && let Err(msg) = validate_base_and_staged_spec(request.base.as_deref(), request.staged)

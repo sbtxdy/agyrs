@@ -464,13 +464,23 @@ pub struct CargoTestResult {
 
 pub fn parse_cargo_test_result_line(line: &str) -> Option<CargoTestResult> {
     let trimmed = line.trim();
-    if !trimmed.starts_with("test result:") {
+    if !trimmed
+        .strip_prefix("test result:")?
+        .trim_start()
+        .starts_with("ok.")
+    {
         return None;
     }
+    parse_cargo_target_result(trimmed)
+}
+
+// Failed previews need both kinds of target. The passing and evidence paths
+// above must not count a failed target as a completed green run.
+pub(crate) fn parse_cargo_target_result(line: &str) -> Option<CargoTestResult> {
     let caps = static_re!(
-        r"^test result:\s+ok\.\s+(\d+)\s+passed;\s+(\d+)\s+failed(?:;\s+(\d+)\s+ignored)?(?:;\s+(\d+)\s+measured)?(?:;\s+(\d+)\s+filtered out)?"
+        r"^test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed(?:;\s+(\d+)\s+ignored)?(?:;\s+(\d+)\s+measured)?(?:;\s+(\d+)\s+filtered out)?"
     )
-    .captures(trimmed)?;
+    .captures(line)?;
     let parse_u64 = |idx: usize| caps.get(idx)?.as_str().parse::<u64>().ok();
     Some(CargoTestResult {
         passed: parse_u64(1)?,
@@ -649,6 +659,14 @@ pub(crate) fn is_unambiguous_test_pass_line(trimmed: &str) -> bool {
 }
 
 fn is_green_phase_line(trimmed: &str) -> bool {
+    // A successful target may have executed nothing or left tests out. Preserve
+    // that evidence when a later workspace target fails.
+    if trimmed == "running 0 tests"
+        || parse_cargo_test_result_line(trimmed)
+            .is_some_and(|r| r.passed == 0 || r.ignored > 0 || r.filtered > 0)
+    {
+        return false;
+    }
     if is_shared_build_progress_line(trimmed) {
         return true;
     }
@@ -696,6 +714,12 @@ fn looks_like_json_payload(trimmed: &str) -> bool {
     }
 }
 
+fn is_timed_pytest_summary(line: &str) -> bool {
+    let text = line.trim_matches('=').trim();
+    text.starts_with("no tests ran in ")
+        || (text.contains(" in ") && runners::pytest_count(text).is_some())
+}
+
 pub fn is_summary_line(line: &str) -> bool {
     let trimmed = line.trim();
     if trimmed.is_empty()
@@ -706,6 +730,9 @@ pub fn is_summary_line(line: &str) -> bool {
             .is_some_and(|(_, inner)| is_non_summary_progress_or_item_line(inner))
     {
         return false;
+    }
+    if is_timed_pytest_summary(trimmed) {
+        return true;
     }
     if trimmed.is_ascii() {
         static_bytes_re!(
@@ -725,8 +752,12 @@ pub(crate) fn is_test_runner_summary_line(line: &str) -> bool {
     let trimmed = line.trim();
     (trimmed.starts_with("Summary [") && trimmed.contains(" run:"))
         || trimmed.starts_with("test result:")
+        || trimmed == "running 0 tests"
+        || trimmed.starts_with("--- SKIP: ")
+        || parse_go_test_summary_count(trimmed) == Some(0)
         || trimmed.starts_with("Test Files ")
         || trimmed.starts_with("Test Suites:")
+        || is_timed_pytest_summary(trimmed)
         || trimmed.starts_with("Tests ")
         || trimmed.starts_with("Tests:")
         || trimmed.starts_with("ℹ fail ")

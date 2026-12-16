@@ -1,6 +1,7 @@
 //! Multi-query floored water-filling budget allocation, broad-scan tip, and hard UTF-8 ceiling.
 
 use super::budget_pack::format_budgeted_content_section;
+use super::diff_nav::format_omitted_diff_nav;
 use crate::parse::paging::{
     attach_text_cursor_if_fits, format_text_cursor, render_spilled_preview, text_cursor_overflows,
 };
@@ -367,6 +368,7 @@ pub(crate) fn finalize_batch_search_output(
             && let Some(spilled) =
                 agyrs_core::spill::spill_large_output("batch_search", validated_cwd, &full.text)
         {
+            let full_body = &full.text[..body_bytes];
             let limit = inline_max_bytes.saturating_sub(continuation::overhead(&extra));
             let mut output = spilled.paged_output(&full.text, limit, |limit| {
                 agyrs_core::spill::pack_spilled_output(
@@ -374,9 +376,12 @@ pub(crate) fn finalize_batch_search_output(
                     limit,
                     &spilled,
                     |chars, bytes| {
-                        render_spilled_preview(hint.as_deref(), chars, bytes, |c, b| {
-                            continuation::preview(&full.text[..body_bytes], c, b)
-                        })
+                        render_spilled_preview_with_diff_nav(
+                            full_body,
+                            hint.as_deref(),
+                            chars,
+                            bytes,
+                        )
                     },
                 )
             });
@@ -397,5 +402,142 @@ pub(crate) fn finalize_batch_search_output(
         text,
         is_error: false,
         structured_content: Some(metadata),
+    }
+}
+
+fn matched_prefix_lines(full_body: &str, preview: &str) -> usize {
+    full_body
+        .lines()
+        .zip(preview.lines())
+        .take_while(|(left, right)| left == right)
+        .count()
+}
+
+fn render_spilled_preview_with_diff_nav(
+    full_body: &str,
+    hint: Option<&str>,
+    chars: usize,
+    bytes: usize,
+) -> String {
+    let base = render_spilled_preview(hint, chars, bytes, |c, b| {
+        continuation::preview(full_body, c, b)
+    });
+    if !full_body.contains("diff --git ") {
+        return base;
+    }
+    let nav_budget = (bytes / 4).min(512);
+    let initial_seen = matched_prefix_lines(full_body, &base);
+    let Some(initial_nav) = format_omitted_diff_nav(full_body, initial_seen, nav_budget) else {
+        return base;
+    };
+    let combined_initial = match hint {
+        Some(h) => format!("{initial_nav}{h}"),
+        None => initial_nav,
+    };
+    let with_nav = render_spilled_preview(Some(&combined_initial), chars, bytes, |c, b| {
+        continuation::preview(full_body, c, b)
+    });
+    let final_seen = matched_prefix_lines(full_body, &with_nav);
+    if final_seen == initial_seen {
+        return with_nav;
+    }
+    // Recompute line numbers and omitted counts against the shrunk prefix while keeping
+    // the suffix within the same budget so `read_slices` start_line stays exact.
+    let refined_budget = combined_initial
+        .len()
+        .saturating_sub(hint.map_or(0, str::len))
+        .min(nav_budget);
+    let Some(refined_nav) = format_omitted_diff_nav(full_body, final_seen, refined_budget) else {
+        return base;
+    };
+    let combined_refined = match hint {
+        Some(h) => format!("{refined_nav}{h}"),
+        None => refined_nav,
+    };
+    render_spilled_preview(Some(&combined_refined), chars, bytes, |c, b| {
+        continuation::preview(full_body, c, b)
+    })
+}
+
+#[cfg(test)]
+mod diff_nav_tests {
+    use super::*;
+    use crate::parse::types::ExecutedQuerySection;
+    use agyrs_core::continuation::Coverage;
+
+    #[test]
+    fn finalize_batch_search_output_attaches_omitted_diff_nav_on_spill() {
+        let mut diff = String::from("## Query 1 [git] diff\n");
+        for idx in 0..8 {
+            diff.push_str(&format!(
+                "diff --git a/crates/mod_{idx}.rs b/crates/mod_{idx}.rs\n\
+                 index 1111111..2222222 100644\n\
+                 --- a/crates/mod_{idx}.rs\n\
+                 +++ b/crates/mod_{idx}.rs\n\
+                 @@ -1,2 +1,12 @@\n"
+            ));
+            for line in 0..12 {
+                diff.push_str(&format!(
+                    "+pub fn item_{idx}_{line}() -> usize {{ {line} }}\n"
+                ));
+            }
+        }
+        let section = ExecutedQuerySection {
+            header: "## Query 1 [git] diff".to_string(),
+            text: diff.clone(),
+            is_error: false,
+            content_result: None,
+            coverage: Coverage::default(),
+            result_page: None,
+        };
+        let cwd = std::env::temp_dir();
+        let config = ToolRuntimeConfig {
+            spill_enabled: true,
+            spill_max_chars: 65_536,
+            ..ToolRuntimeConfig::default()
+        };
+        let out = finalize_batch_search_output(&[section], &cwd, 1_400, 1_800, &config);
+        assert!(!out.is_error);
+        assert!(
+            out.text.contains("[omitted diff ("),
+            "spilled git diff must include omitted file navigation: {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("crates/mod_1.rs +"),
+            "split file must appear in omitted diff navigation: {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("crates/mod_2.rs +12 -0 L"),
+            "omitted diff navigation must include file stats and spill line number: {}",
+            out.text
+        );
+        let meta = out.structured_content.expect("spill continuation metadata");
+        let slice = &meta["cursor"]["arguments"]["slices"][0];
+        let spill_path = slice["path"].as_str().expect("spill path");
+        let start_line = slice["start_line"].as_u64().expect("start_line") as usize;
+        let spilled_lines: Vec<String> = std::fs::read_to_string(spill_path)
+            .expect("read spilled file")
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        // Extract `crates/mod_2.rs +12 -0 L<N>` and verify line N in the spilled file is its header.
+        let marker = "crates/mod_2.rs +12 -0 L";
+        let pos = out.text.find(marker).expect("mod_2 marker") + marker.len();
+        let line_no: usize = out.text[pos..]
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .parse()
+            .expect("parse L line number");
+        assert!(
+            line_no >= start_line,
+            "omitted file line {line_no} must be at or after continuation start_line {start_line}"
+        );
+        assert_eq!(
+            spilled_lines[line_no - 1],
+            "diff --git a/crates/mod_2.rs b/crates/mod_2.rs"
+        );
     }
 }

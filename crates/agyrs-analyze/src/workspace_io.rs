@@ -2,7 +2,7 @@
 
 use agyrs_core::args::{
     HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors, format_unknown_keys_error,
-    with_validation_example,
+    path_list_limit_error, with_validation_example,
 };
 use agyrs_core::budget::enforce_char_and_byte_budget;
 use agyrs_core::continuation::Coverage;
@@ -494,38 +494,53 @@ pub(crate) fn validate_request_paths(
             example_json,
         )));
     }
+    validate_named_request_paths("paths", paths, max_items, example_json)
+}
+
+pub(crate) fn validate_named_request_paths(
+    field: &str,
+    paths: &[String],
+    max_items: usize,
+    example_json: &str,
+) -> Result<Vec<String>, ToolOutput> {
     if paths.len() > max_items {
-        return Err(ToolOutput::err(format!(
-            "Error: limit exceeded (max {max_items} paths per call)."
+        return Err(ToolOutput::err(path_list_limit_error(field, max_items)));
+    }
+    paths
+        .iter()
+        .enumerate()
+        .map(|(i, raw)| validate_request_path(raw, format_args!("{field}[{i}]"), example_json))
+        .collect()
+}
+
+pub(crate) fn validate_request_path(
+    raw: &str,
+    label: impl std::fmt::Display,
+    example_json: &str,
+) -> Result<String, ToolOutput> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ToolOutput::err(with_validation_example(
+            &format!("Error: {label} must be a non-empty path string."),
+            example_json,
         )));
     }
-    let mut validated = Vec::with_capacity(paths.len());
-    for (i, raw) in paths.iter().enumerate() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return Err(ToolOutput::err(with_validation_example(
-                &format!("Error: paths[{i}] must be a non-empty path string."),
-                example_json,
-            )));
-        }
-        if is_windows_drive_relative_path(trimmed) {
-            return Err(ToolOutput::err(format!(
-                "Error: Windows drive-relative path is not allowed in paths[{i}]: {trimmed:?} (use a full drive-letter path like D:/path/to/repo)"
-            )));
-        }
-        if is_windows_reserved_device_path(trimmed) {
-            return Err(ToolOutput::err(format!(
-                "Error: Windows reserved device path is not allowed in paths[{i}]: {trimmed:?}"
-            )));
-        }
-        if has_windows_ntfs_ads(trimmed) {
-            return Err(ToolOutput::err(format!(
-                "Error: Windows NTFS alternate data stream path is not allowed in paths[{i}]: {trimmed:?}"
-            )));
-        }
-        validated.push(trimmed.to_string());
+    if is_windows_drive_relative_path(trimmed) {
+        return Err(ToolOutput::err(format!(
+            "Error: Windows drive-relative path is not allowed in {label}: {trimmed:?} (use a full drive-letter path like D:/path/to/repo)"
+        )));
     }
-    Ok(validated)
+    if is_windows_reserved_device_path(trimmed) {
+        return Err(ToolOutput::err(format!(
+            "Error: Windows reserved device path is not allowed in {label}: {trimmed:?}"
+        )));
+    }
+    if has_windows_ntfs_ads(trimmed) {
+        return Err(ToolOutput::err(format!(
+            "Error: Windows NTFS alternate data stream path is not allowed in {label}: {trimmed:?}"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 #[cfg(test)]

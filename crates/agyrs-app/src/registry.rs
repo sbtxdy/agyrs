@@ -66,22 +66,23 @@ pub(crate) fn moved_tool_hint(name: &str, help: bool) -> Option<String> {
                 "dep_graph" => " <PATHS...> --direction both",
                 "symbol_refs" => " <SYMBOL>",
                 "pack_context" | "diagnostics" => " <PATHS...>",
-                "semantic_refs" => " <PATH> [SYMBOL]",
+                "semantic_refs" => " --symbol <NAME> [--scope <PATH>]",
+                "patch_impact" => " --patch <TEXT>",
                 "lsp_status" => " status",
                 _ => "",
             };
             (canonical, cli, args)
         };
-    let example = if cli == "analyze" {
-        format!(" {canonical}")
+    let command = if cli == "analyze" {
+        format!("agyrs analyze {canonical}")
     } else {
-        example.into()
+        format!("agyrs {cli}")
     };
     let mut msg = if help {
-        format!("Tool '{name}' moved to CLI: run 'agyrs {cli} --help'")
+        format!("Tool '{name}' moved to CLI: run '{command} --help'")
     } else {
         format!(
-            "MCP error -32602: Tool '{canonical}' not found; moved to CLI: run 'agyrs {cli}{example}'"
+            "MCP error -32602: Tool '{canonical}' not found; moved to CLI: run '{command}{example}'"
         )
     };
     if !help {
@@ -683,7 +684,7 @@ mod tests {
         ] {
             assert!(defaults.find(expected).is_some(), "missing {expected}");
         }
-        for omitted in ["job_start", "job_wait", "job_list", "job_kill"] {
+        for omitted in ["job_start", "job_wait", "job_list", "job_kill", "job_write"] {
             assert!(
                 defaults.find(omitted).is_none(),
                 "default unified profile must omit {omitted}"
@@ -725,8 +726,15 @@ mod tests {
                 .expect("all")
                 .enabled
                 .len(),
-            19
+            20
         );
+        let writer = Registry::select(Profile::All, Some("job_write"), None, false).unwrap();
+        assert!(
+            !writer.can_execute(),
+            "job input must not enable inline commands"
+        );
+        assert!(!writer.can_edit());
+        assert!(Registry::select(Profile::All, Some("job_write"), None, true).is_err());
         let job_wait_only =
             Registry::select(Profile::All, Some("job_wait"), None, false).expect("job_wait");
         assert_eq!(
@@ -1050,7 +1058,7 @@ mod tests {
         let all = Registry::select(Profile::All, Some(&all_names), None, false)
             .expect("all catalog tools");
         let defs = all.definitions();
-        assert_eq!(defs.len(), 19);
+        assert_eq!(defs.len(), 20);
         for def in &defs {
             let name = def["name"].as_str().expect("tool name");
             assert!(
@@ -1211,7 +1219,8 @@ mod tests {
             ("symbol_refs", "refs", Some("symbol_refs")),
             ("refs", "refs", Some("symbol_refs")),
             ("repo_map", "repo-map", Some("repo_map")),
-            ("task_context", "analyze", Some("task_context")),
+            ("task_context", "analyze task_context", Some("task_context")),
+            ("patch_impact", "analyze patch_impact", Some("patch_impact")),
             ("pack_context", "pack", Some("pack_context")),
             ("pack", "pack", Some("pack_context")),
             ("diagnostics", "diagnostics", Some("diagnostics")),

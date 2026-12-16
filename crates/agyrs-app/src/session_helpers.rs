@@ -306,6 +306,11 @@ mod tests {
                 "agyrs diff-impact",
                 "diff_impact",
             ),
+            (
+                "patch_impact",
+                "agyrs analyze patch_impact --patch <TEXT>",
+                "patch_impact",
+            ),
             ("dep_graph", "agyrs dep-graph", "dep_graph"),
             ("affected_tests", "agyrs affected-tests", "affected_tests"),
             ("symbol_refs", "agyrs refs", "symbol_refs"),
@@ -324,12 +329,12 @@ mod tests {
             ),
             (
                 "semantic_refs",
-                "agyrs semantic-refs <PATH> [SYMBOL]",
+                "agyrs semantic-refs --symbol <NAME> [--scope <PATH>]",
                 "semantic_refs",
             ),
             (
                 "semantic-refs",
-                "agyrs semantic-refs <PATH> [SYMBOL]",
+                "agyrs semantic-refs --symbol <NAME> [--scope <PATH>]",
                 "semantic_refs",
             ),
         ] {

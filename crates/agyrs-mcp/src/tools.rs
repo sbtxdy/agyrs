@@ -1,4 +1,7 @@
+mod analyze_schema;
 mod edit_schema;
+pub(crate) use analyze_schema::ANALYZE_PATH_LIMITS;
+use analyze_schema::build_analyze_definition;
 pub use edit_schema::build_apply_edits_definition;
 
 use crate::edit_services::EditServices;
@@ -6,10 +9,8 @@ use crate::protocol::{RegisteredTool, ToolCallOverrides};
 use crate::roots::extract_abs_targets_for_tool;
 use crate::schema::{s_bool, s_enum, s_int, s_str, s_str_array, tool_annotations};
 use agyrs_analyze::{
-    MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_PACK_FILES, MAX_REFS_RESULTS,
-    MAX_REPO_MAP_FILES, MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES,
-    MIN_REFS_RESULTS, MIN_REPO_MAP_FILES, run_affected_tests_json, run_analyze, run_dep_graph,
-    run_diff_impact, run_pack_context, run_repo_map, run_symbol_refs,
+    run_affected_tests_json, run_analyze, run_dep_graph, run_diff_impact, run_pack_context,
+    run_repo_map, run_symbol_refs,
 };
 use agyrs_core::limits::{
     DEFAULT_OUTLINE_MIN_MAX_CHARS, DEFAULT_SEARCH_MIN_MAX_CHARS, HostKind, HostProfile,
@@ -465,164 +466,6 @@ fn build_checkpoint_definition(inline_max_bytes: usize) -> Value {
 pub static ANALYZE_ACTIONS: std::sync::LazyLock<Vec<&str>> =
     std::sync::LazyLock::new(|| agyrs_analyze::arguments::action_names().collect());
 
-fn build_analyze_definition(inline_max_bytes: usize) -> Value {
-    let mut props = Map::new();
-    for (k, v) in [
-        (
-            "action",
-            s_enum(&ANALYZE_ACTIONS, "Analysis action to run."),
-        ),
-        ("cwd", s_str("Repository root.")),
-        ("patch", s_str("Codex *** Begin Patch text (patch_impact).")),
-        (
-            "query",
-            s_str("Task keywords. Omit query and symbol for module map."),
-        ),
-        ("since_rev", s_str("Previous task_context view_rev.")),
-        (
-            "history_impact",
-            s_bool("Git co-change hints (affected_tests)."),
-        ),
-        (
-            "paths",
-            s_str_array(None, 200, "Target file or directory paths."),
-        ),
-        (
-            "path",
-            s_str("Target file or project (diagnostics, semantic_refs, lsp_status)."),
-        ),
-        (
-            "language",
-            s_str("LSP language for lsp_status project discovery."),
-        ),
-        ("line", s_int(1, None, "1-based line (semantic_refs).")),
-        (
-            "character",
-            s_int(0, None, "0-based UTF-16 column (semantic_refs)."),
-        ),
-        (
-            "include_declaration",
-            s_bool("Include declaration (semantic_refs)."),
-        ),
-        (
-            "severity",
-            s_enum(
-                &["error", "warning", "info", "hint"],
-                "Min severity (diagnostics).",
-            ),
-        ),
-        ("base", s_str("Git ref or range.")),
-        ("staged", s_bool("Inspect staged changes.")),
-        ("with_callers", s_bool("Include callers (diff/patch).")),
-        ("with_tests", s_bool("Suggest tests (diff/patch).")),
-        (
-            "max_callers_per_symbol",
-            s_int(
-                MIN_CALLERS_PER_SYMBOL,
-                Some(MAX_CALLERS_PER_SYMBOL),
-                "Max callers per symbol.",
-            ),
-        ),
-        (
-            "direction",
-            s_enum(&["both", "deps", "rdeps"], "Graph direction (dep_graph)."),
-        ),
-        (
-            "depth",
-            s_int(
-                MIN_DEP_GRAPH_DEPTH,
-                Some(MAX_DEP_GRAPH_DEPTH),
-                "Hop depth (dep_graph).",
-            ),
-        ),
-        ("detect_cycles", s_bool("Detect cycles (dep_graph).")),
-        (
-            "include_external",
-            s_bool("Include external imports (dep_graph)."),
-        ),
-        ("exclude_tests", s_bool("Skip test files.")),
-        (
-            "symbol",
-            s_str("Target (task_context impact, symbol_refs, semantic_refs)."),
-        ),
-        (
-            "def_file",
-            s_str("Defining file (task_context/symbol_refs)."),
-        ),
-        ("include_imports", s_bool("Include imports (symbol_refs).")),
-        (
-            "max_results",
-            s_int(
-                MIN_REFS_RESULTS,
-                Some(MAX_REFS_RESULTS),
-                "Max results (symbol_refs/diagnostics/semantic_refs).",
-            ),
-        ),
-        ("focus", s_str_array(None, 200, "Focus seeds (repo_map).")),
-        ("diff", s_bool("Seed from git diff.")),
-        (
-            "mode",
-            s_enum(&["auto", "signatures", "names"], "Map style (repo_map)."),
-        ),
-        (
-            "max_files",
-            s_int(
-                MIN_REPO_MAP_FILES.min(MIN_PACK_FILES),
-                Some(MAX_REPO_MAP_FILES.max(MAX_PACK_FILES)),
-                "Max files (repo_map/pack_context).",
-            ),
-        ),
-        ("exported_only", s_bool("Exported symbols only (repo_map).")),
-        (
-            "include",
-            s_str_array(None, 200, "Include globs (pack_context)."),
-        ),
-        (
-            "exclude",
-            s_str_array(None, 200, "Exclude globs (pack_context)."),
-        ),
-        (
-            "from_deps",
-            s_int(
-                MIN_DEP_GRAPH_DEPTH,
-                Some(MAX_DEP_GRAPH_DEPTH),
-                "Dep hops (pack_context).",
-            ),
-        ),
-        ("include_rdeps", s_bool("Include rdeps (pack_context).")),
-        (
-            "compress",
-            s_enum(&["none", "deps", "skeleton"], "Compression (pack_context)."),
-        ),
-        (
-            "line_numbers",
-            s_bool("Prefix line numbers (pack_context)."),
-        ),
-        (
-            "max_chars",
-            s_int(
-                crate::lsp_tools::MIN_LSP_CHARS.min(inline_max_bytes),
-                Some(inline_max_bytes),
-                "Output char budget.",
-            ),
-        ),
-    ] {
-        props.insert(k.to_string(), v);
-    }
-    json!({
-        "name": "analyze",
-        "title": "Analyze repository",
-        "description": format!("Start with task_context: module map, query for code/rules/tests or symbol for pre-edit impact. Actions: {} ({inline_max_bytes}B max).", ANALYZE_ACTIONS.join(", ")),
-        "annotations": tool_annotations(true),
-        "inputSchema": {
-            "type": "object",
-            "required": ["action"],
-            "additionalProperties": false,
-            "properties": Value::Object(props)
-        }
-    })
-}
-
 fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
     let slice_props = json!({
         "path": {"type": "string"},
@@ -647,12 +490,13 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
         "inputSchema": {
             "type": "object", "required": ["slices"], "additionalProperties": false,
             "properties": {
-                "cwd": s_str("Workspace root."),
+                "cwd": {"type":"string"},
                 "encoding": s_str("auto, utf-8, utf-16le/be, gb18030, gbk."),
-                "session_id": s_str("History scope."),
+                "session_id": {"type":"string"},
                 "since_rev": s_str("One file; resident function diff."),
-                "dedup": s_bool("Skip unchanged ranges read this session."),
-                "max_chars": s_int(agyrs_core::limits::MIN_SLICE_MAX_CHARS.min(inline_max_bytes), Some(inline_max_bytes), "Char budget."),
+                "dedup": s_bool("Skip unchanged session reads."),
+                "max_chars": {"type":"integer","minimum":agyrs_core::limits::MIN_SLICE_MAX_CHARS.min(inline_max_bytes),"maximum":inline_max_bytes},
+                "preview_lines": s_int(1, None, "Head of one path + omitted symbols."),
                 "skeleton_fallback": s_bool("Summarize oversized symbols."),
                 "slices": {
                     "type": "array", "minItems": 1, "maxItems": 30,

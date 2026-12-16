@@ -167,7 +167,7 @@ fn compact_cargo_rows_preserve_compilation_only_notice_once() {
     assert_eq!(
         report
             .text
-            .matches("0 tests total = compilation only")
+            .matches("Cargo success with 0 tests confirms compilation only")
             .count(),
         1
     );
