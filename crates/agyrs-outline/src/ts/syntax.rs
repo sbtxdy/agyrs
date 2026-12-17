@@ -335,11 +335,13 @@ fn normalize_powershell_missing_comparison_ops(source: &str) -> Option<String> {
                 if let Some((_, to)) = REPLACEMENTS.iter().find(|(from, _)| {
                     rest.len() >= from.len()
                         && rest[..from.len()].eq_ignore_ascii_case(from)
-                        && !rest.get(from.len()).is_some_and(|b| {
-                            !b.is_ascii()
-                                || b.is_ascii_alphanumeric()
-                                || matches!(b, b'_' | b'-' | b':')
-                        })
+                        && match &rest[from.len()..] {
+                            // A number may touch the operator. Keep `--1` out of the retry.
+                            [b'-', b'0'..=b'9', ..] | [b'-', b'.', b'0'..=b'9', ..] => true,
+                            [b'-' | b'_' | b':', ..] => false,
+                            [b, ..] => b.is_ascii() && !b.is_ascii_alphabetic(),
+                            [] => true,
+                        }
                 }) {
                     let buf = out.get_or_insert_with(|| bytes.to_vec());
                     buf[i..i + to.len()].copy_from_slice(to);

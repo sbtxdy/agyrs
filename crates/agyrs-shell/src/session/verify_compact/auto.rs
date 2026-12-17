@@ -16,6 +16,9 @@ pub(super) enum Runner {
     Pytest,
     Go,
     Script,
+    Npm,
+    Yarn,
+    Make,
 }
 
 impl Runner {
@@ -78,16 +81,17 @@ impl Runner {
             "python" | "python3" | "py" if first == Some("-m") && second == Some("pytest") => {
                 Self::Pytest
             }
-            "npm" | "pnpm" | "yarn" | "bun" if matches!(first, Some("test" | "run")) => {
-                Self::Script
-            }
+            "npm" | "pnpm" if matches!(first, Some("test" | "run")) => Self::Npm,
+            "yarn" if matches!(first, Some("test" | "run")) => Self::Yarn,
+            "bun" if matches!(first, Some("test" | "run")) => Self::Script,
             "npx" | "pnpx"
                 if matches!(first, Some("vitest" | "jest"))
                     || (first == Some("tsx") && second.is_some_and(is_script_path)) =>
             {
                 Self::Script
             }
-            "vitest" | "jest" | "just" | "make" => Self::Script,
+            "make" => Self::Make,
+            "vitest" | "jest" | "just" => Self::Script,
             "cargo-nextest"
                 if first == Some("run") || (first == Some("nextest") && second == Some("run")) =>
             {
@@ -103,6 +107,10 @@ impl Runner {
         // Leave requested formats and explicit test output untouched even when
         // the other stream contains ordinary build diagnostics.
         (!args.iter().any(|arg| runner.wants_raw_output(arg))).then_some(runner)
+    }
+
+    fn is_script(self) -> bool {
+        matches!(self, Self::Script | Self::Npm | Self::Yarn | Self::Make)
     }
 
     fn wants_raw_output(self, arg: &str) -> bool {
@@ -136,7 +144,7 @@ impl Runner {
         }
         // Script wrappers may accept mixed-case options, particularly PowerShell.
         let normalized;
-        let flag = if self == Self::Script {
+        let flag = if self.is_script() {
             normalized = flag.to_ascii_lowercase();
             if matches!(
                 normalized.as_str(),
@@ -167,6 +175,7 @@ impl Runner {
     }
 
     pub(super) fn matches(self, stdout: &str, stderr: &str) -> bool {
+        let script = self.is_script();
         let mut evidence = false;
         for (index, stream) in [stdout, stderr].into_iter().enumerate() {
             let stripped;
@@ -179,23 +188,18 @@ impl Runner {
             // Machine output can follow a runner banner or progress line.
             let mut separator = None;
             let mut node_total = false;
-            let mut saw_non_empty = false;
-            let mut all_preamble = self == Self::Script;
             for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                saw_non_empty = true;
                 if line.starts_with("diff --git ")
                     || super::is_structured_record(line)
-                    || (matches!(self, Self::Go | Self::Script) && is_go_data(line))
-                    || (self == Self::Script
+                    || ((self == Self::Go || script) && is_go_data(line))
+                    || (script
                         && (line.starts_with("+++ ")
                             || (line.starts_with('<') && line.contains('>'))))
                 {
                     return false;
                 }
-                let preamble = self == Self::Script && is_script_preamble(line);
-                all_preamble &= preamble;
                 // A single TAP comment (e.g. "# fail 0") can be ordinary script output.
-                if self == Self::Script
+                if script
                     && let Some((key, count)) = line
                         .strip_prefix("# ")
                         .or_else(|| line.strip_prefix("ℹ "))
@@ -205,10 +209,8 @@ impl Runner {
                     node_total |= key == "tests";
                     evidence |= node_total && matches!(key, "pass" | "fail");
                 }
-                if self.is_marker(line) || preamble {
-                    if self.is_marker(line) {
-                        evidence = true;
-                    }
+                if self.is_marker(line) {
+                    evidence = true;
                     separator = None;
                 } else {
                     if separator.is_some_and(|sep: char| line.contains(sep)) {
@@ -219,11 +221,43 @@ impl Runner {
             }
             // Build chatter on stderr cannot authorize replacing an unrelated stdout,
             // unless stdout consists solely of recognized script-wrapper banners.
-            if index == 0 && !evidence && saw_non_empty && !all_preamble {
-                return false;
+            if index == 0 && !evidence {
+                let stdout = text.trim();
+                if !stdout.is_empty() && !self.is_wrapper_output(stdout) {
+                    return false;
+                }
             }
         }
         evidence
+    }
+
+    // Match the complete banner from the invoked tool. A script can print arbitrary
+    // rows beginning with the same prompt, even after a real package header.
+    fn is_wrapper_output(self, stdout: &str) -> bool {
+        static NPM: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"^> (?:test|\S+@\d+\.\d+\.\d+(?:[-+]\S+)? [\w.:-]+",
+                r"(?: (?:[A-Za-z]:[\\/]|/)[^\r\n]*)?)\r?\n> \S[^\r\n]*$"
+            ))
+            .expect("valid npm/pnpm script banner")
+        });
+        static YARN: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"^yarn (?:run|test) v\d+\.\d+\.\d+\r?\n\$ \S[^\r\n]*",
+                r"(?:\r?\n(?:Done in \d+(?:\.\d+)?s\.|info Visit https://yarnpkg\.com/[^\r\n]*))?$"
+            ))
+            .expect("valid Yarn script banner")
+        });
+        static MAKE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"^make\[\d+\]: (?:Entering|Leaving) directory '.+'$")
+                .expect("valid make directory banner")
+        });
+        match self {
+            Self::Npm => NPM.is_match(stdout),
+            Self::Yarn => YARN.is_match(stdout),
+            Self::Make => stdout.lines().all(|line| MAKE.is_match(line.trim())),
+            _ => false,
+        }
     }
 
     pub(super) fn is_marker(self, line: &str) -> bool {
@@ -261,7 +295,7 @@ impl Runner {
             }
             Self::Pytest => PYTEST.is_match(line.trim_matches('=').trim()),
             Self::Go => line.starts_with("--- FAIL: ") || GO.is_match(line),
-            Self::Script => {
+            Self::Script | Self::Npm | Self::Yarn | Self::Make => {
                 SCRIPT_TEST.is_match(line.trim_matches('=').trim())
                     || (line.starts_with("Summary [") && line.contains(" run:"))
                     || line.starts_with("error: could not compile ")
@@ -269,19 +303,6 @@ impl Runner {
             }
         }
     }
-}
-
-// Unambiguous wrapper headers/footers that carry no user payload when the
-// underlying test runner (e.g. Jest, cargo-nextest, rustc) writes to stderr.
-fn is_script_preamble(line: &str) -> bool {
-    line.starts_with("> ")
-        || line.starts_with("$ ")
-        || line.starts_with("==> ")
-        || line.starts_with("yarn run v")
-        || (line.starts_with("Done in ") && line.ends_with("s."))
-        || line.starts_with("info Visit https://yarnpkg.com/")
-        || (line.starts_with("make[")
-            && (line.contains("]: Entering directory ") || line.contains("]: Leaving directory ")))
 }
 
 // Only admit an unambiguous script position. Avoid reinterpreting shell flags,

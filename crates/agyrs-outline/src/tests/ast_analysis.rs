@@ -143,6 +143,35 @@ fn check_syntax_reports_clean_broken_and_unsupported_paths() {
 }
 
 #[test]
+fn check_syntax_accepts_powershell_in_operators_adjacent_to_numbers() {
+    let analyzer = TreeSitterAstAnalyzer;
+    let path = Path::new("numbers.ps1");
+    for source in [
+        "$v -cin -1,2",
+        "$v -cin-1,2",
+        "$v -cin1,2",
+        "$v -cnotin-1,2",
+        "$v -IIN-0.5,2",
+        "$v -inotin17,2",
+        "$v -iin+1,2",
+        "$v -cnotin-.5,2",
+    ] {
+        let report = analyzer.check_syntax(path, source);
+        assert!(
+            report.supported && report.issues.is_empty(),
+            "{source}: {report:?}"
+        );
+    }
+    for source in ["$v -cin--1,2", "$v -cin1,", "$v -cnotin-1a,2"] {
+        let report = analyzer.check_syntax(path, source);
+        assert!(
+            report.supported && !report.issues.is_empty(),
+            "{source}: {report:?}"
+        );
+    }
+}
+
+#[test]
 fn check_syntax_accepts_powershell_case_in_and_notin_operators_without_hiding_errors() {
     let analyzer = TreeSitterAstAnalyzer;
 

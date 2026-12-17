@@ -12,6 +12,11 @@ fn auto_requires_a_simple_build_command_and_rejects_format_flags() {
         ("pytest -k 'with spaces'", Runner::Pytest),
         ("go test ./...", Runner::Go),
         ("go test -v -run TestFast -count=1 ./...", Runner::Go),
+        ("npm test", Runner::Npm),
+        ("npm run test:unit", Runner::Npm),
+        ("pnpm test", Runner::Npm),
+        ("yarn test", Runner::Yarn),
+        ("make test", Runner::Make),
     ] {
         for shell in [Runtime::Bash, Runtime::Pwsh] {
             let request = ExecuteRequest {
@@ -330,10 +335,6 @@ fn auto_script_wrapper_accepts_test_runners_and_rejects_inline_or_structured_dat
     for command in [
         "node bench_fixtures/big_test_log.mjs",
         "node --test tests/auth.test.mjs",
-        "npm test",
-        "npm run test:unit",
-        "pnpm test",
-        "yarn test",
         "bun test",
         "npx vitest run",
         "vitest run",
@@ -343,7 +344,6 @@ fn auto_script_wrapper_accepts_test_runners_and_rejects_inline_or_structured_dat
         "powershell -NoLogo -f check.ps1",
         "npx tsx tests/run.ts",
         "just test",
-        "make test",
         "cargo-nextest run",
         "cargo-nextest nextest run",
         "python scripts/run_tests.py",
@@ -439,6 +439,22 @@ fn auto_script_wrapper_accepts_test_runners_and_rejects_inline_or_structured_dat
 }
 
 #[test]
+fn auto_keeps_prompt_like_script_reports_when_only_stderr_has_test_results() {
+    let summary = "Tests: 1 passed, 1 total\n";
+    for command in ["node report.mjs", "npm run report", "yarn run report"] {
+        let runner = Runner::for_command(&ExecuteRequest {
+            command: command.into(),
+            ..Default::default()
+        })
+        .unwrap();
+        for prefix in ["> ", "$ ", "==> "] {
+            let report = format!("{prefix}report row 100: 1234567890\n").repeat(100);
+            assert!(!runner.matches(&report, summary), "{command}: {prefix}");
+        }
+    }
+}
+
+#[test]
 fn auto_script_wrapper_requires_unambiguous_log_evidence() {
     let summary = "test result: ok. 10 passed; 0 failed\n";
     for fragment in [
@@ -455,39 +471,27 @@ fn auto_script_wrapper_requires_unambiguous_log_evidence() {
     }
     assert!(!Runner::Script.matches("# tests 2\n", "# fail 0\n"));
     assert!(!Runner::Script.matches("ordinary data\n", summary));
-    assert!(!Runner::Script.matches(
+    assert!(!Runner::Npm.matches(
         "> app@1.0.0 test\n> node dump.mjs\nordinary data\n",
         "Test Suites: 1 passed, 1 total\nTests: 12 passed, 12 total\n",
     ));
-    assert!(!Runner::Script.matches(
+    assert!(!Runner::Npm.matches(
         "> app@1.0.0 test\n> jest\n",
         "Finished building bundle in 1.2s\n",
     ));
-    assert!(!Runner::Script.matches(
+    assert!(!Runner::Npm.matches(
         "> app@1.0.0 test\n> jest\n",
         "{\"passed\":10}\nTest Suites: 1 passed, 1 total\n",
     ));
 
-    // Recognized script-wrapper preambles on stdout still allow stderr runner summaries.
-    assert!(Runner::Script.matches(
-        "> app@1.0.0 test\n> jest\n",
-        "PASS src/a.test.js\nTest Suites: 1 passed, 1 total\nTests:       12 passed, 12 total\n",
-    ));
-    assert!(Runner::Script.matches(
-        "yarn run v1.22.22\n$ jest\nDone in 1.42s.\n",
-        "Test Suites: 1 failed, 1 total\nTests: 1 failed, 11 passed, 12 total\n",
-    ));
-    assert!(Runner::Script.matches(
+    // A generic progress prefix does not identify the tool that printed it.
+    assert!(!Runner::Script.matches(
         "==> cargo clippy --workspace\n==> cargo nextest run\n",
         "error[E0425]: unresolved item\n",
     ));
-    assert!(Runner::Script.matches(
+    assert!(!Runner::Script.matches(
         "==> Step 1, lint\n==> Step 2, test\n",
         "Summary [ 1.20s] 12 tests run: 12 passed, 0 skipped\n",
-    ));
-    assert!(Runner::Script.matches(
-        "make[1]: Entering directory '/work'\nmake[1]: Leaving directory '/work'\n",
-        "error: could not compile `demo` (lib)\n",
     ));
     for data in [
         "<results>data</results>",
@@ -499,5 +503,37 @@ fn auto_script_wrapper_requires_unambiguous_log_evidence() {
             "{data}"
         );
         assert!(!Runner::Script.matches(summary, data), "{data}");
+    }
+}
+
+#[test]
+fn auto_accepts_only_complete_banners_from_the_invoked_wrapper() {
+    for (runner, banner, summary) in [
+        (
+            Runner::Npm,
+            "> app@1.0.0 test\n> jest\n",
+            "PASS src/a.test.js\nTest Suites: 1 passed, 1 total\nTests:       12 passed, 12 total\n",
+        ),
+        (
+            Runner::Npm,
+            "\x1b[32m> @team/app@1.0.0 test:unit C:\\repo\x1b[0m\r\n> jest\r\n",
+            "Tests: 12 passed, 12 total\n",
+        ),
+        (
+            Runner::Yarn,
+            "yarn run v1.22.22\n$ jest\nDone in 1.42s.\n",
+            "Test Suites: 1 failed, 1 total\nTests: 1 failed, 11 passed, 12 total\n",
+        ),
+        (
+            Runner::Make,
+            "make[1]: Entering directory '/work'\nmake[1]: Leaving directory '/work'\n",
+            "error: could not compile `demo` (lib)\n",
+        ),
+    ] {
+        assert!(runner.matches(banner, summary), "{banner}");
+        assert!(!Runner::Script.matches(banner, summary), "{banner}");
+        for data in ["> report", "$ report", "==> report"] {
+            assert!(!runner.matches(&format!("{banner}{data}\n"), summary));
+        }
     }
 }

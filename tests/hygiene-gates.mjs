@@ -346,7 +346,7 @@ test("plugin sync isolates Antigravity discovery and counts only confirmed reloa
     . ./scripts/sync-codex.ps1
     $candidate = Read-CodexCandidate $env:AGYRS_BIN
     $codexArgs = ($candidate.Mcp | ConvertFrom-Json).mcpServers.agyrs.args
-    if ($codexArgs[-1] -cne ($ToolManifest.tools.name -join ',')) { throw 'Codex dropped a registered tool' }
+    if ($codexArgs[-1] -cne ($ToolManifest.codex_default_tools -join ',')) { throw 'Codex defaults drift' }
     & {
       # A future host subset must not be expanded to the catalog by the installer.
       function Read-ToolManifest {
@@ -378,7 +378,7 @@ test("plugin sync isolates Antigravity discovery and counts only confirmed reloa
       }
       $fixture.PSObject.Properties.Remove('codex_default_tools')
       $legacy = Read-ToolManifest 'fixture'
-      if (($legacy.codex_default_tools -join ',') -cne $codexArgs[-1]) { throw 'v1 Codex fallback drift' }
+      if (($legacy.codex_default_tools -join ',') -cne ($fixture.tools.name -join ',')) { throw 'v1 Codex fallback drift' }
       $fixture.read_only_denied_tools[0] = $fixture.read_only_denied_tools[1]
       try {
         $null = Read-ToolManifest 'fixture'

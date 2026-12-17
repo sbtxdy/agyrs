@@ -743,12 +743,24 @@ mod tests {
         };
 
         // A live descendant can still write within the normal 250 ms drain window.
-        // Wait for the parent bash PID via the `kill` builtin rather than spawning
-        // external `/usr/bin/sleep.exe`, whose MSYS2 fork+exec overhead can exceed
-        // the 250 ms idle drain window under parallel `cargo test` runs.
-        let late = run(
-            "printf early; { n=0; while [ $n -lt 200 ] && kill -0 $$ 2>/dev/null; do n=$((n+1)); done; printf late; printf detail >&2; } &",
-        )
+        // Stay in Bash builtins to avoid MSYS2 fork overhead. In this subshell $$
+        // names the parent, so confirm a failed kill probe against MSYS2 /proc.
+        let late = run(r#"printf early
+{
+    deadline=$((SECONDS + 2))
+    while kill -0 "$$" 2>/dev/null; do
+        if (( SECONDS >= deadline )); then
+            printf 'parent bash %s still alive' "$$" >&2
+            exit 1
+        fi
+    done
+    if [[ ! -d /proc/$BASHPID || -d /proc/$$ ]]; then
+        printf 'could not confirm parent bash %s exited' "$$" >&2
+        exit 1
+    fi
+    printf late
+    printf detail >&2
+} &"#)
         .await
         .unwrap();
         assert_eq!(late["exit_code"], 0, "{late}");

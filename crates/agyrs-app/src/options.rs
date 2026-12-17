@@ -1,5 +1,5 @@
 //! Global host switches shared by serve and schema.
-use crate::registry::{CODEX_TOOL_PREFIX, Profile, Registry};
+use crate::registry::{CODEX_DEFAULT_TOOLS, CODEX_TOOL_PREFIX, Profile};
 use agyrs_core::env_flags::{
     APP_BOOL_ENV_VARS, SHELL_BOOL_ENV_VARS, parse_env_bool, read_optional_env_bool,
     validate_bool_env_vars,
@@ -265,7 +265,7 @@ impl Options {
             // Only schema previews use the Codex plugin defaults. The normal registry
             // selection still applies --profile, --read-only and explicit filters.
             if options.schema_host == Some(HostKind::Codex) && options.tools.is_none() {
-                options.tools = Some(Registry::codex_default_tools().join(","));
+                options.tools = Some(CODEX_DEFAULT_TOOLS.join(","));
             }
         }
         if options.hot_reload_worker {

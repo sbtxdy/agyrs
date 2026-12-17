@@ -42,6 +42,30 @@ pub(crate) const CODEX_TOOL_PREFIX: &str = "mcp__agyrs__";
 
 pub const DEFAULT_UNIFIED_SHELL_TOOLS: &[&str] = &["exec", "exec_batch", "log_read"];
 
+// Opt new tools into the Codex plugin explicitly, in catalog order.
+pub(crate) const CODEX_DEFAULT_TOOLS: &[&str] = &[
+    "batch_search",
+    "apply_edits",
+    "quick_outline",
+    "read_slices",
+    "checkpoint",
+    "analyze",
+    "rename_symbol",
+    "inspect",
+    "code_actions",
+    "trace",
+    "verify_delta",
+    "changes",
+    "exec",
+    "exec_batch",
+    "job_start",
+    "log_read",
+    "job_wait",
+    "job_list",
+    "job_kill",
+    "job_write",
+];
+
 const CLI_DIAGNOSTICS: &[(&str, &str, &str)] = &[
     ("doctor", "doctor", " --json"),
     ("port_listeners", "port-listeners", " <PORT> --json"),
@@ -306,11 +330,6 @@ impl Registry {
         catalog().map(|entry| entry.name).collect()
     }
 
-    // Codex opts into background jobs as well as the unified profile's tools.
-    pub(crate) fn codex_default_tools() -> Vec<&'static str> {
-        Self::all_tool_names()
-    }
-
     pub fn tool_names(&self) -> Vec<&'static str> {
         self.enabled.iter().map(|entry| entry.name).collect()
     }
@@ -379,8 +398,7 @@ impl Registry {
                 .map(|entry| entry.name)
                 .collect::<Vec<_>>()
         };
-        let codex_tools = Self::codex_default_tools();
-        let codex_eager: Vec<_> = codex_tools
+        let codex_eager: Vec<_> = CODEX_DEFAULT_TOOLS
             .iter()
             .copied()
             .filter(|name| all.is_eager_for(HostKind::Codex, name))
@@ -427,7 +445,7 @@ impl Registry {
             },
             "default_eager_tools": eager(&all),
             "code_eager_tools": eager(&code),
-            "codex_default_tools": codex_tools,
+            "codex_default_tools": CODEX_DEFAULT_TOOLS,
             "codex_eager_tools": codex_eager,
             "default_unified_shell_tools": DEFAULT_UNIFIED_SHELL_TOOLS,
             "cli_only_tools": cli_only,
@@ -898,10 +916,11 @@ mod tests {
             json!(DEFAULT_UNIFIED_SHELL_TOOLS)
         );
         assert!(data["profiles"].get("codex").is_none());
-        assert_eq!(
-            data["codex_default_tools"],
-            json!(Registry::all_tool_names())
-        );
+        let codex_tools = CODEX_DEFAULT_TOOLS.join(",");
+        let codex = Registry::select(Profile::All, Some(&codex_tools), None, false)
+            .expect("registered Codex defaults");
+        assert_eq!(codex.enabled.len(), 20);
+        assert_eq!(data["codex_default_tools"], json!(codex.tool_names()));
         assert_eq!(
             data["codex_eager_tools"],
             json!(["batch_search", "read_slices", "exec"])
