@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -164,7 +164,7 @@ test('watchers and a restarted scoped reader reject stale content after a same-s
   assert.doesNotMatch(await search(restarted), /module_0\.rs/)
 })
 
-test('independent hosts reuse a V3 generation and reject changed sources and damaged snapshots', options, async t => {
+async function sharedFixture(t) {
   const { sandbox, cwd, file, open, close, search, snapshot } = fixture(t)
   const shared = join(sandbox, 'agyrs-shared', 'index-cache')
   const start = (name, profile, flag = '1') => open(name, flag, name, {
@@ -180,6 +180,52 @@ test('independent hosts reuse a V3 generation and reject changed sources and dam
   assert.equal(bytes.readUInt32LE(40), files + 1)
   assert.equal(snapshot('writer'), null)
   await close(writer)
+  return { cwd, file, close, search, snapshot, start, path, bytes }
+}
+
+test('V3 text and symbol results match disk after an offline rename and same-size, same-mtime replacement', options, async t => {
+  const { cwd, file, close, search, start, path, bytes } = await sharedFixture(t)
+  const peer = await start('peer', 'codex')
+  assert.match(await search(peer), /module_0\.rs/)
+  await close(peer)
+
+  const prior = statSync(file, { bigint: true })
+  const source = readFileSync(file, 'utf8')
+  renameSync(file, join(cwd, 'module_x.rs'))
+  writeFileSync(file, source.replace(pattern, updated), { flag: 'wx' })
+  utimesSync(file, modified, modified)
+  const replacement = statSync(file, { bigint: true })
+  assert.equal(replacement.size, prior.size)
+  assert.equal(replacement.mtimeNs, prior.mtimeNs)
+
+  const readers = [await start('peer', 'codex'), await start('direct', 'codex', '0')]
+  const before = readOperations(readers)
+  for (const [needle, expected] of [[pattern, 'module_x.rs'], [updated, 'module_0.rs']]) {
+    const symbol = needle.slice(0, -2)
+    const queries = [
+      { type: 'text', pattern: needle, file_type: 'rs' },
+      // Exclude fuzzy matches such as probe_10_17 while keeping both paths in scope.
+      { type: 'symbol', pattern: symbol, file_type: 'rs', glob: 'module_?.rs' },
+    ]
+    const [shared, direct] = await Promise.all(readers.map(async client => {
+      const response = await call(client, 'batch_search', { cwd, queries })
+      const output = text(response)
+      assert.ok(!response.isError, output)
+      assert.doesNotMatch(output, /incomplete scan|truncated/)
+      return output
+    }))
+    assert.equal(shared, direct)
+    assert.ok(shared.includes('pub fn ' + needle + ' {}'), shared)
+    assert.deepEqual(shared.match(/^module_\w+\.rs.*$/gm), [expected, expected + ':1: fn ' + symbol], shared)
+  }
+  const [reused, cold] = readOperations(readers).map((count, i) => count - before[i])
+  assert.ok(reused < files && cold >= files, 'unchanged sources must reuse V3: ' + [reused, cold])
+  await Promise.all(readers.map(close))
+  assert.deepEqual(readFileSync(path), bytes)
+})
+
+test('independent hosts reuse a V3 generation and reject changed sources and damaged snapshots', options, async t => {
+  const { cwd, file, close, search, snapshot, start, path, bytes } = await sharedFixture(t)
   const peer = await start('peer', 'codex')
   const disabled = await start('disabled', 'codex', '0')
   const readers = [peer, disabled]

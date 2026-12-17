@@ -603,6 +603,25 @@ mod tests {
         let mut expected = extract_unique_trigrams(text.as_bytes()).unwrap();
         expected.sort_unstable();
         assert_eq!(actual, Some(expected));
+        // A valid symbol result alone cannot distinguish restoration from reparsing.
+        let reader_parser = Parser("test/1", AtomicUsize::new(0));
+        cache.get_or_compute_catalog_symbol_index(
+            &path,
+            hit.fingerprint,
+            &normalize_crlf_cow(&text),
+            &reader_parser,
+            (cache.read_token(), hit.stamp),
+            |source_rev, symbols| {
+                assert_eq!(symbols[0].name, "example");
+                Arc::new(crate::workspace::SymbolSearchIndex {
+                    relative_path: "a.rs".into(),
+                    source_rev,
+                    path_words: "a rs".into(),
+                    rows: Box::new([]),
+                })
+            },
+        );
+        assert_eq!(reader_parser.1.load(Ordering::Relaxed), 0);
         let outline = cache.get_outline(&path, hit.fingerprint).unwrap();
         assert_eq!(outline.symbols[0].name, "example");
         assert!(ctx.load(&reader.path, Some(&wanted), 3).is_empty());
