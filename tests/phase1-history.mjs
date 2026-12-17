@@ -1,5 +1,5 @@
 // Run with node tests/phase1-history.mjs. AGYRS_UNIFIED_BIN selects the current engine.
-// Each query runs on a fresh archive of the fix's parent. Only the scorer sees the answer key.
+// Historical queries use fresh parent archives. Post-fix regressions use a pinned commit archive.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -7,6 +7,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { findDeclarationLine, scoreRanking, summarizeRanking } from './phase1-ranking.mjs'
 import { buildIsolatedEnv } from './sandbox-env.mjs'
 import { NativeStdioMcpClient } from './shell-blackbox/client.mjs'
 
@@ -74,6 +75,31 @@ const external = [
   }],
 ]
 
+// Isolate rewrites from the original 30/5/1 denominators. The normalizer was
+// introduced by this fix, so only check_syntax is a valid parent-tree target.
+const rewrites = [
+  '修复 PowerShell -cin -cnotin 语法检查',
+  '修复 PowerShell -cin -cnotin syntax check',
+  'fix PowerShell -cin -cnotin syntax check',
+  '修复 PowerShell 比较运算符语法误报',
+]
+const powershellHistory = rewrites.map(query => [
+  '295aaae9', 'rewrite', query, { 'outline/ts/syntax': 'normalize_powershell_missing_comparison_ops(clean)' }, 'check_syntax',
+])
+const normalizer = 'normalize_powershell_missing_comparison_ops'
+// Pin the post-fix tree so regression queries in this repo cannot self-contaminate BM25 or drift.
+const current = [
+  ...rewrites.map(query => ['rewrite', query]),
+  ['literal', '修复 PowerShell cin cnotin 语法检查'],
+  ['literal', '修复 PowerShell cin cnotin syntax check'],
+  ['literal', '-cnotin'],
+  ['identifier', normalizer],
+  // Vary only the final term. In the original function, check occurs in checked_sub.
+  ...['syntax', 'check', 'checked', 'checking'].map(term => ['substring', '修复 PowerShell -cin -cnotin ' + term]),
+].map(([category, query]) => [
+  '7fb10723', category, query, { 'outline/ts/syntax': `fn ${normalizer}(` }, normalizer,
+])
+
 function run(command, args, cwd, env, input) {
   const result = spawnSync(command, args, { cwd, env, input, windowsHide: true, maxBuffer: 64 << 20, timeout: 30000 })
   assert.ifError(result.error)
@@ -101,6 +127,24 @@ function snapshot(fix, expected, cwd, env) {
   return { commit, parent, title, proof }
 }
 
+function commitSnapshot(ref, expected, cwd, env) {
+  const git = (...args) => run('git', args, root, env)
+  const [commit, parent, title] = git('show', '-s', '--format=%H%x00%P%x00%s', ref).toString().trim().split('\0')
+  assert.match(commit, /^[a-f0-9]{40}$/)
+  const archive = git('-c', 'core.autocrlf=false', 'archive', '--format=tar', commit)
+  run('tar', ['-xf', '-'], cwd, env, archive)
+  const proof = []
+  for (const [key, marker] of Object.entries(expected)) {
+    const path = `crates/agyrs-${key.replace('/', '/src/')}.rs`
+    const bytes = readFileSync(join(cwd, path))
+    const blob = createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex')
+    const line = bytes.toString('utf8').split(/\r?\n/).find(row => row.includes(marker))
+    assert.ok(line, `Missing expected line in ${path}: ${marker}`)
+    proof.push({ path, blob, line: line.trim() })
+  }
+  return { commit, parent: parent || null, title, proof }
+}
+
 function dependencySnapshot(expected, cwd, env) {
   const metadata = run('cargo', ['metadata', '--format-version=1', '--offline', '--locked'], root, env)
   const dependency = JSON.parse(metadata).packages.find(pkg => pkg.name === 'bytes' && pkg.version === '1.12.2')
@@ -119,7 +163,20 @@ function dependencySnapshot(expected, cwd, env) {
   return { commit, parent: null, title, version: dependency.version, repository: dependency.repository, proof }
 }
 
-async function queryOnce(client, query, proof, temperature) {
+function rankingTargets(cwd, proof, symbol) {
+  // The external test is part of file recall, but only implementation files can earn a rank.
+  return proof.filter(entry => !entry.path.startsWith('tests/')).map(entry => {
+    const lines = readFileSync(join(cwd, entry.path), 'utf8').split(/\r?\n/)
+    if (symbol) {
+      const declarationLine = findDeclarationLine(lines, symbol)
+      assert.ok(declarationLine, `Missing expected function ${symbol} in ${entry.path}`)
+      Object.assign(entry, { symbol, declarationLine })
+    }
+    return { ...entry, lines }
+  })
+}
+
+async function queryOnce(client, query, proof, targets, temperature) {
   const id = client.nextId
   const params = { name: 'analyze', arguments: { action: 'task_context', query } }
   const started = performance.now()
@@ -127,7 +184,8 @@ async function queryOnce(client, query, proof, temperature) {
   const elapsedMs = Math.round(performance.now() - started)
   const requestBytes = jsonBytes({ jsonrpc: '2.0', id, method: 'tools/call', params })
   const responseBytes = jsonBytes({ jsonrpc: '2.0', id, result })
-  const text = result.structuredContent?.text ?? result.content.map(item => item.text || '').join('\n')
+  const metadata = result.structuredContent ?? {}
+  const text = metadata.text ?? result.content.map(item => item.text || '').join('\n')
   assert.ok(!result.isError, text)
   assert.ok(responseBytes <= wireLimit, `Response exceeded ${wireLimit} B`)
   const seen = new Set()
@@ -144,14 +202,17 @@ async function queryOnce(client, query, proof, temperature) {
   const missing = proof.map(entry => entry.path).filter(path => !hits.includes(path))
   const viewRev = text.match(/\[view_rev:([0-9a-f.]+)\]/)?.[1] ?? null
   return {
-    temperature, viewRev, complete: result.structuredContent?.complete ?? null,
+    temperature, viewRev, complete: metadata.complete ?? null,
     hits: [...new Set(hits)], missing, required: proof.length, recalled: proof.length - missing.length,
+    scanComplete: metadata.scan_complete ?? null, resultsOmitted: metadata.results_omitted ?? null,
+    reasons: metadata.reasons ?? [],
+    ...scoreRanking(text, metadata, targets),
     calls: 1, contextBytes: jsonBytes(params) + jsonBytes(result), requestBytes, responseBytes,
     repeatedLineBytes, lineBytes, elapsedMs, hostTokens: null,
   }
 }
 
-async function replay([fix, category, query, expected], group) {
+async function replay([fix, category, query, expected, symbol], group) {
   const state = mkdtempSync(join(realpathSync.native(tmpdir()), 'agyrs-history-'))
   const cwd = join(state, 'repo')
   const client = new NativeStdioMcpClient({ name: 'phase1-history', version: '1' }, { timeoutMs: 30000 })
@@ -162,13 +223,17 @@ async function replay([fix, category, query, expected], group) {
       AGYRS_HOST_PROFILE: host, AGYRS_MAX_INLINE_BYTES: String(wireLimit), AGYRS_LSP_DISABLE: '1',
       AGYRS_HOT_RELOAD: '0', AGYRS_INDEX_DISK_CACHE: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(state, 'gitconfig'),
     }, baseEnv)
-    const source = group === 'external' ? dependencySnapshot(expected, cwd, env) : snapshot(fix, expected, cwd, env)
-    Object.assign(result, source)
+    if (group === 'current') Object.assign(result, commitSnapshot(fix, expected, cwd, env))
+    else if (group === 'external') Object.assign(result, dependencySnapshot(expected, cwd, env))
+    else Object.assign(result, snapshot(fix, expected, cwd, env))
+    const targets = rankingTargets(cwd, result.proof, symbol)
     await client.connect({ command: executable, args: ['mcp', '--workspace', cwd, '--profile', 'code', '--read-only'], cwd, env })
     const { tools } = await client.listTools()
     result.eagerSchemaBytes = tools.filter(tool => tool._meta?.['anthropic/alwaysLoad']).reduce((total, tool) => total + jsonBytes(tool), 0)
     result.instructionBytes = Buffer.byteLength(client.instructions || '')
-    for (const temperature of ['cold', 'warm']) result.runs.push(await queryOnce(client, query, result.proof, temperature))
+    for (const temperature of ['cold', 'warm']) {
+      result.runs.push(await queryOnce(client, query, result.proof, targets, temperature))
+    }
     const [cold, warm] = result.runs
     result.stableView = cold.viewRev && warm.viewRev ? cold.viewRev === warm.viewRev : null
   } catch (error) {
@@ -191,6 +256,7 @@ function summarize(runs) {
     repeatedContentRatio: lineBytes ? total('repeatedLineBytes') / lineBytes : null,
     elapsedMs: total('elapsedMs'), hostTokens: null, required, recalled: total('recalled'),
     pathRecall: required ? total('recalled') / required : null,
+    ...summarizeRanking(runs),
     allRequired: runs.filter(row => !row.missing.length).length,
     incomplete: runs.filter(row => row.complete === false).length,
   }
@@ -199,7 +265,7 @@ function summarize(runs) {
 assert.ok(existsSync(executable), `Build the worktree binary or set AGYRS_UNIFIED_BIN: ${executable}`)
 assert.ok(['generic', 'codex', 'antigravity'].includes(host))
 const results = []
-for (const [group, fixtures] of Object.entries({ development: cases, holdout, external })) {
+for (const [group, fixtures] of Object.entries({ development: cases, holdout, external, powershellHistory, current })) {
   for (const fixture of fixtures) results.push(await replay(fixture, group))
 }
 const runs = results.flatMap(task => task.runs.map(row => ({ ...row, group: task.group, category: task.category })))

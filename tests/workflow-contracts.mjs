@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { findDeclarationLine, scoreRanking, summarizeRanking } from './phase1-ranking.mjs'
 import { buildIsolatedEnv } from './sandbox-env.mjs'
 import { NativeStdioMcpClient } from './shell-blackbox/client.mjs'
 
@@ -210,6 +211,120 @@ test('semantic CLI rejects misplaced flags and invalid budgets as usage errors',
   assert.match(cli(['inspect', '--dry-run'], 2), /dry-run/)
   assert.match(cli(['code-actions', '--warmup'], 2), /warmup/)
   assert.match(cli(['code-actions', '--session-id', 'dev', '--max-chars', '63'], 2), /max_chars.*64/)
+})
+
+test('history ranking counts only the first relevant implementation within three positions', () => {
+  const targets = [
+    { path: 'src/a.rs', lines: ['fn a() {}'] },
+    { path: 'src/b.rs', lines: ['fn b() {}'] },
+  ]
+  const score = (...rows) => scoreRanking([
+    '## Implementation', ...rows, '## Possible callers', 'src/a.rs:1  caller -> a',
+    '## Related tests', 'src/b.rs:1  fn test_b() {}',
+  ].join('\r\n'), {}, targets)
+  const hit = '[weak match; missing: 语法检查] src/b.rs:1  b (L1)  fn b() {}'
+  const decoy = 'run.ps1:4  Invoke-Tool [co-occurrence: src/a.rs:1]'
+  const rows = [score(hit, 'src/a.rs:1  a'), score(decoy, hit), score(decoy, decoy, hit), score(decoy, decoy, decoy, hit)]
+  assert.deepEqual(rows.map(row => row.rank), [1, 2, 3, null])
+  assert.deepEqual(score('(no matches)').missReasons, ['no_implementation'])
+  assert.deepEqual(summarizeRanking(rows), {
+    hitAt1: 1 / 4, hitAt3: 3 / 4, mrrAt3: (1 + 1 / 2 + 1 / 3) / 4,
+    missReasons: { not_in_implementation: 1 },
+  })
+})
+
+test('history ranking checks source comments and the expected function at that revision', () => {
+  const targets = [{
+    path: 'src/a.rs', symbol: 'normalize', declarationLine: 2,
+    lines: ['  /// comparison', 'fn normalize() {', '    call()', '}', 'fn check() {}'],
+  }]
+  const score = line => scoreRanking('## Implementation\nsrc/a.rs:' + line, {}, targets)
+  assert.deepEqual(score('1  …comparison').missReasons, ['comment'])
+  assert.deepEqual(score('5  check (L5)  fn check() {}').missReasons, ['other_symbol'])
+  assert.deepEqual(score('3  call()').missReasons, ['unconfirmed_symbol'])
+  assert.equal(score('2  fn normalize() {').rank, 1)
+  assert.equal(score('3  normalize (L2)  call()').rank, 1)
+  assert.throws(() => scoreRanking('## Unknown', { complete: true }, targets), /Implementation/)
+  assert.throws(() => score('6  invalid'), /Invalid location/)
+
+  for (const firstLine of ['use std::fmt;', '//! module doc', '']) {
+    const linked = [{ path: 'src/ledger.rs', lines: [firstLine, 'fn settle() {}'] }]
+    assert.deepEqual(
+      scoreRanking('## Implementation\nsrc/ledger.rs:1  src/ledger.rs [co-occurrence: README.md:1]', {}, linked).missReasons,
+      ['path_only'],
+    )
+    assert.equal(
+      scoreRanking('## Implementation\nsrc/ledger.rs:2  settle (L2)  settle [co-occurrence: README.md:1]', {}, linked).rank,
+      1,
+    )
+  }
+
+  const mixed = [{
+    path: 'src/script.py',
+    lines: ['# python comment', '"""doc"""', '-- sql', ' */', '#[inline]', '#![allow(dead_code)]', '*ptr = 1'],
+  }]
+  for (const lineNo of [1, 2, 3, 4]) {
+    assert.deepEqual(
+      scoreRanking(`## Implementation\nsrc/script.py:${lineNo}  excerpt`, {}, mixed).missReasons,
+      ['comment'],
+    )
+  }
+  for (const lineNo of [5, 6, 7]) {
+    assert.equal(scoreRanking(`## Implementation\nsrc/script.py:${lineNo}  excerpt`, {}, mixed).rank, 1)
+  }
+
+  assert.equal(findDeclarationLine(['// fn run()', 'pub(super) async fn run<T>(x: T) {}'], 'run'), 2)
+  assert.equal(findDeclarationLine(['fn check_v2() {}', 'pub(in crate::a) const unsafe fn check() {}'], 'check'), 2)
+  assert.equal(findDeclarationLine(['extern "C" fn bridge() {}'], 'bridge'), 1)
+  assert.equal(findDeclarationLine(['function Read-CodexCandidate {'], 'Read-CodexCandidate'), 1)
+  assert.equal(findDeclarationLine(['def compute(x):'], 'compute'), 1)
+  assert.equal(findDeclarationLine(['func Serve() {}'], 'Serve'), 1)
+  assert.equal(findDeclarationLine(['let _ = run(1);', 'fn run_other() {}'], 'run'), 0)
+})
+
+test('history ranking keeps scan, budget and local clue evidence independent of rank', () => {
+  const targets = [{ path: 'src/a.rs', lines: ['fn a() {}'] }]
+  const metadata = { scan_complete: false, results_omitted: true, reasons: ['incomplete_scan', 'output_budget'] }
+  for (const clue of ['src/a.rs:1  a', 'src/a.rs (path only)']) {
+    const row = scoreRanking('## Implementation\n(no matches)\n## Local clues\n' + clue, metadata, targets)
+    assert.equal(row.rank, null)
+    assert.deepEqual(row.missReasons, ['incomplete_scan', 'output_budget', 'local_clue'])
+  }
+  const hit = scoreRanking('## Implementation\nsrc/a.rs:1  a', metadata, targets)
+  assert.equal(hit.rank, 1)
+  assert.deepEqual(hit.missReasons, [])
+})
+
+test('history ranking reads bilingual and literal queries from real task_context reports', async context => {
+  const { cwd, client } = await workspace(context)
+  const path = 'syntax.rs'
+  const lines = [
+    'fn check_powershell_syntax(op: &str) -> bool {',
+    '    let powershell_ops = ["-cin", "-cnotin"];',
+    '    powershell_ops.contains(&op)',
+    '}',
+  ]
+  const targets = [{ path, lines, symbol: 'check_powershell_syntax', declarationLine: 1 }]
+  writeFileSync(join(cwd, path), lines.join('\n'))
+  writeFileSync(join(cwd, 'offset.rs'), 'fn prev(i: usize) { let _ = i.checked_sub(1); }')
+  async function locate(query, max_chars) {
+    const result = await client.callTool({ name: 'analyze', arguments: { action: 'task_context', query, max_chars } })
+    const text = result.structuredContent?.text ?? result.content.map(item => item.text).join('\n')
+    assert.ok(!result.isError, text)
+    return scoreRanking(text, result.structuredContent, targets)
+  }
+  for (const query of [
+    '修复 PowerShell -cin -cnotin 语法检查', 'fix PowerShell -cin -cnotin syntax check',
+    '-cnotin', 'check_powershell_syntax',
+  ]) {
+    const row = await locate(query)
+    assert.equal(row.rank, 1, query + ' ' + JSON.stringify(row))
+  }
+  const clue = await locate('修复 PowerShell -cin -cnotin 语法检查 nonexistent_feature')
+  assert.equal(clue.rank, null)
+  assert.deepEqual(clue.missReasons, ['local_clue'])
+  const partial = await locate('check_powershell_syntax', 64)
+  assert.deepEqual(partial.missReasons, ['output_budget'])
 })
 
 test('analysis defaults and bounds match real CLI, MCP, help and skill examples', async context => {

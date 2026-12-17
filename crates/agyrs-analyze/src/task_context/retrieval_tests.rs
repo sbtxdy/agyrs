@@ -29,9 +29,72 @@ fn first_implementation(text: &str) -> &str {
         .unwrap()
 }
 
+fn ranking_context<'a>(
+    ws: &'a TempDirGuard,
+    request: &'a tokio::sync::oneshot::Sender<()>,
+) -> super::Context<'a> {
+    use std::time::{Duration, Instant};
+
+    super::Context {
+        root: ws.path(),
+        analyzer: &TreeSitterAstAnalyzer,
+        engine: None,
+        deadline: Instant::now() + Duration::from_secs(30),
+        request,
+        incomplete: false,
+        missing_grammars: Default::default(),
+        last_source: None,
+    }
+}
+
+#[test]
+fn task_context_distinguishes_rank_four_from_missing_candidates() {
+    use super::{Group, Query, WalkedFile, rank};
+
+    let ws = TempDirGuard::new("implementation-cutoff");
+    let files = [
+        ("math.rs", "fn prev(i: usize) { let _ = i.checked_sub(1); }"),
+        ("parser.rs", "fn parse() {}"),
+        ("syntax.rs", "fn check_syntax() {}"),
+        ("a.rs", "fn check() {}"),
+        ("b.rs", "fn check() {}"),
+        ("c.rs", "fn check() {}"),
+    ]
+    .map(|(name, source)| {
+        ws.write(name, source);
+        WalkedFile {
+            abs_path: ws.path().join(name),
+            rel_path: name.into(),
+        }
+    });
+    let (request, _waiting) = tokio::sync::oneshot::channel();
+    let mut context = ranking_context(&ws, &request);
+    let query = Query::parse("check").unwrap();
+    let (hits, clues) = rank::search(&mut context, &files, &query);
+    let paths: Vec<_> = hits
+        .iter()
+        .filter(|hit| hit.group == Group::Code)
+        .map(|hit| hit.path.as_str())
+        .collect();
+    assert!(!context.incomplete);
+    assert_eq!(paths.get(3), Some(&"syntax.rs"), "{paths:?}");
+    assert!(!paths.contains(&"parser.rs"), "{paths:?}");
+    // Substring matches such as checked_sub may be filtered or ranked below check_syntax.
+    assert!(!paths[..4].contains(&"math.rs"), "{paths:?}");
+
+    let sections = context.ranked_sections(hits, clues);
+    assert!(!context.incomplete);
+    let (heading, rows) = &sections[0];
+    assert_eq!(*heading, "Implementation");
+    assert_eq!(rows.len(), 3);
+    for path in ["a.rs:1", "b.rs:1", "c.rs:1"] {
+        assert!(rows.iter().any(|row| row.starts_with(path)), "{rows:?}");
+    }
+}
+
 #[test]
 fn task_context_deadline_keeps_only_bounded_observed_lines_and_marks_partial() {
-    use super::{Context, DualBudget, Query, WalkedFile, rank, render};
+    use super::{DualBudget, Query, WalkedFile, rank, render};
     use std::time::{Duration, Instant};
 
     let ws = TempDirGuard::new("deadline-after-ranking");
@@ -48,16 +111,7 @@ fn task_context_deadline_keeps_only_bounded_observed_lines_and_marks_partial() {
     }
     ws.write("Cargo.toml", "[package]\nname='billing'\n");
     let (request, _waiting) = tokio::sync::oneshot::channel();
-    let mut context = Context {
-        root: ws.path(),
-        analyzer: &TreeSitterAstAnalyzer,
-        engine: None,
-        deadline: Instant::now() + Duration::from_secs(30),
-        request: &request,
-        incomplete: false,
-        missing_grammars: Default::default(),
-        last_source: None,
-    };
+    let mut context = ranking_context(&ws, &request);
     let query = Query::parse("settle_invoices").unwrap();
     let (hits, clues) = rank::search(&mut context, &files, &query);
     assert_eq!(hits.len(), 4);
