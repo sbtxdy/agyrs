@@ -408,9 +408,8 @@ fn apply_links(context: &Context<'_>, query: &Query, docs: &mut [Document<'_>]) 
             .iter()
             .enumerate()
             .filter(|(i, _)| direct & (1u64 << i) == 0)
-            .map(|(_, label)| label.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
+            .map(|(_, label)| label.clone())
+            .collect();
         doc.hits.push(Hit {
             path: doc.path.into(),
             revision: doc.revision.clone(),

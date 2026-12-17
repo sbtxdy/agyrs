@@ -162,6 +162,17 @@ struct RankedLine<'a> {
     scope: u64,
 }
 
+impl RankedLine<'_> {
+    fn priority(&self) -> (u32, bool, bool, Reverse<usize>) {
+        (
+            self.missing.count_ones(),
+            retrieval::is_comment(self.source),
+            !self.exact,
+            Reverse(self.score),
+        )
+    }
+}
+
 fn term_indices(mut mask: u64) -> impl Iterator<Item = usize> {
     std::iter::from_fn(move || {
         if mask == 0 {
@@ -367,6 +378,31 @@ impl Query {
         matches.iter().fold(0, |mask, term| mask | (1 << term))
     }
 
+    // Plain English terms need a whole identifier word in the body. Dictionary
+    // patterns already matched the line and may span words, e.g. dry_run.
+    fn missing_in_body(&self, lines: &[MatchedLine<'_>], mut missing: u64) -> u64 {
+        for line in lines {
+            let potential = line.terms & missing;
+            if potential == 0 || retrieval::is_comment(line.raw.trim_start()) {
+                continue;
+            }
+            for term in term_indices(potential) {
+                let label = &self.labels[term];
+                if !label.is_ascii()
+                    || self.terms.patterns()[term] != *label
+                    || retrieval::identifier_words(line.raw)
+                        .any(|word| word.eq_ignore_ascii_case(label))
+                {
+                    missing &= !(1 << term);
+                }
+            }
+            if missing == 0 {
+                break;
+            }
+        }
+        missing
+    }
+
     // Only untranslated Chinese fragments may be missing together. Keep all
     // dictionary terms and at least two distinct clues on the line or its path.
     fn allows_phrase_fallback(&self, absent: u64) -> bool {
@@ -451,7 +487,7 @@ impl Query {
                 || plural
                 || identifier.is_some()
                     && (declared || self.actions.is_empty() || self.actions.is_match(line));
-            let scope = terms | path_terms;
+            let mut scope = terms | path_terms;
             let coverage = scope.count_ones() as usize;
             let action = name.is_some_and(|name| self.actions.is_match(name));
             let condition =
@@ -460,7 +496,18 @@ impl Query {
                 + terms.count_ones() as usize * 20
                 + path_terms.count_ones() as usize * 12;
             let mut gap = absent;
-            if !exact && gap == 0 && scope != all_terms && group != Group::Rule {
+            if !exact
+                && !fallback
+                && group == Group::Code
+                && !test_module
+                && name.is_some()
+                && (action || coverage >= 2)
+                && self.terms.len() > 2
+                && scope != all_terms
+            {
+                gap = self.missing_in_body(local_context(lines, index, true), all_terms & !scope);
+                scope = all_terms & !gap;
+            } else if !exact && gap == 0 && scope != all_terms && group != Group::Rule {
                 let nearby = if self.terms.len() <= 2 || group == Group::Doc {
                     &lines[index.saturating_sub(8)..lines.len().min(index + 16)]
                 } else if name.is_some() || condition && coverage + 1 == self.terms.len() {
@@ -468,11 +515,17 @@ impl Query {
                 } else {
                     &[][..]
                 };
-                if (action || coverage >= 2)
-                    && nearby.iter().fold(scope, |mask, line| mask | line.terms) == all_terms
-                {
+                let matched_nearby = if group == Group::Code && !test_module {
+                    self.missing_in_body(nearby, all_terms & !scope) == 0
+                } else {
+                    nearby.iter().fold(scope, |mask, line| mask | line.terms) == all_terms
+                };
+                if (action || coverage >= 2) && matched_nearby {
                     if self.terms.len() <= 2 {
                         score += 35;
+                    }
+                    if group == Group::Code && !test_module {
+                        scope = all_terms;
                     }
                 } else if group == Group::Code && !test_module && coverage + 1 == self.terms.len() {
                     gap = all_terms & !scope;
@@ -490,7 +543,7 @@ impl Query {
                 }
             } else if !exact
                 && gap != 0
-                && (coverage + 1 != self.terms.len()
+                && (scope.count_ones() as usize + 1 != self.terms.len()
                     || self.change_verb.is_some_and(|verb| gap != 1 << verb)
                     || coverage == 1 && !name.is_some_and(|name| self.terms.is_match(name)))
             {
@@ -529,15 +582,9 @@ impl Query {
                     missing &= !(1 << term);
                 }
                 if missing != 0 && (declared || plural && action) {
-                    for line in declaration_context(lines, index) {
-                        if !line.raw.trim_start().starts_with(['/', '#', '*']) {
-                            missing &= !line.terms;
-                        }
-                        if missing == 0 {
-                            break;
-                        }
-                    }
+                    missing = self.missing_in_body(declaration_context(lines, index), missing);
                 }
+                scope = all_terms & !missing;
                 missing
             } else {
                 gap
@@ -592,19 +639,20 @@ impl Query {
             {
                 score = score.saturating_sub(45);
             }
+            let candidate = RankedLine {
+                score,
+                line: index + 1,
+                source: line,
+                missing,
+                exact,
+                scope,
+            };
             let slot = &mut best[usize::from(test_module)];
-            if slot.as_ref().is_none_or(|previous| {
-                (missing == 0, exact, score)
-                    > (previous.missing == 0, previous.exact, previous.score)
-            }) {
-                *slot = Some(RankedLine {
-                    score,
-                    line: index + 1,
-                    source: line,
-                    missing,
-                    exact,
-                    scope,
-                });
+            if slot
+                .as_ref()
+                .is_none_or(|previous| candidate.priority() < previous.priority())
+            {
+                *slot = Some(candidate);
             }
         }
         best.into_iter()
@@ -624,9 +672,8 @@ impl Query {
                             || candidate.missing.count_ones() == 1
                                 && candidate.scope.count_ones() >= 3),
                     missing: term_indices(candidate.missing)
-                        .map(|index| self.labels[index].as_str())
-                        .collect::<Vec<_>>()
-                        .join(", "),
+                        .map(|index| self.labels[index].clone())
+                        .collect(),
                     exact: candidate.exact,
                     fallback,
                     scope: candidate.scope,
@@ -786,7 +833,7 @@ pub(super) struct Hit {
     pub infer: bool,
     comment: bool,
     fallback: bool,
-    missing: String,
+    missing: Vec<String>,
     exact: bool,
     scope: u64,
     excerpt: String,
@@ -812,7 +859,7 @@ impl Hit {
         let confidence = if self.missing.is_empty() {
             String::new()
         } else {
-            format!("[weak match; missing: {}] ", self.missing)
+            format!("[weak match; missing: {}] ", self.missing.join(", "))
         };
         format!(
             "{confidence}{}:{}  {name}{}{}",
@@ -843,7 +890,7 @@ pub(super) fn search(
             hit.missing.is_empty() || hit.group == Group::Code && (hit.exact || !strong_code)
         });
     }
-    hits.sort_by_key(|hit| Reverse((hit.missing.is_empty(), hit.score)));
+    hits.sort_by_key(|hit| (hit.missing.len(), Reverse(hit.score)));
     if !query.actions.is_empty()
         && let Some(primary) = hits.iter().find(|hit| hit.group == Group::Code)
     {
@@ -892,7 +939,7 @@ pub(super) fn search(
             } else {
                 0
             };
-            Reverse((hit.missing.is_empty(), hit.score + affinity))
+            (hit.missing.len(), Reverse(hit.score + affinity))
         });
     }
     (hits, clues)
@@ -902,6 +949,100 @@ pub(super) fn search(
 mod dictionary_contract_tests {
     use super::*;
     use std::collections::HashSet;
+
+    #[test]
+    fn declaration_uses_whole_body_words_and_keeps_unmatched_terms_visible() {
+        let source = concat!(
+            "/// PowerShell handles -cin and -cnotin\n",
+            "fn normalize_powershell_ops() {\n",
+            "    let operators = [\"-cin\", \"-cnotin\"];\n",
+            "    let prev = i.checked_sub(1);\n",
+            "    // check\n",
+            "}\n",
+            "fn check_syntax() {}\n",
+        );
+        for (suffix, missing) in [
+            ("语法检查", "语法检查"),
+            ("syntax check", "check"),
+            ("syntax", ""),
+            ("checking", "checking"),
+        ] {
+            let query = Query::parse(&format!("PowerShell -cin -cnotin {suffix}")).unwrap();
+            for replacement in ["checked_sub", "safe_sub"] {
+                let text = source.replace("checked_sub", replacement);
+                let hits = query.best("syntax.rs", &text);
+                assert_eq!(hits[0].line, 2, "{suffix} {replacement}");
+                assert_eq!(
+                    hits[0].missing.join(", "),
+                    missing,
+                    "{suffix} {replacement}"
+                );
+            }
+        }
+        let query = Query::parse("PowerShell -cin -cnotin syntax check").unwrap();
+        let hits = query.best("syntax.rs", &source.replace("checked_sub", "checkSyntax"));
+        assert_eq!(hits[0].line, 2);
+        assert!(hits[0].missing.is_empty());
+    }
+
+    #[test]
+    fn exact_declaration_updates_scope_and_condition_or_two_term_lines_require_whole_words() {
+        let exact_src = concat!(
+            "fn normalize_powershell_ops() {\n",
+            "    let operators = [\"-cin\", \"-cnotin\"];\n",
+            "    let prev = i.checked_sub(1);\n",
+            "}\n",
+        );
+        let exact_query = Query::parse("normalize_powershell_ops -cin -cnotin check").unwrap();
+        let exact_hits = exact_query.best("syntax.rs", exact_src);
+        assert_eq!(exact_hits[0].line, 1);
+        assert_eq!(exact_hits[0].missing, ["check"]);
+        assert!(
+            exact_hits[0].scope.count_ones() >= 5 && exact_hits[0].infer,
+            "scope={:#b} infer={}",
+            exact_hits[0].scope,
+            exact_hits[0].infer
+        );
+
+        let cond_src = concat!(
+            "pub fn normalize_powershell_cin_cnotin() {\n",
+            "    let prev = i.checked_sub(1);\n",
+            "    if power_shell(\"-cin\", \"-cnotin\") && prev.is_some() {}\n",
+            "}\n",
+        );
+        let cond_query = Query::parse("PowerShell -cin -cnotin check").unwrap();
+        let cond_hits = cond_query.best("syntax.rs", cond_src);
+        assert_eq!(
+            cond_hits[0].line, 1,
+            "condition line must not claim a false zero-missing match via nearby checked_sub"
+        );
+        assert_eq!(cond_hits[0].missing, ["check"]);
+
+        let two_term_src = "fn rename_symbol() {\n    let prev = i.checked_sub(1);\n}\n";
+        let two_term_query = Query::parse("rename check").unwrap();
+        let two_term_hits = two_term_query.best("edit.rs", two_term_src);
+        assert_eq!(two_term_hits[0].line, 1);
+        assert_eq!(two_term_hits[0].missing, ["check"]);
+    }
+
+    #[test]
+    fn declared_compound_aliases_can_still_supply_a_missing_action() {
+        for (keyword, expression) in [
+            ("预演", "dry_run"),
+            ("热重载", "hot_reload"),
+            ("脱敏", "mask_secret"),
+        ] {
+            let query = Query::parse(&format!("dispatch_job {keyword}")).unwrap();
+            let source = format!("fn dispatch_job() {{\n    if {expression} {{ return; }}\n}}");
+            let hits = query.best("handler.rs", &source);
+            assert_eq!(hits[0].line, 1);
+            assert!(
+                hits[0].missing.is_empty(),
+                "{keyword}: {:?}",
+                hits[0].missing
+            );
+        }
+    }
 
     #[test]
     fn task_context_covers_engineering_phrases_without_async_await_or_change_noise() {
@@ -1045,11 +1186,11 @@ mod dictionary_contract_tests {
         for raw in [&query, &exact] {
             let hits = Query::parse(raw).unwrap().best("src/lib.rs", &source);
             assert_eq!(hits[0].line, 1);
-            assert!(hits[0].missing.is_empty(), "{}", hits[0].missing);
+            assert!(hits[0].missing.is_empty(), "{:?}", hits[0].missing);
         }
         let commented = source.replace("key63", "\n    // key63");
         let hits = Query::parse(&exact).unwrap().best("src/lib.rs", &commented);
-        assert_eq!(hits[0].missing, "key63");
+        assert_eq!(hits[0].missing, ["key63"]);
         assert!(Query::parse(&format!("{query} key64")).is_err());
     }
 

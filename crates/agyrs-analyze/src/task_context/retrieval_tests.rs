@@ -47,6 +47,62 @@ fn ranking_context<'a>(
     }
 }
 
+#[tokio::test]
+async fn task_context_prefers_supported_terms_to_a_filename_only_bonus() {
+    let ws = TempDirGuard::new("declaration-evidence");
+    ws.write(
+        "powershell.rs",
+        "fn parse() { parse_lang(FileLang::PowerShell); }\n",
+    );
+    ws.write(
+        "syntax.rs",
+        concat!(
+            "/// PowerShell operators -cin and -cnotin\n",
+            "fn normalize_powershell_ops() {\n",
+            "    let ops = [\"-cin\", \"-cnotin\"];\n",
+            "    let prev = i.checked_sub(1);\n",
+            "}\n",
+        ),
+    );
+    for (suffix, missing) in [("语法检查", "语法检查"), ("syntax check", "check")] {
+        let text = query(&ws, &format!("PowerShell -cin -cnotin {suffix}")).await;
+        assert!(
+            first_implementation(&text).starts_with(&format!(
+                "[weak match; missing: {missing}] syntax.rs:2  normalize_powershell_ops"
+            )),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn task_context_scans_powershell_cnotin_callers_completely() {
+    let ws = TempDirGuard::new("powershell-cnotin-complete");
+    ws.write(
+        "sync.ps1",
+        concat!(
+            "function Read-Candidate {\n",
+            "    param([string[]]$Allowed)\n",
+            "    if (($args -join ' ') -cnotin $Allowed) { return $false }\n",
+            "    return $true\n",
+            "}\n",
+            "function Invoke-Sync {\n",
+            "    $null = Read-Candidate @('a')\n",
+            "}\n",
+        ),
+    );
+    let text = query(&ws, "-cnotin").await;
+    assert!(
+        text.contains("[view_rev:") && !text.contains("[incomplete scan]"),
+        "{text}"
+    );
+    assert!(
+        text.contains("sync.ps1:3  Read-Candidate (L1)")
+            && text.contains("Invoke-Sync -> Read-Candidate"),
+        "{text}"
+    );
+}
+
 #[test]
 fn task_context_distinguishes_rank_four_from_missing_candidates() {
     use super::{Group, Query, WalkedFile, rank};
