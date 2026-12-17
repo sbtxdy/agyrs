@@ -22,15 +22,7 @@
 
 **`agyrs`** is a Windows-only, single-binary Rust **dual-engine (MCP + CLI)** workbench for AI coding agents (Google Antigravity and any standard [MCP](https://modelcontextprotocol.io/) client), with self-contained static analysis. Semantic tools use local language servers, and shell commands use the selected runtime. Originating as a ground-up Rust rewrite of [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast) (Node.js, MIT License), it unifies persistent in-memory code intelligence with a native Windows multi-shell & diagnostics engine in one Cargo workspace.
 
-**Benchmarks measured with agyrs v2.0.0**
-
-| Warm Full-Text Search (p50) | 36-File Diff Impact Shrink | Fault-Injection Safety Net | MCP Cold Start & Footprint |
-| :---: | :---: | :---: | :---: |
-| **`1.6 ms`**<br><sub>**172×** faster than native `pwsh+rg` · **31.6×** faster than `agy-fast`</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB` (**30×** smaller) with cross-file callers</sub> | **`100%`**<br><sub>Tested with strict syntax checking and rollback on verification failure enabled</sub> | **`9.7 ms`**<br><sub>v2.0.0 measured · current default: 15 MCP tools with host-specific eager and inline budgets</sub> |
-
-<p align="center">
-  <img src="docs/assets/demo-benchmark-en.gif" alt="Native Tools vs agy-fast v0.3.4 vs agyrs v2.0.0 Benchmark: Latency, Context Compression, Fault Safety Net & Dual-Engine Extras" width="100%" />
-</p>
+Search several patterns with `batch_search` and use `output_mode:"totals"` for per-query counts. For summarized `exec` test logs, pass the `log_id` to `log_read` to recover the original output.
 
 ## Quick Start
 
@@ -124,23 +116,19 @@ node scripts/verify-install.mjs --check-source
 
 ## Benchmarks
 
-Measured serially on this real repository (11 Rust crates / 386 source files) plus an isolated 3-file Rust fault sandbox (3–5 serial runs, p50 median), comparing **Antigravity Native Tools**, **`agy-fast v0.3.4`** (persistent Node.js MCP), and **`agyrs v2.0.0`** (persistent Rust MCP) (measured baseline; `v3.0–v5.0` add further hot-path index, AST, `direct_spawn`, `digest`, and verify optimizations on top):
+These figures come from an earlier Windows 11 x64 run with three isolated copies of the same 890-file repository. Cold runs cleared index and disk caches. Warm values are medians of five serial runs. The agyrs column describes the development build used for that run. Results can differ on the current tree or a released binary.
 
-| Benchmark Scenario | Native Tools | `agy-fast v0.3.4` (Node) | `agyrs v2.0.0` (Rust) |
+| Benchmark Scenario | `fastsh v1.5.0` (Rust) | `agy-fast v0.3.5` (Node) | `agyrs` development build (Rust) |
 | :--- | :--- | :--- | :--- |
-| **MCP Cold Start + Handshake** | No daemon (`pwsh` ~276 ms/call) | `42.0 ms` | **`9.7 ms`** (**4.3×** faster) |
-| **Eager Prompt Footprint** | `0 KB` | `11.8 KB` (5 eager `5.2 KB` + rules `6.6 KB`) | **`13.2 KB`** (`v2.0.0` snapshot: 3 eager + 9 lazy, only `+1.4 KB`; current Generic profile: 5 eager + 10 lazy = 15 default MCP tools + opt-in `job_*`) |
-| **Single Text Search** (`crates/`) | `pwsh+rg` `275.8 ms` / `34.5 KB` | Cold `82.9 ms` / Warm `50.5 ms` / `3.2 KB` | Cold `29.1 ms` / Warm **`1.6 ms`** (AST filter **`2.7 ms`**) |
-| **4-Way Batch Search** (text+regex+glob+git) | 4×`pwsh` `1,291.8 ms` / `35.8 KB` | `71.7 ms` / `4.4 KB` (no AST) | **`42.8 ms`** / `~4.6–6.6 KB` (with AST filter) |
-| **1,643-Line File Outline** (`protocol.rs`) | `read_file` 3 turns / `57.3 KB` | Warm `4.9 ms` (regex names, no sigs) | Warm **`0.7–0.8 ms`** (full Tree-sitter sigs) |
-| **36-File Commit Impact** (`4cdd2ce`) | `git diff` `301 ms` / `160 KB` | Not available | **`115.7 ms` / `~5.4 KB`** (**30×** smaller + callers) |
-| **Dependency Graph & Cycles** (386 files) | Not available | Not available | Cold `152.9 ms` / Warm **`2.7 ms`** (12 cycles) |
-| **Fault Injection: Syntax & Compile Fail** | No gate / no rollback (dirty disk) | Written to disk / no rollback (`isError: false`) | **Strict syntax checking blocked the edit. With rollback enabled, failed verification restored the original files.** |
-| **51-Test Output Compaction** (`cargo test`) | Raw `5.0 KB` (66 lines) | `258 B` (grabbed doc-tests `0 passed`) | **`425 B`** (accurate `51 passed` + `log_read` paging) |
-| **Short Command & 4-Way Parallel Gate** | `pwsh` `276 ms` / 4× `1,581 ms` | `run_checks` **`48.5 ms`** / **`474.5 ms`** | `exec(bash)` `49.1 ms` / `exec_batch(bash)` `504.7 ms` |
-| **Background Jobs, Multi-Shell & Diagnostics** | `pwsh` only, no lock tool | Short sync `run_checks` only | **Bash/Pwsh/Py + opt-in `job_*` + 3 CLI diags** |
+| **MCP Cold Start + Handshake** | `18.1 ms` | `58.5 ms` | **`17.1 ms`** (**3.4×** faster than `agy-fast`) |
+| **Turn-0 Footprint** (Eager Schema + Rules) | **`6.8 KB`** (`2` tools: `3.0 KB` + rules) | `11.5 KB` (`5` tools: `5.3 KB` + rules) | `17.9 KB` (`5` eager `12.9 KB` + `10` lazy + rules) |
+| **Single Text Search** (`crates/`) | Cold **`9.8 ms`** / Warm `6.4 ms` / `298 B` | Cold `59.4 ms` / Warm `45.3 ms` / `4.0 KB` | Cold `35.1 ms` / Warm **`1.3 ms`** / `3.9 KB` (**5×** / **35×** faster) |
+| **60,000-Line Log Count** (24 files, 3,012 hits) | Cold `36.3 ms` / Warm `10.1 ms` / **`23 B`** | Cold `65.1 ms` / Warm `53.2 ms` / `4.2 KB` | Cold **`12.0 ms`** / Warm **`2.3 ms`** / `898 B` (**4.4×** / **23×** faster) |
+| **6-Pattern Multi-Count** (`crates/`) | Cold `9.6 ms` / Warm `4.8 ms` / **`130 B`** | Cold `180.5 ms` / Warm `156.6 ms` / `8.4 KB` | **`totals`**: Cold **`8.8 ms`** / Warm **`4.5 ms`** / `542 B` |
+| **Large File Outline** (`tools.rs`, 1,400+ lines) | Warm `2.3 ms` / `40.4 KB` | Warm `10.1 ms` / `12.6 KB` (regex) | Warm **`0.72 ms`** / **`4.3 KB`** (Tree-sitter sigs, **9.4×** smaller) |
+| **GB18030 Chinese Log Output** | Garbled (`0/3` tokens) | Garbled (`0/3` tokens) | **Decoded cleanly (`3/3` tokens intact)** |
 
-> In these runs, `agy-fast` used a `5.2 KB` eager schema. Its single short command was 0.6 ms faster and its four-command batch was 30.2 ms faster. Warm `agyrs` text search was about 31× faster and warm outlines about 6×–7× faster. The benchmarks describe the versions in the table.
+The tools returned different amounts of detail. The `17.9 KB` figure covers the eager schemas and rules in that configuration. Actual context usage depends on the host.
 
 ## Dual-Engine Hybrid Architecture
 
@@ -197,7 +185,7 @@ The unified surface exposes **15 MCP tools** (Generic: **5 eager**: `batch_searc
 
 | Tool (MCP / CLI) | Surface | Capability & Key Features |
 | :--- | :--- | :--- |
-| `exec` / `agyrs exec` | MCP eager | Clean cold-spawn `bash`/`pwsh`/`python`; `direct_spawn` fast path; per-stream UTF-8, GB18030 and BOM-aware UTF-16LE/BE streaming; `HOST_APPROVAL_REQUIRED` safety gate; `verify_compact` & `digest`; `foreground_wait_ms` handoff (when `job_wait` enabled) or `timeout_ms` tree kill |
+| `exec` / `agyrs exec` | MCP eager | Clean cold-spawn `bash`/`pwsh`/`python`; `direct_spawn` and verified local tools for simple Git Bash pipelines; per-stream UTF-8, GB18030 and BOM-aware UTF-16LE/BE streaming; `HOST_APPROVAL_REQUIRED` safety gate; `verify_compact` & `digest`; `foreground_wait_ms` handoff (when `job_wait` enabled) or `timeout_ms` tree kill |
 | `exec_batch` | MCP lazy | Parallel or sequential command gates (`concurrency`, `fail_fast`, `omit_passing_output`), case-insensitive `mutex` tags to serialize commands in the same batch, lightweight DAG (`id`/`after`/`after_any`, `$OUT_<id>`/`$FILE_<id>`), per-command `options` (`verify_compact`, `digest`) |
 | `log_read` | MCP lazy | Spill-backed log paging, dynamic compact screen fit, RE2 `filter_regex`, `verify_compact` / `digest`, `read_hint` line-start jumps, bounded cross-page ANSI/GB18030 recovery |
 | `job_start` / `job_wait` / `job_list` / `job_kill` / `job_write` | MCP opt-in (`-ShellTools`) | Managed background jobs (`ready.text` / `ready.port`, `abort_on_text` / `abort_on_error`, graceful `CTRL_BREAK_EVENT` & process-tree cleanup) |
@@ -206,7 +194,7 @@ The unified surface exposes **15 MCP tools** (Generic: **5 eager**: `batch_searc
 
 ### Shell output and interactive jobs
 
-- **Build previews.** With `log_read` enabled, MCP `exec` and `exec_batch` default to `options.verify_compact:"auto"`. A completed Cargo, pytest or Go test log of at least 2 KiB can become a smaller `verify_summary` when both the command and text match. Check failures, zero tests, skips and the exit code. Filters, explicit tails, data formats such as JSON or CSV, diffs and ordinary searches keep their usual previews. Use `"off"` to disable recognition. The CLI defaults to ordinary output. Use `agyrs exec --command "cargo test" --verify-compact-auto --log-dir logs` to opt in and retain raw files.
+- With `log_read` enabled, MCP `exec` and `exec_batch` default to `options.verify_compact:"auto"`. A simple command and its output must both indicate a build or test. An automatic `verify_summary` requires a completed, replayable log of at least 2 KiB and a meaningful reduction in size. Candidates include Cargo, pytest, Go tests, Vitest, Jest, `node --test` and wrappers such as `node <script>`, `npm run test`, `pwsh -File`, `python <script>` and `bash <script>`. Inline code, explicit filters or tails, recognizable JSON/XML/CSV data and diffs keep ordinary previews. Check failures, zero tests, skips and the exit code. Use `"off"` to disable automatic summaries. The CLI defaults to ordinary output. Use `agyrs exec --command "cargo test" --verify-compact-auto --log-dir logs` to opt in and retain raw files.
 - **Jump to omitted output.** Use `log_id` and `read_hint` to page through the original log. An optional `omitted` field samples declarations, Git file changes and diagnostics in hidden lines. In `L401 @6800`, 401 is the line in that stream and 6800 is the absolute byte offset for `log_read` (`offset_bytes` for stdout, `stderr_offset_bytes` for stderr). Scanning covers up to the first 256 KiB or 16,384 lines per stream. Diff counts cover just the scanned, omitted lines.
 - **Batch priorities.** Put `"reserve_output_bytes":2048` directly on an item in `commands[]` to prioritize its existing preview in compact mode. The target is 1–65,536 bytes of escaped JSON content. Command preview limits and `omit_passing_output` still apply. If the shared budget cannot cover the target after failure details and recovery metadata, check `reserve_shortfall_bytes`.
 - **Large batches.** If even the statuses need multiple pages, call `cursor.tool` on the same connection with just `cursor.arguments` (`result_cursor`). This reads one more page without running commands. `remaining` counts commands and `results[].index` refers to the original order. Totals and the MCP error flag cover the whole batch. The last eight paged batches are available on that connection. An expired cursor returns an error. Only `resume_id` can continue deferred execution.
@@ -273,7 +261,9 @@ For `semantic_refs`, set `path` to locate the symbol and `paths` to restrict res
 
 `trace` follows calls forward, reverse or to a target specified by `to`. Use `exclude_tests:true` to skip test paths and inline Rust test items. `via_closure` marks calls inside anonymous functions that may execute later. See `structuredContent.timings` for walk, parse, import resolution, link and render times.
 
-Structural search supports `rs/js/ts/tsx/py/go/c/cpp/cs/ps1/java/bash` in the full build. The `slim` build omits `cs`. Leave out `enclosing` for `ast` queries. `$_` matches one node and `$$$ARGS` matches an argument list. Select `content`, `files_with_matches`, `count` or `summary` with `output_mode`. Broken syntax produces a `[partial]` result.
+Structural search supports `rs/js/ts/tsx/py/go/c/cpp/cs/ps1/java/bash` in the full build. The `slim` build omits `cs`. Leave out `enclosing` for `ast` queries. `$_` matches one node and `$$$ARGS` matches an argument list. Select `content`, `files_with_matches`, `count`, `totals` or `summary` with `output_mode`. Broken syntax produces a `[partial]` result.
+
+Use `output_mode:"totals"` or `agyrs search --mode totals TODO` for a total per query. Use `count` for per-file counts (per-directory for `glob`) and `summary` for a breakdown. Ordinary text and regex queries count matching lines. `multiline:true` counts matching spans, `ast` counts matching nodes and `glob` counts entries. Treat incomplete scans as lower bounds. For `totals`, omit `enclosing:true` unless filtering by `enclosing_role:"def"` or `"ref"`.
 
 **Structural edits.** Try `agyrs search -t ast --language ts 'pair($X,$X)'` or send the first object to `batch_search`. Use the **file** `rev` in the second object for `apply_edits` (`agyrs apply --json-stdin`), not the cursor revision.
 
@@ -351,14 +341,14 @@ agyrs audit --limit 10
 printf '%s' '{"command":"echo ok"}' | agyrs exec --stdin-json
 ```
 
-Short Git Bash commands such as `cat file.txt | head -5` and `test -f file.txt && tail file.txt` can use verified local tools directly. The fast path requires simple operands and local regular files up to 64 KiB. Uncertain environments, quoting, startup effects or pipeline semantics fall back to Bash. Run `node scripts/bench-shell-startup.mjs --rounds 24` on Windows to compare first and second calls, job profiles and native versus Bash launches. Measurements include MCP overhead. The experiment leaves console isolation in place. Add `--micro` to alternate direct spawn on and off with private consoles on both sides. Each call checks output and exit status. The final three-stage pipeline always runs in Bash.
+Short Git Bash commands such as `cat file.txt | head -5` and `test -f file.txt && tail file.txt` can use verified local tools directly. The fast path requires simple operands and local regular files up to 64 KiB. Uncertain environments, quoting, startup effects or pipeline semantics fall back to Bash. Run `node scripts/bench-shell-startup.mjs --rounds 24` on Windows to compare first and second calls, job profiles and native versus Bash launches. Measurements include MCP overhead. The experiment leaves console isolation in place. Add `--micro` to alternate direct spawn on and off with private consoles on both sides. Each call checks output and exit status. The three-stage pipeline is a Bash control. The script checks results and timing. It does not trace the launch path.
 
 ## FAQ
 
 <details>
 <summary><b>Why prefer <code>shell: "bash"</code> over <code>pwsh</code> for short commands and <code>exec_batch</code> on Windows?</b></summary>
 
-Every cold `pwsh.exe` process incurs ~`260–350 ms` of .NET CLR startup overhead. In benchmarks, `exec(bash)` runs `git status` in **`49.1 ms`** (5.6× faster than `pwsh`), and 4-way `exec_batch(bash)` finishes in **`504.7 ms`** vs `934 ms+` for parallel `pwsh`. Use `bash` by default unless the command requires PowerShell syntax.
+Use `bash` for simple commands and `pwsh` for PowerShell object pipelines or cmdlets. Startup time depends on the runtime, direct-spawn eligibility and concurrency. Use the script above to compare local launches.
 
 </details>
 

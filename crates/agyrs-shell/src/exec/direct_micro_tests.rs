@@ -158,6 +158,7 @@ async fn compare_with_bash(
     })
     .await
     .expect("launch");
+    assert_ne!(handle.pid(), 0, "expected a real child for {command:?}");
     handle.arm_timeout(Duration::from_secs(5));
     let snap = handle.wait_settled().await;
     assert!(!snap.timed_out, "{command}");
@@ -271,6 +272,7 @@ async fn micro_plans_match_git_bash_bytes_status_and_error_fallbacks() {
     fs::write(cwd.join("exact"), b"xyz\n".repeat(MAX_INPUT as usize / 4)).unwrap();
     fs::write(cwd.join("large"), vec![b'a'; MAX_INPUT as usize + 1]).unwrap();
     fs::write(cwd.join("empty"), []).unwrap();
+    fs::write(cwd.join("lines.txt"), b"1\n2\n3\n4\n5\n6\n").unwrap();
     fs::write(cwd.join("中文.txt"), "甲\r\n乙\n").unwrap();
 
     for command in [
@@ -296,6 +298,8 @@ async fn micro_plans_match_git_bash_bytes_status_and_error_fallbacks() {
         compare_with_bash(&bash.path, command, &cwd, &env, true).await;
     }
     for command in [
+        // The three-stage control in scripts/bench-shell-startup.mjs must fall back.
+        "cat lines.txt | head -5 | tail -1",
         "cat absent | head -n 1",
         "cat dir | tail -1",
         "cat large | tail -n 1",

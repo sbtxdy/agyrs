@@ -374,12 +374,21 @@ pub(crate) fn assemble_completed_result(
     if !ctx.admitted.warnings.is_empty() {
         outcome.warnings = ctx.admitted.warnings.clone();
     }
-    for &stream in streams {
-        if !stream_channel(handle, stream).reached_eof() {
-            outcome.warnings.push(format!(
-                "{stream} capture ended before EOF. The final output may be incomplete."
-            ));
-        }
+    let incomplete_streams: Vec<&str> = streams
+        .iter()
+        .copied()
+        .filter(|&stream| !stream_channel(handle, stream).reached_eof())
+        .collect();
+    if !incomplete_streams.is_empty() {
+        let label = incomplete_streams.join("/");
+        let hint = if handle.has_live_descendants() {
+            " A background process may still hold the pipe open."
+        } else {
+            ""
+        };
+        outcome.warnings.push(format!(
+            "{label} capture ended before EOF. The final output may be incomplete.{hint}"
+        ));
     }
     outcome.hint = completed_hint(handle, snapshot, ctx);
 
@@ -700,6 +709,63 @@ mod tests {
             call_start: Instant::now(),
             batch_deadline: None,
         }
+    }
+
+    #[tokio::test]
+    async fn background_pipe_preserves_late_output_and_warns_once_on_idle_cutoff() {
+        use crate::session::{ExecutionService, ExecutionServiceConfig};
+
+        if detect_bash(false, Duration::from_secs(3), CancellationToken::new())
+            .await
+            .is_err()
+        {
+            let _ = crate::shared::require_env_test("background pipe: Git Bash unavailable");
+            return;
+        }
+        let service = ExecutionService::with_config(ExecutionServiceConfig {
+            jobs: Arc::new(JobRegistry::with_limits(RegistryLimits {
+                audit_target: AuditTarget::Disabled,
+                ..Default::default()
+            })),
+            audit_target: AuditTarget::Disabled,
+            ..Default::default()
+        });
+        let run = |command: &str| {
+            service.execute(
+                ExecuteRequest {
+                    command: command.to_owned(),
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+                None,
+                None,
+            )
+        };
+
+        // A live descendant can still write within the normal 250 ms drain window.
+        let late = run("printf early; (sleep 0.10; printf late; printf detail >&2) &")
+            .await
+            .unwrap();
+        assert_eq!(late["exit_code"], 0, "{late}");
+        assert_eq!(late["stdout"], "earlylate", "{late}");
+        assert_eq!(late["stderr"], "detail", "{late}");
+        assert_ne!(late["truncated"], true, "{late}");
+
+        let held = run("printf ready; sleep 5 &").await.unwrap();
+        service.close().await;
+        assert_eq!(held["exit_code"], 0, "{held}");
+        assert_eq!(held["stdout"], "ready", "{held}");
+        assert_eq!(held["truncated"], true, "{held}");
+        let mut warnings = held["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|s| s.contains("before EOF"));
+        let warning = warnings.next().expect("incomplete capture warning");
+        assert!(warning.contains("stdout/stderr"), "{held}");
+        assert!(warning.contains("may be incomplete"), "{held}");
+        assert!(warnings.next().is_none(), "{held}");
     }
 
     #[tokio::test]

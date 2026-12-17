@@ -59,6 +59,8 @@ async fn cold_literal_counts_match_individual_queries() {
         json!({"type": "text", "pattern": "aba", "output_mode": "count"}),
         json!({"type": "text", "pattern": "ba", "output_mode": "count", "glob": "*.rs"}),
         json!({"type": "text", "pattern": "aba", "output_mode": "count", "max_results": 1}),
+        json!({"type": "text", "pattern": "aba", "output_mode": "totals", "max_results": 1}),
+        json!({"type": "text", "pattern": "中", "output_mode": "summary", "max_results": 1}),
         json!({"type": "text", "pattern": "中", "output_mode": "count"}),
         json!({"type": "text", "pattern": "aba", "word_boundary": true, "output_mode": "count"}),
         json!({"type": "text", "pattern": "aba", "case_sensitive": false, "output_mode": "count"}),

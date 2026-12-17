@@ -1298,6 +1298,15 @@ async fn batch_search_and_checkpoint_schema_keys_match_validator_whitelists_and_
         "batch_search queries[].type enum must include 'fuzzy'"
     );
     assert!(search_types.iter().any(|value| value == "symbol"));
+    let modes =
+        &search_schema["properties"]["queries"]["items"]["properties"]["output_mode"]["enum"];
+    assert!(
+        modes
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|mode| mode == "totals")
+    );
     let slices_schema = registered_schema_by_name("read_slices");
     assert!(
         slices_schema["properties"]

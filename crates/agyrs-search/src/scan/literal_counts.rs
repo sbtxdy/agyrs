@@ -1,9 +1,7 @@
 //! Count lines matching multiple case-sensitive literals in one decoded file scan.
 use super::discover::TargetFile;
 use super::engine::FileScanOutcome;
-use crate::parse::types::{
-    MAX_QUERIES_PER_CALL, OutputMode, QueryBudget, SearchQuery, SearchQueryType,
-};
+use crate::parse::types::{MAX_QUERIES_PER_CALL, QueryBudget, SearchQuery, SearchQueryType};
 use aho_corasick::AhoCorasick;
 
 // Small source files did not amortize grouped matching against the existing grep path.
@@ -21,7 +19,7 @@ impl LiteralCounts {
             .enumerate()
             .filter(|(_, q)| {
                 q.query_type == SearchQueryType::Text
-                    && q.output_mode == OutputMode::Count
+                    && q.output_mode.counts_matches()
                     && q.case_sensitive
                     && !q.multiline
                     && !q.word_boundary

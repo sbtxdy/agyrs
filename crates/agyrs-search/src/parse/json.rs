@@ -216,7 +216,7 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
         raw,
         "output_mode",
         OutputMode::Content,
-        "content, files_with_matches, count, summary",
+        "content, files_with_matches, count, summary, totals",
     )?;
     let sort_by: SortBy = parse_opt_enum(raw, "sort_by", SortBy::Path, "path, mtime")?;
     let kind: GlobKind = parse_opt_enum(raw, "kind", GlobKind::File, "file, directory, all")?;
@@ -297,6 +297,22 @@ mod strict_arg_tests {
     use super::{RequestedEncoding, SearchQuery, SearchQueryType, parse_single_query};
     use crate::parse::validate_and_normalize_query;
     use serde_json::json;
+
+    #[test]
+    fn totals_distinguishes_enclosing_annotations_from_role_filters() {
+        for kind in ["text", "regex"] {
+            let mut raw = json!({
+                "type": kind, "pattern": "foo", "output_mode": "totals", "enclosing": true
+            });
+            let error = parse_single_query(raw.as_object().unwrap()).unwrap_err();
+            assert!(error.contains("summary"), "{error}");
+            for role in ["def", "ref"] {
+                raw["enclosing_role"] = json!(role);
+                let query = parse_single_query(raw.as_object().unwrap()).unwrap();
+                assert!(query.enclosing && query.has_ast_filters());
+            }
+        }
+    }
 
     #[test]
     fn fuzzy_json_default_preserves_explicit_limits_and_other_modes() {
@@ -395,7 +411,9 @@ mod strict_arg_tests {
             let err = parse_single_query(bad.as_object().expect("obj")).unwrap_err();
             assert!(
                 err.contains("Invalid output_mode")
-                    && err.contains("(supported: content, files_with_matches, count, summary)"),
+                    && err.contains(
+                        "(supported: content, files_with_matches, count, summary, totals)"
+                    ),
                 "{err}"
             );
         }

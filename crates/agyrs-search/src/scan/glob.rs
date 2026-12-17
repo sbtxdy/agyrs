@@ -9,13 +9,12 @@ use super::matcher::FileTypeMatcher;
 use super::stats::{StatItem, annotate_items_with_stats};
 use super::walk::{WalkResult, walk_files};
 use crate::parse::types::{
-    GlobKind, OutputMode, QueryBudget, SearchBody, SearchQuery, SkipNotesInfo, SortBy,
-    abs_posix_display, display_path_for_file_target, relative_prefix, sort_by_mtime_desc,
+    GlobKind, QueryBudget, SearchBody, SearchQuery, SkipNotesInfo, SortBy, abs_posix_display,
+    display_path_for_file_target, relative_prefix, sort_by_mtime_desc,
 };
 use crate::render::summary::{
-    GlobSummaryParams, SCAN_BUDGET_REACHED_CLAUSE, format_base_header, format_glob_count_mode,
-    format_glob_summary_mode, format_incomplete_scan_banner, resolve_base_display,
-    summarize_omitted_dirs_for_base,
+    GlobSummaryParams, SCAN_BUDGET_REACHED_CLAUSE, format_base_header, format_glob_counts,
+    format_incomplete_scan_banner, resolve_base_display, summarize_omitted_dirs_for_base,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -78,9 +77,10 @@ pub(super) fn prepend_scan_banner(
 }
 
 pub(crate) fn glob_scan_limit(query: &SearchQuery) -> usize {
-    match query.output_mode {
-        OutputMode::Count | OutputMode::Summary => DIR_DISCOVERY_MAX_FILES,
-        OutputMode::Content | OutputMode::FilesWithMatches => (query.max_results + 1).max(2_000),
+    if query.output_mode.counts_matches() {
+        DIR_DISCOVERY_MAX_FILES
+    } else {
+        (query.max_results + 1).max(2_000)
     }
 }
 
@@ -93,7 +93,7 @@ fn format_glob_walk_result(
     pre_mtimes: Option<&HashMap<String, i128>>,
 ) -> SearchBody {
     let external_base = rel_prefix.is_none().then(|| abs_posix_display(search_root));
-    if matches!(query.output_mode, OutputMode::Count | OutputMode::Summary) {
+    if query.output_mode.counts_matches() {
         let params = GlobSummaryParams {
             entries: &walked.files,
             kind: query.kind,
@@ -103,11 +103,7 @@ fn format_glob_walk_result(
             truncated: walked.truncated,
             budget_exceeded: walked.timed_out || walked.dirs_truncated,
         };
-        let (body, omitted) = if query.output_mode == OutputMode::Count {
-            format_glob_count_mode(&params)
-        } else {
-            (format_glob_summary_mode(&params), false)
-        };
+        let (body, omitted) = format_glob_counts(query.output_mode, &params);
         return prepend_scan_banner(body, walked, false, omitted);
     }
     let mut sorted_files = walked.files.clone();
@@ -369,7 +365,7 @@ pub(crate) fn run_glob_query(
         }
         let rel = display_path_for_file_target(base_cwd, search_root);
         if matches_entry(&rel, false) {
-            if matches!(query.output_mode, OutputMode::Count | OutputMode::Summary) {
+            if query.output_mode.counts_matches() {
                 let single = [rel];
                 let params = GlobSummaryParams {
                     entries: &single,
@@ -380,11 +376,9 @@ pub(crate) fn run_glob_query(
                     truncated: false,
                     budget_exceeded: false,
                 };
-                return Ok(SearchBody::new(if query.output_mode == OutputMode::Count {
-                    format_glob_count_mode(&params).0
-                } else {
-                    format_glob_summary_mode(&params)
-                }));
+                return Ok(SearchBody::new(
+                    format_glob_counts(query.output_mode, &params).0,
+                ));
             }
             if query.with_stats {
                 return Ok(SearchBody::new(

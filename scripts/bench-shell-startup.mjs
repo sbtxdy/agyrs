@@ -156,8 +156,9 @@ async function measureStartup(binary, dir, count) {
 }
 
 // Use two long-lived, otherwise identical servers. Keep private consoles on both
-// sides and alternate the order within each pair. The final pipeline is a control
-// outside the shortcut grammar. Direct-spawn eligibility depends on the local Git.
+// sides and alternate the order within each pair. direct_micro_tests.rs checks
+// that the three-stage control falls outside the supported two-stage shortcut.
+// Timings alone cannot establish which executable ran.
 async function measureMicro(binary, dir, count) {
   const lines = Array.from({ length: 200 }, (_, i) => "line " + i + " 中文  ");
   const head = lines.slice(0, 5).join("\r\n") + "\r\n";
@@ -227,7 +228,8 @@ function print(result) {
   console.log(`${result.count} rounds. Milliseconds, p05/p50/p95. No OS caches cleared.`);
   if (result.target === "micro") {
     console.log("Paired direct_spawn off vs on, both with private consoles. One warm-up round excluded.");
-    console.log("Every stdout and exit matched. Eligibility depends on local Git. The last row always uses Bash.");
+    console.log("Output and exit checks passed. The three-stage pipeline is the Bash control.");
+    console.log("Direct spawn depends on local Git and the environment. The launch path is not measured.");
   } else {
     console.log(`${result.target} via program or Bash. Cold means first exec in a fresh MCP server.`);
     console.log("sync = exec alone, wait adds job_wait, private also adds job_kill.");

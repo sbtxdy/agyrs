@@ -7,6 +7,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ## [Unreleased]
 
 ### Added
+- Use `batch_search` with `output_mode:"totals"` or `agyrs search --mode totals` for per-query totals without file listings. Incomplete scans still report gaps.
 - Opt into ordered stdin with `job_start(interactive:true)` and `job_write` on the same MCP connection. Receipts cover EOF, timeouts and cancellation, including partial delivery.
 - Use `commands[].reserve_output_bytes` for priority batch previews. If statuses exceed the screen, read additional pages with `result_cursor` without running commands again. Omitted shell output can include source, diff and test anchors with raw log offsets.
 - Request `preview_lines` for a single `read_slices` path or `agyrs read --preview-lines N`. The opt-in Antigravity hook (`-ReadPreviewLines N`) previews unbounded source reads and marks omissions.
@@ -23,12 +24,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Codex supervisors started with `AGYRS_HOT_RELOAD=1` can switch managed versions during plugin sync. They check the executable SHA-256, tool schemas, metadata and grammar support before handing off. Use `-NoReload` to skip signaling both hosts.
 
 ### Changed
-- Foreground MCP execution can summarize long Cargo, pytest and Go logs automatically. Set `options.verify_compact:"off"` to opt out. Retained logs and downstream batch inputs keep the original output.
+- Foreground MCP execution can summarize long Cargo, pytest, Go and JavaScript test logs automatically, including recognized script wrappers. Set `options.verify_compact:"off"` to opt out. Retained logs and downstream batch inputs keep the original output.
 - Small, literal Git Bash pipelines and guarded reads can skip shell startup when the environment, tools and operands match the supported subset.
 - Extracted `agyrs-build-info`, restored build script caching and switched from `chrono` to `jiff`. The build now shares tool metadata through `agyrs schema --manifest` and packages the scripts listed by `verify-release.ps1 -ListScripts`.
 - Managed Codex hooks launch the native executable. Custom hooks that call the old Python launcher should use the commands in `codex/hooks.json`.
 
 ### Fixed
+- Foreground results combine incomplete stdout and stderr capture warnings and flag a possible open pipe when descendants are still running.
 - Warn about unbound batch data, lost characters and size limits. Clear obsolete paired environment values. Hand-off audit records identify their trigger, and simple empty searches keep exit 1 with a no-match hint.
 - Aligned analysis limits, CLI hints and the bilingual examples with the supported arguments. Installation checks now compare the selected binary, including builds in a custom Cargo target directory.
 - Kept the shared broker alive when the initiating hot-reload host exits. Forwarded IPC writes now invalidate shared state, including when the broker pipe is briefly busy.

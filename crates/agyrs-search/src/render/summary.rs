@@ -1,9 +1,9 @@
-//! Omitted-directory summaries, skip-note formatting, and `output_mode: "summary"` rendering.
+//! Search aggregates, omitted-directory summaries and scan coverage notes.
 
 use super::format::format_empty_body;
 use crate::parse::types::{
     DIR_PER_FILE_CAP, DIR_SEARCH_MAX_FILE_BYTES, FileMatches, GlobKind, MAX_SKIP_SAMPLES,
-    SearchQuery, SkipNotesInfo, TextCost, TextSearchResult, measure_cost,
+    OutputMode, SearchQuery, SkipNotesInfo, TextCost, TextSearchResult, measure_cost,
 };
 use agyrs_core::paths::{extract_common_base_dir, parent_posix};
 use std::collections::HashMap;
@@ -346,13 +346,17 @@ pub fn format_summary_mode(query: &SearchQuery, res: &TextSearchResult) -> Strin
         };
     }
 
-    let mut file_counts: Vec<(&str, usize)> = Vec::with_capacity(res.files.len());
+    let totals_only = query.output_mode == OutputMode::Totals;
+    let mut file_counts = Vec::with_capacity(if totals_only { 0 } else { res.files.len() });
     let mut dir_counts: HashMap<String, usize> = HashMap::new();
     let mut summed_matches = 0usize;
 
     for fm in &res.files {
         let count = file_match_count(fm);
         summed_matches += count;
+        if totals_only {
+            continue;
+        }
         file_counts.push((fm.file.as_str(), count));
         let dir = match fm.file.rfind('/') {
             None => "./".to_string(),
@@ -362,8 +366,17 @@ pub fn format_summary_mode(query: &SearchQuery, res: &TextSearchResult) -> Strin
     }
 
     let total_matches = summed_matches.max(res.total_matches);
-    let top_dirs = format_top_counts(dir_counts, 8);
-    let top_files = format_top_counts(file_counts, 5);
+    // Keep summary's existing labels stable for clients that parse the line.
+    let file_noun = if totals_only && res.files.len() == 1 {
+        "file"
+    } else {
+        "files"
+    };
+    let match_noun = if totals_only && total_matches == 1 {
+        "match"
+    } else {
+        "matches"
+    };
 
     let trunc_tag = if res.truncated { " (truncated)" } else { "" };
     let budget_tag = if res.budget_exceeded {
@@ -381,11 +394,15 @@ pub fn format_summary_mode(query: &SearchQuery, res: &TextSearchResult) -> Strin
         lines.push(format!("[Base: \"{ext}\"]"));
     }
     lines.push(format!(
-        "Total: {total_matches} matches across {} files{trunc_tag}{budget_tag}{incomplete_tag}",
+        "Total: {total_matches} {match_noun} across {} {file_noun}{trunc_tag}{budget_tag}{incomplete_tag}",
         res.files.len()
     ));
-    lines.push(format!("Top dirs: {}", top_dirs.join(", ")));
-    lines.push(format!("Top files: {}", top_files.join(", ")));
+    if !totals_only {
+        let top_dirs = format_top_counts(dir_counts, 8);
+        let top_files = format_top_counts(file_counts, 5);
+        lines.push(format!("Top dirs: {}", top_dirs.join(", ")));
+        lines.push(format!("Top files: {}", top_files.join(", ")));
+    }
     if !skip_notes.is_empty() {
         lines.push(skip_notes);
     }
@@ -473,6 +490,7 @@ fn format_glob_total_line(
 fn collect_glob_buckets(
     entries: &[String],
     rel_prefix: Option<&str>,
+    include_extensions: bool,
 ) -> (usize, usize, HashMap<String, usize>, HashMap<String, usize>) {
     let mut file_count = 0usize;
     let mut dir_count = 0usize;
@@ -486,8 +504,10 @@ fn collect_glob_buckets(
             dir_count += 1;
         } else {
             file_count += 1;
-            let ext = glob_file_extension(&display);
-            *ext_counts.entry(ext).or_insert(0) += 1;
+            if include_extensions {
+                let ext = glob_file_extension(&display);
+                *ext_counts.entry(ext).or_insert(0) += 1;
+            }
         }
         let dir = glob_entry_dir_bucket(&display);
         *dir_counts.entry(dir).or_insert(0) += 1;
@@ -508,43 +528,10 @@ fn format_top_counts_with_overflow<K: Ord + std::fmt::Display>(
     shown.join(", ")
 }
 
-pub fn format_glob_count_mode(p: &GlobSummaryParams<'_>) -> (String, bool) {
-    let (file_count, dir_count, dir_counts, _) = collect_glob_buckets(p.entries, p.rel_prefix);
-    let unique_dirs = dir_counts.len();
-
-    let mut sorted_dirs: Vec<(String, usize)> = dir_counts.into_iter().collect();
-    sorted_dirs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    let mut lines = Vec::with_capacity(sorted_dirs.len().min(p.max_results) + 3);
-    if let Some(ext) = p.external_base {
-        lines.push(format!("[Base: \"{ext}\"]"));
-    }
-    lines.push(format_glob_total_line(
-        p.kind,
-        file_count,
-        dir_count,
-        unique_dirs,
-        p.truncated,
-        p.budget_exceeded,
-    ));
-    let shown = sorted_dirs.len().min(p.max_results);
-    for (dir, cnt) in sorted_dirs.iter().take(shown) {
-        lines.push(format!("{dir}: {cnt}"));
-    }
-    if sorted_dirs.len() > shown {
-        lines.push(format!(
-            "... [truncated: showing {shown} of {} directories]",
-            sorted_dirs.len()
-        ));
-    }
-    (lines.join("\n"), sorted_dirs.len() > shown)
-}
-
-pub fn format_glob_summary_mode(p: &GlobSummaryParams<'_>) -> String {
+pub fn format_glob_counts(mode: OutputMode, p: &GlobSummaryParams<'_>) -> (String, bool) {
     let (file_count, dir_count, dir_counts, ext_counts) =
-        collect_glob_buckets(p.entries, p.rel_prefix);
+        collect_glob_buckets(p.entries, p.rel_prefix, mode == OutputMode::Summary);
     let unique_dirs = dir_counts.len();
-
     let mut lines = Vec::with_capacity(4);
     if let Some(ext) = p.external_base {
         lines.push(format!("[Base: \"{ext}\"]"));
@@ -557,17 +544,34 @@ pub fn format_glob_summary_mode(p: &GlobSummaryParams<'_>) -> String {
         p.truncated,
         p.budget_exceeded,
     ));
-    if !dir_counts.is_empty() {
-        lines.push(format!(
-            "Top dirs: {}",
-            format_top_counts_with_overflow(dir_counts, MAX_GLOB_SUMMARY_DIRS)
-        ));
+    if mode == OutputMode::Count {
+        let mut sorted_dirs: Vec<(String, usize)> = dir_counts.into_iter().collect();
+        sorted_dirs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let shown = sorted_dirs.len().min(p.max_results);
+        for (dir, cnt) in sorted_dirs.iter().take(shown) {
+            lines.push(format!("{dir}: {cnt}"));
+        }
+        if sorted_dirs.len() > shown {
+            lines.push(format!(
+                "... [truncated: showing {shown} of {} directories]",
+                sorted_dirs.len()
+            ));
+        }
+        return (lines.join("\n"), sorted_dirs.len() > shown);
     }
-    if !ext_counts.is_empty() {
-        lines.push(format!(
-            "Extensions: {}",
-            format_top_counts_with_overflow(ext_counts, MAX_GLOB_SUMMARY_EXTS)
-        ));
+    if mode == OutputMode::Summary {
+        if !dir_counts.is_empty() {
+            lines.push(format!(
+                "Top dirs: {}",
+                format_top_counts_with_overflow(dir_counts, MAX_GLOB_SUMMARY_DIRS)
+            ));
+        }
+        if !ext_counts.is_empty() {
+            lines.push(format!(
+                "Extensions: {}",
+                format_top_counts_with_overflow(ext_counts, MAX_GLOB_SUMMARY_EXTS)
+            ));
+        }
     }
-    lines.join("\n")
+    (lines.join("\n"), false)
 }

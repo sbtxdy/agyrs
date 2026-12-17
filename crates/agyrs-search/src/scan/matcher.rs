@@ -168,7 +168,7 @@ impl Sink for LineCollectSink<'_> {
                 self.match_count = 1;
                 return Ok(false);
             }
-            if matches!(self.output_mode, OutputMode::Count | OutputMode::Summary) {
+            if self.output_mode.counts_matches() {
                 self.match_count += 1;
                 return Ok(true);
             }

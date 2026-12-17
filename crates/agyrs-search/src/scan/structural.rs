@@ -206,7 +206,7 @@ impl<'a> Scan<'a> {
                 StructuralMode::Content(self.query.max_results + 1 - self.keys.len())
             }
             OutputMode::FilesWithMatches => StructuralMode::Exists,
-            OutputMode::Count | OutputMode::Summary => StructuralMode::Count,
+            OutputMode::Count | OutputMode::Summary | OutputMode::Totals => StructuralMode::Count,
         }
     }
 
@@ -278,8 +278,7 @@ impl<'a> Scan<'a> {
         if result.count == 0 {
             return Ok(false);
         }
-        if query.output_mode != OutputMode::Summary && self.summary.files.len() == query.max_results
-        {
+        if !query.output_mode.is_aggregate() && self.summary.files.len() == query.max_results {
             return Ok(true);
         }
         if result.hits.truncated && query.output_mode != OutputMode::FilesWithMatches {
@@ -302,7 +301,7 @@ impl<'a> Scan<'a> {
             return;
         }
         match query.output_mode {
-            OutputMode::Summary => {
+            OutputMode::Summary | OutputMode::Totals => {
                 self.summary.discovery_truncated = partial;
                 self.lines.push(format_summary_mode(query, &self.summary));
             }

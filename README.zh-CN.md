@@ -22,15 +22,7 @@
 
 **`agyrs`** 仅支持 Windows，是一款面向 AI 编程代理（Google Antigravity 及任意标准 [MCP](https://modelcontextprotocol.io/) 客户端）的**原生 Rust 单一二进制双引擎工作台**。静态分析可独立运行，语义工具使用本机语言服务器，终端命令使用所选运行时。它在 [INK-Q/agy-fast](https://github.com/INK-Q/agy-fast)（Node.js，MIT 协议）开创的批量加速与上下文预算理念上用 Rust 彻底重构，并融合原生 Windows 终端调度与宿主诊断引擎，以同一套工作区提供 **MCP + CLI 双壳**能力。
 
-**以下数据实测于 agyrs v2.0.0**
-
-| 热态全文搜索（p50） | 36 文件变更影响面瘦身 | 跨文件故障注入容错 | 常驻 MCP 冷启与开销 |
-| :---: | :---: | :---: | :---: |
-| **`1.6 ms`**<br><sub>比原生 `pwsh+rg` 快 **172×** · 比 `agy-fast` 快 **31.6×**</sub> | **`-96.6%`**<br><sub>`160 KB → 5.4 KB`（缩小 **30×**）· 含跨文件调用方</sub> | **`100%`**<br><sub>测试时显式启用了严格语法检查和校验失败回滚</sub> | **`9.7 ms`**<br><sub>v2.0.0 实测 · 当前默认：15 个 MCP 工具，常驻集合与内联预算按宿主选择</sub> |
-
-<p align="center">
-  <img src="docs/assets/demo-benchmark-zh.gif" alt="原生工具 vs agy-fast v0.3.4 vs agyrs v2.0.0 实测对比：响应速度、上下文压缩、故障注入容错与双引擎能力" width="100%" />
-</p>
+用 `batch_search` 一次查询多个模式，`output_mode:"totals"` 只看各项总计。`exec` 可自动摘要测试日志，使用 `log_id` 通过 `log_read` 读取保留的原文。
 
 ## 快速开始
 
@@ -124,23 +116,19 @@ node scripts/verify-install.mjs --check-source
 
 ## 实测对比
 
-在本真实仓库（11 个 Rust Crate / 386 源码文件）及独立 3 文件 Rust 故障沙盒上，对 **Antigravity 原生工具**、**`agy-fast v0.3.4`**（常驻 Node.js MCP）与 **`agyrs v2.0.0`**（常驻 Rust MCP）进行 3–5 轮串行同题实测（取 p50 中位数）（`v2.0.0` 实测基线；`v3.0–v5.0` 在此基础上进一步优化了热路径索引、AST、`direct_spawn` 直启、`digest` 摘要与校验压噪）：
+以下是 Windows 11 x64 上一次历史对照的部分结果。三个工具分别使用同一份 890 文件仓库的独立副本。冷态清空索引与磁盘缓存，热态取 5 次串行运行的中位数。`agyrs` 使用当时的开发构建，数据不代表当前源码或发布包。
 
-| 实测场景 | 原生工具 | `agy-fast v0.3.4`（Node） | `agyrs v2.0.0`（Rust） |
+| 实测场景 | `fastsh v1.5.0`（Rust） | `agy-fast v0.3.5`（Node） | `agyrs` 开发构建（Rust） |
 | :--- | :--- | :--- | :--- |
-| **MCP 冷启 + 握手** | 无常驻（每次 `pwsh` ~276 ms） | `42.0 ms` | **`9.7 ms`**（快 **4.3×**） |
-| **常驻 Prompt 开销** | `0 KB` | `11.8 KB`（5 eager Schema `5.2 KB` + 规则 `6.6 KB`） | **`13.2 KB`**（`v2.0.0` 实测口径：3 eager + 9 lazy，仅多 `1.4 KB`；当前 Generic 默认为 5 常驻 + 10 懒加载 = 15 个 MCP 工具，另可通过 `-ShellTools` 选装 `job_*`） |
-| **单路全文搜索**（`crates/`） | `pwsh+rg` `275.8 ms` / `34.5 KB` | 冷 `82.9 ms` / 热 `50.5 ms` / `3.2 KB` | 冷 `29.1 ms` / 热 **`1.6 ms`**（AST 去噪 **`2.7 ms`**） |
-| **4 路复合搜索**（文本+正则+glob+git） | 4×`pwsh` `1,291.8 ms` / `35.8 KB` | `71.7 ms` / `4.4 KB`（无 AST） | **`42.8 ms`** / `~4.6–6.6 KB`（含 AST 去噪） |
-| **1,643 行大文件大纲**（`protocol.rs`） | `read_file` 需 3 轮 / `57.3 KB` | 热 `4.9 ms`（正则，仅名称无签名） | 热 **`0.7–0.8 ms`**（Tree-sitter 完整签名骨架） |
-| **36 文件 Commit 影响面**（`4cdd2ce`） | `git diff` `301 ms` / `160 KB` | 无对应工具 | **`115.7 ms` / `~5.4 KB`**（缩小 **30×** + 调用方） |
-| **模块依赖图与环检测**（386 文件） | 无对应工具 | 无对应工具 | 冷 `152.9 ms` / 热 **`2.7 ms`**（检出 12 环） |
-| **故障注入：语法破坏 & 编译失败** | 无拦截 / 无回滚（脏盘） | 未拦截 / 未回滚（`isError: false`） | **严格语法检查在落盘前拦截了错误。启用回滚后，编译校验失败会恢复原文件。** |
-| **51 个单测输出降噪**（`cargo test`） | 全量 `5.0 KB`（66 行） | `258 B`（误抓末尾 Doc-tests 报 `0 passed`） | **`425 B`**（准确聚合 `51 passed` + `log_read` 反查） |
-| **轻量命令 & 4 项并发检查** | `pwsh` `276 ms` / 4 次 `1,581 ms` | `run_checks` **`48.5 ms`** / **`474.5 ms`** | `exec(bash)` `49.1 ms` / `exec_batch(bash)` `504.7 ms` |
-| **后台作业、三壳与本机诊断** | 仅 `pwsh`，无文件锁排查 | 仅短同步 `run_checks` | **Bash/Pwsh/Py + 选装 `job_*` + 3 项诊断** |
+| **MCP 冷启 + 握手** | `18.1 ms` | `58.5 ms` | **`17.1 ms`**（比 `agy-fast` 快 **3.4×**） |
+| **Turn-0 上下文开销**（常驻 Schema + 规则） | **`6.8 KB`**（2 工具 `3.0 KB` + 规则） | `11.5 KB`（5 工具 `5.3 KB` + 规则） | `17.9 KB`（5 常驻 `12.9 KB` + 10 懒加载 + 规则） |
+| **单路全文搜索**（`crates/`） | 冷 **`9.8 ms`** / 热 `6.4 ms` / `298 B` | 冷 `59.4 ms` / 热 `45.3 ms` / `4.0 KB` | 冷 `35.1 ms` / 热 **`1.3 ms`** / `3.9 KB`（快 **5×** / **35×**） |
+| **60,000 行日志统计**（24 文件，3,012 命中） | 冷 `36.3 ms` / 热 `10.1 ms` / **`23 B`** | 冷 `65.1 ms` / 热 `53.2 ms` / `4.2 KB` | 冷 **`12.0 ms`** / 热 **`2.3 ms`** / `898 B`（快 **4.4×** / **23×**） |
+| **6 模式并发计数**（`crates/`） | 冷 `9.6 ms` / 热 `4.8 ms` / **`130 B`** | 冷 `180.5 ms` / 热 `156.6 ms` / `8.4 KB` | **`totals`**：冷 **`8.8 ms`** / 热 **`4.5 ms`** / `542 B` |
+| **大文件大纲**（`tools.rs`，1,400+ 行） | 热 `2.3 ms` / `40.4 KB` | 热 `10.1 ms` / `12.6 KB`（正则） | 热 **`0.72 ms`** / **`4.3 KB`**（Tree-sitter 签名，小 **9.4×**） |
+| **GB18030 中文日志输出** | 乱码（`0/3` 关键词） | 乱码（`0/3` 关键词） | **准确转码（`3/3` 中文完整可读）** |
 
-> 这组实测中，`agy-fast` 的常驻 Schema 为 `5.2 KB`，单条短命令快 0.6 ms，四条命令并行快 30.2 ms。预热后，`agyrs` 的文本搜索速度约为前者的 31 倍，大纲生成速度约为 6–7 倍。以上数据仅对应表中版本。
+各工具返回的内容和字节数不同。表中 `17.9 KB` 仅对应当时的常驻工具和规则配置，Codex 的实际加载量取决于宿主。
 
 ## 双引擎混合架构
 
@@ -197,7 +185,7 @@ node scripts/verify-install.mjs --check-source
 
 | 工具（MCP / CLI） | 暴露形式 | 核心功能与关键特性 |
 | :--- | :--- | :--- |
-| `exec` / `agyrs exec` | MCP 常驻 | 三壳干净冷启（`bash`/`pwsh`/`python`）、`direct_spawn` 直启、按流识别 UTF-8、GB18030 和带 BOM 的 UTF-16LE/BE 流式防乱码、`HOST_APPROVAL_REQUIRED` 安全拦截、`options.verify_compact` 与 `options.digest`；`foreground_wait_ms` 到期移交后台（启用 `job_wait` 时）或 `timeout_ms` 整树终止 |
+| `exec` / `agyrs exec` | MCP 常驻 | 三壳干净冷启（`bash`/`pwsh`/`python`）、`direct_spawn` 直启和简单 Git Bash 管道的本机工具直启、按流识别 UTF-8、GB18030 和带 BOM 的 UTF-16LE/BE 流式防乱码、`HOST_APPROVAL_REQUIRED` 安全拦截、`options.verify_compact` 与 `options.digest`；`foreground_wait_ms` 到期移交后台（启用 `job_wait` 时）或 `timeout_ms` 整树终止 |
 | `exec_batch` | MCP 懒加载 | 并发执行或串行门禁（`concurrency`、`fail_fast`、`omit_passing_output`）、同批次 `mutex` 相同的命令串行执行（忽略大小写）、轻量 DAG 编排（`id`/`after`/`after_any`、`$OUT_<id>`/`$FILE_<id>`）、逐项 `options`（`verify_compact`、`digest`） |
 | `log_read` | MCP 懒加载 | 转存日志分页、动态紧凑首屏拟合、RE2 `filter_regex`、`verify_compact` / `digest`、`read_hint` 行首直跳、跨页 ANSI/GB18030 有界恢复 |
 | `job_start` / `job_wait` / `job_list` / `job_kill` / `job_write` | MCP 选装（`-ShellTools`） | 托管后台作业生命周期（`ready.text` / `ready.port` 内核校验、`abort_on_text` / `abort_on_error`、`CTRL_BREAK_EVENT` 优雅停机与整树清理） |
@@ -206,7 +194,7 @@ node scripts/verify-install.mjs --check-source
 
 ### 命令输出和交互作业
 
-- **构建摘要**：启用 `log_read` 时，MCP 的 `exec` 和 `exec_batch` 默认使用 `options.verify_compact:"auto"`。Cargo、pytest、Go 测试结束后，至少 2 KiB 的日志在命令和内容均符合特征、能明显缩短时返回 `verify_summary`。注意失败根因、零测试、跳过和退出码。指定过滤或尾部、JSON 和 CSV 等数据、差异和普通搜索保留原有预览。设为 `"off"` 可关闭识别。独立 CLI 默认保留原有输出，可用 `agyrs exec --command "cargo test" --verify-compact-auto --log-dir logs` 启用并另存原始文件。
+- 启用 `log_read` 时，MCP 的 `exec` 和 `exec_batch` 默认使用 `options.verify_compact:"auto"`。只有简单命令和输出都符合构建或测试特征，才会尝试**自动摘要**。命令须已结束，日志须可回读且至少有 2 KiB。能明显缩短输出时返回 `verify_summary`。候选命令包括 Cargo、pytest、Go 测试、Vitest、Jest、`node --test` 及 `node <script>`、`npm run test`、`pwsh -File`、`python <script>`、`bash <script>` 等脚本调用。内联代码、显式过滤或取尾、可识别的 JSON/XML/CSV 数据和 diff 保留原预览。检查退出码、失败原因、零测试和跳过项。设为 `"off"` 可关闭自动摘要。独立 CLI 默认保留原输出，可用 `agyrs exec --command "cargo test" --verify-compact-auto --log-dir logs` 启用并另存原文。
 - **跳读省略内容**：按 `log_id` 和 `read_hint` 续读原文。`omitted` 可列出省略区内的声明、Git 文件变更和构建诊断。`L401 @6800` 表示流内第 401 行、绝对偏移 6800 字节。用 `log_read` 读取时，标准输出传 `offset_bytes`，标准错误传 `stderr_offset_bytes`。每个流最多扫描开头 256 KiB 或 16,384 行。差异增删数仅统计已扫描到的省略行。
 - **预留重点输出**：在 `commands[]` 的重点项直接写 `"reserve_output_bytes":2048`。紧凑模式按 JSON 转义后的内容字节数为已有预览分配优先级，范围 1–65,536。单项预览上限和 `omit_passing_output` 仍然生效。保留失败信息和续读标识后若总预算不足，查看 `reserve_shortfall_bytes`。
 - **批量结果翻页**：如果连执行状态都放不下一页，在同一连接内调用 `cursor.tool`，只传 `cursor.arguments` 中的 `result_cursor`。翻页不会执行命令。`remaining` 是剩余命令数，`results[].index` 对应原始顺序，计数和 MCP 的错误标志始终针对整批。每个连接保留最近 8 个分页批次，游标过期会明确报错。恢复尚未执行的命令另用 `resume_id`。
@@ -273,7 +261,9 @@ job_wait   {"job_id":"job-…","wait_ms":5000}
 
 `trace` 可正向查调用、反向查调用者或指定 `to` 找路径。`exclude_tests:true` 跳过测试路径和 Rust 内联测试项。`via_closure` 表示调用发生在匿名闭包内，可能延后执行。`structuredContent.timings` 给出目录遍历、语法解析、导入解析、连边和渲染的耗时。
 
-完整构建的结构搜索支持 `rs/js/ts/tsx/py/go/c/cpp/cs/ps1/java/bash`，`slim` 构建省略 `cs`。`ast` 查询请省略 `enclosing`。`$_` 匹配单节点，`$$$ARGS` 匹配参数列表。`output_mode` 可选 `content`、`files_with_matches`、`count` 或 `summary`。损坏文件会触发 `[partial]`。
+完整构建的结构搜索支持 `rs/js/ts/tsx/py/go/c/cpp/cs/ps1/java/bash`，`slim` 构建省略 `cs`。`ast` 查询请省略 `enclosing`。`$_` 匹配单节点，`$$$ARGS` 匹配参数列表。`output_mode` 可选 `content`、`files_with_matches`、`count`、`totals` 或 `summary`。损坏文件会触发 `[partial]`。
+
+只需要每条查询的总计时，用 `output_mode:"totals"` 或 `agyrs search --mode totals TODO`。`count` 按文件计数（`glob` 按目录），`summary` 展示分布。文本和正则默认按命中行计数，开启 `multiline:true` 后按匹配片段计数，`ast` 按匹配节点计数，`glob` 按条目计数。扫描不完整时，数量只是下限。使用 `totals` 时，只有按 `enclosing_role:"def"` 或 `"ref"` 筛选才可同时传 `enclosing:true`。
 
 **结构改写**：运行 `agyrs search -t ast --language ts 'pair($X,$X)'` 或将第一条请求传给 `batch_search`。取**源文件** `rev`，不要用游标版本，替换第二条示例版号后交给 `apply_edits`（`agyrs apply --json-stdin`）。
 
@@ -351,14 +341,14 @@ agyrs audit --limit 10
 printf '%s' '{"command":"echo ok"}' | agyrs exec --stdin-json
 ```
 
-Git Bash 的 `cat file.txt | head -5`、`test -f file.txt && tail file.txt` 等短命令可直接调用经核对的本机工具。只处理简单参数和不超过 64 KiB 的本地普通文件。环境、引号、启动行为或管道语义不明确时回退到 Bash。Windows 可运行 `node scripts/bench-shell-startup.mjs --rounds 24`，比较首次与第二次调用、作业配置以及原生直启与 Bash 启动。数据含 MCP 开销，实验保留控制台隔离。加 `--micro` 可在两边都启用私有控制台的条件下，交替测量关闭和启用直启的耗时，逐次核对输出和退出状态。最后一条三段管道始终由 Bash 处理。
+Git Bash 的 `cat file.txt | head -5`、`test -f file.txt && tail file.txt` 等短命令可直接调用经核对的本机工具。只处理简单参数和不超过 64 KiB 的本地普通文件。环境、引号、启动行为或管道语义不明确时回退到 Bash。Windows 可运行 `node scripts/bench-shell-startup.mjs --rounds 24`，比较首次与第二次调用、作业配置以及原生直启与 Bash 启动。数据含 MCP 开销，实验保留控制台隔离。加 `--micro` 可在两边都启用私有控制台的条件下，交替测量关闭和启用直启的耗时，逐次核对输出和退出状态。最后的三段管道是 Bash 对照项。脚本核对结果并计时，不追踪实际启动路径。
 
 ## 常见问题
 
 <details>
 <summary><b>为什么 Windows 下跑短命令或 <code>exec_batch</code> 推荐选 <code>shell: "bash"</code>？</b></summary>
 
-Windows 上每次冷启 `pwsh.exe` 都要承担约 `260–350 ms` 的 .NET 运行时初始化开销；实测 `exec(bash)` 执行 `git status` 仅 **`49.1 ms`**（比 `pwsh` 快 5.6×），4 项并发 `exec_batch(bash)` 仅 **`504.7 ms`**（而 `exec_batch(pwsh)` 并发起 4 个 `.NET` 进程会涨到 `934 ms+`）。因此除明确依赖 PowerShell 语法的命令外，优先选 `bash`。
+简单命令可以用 `bash`，依赖 PowerShell 对象管道或 cmdlet 时选 `pwsh`。实际耗时取决于运行时、直启条件和并发配置，可用上面的脚本在本机对照。
 
 </details>
 

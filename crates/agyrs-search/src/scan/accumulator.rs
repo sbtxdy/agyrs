@@ -105,7 +105,7 @@ impl<'a> QueryAccumulator<'a> {
     ) -> Self {
         let has_ast_filters = query.has_ast_filters() || query.definition_body;
         let summary_like = query.output_mode.is_summary_like();
-        let is_aggregate_summary = query.output_mode == OutputMode::Summary;
+        let is_aggregate_summary = query.output_mode.is_aggregate();
         let needs_count_enclosing = query.output_mode == OutputMode::Count && query.enclosing;
         Self {
             query,
@@ -221,7 +221,7 @@ impl<'a> QueryAccumulator<'a> {
                     }
                     let keep_lines = (self.needs_count_enclosing
                         && (self.has_ast_filters || self.files.len() < self.query.max_results))
-                        || (self.is_aggregate_summary
+                        || (self.query.output_mode == OutputMode::Summary
                             && !self.has_ast_filters
                             && self.query.enclosing);
                     self.files.push(FileMatches {

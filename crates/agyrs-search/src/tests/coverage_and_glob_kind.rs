@@ -692,13 +692,14 @@ fn glob_incomplete_scan_banner_survives_budget_truncation() {
         .expect("parse glob")
         .expect("some filter");
 
-    // 1. All glob output branches (`content`/list, truncated list, `count`, `summary`, and empty)
+    // 1. All glob output branches (lists, count, summary, totals, and empty)
     //    place `[incomplete scan: ...]` at the top and never duplicate `[note: ...]` at the tail.
     for (mode, max_results) in [
         (OutputMode::Content, 200usize),
         (OutputMode::Content, 10usize),
         (OutputMode::Count, 200usize),
         (OutputMode::Summary, 200usize),
+        (OutputMode::Totals, 200usize),
     ] {
         let mut q = SearchQuery::new(SearchQueryType::Glob, "**/*");
         q.output_mode = mode;
@@ -1112,4 +1113,116 @@ async fn empty_search_default_skipped_artifacts_emits_glob_hint_before_include_i
     assert!(sec(5).contains("Cargo.lock"), "{}", sec(5));
     assert!(sec(6).contains("assets/app.min.js"), "{}", sec(6));
     assert!(sec(7).contains("assets/app.js.map"), "{}", sec(7));
+}
+
+#[test]
+fn aggregate_scan_limits_do_not_claim_max_results_omissions() {
+    use crate::parse::types::{FileMatches, OutputMode, TextSearchResult};
+    use crate::scan::engine::finalize_text_or_regex_section;
+
+    for mode in [OutputMode::Totals, OutputMode::Summary] {
+        let mut query = SearchQuery::new(SearchQueryType::Text, "needle");
+        query.output_mode = mode;
+        query.max_results = 1;
+        let result = TextSearchResult {
+            files: vec![FileMatches {
+                file: "a.rs".into(),
+                abs_path: "a.rs".into(),
+                lines: Vec::new(),
+                count: 2,
+                source_rev: String::new(),
+            }],
+            total_matches: 2,
+            truncated: true,
+            discovery_truncated: true,
+            ..Default::default()
+        };
+        let section = finalize_text_or_regex_section(
+            &query,
+            "needle".into(),
+            result,
+            Default::default(),
+            &NoopAstAnalyzer,
+            &Default::default(),
+            Default::default(),
+        );
+        assert!(section.text.contains("incomplete scan; lower bound"));
+        let state = section.coverage.metadata();
+        assert_eq!(state["reasons"], json!(["discovery_limit"]), "{state}");
+        assert_eq!(state["results_omitted"], false);
+    }
+}
+
+#[tokio::test]
+async fn output_mode_totals_emits_compact_single_line_aggregates_and_fuses_literal_counts() {
+    use crate::parse::types::OutputMode;
+    use crate::scan::literal_counts::LiteralCounts;
+
+    let ws = TempWorkspace::new("totals-mode");
+    ws.write_file("src/a.rs", "alpha beta\nalpha gamma\n");
+    ws.write_file("src/b.rs", "alpha\nbeta beta\n");
+    ws.write_file("src/c.rs", "gamma\n");
+
+    let mut q_alpha = SearchQuery::new(SearchQueryType::Text, "alpha");
+    q_alpha.output_mode = OutputMode::Totals;
+    let mut q_beta = SearchQuery::new(SearchQueryType::Text, "beta");
+    q_beta.output_mode = OutputMode::Totals;
+
+    // Verify LiteralCounts fuses Summary and Totals queries too.
+    assert!(LiteralCounts::build([&q_alpha, &q_beta].into_iter()).is_some());
+    let mut q_sum_a = q_alpha.clone();
+    q_sum_a.output_mode = OutputMode::Summary;
+    let mut q_sum_b = q_beta.clone();
+    q_sum_b.output_mode = OutputMode::Summary;
+    assert!(LiteralCounts::build([&q_sum_a, &q_sum_b].into_iter()).is_some());
+
+    let analyzer = Arc::new(NoopAstAnalyzer);
+    let out = run_batch_search(
+        json!({
+            "queries": [
+                { "type": "text", "pattern": "alpha", "output_mode": "totals" },
+                { "type": "text", "pattern": "beta", "output_mode": "totals" },
+                { "type": "text", "pattern": "never_exists_xyz", "output_mode": "totals" },
+                { "type": "glob", "pattern": "**/*.rs", "output_mode": "totals", "max_results": 1 },
+                { "type": "regex", "pattern": "^beta", "output_mode": "totals" },
+                { "type": "text", "pattern": "absent", "output_mode": "totals",
+                  "enclosing": true, "enclosing_role": "ref" }
+            ]
+        }),
+        &ws.root,
+        ToolRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("Total: 3 matches across 2 files"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("Total: 2 matches across 2 files"),
+        "{}",
+        out.text
+    );
+    assert!(out.text.contains("(no matches)"), "{}", out.text);
+    assert!(
+        out.text.contains("Total: 3 files across 1 directory"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("Total: 1 match across 1 file"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("omit enclosing and enclosing_role"),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("Top dirs:"), "{}", out.text);
+    assert!(!out.text.contains("Top files:"), "{}", out.text);
+    assert!(!out.text.contains("Extensions:"), "{}", out.text);
 }

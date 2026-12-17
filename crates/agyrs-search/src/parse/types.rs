@@ -77,11 +77,21 @@ pub enum OutputMode {
     FilesWithMatches,
     Count,
     Summary,
+    Totals,
 }
 
 impl OutputMode {
     pub fn is_summary_like(self) -> bool {
-        matches!(self, Self::FilesWithMatches | Self::Count | Self::Summary)
+        self == Self::FilesWithMatches || self.counts_matches()
+    }
+
+    pub(crate) fn counts_matches(self) -> bool {
+        self == Self::Count || self.is_aggregate()
+    }
+
+    /// Aggregate modes cover all scanned matches, regardless of the display limit.
+    pub(crate) fn is_aggregate(self) -> bool {
+        matches!(self, Self::Summary | Self::Totals)
     }
 }
 
@@ -93,6 +103,7 @@ impl FromStr for OutputMode {
             "files_with_matches" => Ok(Self::FilesWithMatches),
             "count" => Ok(Self::Count),
             "summary" => Ok(Self::Summary),
+            "totals" => Ok(Self::Totals),
             _ => Err(()),
         }
     }
@@ -927,6 +938,7 @@ mod types_tests {
         );
         assert_eq!(" Count ".parse::<OutputMode>(), Ok(OutputMode::Count));
         assert_eq!("SUMMARY".parse::<OutputMode>(), Ok(OutputMode::Summary));
+        assert_eq!(" totals ".parse::<OutputMode>(), Ok(OutputMode::Totals));
         assert!("unknown".parse::<OutputMode>().is_err());
 
         assert_eq!(" Path ".parse::<SortBy>(), Ok(SortBy::Path));

@@ -15,7 +15,7 @@ use agyrs_core::{ToolOutput, ToolRuntimeConfig};
 use serde_json::{Value, json};
 use std::path::Path;
 
-const BROAD_SCAN_TIP: &str = "\n... [tip: for broad scans, use output_mode: \"summary\", \"files_with_matches\", or \"count\"]";
+const BROAD_SCAN_TIP: &str = "\n... [tip: for broad scans, use output_mode: \"summary\", \"files_with_matches\", \"count\", or \"totals\"]";
 const INLINE_OUTPUT_MODE_HINT: &str = "use output_mode: \"files_with_matches\"]";
 const MIN_BODY_FOR_TIP: usize = 400;
 

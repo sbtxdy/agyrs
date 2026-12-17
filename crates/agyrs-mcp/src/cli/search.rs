@@ -292,7 +292,7 @@ impl QueryFlags {
             self.output_mode.as_deref(),
             "content",
             "output_mode",
-            "content, files_with_matches, count, summary",
+            "content, files_with_matches, count, summary, totals",
         )?;
         let sort_by =
             canonical_option::<SortBy>(self.sort_by.as_deref(), "path", "sort_by", "path, mtime")?;
@@ -497,6 +497,13 @@ mod tests {
                 panic!("unexpected immediate outcome: {out:?}")
             }
         }
+    }
+
+    #[test]
+    fn search_cli_preserves_totals_mode() {
+        let parsed = expect_ready(&["--mode=TOTALS", "needle"]);
+        let query = parsed.query.positional_query(&parsed.positionals).unwrap();
+        assert_eq!(query["output_mode"], "totals");
     }
 
     #[tokio::test]

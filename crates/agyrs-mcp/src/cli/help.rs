@@ -312,7 +312,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --kind <KIND>            Glob entry kind: file (default) | directory | all\n\
                --max-depth <N>          Max directory traversal depth (1..=32)\n\
                --file-type <TYPE>       Language/file type shorthand (e.g. rs, ts, py, md)\n\
-               -m, --mode <MODE>        content (default) | files_with_matches | count | summary\n\
+               -m, --mode <MODE>        content (default) | files_with_matches | count | summary | totals\n\
                --sort <BY>              path (default) | mtime\n\
                -i, --ignore-case        Case-insensitive matching (default for glob)\n\
                -s, --case-sensitive     Case-sensitive matching (default for text/regex)\n\

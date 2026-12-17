@@ -38,7 +38,8 @@ Pass `symbol` and optional `path` or a file position (1-based line, 0-based UTF-
 ## `batch_search` — Locate candidates
 
 - `fuzzy` ranks paths (default 10), `symbol` ranks definitions (`Type::method`), `git` is read-only. Omit `output_mode`.
-- Use `output_mode:"summary"` or `"count"` with `text`, `regex`, `glob` or `ast`. Only `text`/`regex` allow `enclosing:true`. `definition_body:true` also needs `content` mode and `enclosing_role` of `def` or `all`.
+- For `text`, `regex`, `glob` or `ast`, use `output_mode:"totals"` per query, `"summary"` for a breakdown or `"count"` per file (per directory for `glob`).
+- `text`/`regex` allow `enclosing:true` in `content`, `count` or `summary`. Filter totals via `enclosing_role:"def"` or `"ref"`. `definition_body:true` requires `content` and role `def` or `all`.
 - `{"type":"ast","language":"ts","pattern":"pair($X,$X)"}` matches repeated subtrees. `$_` skips one node and `$$$ARGS` captures a list. Ranges are half-open UTF-8 bytes after BOM removal and CRLF normalization. Captures can clip. Edit with source `rev`.
 - `queries[]` uses 1-based `query_index`. Restart on revision mismatch.
 - Save `next_results` until the spill is read. For `format:"jsonl"` use `start_line` through `end_line`. Narrow or raise the budget if no cursor.

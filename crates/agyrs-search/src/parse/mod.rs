@@ -198,6 +198,15 @@ pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuer
     {
         return Err("definition_body requires text/regex content results with definitions".into());
     }
+    if query.output_mode == OutputMode::Totals
+        && query.enclosing
+        && query.enclosing_role == EnclosingRole::All
+    {
+        return Err(
+            "totals has no enclosing annotations. Use summary or filter by enclosing_role (def/ref)."
+                .into(),
+        );
+    }
     if query.exclude_tests && query.query_type == SearchQueryType::Git {
         return Err("exclude_tests is unavailable for git commands".into());
     }

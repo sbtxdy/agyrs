@@ -15,6 +15,7 @@ pub(super) enum Runner {
     Cargo,
     Pytest,
     Go,
+    Script,
 }
 
 impl Runner {
@@ -44,11 +45,8 @@ impl Runner {
             return None;
         }
         for stream in [handle.stdout(), handle.stderr()] {
-            if stream.total_bytes() > 0
-                && (!stream.reached_eof()
-                    || stream.log_truncated()
-                    || stream.spill_error().is_some())
-            {
+            // An inherited pipe can be interrupted before the first byte arrives.
+            if !stream.reached_eof() || stream.log_truncated() || stream.spill_error().is_some() {
                 return None;
             }
         }
@@ -82,6 +80,26 @@ impl Runner {
             "python" | "python3" | "py" if first == Some("-m") && second == Some("pytest") => {
                 Self::Pytest
             }
+            "npm" | "pnpm" | "yarn" | "bun" if matches!(first, Some("test" | "run")) => {
+                Self::Script
+            }
+            "npx" | "pnpx"
+                if matches!(first, Some("vitest" | "jest"))
+                    || (first == Some("tsx") && second.is_some_and(is_script_path)) =>
+            {
+                Self::Script
+            }
+            "vitest" | "jest" | "just" | "make" => Self::Script,
+            "cargo-nextest"
+                if first == Some("run") || (first == Some("nextest") && second == Some("run")) =>
+            {
+                Self::Script
+            }
+            "node" if first == Some("--test") || first.is_some_and(is_script_path) => Self::Script,
+            "deno" if matches!(first, Some("test" | "run")) => Self::Script,
+            "pwsh" | "powershell" if is_pwsh_script(args) => Self::Script,
+            "bash" | "sh" if first.is_some_and(is_script_path) => Self::Script,
+            "python" | "python3" | "py" if first.is_some_and(is_script_path) => Self::Script,
             _ => return None,
         };
         // Leave requested formats and explicit test output untouched even when
@@ -118,6 +136,20 @@ impl Runner {
                     | "buildvcs"
             );
         }
+        // Script wrappers may accept mixed-case options, particularly PowerShell.
+        let normalized;
+        let flag = if self == Self::Script {
+            normalized = flag.to_ascii_lowercase();
+            if matches!(
+                normalized.as_str(),
+                "--listtests" | "--list-tests" | "--coverage" | "--showconfig"
+            ) {
+                return true;
+            }
+            normalized.as_str()
+        } else {
+            flag
+        };
         ["format", "json", "xml", "csv", "report", "capture"]
             .iter()
             .any(|s| flag.contains(s))
@@ -148,15 +180,37 @@ impl Runner {
             };
             // Machine output can follow a runner banner or progress line.
             let mut separator = None;
+            let mut node_total = false;
+            let mut saw_non_empty = false;
+            let mut all_preamble = self == Self::Script;
             for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                saw_non_empty = true;
                 if line.starts_with("diff --git ")
                     || super::is_structured_record(line)
-                    || (self == Self::Go && is_go_data(line))
+                    || (matches!(self, Self::Go | Self::Script) && is_go_data(line))
+                    || (self == Self::Script
+                        && (line.starts_with("+++ ")
+                            || (line.starts_with('<') && line.contains('>'))))
                 {
                     return false;
                 }
-                if self.is_marker(line) {
-                    evidence = true;
+                let preamble = self == Self::Script && is_script_preamble(line);
+                all_preamble &= preamble;
+                // A single TAP comment (e.g. "# fail 0") can be ordinary script output.
+                if self == Self::Script
+                    && let Some((key, count)) = line
+                        .strip_prefix("# ")
+                        .or_else(|| line.strip_prefix("ℹ "))
+                        .and_then(|s| s.split_once(' '))
+                    && count.parse::<u64>().is_ok()
+                {
+                    node_total |= key == "tests";
+                    evidence |= node_total && matches!(key, "pass" | "fail");
+                }
+                if self.is_marker(line) || preamble {
+                    if self.is_marker(line) {
+                        evidence = true;
+                    }
                     separator = None;
                 } else {
                     if separator.is_some_and(|sep: char| line.contains(sep)) {
@@ -165,8 +219,9 @@ impl Runner {
                     separator = super::table_separator(line);
                 }
             }
-            // Build chatter on stderr cannot authorize replacing an unrelated stdout.
-            if index == 0 && !evidence && !text.trim().is_empty() {
+            // Build chatter on stderr cannot authorize replacing an unrelated stdout,
+            // unless stdout consists solely of recognized script-wrapper banners.
+            if index == 0 && !evidence && saw_non_empty && !all_preamble {
                 return false;
             }
         }
@@ -185,6 +240,18 @@ impl Runner {
         static PYTEST: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"^(?:no tests ran|\d+ (?:passed|failed|skipped|deselected|xfailed|xpassed|errors?)\b.*) in \d").expect("valid pytest result pattern")
         });
+        static SCRIPT_TEST: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(concat!(
+                r"^(?:(?:Test Files|Test Suites:|Tests:?)\s+",
+                r"(?:\d+\s+(?:failed|passed|skipped|todo|pending)(?:\s*[,|]\s*|\s+))+",
+                r"(?:\(\d+\)|\d+ total)$",
+                r"|(?:no tests ran|\d+ (?:passed|failed|skipped|deselected|xfailed|xpassed|errors?)",
+                r"(?:,\s*\d+ \w+)*) in \d+(?:\.\d+)?s\b",
+                r"|test result: (?:ok|FAILED)\. \d+ passed\b",
+                r"|error\[E\d{4}\]:)"
+            ))
+            .expect("valid script test summary pattern")
+        });
         match self {
             Self::Cargo => {
                 line.starts_with("test result: ok.")
@@ -196,8 +263,48 @@ impl Runner {
             }
             Self::Pytest => PYTEST.is_match(line.trim_matches('=').trim()),
             Self::Go => line.starts_with("--- FAIL: ") || GO.is_match(line),
+            Self::Script => {
+                SCRIPT_TEST.is_match(line.trim_matches('=').trim())
+                    || (line.starts_with("Summary [") && line.contains(" run:"))
+                    || line.starts_with("error: could not compile ")
+                    || Self::Go.is_marker(line)
+            }
         }
     }
+}
+
+// Unambiguous wrapper headers/footers that carry no user payload when the
+// underlying test runner (e.g. Jest, cargo-nextest, rustc) writes to stderr.
+fn is_script_preamble(line: &str) -> bool {
+    line.starts_with("> ")
+        || line.starts_with("$ ")
+        || line.starts_with("==> ")
+        || line.starts_with("yarn run v")
+        || (line.starts_with("Done in ") && line.ends_with("s."))
+        || line.starts_with("info Visit https://yarnpkg.com/")
+        || (line.starts_with("make[")
+            && (line.contains("]: Entering directory ") || line.contains("]: Leaving directory ")))
+}
+
+// Only admit an unambiguous script position. Avoid reinterpreting shell flags,
+// inline code, stdin, or an option value as a script path.
+fn is_script_path(arg: &str) -> bool {
+    !arg.is_empty() && !arg.starts_with('-')
+}
+
+fn is_pwsh_script(args: &[String]) -> bool {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.to_ascii_lowercase().as_str() {
+            "-noprofile" | "-noninteractive" | "-nologo" => {}
+            "-executionpolicy" | "-ep" => {
+                args.next();
+            }
+            "-file" | "-f" => return args.next().is_some_and(|s| is_script_path(s)),
+            _ => return false,
+        }
+    }
+    false
 }
 
 // GOFLAGS can request a list, measurements or coverage outside the supplied argv.

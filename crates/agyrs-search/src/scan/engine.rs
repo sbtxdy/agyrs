@@ -179,8 +179,9 @@ pub(crate) fn finalize_text_or_regex_section(
     // max_results includes the replayed prefix. Count against that same
     // prefix before slice_content removes earlier hits from the display.
     let mut ast_stats = stats.ast;
-    let mut capped =
-        res.truncated && (res.total_matches >= query.max_results || !res.omitted_files.is_empty());
+    let mut capped = !query.output_mode.is_aggregate()
+        && res.truncated
+        && (res.total_matches >= query.max_results || !res.omitted_files.is_empty());
     let mut result_page = None;
     if let Some(page) = stats.definition_page {
         capped = page.capped;

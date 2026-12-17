@@ -191,8 +191,14 @@ async fn structural_modes_count_nodes_and_limit_files_without_paging_aggregates(
         ("count", "a.js: 3 matches\nb.js: 1 matches"),
         ("files_with_matches", "a.js\nb.js"),
         ("summary", "Total: 4 matches across 2 files"),
+        ("totals", "Total: 4 matches across 2 files"),
     ] {
-        let query = args(mode, if mode == "summary" { 1 } else { 10 });
+        let limit = if matches!(mode, "summary" | "totals") {
+            1
+        } else {
+            10
+        };
+        let query = args(mode, limit);
         let cold = run_batch_search(
             query.clone(),
             &root.root,
@@ -207,6 +213,7 @@ async fn structural_modes_count_nodes_and_limit_files_without_paging_aggregates(
             warm.text
         );
         assert_eq!(warm.text, cold.text);
+        assert_eq!(warm.text.contains("Top files:"), mode == "summary");
         assert!(!warm.text.contains("captures") && !warm.text.contains("c.js"));
         let state = warm.structured_content.unwrap();
         assert_eq!(state["complete"], true);
@@ -237,6 +244,7 @@ async fn structural_cold_group_and_indexed_group_preserve_count_caps_and_filters
     root.write_file("other.js", "other(2);\n");
     let args = json!({"queries":[
         {"type":"ast", "language":"js", "pattern":"repeated($X)", "output_mode":"count"},
+        {"type":"ast", "language":"js", "pattern":"repeated($X)", "output_mode":"totals"},
         {"type":"ast", "language":"js", "pattern":"other($_)", "output_mode":"files_with_matches"},
         {"type":"ast", "language":"js", "pattern":"other($_)", "glob":"many.js"}
     ]});
@@ -251,6 +259,13 @@ async fn structural_cold_group_and_indexed_group_preserve_count_caps_and_filters
     assert_eq!(cold.text, indexed.text);
     assert!(
         indexed.text.contains("many.js: 10000+ matches"),
+        "{}",
+        indexed.text
+    );
+    assert!(
+        indexed.text.contains(
+            "Total: 10000 matches across 1 file (truncated) (incomplete scan; lower bound)"
+        ),
         "{}",
         indexed.text
     );

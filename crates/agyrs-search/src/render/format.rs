@@ -381,7 +381,12 @@ fn build_actionable_empty_hint(query: &SearchQuery, res: &TextSearchResult) -> O
         push_tip(&mut tips, "disable exclude_tests");
     }
     if query.enclosing_role != EnclosingRole::All {
-        push_tip(&mut tips, "set enclosing_role: \"all\"");
+        let tip = if query.output_mode == OutputMode::Totals {
+            "omit enclosing and enclosing_role"
+        } else {
+            "set enclosing_role: \"all\""
+        };
+        push_tip(&mut tips, tip);
     }
     if query.glob.is_some() || query.file_type.is_some() {
         push_tip(&mut tips, "widen 'glob'/'file_type'");
@@ -430,6 +435,8 @@ pub(crate) fn format_empty_body(query: &SearchQuery, res: &TextSearchResult) -> 
     }
     let base = if res.budget_exceeded {
         "(no matches before scan budget reached — narrow 'path' or 'glob')"
+    } else if res.truncated && query.output_mode.is_aggregate() {
+        "(no matches among scanned candidates before scan cap reached — narrow 'path' or 'glob')"
     } else if res.truncated {
         "(no matches among scanned candidates before scan cap reached — narrow 'path'/'glob' or increase 'max_results')"
     } else {
@@ -451,7 +458,7 @@ pub fn format_text_or_regex_section(
     header: String,
     res: TextSearchResult,
 ) -> ExecutedQuerySection {
-    if query.output_mode == OutputMode::Summary {
+    if query.output_mode.is_aggregate() {
         let body = format_summary_mode(query, &res);
         return ExecutedQuerySection::ok(header, &body);
     }

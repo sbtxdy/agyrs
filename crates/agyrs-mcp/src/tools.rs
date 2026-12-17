@@ -526,7 +526,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "kind": s_enum(&["file", "directory", "all"], "Glob; default file."),
         "max_depth": s_int(MIN_MAX_DEPTH, Some(MAX_MAX_DEPTH), "Directory depth."),
         "multiline": s_bool("Multiline regex."),
-        "output_mode": s_enum(&["content", "files_with_matches", "count", "summary"], "Default content."),
+        "output_mode": s_enum(&["content", "files_with_matches", "count", "summary", "totals"], "Default content."),
         "file_type": s_str("Language or extension."),
         "sort_by": s_enum(&["path", "mtime"], "Default path."),
         "case_sensitive": s_bool("Text/regex true; glob false."),
