@@ -5,13 +5,36 @@ use super::format::{self, SourceBlock};
 use crate::output::{PARTIAL_PREFIX, STATIC_PREFIX, spill_preview};
 use crate::workspace_io::DualBudget;
 use agyrs_core::budget::{
-    MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, clamp_tool_output_to_wire_bytes,
+    FenceTracker, MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, clamp_tool_output_to_wire_bytes,
     slice_prefix_for_json_budget,
 };
 use agyrs_core::continuation;
 use agyrs_core::spill::exceeds_wire_budget;
 use agyrs_core::{ToolOutput, ToolRuntimeConfig};
 use std::path::Path;
+
+// Keep the continuation notice before the synthetic fence. The cursor counts
+// the verbatim prefix of the snapshot, and only that prefix supplies read evidence.
+fn pack_preview(text: &str, chars: usize, bytes: usize) -> String {
+    let mut reserve = 0;
+    loop {
+        let mut page = continuation::preview(
+            text,
+            chars.saturating_sub(reserve),
+            bytes.saturating_sub(reserve),
+        );
+        let Some(fence) = FenceTracker::scan(&page).closing_fence() else {
+            return page;
+        };
+        let needed = fence.len() + 1;
+        if page.len() + needed <= bytes && page.chars().count() + needed <= chars {
+            page.push('\n');
+            page.push_str(&fence);
+            return page;
+        }
+        reserve = needed;
+    }
+}
 
 pub(super) fn render(
     result: &CollectResult,
@@ -52,8 +75,14 @@ pub(super) fn render(
         if can_spill {
             let (mut paged, blocks) = format::render(result, request.compress, budget, true);
             paged.text.insert_str(0, prefix);
-            if let Some(preview) = spill_preview(&paged.text, metadata, cwd, max_chars, wire_limit)
-            {
+            if let Some(preview) = spill_preview(
+                &paged.text,
+                metadata,
+                cwd,
+                max_chars,
+                wire_limit,
+                pack_preview,
+            ) {
                 output.text = preview;
                 return (output, blocks);
             }

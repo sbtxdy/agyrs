@@ -172,8 +172,14 @@ pub(crate) async fn execute_analyze(
         .saturating_sub(continuation::overhead(&metadata));
     let wire_overflow = cfg.spill_enabled && exceeds_wire_budget(&output.text, wire_limit);
     if wire_overflow
-        && let Some(preview) =
-            spill_preview(&output.text, &mut metadata, cwd, max_chars, wire_limit)
+        && let Some(preview) = spill_preview(
+            &output.text,
+            &mut metadata,
+            cwd,
+            max_chars,
+            wire_limit,
+            continuation::preview,
+        )
     {
         output.text = preview;
     } else if wire_overflow

@@ -388,6 +388,56 @@ fn pack_diff_with_directory_scope_only_packs_changed_files() {
 }
 
 #[tokio::test]
+async fn pack_tight_limits_prioritize_explicit_files_in_request_order() {
+    let dir = TempDirGuard::new("pack_explicit_priority");
+    dir.write("package.json", "{}");
+    let padding = "x".repeat(120);
+    dir.write(
+        "src/z.ts",
+        &format!("import {{ dep }} from '../lib/dep';\nexport const z = dep + '{padding}';\n"),
+    );
+    for (path, name) in [("src/y.ts", "y"), ("src/a.ts", "a"), ("lib/dep.ts", "dep")] {
+        dir.write(path, &format!("export const {name} = '{padding}';\n"));
+    }
+
+    // Directory discovery and the dependency both compete with the caller's z-before-y order.
+    let explicit = [("z.ts".to_owned(), 2), ("y.ts".to_owned(), 1)];
+    for (max_files, max_chars, shown, reason) in
+        [(2, 1024, 2, "max_files"), (4, 720, 1, "output_budget")]
+    {
+        let args = json!({
+            "action": "pack_context", "paths": ["src", "src/z.ts", "src/y.ts"],
+            "include": ["src/*.ts"], "from_deps": 1, "line_numbers": false,
+            "max_files": max_files, "max_chars": max_chars
+        });
+        let mut reads = Vec::new();
+        let out = crate::with_pack_reads(
+            crate::run_analyze(args, dir.path(), ToolRuntimeConfig::default(), analyzer()),
+            |path, _, end| {
+                reads.push((
+                    path.file_name().unwrap().to_string_lossy().into_owned(),
+                    end,
+                ))
+            },
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.chars().count() <= max_chars);
+        assert_eq!(reads, explicit[..shown], "{}", out.text);
+        assert_eq!(out.structured_content.unwrap()["reasons"], json!([reason]));
+        if max_files == 4 {
+            for status in [
+                "y.ts [omitted] (seed)",
+                "a.ts [omitted] (seed)",
+                "dep.ts [omitted] (dep:1)",
+            ] {
+                assert!(out.text.contains(status), "{}", out.text);
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn pack_analyze_reserves_the_prefix_before_accepting_the_last_file() {
     let dir = TempDirGuard::new("pack_prefix");
     dir.write("a.txt", "first");
@@ -475,6 +525,68 @@ async fn pack_partial_excludes_synthetic_markers_and_split_lines_from_reads() {
         .await;
         assert!(out.text.contains("a.txt [partial]"), "{}", out.text);
         assert_eq!(out.text.matches(marker).count(), 1);
+        assert_eq!(reads, expected, "{}", out.text);
+    }
+}
+
+#[tokio::test]
+async fn pack_fences_follow_visible_source_and_preserve_read_ranges() {
+    let dir = TempDirGuard::new("pack_fences");
+    let markdown = "中文\n```rust\nfn demo() {}\n```\n  `````\t\n尾行";
+    dir.write("a.md", markdown);
+    dir.write("b.txt", "plain");
+    let mut reads = Vec::new();
+    let out = crate::with_pack_reads(
+        crate::run_analyze(
+            json!({"action":"pack_context", "paths":["a.md", "b.txt"], "line_numbers":false}),
+            dir.path(),
+            ToolRuntimeConfig::default(),
+            analyzer(),
+        ),
+        |_, source, end| reads.push((source.to_owned(), end)),
+    )
+    .await;
+    assert!(
+        out.text
+            .contains(&format!("\n``````markdown\n{markdown}\n``````\n")),
+        "{}",
+        out.text
+    );
+    assert!(out.text.ends_with("\n```\nplain\n```\n"), "{}", out.text);
+    assert_eq!(reads, [(markdown.to_owned(), 6), ("plain".to_owned(), 1)]);
+
+    for (source, expected) in [
+        (format!("{markdown}\n{}", "`".repeat(900)), vec![6]),
+        (format!("`````{}", "界".repeat(900)), vec![]),
+        ("`".repeat(900), vec![]),
+    ] {
+        dir.write("a.md", &source);
+        let mut reads = Vec::new();
+        let out = crate::with_pack_reads(
+            crate::run_analyze(
+                json!({"action":"pack_context", "paths":["a.md"], "line_numbers":false, "max_chars":600}),
+                dir.path(),
+                ToolRuntimeConfig::default(),
+                analyzer(),
+            ),
+            |_, original, end| {
+                assert_eq!(original, source);
+                reads.push(end);
+            },
+        )
+        .await;
+        assert!(out.text.chars().count() <= 600);
+        assert!(out.text.contains("a.md [partial]"), "{}", out.text);
+        let (prefix, body) = out.text.split_once("markdown\n").unwrap();
+        let fence = prefix.lines().last().unwrap();
+        assert!(
+            fence.len() >= 6 && body.ends_with(&format!("\n{fence}\n")),
+            "{}",
+            out.text
+        );
+        let (visible, _) = body.split_once("\n... [truncated").unwrap();
+        assert!(!visible.is_empty() && source.starts_with(visible));
+        assert!(!visible.contains(fence));
         assert_eq!(reads, expected, "{}", out.text);
     }
 }

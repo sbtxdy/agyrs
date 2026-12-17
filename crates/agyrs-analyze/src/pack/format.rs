@@ -88,25 +88,53 @@ fn format_skipped_section(skipped: &[SkippedFile]) -> String {
     out
 }
 
+struct FileBlock {
+    text: String,
+    body_start: usize,
+    lines: usize,
+    bytes: usize,
+}
+
 fn format_file_block_override(
     file: &PackedFile,
     body: &str,
     lines: usize,
     tokens_est: usize,
     tag_extra: &str,
-) -> String {
+) -> FileBlock {
     let role = match file.origin {
         PackOrigin::Seed => "seed".to_string(),
         PackOrigin::Dep(h) => format!("dep hop:{h}"),
     };
     let skel = if file.skeletonized { ", skeleton" } else { "" };
-    format!(
-        "\n## {} [{role}{skel}{tag_extra}, {lines}L, ~{tokens_est} tok]\n```{}\n{body}\n```\n",
+    let mut width = 3;
+    let mut run = 0;
+    for byte in body.bytes() {
+        if byte == b'`' {
+            run += 1;
+            width = width.max(run + 1);
+        } else {
+            run = 0;
+        }
+    }
+    let fence = "`".repeat(width);
+    let mut text = format!(
+        "\n## {} [{role}{skel}{tag_extra}, {lines}L, ~{tokens_est} tok]\n{fence}{}\n",
         file.rel_path, file.lang_fence
-    )
+    );
+    let body_start = text.len();
+    text.reserve(body.len() + width + 2);
+    text.push_str(body);
+    let _ = writeln!(text, "\n{fence}");
+    FileBlock {
+        text,
+        body_start,
+        lines,
+        bytes: body.len(),
+    }
 }
 
-fn format_file_block(file: &PackedFile) -> String {
+fn format_file_block(file: &PackedFile) -> FileBlock {
     format_file_block_override(file, &file.body, file.lines, file.tokens_est, "")
 }
 
@@ -121,63 +149,54 @@ fn omission_footer(omitted: usize, compress: PackCompressMode) -> String {
     )
 }
 
-fn try_truncated_first_file_block(
-    file: &PackedFile,
-    probe_header: &str,
-    prefix: &str,
-    reserve_footer: &str,
-    budget: DualBudget,
-) -> Option<(String, usize, usize)> {
+fn try_truncated_first_file_block(file: &PackedFile, available: DualBudget) -> Option<FileBlock> {
     let (src_body, tag_extra) = match file.fallback_skeleton.as_deref() {
         Some(skel) => (skel, ", skeleton (budget fallback, truncated)"),
         None => (file.body.as_str(), ", truncated"),
     };
     let marker = "\n... [truncated to fit budget; raise max_chars or read by line range]";
-    // The spill ceiling can admit thousands of lines. Probe whole-line
-    // prefixes without joining every shorter prefix on the way there.
-    let available = budget.sub(probe_header).sub(prefix).sub(reserve_footer);
+    // Both the fence and the numeric labels grow monotonically with the prefix.
+    // Probe the rendered block so even a split run of backticks fits both limits.
+    let fit = |limit: usize, ends: Option<&[usize]>| {
+        let mut low = 0;
+        let mut high = limit;
+        let mut best = None;
+        while low < high {
+            let mid = (low + high) / 2;
+            let (end, lines) = match ends {
+                Some(rows) => (rows[mid], mid + 1),
+                None => (mid + 1, 1),
+            };
+            let head = agyrs_core::budget::slice_utf8_bytes(src_body, end);
+            let body = format!("{head}{marker}");
+            let block = format_file_block_override(
+                file,
+                &body,
+                lines,
+                estimate_tokens(body.len()),
+                tag_extra,
+            );
+            if available.fits(&block.text) {
+                best = Some(block);
+                low = mid + 1;
+            } else {
+                high = mid;
+            }
+        }
+        best
+    };
     let ends: Vec<_> = src_body
         .match_indices('\n')
         .map(|(idx, _)| idx)
         .chain(std::iter::once(src_body.len()))
         .take_while(|end| *end < available.bytes)
         .collect();
-    let mut low = 0;
-    let mut high = ends.len();
-    let mut best = None;
-    while low < high {
-        let mid = (low + high) / 2;
-        let body = format!("{}{marker}", &src_body[..ends[mid]]);
-        let block = format_file_block_override(
-            file,
-            &body,
-            mid + 1,
-            estimate_tokens(body.len()),
-            tag_extra,
-        );
-        if available.fits(&block) {
-            best = Some((block, mid + 1, body.len()));
-            low = mid + 1;
-        } else {
-            high = mid;
-        }
+    if let Some(block) = fit(ends.len(), Some(&ends)) {
+        return Some(block);
     }
-    if best.is_some() {
-        return best;
-    }
-    // A single long line (minified code, generated data) can exceed the whole
-    // budget. Keep the primary file visible even when no complete row fits.
-    let probe =
-        format_file_block_override(file, marker, 1, estimate_tokens(available.bytes), tag_extra);
-    let room = available.sub(&probe);
-    let head = agyrs_core::budget::slice_utf8_bytes(src_body, room.bytes);
-    let head = agyrs_core::budget::slice_safe_chars(head, room.chars);
-    if head.trim().is_empty() {
-        return None;
-    }
-    let body = format!("{head}{marker}");
-    let block = format_file_block_override(file, &body, 1, estimate_tokens(body.len()), tag_extra);
-    available.fits(&block).then_some((block, 1, body.len()))
+    // A single long line can exceed the whole budget. Only show a nonblank prefix.
+    fit(src_body.len().min(available.bytes), None)
+        .filter(|block| !src_body[..block.bytes - marker.len()].trim().is_empty())
 }
 
 #[cfg(test)]
@@ -259,9 +278,9 @@ pub(super) fn render(
     } else {
         String::new()
     };
-    let primary_fits = budget.fits_joined(&probe_header, &first_block, &first_footer);
+    let primary_fits = budget.fits_joined(&probe_header, &first_block.text, &first_footer);
     let body_reserve = if primary_fits {
-        MIN_BODY_RESERVE.max(first_block.len() + first_footer.len())
+        MIN_BODY_RESERVE.max(first_block.text.len() + first_footer.len())
     } else {
         MIN_BODY_RESERVE
     };
@@ -335,19 +354,19 @@ pub(super) fn render(
         };
 
         let full_block = format_file_block(file);
-        if remaining.fits_joined(&full_block, &reserve, "") {
+        if remaining.fits_joined(&full_block.text, &reserve, "") {
             if file.skeletonized {
                 statuses[index] = "skeleton";
             } else {
                 statuses[index] = "full";
                 offsets.push(SourceBlock {
                     index,
-                    start: body.len() + full_block.len() - file.body.len() - "\n```\n".len(),
+                    start: body.len() + full_block.body_start,
                     lines: file.lines,
                 });
             }
-            remaining = remaining.sub(&full_block);
-            body.push_str(&full_block);
+            remaining = remaining.sub(&full_block.text);
+            body.push_str(&full_block.text);
             rendered += 1;
             rendered_lines += file.lines;
             rendered_bytes += file.bytes;
@@ -370,11 +389,11 @@ pub(super) fn render(
                 skel_tokens,
                 ", skeleton (budget fallback)",
             );
-            if remaining.fits_joined(&skel_block, &reserve, "") {
+            if remaining.fits_joined(&skel_block.text, &reserve, "") {
                 statuses[index] = "skeleton";
                 coverage.omit("skeleton_fallback");
-                remaining = remaining.sub(&skel_block);
-                body.push_str(&skel_block);
+                remaining = remaining.sub(&skel_block.text);
+                body.push_str(&skel_block.text);
                 rendered += 1;
                 rendered_lines += skel_lines;
                 rendered_bytes += skel.len();
@@ -383,8 +402,7 @@ pub(super) fn render(
         }
 
         if rendered == 0
-            && let Some((trunc_block, trunc_lines, trunc_bytes)) =
-                try_truncated_first_file_block(file, &probe_header, &prefix, &reserve, budget)
+            && let Some(trunc_block) = try_truncated_first_file_block(file, remaining.sub(&reserve))
         {
             if file.skeletonized || file.fallback_skeleton.is_some() {
                 statuses[index] = "skeleton";
@@ -392,16 +410,16 @@ pub(super) fn render(
                 statuses[index] = "partial";
                 offsets.push(SourceBlock {
                     index,
-                    start: body.len() + trunc_block.len() - trunc_bytes - "\n```\n".len(),
-                    lines: trunc_lines,
+                    start: body.len() + trunc_block.body_start,
+                    lines: trunc_block.lines,
                 });
             }
             coverage.omit("output_budget");
-            remaining = remaining.sub(&trunc_block);
-            body.push_str(&trunc_block);
+            remaining = remaining.sub(&trunc_block.text);
+            body.push_str(&trunc_block.text);
             rendered += 1;
-            rendered_lines += trunc_lines;
-            rendered_bytes += trunc_bytes;
+            rendered_lines += trunc_block.lines;
+            rendered_bytes += trunc_block.bytes;
             continue;
         }
 

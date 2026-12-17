@@ -182,7 +182,7 @@ async fn spilled_analysis_collects_once_and_resumes_at_first_unseen_line() {
 
     let ws = TempDirGuard::new("analyze-spill-once");
     let source: String = (0..100)
-        .map(|idx| format!("pub fn read_once_{idx}() {{}}\n"))
+        .map(|idx| format!("pub fn read_once_{idx}() {{}} // ```\n"))
         .collect();
     ws.write("dispatch.rs", &source);
     let analyzer = Arc::new(CountingAnalyzer(AtomicUsize::new(0)));
@@ -218,6 +218,9 @@ async fn spilled_analysis_collects_once_and_resumes_at_first_unseen_line() {
         assert!(full.contains("read_once_99") && !full.contains("changed_after_read"));
         assert!(full.contains("dispatch.rs [full]"));
         assert!(!result.text.contains("dispatch.rs [full]"));
+        assert!(result.text.contains("````rust\n"));
+        assert!(!agyrs_core::budget::FenceTracker::scan(&result.text).is_open());
+        assert!(!agyrs_core::budget::FenceTracker::scan(&full).is_open());
         assert_eq!(reads, [result.text.matches("pub fn read_once_").count()]);
         assert_eq!(
             agyrs_core::budget::clamp_tool_output_to_wire_bytes(
@@ -233,6 +236,12 @@ async fn spilled_analysis_collects_once_and_resumes_at_first_unseen_line() {
         let preview = result.text.lines().take(start - 1).collect::<Vec<_>>();
         assert_eq!(preview, full.lines().take(start - 1).collect::<Vec<_>>());
         assert!(start > 1);
+        assert!(
+            full.lines()
+                .nth(start - 1)
+                .unwrap()
+                .contains(&format!("read_once_{}()", reads[0]))
+        );
         assert_eq!(meta["remaining"], full.lines().count() + 1 - start);
     }
 }
