@@ -143,6 +143,71 @@ fn check_syntax_reports_clean_broken_and_unsupported_paths() {
 }
 
 #[test]
+fn check_syntax_accepts_powershell_case_in_and_notin_operators_without_hiding_errors() {
+    let analyzer = TreeSitterAstAnalyzer;
+
+    let valid_ps1 = "\
+function Test-Ops {
+    param([string[]]$Allowed)
+    if ($server.command -cne './bin/agyrs.exe' -or ($server.args -join ' ') -cnotin $Allowed) {
+        return $false
+    }
+    $a = 'x' -cin $Allowed
+    $b = 'x' -iin $Allowed
+    $c = 'x' -inotin $Allowed
+    $d = ('x')-CNotIn@('y')
+    $e = $a-CIN@($true)
+    $f = @('x', 'y') | Where-Object { $_ -INotIn $Allowed }
+    My-Cmd -cnotin:1 -cinematic foo
+    return ($a -and $b -and $c -and $d -and $e -and $f.Count -ge 0)
+}
+";
+    let clean = analyzer.check_syntax(Path::new("check.ps1"), valid_ps1);
+    assert!(
+        clean.supported && clean.issues.is_empty(),
+        "expected valid PowerShell -cin/-iin/-cnotin/-inotin script to pass: {clean:?}"
+    );
+
+    // Real syntax errors involving or following `-cnotin` must still be reported with original text.
+    let missing_rhs = "if ('a' -cnotin ) { return $false }\n";
+    let missing_rhs_rep = analyzer.check_syntax(Path::new("broken.ps1"), missing_rhs);
+    assert!(
+        missing_rhs_rep.supported && !missing_rhs_rep.issues.is_empty(),
+        "expected missing RHS after -cnotin to fail: {missing_rhs_rep:?}"
+    );
+    assert_eq!(missing_rhs_rep.issues[0].line, 1);
+    assert!(
+        missing_rhs_rep.issues[0].snippet.contains("-cnotin"),
+        "snippet must preserve original operator spelling: {:?}",
+        missing_rhs_rep.issues
+    );
+
+    let missing_lhs = "if (-cnotin @('b')) { return $false }\n";
+    let missing_lhs_rep = analyzer.check_syntax(Path::new("broken_lhs.ps1"), missing_lhs);
+    assert!(
+        missing_lhs_rep.supported && !missing_lhs_rep.issues.is_empty(),
+        "expected missing LHS before -cnotin to fail: {missing_lhs_rep:?}"
+    );
+
+    let later_error = "\
+if ('a' -cnotin @('b')) {
+    $ok = $true
+    $bad =
+}
+";
+    let later_rep = analyzer.check_syntax(Path::new("later.ps1"), later_error);
+    assert!(
+        later_rep.supported && !later_rep.issues.is_empty(),
+        "expected syntax error after valid -cnotin line to fail: {later_rep:?}"
+    );
+    assert!(
+        later_rep.issues.iter().all(|i| i.line >= 3),
+        "must not report false positive on line 1 -cnotin: {:?}",
+        later_rep.issues
+    );
+}
+
+#[test]
 fn check_syntax_pinpoints_unclosed_delimiters_past_leading_items() {
     let analyzer = TreeSitterAstAnalyzer;
 

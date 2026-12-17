@@ -24,6 +24,12 @@ test-group = 'msys2-serial'
 filter = '(package(agyrs-shell) & (test(/port_wait/) | test(/process_handle/) | test(/spawn/) | test(/real_/))) | package(agyrs-lsp) | (package(agyrs-app) & binary(cli_integration)) | (package(agyrs-mcp) & (test(/^hooks::tests::/) | test(/^ipc::/)))'
 test-group = 'win32-process-probes'
 
+# The Bash descendant must finish draining both streams inside the 250 ms idle window.
+# Keep other test launches out of that window without relaxing the drain deadline.
+[[profile.default.overrides]]
+filter = 'package(agyrs-shell) & test(=session::foreground_result::tests::background_pipe_preserves_late_output_and_warns_once_on_idle_cutoff)'
+threads-required = "num-cpus"
+
 # The real Restart Manager probe must return a PID within the 300 ms exec budget.
 # Avoid concurrent process churn while Windows enumerates open handles.
 [[profile.default.overrides]]

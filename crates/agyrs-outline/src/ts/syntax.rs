@@ -313,6 +313,46 @@ fn collect_syntax_issues(
     });
 }
 
+/// Work around `tree-sitter-powershell` 0.26.6 omitting `-cin`, `-iin`, `-cnotin`, and `-inotin`
+/// from its `comparison_operator` grammar rule. Each replacement is an ASCII same-length
+/// comparison operator so every byte offset, line, and column in the retry tree maps 1:1 to
+/// `source`.
+fn normalize_powershell_missing_comparison_ops(source: &str) -> Option<String> {
+    const REPLACEMENTS: [(&[u8], &[u8]); 4] = [
+        (b"-cnotin", b"-cmatch"),
+        (b"-inotin", b"-imatch"),
+        (b"-cin", b"-ceq"),
+        (b"-iin", b"-ieq"),
+    ];
+    let bytes = source.as_bytes();
+    let mut out: Option<Vec<u8>> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'-' {
+            let prev = i.checked_sub(1).map(|p| bytes[p]);
+            if !matches!(prev, Some(b'-' | b'`')) {
+                let rest = &bytes[i..];
+                if let Some((_, to)) = REPLACEMENTS.iter().find(|(from, _)| {
+                    rest.len() >= from.len()
+                        && rest[..from.len()].eq_ignore_ascii_case(from)
+                        && !rest.get(from.len()).is_some_and(|b| {
+                            !b.is_ascii()
+                                || b.is_ascii_alphanumeric()
+                                || matches!(b, b'_' | b'-' | b':')
+                        })
+                }) {
+                    let buf = out.get_or_insert_with(|| bytes.to_vec());
+                    buf[i..i + to.len()].copy_from_slice(to);
+                    i += to.len();
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out.and_then(|buf| String::from_utf8(buf).ok())
+}
+
 pub(crate) fn check_syntax(path: &Path, source: &str) -> SyntaxCheckReport {
     let (clean, _) = strip_utf8_bom(source);
     if clean.len() > MAX_AST_ANALYSIS_BYTES
@@ -370,14 +410,23 @@ pub(crate) fn check_syntax(path: &Path, source: &str) -> SyntaxCheckReport {
         };
     }
 
-    let Some(tree) = parse_tree_for_lang(lang, clean) else {
+    let Some(mut tree) = parse_tree_for_lang(lang, clean) else {
         return SyntaxCheckReport::unsupported();
     };
-    let root = tree.root_node();
-    if !root.has_error() {
+    if !tree.root_node().has_error() {
         return SyntaxCheckReport::clean();
     }
+    if lang == FileLang::PowerShell
+        && let Some(normalized) = normalize_powershell_missing_comparison_ops(clean)
+        && let Some(retry_tree) = parse_tree_for_lang(lang, &normalized)
+    {
+        if !retry_tree.root_node().has_error() {
+            return SyntaxCheckReport::clean();
+        }
+        tree = retry_tree;
+    }
 
+    let root = tree.root_node();
     let line_index = build_line_index(clean);
     let mut issues = Vec::new();
     collect_syntax_issues(

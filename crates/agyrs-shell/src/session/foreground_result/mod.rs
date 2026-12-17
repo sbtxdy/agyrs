@@ -743,9 +743,14 @@ mod tests {
         };
 
         // A live descendant can still write within the normal 250 ms drain window.
-        let late = run("printf early; (sleep 0.10; printf late; printf detail >&2) &")
-            .await
-            .unwrap();
+        // Wait for the parent bash PID via the `kill` builtin rather than spawning
+        // external `/usr/bin/sleep.exe`, whose MSYS2 fork+exec overhead can exceed
+        // the 250 ms idle drain window under parallel `cargo test` runs.
+        let late = run(
+            "printf early; { n=0; while [ $n -lt 200 ] && kill -0 $$ 2>/dev/null; do n=$((n+1)); done; printf late; printf detail >&2; } &",
+        )
+        .await
+        .unwrap();
         assert_eq!(late["exit_code"], 0, "{late}");
         assert_eq!(late["stdout"], "earlylate", "{late}");
         assert_eq!(late["stderr"], "detail", "{late}");
