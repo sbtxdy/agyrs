@@ -1,0 +1,95 @@
+# agyrs configuration / 配置参考
+
+Change the environment of the process **starting agyrs**, then restart it. Use `1` for on and `0` for off. Remove an override to restore the host default.
+在**启动 agyrs 的进程**里配置，重启后生效。开关用 `1` 开启、`0` 关闭，移除覆盖值即可恢复宿主默认设置。
+
+- **Codex** · [codex/mcp.json](../codex/mcp.json) forwards only the listed `env_vars` as overrides. Set these before starting Codex. Its `env` entries are fixed by the template.
+  启动 Codex 前设置透传项。固定值由源模板管理，不要直接改生成的市场包。
+- **Antigravity** · Use the [installer options](../plugin/README.md) or the `mcpServers.agyrs.env` block in `mcp_config.json`. [New install defaults](../plugin/mcp_config.template.json) can differ from preserved settings.
+  优先用安装参数，或编辑已安装的服务环境。升级时保留的配置可能与新装默认值不同。
+- **CLI / custom MCP** · Set variables for that process. Hooks run separately from MCP.
+  独立命令和自管服务按进程设值。钩子有自己的运行环境。
+
+## Common overrides / 常用透传项
+
+To try static analysis only, run `$env:AGYRS_LSP_DISABLE = "1"` in a new PowerShell window and start the Codex CLI there. Close that window to discard the override.
+想试用纯静态分析，在新开的 PowerShell 窗口运行上面的命令，再从同一窗口启动 Codex CLI。关掉该窗口后设置即失效。
+
+| Variable / 变量 | Effect and default | 用途与默认值 |
+| --- | --- | --- |
+| `AGYRS_HOT_RELOAD` | Codex off, Antigravity on. `1` starts a proxy to apply compatible upgrades when idle. `0` overrides `--hot-reload`. | Codex 默认关，Antigravity 默认开。开启后空闲时切换兼容版本。关闭后升级需重启。 |
+| `AGYRS_LSP_DISABLE` | `1` disables on-demand language servers and the Broker. Static reads remain available. Semantic edits need LSP. | 默认按需启动。设为 `1` 后仍可静态查询，无法做依赖语言服务的编辑，也会关闭 Broker。 |
+| `AGYRS_INDEX_DISK_CACHE` | Private full indexes use disk by default. `1` also allows scoped reuse, which can cost more to validate. `0` disables disk indexes including shared snapshots. | 默认缓存完整索引。`1` 让局部查询也可复用，校验开销可能更高。`0` 关闭磁盘索引，包括共享快照。 |
+| `AGYRS_MAX_INLINE_BYTES` | UTF-8 limit, 1,024–65,536 bytes. Codex 16,384, Antigravity 10,200, generic 9,800. An explicit value overrides read expansion. | 内联字节上限，取值 1,024–65,536。三种宿主的默认值见左列。显式指定后不再自动扩大读取上限。 |
+| `AGYRS_OUTPUT_DEDUP` | In Codex adaptive mode, successful code results with metadata put the text in `structuredContent.text`. `0` also sends text in `content` when both fit. | Codex 自适应模式默认将带元数据的成功正文放在 `structuredContent.text`。`0` 允许预算充足时另附普通正文。 |
+| `AGYRS_READ_EXPAND` | Codex adaptive `read_slices` targets 24 KiB and can fit a complete result up to 32 KiB. `0` disables expansion. | Codex 自适应读取软上限为 24 KiB，完整结果可扩到 32 KiB。`0` 关闭扩展。 |
+
+## Host-managed values / 宿主管理项
+
+These values are fixed in the Codex template. Values are **Codex / Antigravity** for new unified installs.
+下表六项在 Codex 模板中固定。默认值按 **Codex / Antigravity** 排列，以新装统一版为准。
+
+| Variable / 变量 | Defaults / 默认值 | Scope / 作用 |
+| --- | --- | --- |
+| `AGYRS_HOST_PROFILE` | `codex` / `antigravity` | Selects host defaults. Custom clients may also use `generic`. 宿主偏好不授予权限，自管服务也可选通用模式。 |
+| `AGYRS_OUTPUT_PROFILE` | `adaptive` / unset | Use `adaptive` or omit it. 自管服务只接受自适应模式或不设。 |
+| `AGYRS_SHELL_COMPACT_DEFAULT` | `1` / `1` | Compact Shell JSON. 紧凑输出。 |
+| `AGYRS_SHELL_STRUCTURED_CONTENT` | `0` / `0` | `1` adds a second structured Shell result. 开启后另附结构化 Shell 结果。 |
+| `AGYRS_SHELL_REQUIRE_CWD` | `1` / `0` | Require absolute `cwd` when no root or fallback is usable. 无可用根目录或后备目录时要求绝对路径。 |
+| `AGYRS_SHELL_SCRUB_ENV` | `1` / `0` | Filter inherited credential-like names. Antigravity can opt in with `-ScrubEnv`. 过滤子进程继承的疑似凭据变量，Antigravity 可用安装参数开启。 |
+
+**Shell output and logs can contain secrets.** Review or redact them before sharing. The environment filter does not mask command output.
+**命令输出和日志可能含有敏感信息。** 环境清洗不会替换输出中的凭据，外发前请检查并脱敏。
+
+Codex also forwards the following identifiers and locations. Leave these to the host unless isolating a session.
+以下身份和目录信息也由 Codex 透传，通常让宿主自动管理。
+
+| Variable / 变量 | Resolution / 解析顺序 |
+| --- | --- |
+| `LOCALAPPDATA`, `CODEX_HOME`, `USERPROFILE` | Local storage, Codex cache and user home. 本机存储、Codex 缓存及用户主目录。 |
+| `CODEX_THREAD_ID`, `AGYRS_SESSION_ID` | A valid thread ID wins over the session fallback. 有效线程 ID 优先，用于关联钩子和会话记录。 |
+| `AGYRS_IPC_DIR` | Under `%LOCALAPPDATA%`, Codex uses `agyrs-codex\ipc`, Antigravity uses `agyrs\ipc`. Custom locations isolate discovery and peer invalidation. 两端使用各自默认目录，改用自定义目录会隔离服务发现和跨宿主失效通知。 |
+| `AGYRS_PLUGIN_DATA` | Keep caches, checkpoints and spilled results outside the workspace. Codex defaults to `%LOCALAPPDATA%\agyrs-codex\data`. Other clients fall back to `PLUGIN_DATA`, then `%LOCALAPPDATA%\agyrs\data`. 用工作区外的独立私有绝对路径保存缓存、检查点和转存结果。 |
+
+## Advanced settings / 高级设置
+
+Configure these on the process that uses them. The managed Codex MCP template does not forward them.
+受管 Codex MCP 模板不透传以下设置，请按作用对象配置。
+
+| Owner / 归属 | Variable / 变量 | Purpose / 用途 |
+| --- | --- | --- |
+| MCP | `AGYRS_WORKSPACE` | Default root like `--workspace`. 默认工作区根目录。 |
+| MCP / CLI | `AGYRS_SESSION_IPC`, `AGYRS_NO_IPC` | Enable server IPC like `--ipc` or bypass reuse like `--no-ipc`. 插件默认开启本地通信，独立调用可跳过复用。 |
+| Edits | `AGYRS_READ_ONLY_DIRS`, `AGYRS_WRITABLE_DIRS` | Protect directories or grant specific existing roots. Separate absolute paths with `;` on Windows. 用分号分隔只读目录或额外可写目录，优先小范围授权。 |
+| Edits | `AGYRS_ALLOW_OUTSIDE_CWD` | Off. Broadens edit and verification scope. Prefer `--writable-dir`. 默认关闭，会扩大编辑和验证目录范围，优先指定可写目录。 |
+| Edits | `AGYRS_CHECKPOINT_MAX_BYTES` | Session checkpoint budget in bytes, 128 MiB by default (16 MiB–1 GiB). 会话检查点预算，按字节填写。 |
+| Verification | `AGYRS_VERIFY_COMMANDS` | Auto-record exact non-login Bash checks without stdin, e.g. `{"D:/app":["cargo test"]}`. Explicit `verify_record` wins. 仅自动记录匹配的验证，不会主动执行命令。 |
+| Index | `AGYRS_MAX_ENGINE_BYTES`, `AGYRS_WATCHER_IDLE_SECS` | Cache budget 512 MiB (16 MiB–4 GiB), idle watch release after 180 s. 缓存预算按字节填写，空闲监听回收时间填正整数秒。 |
+| LSP | `AGYRS_LSP_RUST_BIN`, `AGYRS_LSP_TS_BIN`, `AGYRS_LSP_PYTHON_BIN`, `AGYRS_LSP_GO_BIN`, `AGYRS_LSP_CPP_BIN` | Override discovery with trusted executables. C/C++ requires an absolute path and stops on an invalid override. 默认自动查找，请只指定可信程序。C/C++ 必须用有效绝对路径。 |
+| LSP | `AGYRS_LSP_START_TIMEOUT_SECS`, `AGYRS_LSP_QUERY_TIMEOUT_SECS` | Start 35 s (Rust 60 s, up to 90 s with progress), query 15 s. Overrides 1–120 s, subject to caller deadlines. 启动和查询可分别设为 1–120 秒，仍受调用方时限约束。 |
+| LSP | `AGYRS_LSP_MAX_SERVERS`, `AGYRS_LSP_IDLE_TIMEOUT_SECS` | Resident pool 4 servers (1–16), idle timeout 600 s (5–86,400). 常驻服务数量与空闲超时。 |
+| Shell | `AGYRS_BASH`, `AGYRS_SHELL_DEFAULT_CWD` | Git Bash path and fallback directory. 指定 Git Bash 路径和后备目录，调用时仍建议传绝对 `cwd`。 |
+| Shell | `AGYRS_SHELL_DEFAULT_PREVIEW_BYTES` | Per stream 16,384 bytes (1,024–65,536), Antigravity 10,200. Compact text also respects the inline cap. 每个输出流的预览上限，紧凑文本同时受内联预算限制。 |
+| Shell | `AGYRS_SHELL_OUTPUT_ENCODING`, `AGYRS_SHELL_STRIP_ANSI` | Legacy decoding fallback defaults to system detection. ANSI escapes stripped by default. 旧编码默认自动判定，设后者为 `0` 可保留 ANSI 转义。 |
+| Shell | `AGYRS_SHELL_PRESERVE_ENV` | Comma-separated exceptions during scrubbing. `ANTIGRAVITY_*` always stays out. 用逗号分隔清洗例外，不能放行 Antigravity 宿主变量。 |
+| Shell | `AGYRS_SHELL_PATHCONV`, `AGYRS_SHELL_KEEP_WINDOWSAPPS_ORDER` | Enable MSYS path conversion or retain WindowsApps order. Both default off. `MSYS_NO_PATHCONV` can affect conversion when the first flag is unset. 默认关闭，可启用路径转换或保留 WindowsApps 顺序。 |
+| Shell | `AGYRS_SHELL_DIRECT_SPAWN` | `0` disables the direct-launch fast path for command strings. 默认启用，设为 `0` 排查直启兼容问题。 |
+| Hooks | `AGYRS_CODEX_PATCH_RECEIPT`, `AGYRS_STABLE_PREFIX_ONLY` | Set the first to `0` to hide single-root patch success receipts. The second flag limits startup snapshots to stable fields, by default for subagents. 前者默认显示单根补丁成功提示，后者控制是否省略启动快照中的动态信息。 |
+
+## Experiments and migration / 实验与迁移
+
+Codex forwards these switches. All default to off. Use `1` to opt in. See [support boundaries](../specs/NON_GOALS.md).
+以下开关均可透传，默认关闭。按场景开启，移除设置后重启即可回退。
+
+| Variable / 变量 | When to use / 场景与回退 |
+| --- | --- |
+| `AGYRS_NATIVE_WATCH` | For many local NTFS roots. Falls back to `notify` when unavailable. 适合同时监听多个本地 NTFS 工作区，不可用时回退到常规监听。 |
+| `AGYRS_INDEX_SHARED` | With disk caching, both hosts can reuse source snapshots in `%LOCALAPPDATA%\agyrs-shared\index-cache`. Publication can be slower and many small files can take more space. 磁盘缓存开启时，两端可复用当前用户的含源码快照。小文件多时快照可能更大，首次发布也可能更慢。关闭后恢复私有缓存。 |
+| `AGYRS_WORKSPACE_BROKER` | Enable on both resident hosts to share the index and matching language servers on demand. Keep IPC and LSP enabled with default IPC directories, no custom endpoint or token. Use the same real `cwd` on both hosts. 两端应使用相同的真实工作区路径。目录链接可能让语言服务各自启动。自定义端点、令牌、IPC 目录或关闭 IPC、LSP 都会禁用 Broker。 |
+
+- You can remove `AGYRS_NATIVE_SCAN` and `AGYRS_INDEX_USN`. Standard scanning and snapshot validation apply automatically. Existing `index-usn` cursors are left intact.
+  两个旧开关可以移除。统一使用常规扫描和文件校验，原生监听不受影响，已有 USN 游标原样保留。
+- Use `AGYRS_BASH` in place of its deprecated alias `AGYRS_SHELL_BASH`. Retired `AGYRS_SHELL_RISKY` and `AGYRS_SHELL_REDACT_OUTPUT` have no effect.
+  旧 Bash 别名请迁移到首选变量。已停用的两个开关不能放宽权限或隐藏输出。
+- Leave `AGYRS_IPC_ENDPOINT`, `AGYRS_IPC_TOKEN`, `AGYRS_SHELL_COMMAND_SCRIPT` and `AGYRS_SHELL_COMMAND_SOURCE` to the runtime.
+  端点、令牌和命令传递变量由运行时管理，请勿写入共享配置或日志。

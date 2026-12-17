@@ -258,7 +258,6 @@ impl Context {
     pub(super) fn load(
         &self,
         dir: &Path,
-        root: &Path,
         wanted: Option<&HashSet<&str>>,
         budget: usize,
     ) -> HashMap<String, DiskCacheEntry> {
@@ -269,14 +268,7 @@ impl Context {
         let Some(view) = View::open(&file, &self.key) else {
             return HashMap::new();
         };
-        let Some(mut entries) = view.collect(wanted, budget) else {
-            return HashMap::new();
-        };
-        // A scoped load may use the interval but cannot consume it for other files.
-        if let Some(changed) = crate::workspace::usn::changed_file_ids(root, wanted.is_none()) {
-            entries.retain(|_, entry| !changed.contains(&entry.stamp.0[1]));
-        }
-        entries
+        view.collect(wanted, budget).unwrap_or_default()
     }
 }
 
@@ -594,7 +586,7 @@ mod tests {
         assert!(!dirty.load(Ordering::Acquire));
         assert_eq!(reader.load(&root).len(), 2);
         let wanted = HashSet::from(["a.rs"]);
-        let mut hits = ctx.load(&reader.path, &root, Some(&wanted), 200);
+        let mut hits = ctx.load(&reader.path, Some(&wanted), 200);
         assert_eq!(hits.len(), 1);
         let hit = hits.remove("a.rs").unwrap();
         let cache = FileAstCache::new(1024 * 1024);
@@ -613,7 +605,7 @@ mod tests {
         assert_eq!(actual, Some(expected));
         let outline = cache.get_outline(&path, hit.fingerprint).unwrap();
         assert_eq!(outline.symbols[0].name, "example");
-        assert!(ctx.load(&reader.path, &root, Some(&wanted), 3).is_empty());
+        assert!(ctx.load(&reader.path, Some(&wanted), 3).is_empty());
         let different = location(
             &base,
             &base.join("host-a"),
@@ -631,7 +623,7 @@ mod tests {
         *damaged.last_mut().unwrap() ^= 1;
         fs::write(&file, &damaged).unwrap();
         assert!(reader.load(&root).is_empty());
-        assert_eq!(ctx.load(&reader.path, &root, Some(&wanted), 200).len(), 1);
+        assert_eq!(ctx.load(&reader.path, Some(&wanted), 200).len(), 1);
         for offset in [0, 40, 44, 48, 52] {
             let mut damaged = original.clone();
             let at = if offset < 44 {
@@ -641,7 +633,7 @@ mod tests {
             };
             damaged[at] ^= 0x80;
             fs::write(&file, &damaged).unwrap();
-            assert!(ctx.load(&reader.path, &root, Some(&wanted), 200).is_empty());
+            assert!(ctx.load(&reader.path, Some(&wanted), 200).is_empty());
         }
         fs::write(&file, &original[..HEADER - 1]).unwrap();
         assert!(reader.load(&root).is_empty());

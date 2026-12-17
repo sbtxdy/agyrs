@@ -5,7 +5,7 @@ use crate::exec::ProcessHandle;
 use crate::jobs::outcomes::{JobMetadataPayload, to_json_map};
 use crate::jobs::registry::{JobRecord, JobStateSnapshot, JobStatus, RetainedLogRecord};
 use crate::output::{
-    OutputChannel, StreamEncoding, probe_silence_with_elapsed,
+    OutputChannel, ReadHintHandle, StreamEncoding, probe_silence_with_elapsed,
     read_retained_tail_text_with_encoding, read_window_with_encoding,
     screen_page_bytes_for_budget_with_encoding,
 };
@@ -148,6 +148,14 @@ pub enum ReadTarget {
 }
 
 impl ReadTarget {
+    pub(super) fn read_hint_handle(&self) -> Option<ReadHintHandle> {
+        match self {
+            Self::Job(job) => Some(ReadHintHandle::JobId(job.job_id.clone())),
+            Self::Log(log) => Some(ReadHintHandle::LogId(log.log_id.clone())),
+            Self::Missing => None,
+        }
+    }
+
     pub(crate) fn merge_stderr(&self) -> bool {
         match self {
             Self::Job(job) => job.handle.merge_stderr(),

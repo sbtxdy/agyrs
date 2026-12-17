@@ -18,12 +18,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Wave 3 adds cached `plan_id` replay, optional `auto_mark`, allowlisted checks, multi-key JSONC edits and formatting for AST rewrites. Preview rollback with `dry_run` and confirm it with `plan_rev`. Verification records include redacted error labels. Resume deferred batches with `resume_id`.
 - Added session read coverage, spill cursors for large `inspect` and `trace` reports, and the read-only `analyze` action `lsp_status`. C/C++ support discovers `clangd.exe` on local PATH entries outside the project with `--enable-config=false`. Set `AGYRS_LSP_CPP_BIN` to override discovery.
 - Extended PowerShell, batch, XML, SQL, YAML and JSON outlines. Windows diagnostics can check directories with `file-locks` and filter listeners with `port-listeners --all --process`.
-- Wave 4 introduces optional Windows features for sharing a read-only V3 index, reusing workspace and language services across hosts, checking NTFS journal changes, enumerating directories in batches and receiving IOCP directory notifications. Each feature is opt-in.
+- Wave 4 introduces optional Windows features for sharing a read-only V3 index, reusing workspace and language services across hosts and receiving IOCP directory notifications. Each feature is opt-in.
 - Added read-only `analyze(action: "patch_impact")` previews with input revisions, caller analysis and suggested tests. Added bounded `doctor --performance` diagnostics and file-lock attribution on matching command failures.
 - Added an optional `slim` build that omits the C#, PHP and Ruby parsers. `schema --manifest` reports the compiled grammars.
 - Codex supervisors started with `AGYRS_HOT_RELOAD=1` can switch managed versions during plugin sync. They check the executable SHA-256, tool schemas, metadata and grammar support before handing off. Use `-NoReload` to skip signaling both hosts.
 
+### Removed
+- Retired `AGYRS_NATIVE_SCAN`. Workspaces use standard directory enumeration, including when native watching is enabled.
+- Retired the experimental `AGYRS_INDEX_USN` switch. Shared snapshots still validate source files. Old journal cursors are ignored and left intact.
+
 ### Changed
+- `schema --manifest` exposes `codex_default_tools` separately from capability profiles. Both installers check their defaults against the engine before writing configuration.
+- Shortened tool descriptions and the two quickstarts. See the [configuration reference](docs/configuration.md) for host settings and migration notes.
 - Foreground MCP execution can summarize long Cargo, pytest, Go and JavaScript test logs automatically, including recognized script wrappers. Set `options.verify_compact:"off"` to opt out. Retained logs and downstream batch inputs keep the original output.
 - Small, literal Git Bash pipelines and guarded reads can skip shell startup when the environment, tools and operands match the supported subset.
 - Extracted `agyrs-build-info`, restored build script caching and switched from `chrono` to `jiff`. The build now shares tool metadata through `agyrs schema --manifest` and packages the scripts listed by `verify-release.ps1 -ListScripts`.
@@ -37,7 +43,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Fixed version discovery, repeated reloads and concurrent Codex switches. Compatible changes to parameter descriptions no longer block a switch.
 - Reported missing grammars in analysis, search and edit results. Strict syntax checks reject affected writes before publication. Preserved input revisions under tight patch preview budgets and honored anchors on insertion-only hunks.
 - Restored ordinary file operations within the active Codex worktree and recognized JavaScript standard output writes. Explicit read-only roots and protected paths remain guarded.
-- Fixed nonempty root removal notifications, directory timestamps on truncated scans and concurrent USN cursor writes. Scoped reads leave the full-scan cursor intact. Shared snapshots explicitly use the current user's SID as owner.
+- Fixed nonempty root removal notifications. Shared snapshots explicitly use the current user's SID as owner.
 
 ## [5.0.0] - 2026-12-13
 

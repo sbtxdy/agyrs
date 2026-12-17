@@ -1,12 +1,11 @@
 //! Authoritative server environment variable catalog, defaults and unified parsers.
 
 use crate::shared::limits::{DEFAULT_PREVIEW_BYTES, MIN_PREVIEW_BYTES, OUTPUT_CAP_BYTES};
-#[cfg(not(test))]
 use std::sync::OnceLock;
 
 pub const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
-pub const BASH_SETTINGS: [&str; 2] = ["AGYRS_BASH", "AGYRS_SHELL_BASH"];
+pub use agyrs_core::process::BASH_SETTINGS;
 
 pub const SETTING_DESCRIPTIONS: [(&str, &str); 14] = [
     (BASH_SETTINGS[0], "Bash path"),
@@ -68,28 +67,26 @@ pub fn parse_bool_str(value: &str) -> Option<bool> {
 }
 
 pub fn read_bool_env(name: &str, default: bool) -> bool {
-    std::env::var(name)
+    agyrs_core::env_flags::read_optional_env_bool(name)
         .ok()
-        .and_then(|v| parse_bool_str(&v))
+        .flatten()
         .unwrap_or(default)
 }
 
-#[cfg(not(test))]
-fn cached_bool_env(cell: &OnceLock<bool>, name: &str, default: bool) -> bool {
-    *cell.get_or_init(|| read_bool_env(name, default))
-}
-
-#[cfg(test)]
-fn cached_bool_env(_cell: &(), name: &str, default: bool) -> bool {
-    read_bool_env(name, default)
+// Production settings are fixed at startup. Tests exercise several environments per process.
+fn cached<T: Copy>(cell: &OnceLock<T>, read: impl FnOnce() -> T) -> T {
+    if cfg!(test) {
+        read()
+    } else {
+        *cell.get_or_init(read)
+    }
 }
 
 pub fn is_compact_default_enabled() -> bool {
-    #[cfg(not(test))]
     static CACHE: OnceLock<bool> = OnceLock::new();
-    #[cfg(test)]
-    const CACHE: () = ();
-    cached_bool_env(&CACHE, "AGYRS_SHELL_COMPACT_DEFAULT", true)
+    cached(&CACHE, || {
+        read_bool_env("AGYRS_SHELL_COMPACT_DEFAULT", true)
+    })
 }
 
 pub fn use_compact(explicit: Option<bool>) -> bool {
@@ -101,50 +98,34 @@ pub fn is_structured_content_enabled() -> bool {
 }
 
 pub(crate) fn configured_structured_content() -> Option<bool> {
-    let read = || {
-        std::env::var("AGYRS_SHELL_STRUCTURED_CONTENT")
+    static CACHE: OnceLock<Option<bool>> = OnceLock::new();
+    cached(&CACHE, || {
+        agyrs_core::env_flags::read_optional_env_bool("AGYRS_SHELL_STRUCTURED_CONTENT")
             .ok()
-            .and_then(|value| parse_bool_str(&value))
-    };
-    #[cfg(not(test))]
-    {
-        static CACHE: OnceLock<Option<bool>> = OnceLock::new();
-        *CACHE.get_or_init(read)
-    }
-    #[cfg(test)]
-    read()
+            .flatten()
+    })
 }
 
 pub fn is_strip_ansi_default() -> bool {
-    #[cfg(not(test))]
     static CACHE: OnceLock<bool> = OnceLock::new();
-    #[cfg(test)]
-    const CACHE: () = ();
-    cached_bool_env(&CACHE, "AGYRS_SHELL_STRIP_ANSI", true)
+    cached(&CACHE, || read_bool_env("AGYRS_SHELL_STRIP_ANSI", true))
 }
 
 pub fn is_windowsapps_order_kept() -> bool {
-    #[cfg(not(test))]
     static CACHE: OnceLock<bool> = OnceLock::new();
-    #[cfg(test)]
-    const CACHE: () = ();
-    cached_bool_env(&CACHE, "AGYRS_SHELL_KEEP_WINDOWSAPPS_ORDER", false)
+    cached(&CACHE, || {
+        read_bool_env("AGYRS_SHELL_KEEP_WINDOWSAPPS_ORDER", false)
+    })
 }
 
 pub fn is_cwd_required() -> bool {
-    #[cfg(not(test))]
     static CACHE: OnceLock<bool> = OnceLock::new();
-    #[cfg(test)]
-    const CACHE: () = ();
-    cached_bool_env(&CACHE, "AGYRS_SHELL_REQUIRE_CWD", false)
+    cached(&CACHE, || read_bool_env("AGYRS_SHELL_REQUIRE_CWD", false))
 }
 
 pub fn is_direct_spawn_enabled() -> bool {
-    #[cfg(not(test))]
     static CACHE: OnceLock<bool> = OnceLock::new();
-    #[cfg(test)]
-    const CACHE: () = ();
-    cached_bool_env(&CACHE, "AGYRS_SHELL_DIRECT_SPAWN", true)
+    cached(&CACHE, || read_bool_env("AGYRS_SHELL_DIRECT_SPAWN", true))
 }
 
 pub fn is_pathconv_enabled_from<'a, F>(get: F) -> bool
@@ -167,9 +148,7 @@ fn read_trimmed_env(name: &str) -> String {
 }
 
 pub fn configured_bash_path() -> Option<String> {
-    BASH_SETTINGS
-        .iter()
-        .find_map(|name| std::env::var(name).ok().filter(|v| !v.trim().is_empty()))
+    agyrs_core::process::bash_override(|name| std::env::var(name).ok()).map(|(_, value)| value)
 }
 
 pub fn configured_default_cwd() -> String {
@@ -186,21 +165,12 @@ pub fn parse_preview_bytes(raw: &str) -> usize {
 }
 
 pub fn configured_preview_bytes() -> usize {
-    #[cfg(not(test))]
-    {
-        static CACHE: OnceLock<usize> = OnceLock::new();
-        *CACHE.get_or_init(|| {
-            std::env::var("AGYRS_SHELL_DEFAULT_PREVIEW_BYTES")
-                .map(|v| parse_preview_bytes(&v))
-                .unwrap_or(DEFAULT_PREVIEW_BYTES)
-        })
-    }
-    #[cfg(test)]
-    {
+    static CACHE: OnceLock<usize> = OnceLock::new();
+    cached(&CACHE, || {
         std::env::var("AGYRS_SHELL_DEFAULT_PREVIEW_BYTES")
             .map(|v| parse_preview_bytes(&v))
             .unwrap_or(DEFAULT_PREVIEW_BYTES)
-    }
+    })
 }
 
 pub fn configured_output_encoding() -> String {

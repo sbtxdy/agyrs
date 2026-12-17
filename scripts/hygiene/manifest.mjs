@@ -97,21 +97,26 @@ export function parseToolManifest(data) {
   const defaultEager = names("default_eager_tools", data.default_eager_tools, profiles.all);
   const codeEager = names("code_eager_tools", data.code_eager_tools, profiles.code);
   const shellEager = names("shell_eager_tools", data.shell_eager_tools, shellTools);
-  const codexEager = names("codex_eager_tools", data.codex_eager_tools, allTools);
+  // Only older v1 manifests lack a host policy. An explicit invalid value must fail closed.
+  const codexDefaultTools = names("codex_default_tools",
+    Object.hasOwn(data, "codex_default_tools") ? data.codex_default_tools : allTools, allTools);
+  const codexEager = names("codex_eager_tools", data.codex_eager_tools, codexDefaultTools);
   const expectedDefaultEager = select(t => t.default_eager && profiles.all.includes(t.name));
   const expectedCodeEager = select(t => t.default_eager && profiles.code.includes(t.name));
-  const expectedCodexEager = select(t => t.codex_eager);
+  const expectedShellEager = select(t => t.default_eager && t.engine === "shell");
+  const expectedCodexEager = select(t => t.codex_eager && codexDefaultTools.includes(t.name));
   const readOnlyDeniedTools = names("read_only_denied_tools", data.read_only_denied_tools, allTools);
   const expectedReadOnlyDenied = select(t => !t.read_only);
   const sameSet = (actual, expected) => actual.length === expected.length && expected.every(name => actual.includes(name));
   if (!sameSet(defaultEager, expectedDefaultEager) || !sameSet(codeEager, expectedCodeEager) ||
-      !sameSet(codexEager, expectedCodexEager) || !sameSet(readOnlyDeniedTools, expectedReadOnlyDenied)) {
+      !sameSet(shellEager, expectedShellEager) || !sameSet(codexEager, expectedCodexEager) ||
+      !sameSet(readOnlyDeniedTools, expectedReadOnlyDenied)) {
     invalid("derived tool lists");
   }
   return {
     allTools, profiles, codeTools, shellTools, cliOnlyTools, ipcOnlyCodeTools, analyzeActions,
     pluginInlineBytes: limits.antigravity, defaultEager, codeEager, shellEager, codexEager,
-    defaultUnifiedShellTools,
+    defaultUnifiedShellTools, codexDefaultTools,
     codeWriteTools: select(t => t.engine === "code" && !t.read_only),
     shellWriteTools: select(t => t.engine === "shell" && !t.read_only),
     readOnlyDeniedTools,

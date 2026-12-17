@@ -9,7 +9,9 @@ use super::catalog::{
     LoadedFileContent, directory_mtime, read_and_decode_for_index, walk_workspace_catalog,
 };
 use super::disk_cache::{self, CacheDir, DiskCacheEntry, DiskCacheWriteEntry};
-use super::repo::{IndexedDecodeKind, IndexedFile, RepoHandle, is_manifest_rel_path};
+use super::repo::{
+    IndexedDecodeKind, IndexedFile, MAX_INDEXED_FILES, RepoHandle, is_manifest_rel_path,
+};
 use super::repo_watch::ForcedRehash;
 use super::trigram::{TrigramIndex, extract_unique_trigrams};
 use crate::paths::find_git_root;
@@ -323,7 +325,8 @@ impl RepoHandle {
         ));
         self.dirty.lock().directory_overrides = Arc::clone(&overrides);
         let root_mtime_ns = directory_mtime(&self.root).unwrap_or_default();
-        let mut walked = walk_workspace_catalog(&self.root, in_git_repo, overrides);
+        let mut walked =
+            walk_workspace_catalog(&self.root, in_git_repo, overrides, MAX_INDEXED_FILES);
         let walked_directories = std::iter::once((self.root.clone(), root_mtime_ns))
             .chain(
                 walked

@@ -10,8 +10,9 @@ use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 pub use crate::process_win_env::{
-    find_windows_git_bash, is_wsl_bash_shim_path, missing_windows_path_entries,
-    normalize_windows_path_dir_key, windows_git_bash_path_env, windows_refreshed_path_env,
+    BASH_SETTINGS, bash_override, find_windows_git_bash, is_wsl_bash_shim_path,
+    missing_windows_path_entries, normalize_windows_path_dir_key, windows_git_bash_path_env,
+    windows_refreshed_path_env,
 };
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;

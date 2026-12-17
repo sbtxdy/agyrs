@@ -134,6 +134,11 @@ function Inspect-StepSummary([string]$Label, [string]$LogFile, [switch]$RequireN
         }
     }
     if (-not $raw) { return }
+    if ($Compact -and $Label -match 'hygiene') {
+        foreach ($notice in [regex]::Matches($raw, '(?m)^\[maintenance\] [^\r\n]+')) {
+            Write-Host $notice.Value -ForegroundColor Yellow
+        }
+    }
     $skipTagMatches = [regex]::Matches($raw, '(?m)^\s*\[SKIP\]\s+')
     if ($skipTagMatches.Count -gt 0) {
         $SkippedNotes.Add("${Label}: $($skipTagMatches.Count) env-skipped ([SKIP])")
@@ -419,7 +424,8 @@ try {
                     $env:AGYRS_SHELL_BIN = $e2eBin
                     Invoke-NodeTestStep "L3 unified E2E" "tests/unified-blackbox.mjs"
                     Invoke-NodeTestStep "L3 workflow contracts" "tests/workflow-contracts.mjs"
-                    Invoke-Step "L3 Phase 1 coding tasks" { node tests/phase1-workflows.mjs } "node tests/phase1-workflows.mjs" -RequirePattern '"results"\s*:\s*\[\s*\{[\s\S]*"firstPassRate"\s*:\s*1\s*[,}]'
+                    $passedGroup = '"results"\s*:\s*\[\s*\{[\s\S]*?"firstPassRate"\s*:\s*1\s*[,}]'
+                    Invoke-Step "L3 coding and terminal workflows" { node tests/phase1-workflows.mjs } "node tests/phase1-workflows.mjs" -RequirePattern ($passedGroup + '[\s\S]*?"terminal"\s*:\s*\{\s*' + $passedGroup)
                     Invoke-NodeTestStep "L3 host event validation" "tests/antigravity-host.mjs"
                     Invoke-NodeTestStep "L3 Windows shell engine black-box E2E" "tests/shell-blackbox/run.mjs"
                 } finally {

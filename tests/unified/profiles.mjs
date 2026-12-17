@@ -277,23 +277,27 @@ test('search and analysis distinguish lexical, static and partial results', opti
   assert.doesNotMatch(text(refs), /\[semantic\]/)
 })
 
-test('stateless MCP 2026 negotiates host from the first tools/list and keeps it stable', options, () => {
+test('stateless MCP 2026 negotiates host from the first tools/list and keeps it stable', options, t => {
   const frames = ['codex', 'other'].map((name, index) => JSON.stringify({
     jsonrpc: '2.0', id: index + 1, method: 'tools/list', params: { _meta: {
       'io.modelcontextprotocol/protocolVersion': '2026-07-28',
       'io.modelcontextprotocol/clientInfo': { name, version: '1' },
     } },
   }))
-  const env = { ...process.env, AGYRS_SESSION_IPC: '0', AGYRS_HOT_RELOAD: '0' }
-  delete env.AGYRS_MAX_INLINE_BYTES
-  delete env.AGYRS_HOST_PROFILE
-  const child = spawnSync(executable, ['mcp', '--tools', 'read_slices'], {
-    cwd: root, windowsHide: true, env, input: frames.join('\n') + '\n', encoding: 'utf8', timeout: 15000,
-  })
-  assert.equal(child.status, 0, child.stderr)
-  const replies = child.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line))
-  assert.equal(replies.length, 2)
-  for (const { result } of replies) assert.equal(result.tools[0].inputSchema.properties.max_chars.maximum, 16384)
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-stateless-'))
+  t.after(() => rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }))
+  for (const [profile, limit] of [[null, 16384], ['adaptive', 32768]]) {
+    const env = buildIsolatedEnv(state, {
+      AGYRS_SESSION_IPC: '0', AGYRS_HOT_RELOAD: '0', AGYRS_OUTPUT_PROFILE: profile,
+    })
+    const child = spawnSync(executable, ['mcp', '--tools', 'read_slices'], {
+      cwd: root, windowsHide: true, env, input: frames.join('\n') + '\n', encoding: 'utf8', timeout: 15000,
+    })
+    assert.equal(child.status, 0, child.stderr)
+    const replies = child.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line))
+    assert.equal(replies.length, 2)
+    for (const { result } of replies) assert.equal(result.tools[0].inputSchema.properties.max_chars.maximum, limit)
+  }
 })
 
 test('escaped MCP results preserve complete spill paths and continuation notes', options, async t => {

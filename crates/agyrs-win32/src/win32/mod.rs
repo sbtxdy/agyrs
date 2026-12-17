@@ -10,7 +10,6 @@ mod broker;
 mod cmd_batch;
 mod codepage;
 mod console_break;
-mod directory;
 mod file_locks;
 mod fs_native;
 mod handle;
@@ -27,7 +26,6 @@ mod snapshot;
 mod spawn;
 mod tcp;
 mod user_sid;
-mod usn;
 
 pub use broker::BrokerPipe;
 pub use cmd_batch::{
@@ -35,7 +33,6 @@ pub use cmd_batch::{
 };
 pub use codepage::{WindowsCodePages, chinese_system_locale_code_page, system_code_pages};
 pub use console_break::{CONSOLE_BREAK_HELPER_ARG, run_console_break_helper};
-pub use directory::{DirectoryEntry, visit_directory};
 pub use file_locks::{
     FILE_LOCK_QUERY_TIMEOUT, FileLockOwner, FileLockScan, FileLocksInfo, MAX_LOCK_SCAN_DEPTH,
     query_file_locks, query_path_locks,
@@ -73,7 +70,6 @@ pub use tcp::{
     lookup_port_owner, probe_loopback_port_owners,
 };
 pub use user_sid::current_user_sid;
-pub use usn::{JournalCursor, NtfsJournal};
 
 pub use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 

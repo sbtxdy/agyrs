@@ -31,9 +31,7 @@ impl Runner {
             || snapshot.timed_out
             || snapshot.killed_by.is_some()
             || snapshot.kill_failed
-            || opts.filter_regex.is_some()
-            || opts.tail_bytes.is_some()
-            || opts.tail_lines.is_some()
+            || opts.selects_partial_output()
             || opts.digest == Some(true)
             || !opts.effective_strip_ansi()
             || handle

@@ -39,17 +39,17 @@ export function budgetProfiles(manifest) {
   return [
     {
       name: "antigravity", host: "antigravity", args: [], rules: "plugin/rules/AGENTS.windows.md",
-      eager: [...manifest.defaultEager].sort(),
+      enabled: manifest.profiles.all, eager: [...manifest.defaultEager].sort(),
       bodyBaseline: { "agyrs-code-intel": 5652, "agyrs-edit-shell": 7603 },
     },
     {
       name: "antigravity-code", host: "antigravity", args: ["--profile", "code"], rules: "plugin/rules/AGENTS.windows-code.md",
-      eager: [...manifest.codeEager].sort(),
+      enabled: manifest.profiles.code, eager: [...manifest.codeEager].sort(),
       bodyBaseline: { "agyrs-code-intel": 5484, "agyrs-edit-shell": 3914 },
     },
     {
-      name: "codex", host: "codex", args: ["--tools", manifest.allTools.join(",")], rules: null,
-      eager: [...manifest.codexEager].sort(),
+      name: "codex", host: "codex", args: ["--tools", manifest.codexDefaultTools.join(",")], rules: null,
+      enabled: manifest.codexDefaultTools, eager: [...manifest.codexEager].sort(),
       bodyBaseline: { "agyrs-code-intel": 5948, "agyrs-edit-shell": 8660 },
     },
   ];
@@ -216,16 +216,17 @@ function measureMcp(binPath, profile, env, failures, observation) {
   if (!cleanStderr) failures.push(`MCP handshake polluted stderr: ${first.stderr || second.stderr}`);
   const toolsListSha256 = sha256(first.canonical);
   const allBytes = first.tools.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool)), 0);
-  // Antigravity consumes registration settings. Codex receives MCP loading hints.
+  const names = first.tools.map(tool => tool.name).sort();
+  if (names.join() !== [...profile.enabled].sort().join()) {
+    failures.push(`Expected enabled MCP tools [${profile.enabled}], got [${names}]`);
+  }
+  // Antigravity gets its eager list from the installer, checked against the manifest in hygiene.
   const antigravity = profile.host === "antigravity";
-  const registration = antigravity
-    ? JSON.parse(fs.readFileSync(path.join(ROOT, "plugin/mcp_config.template.json"), "utf8")).mcpServers.agyrs.tools
-    : null;
   if (antigravity && first.tools.some(tool => Object.keys(tool._meta ?? {}).some(key => key.startsWith("anthropic/")))) {
     failures.push("Antigravity tools/list contains unused anthropic metadata");
   }
   const marked = first.tools.filter(tool => antigravity
-    ? registration[tool.name]?.eager === true
+    ? profile.eager.includes(tool.name)
     : tool._meta?.["anthropic/alwaysLoad"] === true);
   const eagerTools = marked.map(tool => tool.name);
   const eagerBytes = marked.reduce((sum, tool) => sum + Buffer.byteLength(JSON.stringify(tool)), 0);

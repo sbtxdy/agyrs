@@ -1429,6 +1429,52 @@ async fn log_read_and_job_wait_apply_verify_compact_and_missing_compactor_warnin
         assert!(waited.get("stdout").is_none());
         assert!(waited.get("stderr").is_none());
         assert!(waited["read_hint"].as_str().is_some());
+
+        // A handed-off job can inherit on_fail. Explicit requests and the raw
+        // replay cursor must still select the caller's stream and representation.
+        job.set_default_verify_compact(crate::exec::VerifyCompact::OnFail);
+        for (overrides, field) in [
+            (json!({}), "verify_summary"),
+            (json!({"stderr_offset_bytes": 0}), "stderr"),
+            (json!({"wait_for_output": true}), "wait_reason"),
+            (json!({"options": {"context_lines": 0}}), "stderr"),
+            (json!({"options": {"verify_compact": "off"}}), "stderr"),
+            (json!({"options": {"digest": true}}), "digest"),
+        ] {
+            let mut req: ReadJobRequest = serde_json::from_value(overrides).unwrap();
+            req.job_id = Some(job.job_id.clone());
+            req.stream = Some(StreamSelection::Stderr);
+            let result = read_job_with_compactor(
+                &req,
+                &reg,
+                CancellationToken::new(),
+                None,
+                Some(COMPACT_SCREEN_BYTES),
+                Some(&ReadTestCompactor),
+            )
+            .await
+            .unwrap();
+            assert!(result[field].is_string(), "{field}: {result}");
+            assert_eq!(
+                result.get("verify_summary").is_some(),
+                field == "verify_summary"
+            );
+            if field == "stderr" {
+                assert!(result[field].as_str().unwrap().contains("ERROR_ROOT"));
+            } else if field == "wait_reason" {
+                // With no explicit offset the wait starts at EOF, even for a failed job.
+                assert_eq!(result[field], "exited");
+                assert_eq!(
+                    result["next_stderr_offset"],
+                    result["stderr_readable_bytes"]
+                );
+            } else {
+                let hint = parse_read_hint_json(result["read_hint"].as_str().unwrap());
+                assert_eq!(hint["stream"], "stderr");
+                assert_eq!(hint["stderr_offset_bytes"], 0);
+                assert!(hint.get("offset_bytes").is_none());
+            }
+        }
         reg.kill_all_jobs().await;
     }
 }

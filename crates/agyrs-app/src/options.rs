@@ -262,10 +262,10 @@ impl Options {
             {
                 options.schema_host = Some(HostKind::Codex);
             }
-            // Only schema previews use the plugin's full catalog. The normal registry
+            // Only schema previews use the Codex plugin defaults. The normal registry
             // selection still applies --profile, --read-only and explicit filters.
             if options.schema_host == Some(HostKind::Codex) && options.tools.is_none() {
-                options.tools = Some(Registry::all_tool_names().join(","));
+                options.tools = Some(Registry::codex_default_tools().join(","));
             }
         }
         if options.hot_reload_worker {

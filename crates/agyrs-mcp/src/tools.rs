@@ -466,18 +466,20 @@ fn build_checkpoint_definition(inline_max_bytes: usize) -> Value {
 pub static ANALYZE_ACTIONS: std::sync::LazyLock<Vec<&str>> =
     std::sync::LazyLock::new(|| agyrs_analyze::arguments::action_names().collect());
 
+const SOURCE_ENCODINGS: &str = "auto, utf-8, utf-16le, utf-16be, gb18030, gbk.";
+
 fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
     let slice_props = json!({
         "path": {"type": "string"},
-        "expected_rev": s_str("Require rev."),
-        "since_rev": s_str("Path-only diff."),
+        "expected_rev": s_str("12-hex rev."),
+        "since_rev": {"type":"string"},
         "error_cursor": {"type":"string"},
         "start_char": {"type":"integer","minimum":0},
         "start_line": {"type": "integer", "minimum": 1},
         "end_line": {"type": "integer", "minimum": 1},
         "line": {"type": "integer", "minimum": 1},
         "radius": {"type": "integer", "minimum": 0, "maximum": MAX_SLICE_RADIUS, "default": 8},
-        "symbol": s_str("Name, Parent::member or Parent.member."),
+        "symbol": s_str("Name, T::member or T.member."),
         "symbols": s_str_array(Some(1), 30, "Same file."),
         "kind": {"type":"string"},
         "context_lines": {"type": "integer", "minimum": 0, "maximum": MAX_SLICE_CONTEXT_LINES}
@@ -485,19 +487,19 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "read_slices",
         "title": "Read file slices",
-        "description": format!("Lines or symbols + rev; replay cursor.arguments ({inline_max_bytes}B)."),
+        "description": format!("Lines/symbols + rev ({inline_max_bytes}B). Replay cursor.arguments."),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object", "required": ["slices"], "additionalProperties": false,
             "properties": {
                 "cwd": {"type":"string"},
-                "encoding": s_str("auto, utf-8, utf-16le/be, gb18030, gbk."),
+                "encoding": s_str(SOURCE_ENCODINGS),
                 "session_id": {"type":"string"},
-                "since_rev": s_str("One file; resident function diff."),
+                "since_rev": s_str("Resident diff. One path, set once. No selectors/dedup/preview_lines."),
                 "dedup": s_bool("Skip unchanged session reads."),
                 "max_chars": {"type":"integer","minimum":agyrs_core::limits::MIN_SLICE_MAX_CHARS.min(inline_max_bytes),"maximum":inline_max_bytes},
-                "preview_lines": s_int(1, None, "Head of one path + omitted symbols."),
-                "skeleton_fallback": s_bool("Summarize oversized symbols."),
+                "preview_lines": s_int(1, None, "One plain path. Head + omissions."),
+                "skeleton_fallback": s_bool("Outline long symbols."),
                 "slices": {
                     "type": "array", "minItems": 1, "maxItems": 30,
                     "items": {
@@ -513,42 +515,43 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
 pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
     let (min_max_chars, default_search_max_chars) =
         compute_default_max_chars(inline_max_bytes, DEFAULT_SEARCH_MIN_MAX_CHARS);
+    let csharp = if TreeSitterAstAnalyzer::GRAMMAR_PROFILE == "full" {
+        "/cs"
+    } else {
+        ""
+    };
     let query_props = json!({
-        "type": s_enum(&["text", "regex", "glob", "git", "fuzzy", "symbol", "ast"], "fuzzy: paths; symbol: name, path and doc terms."),
-        "language": s_str(if TreeSitterAstAnalyzer::GRAMMAR_PROFILE == "full" {
-            "ast ($X, $_, $$$ARGS): rs/js/ts/tsx/py/go/c/cpp/cs/ps1/java/bash."
-        } else {
-            "ast ($X, $_, $$$ARGS): rs/js/ts/tsx/py/go/c/cpp/ps1/java/bash."
-        }),
-        "pattern": s_str("Pattern, terms, or read-only git args."),
-        "path": s_str("File or directory."),
-        "glob": s_str("Glob; !dir/ excludes."),
-        "kind": s_enum(&["file", "directory", "all"], "Glob; default file."),
-        "max_depth": s_int(MIN_MAX_DEPTH, Some(MAX_MAX_DEPTH), "Directory depth."),
-        "multiline": s_bool("Multiline regex."),
+        "type": s_enum(&["text", "regex", "glob", "git", "fuzzy", "symbol", "ast"], "fuzzy for paths, symbol for names/paths/docs."),
+        "language": s_str(format!("Required for ast only ($X, $_, $$$ARGS). rs/js/ts/tsx/py/go/c/cpp{csharp}/ps1/java/bash.")),
+        "pattern": s_str("Nonempty pattern, terms or read-only git args."),
+        "path": {"type":"string"},
+        "glob": s_str("Exclude with !dir/."),
+        "kind": s_enum(&["file", "directory", "all"], "Glob only. Default file."),
+        "max_depth": s_int(MIN_MAX_DEPTH, Some(MAX_MAX_DEPTH), "Omit for git."),
+        "multiline": s_bool("Text/regex."),
         "output_mode": s_enum(&["content", "files_with_matches", "count", "summary", "totals"], "Default content."),
-        "file_type": s_str("Language or extension."),
+        "file_type": s_str("Language/ext. Omit for kind=directory."),
         "sort_by": s_enum(&["path", "mtime"], "Default path."),
-        "case_sensitive": s_bool("Text/regex true; glob false."),
-        "context_lines": s_int(0, None, format!("Context lines (default 0, max {MAX_CONTEXT_LINES}).")),
+        "case_sensitive": s_bool("Text/regex true, glob false."),
+        "context_lines": s_int(0, None, format!("Default 0, max {MAX_CONTEXT_LINES}.")),
         "max_results": s_int(MIN_MAX_RESULTS, Some(MAX_MAX_RESULTS), format!("Default {DEFAULT_MAX_RESULTS}, fuzzy {DEFAULT_FUZZY_MAX_RESULTS}.")),
         "max_line_chars": s_int(MIN_MAX_LINE_CHARS, Some(MAX_MAX_LINE_CHARS), "Default 240."),
-        "include_ignored": s_bool("Include gitignored and hidden files."),
-        "with_stats": s_bool("Include line/size stats for glob."),
-        "encoding": s_str("Decoder: auto, utf-8, utf-16le, utf-16be, gb18030, or gbk."),
-        "word_boundary": s_bool("Match whole ASCII identifier words."),
-        "enclosing": s_bool("Annotate enclosing AST symbol."),
-        "definition_body": s_bool("Include definitions + rev if they fit; else use read_slices."),
-        "exclude_tests": s_bool("Skip conventional test files."),
-        "enclosing_role": s_enum(&["all", "def", "ref"], "AST role."),
-        "exclude_comments": s_bool("Skip matches in comments."),
-        "exclude_strings": s_bool("Skip matches in string literals.")
+        "include_ignored": s_bool("Gitignored and hidden files."),
+        "with_stats": s_bool("Glob line counts and sizes."),
+        "encoding": s_str(SOURCE_ENCODINGS),
+        "word_boundary": s_bool("ASCII identifier boundaries."),
+        "enclosing": s_bool("Text/regex AST labels. For totals omit or filter by enclosing_role=def/ref."),
+        "definition_body": s_bool("Text/regex content, def/all. Adds source + rev or use read_slices."),
+        "exclude_tests": s_bool("Skip test files."),
+        "enclosing_role": s_enum(&["all", "def", "ref"], "Text/regex AST role."),
+        "exclude_comments": {"type":"boolean"},
+        "exclude_strings": {"type":"boolean"}
     });
     json!({
         "name": "batch_search",
         "title": "Batch search",
         "description": format!(
-            "Run 1-20 parallel searches. Use queries[].output_mode and max_depth for wide scans. Default max_chars={default_search_max_chars}/{inline_max_bytes}B."
+            "Parallel queries ({inline_max_bytes}B). Use queries[].output_mode for text/regex/glob/ast. Limit depth with max_depth."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
@@ -556,8 +559,8 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
             "additionalProperties": false,
             "properties": {
                 "cwd": s_str("Workspace root."),
-                "result_offset": s_int(1, Some(MAX_MAX_RESULTS-1), "Cursor offset."),
-                "expected_rev": s_str("Search cursor revision."),
+                "result_offset": s_int(1, Some(MAX_MAX_RESULTS-1), "Pair with expected_rev."),
+                "expected_rev": s_str("Cursor rev. Restart on drift."),
                 "queries": {
                     "type": "array",
                     "minItems": 1,
@@ -569,7 +572,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
                         "required": ["type", "pattern"]
                     }
                 },
-                "max_chars": s_int(min_max_chars, Some(inline_max_bytes), format!("Output char budget (default {default_search_max_chars})."))
+                "max_chars": s_int(min_max_chars, Some(inline_max_bytes), format!("Default {default_search_max_chars}."))
             },
             "required": ["queries"]
         }
@@ -583,23 +586,23 @@ pub fn build_quick_outline_definition(inline_max_bytes: usize) -> Value {
         "name": "quick_outline",
         "title": "Quick AST outline",
         "description": format!(
-            "Extract AST outlines for files (>800L; max {MAX_OUTLINES}) and dirs (max {MAX_DIR_OUTLINE_FILES} files). Set view, kinds, filter or symbols[] (Parent.member/Parent::member), exported_only, and signatures (compact type fields); max_chars={default_outline_max_chars}/{inline_max_bytes}B."
+            "AST outlines by view/kinds ({inline_max_bytes}B). Match Parent.member/Parent::member. Use signatures for compact type fields."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "cwd": s_str("Workspace root (optional for abs paths)."),
-                "paths": s_str_array(Some(1), MAX_OUTLINES, format!("1-{MAX_OUTLINES} file or dir paths.")),
-                "view": s_enum(&["auto", "names", "standard"], "Layout: auto, names, or standard."),
-                "kinds": s_str("Comma-separated kinds. callable includes fn and method."),
-                "filter": s_str("Name, /regex/, or Parent::member filter."),
-                "symbols": s_str_array(Some(1), MAX_SYMBOLS_FILTER, format!("Up to {MAX_SYMBOLS_FILTER} exact symbol selectors.")),
-                "exported_only": s_bool("Include only exported symbols."),
-                "signatures": s_bool("Include docs, signatures, and type fields."),
-                "encoding": s_str("Decoder: auto, utf-8, utf-16le, utf-16be, gb18030, or gbk."),
-                "max_chars": s_int(min_max_chars, Some(inline_max_bytes), format!("Output char budget (default {default_outline_max_chars})."))
+                "cwd": s_str("Optional for absolute paths."),
+                "paths": s_str_array(Some(1), MAX_OUTLINES, format!("Files or dirs (max {MAX_DIR_OUTLINE_FILES} files).")),
+                "view": s_enum(&["auto", "names", "standard"], "Auto uses names for dirs."),
+                "kinds": s_str("CSV. callable includes fn and method."),
+                "filter": s_str("Substring, /regex/ or Parent::member."),
+                "symbols": s_str_array(Some(1), MAX_SYMBOLS_FILTER, "Exact names. Omit filter."),
+                "exported_only": {"type":"boolean"},
+                "signatures": s_bool("Adds docs, overrides view."),
+                "encoding": s_str(SOURCE_ENCODINGS),
+                "max_chars": s_int(min_max_chars, Some(inline_max_bytes), format!("Default {default_outline_max_chars}."))
             },
             "required": ["paths"]
         }

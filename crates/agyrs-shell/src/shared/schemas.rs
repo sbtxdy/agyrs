@@ -16,17 +16,19 @@ use crate::shared::tools::{
 use serde_json::{Map, Value, json};
 use std::sync::LazyLock;
 
-const DESC_MERGE_STDERR: &str = "Combine stderr into stdout.";
-const DESC_STRIP_ANSI: &str = "Strip ANSI escapes (default true).";
-const DESC_OUTPUT_ENC: &str = "Text decoding for both streams.";
-const DESC_TAIL_LINES: &str = "Return only the last N lines.";
-const DESC_FILTER_REGEX: &str = "RE2 regex line filter.";
-const DESC_CONTEXT_LINES: &str = "Context lines around matches.";
-const DESC_CASE_SENSITIVE: &str = "Case-sensitive matching (default true).";
+const DESC_MERGE_STDERR: &str = "Into stdout.";
+const DESC_STRIP_ANSI: &str = "Default true (configurable).";
+const DESC_OUTPUT_ENC: &str = "Both streams.";
+const DESC_TAIL_LINES: &str = "Last N lines.";
+const DESC_FILTER_REGEX: &str = "RE2 line filter.";
+const DESC_CONTEXT_LINES: &str = "Around matches.";
+const DESC_CASE_SENSITIVE: &str = "Default true.";
 const DESC_INCLUDE_CMD: &str = "Include the original command.";
-const DESC_STDIN_FULL: &str = "UTF-8 stdin written then closed (<=1 MiB).";
-const DESC_SHELL_FULL: &str = "Shell runtime: bash (default), pwsh, or python.";
-const DESC_CWD_FULL: &str = "Working directory (absolute path).";
+const DESC_LOGIN: &str = "Bash login (-lc).";
+const DESC_ARGS: &str = "Literal program args. [] if none.";
+const DESC_STDIN_FULL: &str = "UTF-8, <=1 MiB. Then closed.";
+const DESC_SHELL_FULL: &str = "bash (default).";
+const DESC_CWD_FULL: &str = "Absolute path.";
 
 struct Obj(Map<String, Value>);
 
@@ -118,7 +120,7 @@ impl Obj {
     }
 
     fn exec_target(self, timeout_desc: &str) -> Self {
-        self.nonempty("command", "Command text to execute.")
+        self.nonempty("command", "Shell command.")
             .enm("shell", &RUNTIME_NAMES, DESC_SHELL_FULL)
             .p(
                 "stdin",
@@ -126,7 +128,7 @@ impl Obj {
             )
             .str("cwd", DESC_CWD_FULL)
             .timeout(timeout_desc)
-            .bool("login", "Run bash as login shell (-lc).")
+            .bool("login", DESC_LOGIN)
     }
 
     fn finish(self, desc: Option<&str>, required: &[&str]) -> Value {
@@ -189,18 +191,18 @@ fn exec_options_schema() -> Value {
         .enm(
             "verify_compact",
             &["auto", "always", "off", "on_fail"],
-            "Auto summarizes large build logs with log_id. Use off for raw previews. Forced modes exclude filter_regex/tail_*.",
+            "Auto summarizes large builds with log_id. Use off for raw. Forced modes exclude filter_regex/tail_*.",
         )
         .bool(
             "digest",
-            "Data summary + log_id. Excludes forced verify_compact, filter_regex and tail_*.",
+            "Data summary + log_id. No forced verify_compact, filter_regex or tail_*.",
         )
         .enm(
             "encoding",
             &["auto", "utf-16le", "gb18030"],
             DESC_OUTPUT_ENC,
         )
-        .build_desc(&format!("Per-stream output preview limits (1-{OUTPUT_CAP_BYTES} B)."))
+        .build_desc("Per-stream preview limits.")
 }
 
 fn exec_options_schema_compact() -> Value {
@@ -208,7 +210,7 @@ fn exec_options_schema_compact() -> Value {
     if let Some(obj) = schema.as_object_mut() {
         obj.insert(
             "description".to_string(),
-            json!("Per-item option overrides (same fields as top-level options)."),
+            json!("Override top-level options."),
         );
         if let Some(props) = obj.get_mut("properties").and_then(Value::as_object_mut) {
             for val in props.values_mut() {
@@ -335,9 +337,8 @@ fn tool_entry(
 
 /// Build base MCP `tools/list` definitions for all shell tools (without `_meta`, applied per [`ToolFilter`]).
 fn build_base_tool_definitions() -> Vec<Value> {
-    let fg_timeout_desc = format!(
-        "Timeout in ms (default {DEFAULT_TIMEOUT_MS}); handoff keeps only explicit timeouts."
-    );
+    let fg_timeout_desc =
+        format!("Default {DEFAULT_TIMEOUT_MS} ms. Only explicit timeouts survive handoff.");
     let wait_ms_desc =
         format!("Max wait in ms (default {DEFAULT_JOB_WAIT_MS}); job continues on timeout.");
 
@@ -364,7 +365,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         .str_len("name", 1, 64, "Display label.")
         .nonempty("command", "Shell command.")
         .nonempty("program", "Local .exe/.cmd/.bat by absolute path or PATH. Omit shell/login at both levels.")
-        .p("args", json!({"type":"array", "items":{"type":"string"}, "description":"Literal argv for program, [] if none."}))
+        .p("args", json!({"type":"array", "items":{"type":"string"}, "description":DESC_ARGS}))
         .p(
             "stdin",
             json!({ "type": "string", "maxLength": MAX_STDIN_BYTES, "description": "Per-item UTF-8 stdin (closed after write)." }),
@@ -372,7 +373,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         .str("cwd", "Working directory override.")
         .enm("shell", &RUNTIME_NAMES, "Shell runtime override.")
         .timeout("Timeout in ms for this item.")
-        .bool("login", "Run bash as login shell (-lc).")
+        .bool("login", DESC_LOGIN)
         .p("options", exec_options_schema_compact())
         .p(
             "after",
@@ -414,15 +415,15 @@ fn build_base_tool_definitions() -> Vec<Value> {
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .exec_target(&fg_timeout_desc)
-                .nonempty("program", "Local .exe/.cmd/.bat by absolute path or PATH, including WinGet links. No shell/login or wrappers.")
+                .nonempty("program", "Local .exe/.cmd/.bat via absolute path or PATH (incl. WinGet). No shell/login, shells or wrappers.")
                 .bool("verify_record", "Record check on exit.")
-                .p("args", json!({"type":"array", "items":{"type":"string"}, "description":"Literal argv for program, [] if none."}))
+                .p("args", json!({"type":"array", "items":{"type":"string"}, "description":DESC_ARGS}))
                 .p("options", exec_options_schema())
                 .int(
                     "foreground_wait_ms",
                     0,
                     FOREGROUND_MS,
-                    "Max wait in ms before handing off as job_id.",
+                    "Wait before job_id handoff.",
                 )
                 .build(),
         ),
@@ -452,7 +453,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 .str("cwd", DESC_CWD_FULL)
                 .enm("shell", &RUNTIME_NAMES, DESC_SHELL_FULL)
                 .timeout(&fg_timeout_desc)
-                .bool("login", "Run bash as login shell (-lc).")
+                .bool("login", DESC_LOGIN)
                 .p("options", exec_options_schema())
                 .build(),
         ),
@@ -599,7 +600,7 @@ pub fn tool_definition_for(name: &str, filter: &ToolFilter) -> Option<Value> {
         props.as_object_mut()?.remove("foreground_wait_ms");
         props["timeout_ms"]["maximum"] = json!(FOREGROUND_MS);
         props["timeout_ms"]["description"] = json!(format!(
-            "Timeout in ms, synchronous call limit {FOREGROUND_MS} (default {DEFAULT_TIMEOUT_MS})."
+            "Runs synchronously for up to {FOREGROUND_MS} ms (default {DEFAULT_TIMEOUT_MS})."
         ));
         if name == "exec_batch" {
             let item = &mut props["commands"]["items"]["properties"];
@@ -616,10 +617,10 @@ pub fn tool_definition_for(name: &str, filter: &ToolFilter) -> Option<Value> {
             let props = &mut tool["inputSchema"]["properties"];
             let options = &mut props["options"]["properties"];
             options["verify_compact"]["description"] = json!(
-                "Build/test summary. Auto disabled without log access. Forced modes exclude filters/tails."
+                "Build/test summary. Auto disabled. Forced modes exclude filter_regex/tail_*."
             );
             options["digest"]["description"] =
-                json!("JSON/CSV/text summary (excludes verify_compact/filter_regex/tail_*).");
+                json!("Data summary. No forced verify_compact, filter_regex or tail_*.");
             if name == "exec_batch" {
                 props["omit_passing_output"]["description"] =
                     json!("Omit output on passing items.");
@@ -627,9 +628,8 @@ pub fn tool_definition_for(name: &str, filter: &ToolFilter) -> Option<Value> {
         }
         match name {
             "exec" if filter.is_enabled("job_wait") => {
-                tool["description"] = json!(
-                    "Run shell command or native program + args. Use job_wait after handoff."
-                );
+                tool["description"] =
+                    json!("Run command or program + args. Use job_wait after handoff.");
             }
             "job_wait" => tool["description"] = json!("Wait for exit, new output, or readiness."),
             _ => {}
@@ -650,39 +650,29 @@ pub fn tool_definition_by_name(name: &str) -> Option<Value> {
         .find(|tool| tool.get("name").and_then(Value::as_str) == Some(name))
         .cloned()
 }
-/// Reject v3 shell parameter names with actionable v4.0.0 migration hints before strict Serde parsing.
+
+/// Explain removed names only in argument objects, never in user-provided data.
 pub(crate) fn reject_v3_legacy_keys(val: &Value) -> Result<(), String> {
-    let check_obj = |obj: &Map<String, Value>| -> Result<(), String> {
-        if obj.contains_key("output_encoding") {
-            return Err(
-                "unknown field 'output_encoding' (removed in v4.0.0; did you mean 'encoding'?)"
-                    .to_string(),
-            );
-        }
-        if obj.contains_key("case_insensitive") {
-            return Err(
-                "unknown field 'case_insensitive' (removed in v4.0.0; did you mean 'case_sensitive'?)"
-                    .to_string(),
-            );
+    fn check(obj: &Value) -> Result<(), String> {
+        for (old, new) in [
+            ("output_encoding", "encoding"),
+            ("case_insensitive", "case_sensitive"),
+        ] {
+            if obj.get(old).is_some() {
+                return Err(format!(
+                    "unknown field '{old}' (removed in v4.0.0; did you mean '{new}'?)"
+                ));
+            }
         }
         Ok(())
-    };
-    if let Some(root) = val.as_object() {
-        check_obj(root)?;
-        for nested in ["options", "ready"] {
-            if let Some(obj) = root.get(nested).and_then(Value::as_object) {
-                check_obj(obj)?;
-            }
-        }
-        if let Some(commands) = root.get("commands").and_then(Value::as_array) {
-            for item in commands {
-                if let Some(obj) = item.as_object() {
-                    check_obj(obj)?;
-                    if let Some(opts) = obj.get("options").and_then(Value::as_object) {
-                        check_obj(opts)?;
-                    }
-                }
-            }
+    }
+    check(val)?;
+    check(&val["options"])?;
+    check(&val["ready"])?;
+    if let Some(commands) = val["commands"].as_array() {
+        for command in commands {
+            check(command)?;
+            check(&command["options"])?;
         }
     }
     Ok(())

@@ -12,7 +12,6 @@ mod repo_watch;
 mod sync;
 mod trigram;
 mod trigram_hash;
-mod usn;
 mod watcher_idle;
 
 pub use ast_cache::{

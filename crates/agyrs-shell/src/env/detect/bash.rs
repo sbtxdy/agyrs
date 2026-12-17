@@ -200,13 +200,7 @@ pub async fn detect_bash(
 
 impl EnvSnapshot {
     pub(super) fn bash_override(&self) -> Option<(&'static str, &str)> {
-        crate::shared::settings::BASH_SETTINGS
-            .into_iter()
-            .find_map(|name| {
-                self.get(name)
-                    .filter(|v| !v.trim().is_empty())
-                    .map(|value| (name, value))
-            })
+        agyrs_core::process::bash_override(|name| self.get(name))
     }
 }
 

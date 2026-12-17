@@ -98,21 +98,10 @@ pub(super) fn find_ansi_introducer(
     while pos < bytes.len() {
         let rel = memchr::memchr2(0x1B, 0xC2, &bytes[pos..])?;
         let idx = pos + rel;
-        let b = bytes[idx];
-        if b == 0x1B {
-            return Some((idx, idx + 1, AnsiMode::Escape));
+        if let Some((next, mode)) = introducer_at(bytes, idx) {
+            return Some((idx, next, mode));
         }
-        if let Some(&next) = bytes.get(idx + 1) {
-            if next == 0x9B {
-                return Some((idx, idx + 2, AnsiMode::Csi));
-            }
-            if next == 0x9D {
-                return Some((idx, idx + 2, AnsiMode::Osc));
-            }
-            pos = idx + 2;
-        } else {
-            return None;
-        }
+        pos = idx + 2;
     }
     None
 }
@@ -157,6 +146,15 @@ pub fn scan_ansi<F>(input: &str, state: &mut AnsiState, mut append: F)
 where
     F: FnMut(usize, usize),
 {
+    scan_ansi_spans::<false>(input, state, &mut append);
+}
+
+// The block path needs whole lines. Only OSC can hide a newline from the caller.
+fn scan_ansi_spans<const LINE_ALIGNED: bool>(
+    input: &str,
+    state: &mut AnsiState,
+    append: &mut impl FnMut(usize, usize),
+) -> bool {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut mode = state.mode;
@@ -177,7 +175,14 @@ where
                 }
             }
             AnsiMode::Osc | AnsiMode::OscEscape => {
+                let start = i;
                 (i, mode) = scan_osc(bytes, i, mode);
+                if LINE_ALIGNED
+                    && (mode != AnsiMode::Normal
+                        || memchr::memchr(b'\n', &bytes[start..i]).is_some())
+                {
+                    return false;
+                }
             }
             AnsiMode::Escape | AnsiMode::Csi => {
                 let is_esc = mode == AnsiMode::Escape;
@@ -207,6 +212,7 @@ where
     }
 
     state.mode = mode;
+    state.is_normal()
 }
 
 /// Strip ANSI sequences into a reusable destination buffer without allocating on steady state.
@@ -221,69 +227,10 @@ pub(crate) fn strip_ansi_into(input: &str, state: &mut AnsiState, out: &mut Stri
 /// `AnsiMode::Normal`, signaling the caller to fall back to the per-line scanner.
 pub(crate) fn strip_ansi_block_line_aligned(input: &str, out: &mut String) -> bool {
     out.clear();
-    if out.capacity() < input.len() {
-        out.reserve(input.len() - out.capacity());
-    }
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut mode = AnsiMode::Normal;
-    let mut i = 0usize;
-    let mut osc_start = 0usize;
-
-    while i < len {
-        match mode {
-            AnsiMode::Normal => {
-                if let Some((esc_idx, next_idx, next_mode)) = find_ansi_introducer(bytes, i) {
-                    if esc_idx > i {
-                        out.push_str(&input[i..esc_idx]);
-                    }
-                    if next_mode == AnsiMode::Osc {
-                        osc_start = next_idx;
-                    }
-                    mode = next_mode;
-                    i = next_idx;
-                } else {
-                    out.push_str(&input[i..len]);
-                    i = len;
-                }
-            }
-            AnsiMode::Osc | AnsiMode::OscEscape => {
-                (i, mode) = scan_osc(bytes, i, mode);
-                if mode != AnsiMode::Normal || memchr::memchr(b'\n', &bytes[osc_start..i]).is_some()
-                {
-                    return false;
-                }
-            }
-            AnsiMode::Escape | AnsiMode::Csi => {
-                let is_esc = mode == AnsiMode::Escape;
-                let b = bytes[i];
-                if is_esc && b == b'[' {
-                    mode = AnsiMode::Csi;
-                    i += 1;
-                } else if is_esc && b == b']' {
-                    osc_start = i + 1;
-                    mode = AnsiMode::Osc;
-                    i += 1;
-                } else if (is_esc && (b'0'..=b'~').contains(&b))
-                    || (!is_esc && (b'@'..=b'~').contains(&b))
-                {
-                    mode = AnsiMode::Normal;
-                    i += 1;
-                } else if (b' '..=b'?').contains(&b) {
-                    i += 1;
-                } else if let Some((next_idx, next_mode)) = introducer_at(bytes, i) {
-                    if next_mode == AnsiMode::Osc {
-                        osc_start = next_idx;
-                    }
-                    mode = next_mode;
-                    i = next_idx;
-                } else {
-                    mode = AnsiMode::Normal;
-                }
-            }
-        }
-    }
-    mode == AnsiMode::Normal
+    out.reserve(input.len());
+    scan_ansi_spans::<true>(input, &mut AnsiState::default(), &mut |s, e| {
+        out.push_str(&input[s..e]);
+    })
 }
 
 /// Strip ANSI sequences across chunks while preserving unclosed escape state in `state`.
@@ -411,6 +358,22 @@ mod tests {
     fn handles_malformed_sequences_without_swallowing_text() {
         assert_eq!(strip_ansi("\x1b[\nnext"), "\nnext");
         assert_eq!(strip_ansi("\x1b\x1b[31mred\x1b[0m"), "red");
+    }
+
+    #[test]
+    fn block_scan_requires_visible_newlines_and_complete_escapes() {
+        let mut out = String::new();
+        let block = "é\x1b[31m红\x1b[0m\n\x1b[\u{009D}title\u{009C}ok\x1b[\n";
+        assert!(strip_ansi_block_line_aligned(block, &mut out));
+        assert_eq!(out, "é红\nok\n");
+        for broken in [
+            "\x1b]a\nb\x07",
+            "\u{009D}a\nb\u{009C}",
+            "\x1b]a\x1b",
+            "\x1b[3",
+        ] {
+            assert!(!strip_ansi_block_line_aligned(broken, &mut out));
+        }
     }
 
     #[test]

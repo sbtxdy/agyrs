@@ -80,6 +80,46 @@ export function checkPublishedChangelog(text, baseline = latestPublishedHistory(
   }];
 }
 
+// Review thresholds, not release limits. Host byte budgets and permission tests stay mandatory.
+export function maintenanceWarnings(readmes, manifest, forwarded) {
+  const warnings = [];
+  for (const [file, text] of Object.entries(readmes)) {
+    const lines = countLines(text);
+    if (lines > 200) warnings.push(`${file}: ${lines} lines. Aim for 150–200 and link detailed references.`);
+  }
+  for (const [label, count, baseline] of [
+    ["MCP tools", manifest.allTools.length, 20],
+    ["Codex forwarded AGYRS_* settings", forwarded.filter(key => String(key).startsWith("AGYRS_")).length, 12],
+  ]) {
+    if (count > baseline) warnings.push(`${label}: ${count} (was ${baseline}). Review reuse and the stabilization rules in specs/NON_GOALS.md.`);
+  }
+  return warnings;
+}
+
+export function checkConfigReference(file, server, reference) {
+  const issues = [];
+  const seen = new Set();
+  if ((Object.hasOwn(server, "env_vars") && !Array.isArray(server.env_vars)) ||
+      (Object.hasOwn(server, "env") && (!server.env || typeof server.env !== "object" || Array.isArray(server.env)))) {
+    return [{ rule: "HOST_ENV_REFERENCE", location: file, fix: "Use an array for env_vars and an object for env." }];
+  }
+  // Migration notes mention retired variables. Only configuration table entries are active.
+  const table = reference.split(/\r?\n/).filter(line => line.trimStart().startsWith("|")).join("\n");
+  const forwarded = server.env_vars ?? [];
+  for (const key of [...forwarded, ...Object.keys(server.env ?? {})]) {
+    const valid = typeof key === "string" && /^[A-Z][A-Z0-9_]*$/.test(key);
+    if (!valid || seen.has(key) || !table.includes("`" + key + "`")) {
+      issues.push({
+        rule: "HOST_ENV_REFERENCE",
+        location: `${file} ${JSON.stringify(key)}: ${!valid ? "invalid name" : seen.has(key) ? "duplicate setting" : "undocumented setting"}`,
+        fix: "Assign each variable once per host (env or env_vars) and document it in a settings table in docs/configuration.md.",
+      });
+    }
+    seen.add(key);
+  }
+  return issues;
+}
+
 export function checkDocsAndManifests(rootCargo) {
   const changelog = path.join(ROOT, "CHANGELOG.md");
   addIssues(checkPublishedChangelog(fs.existsSync(changelog) ? readUtf8(changelog) : ""));

@@ -169,7 +169,7 @@ test('independent hosts reuse a V3 generation and reject changed sources and dam
   const shared = join(sandbox, 'agyrs-shared', 'index-cache')
   const start = (name, profile, flag = '1') => open(name, flag, name, {
     LOCALAPPDATA: sandbox, AGYRS_HOST_PROFILE: profile, AGYRS_INDEX_SHARED: '1',
-    AGYRS_NATIVE_WATCH: '1', AGYRS_NATIVE_SCAN: '1',
+    AGYRS_NATIVE_WATCH: '1',
   })
   const writer = await start('writer', 'antigravity')
   assert.match(await search(writer, pattern, false), /module_0\.rs/)

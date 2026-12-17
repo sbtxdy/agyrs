@@ -32,6 +32,13 @@ function checkSyncTools(ssot, binary) {
     }
     $scrubOn = Get-ProbeEnvironment $true
     $scrubOff = Get-ProbeEnvironment $false
+    # Inspect the actual registration, without Read-ToolSelection's fallback defaults.
+    function Get-RenderedEager($doc) {
+      $doc.mcpServers.agyrs.tools.PSObject.Properties | Where-Object { $_.Value.eager -eq $true } | ForEach-Object Name
+    }
+    $SkipShell = $true
+    $codeTemplate = Get-Content -LiteralPath $SourceMcpTemplate -Raw -Encoding UTF8 | ConvertFrom-Json
+    $codeConfig = Render-McpConfigJson -Template $codeTemplate | ConvertFrom-Json
     $legacy = [pscustomobject]@{ args = @('--ipc'); env = [pscustomobject]@{
       AGYRS_SHELL_SCRUB_ENV = '0'; AGYRS_MAX_INLINE_BYTES = '16384'
     } }
@@ -54,6 +61,8 @@ function checkSyncTools(ssot, binary) {
       readOnly = $filtered.Enabled
       enabled = $candidateSelection.Enabled
       eager = $candidateSelection.Eager
+      rendered = @(Get-RenderedEager $configDoc)
+      renderedCode = @(Get-RenderedEager $codeConfig)
       preview = $scrubOff.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES
       requireCwd = $scrubOff.AGYRS_SHELL_REQUIRE_CWD
       scrubOn = $scrubOn.AGYRS_SHELL_SCRUB_ENV
@@ -78,6 +87,8 @@ function checkSyncTools(ssot, binary) {
     ["readOnly", ssot.allTools.filter(name => !ssot.readOnlyDeniedTools.includes(name)), "SYNC_READ_ONLY_DRIFT"],
     ["enabled", ssot.profiles.all, "SYNC_TOOL_DRIFT"],
     ["eager", ssot.defaultEager, "SYNC_EAGER_DRIFT"],
+    ["rendered", ssot.defaultEager, "SYNC_EAGER_DRIFT"],
+    ["renderedCode", ssot.codeEager, "SYNC_EAGER_DRIFT"],
   ]) {
     assertExactStringSet(rule, "scripts/sync-plugin.ps1 " + key, selected[key], expected,
       "Derive installer defaults and permissions from the candidate's schema --manifest.");
@@ -101,7 +112,7 @@ function checkSyncTools(ssot, binary) {
   ], "Report the current Antigravity byte limit for preserved legacy configurations.");
 }
 
-export function checkReachableExitsAndProvenance(ssot, binary) {
+export function checkReachableExitsAndProvenance(ssot, binary, agyrsSrv) {
   // 5a. Provenance-providing crates must emit compile-time build metadata, and agyrs-app must embed
   //     the Windows longPathAware application manifest via build.rs.
   const requiredBuildEnvs = [
@@ -175,12 +186,7 @@ export function checkReachableExitsAndProvenance(ssot, binary) {
   }
 
   // 5c. Check the installer's actual catalogs, eager routing and limits against the Rust registry.
-  const expectedUnifiedTools = ssot.profiles.all;
-  const expectedUnifiedEager = ssot.defaultEager;
-  const winTplPath = path.join(ROOT, "plugin", "mcp_config.template.json");
-  if (fs.existsSync(winTplPath)) {
-    const tpl = JSON.parse(readUtf8(winTplPath));
-    const agyrsSrv = tpl?.mcpServers?.agyrs ?? {};
+  if (agyrsSrv) {
     const env = agyrsSrv.env ?? {};
     for (const [rule, key, expectedVal, label] of [
       ["TEMPLATE_LIMIT_DRIFT", "AGYRS_MAX_INLINE_BYTES", ssot.pluginInlineBytes !== null ? String(ssot.pluginInlineBytes) : null, "SSOT"],
@@ -196,28 +202,10 @@ export function checkReachableExitsAndProvenance(ssot, binary) {
         );
       }
     }
-    const tplTools = Object.keys(agyrsSrv.tools ?? {});
-    const unifiedSet = new Set(expectedUnifiedTools);
-    for (const name of tplTools) {
-      if (!unifiedSet.has(name)) {
-        addError(
-          "TEMPLATE_UNKNOWN_TOOL",
-          `plugin/mcp_config.template.json lists unknown tool \`${name}\` in tools`,
-          "Keep plugin/mcp_config.template.json tools keys within default enabled Rust TOOL_SPECS + DEFAULT_UNIFIED_SHELL_TOOLS."
-        );
-      }
+    if (Object.hasOwn(agyrsSrv, "tools")) {
+      addError("TEMPLATE_EAGER_DRIFT", "plugin/mcp_config.template.json duplicates tool settings",
+        "Let sync-plugin.ps1 render the host's tools from schema --manifest.");
     }
-    const tplEager = Object.entries(agyrsSrv.tools ?? {})
-      .filter(([, cfg]) => cfg?.eager === true)
-      .map(([name]) => name);
-    assertExactStringSet(
-      "TEMPLATE_EAGER_DRIFT",
-      "plugin/mcp_config.template.json eager tools disagree with Rust SSOT",
-      tplEager,
-      expectedUnifiedEager,
-      "Align plugin/mcp_config.template.json tools.*.eager with crates/agyrs-app/src/registry.rs."
-    );
+    checkSyncTools(ssot, binary);
   }
-
-  checkSyncTools(ssot, binary);
 }

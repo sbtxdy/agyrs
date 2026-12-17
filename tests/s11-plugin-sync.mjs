@@ -705,8 +705,11 @@ export async function s11PluginPackagingAndSync({
     assert.equal(codexServer.env.AGYRS_OUTPUT_PROFILE, "adaptive");
     for (const key of ["AGYRS_MAX_INLINE_BYTES", "AGYRS_OUTPUT_DEDUP", "AGYRS_READ_EXPAND",
       "AGYRS_HOT_RELOAD", "CODEX_HOME", "AGYRS_WORKSPACE_BROKER", "AGYRS_LSP_DISABLE",
-      "AGYRS_INDEX_SHARED", "AGYRS_INDEX_USN", "AGYRS_NATIVE_SCAN", "AGYRS_NATIVE_WATCH"]) {
+      "AGYRS_INDEX_SHARED", "AGYRS_NATIVE_WATCH"]) {
       assert.ok(codexServer.env_vars.includes(key), key);
+    }
+    for (const retired of ["AGYRS_INDEX_USN", "AGYRS_NATIVE_SCAN"]) {
+      assert.ok(!codexServer.env_vars.includes(retired), retired);
     }
     assert.equal(codexServer.env.AGYRS_SHELL_SCRUB_ENV, "1");
     assert.equal("AGYRS_SHELL_REDACT_OUTPUT" in codexServer.env, false);

@@ -147,106 +147,52 @@ pub(super) fn detect_binary_fragment(
         });
     }
 
-    let mut nul_count = 0usize;
-    let mut has_consecutive_nul = false;
-    let mut prev_nul = false;
-    let mut control_count = 0usize;
-    for &b in sample {
-        if b == 0x00 {
-            nul_count += 1;
-            if prev_nul {
-                has_consecutive_nul = true;
-            }
-            prev_nul = true;
-        } else {
-            prev_nul = false;
-            if is_suspicious_control_byte(b) {
-                control_count += 1;
-            }
+    detect_binary_sample(sample, || match encoding {
+        StreamEncoding::Auto => {
+            is_valid_utf8_prefix(sample, truncated_sample) || is_valid_gb18030_prefix(sample)
         }
-    }
-
-    let dense_controls = control_count >= MIN_BINARY_CONTROL_BYTES
-        && control_count.saturating_mul(100)
-            >= sample.len().saturating_mul(MIN_BINARY_CONTROL_PERCENT);
-    if has_consecutive_nul || dense_controls || (nul_count > 0 && control_count > 0) {
-        return Some(BinaryStreamReport {
-            nul_count,
-            control_count,
-        });
-    }
-
-    if nul_count > 0 {
-        let valid_text = match encoding {
-            StreamEncoding::Auto => {
-                is_valid_utf8_prefix(sample, truncated_sample) || is_valid_gb18030_prefix(sample)
-            }
-            StreamEncoding::Gb18030 => is_valid_gb18030_prefix(sample),
-            StreamEncoding::Utf16Le | StreamEncoding::Utf16Be => unreachable!(),
-        };
-        if !valid_text {
-            return Some(BinaryStreamReport {
-                nul_count,
-                control_count,
-            });
-        }
-    }
-
-    None
+        StreamEncoding::Gb18030 => is_valid_gb18030_prefix(sample),
+        StreamEncoding::Utf16Le | StreamEncoding::Utf16Be => unreachable!(),
+    })
 }
 
 /// Inspects an already-decoded preview/window string (bounded to 16 KiB) to catch binary/NUL
 /// pollution appearing after an initial clean text prefix.
 pub fn detect_binary_decoded_text(text: &str) -> Option<BinaryStreamReport> {
-    if text.is_empty() {
-        return None;
-    }
-    let mut end = text.len().min(TEXT_BINARY_PROBE_BYTES);
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    let sample = &text[..end];
-    if sample.is_empty() {
-        return None;
-    }
+    let sample = &text[..text.floor_char_boundary(TEXT_BINARY_PROBE_BYTES)];
+    detect_binary_sample(sample.as_bytes(), || !sample.contains('\u{FFFD}'))
+}
 
+// NUL and suspicious controls are ASCII, so the same byte counts work on UTF-8
+// previews. Check the encoding only for otherwise plausible NUL-delimited text.
+fn detect_binary_sample(
+    sample: &[u8],
+    valid_text: impl FnOnce() -> bool,
+) -> Option<BinaryStreamReport> {
     let mut nul_count = 0usize;
     let mut has_consecutive_nul = false;
     let mut prev_nul = false;
-    let mut replacement_count = 0usize;
     let mut control_count = 0usize;
-
-    for ch in sample.chars() {
-        if ch == '\0' {
+    for &b in sample {
+        if b == 0 {
             nul_count += 1;
-            if prev_nul {
-                has_consecutive_nul = true;
-            }
-            prev_nul = true;
-        } else {
-            prev_nul = false;
-            if ch == '\u{FFFD}' {
-                replacement_count += 1;
-            } else if ch.is_ascii() && is_suspicious_control_byte(ch as u8) {
-                control_count += 1;
-            }
+            has_consecutive_nul |= prev_nul;
+        } else if is_suspicious_control_byte(b) {
+            control_count += 1;
         }
+        prev_nul = b == 0;
     }
 
     let dense_controls = control_count >= MIN_BINARY_CONTROL_BYTES
         && control_count.saturating_mul(100)
             >= sample.len().saturating_mul(MIN_BINARY_CONTROL_PERCENT);
-    if has_consecutive_nul
+    let binary = has_consecutive_nul
         || dense_controls
-        || (nul_count > 0 && (replacement_count > 0 || control_count > 0))
-    {
-        Some(BinaryStreamReport {
-            nul_count,
-            control_count,
-        })
-    } else {
-        None
-    }
+        || (nul_count > 0 && (control_count > 0 || !valid_text()));
+    binary.then_some(BinaryStreamReport {
+        nul_count,
+        control_count,
+    })
 }
 
 /// Formats a compact single-line placeholder describing an omitted binary output stream.
@@ -332,6 +278,18 @@ mod tests {
         assert!(detect_binary_decoded_text("中文测试\r\n'\"$x\0END").is_none());
         assert!(detect_binary_decoded_text("prefix\u{FFFD}\0binary").is_some());
         assert!(detect_binary_decoded_text("zero\0\0pad").is_some());
+    }
+
+    #[test]
+    fn binary_probe_counts_bytes_and_scopes_replacement_checks_to_decoded_nul_text() {
+        let sample = format!("{}{}", "\x01".repeat(16), "é".repeat(32));
+        let report = detect_binary_decoded_text(&sample).unwrap();
+        assert_eq!(report.control_count, 16);
+        assert!(detect_binary_decoded_text(&format!("{sample}a")).is_none());
+        assert!(detect_binary_decoded_text("text\u{FFFD}").is_none());
+        assert!(detect_binary_stream("text\0\u{FFFD}".as_bytes(), StreamEncoding::Auto).is_none());
+        let cut = format!("\0{}\u{FFFD}", "a".repeat(TEXT_BINARY_PROBE_BYTES - 2));
+        assert!(detect_binary_decoded_text(&cut).is_none());
     }
 
     #[test]

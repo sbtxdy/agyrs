@@ -11,6 +11,7 @@ import {
   ROOT,
   errors,
   clearSourceCaches,
+  addError,
   addIssues,
   readUtf8,
   getRsFile,
@@ -21,6 +22,8 @@ import {
 import { parseWorkspaceMembers, checkCratesAndRustHygiene } from "./hygiene/rust.mjs";
 import {
   checkDocsAndManifests,
+  checkConfigReference,
+  maintenanceWarnings,
   checkMarkdownLinksAndSpecs,
   checkDocDriftAndOrphans,
   checkRetiredUiPreviewWording,
@@ -86,13 +89,32 @@ async function runCli() {
   const binary = resolveToolManifestBinary(parseAgyrsBinaryArg(process.argv.slice(2)));
   const rustSsot = loadToolManifest(binary);
   checkDocsAndManifests(rootCargo);
+  const configFile = path.join(ROOT, "docs", "configuration.md");
+  const reference = fs.existsSync(configFile) ? readUtf8(configFile) : null;
+  if (!reference) addError("HOST_ENV_REFERENCE", "docs/configuration.md is missing or empty", "Restore the host variable reference.");
+  function readServer(file) {
+    try {
+      const server = JSON.parse(readUtf8(path.join(ROOT, file)))?.mcpServers?.agyrs;
+      if (!server || typeof server !== "object" || Array.isArray(server)) throw new Error("missing agyrs server");
+      if (reference) addIssues(checkConfigReference(file, server, reference));
+      return server;
+    } catch (error) {
+      addError("HOST_MCP_TEMPLATE", file + ": " + error.message, "Provide a valid mcpServers.agyrs object.");
+      return null;
+    }
+  }
+  const codexServer = readServer("codex/mcp.json");
+  const agyServer = readServer("plugin/mcp_config.template.json");
+  const readmes = Object.fromEntries(["README.md", "README.zh-CN.md"].map(file => [file, readUtf8(path.join(ROOT, file))]));
+  const forwarded = Array.isArray(codexServer?.env_vars) ? codexServer.env_vars : [];
+  for (const warning of maintenanceWarnings(readmes, rustSsot, forwarded)) console.log("[maintenance] " + warning);
   checkMarkdownLinksAndSpecs(managedDocFiles);
   checkCratesAndRustHygiene(members, rootCargo);
   checkWindowsScripts();
   checkTestSandboxIsolation();
   await checkJsSyntax();
   checkUtf8NoBomAndLf();
-  checkReachableExitsAndProvenance(rustSsot, binary);
+  checkReachableExitsAndProvenance(rustSsot, binary, agyServer);
   const envFlagsSrc = getRsFile(path.join(ROOT, "crates", "agyrs-core", "src", "env_flags.rs")).raw;
   const boolProdSources = [];
   for (const crateName of members.map((m) => path.basename(m))) {
@@ -155,7 +177,7 @@ async function runCli() {
       {
         pluginJson: readUtf8(path.join(ROOT, "codex", "plugin.json")),
         marketplaceJson: readUtf8(path.join(ROOT, "codex", "marketplace.json")),
-        mcpJson: readUtf8(path.join(ROOT, "codex", "mcp.json")),
+        mcpServer: codexServer,
         hooksJson: readUtf8(path.join(ROOT, "codex", "hooks.json")),
       },
       budgetProfiles(rustSsot),

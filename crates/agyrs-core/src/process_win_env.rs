@@ -163,16 +163,25 @@ fn push_install_root_candidates(root: &Path, out: &mut Vec<PathBuf>) {
     out.push(root.join("bin").join("bash.exe"));
 }
 
+/// Shared precedence for process discovery, shell diagnostics and the detection cache.
+pub const BASH_SETTINGS: [&str; 2] = ["AGYRS_BASH", "AGYRS_SHELL_BASH"];
+
+/// Ignore blank overrides, but preserve the selected variable name and original path.
+pub fn bash_override<T: AsRef<str>>(get: impl Fn(&str) -> Option<T>) -> Option<(&'static str, T)> {
+    BASH_SETTINGS.into_iter().find_map(|name| {
+        get(name)
+            .filter(|value| !value.as_ref().trim().is_empty())
+            .map(|value| (name, value))
+    })
+}
+
 fn find_windows_git_bash_in<G, F>(get_env: G, path_dirs: &[PathBuf], is_file: F) -> Option<PathBuf>
 where
     G: Fn(&str) -> Option<String>,
     F: Fn(&Path) -> bool,
 {
-    // 1. The canonical Bash setting takes precedence; a blank value falls back to the legacy alias.
-    let configured = ["AGYRS_BASH", "AGYRS_SHELL_BASH"]
-        .into_iter()
-        .find_map(|name| get_env(name).filter(|value| !value.trim().is_empty()));
-    if let Some(raw_env) = configured {
+    // 1. Explicit Git Bash override.
+    if let Some((_, raw_env)) = bash_override(&get_env) {
         let cleaned = clean_env_override_path(&raw_env);
         if !cleaned.is_empty() {
             let candidate = PathBuf::from(&cleaned);

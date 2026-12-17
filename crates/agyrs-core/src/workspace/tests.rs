@@ -17,6 +17,86 @@ fn make_local_test_dir(tag: &str) -> PathBuf {
 mod watcher;
 
 #[test]
+fn catalog_respects_nested_ignores_negation_and_directory_stamps() {
+    let root = make_local_test_dir("catalog-rules");
+    for dir in [
+        ".git/info",
+        "vendor",
+        "target",
+        "src/内层",
+        "src/obj",
+        "empty",
+    ] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for (file, body) in [
+        (".git/info/exclude", "private.rs\n"),
+        (".gitignore", "*.tmp\n"),
+        (".ignore", "!vendor/\n!.allowed\n"),
+        (".antigravityignore", "secret.rs\n"),
+        ("src/.gitignore", "skip.txt\n!save.tmp\n"),
+        (".allowed", "kept"),
+        (".hidden", "hidden"),
+        ("src/内层/ok.txt", "内容"),
+        ("src/skip.txt", "ignored"),
+        ("src/save.tmp", "kept"),
+        ("vendor/license", "kept"),
+        ("target/no", "ignored"),
+        ("src/obj/log", "ignored"),
+        ("private.rs", "ignored"),
+        ("src/secret.rs", "ignored"),
+    ] {
+        fs::write(root.join(file), body).unwrap();
+    }
+    let overrides = Arc::new(crate::ignore_rules::RootIgnore::directory_overrides(&root));
+    let catalog = catalog::walk_workspace_catalog(&root, true, overrides, 4);
+    let files: std::collections::BTreeSet<_> =
+        catalog.files.iter().map(|f| f.rel_posix.as_str()).collect();
+    assert_eq!(
+        files,
+        [
+            ".allowed",
+            "src/内层/ok.txt",
+            "src/save.tmp",
+            "vendor/license"
+        ]
+        .into()
+    );
+    assert!(!catalog.truncated);
+    assert!(catalog.dirs.iter().any(|d| d.rel_posix == "empty"));
+    for dir in catalog.dirs {
+        assert_eq!(Some(dir.mtime_ns), catalog::directory_mtime(&dir.abs_path));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn truncated_catalog_keeps_directory_stamps_but_cannot_serve_fast_paths() {
+    let root = make_local_test_dir("catalog-limit");
+    for sub in ["first", "second"] {
+        let dir = root.join(sub);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("item.rs"), "").unwrap();
+    }
+    let overrides = Arc::new(crate::ignore_rules::RootIgnore::directory_overrides(&root));
+    let catalog = catalog::walk_workspace_catalog(&root, false, overrides, 1);
+    assert!(catalog.truncated);
+    assert_eq!(catalog.files.len(), 1);
+    assert!(!catalog.dirs.is_empty());
+    for dir in catalog.dirs {
+        assert_eq!(Some(dir.mtime_ns), catalog::directory_mtime(&dir.abs_path));
+    }
+    let repo = WorkspaceEngine::new_default().get_or_create_repo(&root);
+    let mut state = repo.state.write();
+    state.initialized = true;
+    assert!(state.has_healthy_catalog());
+    state.catalog_truncated = catalog.truncated;
+    assert!(!state.has_healthy_catalog());
+    drop(state);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn snapshot_read_requires_a_complete_regular_file_within_root_and_budget() {
     let root = canonicalize_best_effort(&make_local_test_dir("snapshot"));
     let sub = root.join("src");

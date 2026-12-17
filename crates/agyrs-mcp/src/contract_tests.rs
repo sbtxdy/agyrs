@@ -1503,7 +1503,7 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         "plugin logo asset missing: plugin/{logo_rel}"
     );
 
-    // 2. plugin/mcp_config.template.json stays aligned with TOOL_SPECS and inline byte budget.
+    // 2. The installer renders eager tools from the manifest. Keep the template host-specific.
     let (win_mcp_tpl_raw, _) = read_utf8_no_bom("plugin/mcp_config.template.json");
     let win_mcp_tpl: Value =
         serde_json::from_str(&win_mcp_tpl_raw).expect("plugin/mcp_config.template.json valid JSON");
@@ -1515,7 +1515,8 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
     assert!(
         !win_args
             .iter()
-            .any(|v| matches!(v.as_str(), Some("--tools" | "--eager-tools"))),
+            .filter_map(Value::as_str)
+            .any(|v| matches!(v.split('=').next(), Some("--tools" | "--eager-tools"))),
         "plugin/mcp_config.template.json should rely on binary defaults instead of pinning static --tools/--eager-tools lists"
     );
     assert!(
@@ -1544,48 +1545,9 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
         );
     }
 
-    let spec_names: BTreeSet<&str> = TOOL_SPECS.iter().map(|s| s.name).collect();
-    let tpl_tools = win_srv["tools"]
-        .as_object()
-        .expect("mcp_config.template.json tools map");
-    let code_eager_tools: BTreeSet<&str> = tpl_tools
-        .iter()
-        .filter_map(|(name, cfg)| {
-            if spec_names.contains(name.as_str()) {
-                cfg["eager"].as_bool().filter(|&e| e).map(|_| name.as_str())
-            } else {
-                None
-            }
-        })
-        .collect();
-    let expected_code_eager: BTreeSet<&str> = [
-        "apply_edits",
-        "batch_search",
-        "quick_outline",
-        "read_slices",
-    ]
-    .into_iter()
-    .collect();
-    assert_eq!(
-        code_eager_tools, expected_code_eager,
-        "plugin/mcp_config.template.json eager code tool set drifted"
-    );
-    let all_eager_tools: BTreeSet<&str> = tpl_tools
-        .iter()
-        .filter_map(|(name, cfg)| cfg["eager"].as_bool().filter(|&e| e).map(|_| name.as_str()))
-        .collect();
-    let expected_all_eager: BTreeSet<&str> = [
-        "apply_edits",
-        "batch_search",
-        "exec",
-        "quick_outline",
-        "read_slices",
-    ]
-    .into_iter()
-    .collect();
-    assert_eq!(
-        all_eager_tools, expected_all_eager,
-        "plugin/mcp_config.template.json total eager tool set drifted"
+    assert!(
+        win_srv.get("tools").is_none(),
+        "the Antigravity template must not duplicate the compiled eager tool list"
     );
 
     let max_inline_env = win_srv["env"]["AGYRS_MAX_INLINE_BYTES"]

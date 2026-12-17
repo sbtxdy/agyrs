@@ -25,23 +25,7 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 
 const EXPECTED_SKILL_DIRS = ["agyrs-code-intel", "agyrs-edit-shell"];
 const RETIRED_SKILL_DIRS = ["agyrs-recon", "agyrs-atomic-refactor", "agyrs-cli", "agyrs-shell"];
-const DEFAULT_UNIFIED_TOOLS = [
-  "analyze",
-  "apply_edits",
-  "batch_search",
-  "changes",
-  "checkpoint",
-  "code_actions",
-  "exec",
-  "exec_batch",
-  "inspect",
-  "log_read",
-  "quick_outline",
-  "read_slices",
-  "rename_symbol",
-  "trace",
-  "verify_delta",
-];
+// Keep this offline check independent of the installed binary's self-reported manifest.
 const DEFAULT_CODE_TOOLS = [
   "analyze",
   "apply_edits",
@@ -55,6 +39,7 @@ const DEFAULT_CODE_TOOLS = [
   "rename_symbol",
   "trace",
 ];
+const DEFAULT_UNIFIED_TOOLS = [...DEFAULT_CODE_TOOLS, "verify_delta", "exec", "exec_batch", "log_read"].sort(ordinalCompare);
 const LIFECYCLE_HOOKS = [
   ["agyrs-snapshot", "SessionStart", "session-start"],
   ["agyrs-guard", "PreToolUse", "hook-pre-tool", "edit_file|write_file"],

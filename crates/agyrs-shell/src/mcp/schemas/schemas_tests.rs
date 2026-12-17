@@ -759,6 +759,15 @@ fn v4_rejects_v3_legacy_keys_loudly_and_defaults_case_sensitive_to_true() {
     .unwrap_err();
     assert!(err_enc.contains("did you mean 'encoding'?"), "{err_enc}");
 
+    let batch_err = parse_exec_batch_args(json!({
+        "commands": [
+            { "command": "echo case_insensitive" },
+            { "command": "echo hi", "options": { "output_encoding": null } }
+        ]
+    }))
+    .unwrap_err();
+    assert_eq!(batch_err, err_enc);
+
     let err_ci_opt = parse_log_read_args(json!({
         "log_id": "log-1",
         "options": { "case_insensitive": true }

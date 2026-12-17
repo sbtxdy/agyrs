@@ -1,12 +1,10 @@
 //! Workspace walks and bounded file reads for snapshots and the trigram index.
 
-mod native;
-
 use super::FileChangeStamp;
 use super::ast_cache::FileFingerprint;
 use super::repo::{
-    IndexedDecodeKind, IndexedDir, MAX_INDEXED_FILE_BYTES, MAX_INDEXED_FILES, cmp_dfs_posix,
-    is_agy_transient_file, symlink_key,
+    IndexedDecodeKind, IndexedDir, MAX_INDEXED_FILE_BYTES, cmp_dfs_posix, is_agy_transient_file,
+    symlink_key,
 };
 use super::repo_watch::prunes_directory;
 use super::trigram::extract_unique_trigrams;
@@ -299,16 +297,8 @@ pub(super) fn walk_workspace_catalog(
     root: &Path,
     in_git_repo: bool,
     overrides: Arc<RootIgnore>,
+    max_files: usize,
 ) -> WalkedCatalog {
-    if crate::env_flags::env_var_is_truthy("AGYRS_NATIVE_SCAN")
-        && let Some(catalog) = native::walk(root, in_git_repo, &overrides)
-    {
-        return catalog;
-    }
-    walk_with_ignore(root, in_git_repo, overrides)
-}
-
-fn walk_with_ignore(root: &Path, in_git_repo: bool, overrides: Arc<RootIgnore>) -> WalkedCatalog {
     let builder =
         repo_walk_with_overrides(root, MAX_WALK_DEPTH, in_git_repo, Arc::clone(&overrides));
 
@@ -413,7 +403,7 @@ fn walk_with_ignore(root: &Path, in_git_repo: bool, overrides: Arc<RootIgnore>) 
             }
 
             let cur = cnt.fetch_add(1, Ordering::Relaxed) + 1;
-            if cur as usize > MAX_INDEXED_FILES {
+            if cur as usize > max_files {
                 trunc.store(true, Ordering::Relaxed);
                 return WalkState::Quit;
             }

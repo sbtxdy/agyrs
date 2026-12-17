@@ -18,10 +18,8 @@ const DEFAULT_MAX_MATCHES: usize = 100;
 
 pub(super) fn continuation(req: &ReadJobRequest, target: &ReadTarget, body: &ReadBody) -> Value {
     let payload = &body.payload;
-    let handle = match target {
-        ReadTarget::Log(log) => ReadHintHandle::LogId(log.log_id.clone()),
-        ReadTarget::Job(job) => ReadHintHandle::JobId(job.job_id.clone()),
-        ReadTarget::Missing => return agyrs_core::continuation::end(false),
+    let Some(handle) = target.read_hint_handle() else {
+        return agyrs_core::continuation::end(false);
     };
     let running = payload["still_running"] == true || payload["status"] == "running";
     let mut remaining = 0_u64;
@@ -249,12 +247,10 @@ struct SnapshotFitCtx<'a> {
 
 fn is_forward_default_filter(req: &ReadJobRequest, diagnostic_tail: bool) -> bool {
     !diagnostic_tail
-        && !req.wait_for_output
+        && !req.is_paging()
         && req.options.filter_regex.is_some()
         && req.options.tail_lines.is_none()
         && req.options.tail_bytes.is_none()
-        && req.offset_bytes.is_none()
-        && req.stderr_offset_bytes.is_none()
 }
 
 fn forward_filter_next_offset(map: &Map<String, Value>, stream: &str) -> Option<u64> {
@@ -336,10 +332,8 @@ pub(super) fn attach_job_read_hint(
 ) {
     let clipped = &body.resume;
     let result = &mut body.payload;
-    let handle = match target {
-        ReadTarget::Job(job) => ReadHintHandle::JobId(job.job_id.clone()),
-        ReadTarget::Log(log) => ReadHintHandle::LogId(log.log_id.clone()),
-        ReadTarget::Missing => return,
+    let Some(handle) = target.read_hint_handle() else {
+        return;
     };
     let strip_ansi = body.render_opts.strip_ansi;
     let emit_hint = |result: &mut Value, streams, offsets, page_bytes, visible_offsets| {
@@ -420,21 +414,9 @@ pub(super) fn attach_job_read_hint(
         return;
     };
 
-    let diagnostic_tail = req.ready.is_some()
-        && req.include_output.is_none()
-        && req.offset_bytes.is_none()
-        && req.stderr_offset_bytes.is_none()
-        && result
-            .get("wait_reason")
-            .and_then(Value::as_str)
-            .is_some_and(|r| {
-                matches!(
-                    r,
-                    "exited" | "aborted_on_text" | "aborted_on_error" | "timeout" | "log_truncated"
-                )
-            });
-    let paging = !diagnostic_tail
-        && (req.wait_for_output || req.offset_bytes.is_some() || req.stderr_offset_bytes.is_some());
+    let diagnostic_tail =
+        !req.has_offsets() && req.needs_diagnostic_tail(result.get("wait_reason"));
+    let paging = !diagnostic_tail && req.is_paging();
     let forward_filter = is_forward_default_filter(req, diagnostic_tail);
 
     let actual_len = compact_wire_len(result, !paging);

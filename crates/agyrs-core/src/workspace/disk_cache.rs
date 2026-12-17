@@ -105,7 +105,7 @@ impl From<PathBuf> for CacheDir {
 impl CacheDir {
     pub(super) fn load(&self, root: &Path) -> HashMap<String, DiskCacheEntry> {
         match &self.shared {
-            Some(ctx) => ctx.load(&self.path, root, None, MAX_REPO_CACHE_BYTES),
+            Some(ctx) => ctx.load(&self.path, None, MAX_REPO_CACHE_BYTES),
             None => load_repo_cache_in(&self.path, root),
         }
     }
@@ -158,7 +158,6 @@ impl RepoHandle {
                 .collect();
             return ctx.load(
                 &dir.path,
-                &self.root,
                 Some(&wanted),
                 self.max_content_bytes - used_bytes,
             );

@@ -53,6 +53,41 @@ pub struct ReadJobRequest {
     pub options: ReadOptions,
 }
 
+impl ReadJobRequest {
+    pub(super) fn has_offsets(&self) -> bool {
+        self.offset_bytes.is_some() || self.stderr_offset_bytes.is_some()
+    }
+
+    pub(super) fn is_paging(&self) -> bool {
+        self.wait_for_output || self.has_offsets()
+    }
+
+    fn effective_include_output(&self) -> bool {
+        self.include_output
+            .unwrap_or(self.ready.is_none() || self.is_paging())
+    }
+
+    pub(super) fn selects_partial_output(&self) -> bool {
+        self.has_offsets()
+            || self.options.filter_regex.is_some()
+            || self.options.tail_bytes.is_some()
+            || self.options.tail_lines.is_some()
+            || self.options.context_lines.is_some()
+            || self.options.max_matches.is_some()
+    }
+
+    pub(super) fn needs_diagnostic_tail(&self, reason: Option<&Value>) -> bool {
+        self.ready.is_some()
+            && self.include_output.is_none()
+            && matches!(
+                reason.and_then(Value::as_str),
+                Some(
+                    "exited" | "aborted_on_text" | "aborted_on_error" | "timeout" | "log_truncated"
+                )
+            )
+    }
+}
+
 /// Validated request bundle with precompiled regexes ready for execution by [`read_prepared_job`].
 #[derive(Debug, Clone)]
 pub struct PreparedRead {
@@ -214,69 +249,39 @@ pub async fn read_prepared_job(
         let reserve = 230 + json!(req.options).to_string().len();
         bytes.saturating_sub(reserve.min(bytes / 2))
     });
-    let has_compactor = compactor.is_some();
-    let mut body = match &prepared.target {
-        ReadTarget::Missing => ReadBody::missing(missing_handle_payload(req, registry)),
-        ReadTarget::Log(_) => {
-            read_target_body(
-                req,
-                &prepared.target,
-                &prepared,
-                cancel,
-                compact_screen_budget,
-                has_compactor,
-            )
-            .await
-        }
-        ReadTarget::Job(job) => {
-            let fut = read_target_body(
-                req,
-                &prepared.target,
-                &prepared,
-                cancel,
-                compact_screen_budget,
-                has_compactor,
-            );
-            with_heartbeat(fut, &job.handle, phase, heartbeat).await
-        }
+    let target = &prepared.target;
+    let read = read_target_body(
+        req,
+        &prepared,
+        cancel,
+        compact_screen_budget,
+        compactor.is_some(),
+    );
+    let mut body = match target {
+        ReadTarget::Missing => return missing_handle_payload(req, registry),
+        ReadTarget::Log(_) => read.await,
+        ReadTarget::Job(job) => with_heartbeat(read, &job.handle, phase, heartbeat).await,
     };
 
-    if !matches!(prepared.target, ReadTarget::Missing) {
-        let used_compacted = crate::jobs::verify_compact::maybe_apply_summary(
-            &prepared.target,
-            req,
-            &mut body,
-            compact_screen_budget,
-            compactor,
-        );
-        if !used_compacted {
-            if body.raw_window_skipped {
-                let page_tail_bytes = body.page_tail_bytes;
-                populate_raw_window(
-                    &prepared.target,
-                    req,
-                    &prepared,
-                    &mut body,
-                    page_tail_bytes,
-                    compact_screen_budget,
-                );
-            }
-            attach_job_read_hint(
-                &prepared.target,
-                req,
-                &prepared,
-                &mut body,
-                compact_screen_budget,
-            );
+    if !crate::jobs::verify_compact::maybe_apply_summary(
+        target,
+        req,
+        &mut body,
+        compact_screen_budget,
+        compactor,
+    ) {
+        if body.raw_window_skipped {
+            populate_raw_window(req, &prepared, &mut body, compact_screen_budget);
         }
-        if !log_read && let Some(map) = body.payload.as_object_mut() {
-            map.remove("read_hint");
-        }
-        if add_cursor {
-            let page = super::read_pages::continuation(req, &prepared.target, &body);
-            if let (Some(map), Value::Object(metadata)) = (body.payload.as_object_mut(), page) {
-                map.extend(metadata);
-            }
+        attach_job_read_hint(target, req, &prepared, &mut body, compact_screen_budget);
+    }
+    if !log_read && let Some(map) = body.payload.as_object_mut() {
+        map.remove("read_hint");
+    }
+    if add_cursor {
+        let page = super::read_pages::continuation(req, target, &body);
+        if let (Some(map), Value::Object(metadata)) = (body.payload.as_object_mut(), page) {
+            map.extend(metadata);
         }
     }
 
@@ -293,21 +298,7 @@ pub(super) struct ReadBody {
     pub(super) raw_window_skipped: bool,
 }
 
-impl ReadBody {
-    fn missing(payload: Value) -> Self {
-        Self {
-            payload,
-            resume: ReadResume::default(),
-            render_opts: PayloadRenderOptions::default(),
-            observation: Map::new(),
-            pages_snapshot: None,
-            page_tail_bytes: None,
-            raw_window_skipped: false,
-        }
-    }
-}
-
-fn active_paging_streams(
+pub(super) fn active_paging_streams(
     target: &ReadTarget,
     req: &ReadJobRequest,
     eff_offset: Option<u64>,
@@ -377,13 +368,12 @@ fn forward_log_pages(
 }
 
 fn populate_raw_window(
-    target: &ReadTarget,
     req: &ReadJobRequest,
     prepared: &PreparedRead,
     body: &mut ReadBody,
-    page_tail_bytes: Option<usize>,
     compact_screen_budget: Option<usize>,
 ) {
+    let target = &prepared.target;
     let eff_offset = body.render_opts.offset_bytes;
     let eff_stderr_offset = body.render_opts.stderr_offset_bytes;
     let capture_snapshot = compact_screen_budget.is_some()
@@ -408,7 +398,7 @@ fn populate_raw_window(
             req,
             prepared.filter_pattern.as_ref(),
             (eff_offset, eff_stderr_offset),
-            page_tail_bytes,
+            body.page_tail_bytes,
             body.render_opts.strip_ansi,
             capture_snapshot,
         )
@@ -426,19 +416,14 @@ fn populate_raw_window(
 
 async fn read_target_body(
     req: &ReadJobRequest,
-    target: &ReadTarget,
     prepared: &PreparedRead,
     cancel: CancellationToken,
     compact_screen_budget: Option<usize>,
     has_compactor: bool,
 ) -> ReadBody {
+    let target = &prepared.target;
     let readiness = req.ready.is_some();
-    let include_output = req.include_output.unwrap_or(
-        !readiness
-            || req.wait_for_output
-            || req.offset_bytes.is_some()
-            || req.stderr_offset_bytes.is_some(),
-    );
+    let include_output = req.effective_include_output();
     let wait_ms = req
         .wait_ms
         .unwrap_or(DEFAULT_JOB_WAIT_MS)
@@ -458,8 +443,7 @@ async fn read_target_body(
         }
     }
 
-    let paging =
-        req.wait_for_output || req.offset_bytes.is_some() || req.stderr_offset_bytes.is_some();
+    let paging = req.is_paging();
     let omit_command = req
         .compact
         .unwrap_or_else(|| crate::shared::settings::is_compact_default_enabled() || paging);
@@ -485,7 +469,7 @@ async fn read_target_body(
 
     if let ReadTarget::Job(job) = target {
         if let Some(ref ready) = req.ready {
-            let obs = observe_readiness(
+            observation = observe_readiness(
                 job,
                 ready,
                 prepared.ready_pattern.as_ref(),
@@ -498,26 +482,12 @@ async fn read_target_body(
                 cancel.clone(),
             )
             .await;
-            let is_early_failure =
-                obs.get("wait_reason")
-                    .and_then(Value::as_str)
-                    .is_some_and(|r| {
-                        matches!(
-                            r,
-                            "exited"
-                                | "aborted_on_text"
-                                | "aborted_on_error"
-                                | "timeout"
-                                | "log_truncated"
-                        )
-                    });
-            observation = obs;
-            if is_early_failure && req.include_output.is_none() {
+            if req.needs_diagnostic_tail(observation.get("wait_reason")) {
                 let diag_cap = compact_screen_budget.unwrap_or(COMPACT_SCREEN_BYTES);
                 let diag_tail = req.options.tail_bytes.unwrap_or(diag_cap).min(diag_cap);
                 render_opts.summary = false;
                 render_opts.tail_bytes = Some(diag_tail);
-                if req.offset_bytes.is_none() && req.stderr_offset_bytes.is_none() {
+                if !req.has_offsets() {
                     render_opts.offset_bytes = None;
                     render_opts.stderr_offset_bytes = None;
                     eff_offset = None;
@@ -553,31 +523,12 @@ async fn read_target_body(
         }
     }
 
-    if crate::jobs::verify_compact::will_attempt_summary(
+    let skip_raw = crate::jobs::verify_compact::will_attempt_summary(
         target,
         req,
         render_opts.summary,
         has_compactor,
-    ) {
-        let skeleton_opts = PayloadRenderOptions {
-            summary: true,
-            ..render_opts.clone()
-        };
-        let mut map = build_target_payload(target, &skeleton_opts, None);
-        for (k, v) in &observation {
-            map.insert(k.clone(), v.clone());
-        }
-        return ReadBody {
-            payload: Value::Object(map),
-            resume: ReadResume::default(),
-            render_opts,
-            observation,
-            pages_snapshot: None,
-            page_tail_bytes,
-            raw_window_skipped: true,
-        };
-    }
-
+    );
     let mut body = ReadBody {
         payload: Value::Null,
         resume: ReadResume::default(),
@@ -585,16 +536,21 @@ async fn read_target_body(
         observation,
         pages_snapshot: None,
         page_tail_bytes,
-        raw_window_skipped: false,
+        raw_window_skipped: skip_raw,
     };
-    populate_raw_window(
-        target,
-        req,
-        prepared,
-        &mut body,
-        page_tail_bytes,
-        compact_screen_budget,
-    );
+    if skip_raw {
+        let skeleton_opts = PayloadRenderOptions {
+            summary: true,
+            ..body.render_opts.clone()
+        };
+        let mut map = build_target_payload(target, &skeleton_opts, None);
+        for (k, v) in &body.observation {
+            map.insert(k.clone(), v.clone());
+        }
+        body.payload = Value::Object(map);
+    } else {
+        populate_raw_window(req, prepared, &mut body, compact_screen_budget);
+    }
     body
 }
 

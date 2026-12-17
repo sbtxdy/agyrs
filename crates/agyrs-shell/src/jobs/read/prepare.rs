@@ -73,32 +73,15 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
     {
         return Err("Visible offsets require output with strip_ansi enabled.".into());
     }
-    if req.options.verify_compact.unwrap_or_default().applies(true)
-        && (req.options.filter_regex.is_some()
-            || req.options.tail_bytes.is_some()
-            || req.options.tail_lines.is_some()
-            || req.options.context_lines.is_some()
-            || req.options.max_matches.is_some()
-            || req.offset_bytes.is_some()
-            || req.stderr_offset_bytes.is_some()
-            || req.include_output == Some(false))
-    {
+    let forced = req.options.verify_compact.unwrap_or_default().applies(true);
+    let selected = req.selects_partial_output() || req.include_output == Some(false);
+    if forced && selected {
         return Err(
             "verify_compact cannot be combined with filter_regex, tail_bytes, tail_lines, context_lines, max_matches, byte offsets, or include_output: false."
                 .to_string(),
         );
     }
-    if req.options.digest == Some(true)
-        && (req.options.verify_compact.unwrap_or_default().applies(true)
-            || req.options.filter_regex.is_some()
-            || req.options.tail_bytes.is_some()
-            || req.options.tail_lines.is_some()
-            || req.options.context_lines.is_some()
-            || req.options.max_matches.is_some()
-            || req.offset_bytes.is_some()
-            || req.stderr_offset_bytes.is_some()
-            || req.include_output == Some(false))
-    {
+    if req.options.digest == Some(true) && (forced || selected) {
         return Err(
             "digest cannot be combined with verify_compact, filter_regex, tail_bytes, tail_lines, context_lines, max_matches, byte offsets, or include_output: false."
                 .to_string(),
@@ -116,12 +99,7 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
         );
     }
 
-    let include_output = req.include_output.unwrap_or(
-        !readiness
-            || req.wait_for_output
-            || req.offset_bytes.is_some()
-            || req.stderr_offset_bytes.is_some(),
-    );
+    let include_output = req.effective_include_output();
     let searched = if text_wait && has_abort {
         StreamSelection::Both
     } else {
@@ -167,10 +145,7 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
     let filter_pattern = if req.include_output == Some(false) {
         None
     } else {
-        if include_output
-            && req.options.tail_lines.is_some()
-            && (req.offset_bytes.is_some() || req.stderr_offset_bytes.is_some())
-        {
+        if include_output && req.options.tail_lines.is_some() && req.has_offsets() {
             return Err("tail_lines cannot be combined with byte offsets.".to_string());
         }
         match req.options.filter_regex.as_ref() {

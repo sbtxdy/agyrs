@@ -52,7 +52,7 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
         "ast".into(),
         json!({
             "type":"object", "additionalProperties":false,
-            "description":"Requires expected_rev. Language defaults to file type. Omit match_id for all.",
+            "description":"Requires expected_rev. Strict checks. Language by path. Omit match_id for all.",
             "properties":{
                 "language":{"type":"string"},
                 "pattern":{"type":"string"},
@@ -108,22 +108,22 @@ pub fn build_apply_edits_definition(inline_max_bytes: usize) -> Value {
                     }
                 },
                 "dry_run": {"type":"boolean"},
-                "plan_id": s_str("Replay dry_run options. Cached edits optional for 5 min."),
-                "preview_format": s_bool("Run formatter in dry_run with format."),
-                "auto_mark": s_bool("Mark first-write before commit."),
-                "best_effort": s_bool("Allow partial commit."),
+                "plan_id": s_str("Commit with dry_run options. Omit edits only if cached (5 min)."),
+                "preview_format": s_bool("Requires dry_run + format."),
+                "auto_mark": s_bool("Mark first-write."),
+                "best_effort": s_bool("Allow partial writes. No ast/plan_id."),
                 "show_diff": {"type":"boolean"},
-                "format": s_bool("Format planned writes before commit."),
+                "format": s_bool("Format before commit. Needs execution permission."),
                 "syntax_check": s_enum(&["off", "warn", "strict"], "Default warn."),
                 "rollback_on_verify_fail": {"type":"boolean"},
-                "strict_rev": s_bool("Reject stale revs and range shifts."),
-                "verify": s_str("Post-commit command."),
+                "strict_rev": s_bool("Reject stale revs/range shifts."),
+                "verify": s_str("Post-commit command. Needs execution permission."),
                 "verify_record": s_bool("Record sync verify fingerprints."),
                 "verify_cwd": {"type":"string"},
                 "verify_shell": {"type":"string", "enum":["bash", "pwsh", "python"]},
-                "verify_foreground_wait_ms": s_int(1, Some(MAX_VERIFY_TIMEOUT_MS as usize), "Wait ms before job_wait handoff."),
-                "verify_timeout_ms": s_int(MIN_VERIFY_TIMEOUT_MS as usize, Some(MAX_VERIFY_TIMEOUT_MS as usize), format!("Verify timeout ms (default {DEFAULT_VERIFY_TIMEOUT_MS}).")),
-                "max_verify_chars": s_int(min_verify_chars, Some(max_verify_chars_upper), format!("Max verify chars (default {default_verify_chars}).")),
+                "verify_foreground_wait_ms": s_int(1, Some(MAX_VERIFY_TIMEOUT_MS as usize), "job_wait handoff excludes rollback_on_verify_fail and verify_record."),
+                "verify_timeout_ms": s_int(MIN_VERIFY_TIMEOUT_MS as usize, Some(MAX_VERIFY_TIMEOUT_MS as usize), format!("Default {DEFAULT_VERIFY_TIMEOUT_MS}.")),
+                "max_verify_chars": s_int(min_verify_chars, Some(max_verify_chars_upper), format!("Default {default_verify_chars}.")),
                 "session_id": {"type":"string"}
             }
         }

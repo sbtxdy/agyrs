@@ -70,7 +70,11 @@ function tools(client, counts) {
     }
   }
 
-  return { call, read, edit }
+  async function shell(name, args) {
+    return JSON.parse((await call(name, args)).text)
+  }
+
+  return { call, read, edit, shell }
 }
 
 function revision(text) {
@@ -229,7 +233,82 @@ module.exports = { invoice, taxRate }
   },
 ]
 
-async function run(task) {
+// Keep the original coding baseline separate from workflows that invoke the terminal.
+const terminalTasks = [
+  {
+    name: 'Diagnose a failing stock check from the full test log and rerun after editing',
+    files: {
+      'stock.js': 'function canShip(stock, count) { return stock >= count }\nmodule.exports = canShip\n',
+      'stock.test.cjs': `const test = require('node:test')
+const canShip = require('./stock')
+for (let n = 1; n <= 64; n++) {
+  test('accept shipment with exactly the requested amount in stock ' + n, () => {
+    if (!canShip(n, n)) throw Error('exact order refused')
+  })
+}
+test('reject empty order', () => {
+  if (canShip(8, 0)) throw Error('empty order accepted')
+})
+`,
+    },
+    oracle: `const ship = require('./stock'); assert.equal(ship(5, 0), false); assert.equal(ship(2, 2), true); assert.equal(ship(1, 2), false)`,
+    async solve({ shell, call, read, edit, cwd }) {
+      const check = () => shell('exec', { cwd, command: 'node --test stock.test.cjs' })
+      const failed = await check()
+      assert.equal(failed.exit_code, 1)
+      assert.match(failed.verify_summary, /fail 1|empty order/)
+      assert.ok(failed.log_id)
+      let page = await shell('log_read', { log_id: failed.log_id, stream: 'stdout', offset_bytes: 0, options: { tail_bytes: 2048 } })
+      assert.equal(page.complete, false)
+      const total = page.stdout_bytes
+      let raw = page.stdout
+      while (!page.complete) {
+        assert.ok(Buffer.byteLength(raw) < total)
+        assert.equal(page.cursor.tool, 'log_read')
+        assert.equal(page.cursor.arguments.offset_bytes, Buffer.byteLength(raw))
+        page = await shell(page.cursor.tool, page.cursor.arguments)
+        assert.ok(page.stdout)
+        raw += page.stdout
+      }
+      assert.equal(Buffer.byteLength(raw), total)
+      assert.match(raw, /empty order accepted/)
+      assert.match(raw, /\bfail 1\b/)
+      const found = await call('batch_search', { queries: [{ type: 'text', pattern: 'function canShip' }] })
+      assert.match(found.text, /stock\.js/)
+      const { rev } = await read('stock.js')
+      await edit({ path: 'stock.js', expected_rev: rev, target: 'stock >= count', replacement: 'count > 0 && stock >= count' })
+      const passed = await check()
+      assert.equal(passed.exit_code, 0)
+      assert.ok(passed.verify_summary && passed.log_id)
+      // The summary can omit totals. Check the runner's final counts in its original output.
+      const tail = await shell('log_read', { log_id: passed.log_id, stream: 'stdout', options: { tail_lines: 12 } })
+      assert.match(tail.stdout, /\bpass 65\b/)
+      assert.match(tail.stdout, /\bfail 0\b/)
+    },
+  },
+  {
+    name: 'Build a missing local override from a UTF-8 defaults file',
+    files: { 'defaults.tsv': 'region\tlimit\r\n北京\t50\r\n香港\t30\r\n' },
+    oracle: `const fs = require('node:fs'); assert.ok(fs.existsSync('local.tsv')); assert.equal(fs.readFileSync('local.tsv', 'utf8'), '北京\\t75\\r\\n')`,
+    async solve({ shell, edit, cwd }) {
+      const run = command => shell('exec', { cwd, shell: 'bash', command })
+      const preview = 'test -f local.tsv && head -n 1 local.tsv'
+      const missing = await run(preview)
+      assert.equal(missing.exit_code, 1)
+      assert.equal(missing.stdout ?? '', '')
+      assert.equal(missing.stderr ?? '', '')
+      const row = await run('cat defaults.tsv | head -2 | tail -1')
+      assert.equal(row.exit_code, 0)
+      assert.equal(row.stdout, '北京\t50\r\n')
+      await edit({ path: 'local.tsv', create: row.stdout.replace('50', '75') })
+      const ready = await run(preview)
+      assert.equal(ready.exit_code, 0)
+      assert.equal(ready.stdout, '北京\t75\r\n')
+    },
+  },
+]
+
+async function run(task, overrides) {
   const counts = counters()
   const state = mkdtempSync(join(realpathSync.native(tmpdir()), 'agyrs-phase1-'))
   const cwd = join(state, 'repo')
@@ -239,6 +318,7 @@ async function run(task) {
     const env = buildIsolatedEnv(state, {
       AGYRS_MAX_INLINE_BYTES: String(wireLimit), AGYRS_LSP_DISABLE: '1', AGYRS_HOT_RELOAD: '0',
       AGYRS_INDEX_DISK_CACHE: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(state, 'gitconfig'),
+      ...overrides,
     }, Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(AGYRS_|GIT_|NODE_OPTIONS$)/i.test(key))))
     for (const [path, source] of Object.entries(task.files)) {
       const file = join(cwd, path)
@@ -368,13 +448,22 @@ if (process.argv.includes('--slices')) {
   await replaySlices()
   process.exit(0)
 }
-const results = []
-const totals = counters()
-for (const task of tasks) {
-  const result = await run(task)
-  results.push(result)
-  for (const key of Object.keys(totals)) totals[key] += result[key]
+async function runGroup(group, overrides) {
+  const results = []
+  const totals = counters()
+  for (const task of group) {
+    const result = await run(task, overrides)
+    results.push(result)
+    for (const key of Object.keys(totals)) totals[key] += result[key]
+  }
+  const firstPassRate = ratio(results.filter(result => result.firstPass).length, group.length)
+  if (firstPassRate !== 1) process.exitCode = 1
+  return { results, summary: { firstPassRate, ...measure(totals) } }
 }
-const firstPassRate = ratio(results.filter(result => result.firstPass).length, tasks.length)
-console.log(JSON.stringify({ executable, wireLimit, results, summary: { firstPassRate, ...measure(totals) } }, null, 2))
-if (firstPassRate !== 1) process.exitCode = 1
+
+const coding = await runGroup(tasks)
+const terminal = await runGroup(terminalTasks, {
+  AGYRS_SHELL_STRUCTURED_CONTENT: '0', AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: '4096',
+  NODE_TEST_CONTEXT: null,
+})
+console.log(JSON.stringify({ executable, wireLimit, ...coding, terminal }, null, 2))

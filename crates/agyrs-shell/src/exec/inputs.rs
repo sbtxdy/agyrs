@@ -165,25 +165,22 @@ impl ExecOptions {
         )
     }
 
+    pub(crate) fn selects_partial_output(&self) -> bool {
+        self.filter_regex.is_some() || self.tail_lines.is_some() || self.tail_bytes.is_some()
+    }
+
     /// Validate numeric bounds and encoding compatibility without compiling `filter_regex`.
     pub fn validate_without_filter(&self) -> Result<(), String> {
         self.validate_bounds_only()?;
-        if self.verify_compact.unwrap_or_default().applies(true)
-            && (self.filter_regex.is_some()
-                || self.tail_lines.is_some()
-                || self.tail_bytes.is_some())
-        {
+        let forced = self.verify_compact.unwrap_or_default().applies(true);
+        let selected = self.selects_partial_output();
+        if forced && selected {
             return Err(
                 "options.verify_compact cannot be combined with filter_regex, tail_lines, or tail_bytes."
                     .to_string(),
             );
         }
-        if self.digest == Some(true)
-            && (self.verify_compact.unwrap_or_default().applies(true)
-                || self.filter_regex.is_some()
-                || self.tail_lines.is_some()
-                || self.tail_bytes.is_some())
-        {
+        if self.digest == Some(true) && (forced || selected) {
             return Err(
                 "options.digest cannot be combined with verify_compact, filter_regex, tail_lines, or tail_bytes."
                     .to_string(),

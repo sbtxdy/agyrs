@@ -253,7 +253,7 @@ function Read-CodexCandidate {
     if ($Image) {
         Assert-CodexDirectLaunch $Image
         $catalog = Read-ToolManifest $Image
-        $tools = $catalog.tools.name -join ','
+        $tools = $catalog.codex_default_tools -join ','
     }
     $mcp = [IO.File]::ReadAllText((Join-Path $RepoRoot 'codex\mcp.json')).Replace('__TOOLS__', $tools)
     $server = ($mcp | ConvertFrom-Json).mcpServers.agyrs
@@ -318,14 +318,8 @@ function Sync-CodexMarketplace {
     foreach ($name in @('agyrs-code-intel', 'agyrs-edit-shell')) {
         $sourcePath = Join-Path (Join-Path $SourceSkillsDir $name) 'SKILL.md'
         $sourceText = [IO.File]::ReadAllText($sourcePath).Replace("`r`n", "`n")
-        $sourceHash = [BitConverter]::ToString(
-            [Security.Cryptography.SHA256]::Create().ComputeHash($utf8.GetBytes($sourceText))
-        ).Replace('-', '').ToLowerInvariant()
-        $skill = if ($schema.skills -and $schema.skills.PSObject.Properties[$name]) {
-            $schema.skills.PSObject.Properties[$name].Value
-        } else {
-            $null
-        }
+        $sourceHash = Get-BytesSha256Hex $utf8.GetBytes($sourceText)
+        $skill = Get-ConfigField $schema.skills $name
         if (-not $skill -or $skill.source_sha256 -ne $sourceHash -or $null -eq $skill.text) {
             throw "Codex skill source mismatch: $sourcePath. Rebuild the binary before syncing."
         }
@@ -356,8 +350,7 @@ function Sync-CodexMarketplace {
         $hashes[$path] = (Get-FileHash -LiteralPath $files[$path] -Algorithm SHA256).Hash
     }
     $identity = ($hashes.Values -join '') + ($renderedSkills.Values -join '') + $mcp + $template
-    $digest = [Security.Cryptography.SHA256]::Create().ComputeHash($utf8.GetBytes($identity))
-    $suffix = [BitConverter]::ToString($digest, 0, 6).Replace('-', '').ToLowerInvariant()
+    $suffix = (Get-BytesSha256Hex $utf8.GetBytes($identity)).Substring(0, 12)
     $versionMatch = [regex]::Match($version, '^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$')
     if (-not $versionMatch.Success) { throw "Unsupported engine SemVer: $version" }
     $major = [int]$versionMatch.Groups[1].Value

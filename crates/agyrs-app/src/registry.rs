@@ -306,6 +306,11 @@ impl Registry {
         catalog().map(|entry| entry.name).collect()
     }
 
+    // Codex opts into background jobs as well as the unified profile's tools.
+    pub(crate) fn codex_default_tools() -> Vec<&'static str> {
+        Self::all_tool_names()
+    }
+
     pub fn tool_names(&self) -> Vec<&'static str> {
         self.enabled.iter().map(|entry| entry.name).collect()
     }
@@ -366,21 +371,19 @@ impl Registry {
                 })
             })
             .collect::<Vec<_>>();
-        let default_eager: Vec<_> = catalog()
-            .filter(|entry| entry.default_eager && all.find(entry.name).is_some())
-            .map(|entry| entry.name)
-            .collect();
-        let code_eager: Vec<_> = catalog()
-            .filter(|entry| entry.default_eager && code.find(entry.name).is_some())
-            .map(|entry| entry.name)
-            .collect();
-        let codex_eager: Vec<_> = catalog()
-            .filter(|entry| all.is_eager_for(HostKind::Codex, entry.name))
-            .map(|entry| entry.name)
-            .collect();
-        let shell_eager: Vec<_> = catalog()
-            .filter(|entry| shell.is_eager_for(HostKind::Generic, entry.name))
-            .map(|entry| entry.name)
+        let eager = |registry: &Self| {
+            registry
+                .enabled
+                .iter()
+                .filter(|entry| registry.is_eager_for(HostKind::Generic, entry.name))
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>()
+        };
+        let codex_tools = Self::codex_default_tools();
+        let codex_eager: Vec<_> = codex_tools
+            .iter()
+            .copied()
+            .filter(|name| all.is_eager_for(HostKind::Codex, name))
             .collect();
         let ipc_only: Vec<_> = IPC_ONLY_CODE_TOOL_SPECS.iter().map(|s| s.name).collect();
         let cli_only: Vec<_> = CLI_DIAGNOSTICS
@@ -422,8 +425,9 @@ impl Registry {
                 "antigravity": HostKind::Antigravity.inline_default(),
                 "codex": HostKind::Codex.inline_default(),
             },
-            "default_eager_tools": default_eager,
-            "code_eager_tools": code_eager,
+            "default_eager_tools": eager(&all),
+            "code_eager_tools": eager(&code),
+            "codex_default_tools": codex_tools,
             "codex_eager_tools": codex_eager,
             "default_unified_shell_tools": DEFAULT_UNIFIED_SHELL_TOOLS,
             "cli_only_tools": cli_only,
@@ -436,7 +440,7 @@ impl Registry {
                 .collect::<Vec<_>>(),
             "workspace_root_tools": root_tools,
             "workspace_root_actions": root_actions,
-            "shell_eager_tools": shell_eager,
+            "shell_eager_tools": eager(&shell),
             "analyze_actions": ANALYZE_ACTIONS.as_slice(),
         })
     }
@@ -697,27 +701,44 @@ mod tests {
                 .len(),
             TOOL_NAMES.len()
         );
-        let definitions = defaults.definitions();
-        for (entry, schema) in defaults.enabled.iter().zip(definitions) {
-            let original = match entry.engine {
-                Engine::Code(spec) => spec.build_definition_with_capabilities(
-                    agyrs_core::limits::resolve_inline_max_bytes(None),
-                    defaults.can_execute(),
-                    false,
-                ),
-                Engine::Shell => {
-                    tool_definition_for(entry.name, &defaults.shell_filter()).expect("shell schema")
-                }
+        for kind in [HostKind::Generic, HostKind::Antigravity, HostKind::Codex] {
+            let host = HostProfile {
+                kind,
+                inline_max_bytes: kind.inline_default(),
             };
-            if matches!(entry.name, "apply_edits" | "rename_symbol") {
-                assert!(
-                    schema["inputSchema"]["properties"]
-                        .get("verify_foreground_wait_ms")
-                        .is_none()
-                );
-            }
-            for field in ["inputSchema", "description", "annotations"] {
-                assert_eq!(schema[field], original[field]);
+            // Only Codex reads can expand. The isolated profile tests pin the exact limits.
+            let read_limit = host.for_tool("read_slices").inline_max_bytes;
+            let definitions = defaults.build_definitions(None, host);
+            assert_eq!(definitions.len(), defaults.enabled.len());
+            for (entry, schema) in defaults.enabled.iter().zip(definitions) {
+                assert_eq!(schema["name"], entry.name);
+                let limit = match (kind, entry.name) {
+                    (HostKind::Codex, "read_slices") => read_limit,
+                    _ => host.inline_max_bytes,
+                };
+                let original = match entry.engine {
+                    Engine::Code(spec) => spec.build_definition_with_capabilities(
+                        limit,
+                        defaults.can_execute(),
+                        false,
+                    ),
+                    Engine::Shell => tool_definition_for(entry.name, &defaults.shell_filter())
+                        .expect("shell schema"),
+                };
+                if matches!(entry.name, "apply_edits" | "rename_symbol") {
+                    assert!(
+                        schema["inputSchema"]["properties"]
+                            .get("verify_foreground_wait_ms")
+                            .is_none()
+                    );
+                }
+                for field in ["inputSchema", "description", "annotations"] {
+                    assert_eq!(
+                        schema[field], original[field],
+                        "{kind:?} {} {field}",
+                        entry.name
+                    );
+                }
             }
         }
         let names = catalog().map(|e| e.name).collect::<Vec<_>>().join(",");
@@ -808,14 +829,8 @@ mod tests {
         .expect("configured registry");
         let defaults = Registry::select(Profile::All, None, None, false).expect("default registry");
         assert_eq!(configured.definitions(), defaults.definitions());
-        let eager: HashSet<_> = server["tools"]
-            .as_object()
-            .expect("eager tools")
-            .iter()
-            .filter(|(_, cfg)| cfg["eager"] == true)
-            .map(|(name, _)| name.clone())
-            .collect();
-        assert_eq!(eager, defaults.eager);
+        assert!(server.get("tools").is_none());
+        assert_eq!(configured.eager, defaults.eager);
     }
 
     #[test]
@@ -882,6 +897,25 @@ mod tests {
             data["default_unified_shell_tools"],
             json!(DEFAULT_UNIFIED_SHELL_TOOLS)
         );
+        assert!(data["profiles"].get("codex").is_none());
+        assert_eq!(
+            data["codex_default_tools"],
+            json!(Registry::all_tool_names())
+        );
+        assert_eq!(
+            data["codex_eager_tools"],
+            json!(["batch_search", "read_slices", "exec"])
+        );
+        let code_eager = [
+            "batch_search",
+            "apply_edits",
+            "quick_outline",
+            "read_slices",
+        ];
+        assert_eq!(data["code_eager_tools"], json!(code_eager));
+        let mut unified_eager = code_eager.to_vec();
+        unified_eager.push("exec");
+        assert_eq!(data["default_eager_tools"], json!(unified_eager));
         assert_eq!(data["shell_eager_tools"], json!(["exec"]));
         let denied: Vec<_> = catalog()
             .filter(|entry| !entry.read_only)

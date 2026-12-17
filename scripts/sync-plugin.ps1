@@ -63,10 +63,8 @@ $RetiredSkillDirs = @("agyrs-recon", "agyrs-atomic-refactor", "agyrs-cli", "agyr
 function Test-SameStringSet {
     param([string[]]$A, [string[]]$B)
     if ($A.Count -ne $B.Count) { return $false }
-    foreach ($item in $A) {
-        if ($B -cnotcontains $item) { return $false }
-    }
-    return $true
+    $set = [Collections.Generic.HashSet[string]]::new($A, [StringComparer]::Ordinal)
+    return $set.Count -eq $A.Count -and $set.SetEquals($B)
 }
 
 function Resolve-CallerAbsolutePath {
@@ -246,18 +244,49 @@ function Read-ToolManifest {
     if ($catalog.inline_max_bytes.antigravity -notmatch '^[1-9][0-9]*$') {
         throw 'Invalid Antigravity inline byte limit in agyrs schema --manifest.'
     }
+    if (@($catalog.tools | Where-Object {
+        $_.default_eager -isnot [bool] -or $_.codex_eager -isnot [bool]
+    }).Count) { throw 'Invalid eager flags in agyrs schema --manifest.' }
     $names = @($catalog.tools.name)
+    # Earlier v1 engines used the full catalog for Codex. Never broaden an explicit list.
+    if (-not $catalog.PSObject.Properties['codex_default_tools']) {
+        $catalog | Add-Member -NotePropertyName codex_default_tools -NotePropertyValue $names
+    }
+    $codexDefaults = $catalog.codex_default_tools
+    if ($codexDefaults -isnot [array] -or -not $codexDefaults.Count -or
+        $codexDefaults.Count -ne @($codexDefaults | Select-Object -Unique).Count -or
+        @($codexDefaults | Where-Object { $_ -isnot [string] -or $names -cnotcontains $_ }).Count) {
+        throw 'Invalid codex_default_tools in agyrs schema --manifest.'
+    }
     $code = @($catalog.tools | Where-Object engine -eq 'code' | ForEach-Object name)
     $shell = @($catalog.tools | Where-Object engine -eq 'shell' | ForEach-Object name)
     $denied = @($catalog.tools | Where-Object { -not $_.read_only } | ForEach-Object name)
     if ($names.Count -ne @($names | Select-Object -Unique).Count -or
         -not (Test-SameStringSet $catalog.profiles.'code+verify' $code) -or
+        @($catalog.profiles.code | Where-Object { $code -cnotcontains $_ }).Count -or
+        @($catalog.default_unified_shell_tools | Where-Object { $shell -cnotcontains $_ }).Count -or
         -not (Test-SameStringSet $catalog.profiles.shell $shell) -or
         -not (Test-SameStringSet $catalog.profiles.all ($code + $catalog.default_unified_shell_tools)) -or
         -not (Test-SameStringSet $catalog.read_only_denied_tools $denied) -or
         @($catalog.cli_only_tools | Where-Object { $_ -in $names }).Count -or
         @($catalog.ipc_only_code_tools | Where-Object { $_ -notin $catalog.cli_only_tools }).Count) {
         throw 'Inconsistent tool profiles or permissions in agyrs schema --manifest.'
+    }
+    # Check the lists against individual flags before the installer uses either host's defaults.
+    $eager = @($catalog.tools | Where-Object default_eager | ForEach-Object name)
+    $expected = [ordered]@{
+        default_eager_tools = @($eager | Where-Object { $catalog.profiles.all -ccontains $_ })
+        code_eager_tools = @($eager | Where-Object { $catalog.profiles.code -ccontains $_ })
+        shell_eager_tools = @($eager | Where-Object { $shell -ccontains $_ })
+        codex_eager_tools = @($catalog.tools | Where-Object { $_.codex_eager -and $codexDefaults -ccontains $_.name } | ForEach-Object name)
+    }
+    foreach ($field in $expected.Keys) {
+        $list = $catalog.PSObject.Properties[$field]
+        if ($null -eq $list -or $list.Name -cne $field -or $list.Value -isnot [array] -or -not $list.Value.Count -or
+            @($list.Value | Where-Object { $_ -isnot [string] }).Count -or
+            -not (Test-SameStringSet $list.Value $expected[$field])) {
+            throw "Inconsistent $field in agyrs schema --manifest."
+        }
     }
     return $catalog
 }
@@ -717,7 +746,7 @@ function Install-BinaryWithHotSwap {
 
 
 function Read-ToolSelection {
-    param($Server, [string[]]$DefaultTools, [string[]]$DefaultEager)
+    param($Server, [string[]]$DefaultTools = $ToolManifest.profiles.all, [string[]]$DefaultEager = $ToolManifest.default_eager_tools)
     $enabled = @($DefaultTools)
     $eager = @($DefaultEager)
     $hasExplicitTools = $false
@@ -885,7 +914,7 @@ function Render-McpConfigJson {
         $unified | Add-Member -NotePropertyName command -NotePropertyValue $TargetExe -Force
         return ($doc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
     }
-    $defaultCode = Read-ToolSelection $base ($DefaultCodeTools + $DefaultShellTools) ($DefaultCodeEagerTools + $DefaultShellEagerTools)
+    $defaultCode = Read-ToolSelection $base
     $defaultCode.Enabled = @($defaultCode.Enabled | Where-Object { $_ -notin $ValidShellTools })
     $defaultCode.Eager = @($defaultCode.Eager | Where-Object { $_ -notin $ValidShellTools })
     $codeChoice = @{
@@ -956,16 +985,10 @@ function Render-McpConfigJson {
         $envMap["AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"] = $DefaultInlineBytes
         $envMap["AGYRS_SHELL_SCRUB_ENV"] = "0"
     }
-    if ($null -ne (Get-ConfigField $base env)) {
-        foreach ($property in $base.env.PSObject.Properties) {
-            if (-not $hasEnabledShell -and $property.Name.StartsWith("AGYRS_SHELL_", [System.StringComparison]::Ordinal)) {
-                continue
-            }
-            $envMap[$property.Name] = $property.Value
-        }
-    }
-    if ($null -ne (Get-ConfigField $sourceEntry env)) {
-        foreach ($property in $sourceEntry.env.PSObject.Properties) {
+    foreach ($entry in @($base, $sourceEntry)) {
+        $settings = Get-ConfigField $entry env
+        if ($null -eq $settings) { continue }
+        foreach ($property in $settings.PSObject.Properties) {
             if (-not $hasEnabledShell -and $property.Name.StartsWith("AGYRS_SHELL_", [System.StringComparison]::Ordinal)) {
                 continue
             }
@@ -1009,11 +1032,9 @@ function Render-McpConfigJson {
     $hotEnvVal = if ($envMap.Contains("AGYRS_HOT_RELOAD")) { ([string]$envMap["AGYRS_HOT_RELOAD"]).Trim().ToLowerInvariant() } else { "" }
     $hotOptOut = $hotEnvVal -in @("0", "false", "no", "off")
     $extrasWithoutHotReload = @($extras | Where-Object { $_ -cne "--hot-reload" })
-    $allDefaultTools = @($DefaultCodeTools + $DefaultShellTools)
-    $allDefaultEager = @($DefaultCodeEagerTools + $DefaultShellEagerTools)
     $isDefaultAll = ($profile -eq "all") -and (-not $readOnlyMerged) `
-        -and (Test-SameStringSet -A $enabled -B $allDefaultTools) `
-        -and (Test-SameStringSet -A $eager -B $allDefaultEager)
+        -and (Test-SameStringSet -A $enabled -B $ToolManifest.profiles.all) `
+        -and (Test-SameStringSet -A $eager -B $ToolManifest.default_eager_tools)
     $isDefaultCode = ($profile -eq "code") -and (-not $readOnlyMerged) `
         -and (Test-SameStringSet -A $enabled -B $ToolManifest.profiles.code) `
         -and (Test-SameStringSet -A $eager -B $DefaultCodeEagerTools)
@@ -1376,13 +1397,12 @@ try {
     }
     $renderedConfig = Render-McpConfigJson -Template $template -Existing $existingConfig -ReplaceTemplates:$ForceTemplates
     $configDoc = if ($null -ne $renderedConfig) { $renderedConfig | ConvertFrom-Json } else { $existingConfig }
-    $templateDefaults = Read-ToolSelection $template.mcpServers.agyrs ($DefaultCodeTools + $DefaultShellTools) ($DefaultCodeEagerTools + $DefaultShellEagerTools)
+    $candidateSelection = Read-ToolSelection $configDoc.mcpServers.agyrs
     if ($PSBoundParameters.ContainsKey("ToolLoading")) {
-        $selection = Read-ToolSelection $configDoc.mcpServers.agyrs $templateDefaults.Enabled $templateDefaults.Eager
-        Set-ToolLoading $configDoc.mcpServers.agyrs $selection $ToolLoading
+        Set-ToolLoading $configDoc.mcpServers.agyrs $candidateSelection $ToolLoading
         $renderedConfig = ($configDoc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
+        $candidateSelection = Read-ToolSelection $configDoc.mcpServers.agyrs
     }
-    $candidateSelection = Read-ToolSelection $configDoc.mcpServers.agyrs $templateDefaults.Enabled $templateDefaults.Eager
     $serverEnv = Get-ConfigField $configDoc.mcpServers.agyrs 'env'
     $HasShell = ($candidateSelection.Profile -ne "code") -and (@($candidateSelection.Enabled | Where-Object { $_ -in $ValidShellTools }).Count -gt 0)
     $EffectiveRulePath = if ($HasShell) {
