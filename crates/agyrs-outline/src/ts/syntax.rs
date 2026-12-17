@@ -317,7 +317,7 @@ fn collect_syntax_issues(
 /// from its `comparison_operator` grammar rule. Each replacement is an ASCII same-length
 /// comparison operator so every byte offset, line, and column in the retry tree maps 1:1 to
 /// `source`.
-fn normalize_powershell_missing_comparison_ops(source: &str) -> Option<String> {
+pub(super) fn normalize_powershell_missing_comparison_ops(source: &str) -> Option<String> {
     const REPLACEMENTS: [(&[u8], &[u8]); 4] = [
         (b"-cnotin", b"-cmatch"),
         (b"-inotin", b"-imatch"),
@@ -412,20 +412,11 @@ pub(crate) fn check_syntax(path: &Path, source: &str) -> SyntaxCheckReport {
         };
     }
 
-    let Some(mut tree) = parse_tree_for_lang(lang, clean) else {
+    let Some(tree) = parse_tree_for_lang(lang, clean) else {
         return SyntaxCheckReport::unsupported();
     };
     if !tree.root_node().has_error() {
         return SyntaxCheckReport::clean();
-    }
-    if lang == FileLang::PowerShell
-        && let Some(normalized) = normalize_powershell_missing_comparison_ops(clean)
-        && let Some(retry_tree) = parse_tree_for_lang(lang, &normalized)
-    {
-        if !retry_tree.root_node().has_error() {
-            return SyntaxCheckReport::clean();
-        }
-        tree = retry_tree;
     }
 
     let root = tree.root_node();

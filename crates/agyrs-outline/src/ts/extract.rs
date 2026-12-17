@@ -67,8 +67,7 @@ fn new_parser(language: impl Into<tree_sitter::Language>) -> Option<Parser> {
     Some(parser)
 }
 
-/// Parses `source` using a thread-local `Parser` already configured for `lang`.
-pub(crate) fn parse_tree_for_lang(lang: FileLang, source: &str) -> Option<Tree> {
+fn parse_raw_for_lang(lang: FileLang, source: &str) -> Option<Tree> {
     let (slot_idx, language) = grammar(lang)?;
     TS_PARSERS.with(|cell| {
         if let Ok(mut pool) = cell.try_borrow_mut() {
@@ -80,6 +79,19 @@ pub(crate) fn parse_tree_for_lang(lang: FileLang, source: &str) -> Option<Tree> 
         }
         new_parser(language)?.parse(source, None)
     })
+}
+
+/// Parses `source` using a thread-local `Parser` already configured for `lang`.
+pub(crate) fn parse_tree_for_lang(lang: FileLang, source: &str) -> Option<Tree> {
+    let tree = parse_raw_for_lang(lang, source)?;
+    if lang == FileLang::PowerShell
+        && tree.root_node().has_error()
+        && let Some(normalized) = super::syntax::normalize_powershell_missing_comparison_ops(source)
+        && let Some(retry) = parse_raw_for_lang(lang, &normalized)
+    {
+        return Some(retry);
+    }
+    Some(tree)
 }
 
 pub(crate) fn node_line_span(node: Node<'_>, total_lines: usize) -> (usize, usize) {

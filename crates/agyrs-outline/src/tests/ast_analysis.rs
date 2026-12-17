@@ -237,6 +237,32 @@ if ('a' -cnotin @('b')) {
 }
 
 #[test]
+fn call_graph_extracts_powershell_with_case_in_and_notin_without_marking_partial() {
+    let analyzer = TreeSitterAstAnalyzer;
+    let source = "\
+function Read-Candidate {
+    param([string[]]$Allowed)
+    Assert-Before $Allowed
+    if (($args -join ' ') -cnotin $Allowed -or 'a' -cin $Allowed) {
+        return $false
+    }
+    Read-After $Allowed
+}
+";
+    let (graph, _) = analyzer
+        .extract_calls_and_imports(Path::new("sync.ps1"), source)
+        .expect("PowerShell call graph");
+    assert!(!graph.partial, "unexpected partial graph: {graph:?}");
+    let func = graph
+        .functions
+        .iter()
+        .find(|f| f.name == "Read-Candidate")
+        .expect("Read-Candidate function");
+    let callees: Vec<&str> = func.calls.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(callees, ["Assert-Before", "Read-After"]);
+}
+
+#[test]
 fn check_syntax_pinpoints_unclosed_delimiters_past_leading_items() {
     let analyzer = TreeSitterAstAnalyzer;
 
