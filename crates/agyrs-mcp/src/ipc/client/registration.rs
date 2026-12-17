@@ -19,7 +19,7 @@ use tokio::time::{Duration, Instant, timeout};
 pub(super) fn ambiguous_servers(candidates: &[IpcCandidate]) -> String {
     let pids: Vec<_> = candidates.iter().filter_map(|c| c.pid).take(4).collect();
     format!(
-        "Ambiguous checkpoint session: {} candidate servers (PIDs {pids:?}). Specify session_id (CLI --session-id). [effects: none]",
+        "Ambiguous checkpoint session: {} candidate servers (PIDs {pids:?}). Specify session_id (CLI --session-id) using the current full ID from CODEX_THREAD_ID, Antigravity conversationId or AGYRS_SESSION_ID. [effects: none]",
         candidates.len()
     )
 }
@@ -82,6 +82,7 @@ fn collect_unverified_session_candidates(runtime_dir_override: Option<&Path>) ->
             specificity: 0,
             roots_verified: false,
             build_profile: record.build_profile,
+            sessions: record.sessions,
         };
         if is_empty {
             empty_roots.push(cand);
@@ -428,6 +429,7 @@ mod tests {
             specificity: 1,
             roots_verified: true,
             build_profile: None,
+            sessions: Vec::new(),
         }
     }
 
@@ -498,5 +500,47 @@ mod tests {
         let mut roots_only = known.clone();
         roots_only.bound = false;
         assert!(!session_ack_matches(&known, &roots_only));
+    }
+
+    #[test]
+    fn explicit_session_routing_prefers_registered_session_then_same_host() {
+        let hosts = ipc::HostProcesses {
+            identify: |pid| match pid {
+                1 => Some((10, 100)),
+                2 => Some((10, 200)),
+                3 => Some((20, 300)),
+                _ => Some((20, 300)),
+            },
+            terminal_peer: |caller, worker| caller == (20, 300) && worker == (10, 100),
+        };
+        let mut left = candidate(1);
+        left.created_at_ms = 100;
+        left.sessions = vec![agyrs_core::paths::short_str_hash("left")];
+        let mut right = candidate(2);
+        right.created_at_ms = 200;
+        right.sessions = vec![agyrs_core::paths::short_str_hash("right")];
+        let mut same_host = candidate(3);
+        same_host.created_at_ms = 50;
+
+        let mut by_session = vec![right.clone(), same_host.clone(), left.clone()];
+        super::super::prioritize_session_candidates(&mut by_session, "left", &hosts);
+        assert_eq!(by_session[0].pid, Some(1));
+
+        let mut by_host = vec![right.clone(), left.clone(), same_host];
+        super::super::prioritize_session_candidates(&mut by_host, "unregistered", &hosts);
+        assert_eq!(by_host[0].pid, Some(3));
+        assert_eq!(by_host[1].pid, Some(1));
+
+        let msg = ambiguous_servers(&[left, right]);
+        for hint in [
+            "Ambiguous checkpoint session",
+            "session_id",
+            "--session-id",
+            "CODEX_THREAD_ID",
+            "conversationId",
+            "AGYRS_SESSION_ID",
+        ] {
+            assert!(msg.contains(hint), "{msg}");
+        }
     }
 }

@@ -18,11 +18,12 @@ use crate::protocol::McpServer;
 use crate::roots::merge_dynamic_roots;
 use agyrs_core::paths::{
     canonicalize_best_effort, detect_unsafe_fallback_cwd, rel_posix_under, short_path_hash,
+    short_str_hash,
 };
 use parking_lot::Mutex;
 #[cfg(test)]
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -257,6 +258,7 @@ struct SessionRootsState {
     tracked_roots: Vec<PathBuf>,
     extra_roots: Vec<PathBuf>,
     safe_root_cache: HashMap<PathBuf, Option<PathBuf>>,
+    sessions: Arc<agyrs_edits::WorkspaceSessions>,
     // Keep released leases out of memory even if replacing the discovery file failed.
     // Retry once per sync using the latest record under the same lock.
     scope_release_pending: bool,
@@ -316,8 +318,25 @@ impl SessionRootsState {
         (merged, true)
     }
 
+    fn session_hashes(&self) -> Vec<String> {
+        const MAX_DISCOVERY_SESSIONS: usize = 32;
+        let mut hashes = BTreeSet::new();
+        for ids in self.sessions.snapshot().values() {
+            for id in ids {
+                hashes.insert(short_str_hash(id));
+            }
+        }
+        if let Some(id) = agyrs_edits::environment_session_id() {
+            hashes.insert(short_str_hash(&id));
+        }
+        hashes.into_iter().take(MAX_DISCOVERY_SESSIONS).collect()
+    }
+
     fn needs_sync(&self, roots_changed: bool) -> bool {
-        !self.closed && (roots_changed || self.scope_release_pending)
+        !self.closed
+            && (roots_changed
+                || self.scope_release_pending
+                || self.record.sessions != self.session_hashes())
     }
 
     fn flush_if_changed(&mut self) {
@@ -325,13 +344,16 @@ impl SessionRootsState {
             return;
         }
         let (merged, verified) = self.merged_roots();
+        let sessions = self.session_hashes();
         if self.scope_release_pending
             || self.record.roots != merged
             || self.record.roots_verified != verified
+            || self.record.sessions != sessions
         {
             let mut next = self.record.clone();
             next.roots = merged;
             next.roots_verified = verified;
+            next.sessions = sessions;
             if write_discovery_file_atomic(&self.discovery_path, &next).is_ok() {
                 self.record = next;
                 self.scope_release_pending = false;
@@ -638,6 +660,7 @@ pub async fn start_ipc_server_for_tools(
         roots: Vec::new(),
         roots_verified: false,
         default_scopes: Vec::new(),
+        sessions: Vec::new(),
         created_at_ms,
         process_creation_100ns: options.process_creation_100ns,
         build_profile: Some(super::current_ipc_build_profile().to_string()),
@@ -653,10 +676,12 @@ pub async fn start_ipc_server_for_tools(
         tracked_roots: initial_tracked_roots,
         extra_roots: Vec::new(),
         safe_root_cache: HashMap::new(),
+        sessions: Arc::clone(server.sessions()),
         scope_release_pending: false,
         closed: false,
     };
     (state.record.roots, state.record.roots_verified) = state.merged_roots();
+    state.record.sessions = state.session_hashes();
     write_discovery_file_atomic(&discovery_path, &state.record)?;
     let roots_sync = Arc::new(SessionRootsSync {
         state: Mutex::new(state),
@@ -895,6 +920,7 @@ mod tests {
                 .into_iter()
                 .map(|path| (path.clone(), Some(path)))
                 .collect(),
+            sessions: Arc::new(agyrs_edits::WorkspaceSessions::default()),
             scope_release_pending: false,
             closed: false,
         };

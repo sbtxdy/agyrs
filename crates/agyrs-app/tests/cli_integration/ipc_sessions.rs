@@ -260,6 +260,280 @@ async fn blank_read_session_forwards_the_callers_history_over_ipc() {
 }
 
 #[tokio::test]
+async fn ipc_source_coverage_follows_the_caller_and_skips_ambiguous_reads() {
+    let ws = TempDirGuard::new("source-coverage");
+    let root = ws.path();
+    for name in ["inspected", "packed", "analyzed", "anonymous"] {
+        fs::write(
+            root.join(format!("{name}.rs")),
+            format!("pub fn {name}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    let mut host = IpcHost::start(root, &[]).await;
+    host.register(root, "resident").await;
+    for (index, session) in ["resident", "caller", "inherited", "default"]
+        .iter()
+        .enumerate()
+    {
+        host.tool(
+            index as u64 + 10,
+            "checkpoint",
+            json!({"action":"mark", "label":"before", "session_id":session}),
+        )
+        .await;
+    }
+    let inspect = [
+        "inspect",
+        "--mode",
+        "static",
+        "--path",
+        "inspected.rs",
+        "--symbol",
+        "inspected",
+    ];
+    for (args, marker, codex) in [
+        (&inspect[..], "fn inspected", true),
+        (&["pack", "packed.rs"][..], "fn packed", false),
+        (
+            &["analyze", "pack_context", "analyzed.rs"][..],
+            "fn analyzed",
+            true,
+        ),
+    ] {
+        let mut caller = command(host.state.path(), root);
+        if codex {
+            caller
+                .env("AGYRS_SESSION_ID", "inherited")
+                .env("CODEX_THREAD_ID", "caller");
+        } else {
+            caller.env("AGYRS_SESSION_ID", "caller");
+        }
+        let output = timeout(CALL_TIMEOUT, caller.args(args).output())
+            .await
+            .expect("source read timed out")
+            .expect("source read");
+        assert!(output.status.success(), "{args:?}: {}", stderr_str(&output));
+        assert!(
+            stdout_str(&output).contains(marker),
+            "{args:?}: {}",
+            stdout_str(&output)
+        );
+    }
+
+    // Both conversations now own this root. A plain read must still work without an ID.
+    let event = json!({"workspacePaths": [root], "conversationId": "caller"});
+    host.run(root, &["session-start"], Some(&event)).await;
+    let anonymous = host.cli(root, &["pack", "anonymous.rs"]).await;
+    assert!(anonymous.contains("fn anonymous"), "{anonymous}");
+
+    for (id, session, expected) in [
+        (2, "resident", json!([])),
+        (
+            3,
+            "caller",
+            json!(["analyzed.rs", "inspected.rs", "packed.rs"]),
+        ),
+        (4, "inherited", json!([])),
+        (5, "default", json!([])),
+    ] {
+        let result = host
+            .rpc(json!({
+                "jsonrpc": "2.0", "id": id, "method": "tools/call",
+                "params": {"name":"changes", "arguments": {
+                    "cwd":root, "session_id":session, "read_coverage":true, "target":"before"
+                }}
+            }))
+            .await;
+        assert_ne!(result["isError"], true, "session={session}: {result}");
+        let rows = &result["structuredContent"]["read_coverage"];
+        let mut files: Vec<_> = rows
+            .as_array()
+            .expect("read coverage")
+            .iter()
+            .map(|row| row["path"].as_str().expect("covered file"))
+            .collect();
+        files.sort_unstable();
+        assert_eq!(json!(files), expected, "session={session}: {rows}");
+    }
+    host.shutdown().await;
+}
+
+#[tokio::test]
+async fn anonymous_source_reads_do_not_join_either_of_two_same_root_residents() {
+    let ws = TempDirGuard::new("two-readers");
+    let root = ws.path();
+    for name in [
+        "inspected",
+        "packed",
+        "analyzed",
+        "named",
+        "left_inspected",
+        "left_packed",
+        "left_analyzed",
+        "left_read",
+        "right_packed",
+    ] {
+        fs::write(
+            root.join(format!("{name}.rs")),
+            format!("pub fn {name}() {{}}\n"),
+        )
+        .unwrap();
+    }
+    let mut left = IpcHost::start(root, &[]).await;
+    let mut right = IpcHost::start(root, &[]).await;
+    left.register(root, "left").await;
+    right.register(root, "right").await;
+
+    // Register in separate windows, then let a third CLI discover both live workers.
+    let client = TempDirGuard::new("anonymous-reader");
+    let ipc = client.path().join("ipc");
+    fs::create_dir_all(&ipc).unwrap();
+    for host in [&left, &right] {
+        let record = format!("session-{}.json", host.child.id().unwrap());
+        fs::copy(
+            host.state.path().join("ipc").join(&record),
+            ipc.join(record),
+        )
+        .unwrap();
+    }
+    let inspect = ["inspect", "--mode", "static", "--symbol", "inspected"];
+    let left_inspect = ["inspect", "--mode", "static", "--symbol", "left_inspected"];
+    for (args, name, env_var) in [
+        (&inspect[..], "inspected", None),
+        (&["pack", "packed.rs"][..], "packed", None),
+        (
+            &["analyze", "pack_context", "analyzed.rs"][..],
+            "analyzed",
+            None,
+        ),
+        (
+            &["pack", "named.rs"][..],
+            "named",
+            Some(("CODEX_THREAD_ID", "caller")),
+        ),
+        (
+            &left_inspect[..],
+            "left_inspected",
+            Some(("CODEX_THREAD_ID", "left")),
+        ),
+        (
+            &["pack", "left_packed.rs"][..],
+            "left_packed",
+            Some(("AGYRS_SESSION_ID", "left")),
+        ),
+        (
+            &["analyze", "pack_context", "left_analyzed.rs"][..],
+            "left_analyzed",
+            Some(("CODEX_THREAD_ID", "left")),
+        ),
+        (
+            &["read", "--session-id", "left", "left_read.rs"][..],
+            "left_read",
+            None,
+        ),
+        (
+            &["pack", "right_packed.rs"][..],
+            "right_packed",
+            Some(("CODEX_THREAD_ID", "right")),
+        ),
+    ] {
+        let mut cmd = command(client.path(), root);
+        if let Some((key, value)) = env_var {
+            cmd.env(key, value);
+        }
+        let output = timeout(CALL_TIMEOUT, cmd.args(args).output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {}", stderr_str(&output));
+        assert!(
+            stdout_str(&output).contains(&format!("fn {name}")),
+            "{output:?}"
+        );
+    }
+
+    let mut named_hits = 0;
+    for host in [&mut left, &mut right] {
+        let reads = host.tool(2, "read_slices", json!({
+            "dedup":true,"slices":[{"path":"inspected.rs"},{"path":"packed.rs"},{"path":"analyzed.rs"}]
+        })).await;
+        for name in ["inspected", "packed", "analyzed"] {
+            assert!(reads.contains(&format!("fn {name}")), "{reads}");
+        }
+        let named = host
+            .tool(
+                3,
+                "read_slices",
+                json!({
+                    "session_id":"caller", "dedup":true, "slices":[{"path":"named.rs"}]
+                }),
+            )
+            .await;
+        named_hits += usize::from(named.contains("Unchanged"));
+    }
+    assert_eq!(named_hits, 1);
+
+    // Older resident `left` and newer resident `right` each receive their own session's reads.
+    let left_slices = json!([
+        {"path":"left_inspected.rs"},
+        {"path":"left_packed.rs"},
+        {"path":"left_analyzed.rs"},
+        {"path":"left_read.rs"}
+    ]);
+    let left_on_left = left
+        .tool(
+            4,
+            "read_slices",
+            json!({"session_id":"left", "dedup":true, "slices": left_slices}),
+        )
+        .await;
+    let left_on_right = right
+        .tool(
+            4,
+            "read_slices",
+            json!({"session_id":"left", "dedup":true, "slices": left_slices}),
+        )
+        .await;
+    for name in [
+        "left_inspected",
+        "left_packed",
+        "left_analyzed",
+        "left_read",
+    ] {
+        assert!(
+            !left_on_left.contains(&format!("fn {name}")),
+            "{left_on_left}"
+        );
+        assert!(
+            left_on_right.contains(&format!("fn {name}")),
+            "{left_on_right}"
+        );
+    }
+    assert!(left_on_left.contains("Unchanged"), "{left_on_left}");
+
+    let right_on_right = right
+        .tool(
+            5,
+            "read_slices",
+            json!({"session_id":"right", "dedup":true, "slices":[{"path":"right_packed.rs"}]}),
+        )
+        .await;
+    let right_on_left = left
+        .tool(
+            5,
+            "read_slices",
+            json!({"session_id":"right", "dedup":true, "slices":[{"path":"right_packed.rs"}]}),
+        )
+        .await;
+    assert!(right_on_right.contains("Unchanged"), "{right_on_right}");
+    assert!(right_on_left.contains("fn right_packed"), "{right_on_left}");
+
+    left.shutdown().await;
+    right.shutdown().await;
+}
+
+#[tokio::test]
 async fn codex_reload_checks_package_and_sha_then_switches_the_live_worker() {
     let ws = TempDirGuard::new("codex-reload");
     let root = ws.path();

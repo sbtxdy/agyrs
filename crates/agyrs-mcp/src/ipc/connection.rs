@@ -6,7 +6,7 @@ use super::{
     constant_time_eq, is_forwardable_tool, read_bounded_ndjson_line_buf, write_ndjson_value,
 };
 use crate::protocol::{
-    CodeTools, IpcDispatchRejection, ToolCallOverrides, tool_needs_workspace_roots,
+    CodeTools, IpcDispatchRejection, ToolCallOverrides, tool_needs_workspace_roots, tracks_source,
 };
 use agyrs_core::limits::MIN_INLINE_MAX_BYTES;
 use agyrs_core::paths::{
@@ -104,6 +104,13 @@ async fn read_frame_or_shutdown<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
+fn session_id_from_frame(value: &Value) -> Option<&str> {
+    value
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+}
+
 async fn dispatch_call_frame(
     obj: &Map<String, Value>,
     server: &CodeTools,
@@ -149,6 +156,16 @@ async fn dispatch_call_frame(
         Vec::new()
     };
 
+    let session_id = if tracks_source(tool_name, &args)
+        && let Some(raw) = obj.get("coverage_session_id")
+    {
+        let Some(id) = session_id_from_frame(raw) else {
+            return protocol_error("Invalid IPC coverage_session_id");
+        };
+        Some(id.to_owned())
+    } else {
+        None
+    };
     let call = server.call_ipc(
         tool_name,
         args,
@@ -159,6 +176,7 @@ async fn dispatch_call_frame(
             call_timeout_secs: timeout_secs,
             entered_at: Some(std::time::Instant::now()),
             client_workspace_roots,
+            session_id,
             cancel: Some(cancel),
             ..Default::default()
         },
@@ -324,17 +342,12 @@ fn register_session_frame(
         });
     }
 
-    let conversation_id = frame
-        .get("conversation_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control));
+    let conversation_id = frame.get("conversation_id").and_then(session_id_from_frame);
     let warm_index = frame
         .get("warm_index")
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    server.seed_active_roots(&roots);
     if let Some(cid) = conversation_id {
         for root in &roots {
             server.sessions().register_workspace_session(root, cid);
@@ -343,6 +356,10 @@ fn register_session_frame(
         for root in &roots {
             server.sessions().mark_ambiguous(root);
         }
+    }
+    server.seed_active_roots(&roots);
+    if conversation_id.is_some() {
+        server.sync_ipc_roots();
     }
     if let Some(cb) = on_session_registered {
         cb(&roots, conversation_id);
@@ -682,12 +699,21 @@ mod tests {
             definition: json!({ "name": name }),
             handler: Arc::new(|_args, _cwd, overrides| {
                 Box::pin(async move {
+                    assert!(overrides.session_id.is_none(), "unexpected coverage scope");
                     ToolOutput::ok(format!("roots={}", overrides.client_workspace_roots.len()))
                 })
             }),
         };
-        let tools = CodeTools::new(vec![mk_tool("analyze"), mk_tool("batch_search")], false)
-            .with_ipc_only_tools(vec![mk_tool("diagnostics"), mk_tool("semantic_refs")]);
+        let tools = CodeTools::new(
+            vec![
+                mk_tool("analyze"),
+                mk_tool("batch_search"),
+                mk_tool("checkpoint"),
+                mk_tool("apply_edits"),
+            ],
+            false,
+        )
+        .with_ipc_only_tools(vec![mk_tool("diagnostics"), mk_tool("semantic_refs")]);
         let cancel = CancellationToken::new();
 
         for (tool, args, expected) in [
@@ -697,11 +723,14 @@ mod tests {
             ("analyze", json!({ "action": "semantic_refs" }), "roots=2"),
             ("analyze", json!({ "action": "symbol_refs" }), "roots=0"),
             ("batch_search", json!({}), "roots=0"),
+            ("checkpoint", json!({"action":"list"}), "roots=2"),
+            ("apply_edits", json!({}), "roots=2"),
         ] {
             let frame = json!({
                 "v": IPC_PROTOCOL_VERSION,
                 "token": "tok",
                 "tool": tool,
+                "coverage_session_id": "unrelated-reader",
                 "arguments": args
             });
             let reply = dispatch_call_frame(

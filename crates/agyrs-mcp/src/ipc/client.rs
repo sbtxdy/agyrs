@@ -42,6 +42,7 @@ pub(super) struct IpcCandidate {
     pub(super) specificity: usize,
     pub(super) roots_verified: bool,
     pub(super) build_profile: Option<String>,
+    pub(super) sessions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -91,6 +92,7 @@ pub(super) fn collect_candidates_with(
                 specificity: usize::MAX,
                 roots_verified: true,
                 build_profile: None,
+                sessions: Vec::new(),
             }];
         }
     }
@@ -191,6 +193,7 @@ fn discover_residents(
             specificity: depth.unwrap_or(0),
             roots_verified: record.roots_verified,
             build_profile: record.build_profile,
+            sessions: record.sessions,
         });
     }
 
@@ -701,6 +704,10 @@ where
         && let Some(id) = agyrs_edits::environment_session_id()
     {
         call_frame["arguments"]["session_id"] = Value::String(id);
+    } else if crate::protocol::tracks_source(req.tool_name, req.args)
+        && let Some(id) = agyrs_edits::environment_session_id()
+    {
+        call_frame["coverage_session_id"] = Value::String(id);
     }
     let serialized = match serde_json::to_vec(&call_frame) {
         Ok(bytes) if bytes.len() <= MAX_IPC_FRAME_BYTES => bytes,
@@ -830,6 +837,46 @@ fn implicit_route<'a>(
     (route.specificity > 0 && eligible.next().is_none()).then_some(route)
 }
 
+fn host_affinity(
+    candidate: &IpcCandidate,
+    owner: Option<(u32, u64)>,
+    hosts: &super::HostProcesses,
+) -> u8 {
+    let Some(owner) = owner else {
+        return 0;
+    };
+    let Some(host) = candidate.pid.and_then(hosts.identify) else {
+        return 0;
+    };
+    if host == owner {
+        2
+    } else if candidate.roots_verified && (hosts.terminal_peer)(owner, host) {
+        1
+    } else {
+        0
+    }
+}
+
+fn prioritize_session_candidates(
+    candidates: &mut [IpcCandidate],
+    session: &str,
+    hosts: &super::HostProcesses,
+) {
+    if candidates.len() <= 1 {
+        return;
+    }
+    let target_hash = agyrs_core::paths::short_str_hash(session);
+    let owner = (hosts.identify)(std::process::id());
+    candidates.sort_by_key(|candidate| {
+        std::cmp::Reverse((
+            candidate.sessions.iter().any(|hash| hash == &target_hash),
+            host_affinity(candidate, owner, hosts),
+            candidate.specificity,
+            candidate.created_at_ms,
+        ))
+    });
+}
+
 /// Testable helper accepting an explicit discovery directory override.
 pub async fn try_forward_tool_in_dir(
     tool_name: &str,
@@ -846,19 +893,30 @@ pub async fn try_forward_tool_in_dir(
         max_bytes,
         timeout_secs,
     };
-    let implicit = crate::protocol::is_session_tool(tool_name)
-        && args
-            .get("session_id")
-            .and_then(Value::as_str)
-            .is_none_or(|s| s.trim().is_empty())
-        && agyrs_edits::environment_session_id().is_none();
+    let tracks_source = crate::protocol::tracks_source(tool_name, args);
+    let session_tool = crate::protocol::is_session_tool(tool_name);
+    let explicit_session = session_tool
+        .then(|| {
+            args.get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .flatten();
+    let env_session = agyrs_edits::environment_session_id();
+    let requested_session = explicit_session.or(if tracks_source || session_tool {
+        env_session.as_deref()
+    } else {
+        None
+    });
+    let implicit = (tracks_source || session_tool) && requested_session.is_none();
     let purpose = if implicit {
         DiscoveryPurpose::DefaultScope
     } else {
         DiscoveryPurpose::Routing
     };
     let current_profile = super::current_ipc_build_profile();
-    let candidates: Vec<_> = collect_candidates_with(
+    let mut candidates: Vec<_> = collect_candidates_with(
         cwd,
         runtime_dir_override,
         Some(&super::is_owned_process_record_alive),
@@ -871,13 +929,17 @@ pub async fn try_forward_tool_in_dir(
             .is_none_or(|p| p == current_profile)
     })
     .collect();
+    if !implicit && let Some(session) = requested_session {
+        prioritize_session_candidates(&mut candidates, session, &super::HOST_PROCESS);
+    }
     let routes = if implicit && !candidates.is_empty() {
         if candidates.len() == 1 && candidates[0].specificity == 0 {
             return None;
         }
         match implicit_route(&candidates, &super::HOST_PROCESS) {
             Some(route) => std::slice::from_ref(route),
-            _ if tool_name == "read_slices" => return None,
+            // An unscoped source read can run locally without recording it in another window.
+            _ if tracks_source || tool_name == "read_slices" => return None,
             _ => {
                 return Some(ToolOutput::err(registration::ambiguous_servers(
                     &candidates,

@@ -178,6 +178,9 @@ pub struct SessionDiscoveryRecord {
     /// Checkpoint workspace hashes reserved before a new root becomes routable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub default_scopes: Vec<String>,
+    /// Short hashes (`short_str_hash`) of registered conversation sessions on this worker.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
     #[serde(default)]
     pub created_at_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

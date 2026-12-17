@@ -82,6 +82,7 @@ fn discovery_record_round_trips_and_matches_deepest_root() {
         roots: vec![],
         roots_verified: false,
         default_scopes: Vec::new(),
+        sessions: Vec::new(),
         created_at_ms: 12345,
         process_creation_100ns: None,
         build_profile: Some("debug".to_string()),
@@ -212,6 +213,7 @@ async fn live_ipc_roundtrip_auth_rejection_tool_filter_and_stale_cleanup() {
         roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
         roots_verified: true,
         default_scopes: Vec::new(),
+        sessions: Vec::new(),
         created_at_ms: 1,
         process_creation_100ns: None,
         build_profile: None,
@@ -374,6 +376,7 @@ async fn stalled_ipc_peer_falls_back_within_handshake_budget() {
         roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
         roots_verified: true,
         default_scopes: Vec::new(),
+        sessions: Vec::new(),
         created_at_ms: now_unix_ms(),
         process_creation_100ns: None,
         build_profile: None,
@@ -511,6 +514,7 @@ async fn shutdown_drains_inflight_ipc_tool_and_apply_edits_never_replays_on_prot
         roots: vec![canonicalize_best_effort(&ws).to_string_lossy().into_owned()],
         roots_verified: true,
         default_scopes: Vec::new(),
+        sessions: Vec::new(),
         created_at_ms: now_unix_ms(),
         process_creation_100ns: None,
         build_profile: None,
@@ -1289,6 +1293,7 @@ fn discovery_scan_orders_newest_first_and_sweeps_over_64_stale_files() {
             roots: vec![ws_str.clone()],
             roots_verified: true,
             default_scopes: Vec::new(),
+            sessions: Vec::new(),
             created_at_ms: now.saturating_sub(100_000),
             process_creation_100ns: None,
             build_profile: None,
@@ -1310,6 +1315,7 @@ fn discovery_scan_orders_newest_first_and_sweeps_over_64_stale_files() {
         roots: vec![ws_str],
         roots_verified: true,
         default_scopes: Vec::new(),
+        sessions: Vec::new(),
         created_at_ms: now.saturating_sub(50_000),
         process_creation_100ns: Some(4242),
         build_profile: None,
@@ -1414,6 +1420,7 @@ async fn build_profile_isolates_tool_forwarding_while_keeping_cross_profile_inva
             roots: vec![ws_str.clone()],
             roots_verified: true,
             default_scopes: Vec::new(),
+            sessions: Vec::new(),
             created_at_ms: now.saturating_add(10_000 + u64::from(i)),
             process_creation_100ns: None,
             build_profile: Some(foreign_profile.to_string()),
@@ -1642,6 +1649,15 @@ async fn register_session_notifies_hook_and_forwards_analyze_over_ipc() {
             rejected.text
         );
         assert!(rejected.text.contains("session_id") && !rejected.text.contains("conv-reg-"));
+        for hint in [
+            "Registered session hashes",
+            "full ID",
+            "CODEX_THREAD_ID",
+            "conversationId",
+            "AGYRS_SESSION_ID",
+        ] {
+            assert!(rejected.text.contains(hint), "{}", rejected.text);
+        }
     }
     assert!(!ws.join("rejected.txt").exists());
 
@@ -1990,6 +2006,7 @@ mod mock_invalidation {
                 .collect(),
             roots_verified: true,
             default_scopes: Vec::new(),
+            sessions: Vec::new(),
             created_at_ms: now_unix_ms(),
             process_creation_100ns: None,
             build_profile: Some(current_ipc_build_profile().to_string()),

@@ -50,6 +50,12 @@ pub(crate) fn is_session_tool(name: &str) -> bool {
         )
 }
 
+/// These tools record read coverage without accepting a session_id argument.
+pub(crate) fn tracks_source(name: &str, args: &Map<String, Value>) -> bool {
+    matches!(name, "inspect" | "pack_context")
+        || (name == "analyze" && args.get("action").and_then(Value::as_str) == Some("pack_context"))
+}
+
 pub(crate) fn blank_read_session(value: &Value) -> bool {
     value
         .as_str()
@@ -442,10 +448,9 @@ impl CodeTools {
     ) -> ToolOutput {
         // Hook diagnostics resolve a session inside lsp_status. Ordinary LSP
         // status queries still route independently of checkpoint ownership.
-        let tracks_source = matches!(tool.name.as_str(), "inspect" | "pack_context")
-            || (tool.name == "analyze"
-                && args.get("action").and_then(Value::as_str) == Some("pack_context"));
-        let sessions = if is_session_tool(&tool.name) || tool.name == "lsp_status" || tracks_source
+        let sessions = if is_session_tool(&tool.name)
+            || tool.name == "lsp_status"
+            || tracks_source(&tool.name, &args)
         {
             self.sessions.for_request()
         } else {

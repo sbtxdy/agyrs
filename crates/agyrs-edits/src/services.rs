@@ -184,16 +184,18 @@ impl WorkspaceSessions {
         if ids.len() == 1 {
             return Ok(ids.first().expect("a single session").clone());
         }
-        let choices = if ids.is_empty() {
-            "no exclusive host among matching servers".to_owned()
+        let detail = if ids.is_empty() {
+            "No exclusive host among matching servers.".to_owned()
         } else {
-            ids.iter()
+            let hashes = ids
+                .iter()
                 .map(|id| short_str_hash(id))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", ");
+            format!("Registered session hashes (sample, for reference only): {hashes}.")
         };
         Err(format!(
-            "Ambiguous checkpoint session for {}. Active sessions: {choices}. Specify session_id (CLI --session-id) using the full ID. [effects: none]",
+            "Ambiguous checkpoint session for {}. {detail} Specify session_id (CLI --session-id) using the current full ID from CODEX_THREAD_ID, Antigravity conversationId or AGYRS_SESSION_ID. [effects: none]",
             workspace.display()
         ))
     }
