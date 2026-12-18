@@ -9,6 +9,7 @@ mod profile_tests;
 #[cfg(test)]
 mod retrieval_tests;
 
+use crate::dep_graph::SourceVersions;
 use crate::diff_impact::callers_filter::collect_rust_inline_test_ranges;
 use crate::refs::{discover_definitions, parse_symbol_query};
 use crate::workspace_io::Report;
@@ -44,6 +45,8 @@ struct Context<'a> {
     incomplete: bool,
     missing_grammars: BTreeSet<&'static str>,
     last_source: Option<Source>,
+    borrowed: rank::BorrowedSources,
+    verified: SourceVersions,
 }
 
 type Sections = Vec<(&'static str, Vec<String>)>;
@@ -164,14 +167,48 @@ impl Context<'_> {
     }
 
     fn sections(&mut self, files: &[WalkedFile], query: &Query) -> Sections {
+        // Rank borrowed text provisionally. The reverse graph must check live
+        // versions after sync anyway, so use that observation for both readers.
+        self.borrowed = rank::cached_sources(self, files);
+        let incomplete = self.incomplete;
+        let missing = self.missing_grammars.clone();
+        let (mut result, direct) = self.search_sections(files, query);
+        if rank::retain_current_sources(self, files) {
+            return result;
+        }
+        if self.expired() {
+            // Only direct implementation hits were independently checked by
+            // source(). A stale document can invalidate every inferred link.
+            self.incomplete = true;
+            result.truncate(1);
+            let mut confirmed = direct.into_iter();
+            result[0].1.retain(|_| confirmed.next().unwrap_or(false));
+            return result;
+        }
+
+        // A changed source can alter even unrelated scores and local links.
+        // Recompute once, reading only the missing and changed files from disk.
+        self.verified.clear();
+        self.last_source = None;
+        self.missing_grammars = missing;
+        self.incomplete = incomplete;
+        self.search_sections(files, query).0
+    }
+
+    fn search_sections(&mut self, files: &[WalkedFile], query: &Query) -> (Sections, Vec<bool>) {
         let (hits, clues) = rank::search(self, files, query);
         #[cfg(test)]
         profile_tests::mark("rerank", hits.len());
         self.ranked_sections(hits, clues)
     }
 
-    fn ranked_sections(&mut self, mut hits: Vec<rank::Hit>, mut clues: Vec<String>) -> Sections {
+    fn ranked_sections(
+        &mut self,
+        mut hits: Vec<rank::Hit>,
+        mut clues: Vec<String>,
+    ) -> (Sections, Vec<bool>) {
         let mut code = Vec::new();
+        let mut direct = Vec::new();
         let mut impact = impact::Impact::default();
         for hit in hits
             .iter_mut()
@@ -211,6 +248,7 @@ impl Context<'_> {
                 profile_tests::mark("evidence", 0);
                 impact = self.impact(&hit.path, owner.as_ref(), None);
             }
+            direct.push(hit.association.is_empty());
             code.push(hit.render(owner.map(|owner| (owner.name, owner.line))));
         }
         let group = |kind| {
@@ -229,7 +267,7 @@ impl Context<'_> {
             ("Related tests", group(Group::Test)),
             ("Docs", group(Group::Doc)),
         ]);
-        sections
+        (sections, direct)
     }
 }
 
@@ -383,6 +421,8 @@ pub(super) async fn run(
             incomplete: false,
             missing_grammars: BTreeSet::new(),
             last_source: None,
+            borrowed: Default::default(),
+            verified: Default::default(),
         };
         if request.is_closed() {
             return ToolOutput::err("Cancelled before task_context scan.");

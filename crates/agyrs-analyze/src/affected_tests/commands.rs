@@ -43,14 +43,15 @@ fn from_directory(root: &Path, dir: &Path, command: String) -> Option<String> {
 }
 
 pub(super) fn nearest_manifest(root: &Path, path: &Path, name: &str) -> Option<PathBuf> {
-    nearest_manifest_in(root, path.parent()?, name)
-}
-
-fn nearest_manifest_in(root: &Path, dir: &Path, name: &str) -> Option<PathBuf> {
-    dir.ancestors()
+    path.parent()?
+        .ancestors()
         .take_while(|p| p.starts_with(root))
         .map(|dir| dir.join(name))
         .find(|p| p.is_file())
+}
+
+fn has_cargo_manifest(dir: &Path) -> bool {
+    dir.join("Cargo.toml").is_file()
 }
 
 pub(super) fn nearest_python_project_dir(root: &Path, path: &Path) -> Option<PathBuf> {
@@ -231,6 +232,9 @@ pub(super) struct Packages<'a> {
     root: &'a Path,
     workspace: CargoWorkspace,
     cargo: HashMap<PathBuf, Option<CargoPackage>>,
+    // Sibling directories share presence probes. Files in the same directory
+    // also reuse the nearest manifest until the next selection pass.
+    cargo_probes: HashMap<PathBuf, bool>,
     cargo_manifests: HashMap<PathBuf, Option<PathBuf>>,
     js: HashMap<PathBuf, Option<JsPackage>>,
 }
@@ -254,43 +258,73 @@ impl<'a> Packages<'a> {
             root,
             workspace,
             cargo,
+            cargo_probes: HashMap::new(),
             cargo_manifests: HashMap::new(),
             js: HashMap::new(),
         }
     }
 
-    // Only the coverage check may need to examine tests across the entire repo.
+    pub(super) fn cargo_manifest(&mut self, path: &Path) -> Option<PathBuf> {
+        let dir = path.parent()?;
+        if let Some(manifest) = self.cargo_manifests.get(dir) {
+            return manifest.clone();
+        }
+        let manifest = dir
+            .ancestors()
+            .take_while(|p| p.starts_with(self.root))
+            .find(|ancestor| {
+                *self
+                    .cargo_probes
+                    .entry(ancestor.to_path_buf())
+                    .or_insert_with(|| has_cargo_manifest(ancestor))
+            })
+            .map(|ancestor| ancestor.join("Cargo.toml"));
+        self.cargo_manifests
+            .insert(dir.to_owned(), manifest.clone());
+        manifest
+    }
+
+    // Probe each directory once in parallel. Only misses need another level.
     pub(super) fn cache_cargo_manifests(&mut self, sources: &[String], deadline: Instant) {
-        let dirs: HashSet<_> = sources
+        let mut dirs: HashSet<_> = sources
             .iter()
             .filter(|rel| rel.ends_with(".rs"))
             .filter_map(|rel| Path::new(rel).parent())
-            .collect();
-        let found: Vec<_> = dirs
-            .into_par_iter()
+            .collect::<HashSet<_>>()
+            .into_iter()
             .map(|rel| self.root.join(rel))
-            .filter(|dir| !self.cargo_manifests.contains_key(dir) && Instant::now() < deadline)
-            .map(|dir| {
-                let manifest = nearest_manifest_in(self.root, &dir, "Cargo.toml");
-                (dir, manifest)
-            })
+            .filter(|dir| dir.starts_with(self.root))
             .collect();
-        self.cargo_manifests.extend(found);
+        while !dirs.is_empty() && Instant::now() < deadline {
+            let probes: Vec<_> = dirs
+                .par_drain()
+                .filter(|dir| !self.cargo_probes.contains_key(dir) && Instant::now() < deadline)
+                .map(|dir| {
+                    let found = has_cargo_manifest(&dir);
+                    (dir, found)
+                })
+                .collect();
+            for (dir, found) in probes {
+                if !found
+                    && dir != self.root
+                    && let Some(parent) = dir.parent()
+                {
+                    dirs.insert(parent.to_owned());
+                }
+                self.cargo_probes.insert(dir, found);
+            }
+        }
     }
 
     pub(super) fn rust(&mut self, rel: &str) -> Option<(Check, bool)> {
         let path = self.root.join(rel);
-        let manifest = self
-            .cargo_manifests
-            .entry(path.parent()?.to_owned())
-            .or_insert_with(|| nearest_manifest(self.root, &path, "Cargo.toml"))
-            .as_ref()?;
+        let manifest = self.cargo_manifest(&path)?;
         let dir = manifest.parent()?;
         let package = self
             .cargo
             .entry(manifest.clone())
             .or_insert_with(|| {
-                let raw = read_bounded_text(manifest, MAX_MANIFEST)?;
+                let raw = read_bounded_text(&manifest, MAX_MANIFEST)?;
                 let info = parse_cargo_toml_str(&raw);
                 CargoPackage::new(self.root, dir, &self.workspace, &info, &raw)
             })

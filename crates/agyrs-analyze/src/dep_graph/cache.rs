@@ -76,7 +76,7 @@ pub(super) fn execute_on_synced_repo(
     ast_analyzer: &dyn AstAnalyzer,
     engine: &WorkspaceEngine,
     repo: &RepoHandle,
-    sink: CachedGraphSink<'_>,
+    mut sink: CachedGraphSink<'_>,
 ) -> Option<ToolOutput> {
     #[cfg(test)]
     let _ = crate::diff_impact::run_post_sync_test_hook(repo.root());
@@ -680,6 +680,19 @@ pub(super) fn execute_on_synced_repo(
             // Probe live disk fingerprints and change stamps OUTSIDE both locks so lagged OS
             // watcher events and same-size/same-mtime rewrites cannot bypass Step 3.
             let probed = probe_live_states(candidates);
+            if let CachedGraphSink::Reverse { reached, .. } = &mut sink {
+                // Validate text already used for ranking. Later readers must
+                // still check for writes that follow this graph probe.
+                reached.verified.reserve(probed.len());
+                for (task, live) in &probed {
+                    if task.stamp != FileChangeStamp::default()
+                        && task.ram_text.is_some()
+                        && *live == Some((task.fingerprint, task.stamp))
+                    {
+                        reached.verified.insert(task.file_id, task.revision());
+                    }
+                }
+            }
             let mut guard = cache_ext.inner.lock();
             if guard.is_stale(version) {
                 return None;

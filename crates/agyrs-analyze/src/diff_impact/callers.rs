@@ -19,7 +19,7 @@ use agyrs_core::lang::{
     FileLang, detect_file_lang, is_code_file_for_callers, powershell_command_name,
 };
 use agyrs_core::paths::canonicalize_best_effort;
-use agyrs_core::workspace::{FileFingerprint, TrigramQueryResult, WorkspaceEngine};
+use agyrs_core::workspace::{FileFingerprint, SyncedCatalog, TrigramQueryResult, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest};
 use rayon::prelude::*;
 use regex::Regex;
@@ -160,6 +160,7 @@ struct CallerScanFile {
 
 pub(crate) enum CallerSource<'a> {
     Workspace(Option<&'a WorkspaceEngine>),
+    WorkspaceForChecks(Option<&'a WorkspaceEngine>),
     /// All files are from the same Git version or in-memory patch preview.
     Snapshot {
         files: Vec<(String, String)>,
@@ -170,6 +171,7 @@ pub(crate) enum CallerSource<'a> {
 #[derive(Default)]
 pub(crate) struct CallerScanResult {
     pub reports: Vec<CallerReport>,
+    pub synced_catalog: Option<SyncedCatalog>,
     pub truncated: bool,
     pub stale_ram_detected: bool,
     pub missing_grammars: BTreeSet<&'static str>,
@@ -355,8 +357,11 @@ fn scan(
         false
     };
     let historical = matches!(&source, CallerSource::Snapshot { .. });
+    let for_checks = matches!(&source, CallerSource::WorkspaceForChecks(_));
     let (workspace_engine, mut scan_files) = match source {
-        CallerSource::Workspace(engine) => (engine, None),
+        CallerSource::Workspace(engine) | CallerSource::WorkspaceForChecks(engine) => {
+            (engine, None)
+        }
         CallerSource::Snapshot { files, partial } => {
             let files = files
                 .into_iter()
@@ -378,17 +383,18 @@ fn scan(
             )
         }
     };
+    let mut synced_catalog = None;
     if let Some(engine) = workspace_engine {
         let repo = engine.get_or_create_repo(repo_root);
         if repo.root() == canonicalize_best_effort(repo_root) {
-            repo.sync_if_needed(true);
-            let state = repo.read_state();
-            if state.initialized
-                && !state.has_symlinks
-                && !state.catalog_truncated
-                && state.content_loaded
-                && !state.content_partial
-            {
+            let (state, catalog) = if for_checks {
+                repo.sync_for_catalog_reuse()
+            } else {
+                repo.sync_if_needed(true);
+                (repo.read_state(), None)
+            };
+            if state.has_full_healthy_content() {
+                synced_catalog = catalog;
                 let mut known_files = HashSet::new();
                 let mut eligible_indices: Vec<usize> = Vec::new();
                 let mut truncated = false;
@@ -972,10 +978,12 @@ fn scan(
         })
         .collect();
 
+    let stale_ram_detected = stale_ram_detected.load(Ordering::Relaxed);
     CallerScanResult {
         reports,
+        synced_catalog: synced_catalog.filter(|_| !stale_ram_detected),
         truncated: walked_truncated || incomplete.load(Ordering::Relaxed),
-        stale_ram_detected: stale_ram_detected.load(Ordering::Relaxed),
+        stale_ram_detected,
         missing_grammars: missing_grammars.into_inner(),
     }
 }

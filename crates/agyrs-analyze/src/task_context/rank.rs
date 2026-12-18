@@ -839,7 +839,7 @@ pub(super) struct Hit {
     exact: bool,
     scope: u64,
     excerpt: String,
-    association: String,
+    pub(super) association: String,
 }
 
 impl Hit {
@@ -870,7 +870,7 @@ impl Hit {
     }
 }
 
-pub(super) use retrieval::is_document;
+pub(super) use retrieval::{BorrowedSources, cached_sources, is_document, retain_current_sources};
 
 pub(super) fn search(
     context: &mut Context<'_>,

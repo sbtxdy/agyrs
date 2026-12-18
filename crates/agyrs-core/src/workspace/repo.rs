@@ -577,32 +577,38 @@ impl RepoHandle {
         self.sync_content(want_content, &[]);
     }
 
+    // A concurrent sync may already have drained the dirty queue without
+    // publishing its new state. Check again while the queue is locked.
+    pub(super) fn sync_is_idle(&self, check_unreadable: bool) -> bool {
+        let dirty = self.dirty.lock();
+        let now = Instant::now();
+        let unreadable_due = check_unreadable
+            && dirty
+                .pending_unreadable
+                .values()
+                .any(|(_, retry_after, _)| *retry_after <= now);
+        !self.sync_in_flight.load(Ordering::Acquire)
+            && !dirty.full_rescan
+            && !dirty.restart_watcher
+            && dirty.dirty_paths.is_empty()
+            && dirty.forced_rehash_paths.is_empty()
+            && !dirty.force_rehash_all
+            && !dirty.git_meta_dirty
+            && !dirty.worktree_event_dirty
+            && !dirty.has_pending_outputs()
+            && !unreadable_due
+    }
+
     pub(super) fn sync_content(&self, want_content: bool, requested: &[SearchContentScope]) {
         // Ultra-fast warm path: skip only when no sync is in flight and no dirty events exist.
         // Re-check `sync_in_flight` while holding `dirty` so a concurrent sync that already
         // drained `dirty` cannot be bypassed before committing its new state.
         if !self.sync_in_flight.load(Ordering::Acquire) {
             let state = self.state.read();
-            if state.can_serve_warm_fast_path(want_content, requested) {
-                let dirty = self.dirty.lock();
-                let now = Instant::now();
-                let unreadable_due = (want_content || state.trigrams.is_some())
-                    && dirty
-                        .pending_unreadable
-                        .values()
-                        .any(|(_, retry_after, _)| *retry_after <= now);
-                if !self.sync_in_flight.load(Ordering::Acquire)
-                    && !dirty.full_rescan
-                    && dirty.dirty_paths.is_empty()
-                    && dirty.forced_rehash_paths.is_empty()
-                    && !dirty.force_rehash_all
-                    && !dirty.git_meta_dirty
-                    && !dirty.worktree_event_dirty
-                    && !dirty.has_pending_outputs()
-                    && !unreadable_due
-                {
-                    return;
-                }
+            if state.can_serve_warm_fast_path(want_content, requested)
+                && self.sync_is_idle(want_content || state.trigrams.is_some())
+            {
+                return;
             }
         }
 

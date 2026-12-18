@@ -6,7 +6,7 @@ mod history;
 mod inventory;
 mod ranking;
 
-use crate::dep_graph::{detect_dep_graph_root, infer_dep_graph_probe_start};
+use crate::dep_graph::{SourceVersions, detect_dep_graph_root, infer_dep_graph_probe_start};
 use crate::test_source::rust_source_has_tests;
 use crate::workspace_io::{
     DualBudget, Report, compute_checks_budget, read_bounded_text, resolve_canonical_paths,
@@ -14,7 +14,9 @@ use crate::workspace_io::{
 };
 use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rayon_bridge::spawn_rayon;
-use agyrs_core::workspace::{FileChangeStamp, IndexedDecodeKind, RepoHandle, WorkspaceEngine};
+use agyrs_core::workspace::{
+    FileChangeStamp, IndexedDecodeKind, RepoHandle, SyncedCatalog, WorkspaceEngine,
+};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use commands::Check;
 use ranking::ranked_checks;
@@ -160,12 +162,33 @@ pub fn tier_one_checks(
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
 ) -> Vec<String> {
-    ranked_checks(root, vec![path], analyzer, engine, deadline, true)
-        .0
+    tier_one_with_sources(root, path, analyzer, engine, deadline, None).0
+}
+
+pub(crate) fn tier_one_with_sources(
+    root: &Path,
+    path: String,
+    analyzer: &dyn AstAnalyzer,
+    engine: Option<&WorkspaceEngine>,
+    deadline: Instant,
+    synced_catalog: Option<SyncedCatalog>,
+) -> (Vec<String>, SourceVersions) {
+    let result = ranked_checks(
+        root,
+        vec![path],
+        analyzer,
+        engine,
+        deadline,
+        true,
+        synced_catalog,
+    );
+    let commands = result
+        .ranked
         .into_iter()
         .filter(|(_, reason)| reason.priority.tier() == 1)
         .map(|(command, _)| command)
-        .collect()
+        .collect();
+    (commands, result.verified)
 }
 
 pub(crate) fn suggest(
@@ -184,11 +207,11 @@ pub(crate) fn suggest(
             coverage,
         );
     }
-    let (ranked, incomplete) = ranked_checks(root, paths, analyzer, engine, deadline, false);
-    if incomplete {
+    let result = ranked_checks(root, paths, analyzer, engine, deadline, false, None);
+    if result.incomplete {
         coverage.scan_gap("test_discovery_limit");
     }
-    render_checks(&ranked, budget, coverage)
+    render_checks(&result.ranked, budget, coverage)
 }
 
 fn render_checks(
@@ -363,6 +386,38 @@ pub(crate) async fn for_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cargo_ancestor_lookups_share_hits_and_misses_only_within_one_selection() {
+        let ws = crate::tests::TempDirGuard::new("cargo-ancestors");
+        let root = ws.path();
+        ws.write("Cargo.toml", "[package]\nname='outer'\n");
+        ws.write("pkg/Cargo.toml", "[package]\nname='inner'\n");
+        let mut packages = commands::Packages::new(root);
+        packages.cache_cargo_manifests(
+            &["pkg/src/a/mod.rs".into(), "pkg/src/b/mod.rs".into()],
+            Instant::now() + std::time::Duration::from_secs(10),
+        );
+
+        // A sibling reuses both the missing src manifest and the enclosing package.
+        ws.write("pkg/src/Cargo.toml", "[package]\nname='new'\n");
+        std::fs::remove_file(root.join("pkg/Cargo.toml")).unwrap();
+        let sibling = root.join("pkg/src/c/mod.rs");
+        assert_eq!(
+            packages.cargo_manifest(&sibling),
+            Some(root.join("pkg/Cargo.toml"))
+        );
+
+        let mut next = commands::Packages::new(root);
+        assert_eq!(
+            next.cargo_manifest(&sibling),
+            Some(root.join("pkg/src/Cargo.toml"))
+        );
+        assert_eq!(
+            next.cargo_manifest(&root.join("pkg/tests/test.rs")),
+            Some(root.join("Cargo.toml"))
+        );
+    }
 
     #[test]
     fn tier_one_keeps_covering_commands_with_and_without_workspace_index() {
@@ -607,7 +662,7 @@ mod tests {
         let repo = engine.get_or_create_repo(ws.path());
         repo.sync_if_needed(true);
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        let load = || inventory::load(repo.root(), &[], Some(&repo), deadline);
+        let load = || inventory::load(repo.root(), &[], Some(&repo), deadline, None);
         let initial = load();
         assert!(Arc::ptr_eq(&initial, &load()));
 
@@ -618,13 +673,17 @@ mod tests {
             std::fs::create_dir(&test_dir).unwrap();
             std::fs::write(test_dir.join("leaf.rs"), "#[test] fn runs() {}\n").unwrap();
         });
-        let (ranked, incomplete) = ranked_checks(
+        let synced_catalog = repo.sync_for_catalog_reuse().1;
+        let ranking::RankedChecks {
+            ranked, incomplete, ..
+        } = ranked_checks(
             repo.root(),
             vec!["src/leaf.rs".into()],
             &TreeSitterAstAnalyzer,
             Some(&engine),
             deadline,
             true,
+            synced_catalog,
         );
         assert!(!incomplete);
         let updated = load();
@@ -673,7 +732,8 @@ mod tests {
         let ws = crate::tests::TempDirGuard::new("rust-test-source");
         let source = "src/lib.rs";
         let legacy = "src/legacy.rs";
-        ws.write(source, "pub fn plain() {}\n");
+        let plain = "#[xxxx] fn plain() {}\n";
+        ws.write(source, plain);
         ws.write_bytes(legacy, b"// \xd6\xd0\n#[test] fn check() {}\n");
         let engine = WorkspaceEngine::new_default();
         let repo = engine.get_or_create_repo(ws.path());
@@ -695,6 +755,31 @@ mod tests {
             read(legacy).as_ref(),
             read_bounded_text(&ws.path().join(legacy), 1024).expect("disk decoding")
         );
+        // The graph saw the original revision. A later reader must still
+        // detect an edit made before the watcher delivers its notification.
+        let reached = crate::dep_graph::reverse_dependents(
+            repo.root(),
+            &[source.into()],
+            &TreeSitterAstAnalyzer,
+            Some((&engine, &repo)),
+            Instant::now() + std::time::Duration::from_secs(10),
+            false,
+        );
+        let id = {
+            let state = repo.read_state();
+            state.files[state.path_to_idx[source]].id
+        };
+        assert!(reached.verified.contains_key(&id));
+        let path = ws.path().join(source);
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        ws.write(source, &plain.replace("xxxx", "test"));
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(rust_source_has_tests(&read(source)));
         ws.write(source, "#[test] fn newly_added() {}\n");
         assert!(rust_source_has_tests(&read(source)));
     }

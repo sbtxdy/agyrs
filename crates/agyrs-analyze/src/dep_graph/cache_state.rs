@@ -109,8 +109,18 @@ pub(super) fn probe_live_states(
     candidates: Vec<ExtractTask>,
 ) -> Vec<(ExtractTask, Option<(FileFingerprint, FileChangeStamp)>)> {
     if candidates.len() >= 64 {
+        // Limit concurrent metadata queries on wide pools. Rayon bisects indexed
+        // iterators, so a quarter-batch minimum allows at most four chunks.
+        // Smaller pools benefit from finer-grained work stealing.
+        const MAX_PROBE_CHUNKS: usize = 4;
+        let min_len = if rayon::current_num_threads() > MAX_PROBE_CHUNKS {
+            candidates.len() / MAX_PROBE_CHUNKS
+        } else {
+            1
+        };
         candidates
             .into_par_iter()
+            .with_min_len(min_len)
             .map(|task| {
                 let live = FileChangeStamp::probe_regular_file(&task.abs_path);
                 (task, live)
@@ -154,6 +164,10 @@ impl RenderEdges {
 }
 
 type SourceRevision = (u64, FileChangeStamp);
+
+/// Indexed file IDs and their handle-verified revisions for one reverse scan.
+/// A missing entry requires a live check, including on disk fallback.
+pub(crate) type SourceVersions = HashMap<u32, SourceRevision>;
 
 #[derive(Default)]
 pub(super) struct DepGraphCacheState {

@@ -1,9 +1,10 @@
 use super::{Context, Owner, Sections};
+use crate::affected_tests::tier_one_with_sources;
 use crate::diff_impact::callers::{
     CallerMatchKind, CallerSource, CallerTarget, scan_callers_with_filter,
 };
 use crate::identity::SiteKind;
-use crate::inspection::{compatible_source, tier_one_checks};
+use crate::inspection::compatible_source;
 use agyrs_core::lang::{FileLang, detect_file_lang, is_test_path, symbol_name_eq};
 use std::collections::HashSet;
 use std::path::Path;
@@ -124,6 +125,7 @@ impl Context<'_> {
         qualifier: Option<&str>,
     ) -> Impact {
         let mut impact = Impact::default();
+        let mut synced_catalog = None;
         if let Some(owner) = owner.filter(|owner| !owner.test) {
             let mut targets = vec![target(path, owner, qualifier)];
             if let Some((sibling, note)) = self.shared_entry(path, owner) {
@@ -147,7 +149,7 @@ impl Context<'_> {
                     group,
                     64,
                     self.analyzer,
-                    CallerSource::Workspace(self.engine),
+                    CallerSource::WorkspaceForChecks(self.engine),
                     self.deadline,
                     if common_entry(&group[0].bare_name) {
                         Some(&compatible)
@@ -156,6 +158,7 @@ impl Context<'_> {
                     },
                 );
                 self.incomplete |= results.truncated;
+                synced_catalog = results.synced_catalog;
                 self.missing_grammars.extend(results.missing_grammars);
                 reports.extend(results.reports);
             }
@@ -243,12 +246,13 @@ impl Context<'_> {
             self.incomplete = true;
             return impact;
         }
-        impact.checks = tier_one_checks(
+        (impact.checks, self.verified) = tier_one_with_sources(
             self.root,
             path.into(),
             self.analyzer,
             self.engine,
             self.deadline,
+            synced_catalog,
         );
         impact.checks.truncate(3);
         #[cfg(test)]

@@ -2,6 +2,8 @@
 
 mod revalidate;
 
+pub use revalidate::SyncedCatalog;
+
 use super::FileChangeStamp;
 use super::SearchContentScope;
 use super::ast_cache::FileFingerprint;

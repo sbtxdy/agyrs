@@ -28,6 +28,7 @@ pub use repo::{
     IndexedDecodeKind, IndexedDir, IndexedFile, RepoHandle, RepoState, cmp_dfs_posix,
     is_agy_transient_file,
 };
+pub use sync::SyncedCatalog;
 pub use trigram::{TrigramIndex, TrigramQueryResult};
 
 use crate::paths::{

@@ -3,17 +3,23 @@ use super::inventory::{self, Inventory};
 use super::{
     Checks, Evidence, Priority, Reason, add, family, rank, rust_source_has_tests, rust_test_source,
 };
-use crate::dep_graph::reverse_dependents;
+use crate::dep_graph::{SourceVersions, reverse_dependents};
 use crate::workspace_io::{is_posix_path_in_dir, read_bounded_text};
 use agyrs_core::AstAnalyzer;
 use agyrs_core::lang::{FileLang, detect_file_lang, named_js_test, test_base};
 use agyrs_core::paths::rel_posix_under;
-use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
+use agyrs_core::workspace::{RepoHandle, SyncedCatalog, WorkspaceEngine};
 use rayon::prelude::*;
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::time::Instant;
+
+pub(super) struct RankedChecks {
+    pub(super) ranked: Vec<(String, Reason)>,
+    pub(super) incomplete: bool,
+    pub(super) verified: SourceVersions,
+}
 
 pub(super) fn ranked_checks(
     root: &Path,
@@ -22,7 +28,8 @@ pub(super) fn ranked_checks(
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
     tier_one_only: bool,
-) -> (Vec<(String, Reason)>, bool) {
+    synced_catalog: Option<SyncedCatalog>,
+) -> RankedChecks {
     let canon_root = agyrs_core::paths::canonicalize_best_effort(root);
     let root = canon_root.as_path();
     let paths: BTreeSet<_> = paths.into_iter().collect();
@@ -39,8 +46,8 @@ pub(super) fn ranked_checks(
         .map(|eng| eng.get_or_create_repo(root))
         .filter(|repo| root == repo.root());
     let repo = repo.as_deref();
-    let load = || inventory::load(root, &dirs, repo, deadline);
-    let initial = load();
+    let load = |catalog| inventory::load(root, &dirs, repo, deadline, catalog);
+    let initial = load(synced_catalog);
     for path in &initial.paths {
         if dirs.iter().any(|dir| is_posix_path_in_dir(path, dir)) {
             changed.insert(path.clone());
@@ -70,9 +77,9 @@ pub(super) fn ranked_checks(
     if result.needs_full_graph {
         // Reuse the same repository and its path list across passes. A catalog
         // change during expansion requires one last pass over the new inventory.
-        let current = load();
+        let current = load(None);
         let full = select(&current, false);
-        let latest = current.catalog.map(|_| load());
+        let latest = current.catalog.map(|_| load(None));
         if let Some(new) = latest.filter(|new| new.catalog != current.catalog) {
             result = select(&new, false);
         } else if !full.checks.is_empty()
@@ -82,14 +89,16 @@ pub(super) fn ranked_checks(
             result = full;
         }
     }
-    (
-        rank(result.checks),
-        result.incomplete || Instant::now() >= deadline,
-    )
+    RankedChecks {
+        ranked: rank(result.checks),
+        incomplete: result.incomplete || Instant::now() >= deadline,
+        verified: result.verified,
+    }
 }
 
 struct Selection {
     checks: Checks,
+    verified: SourceVersions,
     incomplete: bool,
     needs_full_graph: bool,
 }
@@ -169,7 +178,7 @@ fn select_checks(
             {
                 return None;
             }
-            commands::nearest_manifest(root, &root.join(path), "Cargo.toml")
+            packages.cargo_manifest(&root.join(path))
         })
         .collect();
     let assets: HashSet<_> = changed
@@ -251,7 +260,8 @@ fn select_checks(
             )
         } else if contract
             && !schema_packages.is_empty()
-            && commands::nearest_manifest(root, &root.join(rel), "Cargo.toml")
+            && packages
+                .cargo_manifest(&root.join(rel))
                 .is_some_and(|m| schema_packages.contains(&m))
         {
             (
@@ -352,6 +362,7 @@ fn select_checks(
         && Instant::now() < deadline;
     Selection {
         checks,
+        verified: reached.verified,
         incomplete: inventory.truncated || reached.scan_truncated,
         needs_full_graph,
     }

@@ -489,14 +489,23 @@ fn local_clues(query: &Query, docs: &[Document<'_>], model: &Bm25) -> Vec<String
     lines
 }
 
-struct CachedSource {
+pub(in crate::task_context) struct CachedSource {
+    file_id: u32,
+    version: u64,
     text: Arc<str>,
     fingerprint: FileFingerprint,
     stamp: FileChangeStamp,
 }
 
-fn cached_sources(context: &Context<'_>, files: &[WalkedFile]) -> HashMap<String, CachedSource> {
-    let mut cached = HashMap::new();
+// Indexed by position in this query's bounded walk. The catalog can be reordered
+// by a later sync, so match graph observations by stable file ID and revision.
+pub(in crate::task_context) type BorrowedSources = Vec<Option<CachedSource>>;
+
+pub(in crate::task_context) fn cached_sources(
+    context: &Context<'_>,
+    files: &[WalkedFile],
+) -> BorrowedSources {
+    let mut cached = Vec::new();
     // walk_repo_files already supplied the current scope. Only borrow an existing
     // catalog: synchronizing here could trigger a second, unbudgeted cold walk.
     if !FileChangeStamp::has_probe() || context.expired() {
@@ -513,23 +522,25 @@ fn cached_sources(context: &Context<'_>, files: &[WalkedFile]) -> HashMap<String
     }
     let state = repo.read_state();
     if state.has_healthy_catalog() {
-        for file in files {
+        cached.resize_with(files.len(), || None);
+        for (file, slot) in files.iter().zip(&mut cached) {
             if context.expired() {
                 break;
             }
             if let Some(index) = state.path_to_idx.get(&file.rel_path) {
                 let indexed = &state.files[*index];
                 if let Some(text) = &indexed.text
+                    && indexed.abs_path == file.abs_path
+                    && indexed.fingerprint.len <= MAX_FILE_BYTES
                     && indexed.stamp != FileChangeStamp::default()
                 {
-                    cached.insert(
-                        file.rel_path.clone(),
-                        CachedSource {
-                            text: Arc::clone(text),
-                            fingerprint: indexed.fingerprint,
-                            stamp: indexed.stamp,
-                        },
-                    );
+                    *slot = Some(CachedSource {
+                        file_id: indexed.id,
+                        version: indexed.version,
+                        text: Arc::clone(text),
+                        fingerprint: indexed.fingerprint,
+                        stamp: indexed.stamp,
+                    });
                 }
             }
         }
@@ -537,25 +548,50 @@ fn cached_sources(context: &Context<'_>, files: &[WalkedFile]) -> HashMap<String
     cached
 }
 
+pub(in crate::task_context) fn retain_current_sources(
+    context: &mut Context<'_>,
+    files: &[WalkedFile],
+) -> bool {
+    let stale: Vec<_> = context
+        .borrowed
+        .par_iter()
+        .zip(files)
+        .enumerate()
+        .filter_map(|(index, (slot, file))| {
+            let source = slot.as_ref()?;
+            let current = match context.verified.get(&source.file_id) {
+                Some(revision) => *revision == (source.version, source.stamp),
+                None => {
+                    !context.expired()
+                        && FileChangeStamp::probe_regular_file(&file.abs_path)
+                            == Some((source.fingerprint, source.stamp))
+                }
+            };
+            (!current).then_some(index)
+        })
+        .collect();
+    for &index in &stale {
+        context.borrowed[index] = None;
+    }
+    stale.is_empty()
+}
+
 pub(super) fn search(
     context: &mut Context<'_>,
     files: &[WalkedFile],
     query: &Query,
 ) -> (Vec<Hit>, Vec<String>) {
-    let cached = cached_sources(context, files);
+    let cached = &context.borrowed;
     #[cfg(test)]
-    crate::task_context::profile_tests::mark("lookup", cached.len());
+    crate::task_context::profile_tests::mark("lookup", cached.iter().flatten().count());
     let mut docs: Vec<_> = files
         .par_iter()
-        .filter_map(|file| {
+        .enumerate()
+        .filter_map(|(index, file)| {
             if context.expired() {
                 return None;
             }
-            let text = if let Some(source) = cached.get(&file.rel_path)
-                && source.fingerprint.len <= MAX_FILE_BYTES
-                && FileChangeStamp::probe_regular_file(&file.abs_path)
-                    == Some((source.fingerprint, source.stamp))
-            {
+            let text = if let Some(Some(source)) = cached.get(index) {
                 Cow::Borrowed(source.text.as_ref())
             } else {
                 read_current_text(&file.abs_path, MAX_FILE_BYTES, None)?.0

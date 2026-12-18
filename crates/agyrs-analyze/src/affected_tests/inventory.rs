@@ -2,7 +2,7 @@
 use crate::dep_graph::MAX_SCAN_FILES;
 use crate::workspace_io::{is_posix_path_in_dir, walk_repo_files};
 use agyrs_core::lang::is_test_path;
-use agyrs_core::workspace::RepoHandle;
+use agyrs_core::workspace::{RepoHandle, SyncedCatalog};
 use parking_lot::Mutex;
 use std::path::Path;
 use std::sync::Arc;
@@ -22,19 +22,24 @@ pub(super) fn load(
     dirs: &[String],
     repo: Option<&RepoHandle>,
     deadline: Instant,
+    synced_catalog: Option<SyncedCatalog>,
 ) -> Arc<Inventory> {
     let include = |rel: &str| {
         is_test_path(Path::new(rel)) || dirs.iter().any(|d| is_posix_path_in_dir(rel, d))
     };
     if let Some(repo) = repo {
-        repo.sync_if_needed(false);
         // Explicit directories can include non-tests and ignored paths. Only
         // the directory-free inventory is common to all queries in a catalog.
         let cache = dirs
             .is_empty()
             .then(|| repo.dep_graph_extension(CachedTests::default));
         let cached = cache.as_ref().and_then(|cache| cache.0.lock().clone());
-        let state = repo.read_state();
+        let state = synced_catalog
+            .and_then(|catalog| repo.try_read_synced_catalog(catalog))
+            .unwrap_or_else(|| {
+                repo.sync_if_needed(false);
+                repo.read_state()
+            });
         if state.has_healthy_catalog()
             && dirs.iter().all(|d| {
                 state

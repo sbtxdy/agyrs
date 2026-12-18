@@ -415,6 +415,76 @@ fn diff_cache_enforces_lru_cap() {
 }
 
 #[test]
+fn unwatched_catalog_reuse_rechecks_membership_and_queued_writes() {
+    let root = make_local_test_dir("reuse-catalog");
+    fs::create_dir(root.join("tests")).unwrap();
+    let source = root.join("lib.rs");
+    fs::write(&source, "fn original() {}").unwrap();
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(&root);
+    let snapshot = || repo.sync_for_catalog_reuse().1.unwrap();
+    let first = snapshot();
+    assert!(repo.try_read_synced_catalog(snapshot()).is_some());
+    assert!(repo.try_read_synced_catalog(first).is_none());
+
+    let before_write = snapshot();
+    repo.apply_write_through(&[source]);
+    assert!(repo.try_read_synced_catalog(before_write).is_none());
+
+    for name in ["root_test.rs", "tests/new.rs"] {
+        let path = root.join(name);
+        let before_add = snapshot();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&path, "#[test] fn added() {}").unwrap();
+        assert!(repo.try_read_synced_catalog(before_add).is_none());
+        repo.sync_if_needed(false);
+        assert!(repo.read_state().path_to_idx.contains_key(name));
+        let before_delete = snapshot();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::remove_file(path).unwrap();
+        assert!(repo.try_read_synced_catalog(before_delete).is_none());
+        repo.sync_if_needed(false);
+        assert!(!repo.read_state().path_to_idx.contains_key(name));
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn unwatched_catalog_reuse_detects_ignore_edits_with_restored_mtime() {
+    for rule in [
+        ".ignore",
+        "tests/.gitignore",
+        ".antigravityignore",
+        ".git/info/exclude",
+    ] {
+        let root = make_local_test_dir("reuse-ignores");
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::create_dir(root.join("tests")).unwrap();
+        fs::write(root.join("tests/a.rs"), "").unwrap();
+        fs::write(root.join("tests/b.rs"), "").unwrap();
+        let path = root.join(rule);
+        fs::write(&path, "a.rs\n").unwrap();
+        let repo = WorkspaceEngine::new_default().get_or_create_repo(&root);
+        repo.sync_if_needed(true);
+        let catalog = repo.sync_for_catalog_reuse().1.unwrap();
+        assert!(!repo.read_state().path_to_idx.contains_key("tests/a.rs"));
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::write(&path, "b.rs\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(repo.try_read_synced_catalog(catalog).is_none(), "{rule}");
+        repo.sync_if_needed(false);
+        assert!(repo.read_state().path_to_idx.contains_key("tests/a.rs"));
+        assert!(!repo.read_state().path_to_idx.contains_key("tests/b.rs"));
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
 fn catalog_membership_detects_additions_before_watcher_delivery() {
     let root = make_local_test_dir("delayed-membership");
     fs::create_dir(root.join("api")).unwrap();

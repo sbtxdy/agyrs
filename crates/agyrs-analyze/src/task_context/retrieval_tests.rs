@@ -44,6 +44,8 @@ fn ranking_context<'a>(
         incomplete: false,
         missing_grammars: Default::default(),
         last_source: None,
+        borrowed: Default::default(),
+        verified: Default::default(),
     }
 }
 
@@ -138,7 +140,7 @@ fn task_context_distinguishes_rank_four_from_missing_candidates() {
     // Substring matches such as checked_sub may be filtered or ranked below check_syntax.
     assert!(!paths[..4].contains(&"math.rs"), "{paths:?}");
 
-    let sections = context.ranked_sections(hits, clues);
+    let (sections, _) = context.ranked_sections(hits, clues);
     assert!(!context.incomplete);
     let (heading, rows) = &sections[0];
     assert_eq!(*heading, "Implementation");
@@ -172,7 +174,7 @@ fn task_context_deadline_keeps_only_bounded_observed_lines_and_marks_partial() {
     let (hits, clues) = rank::search(&mut context, &files, &query);
     assert_eq!(hits.len(), 4);
     context.deadline = Instant::now();
-    let sections = context.ranked_sections(hits, clues);
+    let (sections, _) = context.ranked_sections(hits, clues);
     assert!(context.incomplete && context.last_source.is_none());
     let report = render(
         sections,
@@ -211,7 +213,7 @@ fn task_context_deadline_keeps_only_bounded_observed_lines_and_marks_partial() {
             .any(|hit| hit.render(None).contains("[co-occurrence:"))
     );
     context.deadline = Instant::now();
-    let sections = context.ranked_sections(hits, clues);
+    let (sections, _) = context.ranked_sections(hits, clues);
     let report = render(
         sections,
         "mixed",
@@ -226,9 +228,36 @@ fn task_context_deadline_keeps_only_bounded_observed_lines_and_marks_partial() {
     context.incomplete = false;
     let (hits, clues) = rank::search(&mut context, &files[..1], &query);
     ws.write("a.rs", "fn replacement() {}\n");
-    let sections = context.ranked_sections(hits, clues);
+    let (sections, _) = context.ranked_sections(hits, clues);
     assert!(context.incomplete);
     assert!(sections.iter().all(|(_, rows)| rows.is_empty()));
+}
+
+#[test]
+fn warm_expiry_during_checks_keeps_confirmed_implementation_only() {
+    use super::{Query, WalkedFile};
+
+    let ws = TempDirGuard::new("warm-expiry");
+    ws.write("src/lib.rs", "pub fn settle_invoices() {}\n");
+    ws.write("README.md", "settle_invoices guide\n");
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(ws.path());
+    repo.sync_if_needed(true);
+    let files = ["src/lib.rs", "README.md"].map(|rel| WalkedFile {
+        abs_path: repo.root().join(rel),
+        rel_path: rel.into(),
+    });
+    let (request, waiting) = tokio::sync::oneshot::channel();
+    let mut context = ranking_context(&ws, &request);
+    context.root = repo.root();
+    context.engine = Some(&engine);
+    // Trigger expired() after the implementation has been read, without a timer.
+    crate::diff_impact::register_post_sync_hook(repo.root().to_owned(), move || drop(waiting));
+    let sections = context.sections(&files, &Query::parse("settle_invoices").unwrap());
+    assert!(request.is_closed() && context.incomplete);
+    assert_eq!(sections.len(), 1);
+    assert_eq!(sections[0].0, "Implementation");
+    assert!(sections[0].1[0].contains("src/lib.rs:1"));
 }
 
 #[tokio::test]
@@ -388,6 +417,49 @@ async fn task_context_learns_only_local_guide_and_comment_links_without_call_inf
     assert!(!changed.contains("src/pay.rs"), "{changed}");
 }
 
+fn rewrite_preserving_fingerprint(path: &std::path::Path, text: &str) {
+    use agyrs_core::workspace::FileFingerprint;
+
+    let before = FileFingerprint::from_path(path).unwrap();
+    let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
+    std::fs::write(path, text).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    assert_eq!(FileFingerprint::from_path(path), Some(before));
+}
+
+#[tokio::test]
+async fn warm_query_revalidates_same_fingerprint_rewrites_after_sync() {
+    let ws = TempDirGuard::new("warm-checks-rewrite");
+    ws.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\n");
+    ws.write("src/lib.rs", "pub mod leaf;\n");
+    ws.write("src/leaf.rs", "pub fn settle_invoices() {}\n");
+    let original = "use demo::leaf::settle_invoices;\n#[xxxx] fn runs() { settle_invoices(); }\nfn main() {}\n";
+    ws.write("src/main.rs", original);
+    let args = json!({"action":"task_context", "query":"settle_invoices"});
+    let first = request(&ws, args.clone(), true).await;
+    assert!(
+        first.text.contains("cargo test -p demo --lib"),
+        "{}",
+        first.text
+    );
+
+    let repo = WorkspaceEngine::global().get_or_create_repo(ws.path());
+    let path = ws.path().join("src/main.rs");
+    crate::diff_impact::register_post_sync_hook(repo.root().to_owned(), move || {
+        rewrite_preserving_fingerprint(&path, &original.replace("xxxx", "test"));
+    });
+    let warm = request(&ws, args.clone(), true).await;
+    assert!(warm.text.contains("cargo test -p demo\n"), "{}", warm.text);
+    let fresh = request(&ws, args, false).await;
+    assert_eq!(warm.text, fresh.text);
+    assert_eq!(warm.structured_content, fresh.structured_content);
+}
+
 #[tokio::test]
 async fn task_context_rechecks_warm_links_without_cold_catalog_build() {
     let ws = TempDirGuard::new("warm-links");
@@ -402,7 +474,7 @@ async fn task_context_rechecks_warm_links_without_cold_catalog_build() {
     repo.sync_if_needed(true);
     let warm = request(&ws, args.clone(), true).await.text;
     assert_eq!(warm, cold);
-    ws.write("README.md", "赤道结算 settleVouchers\n");
+    rewrite_preserving_fingerprint(&ws.path().join("README.md"), "赤道结算 settleVouchers\n");
     let changed = request(&ws, args, true).await.text;
     assert!(
         first_implementation(&changed).contains("alt.rs:1"),

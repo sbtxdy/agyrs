@@ -572,9 +572,12 @@ fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>
     execute_disk_graph(opts, ast_analyzer.as_ref(), None)
 }
 
+pub(crate) use cache_state::SourceVersions;
+
 #[derive(Default)]
 pub(crate) struct ReverseDependents {
     pub distances: HashMap<String, usize>,
+    pub verified: SourceVersions,
     pub scan_truncated: bool,
     /// Other potential importers when only direct dependencies were requested.
     pub other_sources: Vec<String>,
@@ -638,6 +641,7 @@ pub(crate) fn reverse_dependents(
         })
         .is_none()
     {
+        reached.verified.clear();
         execute_disk_graph(opts, analyzer, Some(&mut reached));
     }
     reached
