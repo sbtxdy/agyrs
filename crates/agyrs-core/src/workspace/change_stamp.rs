@@ -32,12 +32,23 @@ impl FileChangeStamp {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
             .ok()?;
-        let meta = file.metadata().ok()?;
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        let snapshot = agyrs_win32::win32::file_snapshot(&file)?;
+        if !snapshot.is_file {
             return None;
         }
-        let fp = FileFingerprint::from_metadata(&meta);
-        Some((fp, Self::capture(&file)))
+        const WINDOWS_EPOCH_100NS: i128 = 116_444_736_000_000_000;
+        let unix_100ns = i128::from(snapshot.modified_100ns) - WINDOWS_EPOCH_100NS;
+        let mtime_ns = if unix_100ns > 0 { unix_100ns * 100 } else { 0 };
+        let fingerprint = FileFingerprint {
+            len: snapshot.len,
+            mtime_ns,
+        };
+        let stamp = snapshot
+            .change_stamp
+            .filter(|s| s[2] != 0)
+            .map(Self)
+            .unwrap_or_default();
+        Some((fingerprint, stamp))
     }
 
     pub fn for_path(path: &Path, expected: FileFingerprint) -> Option<Self> {
@@ -54,5 +65,42 @@ impl FileChangeStamp {
         }
         let stamp = Self::capture(&file);
         (stamp.0[2] != 0).then_some(stamp)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn metadata_identity_matches_a_full_live_stamp_probe() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("clock after Unix epoch")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "agyrs-change-stamp-{}-{unique}.tmp",
+            std::process::id()
+        ));
+        let mut output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create fixture");
+        output.write_all(b"stamp fixture").expect("write fixture");
+        drop(output);
+
+        let file = File::open(&path).expect("open fixture");
+        let metadata = file.metadata().expect("read metadata");
+        let expected = FileFingerprint::from_metadata(&metadata);
+        let full = agyrs_win32::win32::file_change_stamp(&file).expect("full stamp");
+        let (fingerprint, stamp) = FileChangeStamp::probe_regular_file(&path).expect("live probe");
+        assert_eq!(fingerprint, expected);
+        assert_eq!(stamp.0, full);
+
+        drop(file);
+        std::fs::remove_file(path).expect("remove fixture");
     }
 }

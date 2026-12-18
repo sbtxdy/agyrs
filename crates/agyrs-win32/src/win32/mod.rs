@@ -38,8 +38,8 @@ pub use file_locks::{
     query_file_locks, query_path_locks,
 };
 pub use fs_native::{
-    WinFileIdentity, create_new_for_publish, file_change_stamp, file_identity_and_links,
-    mark_file_for_deletion, replace_file_posix,
+    FileSnapshot, WinFileIdentity, create_new_for_publish, file_change_stamp,
+    file_identity_and_links, file_snapshot, mark_file_for_deletion, replace_file_posix,
 };
 pub use handle::OwnedHandle;
 pub use iocp_pipe::OverlappedPipe;

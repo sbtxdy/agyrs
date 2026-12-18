@@ -14,11 +14,13 @@ use windows_sys::Win32::Foundation::{
     ERROR_INVALID_PARAMETER, ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED, GENERIC_WRITE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_RENAME_INFO, FILE_RENAME_INFO_0,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo, FileDispositionInfo,
-    FileRenameInfoEx, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFullPathNameW,
-    MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileAttributeTagInfo, FileBasicInfo,
+    FileDispositionInfo, FileRenameInfoEx, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFullPathNameW, MOVEFILE_REPLACE_EXISTING, MoveFileExW,
+    OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle,
 };
 
 // From WinBase.h (`FILE_RENAME_INFO::Flags` for `FileRenameInfoEx`).
@@ -95,6 +97,76 @@ pub fn file_change_stamp(file: &std::fs::File) -> Option<[u64; 3]> {
         id,
         basic.ChangeTime as u64,
     ])
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileSnapshot {
+    pub len: u64,
+    /// Last-write time in 100 ns units since 1601-01-01 UTC.
+    pub modified_100ns: u64,
+    pub is_file: bool,
+    pub change_stamp: Option<[u64; 3]>,
+}
+
+/// Read file metadata and its change stamp from the same open file handle.
+pub fn file_snapshot(file: &std::fs::File) -> Option<FileSnapshot> {
+    let handle = file.as_raw_handle();
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the borrowed file remains live and info is writable.
+    if unsafe { GetFileInformationByHandle(handle, &mut info) } == 0 {
+        return None;
+    }
+    let attributes = info.dwFileAttributes;
+    let is_reparse = attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+    let reparse_tag = if is_reparse {
+        let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: the borrowed file remains live and tag matches FileAttributeTagInfo.
+        if unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileAttributeTagInfo,
+                (&raw mut tag).cast(),
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+        } == 0
+        {
+            return None;
+        }
+        if tag.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            tag.ReparseTag
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let is_symlink = is_reparse && reparse_tag & 0x2000_0000 != 0;
+    let file_index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+
+    let mut basic = FILE_BASIC_INFO::default();
+    // SAFETY: the borrowed file remains live and basic matches FileBasicInfo.
+    let has_basic_info = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileBasicInfo,
+            (&raw mut basic).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } != 0;
+    let change_stamp = (has_basic_info && basic.ChangeTime > 0 && file_index != 0).then_some([
+        u64::from(info.dwVolumeSerialNumber),
+        file_index,
+        basic.ChangeTime as u64,
+    ]);
+    let modified_100ns = (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+        | u64::from(info.ftLastWriteTime.dwLowDateTime);
+
+    Some(FileSnapshot {
+        len: (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow),
+        modified_100ns,
+        is_file: !is_symlink && attributes & FILE_ATTRIBUTE_DIRECTORY == 0,
+        change_stamp,
+    })
 }
 
 const LONG_PATH_THRESHOLD: usize = 248;
