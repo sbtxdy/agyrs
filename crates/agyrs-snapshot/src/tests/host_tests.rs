@@ -83,6 +83,58 @@ async fn snapshot_scopes_rules_to_the_hook_host_and_prefers_codex_override() {
 }
 
 #[tokio::test]
+async fn nested_ignore_rules_filter_layout_project_and_language_probes_together() {
+    let ws = TempDirGuard::new("nested-ignore");
+    for (path, body) in [
+        (".gitignore", "*.rs\n"),
+        (".antigravityignore", "src/private.go\n"),
+        (
+            "src/.gitignore",
+            "\u{feff}/package.json\n/generated.ts\n!visible.rs\n!private.go\n",
+        ),
+        ("src/.ignore", "hidden.py\n"),
+        ("src/.antigravityignore", "CMakeLists.txt\n"),
+        (
+            "src/package.json",
+            r#"{"name":"ignored-project","scripts":{"build":"x"}}"#,
+        ),
+        ("src/generated.ts", ""),
+        ("src/visible.rs", ""),
+        ("src/private.go", ""),
+        ("src/hidden.py", ""),
+        ("src/CMakeLists.txt", ""),
+        ("packages/.ignore", "/gone/\napp/go.mod\n"),
+        ("packages/gone/package.json", "{}"),
+        ("packages/app/go.mod", ""),
+        ("packages/app/.gitignore", "/pyproject.toml\n"),
+        ("packages/app/pyproject.toml", ""),
+    ] {
+        let file = ws.path().join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, body).unwrap();
+    }
+    for codex in [false, true] {
+        let message = snapshot(&ws, codex, "rust, typescript, python, go, cpp").await;
+        assert!(message.contains("visible.rs"), "{message}");
+        assert!(message.contains("private.go"), "{message}");
+        assert!(
+            message.lines().any(|line| line == "LSP (lazy): rust, go"),
+            "{message}"
+        );
+        for hidden in [
+            "Project:",
+            "package.json",
+            "generated.ts",
+            "hidden.py",
+            "CMakeLists.txt",
+            "gone/",
+        ] {
+            assert!(!message.contains(hidden), "leaked {hidden}: {message}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn snapshot_filters_installed_backends_by_visible_files_and_manifests() {
     let ws = TempDirGuard::new("workspace-languages");
     fs::create_dir_all(ws.path().join("src")).unwrap();

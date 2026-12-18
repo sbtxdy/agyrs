@@ -1,4 +1,4 @@
-//! Shared workspace ignore filenames and bounded root-level matching.
+//! Shared workspace ignore filenames and bounded directory matching.
 
 use crate::paths::{default_ignored_dir, find_git_root, rel_posix_under};
 use ignore::WalkBuilder;
@@ -54,7 +54,10 @@ impl RootIgnore {
         Self::from_filenames(root, names)
     }
 
-    fn from_filenames<'a>(root: &Path, names: impl IntoIterator<Item = &'a str>) -> Self {
+    pub(crate) fn from_filenames<'a>(
+        root: &Path,
+        names: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
         let mut builder = GitignoreBuilder::new(root);
         let mut added_any = false;
         for name in names {
@@ -98,6 +101,20 @@ impl RootIgnore {
     /// Returns true if any rules were loaded.
     pub fn has_rules(&self) -> bool {
         self.matcher.is_some()
+    }
+
+    /// Matches one entry during a top-down scan. Pass its full path and already
+    /// visited ancestors from workspace root to parent, excluding this directory.
+    pub fn is_ignored_entry(&self, path: &Path, is_dir: bool, ancestors: &[&Self]) -> bool {
+        // Each matcher already applies its files in precedence order. The nearest
+        // explicit match wins, including a negation that re-enables an entry.
+        std::iter::once(self)
+            .chain(ancestors.iter().rev().copied())
+            .find_map(|rules| {
+                let matched = rules.matcher.as_ref()?.matched(path, is_dir);
+                (!matched.is_none()).then(|| matched.is_ignore())
+            })
+            .unwrap_or(false)
     }
 
     /// Returns true when `path` (either root-relative or absolute under `root`) is ignored.
@@ -269,5 +286,28 @@ mod tests {
         assert!(matcher.is_ignored(Path::new("root-only.txt"), false));
         assert!(!matcher.is_ignored(Path::new("nested/root-only.txt"), false));
         assert!(!matcher.is_ignored(Path::new("src/main.rs"), false));
+    }
+
+    #[test]
+    fn nested_ignore_rules_override_parent_rules() {
+        let tmp = TempDirGuard::new("nested-precedence");
+        let src = tmp.0.join("src");
+        std::fs::create_dir_all(&src).expect("create nested directory");
+        std::fs::write(tmp.0.join(ANTIGRAVITY_IGNORE_FILENAME), "src/private.go\n")
+            .expect("write parent rules");
+        std::fs::write(src.join(".gitignore"), "!private.go\n").expect("write nested rules");
+        let parent = RootIgnore::from_root(&tmp.0);
+        let nested = RootIgnore::from_workspace_files(&src, &[".gitignore".into()]);
+
+        assert!(parent.is_ignored_entry(&src.join("private.go"), false, &[]));
+        assert!(!nested.is_ignored_entry(&src.join("private.go"), false, &[&parent]));
+
+        std::fs::write(tmp.0.join(".gitignore"), "src/local.go\n").expect("write parent git rules");
+        std::fs::write(src.join(".gitignore"), "!local.go\n").expect("write nested git rules");
+        let parent = RootIgnore::from_workspace_files(&tmp.0, &[".gitignore".into()]);
+        let nested = RootIgnore::from_workspace_files(&src, &[".gitignore".into()]);
+
+        assert!(parent.is_ignored_entry(&src.join("local.go"), false, &[]));
+        assert!(!nested.is_ignored_entry(&src.join("local.go"), false, &[&parent]));
     }
 }

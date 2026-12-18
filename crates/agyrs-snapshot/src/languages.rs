@@ -1,7 +1,7 @@
 //! Filter the installed LSP list using cached names and bounded project-root probes.
 
 use crate::manifest::{MAX_MANIFEST_SUBDIRS, PROJECT_CONTAINERS};
-use crate::tree::{self, TopEntry, WorkspaceDirScan};
+use crate::tree::{self, WorkspaceDirScan};
 use agyrs_core::lang::{FileLang, detect_file_lang};
 use std::collections::{BTreeSet, HashSet};
 use std::path::Path;
@@ -36,15 +36,8 @@ pub(crate) fn needs_filter(installed: &str) -> bool {
     )
 }
 
-fn visible(scan: &WorkspaceDirScan, parent: &Path, entry: &TopEntry) -> bool {
-    if entry.is_dir && (tree::is_ignored_subdir(&entry.name) || tree::is_collapse_dir(&entry.name))
-    {
-        return false;
-    }
-    !scan
-        .root_ignore
-        .as_ref()
-        .is_some_and(|ignore| ignore.is_ignored(&parent.join(&entry.name), entry.is_dir))
+fn visible_directory(name: &str) -> bool {
+    !tree::is_ignored_subdir(name) && !tree::is_collapse_dir(name)
 }
 
 fn plain_directory(path: &Path) -> bool {
@@ -68,16 +61,6 @@ pub(crate) struct Languages {
 }
 
 impl Languages {
-    // Only run ignore matching for files that could add a language.
-    fn observe_file(&mut self, scan: &WorkspaceDirScan, parent: &Path, entry: &TopEntry) {
-        if let Some(language) = backend(&entry.name)
-            && !self.present.contains(language)
-            && visible(scan, parent, entry)
-        {
-            self.present.insert(language);
-        }
-    }
-
     pub(crate) fn from_scan(root: &Path, scan: &WorkspaceDirScan, deadline: Instant) -> Self {
         let mut languages = Self {
             present: HashSet::new(),
@@ -93,7 +76,7 @@ impl Languages {
         // Spend only unused directory slots, keeping a deterministic subset even
         // when the file system enumerates a large monorepo in a different order.
         let slots = tree::MAX_TOP_ENTRIES
-            .saturating_sub(scan.subdir_entries.len() + scan.unreadable_subdirs.len())
+            .saturating_sub(scan.subdirs.len() + scan.unreadable_subdirs.len())
             .min(MAX_MANIFEST_SUBDIRS);
         let mut projects = BTreeSet::new();
         for dir in &scan.top_dirs {
@@ -104,23 +87,23 @@ impl Languages {
             if tree::should_skip_top_entry(dir, true) || tree::is_collapse_dir(dir) {
                 continue;
             }
-            let Some(entries) = scan.subdir_entries.get(dir) else {
+            let Some(subdir) = scan.subdirs.get(dir) else {
                 languages.complete = false;
                 continue;
             };
             let container = PROJECT_CONTAINERS
                 .iter()
                 .any(|name| name.eq_ignore_ascii_case(dir));
-            for entry in entries {
+            for entry in &subdir.entries {
                 if Instant::now() >= deadline {
                     languages.complete = false;
                     return languages;
                 }
                 if !entry.is_dir {
-                    languages.observe_file(scan, Path::new(dir), entry);
+                    languages.present.extend(backend(&entry.name));
                     continue;
                 }
-                if !visible(scan, Path::new(dir), entry) {
+                if !visible_directory(&entry.name) {
                     continue;
                 }
                 if container {
@@ -139,13 +122,13 @@ impl Languages {
                 languages.complete = false;
                 break;
             }
-            let relative = Path::new(container).join(project);
-            let path = root.join(&relative);
+            let path = root.join(container).join(project);
             if !plain_directory(&root.join(container)) || !plain_directory(&path) {
                 languages.complete = false;
                 continue;
             }
-            let Some(mut child) = tree::read_subdir_once(&path, deadline, None) else {
+            let ancestors = [&scan.root_ignore, &scan.subdirs[container].ignore];
+            let Some(mut child) = tree::read_subdir_once(&path, deadline, &ancestors) else {
                 languages.complete = false;
                 continue;
             };
@@ -162,8 +145,8 @@ impl Languages {
                     return languages;
                 }
                 if !entry.is_dir {
-                    languages.observe_file(scan, &relative, entry);
-                } else if visible(scan, &relative, entry) {
+                    languages.present.extend(backend(&entry.name));
+                } else if visible_directory(&entry.name) {
                     languages.complete = false;
                 }
             }

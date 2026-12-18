@@ -266,30 +266,15 @@ pub(crate) fn build_manifest_summary_from_scan(
             if Instant::now() >= deadline {
                 break;
             }
-            if !scan.subdir_entries.contains_key(&sub) && !scan.unreadable_subdirs.contains(&sub) {
-                let result = read_subdir_once(&workspace_dir.join(&sub), deadline, None);
+            let path = workspace_dir.join(&sub);
+            if !scan.subdirs.contains_key(&sub) && !scan.unreadable_subdirs.contains(&sub) {
+                let result = read_subdir_once(&path, deadline, &[&scan.root_ignore]);
                 scan.record_subdir(sub.clone(), result);
             }
-            if scan.unreadable_subdirs.contains(&sub) {
+            let Some(cached) = scan.subdirs.get(&sub) else {
                 continue;
-            }
-            let prefix = format!("{sub}/");
-            let filtered_sub: Option<HashSet<String>> = scan.subdir_files.get(&sub).map(|files| {
-                if let Some(ref ig) = scan.root_ignore {
-                    files
-                        .iter()
-                        .filter(|name| {
-                            let rel = format!("{sub}/{name}");
-                            !ig.is_ignored(Path::new(&rel), false)
-                        })
-                        .cloned()
-                        .collect()
-                } else {
-                    files.clone()
-                }
-            });
-            let mut found =
-                detect_manifests_in_dir(&workspace_dir.join(&sub), &prefix, filtered_sub.as_ref());
+            };
+            let mut found = detect_manifests_in_dir(&path, &format!("{sub}/"), Some(&cached.files));
             if !found.is_empty() {
                 found.sort();
                 per_sub_hints.push(found);

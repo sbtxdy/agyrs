@@ -52,21 +52,34 @@ fn payload_is_subagent(payload: &Map<String, Value>) -> bool {
             return true;
         }
     }
-    for key in [
+    let id = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    if [
         "parent_session_id",
         "parentSessionId",
         "agent_id",
         "agentId",
         "subagent_id",
         "subagentId",
-    ] {
-        if payload
-            .get(key)
-            .and_then(Value::as_str)
-            .is_some_and(|s| !s.trim().is_empty())
-        {
-            return true;
-        }
+        "parentConversationId",
+        "parent_conversation_id",
+    ]
+    .iter()
+    .any(|key| id(key).is_some())
+    {
+        return true;
+    }
+    let current = id("conversationId").or_else(|| id("conversation_id"));
+    let root = id("rootConversationId").or_else(|| id("root_conversation_id"));
+    // Root IDs also appear on the main conversation, so only their mismatch
+    // with a current ID identifies a child. Parent IDs are direct evidence.
+    if current.is_some_and(|current| root.is_some_and(|root| root != current)) {
+        return true;
     }
     payload
         .get("event")
@@ -990,17 +1003,16 @@ mod tests {
             "full snapshot must share byte-identical static prefix with stable snapshot"
         );
 
-        let subagent_payload = json!({
-            "workspacePaths": [root],
-            "parent_session_id": "parent-123"
-        })
-        .to_string();
-        let sub_raw = run_session_start_with_env(&subagent_payload, None, false, None).await;
-        let sub_msg = extract_system_message(&sub_raw).expect("subagent snapshot");
-        assert!(
-            !sub_msg.contains("Git: branch"),
-            "subagent payload must skip volatile Git:\n{sub_msg}"
-        );
+        for mut payload in [
+            json!({"parent_session_id": "parent-123"}),
+            json!({"conversationId": "child", "rootConversationId": "root"}),
+            json!({"conversation_id": "child", "parent_conversation_id": "parent"}),
+        ] {
+            payload["workspacePaths"] = json!([root]);
+            let raw = run_session_start_with_env(&payload.to_string(), None, false, None).await;
+            let message = extract_system_message(&raw).expect("subagent snapshot");
+            assert!(!message.contains("Git: branch"), "{payload}: {message}");
+        }
     }
 
     #[tokio::test]
@@ -1254,6 +1266,36 @@ mod tests {
             multi_msg.contains("repo-b"),
             "Other workspaces should include sibling root: {multi_msg}"
         );
+    }
+
+    #[test]
+    fn antigravity_subagents_need_a_distinct_current_conversation() {
+        for payload in [
+            json!({"conversationId": " root ", "rootConversationId": "root"}),
+            json!({"conversationId": " ", "rootConversationId": "root"}),
+            json!({"conversationId": "main", "parentConversationId": " ", "rootConversationId": 7}),
+        ] {
+            assert!(
+                !payload_is_subagent(payload.as_object().unwrap()),
+                "{payload}"
+            );
+        }
+        for payload in [
+            json!({"parentConversationId": "parent"}),
+            json!({"parent_conversation_id": "parent"}),
+        ] {
+            assert!(
+                payload_is_subagent(payload.as_object().unwrap()),
+                "{payload}"
+            );
+        }
+        assert!(!payload_is_subagent(
+            json!({"rootConversationId": "root"}).as_object().unwrap()
+        ));
+        let child = json!({"conversationId": " ", "conversation_id": "child", "parentConversationId": "parent"});
+        let child = child.as_object().unwrap();
+        assert!(payload_is_subagent(child));
+        assert!(!resolve_snapshot_options(child, Some("off"), false).stable_prefix_only);
     }
 
     #[test]

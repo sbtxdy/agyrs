@@ -2,7 +2,7 @@
 
 use crate::sanitize::sanitize_snapshot_text;
 use agyrs_core::budget::slice_safe_chars;
-use agyrs_core::ignore_rules::RootIgnore;
+use agyrs_core::ignore_rules::{RootIgnore, STANDARD_IGNORE_FILENAMES};
 use agyrs_core::paths::DEFAULT_IGNORE_DIRS;
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
@@ -49,12 +49,11 @@ enum RootScanStatus {
 #[derive(Default)]
 pub(crate) struct WorkspaceDirScan {
     status: RootScanStatus,
-    pub(crate) root_ignore: Option<RootIgnore>,
+    pub(crate) root_ignore: RootIgnore,
     pub(crate) top_files: Vec<String>,
     pub(crate) top_dirs: Vec<String>,
     pub(crate) top_rule_file_sizes: HashMap<String, u64>,
-    pub(crate) subdir_files: HashMap<String, HashSet<String>>,
-    pub(crate) subdir_entries: HashMap<String, Vec<TopEntry>>,
+    pub(crate) subdirs: HashMap<String, SubdirScan>,
     pub(crate) unreadable_subdirs: HashSet<String>,
     pub(crate) entry_errors: bool,
 }
@@ -62,7 +61,8 @@ pub(crate) struct WorkspaceDirScan {
 #[derive(Default)]
 pub(crate) struct SubdirScan {
     pub(crate) entries: Vec<TopEntry>,
-    files: HashSet<String>,
+    pub(crate) files: HashSet<String>,
+    pub(crate) ignore: RootIgnore,
     pub(crate) incomplete: bool,
 }
 
@@ -74,8 +74,7 @@ impl WorkspaceDirScan {
     pub(crate) fn record_subdir(&mut self, name: String, result: Option<SubdirScan>) {
         if let Some(subdir) = result {
             self.entry_errors |= subdir.incomplete;
-            self.subdir_entries.insert(name.clone(), subdir.entries);
-            self.subdir_files.insert(name, subdir.files);
+            self.subdirs.insert(name, subdir);
         } else {
             self.unreadable_subdirs.insert(name);
         }
@@ -143,7 +142,6 @@ fn cmp_names_lex(a: &str, b: &str) -> Ordering {
 fn build_child_tree_entry(
     dir_name: &str,
     raw_entries: Option<&[TopEntry]>,
-    root_ignore: Option<&RootIgnore>,
     max_sub_entries: usize,
     timed_out: bool,
 ) -> ScannedTreeEntry {
@@ -172,18 +170,7 @@ fn build_child_tree_entry(
 
     let mut valid: Vec<&TopEntry> = entries
         .iter()
-        .filter(|e| {
-            if is_skipped_metadata_file(&e.name) || (e.is_dir && is_ignored_subdir(&e.name)) {
-                return false;
-            }
-            if let Some(ig) = root_ignore {
-                let rel = format!("{dir_name}/{}", e.name);
-                if ig.is_ignored(Path::new(&rel), e.is_dir) {
-                    return false;
-                }
-            }
-            true
-        })
+        .filter(|e| !is_skipped_metadata_file(&e.name) && !(e.is_dir && is_ignored_subdir(&e.name)))
         .collect();
 
     valid.sort_by(|a, b| {
@@ -289,12 +276,10 @@ pub(crate) fn scan_workspace_entries(workspace_dir: &Path, deadline: Instant) ->
         }
     }
 
-    let loaded = RootIgnore::from_workspace_files(workspace_dir, &top_files);
-    let root_ignore = loaded.has_rules().then_some(loaded);
-
-    if let Some(ref ig) = root_ignore {
-        top_files.retain(|name| !ig.is_ignored(Path::new(name), false));
-        top_dirs.retain(|name| !ig.is_ignored(Path::new(name), true));
+    let root_ignore = RootIgnore::from_workspace_files(workspace_dir, &top_files);
+    if root_ignore.has_rules() {
+        top_files.retain(|name| !root_ignore.is_ignored(Path::new(name), false));
+        top_dirs.retain(|name| !root_ignore.is_ignored(Path::new(name), true));
     }
 
     WorkspaceDirScan {
@@ -360,7 +345,7 @@ pub(crate) fn prefetch_subdirs_parallel(
     let unique: Vec<String> = subdirs
         .into_iter()
         .filter(|name| {
-            !scan.subdir_entries.contains_key(name)
+            !scan.subdirs.contains_key(name)
                 && !scan.unreadable_subdirs.contains(name)
                 && seen.insert(name.clone())
         })
@@ -373,12 +358,14 @@ pub(crate) fn prefetch_subdirs_parallel(
             if Instant::now() >= deadline {
                 break;
             }
-            let result = read_subdir_once(&workspace_dir.join(&name), deadline, None);
+            let result =
+                read_subdir_once(&workspace_dir.join(&name), deadline, &[&scan.root_ignore]);
             scan.record_subdir(name, result);
         }
         return;
     }
 
+    let root_ignore = &scan.root_ignore;
     let workers = unique.len().min(4);
     let next_idx = AtomicUsize::new(0);
     let results: Vec<(String, Option<SubdirScan>)> = std::thread::scope(|s| {
@@ -396,7 +383,8 @@ pub(crate) fn prefetch_subdirs_parallel(
                     let Some(name) = unique_ref.get(idx) else {
                         break;
                     };
-                    let result = read_subdir_once(&workspace_dir.join(name), deadline, None);
+                    let result =
+                        read_subdir_once(&workspace_dir.join(name), deadline, &[root_ignore]);
                     local.push((name.clone(), result));
                 }
                 local
@@ -419,17 +407,17 @@ pub(crate) fn prefetch_subdirs_parallel(
 pub(crate) fn read_subdir_once(
     path: &Path,
     deadline: Instant,
-    limit: Option<usize>,
+    ancestors: &[&RootIgnore],
 ) -> Option<SubdirScan> {
     if Instant::now() >= deadline {
         return None;
     }
     let read_dir = std::fs::read_dir(path).ok()?;
     let mut scan = SubdirScan::default();
-    for (index, entry) in read_dir.enumerate() {
-        if Some(index) == limit || Instant::now() >= deadline {
-            scan.incomplete = true;
-            break;
+    let mut ignore_files = Vec::new();
+    for entry in read_dir {
+        if Instant::now() >= deadline {
+            return None;
         }
         let Ok(entry) = entry else {
             scan.incomplete = true;
@@ -444,11 +432,27 @@ pub(crate) fn read_subdir_once(
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if ft.is_file() {
-            scan.files.insert(name.clone());
+        if !is_dir && STANDARD_IGNORE_FILENAMES.contains(&name.as_str()) {
+            ignore_files.push(name.clone());
         }
         scan.entries.push(TopEntry { name, is_dir });
     }
+    // A rule file can appear last in read_dir. Filter once before sharing
+    // the entries with layout, manifest detection and nested language probes.
+    scan.ignore = RootIgnore::from_workspace_files(path, &ignore_files);
+    if scan.ignore.has_rules() || ancestors.iter().any(|rules| rules.has_rules()) {
+        scan.entries.retain(|entry| {
+            !scan
+                .ignore
+                .is_ignored_entry(&path.join(&entry.name), entry.is_dir, ancestors)
+        });
+    }
+    scan.files.extend(
+        scan.entries
+            .iter()
+            .filter(|entry| !entry.is_dir)
+            .map(|entry| entry.name.clone()),
+    );
     Some(scan)
 }
 
@@ -479,35 +483,25 @@ pub(crate) fn format_two_level_tree_from_scan(
     } else {
         MAX_SUB_ENTRIES
     };
-    let root_ignore = scan.root_ignore.as_ref();
-
     let mut lines = Vec::new();
     let mut timed_out_dirs = 0usize;
 
     for entry in shown_top {
         let item = if entry.is_dir {
-            if let Some(cached) = scan.subdir_entries.get(&entry.name) {
-                build_child_tree_entry(
-                    &entry.name,
-                    Some(cached.as_slice()),
-                    root_ignore,
-                    max_sub_entries,
-                    false,
-                )
+            if let Some(cached) = scan.subdirs.get(&entry.name) {
+                build_child_tree_entry(&entry.name, Some(&cached.entries), max_sub_entries, false)
             } else if scan.unreadable_subdirs.contains(&entry.name) {
-                build_child_tree_entry(&entry.name, None, root_ignore, max_sub_entries, false)
+                build_child_tree_entry(&entry.name, None, max_sub_entries, false)
             } else if Instant::now() >= deadline {
-                build_child_tree_entry(&entry.name, None, root_ignore, max_sub_entries, true)
+                build_child_tree_entry(&entry.name, None, max_sub_entries, true)
             } else {
-                let fresh = read_subdir_once(&workspace_dir.join(&entry.name), deadline, None)
-                    .map(|subdir| subdir.entries);
-                build_child_tree_entry(
-                    &entry.name,
-                    fresh.as_deref(),
-                    root_ignore,
-                    max_sub_entries,
-                    false,
+                let fresh = read_subdir_once(
+                    &workspace_dir.join(&entry.name),
+                    deadline,
+                    &[&scan.root_ignore],
                 )
+                .map(|subdir| subdir.entries);
+                build_child_tree_entry(&entry.name, fresh.as_deref(), max_sub_entries, false)
             }
         } else {
             ScannedTreeEntry {
