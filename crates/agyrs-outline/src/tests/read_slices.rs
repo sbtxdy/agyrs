@@ -1101,16 +1101,27 @@ fn invalid_selector_combinations_and_bounds_fail_clearly() {
         parse_read_slices_from_json(&json!({"slices":[{"path":"a","line":1,"radius":200}]}))
             .is_ok()
     );
+    for (selector, field) in [
+        (json!({"path":"a","line":1,"radius":201}), "radius"),
+        (
+            json!({"path":"a","symbol":"f","context_lines":201}),
+            "context_lines",
+        ),
+    ] {
+        let error = parse_read_slices_from_json(&json!({"slices":[selector]}))
+            .expect_err("oversized selector");
+        for part in ["slices[0]", field, "201", "0..=200", "omit"] {
+            assert!(error.text.contains(part), "{}", error.text);
+        }
+    }
     for item in [
         json!({"line":1,"symbol":"f"}),
-        json!({"line":1,"radius":201}),
         json!({"start_line":0}),
         json!({"end_line":2}),
         json!({"radius":1}),
         json!({"start_line":2,"symbol":"f"}),
         json!({"line":0}),
         json!({"line":2,"context_lines":3}),
-        json!({"symbol":"f","context_lines":201}),
         json!({"start_line":2,"end_line":1}),
     ] {
         let mut item = item;
@@ -1157,6 +1168,7 @@ fn null_optional_fields_are_treated_as_omitted() {
             "slices": [{
                 "path": "a.rs",
                 "symbol": "alpha",
+                "symbols": null,
                 "start_line": null,
                 "end_line": null,
                 "line": null,
@@ -1173,6 +1185,18 @@ fn null_optional_fields_are_treated_as_omitted() {
             && !by_symbol.text.contains("beta"),
         "{}",
         by_symbol.text
+    );
+
+    let by_symbols = read(
+        &ws,
+        json!({"slices":[{"path":"a.rs","symbol":null,"symbols":["beta"]}]}),
+    );
+    assert!(
+        !by_symbols.is_error
+            && by_symbols.text.contains("4:fn beta() {")
+            && !by_symbols.text.contains("alpha"),
+        "{}",
+        by_symbols.text
     );
 
     let around = read(
@@ -1221,6 +1245,9 @@ fn null_optional_fields_are_treated_as_omitted() {
         json!({"slices":[{"path":"a.rs"}],"max_chars":"10"}),
         json!({"slices":[{"path":"a.rs"}],"encoding":123}),
         json!({"slices":[{"path":"a.rs","symbol":123}]}),
+        json!({"slices":[{"path":"a.rs","symbol":"alpha","symbols":["beta"]}]}),
+        json!({"slices":[{"path":"a.rs","symbol":null,"symbols":[]}]}),
+        json!({"slices":[{"path":"a.rs","symbol":null,"symbols":[null]}]}),
     ] {
         assert!(parse_read_slices_from_json(&invalid).is_err(), "{invalid}");
     }

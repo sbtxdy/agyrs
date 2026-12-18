@@ -48,6 +48,21 @@ pub(crate) fn format_path_io_error(err: &std::io::Error, display: &str) -> Strin
     }
 }
 
+pub(crate) fn format_path_io_error_with_suggestion(
+    err: &std::io::Error,
+    display: &str,
+    path: &Path,
+    cwd: &Path,
+    engine: Option<&agyrs_core::workspace::WorkspaceEngine>,
+) -> String {
+    let message = format_path_io_error(err, display);
+    if err.kind() == std::io::ErrorKind::NotFound {
+        agyrs_core::path_suggestions::with_path_suggestion(message, display, path, cwd, engine)
+    } else {
+        message
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TreeSitterAstAnalyzer;
 

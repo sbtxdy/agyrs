@@ -565,7 +565,13 @@ pub(crate) fn expand_outline_paths_with_caps_and_engine(
             Err(e) => {
                 out.targets.push(OutlineTarget::Invalid {
                     header_label: display_path.clone(),
-                    error: crate::format_path_io_error(&e, &display_path),
+                    error: crate::format_path_io_error_with_suggestion(
+                        &e,
+                        &display_path,
+                        &abs_path,
+                        base_cwd,
+                        workspace_engine,
+                    ),
                 });
                 continue;
             }

@@ -173,6 +173,9 @@ pub const QUERY_KEYS: &[&str] = &[
 const QUERY_FOLDED_HINTS: &[(&str, &str)] = &[("caseinsensitive", "case_sensitive")];
 
 pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, String> {
+    if raw.contains_key("cwd") {
+        return Err("Move 'cwd' to the top-level batch_search arguments beside 'queries'.".into());
+    }
     let unknown = collect_unknown_key_errors(raw, QUERY_KEYS, &[], QUERY_FOLDED_HINTS, "");
     if !unknown.is_empty() {
         return Err(example_err(&unknown.join("; ")));
@@ -184,11 +187,29 @@ pub fn parse_single_query(raw: &Map<String, Value>) -> Result<SearchQuery, Strin
     };
 
     let query_type = match raw.get("type") {
-        Some(Value::String(s)) => s
-            .parse::<SearchQueryType>()
-            .map_err(|_| example_err(&format!("Unsupported query type: {s}")))?,
-        Some(other) => return Err(example_err(&format!("Unsupported query type: {other}"))),
-        None => return Err(example_err("Unsupported query type: undefined")),
+        Some(Value::String(s)) => match s.parse::<SearchQueryType>() {
+            Ok(query_type) => query_type,
+            Err(()) if s.parse::<OutputMode>().is_ok() => {
+                return Err(example_err(&format!(
+                    "The type field selects a search operation. Set output_mode to '{s}' and choose a search type such as 'text' or 'regex'."
+                )));
+            }
+            Err(()) => {
+                return Err(example_err(&format!(
+                    "Unsupported query type '{s}'. Supported types are text, regex, glob, git, fuzzy, symbol and ast."
+                )));
+            }
+        },
+        Some(other) => {
+            return Err(example_err(&format!(
+                "Unsupported query type {other}. Set type to a supported search operation."
+            )));
+        }
+        None => {
+            return Err(example_err(
+                "Set type to a search operation such as 'text', 'regex' or 'glob'. Use output_mode to select the result format.",
+            ));
+        }
     };
 
     let language = parse_opt_string(raw, "language", "language must be a string")?;
@@ -428,5 +449,27 @@ mod strict_arg_tests {
                 "{err}"
             );
         }
+    }
+
+    #[test]
+    fn common_batch_search_field_misuse_points_to_the_correct_location() {
+        let count_as_type = json!({ "type": "count", "pattern": "needle" });
+        let error = parse_single_query(count_as_type.as_object().unwrap()).unwrap_err();
+        assert!(error.contains("Set output_mode to 'count'"), "{error}");
+        assert!(error.contains("search type"), "{error}");
+
+        let misplaced_cwd = json!({
+            "type": "text", "pattern": "needle", "cwd": "src"
+        });
+        let error = parse_single_query(misplaced_cwd.as_object().unwrap()).unwrap_err();
+        assert!(
+            error.contains("top-level batch_search arguments"),
+            "{error}"
+        );
+        assert!(error.contains("beside 'queries'"), "{error}");
+
+        let missing_type = json!({ "pattern": "needle" });
+        let error = parse_single_query(missing_type.as_object().unwrap()).unwrap_err();
+        assert!(error.contains("Set type to a search operation"), "{error}");
     }
 }

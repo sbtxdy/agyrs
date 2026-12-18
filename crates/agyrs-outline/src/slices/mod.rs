@@ -109,6 +109,7 @@ fn push_window_errors(
 
 fn read_group(
     group: &Group,
+    cwd: &Path,
     requested: Option<&(RequestedEncoding, String)>,
     cfg: ToolRuntimeConfig,
     window_byte_cap: usize,
@@ -116,17 +117,22 @@ fn read_group(
 ) -> GroupOutcome {
     let encoding = requested.map_or(RequestedEncoding::Auto, |(encoding, _)| *encoding);
     let path = &group.path;
+    let io_error = |e: &std::io::Error| {
+        crate::format_path_io_error_with_suggestion(
+            e,
+            &group.display,
+            path,
+            cwd,
+            cfg.workspace_engine,
+        )
+    };
     let meta = match std::fs::metadata(path) {
         Ok(meta) => meta,
         Err(e) => {
             return GroupOutcome {
                 file: None,
                 skeleton: None,
-                errors: group_errors(
-                    &group.display,
-                    &group.items,
-                    &crate::format_path_io_error(&e, &group.display),
-                ),
+                errors: group_errors(&group.display, &group.items, &io_error(&e)),
             };
         }
     };
@@ -172,11 +178,7 @@ fn read_group(
                         return GroupOutcome {
                             file: None,
                             skeleton: None,
-                            errors: group_errors(
-                                &group.display,
-                                &group.items,
-                                &crate::format_path_io_error(&e, &group.display),
-                            ),
+                            errors: group_errors(&group.display, &group.items, &io_error(&e)),
                         };
                     }
                 };
@@ -299,8 +301,7 @@ fn read_group(
             scan.push(source);
             Ok(scan)
         } else {
-            let file =
-                File::open(path).map_err(|e| crate::format_path_io_error(&e, &group.display))?;
+            let file = File::open(path).map_err(|e| io_error(&e))?;
             decode::read_normalized(
                 file,
                 encoding,
@@ -501,6 +502,7 @@ fn execute(
             .map(|group| {
                 read_group(
                     group,
+                    &cwd,
                     request.encoding.as_ref(),
                     cfg,
                     window_byte_cap,
@@ -514,6 +516,7 @@ fn execute(
             .map(|group| {
                 read_group(
                     group,
+                    &cwd,
                     request.encoding.as_ref(),
                     cfg,
                     window_byte_cap,

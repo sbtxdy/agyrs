@@ -108,6 +108,22 @@ fn number(obj: &Map<String, Value>, key: &str) -> Result<Option<usize>, String> 
     }
 }
 
+fn bounded_number(
+    obj: &Map<String, Value>,
+    key: &str,
+    max: usize,
+) -> Result<Option<usize>, String> {
+    let value = number(obj, key)?;
+    if let Some(n) = value
+        && n > max
+    {
+        return Err(format!(
+            "{key}={n} is outside 0..={max}. Set {key} <= {max} or omit it."
+        ));
+    }
+    Ok(value)
+}
+
 fn parse_slice(
     obj: &Map<String, Value>,
     input_index: usize,
@@ -181,8 +197,8 @@ fn parse_slice(
     }
     let end = number(obj, "end_line")?;
     let line = number(obj, "line")?;
-    let radius = number(obj, "radius")?;
-    let context = number(obj, "context_lines")?;
+    let radius = bounded_number(obj, "radius", MAX_SLICE_RADIUS)?;
+    let context = bounded_number(obj, "context_lines", MAX_SLICE_CONTEXT_LINES)?;
     let symbol = obj.get("symbol").filter(|v| !v.is_null());
     let kind = match obj.get("kind") {
         None | Some(Value::Null) => None,
@@ -198,17 +214,11 @@ fn parse_slice(
         (Some(start), Some(end), None, None, None, None) if start > 0 && end >= start => {
             Selector::Range(start, end)
         }
-        (None, None, Some(line), radius, None, None)
-            if line > 0 && radius.is_none_or(|r| r <= MAX_SLICE_RADIUS) =>
-        {
-            Selector::Around {
-                line,
-                radius: radius.unwrap_or(8),
-            }
-        }
-        (None, None, None, None, Some(Value::String(name)), context)
-            if !name.trim().is_empty() && context.is_none_or(|n| n <= MAX_SLICE_CONTEXT_LINES) =>
-        {
+        (None, None, Some(line), radius, None, None) if line > 0 => Selector::Around {
+            line,
+            radius: radius.unwrap_or(8),
+        },
+        (None, None, None, None, Some(Value::String(name)), context) if !name.trim().is_empty() => {
             Selector::Symbol {
                 name: name.trim().to_owned(),
                 kind,
@@ -297,12 +307,12 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
     }
     let mut corrupted = Vec::new();
     let mut slice_objs = Vec::with_capacity(items.len());
-    for (i, item) in items.iter().enumerate() {
+    for (i, item) in items.into_iter().enumerate() {
         match item {
             Value::Object(map) => slice_objs.push((i, map)),
             other => corrupted.push(CorruptedItem {
                 label: format!("slices[{i}]"),
-                value: other.clone(),
+                value: other,
                 expected: "a slice object ({ path, ... })".to_string(),
             }),
         }
@@ -378,12 +388,12 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
         return Err(ToolOutput::err("Use dedup or since_rev, not both."));
     }
     let mut slices = Vec::new();
-    for (i, map) in slice_objs {
+    for (i, mut map) in slice_objs {
         let parse = |obj: &Map<String, Value>| {
             parse_slice(obj, i, has_since_rev)
                 .map_err(|err| ToolOutput::err(format!("Error: slices[{i}]: {err}")))
         };
-        if let Some(names) = map.get("symbols") {
+        if let Some(names) = map.remove("symbols").filter(|v| !v.is_null()) {
             if map.get("error_cursor").is_some_and(|v| !v.is_null()) {
                 return Err(ToolOutput::err("error_cursor requires a single selector"));
             }
@@ -392,24 +402,22 @@ pub(crate) fn parse_read_slices_from_json(args: &Value) -> Result<ReadSlicesRequ
                     "Error: slices[{i}].symbols must be a non-empty array of names"
                 ))
             })?;
-            if map.contains_key("symbol") || names.len() + slices.len() > 30 {
+            if map.get("symbol").is_some_and(|v| !v.is_null()) || names.len() + slices.len() > 30 {
                 return Err(ToolOutput::err(
                     "Use symbol or symbols, with at most 30 expanded slices",
                 ));
             }
-            let mut item = map.clone();
-            item.remove("symbols");
             for name in names {
                 if !name.is_string() {
                     return Err(ToolOutput::err(format!(
                         "Error: slices[{i}].symbols requires string names"
                     )));
                 }
-                item.insert("symbol".into(), name.clone());
-                slices.push(parse(&item)?);
+                map.insert("symbol".into(), name.clone());
+                slices.push(parse(&map)?);
             }
         } else {
-            slices.push(parse(map)?);
+            slices.push(parse(&map)?);
         }
     }
     if slices.len() > 30 {

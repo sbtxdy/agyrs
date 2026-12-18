@@ -4,6 +4,7 @@ mod dir_and_kinds;
 mod fallback_and_spill;
 mod lightweight;
 mod outline_enhancements;
+mod path_suggestions;
 mod preview;
 mod proptest_invariants;
 mod read_slices;

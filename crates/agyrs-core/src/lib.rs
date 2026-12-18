@@ -12,6 +12,7 @@ pub mod lang;
 pub mod lex;
 pub mod limits;
 pub mod mcp_proto;
+pub mod path_suggestions;
 pub mod paths;
 mod paths_uri;
 pub mod process;

@@ -90,14 +90,22 @@ fn resolve_search_path(raw: &str, base_cwd: &Path) -> Result<PathBuf, String> {
 fn format_metadata_error(
     query_path: Option<&str>,
     base_cwd: &Path,
+    resolved_path: &Path,
     kind: std::io::ErrorKind,
     detail: impl std::fmt::Display,
+    engine: Option<&WorkspaceEngine>,
 ) -> String {
     let display_target = query_path
         .map(str::to_string)
         .unwrap_or_else(|| base_cwd.display().to_string());
     if kind == std::io::ErrorKind::NotFound {
-        format!("Path does not exist: {display_target}")
+        agyrs_core::path_suggestions::with_path_suggestion(
+            format!("Path does not exist: {display_target}"),
+            &display_target,
+            resolved_path,
+            base_cwd,
+            engine,
+        )
     } else {
         format!("Cannot access path {display_target}: {detail}")
     }
@@ -153,7 +161,14 @@ async fn execute_parsed_query(
     let target_meta = match tokio::fs::metadata(&search_root).await {
         Ok(meta) => meta,
         Err(err) => {
-            let message = format_metadata_error(query.path.as_deref(), &base_cwd, err.kind(), err);
+            let message = format_metadata_error(
+                query.path.as_deref(),
+                &base_cwd,
+                &search_root,
+                err.kind(),
+                err,
+                None,
+            );
             return ExecutedQuerySection::err(header, &message);
         }
     };
@@ -647,8 +662,10 @@ async fn run_prepared_queries(
                         let message = format_metadata_error(
                             query.path.as_deref(),
                             &validated_cwd,
+                            &search_root,
                             kind,
                             &detail,
+                            workspace_engine,
                         );
                         executed[idx] = Some(ExecutedQuerySection::err(header, &message));
                         continue;

@@ -937,6 +937,10 @@ mod tests {
                     "read_slices",
                     json!({"slices":[{"path":path,"start_line":1,"end_line":1}]}),
                 ),
+                (
+                    "read_slices",
+                    json!({"slices":[{"path":path,"since_rev":null}],"since_rev":null}),
+                ),
             ];
             for (name, args) in requests {
                 let result = server
@@ -953,6 +957,28 @@ mod tests {
             server
                 .sessions()
                 .register_workspace_session(&root, "other-host");
+        }
+        for args in [
+            json!({"slices":[{"path":"owned.rs"}],"since_rev":"123456789abc"}),
+            json!({"slices":[{"path":"owned.rs","since_rev":"123456789abc"}],"since_rev":null}),
+            json!({"slices":r#"[{"path":"owned.rs","since_rev":"123456789abc"}]"#}),
+            json!({"slices":[{"path":"owned.rs"}],"since_rev":null,"dedup":true}),
+            json!({"slices":[{"path":"owned.rs"}],"dedup":"true"}),
+        ] {
+            let result = server
+                .call(
+                    "read_slices",
+                    args.as_object().unwrap().clone(),
+                    Some(root.clone()),
+                    ToolCallOverrides::default(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                result.is_error && result.text.contains("Ambiguous checkpoint session"),
+                "{args}: {}",
+                result.text
+            );
         }
         let readings = recent(ID, &root);
         assert_eq!(readings.len(), 1);

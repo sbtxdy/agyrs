@@ -4,6 +4,7 @@ pub use crate::roots::sibling_workspace_roots;
 use crate::roots::{MAX_ACTIVE_ROOTS, add_active_root, extract_candidate_roots_for_tool};
 pub use crate::schema::{ToolListCache, apply_tool_metadata};
 use agyrs_core::ToolOutput;
+use agyrs_core::args::{parse_maybe_json_array, parse_strict_optional_bool};
 use agyrs_core::budget::clamp_tool_output_to_wire_bytes;
 use agyrs_core::limits::{HostKind, HostProfile, MCP_CALL_BUDGET_SEC};
 pub use agyrs_core::mcp_proto::{
@@ -62,6 +63,19 @@ pub(crate) fn blank_read_session(value: &Value) -> bool {
         .is_some_and(|s| s.len() <= 256 && s.trim().is_empty())
 }
 
+fn read_uses_history(args: &Map<String, Value>) -> bool {
+    if args.get("since_rev").is_some_and(|v| !v.is_null())
+        || parse_strict_optional_bool(args.get("dedup"), "dedup") == Ok(Some(true))
+    {
+        return true;
+    }
+    let has_rev = |items: &[Value]| items.iter().any(|item| !item["since_rev"].is_null());
+    match args.get("slices") {
+        Some(Value::Array(items)) => has_rev(items),
+        raw => parse_maybe_json_array(raw).is_ok_and(|items| has_rev(&items)),
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ToolCallOverrides {
     pub mcp_response: bool,
@@ -110,11 +124,8 @@ impl ToolCallOverrides {
             .or(self.session_id.as_deref());
         match sessions.resolve(&canonicalize_best_effort(cwd), explicit) {
             Ok(id) => self.session_id = Some(id),
-            // Ordinary reads and listing actions need no history or journal.
-            Err(_)
-                if name == "read_slices"
-                    && !args.contains_key("since_rev")
-                    && args.get("dedup") != Some(&Value::Bool(true)) => {}
+            // Ordinary reads need no history or journal.
+            Err(_) if name == "read_slices" && !read_uses_history(args) => {}
             Err(message) => return Err(message),
         }
         Ok(())

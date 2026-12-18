@@ -181,7 +181,7 @@ pub fn validate_and_normalize_query(mut query: SearchQuery) -> Result<SearchQuer
         }
         if !(MIN_MAX_DEPTH..=MAX_MAX_DEPTH).contains(&depth) {
             return Err(format!(
-                "max_depth must be between {MIN_MAX_DEPTH} and {MAX_MAX_DEPTH} (got {depth})"
+                "max_depth must be between {MIN_MAX_DEPTH} and {MAX_MAX_DEPTH} (got {depth}). Set max_depth in this range or omit it."
             ));
         }
     }

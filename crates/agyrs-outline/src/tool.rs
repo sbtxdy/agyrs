@@ -219,7 +219,13 @@ fn load_file_target(
                 return LoadedTarget::Static {
                     text: format!(
                         "## Outline: {rel_display}\nERROR: {}",
-                        crate::format_path_io_error(&source, &rel_display)
+                        crate::format_path_io_error_with_suggestion(
+                            &source,
+                            &rel_display,
+                            &abs_path,
+                            &opts.base_cwd,
+                            opts.workspace_engine,
+                        )
                     ),
                     failed: true,
                 };

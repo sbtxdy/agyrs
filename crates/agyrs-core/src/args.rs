@@ -245,7 +245,7 @@ fn fold_key_ident(key: &str) -> String {
         .collect()
 }
 
-fn damerau_levenshtein(a: &[char], b: &[char]) -> usize {
+pub(crate) fn damerau_levenshtein(a: &[char], b: &[char]) -> usize {
     let (m, n) = (a.len(), b.len());
     if m == 0 {
         return n;
