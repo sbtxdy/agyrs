@@ -5,6 +5,8 @@ mod rank;
 #[cfg(test)]
 mod overview_tests;
 #[cfg(test)]
+mod profile_tests;
+#[cfg(test)]
 mod retrieval_tests;
 
 use crate::diff_impact::callers_filter::collect_rust_inline_test_ranges;
@@ -163,6 +165,8 @@ impl Context<'_> {
 
     fn sections(&mut self, files: &[WalkedFile], query: &Query) -> Sections {
         let (hits, clues) = rank::search(self, files, query);
+        #[cfg(test)]
+        profile_tests::mark("rerank", hits.len());
         self.ranked_sections(hits, clues)
     }
 
@@ -203,6 +207,8 @@ impl Context<'_> {
                 continue;
             }
             if code.is_empty() && hit.infer {
+                #[cfg(test)]
+                profile_tests::mark("evidence", 0);
                 impact = self.impact(&hit.path, owner.as_ref(), None);
             }
             code.push(hit.render(owner.map(|owner| (owner.name, owner.line))));
@@ -316,6 +322,8 @@ pub(super) async fn run(
         },
         _ => return ToolOutput::err("Expected a non-empty 'query' string."),
     };
+    #[cfg(test)]
+    profile_tests::mark("parse", 0);
     let previous = match map.get("since_rev") {
         None => None,
         Some(Value::String(rev)) if rev.len() <= 256 => Some(rev.clone()),
@@ -364,6 +372,8 @@ pub(super) async fn run(
     // Dropping the waiting future closes the receiver even while Rayon is busy.
     let (request, _waiting) = tokio::sync::oneshot::channel::<()>();
     spawn_rayon(move || {
+        #[cfg(test)]
+        profile_tests::mark("setup", 0);
         let mut context = Context {
             request: &request,
             root: &root,
@@ -427,6 +437,8 @@ pub(super) async fn run(
                     .extend(files.files.iter().filter_map(|file| {
                         agyrs_core::lang::missing_grammar(analyzer.as_ref(), &file.abs_path)
                     }));
+                #[cfg(test)]
+                profile_tests::mark("walk", files.files.len());
                 context.sections(&files.files, &query)
             } else {
                 vec![(
@@ -435,6 +447,8 @@ pub(super) async fn run(
                 )]
             }
         };
+        #[cfg(test)]
+        profile_tests::mark("evidence", 0);
         if !context.missing_grammars.is_empty() {
             context.incomplete = true;
             let notes = context

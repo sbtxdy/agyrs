@@ -2,7 +2,7 @@ mod manifests;
 
 use self::manifests::{Kind, Manifest, Membership};
 use super::{Context, MAX_FILE_BYTES, WalkedFile, read_current_text};
-use crate::affected_tests::rust_source_has_tests;
+use crate::test_source::rust_source_has_tests;
 use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::lang::is_test_path;
 use agyrs_core::paths::parent_posix;

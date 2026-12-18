@@ -3,21 +3,22 @@
 mod budget_tests;
 mod commands;
 mod history;
+mod inventory;
+mod ranking;
 
-use crate::dep_graph::{detect_dep_graph_root, infer_dep_graph_probe_start, reverse_dependents};
+use crate::dep_graph::{detect_dep_graph_root, infer_dep_graph_probe_start};
+use crate::test_source::rust_source_has_tests;
 use crate::workspace_io::{
     DualBudget, Report, compute_checks_budget, read_bounded_text, resolve_canonical_paths,
-    validate_checked_cwd, validate_request_paths, walk_repo_files,
+    validate_checked_cwd, validate_request_paths,
 };
-use agyrs_core::lang::{is_test_path, named_js_test, test_base};
 use agyrs_core::paths::rel_posix_under;
 use agyrs_core::rayon_bridge::spawn_rayon;
-use agyrs_core::workspace::{IndexedDecodeKind, RepoHandle, WorkspaceEngine};
+use agyrs_core::workspace::{FileChangeStamp, IndexedDecodeKind, RepoHandle, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
-use commands::{Check, Packages};
-use rayon::prelude::*;
-use std::cell::LazyCell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use commands::Check;
+use ranking::ranked_checks;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
@@ -115,164 +116,6 @@ fn family(path: &Path) -> &str {
     }
 }
 
-fn skip_rust_comment_or_string(source: &str, i: usize) -> Option<usize> {
-    let bytes = source.as_bytes();
-    let n = bytes.len();
-    if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'/' {
-        let mut k = i + 2;
-        while k < n && bytes[k] != b'\n' {
-            k += 1;
-        }
-        return Some(k);
-    }
-    if bytes[i] == b'/' && i + 1 < n && bytes[i + 1] == b'*' {
-        let mut depth = 1usize;
-        let mut k = i + 2;
-        while k < n && depth > 0 {
-            if bytes[k] == b'/' && k + 1 < n && bytes[k + 1] == b'*' {
-                depth += 1;
-                k += 2;
-            } else if bytes[k] == b'*' && k + 1 < n && bytes[k + 1] == b'/' {
-                depth -= 1;
-                k += 2;
-            } else {
-                k += 1;
-            }
-        }
-        return Some(k);
-    }
-    let is_raw_prefix = (bytes[i] == b'r'
-        || ((bytes[i] == b'b' || bytes[i] == b'c') && i + 1 < n && bytes[i + 1] == b'r'))
-        && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'));
-    if is_raw_prefix {
-        let mut j = if bytes[i] == b'r' { i + 1 } else { i + 2 };
-        let mut hashes = 0usize;
-        while j < n && bytes[j] == b'#' {
-            hashes += 1;
-            j += 1;
-        }
-        if j < n && bytes[j] == b'"' {
-            let mut k = j + 1;
-            while k < n {
-                if bytes[k] == b'"' {
-                    let mut matched = 0usize;
-                    while matched < hashes && k + 1 + matched < n && bytes[k + 1 + matched] == b'#'
-                    {
-                        matched += 1;
-                    }
-                    if matched == hashes {
-                        return Some(k + 1 + hashes);
-                    }
-                }
-                k += 1;
-            }
-            return Some(n);
-        }
-    }
-    if bytes[i] == b'"' {
-        let mut k = i + 1;
-        while k < n {
-            if bytes[k] == b'\\' {
-                k = (k + 2).min(n);
-                continue;
-            }
-            if bytes[k] == b'"' {
-                return Some(k + 1);
-            }
-            k += 1;
-        }
-        return Some(n);
-    }
-    if bytes[i] == b'\'' {
-        if i + 1 < n && bytes[i + 1] == b'\\' {
-            if i + 2 >= n {
-                return Some(n);
-            }
-            let mut k = i + 3;
-            while k < n && bytes[k] != b'\n' {
-                if bytes[k] == b'\'' {
-                    return Some(k + 1);
-                }
-                k += 1;
-            }
-            return Some(k);
-        }
-        if let Some(ch) = source[i + 1..].chars().next()
-            && ch != '\n'
-            && ch != '\r'
-        {
-            let close = i + 1 + ch.len_utf8();
-            if close < n && bytes[close] == b'\'' {
-                return Some(close + 1);
-            }
-        }
-    }
-    None
-}
-
-fn is_rust_test_attr_compact(compact: &str) -> bool {
-    if compact.starts_with("#[cfg(") && agyrs_core::lang::is_rust_cfg_test_attr(compact) {
-        return true;
-    }
-    let Some(inner) = compact.strip_prefix("#[").and_then(|s| s.strip_suffix(']')) else {
-        return false;
-    };
-    let head = inner.split('(').next().unwrap_or(inner);
-    matches!(
-        head,
-        "test" | "tokio::test" | "rstest" | "rstest::rstest" | "async_std::test"
-    )
-}
-
-pub(crate) fn rust_source_has_tests(source: &str) -> bool {
-    let bytes = source.as_bytes();
-    let n = bytes.len();
-    let mut i = 0usize;
-
-    while i < n {
-        if let Some(next_i) = skip_rust_comment_or_string(source, i) {
-            i = next_i;
-            continue;
-        }
-        if bytes[i] == b'#' {
-            let mut j = i + 1;
-            while j < n && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if j < n && bytes[j] == b'[' {
-                let mut k = j + 1;
-                let mut depth = 1usize;
-                let mut compact = String::from("#[");
-                while k < n && depth > 0 {
-                    if let Some(next_k) = skip_rust_comment_or_string(source, k) {
-                        k = next_k;
-                        continue;
-                    }
-                    let b = bytes[k];
-                    if b == b'[' {
-                        depth += 1;
-                        compact.push('[');
-                    } else if b == b']' {
-                        depth -= 1;
-                        compact.push(']');
-                    } else if !b.is_ascii_whitespace() && b.is_ascii() {
-                        compact.push(b as char);
-                    }
-                    k += 1;
-                }
-                if depth == 0 && is_rust_test_attr_compact(&compact) {
-                    return true;
-                }
-                i = k;
-                continue;
-            }
-        }
-        i += 1;
-    }
-
-    false
-}
-
 fn rust_test_source(root: &Path, rel: &str, repo: Option<&RepoHandle>) -> Option<Arc<str>> {
     const MAX_BYTES: u64 = 2 * 1024 * 1024;
     let path = root.join(rel);
@@ -287,11 +130,12 @@ fn rust_test_source(root: &Path, rel: &str, repo: Option<&RepoHandle>) -> Option
         {
             return None;
         }
-        Some((file.text.clone()?, file.fingerprint))
+        Some((file.text.clone()?, file.fingerprint, file.stamp))
     });
-    if let Some((text, fp)) = cached
+    if let Some((text, fp, stamp)) = cached
         && fp.len <= MAX_BYTES
-        && crate::workspace_io::regular_file_fingerprint(&path) == Some(fp)
+        && stamp != FileChangeStamp::default()
+        && FileChangeStamp::probe_regular_file(&path) == Some((fp, stamp))
     {
         return Some(text);
     }
@@ -309,319 +153,6 @@ fn push_truncated_first_line(out: &mut String, line: &str, budget: DualBudget) {
     }
 }
 
-fn ranked_checks(
-    root: &Path,
-    paths: Vec<String>,
-    analyzer: &dyn AstAnalyzer,
-    engine: Option<&WorkspaceEngine>,
-    deadline: Instant,
-) -> (Vec<(String, Reason)>, bool) {
-    let canon_root = agyrs_core::paths::canonicalize_best_effort(root);
-    let root = canon_root.as_path();
-    let paths: BTreeSet<_> = paths.into_iter().collect();
-    let dirs: Vec<_> = paths.iter().filter(|p| root.join(p).is_dir()).collect();
-    let mut changed: BTreeSet<_> = paths
-        .iter()
-        .filter(|p| !root.join(p).is_dir())
-        .cloned()
-        .collect();
-    let repo = engine
-        .map(|eng| eng.get_or_create_repo(root))
-        .filter(|repo| root == repo.root());
-    let inventory = repo
-        .as_ref()
-        .and_then(|repo| {
-            repo.sync_if_needed(false);
-            let state = repo.read_state();
-            if !state.has_healthy_catalog() {
-                return None;
-            }
-            // Explicit hidden/ignored directories absent from the tracked catalog fall back to disk walk.
-            if !dirs.iter().all(|d| {
-                state
-                    .files
-                    .iter()
-                    .any(|f| crate::workspace_io::is_posix_path_in_dir(&f.rel_posix, d))
-            }) {
-                return None;
-            }
-            let mut files = Vec::new();
-            let mut truncated = false;
-            for f in &state.files {
-                if is_test_path(Path::new(&f.rel_posix))
-                    || dirs
-                        .iter()
-                        .any(|d| crate::workspace_io::is_posix_path_in_dir(&f.rel_posix, d))
-                {
-                    if files.len() >= crate::dep_graph::MAX_SCAN_FILES {
-                        truncated = true;
-                        break;
-                    }
-                    files.push(crate::workspace_io::WalkedFile {
-                        abs_path: f.abs_path.clone(),
-                        rel_path: f.rel_posix.clone(),
-                    });
-                }
-            }
-            Some(crate::workspace_io::RepoWalkResult { files, truncated })
-        })
-        .unwrap_or_else(|| {
-            walk_repo_files(
-                root,
-                root,
-                crate::dep_graph::MAX_SCAN_FILES,
-                deadline,
-                |_, rel| {
-                    is_test_path(Path::new(rel))
-                        || dirs
-                            .iter()
-                            .any(|d| crate::workspace_io::is_posix_path_in_dir(rel, d))
-                },
-            )
-        });
-    for f in &inventory.files {
-        if dirs
-            .iter()
-            .any(|d| crate::workspace_io::is_posix_path_in_dir(&f.rel_path, d))
-        {
-            changed.insert(f.rel_path.clone());
-        }
-    }
-
-    let changed: Vec<_> = changed.into_iter().collect();
-    let reached = reverse_dependents(root, &changed, analyzer, engine, deadline);
-    let names: HashSet<_> = changed
-        .iter()
-        .filter_map(|p| {
-            let p = Path::new(p);
-            let key = (family(p), p.file_stem()?.to_str()?);
-            (key != ("rs", "tests")).then_some(key)
-        })
-        .collect();
-    let parents: HashSet<_> = changed
-        .iter()
-        .filter_map(|p| {
-            let p = Path::new(p);
-            Some((family(p), p.parent()?))
-        })
-        .collect();
-    let mut checks = BTreeMap::new();
-    let mut packages = Packages::new(root);
-    for rel in &changed {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let path = Path::new(rel);
-        if path.extension().is_some_and(|e| e == "rs")
-            || path.file_name().is_some_and(|f| f == "Cargo.toml")
-        {
-            if let Some((cmd, narrow)) = packages.rust(rel) {
-                add(
-                    &mut checks,
-                    Some(cmd),
-                    Reason {
-                        priority: Priority::Owner,
-                        evidence: Evidence::Package,
-                        why: if narrow {
-                            "owning Cargo integration target"
-                        } else {
-                            "owning Cargo tests"
-                        }
-                        .into(),
-                    },
-                );
-            }
-        } else if path.extension().is_some_and(|e| e == "go")
-            || path.file_name().is_some_and(|f| f == "go.mod")
-        {
-            add(
-                &mut checks,
-                packages.go(rel),
-                Reason {
-                    priority: Priority::Owner,
-                    evidence: Evidence::Package,
-                    why: "owning Go package".into(),
-                },
-            );
-        }
-    }
-    let schema_packages: HashSet<_> = changed
-        .iter()
-        .filter_map(|rel| {
-            let path = Path::new(rel);
-            if path.extension()?.to_str()? != "rs"
-                || !matches!(path.file_stem()?.to_str()?, "tools" | "schemas" | "schema")
-            {
-                return None;
-            }
-            commands::nearest_manifest(root, &root.join(path), "Cargo.toml")
-        })
-        .collect();
-    let assets: HashSet<_> = changed
-        .iter()
-        .filter(|p| !matches!(family(Path::new(p)), "rs" | "js" | "py" | "go"))
-        .map(String::as_str)
-        .collect();
-    let mut possible: Vec<_> = inventory
-        .files
-        .iter()
-        .map(|f| f.rel_path.as_str())
-        .chain(reached.distances.keys().map(String::as_str))
-        .collect();
-    possible.sort_unstable();
-    possible.dedup();
-    // Keep path order for ranking ties and bound speculative reads near the deadline.
-    let candidates = possible
-        .chunks(128)
-        .take_while(|_| Instant::now() < deadline)
-        .flat_map(|batch| {
-            batch
-                .par_iter()
-                .copied()
-                .filter_map(|rel| {
-                    let named = test_base(Path::new(rel));
-                    let hops = reached.distances.get(rel);
-                    if named.is_none() {
-                        if hops.is_none() || !rel.ends_with(".rs") || Instant::now() >= deadline {
-                            return None;
-                        }
-                        let source = rust_test_source(root, rel, repo.as_deref())?;
-                        if !rust_source_has_tests(&source) {
-                            return None;
-                        }
-                    }
-                    Some((rel, named, hops))
-                })
-                .collect::<Vec<_>>()
-        });
-    for (rel, named, hops) in candidates {
-        if Instant::now() >= deadline {
-            break;
-        }
-        let path = Path::new(rel);
-        let source = LazyCell::new(|| rust_test_source(root, rel, repo.as_deref()));
-        let contract = path.extension().is_some_and(|ext| ext == "rs")
-            && path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .is_some_and(|s| s.starts_with("contract_"));
-        let (priority, evidence, why) = if let Some(hops) = hops {
-            match hops {
-                0 => (Priority::Direct, Evidence::Graph, "changed module"),
-                1 => (Priority::Direct, Evidence::Graph, "direct dependent"),
-                2 => (Priority::Downstream, Evidence::Graph, "two hops"),
-                _ => (Priority::Downstream, Evidence::Graph, "three hops"),
-            }
-        } else if contract
-            && !assets.is_empty()
-            && source
-                .as_deref()
-                .is_some_and(|test| test.split('"').any(|literal| assets.contains(literal)))
-        {
-            (
-                Priority::Direct,
-                Evidence::Candidate,
-                "contract test references a changed path",
-            )
-        } else if contract
-            && !schema_packages.is_empty()
-            && commands::nearest_manifest(root, &root.join(rel), "Cargo.toml")
-                .is_some_and(|m| schema_packages.contains(&m))
-        {
-            (
-                Priority::Module,
-                Evidence::Candidate,
-                "contract test in the changed schema's package",
-            )
-        } else if family(path) == "js"
-            && let Some(manifest) =
-                commands::nearest_manifest(root, &root.join(path), "package.json")
-            && rel_posix_under(root, &manifest).is_some_and(|p| changed.binary_search(&p).is_ok())
-        {
-            (Priority::Owner, Evidence::Package, "manifest changed")
-        } else if family(path) == "py"
-            && let Some(dir) = commands::nearest_python_project_dir(root, &root.join(path))
-            && commands::PYTEST_MARKERS.iter().any(|marker| {
-                rel_posix_under(root, &dir.join(marker))
-                    .is_some_and(|p| changed.binary_search(&p).is_ok())
-            })
-        {
-            (Priority::Owner, Evidence::Package, "manifest changed")
-        } else if named.is_some_and(|n| names.contains(&(family(path), n))) {
-            (Priority::Module, Evidence::Candidate, "matching test name")
-        } else if path
-            .parent()
-            .is_some_and(|p| parents.contains(&(family(path), p)))
-        {
-            (Priority::Module, Evidence::Candidate, "same directory")
-        } else {
-            continue;
-        };
-        let mut why = why.to_owned();
-        let cmd = match path.extension().and_then(|s| s.to_str()) {
-            Some("rs") => {
-                let Some((mut cmd, narrow)) = packages.rust(rel) else {
-                    continue;
-                };
-                // Unnamed files already passed the inline test check in the parallel scan.
-                if !narrow
-                    && named.is_some()
-                    && !source.as_deref().is_some_and(rust_source_has_tests)
-                {
-                    continue;
-                }
-                if contract
-                    && cmd.text.ends_with(" --lib")
-                    && let Some(module) = path.file_stem().and_then(|stem| stem.to_str())
-                    && module
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
-                    cmd.covered_by.insert(0, cmd.text.clone());
-                    cmd.text.push(' ');
-                    cmd.text.push_str(module);
-                }
-                Some(cmd)
-            }
-            Some("py") => packages.pytest(rel).map(Check::new),
-            Some("go") => packages.go(rel),
-            _ => {
-                let explicitly_named = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .and_then(named_js_test)
-                    .is_some();
-                if !explicitly_named
-                    && !read_bounded_text(&root.join(path), 2 * 1024 * 1024)
-                        .is_some_and(|text| analyzer.has_js_test_entrypoint(path, &text))
-                {
-                    continue;
-                }
-                let Some((cmd, name)) = packages.js(rel) else {
-                    continue;
-                };
-                if let Some(name) = name {
-                    why.push_str(&format!(" (package {name})"));
-                }
-                Some(Check::new(cmd))
-            }
-        };
-        add(
-            &mut checks,
-            cmd,
-            Reason {
-                priority,
-                evidence,
-                why,
-            },
-        );
-    }
-    (
-        rank(checks),
-        inventory.truncated || reached.scan_truncated || Instant::now() >= deadline,
-    )
-}
-
 pub fn tier_one_checks(
     root: &Path,
     path: String,
@@ -629,7 +160,7 @@ pub fn tier_one_checks(
     engine: Option<&WorkspaceEngine>,
     deadline: Instant,
 ) -> Vec<String> {
-    ranked_checks(root, vec![path], analyzer, engine, deadline)
+    ranked_checks(root, vec![path], analyzer, engine, deadline, true)
         .0
         .into_iter()
         .filter(|(_, reason)| reason.priority.tier() == 1)
@@ -653,7 +184,7 @@ pub(crate) fn suggest(
             coverage,
         );
     }
-    let (ranked, incomplete) = ranked_checks(root, paths, analyzer, engine, deadline);
+    let (ranked, incomplete) = ranked_checks(root, paths, analyzer, engine, deadline, false);
     if incomplete {
         coverage.scan_gap("test_discovery_limit");
     }
@@ -832,6 +363,310 @@ pub(crate) async fn for_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tier_one_keeps_covering_commands_with_and_without_workspace_index() {
+        let ws = crate::tests::TempDirGuard::new("tier-one-reuse");
+        ws.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\n");
+        ws.write("src/lib.rs", "pub fn run() {}\n");
+        ws.write("tests/common/lib.rs", "#[test] fn check() {}\n");
+        ws.write("go.mod", "module example.org/demo\n");
+        ws.write("api/sub/core.go", "package sub\n");
+        ws.write("api/core_test.go", "package api\n");
+        let engine = WorkspaceEngine::new_default();
+        let checks = |rel: &str, engine: Option<&WorkspaceEngine>| {
+            tier_one_checks(
+                ws.path(),
+                rel.into(),
+                &agyrs_outline::TreeSitterAstAnalyzer,
+                engine,
+                Instant::now() + std::time::Duration::from_secs(10),
+            )
+        };
+        for engine in [None, Some(&engine), Some(&engine)] {
+            assert_eq!(checks("src/lib.rs", engine), ["cargo test -p demo --tests"]);
+            assert_eq!(checks("api/sub/core.go", engine), ["go test ./api/..."]);
+        }
+    }
+
+    use agyrs_outline::TreeSitterAstAnalyzer;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountImports(AtomicUsize);
+    impl AstAnalyzer for CountImports {
+        fn is_supported_path(&self, path: &Path) -> bool {
+            TreeSitterAstAnalyzer.is_supported_path(path)
+        }
+
+        fn extract_symbols(&self, path: &Path, lines: &[&str]) -> Vec<agyrs_core::OutlineSymbol> {
+            TreeSitterAstAnalyzer.extract_symbols(path, lines)
+        }
+
+        fn extract_imports(&self, path: &Path, source: &str) -> Vec<agyrs_core::ImportedModule> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            TreeSitterAstAnalyzer.extract_imports(path, source)
+        }
+    }
+
+    #[test]
+    fn tier_one_reads_tests_first_and_full_graph_fills_in_other_edges() {
+        let ws = crate::tests::TempDirGuard::new("tier-one-cold");
+        ws.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\n");
+        ws.write("src/lib.rs", "pub mod leaf; pub mod bridge;\n");
+        ws.write("src/leaf.rs", "pub fn work() {}\n");
+        ws.write("src/bridge.rs", "pub use crate::leaf::work;\n");
+        ws.write(
+            "src/leaf/worker.rs",
+            "use super::work;\n#[test] fn runs() { work(); }\n",
+        );
+        ws.write("tests/run.test.js", "import '../src/leaf.rs';\n");
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(ws.path());
+        repo.sync_if_needed(true);
+        let analyzer = CountImports(AtomicUsize::new(0));
+        let deadline = || Instant::now() + std::time::Duration::from_secs(10);
+        let checks = || {
+            tier_one_checks(
+                ws.path(),
+                "src/leaf.rs".into(),
+                &analyzer,
+                Some(&engine),
+                deadline(),
+            )
+        };
+        let expected = [
+            "cargo test -p demo --lib",
+            "node --test ./tests/run.test.js",
+        ];
+        assert_eq!(checks(), expected);
+        assert_eq!(analyzer.0.swap(0, Ordering::Relaxed), 2);
+        assert_eq!(checks(), expected);
+        assert_eq!(analyzer.0.swap(0, Ordering::Relaxed), 0);
+        let graph =
+            crate::dep_graph::load_full_dep_graph(ws.path(), &analyzer, Some(&engine), deadline());
+        assert_eq!(analyzer.0.load(Ordering::Relaxed), 3);
+        assert_eq!(graph.scanned_files, 5);
+        assert!(!graph.scan_truncated);
+        assert!(graph.reverse_edges["src/leaf.rs"].contains("src/leaf/worker.rs"));
+        assert!(graph.reverse_edges["src/leaf.rs"].contains("src/bridge.rs"));
+        assert_eq!(checks(), expected);
+    }
+
+    #[test]
+    fn tier_one_skips_already_covered_contracts_and_keeps_script_references() {
+        let ws = crate::tests::TempDirGuard::new("tier-one-contract");
+        ws.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\n");
+        ws.write("src/lib.rs", "pub mod leaf; pub mod other;\n");
+        ws.write("src/leaf.rs", "pub fn work() {}\n");
+        ws.write("src/other.rs", "pub fn helper() {}\n");
+        ws.write("run.ps1", "Write-Output 'running'\n");
+        ws.write("src/contract_tests.rs", "use crate::leaf::work;\n#[test] fn runs() { work(); assert_ne!(\"run.ps1\", \"\"); }\n");
+        ws.write(
+            "src/other_tests.rs",
+            "use crate::other::helper;\n#[test] fn runs() { helper(); }\n",
+        );
+        let engine = WorkspaceEngine::new_default();
+        engine.get_or_create_repo(ws.path()).sync_if_needed(true);
+        let analyzer = CountImports(AtomicUsize::new(0));
+        let checks = |path: &str| {
+            tier_one_checks(
+                ws.path(),
+                path.into(),
+                &analyzer,
+                Some(&engine),
+                Instant::now() + std::time::Duration::from_secs(10),
+            )
+        };
+        assert_eq!(checks("src/leaf.rs"), ["cargo test -p demo --lib"]);
+        assert_eq!(analyzer.0.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            checks("run.ps1"),
+            ["cargo test -p demo --lib contract_tests"]
+        );
+        assert_eq!(
+            checks("run.ps1"),
+            ["cargo test -p demo --lib contract_tests"]
+        );
+    }
+
+    #[test]
+    fn tier_one_refreshes_files_entering_and_leaving_the_test_set() {
+        let ws = crate::tests::TempDirGuard::new("tier-one-test-edits");
+        ws.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\n");
+        ws.write("src/lib.rs", "pub mod leaf;\n");
+        ws.write("src/leaf.rs", "pub fn work() {}\n");
+        ws.write("src/main.rs", "fn main() {}\n");
+        let engine = WorkspaceEngine::new_default();
+        engine.get_or_create_repo(ws.path()).sync_if_needed(true);
+        let deadline = || Instant::now() + std::time::Duration::from_secs(10);
+        let checks = || {
+            tier_one_checks(
+                ws.path(),
+                "src/leaf.rs".into(),
+                &TreeSitterAstAnalyzer,
+                Some(&engine),
+                deadline(),
+            )
+        };
+        assert_eq!(checks(), ["cargo test -p demo --lib"]);
+        ws.write(
+            "src/main.rs",
+            "use demo::leaf::work;\n#[test] fn runs() { work(); }\nfn main() {}\n",
+        );
+        assert_eq!(checks(), ["cargo test -p demo"]);
+        ws.write("src/main.rs", "fn main() {}\n");
+        assert_eq!(checks(), ["cargo test -p demo --lib"]);
+        let graph = crate::dep_graph::load_full_dep_graph(
+            ws.path(),
+            &TreeSitterAstAnalyzer,
+            Some(&engine),
+            deadline(),
+        );
+        assert!(!graph.forward_edges.contains_key("src/main.rs"));
+    }
+
+    #[test]
+    fn tier_one_rechecks_inline_tests_after_same_fingerprint_edit() {
+        let ws = crate::tests::TempDirGuard::new("tier-one-stamp");
+        ws.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\n");
+        ws.write("src/lib.rs", "pub mod leaf;\n");
+        ws.write("src/leaf.rs", "pub fn work() {}\n");
+        let source = "use demo::leaf::work;\n#[xxxx] fn runs() { work(); }\nfn main() {}\n";
+        ws.write("src/main.rs", source);
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(ws.path());
+        repo.sync_if_needed(true);
+        let checks = || {
+            tier_one_checks(
+                ws.path(),
+                "src/leaf.rs".into(),
+                &TreeSitterAstAnalyzer,
+                Some(&engine),
+                Instant::now() + std::time::Duration::from_secs(10),
+            )
+        };
+        assert_eq!(checks(), ["cargo test -p demo --lib"]);
+        let path = ws.path().join("src/main.rs");
+        crate::diff_impact::register_post_sync_hook(repo.root().to_owned(), move || {
+            let before = std::fs::metadata(&path).unwrap();
+            std::fs::write(&path, source.replace("xxxx", "test")).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(before.modified().unwrap())
+                .unwrap();
+        });
+        assert_eq!(checks(), ["cargo test -p demo"]);
+    }
+
+    #[test]
+    fn tier_one_includes_a_wider_command_two_hops_away() {
+        let ws = crate::tests::TempDirGuard::new("tier-one-coverage");
+        ws.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\n");
+        ws.write("src/lib.rs", "pub mod leaf; pub mod bridge;\n");
+        ws.write("src/leaf.rs", "pub fn work() {}\n");
+        ws.write("src/bridge.rs", "pub use crate::leaf::work;\n");
+        ws.write(
+            "tests/common/wide.rs",
+            "use demo::bridge::work;\n#[test] fn runs() { work(); }\n",
+        );
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(ws.path());
+        repo.sync_if_needed(true);
+        for index in [Some(&engine), Some(&engine), None] {
+            assert_eq!(
+                tier_one_checks(
+                    ws.path(),
+                    "src/leaf.rs".into(),
+                    &TreeSitterAstAnalyzer,
+                    index,
+                    Instant::now() + std::time::Duration::from_secs(10)
+                ),
+                ["cargo test -p demo --tests"]
+            );
+        }
+    }
+
+    #[test]
+    fn tier_one_fallback_rebuilds_inventory_after_repo_generation_changes() {
+        let ws = crate::tests::TempDirGuard::new("tier-one-stale-inventory");
+        ws.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\n");
+        ws.write("src/lib.rs", "pub mod leaf; pub mod bridge;\n");
+        ws.write("src/leaf.rs", "pub fn work() {}\n");
+        ws.write("src/bridge.rs", "pub use crate::leaf::work;\n");
+        ws.write(
+            "tests/common/wide.rs",
+            "use demo::bridge::work;\n#[test] fn runs() { work(); }\n",
+        );
+        ws.write(
+            "other/Cargo.toml",
+            "[package]\nname='other'\nversion='0.1.0'\n",
+        );
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(ws.path());
+        repo.sync_if_needed(true);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let load = || inventory::load(repo.root(), &[], Some(&repo), deadline);
+        let initial = load();
+        assert!(Arc::ptr_eq(&initial, &load()));
+
+        // This test has no import. Only a new inventory can match its name,
+        // and its separate package keeps the wider command from covering it.
+        let test_dir = repo.root().join("other/tests");
+        crate::diff_impact::register_post_sync_hook(repo.root().to_owned(), move || {
+            std::fs::create_dir(&test_dir).unwrap();
+            std::fs::write(test_dir.join("leaf.rs"), "#[test] fn runs() {}\n").unwrap();
+        });
+        let (ranked, incomplete) = ranked_checks(
+            repo.root(),
+            vec!["src/leaf.rs".into()],
+            &TreeSitterAstAnalyzer,
+            Some(&engine),
+            deadline,
+            true,
+        );
+        assert!(!incomplete);
+        let updated = load();
+        assert_ne!(initial.catalog, updated.catalog);
+        assert!(Arc::ptr_eq(&updated, &load()));
+        assert!(ranked.iter().any(|(cmd, _)| cmd.contains("--test leaf")));
+        assert!(
+            ranked
+                .iter()
+                .any(|(cmd, _)| cmd == "cargo test -p demo --tests")
+        );
+    }
+
+    #[test]
+    fn tier_one_reuses_the_existing_graph_and_refreshes_changed_imports() {
+        let ws = crate::tests::TempDirGuard::new("tier-one-imports");
+        ws.write("src/input.js", "export const x = 1;\n");
+        ws.write("tests/run.test.js", "import '../src/input.js';\n");
+        let engine = WorkspaceEngine::new_default();
+        let analyzer = CountImports(AtomicUsize::new(0));
+        let deadline = || Instant::now() + std::time::Duration::from_secs(10);
+        crate::dep_graph::load_full_dep_graph(ws.path(), &analyzer, Some(&engine), deadline());
+        assert_eq!(analyzer.0.swap(0, Ordering::Relaxed), 2);
+        let checks = || {
+            tier_one_checks(
+                ws.path(),
+                "src/input.js".into(),
+                &analyzer,
+                Some(&engine),
+                deadline(),
+            )
+        };
+        assert_eq!(checks(), ["node --test ./tests/run.test.js"]);
+        assert_eq!(analyzer.0.swap(0, Ordering::Relaxed), 0);
+
+        ws.write("tests/run.test.js", "export const unused = 1;\n");
+        assert!(checks().is_empty());
+        assert_eq!(analyzer.0.swap(0, Ordering::Relaxed), 1);
+        ws.write("tests/next.test.js", "import '../src/input.js';\n");
+        assert_eq!(checks(), ["node --test ./tests/next.test.js"]);
+        assert_eq!(analyzer.0.load(Ordering::Relaxed), 1);
+    }
 
     #[test]
     fn rust_test_source_reuses_only_current_compatible_text() {

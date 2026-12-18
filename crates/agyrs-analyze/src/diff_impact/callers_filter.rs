@@ -12,7 +12,7 @@ use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::{FileLang, detect_file_lang, is_test_path, powershell_command_name};
 use agyrs_core::paths::canonicalize_best_effort;
-use agyrs_core::workspace::WorkspaceEngine;
+use agyrs_core::workspace::{FileChangeStamp, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, AstBundleRequest, OutlineSymbol};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -718,11 +718,12 @@ pub(super) fn expand_one_hop_barrels(
     }
 
     let ram_lookup = workspace_engine.and_then(|eng| {
-        let repo = eng.get_or_create_repo(repo_root);
+        // The caller scan already synchronized this root. Only a few re-export
+        // files need a live check, even when the repository has no watcher.
+        let repo = eng.get_tracked_repo(repo_root)?;
         if repo.root() != canonicalize_best_effort(repo_root) {
             return None;
         }
-        repo.sync_if_needed(false);
         let state = repo.read_state();
         if !state.initialized || !state.content_loaded {
             return None;
@@ -736,7 +737,10 @@ pub(super) fn expand_one_hop_barrels(
                 if f.fingerprint.len <= MAX_CALLER_FILE_BYTES
                     && let Some(ref text) = f.text
                 {
-                    map.insert(barrel_rel.clone(), (Arc::clone(text), f.fingerprint));
+                    map.insert(
+                        barrel_rel.clone(),
+                        (Arc::clone(text), f.fingerprint, f.stamp),
+                    );
                 }
             }
         }
@@ -751,7 +755,16 @@ pub(super) fn expand_one_hop_barrels(
         let cached = ram_lookup
             .as_ref()
             .and_then(|m| m.get(&barrel_rel))
-            .map(|(text, fp)| (text.as_ref(), *fp));
+            .and_then(|(text, fp, stamp)| {
+                if *stamp != FileChangeStamp::default()
+                    && FileChangeStamp::probe_regular_file(&abs_path) == Some((*fp, *stamp))
+                {
+                    Some((text.as_ref(), *fp))
+                } else {
+                    stale.store(true, Ordering::Relaxed);
+                    None
+                }
+            });
         let Some((text_cow, fp)) = read_caller_text(&abs_path, cached, stale) else {
             continue;
         };

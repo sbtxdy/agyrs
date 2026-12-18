@@ -153,6 +153,8 @@ impl RenderEdges {
     }
 }
 
+type SourceRevision = (u64, FileChangeStamp);
+
 #[derive(Default)]
 pub(super) struct DepGraphCacheState {
     pub(super) catalog_generation: u64,
@@ -170,6 +172,9 @@ pub(super) struct DepGraphCacheState {
     pub(super) manifest_fingerprints: Option<ManifestFingerprints>,
     /// Per-file extracted & resolved edges keyed by repo-relative POSIX path.
     pub(super) files: HashMap<String, CachedFileEntry>,
+    /// At most one excluded revision per indexed file in the current catalog.
+    /// A full graph must still extract these files, including their imports.
+    pub(super) non_test_versions: HashMap<u32, SourceRevision>,
     /// Clone both Arcs under the mutex. Only writers detach shared maps.
     pub(super) graph: Arc<FullDepGraphSnapshot>,
     pub(super) render_edges: Arc<RenderEdges>,
@@ -357,6 +362,7 @@ impl DepGraphCacheState {
         }
         self.full_graph_built = complete;
         if complete {
+            self.non_test_versions.clear();
             self.synced_content_generation = content;
         }
     }
@@ -541,6 +547,7 @@ impl CachedRepoDepGraph {
 }
 
 pub(super) struct ExtractTask {
+    pub(super) file_id: u32,
     pub(super) rel_path: String,
     pub(super) abs_path: PathBuf,
     pub(super) fingerprint: FileFingerprint,
@@ -553,8 +560,13 @@ pub(super) struct ExtractTask {
 }
 
 impl ExtractTask {
+    pub(super) fn revision(&self) -> SourceRevision {
+        (self.catalog_version, self.stamp)
+    }
+
     pub(super) fn from_indexed(f: &IndexedFile) -> Self {
         Self {
+            file_id: f.id,
             rel_path: f.rel_posix.clone(),
             abs_path: f.abs_path.clone(),
             fingerprint: f.fingerprint,
@@ -564,6 +576,27 @@ impl ExtractTask {
             force_disk_reparse: false,
         }
     }
+}
+
+pub(super) fn partition_test_importers(
+    tasks: Vec<ExtractTask>,
+) -> (Vec<ExtractTask>, Vec<(u32, SourceRevision)>) {
+    use crate::test_source::rust_source_has_tests;
+    use agyrs_core::lang::test_base;
+    use rayon::iter::Either;
+
+    tasks.into_par_iter().partition_map(|task| {
+        // Match the affected-tests candidate scan. Unknown Rust text still
+        // needs normal extraction, even for a file without a test name.
+        if test_base(Path::new(&task.rel_path)).is_some()
+            || task.rel_path.ends_with(".rs")
+                && task.ram_text.as_deref().is_none_or(rust_source_has_tests)
+        {
+            Either::Left(task)
+        } else {
+            Either::Right((task.file_id, task.revision()))
+        }
+    })
 }
 
 fn extract_one_cached(

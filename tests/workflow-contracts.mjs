@@ -6,6 +6,7 @@ import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
+import { scoreDiagnostics, summarizeDiagnostics } from './phase1-diagnostics.mjs'
 import { findDeclarationLine, scoreRanking, summarizeRanking } from './phase1-ranking.mjs'
 import { buildIsolatedEnv } from './sandbox-env.mjs'
 import { NativeStdioMcpClient } from './shell-blackbox/client.mjs'
@@ -211,6 +212,36 @@ test('semantic CLI rejects misplaced flags and invalid budgets as usage errors',
   assert.match(cli(['inspect', '--dry-run'], 2), /dry-run/)
   assert.match(cli(['code-actions', '--warmup'], 2), /warmup/)
   assert.match(cli(['code-actions', '--session-id', 'dev', '--max-chars', '63'], 2), /max_chars.*64/)
+})
+
+test('history diagnostics count one local search, keep file and symbol ranks distinct, and reject drift', () => {
+  const targets = [{ path: 'syntax.rs', symbol: 'normalize', declarationLine: 2, lines: ['// example', 'fn normalize() {}'] }]
+  const text = 'Task context [view_rev:abc]\n## Implementation\nother.rs:1  x\nsyntax.rs:1  // example'
+  const coverage = { complete: true, scan_complete: true, results_omitted: false }
+  const ranking = scoreRanking(text, coverage, targets)
+  assert.equal(ranking.rank, null)
+  const runs = ['cold', 'warm'].map(temperature => ({
+    temperature, viewRev: 'abc', scanComplete: true, resultsOmitted: false, ...ranking,
+  }))
+  const stagesNs = { parse: 1, setup: 1, walk: 1, lookup: 1, collect: 1, score: 1, rerank: 1, evidence: 1, finish: 1 }
+  const counts = { walk: 2, lookup: 0, collect: 2, score: 3, rerank: 2 }
+  const records = runs.map(({ temperature }) => 'AGYRS_PROFILE ' + JSON.stringify({
+    temperature, text, coverage, stagesNs, counts, totalNs: 9,
+  }))
+  const local = { buildNs: 1200000, queryNs: 60000, direct: [], related: ['syntax.rs'] }
+  const stdout = 'test task_context::profile_tests::profile_query ... ' + records.join('\n') + '\nAGYRS_LOCAL ' + JSON.stringify(local)
+  const diagnostics = scoreDiagnostics(stdout, runs, targets)
+  assert.deepEqual(diagnostics.fileRanks, { taskContext: 2, direct: null, related: 1 })
+  const { holdout } = summarizeDiagnostics([{ group: 'holdout', diagnostics }])
+  assert.equal(holdout.fixtures, 1)
+  assert.equal(holdout.build.medianMs, 1.2)
+  assert.equal(holdout.fileRanking.taskContext.mrrAt3, 0.5)
+  assert.equal(holdout.fileRanking.related.hitAt1, 1)
+  assert.equal(holdout.cold.callers, undefined)
+  assert.equal(holdout.relatedOnly, 0)
+  assert.throws(() => scoreDiagnostics(stdout.replace('"totalNs":9', '"totalNs":8'), runs, targets))
+  assert.throws(() => scoreDiagnostics(stdout.replace('syntax.rs:1', 'other.rs:1'), runs, targets), /disagree/)
+  assert.throws(() => scoreDiagnostics(stdout.replace('AGYRS_PROFILE', 'missing'), runs, targets))
 })
 
 test('history ranking counts only the first relevant implementation within three positions', () => {

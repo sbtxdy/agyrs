@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 thread_local! {
+    pub(super) static TEST_FILTER_SCANS: Cell<usize> = const { Cell::new(0) };
     pub(super) static AFTER_RESOLVER_BUILD: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     pub(super) static BEFORE_RESOLVER_PUBLISH: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static AFTER_SNAPSHOT: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
@@ -133,6 +134,37 @@ fn detached_render_keeps_matching_auxiliary_edges_and_rejects_same_generation_wr
 }
 
 #[test]
+fn warm_direct_checks_skip_non_test_sources_until_they_change() {
+    let ws = TempDirGuard::new("dep-graph-test-filter");
+    ws.write("Cargo.toml", "[package]\nname='demo'\nversion='0.1.0'\n");
+    ws.write("src/lib.rs", "pub mod leaf;\n");
+    ws.write("src/leaf.rs", "pub fn work() {}\n");
+    ws.write("src/main.rs", "fn main() {}\n");
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(ws.path());
+    repo.sync_if_needed(true);
+    let checks = || {
+        crate::affected_tests::tier_one_checks(
+            ws.path(),
+            "src/leaf.rs".into(),
+            &agyrs_outline::TreeSitterAstAnalyzer,
+            Some(&engine),
+            Instant::now() + Duration::from_secs(10),
+        )
+    };
+    assert_eq!(checks(), ["cargo test -p demo --lib"]);
+    assert_eq!(TEST_FILTER_SCANS.take(), 3);
+    assert_eq!(checks(), ["cargo test -p demo --lib"]);
+    assert_eq!(TEST_FILTER_SCANS.take(), 0);
+    ws.write(
+        "src/main.rs",
+        "use demo::leaf::work;\n#[test] fn runs() { work(); }\nfn main() {}\n",
+    );
+    assert_eq!(checks(), ["cargo test -p demo"]);
+    assert_eq!(TEST_FILTER_SCANS.take(), 1);
+}
+
+#[test]
 fn reverse_bfs_uses_the_captured_graph_while_a_new_generation_is_published() {
     let ws = TempDirGuard::new("dep-graph-detached-reverse");
     ws.write("a.ts", "import './b';\n");
@@ -156,13 +188,16 @@ fn reverse_bfs_uses_the_captured_graph_while_a_new_generation_is_published() {
         let current = load(&writer_root, &writer);
         assert!(!current.reverse_edges.contains_key("b.ts"));
     })));
+    let repo = engine.get_or_create_repo(&root);
     let reverse = || {
+        repo.sync_if_needed(false);
         reverse_dependents(
             &root,
             &["b.ts".into()],
             &DummyImportAnalyzer,
-            Some(&engine),
+            Some((&engine, &repo)),
             Instant::now() + Duration::from_secs(10),
+            false,
         )
     };
     let old = reverse();

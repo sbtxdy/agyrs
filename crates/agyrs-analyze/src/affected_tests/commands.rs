@@ -1,10 +1,12 @@
 use crate::dep_graph::CargoWorkspace;
 use crate::workspace_io::read_bounded_text;
 use agyrs_core::toml::{CargoManifestInfo, parse_cargo_toml_str};
+use rayon::prelude::*;
 use serde_json::Value;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 const MAX_MANIFEST: u64 = 512 * 1024;
 pub(super) const PYTEST_MARKERS: &[&str] = &["pyproject.toml", "pytest.ini", "setup.cfg"];
@@ -41,8 +43,11 @@ fn from_directory(root: &Path, dir: &Path, command: String) -> Option<String> {
 }
 
 pub(super) fn nearest_manifest(root: &Path, path: &Path, name: &str) -> Option<PathBuf> {
-    path.parent()?
-        .ancestors()
+    nearest_manifest_in(root, path.parent()?, name)
+}
+
+fn nearest_manifest_in(root: &Path, dir: &Path, name: &str) -> Option<PathBuf> {
+    dir.ancestors()
         .take_while(|p| p.starts_with(root))
         .map(|dir| dir.join(name))
         .find(|p| p.is_file())
@@ -226,6 +231,7 @@ pub(super) struct Packages<'a> {
     root: &'a Path,
     workspace: CargoWorkspace,
     cargo: HashMap<PathBuf, Option<CargoPackage>>,
+    cargo_manifests: HashMap<PathBuf, Option<PathBuf>>,
     js: HashMap<PathBuf, Option<JsPackage>>,
 }
 
@@ -248,19 +254,43 @@ impl<'a> Packages<'a> {
             root,
             workspace,
             cargo,
+            cargo_manifests: HashMap::new(),
             js: HashMap::new(),
         }
     }
 
+    // Only the coverage check may need to examine tests across the entire repo.
+    pub(super) fn cache_cargo_manifests(&mut self, sources: &[String], deadline: Instant) {
+        let dirs: HashSet<_> = sources
+            .iter()
+            .filter(|rel| rel.ends_with(".rs"))
+            .filter_map(|rel| Path::new(rel).parent())
+            .collect();
+        let found: Vec<_> = dirs
+            .into_par_iter()
+            .map(|rel| self.root.join(rel))
+            .filter(|dir| !self.cargo_manifests.contains_key(dir) && Instant::now() < deadline)
+            .map(|dir| {
+                let manifest = nearest_manifest_in(self.root, &dir, "Cargo.toml");
+                (dir, manifest)
+            })
+            .collect();
+        self.cargo_manifests.extend(found);
+    }
+
     pub(super) fn rust(&mut self, rel: &str) -> Option<(Check, bool)> {
         let path = self.root.join(rel);
-        let manifest = nearest_manifest(self.root, &path, "Cargo.toml")?;
+        let manifest = self
+            .cargo_manifests
+            .entry(path.parent()?.to_owned())
+            .or_insert_with(|| nearest_manifest(self.root, &path, "Cargo.toml"))
+            .as_ref()?;
         let dir = manifest.parent()?;
         let package = self
             .cargo
             .entry(manifest.clone())
             .or_insert_with(|| {
-                let raw = read_bounded_text(&manifest, MAX_MANIFEST)?;
+                let raw = read_bounded_text(manifest, MAX_MANIFEST)?;
                 let info = parse_cargo_toml_str(&raw);
                 CargoPackage::new(self.root, dir, &self.workspace, &info, &raw)
             })

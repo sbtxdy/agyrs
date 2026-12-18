@@ -1,4 +1,6 @@
 mod retrieval;
+#[cfg(test)]
+pub(super) mod semantic_tests;
 
 use super::{Context, WalkedFile};
 use crate::diff_impact::callers::line_calls_symbol;

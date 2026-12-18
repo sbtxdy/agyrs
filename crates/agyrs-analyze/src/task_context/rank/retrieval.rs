@@ -543,6 +543,8 @@ pub(super) fn search(
     query: &Query,
 ) -> (Vec<Hit>, Vec<String>) {
     let cached = cached_sources(context, files);
+    #[cfg(test)]
+    crate::task_context::profile_tests::mark("lookup", cached.len());
     let mut docs: Vec<_> = files
         .par_iter()
         .filter_map(|file| {
@@ -562,6 +564,8 @@ pub(super) fn search(
         })
         .collect();
     context.incomplete |= docs.len() < files.len();
+    #[cfg(test)]
+    crate::task_context::profile_tests::mark("collect", docs.len());
     let model = Bm25::new(&docs, query.terms.len());
     if !context.expired() {
         apply_links(context, query, &mut docs);
@@ -578,5 +582,7 @@ pub(super) fn search(
     } else {
         Vec::new()
     };
+    #[cfg(test)]
+    crate::task_context::profile_tests::mark("score", hits.len());
     (hits, clues)
 }

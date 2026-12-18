@@ -1,5 +1,7 @@
 // Run with node tests/phase1-history.mjs. AGYRS_UNIFIED_BIN selects the current engine.
 // Historical queries use fresh parent archives. Post-fix regressions use a pinned commit archive.
+// --diagnostics builds a release libtest probe. Each case gets two in-process
+// timings and one independent, snapshot-local file search after the MCP calls.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -7,12 +9,15 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
+import { buildProbe, scoreDiagnostics, summarizeDiagnostics } from './phase1-diagnostics.mjs'
 import { findDeclarationLine, scoreRanking, summarizeRanking } from './phase1-ranking.mjs'
 import { buildIsolatedEnv } from './sandbox-env.mjs'
 import { NativeStdioMcpClient } from './shell-blackbox/client.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
-const executable = resolve(process.env.AGYRS_UNIFIED_BIN || join(root, 'target/drill/agyrs.exe'))
+const { values: { diagnostics } } = parseArgs({ options: { diagnostics: { type: 'boolean' } } })
+const executable = resolve(process.env.AGYRS_UNIFIED_BIN || join(root, 'target', diagnostics ? 'release' : 'drill', 'agyrs.exe'))
 const host = process.env.AGYRS_REPLAY_HOST || 'generic'
 const wireLimit = 9800
 const jsonBytes = value => Buffer.byteLength(JSON.stringify(value))
@@ -201,8 +206,12 @@ async function queryOnce(client, query, proof, targets, temperature) {
   const hits = [...text.matchAll(/^(?:\[weak match; missing: .*?\] )?((?:crates|src|tests)\/[^:\r\n]+\.rs):\d+/gm)].map(hit => hit[1])
   const missing = proof.map(entry => entry.path).filter(path => !hits.includes(path))
   const viewRev = text.match(/\[view_rev:([0-9a-f.]+)\]/)?.[1] ?? null
+  const normalizedResult = viewRev
+    ? JSON.stringify(result).replaceAll(viewRev, '[view_rev]')
+    : JSON.stringify(result)
+  const responseFingerprint = createHash('sha256').update(normalizedResult).digest('hex')
   return {
-    temperature, viewRev, complete: metadata.complete ?? null,
+    temperature, viewRev, responseFingerprint, complete: metadata.complete ?? null,
     hits: [...new Set(hits)], missing, required: proof.length, recalled: proof.length - missing.length,
     scanComplete: metadata.scan_complete ?? null, resultsOmitted: metadata.results_omitted ?? null,
     reasons: metadata.reasons ?? [],
@@ -236,6 +245,14 @@ async function replay([fix, category, query, expected, symbol], group) {
     }
     const [cold, warm] = result.runs
     result.stableView = cold.viewRev && warm.viewRev ? cold.viewRev === warm.viewRev : null
+    result.stableResult = cold.responseFingerprint === warm.responseFingerprint
+    if (probe) {
+      await client.close()
+      const output = run(probe, [
+        '--exact', 'task_context::profile_tests::profile_query', '--ignored', '--nocapture', '--test-threads=1',
+      ], cwd, { ...env, AGYRS_TEST_QUERY: query })
+      result.diagnostics = scoreDiagnostics(output.toString('utf8'), result.runs, targets)
+    }
   } catch (error) {
     result.failure = error.message
   } finally {
@@ -264,6 +281,7 @@ function summarize(runs) {
 
 assert.ok(existsSync(executable), `Build the worktree binary or set AGYRS_UNIFIED_BIN: ${executable}`)
 assert.ok(['generic', 'codex', 'antigravity'].includes(host))
+const probe = diagnostics ? buildProbe(root) : null
 const results = []
 for (const [group, fixtures] of Object.entries({ development: cases, holdout, external, powershellHistory, current })) {
   for (const fixture of fixtures) results.push(await replay(fixture, group))
@@ -278,7 +296,9 @@ console.log(JSON.stringify({
   executable, host, wireLimit, profile: 'code --read-only', task: 'task_context first-page localization',
   modelReplay: null, fullPrefixBytes: null, failedFixtures: failures.length,
   stableViews: results.filter(task => task.stableView === true).length,
+  stableResults: results.filter(task => task.stableResult === true).length,
   summary: aggregate(row => `${row.group}/${row.temperature}`),
+  diagnostics: probe ? summarizeDiagnostics(results) : undefined,
   byCategory: aggregate(row => `${row.group}/${row.category}/${row.temperature}`),
   results,
 }, null, 2))

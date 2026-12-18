@@ -1,12 +1,12 @@
 //! Rank tests against the proposed file set. Only emit paths that survive the patch.
 use super::{FileVersionPair, is_config, overlay::Snapshot};
-use crate::affected_tests::rust_source_has_tests;
 use crate::dep_graph::graph::{resolve_imports_to_edges, reverse_distances};
 use crate::dep_graph::resolve::ImportResolver;
 use crate::dep_graph::{
     are_manifest_fingerprints_stale, is_dep_graph_manifest_rel, is_dep_graph_source_path,
     snapshot_manifest_fingerprints,
 };
+use crate::test_source::rust_source_has_tests;
 use crate::workspace_io::{DualBudget, Report};
 use agyrs_core::AstAnalyzer;
 use agyrs_core::continuation::Coverage;

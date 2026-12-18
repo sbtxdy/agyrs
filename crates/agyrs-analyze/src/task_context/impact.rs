@@ -236,6 +236,8 @@ impl Context<'_> {
                     }
                 }
             }
+            #[cfg(test)]
+            super::profile_tests::mark("callers", 0);
         }
         if self.expired() {
             self.incomplete = true;
@@ -249,6 +251,8 @@ impl Context<'_> {
             self.deadline,
         );
         impact.checks.truncate(3);
+        #[cfg(test)]
+        super::profile_tests::mark("checks", 0);
         impact
     }
 }

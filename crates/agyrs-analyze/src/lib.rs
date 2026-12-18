@@ -13,6 +13,7 @@ mod refs;
 mod repo_map;
 mod symbol_query;
 mod task_context;
+mod test_source;
 pub mod trace;
 mod workspace_io;
 

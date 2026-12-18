@@ -1341,7 +1341,7 @@ async fn checks_only_uses_warm_workspace_engine_and_populates_diff_cache() {
 
 #[tokio::test]
 async fn rust_has_tests_recognizes_whitespace_and_macro_attrs_without_false_positives() {
-    use crate::affected_tests::rust_source_has_tests;
+    use crate::test_source::rust_source_has_tests;
 
     for positive in [
         "#[test]\nfn t() {}\n",

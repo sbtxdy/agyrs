@@ -24,6 +24,7 @@ use agyrs_core::paths::{
     is_filesystem_root, is_full_abs_path, is_same_dir, rel_posix_under, resolve_checked_path,
 };
 use agyrs_core::rayon_bridge::spawn_rayon;
+use agyrs_core::workspace::{RepoHandle, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use format::render_dep_graph;
 pub(crate) use graph::FullDepGraphSnapshot;
@@ -575,16 +576,19 @@ fn execute_dep_graph_sync(opts: DepGraphOpts, ast_analyzer: Arc<dyn AstAnalyzer>
 pub(crate) struct ReverseDependents {
     pub distances: HashMap<String, usize>,
     pub scan_truncated: bool,
+    /// Other potential importers when only direct dependencies were requested.
+    pub other_sources: Vec<String>,
 }
 
-/// Returns the files reachable by up to three reverse import edges, using the same
-/// incremental edge cache and disk fallback as the public graph report.
+/// Return up to three reverse hops. For direct checks a cold cache can
+/// resolve just the one-hop test importers and defer the rest.
 pub(crate) fn reverse_dependents(
     root: &Path,
     paths: &[String],
     analyzer: &dyn AstAnalyzer,
-    engine: Option<&agyrs_core::workspace::WorkspaceEngine>,
+    synced: Option<(&WorkspaceEngine, &RepoHandle)>,
     deadline: Instant,
+    direct_tests: bool,
 ) -> ReverseDependents {
     let canon_root = canonicalize_best_effort(root);
     let sources: Vec<_> = paths
@@ -602,8 +606,8 @@ pub(crate) fn reverse_dependents(
     }
     // A failed or interrupted focus lookup can return before the graph is built.
     let mut reached = ReverseDependents {
-        distances: HashMap::new(),
         scan_truncated: true,
+        ..Default::default()
     };
     let opts = DepGraphOpts {
         root: canon_root.clone(),
@@ -618,13 +622,18 @@ pub(crate) fn reverse_dependents(
         max_bytes: 0,
         deadline,
     };
-    if engine
-        .and_then(|engine| {
-            cache::execute_cached(
+    if synced
+        .filter(|(_, repo)| repo.root() == opts.root)
+        .and_then(|(engine, repo)| {
+            cache::execute_on_synced_repo(
                 &opts,
                 analyzer,
                 engine,
-                cache::CachedGraphSink::Reverse(&mut reached),
+                repo,
+                cache::CachedGraphSink::Reverse {
+                    reached: &mut reached,
+                    direct_tests,
+                },
             )
         })
         .is_none()

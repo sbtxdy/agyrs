@@ -7,7 +7,8 @@
 pub(crate) use super::cache_state::CachedRepoDepGraph;
 use super::cache_state::{
     ExtractTask, GenerationSnapshot, extract_dirty_tasks, is_dep_graph_manifest_rel,
-    probe_live_states, resolver_inputs_stale, snapshot_manifest_fingerprints,
+    partition_test_importers, probe_live_states, resolver_inputs_stale,
+    snapshot_manifest_fingerprints,
 };
 use super::format::render_dep_graph;
 use super::graph::{
@@ -35,7 +36,10 @@ mod snapshot_tests;
 
 pub(super) enum CachedGraphSink<'a> {
     Render,
-    Reverse(&'a mut super::ReverseDependents),
+    Reverse {
+        reached: &'a mut super::ReverseDependents,
+        direct_tests: bool,
+    },
     FullSnapshot(&'a mut Option<Arc<FullDepGraphSnapshot>>),
 }
 
@@ -62,7 +66,18 @@ pub(super) fn execute_cached(
         return None;
     }
     repo.sync_if_needed(false);
+    execute_on_synced_repo(opts, ast_analyzer, engine, &repo, sink)
+}
 
+// The test inventory already synchronized its exact root. A second sync on
+// unwatched roots would repeat the entire disk walk within the same request.
+pub(super) fn execute_on_synced_repo(
+    opts: &DepGraphOpts,
+    ast_analyzer: &dyn AstAnalyzer,
+    engine: &WorkspaceEngine,
+    repo: &RepoHandle,
+    sink: CachedGraphSink<'_>,
+) -> Option<ToolOutput> {
     #[cfg(test)]
     let _ = crate::diff_impact::run_post_sync_test_hook(repo.root());
 
@@ -77,7 +92,7 @@ pub(super) fn execute_cached(
         (Vec::new(), false)
     } else {
         let mut found_outside_catalog = false;
-        let focus_cap = if matches!(sink, CachedGraphSink::Reverse(_)) {
+        let focus_cap = if matches!(sink, CachedGraphSink::Reverse { .. }) {
             MAX_SCAN_FILES
         } else {
             super::MAX_FOCUS_FILES
@@ -342,6 +357,7 @@ pub(super) fn execute_cached(
         guard.resolver_epoch = guard.resolver_epoch.wrapping_add(1);
         guard.resolver_pruned_files.clear();
         guard.manifest_fingerprints = new_manifest_fps;
+        guard.non_test_versions.clear();
         guard.catalog_generation = snap.catalog;
         guard.manifest_generation = snap.manifest;
         guard.invalidate_graph();
@@ -467,13 +483,8 @@ pub(super) fn execute_cached(
                 (cache.filter_dirty_tasks(candidate_tasks), Vec::new())
             };
 
-            let fresh = extract_dirty_tasks(
-                &dirty_tasks,
-                ast_analyzer,
-                resolver.as_ref(),
-                repo.as_ref(),
-                engine,
-            );
+            let fresh =
+                extract_dirty_tasks(&dirty_tasks, ast_analyzer, resolver.as_ref(), repo, engine);
 
             scanned_files += batch_rels.len().saturating_sub(deleted_rels.len());
             let batch: Vec<_> = {
@@ -613,6 +624,15 @@ pub(super) fn execute_cached(
         return Some(output.into_output());
     }
 
+    let mut direct_tests = !cache.full_graph_built
+        && verify_live_disk
+        && matches!(
+            sink,
+            CachedGraphSink::Reverse {
+                direct_tests: true,
+                ..
+            }
+        );
     let need_full_sync = !cache.full_graph_built
         || cache.synced_content_generation != snap.content
         || verify_live_disk;
@@ -628,6 +648,9 @@ pub(super) fn execute_cached(
             if !snap.matches_state(&state) {
                 return None;
             }
+            if !state.content_loaded || state.content_partial {
+                direct_tests = false;
+            }
             let mut tasks: Vec<ExtractTask> = Vec::new();
             let mut count = 0usize;
             let mut truncated = false;
@@ -640,6 +663,12 @@ pub(super) fn execute_cached(
                     break;
                 }
                 count += 1;
+                if direct_tests
+                    && (f.decode_kind == agyrs_core::workspace::IndexedDecodeKind::NonUtf8Auto
+                        || f.stamp == FileChangeStamp::default())
+                {
+                    direct_tests = false;
+                }
                 truncated |= !verify_live_disk && f.fingerprint.len > MAX_SOURCE_FILE_BYTES;
                 tasks.push(ExtractTask::from_indexed(f));
             }
@@ -682,6 +711,8 @@ pub(super) fn execute_cached(
                         match guard.files.get(&task.rel_path) {
                             Some(e) if e.matches_live(fp, stamp, task.catalog_version) => {}
                             Some(e) => {
+                                // Always replace a stale entry, even if the filter would now skip it.
+                                direct_tests = false;
                                 if e.fingerprint == fp {
                                     task.force_disk_reparse = true;
                                 }
@@ -693,6 +724,15 @@ pub(super) fn execute_cached(
                         }
                     }
                 }
+            }
+            // Wait for every live probe: one stale file can require a full graph.
+            if disk_drift_detected || supported_truncated || !resurrected.is_empty() {
+                direct_tests = false;
+            }
+            if direct_tests {
+                dirty.retain(|task| {
+                    guard.non_test_versions.get(&task.file_id) != Some(&task.revision())
+                });
             }
             if disk_drift_detected
                 || !dirty.is_empty()
@@ -780,12 +820,19 @@ pub(super) fn execute_cached(
                 (None, None)
             };
 
+            let (dirty_tasks, non_tests) = if direct_tests {
+                #[cfg(test)]
+                snapshot_tests::TEST_FILTER_SCANS.set(dirty_tasks.len());
+                partition_test_importers(dirty_tasks)
+            } else {
+                (dirty_tasks, Vec::new())
+            };
             let active_resolver = effective_resolver.as_ref().unwrap_or(&resolver);
             let fresh = extract_dirty_tasks(
                 &dirty_tasks,
                 ast_analyzer,
                 active_resolver.as_ref(),
-                repo.as_ref(),
+                repo,
                 engine,
             );
             let mut reacquired = cache_ext.inner.lock();
@@ -838,6 +885,7 @@ pub(super) fn execute_cached(
                 reacquired.invalidate_graph();
                 return None;
             }
+            reacquired.non_test_versions.extend(non_tests);
             incomplete_sync = transient || dropped_stale_importer;
             if disk_drift_detected
                 || incomplete_sync
@@ -848,6 +896,24 @@ pub(super) fn execute_cached(
             }
             reacquired
         };
+
+        // Reuse individual file edges just like a forward query. A partial fill
+        // must not mark the graph complete for pack, repo-map or other readers.
+        if direct_tests && let CachedGraphSink::Reverse { reached, .. } = sink {
+            let graph = Arc::clone(&ready.graph);
+            drop(ready);
+            reached.distances =
+                super::graph::reverse_distances(&focus_files, &graph.reverse_edges, 1);
+            // Only a file with a local import can be a transitive dependent.
+            reached.other_sources = graph
+                .forward_edges
+                .keys()
+                .filter(|path| !reached.distances.contains_key(*path))
+                .cloned()
+                .collect();
+            reached.scan_truncated = focus_truncated || incomplete_sync;
+            return Some(ToolOutput::ok(""));
+        }
 
         // Publish the sorted file list and coverage together. While the lock is
         // released, replacements bump the epoch and new cold fills grow the map.
@@ -901,7 +967,7 @@ pub(super) fn execute_cached(
     snapshot_tests::after_snapshot();
 
     match sink {
-        CachedGraphSink::Reverse(reached) => {
+        CachedGraphSink::Reverse { reached, .. } => {
             drop(render_edges);
             reached.distances =
                 super::graph::reverse_distances(&focus_files, &graph.reverse_edges, opts.depth);
