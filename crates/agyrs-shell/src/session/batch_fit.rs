@@ -64,11 +64,12 @@ pub(super) fn fit_batch_to_compact_screen(
         return serialize_outcome(outcome);
     }
 
-    // Step 1.5: If exactly one item already underwent head+tail screen fitting and refitting it
-    // alone fits the full batch cleanly (e.g. one overflowed item + one short sibling), shrink
-    // that item's head+tail preview in place to preserve per-item read_hint offsets & stderr.
-    if let Some(fitted) =
-        try_single_item_refit(outcome, deferred_entries, registry, budget, wire_len)
+    // In mixed batches a large failure can be the only item already fitted for screen.
+    // Let successes yield their preview space before reducing that failure a second time.
+    let mixed = outcome.failed > 0 && outcome.succeeded > 0;
+    if !mixed
+        && let Some(fitted) =
+            try_single_item_refit(outcome, deferred_entries, registry, budget, wire_len)
     {
         return fitted;
     }
@@ -93,8 +94,15 @@ pub(super) fn fit_batch_to_compact_screen(
         budget,
     );
     let val = serialize_outcome(outcome);
-    if compact_wire_len(&val, false) <= budget {
+    let wire_len = compact_wire_len(&val, false);
+    if wire_len <= budget {
         return val;
+    }
+    if mixed
+        && let Some(fitted) =
+            try_single_item_refit(outcome, deferred_entries, registry, budget, wire_len)
+    {
+        return fitted;
     }
 
     // Step 3: Shrink remaining failing/handoff inline streams while preserving `failure_summary`,
@@ -156,6 +164,7 @@ fn try_single_item_refit(
 ) -> Option<Value> {
     let refittable: Vec<(usize, BatchRefitContext<'_>)> = deferred_entries
         .iter()
+        .filter(|(idx, _)| outcome.results[*idx].get("output_omitted").is_none())
         .filter_map(|(idx, retainer)| {
             retainer
                 .refit_context()

@@ -2020,6 +2020,68 @@ async fn verify_compact_uses_injected_compactor_and_retains_log_id() {
 }
 
 #[tokio::test]
+async fn exec_batch_prioritizes_failure_tail_over_passing_output() {
+    use crate::shared::present::{PresentOptions, present_to_json_string};
+
+    let Some(_git_bash_guard) = real_git_bash_guard().await else {
+        return;
+    };
+    let svc = test_service(std::env::temp_dir());
+    let budget = agyrs_core::limits::CODEX_INLINE_MAX_BYTES;
+    // Put the mismatch 6,000 bytes from the end. Only the failure needs individual
+    // screen fitting with the 8,300-byte sibling. Both need it with the larger sibling.
+    let failure = BatchCommandItem {
+        command: "printf '%028000dexpected: A\\nactual: B\\n%06000d' 0 0 >&2; exit 7".into(),
+        ..Default::default()
+    };
+    for (failure_index, passing_bytes) in [(0, 8300), (1, 34000)] {
+        let mut commands = vec![BatchCommandItem {
+            command: format!("printf '%0{passing_bytes}d' 0"),
+            ..Default::default()
+        }];
+        commands.insert(failure_index, failure.clone());
+        let result = svc
+            .execute_batch(
+                BatchRequest {
+                    commands,
+                    ..Default::default()
+                },
+                CancellationToken::new(),
+                None,
+                Some(budget),
+            )
+            .await
+            .unwrap();
+        let (batch, wire) = present_to_json_string(result, PresentOptions::compact_screen(false));
+        assert!(wire.len() <= budget);
+        let failed = &batch["results"][failure_index];
+        assert_eq!(failed["exit_code"], 7);
+        assert_eq!(batch["failure_summary"][0]["index"], failure_index);
+        assert_eq!(batch["failure_summary"][0]["log_id"], failed["log_id"]);
+        let tail = failed["stderr_tail"].as_str().unwrap();
+        assert!(
+            tail.contains("expected: A\nactual: B"),
+            "tail: {} B",
+            tail.len()
+        );
+        let hint = failed["read_hint"].as_str().unwrap();
+        let args: Value = serde_json::from_str(hint.strip_prefix("log_read ").unwrap()).unwrap();
+        assert_eq!(args["log_id"], failed["log_id"]);
+        assert_eq!(
+            args["stderr_offset_bytes"],
+            failed["stderr"].as_str().unwrap().len()
+        );
+        let pass = &batch["results"][1 - failure_index];
+        let log = svc
+            .jobs()
+            .get_log(pass["log_id"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(log.stdout.total_bytes(), passing_bytes);
+    }
+    svc.close().await;
+}
+
+#[tokio::test]
 async fn real_git_bash_16kib_compact_screen_fit_and_batch_stay_within_budget() {
     use crate::jobs::{ReadJobRequest, ReadOptions, StreamSelection, read_job};
     use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
