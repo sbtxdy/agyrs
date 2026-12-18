@@ -817,6 +817,56 @@ fn run_inline_verify() {
 }
 
 #[tokio::test]
+async fn task_context_ranks_named_tests_ahead_of_copied_conditions() {
+    let ws = TempDirGuard::new("task-named-tests");
+    ws.write(
+        "edits/src/render/verify.rs",
+        "fn verify() {\n    if failed\n        && ctx.rollback_on_verify_fail { restore(); }\n}\n",
+    );
+    ws.write(
+        "analyze/src/tests/fixtures.rs",
+        concat!(
+            "const SOURCE: &str = \"if failed\n    && ctx.rollback_on_verify_fail { restore(); }\";\n",
+            "const QUERY: &str = \"rollback_on_verify_fail false\";\n",
+        ),
+    );
+    ws.write(
+        "edits/src/tests/validation.rs",
+        "fn invalid_options() {\n    assert!(failed\n        && msg.contains(\"rollback_on_verify_fail\"));\n}\n",
+    );
+    ws.write(
+        "edits/src/tests/transactions.rs",
+        concat!(
+            "fn rollback_on_verify_failure_is_reported() {}\n",
+            "fn rollback_on_verify_fail_restores_changes() {\n",
+            "    apply(json!({\"rollback_on_verify_fail\": true}));\n",
+            "}\n",
+            "fn keep_changes() {\n",
+            "    apply(json!({\"rollback_on_verify_fail\": false}));\n",
+            "}\n",
+        ),
+    );
+    ws.write(
+        "client/tests/options.rs",
+        "fn client_rollback_on_verify_fail() { check_receipt(); }\n",
+    );
+
+    let text = task_query(&ws, "rollback_on_verify_fail").await;
+    let (_, related) = text.split_once("## Related tests\n").unwrap();
+    assert!(
+        related.starts_with("edits/src/tests/transactions.rs:2 "),
+        "{text}"
+    );
+    assert!(related.contains("client/tests/options.rs:1 "), "{text}");
+
+    let text = task_query(&ws, "rollback_on_verify_fail false").await;
+    assert!(
+        text.contains("## Related tests\nedits/src/tests/transactions.rs:6 "),
+        "{text}"
+    );
+}
+
+#[tokio::test]
 async fn task_context_does_not_join_unrelated_declarations_for_long_queries() {
     let ws = TempDirGuard::new("task-distant-terms");
     ws.write(

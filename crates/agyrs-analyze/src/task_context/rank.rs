@@ -123,6 +123,7 @@ pub(super) struct Query {
     first: Regex,
     literal: String,
     identifiers: Option<Regex>,
+    test_identifiers: Option<Regex>,
     paths: Vec<String>,
     multiple_files: bool,
 }
@@ -220,13 +221,12 @@ impl Query {
                 names.push(regex::escape(token));
             }
         }
-        let identifiers = if names.is_empty() {
-            None
-        } else {
-            Some(
-                Regex::new(&format!(r"(?i)\b(?:{})\b", names.join("|")))
-                    .map_err(|error| error.to_string())?,
-            )
+        let names = names.join("|");
+        let identifier_pattern = |left: &str, right: &str| {
+            (!names.is_empty())
+                .then(|| Regex::new(&format!("(?i){left}(?:{names}){right}")))
+                .transpose()
+                .map_err(|error| error.to_string())
         };
         let mut tokenized = String::new();
         let mut ascii = false;
@@ -345,7 +345,8 @@ impl Query {
             ChangeVerb::None | ChangeVerb::Multiple => None,
         };
         Ok(Self {
-            identifiers,
+            identifiers: identifier_pattern(r"\b", r"\b")?,
+            test_identifiers: identifier_pattern("(?:^|_)", "(?:_|$)")?,
             paths,
             multiple_files,
             change_verb,
@@ -478,14 +479,18 @@ impl Query {
                 continue;
             }
             let identifier = self.identifiers.as_ref().and_then(|re| re.find(line));
-            let declared = name.is_some_and(|name| {
-                self.identifiers
-                    .as_ref()
-                    .is_some_and(|re| re.is_match(name))
-            });
+            let matches_name = |pattern: &Option<Regex>| {
+                name.is_some_and(|name| pattern.as_ref().is_some_and(|re| re.is_match(name)))
+            };
+            let declared = matches_name(&self.identifiers);
+            // A test can name the option between underscores. Keep this evidence
+            // on the declaration line so a requested value still has to match.
+            let named_test =
+                (group == Group::Test || test_module) && matches_name(&self.test_identifiers);
             let plural = self.multiple_files
                 && name.is_some_and(|s| s.contains("paths") || s.contains("files"));
             let exact = path_match
+                || named_test
                 || plural
                 || identifier.is_some()
                     && (declared || self.actions.is_empty() || self.actions.is_match(line));
@@ -555,7 +560,7 @@ impl Query {
                 if path_match {
                     score += 430;
                 }
-                if identifier.is_some() {
+                if identifier.is_some() || named_test {
                     score += 175;
                 }
                 if declared || plural && action {
@@ -872,6 +877,19 @@ impl Hit {
 
 pub(super) use retrieval::{BorrowedSources, cached_sources, is_document, retain_current_sources};
 
+// Infer proximity from conventional Rust paths without probing manifests.
+// Resolve src/ first so src/tests/ and src/render/ share the same package.
+fn rust_package_dir(path: &str) -> Option<&str> {
+    let path = path.strip_suffix(".rs")?;
+    if let Some((dir, _)) = path.rsplit_once("/src/") {
+        return Some(dir);
+    }
+    if path.starts_with("src/") || path.starts_with("tests/") {
+        return Some("");
+    }
+    path.rsplit_once("/tests/").map(|(dir, _)| dir)
+}
+
 pub(super) fn search(
     context: &mut Context<'_>,
     files: &[WalkedFile],
@@ -892,7 +910,23 @@ pub(super) fn search(
             hit.missing.is_empty() || hit.group == Group::Code && (hit.exact || !strong_code)
         });
     }
-    hits.sort_by_key(|hit| (hit.missing.len(), Reverse(hit.score)));
+    let rank = |hit: &Hit| (hit.missing.len(), Reverse(hit.score));
+    if query.identifiers.is_some()
+        && let Some(package) = hits
+            .iter()
+            .filter(|hit| hit.group == Group::Code)
+            .min_by_key(|hit| rank(hit))
+            .and_then(|hit| rust_package_dir(&hit.path))
+            .map(str::to_owned)
+    {
+        // Outweigh a verbatim query in a fixture (25), but keep stronger remote tests.
+        for hit in &mut hits {
+            if hit.group == Group::Test && rust_package_dir(&hit.path) == Some(&package) {
+                hit.score += 30;
+            }
+        }
+    }
+    hits.sort_by_key(rank);
     if !query.actions.is_empty()
         && let Some(primary) = hits.iter().find(|hit| hit.group == Group::Code)
     {

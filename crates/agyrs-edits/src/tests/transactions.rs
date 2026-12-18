@@ -995,18 +995,12 @@ async fn rollback_on_verify_fail_reports_unknown_when_created_dir_has_bystander_
         out.text
     );
 
-    // Companion check: clean rollback_on_verify_fail reports effects="none";
-    // rollback_on_verify_fail=false keeps edits and reports effects="applied".
+    // A clean rollback removes the created directory and reports no effects.
     let clean_dir = TestDir::new("verify-rollback-clean-state");
-    let fail_cmd = if find_windows_git_bash().is_none() {
-        "exit /b 1"
-    } else {
-        "exit 1"
-    };
     let clean_rb = run_apply_edits(
         json!({
             "edits": [{ "path": "clean_dir/new.txt", "create": "hello\n" }],
-            "verify": fail_cmd,
+            "verify": "exit 1",
             "rollback_on_verify_fail": true
         }),
         clean_dir.path(),
@@ -1019,24 +1013,26 @@ async fn rollback_on_verify_fail_reports_unknown_when_created_dir_has_bystander_
         clean_rb.structured_content.as_ref().expect("state")["effects"],
         "none"
     );
+}
 
+#[tokio::test]
+async fn rollback_on_verify_fail_false_keeps_created_file_after_failed_check() {
     let keep_dir = TestDir::new("verify-keep-state");
     let kept = run_apply_edits(
         json!({
             "edits": [{ "path": "keep_dir/new.txt", "create": "hello\n" }],
-            "verify": fail_cmd,
+            "verify": "exit 1",
             "rollback_on_verify_fail": false
         }),
         keep_dir.path(),
         default_cfg(),
     )
     .await;
-    assert!(!kept.is_error);
+    assert!(!kept.is_error, "{}", kept.text);
     assert!(keep_dir.path().join("keep_dir/new.txt").is_file());
-    assert_eq!(
-        kept.structured_content.as_ref().expect("state")["effects"],
-        "applied"
-    );
+    let state = kept.structured_content.as_ref().expect("structured state");
+    assert_eq!(state["effects"], "applied");
+    assert_eq!(state["verify_status"], "failed");
 }
 
 #[test]
