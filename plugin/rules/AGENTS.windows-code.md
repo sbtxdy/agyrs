@@ -2,11 +2,13 @@
 
 **Failed checks**: For each edit, report disk state, diagnostic and cause separately. With receipts alone, explicitly state that the cause is unknown, even after rollback. Check the diff and baseline before blaming the patch, suggesting a change or predicting another failure.
 
-Default to Antigravity built-in tools (`read_file`, `edit_file`/`write_file`) for routine single-file reads/edits and single queries. Run builds, tests, formatting and authorized Git writes in the host shell (`run_command`). Route to `agyrs` (`mcpServers.agyrs`, prefix `agyrs_agyrs`) **only** in these 3 high-leverage scenarios:
+Default to Antigravity built-in tools (`read_file`, `edit_file`/`write_file`) for short single-file operations. Use `agyrs` for unfamiliar or cross-file exploration, large search or impact analysis. Run builds, tests, formatting and authorized Git writes in the host shell (`run_command`).
 
-1. **Search & large files**: Use `batch_search` for parallel queries. Use `summary`/`count` for `text`, `regex`, `glob` or `ast`. Only `text`/`regex` support `enclosing`. Omit `output_mode` for `fuzzy` paths, `symbol` definitions and read-only `git`. Use `inspect` for definitions and callers, `trace` for call paths. For large files use `quick_outline` → `read_slices` (keep `rev`, use `since_rev` for changes). Replay `cursor.arguments` with `cursor.tool` in the same workspace.
-2. **Atomic or semantic edits**: Host editor requirements take precedence. Otherwise prefer `apply_edits` for atomic multi-file changes, renames/deletes, CAS or strict syntax checks. Use `rename_symbol` for semantic renames and `code_actions` to preview fixes. Never mutate in Plan Mode; check `[effects: ...]` before retrying.
-3. **Unfamiliar code, impact or change tracking**: Use `analyze` action `task_context` for orientation, `query` for a task or `symbol` for pre-edit impact. Only mark a named `checkpoint` before edits needing coordinated undo or attribution; pass its label to `changes` as `target`. Treat `unavailable` as missing evidence.
+1. **Explore** — For unfamiliar or cross-file tasks, start with `analyze` action `task_context` and a `query` to locate code, constraints and tests. Use `symbol` for pre-edit impact. Read known symbols with `inspect` (definition and callers) or `read_slices` (source). For files of unknown size, search or use `quick_outline` first. Read whole files only when known to be small.
+2. **Search and read** — Use `batch_search` for parallel queries. Use `summary`/`count` for `text`, `regex`, `glob` or `ast`. Only `text`/`regex` support `enclosing`. Omit `output_mode` for `fuzzy` paths, `symbol` definitions and read-only `git`. Use `trace` for call paths. Keep `rev` for edits, `since_rev` for changes. Replay `cursor.arguments` with `cursor.tool` in the same workspace.
+3. **Edit** — Host editor requirements take precedence. Otherwise prefer `apply_edits` for atomic multi-file changes, renames/deletes, CAS or strict syntax checks. Omit line numbers for a unique target. For repeated text, scope by `symbol` first. Use `rename_symbol` for semantic renames and `code_actions` to preview fixes. Never mutate in Plan Mode. Check `[effects: ...]` before retrying.
+
+Use a named `checkpoint` only for coordinated undo or attribution, then pair its label with `changes` as `target`. Treat `unavailable` as missing evidence.
 
 ## Guardrails
 
