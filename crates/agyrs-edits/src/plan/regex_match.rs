@@ -2,7 +2,7 @@
 
 use crate::plan::closest_region::{MAX_NEARBY_LINES, format_nearby_lines};
 use crate::plan::diagnostics::{
-    find_best_line_for_regex_pattern, format_ambiguous_match_snippets, format_match_line_range,
+    find_best_line_for_regex_pattern, format_hunk_ambiguity, format_match_line_range,
     get_content_line_count, offset_to_line, split_content_lines,
 };
 use crate::plan::matcher::{HunkMatchContext, SingleHunkOutcome, disambiguate_by_start_line_only};
@@ -404,19 +404,14 @@ pub(crate) fn match_regex_hunk(ctx: &HunkMatchContext<'_>) -> SingleHunkOutcome 
             .map(|sp| format_match_line_range(ctx.line_starts, sp.start, sp.end - sp.start, ""))
             .collect::<Vec<_>>()
             .join(", ");
-        let snippets = format_ambiguous_match_snippets(
-            ctx.display_path,
-            ctx.normalized_content,
-            ctx.line_starts,
-            &match_lines,
-        );
         let disambig_advice = if ctx.hunk.symbol.is_some() {
             "Narrow the pattern, omit 'symbol', or set replace_all: true."
         } else {
             "Provide start_line/end_line, narrow the pattern, or set replace_all: true."
         };
+        let details = format_hunk_ambiguity(ctx, &match_lines, disambig_advice);
         return SingleHunkOutcome::Error(format!(
-            "{} hunk #{}: regex matched {} times (lines: {lines}). {disambig_advice}{snippets}",
+            "{} hunk #{}: regex matched {} times (lines: {lines}).{details}",
             ctx.display_path,
             ctx.idx + 1,
             spans.len()

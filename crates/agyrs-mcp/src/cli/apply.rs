@@ -1120,6 +1120,13 @@ mod tests {
         .expect("partial outcome");
         assert_eq!(partial_res.exit_code, 1);
         assert!(
+            partial_res
+                .stderr
+                .contains("edits[1] c.txt hunk #1: target text not found"),
+            "stderr: {}",
+            partial_res.stderr
+        );
+        assert!(
             partial_res.stderr.contains("Partial edit applied ("),
             "stderr: {}",
             partial_res.stderr

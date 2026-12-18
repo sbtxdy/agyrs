@@ -1,9 +1,12 @@
 //! Line indexing, char-level inline diff, EOF newline hints, and regex literal token scoring.
 
+use crate::plan::matcher::HunkMatchContext;
 use crate::plan::reindent::get_leading_whitespace;
+use agyrs_core::OutlineSymbol;
 use agyrs_core::budget::{slice_safe_chars, slice_safe_chars_tail};
 use std::borrow::Cow;
 use std::cmp::Reverse;
+use std::fmt::Write;
 
 const MAX_CONTEXT_CHARS: usize = 30;
 const MAX_DIFF_SEGMENT_CHARS: usize = 80;
@@ -78,6 +81,83 @@ pub(crate) fn format_match_line_range(
     } else {
         format!("{prefix}{start_line}-{prefix}{end_line}")
     }
+}
+
+fn enclosing_callable(symbols: &[OutlineSymbol], line: usize) -> Option<(usize, String)> {
+    let mut enclosing = symbols
+        .iter()
+        .filter(|symbol| (symbol.start_line..=symbol.end_line).contains(&line));
+    let symbol = enclosing.next()?;
+    // Shared declaration lines cannot be scoped safely with a line-based symbol selector.
+    if enclosing.next().is_some() || symbol.name.is_empty() || symbol.name.contains(['\r', '\n']) {
+        return None;
+    }
+    if let Some((start, child)) = enclosing_callable(&symbol.children, line) {
+        return Some((start, format!("{}::{child}", symbol.name)));
+    }
+    matches!(
+        symbol.kind.as_str(),
+        "fn" | "function" | "method" | "constructor" | "lambda" | "test"
+    )
+    .then(|| (symbol.start_line, symbol.name.clone()))
+}
+
+fn grouped_match_lines(symbols: &[OutlineSymbol], lines: &[usize]) -> Option<(String, usize)> {
+    let mut distinct = lines.chunk_by(|a, b| a == b).map(|chunk| chunk[0]);
+    let mut groups: Vec<(usize, String, String)> = Vec::new();
+    for line in distinct.by_ref().take(MAX_AMBIGUOUS_SNIPPETS) {
+        let (start, name) = enclosing_callable(symbols, line)?;
+        if name.chars().count() > MAX_AMBIGUOUS_LINE_CHARS {
+            return None;
+        }
+        if let Some((first, _, rows)) = groups.iter_mut().find(|(_, owner, _)| *owner == name) {
+            if *first != start {
+                return None;
+            }
+            let _ = write!(rows, ",{line}");
+        } else {
+            groups.push((start, name, line.to_string()));
+        }
+    }
+    let width = groups.iter().map(|(_, _, rows)| rows.len()).max()?;
+    let mut out = String::new();
+    for (_, name, rows) in &groups {
+        let _ = write!(out, "\n  L{rows:width$}  {name}");
+    }
+    let omitted = distinct.count();
+    if omitted > 0 {
+        let _ = write!(out, "\n  ... (+{omitted} more match lines)");
+    }
+    Some((out, groups.len()))
+}
+
+pub(super) fn format_hunk_ambiguity(
+    ctx: &HunkMatchContext<'_>,
+    match_lines: &[usize],
+    advice: &str,
+) -> String {
+    if let Some((mut out, groups)) = grouped_match_lines((ctx.symbols)(), match_lines) {
+        if groups > 1
+            && ctx.hunk.symbol.is_none()
+            && ctx.hunk.end_target.is_none()
+            && ctx.hunk.patch_anchor.is_none()
+        {
+            if ctx.has_range {
+                out.push_str("\n  Hint: replace line filters with symbol to scope the target.");
+            } else {
+                out.push_str("\n  Hint: set symbol to scope the target.");
+            }
+            return out;
+        }
+        return format!(" {advice}{out}");
+    }
+    let snippets = format_ambiguous_match_snippets(
+        ctx.display_path,
+        ctx.normalized_content,
+        ctx.line_starts,
+        match_lines,
+    );
+    format!(" {advice}{snippets}")
 }
 
 /// Formats compact single-line previews for ambiguous multi-match errors so callers can

@@ -314,7 +314,71 @@ async fn partial_receipt_identifies_committed_and_failed_requests() {
     assert_eq!(data["failed_edit_indices"], json!([1]));
     assert_eq!(data["applied_edit_indices"], json!([0]));
     assert!(data.get("revisions").is_none());
+    assert!(result.text.contains("edits[1] shared:"), "{}", result.text);
     assert!(!shared.exists());
+
+    let result = run_apply_edits(
+        json!({"best_effort": true, "edits":[
+            {"path":"shared","delete":true},
+            {"path":"shared","create":"replacement"}]}),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    let data = result.structured_content.unwrap();
+    assert_eq!(data["failed_edit_indices"], json!([0]));
+    assert_eq!(data["applied_edit_indices"], json!([1]));
+    assert!(result.text.contains("edits[0] shared:"), "{}", result.text);
+    assert!(!result.text.contains("edits[1] shared:"), "{}", result.text);
+    assert_eq!(fs::read_to_string(shared).unwrap(), "replacement");
+}
+
+#[tokio::test]
+async fn best_effort_keeps_original_indices_file_names_and_reasons_at_one_kib() {
+    let dir = TestDir::new("compact-partial");
+    let prefix = "nested-with-a-long-prefix/".repeat(3);
+    fs::create_dir_all(dir.path().join(&prefix)).unwrap();
+    let mut edits = Vec::new();
+    for i in 0..18 {
+        let path = format!("{prefix}file-{i:02}.txt");
+        fs::write(dir.path().join(&path), "old").unwrap();
+        edits.push(json!({"path":path,"target":"missing","replacement":"new"}));
+    }
+    for partial in [false, true] {
+        if partial {
+            edits.insert(4, json!({"path":"good.txt","create":"ok"}));
+        }
+        let result = run_apply_edits(
+            json!({"best_effort":true,"edits":edits}),
+            dir.path(),
+            agyrs_core::ToolRuntimeConfig::with_inline_max_bytes(1024),
+        )
+        .await;
+        assert!(
+            result.is_error && result.text.len() <= 1024,
+            "{}",
+            result.text
+        );
+        for i in 0..18 {
+            let index = i + usize::from(partial && i >= 4);
+            let label = format!("edits[{index}] file-{i:02}.txt");
+            assert!(
+                result
+                    .text
+                    .lines()
+                    .any(|line| line.contains(&label) && line.contains("not found")),
+                "missing {label}: {}",
+                result.text
+            );
+        }
+        if partial {
+            assert_eq!(fs::read(dir.path().join("good.txt")).unwrap(), b"ok");
+            assert_eq!(
+                result.structured_content.unwrap()["applied_edit_indices"],
+                json!([4])
+            );
+        }
+    }
 }
 
 #[tokio::test]

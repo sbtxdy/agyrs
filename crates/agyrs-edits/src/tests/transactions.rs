@@ -229,6 +229,8 @@ fn best_effort_preview_labels_packed_and_omitted_successes_as_validated() {
         let text = format_best_effort_partial_result(&PartialResultParams {
             partial_header: "Partial dry-run",
             errors: &errors,
+            entries: &[],
+            plans: &[],
             summary_lines,
             no_op_count: 0,
             dry_run: true,

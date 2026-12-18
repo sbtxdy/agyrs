@@ -24,6 +24,69 @@ async fn apply(dir: &TestDir, args: Value) -> ToolOutput {
 }
 
 #[tokio::test]
+async fn ambiguous_hunks_group_by_callable_without_relaxing_symbol_scope() {
+    let dir = TestDir::new("hunk-owners");
+    let path = dir.path().join("lib.rs");
+    let source = "impl A {
+    fn choose() {
+        work();
+        work();
+    }
+}
+fn single() {
+    work();
+}
+impl B {
+    fn choose() {
+        work();
+        work();
+        work();
+    }
+}
+";
+    fs::write(&path, source).unwrap();
+    let mut args = json!({"dry_run":true, "show_diff":true, "edits":[{
+        "path":"lib.rs", "hunks":[{"target":"work();", "replacement":"changed();"}]
+    }]});
+    let ambiguous = apply(&dir, args.clone()).await;
+    assert!(ambiguous.is_error, "{}", ambiguous.text);
+    for expected in [
+        "matched 6 times",
+        "L3,4",
+        "A::choose",
+        "L8",
+        "single",
+        "L12,13,14",
+        "B::choose",
+        "Hint: set symbol",
+    ] {
+        assert!(ambiguous.text.contains(expected), "{}", ambiguous.text);
+    }
+    args["edits"][0]["hunks"][0]["symbol"] = json!("single");
+    let unique = apply(&dir, args.clone()).await;
+    assert!(
+        !unique.is_error && unique.text.contains("1 match"),
+        "{}",
+        unique.text
+    );
+    args["edits"][0]["hunks"][0]["symbol"] = json!("B::choose");
+    let scoped = apply(&dir, args).await;
+    assert!(
+        scoped.is_error && scoped.text.contains("matched 3 times"),
+        "{}",
+        scoped.text
+    );
+    assert!(
+        scoped.text.contains("L12,13,14")
+            && scoped.text.contains("B::choose")
+            && !scoped.text.contains("Hint: set symbol"),
+        "{}",
+        scoped.text
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), source);
+}
+
+#[tokio::test]
 async fn plan_id_binds_inputs_options_session_cwd_and_raw_bytes() {
     let dir = TestDir::new("plan-id");
     let other = TestDir::new("plan-id-other");

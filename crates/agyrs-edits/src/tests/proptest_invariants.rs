@@ -13,7 +13,7 @@ use crate::plan::matcher::{
     HunkMatchContext, IgnoreIndentOutcome, SingleHunkOutcome, match_ignore_indent_fallback,
     match_trailing_ws_fallback,
 };
-use crate::plan::planner::HunkOptions;
+use crate::plan::planner::{HunkOptions, HunkSource};
 use crate::plan::regex_match::match_regex_hunk;
 use crate::plan::reindent::{
     FileIndentStyle, detect_file_indent_step, get_leading_whitespace, measure_indent_cols,
@@ -303,7 +303,8 @@ proptest! {
             .to_string();
         let hunks = parse_patch(&diff).expect("valid unified diff must parse");
         let planned = plan_hunks_for_content(
-            &old_text, &hunks, (Path::new("prop.txt"), "prop.txt"), None, false, Vec::new(), Vec::new(),
+            &HunkSource::new(Path::new("prop.txt"), &old_text, None),
+            &hunks, "prop.txt", None, false, Vec::new(), Vec::new(),
         );
         prop_assert!(
             planned.errors.is_empty(),
@@ -563,6 +564,7 @@ proptest! {
             hunk: &hunk,
             idx: 0,
             display_path: "prop.txt",
+            symbols: &|| &[],
             has_range: false,
             range_note: "",
         };
@@ -636,6 +638,7 @@ proptest! {
                 hunk: &hunk,
                 idx: 0,
                 display_path: "prop.txt",
+                symbols: &|| &[],
                 has_range: false,
                 range_note: "",
             };
@@ -696,6 +699,7 @@ proptest! {
             hunk: &hunk,
             idx: 0,
             display_path: "prop.txt",
+            symbols: &|| &[],
             has_range: false,
             range_note: "",
         };
@@ -745,6 +749,7 @@ proptest! {
             hunk: &hunk,
             idx: 0,
             display_path: "prop.txt",
+            symbols: &|| &[],
             has_range: false,
             range_note: "",
         };
@@ -805,6 +810,7 @@ proptest! {
                 hunk: &hunk,
                 idx: 0,
                 display_path: "prop.txt",
+                symbols: &|| &[],
                 has_range: false,
                 range_note: "",
             };
@@ -892,6 +898,7 @@ proptest! {
             hunk: &hunk,
             idx: 0,
             display_path: "prop.txt",
+            symbols: &|| &[],
             has_range: false,
             range_note: "",
         };
@@ -1016,6 +1023,7 @@ proptest! {
             hunk: &hunk,
             idx: 0,
             display_path: "prop.txt",
+            symbols: &|| &[],
             has_range: false,
             range_note: "",
         };
@@ -1055,6 +1063,7 @@ proptest! {
             hunk: &hunk,
             idx: 0,
             display_path: "prop.txt",
+            symbols: &|| &[],
             has_range: false,
             range_note: "",
         };
@@ -1251,7 +1260,8 @@ proptest! {
             hunk.ignore_indentation = true;
         }
         let planned = plan_hunks_for_content(
-            &file_content, &hunks, (Path::new("demo.rs"), "demo.rs"), None, false, Vec::new(), Vec::new(),
+            &HunkSource::new(Path::new("demo.rs"), &file_content, None),
+            &hunks, "demo.rs", None, false, Vec::new(), Vec::new(),
         );
         prop_assert!(
             planned.errors.is_empty(),

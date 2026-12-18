@@ -6,17 +6,17 @@ use crate::plan::closest_region::{
 };
 use crate::plan::diagnostics::{
     compute_line_starts, detect_eof_trailing_newline_mismatch_hint, detect_whitespace_mismatch,
-    detect_whitespace_mismatch_exact, format_ambiguous_match_snippets, format_match_line_range,
+    detect_whitespace_mismatch_exact, format_hunk_ambiguity, format_match_line_range,
     get_content_line_count, get_line_window_offsets, offset_to_line,
 };
 use crate::plan::matcher::{
     HunkMatchContext, IgnoreIndentOutcome, SingleHunkOutcome, disambiguate_by_start_line_only,
     match_ignore_indent_fallback, match_trailing_ws_fallback,
 };
+use crate::plan::planner::HunkSource;
 use crate::plan::regex_match::{build_regex, match_regex_hunk, parse_regex_flags};
 use crate::types::{EditHunk, MatchSpan};
 use agyrs_core::encoding::normalize_crlf_cow;
-use std::path::Path;
 
 const PRIOR_HUNK_MATCH_NOTE: &str = "Note: all hunks match against the original file content (not sequentially); merge dependent edits into a single hunk.";
 const OVERLAP_HUNK_NOTE: &str = "Note: all hunks match against the original file content; merge overlapping edits into a single hunk.";
@@ -287,19 +287,14 @@ fn match_literal_hunk(ctx: &HunkMatchContext<'_>, strict_rev: bool) -> SingleHun
             .map(|&o| format_match_line_range(ctx.line_starts, o, ctx.norm_target.len(), ""))
             .collect::<Vec<_>>()
             .join(", ");
-        let snippets = format_ambiguous_match_snippets(
-            ctx.display_path,
-            ctx.normalized_content,
-            ctx.line_starts,
-            &match_lines,
-        );
         let disambig_advice = if ctx.hunk.symbol.is_some() {
             "Provide more surrounding context, omit 'symbol', or set replace_all: true."
         } else {
             "Provide start_line/end_line, more surrounding context, or set replace_all: true."
         };
+        let details = format_hunk_ambiguity(ctx, &match_lines, disambig_advice);
         return SingleHunkOutcome::Error(format!(
-            "{} hunk #{}: target matched {} times (lines: {lines}). {disambig_advice}{snippets}",
+            "{} hunk #{}: target matched {} times (lines: {lines}).{details}",
             ctx.display_path,
             ctx.idx + 1,
             found_offsets.len()
@@ -489,14 +484,16 @@ struct PlannedSpan {
 }
 
 pub(crate) fn plan_hunks_for_content(
-    normalized_content: &str,
+    source: &HunkSource<'_>,
     hunks: &[EditHunk],
-    (source_path, display_path): (&Path, &str),
+    display_path: &str,
     stale_rev: Option<&str>,
     strict_rev: bool,
     symbol_spans: Vec<(MatchSpan, String)>,
     ast_spans: Vec<MatchSpan>,
 ) -> HunkPlanResult {
+    let source_path = source.path;
+    let normalized_content = source.text;
     let line_starts = compute_line_starts(normalized_content);
     let mut planned_spans: Vec<PlannedSpan> = Vec::new();
     let mut prior_spans: Vec<MatchSpan> = Vec::new();
@@ -604,6 +601,7 @@ pub(crate) fn plan_hunks_for_content(
         };
         let ctx = HunkMatchContext {
             normalized_content,
+            symbols: &|| source.symbols(),
             line_starts: &line_starts,
             window_start,
             window_end,

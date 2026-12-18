@@ -2,7 +2,7 @@
 
 use crate::plan::closest_region::{TargetMissHintContext, build_target_miss_hint};
 use crate::plan::diagnostics::{
-    clip_chars_with_ellipsis, format_ambiguous_match_snippets, get_content_line_count,
+    clip_chars_with_ellipsis, format_hunk_ambiguity, get_content_line_count,
     get_line_window_offsets, offset_to_line,
 };
 use crate::plan::matcher::{
@@ -365,19 +365,14 @@ pub(crate) fn match_anchored_range_hunk(
             start_matches[chosen_idx]
         } else {
             let lines = format_anchor_hit_lines(&start_matches, s_len, "", 10);
-            let snippets = format_ambiguous_match_snippets(
-                ctx.display_path,
-                doc.content,
-                doc.line_starts,
-                &start_matches,
-            );
             let disambig_advice = if ctx.hunk.symbol.is_some() {
                 "Omit 'symbol' or provide a more specific target."
             } else {
                 "Provide start_line/end_line or a more specific target."
             };
+            let details = format_hunk_ambiguity(ctx, &start_matches, disambig_advice);
             return SingleHunkOutcome::Error(format!(
-                "{label}: start target matched {} times (lines: {lines}). {disambig_advice}{snippets}",
+                "{label}: start target matched {} times (lines: {lines}).{details}",
                 start_matches.len()
             ));
         }
@@ -422,12 +417,6 @@ pub(crate) fn match_anchored_range_hunk(
 
     if end_matches.len() > 1 {
         let lines = format_anchor_hit_lines(&end_matches, e_len, "", 10);
-        let snippets = format_ambiguous_match_snippets(
-            ctx.display_path,
-            doc.content,
-            doc.line_starts,
-            &end_matches,
-        );
         let advice = if ctx.hunk.symbol.is_some() {
             "Provide a more specific end_target or omit 'symbol'."
         } else if ctx.hunk.end_line.is_some() {
@@ -435,8 +424,9 @@ pub(crate) fn match_anchored_range_hunk(
         } else {
             "Provide end_line or a more specific end_target to disambiguate."
         };
+        let details = format_hunk_ambiguity(ctx, &end_matches, advice);
         return SingleHunkOutcome::Error(format!(
-            "{label}: end_target matched {} times after line {start_end_line} (lines: {lines}). {advice}{snippets}",
+            "{label}: end_target matched {} times after line {start_end_line} (lines: {lines}).{details}",
             end_matches.len()
         ));
     }

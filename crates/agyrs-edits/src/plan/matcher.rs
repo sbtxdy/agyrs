@@ -1,6 +1,6 @@
 //! Single-hunk matching primitives: `start_line` disambiguation, trailing-ws tolerance, and `ignore_indentation`.
 
-use crate::plan::diagnostics::{format_ambiguous_match_snippets, offset_to_line};
+use crate::plan::diagnostics::{format_hunk_ambiguity, offset_to_line};
 use crate::plan::reindent::{
     detect_file_indent_step, get_leading_whitespace, measure_indent_cols, reindent_replacement,
 };
@@ -53,6 +53,7 @@ pub(crate) fn disambiguate_by_start_line_only(
 
 pub(crate) struct HunkMatchContext<'a> {
     pub(crate) normalized_content: &'a str,
+    pub(crate) symbols: &'a dyn Fn() -> &'a [agyrs_core::OutlineSymbol],
     pub(crate) line_starts: &'a [usize],
     pub(crate) window_start: usize,
     pub(crate) window_end: usize,
@@ -482,19 +483,14 @@ pub(crate) fn match_ignore_indent_fallback(ctx: &HunkMatchContext<'_>) -> Ignore
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join(", ");
-        let snippets = format_ambiguous_match_snippets(
-            ctx.display_path,
-            ctx.normalized_content,
-            ctx.line_starts,
-            &match_lines,
-        );
         let disambig_advice = if ctx.hunk.symbol.is_some() {
             "Provide more surrounding context, omit 'symbol', or set replace_all: true."
         } else {
             "Provide start_line/end_line, more surrounding context, or set replace_all: true."
         };
+        let details = format_hunk_ambiguity(ctx, &match_lines, disambig_advice);
         return IgnoreIndentOutcome::Error(format!(
-            "{} hunk #{}: ignore_indentation matched {} locations (lines: {lines}). {disambig_advice}{snippets}",
+            "{} hunk #{}: ignore_indentation matched {} locations (lines: {lines}).{details}",
             ctx.display_path,
             ctx.idx + 1,
             matches.len()

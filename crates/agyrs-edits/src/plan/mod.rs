@@ -6,6 +6,7 @@ pub(crate) mod anchored;
 pub(crate) mod binding;
 pub(crate) mod closest_region;
 mod config;
+mod create;
 pub(crate) mod diagnostics;
 pub(crate) mod eol_splice;
 pub(crate) mod hunk_plan;
