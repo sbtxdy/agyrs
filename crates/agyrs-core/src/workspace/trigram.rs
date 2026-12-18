@@ -1236,10 +1236,21 @@ mod tests {
             batch_removals in prop::collection::vec(0u32..10, 0..4),
             batch_upserts in prop::collection::vec((0u32..10, prop::option::of(trigram_doc_strategy())), 0..5),
             probe in prop::sample::select(&["foo", "foobar", "123", "bar"][..]),
+            query_doc_seed in any::<usize>(),
+            query_len_seed in any::<usize>(),
         ) {
             let mut idx = TrigramIndex::default();
             let mut oracle: std::collections::BTreeMap<u32, Option<Vec<u32>>> =
                 std::collections::BTreeMap::new();
+            let mut oracle_docs = std::collections::BTreeMap::new();
+            let check_hits = |res: &TrigramQueryResult, id: u32, ctx: &str| -> Result<(), TestCaseError> {
+                let found = match res {
+                    TrigramQueryResult::All => true,
+                    TrigramQueryResult::Candidates(ids) => ids.contains(&id),
+                };
+                prop_assert!(found, "trigram false negative ({ctx}) id={id} res={res:?}");
+                Ok(())
+            };
 
             for (id, maybe_doc) in ops {
                 match maybe_doc {
@@ -1247,10 +1258,12 @@ mod tests {
                         let tris = extract_unique_trigrams(body.as_bytes());
                         idx.upsert_file(id, tris.clone());
                         oracle.insert(id, tris);
+                        oracle_docs.insert(id, body);
                     }
                     None => {
                         idx.remove_file(id);
                         oracle.remove(&id);
+                        oracle_docs.remove(&id);
                     }
                 }
                 prop_assert_eq!(idx.approx_bytes(), idx.compute_approx_bytes());
@@ -1258,12 +1271,22 @@ mod tests {
 
             let mut upserts_vec: Vec<(u32, Option<Vec<u32>>)> = Vec::with_capacity(batch_upserts.len());
             for (id, maybe_doc) in batch_upserts {
-                let tris = maybe_doc.map(|b| extract_unique_trigrams(b.as_bytes())).unwrap_or(None);
+                let tris = match maybe_doc {
+                    Some(body) => {
+                        oracle_docs.insert(id, body.clone());
+                        extract_unique_trigrams(body.as_bytes())
+                    }
+                    None => {
+                        oracle_docs.remove(&id);
+                        None
+                    }
+                };
                 oracle.insert(id, tris.clone());
                 upserts_vec.push((id, tris));
             }
             for r in &batch_removals {
                 oracle.remove(r);
+                oracle_docs.remove(r);
             }
             idx.batch_update_files(&batch_removals, upserts_vec);
             prop_assert_eq!(idx.approx_bytes(), idx.compute_approx_bytes());
@@ -1271,6 +1294,43 @@ mod tests {
             let fresh = TrigramIndex::build_from_files(oracle.into_iter().collect());
             for cs in [true, false] {
                 prop_assert_eq!(idx.query_literal(probe, cs), fresh.query_literal(probe, cs));
+            }
+
+            let query_docs: Vec<_> = oracle_docs.iter().collect();
+            if !query_docs.is_empty() {
+                let query_start = query_doc_seed % query_docs.len();
+                let query = (0..query_docs.len()).find_map(|offset| {
+                    let body = query_docs[(query_start + offset) % query_docs.len()].1;
+                    (0..body.chars().count())
+                        .find_map(|start| extract_char_fragment(body, start, query_len_seed))
+                });
+
+                if let Some(literal) = query {
+                    let pattern = regex::escape(&literal);
+                    for case_sensitive in [true, false] {
+                        let re = regex::RegexBuilder::new(&pattern)
+                            .case_insensitive(!case_sensitive)
+                            .build()
+                            .expect("escaped literal regex");
+                        let literal_result = idx.query_literal(&literal, case_sensitive);
+                        let regex_result = idx.query_regex(&pattern, case_sensitive);
+
+                        for (&id, body) in &oracle_docs {
+                            if re.is_match(body) {
+                                check_hits(
+                                    &literal_result,
+                                    id,
+                                    &format!("updated literal={literal:?} cs={case_sensitive} doc={body:?}"),
+                                )?;
+                                check_hits(
+                                    &regex_result,
+                                    id,
+                                    &format!("updated regex={pattern:?} cs={case_sensitive} doc={body:?}"),
+                                )?;
+                            }
+                        }
+                    }
+                }
             }
         }
     }

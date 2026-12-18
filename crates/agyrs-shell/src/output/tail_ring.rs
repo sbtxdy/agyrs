@@ -86,6 +86,7 @@ impl TailRing {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
 
     #[test]
     fn retains_partial_and_wrapped_bytes_in_order() {
@@ -113,6 +114,47 @@ mod tests {
         assert_eq!(ring.tail(3), b"efg");
         assert_eq!(ring.tail(5), b"cdefg");
         assert_eq!(ring.tail(99), b"cdefg");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 64,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        #[test]
+        fn tail_matches_vec_suffix_after_random_pushes(
+            capacity in 0usize..33,
+            pushes in prop::collection::vec(
+                (prop::collection::vec(any::<u8>(), 0..49), 0usize..65),
+                1..40,
+            ),
+        ) {
+            let mut ring = TailRing::new(capacity);
+            let mut model = Vec::new();
+            let mut total_pushed = 0u64;
+
+            for (chunk, max_bytes) in pushes {
+                ring.push(&chunk);
+                model.extend_from_slice(&chunk);
+                total_pushed = total_pushed.saturating_add(chunk.len() as u64);
+                if model.len() > capacity {
+                    let excess = model.len() - capacity;
+                    model.drain(..excess);
+                }
+
+                prop_assert_eq!(ring.len, model.len());
+                prop_assert_eq!(ring.total_pushed, total_pushed);
+                prop_assert_eq!(ring.tail(usize::MAX), model.clone());
+
+                let tail_len = max_bytes.min(model.len());
+                prop_assert_eq!(
+                    ring.tail(max_bytes),
+                    model[model.len() - tail_len..].to_vec(),
+                );
+            }
+        }
     }
 
     #[test]
