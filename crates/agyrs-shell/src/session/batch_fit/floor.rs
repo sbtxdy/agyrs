@@ -52,7 +52,7 @@ pub(super) fn reclaim_labels(batch: &mut BatchOutcome, target: usize) {
     }
 }
 
-pub(super) fn remove_duplicate_handles(batch: &mut BatchOutcome) {
+pub(super) fn remove_duplicate_success_handles(batch: &mut BatchOutcome) {
     batch.success_log_summary.retain(|row| {
         batch
             .results
@@ -60,6 +60,10 @@ pub(super) fn remove_duplicate_handles(batch: &mut BatchOutcome) {
             .and_then(|item| item["log_id"].as_str())
             != Some(row.log_id.as_str())
     });
+}
+
+pub(super) fn remove_duplicate_handles(batch: &mut BatchOutcome) {
+    remove_duplicate_success_handles(batch);
     for row in &mut batch.failure_summary {
         if let Some(index) = row.index.and_then(|v| usize::try_from(v).ok())
             && let Some(item) = batch.results.get(index)
@@ -160,16 +164,26 @@ pub(super) fn shrink_skeleton_to_budget(batch: &mut BatchOutcome, budget: usize)
     }
     for obj in batch.results.iter_mut().filter_map(Value::as_object_mut) {
         if let Some(Value::Array(warnings)) = obj.get_mut("warnings") {
-            let input = warnings.iter().any(|value| {
-                value
-                    .as_str()
-                    .is_some_and(|s| s.starts_with(INPUT_WARNING_PREFIX))
+            let already_compact = warnings.iter().all(|value| {
+                value.as_str().is_some_and(|s| {
+                    matches!(s, "Check inputs" | "Warnings omitted")
+                        || s.contains("spill error")
+                        || s.contains("lines skipped")
+                        || s.contains("spill path omitted")
+                })
             });
-            *warnings = vec![json!(if input {
-                "Check inputs"
-            } else {
-                "Warnings omitted"
-            })];
+            if !already_compact {
+                let input = warnings.iter().any(|value| {
+                    value
+                        .as_str()
+                        .is_some_and(|s| s.starts_with(INPUT_WARNING_PREFIX) || s == "Check inputs")
+                });
+                *warnings = vec![json!(if input {
+                    "Check inputs"
+                } else {
+                    "Warnings omitted"
+                })];
+            }
         }
         obj.remove("audit_id");
         if obj.get("still_running") == Some(&Value::Bool(false))

@@ -587,13 +587,8 @@ pub(crate) async fn run_batch_with_ctx(
         results,
     };
 
-    let limits = compact_screen_budget.map(|screen| {
-        BatchBudget::new(
-            screen,
-            service.host_profile().inline_max_bytes,
-            &shared.items,
-        )
-    });
+    let limits = compact_screen_budget
+        .map(|screen| BatchBudget::new(screen, service.host_profile().inline_max_bytes));
     let mut result = if let Some(mut limits) = limits {
         if snapshot.is_some() {
             limits.screen = limits.screen.saturating_sub(64);

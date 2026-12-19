@@ -192,7 +192,7 @@ pub fn parse_pack_from_json(args: &Value) -> Result<PackRequest, ToolOutput> {
         .map_err(ToolOutput::err)?
         .unwrap_or(DEFAULT_PACK_FILES);
     let max_chars =
-        parse_strict_optional_usize(obj.get("max_chars"), "max_chars").map_err(ToolOutput::err)?;
+        crate::workspace_io::parse_max_chars(obj.get("max_chars")).map_err(ToolOutput::err)?;
 
     Ok(PackRequest {
         paths,

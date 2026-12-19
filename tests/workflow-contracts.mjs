@@ -403,6 +403,7 @@ test('semantic_refs fallback reports the references left after character and res
     const text = toolText(result)
     const data = result.structuredContent
     assert.match(text, /fallback: tree-sitter symbol_refs/)
+    assert.equal(text.startsWith('[partial] '), !data.complete, text)
     assert.equal(text.match(/^- refs\.ts:\d+  marker\(.*\) /gm)?.length ?? 0, visible, text)
     assert.equal(data.scan_complete, true)
     assert.equal(data.complete, visible === 2, text)
@@ -431,6 +432,17 @@ test('semantic_refs keeps the wire truncation notice within the Unicode characte
   const result = await callResult('analyze', { action: 'semantic_refs', symbol: 'marker', max_chars: 391 })
   assert.equal(result.structuredContent.complete, false)
   assert.deepEqual(result.structuredContent.reasons, ['output_budget'])
+  assert.match(toolText(result), /^\[partial\] \[static\] \[fallback:/)
+})
+
+test('semantic_refs fallback marks already-truncated static reports as partial even with slack', async context => {
+  const { cwd, callResult } = await workspace(context)
+  writeFileSync(join(cwd, 'refs.ts'), 'function marker() {}\n' + ('marker("' + 'x'.repeat(70) + '")\n').repeat(10))
+  const result = await callResult('analyze', { action: 'semantic_refs', symbol: 'marker', max_chars: 300 })
+  const text = toolText(result)
+  assert.equal(result.structuredContent.complete, false)
+  assert.deepEqual(result.structuredContent.reasons, ['output_budget'])
+  assert.match(text, /^\[partial\] \[static\] \[fallback:/)
 })
 
 test('standalone analysis CLI honors explicit ceilings below the default rendering budget', async context => {
@@ -454,11 +466,15 @@ test('standalone analysis CLI honors explicit ceilings below the default renderi
     const empty = cli(['dep-graph', 'empty', '--max-chars', '8', '--no-ipc'])
     assert.ok(empty.length && [...empty].length <= 8, empty)
   })
-  await context.test('JSON max_chars accepts a numeric string', () => {
+  await context.test('JSON max_chars accepts a numeric string and rejects zero', () => {
     const refs = max_chars => cli(['analyze', '--no-ipc', '--json-stdin'], 0, JSON.stringify({
       action: 'symbol_refs', symbol: 'marker', max_chars,
     }))
     assert.equal(refs('64'), refs(64))
+    const zero = cli(['analyze', '--no-ipc', '--json-stdin'], 1, JSON.stringify({
+      action: 'dep_graph', paths: ['empty'], max_chars: 0,
+    }))
+    assert.match(zero, /max_chars/)
   })
 })
 

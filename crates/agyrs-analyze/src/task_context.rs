@@ -17,7 +17,6 @@ use crate::workspace_io::{
     DualBudget, WalkedFile, compute_analyze_budget, read_current_text, reject_unknown_keys,
     resolve_canonical_paths, validate_checked_cwd, walk_repo_files,
 };
-use agyrs_core::args::parse_strict_optional_usize;
 use agyrs_core::continuation::Coverage;
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::{is_code_file_for_callers, is_test_path};
@@ -367,7 +366,7 @@ pub(super) async fn run(
         Some(Value::String(rev)) if rev.len() <= 256 => Some(rev.clone()),
         _ => return ToolOutput::err("Expected 'since_rev' from a task_context view_rev."),
     };
-    let max_chars = match parse_strict_optional_usize(map.get("max_chars"), "max_chars") {
+    let max_chars = match crate::workspace_io::parse_max_chars(map.get("max_chars")) {
         Ok(value) => value,
         Err(error) => return ToolOutput::err(error),
     };

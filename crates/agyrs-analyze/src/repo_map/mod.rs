@@ -163,7 +163,7 @@ pub fn parse_repo_map_from_json(args: &Value) -> Result<RepoMapRequest, ToolOutp
         .map_err(ToolOutput::err)?
         .unwrap_or(false);
     let max_chars =
-        parse_strict_optional_usize(obj.get("max_chars"), "max_chars").map_err(ToolOutput::err)?;
+        crate::workspace_io::parse_max_chars(obj.get("max_chars")).map_err(ToolOutput::err)?;
 
     Ok(RepoMapRequest {
         paths,

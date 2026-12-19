@@ -12,8 +12,8 @@ use crate::shared::preview::json_content_len;
 use agyrs_core::budget::MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES;
 use serde_json::Value;
 
-/// The screen limits the compact JSON. For explicit tails also account for
-/// its escaping as a string inside the host's MCP response.
+/// The screen limits the compact JSON. When it exceeds half of the host's wire
+/// envelope, also account for JSON-string escaping inside the MCP response.
 #[derive(Clone, Copy)]
 pub(in crate::session) struct BatchBudget {
     pub(in crate::session) screen: usize,
@@ -21,15 +21,14 @@ pub(in crate::session) struct BatchBudget {
 }
 
 impl BatchBudget {
-    pub(in crate::session) fn new(
-        screen: usize,
-        inline: usize,
-        items: &[PreparedBatchItem],
-    ) -> Self {
-        let available = inline.saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES);
+    pub(in crate::session) fn new(screen: usize, inline: usize) -> Self {
+        // MCP callers already cap `screen <= inline`; direct API callers may pass
+        // an explicit screen budget larger than the default host profile.
+        let available = inline
+            .max(screen)
+            .saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES);
         // An already serialized JSON byte costs at most two bytes on the wire.
-        let check_wire =
-            screen > available / 2 && items.iter().any(|item| item.request.options.selects_tail());
+        let check_wire = available > 0 && screen > available / 2;
         Self {
             screen,
             encoded: check_wire.then_some(available),
@@ -88,7 +87,7 @@ pub(in crate::session) fn fit_batch_to_compact_screen(
     }
     // Escaping costs shrink with the preview, so the measured overhead is
     // only an initial probe for the search.
-    floor::remove_duplicate_handles(outcome);
+    floor::remove_duplicate_success_handles(outcome);
     let mut low = available / 2;
     let smallest = fit(&mut outcome.clone(), low);
     let estimate = available.saturating_sub(encoded - size);

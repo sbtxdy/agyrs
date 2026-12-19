@@ -1,7 +1,7 @@
 //! Unified `analyze` action router and large-result spill wrapper.
 
 use crate::output::{PARTIAL_PREFIX, STATIC_PREFIX, spill_preview};
-use agyrs_core::args::{parse_strict_optional_bool, parse_strict_optional_usize};
+use agyrs_core::args::parse_strict_optional_bool;
 use agyrs_core::budget::enforce_char_and_byte_budget;
 use agyrs_core::continuation::{self, Coverage, omit_for_budget};
 use agyrs_core::spill::exceeds_wire_budget;
@@ -105,7 +105,7 @@ pub(crate) async fn execute_analyze(
                 parse_strict_optional_bool(forwarded_map.get("with_tests"), "with_tests"),
                 Ok(Some(true))
             ));
-    let user_max_chars = parse_strict_optional_usize(forwarded_map.get("max_chars"), "max_chars")
+    let user_max_chars = crate::workspace_io::parse_max_chars(forwarded_map.get("max_chars"))
         .ok()
         .flatten();
 
@@ -129,7 +129,7 @@ pub(crate) async fn execute_analyze(
             .saturating_sub(PARTIAL_PREFIX.len());
         collect_limit = collect_limit
             .or(user_max_chars)
-            .map(|n| n.saturating_sub(PARTIAL_PREFIX.len()));
+            .map(|n| n.saturating_sub(PARTIAL_PREFIX.len()).max(1));
     }
     if let Some(limit) = collect_limit {
         forwarded_map.insert("max_chars".to_string(), Value::from(limit));

@@ -95,8 +95,7 @@ pub fn parse_affected_tests_from_json(
             .map_err(agyrs_core::ToolOutput::err)?
             .unwrap_or(false);
     let max_chars =
-        agyrs_core::args::parse_strict_optional_usize(obj.get("max_chars"), "max_chars")
-            .map_err(agyrs_core::ToolOutput::err)?;
+        workspace_io::parse_max_chars(obj.get("max_chars")).map_err(agyrs_core::ToolOutput::err)?;
     let base = match obj.get("base") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::String(s)) => (!s.trim().is_empty()).then(|| s.clone()),

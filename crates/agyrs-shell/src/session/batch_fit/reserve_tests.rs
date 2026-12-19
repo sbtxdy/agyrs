@@ -6,7 +6,16 @@ use crate::session::outcomes::BatchSuccessLogRow;
 use crate::shared::limits::{COMPACT_SCREEN_BYTES, MAX_BATCH_COMMANDS, OUTPUT_CAP_BYTES};
 use crate::shared::present::{PresentOptions, present_to_json_string};
 
-fn render(mut rows: Vec<Value>, requested: &[usize], budget: usize) -> Value {
+fn render(rows: Vec<Value>, requested: &[usize], budget: usize) -> Value {
+    render_with_inline(rows, requested, budget, budget)
+}
+
+fn render_with_inline(
+    mut rows: Vec<Value>,
+    requested: &[usize],
+    screen: usize,
+    inline: usize,
+) -> Value {
     let mut failure_summary = Vec::new();
     let mut success_log_summary = Vec::new();
     let mut commands = Vec::new();
@@ -53,13 +62,13 @@ fn render(mut rows: Vec<Value>, requested: &[usize], budget: usize) -> Value {
         &[],
         &registry,
         false,
-        super::super::BatchBudget::new(budget, budget, &prepared),
+        super::super::BatchBudget::new(screen, inline),
         &prepared,
     );
     let (value, wire) = present_to_json_string(result, PresentOptions::compact_screen(false));
     assert!(
-        wire.len() <= budget,
-        "compact batch used {} > {budget} bytes",
+        wire.len() <= screen,
+        "compact batch used {} > {screen} bytes",
         wire.len()
     );
     value
@@ -215,24 +224,58 @@ fn reserves_compact_visible_bytes_after_overlap_and_never_splits_characters() {
 
 #[test]
 fn optional_labels_and_duplicate_log_handles_yield_to_reservations() {
-    for reserve in [1024, 2850] {
-        let rows = vec![
+    use agyrs_core::limits::CODEX_INLINE_MAX_BYTES;
+
+    let make_rows = || {
+        vec![
             json!({
                 "exit_code":0, "still_running":false, "duration_ms":100, "name":"中".repeat(64),
                 "stdout":"a".repeat(3001), "audit_id":"aud-1234567890123456"
             });
             8
-        ];
-        let out = render(rows, &[reserve], COMPACT_SCREEN_BYTES);
+        ]
+    };
+    for (reserve, inline) in [
+        (1024, COMPACT_SCREEN_BYTES),
+        (2400, COMPACT_SCREEN_BYTES),
+        (2850, CODEX_INLINE_MAX_BYTES),
+    ] {
+        let out = render_with_inline(make_rows(), &[reserve], COMPACT_SCREEN_BYTES, inline);
         let items = out["results"].as_array().unwrap();
         assert!(
             items[0]["stdout"].as_str().unwrap().len() >= reserve,
-            "{out}"
+            "reserve={reserve} inline={inline}: {out}"
         );
         assert!(items[0].get(SHORTFALL).is_none());
         for (idx, item) in items.iter().enumerate() {
             assert_eq!(item["index"], idx);
             assert!(item["log_id"].is_string());
+        }
+    }
+}
+
+#[test]
+fn non_tail_batches_with_dense_escapes_stay_within_encoded_wire_budget() {
+    use agyrs_core::budget::MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES;
+
+    let quoted = format!("START\n{}\nEND\n", "\"".repeat(1200));
+    for budget in [1024, COMPACT_SCREEN_BYTES] {
+        for requested in [&[][..], &[500][..]] {
+            let out = render(
+                vec![
+                    json!({"exit_code":0, "stdout":quoted}),
+                    json!({"exit_code":0, "stdout":quoted}),
+                ],
+                requested,
+                budget,
+            );
+            let (_, wire) = present_to_json_string(out, PresentOptions::compact_screen(false));
+            let encoded = json_content_len(&wire) + MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES;
+            assert!(
+                encoded <= budget,
+                "budget={budget} requested={requested:?} encoded={encoded} raw={}",
+                wire.len()
+            );
         }
     }
 }

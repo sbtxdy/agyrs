@@ -216,3 +216,49 @@ async fn expired_history_preserves_commands_and_omission_footer_at_the_byte_limi
         serde_json::json!(["output_budget", "history_limit"])
     );
 }
+
+#[tokio::test]
+async fn analyze_rejects_zero_max_chars_and_keeps_tiny_check_budgets_valid() {
+    let ws = crate::tests::TempDirGuard::new("zero-max-chars");
+    ws.write("src/lib.rs", "pub fn marker() {}\n");
+
+    let cases = [
+        json!({"action":"affected_tests","paths":["src/lib.rs"],"max_chars":0}),
+        json!({"action":"affected_tests","paths":["src/lib.rs"],"max_chars":"0"}),
+        json!({"action":"dep_graph","paths":["src/lib.rs"],"max_chars":0}),
+        json!({"action":"symbol_refs","symbol":"marker","max_chars":0}),
+        json!({"action":"repo_map","max_chars":0}),
+        json!({"action":"diff_impact","paths":["src/lib.rs"],"max_chars":0}),
+        json!({"action":"task_context","query":"marker","max_chars":0}),
+        json!({"action":"pack_context","paths":["src/lib.rs"],"max_chars":0}),
+        json!({"action":"patch_impact","patch":"*** Begin Patch\n*** End Patch\n","max_chars":0}),
+    ];
+    for args in cases {
+        let out = crate::run_analyze(
+            args.clone(),
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert!(
+            out.is_error && out.text.contains("max_chars"),
+            "args={args} out={}",
+            out.text
+        );
+    }
+
+    let tiny = crate::run_analyze(
+        json!({"action":"affected_tests","paths":["src/lib.rs"],"max_chars":10}),
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!tiny.is_error, "{}", tiny.text);
+    assert!(
+        !tiny.text.is_empty() && tiny.text.chars().count() <= 10,
+        "{}",
+        tiny.text
+    );
+}

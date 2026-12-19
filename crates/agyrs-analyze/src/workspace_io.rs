@@ -2,7 +2,7 @@
 
 use agyrs_core::args::{
     HOST_TOP_LEVEL_EXTRA_KEYS, collect_unknown_key_errors, format_unknown_keys_error,
-    path_list_limit_error, with_validation_example,
+    parse_strict_optional_usize, path_list_limit_error, with_validation_example,
 };
 use agyrs_core::budget::enforce_char_and_byte_budget;
 use agyrs_core::continuation::Coverage;
@@ -262,6 +262,13 @@ pub(crate) fn reject_unknown_keys(
     Ok(())
 }
 
+pub(crate) fn parse_max_chars(val: Option<&Value>) -> Result<Option<usize>, String> {
+    match parse_strict_optional_usize(val, "max_chars")? {
+        Some(0) => Err("Error: 'max_chars' must be at least 1 (got 0).".to_string()),
+        other => Ok(other),
+    }
+}
+
 pub(crate) fn compute_analyze_budget(
     config: &ToolRuntimeConfig,
     requested_max_chars: Option<usize>,
@@ -269,7 +276,9 @@ pub(crate) fn compute_analyze_budget(
     let max_bytes = config.inline_max_bytes.max(1);
     // The floor sizes the default report, never an explicit output ceiling.
     let (_, default_chars) = compute_default_max_chars(max_bytes, DEFAULT_ANALYZE_MIN_MAX_CHARS);
-    let max_chars = requested_max_chars.unwrap_or(default_chars).min(max_bytes);
+    let max_chars = requested_max_chars
+        .unwrap_or(default_chars)
+        .clamp(1, max_bytes);
     let deadline = Instant::now() + Duration::from_secs(config.call_timeout_secs.clamp(5, 300));
     (DualBudget::new(max_chars, max_bytes), deadline)
 }

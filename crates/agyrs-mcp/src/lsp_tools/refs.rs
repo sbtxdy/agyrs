@@ -156,8 +156,18 @@ pub(super) fn render_fallback(
         0,
         &format!("[static] [fallback: tree-sitter symbol_refs; {fallback_reason}]\n"),
     );
+    if out.is_error {
+        return out;
+    }
     // The static renderer accounts for hits, but the fallback label and MCP
     // envelope also consume the caller's budget. Preserve its scan evidence.
+    if out
+        .structured_content
+        .as_ref()
+        .is_some_and(|data| data["complete"] == false)
+    {
+        out.text.insert_str(0, "[partial] ");
+    }
     let bytes = cfg.inline_max_bytes;
     let chars = max_chars.unwrap_or(bytes);
     let wire_overflow = cfg.spill_enabled
@@ -168,7 +178,9 @@ pub(super) fn render_fallback(
         if let Some(data) = &mut out.structured_content {
             omit_for_budget(data);
         }
-        out.text.insert_str(0, "[partial] ");
+        if !out.text.starts_with("[partial] ") {
+            out.text.insert_str(0, "[partial] ");
+        }
         if cfg.spill_enabled {
             // The wire notice can replace a few multibyte characters with more ASCII characters.
             out = clamp_tool_output_to_wire_bytes(out, bytes);
@@ -176,4 +188,52 @@ pub(super) fn render_fallback(
         out.text = enforce_char_and_byte_budget(&out.text, chars, bytes);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::render_fallback;
+    use agyrs_core::{ToolOutput, ToolRuntimeConfig};
+    use serde_json::json;
+
+    #[test]
+    fn render_fallback_preserves_partial_marker_for_already_incomplete_reports_and_skips_errors() {
+        let cfg = ToolRuntimeConfig {
+            inline_max_bytes: 1024,
+            spill_enabled: true,
+            ..Default::default()
+        };
+        let partial = ToolOutput {
+            text: "Symbol Refs: marker (1/5 hits)\n- refs.ts:2  marker() [call]\n".to_string(),
+            is_error: false,
+            structured_content: Some(json!({
+                "complete": false,
+                "scan_complete": true,
+                "results_omitted": true,
+                "remaining": null,
+                "reasons": ["max_results"],
+            })),
+        };
+        let rendered = render_fallback(partial, "LSP disabled", Some(400), &cfg);
+        assert!(
+            rendered.text.starts_with(
+                "[partial] [static] [fallback: tree-sitter symbol_refs; LSP disabled]\n"
+            ),
+            "{}",
+            rendered.text
+        );
+        assert_eq!(
+            rendered.structured_content.unwrap()["reasons"],
+            json!(["max_results"])
+        );
+
+        let err = ToolOutput::err("Error: path does not exist: missing.ts");
+        let rendered_err = render_fallback(err, "LSP disabled", Some(64), &cfg);
+        assert!(rendered_err.is_error);
+        assert!(
+            !rendered_err.text.starts_with("[partial] "),
+            "{}",
+            rendered_err.text
+        );
+    }
 }

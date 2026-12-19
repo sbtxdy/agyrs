@@ -631,3 +631,42 @@ test('omitted source jump replays the original log at the advertised byte offset
   })
   assert.equal(page.stdout, middle)
 })
+
+test('compact non-tail batches stay within wire budget under escaping, reservations, and paging', options, async t => {
+  for (const [label, limit, build] of [
+    ['1024 plain ASCII', 1024, dir => {
+      writeFileSync(join(dir, 'plain.txt'), 'START\n' + 'x'.repeat(590) + '\nEND\n')
+      return { commands: [{ command: 'cat plain.txt' }, { command: 'cat plain.txt' }] }
+    }],
+    ['1024 escaped quotes', 1024, dir => {
+      writeFileSync(join(dir, 'q.txt'), 'START\n' + '"'.repeat(590) + '\nEND\n')
+      return { commands: [{ command: 'cat q.txt' }, { command: 'cat q.txt' }] }
+    }],
+    ['1024 reserved quotes', 1024, dir => {
+      writeFileSync(join(dir, 'q.txt'), 'START\n' + '"'.repeat(590) + '\nEND\n')
+      return { commands: [{ command: 'cat q.txt', reserve_output_bytes: 500 }] }
+    }],
+    ['4096 escaped quotes x4', 4096, dir => {
+      writeFileSync(join(dir, 'q.txt'), 'START\n' + '"'.repeat(1480) + '\nEND\n')
+      return { commands: Array.from({ length: 4 }, () => ({ command: 'cat q.txt' })) }
+    }],
+    ['4096 omit_passing_output + reserve', 4096, dir => {
+      writeFileSync(join(dir, 'big.txt'), 'record '.repeat(3000) + '\nEND\n')
+      return {
+        omit_passing_output: true,
+        commands: [
+          { command: 'cat big.txt' },
+          { command: 'cat big.txt >&2; exit 3', reserve_output_bytes: 600 },
+        ],
+      }
+    }],
+  ]) {
+    await t.test(label, async t => {
+      const extra = { ...compact, AGYRS_MAX_INLINE_BYTES: String(limit) }
+      const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), extra)
+      const args = build(dir)
+      const body = await compactBatch(client, { cwd: dir, ...args }, limit)
+      assert.equal(body.results.length, args.commands.length)
+    })
+  }
+})

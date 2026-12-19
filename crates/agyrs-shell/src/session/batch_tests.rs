@@ -287,7 +287,7 @@ fn compact_batch_preserves_short_success_and_failure_before_large_successes() {
             &[],
             &reg,
             omit,
-            BatchBudget::new(COMPACT_SCREEN_BYTES, COMPACT_SCREEN_BYTES, &[]),
+            BatchBudget::new(COMPACT_SCREEN_BYTES, COMPACT_SCREEN_BYTES),
             &[],
         );
         assert!(compact_wire_len(&fitted, false) <= COMPACT_SCREEN_BYTES);
@@ -353,7 +353,6 @@ async fn exec_batch_fits_multiple_handoffs_within_compact_screen_budget() {
         BatchBudget::new(
             DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES,
             DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES,
-            &[],
         ),
         &[],
     );
@@ -711,7 +710,7 @@ async fn compact_batch_with_deferred_logs_preserves_medium_success_head_and_tail
             &deferred_entries,
             &reg,
             false,
-            BatchBudget::new(budget, budget, &[]),
+            BatchBudget::new(budget, budget),
             &[],
         );
         let wire_len = compact_wire_len(&fitted, false);
@@ -915,7 +914,7 @@ async fn single_item_refit_recomputes_stale_omitted_navigation() {
         &deferred_entries,
         &reg,
         false,
-        BatchBudget::new(budget, budget, &[]),
+        BatchBudget::new(budget, budget),
         &[],
     );
     let wire_len = compact_wire_len(&fitted, false);
