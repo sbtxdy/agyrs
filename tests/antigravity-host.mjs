@@ -3,7 +3,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import test from 'node:test'
 import { antigravityEnv, isExecBatchEnabled, parseHostArgs, verifyHostEvents } from '../scripts/verify-antigravity.mjs'
-import { boundaryResults, controlResults } from '../scripts/antigravity-boundary.mjs'
+import { boundaryResults, controlResults, mixedContinuation } from '../scripts/antigravity-boundary.mjs'
 
 const workspace = resolve('workspace-源码')
 const definitionsDir = join(homedir(), '.gemini', 'antigravity-cli', 'mcp', 'agyrs_agyrs')
@@ -208,6 +208,36 @@ test('a host event alone cannot certify what reached the model', () => {
   assert.throws(() => boundaryResults({ ...probe, events: [...probe.events, ...probe.events] }), /Unexpected/)
   probe.events[0].step_update.tool_info.parameters = { cwd: workspace, slices: [] }
   assert.throws(() => boundaryResults(probe), /Arguments/)
+})
+
+test('mixed reads finish empty and short files once and replay only the remaining bounded rows', () => {
+  const files = new Map([
+    ['empty.txt', []], ['long.txt', ['a', 'b', 'c', 'd', 'e']], ['short.txt', ['a', 'b', 'c', 'd']],
+  ])
+  const long = { path: 'long.txt', start_line: 2, end_line: 4 }
+  const args = { cwd: workspace, session_id: 'probe', slices: [
+    { path: 'empty.txt' }, long, { path: 'short.txt', start_line: 2, end_line: 3 },
+  ] }
+  const rest = { ...long, start_line: 3, expected_rev: 'dbbc47f2a90b' }
+  const next = { ...args, slices: [rest] }
+  const head = [
+    'empty.txt [rev:e3b0c44298fc, 0L]',
+    'long.txt L2-L4 [rev:dbbc47f2a90b, 5L]\n2:b\n[long.txt truncated at L2/5] [resume request: ' + JSON.stringify(next) + ']',
+    'short.txt L2-L3 [rev:f729ae0cbcc8, 4L]\n2:b\n3:c',
+  ].join('\n\n')
+  const tail = 'long.txt L3-L4 [rev:dbbc47f2a90b, 5L]\n3:c\n4:d'
+  assert.deepEqual(mixedContinuation(args, head, files), next)
+  assert.equal(mixedContinuation(next, tail, files), undefined)
+  for (const bad of [{ ...next, cwd: dirname(workspace) }, { ...next, session_id: 'other' },
+    { ...next, slices: [{ ...rest, start_line: 4 }] }, { ...next, slices: [{ ...rest, end_line: 5 }] },
+    { ...next, slices: [{ ...rest, expected_rev: '000000000000' }] }]) {
+    const altered = head.replace(JSON.stringify(next), JSON.stringify(bad))
+    assert.throws(() => mixedContinuation(args, altered, files), /continuation/)
+  }
+  assert.throws(() => mixedContinuation(args, head.slice(head.indexOf('long.txt')), files), /section/)
+  assert.throws(() => mixedContinuation(args, head + '\n4:d', files), /rows/)
+  assert.throws(() => mixedContinuation(next, tail.replace('4:d', '3:c'), files), /rows/)
+  assert.throws(() => mixedContinuation(next, tail + '\n[resume request: ' + JSON.stringify(next) + ']', files), /continuation/)
 })
 
 test('normal-budget reads must replay the exact cursor and recover every source character', () => {

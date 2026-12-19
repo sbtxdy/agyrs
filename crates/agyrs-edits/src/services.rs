@@ -68,6 +68,8 @@ pub struct EditServices<'a> {
     pub sessions: Option<&'a crate::WorkspaceSessions>,
     pub entered_at: Option<Instant>,
     pub command_execution_allowed: bool,
+    /// Whether the result is serialized as an MCP JSON-RPC response.
+    pub mcp_response: bool,
     pub lock_diagnostics: Option<&'a dyn LockDiagnostics>,
     pub cancel: Option<&'a tokio_util::sync::CancellationToken>,
 }
@@ -84,6 +86,7 @@ impl Default for EditServices<'_> {
             sessions: None,
             entered_at: None,
             command_execution_allowed: true,
+            mcp_response: false,
             lock_diagnostics: None,
             cancel: None,
         }

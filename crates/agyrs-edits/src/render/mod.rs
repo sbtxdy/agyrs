@@ -18,6 +18,7 @@ use agyrs_core::budget::{clamp_output_to_bytes, truncate_with_byte_notice};
 pub(crate) struct SuccessFormatParams<'a> {
     pub(crate) dry_run: bool,
     pub(crate) show_diff: bool,
+    pub(crate) mcp_response: bool,
     pub(crate) plans: &'a [PlannedWrite],
     pub(crate) header: &'a str,
     pub(crate) applied_full: &'a str,
@@ -134,7 +135,12 @@ pub(crate) fn format_success_without_verify(params: &SuccessFormatParams<'_>) ->
     };
     let rem_for_diff = budget_without_warnings.saturating_sub(chosen_applied.len());
     let fitted_diff = if rem_for_diff >= 120 {
-        build_plans_diff_section(params.plans, rem_for_diff)
+        build_plans_diff_section(
+            params.plans,
+            rem_for_diff,
+            params.mcp_response,
+            &chosen_applied,
+        )
     } else {
         String::new()
     };

@@ -1,10 +1,121 @@
 //! Phase 1 hunk planning, encoding preservation, indentation, anchored range, and lifecycle tests.
 
 use super::{TestDir, default_cfg};
-use crate::run_apply_edits;
+use crate::{EditServices, run_apply_edits, run_apply_edits_with_services};
 use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
 use serde_json::json;
 use std::fs;
+
+#[tokio::test]
+async fn whole_file_diff_uses_the_available_budget_before_previewing() {
+    let dir = TestDir::new("diff-whole");
+    let rows = (1..=100)
+        .map(|n| format!("row {n}\r\n"))
+        .collect::<String>();
+    fs::write(dir.path().join("old.txt"), &rows).unwrap();
+    let out = run_apply_edits(
+        json!({"dry_run":true, "show_diff":true, "edits":[
+            {"path":"old.txt", "delete":true},
+            {"path":"new.txt", "create":rows}
+        ]}),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("@@ -1,100 +0,0 @@"));
+    assert!(out.text.contains("@@ -0,0 +1,100 @@"));
+    for sign in ['-', '+'] {
+        let expected = (1..=100)
+            .map(|n| format!("\n{sign}row {n}"))
+            .collect::<String>();
+        assert!(out.text.contains(&expected), "{}", out.text);
+    }
+    assert!(!out.text.contains("omitted"));
+}
+
+#[tokio::test]
+async fn diff_preview_keeps_both_ends_and_small_files_within_the_wire_budget() {
+    let dir = TestDir::new("diff-preview");
+    let rows: Vec<_> = (1..=200)
+        .map(|n| format!("行 {n:03} \"{}\"", "\\".repeat(24)))
+        .collect();
+    let cfg = agyrs_core::ToolRuntimeConfig {
+        inline_max_bytes: 2048,
+        spill_enabled: false,
+        ..default_cfg()
+    };
+    let out = run_apply_edits_with_services(
+        json!({"dry_run":true, "show_diff":true, "edits":[
+            {"path":"big.txt", "create":rows.join("\n")},
+            {"path":"tiny.txt", "create":"complete\n"}
+        ]}),
+        dir.path(),
+        cfg,
+        None,
+        EditServices {
+            mcp_response: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    let wire =
+        agyrs_core::budget::clamp_tool_output_to_wire_bytes(out.clone(), cfg.inline_max_bytes);
+    assert_eq!(wire, out);
+    assert!(out.text.contains("\n+complete"), "{}", out.text);
+    let shown: Vec<_> = out
+        .text
+        .lines()
+        .filter_map(|line| line.strip_prefix('+'))
+        .filter(|row| row.starts_with("行 "))
+        .collect();
+    assert!(shown.len() >= 2 && shown.len() < rows.len(), "{}", out.text);
+    assert_eq!(shown.first(), Some(&rows[0].as_str()));
+    assert_eq!(shown.last(), Some(&rows[199].as_str()));
+    assert!(shown.iter().all(|row| rows.iter().any(|full| full == row)));
+    let shown_count = shown.len() + 1;
+    let notice = format!(
+        "[Diff preview: showing {shown_count} of 201 changed lines; {} omitted]",
+        201 - shown_count
+    );
+    assert!(out.text.find(&notice).unwrap() < out.text.find("--- ").unwrap());
+}
+
+#[tokio::test]
+async fn diff_preview_favors_complete_hunks_over_a_large_middle_change() {
+    let dir = TestDir::new("diff-hunks");
+    let gap = "unchanged\n".repeat(8);
+    fs::write(
+        dir.path().join("a.txt"),
+        format!("first\n{gap}middle\n{gap}last\n"),
+    )
+    .unwrap();
+    let out = run_apply_edits(
+        json!({"dry_run":true, "show_diff":true, "edits":[{"path":"a.txt", "hunks":[
+            {"target":"first", "replacement":"FIRST"},
+            {"target":"middle", "replacement":"middle-fragment\n".repeat(300)},
+            {"target":"last", "replacement":"LAST"}
+        ]}]}),
+        dir.path(),
+        agyrs_core::ToolRuntimeConfig::with_inline_max_bytes(1024),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert!(out.text.contains("Diff preview"), "{}", out.text);
+    assert!(
+        out.text.contains("-first\n+FIRST\n unchanged\n unchanged"),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text.contains(" unchanged\n unchanged\n-last\n+LAST"),
+        "{}",
+        out.text
+    );
+    assert!(!out.text.contains("middle-fragment"), "{}", out.text);
+    assert!(out.text.len() <= 1024);
+}
 
 #[tokio::test]
 async fn literal_replacement_never_interprets_dollar_sequences() {

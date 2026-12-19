@@ -40,6 +40,7 @@ pub(crate) struct InlineVerifyContext<'a> {
     pub(crate) verify_log: &'a mut Option<(VerifyResult, bool)>,
     pub(crate) max_verify_chars: usize,
     pub(crate) show_diff: bool,
+    pub(crate) mcp_response: bool,
     pub(crate) rollback_on_verify_fail: bool,
     pub(crate) commit_receipt: Option<CommitReceipt>,
     pub(crate) tx_id: Option<u64>,
@@ -205,7 +206,8 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
         );
         let rem_for_diff = content_budget.saturating_sub(applied_section.len());
         let fitted_diff = if ctx.show_diff && rem_for_diff >= 120 {
-            build_plans_diff_section(ctx.plans, rem_for_diff)
+            let base_text = format!("{notice}{applied_section}");
+            build_plans_diff_section(ctx.plans, rem_for_diff, ctx.mcp_response, &base_text)
         } else {
             String::new()
         };
@@ -511,7 +513,8 @@ fn render_forward_result(
     if ctx.show_diff {
         let rem_for_diff = max_bytes.saturating_sub(combined.len());
         if rem_for_diff >= 120 {
-            let fitted_diff = build_plans_diff_section(ctx.plans, rem_for_diff);
+            let fitted_diff =
+                build_plans_diff_section(ctx.plans, rem_for_diff, ctx.mcp_response, &combined);
             if !fitted_diff.is_empty() {
                 combined = format!(
                     "{applied_section}{fitted_diff}{verify_section}{warnings_section}{cleanup_section}"

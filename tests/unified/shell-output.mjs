@@ -614,6 +614,39 @@ test('only a fully rejected batch reports an MCP tool error across its receipt p
   }
 })
 
+test('timed-out exec stops the process but keeps its truncated output pageable', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), compact)
+  const raw = Array.from({ length: 2000 }, (_, i) => 'line ' + i + '\n').join('') + 'END-BEFORE-TIMEOUT\n'
+  writeFileSync(join(dir, 'slow.cjs'), 'process.stdout.write(' + JSON.stringify(raw) + ')\nsetTimeout(() => {}, 15000)')
+  const run = await shell(client, 'exec', {
+    cwd: dir, command: 'node slow.cjs', timeout_ms: 2000, foreground_wait_ms: 10000,
+    options: { max_output_bytes: 1024 },
+  })
+  assert.equal(run.timed_out, true)
+  assert.equal(run.killed_by, 'timeout')
+  assert.equal(run.still_running, false)
+  assert.ok(run.truncated && run.log_id)
+  assert.match(run.read_hint, /^log_read /)
+
+  let replay = run.stdout
+  let args = JSON.parse(run.read_hint.slice('log_read '.length))
+  let pages = 0
+  while (true) {
+    assert.equal(args.log_id, run.log_id)
+    assert.equal(args.offset_bytes, Buffer.byteLength(replay))
+    const page = await shell(client, 'log_read', args)
+    assert.ok(page.stdout)
+    replay += page.stdout
+    pages++
+    if (page.complete) break
+    assert.ok(replay.length < raw.length)
+    assert.equal(page.cursor.tool, 'log_read')
+    args = page.cursor.arguments
+  }
+  assert.ok(pages > 1)
+  assert.equal(replay, raw)
+})
+
 test('omitted source jump replays the original log at the advertised byte offset', options, async t => {
   const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), compact)
   const head = '// 跳读🍀\r\n'.repeat(400)

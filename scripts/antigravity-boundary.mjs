@@ -8,6 +8,8 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { isDeepStrictEqual, promisify } from 'node:util'
 
+export const HOST_SPILL_FOOTER = /\n\[full output spilled \([^)\n]+\): [^\n]+ \u2014 (?:read_slices by line range|read ranges with read_file)\]$/
+
 const tool = 'mcp_agyrs_agyrs_read_slices'
 const settings = {
   modelProvider: 'gemini', toolPermission: 'request-review',
@@ -59,6 +61,9 @@ function localPeer(key, calls) {
           throw new Error('Missing or failed tool reply for probe ' + next)
         }
         outputs.push(reply.response.output)
+        const previous = calls[next - 1]
+        const args = previous.resume?.(previous.args, reply.response.output)
+        if (args) calls.splice(next, 0, { ...previous, args })
       }
       const call = calls[next++]
       let part = { text: 'Done.' }
@@ -138,6 +143,7 @@ const samples = [
 // escaping and metadata so an agyrs spill cannot masquerade as agy's truncation threshold.
 export const antigravityBudget = 10200
 const probeEnv = { AGYRS_HOST_PROFILE: 'antigravity', AGYRS_MAX_INLINE_BYTES: '16384' }
+const controlEnv = { ...probeEnv, AGYRS_MAX_INLINE_BYTES: String(antigravityBudget) }
 
 function registerReader(home, binary, env) {
   const registration = {
@@ -237,7 +243,7 @@ export function controlResults(probe) {
 }
 
 function prepareControls(binary, { home, cwd }) {
-  registerReader(home, binary, { ...probeEnv, AGYRS_MAX_INLINE_BYTES: String(antigravityBudget) })
+  registerReader(home, binary, controlEnv)
   return samples.filter(s => s.bytes === antigravityBudget).flatMap(({ pattern }, index) => {
     const path = 'control-' + index + '.txt'
     const expected = 'BEGIN' + pattern.repeat(Math.ceil(12000 / Buffer.byteLength(pattern))) + 'END'
@@ -246,6 +252,64 @@ function prepareControls(binary, { home, cwd }) {
     const first = { name: tool, args, expected, kind: pattern === 'x' ? 'ascii' : 'unicode+escapes' }
     return [first, { name: tool, follow: output => continuation(first, output) }]
   })
+}
+
+// A mixed page can have its continuation between files. Validate it against the
+// rows that actually reached the peer before asking agy to replay the JSON.
+export function mixedContinuation(args, output, files) {
+  const sections = output.replace(HOST_SPILL_FOOTER, '').split('\n\n')
+  if (Buffer.byteLength(output) > antigravityBudget || sections.length !== args.slices.length) {
+    throw new Error('Missing, repeated or oversized mixed read section')
+  }
+  let resume
+  for (const [i, slice] of args.slices.entries()) {
+    const { path, start_line = 1, end_line } = slice
+    const source = files.get(path)
+    const rev = createHash('sha256').update(source.join('\n')).digest('hex').slice(0, 12)
+    const range = source.length ? ` L${start_line}-L${end_line}` : ''
+    const [header, ...rows] = sections[i].split('\n')
+    if (header !== `${path}${range} [rev:${rev}, ${source.length}L]`) {
+      throw new Error('Wrong file, range or revision in mixed read for ' + path)
+    }
+    const hint = rows.at(-1)?.match(/^(.*?)\[resume request: (\{.*\})\]$/)
+    if (hint) {
+      rows.pop()
+      const next = start_line + rows.length
+      if (hint[1] && hint[1] !== `[${path} truncated at L${next - 1}/${source.length}] `) {
+        throw new Error('Wrong mixed read truncation point for ' + path)
+      }
+      resume = JSON.parse(hint[2])
+      const required = { ...args, slices: [{ ...slice, start_line: next, expected_rev: rev }] }
+      if (path !== 'long.txt' || !rows.length || next > end_line || !isDeepStrictEqual(resume, required)) {
+        throw new Error('Unexpected mixed read continuation for ' + path)
+      }
+    }
+    const expected = source.slice(start_line - 1, end_line).map((row, j) => `${start_line + j}:${row}`)
+    if (!isDeepStrictEqual(rows, hint ? expected.slice(0, rows.length) : expected)) {
+      throw new Error('Mixed read lost, duplicated or changed rows in ' + path)
+    }
+  }
+  return resume
+}
+
+function prepareMixedRead(binary, { home, cwd }) {
+  registerReader(home, binary, controlEnv)
+  const slices = [
+    { path: 'empty.txt' },
+    { path: 'long.txt', start_line: 3, end_line: 205 },
+    { path: 'a.txt', start_line: 2, end_line: 4 },
+    { path: 'b.txt', start_line: 4, end_line: 8 },
+  ]
+  const files = new Map()
+  for (const { path, end_line } of slices) {
+    // Include a guard row on either side of each requested range.
+    const suffix = path === 'long.txt' ? '测🙂'.repeat(14) : ''
+    const rows = Array.from({ length: end_line ? end_line + 1 : 0 }, (_, i) => `${path}-${i + 1}${suffix}`)
+    writeFileSync(join(cwd, path), rows.join('\n'))
+    files.set(path, rows)
+  }
+  const args = { cwd, session_id: 'mixed-read', slices }
+  return [{ name: tool, args, resume: (request, output) => mixedContinuation(request, output, files) }]
 }
 
 async function sha256File(binary) {
@@ -259,12 +323,16 @@ export async function measureBoundary(agy, binary) {
   const sha256 = await sha256File(binary)
   const probe = await captureAntigravity(agy, context => prepareSamples(binary, context))
   const control = await captureAntigravity(agy, context => prepareControls(binary, context))
-  if (control.version !== probe.version || sha256 !== await sha256File(binary)) {
+  const mixed = await captureAntigravity(agy, context => prepareMixedRead(binary, context))
+  checkReplies(mixed)
+  if (mixed.calls.length < 2) throw new Error('Mixed read did not exercise a continuation')
+  if (control.version !== probe.version || mixed.version !== probe.version || sha256 !== await sha256File(binary)) {
     throw new Error('agy or agyrs changed during the probe')
   }
   return {
     host: 'agy ' + probe.version, model: 'loopback Gemini test peer', binary, sha256,
     probeInlineBytes: Number(probeEnv.AGYRS_MAX_INLINE_BYTES), unit: 'UTF-8 tool text bytes',
     samples: boundaryResults(probe), controlInlineBytes: antigravityBudget, controls: controlResults(control),
+    mixedRead: { files: mixed.calls[0].args.slices.length, pages: mixed.calls.length, recovered: true },
   }
 }

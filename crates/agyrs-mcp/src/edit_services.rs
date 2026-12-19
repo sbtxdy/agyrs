@@ -143,6 +143,7 @@ impl EditServices {
             checkpoint_roots: call.map_or(&[], |c| c.client_workspace_roots.as_slice()),
             sessions: call.and_then(|c| c.sessions.as_deref()),
             command_execution_allowed: self.command_execution_allowed,
+            mcp_response: call.is_some_and(|c| c.mcp_response),
             lock_diagnostics: self
                 .backend
                 .as_ref()
@@ -454,6 +455,17 @@ pub(crate) fn inject_session_id(args: &mut Value, session_id: Option<&str>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_bindings_keep_mcp_response_mode() {
+        let call = ToolCallOverrides {
+            mcp_response: true,
+            ..Default::default()
+        };
+        let services = EditServices::default();
+        let bindings = services.bindings(Instant::now(), &[], &[], Some(&call));
+        assert!(bindings.mcp_response);
+    }
 
     #[tokio::test]
     async fn request_apply_enforces_service_read_only_dirs() {

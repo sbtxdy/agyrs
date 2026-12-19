@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDeepStrictEqual, parseArgs } from 'node:util'
 import { buildRegistrationEnv } from './child-env.mjs'
-import { antigravityBudget, measureBoundary } from './antigravity-boundary.mjs'
+import { antigravityBudget, HOST_SPILL_FOOTER, measureBoundary } from './antigravity-boundary.mjs'
 
 const server = 'agyrs_agyrs'
 const script = fileURLToPath(import.meta.url)
@@ -39,8 +39,6 @@ function run(command, args, options) {
 // Read structured host events, never the model's paraphrase of the tool reply.
 // A resident host server also spills the unbudgeted output to private storage and appends one
 // footer naming that file; the one-shot `--no-ipc` CLI never does, so compare the reply without it.
-const HOST_SPILL_FOOTER = /\n\[full output spilled \([^)\n]+\): [^\n]+ \u2014 (?:read_slices by line range|read ranges with read_file)\]$/
-
 export function verifyHostEvents(events, workspace, expected, definitionsDir = defaultDefinitionsDir) {
   const last = events.at(-1)
   if (last?.event !== 'result' || last.result?.status !== 'SUCCESS' || last.result?.denied_actions?.length) {

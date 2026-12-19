@@ -594,7 +594,12 @@ pub(super) async fn run_transaction(
                 partial_text.len() + warnings_section.len() + cleanup_section.len(),
             );
             if rem_for_diff >= 140 {
-                let fitted_diff = build_plans_diff_section(&active_plans, rem_for_diff);
+                let fitted_diff = build_plans_diff_section(
+                    &active_plans,
+                    rem_for_diff,
+                    services.mcp_response,
+                    &partial_text,
+                );
                 if !fitted_diff.is_empty() {
                     partial_text.push_str(&fitted_diff);
                 }
@@ -707,6 +712,7 @@ pub(super) async fn run_transaction(
             verify_log: &mut progress.verify_log,
             max_verify_chars: batch.max_verify_chars,
             show_diff: batch.show_diff,
+            mcp_response: services.mcp_response,
             rollback_on_verify_fail: batch.rollback_on_verify_fail,
             commit_receipt,
             tx_id: tx.id(),
@@ -734,6 +740,7 @@ pub(super) async fn run_transaction(
     let out = format_success_without_verify(&SuccessFormatParams {
         dry_run: batch.dry_run,
         show_diff: batch.show_diff,
+        mcp_response: services.mcp_response,
         plans: &active_plans,
         header: &header,
         applied_full: &applied_full,
