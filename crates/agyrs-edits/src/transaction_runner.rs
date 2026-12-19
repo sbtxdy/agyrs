@@ -639,6 +639,7 @@ pub(super) async fn run_transaction(
                 .applied_indices
                 .extend_from_slice(&plan.request_indices);
         }
+        progress.applied_indices.sort_unstable();
     }
     let header = if batch.dry_run {
         format!(

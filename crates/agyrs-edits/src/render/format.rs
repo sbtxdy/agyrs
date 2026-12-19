@@ -522,12 +522,18 @@ pub(crate) fn add_partial_paths(
     if dry_run && !plans.is_empty() {
         data["write"] = "preview".into();
     }
+    let mut applied: Vec<&PlannedWrite> = plans
+        .iter()
+        .filter(|plan| !dry_run && !plan.is_no_op)
+        .collect();
+    applied.sort_by_key(|plan| plan.request_indices.first().copied().unwrap_or(usize::MAX));
     let mut applied_paths = Vec::new();
     let mut applied_indices = Vec::new();
-    for plan in plans.iter().filter(|plan| !dry_run && !plan.is_no_op) {
+    for plan in applied {
         applied_paths.push(&plan.rel_path);
         applied_indices.extend_from_slice(&plan.request_indices);
     }
+    applied_indices.sort_unstable();
 
     // Multiple diagnostics can describe one merged edit. A delete and a create
     // on the same path still have separate request indices.

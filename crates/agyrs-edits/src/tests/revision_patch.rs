@@ -491,6 +491,56 @@ async fn best_effort_preserves_distinct_indices_for_dual_same_path_and_merged_fa
 }
 
 #[tokio::test]
+async fn applied_edit_indices_stay_sorted_for_mixed_ops_and_noops() {
+    let dir = TestDir::new("sorted-applied-indices");
+    fs::write(dir.path().join("hunk.txt"), "one\n").unwrap();
+    fs::write(dir.path().join("del.txt"), "gone\n").unwrap();
+    fs::write(dir.path().join("noop.txt"), "same\n").unwrap();
+
+    // Mixed operation types (create -> hunk -> delete -> no-op) must report sorted indices.
+    let ok = run_apply_edits(
+        json!({"edits": [
+            {"path": "new.txt", "create": "hello\n"},
+            {"path": "hunk.txt", "target": "one", "replacement": "two"},
+            {"path": "del.txt", "delete": true},
+            {"path": "noop.txt", "target": "same", "replacement": "same"}
+        ]}),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(!ok.is_error, "{}", ok.text);
+    assert_eq!(
+        ok.structured_content.unwrap()["applied_edit_indices"],
+        json!([0, 1, 2])
+    );
+
+    // Partial best_effort with merged straddling hunks and mixed op kinds must also stay sorted.
+    fs::write(dir.path().join("multi.txt"), "alpha\nbeta\n").unwrap();
+    fs::write(dir.path().join("del2.txt"), "bye\n").unwrap();
+    let partial = run_apply_edits(
+        json!({"best_effort": true, "edits": [
+            {"path": "multi.txt", "target": "alpha", "replacement": "ALPHA"},
+            {"path": "new2.txt", "create": "ok\n"},
+            {"path": "multi.txt", "target": "beta", "replacement": "BETA"},
+            {"path": "del2.txt", "delete": true},
+            {"path": "missing.txt", "target": "nope", "replacement": "x"}
+        ]}),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(partial.is_error, "{}", partial.text);
+    let data = partial.structured_content.unwrap();
+    assert_eq!(data["applied_edit_indices"], json!([0, 1, 2, 3]));
+    assert_eq!(
+        data["applied_paths"],
+        json!(["multi.txt", "new2.txt", "del2.txt"])
+    );
+    assert_eq!(data["failed_edit_indices"], json!([4]));
+}
+
+#[tokio::test]
 async fn best_effort_compact_failure_list_preserves_distinct_subdirectories() {
     let dir = TestDir::new("compact-distinct-subdirs");
     let shared_prefix = "workspace-root/packages-group/";

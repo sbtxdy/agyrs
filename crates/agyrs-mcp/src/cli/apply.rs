@@ -493,7 +493,8 @@ async fn prepare_apply_cli(
 }
 
 fn collect_mutated_path_groups(
-    request: &ApplyEditsRequest,
+    edit_targets: &[(String, Option<String>)],
+    applied: Option<&[Value]>,
     base_cwd: &std::path::Path,
     writable_dirs: &[PathBuf],
 ) -> Vec<(PathBuf, Vec<PathBuf>)> {
@@ -524,10 +525,13 @@ fn collect_mutated_path_groups(
         }
     };
 
-    let raw_iter = request
-        .edits
+    let raw_iter = edit_targets
         .iter()
-        .flat_map(|edit| std::iter::once(edit.path.as_str()).chain(edit.rename_to.as_deref()));
+        .enumerate()
+        .filter(|(index, _)| applied.is_none_or(|indices| indices.iter().any(|i| i == index)))
+        .flat_map(|(_, (path, rename_to))| {
+            std::iter::once(path.as_str()).chain(rename_to.as_deref())
+        });
 
     for raw in raw_iter {
         let resolved = resolve_path(raw, &norm_base);
@@ -611,13 +615,13 @@ async fn run_apply_cli_with_services_and_ipc_dir(
     }
 
     let dry_run = prepared.request.dry_run;
-    let mutated_groups = if !prepared.no_ipc && !dry_run {
-        let mut notify_writable_dirs = prepared.writable_dirs.clone();
-        if let Some(raw) = env_writable_raw.as_deref() {
-            notify_writable_dirs
-                .extend(std::env::split_paths(raw).filter(|p| !p.as_os_str().is_empty()));
-        }
-        collect_mutated_path_groups(&prepared.request, &prepared.base_cwd, &notify_writable_dirs)
+    let edit_targets: Vec<(String, Option<String>)> = if !prepared.no_ipc && !dry_run {
+        prepared
+            .request
+            .edits
+            .iter()
+            .map(|edit| (edit.path.clone(), edit.rename_to.clone()))
+            .collect()
     } else {
         Vec::new()
     };
@@ -637,7 +641,22 @@ async fn run_apply_cli_with_services_and_ipc_dir(
         .as_ref()
         .and_then(|v| v["effects"].as_str());
     let may_have_mutated_disk = !dry_run && effects != Some("none");
-    if may_have_mutated_disk {
+    if may_have_mutated_disk && !edit_targets.is_empty() {
+        let applied = out
+            .structured_content
+            .as_ref()
+            .and_then(|v| v["applied_edit_indices"].as_array());
+        let mut notify_writable_dirs = prepared.writable_dirs.clone();
+        if let Some(raw) = env_writable_raw.as_deref() {
+            notify_writable_dirs
+                .extend(std::env::split_paths(raw).filter(|p| !p.as_os_str().is_empty()));
+        }
+        let mutated_groups = collect_mutated_path_groups(
+            &edit_targets,
+            applied.map(Vec::as_slice),
+            &prepared.base_cwd,
+            &notify_writable_dirs,
+        );
         for (target_cwd, paths) in mutated_groups {
             if let Some(dir) = ipc_runtime_dir {
                 crate::ipc::client::notify_external_writes_in_dir(&target_cwd, &paths, Some(dir))
@@ -1100,10 +1119,13 @@ mod tests {
                 .is_none()
         );
 
-        // 4. best_effort partial apply (a.txt succeeds, c.txt fails Phase 1) still notifies cache.
+        // 4. best_effort partial apply (a.txt succeeds, c.txt fails Phase 1) invalidates only applied files.
         let fp_a_v2 = FileFingerprint::from_path(&canon_a).expect("stat a v2");
+        let fp_c_v2 = FileFingerprint::from_path(&canon_c).expect("stat c v2");
         ast_cache.put_outline_canonical(&canon_a, fp_a_v2, Arc::from("alpha_v2\n"), Arc::from([]));
+        ast_cache.put_outline_canonical(&canon_c, fp_c_v2, Arc::from("beta\n"), Arc::from([]));
         assert!(ast_cache.get_outline_canonical(&canon_a, fp_a_v2).is_some());
+        assert!(ast_cache.get_outline_canonical(&canon_c, fp_c_v2).is_some());
         let partial_res = run_apply_cli_with_services_and_ipc_dir(
             &vec_s(&["--cwd", &cwd_str, "--read-only-dir", &ro_str]),
             Some(
@@ -1135,6 +1157,37 @@ mod tests {
         assert!(
             ast_cache.get_outline_canonical(&canon_a, fp_a_v2).is_none(),
             "partial best_effort apply must still invalidate modified file cache"
+        );
+        assert!(
+            ast_cache.get_outline_canonical(&canon_c, fp_c_v2).is_some(),
+            "partial best_effort apply must not invalidate failed file cache"
+        );
+
+        // 5. Full apply with a no-op edit invalidates only the actually changed file.
+        let fp_a_v3 = FileFingerprint::from_path(&canon_a).expect("stat a v3");
+        ast_cache.put_outline_canonical(&canon_a, fp_a_v3, Arc::from("alpha_v3\n"), Arc::from([]));
+        let noop_res = run_apply_cli_with_services_and_ipc_dir(
+            &vec_s(&["--cwd", &cwd_str, "--read-only-dir", &ro_str]),
+            Some(
+                r#"{"edits":[
+                    {"path":"a.txt","hunks":[{"target":"alpha_v3","replacement":"alpha_v4"}]},
+                    {"path":"c.txt","hunks":[{"target":"beta","replacement":"beta"}]}
+                ]}"#,
+            ),
+            &services,
+            Some(&ipc_dir),
+            true,
+        )
+        .await
+        .expect("noop outcome");
+        assert_eq!(noop_res.exit_code, 0, "stderr: {}", noop_res.stderr);
+        assert!(
+            ast_cache.get_outline_canonical(&canon_a, fp_a_v3).is_none(),
+            "modified file cache must be invalidated"
+        );
+        assert!(
+            ast_cache.get_outline_canonical(&canon_c, fp_c_v2).is_some(),
+            "no-op file cache must not be invalidated"
         );
 
         handle.shutdown().await;
