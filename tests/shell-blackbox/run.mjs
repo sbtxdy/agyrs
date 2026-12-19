@@ -1037,6 +1037,58 @@ test('Native argv launches local batch files and rejects unrepresentable argumen
   }
 })
 
+test('MSYS2 argv survives direct Bash commands and literal programs without changing native CRT quoting', async () => {
+  const session = await openClient({ AGYRS_SHELL_DIRECT_SPAWN: '1', MSYS: 'glob' })
+  try {
+    const location = await session.call('exec', { cwd: repoRoot, command: 'cygpath -w /usr/bin' })
+    assert.equal(location.json.exit_code, 0, location.text)
+    const bin = location.json.stdout.trimEnd()
+    const run = async (request, expected) => {
+      const result = await session.call('exec', { cwd: repoRoot, ...request })
+      assert.equal(result.json.exit_code, 0, result.text)
+      assert.equal(result.json.stdout, expected)
+    }
+    for (const [name, script, stdin, expected] of [
+      ['awk', 'BEGIN { print "left\\\\right" }', undefined, 'left\\right\n'],
+      ['sed', 's/\\\\/ slash /g', 'left\\right\n', 'left slash right\n'],
+    ]) {
+      await run({ command: name + " '" + script + "'", stdin }, expected)
+      await run({ program: join(bin, name + '.exe'), args: [script], stdin }, expected)
+    }
+    const program = join(bin, 'printf.exe')
+    const values = ['', 'a \\\\ b', 'C:\\a b\\', 'a\\"b', '~', '@Cargo.toml', '*.rs', '中文💡']
+    values.push("a'b")
+    await run({ program, args: ['<%s>', ...values] }, values.map(v => '<' + v + '>').join(''))
+    const options = { max_output_bytes: 20_000 }
+    for (const value of ['x'.repeat(9003), '💡'.repeat(3999) + ' x']) {
+      await run({ program, args: ['%s', value], options }, value)
+    }
+    for (const value of ['x'.repeat(8186) + ' ', '💡'.repeat(4000) + ' ']) {
+      const result = await session.call('exec', { cwd: repoRoot, program, args: ['%s', value] })
+      assert.equal(result.json.error_code, 'SPAWN_FAILED', result.text)
+      assert.match(result.json.hint, /MSYS2.*8000.*UTF-16.*stdin/)
+    }
+    const script = 'process.stdout.write(JSON.stringify(process.argv.slice(1)))'
+    await run({ program: process.execPath, args: ['-e', script, '--', ...values] }, JSON.stringify(values))
+    const noGlob = await openClient({ AGYRS_SHELL_DIRECT_SPAWN: '1', MSYS: 'glob NOGLOB:1' })
+    try {
+      const result = await noGlob.call('exec', { cwd: repoRoot, program, args: ['<%s>', ...values] })
+      assert.equal(result.json.stdout, values.map(v => '<' + v + '>').join(''), result.text)
+      const longValue = 'word '.repeat(1801)
+      const longResult = await noGlob.call('exec', { cwd: repoRoot, program, args: ['%s', longValue], options })
+      assert.equal(longResult.json.stdout, longValue, longResult.text)
+      const shellCommand = String.raw`awk 'BEGIN { print "left\\right" }' | cat`
+      const shellResult = await noGlob.call('exec', { cwd: repoRoot, command: shellCommand })
+      assert.equal(shellResult.json.exit_code, 0, shellResult.text)
+      assert.equal(shellResult.json.stdout, String.raw`left\right` + '\n', shellResult.text)
+    } finally {
+      await noGlob.close()
+    }
+  } finally {
+    await session.close()
+  }
+})
+
 test('Native argv and DAG inputs traverse the CLI and MCP boundaries', async () => {
   const values = ['', 'with spaces', '中文💡', 'quote"foo', 'trailing slash \\', '&|<>%*']
   const args = ['-e', 'process.stdout.write(JSON.stringify(process.argv.slice(1)))', '--', ...values]

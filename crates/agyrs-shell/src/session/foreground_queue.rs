@@ -11,7 +11,7 @@ use crate::session::semaphore::{AcquireError, FifoPermit};
 use crate::session::service::ExecutionService;
 use crate::session::validate::ExecuteRequest;
 use crate::shared::error_code::ErrorCode;
-use crate::shared::limits::{MAX_CONCURRENCY, QUEUE_FLOOR_MS};
+use crate::shared::limits::{HEARTBEAT_MS, MAX_CONCURRENCY, QUEUE_FLOOR_MS};
 use crate::shared::tools::ReachableExits;
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -65,11 +65,25 @@ impl ExecutionService {
             call_deadline
         };
 
-        let permit = match self
-            .semaphore
-            .acquire(acquire_deadline, cancel.clone(), self.shutdown.clone())
-            .await
-        {
+        let acquire =
+            self.semaphore
+                .acquire(acquire_deadline, cancel.clone(), self.shutdown.clone());
+        let acquired = if let Some(hb) = heartbeat {
+            // Recreating the acquire future on a tick would lose this request's FIFO position.
+            tokio::pin!(acquire);
+            loop {
+                tokio::select! {
+                    biased;
+                    result = &mut acquire => break result,
+                    () = tokio::time::sleep(Duration::from_millis(HEARTBEAT_MS)) => {
+                        hb.beat("queued", None);
+                    }
+                }
+            }
+        } else {
+            acquire.await
+        };
+        let permit = match acquired {
             Ok(p) => p,
             Err(AcquireError::Closed) => {
                 let queued_ms = elapsed_ms_since(gate_enter);
@@ -295,6 +309,64 @@ mod tests {
             call_start: Instant::now(),
             batch_deadline: None,
         }
+    }
+
+    #[tokio::test]
+    async fn queued_heartbeat_preserves_fifo_position() {
+        use parking_lot::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct ReleaseOnHeartbeat {
+            beats: AtomicUsize,
+            held: Mutex<Option<FifoPermit>>,
+        }
+
+        impl Heartbeat for ReleaseOnHeartbeat {
+            fn beat(&self, phase: &str, _: Option<&str>) {
+                assert_eq!(phase, "queued");
+                // Release the only slot on the first periodic beat after the initial report.
+                if self.beats.fetch_add(1, Ordering::Relaxed) == 1 {
+                    self.held.lock().take();
+                }
+            }
+
+            fn finish(&self, _: &str, _: Option<&str>) {
+                panic!("queued beats must respect the progress throttle");
+            }
+        }
+
+        let svc = test_service(1);
+        let cancel = CancellationToken::new();
+        let req = ExecuteRequest::default();
+        let mut admitted = test_admitted(std::env::temp_dir(), true);
+        admitted.foreground_budget_ms = 3 * HEARTBEAT_MS;
+        let deadline = admitted.call_start + Duration::from_millis(admitted.foreground_budget_ms);
+        let gate = svc.semaphore();
+        let held = gate
+            .acquire(deadline, cancel.clone(), svc.shutdown_token())
+            .await
+            .unwrap();
+        let hb = ReleaseOnHeartbeat {
+            beats: AtomicUsize::new(0),
+            held: Mutex::new(Some(held)),
+        };
+        let first = svc.acquire_foreground_slot(
+            &req,
+            &admitted,
+            &cancel,
+            Some(&hb),
+            false,
+            ReachableExits::all_mcp(),
+        );
+        let second = gate.acquire(deadline, cancel.clone(), svc.shutdown_token());
+        tokio::select! {
+            biased;
+            result = first => assert!(result.unwrap().waited_in_queue),
+            _ = second => panic!("a heartbeat lost the first request's queue position"),
+        }
+        assert_eq!(hb.beats.load(Ordering::Relaxed), 2);
+        assert_eq!(gate.active(), 0);
+        svc.close().await;
     }
 
     #[tokio::test]

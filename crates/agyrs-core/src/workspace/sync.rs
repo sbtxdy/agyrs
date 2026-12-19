@@ -2,6 +2,7 @@
 
 mod revalidate;
 
+pub(super) use revalidate::ExternalRules;
 pub use revalidate::SyncedCatalog;
 
 use super::FileChangeStamp;
@@ -321,7 +322,15 @@ impl RepoHandle {
             explicit_cache_dir,
         } = opts;
         self.full_sync_count.fetch_add(1, Ordering::Relaxed);
-        let in_git_repo = find_git_root(&self.root).is_some();
+        let git_root = find_git_root(&self.root);
+        let in_git_repo = git_root.is_some();
+        // Sample before the walk reads rules. A concurrent edit must invalidate
+        // the next lookup even if it lands before we publish this catalog.
+        let external_rules = if watcher_active {
+            ExternalRules::capture(&self.root, git_root)
+        } else {
+            None
+        };
         let overrides = Arc::new(crate::ignore_rules::RootIgnore::directory_overrides(
             &self.root,
         ));
@@ -732,6 +741,7 @@ impl RepoHandle {
             state.files = new_files;
             state.dirs = walked.dirs;
             state.walked_directories = walked_directories;
+            state.external_rules = external_rules;
             state.folded_dirs = folded_dirs;
             if !can_keep_lookups {
                 // `walk_workspace_catalog` already sorted `files` and `dirs` in DFS order.

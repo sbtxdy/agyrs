@@ -32,6 +32,60 @@ fn directories_unchanged(dirs: &[(PathBuf, i128)]) -> bool {
         .all(|(path, time)| directory_mtime(path) == Some(*time))
 }
 
+fn record_rule(files: &mut Vec<(PathBuf, FileChangeStamp)>, path: PathBuf) -> Option<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    // An attribute-only probe can succeed while an exclusive handle keeps the
+    // walker from reading the rules. Releasing that handle leaves no new stamp.
+    let file = match std::fs::File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(&path)
+    {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Some(()),
+        Ok(file) if file.metadata().ok()?.is_file() => file,
+        _ => return None,
+    };
+    let stamp = FileChangeStamp::capture(&file);
+    if stamp == FileChangeStamp::default() {
+        return None;
+    }
+    files.push((path, stamp));
+    Some(())
+}
+
+/// The watcher covers the repository subtree only. Probe every candidate name
+/// outside it, even if no rule file existed during the last walk.
+#[derive(PartialEq)]
+pub(in crate::workspace) struct ExternalRules {
+    git_root: Option<PathBuf>,
+    files: Vec<(PathBuf, FileChangeStamp)>,
+}
+
+impl ExternalRules {
+    pub(in crate::workspace) fn capture(root: &Path, git_root: Option<PathBuf>) -> Option<Self> {
+        let mut files = Vec::new();
+        if let Some(git) = git_root.as_deref() {
+            for dir in root.ancestors().skip(1) {
+                // Only Git's own rules stop at the repository boundary.
+                for name in STANDARD_IGNORE_FILENAMES {
+                    if *name != ".gitignore" || dir.starts_with(git) {
+                        record_rule(&mut files, dir.join(name))?;
+                    }
+                }
+            }
+            // A pinned subtree or linked worktree can use an external exclude file.
+            let entry = git.join(".git");
+            if git != root || !entry.is_dir() {
+                let git_dirs = resolve_git_dirs_from_entry(&entry)?;
+                record_rule(&mut files, git_dirs.common_dir.join("info/exclude"))?;
+            }
+        }
+        Some(Self { git_root, files })
+    }
+}
+
 // Hidden rules influence membership without appearing in the indexed files.
 // An in-place edit need not change the parent directory clock.
 fn ignore_versions(
@@ -60,27 +114,14 @@ fn ignore_versions(
         .into_par_iter()
         .map(|dir| {
             let mut files = Vec::new();
-            let mut record = |path: PathBuf| {
-                match path.symlink_metadata() {
-                    Err(err) if err.kind() == ErrorKind::NotFound => return Some(()),
-                    Ok(meta) if meta.is_file() => {}
-                    _ => return None,
-                }
-                let (_, stamp) = FileChangeStamp::probe_regular_file(&path)?;
-                if stamp == FileChangeStamp::default() {
-                    return None;
-                }
-                files.push((path, stamp));
-                Some(())
-            };
             for name in STANDARD_IGNORE_FILENAMES {
-                record(dir.join(name))?;
+                record_rule(&mut files, dir.join(name))?;
             }
             let entry = dir.join(".git");
             let has_git = git && entry.try_exists().ok()?;
             if has_git {
                 let git_dirs = resolve_git_dirs_from_entry(&entry)?;
-                record(git_dirs.common_dir.join("info/exclude"))?;
+                record_rule(&mut files, git_dirs.common_dir.join("info/exclude"))?;
             }
             // An exclude file can appear inside an existing .git directory.
             Some((has_git || !files.is_empty()).then(|| DirectoryRules {

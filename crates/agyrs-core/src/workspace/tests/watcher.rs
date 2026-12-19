@@ -197,6 +197,108 @@ fn watcher_inserts_single_leaf_in_dfs_and_lex_order_with_correct_postings() {
 }
 
 #[test]
+fn watcher_rechecks_ancestor_rules_before_reusing_the_catalog() {
+    let parent = make_local_test_dir("external-ignores");
+    let root = parent.join("repo");
+    fs::create_dir(&root).unwrap();
+    fixture_git(&root, &["init", "-q"]);
+    fs::write(root.join("a.rs"), "fn alpha() {}").unwrap();
+    fs::write(root.join("b.rs"), "fn bravo() {}").unwrap();
+    let repo = watched_repo(&root, true);
+    let check = |alpha: bool, bravo: bool| {
+        let cold = watched_repo(&root, true);
+        let state = repo.read_state();
+        assert_eq!(state.path_to_idx, cold.read_state().path_to_idx);
+        for (path, symbol, present) in [("a.rs", "alpha", alpha), ("b.rs", "bravo", bravo)] {
+            assert_eq!(state.path_to_idx.contains_key(path), present, "{path}");
+            let ids = state.path_to_idx.get(path).map(|&i| state.files[i].id);
+            assert_eq!(
+                state.trigrams.as_ref().unwrap().query_literal(symbol, true),
+                TrigramQueryResult::Candidates(ids.into_iter().collect())
+            );
+        }
+        drop(state);
+        let count = repo.full_sync_count();
+        repo.sync_if_needed(true);
+        assert_eq!(repo.full_sync_count(), count);
+    };
+    check(true, true);
+    for name in [".ignore", ".antigravityignore"] {
+        let rule = parent.join(name);
+        fs::write(&rule, "a.rs\n").unwrap();
+        repo.sync_if_needed(false);
+        check(false, true);
+
+        let mtime = fs::metadata(&rule).unwrap().modified().unwrap();
+        fs::write(&rule, "b.rs\n").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&rule)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        deliver(&repo, EventKind::Modify(ModifyKind::Any), "b.rs");
+        repo.sync_if_needed(true);
+        check(true, false);
+
+        fs::remove_file(rule).unwrap();
+        repo.sync_if_needed(true);
+        check(true, true);
+    }
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn watcher_recovers_after_an_exclusive_lock_on_an_ancestor_rule() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let parent = make_local_test_dir("locked-ignore");
+    let root = parent.join("repo");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join("leaf.rs"), "fn leaf() {}").unwrap();
+    let rule = parent.join(".ignore");
+    fs::write(&rule, "leaf.rs\n").unwrap();
+    let lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(rule)
+        .unwrap();
+    let repo = watched_repo(&root, true);
+    assert!(repo.read_state().path_to_idx.contains_key("leaf.rs"));
+    drop(lock);
+    repo.sync_if_needed(false);
+    assert!(!repo.read_state().path_to_idx.contains_key("leaf.rs"));
+    repo.sync_if_needed(true);
+    assert_eq!(repo.full_sync_count(), 2);
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
+fn watcher_checks_git_rules_outside_a_pinned_subtree() {
+    let parent = make_local_test_dir("external-git-rules");
+    let root = parent.join("subtree");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir_all(parent.join(".git/info")).unwrap();
+    fs::write(root.join("leaf.rs"), "fn leaf() {}").unwrap();
+    let repo = watched_repo(&root, false);
+    for name in [".gitignore", ".git/info/exclude"] {
+        let path = parent.join(name);
+        let before = repo.full_sync_count();
+        fs::write(&path, "leaf.rs\n").unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| repo.sync_if_needed(false));
+            scope.spawn(|| repo.sync_if_needed(true));
+        });
+        assert_eq!(repo.full_sync_count(), before + 1);
+        assert!(!repo.read_state().path_to_idx.contains_key("leaf.rs"));
+        fs::remove_file(path).unwrap();
+        repo.sync_if_needed(false);
+        assert!(repo.read_state().path_to_idx.contains_key("leaf.rs"));
+    }
+    fs::remove_dir_all(parent).unwrap();
+}
+
+#[test]
 fn watcher_single_leaf_honors_nested_ignore_rules_and_scoped_content() {
     let root = make_local_test_dir("insert-scope");
     fs::create_dir(root.join("src")).unwrap();

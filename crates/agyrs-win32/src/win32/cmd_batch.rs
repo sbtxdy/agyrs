@@ -18,9 +18,13 @@ const QUOTE_TRIGGERS: &[char] = &[
     ' ', '\t', '"', '\r', '\n', '\x0B', '\x0C', '\'', '@', '*', '?', '[', '{',
 ];
 
-/// Quotes a single Win32 argv element preserving exact literal text across both MSVC CRT and MSYS2 `build_argv`.
+pub(super) fn needs_win32_quotes(value: &str) -> bool {
+    value.is_empty() || value.chars().any(|c| QUOTE_TRIGGERS.contains(&c))
+}
+
+/// Quote a single Win32 argument using MSVC CRT backslash rules.
 pub(super) fn quote_win32_arg(value: &str) -> String {
-    if !value.is_empty() && !value.chars().any(|c| QUOTE_TRIGGERS.contains(&c)) {
+    if !needs_win32_quotes(value) {
         return value.to_string();
     }
     let mut result = String::with_capacity(value.len() + 2);

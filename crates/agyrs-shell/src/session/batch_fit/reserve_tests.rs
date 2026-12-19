@@ -36,17 +36,81 @@ fn render(mut rows: Vec<Value>, requested: &[usize], budget: usize) -> Value {
         success_log_summary,
         results: rows,
     };
-    fit(&mut batch, &commands, budget);
-    let (value, wire) = present_to_json_string(
-        serialize_outcome(&batch),
-        PresentOptions::compact_screen(false),
+    let registry = crate::jobs::JobRegistry::with_limits(crate::jobs::RegistryLimits {
+        audit_target: crate::jobs::AuditTarget::Disabled,
+        ..Default::default()
+    });
+    let result = super::super::fit_batch_to_compact_screen(
+        &mut batch,
+        &[],
+        &registry,
+        false,
+        budget,
+        &commands,
     );
+    let (value, wire) = present_to_json_string(result, PresentOptions::compact_screen(false));
     assert!(
         wire.len() <= budget,
         "compact batch used {} > {budget} bytes",
         wire.len()
     );
     value
+}
+
+#[test]
+fn mixed_batch_keeps_short_successes_under_failure_pressure() {
+    use crate::shared::limits::DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES;
+    use agyrs_core::limits::CODEX_INLINE_MAX_BYTES;
+
+    let revision = format!("{}\n", "a".repeat(40));
+    for budget in [
+        COMPACT_SCREEN_BYTES,
+        DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES,
+        CODEX_INLINE_MAX_BYTES,
+    ] {
+        let rows = vec![
+            json!({"exit_code":7, "stderr":"x".repeat(budget), "stderr_tail":"error: final failure\n"}),
+            json!({"exit_code":0, "stdout":revision, "read_hint":"log_read ".repeat(20)}),
+            json!({"exit_code":0, "stdout":"s".repeat(budget)}),
+            json!({"exit_code":0, "stdout":revision}),
+        ];
+        for requested in [&[][..], &[0, 0, 0, 1]] {
+            let result = render(rows.clone(), requested, budget);
+            let items = &result["results"];
+            assert_eq!(items[0]["stderr_tail"], "error: final failure\n");
+            assert_eq!(items[1]["stdout"], revision);
+            assert_eq!(items[3]["stdout"], revision);
+            assert!(items[3].get("truncated").is_none());
+            assert!(items[1].get("truncated").is_none());
+            assert_eq!(items[2]["stdout"].as_str().unwrap().len(), 128);
+            assert_eq!(items[2]["truncated"], true);
+            for item in items.as_array().unwrap() {
+                assert!(item["log_id"].is_string());
+                assert!(item.get(SHORTFALL).is_none());
+            }
+        }
+    }
+}
+
+#[test]
+fn success_previews_share_at_most_a_quarter_of_the_body_before_failures() {
+    let mut rows = vec![json!({"exit_code":1, "stderr":"failure\n".repeat(1200)})];
+    rows.extend(vec![
+        json!({"exit_code":0, "stdout":"p".repeat(3000)});
+        MAX_BATCH_COMMANDS - 2
+    ]);
+    let short = "分支\"\\".repeat(12);
+    rows.push(json!({"exit_code":0, "stdout":short}));
+    let result = render(rows, &[], COMPACT_SCREEN_BYTES);
+    let items = result["results"].as_array().unwrap();
+    assert_eq!(items.last().unwrap()["stdout"], short);
+    let passed_bytes: usize = items[1..]
+        .iter()
+        .map(|row| json_content_len(row["stdout"].as_str().unwrap_or_default()))
+        .sum();
+    let failed_bytes = json_content_len(items[0]["stderr"].as_str().unwrap())
+        + json_content_len(items[0]["stderr_tail"].as_str().unwrap());
+    assert!(passed_bytes > 0 && 3 * passed_bytes <= failed_bytes);
 }
 
 #[test]

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { buildIsolatedEnv } from '../sandbox-env.mjs'
@@ -162,6 +162,44 @@ test('watchers and a restarted scoped reader reject stale content after a same-s
   assert.ok(refreshed.includes(updated), refreshed)
   assert.ok(readOperations([restarted])[0] - start < files, 'unchanged files must still reuse the snapshot')
   assert.doesNotMatch(await search(restarted), /module_0\.rs/)
+})
+
+test('a warm watched search rechecks ancestor ignore rule changes', options, async t => {
+  const { cwd, open, close } = fixture(t)
+  const client = await open('ancestor-rule', '0', 'ancestor-rule', { AGYRS_NATIVE_WATCH: '1' })
+  const shadow = join(cwd, 'shadow.rs')
+  writeFileSync(shadow, 'fn warm_rule_marker_17() {}\n')
+  const queries = [
+    { type: 'text', pattern: 'warm_rule_marker_17', file_type: 'rs' },
+    { type: 'glob', pattern: 'shadow.rs' },
+  ]
+  const assertSearch = async present => {
+    const response = await call(client, 'batch_search', { cwd, queries })
+    const output = text(response)
+    assert.ok(!response.isError, output)
+    assert.equal((output.match(/^shadow\.rs$/gm) || []).length, present ? 2 : 0, output)
+  }
+
+  await assertSearch(true)
+  for (const name of ['.ignore', '.antigravityignore']) {
+    const rule = join(dirname(cwd), name)
+    writeFileSync(rule, 'shadow.rs\n')
+    await assertSearch(false)
+
+    utimesSync(rule, modified, modified)
+    const original = statSync(rule)
+    writeFileSync(rule, 'absent.rs\n')
+    utimesSync(rule, modified, modified)
+    assert.equal(statSync(rule).size, original.size)
+    assert.equal(statSync(rule).mtimeMs, original.mtimeMs)
+    await assertSearch(true)
+
+    writeFileSync(rule, 'shadow.rs\n')
+    await assertSearch(false)
+    rmSync(rule)
+    await assertSearch(true)
+  }
+  await close(client)
 })
 
 async function sharedFixture(t) {

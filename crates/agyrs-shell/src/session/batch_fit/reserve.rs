@@ -2,7 +2,9 @@
 //! preview so a reservation can never re-expand a digest, a filter or a DAG input.
 
 use super::{INLINE_STREAM_KEYS, has_failure_signal, serialize_outcome, shrink_skeleton_to_budget};
+use crate::jobs::JobRegistry;
 use crate::session::batch::BatchCommandItem;
+use crate::session::foreground_result::DeferredScreenLog;
 use crate::session::outcomes::BatchOutcome;
 use crate::shared::present::{apply_preview_overlap, compact_wire_len};
 use crate::shared::preview::json_content_len;
@@ -10,6 +12,7 @@ use agyrs_core::budget::{compute_water_fill_budgets, json_char_escaped_len};
 use serde_json::{Map, Value, json};
 
 const FAILURE_CONTEXT_BYTES: usize = 256;
+const SUCCESS_PREVIEW_BYTES: usize = 128;
 const SHORTFALL: &str = "reserve_shortfall_bytes";
 
 struct Field {
@@ -23,6 +26,7 @@ struct Preview {
     total: usize,
     requested: usize,
     failed: bool,
+    passed: bool,
     truncated: bool,
     read_hint: Option<Value>,
     omitted: Option<Value>,
@@ -31,6 +35,7 @@ struct Preview {
 impl Preview {
     /// Keep metadata and recovery handles in the response while allocating previews.
     fn take(item: &mut Value, requested: usize, failed: bool) -> Self {
+        let passed = !failed && item["exit_code"] == 0;
         let prefer_stdout = !failed
             || (has_failure_signal(item, ["stdout_tail", "stdout"])
                 && !has_failure_signal(item, ["stderr_tail", "stderr"]));
@@ -68,20 +73,48 @@ impl Preview {
             total,
             requested,
             failed,
+            passed,
             truncated,
             read_hint: obj.remove("read_hint"),
             omitted: obj.remove("omitted"),
         }
     }
 
-    /// Include the JSON key, separators and quotes, plus at most five spare
-    /// bytes per field for an indivisible JSON-escaped character.
+    fn field_cost(&self, bytes: usize) -> usize {
+        let overhead: usize = self.fields.iter().map(|field| field.key.len() + 6).sum();
+        overhead + self.total.min(bytes)
+    }
+
+    /// Allow five extra bytes per field for an indivisible JSON-escaped character.
     fn cost(&self, target: usize) -> usize {
         if target == 0 {
             return 0;
         }
-        let overhead: usize = self.fields.iter().map(|field| field.key.len() + 6).sum();
-        overhead + self.total.min(target + 5 * self.fields.len())
+        self.field_cost(target + 5 * self.fields.len())
+    }
+
+    fn success_floor(&self) -> usize {
+        if self.passed {
+            self.field_cost(SUCCESS_PREVIEW_BYTES)
+        } else {
+            0
+        }
+    }
+
+    fn short_success_floor(&self) -> usize {
+        if self.total <= SUCCESS_PREVIEW_BYTES && !self.truncated {
+            self.success_floor()
+        } else {
+            0
+        }
+    }
+
+    fn failure_context(&self) -> usize {
+        if self.failed {
+            self.cost(FAILURE_CONTEXT_BYTES)
+        } else {
+            0
+        }
     }
 
     fn restore(&mut self, obj: &mut Map<String, Value>, share: usize) {
@@ -137,6 +170,7 @@ impl Preview {
         if visible < self.total {
             // The original byte offset refers to an earlier, longer preview.
             self.read_hint = None;
+            self.omitted = None;
         } else if !self.truncated {
             obj.remove("truncated");
         }
@@ -172,10 +206,53 @@ fn clip(text: &str, mut cap: usize, tail: bool) -> &str {
     }
 }
 
-pub(super) fn fit(outcome: &mut BatchOutcome, commands: &[BatchCommandItem], budget: usize) {
+fn allocate_previews(previews: &[Preview], body_budget: usize) -> Vec<usize> {
+    let mut remaining = body_budget;
+    let mut shares = vec![0; previews.len()];
+    // Water-fill each tier, counting only the additional bytes it needs.
+    let mut allocate = |cost: fn(&Preview) -> usize, cap: usize| {
+        let before = remaining;
+        let demands: Vec<_> = previews
+            .iter()
+            .zip(&shares)
+            .map(|(row, &share)| cost(row).saturating_sub(share))
+            .collect();
+        for (share, extra) in shares
+            .iter_mut()
+            .zip(compute_water_fill_budgets(&demands, remaining.min(cap)))
+        {
+            *share += extra;
+            remaining -= extra;
+        }
+        before - remaining
+    };
+    allocate(Preview::failure_context, body_budget);
+    allocate(|p| p.cost(p.requested), body_budget);
+    if previews.iter().any(|p| p.failed) {
+        // Keep small results whole before sampling long successes. Both tiers
+        // share one quarter of the body budget, including JSON field overhead.
+        let cap = body_budget / 4;
+        let used = allocate(Preview::short_success_floor, cap);
+        allocate(Preview::success_floor, cap - used);
+    }
+    allocate(|p| if p.failed { p.cost(p.total) } else { 0 }, body_budget);
+    allocate(|p| p.cost(p.total), body_budget);
+    shares
+}
+
+pub(super) fn fit(
+    outcome: &mut BatchOutcome,
+    commands: &[BatchCommandItem],
+    budget: usize,
+    deferred_entries: &[(usize, DeferredScreenLog)],
+    registry: &JobRegistry,
+) {
     let mut previews = Vec::with_capacity(outcome.results.len());
     for (idx, item) in outcome.results.iter_mut().enumerate() {
-        let requested = commands[idx].reserve_output_bytes.unwrap_or(0);
+        let requested = commands
+            .get(idx)
+            .and_then(|cmd| cmd.reserve_output_bytes)
+            .unwrap_or(0);
         let failed = outcome
             .failure_summary
             .iter()
@@ -187,12 +264,9 @@ pub(super) fn fit(outcome: &mut BatchOutcome, commands: &[BatchCommandItem], bud
     let priority: usize = previews
         .iter()
         .map(|preview| {
-            let floor = if preview.failed {
-                FAILURE_CONTEXT_BYTES
-            } else {
-                0
-            };
-            preview.cost(preview.requested.max(floor))
+            preview
+                .cost(preview.requested)
+                .max(preview.failure_context())
         })
         .sum();
     super::floor::reclaim_labels(outcome, budget.saturating_sub(priority));
@@ -204,29 +278,36 @@ pub(super) fn fit(outcome: &mut BatchOutcome, commands: &[BatchCommandItem], bud
         }
         shrink_skeleton_to_budget(outcome, budget);
     }
-    let mut remaining = budget.saturating_sub(compact_wire_len(&serialize_outcome(outcome), false));
-    let mut shares = vec![0; previews.len()];
-    // Use water filling within each tier. Overcommitted requests compete only
-    // with one another, and small outputs never consume an unused reservation.
-    let mut allocate = |target: fn(&Preview) -> usize| {
-        let demands: Vec<_> = previews
-            .iter()
-            .zip(&shares)
-            .map(|(row, &share)| row.cost(target(row)).saturating_sub(share))
-            .collect();
-        for (share, extra) in shares
-            .iter_mut()
-            .zip(compute_water_fill_budgets(&demands, remaining))
+    let body_budget = budget.saturating_sub(compact_wire_len(&serialize_outcome(outcome), false));
+    let shares = allocate_previews(&previews, body_budget);
+    for (idx, ((item, preview), share)) in outcome
+        .results
+        .iter_mut()
+        .zip(&mut previews)
+        .zip(shares)
+        .enumerate()
+    {
+        // Re-render large raw previews from the retained log so both ends and
+        // continuation offsets match the reduced budget. Never spend a user
+        // reservation on navigation or re-expand a filtered preview.
+        if preview.requested == 0
+            && share >= super::MIN_SINGLE_REFIT_ITEM_BUDGET
+            && share < preview.cost(preview.total)
+            && let Some(ctx) = deferred_entries
+                .iter()
+                .find(|(i, _)| *i == idx)
+                .and_then(|(_, log)| log.refit_context())
+            && super::refit_item_to_budget(
+                &ctx,
+                registry,
+                item,
+                compact_wire_len(item, false) + share,
+            )
         {
-            *share += extra;
-            remaining -= extra;
+            preview.read_hint = None;
+            preview.omitted = None;
+            continue;
         }
-    };
-    allocate(|p| if p.failed { FAILURE_CONTEXT_BYTES } else { 0 });
-    allocate(|p| p.requested);
-    allocate(|p| if p.failed { p.total } else { 0 });
-    allocate(|p| p.total);
-    for ((item, preview), share) in outcome.results.iter_mut().zip(&mut previews).zip(shares) {
         preview.restore(item.as_object_mut().expect("batch item"), share);
     }
     shrink_skeleton_to_budget(outcome, budget);

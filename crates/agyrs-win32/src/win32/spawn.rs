@@ -40,6 +40,8 @@ use super::handle::{
 use super::iocp_pipe::{OverlappedPipe, create_overlapped_pipe_pair};
 use super::job::CommandJob;
 
+#[path = "msys_args.rs"]
+mod msys_args;
 #[path = "spawn_stdin.rs"]
 mod stdin;
 use stdin::create_pipe_pair;
@@ -410,9 +412,12 @@ fn spawn_process_inner(
         CmdLineMode::Win32Args | CmdLineMode::CmdCommand(_) => {
             let exe_display = spec.executable.to_string_lossy();
             let mut built = quote_win32_arg(&exe_display);
-            for arg in &spec.args {
-                built.push(' ');
-                built.push_str(&quote_win32_arg(arg));
+            if !matches!(mode, CmdLineMode::Win32Args) || !msys_args::append_args(spec, &mut built)?
+            {
+                for arg in &spec.args {
+                    built.push(' ');
+                    built.push_str(&quote_win32_arg(arg));
+                }
             }
             if let CmdLineMode::CmdCommand(command) = mode {
                 built.push_str(" /D /S /C \"");

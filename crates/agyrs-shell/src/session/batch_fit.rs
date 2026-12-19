@@ -54,19 +54,18 @@ pub(super) fn fit_batch_to_compact_screen(
         return val;
     }
 
-    if commands.iter().zip(&outcome.results).any(|(cmd, row)| {
+    let mixed = outcome.failed > 0 && outcome.succeeded > 0;
+    let reserved = commands.iter().zip(&outcome.results).any(|(cmd, row)| {
         cmd.reserve_output_bytes.is_some()
             && INLINE_STREAM_KEYS
                 .iter()
                 .any(|key| non_empty_str_len(row, key) > 0)
-    }) {
-        reserve::fit(outcome, commands, budget);
+    });
+    if reserved || (mixed && !omit_passing_output) {
+        reserve::fit(outcome, commands, budget, deferred_entries, registry);
         return serialize_outcome(outcome);
     }
 
-    // In mixed batches a large failure can be the only item already fitted for screen.
-    // Let successes yield their preview space before reducing that failure a second time.
-    let mixed = outcome.failed > 0 && outcome.succeeded > 0;
     if !mixed
         && let Some(fitted) =
             try_single_item_refit(outcome, deferred_entries, registry, budget, wire_len)

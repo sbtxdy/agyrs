@@ -9,6 +9,7 @@ pub(super) use super::repo_watch::{
     abs_lookup_key, is_ephemeral_temp_dir, is_manifest_rel_path, normalize_event_path,
     path_is_under_dir,
 };
+use super::sync::ExternalRules;
 use super::trigram::TrigramIndex;
 use super::{RepoRegistry, SearchContentScope};
 use crate::paths::{canonicalize_best_effort, find_git_root, rel_posix_under};
@@ -100,6 +101,7 @@ pub struct RepoState {
     /// A watcher event can update `dirs` for glob sorting while a sibling's
     /// event is still pending. Only the walk can confirm complete membership.
     pub(super) walked_directories: Arc<[(PathBuf, i128)]>,
+    pub(super) external_rules: Option<ExternalRules>,
     pub(super) folded_dirs: HashMap<String, usize>,
     pub path_to_idx: HashMap<String, usize>,
     pub abs_to_idx: HashMap<PathBuf, usize>,
@@ -149,6 +151,7 @@ impl RepoState {
             files: Vec::new(),
             dirs: Vec::new(),
             walked_directories: Arc::default(),
+            external_rules: None,
             folded_dirs: HashMap::new(),
             path_to_idx: HashMap::new(),
             abs_to_idx: HashMap::new(),
@@ -569,7 +572,7 @@ impl RepoHandle {
 
     /// Synchronizes the repository catalog (and optionally RAM content + trigram index) with disk.
     ///
-    /// - Warm path with active OS watcher and no pending events: shared state read lock + `dirty` mutex + `Instant::now()` due-retry check, zero filesystem I/O.
+    /// - Warm path with active OS watcher: probe external rules, pending events and due retries.
     /// - Incremental dirty-file path: updates ONLY mutated files + trigrams + AST cache (<0.5ms per file).
     /// - Ephemeral temp dirs (no OS handle held so Windows `fs.rmSync` never hits `EBUSY`): fast parallel
     ///   catalog diff preserving unchanged `Arc<str>` + trigrams.
@@ -600,12 +603,16 @@ impl RepoHandle {
     }
 
     pub(super) fn sync_content(&self, want_content: bool, requested: &[SearchContentScope]) {
-        // Ultra-fast warm path: skip only when no sync is in flight and no dirty events exist.
-        // Re-check `sync_in_flight` while holding `dirty` so a concurrent sync that already
-        // drained `dirty` cannot be bypassed before committing its new state.
-        if !self.sync_in_flight.load(Ordering::Acquire) {
+        // Probe without holding state or dirty locks. Reuse the observation if a
+        // pending event or a new content scope takes us through the slow path.
+        let probe_rules = || ExternalRules::capture(&self.root, find_git_root(&self.root));
+        let mut observed = None;
+        if !self.sync_in_flight.load(Ordering::Acquire) && self.state.read().watcher_active {
+            observed = probe_rules();
             let state = self.state.read();
-            if state.can_serve_warm_fast_path(want_content, requested)
+            if observed.is_some()
+                && state.external_rules == observed
+                && state.can_serve_warm_fast_path(want_content, requested)
                 && self.sync_is_idle(want_content || state.trigrams.is_some())
             {
                 return;
@@ -685,9 +692,15 @@ impl RepoHandle {
                     restart_watcher: bool,
                     due_unreadable_attempts: HashMap<PathBuf, u8>,
                 }
+                // A concurrent sync may have published a different catalog while
+                // we waited. An unreadable rule cannot certify either snapshot.
+                let rules_changed = watcher_active && {
+                    let current = observed.or_else(probe_rules);
+                    current.is_none() || self.state.read().external_rules != current
+                };
                 let drained = {
                     let mut d = self.lock_dirty_for_sync();
-                    let fr = d.full_rescan;
+                    let fr = d.full_rescan || rules_changed;
                     let mut dp = std::mem::take(&mut d.dirty_paths);
                     let sp = std::mem::take(&mut d.structural_dirty_paths);
                     let forced_rehash = ForcedRehash {
