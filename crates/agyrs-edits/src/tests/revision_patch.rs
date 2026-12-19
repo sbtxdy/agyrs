@@ -382,6 +382,180 @@ async fn best_effort_keeps_original_indices_file_names_and_reasons_at_one_kib() 
 }
 
 #[tokio::test]
+async fn best_effort_preserves_distinct_indices_for_dual_same_path_and_merged_failures() {
+    let dir = TestDir::new("dual-and-merged-failures");
+    fs::write(dir.path().join("shared.txt"), "existing").unwrap();
+    fs::write(dir.path().join("multi.txt"), "line1\nline2\n").unwrap();
+
+    // Same path delete + create both fail: edits[0] fails expected_rev, edits[1] fails already exists.
+    let dual = run_apply_edits(
+        json!({"best_effort": true, "edits": [
+            {"path": "shared.txt", "delete": true, "expected_rev": "000000000000"},
+            {"path": "shared.txt", "create": "replacement"},
+            {"path": "good.txt", "create": "ok"}
+        ]}),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(dual.is_error, "{}", dual.text);
+    assert!(
+        dual.text
+            .lines()
+            .any(|line| line.starts_with("edits[0] shared.txt:") && line.contains("expected_rev")),
+        "{}",
+        dual.text
+    );
+    assert!(
+        dual.text
+            .lines()
+            .any(|line| line.starts_with("edits[1] shared.txt:") && line.contains("already exists")),
+        "{}",
+        dual.text
+    );
+
+    // Merged requests (edits[0] and edits[2]) with two failing hunks must not cross-duplicate errors.
+    let merged = run_apply_edits(
+        json!({"best_effort": true, "edits": [
+            {"path": "multi.txt", "target": "absent_a", "replacement": "x"},
+            {"path": "other.txt", "create": "ok"},
+            {"path": "multi.txt", "target": "absent_b", "replacement": "y"}
+        ]}),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+    assert!(merged.is_error, "{}", merged.text);
+    let hunk1_lines: Vec<_> = merged
+        .text
+        .lines()
+        .filter(|line| line.contains("edits[0,2] multi.txt hunk #1:"))
+        .collect();
+    let hunk2_lines: Vec<_> = merged
+        .text
+        .lines()
+        .filter(|line| line.contains("edits[0,2] multi.txt hunk #2:"))
+        .collect();
+    assert_eq!(hunk1_lines.len(), 1, "{}", merged.text);
+    assert_eq!(hunk2_lines.len(), 1, "{}", merged.text);
+    assert!(
+        !merged.text.contains("edits[0] multi.txt") && !merged.text.contains("edits[2] multi.txt"),
+        "{}",
+        merged.text
+    );
+}
+
+#[tokio::test]
+async fn best_effort_compact_failure_list_preserves_distinct_subdirectories() {
+    let dir = TestDir::new("compact-distinct-subdirs");
+    let shared_prefix = "workspace-root/packages-group/";
+    let mut edits = Vec::new();
+    for i in 0..10 {
+        let path = format!("{shared_prefix}pkg-{i:02}/src/lib.rs");
+        let full = dir.path().join(&path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, "fn old() {}\n").unwrap();
+        edits.push(json!({"path": path, "target": "missing", "replacement": "new"}));
+    }
+
+    let result = run_apply_edits(
+        json!({"best_effort": true, "edits": edits}),
+        dir.path(),
+        agyrs_core::ToolRuntimeConfig::with_inline_max_bytes(700),
+    )
+    .await;
+    assert!(
+        result.is_error && result.text.len() <= 700,
+        "{}",
+        result.text
+    );
+    assert!(
+        result
+            .text
+            .contains(&format!("Directory prefix: {shared_prefix}")),
+        "{}",
+        result.text
+    );
+    for i in 0..10 {
+        let rel = format!("edits[{i}] pkg-{i:02}/src/lib.rs:");
+        assert!(result.text.contains(&rel), "missing {rel}: {}", result.text);
+    }
+    assert!(
+        !result.text.contains("edits[0] lib.rs:"),
+        "must not drop intermediate subdirectories: {}",
+        result.text
+    );
+
+    // Even under tighter wire budgets where reasons must truncate, distinct subdirectories
+    // must never strip the shared prefix without emitting `Directory prefix:`.
+    for tight_budget in [600, 420] {
+        let tight = run_apply_edits(
+            json!({"best_effort": true, "edits": edits}),
+            dir.path(),
+            agyrs_core::ToolRuntimeConfig::with_inline_max_bytes(tight_budget),
+        )
+        .await;
+        assert!(
+            tight.is_error && tight.text.len() <= tight_budget,
+            "budget={tight_budget}: {}",
+            tight.text
+        );
+        let has_footer = tight
+            .text
+            .contains(&format!("Directory prefix: {shared_prefix}"));
+        let has_full_path = tight
+            .text
+            .contains(&format!("edits[0] {shared_prefix}pkg-00/src/lib.rs:"));
+        assert!(
+            has_footer || has_full_path,
+            "budget={tight_budget} stripped prefix without footer: {}",
+            tight.text
+        );
+    }
+
+    // Disjoint directories keep full relative paths without emitting a misleading prefix.
+    let mut disjoint_edits = Vec::new();
+    for (dir_name, file_idx) in [
+        ("alpha-module", 0),
+        ("beta-module", 1),
+        ("gamma-module", 2),
+        ("delta-module", 3),
+    ] {
+        let path = format!("{dir_name}/src/lib.rs");
+        let full = dir.path().join(&path);
+        fs::create_dir_all(full.parent().unwrap()).unwrap();
+        fs::write(&full, format!("fn f{file_idx}() {{}}\n")).unwrap();
+        disjoint_edits.push(json!({
+            "path": path,
+            "target": "definitely_missing_target_text_for_compact_mode",
+            "replacement": "new"
+        }));
+    }
+    let disjoint = run_apply_edits(
+        json!({"best_effort": true, "edits": disjoint_edits}),
+        dir.path(),
+        agyrs_core::ToolRuntimeConfig::with_inline_max_bytes(260),
+    )
+    .await;
+    assert!(
+        disjoint.is_error && disjoint.text.len() <= 260,
+        "{}",
+        disjoint.text
+    );
+    assert!(
+        !disjoint.text.contains("Directory prefix:"),
+        "{}",
+        disjoint.text
+    );
+    assert!(
+        disjoint.text.contains("edits[0] alpha-module/src/lib.rs:")
+            && disjoint.text.contains("edits[1] beta-module/src/lib.rs:"),
+        "{}",
+        disjoint.text
+    );
+}
+
+#[tokio::test]
 async fn receipt_revisions_survive_wire_clipping_and_feed_strict_rev() {
     for budget in [1024, 2048, 9800] {
         check_receipt_revisions(budget).await;

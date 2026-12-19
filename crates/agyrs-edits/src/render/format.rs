@@ -2,7 +2,7 @@
 
 use crate::commit::{CommitWriteError, RollbackFailure};
 use crate::plan::syntax_check::SyntaxWarningEntry;
-use crate::types::{EditEffects, MergedEditEntry, PlanOp, PlannedWrite};
+use crate::types::{EditEffects, EditFailure, MergedEditEntry, PlanOp, PlannedWrite};
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{CorruptedItem, format_corrupted_array_error};
 use agyrs_core::budget::{
@@ -184,49 +184,18 @@ fn failed_entries<'a>(
         .collect()
 }
 
-struct FailedEditLine<'a> {
-    index: Option<usize>,
-    path: Option<&'a str>,
-    error: &'a str,
-}
-
-fn failed_edit_lines<'a>(
-    errors: &'a [String],
-    entries: &[&'a MergedEditEntry],
-) -> Vec<FailedEditLine<'a>> {
-    let mut lines = Vec::new();
-    for error in errors {
-        let matched = entries
-            .iter()
-            .flat_map(|entry| {
-                std::iter::once(entry.rel_path.as_str())
-                    .chain(entry.rename_rel_path.as_deref())
-                    .map(move |path| (entry, path))
-            })
-            .filter(|(_, path)| {
-                error
-                    .strip_prefix(*path)
-                    .is_some_and(|rest| rest.starts_with([':', ' ']))
-            })
-            .max_by_key(|(_, path)| path.len());
-        if let Some((entry, path)) = matched {
-            for &index in &entry.request_indices {
-                lines.push(FailedEditLine {
-                    index: Some(index),
-                    path: Some(path),
-                    error,
-                });
-            }
-        } else {
-            lines.push(FailedEditLine {
-                index: None,
-                path: None,
-                error,
-            });
-        }
+fn format_request_indices_label(indices: &[usize]) -> Option<String> {
+    match indices {
+        [] => None,
+        [idx] => Some(format!("edits[{idx}]")),
+        many => Some(format!(
+            "edits[{}]",
+            many.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        )),
     }
-    lines.sort_by_key(|line| line.index.unwrap_or(usize::MAX));
-    lines
 }
 
 fn short_failure_reason(error: &str, rel_path: &str) -> String {
@@ -248,34 +217,64 @@ fn short_failure_reason(error: &str, rel_path: &str) -> String {
     short.trim().to_owned()
 }
 
-fn compact_failed_edit_lines(
-    heading: &str,
-    lines: &[FailedEditLine<'_>],
-    max_bytes: usize,
-) -> String {
-    if lines.is_empty() {
-        return heading.to_owned();
-    }
-
-    let compact_rows: Vec<(String, String)> = lines
+fn common_failure_prefix(failures: &[&EditFailure]) -> Option<String> {
+    let paths: Vec<Vec<&str>> = failures
         .iter()
-        .map(|line| {
-            let reason = short_failure_reason(line.error, line.path.unwrap_or_default());
-            let Some(index) = line.index else {
+        .filter_map(|f| f.rel_path.as_deref())
+        .map(|path| path.split('/').collect())
+        .collect();
+    if paths.len() < 2 {
+        return None;
+    }
+    let first = paths.first()?;
+    let common_count = (0..first.len().saturating_sub(1))
+        .take_while(|&index| paths.iter().all(|path| path.get(index) == first.get(index)))
+        .count();
+    if common_count == 0 {
+        return None;
+    }
+    let prefix = format!("{}/", first[..common_count].join("/"));
+    let footer_cost = "\nDirectory prefix: ".len() + prefix.len();
+    (prefix.len() * paths.len() > footer_cost).then_some(prefix)
+}
+
+fn build_compact_rows(
+    failures: &[&EditFailure],
+    strip_prefix: Option<&str>,
+) -> Vec<(String, String)> {
+    failures
+        .iter()
+        .map(|failure| {
+            let rel = failure.rel_path.as_deref();
+            let reason = short_failure_reason(&failure.message, rel.unwrap_or_default());
+            let Some(label) = format_request_indices_label(&failure.request_indices) else {
                 return (String::new(), reason);
             };
-            let path = line.path.and_then(|path| path.rsplit('/').next());
-            let prefix = match path {
+            // Strip only the shared directory prefix so distinct subdirectories
+            // remain unambiguous and join cleanly with `Directory prefix:`.
+            let display_path = rel.map(|path| {
+                strip_prefix
+                    .and_then(|prefix| path.strip_prefix(prefix))
+                    .unwrap_or(path)
+            });
+            let prefix = match display_path {
                 Some(path) if reason.chars().next().is_some_and(|ch| ch.is_ascii_digit()) => {
-                    format!("edits[{index}] {path}:")
+                    format!("{label} {path}:")
                 }
-                Some(path) => format!("edits[{index}] {path}: "),
-                None => format!("edits[{index}]: "),
+                Some(path) => format!("{label} {path}: "),
+                None => format!("{label}: "),
             };
             (prefix, reason)
         })
-        .collect();
+        .collect()
+}
 
+fn render_compact_rows(
+    heading: &str,
+    compact_rows: &[(String, String)],
+    footer: &str,
+    max_bytes: usize,
+) -> (String, usize, usize) {
     let mut kept = compact_rows.len();
     let (fixed_bytes, omitted_note) = loop {
         let omitted = compact_rows.len() - kept;
@@ -290,17 +289,17 @@ fn compact_failed_edit_lines(
             .map(|(prefix, _)| prefix.len())
             .sum::<usize>()
             + kept.saturating_sub(1);
-        let fixed_bytes = heading.len() + 1 + prefixes_bytes + omitted_note.len();
+        let fixed_bytes = heading.len() + 1 + prefixes_bytes + omitted_note.len() + footer.len();
         if fixed_bytes <= max_bytes || kept == 0 {
             break (fixed_bytes, omitted_note);
         }
         kept -= 1;
     };
-    if fixed_bytes > max_bytes {
-        return truncate_with_byte_notice(heading, max_bytes);
+    if fixed_bytes > max_bytes || kept == 0 {
+        return (truncate_with_byte_notice(heading, max_bytes), 0, 0);
     }
 
-    let reason_budget = max_bytes.saturating_sub(fixed_bytes) / kept.max(1);
+    let reason_budget = max_bytes.saturating_sub(fixed_bytes) / kept;
     let rows: Vec<String> = compact_rows
         .iter()
         .take(kept)
@@ -315,37 +314,98 @@ fn compact_failed_edit_lines(
             format!("{prefix}{reason}")
         })
         .collect();
-    format!("{heading}\n{}{omitted_note}", rows.join("\n"))
+    let out = format!("{heading}\n{}{omitted_note}{footer}", rows.join("\n"));
+    (out, kept, reason_budget)
 }
 
-fn common_failure_directory(lines: &[FailedEditLine<'_>]) -> Option<String> {
-    let paths: Vec<Vec<&str>> = lines
+fn compact_failed_edit_lines(
+    heading: &str,
+    failures: &[&EditFailure],
+    common_prefix: Option<&str>,
+    max_bytes: usize,
+) -> String {
+    if failures.is_empty() {
+        return heading.to_owned();
+    }
+
+    let full_rows = build_compact_rows(failures, None);
+    let (full_out, full_kept, full_budget) =
+        render_compact_rows(heading, &full_rows, "", max_bytes);
+    let Some(prefix) = common_prefix else {
+        return full_out;
+    };
+
+    let stripped_rows = build_compact_rows(failures, Some(prefix));
+    let footer = format!("\nDirectory prefix: {prefix}");
+    let (with_footer_out, with_footer_kept, with_footer_budget) =
+        render_compact_rows(heading, &stripped_rows, &footer, max_bytes);
+
+    let all_same_parent = failures
         .iter()
-        .filter_map(|line| line.path)
-        .map(|path| path.split('/').collect())
-        .collect();
-    let first = paths.first()?;
-    let common_count = (0..first.len().saturating_sub(1))
-        .take_while(|&index| paths.iter().all(|path| path.get(index) == first.get(index)))
-        .count();
-    (common_count > 0).then(|| format!("Directory prefix: {}/", first[..common_count].join("/")))
+        .filter_map(|f| f.rel_path.as_deref())
+        .all(|path| {
+            path.strip_prefix(prefix)
+                .is_some_and(|rest| !rest.contains('/'))
+        });
+
+    if all_same_parent {
+        let min_short_reason = stripped_rows
+            .iter()
+            .map(|(_, reason)| reason.len())
+            .max()
+            .unwrap_or(0)
+            .min(21);
+        if with_footer_kept == failures.len() && with_footer_budget >= min_short_reason {
+            return with_footer_out;
+        }
+        if full_kept == failures.len() && full_budget >= min_short_reason {
+            return full_out;
+        }
+        // Under an extreme same-directory wire cap (e.g. 1 KiB with a deep shared
+        // directory), omit the directory footer only when doing so keeps every
+        // file name and short failure reason intact.
+        let (no_footer_out, no_footer_kept, no_footer_budget) =
+            render_compact_rows(heading, &stripped_rows, "", max_bytes);
+        if no_footer_kept > with_footer_kept
+            || (no_footer_kept == failures.len()
+                && no_footer_budget >= min_short_reason
+                && with_footer_budget < min_short_reason)
+        {
+            return no_footer_out;
+        }
+    }
+
+    // For distinct subdirectories never strip the shared prefix unless the
+    // `Directory prefix:` footer is emitted alongside it.
+    if with_footer_kept > 0 && (with_footer_kept, with_footer_budget) >= (full_kept, full_budget) {
+        with_footer_out
+    } else {
+        full_out
+    }
 }
 
 pub(crate) fn format_best_effort_failure_list(
     heading: &str,
-    errors: &[String],
-    entries: &[MergedEditEntry],
-    plans: &[PlannedWrite],
+    errors: &[EditFailure],
     max_bytes: usize,
 ) -> String {
-    let lines = failed_edit_lines(errors, &failed_entries(entries, plans));
+    let mut ordered: Vec<&EditFailure> = errors.iter().collect();
+    ordered.sort_by_key(|failure| {
+        failure
+            .request_indices
+            .first()
+            .copied()
+            .unwrap_or(usize::MAX)
+    });
+
     let mut full = heading.to_owned();
-    for line in &lines {
+    for failure in &ordered {
         full.push('\n');
-        if let Some(index) = line.index {
-            full.push_str(&format!("edits[{index}] "));
+        if let Some(label) = format_request_indices_label(&failure.request_indices) {
+            full.push_str(&label);
+            full.push(' ');
         }
-        full.push_str(line.error);
+        full.push_str(&failure.message);
         if full.len() > max_bytes {
             break;
         }
@@ -353,34 +413,25 @@ pub(crate) fn format_best_effort_failure_list(
     if full.len() <= max_bytes {
         return full;
     }
-    let compact = compact_failed_edit_lines(heading, &lines, max_bytes);
-    if let Some(directory) = common_failure_directory(&lines) {
-        let with_directory = format!("{compact}\n{directory}");
-        if with_directory.len() <= max_bytes {
-            return with_directory;
-        }
-    }
-    compact
+    let common_prefix = common_failure_prefix(&ordered);
+    compact_failed_edit_lines(heading, &ordered, common_prefix.as_deref(), max_bytes)
 }
 
 pub(crate) fn format_best_effort_abort_result(
-    errors: &[String],
-    entries: &[crate::types::MergedEditEntry],
+    errors: &[EditFailure],
     max_bytes: usize,
 ) -> ToolOutput {
     let heading = format!(
         "Edit aborted (0 files modified) {}:",
         EditEffects::None.text_tag()
     );
-    let text = format_best_effort_failure_list(&heading, errors, entries, &[], max_bytes);
+    let text = format_best_effort_failure_list(&heading, errors, max_bytes);
     clamp_output_to_bytes(ToolOutput::err(text), max_bytes)
 }
 
 pub(crate) struct PartialResultParams<'a> {
     pub(crate) partial_header: &'a str,
-    pub(crate) errors: &'a [String],
-    pub(crate) entries: &'a [MergedEditEntry],
-    pub(crate) plans: &'a [PlannedWrite],
+    pub(crate) errors: &'a [EditFailure],
     pub(crate) summary_lines: &'a [String],
     pub(crate) no_op_count: usize,
     pub(crate) dry_run: bool,
@@ -394,13 +445,8 @@ pub(crate) fn format_best_effort_partial_result(params: &PartialResultParams<'_>
     } else {
         ("Failed:", "Applied:")
     };
-    let failed_full = format_best_effort_failure_list(
-        failed_heading,
-        params.errors,
-        params.entries,
-        params.plans,
-        params.max_bytes,
-    );
+    let failed_full =
+        format_best_effort_failure_list(failed_heading, params.errors, params.max_bytes);
     let applied_full = format!("{success_heading}\n{}", params.summary_lines.join("\n"));
     let verify_note = if params.verify_skipped {
         "Verify skipped because failed file(s) remain; fix only the failed file(s) and re-run verify."
@@ -447,13 +493,8 @@ pub(crate) fn format_best_effort_partial_result(params: &PartialResultParams<'_>
         .max_bytes
         .saturating_sub(fixed_bytes + applied_full.len().min(minimal_applied.len()))
         .max(256);
-    let failed_section = format_best_effort_failure_list(
-        failed_heading,
-        params.errors,
-        params.entries,
-        params.plans,
-        max_failed_bytes,
-    );
+    let failed_section =
+        format_best_effort_failure_list(failed_heading, params.errors, max_failed_bytes);
 
     let rem_applied = params
         .max_bytes

@@ -1,6 +1,6 @@
 //! Shared workspace ignore filenames and bounded directory matching.
 
-use crate::paths::{default_ignored_dir, find_git_root, rel_posix_under};
+use crate::paths::{default_ignored_dir, find_git_root, rel_posix_under, to_windows_io_path};
 use ignore::WalkBuilder;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use std::fs::File;
@@ -61,7 +61,8 @@ impl RootIgnore {
         let mut builder = GitignoreBuilder::new(root);
         let mut added_any = false;
         for name in names {
-            let Ok(file) = File::open(root.join(name)) else {
+            let file_path = root.join(name);
+            let Ok(file) = File::open(to_windows_io_path(&file_path).as_ref()) else {
                 continue;
             };
             if !file

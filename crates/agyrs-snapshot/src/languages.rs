@@ -76,7 +76,9 @@ impl Languages {
         // Spend only unused directory slots, keeping a deterministic subset even
         // when the file system enumerates a large monorepo in a different order.
         let slots = tree::MAX_TOP_ENTRIES
-            .saturating_sub(scan.subdirs.len() + scan.unreadable_subdirs.len())
+            .saturating_sub(
+                scan.subdirs.len() + scan.unreadable_subdirs.len() + scan.timed_out_subdirs.len(),
+            )
             .min(MAX_MANIFEST_SUBDIRS);
         let mut projects = BTreeSet::new();
         for dir in &scan.top_dirs {
@@ -128,7 +130,9 @@ impl Languages {
                 continue;
             }
             let ancestors = [&scan.root_ignore, &scan.subdirs[container].ignore];
-            let Some(mut child) = tree::read_subdir_once(&path, deadline, &ancestors) else {
+            let tree::SubdirRead::Ready(mut child) =
+                tree::read_subdir_once(&path, deadline, &ancestors)
+            else {
                 languages.complete = false;
                 continue;
             };

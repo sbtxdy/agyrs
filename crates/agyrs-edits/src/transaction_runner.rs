@@ -10,7 +10,7 @@ use crate::commit::file_lock::{
 };
 use crate::commit::transaction::{CommitReceipt, commit_planned_writes_cancellable};
 use crate::parse::validation::prepare_request_batch;
-use crate::plan::planner::plan_batch_entries;
+use crate::plan::planner::plan_batch_entries_indexed;
 use crate::plan::sig_impact::{collect_exported_sig_deltas, prefetch_cached_old_symbols};
 use crate::plan::syntax_check::{retain_warnings_for_plans, run_syntax_preflight};
 use crate::render::diff::build_plans_diff_section;
@@ -24,7 +24,7 @@ use crate::render::{
     SuccessFormatParams, format_success_without_verify, render_cleanup_warnings_budgeted,
     render_syntax_warnings_budgeted,
 };
-use crate::types::{EditEffects, VerifyStatus, with_edit_state};
+use crate::types::{EditEffects, EditFailure, VerifyStatus, with_edit_state};
 use crate::{ApplyEditsRequest, EditServices, SyntaxCheckMode, TransactionProgress};
 use crate::{journal, lock_diagnostics, plan, preview_cache, render, services};
 use agyrs_core::budget::clamp_output_to_bytes;
@@ -37,7 +37,7 @@ fn apply_lock_check(
     check: CasVerificationResult,
     best_effort: bool,
     max_bytes: usize,
-    errors: &mut Vec<String>,
+    errors: &mut Vec<EditFailure>,
     syntax_warnings: &mut Vec<crate::plan::syntax_check::SyntaxWarningEntry>,
 ) -> Result<Vec<crate::types::PlannedWrite>, ToolOutput> {
     if check.stale_count == 0 {
@@ -46,9 +46,9 @@ fn apply_lock_check(
     if !best_effort {
         return Err(format_abort_result(&check.errors, false, max_bytes));
     }
-    errors.extend(check.errors);
+    errors.extend(check.failures);
     if check.fresh_plans.is_empty() {
-        return Err(format_abort_result(errors, true, max_bytes));
+        return Err(format_best_effort_abort_result(errors, max_bytes));
     }
     *syntax_warnings =
         retain_warnings_for_plans(std::mem::take(syntax_warnings), &check.fresh_plans);
@@ -146,7 +146,7 @@ pub(super) async fn run_transaction(
     if services.cancel.is_some_and(CancellationToken::is_cancelled) {
         return cancelled_before_commit_output(verify_status, max_bytes);
     }
-    let (plans, mut errors) = plan_batch_entries(
+    let (plans, mut errors) = plan_batch_entries_indexed(
         &batch.all_entries,
         plan::planner::HunkOptions {
             strict_rev: batch.strict_rev,
@@ -180,9 +180,10 @@ pub(super) async fn run_transaction(
     }
     if !errors.is_empty() && (!batch.best_effort || plans.is_empty()) {
         return if batch.best_effort {
-            format_best_effort_abort_result(&errors, &batch.all_entries, max_bytes)
+            format_best_effort_abort_result(&errors, max_bytes)
         } else {
-            format_abort_result(&errors, false, max_bytes)
+            let messages: Vec<String> = errors.iter().map(|e| e.message.clone()).collect();
+            format_abort_result(&messages, false, max_bytes)
         };
     }
 
@@ -208,11 +209,7 @@ pub(super) async fn run_transaction(
             errors.extend(res.errors);
             if !batch.best_effort || res.valid_plans.is_empty() {
                 if had_errors {
-                    return Err(format_best_effort_abort_result(
-                        &errors,
-                        &batch.all_entries,
-                        max_bytes,
-                    ));
+                    return Err(format_best_effort_abort_result(&errors, max_bytes));
                 }
                 let text = if batch.best_effort {
                     format_best_effort_failure_list(
@@ -221,17 +218,16 @@ pub(super) async fn run_transaction(
                             EditEffects::None.text_tag()
                         ),
                         &errors,
-                        &batch.all_entries,
-                        &res.valid_plans,
                         max_bytes,
                     )
                 } else {
+                    let messages: Vec<String> = errors.iter().map(|e| e.message.clone()).collect();
                     format_error_bullets_within_bytes(
                         &format!(
                             "Syntax check failed (strict) {}:",
                             EditEffects::None.text_tag()
                         ),
-                        &errors,
+                        &messages,
                         max_bytes,
                     )
                 };
@@ -588,8 +584,6 @@ pub(super) async fn run_transaction(
         let mut partial_text = format_best_effort_partial_result(&PartialResultParams {
             partial_header: &partial_header,
             errors: &errors,
-            entries: &batch.all_entries,
-            plans: &active_plans,
             summary_lines: &summary_lines,
             no_op_count,
             dry_run: batch.dry_run,

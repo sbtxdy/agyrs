@@ -2,7 +2,10 @@
 
 use crate::args::damerau_levenshtein;
 use crate::ignore_rules::{RootIgnore, STANDARD_IGNORE_FILENAMES};
-use crate::paths::{rel_posix_under, to_posix_path};
+use crate::paths::{
+    canonicalize_best_effort, is_same_dir, rel_posix_under, strip_windows_verbatim, to_posix_path,
+    to_windows_io_path,
+};
 use crate::workspace::{WorkspaceEngine, cmp_dfs_posix};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -10,8 +13,47 @@ use std::path::{Path, PathBuf};
 const MAX_INDEX_ENTRIES: usize = 512;
 const MAX_SUGGESTIONS: usize = 3;
 
+fn find_git_root_io(dir: &Path) -> Option<PathBuf> {
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        let dot_git = d.join(".git");
+        if to_windows_io_path(&dot_git).exists() {
+            return Some(d.to_path_buf());
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+/// Builds a strictly prefix-consistent directory chain from the applicable ignore
+/// root (`cwd` when inside the workspace, or the enclosing git root when outside)
+/// down to `parent`, stripping verbatim prefixes and unifying Windows case.
+fn ancestor_dir_chain(parent: &Path, cwd: &Path) -> Vec<PathBuf> {
+    let norm_parent = strip_windows_verbatim(canonicalize_best_effort(parent));
+    let norm_cwd = strip_windows_verbatim(canonicalize_best_effort(cwd));
+    let (stop_root, rel) = if let Some(rel) = rel_posix_under(&norm_cwd, &norm_parent) {
+        (norm_cwd, rel)
+    } else if let Some(git_root) = find_git_root_io(&norm_parent)
+        && let Some(rel) = rel_posix_under(&git_root, &norm_parent)
+    {
+        (git_root, rel)
+    } else {
+        return vec![norm_parent];
+    };
+
+    let mut dirs = Vec::new();
+    let mut cur = stop_root;
+    dirs.push(cur.clone());
+    for seg in rel.split('/').filter(|s| !s.is_empty()) {
+        cur = cur.join(seg);
+        dirs.push(cur.clone());
+    }
+    dirs
+}
+
 /// Returns up to three existing, unignored siblings close to a missing path's name.
-/// A warm healthy catalog supplies candidates. Otherwise only the target's parent is scanned.
+/// A warm healthy catalog supplies candidates when the parent subtree is bounded;
+/// otherwise only the target's parent is scanned directly.
 fn suggest_similar_paths(
     missing: &Path,
     cwd: &Path,
@@ -23,23 +65,20 @@ fn suggest_similar_paths(
     ) else {
         return Vec::new();
     };
-    let Ok(parent_meta) = fs::metadata(parent) else {
+    let Ok(parent_meta) = fs::metadata(to_windows_io_path(parent).as_ref()) else {
         return Vec::new();
     };
-    if !parent_meta.is_dir() || fs::symlink_metadata(missing).is_ok() {
+    if !parent_meta.is_dir() || fs::symlink_metadata(to_windows_io_path(missing).as_ref()).is_ok() {
         return Vec::new();
     }
 
     // Copy only sibling names while borrowing a healthy catalog. Ranking,
     // filesystem validation and ignore matching happen after releasing the guard.
-    let siblings =
-        indexed_siblings(cwd, parent, name, engine).unwrap_or_else(|| disk_siblings(parent));
+    let siblings = indexed_siblings(cwd, parent, engine).unwrap_or_else(|| disk_siblings(parent));
     let requested: Vec<char> = name.to_lowercase().chars().collect();
+    let missing_ext = missing.extension().map(|e| e.to_ascii_lowercase());
     let mut candidates = Vec::new();
-    for candidate in siblings {
-        let Some(candidate_name) = candidate.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
+    for candidate_name in siblings {
         let chars: Vec<char> = candidate_name.to_lowercase().chars().collect();
         let limit = match requested.len().min(chars.len()) {
             0..=2 => 0,
@@ -51,11 +90,14 @@ fn suggest_similar_paths(
         }
         let distance = damerau_levenshtein(&requested, &chars);
         if distance <= limit {
+            let candidate_ext = Path::new(&candidate_name)
+                .extension()
+                .map(|e| e.to_ascii_lowercase());
             candidates.push((
                 distance,
-                missing.extension() != candidate.extension(),
+                missing_ext != candidate_ext,
                 chars,
-                candidate,
+                candidate_name,
             ));
         }
     }
@@ -64,14 +106,10 @@ fn suggest_similar_paths(
     }
     candidates.sort_unstable();
 
-    // Load each applicable rule file at most once for all candidates. Only the
-    // requested parent is enumerated, even when no catalog is available.
-    let root = if parent.starts_with(cwd) { cwd } else { parent };
-    let mut dirs: Vec<_> = parent
-        .ancestors()
-        .take_while(|dir| dir.starts_with(root))
-        .collect();
-    dirs.reverse();
+    // Load each applicable rule file at most once for all candidates using one
+    // prefix-consistent directory chain so Gitignore::matched never misses on
+    // Windows case or \\?\ verbatim differences.
+    let dirs = ancestor_dir_chain(parent, cwd);
     let rules: Vec<_> = dirs
         .iter()
         .map(|dir| RootIgnore::from_filenames(dir, STANDARD_IGNORE_FILENAMES.iter().copied()))
@@ -83,16 +121,18 @@ fn suggest_similar_paths(
         }
         ancestors.push(matcher);
     }
+    let norm_parent = dirs.last().expect("the requested parent has a directory");
     let parent_ignore = rules.last().expect("the requested parent has a matcher");
     let mut suggestions = Vec::with_capacity(MAX_SUGGESTIONS);
-    for (_, _, _, candidate) in candidates.into_iter().take(16) {
-        let Ok(meta) = fs::symlink_metadata(&candidate) else {
+    for (_, _, _, candidate_name) in candidates.into_iter().take(16) {
+        let norm_candidate = norm_parent.join(&candidate_name);
+        let Ok(meta) = fs::symlink_metadata(to_windows_io_path(&norm_candidate).as_ref()) else {
             continue;
         };
         if (meta.is_file() || meta.is_dir())
-            && !parent_ignore.is_ignored_entry(&candidate, meta.is_dir(), &ancestors)
+            && !parent_ignore.is_ignored_entry(&norm_candidate, meta.is_dir(), &ancestors)
         {
-            suggestions.push(candidate);
+            suggestions.push(parent.join(&candidate_name));
             if suggestions.len() == MAX_SUGGESTIONS {
                 break;
             }
@@ -132,59 +172,86 @@ pub fn with_path_suggestion(
 fn indexed_siblings(
     cwd: &Path,
     parent: &Path,
-    name: &str,
     engine: Option<&WorkspaceEngine>,
-) -> Option<Vec<PathBuf>> {
+) -> Option<Vec<String>> {
     let repo = engine?.get_tracked_repo(cwd)?;
-    if repo.root() != cwd {
+    if !is_same_dir(repo.root(), cwd) {
         return None;
     }
     let parent_rel = rel_posix_under(repo.root(), parent)?;
-    let prefix = if parent_rel.is_empty() {
-        String::new()
-    } else {
-        format!("{parent_rel}/")
-    };
-    let root = repo.root().to_path_buf();
     let state = repo.read_state();
     if !state.has_healthy_catalog() {
         return None;
     }
+    let prefix = if parent_rel.is_empty() {
+        String::new()
+    } else {
+        // Resolve the indexed directory casing (handles Windows directory-name
+        // case mismatches) and fall back to disk_siblings when unindexed.
+        let dir_idx = state.lookup_dir_idx(&parent_rel)?;
+        format!("{}/", state.dirs[dir_idx].rel_posix)
+    };
 
-    let mut candidates = Vec::new();
-    let requested_rel = format!("{prefix}{name}");
-    let file_center = state
+    let file_start = if prefix.is_empty() {
+        0
+    } else {
+        state
+            .lex_order_indices
+            .partition_point(|&index| state.files[index].rel_posix.as_str() < prefix.as_str())
+    };
+    // Fall back to bounded single-directory read_dir when the parent subtree
+    // holds more entries than we are willing to scan from the flat index, so
+    // case differences or large nested subdirs can never hide direct siblings.
+    if state
         .lex_order_indices
-        .partition_point(|&index| state.files[index].rel_posix.as_str() < requested_rel.as_str());
-    let file_start = file_center.saturating_sub(MAX_INDEX_ENTRIES / 2);
-    let file_end = file_center
-        .saturating_add(MAX_INDEX_ENTRIES / 2)
-        .min(state.lex_order_indices.len());
-    for &index in &state.lex_order_indices[file_start..file_end] {
-        let rel = state.files[index].rel_posix.as_str();
-        if rel.starts_with(&prefix) && !rel[prefix.len()..].contains('/') {
-            candidates.push(root.join(rel));
-        }
+        .get(file_start + MAX_INDEX_ENTRIES)
+        .is_some_and(|&index| state.files[index].rel_posix.starts_with(&prefix))
+    {
+        return None;
     }
 
-    let dir_center = state
+    let dir_start = if prefix.is_empty() {
+        0
+    } else {
+        state
+            .dirs
+            .partition_point(|dir| cmp_dfs_posix(&dir.rel_posix, &prefix).is_lt())
+    };
+    if state
         .dirs
-        .partition_point(|dir| cmp_dfs_posix(&dir.rel_posix, &requested_rel).is_lt());
-    let dir_start = dir_center.saturating_sub(MAX_INDEX_ENTRIES / 2);
-    let dir_end = dir_center
-        .saturating_add(MAX_INDEX_ENTRIES / 2)
-        .min(state.dirs.len());
-    for dir in &state.dirs[dir_start..dir_end] {
-        let rel = dir.rel_posix.as_str();
-        if rel.starts_with(&prefix) && !rel[prefix.len()..].contains('/') {
-            candidates.push(root.join(rel));
+        .get(dir_start + MAX_INDEX_ENTRIES)
+        .is_some_and(|dir| dir.rel_posix.starts_with(&prefix))
+    {
+        return None;
+    }
+
+    let mut candidates = Vec::new();
+    for &index in &state.lex_order_indices[file_start..] {
+        let rel = state.files[index].rel_posix.as_str();
+        let Some(rest) = rel.strip_prefix(&prefix) else {
+            break;
+        };
+        if !rest.contains('/') {
+            candidates.push(rest.to_owned());
         }
+    }
+    for dir in &state.dirs[dir_start..] {
+        let rel = dir.rel_posix.as_str();
+        let Some(rest) = rel.strip_prefix(&prefix) else {
+            break;
+        };
+        if !rest.contains('/') {
+            candidates.push(rest.to_owned());
+        }
+    }
+    if candidates.is_empty() {
+        return None;
     }
     Some(candidates)
 }
 
-fn disk_siblings(parent: &Path) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(parent) else {
+fn disk_siblings(parent: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(to_windows_io_path(parent).as_ref()) else {
         return Vec::new();
     };
     entries
@@ -195,7 +262,7 @@ fn disk_siblings(parent: &Path) -> Vec<PathBuf> {
             if kind.is_symlink() {
                 return None;
             }
-            Some(entry.path())
+            entry.file_name().into_string().ok()
         })
         .collect()
 }
@@ -285,6 +352,102 @@ mod tests {
         assert!(suggest_similar_paths(&temp.0.join("present.rs"), &temp.0, None).is_empty());
         assert!(
             suggest_similar_paths(&temp.0.join("elsewhere/missing.rs"), &temp.0, None).is_empty()
+        );
+    }
+
+    #[test]
+    fn indexed_suggestions_survive_case_gap_and_large_sibling_subdir() {
+        let temp = TempDir::new();
+        fs::write(temp.0.join("README.md"), "# demo").unwrap();
+        let big = temp.0.join("crates");
+        fs::create_dir(&big).unwrap();
+        for i in 0..560 {
+            fs::write(big.join(format!("file_{i:03}.rs")), "").unwrap();
+        }
+        let small = temp.0.join("small");
+        fs::create_dir_all(small.join("nested")).unwrap();
+        fs::write(small.join("README.md"), "# small").unwrap();
+        for i in 0..20 {
+            fs::write(small.join("nested").join(format!("item_{i:02}.rs")), "").unwrap();
+        }
+
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(&temp.0);
+        repo.sync_if_needed(false);
+
+        // Large subtree exceeds MAX_INDEX_ENTRIES and falls back to bounded disk_siblings.
+        assert_eq!(
+            suggest_similar_paths(&temp.0.join("radme.md"), &temp.0, Some(&engine)),
+            [temp.0.join("README.md")]
+        );
+        // Bounded subtree stays on indexed_siblings and still crosses ASCII case order.
+        assert_eq!(
+            suggest_similar_paths(&small.join("radme.md"), &temp.0, Some(&engine)),
+            [small.join("README.md")]
+        );
+    }
+
+    #[test]
+    fn suggestions_honor_ancestor_ignore_across_outside_git_repo_and_windows_prefixes() {
+        let ws = TempDir::new();
+        let src = ws.0.join("src");
+        fs::create_dir(&src).unwrap();
+        fs::write(ws.0.join(".antigravityignore"), "src/secret.rs\n").unwrap();
+        fs::write(src.join(".gitignore"), "/anchored_secret.rs\n").unwrap();
+        fs::write(src.join("secret.rs"), "").unwrap();
+        fs::write(src.join("anchored_secret.rs"), "").unwrap();
+        fs::write(src.join("visible.rs"), "").unwrap();
+
+        let engine = WorkspaceEngine::new_default();
+        let repo = engine.get_or_create_repo(&ws.0);
+        repo.sync_if_needed(false);
+
+        #[cfg(windows)]
+        {
+            let upper_root = PathBuf::from(ws.0.to_string_lossy().to_uppercase());
+            let verbatim_cwd = PathBuf::from(format!(
+                r"\\?\{}",
+                strip_windows_verbatim(canonicalize_best_effort(&ws.0)).display()
+            ));
+            assert!(
+                suggest_similar_paths(&upper_root.join("src/secrte.rs"), &ws.0, Some(&engine))
+                    .is_empty()
+            );
+            assert!(
+                suggest_similar_paths(
+                    &src.join("anchored_secrte.rs"),
+                    &verbatim_cwd,
+                    Some(&engine)
+                )
+                .is_empty()
+            );
+            assert_eq!(
+                suggest_similar_paths(&upper_root.join("src/visbile.rs"), &verbatim_cwd, None),
+                [upper_root.join("src/visible.rs")]
+            );
+            // Subdirectory-only casing mismatch under warm index must still resolve via
+            // case-folded directory lookup instead of returning an empty indexed set.
+            assert_eq!(
+                suggest_similar_paths(&ws.0.join("SRC/visbile.rs"), &ws.0, Some(&engine)),
+                [ws.0.join("SRC/visible.rs")]
+            );
+            assert!(
+                suggest_similar_paths(&ws.0.join("SRC/secrte.rs"), &ws.0, Some(&engine)).is_empty()
+            );
+        }
+
+        // Paths outside `cwd` still honor their enclosing git repository ignore rules.
+        let other = TempDir::new();
+        fs::create_dir(other.0.join(".git")).unwrap();
+        fs::create_dir(other.0.join("sub")).unwrap();
+        fs::write(other.0.join(".antigravityignore"), "sub/private.rs\n").unwrap();
+        fs::write(other.0.join("sub/private.rs"), "").unwrap();
+        fs::write(other.0.join("sub/public.rs"), "").unwrap();
+
+        assert!(suggest_similar_paths(&other.0.join("sub/privtae.rs"), &ws.0, None).is_empty());
+        assert_eq!(
+            suggest_similar_paths(&other.0.join("sub/pubilc.rs"), &ws.0, None),
+            [other.0.join("sub/public.rs")]
         );
     }
 }

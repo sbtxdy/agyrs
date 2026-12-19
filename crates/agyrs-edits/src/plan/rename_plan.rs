@@ -11,7 +11,8 @@ use crate::plan::planner::{
     build_write_plan_from_hunks, check_max_edit_file_size, read_and_plan_text_hunks,
 };
 use crate::types::{
-    DiskSnapshot, MAX_EDIT_FILE_BYTES, MergedEditEntry, MoveDestination, PlanOp, PlannedWrite,
+    DiskSnapshot, EditFailure, MAX_EDIT_FILE_BYTES, MergedEditEntry, MoveDestination, PlanOp,
+    PlannedWrite,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -420,7 +421,7 @@ struct MoveRenameState<'a> {
 
 fn resolve_move_destination(
     state: &mut MoveRenameState<'_>,
-    errors: &mut Vec<String>,
+    errors: &mut Vec<EditFailure>,
     conflicts: &LockConflicts,
     dir_cache: &DirCaseCache,
     cancel: Option<&CancellationToken>,
@@ -438,7 +439,7 @@ fn resolve_move_destination(
         }
         Err(err) => {
             state.status = MoveStatus::Failed;
-            errors.push(err);
+            errors.push(EditFailure::for_entry(state.item, err));
         }
     }
 }
@@ -447,7 +448,7 @@ pub(crate) fn plan_rename_batch(
     rename_entries: &[&MergedEditEntry],
     plans: &mut Vec<PlannedWrite>,
     confirmed_vacated_keys: &mut HashSet<String>,
-    errors: &mut Vec<String>,
+    errors: &mut Vec<EditFailure>,
     options: super::planner::HunkOptions<'_>,
     conflicts: &LockConflicts,
     dir_cache: &DirCaseCache,
@@ -468,7 +469,20 @@ pub(crate) fn plan_rename_batch(
         let src_key = normalize_path_key(&actual_src_path);
         let dst_key = normalize_path_key(&effective_dest_path);
         if src_key == dst_key {
-            plan_same_key_rename(item, plans, errors, options, conflicts, dir_cache);
+            let mut same_key_errors = Vec::new();
+            plan_same_key_rename(
+                item,
+                plans,
+                &mut same_key_errors,
+                options,
+                conflicts,
+                dir_cache,
+            );
+            errors.extend(
+                same_key_errors
+                    .into_iter()
+                    .map(|err| EditFailure::for_entry(item, err)),
+            );
             continue;
         }
         idx_by_src_key.insert(src_key.clone(), move_states.len());
@@ -491,7 +505,10 @@ pub(crate) fn plan_rename_batch(
             Ok(source) => state.source = Some(source),
             Err(errs) => {
                 state.status = MoveStatus::Failed;
-                errors.extend(errs);
+                errors.extend(
+                    errs.into_iter()
+                        .map(|err| EditFailure::for_entry(state.item, err)),
+                );
                 continue;
             }
         }

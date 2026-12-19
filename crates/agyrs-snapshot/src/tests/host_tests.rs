@@ -252,7 +252,7 @@ fn snapshot_distinguishes_missing_unreadable_and_expired_scans_from_negative_evi
         Languages::from_scan(ws.path(), scan, until).filter("typescript")
     };
     assert_eq!(status(&scan, deadline), "detection incomplete");
-    scan.record_subdir("packages".into(), None);
+    scan.record_subdir("packages".into(), tree::SubdirRead::Unreadable);
     assert_eq!(status(&scan, deadline), "detection incomplete");
     let mut scan = tree::scan_workspace_entries(ws.path(), deadline);
     tree::prefetch_subdirs_parallel(ws.path(), &mut scan, vec!["packages".into()], deadline);
@@ -272,5 +272,50 @@ fn snapshot_distinguishes_missing_unreadable_and_expired_scans_from_negative_evi
     assert_eq!(
         Languages::from_scan(deeper.path(), &scan, deadline).filter("typescript"),
         "detection incomplete"
+    );
+}
+
+#[test]
+fn subdir_scan_timeout_preserves_timed_out_summary_and_distinguishes_unreadable() {
+    use crate::tree;
+    use std::time::{Duration, Instant};
+
+    let ws = TempDirGuard::new("subdir-timeout");
+    fs::create_dir_all(ws.path().join("slow")).unwrap();
+    fs::create_dir_all(ws.path().join("unreadable")).unwrap();
+    fs::write(ws.path().join("slow/lib.rs"), "").unwrap();
+
+    let future = Instant::now() + Duration::from_secs(30);
+    let mut scan = tree::scan_workspace_entries(ws.path(), future);
+    assert!(scan.is_ready());
+    let expired = Instant::now();
+    assert!(matches!(
+        tree::read_subdir_once(&ws.path().join("slow"), expired, &[&scan.root_ignore]),
+        tree::SubdirRead::TimedOut
+    ));
+    assert!(matches!(
+        tree::read_subdir_once(&ws.path().join("missing-dir"), future, &[&scan.root_ignore]),
+        tree::SubdirRead::Unreadable
+    ));
+
+    scan.record_subdir("slow".into(), tree::SubdirRead::TimedOut);
+    scan.record_subdir("unreadable".into(), tree::SubdirRead::Unreadable);
+    assert!(scan.entry_errors);
+
+    let filtered_top = vec![
+        tree::TopEntry {
+            name: "slow".into(),
+            is_dir: true,
+        },
+        tree::TopEntry {
+            name: "unreadable".into(),
+            is_dir: true,
+        },
+    ];
+    let tree_text = tree::format_two_level_tree_from_scan(ws.path(), &scan, &filtered_top, future)
+        .expect("layout text");
+    assert!(
+        tree_text.contains("(1 dir skipped; scan timed out)"),
+        "{tree_text}"
     );
 }

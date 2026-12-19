@@ -565,6 +565,7 @@ proptest! {
             idx: 0,
             display_path: "prop.txt",
             symbols: &|| &[],
+            resolve_symbol: &|_| None,
             has_range: false,
             range_note: "",
         };
@@ -639,6 +640,7 @@ proptest! {
                 idx: 0,
                 display_path: "prop.txt",
                 symbols: &|| &[],
+            resolve_symbol: &|_| None,
                 has_range: false,
                 range_note: "",
             };
@@ -700,6 +702,7 @@ proptest! {
             idx: 0,
             display_path: "prop.txt",
             symbols: &|| &[],
+            resolve_symbol: &|_| None,
             has_range: false,
             range_note: "",
         };
@@ -750,6 +753,7 @@ proptest! {
             idx: 0,
             display_path: "prop.txt",
             symbols: &|| &[],
+            resolve_symbol: &|_| None,
             has_range: false,
             range_note: "",
         };
@@ -811,6 +815,7 @@ proptest! {
                 idx: 0,
                 display_path: "prop.txt",
                 symbols: &|| &[],
+            resolve_symbol: &|_| None,
                 has_range: false,
                 range_note: "",
             };
@@ -899,6 +904,7 @@ proptest! {
             idx: 0,
             display_path: "prop.txt",
             symbols: &|| &[],
+            resolve_symbol: &|_| None,
             has_range: false,
             range_note: "",
         };
@@ -1024,6 +1030,7 @@ proptest! {
             idx: 0,
             display_path: "prop.txt",
             symbols: &|| &[],
+            resolve_symbol: &|_| None,
             has_range: false,
             range_note: "",
         };
@@ -1064,6 +1071,7 @@ proptest! {
             idx: 0,
             display_path: "prop.txt",
             symbols: &|| &[],
+            resolve_symbol: &|_| None,
             has_range: false,
             range_note: "",
         };

@@ -12,8 +12,8 @@ use crate::plan::hunk_plan::{count_lines, plan_hunks_for_content};
 use crate::plan::matcher::get_line_info;
 use crate::plan::rename_plan::plan_rename_batch;
 use crate::types::{
-    CasMetadata, DiskSnapshot, InsertMode, MAX_EDIT_FILE_BYTES, MatchSpan, MergedEditEntry, PlanOp,
-    PlannedWrite, SymbolEditKind,
+    CasMetadata, DiskSnapshot, EditFailure, InsertMode, MAX_EDIT_FILE_BYTES, MatchSpan,
+    MergedEditEntry, PlanOp, PlannedWrite, SymbolEditKind,
 };
 use agyrs_core::encoding::{
     RequestedEncoding, decode_text_buffer_with_gb_fallback, normalize_crlf_cow,
@@ -91,6 +91,15 @@ impl<'a> HunkSource<'a> {
                     analyzer.extract_symbols_from_str(self.path, self.text)
                 })
         })
+    }
+
+    pub(super) fn resolve_symbol(&self, selector: &str) -> Option<(usize, usize)> {
+        let analyzer = self
+            .analyzer
+            .filter(|analyzer| analyzer.is_supported_path(self.path))?;
+        analyzer
+            .resolve_symbol_range(selector, self.symbols(), self.path, self.text)
+            .ok()
     }
 
     fn symbol_analyzer(&self, unsupported: &str) -> Result<&dyn AstAnalyzer, String> {
@@ -606,11 +615,21 @@ pub(crate) fn plan_delete_entry(
     plans.push(plan);
 }
 
+#[cfg(test)]
 pub(crate) fn plan_batch_entries(
     all_entries: &[MergedEditEntry],
     options: HunkOptions<'_>,
     conflicts: &LockConflicts,
 ) -> (Vec<PlannedWrite>, Vec<String>) {
+    let (plans, failures) = plan_batch_entries_indexed(all_entries, options, conflicts);
+    (plans, failures.into_iter().map(|f| f.message).collect())
+}
+
+pub(crate) fn plan_batch_entries_indexed(
+    all_entries: &[MergedEditEntry],
+    options: HunkOptions<'_>,
+    conflicts: &LockConflicts,
+) -> (Vec<PlannedWrite>, Vec<EditFailure>) {
     let mut plans = Vec::new();
     let mut errors = Vec::new();
     let mut confirmed_vacated_keys = HashSet::new();
@@ -631,14 +650,20 @@ pub(crate) fn plan_batch_entries(
 
     let dir_cache = DirCaseCache::default();
     for item in deletes {
+        let mut delete_errors = Vec::new();
         plan_delete_entry(
             item,
             &mut plans,
             &mut confirmed_vacated_keys,
-            &mut errors,
+            &mut delete_errors,
             conflicts,
             &dir_cache,
             options.cancel,
+        );
+        errors.extend(
+            delete_errors
+                .into_iter()
+                .map(|err| EditFailure::for_entry(item, err)),
         );
     }
     if !renames.is_empty() {
@@ -653,11 +678,17 @@ pub(crate) fn plan_batch_entries(
         );
     }
     let plan_hunk = |item: &&MergedEditEntry| {
-        read_and_plan_text_hunks(&item.write_target_path, item, false, options, conflicts).map(
-            |planned| build_write_plan_from_hunks(item.write_target_path.clone(), item, planned),
-        )
+        read_and_plan_text_hunks(&item.write_target_path, item, false, options, conflicts)
+            .map(|planned| {
+                build_write_plan_from_hunks(item.write_target_path.clone(), item, planned)
+            })
+            .map_err(|errs| {
+                errs.into_iter()
+                    .map(|err| EditFailure::for_entry(item, err))
+                    .collect::<Vec<_>>()
+            })
     };
-    let planned_hunks: Vec<Result<PlannedWrite, Vec<String>>> = if hunks.len() >= 2 {
+    let planned_hunks: Vec<Result<PlannedWrite, Vec<EditFailure>>> = if hunks.len() >= 2 {
         hunks.par_iter().map(plan_hunk).collect()
     } else {
         hunks.iter().map(plan_hunk).collect()
@@ -681,9 +712,13 @@ pub(crate) fn plan_batch_entries(
             &dir_cache,
             options.cancel,
         );
-        (p, e)
+        let failures = e
+            .into_iter()
+            .map(|err| EditFailure::for_entry(item, err))
+            .collect::<Vec<_>>();
+        (p, failures)
     };
-    let planned_creates: Vec<(Vec<PlannedWrite>, Vec<String>)> = if creates.len() >= 2 {
+    let planned_creates: Vec<(Vec<PlannedWrite>, Vec<EditFailure>)> = if creates.len() >= 2 {
         creates.par_iter().map(plan_create).collect()
     } else {
         creates.iter().map(plan_create).collect()

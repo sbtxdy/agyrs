@@ -784,13 +784,37 @@ fn match_ancestor_chain(
     false
 }
 
+fn exact_qualified_chain_matches(ancestors: &[&str], sym_name: &str, raw_lower: &str) -> bool {
+    if ancestors.is_empty() || raw_lower.is_empty() {
+        return false;
+    }
+    let Some((_, raw_leaf)) = raw_lower.rsplit_once("::") else {
+        return false;
+    };
+    let sym_lower = sym_name.to_lowercase();
+    if raw_leaf != sym_lower {
+        return false;
+    }
+    let mut suffix = sym_lower;
+    for &anc in ancestors.iter().rev() {
+        suffix = format!("{}::{suffix}", anc.to_lowercase());
+        if suffix == raw_lower {
+            return true;
+        }
+    }
+    false
+}
+
 fn rank_qualified_match(
     ancestors: &[&str],
     sym: &OutlineSymbol,
     raw_lower: &str,
     segments: &[String],
 ) -> MatchRank {
-    if !raw_lower.is_empty() && sym.name.to_lowercase() == raw_lower {
+    if !raw_lower.is_empty()
+        && (sym.name.to_lowercase() == raw_lower
+            || exact_qualified_chain_matches(ancestors, &sym.name, raw_lower))
+    {
         return MatchRank::ExactBoth;
     }
     let mut expanded_ancs: Vec<&str> = Vec::with_capacity(ancestors.len() + 2);
@@ -837,4 +861,59 @@ fn rank_qualified_match(
         return MatchRank::SubstrBoth;
     }
     MatchRank::None
+}
+
+#[cfg(test)]
+mod qualified_chain_tests {
+    use super::*;
+
+    fn sym(name: &str, kind: &str, children: Vec<OutlineSymbol>) -> OutlineSymbol {
+        OutlineSymbol {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            start_line: 1,
+            end_line: 10,
+            decl_line: 0,
+            name_position: None,
+            exported: true,
+            inline_test: false,
+            detail: None,
+            fields: Vec::new(),
+            children,
+        }
+    }
+
+    #[test]
+    fn qualified_exact_match_preserves_nested_and_path_qualified_trait_impls() {
+        let tree = vec![
+            sym(
+                "Display for Foo",
+                "impl",
+                vec![sym("fmt", "method", vec![sym("helper", "fn", vec![])])],
+            ),
+            sym(
+                "inner",
+                "mod",
+                vec![sym(
+                    "std::fmt::Display for Bar",
+                    "impl",
+                    vec![sym("fmt", "method", vec![sym("helper", "fn", vec![])])],
+                )],
+            ),
+        ];
+
+        for query in [
+            "Display for Foo::fmt::helper",
+            "inner::std::fmt::Display for Bar::fmt",
+            "std::fmt::Display for Bar::fmt",
+            "inner::std::fmt::Display for Bar::fmt::helper",
+        ] {
+            let names = [query.to_string()];
+            let (_, filter) =
+                SymbolFilter::compile_request(None, Some(names.as_slice())).expect("compile");
+            let flat = filter_and_flatten_symbols(&tree, false, filter.as_ref(), None);
+            let hits: Vec<_> = flat.iter().filter(|s| s.is_match).collect();
+            assert_eq!(hits.len(), 1, "query={query:?} hits={hits:?}");
+        }
+    }
 }

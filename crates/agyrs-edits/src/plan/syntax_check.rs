@@ -2,7 +2,7 @@
 //! and byte-budgeted warning rendering.
 
 use crate::commit::fs_ops::normalize_path_key;
-use crate::types::{PlanOp, PlannedWrite, SyntaxCheckMode};
+use crate::types::{EditFailure, PlanOp, PlannedWrite, SyntaxCheckMode};
 use agyrs_core::encoding::{
     RequestedEncoding, decode_text_buffer_with_gb_fallback, normalize_crlf_cow,
 };
@@ -30,7 +30,7 @@ enum PlanSyntax {
 
 pub(crate) struct SyntaxPreflightResult {
     pub(crate) valid_plans: Vec<PlannedWrite>,
-    pub(crate) errors: Vec<String>,
+    pub(crate) errors: Vec<EditFailure>,
     pub(crate) warnings: Vec<SyntaxWarningEntry>,
     pub(crate) status: &'static str,
 }
@@ -394,21 +394,37 @@ pub(crate) fn run_syntax_preflight(
             for (plan, result) in plans.into_iter().zip(issues_per_plan) {
                 let rel_path = plan.effective_rel_path();
                 match result {
-                    PlanSyntax::MissingGrammar(name) => errors.push(format!(
-                        "{rel_path}: {}",
-                        agyrs_core::lang::grammar_unavailable(name)
+                    PlanSyntax::MissingGrammar(name) => errors.push(EditFailure::for_plan(
+                        &plan,
+                        rel_path,
+                        format!(
+                            "{rel_path}: {}",
+                            agyrs_core::lang::grammar_unavailable(name)
+                        ),
                     )),
-                    PlanSyntax::Skipped if plan.has_ast && !plan.is_no_op => errors.push(format!(
-                        "{rel_path}: AST rewrite requires an available syntax check"
-                    )),
+                    PlanSyntax::Skipped if plan.has_ast && !plan.is_no_op => {
+                        errors.push(EditFailure::for_plan(
+                            &plan,
+                            rel_path,
+                            format!("{rel_path}: AST rewrite requires an available syntax check"),
+                        ))
+                    }
                     PlanSyntax::Checked(issues) if !issues.is_empty() => {
                         for issue in issues.iter().take(MAX_REPORTED_SYNTAX_ISSUES) {
-                            errors.push(format_issue_line(rel_path, issue, " "));
+                            errors.push(EditFailure::for_plan(
+                                &plan,
+                                rel_path,
+                                format_issue_line(rel_path, issue, " "),
+                            ));
                         }
                         if issues.len() > MAX_REPORTED_SYNTAX_ISSUES {
-                            errors.push(format!(
-                                "{rel_path}: ... (+{} more syntax issue(s))",
-                                issues.len() - MAX_REPORTED_SYNTAX_ISSUES
+                            errors.push(EditFailure::for_plan(
+                                &plan,
+                                rel_path,
+                                format!(
+                                    "{rel_path}: ... (+{} more syntax issue(s))",
+                                    issues.len() - MAX_REPORTED_SYNTAX_ISSUES
+                                ),
                             ));
                         }
                     }
@@ -435,9 +451,13 @@ pub(crate) fn run_syntax_preflight(
                         if let Some(vacator_rel) =
                             find_dropped_vacator_for_plan(&plan, &dropped_vacator_keys)
                         {
-                            errors.push(format!(
-                                "{}: skipped because vacating rename '{vacator_rel}' failed syntax check",
-                                plan.rel_path
+                            errors.push(EditFailure::for_plan(
+                                &plan,
+                                &plan.rel_path,
+                                format!(
+                                    "{}: skipped because vacating rename '{vacator_rel}' failed syntax check",
+                                    plan.rel_path
+                                ),
                             ));
                             if matches!(plan.op, PlanOp::MoveRename(_)) {
                                 insert_dropped_vacator_keys(

@@ -83,7 +83,7 @@ pub(crate) fn format_match_line_range(
     }
 }
 
-fn enclosing_callable(symbols: &[OutlineSymbol], line: usize) -> Option<(usize, String)> {
+fn enclosing_callable(symbols: &[OutlineSymbol], line: usize) -> Option<(usize, usize, Vec<&str>)> {
     let mut enclosing = symbols
         .iter()
         .filter(|symbol| (symbol.start_line..=symbol.end_line).contains(&line));
@@ -92,24 +92,84 @@ fn enclosing_callable(symbols: &[OutlineSymbol], line: usize) -> Option<(usize, 
     if enclosing.next().is_some() || symbol.name.is_empty() || symbol.name.contains(['\r', '\n']) {
         return None;
     }
-    if let Some((start, child)) = enclosing_callable(&symbol.children, line) {
-        return Some((start, format!("{}::{child}", symbol.name)));
+    if let Some((start, end, mut chain)) = enclosing_callable(&symbol.children, line) {
+        chain.insert(0, symbol.name.as_str());
+        return Some((start, end, chain));
     }
     matches!(
         symbol.kind.as_str(),
         "fn" | "function" | "method" | "constructor" | "lambda" | "test"
     )
-    .then(|| (symbol.start_line, symbol.name.clone()))
+    .then(|| {
+        (
+            symbol.start_line,
+            symbol.end_line,
+            vec![symbol.name.as_str()],
+        )
+    })
 }
 
-fn grouped_match_lines(symbols: &[OutlineSymbol], lines: &[usize]) -> Option<(String, usize)> {
+fn strip_generic_and_last_path_seg(part: &str) -> &str {
+    let no_gen = part.split('<').next().unwrap_or(part).trim();
+    no_gen
+        .rsplit("::")
+        .next()
+        .unwrap_or(no_gen)
+        .rsplit('.')
+        .next()
+        .unwrap_or(no_gen)
+        .trim()
+}
+
+fn pick_symbol_selector(
+    chain: &[&str],
+    start_line: usize,
+    end_line: usize,
+    resolve_symbol: &dyn Fn(&str) -> Option<(usize, usize)>,
+) -> Option<(String, bool)> {
+    let target_span = (start_line.max(1), end_line);
+    let raw = chain.join("::");
+    let fits = |name: &str| name.chars().count() <= MAX_AMBIGUOUS_LINE_CHARS;
+    let resolves_uniquely = |name: &str| fits(name) && resolve_symbol(name) == Some(target_span);
+
+    if resolves_uniquely(&raw) {
+        return Some((raw, true));
+    }
+    if let [leaf] = chain {
+        let top_level = format!("::{leaf}");
+        if resolves_uniquely(&top_level) {
+            return Some((top_level, true));
+        }
+    } else if let [owner, leaf] = chain
+        && let Some((tr, ty)) = owner.split_once(" for ")
+    {
+        for base in [
+            strip_generic_and_last_path_seg(ty),
+            strip_generic_and_last_path_seg(tr),
+        ] {
+            if !base.is_empty() {
+                let candidate = format!("{base}::{leaf}");
+                if resolves_uniquely(&candidate) {
+                    return Some((candidate, true));
+                }
+            }
+        }
+    }
+    fits(&raw).then_some((raw, false))
+}
+
+fn grouped_match_lines(
+    symbols: &[OutlineSymbol],
+    resolve_symbol: &dyn Fn(&str) -> Option<(usize, usize)>,
+    lines: &[usize],
+) -> Option<(String, usize, bool)> {
     let mut distinct = lines.chunk_by(|a, b| a == b).map(|chunk| chunk[0]);
     let mut groups: Vec<(usize, String, String)> = Vec::new();
+    let mut all_resolvable = true;
     for line in distinct.by_ref().take(MAX_AMBIGUOUS_SNIPPETS) {
-        let (start, name) = enclosing_callable(symbols, line)?;
-        if name.chars().count() > MAX_AMBIGUOUS_LINE_CHARS {
-            return None;
-        }
+        let (start, end, chain) = enclosing_callable(symbols, line)?;
+        let (name, resolvable) = pick_symbol_selector(&chain, start, end, resolve_symbol)?;
+        all_resolvable &= resolvable;
         if let Some((first, _, rows)) = groups.iter_mut().find(|(_, owner, _)| *owner == name) {
             if *first != start {
                 return None;
@@ -128,7 +188,7 @@ fn grouped_match_lines(symbols: &[OutlineSymbol], lines: &[usize]) -> Option<(St
     if omitted > 0 {
         let _ = write!(out, "\n  ... (+{omitted} more match lines)");
     }
-    Some((out, groups.len()))
+    Some((out, groups.len(), all_resolvable))
 }
 
 pub(super) fn format_hunk_ambiguity(
@@ -136,8 +196,11 @@ pub(super) fn format_hunk_ambiguity(
     match_lines: &[usize],
     advice: &str,
 ) -> String {
-    if let Some((mut out, groups)) = grouped_match_lines((ctx.symbols)(), match_lines) {
+    if let Some((mut out, groups, all_resolvable)) =
+        grouped_match_lines((ctx.symbols)(), ctx.resolve_symbol, match_lines)
+    {
         if groups > 1
+            && all_resolvable
             && ctx.hunk.symbol.is_none()
             && ctx.hunk.end_target.is_none()
             && ctx.hunk.patch_anchor.is_none()

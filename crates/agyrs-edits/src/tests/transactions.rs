@@ -216,9 +216,10 @@ fn failed_rollback_preserves_agy_bak_backup_on_disk_and_reports_incomplete_rollb
 #[test]
 fn best_effort_preview_labels_packed_and_omitted_successes_as_validated() {
     use crate::render::format::{PartialResultParams, format_best_effort_partial_result};
+    use crate::types::EditFailure;
 
     let lines = ["- short.txt".to_string(), "x".repeat(600)];
-    let errors = ["bad.txt".to_string()];
+    let errors = [EditFailure::unattributed("bad.txt".to_string())];
     for (summary_lines, expected) in [
         (
             &lines[..],
@@ -229,8 +230,6 @@ fn best_effort_preview_labels_packed_and_omitted_successes_as_validated() {
         let text = format_best_effort_partial_result(&PartialResultParams {
             partial_header: "Partial dry-run",
             errors: &errors,
-            entries: &[],
-            plans: &[],
             summary_lines,
             no_op_count: 0,
             dry_run: true,

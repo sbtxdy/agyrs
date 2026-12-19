@@ -267,7 +267,7 @@ pub(crate) fn build_manifest_summary_from_scan(
                 break;
             }
             let path = workspace_dir.join(&sub);
-            if !scan.subdirs.contains_key(&sub) && !scan.unreadable_subdirs.contains(&sub) {
+            if !scan.has_subdir_result(&sub) {
                 let result = read_subdir_once(&path, deadline, &[&scan.root_ignore]);
                 scan.record_subdir(sub.clone(), result);
             }

@@ -55,7 +55,14 @@ pub(crate) struct WorkspaceDirScan {
     pub(crate) top_rule_file_sizes: HashMap<String, u64>,
     pub(crate) subdirs: HashMap<String, SubdirScan>,
     pub(crate) unreadable_subdirs: HashSet<String>,
+    pub(crate) timed_out_subdirs: HashSet<String>,
     pub(crate) entry_errors: bool,
+}
+
+pub(crate) enum SubdirRead {
+    Ready(Box<SubdirScan>),
+    TimedOut,
+    Unreadable,
 }
 
 #[derive(Default)]
@@ -71,12 +78,25 @@ impl WorkspaceDirScan {
         matches!(self.status, RootScanStatus::Ready)
     }
 
-    pub(crate) fn record_subdir(&mut self, name: String, result: Option<SubdirScan>) {
-        if let Some(subdir) = result {
-            self.entry_errors |= subdir.incomplete;
-            self.subdirs.insert(name, subdir);
-        } else {
-            self.unreadable_subdirs.insert(name);
+    pub(crate) fn has_subdir_result(&self, name: &str) -> bool {
+        self.subdirs.contains_key(name)
+            || self.unreadable_subdirs.contains(name)
+            || self.timed_out_subdirs.contains(name)
+    }
+
+    pub(crate) fn record_subdir(&mut self, name: String, result: SubdirRead) {
+        match result {
+            SubdirRead::Ready(subdir) => {
+                self.entry_errors |= subdir.incomplete;
+                self.subdirs.insert(name, *subdir);
+            }
+            SubdirRead::TimedOut => {
+                self.entry_errors = true;
+                self.timed_out_subdirs.insert(name);
+            }
+            SubdirRead::Unreadable => {
+                self.unreadable_subdirs.insert(name);
+            }
         }
     }
 }
@@ -344,11 +364,7 @@ pub(crate) fn prefetch_subdirs_parallel(
     let mut seen = HashSet::new();
     let unique: Vec<String> = subdirs
         .into_iter()
-        .filter(|name| {
-            !scan.subdirs.contains_key(name)
-                && !scan.unreadable_subdirs.contains(name)
-                && seen.insert(name.clone())
-        })
+        .filter(|name| !scan.has_subdir_result(name) && seen.insert(name.clone()))
         .collect();
     if unique.is_empty() {
         return;
@@ -368,7 +384,7 @@ pub(crate) fn prefetch_subdirs_parallel(
     let root_ignore = &scan.root_ignore;
     let workers = unique.len().min(4);
     let next_idx = AtomicUsize::new(0);
-    let results: Vec<(String, Option<SubdirScan>)> = std::thread::scope(|s| {
+    let results: Vec<(String, SubdirRead)> = std::thread::scope(|s| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
             let next_ref = &next_idx;
@@ -408,16 +424,18 @@ pub(crate) fn read_subdir_once(
     path: &Path,
     deadline: Instant,
     ancestors: &[&RootIgnore],
-) -> Option<SubdirScan> {
+) -> SubdirRead {
     if Instant::now() >= deadline {
-        return None;
+        return SubdirRead::TimedOut;
     }
-    let read_dir = std::fs::read_dir(path).ok()?;
+    let Ok(read_dir) = std::fs::read_dir(path) else {
+        return SubdirRead::Unreadable;
+    };
     let mut scan = SubdirScan::default();
     let mut ignore_files = Vec::new();
     for entry in read_dir {
         if Instant::now() >= deadline {
-            return None;
+            return SubdirRead::TimedOut;
         }
         let Ok(entry) = entry else {
             scan.incomplete = true;
@@ -453,7 +471,7 @@ pub(crate) fn read_subdir_once(
             .filter(|entry| !entry.is_dir)
             .map(|entry| entry.name.clone()),
     );
-    Some(scan)
+    SubdirRead::Ready(Box::new(scan))
 }
 
 pub(crate) fn format_two_level_tree_from_scan(
@@ -490,18 +508,31 @@ pub(crate) fn format_two_level_tree_from_scan(
         let item = if entry.is_dir {
             if let Some(cached) = scan.subdirs.get(&entry.name) {
                 build_child_tree_entry(&entry.name, Some(&cached.entries), max_sub_entries, false)
+            } else if scan.timed_out_subdirs.contains(&entry.name) {
+                build_child_tree_entry(&entry.name, None, max_sub_entries, true)
             } else if scan.unreadable_subdirs.contains(&entry.name) {
                 build_child_tree_entry(&entry.name, None, max_sub_entries, false)
             } else if Instant::now() >= deadline {
                 build_child_tree_entry(&entry.name, None, max_sub_entries, true)
             } else {
-                let fresh = read_subdir_once(
+                match read_subdir_once(
                     &workspace_dir.join(&entry.name),
                     deadline,
                     &[&scan.root_ignore],
-                )
-                .map(|subdir| subdir.entries);
-                build_child_tree_entry(&entry.name, fresh.as_deref(), max_sub_entries, false)
+                ) {
+                    SubdirRead::Ready(subdir) => build_child_tree_entry(
+                        &entry.name,
+                        Some(&subdir.entries),
+                        max_sub_entries,
+                        false,
+                    ),
+                    SubdirRead::TimedOut => {
+                        build_child_tree_entry(&entry.name, None, max_sub_entries, true)
+                    }
+                    SubdirRead::Unreadable => {
+                        build_child_tree_entry(&entry.name, None, max_sub_entries, false)
+                    }
+                }
             }
         } else {
             ScannedTreeEntry {

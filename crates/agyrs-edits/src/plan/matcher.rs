@@ -54,6 +54,7 @@ pub(crate) fn disambiguate_by_start_line_only(
 pub(crate) struct HunkMatchContext<'a> {
     pub(crate) normalized_content: &'a str,
     pub(crate) symbols: &'a dyn Fn() -> &'a [agyrs_core::OutlineSymbol],
+    pub(crate) resolve_symbol: &'a dyn Fn(&str) -> Option<(usize, usize)>,
     pub(crate) line_starts: &'a [usize],
     pub(crate) window_start: usize,
     pub(crate) window_end: usize,

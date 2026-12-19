@@ -87,6 +87,142 @@ impl B {
 }
 
 #[tokio::test]
+async fn ambiguous_hunk_symbol_hints_always_resolve_or_keep_line_advice() {
+    let dir = TestDir::new("hunk-symbol-hints");
+
+    // 1. Top-level function colliding with a method name hints `::work` so scoping succeeds.
+    let top_collision = dir.path().join("top_collision.rs");
+    fs::write(
+        &top_collision,
+        "fn work() {\n    ping();\n}\nimpl A {\n    fn work() {\n        ping();\n    }\n}\n",
+    )
+    .unwrap();
+    let mut top_args = json!({"dry_run": true, "edits": [{
+        "path": "top_collision.rs", "hunks": [{"target": "ping();", "replacement": "pong();"}]
+    }]});
+    let top_err = apply(&dir, top_args.clone()).await;
+    assert!(
+        top_err.is_error
+            && top_err.text.contains("::work")
+            && top_err.text.contains("A::work")
+            && top_err.text.contains("Hint: set symbol"),
+        "{}",
+        top_err.text
+    );
+    for selector in ["::work", "A::work"] {
+        top_args["edits"][0]["hunks"][0]["symbol"] = json!(selector);
+        let ok = apply(&dir, top_args.clone()).await;
+        assert!(!ok.is_error, "selector {selector} failed: {}", ok.text);
+    }
+
+    // 2. Qualified Rust trait impls hint selectors that resolve cleanly.
+    let trait_impls = dir.path().join("trait_impls.rs");
+    fs::write(
+        &trait_impls,
+        "impl std::fmt::Display for Foo {\n    fn fmt(&self) {\n        ping();\n    }\n}\nimpl std::fmt::Debug for Foo {\n    fn fmt(&self) {\n        ping();\n    }\n}\n",
+    )
+    .unwrap();
+    let mut trait_args = json!({"dry_run": true, "edits": [{
+        "path": "trait_impls.rs", "hunks": [{"target": "ping();", "replacement": "pong();"}]
+    }]});
+    let trait_err = apply(&dir, trait_args.clone()).await;
+    assert!(
+        trait_err.is_error
+            && trait_err.text.contains("std::fmt::Display for Foo::fmt")
+            && trait_err.text.contains("std::fmt::Debug for Foo::fmt")
+            && trait_err.text.contains("Hint: set symbol"),
+        "{}",
+        trait_err.text
+    );
+    for selector in [
+        "std::fmt::Display for Foo::fmt",
+        "std::fmt::Debug for Foo::fmt",
+    ] {
+        trait_args["edits"][0]["hunks"][0]["symbol"] = json!(selector);
+        let ok = apply(&dir, trait_args.clone()).await;
+        assert!(!ok.is_error, "selector {selector} failed: {}", ok.text);
+    }
+
+    // 3. Tuple trait impls that cannot be uniquely disambiguated by `symbol` keep line advice.
+    let unresolvable = dir.path().join("tuple_impls.rs");
+    fs::write(
+        &unresolvable,
+        "impl Trait for (A, B) {\n    fn run(&self) {\n        ping();\n    }\n}\nimpl Trait for (C, D) {\n    fn run(&self) {\n        ping();\n    }\n}\n",
+    )
+    .unwrap();
+    let tuple_err = apply(
+        &dir,
+        json!({"dry_run": true, "edits": [{
+            "path": "tuple_impls.rs", "hunks": [{"target": "ping();", "replacement": "pong();"}]
+        }]}),
+    )
+    .await;
+    assert!(
+        tuple_err.is_error
+            && !tuple_err.text.contains("Hint: set symbol")
+            && tuple_err.text.contains("Provide start_line/end_line"),
+        "{}",
+        tuple_err.text
+    );
+
+    // 4. Single tuple trait impl with a unique trait base still resolves via `Trait::run`.
+    let tuple_unique = dir.path().join("tuple_unique.rs");
+    fs::write(
+        &tuple_unique,
+        "impl SpecialTrait for (A, B) {\n    fn run(&self) {\n        ping();\n    }\n}\nfn run() {\n    ping();\n}\n",
+    )
+    .unwrap();
+    let mut unique_args = json!({"dry_run": true, "edits": [{
+        "path": "tuple_unique.rs", "hunks": [{"target": "ping();", "replacement": "pong();"}]
+    }]});
+    let unique_err = apply(&dir, unique_args.clone()).await;
+    assert!(
+        unique_err.is_error
+            && unique_err.text.contains("SpecialTrait::run")
+            && unique_err.text.contains("::run")
+            && unique_err.text.contains("Hint: set symbol"),
+        "{}",
+        unique_err.text
+    );
+    for selector in ["SpecialTrait::run", "::run"] {
+        unique_args["edits"][0]["hunks"][0]["symbol"] = json!(selector);
+        let ok = apply(&dir, unique_args.clone()).await;
+        assert!(!ok.is_error, "selector {selector} failed: {}", ok.text);
+    }
+
+    // 5. Three-level nested callables inside modules + trait impls (both bare and
+    // path-qualified) resolve cleanly when fed back as `symbol`.
+    let nested_trait = dir.path().join("nested_trait.rs");
+    fs::write(
+        &nested_trait,
+        "mod inner {\n    impl Display for Foo {\n        fn fmt(&self) {\n            ping();\n        }\n    }\n    impl std::fmt::Display for Bar {\n        fn fmt(&self) {\n            ping();\n        }\n    }\n}\n",
+    )
+    .unwrap();
+    let mut nested_args = json!({"dry_run": true, "edits": [{
+        "path": "nested_trait.rs", "hunks": [{"target": "ping();", "replacement": "pong();"}]
+    }]});
+    let nested_err = apply(&dir, nested_args.clone()).await;
+    assert!(
+        nested_err.is_error
+            && nested_err.text.contains("inner::Display for Foo::fmt")
+            && nested_err
+                .text
+                .contains("inner::std::fmt::Display for Bar::fmt")
+            && nested_err.text.contains("Hint: set symbol"),
+        "{}",
+        nested_err.text
+    );
+    for selector in [
+        "inner::Display for Foo::fmt",
+        "inner::std::fmt::Display for Bar::fmt",
+    ] {
+        nested_args["edits"][0]["hunks"][0]["symbol"] = json!(selector);
+        let ok = apply(&dir, nested_args.clone()).await;
+        assert!(!ok.is_error, "selector {selector} failed: {}", ok.text);
+    }
+}
+
+#[tokio::test]
 async fn plan_id_binds_inputs_options_session_cwd_and_raw_bytes() {
     let dir = TestDir::new("plan-id");
     let other = TestDir::new("plan-id-other");

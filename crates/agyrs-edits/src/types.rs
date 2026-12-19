@@ -549,3 +549,37 @@ impl PlannedWrite {
         }
     }
 }
+
+#[derive(Debug, Clone)]
+pub(crate) struct EditFailure {
+    pub(crate) request_indices: Vec<usize>,
+    pub(crate) rel_path: Option<String>,
+    pub(crate) message: String,
+}
+
+impl EditFailure {
+    pub(crate) fn for_entry(entry: &MergedEditEntry, message: String) -> Self {
+        Self {
+            request_indices: entry.request_indices.clone(),
+            rel_path: Some(entry.rel_path.clone()),
+            message,
+        }
+    }
+
+    pub(crate) fn for_plan(plan: &PlannedWrite, rel_path: &str, message: String) -> Self {
+        Self {
+            request_indices: plan.request_indices.clone(),
+            rel_path: Some(rel_path.to_owned()),
+            message,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unattributed(message: String) -> Self {
+        Self {
+            request_indices: Vec::new(),
+            rel_path: None,
+            message,
+        }
+    }
+}

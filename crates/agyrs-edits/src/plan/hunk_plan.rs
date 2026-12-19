@@ -602,6 +602,7 @@ pub(crate) fn plan_hunks_for_content(
         let ctx = HunkMatchContext {
             normalized_content,
             symbols: &|| source.symbols(),
+            resolve_symbol: &|name| source.resolve_symbol(name),
             line_starts: &line_starts,
             window_start,
             window_end,

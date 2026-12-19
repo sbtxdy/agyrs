@@ -7,7 +7,7 @@ use crate::commit::fs_ops::{
 };
 use crate::commit::identity::reject_if_hardlinked;
 use crate::lock_diagnostics::{LockConflicts, is_lock_conflict};
-use crate::types::{CasMetadata, DiskSnapshot, PlanOp, PlannedWrite};
+use crate::types::{CasMetadata, DiskSnapshot, EditFailure, PlanOp, PlannedWrite};
 use agyrs_core::paths::{strip_windows_verbatim_if_short, to_posix_path, to_windows_io_path};
 use agyrs_core::workspace::{FileChangeStamp, FileFingerprint};
 use rayon::prelude::*;
@@ -33,6 +33,7 @@ pub(crate) struct CasVerificationResult {
     pub(crate) stale_count: usize,
     pub(crate) stale_paths: Vec<PathBuf>,
     pub(crate) errors: Vec<String>,
+    pub(crate) failures: Vec<EditFailure>,
 }
 
 pub(super) fn format_cas_conflict(rel_path: &str) -> String {
@@ -336,6 +337,7 @@ where
 
     let mut fresh_plans = Vec::with_capacity(plans.len());
     let mut errors = Vec::new();
+    let mut failures = Vec::new();
     let mut seen_errors = HashSet::new();
     let mut stale_count = 0usize;
     let mut stale_paths = Vec::new();
@@ -343,15 +345,25 @@ where
     for (i, plan) in plans.into_iter().enumerate() {
         if failed_indices.contains(&i) {
             stale_count += 1;
+            let rel_path = plan.effective_rel_path().to_owned();
             if let Some(target) = plan.rename_target_path() {
                 stale_paths.push(target.to_owned());
             }
-            stale_paths.push(plan.write_target_path);
-            if let Some(msg) = error_by_index.remove(&i)
-                && seen_errors.insert(msg.clone())
-            {
-                errors.push(msg);
+            if let Some(msg) = error_by_index.remove(&i) {
+                let failure_path = if msg
+                    .strip_prefix(rel_path.as_str())
+                    .is_some_and(|rest| rest.starts_with([':', ' ']))
+                {
+                    rel_path.as_str()
+                } else {
+                    plan.rel_path.as_str()
+                };
+                failures.push(EditFailure::for_plan(&plan, failure_path, msg.clone()));
+                if seen_errors.insert(msg.clone()) {
+                    errors.push(msg);
+                }
             }
+            stale_paths.push(plan.write_target_path);
         } else {
             fresh_plans.push(plan);
         }
@@ -362,6 +374,7 @@ where
         stale_count,
         stale_paths,
         errors,
+        failures,
     }
 }
 
