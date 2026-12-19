@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url'
 import { scoreDiagnostics, summarizeDiagnostics } from './phase1-diagnostics.mjs'
 import { findDeclarationLine, scoreRanking, summarizeRanking } from './phase1-ranking.mjs'
 import { buildIsolatedEnv } from './sandbox-env.mjs'
-import { NativeStdioMcpClient } from './shell-blackbox/client.mjs'
+import { NativeStdioMcpClient, toolText } from './shell-blackbox/client.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const executable = resolve(process.env.AGYRS_UNIFIED_BIN || join(root, 'target/release/agyrs.exe'))
@@ -62,7 +62,7 @@ async function workspace(context, { wireLimit = defaultBudget, layout } = {}) {
   async function call(name, args, expectError = false) {
     const id = client.nextId
     const result = await client.callTool({ name, arguments: args })
-    const text = result.content.map(entry => entry.text).join('\n')
+    const text = toolText(result)
     assert.equal(Boolean(result.isError), expectError, `${name}: ${text}`)
     const bytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result }))
     assert.ok(bytes <= wireLimit, `${name}: ${bytes} bytes on the wire`)
@@ -277,6 +277,11 @@ test('history ranking checks source comments and the expected function at that r
   assert.equal(score('3  normalize (L2)  call()').rank, 1)
   assert.throws(() => scoreRanking('## Unknown', { complete: true }, targets), /Implementation/)
   assert.throws(() => score('6  invalid'), /Invalid location/)
+
+  const imports = [{ path: 'src/b.rs', symbol: null, lines: ['use crate::normalize;'] }]
+  const ancillary = scoreRanking('## Implementation\nsrc/b.rs:1  use crate::normalize;', {}, imports)
+  assert.equal(ancillary.rank, null)
+  assert.equal(ancillary.implementation[0].evidence, 'path_only')
 
   for (const firstLine of ['use std::fmt;', '//! module doc', '']) {
     const linked = [{ path: 'src/ledger.rs', lines: [firstLine, 'fn settle() {}'] }]

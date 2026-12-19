@@ -1,6 +1,11 @@
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
 
+// Resolve the first reply before a repeat read can return Unchanged.
+export function toolText(result) {
+  return result.structuredContent?.text ?? result.content?.map(part => part.text ?? '').join('\n') ?? result.message ?? ''
+}
+
 export class NativeStdioMcpClient {
   constructor(clientInfo, opts = {}) {
     this.clientInfo = clientInfo

@@ -6,10 +6,10 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
 import { pathToFileURL } from 'node:url'
-import { NativeStdioMcpClient } from '../shell-blackbox/client.mjs'
+import { NativeStdioMcpClient, toolText } from '../shell-blackbox/client.mjs'
 import { buildIsolatedEnv } from '../sandbox-env.mjs'
 import {
-  root, executable, options, original, FULL_TOOLS_ARG, connect, editRequest, call, text,
+  root, executable, options, original, FULL_TOOLS_ARG, connect, editRequest, call, shell, text,
 } from './support.mjs'
 
 test('host profile aligns advertised and actual code and compact shell budgets', options, async t => {
@@ -74,7 +74,7 @@ test('opt-in read budget keeps short slices, extends only for a complete page an
     const read = async args => {
       const result = await call(client, 'read_slices', { cwd: dir, ...args })
       assert.equal(result.isError, false, text(result))
-      const body = result.structuredContent.text ?? text(result)
+      const body = toolText(result)
       const bytes = Buffer.byteLength(JSON.stringify(result))
       if (name === 'codex-mcp-client') assert.doesNotMatch(text(result), /sample-|padding/)
       else assert.equal(result.structuredContent.text, undefined)
@@ -109,6 +109,62 @@ test('opt-in read budget keeps short slices, extends only for a complete page an
     for (const name of ['read_slices', 'batch_search']) {
       assert.equal(tools.find(tool => tool.name === name).inputSchema.properties.max_chars.maximum, expected)
     }
+  }
+})
+
+test('paired repair runs share scoped tools and deliver the first deduplicated reply', options, async t => {
+  const launch = spawnSync(process.execPath, ['tests/phase1-workflows.mjs', '--host-args'], {
+    cwd: root, encoding: 'utf8', windowsHide: true,
+  })
+  assert.equal(launch.status, 0, launch.stderr)
+  const { codex, agy } = JSON.parse(launch.stdout)
+  const server = 'plugins.agyrs@agyrs-local.mcp_servers.agyrs'
+  const actions = ['checkpoint', 'apply_edits', 'exec']
+  const tools = JSON.parse(codex[3].split('=')[1])
+  assert.deepEqual(codex, [
+    '--sandbox', 'workspace-write', '-c', server + '.enabled_tools=' + JSON.stringify(tools),
+    ...actions.flatMap(name => ['-c', server + '.tools.' + name + '.approval_mode="approve"']),
+  ])
+  const denied = ['rename_symbol', 'code_actions', 'exec_batch']
+  const rule = name => 'mcp(agyrs_agyrs/' + name + ')'
+  const permissions = { allow: tools.map(rule), deny: denied.map(rule) }
+  assert.deepEqual(agy, ['--mode', 'accept-edits', '--settings', JSON.stringify({ permissions })])
+  for (const host of ['codex', 'Antigravity']) {
+    const { client, dir } = await connect(t, host === 'codex' ? FULL_TOOLS_ARG : [], tmpdir(), {
+      AGYRS_OUTPUT_PROFILE: host === 'codex' ? 'adaptive' : null, AGYRS_SHELL_STRUCTURED_CONTENT: '0',
+    }, host)
+    const listed = (await client.listTools()).tools
+    if (host === 'Antigravity') {
+      assert.deepEqual(listed.map(tool => tool.name).sort(), [...tools, ...denied].sort())
+      const description = name => listed.find(tool => tool.name === name).description
+      assert.match(description('batch_search'), /analyze.*task_context.*query.*first/)
+      assert.match(description('read_slices'), /cursor\.arguments.*resume request/)
+    } else {
+      assert.ok(client.instructions.includes('text(r.structuredContent?.text ?? r.content)'))
+    }
+    const enabled = listed.filter(tool => tools.includes(tool.name))
+    assert.deepEqual(enabled.map(tool => tool.name).sort(), [...tools].sort())
+    assert.deepEqual(enabled.filter(tool => !tool.annotations.readOnlyHint).map(tool => tool.name).sort(), [...actions].sort())
+    const path = 'lib.rs'
+    const lines = Array.from({ length: 380 }, (_, i) => '// line ' + (i + 1))
+    lines[0] = 'fn read_header() {}'
+    writeFileSync(join(dir, path), lines.join('\n'))
+    const run = async (name, args) => {
+      const result = await call(client, name, { cwd: dir, ...args })
+      const body = toolText(result)
+      assert.equal(result.isError, false, body)
+      return body
+    }
+    assert.match(await run('analyze', { action: 'task_context', query: 'read_header' }), /lib\.rs:1/)
+    const request = { dedup: true, slices: [{ path, start_line: 1, end_line: 380 }] }
+    const first = await run('read_slices', request)
+    assert.deepEqual(first.match(/^\d+:.*$/gm), lines.map((line, i) => (i + 1) + ':' + line))
+    assert.match(await run('read_slices', request), /Unchanged/)
+    assert.match(await run('checkpoint', { action: 'list' }), /Checkpoints/)
+    assert.match(await run('apply_edits', editRequest(dir, { dry_run: true })), /0 files modified/)
+    const check = await shell(client, 'exec', { cwd: dir, command: 'echo agyrs-ok' })
+    assert.equal(check.exit_code, 0)
+    assert.equal(check.stdout.trim(), 'agyrs-ok')
   }
 })
 
@@ -459,6 +515,7 @@ test('host profile scopes skill guides across CLI export, prompts and resources'
       assert.deepEqual((await client.listPrompts()).prompts, [])
       assert.deepEqual((await client.request('resources/list', {})).resources, [])
       assert.match(client.instructions, /absolute cwd/)
+      assert.match(client.instructions, /analyze.*task_context.*query/)
       assert.equal(client.instructions.includes('full user permissions'), args.length === 0)
       assert.ok(Buffer.byteLength(client.instructions) < 150)
     }

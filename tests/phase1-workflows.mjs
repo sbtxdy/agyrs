@@ -6,13 +6,43 @@ import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { buildIsolatedEnv } from './sandbox-env.mjs'
-import { NativeStdioMcpClient } from './shell-blackbox/client.mjs'
+import { NativeStdioMcpClient, toolText } from './shell-blackbox/client.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const executable = resolve(process.env.AGYRS_UNIFIED_BIN || join(root, 'target/drill/agyrs.exe'))
 const wireLimit = 9800
 const jsonBytes = value => Buffer.byteLength(JSON.stringify(value))
 const ratio = (part, whole) => whole ? part / whole : 0
+
+// The external repair runner appends these argv entries to codex exec or agy --print.
+// Approval is scoped to the agyrs plugin for this invocation in an isolated snapshot.
+function repairHostArgs() {
+  const actions = ['checkpoint', 'apply_edits', 'exec']
+  const tools = [
+    'analyze', 'inspect', 'batch_search', 'quick_outline', 'read_slices', 'changes',
+    'trace', 'log_read', 'verify_delta', ...actions,
+  ]
+  const server = 'plugins.agyrs@agyrs-local.mcp_servers.agyrs'
+  // Antigravity's allow list only preapproves calls. Block the other default
+  // tools explicitly so both hosts can invoke the same agyrs operations.
+  const rule = name => 'mcp(agyrs_agyrs/' + name + ')'
+  const permissions = {
+    allow: tools.map(rule),
+    deny: ['rename_symbol', 'code_actions', 'exec_batch'].map(rule),
+  }
+  return {
+    codex: [
+      '--sandbox', 'workspace-write', '-c', server + '.enabled_tools=' + JSON.stringify(tools),
+      ...actions.flatMap(name => ['-c', server + '.tools.' + name + '.approval_mode="approve"']),
+    ],
+    agy: ['--mode', 'accept-edits', '--settings', JSON.stringify({ permissions })],
+  }
+}
+
+if (process.argv.includes('--host-args')) {
+  console.log(JSON.stringify(repairHostArgs()))
+  process.exit(0)
+}
 
 function counters() {
   return { calls: 0, parameterRetries: 0, contextBytes: 0, repeatedLineBytes: 0, lineBytes: 0 }
@@ -37,7 +67,7 @@ function tools(client, counts) {
       code: error.code, message: error.message, data: error.data,
     }))
     counts.contextBytes += jsonBytes(result)
-    const text = result.content?.map(entry => entry.text || '').join('\n') ?? result.message
+    const text = toolText(result)
     for (const raw of text.split(/\r?\n/)) {
       const line = raw.replace(/^\s*>?\d+(?:[:\-]|\s+\|)/u, '').trim()
       if (!line) continue
@@ -407,10 +437,10 @@ async function replaySlices() {
                 assert.ok(size <= cap && !result.isError, `read_slices ${size}/${cap}`)
                 responseBytes += size
                 const fallback = result.content.map(item => item.text).join('\n')
-                const { text, complete, cursor } = result.structuredContent
-                if (text === fallback) duplicateBytes += Buffer.byteLength(text)
+                const { complete, cursor } = result.structuredContent
+                if (result.structuredContent.text === fallback) duplicateBytes += Buffer.byteLength(fallback)
                 let path
-                for (const line of (text ?? fallback).split('\n')) {
+                for (const line of toolText(result).split('\n')) {
                   const header = /^(?:== )?(.+?)(?: L\d+-L\d+)? \[rev:([0-9a-f]{12}),/.exec(line)
                   if (header) {
                     path = header[1]
