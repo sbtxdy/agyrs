@@ -2,7 +2,7 @@
 
 use crate::commit::{CommitWriteError, RollbackFailure};
 use crate::plan::syntax_check::SyntaxWarningEntry;
-use crate::types::{EditEffects, EditFailure, MergedEditEntry, PlanOp, PlannedWrite};
+use crate::types::{EditEffects, EditFailure, PlanOp, PlannedWrite};
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{CorruptedItem, format_corrupted_array_error};
 use agyrs_core::budget::{
@@ -169,21 +169,6 @@ pub(crate) fn compact_summary_lines_to_bytes(
     }
 }
 
-fn failed_entries<'a>(
-    entries: &'a [MergedEditEntry],
-    plans: &[PlannedWrite],
-) -> Vec<&'a MergedEditEntry> {
-    // A delete and a create can share a path but have different outcomes.
-    entries
-        .iter()
-        .filter(|entry| {
-            !plans
-                .iter()
-                .any(|plan| plan.request_indices == entry.request_indices)
-        })
-        .collect()
-}
-
 fn format_request_indices_label(indices: &[usize]) -> Option<String> {
     match indices {
         [] => None,
@@ -234,8 +219,8 @@ fn common_failure_prefix(failures: &[&EditFailure]) -> Option<String> {
         return None;
     }
     let prefix = format!("{}/", first[..common_count].join("/"));
-    let footer_cost = "\nDirectory prefix: ".len() + prefix.len();
-    (prefix.len() * paths.len() > footer_cost).then_some(prefix)
+    let prefix_cost = "\nDirectory prefix: ".len() + prefix.len();
+    (prefix.len() * paths.len() > prefix_cost).then_some(prefix)
 }
 
 fn build_compact_rows(
@@ -272,7 +257,6 @@ fn build_compact_rows(
 fn render_compact_rows(
     heading: &str,
     compact_rows: &[(String, String)],
-    footer: &str,
     max_bytes: usize,
 ) -> (String, usize, usize) {
     let mut kept = compact_rows.len();
@@ -289,7 +273,7 @@ fn render_compact_rows(
             .map(|(prefix, _)| prefix.len())
             .sum::<usize>()
             + kept.saturating_sub(1);
-        let fixed_bytes = heading.len() + 1 + prefixes_bytes + omitted_note.len() + footer.len();
+        let fixed_bytes = heading.len() + 1 + prefixes_bytes + omitted_note.len();
         if fixed_bytes <= max_bytes || kept == 0 {
             break (fixed_bytes, omitted_note);
         }
@@ -314,7 +298,7 @@ fn render_compact_rows(
             format!("{prefix}{reason}")
         })
         .collect();
-    let out = format!("{heading}\n{}{omitted_note}{footer}", rows.join("\n"));
+    let out = format!("{heading}\n{}{omitted_note}", rows.join("\n"));
     (out, kept, reason_budget)
 }
 
@@ -329,16 +313,16 @@ fn compact_failed_edit_lines(
     }
 
     let full_rows = build_compact_rows(failures, None);
-    let (full_out, full_kept, full_budget) =
-        render_compact_rows(heading, &full_rows, "", max_bytes);
+    let (full_out, full_kept, full_budget) = render_compact_rows(heading, &full_rows, max_bytes);
     let Some(prefix) = common_prefix else {
         return full_out;
     };
 
     let stripped_rows = build_compact_rows(failures, Some(prefix));
-    let footer = format!("\nDirectory prefix: {prefix}");
-    let (with_footer_out, with_footer_kept, with_footer_budget) =
-        render_compact_rows(heading, &stripped_rows, &footer, max_bytes);
+    // The wire budget may trim the last rows. Keep the directory before any abbreviated path.
+    let prefixed_heading = format!("{heading}\nDirectory prefix: {prefix}");
+    let (with_prefix_out, with_prefix_kept, with_prefix_budget) =
+        render_compact_rows(&prefixed_heading, &stripped_rows, max_bytes);
 
     let all_same_parent = failures
         .iter()
@@ -355,40 +339,36 @@ fn compact_failed_edit_lines(
             .max()
             .unwrap_or(0)
             .min(21);
-        if with_footer_kept == failures.len() && with_footer_budget >= min_short_reason {
-            return with_footer_out;
+        if with_prefix_kept == failures.len() && with_prefix_budget >= min_short_reason {
+            return with_prefix_out;
         }
         if full_kept == failures.len() && full_budget >= min_short_reason {
             return full_out;
         }
         // Under an extreme same-directory wire cap (e.g. 1 KiB with a deep shared
-        // directory), omit the directory footer only when doing so keeps every
+        // directory), omit the directory label only when doing so keeps every
         // file name and short failure reason intact.
-        let (no_footer_out, no_footer_kept, no_footer_budget) =
-            render_compact_rows(heading, &stripped_rows, "", max_bytes);
-        if no_footer_kept > with_footer_kept
-            || (no_footer_kept == failures.len()
-                && no_footer_budget >= min_short_reason
-                && with_footer_budget < min_short_reason)
+        let (no_prefix_out, no_prefix_kept, no_prefix_budget) =
+            render_compact_rows(heading, &stripped_rows, max_bytes);
+        if no_prefix_kept > with_prefix_kept
+            || (no_prefix_kept == failures.len()
+                && no_prefix_budget >= min_short_reason
+                && with_prefix_budget < min_short_reason)
         {
-            return no_footer_out;
+            return no_prefix_out;
         }
     }
 
     // For distinct subdirectories never strip the shared prefix unless the
-    // `Directory prefix:` footer is emitted alongside it.
-    if with_footer_kept > 0 && (with_footer_kept, with_footer_budget) >= (full_kept, full_budget) {
-        with_footer_out
+    // `Directory prefix:` label is emitted first.
+    if with_prefix_kept > 0 && (with_prefix_kept, with_prefix_budget) >= (full_kept, full_budget) {
+        with_prefix_out
     } else {
         full_out
     }
 }
 
-pub(crate) fn format_best_effort_failure_list(
-    heading: &str,
-    errors: &[EditFailure],
-    max_bytes: usize,
-) -> String {
+fn ordered_failures(errors: &[EditFailure]) -> Vec<&EditFailure> {
     let mut ordered: Vec<&EditFailure> = errors.iter().collect();
     ordered.sort_by_key(|failure| {
         failure
@@ -397,6 +377,15 @@ pub(crate) fn format_best_effort_failure_list(
             .copied()
             .unwrap_or(usize::MAX)
     });
+    ordered
+}
+
+fn format_best_effort_failure_list(
+    heading: &str,
+    errors: &[EditFailure],
+    max_bytes: usize,
+) -> String {
+    let ordered = ordered_failures(errors);
 
     let mut full = heading.to_owned();
     for failure in &ordered {
@@ -417,16 +406,18 @@ pub(crate) fn format_best_effort_failure_list(
     compact_failed_edit_lines(heading, &ordered, common_prefix.as_deref(), max_bytes)
 }
 
+pub(crate) const EDIT_ABORTED: &str = "Edit aborted (0 files modified)";
+
 pub(crate) fn format_best_effort_abort_result(
+    heading: &str,
     errors: &[EditFailure],
     max_bytes: usize,
 ) -> ToolOutput {
-    let heading = format!(
-        "Edit aborted (0 files modified) {}:",
-        EditEffects::None.text_tag()
-    );
+    let heading = format!("{heading} {}:", EditEffects::None.text_tag());
     let text = format_best_effort_failure_list(&heading, errors, max_bytes);
-    clamp_output_to_bytes(ToolOutput::err(text), max_bytes)
+    let mut out = clamp_output_to_bytes(ToolOutput::err(text), max_bytes);
+    add_partial_paths(&mut out, errors, &[], false, max_bytes);
+    out
 }
 
 pub(crate) struct PartialResultParams<'a> {
@@ -522,36 +513,47 @@ pub(crate) fn format_best_effort_partial_result(params: &PartialResultParams<'_>
 
 pub(crate) fn add_partial_paths(
     out: &mut ToolOutput,
-    entries: &[crate::types::MergedEditEntry],
+    errors: &[EditFailure],
     plans: &[PlannedWrite],
     dry_run: bool,
     max_bytes: usize,
 ) {
-    let data = out.structured_content.as_mut().expect("edit state");
-    let applied: Vec<_> = plans
-        .iter()
-        .filter(|p| !dry_run && !p.is_no_op)
-        .map(|p| (&p.rel_path, &p.request_indices))
-        .collect();
-    let failed: Vec<_> = failed_entries(entries, plans)
-        .into_iter()
-        .map(|entry| (&entry.rel_path, &entry.request_indices))
-        .collect();
-    // Even if file names exceed the wire budget, every request can be
-    // identified by its zero-based position in the original edits array.
+    let data = out.structured_content.get_or_insert_default();
+    if dry_run && !plans.is_empty() {
+        data["write"] = "preview".into();
+    }
+    let mut applied_paths = Vec::new();
+    let mut applied_indices = Vec::new();
+    for plan in plans.iter().filter(|plan| !dry_run && !plan.is_no_op) {
+        applied_paths.push(&plan.rel_path);
+        applied_indices.extend_from_slice(&plan.request_indices);
+    }
+
+    // Multiple diagnostics can describe one merged edit. A delete and a create
+    // on the same path still have separate request indices.
+    let mut failed = ordered_failures(errors);
+    failed.dedup_by(|a, b| a.request_indices == b.request_indices);
+    let mut failed_paths = Vec::new();
+    let mut failed_indices = Vec::new();
+    for failure in failed {
+        if let Some(path) = &failure.rel_path {
+            failed_paths.push(path);
+        }
+        failed_indices.extend_from_slice(&failure.request_indices);
+    }
+    // Merged edits can straddle other failed requests in the original array.
+    failed_indices.sort_unstable();
+    data["failed_edit_indices"] = serde_json::json!(failed_indices);
+    data["applied_edit_indices"] = serde_json::json!(applied_indices);
+
+    // Bound names independently so every failed request can still be retried by index.
     let mut path_budget = max_bytes / 3;
-    for (key, index_key, paths) in [
-        ("failed_paths", "failed_edit_indices", failed),
-        ("applied_paths", "applied_edit_indices", applied),
+    for (key, paths) in [
+        ("failed_paths", failed_paths),
+        ("applied_paths", applied_paths),
     ] {
-        let indices: Vec<_> = paths
-            .iter()
-            .flat_map(|(_, indices)| indices.iter())
-            .copied()
-            .collect();
-        data[index_key] = serde_json::json!(indices);
         let mut kept = Vec::new();
-        for (path, _) in &paths {
+        for path in &paths {
             let size =
                 serde_json::to_string(path).map_or(usize::MAX, |s| s.len().saturating_add(1));
             if size > path_budget {
@@ -571,7 +573,7 @@ pub(crate) fn fit_edit_receipt(mut output: ToolOutput, max_bytes: usize) -> Tool
     let Some(data) = output.structured_content.as_mut() else {
         return output;
     };
-    if data.get("failed_edit_indices").is_none()
+    if data.get("applied_edit_indices").is_none()
         && data.get("file_locks").is_none()
         && data.get("log_id").is_none()
     {
@@ -754,10 +756,7 @@ pub(crate) fn format_abort_result(
     max_bytes: usize,
 ) -> ToolOutput {
     let prefix = if best_effort {
-        format!(
-            "Edit aborted (0 files modified) {}:",
-            EditEffects::None.text_tag()
-        )
+        format!("{EDIT_ABORTED} {}:", EditEffects::None.text_tag())
     } else {
         format!(
             "Atomic edit aborted (0 files modified) {}:",

@@ -57,14 +57,14 @@ fn cas_conflict_detection_blocks_stale_disk_writes() {
     fs::write(&file, "version = 9\n").expect("external write");
 
     let cas = verify_plans_unchanged_on_disk(plans, &Default::default());
-    assert_eq!(cas.stale_count, 1);
+    assert_eq!(cas.failures.len(), 1);
     assert!(cas.fresh_plans.is_empty());
     assert!(
-        cas.errors
-            .iter()
-            .any(|e| e.contains("changed on disk since planning")),
+        cas.failures[0]
+            .message
+            .contains("changed on disk since planning"),
         "unexpected cas errors: {:?}",
-        cas.errors
+        cas.failures
     );
 }
 
@@ -519,19 +519,23 @@ fn cas_rejects_same_size_tampering_with_restored_aged_fresh_and_future_mtimes() 
 
     let ok_res = verify_plans_unchanged_on_disk(plans.clone(), &Default::default());
     assert!(
-        ok_res.errors.is_empty(),
+        ok_res.distinct_messages().is_empty(),
         "untouched aged file must pass CAS"
     );
     assert_eq!(ok_res.fresh_plans.len(), 1);
-    assert_eq!(ok_res.stale_count, 0);
+    assert_eq!(ok_res.failures.len(), 0);
 
     // Normal external same-size overwrite updates mtime -> must be caught immediately.
     fs::write(&aged, "omega\n").expect("external write aged");
     let stale_res = verify_plans_unchanged_on_disk(plans.clone(), &Default::default());
     assert!(stale_res.fresh_plans.is_empty());
-    assert_eq!(stale_res.stale_count, 1);
-    assert_eq!(stale_res.errors.len(), 1);
-    assert!(stale_res.errors[0].contains("changed on disk since planning"));
+    assert_eq!(stale_res.failures.len(), 1);
+    assert_eq!(stale_res.distinct_messages().len(), 1);
+    assert!(
+        stale_res.failures[0]
+            .message
+            .contains("changed on disk since planning")
+    );
 
     set_file_mtime(&aged, old_mtime);
     let restored = fs::metadata(&aged).expect("restored metadata");
@@ -540,8 +544,12 @@ fn cas_rejects_same_size_tampering_with_restored_aged_fresh_and_future_mtimes() 
     assert_eq!(restored.modified().ok(), planned.modified);
     let restored_res = verify_plans_unchanged_on_disk(plans, &Default::default());
     assert!(restored_res.fresh_plans.is_empty());
-    assert_eq!(restored_res.stale_count, 1);
-    assert!(restored_res.errors[0].contains("changed on disk since planning"));
+    assert_eq!(restored_res.failures.len(), 1);
+    assert!(
+        restored_res.failures[0]
+            .message
+            .contains("changed on disk since planning")
+    );
 
     // 2. Fresh file (< 2s safety window): same-size tampering with IDENTICAL restored mtime
     //    MUST still be caught by the full-byte fallback!
@@ -574,9 +582,13 @@ fn cas_rejects_same_size_tampering_with_restored_aged_fresh_and_future_mtimes() 
         caught_res.fresh_plans.is_empty(),
         "same-size tampering within 2s safety window must NOT slip past CAS"
     );
-    assert_eq!(caught_res.stale_count, 1);
-    assert_eq!(caught_res.errors.len(), 1);
-    assert!(caught_res.errors[0].contains("changed on disk since planning"));
+    assert_eq!(caught_res.failures.len(), 1);
+    assert_eq!(caught_res.distinct_messages().len(), 1);
+    assert!(
+        caught_res.failures[0]
+            .message
+            .contains("changed on disk since planning")
+    );
 
     // 3. Future mtime (clock skew): same-size tampering with identical restored future mtime
     //    MUST fall back conservatively to full-byte comparison and be caught.
@@ -604,9 +616,13 @@ fn cas_rejects_same_size_tampering_with_restored_aged_fresh_and_future_mtimes() 
         skew_res.fresh_plans.is_empty(),
         "future mtime must fall back to byte comparison"
     );
-    assert_eq!(skew_res.stale_count, 1);
-    assert_eq!(skew_res.errors.len(), 1);
-    assert!(skew_res.errors[0].contains("changed on disk since planning"));
+    assert_eq!(skew_res.failures.len(), 1);
+    assert_eq!(skew_res.distinct_messages().len(), 1);
+    assert!(
+        skew_res.failures[0]
+            .message
+            .contains("changed on disk since planning")
+    );
 }
 
 #[test]
@@ -665,7 +681,7 @@ fn cas_fast_window_requires_matching_handle_stamps_and_falls_back_when_unavailab
         )
         .expect("replace with aged sibling");
     }
-    assert_eq!(verify(plans.clone()).stale_count, 4);
+    assert_eq!(verify(plans.clone()).failures.len(), 4);
 
     // Metadata-only snapshots still require an exact byte comparison.
     let clear_stamp = |snapshot: &mut DiskSnapshot| {
@@ -686,12 +702,57 @@ fn cas_fast_window_requires_matching_handle_stamps_and_falls_back_when_unavailab
     }
     let missing_source = verify(unstamped.clone());
     assert_eq!(missing_source.fresh_plans.len(), 3);
-    assert!(missing_source.errors[0].contains("replace changed on disk since planning"));
+    assert!(
+        missing_source.failures[0]
+            .message
+            .contains("replace changed on disk since planning")
+    );
     write_aged("replace", "alpha");
     write_aged("dst", "omega");
     let missing = verify(unstamped);
-    assert_eq!(missing.stale_count, 1);
-    assert!(missing.errors[0].contains("dst changed on disk since planning"));
+    assert_eq!(missing.failures.len(), 1);
+    assert!(
+        missing.failures[0]
+            .message
+            .contains("dst changed on disk since planning")
+    );
+}
+
+#[test]
+fn cas_attributes_rename_conflicts_to_the_changed_side() {
+    let dir = TestDir::new("cas-rename-paths");
+    let root = dir.path();
+    for name in ["Makefile backup", "source", "dest", "incoming"] {
+        fs::write(root.join(name), "original").unwrap();
+    }
+    let args = json!({"edits":[
+        {"path":"Makefile backup", "rename_to":"Makefile"},
+        {"path":"ok", "create":"ok"},
+        {"path":"source", "rename_to":"dest", "overwrite":true},
+        {"path":"incoming", "rename_to":"Makefile backup"}
+    ]});
+    let batch = prepare_batch_entries(&args, root, default_cfg()).unwrap();
+    let (plans, errors) =
+        plan_batch_entries(&batch.all_entries, Default::default(), &Default::default());
+    assert!(errors.is_empty(), "{errors:?}");
+
+    // The first source starts with the destination plus a space.
+    fs::write(root.join("Makefile backup"), "external source").unwrap();
+    fs::write(root.join("dest"), "external destination").unwrap();
+    let checked = verify_plans_unchanged_on_disk(plans, &Default::default());
+    assert_eq!(checked.fresh_plans.len(), 1);
+    assert_eq!(checked.fresh_plans[0].request_indices, [1]);
+    assert_eq!(checked.failures.len(), 3);
+    let source = &checked.failures[0];
+    assert_eq!(source.request_indices, [0]);
+    assert_eq!(source.rel_path.as_deref(), Some("Makefile backup"));
+    let destination = &checked.failures[1];
+    assert_eq!(destination.request_indices, [2]);
+    assert_eq!(destination.rel_path.as_deref(), Some("dest"));
+    let dependent = &checked.failures[2];
+    assert_eq!(dependent.request_indices, [3]);
+    assert_eq!(dependent.rel_path.as_deref(), Some("Makefile backup"));
+    assert!(dependent.message.contains("not vacated"), "{dependent:?}");
 }
 
 #[tokio::test]

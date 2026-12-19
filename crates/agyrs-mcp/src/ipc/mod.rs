@@ -23,8 +23,8 @@ use agyrs_core::paths::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::hash::{BuildHasher, Hasher};
 use std::path::{Path, PathBuf};
@@ -531,6 +531,19 @@ fn resolve_parent_traversal_canonical(norm_cwd: &Path, raw: &Path) -> Option<Pat
         }
     }
     Some(canonicalize_best_effort(&cur))
+}
+
+// The first write can come from a subdirectory or span sibling workspaces.
+// Include the call root, but never infer its undeclared ancestors.
+fn invalidation_roots(workspace: &Path, declared: &[PathBuf]) -> HashSet<PathBuf> {
+    let mut roots = HashSet::from([canonicalize_best_effort(workspace)]);
+    roots.extend(
+        declared
+            .iter()
+            .filter(|root| root.is_absolute())
+            .map(|root| canonicalize_best_effort(root)),
+    );
+    roots
 }
 
 /// Validates `InvalidatePaths` targets against both lexical and canonical `cwd` boundaries.

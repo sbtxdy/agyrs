@@ -15,9 +15,9 @@ use crate::plan::sig_impact::{collect_exported_sig_deltas, prefetch_cached_old_s
 use crate::plan::syntax_check::{retain_warnings_for_plans, run_syntax_preflight};
 use crate::render::diff::build_plans_diff_section;
 use crate::render::format::{
-    PartialResultParams, format_abort_result, format_best_effort_abort_result,
-    format_best_effort_failure_list, format_best_effort_partial_result,
-    format_error_bullets_within_bytes, format_plan_summary_lines, format_write_failure_text,
+    EDIT_ABORTED, PartialResultParams, format_abort_result, format_best_effort_abort_result,
+    format_best_effort_partial_result, format_error_bullets_within_bytes,
+    format_plan_summary_lines, format_write_failure_text,
 };
 use crate::render::inline_verify::{InlineVerifyContext, run_inline_verify};
 use crate::render::{
@@ -40,15 +40,23 @@ fn apply_lock_check(
     errors: &mut Vec<EditFailure>,
     syntax_warnings: &mut Vec<crate::plan::syntax_check::SyntaxWarningEntry>,
 ) -> Result<Vec<crate::types::PlannedWrite>, ToolOutput> {
-    if check.stale_count == 0 {
+    if check.failures.is_empty() {
         return Ok(check.fresh_plans);
     }
     if !best_effort {
-        return Err(format_abort_result(&check.errors, false, max_bytes));
+        return Err(format_abort_result(
+            &check.distinct_messages(),
+            false,
+            max_bytes,
+        ));
     }
     errors.extend(check.failures);
     if check.fresh_plans.is_empty() {
-        return Err(format_best_effort_abort_result(errors, max_bytes));
+        return Err(format_best_effort_abort_result(
+            EDIT_ABORTED,
+            errors,
+            max_bytes,
+        ));
     }
     *syntax_warnings =
         retain_warnings_for_plans(std::mem::take(syntax_warnings), &check.fresh_plans);
@@ -180,7 +188,7 @@ pub(super) async fn run_transaction(
     }
     if !errors.is_empty() && (!batch.best_effort || plans.is_empty()) {
         return if batch.best_effort {
-            format_best_effort_abort_result(&errors, max_bytes)
+            format_best_effort_abort_result(EDIT_ABORTED, &errors, max_bytes)
         } else {
             let messages: Vec<String> = errors.iter().map(|e| e.message.clone()).collect();
             format_abort_result(&messages, false, max_bytes)
@@ -208,29 +216,20 @@ pub(super) async fn run_transaction(
             let had_errors = !errors.is_empty();
             errors.extend(res.errors);
             if !batch.best_effort || res.valid_plans.is_empty() {
-                if had_errors {
-                    return Err(format_best_effort_abort_result(&errors, max_bytes));
-                }
-                let text = if batch.best_effort {
-                    format_best_effort_failure_list(
-                        &format!(
-                            "Syntax check failed (strict) {}:",
-                            EditEffects::None.text_tag()
-                        ),
-                        &errors,
-                        max_bytes,
-                    )
+                let heading = if had_errors {
+                    EDIT_ABORTED
                 } else {
-                    let messages: Vec<String> = errors.iter().map(|e| e.message.clone()).collect();
-                    format_error_bullets_within_bytes(
-                        &format!(
-                            "Syntax check failed (strict) {}:",
-                            EditEffects::None.text_tag()
-                        ),
-                        &messages,
-                        max_bytes,
-                    )
+                    "Syntax check failed (strict)"
                 };
+                if batch.best_effort {
+                    return Err(format_best_effort_abort_result(heading, &errors, max_bytes));
+                }
+                let messages: Vec<String> = errors.iter().map(|e| e.message.clone()).collect();
+                let text = format_error_bullets_within_bytes(
+                    &format!("{heading} {}:", EditEffects::None.text_tag()),
+                    &messages,
+                    max_bytes,
+                );
                 return Err(clamp_output_to_bytes(ToolOutput::err(text), max_bytes));
             }
         }
@@ -624,7 +623,7 @@ pub(super) async fn run_transaction(
         );
         render::format::add_partial_paths(
             &mut out,
-            &batch.all_entries,
+            &errors,
             &active_plans,
             batch.dry_run,
             max_bytes,
@@ -632,6 +631,15 @@ pub(super) async fn run_transaction(
         return out;
     }
 
+    // A successful batch can still contain unchanged files. As with partial
+    // writes, consumers need the original indices to invalidate only committed paths.
+    if !batch.dry_run && no_op_count > 0 {
+        for plan in active_plans.iter().filter(|plan| !plan.is_no_op) {
+            progress
+                .applied_indices
+                .extend_from_slice(&plan.request_indices);
+        }
+    }
     let header = if batch.dry_run {
         format!(
             "Dry run validated {} file(s) (0 files modified):",

@@ -30,10 +30,19 @@ pub(crate) struct LockBoundaryPolicy<'a> {
 
 pub(crate) struct CasVerificationResult {
     pub(crate) fresh_plans: Vec<PlannedWrite>,
-    pub(crate) stale_count: usize,
     pub(crate) stale_paths: Vec<PathBuf>,
-    pub(crate) errors: Vec<String>,
     pub(crate) failures: Vec<EditFailure>,
+}
+
+impl CasVerificationResult {
+    pub(crate) fn distinct_messages(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        self.failures
+            .iter()
+            .filter(|failure| seen.insert(&failure.message))
+            .map(|failure| failure.message.clone())
+            .collect()
+    }
 }
 
 pub(super) fn format_cas_conflict(rel_path: &str) -> String {
@@ -222,7 +231,7 @@ fn check_single_plan_cas(
     conflicts: &LockConflicts,
     now: SystemTime,
     cancel: Option<&CancellationToken>,
-) -> Option<String> {
+) -> Option<EditFailure> {
     if !plan.needs_snapshot_check() {
         return None;
     }
@@ -230,7 +239,7 @@ fn check_single_plan_cas(
     let path = &plan.write_target_path;
     let source = verify_snapshot_unchanged(path, &plan.source, plan.is_write(), now, cancel);
     if let Some(error) = describe_cas_mismatch(source, path, &plan.rel_path, conflicts) {
-        return Some(error);
+        return Some(EditFailure::for_plan(plan, &plan.rel_path, error));
     }
 
     let replaces_source_inode = match &plan.op {
@@ -244,7 +253,7 @@ fn check_single_plan_cas(
     if replaces_source_inode
         && let Err(err) = reject_if_hardlinked(path, false, &plan.rel_path, "modify")
     {
-        return Some(err);
+        return Some(EditFailure::for_plan(plan, &plan.rel_path, err));
     }
 
     if let PlanOp::MoveRename(dest) = &plan.op {
@@ -253,13 +262,13 @@ fn check_single_plan_cas(
         if let Some(err) =
             describe_cas_mismatch(dest_res, &dest.target_path, &dest.rel_path, conflicts)
         {
-            return Some(err);
+            return Some(EditFailure::for_plan(plan, &dest.rel_path, err));
         }
         if matches!(dest.snapshot, DiskSnapshot::RegularFile { .. })
             && let Err(err) =
                 reject_if_hardlinked(&dest.target_path, false, &dest.rel_path, "overwrite")
         {
-            return Some(err);
+            return Some(EditFailure::for_plan(plan, &dest.rel_path, err));
         }
     }
     None
@@ -268,12 +277,12 @@ fn check_single_plan_cas(
 fn has_failed_vacated_ancestor(
     target: &Path,
     vacator_by_key: &HashMap<String, usize>,
-    failed_indices: &HashSet<usize>,
+    failures: &[Option<EditFailure>],
 ) -> bool {
     let mut cur = target.parent();
     while let Some(dir) = cur {
         if let Some(idx) = vacator_by_key.get(&normalize_path_key(dir))
-            && failed_indices.contains(idx)
+            && failures[*idx].is_some()
         {
             return true;
         }
@@ -292,7 +301,7 @@ fn insert_vacator_keys(vacator_by_key: &mut HashMap<String, usize>, path: &Path,
 fn plan_vacator_failed(
     plan: &PlannedWrite,
     vacator_by_key: &HashMap<String, usize>,
-    failed_indices: &HashSet<usize>,
+    failures: &[Option<EditFailure>],
 ) -> bool {
     let dest_path = plan.effective_path();
     if plan.destination_vacated_in_batch() {
@@ -301,122 +310,76 @@ fn plan_vacator_failed(
             resolve_windows_short_alias_path(dest_path)
                 .and_then(|resolved| vacator_by_key.get(&normalize_path_key(&resolved)))
         });
-        if matched.is_none_or(|idx| failed_indices.contains(idx)) {
+        if matched.is_none_or(|idx| failures[*idx].is_some()) {
             return true;
         }
     }
-    has_failed_vacated_ancestor(dest_path, vacator_by_key, failed_indices)
+    has_failed_vacated_ancestor(dest_path, vacator_by_key, failures)
 }
 
-fn propagate_vacate_failures_and_partition<E>(
-    plans: Vec<PlannedWrite>,
-    vacator_by_key: HashMap<String, usize>,
-    mut failed_indices: HashSet<usize>,
-    mut error_by_index: HashMap<usize, String>,
-    vacate_err: E,
-) -> CasVerificationResult
-where
-    E: Fn(&PlannedWrite) -> String,
-{
-    loop {
-        let mut changed = false;
-        for (i, plan) in plans.iter().enumerate() {
-            if failed_indices.contains(&i) || plan.is_no_op {
-                continue;
-            }
-            if plan_vacator_failed(plan, &vacator_by_key, &failed_indices) {
-                failed_indices.insert(i);
-                error_by_index.insert(i, vacate_err(plan));
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    let mut fresh_plans = Vec::with_capacity(plans.len());
-    let mut errors = Vec::new();
-    let mut failures = Vec::new();
-    let mut seen_errors = HashSet::new();
-    let mut stale_count = 0usize;
-    let mut stale_paths = Vec::new();
-
-    for (i, plan) in plans.into_iter().enumerate() {
-        if failed_indices.contains(&i) {
-            stale_count += 1;
-            let rel_path = plan.effective_rel_path().to_owned();
-            if let Some(target) = plan.rename_target_path() {
-                stale_paths.push(target.to_owned());
-            }
-            if let Some(msg) = error_by_index.remove(&i) {
-                let failure_path = if msg
-                    .strip_prefix(rel_path.as_str())
-                    .is_some_and(|rest| rest.starts_with([':', ' ']))
-                {
-                    rel_path.as_str()
-                } else {
-                    plan.rel_path.as_str()
-                };
-                failures.push(EditFailure::for_plan(&plan, failure_path, msg.clone()));
-                if seen_errors.insert(msg.clone()) {
-                    errors.push(msg);
-                }
-            }
-            stale_paths.push(plan.write_target_path);
-        } else {
-            fresh_plans.push(plan);
-        }
-    }
-
-    CasVerificationResult {
-        fresh_plans,
-        stale_count,
-        stale_paths,
-        errors,
-        failures,
-    }
-}
-
-fn filter_plans_with_vacate_propagation<F, E>(
-    plans: Vec<PlannedWrite>,
-    parallel: bool,
-    check_plan: F,
-    vacate_err: E,
-) -> CasVerificationResult
-where
-    F: Fn(&PlannedWrite) -> Option<String> + Sync,
-    E: Fn(&PlannedWrite) -> String,
-{
-    let mut failed_indices = HashSet::new();
-    let mut error_by_index: HashMap<usize, String> = HashMap::new();
-    let mut vacator_by_key: HashMap<String, usize> = HashMap::new();
-
+fn check_plans_with_vacate_propagation(
+    plans: &[PlannedWrite],
+    parallel_at: usize,
+    check_plan: impl Fn(&PlannedWrite) -> Option<EditFailure> + Sync,
+    check_name: &str,
+) -> Vec<Option<EditFailure>> {
+    let mut vacator_by_key = HashMap::new();
     for (i, plan) in plans.iter().enumerate() {
         if plan.vacates_source() {
             insert_vacator_keys(&mut vacator_by_key, &plan.write_target_path, i);
         }
     }
 
-    let initial_checks: Vec<Option<String>> = if parallel && plans.len() >= 2 {
+    // Keep one slot per plan so a failed vacator can invalidate its dependents.
+    let mut failures: Vec<_> = if plans.len() >= parallel_at {
         plans.par_iter().map(&check_plan).collect()
     } else {
-        plans.iter().map(&check_plan).collect()
+        plans.iter().map(check_plan).collect()
     };
-    for (i, err_opt) in initial_checks.into_iter().enumerate() {
-        if let Some(err) = err_opt {
-            failed_indices.insert(i);
-            error_by_index.insert(i, err);
+    loop {
+        let mut changed = false;
+        for (i, plan) in plans.iter().enumerate() {
+            if failures[i].is_some() || plan.is_no_op {
+                continue;
+            }
+            if plan_vacator_failed(plan, &vacator_by_key, &failures) {
+                let target = plan.effective_rel_path();
+                let message = format!(
+                    "{target}: not vacated because a prerequisite edit failed its {check_name}"
+                );
+                failures[i] = Some(EditFailure::for_plan(plan, target, message));
+                changed = true;
+            }
+        }
+        if !changed {
+            return failures;
         }
     }
+}
 
-    propagate_vacate_failures_and_partition(
-        plans,
-        vacator_by_key,
-        failed_indices,
-        error_by_index,
-        vacate_err,
-    )
+fn partition_checked_plans(
+    plans: Vec<PlannedWrite>,
+    checks: Vec<Option<EditFailure>>,
+) -> CasVerificationResult {
+    let mut fresh_plans = Vec::with_capacity(plans.len());
+    let mut failures = Vec::new();
+    let mut stale_paths = Vec::new();
+    for (plan, failure) in plans.into_iter().zip(checks) {
+        if let Some(failure) = failure {
+            if let Some(target) = plan.rename_target_path() {
+                stale_paths.push(target.to_owned());
+            }
+            stale_paths.push(plan.write_target_path);
+            failures.push(failure);
+        } else {
+            fresh_plans.push(plan);
+        }
+    }
+    CasVerificationResult {
+        fresh_plans,
+        stale_paths,
+        failures,
+    }
 }
 
 pub(crate) fn verify_plans_unchanged_on_disk(
@@ -432,13 +395,13 @@ pub(crate) fn verify_plans_unchanged_on_disk_cancellable(
     cancel: Option<&CancellationToken>,
 ) -> CasVerificationResult {
     let now = SystemTime::now();
-    let parallel = plans.len() >= 2;
-    filter_plans_with_vacate_propagation(
-        plans,
-        parallel,
+    let checks = check_plans_with_vacate_propagation(
+        &plans,
+        2,
         |plan| check_single_plan_cas(plan, conflicts, now, cancel),
-        |plan| format_cas_conflict(&plan.rel_path),
-    )
+        "disk check",
+    );
+    partition_checked_plans(plans, checks)
 }
 
 fn check_target_boundary_under_lock(
@@ -547,7 +510,7 @@ fn check_single_plan_boundary_under_lock(
     plan: &PlannedWrite,
     policy: &LockBoundaryPolicy<'_>,
     parent_canon_map: &HashMap<&Path, PathBuf>,
-) -> Option<String> {
+) -> Option<EditFailure> {
     if !plan.needs_snapshot_check() {
         return None;
     }
@@ -560,7 +523,7 @@ fn check_single_plan_boundary_under_lock(
         policy,
         parent_canon_map,
     ) {
-        return Some(err);
+        return Some(EditFailure::for_plan(plan, &plan.rel_path, err));
     }
     if let Some(dest_path) = plan.rename_target_path() {
         let dest_label = plan.effective_rel_path();
@@ -572,7 +535,7 @@ fn check_single_plan_boundary_under_lock(
             policy,
             parent_canon_map,
         ) {
-            return Some(err);
+            return Some(EditFailure::for_plan(plan, dest_label, err));
         }
     }
     None
@@ -616,48 +579,13 @@ pub(crate) fn verify_plans_boundaries_under_lock(
             .collect()
     };
 
-    let parallel = plans.len() >= 4;
-    let check_plan = |plan: &PlannedWrite| {
-        check_single_plan_boundary_under_lock(plan, policy, &parent_canon_map)
-    };
-    let mut failed_indices = HashSet::new();
-    let mut error_by_index: HashMap<usize, String> = HashMap::new();
-    let mut vacator_by_key: HashMap<String, usize> = HashMap::new();
-
-    for (i, plan) in plans.iter().enumerate() {
-        if plan.vacates_source() {
-            insert_vacator_keys(&mut vacator_by_key, &plan.write_target_path, i);
-        }
-    }
-
-    let initial_checks: Vec<Option<String>> = if parallel {
-        plans.par_iter().map(check_plan).collect()
-    } else {
-        plans.iter().map(check_plan).collect()
-    };
-    for (i, err_opt) in initial_checks.into_iter().enumerate() {
-        if let Some(err) = err_opt {
-            failed_indices.insert(i);
-            error_by_index.insert(i, err);
-        }
-    }
-
-    drop(parent_canon_map);
-    drop(unique_parents);
-    drop(seen_parents);
-
-    propagate_vacate_failures_and_partition(
-        plans,
-        vacator_by_key,
-        failed_indices,
-        error_by_index,
-        |plan| {
-            format!(
-                "{}: aborted because preceding vacate operation failed TOCTOU boundary check",
-                plan.rel_path
-            )
-        },
-    )
+    let checks = check_plans_with_vacate_propagation(
+        &plans,
+        4,
+        |plan| check_single_plan_boundary_under_lock(plan, policy, &parent_canon_map),
+        "TOCTOU boundary check",
+    );
+    partition_checked_plans(plans, checks)
 }
 
 #[cfg(test)]
@@ -741,7 +669,7 @@ mod tests {
                 read_only_dirs: &[],
             },
         );
-        assert_eq!(ok_res.stale_count, 0, "errors={:?}", ok_res.errors);
+        assert_eq!(ok_res.failures.len(), 0, "errors={:?}", ok_res.failures);
 
         let escape_dir = real_ws.join("escape_dir");
         create_dir_alias(&real_other, &escape_dir);
@@ -759,11 +687,13 @@ mod tests {
                 read_only_dirs: &[],
             },
         );
-        assert_eq!(escape_res.stale_count, 1);
+        assert_eq!(escape_res.failures.len(), 1);
         assert!(
-            escape_res.errors[0].contains("TOCTOU boundary guard"),
+            escape_res.failures[0]
+                .message
+                .contains("TOCTOU boundary guard"),
             "unexpected errors: {:?}",
-            escape_res.errors
+            escape_res.failures
         );
 
         remove_dir_alias(&escape_dir);
@@ -805,7 +735,7 @@ mod tests {
                 read_only_dirs: &[],
             },
         );
-        assert_eq!(ok_res.stale_count, 0, "errors={:?}", ok_res.errors);
+        assert_eq!(ok_res.failures.len(), 0, "errors={:?}", ok_res.failures);
 
         let escape_dir = real_ws.join("escape_dir");
         create_dir_alias(&real_other, &escape_dir);
@@ -823,11 +753,13 @@ mod tests {
                 read_only_dirs: &[],
             },
         );
-        assert_eq!(escape_res.stale_count, 1);
+        assert_eq!(escape_res.failures.len(), 1);
         assert!(
-            escape_res.errors[0].contains("TOCTOU boundary guard"),
+            escape_res.failures[0]
+                .message
+                .contains("TOCTOU boundary guard"),
             "unexpected errors: {:?}",
-            escape_res.errors
+            escape_res.failures
         );
 
         remove_dir_alias(&escape_dir);
@@ -963,7 +895,7 @@ mod tests {
         let create_race =
             PlannedWrite::new_write(existing_file.clone(), "already.txt".to_string(), true);
         let create_res = verify_plans_unchanged_on_disk(vec![create_race], &conflicts);
-        assert_eq!(create_res.stale_count, 1);
+        assert_eq!(create_res.failures.len(), 1);
 
         let ren_src = root.join("ren_src.txt");
         fs::write(&ren_src, "src").expect("seed ren_src");
@@ -978,11 +910,13 @@ mod tests {
         );
         rename_dest_race.source = DiskSnapshot::regular(b"src".to_vec(), None);
         let ren_dest_res = verify_plans_unchanged_on_disk(vec![rename_dest_race], &conflicts);
-        assert_eq!(ren_dest_res.stale_count, 1);
+        assert_eq!(ren_dest_res.failures.len(), 1);
 
         let delete_absent = PlannedWrite::new_delete(absent_file, "never.txt".to_string());
         assert_eq!(
-            verify_plans_unchanged_on_disk(vec![delete_absent], &conflicts).stale_count,
+            verify_plans_unchanged_on_disk(vec![delete_absent], &conflicts)
+                .failures
+                .len(),
             0
         );
 
@@ -991,7 +925,7 @@ mod tests {
             PlannedWrite::new_write(existing_file, "already.txt".to_string(), false);
         link_expectation.source = DiskSnapshot::symlink(PathBuf::from("other_target"));
         let link_res = verify_plans_unchanged_on_disk(vec![link_expectation], &conflicts);
-        assert_eq!(link_res.stale_count, 1);
+        assert_eq!(link_res.failures.len(), 1);
 
         // 3. `plan_vacator_failed` + `has_failed_vacated_ancestor` propagation (CAS and TOCTOU).
         let vac_dir = root.join("vac_target");
@@ -1019,7 +953,10 @@ mod tests {
             ],
             &conflicts,
         );
-        assert_eq!(cas_prop.stale_count, 3);
+        assert_eq!(cas_prop.failures.len(), 3);
+        // The stale delete and the blocked recreate have distinct causes on the same path.
+        assert_eq!(cas_prop.distinct_messages().len(), 3);
+        assert!(cas_prop.failures[1].message.contains("not vacated"));
         assert!(cas_prop.fresh_plans.is_empty());
 
         // Control: when vacator matches disk, neither dependent is falsely marked stale.
@@ -1028,7 +965,7 @@ mod tests {
             vec![vac_delete, vacated_recreate, child_under_vac],
             &conflicts,
         );
-        assert_eq!(cas_ok.stale_count, 0, "errors={:?}", cas_ok.errors);
+        assert_eq!(cas_ok.failures.len(), 0, "errors={:?}", cas_ok.failures);
         assert_eq!(cas_ok.fresh_plans.len(), 3);
 
         // Rename vacator propagates to rename-into-vacated destination; case-only rename does NOT vacate.
@@ -1053,7 +990,7 @@ mod tests {
         );
         ren_into_vac.source = DiskSnapshot::regular(b"src".to_vec(), None);
         let ren_prop = verify_plans_unchanged_on_disk(vec![vac_rename, ren_into_vac], &conflicts);
-        assert_eq!(ren_prop.stale_count, 2);
+        assert_eq!(ren_prop.failures.len(), 2);
 
         let mut case_only_fail = PlannedWrite::new_case_rename(
             vac_old.clone(),
@@ -1069,7 +1006,7 @@ mod tests {
         );
         let case_prop =
             verify_plans_unchanged_on_disk(vec![case_only_fail, innocent_child], &conflicts);
-        assert_eq!(case_prop.stale_count, 1);
+        assert_eq!(case_prop.failures.len(), 1);
         assert_eq!(case_prop.fresh_plans.len(), 1);
 
         // 4. `check_single_plan_boundary_under_lock` for Rename dest + TOCTOU vacate propagation.
@@ -1097,7 +1034,7 @@ mod tests {
                 read_only_dirs: &[],
             },
         );
-        assert_eq!(ren_esc_res.stale_count, 1);
+        assert_eq!(ren_esc_res.failures.len(), 1);
 
         let rename_into_ro = PlannedWrite::new_move_rename(
             ren_src.clone(),
@@ -1115,7 +1052,7 @@ mod tests {
                 read_only_dirs: &[(ro_sub.clone(), canon_ro.clone())],
             },
         );
-        assert_eq!(ren_ro_res.stale_count, 1);
+        assert_eq!(ren_ro_res.failures.len(), 1);
 
         let toctou_vac_del =
             PlannedWrite::new_delete(ro_target.clone(), "ro_dir/locked.txt".to_string());
@@ -1129,7 +1066,9 @@ mod tests {
                 read_only_dirs: &[(ro_sub, canon_ro)],
             },
         );
-        assert_eq!(toctou_prop.stale_count, 2);
+        assert_eq!(toctou_prop.failures.len(), 2);
+        // Both operations hit the same read-only guard. Atomic diagnostics report it once.
+        assert_eq!(toctou_prop.distinct_messages().len(), 1);
 
         // 5. Hardlink check on Rename (source non-case-only, case-only with hunks, dest overwrite, and allowed pure case-only).
         let hl_src = root.join("hl_src.txt");
@@ -1160,7 +1099,9 @@ mod tests {
         );
         hl_ren.source = DiskSnapshot::regular(b"hardlink-body".to_vec(), None);
         assert_eq!(
-            verify_plans_unchanged_on_disk(vec![hl_ren], &conflicts).stale_count,
+            verify_plans_unchanged_on_disk(vec![hl_ren], &conflicts)
+                .failures
+                .len(),
             1
         );
 
@@ -1173,13 +1114,16 @@ mod tests {
         hl_case_only_plain.source = DiskSnapshot::regular(b"hardlink-body".to_vec(), None);
         assert_eq!(
             verify_plans_unchanged_on_disk(vec![hl_case_only_plain.clone()], &conflicts)
-                .stale_count,
+                .failures
+                .len(),
             0
         );
 
         hl_case_only_plain.hunk_count = 1;
         assert_eq!(
-            verify_plans_unchanged_on_disk(vec![hl_case_only_plain], &conflicts).stale_count,
+            verify_plans_unchanged_on_disk(vec![hl_case_only_plain], &conflicts)
+                .failures
+                .len(),
             1
         );
 
@@ -1194,7 +1138,9 @@ mod tests {
         );
         hl_ren_over_dst.source = DiskSnapshot::regular(b"src".to_vec(), None);
         assert_eq!(
-            verify_plans_unchanged_on_disk(vec![hl_ren_over_dst], &conflicts).stale_count,
+            verify_plans_unchanged_on_disk(vec![hl_ren_over_dst], &conflicts)
+                .failures
+                .len(),
             1
         );
     }

@@ -170,6 +170,30 @@ async fn syntax_check_strict_blocks_writes_and_best_effort_skips_only_bad_files(
             .contains("Syntax check failed (strict) [effects: none]:")
     );
 
+    for partial in [false, true] {
+        let mut edits = vec![json!({
+            "path": "bad.rs", "target": "let b = 2;", "replacement": "let b = SYNTAX_ERR;"
+        })];
+        if partial {
+            edits.push(json!({"path":"good.rs", "target":"a = 1", "replacement":"a = 10"}));
+        }
+        let result = run_with_syntax(
+            json!({
+                "dry_run": true, "best_effort": true, "syntax_check": "strict",
+                "verify": "echo skipped", "edits": edits
+            }),
+            &dir,
+            default_cfg(),
+        )
+        .await;
+        assert!(result.is_error, "{}", result.text);
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["write"], if partial { "preview" } else { "none" });
+        assert_eq!(data["verify_status"], "skipped");
+        assert_eq!(data["failed_edit_indices"], json!([0]));
+        assert_eq!(data["applied_edit_indices"], json!([]));
+    }
+
     // 4. strict + best_effort=true commits good.rs and skips bad.rs
     let partial = run_with_syntax(
         json!({
@@ -738,6 +762,30 @@ async fn missing_grammar_rejects_dependent_renames_even_with_best_effort() {
             );
         }
     }
+
+    fs::write(dir.path().join("incoming.txt"), "incoming").unwrap();
+    let out = run_with_syntax(
+        json!({"syntax_check":"strict", "best_effort":true, "edits":[
+            {"path":"incoming.txt", "rename_to":"original.txt"},
+            {"path":"original.txt", "rename_to":"Api.cs"}
+        ]}),
+        &dir,
+        default_cfg(),
+    )
+    .await;
+    assert!(out.is_error, "{}", out.text);
+    let data = out.structured_content.unwrap();
+    assert_eq!(data["failed_edit_indices"], json!([0, 1]));
+    assert_eq!(
+        data["failed_paths"],
+        json!(["original.txt", "Api.cs"]),
+        "{}",
+        out.text
+    );
+    assert!(
+        out.text
+            .contains("edits[0] original.txt: skipped because vacating rename")
+    );
 }
 
 #[tokio::test]

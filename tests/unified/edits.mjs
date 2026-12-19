@@ -397,6 +397,90 @@ test('read then edit preserves mixed line endings and a newer manual edit', opti
   assert.deepEqual(readFileSync(file), encoded('手工备注\r\n名称=新\r\n保留中文\n值=新\r\n尾行'))
 })
 
+for (const host of ['codex', 'antigravity']) {
+  test(host + ' 1 KiB best_effort preserves every request index when all edits fail', options, async t => {
+    const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_HOST_PROFILE: host, AGYRS_MAX_INLINE_BYTES: '1024' })
+    const prefix = 'workspace-root/packages-group/'
+    const edits = Array.from({ length: 18 }, (_, i) => {
+      const dirName = prefix + 'pkg-' + String(i).padStart(2, '0') + '/src'
+      mkdirSync(join(dir, dirName), { recursive: true })
+      const path = dirName + '/lib.rs'
+      writeFileSync(join(dir, path), original)
+      return { path, target: 'missing', replacement: 'new' }
+    })
+    const id = client.nextId
+    const result = await call(client, 'apply_edits', { cwd: dir, best_effort: true, edits })
+    assert.ok(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result })) <= 1024)
+    assert.equal(result.isError, true, text(result))
+    const data = result.structuredContent
+    assert.equal(data.effects, 'none')
+    assert.deepEqual(data.failed_edit_indices, edits.map((_, i) => i))
+    assert.deepEqual(data.applied_edit_indices, [])
+    const body = text(result)
+    assert.ok(body.includes('edits[0] ' + edits[0].path) || (
+      body.includes('Directory prefix: ' + prefix) && body.includes('edits[0] pkg-00/src/lib.rs:')
+    ), body)
+    for (const { path } of edits) assert.equal(readFileSync(join(dir, path), 'utf8'), original)
+  })
+
+  test(host + ' 1 KiB best_effort receipt attributes locked rename conflicts and supports selective retry', options, async t => {
+    const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_HOST_PROFILE: host, AGYRS_MAX_INLINE_BYTES: '1024' })
+    const extra = Array.from({ length: 15 }, (_, i) => 'f' + i)
+    const initial = 'one\ntwo\n'
+    const read = path => readFileSync(join(dir, path), 'utf8').replaceAll('\r\n', '\n')
+    for (const path of ['Makefile backup', 'src', 'dest', 'both.txt', 'same.txt', ...extra]) {
+      writeFileSync(join(dir, path), initial)
+    }
+    // The formatter runs after planning and before the lock-time disk checks.
+    // Change one rename source, another destination and all merged/ordinary edits.
+    const bin = join(dir, 'node_modules', '.bin')
+    mkdirSync(bin, { recursive: true })
+    writeFileSync(join(bin, 'prettier.cmd'), [
+      '@echo off', 'echo manual>"Makefile backup"', 'echo manual>dest',
+      ...['both.txt', ...extra].map(path => 'echo manual>>' + path),
+      'echo export const done = 1', '',
+    ].join('\r\n'))
+    const edits = [
+      { path: 'Makefile backup', rename_to: 'Makefile' },
+      { path: 'ok.ts', create: 'export const done = 1\n' },
+      { path: 'src', rename_to: 'dest', overwrite: true },
+      { path: 'both.txt', target: 'one', replacement: 'first' },
+      { path: 'same.txt', target: 'one', replacement: 'one' },
+      { path: 'both.txt', target: 'two', replacement: 'second' },
+      ...extra.map(path => ({ path, target: 'one', replacement: 'first' })),
+    ]
+    const id = client.nextId
+    const result = await call(client, 'apply_edits', { cwd: dir, best_effort: true, format: true, edits })
+    assert.ok(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result })) <= 1024)
+    assert.equal(result.isError, true, text(result))
+    const data = result.structuredContent
+    assert.equal(data.effects, 'partial')
+    assert.deepEqual(data.applied_edit_indices, [1])
+    assert.deepEqual(data.failed_edit_indices, [0, 2, 3, 5, ...extra.map((_, i) => i + 6)])
+    assert.equal(read('ok.ts'), edits[1].create)
+    assert.equal(read('same.txt'), initial)
+    assert.equal(read('Makefile backup'), 'manual\n')
+    assert.ok(!existsSync(join(dir, 'Makefile')))
+    assert.equal(read('src'), initial)
+    assert.equal(read('dest'), 'manual\n')
+    assert.equal(read('both.txt'), initial + 'manual\n')
+    const rows = [...text(result).matchAll(/^edits\[([\d,]+)\] (.+?):/gm)]
+    assert.ok(rows.length, text(result))
+    const labels = ['0', '2', '3,5', ...extra.map((_, i) => String(i + 6))]
+    const paths = ['Makefile backup', 'dest', 'both.txt', ...extra]
+    for (const [, label, path] of rows) assert.equal(path, paths[labels.indexOf(label)], text(result))
+    assert.deepEqual(data.failed_paths, paths)
+
+    const retry = await call(client, 'apply_edits', { cwd: dir, edits: data.failed_edit_indices.map(i => edits[i]) })
+    assert.equal(Boolean(retry.isError), false, text(retry))
+    assert.equal(read('Makefile'), 'manual\n')
+    assert.equal(read('dest'), initial)
+    for (const path of ['Makefile backup', 'src']) assert.ok(!existsSync(join(dir, path)))
+    assert.equal(read('both.txt'), 'first\nsecond\nmanual\n')
+    for (const path of extra) assert.equal(read(path), 'first\ntwo\nmanual\n')
+  })
+}
+
 test('inline rollback guards manual edits when apply runs outside the journal', options, t => {
   const dir = mkdtempSync(join(tmpdir(), 'agyrs-inline-conflict-'))
   const state = mkdtempSync(join(tmpdir(), 'agyrs-inline-state-'))

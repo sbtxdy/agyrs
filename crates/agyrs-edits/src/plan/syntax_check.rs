@@ -451,12 +451,12 @@ pub(crate) fn run_syntax_preflight(
                         if let Some(vacator_rel) =
                             find_dropped_vacator_for_plan(&plan, &dropped_vacator_keys)
                         {
+                            let target = plan.effective_rel_path();
                             errors.push(EditFailure::for_plan(
                                 &plan,
-                                &plan.rel_path,
+                                target,
                                 format!(
-                                    "{}: skipped because vacating rename '{vacator_rel}' failed syntax check",
-                                    plan.rel_path
+                                    "{target}: skipped because vacating rename '{vacator_rel}' failed syntax check"
                                 ),
                             ));
                             if matches!(plan.op, PlanOp::MoveRename(_)) {

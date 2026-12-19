@@ -2055,20 +2055,14 @@ mod mock_invalidation {
     }
 }
 
-#[tokio::test]
-async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
-    use client::{
-        notify_external_writes_in_dir, notify_session_start_in_dir, try_forward_tool_in_dir,
-    };
-    use mock_invalidation::spawn_mock_invalidate_peer;
-
+fn isolated_invalidation_host(modes: &[&str]) -> Option<(String, PathBuf, PathBuf)> {
     // Each mode gets private defaults, including Codex's explicit AGYRS_IPC_DIR.
     // Never mutate the test runner's process environment or contact an installed host.
     const CHILD: &str = "AGYRS_TEST_INVALIDATION_HOST";
     let Ok(mode) = std::env::var(CHILD) else {
         let thread = std::thread::current();
         let test = thread.name().expect("libtest case name");
-        for mode in ["agyrs", "agyrs-codex", "custom", "endpoint", "disabled"] {
+        for &mode in modes {
             let local = short_ipc_test_base(mode);
             fs::create_dir(&local).expect("exclusive private LocalAppData");
             let mut child = std::process::Command::new(std::env::current_exe().expect("test exe"));
@@ -2077,6 +2071,8 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
                 .current_dir(&local)
                 .env(CHILD, mode)
                 .env("LOCALAPPDATA", &local)
+                .env("AGYRS_PLUGIN_DATA", local.join("data"))
+                .env("AGYRS_WORKSPACE_BROKER", "0")
                 .env_remove(ENV_NO_IPC)
                 .env_remove(ENV_IPC_DIR)
                 .env_remove(ENV_IPC_ENDPOINT)
@@ -2102,7 +2098,7 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
                 String::from_utf8_lossy(&result.stderr)
             );
         }
-        return;
+        return None;
     };
 
     let local = std::env::current_dir().expect("private LocalAppData");
@@ -2110,14 +2106,28 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
         &local,
         Path::new(&std::env::var_os("LOCALAPPDATA").expect("private IPC fixture")),
     ));
-    let root = local.join("repo");
-    fs::create_dir(&root).expect("workspace");
     let peer = if mode == "agyrs-codex" {
         "agyrs"
     } else {
         "agyrs-codex"
     };
     let peer_dir = local.join(peer).join("ipc");
+    Some((mode, local, peer_dir))
+}
+
+#[tokio::test]
+async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
+    use client::{
+        notify_external_writes_in_dir, notify_session_start_in_dir, try_forward_tool_in_dir,
+    };
+    use mock_invalidation::spawn_mock_invalidate_peer;
+
+    let modes = ["agyrs", "agyrs-codex", "custom", "endpoint", "disabled"];
+    let Some((mode, local, peer_dir)) = isolated_invalidation_host(&modes) else {
+        return;
+    };
+    let root = local.join("repo");
+    fs::create_dir(&root).expect("workspace");
     let roots = std::slice::from_ref(&root);
     let (frames, task, stop) =
         spawn_mock_invalidate_peer("peer", roots, &peer_dir, "session-peer.json").await;
@@ -2235,6 +2245,144 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
             "private IPC scope reached a default host"
         );
     }
+}
+
+#[tokio::test]
+async fn forwarded_writes_and_rollbacks_notify_each_declared_peer_root() {
+    use crate::protocol::CodeTools;
+    use crate::tools::register_tools_with_mode;
+    use mock_invalidation::spawn_mock_invalidate_peer;
+    use std::sync::Arc;
+
+    let Some((mode, local, peer_dir)) =
+        isolated_invalidation_host(&["agyrs", "agyrs-codex", "custom"])
+    else {
+        return;
+    };
+    let a = local.join("a");
+    let b = local.join("b");
+    let other = local.join("other");
+    let sub = a.join("src");
+    for dir in [&sub, &b, &other] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let first = sub.join("first.txt");
+    let second = b.join("second.txt");
+    let unchanged = sub.join("unchanged.txt");
+    for path in [&first, &second, &unchanged] {
+        fs::write(path, "old").unwrap();
+    }
+    let roots = vec![a.clone(), b.clone(), other.clone()];
+    let (_tx, rx) = tokio::sync::watch::channel(roots.clone());
+    let tools = Arc::new(CodeTools::new(
+        register_tools_with_mode(None, false, None),
+        true,
+    ));
+    let server = server::start_ipc_server_for_tools(tools, rx, Default::default())
+        .await
+        .unwrap();
+    let both =
+        spawn_mock_invalidate_peer("both", &roots[..2], &peer_dir, "session-both.json").await;
+    let sibling =
+        spawn_mock_invalidate_peer("sibling", &roots[1..2], &peer_dir, "session-b.json").await;
+    let unrelated =
+        spawn_mock_invalidate_peer("other", &roots[2..], &peer_dir, "session-other.json").await;
+    let private = spawn_mock_invalidate_peer(
+        "private",
+        &roots,
+        &local.join("private/ipc"),
+        "session-private.json",
+    )
+    .await;
+    fs::copy(
+        peer_dir.join("session-both.json"),
+        peer_dir.join("session-copy.json"),
+    )
+    .unwrap();
+
+    let mut actual = Vec::new();
+    let mut expected = Vec::new();
+    for (cwd, cross_root) in [(&sub, false), (&a, true)] {
+        let mut edits = vec![
+            json!({"path": unchanged.strip_prefix(cwd).unwrap(), "target":"old", "replacement":"old"}),
+            json!({"path": first.strip_prefix(cwd).unwrap(), "target":"old", "replacement":"new"}),
+        ];
+        if cross_root {
+            edits.push(json!({"path":second,"target":"old","replacement":"new"}));
+            edits
+                .push(json!({"path":other.join("missing.txt"),"target":"old","replacement":"new"}));
+        }
+        for (tool, mut args, contents) in [
+            (
+                "apply_edits",
+                json!({"edits": edits, "best_effort": cross_root}),
+                "new",
+            ),
+            (
+                "checkpoint",
+                json!({"action":"rollback","target":"last"}),
+                "old",
+            ),
+        ] {
+            args["session_id"] = json!("peer-writes");
+            let out = client::try_forward_tool_in_dir(
+                tool,
+                args.as_object().unwrap(),
+                cwd,
+                9800,
+                30,
+                None,
+            )
+            .await
+            .expect("forwarded to resident");
+            let partial = cross_root && tool == "apply_edits";
+            assert_eq!(out.is_error, partial, "{}", out.text);
+            if partial {
+                assert_eq!(
+                    out.structured_content.unwrap()["failed_edit_indices"],
+                    json!([3])
+                );
+            }
+            assert_eq!(fs::read_to_string(&unchanged).unwrap(), "old");
+            assert_eq!(fs::read_to_string(&first).unwrap(), contents);
+            assert_eq!(
+                fs::read_to_string(&second).unwrap(),
+                if cross_root { contents } else { "old" }
+            );
+            assert!(unrelated.0.lock().is_empty());
+            assert!(private.0.lock().is_empty());
+
+            // Compare the received frames, independent of file watchers and delivery order.
+            let mut frames = Vec::new();
+            for (name, peer) in [("both", &both), ("sibling", &sibling)] {
+                let mut batch = std::mem::take(&mut *peer.0.lock());
+                batch.sort_by(|x, y| x["cwd"].as_str().cmp(&y["cwd"].as_str()));
+                for frame in batch {
+                    assert_eq!(frame["op"], INVALIDATE_PATHS_OP);
+                    frames.push(json!([name, frame["cwd"], frame["paths"]]));
+                }
+            }
+            actual.push(frames);
+            let mut want = Vec::new();
+            if mode != "custom" {
+                want.push(json!(["both", a, [first]]));
+                if cross_root {
+                    want.push(json!(["both", b, [second]]));
+                    want.push(json!(["sibling", b, [second]]));
+                }
+            }
+            expected.push(want);
+        }
+    }
+    server.shutdown().await;
+    for (_, task, stop) in [both, sibling, unrelated, private] {
+        stop.cancel();
+        task.await.expect("stop mock peer");
+    }
+    assert_eq!(
+        actual, expected,
+        "subdir write/rollback, sibling write/rollback"
+    );
 }
 
 #[tokio::test]

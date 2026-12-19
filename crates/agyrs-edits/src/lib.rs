@@ -233,6 +233,7 @@ struct TransactionProgress {
     cached: bool,
     syntax: Option<&'static str>,
     revisions: CommittedRevisions,
+    applied_indices: Vec<usize>,
     verify_log: Option<(VerifyResult, bool)>,
 }
 
@@ -309,7 +310,7 @@ async fn run_apply_edits_request_inner(
     if let Some(syntax) = progress.syntax {
         data["syntax"] = syntax.into();
     }
-    if dry_run && (!out.is_error || data.get("failed_edit_indices").is_some()) {
+    if dry_run && !out.is_error {
         data["write"] = "preview".into();
         if let Some(plan_id) = progress.plan_id {
             data["plan_id"] = plan_id.into();
@@ -319,6 +320,9 @@ async fn run_apply_edits_request_inner(
         }
     } else if matches!(data["effects"].as_str(), Some("applied" | "partial")) {
         progress.revisions.attach(data);
+        if !progress.applied_indices.is_empty() {
+            data["applied_edit_indices"] = progress.applied_indices.into();
+        }
     }
     if committing_preview && out.is_error && data["effects"] == "none" {
         out.text

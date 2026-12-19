@@ -857,9 +857,10 @@ async fn windows_8dot3_short_leaf_delete_and_long_create_stay_consistent_across_
     let cas_forward =
         verify_plans_unchanged_on_disk(vec![del_short, create_long], &LockConflicts::default());
     assert_eq!(
-        cas_forward.stale_count, 0,
+        cas_forward.failures.len(),
+        0,
         "errors={:?}",
-        cas_forward.errors
+        cas_forward.failures
     );
 
     let mut del_long = PlannedWrite::new_delete(long_path.clone(), long_leaf.to_string());
@@ -870,9 +871,10 @@ async fn windows_8dot3_short_leaf_delete_and_long_create_stay_consistent_across_
     let cas_reverse =
         verify_plans_unchanged_on_disk(vec![del_long, create_short], &LockConflicts::default());
     assert_eq!(
-        cas_reverse.stale_count, 0,
+        cas_reverse.failures.len(),
+        0,
         "errors={:?}",
-        cas_reverse.errors
+        cas_reverse.failures
     );
 
     // End-to-end: delete via 8.3 short leaf + create via long filename in one atomic batch.

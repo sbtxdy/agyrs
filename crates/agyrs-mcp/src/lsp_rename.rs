@@ -545,7 +545,7 @@ pub(crate) async fn notify_after_write(
     let delivery = tokio::spawn(async move {
         let peer = async {
             if notify_peer {
-                crate::ipc::client::notify_peer_writes(&cwd, &paths).await;
+                crate::ipc::client::notify_peer_writes(&cwd, &client_workspace_roots, &paths).await;
             }
         };
         let lsp = LspManager::global();
@@ -597,9 +597,16 @@ pub(crate) async fn notify_after_apply(
     let Ok(items) = parse_maybe_json_array(args.get("edits")) else {
         return;
     };
+    let applied = out
+        .structured_content
+        .as_ref()
+        .and_then(|data| data["applied_edit_indices"].as_array());
     let mut changed = Vec::new();
     let mut created = Vec::new();
-    for entry in items {
+    for (index, entry) in items.iter().enumerate() {
+        if applied.is_some_and(|indices| !indices.iter().any(|i| i == index)) {
+            continue;
+        }
         let Some(obj) = entry.as_object() else {
             continue;
         };

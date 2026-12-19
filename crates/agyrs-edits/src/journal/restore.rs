@@ -470,8 +470,8 @@ pub(super) fn execute_rollback_snapshot(
         .map(|p| PlannedWrite::new_delete(p.to_path_buf(), p.display().to_string()))
         .collect();
     let checked = verify_plans_boundaries_under_lock(checks, &policy);
-    if checked.stale_count > 0 {
-        return Err(checked.errors.join("\n"));
+    if !checked.failures.is_empty() {
+        return Err(checked.distinct_messages().join("\n"));
     }
     let restore_budget = (snapshot.limit as u64).saturating_mul(2);
     preflight_restore_size_with(
@@ -664,8 +664,8 @@ pub(super) fn execute_rollback_snapshot(
         ));
     }
     let checked = verify_plans_boundaries_under_lock(plans, &policy);
-    if checked.stale_count > 0 {
-        return Err(checked.errors.join("\n"));
+    if !checked.failures.is_empty() {
+        return Err(checked.distinct_messages().join("\n"));
     }
     let plans = checked.fresh_plans;
     // Recheck file CAS before any mutation. Directory-to-file destinations are
@@ -676,8 +676,8 @@ pub(super) fn execute_rollback_snapshot(
                 .is_some_and(|dest| dir_keys.contains(&normalize_path_key(dest)))
     });
     let checked = verify_plans_unchanged_on_disk(other, locks);
-    if checked.stale_count > 0 {
-        return Err(checked.errors.join("\n"));
+    if !checked.failures.is_empty() {
+        return Err(checked.distinct_messages().join("\n"));
     }
     let mut plans = checked.fresh_plans;
     plans.extend(held_dirs);
@@ -892,8 +892,8 @@ fn commit_with_directory_changes(
             }
         }
         let checked = verify_plans_unchanged_on_disk(later, conflicts);
-        if checked.stale_count > 0 {
-            return Err(checked.errors.join("\n"));
+        if !checked.failures.is_empty() {
+            return Err(checked.distinct_messages().join("\n"));
         }
         let later = checked.fresh_plans;
         let receipt = commit_planned_writes(&later, conflicts).map_err(|e| {

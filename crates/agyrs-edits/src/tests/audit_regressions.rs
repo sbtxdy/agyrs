@@ -524,15 +524,15 @@ async fn sibling_external_paths_keep_unique_display_identities_across_diff_best_
     fs::write(&file_b, "export const b = 99;\n").expect("mutate b");
 
     let cas = verify_plans_unchanged_on_disk(plans, &Default::default());
-    assert_eq!(cas.stale_count, 2);
+    assert_eq!(cas.failures.len(), 2);
+    let messages = cas.distinct_messages();
     assert_eq!(
-        cas.errors.len(),
+        messages.len(),
         2,
-        "both sibling CAS conflicts must be kept: {:?}",
-        cas.errors
+        "both sibling CAS conflicts must be kept: {messages:?}"
     );
-    assert!(cas.errors.iter().any(|e| e.contains("../pkg-a/index.ts")));
-    assert!(cas.errors.iter().any(|e| e.contains("../pkg-b/index.ts")));
+    assert!(messages.iter().any(|e| e.contains("../pkg-a/index.ts")));
+    assert!(messages.iter().any(|e| e.contains("../pkg-b/index.ts")));
 }
 
 #[tokio::test]
@@ -1342,12 +1342,12 @@ async fn read_only_dir_blocks_writes_deletes_creates_renames_and_lock_toctou_gua
             read_only_dirs: &[(norm_ro_writable, canon_ro_writable)],
         },
     );
-    assert_eq!(ro_hit.stale_count, 1);
+    assert_eq!(ro_hit.failures.len(), 1);
     assert!(
-        ro_hit.errors[0].contains("read-only directory")
-            && ro_hit.errors[0].contains("TOCTOU guard"),
+        ro_hit.failures[0].message.contains("read-only directory")
+            && ro_hit.failures[0].message.contains("TOCTOU guard"),
         "unexpected ro TOCTOU error: {:?}",
-        ro_hit.errors
+        ro_hit.failures
     );
 
     let (norm_locked, canon_locked) = anchor_workspace_boundary(&locked_dir);
@@ -1358,12 +1358,16 @@ async fn read_only_dir_blocks_writes_deletes_creates_renames_and_lock_toctou_gua
             read_only_dirs: &[],
         },
     );
-    assert_eq!(cwd_escape.stale_count, 1);
+    assert_eq!(cwd_escape.failures.len(), 1);
     assert!(
-        cwd_escape.errors[0].contains("escaped workspace cwd")
-            && cwd_escape.errors[0].contains("TOCTOU boundary guard"),
+        cwd_escape.failures[0]
+            .message
+            .contains("escaped workspace cwd")
+            && cwd_escape.failures[0]
+                .message
+                .contains("TOCTOU boundary guard"),
         "unexpected cwd TOCTOU error: {:?}",
-        cwd_escape.errors
+        cwd_escape.failures
     );
 }
 
@@ -1404,7 +1408,8 @@ async fn create_overwrite_over_out_of_workspace_symlink_matches_dry_run_and_comm
                         read_only_dirs: &[],
                     },
                 )
-                .stale_count,
+                .failures
+                .len(),
                 0
             );
             let dry = run_apply_edits_with_outside_cwd(

@@ -371,7 +371,7 @@ fn cas_verifies_bytes_after_ast_planning_even_with_same_length_and_mtime() {
     set_time();
     for plans in [changed, identical] {
         let result = verify_plans_unchanged_on_disk(plans, &Default::default());
-        assert_eq!(result.stale_count, 1);
+        assert_eq!(result.failures.len(), 1);
         assert!(result.fresh_plans.is_empty());
     }
 }

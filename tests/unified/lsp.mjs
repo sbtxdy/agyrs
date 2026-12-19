@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { NativeStdioMcpClient } from '../shell-blackbox/client.mjs'
 import { buildIsolatedEnv } from '../sandbox-env.mjs'
 import {
@@ -47,7 +49,13 @@ function writeMockServer(state, events) {
     '};',
     'const uriToFs = (u) => fileURLToPath(u);',
     'const handle = (m) => {',
-    ...(events ? ['  fs.appendFileSync(' + JSON.stringify(events) + ', process.pid + " " + m.method + "\\n");'] : []),
+    ...(events ? [
+      '  const log = line => fs.appendFileSync(' + JSON.stringify(events) + ', line + "\\n");',
+      '  log(process.pid + " " + m.method);',
+      '  if (m.method === "workspace/didChangeWatchedFiles") {',
+      '    for (const change of m.params.changes) log("watched " + change.uri);',
+      '  }',
+    ] : []),
     '  if (JSON.stringify(m.params || {}).includes("virtualOnly")) previewSeen = true;',
     '  if (previewSeen) process.exit(71);',
     '  if (m.method === "initialize") {',
@@ -162,6 +170,85 @@ async function checkLocalClient(dir, mcpClient, fileA, fileB, lspEnv) {
   }
 }
 
+function ipcEnv(state, profile, instance, overrides) {
+  return buildIsolatedEnv(join(state, instance), {
+    LOCALAPPDATA: state, AGYRS_HOST_PROFILE: profile, AGYRS_NO_IPC: '0',
+    AGYRS_IPC_DIR: join(state, profile === 'codex' ? 'agyrs-codex' : 'agyrs', 'ipc'),
+    ...overrides,
+  })
+}
+
+function forwardIpc(state, profile, cwd, session, args) {
+  const result = spawnSync(executable, [...args, '--session-id', session], {
+    cwd, env: ipcEnv(state, profile, 'cli'), input: '', encoding: 'utf8', windowsHide: true, timeout: 10_000,
+  })
+  assert.ifError(result.error)
+  assert.equal(result.status, 0, result.stderr || result.stdout)
+}
+
+for (const scope of ['subdirectory', 'sibling']) {
+  test('peer receives forwarded ' + scope + ' writes and rollback without a workspace broker', options, async t => {
+    const state = mkdtempSync(join(tmpdir(), 'agyrs-peer-'))
+    const a = join(state, 'a')
+    const b = join(state, 'b')
+    const src = join(b, 'src')
+    const file = join(src, 'a.ts')
+    const sibling = scope === 'sibling'
+    const cwd = sibling ? a : src
+    const writer = new NativeStdioMcpClient({ name: 'codex', version: '1' }, { capabilities: { roots: {} } })
+    const peer = new NativeStdioMcpClient({ name: 'antigravity', version: '1' })
+    t.after(async () => {
+      try { await Promise.all([writer.close(), peer.close()]) } finally {
+        rmSync(state, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+      }
+    })
+    mkdirSync(a)
+    mkdirSync(src, { recursive: true })
+    const source = name => 'export function ' + name + '() {}\n'
+    writeFileSync(file, source('firstName'))
+    writeFileSync(join(a, 'other.txt'), 'firstName')
+    writeFileSync(join(b, 'tsconfig.json'), '{}')
+    const events = join(state, 'events.txt')
+    const mock = writeMockServer(state, events)
+    const roots = sibling ? [a, b] : [b]
+    writer.setRequestHandler('roots/list', async () => ({ roots: roots.map(dir => ({ uri: pathToFileURL(dir).href })) }))
+    const isolated = { AGYRS_WORKSPACE_BROKER: '0', AGYRS_HOT_RELOAD: '0', AGYRS_LSP_DISABLE: '0', AGYRS_LSP_TS_BIN: mock }
+    await writer.connect({ command: executable, args: ['mcp', '--ipc'], cwd, env: ipcEnv(state, 'codex', 'writer', isolated) })
+    await peer.connect({
+      command: executable, args: ['mcp', '--ipc', '--workspace', b], cwd: b,
+      env: ipcEnv(state, 'antigravity', 'peer', isolated),
+    })
+    const path = 'src/a.ts'
+    const warm = await call(peer, 'inspect', { cwd: b, warmup: true, path })
+    assert.match(text(warm), /Ready/)
+    async function checkPeer(symbol) {
+      const body = source(symbol)
+      assert.equal(readFileSync(file, 'utf8'), body)
+      const rev = createHash('sha256').update(body).digest('hex').slice(0, 12)
+      const result = await call(peer, 'inspect', { cwd: b, mode: 'static', path, symbol })
+      assert.equal(Boolean(result.isError), false, text(result))
+      assert.ok(text(result).includes('rev:' + rev) && text(result).includes(body.trim()), text(result))
+    }
+    await checkPeer('firstName')
+    const edits = (sibling ? ['other.txt', file] : ['a.ts']).map(path => ({ path, target: 'firstName', replacement: 'otherName' }))
+    const preview = await call(writer, 'apply_edits', { cwd, session_id: 'peer-test', edits, dry_run: true })
+    assert.equal(preview.structuredContent?.edits_cached, true, text(preview))
+    const watched = () => readFileSync(events, 'utf8').split('\n').filter(line => line.startsWith('watched '))
+    const expected = []
+    for (const [args, symbol] of [
+      [['apply', '--plan-id', preview.structuredContent.plan_id], 'otherName'],
+      [['checkpoint', 'rollback', 'last'], 'firstName'],
+    ]) {
+      forwardIpc(state, 'codex', cwd, 'peer-test', args)
+      if (sibling) assert.equal(readFileSync(join(a, 'other.txt'), 'utf8'), symbol)
+      await checkPeer(symbol)
+      expected.push(file.toLowerCase())
+      await until(() => watched().length >= expected.length, 5000, 'missing ' + scope + ' peer invalidation for ' + args[0])
+      assert.deepEqual(watched().map(line => fileURLToPath(line.slice(8)).toLowerCase()), expected)
+    }
+  })
+}
+
 test('workspace broker shares one language server, invalidates writes and exits with its clients', options,
   t => checkBroker(t, false))
 test('workspace broker outlives a hot-reload supervisor while another host stays connected', options,
@@ -193,10 +280,8 @@ async function checkBroker(t, hotReload) {
       command: executable,
       args: ['mcp', '--workspace', dir, '--profile', 'code', '--ipc'],
       cwd: dir,
-      env: buildIsolatedEnv(join(state, profile + '-' + clients.length), {
-        LOCALAPPDATA: state,
-        AGYRS_IPC_DIR: join(state, profile === 'codex' ? 'agyrs-codex' : 'agyrs', 'ipc'),
-        AGYRS_HOST_PROFILE: profile, AGYRS_WORKSPACE_BROKER: '1', AGYRS_NO_IPC: '0', AGYRS_HOT_RELOAD: '0',
+      env: ipcEnv(state, profile, profile + '-' + clients.length, {
+        AGYRS_WORKSPACE_BROKER: '1', AGYRS_HOT_RELOAD: '0',
         AGYRS_LSP_TS_BIN: mock, AGYRS_LSP_DISABLE: '0', AGYRS_LSP_IDLE_TIMEOUT_SECS: '30', ...extra,
       }),
     })
@@ -254,19 +339,12 @@ async function checkBrokerIpcWrites(peer, profile, dir, state, history, pid) {
   })
   assert.equal(preview.structuredContent?.edits_cached, true, text(preview))
   const notifications = () => history().split(pid + ' workspace/didChangeWatchedFiles\n').length - 1
-  const env = buildIsolatedEnv(join(state, 'cli'), {
-    LOCALAPPDATA: state, AGYRS_HOST_PROFILE: profile, AGYRS_NO_IPC: '0',
-    AGYRS_IPC_DIR: join(state, profile === 'codex' ? 'agyrs-codex' : 'agyrs', 'ipc'),
-  })
   for (const [args, name] of [
     [['apply', '--plan-id', preview.structuredContent.plan_id], /thirdName/],
     [['checkpoint', 'rollback', 'last'], /secondName/],
   ]) {
     const before = notifications()
-    const result = spawnSync(executable, [...args, '--session-id', session], {
-      cwd: dir, env, input: '', encoding: 'utf8', windowsHide: true, timeout: 10_000,
-    })
-    assert.equal(result.status, 0, result.stderr || result.stdout)
+    forwardIpc(state, profile, dir, session, args)
     assert.match(readFileSync(join(dir, 'a.ts'), 'utf8'), name)
     await until(() => notifications() > before, 5000, 'missing IPC broker invalidation for ' + args[0])
   }

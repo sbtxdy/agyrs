@@ -48,35 +48,30 @@ struct MoveSourceState {
 }
 
 fn inspect_rename_destination(
-    item: &MergedEditEntry,
+    rename_rel: &str,
+    overwrite: bool,
     effective_dest_path: &Path,
     conflicts: &LockConflicts,
     dir_cache: &DirCaseCache,
     cancel: Option<&CancellationToken>,
 ) -> Result<RenameDestInfo, String> {
-    let rename_rel = item.rename_rel_path.as_deref().unwrap_or(&item.rel_path);
     let dst_lst = match fs::symlink_metadata(effective_dest_path) {
         Ok(m) => m,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(RenameDestInfo::default()),
         Err(err) => {
             return Err(format!(
-                "{}: {}",
-                item.rel_path,
+                "{rename_rel}: {}",
                 conflicts.format(effective_dest_path, &err)
             ));
         }
     };
 
     if dst_lst.is_dir() {
-        return Err(format!(
-            "{}: rename destination '{rename_rel}' is a directory",
-            item.rel_path
-        ));
+        return Err(format!("{rename_rel}: rename destination is a directory"));
     }
-    if !item.overwrite {
+    if !overwrite {
         return Err(format!(
-            "{}: rename destination '{rename_rel}' already exists (set overwrite: true to replace it)",
-            item.rel_path
+            "{rename_rel}: rename destination already exists (set overwrite: true to replace it)"
         ));
     }
 
@@ -84,8 +79,7 @@ fn inspect_rename_destination(
     if dst_lst.file_type().is_symlink() {
         let link_target = fs::read_link(effective_dest_path).map_err(|e| {
             format!(
-                "{}: {}",
-                item.rel_path,
+                "{rename_rel}: {}",
                 conflicts.format(effective_dest_path, &e)
             )
         })?;
@@ -97,23 +91,17 @@ fn inspect_rename_destination(
 
     if dst_lst.len() > MAX_EDIT_FILE_BYTES {
         return Err(format!(
-            "{}: rename destination '{rename_rel}' exceeds maximum size ({} bytes > {MAX_EDIT_FILE_BYTES} bytes)",
-            item.rel_path,
+            "{rename_rel}: rename destination exceeds maximum size ({} bytes > {MAX_EDIT_FILE_BYTES} bytes)",
             dst_lst.len()
         ));
     }
-    reject_if_hardlinked(
-        effective_dest_path,
-        false,
-        &item.rel_path,
-        &format!("overwrite rename destination '{rename_rel}' on"),
-    )?;
+    reject_if_hardlinked(effective_dest_path, false, rename_rel, "overwrite")?;
     let (bytes, read_meta) = read_file_for_plan(effective_dest_path, cancel).map_err(|err| {
         format_capped_read_error(
-            &item.rel_path,
+            rename_rel,
             effective_dest_path,
-            &format!("rename destination '{rename_rel}' is a directory"),
-            &format!("rename destination '{rename_rel}'"),
+            "rename destination is a directory",
+            "rename destination",
             err,
             conflicts,
         )
@@ -426,8 +414,11 @@ fn resolve_move_destination(
     dir_cache: &DirCaseCache,
     cancel: Option<&CancellationToken>,
 ) {
+    let item = state.item;
+    let rename_rel = item.rename_rel_path.as_deref().unwrap_or(&item.rel_path);
     match inspect_rename_destination(
-        state.item,
+        rename_rel,
+        item.overwrite,
         &state.effective_dest_path,
         conflicts,
         dir_cache,
@@ -439,7 +430,11 @@ fn resolve_move_destination(
         }
         Err(err) => {
             state.status = MoveStatus::Failed;
-            errors.push(EditFailure::for_entry(state.item, err));
+            errors.push(EditFailure {
+                request_indices: item.request_indices.clone(),
+                rel_path: Some(rename_rel.to_owned()),
+                message: err,
+            });
         }
     }
 }

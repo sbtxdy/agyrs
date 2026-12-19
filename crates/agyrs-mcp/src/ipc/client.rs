@@ -12,7 +12,11 @@ use agyrs_core::paths::{
     canonicalize_best_effort, find_git_root, normalize_lexical, rel_posix_under,
     resolve_checked_path, short_path_hash, strip_windows_verbatim,
 };
+mod peer_invalidation;
 mod registration;
+
+pub(super) use peer_invalidation::peer_invalidation_dir;
+use peer_invalidation::peer_invalidation_targets;
 
 pub(super) use registration::check_default_scope;
 pub use registration::notify_session_start;
@@ -120,12 +124,22 @@ fn discover_residents(
     alive_checker: Option<&dyn Fn(u32, u64, Option<u64>) -> bool>,
     purpose: DiscoveryPurpose,
 ) -> Vec<IpcCandidate> {
+    let records = live_residents(dir, alive_checker, purpose);
+    matching_residents(
+        &canonicalize_best_effort(cwd),
+        &records,
+        purpose,
+        &mut HashMap::new(),
+    )
+}
+
+fn live_residents(
+    dir: &Path,
+    alive_checker: Option<&dyn Fn(u32, u64, Option<u64>) -> bool>,
+    purpose: DiscoveryPurpose,
+) -> Vec<(PathBuf, SessionDiscoveryRecord)> {
     let files = collect_discovery_files_newest_first(dir, &["session-"]);
-    let canon_cwd = canonicalize_best_effort(cwd);
-    let scope_key = std::cell::LazyCell::new(|| short_path_hash(&canon_cwd));
-    let mut canon_root_cache: HashMap<String, PathBuf> = HashMap::new();
-    let mut candidates = Vec::new();
-    let mut live_scanned = 0usize;
+    let mut records = Vec::new();
     let now_ms = now_unix_ms();
     let self_pid = std::process::id();
     for path in files {
@@ -154,14 +168,27 @@ fn discover_residents(
             }
             continue;
         }
-        live_scanned += 1;
-        if live_scanned > MAX_DISCOVERY_SCAN_FILES {
+        records.push((path, record));
+        if records.len() == MAX_DISCOVERY_SCAN_FILES {
             break;
         }
+    }
+    records
+}
+
+fn matching_residents(
+    canon_cwd: &Path,
+    records: &[(PathBuf, SessionDiscoveryRecord)],
+    purpose: DiscoveryPurpose,
+    canon_root_cache: &mut HashMap<String, PathBuf>,
+) -> Vec<IpcCandidate> {
+    let scope_key = std::cell::LazyCell::new(|| short_path_hash(canon_cwd));
+    let mut candidates = Vec::new();
+    for (path, record) in records {
         // Before the first successful tool call, a host may advertise only the
         // plugin directory. It can still share this journal, but a fallback
         // directory must never become a route to an unrelated workspace.
-        let depth = match_root_specificity_canon(&canon_cwd, &record.roots, &mut canon_root_cache);
+        let depth = match_root_specificity_canon(canon_cwd, &record.roots, canon_root_cache);
         // Routing accepts ancestors. A peer needs an exact, verified workspace root, and
         // relative discovery paths must never resolve against the calling process's cwd.
         if purpose == DiscoveryPurpose::PeerInvalidation
@@ -185,15 +212,15 @@ fn discover_residents(
             }
         }
         candidates.push(IpcCandidate {
-            endpoint: record.endpoint,
-            token: record.token,
-            discovery_path: Some(path),
+            endpoint: record.endpoint.clone(),
+            token: record.token.clone(),
+            discovery_path: Some(path.clone()),
             pid: Some(record.pid),
             created_at_ms: record.created_at_ms,
             specificity: depth.unwrap_or(0),
             roots_verified: record.roots_verified,
-            build_profile: record.build_profile,
-            sessions: record.sessions,
+            build_profile: record.build_profile.clone(),
+            sessions: record.sessions.clone(),
         });
     }
 
@@ -297,44 +324,19 @@ fn narrow_subworkspace_dir(cwd: &Path, paths: &[String]) -> Option<(PathBuf, Vec
     Some((narrow, narrow_paths))
 }
 
-// Codex sets AGYRS_IPC_DIR even for its default. Only the two exact per-user defaults
-// participate. A caller-provided runtime directory or endpoint denotes a private scope.
-pub(super) fn peer_invalidation_dir(runtime_dir_override: Option<&Path>) -> Option<PathBuf> {
-    if runtime_dir_override.is_some()
-        || std::env::var_os(ENV_IPC_ENDPOINT).is_some()
-        || std::env::var_os(ENV_IPC_TOKEN).is_some()
-    {
-        return None;
-    }
-    let local = std::env::var("LOCALAPPDATA").ok()?;
-    let local = Path::new(local.trim());
-    let runtime = resolve_ipc_runtime_dir()?;
-    if !local.is_absolute() || !runtime.is_absolute() {
-        return None;
-    }
-    let relative = rel_posix_under(local, &runtime)?;
-    let peer = match relative.to_ascii_lowercase().as_str() {
-        "agyrs/ipc" => "agyrs-codex",
-        "agyrs-codex/ipc" => "agyrs",
-        _ => return None,
-    };
-    Some(local.join(peer).join("ipc"))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InvalidationScope {
+enum InvalidationScope<'a> {
     Local,
-    Peer,
+    Peer(&'a [PathBuf]),
     Both,
 }
 
 /// Resident edits have already updated their own workspace and language server.
-pub(crate) async fn notify_peer_writes(cwd: &Path, paths: &[PathBuf]) {
+pub(crate) async fn notify_peer_writes(cwd: &Path, declared: &[PathBuf], paths: &[PathBuf]) {
     notify_with_ack(
         cwd,
         paths,
         None,
-        InvalidationScope::Peer,
+        InvalidationScope::Peer(declared),
         Duration::from_millis(250),
     )
     .await;
@@ -353,43 +355,6 @@ pub(crate) async fn notify_external_writes_in_dir<P: AsRef<Path>>(
         Duration::from_millis(250),
     )
     .await;
-}
-
-fn filter_peer_invalidation_paths(root: &Path, paths: &[String]) -> Vec<String> {
-    // Filter to verified in-root paths so cross-root writes still invalidate the matching root
-    // without disclosing sibling-root paths to the other host.
-    paths
-        .iter()
-        .filter(|path| {
-            super::extract_validated_invalidate_paths(root, &[Value::String((*path).clone())])
-                .is_ok()
-        })
-        .cloned()
-        .collect()
-}
-
-fn peer_invalidation_candidates(
-    root: &Path,
-    dir: &Path,
-    paths: &[String],
-) -> (Vec<IpcCandidate>, Arc<[String]>) {
-    if !root.is_absolute() {
-        return (Vec::new(), Arc::from([]));
-    }
-    let peers = discover_residents(
-        root,
-        dir,
-        Some(&super::is_owned_process_record_alive),
-        DiscoveryPurpose::PeerInvalidation,
-    );
-    if peers.is_empty() {
-        return (peers, Arc::from([]));
-    }
-    let valid_paths = filter_peer_invalidation_paths(root, paths);
-    if valid_paths.is_empty() {
-        return (Vec::new(), Arc::from([]));
-    }
-    (peers, Arc::from(valid_paths))
 }
 
 /// The saved Git fingerprint is local to this host. Its ACK depends on local residents only.
@@ -411,7 +376,7 @@ async fn notify_with_ack<P: AsRef<Path>>(
     cwd: &Path,
     paths: &[P],
     runtime_dir_override: Option<&Path>,
-    scope: InvalidationScope,
+    scope: InvalidationScope<'_>,
     budget: Duration,
 ) -> bool {
     if paths.is_empty() || ipc_disabled_by_env() {
@@ -421,7 +386,8 @@ async fn notify_with_ack<P: AsRef<Path>>(
         InvalidationScope::Local => None,
         _ => peer_invalidation_dir(runtime_dir_override),
     };
-    if scope == InvalidationScope::Peer && peer_dir.is_none() {
+    let peer_only = matches!(scope, InvalidationScope::Peer(_));
+    if peer_only && peer_dir.is_none() {
         return false;
     }
     let paths: Arc<[String]> = paths
@@ -436,11 +402,17 @@ async fn notify_with_ack<P: AsRef<Path>>(
     let peer_discovery = peer_dir.map(|dir| {
         let root = root.clone();
         let paths = Arc::clone(&paths);
-        tokio::task::spawn_blocking(move || peer_invalidation_candidates(&root, &dir, &paths))
+        let declared = match scope {
+            InvalidationScope::Peer(roots) => roots.to_vec(),
+            _ => Vec::new(),
+        };
+        tokio::task::spawn_blocking(move || {
+            peer_invalidation_targets(&root, &declared, &dir, &paths)
+        })
     });
     let paths_for_narrow = Arc::clone(&paths);
     let mut targets = Vec::new();
-    if scope != InvalidationScope::Peer {
+    if !peer_only {
         let discovery = tokio::task::spawn_blocking(move || {
             let mut targets = Vec::new();
             let mut add = |cwd: &Path, paths: &Arc<[String]>| {
@@ -463,12 +435,9 @@ async fn notify_with_ack<P: AsRef<Path>>(
             .unwrap_or_default();
     }
     if let Some(peer) = peer_discovery
-        && let Ok(Ok((candidates, peer_paths))) =
-            tokio::time::timeout_at(discover_deadline, peer).await
+        && let Ok(Ok(peers)) = tokio::time::timeout_at(discover_deadline, peer).await
     {
-        for candidate in candidates {
-            targets.push((candidate, cwd.to_owned(), Arc::clone(&peer_paths)));
-        }
+        targets.extend(peers);
     }
     if targets.is_empty() {
         return false;
@@ -479,7 +448,14 @@ async fn notify_with_ack<P: AsRef<Path>>(
     let mut pending = tokio::task::JoinSet::new();
     let mut seen = HashSet::new();
     for (candidate, cwd_owned, path_strings_owned) in targets {
-        if !seen.insert((candidate.pid, candidate.endpoint.to_ascii_lowercase())) {
+        // Local discovery can also yield a narrower alias of the same write.
+        // Only distinct peer roots carry independent filtered path sets.
+        let (pid, root) = if peer_only {
+            (None, Some(cwd_owned.to_string_lossy().to_ascii_lowercase()))
+        } else {
+            (candidate.pid, None)
+        };
+        if !seen.insert((pid, candidate.endpoint.to_ascii_lowercase(), root)) {
             continue;
         }
         pending.spawn(async move {
@@ -959,26 +935,4 @@ pub async fn try_forward_tool_in_dir(
         }
     }
     None
-}
-
-#[cfg(test)]
-mod peer_filter_tests {
-    use super::filter_peer_invalidation_paths;
-
-    #[test]
-    fn cross_root_write_keeps_in_root_subset_for_peer_invalidation() {
-        let base = std::env::temp_dir().join(format!("agyrs-peer-filter-{}", std::process::id()));
-        let root_a = base.join("repo-a");
-        let root_b = base.join("repo-b");
-        let inside = root_a.join("src").join("lib.rs");
-        let outside = root_b.join("other.rs");
-        let filtered = filter_peer_invalidation_paths(
-            &root_a,
-            &[
-                inside.to_string_lossy().into_owned(),
-                outside.to_string_lossy().into_owned(),
-            ],
-        );
-        assert_eq!(filtered, vec![inside.to_string_lossy().into_owned()]);
-    }
 }

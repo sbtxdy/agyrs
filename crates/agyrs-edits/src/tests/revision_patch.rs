@@ -334,6 +334,40 @@ async fn partial_receipt_identifies_committed_and_failed_requests() {
 }
 
 #[tokio::test]
+async fn best_effort_reports_occupied_rename_destination() {
+    let dir = TestDir::new("occupied-rename");
+    fs::write(dir.path().join("src"), "old").unwrap();
+    fs::write(dir.path().join("dest"), "manual").unwrap();
+    for partial in [false, true] {
+        let mut edits = vec![json!({"path":"src", "rename_to":"dest"})];
+        if partial {
+            edits.push(json!({"path":"ok", "create":"ok"}));
+        }
+        let result = run_apply_edits(
+            json!({"best_effort":true, "edits":edits}),
+            dir.path(),
+            default_cfg(),
+        )
+        .await;
+        assert!(
+            result.is_error && result.text.contains("already exists"),
+            "{}",
+            result.text
+        );
+        assert_eq!(fs::read_to_string(dir.path().join("src")).unwrap(), "old");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("dest")).unwrap(),
+            "manual"
+        );
+        assert_eq!(dir.path().join("ok").exists(), partial);
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["failed_edit_indices"], json!([0]));
+        assert_eq!(data["failed_paths"], json!(["dest"]), "{}", result.text);
+        assert!(result.text.contains("edits[0] dest:"), "{}", result.text);
+    }
+}
+
+#[tokio::test]
 async fn best_effort_keeps_original_indices_file_names_and_reasons_at_one_kib() {
     let dir = TestDir::new("compact-partial");
     let prefix = "nested-with-a-long-prefix/".repeat(3);
@@ -359,8 +393,10 @@ async fn best_effort_keeps_original_indices_file_names_and_reasons_at_one_kib() 
             "{}",
             result.text
         );
+        let mut failed_indices = Vec::new();
         for i in 0..18 {
             let index = i + usize::from(partial && i >= 4);
+            failed_indices.push(index);
             let label = format!("edits[{index}] file-{i:02}.txt");
             assert!(
                 result
@@ -371,12 +407,14 @@ async fn best_effort_keeps_original_indices_file_names_and_reasons_at_one_kib() 
                 result.text
             );
         }
+        let data = result.structured_content.unwrap();
+        assert_eq!(data["failed_edit_indices"], json!(failed_indices));
         if partial {
             assert_eq!(fs::read(dir.path().join("good.txt")).unwrap(), b"ok");
-            assert_eq!(
-                result.structured_content.unwrap()["applied_edit_indices"],
-                json!([4])
-            );
+            assert_eq!(data["applied_edit_indices"], json!([4]));
+        } else {
+            assert_eq!(data["applied_edit_indices"], json!([]));
+            assert_eq!(data["effects"], "none");
         }
     }
 }
@@ -399,6 +437,9 @@ async fn best_effort_preserves_distinct_indices_for_dual_same_path_and_merged_fa
     )
     .await;
     assert!(dual.is_error, "{}", dual.text);
+    let data = dual.structured_content.unwrap();
+    assert_eq!(data["failed_edit_indices"], json!([0, 1]));
+    assert_eq!(data["failed_paths"], json!(["shared.txt", "shared.txt"]));
     assert!(
         dual.text
             .lines()
@@ -418,14 +459,18 @@ async fn best_effort_preserves_distinct_indices_for_dual_same_path_and_merged_fa
     let merged = run_apply_edits(
         json!({"best_effort": true, "edits": [
             {"path": "multi.txt", "target": "absent_a", "replacement": "x"},
-            {"path": "other.txt", "create": "ok"},
-            {"path": "multi.txt", "target": "absent_b", "replacement": "y"}
+            {"path": "shared.txt", "create": "replacement"},
+            {"path": "multi.txt", "target": "absent_b", "replacement": "y"},
+            {"path": "other.txt", "create": "ok"}
         ]}),
         dir.path(),
         default_cfg(),
     )
     .await;
     assert!(merged.is_error, "{}", merged.text);
+    let data = merged.structured_content.unwrap();
+    assert_eq!(data["failed_edit_indices"], json!([0, 1, 2]));
+    assert_eq!(data["failed_paths"], json!(["multi.txt", "shared.txt"]));
     let hunk1_lines: Vec<_> = merged
         .text
         .lines()
@@ -470,9 +515,9 @@ async fn best_effort_compact_failure_list_preserves_distinct_subdirectories() {
         result.text
     );
     assert!(
-        result
-            .text
-            .contains(&format!("Directory prefix: {shared_prefix}")),
+        result.text.contains(&format!(
+            "Directory prefix: {shared_prefix}\nedits[0] pkg-00/src/lib.rs:"
+        )),
         "{}",
         result.text
     );
@@ -500,15 +545,15 @@ async fn best_effort_compact_failure_list_preserves_distinct_subdirectories() {
             "budget={tight_budget}: {}",
             tight.text
         );
-        let has_footer = tight
+        let has_prefix = tight
             .text
             .contains(&format!("Directory prefix: {shared_prefix}"));
         let has_full_path = tight
             .text
             .contains(&format!("edits[0] {shared_prefix}pkg-00/src/lib.rs:"));
         assert!(
-            has_footer || has_full_path,
-            "budget={tight_budget} stripped prefix without footer: {}",
+            has_prefix || has_full_path,
+            "budget={tight_budget} stripped prefix without a directory label: {}",
             tight.text
         );
     }
