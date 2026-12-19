@@ -139,6 +139,284 @@ async fn task_context_prefers_named_declarations_to_descriptive_comments() {
 }
 
 #[tokio::test]
+async fn task_context_scans_exact_declarations_and_handles_change_verbs_consistently() {
+    let ws = TempDirGuard::new("exact-body-and-change-verb");
+    // #1a: exact declaration via parameter identifier scans its own body and beats comments.
+    ws.write(
+        "src/checker.rs",
+        concat!(
+            "/// PowerShell syntax false positives\n",
+            "fn check_syntax_positives(lang: PowerShell) {\n",
+            "    let syntax = false;\n",
+            "    let positives = [\"-cin\", \"-cnotin\", \"operands\"];\n",
+            "}\n",
+        ),
+    );
+    let param_hit = query(
+        &ws,
+        "PowerShell syntax false positives -cin -cnotin operands",
+    )
+    .await;
+    assert!(
+        first_implementation(&param_hit)
+            .starts_with("src/checker.rs:2  check_syntax_positives (L2)"),
+        "{param_hit}"
+    );
+
+    // #1b: explicit path_match declaration scans its body and beats a non-path file.
+    ws.write(
+        "src/hunk_parse.rs",
+        concat!(
+            "fn normalize_edit_hunk() {\n",
+            "    let _ = end_target;\n",
+            "    let _ = insert;\n",
+            "    let _ = replace_all;\n",
+            "    let _ = range;\n",
+            "    let _ = duplicate;\n",
+            "}\n",
+        ),
+    );
+    ws.write(
+        "src/other.rs",
+        concat!(
+            "fn range_duplicate_helper() {\n",
+            "    let _ = end_target;\n",
+            "    let _ = insert;\n",
+            "    let _ = replace_all;\n",
+            "    let _ = range;\n",
+            "    let _ = duplicate;\n",
+            "}\n",
+        ),
+    );
+    let path_hit = query(
+        &ws,
+        "hunk_parse.rs range duplicate end_target insert replace_all extra",
+    )
+    .await;
+    assert!(
+        first_implementation(&path_hit).contains("src/hunk_parse.rs:1  normalize_edit_hunk"),
+        "{path_hit}"
+    );
+
+    // #2: single and multiple change verbs both allow descriptive long queries,
+    // while multiple Chinese change verbs still block phrase fallback.
+    ws.write(
+        "src/event.rs",
+        "fn handle_event() {\n    notify(root, watcher, event);\n}\n",
+    );
+    for raw in [
+        "Fix watcher remove_dir notification root event missing",
+        "Fix watcher remove_dir disable notification root event missing",
+    ] {
+        let text = query(&ws, raw).await;
+        assert!(
+            first_implementation(&text).contains("src/event.rs:1  handle_event"),
+            "{raw}: {text}"
+        );
+    }
+    ws.write("src/log.rs", "fn read_page() {}\n");
+    let multi_zh = query(&ws, "删除禁用日志翻页漏结果").await;
+    assert_eq!(
+        first_implementation(&multi_zh),
+        "(no matches)",
+        "{multi_zh}"
+    );
+}
+
+#[tokio::test]
+async fn task_context_filters_stopwords_balances_stem_bonus_and_keeps_gap_consistent() {
+    let ws = TempDirGuard::new("stopwords-stem-and-gap");
+    // #3a: English prepositions (for/in) do not qualify format_index via prefix matching.
+    ws.write(
+        "src/decoy.rs",
+        "fn format_index() {\n    let _ = WidgetKit;\n    for item in items { check_line(item); }\n}\n",
+    );
+    let decoy = query(&ws, "WidgetKit crash in parser for line check unusual").await;
+    assert!(
+        !first_implementation(&decoy).contains("src/decoy.rs:1 "),
+        "{decoy}"
+    );
+
+    // #3b: CamelCase PowerShell matches snake_case powershell symmetrically, and
+    // check_syntax matches via real terms (check/syntax/line/snippet) without needing "for".
+    ws.write(
+        "src/other.rs",
+        "fn normalize_powershell_ops() {\n    let _ = PowerShell;\n    let ops = [\"-cin\", \"-cnotin\"];\n}\n",
+    );
+    let camel = query(
+        &ws,
+        "PowerShell syntax checker false positives -cin -cnotin operands",
+    )
+    .await;
+    assert!(
+        first_implementation(&camel).contains("src/other.rs:1  normalize_powershell_ops"),
+        "{camel}"
+    );
+
+    let ws_syntax = TempDirGuard::new("syntax-no-for");
+    ws_syntax.write(
+        "src/syntax.rs",
+        concat!(
+            "pub(crate) fn check_syntax(path: &Path, source: &str) {\n",
+            "    let full_line_index = build_line_index(clean);\n",
+            "    let snip = line_snippet(clean, &full_line_index, 0);\n",
+            "}\n",
+        ),
+    );
+    let no_for = query(
+        &ws_syntax,
+        "PowerShell syntax checker false positives -cin -iin -cnotin -inotin operands line snippets",
+    )
+    .await;
+    assert!(
+        first_implementation(&no_for).contains("src/syntax.rs:1  check_syntax"),
+        "{no_for}"
+    );
+
+    // #4: an identifier-bearing declaration beats an identifier-free stem match on a tie.
+    let ws_tie = TempDirGuard::new("stem-vs-identifier");
+    ws_tie.write(
+        "src/batch.rs",
+        "fn run_batch() {\n    let line = insert(range, extra);\n}\n",
+    );
+    ws_tie.write(
+        "src/hunk_parse.rs",
+        "fn normalize_range_insert() {\n    let _ = end_target;\n    let line = insert(range);\n}\n",
+    );
+    let tie = query(
+        &ws_tie,
+        "Fix range insert line end_target best_effort batch extra",
+    )
+    .await;
+    assert!(
+        first_implementation(&tie).contains("src/hunk_parse.rs:1  normalize_range_insert"),
+        "{tie}"
+    );
+
+    // #5: declaration substring (checked_ops) cannot bypass whole-word check,
+    // and gap=1 vs gap=2 transitions smoothly without dropping path_terms.
+    let ws_gap = TempDirGuard::new("decl-substring-and-gap");
+    ws_gap.write(
+        "src/syntax.rs",
+        "fn checked_ops() {\n    let ops = [\"-cin\", \"-cnotin\", \"PowerShell\"];\n}\n",
+    );
+    let sub = query(&ws_gap, "PowerShell -cin -cnotin syntax check").await;
+    assert!(
+        first_implementation(&sub).starts_with("[weak match; missing: check]"),
+        "{sub}"
+    );
+
+    ws_gap.write(
+        "src/net/foo.rs",
+        concat!(
+            "fn alpha_beta() {\n",
+            "    let _ = WidgetKit;\n",
+            "    let _ = alpha;\n",
+            "    let _ = beta;\n",
+            "    let _ = gamma;\n",
+            "}\n",
+        ),
+    );
+    let gap1 = query(&ws_gap, "WidgetKit net alpha beta gamma delta").await;
+    let gap2 = query(&ws_gap, "WidgetKit net alpha beta gamma delta epsilon").await;
+    assert!(
+        first_implementation(&gap1).contains("[weak match; missing: delta] src/net/foo.rs:1"),
+        "{gap1}"
+    );
+    assert!(
+        first_implementation(&gap2)
+            .contains("[weak match; missing: delta, epsilon] src/net/foo.rs:1"),
+        "{gap2}"
+    );
+}
+
+#[tokio::test]
+async fn task_context_scope_handles_nested_fns_multiline_strings_comments_and_wrappers() {
+    // #6a: nested helper fn does not truncate outer declaration body.
+    let ws_nested = TempDirGuard::new("scope-nested-fn");
+    ws_nested.write(
+        "src/parser.rs",
+        "fn parse_parser_entry() {\n    fn tiny_helper() {}\n    let _ = (alpha, beta, gamma);\n}\n",
+    );
+    let nested = query(&ws_nested, "WidgetKit parser alpha beta gamma delta").await;
+    assert!(
+        first_implementation(&nested).contains("src/parser.rs:1  parse_parser_entry"),
+        "{nested}"
+    );
+
+    // #6b: Python column-0 multiline string does not prematurely dedent, and
+    // a deep branch inside def does not bleed into module-level statements.
+    let ws_py = TempDirGuard::new("scope-python");
+    ws_py.write(
+        "src/display.py",
+        "def render_display():\n    doc = '''header\ncolumn zero text\n'''\n    return (data, entry)\n",
+    );
+    let py_str = query(&ws_py, "WidgetKit display data entry unusual behavior").await;
+    assert!(
+        first_implementation(&py_str).contains("src/display.py:1  render_display"),
+        "{py_str}"
+    );
+
+    ws_py.write(
+        "src/app.py",
+        &format!(
+            "def alpha_beta():\n{}    if alpha and beta:\n        pass\n\ngamma = 1\n",
+            "    x = 1\n".repeat(10)
+        ),
+    );
+    let py_branch = query(&ws_py, "alpha beta gamma").await;
+    assert!(
+        first_implementation(&py_branch).contains("[weak match; missing: gamma]"),
+        "{py_branch}"
+    );
+
+    // #6c: trailing comments on closing brace / one-line fn do not bleed into next items.
+    let ws_brace = TempDirGuard::new("scope-brace-comment");
+    ws_brace.write(
+        "src/display.rs",
+        "fn render_display() {\n    let _ = data;\n} // end render_display\nconst ENTRY: usize = entry;\n",
+    );
+    let brace = query(&ws_brace, "WidgetKit display data entry unusual behavior").await;
+    assert_eq!(first_implementation(&brace), "(no matches)", "{brace}");
+
+    ws_brace.write(
+        "src/display.rs",
+        "fn render_display() { let _ = data; } // stub\nconst ENTRY: usize = entry;\n",
+    );
+    let one_line = query(&ws_brace, "WidgetKit display data entry unusual behavior").await;
+    assert_eq!(
+        first_implementation(&one_line),
+        "(no matches)",
+        "{one_line}"
+    );
+
+    // #6d: PEP 8 blank lines and descriptive lookahead distance still follow wrappers.
+    let ws_wrap = TempDirGuard::new("scope-wrapper");
+    ws_wrap.write(
+        "src/app.py",
+        "def target_entry():\n    return helper_impl()\n\n\ndef helper_impl():\n    return (alpha, beta, gamma)\n",
+    );
+    let wrap_py = query(&ws_wrap, "target_entry alpha beta gamma").await;
+    assert!(
+        first_implementation(&wrap_py).starts_with("src/app.py:1  target_entry (L1)"),
+        "{wrap_py}"
+    );
+
+    ws_wrap.write(
+        "src/far.rs",
+        &format!(
+            "fn target_far() {{\n    helper_far();\n}}\n{}fn helper_far() {{\n    let _ = (alpha, beta, gamma, delta);\n}}\n",
+            "\n".repeat(36)
+        ),
+    );
+    let wrap_far = query(&ws_wrap, "target_far alpha beta gamma delta").await;
+    assert!(
+        first_implementation(&wrap_far).starts_with("src/far.rs:1  target_far (L1)"),
+        "{wrap_far}"
+    );
+}
+
+#[tokio::test]
 async fn task_context_scans_powershell_cnotin_callers_completely() {
     let ws = TempDirGuard::new("powershell-cnotin-complete");
     ws.write(

@@ -1,3 +1,4 @@
+mod query;
 mod retrieval;
 mod scope;
 #[cfg(test)]
@@ -6,131 +7,16 @@ pub(super) mod semantic_tests;
 use super::{Context, WalkedFile};
 use crate::diff_impact::callers::line_calls_symbol;
 use crate::diff_impact::callers_filter::is_rust_inline_test_attr;
-use agyrs_core::budget::{slice_safe_chars, slice_safe_chars_tail};
+use agyrs_core::budget::slice_safe_chars;
 use agyrs_core::lang::is_test_path;
-use regex::{Regex, RegexSet, RegexSetBuilder};
+use query::ChangeVerb;
+pub(super) use query::Query;
+use regex::Regex;
 use scope::{declaration_context, local_context};
 use std::cmp::Reverse;
 use std::path::Path;
 
 const LOCAL_LINES: usize = 32;
-
-const ACTIONS: &[(&str, &str)] = &[
-    ("失效", "invalidate|invalidation|invalidating"),
-    ("过期", "expire|expiry|stale"),
-    ("重建", "rebuild|reindex|rescan"),
-    ("刷新", "refresh|reload"),
-    ("清理", "clear|cleanup|evict|sweep"),
-    ("复用", "reuse|reused|reusing|重用"),
-    ("截断", "truncate|truncated|truncation|truncating"),
-    ("降级", "fallback|回退"),
-    ("合并", "merge|merging|coalesce|coalescing"),
-    ("释放", "release|evict|reclaim|回收"),
-    ("监听", "watch|listen"),
-    ("去重", "dedup|deduplicate"),
-    ("分页", "page|paging|pagination|翻页"),
-    ("回滚", "rollback|revert|撤回|undo"),
-    ("取消", "cancel"),
-    ("重命名", "rename"),
-    ("安装", "install|setup|装配"),
-    ("排序", "rank|sort|排名"),
-    ("同步", "sync|update|更新"),
-    ("续读", "resume|cursor|continuation"),
-    ("预演", "dry[_-]?run|preview"),
-    ("删除", "delete|deletion|remove|removal|移除|去掉"),
-    ("禁用", "disable|关闭"),
-    ("启用", "enable|开启"),
-    (
-        "脱敏",
-        "redact|mask_secret|mask_token|mask_credential|mask_sensitive",
-    ),
-    ("清洗", "scrub"),
-];
-const ALIASES: &[(&str, &str)] = &[
-    ("钩子", "hook"),
-    ("热重载", "hot[_-]?reload"),
-    ("验证", "verify|validation"),
-    ("校验", "verify|validate"),
-    ("失败", "fail|error"),
-    ("日志", "log"),
-    ("缓存", "cache"),
-    ("并发", "concurrent|concurrency|parallel"),
-    ("锁竞争", "contention|lock"),
-    ("增量", "incremental"),
-    ("文件", "file|path"),
-    ("路径", "path"),
-    ("依赖", "dependency|dependencies|deps"),
-    ("上下文", "context"),
-    ("输出", "output|inline"),
-    ("预算", "budget"),
-    ("上限", "limit|cap|maximum"),
-    ("索引", "index"),
-    ("搜索", "search"),
-    ("符号", "symbol"),
-    ("端口", "port"),
-    ("等待", "wait"),
-    ("超时", "timeout"),
-    ("配置", "config"),
-    ("检查点", "checkpoint"),
-    ("事务", "transaction"),
-    ("编码", "encoding|encode|decode|charset|乱码"),
-    ("工作流", "work[_-]?flow"),
-    ("卡住", "hang|block|wait|阻塞"),
-    ("误报", "false[_-]?positive|filter"),
-    ("漏报", "false[_-]?negative|missing|filter"),
-    ("读取", "read"),
-    ("写入", "write"),
-    ("命令", "command"),
-    ("执行", "exec|run"),
-    ("审计", "audit"),
-    ("凭据", "credential|secret"),
-    ("环境变量", "env"),
-    ("作业", "job"),
-    ("工作区", "workspace"),
-    ("宿主", "host|profile"),
-    ("插件", "plugin"),
-    ("工具", "tool"),
-    ("参数", "param|args"),
-    ("权限", "permission"),
-    ("构建", "build"),
-];
-
-const OPTIMIZATION: &str = "优化|加速|性能|optimi[sz](?:e|ation|ing)|performance|fast[ _-]?path";
-
-fn is_optimization_word(word: &str) -> bool {
-    matches!(
-        word,
-        "优化"
-            | "加速"
-            | "性能"
-            | "optimize"
-            | "optimise"
-            | "optimized"
-            | "optimised"
-            | "optimizing"
-            | "optimising"
-            | "optimization"
-            | "optimisation"
-            | "performance"
-            | "accelerate"
-            | "speedup"
-    )
-}
-
-pub(super) struct Query {
-    terms: RegexSet,
-    words: RegexSet,
-    labels: Vec<String>,
-    actions: RegexSet,
-    optimization_hint: Option<Regex>,
-    change_verb: Option<usize>,
-    first: Regex,
-    literal: String,
-    identifiers: Option<Regex>,
-    test_identifiers: Option<Regex>,
-    paths: Vec<String>,
-    multiple_files: bool,
-}
 
 // Share the same lexical test boundary with the comment/declaration collector.
 #[derive(Default)]
@@ -192,255 +78,6 @@ fn term_indices(mut mask: u64) -> impl Iterator<Item = usize> {
 }
 
 impl Query {
-    pub(super) fn parse(raw: &str) -> Result<Self, String> {
-        let raw = raw.trim();
-        if raw.len() > 512 || raw.chars().any(char::is_control) {
-            return Err("Expected task keywords up to 512 bytes on one line.".into());
-        }
-        enum ChangeVerb {
-            None,
-            One(String),
-            Multiple,
-        }
-        let mut terms = Vec::new();
-        let mut actions = Vec::new();
-        let mut optimization = None;
-        let mut change_verb = ChangeVerb::None;
-        let scan = raw
-            .strip_prefix('请')
-            .filter(|rest| !rest.is_empty() && !rest.starts_with('求'))
-            .unwrap_or(raw);
-        // Keep literal identifiers and paths before splitting them into searchable terms.
-        let mut paths = Vec::new();
-        let mut names = Vec::new();
-        for token in scan.split(|ch: char| {
-            !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '/' | '\\' | '.' | '-')
-        }) {
-            let token = token.trim_matches(['.', '/', '\\', '-']);
-            if token.contains(['/', '\\', '.']) {
-                paths.push(token.replace('\\', "/").to_ascii_lowercase());
-            } else if token.contains(['_', '-'])
-                || token.bytes().skip(1).any(|c| c.is_ascii_uppercase())
-            {
-                names.push(regex::escape(token));
-            }
-        }
-        let names = names.join("|");
-        let identifier_pattern = |left: &str, right: &str| {
-            (!names.is_empty())
-                .then(|| Regex::new(&format!("(?i){left}(?:{names}){right}")))
-                .transpose()
-                .map_err(|error| error.to_string())
-        };
-        let mut tokenized = String::new();
-        let mut ascii = false;
-        let multiple_files = scan.contains("多文件");
-        for ch in scan.replace("多文件", "文件").chars() {
-            if ch.is_ascii() != ascii {
-                tokenized.push(' ');
-                ascii = ch.is_ascii();
-            }
-            tokenized.push(ch);
-        }
-        if !scan.is_ascii() {
-            for phrase in ACTIONS
-                .iter()
-                .chain(ALIASES)
-                .flat_map(|&(phrase, aliases)| {
-                    std::iter::once(phrase)
-                        .chain(aliases.split('|').filter(|alias| !alias.is_ascii()))
-                })
-                .chain([
-                    "帮我",
-                    "修复",
-                    "调整",
-                    "修改",
-                    "的问题",
-                    "问题",
-                    "优化",
-                    "加速",
-                    "性能",
-                ])
-            {
-                if tokenized.contains(phrase) {
-                    tokenized = tokenized.replace(phrase, &format!(" {phrase} "));
-                }
-            }
-        }
-        let tokenized = retrieval::identifier_words(&tokenized)
-            .map(str::to_ascii_lowercase)
-            .collect::<Vec<_>>();
-        for word in tokenized.iter().map(String::as_str) {
-            if matches!(
-                word,
-                "请" | "帮我" | "修复" | "调整" | "修改" | "的" | "问题" | "please" | "fix" | "the"
-            ) {
-                continue;
-            }
-            if is_optimization_word(word) {
-                optimization = Some(word);
-                continue;
-            }
-            // Prefer exact phrases, then aliases whose Chinese phrase appears in the query,
-            // so shared English aliases (e.g. evict) collapse into the mentioned action.
-            let matched_entry =
-                ACTIONS
-                    .iter()
-                    .chain(ALIASES)
-                    .enumerate()
-                    .find(|&(_, &(phrase, _))| word == phrase)
-                    .or_else(|| {
-                        ACTIONS.iter().chain(ALIASES).enumerate().find(
-                            |&(_, &(phrase, aliases))| {
-                                (!word.is_ascii() || scan.contains(phrase))
-                                    && aliases.split('|').any(|term| term == word)
-                            },
-                        )
-                    })
-                    .or_else(|| {
-                        ACTIONS
-                            .iter()
-                            .enumerate()
-                            .find(|&(_, &(_, aliases))| aliases.split('|').any(|term| term == word))
-                    });
-            if let Some((index, &(phrase, aliases))) = matched_entry {
-                let aliases = if multiple_files && phrase == "文件" {
-                    "files|paths"
-                } else {
-                    bounded_term_pattern(aliases).unwrap_or(aliases)
-                };
-                let pattern = format!("{phrase}|{aliases}");
-                if matches!(phrase, "删除" | "禁用" | "启用") {
-                    change_verb = match change_verb {
-                        ChangeVerb::None => ChangeVerb::One(pattern.clone()),
-                        ChangeVerb::One(prev) if prev == pattern => ChangeVerb::One(prev),
-                        ChangeVerb::One(_) | ChangeVerb::Multiple => ChangeVerb::Multiple,
-                    };
-                }
-                if index < ACTIONS.len() {
-                    actions.push(pattern.clone());
-                }
-                terms.push((pattern, word.to_owned()));
-            } else {
-                let pattern = bounded_term_pattern(word)
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| regex::escape(word));
-                terms.push((pattern, word.to_owned()));
-            }
-        }
-        terms.sort();
-        terms.dedup_by(|left, right| left.0 == right.0);
-        actions.sort();
-        actions.dedup();
-        let keyword_count = terms.len() + usize::from(optimization.is_some());
-        if !(1..=u64::BITS as usize).contains(&keyword_count) {
-            return Err("Expected 1..=64 distinct task keywords.".into());
-        }
-        // A standalone optimization query needs a search term. With a subject,
-        // use it only to rank candidates that already match that subject.
-        if terms.is_empty()
-            && let Some(word) = optimization.take()
-        {
-            terms.push((OPTIMIZATION.to_owned(), word.to_owned()));
-        }
-        let (terms, labels): (Vec<_>, Vec<_>) = terms.into_iter().unzip();
-        let change_verb = match change_verb {
-            ChangeVerb::One(verb) => terms.iter().position(|term| term == &verb),
-            ChangeVerb::None | ChangeVerb::Multiple => None,
-        };
-        Ok(Self {
-            identifiers: identifier_pattern(r"\b", r"\b")?,
-            test_identifiers: identifier_pattern("(?:^|_)", "(?:_|$)")?,
-            paths,
-            multiple_files,
-            change_verb,
-            optimization_hint: optimization
-                .map(|_| Regex::new(&format!("(?i){OPTIMIZATION}")))
-                .transpose()
-                .map_err(|error| error.to_string())?,
-            actions: RegexSetBuilder::new(actions)
-                .case_insensitive(true)
-                .build()
-                .map_err(|error| error.to_string())?,
-            first: Regex::new(&format!("(?i){}", terms.join("|")))
-                .map_err(|error| error.to_string())?,
-            words: RegexSetBuilder::new(terms.iter().map(|pattern| format!("^(?:{pattern})$")))
-                .case_insensitive(true)
-                .build()
-                .map_err(|error| error.to_string())?,
-            terms: RegexSetBuilder::new(terms)
-                .case_insensitive(true)
-                .build()
-                .map_err(|error| error.to_string())?,
-            literal: raw.to_lowercase(),
-            labels,
-        })
-    }
-
-    fn term_mask(&self, text: &str) -> u64 {
-        let matches = self.terms.matches(text);
-        if !matches.matched_any() {
-            return 0;
-        }
-        matches.iter().fold(0, |mask, term| mask | (1 << term))
-    }
-
-    // Dictionary patterns may span several words, e.g. dry_run. Check word
-    // boundaries only for the literal English terms in the matched set.
-    fn supported_terms(
-        &self,
-        text: &str,
-        mut terms: u64,
-        matches: impl Fn(&str, &str) -> bool,
-    ) -> u64 {
-        for term in term_indices(terms) {
-            let label = &self.labels[term];
-            if label.is_ascii()
-                && self.terms.patterns()[term] == *label
-                && !retrieval::identifier_words(text).any(|word| matches(word, label))
-            {
-                terms &= !(1 << term);
-            }
-        }
-        terms
-    }
-
-    // Accept job in jobs/ and JobQueue, but not line in outline/.
-    fn name_terms(&self, text: &str) -> u64 {
-        self.supported_terms(text, self.term_mask(text), |word, label| {
-            word.get(..label.len())
-                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(label))
-        })
-    }
-
-    fn missing_in_body(&self, lines: &[MatchedLine<'_>], mut missing: u64) -> u64 {
-        for line in lines {
-            let potential = line.terms & missing;
-            if potential == 0 || retrieval::is_comment(line.raw.trim_start()) {
-                continue;
-            }
-            missing &= !self.supported_terms(line.raw, potential, str::eq_ignore_ascii_case);
-            if missing == 0 {
-                break;
-            }
-        }
-        missing
-    }
-
-    // Only untranslated Chinese fragments may be missing together. Keep all
-    // dictionary terms and at least two distinct clues on the line or its path.
-    fn allows_phrase_fallback(&self, absent: u64) -> bool {
-        self.change_verb.is_none()
-            && self.terms.len() >= absent.count_ones() as usize + 2
-            && term_indices(absent).all(|i| {
-                let label = &self.labels[i];
-                self.terms.patterns()[i] == *label
-                    && label
-                        .chars()
-                        .all(|ch| matches!(ch, '\u{4e00}'..='\u{9fff}'))
-            })
-    }
-
     #[cfg(test)]
     fn best(&self, path: &str, text: &str) -> Vec<Hit> {
         let lines: Vec<_> = text
@@ -483,10 +120,8 @@ impl Query {
             return Vec::new();
         }
         let absent = all_terms & !(file_terms | path_terms);
-        let descriptive = group == Group::Code
-            && self.identifiers.is_some()
-            && self.change_verb.is_none()
-            && self.terms.len() >= 5;
+        let descriptive =
+            group == Group::Code && self.identifiers.is_some() && self.terms.len() >= 5;
         let named_file = descriptive && self.words.is_match(file_name);
         let body_limit = if descriptive {
             2 * LOCAL_LINES
@@ -539,7 +174,11 @@ impl Query {
                     retrieval::identifier_words(name)
                         .any(|word| word.eq_ignore_ascii_case(file_name))
                 });
-            let named_declaration = declared || matches_stem || plural && action;
+            let relevant = descriptive
+                && !test_module
+                && has_identifier
+                && name.is_some_and(|name| self.name_terms(name).count_ones() >= 2);
+            let named_declaration = declared || matches_stem && has_identifier || plural && action;
             let condition =
                 line.starts_with("if ") || line.starts_with("&& ") || line.starts_with("|| ");
             let mut score = coverage * 60
@@ -551,19 +190,14 @@ impl Query {
                 && !fallback
                 && group == Group::Code
                 && !test_module
-                && name.is_some()
-                && (matches_stem || action || coverage >= 2)
+                && let Some(decl_name) = name
+                && (matches_stem || relevant || action || coverage >= 2)
                 && self.terms.len() > 2
                 && scope != all_terms
             {
                 let body = local_context(lines, index, true, body_limit);
-                let needed = if descriptive {
-                    all_terms
-                } else {
-                    all_terms & !scope
-                };
-                body_gap = self.missing_in_body(body, needed);
-                gap = body_gap & !scope;
+                body_gap = self.missing_in_body(body, all_terms) & !self.decl_name_terms(decl_name);
+                gap = body_gap & !path_terms;
                 scope = all_terms & !gap;
             } else if !exact && gap == 0 && scope != all_terms && group != Group::Rule {
                 let nearby = if self.terms.len() <= 2 || group == Group::Doc {
@@ -602,27 +236,29 @@ impl Query {
             } else if !exact
                 && gap != 0
                 && (scope.count_ones() as usize + 1 != self.terms.len()
-                    || self.change_verb.is_some_and(|verb| gap != 1 << verb)
+                    || matches!(self.change_verb, ChangeVerb::One(verb) if gap != 1 << verb)
                     || coverage == 1 && !name.is_some_and(|name| self.terms.is_match(name)))
             {
                 // A long request can mention an option separately from the function
                 // implementing it. Keep a declaration only when its name agrees with
                 // the file stem or multiple keywords and the body supports three terms.
-                let Some(name) = name.filter(|_| descriptive && !test_module) else {
-                    continue;
-                };
-                let relevant = has_identifier && self.name_terms(name).count_ones() >= 2;
-                if !matches_stem && !relevant {
+                if !descriptive || test_module || name.is_none() || (!matches_stem && !relevant) {
                     continue;
                 }
-                gap = body_gap;
-                scope = all_terms & !gap;
-                if scope.count_ones() < 3 || gap.count_ones() < 2 {
+                let body_supported = (all_terms & !body_gap).count_ones();
+                if body_supported < 3 || gap.count_ones() < 2 {
                     continue;
                 }
             }
             if named_declaration {
                 score += 350;
+            } else if matches_stem || relevant {
+                if matches_stem {
+                    score += 60;
+                }
+                if has_identifier {
+                    score += 120;
+                }
             }
             let missing = if exact {
                 if path_match {
@@ -647,15 +283,25 @@ impl Query {
                         score += 140;
                     }
                 }
-                let mut missing = all_terms & !scope;
+                let mut missing = if named_declaration
+                    || group == Group::Code && !test_module && name.is_some()
+                {
+                    let body = if named_declaration || matches_stem {
+                        declaration_context(lines, index, body_limit)
+                    } else {
+                        local_context(lines, index, true, body_limit)
+                    };
+                    let decl_terms = name.map_or(0, |decl_name| self.decl_name_terms(decl_name));
+                    let after_decl =
+                        self.missing_in_body(&lines[index..=index], all_terms) & !decl_terms;
+                    self.missing_in_body(body, after_decl) & !path_terms
+                } else {
+                    all_terms & !scope
+                };
                 if parameter_key
                     && let Some(term) = self.labels.iter().position(|label| label == "参数")
                 {
                     missing &= !(1 << term);
-                }
-                if missing != 0 && named_declaration {
-                    let body = declaration_context(lines, index, body_limit);
-                    missing = self.missing_in_body(body, missing);
                 }
                 scope = all_terms & !missing;
                 missing
@@ -757,48 +403,6 @@ impl Query {
                 })
             })
             .collect()
-    }
-
-    fn excerpt(&self, source: &str) -> Option<String> {
-        let start = self
-            .first
-            .find_iter(source)
-            .take(32)
-            .max_by_key(|found| {
-                let tail = slice_safe_chars(&source[found.start()..], 48);
-                (
-                    self.terms.matches(tail).iter().count(),
-                    Reverse(found.start()),
-                )
-            })?
-            .start();
-        let left = slice_safe_chars_tail(&source[..start], 40);
-        let fragment = &source[start - left.len()..];
-        let excerpt = slice_safe_chars(fragment, 200);
-        let prefix = if left.len() < start { "…" } else { "" };
-        let suffix = if fragment.len() > excerpt.len() {
-            "…"
-        } else {
-            ""
-        };
-        Some(format!("{prefix}{excerpt}{suffix}"))
-    }
-}
-
-fn bounded_term_pattern(word: &str) -> Option<&'static str> {
-    // Match identifier starts and CamelCase, avoiding report, await and block.
-    match word {
-        "port" => Some(r"(?:^|[^a-z])port|(?-i:Port)"),
-        "install|setup|装配" => Some(r"(?:^|[^a-z])(?:install|setup)|(?-i:Install|Setup)|装配"),
-        "sync|update|更新" => Some(r"(?:^|[^a-z])sync|(?-i:Sync)|update|更新"),
-        "hang|block|wait|阻塞" => {
-            Some(r"(?:^|[^a-z])(?:hang|block|wait)|(?-i:Hang|Block|Wait)|阻塞")
-        }
-        "host|profile" => Some(r"(?:^|[^a-z])host|(?-i:Host)|profile"),
-        "wait" => Some(r"(?:^|[^a-z])wait|(?-i:Wait)"),
-        "lock" => Some(r"(?:^|[^a-z])lock|(?-i:Lock)"),
-        "contention|lock" => Some(r"contention|(?:^|[^a-z])lock|(?-i:Lock)"),
-        _ => None,
     }
 }
 
@@ -921,7 +525,13 @@ pub(super) fn search(
             hit.missing.is_empty() || hit.group == Group::Code && (hit.exact || !strong_code)
         });
     }
-    let rank = |hit: &Hit| (hit.missing.len(), Reverse(hit.score));
+    let rank = |hit: &Hit| {
+        (
+            hit.missing.len(),
+            hit.group == Group::Code && hit.comment,
+            Reverse(hit.score),
+        )
+    };
     if query.identifiers.is_some()
         && let Some(package) = hits
             .iter()
@@ -986,7 +596,11 @@ pub(super) fn search(
             } else {
                 0
             };
-            (hit.missing.len(), Reverse(hit.score + affinity))
+            (
+                hit.missing.len(),
+                hit.group == Group::Code && hit.comment,
+                Reverse(hit.score + affinity),
+            )
         });
     }
     (hits, clues)
@@ -994,6 +608,7 @@ pub(super) fn search(
 
 #[cfg(test)]
 mod dictionary_contract_tests {
+    use super::query::{ACTIONS, ALIASES};
     use super::*;
     use std::collections::HashSet;
 
