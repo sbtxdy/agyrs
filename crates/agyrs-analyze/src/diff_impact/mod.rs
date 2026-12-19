@@ -18,8 +18,8 @@ pub(crate) mod signature;
 pub(crate) mod symbols;
 
 use crate::workspace_io::{
-    Report, compute_analyze_budget, compute_checks_budget, reject_unknown_keys,
-    resolve_canonical_paths, validate_checked_cwd, validate_request_paths,
+    Report, compute_analyze_budget, reject_unknown_keys, resolve_canonical_paths,
+    validate_checked_cwd, validate_request_paths,
 };
 use agyrs_core::args::{
     PathListOptions, parse_path_list, parse_strict_optional_bool, parse_strict_optional_usize,
@@ -232,11 +232,7 @@ pub(crate) async fn run_diff_analysis(
         .max_callers_per_symbol
         .clamp(MIN_CALLERS_PER_SYMBOL, MAX_CALLERS_PER_SYMBOL);
 
-    let (budget, deadline) = if request.with_tests || checks_only {
-        compute_checks_budget(&config, request.max_chars)
-    } else {
-        compute_analyze_budget(&config, request.max_chars)
-    };
+    let (budget, deadline) = compute_analyze_budget(&config, request.max_chars);
     let (max_chars, max_bytes) = (budget.chars, budget.bytes);
 
     let validated_cwd = match validate_checked_cwd(base_cwd) {

@@ -1,9 +1,8 @@
 //! Page an exceptionally crowded batch when even the receipts exceed the
 //! negotiated screen. Reading a cursor has no path to command scheduling.
 
-use super::{ExecutionService, can_read_logs, resume};
+use super::{BatchBudget, ExecutionService, can_read_logs, resume};
 use crate::shared::error_code::all_batch_items_rejected;
-use crate::shared::present::compact_wire_len;
 use agyrs_core::continuation;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -74,8 +73,8 @@ fn page(src: &Value, indexes: &[usize], next: &str, remaining: usize) -> Value {
 }
 
 impl BatchPages {
-    pub(super) fn first(&self, mut src: Value, budget: usize) -> Value {
-        if compact_wire_len(&src, false) <= budget {
+    pub(super) fn first(&self, mut src: Value, limits: BatchBudget) -> Value {
+        if limits.fits(&src) {
             return src;
         }
         let Some(rows) = src["results"].as_array().filter(|rows| !rows.is_empty()) else {
@@ -102,7 +101,7 @@ impl BatchPages {
             let mut current = page(&src, &order[start..end], &next, order.len() - end);
             while end < order.len() {
                 let trial = page(&src, &order[start..=end], &next, order.len() - end - 1);
-                if compact_wire_len(&trial, false) > budget {
+                if !limits.fits(&trial) {
                     break;
                 }
                 current = trial;

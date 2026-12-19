@@ -3,7 +3,7 @@
 
 use super::{INLINE_STREAM_KEYS, has_failure_signal, serialize_outcome, shrink_skeleton_to_budget};
 use crate::jobs::JobRegistry;
-use crate::session::batch::BatchCommandItem;
+use crate::session::batch::PreparedBatchItem;
 use crate::session::foreground_result::DeferredScreenLog;
 use crate::session::outcomes::BatchOutcome;
 use crate::shared::present::{apply_preview_overlap, compact_wire_len};
@@ -25,6 +25,7 @@ struct Preview {
     fields: Vec<Field>,
     total: usize,
     requested: usize,
+    selected_tail: bool,
     failed: bool,
     passed: bool,
     truncated: bool,
@@ -34,7 +35,7 @@ struct Preview {
 
 impl Preview {
     /// Keep metadata and recovery handles in the response while allocating previews.
-    fn take(item: &mut Value, requested: usize, failed: bool) -> Self {
+    fn take(item: &mut Value, command: Option<&PreparedBatchItem>, failed: bool) -> Self {
         let passed = !failed && item["exit_code"] == 0;
         let prefer_stdout = !failed
             || (has_failure_signal(item, ["stdout_tail", "stdout"])
@@ -64,7 +65,10 @@ impl Preview {
             (stream_rank, tail_rank)
         });
         let truncated = obj.get("truncated") == Some(&Value::Bool(true));
-        let requested = requested.min(total);
+        let requested = command
+            .and_then(|cmd| cmd.reserve_output_bytes)
+            .unwrap_or(0)
+            .min(total);
         if total > 0 {
             obj.insert("truncated".to_owned(), json!(true));
         }
@@ -72,6 +76,7 @@ impl Preview {
             fields,
             total,
             requested,
+            selected_tail: command.is_some_and(|cmd| cmd.request.options.selects_tail()),
             failed,
             passed,
             truncated,
@@ -80,9 +85,12 @@ impl Preview {
         }
     }
 
+    fn field_overhead(&self) -> usize {
+        self.fields.iter().map(|field| field.key.len() + 6).sum()
+    }
+
     fn field_cost(&self, bytes: usize) -> usize {
-        let overhead: usize = self.fields.iter().map(|field| field.key.len() + 6).sum();
-        overhead + self.total.min(bytes)
+        self.field_overhead() + self.total.min(bytes)
     }
 
     /// Allow five extra bytes per field for an indivisible JSON-escaped character.
@@ -137,14 +145,11 @@ impl Preview {
             .iter()
             .zip(compute_water_fill_budgets(&sizes, available))
         {
-            // Preserve both ends of an unclassified failure even when its whole
-            // stream fit the individual preview. Never consume a reservation to
-            // pay for a second field name.
-            if self.failed
-                && matches!(field.key, "stdout" | "stderr")
-                && field.size > cap
-                && cap >= 96
-            {
+            // Explicit tails occupy the ordinary stream fields. Keep them contiguous
+            // instead of splitting them into a head and a second failure tail.
+            let stream = matches!(field.key, "stdout" | "stderr");
+            let keep_tail = field.key.ends_with("_tail") || (stream && self.selected_tail);
+            if self.failed && stream && !keep_tail && field.size > cap && cap >= 96 {
                 let key = if field.key == "stdout" {
                     "stdout_tail"
                 } else {
@@ -160,8 +165,7 @@ impl Preview {
                     spare -= overhead + 5;
                 }
             }
-            let tail = field.key.ends_with("_tail");
-            let text = clip(&field.text, cap, tail);
+            let text = clip(&field.text, cap, keep_tail);
             if !text.is_empty() {
                 obj.insert(field.key.to_owned(), Value::String(text.to_owned()));
                 visible += json_content_len(text);
@@ -226,14 +230,26 @@ fn allocate_previews(previews: &[Preview], body_budget: usize) -> Vec<usize> {
         }
         before - remaining
     };
-    allocate(Preview::failure_context, body_budget);
+    // Leave room for explicitly selected tails even when a single failure
+    // could fill the screen. Charge their field names separately so they do
+    // not consume the whole sample. Failures keep at least half the budget.
+    let tail_fields: usize = previews
+        .iter()
+        .filter(|p| p.selected_tail && p.passed)
+        .map(Preview::field_overhead)
+        .sum();
+    let success_cap = (body_budget / 4 + tail_fields).min(body_budget / 2);
+    let failure_cap = if tail_fields > 0 {
+        body_budget - success_cap
+    } else {
+        body_budget
+    };
+    allocate(Preview::failure_context, failure_cap);
     allocate(|p| p.cost(p.requested), body_budget);
     if previews.iter().any(|p| p.failed) {
-        // Keep small results whole before sampling long successes. Both tiers
-        // share one quarter of the body budget, including JSON field overhead.
-        let cap = body_budget / 4;
-        let used = allocate(Preview::short_success_floor, cap);
-        allocate(Preview::success_floor, cap - used);
+        // Keep small results whole before sampling long successes.
+        let used = allocate(Preview::short_success_floor, success_cap);
+        allocate(Preview::success_floor, success_cap - used);
     }
     allocate(|p| if p.failed { p.cost(p.total) } else { 0 }, body_budget);
     allocate(|p| p.cost(p.total), body_budget);
@@ -242,22 +258,18 @@ fn allocate_previews(previews: &[Preview], body_budget: usize) -> Vec<usize> {
 
 pub(super) fn fit(
     outcome: &mut BatchOutcome,
-    commands: &[BatchCommandItem],
+    prepared: &[PreparedBatchItem],
     budget: usize,
     deferred_entries: &[(usize, DeferredScreenLog)],
     registry: &JobRegistry,
 ) {
     let mut previews = Vec::with_capacity(outcome.results.len());
     for (idx, item) in outcome.results.iter_mut().enumerate() {
-        let requested = commands
-            .get(idx)
-            .and_then(|cmd| cmd.reserve_output_bytes)
-            .unwrap_or(0);
         let failed = outcome
             .failure_summary
             .iter()
             .any(|row| row.index == Some(idx as u64));
-        previews.push(Preview::take(item, requested, failed));
+        previews.push(Preview::take(item, prepared.get(idx), failed));
     }
     // Charge shortfall notices before clipping if the priority tiers cannot
     // fit. Compact a crowded envelope first and reuse the freed space for text.
@@ -269,17 +281,27 @@ pub(super) fn fit(
                 .max(preview.failure_context())
         })
         .sum();
-    super::floor::reclaim_labels(outcome, budget.saturating_sub(priority));
-    if compact_wire_len(&serialize_outcome(outcome), false) + priority > budget {
+    // Leave room for selected previews even when every command succeeds or
+    // the failure is short. Bound the shared allowance to one failure context.
+    let tail_space = previews
+        .iter()
+        .filter(|p| p.selected_tail)
+        .map(|p| p.cost(p.total))
+        .sum::<usize>()
+        .min(FAILURE_CONTEXT_BYTES);
+    let target = budget.saturating_sub(priority.max(tail_space));
+    super::floor::reclaim_labels(outcome, target);
+    if compact_wire_len(&serialize_outcome(outcome), false) > target {
         for (item, preview) in outcome.results.iter_mut().zip(&previews) {
             if preview.requested > 0 {
                 item[SHORTFALL] = json!(preview.requested);
             }
         }
-        shrink_skeleton_to_budget(outcome, budget);
+        shrink_skeleton_to_budget(outcome, budget.saturating_sub(tail_space));
     }
     let body_budget = budget.saturating_sub(compact_wire_len(&serialize_outcome(outcome), false));
     let shares = allocate_previews(&previews, body_budget);
+    let unreserved_successes = outcome.ok && previews.iter().all(|p| p.requested == 0);
     for (idx, ((item, preview), share)) in outcome
         .results
         .iter_mut()
@@ -287,11 +309,10 @@ pub(super) fn fit(
         .zip(shares)
         .enumerate()
     {
-        // Re-render large raw previews from the retained log so both ends and
-        // continuation offsets match the reduced budget. Never spend a user
-        // reservation on navigation or re-expand a filtered preview.
+        // Like the passing-item fitter, try to retain both ends and a read hint
+        // even in small shares when no failure or reservation needs priority.
         if preview.requested == 0
-            && share >= super::MIN_SINGLE_REFIT_ITEM_BUDGET
+            && (unreserved_successes || share >= super::MIN_SINGLE_REFIT_ITEM_BUDGET)
             && share < preview.cost(preview.total)
             && let Some(ctx) = deferred_entries
                 .iter()

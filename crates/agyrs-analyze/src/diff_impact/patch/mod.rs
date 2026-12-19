@@ -9,7 +9,7 @@ use super::{
     MAX_CALLERS_PER_SYMBOL, MIN_CALLERS_PER_SYMBOL, ParsedFileDiff, analyze_file_symbols,
     collect_caller_targets, format_diff_impact_output, parse_diff_impact_from_json, scan_callers,
 };
-use crate::workspace_io::{DualBudget, Report, compute_checks_budget, validate_checked_cwd};
+use crate::workspace_io::{DualBudget, Report, compute_analyze_budget, validate_checked_cwd};
 use agyrs_core::args::parse_strict_optional_usize;
 use agyrs_core::budget::{
     MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES, enforce_char_and_byte_budget,
@@ -272,7 +272,7 @@ pub(crate) async fn run(
     let requested = parse_strict_optional_usize(args.get("max_chars"), "max_chars")
         .ok()
         .flatten();
-    let (budget, deadline) = compute_checks_budget(&config, requested);
+    let (budget, deadline) = compute_analyze_budget(&config, requested);
     let error = |message: &str| {
         ToolOutput::err(enforce_char_and_byte_budget(
             message,

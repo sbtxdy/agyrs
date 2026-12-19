@@ -8,7 +8,7 @@ use crate::session::batch_dag::{
     DagNodeOutput, DagOutcome, DagScheduler, DagSkip, InputRefs, append_warning,
     build_node_dep_env, settle_dag_node_outcome,
 };
-use crate::session::batch_fit::fit_batch_to_compact_screen;
+use crate::session::batch_fit::{BatchBudget, fit_batch_to_compact_screen};
 use crate::session::foreground_result::DeferredScreenLog;
 use crate::session::outcomes::{
     BatchFailureRow, BatchHandoffRow, BatchNotStartedItem, BatchNotStartedRow, BatchOutcome,
@@ -111,6 +111,7 @@ pub struct PreparedBatchItem {
     pub name: Option<String>,
     pub(crate) mutex: Option<Arc<str>>,
     pub request: ExecuteRequest,
+    pub(crate) reserve_output_bytes: Option<usize>,
     pub filter: Option<Regex>,
     pub(crate) after: Vec<usize>,
     pub(crate) after_any: Vec<usize>,
@@ -525,7 +526,7 @@ pub(crate) async fn run_batch_with_ctx(
         for (idx, retainer) in &deferred_entries {
             let slot = &mut slots[*idx];
             if (is_batch_failure(&slot.value, slot.clean_success)
-                || req.commands[*idx].reserve_output_bytes.is_some())
+                || shared.items[*idx].reserve_output_bytes.is_some())
                 && slot.value["log_id"].is_null()
             {
                 retainer.retain_into(service.jobs(), &mut slot.value);
@@ -586,14 +587,25 @@ pub(crate) async fn run_batch_with_ctx(
         results,
     };
 
-    let mut result = if let Some(budget) = compact_screen_budget {
+    let limits = compact_screen_budget.map(|screen| {
+        BatchBudget::new(
+            screen,
+            service.host_profile().inline_max_bytes,
+            &shared.items,
+        )
+    });
+    let mut result = if let Some(mut limits) = limits {
+        if snapshot.is_some() {
+            limits.screen = limits.screen.saturating_sub(64);
+            limits.encoded = limits.encoded.map(|value| value.saturating_sub(64));
+        }
         fit_batch_to_compact_screen(
             &mut outcome,
             &deferred_entries,
             service.jobs(),
             omit_passing_output,
-            budget.saturating_sub(if snapshot.is_some() { 64 } else { 0 }),
-            &req.commands,
+            limits,
+            &shared.items,
         )
     } else {
         outcome.into_value()
@@ -606,8 +618,8 @@ pub(crate) async fn run_batch_with_ctx(
             .save(req, slots, &result["results"], dag.as_deref());
         result["resume_id"] = json!(id);
     }
-    if let Some(budget) = compact_screen_budget {
-        result = service.batch_pages.first(result, budget);
+    if let Some(limits) = limits {
+        result = service.batch_pages.first(result, limits);
     }
     Ok(result)
 }

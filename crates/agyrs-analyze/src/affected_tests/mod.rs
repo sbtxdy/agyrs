@@ -9,7 +9,7 @@ mod ranking;
 use crate::dep_graph::{SourceVersions, detect_dep_graph_root, infer_dep_graph_probe_start};
 use crate::test_source::rust_source_has_tests;
 use crate::workspace_io::{
-    DualBudget, Report, compute_checks_budget, read_bounded_text, resolve_canonical_paths,
+    DualBudget, Report, compute_analyze_budget, read_bounded_text, resolve_canonical_paths,
     validate_checked_cwd, validate_request_paths,
 };
 use agyrs_core::paths::rel_posix_under;
@@ -366,7 +366,7 @@ pub(crate) async fn for_paths(
         }
         relative.push(rel);
     }
-    let (budget, deadline) = compute_checks_budget(&config, max_chars);
+    let (budget, deadline) = compute_analyze_budget(&config, max_chars);
     collect_checks(
         &root,
         relative,

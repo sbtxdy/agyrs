@@ -105,16 +105,9 @@ pub(crate) async fn execute_analyze(
                 parse_strict_optional_bool(forwarded_map.get("with_tests"), "with_tests"),
                 Ok(Some(true))
             ));
-    let requested = forwarded_map.get("max_chars");
-    let user_max_chars = if includes_checks {
-        parse_strict_optional_usize(requested, "max_chars")
-            .ok()
-            .flatten()
-    } else {
-        requested
-            .and_then(Value::as_u64)
-            .and_then(|v| usize::try_from(v).ok())
-    };
+    let user_max_chars = parse_strict_optional_usize(forwarded_map.get("max_chars"), "max_chars")
+        .ok()
+        .flatten();
 
     // Collect once at the largest usable budget. Never widen an explicitly
     // smaller request or overwrite a malformed argument before validation.
@@ -152,8 +145,7 @@ pub(crate) async fn execute_analyze(
         .take()
         .unwrap_or_else(|| Coverage::default().metadata());
     let max_chars = user_max_chars.unwrap_or(cfg.inline_max_bytes);
-    // Individual CLI renderers have a minimum working budget. The public
-    // analyze request may be smaller, including on a 1 KiB transport.
+    // Account for the static label before choosing the final coverage prefix.
     let bounded = max_chars < cfg.inline_max_bytes;
     if bounded && output.text.chars().count() + STATIC_PREFIX.len() > max_chars {
         omit_for_budget(&mut metadata);

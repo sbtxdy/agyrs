@@ -80,11 +80,12 @@ fn term_indices(mut mask: u64) -> impl Iterator<Item = usize> {
 impl Query {
     #[cfg(test)]
     fn best(&self, path: &str, text: &str) -> Vec<Hit> {
+        let production = Group::for_path(path) == Group::Code;
         let lines: Vec<_> = text
             .lines()
             .map(|raw| MatchedLine {
                 raw,
-                terms: self.term_mask(raw.trim()),
+                terms: self.line_terms(raw.trim(), production),
             })
             .collect();
         self.rank_lines(path, text, self.name_terms(path), &lines)
@@ -174,10 +175,12 @@ impl Query {
                     retrieval::identifier_words(name)
                         .any(|word| word.eq_ignore_ascii_case(file_name))
                 });
-            let relevant = descriptive
-                && !test_module
-                && has_identifier
-                && name.is_some_and(|name| self.name_terms(name).count_ones() >= 2);
+            let decl_terms = name.map_or(0, |name| self.decl_name_terms(name));
+            let name_hints = if descriptive && !test_module && has_identifier {
+                name.map_or(0, |name| self.name_terms(name))
+            } else {
+                0
+            };
             let named_declaration = declared || matches_stem && has_identifier || plural && action;
             let condition =
                 line.starts_with("if ") || line.starts_with("&& ") || line.starts_with("|| ");
@@ -190,13 +193,13 @@ impl Query {
                 && !fallback
                 && group == Group::Code
                 && !test_module
-                && let Some(decl_name) = name
-                && (matches_stem || relevant || action || coverage >= 2)
+                && name.is_some()
+                && (matches_stem || name_hints.count_ones() >= 2 || action || coverage >= 2)
                 && self.terms.len() > 2
                 && scope != all_terms
             {
                 let body = local_context(lines, index, true, body_limit);
-                body_gap = self.missing_in_body(body, all_terms) & !self.decl_name_terms(decl_name);
+                body_gap = self.missing_in_body(body, all_terms) & !decl_terms;
                 gap = body_gap & !path_terms;
                 scope = all_terms & !gap;
             } else if !exact && gap == 0 && scope != all_terms && group != Group::Rule {
@@ -225,6 +228,9 @@ impl Query {
                     continue;
                 }
             }
+            // Inflections can prompt a body scan. Only words confirmed in the
+            // declaration or its own body count towards the two-keyword rule.
+            let relevant = (name_hints & (decl_terms | !body_gap)).count_ones() >= 2;
             if fallback {
                 if test_module
                     || line.starts_with(['/', '#'])
@@ -237,7 +243,7 @@ impl Query {
                 && gap != 0
                 && (scope.count_ones() as usize + 1 != self.terms.len()
                     || matches!(self.change_verb, ChangeVerb::One(verb) if gap != 1 << verb)
-                    || coverage == 1 && !name.is_some_and(|name| self.terms.is_match(name)))
+                    || coverage == 1 && decl_terms == 0)
             {
                 // A long request can mention an option separately from the function
                 // implementing it. Keep a declaration only when its name agrees with
@@ -291,7 +297,6 @@ impl Query {
                     } else {
                         local_context(lines, index, true, body_limit)
                     };
-                    let decl_terms = name.map_or(0, |decl_name| self.decl_name_terms(decl_name));
                     let after_decl =
                         self.missing_in_body(&lines[index..=index], all_terms) & !decl_terms;
                     self.missing_in_body(body, after_decl) & !path_terms
@@ -323,8 +328,7 @@ impl Query {
                 if group == Group::Test || test_module {
                     score += 45;
                 } else if group == Group::Code {
-                    let named = self.terms.matches(name).iter().count();
-                    score += named * 25;
+                    score += decl_terms.count_ones() as usize * 25;
                     if name.eq_ignore_ascii_case(&self.literal) {
                         score += 120;
                     }
@@ -610,7 +614,83 @@ pub(super) fn search(
 mod dictionary_contract_tests {
     use super::query::{ACTIONS, ALIASES};
     use super::*;
+    use proptest::prelude::*;
     use std::collections::HashSet;
+
+    proptest! {
+        #[test]
+        fn code_evidence_requires_whole_words_on_one_or_multiple_lines(suffix in "[a-z]{2,10}") {
+            let query = Query::parse("remaining budget check").unwrap();
+            for separator in [" ", "\n        "] {
+                let source = format!("if remaining_budget() &&{separator}check_sub() {{}}");
+                for name in ["check_sub", "checkSyntax", "checks"] {
+                    let hits = query.best("ops.rs", &source.replace("check_sub", name));
+                    prop_assert_eq!(hits.len(), 1);
+                    prop_assert!(hits[0].missing.is_empty() && hits[0].infer, "{}", hits[0].render(None));
+                }
+                for name in ["checked_sub", &format!("check{suffix}_sub")] {
+                    let hits = query.best("ops.rs", &source.replace("check_sub", name));
+                    prop_assert_eq!(hits.len(), 1);
+                    prop_assert_eq!(hits[0].missing.as_slice(), ["check"], "{}", hits[0].render(None));
+                    prop_assert_eq!(hits[0].scope.count_ones(), 2);
+                    prop_assert!(!hits[0].infer);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn code_evidence_checks_declarations_parameters_and_exact_identifier_uses() {
+        let query = Query::parse("check line definition").unwrap();
+        let source = "fn build_checkpoint_definition(inline_max_bytes: usize) {}";
+        let hits = query.best("ops.rs", source);
+        assert!(hits.is_empty(), "{}", hits[0].render(None));
+        let valid = "fn build_checker_definition(line: usize) {}";
+        assert!(query.best("ops.rs", valid)[0].missing.is_empty());
+
+        let query = Query::parse("remaining_budget check").unwrap();
+        let hits = query.best("ops.rs", "let _ = remaining_budget.checked_sub(1);");
+        assert_eq!(hits[0].missing, ["check"]);
+        assert!(!hits[0].infer);
+    }
+
+    #[test]
+    fn exact_identifiers_supply_only_their_own_words() {
+        for (raw, source, missing) in [
+            ("checked_sub check", "value.checked_sub(1);", "check"),
+            (
+                "remaining CHECKED check",
+                "let remaining = value.checked_sub(1);",
+                "check",
+            ),
+            (
+                "remaining CHECKED check",
+                "fn remaining_checked() {}",
+                "check",
+            ),
+            ("PowerShell pow", "fn powershell() {}", "pow"),
+        ] {
+            let hits = Query::parse(raw).unwrap().best("ops.rs", source);
+            assert_eq!(hits.len(), 1, "{raw}: {source}");
+            assert_eq!(hits[0].missing, [missing], "{raw}: {source}");
+            assert!(!hits[0].infer, "{raw}: {source}");
+        }
+    }
+
+    #[test]
+    fn descriptive_name_hints_need_independent_body_evidence() {
+        let query = Query::parse("range anchor end_target duplicate selection").unwrap();
+        let source = "fn anchored_range() {\n    let end_target = get_anchor();\n}\n";
+        for path in ["anchored.rs", "ops.rs"] {
+            let hits = query.best(path, source);
+            assert_eq!(hits[0].line, 1, "{}", hits[0].render(None));
+            assert_eq!(hits[0].missing, ["duplicate", "selection"]);
+            assert!(!hits[0].infer);
+
+            let hits = query.best(path, &source.replace("get_anchor", "get_value"));
+            assert_eq!(hits[0].line, 2, "{}", hits[0].render(None));
+        }
+    }
 
     #[test]
     fn declaration_uses_whole_body_words_and_keeps_unmatched_terms_visible() {

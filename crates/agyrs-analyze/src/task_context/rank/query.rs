@@ -120,6 +120,7 @@ pub(in crate::task_context) struct Query {
     pub(super) words: RegexSet,
     pub(super) labels: Vec<String>,
     literal_ascii: u64,
+    compound_names: Vec<String>,
     pub(super) actions: RegexSet,
     pub(super) optimization_hint: Option<Regex>,
     pub(super) change_verb: ChangeVerb,
@@ -153,16 +154,19 @@ impl Query {
         // Keep literal identifiers and paths before splitting them into searchable terms.
         let mut paths = Vec::new();
         let mut names = Vec::new();
+        let mut compound_names = Vec::new();
         for token in scan.split(|ch: char| {
             !ch.is_ascii_alphanumeric() && !matches!(ch, '_' | '/' | '\\' | '.' | '-')
         }) {
             let token = token.trim_matches(['.', '/', '\\', '-']);
+            let separated = token.contains(['_', '-']);
             if token.contains(['/', '\\', '.']) {
                 paths.push(token.replace('\\', "/").to_ascii_lowercase());
-            } else if token.contains(['_', '-'])
-                || token.bytes().skip(1).any(|c| c.is_ascii_uppercase())
-            {
+            } else if separated || token.bytes().skip(1).any(|c| c.is_ascii_uppercase()) {
                 names.push(regex::escape(token));
+                if !separated && retrieval::identifier_words(token).nth(1).is_some() {
+                    compound_names.push(token.to_owned());
+                }
             }
         }
         let names = names.join("|");
@@ -354,10 +358,11 @@ impl Query {
             literal: raw.to_lowercase(),
             labels,
             literal_ascii,
+            compound_names,
         })
     }
 
-    pub(super) fn term_mask(&self, text: &str) -> u64 {
+    fn term_mask(&self, text: &str) -> u64 {
         let matches = self.terms.matches(text);
         if !matches.matched_any() {
             return 0;
@@ -365,30 +370,58 @@ impl Query {
         matches.iter().fold(0, |mask, term| mask | (1 << term))
     }
 
-    fn matches_whole_identifier(&self, word: &str) -> bool {
-        self.identifiers.as_ref().is_some_and(|re| {
-            re.find(word)
-                .is_some_and(|found| found.start() == 0 && found.end() == word.len())
-        })
+    // Substrings select candidate lines. Only supported words can establish
+    // code coverage, including the gaps reported when no candidate ranks.
+    pub(super) fn line_terms(&self, line: &str, production: bool) -> u64 {
+        let potential = self.term_mask(line);
+        if !production || potential & self.literal_ascii == 0 {
+            return potential;
+        }
+        let supported = self.supported_body_terms(line, potential);
+        if supported != potential
+            && let Some(name) = super::declaration_name(line)
+        {
+            return supported | (self.decl_name_terms(name) & potential);
+        }
+        supported
+    }
+
+    // A folded identifier may borrow its query spelling's word boundaries:
+    // PowerShell lets powershell supply power and shell, but never pow.
+    fn literal_words<'a>(&'a self, text: &'a str) -> impl Iterator<Item = &'a str> {
+        retrieval::identifier_words(text)
+            .filter(|word| word.is_ascii())
+            .flat_map(|word| {
+                let parts = self
+                    .compound_names
+                    .iter()
+                    .filter(move |name| name.eq_ignore_ascii_case(word))
+                    .flat_map(|name| retrieval::identifier_words(name));
+                std::iter::once(word).chain(parts)
+            })
+    }
+
+    fn supported_body_terms(&self, text: &str, potential: u64) -> u64 {
+        self.supported_terms(text, potential, literal_word_matches)
     }
 
     // Dictionary patterns may span several words, e.g. dry_run. Check word
     // boundaries only for the literal English terms in the matched set.
-    fn supported_body_terms(&self, text: &str, potential: u64) -> u64 {
+    fn supported_terms(
+        &self,
+        text: &str,
+        potential: u64,
+        matches: impl Fn(&str, &str) -> bool,
+    ) -> u64 {
         let mut supported = potential & !self.literal_ascii;
         let ascii_needed = potential & self.literal_ascii;
         if ascii_needed == 0 {
             return supported;
         }
-        for word in retrieval::identifier_words(text) {
-            if self.matches_whole_identifier(word) {
-                supported |= self.term_mask(word) & ascii_needed;
-            }
-            if word.is_ascii() {
-                for term in term_indices(ascii_needed & !supported) {
-                    if literal_word_matches(word, &self.labels[term]) {
-                        supported |= 1 << term;
-                    }
+        for word in self.literal_words(text) {
+            for term in term_indices(ascii_needed & !supported) {
+                if matches(word, &self.labels[term]) {
+                    supported |= 1 << term;
                 }
             }
             if supported == potential {
@@ -413,25 +446,8 @@ impl Query {
     }
 
     fn matched_name_terms(&self, text: &str, matches: impl Fn(&str, &str) -> bool) -> u64 {
-        let mut mask = self.term_mask(text) & !self.literal_ascii;
-        let mut words = Vec::new();
-        for word in retrieval::identifier_words(text) {
-            if self.matches_whole_identifier(word) {
-                mask |= self.term_mask(word);
-            }
-            if word.is_ascii() {
-                words.push(word);
-            }
-        }
-        if !words.is_empty() {
-            for term in term_indices(self.literal_ascii & !mask) {
-                let label = &self.labels[term];
-                if words.iter().any(|word| matches(word, label)) {
-                    mask |= 1 << term;
-                }
-            }
-        }
-        mask
+        // A shorter name (parse) can support a longer query term (parser).
+        self.supported_terms(text, self.term_mask(text) | self.literal_ascii, matches)
     }
 
     pub(super) fn missing_in_body(&self, lines: &[MatchedLine<'_>], mut missing: u64) -> u64 {

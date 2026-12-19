@@ -24,6 +24,7 @@ fn prep_item(id: Option<&str>, after: Vec<usize>, after_any: Vec<usize>) -> Prep
         name: None,
         mutex: None,
         request: ExecuteRequest::default(),
+        reserve_output_bytes: None,
         filter: None,
         after,
         after_any,

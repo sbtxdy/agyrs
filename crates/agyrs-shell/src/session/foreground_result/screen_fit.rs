@@ -138,10 +138,11 @@ pub(super) fn exceeds_compact_screen_outcome(
     )
 }
 
-/// Binary-search the largest head+tail preview budget in `MIN_FIT_BUDGET..=hi` whose rendered
+/// Binary-search the largest head+tail preview budget in `min_bytes..=hi` whose rendered
 /// candidate fits within `target_budget`, shared by `screen_fit` and `batch_fit`.
 pub(in crate::session) fn search_head_tail_fit<T>(
     handle: &ProcessHandle,
+    min_bytes: usize,
     preview_budget: usize,
     target_budget: usize,
     mut try_fit: impl FnMut(usize) -> Option<(T, usize)>,
@@ -153,10 +154,10 @@ pub(in crate::session) fn search_head_tail_fit<T>(
         .max()
         .unwrap_or(0);
     let mut hi = max_stream_bytes.min(preview_budget).saturating_sub(1);
-    if hi < MIN_FIT_BUDGET {
+    if hi < min_bytes {
         return None;
     }
-    let mut lo = MIN_FIT_BUDGET;
+    let mut lo = min_bytes;
     let best_lo = try_fit(lo)?;
     let est = estimate_fit_probe(
         lo,
@@ -248,9 +249,13 @@ pub(super) fn fit_outcome_to_compact_screen(
 
     let failed = snapshot.exit_code != 0 || snapshot.kill_failed || snapshot.timed_out;
     let base_outcome = outcome.clone();
-    let best = search_head_tail_fit(handle, preview_budget, budget, |fit_budget| {
-        try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, fit_budget)
-    })?;
+    let best = search_head_tail_fit(
+        handle,
+        MIN_FIT_BUDGET,
+        preview_budget,
+        budget,
+        |fit_budget| try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, fit_budget),
+    )?;
 
     *outcome = best.outcome;
     Some(best.rendered)
@@ -364,7 +369,7 @@ pub(super) fn shrink_non_head_outcome_to_budget(
     if compact_screen_outcome_len(outcome, &empty_ov) <= budget {
         return;
     }
-    let keep_tail = ctx.req.options.tail_lines.is_some() || ctx.req.options.tail_bytes.is_some();
+    let keep_tail = ctx.req.options.selects_tail();
     let max_len = [&outcome.stderr, &outcome.stdout]
         .into_iter()
         .chain(outcome.stderr_tail.iter())

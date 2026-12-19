@@ -330,6 +330,157 @@ test('batch output priorities preserve failures, log handles and the actual wire
   assert.match(items[2].stderr || items[2].stderr_tail, /ERROR_ROOT/)
 })
 
+async function compactBatch(client, args, limit = 4096) {
+  const id = client.nextId
+  const result = await call(client, 'exec_batch', args)
+  const body = text(result)
+  assert.ok(Buffer.byteLength(body) <= limit)
+  const bytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result }))
+  assert.ok(bytes <= limit, 'exec_batch used ' + bytes + ' bytes on the wire, limit ' + limit)
+  return JSON.parse(body)
+}
+
+test('compact successful batches trim each selected preview in its own direction', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), compact)
+  const raw = 'FIRST\n' + 'entry\n'.repeat(900) + 'LAST\n'
+  writeFileSync(join(dir, 'records.txt'), raw)
+  const command = 'cat records.txt'
+  const commands = [
+    { command, options: { tail_bytes: 4000 } },
+    { command, options: { filter_regex: '.' } },
+  ]
+  const { ok, results: [tail, head] } = await compactBatch(client, { cwd: dir, commands })
+  assert.equal(ok, true)
+  assert.ok(tail.stdout && raw.endsWith(tail.stdout), 'the tail must include LAST')
+  assert.ok(head.stdout && raw.startsWith(head.stdout), 'the filtered head must include FIRST')
+})
+
+test('compact successful batches preserve ordinary head, tail and read offsets beside an explicit tail', options, async t => {
+  for (const [budget, size, copies, fill] of [
+    [1024, 590, 1, 'x'], [1024, 590, 1, '"'],
+    [4096, 1480, 4, 'x'], [4096, 1480, 4, '"'],
+  ]) {
+    await t.test(budget + ' bytes with ' + fill, async t => {
+      const extra = { ...compact, AGYRS_MAX_INLINE_BYTES: String(budget) }
+      const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), extra)
+      writeFileSync(join(dir, 'records.txt'), 'record\n'.repeat(1200) + 'FINAL_MARKER\n')
+      writeFileSync(join(dir, 'ordinary.txt'), 'START\n' + fill.repeat(size) + '\nEND\n')
+      const commands = [
+        { command: 'cat records.txt', options: { tail_lines: 1 } },
+        ...Array.from({ length: copies }, () => ({ command: 'cat ordinary.txt' })),
+      ]
+      const { results: [selected, ...ordinary] } = await compactBatch(client, { cwd: dir, commands }, budget)
+      assert.equal(selected.stdout, 'FINAL_MARKER\n')
+      assert.equal(ordinary.length, copies)
+      for (const row of ordinary) {
+        assert.match(row.stdout, /^START\n/)
+        assert.match(row.stdout_tail, /\nEND\n$/)
+        assert.match(row.read_hint, /^log_read /)
+        const hint = JSON.parse(row.read_hint.slice('log_read '.length))
+        assert.equal(hint.log_id, row.log_id)
+        assert.equal(hint.offset_bytes, Buffer.byteLength(row.stdout))
+      }
+    })
+  }
+})
+
+test('compact mixed batches retain short successes beside selected tails at 1 KiB', options, async t => {
+  const extra = { ...compact, AGYRS_MAX_INLINE_BYTES: '1024' }
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), extra)
+  const raw = 'record '.repeat(1300) + '\nFINAL_MARKER\n'
+  writeFileSync(join(dir, 'records.txt'), raw)
+  const selected = { command: 'cat records.txt', options: { tail_lines: 35 } }
+  const short = { command: 'echo f99109ef' }
+  const failure = { command: 'cat records.txt >&2; exit 3', options: { tail_lines: 35 } }
+  const shortFailure = { command: 'echo ERROR >&2; exit 3' }
+  for (const commands of [
+    [short, selected, failure],
+    [short, short, selected, failure],
+    [short, short, selected, shortFailure],
+    Array(4).fill(selected),
+  ]) {
+    const { results } = await compactBatch(client, { cwd: dir, commands }, 1024)
+    assert.equal(results.length, commands.length)
+    for (const [i, item] of commands.entries()) {
+      const row = results[i]
+      if (item === short) assert.equal(row.stdout, 'f99109ef\n')
+      else if (item === shortFailure) assert.equal(row.stderr, 'ERROR\n')
+      else {
+        const tail = item === failure ? row.stderr : row.stdout
+        assert.match(tail, /FINAL_MARKER\n$/)
+        assert.ok(raw.endsWith(tail))
+      }
+    }
+  }
+})
+
+test('compact mixed batches keep explicitly selected tails on success and failure', options, async t => {
+  const raw = Array.from({ length: 82 }, (_, i) => i + ' "' + '行🍀'.repeat(16) + '"\n').join('') + 'FINAL_MARKER\n'
+  for (const limit of [1024, 4096]) {
+    await t.test(limit + ' bytes', t => checkMixedTails(t, limit, raw))
+  }
+  await t.test('1024 bytes with dense JSON escapes', t => checkMixedTails(t, 1024, '"'.repeat(4000) + '\nFINAL_MARKER\n'))
+})
+
+async function checkMixedTails(t, limit, raw) {
+  const extra = { ...compact, AGYRS_MAX_INLINE_BYTES: String(limit) }
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), extra)
+  writeFileSync(join(dir, 'records.txt'), raw)
+  const checkTail = async (row, stream, expected) => {
+    assert.ok(row.truncated && row.log_id)
+    const kept = row[stream]
+    assert.ok(kept && kept.length < expected.length)
+    assert.match(kept, /FINAL_MARKER\n$/)
+    assert.ok(expected.endsWith(kept))
+    assert.equal(row[stream + '_tail'], undefined)
+    const offset = stream === 'stdout' ? 'offset_bytes' : 'stderr_offset_bytes'
+    let page = await shell(client, 'log_read', { log_id: row.log_id, stream, [offset]: 0 })
+    let replay = page[stream]
+    while (!page.complete) {
+      page = await shell(client, 'log_read', page.cursor.arguments)
+      replay += page[stream]
+    }
+    assert.equal(replay, raw)
+  }
+  const success = 'cat records.txt'
+  const failure = 'cat records.txt >&2; exit 3'
+  await t.test('omitting a long success keeps its receipt and the selected failure tail', async () => {
+    const { results: [hidden, diagnostic] } = await compactBatch(client, {
+      cwd: dir, omit_passing_output: true, options: { tail_bytes: 4000 },
+      commands: [{ command: success }, { command: failure }],
+    }, limit)
+    assert.equal(hidden.output_omitted, true)
+    assert.equal(hidden.stdout, undefined)
+    assert.ok(hidden.log_id)
+    await checkTail(diagnostic, 'stderr', raw)
+  })
+  for (const selection of [{ tail_bytes: 4000 }, { tail_lines: 35 }]) {
+    const single = await shell(client, 'exec', { cwd: dir, command: success, options: selection })
+    const failed = await shell(client, 'exec', { cwd: dir, command: failure, options: selection })
+    assert.match(single.stdout, /FINAL_MARKER\n$/)
+    assert.match(failed.stderr, /FINAL_MARKER\n$/)
+    // Exercise both command-local selection and inheritance alongside an item override.
+    const defaults = selection.tail_lines ? selection : undefined
+    const itemOptions = defaults ? { strip_ansi: false } : selection
+    for (const reserve of [undefined, 600]) {
+      for (const reverse of [false, true]) {
+        await t.test(JSON.stringify({ selection, reserve, reverse }), async () => {
+          const commands = [
+            { command: success, options: itemOptions, reserve_output_bytes: reserve },
+            { command: failure, options: itemOptions },
+          ]
+          if (reverse) commands.reverse()
+          const { results } = await compactBatch(client, { cwd: dir, options: defaults, commands }, limit)
+          if (reverse) results.reverse()
+          assert.deepEqual(results.map(row => row.exit_code), [0, 3])
+          await checkTail(results[0], 'stdout', single.stdout)
+          await checkTail(results[1], 'stderr', failed.stderr)
+        })
+      }
+    }
+  }
+}
+
 test('tiny batch pages preserve every status, diagnostic and log without running a command twice', options, async t => {
   const extra = { ...compact, AGYRS_MAX_INLINE_BYTES: '1024' }
   const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), extra)

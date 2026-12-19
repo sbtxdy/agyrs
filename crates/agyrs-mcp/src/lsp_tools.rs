@@ -818,17 +818,15 @@ async fn run_semantic_refs_inner(
         max_results,
         ..Default::default()
     };
-    let mut out = request
+    let out = request
         .run_semantic_fallback(cwd, cfg, analyzer, parsed.include_declaration)
         .await;
-    out.text = clamp_max_chars(
-        format!(
-            "[static] [fallback: tree-sitter symbol_refs; {fallback_reason}]\n{}",
-            out.text
-        ),
+    Ok(refs::render_fallback(
+        out,
+        &fallback_reason,
         parsed.max_chars,
-    );
-    Ok(out)
+        &cfg,
+    ))
 }
 
 #[derive(Deserialize)]

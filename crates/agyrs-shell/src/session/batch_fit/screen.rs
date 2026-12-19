@@ -1,0 +1,100 @@
+//! Fit a batch against the compact screen and the host's encoded response limit.
+
+use super::{fit_retained_batch, floor, retain_deferred_batch_logs, serialize_outcome};
+use crate::jobs::JobRegistry;
+use crate::session::batch::PreparedBatchItem;
+use crate::session::foreground_result::DeferredScreenLog;
+use crate::session::outcomes::BatchOutcome;
+use crate::shared::present::{
+    PresentOptions, binary_search_budget, exceeds_screen_budget, present_to_json_string,
+};
+use crate::shared::preview::json_content_len;
+use agyrs_core::budget::MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES;
+use serde_json::Value;
+
+/// The screen limits the compact JSON. For explicit tails also account for
+/// its escaping as a string inside the host's MCP response.
+#[derive(Clone, Copy)]
+pub(in crate::session) struct BatchBudget {
+    pub(in crate::session) screen: usize,
+    pub(in crate::session) encoded: Option<usize>,
+}
+
+impl BatchBudget {
+    pub(in crate::session) fn new(
+        screen: usize,
+        inline: usize,
+        items: &[PreparedBatchItem],
+    ) -> Self {
+        let available = inline.saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES);
+        // An already serialized JSON byte costs at most two bytes on the wire.
+        let check_wire =
+            screen > available / 2 && items.iter().any(|item| item.request.options.selects_tail());
+        Self {
+            screen,
+            encoded: check_wire.then_some(available),
+        }
+    }
+
+    pub(in crate::session) fn fits(self, payload: &Value) -> bool {
+        !exceeds_screen_budget(payload, self.screen, false)
+            && self
+                .encoded
+                .is_none_or(|max| encoded_size(payload).1 <= max)
+    }
+}
+
+fn encoded_size(payload: &Value) -> (usize, usize) {
+    let (_, text) = present_to_json_string(payload.clone(), PresentOptions::compact_screen(false));
+    (text.len(), json_content_len(&text))
+}
+
+/// Fit a completed batch while retaining log handles, preserving
+/// `failure_summary`/`success_log_summary`, and keeping failing `stderr` tails readable.
+pub(in crate::session) fn fit_batch_to_compact_screen(
+    outcome: &mut BatchOutcome,
+    deferred_entries: &[(usize, DeferredScreenLog)],
+    registry: &JobRegistry,
+    omit_passing_output: bool,
+    limits: BatchBudget,
+    items: &[PreparedBatchItem],
+) -> Value {
+    let initial = serialize_outcome(outcome);
+    if limits.fits(&initial) {
+        return initial;
+    }
+
+    // Retain logs once. A smaller fit must start from the same previews and
+    // offsets, including the original requested reservation for each item.
+    retain_deferred_batch_logs(outcome, deferred_entries, registry, omit_passing_output);
+    let fit = |outcome: &mut BatchOutcome, budget| {
+        fit_retained_batch(
+            outcome,
+            deferred_entries,
+            registry,
+            omit_passing_output,
+            budget,
+            items,
+        )
+    };
+    let Some(available) = limits.encoded else {
+        return fit(outcome, limits.screen);
+    };
+    let mut high = limits.screen.min(available);
+    let fitted = fit(&mut outcome.clone(), high);
+    let (size, encoded) = encoded_size(&fitted);
+    if encoded <= available || size > high {
+        return fitted; // Receipts that cannot fit are paged by the caller.
+    }
+    // Escaping costs shrink with the preview, so the measured overhead is
+    // only an initial probe for the search.
+    floor::remove_duplicate_handles(outcome);
+    let mut low = available / 2;
+    let smallest = fit(&mut outcome.clone(), low);
+    let estimate = available.saturating_sub(encoded - size);
+    let probe = (estimate > low).then_some(estimate);
+    binary_search_budget(&mut low, &mut high, smallest, probe, |budget| {
+        let candidate = fit(&mut outcome.clone(), budget);
+        (encoded_size(&candidate).1 <= available).then_some(candidate)
+    })
+}

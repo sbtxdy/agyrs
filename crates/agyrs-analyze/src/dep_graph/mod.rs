@@ -15,9 +15,10 @@ pub(crate) use cache_state::{
 pub use query::{parse_dep_graph_from_json, run_dep_graph};
 
 use crate::workspace_io::{
-    Report, compute_analyze_budget, is_posix_path_in_dir, read_bounded_text,
+    DualBudget, Report, compute_analyze_budget, is_posix_path_in_dir, read_bounded_text,
     resolve_canonical_paths, validate_checked_cwd, validate_request_paths, walk_repo_files,
 };
+use agyrs_core::continuation::Coverage;
 use agyrs_core::lang::{detect_file_lang, is_lockfile_path, is_test_path};
 use agyrs_core::paths::{
     canonicalize_best_effort, find_git_root, get_home_dir, infer_common_existing_dir,
@@ -466,14 +467,15 @@ pub(super) enum FocusResolveOutcome {
     Fallback,
 }
 
-fn empty_focus_output(scan_truncated: bool) -> ToolOutput {
-    let mut report =
-        Report::complete("No supported source files found under the provided path(s).");
+fn empty_focus_output(opts: &DepGraphOpts, scan_truncated: bool) -> ToolOutput {
+    let mut text = "No supported source files found under the provided path(s).".to_owned();
+    let mut coverage = Coverage::default();
     if scan_truncated {
-        report.text.push_str(" [scan capped]");
-        report.coverage.scan_gap("scan_limit");
+        text.push_str(" [scan capped]");
+        coverage.scan_gap("scan_limit");
     }
-    report.into_output()
+    let budget = DualBudget::new(opts.max_chars, opts.max_bytes);
+    Report::bounded(text, budget, coverage).into_output()
 }
 
 pub(super) fn resolve_focus_paths<C>(
@@ -860,10 +862,10 @@ fn execute_disk_graph(
     ) {
         FocusResolveOutcome::Ready { files, truncated } => (files, truncated),
         FocusResolveOutcome::Done(out) => return out,
-        FocusResolveOutcome::Fallback => return empty_focus_output(true),
+        FocusResolveOutcome::Fallback => return empty_focus_output(&opts, true),
     };
     if focus_files.is_empty() {
-        return empty_focus_output(scan_truncated);
+        return empty_focus_output(&opts, scan_truncated);
     }
 
     let focus_set: HashSet<String> = focus_files.iter().cloned().collect();

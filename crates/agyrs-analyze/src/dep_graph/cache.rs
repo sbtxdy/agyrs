@@ -131,7 +131,7 @@ pub(super) fn execute_on_synced_repo(
                     return None;
                 }
                 if files.is_empty() {
-                    return Some(super::empty_focus_output(false));
+                    return Some(super::empty_focus_output(opts, false));
                 }
                 (files, truncated)
             }

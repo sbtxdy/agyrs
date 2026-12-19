@@ -52,7 +52,7 @@ pub(super) fn reclaim_labels(batch: &mut BatchOutcome, target: usize) {
     }
 }
 
-fn remove_duplicate_handles(batch: &mut BatchOutcome) {
+pub(super) fn remove_duplicate_handles(batch: &mut BatchOutcome) {
     batch.success_log_summary.retain(|row| {
         batch
             .results

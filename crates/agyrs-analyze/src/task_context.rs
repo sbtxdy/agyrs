@@ -405,8 +405,7 @@ pub(super) async fn run(
         }
         _ => return ToolOutput::err("'def_file' requires 'symbol' and a file path."),
     };
-    let (mut budget, deadline) = compute_analyze_budget(&config, max_chars);
-    budget.chars = budget.chars.min(max_chars.unwrap_or(usize::MAX));
+    let (budget, deadline) = compute_analyze_budget(&config, max_chars);
     // Dropping the waiting future closes the receiver even while Rayon is busy.
     let (request, _waiting) = tokio::sync::oneshot::channel::<()>();
     spawn_rayon(move || {

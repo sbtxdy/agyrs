@@ -59,7 +59,7 @@ async function workspace(context, { wireLimit = defaultBudget, layout } = {}) {
   }
   await restart()
 
-  async function call(name, args, expectError = false) {
+  async function callResult(name, args, expectError = false) {
     const id = client.nextId
     const result = await client.callTool({ name, arguments: args })
     const text = toolText(result)
@@ -69,7 +69,11 @@ async function workspace(context, { wireLimit = defaultBudget, layout } = {}) {
     if (!expectError && args.max_chars != null) {
       assert.ok([...text].length <= args.max_chars, `${name}: exceeded ${args.max_chars} characters`)
     }
-    return text
+    return result
+  }
+
+  async function call(...args) {
+    return toolText(await callResult(...args))
   }
 
   function cli(args, expectedStatus = 0, input) {
@@ -79,7 +83,7 @@ async function workspace(context, { wireLimit = defaultBudget, layout } = {}) {
     return (expectedStatus ? result.stderr : result.stdout).trimEnd()
   }
 
-  return { get client() { return client }, cwd, env, call, cli, restart }
+  return { get client() { return client }, cwd, env, call, callResult, cli, restart }
 }
 
 test('ZIP overwrite preserving size and mtime survives MCP restarts, search and rejected edits', async context => {
@@ -361,6 +365,101 @@ test('history ranking reads bilingual and literal queries from real task_context
   assert.deepEqual(clue.missReasons, ['local_clue'])
   const partial = await locate('check_powershell_syntax', 64)
   assert.deepEqual(partial.missReasons, ['output_budget'])
+})
+
+test('task_context distinguishes code evidence from substring candidates before inferring callers', async context => {
+  const { cwd, call } = await workspace(context)
+  writeFileSync(join(cwd, 'ops.rs'), [
+    'fn hint() {',
+    '    let remaining = WAIT_BUDGET.checked_sub(started.elapsed());',
+    '}',
+    'fn build_checkpoint_definition(inline_max_bytes: usize) {}',
+    'fn caller() { hint(); build_checkpoint_definition(1); }',
+  ].join('\n'))
+  const locate = query => call('analyze', { action: 'task_context', query })
+  const weak = await locate('remaining budget check')
+  assert.match(weak, /\[weak match; missing: check\] ops\.rs:2 /)
+  assert.match(weak, /## Possible callers\n\(no matches\)/)
+  const unrelated = await locate('check line definition')
+  assert.match(unrelated, /## Implementation\n\(no matches\)/)
+  assert.match(unrelated, /## Possible callers\n\(no matches\)/)
+})
+
+test('semantic_refs fallback reports the references left after character and result limits', async context => {
+  const { cwd, callResult } = await workspace(context)
+  const usage = 'marker("' + '界'.repeat(56) + '")\n'
+  writeFileSync(join(cwd, 'refs.ts'), 'function marker() {}\n' + usage.repeat(2))
+  const refs = (max_chars, max_results) => callResult('analyze', { action: 'semantic_refs', symbol: 'marker', max_chars, max_results })
+  const full = toolText(await refs())
+  const size = [...full].length
+  for (const [limit, cap, visible, reasons] of [
+    [size, undefined, 2, []],
+    [size - 1, undefined, 1, ['output_budget']],
+    [256, undefined, 0, ['output_budget']],
+    [size, 1, 1, ['max_results']],
+    [256, 1, 0, ['max_results', 'output_budget']],
+  ]) {
+    const result = await refs(limit, cap)
+    const text = toolText(result)
+    const data = result.structuredContent
+    assert.match(text, /fallback: tree-sitter symbol_refs/)
+    assert.equal(text.match(/^- refs\.ts:\d+  marker\(.*\) /gm)?.length ?? 0, visible, text)
+    assert.equal(data.scan_complete, true)
+    assert.equal(data.complete, visible === 2, text)
+    assert.equal(data.results_omitted, visible < 2)
+    assert.equal(data.remaining, visible === 2 ? 0 : null)
+    assert.deepEqual(data.reasons, reasons)
+  }
+})
+
+test('semantic_refs fallback accounts for the final JSON envelope on a 1 KiB host', async context => {
+  const { cwd, callResult } = await workspace(context, { wireLimit: 1024 })
+  writeFileSync(join(cwd, 'refs.ts'), 'function marker() {}\n' + 'marker("abcdefghijklmnop")\n'.repeat(10))
+  const result = await callResult('analyze', { action: 'semantic_refs', symbol: 'marker' })
+  const data = result.structuredContent
+  assert.ok((toolText(result).match(/^- refs\.ts:\d+  marker/gm)?.length ?? 0) < 10)
+  assert.equal(data.scan_complete, true)
+  assert.equal(data.complete, false, toolText(result))
+  assert.equal(data.results_omitted, true)
+  assert.equal(data.remaining, null)
+  assert.deepEqual(data.reasons, ['output_budget'])
+})
+
+test('semantic_refs keeps the wire truncation notice within the Unicode character limit', async context => {
+  const { cwd, callResult } = await workspace(context, { wireLimit: 1024 })
+  writeFileSync(join(cwd, 'refs.ts'), 'function marker() {}\nmarker("' + '🚀'.repeat(110) + '")\n')
+  const result = await callResult('analyze', { action: 'semantic_refs', symbol: 'marker', max_chars: 391 })
+  assert.equal(result.structuredContent.complete, false)
+  assert.deepEqual(result.structuredContent.reasons, ['output_budget'])
+})
+
+test('standalone analysis CLI honors explicit ceilings below the default rendering budget', async context => {
+  const { cwd, env, cli } = await workspace(context)
+  const git = spawnSync('git', ['init', '--quiet', '--template='], { cwd, env, windowsHide: true })
+  assert.ifError(git.error)
+  assert.equal(git.status, 0, git.stderr.toString())
+  writeFileSync(join(cwd, 'refs.ts'), 'export function marker() {}\n' + 'marker()\n'.repeat(12))
+  mkdirSync(join(cwd, 'empty'))
+  const commands = [
+    ['refs', 'marker'], ['analyze', 'symbol_refs', '--symbol', 'marker'],
+    ['dep-graph', 'refs.ts'], ['repo-map'], ['diff-impact'],
+  ]
+  for (const args of commands) {
+    await context.test(args.join(' '), () => {
+      const output = cli([...args, '--max-chars', '64', '--no-ipc'])
+      assert.ok(output.length && [...output].length <= 64, output)
+    })
+  }
+  await context.test('dep-graph empty', () => {
+    const empty = cli(['dep-graph', 'empty', '--max-chars', '8', '--no-ipc'])
+    assert.ok(empty.length && [...empty].length <= 8, empty)
+  })
+  await context.test('JSON max_chars accepts a numeric string', () => {
+    const refs = max_chars => cli(['analyze', '--no-ipc', '--json-stdin'], 0, JSON.stringify({
+      action: 'symbol_refs', symbol: 'marker', max_chars,
+    }))
+    assert.equal(refs('64'), refs(64))
+  })
 })
 
 test('analysis defaults and bounds match real CLI, MCP, help and skill examples', async context => {

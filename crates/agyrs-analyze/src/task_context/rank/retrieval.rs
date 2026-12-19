@@ -129,12 +129,16 @@ impl<'a> Document<'a> {
                 return None;
             }
             let line = raw.trim();
-            let terms = if has_terms { query.term_mask(line) } else { 0 };
+            let production = group == Group::Code && !(rust_source && tests.observe(raw));
+            let terms = if has_terms {
+                query.line_terms(line, production)
+            } else {
+                0
+            };
             doc.count_words(query, line, terms);
             if has_terms || path_terms != 0 {
                 lines.push(MatchedLine { raw, terms });
             }
-            let production = group == Group::Code && !(rust_source && tests.observe(raw));
             if production
                 && doc.declarations.len() < MAX_DECLARATIONS
                 && let Some(name) = declaration_name(line)
@@ -373,7 +377,7 @@ fn apply_links(context: &Context<'_>, query: &Query, docs: &mut [Document<'_>]) 
         let Some((name, line, edge, direct)) = symbols
             .chain(path_link.map(|edge| (doc.path, 1, edge)))
             .filter_map(|(name, line, edge)| {
-                let direct = path_terms | query.name_terms(name);
+                let direct = path_terms | query.decl_name_terms(name);
                 ((direct | edge.terms).count_ones() as usize == query.terms.len())
                     .then_some((name, line, edge, direct))
             })

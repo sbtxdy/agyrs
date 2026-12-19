@@ -16,7 +16,7 @@ use crate::diff_impact::git::{
     list_changed_repo_files, parse_optional_diff, resolve_repo_root, validate_base_and_staged_spec,
 };
 use crate::workspace_io::{
-    compute_checks_budget, reject_unknown_keys, resolve_canonical_paths, validate_checked_cwd,
+    compute_analyze_budget, reject_unknown_keys, resolve_canonical_paths, validate_checked_cwd,
     validate_request_paths,
 };
 use agyrs_core::args::{
@@ -267,7 +267,7 @@ async fn run_request(
         Err(msg) => return ToolOutput::err(msg),
     };
 
-    let (budget, deadline) = compute_checks_budget(&config, request.max_chars);
+    let (budget, deadline) = compute_analyze_budget(&config, request.max_chars);
     let max_files = request.max_files.clamp(MIN_PACK_FILES, MAX_PACK_FILES);
     let from_deps = request
         .from_deps

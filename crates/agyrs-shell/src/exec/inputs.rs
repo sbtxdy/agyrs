@@ -165,8 +165,12 @@ impl ExecOptions {
         )
     }
 
+    pub(crate) fn selects_tail(&self) -> bool {
+        self.tail_lines.is_some() || self.tail_bytes.is_some()
+    }
+
     pub(crate) fn selects_partial_output(&self) -> bool {
-        self.filter_regex.is_some() || self.tail_lines.is_some() || self.tail_bytes.is_some()
+        self.filter_regex.is_some() || self.selects_tail()
     }
 
     /// Validate numeric bounds and encoding compatibility without compiling `filter_regex`.

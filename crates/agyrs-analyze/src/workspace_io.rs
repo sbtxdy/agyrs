@@ -267,23 +267,11 @@ pub(crate) fn compute_analyze_budget(
     requested_max_chars: Option<usize>,
 ) -> (DualBudget, Instant) {
     let max_bytes = config.inline_max_bytes.max(1);
-    let (min_chars, default_chars) =
-        compute_default_max_chars(max_bytes, DEFAULT_ANALYZE_MIN_MAX_CHARS);
-    let max_chars = requested_max_chars.map_or(default_chars, |v| v.clamp(min_chars, max_bytes));
+    // The floor sizes the default report, never an explicit output ceiling.
+    let (_, default_chars) = compute_default_max_chars(max_bytes, DEFAULT_ANALYZE_MIN_MAX_CHARS);
+    let max_chars = requested_max_chars.unwrap_or(default_chars).min(max_bytes);
     let deadline = Instant::now() + Duration::from_secs(config.call_timeout_secs.clamp(5, 300));
     (DualBudget::new(max_chars, max_bytes), deadline)
-}
-
-/// Check rows use the caller's exact ceiling, even below the CLI working floor.
-pub(crate) fn compute_checks_budget(
-    config: &ToolRuntimeConfig,
-    requested_max_chars: Option<usize>,
-) -> (DualBudget, Instant) {
-    let (mut budget, deadline) = compute_analyze_budget(config, requested_max_chars);
-    if let Some(limit) = requested_max_chars {
-        budget.chars = budget.chars.min(limit);
-    }
-    (budget, deadline)
 }
 
 pub(crate) fn resolve_canonical_paths(

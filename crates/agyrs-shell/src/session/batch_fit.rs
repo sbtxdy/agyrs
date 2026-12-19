@@ -4,12 +4,14 @@
 mod floor;
 mod passing;
 mod reserve;
+mod screen;
 
 use floor::shrink_skeleton_to_budget;
+pub(super) use screen::{BatchBudget, fit_batch_to_compact_screen};
 
 use crate::exec::ProcessHandle;
 use crate::jobs::JobRegistry;
-use crate::session::batch::BatchCommandItem;
+use crate::session::batch::PreparedBatchItem;
 use crate::session::foreground_result::{
     BatchRefitContext, DeferredScreenLog, HeadTailRender, active_streams, attach_batch_navigation,
     build_fit_read_hint, render_head_tail_streams, search_head_tail_fit,
@@ -21,6 +23,9 @@ use agyrs_core::budget::compute_water_fill_budgets;
 use serde_json::{Map, Value, json};
 
 const MIN_SINGLE_REFIT_ITEM_BUDGET: usize = 1_024;
+// A shared screen can fit a short head, tail and read offset even when
+// heavily escaped output makes the standalone per-end minimum too large.
+const MIN_BATCH_FIT_BYTES: usize = 16;
 const INLINE_STREAM_KEYS: [&str; 6] = [
     "stdout",
     "stdout_tail",
@@ -30,24 +35,14 @@ const INLINE_STREAM_KEYS: [&str; 6] = [
     "digest",
 ];
 
-/// Fit a completed `exec_batch` outcome within `budget` while retaining `log_id` handles, preserving
-/// `failure_summary`/`success_log_summary`, and keeping failing `stderr` tails readable.
-pub(super) fn fit_batch_to_compact_screen(
+fn fit_retained_batch(
     outcome: &mut BatchOutcome,
     deferred_entries: &[(usize, DeferredScreenLog)],
     registry: &JobRegistry,
     omit_passing_output: bool,
     budget: usize,
-    commands: &[BatchCommandItem],
+    items: &[PreparedBatchItem],
 ) -> Value {
-    let initial =
-        serde_json::to_value(&*outcome).expect("BatchOutcome serialization is infallible");
-    if !exceeds_screen_budget(&initial, budget, false) {
-        return initial;
-    }
-
-    // Step 1: Retain log handles for all deferred items and link failure/success summaries.
-    retain_deferred_batch_logs(outcome, deferred_entries, registry, omit_passing_output);
     let val = serialize_outcome(outcome);
     let wire_len = compact_wire_len(&val, false);
     if wire_len <= budget {
@@ -55,14 +50,19 @@ pub(super) fn fit_batch_to_compact_screen(
     }
 
     let mixed = outcome.failed > 0 && outcome.succeeded > 0;
-    let reserved = commands.iter().zip(&outcome.results).any(|(cmd, row)| {
-        cmd.reserve_output_bytes.is_some()
+    // Explicit tails cannot be re-rendered as raw head/tail pairs by the passing-item fitter.
+    let selected = items.iter().zip(&outcome.results).any(|(item, row)| {
+        (item.reserve_output_bytes.is_some() || item.request.options.selects_tail())
             && INLINE_STREAM_KEYS
                 .iter()
                 .any(|key| non_empty_str_len(row, key) > 0)
     });
-    if reserved || (mixed && !omit_passing_output) {
-        reserve::fit(outcome, commands, budget, deferred_entries, registry);
+    if selected || (mixed && !omit_passing_output) {
+        if omit_passing_output {
+            // Account for compact success receipts before sharing space among failures.
+            passing::fit_passing_items(outcome, deferred_entries, registry, true, budget);
+        }
+        reserve::fit(outcome, items, budget, deferred_entries, registry);
         return serialize_outcome(outcome);
     }
 
@@ -214,8 +214,12 @@ fn refit_item_to_budget(
         return false;
     };
     let streams = active_streams(ctx.handle.merge_stderr());
-    let Some((mut best, rendered)) =
-        search_head_tail_fit(ctx.handle, ctx.preview_budget, item_budget, |fit_budget| {
+    let Some((mut best, rendered)) = search_head_tail_fit(
+        ctx.handle,
+        MIN_BATCH_FIT_BYTES,
+        ctx.preview_budget,
+        item_budget,
+        |fit_budget| {
             let mut cand = target.clone();
             let obj = cand.as_object_mut()?;
             obj.remove("omitted");
@@ -241,8 +245,8 @@ fn refit_item_to_budget(
             }
             let wire_len = compact_wire_len(&cand, false);
             (wire_len <= item_budget).then_some(((cand, rendered), wire_len))
-        })
-    else {
+        },
+    ) else {
         return false;
     };
     attach_batch_navigation(ctx, &log_rec, &mut best, &rendered, item_budget);

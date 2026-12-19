@@ -6,9 +6,12 @@ use super::{
 use crate::lsp_pos::{has_definition, resolve_pos0};
 use agyrs_analyze::SymbolRefsRequest;
 use agyrs_core::args::parse_strict_optional_bool;
+use agyrs_core::budget::{clamp_tool_output_to_wire_bytes, enforce_char_and_byte_budget};
+use agyrs_core::continuation::{omit_for_budget, overhead};
 use agyrs_core::lang::is_test_path;
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
-use agyrs_core::{AstAnalyzer, ToolOutput};
+use agyrs_core::spill::exceeds_wire_budget;
+use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_lsp::LspLocation;
 use std::path::{Path, PathBuf};
 
@@ -141,4 +144,36 @@ impl ReferenceScope {
                         .any(|scope| rel_posix_under(scope, path).is_some()))
         });
     }
+}
+
+pub(super) fn render_fallback(
+    mut out: ToolOutput,
+    fallback_reason: &str,
+    max_chars: Option<usize>,
+    cfg: &ToolRuntimeConfig,
+) -> ToolOutput {
+    out.text.insert_str(
+        0,
+        &format!("[static] [fallback: tree-sitter symbol_refs; {fallback_reason}]\n"),
+    );
+    // The static renderer accounts for hits, but the fallback label and MCP
+    // envelope also consume the caller's budget. Preserve its scan evidence.
+    let bytes = cfg.inline_max_bytes;
+    let chars = max_chars.unwrap_or(bytes);
+    let wire_overflow = cfg.spill_enabled
+        && out.structured_content.as_ref().is_some_and(|data| {
+            exceeds_wire_budget(&out.text, bytes.saturating_sub(overhead(data)))
+        });
+    if out.text.len() > bytes || out.text.chars().count() > chars || wire_overflow {
+        if let Some(data) = &mut out.structured_content {
+            omit_for_budget(data);
+        }
+        out.text.insert_str(0, "[partial] ");
+        if cfg.spill_enabled {
+            // The wire notice can replace a few multibyte characters with more ASCII characters.
+            out = clamp_tool_output_to_wire_bytes(out, bytes);
+        }
+        out.text = enforce_char_and_byte_budget(&out.text, chars, bytes);
+    }
+    out
 }

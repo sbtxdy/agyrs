@@ -1,5 +1,7 @@
 use super::*;
-use crate::session::batch::summarize_failure_row;
+use crate::session::batch::{
+    BatchCommandItem, BatchRequest, prepare_batch_items, summarize_failure_row,
+};
 use crate::session::outcomes::BatchSuccessLogRow;
 use crate::shared::limits::{COMPACT_SCREEN_BYTES, MAX_BATCH_COMMANDS, OUTPUT_CAP_BYTES};
 use crate::shared::present::{PresentOptions, present_to_json_string};
@@ -18,10 +20,16 @@ fn render(mut rows: Vec<Value>, requested: &[usize], budget: usize) -> Value {
             failure_summary.push(summarize_failure_row(item));
         }
         commands.push(BatchCommandItem {
+            command: "echo ok".into(),
             reserve_output_bytes: requested.get(index).copied().filter(|&n| n > 0),
             ..Default::default()
         });
     }
+    let prepared = prepare_batch_items(&BatchRequest {
+        commands,
+        ..Default::default()
+    })
+    .unwrap();
     let mut batch = BatchOutcome {
         ok: failure_summary.is_empty(),
         total: rows.len(),
@@ -45,8 +53,8 @@ fn render(mut rows: Vec<Value>, requested: &[usize], budget: usize) -> Value {
         &[],
         &registry,
         false,
-        budget,
-        &commands,
+        super::super::BatchBudget::new(budget, budget, &prepared),
+        &prepared,
     );
     let (value, wire) = present_to_json_string(result, PresentOptions::compact_screen(false));
     assert!(
@@ -312,7 +320,7 @@ fn failed_item_prefers_stderr_tail_over_head_under_extreme_budget_starvation() {
         "stderr": "head warning line\n",
         "stderr_tail": "fatal root cause\n",
     });
-    let mut preview = Preview::take(&mut item, 0, true);
+    let mut preview = Preview::take(&mut item, None, true);
     // Overhead for "stderr_tail" is 11 + 6 = 17 bytes; 30 bytes fits only one field.
     preview.restore(item.as_object_mut().unwrap(), 30);
     assert!(

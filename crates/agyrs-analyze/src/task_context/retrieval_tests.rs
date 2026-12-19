@@ -627,6 +627,17 @@ async fn task_context_bm25_splits_acronyms_and_ranks_concentrated_usage() {
 }
 
 #[tokio::test]
+async fn code_evidence_reports_unmatched_terms_even_when_substrings_were_found() {
+    let ws = TempDirGuard::new("substring-clues");
+    ws.write(
+        "src/tools.rs",
+        "fn build_checkpoint_definition(inline_max_bytes: usize) {}\n",
+    );
+    let text = query(&ws, "check line definition").await;
+    assert!(text.contains("Unmatched terms: check, line"), "{text}");
+}
+
+#[tokio::test]
 async fn task_context_local_clues_keep_gaps_and_never_infer_callers_or_checks() {
     let ws = TempDirGuard::new("local-clues");
     ws.write("Cargo.toml", "[package]\nname='sample'\n");

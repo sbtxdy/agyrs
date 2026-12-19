@@ -287,7 +287,7 @@ fn compact_batch_preserves_short_success_and_failure_before_large_successes() {
             &[],
             &reg,
             omit,
-            COMPACT_SCREEN_BYTES,
+            BatchBudget::new(COMPACT_SCREEN_BYTES, COMPACT_SCREEN_BYTES, &[]),
             &[],
         );
         assert!(compact_wire_len(&fitted, false) <= COMPACT_SCREEN_BYTES);
@@ -350,7 +350,11 @@ async fn exec_batch_fits_multiple_handoffs_within_compact_screen_budget() {
         &[],
         &reg,
         false,
-        DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES,
+        BatchBudget::new(
+            DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES,
+            DEFAULT_PLUGIN_COMPACT_SCREEN_BYTES,
+            &[],
+        ),
         &[],
     );
     let wire = serde_json::to_string(&fitted).expect("fitted batch must serialize to valid JSON");
@@ -702,8 +706,14 @@ async fn compact_batch_with_deferred_logs_preserves_medium_success_head_and_tail
             success_log_summary: Vec::new(),
             results,
         };
-        let fitted =
-            fit_batch_to_compact_screen(&mut outcome, &deferred_entries, &reg, false, budget, &[]);
+        let fitted = fit_batch_to_compact_screen(
+            &mut outcome,
+            &deferred_entries,
+            &reg,
+            false,
+            BatchBudget::new(budget, budget, &[]),
+            &[],
+        );
         let wire_len = compact_wire_len(&fitted, false);
         assert!(
             wire_len <= budget,
@@ -900,8 +910,14 @@ async fn single_item_refit_recomputes_stale_omitted_navigation() {
         ],
     };
     let deferred_entries = vec![(0, deferred)];
-    let fitted =
-        fit_batch_to_compact_screen(&mut outcome, &deferred_entries, &reg, false, budget, &[]);
+    let fitted = fit_batch_to_compact_screen(
+        &mut outcome,
+        &deferred_entries,
+        &reg,
+        false,
+        BatchBudget::new(budget, budget, &[]),
+        &[],
+    );
     let wire_len = compact_wire_len(&fitted, false);
     assert!(
         wire_len <= budget,
