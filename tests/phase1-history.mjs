@@ -13,7 +13,7 @@ import { parseArgs } from 'node:util'
 import { buildProbe, scoreDiagnostics, summarizeDiagnostics } from './phase1-diagnostics.mjs'
 import { findDeclarationLine, scoreRanking, summarizeRanking } from './phase1-ranking.mjs'
 import { buildIsolatedEnv } from './sandbox-env.mjs'
-import { NativeStdioMcpClient } from './shell-blackbox/client.mjs'
+import { NativeStdioMcpClient, toolText } from './shell-blackbox/client.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url))
 const { values: { diagnostics } } = parseArgs({ options: { diagnostics: { type: 'boolean' } } })
@@ -60,6 +60,30 @@ const cases = [
   ['e1f0fef', 'host', '统一会话恢复 shell 握手说明', { 'app/guides': 'fn shell_instructions_for', 'app/session': 'crate::guides::shell_instructions_for(' }],
   ['d107e6b', 'host', '拒绝重复 Content-Length 请求头', { 'core/mcp_proto/framing': 'Duplicate Content-Length header' }],
   ['acbe7c1', 'edits', 'checkpoint timeline 绑定撤回目标到选定事务', { 'edits/journal/inspect': 'rollback_target: format!', 'app/ui_dispatch': 'tx.rollback_target' }],
+]
+
+// Original first queries from the five paired host repairs. Score these separately
+// from the development and holdout sets under the same first-page byte limit.
+// [added marker, parent function] pins the implementation. A null function marks
+// an import-only change that counts towards file recall alone.
+const repairQueries = [
+  ['8a3eaddd', 'reading', 'Cargo TOML manifest parser package name BOM UTF-8', {
+    'core/toml': ['raw.strip_prefix', 'parse_cargo_toml_str'],
+  }],
+  ['d107e6b7', 'host', '修复 MCP Content-Length 重复头读取 InvalidHeader', {
+    'core/mcp_proto/framing': ['Duplicate Content-Length header', 'read_content_length_frame'],
+  }],
+  ['8e12c75d', 'edits', 'multiline text editing trailing whitespace fallback suffix match replace_all', {
+    'edits/plan/matcher': ['is_some_and(is_ident_char)', 'match_trailing_ws_fallback'],
+    'edits/plan/anchored': ['is_ident_char,', null],
+  }],
+  ['295aaae9', 'reading', 'PowerShell syntax checker false positives for -cin -iin -cnotin -inotin operands line snippets', {
+    'outline/ts/syntax': ['normalize_powershell_missing_comparison_ops(clean)', 'check_syntax'],
+  }],
+  ['3ed51ba3', 'edits', 'Fix range editing end_line choosing later duplicate end anchor, and reject end_target combined with insert regex:true replace_all:true before any writes best_effort batch', {
+    'edits/parse/hunk_parse': ['if end_target.is_some()', 'normalize_edit_hunk'],
+    'edits/plan/anchored': ['matches_anchor_at_row(&doc, end + 1 - e_len', 'match_anchored_range_hunk'],
+  }],
 ]
 
 // Keep these examples out of ranking and budget tuning. Their scores are always separate.
@@ -119,7 +143,8 @@ function snapshot(fix, expected, cwd, env) {
   const archive = git('-c', 'core.autocrlf=false', 'archive', '--format=tar', parent)
   run('tar', ['-xf', '-'], cwd, env, archive)
   const proof = []
-  for (const [key, marker] of Object.entries(expected)) {
+  for (const [key, change] of Object.entries(expected)) {
+    const [marker, symbol] = Array.isArray(change) ? change : [change]
     const path = `crates/agyrs-${key.replace('/', '/src/')}.rs`
     const patch = git('diff', '--full-index', '--no-ext-diff', '-U0', parent, commit, '--', path).toString()
     const bytes = readFileSync(join(cwd, path))
@@ -127,7 +152,7 @@ function snapshot(fix, expected, cwd, env) {
     assert.ok(patch.includes(`index ${blob}..`), `Parent blob mismatch for ${path}`)
     const added = patch.split('\n').find(line => line.startsWith('+') && line.includes(marker))
     assert.ok(added, `Missing expected change in ${path}: ${marker}`)
-    proof.push({ path, parentBlob: blob, addedLine: added.slice(1).trim() })
+    proof.push({ path, parentBlob: blob, addedLine: added.slice(1).trim(), symbol })
   }
   return { commit, parent, title, proof }
 }
@@ -168,10 +193,11 @@ function dependencySnapshot(expected, cwd, env) {
   return { commit, parent: null, title, version: dependency.version, repository: dependency.repository, proof }
 }
 
-function rankingTargets(cwd, proof, symbol) {
+function rankingTargets(cwd, proof, defaultSymbol) {
   // The external test is part of file recall, but only implementation files can earn a rank.
   return proof.filter(entry => !entry.path.startsWith('tests/')).map(entry => {
     const lines = readFileSync(join(cwd, entry.path), 'utf8').split(/\r?\n/)
+    const { symbol = defaultSymbol } = entry
     if (symbol) {
       const declarationLine = findDeclarationLine(lines, symbol)
       assert.ok(declarationLine, `Missing expected function ${symbol} in ${entry.path}`)
@@ -190,7 +216,7 @@ async function queryOnce(client, query, proof, targets, temperature) {
   const requestBytes = jsonBytes({ jsonrpc: '2.0', id, method: 'tools/call', params })
   const responseBytes = jsonBytes({ jsonrpc: '2.0', id, result })
   const metadata = result.structuredContent ?? {}
-  const text = metadata.text ?? result.content.map(item => item.text || '').join('\n')
+  const text = toolText(result)
   assert.ok(!result.isError, text)
   assert.ok(responseBytes <= wireLimit, `Response exceeded ${wireLimit} B`)
   const seen = new Set()
@@ -264,6 +290,12 @@ async function replay([fix, category, query, expected, symbol], group) {
   return result
 }
 
+// File hits include ranked comments. The stricter rank still requires code evidence.
+function ratioOfFileHits(runs) {
+  const hits = runs.filter(row => row.implementation.some(candidate => candidate.evidence))
+  return runs.length ? hits.length / runs.length : null
+}
+
 function summarize(runs) {
   const total = key => runs.reduce((sum, row) => sum + row[key], 0)
   const required = total('required')
@@ -273,6 +305,7 @@ function summarize(runs) {
     repeatedContentRatio: lineBytes ? total('repeatedLineBytes') / lineBytes : null,
     elapsedMs: total('elapsedMs'), hostTokens: null, required, recalled: total('recalled'),
     pathRecall: required ? total('recalled') / required : null,
+    fileHitAt3: ratioOfFileHits(runs),
     ...summarizeRanking(runs),
     allRequired: runs.filter(row => !row.missing.length).length,
     incomplete: runs.filter(row => row.complete === false).length,
@@ -283,7 +316,7 @@ assert.ok(existsSync(executable), `Build the worktree binary or set AGYRS_UNIFIE
 assert.ok(['generic', 'codex', 'antigravity'].includes(host))
 const probe = diagnostics ? buildProbe(root) : null
 const results = []
-for (const [group, fixtures] of Object.entries({ development: cases, holdout, external, powershellHistory, current })) {
+for (const [group, fixtures] of Object.entries({ development: cases, holdout, external, powershellHistory, current, repairQueries })) {
   for (const fixture of fixtures) results.push(await replay(fixture, group))
 }
 const runs = results.flatMap(task => task.runs.map(row => ({ ...row, group: task.group, category: task.category })))

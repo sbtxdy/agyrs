@@ -28,6 +28,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Retired the experimental `AGYRS_INDEX_USN` switch. Shared snapshots still validate source files. Old journal cursors are ignored and left intact.
 
 ### Changed
+- Codex guidance shows how to forward structured replies and recover clipped text. Antigravity points unfamiliar fixes to `task_context` and shows how to resume reads. Long queries now use declaration and function body evidence. Paired repair runs can share per-session tool permissions.
 - `schema --manifest` exposes `codex_default_tools` separately from capability profiles. Both installers check their defaults against the engine before writing configuration.
 - Shortened tool descriptions and the two quickstarts. See the [configuration reference](docs/configuration.md) for host settings and migration notes.
 - Foreground MCP execution can summarize long Cargo, pytest, Go and JavaScript test logs automatically, including recognized script wrappers. Set `options.verify_compact:"off"` to opt out. Retained logs and downstream batch inputs keep the original output.

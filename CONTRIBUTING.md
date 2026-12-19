@@ -30,6 +30,10 @@ For a quick feedback loop, `pwsh -File scripts/check.ps1 fast agyrs-edits -Compa
 
 The L3 workflow check reports the original seven coding tasks and the terminal tasks separately. To replay it, set `AGYRS_UNIFIED_BIN` to the built executable and run `node tests/phase1-workflows.mjs`.
 
+For paired repairs in disposable snapshots, run `node tests/phase1-workflows.mjs --host-args`. Parse its JSON and pass the `codex` array to `codex exec` in place of the previous `--sandbox` options, or the `agy` array to `agy --no-server --print` in place of `--mode` and `--settings`. Pass each element as one argument. These per-run flags allow the same 12 agyrs tools with the default plugin registrations. The agyrs shell runs with the current user's permissions.
+
+With `AGYRS_UNIFIED_BIN` set, `node tests/phase1-history.mjs` replays the five original queries as `repairQueries` against their parent snapshots. Among the first three implementation results, `fileHitAt3` counts any location in a changed file and `hitAt3` requires the target function. This measures localization only.
+
 ## Updating documentation
 
 Put new changes under `[Unreleased]` in `CHANGELOG.md`. The hygiene check compares the published history with the latest reachable release tag. Source archives and checkouts without tags use a saved digest of the history published in v5.0.0.

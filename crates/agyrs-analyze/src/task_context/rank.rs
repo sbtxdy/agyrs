@@ -1,4 +1,5 @@
 mod retrieval;
+mod scope;
 #[cfg(test)]
 pub(super) mod semantic_tests;
 
@@ -8,8 +9,11 @@ use crate::diff_impact::callers_filter::is_rust_inline_test_attr;
 use agyrs_core::budget::{slice_safe_chars, slice_safe_chars_tail};
 use agyrs_core::lang::is_test_path;
 use regex::{Regex, RegexSet, RegexSetBuilder};
+use scope::{declaration_context, local_context};
 use std::cmp::Reverse;
 use std::path::Path;
+
+const LOCAL_LINES: usize = 32;
 
 const ACTIONS: &[(&str, &str)] = &[
     ("失效", "invalidate|invalidation|invalidating"),
@@ -381,24 +385,41 @@ impl Query {
         matches.iter().fold(0, |mask, term| mask | (1 << term))
     }
 
-    // Plain English terms need a whole identifier word in the body. Dictionary
-    // patterns already matched the line and may span words, e.g. dry_run.
+    // Dictionary patterns may span several words, e.g. dry_run. Check word
+    // boundaries only for the literal English terms in the matched set.
+    fn supported_terms(
+        &self,
+        text: &str,
+        mut terms: u64,
+        matches: impl Fn(&str, &str) -> bool,
+    ) -> u64 {
+        for term in term_indices(terms) {
+            let label = &self.labels[term];
+            if label.is_ascii()
+                && self.terms.patterns()[term] == *label
+                && !retrieval::identifier_words(text).any(|word| matches(word, label))
+            {
+                terms &= !(1 << term);
+            }
+        }
+        terms
+    }
+
+    // Accept job in jobs/ and JobQueue, but not line in outline/.
+    fn name_terms(&self, text: &str) -> u64 {
+        self.supported_terms(text, self.term_mask(text), |word, label| {
+            word.get(..label.len())
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(label))
+        })
+    }
+
     fn missing_in_body(&self, lines: &[MatchedLine<'_>], mut missing: u64) -> u64 {
         for line in lines {
             let potential = line.terms & missing;
             if potential == 0 || retrieval::is_comment(line.raw.trim_start()) {
                 continue;
             }
-            for term in term_indices(potential) {
-                let label = &self.labels[term];
-                if !label.is_ascii()
-                    || self.terms.patterns()[term] != *label
-                    || retrieval::identifier_words(line.raw)
-                        .any(|word| word.eq_ignore_ascii_case(label))
-                {
-                    missing &= !(1 << term);
-                }
-            }
+            missing &= !self.supported_terms(line.raw, potential, str::eq_ignore_ascii_case);
             if missing == 0 {
                 break;
             }
@@ -429,13 +450,18 @@ impl Query {
                 terms: self.term_mask(raw.trim()),
             })
             .collect();
-        self.rank_lines(path, text, &lines)
+        self.rank_lines(path, text, self.name_terms(path), &lines)
     }
 
-    fn rank_lines(&self, path: &str, text: &str, lines: &[MatchedLine<'_>]) -> Vec<Hit> {
+    fn rank_lines(
+        &self,
+        path: &str,
+        text: &str,
+        path_terms: u64,
+        lines: &[MatchedLine<'_>],
+    ) -> Vec<Hit> {
         let group = Group::for_path(path);
         let all_terms = u64::MAX >> (u64::BITS as usize - self.terms.len());
-        let path_terms = self.term_mask(path);
         let file_terms = lines.iter().fold(0, |mask, line| mask | line.terms);
         let file_name = Path::new(path)
             .file_stem()
@@ -457,7 +483,17 @@ impl Query {
             return Vec::new();
         }
         let absent = all_terms & !(file_terms | path_terms);
-        let fallback = !path_match && !has_identifier && absent.count_ones() > 1;
+        let descriptive = group == Group::Code
+            && self.identifiers.is_some()
+            && self.change_verb.is_none()
+            && self.terms.len() >= 5;
+        let named_file = descriptive && self.words.is_match(file_name);
+        let body_limit = if descriptive {
+            2 * LOCAL_LINES
+        } else {
+            LOCAL_LINES
+        };
+        let fallback = !path_match && !has_identifier && !named_file && absent.count_ones() > 1;
         if fallback && (group != Group::Code || !self.allows_phrase_fallback(absent)) {
             return Vec::new();
         }
@@ -497,28 +533,43 @@ impl Query {
             let mut scope = terms | path_terms;
             let coverage = scope.count_ones() as usize;
             let action = name.is_some_and(|name| self.actions.is_match(name));
+            let matches_stem = named_file
+                && !test_module
+                && name.is_some_and(|name| {
+                    retrieval::identifier_words(name)
+                        .any(|word| word.eq_ignore_ascii_case(file_name))
+                });
+            let named_declaration = declared || matches_stem || plural && action;
             let condition =
                 line.starts_with("if ") || line.starts_with("&& ") || line.starts_with("|| ");
             let mut score = coverage * 60
                 + terms.count_ones() as usize * 20
                 + path_terms.count_ones() as usize * 12;
             let mut gap = absent;
+            let mut body_gap = all_terms;
             if !exact
                 && !fallback
                 && group == Group::Code
                 && !test_module
                 && name.is_some()
-                && (action || coverage >= 2)
+                && (matches_stem || action || coverage >= 2)
                 && self.terms.len() > 2
                 && scope != all_terms
             {
-                gap = self.missing_in_body(local_context(lines, index, true), all_terms & !scope);
+                let body = local_context(lines, index, true, body_limit);
+                let needed = if descriptive {
+                    all_terms
+                } else {
+                    all_terms & !scope
+                };
+                body_gap = self.missing_in_body(body, needed);
+                gap = body_gap & !scope;
                 scope = all_terms & !gap;
             } else if !exact && gap == 0 && scope != all_terms && group != Group::Rule {
                 let nearby = if self.terms.len() <= 2 || group == Group::Doc {
                     &lines[index.saturating_sub(8)..lines.len().min(index + 16)]
                 } else if name.is_some() || condition && coverage + 1 == self.terms.len() {
-                    local_context(lines, index, name.is_some())
+                    local_context(lines, index, name.is_some(), LOCAL_LINES)
                 } else {
                     &[][..]
                 };
@@ -554,7 +605,24 @@ impl Query {
                     || self.change_verb.is_some_and(|verb| gap != 1 << verb)
                     || coverage == 1 && !name.is_some_and(|name| self.terms.is_match(name)))
             {
-                continue;
+                // A long request can mention an option separately from the function
+                // implementing it. Keep a declaration only when its name agrees with
+                // the file stem or multiple keywords and the body supports three terms.
+                let Some(name) = name.filter(|_| descriptive && !test_module) else {
+                    continue;
+                };
+                let relevant = has_identifier && self.name_terms(name).count_ones() >= 2;
+                if !matches_stem && !relevant {
+                    continue;
+                }
+                gap = body_gap;
+                scope = all_terms & !gap;
+                if scope.count_ones() < 3 || gap.count_ones() < 2 {
+                    continue;
+                }
+            }
+            if named_declaration {
+                score += 350;
             }
             let missing = if exact {
                 if path_match {
@@ -562,9 +630,6 @@ impl Query {
                 }
                 if identifier.is_some() || named_test {
                     score += 175;
-                }
-                if declared || plural && action {
-                    score += 350;
                 }
                 let parameter_key = self.literal.contains("参数")
                     && identifier.is_some_and(|id| {
@@ -588,8 +653,9 @@ impl Query {
                 {
                     missing &= !(1 << term);
                 }
-                if missing != 0 && (declared || plural && action) {
-                    missing = self.missing_in_body(declaration_context(lines, index), missing);
+                if missing != 0 && named_declaration {
+                    let body = declaration_context(lines, index, body_limit);
+                    missing = self.missing_in_body(body, missing);
                 }
                 scope = all_terms & !missing;
                 missing
@@ -734,61 +800,6 @@ fn bounded_term_pattern(word: &str) -> Option<&'static str> {
         "contention|lock" => Some(r"contention|(?:^|[^a-z])lock|(?-i:Lock)"),
         _ => None,
     }
-}
-
-fn indent_width(line: &str) -> usize {
-    line.bytes()
-        .take_while(|b| matches!(b, b' ' | b'\t'))
-        .map(|b| if b == b'\t' { 4 } else { 1 })
-        .sum()
-}
-
-// Longer queries can use a declaration's body or a branch's setup, but must
-// not collect missing terms from a neighboring function.
-fn local_context<'a>(
-    lines: &'a [MatchedLine<'a>],
-    index: usize,
-    declaration: bool,
-) -> &'a [MatchedLine<'a>] {
-    let (start, stop_indent) = if declaration {
-        if lines[index].raw.trim_end().ends_with(['}', ';']) {
-            return &lines[index..=index];
-        }
-        (index, indent_width(lines[index].raw))
-    } else {
-        let fallback = index.saturating_sub(8);
-        if let Some(decl) = (fallback..index)
-            .rev()
-            .find(|&i| declaration_name(lines[i].raw).is_some())
-        {
-            (decl, indent_width(lines[decl].raw))
-        } else {
-            (fallback, indent_width(lines[index].raw).saturating_sub(1))
-        }
-    };
-    let end = lines.len().min(index + 33);
-    let stop = (index + 1..end).find(|&i| {
-        (lines[i].raw.trim() == "}" && indent_width(lines[i].raw) <= stop_indent)
-            || declaration_name(lines[i].raw).is_some()
-    });
-    &lines[start..stop.unwrap_or(end)]
-}
-
-// A one-line wrapper can delegate the action to a nearby implementation.
-// Require a call to its name before considering that declaration's body.
-fn declaration_context<'a>(lines: &'a [MatchedLine<'a>], index: usize) -> &'a [MatchedLine<'a>] {
-    let body = local_context(lines, index, true);
-    if let [_, call] = body
-        && !call.raw.trim_start().starts_with(['/', '#'])
-        && let Some(helper) = (index.saturating_sub(32)..lines.len().min(index + 33)).find(|&i| {
-            i != index
-                && declaration_name(lines[i].raw)
-                    .is_some_and(|name| !name.is_empty() && line_calls_symbol(call.raw, name))
-        })
-    {
-        return local_context(lines, helper, true);
-    }
-    body
 }
 
 fn declaration_name(line: &str) -> Option<&str> {

@@ -78,6 +78,67 @@ async fn task_context_prefers_supported_terms_to_a_filename_only_bonus() {
 }
 
 #[tokio::test]
+async fn task_context_keeps_supported_declarations_in_long_identifier_queries() {
+    let ws = TempDirGuard::new("descriptive-query");
+    ws.write(
+        "src/lookup.rs",
+        "fn find_record_fallback() { lookup_key(); }\nfn caller() {\n    find_record_fallback();\n    fast_index();\n}\n",
+    );
+    let text = query(
+        &ws,
+        "find record fallback lookup fast_index unusual behavior",
+    )
+    .await;
+    let hit = first_implementation(&text);
+    assert!(
+        hit.contains("src/lookup.rs:1  find_record_fallback"),
+        "{text}"
+    );
+    assert!(
+        hit.contains("missing: behavior, fast, index, unusual"),
+        "{text}"
+    );
+    assert!(!text.contains("caller ->"), "{text}");
+
+    ws.write(
+        "src/display.rs",
+        "fn render_display() { render(data, entry); }\nfn caller() { render_display(); }\n",
+    );
+    ws.write(
+        "src/other/display.rs",
+        "fn render_display() { render(data); }\nfn unrelated() { entry(); }\n",
+    );
+    ws.write(
+        "src/other/display.py",
+        "def render_display():\n    return data\n\nentry = 1\n",
+    );
+    for file in ["a", "b", "c"] {
+        ws.write(&format!("src/metadata/{file}.rs"), "// WidgetKit entry\n");
+    }
+    let text = query(&ws, "WidgetKit display data entry unusual behavior").await;
+    assert!(text.contains("src/display.rs:1  render_display"), "{text}");
+    assert!(!text.contains("src/other/display.rs:"), "{text}");
+    assert!(!text.contains("src/other/display.py:"), "{text}");
+    assert!(!text.contains("caller ->"), "{text}");
+}
+
+#[tokio::test]
+async fn task_context_prefers_named_declarations_to_descriptive_comments() {
+    let ws = TempDirGuard::new("file-stem-declaration");
+    ws.write(
+        "src/profile.rs",
+        &format!(
+            "/// Profile user label\nfn parse_profile() {{\n{}    read_user_label();\n}}\n",
+            "\n".repeat(36)
+        ),
+    );
+    let text = query(&ws, "PROFILE user label encoding mismatch").await;
+    let hit = first_implementation(&text);
+    assert!(hit.contains("missing: encoding, mismatch"), "{text}");
+    assert!(hit.contains("src/profile.rs:2  parse_profile"), "{text}");
+}
+
+#[tokio::test]
 async fn task_context_scans_powershell_cnotin_callers_completely() {
     let ws = TempDirGuard::new("powershell-cnotin-complete");
     ws.write(

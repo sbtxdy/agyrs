@@ -101,7 +101,7 @@ struct Document<'a> {
 impl<'a> Document<'a> {
     fn collect(context: &Context<'_>, query: &Query, path: &'a str, text: &str) -> Option<Self> {
         let group = Group::for_path(path);
-        let path_terms = query.term_mask(path);
+        let path_terms = query.name_terms(path);
         let has_terms = query.terms.is_match(text);
         let mut doc = Self {
             path,
@@ -186,7 +186,7 @@ impl<'a> Document<'a> {
             }
         }
         if !lines.is_empty() {
-            doc.hits = query.rank_lines(path, text, &lines);
+            doc.hits = query.rank_lines(path, text, path_terms, &lines);
             for hit in &mut doc.hits {
                 hit.revision.clone_from(&doc.revision);
             }
@@ -369,11 +369,11 @@ fn apply_links(context: &Context<'_>, query: &Query, docs: &mut [Document<'_>]) 
             let edge = local.or_else(|| graph.get(&link_key(name)))?;
             Some((name.as_str(), *number, edge))
         });
-        let path_terms = query.term_mask(doc.path);
+        let path_terms = query.name_terms(doc.path);
         let Some((name, line, edge, direct)) = symbols
             .chain(path_link.map(|edge| (doc.path, 1, edge)))
             .filter_map(|(name, line, edge)| {
-                let direct = path_terms | query.term_mask(name);
+                let direct = path_terms | query.name_terms(name);
                 ((direct | edge.terms).count_ones() as usize == query.terms.len())
                     .then_some((name, line, edge, direct))
             })

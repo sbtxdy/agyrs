@@ -16,6 +16,7 @@ function classify(row, target, body) {
   assert.ok(source !== undefined, `Invalid location ${row.path}:${row.line}`)
   if (!source.trim() || (row.line === 1 && body.startsWith(`${row.path} [co-occurrence:`))) return 'path_only'
   if (COMMENT_LINE.test(source)) return 'comment'
+  if (target.symbol === null) return 'path_only'
   if (!target.symbol || row.line === target.declarationLine) return 'hit'
   if (!row.owner) return 'unconfirmed_symbol'
   return row.owner === target.symbol && row.ownerLine === target.declarationLine ? 'hit' : 'other_symbol'
