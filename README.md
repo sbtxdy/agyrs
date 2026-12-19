@@ -185,7 +185,7 @@ Restart sessions without hot reload. From the installed plugin directory, check 
 - **Busy port or file.** Run `agyrs port-listeners 8080 --json` or `agyrs file-locks "D:\work\project" --json` with your port or absolute path. These CLI checks leave processes running.
 - **Tool missing.** Check the selected profile and [host setup](plugin/README.md). For Antigravity eager-loading errors, sync with `-HostTarget Antigravity -ToolLoading lazy` and start a new session.
 - **Incomplete result.** Check `scan_complete` and `reasons`. Call `cursor.tool` with `cursor.arguments` in the same session and workspace. Restart the query on revision mismatch.
-- **Missing text in Codex.** Look for `structuredContent.text` on successful code calls. Shell tools return JSON in `content`.
+- **Missing text in Codex.** In Code Mode, use `text(r.structuredContent?.text ?? r.content)`. For long replies, call `store(key, r)` first and recover clipped spans with `load(key)`. Shell tools return JSON in `content`.
 - **Short test log.** Pass `log_id` to `log_read` for the original output. For a background command, use `job_wait` on the same connection. `status_known:false` leaves the outcome unknown.
 - **Approval required.** On `HOST_APPROVAL_REQUIRED`, use the host's approval flow. Check edit receipts before retrying. For `effects: unknown`, inspect the files first.
 

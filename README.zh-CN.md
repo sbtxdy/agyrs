@@ -185,7 +185,7 @@ Antigravity 默认保留自定义的 `rules/AGENTS.md` 和 `hooks.json`。详见
 - **端口或文件被占用。** 把 `agyrs port-listeners 8080 --json` 或 `agyrs file-locks "D:\work\project" --json` 中的端口、绝对路径换成实际值。这两条命令只查询，不会终止进程。
 - **找不到工具。** 检查所选配置和[宿主设置](plugin/README.md)。如 Antigravity 报预加载错误，同步时加 `-HostTarget Antigravity -ToolLoading lazy` 后新开会话。
 - **结果不完整。** 查看 `scan_complete` 和 `reasons`。在原会话、原工作区用 `cursor.arguments` 调用 `cursor.tool`。版本不匹配时重新查询。
-- **Codex 看不到正文。** 成功的代码工具调用可查看 `structuredContent.text`。终端工具的 JSON 位于 `content`。
+- **Codex 看不到正文。** 在 Code Mode 中用 `text(r.structuredContent?.text ?? r.content)` 输出正文。长结果先用 `store(key, r)` 保存，显示被截断时用 `load(key)` 补取缺段。终端工具的 JSON 位于 `content`。
 - **测试日志只有摘要。** 用 `log_id` 调用 `log_read` 找回原文。后台命令需在原连接用 `job_wait` 等待退出。`status_known:false` 表示结果未知。
 - **需要审批。** 遇到 `HOST_APPROVAL_REQUIRED` 时走宿主审批流程。重试前查看编辑回执。若显示 `effects: unknown`，先核对磁盘上的文件。
 

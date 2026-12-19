@@ -575,6 +575,7 @@ async fn modern_2026_delayed_client_info_refreshes_host_profile_and_tools_json_c
             let instructions = agy_session.instructions().expect("instructions");
             assert!(
                 instructions.contains("absolute cwd")
+                    && instructions.contains("analyze(action=task_context,query)")
                     && instructions.contains("full user permissions")
             );
             assert!(!instructions.contains("guide") && instructions.len() < 160);

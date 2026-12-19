@@ -387,7 +387,9 @@ async fn build_workspace_snapshot_inner(
 
     if hook_host == Some(HostKind::Codex) {
         header.push_str(
-            "\nFor each failed check, separate disk state, diagnostic and root cause. \
+            "\nIn Code Mode, forward agyrs result r with text(r.structuredContent?.text ?? r.content). \
+             For long replies, store(key, r) first and recover clipped spans with load(key).\n\
+             For each failed check, separate disk state, diagnostic and root cause. \
              With only a receipt, say 'root cause unknown' and identify the evidence needed. \
              Check the diff and baseline before suggesting a fix.",
         );
@@ -1212,23 +1214,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn codex_failure_guidance_is_part_of_the_stable_prefix() {
+    async fn codex_guidance_is_part_of_the_stable_prefix() {
         let ws = TempDirGuard::new("codex-guidance");
         std::fs::write(ws.path().join("README.md"), "# Sample").unwrap();
         let input = json!({"cwd": ws.path(), "hook_event_name": "SessionStart"}).to_string();
         let stable = run_session_start_with_env(&input, Some("1"), false, None).await;
         let full = run_session_start_with_env(&input, Some("0"), false, None).await;
         let prefix = extract_system_message(&stable).unwrap();
+        assert!(prefix.contains("text(r.structuredContent?.text ?? r.content)"));
         assert!(prefix.contains("root cause unknown"));
         assert!(extract_system_message(&full).unwrap().starts_with(&prefix));
 
         let other = json!({"workspacePaths": [ws.path()]}).to_string();
         let raw = run_session_start_from_stdin(&other).await;
-        assert!(
-            !extract_system_message(&raw)
-                .unwrap()
-                .contains("root cause unknown")
-        );
+        let other_prefix = extract_system_message(&raw).unwrap();
+        assert!(!other_prefix.contains("structuredContent"));
+        assert!(!other_prefix.contains("root cause unknown"));
     }
 
     #[tokio::test]

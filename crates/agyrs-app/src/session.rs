@@ -242,13 +242,14 @@ impl McpHandler for UnifiedSession {
         let host = self.shell.host_profile().kind;
         const CWD: &str = "Always pass absolute cwd when the tool accepts it.";
         if host == HostKind::Antigravity {
-            return Some(if self.registry.can_execute() {
-                Cow::Owned(format!(
-                    "{CWD} Shell commands run with full user permissions outside any sandbox."
-                ))
-            } else {
-                Cow::Borrowed(CWD)
-            });
+            let mut hints = CWD.to_owned();
+            if self.registry.find("analyze").is_some() {
+                hints.push_str(" Locate via analyze(action=task_context,query).");
+            }
+            if self.registry.can_execute() {
+                hints.push_str(" Shell runs unsandboxed with full user permissions.");
+            }
+            return Some(Cow::Owned(hints));
         }
         let mut sections = Vec::new();
         if self.registry.has_code() {
@@ -264,6 +265,13 @@ impl McpHandler for UnifiedSession {
             } else {
                 format!("Inspect workspace source (read-only; tools: {tools}).")
             });
+            if host == HostKind::Codex {
+                sections.push(
+                    "In Code Mode use text(r.structuredContent?.text ?? r.content). \
+                     For long results store(key, r) first and recover clipped spans with load(key)."
+                        .to_owned(),
+                );
+            }
         }
         if self.registry.has_shell() {
             sections.push(crate::guides::shell_instructions_for(

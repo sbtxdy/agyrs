@@ -487,7 +487,7 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
     json!({
         "name": "read_slices",
         "title": "Read file slices",
-        "description": format!("Lines/symbols + rev ({inline_max_bytes}B). Replay cursor.arguments."),
+        "description": format!("Lines/symbols + rev ({inline_max_bytes}B). Replay cursor.arguments or resume request."),
         "annotations": tool_annotations(true),
         "inputSchema": {
             "type": "object", "required": ["slices"], "additionalProperties": false,
@@ -495,10 +495,10 @@ fn build_read_slices_definition(inline_max_bytes: usize) -> Value {
                 "cwd": {"type":"string"},
                 "encoding": s_str(SOURCE_ENCODINGS),
                 "session_id": {"type":"string"},
-                "since_rev": s_str("Resident diff. One path, set once. No selectors/dedup/preview_lines."),
-                "dedup": s_bool("Skip unchanged session reads."),
+                "since_rev": s_str("Resident diff. One plain path, once. No dedup/preview_lines."),
+                "dedup": s_bool("Skip fully read ranges per session/rev."),
                 "max_chars": {"type":"integer","minimum":agyrs_core::limits::MIN_SLICE_MAX_CHARS.min(inline_max_bytes),"maximum":inline_max_bytes},
-                "preview_lines": s_int(1, None, "One plain path. Head + omissions."),
+                "preview_lines": s_int(1, None, "Head + gaps. One plain path."),
                 "skeleton_fallback": s_bool("Outline long symbols."),
                 "slices": {
                     "type": "array", "minItems": 1, "maxItems": 30,
@@ -551,7 +551,7 @@ pub fn build_batch_search_definition(inline_max_bytes: usize) -> Value {
         "name": "batch_search",
         "title": "Batch search",
         "description": format!(
-            "Parallel queries ({inline_max_bytes}B). Use queries[].output_mode for text/regex/glob/ast. Limit depth with max_depth."
+            "Parallel queries ({inline_max_bytes}B). For unfamiliar fixes use analyze (action=task_context, query) first if available. Use queries[].output_mode for text/regex/glob/ast. Limit depth with max_depth."
         ),
         "annotations": tool_annotations(true),
         "inputSchema": {

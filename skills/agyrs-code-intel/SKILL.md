@@ -7,18 +7,19 @@ description: Explore code with agyrs batch_search, quick_outline, read_slices, i
 
 ## SessionStart snapshot first
 
-- Reuse `Workspace:`, `CLI:`, `Project:` and `Layout (2 levels):` from `[agyrs startup snapshot]` first. Subagents omit `Git:` and `Diff:`.
+- Reuse the `[agyrs startup snapshot]` first. Subagents omit `Git:` and `Diff:`.
 - Pass absolute `cwd` where supported. Read small known targets directly.
 - Checks and LSPs are hints. Hooks leave LSPs idle. Named sessions show external changes, signature drift and warm diagnostics.
-- Replay `cursor.tool` with `cursor.arguments` in the same session and `cwd`. Large `inspect`/`trace` reports can spill to snapshots. Restart on drift.
+- Replay `cursor.tool` with exact `cursor.arguments` in the same session and `cwd`. `inspect`/`trace` may spill. Restart on drift.
 <!-- agyrs:host=codex -->
-- In Codex, discover deferred tools by `agyrs` + name. Read `structuredContent.text` or `content`. `720:` marks line 720.
-- To reuse Codex state, run the plugin's `bin/agyrs.exe` with `AGYRS_IPC_DIR=%LOCALAPPDATA%\agyrs-codex\ipc` and `AGYRS_PLUGIN_DATA=%LOCALAPPDATA%\agyrs-codex\data`.
+- In Codex, discover deferred tools by `agyrs` + name. Emit `structuredContent.text` via `text(r.structuredContent?.text ?? r.content)`. `720:` = line 720.
+- `store(key,r)` before long output. Recover gaps via `load(key)`.
+- Reuse state via `bin/agyrs.exe` with `AGYRS_IPC_DIR=%LOCALAPPDATA%\agyrs-codex\ipc` and `AGYRS_PLUGIN_DATA=%LOCALAPPDATA%\agyrs-codex\data`.
 <!-- agyrs:end -->
 
 ## `analyze` — Orientation and impact
 
-- `{"action":"task_context"}` maps modules. Add a verb and subject in `query` (`修复缓存失效`). Retry by identifier or file. Weak matches may omit callers and tests.
+- Start unfamiliar fixes with `{"action":"task_context","query":"修复缓存失效"}`. Omit `query` for a map. Weak hits may lack callers/tests. Retry by name or file.
 - For impact use `symbol` and optional `def_file`. Separate calls, registrations, values and uncertain refs. Reuse `view_rev` as `since_rev` only for the same query. Edit with file `rev`.
 - Check `scan_complete`, `results_omitted`, `reasons` and truncation notices. `complete` covers the report or spill read.
 - `affected_tests` takes `paths`. `history_impact:true` adds Git co-changes. After edits use `diff_impact` with `with_tests:true`. Zero tests give no coverage.
@@ -51,10 +52,13 @@ Pass `symbol` and optional `path` or a file position (1-based line, 0-based UTF-
 
 ## `read_slices` — Targeted reads
 
-- Ranges and symbols share `max_chars`. Try `skeleton_fallback` for large reads. Keep the 12-hex `rev` for `expected_rev`.
-- One plain path accepts top-level `preview_lines:150`. Check omissions and cursor.
-- Top-level `dedup:true` reports `Unchanged` for ranges read fully in this session at this revision. Omit to reread.
-- Diff one plain path via `since_rev` alone on the same server/session. Reread expired history.
+<!-- agyrs:host=antigravity -->
+- Pass `resume request` JSON verbatim. Wrap `resume slice` in `slices:[…]`.
+<!-- agyrs:end -->
+- Ranges/symbols share `max_chars`. Try `skeleton_fallback`. Any `expected_rev` (12 hex) disables dedup for the request.
+- `preview_lines:150` takes one plain path. Follow cursors. Resume manually after the last complete line (268 → 269).
+- Top-level `dedup:true` skips fully read ranges (`Unchanged`) per session/rev. Trim partial overlaps. Omit to reread.
+- Diff one plain path via `since_rev` alone in-session. Reread expired history.
 
 ## `trace` — Call paths
 
