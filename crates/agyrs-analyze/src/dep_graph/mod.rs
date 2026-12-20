@@ -680,15 +680,15 @@ pub(crate) fn load_full_dep_graph(
         max_bytes: None,
         deadline,
     };
-    if let Some(engine) = engine {
-        if let Some(cache::CachedGraphResult::FullSnapshot(snap)) = cache::execute_cached(
+    if let Some(engine) = engine
+        && let Some(cache::CachedGraphResult::FullSnapshot(snap)) = cache::execute_cached(
             &opts,
             analyzer,
             engine,
             cache::CachedGraphQuery::FullSnapshot,
-        ) {
-            return snap;
-        }
+        )
+    {
+        return snap;
     }
     Arc::new(execute_full_dep_graph_disk(opts, analyzer))
 }

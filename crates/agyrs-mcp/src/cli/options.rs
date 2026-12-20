@@ -473,10 +473,7 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
             Some("Hint: use '--max-files <N>'.")
         }
         "--excludeTests" | "--exclude_tests"
-            if matches!(
-                subcmd,
-                "search" | "dep-graph" | "refs" | "pack" | "analyze"
-            ) =>
+            if matches!(subcmd, "search" | "dep-graph" | "refs" | "pack" | "analyze") =>
         {
             Some("Hint: use '--exclude-tests'.")
         }

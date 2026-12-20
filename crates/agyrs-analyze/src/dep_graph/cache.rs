@@ -85,7 +85,6 @@ pub(super) use execute::execute_on_synced_repo;
 
 #[cfg(test)]
 mod tests {
-    use rayon::prelude::*;
     use super::super::cache_state::{
         CachedFileEntry, DepGraphCacheState, MAX_RENDERED_GRAPH_CACHE,
     };
@@ -93,6 +92,7 @@ mod tests {
     use agyrs_core::OutlineSymbol;
     use agyrs_core::workspace::FileFingerprint;
     use parking_lot::Mutex;
+    use rayon::prelude::*;
     use std::fs;
     use std::time::Duration;
 
@@ -1018,7 +1018,9 @@ mod tests {
             &reverse_opts,
             &analyzer,
             &engine,
-            CachedGraphQuery::Reverse { direct_tests: false },
+            CachedGraphQuery::Reverse {
+                direct_tests: false,
+            },
         )
         .expect("reverse query should be served from cache");
         let CachedGraphResult::Reverse(reverse) = reverse else {

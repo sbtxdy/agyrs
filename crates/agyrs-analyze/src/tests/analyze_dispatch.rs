@@ -265,14 +265,12 @@ async fn run_analyze_rejects_invalid_payloads_missing_or_unknown_actions() {
             misplaced.text
         );
     }
-    let retired = run_analyze(
-        json!({ "action": "repo_map" }),
-        ws.path(),
-        cfg,
-        ast,
-    )
-    .await;
-    assert!(retired.is_error && retired.text.contains("is retired"), "{}", retired.text);
+    let retired = run_analyze(json!({ "action": "repo_map" }), ws.path(), cfg, ast).await;
+    assert!(
+        retired.is_error && retired.text.contains("is retired"),
+        "{}",
+        retired.text
+    );
 }
 
 #[tokio::test]

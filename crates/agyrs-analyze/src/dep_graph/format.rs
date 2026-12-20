@@ -491,8 +491,10 @@ fn format_dep_graph_output(
     cycles: &[DetectedCycle],
 ) -> crate::workspace_io::Report {
     let total_budget = DualBudget::new(
-        opts.max_chars.expect("rendered dep_graph requires a character budget"),
-        opts.max_bytes.expect("rendered dep_graph requires a byte budget"),
+        opts.max_chars
+            .expect("rendered dep_graph requires a character budget"),
+        opts.max_bytes
+            .expect("rendered dep_graph requires a byte budget"),
     );
     let total_local_edges: usize = graph.forward_edges.values().map(BTreeSet::len).sum();
     let cycle_summary = if opts.detect_cycles {

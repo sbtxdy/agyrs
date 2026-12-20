@@ -1,20 +1,35 @@
 //! Cached dependency graph refresh and query execution.
 
+#[cfg(test)]
+use super::snapshot_tests;
 use super::{
     AstAnalyzer, BTreeMap, BTreeSet, BuiltDependencyGraph, CachedGraphQuery, CachedGraphResult,
     CachedRepoDepGraph, DepDirection, DepGraphOpts, ExtractTask, FileChangeStamp,
     FocusResolveOutcome, GenerationSnapshot, HashMap, HashSet, ImportResolver, ImportedModule,
-    Instant, MAX_SCAN_FILES, MAX_SOURCE_FILE_BYTES, Path, PathBuf, Report, RepoHandle,
+    Instant, MAX_SCAN_FILES, MAX_SOURCE_FILE_BYTES, Path, PathBuf, RepoHandle, Report,
     ResolvedFileEdges, WorkspaceEngine, extract_dirty_tasks, is_dep_graph_manifest_rel,
     is_dep_graph_source_path, is_posix_path_in_dir, is_test_path, partition_test_importers,
     probe_live_states, render_dep_graph, resolve_focus_paths, resolve_imports_to_edges,
     resolver_inputs_stale, snapshot_manifest_fingerprints, walk_repo_files,
 };
-use std::sync::Arc;
-use rayon::prelude::*;
-#[cfg(test)]
-use super::snapshot_tests;
 use crate::dep_graph::{MAX_FOCUS_FILES, ReverseDependents, empty_focus_report, graph};
+
+struct CachedDepsContext<'a> {
+    opts: &'a DepGraphOpts,
+    ast_analyzer: &'a dyn AstAnalyzer,
+    engine: &'a WorkspaceEngine,
+    repo: &'a RepoHandle,
+    cache_ext: &'a Arc<CachedRepoDepGraph>,
+    snap: GenerationSnapshot,
+    focus_files: Vec<String>,
+    focus_set: HashSet<String>,
+    focus_truncated: bool,
+    verify_live_disk: bool,
+    watcher_active: bool,
+    render_key: String,
+}
+use rayon::prelude::*;
+use std::sync::Arc;
 // The test inventory already synchronized its exact root. A second sync on
 // unwatched roots would repeat the entire disk walk within the same request.
 pub(crate) fn execute_on_synced_repo(
@@ -80,9 +95,8 @@ pub(crate) fn execute_on_synced_repo(
                     return None;
                 }
                 if files.is_empty() {
-                    return (!is_reverse).then(|| {
-                        CachedGraphResult::Render(empty_focus_report(opts, false))
-                    });
+                    return (!is_reverse)
+                        .then(|| CachedGraphResult::Render(empty_focus_report(opts, false)));
                 }
                 (files, truncated)
             }
@@ -314,7 +328,25 @@ pub(crate) fn execute_on_synced_repo(
         guard.invalidate_graph();
         break (guard, extra_configs_stale);
     };
-    let mut version = cache.version(snap);
+    if opts.direction == DepDirection::Deps {
+        drop(cache);
+        return execute_cached_deps(CachedDepsContext {
+            opts,
+            ast_analyzer,
+            engine,
+            repo,
+            cache_ext: &cache_ext,
+            snap,
+            focus_files,
+            focus_set,
+            focus_truncated,
+            verify_live_disk,
+            watcher_active,
+            render_key,
+        });
+    }
+
+    let version = cache.version(snap);
     if cache.is_stale(version) {
         return None;
     }
@@ -324,263 +356,9 @@ pub(crate) fn execute_on_synced_repo(
     // global-pool work-stealing self-deadlocks when concurrent requests hit the same repository.
     let resolver = Arc::clone(cache.resolver.as_ref()?);
 
-    if opts.direction == DepDirection::Deps {
-        drop(cache);
-        let mut scan_truncated = false;
-
-        let max_hops = if opts.detect_cycles {
-            usize::MAX
-        } else {
-            opts.depth
-        };
-        let mut parsed: HashSet<String> = HashSet::new();
-        let mut frontier: Vec<String> = focus_files.clone();
-        let mut scanned_files = 0usize;
-
-        let mut sub_forward: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut sub_cycle_forward: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut sub_external: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let empty_reverse: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        let mut had_transient_read_error = false;
-        let mut disk_drift_detected = false;
-
-        for _ in 0..max_hops {
-            if frontier.is_empty() {
-                break;
-            }
-            if Instant::now() >= opts.deadline || scanned_files >= MAX_SCAN_FILES {
-                scan_truncated = true;
-                break;
-            }
-            let remaining_cap = MAX_SCAN_FILES.saturating_sub(scanned_files);
-            let mut batch_rels: Vec<String> = Vec::new();
-            let mut candidate_tasks: Vec<ExtractTask> = Vec::new();
-
-            // Read `state` alone, then drop it before touching `cache` (zero lock nesting).
-            {
-                let state = repo.read_state();
-                if !snap.matches_state(&state) {
-                    return None;
-                }
-                for rel in &frontier {
-                    if !parsed.insert(rel.clone()) {
-                        continue;
-                    }
-                    let Some(&idx) = state.path_to_idx.get(rel) else {
-                        continue;
-                    };
-                    let f = &state.files[idx];
-                    if !is_dep_graph_source_path(&f.abs_path, ast_analyzer) {
-                        continue;
-                    }
-                    if batch_rels.len() >= remaining_cap {
-                        scan_truncated = true;
-                        break;
-                    }
-                    batch_rels.push(rel.clone());
-                    candidate_tasks.push(ExtractTask::from_indexed(f));
-                }
-            }
-            if batch_rels.is_empty() {
-                break;
-            }
-
-            let (dirty_tasks, deleted_rels): (Vec<ExtractTask>, Vec<String>) = if verify_live_disk {
-                // Probe live disk fingerprints and change stamps OUTSIDE both locks so `Deps`
-                // catches lagged OS watcher events and same-size/same-mtime external rewrites.
-                let probed = probe_live_states(candidate_tasks);
-                let mut cache = cache_ext.inner.lock();
-                if cache.is_stale(version) {
-                    return None;
-                }
-                let mut dirty = Vec::new();
-                let mut deleted = Vec::new();
-                for (mut task, live) in probed {
-                    match live {
-                        None => {
-                            disk_drift_detected = true;
-                            deleted.push(task.rel_path);
-                        }
-                        Some((fp, stamp)) => {
-                            if fp != task.fingerprint
-                                || (task.stamp != FileChangeStamp::default() && stamp != task.stamp)
-                            {
-                                disk_drift_detected = true;
-                            }
-                            match cache.files.get(&task.rel_path) {
-                                Some(e) if e.matches_live(fp, stamp, task.catalog_version) => {}
-                                Some(e) => {
-                                    if e.fingerprint == fp {
-                                        task.force_disk_reparse = true;
-                                    }
-                                    dirty.push(task);
-                                }
-                                None => {
-                                    dirty.push(task);
-                                }
-                            }
-                        }
-                    }
-                }
-                if disk_drift_detected || !dirty.is_empty() || !deleted.is_empty() {
-                    cache.rendered_cache.clear();
-                }
-                (dirty, deleted)
-            } else {
-                let cache = cache_ext.inner.lock();
-                if cache.is_stale(version) {
-                    return None;
-                }
-                (cache.filter_dirty_tasks(candidate_tasks), Vec::new())
-            };
-
-            let fresh =
-                extract_dirty_tasks(&dirty_tasks, ast_analyzer, resolver.as_ref(), repo, engine);
-
-            scanned_files += batch_rels.len().saturating_sub(deleted_rels.len());
-            let batch: Vec<_> = {
-                let mut cache = cache_ext.inner.lock();
-                if !cache.accepts_batch(version, &fresh)
-                    || (!deleted_rels.is_empty() && cache.files.len() != version.file_count)
-                {
-                    return None;
-                }
-                for del in &deleted_rels {
-                    cache.remove_file_edges(del);
-                }
-                let (transient, deleted_in_fresh) = cache.apply_extracted_entries(fresh);
-                if deleted_in_fresh {
-                    // A target vanished during extraction. The disk fallback
-                    // re-resolves its incoming edges against current files.
-                    cache.invalidate_graph();
-                    return None;
-                }
-                had_transient_read_error |= transient;
-                if disk_drift_detected || transient {
-                    cache.invalidate_graph();
-                }
-                version = cache.version(snap);
-                batch_rels
-                    .into_iter()
-                    .filter_map(|rel| {
-                        let entry = cache.files.get(&rel)?;
-                        Some((rel, entry.fingerprint.len, Arc::clone(&entry.edges)))
-                    })
-                    .collect()
-            };
-
-            // Walk only the captured frontier. Do not hold the cache while filtering
-            // tests, following dependencies, or constructing the query's subgraph.
-            let mut next_frontier = Vec::new();
-            for (rel, len, edges) in batch {
-                scan_truncated |= len > MAX_SOURCE_FILE_BYTES;
-                for dst in &edges.locals {
-                    if !parsed.contains(dst)
-                        && (!opts.exclude_tests || !is_test_path(Path::new(dst)))
-                    {
-                        next_frontier.push(dst.clone());
-                    }
-                }
-                if opts.include_external && focus_set.contains(&rel) && !edges.externals.is_empty()
-                {
-                    sub_external.insert(rel.clone(), edges.externals.clone());
-                }
-                if opts.detect_cycles && !edges.cycle_locals.is_empty() {
-                    sub_cycle_forward.insert(rel.clone(), edges.cycle_locals.clone());
-                }
-                if !edges.locals.is_empty() {
-                    sub_forward.insert(rel, edges.locals.clone());
-                }
-            }
-            if !deleted_rels.is_empty() {
-                for targets in sub_forward.values_mut() {
-                    for del in &deleted_rels {
-                        targets.remove(del);
-                    }
-                }
-                sub_forward.retain(|_, targets| !targets.is_empty());
-                for targets in sub_cycle_forward.values_mut() {
-                    for del in &deleted_rels {
-                        targets.remove(del);
-                    }
-                }
-                sub_cycle_forward.retain(|_, targets| !targets.is_empty());
-            }
-            frontier = next_frontier;
-        }
-
-        if watcher_active && (!sub_forward.is_empty() || !sub_cycle_forward.is_empty()) {
-            let unprobed_targets: Vec<String> = sub_forward
-                .values()
-                .chain(sub_cycle_forward.values())
-                .flat_map(|targets| targets.iter())
-                .filter(|dst| !parsed.contains(*dst))
-                .cloned()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            if !unprobed_targets.is_empty() {
-                let deleted_leaves: Vec<String> = unprobed_targets
-                    .into_iter()
-                    .filter(|dst| {
-                        crate::workspace_io::regular_file_fingerprint(&repo.root().join(dst))
-                            .is_none()
-                    })
-                    .collect();
-                if !deleted_leaves.is_empty() {
-                    disk_drift_detected = true;
-                    for targets in sub_forward.values_mut() {
-                        for del in &deleted_leaves {
-                            targets.remove(del);
-                        }
-                    }
-                    sub_forward.retain(|_, targets| !targets.is_empty());
-                    for targets in sub_cycle_forward.values_mut() {
-                        for del in &deleted_leaves {
-                            targets.remove(del);
-                        }
-                    }
-                    sub_cycle_forward.retain(|_, targets| !targets.is_empty());
-                    let mut cache = cache_ext.inner.lock();
-                    if !cache.is_stale(version) && cache.files.len() == version.file_count {
-                        for del in &deleted_leaves {
-                            cache.remove_file_edges(del);
-                        }
-                        cache.invalidate_graph();
-                    }
-                }
-            }
-        }
-
-        scan_truncated |= had_transient_read_error;
-        let built = BuiltDependencyGraph {
-            forward_edges: sub_forward,
-            cycle_forward_edges: sub_cycle_forward,
-            reverse_edges: empty_reverse,
-            external_edges: sub_external,
-            scanned_files,
-            scan_truncated,
-        };
-        let output = render_dep_graph(
-            opts,
-            &focus_files,
-            &focus_set,
-            focus_truncated,
-            scan_truncated,
-            built.as_view(),
-        );
-        if output.coverage.complete() && !had_transient_read_error && !disk_drift_detected {
-            cache_ext.store_rendered_if_current(version, render_key, output.text.clone());
-        }
-        return Some(CachedGraphResult::Render(output));
-    }
-
     let mut direct_tests = !cache.full_graph_built
         && verify_live_disk
-        && matches!(
-            query,
-            CachedGraphQuery::Reverse { direct_tests: true }
-        );
+        && matches!(query, CachedGraphQuery::Reverse { direct_tests: true });
     let need_full_sync = !cache.full_graph_built
         || cache.synced_content_generation != snap.content
         || verify_live_disk;
@@ -637,7 +415,9 @@ pub(crate) fn execute_on_synced_repo(
                         && task.ram_text.is_some()
                         && *live == Some((task.fingerprint, task.stamp))
                     {
-                        reverse_result.verified.insert(task.file_id, task.revision());
+                        reverse_result
+                            .verified
+                            .insert(task.file_id, task.revision());
                     }
                 }
             }
@@ -951,4 +731,276 @@ pub(crate) fn execute_on_synced_repo(
             Some(CachedGraphResult::Render(output))
         }
     }
+}
+
+/// Executes the dependency-only query against an already synchronized repository cache.
+///
+/// Keeping this traversal separate from full-graph synchronization makes the two paths'
+/// invariants explicit. The dependency-only path may parse a bounded frontier, while the
+/// full-graph path below must publish a complete immutable snapshot.
+fn execute_cached_deps(ctx: CachedDepsContext<'_>) -> Option<CachedGraphResult> {
+    let CachedDepsContext {
+        opts,
+        ast_analyzer,
+        engine,
+        repo,
+        cache_ext,
+        snap,
+        focus_files,
+        focus_set,
+        focus_truncated,
+        verify_live_disk,
+        watcher_active,
+        render_key,
+    } = ctx;
+    let cache = cache_ext.inner.lock();
+    let mut version = cache.version(snap);
+    if cache.is_stale(version) {
+        return None;
+    }
+    let resolver = Arc::clone(cache.resolver.as_ref()?);
+    drop(cache);
+    let mut scan_truncated = false;
+
+    let max_hops = if opts.detect_cycles {
+        usize::MAX
+    } else {
+        opts.depth
+    };
+    let mut parsed: HashSet<String> = HashSet::new();
+    let mut frontier: Vec<String> = focus_files.clone();
+    let mut scanned_files = 0usize;
+
+    let mut sub_forward: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut sub_cycle_forward: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut sub_external: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let empty_reverse: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut had_transient_read_error = false;
+    let mut disk_drift_detected = false;
+
+    for _ in 0..max_hops {
+        if frontier.is_empty() {
+            break;
+        }
+        if Instant::now() >= opts.deadline || scanned_files >= MAX_SCAN_FILES {
+            scan_truncated = true;
+            break;
+        }
+        let remaining_cap = MAX_SCAN_FILES.saturating_sub(scanned_files);
+        let mut batch_rels: Vec<String> = Vec::new();
+        let mut candidate_tasks: Vec<ExtractTask> = Vec::new();
+
+        // Read `state` alone, then drop it before touching `cache` (zero lock nesting).
+        {
+            let state = repo.read_state();
+            if !snap.matches_state(&state) {
+                return None;
+            }
+            for rel in &frontier {
+                if !parsed.insert(rel.clone()) {
+                    continue;
+                }
+                let Some(&idx) = state.path_to_idx.get(rel) else {
+                    continue;
+                };
+                let f = &state.files[idx];
+                if !is_dep_graph_source_path(&f.abs_path, ast_analyzer) {
+                    continue;
+                }
+                if batch_rels.len() >= remaining_cap {
+                    scan_truncated = true;
+                    break;
+                }
+                batch_rels.push(rel.clone());
+                candidate_tasks.push(ExtractTask::from_indexed(f));
+            }
+        }
+        if batch_rels.is_empty() {
+            break;
+        }
+
+        let (dirty_tasks, deleted_rels): (Vec<ExtractTask>, Vec<String>) = if verify_live_disk {
+            // Probe live disk fingerprints and change stamps OUTSIDE both locks so `Deps`
+            // catches lagged OS watcher events and same-size/same-mtime external rewrites.
+            let probed = probe_live_states(candidate_tasks);
+            let mut cache = cache_ext.inner.lock();
+            if cache.is_stale(version) {
+                return None;
+            }
+            let mut dirty = Vec::new();
+            let mut deleted = Vec::new();
+            for (mut task, live) in probed {
+                match live {
+                    None => {
+                        disk_drift_detected = true;
+                        deleted.push(task.rel_path);
+                    }
+                    Some((fp, stamp)) => {
+                        if fp != task.fingerprint
+                            || (task.stamp != FileChangeStamp::default() && stamp != task.stamp)
+                        {
+                            disk_drift_detected = true;
+                        }
+                        match cache.files.get(&task.rel_path) {
+                            Some(e) if e.matches_live(fp, stamp, task.catalog_version) => {}
+                            Some(e) => {
+                                if e.fingerprint == fp {
+                                    task.force_disk_reparse = true;
+                                }
+                                dirty.push(task);
+                            }
+                            None => {
+                                dirty.push(task);
+                            }
+                        }
+                    }
+                }
+            }
+            if disk_drift_detected || !dirty.is_empty() || !deleted.is_empty() {
+                cache.rendered_cache.clear();
+            }
+            (dirty, deleted)
+        } else {
+            let cache = cache_ext.inner.lock();
+            if cache.is_stale(version) {
+                return None;
+            }
+            (cache.filter_dirty_tasks(candidate_tasks), Vec::new())
+        };
+
+        let fresh =
+            extract_dirty_tasks(&dirty_tasks, ast_analyzer, resolver.as_ref(), repo, engine);
+
+        scanned_files += batch_rels.len().saturating_sub(deleted_rels.len());
+        let batch: Vec<_> = {
+            let mut cache = cache_ext.inner.lock();
+            if !cache.accepts_batch(version, &fresh)
+                || (!deleted_rels.is_empty() && cache.files.len() != version.file_count)
+            {
+                return None;
+            }
+            for del in &deleted_rels {
+                cache.remove_file_edges(del);
+            }
+            let (transient, deleted_in_fresh) = cache.apply_extracted_entries(fresh);
+            if deleted_in_fresh {
+                // A target vanished during extraction. The disk fallback
+                // re-resolves its incoming edges against current files.
+                cache.invalidate_graph();
+                return None;
+            }
+            had_transient_read_error |= transient;
+            if disk_drift_detected || transient {
+                cache.invalidate_graph();
+            }
+            version = cache.version(snap);
+            batch_rels
+                .into_iter()
+                .filter_map(|rel| {
+                    let entry = cache.files.get(&rel)?;
+                    Some((rel, entry.fingerprint.len, Arc::clone(&entry.edges)))
+                })
+                .collect()
+        };
+
+        // Walk only the captured frontier. Do not hold the cache while filtering
+        // tests, following dependencies, or constructing the query's subgraph.
+        let mut next_frontier = Vec::new();
+        for (rel, len, edges) in batch {
+            scan_truncated |= len > MAX_SOURCE_FILE_BYTES;
+            for dst in &edges.locals {
+                if !parsed.contains(dst) && (!opts.exclude_tests || !is_test_path(Path::new(dst))) {
+                    next_frontier.push(dst.clone());
+                }
+            }
+            if opts.include_external && focus_set.contains(&rel) && !edges.externals.is_empty() {
+                sub_external.insert(rel.clone(), edges.externals.clone());
+            }
+            if opts.detect_cycles && !edges.cycle_locals.is_empty() {
+                sub_cycle_forward.insert(rel.clone(), edges.cycle_locals.clone());
+            }
+            if !edges.locals.is_empty() {
+                sub_forward.insert(rel, edges.locals.clone());
+            }
+        }
+        if !deleted_rels.is_empty() {
+            for targets in sub_forward.values_mut() {
+                for del in &deleted_rels {
+                    targets.remove(del);
+                }
+            }
+            sub_forward.retain(|_, targets| !targets.is_empty());
+            for targets in sub_cycle_forward.values_mut() {
+                for del in &deleted_rels {
+                    targets.remove(del);
+                }
+            }
+            sub_cycle_forward.retain(|_, targets| !targets.is_empty());
+        }
+        frontier = next_frontier;
+    }
+
+    if watcher_active && (!sub_forward.is_empty() || !sub_cycle_forward.is_empty()) {
+        let unprobed_targets: Vec<String> = sub_forward
+            .values()
+            .chain(sub_cycle_forward.values())
+            .flat_map(|targets| targets.iter())
+            .filter(|dst| !parsed.contains(*dst))
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        if !unprobed_targets.is_empty() {
+            let deleted_leaves: Vec<String> = unprobed_targets
+                .into_iter()
+                .filter(|dst| {
+                    crate::workspace_io::regular_file_fingerprint(&repo.root().join(dst)).is_none()
+                })
+                .collect();
+            if !deleted_leaves.is_empty() {
+                disk_drift_detected = true;
+                for targets in sub_forward.values_mut() {
+                    for del in &deleted_leaves {
+                        targets.remove(del);
+                    }
+                }
+                sub_forward.retain(|_, targets| !targets.is_empty());
+                for targets in sub_cycle_forward.values_mut() {
+                    for del in &deleted_leaves {
+                        targets.remove(del);
+                    }
+                }
+                sub_cycle_forward.retain(|_, targets| !targets.is_empty());
+                let mut cache = cache_ext.inner.lock();
+                if !cache.is_stale(version) && cache.files.len() == version.file_count {
+                    for del in &deleted_leaves {
+                        cache.remove_file_edges(del);
+                    }
+                    cache.invalidate_graph();
+                }
+            }
+        }
+    }
+
+    scan_truncated |= had_transient_read_error;
+    let built = BuiltDependencyGraph {
+        forward_edges: sub_forward,
+        cycle_forward_edges: sub_cycle_forward,
+        reverse_edges: empty_reverse,
+        external_edges: sub_external,
+        scanned_files,
+        scan_truncated,
+    };
+    let output = render_dep_graph(
+        opts,
+        &focus_files,
+        &focus_set,
+        focus_truncated,
+        scan_truncated,
+        built.as_view(),
+    );
+    if output.coverage.complete() && !had_transient_read_error && !disk_drift_detected {
+        cache_ext.store_rendered_if_current(version, render_key, output.text.clone());
+    }
+    Some(CachedGraphResult::Render(output))
 }

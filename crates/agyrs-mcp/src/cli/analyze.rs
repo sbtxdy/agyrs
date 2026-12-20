@@ -20,9 +20,8 @@ use crate::lsp_tools::{DEFAULT_LSP_RESULTS, MAX_LSP_CHARS, MAX_RESULTS_CEILING, 
 use crate::tools::{ANALYZE_ACTIONS, ANALYZE_PATH_LIMITS};
 use agyrs_analyze::{
     DEFAULT_CALLERS_PER_SYMBOL, DEFAULT_DEP_GRAPH_DEPTH, DEFAULT_PACK_FILES, DEFAULT_REFS_RESULTS,
-    MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_PACK_FILES, MAX_PACK_GLOBS,
-    MAX_REFS_RESULTS, MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES,
-    MIN_REFS_RESULTS, run_analyze,
+    MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_PACK_FILES, MAX_PACK_GLOBS, MAX_REFS_RESULTS,
+    MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES, MIN_REFS_RESULTS, run_analyze,
 };
 use agyrs_core::limits::{DEFAULT_INLINE_MAX_BYTES, MCP_CALL_BUDGET_SEC, MIN_INLINE_MAX_BYTES};
 use agyrs_outline::TreeSitterAstAnalyzer;
@@ -172,9 +171,9 @@ fn flag_limits(field: &str, _action: Option<&str>) -> String {
         ),
         "from_deps" => format!(" ({MIN_DEP_GRAPH_DEPTH}..={MAX_DEP_GRAPH_DEPTH}, pack_context)"),
         "include" | "exclude" => format!(" (repeatable, max {MAX_PACK_GLOBS})"),
-        "max_files" => format!(
-            " ({MIN_PACK_FILES}..={MAX_PACK_FILES}, default: {DEFAULT_PACK_FILES})"
-        ),
+        "max_files" => {
+            format!(" ({MIN_PACK_FILES}..={MAX_PACK_FILES}, default: {DEFAULT_PACK_FILES})")
+        }
         _ => String::new(),
     }
 }
@@ -511,20 +510,19 @@ mod tests {
 
     #[test]
     fn analyze_help_uses_action_specific_limits_and_distinguishes_scope_from_target() {
-        for (action, min, max, default) in [(
+        let (action, min, max, default) = (
             "pack_context",
             MIN_PACK_FILES,
             MAX_PACK_FILES,
             DEFAULT_PACK_FILES,
-        )] {
-            let help = help_text(Some(action));
-            let limits = format!("({min}..={max}, default: {default})");
-            assert!(
-                help.lines()
-                    .any(|line| line.contains("--max-files <N>") && line.contains(&limits)),
-                "{help}"
-            );
-        }
+        );
+        let help = help_text(Some(action));
+        let limits = format!("({min}..={max}, default: {default})");
+        assert!(
+            help.lines()
+                .any(|line| line.contains("--max-files <N>") && line.contains(&limits)),
+            "{help}"
+        );
         for (action, flag, limit) in [
             ("pack_context", "--include <GLOB>", MAX_PACK_GLOBS),
             ("pack_context", "--exclude <GLOB>", MAX_PACK_GLOBS),

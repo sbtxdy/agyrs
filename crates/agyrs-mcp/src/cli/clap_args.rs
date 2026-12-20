@@ -4,9 +4,7 @@ use super::options::{
     CLI_MAX_BYTES_CEILING, CliOutcome, CommonCliFlags, insert_opt, split_flag, unknown_option_error,
 };
 pub(crate) use super::options::{parse_cli_bool, parse_ranged_int};
-use agyrs_analyze::{
-    MAX_PACK_FILES, MAX_REFS_RESULTS, MIN_PACK_FILES, MIN_REFS_RESULTS,
-};
+use agyrs_analyze::{MAX_PACK_FILES, MAX_REFS_RESULTS, MIN_PACK_FILES, MIN_REFS_RESULTS};
 use agyrs_core::ToolOutput;
 use agyrs_core::limits::MIN_INLINE_MAX_BYTES;
 use clap::{
@@ -37,12 +35,7 @@ fn parse_max_results(raw: &str) -> Result<usize, String> {
 }
 
 fn parse_max_files(raw: &str) -> Result<usize, String> {
-    parse_ranged_int(
-        raw,
-        "--max-files",
-        MIN_PACK_FILES,
-        MAX_PACK_FILES,
-    )
+    parse_ranged_int(raw, "--max-files", MIN_PACK_FILES, MAX_PACK_FILES)
 }
 
 fn parse_positive_line(raw: &str) -> Result<usize, String> {
