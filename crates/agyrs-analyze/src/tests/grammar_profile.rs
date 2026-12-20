@@ -1,4 +1,4 @@
-//! Reduced builds must disclose unavailable parsers without discarding other results.
+//! Full grammar builds keep cross-language analysis results complete.
 
 use super::{TempDirGuard, run_git_sync};
 use crate::run_analyze;
@@ -70,7 +70,7 @@ async fn caller_scans_report_missing_grammars_even_with_an_explicit_definition()
                 }
                 let out = query(&ws, args, warm).await;
                 assert!(out.text.contains("app.ts"), "{}", out.text);
-                check_grammars(&out, !cfg!(feature = "full"));
+                check_grammars(&out, false);
             }
         }
         let scoped = query(
@@ -93,7 +93,7 @@ async fn diff_impact_checks_unchanged_callers_in_the_selected_snapshot() {
     for warm in [false, true] {
         let out = query(&ws, args.clone(), warm).await;
         assert!(out.text.contains("app.ts"), "{}", out.text);
-        check_grammars(&out, !cfg!(feature = "full"));
+        check_grammars(&out, false);
     }
     let without_callers = query(
         &ws,
@@ -106,7 +106,7 @@ async fn diff_impact_checks_unchanged_callers_in_the_selected_snapshot() {
     let mut staged = args;
     staged["staged"] = json!(true);
     let out = query(&ws, staged.clone(), false).await;
-    check_grammars(&out, !cfg!(feature = "full"));
+    check_grammars(&out, false);
     // Keep the optional languages on disk, but remove them from the right-hand tree.
     run_git_sync(
         ws.path(),
@@ -141,24 +141,9 @@ async fn diff_impact_checks_both_grammars_before_comparing_a_staged_rename() {
         "{}",
         out.text
     );
-    let full = cfg!(feature = "full");
     let meta = out.structured_content.unwrap();
-    assert_eq!(meta["scan_complete"], full, "{meta}: {}", out.text);
-    assert_eq!(
-        out.text.contains("grammar 'c-sharp'"),
-        !full,
-        "{}",
-        out.text
-    );
-    if !full {
-        assert!(out.text.contains("Symbols: +0 added"), "{}", out.text);
-        assert!(
-            meta["reasons"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("missing_grammar"))
-        );
-    }
+    assert_eq!(meta["scan_complete"], true, "{meta}: {}", out.text);
+    assert!(!out.text.contains("grammar 'c-sharp'"), "{}", out.text);
 }
 
 #[tokio::test]
@@ -168,7 +153,7 @@ async fn pack_reports_missing_grammars_only_when_skeletons_are_requested() {
     let out = query(&ws, args.clone(), false).await;
     assert!(out.text.contains("computeTotal"), "{}", out.text);
     assert!(!out.text.contains("non-AST file"), "{}", out.text);
-    check_grammars(&out, !cfg!(feature = "full"));
+    check_grammars(&out, false);
 
     args["compress"] = json!("none");
     let out = query(&ws, args, false).await;

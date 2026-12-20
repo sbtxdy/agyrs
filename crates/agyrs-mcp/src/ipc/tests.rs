@@ -1158,13 +1158,11 @@ async fn ipc_forwards_demoted_cli_only_code_tools_absent_from_mcp_tools_list() {
     assert!(!tools.has_tool("diff_impact"));
     assert!(!tools.has_tool("affected_tests"));
     assert!(!tools.has_tool("symbol_refs"));
-    assert!(!tools.has_tool("repo_map"));
     assert!(!tools.has_tool("pack_context"));
     assert!(tools.has_ipc_tool("dep_graph"));
     assert!(tools.has_ipc_tool("diff_impact"));
     assert!(tools.has_ipc_tool("affected_tests"));
     assert!(tools.has_ipc_tool("symbol_refs"));
-    assert!(tools.has_ipc_tool("repo_map"));
     assert!(tools.has_ipc_tool("pack_context"));
 
     let (_tx, roots_rx) = watch::channel(vec![ws.clone()]);
@@ -1233,20 +1231,6 @@ async fn ipc_forwards_demoted_cli_only_code_tools_absent_from_mcp_tools_list() {
         sr_out.text.contains("src/a.ts"),
         "unexpected IPC symbol_refs output: {}",
         sr_out.text
-    );
-
-    let rm_args: Map<String, Value> = json!({ "focus": ["src/b.ts"] })
-        .as_object()
-        .expect("obj")
-        .clone();
-    let rm_out = try_forward_tool_in_dir("repo_map", &rm_args, &ws, 9_800, 30, Some(&ipc_dir))
-        .await
-        .expect("repo_map must hit IPC instead of falling back");
-    assert!(!rm_out.is_error, "{}", rm_out.text);
-    assert!(
-        rm_out.text.contains("src/b.ts"),
-        "unexpected IPC repo_map output: {}",
-        rm_out.text
     );
 
     let pk_args: Map<String, Value> =
@@ -2182,17 +2166,17 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
             .expect("duplicate peer record");
     }
     notify_external_writes_in_dir(&root, &changed, None).await;
-    let applied = agyrs_core::ToolOutput {
-        structured_content: Some(json!({"effects": "applied"})),
-        ..agyrs_core::ToolOutput::ok("written")
+    let applied = agyrs_edits::MutationSet {
+        changed_paths: vec![root.join("src/lib.rs")],
+        created_paths: vec![root.join("src/lib.rs")],
+        ..Default::default()
     };
-    let args = json!({"edits": [{"path": "src/lib.rs", "create": "updated"}]});
     let peer_call = || crate::protocol::ToolCallOverrides {
         notify_peer: true,
         ..Default::default()
     };
-    crate::lsp_rename::notify_after_apply(&root, &args, &applied, Default::default()).await;
-    crate::lsp_rename::notify_after_apply(&root, &args, &applied, peer_call()).await;
+    crate::lsp_rename::notify_after_apply(&applied, &root, Default::default()).await;
+    crate::lsp_rename::notify_after_apply(&applied, &root, peer_call()).await;
     // Replaying a cached preview must invalidate the same peer as an explicit edit.
     let tool = crate::tools::register_tools_with_mode(None, false, None)
         .into_iter()
@@ -2214,12 +2198,11 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
     let commit = apply(json!({"plan_id":plan_id,"session_id":"peer-replay"})).await;
     assert!(!commit.is_error, "{}", commit.text);
     assert_eq!(fs::read(root.join("replay.txt")).unwrap(), b"new");
-    let mut rollback = agyrs_core::ToolOutput {
-        structured_content: Some(json!({"changed_paths": [root.join("before.rs")]})),
-        ..agyrs_core::ToolOutput::ok("rolled back")
+    let rollback = agyrs_edits::MutationSet {
+        changed_paths: vec![root.join("before.rs")],
+        ..Default::default()
     };
-    crate::lsp_rename::notify_after_checkpoint(&mut rollback, &root, peer_call()).await;
-    assert!(rollback.structured_content.is_none());
+    crate::lsp_rename::notify_after_mutation(&rollback, &root, peer_call()).await;
     stop.cancel();
     local_stop.cancel();
     task.await.expect("stop peer");

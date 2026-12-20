@@ -162,8 +162,7 @@ async function runCli() {
           rel: "crates/agyrs-mcp/src/cli/semantic.rs",
           text: getRsFile(path.join(ROOT, "crates", "agyrs-mcp", "src", "cli", "semantic.rs")).raw,
         },
-      ],
-      getRsFile(path.join(ROOT, "crates", "agyrs-app", "src", "supervisor", "protocol.rs")).raw
+      ]
     )
   );
   const skillDirs = fs

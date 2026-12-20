@@ -553,7 +553,6 @@ from pkg import *
     assert_eq!(java_imps[0].specifier, "java.util.List");
     assert_eq!(java_imps[1].specifier, "java.io.*");
 
-    #[cfg(feature = "full")]
     {
         let cs_imps = analyzer.extract_imports(
             Path::new("Program.cs"),

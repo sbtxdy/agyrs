@@ -3,9 +3,7 @@
 
 use crate::env::{invalidate_direct_exec_path, merge_extra_env_case_insensitive};
 use crate::exec::bash_process::prepare_bash_spawn;
-use crate::exec::direct_spawn::{
-    DirectSpawnPlan, prepare_bash_micro, prepare_batch_shim_plan, try_prepare_direct_spawn,
-};
+use crate::exec::direct_spawn::{DirectSpawnPlan, prepare_batch_shim_plan};
 use crate::exec::failure_hint::{FailureHintSettings, describe_spawn_failure};
 use crate::exec::inputs::{ExecOptions, validate_command_and_stdin};
 use crate::exec::native_process::{prepare_pwsh_spawn, prepare_python_spawn};
@@ -103,20 +101,14 @@ pub(crate) async fn launch_with_interpreter(
     native: Option<(Vec<String>, PathBuf)>,
     failure_hints: FailureHintSettings,
 ) -> Result<Arc<ProcessHandle>, LaunchError> {
-    launch_inner(req, cmd_fallback, native, failure_hints, false).await
+    launch_inner(req, cmd_fallback, native, failure_hints).await
 }
 
 pub(crate) async fn launch_background(
-    mut req: LaunchRequest,
+    req: LaunchRequest,
     failure_hints: FailureHintSettings,
-    interactive: bool,
 ) -> Result<Arc<ProcessHandle>, LaunchError> {
-    if interactive {
-        // Reserve the pipe even without initial bytes. The background service
-        // delivers any initial input in order and reports a failed write.
-        req.stdin = Some(String::new());
-    }
-    launch_inner(req, false, None, failure_hints, interactive).await
+    launch_inner(req, false, None, failure_hints).await
 }
 
 async fn launch_inner(
@@ -124,7 +116,6 @@ async fn launch_inner(
     cmd_fallback: bool,
     native: Option<(Vec<String>, PathBuf)>,
     failure_hints: FailureHintSettings,
-    interactive: bool,
 ) -> Result<Arc<ProcessHandle>, LaunchError> {
     let spawn_invalid = |msg: String| LaunchError {
         code: ErrorCode::SpawnFailed,
@@ -147,6 +138,8 @@ async fn launch_inner(
     }
     // Literal argv has no source shell to fall back to. Fail closed if cmd_batch cannot
     // represent the request, including after any environment overrides were merged.
+    // Only explicit `program + args` batch launches may use the safe cmd.exe shim.
+    // Free-form `command` requests always continue through the selected real shell.
     let direct_spec = if let Some(args) = native_args.take_if(|_| is_batch_path(&req.executable)) {
         let plan =
             prepare_batch_shim_plan(&req, req.executable.clone(), args).ok_or_else(|| {
@@ -156,8 +149,6 @@ async fn launch_inner(
                 )
             })?;
         Some(plan)
-    } else if !cmd_fallback && native_args.is_none() {
-        try_prepare_direct_spawn(&req)
     } else {
         None
     };
@@ -182,30 +173,14 @@ async fn launch_inner(
             ));
         }
         if let Some(direct) = direct_spec {
-            let attempt = match direct {
-                DirectSpawnPlan::Native(spec) => spec
-                    .spawn(private_console)
-                    .inspect_err(|_| invalidate_direct_exec_path(&spec.executable)),
-                DirectSpawnPlan::Batch { spec, batch_path } => spec
-                    .spawn_cmd_batch(&batch_path, private_console)
-                    .inspect_err(|_| invalidate_direct_exec_path(&batch_path)),
-            };
+            let DirectSpawnPlan::Batch { spec, batch_path } = direct;
+            let attempt = spec
+                .spawn_cmd_batch(&batch_path, private_console)
+                .inspect_err(|_| invalidate_direct_exec_path(&batch_path));
             match attempt {
                 Ok(proc) => return Ok((proc, stdin_owned.map(String::into_bytes), None)),
                 Err(err) if runtime == Runtime::Native => return Err(err),
                 Err(_) => {}
-            }
-        } else if !cmd_fallback
-            && runtime == Runtime::Bash
-            && !login
-            && !has_stdin
-            && !interactive
-            && let Some((spec, input)) =
-                prepare_bash_micro(&exe, &cmd_owned, &cwd_owned, &env, merge_stderr)
-        {
-            match spec.spawn(private_console) {
-                Ok(proc) => return Ok((proc, input, None)),
-                Err(_) => invalidate_direct_exec_path(&spec.executable),
             }
         }
         if cmd_fallback || native_args.is_some() {
@@ -278,12 +253,10 @@ async fn launch_inner(
         stdin_bytes,
         temp_script,
     };
-    ProcessHandle::from_spawned_with_hints(handle_args, failure_hints, interactive).map_err(|err| {
-        LaunchError {
-            code: ErrorCode::SpawnFailed,
-            message: err.to_string(),
-            hint: Some(format!("Failed to initialize process I/O threads: {err}")),
-        }
+    ProcessHandle::from_spawned_with_hints(handle_args, failure_hints).map_err(|err| LaunchError {
+        code: ErrorCode::SpawnFailed,
+        message: err.to_string(),
+        hint: Some(format!("Failed to initialize process I/O threads: {err}")),
     })
 }
 

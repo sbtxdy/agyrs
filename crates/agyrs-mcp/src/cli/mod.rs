@@ -4,7 +4,7 @@
 //! `run_quick_outline_request`, `run_read_slices`, `EditServices::apply_request`,
 //! `run_diff_impact_request`, `run_dep_graph_request`,
 //! `run_affected_tests_request_with_budget`, `run_symbol_refs_request`,
-//! `run_repo_map_request`, `run_pack_context_request`, `EditServices::standalone_verify`,
+//! `run_pack_context_request`, `EditServices::standalone_verify`,
 //! `build_workspace_snapshot_with_options`, plus resident session IPC for `checkpoint`)
 //! while adapting `cwd`, stdout/stderr separation, exit codes, and optional JSON stdin/file input
 //! for terminal, script, and Skills+CLI usage.
@@ -27,7 +27,6 @@ mod read;
 mod readme_tests;
 mod refs;
 mod rename_symbol;
-mod repo_map;
 mod search;
 mod semantic;
 mod semantic_refs;
@@ -186,7 +185,9 @@ pub async fn run_cli_subcommand(
         }
         "dep-graph" => unwrap_outcome(dep_graph::run_dep_graph_cli(args, stdin_override).await),
         "refs" => unwrap_outcome(refs::run_refs_cli(args, stdin_override).await),
-        "repo-map" => unwrap_outcome(repo_map::run_repo_map_cli(args, stdin_override).await),
+        "repo-map" => CliOutcome::usage_err(
+            "Error: subcommand 'repo-map' is retired; use 'analyze task_context' with 'dep-graph' and 'quick_outline'.",
+        ),
         "pack" => unwrap_outcome(pack::run_pack_cli(args, stdin_override).await),
         other => CliOutcome::usage_err(format!(
             "Error: unknown subcommand '{other}'. Run `agyrs --help` for usage."

@@ -5,8 +5,7 @@ use crate::schema::{s_bool, s_enum, s_int, s_str, s_str_array, tool_annotations}
 use agyrs_analyze::{
     MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_DEP_GRAPH_PATHS, MAX_DIFF_IMPACT_PATHS,
     MAX_PACK_FILES, MAX_PACK_GLOBS, MAX_PACK_PATHS, MAX_REFS_PATHS, MAX_REFS_RESULTS,
-    MAX_REPO_MAP_FILES, MAX_REPO_MAP_PATHS, MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH,
-    MIN_PACK_FILES, MIN_REFS_RESULTS, MIN_REPO_MAP_FILES,
+    MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES, MIN_REFS_RESULTS,
 };
 use serde_json::{Map, Value, json};
 
@@ -15,7 +14,6 @@ pub(crate) const ANALYZE_PATH_LIMITS: &[(&str, usize)] = &[
     ("diff_impact", MAX_DIFF_IMPACT_PATHS),
     ("affected_tests", MAX_DIFF_IMPACT_PATHS),
     ("dep_graph", MAX_DEP_GRAPH_PATHS),
-    ("repo_map", MAX_REPO_MAP_PATHS),
     ("pack_context", MAX_PACK_PATHS),
     ("symbol_refs", MAX_REFS_PATHS),
     ("semantic_refs", MAX_REFS_PATHS),
@@ -131,26 +129,15 @@ pub(super) fn build_analyze_definition(inline_max_bytes: usize) -> Value {
                 "Max results (symbol_refs/diagnostics/semantic_refs).",
             ),
         ),
-        (
-            "focus",
-            s_str_array(None, MAX_REPO_MAP_PATHS, "Focus seeds (repo_map)."),
-        ),
         ("diff", s_bool("Seed from git diff.")),
-        (
-            "mode",
-            s_enum(&["auto", "signatures", "names"], "Map style (repo_map)."),
-        ),
         (
             "max_files",
             s_int(
-                MIN_REPO_MAP_FILES.min(MIN_PACK_FILES),
-                Some(MAX_REPO_MAP_FILES.max(MAX_PACK_FILES)),
-                format!(
-                    "Max files: repo_map {MIN_REPO_MAP_FILES}..={MAX_REPO_MAP_FILES}, pack_context {MIN_PACK_FILES}..={MAX_PACK_FILES}."
-                ),
+                MIN_PACK_FILES,
+                Some(MAX_PACK_FILES),
+                format!("Max files: pack_context {MIN_PACK_FILES}..={MAX_PACK_FILES}."),
             ),
         ),
-        ("exported_only", s_bool("Exported symbols only (repo_map).")),
         (
             "include",
             s_str_array(None, MAX_PACK_GLOBS, "Include globs (pack_context)."),
@@ -204,24 +191,19 @@ pub(super) fn build_analyze_definition(inline_max_bytes: usize) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agyrs_analyze::{arguments, parse_pack_from_json, parse_repo_map_from_json};
+    use agyrs_analyze::{arguments, parse_pack_from_json};
 
     #[test]
     fn analyze_list_limits_match_the_parser_and_errors_name_the_offending_field() {
         let schema = build_analyze_definition(4096);
         let props = &schema["inputSchema"]["properties"];
         for (field, limit) in [
-            ("focus", MAX_REPO_MAP_PATHS),
             ("include", MAX_PACK_GLOBS),
             ("exclude", MAX_PACK_GLOBS),
         ] {
             let parse = |items: Value| {
                 let args = json!({(field): items});
-                if field == "focus" {
-                    parse_repo_map_from_json(&args).map(|_| ())
-                } else {
-                    parse_pack_from_json(&args).map(|_| ())
-                }
+                parse_pack_from_json(&args).map(|_| ())
             };
             assert_eq!(props[field]["maxItems"], limit, "{field}");
             parse(json!(vec!["src"; limit])).unwrap();
@@ -262,17 +244,9 @@ mod tests {
         assert!(description.contains("path for the target and paths for the scope"));
 
         let files = &props["max_files"];
-        assert_eq!(files["minimum"], MIN_REPO_MAP_FILES.min(MIN_PACK_FILES));
-        assert_eq!(files["maximum"], MAX_REPO_MAP_FILES.max(MAX_PACK_FILES));
+        assert_eq!(files["minimum"], MIN_PACK_FILES);
+        assert_eq!(files["maximum"], MAX_PACK_FILES);
         let description = files["description"].as_str().unwrap();
-        for (action, min, max) in [
-            ("repo_map", MIN_REPO_MAP_FILES, MAX_REPO_MAP_FILES),
-            ("pack_context", MIN_PACK_FILES, MAX_PACK_FILES),
-        ] {
-            assert!(
-                description.contains(&format!("{action} {min}..={max}")),
-                "{description}"
-            );
-        }
+        assert!(description.contains(&format!("pack_context {MIN_PACK_FILES}..={MAX_PACK_FILES}")));
     }
 }

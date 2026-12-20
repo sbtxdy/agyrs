@@ -1,6 +1,4 @@
-//! Session configuration, hook policy sync, and hot-reload state validation.
-
-pub(crate) use agyrs_core::mcp_proto::CheckpointSessions;
+//! Session configuration and hook policy sync.
 use agyrs_shell::jobs::{AuditTarget, JobRegistry, RegistryLimits};
 use agyrs_shell::session::ExecutionServiceConfig;
 use agyrs_shell::shared::tools::ReachableExits;
@@ -99,33 +97,15 @@ pub(crate) fn sync_hook_policy_for_roots(
     }
 }
 
-pub(crate) fn dedup_root_strings<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for path in paths {
-        let s = path.to_string_lossy();
-        if s.is_empty() {
-            continue;
-        }
-        if !out.iter().any(|existing| existing.eq_ignore_ascii_case(&s)) {
-            out.push(s.into_owned());
-        }
-    }
-    out
-}
-
-pub(crate) fn build_unified_capabilities(
-    has_guides: bool,
-    worker_mode: bool,
-    shell_caps: Option<Value>,
-) -> Value {
+pub(crate) fn build_unified_capabilities(has_guides: bool, shell_caps: Option<Value>) -> Value {
     let mut caps = if has_guides {
         json!({
-            "tools": { "listChanged": worker_mode },
+            "tools": { "listChanged": false },
             "prompts": { "listChanged": false },
             "resources": { "subscribe": false, "listChanged": false },
         })
     } else {
-        json!({ "tools": { "listChanged": worker_mode } })
+        json!({ "tools": { "listChanged": false } })
     };
     if let Some(shell_map) = shell_caps.as_ref().and_then(Value::as_object)
         && let Some(obj) = caps.as_object_mut()
@@ -159,6 +139,9 @@ pub(crate) fn observe_host_exit(
 pub(crate) fn format_unknown_tool_error(name: &str) -> String {
     let bare = crate::registry::strip_tool_prefix(name);
     let normalized = bare.replace('-', "_");
+    if normalized == "job_write" {
+        return "MCP error -32602: Tool 'job_write' is retired; send one-shot stdin with job_start or exec instead.".to_owned();
+    }
     crate::registry::moved_tool_hint(&normalized, false)
         .unwrap_or_else(|| format!("MCP error -32602: Tool {name} not found"))
 }
@@ -232,67 +215,6 @@ pub(crate) fn resolve_ambiguous_roots_guard(
     Ok(Some(inferred))
 }
 
-pub(crate) fn validate_session_fallback(
-    roots: &[PathBuf],
-    plugin_root: Option<&Path>,
-) -> Result<(), &'static str> {
-    if roots.iter().any(|root| {
-        !root.is_absolute()
-            || !root.is_dir()
-            || agyrs_core::paths::detect_unsafe_fallback_cwd(root, plugin_root).is_some()
-    }) {
-        return Err("Cannot restore session fallback roots");
-    }
-    Ok(())
-}
-
-/// Validate the whole snapshot before registering any ownership. Alias paths can refer to
-/// the same workspace, so collect their candidates under the registry's canonical key.
-pub(crate) fn restore_checkpoint_sessions(
-    sessions: &agyrs_edits::WorkspaceSessions,
-    snapshot: CheckpointSessions,
-) -> Result<(), &'static str> {
-    if snapshot.is_empty() {
-        return Ok(());
-    }
-    let mut validated = CheckpointSessions::new();
-    for (root, ids) in snapshot {
-        if !root.is_absolute() || !root.is_dir() {
-            return Err("checkpoint_sessions requires existing absolute workspace directories");
-        }
-        if ids
-            .iter()
-            .any(|id| id.is_empty() || id.trim() != id || id.chars().any(char::is_control))
-        {
-            return Err("checkpoint_sessions contains an invalid session ID");
-        }
-        let root = agyrs_core::paths::canonicalize_best_effort(&root);
-        validated.entry(root).or_default().extend(ids);
-    }
-    for (root, ids) in &validated {
-        if ids.is_empty() {
-            sessions.mark_ambiguous(root);
-        }
-        for id in ids {
-            sessions.register_workspace_session(root, id);
-        }
-    }
-    if !checkpoint_sessions_cover(&sessions.snapshot(), &validated) {
-        return Err("Incomplete checkpoint_sessions restore");
-    }
-    Ok(())
-}
-
-/// A live binding supersedes an empty marker, but a missing root never does.
-pub(crate) fn checkpoint_sessions_cover(
-    actual: &CheckpointSessions,
-    expected: &CheckpointSessions,
-) -> bool {
-    expected
-        .iter()
-        .all(|(root, ids)| actual.get(root).is_some_and(|bound| ids.is_subset(bound)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,7 +237,6 @@ mod tests {
             ("affected_tests", "agyrs affected-tests", "affected_tests"),
             ("symbol_refs", "agyrs refs", "symbol_refs"),
             ("refs", "agyrs refs", "symbol_refs"),
-            ("repo_map", "agyrs repo-map", "repo_map"),
             ("pack_context", "agyrs pack", "pack_context"),
             ("pack", "agyrs pack", "pack_context"),
             ("lsp", "agyrs lsp status", "lsp_status"),
@@ -365,5 +286,10 @@ mod tests {
             fallback,
             "MCP error -32602: Tool totally_unknown_tool not found"
         );
+        let retired = format_unknown_tool_error("agyrs_agyrs_job_write");
+        assert!(retired.contains("job_write"));
+        assert!(retired.contains("retired"));
+        let repo_map = format_unknown_tool_error("repo_map");
+        assert!(repo_map.contains("repo_map") && repo_map.contains("retired"));
     }
 }

@@ -48,9 +48,5 @@ impl crate::TreeSitterAstAnalyzer {
     }
 
     /// Include this grammar selection in the parser ABI of shared AST indexes.
-    pub const GRAMMAR_PROFILE: &'static str = if cfg!(feature = "full") {
-        "full"
-    } else {
-        "slim"
-    };
+    pub const GRAMMAR_PROFILE: &'static str = "full";
 }

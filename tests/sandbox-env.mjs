@@ -26,6 +26,10 @@ export function buildIsolatedEnv(stateDir, overrides = {}, baseEnv = process.env
     AGYRS_CODEX_PATCH_RECEIPT: null,
     AGYRS_MAX_INLINE_BYTES: null,
     AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: null,
+    // Host sessions may inject these identifiers. Tests opt in explicitly when
+    // they are exercising registration or inherited-session behavior.
+    AGYRS_SESSION_ID: null,
+    CODEX_THREAD_ID: null,
     ...clearDirectIpc,
   }, overrides);
 }

@@ -212,7 +212,7 @@ for (const scope of ['subdirectory', 'sibling']) {
     const mock = writeMockServer(state, events)
     const roots = sibling ? [a, b] : [b]
     writer.setRequestHandler('roots/list', async () => ({ roots: roots.map(dir => ({ uri: pathToFileURL(dir).href })) }))
-    const isolated = { AGYRS_WORKSPACE_BROKER: '0', AGYRS_HOT_RELOAD: '0', AGYRS_LSP_DISABLE: '0', AGYRS_LSP_TS_BIN: mock }
+    const isolated = { AGYRS_WORKSPACE_BROKER: '0', AGYRS_LSP_DISABLE: '0', AGYRS_LSP_TS_BIN: mock }
     await writer.connect({ command: executable, args: ['mcp', '--ipc'], cwd, env: ipcEnv(state, 'codex', 'writer', isolated) })
     await peer.connect({
       command: executable, args: ['mcp', '--ipc', '--workspace', b], cwd: b,
@@ -250,11 +250,9 @@ for (const scope of ['subdirectory', 'sibling']) {
 }
 
 test('workspace broker shares one language server, invalidates writes and exits with its clients', options,
-  t => checkBroker(t, false))
-test('workspace broker outlives a hot-reload supervisor while another host stays connected', options,
-  t => checkBroker(t, true))
+  t => checkBroker(t))
 
-async function checkBroker(t, hotReload) {
+async function checkBroker(t) {
   const dir = mkdtempSync(join(tmpdir(), 'agyrs-broker-ws-'))
   const state = mkdtempSync(join(tmpdir(), 'agyrs-broker-state-'))
   const clients = []
@@ -281,14 +279,14 @@ async function checkBroker(t, hotReload) {
       args: ['mcp', '--workspace', dir, '--profile', 'code', '--ipc'],
       cwd: dir,
       env: ipcEnv(state, profile, profile + '-' + clients.length, {
-        AGYRS_WORKSPACE_BROKER: '1', AGYRS_HOT_RELOAD: '0',
+         AGYRS_WORKSPACE_BROKER: '1',
         AGYRS_LSP_TS_BIN: mock, AGYRS_LSP_DISABLE: '0', AGYRS_LSP_IDLE_TIMEOUT_SECS: '30', ...extra,
       }),
     })
     return client
   }
-  const first = hotReload ? await open('antigravity', { AGYRS_HOT_RELOAD: '1' }) : await open('codex')
-  const peerProfile = hotReload ? 'codex' : 'antigravity'
+  const first = await open('codex')
+  const peerProfile = 'antigravity'
   const peer = await open(peerProfile)
   const status = async client => text(await call(client, 'analyze', {
     cwd: dir, action: 'lsp_status', language: 'typescript',

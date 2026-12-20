@@ -1,7 +1,6 @@
 //! Validate all items before dispatch and merge shared settings with command overrides.
 
 use super::{BatchRequest, PreparedBatchItem};
-use crate::session::batch_dag::validate_dag_graph;
 use crate::session::service::{OneShotExecInput, validate_execute_request_with_cache};
 use crate::shared::limits::{
     FOREGROUND_MS, MAX_BATCH_COMMANDS, MAX_CONCURRENCY, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
@@ -9,7 +8,6 @@ use crate::shared::limits::{
 };
 use regex::Regex;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 const MAX_ITEM_NAME_UTF16: usize = 64;
 
@@ -48,8 +46,6 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
     if let Some(ref shared_opts) = req.options {
         shared_opts.validate_bounds_only()?;
     }
-    let dag = validate_dag_graph(&req.commands)?;
-
     let mut filter_cache: HashMap<(String, bool), Regex> = HashMap::new();
     let mut prepared = Vec::with_capacity(req.commands.len());
 
@@ -90,22 +86,10 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
         let validated = validate_execute_request_with_cache(&effective, &mut filter_cache)
             .map_err(|msg| format!("commands[{index}]: {msg}"))?;
         prepared.push(PreparedBatchItem {
-            id: item.id.clone(),
-            mutex: item
-                .mutex
-                .as_ref()
-                .map(|tag| Arc::from(tag.to_ascii_lowercase())),
             name: item.name.clone(),
             request: effective,
             reserve_output_bytes: item.reserve_output_bytes,
             filter: validated.filter,
-            after: dag.after[index].clone(),
-            after_any: dag.after_any[index].clone(),
-            inputs: dag.inputs[index].clone(),
-            input_refs: dag.input_refs[index],
-            capture_stdout: dag.inputs.iter().any(|sources| sources.contains(&index)),
-            finally: item.finally.unwrap_or(false),
-            raw_file: item.raw_file.unwrap_or(false),
         });
     }
 

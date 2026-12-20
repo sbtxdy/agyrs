@@ -3,7 +3,6 @@
     "agyrs": {
       "command": "__AGYRS_BIN__",
       "args": [
-        "--hot-reload",
         "--ipc"
       ],
       "env": {

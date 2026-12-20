@@ -256,7 +256,7 @@ async function replay([fix, category, query, expected, symbol], group) {
     mkdirSync(cwd)
     const env = buildIsolatedEnv(state, {
       AGYRS_HOST_PROFILE: host, AGYRS_MAX_INLINE_BYTES: String(wireLimit), AGYRS_LSP_DISABLE: '1',
-      AGYRS_HOT_RELOAD: '0', AGYRS_INDEX_DISK_CACHE: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(state, 'gitconfig'),
+      AGYRS_INDEX_DISK_CACHE: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(state, 'gitconfig'),
     }, baseEnv)
     if (group === 'current') Object.assign(result, commitSnapshot(fix, expected, cwd, env))
     else if (group === 'external') Object.assign(result, dependencySnapshot(expected, cwd, env))

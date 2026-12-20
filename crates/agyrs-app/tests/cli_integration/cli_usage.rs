@@ -267,8 +267,6 @@ fn unified_help_and_hook_post_tool_help_work_without_blocking() {
         "job_wait",
         "job_list",
         "job_kill",
-        "job_write",
-        "--hot-reload",
     ] {
         assert!(
             root_out.contains(token),
@@ -288,12 +286,10 @@ fn unified_help_and_hook_post_tool_help_work_without_blocking() {
         for token in [
             "Usage: agyrs mcp",
             "--profile <MODE>",
-            "--hot-reload",
             "batch_search",
             "checkpoint",
             "exec",
             "job_kill",
-            "job_write",
         ] {
             assert!(
                 mcp_out.contains(token),
@@ -456,8 +452,6 @@ fn fail_closed_bool_env_switches_and_yes_scrub_env() {
     let ws = TempDirGuard::new("bool-env-fail-closed");
     for (var, val) in [
         ("AGYRS_SHELL_SCRUB_ENV", "banana"),
-        ("AGYRS_SHELL_DIRECT_SPAWN", "banana"),
-        ("AGYRS_HOT_RELOAD", "banana"),
         ("AGYRS_SHELL_REQUIRE_CWD", "maybe"),
         ("AGYRS_ALLOW_OUTSIDE_CWD", "nah"),
     ] {
@@ -482,7 +476,6 @@ fn fail_closed_bool_env_switches_and_yes_scrub_env() {
         None,
         &[
             ("AGYRS_SHELL_SCRUB_ENV", "banana"),
-            ("AGYRS_HOT_RELOAD", "banana"),
             ("AGYRS_SESSION_IPC", "banana"),
         ],
         &[],
@@ -586,7 +579,6 @@ fn test_processes_isolate_state_dirs_and_clear_inherited_ipc() {
         "\n"
     );
     let mut child = cmd
-        .env("AGYRS_HOT_RELOAD", "0") // The spawned PID must own the IPC registration.
         .args(["mcp", "--ipc", "--workspace", &ws.path().to_string_lossy()])
         .current_dir(ws.path())
         .stdin(Stdio::piped())

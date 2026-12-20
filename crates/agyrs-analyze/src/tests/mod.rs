@@ -11,11 +11,10 @@ mod diff_impact_ext;
 mod diff_impact_fixes;
 mod diff_impact_new;
 mod diff_parse_props;
+mod grammar_profile;
 mod pack;
 mod patch_impact;
 mod refs;
-mod repo_map;
-mod slim;
 
 use agyrs_core::git::NON_INTERACTIVE_GIT_ENV;
 use std::path::{Path, PathBuf};

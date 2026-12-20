@@ -3,7 +3,6 @@ use crate::edit_backend::{lazy_windows_edit_services, windows_output_compactor};
 use crate::options::Options;
 use crate::registry::{Engine, Profile, Registry};
 use crate::session;
-use crate::supervisor;
 use agyrs_mcp::cli::{
     CliOutcome, is_cli_subcommand, mcp_help_text_for_tools, root_help_text_for_tools,
     run_apply_with_services, run_cli_subcommand, run_rename_symbol_with_services,
@@ -107,11 +106,6 @@ pub fn run(args: Vec<String>) -> ! {
     }
 
     win32::suppress_wer_dialogs();
-    if sub == "reload" {
-        let runtime = build_cli_runtime();
-        let outcome = runtime.block_on(supervisor::reload_cli::run_reload_cli(&options.args));
-        emit_cli_outcome_sync(outcome);
-    }
     if sub == "mcp" {
         if options
             .args
@@ -131,30 +125,16 @@ pub fn run(args: Vec<String>) -> ! {
         options
             .configure_workspace()
             .unwrap_or_else(|err| usage(err));
-        if !options.hot_reload_worker {
-            cleanup_stale_old_binaries();
-        }
-        // Workers own a nested job so replacing one also releases its descendants.
+        // The MCP process owns the host job so its descendants are released on exit.
         // Code-only servers may never construct a shell execution service.
         agyrs_shell::session::ensure_server_job_attached();
         let runtime = build_mcp_runtime();
-        let result = if options.hot_reload && !options.hot_reload_worker {
-            let target_exe = std::env::current_exe().unwrap_or_else(|err| {
-                emit_cli_outcome_sync(CliOutcome::tool_err(format!(
-                    "Cannot resolve current executable path: {err}"
-                )))
-            });
-            let worker_args = build_worker_args(&options);
-            runtime.block_on(supervisor::run_supervisor(target_exe, worker_args))
-        } else {
-            runtime.block_on(session::serve(
-                registry,
-                options.workspace,
-                options.read_only_dirs,
-                options.ipc,
-                options.hot_reload_worker,
-            ))
-        };
+        let result = runtime.block_on(session::serve(
+            registry,
+            options.workspace,
+            options.read_only_dirs,
+            options.ipc,
+        ));
         if let Err(err) = result {
             emit_cli_outcome_sync(CliOutcome::tool_err(format!("MCP transport: {err}")));
         }
@@ -265,47 +245,6 @@ pub fn run(args: Vec<String>) -> ! {
     emit_cli_outcome_sync(result)
 }
 
-fn build_worker_args(options: &Options) -> Vec<String> {
-    let mut args = vec!["mcp".to_string(), "--hot-reload-worker".to_string()];
-    let profile = match options.profile {
-        Profile::All => "all",
-        Profile::Code => "code",
-        Profile::CodeVerify => "code+verify",
-        Profile::Shell => "shell",
-    };
-    args.extend(["--profile".to_string(), profile.to_string()]);
-    if let Some(ref tools) = options.tools {
-        args.extend(["--tools".to_string(), tools.clone()]);
-    }
-    if let Some(ref eager) = options.eager {
-        args.extend(["--eager-tools".to_string(), eager.clone()]);
-    }
-    if options.read_only {
-        args.push("--read-only".to_string());
-    }
-    if options.ipc {
-        args.push("--ipc".to_string());
-    }
-    if options.explicit_workspace
-        && let Some(ref ws) = options.workspace
-    {
-        args.extend(["--workspace".to_string(), ws.to_string_lossy().into_owned()]);
-    }
-    for dir in &options.read_only_dirs {
-        args.extend([
-            "--read-only-dir".to_string(),
-            dir.to_string_lossy().into_owned(),
-        ]);
-    }
-    for dir in &options.writable_dirs {
-        args.extend([
-            "--writable-dir".to_string(),
-            dir.to_string_lossy().into_owned(),
-        ]);
-    }
-    args
-}
-
 fn shell_cli(sub: String, mut args: Vec<String>) -> ! {
     args.insert(0, sub);
     let runtime = build_cli_runtime();
@@ -317,54 +256,4 @@ fn shell_cli(sub: String, mut args: Vec<String>) -> ! {
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();
     std::process::exit(exit_code);
-}
-
-/// Best-effort cleanup of unlocked `agyrs.exe.old.*` hot-swap leftovers alongside `current_exe`.
-fn cleanup_stale_old_binaries() {
-    let Ok(exe) = std::env::current_exe() else {
-        return;
-    };
-    let is_agyrs_exe = exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case("agyrs.exe"));
-    if !is_agyrs_exe {
-        return;
-    }
-    if let Some(bin_dir) = exe.parent() {
-        crate::supervisor::worker::cleanup_stale_old_binaries_in_dir(bin_dir);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::supervisor::worker::cleanup_stale_old_binaries_in_dir;
-
-    #[test]
-    fn startup_cleanup_removes_only_unlocked_old_agyrs_binaries() {
-        let dir = std::env::temp_dir().join(format!(
-            "agyrs-old-cleanup-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let old_code = dir.join("agyrs.exe.old.20261203111219063-8172");
-        let keep_exe = dir.join("agyrs.exe");
-        let keep_other = dir.join("notes.old.txt");
-        std::fs::write(&old_code, b"old1").unwrap();
-        std::fs::write(&keep_exe, b"live").unwrap();
-        std::fs::write(&keep_other, b"keep").unwrap();
-
-        cleanup_stale_old_binaries_in_dir(&dir);
-
-        assert!(
-            !old_code.exists(),
-            "unlocked agyrs.exe.old.* must be removed"
-        );
-        assert!(keep_exe.exists(), "live agyrs.exe must remain untouched");
-        assert!(keep_other.exists(), "unrelated files must remain untouched");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

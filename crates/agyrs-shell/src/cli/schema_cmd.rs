@@ -26,7 +26,8 @@ pub(crate) fn resolve_schema_tool_name(raw: &str) -> Option<&'static str> {
         "job_wait" | "job-wait" => Some("job_wait"),
         "job_list" | "job-list" => Some("job_list"),
         "job_kill" | "job-kill" => Some("job_kill"),
-        "job_write" | "job-write" => Some("job_write"),
+        // `job_write` was retired in v6. Keep it out of the schema catalog so
+        // strict clients cannot discover an interactive stdin contract.
         _ => None,
     }
 }
@@ -76,7 +77,7 @@ mod tests {
         assert!(!compact.contains('\n'));
         let parsed: Value = serde_json::from_str(&compact).unwrap();
         let tools = parsed["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 7);
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(names, TOOL_NAMES);
 
@@ -96,7 +97,6 @@ mod tests {
             ("job-wait", "job_wait"),
             ("job-list", "job_list"),
             ("job-kill", "job_kill"),
-            ("job-write", "job_write"),
         ];
 
         for (alias, canonical) in alias_pairs {

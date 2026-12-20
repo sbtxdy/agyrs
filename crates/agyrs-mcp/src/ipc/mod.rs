@@ -60,32 +60,12 @@ pub const ENV_IPC_ENDPOINT: &str = "AGYRS_IPC_ENDPOINT";
 pub const ENV_IPC_TOKEN: &str = "AGYRS_IPC_TOKEN";
 pub const ENV_IPC_DIR: &str = "AGYRS_IPC_DIR";
 
-pub const IPC_FORWARDABLE_TOOLS: &[&str] = &[
-    "batch_search",
-    "apply_edits",
-    "quick_outline",
-    "analyze",
-    "diff_impact",
-    "dep_graph",
-    "affected_tests",
-    "symbol_refs",
-    "repo_map",
-    "pack_context",
-    "read_slices",
-    "checkpoint",
-    "changes",
-    "verify_delta",
-    "rename_symbol",
-    "inspect",
-    "trace",
-    "code_actions",
-    "diagnostics",
-    "semantic_refs",
-    "lsp_status",
-];
-
 pub fn is_forwardable_tool(name: &str) -> bool {
-    IPC_FORWARDABLE_TOOLS.contains(&name)
+    ipc_forwardable_tools().contains(&name)
+}
+
+pub fn ipc_forwardable_tools() -> &'static [&'static str] {
+    crate::tool_metadata::ipc_forwardable_tools()
 }
 
 fn ipc_disabled_from_result(res: Result<Option<bool>, String>) -> bool {

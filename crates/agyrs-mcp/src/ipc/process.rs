@@ -1,4 +1,4 @@
-//! Shared process identity checks for CLI routing, hooks and supervisor discovery.
+//! Shared process identity checks for CLI routing and hooks.
 use agyrs_win32::win32::{is_owned_pid_alive, is_same_process_alive, process_start_ms};
 
 /// Prefer the exact Windows creation time. Older records have only the publisher's

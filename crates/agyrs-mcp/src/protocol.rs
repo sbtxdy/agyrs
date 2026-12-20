@@ -3,6 +3,7 @@
 pub use crate::roots::sibling_workspace_roots;
 use crate::roots::{MAX_ACTIVE_ROOTS, add_active_root, extract_candidate_roots_for_tool};
 pub use crate::schema::{ToolListCache, apply_tool_metadata};
+use crate::tool_metadata::file_write_tools;
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{parse_maybe_json_array, parse_strict_optional_bool};
 use agyrs_core::budget::clamp_tool_output_to_wire_bytes;
@@ -34,13 +35,8 @@ use tokio_util::sync::CancellationToken;
 pub const SERVER_NAME: &str = "agyrs";
 pub const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Single source of truth for direct file-mutating MCP tools governed by timeout grace,
-/// `[effects: none]` rejection wrapping, and IPC `can_apply` / non-idempotent write gates.
-/// Kept in strict lockstep with `TOOL_SPECS` (`!read_only && name != "checkpoint"`).
-pub(crate) const FILE_WRITE_TOOLS: &[&str] = &["apply_edits", "rename_symbol", "code_actions"];
-
 pub fn is_file_write_tool(name: &str) -> bool {
-    FILE_WRITE_TOOLS.contains(&name)
+    file_write_tools().contains(&name)
 }
 
 pub(crate) fn is_session_tool(name: &str) -> bool {
@@ -358,7 +354,7 @@ impl CodeTools {
         self.active_roots_tx.send_replace(snapshot);
     }
 
-    /// Seeds active workspace roots (e.g. restored across a hot-reload worker swap),
+    /// Seeds active workspace roots for an already-established session,
     /// validating existing directories, deduplicating case-insensitively on Windows,
     /// updating the `active_roots` watch channel, and immediately triggering `ipc_roots_sync`.
     pub fn seed_active_roots(&self, roots: &[PathBuf]) {

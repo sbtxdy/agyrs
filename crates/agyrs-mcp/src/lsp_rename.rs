@@ -7,17 +7,14 @@ use crate::lsp_tools::{
     trim_opt_str, within_lsp_budget,
 };
 use crate::protocol::ToolCallOverrides;
-use agyrs_core::args::parse_maybe_json_array;
 use agyrs_core::limits::{
     DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_MS, MAX_VERIFY_TIMEOUT_MS,
     MIN_VERIFY_MAX_CHARS, MIN_VERIFY_TIMEOUT_MS, compute_max_verify_chars_upper,
 };
-use agyrs_core::paths::{
-    canonicalize_best_effort, normalize_abs_target, rel_posix_under, resolve_checked_path,
-};
+use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_edits::{
-    ApplyEditsRequest, FileEditInput, SyntaxCheckMode, VerifyShell, VerifySpec,
+    ApplyEditsRequest, FileEditInput, MutationSet, SyntaxCheckMode, VerifyShell, VerifySpec,
     check_execution_permission, check_verify_handoff, without_edits,
 };
 use agyrs_lsp::{LspManager, LspWorkspaceFileOp};
@@ -298,24 +295,6 @@ fn format_lsp_path_for_edit(cwd: &Path, target: &Path) -> String {
     target.to_string_lossy().into_owned()
 }
 
-pub(crate) fn output_mutated_disk(out: &ToolOutput) -> bool {
-    out.structured_content
-        .as_ref()
-        .and_then(|v| v.get("effects"))
-        .and_then(Value::as_str)
-        .is_some_and(|e| matches!(e, "applied" | "partial" | "unknown"))
-}
-
-fn resolve_changed_value_path(val: Option<&Value>, cwd: &Path) -> Option<PathBuf> {
-    if let Some(p) = normalize_abs_target(val) {
-        Some(p)
-    } else if let Some(raw) = val.and_then(Value::as_str) {
-        resolve_checked_path(raw, cwd).ok()
-    } else {
-        None
-    }
-}
-
 pub(crate) fn collect_plan_changed_paths(ops: &[LspWorkspaceFileOp]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for op in ops {
@@ -480,34 +459,20 @@ async fn run_rename_symbol_inner(
         ));
     }
 
-    let changed_paths = collect_plan_changed_paths(&plan.ops);
-    let created = plan
-        .ops
-        .iter()
-        .filter_map(|op| match op {
-            LspWorkspaceFileOp::Create {
-                path,
-                overwrite: false,
-                ..
-            } => Some(path.clone()),
-            LspWorkspaceFileOp::Rename {
-                rename_to,
-                overwrite: false,
-                ..
-            } => Some(rename_to.clone()),
-            _ => None,
-        })
-        .collect();
     let dry_run = parsed.dry_run;
     let req = parsed.into_request(ops_to_edit_inputs(cwd, plan.ops));
 
-    let mut out = edits
-        .apply_request_with_cancel(req, cwd, cfg, analyzer, &call)
+    let (mut out, mutation) = edits
+        .apply_request_with_cancel_and_mutation(req, cwd, cfg, analyzer, &call)
         .await;
-    if !dry_run && output_mutated_disk(&out) {
-        notify_after_write(&changed_paths, created, cwd, call).await;
+    let mut notification_paths = mutation.changed_paths.clone();
+    notification_paths.extend(mutation.possible_dirty_paths.iter().cloned());
+    notification_paths.sort();
+    notification_paths.dedup();
+    if !dry_run && !notification_paths.is_empty() {
+        notify_after_mutation(&mutation, cwd, call.clone()).await;
         if notify_external {
-            crate::ipc::client::notify_external_writes(cwd, &changed_paths).await;
+            crate::ipc::client::notify_external_writes(cwd, &notification_paths).await;
         }
     }
     let prefix = format!(
@@ -586,51 +551,40 @@ pub(crate) async fn notify_after_write(
 }
 
 pub(crate) async fn notify_after_apply(
+    mutation: &MutationSet,
     cwd: &Path,
-    args: &Value,
-    out: &ToolOutput,
     call: ToolCallOverrides,
 ) {
-    if args.get("dry_run").and_then(Value::as_bool) == Some(true) || !output_mutated_disk(out) {
+    if mutation.changed_paths.is_empty() && mutation.possible_dirty_paths.is_empty() {
         return;
     }
-    let Ok(items) = parse_maybe_json_array(args.get("edits")) else {
-        return;
-    };
-    let applied = out
-        .structured_content
-        .as_ref()
-        .and_then(|data| data["applied_edit_indices"].as_array());
-    let mut changed = Vec::new();
-    let mut created = Vec::new();
-    for (index, entry) in items.iter().enumerate() {
-        if applied.is_some_and(|indices| !indices.iter().any(|i| i == index)) {
-            continue;
-        }
-        let Some(obj) = entry.as_object() else {
-            continue;
-        };
-        for key in ["path", "rename_to"] {
-            if let Some(p) = resolve_changed_value_path(obj.get(key), cwd) {
-                if !out.is_error
-                    && args["best_effort"] != true
-                    && obj.get("overwrite").and_then(Value::as_bool) != Some(true)
-                    && (key == "rename_to" || obj.get("create").is_some_and(Value::is_string))
-                {
-                    created.push(p.clone());
-                }
-                changed.push(p);
-            }
-        }
-    }
-    notify_after_write(&changed, created, cwd, call).await;
+    notify_after_mutation(mutation, cwd, call).await;
 }
 
-pub(crate) async fn notify_after_checkpoint(
-    out: &mut ToolOutput,
+/// Forward a typed transaction result to local LSP, broker, and peer caches.
+/// `possible_dirty_paths` is included so cancellation or incomplete rollback
+/// conservatively invalidates every path that may have reached disk.
+pub(crate) async fn notify_after_mutation(
+    mutation: &MutationSet,
     cwd: &Path,
     call: ToolCallOverrides,
 ) {
+    let mut paths = mutation.changed_paths.clone();
+    paths.extend(mutation.possible_dirty_paths.iter().cloned());
+    paths.sort();
+    paths.dedup();
+    if paths.is_empty() {
+        return;
+    }
+    let mut created = mutation.created_paths.clone();
+    created.sort();
+    created.dedup();
+    notify_after_write(&paths, created, cwd, call).await;
+}
+
+/// Remove checkpoint-only path details from the protocol receipt. Invalidation
+/// is driven by the typed `MutationSet` passed to `notify_after_mutation`.
+pub(crate) fn strip_internal_mutation_paths(out: &mut ToolOutput) {
     let Some(data) = out
         .structured_content
         .as_mut()
@@ -638,20 +592,10 @@ pub(crate) async fn notify_after_checkpoint(
     else {
         return;
     };
-    // Keep the full internal path list available through text truncation, then remove it
-    // from the wire response. Lock diagnostics remain available to the caller.
-    let Some(Value::Array(paths)) = data.remove("changed_paths") else {
-        return;
-    };
+    data.remove("changed_paths");
     if data.is_empty() {
         out.structured_content = None;
     }
-    let paths: Vec<PathBuf> = paths
-        .iter()
-        .filter_map(Value::as_str)
-        .map(PathBuf::from)
-        .collect();
-    notify_after_write(&paths, Vec::new(), cwd, call).await;
 }
 
 #[cfg(test)]

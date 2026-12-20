@@ -9,7 +9,7 @@ use crate::exec::DirectGit;
 use crate::session::outcomes::ExecOutcome;
 use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::CWD_PROBE_TIMEOUT_MS;
-use crate::shared::settings::{DEFAULT_PATHEXT, is_direct_spawn_enabled};
+use crate::shared::settings::DEFAULT_PATHEXT;
 use crate::shared::win_path::{has_drive_root_prefix, is_batch_path};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -115,12 +115,6 @@ pub(super) async fn resolve_native_stage(
     let program = &ctx.req.command;
     policy::check_native_policy(program, args, cwd, read_only_dirs)
         .map_err(|reason| ctx.reject_host_approval_required(&reason))?;
-    if !is_direct_spawn_enabled() {
-        return Err(reject(
-            ErrorCode::ExecFailed,
-            "Direct spawn is disabled; use command instead.",
-        ));
-    }
     let path = Path::new(program);
     if program.trim() != program
         || program.contains(['"', '\r', '\n'])

@@ -1,0 +1,38 @@
+//! Low-level tool policy metadata shared by protocol and registration layers.
+//!
+//! This module deliberately has no dependency on `protocol` or the dispatch table. Keeping
+//! policy facts here prevents the protocol adapter from importing `tools.rs`, whose handlers
+//! depend on the protocol types, and therefore avoids an intra-crate module cycle.
+
+const FILE_WRITE_TOOL_NAMES: &[&str] = &["apply_edits", "rename_symbol", "code_actions"];
+
+const IPC_FORWARDABLE_TOOL_NAMES: &[&str] = &[
+    "batch_search",
+    "apply_edits",
+    "quick_outline",
+    "analyze",
+    "diff_impact",
+    "dep_graph",
+    "affected_tests",
+    "symbol_refs",
+    "pack_context",
+    "read_slices",
+    "checkpoint",
+    "changes",
+    "verify_delta",
+    "rename_symbol",
+    "inspect",
+    "trace",
+    "code_actions",
+    "diagnostics",
+    "semantic_refs",
+    "lsp_status",
+];
+
+pub(crate) fn file_write_tools() -> &'static [&'static str] {
+    FILE_WRITE_TOOL_NAMES
+}
+
+pub(crate) fn ipc_forwardable_tools() -> &'static [&'static str] {
+    IPC_FORWARDABLE_TOOL_NAMES
+}

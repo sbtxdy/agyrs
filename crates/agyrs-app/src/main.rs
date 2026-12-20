@@ -10,7 +10,6 @@ mod options;
 mod registry;
 mod session;
 mod session_helpers;
-mod supervisor;
 mod windows;
 
 fn main() {

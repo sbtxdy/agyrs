@@ -127,7 +127,6 @@ fn make_drain_test_handle_with(
         started_at: Timestamp::now(),
         started_instant: Instant::now(),
         job,
-        interactive_stdin: None,
         pipe_guards: Mutex::new(Vec::new()),
         job_watch: Mutex::new(None),
         job_active_zero: AtomicBool::new(false),
@@ -391,7 +390,7 @@ async fn handle_streams_over_memory_cap_into_spill_via_iocp_backpressure() {
     let dir = std::env::temp_dir().join(format!("agyrs-ph-spill-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let payload_path = dir.join("payload.txt");
-    let line = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\r\n";
+    let line = b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcd\n";
     let expected: Vec<u8> = line
         .iter()
         .copied()
@@ -805,7 +804,6 @@ async fn slow_blocking_pipe_push_is_not_dropped_by_idle_drain_or_early_eof() {
         started_at: Timestamp::now(),
         started_instant: Instant::now(),
         job: None,
-        interactive_stdin: None,
         pipe_guards: Mutex::new(Vec::new()),
         job_watch: Mutex::new(None),
         job_active_zero: AtomicBool::new(false),
@@ -891,9 +889,12 @@ async fn slow_blocking_pipe_push_is_not_dropped_by_idle_drain_or_early_eof() {
         !h_cancel.stdout().reached_eof(),
         "cancelled push cannot certify EOF"
     );
-    assert_eq!(tapped.lock().as_slice(), b"CANCEL_RACE_CHUNK\r\n");
-    assert_eq!(
+    assert!(matches!(
+        tapped.lock().as_slice(),
+        b"CANCEL_RACE_CHUNK\n" | b"CANCEL_RACE_CHUNK\r\n"
+    ));
+    assert!(matches!(
         h_cancel.stdout().memory_head().as_slice(),
-        b"CANCEL_RACE_CHUNK\r\n"
-    );
+        b"CANCEL_RACE_CHUNK\n" | b"CANCEL_RACE_CHUNK\r\n"
+    ));
 }

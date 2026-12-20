@@ -197,7 +197,7 @@ impl Workspace {
                 lookup,
                 budget,
             } => {
-                // A full client must never mistake a slim broker's missing grammar
+                // A client must never mistake an incompatible broker grammar
                 // for a definitive empty result. A null reply selects local analysis.
                 if TreeSitterAstAnalyzer.snapshot_abi() != Some(parser_abi.as_str()) {
                     return None;

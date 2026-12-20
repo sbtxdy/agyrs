@@ -24,7 +24,7 @@ description: Explore code with agyrs batch_search, quick_outline, read_slices, i
 - Check `scan_complete`, `results_omitted`, `reasons` and truncation notices. `complete` covers the report or spill read.
 - `affected_tests` takes `paths`. `history_impact:true` adds Git co-changes. After edits use `diff_impact` with `with_tests:true`. Zero tests give no coverage.
 - Read-only `patch_impact` takes `patch` (`*** Begin Patch` … `*** End Patch`) and optional `with_tests:true`. Check revisions and coverage.
-- `dep_graph` maps imports, `repo_map` ranks files, `symbol_refs` finds static refs. Check `pack_context` tags `[full]`, `[skeleton]`, `[omitted]`.
+- `task_context` maps the task, `dep_graph` maps imports, `quick_outline` previews structure and `symbol_refs` finds static refs. Check `pack_context` tags `[full]`, `[skeleton]`, `[omitted]`.
 - `lsp_status` skips startup. `semantic_refs` and `diagnostics` use LSP with labeled AST fallback. Diagnostics default to 20 dirty files. See `allowed` or `agyrs analyze <action> --help`.
 - `semantic_refs` uses `path` for position and `paths` for scope. A lone `paths` file (`agyrs analyze semantic_refs --path`) with a definition or `line` expands to the workspace. A caller with just `symbol` stays scoped. Scope CLI results via `agyrs semantic-refs --scope`.
 

@@ -13,11 +13,6 @@ categories.workspace = true
 [lints]
 workspace = true
 
-[features]
-default = ["full"]
-full = ["agyrs-analyze/full", "agyrs-edits/full", "agyrs-outline/full", "agyrs-search/full"]
-slim = ["agyrs-analyze/slim", "agyrs-edits/slim", "agyrs-outline/slim", "agyrs-search/slim"]
-
 [dependencies]
 agyrs-analyze.workspace = true
 agyrs-build-info.workspace = true

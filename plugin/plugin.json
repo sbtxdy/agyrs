@@ -2,7 +2,7 @@
   "name": "agyrs",
   "displayName": "agyrs",
   "version": "5.0.0",
-  "description": "Windows-native Rust dual-engine (MCP + CLI) coding accelerator for Antigravity: 15 default MCP tools (5 eager: batch_search with AST patterns, fuzzy paths and symbols, quick_outline, read_slices, apply_edits, exec; 10 lazy: analyze, inspect, code_actions, trace, verify_delta, checkpoint, changes, rename_symbol, exec_batch, log_read), lazy multi-language LSP CLI, 4 lifecycle hooks, 2 consolidated skills, and --hot-reload supervision.",
+  "description": "Windows-native Rust dual-engine (MCP + CLI) coding accelerator for Antigravity: 15 default MCP tools (5 eager: batch_search with AST patterns, fuzzy paths and symbols, quick_outline, read_slices, apply_edits, exec; 10 lazy: analyze, inspect, code_actions, trace, verify_delta, checkpoint, changes, rename_symbol, exec_batch, log_read), lazy multi-language LSP CLI, 4 lifecycle hooks, and 2 consolidated skills.",
   "logo": "assets/logo.svg",
   "author": {
     "name": "sbtxdy",

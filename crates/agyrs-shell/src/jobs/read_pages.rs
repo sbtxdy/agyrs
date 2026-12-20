@@ -9,7 +9,9 @@ use crate::output::{
     LineSelectParams, OutputChannel, ReadHintArgs, ReadHintHandle, TailSelectionSnapshot,
     select_log_lines_from, select_log_lines_with_snapshot,
 };
-use crate::shared::present::{FIT_SEARCH_TOLERANCE, binary_search_budget, compact_wire_len};
+use crate::shared::present::{
+    FIT_SEARCH_TOLERANCE, ShellWireBudget, binary_search_budget, compact_wire_len,
+};
 use crate::shared::settings::configured_preview_bytes;
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -243,6 +245,7 @@ struct SnapshotFitCtx<'a> {
     effective_page: usize,
     screen_budget: usize,
     forward_filter: bool,
+    wire_budget: Option<ShellWireBudget>,
 }
 
 fn is_forward_default_filter(req: &ReadJobRequest, diagnostic_tail: bool) -> bool {
@@ -329,6 +332,7 @@ pub(super) fn attach_job_read_hint(
     prepared: &PreparedRead,
     body: &mut ReadBody,
     compact_screen_budget: Option<usize>,
+    wire_budget: Option<ShellWireBudget>,
 ) {
     let clipped = &body.resume;
     let result = &mut body.payload;
@@ -410,7 +414,9 @@ pub(super) fn attach_job_read_hint(
         );
     }
 
-    let Some(screen_budget) = compact_screen_budget else {
+    let Some(screen_budget) =
+        compact_screen_budget.or_else(|| wire_budget.map(|w| w.max_wire_bytes))
+    else {
         return;
     };
 
@@ -420,7 +426,7 @@ pub(super) fn attach_job_read_hint(
     let forward_filter = is_forward_default_filter(req, diagnostic_tail);
 
     let actual_len = compact_wire_len(result, !paging);
-    if actual_len <= screen_budget {
+    if actual_len <= screen_budget && wire_budget.is_none_or(|wire| wire.fits(result, false)) {
         return;
     }
 
@@ -532,6 +538,7 @@ pub(super) fn attach_job_read_hint(
             effective_page,
             screen_budget,
             forward_filter,
+            wire_budget,
         };
         fit_default_snapshot_in_place(&fit_ctx, result, &mut body.resume);
     }
@@ -664,7 +671,11 @@ fn fit_default_snapshot_in_place(
     let omit_redundant = !use_strict;
     let try_tail = |tail_bytes: usize| {
         let val = render_snapshot_value(ctx, tail_bytes);
-        (compact_wire_len(&val.payload, omit_redundant) <= ctx.screen_budget).then_some(val)
+        (compact_wire_len(&val.payload, omit_redundant) <= ctx.screen_budget
+            && ctx
+                .wire_budget
+                .is_none_or(|wire| wire.fits(&val.payload, false)))
+        .then_some(val)
     };
 
     let probe = (hi.saturating_sub(lo) > FIT_SEARCH_TOLERANCE)

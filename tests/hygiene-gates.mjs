@@ -56,7 +56,7 @@ test("spawn hygiene requires recovery or a reviewed lifetime for each background
   ].join("\n");
   const entries = extractProdEntries(raw);
   assert.deepEqual(findUnreviewedSpawnLoops("other.rs", entries), [3, 4]);
-  assert.deepEqual(findUnreviewedSpawnLoops("crates/agyrs-app/src/supervisor/mod.rs", entries), [4]);
+  assert.deepEqual(findUnreviewedSpawnLoops("crates/agyrs-app/src/session.rs", entries), [3, 4]);
 });
 test("the hygiene CLI runs through a directory junction", t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-hygiene-link-"));
@@ -285,7 +285,7 @@ test("plugin sync checks Rust summaries, isolates host settings and restores its
       $beforeSha = $env:AGYRS_BUILD_GIT_SHA
       $beforeDirty = $env:AGYRS_BUILD_GIT_DIRTY
       try {
-        & ./scripts/sync-plugin.ps1 -HostTarget Antigravity -PluginDir ./out -SkipChecks:$SkipChecks -NoReload
+        & ./scripts/sync-plugin.ps1 -HostTarget Antigravity -PluginDir ./out -SkipChecks:$SkipChecks
         throw 'unexpected installation'
       } catch {
         $expectedError = if ($reject) { "*$reject*" } elseif ($failAt) { "Step failed (17): cargo $failAt*" } else { 'Expected release binary not found:*' }
@@ -318,7 +318,7 @@ test("plugin sync checks Rust summaries, isolates host settings and restores its
       $global:LASTEXITCODE = 23
     }
     try {
-      & ./scripts/sync-plugin.ps1 -HostTarget Antigravity -PluginDir ./out -BinaryPath $env:AGYRS_BIN -NoReload
+      & ./scripts/sync-plugin.ps1 -HostTarget Antigravity -PluginDir ./out -BinaryPath $env:AGYRS_BIN
       throw 'expected hygiene failure'
     } catch {
       if ($_.Exception.Message -notlike 'Step failed (23): Repository hygiene*') { throw }
@@ -332,7 +332,7 @@ test("plugin sync checks Rust summaries, isolates host settings and restores its
   assert.match(run.stdout, /SKIPPED: .*3 ignored/);
 });
 
-test("plugin sync isolates Antigravity discovery and counts only confirmed reload replies", { skip: process.platform !== "win32" }, t => {
+test("plugin sync isolates Antigravity discovery and retires supervisor settings", { skip: process.platform !== "win32" }, t => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-sync-routing-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const env = buildIsolatedEnv(dir, {
@@ -342,7 +342,7 @@ test("plugin sync isolates Antigravity discovery and counts only confirmed reloa
   const run = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", String.raw`
     $ErrorActionPreference = 'Stop'
     $target = Join-Path $env:LOCALAPPDATA '中文 plugin'
-    . ./scripts/sync-plugin.ps1 -HostTarget Antigravity -PluginDir $target -BinaryPath $env:AGYRS_BIN -SkipChecks -NoReload -DryRun
+    . ./scripts/sync-plugin.ps1 -HostTarget Antigravity -PluginDir $target -BinaryPath $env:AGYRS_BIN -SkipChecks -DryRun
     . ./scripts/sync-codex.ps1
     $candidate = Read-CodexCandidate $env:AGYRS_BIN
     $codexArgs = ($candidate.Mcp | ConvertFrom-Json).mcpServers.agyrs.args
@@ -396,43 +396,14 @@ test("plugin sync isolates Antigravity discovery and counts only confirmed reloa
     $custom = Invoke-PluginEngine $env:AGYRS_TEST_NODE $probe 'antigravity' $configured
     if ($custom.Stdout -cne '["generic","中文 ipc","private",null,null,null,null,null]') { throw 'lost explicit config' }
     if ($env:AGYRS_HOST_PROFILE -cne 'codex' -or $env:AGYRS_IPC_TOKEN -cne 'fixture') { throw 'leaked environment' }
-    function Invoke-PluginEngine($Image, $Arguments, $HostProfile, $ServerEnv) {
-        if ($Arguments[0] -ne 'reload' -or $Arguments[2] -ne $target -or $HostProfile -ne 'antigravity' -or
-            $ServerEnv -ne $configured -or $Arguments -notcontains '--json') { throw 'wrong target' }
-        if ($preview -ne ($Arguments -contains '--status') -or $preview -eq ($Arguments -contains '--expected-sha256')) {
-            throw 'incorrect status/reload arguments'
-        }
-        [pscustomobject]@{ ExitCode=$code; Stdout=$json }
-    }
-    $NoReload = $false
-    $preview = $true
-    $code = 0
-    $json = '{"matched":1,"results":[{"ok":true,"reload_pending":true}]}'
-    Invoke-PluginReload 'stub' $configured -StatusOnly
-    $preview = $false
-    $code = 1
-    $json = '{"matched":4,"results":[{"ok":true,"status":"reloaded"},{"ok":true,"status":"unchanged"},{"ok":true,"status":"deferred"},{"ok":false,"status":"failed"}]}'
-    Invoke-PluginReload 'stub' $configured -ExpectedSha 'fixture'
-    $json = 'bad json'
-    Invoke-PluginReload 'stub' $configured -ExpectedSha 'fixture'
-    function Invoke-PluginEngine($Image, $Arguments, $HostProfile, $ServerEnv) {
-        if ($HostProfile -cne 'codex' -or $ServerEnv.AGYRS_IPC_DIR -ne 'custom ipc' -or
-            ($Arguments -join ' ') -cne 'reload --codex-version managed --json --expected-sha256 verified') {
-            throw 'wrong target'
-        }
-        [pscustomobject]@{ ExitCode=0; Stdout='{"matched":1,"results":[{"ok":true,"status":"reloaded"}]}' }
-    }
-    Invoke-PluginReload 'stub' ([pscustomobject]@{AGYRS_IPC_DIR='custom ipc'}) -ExpectedSha verified -CodexVersion managed
+    $syncSource = [IO.File]::ReadAllText((Join-Path (Get-Location) 'scripts/sync-plugin.ps1'))
+    if ($syncSource -match 'Invoke-PluginReload|NoReload') { throw 'supervisor sync hooks remain' }
+    if ($codexArgs -contains '--hot-reload' -or $codexArgs -contains '--hot-reload-worker') { throw 'retired Codex reload arg remains' }
+    if (($candidate.Mcp | ConvertFrom-Json).mcpServers.agyrs.env_vars -contains 'AGYRS_HOT_RELOAD') { throw 'retired Codex reload env remains' }
     if (Test-Path -LiteralPath $target) { throw 'dry run created a plugin' }
   `], { cwd: REPO_ROOT, encoding: "utf8", env, timeout: 15_000 });
   assert.equal(run.status, 0, run.stderr);
-  assert.match(run.stdout, /Reload status only: pending 1, failed 0/);
-  assert.match(run.stdout, /active sessions: at least 3 \(matched 4/);
-  assert.match(run.stdout, /switched 1, unchanged 1, deferred 1, failed 1/);
-  assert.match(run.stdout, /Codex reload: switched 1, unchanged 0, deferred 0, failed 0/);
-  assert.match(run.stdout, /Hot-reload reported failures/);
-  assert.match(run.stdout, /reload state unknown/);
-  assert.doesNotMatch(run.stdout, /completed cleanly|wrong target|incorrect status/);
+  assert.doesNotMatch(run.stdout, /active sessions:|Codex reload:/i);
 });
 
 test("Inspect-StepSummary enforces RequirePattern when present", t => {
@@ -452,43 +423,6 @@ test("Inspect-StepSummary enforces RequirePattern when present", t => {
   fs.writeFileSync(log, "PASS: all 12 self-contained black-box scenarios succeeded in 1.2s\n", "utf8");
   const okRun = spawnSync("pwsh", ["-NoProfile", "-Command", script], { encoding: "utf8" });
   assert.equal(okRun.status, 0, okRun.stdout + okRun.stderr);
-});
-
-test("Windows child processes see isolated IPC and state settings regardless of inherited casing", {
-  skip: process.platform !== "win32",
-}, t => {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agyrs-child-env-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const host = {
-    SystemRoot: process.env.SystemRoot, Agyrs_Ipc_Endpoint: "host", agyrs_ipc_token: "host",
-    LocalAppData: "host", Agyrs_Ipc_Dir: "host",
-    Agyrs_Plugin_Data: "host", plugin_data: "host",
-    Agyrs_Host_Profile: "codex", agyrs_max_inline_bytes: "32768", AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "4096",
-  };
-  function readChildEnv(env, keys) {
-    const script = "console.log(JSON.stringify(process.argv.slice(1).map(k => process.env[k])))";
-    return JSON.parse(execFileSync(process.execPath, ["-e", script, ...keys], { env, encoding: "utf8" }));
-  }
-  const credentials = ["AGYRS_IPC_ENDPOINT", "AGYRS_IPC_TOKEN"];
-  const budgets = ["AGYRS_HOST_PROFILE", "AGYRS_MAX_INLINE_BYTES", "AGYRS_SHELL_DEFAULT_PREVIEW_BYTES"];
-  assert.deepEqual(readChildEnv(buildIsolatedEnv(dir, {}, host), budgets), [null, null, null]);
-  assert.deepEqual(readChildEnv(buildIsolatedEnv(dir, { AGYRS_HOST_PROFILE: "antigravity", AGYRS_MAX_INLINE_BYTES: "8192" }, host), budgets),
-    ["antigravity", "8192", null]);
-  assert.deepEqual(readChildEnv(buildIsolatedEnv(dir, {}, host),
-    [...credentials, "LOCALAPPDATA", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA", "PLUGIN_DATA"]),
-    [null, null, dir, path.join(dir, "ipc"), path.join(dir, "plugin-data"), path.join(dir, "plugin-data")]);
-  const explicit = { agyrs_ipc_endpoint: "test-endpoint", AGYRS_IPC_TOKEN: "test-token", localappdata: null };
-  assert.deepEqual(readChildEnv(buildIsolatedEnv(dir, explicit, host), [...credentials, "LOCALAPPDATA"]),
-    ["test-endpoint", "test-token", null]);
-
-  const server = { AGYRS_IPC_ENDPOINT: "configured", Agyrs_Ipc_Token: "configured", agyrs_session_ipc: "1", agyrs_hot_reload: "1" };
-  assert.deepEqual(readChildEnv(buildRegistrationEnv(server, host), [...credentials, "AGYRS_SESSION_IPC", "AGYRS_HOT_RELOAD"]),
-    [null, null, "0", "0"]);
-  const routing = ["AGYRS_HOST_PROFILE", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA", "PLUGIN_DATA"];
-  assert.deepEqual(readChildEnv(buildRegistrationEnv({ AGYRS_HOST_PROFILE: "antigravity" }, host), routing),
-    ["antigravity", null, null, null]);
-  assert.deepEqual(readChildEnv(buildRegistrationEnv({ agyrs_ipc_dir: "target", AGYRS_PLUGIN_DATA: "private" }, host), routing),
-    [null, "target", "private", null]);
 });
 
 function withMiniWorkspace(editsDepsSection, fn) {
@@ -783,9 +717,8 @@ test("APP_BOOL_ENV_LOCKSTEP enforces registration in agyrs-snapshot except AGYRS
   const workspaceRefs = [
     {
       rel: "crates/agyrs-core/src/workspace/disk_cache.rs",
-      text: '"AGYRS_INDEX_DISK_CACHE" "AGYRS_INDEX_SHARED"',
+      text: '"AGYRS_INDEX_DISK_CACHE"',
     },
-    { rel: "crates/agyrs-core/src/workspace/repo_watch.rs", text: '"AGYRS_NATIVE_WATCH"' },
   ];
   const brokerRefs = {
     rel: "crates/agyrs-mcp/src/ipc/broker.rs",
@@ -921,10 +854,10 @@ test("maintenance growth is advisory but host variables need one documented owne
   }
   const forwarded = Array.from({ length: 12 }, (_, i) => "AGYRS_" + i);
   const warn = (lines, count, vars) => maintenanceWarnings({ "README.md": "x\r\n".repeat(lines) }, { allTools: Array(count) }, vars);
-  assert.deepEqual(warn(200, 20, [...forwarded, "LOCALAPPDATA"]), []);
-  const notes = warn(201, 21, [...forwarded, "AGYRS_NEXT"]);
+  assert.deepEqual(warn(200, 19, [...forwarded, "LOCALAPPDATA"]), []);
+  const notes = warn(201, 20, [...forwarded, "AGYRS_NEXT"]);
   assert.equal(notes.length, 3);
-  assert.match(notes.join(" "), /README\.md: 201.*MCP tools: 21.*AGYRS_.*13/);
+  assert.match(notes.join(" "), /README\.md: 201.*MCP tools: 20.*AGYRS_.*13/);
 });
 
 test("published changelog permits new entries but protects every released section", () => {
@@ -1203,9 +1136,9 @@ test("anti-regrowth guards block plans/archives/specs/changes, unregistered root
   assert.ok(retiredShellIssues.every((i) => i.rule === "STALE_EMBEDDED_DOC"));
 });
 
-test("IPC_FORWARDABLE_LOCKSTEP and WRITE_TOOL_SSOT_LOCKSTEP catch missing tools, hardcoded triples, and raw CLI dir-policy bypasses", () => {
+test("derived IPC/file-write catalogs and WRITE_TOOL_SSOT_LOCKSTEP catch missing tools, hardcoded triples, and raw CLI dir-policy bypasses", () => {
   const ssot = parseToolManifest(readSchema(["--manifest"]));
-  const goodProto = `pub(crate) const FILE_WRITE_TOOLS: &[&str] = &["apply_edits", "rename_symbol", "code_actions"];\npub fn is_file_write_tool(name: &str) -> bool { FILE_WRITE_TOOLS.contains(&name) }\nfn run(name: &str) { if is_file_write_tool(name) {} }`;
+  const goodProto = `pub fn is_file_write_tool(name: &str) -> bool { crate::tools::file_write_tools().contains(&name) }\nfn run(name: &str) { if is_file_write_tool(name) {} }`;
   const goodTools = `fn rejected_before_dispatch(name: &str) { if crate::protocol::is_file_write_tool(name) {} }`;
   const goodConn = `let can_apply = match requested_tool { Some(t) if crate::protocol::is_file_write_tool(t) => true, _ => false };`;
   const goodClient = `if crate::protocol::is_file_write_tool(req.tool_name) {}`;
@@ -1220,7 +1153,7 @@ test("IPC_FORWARDABLE_LOCKSTEP and WRITE_TOOL_SSOT_LOCKSTEP catch missing tools,
     []
   );
 
-  // Missing tool in IPC_FORWARDABLE_TOOLS
+  // Missing tool in the derived IPC forwarding catalog
   const missingIpc = checkIpcAndWriteToolsLockstep(
     { ...ssot, ipcForwardableTools: ssot.ipcForwardableTools.filter(name => name !== "lsp_status") },
     goodConn,
@@ -1273,7 +1206,7 @@ test("IPC_FORWARDABLE_LOCKSTEP and WRITE_TOOL_SSOT_LOCKSTEP catch missing tools,
     JSON.stringify(rawBypassCli)
   );
 
-  // Adding a 4th direct write tool without updating FILE_WRITE_TOOLS or registering its CLI bypass check
+  // Adding a 4th direct write tool without updating the derived catalog or registering its CLI bypass check
   const missingNewWriteCli = checkIpcAndWriteToolsLockstep(
     { ...ssot, codeWriteTools: [...ssot.codeWriteTools, "format_file"] },
     goodConn,
@@ -1321,16 +1254,16 @@ test("CODEX_MANIFEST_LOCKSTEP, HOST_EAGER_LOCKSTEP, and HOST_SKILLS_LOCKSTEP cat
   const checkOptIn = () => checkCodexAndHostProfilesLockstep(
     ssot, { ...realBundle, mcpServer: optIn }, profiles, realBudget, realSyncCodex, skills, realAgyBundle
   );
-  assert.deepEqual(checkOptIn(), []);
-  optIn.args[2] = "--hot-reload-worker";
   assert.ok(checkOptIn().some(i => i.location.includes("mcp.json args")));
+  optIn.args = ["mcp", "--ipc", "--tools", "__TOOLS__"];
+  assert.deepEqual(checkOptIn(), []);
 
   // Reject a wrapper, lost overrides, missing timeouts and misrouted hook events independently.
   const server = structuredClone(realBundle.mcpServer);
   server.env.AGYRS_SHELL_SCRUB_ENV = "0";
   server.command = "cmd.exe";
   server.args = ["/c", "bin\\start-mcp.cmd"];
-  server.env_vars = server.env_vars.filter(key => !["AGYRS_IPC_DIR", "AGYRS_HOT_RELOAD", "CODEX_HOME"].includes(key));
+  server.env_vars = server.env_vars.filter(key => !["AGYRS_IPC_DIR", "CODEX_HOME"].includes(key));
   delete server.startup_timeout_sec;
   server.tool_timeout_sec = 30;
   const badHooks = JSON.parse(realBundle.hooksJson);
@@ -1346,7 +1279,7 @@ test("CODEX_MANIFEST_LOCKSTEP, HOST_EAGER_LOCKSTEP, and HOST_SKILLS_LOCKSTEP cat
     realAgyBundle
   );
   for (const field of ["AGYRS_SHELL_SCRUB_ENV", "mcp.json command", "mcp.json args", "AGYRS_IPC_DIR",
-    "AGYRS_HOT_RELOAD", "CODEX_HOME", "startup_timeout_sec", "tool_timeout_sec", "hooks.json PreToolUse", "hooks.json PostToolUse"]) {
+    "CODEX_HOME", "startup_timeout_sec", "tool_timeout_sec", "hooks.json PreToolUse", "hooks.json PostToolUse"]) {
     assert.ok(manifestIssues.some(i => i.rule === "CODEX_MANIFEST_LOCKSTEP" && i.location.includes(field)),
       JSON.stringify(manifestIssues));
   }

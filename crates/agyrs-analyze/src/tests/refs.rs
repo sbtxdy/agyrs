@@ -326,7 +326,7 @@ async fn grammar_profile_reports_missing_definition_parsers() {
     let dir = TempDirGuard::new("refs-grammar");
     dir.write("api.php", "<?php function lookup() {}\n");
     dir.write("lib.rs", "pub fn lookup() {}\n");
-    let full = cfg!(feature = "full");
+    let full = true;
     for engine in [None, Some(WorkspaceEngine::global())] {
         let config = ToolRuntimeConfig::default().with_workspace_engine(engine);
         let mixed = run_symbol_refs_request(

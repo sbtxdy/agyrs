@@ -22,7 +22,7 @@ use agyrs_core::paths::{
 };
 use parking_lot::Mutex;
 #[cfg(test)]
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -37,15 +37,11 @@ use tokio::time::{Duration, timeout};
 use tokio_util::sync::CancellationToken;
 
 pub const IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS: u64 = 15;
-pub const IPC_SHUTDOWN_ACCEPT_STOP_TIMEOUT_SECS: u64 = 2;
-pub const IPC_SHUTDOWN_CANCEL_GRACE_SECS: u64 = 6;
 
 /// Options for configuring an IPC server instance (supports isolated directories in tests).
 #[derive(Clone, Default)]
 pub struct IpcServerOptions {
     pub runtime_dir: Option<PathBuf>,
-    /// A hot-reload candidate must wait for activation before serving calls.
-    pub start_paused: bool,
     pub initial_roots: Option<Vec<PathBuf>>,
     pub plugin_root: Option<PathBuf>,
     pub process_creation_100ns: Option<u64>,
@@ -56,7 +52,6 @@ impl std::fmt::Debug for IpcServerOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IpcServerOptions")
             .field("runtime_dir", &self.runtime_dir)
-            .field("start_paused", &self.start_paused)
             .field("initial_roots", &self.initial_roots)
             .field("plugin_root", &self.plugin_root)
             .field("process_creation_100ns", &self.process_creation_100ns)
@@ -80,7 +75,6 @@ pub struct IpcServerHandle {
     server: Arc<CodeTools>,
     roots_sync: Arc<SessionRootsSync>,
     sem: Arc<Semaphore>,
-    admission: Arc<IpcAdmission>,
     accept_cancel: CancellationToken,
     shutdown_token: CancellationToken,
     task: Option<JoinHandle<()>>,
@@ -88,18 +82,11 @@ pub struct IpcServerHandle {
 
 #[derive(Default)]
 struct IpcAdmission {
-    paused: Mutex<bool>,
     in_flight: Arc<AtomicUsize>,
 }
 
 impl IpcAdmission {
     fn try_enter(&self) -> Option<InFlightGuard> {
-        // Publish the count under the same lock as pause. Once pause returns a
-        // drain probe sees every admitted call, even before its first task poll.
-        let paused = self.paused.lock();
-        if *paused {
-            return None;
-        }
         self.in_flight.fetch_add(1, Ordering::AcqRel);
         Some(InFlightGuard {
             counter: Arc::clone(&self.in_flight),
@@ -151,23 +138,6 @@ impl IpcServerHandle {
         Arc::new(move |roots| roots_sync.sync_server_roots(roots))
     }
 
-    /// Returns the number of active IPC connections/calls currently being handled.
-    pub fn in_flight_count(&self) -> usize {
-        self.admission.in_flight.load(Ordering::Acquire)
-    }
-
-    /// Returns a shared handle to the active IPC call counter for drain status checks.
-    pub fn in_flight_counter(&self) -> Arc<AtomicUsize> {
-        Arc::clone(&self.admission.in_flight)
-    }
-
-    /// Stop admitting connections before the final drain probe. Resume if the
-    /// candidate worker fails or if a previously admitted request is still busy.
-    pub fn accept_pause_hook(&self) -> Arc<dyn Fn(bool) + Send + Sync> {
-        let admission = Arc::clone(&self.admission);
-        Arc::new(move |paused| *admission.paused.lock() = paused)
-    }
-
     pub async fn shutdown(mut self) {
         self.server.attach_ipc(None);
         self.roots_sync.mark_closed();
@@ -178,55 +148,13 @@ impl IpcServerHandle {
         }
         // Remove the discovery file immediately so no new clients discover this Named Pipe, then
         // wait (up to the drain cap) for cancelled/finishing IPC handlers to release their permits.
-        // During graceful hot-reload, the supervisor waits for `drain_status` (including IPC
-        // `in_flight_count()`) to reach 0 before closing the worker and calling `shutdown()`.
+        // Wait for cancelled or finishing IPC handlers to release their permits before closing.
         self.cleanup_files();
         let _ = timeout(
             Duration::from_secs(IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS),
             self.sem.acquire_many(MAX_CONCURRENT_IPC_CONNS as u32),
         )
         .await;
-    }
-
-    /// Graceful worker-swap shutdown: stop discovery and new IPC accepts immediately, allow any
-    /// already-accepted IPC calls (such as calls that arrived during supervisor `Swapping`) to
-    /// finish up to the drain cap without cancelling them, then cancel any stragglers and wait
-    /// long enough for mutating rollback grace (`MUTATING_ROLLBACK_GRACE`, 5s) to finish.
-    pub async fn drain_then_shutdown(mut self) {
-        self.drain_then_shutdown_with_timeouts(
-            Duration::from_secs(IPC_SHUTDOWN_ACCEPT_STOP_TIMEOUT_SECS),
-            Duration::from_secs(IPC_SHUTDOWN_DRAIN_TIMEOUT_SECS),
-            Duration::from_secs(IPC_SHUTDOWN_CANCEL_GRACE_SECS),
-        )
-        .await;
-    }
-
-    async fn drain_then_shutdown_with_timeouts(
-        &mut self,
-        accept_stop_timeout: Duration,
-        drain_timeout: Duration,
-        cancel_grace: Duration,
-    ) {
-        self.server.attach_ipc(None);
-        self.roots_sync.mark_closed();
-        self.cleanup_files();
-        self.accept_cancel.cancel();
-        if let Some(task) = self.task.take() {
-            let _ = timeout(accept_stop_timeout, task).await;
-        }
-        let drained = timeout(
-            drain_timeout,
-            self.sem.acquire_many(MAX_CONCURRENT_IPC_CONNS as u32),
-        )
-        .await;
-        self.shutdown_token.cancel();
-        if drained.is_err() {
-            let _ = timeout(
-                cancel_grace,
-                self.sem.acquire_many(MAX_CONCURRENT_IPC_CONNS as u32),
-            )
-            .await;
-        }
     }
 
     fn cleanup_files(&self) {
@@ -705,10 +633,7 @@ pub async fn start_ipc_server_for_tools(
     let accept_cancel = CancellationToken::new();
     let shutdown_token = CancellationToken::new();
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_IPC_CONNS));
-    let admission = Arc::new(IpcAdmission {
-        paused: Mutex::new(options.start_paused),
-        ..Default::default()
-    });
+    let admission = Arc::new(IpcAdmission::default());
     let mut ctx = AcceptLoopContext {
         roots_rx,
         active_roots_rx,
@@ -750,7 +675,6 @@ pub async fn start_ipc_server_for_tools(
         server,
         roots_sync,
         sem,
-        admission,
         accept_cancel,
         shutdown_token,
         task: Some(task),
@@ -1309,326 +1233,5 @@ mod tests {
             cancelled2.load(Ordering::Acquire),
             "server shutdown must cancel in-flight IPC tool call"
         );
-    }
-
-    #[tokio::test]
-    async fn ipc_server_handle_tracks_in_flight_calls_across_request_lifecycle() {
-        use crate::protocol::RegisteredTool;
-        use agyrs_core::ToolOutput;
-        use tokio::sync::Notify;
-
-        let base = std::env::temp_dir().join(format!("agy-ipc-inflight-{}", std::process::id()));
-        let ipc_dir = base.join("rt");
-        let root = base.join("ws");
-        let _ = fs::remove_dir_all(&base);
-        fs::create_dir_all(&ipc_dir).expect("mkdir ipc_dir");
-        fs::create_dir_all(&root).expect("mkdir root");
-
-        let started = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let started_c = Arc::clone(&started);
-        let release_c = Arc::clone(&release);
-        let tool = RegisteredTool {
-            name: "batch_search".to_string(),
-            definition: json!({ "name": "batch_search", "inputSchema": { "type": "object" } }),
-            handler: Arc::new(move |_args, _root, _overrides| {
-                let started = Arc::clone(&started_c);
-                let release = Arc::clone(&release_c);
-                Box::pin(async move {
-                    started.notify_one();
-                    release.notified().await;
-                    ToolOutput::ok("ipc-tracked-ok")
-                })
-            }),
-        };
-
-        let tools = Arc::new(CodeTools::new(vec![tool], true));
-        let (_roots_tx, roots_rx) = watch::channel(vec![root.clone()]);
-        let handle = start_ipc_server_for_tools(
-            tools,
-            roots_rx,
-            IpcServerOptions {
-                start_paused: true,
-                runtime_dir: Some(ipc_dir.clone()),
-                initial_roots: Some(vec![root.clone()]),
-                plugin_root: None,
-                process_creation_100ns: None,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("start ipc server");
-
-        let counter = handle.in_flight_counter();
-        let set_paused = handle.accept_pause_hook();
-        let early =
-            try_forward_tool_in_dir("batch_search", &Map::new(), &root, 9_800, 1, Some(&ipc_dir))
-                .await;
-        assert!(
-            early.is_none(),
-            "a candidate cannot accept calls before activation"
-        );
-        set_paused(false);
-        assert_eq!(handle.in_flight_count(), 0);
-        assert_eq!(counter.load(Ordering::Acquire), 0);
-
-        let call_dir = ipc_dir.clone();
-        let call_root = root.clone();
-        let client_task = tokio::spawn(async move {
-            let args = Map::new();
-            try_forward_tool_in_dir(
-                "batch_search",
-                &args,
-                &call_root,
-                9_800,
-                30,
-                Some(&call_dir),
-            )
-            .await
-        });
-
-        timeout(Duration::from_secs(2), started.notified())
-            .await
-            .expect("ipc call entered handler");
-        assert_eq!(handle.in_flight_count(), 1);
-        assert_eq!(counter.load(Ordering::Acquire), 1);
-
-        set_paused(true);
-        let blocked =
-            try_forward_tool_in_dir("batch_search", &Map::new(), &root, 9_800, 1, Some(&ipc_dir))
-                .await;
-        assert!(
-            blocked.is_none(),
-            "a paused worker must not accept a new call"
-        );
-        assert_eq!(handle.in_flight_count(), 1, "original handler is draining");
-
-        release.notify_one();
-        let out = timeout(Duration::from_secs(2), client_task)
-            .await
-            .expect("ipc client completed")
-            .expect("client task join")
-            .expect("ipc call forwarded");
-        assert!(!out.is_error, "{}", out.text);
-        assert_eq!(out.text, "ipc-tracked-ok");
-
-        let drained = timeout(Duration::from_secs(2), async {
-            while handle.in_flight_count() > 0 {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
-        assert!(
-            drained.is_ok(),
-            "in_flight_count must return to 0 after IPC response write"
-        );
-        assert_eq!(handle.in_flight_count(), 0);
-        assert_eq!(counter.load(Ordering::Acquire), 0);
-
-        set_paused(false);
-        release.notify_one();
-        let resumed =
-            try_forward_tool_in_dir("batch_search", &Map::new(), &root, 9_800, 2, Some(&ipc_dir))
-                .await
-                .expect("worker accepts requests after aborted swap");
-        assert_eq!(resumed.text, "ipc-tracked-ok");
-
-        handle.shutdown().await;
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[tokio::test]
-    async fn ipc_server_drain_then_shutdown_completes_in_flight_call_without_cancelling() {
-        use crate::protocol::RegisteredTool;
-        use agyrs_core::ToolOutput;
-        use tokio::sync::Notify;
-
-        let base = std::env::temp_dir().join(format!(
-            "agyrs_ipc_drain_shutdown_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let root = base.join("ws");
-        let ipc_dir = base.join("ipc");
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&ipc_dir).unwrap();
-
-        let started = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
-        let started_tool = Arc::clone(&started);
-        let release_tool = Arc::clone(&release);
-        let tool = RegisteredTool {
-            name: "batch_search".to_string(),
-            definition: json!({ "name": "batch_search", "inputSchema": { "type": "object" } }),
-            handler: Arc::new(move |_args, _root, _overrides| {
-                let started_tool = Arc::clone(&started_tool);
-                let release_tool = Arc::clone(&release_tool);
-                Box::pin(async move {
-                    started_tool.notify_one();
-                    release_tool.notified().await;
-                    ToolOutput::ok("ipc-drained-ok")
-                })
-            }),
-        };
-
-        let tools = Arc::new(CodeTools::new(vec![tool], true));
-        let (_roots_tx, roots_rx) = watch::channel(vec![root.clone()]);
-        let handle = start_ipc_server_for_tools(
-            tools,
-            roots_rx,
-            IpcServerOptions {
-                runtime_dir: Some(ipc_dir.clone()),
-                initial_roots: Some(vec![root.clone()]),
-                plugin_root: None,
-                process_creation_100ns: None,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("start ipc server");
-        let discovery_path = handle.discovery_path().to_path_buf();
-
-        let call_dir = ipc_dir.clone();
-        let call_root = root.clone();
-        let client_task = tokio::spawn(async move {
-            let args = Map::new();
-            try_forward_tool_in_dir(
-                "batch_search",
-                &args,
-                &call_root,
-                9_800,
-                30,
-                Some(&call_dir),
-            )
-            .await
-        });
-
-        timeout(Duration::from_secs(2), started.notified())
-            .await
-            .expect("ipc call entered handler");
-
-        let shutdown_task = tokio::spawn(async move {
-            handle.drain_then_shutdown().await;
-        });
-
-        // Discovery file must disappear immediately so no new clients connect during drain.
-        let unlinked = timeout(Duration::from_secs(2), async {
-            while discovery_path.exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await;
-        assert!(unlinked.is_ok(), "discovery file must be unlinked upfront");
-
-        // Let the in-flight handler finish normally; it must NOT have been cancelled.
-        tokio::time::sleep(Duration::from_millis(30)).await;
-        release.notify_one();
-
-        let out = timeout(Duration::from_secs(2), client_task)
-            .await
-            .expect("ipc client completed")
-            .expect("client task join")
-            .expect("ipc call forwarded");
-        assert!(!out.is_error, "{}", out.text);
-        assert_eq!(out.text, "ipc-drained-ok");
-
-        timeout(Duration::from_secs(2), shutdown_task)
-            .await
-            .expect("drain_then_shutdown returned")
-            .expect("shutdown join");
-        let _ = fs::remove_dir_all(&base);
-    }
-
-    #[tokio::test]
-    async fn ipc_server_drain_then_shutdown_waits_cancel_grace_for_rollback() {
-        use crate::protocol::RegisteredTool;
-        use agyrs_core::ToolOutput;
-        use std::sync::atomic::AtomicBool;
-        use tokio::sync::Notify;
-
-        let base = std::env::temp_dir().join(format!(
-            "agyrs_ipc_cancel_grace_test_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let root = base.join("ws");
-        let ipc_dir = base.join("ipc");
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&ipc_dir).unwrap();
-
-        let started = Arc::new(Notify::new());
-        let rollback_done = Arc::new(AtomicBool::new(false));
-        let started_tool = Arc::clone(&started);
-        let rollback_done_tool = Arc::clone(&rollback_done);
-        let tool = RegisteredTool {
-            name: "apply_edits".to_string(),
-            definition: json!({ "name": "apply_edits", "inputSchema": { "type": "object" } }),
-            handler: Arc::new(move |_args, _root, overrides| {
-                let started_tool = Arc::clone(&started_tool);
-                let rollback_done_tool = Arc::clone(&rollback_done_tool);
-                Box::pin(async move {
-                    let cancel = overrides.cancel.expect("cancel token");
-                    started_tool.notify_one();
-                    cancel.cancelled().await;
-                    tokio::time::sleep(Duration::from_millis(40)).await;
-                    rollback_done_tool.store(true, Ordering::Release);
-                    ToolOutput::err("rolled back")
-                })
-            }),
-        };
-
-        let tools = Arc::new(CodeTools::new(vec![tool], true));
-        let (_roots_tx, roots_rx) = watch::channel(vec![root.clone()]);
-        let mut handle = start_ipc_server_for_tools(
-            tools,
-            roots_rx,
-            IpcServerOptions {
-                runtime_dir: Some(ipc_dir.clone()),
-                initial_roots: Some(vec![root.clone()]),
-                plugin_root: None,
-                process_creation_100ns: None,
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("start ipc server");
-
-        let call_dir = ipc_dir.clone();
-        let call_root = root.clone();
-        let client_task = tokio::spawn(async move {
-            let args = Map::new();
-            try_forward_tool_in_dir("apply_edits", &args, &call_root, 9_800, 30, Some(&call_dir))
-                .await
-        });
-
-        timeout(Duration::from_secs(2), started.notified())
-            .await
-            .expect("ipc call entered handler");
-
-        const _: () = assert!(
-            IPC_SHUTDOWN_CANCEL_GRACE_SECS >= 6,
-            "cancel grace must cover MUTATING_ROLLBACK_GRACE (5s)"
-        );
-        handle
-            .drain_then_shutdown_with_timeouts(
-                Duration::from_millis(50),
-                Duration::from_millis(20),
-                Duration::from_secs(IPC_SHUTDOWN_CANCEL_GRACE_SECS),
-            )
-            .await;
-
-        assert!(
-            rollback_done.load(Ordering::Acquire),
-            "drain_then_shutdown must wait for post-cancel rollback grace before returning"
-        );
-        let out = timeout(Duration::from_secs(2), client_task)
-            .await
-            .expect("ipc client completed")
-            .expect("client task join")
-            .expect("ipc call response");
-        assert!(out.is_error);
-        assert_eq!(out.text, "rolled back");
-
-        let _ = fs::remove_dir_all(&base);
     }
 }

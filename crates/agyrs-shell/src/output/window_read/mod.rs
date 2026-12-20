@@ -230,6 +230,7 @@ pub fn ansi_state_at(channel: &OutputChannel, target_offset: u64) -> AnsiState {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn ansi_state_at_with_fallback(
     channel: &OutputChannel,
     target_offset: u64,
@@ -267,7 +268,8 @@ pub(crate) fn ansi_state_at_with_fallback_encoding(
 }
 
 /// Read an unstripped forward window along with the exact raw bytes for `[page.offset..page.next_offset]`
-/// using a single [`RawReader`] handle (eliminating duplicate spill opens and disk reads in `text_wait`).
+/// using a single [`RawReader`] handle (eliminating duplicate spill opens and disk reads in stream scans).
+#[cfg(test)]
 pub fn read_window_with_raw(
     channel: &OutputChannel,
     offset: u64,
@@ -340,6 +342,7 @@ pub fn read_window_with_encoding(
     )
 }
 
+#[cfg(test)]
 pub fn read_window_with_fallback(
     channel: &OutputChannel,
     offset: Option<u64>,

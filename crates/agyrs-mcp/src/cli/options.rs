@@ -303,7 +303,6 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
                     | "dep-graph"
                     | "affected-tests"
                     | "refs"
-                    | "repo-map"
                     | "pack"
                     | "diagnostics"
                     | "semantic-refs"
@@ -345,7 +344,6 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
                     | "dep-graph"
                     | "affected-tests"
                     | "refs"
-                    | "repo-map"
                     | "pack"
             ) =>
         {
@@ -405,7 +403,7 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--exportedOnly" | "--exported_only" if subcmd == "outline" => {
             Some("Hint: use '-e' / '--exported'.")
         }
-        "--exportedOnly" | "--exported_only" if matches!(subcmd, "repo-map" | "analyze") => {
+        "--exportedOnly" | "--exported_only" if subcmd == "analyze" => {
             Some("Hint: use '--exported-only' or '--all-symbols'.")
         }
         "--skeletonFallback" | "--skeleton_fallback" if subcmd == "read" => {
@@ -471,13 +469,13 @@ pub(crate) fn mcp_camel_flag_hint(subcmd: &str, flag: &str) -> Option<&'static s
         "--includeImports" | "--include_imports" if matches!(subcmd, "refs" | "analyze") => {
             Some("Hint: use '--imports' or '--no-imports'.")
         }
-        "--maxFiles" | "--max_files" if matches!(subcmd, "repo-map" | "pack" | "analyze") => {
+        "--maxFiles" | "--max_files" if matches!(subcmd, "pack" | "analyze") => {
             Some("Hint: use '--max-files <N>'.")
         }
         "--excludeTests" | "--exclude_tests"
             if matches!(
                 subcmd,
-                "search" | "dep-graph" | "refs" | "repo-map" | "pack" | "analyze"
+                "search" | "dep-graph" | "refs" | "pack" | "analyze"
             ) =>
         {
             Some("Hint: use '--exclude-tests'.")

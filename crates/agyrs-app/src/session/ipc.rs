@@ -1,4 +1,4 @@
-//! Session IPC listener startup, root registration and worker admission.
+//! Session IPC listener startup and root registration.
 
 use super::UnifiedSession;
 use agyrs_mcp::ipc::server::{IpcServerHandle, IpcServerOptions, start_ipc_server_for_tools};
@@ -12,9 +12,6 @@ pub(super) async fn start_listener(
         return None;
     }
     let mut options = options?;
-    // A replacement can be discoverable throughout handshake and SHA validation.
-    // Close admission before the accept loop starts, including for the first worker.
-    options.start_paused |= session.worker_mode;
     if options.plugin_root.is_none() {
         options.plugin_root = session.plugin_root.clone();
     }
@@ -39,14 +36,7 @@ pub(super) async fn start_listener(
     )
     .await
     {
-        Ok(handle) => {
-            session.attach_ipc_in_flight(handle.in_flight_counter());
-            if session.worker_mode {
-                let _ = session.ipc_accept_pause.set(handle.accept_pause_hook());
-            }
-            session.attach_ipc_server_roots_sync(handle.server_roots_sync_hook());
-            Some(handle)
-        }
+        Ok(handle) => Some(handle),
         Err(err) => {
             eprintln!("Warning: failed to start agyrs session IPC listener: {err}");
             None

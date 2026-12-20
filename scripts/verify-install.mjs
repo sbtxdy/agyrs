@@ -351,9 +351,7 @@ function verifyToolRegistration(binary, server, errors, serverName = "agyrs") {
     errors.push(`mcpServers.${serverName}.args must be an array of strings`);
     return;
   }
-  const flags = (args[0] === "mcp" ? args.slice(1) : args).filter(
-    (arg) => arg !== "--ipc" && arg !== "--hot-reload" && arg !== "--hot-reload-worker",
-  );
+  const flags = (args[0] === "mcp" ? args.slice(1) : args).filter((arg) => arg !== "--ipc");
   let profile = "all";
   let eager;
   let hasExplicitTools = false;

@@ -84,40 +84,6 @@ async fn pack_reports_collection_and_render_limits_without_parsing_source() {
 }
 
 #[tokio::test]
-async fn repo_map_distinguishes_unreadable_files_from_empty_symbol_lists() {
-    let ws = TempDirGuard::new("repo-map-scan-gaps");
-    ws.write(
-        "big.rs",
-        &format!("pub fn foo() {{}}\n//{}", "a".repeat(1024 * 1024)),
-    );
-    ws.write("empty.rs", "// no definitions\n");
-    for (path, complete) in [("big.rs", false), ("empty.rs", true)] {
-        let output = run_analyze(
-            json!({"action":"repo_map", "mode":"names", "paths":[path]}),
-            ws.path(),
-            ToolRuntimeConfig::default(),
-            analyzer(),
-        )
-        .await;
-        let metadata = output.structured_content.unwrap();
-        assert_eq!(
-            metadata["scan_complete"], complete,
-            "{metadata}: {}",
-            output.text
-        );
-        assert_eq!(metadata["complete"], complete);
-        if !complete {
-            assert!(
-                metadata["reasons"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("skipped_files"))
-            );
-        }
-    }
-}
-
-#[tokio::test]
 async fn dependency_graph_reports_cycle_limits_and_skipped_large_sources_cold_and_warm() {
     let ws = TempDirGuard::new("analyze-dependency-limits");
     for i in 0..21 {
@@ -299,18 +265,14 @@ async fn run_analyze_rejects_invalid_payloads_missing_or_unknown_actions() {
             misplaced.text
         );
     }
-    let unknown_param = run_analyze(
-        json!({ "action": "repo_map", "bogus_flag": true }),
+    let retired = run_analyze(
+        json!({ "action": "repo_map" }),
         ws.path(),
         cfg,
         ast,
     )
     .await;
-    assert!(
-        unknown_param.is_error && unknown_param.text.contains("bogus_flag"),
-        "{}",
-        unknown_param.text
-    );
+    assert!(retired.is_error && retired.text.contains("is retired"), "{}", retired.text);
 }
 
 #[tokio::test]
@@ -382,16 +344,6 @@ async fn run_analyze_dispatches_all_static_actions() {
     assert!(!refs_out.is_error, "{}", refs_out.text);
     assert!(refs_out.text.starts_with("[static] "));
     assert!(refs_out.text.contains("src/math.rs"), "{}", refs_out.text);
-
-    let map_out = run_analyze(
-        json!({ "action": "repo_map" }),
-        ws.path(),
-        cfg,
-        Arc::clone(&ast),
-    )
-    .await;
-    assert!(!map_out.is_error, "{}", map_out.text);
-    assert!(map_out.text.contains("src/lib.rs"), "{}", map_out.text);
 
     let pack_out = run_analyze(
         json!({ "action": "pack_context", "paths": ["src/lib.rs"] }),
@@ -1426,109 +1378,6 @@ async fn task_context_handles_limits_and_ambiguous_references() {
         args["action"] = json!("task_context");
         assert!(run_analyze(args, ws.path(), cfg, analyzer()).await.is_error);
     }
-}
-
-#[tokio::test]
-async fn run_analyze_spills_oversized_result_and_respects_smaller_user_max_chars() {
-    let ws = TempDirGuard::new("analyze-spill");
-    let mut lib_rs = String::new();
-    for i in 0..30 {
-        lib_rs.push_str(&format!("pub mod m{i:02};\n"));
-        ws.write(
-            &format!("src/m{i:02}.rs"),
-            &format!(
-                "/// Module {i} handler\npub fn handle_event_{i:02}(payload: &str, flags: u64) -> usize {{ payload.len() + flags as usize }}\n"
-            ),
-        );
-    }
-    ws.write("src/lib.rs", &lib_rs);
-
-    let ast = analyzer();
-    let spill_cfg = ToolRuntimeConfig {
-        inline_max_bytes: 900,
-        spill_enabled: true,
-        spill_max_chars: 64_000,
-        ..ToolRuntimeConfig::default()
-    };
-    let out = run_analyze(
-        json!({ "action": "repo_map" }),
-        ws.path(),
-        spill_cfg,
-        Arc::clone(&ast),
-    )
-    .await;
-    let out = agyrs_core::budget::clamp_tool_output_to_wire_bytes(out, spill_cfg.inline_max_bytes);
-    assert!(!out.is_error, "{}", out.text);
-    assert!(
-        out.text.len() <= spill_cfg.inline_max_bytes,
-        "inline {} > {}",
-        out.text.len(),
-        spill_cfg.inline_max_bytes
-    );
-
-    if spill_env::available() {
-        assert!(out.text.contains("[full output spilled ("), "{}", out.text);
-        let spilled_path = extract_spill_path(&out.text).expect("extract spill path");
-        let _cleanup = SpillFileGuard(Some(spilled_path.clone()));
-        let meta = std::fs::metadata(&spilled_path).expect("spill metadata");
-        assert!(meta.permissions().readonly(), "spill file must be readonly");
-        let full = std::fs::read_to_string(&spilled_path).expect("read spilled analyze output");
-        assert!(
-            full.contains("handle_event_29") && full.len() > out.text.len(),
-            "{full}"
-        );
-    }
-
-    // When caller explicitly requests a smaller `max_chars` than `inline_max_bytes`,
-    // `run_analyze` must preserve it rather than widening to `spill_max_chars`.
-    let bounded_cfg = ToolRuntimeConfig {
-        inline_max_bytes: 9_800,
-        spill_enabled: true,
-        spill_max_chars: 64_000,
-        ..ToolRuntimeConfig::default()
-    };
-    let tiny = run_analyze(
-        json!({"action":"repo_map", "max_chars":64}),
-        ws.path(),
-        bounded_cfg,
-        Arc::clone(&ast),
-    )
-    .await;
-    assert!(
-        !tiny.is_error && tiny.text.chars().count() <= 64,
-        "{}",
-        tiny.text
-    );
-    let tiny_wire = run_analyze(
-        json!({"action":"repo_map", "max_chars":64}),
-        ws.path(),
-        ToolRuntimeConfig {
-            inline_max_bytes: 1024,
-            ..bounded_cfg
-        },
-        Arc::clone(&ast),
-    )
-    .await;
-    assert!(
-        tiny_wire.text.starts_with("[static] [partial]"),
-        "{}",
-        tiny_wire.text
-    );
-    assert!(tiny_wire.text.chars().count() <= 64);
-    assert!(tiny_wire.structured_content.unwrap()["cursor"].is_null());
-    let bounded_out = run_analyze(
-        json!({ "action": "repo_map", "max_chars": 1_000 }),
-        ws.path(),
-        bounded_cfg,
-        ast,
-    )
-    .await;
-    assert!(!bounded_out.is_error, "{}", bounded_out.text);
-    assert!(
-        !bounded_out.text.contains("[full output spilled ("),
-        "explicit smaller max_chars should not spill:\n{}",
-        bounded_out.text
-    );
 }
 
 #[tokio::test]

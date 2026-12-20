@@ -1,5 +1,5 @@
 //! Shared complete-line raw reading, newline scanning, line-start rewinding,
-//! and byte-offset-to-char-index mapping primitives for `log_lines` and `text_wait`.
+//! and byte-offset-to-char-index mapping primitives for `log_lines` and stream scans.
 
 use crate::output::channel::OutputChannel;
 use crate::output::encoding::StreamEncoding;

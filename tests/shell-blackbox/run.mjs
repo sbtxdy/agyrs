@@ -17,7 +17,7 @@ const repoRoot = resolve(here, '..', '..')
 const binPath = process.env.AGYRS_SHELL_BIN || join(repoRoot, 'target', 'debug', 'agyrs.exe')
 assert.ok(existsSync(binPath), `Missing compiled binary at ${binPath}. Run cargo build first.`)
 
-const shellNames = 'exec,exec_batch,job_start,log_read,job_wait,job_list,job_kill,job_write'
+const shellNames = 'exec,exec_batch,job_start,log_read,job_wait,job_list,job_kill'
 const shellSurface = ['--tools', shellNames, '--eager-tools', 'exec,exec_batch,log_read']
 function shellProfile(args = []) {
   return ['--profile', 'shell', ...(args.length ? args : shellSurface)]
@@ -52,11 +52,23 @@ async function openClient(extraEnv = {}, clientOpts = {}, extraArgs = []) {
   return { client, call, close: () => client.close() }
 }
 
+async function waitForLog(session, jobId, matcher, timeoutMs = 8000) {
+  const deadline = Date.now() + timeoutMs
+  let latest = null
+  while (Date.now() < deadline) {
+    latest = await session.call('log_read', { job_id: jobId, options: { tail_bytes: 65536 } })
+    const stdout = latest.json?.stdout || ''
+    if (matcher.test(stdout)) return latest
+    await new Promise(resolve => setTimeout(resolve, 50))
+  }
+  throw new Error(`timed out waiting for ${matcher} in ${JSON.stringify(latest?.json)}`)
+}
+
 test.after(() => {
   try { rmSync(tempRoot, { recursive: true, force: true }) } catch { /* best-effort cleanup */ }
 })
 
-test('1. MCP stdio handshake, 8 tools, eager _meta, inline schemas, and prompt', async () => {
+test('1. MCP stdio handshake, 7 tools, eager _meta, inline schemas, and prompt', async () => {
   const session = await openClient()
   try {
     const info = session.client.getServerVersion()
@@ -69,7 +81,7 @@ test('1. MCP stdio handshake, 8 tools, eager _meta, inline schemas, and prompt',
     const names = tools.map(t => t.name)
     assert.deepEqual(names, [
       'exec', 'exec_batch', 'job_start',
-      'log_read', 'job_wait', 'job_list', 'job_kill', 'job_write',
+      'log_read', 'job_wait', 'job_list', 'job_kill',
     ])
     const eager = tools.filter(t => t._meta?.['anthropic/alwaysLoad'] === true).map(t => t.name)
     assert.deepEqual(eager, ['exec', 'exec_batch', 'log_read'])
@@ -169,7 +181,7 @@ test('2. Strict protocol validation rejects unknown/removed fields, oversized st
 test('3. Bash, PowerShell 7, and Python runtimes with UTF-8 stdin, cmd switch warning, and failure hint', async () => {
   const session = await openClient()
   try {
-    const stdinText = "中文测试\r\n'\"$x\0END"
+    const stdinText = "中文测试\n'\"$x\0END"
     const bashRes = await session.call('exec', {
       cwd: repoRoot,
       command: 'cat',
@@ -314,8 +326,7 @@ test('Running compact snapshot retains late stderr on cursor replay', async () =
     })
     assert.ok(job.json?.job_id, job.text)
     const { job_id } = job.json
-    const ready = await session.call('job_wait', { job_id, wait_ms: 5000, ready: { text: 'ready' }, include_output: false })
-    assert.equal(ready.json.wait_reason, 'matched')
+    await waitForLog(session, job_id, /ready\n/)
     const snapshot = await session.call('log_read', { job_id, stream: 'both', options: { tail_bytes: 10000 } })
     const { cursor, read_hint } = snapshot.json
     assert.deepEqual(cursor.arguments, JSON.parse(read_hint.slice('log_read '.length)))
@@ -445,7 +456,7 @@ test('6. exec_batch concurrency, fail_fast, omit_passing_output, and handoff', a
   }
 })
 
-test('7. Background job ready.text, ready.port ownership, merged stream validation, and job_kill', async () => {
+test('7. Background job ready.port ownership, strict readiness validation, merged stream validation, and job_kill', async () => {
   const session = await openClient()
   const foreignServer = createServer(s => s.end())
   await new Promise(r => foreignServer.listen(0, '127.0.0.1', r))
@@ -460,12 +471,13 @@ test('7. Background job ready.text, ready.port ownership, merged stream validati
     assert.equal(badStderr.raw.isError, true)
     assert.match(badStderr.text, /-32602/)
 
-    const waitText = await session.call('job_wait', {
+    const retiredText = await session.call('job_wait', {
       job_id: merged.json.job_id,
       wait_ms: 4000,
       ready: { text: 'ready-marker', stream: 'stdout' },
     })
-    assert.equal(waitText.json.wait_reason, 'matched')
+    assert.equal(retiredText.raw.isError, true)
+    assert.match(retiredText.text, /-32602/)
 
     const foreignCheck = await session.call('job_wait', {
       job_id: merged.json.job_id,
@@ -584,9 +596,8 @@ test('11. Client disconnect cleanly terminates owned background process tree', a
     cwd: repoRoot,
     shell: 'python',
     command: 'import os, time; print(os.getpid(), flush=True); time.sleep(30)',
-    ready: { text: '\n', wait_ms: 5000 },
   })
-  const snap = await session.call('log_read', { job_id: job.json.job_id })
+  const snap = await waitForLog(session, job.json.job_id, /\d+\r?\n/)
   const childPid = Number((snap.json.stdout || '').trim())
   assert.ok(childPid > 0, `expected valid child PID, got ${snap.json.stdout}`)
 
@@ -616,9 +627,8 @@ test('12. Native Windows job_kill graceful_ms delivers CTRL_BREAK_EVENT and esca
         'while True:',
         '    time.sleep(0.05)',
       ].join('\n'),
-      ready: { text: 'win-grace-ready', wait_ms: 8000 },
     })
-    assert.equal(gracefulJob.json.wait_reason, 'matched', JSON.stringify(gracefulJob.json))
+    await waitForLog(session, gracefulJob.json.job_id, /win-grace-ready/)
 
     const stopGraceful = await session.call('job_kill', {
       job_id: gracefulJob.json.job_id,
@@ -640,11 +650,8 @@ test('12. Native Windows job_kill graceful_ms delivers CTRL_BREAK_EVENT and esca
         'while True:',
         '    time.sleep(0.05)',
       ].join('\n'),
-      ready: { text: 'STUBBORN_PID=', line_end: true, wait_ms: 8000 },
     })
-    assert.equal(stubbornJob.json.wait_reason, 'matched', JSON.stringify(stubbornJob.json))
-
-    const stubbornLog = await session.call('log_read', { job_id: stubbornJob.json.job_id })
+    const stubbornLog = await waitForLog(session, stubbornJob.json.job_id, /STUBBORN_PID=/)
     const pidMatch = /STUBBORN_PID=(\d+)/.exec(stubbornLog.json.stdout || '')
     assert.ok(pidMatch, `expected stubborn PID in stdout: ${JSON.stringify(stubbornLog.json)}`)
     const stubbornPid = Number(pidMatch[1])
@@ -695,11 +702,8 @@ test('13. Cold-spawn leaves zero idle bash processes and hard-killing server tri
       cwd: repoRoot,
       shell: 'python',
       command: 'import os, time\nprint(f"SRVJOB_CHILD={os.getpid()}", flush=True)\ntime.sleep(30)\n',
-      ready: { text: 'SRVJOB_CHILD=', line_end: true, wait_ms: 8000 },
     })
-    assert.equal(bg.json.wait_reason, 'matched', JSON.stringify(bg.json))
-
-    const bgLog = await session.call('log_read', { job_id: bg.json.job_id })
+    const bgLog = await waitForLog(session, bg.json.job_id, /SRVJOB_CHILD=/)
     const m = /SRVJOB_CHILD=(\d+)/.exec(bgLog.json.stdout || '')
     assert.ok(m, `expected SRVJOB_CHILD pid in stdout: ${JSON.stringify(bgLog.json)}`)
     const childPid = Number(m[1])
@@ -1014,7 +1018,7 @@ test('Native argv launches local batch files and rejects unrepresentable argumen
   const tools = mkdtempSync(join(tempRoot, 'batch tools-'))
   const files = ['tool3.12.cmd', 'tool3.12.bat']
   for (const file of files) {
-    writeFileSync(join(tools, file), '@echo %~nx0 %1 %2\r\n@exit /b 0\r\n')
+    writeFileSync(join(tools, file), '@echo %~nx0 %1 %2\n@exit /b 0\n')
   }
   const session = await openClient({ PATH: `${tools};${process.env.PATH}`, PATHEXT: '.EXE;.CMD;.BAT' })
   try {
@@ -1037,8 +1041,10 @@ test('Native argv launches local batch files and rejects unrepresentable argumen
   }
 })
 
-test('MSYS2 argv survives direct Bash commands and literal programs without changing native CRT quoting', async () => {
-  const session = await openClient({ AGYRS_SHELL_DIRECT_SPAWN: '1', MSYS: 'glob' })
+test('MSYS2 argv survives Bash commands and literal programs without changing native CRT quoting', async () => {
+  // The cases below deliberately exercise 16 KiB of raw UTF-8 argv/output. Give this protocol
+  // transport test a matching host ceiling so it measures MSYS quoting rather than wire clipping.
+  const session = await openClient({ MSYS: 'glob', AGYRS_MAX_INLINE_BYTES: '65536' })
   try {
     const location = await session.call('exec', { cwd: repoRoot, command: 'cygpath -w /usr/bin' })
     assert.equal(location.json.exit_code, 0, location.text)
@@ -1070,7 +1076,10 @@ test('MSYS2 argv survives direct Bash commands and literal programs without chan
     }
     const script = 'process.stdout.write(JSON.stringify(process.argv.slice(1)))'
     await run({ program: process.execPath, args: ['-e', script, '--', ...values] }, JSON.stringify(values))
-    const noGlob = await openClient({ AGYRS_SHELL_DIRECT_SPAWN: '1', MSYS: 'glob NOGLOB:1' })
+    const noGlob = await openClient({
+      MSYS: 'glob NOGLOB:1',
+      AGYRS_MAX_INLINE_BYTES: '65536',
+    })
     try {
       const result = await noGlob.call('exec', { cwd: repoRoot, program, args: ['<%s>', ...values] })
       assert.equal(result.json.stdout, values.map(v => '<' + v + '>').join(''), result.text)
@@ -1089,15 +1098,10 @@ test('MSYS2 argv survives direct Bash commands and literal programs without chan
   }
 })
 
-test('Native argv and DAG inputs traverse the CLI and MCP boundaries', async () => {
+test('Native argv traverses the CLI and MCP boundaries', async () => {
   const values = ['', 'with spaces', '中文💡', 'quote"foo', 'trailing slash \\', '&|<>%*']
   const args = ['-e', 'process.stdout.write(JSON.stringify(process.argv.slice(1)))', '--', ...values]
   const request = { cwd: repoRoot, program: process.execPath, args }
-  const disabled = spawnSync(binPath, ['exec', JSON.stringify(request)], {
-    encoding: 'utf8', windowsHide: true, timeout: 15_000,
-    env: buildIsolatedEnv(auditHome, { AGYRS_SHELL_DIRECT_SPAWN: '0' }),
-  })
-  assert.equal(JSON.parse(disabled.stdout).error_code, 'EXEC_FAILED')
   for (const flags of [
     ['exec', JSON.stringify(request)],
     ['exec', '--cwd', repoRoot, '--program', process.execPath, ...args.flatMap(arg => ['--arg', arg])],
@@ -1116,17 +1120,6 @@ test('Native argv and DAG inputs traverse the CLI and MCP boundaries', async () 
     assert.match(version.json.stdout, /^git version/)
     const shell = await session.call('exec', { cwd: repoRoot, program: 'cmd.exe', args: ['/d', '/c', 'ver'] })
     assert.equal(shell.json.error_code, 'HOST_APPROVAL_REQUIRED', shell.text)
-    const dag = await session.call('exec_batch', {
-      cwd: repoRoot,
-      commands: [
-        { id: 'first', command: 'printf data; exit 4' },
-        { command: 'printf "%s" "$OUT_first"', inputs: ['first'] },
-        { command: 'printf done', finally: true },
-      ],
-    })
-    assert.equal(dag.json.ok, false)
-    assert.equal(dag.json.results[1].stdout, 'data')
-    assert.equal(dag.json.results[2].stdout, 'done')
   } finally {
     await session.close()
   }

@@ -5,8 +5,7 @@ use super::options::{
 };
 pub(crate) use super::options::{parse_cli_bool, parse_ranged_int};
 use agyrs_analyze::{
-    MAX_PACK_FILES, MAX_REFS_RESULTS, MAX_REPO_MAP_FILES, MIN_PACK_FILES, MIN_REFS_RESULTS,
-    MIN_REPO_MAP_FILES,
+    MAX_PACK_FILES, MAX_REFS_RESULTS, MIN_PACK_FILES, MIN_REFS_RESULTS,
 };
 use agyrs_core::ToolOutput;
 use agyrs_core::limits::MIN_INLINE_MAX_BYTES;
@@ -41,8 +40,8 @@ fn parse_max_files(raw: &str) -> Result<usize, String> {
     parse_ranged_int(
         raw,
         "--max-files",
-        MIN_REPO_MAP_FILES.min(MIN_PACK_FILES),
-        MAX_REPO_MAP_FILES.max(MAX_PACK_FILES),
+        MIN_PACK_FILES,
+        MAX_PACK_FILES,
     )
 }
 
@@ -320,7 +319,7 @@ impl GitDiffBaseArgs {
     }
 }
 
-/// Shared git diff seed (`--base`, `--staged`/`--cached`, `--diff`) for `repo-map`, `pack`, and `analyze`.
+/// Shared git diff seed (`--base`, `--staged`/`--cached`, `--diff`) for `pack` and `analyze`.
 #[derive(Debug, Default, Args)]
 pub(crate) struct GitDiffSeedArgs {
     #[command(flatten)]
@@ -394,7 +393,7 @@ pub(crate) struct DefFileArg {
     pub def_file: Option<String>,
 }
 
-/// Shared `--max-files <N>` (`1..=200`) flag across `repo-map`, `pack`, and `analyze`.
+/// Shared `--max-files <N>` (`1..=200`) flag across `pack` and `analyze`.
 #[derive(Debug, Default, Args)]
 pub(crate) struct MaxFilesArg {
     #[arg(long, value_parser = parse_max_files)]

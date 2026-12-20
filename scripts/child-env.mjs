@@ -26,6 +26,6 @@ export function buildRegistrationEnv(serverEnv = {}, baseEnv = process.env) {
     AGYRS_OUTPUT_DEDUP: null, AGYRS_READ_EXPAND: null, AGYRS_CODEX_PATCH_RECEIPT: null,
     AGYRS_SESSION_ID: null, CODEX_THREAD_ID: null,
   }, serverEnv, {
-    AGYRS_SESSION_IPC: "0", AGYRS_HOT_RELOAD: "0", ...clearDirectIpc,
+    AGYRS_SESSION_IPC: "0", ...clearDirectIpc,
   });
 }

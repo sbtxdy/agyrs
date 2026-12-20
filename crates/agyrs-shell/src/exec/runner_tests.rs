@@ -427,7 +427,7 @@ async fn real_python_executes_inline_and_long_script_with_utf8_and_stdin() {
 }
 
 #[tokio::test]
-async fn direct_spawn_runs_native_tool_and_falls_back_when_cached_exe_disappears() {
+async fn native_spawn_runs_explicit_argv_and_rejects_missing_cached_exe() {
     let dir = std::env::temp_dir().join(format!("agyrs-direct-run-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).expect("mkdir");
     let sys32 = crate::env::system32_dir();
@@ -449,24 +449,31 @@ async fn direct_spawn_runs_native_tool_and_falls_back_when_cached_exe_disappears
             .any(|(k, v)| k.eq_ignore_ascii_case("PYTHONIOENCODING") && v == "utf-8")
     );
 
-    // 1. Direct spawn succeeds with placeholder interpreter executable (proving Bash was skipped).
-    let handle = launch(LaunchRequest {
-        runtime: Runtime::Bash,
-        executable: PathBuf::from(r"C:\nonexistent\bash.exe"),
-        command: format!("{copied_name} where.exe"),
-        cwd: std::env::temp_dir(),
-        extra_env: Vec::new(),
-        env: env.clone(),
-        stdin: None,
-        login: false,
-        options: ExecOptions::default(),
-        reachable_exits: ReachableExits::all_mcp(),
-        spill_dir: None,
-        stdout_tap: None,
-        stderr_tap: None,
-    })
+    let target = std::fs::canonicalize(&copied_exe).expect("canonical copied executable");
+
+    // Explicit program + args launches the admitted executable directly.
+    let handle = launch_with_interpreter(
+        LaunchRequest {
+            runtime: Runtime::Native,
+            executable: copied_exe.clone(),
+            command: copied_exe.display().to_string(),
+            cwd: std::env::temp_dir(),
+            extra_env: Vec::new(),
+            env: env.clone(),
+            stdin: None,
+            login: false,
+            options: ExecOptions::default(),
+            reachable_exits: ReachableExits::all_mcp(),
+            spill_dir: None,
+            stdout_tap: None,
+            stderr_tap: None,
+        },
+        false,
+        Some((vec!["where.exe".to_string()], target.clone())),
+        FailureHintSettings::default(),
+    )
     .await
-    .expect("direct spawn should succeed without launching bash");
+    .expect("native spawn should succeed without launching bash");
     let snap = handle.wait_settled().await;
     assert_eq!(snap.exit_code, 0);
     let out = String::from_utf8_lossy(&handle.stdout().memory_head()).into_owned();
@@ -475,12 +482,12 @@ async fn direct_spawn_runs_native_tool_and_falls_back_when_cached_exe_disappears
         "out={out:?}"
     );
 
-    // 2. If the cached exe disappears, direct spawn invalidates cache and falls back to real Bash.
+    // A missing admitted executable invalidates the cache and fails closed.
     std::fs::remove_file(&copied_exe).expect("remove copied exe");
-    if let Ok(det) = detect_bash(false, Duration::from_secs(5), CancellationToken::new()).await {
-        let fallback = launch(LaunchRequest {
-            runtime: Runtime::Bash,
-            executable: det.path,
+    let missing = launch_with_interpreter(
+        LaunchRequest {
+            runtime: Runtime::Native,
+            executable: copied_exe,
             command: format!("{copied_name} --missing"),
             cwd: std::env::temp_dir(),
             extra_env: Vec::new(),
@@ -492,16 +499,13 @@ async fn direct_spawn_runs_native_tool_and_falls_back_when_cached_exe_disappears
             spill_dir: None,
             stdout_tap: None,
             stderr_tap: None,
-        })
-        .await
-        .expect("fallback to bash must succeed when direct spawn misses");
-        let fb_snap = fallback.wait_settled().await;
-        assert_ne!(fb_snap.exit_code, 0);
-    } else {
-        let _ = crate::shared::require_env_test(
-            "runner_tests: Git Bash unavailable for direct-spawn cache invalidation fallback test",
-        );
-    }
+        },
+        false,
+        Some((vec!["--missing".to_string()], target)),
+        FailureHintSettings::default(),
+    )
+    .await;
+    assert!(missing.is_err(), "missing admitted executable must fail");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

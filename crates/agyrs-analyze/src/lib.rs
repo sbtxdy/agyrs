@@ -10,7 +10,6 @@ pub mod inspection;
 mod output;
 mod pack;
 mod refs;
-mod repo_map;
 mod symbol_query;
 mod task_context;
 mod test_source;
@@ -43,11 +42,6 @@ pub use pack::{
 pub use refs::{
     DEFAULT_REFS_RESULTS, MAX_REFS_PATHS, MAX_REFS_RESULTS, MIN_REFS_RESULTS, SymbolRefsRequest,
     parse_symbol_refs_from_json, run_symbol_refs, run_symbol_refs_request,
-};
-pub use repo_map::{
-    DEFAULT_REPO_MAP_FILES, MAX_REPO_MAP_FILES, MAX_REPO_MAP_PATHS, MIN_REPO_MAP_FILES,
-    RepoMapMode, RepoMapRequest, parse_repo_map_from_json, parse_repo_map_mode, run_repo_map,
-    run_repo_map_request,
 };
 
 /// Typed parameters for `affected_tests` (`agyrs affected-tests`).

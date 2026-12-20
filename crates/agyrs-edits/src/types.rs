@@ -5,12 +5,224 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::time::SystemTime;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EditEffects {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum EditEffects {
+    #[default]
     None,
     Applied,
     Partial,
     Unknown,
+}
+
+/// Describes the disk mutation produced by an edit transaction.
+///
+/// This is an internal cross-crate result.  Protocol adapters should derive their
+/// user-facing receipt from this value instead of inferring paths from request JSON
+/// or serialized output.  `possible_dirty_paths` is deliberately conservative when
+/// a cancellation or rollback failure means that the exact disk state is unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MutationSet {
+    pub changed_paths: Vec<PathBuf>,
+    pub created_paths: Vec<PathBuf>,
+    pub deleted_paths: Vec<PathBuf>,
+    pub renamed_paths: Vec<(PathBuf, PathBuf)>,
+    pub possible_dirty_paths: Vec<PathBuf>,
+    pub affected_roots: Vec<PathBuf>,
+    pub applied_edit_indices: Vec<usize>,
+    pub effects: EditEffects,
+    pub rollback: RollbackState,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RollbackState {
+    #[default]
+    NotRun,
+    Completed,
+    Incomplete,
+    Unknown,
+}
+
+impl MutationSet {
+    pub(crate) fn from_plans(
+        plans: &[PlannedWrite],
+        writable_roots: &[(PathBuf, PathBuf)],
+        default_root: &Path,
+        effects: EditEffects,
+        rollback: RollbackState,
+    ) -> Self {
+        let mut set = Self {
+            effects,
+            rollback,
+            ..Self::default()
+        };
+        for plan in plans.iter().filter(|plan| !plan.is_no_op) {
+            set.applied_edit_indices
+                .extend(plan.request_indices.iter().copied());
+            set.changed_paths.push(plan.write_target_path.clone());
+            match &plan.op {
+                PlanOp::Write { created: true } => {
+                    set.created_paths.push(plan.write_target_path.clone());
+                }
+                PlanOp::Write { created: false } => {}
+                PlanOp::Delete => {
+                    set.deleted_paths.push(plan.write_target_path.clone());
+                }
+                PlanOp::CaseOnlyRename { target_path, .. } => {
+                    set.renamed_paths
+                        .push((plan.write_target_path.clone(), target_path.clone()));
+                    set.changed_paths.push(target_path.clone());
+                }
+                PlanOp::MoveRename(dest) => {
+                    set.renamed_paths
+                        .push((plan.write_target_path.clone(), dest.target_path.clone()));
+                    set.changed_paths.push(dest.target_path.clone());
+                    if matches!(
+                        &dest.snapshot,
+                        DiskSnapshot::Absent | DiskSnapshot::VacatedInBatch
+                    ) {
+                        set.created_paths.push(dest.target_path.clone());
+                    }
+                }
+            }
+        }
+        set.applied_edit_indices.sort_unstable();
+        set.applied_edit_indices.dedup();
+        set.changed_paths = dedup_paths(set.changed_paths);
+        set.created_paths = dedup_paths(set.created_paths);
+        set.deleted_paths = dedup_paths(set.deleted_paths);
+        set.affected_roots = affected_roots(
+            set.changed_paths
+                .iter()
+                .chain(set.created_paths.iter())
+                .chain(set.deleted_paths.iter())
+                .chain(set.renamed_paths.iter().flat_map(|(from, to)| [from, to])),
+            writable_roots,
+            default_root,
+        );
+        if matches!(effects, EditEffects::Unknown)
+            || matches!(rollback, RollbackState::Incomplete | RollbackState::Unknown)
+        {
+            set.possible_dirty_paths = set.changed_paths.clone();
+            for (from, to) in &set.renamed_paths {
+                set.possible_dirty_paths.push(from.clone());
+                set.possible_dirty_paths.push(to.clone());
+            }
+            set.possible_dirty_paths = dedup_paths(std::mem::take(&mut set.possible_dirty_paths));
+        }
+        set
+    }
+
+    pub(crate) fn for_paths(
+        paths: impl IntoIterator<Item = PathBuf>,
+        writable_roots: &[(PathBuf, PathBuf)],
+        default_root: &Path,
+        effects: EditEffects,
+        rollback: RollbackState,
+    ) -> Self {
+        let changed_paths = dedup_paths(paths.into_iter().collect());
+        let affected_roots = affected_roots(changed_paths.iter(), writable_roots, default_root);
+        let possible_dirty_paths = if matches!(effects, EditEffects::Unknown)
+            || matches!(rollback, RollbackState::Incomplete | RollbackState::Unknown)
+        {
+            changed_paths.clone()
+        } else {
+            Vec::new()
+        };
+        Self {
+            changed_paths,
+            possible_dirty_paths,
+            affected_roots,
+            effects,
+            rollback,
+            ..Self::default()
+        }
+    }
+}
+
+fn dedup_paths(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort();
+    paths.dedup();
+    paths
+}
+
+fn affected_roots<'a>(
+    paths: impl IntoIterator<Item = &'a PathBuf>,
+    writable_roots: &[(PathBuf, PathBuf)],
+    default_root: &Path,
+) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for path in paths {
+        let root = writable_roots
+            .iter()
+            .filter(|(norm, canon)| path.starts_with(norm) || path.starts_with(canon))
+            .max_by_key(|(norm, canon)| norm.components().count().max(canon.components().count()))
+            .map(|(_, canon)| canon.clone())
+            .unwrap_or_else(|| default_root.to_path_buf());
+        roots.push(root);
+    }
+    dedup_paths(roots)
+}
+
+#[cfg(test)]
+mod mutation_set_tests {
+    use super::*;
+
+    #[test]
+    fn collects_write_delete_rename_and_roots() {
+        let root = PathBuf::from("C:/repo");
+        let extra = PathBuf::from("C:/repo/child");
+        let mut write = PlannedWrite::new_write(root.join("a.txt"), "a.txt".into(), true);
+        write.request_indices = vec![2];
+        let mut delete = PlannedWrite::new_delete(root.join("gone.txt"), "gone.txt".into());
+        delete.request_indices = vec![4];
+        let mut rename = PlannedWrite::new_move_rename(
+            extra.join("old.txt"),
+            "child/old.txt".into(),
+            MoveDestination::new(
+                extra.join("new.txt"),
+                "child/new.txt".into(),
+                DiskSnapshot::Absent,
+            ),
+        );
+        rename.request_indices = vec![1];
+
+        let set = MutationSet::from_plans(
+            &[write, delete, rename],
+            &[(root.clone(), root.clone()), (extra.clone(), extra.clone())],
+            &root,
+            EditEffects::Applied,
+            RollbackState::NotRun,
+        );
+        assert_eq!(
+            set.created_paths,
+            vec![root.join("a.txt"), extra.join("new.txt")]
+        );
+        assert_eq!(set.deleted_paths, vec![root.join("gone.txt")]);
+        assert_eq!(set.renamed_paths.len(), 1);
+        assert_eq!(set.applied_edit_indices, vec![1, 2, 4]);
+        assert_eq!(set.affected_roots, vec![root, extra]);
+        assert!(set.possible_dirty_paths.is_empty());
+    }
+
+    #[test]
+    fn unknown_effects_mark_all_mutation_paths_dirty() {
+        let root = PathBuf::from("C:/repo");
+        let mut rename = PlannedWrite::new_move_rename(
+            root.join("old"),
+            "old".into(),
+            MoveDestination::new(root.join("new"), "new".into(), DiskSnapshot::Absent),
+        );
+        rename.request_indices = vec![0];
+        let set = MutationSet::from_plans(
+            &[rename],
+            &[(root.clone(), root.clone())],
+            &root,
+            EditEffects::Unknown,
+            RollbackState::Unknown,
+        );
+        assert_eq!(set.possible_dirty_paths.len(), 2);
+        assert_eq!(set.rollback, RollbackState::Unknown);
+    }
 }
 
 impl EditEffects {

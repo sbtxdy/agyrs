@@ -153,7 +153,7 @@ agyrs verify --record --session-id dev -- cargo test -p agyrs-core invalidate_pa
 | 修改代码 | `apply_edits`、`rename_symbol`、`code_actions` |
 | 查看、比较或撤回改动 | `changes`、`verify_delta`、`checkpoint` |
 | 执行命令和找回输出 | `exec`、`exec_batch`、`log_read` |
-| 在同一连接上管理作业 | `job_start`、`job_wait`、`job_list`、`job_write`、`job_kill` |
+| 在同一连接上管理作业 | `job_start`、`job_wait`、`job_list`、`job_kill`、`log_read` |
 
 Codex 默认启用作业工具。Antigravity 可通过 [`-ShellTools`](plugin/README.md#antigravity-settings) 选择。
 未启用 `job_wait` 时，MCP 的 `exec` 和 `exec_batch` 同步执行，超时上限为 120 秒。脚本可选 Git Bash、PowerShell 7 或 Python。
@@ -169,7 +169,6 @@ Codex 默认启用作业工具。Antigravity 可通过 [`-ShellTools`](plugin/RE
 | `AGYRS_INDEX_DISK_CACHE=0` | 停用磁盘索引复用。默认缓存可能包含源码。 |
 | `AGYRS_MAX_INLINE_BYTES` | 设置单次响应的字节上限，建议不超过客户端限制。 |
 | `AGYRS_SHELL_SCRUB_ENV=1` | 过滤子进程继承的环境变量。Codex 默认启用，Antigravity 安装时加 `-ScrubEnv`。 |
-| `AGYRS_HOT_RELOAD=1` | 为 Codex 启用热重载。Antigravity 默认启用。 |
 
 ## 升级
 
@@ -177,8 +176,7 @@ Antigravity 默认安装到 `~/.gemini/config/plugins/agyrs/`。Codex 市场包�
 在原同步命令后加 `-DryRun` 预览升级。预览会列出将移除的顶层规则和技能，可能不会逐一显示目录内的文件。
 Antigravity 默认保留自定义的 `rules/AGENTS.md` 和 `hooks.json`。详见[受管文件与自定义钩子](plugin/README.md#upgrade-and-file-ownership)。
 
-确认后去掉 `-DryRun` 执行升级。开启热重载且版本兼容时，服务会在空闲时切换。
-未开启热重载的会话需要重启。可在插件安装目录运行 `.\bin\agyrs.exe reload --status --json` 查看切换进度。
+确认后去掉 `-DryRun` 执行升级。安装器会原子替换二进制，已经运行的 MCP 会话继续服务到退出。新开会话后才会加载替换后的版本。
 
 ## 常见问题
 

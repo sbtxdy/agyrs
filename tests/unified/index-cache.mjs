@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -42,7 +42,7 @@ function fixture(t) {
     await client.connect({
       command: executable, args: ['mcp', '--workspace', cwd, '--profile', 'code', '--read-only'], cwd,
       env: buildIsolatedEnv(state, {
-        TEMP: temp, TMP: temp, AGYRS_INDEX_DISK_CACHE: flag, AGYRS_HOT_RELOAD: '0',
+        TEMP: temp, TMP: temp, AGYRS_INDEX_DISK_CACHE: flag,
         AGYRS_LSP_DISABLE: '1', AGYRS_WATCHER_IDLE_SECS: '180', AGYRS_PLUGIN_DATA: pluginData, PLUGIN_DATA: pluginData,
         ...overrides,
       }),
@@ -99,7 +99,7 @@ test('disk cache disabled prevents full searches publishing snapshots', options,
   assert.equal(snapshot('disabled'), null)
 })
 
-test('default and disabled scoped readers bypass a published snapshot while opt-in readers reuse it', options, async t => {
+test('default and disabled scoped readers bypass a published private V2 snapshot while opted-in readers reuse it', options, async t => {
   const { open, close, search, snapshot } = fixture(t)
   const seed = await open('published', null)
   assert.match(await search(seed, pattern, false), /module_0\.rs/)
@@ -166,7 +166,7 @@ test('watchers and a restarted scoped reader reject stale content after a same-s
 
 test('a warm watched search rechecks ancestor ignore rule changes', options, async t => {
   const { cwd, open, close } = fixture(t)
-  const client = await open('ancestor-rule', '0', 'ancestor-rule', { AGYRS_NATIVE_WATCH: '1' })
+  const client = await open('ancestor-rule', '0', 'ancestor-rule')
   const shadow = join(cwd, 'shadow.rs')
   writeFileSync(shadow, 'fn warm_rule_marker_17() {}\n')
   const queries = [
@@ -200,96 +200,4 @@ test('a warm watched search rechecks ancestor ignore rule changes', options, asy
     await assertSearch(true)
   }
   await close(client)
-})
-
-async function sharedFixture(t) {
-  const { sandbox, cwd, file, open, close, search, snapshot } = fixture(t)
-  const shared = join(sandbox, 'agyrs-shared', 'index-cache')
-  const start = (name, profile, flag = '1') => open(name, flag, name, {
-    LOCALAPPDATA: sandbox, AGYRS_HOST_PROFILE: profile, AGYRS_INDEX_SHARED: '1',
-    AGYRS_NATIVE_WATCH: '1',
-  })
-  const writer = await start('writer', 'antigravity')
-  assert.match(await search(writer, pattern, false), /module_0\.rs/)
-  const name = await until(() => existsSync(shared) && readdirSync(shared).find(f => f.endsWith('.v3.bin')), 10000, 'missing V3 snapshot')
-  const path = join(shared, name)
-  const bytes = readFileSync(path)
-  assert.equal(bytes.toString('ascii', 0, 8), 'AGYIC003')
-  assert.equal(bytes.readUInt32LE(40), files + 1)
-  assert.equal(snapshot('writer'), null)
-  await close(writer)
-  return { cwd, file, close, search, snapshot, start, path, bytes }
-}
-
-test('V3 text and symbol results match disk after an offline rename and same-size, same-mtime replacement', options, async t => {
-  const { cwd, file, close, search, start, path, bytes } = await sharedFixture(t)
-  const peer = await start('peer', 'codex')
-  assert.match(await search(peer), /module_0\.rs/)
-  await close(peer)
-
-  const prior = statSync(file, { bigint: true })
-  const source = readFileSync(file, 'utf8')
-  renameSync(file, join(cwd, 'module_x.rs'))
-  writeFileSync(file, source.replace(pattern, updated), { flag: 'wx' })
-  utimesSync(file, modified, modified)
-  const replacement = statSync(file, { bigint: true })
-  assert.equal(replacement.size, prior.size)
-  assert.equal(replacement.mtimeNs, prior.mtimeNs)
-
-  const readers = [await start('peer', 'codex'), await start('direct', 'codex', '0')]
-  const before = readOperations(readers)
-  for (const [needle, expected] of [[pattern, 'module_x.rs'], [updated, 'module_0.rs']]) {
-    const symbol = needle.slice(0, -2)
-    const queries = [
-      { type: 'text', pattern: needle, file_type: 'rs' },
-      // Exclude fuzzy matches such as probe_10_17 while keeping both paths in scope.
-      { type: 'symbol', pattern: symbol, file_type: 'rs', glob: 'module_?.rs' },
-    ]
-    const [shared, direct] = await Promise.all(readers.map(async client => {
-      const response = await call(client, 'batch_search', { cwd, queries })
-      const output = text(response)
-      assert.ok(!response.isError, output)
-      assert.doesNotMatch(output, /incomplete scan|truncated/)
-      return output
-    }))
-    assert.equal(shared, direct)
-    assert.ok(shared.includes('pub fn ' + needle + ' {}'), shared)
-    assert.deepEqual(shared.match(/^module_\w+\.rs.*$/gm), [expected, expected + ':1: fn ' + symbol], shared)
-  }
-  const [reused, cold] = readOperations(readers).map((count, i) => count - before[i])
-  assert.ok(reused < files && cold >= files, 'unchanged sources must reuse V3: ' + [reused, cold])
-  await Promise.all(readers.map(close))
-  assert.deepEqual(readFileSync(path), bytes)
-})
-
-test('independent hosts reuse a V3 generation and reject changed sources and damaged snapshots', options, async t => {
-  const { cwd, file, close, search, snapshot, start, path, bytes } = await sharedFixture(t)
-  const peer = await start('peer', 'codex')
-  const disabled = await start('disabled', 'codex', '0')
-  const readers = [peer, disabled]
-  const before = readOperations(readers)
-  const results = await Promise.all(readers.map(client => search(client)))
-  assert.match(results[0], /module_0\.rs/)
-  assert.equal(results[0], results[1])
-  const [reused, cold] = readOperations(readers).map((v, i) => v - before[i])
-  assert.ok(cold - reused >= files, 'V3 scoped reuse: ' + [reused, cold])
-  await Promise.all(readers.map(close))
-  assert.equal(snapshot('peer'), null)
-  assert.deepEqual(readFileSync(path), bytes)
-  const prior = statSync(file)
-  writeFileSync(file, readFileSync(file, 'utf8').replace(pattern, updated))
-  utimesSync(file, modified, modified)
-  assert.equal(statSync(file).size, prior.size)
-  assert.equal(statSync(file).mtimeMs, prior.mtimeMs)
-  const restart = await start('restart', 'codex')
-  assert.match(await search(restart, updated), /module_0\.rs/)
-  assert.doesNotMatch(await search(restart), /module_0\.rs/)
-  await close(restart)
-  bytes[44] ^= 1
-  writeFileSync(path, bytes)
-  const damaged = await start('damaged', 'antigravity')
-  assert.match(await search(damaged, updated), /module_0\.rs/)
-  assert.doesNotMatch(await search(damaged), /module_0\.rs/)
-  await close(damaged)
-  assert.equal(existsSync(join(cwd, '.agyrs')), false)
 })

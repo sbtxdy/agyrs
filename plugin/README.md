@@ -4,9 +4,9 @@ This directory holds the Antigravity plugin manifest (`plugin.json`), logo (`ass
 
 ## Antigravity defaults
 
-- **15 default MCP tools** (plus optional `job_start`/`job_wait`/`job_list`/`job_kill`/`job_write` via `-ShellTools`):
+- **15 default MCP tools** (plus optional `job_start`/`job_wait`/`job_list`/`job_kill` via `-ShellTools`):
   - **5 eager**: `batch_search`, `apply_edits`, `quick_outline`, `read_slices`, `exec`
-  - **10 lazy** tools include `analyze` (static `task_context` and repository analysis, LSP `diagnostics`/`semantic_refs`), `inspect` (definition, type, implementations, callers, tests), `trace` (function paths), `verify_delta` (recorded results only, available in `all` and `code+verify`), `code_actions` (quick fix preview and CAS), `checkpoint` (unified session rollback), `changes` (read-only task evidence), `rename_symbol` (cross-file LSP + CAS edit), `exec_batch` (DAG runner), `log_read` (retained log paging)
+  - **10 lazy** tools include `analyze` (static `task_context` and repository analysis, LSP `diagnostics`/`semantic_refs`), `inspect` (definition, type, implementations, callers, tests), `trace` (function paths), `verify_delta` (recorded results only, available in `all` and `code+verify`), `code_actions` (quick fix preview and CAS), `checkpoint` (unified session rollback), `changes` (read-only task evidence), `rename_symbol` (cross-file LSP + CAS edit), `exec_batch` (independent parallel commands), `log_read` (retained log paging)
 - **Lazy LSP Proxy CLI (`AGYRS_LSP_DISABLE=1` to opt out)**: Auto-detects `rust-analyzer`, `typescript-language-server` / `tsgo` / TS 7 `tsc.exe --lsp`, `pyright` / `basedpyright`, `gopls`, and `clangd` on demand for `inspect`, `code_actions`, `trace(semantic: true)`, `agyrs diagnostics`, `agyrs semantic-refs`, `agyrs lsp`, and atomic `rename_symbol`. For C/C++, agyrs searches absolute local `PATH` entries outside the project for `clangd.exe` with `--enable-config=false`. Set `AGYRS_LSP_CPP_BIN` to a trusted absolute executable path to override discovery.
 - The two skills are [`agyrs-code-intel`](../skills/agyrs-code-intel/SKILL.md) for snapshots, search, AST slices, `analyze` and LSP queries, and [`agyrs-edit-shell`](../skills/agyrs-edit-shell/SKILL.md) for atomic edits, `rename_symbol`, checkpoints, Windows shell commands and diagnostics.
 - **4 lifecycle hooks** (`hooks.template.json`): `SessionStart` (`session-start`), `PreToolUse` (`hook-pre-tool` on `edit_file|write_file`), `PostToolUse` (`hook-post-tool` on `edit_file|write_file`), and `PreInvocation` (`hook-pre-invocation`).
@@ -14,7 +14,7 @@ This directory holds the Antigravity plugin manifest (`plugin.json`), logo (`ass
 
 ## Codex defaults
 
-[Codex](../codex/mcp.json) starts `./bin/agyrs.exe` from the plugin root. It enables 20 MCP tools including the five `job_*` tools and marks `batch_search`, `read_slices` and `exec` eager. It defaults to `AGYRS_OUTPUT_PROFILE=adaptive`, `AGYRS_SHELL_REQUIRE_CWD=1` and `AGYRS_SHELL_SCRUB_ENV=1`.
+[Codex](../codex/mcp.json) starts `./bin/agyrs.exe` from the plugin root. It enables 19 MCP tools including four `job_*` tools and marks `batch_search`, `read_slices` and `exec` eager. It defaults to `AGYRS_OUTPUT_PROFILE=adaptive`, `AGYRS_SHELL_REQUIRE_CWD=1` and `AGYRS_SHELL_SCRUB_ENV=1`.
 
 The [managed hooks](../codex/hooks.json) call `agyrs.exe hook-codex <Event>` from `$env:PLUGIN_ROOT\bin`. They handle `SessionStart`, `UserPromptSubmit`, and the `PreToolUse` and `PostToolUse` events for `apply_patch`.
 
@@ -52,7 +52,8 @@ Use `-PluginDir <dir>` for the Antigravity installation and `-CodexDir <dir>` fo
 
 - `-SkipShell` selects the code-only profile and `AGENTS.windows-code.md`. The unified profile uses `AGENTS.windows.md`.
 - `-ReadPreviewLines 150` enables the optional preview for unbounded, numbered source reads. New installs default to off. Use `0` to disable it, `-DryRun` to preview or `-Verify` to check. A normal upgrade without the option preserves existing hooks. With this option, the installer refuses to overwrite custom hooks even with `-ForceTemplates`. To merge by hand, copy the top-level `agyrs-read-preview` group from [the template](hooks.read-preview.template.json) alongside `agyrs-invalidate` in `hooks.json`. Replace `__AGYRS_BIN_CMD__` with the same JSON-escaped executable path used by `agyrs-invalidate` and `__AGYRS_READ_PREVIEW_LINES__` with a positive line count. Remove just the preview group to disable it.
-- `-ShellTools <csv>` selects a subset of `exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill,job_write`. Enable both `job_start` and `job_write` to opt into interactive stdin. Keep `job_wait` and `job_kill` available to read and stop the child. Use `-ShellEagerTools <csv|none>` to change the default eager selection of `exec`. Windows host diagnostics run through the CLI.
+- `-ShellTools <csv>` selects a subset of `exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill`. Background jobs use one-shot `stdin` supplied to `job_start`; `job_wait` and `job_kill` remain available to read and stop the child. Use `-ShellEagerTools <csv|none>` to change the default eager selection of `exec`. Windows host diagnostics run through the CLI.
+- `exec_batch` runs independent commands with a concurrency limit and optional `fail_fast`. Dependency fields, cross-command `$OUT_*`/`$FILE_*` values and `resume_id` are retired and rejected by the strict schema. `ready.port` remains available for background service ownership checks. `ready.text`, `abort_on_text` and `abort_on_error` are retired.
 - For ACP eager-loading errors, use `pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity -ToolLoading lazy`. This removes the `tools` block and passes `--eager-tools none`. Review any custom per-tool settings first. Use `-ToolLoading eager` to restore preloading.
 - `-ShellBashPath <bash.exe>` selects Git Bash. `-ScrubEnv` filters inherited variables and `-PreserveEnv <csv>` adds exceptions while filtering is active. `ANTIGRAVITY_*` stays excluded. Use `-ScrubEnv:$false` to restore the default.
 
@@ -70,11 +71,11 @@ The installer preserves unrelated Antigravity MCP entries and custom hooks in th
 
 For Antigravity alone, `node scripts/verify-install.mjs --binary-path <exe>` checks the installed engine against a specific file, including from a ZIP. In a source checkout, `--check-source` also checks managed files and reports Git revision drift. Without an explicit binary, it compares the local `release/agyrs.exe` if present under `CARGO_TARGET_DIR` (default `target`, relative to the repository root). `--strict-source` makes Git revision and local build hash differences fail verification.
 
-### Hot reload
+### Upgrades
 
-Antigravity enables `--hot-reload` by default. Set `"AGYRS_HOT_RELOAD": "0"` in the `env` block of `mcp_config.json` to opt out. Codex requires `AGYRS_HOT_RELOAD=1` **before startup**. Use `-NoReload` to skip notifications for one sync. Active supervisors switch compatible workers when idle. Sessions without a supervisor need a restart to load the new engine.
+Plugin synchronization writes the new engine to a temporary path, verifies its SHA-256, and atomically replaces the old `.exe` by renaming within the same directory. A running MCP process continues to serve until it exits. Newly opened sessions load the replacement binary. Synchronization also removes retired `--hot-reload`, `--hot-reload-worker` and `AGYRS_HOT_RELOAD` entries from preserved host configurations.
 
-From the Antigravity installation root or a managed Codex version directory, use `.\bin\agyrs.exe reload --status --json` to check that package. For a manual Codex switch, use `.\bin\agyrs.exe reload --codex-version <target-version-name> --expected-sha256 <64-hex-digits>`. Add `--plugin-dir <original-or-active-version-directory>` to limit the supervisors selected.
+There is no in-process worker handoff or `agyrs reload` command. Use `-DryRun` to inspect the planned replacement and configuration migration, then start a new host session after installation.
 
 Run `.\bin\agyrs.exe doctor --json` to inspect `server.plugin_version`, `server.package_version` and `server.git_sha`. The Codex manifest uses a generated version with a content fingerprint, so its version can differ from the engine's package version.
 

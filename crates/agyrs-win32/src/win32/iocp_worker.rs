@@ -2,9 +2,8 @@
 //! release its corresponding read buffer, including after cancellation or a sink panic.
 
 use super::{
-    DirectorySlot, IocpReactor, JobSlot, PinnedOverlappedRead, PipeSlot, ReactorCmd, TAG_DIRECTORY,
-    TAG_JOB, TAG_MASK, TAG_PIPE, directory, handle_cmd, handle_job_completion,
-    handle_pipe_completion,
+    IocpReactor, JobSlot, PinnedOverlappedRead, PipeSlot, ReactorCmd, TAG_JOB, TAG_MASK, TAG_PIPE,
+    handle_cmd, handle_job_completion, handle_pipe_completion,
 };
 use std::collections::{HashMap, VecDeque};
 use std::mem;
@@ -23,7 +22,6 @@ pub(super) struct Completion {
 struct Worker {
     pipes: HashMap<usize, PipeSlot>,
     jobs: HashMap<usize, JobSlot>,
-    directories: HashMap<usize, DirectorySlot>,
     commands: VecDeque<ReactorCmd>,
     draining: HashMap<usize, PinnedOverlappedRead>,
 }
@@ -46,12 +44,7 @@ pub(super) fn run(reactor: &IocpReactor, mut dequeue: impl FnMut(u32) -> Option<
 impl Worker {
     fn handle_commands(&mut self) {
         while let Some(command) = self.commands.pop_front() {
-            handle_cmd(
-                command,
-                &mut self.pipes,
-                &mut self.jobs,
-                &mut self.directories,
-            );
+            handle_cmd(command, &mut self.pipes, &mut self.jobs);
         }
     }
 
@@ -69,7 +62,7 @@ impl Worker {
         dequeue: &mut impl FnMut(u32) -> Option<Completion>,
     ) -> bool {
         loop {
-            let idle = self.pipes.is_empty() && self.jobs.is_empty() && self.directories.is_empty();
+            let idle = self.pipes.is_empty() && self.jobs.is_empty();
             {
                 let mut shared = reactor.shared.lock();
                 shared.active_pipes = self.pipes.len() + self.draining_pipes();
@@ -102,9 +95,6 @@ impl Worker {
                 continue;
             }
             match key & TAG_MASK {
-                TAG_DIRECTORY => {
-                    directory::complete(&mut self.directories, key, ov_ptr, error, bytes)
-                }
                 TAG_PIPE => handle_pipe_completion(error, bytes, key, ov_ptr, &mut self.pipes),
                 TAG_JOB => {
                     if !self.jobs.contains_key(&key) {
@@ -122,10 +112,6 @@ impl Worker {
     fn interrupt(&mut self, reactor: &IocpReactor) -> bool {
         let drain_failed = !self.draining.is_empty();
         let mut interrupted = Vec::new();
-        let mut interrupted_directories = Vec::new();
-        for (key, slot) in self.directories.drain() {
-            interrupted_directories.push(slot.interrupt(key, &mut self.draining));
-        }
         for (key, mut slot) in self.pipes.drain() {
             slot.cancel_io();
             if slot.overlapped.in_flight() {
@@ -150,9 +136,6 @@ impl Worker {
 
         // A failing sink must not prevent notification of any other waiter. No reactor lock is
         // held while calling sinks, which can themselves drop registrations or enqueue work.
-        for interrupt in interrupted_directories {
-            let _ = catch_unwind(AssertUnwindSafe(interrupt));
-        }
         for sink in interrupted {
             let _ = catch_unwind(AssertUnwindSafe(move || sink.on_interrupted()));
         }

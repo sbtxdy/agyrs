@@ -15,16 +15,14 @@ use super::options::{
 };
 use super::pack::PackFlags;
 use super::refs::RefsFlags;
-use super::repo_map::RepoMapFlags;
 use super::semantic_refs::SemanticRefsFlags;
 use crate::lsp_tools::{DEFAULT_LSP_RESULTS, MAX_LSP_CHARS, MAX_RESULTS_CEILING, MIN_LSP_CHARS};
 use crate::tools::{ANALYZE_ACTIONS, ANALYZE_PATH_LIMITS};
 use agyrs_analyze::{
     DEFAULT_CALLERS_PER_SYMBOL, DEFAULT_DEP_GRAPH_DEPTH, DEFAULT_PACK_FILES, DEFAULT_REFS_RESULTS,
-    DEFAULT_REPO_MAP_FILES, MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_PACK_FILES,
-    MAX_PACK_GLOBS, MAX_REFS_RESULTS, MAX_REPO_MAP_FILES, MAX_REPO_MAP_PATHS,
-    MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES, MIN_REFS_RESULTS,
-    MIN_REPO_MAP_FILES, run_analyze,
+    MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_PACK_FILES, MAX_PACK_GLOBS,
+    MAX_REFS_RESULTS, MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES,
+    MIN_REFS_RESULTS, run_analyze,
 };
 use agyrs_core::limits::{DEFAULT_INLINE_MAX_BYTES, MCP_CALL_BUDGET_SEC, MIN_INLINE_MAX_BYTES};
 use agyrs_outline::TreeSitterAstAnalyzer;
@@ -124,21 +122,8 @@ const ACTION_FLAGS: &[(&str, &str)] = &[
         "include_imports",
         "--no-imports             Hide import-only lines",
     ),
-    (
-        "focus",
-        "--focus <PATH>           PageRank seed file or directory",
-    ),
     ("diff", "--diff[=bool]            Seed from git diff"),
-    ("mode", "-m, --mode <MODE>        auto | signatures | names"),
     ("max_files", "--max-files <N>          Max files to render"),
-    (
-        "exported_only",
-        "--exported-only[=bool]   Prefer exported symbols only",
-    ),
-    (
-        "exported_only",
-        "--all-symbols            Include non-exported symbols",
-    ),
     ("include", "--include <GLOB>         Include glob filter"),
     ("exclude", "--exclude <GLOB>         Exclude glob filter"),
     (
@@ -177,7 +162,7 @@ fn path_help(action: Option<&str>) -> String {
     }
 }
 
-fn flag_limits(field: &str, action: Option<&str>) -> String {
+fn flag_limits(field: &str, _action: Option<&str>) -> String {
     match field {
         "max_callers_per_symbol" => format!(
             " ({MIN_CALLERS_PER_SYMBOL}..={MAX_CALLERS_PER_SYMBOL}, default: {DEFAULT_CALLERS_PER_SYMBOL})"
@@ -186,21 +171,10 @@ fn flag_limits(field: &str, action: Option<&str>) -> String {
             " ({MIN_DEP_GRAPH_DEPTH}..={MAX_DEP_GRAPH_DEPTH}, default: {DEFAULT_DEP_GRAPH_DEPTH})"
         ),
         "from_deps" => format!(" ({MIN_DEP_GRAPH_DEPTH}..={MAX_DEP_GRAPH_DEPTH}, pack_context)"),
-        "focus" => format!(" (repeatable, max {MAX_REPO_MAP_PATHS})"),
         "include" | "exclude" => format!(" (repeatable, max {MAX_PACK_GLOBS})"),
-        "max_files" => match action {
-            Some("repo_map") => format!(
-                " ({MIN_REPO_MAP_FILES}..={MAX_REPO_MAP_FILES}, default: {DEFAULT_REPO_MAP_FILES})"
-            ),
-            Some("pack_context") => {
-                format!(" ({MIN_PACK_FILES}..={MAX_PACK_FILES}, default: {DEFAULT_PACK_FILES})")
-            }
-            _ => format!(
-                " ({}..={}, repo_map max {MAX_REPO_MAP_FILES}, pack_context max {MAX_PACK_FILES})",
-                MIN_REPO_MAP_FILES.min(MIN_PACK_FILES),
-                MAX_REPO_MAP_FILES.max(MAX_PACK_FILES)
-            ),
-        },
+        "max_files" => format!(
+            " ({MIN_PACK_FILES}..={MAX_PACK_FILES}, default: {DEFAULT_PACK_FILES})"
+        ),
         _ => String::new(),
     }
 }
@@ -264,6 +238,12 @@ pub(super) fn help_text(action: Option<&str>) -> String {
 
 fn parse_action_flag(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
+    if trimmed == "repo_map" {
+        return Err(
+            "action 'repo_map' is retired; use task_context with dep_graph and quick_outline instead."
+                .to_owned(),
+        );
+    }
     if ANALYZE_ACTIONS.contains(&trimmed) {
         Ok(trimmed.to_owned())
     } else {
@@ -309,8 +289,6 @@ struct AnalyzeCliArgs {
     dep_graph: DepGraphFlags,
     #[command(flatten)]
     refs: RefsFlags,
-    #[command(flatten)]
-    repo_map: RepoMapFlags,
     #[command(flatten)]
     pack: PackFlags,
     #[command(flatten)]
@@ -370,7 +348,6 @@ fn parse_analyze_cli(args: &[String]) -> Result<Option<ParsedAnalyzeCli>, CliOut
     cli.diff_impact.insert_into_payload(&mut overrides);
     cli.dep_graph.insert_into_payload(&mut overrides);
     cli.refs.insert_into_payload(&mut overrides);
-    cli.repo_map.insert_into_payload(&mut overrides);
     cli.pack.insert_into_payload(&mut overrides);
     cli.diagnostics.insert_into_payload(&mut overrides);
     cli.semantic_pos.insert_into_payload(&mut overrides);
@@ -534,20 +511,12 @@ mod tests {
 
     #[test]
     fn analyze_help_uses_action_specific_limits_and_distinguishes_scope_from_target() {
-        for (action, min, max, default) in [
-            (
-                "repo_map",
-                MIN_REPO_MAP_FILES,
-                MAX_REPO_MAP_FILES,
-                DEFAULT_REPO_MAP_FILES,
-            ),
-            (
-                "pack_context",
-                MIN_PACK_FILES,
-                MAX_PACK_FILES,
-                DEFAULT_PACK_FILES,
-            ),
-        ] {
+        for (action, min, max, default) in [(
+            "pack_context",
+            MIN_PACK_FILES,
+            MAX_PACK_FILES,
+            DEFAULT_PACK_FILES,
+        )] {
             let help = help_text(Some(action));
             let limits = format!("({min}..={max}, default: {default})");
             assert!(
@@ -557,7 +526,6 @@ mod tests {
             );
         }
         for (action, flag, limit) in [
-            ("repo_map", "--focus <PATH>", MAX_REPO_MAP_PATHS),
             ("pack_context", "--include <GLOB>", MAX_PACK_GLOBS),
             ("pack_context", "--exclude <GLOB>", MAX_PACK_GLOBS),
         ] {
@@ -731,27 +699,14 @@ mod tests {
             json_out.stdout
         );
 
-        let flag_out = run_analyze_cli(
-            &vec_s(&[
-                "--cwd",
-                &cwd,
-                "--no-ipc",
-                "--action",
-                "repo_map",
-                "--exported-only=false",
-                "--max-files",
-                "5",
-            ]),
+        let retired = run_analyze_cli(
+            &vec_s(&["--cwd", &cwd, "--no-ipc", "--action", "repo_map"]),
             None,
         )
         .await
-        .expect("flag mode ok");
-        assert_eq!(flag_out.exit_code, 0, "stderr={}", flag_out.stderr);
-        assert!(
-            flag_out.stdout.contains("src/lib.rs"),
-            "{}",
-            flag_out.stdout
-        );
+        .expect_err("retired repo_map should fail");
+        assert_eq!(retired.exit_code, 2);
+        assert!(retired.stderr.contains("repo_map") && retired.stderr.contains("retired"));
 
         let err = run_analyze_cli(&vec_s(&["--cwd", &cwd, "--no-ipc"]), None)
             .await

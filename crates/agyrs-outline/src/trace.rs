@@ -441,7 +441,6 @@ mod tests {
             "demo.java",
             "class Main { void root() { next(); obj.next(); } }",
         );
-        #[cfg(feature = "full")]
         check("demo.rb", "def root\n  next_fn()\n  obj.next_fn()\nend");
     }
 
@@ -453,11 +452,8 @@ mod tests {
             ("demo.c", "void root() { next(); }"),
             ("demo.go", "package demo\nfunc root() { next() }\n"),
             ("demo.java", "class Main { void root() { next(); } }"),
-            #[cfg(feature = "full")]
             ("demo.cs", "class Main { void root() { next(); } }"),
-            #[cfg(feature = "full")]
             ("demo.php", "<?php function root() { next(); }"),
-            #[cfg(feature = "full")]
             ("demo.rb", "def root\n  next_fn()\nend"),
             ("demo.ps1", "function root { next-function }"),
         ] {

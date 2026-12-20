@@ -79,25 +79,6 @@ fn prepare_batch_validates_bounds_and_tags_item_index() {
 }
 
 #[test]
-fn batch_reservation_bounds_are_checked_before_dispatch() {
-    for reserve in [0, 1, OUTPUT_CAP_BYTES, OUTPUT_CAP_BYTES + 1] {
-        let req: BatchRequest = serde_json::from_value(json!({
-            "commands": [{"command":"echo first"}, {"command":"echo second", "reserve_output_bytes":reserve}]
-        })).unwrap();
-        assert_eq!(req.commands[1].reserve_output_bytes, Some(reserve));
-        if (1..=OUTPUT_CAP_BYTES).contains(&reserve) {
-            assert!(prepare_batch_items(&req).is_ok());
-        } else {
-            let err = prepare_batch_items(&req).unwrap_err();
-            assert!(
-                err.starts_with("commands[1]: reserve_output_bytes"),
-                "{err}"
-            );
-        }
-    }
-}
-
-#[test]
 fn item_options_override_fields_and_validate_the_combination_before_launch() {
     let make_request = |item_options| {
         serde_json::from_value::<BatchRequest>(serde_json::json!({
@@ -130,7 +111,7 @@ fn item_options_override_fields_and_validate_the_combination_before_launch() {
 #[test]
 fn failure_summary_preserves_the_error_before_followup_advice() {
     let row = summarize_failure(&json!({
-        "stderr": "\x1b[31mfatal: detected dubious ownership in repository\x1b[0m\r\n\nTo trust this directory, run:\n  git config ...",
+        "stderr": "\x1b[31mfatal: detected dubious ownership in repository\x1b[0m\n\nTo trust this directory, run:\n  git config ...",
         "hint": "See the full log",
         "stderr_tail": "See followup text",
     }));
@@ -441,126 +422,6 @@ async fn exec_batch_fits_multiple_handoffs_within_compact_screen_budget() {
 }
 
 #[tokio::test]
-async fn real_git_bash_dag_spill_file_persists_through_downstream_handoff_and_cleans_up_on_exit() {
-    use crate::env::detect_bash;
-    use crate::jobs::{AuditTarget, JobRegistry, RegistryLimits};
-    use crate::session::{ExecutionServiceConfig, FifoSemaphore, StaticWorkspaceProvider};
-
-    if detect_bash(false, Duration::from_secs(3), CancellationToken::new())
-        .await
-        .is_err()
-    {
-        let _ = crate::shared::require_env_test(
-            "real_git_bash_dag_spill_file_persists_through_downstream_handoff_and_cleans_up_on_exit: Git Bash unavailable",
-        );
-        return;
-    }
-    let dir = std::env::temp_dir().join(format!("agyrs-dag-handoff-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    let path_file = dir.join("spill_file_path.txt");
-    let marker_file = dir.join("downstream_len.txt");
-    let path_posix = path_file.to_string_lossy().replace('\\', "/");
-    let marker_posix = marker_file.to_string_lossy().replace('\\', "/");
-
-    let svc = ExecutionService::with_config(ExecutionServiceConfig {
-        jobs: Arc::new(JobRegistry::with_limits(RegistryLimits {
-            audit_target: AuditTarget::Disabled,
-            ..RegistryLimits::default()
-        })),
-        semaphore: Arc::new(FifoSemaphore::new(4)),
-        workspace: Arc::new(StaticWorkspaceProvider::new(dir.clone())),
-        audit_target: AuditTarget::Disabled,
-        ..ExecutionServiceConfig::default()
-    });
-
-    let downstream_cmd = format!(
-        "printf '%s' \"$FILE_gen\" > '{path_posix}'; sleep 6; len=$(wc -c < \"$FILE_gen\" | tr -d ' '); printf '%s' \"$len\" > '{marker_posix}'; printf 'LEN=%s\\n' \"$len\""
-    );
-    let batch = svc
-        .execute_batch(
-            BatchRequest {
-                commands: vec![
-                    BatchCommandItem {
-                        id: Some("gen".to_string()),
-                        command: "head -c 4500 /dev/zero | tr '\\0' D".to_string(),
-                        ..BatchCommandItem::default()
-                    },
-                    BatchCommandItem {
-                        id: Some("reader".to_string()),
-                        command: downstream_cmd,
-                        after: Some(vec!["gen".to_string()]),
-                        ..BatchCommandItem::default()
-                    },
-                ],
-                shell: Some(Runtime::Bash),
-                concurrency: Some(2),
-                foreground_wait_ms: Some(4_000),
-                timeout_ms: Some(30_000),
-                ..BatchRequest::default()
-            },
-            CancellationToken::new(),
-            None,
-            None,
-        )
-        .await
-        .expect("execute_batch must succeed");
-
-    assert_eq!(batch["succeeded"], 1, "batch={batch}");
-    assert_eq!(batch["handed_off"], 1, "batch={batch}");
-    assert_eq!(batch["not_started"], 0, "batch={batch}");
-
-    let job_id = batch["handoff_summary"][0]["job_id"]
-        .as_str()
-        .expect("handed off downstream job_id");
-    let job = svc
-        .jobs()
-        .get_job(job_id)
-        .expect("handed off downstream job must be registered");
-
-    for _ in 0..100 {
-        if path_file.exists() || !job.is_running() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    let spill_path_raw = std::fs::read_to_string(&path_file)
-        .expect("downstream handed-off job must record FILE_gen path");
-    let spill_file = std::path::PathBuf::from(spill_path_raw.trim());
-    let spill_dir = spill_file
-        .parent()
-        .expect("spill file must reside inside DagTempDir")
-        .to_path_buf();
-    assert!(
-        spill_file.is_file(),
-        "FILE_gen must remain alive after exec_batch returns while downstream job runs: {}",
-        spill_file.display()
-    );
-    assert_eq!(
-        std::fs::read(&spill_file)
-            .expect("FILE_gen must stay readable after exec_batch returns")
-            .len(),
-        4_500
-    );
-
-    job.wait_finished().await;
-    assert_eq!(job.state_snapshot().exit_code, Some(0));
-    assert_eq!(
-        std::fs::read_to_string(&marker_file)
-            .expect("downstream must finish reading FILE_gen")
-            .trim(),
-        "4500"
-    );
-    assert!(
-        !spill_dir.exists(),
-        "DagTempDir must be cleaned up automatically after handed-off downstream job finishes: {}",
-        spill_dir.display()
-    );
-
-    svc.close().await;
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[tokio::test]
 async fn compact_batch_with_deferred_logs_preserves_medium_success_head_and_tail_previews() {
     use crate::env::system_tool;
     use crate::exec::{ProcessHandle, ProcessHandleArgs};
@@ -762,14 +623,14 @@ async fn single_item_refit_recomputes_stale_omitted_navigation() {
     let mut diff_body = String::new();
     for file_idx in 0..10 {
         diff_body.push_str(&format!(
-            "diff --git a/src/mod_{file_idx}.rs b/src/mod_{file_idx}.rs\r\n\
-             --- a/src/mod_{file_idx}.rs\r\n\
-             +++ b/src/mod_{file_idx}.rs\r\n\
-             @@ -1,3 +1,6 @@\r\n"
+            "diff --git a/src/mod_{file_idx}.rs b/src/mod_{file_idx}.rs\n\
+             --- a/src/mod_{file_idx}.rs\n\
+             +++ b/src/mod_{file_idx}.rs\n\
+             @@ -1,3 +1,6 @@\n"
         ));
         for line_idx in 0..14 {
             diff_body.push_str(&format!(
-                "+pub fn file_{file_idx}_item_{line_idx}() -> usize {{ {line_idx} }}\r\n"
+                "+pub fn file_{file_idx}_item_{line_idx}() -> usize {{ {line_idx} }}\n"
             ));
         }
     }

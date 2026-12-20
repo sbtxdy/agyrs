@@ -441,7 +441,7 @@ fn hook_codex_replays_a_multifile_patch_once_per_root_and_rolls_back() {
     let repeated = hook("PostToolUse", "patch-1");
     assert!(!repeated.to_string().contains("partial"), "{repeated}");
 
-    // Fresh process: exercise persistent reload, IPC forwarding and CLI flag parsing together.
+    // Fresh process: exercise IPC forwarding and CLI flag parsing together.
     let mut host = sandboxed_bin_cmd(state.path())
         .args(["mcp", "--ipc", "--workspace"])
         .arg(root)
@@ -718,7 +718,6 @@ fn hook_policy_tracks_env_changes_and_live_hosts() {
             .args(["mcp", "--workspace"])
             .arg(ws.path())
             .env("AGYRS_READ_ONLY_DIRS", dirs)
-            .env("AGYRS_HOT_RELOAD", "0")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

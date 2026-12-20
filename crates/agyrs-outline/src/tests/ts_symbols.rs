@@ -177,7 +177,6 @@ fn extracts_cpp_java_csharp_php_ruby_and_config_markup() {
     assert!(java[0].children[0].exported);
     assert!(!java[0].children[1].exported);
 
-    #[cfg(feature = "full")]
     {
         let cs = extract(
             "Service.cs",
@@ -241,7 +240,6 @@ fn extracts_cpp_java_csharp_php_ruby_and_config_markup() {
     assert_eq!(bash_syms[0].name, "build");
     assert_eq!(bash_syms[1].name, "clean");
 
-    #[cfg(feature = "full")]
     {
         let php_syms = extract(
             "User.php",
@@ -449,7 +447,6 @@ public class Outer {
     assert!(!hidden.exported);
     assert!(hidden.children.iter().all(|c| !c.exported));
 
-    #[cfg(feature = "full")]
     {
         // C# interfaces: methods and properties inherit public semantics unless private/internal/protected
         let cs_src = "\
@@ -742,7 +739,6 @@ public class L1 {
             .any(|m| m.kind == "method" && m.name == "hide" && !m.exported)
     );
 
-    #[cfg(feature = "full")]
     {
         let cs_src = "\
 namespace N1 {
@@ -830,7 +826,6 @@ public class PublicOuter {
         priv_inner.children
     );
 
-    #[cfg(feature = "full")]
     {
         let cs_src = "\
 namespace Demo {

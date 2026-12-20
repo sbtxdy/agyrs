@@ -1,5 +1,5 @@
 use crate::edit_services::EditServices;
-use crate::lsp_rename::{collect_plan_changed_paths, ops_to_edit_inputs, output_mutated_disk};
+use crate::lsp_rename::{collect_plan_changed_paths, ops_to_edit_inputs};
 use crate::lsp_tools::{
     LspTargetPos, await_with_cancel, build_allowed_roots, check_inline_chars, deserialize_lsp_args,
     deserialize_trimmed_opt_string, inline_char_bounds, resolve_lsp_target, within_lsp_budget,
@@ -261,14 +261,28 @@ impl ActionContext<'_> {
             session_id: parsed.session_id,
             ..Default::default()
         };
-        let result = self
+        let (result, mutation) = self
             .edits
-            .apply_request_with_cancel(request, self.cwd, self.cfg, self.analyzer, &self.call)
+            .apply_request_with_cancel_and_mutation(
+                request,
+                self.cwd,
+                self.cfg,
+                self.analyzer,
+                &self.call,
+            )
             .await;
-        if output_mutated_disk(&result) {
-            crate::lsp_rename::notify_after_write(&paths, Vec::new(), self.cwd, self.call).await;
+        let mut mutation_paths = mutation.changed_paths.clone();
+        mutation_paths.extend(mutation.possible_dirty_paths.iter().cloned());
+        for (from, to) in &mutation.renamed_paths {
+            mutation_paths.push(from.clone());
+            mutation_paths.push(to.clone());
+        }
+        mutation_paths.sort();
+        mutation_paths.dedup();
+        if !mutation_paths.is_empty() {
+            crate::lsp_rename::notify_after_mutation(&mutation, self.cwd, self.call.clone()).await;
             if self.notify_external {
-                crate::ipc::client::notify_external_writes(self.cwd, &paths).await;
+                crate::ipc::client::notify_external_writes(self.cwd, &mutation_paths).await;
             }
         }
         Ok(result)

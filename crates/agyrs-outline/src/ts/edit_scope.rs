@@ -408,7 +408,6 @@ mod tests {
             &format!("(s *{receiver}) {method}"),
             (2, 2),
         );
-        #[cfg(feature = "full")]
         check(
             "api.rb",
             &format!("class {receiver}\n  def {receiver}.{method}\n  end\nend\n"),

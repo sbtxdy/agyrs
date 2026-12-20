@@ -11,11 +11,6 @@ readme.workspace = true
 [lints]
 workspace = true
 
-[features]
-default = ["full"]
-full = ["agyrs-outline/full"]
-slim = ["agyrs-outline/slim"]
-
 [dependencies]
 agyrs-core.workspace = true
 gix-hash.workspace = true

@@ -298,19 +298,22 @@ impl Request {
         locks: &LockConflicts,
         prepared: PreparedCheckpointWork,
         record_committed: impl FnOnce(&Path, &restore::RollbackCommitted) -> String,
-    ) -> Result<ToolOutput, String> {
+    ) -> Result<(ToolOutput, crate::MutationSet), String> {
         let snapshot = match prepared {
             PreparedCheckpointWork::Early(_) if self.plan_rev.is_some() => {
                 return Err(restore::STALE_PLAN.into());
             }
-            PreparedCheckpointWork::Early(msg) => return Ok(ToolOutput::ok(msg)),
+            PreparedCheckpointWork::Early(msg) => {
+                return Ok((ToolOutput::ok(msg), crate::MutationSet::default()));
+            }
             PreparedCheckpointWork::Snapshot(snap) => snap,
         };
         if self.action == Action::Diff {
-            restore::summarize_snapshot(&snapshot, max_bytes).map(ToolOutput::ok)
+            restore::summarize_snapshot(&snapshot, max_bytes)
+                .map(|text| (ToolOutput::ok(text), crate::MutationSet::default()))
         } else {
             let mut changed_paths = Vec::new();
-            let mut out = match restore::execute_rollback_snapshot(
+            let (out, effects, rollback) = match restore::execute_rollback_snapshot(
                 &snapshot,
                 scope,
                 restore::RollbackOptions {
@@ -323,22 +326,51 @@ impl Request {
                 locks,
                 &mut changed_paths,
             ) {
-                Ok(restore::RollbackExecOutcome::NoOp(msg)) => ToolOutput::ok(msg),
+                Ok(restore::RollbackExecOutcome::NoOp(msg)) => (
+                    ToolOutput::ok(msg),
+                    crate::types::EditEffects::None,
+                    crate::RollbackState::NotRun,
+                ),
                 Ok(restore::RollbackExecOutcome::DryRun(msg, rev)) => {
                     let mut out = ToolOutput::ok(format!("plan_rev: {rev}\n{msg}"));
                     out.structured_content = Some(serde_json::json!({ "plan_rev": rev }));
-                    out
+                    (
+                        out,
+                        crate::types::EditEffects::None,
+                        crate::RollbackState::NotRun,
+                    )
                 }
                 Ok(restore::RollbackExecOutcome::Committed(committed)) => {
                     let suffix = record_committed(&snapshot.dir, &committed);
-                    ToolOutput::ok(restore::format_rollback_committed(committed, &suffix))
+                    (
+                        ToolOutput::ok(restore::format_rollback_committed(committed, &suffix)),
+                        crate::types::EditEffects::Applied,
+                        crate::RollbackState::Completed,
+                    )
                 }
-                Err(err) => ToolOutput::err(err),
+                Err(err) => (
+                    ToolOutput::err(err),
+                    crate::types::EditEffects::Unknown,
+                    crate::RollbackState::Unknown,
+                ),
             };
-            if !changed_paths.is_empty() {
-                out.structured_content = Some(serde_json::json!({"changed_paths": changed_paths}));
-            }
-            Ok(out)
+            let writable_roots = if !scope.allow_outside_cwd {
+                crate::commit::fs_ops::collect_writable_roots(
+                    (scope.norm_root, scope.canon_root),
+                    scope.extra_writable_dirs,
+                )
+                .unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            let mutation = crate::MutationSet::for_paths(
+                changed_paths,
+                &writable_roots,
+                scope.canon_root,
+                effects,
+                rollback,
+            );
+            Ok((out, mutation))
         }
     }
 
@@ -349,7 +381,7 @@ impl Request {
         config: ToolRuntimeConfig,
         locks: &LockConflicts,
         capture: Option<MarkCapture>,
-    ) -> Result<ToolOutput, String> {
+    ) -> Result<(ToolOutput, crate::MutationSet), String> {
         let mut commit = (self.action != Action::Mark).then(exclusive_commit);
         let mut inputs = self.prepare_inputs(scope)?;
         let canon_root = scope.canon_root;
@@ -391,7 +423,7 @@ impl Request {
             }
             Ok(work)
         })?;
-        let mut output = self.finish_prepared(
+        let (mut output, mutation) = self.finish_prepared(
             scope,
             max_bytes,
             config,
@@ -411,7 +443,7 @@ impl Request {
         let receipt = registry::scope_receipt(canon_root, &session_id);
         let first_line = output.text.find('\n').unwrap_or(output.text.len());
         output.text.insert_str(first_line, &format!("\n{receipt}"));
-        Ok(output)
+        Ok((output, mutation))
     }
 
     #[cfg(test)]
@@ -443,7 +475,7 @@ impl Request {
                 }
             },
         )
-        .and_then(checkpoint_text)
+        .and_then(|(out, _)| checkpoint_text(out))
     }
 
     #[cfg(test)]
@@ -461,7 +493,7 @@ impl Request {
         self.finish_prepared(scope, max_bytes, config, locks, prepared, |_, committed| {
             format_record_suffix(s, canon_root, committed)
         })
-        .and_then(checkpoint_text)
+        .and_then(|(out, _)| checkpoint_text(out))
     }
 }
 
@@ -498,6 +530,26 @@ pub async fn run_checkpoint_with_services(
     .await
 }
 
+/// Executes a checkpoint action and returns the rollback mutation fact together
+/// with the human-readable receipt.
+pub async fn run_checkpoint_with_services_and_mutation(
+    args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    extra_writable_dirs: &[PathBuf],
+    lock_diagnostics: Option<&dyn LockDiagnostics>,
+) -> (ToolOutput, crate::MutationSet) {
+    run_checkpoint_with_evidence_and_mutation(
+        args,
+        base_cwd,
+        config,
+        extra_writable_dirs,
+        lock_diagnostics,
+        None,
+    )
+    .await
+}
+
 pub async fn run_checkpoint_with_evidence(
     args: Value,
     base_cwd: &Path,
@@ -506,6 +558,26 @@ pub async fn run_checkpoint_with_evidence(
     lock_diagnostics: Option<&dyn LockDiagnostics>,
     capture: Option<MarkCapture>,
 ) -> ToolOutput {
+    run_checkpoint_with_evidence_and_mutation(
+        args,
+        base_cwd,
+        config,
+        extra_writable_dirs,
+        lock_diagnostics,
+        capture,
+    )
+    .await
+    .0
+}
+
+pub async fn run_checkpoint_with_evidence_and_mutation(
+    args: Value,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    extra_writable_dirs: &[PathBuf],
+    lock_diagnostics: Option<&dyn LockDiagnostics>,
+    capture: Option<MarkCapture>,
+) -> (ToolOutput, crate::MutationSet) {
     run_checkpoint_inner(
         args,
         base_cwd,
@@ -535,6 +607,7 @@ pub(crate) async fn run_checkpoint_with_outside_cwd(
         None,
     )
     .await
+    .0
 }
 
 async fn run_checkpoint_inner(
@@ -545,7 +618,7 @@ async fn run_checkpoint_inner(
     extra_writable_dirs: Vec<PathBuf>,
     lock_diagnostics: Option<&dyn LockDiagnostics>,
     capture: Option<MarkCapture>,
-) -> ToolOutput {
+) -> (ToolOutput, crate::MutationSet) {
     if let Some(obj) = args.as_object_mut() {
         for key in agyrs_core::args::HOST_TOP_LEVEL_EXTRA_KEYS {
             obj.remove(*key);
@@ -553,19 +626,30 @@ async fn run_checkpoint_inner(
         let unknown =
             agyrs_core::args::collect_unknown_key_errors(obj, CHECKPOINT_KEYS, &[], &[], "");
         if !unknown.is_empty() {
-            return ToolOutput::err(format!(
-                "Invalid checkpoint request: {}",
-                unknown.join("; ")
-            ));
+            return (
+                ToolOutput::err(format!(
+                    "Invalid checkpoint request: {}",
+                    unknown.join("; ")
+                )),
+                crate::MutationSet::default(),
+            );
         }
     }
     let req = match serde_json::from_value::<Request>(args) {
         Ok(req) => req,
-        Err(e) => return ToolOutput::err(format!("Invalid checkpoint request: {e}")),
+        Err(e) => {
+            return (
+                ToolOutput::err(format!("Invalid checkpoint request: {e}")),
+                crate::MutationSet::default(),
+            );
+        }
     };
     if config.workspace_engine.is_none() {
-        return ToolOutput::err(
-            "Checkpoint requires a resident MCP session. Connect with agyrs mcp --ipc.",
+        return (
+            ToolOutput::err(
+                "Checkpoint requires a resident MCP session. Connect with agyrs mcp --ipc.",
+            ),
+            crate::MutationSet::default(),
         );
     }
     let (norm_cwd, canon_cwd) = crate::commit::fs_ops::anchor_workspace_boundary(base_cwd);
@@ -583,10 +667,13 @@ async fn run_checkpoint_inner(
         req.execute_detached(scope, max_bytes, config, &conflicts_bg, capture)
     })
     .await;
-    let mut out = match result {
-        Ok(Ok(out)) => out,
-        Ok(Err(err)) => ToolOutput::err(err),
-        Err(e) => ToolOutput::err(format!("Checkpoint task failed: {e}")),
+    let (mut out, mutation) = match result {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) => (ToolOutput::err(err), crate::MutationSet::default()),
+        Err(e) => (
+            ToolOutput::err(format!("Checkpoint task failed: {e}")),
+            crate::MutationSet::default(),
+        ),
     };
     if bound_rollback && out.is_error && !out.text.starts_with(restore::STALE_PLAN) {
         out.text.push_str(
@@ -594,5 +681,8 @@ async fn run_checkpoint_inner(
         );
     }
     let out = clamp_output_to_bytes(out, max_bytes);
-    conflicts.annotate(out, lock_diagnostics, max_bytes).await
+    (
+        conflicts.annotate(out, lock_diagnostics, max_bytes).await,
+        mutation,
+    )
 }

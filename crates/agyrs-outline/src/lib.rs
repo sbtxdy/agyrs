@@ -69,11 +69,7 @@ pub struct TreeSitterAstAnalyzer;
 impl AstAnalyzer for TreeSitterAstAnalyzer {
     fn snapshot_abi(&self) -> Option<&'static str> {
         // Bump when grammar revisions or outline semantics change between releases.
-        Some(if cfg!(feature = "full") {
-            concat!(env!("CARGO_PKG_VERSION"), "/outline-1/full")
-        } else {
-            concat!(env!("CARGO_PKG_VERSION"), "/outline-1/slim")
-        })
+        Some(concat!(env!("CARGO_PKG_VERSION"), "/outline-1/full"))
     }
 
     fn extract_call_graph(&self, path: &Path, source: &str) -> Option<agyrs_core::CallGraphFile> {
@@ -257,7 +253,6 @@ mod grammar_smoke_tests {
                 tree_sitter_java::LANGUAGE.into(),
                 "public class A { void f() {} }",
             ),
-            #[cfg(feature = "full")]
             (
                 "csharp",
                 tree_sitter_c_sharp::LANGUAGE.into(),
@@ -294,13 +289,11 @@ mod grammar_smoke_tests {
                 tree_sitter_bash::LANGUAGE.into(),
                 "hello() { echo hi; }\n",
             ),
-            #[cfg(feature = "full")]
             (
                 "php",
                 tree_sitter_php::LANGUAGE_PHP.into(),
                 "<?php function f() {} ?>",
             ),
-            #[cfg(feature = "full")]
             (
                 "ruby",
                 tree_sitter_ruby::LANGUAGE.into(),

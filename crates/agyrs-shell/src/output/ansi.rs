@@ -61,6 +61,7 @@ impl VisibleText {
     }
 
     /// Map a UTF-8 byte end position in `self.text` back to the end offset in the decoded source string.
+    #[cfg(test)]
     pub fn source_end_for_visible(&self, visible_idx: usize) -> usize {
         if visible_idx == 0 {
             return 0;

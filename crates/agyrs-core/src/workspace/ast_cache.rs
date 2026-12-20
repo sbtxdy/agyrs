@@ -1,7 +1,7 @@
 //! Fingerprint-verified, memory-bounded per-file AST and outline cache.
 //!
 //! Caches parsed symbols, noise spans, and imports across `quick_outline`,
-//! `batch_search`, `dep_graph`, `diff_impact`, `refs`, `repo_map`, and `pack`
+//! `batch_search`, `dep_graph`, `diff_impact`, `refs`, and `pack`
 //! without violating L0 Tree-sitter isolation: callers pass `&dyn AstAnalyzer` on cache misses.
 
 use super::{FileChangeStamp, read_stamped_text_auto_gb};
@@ -773,6 +773,7 @@ impl FileAstCache {
         });
     }
 
+    #[cfg(test)]
     pub(super) fn put_snapshot_outline(
         &self,
         path: &Path,

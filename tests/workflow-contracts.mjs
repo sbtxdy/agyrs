@@ -49,7 +49,7 @@ async function workspace(context, { wireLimit = defaultBudget, layout } = {}) {
   if (layout) mkdirSync(join(cwd, '.git'))
   const env = buildIsolatedEnv(state.path, {
     AGYRS_HOST_PROFILE: null,
-    AGYRS_MAX_INLINE_BYTES: String(wireLimit), AGYRS_LSP_DISABLE: '1', AGYRS_HOT_RELOAD: '0',
+    AGYRS_MAX_INLINE_BYTES: String(wireLimit), AGYRS_LSP_DISABLE: '1',
     AGYRS_INDEX_DISK_CACHE: '1',
   })
   async function restart() {
@@ -454,7 +454,7 @@ test('standalone analysis CLI honors explicit ceilings below the default renderi
   mkdirSync(join(cwd, 'empty'))
   const commands = [
     ['refs', 'marker'], ['analyze', 'symbol_refs', '--symbol', 'marker'],
-    ['dep-graph', 'refs.ts'], ['repo-map'], ['diff-impact'],
+    ['dep-graph', 'refs.ts'], ['diff-impact'],
   ]
   for (const args of commands) {
     await context.test(args.join(' '), () => {

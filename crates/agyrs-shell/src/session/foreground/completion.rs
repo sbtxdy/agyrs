@@ -1,10 +1,9 @@
-//! Settle an observed foreground exit, including DAG capture, verification and audit.
+//! Settle an observed foreground exit, including verification and audit.
 
 use super::{ActiveForeground, ForegroundRunOpts};
 use crate::exec::{ExitSnapshot, KillReason, ProcessHandle};
 use crate::output::PendingCheck;
 use crate::session::admission::{AdmittedLaunch, spawn_session_audit};
-use crate::session::batch_dag::DagNodeOutput;
 use crate::session::foreground_result::{CompletedResultContext, assemble_completed_result};
 use crate::session::outcomes::ExecOutcome;
 use crate::session::service::{BatchItemExecResult, ExecutionService, base_exec_audit};
@@ -28,25 +27,6 @@ pub(super) async fn complete_check(
         )
         .await;
     Some(receipt)
-}
-
-pub(super) async fn capture_dag_stdout_if_needed(
-    handle: &ProcessHandle,
-    snapshot: &ExitSnapshot,
-    req: &ExecuteRequest,
-    fg_opts: &ForegroundRunOpts,
-) -> Option<Result<DagNodeOutput, String>> {
-    let capture = fg_opts.capture_dag_stdout.clone()?;
-    if snapshot.timed_out || snapshot.killed_by.is_some() || snapshot.kill_failed {
-        return None;
-    }
-    let stdout = handle.stdout().clone();
-    let options = req.options.clone();
-    Some(
-        tokio::task::spawn_blocking(move || capture.capture(&stdout, &options))
-            .await
-            .unwrap_or_else(|err| Err(format!("DAG stdout capture failed: {err}"))),
-    )
 }
 
 impl ExecutionService {
@@ -73,7 +53,6 @@ impl ExecutionService {
             .await;
         let _close_gate = lease.into_close_gate();
 
-        let dag_stdout = capture_dag_stdout_if_needed(&handle, &snapshot, req, fg_opts).await;
         let receipt = complete_check(check, &handle, &snapshot).await;
         let assembly = assemble_completed_result(
             &handle,
@@ -95,7 +74,6 @@ impl ExecutionService {
             payload: assembly.payload,
             clean_success: assembly.clean_success,
             deferred_log: assembly.deferred_log,
-            dag_stdout,
         }
     }
 
@@ -134,7 +112,6 @@ impl ExecutionService {
         let _close_gate = lease.into_close_gate();
 
         if let Some(snap) = handle.snapshot() {
-            let dag_stdout = capture_dag_stdout_if_needed(&handle, &snap, req, fg_opts).await;
             let receipt = complete_check(check, &handle, &snap).await;
             let assembly = assemble_completed_result(
                 &handle,
@@ -160,7 +137,6 @@ impl ExecutionService {
                 } else {
                     assembly.deferred_log
                 },
-                dag_stdout,
             };
         }
 
@@ -202,7 +178,6 @@ impl ExecutionService {
             payload: out.into_value(),
             clean_success: false,
             deferred_log: None,
-            dag_stdout: None,
         }
     }
 

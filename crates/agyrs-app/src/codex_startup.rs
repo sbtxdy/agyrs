@@ -34,15 +34,6 @@ fn default_directory(
         .then(|| local.join("agyrs-codex").join(leaf))
 }
 
-pub(super) fn ipc_directory() -> Option<PathBuf> {
-    default_directory(
-        &|name| std::env::var_os(name),
-        agyrs_mcp::ipc::ENV_IPC_DIR,
-        "ipc",
-    )
-    .or_else(agyrs_mcp::ipc::resolve_ipc_runtime_dir)
-}
-
 fn configure_directories(
     get: impl Fn(&str) -> Option<OsString>,
     mut set: impl FnMut(&str, &OsStr),

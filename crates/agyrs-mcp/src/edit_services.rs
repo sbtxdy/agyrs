@@ -4,7 +4,7 @@ use crate::protocol::ToolCallOverrides;
 use agyrs_analyze::WorktreeEvidence;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 use agyrs_edits::verify_delta::{Report, report_run_with_snapshot};
-use agyrs_edits::{ApplyEditsRequest, EditServices as EditBindings};
+use agyrs_edits::{ApplyEditsRequest, EditServices as EditBindings, MutationSet};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -154,12 +154,25 @@ impl EditServices {
 
     pub async fn apply(
         &self,
-        mut args: impl std::borrow::BorrowMut<Value>,
+        args: impl std::borrow::BorrowMut<Value>,
         cwd: &Path,
         config: ToolRuntimeConfig,
         analyzer: Arc<dyn AstAnalyzer>,
         call: ToolCallOverrides,
     ) -> ToolOutput {
+        self.apply_with_mutation(args, cwd, config, analyzer, call)
+            .await
+            .0
+    }
+
+    pub async fn apply_with_mutation(
+        &self,
+        mut args: impl std::borrow::BorrowMut<Value>,
+        cwd: &Path,
+        config: ToolRuntimeConfig,
+        analyzer: Arc<dyn AstAnalyzer>,
+        call: ToolCallOverrides,
+    ) -> (ToolOutput, MutationSet) {
         ensure_verify_delta_snapshot_provider();
         let args = args.borrow_mut();
         inject_session_id(args, call.session_id.as_deref());
@@ -173,7 +186,7 @@ impl EditServices {
         };
         let writable_dirs =
             crate::protocol::sibling_workspace_roots(cwd, &call.client_workspace_roots);
-        agyrs_edits::run_apply_edits_with_services(
+        agyrs_edits::run_apply_edits_with_services_and_mutation(
             args,
             cwd,
             config,
@@ -190,11 +203,23 @@ impl EditServices {
 
     pub async fn checkpoint(
         &self,
-        mut args: Value,
+        args: Value,
         cwd: &Path,
         config: ToolRuntimeConfig,
         call: ToolCallOverrides,
     ) -> ToolOutput {
+        self.checkpoint_with_mutation(args, cwd, config, call)
+            .await
+            .0
+    }
+
+    pub async fn checkpoint_with_mutation(
+        &self,
+        mut args: Value,
+        cwd: &Path,
+        config: ToolRuntimeConfig,
+        call: ToolCallOverrides,
+    ) -> (ToolOutput, MutationSet) {
         ensure_verify_delta_snapshot_provider();
         inject_session_id(&mut args, call.session_id.as_deref());
         let writable_dirs =
@@ -204,7 +229,7 @@ impl EditServices {
             .as_ref()
             .map(|b| b as &dyn agyrs_edits::LockDiagnostics);
         if args.get("action").and_then(Value::as_str) != Some("mark") {
-            return agyrs_edits::run_checkpoint_with_services(
+            return agyrs_edits::run_checkpoint_with_services_and_mutation(
                 args,
                 cwd,
                 config,
@@ -213,7 +238,7 @@ impl EditServices {
             )
             .await;
         }
-        agyrs_edits::run_checkpoint_with_evidence(
+        agyrs_edits::run_checkpoint_with_evidence_and_mutation(
             args,
             cwd,
             config,
@@ -309,7 +334,7 @@ impl EditServices {
         out
     }
 
-    pub(crate) async fn apply_request(
+    pub(crate) async fn apply_request_with_mutation(
         &self,
         request: ApplyEditsRequest,
         cwd: &Path,
@@ -317,10 +342,10 @@ impl EditServices {
         read_only_dirs: &[PathBuf],
         writable_dirs: &[PathBuf],
         entered_at: Instant,
-    ) -> ToolOutput {
+    ) -> (ToolOutput, MutationSet) {
         ensure_verify_delta_snapshot_provider();
         let read_only_dirs = [self.read_only_dirs(), read_only_dirs].concat();
-        agyrs_edits::run_apply_edits_request_with_services(
+        agyrs_edits::run_apply_edits_request_with_services_and_mutation(
             request,
             cwd,
             config,
@@ -330,14 +355,28 @@ impl EditServices {
         .await
     }
 
+    #[cfg(test)]
     pub(crate) async fn apply_request_with_cancel(
+        &self,
+        request: ApplyEditsRequest,
+        cwd: &Path,
+        config: ToolRuntimeConfig,
+        analyzer: Arc<dyn AstAnalyzer>,
+        call: &ToolCallOverrides,
+    ) -> ToolOutput {
+        self.apply_request_with_cancel_and_mutation(request, cwd, config, analyzer, call)
+            .await
+            .0
+    }
+
+    pub(crate) async fn apply_request_with_cancel_and_mutation(
         &self,
         mut request: ApplyEditsRequest,
         cwd: &Path,
         config: ToolRuntimeConfig,
         analyzer: Arc<dyn AstAnalyzer>,
         call: &ToolCallOverrides,
-    ) -> ToolOutput {
+    ) -> (ToolOutput, MutationSet) {
         ensure_verify_delta_snapshot_provider();
         if request
             .session_id
@@ -357,7 +396,7 @@ impl EditServices {
         }
         let writable_dirs =
             crate::protocol::sibling_workspace_roots(cwd, &call.client_workspace_roots);
-        agyrs_edits::run_apply_edits_request_with_services(
+        agyrs_edits::run_apply_edits_request_with_services_and_mutation(
             request,
             cwd,
             config,

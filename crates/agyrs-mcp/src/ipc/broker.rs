@@ -54,17 +54,6 @@ fn enabled() -> bool {
         && super::client::peer_invalidation_dir(None).is_some()
 }
 
-/// A worker must never publish a shared broker tied to the relay's lifetime.
-/// On a restricted host keep serving with a private index and language servers.
-pub fn configure_worker(command: &mut tokio::process::Command) {
-    if enabled()
-        && let Err(err) = agyrs_win32::win32::ServerJob::permit_supervised_brokers()
-    {
-        command.env_remove("AGYRS_WORKSPACE_BROKER");
-        eprintln!("agyrs: workspace broker unavailable in supervisor job: {err}");
-    }
-}
-
 pub(crate) fn eligible(manager: &LspManager) -> bool {
     RESIDENT.try_with(|_| ()).is_ok() && enabled() && std::ptr::eq(manager, LspManager::global())
 }

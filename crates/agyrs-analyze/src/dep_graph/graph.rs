@@ -38,7 +38,7 @@ pub(super) struct BuiltDependencyGraph {
     pub scan_truncated: bool,
 }
 
-/// Shared by graph readers, `repo-map` and `pack`. Writers use copy-on-write while readers exist.
+/// Shared by graph readers and `pack`. Writers use copy-on-write while readers exist.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FullDepGraphSnapshot {
     pub forward_edges: BTreeMap<String, BTreeSet<String>>,

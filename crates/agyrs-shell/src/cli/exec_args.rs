@@ -4,6 +4,7 @@ use crate::exec::{ExecOptions, Runtime};
 use crate::output::StreamEncoding;
 use crate::session::{ExecuteRequest, OneShotExecInput, validate_execute_request};
 use crate::shared::limits::{MAX_CLI_REQUEST_BYTES, OUTPUT_CAP_BYTES, RUNTIME_NAMES};
+use agyrs_core::encoding::has_utf8_bom;
 use clap::Args;
 use serde_json::Value;
 
@@ -169,7 +170,11 @@ pub(crate) fn parse_request_bytes(
     if bytes.len() > MAX_CLI_REQUEST_BYTES {
         return Err("The JSON request exceeds 16 MiB.".to_string());
     }
-    let body = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
+    let body = if has_utf8_bom(bytes) {
+        &bytes[3..]
+    } else {
+        bytes
+    };
     let text = std::str::from_utf8(body).map_err(|_| origin.expected_object_error().to_string())?;
     let raw_val: Value =
         serde_json::from_str(text).map_err(|_| origin.expected_object_error().to_string())?;

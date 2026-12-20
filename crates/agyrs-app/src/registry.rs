@@ -63,7 +63,6 @@ pub(crate) const CODEX_DEFAULT_TOOLS: &[&str] = &[
     "job_wait",
     "job_list",
     "job_kill",
-    "job_write",
 ];
 
 const CLI_DIAGNOSTICS: &[(&str, &str, &str)] = &[
@@ -73,6 +72,15 @@ const CLI_DIAGNOSTICS: &[(&str, &str, &str)] = &[
 ];
 
 pub(crate) fn moved_tool_hint(name: &str, help: bool) -> Option<String> {
+    if name == "repo_map" {
+        return Some(if help {
+            "Tool 'repo_map' is retired; use task_context with dep_graph and quick_outline instead."
+                .to_owned()
+        } else {
+            "MCP error -32602: Tool 'repo_map' is retired; use task_context with dep_graph and quick_outline instead."
+                .to_owned()
+        });
+    }
     let (canonical, cli, example) =
         if let Some(&entry) = CLI_DIAGNOSTICS.iter().find(|&&(tool, _, _)| tool == name) {
             entry
@@ -135,6 +143,7 @@ pub struct Entry {
     read_only: bool,
     default_enabled: bool,
     default_eager: bool,
+    codex_eager: bool,
 }
 
 impl Entry {
@@ -182,10 +191,8 @@ fn catalog() -> impl Iterator<Item = Entry> {
         engine: Engine::Code(spec),
         read_only: spec.read_only,
         default_enabled: true,
-        default_eager: matches!(
-            spec.name,
-            "batch_search" | "apply_edits" | "quick_outline" | "read_slices"
-        ),
+        default_eager: spec.default_eager,
+        codex_eager: spec.codex_eager,
     });
     let shell = TOOL_NAMES.into_iter().map(|name| Entry {
         name,
@@ -194,6 +201,7 @@ fn catalog() -> impl Iterator<Item = Entry> {
         read_only: READ_ONLY_TOOLS.contains(&name),
         default_enabled: DEFAULT_UNIFIED_SHELL_TOOLS.contains(&name),
         default_eager: name == "exec",
+        codex_eager: name == "exec",
     });
     code.chain(shell)
 }
@@ -336,7 +344,10 @@ impl Registry {
 
     fn is_eager_for(&self, kind: HostKind, name: &str) -> bool {
         if kind == HostKind::Codex && !self.explicit_eager {
-            matches!(name, "batch_search" | "read_slices" | "exec")
+            self.enabled
+                .iter()
+                .find(|entry| entry.name == name)
+                .is_some_and(|entry| entry.codex_eager)
         } else {
             self.eager.contains(name)
         }
@@ -410,7 +421,7 @@ impl Registry {
             .chain(ipc_only.iter().copied())
             .collect();
         let empty = serde_json::Map::new();
-        let root_tools: Vec<_> = agyrs_mcp::ipc::IPC_FORWARDABLE_TOOLS
+        let root_tools: Vec<_> = agyrs_mcp::ipc::ipc_forwardable_tools()
             .iter()
             .copied()
             .filter(|name| agyrs_mcp::protocol::tool_needs_workspace_roots(name, &empty))
@@ -450,7 +461,7 @@ impl Registry {
             "default_unified_shell_tools": DEFAULT_UNIFIED_SHELL_TOOLS,
             "cli_only_tools": cli_only,
             "ipc_only_code_tools": ipc_only,
-            "ipc_forwardable_tools": agyrs_mcp::ipc::IPC_FORWARDABLE_TOOLS,
+            "ipc_forwardable_tools": agyrs_mcp::ipc::ipc_forwardable_tools(),
             "file_write_tools": file_writes,
             "read_only_denied_tools": catalog()
                 .filter(|entry| !entry.read_only)
@@ -765,14 +776,8 @@ mod tests {
                 .expect("all")
                 .enabled
                 .len(),
-            20
+            19
         );
-        let writer = Registry::select(Profile::All, Some("job_write"), None, false).unwrap();
-        assert!(
-            !writer.can_execute(),
-            "job input must not enable inline commands"
-        );
-        assert!(!writer.can_edit());
         assert!(Registry::select(Profile::All, Some("job_write"), None, true).is_err());
         let job_wait_only =
             Registry::select(Profile::All, Some("job_wait"), None, false).expect("job_wait");
@@ -900,16 +905,10 @@ mod tests {
         let grammars = &data["tree_sitter"];
         let available = grammars["available"].as_array().expect("grammar list");
         assert!(available.contains(&json!("powershell")));
-        if cfg!(feature = "full") {
-            assert_eq!(grammars["profile"], "full");
-            assert_eq!(available.len(), 19);
-            assert_eq!(grammars["omitted"], json!([]));
-            assert!(available.contains(&json!("c-sharp")));
-        } else {
-            assert_eq!(grammars["profile"], "slim");
-            assert_eq!(available.len(), 16);
-            assert_eq!(grammars["omitted"], json!(["c-sharp", "php", "ruby"]));
-        }
+        assert_eq!(grammars["profile"], "full");
+        assert_eq!(available.len(), 19);
+        assert_eq!(grammars["omitted"], json!([]));
+        assert!(available.contains(&json!("c-sharp")));
         assert_eq!(data["profiles"]["all"], json!(defaults.tool_names()));
         assert_eq!(
             data["default_unified_shell_tools"],
@@ -919,7 +918,7 @@ mod tests {
         let codex_tools = CODEX_DEFAULT_TOOLS.join(",");
         let codex = Registry::select(Profile::All, Some(&codex_tools), None, false)
             .expect("registered Codex defaults");
-        assert_eq!(codex.enabled.len(), 20);
+        assert_eq!(codex.enabled.len(), 19);
         assert_eq!(data["codex_default_tools"], json!(codex.tool_names()));
         assert_eq!(
             data["codex_eager_tools"],
@@ -1111,7 +1110,7 @@ mod tests {
         let all = Registry::select(Profile::All, Some(&all_names), None, false)
             .expect("all catalog tools");
         let defs = all.definitions();
-        assert_eq!(defs.len(), 20);
+        assert_eq!(defs.len(), 19);
         for def in &defs {
             let name = def["name"].as_str().expect("tool name");
             assert!(
@@ -1271,7 +1270,6 @@ mod tests {
             ("affected-tests", "affected-tests", Some("affected_tests")),
             ("symbol_refs", "refs", Some("symbol_refs")),
             ("refs", "refs", Some("symbol_refs")),
-            ("repo_map", "repo-map", Some("repo_map")),
             ("task_context", "analyze task_context", Some("task_context")),
             ("patch_impact", "analyze patch_impact", Some("patch_impact")),
             ("pack_context", "pack", Some("pack_context")),

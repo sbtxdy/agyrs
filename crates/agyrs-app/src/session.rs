@@ -3,9 +3,8 @@ use crate::edit_backend::{AgyrsVerifyCompactor, windows_edit_services};
 use crate::registry::{Engine, Registry};
 pub(crate) use crate::session_helpers::observe_host_exit;
 use crate::session_helpers::{
-    CheckpointSessions, build_execution_config, build_unified_capabilities, dedup_root_strings,
-    format_unknown_tool_error, resolve_ambiguous_roots_guard, restore_checkpoint_sessions,
-    sync_hook_policy_for_roots, validate_session_fallback,
+    build_execution_config, build_unified_capabilities, format_unknown_tool_error,
+    resolve_ambiguous_roots_guard, sync_hook_policy_for_roots,
 };
 use agyrs_core::limits::HostKind;
 use agyrs_core::mcp_proto::CallTurn;
@@ -27,8 +26,7 @@ use std::future::Future;
 use std::io;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::sync::watch;
@@ -48,22 +46,12 @@ struct UnifiedSession {
     read_only_dirs: Vec<PathBuf>,
     written_policy_hashes: Mutex<HashSet<(PathBuf, String)>>,
     plugin_root: Option<PathBuf>,
-    worker_mode: bool,
-    ipc_in_flight: OnceLock<Arc<AtomicUsize>>,
-    ipc_accept_pause: OnceLock<Arc<dyn Fn(bool) + Send + Sync>>,
-    ipc_paused: AtomicBool,
-    ipc_server_roots_sync: OnceLock<Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>>,
 }
 
 impl UnifiedSession {
     #[cfg(test)]
-    fn new(
-        peer: PeerHandle,
-        registry: Registry,
-        workspace: Option<PathBuf>,
-        worker_mode: bool,
-    ) -> Self {
-        Self::with_read_only_dirs(peer, registry, workspace, Vec::new(), worker_mode)
+    fn new(peer: PeerHandle, registry: Registry, workspace: Option<PathBuf>) -> Self {
+        Self::with_read_only_dirs(peer, registry, workspace, Vec::new())
     }
 
     fn with_read_only_dirs(
@@ -71,7 +59,6 @@ impl UnifiedSession {
         registry: Registry,
         workspace: Option<PathBuf>,
         read_only_dirs: Vec<PathBuf>,
-        worker_mode: bool,
     ) -> Self {
         let tool_filter = registry.shell_filter();
         let reachable_exits =
@@ -126,21 +113,8 @@ impl UnifiedSession {
             read_only_dirs,
             written_policy_hashes: Mutex::new(HashSet::new()),
             plugin_root,
-            worker_mode,
             tools_json_cache: ToolListCache::default(),
-            ipc_in_flight: OnceLock::new(),
-            ipc_accept_pause: OnceLock::new(),
-            ipc_paused: AtomicBool::new(worker_mode),
-            ipc_server_roots_sync: OnceLock::new(),
         }
-    }
-
-    fn attach_ipc_in_flight(&self, counter: Arc<AtomicUsize>) {
-        let _ = self.ipc_in_flight.set(counter);
-    }
-
-    fn attach_ipc_server_roots_sync(&self, sync: Arc<dyn Fn(Vec<PathBuf>) + Send + Sync>) {
-        let _ = self.ipc_server_roots_sync.set(sync);
     }
 
     fn tools_json_pair(&self) -> &(String, String) {
@@ -294,112 +268,7 @@ impl McpHandler for UnifiedSession {
             .registry
             .has_shell()
             .then(|| self.shell.initialize_capabilities());
-        build_unified_capabilities(has_guides, self.worker_mode, shell_caps)
-    }
-
-    fn set_worker_ipc_paused(&self, paused: bool) {
-        if self.worker_mode
-            && let Some(set_paused) = self.ipc_accept_pause.get()
-        {
-            set_paused(paused);
-            self.ipc_paused.store(paused, Ordering::Release);
-        }
-    }
-
-    fn drain_status(&self) -> Option<Value> {
-        if !self.worker_mode {
-            return None;
-        }
-        let shell_fg = self.shell.execution().in_flight_count();
-        let verify_in_flight = self.shell.execution().verify_in_flight_count();
-        let verify_pending = self.shell.execution().verify_untracked_in_flight_count();
-        let ipc_in_flight = self
-            .ipc_in_flight
-            .get()
-            .map_or(0, |counter| counter.load(Ordering::Acquire));
-        let workspace_roots = dedup_root_strings(self.roots_rx.borrow().iter());
-        let active_roots = self.code.discovery_roots();
-        let workspace = self.shell.workspace();
-        let session_default_root = workspace
-            .session_default_root()
-            .map(|p| p.to_string_lossy().into_owned());
-        let ambiguous_roots = workspace.ambiguous_session_roots();
-        let ambiguous_session_roots = dedup_root_strings(ambiguous_roots.iter());
-        Some(json!({
-            "active_jobs": self.shell.execution().jobs().active_total(),
-            "running_foreground": shell_fg + verify_pending + ipc_in_flight,
-            "running_ipc": ipc_in_flight,
-            "ipc_paused": self.ipc_accept_pause.get().map(|_| self.ipc_paused.load(Ordering::Acquire)),
-            "running_inline_verify": verify_in_flight,
-            "has_checkpoints": agyrs_edits::has_ephemeral_checkpoints(),
-            "workspace_roots": workspace_roots,
-            "active_roots": active_roots,
-            "session_default_root": session_default_root,
-            "ambiguous_session_roots": ambiguous_session_roots,
-            "checkpoint_sessions": self.code.sessions().snapshot(),
-            "pid": std::process::id(),
-            "build_git_sha": agyrs_mcp::build_git_sha(),
-            "tree_sitter": agyrs_mcp::tools::tree_sitter_manifest(),
-        }))
-    }
-
-    fn restore_worker_session(
-        &self,
-        default_root: Option<PathBuf>,
-        ambiguous_roots: Vec<PathBuf>,
-        checkpoint_sessions: CheckpointSessions,
-    ) -> Result<(), RpcError> {
-        if !self.worker_mode {
-            return Err(RpcError::method_not_found("agyrs/restoreRoots"));
-        }
-        let fallback = if ambiguous_roots.is_empty() {
-            default_root.as_slice()
-        } else {
-            &ambiguous_roots
-        };
-        if self.workspace.is_none() {
-            validate_session_fallback(fallback, self.plugin_root.as_deref())
-                .map_err(RpcError::invalid_params)?;
-        }
-        restore_checkpoint_sessions(self.code.sessions(), checkpoint_sessions)
-            .map_err(RpcError::invalid_params)?;
-        if self.workspace.is_none() && !fallback.is_empty() {
-            let workspace = self.shell.workspace();
-            if ambiguous_roots.is_empty() {
-                workspace.set_session_default_root(default_root.clone());
-            } else {
-                workspace.mark_session_default_root_ambiguous(ambiguous_roots.clone());
-                if workspace.ambiguous_session_roots() != ambiguous_roots {
-                    return Err(RpcError::invalid_params(
-                        "Incomplete ambiguous_session_roots restore",
-                    ));
-                }
-            }
-            self.sync_hook_policy_for_roots(fallback);
-        }
-        Ok(())
-    }
-
-    fn restore_worker_roots(
-        &self,
-        workspace_roots: Vec<PathBuf>,
-        active_roots: Vec<PathBuf>,
-    ) -> bool {
-        if !self.worker_mode {
-            return false;
-        }
-        if self.workspace.is_none() && !workspace_roots.is_empty() {
-            self.sync_hook_policy_for_roots(&workspace_roots);
-            self.shell.workspace().seed_published_roots(workspace_roots);
-            let published = self.roots_rx.borrow().clone();
-            if let Some(sync) = self.ipc_server_roots_sync.get() {
-                sync(published);
-            }
-        }
-        if !active_roots.is_empty() {
-            self.code.seed_active_roots(&active_roots);
-        }
-        true
+        build_unified_capabilities(has_guides, shell_caps)
     }
 
     fn list_prompts(&self) -> Value {
@@ -521,7 +390,6 @@ pub async fn serve(
     workspace: Option<PathBuf>,
     read_only_dirs: Vec<PathBuf>,
     ipc: bool,
-    worker_mode: bool,
 ) -> io::Result<()> {
     // A roots/list workspace is not known yet. Its first checkpoint open
     // performs the same periodic sweep after resolving the workspace boundary.
@@ -531,7 +399,7 @@ pub async fn serve(
     drop(tokio::task::spawn_blocking(
         agyrs_core::spill::sweep_stale_spill_dirs,
     ));
-    let (_watch, host_exit) = observe_host_exit(!worker_mode);
+    let (_watch, host_exit) = observe_host_exit(true);
     let result = serve_io_with_read_only(
         BufReader::new(tokio::io::stdin()),
         tokio::io::stdout(),
@@ -540,7 +408,6 @@ pub async fn serve(
             workspace,
             read_only_dirs,
             ipc_options: ipc.then(IpcServerOptions::default),
-            worker_mode,
         },
         host_exit,
     )
@@ -555,7 +422,6 @@ struct ServeIoConfig {
     workspace: Option<PathBuf>,
     read_only_dirs: Vec<PathBuf>,
     ipc_options: Option<IpcServerOptions>,
-    worker_mode: bool,
 }
 
 #[cfg(test)]
@@ -565,7 +431,6 @@ async fn serve_io<R, W>(
     registry: Registry,
     workspace: Option<PathBuf>,
     ipc_options: Option<IpcServerOptions>,
-    worker_mode: bool,
     host_exit: CancellationToken,
 ) -> io::Result<()>
 where
@@ -580,7 +445,6 @@ where
             workspace,
             read_only_dirs: Vec::new(),
             ipc_options,
-            worker_mode,
         },
         host_exit,
     )
@@ -602,7 +466,6 @@ where
         workspace,
         read_only_dirs,
         ipc_options,
-        worker_mode,
     } = cfg;
     let (peer, driver) = create_peer();
     let session = Arc::new(UnifiedSession::with_read_only_dirs(
@@ -610,7 +473,6 @@ where
         registry,
         workspace,
         read_only_dirs,
-        worker_mode,
     ));
     if let Some(ref ws) = session.workspace {
         session.sync_hook_policy_for_roots(std::slice::from_ref(ws));
@@ -619,11 +481,7 @@ where
         session.sync_hook_policy_for_roots(&initial_roots);
     }
     let listener = ipc::start_listener(&session, ipc_options).await;
-    let shell_shutdown = if worker_mode {
-        CancellationToken::new()
-    } else {
-        peer.shutdown_token()
-    };
+    let shell_shutdown = peer.shutdown_token();
     let output_shutdown = host_exit.clone();
     let signal = peer.clone();
     let signal_shell_shutdown = shell_shutdown.clone();
@@ -635,8 +493,8 @@ where
         signal.shutdown();
         signal_shell_shutdown.cancel();
     });
-    // Close running process trees as soon as the wire closes (or after IPC drain completes in
-    // worker mode), while existing code calls unwind their verify/rollback transactions.
+    // Close running process trees as soon as the wire closes, while existing code calls unwind
+    // their verify/rollback transactions.
     // Draining an unrelated search cannot delay cleanup.
     let shell = Arc::clone(&session.shell);
     let cleanup_shutdown = shell_shutdown.clone();
@@ -647,18 +505,9 @@ where
     let result = driver
         .run_with_output_shutdown(reader, writer, session, output_shutdown)
         .await;
-    if worker_mode {
-        // Finish calls admitted before the pause or host EOF before cancelling shell verify.
-        if let Some(handle) = listener {
-            handle.drain_then_shutdown().await;
-        }
-        shell_shutdown.cancel();
-        peer.shutdown();
-    } else {
-        peer.shutdown();
-        if let Some(handle) = listener {
-            handle.shutdown().await;
-        }
+    peer.shutdown();
+    if let Some(handle) = listener {
+        handle.shutdown().await;
     }
     if tokio::time::timeout(Duration::from_secs(SHUTDOWN_CLEANUP_TIMEOUT_SECS), cleanup)
         .await

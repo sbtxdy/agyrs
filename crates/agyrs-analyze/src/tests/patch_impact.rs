@@ -335,7 +335,7 @@ async fn patch_impact_reports_skipped_grammars_in_unchanged_files() {
 +export function greet(name: string) {}
 *** End Patch";
     let out = preview(&ws, patch, 4000).await;
-    let full = cfg!(feature = "full");
+    let full = true;
     assert!(!out.is_error, "{}", out.text);
     for language in ["c-sharp", "php", "ruby"] {
         assert_eq!(
@@ -368,7 +368,7 @@ async fn patch_impact_keeps_missing_grammar_notice_under_tight_budget() {
 -class Api { void Greet() {} }
 +class Api { void Greet(string name) {} }
 *** End Patch";
-    let full = cfg!(feature = "full");
+    let full = true;
     for (with_tests, max_chars) in [(false, 260), (true, 300)] {
         let out = run_analyze(
             json!({

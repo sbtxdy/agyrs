@@ -405,7 +405,7 @@ fn cli_json_max_chars_raises_default_max_bytes_across_read_tools() {
 }
 
 #[test]
-fn cli_refs_repo_map_and_pack_work_end_to_end() {
+fn cli_refs_and_pack_work_end_to_end() {
     let ws = TempDirGuard::new("cli-refs-repomap-pack");
     let root = ws.path();
     std::fs::create_dir_all(root.join("src")).expect("mkdir src");
@@ -434,16 +434,6 @@ fn cli_refs_repo_map_and_pack_work_end_to_end() {
     let refs_out = stdout_str(&refs);
     assert!(refs_out.contains("Confirmed Importers"), "{refs_out}");
     assert!(refs_out.contains("src/entry.ts:3"), "{refs_out}");
-
-    let rmap = run_bin(
-        &["repo-map", "--focus", "src/entry.ts", "--max-files", "10"],
-        Some(root),
-        None,
-    );
-    assert_eq!(rmap.status.code(), Some(0), "stderr: {}", stderr_str(&rmap));
-    let rmap_out = stdout_str(&rmap);
-    assert!(rmap_out.contains("## src/entry.ts [seed"), "{rmap_out}");
-    assert!(rmap_out.contains("## src/hub.ts"), "{rmap_out}");
 
     let out_file = root.join("context-pack.md");
     let pack = run_bin(
@@ -517,7 +507,7 @@ fn analyze_cli_json_stdin_and_profile_gating_end_to_end() {
             "--json-stdin",
         ],
         None,
-        Some(br#"{"action":"repo_map"}"#),
+        Some(br#"{"action":"task_context"}"#),
     );
     assert_eq!(shell_gated.status.code(), Some(1));
     assert!(
@@ -537,7 +527,7 @@ fn analyze_cli_json_stdin_and_profile_gating_end_to_end() {
             "--json-stdin",
         ],
         None,
-        Some(br#"{"action":"repo_map"}"#),
+        Some(br#"{"action":"task_context"}"#),
     );
     assert_eq!(subset_gated.status.code(), Some(1));
     assert!(
@@ -557,7 +547,7 @@ fn analyze_cli_json_stdin_and_profile_gating_end_to_end() {
             "--json-stdin",
         ],
         None,
-        Some(br#"{"action":"repo_map"}"#),
+        Some(br#"{"action":"task_context"}"#),
     );
     assert_eq!(
         explicit_ok.status.code(),

@@ -20,7 +20,7 @@ fn schema_codex_host_and_qualified_names_follow_the_plugin_and_explicit_filters(
         &[("AGYRS_HOST_PROFILE", "generic")],
     );
     let tools = all["tools"].as_array().expect("tools");
-    assert_eq!(tools.len(), 20);
+    assert_eq!(tools.len(), 19);
     let tool = |name: &str| {
         tools
             .iter()
@@ -55,19 +55,10 @@ fn schema_codex_host_and_qualified_names_follow_the_plugin_and_explicit_filters(
         ),
         *tool("inspect")
     );
-    assert_eq!(
-        schema(&["schema", "mcp__agyrs__job_write"], &[]),
-        *tool("job_write")
-    );
     assert!(
-        tool("job_write")["_meta"]
-            .get("anthropic/alwaysLoad")
+        tool("job_start")["inputSchema"]["properties"]
+            .get("interactive")
             .is_none()
-    );
-    assert_eq!(tool("job_write")["annotations"]["readOnlyHint"], false);
-    assert_eq!(
-        tool("job_start")["inputSchema"]["properties"]["interactive"]["type"],
-        "boolean"
     );
     let filtered = schema(&["schema", "--host=codex", "--tools", "exec", "exec"], &[]);
     assert!(
@@ -159,9 +150,7 @@ async fn codex_adaptive_switches_separate_text_dedup_from_complete_read_expansio
         for name in OUTPUT_ENV {
             command.env_remove(name);
         }
-        command
-            .env("AGYRS_HOT_RELOAD", "0")
-            .env("AGYRS_LSP_DISABLE", "1");
+        command.env("AGYRS_LSP_DISABLE", "1");
         if adaptive {
             command.env("AGYRS_OUTPUT_PROFILE", "adaptive");
         }
@@ -641,8 +630,6 @@ fn unified_disabled_and_retired_tools_return_is_error_with_cli_hint() {
         "\n",
         r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"symbol_refs","arguments":{"symbol":"ok"}}}"#,
         "\n",
-        r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"repo_map","arguments":{}}}"#,
-        "\n",
         r#"{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"pack_context","arguments":{"paths":["."]}}}"#,
         "\n",
     );
@@ -670,7 +657,6 @@ fn unified_disabled_and_retired_tools_return_is_error_with_cli_hint() {
         (8, "agyrs diff-impact"),
         (9, "agyrs dep-graph"),
         (10, "agyrs refs"),
-        (11, "agyrs repo-map"),
         (12, "agyrs pack"),
     ] {
         let reply = replies

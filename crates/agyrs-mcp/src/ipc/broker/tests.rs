@@ -38,7 +38,7 @@ async fn only_resident_requests_are_eligible() {
 
 #[tokio::test]
 async fn only_ipc_write_entries_get_resident_invalidation_scope() {
-    for name in super::super::IPC_FORWARDABLE_TOOLS {
+    for name in crate::ipc::ipc_forwardable_tools() {
         let resident = ipc_call(name, async { RESIDENT.try_with(|_| ()).is_ok() }).await;
         assert_eq!(
             resident,

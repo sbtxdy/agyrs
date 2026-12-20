@@ -2,7 +2,6 @@
 //! Prefer a useful error line and the original log/job handles to duplicate labels.
 
 use super::{serialize_outcome, shrink_failure_summary_field, strip_log_read_hints};
-use crate::session::batch_dag::INPUT_WARNING_PREFIX;
 use crate::session::outcomes::BatchOutcome;
 use crate::shared::present::compact_wire_len;
 use crate::shared::preview::{clip_json_utf8_bytes, json_content_len};
@@ -173,11 +172,9 @@ pub(super) fn shrink_skeleton_to_budget(batch: &mut BatchOutcome, budget: usize)
                 })
             });
             if !already_compact {
-                let input = warnings.iter().any(|value| {
-                    value
-                        .as_str()
-                        .is_some_and(|s| s.starts_with(INPUT_WARNING_PREFIX) || s == "Check inputs")
-                });
+                let input = warnings
+                    .iter()
+                    .any(|value| value.as_str().is_some_and(|s| s == "Check inputs"));
                 *warnings = vec![json!(if input {
                     "Check inputs"
                 } else {

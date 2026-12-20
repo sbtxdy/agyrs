@@ -1506,7 +1506,7 @@ async fn bounded_source_reads_use_disk_after_the_ram_snapshot() {
     let repo = engine.get_or_create_repo(ws.path());
     let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
 
-    for tool in ["pack", "repo_map", "refs"] {
+    for tool in ["pack", "refs"] {
         let source = repo.root().join("lib.ts");
         ws.write("lib.ts", "export function beforeUpdate() {}\n");
         engine.invalidate_paths(std::slice::from_ref(&source));
@@ -1520,15 +1520,6 @@ async fn bounded_source_reads_use_disk_after_the_ram_snapshot() {
         let out = match tool {
             "pack" => {
                 crate::run_pack_context(json!({"paths": ["lib.ts"]}), repo.root(), cfg, ast).await
-            }
-            "repo_map" => {
-                crate::run_repo_map(
-                    json!({"paths": ["lib.ts"], "mode": "names"}),
-                    repo.root(),
-                    cfg,
-                    ast,
-                )
-                .await
             }
             _ => {
                 crate::run_symbol_refs(

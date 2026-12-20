@@ -6,7 +6,6 @@ use super::{
     SUPPORTED_PROTOCOL_VERSIONS,
 };
 use parking_lot::Mutex;
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -34,14 +33,6 @@ pub(super) fn handle_client_notification<H: McpHandler>(
     params: Option<&Value>,
 ) {
     match method {
-        super::WORKER_IPC_PAUSE => {
-            if let Some(paused) = params
-                .and_then(|p| p.get("paused"))
-                .and_then(Value::as_bool)
-            {
-                handler.set_worker_ipc_paused(paused);
-            }
-        }
         "notifications/initialized" => {
             handler.on_initialized();
         }
@@ -141,97 +132,6 @@ fn decorate_result(
     result
 }
 
-pub(super) fn handle_drain_status<H: McpHandler>(
-    handler: &H,
-    id: Value,
-    in_flight_requests: usize,
-) -> Option<String> {
-    let outcome = match handler.drain_status() {
-        Some(mut status) => {
-            if let Some(obj) = status.as_object_mut() {
-                obj.entry("in_flight_requests")
-                    .or_insert_with(|| json!(in_flight_requests));
-            }
-            Ok(status)
-        }
-        None => Err(RpcError::method_not_found("agyrs/drainStatus")),
-    };
-    Some(response(id, outcome))
-}
-
-fn parse_roots_array(
-    obj: &serde_json::Map<String, Value>,
-    field: &str,
-) -> Result<Vec<std::path::PathBuf>, RpcError> {
-    match obj.get(field) {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Array(items)) => {
-            let mut roots = Vec::with_capacity(items.len());
-            for item in items {
-                match item.as_str() {
-                    Some(s) => roots.push(std::path::PathBuf::from(s)),
-                    None => {
-                        return Err(RpcError::invalid_params(format!(
-                            "agyrs/restoreRoots params.{field} elements must be strings."
-                        )));
-                    }
-                }
-            }
-            Ok(roots)
-        }
-        Some(_) => Err(RpcError::invalid_params(format!(
-            "agyrs/restoreRoots params.{field} must be an array of strings."
-        ))),
-    }
-}
-
-fn handle_restore_roots<H: McpHandler>(
-    handler: &H,
-    params: Option<&Value>,
-) -> Result<Value, RpcError> {
-    let (workspace_roots, active_roots) = match params {
-        None | Some(Value::Null) => (Vec::new(), Vec::new()),
-        Some(Value::Object(obj)) => {
-            let workspace = parse_roots_array(obj, "workspace_roots")?;
-            let active = parse_roots_array(obj, "active_roots")?;
-            let ambiguous = parse_roots_array(obj, "ambiguous_session_roots")?;
-            let default_root = match obj.get("session_default_root") {
-                None | Some(Value::Null) => None,
-                Some(Value::String(root)) => Some(std::path::PathBuf::from(root)),
-                Some(_) => {
-                    return Err(RpcError::invalid_params(
-                        "agyrs/restoreRoots params.session_default_root must be a string or null.",
-                    ));
-                }
-            };
-            let sessions = obj
-                .get("checkpoint_sessions")
-                .map(super::CheckpointSessions::deserialize)
-                .transpose()
-                .map_err(|err| {
-                    RpcError::invalid_params(format!(
-                        "agyrs/restoreRoots params.checkpoint_sessions: {err}"
-                    ))
-                })?
-                .unwrap_or_default();
-            if default_root.is_some() || !ambiguous.is_empty() || !sessions.is_empty() {
-                handler.restore_worker_session(default_root, ambiguous, sessions)?;
-            }
-            (workspace, active)
-        }
-        Some(_) => {
-            return Err(RpcError::invalid_params(
-                "agyrs/restoreRoots params must be a JSON object.",
-            ));
-        }
-    };
-    if handler.restore_worker_roots(workspace_roots, active_roots) {
-        Ok(json!({ "ok": true }))
-    } else {
-        Err(RpcError::method_not_found("agyrs/restoreRoots"))
-    }
-}
-
 pub(super) async fn handle_client_request<H: McpHandler>(
     handler: &H,
     id: Value,
@@ -263,8 +163,6 @@ pub(super) async fn handle_client_request<H: McpHandler>(
         "server/discover" => handle_server_discover(handler, params.as_ref()),
         "ping" => check_optional_object_params(params.as_ref(), "ping")
             .map(|()| decorate_result(json!({}), era, None)),
-        "agyrs/drainStatus" => Err(RpcError::method_not_found("agyrs/drainStatus")),
-        "agyrs/restoreRoots" => handle_restore_roots(handler, params.as_ref()),
         "tools/list" => {
             if let Err(err) = check_optional_object_params(params.as_ref(), "tools/list") {
                 Err(err)

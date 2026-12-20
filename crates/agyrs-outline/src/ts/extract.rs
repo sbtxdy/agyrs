@@ -17,7 +17,7 @@ use super::{c_oo, js};
 #[path = "../tests/long_symbol_names.rs"]
 mod long_symbol_names;
 
-const TS_PARSER_SLOTS: usize = if cfg!(feature = "full") { 19 } else { 16 };
+const TS_PARSER_SLOTS: usize = 19;
 
 thread_local! {
     static TS_PARSERS: RefCell<[Option<Parser>; TS_PARSER_SLOTS]> =

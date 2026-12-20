@@ -204,7 +204,6 @@ impl ProcessHandle {
     pub fn prepare_stop(&self) {
         let mut st = self.state.lock();
         if st.lifecycle != LifecycleState::Settled {
-            self.seal_interactive_stdin();
             st.kill_queued += 1;
             st.kill_pending = true;
             st.kill_failed = false;
@@ -234,12 +233,6 @@ impl ProcessHandle {
             }
             st.kill_pending = false;
             st.kill_failed = !st.direct_exited || st.raw_exit_code != Some(0);
-            // No newer stop owns the sealed writer. Record failure before
-            // sending EOF so a child waiting for input can exit without
-            // hiding the failed stop. Keep state -> pipe lock ordering.
-            if st.kill_failed {
-                self.close_interactive_stdin();
-            }
             st.lifecycle = if st.direct_exited {
                 LifecycleState::Draining
             } else {
@@ -264,7 +257,6 @@ impl ProcessHandle {
             let prior_method = st.stop_method;
             let mut attempt = st.kill_attempt;
             if !settled {
-                self.seal_interactive_stdin();
                 st.kill_attempt += 1;
                 st.kill_queued = st.kill_queued.max(st.kill_attempt);
                 st.kill_pending = true;

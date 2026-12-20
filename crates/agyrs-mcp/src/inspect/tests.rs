@@ -86,24 +86,12 @@ fn inspect_reports_missing_grammars_without_masking_other_roots() {
     ctx.roots.push(second.0.clone());
     let (path, _, missing) = ctx.unique_definition("other_only", None).unwrap();
     assert_eq!(path, canonicalize_best_effort(&second.0.join("other.rs")));
-    assert_eq!(
-        missing,
-        if cfg!(feature = "full") {
-            Vec::<String>::new()
-        } else {
-            vec!["php".to_owned()]
-        }
-    );
+    assert!(missing.is_empty());
     let php = ctx.unique_definition("php_only", None);
-    if cfg!(feature = "full") {
-        assert_eq!(
-            php.unwrap().0,
-            canonicalize_best_effort(&first.0.join("service.php"))
-        );
-    } else {
-        let error = php.unwrap_err();
-        assert!(error.contains("grammar 'php'"), "{error}");
-    }
+    assert_eq!(
+        php.unwrap().0,
+        canonicalize_best_effort(&first.0.join("service.php"))
+    );
 }
 
 #[tokio::test]
@@ -123,26 +111,8 @@ async fn inspect_mixed_language_root_reports_missing_grammars_alongside_definiti
         &[],
     )
     .await;
-    if cfg!(feature = "full") {
-        assert!(output.is_error, "{}", output.text);
-        assert!(output.text.contains("Ambiguous symbol"), "{}", output.text);
-    } else {
-        assert!(!output.is_error, "{}", output.text);
-        assert!(
-            output.text.contains("Definition src/lib.rs:1-3"),
-            "{}",
-            output.text
-        );
-        assert!(
-            output.text.contains("[partial]") && output.text.contains("grammar 'c-sharp'"),
-            "{}",
-            output.text
-        );
-        let data = output.structured_content.unwrap();
-        assert_eq!(data["complete"], false);
-        assert_eq!(data["scan_complete"], false);
-        assert_eq!(data["reasons"], json!(["missing_grammar"]));
-    }
+    assert!(output.is_error, "{}", output.text);
+    assert!(output.text.contains("Ambiguous symbol"), "{}", output.text);
 }
 
 #[tokio::test]

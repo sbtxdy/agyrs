@@ -62,43 +62,12 @@ impl StreamSelection {
 }
 
 /// Readiness specification supplied to `job_wait` or `job_start`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadySpec {
-    #[serde(default)]
-    pub text: Option<String>,
-    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
-    pub regex: bool,
-    #[serde(
-        default = "crate::shared::default_true",
-        deserialize_with = "crate::shared::deserialize_null_default_true"
-    )]
-    pub case_sensitive: bool,
-    #[serde(default)]
-    pub line_end: Option<bool>,
+    /// TCP port whose listener must be owned by this job's process tree.
     #[serde(default)]
     pub port: Option<u16>,
-    #[serde(default)]
-    pub stream: Option<StreamSelection>,
-    #[serde(default)]
-    pub abort_on_text: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
-    pub abort_on_error: bool,
-}
-
-impl Default for ReadySpec {
-    fn default() -> Self {
-        Self {
-            text: None,
-            regex: false,
-            case_sensitive: true,
-            line_end: None,
-            port: None,
-            stream: None,
-            abort_on_text: None,
-            abort_on_error: false,
-        }
-    }
 }
 
 /// Output paging, line selection, and ANSI options for `log_read` / `job_wait`.
@@ -283,10 +252,6 @@ pub(super) fn job_metadata(
         audit_id: job.audit_id.as_deref(),
         warnings: &job.warnings,
     });
-    if let Some(closed) = job.handle.stdin_closed() {
-        map.insert("interactive".into(), json!(true));
-        map.insert("stdin_closed".into(), json!(closed));
-    }
     if let Some(receipt) = job.verification.get() {
         map.insert("verify_record".into(), receipt.clone());
     }
@@ -682,31 +647,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ready_spec_accepts_null_for_optional_bools_and_rejects_unknown_fields() {
-        let spec: ReadySpec = serde_json::from_str(
-            r#"{"text":"ready","regex":null,"case_sensitive":null,"line_end":null,"port":null,"stream":null,"abort_on_text":null}"#,
-        )
-        .expect("null optional fields must deserialize to defaults");
-        assert_eq!(spec.text.as_deref(), Some("ready"));
-        assert!(!spec.regex);
-        assert!(spec.case_sensitive);
-        assert_eq!(spec.line_end, None);
+    fn ready_spec_accepts_null_port_and_rejects_retired_fields() {
+        let spec: ReadySpec = serde_json::from_str(r#"{"port":null}"#)
+            .expect("null port must deserialize to default");
         assert_eq!(spec.port, None);
-        assert_eq!(spec.stream, None);
-        assert_eq!(spec.abort_on_text, None);
-
-        let explicit: ReadySpec =
-            serde_json::from_str(r#"{"text":"ok","regex":true,"case_sensitive":false}"#)
-                .expect("explicit booleans must deserialize");
-        assert!(explicit.regex);
-        assert!(!explicit.case_sensitive);
-
         assert!(
-            serde_json::from_str::<ReadySpec>(r#"{"text":"ready","regex":"true"}"#).is_err(),
-            "non-boolean string must still fail"
+            serde_json::from_str::<ReadySpec>(r#"{"text":"ready"}"#).is_err(),
+            "retired ready.text must be rejected"
         );
         assert!(
-            serde_json::from_str::<ReadySpec>(r#"{"text":"ready","unknown_field":true}"#).is_err(),
+            serde_json::from_str::<ReadySpec>(r#"{"abort_on_error":true}"#).is_err(),
+            "retired abort_on_error must be rejected"
+        );
+        assert!(
+            serde_json::from_str::<ReadySpec>(r#"{"unknown_field":true}"#).is_err(),
             "deny_unknown_fields must still reject unknown fields"
         );
     }

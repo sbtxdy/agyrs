@@ -245,8 +245,8 @@ async fn auto_changes_only_the_preview_and_keeps_raw_logs_and_batch_inputs() {
             serde_json::from_value(json!({
                 "options":{"verify_compact":"auto"},
                 "commands":[
-                    {"id":"build","command":"./cargo test"},
-                    {"command":"printf '%s' \"$OUT_build\"","after":["build"]},
+                    {"command":"./cargo test"},
+                    {"command":"printf '%s' standalone"},
                     {"command":"./cargo test","options":{"verify_compact":"off"}},
                     {"command":"./cargo test","options":{"tail_lines":1}},
                     {"command":"./node test.mjs"},
@@ -313,7 +313,7 @@ async fn auto_changes_only_the_preview_and_keeps_raw_logs_and_batch_inputs() {
     assert_eq!(raw.unwrap()["stdout"], log);
     let items = &batch["results"];
     assert_eq!(items[0]["verify_summary"], summary, "{batch}");
-    assert_eq!(items[1]["stdout"], log.trim_end());
+    assert_eq!(items[1]["stdout"], "standalone");
     assert_eq!(items[2]["stdout"], log);
     assert!(items[2]["verify_summary"].is_null());
     assert!(items[3]["verify_summary"].is_null());

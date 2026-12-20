@@ -144,7 +144,7 @@ pub(super) enum ExtractedOutcome {
 }
 
 /// Render-only maps travel with the same version of the full graph. Keeping them
-/// separate lets repo-map and pack retain only the edges they read.
+/// separate lets pack retain only the edges it reads.
 #[derive(Clone, Default)]
 pub(super) struct RenderEdges {
     pub(super) cycle_forward_edges: BTreeMap<String, BTreeSet<String>>,

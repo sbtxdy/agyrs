@@ -608,6 +608,31 @@ pub use crate::terminal_norm::strip_ansi;
 /// (`{"jsonrpc":"2.0","id":...,"result":{"content":[{"type":"text","text":""}],"isError":false,"resultType":"complete"}}`).
 pub const MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES: usize = 192;
 
+/// Extra room reserved when measuring a JSON-RPC tool result.
+///
+/// The request id and the modern transport's `resultType` decoration are owned by the
+/// transport layer, so callers cannot know their exact size while fitting a result.  A
+/// fixed reserve keeps every producer on the same conservative accounting path.
+pub const MCP_TOOL_RESULT_FRAME_RESERVE_BYTES: usize = 64;
+
+/// Returns the conservative wire length of a serialized JSON-RPC tool result.
+///
+/// This is the shared outer-budget measurement for code and Shell tools.  The result value
+/// should contain the protocol-level `content`, `isError`, and optional `structuredContent`
+/// fields.  The returned value includes the JSON-RPC envelope plus a reserve for the request id
+/// and transport decorations.
+pub fn mcp_result_wire_len(result: &serde_json::Value) -> usize {
+    serde_json::to_string(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 0,
+        "result": result,
+    }))
+    .map_or(usize::MAX, |wire| {
+        wire.len()
+            .saturating_add(MCP_TOOL_RESULT_FRAME_RESERVE_BYTES)
+    })
+}
+
 /// Computes the UTF-8 byte length of a single JSON-escaped character (without surrounding quotes).
 pub fn json_char_escaped_len(ch: char) -> usize {
     match ch {
@@ -864,6 +889,36 @@ mod tests {
         let clamped_structured = clamp_tool_output_to_wire_bytes(with_huge_structured, 9_800);
         assert!(clamped_structured.structured_content.is_none());
         assert_eq!(clamped_structured.text, "primary error message");
+
+        let mut structured = ToolOutput::ok("dense \"\\\n".repeat(2_000));
+        structured.structured_content = Some(serde_json::json!({"verify_status": "failed"}));
+        let bounded = clamp_tool_output_to_wire_bytes(structured, 9_800);
+        let result = serde_json::json!({
+            "content": [{"type": "text", "text": bounded.text}],
+            "isError": bounded.is_error,
+            "structuredContent": bounded.structured_content,
+        });
+        assert!(mcp_result_wire_len(&result) <= 9_800);
+    }
+
+    #[test]
+    fn mcp_result_wire_len_uses_one_shared_outer_measurement() {
+        let result = serde_json::json!({
+            "content": [{"type": "text", "text": "猫\\\n"}],
+            "isError": false,
+            "structuredContent": {"verify_status": "failed"}
+        });
+        let exact = serde_json::to_string(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 0,
+            "result": result,
+        }))
+        .expect("serialize")
+        .len();
+        assert_eq!(
+            mcp_result_wire_len(&result),
+            exact + MCP_TOOL_RESULT_FRAME_RESERVE_BYTES
+        );
     }
 
     #[test]

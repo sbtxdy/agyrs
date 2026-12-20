@@ -1026,148 +1026,12 @@ async fn default_snapshot_log_read_20kib_fits_4kib_in_place_with_read_hint() {
 }
 
 #[test]
-fn validate_readiness_supports_pure_abort_only_and_rejects_empty_or_both() {
+fn validate_readiness_requires_a_valid_owned_port_spec() {
     use crate::jobs::wait::validate_readiness;
 
     assert!(validate_readiness(&ReadySpec::default(), false).is_err());
-    assert!(
-        validate_readiness(
-            &ReadySpec {
-                text: Some("READY".to_string()),
-                port: Some(8080),
-                ..ReadySpec::default()
-            },
-            false,
-        )
-        .is_err()
-    );
-    assert!(
-        validate_readiness(
-            &ReadySpec {
-                abort_on_error: true,
-                ..ReadySpec::default()
-            },
-            false,
-        )
-        .is_ok()
-    );
-    assert!(
-        validate_readiness(
-            &ReadySpec {
-                abort_on_text: Some(vec!["BOOM".to_string()]),
-                ..ReadySpec::default()
-            },
-            false,
-        )
-        .is_ok()
-    );
-    assert!(
-        validate_readiness(
-            &ReadySpec {
-                abort_on_error: true,
-                stream: Some(StreamSelection::Stderr),
-                ..ReadySpec::default()
-            },
-            true,
-        )
-        .is_err()
-    );
-}
-
-#[tokio::test]
-async fn pure_abort_on_error_wait_returns_diagnostic_tail_and_aborted_reason() {
-    use crate::exec::{ProcessHandle, ProcessHandleArgs};
-    use crate::jobs::registry::JobRegistration;
-    use crate::jobs::service::test_support::system_exe;
-    use crate::win32::{SpawnSpec, spawn_process};
-
-    let cmd_exe = system_exe("cmd.exe");
-    assert!(
-        cmd_exe.is_file(),
-        "Windows cmd.exe built-in must exist at {}",
-        cmd_exe.display()
-    );
-
-    let reg = test_registry();
-    let spawned = spawn_process(&SpawnSpec {
-        executable: cmd_exe,
-        args: vec![
-            "/d".to_string(),
-            "/c".to_string(),
-            "echo Found 0 errors& echo error[E0308]: mismatched types 1>&2& ping -n 8 127.0.0.1 >nul"
-                .to_string(),
-        ],
-        cwd: std::env::temp_dir(),
-        env: Vec::new(),
-        has_stdin: false,
-        merge_stderr: false,
-        use_job: true,
-    })
-    .expect("spawn abort_on_error test job");
-    let handle = ProcessHandle::from_spawned(ProcessHandleArgs {
-        spawned,
-        runtime: Runtime::Pwsh,
-        cwd: std::env::temp_dir(),
-        merge_stderr: false,
-        stdout_encoding: StreamEncoding::Auto,
-        stderr_encoding: StreamEncoding::Auto,
-        strip_ansi: true,
-        spill_dir: None,
-        stdout_tap: None,
-        stderr_tap: None,
-        stdin_bytes: None,
-        temp_script: None,
-    })
-    .unwrap();
-    let job = reg
-        .register_job(JobRegistration {
-            audit_id: Some("a-abort-err".to_string()),
-            mode: crate::jobs::JobMode::Background,
-            runtime: Runtime::Pwsh,
-            command: "abort_on_error test".to_string(),
-            cwd: std::env::temp_dir().display().to_string(),
-            handle,
-            requested_timeout_ms: 15_000,
-            queued_ms: 0,
-            warnings: Vec::new(),
-            spawn_error: None,
-        })
-        .unwrap();
-
-    let out = read_job(
-        &ReadJobRequest {
-            job_id: Some(job.job_id.clone()),
-            wait_ms: Some(10_000),
-            ready: Some(ReadySpec {
-                abort_on_error: true,
-                ..ReadySpec::default()
-            }),
-            ..ReadJobRequest::default()
-        },
-        &reg,
-        CancellationToken::new(),
-        None,
-        Some(COMPACT_SCREEN_BYTES),
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(out["wait_reason"], "aborted_on_error");
-    assert_eq!(out["match"]["stream"], "stderr");
-    assert!(
-        out["match"]["line"]
-            .as_str()
-            .unwrap_or("")
-            .contains("error[E0308]: mismatched types")
-    );
-    assert!(
-        out["stderr"]
-            .as_str()
-            .unwrap_or("")
-            .contains("error[E0308]: mismatched types"),
-        "aborted_on_error should include diagnostic tail by default: {out}"
-    );
-    reg.kill_all_jobs().await;
+    assert!(validate_readiness(&ReadySpec { port: Some(0) }, false).is_err());
+    assert!(validate_readiness(&ReadySpec { port: Some(8080) }, false).is_ok());
 }
 
 #[tokio::test]
@@ -2230,8 +2094,8 @@ async fn unfiltered_windows_replay_rendered_cells_and_independent_byte_offsets()
     let reg = test_registry();
     let stdout = OutputChannel::new(StreamEncoding::Auto, true);
     let stderr = OutputChannel::new(StreamEncoding::Auto, true);
-    stdout.push(b"abcde\r\n");
-    stderr.push("x\nA\x1b[8C界\nobsolete\x1b[1GERRx\x08!\x1b[K\r\n".as_bytes());
+    stdout.push(b"abcde\n");
+    stderr.push("x\nA\x1b[8C界\nobsolete\x1b[1GERRx\x08!\x1b[K\n".as_bytes());
     stdout.finish();
     stderr.finish();
     let log = reg.register_log(finished_log("mixed-log-windows", stdout, stderr, 0));
@@ -2256,8 +2120,8 @@ async fn unfiltered_windows_replay_rendered_cells_and_independent_byte_offsets()
         err.push_str(page["stderr"].as_str().unwrap());
         if page["complete"] == true {
             assert!(page["cursor"].is_null());
-            assert_eq!(out, "abcde\r\n");
-            assert_eq!(err, "x\nA        界\nERR!\r\n");
+            assert_eq!(out, "abcde\n");
+            assert_eq!(err, "x\nA        界\nERR!\n");
             return;
         }
         let args = &page["cursor"]["arguments"];
@@ -2279,7 +2143,7 @@ async fn fitted_filter_replays_both_rendered_cursors_until_each_stream_ends() {
     let reg = test_registry();
     let stdout = OutputChannel::new(StreamEncoding::Auto, true);
     let stderr = OutputChannel::new(StreamEncoding::Auto, true);
-    let expected_out = format!("ERR {}OUT-END\r\n", "界🚀".repeat(1500));
+    let expected_out = format!("ERR {}OUT-END\n", "界🚀".repeat(1500));
     let expected_err = format!("ERR {}ERR-END\n", "诊断".repeat(850));
     stdout.push(format!("pending\r\x1b[2K{expected_out}").as_bytes());
     stderr.push(format!("noise\nold\r{expected_err}").as_bytes());
@@ -2345,7 +2209,7 @@ async fn log_read_tail_lines_and_filter_regex_render_terminal_cursor_edits() {
             "typx\x08o fixed\n",
             "\x1b[33mOLD_STATUS trailing\x1b[1G\x1b[32mFINAL_STATUS\x1b[K\n",
             "stale\x1b[1\x1b[1Gclean\x1b[K\n",
-            "normal crlf\r\n",
+            "normal crlf\n",
         )
         .as_bytes(),
     );
@@ -2380,7 +2244,7 @@ async fn log_read_tail_lines_and_filter_regex_render_terminal_cursor_edits() {
     .unwrap();
     assert_eq!(
         tailed["stdout"].as_str(),
-        Some("Downloading 100%\ntypo fixed\nFINAL_STATUS\nclean\nnormal crlf\r\n")
+        Some("Downloading 100%\ntypo fixed\nFINAL_STATUS\nclean\nnormal crlf\n")
     );
 
     // 2. `log_read(filter_regex)` matches final visible text and renders clean output.
@@ -2894,10 +2758,7 @@ async fn job_wait_incremental_cursors_and_ready_timeout_diagnostic_tail() {
         &ReadJobRequest {
             job_id: Some(job.job_id.clone()),
             wait_ms: Some(80),
-            ready: Some(ReadySpec {
-                text: Some("NEVER_MATCHES_READY_MARKER".to_string()),
-                ..ReadySpec::default()
-            }),
+            ready: Some(ReadySpec { port: Some(65530) }),
             include_output: None,
             ..ReadJobRequest::default()
         },
@@ -2934,10 +2795,7 @@ async fn job_wait_incremental_cursors_and_ready_timeout_diagnostic_tail() {
         &ReadJobRequest {
             job_id: Some(job.job_id.clone()),
             wait_ms: Some(60),
-            ready: Some(ReadySpec {
-                text: Some("NEVER_MATCHES_READY_MARKER".to_string()),
-                ..ReadySpec::default()
-            }),
+            ready: Some(ReadySpec { port: Some(65530) }),
             include_output: Some(false),
             ..ReadJobRequest::default()
         },

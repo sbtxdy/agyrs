@@ -9,6 +9,9 @@ use crate::shared::present::{PresentOptions, present_value};
 use crate::shared::settings::{
     configured_preview_bytes, configured_structured_content, use_compact,
 };
+use agyrs_core::budget::{
+    json_string_encoded_len, mcp_result_wire_len, slice_prefix_for_json_budget,
+};
 use agyrs_core::limits::{HostKind, HostProfile};
 use serde_json::{Map, Value, json};
 
@@ -83,6 +86,273 @@ fn wrap_tool_result(presented: Value, is_error: bool, include_structured: bool) 
     wrap_presented_text(text, presented, is_error, include_structured)
 }
 
+/// Conservative estimate of the complete JSON-RPC frame sent by the shared MCP transport.
+///
+/// The transport adds `resultType` for the modern protocol and the request id is not known at
+/// this layer.  A numeric zero keeps the calculation deterministic while the extra reserve covers
+/// the decoration and ordinary numeric/string request ids.  The content text is still measured
+/// with [`json_string_encoded_len`] so quotes, backslashes, and control characters are counted
+/// after the second JSON serialization.
+fn response_wire_len(result: &Value) -> usize {
+    let text_wire = result
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|parts| parts.first())
+        .and_then(|part| part.get("text"))
+        .and_then(Value::as_str)
+        .map(json_string_encoded_len)
+        .unwrap_or_default();
+    let exact = mcp_result_wire_len(result);
+    // Keep the explicit encoded-text calculation in the accounting path. `exact` also includes
+    // the envelope and structuredContent, while `text_wire` catches an unexpected non-string
+    // content shape without making the helper optimistic.
+    exact.max(text_wire)
+}
+
+#[derive(Clone)]
+enum PayloadPath {
+    Key(String),
+    Index(usize),
+}
+
+fn is_clip_field(key: Option<&str>) -> bool {
+    matches!(
+        key,
+        Some(
+            "stdout"
+                | "stderr"
+                | "stdout_tail"
+                | "stderr_tail"
+                | "output"
+                | "body"
+                | "diagnostic"
+                | "error"
+                | "message"
+                | "text"
+                | "verify_summary"
+        )
+    )
+}
+
+fn find_longest_clip_path(
+    value: &Value,
+    key: Option<&str>,
+    path: &mut Vec<PayloadPath>,
+    best: &mut Option<(Vec<PayloadPath>, usize)>,
+) {
+    match value {
+        Value::String(text) if is_clip_field(key) && text.len() > 64 => {
+            if best.as_ref().is_none_or(|(_, len)| text.len() > *len) {
+                *best = Some((path.clone(), text.len()));
+            }
+        }
+        Value::Object(map) => {
+            for (child_key, child) in map {
+                path.push(PayloadPath::Key(child_key.clone()));
+                find_longest_clip_path(child, Some(child_key), path, best);
+                path.pop();
+            }
+        }
+        Value::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                path.push(PayloadPath::Index(index));
+                find_longest_clip_path(child, key, path, best);
+                path.pop();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn string_at_path_mut<'a>(value: &'a mut Value, path: &[PayloadPath]) -> Option<&'a mut String> {
+    let mut current = value;
+    for segment in path {
+        current = match segment {
+            PayloadPath::Key(key) => current.get_mut(key)?,
+            PayloadPath::Index(index) => current.get_mut(*index)?,
+        };
+    }
+    match current {
+        Value::String(text) => Some(text),
+        _ => None,
+    }
+}
+
+fn path_is_batch_result(path: &[PayloadPath]) -> bool {
+    path.windows(2).any(
+        |parts| matches!(parts, [PayloadPath::Key(key), PayloadPath::Index(_)] if key == "results"),
+    )
+}
+
+fn slice_suffix_for_json_budget(text: &str, max_encoded_bytes: usize) -> &str {
+    if max_encoded_bytes <= 2 || text.is_empty() {
+        return "";
+    }
+    let mut encoded = 2usize;
+    let mut start = text.len();
+    for (idx, ch) in text.char_indices().rev() {
+        let cost = json_string_encoded_len(&text[idx..idx + ch.len_utf8()]).saturating_sub(2);
+        if encoded.saturating_add(cost) > max_encoded_bytes {
+            break;
+        }
+        encoded += cost;
+        start = idx;
+    }
+    &text[start..]
+}
+
+fn clip_json_string(text: &str, max_encoded_bytes: usize, keep_tail: bool) -> String {
+    if json_string_encoded_len(text) <= max_encoded_bytes {
+        return text.to_owned();
+    }
+    if max_encoded_bytes <= 2 {
+        return String::new();
+    }
+    // Tail-selected streams must remain a byte-for-byte suffix so callers can recognize the
+    // selected marker and continue through log_read. A wrapper-level emergency fit has already
+    // marked the surrounding payload as truncated, so inserting a notice into the stream would
+    // make repeated fitting non-idempotent and corrupt the suffix on the next pass.
+    if keep_tail {
+        return slice_suffix_for_json_budget(text, max_encoded_bytes).to_owned();
+    }
+    const NOTICE: &str = "... [truncated for wire budget]";
+    let notice_len = json_string_encoded_len(NOTICE);
+    if notice_len >= max_encoded_bytes {
+        return if keep_tail {
+            slice_suffix_for_json_budget(text, max_encoded_bytes).to_owned()
+        } else {
+            slice_prefix_for_json_budget(text, max_encoded_bytes).to_owned()
+        };
+    }
+    let prefix_budget = max_encoded_bytes
+        .saturating_sub(notice_len)
+        .saturating_add(2);
+    if keep_tail {
+        let tail = slice_suffix_for_json_budget(text, prefix_budget);
+        format!("{NOTICE}{tail}")
+    } else {
+        let prefix = slice_prefix_for_json_budget(text, prefix_budget);
+        format!("{prefix}{NOTICE}")
+    }
+}
+
+fn retain_continuation_fields(original: &Value) -> Value {
+    let mut out = Map::new();
+    if let Some(map) = original.as_object() {
+        for key in [
+            "ok",
+            "exit_code",
+            "error_code",
+            "status",
+            "wait_reason",
+            "log_id",
+            "audit_id",
+            "read_hint",
+            "cursor",
+            "stdout_offset",
+            "stderr_offset",
+            "next_offset",
+            "next_stderr_offset",
+            "remaining",
+            "complete",
+        ] {
+            if let Some(value) = map.get(key) {
+                out.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+    out.insert("truncated".to_owned(), Value::Bool(true));
+    out.insert(
+        "hint".to_owned(),
+        Value::String("Output truncated for the MCP wire budget. Use log_read with the supplied continuation.".to_owned()),
+    );
+    Value::Object(out)
+}
+
+fn fit_presented_to_wire(
+    mut presented: Value,
+    is_error: bool,
+    include_structured: bool,
+    max_wire_bytes: usize,
+) -> Value {
+    for _ in 0..64 {
+        let candidate = wrap_tool_result(presented.clone(), is_error, include_structured);
+        if response_wire_len(&candidate) <= max_wire_bytes {
+            return presented;
+        }
+        let mut path = Vec::new();
+        let mut best = None;
+        find_longest_clip_path(&presented, None, &mut path, &mut best);
+        let Some((path, _)) = best else {
+            break;
+        };
+        let has_cursor = presented.get("cursor").is_some();
+        let Some(text) = string_at_path_mut(&mut presented, &path) else {
+            break;
+        };
+        let current = json_string_encoded_len(text);
+        let target = current.saturating_div(2).max(64);
+        // A wrapper-level emergency fit must keep the end of every stream field. Explicit tail
+        // selections and batch failure diagnostics commonly remain in `stdout`/`stderr` rather
+        // than the optional `*_tail` field, so prefix clipping can lose the only actionable marker.
+        let keep_tail = path.last().is_some_and(|segment| {
+            matches!(segment, PayloadPath::Key(key) if matches!(key.as_str(), "stdout_tail" | "stderr_tail"))
+        }) || (path_is_batch_result(&path)
+            || has_cursor)
+            && path.last().is_some_and(|segment| {
+                matches!(segment, PayloadPath::Key(key) if matches!(key.as_str(), "stdout" | "stderr"))
+            });
+        let next = clip_json_string(text, target, keep_tail);
+        if next == *text {
+            break;
+        }
+        *text = next;
+    }
+
+    let fallback = retain_continuation_fields(&presented);
+    if response_wire_len(&wrap_tool_result(
+        fallback.clone(),
+        is_error,
+        include_structured,
+    )) <= max_wire_bytes
+    {
+        return fallback;
+    }
+    // A very small host limit can leave no room for a full continuation envelope. Keep the
+    // machine-readable truncation marker valid JSON and let the caller retry through paging.
+    json!({"truncated": true})
+}
+
+fn wrap_tool_result_for_host(
+    presented: Value,
+    is_error: bool,
+    include_structured: bool,
+    host: HostProfile,
+) -> Value {
+    let direct = wrap_tool_result(presented.clone(), is_error, include_structured);
+    if response_wire_len(&direct) <= host.inline_max_bytes {
+        return direct;
+    }
+
+    // The text form is the compatibility path for existing clients. Drop the duplicate
+    // structuredContent only when retaining both copies would exceed the host cap.
+    let include_structured = include_structured
+        && response_wire_len(&wrap_tool_result(presented.clone(), is_error, false))
+            > host.inline_max_bytes;
+    let fitted = fit_presented_to_wire(
+        presented,
+        is_error,
+        include_structured,
+        host.inline_max_bytes,
+    );
+    let result = wrap_tool_result(fitted, is_error, include_structured);
+    if response_wire_len(&result) <= host.inline_max_bytes {
+        result
+    } else {
+        wrap_tool_result(json!({"truncated": true}), is_error, false)
+    }
+}
+
 /// Format a normal MCP JSON tool result, attaching `structuredContent` when enabled.
 pub fn tool_ok_json(payload: Value, host: HostProfile) -> Value {
     tool_read_ok_json(payload, host, false, None)
@@ -102,7 +372,7 @@ pub(crate) fn tool_read_ok_json(
         omit_unselected_cursors,
         selected_stream,
     );
-    wrap_tool_result(presented, false, include_structured(host))
+    wrap_tool_result_for_host(presented, false, include_structured(host), host)
 }
 
 fn tool_error_text(text: String) -> Value {
@@ -120,7 +390,10 @@ pub fn tool_invalid_params(tool_name: &str, message: &str) -> Value {
 }
 
 pub(crate) fn retired_diagnostic_hint(tool_name: &str) -> Option<&'static str> {
-    let bare = tool_name.strip_prefix("agyrs_agyrs_").unwrap_or(tool_name);
+    // Tool registries may add the `agyrs_` namespace once or more than once
+    // before dispatch reaches this helper. Keep retired-tool diagnostics
+    // stable across those namespaced forms.
+    let bare = tool_name.trim_start_matches("agyrs_");
     match bare {
         "doctor" => Some(
             "MCP error -32602: Tool 'doctor' not found; moved to CLI: run 'agyrs doctor --json'.",
@@ -130,6 +403,9 @@ pub(crate) fn retired_diagnostic_hint(tool_name: &str) -> Option<&'static str> {
         ),
         "file_locks" => Some(
             "MCP error -32602: Tool 'file_locks' not found; moved to CLI: run 'agyrs file-locks <PATH> --json'.",
+        ),
+        "job_write" => Some(
+            "MCP error -32602: Tool 'job_write' is retired; send one-shot stdin with job_start or exec instead.",
         ),
         _ => None,
     }
@@ -170,9 +446,21 @@ pub(crate) fn is_tool_level_error_payload(payload: &Value) -> bool {
 
 /// Format a structured JSON tool error payload.
 /// Always sets `isError: true` and omits `structuredContent`.
-pub fn tool_error_json(payload: Value, compact: Option<bool>) -> Value {
+#[cfg(test)]
+fn tool_error_json(payload: Value, compact: Option<bool>) -> Value {
+    tool_error_json_for_host(payload, compact, HostProfile::resolve(""))
+}
+
+/// Host-budgeted variant used by Shell dispatch after a command-level payload is classified as a
+/// tool error. It keeps the error response inside the same final JSON-RPC ceiling as successful
+/// Shell responses while preserving the public host-independent helper above.
+pub(crate) fn tool_error_json_for_host(
+    payload: Value,
+    compact: Option<bool>,
+    host: HostProfile,
+) -> Value {
     let presented = present_mcp_payload(payload, use_compact(compact), false, None);
-    wrap_tool_result(presented, true, false)
+    wrap_tool_result_for_host(presented, true, false, host)
 }
 
 #[cfg(test)]
@@ -276,6 +564,64 @@ mod tests {
         assert_eq!(budget(true, false, 9_216, 1_024), Some(1_024));
         assert_eq!(budget(false, false, 9_216, 9_800), None);
         assert_eq!(budget(true, true, 9_216, 9_800), None);
+    }
+
+    #[test]
+    fn host_wrapper_fits_dense_content_and_preserves_log_continuation() {
+        let host = HostProfile {
+            kind: HostKind::Codex,
+            inline_max_bytes: 4_096,
+        };
+        let presented = present_mcp_payload(
+            json!({
+                "exit_code": 0,
+                "stdout": "\"\\\n中文🚀".repeat(1_500),
+                "log_id": "log-dense",
+                "read_hint": "log_read {\"log_id\":\"log-dense\",\"offset_bytes\":0}"
+            }),
+            true,
+            false,
+            None,
+        );
+        let result = wrap_tool_result_for_host(presented, false, false, host);
+        assert!(response_wire_len(&result) <= host.inline_max_bytes);
+        let body: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["log_id"], "log-dense");
+        assert!(
+            body["read_hint"]
+                .as_str()
+                .unwrap()
+                .starts_with("log_read {")
+        );
+        assert!(body["stdout"].as_str().unwrap().contains("truncated"));
+    }
+
+    #[test]
+    fn host_wrapper_accounts_for_structured_content_duplication() {
+        let host = HostProfile {
+            kind: HostKind::Generic,
+            inline_max_bytes: 4_096,
+        };
+        let presented = json!({
+            "stdout": "\"".repeat(3_000),
+            "log_id": "log-structured",
+            "read_hint": "log_read {\"log_id\":\"log-structured\",\"offset_bytes\":0}"
+        });
+        let result = wrap_tool_result_for_host(presented, false, true, host);
+        assert!(response_wire_len(&result) <= host.inline_max_bytes);
+        let body: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["log_id"], "log-structured");
+        assert!(
+            body["read_hint"]
+                .as_str()
+                .unwrap()
+                .starts_with("log_read {")
+        );
+        if result.get("structuredContent").is_some() {
+            assert!(response_wire_len(&result) <= host.inline_max_bytes);
+        }
     }
 
     #[test]

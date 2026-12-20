@@ -86,21 +86,10 @@ async fn trace_reports_missing_grammars_in_cross_language_scans_only() {
             assert!(out.text.contains("mid"), "{}", out.text);
         }
         for name in ["c-sharp", "php", "ruby"] {
-            assert_eq!(
-                out.text.contains(&format!("grammar '{name}'")),
-                !cfg!(feature = "full"),
+            assert!(
+                !out.text.contains(&format!("grammar '{name}'")),
                 "{}",
                 out.text
-            );
-        }
-        if !cfg!(feature = "full") {
-            let data = out.structured_content.unwrap();
-            assert_eq!(data["scan_complete"], false, "{data}: {}", out.text);
-            assert!(
-                data["reasons"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("missing_grammar"))
             );
         }
     }
@@ -121,13 +110,7 @@ async fn trace_reports_missing_grammars_in_cross_language_scans_only() {
     );
     let data = tiny.structured_content.unwrap();
     assert_timings(&data);
-    if cfg!(feature = "full") {
-        assert!(data.get("missing_grammars").is_none(), "{data}");
-    } else {
-        assert_eq!(data["missing_grammars"], json!(["c-sharp", "php", "ruby"]));
-        assert_eq!(data["scan_complete"], false);
-        assert_eq!(data["results_omitted"], true);
-    }
+    assert!(data.get("missing_grammars").is_none(), "{data}");
     let scoped = fixture
         .query(json!({"symbol":"entry","path":"main.rs"}))
         .await;
@@ -270,7 +253,6 @@ async fn trace_marks_deferred_bodies_and_warns_on_implicit_receivers() {
             "class Main { void outer(){ next(); } void next(){} }",
             Some("-> Main::next"),
         ),
-        #[cfg(feature = "full")]
         (
             "next.rb",
             "def outer\n next_fn()\nend\ndef next_fn\nend\n",

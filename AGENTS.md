@@ -2,6 +2,8 @@
 
 > 改动公共行为、跨 crate 契约、FFI/IOCP、并发锁/缓存、`PLUGIN_DATA`、Hook、`direct_spawn`/`.cmd`、`HOST_APPROVAL_REQUIRED`、懒启 LSP 或新增功能前，先核对 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)；禁止编写违背 Non-Goals 的实现。
 
+> 阶段 0/1 v6 重构、Shell wire 预算或 `repo_map` 退役工作，还需先读 [`specs/REFACTOR_V6.md`](specs/REFACTOR_V6.md) 和 [`specs/REFACTOR_V6_BASELINE.md`](specs/REFACTOR_V6_BASELINE.md)。
+
 ## 从任务找代码
 
 - 支持 `cwd` 的工具始终传当前项目的绝对路径，即使只看到一个工作区。`analyze` 加 `{"action":"task_context"}` 看模块职责、入口、依赖和测试。有具体任务直接加 `query`，如 `"缓存失效"`，看候选实现、约束与建议验证范围。

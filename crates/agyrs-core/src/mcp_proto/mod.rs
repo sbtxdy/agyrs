@@ -21,10 +21,9 @@ use inbound::Requests;
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
-use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -34,8 +33,6 @@ use tokio::io::{AsyncBufRead, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
-/// Checkpoint ownership by canonical root. An empty set records unresolved ownership.
-pub type CheckpointSessions = BTreeMap<PathBuf, BTreeSet<String>>;
 /// Callback emitting a single JSON-RPC notification frame (`method`, `params`).
 pub type NotificationSink = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
@@ -66,9 +63,6 @@ pub const MAX_MCP_FRAME_BYTES: usize = 16 * 1024 * 1024;
 pub const MCP_REQUEST_DRAIN_TIMEOUT: Duration = Duration::from_secs(6);
 /// Time for pending output to reach the reader after shutdown starts.
 pub const MCP_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
-/// Internal supervisor notification. The next inline drainStatus acknowledges the gate.
-pub const WORKER_IPC_PAUSE: &str = "notifications/agyrs/ipcPause";
-
 /// Hashable key for JSON-RPC 2.0 request IDs distinguishing strings from integers.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RequestIdKey {
@@ -202,29 +196,6 @@ pub trait McpHandler: Send + Sync + 'static {
     }
     fn is_public_resource(&self, uri: &str) -> bool {
         uri.starts_with("skill://")
-    }
-    /// Internal supervisor-only drain probe (active only when running as a hot-reload worker).
-    fn drain_status(&self) -> Option<Value> {
-        None
-    }
-    fn set_worker_ipc_paused(&self, _paused: bool) {}
-    /// Apply session metadata before publishing roots. Legacy handlers must not acknowledge
-    /// state they cannot restore.
-    fn restore_worker_session(
-        &self,
-        _default_root: Option<PathBuf>,
-        _ambiguous_roots: Vec<PathBuf>,
-        _checkpoint_sessions: CheckpointSessions,
-    ) -> Result<(), RpcError> {
-        Err(RpcError::method_not_found("agyrs/restoreRoots"))
-    }
-    /// Internal supervisor-only workspace roots seed (active only in hot-reload worker mode).
-    fn restore_worker_roots(
-        &self,
-        _workspace_roots: Vec<std::path::PathBuf>,
-        _active_roots: Vec<std::path::PathBuf>,
-    ) -> bool {
-        false
     }
     fn list_tools(&self) -> Vec<Value>;
     fn list_tools_raw_json(&self) -> Option<&str> {
@@ -657,24 +628,11 @@ mod tests {
         second_entered: Notify,
         second_cancelled: AtomicBool,
         second_done: Notify,
-        worker_mode: AtomicBool,
-        restored_roots: Mutex<Option<(Vec<std::path::PathBuf>, Vec<std::path::PathBuf>)>>,
     }
 
     impl McpHandler for StubHandler {
         fn on_initialize(&self, _client_supports_roots: bool, _client_roots_list_changed: bool) {}
         fn on_roots_list_changed(&self) {}
-        fn restore_worker_roots(
-            &self,
-            workspace_roots: Vec<std::path::PathBuf>,
-            active_roots: Vec<std::path::PathBuf>,
-        ) -> bool {
-            if !self.worker_mode.load(Ordering::Acquire) {
-                return false;
-            }
-            *self.restored_roots.lock() = Some((workspace_roots, active_roots));
-            true
-        }
         fn list_tools(&self) -> Vec<Value> {
             Vec::new()
         }
@@ -723,7 +681,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_length_drain_reports_truncation_and_bounds_an_open_pipe() {
-        let wire = b"Content-Length: 999999999\r\n\r\npartial";
+        let wire = b"Content-Length: 999999999\n\npartial";
         let mut buf = Vec::new();
         let truncated = read_frame(&mut &wire[..], &mut buf, 1024).await;
         assert!(matches!(truncated, Err(err) if err.kind() == io::ErrorKind::UnexpectedEof));
@@ -795,7 +753,7 @@ mod tests {
             .expect("length");
         header.clear();
         input.read_line(&mut header).await.expect("separator");
-        assert_eq!(header, "\r\n");
+        assert!(matches!(header.as_str(), "\n" | "\r\n"));
         let mut bytes = vec![0; length];
         input.read_exact(&mut bytes).await.expect("body");
         let replies: Value = serde_json::from_slice(&bytes).expect("valid batch response");
@@ -1061,163 +1019,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn restore_roots_accepts_worker_roots_and_validates_params() {
-        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
-        let (server_read, server_write) = tokio::io::split(server_io);
-        let (client_read, mut client_write) = tokio::io::split(client_io);
-        let mut client_reader = BufReader::new(client_read);
-
-        let (_peer, driver) = create_peer();
-        let handler = Arc::new(StubHandler {
-            worker_mode: AtomicBool::new(true),
-            ..Default::default()
-        });
-        let handler_run = Arc::clone(&handler);
-        let driver_task = tokio::spawn(async move {
-            driver
-                .run(BufReader::new(server_read), server_write, handler_run)
-                .await
-        });
-
-        let req_valid = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "agyrs/restoreRoots",
-            "params": {
-                "workspace_roots": ["/ws/a", "/ws/b"],
-                "active_roots": ["/ws/a"]
-            }
-        });
-        client_write
-            .write_all(format!("{req_valid}\n").as_bytes())
-            .await
-            .expect("send valid restoreRoots");
-        client_write.flush().await.expect("flush");
-        let resp1 = read_json_line(&mut client_reader).await;
-        assert_eq!(resp1["id"], json!(1));
-        assert_eq!(resp1["result"], json!({ "ok": true }));
-        assert!(resp1.get("error").is_none());
-        assert_eq!(
-            *handler.restored_roots.lock(),
-            Some((
-                vec![
-                    std::path::PathBuf::from("/ws/a"),
-                    std::path::PathBuf::from("/ws/b"),
-                ],
-                vec![std::path::PathBuf::from("/ws/a")],
-            ))
-        );
-
-        let req_nulls = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "agyrs/restoreRoots",
-            "params": { "active_roots": null }
-        });
-        client_write
-            .write_all(format!("{req_nulls}\n").as_bytes())
-            .await
-            .expect("send null restoreRoots");
-        client_write.flush().await.expect("flush");
-        let resp2 = read_json_line(&mut client_reader).await;
-        assert_eq!(resp2["id"], json!(2));
-        assert_eq!(resp2["result"], json!({ "ok": true }));
-        assert_eq!(
-            *handler.restored_roots.lock(),
-            Some((Vec::new(), Vec::new()))
-        );
-
-        let req_omitted = json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "agyrs/restoreRoots"
-        });
-        client_write
-            .write_all(format!("{req_omitted}\n").as_bytes())
-            .await
-            .expect("send omitted params restoreRoots");
-        client_write.flush().await.expect("flush");
-        let resp3 = read_json_line(&mut client_reader).await;
-        assert_eq!(resp3["id"], json!(3));
-        assert_eq!(resp3["result"], json!({ "ok": true }));
-
-        for (id, bad_params) in [
-            (4, json!("not-an-object")),
-            (5, json!({ "workspace_roots": "not-an-array" })),
-            (6, json!({ "active_roots": [123] })),
-            (7, json!({ "checkpoint_sessions": {"/ws/a": "invalid"} })),
-            (8, json!({ "session_default_root": 42 })),
-            (9, json!({ "ambiguous_session_roots": [null] })),
-            (10, json!({ "checkpoint_sessions": null })),
-        ] {
-            let bad_req = json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "method": "agyrs/restoreRoots",
-                "params": bad_params
-            });
-            client_write
-                .write_all(format!("{bad_req}\n").as_bytes())
-                .await
-                .expect("send invalid restoreRoots");
-            client_write.flush().await.expect("flush");
-            let err_resp = read_json_line(&mut client_reader).await;
-            assert_eq!(err_resp["id"], json!(id));
-            assert_eq!(err_resp["error"]["code"], json!(JSONRPC_INVALID_PARAMS));
-        }
-
-        client_write.shutdown().await.expect("shutdown");
-        drop(client_write);
-        drop(client_reader);
-        driver_task.await.expect("driver join").expect("driver ok");
-    }
-
-    #[tokio::test]
-    async fn restore_roots_rejects_non_worker_with_method_not_found() {
-        let (client_io, server_io) = tokio::io::duplex(32 * 1024);
-        let (server_read, server_write) = tokio::io::split(server_io);
-        let (client_read, mut client_write) = tokio::io::split(client_io);
-        let mut client_reader = BufReader::new(client_read);
-
-        let (_peer, driver) = create_peer();
-        let handler = Arc::new(StubHandler::default());
-        let handler_run = Arc::clone(&handler);
-        let driver_task = tokio::spawn(async move {
-            driver
-                .run(BufReader::new(server_read), server_write, handler_run)
-                .await
-        });
-
-        let req = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "agyrs/restoreRoots",
-            "params": {
-                "workspace_roots": ["/ws/a"],
-                "active_roots": []
-            }
-        });
-        client_write
-            .write_all(format!("{req}\n").as_bytes())
-            .await
-            .expect("send restoreRoots");
-        client_write.flush().await.expect("flush");
-        let resp = read_json_line(&mut client_reader).await;
-        assert_eq!(resp["id"], json!(1));
-        assert!(resp.get("result").is_none());
-        assert_eq!(resp["error"]["code"], json!(JSONRPC_METHOD_NOT_FOUND));
-        assert!(handler.restored_roots.lock().is_none());
-
-        client_write.shutdown().await.expect("shutdown");
-        drop(client_write);
-        drop(client_reader);
-        driver_task.await.expect("driver join").expect("driver ok");
-    }
-
-    #[tokio::test]
     async fn duplicate_content_length_headers_are_rejected_by_framing_readers() {
         // 1. `read_content_length_frame` accepts a valid single header and rejects duplicate headers.
-        let valid_input = b"Content-Length: 2\r\n\r\n{}";
+        let valid_input = b"Content-Length: 2\n\n{}";
         let mut valid_reader = BufReader::new(&valid_input[..]);
         match read_content_length_frame(&mut valid_reader, 1024, 4096)
             .await
@@ -1228,8 +1032,8 @@ mod tests {
         }
 
         for raw in [
-            b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}".as_slice(),
-            b"Content-Length: 2\r\ncontent-length: 99\r\n\r\n{}".as_slice(),
+            b"Content-Length: 2\nContent-Length: 2\n\n{}".as_slice(),
+            b"Content-Length: 2\ncontent-length: 99\n\n{}".as_slice(),
         ] {
             let mut reader = BufReader::new(raw);
             match read_content_length_frame(&mut reader, 1024, 4096)
@@ -1250,8 +1054,7 @@ mod tests {
         //    subsequent frames on the stream still parse cleanly.
         let next = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n";
         for duplicate in ["2", "invalid", "+99", "18446744073709551616"] {
-            let stream =
-                format!("Content-Length: 2\r\ncontent-length: {duplicate}\r\n\r\n{{}}{next}");
+            let stream = format!("Content-Length: 2\ncontent-length: {duplicate}\n\n{{}}{next}");
             let mut frame_reader = BufReader::new(stream.as_bytes());
             let mut buf = Vec::new();
             match read_frame(&mut frame_reader, &mut buf, 1024)

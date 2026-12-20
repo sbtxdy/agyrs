@@ -4,7 +4,7 @@
 //! for the negotiated host budget.
 
 use crate::shared::limits::DEFAULT_TIMEOUT_MS;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 const OPTIONAL_ZERO_DIAGNOSTICS: &[&str] = &[
     "stdout",
@@ -465,6 +465,83 @@ pub fn present_to_json_string(payload: Value, opts: PresentOptions) -> (Value, S
     let presented = present_value(payload, opts);
     let text = serde_json::to_string(&presented).unwrap_or_else(|_| "{}".to_string());
     (presented, text)
+}
+
+/// Wire budget used by Shell execution paths before the MCP response wrapper is built.
+///
+/// Shell handlers return a JSON payload as `content[0].text`, and some hosts also receive the
+/// same value in `structuredContent`. Measuring only the payload misses JSON string escaping and
+/// the duplicated structured value. This helper measures the complete JSON-RPC tools/call frame
+/// shape with a conservative six-digit request id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShellWireBudget {
+    pub(crate) max_wire_bytes: usize,
+    pub(crate) include_structured: bool,
+    pub(crate) compact: bool,
+    pub(crate) selected_stream: Option<&'static str>,
+}
+
+impl ShellWireBudget {
+    pub(crate) const fn new(
+        max_wire_bytes: usize,
+        include_structured: bool,
+        compact: bool,
+    ) -> Self {
+        Self {
+            max_wire_bytes,
+            include_structured,
+            compact,
+            selected_stream: None,
+        }
+    }
+
+    pub(crate) const fn with_selected_stream(
+        mut self,
+        selected_stream: Option<&'static str>,
+    ) -> Self {
+        self.selected_stream = selected_stream;
+        self
+    }
+
+    pub(crate) fn fits(&self, payload: &Value, is_error: bool) -> bool {
+        // Leave the same small envelope reserve used by the MCP response wrapper. The
+        // foreground result is assembled before `previewOverlap` and host decorations are
+        // attached, so an exact pre-wrapper fit can still trigger a final clipping pass.
+        let opts = PresentOptions::new(self.compact, false, self.selected_stream);
+        let fits_with_structured = shell_wire_len(payload, opts, self.include_structured, is_error)
+            .saturating_add(64)
+            <= self.max_wire_bytes;
+        if fits_with_structured {
+            return true;
+        }
+        // The execution path must reserve space for the structured copy when the host advertises
+        // it. The response wrapper may drop that duplicate as a last resort, but treating the
+        // text-only fallback as a fit here would skip log retention and leave callers without a
+        // `log_id`/`read_hint` continuation for an output that crossed the advertised wire cap.
+        false
+    }
+}
+
+/// Exact serialized UTF-8 size of the Shell JSON-RPC response wrapper.
+pub(crate) fn shell_wire_len(
+    payload: &Value,
+    opts: PresentOptions,
+    include_structured: bool,
+    is_error: bool,
+) -> usize {
+    let (presented, text) = present_to_json_string(payload.clone(), opts);
+    let mut result = json!({
+        "jsonrpc": "2.0",
+        "id": 999999,
+        "result": {
+            "content": [{"type": "text", "text": text}],
+            "isError": is_error,
+        },
+    });
+    if include_structured {
+        result["result"]["structuredContent"] = presented;
+    }
+    serde_json::to_vec(&result).map_or(usize::MAX, |bytes| bytes.len())
 }
 
 struct ByteCounter(usize);

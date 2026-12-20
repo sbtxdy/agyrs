@@ -39,9 +39,9 @@ fn assert_closed_inline_objects(val: &Value, path: &str) {
 }
 
 #[test]
-fn tool_definitions_cover_exactly_8_closed_inline_tools_with_three_eager() {
+fn tool_definitions_cover_exactly_7_closed_inline_tools_with_three_eager() {
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 8);
+    assert_eq!(defs.len(), 7);
 
     let names: Vec<&str> = defs.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(names, TOOL_NAMES);
@@ -113,46 +113,17 @@ fn removed_tool_arguments_are_absent_and_rejected() {
 }
 
 #[test]
-fn interactive_is_limited_to_explicit_job_starts_with_writer_access() {
+fn job_start_rejects_retired_interactive_field() {
     let filter = ToolFilter::parse(Some("job_start,job_wait"), None).unwrap();
     let defs = tool_definitions_for(&filter);
     assert_eq!(defs[0]["name"], "job_start");
-    assert!(!defs[0].to_string().contains("interactive"));
-    assert!(!defs[0].to_string().contains("job_write"));
-    let exposed = tool_definition_by_name("job_start").unwrap();
-    assert_eq!(
-        exposed["inputSchema"]["properties"]["interactive"]["type"],
-        "boolean"
-    );
-
-    let args = json!({"command":"cat","interactive":true});
-    assert!(parse_exec_args(args.clone()).is_err());
-    assert!(parse_exec_batch_args(json!({"commands":[args]})).is_err());
-    assert!(parse_job_start_args(args).unwrap().interactive);
     assert!(
-        !parse_job_start_args(json!({"command":"cat"}))
-            .unwrap()
-            .interactive
+        !defs[0]["inputSchema"]["properties"]
+            .get("interactive")
+            .is_some()
     );
-}
-
-#[test]
-fn invalid_job_writes_are_rejected_before_looking_up_a_job() {
-    for args in [
-        json!({"job_id":"x"}),
-        json!({"job_id":" ", "stdin":"input"}),
-        json!({"job_id":"a".repeat(129), "close_stdin":true}),
-        json!({"job_id":"a\nb", "close_stdin":true}),
-        json!({"job_id":"x", "stdin":"", "close_stdin":false}),
-        json!({"job_id":"x", "stdin":"s", "timeout_ms":0}),
-        json!({"job_id":"x", "stdin":"s", "timeout_ms":crate::shared::limits::MAX_JOB_WAIT_MS+1}),
-    ] {
-        assert!(parse_job_write_args(args).is_err());
-    }
-    let unicode = "界".repeat(crate::shared::limits::MAX_STDIN_BYTES / 3);
-    let accepted = parse_job_write_args(json!({"job_id":"x","stdin":unicode,"timeout_ms":1}));
-    assert!(accepted.is_ok());
-    assert!(parse_job_write_args(json!({"job_id":"x","stdin":unicode + "界"})).is_err());
+    assert!(parse_job_start_args(json!({"command":"cat","interactive":true})).is_err());
+    assert!(parse_job_start_args(json!({"command":"cat"})).is_ok());
 }
 
 #[test]
@@ -169,11 +140,7 @@ fn foreground_schemas_distinguish_auto_from_explicit_log_reads() {
     ] {
         assert_eq!(options["properties"]["verify_compact"]["enum"], expected);
     }
-    assert_eq!(item["reserve_output_bytes"]["minimum"], 1);
-    assert_eq!(
-        item["reserve_output_bytes"]["maximum"],
-        crate::shared::limits::OUTPUT_CAP_BYTES
-    );
+    assert!(item.get("reserve_output_bytes").is_none());
     assert!(props.get("reserve_output_bytes").is_none());
     let read = tool_definition_by_name("log_read").unwrap();
     assert_eq!(
@@ -338,7 +305,6 @@ fn parse_tool_canonical(name: &str, args: Value) -> Result<Value, String> {
         "job_wait" if !args["job_ids"].is_null() => Ok(json!(super::parse_multi_wait(args)?)),
         "job_wait" => Ok(json!(parse_job_wait_args(args)?)),
         "job_list" => Ok(json!(parse_job_list_args(args)?)),
-        "job_write" => Ok(json!(parse_job_write_args(args)?)),
         "job_kill" => {
             let parsed = parse_job_kill_args(args, false)?;
             let target = match parsed {
@@ -390,12 +356,6 @@ fn minimal_tool_bases(name: &str, schema: &Value) -> Vec<Map<String, Value>> {
             let mut by_log = base;
             by_log.insert("log_id".to_string(), json!("log-1"));
             vec![by_job, by_log]
-        }
-        "job_write" => {
-            let mut eof = base.clone();
-            eof.insert("close_stdin".into(), json!(true));
-            base.insert("stdin".into(), json!("ok\n"));
-            vec![base, eof]
         }
         "job_kill" | "job_wait" => {
             let mut single = base.clone();
@@ -487,7 +447,7 @@ fn schema_parser_bidirectional_consistency_accepts_optional_nulls_and_rejects_un
     use crate::session::OneShotExecInput;
 
     let defs = tool_definitions();
-    assert_eq!(defs.len(), 8);
+    assert_eq!(defs.len(), 7);
 
     for tool in &defs {
         let name = tool["name"].as_str().unwrap();
@@ -751,7 +711,7 @@ fn log_read_schema_and_parser_accept_encoding_override() {
 }
 
 #[test]
-fn v4_rejects_v3_legacy_keys_loudly_and_defaults_case_sensitive_to_true() {
+fn v4_rejects_v3_legacy_keys_and_retired_text_readiness() {
     let err_enc = parse_exec_args(json!({
         "command": "echo hi",
         "options": { "output_encoding": "auto" }
@@ -778,36 +738,41 @@ fn v4_rejects_v3_legacy_keys_loudly_and_defaults_case_sensitive_to_true() {
         "{err_ci_opt}"
     );
 
-    let err_ci_ready = parse_job_wait_args(json!({
-        "job_id": "job-1",
-        "ready": { "text": "Ready", "case_insensitive": false }
-    }))
-    .unwrap_err();
     assert!(
-        err_ci_ready.contains("did you mean 'case_sensitive'?"),
-        "{err_ci_ready}"
+        parse_job_wait_args(json!({
+            "job_id": "job-1",
+            "ready": { "text": "Ready" }
+        }))
+        .is_err()
+    );
+    assert!(
+        parse_job_wait_args(json!({
+            "job_id": "job-1",
+            "ready": { "abort_on_error": true }
+        }))
+        .is_err()
     );
 
     let started = parse_job_start_args(json!({
         "command": "echo hi",
-        "ready": { "text": "Ready" }
+        "ready": { "port": 8080 }
     }))
     .expect("job_start ready default");
-    assert!(started.ready.unwrap().spec.case_sensitive);
+    assert_eq!(started.ready.unwrap().spec.port, Some(8080));
 
     let started_null = parse_job_start_args(json!({
         "command": "echo hi",
-        "ready": { "text": "Ready", "case_sensitive": null }
+        "ready": { "port": null }
     }))
-    .expect("job_start ready null case_sensitive");
-    assert!(started_null.ready.unwrap().spec.case_sensitive);
+    .expect("job_start ready null port");
+    assert_eq!(started_null.ready.unwrap().spec.port, None);
 
     let waited_false = parse_job_wait_args(json!({
         "job_id": "job-1",
-        "ready": { "text": "Ready", "case_sensitive": false }
+        "ready": { "port": 9090 }
     }))
-    .expect("job_wait ready case_sensitive=false");
-    assert!(!waited_false.ready.unwrap().case_sensitive);
+    .expect("job_wait ready port");
+    assert_eq!(waited_false.ready.unwrap().port, Some(9090));
 }
 
 #[test]

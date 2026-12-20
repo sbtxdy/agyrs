@@ -1,7 +1,7 @@
 //! Page an exceptionally crowded batch when even the receipts exceed the
 //! negotiated screen. Reading a cursor has no path to command scheduling.
 
-use super::{BatchBudget, ExecutionService, can_read_logs, resume};
+use super::{BatchBudget, ExecutionService};
 use crate::shared::error_code::all_batch_items_rejected;
 use agyrs_core::continuation;
 use parking_lot::Mutex;
@@ -41,7 +41,6 @@ fn page(src: &Value, indexes: &[usize], next: &str, remaining: usize) -> Value {
         "not_started",
         "handed_off",
         "duration_ms",
-        "resume_id",
     ] {
         if let Some(value) = src.get(key) {
             page[key] = value.clone();
@@ -80,14 +79,13 @@ impl BatchPages {
         let Some(rows) = src["results"].as_array().filter(|rows| !rows.is_empty()) else {
             return src;
         };
-        // Keep the original indexes. Bring failures and priority requests to
-        // the first page before successes that did not request a reservation.
+        // Keep the original indexes and bring failures to the first page.
         let mut order: Vec<_> = (0..rows.len()).collect();
         order.sort_by_key(|&i| {
             let failed = src["failure_summary"]
                 .as_array()
                 .is_some_and(|items| items.iter().any(|row| row["index"] == i));
-            (!failed, rows[i].get("reserve_shortfall_bytes").is_none())
+            !failed
         });
         if all_batch_items_rejected(rows) {
             src["all_rejected"] = json!(true);
@@ -108,8 +106,6 @@ impl BatchPages {
                 end += 1;
             }
             pages.push((key, current));
-            // Only the initial receipt offers to resume execution.
-            src.as_object_mut().expect("batch").remove("resume_id");
             key = next;
             start = end;
         }
@@ -127,7 +123,7 @@ impl BatchPages {
 
 impl ExecutionService {
     pub(crate) fn read_batch_page(&self, token: &str) -> Result<Value, String> {
-        let mut page = self
+        let page = self
             .batch_pages
             .0
             .lock()
@@ -138,7 +134,6 @@ impl ExecutionService {
             .ok_or(
                 "Unknown or expired result_cursor. Use the original connection. No commands ran.",
             )?;
-        resume::check_log_ids(&mut page, self, can_read_logs(self));
         Ok(page)
     }
 }

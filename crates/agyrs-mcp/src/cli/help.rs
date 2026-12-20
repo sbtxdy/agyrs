@@ -2,9 +2,8 @@
 
 use crate::tools::TOOL_SPECS;
 use agyrs_analyze::{
-    DEFAULT_PACK_FILES, DEFAULT_REPO_MAP_FILES, MAX_DEP_GRAPH_DEPTH, MAX_PACK_FILES,
-    MAX_PACK_PATHS, MAX_REPO_MAP_FILES, MAX_REPO_MAP_PATHS, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES,
-    MIN_REPO_MAP_FILES,
+    DEFAULT_PACK_FILES, MAX_DEP_GRAPH_DEPTH, MAX_PACK_FILES, MAX_PACK_PATHS, MIN_DEP_GRAPH_DEPTH,
+    MIN_PACK_FILES,
 };
 use std::sync::OnceLock;
 
@@ -47,7 +46,6 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs diff-impact [OPTIONS] [PATHS...]                   AST-level git diff & caller blast radius\n\
            agyrs dep-graph [OPTIONS] <PATHS...>                     Static import/reverse-dep graph & cycles\n\
            agyrs refs [OPTIONS] <SYMBOL> [PATHS...]                 Zero-LSP definitions & import-ranked references\n\
-           agyrs repo-map [OPTIONS] [PATHS...]                      PageRank-ranked repository AST skeleton map\n\
            agyrs pack [OPTIONS] [PATHS...]                          Pack filtered files & deps with token stats\n\
            agyrs exec --command <CMD> | --stdin-json | <JSON|->     Run a foreground command\n\
            agyrs exec --program <PROGRAM> [--arg VALUE]...          Run a local .exe, .cmd or .bat with literal arguments\n\
@@ -55,14 +53,13 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs port-listeners (<PORT> | --all) [--json]           Inspect local TCP listeners\n\
            agyrs file-locks <PATH> [--max-depth N] [--json]         Check locks on a file or files in a directory\n\
            agyrs audit [OPTIONS]                                    Query or inspect local execution audit logs\n\
-           agyrs reload [OPTIONS]                                   Hot-reload an active --hot-reload MCP supervisor\n\
            agyrs schema [TOOL|--skills|--manifest] [--host HOST] [--pretty]    Print tool schemas, metadata or skills\n\
            agyrs --build-info                                       Print compile-time build provenance JSON\n\
            agyrs help [SUBCOMMAND]                                  Show help for a subcommand\n\
          \n\
          MCP server options:\n\
            --profile all|code|code+verify|shell  --tools CSV  --eager-tools CSV|none  --read-only\n\
-           --read-only-dir DIR  --writable-dir DIR  --workspace DIR  --ipc  --hot-reload\n\
+           --read-only-dir DIR  --writable-dir DIR  --workspace DIR  --ipc\n\
            Available --tools: {tools_csv}\n\
          \n\
          Exit codes for code commands:\n\
@@ -84,7 +81,7 @@ pub fn root_help_text() -> String {
 pub fn mcp_help_text_for_tools(tool_names: &[&str]) -> String {
     let tools_csv = tool_names.join(",");
     format!(
-        "Usage: agyrs mcp [--profile all|code|code+verify|shell] [--tools CSV] [--eager-tools CSV|none] [--read-only] [--read-only-dir DIR] [--writable-dir DIR] [--workspace DIR] [--ipc] [--hot-reload]\n\
+        "Usage: agyrs mcp [--profile all|code|code+verify|shell] [--tools CSV] [--eager-tools CSV|none] [--read-only] [--read-only-dir DIR] [--writable-dir DIR] [--workspace DIR] [--ipc]\n\
          \n\
          Runs the unified Windows MCP JSON-RPC stdio server (NDJSON + Content-Length framing).\n\
          Supports both MCP 2026-07-28 (`server/discover`) and 2025-era (`initialize`) clients.\n\
@@ -102,7 +99,6 @@ pub fn mcp_help_text_for_tools(tool_names: &[&str]) -> String {
            --writable-dir <DIR>     Allow edits under an additional existing directory (repeatable; or set AGYRS_WRITABLE_DIRS)\n\
            --workspace <DIR>        Default workspace root directory (or set AGYRS_WORKSPACE; avoids roots/list)\n\
            --ipc                    Enable optional local session IPC so CLI calls can reuse the warm index (or set AGYRS_SESSION_IPC=1)\n\
-           --hot-reload             Run a thin stdio supervisor supporting zero-disconnect worker hot-reloads\n\
            -h, --help               Show this help"
     )
 }
@@ -110,7 +106,6 @@ pub fn mcp_help_text_for_tools(tool_names: &[&str]) -> String {
 pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
     static MCP_HELP: OnceLock<String> = OnceLock::new();
     static ANALYZE_HELP: OnceLock<String> = OnceLock::new();
-    static REPO_MAP_HELP: OnceLock<String> = OnceLock::new();
     static PACK_HELP: OnceLock<String> = OnceLock::new();
     match subcmd {
         "mcp" => Some(
@@ -177,7 +172,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                     agyrs outline --json-stdin|--json-file <FILE> [OPTIONS]\n\
              \n\
              Extracts symbol/section outlines for 1..=40 file or directory paths (dirs auto-expand up to 200 files;\n\
-             19 Tree-sitter grammars (16 in slim) + 16 lightweight formats, including PowerShell .ps1, .psm1 and .psd1).\n\
+             19 Tree-sitter grammars + 16 lightweight formats, including PowerShell .ps1, .psm1 and .psd1).\n\
              \n\
              Options:\n\
                --cwd <DIR>              Base directory for relative paths (default: current dir)\n\
@@ -487,32 +482,9 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
                -h, --help               Show this help",
         ),
-        "repo-map" => Some(REPO_MAP_HELP.get_or_init(|| format!(
-            "Usage: agyrs repo-map [OPTIONS] [PATHS...]\n\
-                    agyrs repo-map --json-stdin|--json-file <FILE> [OPTIONS]\n\
-             \n\
-             Builds a Personalized PageRank-ranked repository AST skeleton map.\n\
-             \n\
-             Options:\n\
-               -p, --path <PATH>        Scope output to files or directories (max {MAX_REPO_MAP_PATHS}, ranks full graph)\n\
-               --focus <PATH>           Seed Personalized PageRank from files or directories (max {MAX_REPO_MAP_PATHS})\n\
-               --diff                   Seed Personalized PageRank from git working tree/HEAD changes\n\
-               --base <REF>             Seed from git diff against <REF> (implies --diff)\n\
-               --staged, --cached       Seed from staged git changes (implies --diff)\n\
-               -m, --mode <MODE>        auto (default) | signatures | names\n\
-               --max-files <N>          Max files to render ({MIN_REPO_MAP_FILES}..={MAX_REPO_MAP_FILES}, default: {DEFAULT_REPO_MAP_FILES})\n\
-               --exported-only[=bool]   Prefer exported symbols only (default: true)\n\
-               --all-symbols            Include non-exported symbols (--exported-only=false)\n\
-               --exclude-tests          Skip conventional test files\n\
-               --cwd <DIR>              Repository root (default: current dir)\n\
-               --max-chars <N>          Character budget within max-bytes\n\
-               --max-bytes <N>          UTF-8 byte ceiling (1024..=1048576, default: 9800 / env)\n\
-               --timeout <SEC>          Timeout budget in seconds (1..=600, default: 150)\n\
-               --json-file <FILE>       Read JSON payload from file\n\
-               --json-stdin             Read JSON payload from stdin\n\
-               --no-ipc                 Bypass optional resident MCP session IPC (or set AGYRS_NO_IPC=1)\n\
-               -h, --help               Show this help"
-        ))),
+        "repo-map" => Some(
+            "Error: subcommand 'repo-map' is retired; use 'analyze task_context' with 'dep-graph' and 'quick_outline'.",
+        ),
         "pack" => Some(PACK_HELP.get_or_init(|| format!(
             "Usage: agyrs pack [OPTIONS] [PATHS...]\n\
                     agyrs pack --json-stdin|--json-file <FILE> [OPTIONS]\n\

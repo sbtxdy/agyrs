@@ -4,10 +4,10 @@
 //! that break MCP client compatibility.
 
 use crate::shared::limits::{
-    DEFAULT_JOB_WAIT_MS, DEFAULT_TIMEOUT_MS, FOREGROUND_MS, MAX_ABORT_TEXT_ITEMS,
-    MAX_BATCH_COMMANDS, MAX_CONCURRENCY, MAX_CONTEXT_LINES, MAX_GRACEFUL_MS, MAX_JOB_WAIT_MS,
-    MAX_MATCHES_CAP, MAX_PATTERN_LENGTH, MAX_PORT, MAX_STDIN_BYTES, MAX_TAIL_LINES, MAX_TIMEOUT_MS,
-    MIN_TIMEOUT_MS, OUTPUT_CAP_BYTES, QUEUE_FLOOR_MS, RUNTIME_NAMES,
+    DEFAULT_JOB_WAIT_MS, DEFAULT_TIMEOUT_MS, FOREGROUND_MS, MAX_BATCH_COMMANDS, MAX_CONCURRENCY,
+    MAX_CONTEXT_LINES, MAX_GRACEFUL_MS, MAX_JOB_WAIT_MS, MAX_MATCHES_CAP, MAX_PATTERN_LENGTH,
+    MAX_PORT, MAX_STDIN_BYTES, MAX_TAIL_LINES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS, OUTPUT_CAP_BYTES,
+    QUEUE_FLOOR_MS, RUNTIME_NAMES,
 };
 use crate::shared::tools::{
     MUTATING_ANNOTATIONS, MUTATING_OPEN_WORLD_ANNOTATIONS, READ_ONLY_ANNOTATIONS, ToolAnnotations,
@@ -285,26 +285,12 @@ fn log_options_schema() -> Value {
 
 fn readiness_schema(include_wait_ms: bool, compact: bool, desc: &str) -> Value {
     let pick = |l: &'static str| if compact { "" } else { l };
-    let abort_item = json!({ "type": "string", "minLength": 1, "maxLength": MAX_PATTERN_LENGTH });
-    let mut obj = Obj::new()
-        .str_len("text", 1, MAX_PATTERN_LENGTH, pick("Literal or RE2 readiness marker."))
-        .int("port", 1, u64::from(MAX_PORT), pick("TCP port owned by the job."))
-        .p(
-            "abort_on_text",
-            if compact {
-                json!({ "type": "array", "minItems": 1, "maxItems": MAX_ABORT_TEXT_ITEMS, "items": abort_item })
-            } else {
-                prop_arr(1, MAX_ABORT_TEXT_ITEMS, abort_item, "Markers that abort waiting early.")
-            },
-        )
-        .bool(
-            "abort_on_error",
-            pick("Abort early on first build, test, or panic error."),
-        )
-        .bool("line_end", pick("Match a full line."))
-        .bool("regex", pick("Interpret text as an RE2 regex."))
-        .enm("stream", &["stdout", "stderr", "both"], pick("Stream to watch."))
-        .bool("case_sensitive", pick(DESC_CASE_SENSITIVE));
+    let mut obj = Obj::new().int(
+        "port",
+        1,
+        u64::from(MAX_PORT),
+        pick("TCP port owned by the job."),
+    );
     if include_wait_ms {
         obj = obj.int(
             "wait_ms",
@@ -342,26 +328,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
     let wait_ms_desc =
         format!("Max wait in ms (default {DEFAULT_JOB_WAIT_MS}); job continues on timeout.");
 
-    const NODE_ID_PATTERN: &str = "^[A-Za-z_][A-Za-z0-9_]*$";
-    let node_id_item =
-        json!({ "type": "string", "minLength": 1, "maxLength": 32, "pattern": NODE_ID_PATTERN });
     let batch_item = Obj::new()
-        .p(
-            "id",
-            json!({
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 32,
-                "pattern": NODE_ID_PATTERN,
-                "description": "OUT_<id> up to 16KiB each, 24KiB total. FILE_<id> over 4KiB, on overflow or raw_file. In pwsh use $env:OUT_<id>/$env:FILE_<id>.",
-            }),
-        )
-        .bool("raw_file", "Always export raw stdout path as FILE_<id> (pwsh: $env:FILE_<id>).")
-        .p("mutex", json!({
-            "type": "string", "minLength": 1, "maxLength": 32, "pattern": NODE_ID_PATTERN,
-            "description": "Equal tags serialize ready items in this batch through exit (case-insensitive).",
-        }))
-        .int("reserve_output_bytes", 1, OUTPUT_CAP_BYTES as u64, "Prioritize this preview within the batch cap. Check reserve_shortfall_bytes.")
         .str_len("name", 1, 64, "Display label.")
         .nonempty("command", "Shell command.")
         .nonempty("program", "Local .exe/.cmd/.bat by absolute path or PATH. Omit shell/login at both levels.")
@@ -375,29 +342,6 @@ fn build_base_tool_definitions() -> Vec<Value> {
         .timeout("Timeout in ms for this item.")
         .bool("login", DESC_LOGIN)
         .p("options", exec_options_schema_compact())
-        .p(
-            "after",
-            prop_arr(
-                1,
-                MAX_BATCH_COMMANDS - 1,
-                node_id_item.clone(),
-                "Wait for these node IDs to succeed.",
-            ),
-        )
-        .p(
-            "after_any",
-            prop_arr(
-                1,
-                MAX_BATCH_COMMANDS - 1,
-                node_id_item.clone(),
-                "Wait for these node IDs to settle.",
-            ),
-        )
-        .p(
-            "inputs",
-            prop_arr(0, MAX_BATCH_COMMANDS - 1, node_id_item, "Require complete stdout by ID (nonzero OK); default: OUT_/FILE_ references in after/after_any. [] disables."),
-        )
-        .bool("finally", "Run after all ordinary nodes despite fail_fast; not on cancel, deadline or handoff. No after.")
         .build();
     let batch_commands = json!({
         "type": "array",
@@ -430,11 +374,10 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "exec_batch",
             "Run batch commands",
-            "Supply 1-16 commands (8 concurrent, DAG via OUT_<id>/FILE_<id>) or result_cursor alone. Failures set ok=false with failure_summary.",
+            "Supply 1-16 independent commands (up to 8 concurrent) or result_cursor alone. Failures set ok=false with failure_summary.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .p("commands", batch_commands)
-                .nonempty("resume_id", "Replay the original batch after exits. Only unstarted nodes run.")
                 .str_len("result_cursor", 32, 32, "Read the next receipt page without rerunning commands. Supply alone.")
                 .int(
                     "concurrency",
@@ -460,7 +403,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "job_start",
             "Start background job",
-            "Start a background job returning job_id, with optional text/port readiness wait.",
+            "Start a background job returning job_id, with optional job-owned port readiness wait.",
             MUTATING_OPEN_WORLD_ANNOTATIONS,
             Obj::new()
                 .exec_target("Timeout in ms (omit for unlimited).")
@@ -500,7 +443,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 .offsets()
                 .p(
                     "ready",
-                    readiness_schema(false, true, "Text/port readiness; aborts early on exit, abort_on_error, or abort_on_text."),
+                    readiness_schema(false, true, "Wait for a job-owned TCP port or process exit."),
                 )
                 .bool("wait_for_output", "Wait for new output written after this call begins.")
                 .bool(
@@ -545,18 +488,6 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 .bool("discard", "Free job metadata and spill logs.")
                 .build(),
         ),
-        tool_entry(
-            "job_write",
-            "Write to job stdin",
-            "Send UTF-8 input or EOF to an interactive job in this session. Check bytes_written before retrying.",
-            MUTATING_OPEN_WORLD_ANNOTATIONS,
-            Obj::new()
-                .str_len("job_id", 1, 128, "Target job ID.")
-                .str_len("stdin", 0, MAX_STDIN_BYTES, "Up to 1 MiB. Include any newline.")
-                .bool("close_stdin", "Send EOF after the input. Required if input is empty.")
-                .int("timeout_ms", 1, MAX_JOB_WAIT_MS, format!("Write timeout in ms (default {DEFAULT_JOB_WAIT_MS})."))
-                .build_req(&["job_id"]),
-        ),
     ]
 }
 
@@ -586,15 +517,6 @@ pub fn tool_definition_for(name: &str, filter: &ToolFilter) -> Option<Value> {
     if filter.is_eager(name) {
         tool["_meta"] = json!({"anthropic/alwaysLoad": true});
     }
-    if name == "job_start" && filter.is_enabled("job_write") {
-        let props = &mut tool["inputSchema"]["properties"];
-        props["interactive"] = json!({
-            "type": "boolean",
-            "description": "Keep stdin open for job_write (default false)."
-        });
-        props["stdin"]["description"] =
-            json!("Initial UTF-8 input (<=1 MiB). Closed unless interactive.");
-    }
     if !filter.is_enabled("job_wait") && matches!(name, "exec" | "exec_batch") {
         let props = &mut tool["inputSchema"]["properties"];
         props.as_object_mut()?.remove("foreground_wait_ms");
@@ -605,9 +527,6 @@ pub fn tool_definition_for(name: &str, filter: &ToolFilter) -> Option<Value> {
         if name == "exec_batch" {
             let item = &mut props["commands"]["items"]["properties"];
             item["timeout_ms"]["maximum"] = json!(FOREGROUND_MS);
-            item["finally"]["description"] = json!(
-                "Run after ordinary nodes despite fail_fast. Skipped on cancellation or deadline. No after."
-            );
         } else {
             tool["description"] = json!("Run command or program + args synchronously.");
         }
@@ -768,48 +687,5 @@ mod tests {
             assert_eq!(compact_val, &stripped, "mismatch for key {key}");
             assert!(compact_val.get("description").is_none());
         }
-    }
-
-    #[test]
-    fn exec_batch_dag_node_ids_enforce_identifier_pattern() {
-        const EXPECTED_PATTERN: &str = "^[A-Za-z_][A-Za-z0-9_]*$";
-        let batch_def = tool_definition_by_name("exec_batch").expect("exec_batch must exist");
-        let item_props = &batch_def["inputSchema"]["properties"]["commands"]["items"]["properties"];
-        assert_eq!(item_props["id"]["pattern"], json!(EXPECTED_PATTERN));
-        for field in ["type", "pattern", "minLength", "maxLength"] {
-            assert_eq!(item_props["mutex"][field], item_props["id"][field]);
-        }
-        assert_eq!(
-            item_props["after"]["items"]["pattern"],
-            json!(EXPECTED_PATTERN)
-        );
-        assert_eq!(
-            item_props["after_any"]["items"]["pattern"],
-            json!(EXPECTED_PATTERN)
-        );
-        assert_eq!(
-            item_props["inputs"]["items"]["pattern"],
-            json!(EXPECTED_PATTERN)
-        );
-        assert_eq!(item_props["inputs"]["minItems"], 0);
-        assert_eq!(item_props["finally"]["type"], "boolean");
-        let id_desc = item_props["id"]["description"]
-            .as_str()
-            .expect("id description");
-        assert!(
-            id_desc.contains("OUT_<id>")
-                && id_desc.contains("FILE_<id>")
-                && id_desc.contains("4KiB")
-                && id_desc.contains("$env:OUT_<id>")
-                && id_desc.contains("$env:FILE_<id>"),
-            "unexpected id description: {id_desc}"
-        );
-        let raw_file_desc = item_props["raw_file"]["description"]
-            .as_str()
-            .expect("raw_file description");
-        assert!(
-            raw_file_desc.contains("FILE_<id>") && raw_file_desc.contains("$env:FILE_<id>"),
-            "unexpected raw_file description: {raw_file_desc}"
-        );
     }
 }

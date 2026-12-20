@@ -74,7 +74,7 @@ impl Report {
     }
 }
 
-/// Simultaneous character + UTF-8 byte ceiling shared by `diff_impact`, `dep_graph`, `affected_tests`, `symbol_refs`, `repo_map`, and `pack_context`.
+/// Simultaneous character + UTF-8 byte ceiling shared by static analysis actions.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct DualBudget {
     pub chars: usize,

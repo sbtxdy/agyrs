@@ -18,7 +18,7 @@ function checkSyncTools(ssot, binary) {
   const result = execFileSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", `
     $ErrorActionPreference = 'Stop'
     $previewDir = Join-Path ([IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
-    . ./scripts/sync-plugin.ps1 -HostTarget Antigravity -PluginDir $previewDir -BinaryPath $env:AGYRS_BIN -DryRun -NoReload -SkipChecks 6>$null
+    . ./scripts/sync-plugin.ps1 -HostTarget Antigravity -PluginDir $previewDir -BinaryPath $env:AGYRS_BIN -DryRun -SkipChecks 6>$null
     $names = @($ToolManifest.tools.name) + $ToolManifest.cli_only_tools
     $server = [pscustomobject]@{ args = @('--tools', ($names -join ','), '--read-only') }
     $filtered = Read-ToolSelection $server @() @()

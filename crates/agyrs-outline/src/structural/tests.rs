@@ -18,27 +18,18 @@ fn find(pattern: &dyn StructuralPattern, path: &str, source: &str) -> Structural
 
 #[test]
 fn grammar_profile_distinguishes_unsupported_languages_from_missing_parsers() {
-    for language in ["php", "ruby", "md"] {
-        let Err(message) = TreeSitterAstAnalyzer.compile_ast(language, "f($X)") else {
-            panic!("unexpected AST support for {language}");
-        };
-        assert!(
-            message.starts_with("unsupported AST language;"),
-            "{message}"
-        );
-        assert!(
-            !message.contains("slim") && !message.contains("omitted"),
-            "{message}"
-        );
-        assert_eq!(
-            message.contains(", cs,"),
-            cfg!(feature = "full"),
-            "{message}"
-        );
-    }
+    let Err(message) = TreeSitterAstAnalyzer.compile_ast("md", "f($X)") else {
+        panic!("unexpected AST support for md");
+    };
+    assert!(
+        message.starts_with("unsupported AST language;"),
+        "{message}"
+    );
+    assert!(!message.contains("omitted"), "{message}");
+    assert!(message.contains(", cs,"), "{message}");
     for language in ["c#", "cs", "csharp"] {
         let result = TreeSitterAstAnalyzer.compile_ast(language, "f($X)");
-        assert_eq!(result.is_ok(), cfg!(feature = "full"));
+        assert!(result.is_ok());
         if let Err(message) = result {
             assert_eq!(message, agyrs_core::lang::grammar_unavailable("c-sharp"));
         }
@@ -391,7 +382,6 @@ fn linked_grammars_match_expressions_and_keep_native_shell_variables() {
             "before(other(2))",
             "other(2)",
         ),
-        #[cfg(feature = "full")]
         (
             "cs",
             "Main.cs",
@@ -619,7 +609,6 @@ fn variadics_handle_empty_repeated_nested_and_wrapped_lists() {
             "log($$$ARGS)",
             "package p\nfunc f() { log(); log(1, 2) }\n",
         ),
-        #[cfg(feature = "full")]
         (
             "cs",
             "a.cs",
@@ -799,7 +788,6 @@ fn large_tree_is_pinned_for_the_batch_and_only_its_verdict_survives_eviction() {
 
 #[test]
 fn repeated_metavariables_match_across_wrapped_argument_sites() {
-    #[cfg(feature = "full")]
     {
         let cs = compile("cs", "$X = Foo($X)");
         let cs_source =

@@ -11,10 +11,10 @@ use crate::jobs::service::{
     PayloadRenderOptions, ReadOptions, ReadTarget, ReadySpec, SelectedPages, SelectedStreamPage,
     StreamSelection, build_target_payload, suggested_log_page_bytes_with_encoding,
 };
-use crate::jobs::text_wait::WaitOptions;
-use crate::jobs::wait::{observe_readiness, wait_for_new_output, with_heartbeat};
+use crate::jobs::wait::{WaitOptions, observe_readiness, wait_for_new_output, with_heartbeat};
 use crate::output::{BuildOutputCompactor, SpillReadLease, read_rendered_log_window};
 use crate::shared::limits::{COMPACT_SCREEN_BYTES, DEFAULT_JOB_WAIT_MS, MAX_JOB_WAIT_MS};
+use crate::shared::present::ShellWireBudget;
 use crate::shared::settings::configured_preview_bytes;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -97,6 +97,15 @@ pub struct PreparedRead {
     leases: Option<Arc<(SpillReadLease, SpillReadLease)>>,
 }
 
+/// Runtime-only options used while executing a prepared read.
+#[derive(Clone, Copy)]
+pub(crate) struct ReadPreparedOptions<'a> {
+    pub(crate) heartbeat: Option<&'a dyn Heartbeat>,
+    pub(crate) compact_screen_budget: Option<usize>,
+    pub(crate) compactor: Option<&'a dyn BuildOutputCompactor>,
+    pub(crate) wire_budget: Option<ShellWireBudget>,
+}
+
 impl PreparedRead {
     pub(crate) fn new(
         target: ReadTarget,
@@ -116,7 +125,7 @@ impl PreparedRead {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(super) struct ReadResume {
     pub(super) stdout: Option<u64>,
     pub(super) stderr: Option<u64>,
@@ -145,6 +154,7 @@ impl ReadResume {
 }
 
 mod prepare;
+mod wire_fit;
 pub use prepare::prepare_read;
 
 /// Validate and execute a `log_read` or `job_wait` request.
@@ -200,6 +210,35 @@ pub async fn read_prepared_job(
     compact_screen_budget: Option<usize>,
     compactor: Option<&dyn BuildOutputCompactor>,
 ) -> Value {
+    read_prepared_job_with_wire(
+        req,
+        registry,
+        prepared,
+        cancel,
+        ReadPreparedOptions {
+            heartbeat,
+            compact_screen_budget,
+            compactor,
+            wire_budget: None,
+        },
+    )
+    .await
+}
+
+/// Execute a prepared read with an explicit final JSON-RPC wire budget.
+pub async fn read_prepared_job_with_wire(
+    req: &ReadJobRequest,
+    registry: &JobRegistry,
+    prepared: PreparedRead,
+    cancel: CancellationToken,
+    options: ReadPreparedOptions<'_>,
+) -> Value {
+    let ReadPreparedOptions {
+        heartbeat,
+        compact_screen_budget,
+        compactor,
+        wire_budget,
+    } = options;
     if prepared.leases.is_none() && !matches!(prepared.target, ReadTarget::Missing) {
         // History eviction can retain a job for controlling its live descendants.
         // Resolve it again to distinguish that state from a concurrent discard.
@@ -262,7 +301,6 @@ pub async fn read_prepared_job(
         ReadTarget::Log(_) => read.await,
         ReadTarget::Job(job) => with_heartbeat(read, &job.handle, phase, heartbeat).await,
     };
-
     if !crate::jobs::verify_compact::maybe_apply_summary(
         target,
         req,
@@ -273,14 +311,28 @@ pub async fn read_prepared_job(
         if body.raw_window_skipped {
             populate_raw_window(req, &prepared, &mut body, compact_screen_budget);
         }
-        attach_job_read_hint(target, req, &prepared, &mut body, compact_screen_budget);
+        attach_job_read_hint(
+            target,
+            req,
+            &prepared,
+            &mut body,
+            compact_screen_budget,
+            wire_budget,
+        );
     }
+    // Fit after the hint is attached because the hint itself is part of the final wire payload.
+    // Include the continuation cursor in the fit as well. Otherwise the outer MCP wrapper can
+    // clip the page after its offsets were computed, making the next page skip bytes.
+    wire_fit::refit_paged_body_to_wire(req, &prepared, &mut body, wire_budget, add_cursor);
     if !log_read && let Some(map) = body.payload.as_object_mut() {
         map.remove("read_hint");
     }
     if add_cursor {
         let page = super::read_pages::continuation(req, target, &body);
         if let (Some(map), Value::Object(metadata)) = (body.payload.as_object_mut(), page) {
+            if wire_budget.is_some() {
+                wire_fit::sync_read_hint_with_cursor(map, &metadata);
+            }
             map.extend(metadata);
         }
     }

@@ -205,7 +205,7 @@ async fn handshake_tools_list_prompts_and_protocol_errors() {
             // All schemas are closed and inline, with three eager tools.
             let listed = client.request("tools/list", json!({})).await;
             let tools = listed["result"]["tools"].as_array().unwrap();
-            assert_eq!(tools.len(), 8);
+            assert_eq!(tools.len(), 7);
             let mut names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
             names.sort_unstable();
             let mut expected = TOOL_NAMES.to_vec();
@@ -327,8 +327,8 @@ async fn strict_parameter_validation_rejects_invalid_inputs_with_is_error_and_32
                 ),
                 (
                     "job_wait",
-                    json!({ "job_id": "j1", "ready": { "text": "ok", "wait_ms": 5 } }),
-                    "wait_ms",
+                    json!({ "job_id": "j1", "ready": { "port": 8080, "wait_ms": 5 } }),
+                    "unknown field `wait_ms`",
                 ),
                 (
                     "job_wait",
@@ -342,8 +342,8 @@ async fn strict_parameter_validation_rejects_invalid_inputs_with_is_error_and_32
                 ),
                 (
                     "job_start",
-                    json!({ "command": "true", "ready": { "text": "ok", "case_insensitive": true } }),
-                    "did you mean 'case_sensitive'?",
+                    json!({ "command": "true", "ready": { "port": 8080, "case_insensitive": true } }),
+                    "unknown field 'case_insensitive'",
                 ),
                 ("doctor", json!({}), "not found"),
                 ("port_listeners", json!({}), "not found"),
@@ -452,13 +452,20 @@ async fn end_to_end_exec_batch_and_jobs() {
                     "job_start",
                     json!({
                         "command": "printf 'BOOT_READY\\n'; sleep 10",
-                        "ready": { "text": "BOOT_READY", "wait_ms": 10_000 },
                     }),
                 )
                 .await;
-            assert_eq!(bg["wait_reason"], json!("matched"));
+            assert!(bg["job_id"].as_str().is_some());
             let job_id = bg["job_id"].as_str().unwrap().to_string();
 
+            let waited = client
+                .call_tool_json(
+                    "job_wait",
+                    // Keep enough startup margin for the default parallel test suite.
+                    json!({ "job_id": job_id, "wait_for_output": true, "wait_ms": 2_000, "offset_bytes": 0 }),
+                )
+                .await;
+            assert!(waited["stdout"].as_str().unwrap_or("").contains("BOOT_READY"));
             let snap = client
                 .call_tool_json("log_read", json!({ "job_id": job_id, "offset_bytes": 0 }))
                 .await;
@@ -1434,11 +1441,10 @@ async fn job_wait_verify_compact_compacts_exited_job_and_skips_running_job_via_m
                 "job_start",
                 json!({
                     "command": "printf 'LIVE_WAIT_READY\\n'; sleep 10",
-                    "ready": { "text": "LIVE_WAIT_READY", "wait_ms": 10_000 },
                 }),
             )
             .await;
-        assert_eq!(live_start["wait_reason"], json!("matched"));
+        assert!(live_start["job_id"].as_str().is_some());
         let live_id = live_start["job_id"].as_str().unwrap().to_string();
 
         let live_wait = client
@@ -1453,13 +1459,6 @@ async fn job_wait_verify_compact_compacts_exited_job_and_skips_running_job_via_m
             .await;
         assert_eq!(live_wait["still_running"], json!(true));
         assert!(live_wait.get("verify_summary").is_none());
-        assert!(
-            live_wait["stdout"]
-                .as_str()
-                .unwrap_or("")
-                .contains("LIVE_WAIT_READY"),
-            "running job must preserve live stdout: {live_wait}"
-        );
 
         let _ = client
             .call_tool_json("job_kill", json!({ "job_id": live_id, "discard": true }))
@@ -1538,7 +1537,7 @@ async fn tool_level_errors_return_is_error_true_while_nonzero_exit_stays_false()
                     json!({
                         "job_id": job_id,
                         "wait_ms": 50,
-                        "ready": { "text": "NEVER_APPEARS" }
+                        "ready": { "port": 65530 },
                     }),
                 )
                 .await;
@@ -1554,27 +1553,6 @@ async fn tool_level_errors_return_is_error_true_while_nonzero_exit_stays_false()
                 .call_tool_json("job_kill", json!({ "job_id": job_id, "discard": true }))
                 .await;
 
-            // job_start readiness wait timeout keeps isError: false/absent too.
-            let start_timeout = client
-                .call_tool(
-                    "job_start",
-                    json!({
-                        "command": "sleep 5",
-                        "ready": { "text": "NEVER_APPEARS", "wait_ms": 50 }
-                    }),
-                )
-                .await;
-            assert!(
-                start_timeout.get("isError").is_none(),
-                "job_start ready timeout must not set isError: {start_timeout}"
-            );
-            let start_timeout_body: Value =
-                serde_json::from_str(start_timeout["content"][0]["text"].as_str().unwrap())
-                    .unwrap();
-            let start_id = start_timeout_body["job_id"].as_str().unwrap().to_string();
-            let _ = client
-                .call_tool_json("job_kill", json!({ "job_id": start_id, "discard": true }))
-                .await;
             drop(client);
         },
     )

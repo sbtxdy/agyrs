@@ -302,7 +302,7 @@ pub enum CallDispatch {
     Macro,
 }
 
-/// Skeleton rendering style shared between `quick_outline`, `repo_map`, and `pack`.
+/// Skeleton rendering style shared between `quick_outline` and `pack`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SkeletonMode {

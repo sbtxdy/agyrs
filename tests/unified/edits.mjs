@@ -736,7 +736,6 @@ test('lazy analyze MCP tool runs all 6 repository analysis actions', options, as
     [{ action: 'dep_graph', paths: ['src/lib.rs'], direction: 'both' }, /core\.rs/],
     [{ action: 'affected_tests', paths: ['src/core.rs'] }, /cargo test/],
     [{ action: 'symbol_refs', symbol: 'core_val' }, /src\/lib\.rs/],
-    [{ action: 'repo_map', focus: ['src/lib.rs'] }, /run_app/],
     [{ action: 'pack_context', paths: ['src/lib.rs', 'src/core.rs'] }, /core_val/],
   ]
   for (const [params, expectedRe] of checks) {

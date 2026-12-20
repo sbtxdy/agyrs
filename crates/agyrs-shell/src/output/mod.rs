@@ -21,26 +21,19 @@ mod tail_ring;
 mod terminal_line;
 mod window_read;
 
-pub(crate) use ansi::{
-    AnsiMode, AnsiState, VisibleText, has_ansi_introducer, strip_ansi, visible_line_with_byte_map,
-};
+pub(crate) use ansi::{AnsiState, has_ansi_introducer, strip_ansi};
 pub use channel::ChannelConfig;
 pub(crate) use channel::{OutputChannel, RawByteTap, SpillReadLease};
 pub use checks::{CheckBackend, CheckCapture, CheckFuture, CheckRequest, PendingCheck};
-#[cfg(test)]
-pub(crate) use compact::capture_channel_for_compact;
 pub use compact::{BuildOutputCompactor, CompactCommandInput};
 pub(crate) use compact::{
     CompactChannelsArgs, MISSING_COMPACTOR_WARN, capture_verify_preview,
     compact_channels_to_budget, compact_channels_to_budget_if, shrink_summary_with,
 };
 pub(crate) use digest::{DigestChannelsArgs, digest_channels_to_budget};
-pub(crate) use encoding::{
-    StreamEncoding, bytes_through_text_with_fallback, decode_bytes, decode_bytes_with_fallback,
-    decode_bytes_with_loss, legacy_fallback_encoding_name, starts_with_utf8_bom,
-};
+pub(crate) use encoding::{StreamEncoding, decode_bytes, legacy_fallback_encoding_name};
 pub(crate) use git_bash_path::{failure_detail, git_bash_path_hint};
-pub(crate) use line_scan::{RawReader, index_at_byte, rewind_to_line_start, strip_line_ending};
+pub(crate) use line_scan::{RawReader, strip_line_ending};
 pub(crate) use log_lines::{
     LineSelectParams, TailSelectionSnapshot, compile_log_pattern, select_log_lines,
     select_log_lines_from, select_log_lines_with_snapshot,
@@ -54,11 +47,9 @@ pub(crate) use spill::{
     clean_spill_dir, clean_spill_dir_at, maybe_spawn_auto_spill_gc, write_command_script,
 };
 pub(crate) use terminal_line::render_terminal_line_streaming;
-pub(crate) use window_read::ansi_state_at_with_fallback;
 pub(crate) use window_read::{
     preview_head_and_tail, read_rendered_log_window, read_retained_tail_text,
     read_retained_tail_text_with_encoding, read_window, read_window_with_encoding,
-    read_window_with_fallback, read_window_with_raw,
 };
 
 pub(crate) use agyrs_core::process::describe_fatal_exit_code;

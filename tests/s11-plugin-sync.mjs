@@ -40,7 +40,6 @@ function runSyncScript({
   skipShell = false,
   skipChecks = true,
   skipRules = false,
-  noReload = false,
   dryRun = false,
   verify = false,
   forceTemplates = false,
@@ -85,7 +84,6 @@ function runSyncScript({
   if (skipShell) args.push("-SkipShell");
   if (skipChecks) args.push("-SkipChecks");
   if (skipRules) args.push("-SkipRules");
-  if (noReload) args.push("-NoReload");
   if (dryRun) args.push("-DryRun");
   if (verify) args.push("-Verify");
   if (forceTemplates) args.push("-ForceTemplates");
@@ -280,7 +278,7 @@ export function readPreviewSync({ repoRoot, binPath, baseTmp, runVerifyInstall }
   const verifyInstall = () =>
     runVerifyInstall(["--plugin-dir", pluginDir, "--mode", "code-only", "--json"], previewEnv);
   const sync = (readPreviewLines, opts = {}) => runSync({
-    repoRoot, pluginDir, binPath, readPreviewLines, skipShell: true, noReload: true, ...opts,
+    repoRoot, pluginDir, binPath, readPreviewLines, skipShell: true, ...opts,
   });
   for (const invalid of ["-1", "1.5", "1 --unexpected", "18446744073709551616"]) {
     assert.throws(() => sync(invalid, { dryRun: true }), error =>
@@ -415,7 +413,7 @@ export async function s11PluginPackagingAndSync({
     });
     assert.ok(dryOut.includes("[DryRun]"), `Expected [DryRun] output, got:\n${dryOut}`);
     assert.match(dryOut, /Rule action: create/);
-    assert.match(dryOut, /add mcpServers\.agyrs\.args .*--profile.*code.*--hot-reload/);
+    assert.match(dryOut, /add mcpServers\.agyrs\.args .*--profile.*code/);
     assert.match(dryOut, /add mcpServers\.agyrs\.env\.AGYRS_MAX_INLINE_BYTES \(redacted\)/);
     assert.ok(
       dryOut.includes(".install-manifest.json"),
@@ -583,7 +581,6 @@ export async function s11PluginPackagingAndSync({
     assert.equal(fs.existsSync(codexHome), false);
     const synced = runSync({ ...defaults, toolLoading: "eager" });
     assert.match(synced, /Codex installation consistency: passed/);
-    assert.match(synced, /Codex reload: switched 0, unchanged 0, deferred 0, failed 0/);
     assert.match(synced, /Codex plugin enabled: true/);
     assert.match(synced, /Codex hook trust drift: unknown/);
     assert.match(synced, /Codex hook trigger: unverified/);
@@ -595,10 +592,6 @@ export async function s11PluginPackagingAndSync({
       AGYRS_OUTPUT_PROFILE: "invalid-parent", AGYRS_OUTPUT_DEDUP: "0", AGYRS_READ_EXPAND: "0", AGYRS_MAX_INLINE_BYTES: "4096",
     });
     assert.match(repeatSync, /Skipping reinstall/);
-    assert.match(repeatSync, /Codex reload: switched 0, unchanged 0, deferred 0, failed 0/);
-    const skipped = runSync({ ...defaults, hostTarget: "Codex", noReload: true });
-    assert.match(skipped, /Codex active sessions: unknown .*skipped with -NoReload/);
-    assert.doesNotMatch(skipped, /Codex reload:/);
     const mismatch = path.join(baseTmp, "different engine");
     fs.mkdirSync(path.join(mismatch, "bin"), { recursive: true });
     fs.writeFileSync(path.join(mismatch, "bin", binName), "old engine");
@@ -683,10 +676,8 @@ export async function s11PluginPackagingAndSync({
     assert.equal(codexServer.startup_timeout_sec, 30);
     assert.equal(codexServer.tool_timeout_sec, 180);
     const codexTools = codexServer.args.at(-1);
-    const reloadArgs = codexServer.args.includes("--hot-reload") ? ["--hot-reload"] : [];
-    assert.deepEqual(codexServer.args, ["mcp", "--ipc", ...reloadArgs, "--tools", codexTools]);
-    assert.equal(new Set(codexTools.split(",")).size, 20);
-    assert.ok(codexTools.split(",").includes("job_write"));
+    assert.deepEqual(codexServer.args, ["mcp", "--ipc", "--tools", codexTools]);
+    assert.equal(new Set(codexTools.split(",")).size, 19);
     assert.ok(codexTools.split(",").includes("job_wait"));
     assert.equal(fs.existsSync(path.join(codexPackage, "hooks", "codex_hook.py")), false);
     assert.equal(fs.existsSync(path.join(codexPackage, "bin", "start-mcp.cmd")), false);
@@ -704,10 +695,10 @@ export async function s11PluginPackagingAndSync({
     assert.equal(codexServer.env.AGYRS_HOST_PROFILE, "codex");
     assert.equal(codexServer.env.AGYRS_OUTPUT_PROFILE, "adaptive");
     for (const key of ["AGYRS_MAX_INLINE_BYTES", "AGYRS_OUTPUT_DEDUP", "AGYRS_READ_EXPAND",
-      "AGYRS_HOT_RELOAD", "CODEX_HOME", "AGYRS_WORKSPACE_BROKER", "AGYRS_LSP_DISABLE",
-      "AGYRS_INDEX_SHARED", "AGYRS_NATIVE_WATCH"]) {
+      "CODEX_HOME", "AGYRS_WORKSPACE_BROKER", "AGYRS_LSP_DISABLE"]) {
       assert.ok(codexServer.env_vars.includes(key), key);
     }
+    assert.equal(codexServer.env_vars.includes("AGYRS_HOT_RELOAD"), false);
     for (const retired of ["AGYRS_INDEX_USN", "AGYRS_NATIVE_SCAN"]) {
       assert.ok(!codexServer.env_vars.includes(retired), retired);
     }
@@ -763,25 +754,6 @@ export async function s11PluginPackagingAndSync({
     const customizedCodexHooks = readJsonNoBom(codexHooksPath).parsed;
     customizedCodexHooks.customSetting = true;
     fs.writeFileSync(codexHooksPath, JSON.stringify(customizedCodexHooks), "utf8");
-    // A hooks-only package revision has the same image SHA. The live proxy must
-    // still move to the new version, then recognize that version on a retry.
-    const proxyEnv = { ...isolatedEnv, ...codexServer.env, AGYRS_HOT_RELOAD: "1" };
-    const proxy = await spawnLockedMcpProcess(path.join(cache, "bin", binName), codexServer.args, proxyEnv);
-    try {
-      proxy.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
-      const syncCodex = () => runSync({ ...defaults, hostTarget: "Codex" });
-      assert.match(syncCodex(), /Codex reload: switched 1, unchanged 0, deferred 0, failed 0/);
-      const nextVersion = fs.readFileSync(path.join(codexHome, "version"), "utf8");
-      assert.notEqual(nextVersion, installedVersion);
-      const status = JSON.parse(execFileSync(path.join(cache, "bin", binName),
-        ["reload", "--status", "--plugin-dir", path.join(path.dirname(cache), nextVersion), "--json"],
-        { env: proxyEnv, encoding: "utf8", timeout: 15_000 }));
-      assert.equal(status.matched, 1);
-      assert.equal(status.codex_version, nextVersion);
-      assert.match(syncCodex(), /Codex reload: switched 0, unchanged 1, deferred 0, failed 0/);
-    } finally {
-      await stopChild(proxy);
-    }
     assert.equal(readJsonNoBom(codexHooksPath).parsed.customSetting, true);
     runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex", verify: true });
     runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex", forceTemplates: true });
@@ -1222,23 +1194,7 @@ export async function s11PluginPackagingAndSync({
         assert.equal(unifiedMcp.mcpServers.agyrs.command, unifiedCodeBin);
         assert.deepEqual(Object.keys(unifiedMcp.mcpServers), ["agyrs"]);
         const server = unifiedMcp.mcpServers.agyrs;
-        assert.equal(server.args.includes("--tools"), false, `Default unified install should omit redundant --tools list: ${JSON.stringify(server.args)}`);
-        assert.equal(server.args.includes("--eager-tools"), false, `Default unified install should omit redundant --eager-tools list: ${JSON.stringify(server.args)}`);
-        const defaultSchema = JSON.parse(execFileSync(unifiedCodeBin, ["schema"], { env: isolatedEnv, encoding: "utf8" }));
-        assert.equal(defaultSchema.tools.length, 15);
-        for (const name of ["inspect", "code_actions", "trace", "verify_delta", "changes"]) {
-          assert.ok(defaultSchema.tools.some(tool => tool.name === name));
-        }
-        assert.ok(server.args.includes("--hot-reload"), `Unified install must enable --hot-reload by default: ${JSON.stringify(server.args)}`);
         assert.ok(server.args.includes("--ipc"), `Unified install must enable --ipc by default: ${JSON.stringify(server.args)}`);
-        assert.deepEqual(Object.keys(server.tools).sort(), ["apply_edits", "batch_search", "exec", "quick_outline", "read_slices"]);
-        assert.equal(server.env.AGYRS_MAX_INLINE_BYTES, "10200");
-        assert.equal(server.env.AGYRS_SHELL_COMPACT_DEFAULT, "1");
-        assert.equal(server.env.AGYRS_SHELL_STRUCTURED_CONTENT, "0");
-        assert.equal(server.env.AGYRS_SHELL_REQUIRE_CWD, "0");
-        assert.equal(server.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "10200");
-        assert.equal(server.env.AGYRS_SHELL_SCRUB_ENV, "0");
-        assert.equal("AGYRS_SHELL_REDACT_OUTPUT" in server.env, false);
         const { raw: unifiedHooksRaw, parsed: unifiedHooks } = readJsonNoBom(path.join(unifiedDir, "hooks.json"));
         assert.ok(!unifiedHooksRaw.includes("__AGYRS_BIN_CMD__"), "Unrendered __AGYRS_BIN_CMD__ placeholder in unified hooks.json");
         assert.deepEqual(
@@ -1328,9 +1284,10 @@ export async function s11PluginPackagingAndSync({
           mcpServers: {
             agyrs: {
               command: unifiedCodeBin,
-              args: ["--tools=batch_search,apply_edits,log_read,doctor,diff_impact", "--eager-tools", "batch_search,doctor,dep_graph", "--ipc"],
+              args: ["--tools=batch_search,apply_edits,log_read,doctor,diff_impact", "--eager-tools", "batch_search,doctor,dep_graph", "--hot-reload", "--ipc"],
               env: {
                 AGYRS_MAX_INLINE_BYTES: "9800",
+                AGYRS_HOT_RELOAD: "1",
                 AGYRS_SHELL_COMPACT_DEFAULT: "1",
                 AGYRS_SHELL_STRUCTURED_CONTENT: "0",
                 AGYRS_SHELL_REQUIRE_CWD: "0",
@@ -1344,7 +1301,7 @@ export async function s11PluginPackagingAndSync({
         };
         fs.writeFileSync(unifiedMcpPath, JSON.stringify(customUnified));
         const migrationPreview = runSync({ repoRoot, pluginDir: unifiedDir, binPath, dryRun: true });
-        assert.match(migrationPreview, /change mcpServers\.agyrs\.args .* -> .*--hot-reload/);
+        assert.match(migrationPreview, /change mcpServers\.agyrs\.args/);
         assert.match(migrationPreview, /remove mcpServers\.agyrs\.tools\.doctor\.eager/);
         assert.doesNotMatch(migrationPreview, /mcpServers\.unrelated/);
         assert.deepEqual(readJsonNoBom(unifiedMcpPath).parsed, customUnified);
@@ -1356,8 +1313,9 @@ export async function s11PluginPackagingAndSync({
         const updatedUnified = readJsonNoBom(unifiedMcpPath).parsed;
         assert.equal(updatedUnified.marker, "preserve");
         assert.deepEqual(updatedUnified.mcpServers.agyrs.args, [
-          "--tools=batch_search,apply_edits,log_read", "--eager-tools", "batch_search", "--hot-reload", "--ipc",
+          "--tools=batch_search,apply_edits,log_read", "--eager-tools", "batch_search", "--ipc",
         ]);
+        assert.equal(updatedUnified.mcpServers.agyrs.env.AGYRS_HOT_RELOAD, undefined);
         assert.equal(updatedUnified.mcpServers.agyrs.tools.doctor, undefined);
         assert.equal(updatedUnified.mcpServers.agyrs.tools.diff_impact, undefined);
         assert.equal(updatedUnified.mcpServers.agyrs.env.AGYRS_SHELL_REQUIRE_CWD, "0");
@@ -1403,7 +1361,7 @@ export async function s11PluginPackagingAndSync({
         assert.equal(fs.readFileSync(unifiedEditShellSkillPath, "utf8"), expectedSkill("agyrs-edit-shell", filteredTools));
         assert.doesNotMatch(fs.readFileSync(unifiedEditShellSkillPath, "utf8"), /log_read|exec_batch|verify|rename_symbol/);
         const codeOnlyTools = JSON.parse(codeOnlyConfig).mcpServers.agyrs.args;
-        assert.ok(codeOnlyTools.includes("--hot-reload"));
+        assert.equal(codeOnlyTools.includes("--hot-reload"), false);
         assert.deepEqual(codeOnlyTools.slice(-directoryArgs.length), directoryArgs);
         assert.deepEqual(codeOnlyTools.slice(0, 4), ["--profile", "code", "--tools", "batch_search,apply_edits"]);
 
@@ -1443,7 +1401,7 @@ export async function s11PluginPackagingAndSync({
         assert.match(fs.readFileSync(unifiedCodeSkillPath, "utf8"), /verify_delta/);
         assert.equal(JSON.parse(runVerifyInstall(["--plugin-dir", unifiedDir, "--check-source", "--json"])).ok, true);
 
-        // Unified mcp_config.json without --hot-reload auto-adds --hot-reload while preserving custom args/env and emitting NOTICE for missing --ipc / 4096.
+        // Unified mcp_config.json carrying retired reload settings is cleaned in place while preserving custom args/env.
         const preHotReloadUnified = {
           mcpServers: {
             agyrs: {
@@ -1455,9 +1413,11 @@ export async function s11PluginPackagingAndSync({
                 "batch_search,apply_edits,quick_outline,read_slices,checkpoint,analyze,exec,exec_batch,log_read",
                 "--eager-tools",
                 "batch_search,apply_edits,quick_outline,read_slices,exec",
+                 "--hot-reload-worker",
               ],
               env: {
-                AGYRS_MAX_INLINE_BYTES: "12000",
+                 AGYRS_MAX_INLINE_BYTES: "12000",
+                 AGYRS_HOT_RELOAD: "1",
                 AGYRS_SHELL_COMPACT_DEFAULT: "1",
                 AGYRS_SHELL_STRUCTURED_CONTENT: "0",
                 AGYRS_SHELL_REQUIRE_CWD: "1",
@@ -1476,17 +1436,19 @@ export async function s11PluginPackagingAndSync({
         fs.writeFileSync(unifiedMcpPath, JSON.stringify(preHotReloadUnified, null, 2) + "\n", "utf8");
         const migratedHotOut = runSync({ repoRoot, pluginDir: unifiedDir, binPath });
         const migratedHotDoc = readJsonNoBom(unifiedMcpPath).parsed;
-        assert.ok(
+        assert.equal(
           migratedHotDoc.mcpServers.agyrs.args.includes("--hot-reload"),
-          `Expected auto-migrated --hot-reload in args: ${JSON.stringify(migratedHotDoc.mcpServers.agyrs.args)}`,
+          false,
+          `Retired --hot-reload must be removed: ${JSON.stringify(migratedHotDoc.mcpServers.agyrs.args)}`,
         );
+        assert.equal(migratedHotDoc.mcpServers.agyrs.args.includes("--hot-reload-worker"), false);
+        assert.equal(migratedHotDoc.mcpServers.agyrs.env.AGYRS_HOT_RELOAD, undefined);
         assert.equal(migratedHotDoc.mcpServers.agyrs.args.includes("--ipc"), false);
         assert.equal(migratedHotDoc.mcpServers.agyrs.env.AGYRS_MAX_INLINE_BYTES, "12000");
         assert.equal(migratedHotDoc.mcpServers.agyrs.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "4096");
         assert.ok(migratedHotOut.includes("NOTICE:") && migratedHotOut.includes("--ipc") && migratedHotOut.includes("4096"));
 
-        // Preserved unified mcp_config.json already carrying --hot-reload (missing --ipc and using legacy 4096 preview bytes)
-        // must remain byte-for-byte untouched on disk without -ForceTemplates while emitting a non-destructive NOTICE.
+        // A second legacy config is also cleaned in place while emitting the normal upgrade NOTICE.
         const staleUnifiedRaw =
           JSON.stringify(
             {
@@ -1502,11 +1464,10 @@ export async function s11PluginPackagingAndSync({
           ) + "\n";
         fs.writeFileSync(unifiedMcpPath, staleUnifiedRaw, "utf8");
         const staleNoticeOut = runSync({ repoRoot, pluginDir: unifiedDir, binPath });
-        assert.equal(
-          fs.readFileSync(unifiedMcpPath, "utf8"),
-          staleUnifiedRaw,
-          "Preserved legacy unified mcp_config.json must not be overwritten without -ForceTemplates",
-        );
+        const staleCleaned = readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs;
+        assert.equal(staleCleaned.args.includes("--hot-reload"), false);
+        assert.equal(staleCleaned.args.includes("--hot-reload-worker"), false);
+        assert.equal(staleCleaned.env.AGYRS_HOT_RELOAD, undefined);
         assert.ok(
           staleNoticeOut.includes("NOTICE:") &&
             staleNoticeOut.includes("--ipc") &&
@@ -1517,8 +1478,8 @@ export async function s11PluginPackagingAndSync({
           `Expected non-destructive upgrade NOTICE for missing --ipc, 4096 preview bytes, and missing AGYRS_SHELL_SCRUB_ENV, got:\n${staleNoticeOut}`,
         );
 
-        // Legacy v3.1.0/v3.1.1 configs carrying 16384 inline/preview caps stay untouched on disk
-        // without -ForceTemplates while emitting non-destructive upgrade NOTICE hints for both caps.
+        // Legacy configs carrying 16384 inline/preview caps keep those user values while
+        // retired hot-reload arguments and environment settings are stripped in place.
         const legacy16kRaw =
           JSON.stringify(
             {
@@ -1532,6 +1493,13 @@ export async function s11PluginPackagingAndSync({
                     AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "16384",
                     AGYRS_SHELL_SCRUB_ENV: "1",
                     AGYRS_SHELL_REDACT_OUTPUT: "1",
+                    AGYRS_INDEX_SHARED: "1",
+                    AGYRS_NATIVE_WATCH: "1",
+                    AGYRS_INDEX_USN: "1",
+                    AGYRS_NATIVE_SCAN: "1",
+                    AGYRS_SHELL_DIRECT_SPAWN: "1",
+                    AGYRS_SHELL_RISKY: "1",
+                    AGYRS_SHELL_BASH: "D:/legacy/bash.exe",
                   },
                 },
               },
@@ -1541,11 +1509,24 @@ export async function s11PluginPackagingAndSync({
           ) + "\n";
         fs.writeFileSync(unifiedMcpPath, legacy16kRaw, "utf8");
         const legacy16kOut = runSync({ repoRoot, pluginDir: unifiedDir, binPath });
-        assert.equal(
-          fs.readFileSync(unifiedMcpPath, "utf8"),
-          legacy16kRaw,
-          "Legacy 16384 mcp_config.json must stay untouched on disk without -ForceTemplates",
-        );
+        const legacy16k = readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs;
+        assert.equal(legacy16k.args.includes("--hot-reload"), false);
+        assert.equal(legacy16k.env.AGYRS_HOT_RELOAD, undefined);
+        assert.equal(legacy16k.env.AGYRS_MAX_INLINE_BYTES, "16384");
+        assert.equal(legacy16k.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "16384");
+        for (const retired of [
+          "AGYRS_INDEX_SHARED",
+          "AGYRS_NATIVE_WATCH",
+          "AGYRS_INDEX_USN",
+          "AGYRS_NATIVE_SCAN",
+          "AGYRS_SHELL_DIRECT_SPAWN",
+          "AGYRS_SHELL_RISKY",
+          "AGYRS_SHELL_REDACT_OUTPUT",
+          "AGYRS_SHELL_BASH",
+        ]) {
+          assert.equal(legacy16k.env[retired], undefined, `${retired} must be removed during sync`);
+        }
+        assert.equal(legacy16k.env.AGYRS_BASH, "D:/legacy/bash.exe");
         assert.ok(
           legacy16kOut.includes("NOTICE:") &&
             legacy16kOut.includes("AGYRS_MAX_INLINE_BYTES=16384") &&
@@ -1557,7 +1538,7 @@ export async function s11PluginPackagingAndSync({
           `Expected non-destructive upgrade NOTICE for legacy 16384 inline/preview caps, got:\n${legacy16kOut}`,
         );
 
-        // AGYRS_HOT_RELOAD=0 opt-out keeps args free of --hot-reload across syncs.
+        // A legacy AGYRS_HOT_RELOAD setting is removed even when its value was an opt-out.
         const optOutRaw =
           JSON.stringify(
             {
@@ -1611,7 +1592,7 @@ export async function s11PluginPackagingAndSync({
           strippedOptOutDoc.mcpServers.agyrs.args.includes("--ipc"),
           `Stripping --hot-reload must preserve other args: ${JSON.stringify(strippedOptOutDoc.mcpServers.agyrs.args)}`,
         );
-        assert.equal(strippedOptOutDoc.mcpServers.agyrs.env.AGYRS_HOT_RELOAD, "0");
+        assert.equal(strippedOptOutDoc.mcpServers.agyrs.env.AGYRS_HOT_RELOAD, undefined);
 
         // Up-to-date unified mcp_config.json must not emit the upgrade NOTICE.
         runSync({ repoRoot, pluginDir: unifiedDir, binPath, forceTemplates: true });

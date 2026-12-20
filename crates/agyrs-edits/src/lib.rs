@@ -5,12 +5,16 @@ mod journal;
 pub use journal::delta as verify_delta;
 #[cfg(test)]
 pub(crate) use journal::has_active_checkpoints;
+#[cfg(test)]
+pub(crate) use journal::has_ephemeral_checkpoints;
+#[cfg(test)]
+pub(crate) use journal::run_checkpoint_with_evidence;
 pub use journal::{
     CheckpointEvidence, ExternalBeforeSnapshot, JournalEvent, JournalSource, ReadJournal,
     capture_external_before_blob, check_read_only_path, close_checkpoint_session,
     commit_external_after_snapshot, commit_external_batch, external_batch_transaction,
-    has_ephemeral_checkpoints, read_checkpoint_evidence, register_workspace_session,
-    resolve_session_id, run_checkpoint, run_checkpoint_with_evidence, run_checkpoint_with_services,
+    read_checkpoint_evidence, register_workspace_session, resolve_session_id, run_checkpoint,
+    run_checkpoint_with_evidence_and_mutation, run_checkpoint_with_services_and_mutation,
     sweep_orphan_tx_dirs,
 };
 mod lock_diagnostics;
@@ -28,7 +32,7 @@ mod tests;
 
 use crate::render::format::CommittedRevisions;
 use crate::render::inline_verify::with_log_reference;
-use crate::types::{EditEffects, VerifyStatus, with_edit_state};
+use crate::types::{VerifyStatus, with_edit_state};
 use agyrs_core::budget::clamp_output_to_bytes;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
 #[cfg(test)]
@@ -55,8 +59,9 @@ pub use crate::services::{
     environment_session_id,
 };
 pub use crate::types::{
-    ApplyEditsRequest, AstEdit, EditHunk, FileEditInput, InsertMode, MAX_EDITS_PER_CALL,
-    SymbolEditKind, SymbolEditOp, SyntaxCheckMode, VerifyShell, VerifySpec, without_edits,
+    ApplyEditsRequest, AstEdit, EditEffects, EditHunk, FileEditInput, InsertMode,
+    MAX_EDITS_PER_CALL, MutationSet, RollbackState, SymbolEditKind, SymbolEditOp, SyntaxCheckMode,
+    VerifyShell, VerifySpec, without_edits,
 };
 
 pub async fn run_apply_edits(
@@ -85,13 +90,13 @@ pub async fn run_apply_edits_with_provider(
 
 /// A borrowed request exposes the resolved edit list to post-commit observers.
 /// A resident dry run may consume the list to cache the preview.
-pub async fn run_apply_edits_with_services(
+pub async fn run_apply_edits_with_services_and_mutation(
     mut args: impl std::borrow::BorrowMut<Value>,
     base_cwd: &Path,
     config: ToolRuntimeConfig,
     ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
     mut services: EditServices<'_>,
-) -> ToolOutput {
+) -> (ToolOutput, MutationSet) {
     let args = args.borrow_mut();
     services
         .entered_at
@@ -105,22 +110,31 @@ pub async fn run_apply_edits_with_services(
         verify_present,
         format_requested,
     ) {
-        return clamp_output_to_bytes(out, config.inline_max_bytes);
+        return (
+            clamp_output_to_bytes(out, config.inline_max_bytes),
+            MutationSet::default(),
+        );
     }
     if config.workspace_engine.is_some()
         && let Err(message) = preview_cache::restore(args, base_cwd, services)
     {
-        return without_edits(
-            clamp_output_to_bytes(ToolOutput::err(message), config.inline_max_bytes),
-            verify_present,
+        return (
+            without_edits(
+                clamp_output_to_bytes(ToolOutput::err(message), config.inline_max_bytes),
+                verify_present,
+            ),
+            MutationSet::default(),
         );
     }
     let request = match parse_apply_edits_from_json(args, config.inline_max_bytes) {
         Ok(req) => req,
         Err(err_output) => {
-            return without_edits(
-                clamp_output_to_bytes(err_output, config.inline_max_bytes),
-                verify_present,
+            return (
+                without_edits(
+                    clamp_output_to_bytes(err_output, config.inline_max_bytes),
+                    verify_present,
+                ),
+                MutationSet::default(),
             );
         }
     };
@@ -137,6 +151,18 @@ pub async fn run_apply_edits_with_services(
         preview_edits,
     )
     .await
+}
+
+pub async fn run_apply_edits_with_services(
+    args: impl std::borrow::BorrowMut<Value>,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
+    services: EditServices<'_>,
+) -> ToolOutput {
+    run_apply_edits_with_services_and_mutation(args, base_cwd, config, ast_analyzer, services)
+        .await
+        .0
 }
 
 #[cfg(test)]
@@ -156,13 +182,32 @@ pub(crate) async fn run_apply_edits_request(
     .await
 }
 
-pub async fn run_apply_edits_request_with_services(
+#[cfg(test)]
+pub(crate) async fn run_apply_edits_request_with_services(
     request: ApplyEditsRequest,
     base_cwd: &Path,
     config: ToolRuntimeConfig,
     ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
     services: EditServices<'_>,
 ) -> ToolOutput {
+    run_apply_edits_request_with_services_and_mutation(
+        request,
+        base_cwd,
+        config,
+        ast_analyzer,
+        services,
+    )
+    .await
+    .0
+}
+
+pub async fn run_apply_edits_request_with_services_and_mutation(
+    request: ApplyEditsRequest,
+    base_cwd: &Path,
+    config: ToolRuntimeConfig,
+    ast_analyzer: Option<Arc<dyn AstAnalyzer>>,
+    services: EditServices<'_>,
+) -> (ToolOutput, MutationSet) {
     run_apply_edits_request_inner(
         request,
         base_cwd,
@@ -223,6 +268,7 @@ pub(crate) async fn run_apply_edits_with_outside_cwd(
         None,
     )
     .await
+    .0
 }
 
 #[derive(Default)]
@@ -235,6 +281,7 @@ struct TransactionProgress {
     revisions: CommittedRevisions,
     applied_indices: Vec<usize>,
     verify_log: Option<(VerifyResult, bool)>,
+    mutation_set: MutationSet,
 }
 
 async fn run_apply_edits_request_inner(
@@ -245,14 +292,17 @@ async fn run_apply_edits_request_inner(
     allow_outside_cwd: bool,
     services: EditServices<'_>,
     preview_edits: Option<Value>,
-) -> ToolOutput {
+) -> (ToolOutput, MutationSet) {
     if let Some(out) = check_execution_permission(
         services.command_execution_allowed,
         request.dry_run && !request.preview_format,
         request.verify.is_some(),
         request.format,
     ) {
-        return clamp_output_to_bytes(out, config.inline_max_bytes);
+        return (
+            clamp_output_to_bytes(out, config.inline_max_bytes),
+            MutationSet::default(),
+        );
     }
     let requested_verify = request.verify.is_some();
     if !request.dry_run
@@ -262,13 +312,16 @@ async fn run_apply_edits_request_inner(
             .as_ref()
             .is_some_and(|spec| spec.shell.is_some())
     {
-        return with_edit_state(
-            ToolOutput::err(format!(
-                "verify_shell requires a host interpreter service {}",
-                EditEffects::None.text_tag()
-            )),
-            EditEffects::None,
-            VerifyStatus::Skipped,
+        return (
+            with_edit_state(
+                ToolOutput::err(format!(
+                    "verify_shell requires a host interpreter service {}",
+                    EditEffects::None.text_tag()
+                )),
+                EditEffects::None,
+                VerifyStatus::Skipped,
+            ),
+            MutationSet::default(),
         );
     }
     if let Some(out) = check_verify_handoff(
@@ -278,7 +331,7 @@ async fn run_apply_edits_request_inner(
             .verify_runner
             .is_some_and(VerifyRunner::can_handoff),
     ) {
-        return out;
+        return (out, MutationSet::default());
     }
     let dry_run = request.dry_run;
     let committing_preview = request.plan_id.is_some();
@@ -334,9 +387,10 @@ async fn run_apply_edits_request_inner(
         .annotate(out, services.lock_diagnostics, config.inline_max_bytes)
         .await;
     let out = render::format::fit_edit_receipt(out, config.inline_max_bytes);
-    if let Some((result, clipped)) = progress.verify_log {
+    let out = if let Some((result, clipped)) = progress.verify_log {
         with_log_reference(out, result, clipped, config.inline_max_bytes)
     } else {
         out
-    }
+    };
+    (out, progress.mutation_set)
 }

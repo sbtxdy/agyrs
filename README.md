@@ -153,7 +153,7 @@ For an unfamiliar project, start with `analyze` and `{"action":"task_context","q
 | Change code | `apply_edits`, `rename_symbol`, `code_actions` |
 | Review, compare or undo | `changes`, `verify_delta`, `checkpoint` |
 | Run commands and recover output | `exec`, `exec_batch`, `log_read` |
-| Manage jobs on one connection | `job_start`, `job_wait`, `job_list`, `job_write`, `job_kill` |
+| Manage jobs on one connection | `job_start`, `job_wait`, `job_list`, `job_kill`, `log_read` |
 
 Codex enables the job tools. Antigravity users can select them with [`-ShellTools`](plugin/README.md#antigravity-settings).
 Without `job_wait`, MCP `exec` and `exec_batch` run synchronously with a 120-second timeout limit. Use Git Bash, PowerShell 7 or Python for scripts.
@@ -169,7 +169,6 @@ Set these options before starting the server. The [configuration reference](docs
 | `AGYRS_INDEX_DISK_CACHE=0` | Disable disk index reuse. The default cache can contain source code. |
 | `AGYRS_MAX_INLINE_BYTES` | Set the reply size limit in bytes. Keep it within the client's limit. |
 | `AGYRS_SHELL_SCRUB_ENV=1` | Filter inherited variables. Codex sets this by default. Use `-ScrubEnv` for Antigravity. |
-| `AGYRS_HOT_RELOAD=1` | Enable worker switching in Codex. Antigravity enables it by default. |
 
 ## Upgrades
 
@@ -177,8 +176,7 @@ By default, Antigravity installs to `~/.gemini/config/plugins/agyrs/`. The Codex
 Use the same sync command with `-DryRun` to preview an upgrade. It lists top-level rule and skill removals but can omit nested files.
 Antigravity normally preserves custom `rules/AGENTS.md` and `hooks.json`. See [file ownership and custom hooks](plugin/README.md#upgrade-and-file-ownership).
 
-Run the selected command without `-DryRun` to upgrade. Compatible workers switch when idle.
-Restart sessions without hot reload. From the installed plugin directory, check progress with `.\bin\agyrs.exe reload --status --json`.
+Run the selected command without `-DryRun` to upgrade. The installer atomically replaces the binary, while running MCP sessions continue until they exit. Start a new session to load the replacement.
 
 ## Troubleshooting
 

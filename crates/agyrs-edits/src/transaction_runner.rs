@@ -24,7 +24,9 @@ use crate::render::{
     SuccessFormatParams, format_success_without_verify, render_cleanup_warnings_budgeted,
     render_syntax_warnings_budgeted,
 };
-use crate::types::{EditEffects, EditFailure, VerifyStatus, with_edit_state};
+use crate::types::{
+    EditEffects, EditFailure, MutationSet, RollbackState, VerifyStatus, with_edit_state,
+};
 use crate::{ApplyEditsRequest, EditServices, SyntaxCheckMode, TransactionProgress};
 use crate::{journal, lock_diagnostics, plan, preview_cache, render, services};
 use agyrs_core::budget::clamp_output_to_bytes;
@@ -362,6 +364,7 @@ pub(super) async fn run_transaction(
         } else {
             acquire.await
         };
+        let mutation_candidates = active_plans.clone();
         let Some(phase2_outcome) = dispatch_commit(services.cancel, move |cancel_bg| {
             // Declare before the locks so even an early abort invalidates only after unlock.
             let mut stale = workspace_engine.map(|engine| MutationNotice {
@@ -497,12 +500,45 @@ pub(super) async fn run_transaction(
                 syntax_warnings = warnings_back;
                 commit_receipt = Some(receipt);
             }
-            Ok(Err(abort_or_err)) => return abort_or_err,
+            Ok(Err(abort_or_err)) => {
+                let data = abort_or_err.structured_content.as_ref();
+                let effects = match data.and_then(|v| v.get("effects")).and_then(|v| v.as_str()) {
+                    Some("unknown") => EditEffects::Unknown,
+                    Some("partial") => EditEffects::Partial,
+                    _ => EditEffects::None,
+                };
+                let rollback = match data
+                    .and_then(|v| v.get("rollback"))
+                    .and_then(|v| v.as_str())
+                {
+                    Some("completed") => RollbackState::Completed,
+                    Some("incomplete") => RollbackState::Incomplete,
+                    Some("unknown") => RollbackState::Unknown,
+                    _ => RollbackState::NotRun,
+                };
+                if !matches!(rollback, RollbackState::NotRun) || effects != EditEffects::None {
+                    progress.mutation_set = MutationSet::from_plans(
+                        &mutation_candidates,
+                        &batch.writable_roots,
+                        &batch.canon_base,
+                        effects,
+                        rollback,
+                    );
+                }
+                return abort_or_err;
+            }
             Err(join_err) => {
                 let msg = format!("Failed to join edit commit task: {join_err}");
                 let out = clamp_output_to_bytes(
                     ToolOutput::err(format!("{msg} {}", EditEffects::Unknown.text_tag())),
                     max_bytes,
+                );
+                progress.mutation_set = MutationSet::from_plans(
+                    &mutation_candidates,
+                    &batch.writable_roots,
+                    &batch.canon_base,
+                    EditEffects::Unknown,
+                    RollbackState::Unknown,
                 );
                 return with_edit_state(
                     out,
@@ -633,6 +669,17 @@ pub(super) async fn run_transaction(
             batch.dry_run,
             max_bytes,
         );
+        progress.mutation_set = if batch.dry_run || written_count == 0 {
+            MutationSet::default()
+        } else {
+            MutationSet::from_plans(
+                &active_plans,
+                &batch.writable_roots,
+                &batch.canon_base,
+                EditEffects::Partial,
+                RollbackState::NotRun,
+            )
+        };
         return out;
     }
 
@@ -676,6 +723,20 @@ pub(super) async fn run_transaction(
     } else {
         Vec::new()
     };
+
+    if !batch.dry_run && written_count > 0 {
+        progress.mutation_set = MutationSet::from_plans(
+            &active_plans,
+            &batch.writable_roots,
+            &batch.canon_base,
+            if errors.is_empty() {
+                EditEffects::Applied
+            } else {
+                EditEffects::Partial
+            },
+            RollbackState::NotRun,
+        );
+    }
 
     // Phase 3: optional inline verify (only when not dry_run and all writes succeeded).
     // Reserve cleanup/rollback headroom inside `MCP_CALL_BUDGET_SEC` so process-tree teardown
@@ -730,6 +791,40 @@ pub(super) async fn run_transaction(
             mutated_paths,
         })
         .await;
+        if let Some(set) =
+            (!progress.mutation_set.changed_paths.is_empty()).then_some(&mut progress.mutation_set)
+        {
+            let data = output.structured_content.as_ref();
+            set.effects = match data.and_then(|v| v.get("effects")).and_then(|v| v.as_str()) {
+                Some("unknown") => EditEffects::Unknown,
+                Some("partial") => EditEffects::Partial,
+                Some("none") => EditEffects::None,
+                _ => set.effects,
+            };
+            set.rollback = match data
+                .and_then(|v| v.get("rollback"))
+                .and_then(|v| v.as_str())
+            {
+                Some("completed") => RollbackState::Completed,
+                Some("incomplete") => RollbackState::Incomplete,
+                Some("unknown") => RollbackState::Unknown,
+                _ => set.rollback,
+            };
+            if matches!(set.effects, EditEffects::Unknown)
+                || matches!(
+                    set.rollback,
+                    RollbackState::Incomplete | RollbackState::Unknown
+                )
+            {
+                set.possible_dirty_paths = set.changed_paths.clone();
+                for (from, to) in &set.renamed_paths {
+                    set.possible_dirty_paths.push(from.clone());
+                    set.possible_dirty_paths.push(to.clone());
+                }
+                set.possible_dirty_paths.sort();
+                set.possible_dirty_paths.dedup();
+            }
+        }
         return tx.finish_read_tracking(output).await;
     }
 
@@ -764,5 +859,16 @@ pub(super) async fn run_transaction(
             VerifyStatus::NotRun
         },
     );
+    progress.mutation_set = if batch.dry_run || written_count == 0 {
+        MutationSet::default()
+    } else {
+        MutationSet::from_plans(
+            &active_plans,
+            &batch.writable_roots,
+            &batch.canon_base,
+            EditEffects::Applied,
+            RollbackState::NotRun,
+        )
+    };
     tx.finish_read_tracking(output).await
 }

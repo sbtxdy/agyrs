@@ -185,7 +185,9 @@ fn try_fit_candidate(
 ) -> Option<(FitCandidate, usize)> {
     let streams = active_streams(handle.merge_stderr());
     let strip_ansi_out = ctx.req.options.effective_strip_ansi();
-    let budget = ctx.compact_screen_budget()?;
+    let budget = ctx
+        .compact_screen_budget()
+        .or_else(|| ctx.fg_opts.wire_budget.map(|wire| wire.max_wire_bytes))?;
 
     let mut candidate = base_outcome.clone();
     let rendered = render_head_tail_streams(
@@ -213,7 +215,15 @@ fn try_fit_candidate(
     };
 
     let wire_len = compact_screen_outcome_len(&candidate, &rendered.overlap);
-    if wire_len > budget {
+    if ctx.compact_screen_budget().is_some() && wire_len > budget {
+        return None;
+    }
+    if let Some(wire) = ctx.fg_opts.wire_budget
+        && !wire.fits(
+            &serde_json::to_value(&candidate).expect("ExecOutcome serializes"),
+            false,
+        )
+    {
         return None;
     }
 
@@ -257,6 +267,35 @@ pub(super) fn fit_outcome_to_compact_screen(
         |fit_budget| try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, fit_budget),
     )?;
 
+    *outcome = best.outcome;
+    Some(best.rendered)
+}
+
+/// Shrink a head+tail preview against the final JSON-RPC wire budget when no compact screen
+/// budget is active (for example structuredContent-enabled hosts or compact=false requests).
+pub(super) fn fit_outcome_to_wire_budget(
+    handle: &ProcessHandle,
+    ctx: &CompletedResultContext<'_>,
+    snapshot: &ExitSnapshot,
+    outcome: &mut ExecOutcome,
+) -> Option<HeadTailRender> {
+    let wire = ctx.fg_opts.wire_budget?;
+    let preview_budget = effective_preview_budget(&ctx.req.options);
+    let log_rec = ensure_log_record(ctx.registry, outcome.log_id.as_deref(), || {
+        build_retained_log_reg(handle, ctx, snapshot)
+    })?;
+    if outcome.log_id.is_none() {
+        outcome.log_id = Some(log_rec.log_id.clone());
+    }
+    let failed = snapshot.exit_code != 0 || snapshot.kill_failed || snapshot.timed_out;
+    let base_outcome = outcome.clone();
+    let best = search_head_tail_fit(
+        handle,
+        MIN_FIT_BUDGET,
+        preview_budget,
+        wire.max_wire_bytes,
+        |fit_budget| try_fit_candidate(handle, ctx, &base_outcome, &log_rec, failed, fit_budget),
+    )?;
     *outcome = best.outcome;
     Some(best.rendered)
 }
@@ -407,5 +446,57 @@ pub(super) fn shrink_non_head_outcome_to_budget(
         return;
     }
     let est = (budget / 2).clamp(1, hi);
+    *outcome = binary_search_budget(&mut lo, &mut hi, best_zero, Some(est), try_cap);
+}
+
+/// Wire-aware variant of [`shrink_non_head_outcome_to_budget`]. It keeps tail selections anchored
+/// at the raw stream end while accounting for the outer JSON-RPC frame and optional
+/// `structuredContent` copy.
+pub(super) fn shrink_non_head_outcome_to_wire_budget(
+    outcome: &mut ExecOutcome,
+    ctx: &CompletedResultContext<'_>,
+    wire: crate::shared::present::ShellWireBudget,
+) {
+    let value = serde_json::to_value(&*outcome).expect("ExecOutcome serializes");
+    if wire.fits(&value, false) {
+        return;
+    }
+    let keep_tail = ctx.req.options.selects_tail();
+    let max_len = [&outcome.stderr, &outcome.stdout]
+        .into_iter()
+        .chain(outcome.stderr_tail.iter())
+        .chain(outcome.stdout_tail.iter())
+        .map(|s| json_content_len(s))
+        .max()
+        .unwrap_or(0);
+    if max_len == 0 {
+        return;
+    }
+    let try_cap = |cap: usize| -> Option<ExecOutcome> {
+        let mut cand = outcome.clone();
+        let mut trunc = cand.truncated;
+        clip_opt_field(&mut cand.stderr_tail, cap, true, &mut trunc);
+        clip_str_field(&mut cand.stderr, cap, keep_tail, &mut trunc);
+        clip_opt_field(&mut cand.stdout_tail, cap, true, &mut trunc);
+        clip_str_field(&mut cand.stdout, cap, keep_tail, &mut trunc);
+        cand.truncated = trunc;
+        let value = serde_json::to_value(&cand).expect("ExecOutcome serializes");
+        wire.fits(&value, false).then_some(cand)
+    };
+    let Some(best_zero) = try_cap(0) else {
+        outcome.stdout.clear();
+        outcome.stderr.clear();
+        outcome.stdout_tail = None;
+        outcome.stderr_tail = None;
+        outcome.truncated = true;
+        return;
+    };
+    let mut lo = 0usize;
+    let mut hi = max_len.saturating_sub(1);
+    if hi == 0 {
+        *outcome = best_zero;
+        return;
+    }
+    let est = (wire.max_wire_bytes / 2).clamp(1, hi);
     *outcome = binary_search_budget(&mut lo, &mut hi, best_zero, Some(est), try_cap);
 }

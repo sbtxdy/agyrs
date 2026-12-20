@@ -109,28 +109,6 @@ test('job_wait any/all counts exits only and never treats a missing job as compl
   assert.ok((await call(client, 'job_wait', { job_ids: [one.job_id, one.job_id] })).isError)
 })
 
-test('exec_batch resumes only unstarted nodes after a handoff with captured dependencies', options, async t => {
-  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
-  const commands = [
-    { id: 'fast', command: 'echo fast >> calls.txt' },
-    { id: 'slow', command: 'node -e "setTimeout(() => console.log(42), 950)"' },
-    { id: 'consumer', after: ['slow'], command: 'echo "$OUT_slow" >> calls.txt' },
-    { finally: true, command: 'echo final >> calls.txt' },
-  ]
-  const first = await shell(client, 'exec_batch', { commands, cwd: dir, foreground_wait_ms: 500 })
-  assert.ok(first.resume_id)
-  assert.equal(first.results[2].reason, 'waiting_upstream')
-  assert.equal(first.results[3].reason, 'finalizer_pending')
-  const resume = { commands, cwd: dir, resume_id: first.resume_id }
-  const tampered = [...commands, { command: 'echo forged >> calls.txt' }]
-  assert.ok((await call(client, 'exec_batch', { ...resume, commands: tampered })).isError)
-  await shell(client, 'job_wait', { job_id: first.results[1].job_id, wait_ms: 5000 })
-  const second = await shell(client, 'exec_batch', resume)
-  assert.equal(second.ok, true, JSON.stringify(second))
-  assert.ok((await call(client, 'exec_batch', resume)).isError)
-  assert.deepEqual(readFileSync(join(dir, 'calls.txt'), 'utf8').trim().split(/\s+/), ['fast', '42', 'final'])
-})
-
 test('foreground handoff pages both Chinese output streams through the final error', options, async t => {
   const { client, dir } = await connect(t, FULL_TOOLS_ARG)
   const stdout = '标准输出😀\n'.repeat(19)
@@ -172,40 +150,6 @@ test('foreground handoff pages both Chinese output streams through the final err
     }
   }
   assert.equal(readFileSync(join(dir, 'launches.txt'), 'utf8'), 'once\n')
-})
-
-test('job_wait returns reusable offsets for every split of a readiness marker', options, async t => {
-  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
-  const marker = 'READY'
-  for (const stream of ['stdout', 'stderr']) {
-    const cursor = stream === 'stdout' ? 'offset_bytes' : 'stderr_offset_bytes'
-    for (let split = 1; split < marker.length; split++) {
-      const gate = `continue-${stream}-${split}`
-      const prefix = 'service ' + marker.slice(0, split)
-      const command = [
-        'import pathlib, sys, time',
-        `print('${prefix}', file=sys.${stream}, end='', flush=True)`,
-        `while not pathlib.Path('${gate}').exists(): time.sleep(0.01)`,
-        `print('${marker.slice(split)}', file=sys.${stream}, flush=True)`,
-      ].join('\n')
-      const started = await shell(client, 'job_start', {
-        cwd: dir, shell: 'python', command, timeout_ms: 10000,
-        ready: { text: prefix, stream, line_end: false, wait_ms: 5000 },
-      })
-      assert.equal(started.wait_reason, 'matched')
-      const request = { job_id: started.job_id, ready: { text: marker, stream, line_end: false } }
-      const timeout = await call(client, 'job_wait', { ...request, wait_ms: 10, include_output: split % 2 === 0 })
-      assert.equal(Boolean(timeout.isError), false, text(timeout))
-      const partial = JSON.parse(text(timeout))
-      assert.equal(partial[cursor], timeout.structuredContent[cursor])
-      assert.equal(partial.wait_reason, 'timeout')
-      assert.ok(Number.isInteger(partial[cursor]) && partial[cursor] <= 'service '.length, JSON.stringify(partial))
-      writeFileSync(join(dir, gate), '')
-      const resumed = await shell(client, 'job_wait', { ...request, [cursor]: partial[cursor], wait_ms: 5000 })
-      assert.equal(resumed.wait_reason, 'matched')
-      assert.equal(resumed.match.text, marker)
-    }
-  }
 })
 
 test('a failed edit verification exposes all original bytes, one launch and the committed effects', options, async t => {
@@ -328,7 +272,7 @@ test('Windows sharing violation reports the owning descendant, its session job a
     "$ErrorActionPreference = 'Stop'",
     "$f = [IO.File]::Open((Join-Path $PWD 'subject.txt'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)",
     "try { [IO.File]::WriteAllText((Join-Path $PWD 'owner.pid'), [string]$PID); Start-Sleep -Seconds 30 } finally { $f.Dispose() }",
-  ].join('\r\n'))
+  ].join('\n'))
   const job = await shell(client, 'job_start', {
     cwd: dir, shell: 'bash',
     command: 'powershell.exe -NoProfile -NonInteractive -File hold.ps1; exit "$?"',

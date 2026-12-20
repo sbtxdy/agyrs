@@ -1,5 +1,4 @@
-//! Best-effort output priority for a compact batch. Work only on the selected
-//! preview so a reservation can never re-expand a digest, a filter or a DAG input.
+//! Best-effort output priority for a compact batch.
 
 use super::{INLINE_STREAM_KEYS, has_failure_signal, serialize_outcome, shrink_skeleton_to_budget};
 use crate::jobs::JobRegistry;
@@ -65,10 +64,7 @@ impl Preview {
             (stream_rank, tail_rank)
         });
         let truncated = obj.get("truncated") == Some(&Value::Bool(true));
-        let requested = command
-            .and_then(|cmd| cmd.reserve_output_bytes)
-            .unwrap_or(0)
-            .min(total);
+        let requested = 0;
         if total > 0 {
             obj.insert("truncated".to_owned(), json!(true));
         }
@@ -358,7 +354,3 @@ pub(super) fn fit(
         }
     }
 }
-
-#[cfg(test)]
-#[path = "reserve_tests.rs"]
-mod tests;

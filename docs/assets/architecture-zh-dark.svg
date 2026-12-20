@@ -65,7 +65,7 @@
   <g transform="translate(36, 210)">
     <rect x="0" y="0" width="1048" height="62" rx="14" fill="#111824" stroke="url(#hubGrad)" stroke-width="2"/>
     <text x="24" y="27" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="16.5" font-weight="800" fill="#F8FAFC">agyrs 单一 Rust 二进制（MCP 常驻 9.7 ms 冷启 · CLI 双壳互通）</text>
-    <text x="24" y="47" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="12.5" font-weight="600" fill="#FDE047">工具常驻或按需加载 · 按宿主调整工具集与内联预算 · --hot-reload</text>
+    <text x="24" y="47" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="12.5" font-weight="600" fill="#FDE047">工具常驻或按需加载 · 按宿主调整工具集与内联预算 · 原子升级</text>
   </g>
 
   <!-- Dual Connectors Hub -> Code Engine & Shell Engine -->
@@ -107,7 +107,7 @@
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#0C121C" stroke="#1F2C3D" stroke-width="1"/>
       <rect x="6" y="5" width="166" height="24" rx="6" fill="rgba(249,115,22,0.18)" stroke="rgba(250,204,21,0.5)" stroke-width="1"/>
       <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#FDE047">analyze（MCP + CLI）</text>
-      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#F8FAFC">11 项分析 · 8 静态 + 1 状态 + 2 懒启 LSP</text>
+      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#F8FAFC">10 项分析 · 7 静态 + 1 状态 + 2 懒启 LSP</text>
     </g>
   </g>
 
@@ -116,7 +116,7 @@
     <rect x="0" y="0" width="508" height="282" rx="16" fill="#0E1722" stroke="#38BDF8" stroke-width="1.8"/>
     <text x="22" y="30" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="16" font-weight="800" fill="#F8FAFC">Windows 终端引擎（agyrs-shell）</text>
     <rect x="314" y="12" width="172" height="24" rx="12" fill="rgba(56,189,248,0.15)" stroke="rgba(56,189,248,0.45)" stroke-width="1"/>
-    <text x="400" y="28" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.2" font-weight="700" fill="#7DD3FC">7 层 DAG · Win32 隔离</text>
+    <text x="400" y="28" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.2" font-weight="700" fill="#7DD3FC">7 层并行作业 · Win32 隔离</text>
 
     <!-- Shell Core Box -->
     <rect x="22" y="44" width="464" height="52" rx="10" fill="#0C121C" stroke="rgba(56,189,248,0.45)" stroke-width="1"/>
@@ -128,7 +128,7 @@
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#0C121C" stroke="#1F2C3D" stroke-width="1"/>
       <rect x="6" y="5" width="166" height="24" rx="6" fill="rgba(56,189,248,0.15)" stroke="rgba(56,189,248,0.45)" stroke-width="1"/>
       <text x="89" y="21" text-anchor="middle" font-family="'Cascadia Code', 'JetBrains Mono', 'Consolas', monospace" font-size="11.5" font-weight="700" fill="#7DD3FC">exec / exec_batch</text>
-      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#F8FAFC">直启加速 · DAG 编排 · 压噪与结构摘要</text>
+      <text x="184" y="21.5" font-family="'Microsoft YaHei', 'PingFang SC', 'Segoe UI', system-ui, sans-serif" font-size="12.5" fill="#F8FAFC">直启加速 · 并行批处理 · 压噪与结构摘要</text>
     </g>
     <g transform="translate(22, 150)">
       <rect x="0" y="0" width="464" height="34" rx="8" fill="#0C121C" stroke="#1F2C3D" stroke-width="1"/>

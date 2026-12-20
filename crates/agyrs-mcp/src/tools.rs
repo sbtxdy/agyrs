@@ -10,7 +10,7 @@ use crate::roots::extract_abs_targets_for_tool;
 use crate::schema::{s_bool, s_enum, s_int, s_str, s_str_array, tool_annotations};
 use agyrs_analyze::{
     run_affected_tests_json, run_analyze, run_dep_graph, run_diff_impact, run_pack_context,
-    run_repo_map, run_symbol_refs,
+    run_symbol_refs,
 };
 use agyrs_core::limits::{
     DEFAULT_OUTLINE_MIN_MAX_CHARS, DEFAULT_SEARCH_MIN_MAX_CHARS, HostKind, HostProfile,
@@ -54,6 +54,10 @@ pub struct ToolSpec {
     pub name: &'static str,
     pub cli_subcommand: &'static str,
     pub read_only: bool,
+    /// Whether the unified host eagerly advertises this tool by default.
+    pub default_eager: bool,
+    /// Whether Codex eagerly advertises this tool when no explicit eager filter is supplied.
+    pub codex_eager: bool,
     pub build_definition: fn(usize) -> Value,
     pub extract_absolute_targets: fn(&Map<String, Value>) -> Option<Vec<PathBuf>>,
 }
@@ -159,13 +163,17 @@ async fn dispatch_tool(
             .await
         }
         "apply_edits" => {
-            // The resident cache fills in omitted edits before the write. Notify from that same request.
+            // The resident cache fills in omitted edits before the write. Consume the
+            // transaction's typed mutation facts instead of reconstructing paths from
+            // the request and wire receipt.
             let mut args = args;
+            let notify_call = ctx.call.clone();
             let out = ctx
                 .edits
-                .apply(&mut args, &cwd, cfg, ctx.analyzer, ctx.call.clone())
+                .apply_with_mutation(&mut args, &cwd, cfg, ctx.analyzer, ctx.call)
                 .await;
-            crate::lsp_rename::notify_after_apply(&cwd, &args, &out, ctx.call).await;
+            let (out, mutation) = out;
+            crate::lsp_rename::notify_after_apply(&mutation, &cwd, notify_call).await;
             out
         }
         "rename_symbol" => {
@@ -184,11 +192,12 @@ async fn dispatch_tool(
             crate::changes::run_changes(args, &cwd, cfg, ctx.call, ctx.include_verification).await
         }
         "checkpoint" => {
-            let mut out = ctx
+            let (mut out, mutation) = ctx
                 .edits
-                .checkpoint(args, &cwd, cfg, ctx.call.clone())
+                .checkpoint_with_mutation(args, &cwd, cfg, ctx.call.clone())
                 .await;
-            crate::lsp_rename::notify_after_checkpoint(&mut out, &cwd, ctx.call).await;
+            crate::lsp_rename::strip_internal_mutation_paths(&mut out);
+            crate::lsp_rename::notify_after_mutation(&mutation, &cwd, ctx.call).await;
             out
         }
         "read_slices" => crate::hooks::read_slices(args, &cwd, cfg, ctx.call).await,
@@ -282,7 +291,6 @@ async fn dispatch_tool(
         "dep_graph" => run_dep_graph(args, &cwd, cfg, ctx.analyzer).await,
         "affected_tests" => run_affected_tests_json(args, &cwd, cfg, ctx.analyzer).await,
         "symbol_refs" => run_symbol_refs(args, &cwd, cfg, ctx.analyzer).await,
-        "repo_map" => run_repo_map(args, &cwd, cfg, ctx.analyzer).await,
         "pack_context" => {
             let session = ctx.call.coverage_session(&cwd, None);
             agyrs_analyze::with_pack_reads(
@@ -309,6 +317,8 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         name: "batch_search",
         cli_subcommand: "search",
         read_only: true,
+        default_eager: true,
+        codex_eager: true,
         build_definition: build_batch_search_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("batch_search", a),
     },
@@ -316,6 +326,8 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         name: "apply_edits",
         cli_subcommand: "apply",
         read_only: false,
+        default_eager: true,
+        codex_eager: false,
         build_definition: build_apply_edits_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("apply_edits", a),
     },
@@ -323,6 +335,8 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         name: "quick_outline",
         cli_subcommand: "outline",
         read_only: true,
+        default_eager: true,
+        codex_eager: false,
         build_definition: build_quick_outline_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("quick_outline", a),
     },
@@ -330,6 +344,8 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         name: "read_slices",
         cli_subcommand: "read",
         read_only: true,
+        default_eager: true,
+        codex_eager: true,
         build_definition: build_read_slices_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("read_slices", a),
     },
@@ -337,6 +353,8 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         name: "checkpoint",
         cli_subcommand: "checkpoint",
         read_only: false,
+        default_eager: false,
+        codex_eager: false,
         build_definition: build_checkpoint_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("checkpoint", a),
     },
@@ -344,6 +362,8 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         name: "analyze",
         cli_subcommand: "analyze",
         read_only: true,
+        default_eager: false,
+        codex_eager: false,
         build_definition: build_analyze_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("analyze", a),
     },
@@ -351,6 +371,8 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         name: "rename_symbol",
         cli_subcommand: "rename-symbol",
         read_only: false,
+        default_eager: false,
+        codex_eager: false,
         build_definition: crate::lsp_rename::build_rename_symbol_definition,
         extract_absolute_targets: |a| extract_abs_targets_for_tool("rename_symbol", a),
     },
@@ -358,6 +380,8 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         name: "inspect",
         cli_subcommand: "inspect",
         read_only: true,
+        default_eager: false,
+        codex_eager: false,
         build_definition: crate::inspect::build_inspect_definition,
         extract_absolute_targets: |args| extract_abs_targets_for_tool("inspect", args),
     },
@@ -365,6 +389,8 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         name: "code_actions",
         cli_subcommand: "code-actions",
         read_only: false,
+        default_eager: false,
+        codex_eager: false,
         build_definition: crate::code_actions::build_code_actions_definition,
         extract_absolute_targets: |args| extract_abs_targets_for_tool("code_actions", args),
     },
@@ -372,6 +398,8 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         name: "trace",
         cli_subcommand: "trace",
         read_only: true,
+        default_eager: false,
+        codex_eager: false,
         build_definition: crate::trace::build_trace_definition,
         extract_absolute_targets: |args| extract_abs_targets_for_tool("trace", args),
     },
@@ -379,6 +407,8 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         name: "verify_delta",
         cli_subcommand: "verify-delta",
         read_only: true,
+        default_eager: false,
+        codex_eager: false,
         build_definition: crate::verify_delta::build_definition,
         extract_absolute_targets: |_| None,
     },
@@ -386,6 +416,8 @@ pub const TOOL_SPECS: &[ToolSpec] = &[
         name: "changes",
         cli_subcommand: "changes",
         read_only: true,
+        default_eager: false,
+        codex_eager: false,
         build_definition: crate::changes::build_definition,
         extract_absolute_targets: |_| None,
     },
@@ -410,11 +442,6 @@ pub const IPC_ONLY_CODE_TOOL_SPECS: &[IpcCodeToolSpec] = &[
         name: "symbol_refs",
         cli_subcommand: "refs",
         extract_absolute_targets: |a| extract_abs_targets_for_tool("symbol_refs", a),
-    },
-    IpcCodeToolSpec {
-        name: "repo_map",
-        cli_subcommand: "repo-map",
-        extract_absolute_targets: |a| extract_abs_targets_for_tool("repo_map", a),
     },
     IpcCodeToolSpec {
         name: "pack_context",
@@ -1276,8 +1303,17 @@ mod tests {
             .chain(IPC_ONLY_CODE_TOOL_SPECS.iter().map(|spec| spec.name))
             .collect();
         expected_ipc.sort_unstable();
-        let mut actual_ipc: Vec<&str> = crate::ipc::IPC_FORWARDABLE_TOOLS.to_vec();
+        let mut actual_ipc: Vec<&str> = crate::ipc::ipc_forwardable_tools().to_vec();
         actual_ipc.sort_unstable();
+        let ipc_unique = actual_ipc
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            ipc_unique.len(),
+            actual_ipc.len(),
+            "IPC catalog contains duplicates"
+        );
         assert_eq!(actual_ipc, expected_ipc);
 
         let mut expected_file_writes: Vec<&str> = TOOL_SPECS
@@ -1286,9 +1322,24 @@ mod tests {
             .map(|spec| spec.name)
             .collect();
         expected_file_writes.sort_unstable();
-        let mut actual_file_writes: Vec<&str> = crate::protocol::FILE_WRITE_TOOLS.to_vec();
+        let mut actual_file_writes: Vec<&str> = crate::tool_metadata::file_write_tools().to_vec();
         actual_file_writes.sort_unstable();
+        let file_unique = actual_file_writes
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            file_unique.len(),
+            actual_file_writes.len(),
+            "file-write catalog contains duplicates"
+        );
         assert_eq!(actual_file_writes, expected_file_writes);
+        let mut metadata_file_writes = crate::tool_metadata::file_write_tools().to_vec();
+        metadata_file_writes.sort_unstable();
+        assert_eq!(
+            metadata_file_writes, actual_file_writes,
+            "protocol policy catalog drifted from ToolSpec-derived file-write catalog"
+        );
 
         for spec in TOOL_SPECS {
             let expected = !spec.read_only && spec.name != "checkpoint";

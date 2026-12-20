@@ -180,8 +180,7 @@ pub(crate) fn extract_abs_targets_for_tool(
         "quick_outline" | "diff_impact" | "dep_graph" | "affected_tests" | "pack_context"
         | "checkpoint" => extract_path_fields(args, &[], &["paths"]),
         "symbol_refs" => extract_path_fields(args, &["def_file"], &["paths"]),
-        "repo_map" => extract_path_fields(args, &[], &["paths", "focus"]),
-        "analyze" => extract_path_fields(args, &["def_file", "path"], &["paths", "focus"]),
+        "analyze" => extract_path_fields(args, &["def_file", "path"], &["paths"]),
         "trace" => extract_path_fields(args, &["path", "to_path"], &[]),
         "inspect" | "code_actions" | "lsp_status" => extract_path_fields(args, &["path"], &[]),
         "rename_symbol" => {

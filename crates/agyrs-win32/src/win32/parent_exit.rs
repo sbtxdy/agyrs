@@ -302,8 +302,8 @@ impl Drop for ParentExitWatch {
     }
 }
 
-/// Notify once when the process that owns this stdio session exits. A hot-reload worker must
-/// observe its immediate supervisor. Other sessions may skip a recognized cmd /c forwarder.
+/// Notify once when the process that owns this stdio session exits. Sessions may skip a
+/// recognized cmd /c forwarder.
 /// The callback must only signal shutdown and must never drop its own registration.
 pub fn watch_parent_exit(
     skip_forwarder: bool,

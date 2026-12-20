@@ -77,16 +77,6 @@ pub struct JobStateSnapshot {
     pub hint: Option<String>,
 }
 
-impl JobStateSnapshot {
-    pub(crate) fn is_clean_success(&self) -> bool {
-        self.exit_code == Some(0)
-            && self.error_code.is_none()
-            && !self.timed_out
-            && self.killed_by.is_none()
-            && !self.kill_failed
-    }
-}
-
 #[derive(Debug, Clone)]
 struct JobMutableState {
     status: JobStatus,
@@ -275,40 +265,6 @@ impl JobRecord {
             duration_ms: st.duration_ms.unwrap_or_else(|| self.handle.elapsed_ms()),
             hint: st.hint.clone(),
         }
-    }
-
-    /// This view shares the job's retention lifetime and never owns a second spill entry.
-    pub(crate) fn failure_log_id(&self, state: &JobStateSnapshot) -> Option<&str> {
-        let exit_code = state.exit_code?;
-        let created_at = state.ended_at?;
-        let stdout = self.handle.stdout();
-        let stderr = self.handle.stderr();
-        if self.mode != JobMode::Foreground
-            || self.is_evicted_control()
-            || state.is_clean_success()
-            || (stdout.total_bytes() == 0 && stderr.total_bytes() == 0)
-        {
-            return None;
-        }
-        let log = self.failure_log.get_or_init(|| {
-            Arc::new(RetainedLogRecord {
-                log_id: super::new_log_id(),
-                seq: self.seq,
-                audit_id: self.audit_id.clone(),
-                runtime: self.runtime,
-                cwd: self.cwd.clone(),
-                merge_stderr: self.handle.merge_stderr(),
-                stdout: stdout.clone(),
-                stderr: stderr.clone(),
-                created_at,
-                spill_bytes: stdout.spill_bytes().saturating_add(stderr.spill_bytes()),
-                exit_code,
-                failed: true,
-                timed_out: state.timed_out,
-                killed_by: state.killed_by,
-            })
-        });
-        Some(&log.log_id)
     }
 
     /// Subscribe to finalization of this `JobRecord` (fires AFTER status, exit_code and hint update).

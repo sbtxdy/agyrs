@@ -12,8 +12,11 @@ use crate::shared::preview::json_content_len;
 use agyrs_core::budget::MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES;
 use serde_json::Value;
 
-/// The screen limits the compact JSON. When it exceeds half of the host's wire
-/// envelope, also account for JSON-string escaping inside the MCP response.
+/// The screen limits the compact JSON. The final MCP response serializes that
+/// JSON once more inside `content[].text`, so the encoded wire limit is always
+/// checked when a host limit is available. The previous half-envelope
+/// heuristic skipped this check for the common 4 KiB screen / 10 KiB host
+/// profile and allowed dense escaped output to cross the host cap.
 #[derive(Clone, Copy)]
 pub(in crate::session) struct BatchBudget {
     pub(in crate::session) screen: usize,
@@ -27,8 +30,7 @@ impl BatchBudget {
         let available = inline
             .max(screen)
             .saturating_sub(MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES);
-        // An already serialized JSON byte costs at most two bytes on the wire.
-        let check_wire = available > 0 && screen > available / 2;
+        let check_wire = available > 0;
         Self {
             screen,
             encoded: check_wire.then_some(available),

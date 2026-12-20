@@ -5,27 +5,26 @@ use crate::exec::Heartbeat;
 use crate::jobs::{JobRegistry, ReadJobRequest, RegistryLimits};
 use crate::mcp::progress::McpHeartbeat;
 use crate::mcp::responses::{
-    compact_text_budget, is_tool_level_error_payload, tool_error_json, tool_invalid_params,
-    tool_not_found, tool_ok_json, tool_read_ok_json,
+    compact_text_budget, is_tool_level_error_payload, tool_error_json_for_host,
+    tool_invalid_params, tool_not_found, tool_ok_json, tool_read_ok_json,
 };
 use crate::mcp::schemas::{
     ParsedJobKill, parse_exec_args, parse_exec_batch_args, parse_job_kill_args,
-    parse_job_list_args, parse_job_start_args, parse_job_wait_args, parse_job_write_args,
-    parse_log_read_args, tool_definitions_for,
+    parse_job_list_args, parse_job_start_args, parse_job_wait_args, parse_log_read_args,
+    tool_definitions_for,
 };
 use crate::mcp::workspace::{McpWorkspaceResolver, RootsFetcher};
 use crate::session::{
     BatchRequest, BuildOutputCompactor, ExecuteRequest, ExecutionService, ExecutionServiceConfig,
 };
-use crate::shared::error_code::ErrorCode;
 use crate::shared::limits::{
-    DEFAULT_JOB_WAIT_MS, MAX_STDIN_BYTES, ROOTS_CACHE_TTL_MS, ROOTS_LIST_CHANGED_CACHE_TTL_MS,
-    ROOTS_TIMEOUT_MS,
+    ROOTS_CACHE_TTL_MS, ROOTS_LIST_CHANGED_CACHE_TTL_MS, ROOTS_TIMEOUT_MS,
 };
-use crate::shared::settings::use_compact;
+use crate::shared::present::ShellWireBudget;
+use crate::shared::settings::{configured_structured_content, use_compact};
 use crate::shared::tools::{ReachableExits, ToolFilter};
-use agyrs_core::limits::HostProfile;
-use agyrs_core::mcp_proto::{CallQueue, CallTurn, McpHandler, PeerHandle, RequestContext};
+use agyrs_core::limits::{HostKind, HostProfile};
+use agyrs_core::mcp_proto::{CallTurn, McpHandler, PeerHandle, RequestContext};
 use serde_json::{Value, json};
 use std::future::Future;
 use std::path::PathBuf;
@@ -78,7 +77,6 @@ pub struct McpSession {
     workspace: McpWorkspaceResolver,
     execution: Arc<ExecutionService>,
     close_once: OnceCell<()>,
-    writes: CallQueue,
 }
 
 impl McpSession {
@@ -126,7 +124,6 @@ impl McpSession {
             workspace,
             execution,
             close_once: OnceCell::new(),
-            writes: CallQueue::new(64, 8 * MAX_STDIN_BYTES),
         })
     }
 
@@ -136,6 +133,22 @@ impl McpSession {
 
     fn screen_budget(&self) -> Option<usize> {
         compact_text_budget(self.host_profile())
+    }
+
+    fn wire_budget(&self) -> ShellWireBudget {
+        let host = self.host_profile();
+        let include_structured =
+            configured_structured_content().unwrap_or(host.kind != HostKind::Codex);
+        ShellWireBudget::new(host.inline_max_bytes, include_structured, use_compact(None))
+    }
+
+    fn read_wire_budget(&self, req: &ReadJobRequest) -> ShellWireBudget {
+        let selected = match req.stream {
+            Some(crate::jobs::StreamSelection::Stdout) => Some("stdout"),
+            Some(crate::jobs::StreamSelection::Stderr) => Some("stderr"),
+            Some(crate::jobs::StreamSelection::Both) | None => None,
+        };
+        self.wire_budget().with_selected_stream(selected)
     }
 
     pub fn workspace(&self) -> &McpWorkspaceResolver {
@@ -181,9 +194,6 @@ impl McpSession {
             }
             "job_start" => {
                 let req = parse_job_start_args(arguments)?;
-                if req.interactive && !self.tool_filter.is_enabled("job_write") {
-                    return Err("interactive requires job_write in the enabled tools.".into());
-                }
                 self.run_exec(ExecCall::Single(req), ctx).await
             }
             "exec_batch" if !arguments["result_cursor"].is_null() => {
@@ -222,39 +232,6 @@ impl McpSession {
                 let payload = self.execution.list_jobs(&req, self.screen_budget());
                 Ok(tool_ok_json(payload, self.host_profile()))
             }
-            "job_write" => {
-                let mut req = parse_job_write_args(arguments)?;
-                let limit = req.timeout_ms.unwrap_or(DEFAULT_JOB_WAIT_MS);
-                let deadline = ctx.entered_at + Duration::from_millis(limit);
-                let admitted = match &ctx.turn {
-                    Some(CallTurn::Full) => {
-                        return Ok(self.action_result(json!({
-                            "job_id": req.job_id, "bytes_written": 0,
-                            "error_code": ErrorCode::JobWriteQueueFull,
-                            "hint": "Too many pending writes. Wait for earlier receipts."
-                        })));
-                    }
-                    Some(CallTurn::Reserved(ticket)) => {
-                        tokio::select! {
-                            biased;
-                            () = ctx.cancel.cancelled() => false,
-                            () = tokio::time::sleep_until(deadline.into()) => false,
-                            () = ticket.wait() => true,
-                        }
-                    }
-                    None => true,
-                };
-                // Charge queue time to this write. Expired and cancelled calls
-                // use the same zero-byte receipt path as a blocked pipe.
-                req.timeout_ms = Some(if admitted {
-                    limit.saturating_sub(ctx.entered_at.elapsed().as_millis() as u64)
-                } else {
-                    0
-                });
-                let payload = self.execution.write_job(&req, ctx.cancel).await;
-                drop(ctx.turn);
-                Ok(self.action_result(payload))
-            }
             "job_kill" => {
                 let parsed = parse_job_kill_args(arguments, !use_compact(None))?;
                 let payload = match parsed {
@@ -274,13 +251,21 @@ impl McpSession {
 
     async fn run_exec(&self, call: ExecCall, ctx: RequestContext) -> Result<Value, String> {
         let screen_budget = self.screen_budget();
+        let wire_budget = Some(self.wire_budget());
         let allow_roots = !ctx.modern_2026;
         let hb = Self::make_heartbeat(&ctx);
         let hb_ref = hb.as_ref().map(|h| h as &dyn Heartbeat);
         let payload = match call {
             ExecCall::Single(req) => {
                 self.execution
-                    .execute_with_roots(req, ctx.cancel, hb_ref, screen_budget, allow_roots)
+                    .execute_with_roots_and_wire(
+                        req,
+                        ctx.cancel,
+                        hb_ref,
+                        screen_budget,
+                        wire_budget,
+                        allow_roots,
+                    )
                     .await?
             }
             ExecCall::Batch(mut req) => {
@@ -288,7 +273,14 @@ impl McpSession {
                 // new root on the next call must not inherit the previous root's outputs.
                 self.bind_batch_workspace(&mut req, &ctx).await?;
                 self.execution
-                    .execute_batch_with_roots(req, ctx.cancel, hb_ref, screen_budget, allow_roots)
+                    .execute_batch_with_roots_and_wire(
+                        req,
+                        ctx.cancel,
+                        hb_ref,
+                        screen_budget,
+                        wire_budget,
+                        allow_roots,
+                    )
                     .await?
             }
         };
@@ -298,7 +290,7 @@ impl McpSession {
 
     fn action_result(&self, payload: Value) -> Value {
         if is_tool_level_error_payload(&payload) {
-            tool_error_json(payload, None)
+            tool_error_json_for_host(payload, None, self.host_profile())
         } else {
             tool_ok_json(payload, self.host_profile())
         }
@@ -336,7 +328,6 @@ impl McpSession {
                     .await;
                 match resolved {
                     Ok(ws) if !ws.cwd_required => base = Some(ws.path),
-                    _ if req.resume_id.is_some() => return Err("Cannot resolve the original batch workspace. Retry after restoring the root.".into()),
                     _ => return Ok(()), // Ordinary admission reports per-item workspace errors.
                 }
             }
@@ -355,15 +346,23 @@ impl McpSession {
     ) -> Result<Value, String> {
         let prepared = self.execution.prepare_read(&req)?;
         let screen_budget = self.screen_budget();
+        let wire_budget = Some(self.read_wire_budget(&req));
         let hb = use_heartbeat.then(|| Self::make_heartbeat(&ctx)).flatten();
         let hb_ref = hb.as_ref().map(|h| h as &dyn Heartbeat);
         let result = self
             .execution
-            .read_prepared(&req, prepared, ctx.cancel, hb_ref, screen_budget)
+            .read_prepared_with_wire(
+                &req,
+                prepared,
+                ctx.cancel,
+                hb_ref,
+                screen_budget,
+                wire_budget,
+            )
             .await;
         drop(hb);
         if is_tool_level_error_payload(&result) {
-            return Ok(tool_error_json(result, None));
+            return Ok(tool_error_json_for_host(result, None, self.host_profile()));
         }
         let omit_unselected =
             !req.wait_for_output && req.offset_bytes.is_none() && req.stderr_offset_bytes.is_none();
@@ -378,20 +377,13 @@ impl McpSession {
 
 impl McpHandler for McpSession {
     fn reserve_tool_call(&self, name: &str, args: &Value) -> Option<CallTurn> {
-        if name != "job_write" || !self.tool_filter.is_enabled(name) {
-            return None;
-        }
-        let key = args.get("job_id")?.as_str()?;
-        let bytes = args
-            .get("stdin")
-            .and_then(Value::as_str)
-            .map_or(0, str::len);
-        // Oversized arguments are rejected during parsing and never written.
-        (key.len() <= 128 && bytes <= MAX_STDIN_BYTES).then(|| self.writes.reserve(key, bytes))
+        let _ = (name, args);
+        None
     }
 
     fn report_cancelled_tool(&self, name: &str, args: &Value) -> bool {
-        name == "job_write" || (name == "job_start" && args["interactive"] == true)
+        let _ = (name, args);
+        false
     }
 
     fn on_client_info(&self, name: &str) {

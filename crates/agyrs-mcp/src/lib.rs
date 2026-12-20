@@ -19,6 +19,7 @@ pub(crate) mod lsp_tools;
 pub mod protocol;
 pub(crate) mod roots;
 mod schema;
+mod tool_metadata;
 pub mod tools;
 mod trace;
 mod verify_delta;
@@ -73,10 +74,6 @@ pub fn detect_plugin_root_from_exe() -> Option<PathBuf> {
         return Some(grand.to_path_buf());
     }
     None
-}
-
-pub fn build_git_sha() -> &'static str {
-    agyrs_build_info::BUILD_GIT_SHA
 }
 
 pub fn infer_tool_cwd_from_abs_targets(

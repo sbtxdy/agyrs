@@ -227,7 +227,6 @@ async fn analyze_rejects_zero_max_chars_and_keeps_tiny_check_budgets_valid() {
         json!({"action":"affected_tests","paths":["src/lib.rs"],"max_chars":"0"}),
         json!({"action":"dep_graph","paths":["src/lib.rs"],"max_chars":0}),
         json!({"action":"symbol_refs","symbol":"marker","max_chars":0}),
-        json!({"action":"repo_map","max_chars":0}),
         json!({"action":"diff_impact","paths":["src/lib.rs"],"max_chars":0}),
         json!({"action":"task_context","query":"marker","max_chars":0}),
         json!({"action":"pack_context","paths":["src/lib.rs"],"max_chars":0}),

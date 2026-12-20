@@ -51,16 +51,13 @@ impl ReadJobRequest {
 }
 
 /// Strictly validate `req` against stream selection, merged-stderr rules, wait-option mutual
-/// exclusion, and precompile `filter_regex` / `ready.text` regexes.
+/// exclusion, and precompile `filter_regex`. Readiness is limited to `ready.port`.
 pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<PreparedRead, String> {
     req.validate_failure_context()?;
     let readiness = req.ready.is_some();
-    let text_wait = req.ready.as_ref().is_some_and(|r| r.text.is_some());
-    let has_abort = req
-        .ready
-        .as_ref()
-        .is_some_and(|r| r.abort_on_text.is_some() || r.abort_on_error);
-    let search = text_wait || has_abort;
+    // `validate_readiness` rejects all retired text/regex/abort forms and
+    // returns `None` because no readiness pattern is compiled anymore.
+    let search = false;
 
     let ready_pattern = match req.ready.as_ref() {
         Some(ready) => validate_readiness(ready, false)?,
@@ -100,14 +97,6 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
     }
 
     let include_output = req.effective_include_output();
-    let searched = if text_wait && has_abort {
-        StreamSelection::Both
-    } else {
-        req.ready
-            .as_ref()
-            .and_then(|r| r.stream)
-            .unwrap_or(StreamSelection::Both)
-    };
     let output_stream = req.stream.unwrap_or(StreamSelection::Both);
 
     for (stream_name, offset, visible) in [
@@ -124,9 +113,6 @@ pub fn prepare_read(req: &ReadJobRequest, registry: &JobRegistry) -> Result<Prep
             ));
         }
         if offset.is_none() || (!search && !include_output && !req.wait_for_output) {
-            continue;
-        }
-        if search && searched.includes_name(stream_name) {
             continue;
         }
         if (include_output || req.wait_for_output) && output_stream.includes_name(stream_name) {

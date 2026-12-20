@@ -69,11 +69,8 @@ pub(super) fn grammar(lang: FileLang) -> Option<(usize, impl Into<Language>)> {
         FileLang::Yaml => (13, tree_sitter_yaml::LANGUAGE),
         FileLang::Bash => (14, tree_sitter_bash::LANGUAGE),
         FileLang::PowerShell => (15, tree_sitter_powershell::LANGUAGE),
-        #[cfg(feature = "full")]
         FileLang::CSharp => (16, tree_sitter_c_sharp::LANGUAGE),
-        #[cfg(feature = "full")]
         FileLang::Php => (17, tree_sitter_php::LANGUAGE_PHP),
-        #[cfg(feature = "full")]
         FileLang::Ruby => (18, tree_sitter_ruby::LANGUAGE),
         _ => return None,
     })

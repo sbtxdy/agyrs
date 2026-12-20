@@ -142,7 +142,6 @@ pub struct ProcessHandle {
     started_at: Timestamp,
     started_instant: Instant,
     job: Option<CommandJob>,
-    interactive_stdin: Option<stdin::InteractiveStdin>,
     pipe_guards: Mutex<Vec<PipeRegistration>>,
     job_watch: Mutex<Option<JobWatchRegistration>>,
     job_active_zero: AtomicBool,
@@ -189,13 +188,12 @@ impl Drop for ProcessHandle {
 impl ProcessHandle {
     #[cfg(test)]
     pub(crate) fn from_spawned(args: ProcessHandleArgs) -> std::io::Result<Arc<Self>> {
-        Self::from_spawned_with_hints(args, FailureHintSettings::default(), false)
+        Self::from_spawned_with_hints(args, FailureHintSettings::default())
     }
 
     pub(super) fn from_spawned_with_hints(
         args: ProcessHandleArgs,
         failure_hints: FailureHintSettings,
-        interactive: bool,
     ) -> std::io::Result<Arc<Self>> {
         let ProcessHandleArgs {
             mut spawned,
@@ -242,16 +240,8 @@ impl ProcessHandle {
         let (kill_fail_tx, kill_fail_rx) = watch::channel(0u64);
         let (stop_in_flight_tx, stop_in_flight_rx) = watch::channel(false);
 
-        // Route setup failures through abort_child just like failed stdout
-        // registration. No process may survive a failed interactive launch.
-        let stdin_setup = interactive.then(|| spawned.set_stdin_nonblocking());
         let handle = Arc::new(Self {
             pid: spawned.pid,
-            interactive_stdin: if interactive {
-                spawned.stdin.take().map(stdin::InteractiveStdin::new)
-            } else {
-                None
-            },
             runtime,
             failure_hints,
             cwd,
@@ -310,9 +300,6 @@ impl ProcessHandle {
         let rt = tokio::runtime::Handle::try_current().ok();
 
         // 1. Only ordinary executions use the one-shot writer thread.
-        if let Some(result) = stdin_setup {
-            result.map_err(&abort_child)?;
-        }
         if let Some(stdin_file) = spawned.stdin.take() {
             let payload = stdin_bytes.unwrap_or_default();
             std::thread::Builder::new()
@@ -489,7 +476,6 @@ impl ProcessHandle {
                     && st.lifecycle != LifecycleState::Settled
                     && !st.direct_exited;
                 if eligible {
-                    handle.seal_interactive_stdin();
                     st.kill_queued += 1;
                     st.kill_pending = true;
                     st.kill_failed = false;
@@ -629,7 +615,6 @@ impl ProcessHandle {
                 st.lifecycle = LifecycleState::Draining;
             }
         }
-        self.close_interactive_stdin();
         // Wait until an in-flight graceful stop releases before cutting off stream drain.
         let mut in_flight_rx = self.stop_in_flight_rx.clone();
         if *in_flight_rx.borrow() {
@@ -650,7 +635,6 @@ impl ProcessHandle {
     }
 
     fn finalize_settlement(&self, observed_code: Option<i32>) {
-        self.close_interactive_stdin();
         // Detach IOCP pipe/job watches without terminating `CommandJob` or background grandchildren,
         // then flush and seal output channels before publishing the terminal snapshot.
         self.release_iocp_registrations();

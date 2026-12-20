@@ -40,7 +40,6 @@ static_actions! {
     DepGraph: "dep_graph" => crate::run_dep_graph,
     AffectedTests: "affected_tests" => crate::run_affected_tests_json,
     SymbolRefs: "symbol_refs" => crate::run_symbol_refs,
-    RepoMap: "repo_map" => crate::run_repo_map,
     PackContext: "pack_context" => crate::pack::run_analyze_pack,
     TaskContext: "task_context" => crate::task_context::run,
 }

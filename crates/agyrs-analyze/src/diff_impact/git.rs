@@ -25,7 +25,7 @@ pub(super) const MAX_AST_FILE_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const GIT_SHOW_TIMEOUT_MS: u64 = 10_000;
 pub(super) const GIT_DIFF_TIMEOUT_MS: u64 = 20_000;
 
-/// `repo_map` and `pack_context` infer diff mode from a nonblank base or staged changes.
+/// `pack_context` infers diff mode from a nonblank base or staged changes.
 pub(crate) fn parse_optional_diff(
     obj: &Map<String, Value>,
 ) -> Result<(bool, Option<String>, bool), String> {

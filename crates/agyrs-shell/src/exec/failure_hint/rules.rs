@@ -2,7 +2,7 @@
 
 use super::FailureHintContext;
 use crate::exec::MAX_DIRECT_COMMAND_BYTES;
-use crate::exec::direct_spawn::parse_simple_command;
+use crate::exec::command_classifier::parse_simple_command;
 use crate::exec::runtimes::Runtime;
 use crate::output::{StreamEncoding, decode_bytes, strip_ansi};
 use crate::shared::limits::MAX_PORT;

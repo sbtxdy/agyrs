@@ -346,7 +346,7 @@ async function run(task, overrides) {
   let failure
   try {
     const env = buildIsolatedEnv(state, {
-      AGYRS_MAX_INLINE_BYTES: String(wireLimit), AGYRS_LSP_DISABLE: '1', AGYRS_HOT_RELOAD: '0',
+      AGYRS_MAX_INLINE_BYTES: String(wireLimit), AGYRS_LSP_DISABLE: '1',
       AGYRS_INDEX_DISK_CACHE: '0', GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: join(state, 'gitconfig'),
       ...overrides,
     }, Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(AGYRS_|GIT_|NODE_OPTIONS$)/i.test(key))))

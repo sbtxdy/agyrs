@@ -1038,14 +1038,7 @@ mod tests {
         assert_edge(&graph, "production", "src/prod.rs", 1);
         assert_edge(&graph, "create", "src/methods.rs", 2);
         assert_edge(&graph, "execute", "util.py", 1);
-        for caller in [
-            "entry",
-            "make",
-            "start",
-            "build",
-            #[cfg(feature = "full")]
-            "send",
-        ] {
+        for caller in ["entry", "make", "start", "build", "send"] {
             let f = graph
                 .functions
                 .iter()

@@ -23,7 +23,6 @@ async fn parse(command: &str, args: &[String]) -> Result<(), CliOutcome> {
         "affected-tests" => check::<affected_tests::AffectedTestsCliArgs>("affected-tests", args)?,
         "dep-graph" => check::<dep_graph::DepGraphCliArgs>("dep-graph", args)?,
         "refs" => check::<refs::RefsCliArgs>("refs", args)?,
-        "repo-map" => repo_map::parse_repo_map_args(args)?.is_some(),
         "pack" => pack::parse_pack_args(args)?.is_some(),
         "trace" => check::<trace::TraceArgs>("trace", args)?,
         "verify-delta" => check::<verify::DeltaArgs>("verify-delta", args)?,
@@ -58,10 +57,7 @@ async fn readme_code_examples_parse() {
 
 #[tokio::test]
 async fn readme_enforces_standalone_file_limits() {
-    for (command, limit) in [
-        ("repo-map", agyrs_analyze::MAX_REPO_MAP_FILES),
-        ("pack", agyrs_analyze::MAX_PACK_FILES),
-    ] {
+    for (command, limit) in [("pack", agyrs_analyze::MAX_PACK_FILES)] {
         let args = |n: usize| ["--max-files".into(), n.to_string()];
         parse(command, &args(limit)).await.unwrap();
         assert!(parse(command, &args(limit + 1)).await.is_err(), "{command}");

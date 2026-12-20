@@ -5,11 +5,13 @@
 mod deferred_log;
 mod handoff_hint;
 mod navigation;
+mod result_fields;
 mod screen_fit;
 
 pub use deferred_log::DeferredScreenLog;
 pub(in crate::session) use deferred_log::{BatchRefitContext, build_fit_read_hint};
 pub(in crate::session) use navigation::attach_batch_navigation;
+pub(crate) use result_fields::{active_streams, base_result_map, stream_channel};
 pub(in crate::session) use screen_fit::{
     HeadTailRender, render_head_tail_streams, search_head_tail_fit,
 };
@@ -36,16 +38,12 @@ use crate::shared::settings::configured_preview_bytes;
 use deferred_log::{DeferredScreenSpec, ScreenFitState, captured_streams, retain_completed_log};
 use handoff_hint::{HandoffHintArgs, build_handoff_hint};
 use screen_fit::{
-    exceeds_compact_screen_outcome, fit_outcome_to_compact_screen,
-    shrink_non_head_outcome_to_budget, tighten_handoff_to_compact_screen,
+    exceeds_compact_screen_outcome, fit_outcome_to_compact_screen, fit_outcome_to_wire_budget,
+    shrink_non_head_outcome_to_budget, shrink_non_head_outcome_to_wire_budget,
+    tighten_handoff_to_compact_screen,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::sync::Arc;
-
-/// Canonical empty/failure base fields for foreground execution responses.
-pub fn base_result_map() -> Map<String, Value> {
-    ExecOutcome::base_failure().into_map()
-}
 
 /// Compact context passed to [`assemble_completed_result`].
 pub(crate) struct CompletedResultContext<'a> {
@@ -82,22 +80,6 @@ pub(crate) struct CompletedAssembly {
     pub payload: Value,
     pub clean_success: bool,
     pub deferred_log: Option<DeferredScreenLog>,
-}
-
-pub(in crate::session) fn active_streams(merge_stderr: bool) -> &'static [&'static str] {
-    if merge_stderr {
-        &["stdout"]
-    } else {
-        &["stdout", "stderr"]
-    }
-}
-
-pub(super) fn stream_channel<'a>(handle: &'a ProcessHandle, stream: &str) -> &'a OutputChannel {
-    if stream == "stdout" {
-        handle.stdout()
-    } else {
-        handle.stderr()
-    }
 }
 
 pub(super) fn effective_preview_budget(options: &ExecOptions) -> usize {
@@ -478,6 +460,23 @@ pub(crate) fn assemble_completed_result(
                 &unread_streams,
             );
         }
+        if let Some(wire) = ctx.fg_opts.wire_budget
+            && !wire.fits(
+                &serde_json::to_value(&outcome).expect("ExecOutcome serializes"),
+                false,
+            )
+        {
+            if use_head_offsets
+                && let Some(rendered) =
+                    fit_outcome_to_wire_budget(handle, ctx, snapshot, &mut outcome)
+            {
+                unread_streams = rendered.gap_unread_streams;
+                overlap = rendered.overlap;
+                head_next_offsets = rendered.head_next_offsets;
+            } else {
+                shrink_non_head_outcome_to_wire_budget(&mut outcome, ctx, wire);
+            }
+        }
         if ctx.defer_screen_log() && !captured.is_empty() {
             deferred_log = Some(DeferredScreenLog::from_completed(
                 handle,
@@ -497,6 +496,17 @@ pub(crate) fn assemble_completed_result(
 
     if ctx.req.compact != Some(false) || ctx.fg_opts.defer_screen_log {
         outcome.preview_overlap = overlap.into_option();
+    }
+    // `previewOverlap` is attached after the initial fit and is part of both the text and
+    // structuredContent copies on the wire. Recheck once the final outcome shape is complete so
+    // the response wrapper does not need to clip a tail marker or continuation field.
+    if let Some(wire) = ctx.fg_opts.wire_budget
+        && !wire.fits(
+            &serde_json::to_value(&outcome).expect("ExecOutcome serializes"),
+            false,
+        )
+    {
+        shrink_non_head_outcome_to_wire_budget(&mut outcome, ctx, wire);
     }
     let clean_success = outcome.is_clean_success();
     CompletedAssembly {

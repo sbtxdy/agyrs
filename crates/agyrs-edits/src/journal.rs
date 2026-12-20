@@ -26,7 +26,12 @@ pub(crate) use actions::AutoMark;
 pub(crate) use actions::run_checkpoint_with_outside_cwd;
 #[cfg(test)]
 pub(in crate::journal) use actions::{Action, Request};
-pub use actions::{run_checkpoint, run_checkpoint_with_evidence, run_checkpoint_with_services};
+pub use actions::{
+    run_checkpoint, run_checkpoint_with_evidence_and_mutation,
+    run_checkpoint_with_services_and_mutation,
+};
+#[cfg(test)]
+pub(crate) use actions::{run_checkpoint_with_evidence, run_checkpoint_with_services};
 pub use evidence::{
     CheckpointEvidence, JournalEvent, JournalSource, ReadJournal, read_checkpoint_evidence,
 };
@@ -35,13 +40,12 @@ pub use external::{
     commit_external_after_snapshot, commit_external_batch, external_batch_transaction,
 };
 pub(crate) use recorded::{Recorded, verify_inline_rollback};
+#[cfg(test)]
+pub(crate) use registry::has_ephemeral_checkpoints;
 pub(crate) use registry::{CheckpointScope, bind_checkpoint, checked_session_id, resolve_scope};
 #[cfg(test)]
 pub(crate) use registry::{cleanup_test_workspace_checkpoints, has_active_checkpoints};
-pub use registry::{
-    close_checkpoint_session, has_ephemeral_checkpoints, register_workspace_session,
-    resolve_session_id,
-};
+pub use registry::{close_checkpoint_session, register_workspace_session, resolve_session_id};
 #[cfg(test)]
 pub(in crate::journal) use registry::{evict_scope_from_registry, with_session_in};
 pub use storage::sweep_orphan_tx_dirs;

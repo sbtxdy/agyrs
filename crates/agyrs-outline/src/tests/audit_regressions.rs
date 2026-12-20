@@ -245,7 +245,6 @@ public record UserDto(String id) {}
     let user_dto = java.iter().find(|s| s.name == "UserDto").expect("UserDto");
     assert_eq!((user_dto.start_line, user_dto.decl_line), (12, 13));
 
-    #[cfg(feature = "full")]
     {
         let cs_src = "\
 [ApiController]
@@ -1436,7 +1435,6 @@ def py_fn(x):
         assert_eq!(resolved, (start, end));
     }
 
-    #[cfg(feature = "full")]
     {
         let php_src = "<?php\nfunction php_fn() {\n  return 1;\n}\n";
         let php_syms = extract("funcs.php", php_src);
@@ -1453,7 +1451,6 @@ def py_fn(x):
         Ok((1, 3))
     );
 
-    #[cfg(feature = "full")]
     {
         // 4. Ruby singleton_class and singleton_method.
         let rb_src = "\

@@ -7,7 +7,7 @@ pub const DEFAULT_PATHEXT: &str = ".COM;.EXE;.BAT;.CMD";
 
 pub use agyrs_core::process::BASH_SETTINGS;
 
-pub const SETTING_DESCRIPTIONS: [(&str, &str); 14] = [
+pub const SETTING_DESCRIPTIONS: [(&str, &str); 13] = [
     (BASH_SETTINGS[0], "Bash path"),
     (BASH_SETTINGS[1], "Deprecated alias for AGYRS_BASH"),
     (
@@ -53,10 +53,6 @@ pub const SETTING_DESCRIPTIONS: [(&str, &str); 14] = [
     (
         "AGYRS_SHELL_PRESERVE_ENV",
         "comma-separated exceptions to the credential filter (AGYRS_SHELL_SCRUB_ENV=1)",
-    ),
-    (
-        "AGYRS_SHELL_DIRECT_SPAWN",
-        "0 or false disables direct .exe/.cmd/.bat fast path",
     ),
 ];
 
@@ -121,11 +117,6 @@ pub fn is_windowsapps_order_kept() -> bool {
 pub fn is_cwd_required() -> bool {
     static CACHE: OnceLock<bool> = OnceLock::new();
     cached(&CACHE, || read_bool_env("AGYRS_SHELL_REQUIRE_CWD", false))
-}
-
-pub fn is_direct_spawn_enabled() -> bool {
-    static CACHE: OnceLock<bool> = OnceLock::new();
-    cached(&CACHE, || read_bool_env("AGYRS_SHELL_DIRECT_SPAWN", true))
 }
 
 pub fn is_pathconv_enabled_from<'a, F>(get: F) -> bool
@@ -205,7 +196,7 @@ mod tests {
         assert_eq!(parse_bool_str("Off"), Some(false));
         assert_eq!(parse_bool_str(""), None);
         assert_eq!(parse_bool_str("banana"), None);
-        assert_eq!(SETTING_DESCRIPTIONS.len(), 14);
+        assert_eq!(SETTING_DESCRIPTIONS.len(), 13);
     }
 
     #[test]

@@ -17,9 +17,8 @@ To try static analysis only, run `$env:AGYRS_LSP_DISABLE = "1"` in a new PowerSh
 
 | Variable / 变量 | Effect and default | 用途与默认值 |
 | --- | --- | --- |
-| `AGYRS_HOT_RELOAD` | Codex off, Antigravity on. `1` starts a proxy to apply compatible upgrades when idle. `0` overrides `--hot-reload`. | Codex 默认关，Antigravity 默认开。开启后空闲时切换兼容版本。关闭后升级需重启。 |
 | `AGYRS_LSP_DISABLE` | `1` disables on-demand language servers and the Broker. Static reads remain available. Semantic edits need LSP. | 默认按需启动。设为 `1` 后仍可静态查询，无法做依赖语言服务的编辑，也会关闭 Broker。 |
-| `AGYRS_INDEX_DISK_CACHE` | Private full indexes use disk by default. `1` also allows scoped reuse, which can cost more to validate. `0` disables disk indexes including shared snapshots. | 默认缓存完整索引。`1` 让局部查询也可复用，校验开销可能更高。`0` 关闭磁盘索引，包括共享快照。 |
+| `AGYRS_INDEX_DISK_CACHE` | Private full indexes use disk by default. `0` disables disk indexes. | 默认缓存完整索引。设为 `0` 关闭磁盘索引。 |
 | `AGYRS_MAX_INLINE_BYTES` | UTF-8 limit, 1,024–65,536 bytes. Codex 16,384, Antigravity 10,200, generic 9,800. An explicit value overrides read expansion. | 内联字节上限，取值 1,024–65,536。三种宿主的默认值见左列。显式指定后不再自动扩大读取上限。 |
 | `AGYRS_OUTPUT_DEDUP` | In Codex adaptive mode, successful code results with metadata put the text in `structuredContent.text`. `0` also sends text in `content` when both fit. | Codex 自适应模式默认将带元数据的成功正文放在 `structuredContent.text`。`0` 允许预算充足时另附普通正文。 |
 | `AGYRS_READ_EXPAND` | Codex adaptive `read_slices` targets 24 KiB and can fit a complete result up to 32 KiB. `0` disables expansion. | Codex 自适应读取软上限为 24 KiB，完整结果可扩到 32 KiB。`0` 关闭扩展。 |
@@ -73,23 +72,24 @@ Configure these on the process that uses them. The managed Codex MCP template do
 | Shell | `AGYRS_SHELL_OUTPUT_ENCODING`, `AGYRS_SHELL_STRIP_ANSI` | Legacy decoding fallback defaults to system detection. ANSI escapes stripped by default. 旧编码默认自动判定，设后者为 `0` 可保留 ANSI 转义。 |
 | Shell | `AGYRS_SHELL_PRESERVE_ENV` | Comma-separated exceptions during scrubbing. `ANTIGRAVITY_*` always stays out. 用逗号分隔清洗例外，不能放行 Antigravity 宿主变量。 |
 | Shell | `AGYRS_SHELL_PATHCONV`, `AGYRS_SHELL_KEEP_WINDOWSAPPS_ORDER` | Enable MSYS path conversion or retain WindowsApps order. Both default off. `MSYS_NO_PATHCONV` can affect conversion when the first flag is unset. 默认关闭，可启用路径转换或保留 WindowsApps 顺序。 |
-| Shell | `AGYRS_SHELL_DIRECT_SPAWN` | `0` disables the direct-launch fast path for command strings. 默认启用，设为 `0` 排查直启兼容问题。 |
 | Hooks | `AGYRS_CODEX_PATCH_RECEIPT`, `AGYRS_STABLE_PREFIX_ONLY` | Set the first to `0` to hide single-root patch success receipts. The second flag limits startup snapshots to stable fields, by default for subagents. 前者默认显示单根补丁成功提示，后者控制是否省略启动快照中的动态信息。 |
 
 ## Experiments and migration / 实验与迁移
 
-Codex forwards these switches. All default to off. Use `1` to opt in. See [support boundaries](../specs/NON_GOALS.md).
-以下开关均可透传，默认关闭。按场景开启，移除设置后重启即可回退。
+Codex forwards the workspace broker switch. It defaults to off. Use `1` to opt in. See [support boundaries](../specs/NON_GOALS.md).
+Codex 透传工作区 Broker 开关，默认关闭。按场景开启，移除设置后重启即可回退。
 
 | Variable / 变量 | When to use / 场景与回退 |
 | --- | --- |
-| `AGYRS_NATIVE_WATCH` | For many local NTFS roots. Falls back to `notify` when unavailable. 适合同时监听多个本地 NTFS 工作区，不可用时回退到常规监听。 |
-| `AGYRS_INDEX_SHARED` | With disk caching, both hosts can reuse source snapshots in `%LOCALAPPDATA%\agyrs-shared\index-cache`. Publication can be slower and many small files can take more space. 磁盘缓存开启时，两端可复用当前用户的含源码快照。小文件多时快照可能更大，首次发布也可能更慢。关闭后恢复私有缓存。 |
 | `AGYRS_WORKSPACE_BROKER` | Enable on both resident hosts to share the index and matching language servers on demand. Keep IPC and LSP enabled with default IPC directories, no custom endpoint or token. Use the same real `cwd` on both hosts. 两端应使用相同的真实工作区路径。目录链接可能让语言服务各自启动。自定义端点、令牌、IPC 目录或关闭 IPC、LSP 都会禁用 Broker。 |
 
-- You can remove `AGYRS_NATIVE_SCAN` and `AGYRS_INDEX_USN`. Standard scanning and snapshot validation apply automatically. Existing `index-usn` cursors are left intact.
-  两个旧开关可以移除。统一使用常规扫描和文件校验，原生监听不受影响，已有 USN 游标原样保留。
+- The retired `AGYRS_NATIVE_SCAN`, `AGYRS_INDEX_USN`, `AGYRS_INDEX_SHARED` and `AGYRS_NATIVE_WATCH` switches are ignored and should be removed from host configurations. Standard scanning, `notify` directory watching and snapshot validation apply automatically. Existing `index-usn` cursors are left intact.
+  `AGYRS_NATIVE_SCAN`、`AGYRS_INDEX_USN`、`AGYRS_INDEX_SHARED` 和 `AGYRS_NATIVE_WATCH` 已退役，不应继续出现在宿主配置中。统一使用常规扫描、`notify` 目录监听、重扫恢复和文件校验，已有 USN 游标原样保留。
 - Use `AGYRS_BASH` in place of its deprecated alias `AGYRS_SHELL_BASH`. Retired `AGYRS_SHELL_RISKY` and `AGYRS_SHELL_REDACT_OUTPUT` have no effect.
   旧 Bash 别名请迁移到首选变量。已停用的两个开关不能放宽权限或隐藏输出。
+- `AGYRS_HOT_RELOAD` and the `--hot-reload` / `--hot-reload-worker` arguments are retired. Plugin synchronization removes them from preserved host configurations. A running MCP process keeps serving until it exits, and a newly started session loads the replacement binary.
+  `AGYRS_HOT_RELOAD` 以及 `--hot-reload` / `--hot-reload-worker` 参数已退役。插件同步会从保留的宿主配置中主动剥离它们。正在运行的 MCP 进程继续服务到自然退出，新会话加载替换后的二进制。
+- `job_write`, `job_start(interactive:true)`, `exec_batch` dependency fields (`after`, `after_any`, `finally`, `$OUT_*`, `$FILE_*`, `resume_id`) and composite text waits (`ready.text`, `abort_on_text`, `abort_on_error`) are retired. The strict schemas reject the parameter-level items, while calls to the retired `job_write` tool return a migration hint.
+  `job_write`、`job_start(interactive:true)`、`exec_batch` 依赖字段（`after`、`after_any`、`finally`、`$OUT_*`、`$FILE_*`、`resume_id`）以及复合文本等待（`ready.text`、`abort_on_text`、`abort_on_error`）已退役。严格 Schema 会拒收参数级退役项，调用已退役的 `job_write` 工具会返回迁移提示。
 - Leave `AGYRS_IPC_ENDPOINT`, `AGYRS_IPC_TOKEN`, `AGYRS_SHELL_COMMAND_SCRIPT` and `AGYRS_SHELL_COMMAND_SOURCE` to the runtime.
   端点、令牌和命令传递变量由运行时管理，请勿写入共享配置或日志。

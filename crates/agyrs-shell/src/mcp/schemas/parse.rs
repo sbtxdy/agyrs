@@ -3,7 +3,7 @@
 use crate::exec::{ExecOptions, Runtime};
 use crate::jobs::{
     JobListRequest, JobListStatus, ReadJobRequest, ReadOptions, ReadySpec, StopJobRequest,
-    StopJobsRequest, StreamSelection, WriteJobRequest,
+    StopJobsRequest, StreamSelection,
 };
 use crate::output::StreamEncoding;
 use crate::session::{BatchRequest, ExecuteRequest, JobStartReady, OneShotExecInput};
@@ -47,20 +47,7 @@ struct JobStartOptionsInput {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JobStartReadyInput {
-    text: Option<String>,
     port: Option<u16>,
-    abort_on_text: Option<Vec<String>>,
-    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
-    abort_on_error: bool,
-    line_end: Option<bool>,
-    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
-    regex: bool,
-    stream: Option<StreamSelection>,
-    #[serde(
-        default = "crate::shared::default_true",
-        deserialize_with = "crate::shared::deserialize_null_default_true"
-    )]
-    case_sensitive: bool,
     wait_ms: Option<u64>,
 }
 
@@ -72,8 +59,6 @@ struct JobStartArgs {
     shell: Runtime,
     cwd: Option<String>,
     stdin: Option<String>,
-    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
-    interactive: bool,
     timeout_ms: Option<u64>,
     #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
     login: bool,
@@ -161,16 +146,7 @@ pub fn parse_job_start_args(args: Value) -> Result<ExecuteRequest, String> {
         None => ExecOptions::default(),
     };
     let ready = parsed.ready.map(|r| JobStartReady {
-        spec: ReadySpec {
-            text: r.text,
-            regex: r.regex,
-            case_sensitive: r.case_sensitive,
-            line_end: r.line_end,
-            port: r.port,
-            stream: r.stream,
-            abort_on_text: r.abort_on_text,
-            abort_on_error: r.abort_on_error,
-        },
+        spec: ReadySpec { port: r.port },
         wait_ms: r.wait_ms,
     });
     let req = ExecuteRequest {
@@ -179,7 +155,6 @@ pub fn parse_job_start_args(args: Value) -> Result<ExecuteRequest, String> {
         shell: parsed.shell,
         cwd: parsed.cwd,
         stdin: parsed.stdin,
-        interactive: parsed.interactive,
         login: parsed.login,
         timeout_ms: parsed.timeout_ms,
         foreground_wait_ms: None,
@@ -190,12 +165,6 @@ pub fn parse_job_start_args(args: Value) -> Result<ExecuteRequest, String> {
         compact: None,
         one_shot: false,
     };
-    Ok(req)
-}
-
-pub(crate) fn parse_job_write_args(args: Value) -> Result<WriteJobRequest, String> {
-    let req: WriteJobRequest = parse_strict(args)?;
-    req.validate()?;
     Ok(req)
 }
 
@@ -213,7 +182,6 @@ pub(crate) fn parse_batch_page_args(mut args: Value) -> Result<String, String> {
     if let Some(map) = args.as_object_mut() {
         map.retain(|key, value| match key.as_str() {
             "commands"
-            | "resume_id"
             | "concurrency"
             | "foreground_wait_ms"
             | "fail_fast"

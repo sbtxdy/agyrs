@@ -16,7 +16,6 @@ use crate::exec::{
 use crate::jobs::JobMode;
 use crate::output::{CheckRequest, PendingCheck};
 use crate::session::admission::{AdmittedLaunch, spawn_session_audit};
-use crate::session::batch_dag::DagCapture;
 use crate::session::foreground_queue::AcquiredForegroundSlot;
 use crate::session::foreground_result::{HandoffStatus, assemble_handoff_result};
 use crate::session::outcomes::ExecOutcome;
@@ -27,6 +26,7 @@ use crate::session::service::{
 };
 use crate::session::validate::ExecuteRequest;
 use crate::shared::limits::{EXIT_DRAIN_HARD_CAP_MS, FOREGROUND_MS, KILL_GRACE_MS};
+use crate::shared::present::ShellWireBudget;
 use crate::shared::tools::ReachableExits;
 use parking_lot::{Mutex, MutexGuard};
 use regex::Regex;
@@ -201,11 +201,11 @@ pub(super) struct ForegroundRunOpts {
     pub(super) batch_deadline: Option<Instant>,
     pub(super) omit_passing_output: bool,
     pub(super) compact_screen_budget: Option<usize>,
+    pub(super) wire_budget: Option<ShellWireBudget>,
     pub(super) defer_screen_log: bool,
     pub(super) one_shot: bool,
     pub(super) reachable_exits: ReachableExits,
     pub(super) extra_env: Vec<(String, String)>,
-    pub(super) capture_dag_stdout: Option<DagCapture>,
     pub(super) abort: Option<CancellationToken>,
 }
 
@@ -290,7 +290,6 @@ impl ExecutionService {
                     payload: rejection,
                     clean_success: false,
                     deferred_log: None,
-                    dag_stdout: None,
                 };
             }
         };
@@ -339,7 +338,6 @@ impl ExecutionService {
                     payload: rejection,
                     clean_success: false,
                     deferred_log: None,
-                    dag_stdout: None,
                 };
             }
         };
@@ -582,7 +580,6 @@ impl ExecutionService {
                 payload: self.record_post_admit_failure(admitted, req, out, "session-closed"),
                 clean_success: false,
                 deferred_log: None,
-                dag_stdout: None,
             };
         }
 
@@ -630,7 +627,6 @@ impl ExecutionService {
             payload,
             clean_success: false,
             deferred_log: None,
-            dag_stdout: None,
         }
     }
 }

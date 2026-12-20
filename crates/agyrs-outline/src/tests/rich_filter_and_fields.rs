@@ -482,7 +482,6 @@ namespace Outer {
         &ws.dir,
         cfg,
     ));
-    #[cfg(feature = "full")]
     {
         assert!(!cs_outline.is_error, "{}", cs_outline.text);
         assert!(cs_outline.text.contains("[namespace] Outer"));
@@ -490,13 +489,6 @@ namespace Outer {
         assert!(cs_outline.text.contains("[method] Run"));
         assert!(!cs_outline.text.contains("Other"));
     }
-    #[cfg(not(feature = "full"))]
-    assert!(
-        cs_outline.is_error && cs_outline.text.contains("c-sharp"),
-        "{}",
-        cs_outline.text
-    );
-
     // U4-3 dedup: impl Parser without extra generics/fields must not repeat `impl Parser` line
     let parser_sigs = block_on(run_quick_outline(
         json!({ "paths": ["parser.rs"], "signatures": true }),

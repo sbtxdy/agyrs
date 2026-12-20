@@ -46,7 +46,7 @@ Preview via local LSP with `dry_run:true`. Replay with `plan_id` for strict CAS 
 
 ## `checkpoint` — Session rollback
 
-- Mark before coordinated undo or attribution. `PLUGIN_DATA` journals survive `--hot-reload` per workspace and session.
+- Mark before coordinated undo or attribution. `PLUGIN_DATA` journals survive process restarts per workspace and session.
 <!-- agyrs:host=antigravity -->
 - Hooks add `edit_file` / `write_file` to the session journal.
 <!-- agyrs:end -->
@@ -90,18 +90,16 @@ Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. Use `current_i
 - For local `.exe`, `.cmd`, `.bat` use `program` (absolute or `PATH`) and literal `args` (`[]` for none). Omit `shell` and `login`. Interpreters and wrappers are blocked by name and target. WinGet links retain `argv[0]`.
 - Missing program → `PROGRAM_NOT_FOUND`. Batch args with `"` or newlines → `SPAWN_FAILED`, no fallback. Check exit, output and `locked_by` on lock errors.
 
-## `exec_batch` — Dependencies and parallelism
+## `exec_batch` — Independent parallel commands
 
 <!-- agyrs:host=codex -->
 Search for `agyrs exec_batch`.
 <!-- agyrs:end -->
-- Batch 1-16 checks. Prioritize previews with `commands[].reserve_output_bytes`. Check `reserve_shortfall_bytes` and `warnings`.
+- Batch 1-16 commands with a concurrency limit. Use `fail_fast` when later work should stop after the first failure.
 - For literal argv use `{"program":"node","args":["--version"]}`. Set `shell`/`login` only on scripts in mixed batches. Matching `mutex` tags serialize (case-insensitive).
-- After handoffs exit, `resume_id` runs unstarted nodes only. Check `verify_summary` and `log_id`.
+- Each command has an independent result and retained log. Check `verify_summary` and `log_id`.
 - Page with `result_cursor` alone. No commands run.
-- `$OUT_<id>` is trimmed text (16 KiB each, 24 KiB total). `$FILE_<id>` above 4 KiB or on overflow. Set producer `raw_file:true` for exact file bytes. In `pwsh` use `$env:OUT_<id>` / `$env:FILE_<id>`.
-- `after` requires success, `after_any` exit. `inputs:["id"]` needs complete stdout even on failure. Omit to infer direct references only from those dependencies. `inputs:[]` skips transfer.
-- `finally:true` forbids `after` and survives `fail_fast`. Cancellation, handoff, deadlines or missing inputs can block cleanup.
+- Retired dependency fields, cross-command output variables and `resume_id` are rejected by the strict schema.
 
 ## `log_read` — Log paging
 
@@ -110,10 +108,6 @@ Use `failure_context:true` with one ID for errors, drift and rerun hints. Set `o
 ## `job_start` — Background commands
 
 Keep `job_id` on this connection.
-
-## `job_write` — Interactive stdin
-
-After `interactive:true`, send `job_id` and `stdin` including newlines. End with `close_stdin:true`. Check `bytes_written` on timeout or cancellation. Never replay partial input.
 
 ## `job_wait` — Continue a handoff
 

@@ -344,7 +344,7 @@ test('stateless MCP 2026 negotiates host from the first tools/list and keeps it 
   t.after(() => rmSync(state, { recursive: true, force: true, maxRetries: 8, retryDelay: 100 }))
   for (const [profile, limit] of [[null, 16384], ['adaptive', 32768]]) {
     const env = buildIsolatedEnv(state, {
-      AGYRS_SESSION_IPC: '0', AGYRS_HOT_RELOAD: '0', AGYRS_OUTPUT_PROFILE: profile,
+      AGYRS_SESSION_IPC: '0', AGYRS_OUTPUT_PROFILE: profile,
     })
     const child = spawnSync(executable, ['mcp', '--tools', 'read_slices'], {
       cwd: root, windowsHide: true, env, input: frames.join('\n') + '\n', encoding: 'utf8', timeout: 15000,
@@ -363,8 +363,8 @@ test('escaped MCP results preserve complete spill paths and continuation notes',
   ).join('')
   writeFileSync(join(dir, 'dense.rs'), source)
   for (const [name, args, note] of [
-    ['read_slices', { slices: [{ path: 'dense.rs' }] }, /\[resume slice:/],
-    ['read_slices', { slices: [{ path: 'dense.rs' }], max_chars: 1500 }, /\[resume slice:/],
+    ['read_slices', { slices: [{ path: 'dense.rs' }] }, /\[resume (?:slice|request):/],
+    ['read_slices', { slices: [{ path: 'dense.rs' }], max_chars: 1500 }, /\[resume (?:slice|request):/],
     ['batch_search', { queries: [{ type: 'text', pattern: 'spill_item_', max_results: 200 }] }, /\[truncated:/],
     ['quick_outline', { paths: ['dense.rs'], signatures: true, max_chars: 9800 }, /omitted|more|truncated/],
   ]) {
@@ -429,7 +429,7 @@ test('prefix budget counts rendered headers and instructions but excludes on-dem
   for (const [name, count, rule] of [
     ['antigravity', 15, 'plugin/rules/AGENTS.windows.md'],
     ['antigravity-code', 11, 'plugin/rules/AGENTS.windows-code.md'],
-    ['codex', 20, null],
+    ['codex', 19, null],
   ]) {
     const { mcp, skills, sessionStart, turn0Summary } = report.profiles[name]
     assert.equal(mcp.toolCount, count)
@@ -544,7 +544,7 @@ test('host profile scopes skill guides across CLI export, prompts and resources'
 
 test('restricted shell guides advertise exactly the selected job and inspection tools', options, async t => {
   const inspect = ['log_read', 'job_wait', 'job_list']
-  for (const enabled of [['job_list'], ['log_read', 'job_wait'], inspect, ['job_kill'], ['job_write']]) {
+  for (const enabled of [['job_list'], ['log_read', 'job_wait'], inspect, ['job_kill']]) {
     const readOnly = enabled.every(tool => inspect.includes(tool))
     const args = readOnly ? ['--read-only'] : []
     const selection = [...args, '--tools', enabled.join(',')]
@@ -570,12 +570,20 @@ test('restricted shell guides advertise exactly the selected job and inspection 
       assert.doesNotMatch(client.instructions, /read-only inspection mode/)
       assert.doesNotMatch(body, /read-only mode/)
     }
-    for (const tool of [...inspect, 'job_kill', 'job_write']) {
+    for (const tool of [...inspect, 'job_kill']) {
       for (const field of [client.instructions, promptEntry.description, prompt.description, metadata.description, body]) {
         assert.equal(field.includes(tool), enabled.includes(tool), `${enabled}: ${tool} in ${field}`)
       }
     }
   }
+})
+
+test('retired job_write returns a migration hint', options, async t => {
+  const { client } = await connect(t)
+  const retired = await call(client, 'job_write', { job_id: 'unused', stdin: 'x' })
+  assert.equal(retired.isError, true)
+  assert.match(text(retired), /retired/i)
+  assert.match(text(retired), /job_start|exec/)
 })
 
 test('default profile exposes 15 model tools, 5 eager, and 2 guides; --profile code --read-only drops edit-shell guide', options, async t => {

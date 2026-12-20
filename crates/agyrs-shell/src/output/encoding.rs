@@ -3,6 +3,7 @@
 
 use super::sanitize::detect_binary_fragment;
 use crate::shared::settings::configured_output_encoding;
+pub(crate) use agyrs_core::encoding::has_utf8_bom as starts_with_utf8_bom;
 use agyrs_core::encoding::{Utf16BomKind, binary_magic_prefixes, detect_utf16_bom};
 use encoding_rs::{Encoding, GB18030, UTF_8, UTF_16BE, UTF_16LE};
 use serde::{Deserialize, Serialize};
@@ -261,10 +262,6 @@ pub(super) fn auto_line_fallback(
     } else {
         fallback
     }
-}
-
-pub fn starts_with_utf8_bom(bytes: &[u8]) -> bool {
-    bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF
 }
 
 /// Exclude a partial final code unit or high surrogate from a live UTF-16 window.

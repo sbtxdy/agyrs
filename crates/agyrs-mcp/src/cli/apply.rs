@@ -493,67 +493,51 @@ async fn prepare_apply_cli(
 }
 
 fn collect_mutated_path_groups(
-    edit_targets: &[(String, Option<String>)],
-    applied: Option<&[Value]>,
+    mutation: &agyrs_edits::MutationSet,
     base_cwd: &std::path::Path,
-    writable_dirs: &[PathBuf],
 ) -> Vec<(PathBuf, Vec<PathBuf>)> {
-    use agyrs_core::paths::{
-        canonicalize_best_effort, normalize_lexical, rel_posix_under, resolve_path,
-        strip_windows_verbatim,
-    };
+    use agyrs_core::paths::canonicalize_best_effort;
 
-    let norm_base = normalize_lexical(&strip_windows_verbatim(base_cwd.to_path_buf()));
-    let canon_base = canonicalize_best_effort(&norm_base);
-    let resolved_writable: Vec<(PathBuf, PathBuf)> = writable_dirs
-        .iter()
-        .map(|dir| {
-            let lex = resolve_path(&dir.to_string_lossy(), &norm_base);
-            let canon = canonicalize_best_effort(&lex);
-            (lex, canon)
-        })
-        .collect();
+    // MutationSet is the transaction's authoritative disk fact. Include the
+    // conservative dirty set so cancellation or incomplete rollback still
+    // invalidates every path that may have reached disk.
+    let mut paths = mutation.changed_paths.clone();
+    paths.extend(mutation.possible_dirty_paths.iter().cloned());
+    for (from, to) in &mutation.renamed_paths {
+        paths.push(from.clone());
+        paths.push(to.clone());
+    }
+    paths.sort();
+    paths.dedup();
+    if paths.is_empty() {
+        return Vec::new();
+    }
+
+    let mut roots = mutation.affected_roots.clone();
+    if roots.is_empty() {
+        roots.push(base_cwd.to_path_buf());
+    }
+    roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
 
     let mut groups: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
-    let mut push_to_group = |root: PathBuf, path: PathBuf| {
-        if let Some((_, list)) = groups.iter_mut().find(|(r, _)| *r == root) {
-            if !list.contains(&path) {
-                list.push(path);
-            }
+    for path in paths {
+        let canon_path = canonicalize_best_effort(&path);
+        let root = roots
+            .iter()
+            .find(|root| {
+                path.starts_with(root) || canon_path.starts_with(canonicalize_best_effort(root))
+            })
+            .cloned()
+            .unwrap_or_else(|| base_cwd.to_path_buf());
+        if let Some((_, group_paths)) = groups
+            .iter_mut()
+            .find(|(group_root, _)| *group_root == root)
+        {
+            group_paths.push(path);
         } else {
             groups.push((root, vec![path]));
         }
-    };
-
-    let raw_iter = edit_targets
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| applied.is_none_or(|indices| indices.iter().any(|i| i == index)))
-        .flat_map(|(_, (path, rename_to))| {
-            std::iter::once(path.as_str()).chain(rename_to.as_deref())
-        });
-
-    for raw in raw_iter {
-        let resolved = resolve_path(raw, &norm_base);
-        if rel_posix_under(&norm_base, &resolved).is_some()
-            || rel_posix_under(&canon_base, &canonicalize_best_effort(&resolved)).is_some()
-        {
-            push_to_group(base_cwd.to_path_buf(), resolved);
-            continue;
-        }
-        let canon_resolved = canonicalize_best_effort(&resolved);
-        if let Some((w_lex, _)) = resolved_writable.iter().find(|(w_lex, w_canon)| {
-            rel_posix_under(w_lex, &resolved).is_some()
-                || rel_posix_under(w_canon, &canon_resolved).is_some()
-        }) {
-            push_to_group(w_lex.clone(), resolved);
-            continue;
-        }
-        if let Some(parent) = resolved.parent().filter(|p| p.is_absolute()) {
-            push_to_group(parent.to_path_buf(), resolved);
-        }
     }
-
     groups
 }
 
@@ -591,9 +575,6 @@ async fn run_apply_cli_with_services_and_ipc_dir(
         PrepareApplyOutcome::Ready(p) => *p,
     };
 
-    let env_writable_raw = respect_env_dir_policy
-        .then(|| std::env::var_os(agyrs_edits::ENV_WRITABLE_DIRS))
-        .flatten();
     let has_env_dir_policy = respect_env_dir_policy && super::options::has_env_write_dir_policy();
     let bypassed_ipc_for_dir_policy = should_bypass_ipc_for_dir_policy(
         !prepared.read_only_dirs.is_empty(),
@@ -615,19 +596,8 @@ async fn run_apply_cli_with_services_and_ipc_dir(
     }
 
     let dry_run = prepared.request.dry_run;
-    let edit_targets: Vec<(String, Option<String>)> = if !prepared.no_ipc && !dry_run {
-        prepared
-            .request
-            .edits
-            .iter()
-            .map(|edit| (edit.path.clone(), edit.rename_to.clone()))
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let out = services
-        .apply_request(
+    let (out, mutation) = services
+        .apply_request_with_mutation(
             prepared.request,
             &prepared.base_cwd,
             prepared.runtime_cfg,
@@ -636,27 +606,11 @@ async fn run_apply_cli_with_services_and_ipc_dir(
             entered_at,
         )
         .await;
-    let effects = out
-        .structured_content
-        .as_ref()
-        .and_then(|v| v["effects"].as_str());
-    let may_have_mutated_disk = !dry_run && effects != Some("none");
-    if may_have_mutated_disk && !edit_targets.is_empty() {
-        let applied = out
-            .structured_content
-            .as_ref()
-            .and_then(|v| v["applied_edit_indices"].as_array());
-        let mut notify_writable_dirs = prepared.writable_dirs.clone();
-        if let Some(raw) = env_writable_raw.as_deref() {
-            notify_writable_dirs
-                .extend(std::env::split_paths(raw).filter(|p| !p.as_os_str().is_empty()));
-        }
-        let mutated_groups = collect_mutated_path_groups(
-            &edit_targets,
-            applied.map(Vec::as_slice),
-            &prepared.base_cwd,
-            &notify_writable_dirs,
-        );
+    // `--no-ipc` still leaves the local workspace transaction authoritative, but it must not
+    // emit cross-host invalidation frames.  Keep external notification behind the same switch
+    // used for IPC forwarding so local-only applies remain isolated.
+    if !dry_run && !prepared.no_ipc {
+        let mutated_groups = collect_mutated_path_groups(&mutation, &prepared.base_cwd);
         for (target_cwd, paths) in mutated_groups {
             if let Some(dir) = ipc_runtime_dir {
                 crate::ipc::client::notify_external_writes_in_dir(&target_cwd, &paths, Some(dir))
@@ -710,6 +664,37 @@ mod tests {
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn mutation_groups_consume_typed_paths_and_conservative_dirty_set() {
+        let base =
+            std::env::temp_dir().join(format!("agyrs-mutation-groups-{}", std::process::id()));
+        let sibling = base.join("sibling");
+        let mut mutation = agyrs_edits::MutationSet {
+            changed_paths: vec![base.join("src/a.rs")],
+            renamed_paths: vec![(base.join("old.rs"), base.join("new.rs"))],
+            possible_dirty_paths: vec![sibling.join("maybe.rs")],
+            affected_roots: vec![base.clone(), sibling.clone()],
+            ..Default::default()
+        };
+        let groups = collect_mutated_path_groups(&mutation, &base);
+        assert_eq!(groups.len(), 2, "paths must be grouped by affected root");
+        let base_group = groups
+            .iter()
+            .find(|(root, _)| root == &base)
+            .expect("base group");
+        assert!(base_group.1.contains(&base.join("src/a.rs")));
+        assert!(base_group.1.contains(&base.join("old.rs")));
+        assert!(base_group.1.contains(&base.join("new.rs")));
+        let sibling_group = groups
+            .iter()
+            .find(|(root, _)| root == &sibling)
+            .expect("sibling group");
+        assert_eq!(sibling_group.1, &[sibling.join("maybe.rs")]);
+        mutation.changed_paths.clear();
+        mutation.renamed_paths.clear();
+        assert!(!collect_mutated_path_groups(&mutation, &base).is_empty());
     }
 
     #[tokio::test]

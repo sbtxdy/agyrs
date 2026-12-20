@@ -20,17 +20,20 @@ pub(crate) struct CheckpointScope {
 struct SessionEntry {
     session: Mutex<Session>,
     pending: super::PendingVerifications,
+    #[cfg(test)]
     persistent: bool,
     has_active: AtomicBool,
 }
 
 impl SessionEntry {
     fn new(session: Session) -> Self {
+        #[cfg(test)]
         let persistent = session.persistent;
         let has_active = AtomicBool::new(session.has_active_entries());
         Self {
             pending: Arc::clone(&session.pending),
             session: Mutex::new(session),
+            #[cfg(test)]
             persistent,
             has_active,
         }
@@ -278,6 +281,7 @@ pub(crate) fn has_active_checkpoints() -> bool {
 }
 
 /// Returns true only when an ephemeral (`!persistent`) session holds active checkpoints.
+#[cfg(test)]
 pub fn has_ephemeral_checkpoints() -> bool {
     SESSIONS
         .lock()

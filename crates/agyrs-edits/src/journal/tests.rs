@@ -1990,22 +1990,24 @@ async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
     );
     let mut clipped = cfg();
     clipped.inline_max_bytes = 64;
-    let out = run_checkpoint(
+    let (out, mutation) = run_checkpoint_with_services_and_mutation(
         json!({"action": "rollback", "target": "base"}),
         &e2e,
         clipped,
+        &[],
+        None,
     )
     .await;
     assert!(!out.is_error, "{}", out.text);
     assert!(out.text.len() <= 64);
-    let paths = out.structured_content.expect("rollback notification");
-    let paths = paths["changed_paths"].as_array().unwrap();
     for name in ["a.txt", "c.txt", "CaseName.txt", "casename.txt"] {
         assert!(
-            paths.iter().any(|p| p
-                .as_str()
-                .is_some_and(|s| Path::new(s).file_name() == Some(name.as_ref()))),
-            "missing {name} from rollback notification {paths:?}"
+            mutation
+                .changed_paths
+                .iter()
+                .any(|path| path.file_name() == Some(name.as_ref())),
+            "missing {name} from rollback mutation {:?}",
+            mutation.changed_paths
         );
     }
     assert_eq!(

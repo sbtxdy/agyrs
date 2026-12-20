@@ -9,18 +9,14 @@ pub const SHELL_BOOL_ENV_VARS: &[&str] = &[
     "AGYRS_SHELL_STRIP_ANSI",
     "AGYRS_SHELL_PATHCONV",
     "AGYRS_SHELL_KEEP_WINDOWSAPPS_ORDER",
-    "AGYRS_SHELL_DIRECT_SPAWN",
 ];
 
 /// App / code-engine boolean environment switches validated at startup.
 pub const APP_BOOL_ENV_VARS: &[&str] = &[
-    "AGYRS_HOT_RELOAD",
     "AGYRS_SESSION_IPC",
     "AGYRS_NO_IPC",
     "AGYRS_ALLOW_OUTSIDE_CWD",
     "AGYRS_INDEX_DISK_CACHE",
-    "AGYRS_INDEX_SHARED",
-    "AGYRS_NATIVE_WATCH",
     "AGYRS_CODEX_PATCH_RECEIPT",
     "AGYRS_LSP_DISABLE",
     "AGYRS_WORKSPACE_BROKER",

@@ -129,8 +129,9 @@ pub(super) struct DepGraphOpts {
     pub(super) detect_cycles: bool,
     pub(super) include_external: bool,
     pub(super) exclude_tests: bool,
-    pub(super) max_chars: usize,
-    pub(super) max_bytes: usize,
+    /// Rendering limits. Pure graph queries leave these unset because they do not render.
+    pub(super) max_chars: Option<usize>,
+    pub(super) max_bytes: Option<usize>,
     pub(super) deadline: Instant,
 }
 
@@ -467,15 +468,24 @@ pub(super) enum FocusResolveOutcome {
     Fallback,
 }
 
-fn empty_focus_output(opts: &DepGraphOpts, scan_truncated: bool) -> ToolOutput {
+pub(super) fn empty_focus_report(opts: &DepGraphOpts, scan_truncated: bool) -> Report {
     let mut text = "No supported source files found under the provided path(s).".to_owned();
     let mut coverage = Coverage::default();
     if scan_truncated {
         text.push_str(" [scan capped]");
         coverage.scan_gap("scan_limit");
     }
-    let budget = DualBudget::new(opts.max_chars, opts.max_bytes);
-    Report::bounded(text, budget, coverage).into_output()
+    match (opts.max_chars, opts.max_bytes) {
+        (Some(max_chars), Some(max_bytes)) => {
+            Report::bounded(text, DualBudget::new(max_chars, max_bytes), coverage)
+        }
+        (None, None) => Report { text, coverage },
+        _ => Report::complete(text),
+    }
+}
+
+fn empty_focus_output(opts: &DepGraphOpts, scan_truncated: bool) -> ToolOutput {
+    empty_focus_report(opts, scan_truncated).into_output()
 }
 
 pub(super) fn resolve_focus_paths<C>(
@@ -623,11 +633,12 @@ pub(crate) fn reverse_dependents(
         detect_cycles: false,
         include_external: false,
         exclude_tests: false,
-        max_chars: 0,
-        max_bytes: 0,
+        // Reverse queries consume the structured graph result and never render a report.
+        max_chars: None,
+        max_bytes: None,
         deadline,
     };
-    if synced
+    let cached = synced
         .filter(|(_, repo)| repo.root() == opts.root)
         .and_then(|(engine, repo)| {
             cache::execute_on_synced_repo(
@@ -635,14 +646,12 @@ pub(crate) fn reverse_dependents(
                 analyzer,
                 engine,
                 repo,
-                cache::CachedGraphSink::Reverse {
-                    reached: &mut reached,
-                    direct_tests,
-                },
+                cache::CachedGraphQuery::Reverse { direct_tests },
             )
-        })
-        .is_none()
-    {
+        });
+    if let Some(cache::CachedGraphResult::Reverse(result)) = cached {
+        reached = result;
+    } else {
         reached.verified.clear();
         execute_disk_graph(opts, analyzer, Some(&mut reached));
     }
@@ -666,21 +675,18 @@ pub(crate) fn load_full_dep_graph(
         detect_cycles: false,
         include_external: false,
         exclude_tests: false,
-        max_chars: 0,
-        max_bytes: 0,
+        // Snapshot consumers read graph data directly and do not pass through a renderer.
+        max_chars: None,
+        max_bytes: None,
         deadline,
     };
     if let Some(engine) = engine {
-        let mut slot = None;
-        if cache::execute_cached(
+        if let Some(cache::CachedGraphResult::FullSnapshot(snap)) = cache::execute_cached(
             &opts,
             analyzer,
             engine,
-            cache::CachedGraphSink::FullSnapshot(&mut slot),
-        )
-        .is_some()
-            && let Some(snap) = slot
-        {
+            cache::CachedGraphQuery::FullSnapshot,
+        ) {
             return snap;
         }
     }
@@ -887,7 +893,8 @@ fn execute_disk_graph(
         reached.distances =
             graph::reverse_distances(&focus_files, &built.reverse_edges, opts.depth);
         reached.scan_truncated = scan_truncated || focus_truncated;
-        return ToolOutput::ok("");
+        // The caller consumes `reached`; this output is ignored on the structured path.
+        return ToolOutput::ok("dep_graph reverse query complete");
     }
     render_dep_graph(
         &opts,
@@ -941,8 +948,8 @@ pub async fn run_dep_graph_request(
         detect_cycles: request.detect_cycles,
         include_external: request.include_external,
         exclude_tests: request.exclude_tests,
-        max_chars: budget.chars,
-        max_bytes: budget.bytes,
+        max_chars: Some(budget.chars),
+        max_bytes: Some(budget.bytes),
         deadline,
     };
 
@@ -1091,8 +1098,8 @@ mod tests {
                     detect_cycles: false,
                     include_external: false,
                     exclude_tests: false,
-                    max_chars: 16_000,
-                    max_bytes: 16_000,
+                    max_chars: Some(16_000),
+                    max_bytes: Some(16_000),
                     deadline: Instant::now() + Duration::from_secs(10),
                 };
                 let out = execute_dep_graph_sync(opts, Arc::clone(&analyzer));
@@ -1132,8 +1139,8 @@ mod tests {
                 detect_cycles: false,
                 include_external: false,
                 exclude_tests: false,
-                max_chars: 16_000,
-                max_bytes: 16_000,
+                max_chars: Some(16_000),
+                max_bytes: Some(16_000),
                 deadline: Instant::now() + Duration::from_secs(10),
             };
             let out = execute_dep_graph_sync(opts, Arc::clone(&analyzer));

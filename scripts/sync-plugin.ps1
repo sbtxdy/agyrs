@@ -2,13 +2,12 @@
 .SYNOPSIS
     Build once, install and verify Antigravity and Codex by default.
 .DESCRIPTION
-    Hot-swap bin/agyrs.exe, render mcp_config.json and hooks.json, and sync skills and routing rules.
+    Atomically replace bin/agyrs.exe, render mcp_config.json and hooks.json, and sync skills and routing rules.
     -HostTarget selects a single host. -InstallCodex:$false limits Codex to the marketplace.
     -SkipShell selects Antigravity code-only. -Verify checks existing installs without writing.
     -ReadPreviewLines N opts Antigravity read_file into previews. Use 0 to disable.
     This option selects Antigravity unless -HostTarget All is explicit. Custom hooks stay untouched.
     -BinaryPath selects an existing engine. With -Verify its SHA-256 must match the selected installation.
-    -NoReload skips signaling active supervisors on both hosts. Codex requires opt-in at startup.
     -ToolLoading lazy removes per-tool eager settings; -ToolLoading eager enables preloading.
 #>
 [CmdletBinding()]
@@ -28,7 +27,6 @@ param(
     [switch]$SkipRules,
     [switch]$ForceTemplates,
     [switch]$ForceRules,
-    [switch]$NoReload,
     [switch]$DryRun,
     [switch]$Verify,
     [ValidateSet("Antigravity", "Codex", "All")]
@@ -180,6 +178,18 @@ function Get-BytesSha256Hex {
 }
 
 $OutputEnvKeys = @('AGYRS_OUTPUT_PROFILE', 'AGYRS_OUTPUT_DEDUP', 'AGYRS_READ_EXPAND', 'AGYRS_MAX_INLINE_BYTES')
+# These names belonged to retired feature branches.  Keep them in one migration
+# list so an upgrade cannot carry stale switches forward from an older config.
+$RetiredEnvKeys = @(
+    'AGYRS_HOT_RELOAD',
+    'AGYRS_INDEX_SHARED',
+    'AGYRS_NATIVE_WATCH',
+    'AGYRS_INDEX_USN',
+    'AGYRS_NATIVE_SCAN',
+    'AGYRS_SHELL_DIRECT_SPAWN',
+    'AGYRS_SHELL_RISKY',
+    'AGYRS_SHELL_REDACT_OUTPUT'
+)
 
 function Invoke-PluginEngine {
     param([string]$Image, [string[]]$Arguments, [string]$HostProfile, $ServerEnv, [string]$StdinText)
@@ -289,58 +299,6 @@ function Read-ToolManifest {
         }
     }
     return $catalog
-}
-
-function Invoke-PluginReload {
-    param([string]$Image, $ServerEnv, [string]$ExpectedSha, [switch]$StatusOnly, [string]$CodexVersion)
-    $hostName = if ($CodexVersion) { 'Codex' } else { 'Antigravity' }
-    if ($NoReload) {
-        Write-Host "$hostName active sessions: unknown (skipped with -NoReload)."
-        return
-    }
-    $reloadArgs = if ($CodexVersion) {
-        @('reload', '--codex-version', $CodexVersion, '--json')
-    } else {
-        @('reload', '--plugin-dir', $PluginDir, '--json')
-    }
-    if ($StatusOnly) {
-        $reloadArgs += '--status'
-    } else {
-        if (-not $ExpectedSha) { throw 'Expected the installed binary SHA-256 for reload.' }
-        $reloadArgs += @('--expected-sha256', $ExpectedSha)
-    }
-    try {
-        $reply = Invoke-PluginEngine $Image $reloadArgs $hostName.ToLowerInvariant() $ServerEnv
-        $report = $reply.Stdout | ConvertFrom-Json
-        $results = $report.results
-        if ($results -isnot [array] -or $report.matched -ne $results.Count) {
-            throw 'Invalid supervisor result count.'
-        }
-        $confirmed = @($results | Where-Object { (Get-ConfigField $_ ok) -is [bool] -and $_.ok })
-        $failed = $results.Count - $confirmed.Count
-        $active = if ($failed) { "at least $($confirmed.Count)" } else { $confirmed.Count }
-        Write-Host "$hostName active sessions: $active (matched $($results.Count) hot-reload supervisors)."
-        if ($StatusOnly) {
-            $pending = @($confirmed | Where-Object { (Get-ConfigField $_ reload_pending) -eq $true }).Count
-            Write-Host "[DryRun] Reload status only: pending $pending, failed $failed."
-        } else {
-            $switched = @($confirmed | Where-Object status -eq 'reloaded').Count
-            $unchanged = @($confirmed | Where-Object status -eq 'unchanged').Count
-            $deferred = @($confirmed | Where-Object status -eq 'deferred').Count
-            $failed = $results.Count - $switched - $unchanged - $deferred
-            Write-Host "$hostName reload: switched $switched, unchanged $unchanged, deferred $deferred, failed $failed."
-            if ($deferred) { Write-Host '    Deferred workers will swap automatically when idle.' -ForegroundColor Yellow }
-            $reset = @($results | Where-Object { (Get-ConfigField $_ checkpoints_reset) -eq $true }).Count
-            if ($reset -or (Get-ConfigField $report checkpoints_reset) -eq $true) {
-                Write-Warning 'Hot-reload cleared active in-memory checkpoints.'
-            }
-        }
-        if ($failed -or $reply.ExitCode -ne 0 -or (Get-ConfigField $report ok) -eq $false) {
-            Write-Warning "$hostName Hot-reload reported failures (exit=$($reply.ExitCode)). Check the host before retrying."
-        }
-    } catch {
-        Write-Warning "$hostName active sessions and reload state unknown: $($_.Exception.Message)"
-    }
 }
 
 function ConvertTo-JsonStringContent {
@@ -861,10 +819,8 @@ function Render-McpConfigJson {
     $unified = Get-ConfigField $servers agyrs
     $override = $ExplicitShellTools -or $ExplicitShellEager -or $ExplicitShellBash -or $ExplicitScrubEnv -or $ExplicitPreserveEnv -or $SkipShell
     $correctCommand = (Get-ConfigField $unified command) -eq $TargetExe
-    $existingHotEnv = Get-ConfigField (Get-ConfigField $unified env) AGYRS_HOT_RELOAD
-    $existingHotOptOut = ($null -ne $existingHotEnv) -and (([string]$existingHotEnv).Trim().ToLowerInvariant() -in @("0", "false", "no", "off"))
     if ($Existing -and $unified -and -not $ReplaceTemplates -and -not $override) {
-        # Preserve existing unified mcpServers.agyrs; only strip CLI-only diagnostic names and sync --hot-reload.
+        # Preserve existing unified mcpServers.agyrs while removing retired options.
         $argv = @((Get-ConfigField $unified args) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
         $updatedSelection = $false
         for ($i = 0; $i -lt $argv.Count; $i++) {
@@ -887,20 +843,24 @@ function Render-McpConfigJson {
             $unified | Add-Member -NotePropertyName args -NotePropertyValue $argv -Force
             $updatedSelection = $true
         }
-        if ($existingHotOptOut -and ($argv -ccontains "--hot-reload")) {
-            $argv = @($argv | Where-Object { $_ -cne "--hot-reload" })
+        $retiredArgs = @($argv | Where-Object { $_ -notin @("--hot-reload", "--hot-reload-worker") })
+        if ($retiredArgs.Count -ne $argv.Count) {
+            $argv = $retiredArgs
             $unified | Add-Member -NotePropertyName args -NotePropertyValue $argv -Force
             $updatedSelection = $true
-        } elseif (-not $existingHotOptOut -and ($argv -cnotcontains "--hot-reload") -and ($argv -cnotcontains "--hot-reload-worker")) {
-            $ipcIndex = [Array]::IndexOf($argv, "--ipc")
-            if ($ipcIndex -ge 0) {
-                $prefix = if ($ipcIndex -gt 0) { @($argv[0..($ipcIndex - 1)]) } else { @() }
-                $suffix = @($argv[$ipcIndex..($argv.Count - 1)])
-                $argv = @($prefix + "--hot-reload" + $suffix)
-            } else {
-                $argv = @($argv + "--hot-reload")
+        }
+        $existingEnv = Get-ConfigField $unified env
+        if ($null -ne $existingEnv) {
+            foreach ($property in @($existingEnv.PSObject.Properties)) {
+                if ($property.Name -in $RetiredEnvKeys) {
+                    $existingEnv.PSObject.Properties.Remove($property.Name)
+                    $updatedSelection = $true
+                }
             }
-            $unified | Add-Member -NotePropertyName args -NotePropertyValue $argv -Force
+        }
+        $existingEnvVars = Get-ConfigField $unified env_vars
+        if ($existingEnvVars -is [array] -and @($existingEnvVars | Where-Object { $_ -in $RetiredEnvKeys }).Count) {
+            $unified | Add-Member -NotePropertyName env_vars -NotePropertyValue @($existingEnvVars | Where-Object { $_ -notin $RetiredEnvKeys }) -Force
             $updatedSelection = $true
         }
         $settings = Get-ConfigField $unified tools
@@ -945,10 +905,18 @@ function Render-McpConfigJson {
         $codeChoice.Workspace = $current.Workspace
         $readOnlyMerged = $current.ReadOnly
         $sourceEntry = $unified
-        $hasHotReloadFlag = $current.OtherArgs -ccontains "--hot-reload"
-        $hasHotArg = $hasHotReloadFlag -or ($current.OtherArgs -ccontains "--hot-reload-worker")
-        $hotStateAligned = if ($existingHotOptOut) { -not $hasHotReloadFlag } else { $hasHotArg }
-        if ($correctCommand -and $SkipShell -and $current.Profile -eq "code" -and $hotStateAligned -and -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash) { return $null }
+        if ($correctCommand -and $SkipShell -and $current.Profile -eq "code" -and
+            -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash -and
+            -not ($current.OtherArgs | Where-Object { $_ -in @("--hot-reload", "--hot-reload-worker") })) {
+            $existingEnv = Get-ConfigField $unified env
+            $hasRetiredEnv = $false
+            if ($null -ne $existingEnv) {
+                $hasRetiredEnv = @($existingEnv.PSObject.Properties | Where-Object { $_.Name -in $RetiredEnvKeys }).Count -gt 0
+            }
+            $existingEnvVars = Get-ConfigField $unified env_vars
+            $hasRetiredEnv = $hasRetiredEnv -or ($existingEnvVars -is [array] -and @($existingEnvVars | Where-Object { $_ -in $RetiredEnvKeys }).Count -gt 0)
+            if (-not $hasRetiredEnv) { return $null }
+        }
     }
     if ($ExplicitShellTools) { $shellChoice.Enabled = $ShellToolList }
     if ($ExplicitShellEager) { $shellChoice.Eager = $ShellEagerList }
@@ -995,6 +963,17 @@ function Render-McpConfigJson {
             $envMap[$property.Name] = $property.Value
         }
     }
+    # Retired feature switches must never be carried into a new config.
+    foreach ($key in $RetiredEnvKeys) {
+        if ($envMap.Contains($key)) { $envMap.Remove($key) }
+    }
+    # Migrate the old Bash alias once, then keep only the canonical setting.
+    if ($envMap.Contains("AGYRS_SHELL_BASH")) {
+        if (-not $envMap.Contains("AGYRS_BASH")) {
+            $envMap["AGYRS_BASH"] = $envMap["AGYRS_SHELL_BASH"]
+        }
+        $envMap.Remove("AGYRS_SHELL_BASH")
+    }
     if ($ReplaceTemplates) {
         $existingDirs = Get-ConfigField (Get-ConfigField $unified env) AGYRS_READ_ONLY_DIRS
         if ($null -ne $existingDirs) { $envMap["AGYRS_READ_ONLY_DIRS"] = $existingDirs }
@@ -1029,9 +1008,7 @@ function Render-McpConfigJson {
         }
     }
 
-    $hotEnvVal = if ($envMap.Contains("AGYRS_HOT_RELOAD")) { ([string]$envMap["AGYRS_HOT_RELOAD"]).Trim().ToLowerInvariant() } else { "" }
-    $hotOptOut = $hotEnvVal -in @("0", "false", "no", "off")
-    $extrasWithoutHotReload = @($extras | Where-Object { $_ -cne "--hot-reload" })
+    $extrasWithoutRetiredReload = @($extras | Where-Object { $_ -notin @("--hot-reload", "--hot-reload-worker") })
     $isDefaultAll = ($profile -eq "all") -and (-not $readOnlyMerged) `
         -and (Test-SameStringSet -A $enabled -B $ToolManifest.profiles.all) `
         -and (Test-SameStringSet -A $eager -B $ToolManifest.default_eager_tools)
@@ -1045,16 +1022,16 @@ function Render-McpConfigJson {
     } else {
         $coreArgs = @("--profile", $profile, "--tools", ($enabled -join ","), "--eager-tools", $eagerValue)
     }
-    if (-not $hotOptOut -and ($extras -cnotcontains "--hot-reload-worker")) {
-        $coreArgs += "--hot-reload"
-    }
-    $argsList = $coreArgs + $extrasWithoutHotReload
+    $argsList = $coreArgs + $extrasWithoutRetiredReload
 
     $server = [ordered]@{ command = $TargetExe; args = $argsList; env = $envMap }
     if ($null -ne $sourceEntry) {
         foreach ($property in $sourceEntry.PSObject.Properties) {
             if ($property.Name -notin @("command", "args", "env", "tools")) { $server[$property.Name] = $property.Value }
         }
+    }
+    if ($server.Contains('env_vars')) {
+        $server['env_vars'] = @($server['env_vars'] | Where-Object { $_ -notin $RetiredEnvKeys })
     }
     $toolMap = [ordered]@{}
     if ($null -ne (Get-ConfigField $sourceEntry tools)) {
@@ -1494,15 +1471,8 @@ try {
             } else {
                 Write-Warning '[DryRun] Antigravity disk version unknown.'
             }
-            $statusImage = if ($BinaryPath) { $BinaryPath } else { $TargetExe }
-            Invoke-PluginReload $statusImage $serverEnv -StatusOnly
         } else {
             Write-Host '[DryRun] Antigravity disk version: missing.'
-            if (Test-Path -LiteralPath $ReleaseExe -PathType Leaf) {
-                Invoke-PluginReload $ReleaseExe $serverEnv -StatusOnly
-            } else {
-                Write-Host '[DryRun] Antigravity active sessions: unknown (no engine available for --status).'
-            }
         }
         if ($HostTarget -eq 'All') { Write-Host '[DryRun] Would verify Antigravity and compare both engines' }
         return
@@ -1728,8 +1698,6 @@ try {
     $manifestJson = ($installManifestObj | ConvertTo-Json -Depth 10).Replace("`r`n", "`n") + "`n"
     Write-Utf8NoBom -Path $TargetInstallManifest -Content $manifestJson
     Write-Host "==> Wrote install manifest -> $TargetInstallManifest (bundle=$($bundleFp.bundle_sha256.Substring(0, 12)))" -ForegroundColor Cyan
-
-    Invoke-PluginReload $TargetExe $serverEnv -ExpectedSha $binariesMap.agyrs.sha256
 
     if ($HostTarget -eq "All") {
         Sync-CodexMarketplace -Candidate $codexCandidate

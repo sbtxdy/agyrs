@@ -44,9 +44,8 @@ pub use fs_native::{
 pub use handle::OwnedHandle;
 pub use iocp_pipe::OverlappedPipe;
 pub use iocp_reactor::{
-    DirectoryAction, DirectoryChange, DirectoryEvent, DirectoryWatch, IocpReactorStats,
-    JobWatchRegistration, JobWatchSink, PipeEventSink, PipeRearmHandle, PipeRegistration,
-    iocp_reactor_stats, register_directory_watch, register_job_watch, register_overlapped_pipe,
+    IocpReactorStats, JobWatchRegistration, JobWatchSink, PipeEventSink, PipeRearmHandle,
+    PipeRegistration, iocp_reactor_stats, register_job_watch, register_overlapped_pipe,
 };
 pub use job::{CommandJob, ServerJob, StopOutcome};
 pub use managed_child::spawn_in_job;

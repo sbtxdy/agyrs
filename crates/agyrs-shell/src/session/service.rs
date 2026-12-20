@@ -1,6 +1,7 @@
 //! Top-level session execution service unifying `exec`, `job_start` (with optional `ready`),
 //! `exec_batch`, one-shot CLI execution, and deterministic session shutdown.
 
+mod accessors;
 mod jobs;
 
 pub(crate) use crate::session::validate::validate_execute_request_with_cache;
@@ -17,7 +18,6 @@ use crate::session::admission::{
     admit_execution_with_policy, build_exec_audit, finalize_failure_outcome, flush_session_audits,
 };
 use crate::session::batch::{BatchRequest, BatchRunCtx, prepare_batch_items, run_batch_with_ctx};
-use crate::session::batch_dag::{DagCapture, DagNodeOutput};
 use crate::session::foreground::{ForegroundRunOpts, TrackedHandles};
 use crate::session::foreground_result::DeferredScreenLog;
 use crate::session::outcomes::ExecOutcome;
@@ -27,15 +27,15 @@ use crate::shared::limits::{
     EXIT_DRAIN_HARD_CAP_MS, FOREGROUND_MS, INLINE_VERIFY_CONCURRENCY, KILL_GRACE_MS,
     MAX_ACTIVE_PROCESSES, MAX_BACKGROUND_JOBS, MAX_CONCURRENCY,
 };
+use crate::shared::present::ShellWireBudget;
 use crate::shared::tools::ReachableExits;
 use crate::win32::{ServerJob, suppress_wer_dialogs};
 use agyrs_core::limits::HostProfile;
 use regex::Regex;
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -118,9 +118,9 @@ pub(crate) struct BatchItemExecOpts {
     pub(crate) batch_deadline: Instant,
     pub(crate) omit_passing_output: bool,
     pub(crate) compact_screen_budget: Option<usize>,
+    pub(crate) wire_budget: Option<ShellWireBudget>,
     pub(crate) allow_roots: bool,
     pub(crate) extra_env: Vec<(String, String)>,
-    pub(crate) capture_dag_stdout: Option<DagCapture>,
     pub(crate) abort: Option<CancellationToken>,
 }
 
@@ -133,7 +133,6 @@ pub(super) fn fail_fast_not_started_result() -> BatchItemExecResult {
         }),
         clean_success: false,
         deferred_log: None,
-        dag_stdout: None,
     }
 }
 
@@ -142,7 +141,6 @@ pub(crate) struct BatchItemExecResult {
     pub(crate) payload: Value,
     pub(crate) clean_success: bool,
     pub(crate) deferred_log: Option<DeferredScreenLog>,
-    pub(crate) dag_stdout: Option<Result<DagNodeOutput, String>>,
 }
 /// Shared per-call transport inputs threaded across foreground and background execution stages.
 pub(super) struct CallCtx<'a> {
@@ -191,7 +189,6 @@ impl Default for ExecutionServiceConfig {
 /// Session-scoped execution orchestrator owning the foreground FIFO gate, job/log registry,
 /// workspace provider, and shutdown lifecycle.
 pub struct ExecutionService {
-    pub(super) pending_batches: super::batch::PendingBatches,
     pub(super) batch_pages: super::batch::BatchPages,
     host: OnceLock<HostProfile>,
     pub(super) verify_slots: FifoSemaphore,
@@ -262,7 +259,6 @@ impl ExecutionService {
             .reachable_exits
             .unwrap_or_else(|| ReachableExits::from_one_shot(cfg.one_shot));
         Arc::new(Self {
-            pending_batches: Default::default(),
             batch_pages: Default::default(),
             host: HostProfile::environment_override()
                 .map(OnceLock::from)
@@ -291,52 +287,6 @@ impl ExecutionService {
         })
     }
 
-    /// Session job and retained-log registry shared with `log_read`, `job_wait`, `job_list`, and `job_kill`.
-    pub fn jobs(&self) -> &Arc<JobRegistry> {
-        &self.jobs
-    }
-
-    /// Session foreground FIFO semaphore.
-    pub fn semaphore(&self) -> &Arc<FifoSemaphore> {
-        &self.semaphore
-    }
-
-    /// Session shutdown cancellation token.
-    pub fn shutdown_token(&self) -> CancellationToken {
-        self.shutdown.clone()
-    }
-
-    /// Number of currently running foreground handles not yet handed off or settled.
-    pub fn in_flight_count(&self) -> usize {
-        self.tracked_handles.in_flight_count()
-    }
-
-    /// Number of currently active inline `apply_edits --verify` runs (including slot waiters).
-    pub fn verify_in_flight_count(&self) -> usize {
-        self.verify_in_flight.load(Ordering::Acquire)
-    }
-
-    /// Active inline `apply_edits --verify` runs not yet registered in `tracked_handles`, so
-    /// callers summing `in_flight_count() + verify_untracked_in_flight_count()` do not double-count
-    /// a running verify child process.
-    pub fn verify_untracked_in_flight_count(&self) -> usize {
-        self.verify_in_flight
-            .load(Ordering::Acquire)
-            .saturating_sub(self.verify_tracked_in_flight.load(Ordering::Acquire))
-    }
-
-    /// Live PIDs across both in-flight foreground commands and registered running jobs.
-    pub fn running_pids(&self) -> Vec<u32> {
-        let mut seen = HashSet::new();
-        self.tracked_handles.collect_running_pids(&mut seen);
-        for pid in self.jobs.running_pids() {
-            if pid != 0 {
-                seen.insert(pid);
-            }
-        }
-        seen.into_iter().collect()
-    }
-
     /// Execute one foreground (`exec`), background (`job_start`), or one-shot CLI command.
     ///
     /// Returns `Err(message)` ONLY for upfront argument validation failures (MCP `-32602`).
@@ -348,7 +298,7 @@ impl ExecutionService {
         heartbeat: Option<&dyn Heartbeat>,
         compact_screen_budget: Option<usize>,
     ) -> Result<Value, String> {
-        self.execute_with_roots(req, cancel, heartbeat, compact_screen_budget, true)
+        self.execute_with_roots_and_wire(req, cancel, heartbeat, compact_screen_budget, None, true)
             .await
     }
 
@@ -361,11 +311,29 @@ impl ExecutionService {
         compact_screen_budget: Option<usize>,
         allow_roots: bool,
     ) -> Result<Value, String> {
+        self.execute_with_roots_and_wire(
+            req,
+            cancel,
+            heartbeat,
+            compact_screen_budget,
+            None,
+            allow_roots,
+        )
+        .await
+    }
+
+    /// Execute one command with an explicit final JSON-RPC wire budget.
+    pub(crate) async fn execute_with_roots_and_wire(
+        self: &Arc<Self>,
+        req: ExecuteRequest,
+        cancel: CancellationToken,
+        heartbeat: Option<&dyn Heartbeat>,
+        compact_screen_budget: Option<usize>,
+        wire_budget: Option<ShellWireBudget>,
+        allow_roots: bool,
+    ) -> Result<Value, String> {
         let validated = validate_execute_request(&req)?;
         let one_shot = req.one_shot || self.one_shot_default;
-        if req.interactive && one_shot {
-            return Err("interactive requires an active MCP session.".into());
-        }
         if !one_shot && !req.effective_background() && !self.can_handoff() {
             validate_synchronous_limits(req.foreground_wait_ms, req.timeout_ms)?;
         }
@@ -383,6 +351,7 @@ impl ExecutionService {
                 ForegroundRunOpts {
                     filter: validated.filter,
                     compact_screen_budget,
+                    wire_budget,
                     one_shot,
                     reachable_exits: self.effective_exits(one_shot),
                     ..ForegroundRunOpts::default()
@@ -400,8 +369,15 @@ impl ExecutionService {
         heartbeat: Option<&dyn Heartbeat>,
         compact_screen_budget: Option<usize>,
     ) -> Result<Value, String> {
-        self.execute_batch_with_roots(req, cancel, heartbeat, compact_screen_budget, true)
-            .await
+        self.execute_batch_with_roots_and_wire(
+            req,
+            cancel,
+            heartbeat,
+            compact_screen_budget,
+            None,
+            true,
+        )
+        .await
     }
 
     /// Validate and execute a batch with explicit control over whether client `roots/list` may be queried.
@@ -411,6 +387,27 @@ impl ExecutionService {
         cancel: CancellationToken,
         heartbeat: Option<&dyn Heartbeat>,
         compact_screen_budget: Option<usize>,
+        allow_roots: bool,
+    ) -> Result<Value, String> {
+        self.execute_batch_with_roots_and_wire(
+            req,
+            cancel,
+            heartbeat,
+            compact_screen_budget,
+            None,
+            allow_roots,
+        )
+        .await
+    }
+
+    /// Execute a batch with an explicit final JSON-RPC wire budget.
+    pub(crate) async fn execute_batch_with_roots_and_wire(
+        self: &Arc<Self>,
+        req: BatchRequest,
+        cancel: CancellationToken,
+        heartbeat: Option<&dyn Heartbeat>,
+        compact_screen_budget: Option<usize>,
+        wire_budget: Option<ShellWireBudget>,
         allow_roots: bool,
     ) -> Result<Value, String> {
         let items = prepare_batch_items(&req)?;
@@ -429,6 +426,7 @@ impl ExecutionService {
                 cancel,
                 heartbeat,
                 compact_screen_budget,
+                wire_budget,
                 allow_roots,
             },
         )
@@ -456,10 +454,10 @@ impl ExecutionService {
                 batch_deadline: Some(opts.batch_deadline),
                 omit_passing_output: opts.omit_passing_output,
                 compact_screen_budget: opts.compact_screen_budget,
+                wire_budget: opts.wire_budget,
                 defer_screen_log: opts.compact_screen_budget.is_some(),
                 reachable_exits: self.effective_exits(false),
                 extra_env: opts.extra_env,
-                capture_dag_stdout: opts.capture_dag_stdout,
                 abort: opts.abort,
                 ..ForegroundRunOpts::default()
             },
@@ -490,7 +488,7 @@ impl ExecutionService {
             cwd: req.cwd.clone(),
             timeout_ms: req.timeout_ms,
             run_in_background,
-            interactive: req.interactive,
+            interactive: false,
             audit_id: new_audit_id(),
             batch_deadline: fg_opts.batch_deadline,
             no_roots: !call.allow_roots,
@@ -522,7 +520,6 @@ impl ExecutionService {
                     payload: val,
                     clean_success: false,
                     deferred_log: None,
-                    dag_stdout: None,
                 };
             }
         };
@@ -536,7 +533,6 @@ impl ExecutionService {
                 payload: self.record_post_admit_failure(&admitted, req, out, "session-closed"),
                 clean_success: false,
                 deferred_log: None,
-                dag_stdout: None,
             };
         }
 
@@ -546,7 +542,6 @@ impl ExecutionService {
                 payload: v,
                 clean_success: false,
                 deferred_log: None,
-                dag_stdout: None,
             }
         } else {
             Box::pin(self.run_foreground(req, &admitted, call, fg_opts)).await
@@ -618,10 +613,9 @@ impl ExecutionService {
             executable: admitted.executable.clone(),
             command: req.command.clone(),
             cwd: admitted.cwd.clone(),
-            env: super::batch_dag::inherited_env(&admitted.env, &extra_env),
+            env: admitted.env.clone(),
             extra_env,
-            // Initial interactive bytes are delivered after registration.
-            stdin: req.stdin.as_ref().filter(|_| !req.interactive).cloned(),
+            stdin: req.stdin.clone(),
             login: req.login,
             options: req.options.clone(),
             reachable_exits,
@@ -664,9 +658,6 @@ impl Drop for ExecutionService {
     }
 }
 
-#[cfg(test)]
-#[path = "interactive_tests.rs"]
-mod interactive_tests;
 #[cfg(test)]
 #[path = "service_tests.rs"]
 mod tests;

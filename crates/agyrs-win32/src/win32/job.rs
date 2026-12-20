@@ -109,23 +109,6 @@ impl Drop for BrokerLaunchPermit<'_> {
 }
 
 impl ServerJob {
-    /// Only for the forwarding supervisor, before its first worker starts.
-    /// Explicit breakaway stops at the first denying ancestor. Keep our private
-    /// outer job for crash cleanup while each worker gates broker creation with
-    /// its own temporary permit. Ordinary children still inherit both jobs.
-    pub fn permit_supervised_brokers() -> Result<(), &'static io::Error> {
-        static PERMIT: std::sync::OnceLock<io::Result<BrokerLaunchPermit<'static>>> =
-            std::sync::OnceLock::new();
-        PERMIT
-            .get_or_init(|| {
-                Self::ensure_attached()
-                    .map_err(io::Error::other)?
-                    .broker_launch_permit()
-            })
-            .as_ref()
-            .map(|_| ())
-    }
-
     pub(super) fn broker_launch_permit(&self) -> io::Result<BrokerLaunchPermit<'_>> {
         use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         if active_processes(&self._handle)? != 1 {

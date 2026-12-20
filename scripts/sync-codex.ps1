@@ -1,3 +1,16 @@
+# Environment switches retired by v6. The Codex template must never expose
+# them, even when a caller inherited an older registration.
+$RetiredEnvKeys = @(
+    'AGYRS_HOT_RELOAD',
+    'AGYRS_INDEX_SHARED',
+    'AGYRS_NATIVE_WATCH',
+    'AGYRS_INDEX_USN',
+    'AGYRS_NATIVE_SCAN',
+    'AGYRS_SHELL_DIRECT_SPAWN',
+    'AGYRS_SHELL_RISKY',
+    'AGYRS_SHELL_REDACT_OUTPUT'
+)
+
 function Test-CustomCodexHooks {
     param([string]$Hooks, [string]$Template)
     if ($ForceTemplates -or -not (Test-Path -LiteralPath $Hooks -PathType Leaf)) { return $false }
@@ -257,9 +270,9 @@ function Read-CodexCandidate {
     }
     $mcp = [IO.File]::ReadAllText((Join-Path $RepoRoot 'codex\mcp.json')).Replace('__TOOLS__', $tools)
     $server = ($mcp | ConvertFrom-Json).mcpServers.agyrs
-    $allowedArgs = @("mcp --ipc --tools $tools", "mcp --ipc --hot-reload --tools $tools")
+    $allowedArgs = @("mcp --ipc --tools $tools")
     if ($server.command -cne './bin/agyrs.exe' -or ($server.args -join ' ') -cnotin $allowedArgs -or
-        $server.env_vars -cnotcontains 'AGYRS_HOT_RELOAD' -or $server.env_vars -cnotcontains 'CODEX_HOME' -or
+        @($server.env_vars | Where-Object { $_ -in $RetiredEnvKeys }).Count -gt 0 -or $server.env_vars -cnotcontains 'CODEX_HOME' -or
         $server.startup_timeout_sec -ne 30 -or $server.tool_timeout_sec -ne 180 -or $server.env.AGYRS_HOST_PROFILE -cne 'codex') {
         throw 'Unexpected Codex MCP launch configuration in codex/mcp.json.'
     }
@@ -349,7 +362,18 @@ function Sync-CodexMarketplace {
     foreach ($path in $files.Keys) {
         $hashes[$path] = (Get-FileHash -LiteralPath $files[$path] -Algorithm SHA256).Hash
     }
-    $identity = ($hashes.Values -join '') + ($renderedSkills.Values -join '') + $mcp + $template
+    # User-managed Codex hooks are preserved during verification. Keep the package
+    # identity tied to the managed hook template so customizing hooks cannot make a
+    # byte-identical package manifest appear stale on the next verify.
+    $identityHashes = [ordered]@{}
+    foreach ($path in $files.Keys) {
+        $identityHashes[$path] = if ($path -eq $codexHooks -and $preserveHooks) {
+            (Get-FileHash -LiteralPath $hookTemplate -Algorithm SHA256).Hash
+        } else {
+            $hashes[$path]
+        }
+    }
+    $identity = ($identityHashes.Values -join '') + ($renderedSkills.Values -join '') + $mcp + $template
     $suffix = (Get-BytesSha256Hex $utf8.GetBytes($identity)).Substring(0, 12)
     $versionMatch = [regex]::Match($version, '^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$')
     if (-not $versionMatch.Success) { throw "Unsupported engine SemVer: $version" }
@@ -405,7 +429,9 @@ function Sync-CodexMarketplace {
         if ($Verify) { Write-CodexChecks 'marketplace only (installed cache unchecked)' $null 'unknown (marketplace only)' }
         return
     }
-    $managed = @($files.Keys | Where-Object { $_ -ne $market }) + @($generated.Keys)
+    $managed = @($files.Keys | Where-Object {
+            $_ -ne $market -and -not ($preserveHooks -and $_ -eq $codexHooks)
+        }) + @($generated.Keys)
     $install = @{ Package = $package; PackageVersion = $packageVersion; ManagedFiles = $managed }
     if ($Verify) {
         Test-CodexInstall @install
@@ -422,7 +448,4 @@ function Sync-CodexMarketplace {
         if ($LASTEXITCODE -ne 0) { throw "Codex plugin installation failed." }
         Test-CodexInstall @install
     }
-    # Retry a deferred or missed handoff even when the verified package was already installed.
-    $reloadEnv = [pscustomobject]@{ AGYRS_IPC_DIR = $env:AGYRS_IPC_DIR }
-    Invoke-PluginReload $engine $reloadEnv -CodexVersion $packageVersion -ExpectedSha $hashes[$engine]
 }

@@ -144,6 +144,11 @@ fn registry_tools_filter_and_cli_help_stay_aligned() {
     }
 
     for &sub in EXTRA_CLI_SUBCOMMANDS {
+        if sub == "repo-map" {
+            let retired = subcommand_help_text(sub).expect("missing retired repo-map help");
+            assert!(retired.contains("repo-map") && retired.contains("retired"));
+            continue;
+        }
         assert!(
             root_help.contains(sub),
             "root help missing CLI subcommand '{sub}'"
@@ -399,11 +404,8 @@ fn mcp_schema_fields_are_covered_by_cli_help() {
             ("def_file", "--def-file"),
             ("include_imports", "--imports"),
             ("max_results", "--max-results"),
-            ("focus", "--focus"),
             ("diff", "--diff"),
-            ("mode", "--mode"),
             ("max_files", "--max-files"),
-            ("exported_only", "--exported-only"),
             ("include", "--include"),
             ("exclude", "--exclude"),
             ("from_deps", "--from-deps"),
@@ -549,15 +551,10 @@ fn all_tools_infer_cwd_from_absolute_targets_when_process_cwd_is_unsafe() {
             "symbol_refs",
             json!({ "symbol": "a", "def_file": file_a, "paths": [file_b] }),
         ),
-        ("repo_map", json!({ "paths": [file_a], "focus": [file_b] })),
         ("pack_context", json!({ "paths": [file_a, file_b] })),
         (
             "analyze",
             json!({ "action": "symbol_refs", "symbol": "a", "def_file": file_a, "paths": [file_b] }),
-        ),
-        (
-            "analyze",
-            json!({ "action": "repo_map", "paths": [file_a], "focus": [file_b] }),
         ),
         (
             "rename_symbol",
@@ -787,33 +784,6 @@ async fn inline_semantic_tools_validate_against_the_call_budget_before_target_lo
                 out.text
             );
         }
-    }
-}
-
-#[tokio::test]
-async fn standalone_analysis_path_errors_identify_the_actual_argument() {
-    let max = agyrs_analyze::MAX_REPO_MAP_PATHS;
-    let mut too_many = vec!["--no-ipc".to_owned()];
-    for _ in 0..=max {
-        too_many.extend(["--focus".to_owned(), "src".to_owned()]);
-    }
-    let out = crate::cli::run_cli_subcommand("repo-map", &too_many, None).await;
-    assert_eq!(out.exit_code, 1, "{out:?}");
-    assert!(
-        out.stderr.contains("focus") && out.stderr.contains(&max.to_string()),
-        "{out:?}"
-    );
-
-    for (command, flags, field) in [
-        ("repo-map", vec!["--focus"], "focus[0]"),
-        ("refs", vec!["Symbol", "--def-file"], "def_file"),
-        ("repo-map", vec!["--path"], "paths[0]"),
-    ] {
-        let mut args: Vec<_> = flags.into_iter().map(str::to_owned).collect();
-        args.extend(["C:relative".to_owned(), "--no-ipc".to_owned()]);
-        let out = crate::cli::run_cli_subcommand(command, &args, None).await;
-        assert_eq!(out.exit_code, 1, "{out:?}");
-        assert!(out.stderr.contains(field), "{out:?}");
     }
 }
 
@@ -1668,9 +1638,9 @@ fn plugin_bundle_templates_version_and_rule_budgets_stay_aligned() {
 fn cli_help_numeric_bounds_match_domain_ssot() {
     use agyrs_analyze::{
         DEFAULT_CALLERS_PER_SYMBOL, DEFAULT_DEP_GRAPH_DEPTH, DEFAULT_PACK_FILES,
-        DEFAULT_REFS_RESULTS, DEFAULT_REPO_MAP_FILES, MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH,
-        MAX_PACK_FILES, MAX_REFS_RESULTS, MAX_REPO_MAP_FILES, MIN_CALLERS_PER_SYMBOL,
-        MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES, MIN_REFS_RESULTS, MIN_REPO_MAP_FILES,
+        DEFAULT_REFS_RESULTS, MAX_CALLERS_PER_SYMBOL, MAX_DEP_GRAPH_DEPTH, MAX_PACK_FILES,
+        MAX_REFS_RESULTS, MIN_CALLERS_PER_SYMBOL, MIN_DEP_GRAPH_DEPTH, MIN_PACK_FILES,
+        MIN_REFS_RESULTS,
     };
     use agyrs_core::limits::{
         DEFAULT_SNAPSHOT_GIT_TIMEOUT_MS, DEFAULT_VERIFY_MAX_CHARS, DEFAULT_VERIFY_TIMEOUT_MS,
@@ -1956,36 +1926,6 @@ fn cli_help_numeric_bounds_match_domain_ssot() {
     assert_max_bytes_bounds(refs, "refs");
     assert_timeout_bounds(refs, "refs");
 
-    // repo-map
-    let repo_map = subcommand_help_text("repo-map").expect("repo-map help");
-    for (command, flag, max) in [
-        (
-            "repo-map",
-            "--path <PATH>",
-            agyrs_analyze::MAX_REPO_MAP_PATHS,
-        ),
-        (
-            "repo-map",
-            "--focus <PATH>",
-            agyrs_analyze::MAX_REPO_MAP_PATHS,
-        ),
-        ("pack", "--path <PATH>", agyrs_analyze::MAX_PACK_PATHS),
-    ] {
-        let line = find_help_line(subcommand_help_text(command).unwrap(), command, flag);
-        assert!(line.contains(&format!("max {max}")), "{line}");
-    }
-    let rm_files = find_help_line(repo_map, "repo-map", "--max-files <N>");
-    assert_eq!(
-        parse_range_bounds_on_line(rm_files, "repo-map --max-files"),
-        (MIN_REPO_MAP_FILES as u64, MAX_REPO_MAP_FILES as u64)
-    );
-    assert_eq!(
-        parse_default_uint_on_line(rm_files, "repo-map --max-files"),
-        DEFAULT_REPO_MAP_FILES as u64
-    );
-    assert_max_bytes_bounds(repo_map, "repo-map");
-    assert_timeout_bounds(repo_map, "repo-map");
-
     // pack
     let pack = subcommand_help_text("pack").expect("pack help");
     let pack_deps = find_help_line(pack, "pack", "--from-deps[=<N>]");
@@ -2064,10 +2004,7 @@ fn cli_help_numeric_bounds_match_domain_ssot() {
     let analyze_files = find_help_line(analyze, "analyze", "--max-files <N>");
     assert_eq!(
         parse_range_bounds_on_line(analyze_files, "analyze --max-files"),
-        (
-            MIN_REPO_MAP_FILES.min(MIN_PACK_FILES) as u64,
-            MAX_REPO_MAP_FILES.max(MAX_PACK_FILES) as u64
-        )
+        (MIN_PACK_FILES as u64, MAX_PACK_FILES as u64)
     );
     assert_max_bytes_bounds(analyze, "analyze");
     assert_timeout_bounds(analyze, "analyze");

@@ -335,23 +335,23 @@ export function checkIpcAndWriteToolsLockstep(
   if (!forwardable || forwardable.length === 0) {
     issues.push({
       rule: "IPC_FORWARDABLE_LOCKSTEP",
-      location: "crates/agyrs-mcp/src/ipc/mod.rs missing IPC_FORWARDABLE_TOOLS slice",
-      fix: "Keep pub const IPC_FORWARDABLE_TOOLS aligned with TOOL_SPECS + IPC_ONLY_CODE_TOOL_SPECS.",
+      location: "tool manifest missing derived ipc_forwardable_tools catalog",
+      fix: "Derive the IPC catalog from TOOL_SPECS + IPC_ONLY_CODE_TOOL_SPECS and expose it to the host registry.",
     });
   } else {
     if (new Set(forwardable).size !== forwardable.length) {
       issues.push({
         rule: "IPC_FORWARDABLE_LOCKSTEP",
-        location: "crates/agyrs-mcp/src/ipc/mod.rs IPC_FORWARDABLE_TOOLS contains duplicate tool names",
-        fix: "Remove duplicate entries from IPC_FORWARDABLE_TOOLS.",
+        location: "derived IPC forwarding catalog contains duplicate tool names",
+        fix: "Remove duplicate tool declarations from TOOL_SPECS or IPC_ONLY_CODE_TOOL_SPECS.",
       });
     }
     const diff = diffSets(forwardable, expectedForwardable);
     if (!diff.ok) {
       issues.push({
         rule: "IPC_FORWARDABLE_LOCKSTEP",
-        location: `crates/agyrs-mcp/src/ipc/mod.rs IPC_FORWARDABLE_TOOLS disagrees with TOOL_SPECS + IPC_ONLY_CODE_TOOL_SPECS (${formatSetDiff(diff)})`,
-        fix: "Keep IPC_FORWARDABLE_TOOLS in exact lockstep with TOOL_SPECS + IPC_ONLY_CODE_TOOL_SPECS.",
+        location: `derived IPC forwarding catalog disagrees with TOOL_SPECS + IPC_ONLY_CODE_TOOL_SPECS (${formatSetDiff(diff)})`,
+        fix: "Keep ipc_forwardable_tools() in exact lockstep with TOOL_SPECS + IPC_ONLY_CODE_TOOL_SPECS.",
       });
     }
   }
@@ -371,23 +371,23 @@ export function checkIpcAndWriteToolsLockstep(
   if (!fileWriteDiff.ok) {
     issues.push({
       rule: "WRITE_TOOL_SSOT_LOCKSTEP",
-      location: `crates/agyrs-mcp/src/protocol.rs FILE_WRITE_TOOLS disagrees with TOOL_SPECS direct write tools (${formatSetDiff(fileWriteDiff)})`,
-      fix: "Keep FILE_WRITE_TOOLS in crates/agyrs-mcp/src/protocol.rs aligned with TOOL_SPECS (!read_only && name != checkpoint).",
+      location: `derived file-write catalog disagrees with TOOL_SPECS direct write tools (${formatSetDiff(fileWriteDiff)})`,
+      fix: "Keep file_write_tools() aligned with TOOL_SPECS (!read_only && name != checkpoint).",
     });
   }
   if (!/\bfn\s+is_file_write_tool\s*\(/.test(protoProd)) {
     issues.push({
       rule: "WRITE_TOOL_SSOT_LOCKSTEP",
       location: "crates/agyrs-mcp/src/protocol.rs missing single-source helper `is_file_write_tool`",
-      fix: "Expose pub fn is_file_write_tool(name: &str) -> bool backed by FILE_WRITE_TOOLS in protocol.rs.",
+      fix: "Expose pub fn is_file_write_tool(name: &str) -> bool backed by file_write_tools() in tools.rs.",
     });
   }
 
   // Detect any order-independent hardcoded write-tool match/slice expression outside declared SSOT
-  // definitions (FILE_WRITE_TOOLS / TOOL_SPECS / tool_needs_workspace_roots).
+  // definitions (derived file_write_tools / TOOL_SPECS / tool_needs_workspace_roots).
   const stripExemptWriteBlocks = (prod) => {
     let cleaned = prod
-      .replace(/\bconst\s+FILE_WRITE_TOOLS\s*:\s*&\[&str\]\s*=\s*&\[[\s\S]*?\];/g, "")
+      .replace(/\b(?:const|static)\s+(?:FILE_WRITE_TOOLS|FILE_WRITE_TOOLS_STORAGE)\s*:[^=]+=[\s\S]*?;\s*/g, "")
       .replace(/\bpub\s+const\s+TOOL_SPECS\s*:\s*&\[ToolSpec\]\s*=\s*&\[[\s\S]*?\];/g, "");
     const rootsFn = cleaned.match(/\bpub\s+fn\s+tool_needs_workspace_roots\b[^{]*\{/);
     if (rootsFn) {
@@ -540,10 +540,9 @@ export function checkCodexAndHostProfilesLockstep(
 
   const srv = codexBundle.mcpServer;
   if (srv) {
-    const reload = srv.args?.[2] === "--hot-reload" ? ["--hot-reload"] : [];
     for (const [key, expected] of [
       ["command", "./bin/agyrs.exe"],
-      ["args", ["mcp", "--ipc", ...reload, "--tools", "__TOOLS__"]],
+      ["args", ["mcp", "--ipc", "--tools", "__TOOLS__"]],
       ["cwd", "."],
       ["startup_timeout_sec", 30],
       ["tool_timeout_sec", 180],
@@ -557,8 +556,7 @@ export function checkCodexAndHostProfilesLockstep(
       }
     }
     for (const key of ["LOCALAPPDATA", "CODEX_HOME", "USERPROFILE", "CODEX_THREAD_ID", "AGYRS_SESSION_ID", "AGYRS_IPC_DIR", "AGYRS_PLUGIN_DATA",
-      "AGYRS_HOT_RELOAD", "AGYRS_INDEX_SHARED", "AGYRS_INDEX_DISK_CACHE", "AGYRS_WORKSPACE_BROKER",
-      "AGYRS_LSP_DISABLE", "AGYRS_NATIVE_WATCH",
+      "AGYRS_INDEX_DISK_CACHE", "AGYRS_WORKSPACE_BROKER", "AGYRS_LSP_DISABLE",
       "AGYRS_MAX_INLINE_BYTES", "AGYRS_OUTPUT_DEDUP", "AGYRS_READ_EXPAND"]) {
       if (!Array.isArray(srv.env_vars) || !srv.env_vars.includes(key)) {
         issues.push({

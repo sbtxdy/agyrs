@@ -3,9 +3,11 @@
 use super::ExecutionService;
 use crate::exec::Heartbeat;
 use crate::jobs::{
-    JobListRequest, PreparedRead, ReadJobRequest, StopJobRequest, StopJobsRequest, WriteJobRequest,
-    list_job_summaries, prepare_read, read_prepared_job, stop_job, stop_jobs, write_job,
+    JobListRequest, PreparedRead, ReadJobRequest, ReadPreparedOptions, StopJobRequest,
+    StopJobsRequest, list_job_summaries, prepare_read, read_prepared_job_with_wire, stop_job,
+    stop_jobs,
 };
+use crate::shared::present::ShellWireBudget;
 use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
@@ -24,14 +26,38 @@ impl ExecutionService {
         heartbeat: Option<&dyn Heartbeat>,
         compact_screen_budget: Option<usize>,
     ) -> Value {
-        read_prepared_job(
+        self.read_prepared_with_wire(
             req,
-            &self.jobs,
             prepared,
             cancel,
             heartbeat,
             compact_screen_budget,
-            self.output_compactor.as_deref(),
+            None,
+        )
+        .await
+    }
+
+    /// Execute a prepared read with an explicit final JSON-RPC wire budget.
+    pub(crate) async fn read_prepared_with_wire(
+        &self,
+        req: &ReadJobRequest,
+        prepared: PreparedRead,
+        cancel: CancellationToken,
+        heartbeat: Option<&dyn Heartbeat>,
+        compact_screen_budget: Option<usize>,
+        wire_budget: Option<ShellWireBudget>,
+    ) -> Value {
+        read_prepared_job_with_wire(
+            req,
+            &self.jobs,
+            prepared,
+            cancel,
+            ReadPreparedOptions {
+                heartbeat,
+                compact_screen_budget,
+                compactor: self.output_compactor.as_deref(),
+                wire_budget,
+            },
         )
         .await
     }
@@ -39,15 +65,6 @@ impl ExecutionService {
     /// `job_list` query against this session's jobs and retained foreground logs.
     pub fn list_jobs(&self, req: &JobListRequest, compact_screen_budget: Option<usize>) -> Value {
         list_job_summaries(&self.jobs, req, compact_screen_budget)
-    }
-
-    /// Write only to a job started with interactive stdin in this session.
-    pub(crate) async fn write_job(
-        &self,
-        req: &WriteJobRequest,
-        cancel: CancellationToken,
-    ) -> Value {
-        write_job(req, &self.jobs, &cancel, &self.shutdown).await
     }
 
     /// Stop one job's owned process tree in this session.

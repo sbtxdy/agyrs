@@ -55,20 +55,6 @@ const ACTIONS: &[(&str, &[&str])] = &[
         ],
     ),
     (
-        "repo_map",
-        &[
-            "paths",
-            "focus",
-            "diff",
-            "base",
-            "staged",
-            "mode",
-            "max_files",
-            "exported_only",
-            "exclude_tests",
-        ],
-    ),
-    (
         "pack_context",
         &[
             "paths",
@@ -124,6 +110,11 @@ pub fn action_names() -> impl Iterator<Item = &'static str> {
 
 /// Reject misplaced keys before any scan, LSP startup or budget normalization.
 pub fn validate(action: &str, args: &Map<String, Value>) -> Result<(), ToolOutput> {
+    if action == "repo_map" {
+        return Err(ToolOutput::err(
+            "Error: analyze action 'repo_map' is retired. Use 'task_context' with 'dep_graph' and 'quick_outline' instead.",
+        ));
+    }
     let Some(keys) = fields(action) else {
         return Err(ToolOutput::err(format!(
             "Error: unsupported 'action' {action:?} (allowed: [{}]).",

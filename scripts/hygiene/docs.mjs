@@ -88,7 +88,7 @@ export function maintenanceWarnings(readmes, manifest, forwarded) {
     if (lines > 200) warnings.push(`${file}: ${lines} lines. Aim for 150–200 and link detailed references.`);
   }
   for (const [label, count, baseline] of [
-    ["MCP tools", manifest.allTools.length, 20],
+    ["MCP tools", manifest.allTools.length, 19],
     ["Codex forwarded AGYRS_* settings", forwarded.filter(key => String(key).startsWith("AGYRS_")).length, 12],
   ]) {
     if (count > baseline) warnings.push(`${label}: ${count} (was ${baseline}). Review reuse and the stabilization rules in specs/NON_GOALS.md.`);
@@ -441,6 +441,24 @@ export function checkDocDriftAndOrphans(managedDocFiles) {
 }
 
 const STALE_DOC_PATTERNS = [
+  {
+    // Retired supervisor settings and commands must not reappear as active
+    // configuration examples. Migration notes in the contract, changelog and
+    // configuration reference are intentionally allowed to mention them.
+    re: /\bAGYRS_HOT_RELOAD\s*=\s*[01]\b|`(?:agyrs(?:\.exe)?\s+reload(?:\s+[^`]*)?)`/i,
+    exclude: new Set(["specs/REFACTOR_V6.md", "CHANGELOG.md", "docs/configuration.md", "plugin/README.md"]),
+    fix: "Remove retired hot-reload configuration and `agyrs reload` examples. Plugin upgrades atomically replace the binary and new sessions load it.",
+  },
+  {
+    re: /Manage jobs[^\n]*`job_write`|在同一连接上管理作业[^\n]*`job_write`/i,
+    exclude: new Set(["specs/REFACTOR_V6.md", "CHANGELOG.md", "docs/configuration.md"]),
+    fix: "Remove `job_write` from active tool lists. Use `job_start`, `job_wait`, `job_list`, `job_kill` and `log_read`.",
+  },
+  {
+    re: /\b`?dep_graph`? maps imports,\s*`?repo_map`? ranks files\b/i,
+    exclude: new Set(["specs/REFACTOR_V6.md", "CHANGELOG.md"]),
+    fix: "Remove the retired `repo_map` action from active skill guidance. Use `task_context`, `dep_graph`, `quick_outline` and `pack_context`.",
+  },
   {
     re: /\bXDG_STATE_HOME\b|\bcross-platform code engine\b|跨平台代码引擎/i,
     fix: "agyrs is Windows-only. Document private storage under AGYRS_PLUGIN_DATA, PLUGIN_DATA or %LOCALAPPDATA%\\agyrs\\data.",

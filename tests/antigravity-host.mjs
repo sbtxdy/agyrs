@@ -13,7 +13,7 @@ const expected = {
   batch_search: { inputs: { queries: [{ type: 'text', pattern: '入口' }] }, output: 'file.rs\n  1: 入口' },
   quick_outline: { inputs: { paths: ['file.rs'] }, output: 'file.rs\n  L1: fn main' },
   read_slices: { inputs: { slices: [{ path: 'file.rs', symbol: 'main' }] }, output: '1:fn main() {}' },
-  analyze: { inputs: { action: 'repo_map', focus: ['file.rs'] }, output: '## Repo Map\nfile.rs' },
+  analyze: { inputs: { action: 'task_context', query: 'file' }, output: '## Task Context\nfile.rs' },
 }
 const args = name => ({ cwd: workspace, ...expected[name].inputs })
 const event = (tool_name, parameters, output) => ({

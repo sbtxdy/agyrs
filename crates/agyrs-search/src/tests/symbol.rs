@@ -27,7 +27,6 @@ async fn grammar_profile_preserves_text_and_marks_incomplete_ast_results() {
     let workspace = TempWorkspace::new("grammar-profile-search");
     workspace.write_file("api.rb", "def lookup\nend\n");
     workspace.write_file("lib.rs", "pub fn lookup() {}\n");
-    let full = cfg!(feature = "full");
     for config in [ToolRuntimeConfig::default(), warm()] {
         let text = search(
             &workspace,
@@ -47,13 +46,13 @@ async fn grammar_profile_preserves_text_and_marks_incomplete_ast_results() {
         ] {
             let out = search(&workspace, json!({"queries":[query]}), config).await;
             assert!(!out.is_error && out.text.contains("lib.rs"), "{}", out.text);
-            assert_eq!(out.text.contains("grammar 'ruby'"), !full, "{}", out.text);
-            assert_eq!(out.text.contains("api.rb"), full, "{}", out.text);
+            assert!(!out.text.contains("grammar 'ruby'"), "{}", out.text);
+            assert!(out.text.contains("api.rb"), "{}", out.text);
             let mut single = query;
             single["path"] = json!("api.rb");
             let only = search(&workspace, json!({"queries":[single]}), config).await;
-            assert_eq!(only.is_error, !full, "{}", only.text);
-            assert_eq!(only.text.contains("grammar 'ruby'"), !full, "{}", only.text);
+            assert!(!only.is_error, "{}", only.text);
+            assert!(!only.text.contains("grammar 'ruby'"), "{}", only.text);
         }
         let ast = search(
             &workspace,
@@ -61,13 +60,8 @@ async fn grammar_profile_preserves_text_and_marks_incomplete_ast_results() {
             config,
         )
         .await;
-        assert_eq!(ast.is_error, !full, "{}", ast.text);
-        assert_eq!(
-            ast.text.contains("grammar 'c-sharp'"),
-            !full,
-            "{}",
-            ast.text
-        );
+        assert!(!ast.is_error, "{}", ast.text);
+        assert!(!ast.text.contains("grammar 'c-sharp'"), "{}", ast.text);
     }
 }
 
@@ -100,13 +94,8 @@ async fn grammar_profile_only_reports_missing_parsers_for_lexical_hits() {
             );
             single["pattern"] = json!("unrelated");
             let hit = search(&workspace, json!({"queries":[single]}), config).await;
-            assert_eq!(hit.is_error, !cfg!(feature = "full"), "{}", hit.text);
-            assert_eq!(
-                hit.text.contains("grammar 'ruby'"),
-                !cfg!(feature = "full"),
-                "{}",
-                hit.text
-            );
+            assert!(!hit.is_error, "{}", hit.text);
+            assert!(!hit.text.contains("grammar 'ruby'"), "{}", hit.text);
         }
     }
 }
