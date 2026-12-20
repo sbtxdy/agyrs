@@ -24,7 +24,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Added read-only `analyze(action: "patch_impact")` previews with input revisions, caller analysis and suggested tests. Added bounded `doctor --performance` diagnostics and file-lock attribution on matching command failures.
 
 ### Removed
-- Retired `AGYRS_NATIVE_SCAN`. Workspaces use standard directory enumeration, including when native watching is enabled.
+- Retired `AGYRS_NATIVE_SCAN` and `AGYRS_NATIVE_WATCH`. Workspaces use standard directory enumeration, `notify` directory watching and snapshot validation.
 - Retired the experimental `AGYRS_INDEX_USN` switch. Shared snapshots still validate source files. Old journal cursors are ignored and left intact.
 
 ### Changed

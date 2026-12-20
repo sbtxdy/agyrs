@@ -146,6 +146,12 @@ fn help_version_and_unknown_subcommand_exit_codes() {
     let reload = run_bin(&["reload"], None, None);
     assert_eq!(reload.status.code(), Some(2));
     assert!(stderr_str(&reload).contains("reload") && stderr_str(&reload).contains("retired"));
+
+    let repo_map = run_bin(&["repo-map"], None, None);
+    assert_eq!(repo_map.status.code(), Some(2));
+    let repo_map_error = stderr_str(&repo_map);
+    assert!(repo_map_error.contains("'outline'"));
+    assert!(!repo_map_error.contains("quick_outline"));
 }
 
 #[test]

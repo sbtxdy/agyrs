@@ -239,7 +239,7 @@ fn parse_action_flag(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed == "repo_map" {
         return Err(
-            "action 'repo_map' is retired; use task_context with dep_graph and quick_outline instead."
+            "action 'repo_map' is retired; use task_context with dep_graph and outline instead."
                 .to_owned(),
         );
     }
@@ -704,7 +704,12 @@ mod tests {
         .await
         .expect_err("retired repo_map should fail");
         assert_eq!(retired.exit_code, 2);
-        assert!(retired.stderr.contains("repo_map") && retired.stderr.contains("retired"));
+        assert!(
+            retired.stderr.contains("repo_map")
+                && retired.stderr.contains("retired")
+                && retired.stderr.contains("outline")
+                && !retired.stderr.contains("quick_outline")
+        );
 
         let err = run_analyze_cli(&vec_s(&["--cwd", &cwd, "--no-ipc"]), None)
             .await
