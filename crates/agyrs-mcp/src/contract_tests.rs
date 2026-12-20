@@ -635,6 +635,7 @@ fn tool_needs_workspace_roots_covers_every_root_consuming_tool_and_aligns_with_s
         .map(|spec| spec.name)
         .chain(IPC_ONLY_CODE_TOOL_SPECS.iter().map(|spec| spec.name))
         .collect();
+    // Independent expectation list so removing a tool from `tool_metadata` cannot silently pass.
     let expected_direct: BTreeSet<&str> = [
         "apply_edits",
         "read_slices",

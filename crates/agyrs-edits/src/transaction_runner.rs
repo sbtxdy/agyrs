@@ -31,6 +31,7 @@ use crate::{ApplyEditsRequest, EditServices, SyntaxCheckMode, TransactionProgres
 use crate::{journal, lock_diagnostics, plan, preview_cache, render, services};
 use agyrs_core::budget::clamp_output_to_bytes;
 use agyrs_core::{AstAnalyzer, ToolOutput, ToolRuntimeConfig};
+use parking_lot::Mutex;
 use std::path::Path;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
@@ -76,6 +77,7 @@ fn cancelled_before_commit_output(verify_status: VerifyStatus, max_bytes: usize)
     with_edit_state(out, EditEffects::None, verify_status)
 }
 
+#[cfg(test)]
 pub(crate) fn handle_commit_write_error(
     commit_err: crate::commit::CommitWriteError,
     active_plans: &[crate::types::PlannedWrite],
@@ -84,6 +86,25 @@ pub(crate) fn handle_commit_write_error(
     verify_status: VerifyStatus,
     max_bytes: usize,
 ) -> ToolOutput {
+    handle_commit_write_error_with_state(
+        commit_err,
+        active_plans,
+        workspace_engine,
+        conflicts,
+        verify_status,
+        max_bytes,
+    )
+    .0
+}
+
+fn handle_commit_write_error_with_state(
+    commit_err: crate::commit::CommitWriteError,
+    active_plans: &[crate::types::PlannedWrite],
+    workspace_engine: Option<&'static agyrs_core::workspace::WorkspaceEngine>,
+    conflicts: &lock_diagnostics::LockConflicts,
+    verify_status: VerifyStatus,
+    max_bytes: usize,
+) -> (ToolOutput, EditEffects, RollbackState) {
     if let Some(path) = &commit_err.conflicting_path {
         conflicts.record(path);
     }
@@ -99,23 +120,25 @@ pub(crate) fn handle_commit_write_error(
         ToolOutput::err(format_write_failure_text(&commit_err, max_bytes)),
         max_bytes,
     );
-    let mut output = with_edit_state(
-        output,
-        if commit_err.rollback_failures.is_empty() {
-            EditEffects::None
-        } else {
-            EditEffects::Unknown
-        },
-        verify_status,
-    );
+    let effects = if commit_err.rollback_failures.is_empty() {
+        EditEffects::None
+    } else {
+        EditEffects::Unknown
+    };
+    let rollback = if commit_err.rollback_failures.is_empty() {
+        RollbackState::Completed
+    } else {
+        RollbackState::Incomplete
+    };
+    let mut output = with_edit_state(output, effects, verify_status);
     output.structured_content.get_or_insert_default()["rollback"] =
-        if commit_err.rollback_failures.is_empty() {
+        if matches!(rollback, RollbackState::Completed) {
             "completed"
         } else {
             "incomplete"
         }
         .into();
-    output
+    (output, effects, rollback)
 }
 
 pub(super) async fn run_transaction(
@@ -334,6 +357,8 @@ pub(super) async fn run_transaction(
         let read_only_dirs = batch.read_only_dirs.clone();
         let session_id_bg = batch.session_id.clone();
         let conflicts_bg = conflicts.clone();
+        let phase2_state = Arc::new(Mutex::new(None));
+        let phase2_state_bg = Arc::clone(&phase2_state);
         let mark = if auto_mark && active_plans.iter().any(|plan| !plan.is_no_op) {
             if workspace_engine.is_none() {
                 Some(Err("requires a resident MCP session".to_owned()))
@@ -444,7 +469,7 @@ pub(super) async fn run_transaction(
                             &active_plans,
                         ));
                 }
-                let mut output = handle_commit_write_error(
+                let (mut output, effects, rollback) = handle_commit_write_error_with_state(
                     commit_err,
                     &active_plans,
                     workspace_engine,
@@ -452,6 +477,7 @@ pub(super) async fn run_transaction(
                     verify_status,
                     max_bytes,
                 );
+                *phase2_state_bg.lock() = Some((effects, rollback));
                 if let Some(note) = &mark_note {
                     let detail = format!(
                         "{note}. Partial changes are unjournaled. Inspect disk before recovery."
@@ -501,29 +527,28 @@ pub(super) async fn run_transaction(
                 commit_receipt = Some(receipt);
             }
             Ok(Err(abort_or_err)) => {
-                let data = abort_or_err.structured_content.as_ref();
-                let effects = match data.and_then(|v| v.get("effects")).and_then(|v| v.as_str()) {
-                    Some("unknown") => EditEffects::Unknown,
-                    Some("partial") => EditEffects::Partial,
-                    _ => EditEffects::None,
-                };
-                let rollback = match data
-                    .and_then(|v| v.get("rollback"))
-                    .and_then(|v| v.as_str())
-                {
-                    Some("completed") => RollbackState::Completed,
-                    Some("incomplete") => RollbackState::Incomplete,
-                    Some("unknown") => RollbackState::Unknown,
-                    _ => RollbackState::NotRun,
-                };
+                let (effects, rollback) = phase2_state
+                    .lock()
+                    .take()
+                    .unwrap_or((EditEffects::None, RollbackState::NotRun));
                 if !matches!(rollback, RollbackState::NotRun) || effects != EditEffects::None {
-                    progress.mutation_set = MutationSet::from_plans(
-                        &mutation_candidates,
-                        &batch.writable_roots,
-                        &batch.canon_base,
-                        effects,
-                        rollback,
-                    );
+                    progress.mutation_set = if matches!(effects, EditEffects::None)
+                        && matches!(rollback, RollbackState::Completed)
+                    {
+                        MutationSet {
+                            effects,
+                            rollback,
+                            ..MutationSet::default()
+                        }
+                    } else {
+                        MutationSet::from_plans(
+                            &mutation_candidates,
+                            &batch.writable_roots,
+                            &batch.canon_base,
+                            effects,
+                            rollback,
+                        )
+                    };
                 }
                 return abort_or_err;
             }
@@ -758,7 +783,7 @@ pub(super) async fn run_transaction(
         .saturating_mul(1_000);
         let deadline = call_started
             + std::time::Duration::from_millis(batch.verify_timeout_ms.min(safe_budget_cap_ms));
-        let output = run_inline_verify(InlineVerifyContext {
+        let verified = run_inline_verify(InlineVerifyContext {
             spec: verify_spec,
             session_id: batch.session_id.as_deref(),
             norm_base: &batch.norm_base,
@@ -794,22 +819,8 @@ pub(super) async fn run_transaction(
         if let Some(set) =
             (!progress.mutation_set.changed_paths.is_empty()).then_some(&mut progress.mutation_set)
         {
-            let data = output.structured_content.as_ref();
-            set.effects = match data.and_then(|v| v.get("effects")).and_then(|v| v.as_str()) {
-                Some("unknown") => EditEffects::Unknown,
-                Some("partial") => EditEffects::Partial,
-                Some("none") => EditEffects::None,
-                _ => set.effects,
-            };
-            set.rollback = match data
-                .and_then(|v| v.get("rollback"))
-                .and_then(|v| v.as_str())
-            {
-                Some("completed") => RollbackState::Completed,
-                Some("incomplete") => RollbackState::Incomplete,
-                Some("unknown") => RollbackState::Unknown,
-                _ => set.rollback,
-            };
+            set.effects = verified.effects;
+            set.rollback = verified.rollback;
             if matches!(set.effects, EditEffects::Unknown)
                 || matches!(
                     set.rollback,
@@ -824,8 +835,23 @@ pub(super) async fn run_transaction(
                 set.possible_dirty_paths.sort();
                 set.possible_dirty_paths.dedup();
             }
+            // A successful verify rollback restores every edited path to its
+            // pre-transaction state. Keep the outcome tags for the protocol
+            // receipt, but do not publish the attempted writes as if they were
+            // still present on disk. In particular, created_paths is consumed
+            // by LSP and broker invalidation as a creation signal.
+            if matches!(set.effects, EditEffects::None)
+                && matches!(set.rollback, RollbackState::Completed)
+            {
+                let rollback = set.rollback;
+                *set = MutationSet {
+                    effects: EditEffects::None,
+                    rollback,
+                    ..MutationSet::default()
+                };
+            }
         }
-        return tx.finish_read_tracking(output).await;
+        return tx.finish_read_tracking(verified.output).await;
     }
 
     let cleanup_warnings: &[String] = commit_receipt

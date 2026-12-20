@@ -204,14 +204,27 @@ impl WorkspaceSessions {
     }
 }
 
+fn sanitize_env_session_id(raw: &str) -> Option<String> {
+    let id = raw.trim();
+    (!id.is_empty() && !id.chars().any(char::is_control)).then(|| id.to_owned())
+}
+
 pub fn environment_session_id() -> Option<String> {
-    ["CODEX_THREAD_ID", "AGYRS_SESSION_ID"]
-        .into_iter()
-        .find_map(|key| {
-            let value = std::env::var(key).ok()?;
-            let id = value.trim();
-            (!id.is_empty() && !id.chars().any(char::is_control)).then(|| id.to_owned())
-        })
+    // Keep `agyrs-edits` unit tests hermetic when `cargo test` runs inside a Codex or
+    // Antigravity host that exports CODEX_THREAD_ID / AGYRS_SESSION_ID.
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        ["CODEX_THREAD_ID", "AGYRS_SESSION_ID"]
+            .into_iter()
+            .find_map(|key| {
+                let value = std::env::var(key).ok()?;
+                sanitize_env_session_id(&value)
+            })
+    }
 }
 
 pub struct LockOwner {
@@ -313,5 +326,20 @@ impl VerifyRunner for LocalVerifyRunner {
                 capture_truncated: false,
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_env_session_id;
+
+    #[test]
+    fn sanitize_env_session_id_trims_and_rejects_control_chars() {
+        assert_eq!(
+            sanitize_env_session_id("  sess-1  ").as_deref(),
+            Some("sess-1")
+        );
+        assert_eq!(sanitize_env_session_id("   "), None);
+        assert_eq!(sanitize_env_session_id("bad\nid"), None);
     }
 }

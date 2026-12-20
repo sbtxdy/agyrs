@@ -14,7 +14,9 @@ use crate::render::format::{
     SummaryOmitReason, compact_summary_lines_to_bytes, format_applied_summary_compact,
 };
 use crate::render::{render_cleanup_warnings_budgeted, render_syntax_warnings_budgeted};
-use crate::types::{EditEffects, PlannedWrite, VerifySpec, VerifyStatus, with_edit_state};
+use crate::types::{
+    EditEffects, PlannedWrite, RollbackState, VerifySpec, VerifyStatus, with_edit_state,
+};
 use crate::{VerifyRequest, VerifyResult, VerifyRunner};
 use agyrs_core::ToolOutput;
 use agyrs_core::budget::{
@@ -79,7 +81,13 @@ fn format_incomplete_verify_rollback_header(
     truncate_with_byte_notice(&full, max_bytes)
 }
 
-pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolOutput {
+pub(crate) struct InlineVerifyOutcome {
+    pub(crate) output: ToolOutput,
+    pub(crate) effects: EditEffects,
+    pub(crate) rollback: RollbackState,
+}
+
+pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> InlineVerifyOutcome {
     let verify_cwd_result = match ctx.spec.cwd.as_deref() {
         Some(raw_cwd) => resolve_and_validate_verify_cwd(
             raw_cwd,
@@ -225,7 +233,11 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
         if let Some(obj) = output.structured_content.as_mut() {
             obj["job_id"] = serde_json::json!(job_id);
         }
-        return output;
+        return InlineVerifyOutcome {
+            output,
+            effects,
+            rollback: RollbackState::NotRun,
+        };
     }
     let passed = result.executed.passed;
     let failed = !passed;
@@ -339,24 +351,28 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
                 || combined.len() > ctx.max_bytes;
             *ctx.verify_log = Some((result, clipped));
         }
+        let (effects, rollback, rollback_label) = if rollback_failures.is_empty() {
+            (EditEffects::None, RollbackState::Completed, "completed")
+        } else {
+            (
+                EditEffects::Unknown,
+                RollbackState::Incomplete,
+                "incomplete",
+            )
+        };
         let mut output = with_edit_state(
             clamp_output_to_bytes(ToolOutput::err(combined), ctx.max_bytes),
-            if rollback_failures.is_empty() {
-                EditEffects::None
-            } else {
-                EditEffects::Unknown
-            },
+            effects,
             verify_status,
         );
         let data = output.structured_content.get_or_insert_default();
         data["tests"] = tests.into();
-        data["rollback"] = if rollback_failures.is_empty() {
-            "completed"
-        } else {
-            "incomplete"
-        }
-        .into();
-        return output;
+        data["rollback"] = rollback_label.into();
+        return InlineVerifyOutcome {
+            output,
+            effects,
+            rollback,
+        };
     }
 
     let recording = match recording {
@@ -380,17 +396,18 @@ pub(crate) async fn run_inline_verify(mut ctx: InlineVerifyContext<'_>) -> ToolO
     if ctx.log_read_enabled {
         *ctx.verify_log = Some((result, clipped));
     }
-    let mut output = with_edit_state(
-        output,
-        if changed_files == 0 {
-            EditEffects::None
-        } else {
-            EditEffects::Applied
-        },
-        verify_status,
-    );
+    let effects = if changed_files == 0 {
+        EditEffects::None
+    } else {
+        EditEffects::Applied
+    };
+    let mut output = with_edit_state(output, effects, verify_status);
     output.structured_content.get_or_insert_default()["tests"] = tests.into();
-    output
+    InlineVerifyOutcome {
+        output,
+        effects,
+        rollback: RollbackState::NotRun,
+    }
 }
 
 pub(crate) fn with_log_reference(

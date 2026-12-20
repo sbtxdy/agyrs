@@ -282,7 +282,8 @@ impl ActionContext<'_> {
         if !mutation_paths.is_empty() {
             crate::lsp_rename::notify_after_mutation(&mutation, self.cwd, self.call.clone()).await;
             if self.notify_external {
-                crate::ipc::client::notify_external_writes(self.cwd, &mutation_paths).await;
+                crate::lsp_rename::notify_external_mutation(&mutation, self.cwd, &mutation_paths)
+                    .await;
             }
         }
         Ok(result)

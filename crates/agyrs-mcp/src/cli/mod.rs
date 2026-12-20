@@ -55,6 +55,7 @@ pub const EXTRA_CLI_SUBCOMMANDS: &[&str] = &[
     "dep-graph",
     "refs",
     "repo-map",
+    "reload",
     "pack",
     "diagnostics",
     "semantic-refs",
@@ -187,6 +188,9 @@ pub async fn run_cli_subcommand(
         "refs" => unwrap_outcome(refs::run_refs_cli(args, stdin_override).await),
         "repo-map" => CliOutcome::usage_err(
             "Error: subcommand 'repo-map' is retired; use 'analyze task_context' with 'dep-graph' and 'quick_outline'.",
+        ),
+        "reload" => CliOutcome::usage_err(
+            "Error: subcommand 'reload' is retired; replace the binary in its directory and start a new MCP session.",
         ),
         "pack" => unwrap_outcome(pack::run_pack_cli(args, stdin_override).await),
         other => CliOutcome::usage_err(format!(

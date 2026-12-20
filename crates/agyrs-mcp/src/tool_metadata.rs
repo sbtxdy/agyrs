@@ -6,6 +6,33 @@
 
 const FILE_WRITE_TOOL_NAMES: &[&str] = &["apply_edits", "rename_symbol", "code_actions"];
 
+// Tools whose workspace selection depends on the host's `roots/list` capability.
+// Keep this beside the other policy metadata so protocol routing and host
+// registration cannot silently drift apart when a tool is added or retired.
+const WORKSPACE_ROOT_TOOL_NAMES: &[&str] = &[
+    "apply_edits",
+    "read_slices",
+    "checkpoint",
+    "changes",
+    "rename_symbol",
+    "inspect",
+    "trace",
+    "code_actions",
+    "diagnostics",
+    "semantic_refs",
+    "lsp_status",
+];
+
+const SESSION_TOOL_NAMES: &[&str] = &[
+    "apply_edits",
+    "rename_symbol",
+    "code_actions",
+    "checkpoint",
+    "changes",
+    "verify_delta",
+    "read_slices",
+];
+
 const IPC_FORWARDABLE_TOOL_NAMES: &[&str] = &[
     "batch_search",
     "apply_edits",
@@ -31,6 +58,14 @@ const IPC_FORWARDABLE_TOOL_NAMES: &[&str] = &[
 
 pub(crate) fn file_write_tools() -> &'static [&'static str] {
     FILE_WRITE_TOOL_NAMES
+}
+
+pub(crate) fn workspace_root_tools() -> &'static [&'static str] {
+    WORKSPACE_ROOT_TOOL_NAMES
+}
+
+pub(crate) fn session_tools() -> &'static [&'static str] {
+    SESSION_TOOL_NAMES
 }
 
 pub(crate) fn ipc_forwardable_tools() -> &'static [&'static str] {

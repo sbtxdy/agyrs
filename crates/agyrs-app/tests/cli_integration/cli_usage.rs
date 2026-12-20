@@ -142,6 +142,10 @@ fn help_version_and_unknown_subcommand_exit_codes() {
             .to_ascii_lowercase()
             .contains("unknown subcommand")
     );
+
+    let reload = run_bin(&["reload"], None, None);
+    assert_eq!(reload.status.code(), Some(2));
+    assert!(stderr_str(&reload).contains("reload") && stderr_str(&reload).contains("retired"));
 }
 
 #[test]

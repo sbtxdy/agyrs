@@ -52,6 +52,7 @@ pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
            agyrs doctor [--host HOST --performance] [--json]        Check Windows shell or plugin host settings\n\
            agyrs port-listeners (<PORT> | --all) [--json]           Inspect local TCP listeners\n\
            agyrs file-locks <PATH> [--max-depth N] [--json]         Check locks on a file or files in a directory\n\
+           agyrs reload                                             Retired; replace the binary and start a new MCP session\n\
            agyrs audit [OPTIONS]                                    Query or inspect local execution audit logs\n\
            agyrs schema [TOOL|--skills|--manifest] [--host HOST] [--pretty]    Print tool schemas, metadata or skills\n\
            agyrs --build-info                                       Print compile-time build provenance JSON\n\
@@ -484,6 +485,9 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
         ),
         "repo-map" => Some(
             "Error: subcommand 'repo-map' is retired; use 'analyze task_context' with 'dep-graph' and 'quick_outline'.",
+        ),
+        "reload" => Some(
+            "Error: subcommand 'reload' is retired; replace the binary in its directory and start a new MCP session.",
         ),
         "pack" => Some(PACK_HELP.get_or_init(|| format!(
             "Usage: agyrs pack [OPTIONS] [PATHS...]\n\

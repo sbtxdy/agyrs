@@ -472,7 +472,7 @@ async fn run_rename_symbol_inner(
     if !dry_run && !notification_paths.is_empty() {
         notify_after_mutation(&mutation, cwd, call.clone()).await;
         if notify_external {
-            crate::ipc::client::notify_external_writes(cwd, &notification_paths).await;
+            notify_external_mutation(&mutation, cwd, &notification_paths).await;
         }
     }
     let prefix = format!(
@@ -580,6 +580,48 @@ pub(crate) async fn notify_after_mutation(
     created.sort();
     created.dedup();
     notify_after_write(&paths, created, cwd, call).await;
+}
+
+/// Forward external invalidations per affected workspace root. A single `cwd`
+/// is insufficient for an edit batch that spans sibling repositories because
+/// resident sessions discover peers from the root carried by the IPC frame.
+pub(crate) async fn notify_external_mutation(
+    mutation: &MutationSet,
+    cwd: &Path,
+    paths: &[PathBuf],
+) {
+    use agyrs_core::paths::canonicalize_best_effort;
+
+    if paths.is_empty() {
+        return;
+    }
+    let mut roots = mutation.affected_roots.clone();
+    if roots.is_empty() {
+        roots.push(cwd.to_path_buf());
+    }
+    roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
+    let mut groups: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
+    for path in paths {
+        let canon_path = canonicalize_best_effort(path);
+        let root = roots
+            .iter()
+            .find(|root| {
+                path.starts_with(root) || canon_path.starts_with(canonicalize_best_effort(root))
+            })
+            .cloned()
+            .unwrap_or_else(|| cwd.to_path_buf());
+        if let Some((_, grouped)) = groups
+            .iter_mut()
+            .find(|(group_root, _)| *group_root == root)
+        {
+            grouped.push(path.clone());
+        } else {
+            groups.push((root, vec![path.clone()]));
+        }
+    }
+    for (root, grouped) in groups {
+        crate::ipc::client::notify_external_writes(&root, &grouped).await;
+    }
 }
 
 /// Remove checkpoint-only path details from the protocol receipt. Invalidation

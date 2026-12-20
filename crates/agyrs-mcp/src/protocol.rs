@@ -3,7 +3,7 @@
 pub use crate::roots::sibling_workspace_roots;
 use crate::roots::{MAX_ACTIVE_ROOTS, add_active_root, extract_candidate_roots_for_tool};
 pub use crate::schema::{ToolListCache, apply_tool_metadata};
-use crate::tool_metadata::file_write_tools;
+use crate::tool_metadata::{file_write_tools, session_tools, workspace_root_tools};
 use agyrs_core::ToolOutput;
 use agyrs_core::args::{parse_maybe_json_array, parse_strict_optional_bool};
 use agyrs_core::budget::clamp_tool_output_to_wire_bytes;
@@ -40,11 +40,7 @@ pub fn is_file_write_tool(name: &str) -> bool {
 }
 
 pub(crate) fn is_session_tool(name: &str) -> bool {
-    is_file_write_tool(name)
-        || matches!(
-            name,
-            "checkpoint" | "changes" | "verify_delta" | "read_slices"
-        )
+    session_tools().contains(&name)
 }
 
 /// These tools record read coverage without accepting a session_id argument.
@@ -673,24 +669,12 @@ impl McpServer {
 }
 
 pub fn tool_needs_workspace_roots(name: &str, args: &Map<String, Value>) -> bool {
-    matches!(
-        name,
-        "apply_edits"
-            | "read_slices"
-            | "checkpoint"
-            | "changes"
-            | "rename_symbol"
-            | "inspect"
-            | "trace"
-            | "code_actions"
-            | "diagnostics"
-            | "semantic_refs"
-            | "lsp_status"
-    ) || (name == "analyze"
-        && matches!(
-            args.get("action").and_then(Value::as_str),
-            Some("diagnostics" | "semantic_refs" | "lsp_status")
-        ))
+    workspace_root_tools().contains(&name)
+        || (name == "analyze"
+            && matches!(
+                args.get("action").and_then(Value::as_str),
+                Some("diagnostics" | "semantic_refs" | "lsp_status")
+            ))
 }
 
 impl McpHandler for McpServer {

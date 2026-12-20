@@ -313,6 +313,7 @@ impl Request {
                 .map(|text| (ToolOutput::ok(text), crate::MutationSet::default()))
         } else {
             let mut changed_paths = Vec::new();
+            let mut committed_details = None;
             let (out, effects, rollback) = match restore::execute_rollback_snapshot(
                 &snapshot,
                 scope,
@@ -341,6 +342,20 @@ impl Request {
                     )
                 }
                 Ok(restore::RollbackExecOutcome::Committed(committed)) => {
+                    // Preserve the operation-level facts before formatting consumes
+                    // the commit receipt. `for_paths` alone cannot describe a
+                    // rollback rename, deletion, or newly restored entry.
+                    committed_details = Some(crate::MutationSet::from_plans(
+                        &committed.plans,
+                        &crate::commit::fs_ops::collect_writable_roots(
+                            (scope.norm_root, scope.canon_root),
+                            scope.extra_writable_dirs,
+                        )
+                        .unwrap_or_default(),
+                        scope.canon_root,
+                        crate::types::EditEffects::Applied,
+                        crate::RollbackState::Completed,
+                    ));
                     let suffix = record_committed(&snapshot.dir, &committed);
                     (
                         ToolOutput::ok(restore::format_rollback_committed(committed, &suffix)),
@@ -348,28 +363,44 @@ impl Request {
                         crate::RollbackState::Completed,
                     )
                 }
-                Err(err) => (
-                    ToolOutput::err(err),
-                    crate::types::EditEffects::Unknown,
-                    crate::RollbackState::Unknown,
-                ),
+                Err(err) => {
+                    // A conflict or validation failure before commit has no
+                    // disk effect. Do not advertise unknown dirty state unless
+                    // the rollback engine reported paths it may have touched.
+                    let mutated = !changed_paths.is_empty();
+                    (
+                        ToolOutput::err(err),
+                        if mutated {
+                            crate::types::EditEffects::Unknown
+                        } else {
+                            crate::types::EditEffects::None
+                        },
+                        if mutated {
+                            crate::RollbackState::Unknown
+                        } else {
+                            crate::RollbackState::NotRun
+                        },
+                    )
+                }
             };
-            let writable_roots = if !scope.allow_outside_cwd {
-                crate::commit::fs_ops::collect_writable_roots(
-                    (scope.norm_root, scope.canon_root),
-                    scope.extra_writable_dirs,
-                )
-                .unwrap_or_default()
-            } else {
-                Default::default()
-            };
-            let mutation = crate::MutationSet::for_paths(
+            let writable_roots = crate::commit::fs_ops::collect_writable_roots(
+                (scope.norm_root, scope.canon_root),
+                scope.extra_writable_dirs,
+            )
+            .unwrap_or_default();
+            let mut mutation = crate::MutationSet::for_paths(
                 changed_paths,
                 &writable_roots,
                 scope.canon_root,
                 effects,
                 rollback,
             );
+            if let Some(details) = committed_details {
+                mutation.created_paths = details.created_paths;
+                mutation.deleted_paths = details.deleted_paths;
+                mutation.renamed_paths = details.renamed_paths;
+                mutation.applied_edit_indices = details.applied_edit_indices;
+            }
             Ok((out, mutation))
         }
     }

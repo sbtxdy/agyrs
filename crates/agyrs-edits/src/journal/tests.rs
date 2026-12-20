@@ -2010,6 +2010,11 @@ async fn checkpoint_cross_path_rename_rollback_protects_external_before_path() {
             mutation.changed_paths
         );
     }
+    assert!(
+        !mutation.renamed_paths.is_empty(),
+        "rollback rename facts must be preserved in MutationSet: {:?}",
+        mutation
+    );
     assert_eq!(
         fs::read(e2e.join("a.txt")).expect("e2e a restored"),
         b"chain-start\n"

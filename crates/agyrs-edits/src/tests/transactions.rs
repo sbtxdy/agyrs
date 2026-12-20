@@ -5,7 +5,7 @@ use crate::commit::cas::verify_plans_unchanged_on_disk;
 use crate::commit::transaction::commit_planned_writes_with_hook;
 use crate::parse::validation::prepare_batch_entries;
 use crate::plan::planner::plan_batch_entries;
-use crate::run_apply_edits;
+use crate::{run_apply_edits, run_apply_edits_with_services_and_mutation};
 use agyrs_core::encoding::{DetectedEncoding, encode_text_buffer};
 use agyrs_core::process::find_windows_git_bash;
 use serde_json::json;
@@ -483,6 +483,30 @@ async fn rollback_on_verify_fail_restores_all_operations_and_keeps_changes_on_pa
         "orig-ov-src\n"
     );
     assert_eq!(fs::read_to_string(&new_path).expect("new"), "brand-new\n");
+}
+
+#[tokio::test]
+async fn clean_verify_rollback_does_not_report_created_paths() {
+    let dir = TestDir::new("verify-rollback-mutation-set");
+    let (out, mutation) = run_apply_edits_with_services_and_mutation(
+        &mut json!({
+            "edits": [{ "path": "new.txt", "create": "hello\n" }],
+            "verify": "exit 1",
+            "rollback_on_verify_fail": true
+        }),
+        dir.path(),
+        default_cfg(),
+        None,
+        crate::EditServices::default(),
+    )
+    .await;
+
+    assert!(out.is_error, "verify failure should be reported");
+    assert_eq!(mutation.effects, crate::EditEffects::None);
+    assert_eq!(mutation.rollback, crate::RollbackState::Completed);
+    assert!(mutation.changed_paths.is_empty());
+    assert!(mutation.created_paths.is_empty());
+    assert!(!dir.path().join("new.txt").exists());
 }
 
 #[test]

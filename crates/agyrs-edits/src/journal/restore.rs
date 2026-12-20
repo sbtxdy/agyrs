@@ -178,7 +178,12 @@ fn plan_restore(
             )))
         }
     } else {
-        PlanOp::Write { created: false }
+        // Restoring a file into an absent entry creates that directory entry
+        // from the perspective of downstream invalidation consumers. Keep the
+        // distinction so MutationSet can report creations accurately.
+        PlanOp::Write {
+            created: matches!(disk.image, Image::Absent),
+        }
     };
     let same_content = c.before.same_content(&disk.image);
     let mut plan = PlannedWrite::new(op, path.to_path_buf(), path.display().to_string());

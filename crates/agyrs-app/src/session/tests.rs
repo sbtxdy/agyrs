@@ -688,11 +688,7 @@ async fn unified_session_demotes_analyze_tools_from_mcp_while_keeping_ipc_only_c
     assert!(listed.contains(&"rename_symbol".to_string()));
     assert!(!listed.iter().any(|n| matches!(
         n.as_str(),
-        "diff_impact"
-            | "dep_graph"
-            | "affected_tests"
-            | "symbol_refs"
-            | "pack_context"
+        "diff_impact" | "dep_graph" | "affected_tests" | "symbol_refs" | "pack_context"
     )));
     assert!(all.code.has_ipc_tool("diff_impact"));
     assert!(all.code.has_ipc_tool("dep_graph"));

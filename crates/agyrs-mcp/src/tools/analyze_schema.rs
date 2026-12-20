@@ -197,10 +197,7 @@ mod tests {
     fn analyze_list_limits_match_the_parser_and_errors_name_the_offending_field() {
         let schema = build_analyze_definition(4096);
         let props = &schema["inputSchema"]["properties"];
-        for (field, limit) in [
-            ("include", MAX_PACK_GLOBS),
-            ("exclude", MAX_PACK_GLOBS),
-        ] {
+        for (field, limit) in [("include", MAX_PACK_GLOBS), ("exclude", MAX_PACK_GLOBS)] {
             let parse = |items: Value| {
                 let args = json!({(field): items});
                 parse_pack_from_json(&args).map(|_| ())
