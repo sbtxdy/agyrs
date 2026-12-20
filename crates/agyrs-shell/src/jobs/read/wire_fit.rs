@@ -25,7 +25,7 @@ pub(super) fn refit_paged_body_to_wire(
     // `add_cursor` appends continuation metadata after this function returns. Probe that final
     // shape before deciding the page already fits, otherwise the wrapper can clip the page after
     // its offsets were computed.
-    let final_payload_fits = if add_cursor {
+    let final_payload = if add_cursor {
         let cursor_body = ReadBody {
             payload: body.payload.clone(),
             resume: body.resume.clone(),
@@ -43,11 +43,11 @@ pub(super) fn refit_paged_body_to_wire(
             sync_read_hint_with_cursor(map, &metadata);
             map.extend(metadata);
         }
-        wire.fits(&payload, false)
+        payload
     } else {
-        wire.fits(&body.payload, false)
+        body.payload.clone()
     };
-    if final_payload_fits {
+    if wire.fits(&final_payload, false) {
         return;
     }
     let initial = body
@@ -111,18 +111,35 @@ pub(super) fn refit_paged_body_to_wire(
         (payload, resume)
     };
 
-    let mut lo = 1usize;
-    let mut hi = initial;
-    let mut best: Option<(Value, ReadResume, usize)> = None;
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let (candidate, resume) = render(mid);
-        if wire.fits(&candidate, false) {
-            best = Some((candidate, resume, mid));
-            lo = mid.saturating_add(1);
-        } else {
-            hi = mid.saturating_sub(1);
+    let search_fit = |budget: ShellWireBudget| -> Option<(Value, ReadResume, usize)> {
+        let mut lo = 1usize;
+        let mut hi = initial;
+        let mut best: Option<(Value, ReadResume, usize)> = None;
+        while lo <= hi {
+            let mid = lo + (hi - lo) / 2;
+            let (candidate, resume) = render(mid);
+            if budget.fits(&candidate, false) {
+                best = Some((candidate, resume, mid));
+                lo = mid.saturating_add(1);
+            } else {
+                hi = mid.saturating_sub(1);
+            }
         }
+        best
+    };
+
+    let mut best = search_fit(wire);
+    // When a structuredContent-enabled host has a tight cap (e.g. 1 KiB), even a 1-byte page
+    // cannot fit twice (text + structuredContent). The outer MCP wrapper drops structuredContent
+    // once the combined envelope exceeds the host limit, so refit against that text-only wire
+    // budget here so `next_offset`, `remaining`, `complete`, and `cursor` stay exact instead of
+    // handing an oversized page to emergency wrapper clipping.
+    if best.is_none() && wire.include_structured {
+        let text_only = wire.without_structured();
+        if text_only.fits(&final_payload, false) {
+            return;
+        }
+        best = search_fit(text_only);
     }
     if let Some((payload, resume, tail_bytes)) = best {
         body.payload = payload;

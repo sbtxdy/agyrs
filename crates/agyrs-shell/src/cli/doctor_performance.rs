@@ -29,7 +29,6 @@ struct Discovery {
     elapsed_us: u128,
     entries_scanned: usize,
     session_files: usize,
-    supervisor_files: usize,
     limit_reached: bool,
 }
 
@@ -81,10 +80,8 @@ fn scan_default_ipc(
         if pid.is_empty() || !pid.bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        match prefix {
-            "session" => sample.session_files += 1,
-            "supervisor" => sample.supervisor_files += 1,
-            _ => {}
+        if prefix == "session" {
+            sample.session_files += 1;
         }
     }
     sample.limit_reached = sample.entries_scanned == ENTRY_LIMIT;
@@ -170,12 +167,8 @@ async fn sample(
         if let Some(d) = discovery {
             text.push_str(&format!(
                 "\nDiscovery metadata  {} us, {}/{ENTRY_LIMIT} entries, limit reached={}\n\
-                 Registration files  {} session, {} supervisor",
-                d.elapsed_us,
-                d.entries_scanned,
-                d.limit_reached,
-                d.session_files,
-                d.supervisor_files
+                 Registration files  {} session",
+                d.elapsed_us, d.entries_scanned, d.limit_reached, d.session_files
             ));
         }
         text
@@ -210,14 +203,13 @@ mod tests {
         assert!(!antigravity.exists());
         fs::create_dir_all(&antigravity).unwrap();
         fs::write(antigravity.join("supervisor-12345.json"), "private").unwrap();
-        for (host, name, kind, sessions, supervisors) in [
-            (PerformanceHost::Codex, "codex", HostKind::Codex, 1, 0),
+        for (host, name, kind, sessions) in [
+            (PerformanceHost::Codex, "codex", HostKind::Codex, 1),
             (
                 PerformanceHost::Antigravity,
                 "antigravity",
                 HostKind::Antigravity,
                 0,
-                1,
             ),
         ] {
             let (json, exit) = probe(host, true).await.unwrap();
@@ -240,9 +232,8 @@ mod tests {
             );
             assert!(perf["elapsed_us"].is_u64());
             assert_eq!(perf["default_ipc"]["session_files"], sessions);
-            assert_eq!(perf["default_ipc"]["supervisor_files"], supervisors);
             assert!(plain.contains(name));
-            assert!(plain.contains(&format!("{sessions} session, {supervisors} supervisor")));
+            assert!(plain.contains(&format!("{sessions} session")));
         }
         assert_eq!(
             fs::read_to_string(codex.join("session-12345.json")).unwrap(),

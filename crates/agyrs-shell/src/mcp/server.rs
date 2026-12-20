@@ -364,13 +364,15 @@ impl McpSession {
         if is_tool_level_error_payload(&result) {
             return Ok(tool_error_json_for_host(result, None, self.host_profile()));
         }
-        let omit_unselected =
-            !req.wait_for_output && req.offset_bytes.is_none() && req.stderr_offset_bytes.is_none();
+        let forward_paged =
+            req.wait_for_output || req.offset_bytes.is_some() || req.stderr_offset_bytes.is_some();
+        let omit_unselected = !forward_paged;
         Ok(tool_read_ok_json(
             result,
             self.host_profile(),
             omit_unselected,
             req.stream,
+            forward_paged,
         ))
     }
 }

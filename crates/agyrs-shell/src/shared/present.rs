@@ -503,6 +503,11 @@ impl ShellWireBudget {
         self
     }
 
+    pub(crate) const fn without_structured(mut self) -> Self {
+        self.include_structured = false;
+        self
+    }
+
     pub(crate) fn fits(&self, payload: &Value, is_error: bool) -> bool {
         // Leave the same small envelope reserve used by the MCP response wrapper. The
         // foreground result is assembled before `previewOverlap` and host decorations are

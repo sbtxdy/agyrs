@@ -52,7 +52,7 @@ fn fit_retained_batch(
     let mixed = outcome.failed > 0 && outcome.succeeded > 0;
     // Explicit tails cannot be re-rendered as raw head/tail pairs by the passing-item fitter.
     let selected = items.iter().zip(&outcome.results).any(|(item, row)| {
-        (item.reserve_output_bytes.is_some() || item.request.options.selects_tail())
+        item.request.options.selects_tail()
             && INLINE_STREAM_KEYS
                 .iter()
                 .any(|key| non_empty_str_len(row, key) > 0)

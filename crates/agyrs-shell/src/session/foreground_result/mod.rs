@@ -39,8 +39,8 @@ use deferred_log::{DeferredScreenSpec, ScreenFitState, captured_streams, retain_
 use handoff_hint::{HandoffHintArgs, build_handoff_hint};
 use screen_fit::{
     exceeds_compact_screen_outcome, fit_outcome_to_compact_screen, fit_outcome_to_wire_budget,
-    shrink_non_head_outcome_to_budget, shrink_non_head_outcome_to_wire_budget,
-    tighten_handoff_to_compact_screen,
+    refit_final_wire_budget, shrink_non_head_outcome_to_budget,
+    shrink_non_head_wire_with_retention, tighten_handoff_to_compact_screen,
 };
 use serde_json::Value;
 use std::sync::Arc;
@@ -474,7 +474,15 @@ pub(crate) fn assemble_completed_result(
                 overlap = rendered.overlap;
                 head_next_offsets = rendered.head_next_offsets;
             } else {
-                shrink_non_head_outcome_to_wire_budget(&mut outcome, ctx, wire);
+                shrink_non_head_wire_with_retention(
+                    handle,
+                    ctx,
+                    snapshot,
+                    &mut outcome,
+                    wire,
+                    true,
+                    clipped_starts,
+                );
             }
         }
         if ctx.defer_screen_log() && !captured.is_empty() {
@@ -497,17 +505,14 @@ pub(crate) fn assemble_completed_result(
     if ctx.req.compact != Some(false) || ctx.fg_opts.defer_screen_log {
         outcome.preview_overlap = overlap.into_option();
     }
-    // `previewOverlap` is attached after the initial fit and is part of both the text and
-    // structuredContent copies on the wire. Recheck once the final outcome shape is complete so
-    // the response wrapper does not need to clip a tail marker or continuation field.
-    if let Some(wire) = ctx.fg_opts.wire_budget
-        && !wire.fits(
-            &serde_json::to_value(&outcome).expect("ExecOutcome serializes"),
-            false,
-        )
-    {
-        shrink_non_head_outcome_to_wire_budget(&mut outcome, ctx, wire);
-    }
+    refit_final_wire_budget(
+        handle,
+        ctx,
+        snapshot,
+        &mut outcome,
+        one_shot,
+        clipped_starts,
+    );
     let clean_success = outcome.is_clean_success();
     CompletedAssembly {
         payload: outcome.into_value(),
@@ -1033,6 +1038,96 @@ mod tests {
         assert_eq!(deferred_head_offset(true, false, Some(1800), 5467), Some(0));
         assert_eq!(deferred_head_offset(false, true, Some(1800), 5467), Some(0));
         assert_eq!(deferred_head_offset(true, true, Some(0), 5467), Some(0));
+    }
+
+    #[tokio::test]
+    async fn non_head_wire_trim_retains_log_id_for_dense_json_output() {
+        let Ok(bash) = detect_bash(false, Duration::from_secs(3), CancellationToken::new()).await
+        else {
+            let _ = crate::shared::require_env_test(
+                "non_head_wire_trim_retains_log_id_for_dense_json_output: Git Bash unavailable",
+            );
+            return;
+        };
+        let cwd = std::env::temp_dir();
+        let registry = JobRegistry::with_limits(RegistryLimits {
+            audit_target: AuditTarget::Disabled,
+            ..RegistryLimits::default()
+        });
+        let handle = launch(LaunchRequest {
+            runtime: Runtime::Bash,
+            executable: bash.path,
+            command: "sleep 30".to_string(),
+            cwd: cwd.clone(),
+            extra_env: Vec::new(),
+            env: Vec::new(),
+            stdin: None,
+            login: false,
+            options: ExecOptions::default(),
+            spill_dir: None,
+            stdout_tap: None,
+            stderr_tap: None,
+            reachable_exits: crate::shared::tools::ReachableExits::all_mcp(),
+        })
+        .await
+        .unwrap();
+        // The raw output fits the explicit tail preview, while JSON escaping plus the duplicated
+        // structuredContent copy exceeds the host wire budget. This forces the final non-head
+        // shrink path that must retain a lossless log handle first.
+        handle.stdout().push(&"\\\"".repeat(1_200).into_bytes());
+        let _job = registry
+            .register_job(JobRegistration {
+                mode: JobMode::Background,
+                audit_id: None,
+                runtime: Runtime::Bash,
+                command: "sleep 30".to_string(),
+                cwd: cwd.to_string_lossy().into_owned(),
+                handle: Arc::clone(&handle),
+                requested_timeout_ms: 60_000,
+                queued_ms: 0,
+                warnings: Vec::new(),
+                spawn_error: None,
+            })
+            .unwrap();
+        registry.kill_all_jobs().await;
+        let snapshot = handle.snapshot().expect("settled process snapshot");
+        let admitted = dummy_admitted(&cwd);
+        let req = ExecuteRequest {
+            command: "sleep 30".to_string(),
+            compact: Some(true),
+            options: ExecOptions {
+                tail_bytes: Some(3_000),
+                ..ExecOptions::default()
+            },
+            ..ExecuteRequest::default()
+        };
+        let fg_opts = ForegroundRunOpts {
+            wire_budget: Some(crate::shared::present::ShellWireBudget::new(
+                4_096, true, true,
+            )),
+            reachable_exits: crate::shared::tools::ReachableExits::all_mcp(),
+            ..ForegroundRunOpts::default()
+        };
+        let result = assemble_completed_result(
+            &handle,
+            &snapshot,
+            &CompletedResultContext {
+                admitted: &admitted,
+                req: &req,
+                fg_opts: &fg_opts,
+                queued_ms: 0,
+                registry: &registry,
+                shutdown_cancelled: false,
+                allow_screen_retention: true,
+                compactor: None,
+                verify_record: None,
+            },
+        );
+        let log_id = result.payload["log_id"]
+            .as_str()
+            .expect("wire trim must preserve log_id for recovery");
+        assert!(registry.get_log(log_id).is_some());
+        assert_eq!(result.payload["truncated"], true);
     }
 
     #[tokio::test]

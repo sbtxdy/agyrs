@@ -141,9 +141,10 @@ fn find_longest_clip_path(
     best: &mut Option<(Vec<PayloadPath>, usize)>,
 ) {
     match value {
-        Value::String(text) if is_clip_field(key) && text.len() > 64 => {
-            if best.as_ref().is_none_or(|(_, len)| text.len() > *len) {
-                *best = Some((path.clone(), text.len()));
+        Value::String(text) if is_clip_field(key) => {
+            let encoded = json_string_encoded_len(text);
+            if encoded > 64 && best.as_ref().is_none_or(|(_, len)| encoded > *len) {
+                *best = Some((path.clone(), encoded));
             }
         }
         Value::Object(map) => {
@@ -201,6 +202,171 @@ fn slice_suffix_for_json_budget(text: &str, max_encoded_bytes: usize) -> &str {
     &text[start..]
 }
 
+fn rewind_paged_continuation(
+    map: &mut Map<String, Value>,
+    clipped_stdout: bool,
+    clipped_stderr: bool,
+) {
+    if !clipped_stdout && !clipped_stderr {
+        return;
+    }
+    let mut rewound = false;
+    if clipped_stdout && let Some(start) = map.get("stdout_offset").cloned() {
+        map.insert("next_offset".to_owned(), start.clone());
+        if let Some(args) = map
+            .get_mut("cursor")
+            .and_then(Value::as_object_mut)
+            .and_then(|cursor| cursor.get_mut("arguments"))
+            .and_then(Value::as_object_mut)
+        {
+            args.insert("offset_bytes".to_owned(), start);
+        }
+        rewound = true;
+    }
+    if clipped_stderr && let Some(start) = map.get("stderr_offset").cloned() {
+        map.insert("next_stderr_offset".to_owned(), start.clone());
+        if let Some(args) = map
+            .get_mut("cursor")
+            .and_then(Value::as_object_mut)
+            .and_then(|cursor| cursor.get_mut("arguments"))
+            .and_then(Value::as_object_mut)
+        {
+            args.insert("stderr_offset_bytes".to_owned(), start);
+        }
+        rewound = true;
+    }
+    if rewound {
+        map.insert("complete".to_owned(), Value::Bool(false));
+        map.insert("truncated".to_owned(), Value::Bool(true));
+        if map.get("remaining").and_then(Value::as_u64) == Some(0) {
+            map.remove("remaining");
+        }
+        // `read_hint` may carry a stale next offset; drop it so callers use the rewound cursor or
+        // `stdout_offset`/`stderr_offset` rather than skipping clipped bytes.
+        map.remove("read_hint");
+    }
+}
+
+fn compact_batch_result_row(row: &Value) -> Value {
+    let Some(map) = row.as_object() else {
+        return row.clone();
+    };
+    let mut out = Map::new();
+    for key in [
+        "index",
+        "ok",
+        "exit_code",
+        "error_code",
+        "status",
+        "reason",
+        "log_id",
+        "job_id",
+        "truncated",
+    ] {
+        if let Some(value) = map.get(key) {
+            out.insert(key.to_owned(), value.clone());
+        }
+    }
+    Value::Object(out)
+}
+
+fn retain_batch_continuation_fields(
+    map: &Map<String, Value>,
+    is_error: bool,
+    include_structured: bool,
+    max_wire_bytes: usize,
+) -> Value {
+    let mut out = Map::new();
+    for key in [
+        "ok",
+        "all_rejected",
+        "total",
+        "succeeded",
+        "failed",
+        "handed_off",
+        "not_started",
+        "result_cursor",
+        "cursor",
+        "remaining",
+        "complete",
+    ] {
+        if let Some(value) = map.get(key) {
+            out.insert(key.to_owned(), value.clone());
+        }
+    }
+    out.insert("truncated".to_owned(), Value::Bool(true));
+
+    let fits = |candidate: &Map<String, Value>| -> bool {
+        response_wire_len(&wrap_tool_result(
+            Value::Object(candidate.clone()),
+            is_error,
+            include_structured,
+        )) <= max_wire_bytes
+    };
+
+    // Prioritize failing items and items carrying a `log_id`/`job_id` so the caller can always
+    // diagnose failures and recover full output via `log_read` / `job_wait`.
+    let mut kept_handle = out.contains_key("result_cursor") || out.contains_key("cursor");
+    if let Some(rows) = map.get("results").and_then(Value::as_array) {
+        let mut order: Vec<usize> = (0..rows.len()).collect();
+        order.sort_by_key(|&idx| {
+            let row = &rows[idx];
+            let failed = row.get("ok").and_then(Value::as_bool) == Some(false)
+                || row
+                    .get("exit_code")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|c| c != 0)
+                || row.get("error_code").is_some();
+            let has_handle = row.get("log_id").is_some() || row.get("job_id").is_some();
+            (!failed, !has_handle, idx)
+        });
+        let mut kept: Vec<Value> = Vec::new();
+        for idx in order {
+            let compact = compact_batch_result_row(&rows[idx]);
+            let mut trial = out.clone();
+            let mut trial_rows = kept.clone();
+            trial_rows.push(compact.clone());
+            trial.insert("results".to_owned(), Value::Array(trial_rows));
+            if fits(&trial) {
+                kept_handle |= compact.get("log_id").is_some() || compact.get("job_id").is_some();
+                kept.push(compact);
+            }
+        }
+        if !kept.is_empty() {
+            // Restore original batch index order for readability.
+            kept.sort_by_key(|row| row.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX));
+            out.insert("results".to_owned(), Value::Array(kept));
+        }
+    }
+
+    for key in [
+        "failure_summary",
+        "handoff_summary",
+        "not_started_summary",
+        "success_log_summary",
+    ] {
+        if let Some(value) = map.get(key) {
+            let mut trial = out.clone();
+            trial.insert(key.to_owned(), value.clone());
+            if fits(&trial) {
+                out = trial;
+            }
+        }
+    }
+
+    let hint = if kept_handle {
+        "Batch output truncated for the MCP wire budget. Use log_read with item log_id or exec_batch with result_cursor."
+    } else {
+        "Batch output truncated for the MCP wire budget. Reduce batch size or raise AGYRS_MAX_INLINE_BYTES."
+    };
+    let mut with_hint = out.clone();
+    with_hint.insert("hint".to_owned(), Value::String(hint.to_owned()));
+    if fits(&with_hint) {
+        out = with_hint;
+    }
+    Value::Object(out)
+}
+
 fn clip_json_string(text: &str, max_encoded_bytes: usize, keep_tail: bool) -> String {
     if json_string_encoded_len(text) <= max_encoded_bytes {
         return text.to_owned();
@@ -218,27 +384,36 @@ fn clip_json_string(text: &str, max_encoded_bytes: usize, keep_tail: bool) -> St
     const NOTICE: &str = "... [truncated for wire budget]";
     let notice_len = json_string_encoded_len(NOTICE);
     if notice_len >= max_encoded_bytes {
-        return if keep_tail {
-            slice_suffix_for_json_budget(text, max_encoded_bytes).to_owned()
-        } else {
-            slice_prefix_for_json_budget(text, max_encoded_bytes).to_owned()
-        };
+        return slice_prefix_for_json_budget(text, max_encoded_bytes).to_owned();
     }
     let prefix_budget = max_encoded_bytes
         .saturating_sub(notice_len)
         .saturating_add(2);
-    if keep_tail {
-        let tail = slice_suffix_for_json_budget(text, prefix_budget);
-        format!("{NOTICE}{tail}")
-    } else {
-        let prefix = slice_prefix_for_json_budget(text, prefix_budget);
-        format!("{prefix}{NOTICE}")
-    }
+    let prefix = slice_prefix_for_json_budget(text, prefix_budget);
+    format!("{prefix}{NOTICE}")
 }
 
-fn retain_continuation_fields(original: &Value) -> Value {
+fn retain_continuation_fields(
+    original: &Value,
+    is_error: bool,
+    include_structured: bool,
+    max_wire_bytes: usize,
+    forward_paged: bool,
+) -> Value {
     let mut out = Map::new();
     if let Some(map) = original.as_object() {
+        if map.contains_key("results")
+            || map.contains_key("result_cursor")
+            || map.contains_key("failure_summary")
+            || map.contains_key("total")
+        {
+            return retain_batch_continuation_fields(
+                map,
+                is_error,
+                include_structured,
+                max_wire_bytes,
+            );
+        }
         for key in [
             "ok",
             "exit_code",
@@ -260,11 +435,31 @@ fn retain_continuation_fields(original: &Value) -> Value {
                 out.insert(key.to_owned(), value.clone());
             }
         }
+        if forward_paged {
+            let had_stdout = map
+                .get("stdout")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            let had_stderr = map
+                .get("stderr")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            rewind_paged_continuation(&mut out, had_stdout, had_stderr);
+        }
     }
     out.insert("truncated".to_owned(), Value::Bool(true));
+    let has_continuation =
+        out.contains_key("log_id") || out.contains_key("read_hint") || out.contains_key("cursor");
     out.insert(
         "hint".to_owned(),
-        Value::String("Output truncated for the MCP wire budget. Use log_read with the supplied continuation.".to_owned()),
+        Value::String(
+            if has_continuation {
+                "Output truncated for the MCP wire budget. Use log_read with the supplied continuation."
+            } else {
+                "Output truncated for the MCP wire budget. Reduce requested output or raise AGYRS_MAX_INLINE_BYTES."
+            }
+            .to_owned(),
+        ),
     );
     Value::Object(out)
 }
@@ -274,7 +469,10 @@ fn fit_presented_to_wire(
     is_error: bool,
     include_structured: bool,
     max_wire_bytes: usize,
+    forward_paged: bool,
 ) -> Value {
+    let mut clipped_stdout = false;
+    let mut clipped_stderr = false;
     for _ in 0..64 {
         let candidate = wrap_tool_result(presented.clone(), is_error, include_structured);
         if response_wire_len(&candidate) <= max_wire_bytes {
@@ -287,29 +485,44 @@ fn fit_presented_to_wire(
             break;
         };
         let has_cursor = presented.get("cursor").is_some();
+        let last_key = path.last().and_then(|segment| match segment {
+            PayloadPath::Key(key) => Some(key.clone()),
+            PayloadPath::Index(_) => None,
+        });
         let Some(text) = string_at_path_mut(&mut presented, &path) else {
             break;
         };
         let current = json_string_encoded_len(text);
         let target = current.saturating_div(2).max(64);
-        // A wrapper-level emergency fit must keep the end of every stream field. Explicit tail
-        // selections and batch failure diagnostics commonly remain in `stdout`/`stderr` rather
-        // than the optional `*_tail` field, so prefix clipping can lose the only actionable marker.
-        let keep_tail = path.last().is_some_and(|segment| {
-            matches!(segment, PayloadPath::Key(key) if matches!(key.as_str(), "stdout_tail" | "stderr_tail"))
-        }) || (path_is_batch_result(&path)
-            || has_cursor)
-            && path.last().is_some_and(|segment| {
-                matches!(segment, PayloadPath::Key(key) if matches!(key.as_str(), "stdout" | "stderr"))
-            });
+        // Keep the end of tail-selected and batch diagnostic streams so failure markers survive,
+        // but never drop the head of a forward-paged log_read stream.
+        let keep_tail = matches!(last_key.as_deref(), Some("stdout_tail" | "stderr_tail"))
+            || (path_is_batch_result(&path) || (has_cursor && !forward_paged))
+                && matches!(last_key.as_deref(), Some("stdout" | "stderr"));
         let next = clip_json_string(text, target, keep_tail);
         if next == *text {
             break;
         }
         *text = next;
+        if forward_paged && path.len() == 1 {
+            match last_key.as_deref() {
+                Some("stdout") => clipped_stdout = true,
+                Some("stderr") => clipped_stderr = true,
+                _ => {}
+            }
+            if let Some(map) = presented.as_object_mut() {
+                rewind_paged_continuation(map, clipped_stdout, clipped_stderr);
+            }
+        }
     }
 
-    let fallback = retain_continuation_fields(&presented);
+    let fallback = retain_continuation_fields(
+        &presented,
+        is_error,
+        include_structured,
+        max_wire_bytes,
+        forward_paged,
+    );
     if response_wire_len(&wrap_tool_result(
         fallback.clone(),
         is_error,
@@ -328,22 +541,25 @@ fn wrap_tool_result_for_host(
     is_error: bool,
     include_structured: bool,
     host: HostProfile,
+    forward_paged: bool,
 ) -> Value {
     let direct = wrap_tool_result(presented.clone(), is_error, include_structured);
     if response_wire_len(&direct) <= host.inline_max_bytes {
         return direct;
     }
 
-    // The text form is the compatibility path for existing clients. Drop the duplicate
-    // structuredContent only when retaining both copies would exceed the host cap.
-    let include_structured = include_structured
-        && response_wire_len(&wrap_tool_result(presented.clone(), is_error, false))
-            > host.inline_max_bytes;
+    // The text form is the compatibility path for existing clients. Once the complete
+    // envelope is over the host cap, keep one representation while fitting the payload. Keeping
+    // `structuredContent` here would duplicate every byte of the presented JSON and can force
+    // the fitter to discard the useful result entirely when the text copy alone is already over
+    // budget. The compact text body remains valid JSON and carries the continuation handles.
+    let include_structured = false;
     let fitted = fit_presented_to_wire(
         presented,
         is_error,
         include_structured,
         host.inline_max_bytes,
+        forward_paged,
     );
     let result = wrap_tool_result(fitted, is_error, include_structured);
     if response_wire_len(&result) <= host.inline_max_bytes {
@@ -355,7 +571,7 @@ fn wrap_tool_result_for_host(
 
 /// Format a normal MCP JSON tool result, attaching `structuredContent` when enabled.
 pub fn tool_ok_json(payload: Value, host: HostProfile) -> Value {
-    tool_read_ok_json(payload, host, false, None)
+    tool_read_ok_json(payload, host, false, None, false)
 }
 
 /// Variant of [`tool_ok_json`] used by `log_read` and `job_wait` so unselected empty streams
@@ -365,6 +581,7 @@ pub(crate) fn tool_read_ok_json(
     host: HostProfile,
     omit_unselected_cursors: bool,
     selected_stream: Option<StreamSelection>,
+    forward_paged: bool,
 ) -> Value {
     let presented = present_mcp_payload(
         payload,
@@ -372,7 +589,13 @@ pub(crate) fn tool_read_ok_json(
         omit_unselected_cursors,
         selected_stream,
     );
-    wrap_tool_result_for_host(presented, false, include_structured(host), host)
+    wrap_tool_result_for_host(
+        presented,
+        false,
+        include_structured(host),
+        host,
+        forward_paged,
+    )
 }
 
 fn tool_error_text(text: String) -> Value {
@@ -460,7 +683,7 @@ pub(crate) fn tool_error_json_for_host(
     host: HostProfile,
 ) -> Value {
     let presented = present_mcp_payload(payload, use_compact(compact), false, None);
-    wrap_tool_result_for_host(presented, true, false, host)
+    wrap_tool_result_for_host(presented, true, false, host, false)
 }
 
 #[cfg(test)]
@@ -583,7 +806,7 @@ mod tests {
             false,
             None,
         );
-        let result = wrap_tool_result_for_host(presented, false, false, host);
+        let result = wrap_tool_result_for_host(presented, false, false, host, false);
         assert!(response_wire_len(&result) <= host.inline_max_bytes);
         let body: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -608,7 +831,7 @@ mod tests {
             "log_id": "log-structured",
             "read_hint": "log_read {\"log_id\":\"log-structured\",\"offset_bytes\":0}"
         });
-        let result = wrap_tool_result_for_host(presented, false, true, host);
+        let result = wrap_tool_result_for_host(presented, false, true, host, false);
         assert!(response_wire_len(&result) <= host.inline_max_bytes);
         let body: Value =
             serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -622,6 +845,188 @@ mod tests {
         if result.get("structuredContent").is_some() {
             assert!(response_wire_len(&result) <= host.inline_max_bytes);
         }
+    }
+
+    #[test]
+    fn host_wrapper_drops_structured_content_when_text_copy_also_exceeds_budget() {
+        let host = HostProfile {
+            kind: HostKind::Generic,
+            inline_max_bytes: 4_096,
+        };
+        // Real BatchOutcome payloads carry log handles per result row rather than at top level.
+        let presented = present_mcp_payload(
+            json!({
+                "ok": false,
+                "total": 2,
+                "succeeded": 1,
+                "failed": 1,
+                "handed_off": 0,
+                "not_started": 0,
+                "failure_summary": [{"index": 1, "exit_code": 7, "log_id": "log-batch-fail"}],
+                "results": [
+                    {
+                        "index": 0,
+                        "ok": true,
+                        "exit_code": 0,
+                        "stdout": "\"\\\n中文🚀".repeat(1_500),
+                        "log_id": "log-batch-dense"
+                    },
+                    {
+                        "index": 1,
+                        "ok": false,
+                        "exit_code": 7,
+                        "stderr": "boom",
+                        "log_id": "log-batch-fail"
+                    }
+                ]
+            }),
+            false,
+            false,
+            None,
+        );
+        let result = wrap_tool_result_for_host(presented, false, true, host, false);
+        assert!(response_wire_len(&result) <= host.inline_max_bytes);
+        assert!(result.get("structuredContent").is_none());
+        let body: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["total"], 2);
+        assert_eq!(body["failed"], 1);
+        let rows = body["results"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["log_id"], "log-batch-dense");
+        assert_eq!(rows[1]["log_id"], "log-batch-fail");
+    }
+
+    #[test]
+    fn batch_continuation_fallback_preserves_compact_results_and_log_ids_at_1kib() {
+        let host = HostProfile {
+            kind: HostKind::Generic,
+            inline_max_bytes: 1_024,
+        };
+        let rows: Vec<Value> = (0..8)
+            .map(|idx| {
+                json!({
+                    "index": idx,
+                    "ok": idx != 5,
+                    "exit_code": if idx == 5 { 7 } else { 0 },
+                    "stdout": "short-line",
+                    "stderr": if idx == 5 { "failed" } else { "" },
+                    "command": "echo short-line",
+                    "duration_ms": 12,
+                    "log_id": format!("log-item-{idx}"),
+                    "read_hint": format!("log_read {{\"log_id\":\"log-item-{idx}\",\"offset_bytes\":0}}")
+                })
+            })
+            .collect();
+        let presented = present_mcp_payload(
+            json!({
+                "ok": false,
+                "total": 8,
+                "succeeded": 7,
+                "failed": 1,
+                "handed_off": 0,
+                "not_started": 0,
+                "failure_summary": [{"index": 5, "exit_code": 7, "log_id": "log-item-5"}],
+                "results": rows
+            }),
+            false,
+            false,
+            None,
+        );
+        let result = wrap_tool_result_for_host(presented, false, true, host, false);
+        assert!(response_wire_len(&result) <= host.inline_max_bytes);
+        let body: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["total"], 8);
+        assert_eq!(body["failed"], 1);
+        assert_eq!(body["truncated"], true);
+        let kept = body["results"].as_array().expect("compact results kept");
+        assert!(!kept.is_empty());
+        assert!(
+            kept.iter()
+                .any(|row| row["index"] == 5 && row["log_id"] == "log-item-5"),
+            "failing item and log_id must survive 1 KiB batch fallback: {body}"
+        );
+    }
+
+    #[test]
+    fn forward_paged_emergency_clip_rewinds_offsets_and_never_claims_complete() {
+        let host = HostProfile {
+            kind: HostKind::Generic,
+            inline_max_bytes: 1_024,
+        };
+        let presented = present_mcp_payload(
+            json!({
+                "ok": true,
+                "log_id": "log-paged",
+                "stdout": "PREFIX_KEEP_ME_".to_owned() + &"\"\\\n".repeat(400),
+                "stdout_offset": 0,
+                "next_offset": 1215,
+                "remaining": 0,
+                "complete": true,
+                "cursor": {
+                    "tool": "log_read",
+                    "arguments": {"log_id": "log-paged", "offset_bytes": 1215}
+                }
+            }),
+            false,
+            false,
+            None,
+        );
+        let result = wrap_tool_result_for_host(presented, false, true, host, true);
+        assert!(response_wire_len(&result) <= host.inline_max_bytes);
+        let body: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            body["complete"], false,
+            "clipped page must never claim complete: {body}"
+        );
+        assert_eq!(
+            body["next_offset"], 0,
+            "clipped page must rewind next_offset: {body}"
+        );
+        if let Some(stdout) = body.get("stdout").and_then(Value::as_str) {
+            assert!(
+                stdout.starts_with("PREFIX_KEEP_ME_"),
+                "forward paged clip must keep prefix, got: {stdout:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tail_snapshot_emergency_clip_keeps_suffix_and_next_offset() {
+        let host = HostProfile {
+            kind: HostKind::Generic,
+            inline_max_bytes: 2_048,
+        };
+        let presented = present_mcp_payload(
+            json!({
+                "status": "running",
+                "still_running": true,
+                "stdout": "X".repeat(3_500) + "ready\n",
+                "stdout_offset": 5_500,
+                "next_offset": 9_006,
+                "complete": false,
+                "cursor": {
+                    "tool": "log_read",
+                    "arguments": {"job_id": "job-1", "offset_bytes": 9_006}
+                }
+            }),
+            true,
+            false,
+            None,
+        );
+        let result = wrap_tool_result_for_host(presented, false, false, host, false);
+        assert!(response_wire_len(&result) <= host.inline_max_bytes);
+        let body: Value =
+            serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["next_offset"], 9_006);
+        assert!(
+            body["stdout"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("ready\n")),
+            "tail snapshot must keep trailing marker: {body}"
+        );
     }
 
     #[test]

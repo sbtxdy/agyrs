@@ -2,7 +2,7 @@
 
 use super::deferred_log::{
     build_fit_read_hint, build_retained_log_reg, captured_streams, effective_head_end_offset,
-    ensure_log_record,
+    ensure_log_record, retain_for_wire_shrink,
 };
 use super::{
     CompletedResultContext, active_streams, effective_preview_budget, set_stream_tail,
@@ -218,13 +218,12 @@ fn try_fit_candidate(
     if ctx.compact_screen_budget().is_some() && wire_len > budget {
         return None;
     }
-    if let Some(wire) = ctx.fg_opts.wire_budget
-        && !wire.fits(
-            &serde_json::to_value(&candidate).expect("ExecOutcome serializes"),
-            false,
-        )
-    {
-        return None;
+    if let Some(wire) = ctx.fg_opts.wire_budget {
+        let overlap = (ctx.req.compact != Some(false) || ctx.fg_opts.defer_screen_log)
+            .then_some(&rendered.overlap);
+        if !wire.fits(&outcome_measure_value(&candidate, overlap), false) {
+            return None;
+        }
     }
 
     Some((
@@ -479,6 +478,8 @@ pub(super) fn shrink_non_head_outcome_to_wire_budget(
         clip_str_field(&mut cand.stderr, cap, keep_tail, &mut trunc);
         clip_opt_field(&mut cand.stdout_tail, cap, true, &mut trunc);
         clip_str_field(&mut cand.stdout, cap, keep_tail, &mut trunc);
+        // Any stream clip invalidates precomputed head/tail overlap offsets.
+        cand.preview_overlap = None;
         cand.truncated = trunc;
         let value = serde_json::to_value(&cand).expect("ExecOutcome serializes");
         wire.fits(&value, false).then_some(cand)
@@ -488,6 +489,7 @@ pub(super) fn shrink_non_head_outcome_to_wire_budget(
         outcome.stderr.clear();
         outcome.stdout_tail = None;
         outcome.stderr_tail = None;
+        outcome.preview_overlap = None;
         outcome.truncated = true;
         return;
     };
@@ -499,4 +501,66 @@ pub(super) fn shrink_non_head_outcome_to_wire_budget(
     }
     let est = (wire.max_wire_bytes / 2).clamp(1, hi);
     *outcome = binary_search_budget(&mut lo, &mut hi, best_zero, Some(est), try_cap);
+}
+
+pub(super) fn shrink_non_head_wire_with_retention(
+    handle: &ProcessHandle,
+    ctx: &CompletedResultContext<'_>,
+    snapshot: &ExitSnapshot,
+    outcome: &mut ExecOutcome,
+    wire: crate::shared::present::ShellWireBudget,
+    enabled: bool,
+    clipped_starts: (Option<u64>, Option<u64>),
+) {
+    let captured = captured_streams(handle);
+    retain_for_wire_shrink(
+        enabled,
+        handle,
+        ctx,
+        snapshot,
+        outcome,
+        &captured,
+        clipped_starts,
+    );
+    shrink_non_head_outcome_to_wire_budget(outcome, ctx, wire);
+}
+
+pub(super) fn refit_final_wire_budget(
+    handle: &ProcessHandle,
+    ctx: &CompletedResultContext<'_>,
+    snapshot: &ExitSnapshot,
+    outcome: &mut ExecOutcome,
+    one_shot: bool,
+    clipped_starts: (Option<u64>, Option<u64>),
+) {
+    let Some(wire) = ctx.fg_opts.wire_budget else {
+        return;
+    };
+    if wire.fits(
+        &serde_json::to_value(&*outcome).expect("ExecOutcome serializes"),
+        false,
+    ) {
+        return;
+    }
+    // Dropping optional `previewOverlap` metadata alone may restore wire fit without touching
+    // already-fitted stream text or overwriting an exact head `read_hint` back to offset 0.
+    if outcome.preview_overlap.is_some() {
+        let saved = outcome.preview_overlap.take();
+        if wire.fits(
+            &serde_json::to_value(&*outcome).expect("ExecOutcome serializes"),
+            false,
+        ) {
+            return;
+        }
+        outcome.preview_overlap = saved;
+    }
+    shrink_non_head_wire_with_retention(
+        handle,
+        ctx,
+        snapshot,
+        outcome,
+        wire,
+        !one_shot && !ctx.shutdown_cancelled,
+        clipped_starts,
+    );
 }

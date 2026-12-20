@@ -327,3 +327,25 @@ pub(super) fn retain_completed_log(
         outcome.read_hint = None;
     }
 }
+
+pub(super) fn retain_for_wire_shrink(
+    enabled: bool,
+    handle: &ProcessHandle,
+    ctx: &CompletedResultContext<'_>,
+    snapshot: &ExitSnapshot,
+    outcome: &mut ExecOutcome,
+    captured: &[&'static str],
+    clipped_starts: (Option<u64>, Option<u64>),
+) {
+    if enabled && !captured.is_empty() {
+        retain_completed_log(
+            handle,
+            ctx,
+            snapshot,
+            outcome,
+            captured,
+            (Some(0), Some(0)),
+            clipped_starts,
+        );
+    }
+}

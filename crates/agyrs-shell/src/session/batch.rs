@@ -44,8 +44,6 @@ use summary::{strip_passing_body, tag_result};
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BatchCommandItem {
-    #[serde(default)]
-    pub id: Option<String>,
     pub name: Option<String>,
     #[serde(
         default,
@@ -63,9 +61,6 @@ pub struct BatchCommandItem {
     pub timeout_ms: Option<u64>,
     pub login: Option<bool>,
     pub options: Option<ExecOptions>,
-    /// Best-effort priority for this preview within the shared compact response budget.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reserve_output_bytes: Option<usize>,
 }
 
 /// Request payload for `exec_batch`.
@@ -90,7 +85,6 @@ pub struct BatchRequest {
 pub struct PreparedBatchItem {
     pub name: Option<String>,
     pub request: ExecuteRequest,
-    pub(crate) reserve_output_bytes: Option<usize>,
     pub filter: Option<Regex>,
 }
 
@@ -452,7 +446,14 @@ pub(crate) async fn run_batch_with_ctx(
     };
 
     let limits = compact_screen_budget
-        .map(|screen| BatchBudget::new(screen, service.host_profile().inline_max_bytes));
+        .map(|screen| BatchBudget::new(screen, service.host_profile().inline_max_bytes))
+        .or_else(|| {
+            let wire = wire_budget?;
+            let initial = serde_json::to_value(&outcome).ok()?;
+            (!wire.fits(&initial, false)).then(|| {
+                BatchBudget::new(wire.max_wire_bytes, service.host_profile().inline_max_bytes)
+            })
+        });
     let mut result = if let Some(limits) = limits {
         fit_batch_to_compact_screen(
             &mut outcome,

@@ -4,7 +4,7 @@ use super::{BatchRequest, PreparedBatchItem};
 use crate::session::service::{OneShotExecInput, validate_execute_request_with_cache};
 use crate::shared::limits::{
     FOREGROUND_MS, MAX_BATCH_COMMANDS, MAX_CONCURRENCY, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
-    OUTPUT_CAP_BYTES, QUEUE_FLOOR_MS,
+    QUEUE_FLOOR_MS,
 };
 use regex::Regex;
 use std::collections::HashMap;
@@ -50,13 +50,6 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
     let mut prepared = Vec::with_capacity(req.commands.len());
 
     for (index, item) in req.commands.iter().enumerate() {
-        if let Some(bytes) = item.reserve_output_bytes
-            && !(1..=OUTPUT_CAP_BYTES).contains(&bytes)
-        {
-            return Err(format!(
-                "commands[{index}]: reserve_output_bytes must be between 1 and {OUTPUT_CAP_BYTES}."
-            ));
-        }
         if let Some(ref name) = item.name {
             let len = name.encode_utf16().count();
             if name.is_empty() || len > MAX_ITEM_NAME_UTF16 {
@@ -88,7 +81,6 @@ pub fn prepare_batch_items(req: &BatchRequest) -> Result<Vec<PreparedBatchItem>,
         prepared.push(PreparedBatchItem {
             name: item.name.clone(),
             request: effective,
-            reserve_output_bytes: item.reserve_output_bytes,
             filter: validated.filter,
         });
     }

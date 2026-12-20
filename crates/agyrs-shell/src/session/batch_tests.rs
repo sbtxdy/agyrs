@@ -79,6 +79,23 @@ fn prepare_batch_validates_bounds_and_tags_item_index() {
 }
 
 #[test]
+fn batch_rejects_retired_item_fields() {
+    for field in ["id", "reserve_output_bytes"] {
+        let request = serde_json::json!({
+            "commands": [{"command": "echo ok", field: if field == "id" {
+                serde_json::json!("legacy")
+            } else {
+                serde_json::json!(256)
+            }}]
+        });
+        assert!(
+            serde_json::from_value::<BatchRequest>(request).is_err(),
+            "retired field {field} must be rejected"
+        );
+    }
+}
+
+#[test]
 fn item_options_override_fields_and_validate_the_combination_before_launch() {
     let make_request = |item_options| {
         serde_json::from_value::<BatchRequest>(serde_json::json!({
