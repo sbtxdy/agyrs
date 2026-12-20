@@ -319,6 +319,31 @@ fn run_sandboxed_with_stdin(sandbox: &Path, args: &[&str], stdin_bytes: &[u8]) -
     child.wait_with_output().expect("wait child")
 }
 
+fn wait_for_hook_policy(state: &Path, expected_dir: &Path) {
+    let expected = expected_dir.to_string_lossy();
+    let policy_dir = state.join("plugin-data").join("hook-state");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let published = std::fs::read_dir(&policy_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("policy-"))
+            .filter_map(|entry| std::fs::read_to_string(entry.path()).ok())
+            .any(|contents| contents.replace("\\\\", "\\").contains(expected.as_ref()));
+        if published {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "hook policy was not published for {}",
+            expected_dir.display()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
 #[test]
 fn hook_codex_single_root_receipt_counts_unique_snapshots_and_can_be_silenced() {
     let ws = TempDirGuard::new("codex-receipt");
@@ -729,6 +754,9 @@ fn hook_policy_tracks_env_changes_and_live_hosts() {
             .read_line(&mut reply)
             .expect("reply");
         assert!(serde_json::from_str::<Value>(&reply).expect("response")["result"].is_object());
+        if !dirs.is_empty() {
+            wait_for_hook_policy(state.path(), &ws.path().join(dirs));
+        }
         host
     };
     let decision = |dir: &str| {
@@ -797,6 +825,7 @@ fn hook_pre_tool_post_tool_and_pre_invocation_end_to_end() {
     host_out.read_line(&mut line).expect("read init reply");
     let init_reply: Value = serde_json::from_str(line.trim()).expect("valid init json");
     assert_eq!(init_reply["id"], 1);
+    wait_for_hook_policy(state.path(), &ro_dir);
 
     let ws_str = ws.path().to_string_lossy().into_owned();
     let conv_id = "conv-hook-lifecycle-it";

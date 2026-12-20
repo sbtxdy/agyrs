@@ -1100,7 +1100,11 @@ mod tests {
                     exclude_tests: false,
                     max_chars: Some(16_000),
                     max_bytes: Some(16_000),
-                    deadline: Instant::now() + Duration::from_secs(10),
+                    // This fixture exercises deterministic focus selection, not the production
+                    // analysis budget. Keep enough headroom for a heavily loaded workspace test
+                    // process so a delayed cold walk does not turn into a misleading zero-file
+                    // result.
+                    deadline: Instant::now() + Duration::from_secs(60),
                 };
                 let out = execute_dep_graph_sync(opts, Arc::clone(&analyzer));
                 assert!(!out.is_error, "unexpected error: {}", out.text);
@@ -1141,7 +1145,7 @@ mod tests {
                 exclude_tests: false,
                 max_chars: Some(16_000),
                 max_bytes: Some(16_000),
-                deadline: Instant::now() + Duration::from_secs(10),
+                deadline: Instant::now() + Duration::from_secs(60),
             };
             let out = execute_dep_graph_sync(opts, Arc::clone(&analyzer));
             assert!(!out.is_error, "unexpected error: {}", out.text);
