@@ -6,22 +6,22 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+## [6.0.0] - 2026-12-20
+
 ### Added
 - Use `batch_search` with `output_mode:"totals"` or `agyrs search --mode totals` for per-query totals without file listings. Incomplete scans still report gaps.
-- Opt into ordered stdin with `job_start(interactive:true)` and `job_write` on the same MCP connection. Receipts cover EOF, timeouts and cancellation, including partial delivery.
-- Use `commands[].reserve_output_bytes` for priority batch previews. If statuses exceed the screen, read additional pages with `result_cursor` without running commands again. Omitted shell output can include source, diff and test anchors with raw log offsets.
+- Batch output is independently retained and can be recovered with `log_read` from each item's `log_id` without rerunning commands.
+- Batch previews are bounded by the host wire budget and expose cursors plus `log_id` for omitted output.
 - Request `preview_lines` for a single `read_slices` path or `agyrs read --preview-lines N`. The opt-in Antigravity hook (`-ReadPreviewLines N`) previews unbounded source reads and marks omissions.
 - Probe real Antigravity response limits with `verify-antigravity.mjs --boundary` and select non-default installation paths. The standalone Windows startup experiment compares supported launch paths.
 - Wave 2 builds call graphs on demand, reuses reverse indexes and traces paths in both directions. It tracks closures (`via_closure`), member calls and re-exports. `task_context` ranks Chinese queries with BM25 and reads more project manifests.
 - Structural search and rewrites now support Go, C, C++, C#, PowerShell, Java and Bash. Search adds variadic `$$$` captures, qualified symbol ranking, Chinese trigrams and more read-only Git queries.
 - Codex now uses adaptive output budgets, deduplicated receipts and expandable reads. Windows batches accept native `program` and `args`. Shell paging handles mixed encodings.
-- Wave 3 adds cached `plan_id` replay, optional `auto_mark`, allowlisted checks, multi-key JSONC edits and formatting for AST rewrites. Preview rollback with `dry_run` and confirm it with `plan_rev`. Verification records include redacted error labels. Resume deferred batches with `resume_id`.
+- Wave 3 adds cached `plan_id` replay, optional `auto_mark`, allowlisted checks, multi-key JSONC edits and formatting for AST rewrites. Preview rollback with `dry_run` and confirm it with `plan_rev`. Verification records include redacted error labels.
 - Added session read coverage, spill cursors for large `inspect` and `trace` reports, and the read-only `analyze` action `lsp_status`. C/C++ support discovers `clangd.exe` on local PATH entries outside the project with `--enable-config=false`. Set `AGYRS_LSP_CPP_BIN` to override discovery.
 - Extended PowerShell, batch, XML, SQL, YAML and JSON outlines. Windows diagnostics can check directories with `file-locks` and filter listeners with `port-listeners --all --process`.
-- Wave 4 introduces optional Windows features for sharing a read-only V3 index, reusing workspace and language services across hosts and receiving IOCP directory notifications. Each feature is opt-in.
+- Workspace Broker remains opt-in for sharing language services across hosts under the documented root and IPC isolation rules.
 - Added read-only `analyze(action: "patch_impact")` previews with input revisions, caller analysis and suggested tests. Added bounded `doctor --performance` diagnostics and file-lock attribution on matching command failures.
-- Added an optional `slim` build that omits the C#, PHP and Ruby parsers. `schema --manifest` reports the compiled grammars.
-- Codex supervisors started with `AGYRS_HOT_RELOAD=1` can switch managed versions during plugin sync. They check the executable SHA-256, tool schemas, metadata and grammar support before handing off. Use `-NoReload` to skip signaling both hosts.
 
 ### Removed
 - Retired `AGYRS_NATIVE_SCAN`. Workspaces use standard directory enumeration, including when native watching is enabled.
@@ -31,8 +31,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Codex guidance shows how to forward structured replies and recover clipped text. Antigravity points unfamiliar fixes to `task_context` and shows how to resume reads. Long queries now use declaration and function body evidence. Paired repair runs can share per-session tool permissions.
 - `schema --manifest` exposes `codex_default_tools` separately from capability profiles. Both installers check their defaults against the engine before writing configuration.
 - Shortened tool descriptions and the two quickstarts. See the [configuration reference](docs/configuration.md) for host settings and migration notes.
-- Foreground MCP execution can summarize long Cargo, pytest, Go and JavaScript test logs automatically, including recognized script wrappers. Set `options.verify_compact:"off"` to opt out. Retained logs and downstream batch inputs keep the original output.
-- Small, literal Git Bash pipelines and guarded reads can skip shell startup when the environment, tools and operands match the supported subset.
+- Foreground MCP execution can summarize long Cargo, pytest, Go and JavaScript test logs automatically, including recognized script wrappers. Set `options.verify_compact:"off"` to opt out. Retained logs keep the original output available through `log_read`.
+- Explicit `program + args` requests use the native path when the executable and policy checks permit it. Free-form `command` requests retain real Shell semantics.
 - Extracted `agyrs-build-info`, restored build script caching and switched from `chrono` to `jiff`. The build now shares tool metadata through `agyrs schema --manifest` and packages the scripts listed by `verify-release.ps1 -ListScripts`.
 - Managed Codex hooks launch the native executable. Custom hooks that call the old Python launcher should use the commands in `codex/hooks.json`.
 
@@ -40,8 +40,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Foreground results combine incomplete stdout and stderr capture warnings and flag a possible open pipe when descendants are still running.
 - Warn about unbound batch data, lost characters and size limits. Clear obsolete paired environment values. Hand-off audit records identify their trigger, and simple empty searches keep exit 1 with a no-match hint.
 - Aligned analysis limits, CLI hints and the bilingual examples with the supported arguments. Installation checks now compare the selected binary, including builds in a custom Cargo target directory.
-- Kept the shared broker alive when the initiating hot-reload host exits. Forwarded IPC writes now invalidate shared state, including when the broker pipe is briefly busy.
-- Fixed version discovery, repeated reloads and concurrent Codex switches. Compatible changes to parameter descriptions no longer block a switch.
+- Kept the shared broker alive when the initiating host exits. Forwarded IPC writes now invalidate shared state, including when the broker pipe is briefly busy.
+- Fixed version discovery and concurrent Codex switches. Compatible changes to parameter descriptions no longer block a switch.
 - Reported missing grammars in analysis, search and edit results. Strict syntax checks reject affected writes before publication. Preserved input revisions under tight patch preview budgets and honored anchors on insertion-only hunks.
 - Restored ordinary file operations within the active Codex worktree and recognized JavaScript standard output writes. Explicit read-only roots and protected paths remain guarded.
 - Fixed nonempty root removal notifications. Shared snapshots explicitly use the current user's SID as owner.

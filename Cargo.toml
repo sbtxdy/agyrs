@@ -17,7 +17,7 @@ members = [
 ]
 
 [workspace.package]
-version = "5.0.0"
+version = "6.0.0"
 edition = "2024"
 rust-version = "1.96"
 license = "MIT"
@@ -49,18 +49,18 @@ rc_buffer = "warn"
 multiple_unsafe_ops_per_block = "warn"
 
 [workspace.dependencies]
-agyrs-build-info = { version = "5.0.0", path = "crates/agyrs-build-info" }
-agyrs-core = { version = "5.0.0", path = "crates/agyrs-core" }
-agyrs-verify = { version = "5.0.0", path = "crates/agyrs-verify" }
-agyrs-search = { version = "5.0.0", path = "crates/agyrs-search", default-features = false }
-agyrs-outline = { version = "5.0.0", path = "crates/agyrs-outline", default-features = false }
-agyrs-edits = { version = "5.0.0", path = "crates/agyrs-edits", default-features = false }
-agyrs-snapshot = { version = "5.0.0", path = "crates/agyrs-snapshot" }
-agyrs-analyze = { version = "5.0.0", path = "crates/agyrs-analyze", default-features = false }
-agyrs-lsp = { version = "5.0.0", path = "crates/agyrs-lsp" }
-agyrs-mcp = { version = "5.0.0", path = "crates/agyrs-mcp", default-features = false }
-agyrs-shell = { version = "5.0.0", path = "crates/agyrs-shell" }
-agyrs-win32 = { version = "5.0.0", path = "crates/agyrs-win32" }
+agyrs-build-info = { version = "6.0.0", path = "crates/agyrs-build-info" }
+agyrs-core = { version = "6.0.0", path = "crates/agyrs-core" }
+agyrs-verify = { version = "6.0.0", path = "crates/agyrs-verify" }
+agyrs-search = { version = "6.0.0", path = "crates/agyrs-search", default-features = false }
+agyrs-outline = { version = "6.0.0", path = "crates/agyrs-outline", default-features = false }
+agyrs-edits = { version = "6.0.0", path = "crates/agyrs-edits", default-features = false }
+agyrs-snapshot = { version = "6.0.0", path = "crates/agyrs-snapshot" }
+agyrs-analyze = { version = "6.0.0", path = "crates/agyrs-analyze", default-features = false }
+agyrs-lsp = { version = "6.0.0", path = "crates/agyrs-lsp" }
+agyrs-mcp = { version = "6.0.0", path = "crates/agyrs-mcp", default-features = false }
+agyrs-shell = { version = "6.0.0", path = "crates/agyrs-shell" }
+agyrs-win32 = { version = "6.0.0", path = "crates/agyrs-win32" }
 
 aho-corasick = "1"
 base64 = "0.22"

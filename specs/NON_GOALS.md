@@ -21,7 +21,7 @@
 - **执行与环境**：每次执行均为干净冷启，不维护预热 shell 池；不自动改写用户命令文本；高危命令（`git push`/`reset --hard`/强删/写只读目录等）由内置门禁拦截并返回 `HOST_APPROVAL_REQUIRED` 引导改走宿主原生审批（Codex `exec_command`、Antigravity `run_command`、未知宿主仅提示审批流程），宿主识别不改变权限；Shell 输出不做凭据替换，外发前由宿主负责脱敏；审计记录、命令预览和诊断仍脱敏，`AGYRS_SHELL_SCRUB_ENV=1` 独立控制子进程环境清洗；UNC/网络路径永不写入本地缓存，本地 `PATH` 命中缓存须校验沿途目录 `mtime`（Bash 模式排除 `.com`，PowerShell 模式对齐 `Get-Verb` 与默认内置别名）；追加注册表 `Path` 严禁重排宿主 `PATH`，不覆盖非空 `LANG`/`LC_ALL`。纯库级 `exec::launch` 手动传入空 `env` 且无 `extra_env` 不作额外兜底。
 - **Wave 4 Shell 诊断与原生执行边界**：`exec` 仅在非零退出且错误文本命中已知文件占用特征时，可在 300 ms 预算内只读调用 Restart Manager 并以内联 `locked_by` 提示结果；不新增诊断 MCP 工具、不终止占用进程，超时或查询失败不得延迟或覆盖原始命令错误。显式 `program + args` 保留受策略约束的原生执行，`command` 始终交给真实 Shell，保持退出码、短路、管道和编码语义。无法确定时回退真实 Shell，不能改写或丢弃用户命令。暂停在进程内模拟 Bash 或扩展 GNU 工具语义。
 - **控制台与作业输入**：MCP 的标准句柄、可见窗口和任务间停止信号须相互隔离。后台作业只接受 `job_start` 提供的一次性 `stdin`，不保留交互式输入通道。`job_write` 与 `job_start(interactive:true)` 属于退役能力，调用工具返回迁移提示，严格 Schema 拒收 `interactive` 参数。普通执行不开放后续写入，停止生效后拒绝输入。禁止把输入正文写入审计。
-- **输出与批处理数据**：预览、摘要和预留预算只影响展示。MCP 自动摘要要能找回原文，区分零测试、跳过和失败。省略提示须表明覆盖范围和续读办法。`exec_batch` 只运行相互独立的命令，保留并发上限、`fail_fast`、每项结果和日志分页，不传递 `$OUT_*` / `$FILE_*`，不推断 DAG，也不支持 `resume_id`。精确字节通过 `raw_file:true` 交付。
+- **输出与批处理数据**：预览、摘要和预留预算只影响展示。MCP 自动摘要要能找回原文，区分零测试、跳过和失败。省略提示须表明覆盖范围和续读办法。`exec_batch` 只运行相互独立的命令，保留并发上限、`fail_fast`、每项结果和日志分页，不传递 `$OUT_*` / `$FILE_*`，不推断 DAG，也不支持 `resume_id`。精确字节通过返回的 `log_id` 和 `log_read` 续读交付。
 - **作业、分页与诊断**：不提供跨会话持久化作业；默认禁用 `job_wait` 时 `exec` 同步等待至多 `FOREGROUND_MS` 而不交接不可达 `job_id`；启用作业时仍不主动杀自然退出的后台子进程，不为淘汰后代启常驻轮询线程。随机偏移分页严禁 O(N) 重扫，UTF-16LE 窗口按偶字节边界对齐读取；等待超时返回可续传偏移；3 项独立诊断仅 CLI 触发、严格只读且脱敏，不宣称沙箱拦截。
 - **`.cmd`/`.bat` 直启回退边界**：`Pwsh` 遇同名 `.ps1` 遮蔽即跳过直启；`Bash` 仅放行无 MSYS POSIX 路径风险的显式 `.cmd`/`.bat` 调用，永不为裸命令名自动补全 `.cmd`/`.bat`；参数含 `"` 或非 `\t` 控制字符、批处理路径含控制/元字符或尾随 `\`、UNC 或 ≥248 UTF-16 码元 `cwd`、命令行超 `8,191` UTF-16 码元、或含 `%` 且显式设置 `CD` 环境变量时均静默回退真实 shell（`None`），缺失或无效 `COMSPEC` 亦干净回退。
 - **IOCP 与 Job 完成端口边界**：stdout/stderr 管道复用按需启停的共享 Win32 IOCP（64 KiB 单槽背压与 `CancelIoEx` 清理），到达 `EXIT_DRAIN_HARD_CAP_MS` 后释放 OS 句柄与缓冲而不杀自然退出的后台孙进程；若受限容器拒绝 `JobObjectAssociateCompletionPortInformation`，`ProcessHandle` 自动回退至 `WaitForSingleObject` 等待线程。
@@ -74,10 +74,10 @@
 
 - **搜索与解码极限**：`TailRing` 超 64 MiB 跨页回绕且遇跨页未闭合 ANSI 与半截 UTF-8 序列、无扩展名普通文件与 `DEFAULT_IGNORE_DIRS` 同名、显式 `encoding: "utf8"` 遇损坏 UTF-8 BOM 时损失解码保留 `\u{FEFF}`、以及超大仓触发 5 万文件 `exclude_tests` 回落共享路径列表均属明确接受的低频取舍。
 - **Git / AST 极低频形态**：Git 纯 `reftable` 引用存储后端与跨行/嵌套构造器调用启发式识别暂不纳入静态索引范围（`use {}` 万层极端病态嵌套沿用第 1 节上限守卫）。
-- **直启词法取舍**：`direct_spawn` 在 `Runtime::Pwsh` 下有意保留未加引号的单横线含 `.` 参数（如 `-Dfoo.bar=1`、`-I.`、`-mhttp.server`）为单个完整 `argv`，不复刻 `pwsh.exe` 按 `.` 拆分的词法怪癖。
+- **显式原生参数边界**：`program + args` 作为显式 argv 交给受策略约束的原生执行，不通过 PowerShell/Bash 词法猜测或改写参数。自由格式的 `command` 始终交给所选真实 Shell。
 
 ## 5. 暂缓工作与已知问题（非永久契约）
 
 - **暂缓**：冷建库异步取消。连续只读命令的跨调用自动提示暂缓，指南保留批处理建议。
 - **Windows 限制**：日志读者持有快照至读取结束，策略读取与原子发布共用锁。Restart Manager 每次最多等待 4 秒，已进入内核或驱动的查询可能继续占用最多 4 个进程内探测槽，直至系统返回。
-- **排空等待**：MCP stdio 收到 EOF 后为已取消请求保留 6 秒排空期，输出与畸形 `Content-Length` 帧排空各限 2 秒。热重载代理观察到宿主 EOF 后，在有界时间内交接排队请求，关闭 Worker 输入，再单独保留上述请求与输出排空时间。此时单次宿主写入限 2 秒。超时返回明确的传输错误。已进入系统调用的阻塞任务由操作系统调度，写入状态须据磁盘确认。
+- **排空等待**：MCP stdio 收到 EOF 后为已取消请求保留 6 秒排空期，输出与畸形 `Content-Length` 帧排空各限 2 秒。超时返回明确的传输错误。已进入系统调用的阻塞任务由操作系统调度，写入状态须据磁盘确认。

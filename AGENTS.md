@@ -2,7 +2,7 @@
 
 > 改动公共行为、跨 crate 契约、FFI/IOCP、并发锁/缓存、`PLUGIN_DATA`、Hook、`direct_spawn`/`.cmd`、`HOST_APPROVAL_REQUIRED`、懒启 LSP 或新增功能前，先核对 [`specs/NON_GOALS.md`](specs/NON_GOALS.md)；禁止编写违背 Non-Goals 的实现。
 
-> 阶段 0/1 v6 重构、Shell wire 预算或 `repo_map` 退役工作，还需先读 [`specs/REFACTOR_V6.md`](specs/REFACTOR_V6.md) 和 [`specs/REFACTOR_V6_BASELINE.md`](specs/REFACTOR_V6_BASELINE.md)。
+> v6 重构、Shell wire 预算或 `repo_map` 退役工作，还需先读 [`specs/REFACTOR_V6.md`](specs/REFACTOR_V6.md) 和 [`specs/REFACTOR_V6_BASELINE.md`](specs/REFACTOR_V6_BASELINE.md)。
 
 ## 从任务找代码
 
@@ -24,7 +24,7 @@
 - **决策边界**：工程细节自主推进；遇功能取舍、数据/安全风险或外部阻塞时暂停，给 2–3 方案及推荐项。
 - **大改**：涉及跨 crate 行为契约、写入/执行权限、事务或并发一致性时，交付前跑 L3 与独立审查。授权后用独立分支分步提交、合回 `main` 前打 `backup/` tag，**绝不自动推送**。
 - **熔断**：同一假设连续失败 2 次转只读，3 次停手给 2 个选项。仅在新证据推翻原假设后重新计数；换命令或参数不算新证据。大重构 **2 轮熔断**。
-- **精简与稳定期**：暂停新增独立 MCP 工具、扩展虚拟 Shell 和引入底层实验。冻结 DAG、交互作业等高级能力的功能扩张。允许修复、兼容维护、测试和精简。实验去留及解冻条件见 [技术取舍第 4 节](specs/NON_GOALS.md)。
+- **精简与稳定期**：暂停新增独立 MCP 工具、扩展虚拟 Shell 和引入底层实验。DAG、交互作业和复合文本等待已退役，暂不恢复。允许修复、兼容维护、测试和精简。实验去留及解冻条件见 [技术取舍第 4 节](specs/NON_GOALS.md)。
 - **工具评审**：解冻后新增工具前先说明既有工具或 `analyze` 动作为何不能复用。按宿主核对常驻集合、Schema 预算和权限，不通过抬高前缀上限容纳新工具。
 
 ## 校验与同步

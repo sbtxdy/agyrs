@@ -96,7 +96,7 @@ Match `cwd`/`session_id` and optional `checkpoint` or `baseline`. Use `current_i
 Search for `agyrs exec_batch`.
 <!-- agyrs:end -->
 - Batch 1-16 commands with a concurrency limit. Use `fail_fast` when later work should stop after the first failure.
-- For literal argv use `{"program":"node","args":["--version"]}`. Set `shell`/`login` only on scripts in mixed batches. Matching `mutex` tags serialize (case-insensitive).
+- For literal argv use `{"program":"node","args":["--version"]}`. Set `shell`/`login` only on scripts in mixed batches. Commands in a batch are independent and run under the configured concurrency limit.
 - Each command has an independent result and retained log. Check `verify_summary` and `log_id`.
 - Page with `result_cursor` alone. No commands run.
 - Retired dependency fields, cross-command output variables and `resume_id` are rejected by the strict schema.

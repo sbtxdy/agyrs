@@ -191,6 +191,13 @@ $RetiredEnvKeys = @(
     'AGYRS_SHELL_REDACT_OUTPUT'
 )
 
+function Test-RetiredReloadArg {
+    param([AllowNull()][string]$Argument)
+    if ([string]::IsNullOrWhiteSpace($Argument)) { return $false }
+    $name = ($Argument -split "=", 2)[0]
+    return $name -in @('--hot-reload', '--hot-reload-worker')
+}
+
 function Invoke-PluginEngine {
     param([string]$Image, [string[]]$Arguments, [string]$HostProfile, $ServerEnv, [string]$StdinText)
     $start = [Diagnostics.ProcessStartInfo]::new($Image)
@@ -670,6 +677,16 @@ function Install-BinaryWithHotSwap {
         [string]$BinDir
     )
     $leaf = Split-Path -Leaf $TargetPath
+    if (-not (Test-Path -LiteralPath $SourceExe -PathType Leaf)) {
+        throw "Release binary not found: $SourceExe"
+    }
+    # Stage and verify the bytes before touching the active installation.  The
+    # final move is same-directory, so Windows performs it as an atomic rename.
+    $sourceHash = Get-FileSha256Hex -Path $SourceExe
+    $stagingExe = Join-Path $BinDir "$leaf.new.$PID"
+    if (Test-Path -LiteralPath $stagingExe) {
+        Remove-Item -LiteralPath $stagingExe -Force -ErrorAction SilentlyContinue
+    }
 
     # Best-effort cleanup of stale renamed binaries from prior swaps.
     Get-ChildItem -LiteralPath $BinDir -Filter "$leaf.old.*" -ErrorAction SilentlyContinue | ForEach-Object {
@@ -677,17 +694,25 @@ function Install-BinaryWithHotSwap {
     }
 
     $backupExe = $null
-    if (Test-Path -LiteralPath $TargetPath) {
-        $stamp = "$(Get-Date -Format 'yyyyMMddHHmmssfff')-$PID"
-        $backupExe = Join-Path $BinDir "$leaf.old.$stamp"
-        Write-Host "==> Renaming active plugin binary -> $(Split-Path -Leaf $backupExe)" -ForegroundColor Cyan
-        Move-Item -LiteralPath $TargetPath -Destination $backupExe -Force
-    }
-
     try {
-        Write-Host "==> Copying release binary -> $TargetPath" -ForegroundColor Cyan
-        Copy-Item -LiteralPath $SourceExe -Destination $TargetPath -Force
+        Write-Host "==> Staging release binary -> $(Split-Path -Leaf $stagingExe)" -ForegroundColor Cyan
+        Copy-Item -LiteralPath $SourceExe -Destination $stagingExe -Force
+        $stagedHash = Get-FileSha256Hex -Path $stagingExe
+        if ($stagedHash -cne $sourceHash) {
+            throw "Staged release binary SHA-256 mismatch (expected $sourceHash, got $stagedHash)."
+        }
+        if (Test-Path -LiteralPath $TargetPath) {
+            $stamp = "$(Get-Date -Format 'yyyyMMddHHmmssfff')-$PID"
+            $backupExe = Join-Path $BinDir "$leaf.old.$stamp"
+            Write-Host "==> Renaming active plugin binary -> $(Split-Path -Leaf $backupExe)" -ForegroundColor Cyan
+            Move-Item -LiteralPath $TargetPath -Destination $backupExe -Force
+        }
+        Write-Host "==> Installing verified release binary -> $TargetPath" -ForegroundColor Cyan
+        [System.IO.File]::Move($stagingExe, $TargetPath)
     } catch {
+        if (Test-Path -LiteralPath $stagingExe) {
+            Remove-Item -LiteralPath $stagingExe -Force -ErrorAction SilentlyContinue
+        }
         if ($backupExe -and (Test-Path -LiteralPath $backupExe)) {
             if (Test-Path -LiteralPath $TargetPath) {
                 Remove-Item -LiteralPath $TargetPath -Force -ErrorAction SilentlyContinue
@@ -843,7 +868,7 @@ function Render-McpConfigJson {
             $unified | Add-Member -NotePropertyName args -NotePropertyValue $argv -Force
             $updatedSelection = $true
         }
-        $retiredArgs = @($argv | Where-Object { $_ -notin @("--hot-reload", "--hot-reload-worker") })
+        $retiredArgs = @($argv | Where-Object { -not (Test-RetiredReloadArg ([string]$_)) })
         if ($retiredArgs.Count -ne $argv.Count) {
             $argv = $retiredArgs
             $unified | Add-Member -NotePropertyName args -NotePropertyValue $argv -Force
@@ -856,6 +881,16 @@ function Render-McpConfigJson {
                     $existingEnv.PSObject.Properties.Remove($property.Name)
                     $updatedSelection = $true
                 }
+            }
+            # Migrate the pre-v6 Bash alias even on the in-place fast path.  This
+            # path intentionally returns before rebuilding the environment map.
+            $legacyBash = $existingEnv.PSObject.Properties['AGYRS_SHELL_BASH']
+            if ($null -ne $legacyBash) {
+                if ($null -eq $existingEnv.PSObject.Properties['AGYRS_BASH']) {
+                    $existingEnv | Add-Member -NotePropertyName AGYRS_BASH -NotePropertyValue $legacyBash.Value -Force
+                }
+                $existingEnv.PSObject.Properties.Remove('AGYRS_SHELL_BASH')
+                $updatedSelection = $true
             }
         }
         $existingEnvVars = Get-ConfigField $unified env_vars
@@ -907,7 +942,7 @@ function Render-McpConfigJson {
         $sourceEntry = $unified
         if ($correctCommand -and $SkipShell -and $current.Profile -eq "code" -and
             -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash -and
-            -not ($current.OtherArgs | Where-Object { $_ -in @("--hot-reload", "--hot-reload-worker") })) {
+            -not ($current.OtherArgs | Where-Object { Test-RetiredReloadArg ([string]$_) })) {
             $existingEnv = Get-ConfigField $unified env
             $hasRetiredEnv = $false
             if ($null -ne $existingEnv) {
@@ -1008,7 +1043,7 @@ function Render-McpConfigJson {
         }
     }
 
-    $extrasWithoutRetiredReload = @($extras | Where-Object { $_ -notin @("--hot-reload", "--hot-reload-worker") })
+    $extrasWithoutRetiredReload = @($extras | Where-Object { -not (Test-RetiredReloadArg ([string]$_)) })
     $isDefaultAll = ($profile -eq "all") -and (-not $readOnlyMerged) `
         -and (Test-SameStringSet -A $enabled -B $ToolManifest.profiles.all) `
         -and (Test-SameStringSet -A $eager -B $ToolManifest.default_eager_tools)
@@ -1372,6 +1407,12 @@ try {
     $beforeEntry = if ($DryRun -and $null -ne $existingConfig) {
         Get-ConfigField (Get-ConfigField ($existingJson | ConvertFrom-Json) mcpServers) agyrs
     }
+    # Render-McpConfigJson updates an existing document in place. Keep an
+    # untouched snapshot so upgrade notices still describe settings that the
+    # migration removes from the rendered config.
+    $preservedConfig = if ($null -ne $existingConfig -and -not $ForceTemplates) {
+        $existingJson | ConvertFrom-Json
+    }
     $renderedConfig = Render-McpConfigJson -Template $template -Existing $existingConfig -ReplaceTemplates:$ForceTemplates
     $configDoc = if ($null -ne $renderedConfig) { $renderedConfig | ConvertFrom-Json } else { $existingConfig }
     $candidateSelection = Read-ToolSelection $configDoc.mcpServers.agyrs
@@ -1421,7 +1462,7 @@ try {
             Write-Host "[DryRun] mcpServers.agyrs unchanged"
         }
         if ($null -ne $existingConfig -and -not $ForceTemplates) {
-            $upgradeHints = @(Get-PreservedMcpUpgradeHints -ConfigDoc $configDoc -ShellEnabled:$HasShell)
+            $upgradeHints = @(Get-PreservedMcpUpgradeHints -ConfigDoc $preservedConfig -ShellEnabled:$HasShell)
             if ($upgradeHints.Count -gt 0) {
                 $hintNames = $upgradeHints -replace '=.*$', ''
                 Write-Host "[DryRun] NOTICE: Review preserved settings ($($hintNames -join '; '))." -ForegroundColor Yellow
@@ -1537,7 +1578,7 @@ try {
         if (Test-Path -LiteralPath $savedConfig) { Remove-Item -LiteralPath $savedConfig -Force }
     }
     if ($null -ne $existingConfig -and -not $ForceTemplates) {
-        $upgradeHints = @(Get-PreservedMcpUpgradeHints -ConfigDoc $configDoc -ShellEnabled:$HasShell)
+        $upgradeHints = @(Get-PreservedMcpUpgradeHints -ConfigDoc $preservedConfig -ShellEnabled:$HasShell)
         if ($upgradeHints.Count -gt 0) {
             Write-Host "NOTICE: Existing mcp_config.json was preserved without overwriting ($($upgradeHints -join '; ')). Review mcp_config.json manually or pass -ForceTemplates to restore defaults." -ForegroundColor Yellow
         }
