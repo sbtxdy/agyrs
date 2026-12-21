@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Fixed
+- Keep filtered log matches, byte offsets, batch output and job handles recoverable within the host response limit. Follow the returned cursor to read additional job IDs.
+- Refresh language diagnostics after Windows case-only renames and writes under a nested writable directory shared by two hosts.
+- Migrate old tool selections and Bash overrides during plugin upgrades. Report differences between custom Codex hooks and the installed cache.
+
 ## [6.0.0] - 2026-12-20
 
 ### Added
@@ -25,7 +30,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Removed
 - Retired `AGYRS_NATIVE_SCAN` and `AGYRS_NATIVE_WATCH`. Workspaces use standard directory enumeration, `notify` directory watching and snapshot validation.
-- Retired the experimental `AGYRS_INDEX_USN` switch. Shared snapshots still validate source files. Old journal cursors are ignored and left intact.
+- Retired `AGYRS_INDEX_USN` and shared V3 snapshots. Private indexes validate source files. Old journal cursors are ignored and left intact.
+- Retired standalone `repo_map`, hot reload, slim builds, interactive jobs, text readiness and batch dependencies. See the [v6 migration notes](docs/configuration.md#experiments-and-migration--实验与迁移).
 
 ### Changed
 - Codex guidance shows how to forward structured replies and recover clipped text. Antigravity points unfamiliar fixes to `task_context` and shows how to resume reads. Long queries now use declaration and function body evidence. Paired repair runs can share per-session tool permissions.
@@ -38,13 +44,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 - Foreground results combine incomplete stdout and stderr capture warnings and flag a possible open pipe when descendants are still running.
-- Warn about unbound batch data, lost characters and size limits. Clear obsolete paired environment values. Hand-off audit records identify their trigger, and simple empty searches keep exit 1 with a no-match hint.
+- Warn about lost characters and size limits. Hand-off audit records identify their trigger, and simple empty searches keep exit 1 with a no-match hint.
 - Aligned analysis limits, CLI hints and the bilingual examples with the supported arguments. Installation checks now compare the selected binary, including builds in a custom Cargo target directory.
 - Kept the shared broker alive when the initiating host exits. Forwarded IPC writes now invalidate shared state, including when the broker pipe is briefly busy.
-- Fixed version discovery and concurrent Codex switches. Compatible changes to parameter descriptions no longer block a switch.
+- Fixed version discovery during plugin upgrades.
 - Reported missing grammars in analysis, search and edit results. Strict syntax checks reject affected writes before publication. Preserved input revisions under tight patch preview budgets and honored anchors on insertion-only hunks.
 - Restored ordinary file operations within the active Codex worktree and recognized JavaScript standard output writes. Explicit read-only roots and protected paths remain guarded.
-- Fixed nonempty root removal notifications. Shared snapshots explicitly use the current user's SID as owner.
+- Fixed nonempty root removal notifications.
 
 ## [5.0.0] - 2026-12-13
 

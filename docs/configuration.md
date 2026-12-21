@@ -89,7 +89,13 @@ Codex 透传工作区 Broker 开关，默认关闭。按场景开启，移除设
   旧 Bash 别名请迁移到首选变量。已停用的两个开关不能放宽权限或隐藏输出。
 - `AGYRS_HOT_RELOAD` and the `--hot-reload` / `--hot-reload-worker` arguments are retired. Plugin synchronization removes them from preserved host configurations. A running MCP process keeps serving until it exits, and a newly started session loads the replacement binary.
   `AGYRS_HOT_RELOAD` 以及 `--hot-reload` / `--hot-reload-worker` 参数已退役。插件同步会从保留的宿主配置中主动剥离它们。正在运行的 MCP 进程继续服务到自然退出，新会话加载替换后的二进制。
-- `job_write`, `job_start(interactive:true)`, `exec_batch` dependency fields (`after`, `after_any`, `finally`, `$OUT_*`, `$FILE_*`, `resume_id`) and composite text waits (`ready.text`, `abort_on_text`, `abort_on_error`) are retired. The strict schemas reject the parameter-level items, while calls to the retired `job_write` tool return a migration hint.
-  `job_write`、`job_start(interactive:true)`、`exec_batch` 依赖字段（`after`、`after_any`、`finally`、`$OUT_*`、`$FILE_*`、`resume_id`）以及复合文本等待（`ready.text`、`abort_on_text`、`abort_on_error`）已退役。严格 Schema 会拒收参数级退役项，调用已退役的 `job_write` 工具会返回迁移提示。
+- Replace `repo_map` with `analyze(action:"task_context")`, then use `dep_graph` or `quick_outline` for details. The CLI equivalents are `agyrs analyze task_context`, `agyrs dep-graph` and `agyrs outline`.
+  原 `repo_map` 调用先用 `task_context` 定位，再按需查依赖或源码大纲。
+- Replace `job_write` and `interactive:true` with one-shot `stdin`. Use `ready.port` for service startup and `wait_for_output` for new output. Remove `ready.text`, `abort_on_text` and `abort_on_error`. Sync removes `job_write` from a mixed tool list. If it was your only tool, select supported tools before upgrading.
+  任务启动时一次传入标准输入。等待端口用 `ready.port`，等待新输出用 `wait_for_output`。同步会从混合工具名单中移除 `job_write`。若原来只启用这一项，升级前请先选择可用工具。
+- If `job_list` returns a cursor, pass its `result_cursor` alone on the same connection. For multi-job `job_wait`, `by_input_order:true` means `jobs` and the optional `statuses` array follow `job_ids` in order.
+  作业列表有后续页时，在同一连接上仅传返回的 `result_cursor`。等待多个作业时，若返回 `by_input_order:true`，按请求中 `job_ids` 的顺序对应 `jobs` 和可选的 `statuses` 数组。
+- `exec_batch` rejects `id`, `after`, `after_any`, `inputs`, `raw_file`, `finally`, `mutex`, `reserve_output_bytes` and `resume_id`. Use separate calls for dependent work and `log_read` for omitted output. Shells still expand `$OUT_*` and `$FILE_*` as ordinary variables. agyrs no longer supplies their values.
+  批处理仅运行独立命令，上述旧字段会被拒收。依赖步骤请放在同一命令内或分次调用并显式传值。命令中的 `$OUT_*` 和 `$FILE_*` 按普通环境变量解析，可能为空。预览不全时凭 `log_id` 续读。
 - Leave `AGYRS_IPC_ENDPOINT`, `AGYRS_IPC_TOKEN`, `AGYRS_SHELL_COMMAND_SCRIPT` and `AGYRS_SHELL_COMMAND_SOURCE` to the runtime.
   端点、令牌和命令传递变量由运行时管理，请勿写入共享配置或日志。

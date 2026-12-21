@@ -25,7 +25,7 @@ use agyrs_analyze::{
 };
 use agyrs_core::limits::{DEFAULT_INLINE_MAX_BYTES, MCP_CALL_BUDGET_SEC, MIN_INLINE_MAX_BYTES};
 use agyrs_outline::TreeSitterAstAnalyzer;
-use clap::{FromArgMatches, Parser};
+use clap::{CommandFactory, FromArgMatches, Parser};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
@@ -235,13 +235,13 @@ pub(super) fn help_text(action: Option<&str>) -> String {
     text
 }
 
+const RETIRED_MAP: &str =
+    "action 'repo_map' is retired; use task_context with dep_graph and outline instead.";
+
 fn parse_action_flag(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed == "repo_map" {
-        return Err(
-            "action 'repo_map' is retired; use task_context with dep_graph and outline instead."
-                .to_owned(),
-        );
+        return Err(RETIRED_MAP.to_owned());
     }
     if ANALYZE_ACTIONS.contains(&trimmed) {
         Ok(trimmed.to_owned())
@@ -309,13 +309,57 @@ struct ParsedAnalyzeCli {
     common: CommonCliFlags,
 }
 
+// Recognize v5 flag arity only on the error path. This keeps a later --action
+// authoritative and avoids mistaking a query, path or flag value for an action.
+fn analyze_usage_error(args: &[String], error: CliOutcome) -> CliOutcome {
+    use clap::{Arg, ArgAction};
+
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "repo_map" | "--action=repo_map"))
+        && let Ok(legacy) = AnalyzeCliArgs::command()
+            .no_binary_name(true)
+            .args_override_self(true)
+            .arg(Arg::new("mode").long("mode").short('m'))
+            .arg(
+                Arg::new("focus")
+                    .long("focus")
+                    .action(ArgAction::Append)
+                    .allow_hyphen_values(true),
+            )
+            .arg(
+                Arg::new("exported-only")
+                    .long("exported-only")
+                    .num_args(0..=1)
+                    .require_equals(true),
+            )
+            .arg(
+                Arg::new("all-symbols")
+                    .long("all-symbols")
+                    .action(ArgAction::SetTrue),
+            )
+            .mut_arg("action", |arg| {
+                arg.value_parser(clap::value_parser!(String))
+            })
+            .try_get_matches_from(args)
+        && legacy
+            .get_one::<String>("action")
+            .or_else(|| legacy.get_one::<String>("positionals"))
+            .is_some_and(|action| action == "repo_map")
+    {
+        return CliOutcome::usage_err(format!("Error: {RETIRED_MAP}"));
+    }
+    error
+}
+
 fn parse_analyze_cli(args: &[String]) -> Result<Option<ParsedAnalyzeCli>, CliOutcome> {
     let normalized = normalize_from_deps_args(args);
     let Some((cli, paths)) =
         parse_subcommand_args_with::<AnalyzeCliArgs, _>("analyze", &normalized, |matches| {
             let paths = ordered_paths(matches, "positionals", !matches.contains_id("action"));
             Ok((AnalyzeCliArgs::from_arg_matches_mut(matches)?, paths))
-        })?
+        })
+        .map_err(|err| analyze_usage_error(&normalized, err))?
     else {
         return Ok(None);
     };
