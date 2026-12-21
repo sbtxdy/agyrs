@@ -75,8 +75,18 @@ impl LspClient {
         let seq_before = self.transport.diagnostic_sequence();
         let mut events = Vec::new();
         let mut seen = HashSet::new();
-        for path in paths {
-            let canon = canonicalize_best_effort(path);
+        // IPC and transaction receipts can order either spelling first. Process the
+        // old name before deduplicating the shared Windows document key.
+        let mut entries: Vec<_> = paths
+            .iter()
+            .map(|path| {
+                let canon = canonicalize_best_effort(path);
+                let old = old_case_uri(path, &canon);
+                (canon, old)
+            })
+            .collect();
+        entries.sort_by_key(|(_, old)| old.is_none());
+        for (canon, old) in entries {
             let uri = path_to_file_uri(&canon)
                 .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
             let metadata = match std::fs::metadata(&canon) {
@@ -113,7 +123,6 @@ impl LspClient {
                 continue;
             }
             let key = open_doc_key(&canon);
-            let old = old_case_uri(path, &canon);
             if let Some(old_uri) = &old {
                 events.push(json!({"uri": old_uri, "type": DELETED}));
             }

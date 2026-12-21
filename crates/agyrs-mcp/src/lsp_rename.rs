@@ -465,14 +465,10 @@ async fn run_rename_symbol_inner(
     let (mut out, mutation) = edits
         .apply_request_with_cancel_and_mutation(req, cwd, cfg, analyzer, &call)
         .await;
-    let mut notification_paths = mutation.changed_paths.clone();
-    notification_paths.extend(mutation.possible_dirty_paths.iter().cloned());
-    notification_paths.sort();
-    notification_paths.dedup();
-    if !dry_run && !notification_paths.is_empty() {
-        notify_after_mutation(&mutation, cwd, call.clone()).await;
+    if !dry_run {
+        notify_after_mutation(&mutation, cwd, call).await;
         if notify_external {
-            notify_external_mutation(&mutation, cwd, &notification_paths).await;
+            crate::ipc::client::notify_external_mutation(&mutation, cwd, None).await;
         }
     }
     let prefix = format!(
@@ -569,10 +565,7 @@ pub(crate) async fn notify_after_mutation(
     cwd: &Path,
     call: ToolCallOverrides,
 ) {
-    let mut paths = mutation.changed_paths.clone();
-    paths.extend(mutation.possible_dirty_paths.iter().cloned());
-    paths.sort();
-    paths.dedup();
+    let paths = crate::ipc::client::mutation_paths(mutation);
     if paths.is_empty() {
         return;
     }
@@ -580,48 +573,6 @@ pub(crate) async fn notify_after_mutation(
     created.sort();
     created.dedup();
     notify_after_write(&paths, created, cwd, call).await;
-}
-
-/// Forward external invalidations per affected workspace root. A single `cwd`
-/// is insufficient for an edit batch that spans sibling repositories because
-/// resident sessions discover peers from the root carried by the IPC frame.
-pub(crate) async fn notify_external_mutation(
-    mutation: &MutationSet,
-    cwd: &Path,
-    paths: &[PathBuf],
-) {
-    use agyrs_core::paths::canonicalize_best_effort;
-
-    if paths.is_empty() {
-        return;
-    }
-    let mut roots = mutation.affected_roots.clone();
-    if roots.is_empty() {
-        roots.push(cwd.to_path_buf());
-    }
-    roots.sort_by_key(|root| std::cmp::Reverse(root.components().count()));
-    let mut groups: Vec<(PathBuf, Vec<PathBuf>)> = Vec::new();
-    for path in paths {
-        let canon_path = canonicalize_best_effort(path);
-        let root = roots
-            .iter()
-            .find(|root| {
-                path.starts_with(root) || canon_path.starts_with(canonicalize_best_effort(root))
-            })
-            .cloned()
-            .unwrap_or_else(|| cwd.to_path_buf());
-        if let Some((_, grouped)) = groups
-            .iter_mut()
-            .find(|(group_root, _)| *group_root == root)
-        {
-            grouped.push(path.clone());
-        } else {
-            groups.push((root, vec![path.clone()]));
-        }
-    }
-    for (root, grouped) in groups {
-        crate::ipc::client::notify_external_writes(&root, &grouped).await;
-    }
 }
 
 /// Remove checkpoint-only path details from the protocol receipt. Invalidation
