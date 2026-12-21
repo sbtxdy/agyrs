@@ -236,6 +236,60 @@ test('local CLI with a nested writable directory invalidates both verified peer 
   }
 })
 
+test('resident MCP with nested and sibling writable directories invalidates peer LSP roots', options, async t => {
+  const { state, dir, src, watch, changes } = await watchEditFixture(t)
+  const sibling = join(state, 'sibling')
+  const siblingFile = join(sibling, 'b.ts')
+  mkdirSync(sibling, { recursive: true })
+  writeFileSync(join(sibling, 'tsconfig.json'), '{}')
+  writeFileSync(siblingFile, 'export const b = 1;\n')
+  const nested = await watch(src, 'a.ts')
+  const peerSibling = await watch(sibling, 'b.ts')
+
+  const writer = new NativeStdioMcpClient({ name: 'codex', version: '1' })
+  try {
+    await writer.connect({
+      command: executable,
+      args: ['mcp', '--ipc', '--workspace', dir, '--writable-dir', src, '--writable-dir', sibling],
+      cwd: dir,
+      env: ipcEnv(state, 'codex', 'writer-writable', { AGYRS_WORKSPACE_BROKER: '0', AGYRS_LSP_DISABLE: '1' }),
+    })
+
+    const nestedEdit = await call(writer, 'apply_edits', {
+      cwd: dir, edits: [{ path: 'src/a.ts', target: 'n = 1', replacement: 'n = 2' }],
+    })
+    assert.equal(Boolean(nestedEdit.isError), false, text(nestedEdit))
+    const nestedFile = join(src, 'a.ts')
+    for (const [scope, read] of [['nested', nested.changes], ['parent', changes]]) {
+      await until(() => read().length > 0, 5000, 'missing ' + scope + ' MCP writable-dir invalidation')
+      assert.deepEqual(read().map(change => fileURLToPath(change.uri).toLowerCase()), [nestedFile.toLowerCase()])
+    }
+    assert.equal(peerSibling.changes().length, 0)
+
+    const siblingEdit = await call(writer, 'apply_edits', {
+      cwd: dir, edits: [{ path: siblingFile, target: 'b = 1', replacement: 'b = 2' }],
+    })
+    assert.equal(Boolean(siblingEdit.isError), false, text(siblingEdit))
+    await until(() => peerSibling.changes().length >= 1, 5000, 'missing sibling MCP writable-dir invalidation')
+    assert.deepEqual(
+      peerSibling.changes().map(change => fileURLToPath(change.uri).toLowerCase()),
+      [siblingFile.toLowerCase()],
+    )
+
+    const rollback = await call(writer, 'checkpoint', { cwd: dir, action: 'rollback', target: 'last' })
+    assert.equal(Boolean(rollback.isError), false, text(rollback))
+    assert.equal(readFileSync(siblingFile, 'utf8'), 'export const b = 1;\n')
+    await until(() => peerSibling.changes().length >= 2, 5000, 'missing sibling MCP rollback invalidation')
+    assert.deepEqual(
+      peerSibling.changes().map(change => fileURLToPath(change.uri).toLowerCase()),
+      [siblingFile.toLowerCase(), siblingFile.toLowerCase()],
+    )
+    assert.deepEqual(nested.changes().map(change => fileURLToPath(change.uri).toLowerCase()), [nestedFile.toLowerCase()])
+  } finally {
+    await writer.close()
+  }
+})
+
 test('case-only rename and rollback deliver a deletion before the creation in both directions', options, async t => {
   await checkCaseRename(await watchEditFixture(t))
 })

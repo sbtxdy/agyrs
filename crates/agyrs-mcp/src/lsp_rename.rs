@@ -551,7 +551,10 @@ pub(crate) async fn notify_after_apply(
     cwd: &Path,
     call: ToolCallOverrides,
 ) {
-    if mutation.changed_paths.is_empty() && mutation.possible_dirty_paths.is_empty() {
+    if mutation.changed_paths.is_empty()
+        && mutation.possible_dirty_paths.is_empty()
+        && mutation.renamed_paths.is_empty()
+    {
         return;
     }
     notify_after_mutation(mutation, cwd, call).await;
@@ -563,7 +566,7 @@ pub(crate) async fn notify_after_apply(
 pub(crate) async fn notify_after_mutation(
     mutation: &MutationSet,
     cwd: &Path,
-    call: ToolCallOverrides,
+    mut call: ToolCallOverrides,
 ) {
     let paths = crate::ipc::client::mutation_paths(mutation);
     if paths.is_empty() {
@@ -572,6 +575,18 @@ pub(crate) async fn notify_after_mutation(
     let mut created = mutation.created_paths.clone();
     created.sort();
     created.dedup();
+    // Preserve every verified root the transaction touched (e.g. nested or sibling
+    // `--writable-dir` / `AGYRS_WRITABLE_DIRS` grants) so peer residents and brokers
+    // rooted there receive invalidation alongside `cwd`.
+    for root in &mutation.affected_roots {
+        if !call
+            .client_workspace_roots
+            .iter()
+            .any(|existing| existing == root)
+        {
+            call.client_workspace_roots.push(root.clone());
+        }
+    }
     notify_after_write(&paths, created, cwd, call).await;
 }
 
