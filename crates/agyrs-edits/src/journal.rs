@@ -139,6 +139,13 @@ impl Change {
             after: Image::Absent,
         }
     }
+
+    // Windows lookup keys intentionally fold case. A present entry also owns
+    // its exact spelling, while two absent entries have no spelling to compare.
+    fn matches_after(&self, image: &Image, path: Option<&Path>) -> bool {
+        self.after.same_content(image)
+            && (matches!(image, Image::Absent) || path == Some(self.after_path.as_path()))
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]

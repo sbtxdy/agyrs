@@ -3,10 +3,11 @@
 use super::FileChangeStamp;
 use super::ast_cache::FileFingerprint;
 use super::repo::{
-    IndexedDecodeKind, IndexedDir, MAX_INDEXED_FILE_BYTES, cmp_dfs_posix, is_agy_transient_file,
-    symlink_key,
+    IndexedDecodeKind, IndexedDir, MAX_INDEXED_FILE_BYTES, MAX_INDEXED_FILES, RepoHandle,
+    cmp_dfs_posix, is_agy_transient_file, symlink_key,
 };
 use super::repo_watch::prunes_directory;
+use super::sync::{ExternalRules, RuleProbe, hold_local_rules};
 use super::trigram::extract_unique_trigrams;
 use crate::encoding::{
     BoundedBytesRead, DetectedEncoding, RequestedEncoding, TextEncodingError, decode_text_vec_core,
@@ -21,7 +22,7 @@ use crate::paths::{
 };
 use ignore::WalkState;
 use parking_lot::Mutex;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -91,13 +92,22 @@ fn read_stamped_bytes(
     Ok((read, stamp))
 }
 
+/// Read an auto-decoded configuration and its version from the same handle, preserving I/O errors.
+/// A default stamp requires content verification before reusing a parsed config.
+pub fn read_stamped_text_checked(
+    path: &Path,
+    limit: u64,
+) -> Result<Option<(String, FileFingerprint, FileChangeStamp)>, TextEncodingError> {
+    read_stamped_text_inner(path, limit, false)
+}
+
 /// Read an auto-decoded configuration and its version from the same handle.
 /// A default stamp requires content verification before reusing a parsed config.
 pub fn read_stamped_text(
     path: &Path,
     limit: u64,
 ) -> Option<(String, FileFingerprint, FileChangeStamp)> {
-    read_stamped_text_inner(path, limit, false)
+    read_stamped_text_checked(path, limit).ok().flatten()
 }
 
 /// Read an auto-decoded source file (with GB18030 fallback, matching indexed text and
@@ -106,30 +116,33 @@ pub fn read_stamped_text_auto_gb(
     path: &Path,
     limit: u64,
 ) -> Option<(String, FileFingerprint, FileChangeStamp)> {
-    read_stamped_text_inner(path, limit, true)
+    read_stamped_text_inner(path, limit, true).ok().flatten()
 }
 
 fn read_stamped_text_inner(
     path: &Path,
     limit: u64,
     auto_gb_fallback: bool,
-) -> Option<(String, FileFingerprint, FileChangeStamp)> {
-    let (BoundedBytesRead::Ok(bytes, meta), stamp) = read_stamped_bytes(path, limit).ok()? else {
-        return None;
+) -> Result<Option<(String, FileFingerprint, FileChangeStamp)>, TextEncodingError> {
+    let (BoundedBytesRead::Ok(bytes, meta), stamp) = read_stamped_bytes(path, limit)? else {
+        return Ok(None);
     };
-    let (decoded, _) = decode_text_vec_core(
+    let (decoded, _) = match decode_text_vec_core(
         bytes,
         &path.to_string_lossy(),
         RequestedEncoding::Auto,
         auto_gb_fallback,
         false,
-    )
-    .ok()?;
-    Some((
+    ) {
+        Ok(decoded) => decoded,
+        Err(err @ TextEncodingError::Io { .. }) => return Err(err),
+        Err(TextEncodingError::BinaryFile(_) | TextEncodingError::Encoding(_)) => return Ok(None),
+    };
+    Ok(Some((
         decoded.raw_content,
         FileFingerprint::from_metadata(&meta),
         stamp,
-    ))
+    )))
 }
 
 pub(super) struct LoadedFileContent {
@@ -231,6 +244,77 @@ pub(super) struct WalkedCatalog {
     pub(super) skipped_samples: Vec<String>,
 }
 
+/// Only a resident catalog can outlive a transient read failure without a
+/// new walk. Its watcher cannot observe the release of a sharing lock.
+#[derive(Default)]
+pub(super) struct CatalogRuleReads {
+    // None means the rules were unreadable and this subtree must be skipped.
+    pending: Mutex<HashMap<PathBuf, Option<Vec<std::fs::File>>>>,
+    probes: Mutex<Vec<RuleProbe>>,
+}
+
+impl CatalogRuleReads {
+    fn begin(&self, dir: &Path, in_git: bool) {
+        let mut held = Vec::new();
+        let mut probes = Vec::new();
+        hold_local_rules(dir, in_git, &mut held, &mut probes);
+        let blocked = probes.iter().any(RuleProbe::blocked);
+        if !probes.is_empty() {
+            self.probes.lock().extend(probes);
+        }
+        if blocked || !held.is_empty() {
+            self.pending
+                .lock()
+                .insert(dir.to_owned(), (!blocked).then_some(held));
+        }
+    }
+}
+
+impl RepoHandle {
+    pub(super) fn walk_for_sync(
+        &self,
+        watcher_active: bool,
+        git_root: Option<PathBuf>,
+    ) -> (WalkedCatalog, Option<ExternalRules>, Arc<[RuleProbe]>) {
+        let in_git = git_root.is_some();
+        // Sample before parsing. A concurrent change must force a fresh walk
+        // even when it lands before the new catalog is published.
+        let (external, external_probes) = if watcher_active {
+            ExternalRules::capture(&self.root, git_root)
+        } else {
+            (None, Vec::new())
+        };
+        let reads = watcher_active.then(|| {
+            let rules = Arc::new(CatalogRuleReads::default());
+            rules.probes.lock().extend(external_probes);
+            rules.begin(&self.root, in_git);
+            rules
+        });
+        let overrides = Arc::new(RootIgnore::directory_overrides(&self.root));
+        self.dirty.lock().directory_overrides = Arc::clone(&overrides);
+        let walked = walk_workspace_catalog(
+            &self.root,
+            in_git,
+            overrides,
+            MAX_INDEXED_FILES,
+            reads.as_ref().map(Arc::clone),
+        );
+        let rule_probes: Arc<[RuleProbe]> = reads
+            .map(|reads| {
+                let drained = std::mem::take(&mut *reads.probes.lock());
+                let mut merged = Vec::with_capacity(drained.len());
+                for probe in drained {
+                    if !merged.contains(&probe) {
+                        merged.push(probe);
+                    }
+                }
+                Arc::from(merged)
+            })
+            .unwrap_or_default();
+        (walked, external, rule_probes)
+    }
+}
+
 fn unwrap_ignore_error_path(err: &ignore::Error) -> Option<&Path> {
     match err {
         ignore::Error::WithPath { path, err } => {
@@ -298,9 +382,20 @@ pub(super) fn walk_workspace_catalog(
     in_git_repo: bool,
     overrides: Arc<RootIgnore>,
     max_files: usize,
+    rule_reads: Option<Arc<CatalogRuleReads>>,
 ) -> WalkedCatalog {
-    let builder =
-        repo_walk_with_overrides(root, MAX_WALK_DEPTH, in_git_repo, Arc::clone(&overrides));
+    let before = rule_reads.clone();
+    let builder = repo_walk_with_overrides(
+        root,
+        MAX_WALK_DEPTH,
+        in_git_repo,
+        Arc::clone(&overrides),
+        move |dir| {
+            if let Some(rules) = &before {
+                rules.begin(dir, in_git_repo);
+            }
+        },
+    );
 
     type WalkErrorBatch = Vec<(bool, String)>;
 
@@ -321,6 +416,7 @@ pub(super) fn walk_workspace_catalog(
         let trunc = Arc::clone(&truncated);
         let cnt = Arc::clone(&file_count);
         let root_ref = root_owned.clone();
+        let rules = rule_reads.clone();
 
         struct LocalFlusher {
             files: Vec<WalkedCatalogFile>,
@@ -361,6 +457,14 @@ pub(super) fn walk_workspace_catalog(
                     return WalkState::Continue;
                 }
             };
+            // The parallel walker has parsed the directory's rules before
+            // visiting its entry. Release the handles before processing children.
+            if let Some(rules) = &rules
+                && entry.file_type().is_some_and(|t| t.is_dir())
+                && let Some(None) = rules.pending.lock().remove(entry.path())
+            {
+                return WalkState::Skip;
+            }
             if entry.depth() == 0 {
                 return WalkState::Continue;
             }
@@ -439,6 +543,35 @@ pub(super) fn walk_workspace_catalog(
     dirs.sort_unstable_by(|a, b| cmp_dfs_posix(&a.rel_posix, &b.rel_posix));
 
     let mut raw_errors: Vec<(bool, String)> = error_batches.lock().drain(..).flatten().collect();
+    if let Some(rules) = rule_reads {
+        for probe in rules.probes.lock().iter() {
+            let RuleProbe::Blocked { path, .. } = probe else {
+                continue;
+            };
+            let label = rel_posix_under(root, path)
+                .filter(|rel| !rel.is_empty())
+                .unwrap_or_else(|| {
+                    let name = path.file_name().map(|n| n.to_string_lossy());
+                    let parent = path
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .map(|n| n.to_string_lossy());
+                    if name.as_deref().is_some_and(|n| {
+                        n.eq_ignore_ascii_case("exclude") || n.eq_ignore_ascii_case("commondir")
+                    }) {
+                        format!("linked worktree {}", name.unwrap_or_default())
+                    } else if let Some(name) = name {
+                        match parent {
+                            Some(parent) => format!("external {parent}/{name}"),
+                            None => format!("external {name}"),
+                        }
+                    } else {
+                        "external ignore rules".to_string()
+                    }
+                });
+            raw_errors.push((false, format!("{label} (unreadable ignore rules)")));
+        }
+    }
     raw_errors.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let mut seen_errors: HashSet<String> = HashSet::with_capacity(raw_errors.len());
     let mut unreachable_dirs = 0usize;

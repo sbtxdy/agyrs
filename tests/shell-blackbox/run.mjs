@@ -130,6 +130,9 @@ test('2. Strict protocol validation rejects unknown/removed fields, oversized st
       ['job_start', { command: 'true', options: { stderr_encoding: 'gb18030' } }],
       ['exec_batch', { commands: [{ command: 'true', options: { stdout_encoding: 'utf-16le' } }] }],
       ['job_wait', { job_id: 'unused', legacy_cursor: 0 }],
+      ['job_wait', { job_id: 'unused', ready: {} }],
+      ['job_wait', { job_ids: ['unused'], ready: {} }],
+      ['job_wait', { job_ids: ['unused'], ready: { port: null } }],
       ['log_read', { log_id: 'unused', options: { encoding: 'latin1' } }],
       ['job_list', { page_size: 1 }],
     ]) {
@@ -673,6 +676,55 @@ test('12. Native Windows job_kill graceful_ms delivers CTRL_BREAK_EVENT and esca
     await session.close()
   }
 })
+
+for (const cause of ['timeout', 'kill', 'shutdown']) {
+  test(`job_kill graceful wait yields to ${cause}`, async () => {
+    const session = await openClient()
+    const marker = join(tempRoot, `survived-${cause}`)
+    try {
+      const started = await session.call('job_start', {
+        cwd: repoRoot,
+        shell: 'python',
+        ...(cause === 'timeout' ? { timeout_ms: 2000 } : {}),
+        command: [
+          'import pathlib, signal, time',
+          'def stubborn(*args):',
+          '    print("in-grace", flush=True)',
+          '    time.sleep(3)',
+          `    pathlib.Path(${JSON.stringify(marker)}).touch()`,
+          'signal.signal(signal.SIGBREAK, stubborn)',
+          'print("can-stop", flush=True)',
+          'while True: time.sleep(0.05)',
+        ].join('\n'),
+      })
+      assert.ok(started.json?.job_id, started.text)
+      const { job_id } = started.json
+      await waitForLog(session, job_id, /can-stop/)
+      const stopping = session.call('job_kill', { job_id, graceful_ms: 4500 })
+      // Wait for the signal handler, so the urgent stop cannot win by simply arriving first.
+      await waitForLog(session, job_id, /in-grace/)
+      if (cause === 'shutdown') {
+        await Promise.all([session.close(), stopping.catch(error => {
+          // EOF may prevent delivery of the stop reply.
+          assert.match(error.message, /MCP server exited \(code=0,/)
+        })])
+        assert.equal(session.client.proc.exitCode, 0, 'server failed to exit cleanly')
+      } else {
+        if (cause === 'kill') {
+          const forced = await session.call('job_kill', { job_id })
+          assert.equal(forced.json.stop_method, 'forced', forced.text)
+        }
+        const stopped = await stopping
+        assert.equal(stopped.json.stop_method, 'forced', stopped.text)
+        assert.equal(stopped.json.killed_by, cause, stopped.text)
+        assert.equal(Boolean(stopped.json.timed_out), cause === 'timeout', stopped.text)
+      }
+      assert.equal(existsSync(marker), false, `child kept running after ${cause}`)
+    } finally {
+      await session.close()
+    }
+  })
+}
 
 test('13. Cold-spawn leaves zero idle bash processes and hard-killing server triggers ServerJob kernel cleanup', async () => {
   const session = await openClient()

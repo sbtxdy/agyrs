@@ -32,10 +32,11 @@ impl LspManager {
             return None;
         }
         slot.touch(self.next_tick());
-        Some((
-            Arc::clone(client),
-            SlotUseGuard::acquire(self, Arc::clone(slot)),
-        ))
+        let client = Arc::clone(client);
+        let lease = SlotUseGuard::acquire(self, Arc::clone(slot));
+        drop(guard);
+        drop(slots);
+        client.can_reuse().then_some((client, lease))
     }
 
     pub async fn diagnostics_if_warm(
@@ -45,10 +46,13 @@ impl LspManager {
         timeout: Duration,
     ) -> Option<Vec<LspDiagnostic>> {
         let (client, _lease) = self.warm_client(file, boundary_root)?;
-        tokio::time::timeout(timeout, client.diagnostics(file, timeout))
-            .await
-            .ok()?
-            .ok()
+        tokio::time::timeout(timeout, async {
+            client.flush_external_changes(Some(timeout)).await?;
+            client.diagnostics(file, timeout).await
+        })
+        .await
+        .ok()?
+        .ok()
     }
 
     pub async fn diagnostics_for_revision_if_warm(
@@ -60,10 +64,12 @@ impl LspManager {
         timeout: Duration,
     ) -> Option<Vec<LspDiagnostic>> {
         let (client, _lease) = self.warm_client(file, boundary_root)?;
-        tokio::time::timeout(
-            timeout,
-            client.diagnostics_for_revision(file, rev, before, timeout),
-        )
+        tokio::time::timeout(timeout, async {
+            client.flush_external_changes(Some(timeout)).await.ok()?;
+            client
+                .diagnostics_for_revision(file, rev, before, timeout)
+                .await
+        })
         .await
         .ok()?
     }

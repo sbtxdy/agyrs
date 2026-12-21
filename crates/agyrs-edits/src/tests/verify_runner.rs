@@ -116,6 +116,72 @@ async fn injected_runner_obeys_rollback_and_exposes_only_reachable_clipped_logs(
 }
 
 #[tokio::test]
+async fn inline_rollback_preserves_another_sessions_case_only_rename() {
+    struct RenameDuringVerify;
+
+    impl VerifyRunner for RenameDuringVerify {
+        fn run<'a>(
+            &'a self,
+            request: VerifyRequest<'a>,
+        ) -> Pin<Box<dyn Future<Output = VerifyResult> + Send + 'a>> {
+            Box::pin(async move {
+                let peer = crate::run_apply_edits(
+                    json!({"session_id":"peer", "edits":[
+                        {"path":"widget.ts","rename_to":"Widget.ts"},
+                        {"path":"main.ts","create":"export * from './Widget';\n"}
+                    ]}),
+                    request.cwd,
+                    default_cfg(),
+                )
+                .await;
+                assert!(!peer.is_error, "{}", peer.text);
+                FixtureRunner {
+                    calls: AtomicUsize::new(0),
+                    output: String::new(),
+                    timed_out: false,
+                    capture_truncated: false,
+                }
+                .run(request)
+                .await
+            })
+        }
+    }
+
+    let dir = TestDir::new("inline-case-rename");
+    let root = dir.path();
+    let out = run_apply_edits_with_services(
+        json!({"session_id":"writer","edits":[
+            {"path":"widget.ts", "create":"export const value = 1;\n"},
+            {"path":"other.txt", "create":"unchanged"}
+        ],"verify":"fail","rollback_on_verify_fail":true}),
+        root,
+        default_cfg(),
+        None,
+        EditServices {
+            verify_runner: Some(&RenameDuringVerify),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(out.is_error, "{}", out.text);
+    assert_eq!(
+        std::fs::read_to_string(root.join("Widget.ts")).expect("peer file"),
+        "export const value = 1;\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(root.join("main.ts")).expect("peer reference"),
+        "export * from './Widget';\n"
+    );
+    assert!(
+        root.join("other.txt").exists(),
+        "the entire rollback must abort"
+    );
+    let receipt = out.structured_content.as_ref().expect("receipt");
+    assert_eq!(receipt["rollback"], "incomplete");
+    assert_eq!(receipt["write"], "unknown");
+}
+
+#[tokio::test]
 async fn expired_request_skips_local_spawn_and_rolls_back() {
     let dir = TestDir::new("expired-verify");
     let path = dir.path().join("edited.txt");

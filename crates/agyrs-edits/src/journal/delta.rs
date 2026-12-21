@@ -54,6 +54,10 @@ struct Run {
     #[serde(default)]
     fingerprint_version: u32,
     errors: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    skipped_tests: BTreeSet<String>,
+    #[serde(default)]
+    node_failed: bool,
     #[serde(default)]
     error_labels: Vec<String>,
 }
@@ -324,6 +328,8 @@ impl Recording {
                     test_count: None,
                     fingerprint_version: agyrs_verify::delta::FINGERPRINT_VERSION,
                     errors: BTreeSet::new(),
+                    skipped_tests: BTreeSet::new(),
+                    node_failed: false,
                     error_labels: Vec::new(),
                 });
                 history.save(session)?;
@@ -372,6 +378,8 @@ impl Recording {
                     run.source = None;
                 }
                 run.errors = observation.fingerprints;
+                run.skipped_tests = observation.node.skipped;
+                run.node_failed = observation.node.failed;
                 run.error_labels = observation.error_labels;
                 let status = run.status.clone();
                 history.save(session)?;
@@ -577,14 +585,25 @@ fn compare(
     {
         return unavailable("ambiguous_baseline");
     }
-    // An empty error set has no identities to match, even across versions.
-    let comparable = base.fingerprint_version == current.fingerprint_version
+    // Skipped cases also carry identities. A passing replacement case can
+    // keep the total unchanged even though the failing case never ran.
+    let compatible = base.fingerprint_version == current.fingerprint_version
         || base.errors.is_empty()
-        || current.errors.is_empty();
-    let state = if comparable {
-        "compared"
-    } else {
+        || (current.errors.is_empty() && current.skipped_tests.is_empty());
+    let skipped = !base.errors.is_disjoint(&current.skipped_tests);
+    let state = if !compatible {
         "incompatible_fingerprints"
+    } else if skipped {
+        "skipped_tests"
+    } else if base.node_failed
+        && current.tests == "unknown"
+        && !base.errors.is_subset(&current.errors)
+    {
+        // The dot reporter prints the same output for passing and skipped
+        // cases. A command exit alone cannot clear a known Node failure.
+        "incomplete"
+    } else {
+        "compared"
     };
     Report {
         baseline: Some(base.id.clone()),
@@ -602,7 +621,7 @@ fn compare(
                     || (run.fingerprint_version == current.fingerprint_version
                         && run.errors != current.errors))
         }),
-        summary: comparable.then(|| {
+        summary: (state == "compared").then(|| {
             let existing = base.errors.intersection(&current.errors).count();
             Summary {
                 verify: current.status.clone(),

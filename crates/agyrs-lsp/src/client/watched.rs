@@ -51,7 +51,7 @@ impl WatchedFiles {
     }
 }
 
-fn old_case_uri(path: &Path, canon: &Path) -> Option<String> {
+pub(super) fn old_case_uri(path: &Path, canon: &Path) -> Option<String> {
     let (old, new) = (path.file_name()?, canon.file_name()?);
     if old != new
         && old
@@ -64,7 +64,7 @@ fn old_case_uri(path: &Path, canon: &Path) -> Option<String> {
 }
 
 impl LspClient {
-    pub(crate) async fn notify_files_changed(
+    pub(super) async fn send_file_changes(
         &self,
         paths: &[PathBuf],
         created: &HashSet<String>,

@@ -115,12 +115,13 @@ fn configure_helper_command(cmd: &mut Command, args: &[String]) {
 /// Spawns `current_exe()` in helper mode (`__win32-console-break`) with a hidden window and null stdio.
 ///
 /// Returns `Ok(true)` when at least one `CTRL_BREAK_EVENT` was sent, `Ok(false)` when no target
-/// process had an attachable console (or the deadline expired / no valid PIDs), and `Err(...)` if the
+/// console attached or the attempt expired or was interrupted, and `Err(...)` if the
 /// helper failed to spawn, timed out, or exited unexpectedly.
 pub(crate) fn send_ctrl_break_via_helper(
     target_pids: &[u32],
     deadline_ms: u64,
     private_console: Option<(u32, u64)>,
+    wait: &mut impl FnMut(Duration) -> bool,
 ) -> io::Result<bool> {
     if uptime_ms() >= deadline_ms || target_pids.is_empty() {
         return Ok(false);
@@ -158,15 +159,17 @@ pub(crate) fn send_ctrl_break_via_helper(
             }
             None => {
                 let remaining_ms = cleanup_ms.saturating_sub(uptime_ms());
-                if remaining_ms == 0 {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                if remaining_ms == 0 || wait(Duration::from_millis(remaining_ms.min(20))) {
+                    child.kill()?;
+                    child.wait()?;
+                    if remaining_ms > 0 {
+                        return Ok(false);
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "console break helper timed out",
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(remaining_ms.min(20)));
             }
         }
     }

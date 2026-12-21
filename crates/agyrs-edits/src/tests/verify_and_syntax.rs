@@ -408,6 +408,195 @@ async fn syntax_check_warn_and_off_modes_preserve_output_budget() {
 }
 
 #[tokio::test]
+async fn strict_syntax_rejects_identical_error_introduced_in_another_function() {
+    let dir = TestDir::new("syntax-moved");
+    let path = dir.path().join("lib.rs");
+    let original = "fn a() {\n    let n = ;\n}\nfn b() {\n    let n = 1;\n}\n";
+    fs::write(&path, original).unwrap();
+    let result = run_apply_edits_with_provider(
+        json!({"syntax_check":"strict", "edits":[{"path":"lib.rs", "hunks":[
+            {"target":"let n = ;", "replacement":"let n = 0;"},
+            {"target":"let n = 1;", "replacement":"let n = ;"}
+        ]}]}),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::new(TreeSitterAstAnalyzer)),
+    )
+    .await;
+    assert!(
+        result.is_error
+            && result.text.contains("lib.rs:5:")
+            && result.text.contains("[effects: none]"),
+        "{}",
+        result.text
+    );
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[tokio::test]
+async fn strict_syntax_tracks_unchanged_error_lines_with_their_enclosing_function() {
+    let dir = TestDir::new("syntax-scope");
+    for (file, prefix, first, second, suffix, binding) in [
+        ("lib.rs", "", "fn a()", "fn b()", "", "let"),
+        (
+            "Sample.java",
+            "class Sample {\n",
+            "void run(int x)",
+            "void run(String y)",
+            "}\n",
+            "int",
+        ),
+    ] {
+        let path = dir.path().join(file);
+        let broken = format!(
+            "    {binding} n = ;\n    {binding} p = 1;\n    {binding} q = 2;\n    {binding} r = 3;"
+        );
+        let fixed = format!("    {binding} n = 0;");
+        let pair = |a: &str, b: &str| {
+            format!("{prefix}{first} {{\n{a}\n}}\n{second} {{\n{b}\n}}\n{suffix}")
+        };
+        let original = pair(&broken, &fixed);
+        let moved = pair(&fixed, &broken);
+        let shifted = format!("// new line\n{original}");
+        fs::write(&path, &original).unwrap();
+        for (source, reject) in [(&moved, true), (&shifted, false)] {
+            let result = run_apply_edits_with_provider(
+                json!({"syntax_check":"strict", "edits":[
+                    {"path":file, "create":source, "overwrite":true}
+                ]}),
+                dir.path(),
+                default_cfg(),
+                Some(Arc::new(TreeSitterAstAnalyzer)),
+            )
+            .await;
+            assert_eq!(result.is_error, reject, "{file}: {}", result.text);
+            let expected = if reject { &original } else { source };
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected.as_str());
+        }
+    }
+}
+
+#[tokio::test]
+async fn strict_syntax_tracks_unchanged_error_lines_in_non_callable_declarations() {
+    let dir = TestDir::new("syntax-struct-scope");
+    let path = dir.path().join("types.rs");
+    let broken = "    broken: ,\n    p: u32,\n    q: u32,\n    r: u32,";
+    let ok = "    ok: u32,";
+    let ok_edited = "    ok: u32,\n    extra: u32,";
+    let pair = |a: &str, b: &str| format!("struct A {{\n{a}\n}}\nstruct B {{\n{b}\n}}\n");
+
+    let original = pair(broken, ok);
+    let moved = pair(ok, broken);
+    let copied = pair(broken, broken);
+    let edited_b = pair(broken, ok_edited);
+    let shifted_a = format!("// header comment\n{edited_b}");
+    let analyzer: Arc<dyn AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+
+    fs::write(&path, &original).expect("seed types.rs");
+
+    // 1. Moving or copying the broken multi-line block from `struct A` to `struct B` must be blocked.
+    for (label, source) in [("moved", &moved), ("copied", &copied)] {
+        let result = run_apply_edits_with_provider(
+            json!({
+                "syntax_check": "strict",
+                "edits": [{ "path": "types.rs", "create": source, "overwrite": true }]
+            }),
+            dir.path(),
+            default_cfg(),
+            Some(Arc::clone(&analyzer)),
+        )
+        .await;
+        assert!(
+            result.is_error && result.text.contains("[effects: none]"),
+            "{label} broken struct block must fail strict syntax check: {}",
+            result.text
+        );
+        assert_eq!(
+            fs::read_to_string(&path).expect("types.rs unchanged"),
+            original,
+            "{label} must leave disk unchanged"
+        );
+    }
+
+    // 2. Editing `struct B` (and shifting `struct A` down) must keep suppressing the untouched
+    //    pre-existing syntax error inside `struct A`.
+    let edit_b_res = run_apply_edits_with_provider(
+        json!({
+            "syntax_check": "strict",
+            "edits": [{
+                "path": "types.rs",
+                "target": "struct B {\n    ok: u32,\n}",
+                "replacement": "struct B {\n    ok: u32,\n    extra: u32,\n}"
+            }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::clone(&analyzer)),
+    )
+    .await;
+    assert!(
+        !edit_b_res.is_error,
+        "editing struct B must keep suppressing untouched error in struct A: {}",
+        edit_b_res.text
+    );
+    assert_eq!(
+        fs::read_to_string(&path).expect("types.rs after editing struct B"),
+        edited_b
+    );
+
+    fs::write(&path, &original).expect("reset types.rs");
+    let shifted_res = run_apply_edits_with_provider(
+        json!({
+            "syntax_check": "strict",
+            "edits": [{ "path": "types.rs", "create": &shifted_a, "overwrite": true }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::clone(&analyzer)),
+    )
+    .await;
+    assert!(
+        !shifted_res.is_error,
+        "shifting untouched struct A down must keep suppressing its pre-existing error: {}",
+        shifted_res.text
+    );
+    assert_eq!(
+        fs::read_to_string(&path).expect("types.rs after shifting struct A"),
+        shifted_a
+    );
+
+    // 3. Same-name declarations with different kinds (`struct Foo` vs `impl Foo`) remain distinct
+    //    scopes in `enclosing_symbol` and `unique_scope`.
+    let kind_path = dir.path().join("kinds.rs");
+    let kind_orig = format!(
+        "struct Foo {{\n{broken}\n}}\nimpl Foo {{\n    fn ok(&self) -> u32 {{\n        1\n    }}\n}}\n"
+    );
+    let kind_edited = format!(
+        "pub struct Foo {{\n{broken}\n}}\nimpl Foo {{\n    fn ok(&self) -> u32 {{\n        2\n    }}\n}}\n"
+    );
+    fs::write(&kind_path, &kind_orig).expect("seed kinds.rs");
+    let kind_res = run_apply_edits_with_provider(
+        json!({
+            "syntax_check": "strict",
+            "edits": [{ "path": "kinds.rs", "create": &kind_edited, "overwrite": true }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(analyzer),
+    )
+    .await;
+    assert!(
+        !kind_res.is_error,
+        "editing struct Foo header and impl Foo body must keep suppressing untouched error in unique (struct, Foo): {}",
+        kind_res.text
+    );
+    assert_eq!(
+        fs::read_to_string(&kind_path).expect("kinds.rs updated"),
+        kind_edited
+    );
+}
+
+#[tokio::test]
 async fn syntax_check_delta_avoids_false_positives_on_preexisting_errors() {
     let dir = TestDir::new("syntax-delta");
     let file = dir.path().join("legacy.rs");
@@ -1418,5 +1607,46 @@ async fn verify_foreground_wait_ms_requires_host_runner_and_call_timeout_zero_us
     assert_eq!(
         seen.saturating_duration_since(entered),
         Duration::from_secs(30)
+    );
+}
+
+#[tokio::test]
+async fn strict_syntax_does_not_suppress_moved_error_inside_ambiguous_shared_line_children() {
+    let dir = TestDir::new("strict-syntax-ambiguous-children");
+    let before = concat!(
+        "mod m1 {\n",
+        "    fn a() {} fn b() { let broken = ; }\n",
+        "}\n",
+        "mod m2 {\n",
+        "    fn ok() {}\n",
+        "}\n",
+    );
+    let after = concat!(
+        "mod m1 {\n",
+        "    fn a() {} fn b() { let ok = 1; }\n",
+        "}\n",
+        "mod m2 {\n",
+        "    fn a() {} fn b() { let broken = ; }\n",
+        "}\n",
+    );
+    std::fs::write(dir.path().join("lib.rs"), before).unwrap();
+    let out = run_apply_edits_with_provider(
+        json!({
+            "syntax_check": "strict",
+            "edits": [{ "path": "lib.rs", "overwrite": true, "create": after }]
+        }),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::new(TreeSitterAstAnalyzer)),
+    )
+    .await;
+    assert!(
+        out.is_error && out.text.contains("[effects: none]"),
+        "moving syntax error across modules with shared-line child declarations must fail closed:\n{}",
+        out.text
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("lib.rs")).unwrap(),
+        before
     );
 }

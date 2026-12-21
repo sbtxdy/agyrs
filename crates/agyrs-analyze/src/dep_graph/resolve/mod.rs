@@ -8,8 +8,12 @@ mod python;
 mod rust;
 
 use agyrs_core::ImportedModule;
+use agyrs_core::encoding::{
+    BoundedTextRead, RequestedEncoding, TextEncodingError, read_text_file_bounded,
+};
 use agyrs_core::lang::{DepLangFamily, FileLang, detect_file_lang};
 use agyrs_core::paths::{join_posix, normalize_rel_posix, parent_posix};
+use agyrs_core::workspace::{FileChangeStamp, FileFingerprint, read_stamped_text_checked};
 use go::{GoModuleEntry, index_go_files, load_go_modules};
 use js_ts::{TsConfigPaths, load_tsconfig_paths};
 use js_workspace::{JsWorkspacePackage, discover_js_workspaces};
@@ -29,7 +33,47 @@ pub(crate) enum ResolvedImport {
     External(String),
 }
 
+/// On Windows an exclusive lock can deny a content read while the attributes
+/// used for freshness checks are still readable and unchanged across unlock.
+#[derive(Default)]
+struct ManifestReader {
+    io_error: bool,
+}
+
+impl ManifestReader {
+    fn read(&mut self, path: &Path) -> Option<String> {
+        match read_text_file_bounded(path, MAX_CONFIG_BYTES, RequestedEncoding::Auto, false) {
+            Ok(BoundedTextRead::Ok(text)) => Some(text.raw_content),
+            // Root probes also include optional files such as pnpm-workspace.yaml.
+            Err(TextEncodingError::Io { source, .. })
+                if source.kind() != std::io::ErrorKind::NotFound =>
+            {
+                self.io_error = true;
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn read_stamped(
+        &mut self,
+        path: &Path,
+    ) -> Option<(String, FileFingerprint, FileChangeStamp)> {
+        match read_stamped_text_checked(path, MAX_CONFIG_BYTES) {
+            Ok(opt) => opt,
+            Err(TextEncodingError::Io { source, .. })
+                if source.kind() != std::io::ErrorKind::NotFound =>
+            {
+                self.io_error = true;
+                None
+            }
+            Err(_) => None,
+        }
+    }
+}
+
 pub(crate) struct ImportResolver {
+    pub(super) manifest_io_error: bool,
     known_files: HashSet<String>,
     known_files_lower: HashMap<String, String>,
     dir_go_files: HashMap<String, Vec<String>>,
@@ -44,16 +88,18 @@ impl ImportResolver {
     pub(crate) fn build(root: &Path, known_files: HashSet<String>) -> Self {
         let known_files_lower = build_known_files_lower(&known_files);
         let dir_go_files = index_go_files(&known_files);
-        let ts_config = load_tsconfig_paths(root, &known_files);
-        let js_workspaces = discover_js_workspaces(root);
-        let rust_workspace = discover_rust_workspace(root, &known_files);
-        let go_modules = load_go_modules(root, &known_files);
+        let mut manifests = ManifestReader::default();
+        let ts_config = load_tsconfig_paths(root, &known_files, &mut manifests);
+        let js_workspaces = discover_js_workspaces(root, &mut manifests);
+        let rust_workspace = discover_rust_workspace(root, &known_files, &mut manifests);
+        let go_modules = load_go_modules(root, &known_files, &mut manifests);
         let python_roots = discover_python_roots(&known_files);
 
         Self {
             known_files,
             known_files_lower,
             dir_go_files,
+            manifest_io_error: manifests.io_error,
             ts_config,
             js_workspaces,
             rust_workspace,
@@ -74,6 +120,7 @@ impl ImportResolver {
             known_files,
             known_files_lower,
             dir_go_files,
+            manifest_io_error: self.manifest_io_error,
             ts_config: self.ts_config.clone(),
             js_workspaces: self.js_workspaces.clone(),
             rust_workspace,
@@ -91,7 +138,7 @@ impl ImportResolver {
     }
 
     pub(crate) fn extra_config_files_stale(&self) -> bool {
-        self.ts_config.as_ref().is_some_and(TsConfigPaths::is_stale)
+        self.manifest_io_error || self.ts_config.as_ref().is_some_and(TsConfigPaths::is_stale)
     }
 
     fn lookup_known(&self, candidate: &str) -> Option<String> {

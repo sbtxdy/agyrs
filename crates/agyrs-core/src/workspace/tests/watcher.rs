@@ -273,6 +273,207 @@ fn watcher_recovers_after_an_exclusive_lock_on_an_ancestor_rule() {
     fs::remove_dir_all(parent).unwrap();
 }
 
+struct RuleFixture(PathBuf);
+
+impl Drop for RuleFixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn watcher_recovers_after_first_walk_cannot_open_local_rules() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    for name in [
+        ".gitignore",
+        ".ignore",
+        "src/.ignore",
+        "src/.antigravityignore",
+        ".git/info/exclude",
+    ] {
+        let fixture = RuleFixture(make_local_test_dir("locked-local-rule"));
+        let root = &fixture.0;
+        fs::create_dir_all(root.join(".git/info")).unwrap();
+        fs::create_dir(root.join("src")).unwrap();
+        fs::create_dir(root.join("vendor")).unwrap();
+        fs::write(root.join("vendor/lib.rs"), "fn exposed_leaf() {}").unwrap();
+        fs::write(root.join("src/leaf.rs"), "fn secret_leaf() {}").unwrap();
+        fs::write(root.join("sibling.rs"), "fn untouched() {}").unwrap();
+        let rule = root.join(name);
+        fs::write(&rule, "leaf.rs\n!vendor/\n").unwrap();
+        let lock = fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(rule)
+            .unwrap();
+        let repo = watched_repo(root, true);
+        assert_eq!(repo.read_state().skipped_errors, 1, "{name}");
+        assert!(
+            !repo.read_state().path_to_idx.contains_key("src/leaf.rs"),
+            "{name}"
+        );
+        assert_eq!(
+            repo.read_state().path_to_idx.contains_key("sibling.rs"),
+            name.starts_with("src/"),
+            "{name}"
+        );
+        repo.sync_if_needed(true);
+        assert_eq!(repo.full_sync_count(), 1, "lock still held on {name}");
+        drop(lock); // No watcher event or mtime change accompanies the unlock.
+        repo.sync_if_needed(false);
+        let cold = watched_repo(root, true);
+        assert!(!cold.read_state().path_to_idx.contains_key("src/leaf.rs"));
+        assert_eq!(
+            cold.read_state().path_to_idx.contains_key("vendor/lib.rs"),
+            name == ".ignore"
+        );
+        assert_eq!(
+            repo.read_state().path_to_idx,
+            cold.read_state().path_to_idx,
+            "{name}"
+        );
+        repo.sync_if_needed(true);
+        assert_eq!(repo.full_sync_count(), 2, "{name}");
+        assert_eq!(repo.read_state().skipped_errors, 0, "{name}");
+        assert_eq!(
+            repo.read_state()
+                .trigrams
+                .as_ref()
+                .unwrap()
+                .query_literal("secret_leaf", true),
+            TrigramQueryResult::Candidates(vec![])
+        );
+    }
+}
+
+#[test]
+fn watcher_does_not_reuse_hidden_rule_symlink_as_a_regular_file() {
+    let fixture = RuleFixture(make_local_test_dir("linked-ignore"));
+    let root = fixture.0.join("repo");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    let outside = fixture.0.join("rules");
+    fs::write(&outside, "a.rs\n").unwrap();
+    fs::write(root.join("a.rs"), "fn alpha() {}").unwrap();
+    if let Err(err) = std::os::windows::fs::symlink_file(&outside, root.join(".gitignore")) {
+        if !crate::env_flags::env_var_is_truthy("CI")
+            && !crate::env_flags::env_var_is_truthy("AGYRS_REQUIRE_SYMLINKS")
+            && (err.kind() == std::io::ErrorKind::PermissionDenied
+                || err.raw_os_error() == Some(1314))
+        {
+            eprintln!("[SKIP] rule symlink creation unavailable ({err})");
+            return;
+        }
+        panic!("create rule symlink: {err}");
+    }
+    let repo = watched_repo(&root, true);
+    assert!(!repo.read_state().path_to_idx.contains_key("a.rs"));
+    fs::write(outside, "b.rs\n").unwrap();
+    repo.sync_if_needed(true);
+    assert!(
+        watched_repo(&root, true)
+            .read_state()
+            .path_to_idx
+            .contains_key("a.rs")
+    );
+    assert!(repo.read_state().path_to_idx.contains_key("a.rs"));
+}
+
+#[test]
+fn watcher_incremental_add_does_not_cache_an_unreadable_ignore_match() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fixture = RuleFixture(make_local_test_dir("locked-incremental-rule"));
+    let root = &fixture.0;
+    fs::create_dir(root.join("src")).unwrap();
+    let rule = root.join("src/.gitignore");
+    fs::write(&rule, "*.tmp\n").unwrap();
+    let repo = watched_repo(root, true);
+    let lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(rule)
+        .unwrap();
+    fs::write(root.join("src/leaf.tmp"), "transient").unwrap();
+    deliver(&repo, EventKind::Create(CreateKind::File), "src/leaf.tmp");
+    repo.sync_if_needed(true);
+    assert_eq!(repo.read_state().skipped_errors, 1);
+    assert!(!repo.read_state().path_to_idx.contains_key("src/leaf.tmp"));
+    drop(lock);
+    repo.sync_if_needed(true);
+    assert_eq!(
+        repo.read_state().path_to_idx,
+        watched_repo(root, true).read_state().path_to_idx
+    );
+}
+
+#[test]
+fn watcher_refreshes_nested_repository_excludes() {
+    let fixture = RuleFixture(make_local_test_dir("nested-exclude"));
+    let root = &fixture.0;
+    fs::create_dir(root.join(".git")).unwrap();
+    fs::write(root.join(".gitignore"), "a.rs\n").unwrap();
+    fs::create_dir_all(root.join("pkg/.git/info")).unwrap();
+    fs::write(root.join("pkg/a.rs"), "fn alpha() {}").unwrap();
+    fs::write(root.join("pkg/b.rs"), "fn bravo() {}").unwrap();
+    let rule = "pkg/.git/info/exclude";
+    fs::write(root.join(rule), "a.rs\n").unwrap();
+    let repo = watched_repo(root, true);
+    assert!(!repo.read_state().path_to_idx.contains_key("pkg/a.rs"));
+
+    fs::write(root.join(rule), "b.rs\n").unwrap();
+    deliver(&repo, EventKind::Modify(ModifyKind::Any), rule);
+    repo.sync_if_needed(true);
+    let cold = watched_repo(root, true);
+    assert!(cold.read_state().path_to_idx.contains_key("pkg/a.rs"));
+    assert_eq!(repo.read_state().path_to_idx, cold.read_state().path_to_idx);
+    fs::remove_file(root.join(rule)).unwrap();
+    repo.apply_write_through(&[root.join(rule)]);
+    repo.sync_if_needed(false);
+    assert!(repo.read_state().path_to_idx.contains_key("pkg/b.rs"));
+    fs::remove_dir_all(root.join("pkg/.git")).unwrap();
+    deliver(&repo, EventKind::Remove(RemoveKind::Folder), "pkg/.git");
+    repo.sync_if_needed(true);
+    assert!(!repo.read_state().path_to_idx.contains_key("pkg/a.rs"));
+    for path in ["node_modules/pkg/.git/info/exclude", "pkg/.git/objects/o"] {
+        deliver(&repo, EventKind::Modify(ModifyKind::Any), path);
+    }
+    repo.sync_if_needed(true);
+    assert_eq!(repo.full_sync_count(), 4);
+}
+
+#[test]
+fn watcher_refreshes_excludes_of_a_nested_linked_worktree() {
+    let fixture = RuleFixture(make_local_test_dir("nested-linked-exclude"));
+    let parent = &fixture.0;
+    let root = parent.join("repo");
+    let git_dir = parent.join("common/worktrees/pkg");
+    fs::create_dir_all(&git_dir).unwrap();
+    fs::create_dir_all(parent.join("common/info")).unwrap();
+    fs::write(git_dir.join("commondir"), "../..\n").unwrap();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir(root.join("pkg")).unwrap();
+    fs::write(
+        root.join("pkg/.git"),
+        format!("gitdir: {}\n", git_dir.display()),
+    )
+    .unwrap();
+    fs::write(root.join("pkg/a.rs"), "fn alpha() {}").unwrap();
+    let repo = watched_repo(&root, true);
+    assert!(repo.read_state().path_to_idx.contains_key("pkg/a.rs"));
+    let rule = parent.join("common/info/exclude");
+    fs::write(&rule, "a.rs\n").unwrap();
+    repo.sync_if_needed(false);
+    let cold = watched_repo(&root, true);
+    assert!(!cold.read_state().path_to_idx.contains_key("pkg/a.rs"));
+    assert_eq!(repo.read_state().path_to_idx, cold.read_state().path_to_idx);
+    fs::remove_file(rule).unwrap();
+    repo.sync_if_needed(true);
+    assert!(repo.read_state().path_to_idx.contains_key("pkg/a.rs"));
+    repo.sync_if_needed(true);
+    assert_eq!(repo.full_sync_count(), 3);
+}
+
 #[test]
 fn watcher_checks_git_rules_outside_a_pinned_subtree() {
     let parent = make_local_test_dir("external-git-rules");
@@ -502,4 +703,165 @@ fn watcher_distinguishes_tracked_and_untracked_generated_files_after_index_repla
         assert_eq!(repo.full_sync_count(), 1, "{path}");
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn watcher_preserves_rule_probes_when_linked_worktree_exclude_is_locked() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fixture = RuleFixture(make_local_test_dir("locked-linked-exclude"));
+    let parent = &fixture.0;
+    let root = parent.join("repo");
+    let git_dir = parent.join("common/worktrees/repo");
+    fs::create_dir_all(&git_dir).unwrap();
+    fs::create_dir_all(parent.join("common/info")).unwrap();
+    fs::write(git_dir.join("commondir"), "../..\n").unwrap();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join(".git"),
+        format!("gitdir: {}\n", git_dir.display()),
+    )
+    .unwrap();
+    fs::write(root.join("src/leaf.rs"), "fn secret_leaf() {}").unwrap();
+    fs::write(root.join("src/visible.rs"), "fn visible_leaf() {}").unwrap();
+    let exclude = parent.join("common/info/exclude");
+    fs::write(&exclude, "leaf.rs\n").unwrap();
+    let lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&exclude)
+        .unwrap();
+
+    let repo = watched_repo(&root, true);
+    {
+        let state = repo.read_state();
+        assert!(state.external_rules.is_none());
+        assert_eq!(state.skipped_errors, 1);
+        assert!(
+            state.rule_probes.iter().any(sync::RuleProbe::blocked),
+            "linked worktree blocked exclude probe must be retained when ExternalRules::capture returns None"
+        );
+        assert!(state.has_blocked_rules_in_scope("src"));
+        assert!(!state.path_to_idx.contains_key("src/leaf.rs"));
+    }
+
+    drop(lock);
+    repo.sync_if_needed(false);
+    let state = repo.read_state();
+    assert!(state.external_rules.is_some());
+    assert_eq!(state.skipped_errors, 0);
+    assert!(!state.has_blocked_rules_in_scope("src"));
+    assert!(!state.path_to_idx.contains_key("src/leaf.rs"));
+    assert!(state.path_to_idx.contains_key("src/visible.rs"));
+}
+
+#[test]
+fn watcher_preserves_local_and_external_blocked_rule_probes() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fixture = RuleFixture(make_local_test_dir("locked-ancestor-and-local"));
+    let parent = &fixture.0;
+    let root = parent.join("repo");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join("pkg/src")).unwrap();
+    fs::create_dir_all(root.join("other")).unwrap();
+    fs::write(root.join("pkg/src/hidden.rs"), "fn hidden() {}").unwrap();
+    fs::write(root.join("pkg/src/visible.rs"), "fn visible() {}").unwrap();
+    fs::write(root.join("other/keep.rs"), "fn keep() {}").unwrap();
+
+    let ancestor_ignore = parent.join(".ignore");
+    fs::write(&ancestor_ignore, "keep.rs\n").unwrap();
+    let local_ignore = root.join("pkg/.gitignore");
+    fs::write(&local_ignore, "hidden.rs\n").unwrap();
+
+    let ancestor_lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&ancestor_ignore)
+        .unwrap();
+    let local_lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&local_ignore)
+        .unwrap();
+
+    let expected_local = repo::abs_lookup_key(&canonicalize_best_effort(&local_ignore));
+    let expected_ancestor = repo::abs_lookup_key(&canonicalize_best_effort(&ancestor_ignore));
+    let repo = watched_repo(&root, true);
+    {
+        let state = repo.read_state();
+        assert!(state.external_rules.is_none());
+        assert!(state.skipped_errors >= 2);
+        assert!(state.rule_probes.iter().any(|probe| matches!(
+            probe,
+            sync::RuleProbe::Blocked { path, .. }
+                if repo::abs_lookup_key(path) == expected_local
+        )));
+        assert!(state.rule_probes.iter().any(|probe| matches!(
+            probe,
+            sync::RuleProbe::Blocked { path, .. }
+                if repo::abs_lookup_key(path) == expected_ancestor
+        )));
+        assert!(state.has_blocked_rules_in_scope("pkg/src"));
+        assert!(state.has_blocked_rules_in_scope("other"));
+    }
+
+    // Unlock only the local rule: the pure external blocked rule must still keep skipped_errors > 0
+    // and report blocked scope coverage.
+    drop(local_lock);
+    repo.sync_if_needed(false);
+    {
+        let state = repo.read_state();
+        assert!(state.external_rules.is_none());
+        assert_eq!(state.skipped_errors, 1);
+        assert!(state.has_blocked_rules_in_scope("pkg/src"));
+        assert!(state.has_blocked_rules_in_scope("other"));
+        assert!(!state.path_to_idx.contains_key("pkg/src/hidden.rs"));
+        assert!(state.path_to_idx.contains_key("pkg/src/visible.rs"));
+    }
+
+    drop(ancestor_lock);
+    repo.sync_if_needed(false);
+    {
+        let state = repo.read_state();
+        assert!(state.external_rules.is_some());
+        assert_eq!(state.skipped_errors, 0);
+        assert!(!state.has_blocked_rules_in_scope("pkg/src"));
+        assert!(!state.path_to_idx.contains_key("pkg/src/hidden.rs"));
+        assert!(!state.path_to_idx.contains_key("other/keep.rs"));
+    }
+}
+
+#[test]
+fn watcher_matches_non_ascii_case_folded_blocked_rule_scope() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fixture = RuleFixture(make_local_test_dir("locked-non-ascii-rule"));
+    let root = &fixture.0;
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::create_dir_all(root.join("Café/src")).unwrap();
+    fs::create_dir_all(root.join("Café-other")).unwrap();
+    fs::write(root.join("Café/src/leaf.rs"), "fn secret() {}").unwrap();
+    fs::write(root.join("Café-other/ok.rs"), "fn ok() {}").unwrap();
+    let rule = root.join("Café/.gitignore");
+    fs::write(&rule, "leaf.rs\n").unwrap();
+    let lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&rule)
+        .unwrap();
+
+    let repo = watched_repo(root, true);
+    {
+        let state = repo.read_state();
+        assert_eq!(state.skipped_errors, 1);
+        assert!(state.has_blocked_rules_in_scope("café/src"));
+        assert!(state.has_blocked_rules_in_scope("café"));
+        assert!(state.has_blocked_rules_in_scope("CAFÉ/SRC"));
+        assert!(!state.has_blocked_rules_in_scope("café-other"));
+    }
+
+    drop(lock);
+    repo.sync_if_needed(false);
+    assert!(!repo.read_state().has_blocked_rules_in_scope("café/src"));
 }

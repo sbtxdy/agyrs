@@ -20,7 +20,7 @@ pub use ast_cache::{
 };
 pub use catalog::{
     collect_walk_errors, read_snapshot_file, read_stamped_text, read_stamped_text_auto_gb,
-    walk_snapshot,
+    read_stamped_text_checked, walk_snapshot,
 };
 pub use change_stamp::FileChangeStamp;
 pub use content_scope::SearchContentScope;

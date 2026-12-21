@@ -9,7 +9,7 @@ pub(super) use super::repo_watch::{
     abs_lookup_key, is_ephemeral_temp_dir, is_manifest_rel_path, normalize_event_path,
     path_is_under_dir,
 };
-use super::sync::ExternalRules;
+use super::sync::{ExternalRules, RuleProbe};
 use super::trigram::TrigramIndex;
 use super::{RepoRegistry, SearchContentScope};
 use crate::paths::{canonicalize_best_effort, find_git_root, rel_posix_under};
@@ -102,6 +102,7 @@ pub struct RepoState {
     /// event is still pending. Only the walk can confirm complete membership.
     pub(super) walked_directories: Arc<[(PathBuf, i128)]>,
     pub(super) external_rules: Option<ExternalRules>,
+    pub(super) rule_probes: Arc<[RuleProbe]>,
     pub(super) folded_dirs: HashMap<String, usize>,
     pub path_to_idx: HashMap<String, usize>,
     pub abs_to_idx: HashMap<PathBuf, usize>,
@@ -152,6 +153,7 @@ impl RepoState {
             dirs: Vec::new(),
             walked_directories: Arc::default(),
             external_rules: None,
+            rule_probes: Arc::default(),
             folded_dirs: HashMap::new(),
             path_to_idx: HashMap::new(),
             abs_to_idx: HashMap::new(),
@@ -605,7 +607,7 @@ impl RepoHandle {
     pub(super) fn sync_content(&self, want_content: bool, requested: &[SearchContentScope]) {
         // Probe without holding state or dirty locks. Reuse the observation if a
         // pending event or a new content scope takes us through the slow path.
-        let probe_rules = || ExternalRules::capture(&self.root, find_git_root(&self.root));
+        let probe_rules = || ExternalRules::recheck(self);
         let mut observed = None;
         if !self.sync_in_flight.load(Ordering::Acquire) && self.state.read().watcher_active {
             observed = probe_rules();

@@ -83,7 +83,10 @@ pub(crate) fn format_match_line_range(
     }
 }
 
-fn enclosing_callable(symbols: &[OutlineSymbol], line: usize) -> Option<(usize, usize, Vec<&str>)> {
+pub(super) fn enclosing_callable(
+    symbols: &[OutlineSymbol],
+    line: usize,
+) -> Option<(usize, usize, Vec<&str>)> {
     let mut enclosing = symbols
         .iter()
         .filter(|symbol| (symbol.start_line..=symbol.end_line).contains(&line));

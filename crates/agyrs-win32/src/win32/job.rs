@@ -295,11 +295,27 @@ impl CommandJob {
     /// Gracefully stops the job using an isolated `CTRL_BREAK_EVENT` helper for up to `grace_ms`,
     /// then escalates to `TerminateJobObject` if any process remains active.
     pub fn graceful_stop(&self, grace_ms: u64) -> io::Result<StopOutcome> {
+        self.graceful_stop_with_wait(grace_ms, |delay| {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            false
+        })
+    }
+
+    /// As [`Self::graceful_stop`], with interruptible waits during both helper
+    /// startup and the grace window. `wait` sleeps for up to the supplied
+    /// duration (zero for an immediate check) and returns true to force now.
+    pub fn graceful_stop_with_wait(
+        &self,
+        grace_ms: u64,
+        mut wait: impl FnMut(Duration) -> bool,
+    ) -> io::Result<StopOutcome> {
         if self.active_processes()? == 0 {
             return Ok(StopOutcome::AlreadyEmpty);
         }
 
-        if grace_ms > 0 {
+        if grace_ms > 0 && !wait(Duration::ZERO) {
             let deadline_ms = uptime_ms().saturating_add(grace_ms);
             let helper_sent = match self.job_pids() {
                 Ok(pids) if !pids.is_empty() => {
@@ -307,6 +323,7 @@ impl CommandJob {
                         &pids,
                         deadline_ms,
                         self.private_console,
+                        &mut wait,
                     ) {
                         Ok(sent) => sent,
                         Err(err) => {
@@ -328,10 +345,9 @@ impl CommandJob {
                         return Ok(StopOutcome::Graceful);
                     }
                     let remaining_ms = deadline_ms.saturating_sub(uptime_ms());
-                    if remaining_ms == 0 {
+                    if remaining_ms == 0 || wait(Duration::from_millis(remaining_ms.min(50))) {
                         break;
                     }
-                    std::thread::sleep(Duration::from_millis(remaining_ms.min(50)));
                 }
             }
         }

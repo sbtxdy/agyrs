@@ -13,33 +13,67 @@ use crate::parse::types::{
 use agyrs_core::encoding::RequestedEncoding;
 use agyrs_core::paths::{
     canonicalize_best_effort, default_ignored_dir, find_git_root, normalize_lexical,
-    rel_posix_under, strip_windows_verbatim,
+    rel_posix_under, strip_windows_verbatim, to_windows_io_path,
 };
 use agyrs_core::workspace::{RepoHandle, RepoState, WorkspaceEngine, cmp_dfs_posix};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+fn is_plain_real_dir(path: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    let Ok(meta) = std::fs::symlink_metadata(to_windows_io_path(path)) else {
+        return false;
+    };
+    meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+}
+
 /// Computes the repo-relative POSIX prefix of `search_root` inside `repo_root` (`""` if identical).
 /// Returns `None` if `search_root` lies outside `repo_root` or traverses any hidden (`.foo`) or
 /// `DEFAULT_IGNORE_DIRS` segment excluded from `WorkspaceEngine`'s catalog.
-pub(crate) fn eligible_repo_sub_prefix(repo_root: &Path, search_root: &Path) -> Option<String> {
+pub(crate) fn eligible_repo_sub_prefix(
+    repo_root: &Path,
+    search_root: &Path,
+    base_cwd: &Path,
+) -> Option<String> {
     // Keep the requested spelling until the synced catalog checks for links.
     // Canonicalizing an in-repo junction would apply the target's ignore rules.
     let lexical = normalize_lexical(&strip_windows_verbatim(search_root.to_path_buf()));
-    eligible_prefix(repo_root, &lexical)
-}
-
-pub(crate) fn eligible_repo_sub_prefix_fast(
-    repo: &RepoHandle,
-    search_root: &Path,
-) -> Option<String> {
-    let prefix = eligible_repo_sub_prefix(repo.root(), search_root)?;
-    align_indexed_sub_prefix(&repo.read_state(), &prefix)
-}
-
-fn eligible_prefix(repo_root: &Path, search_root: &Path) -> Option<String> {
-    let sub_prefix = rel_posix_under(repo_root, search_root)?;
+    let sub_prefix = rel_posix_under(repo_root, &lexical).or_else(|| {
+        // The workspace itself can be reached through an external junction (`alias` or `alias/pkg`).
+        // Verify that `base_cwd` only descends through real directories below an alias of
+        // `repo_root`, preserving every lexical segment below `base_cwd` for link checks.
+        let base_lex = normalize_lexical(&strip_windows_verbatim(base_cwd.to_path_buf()));
+        let relative = rel_posix_under(&base_lex, &lexical)?;
+        let real =
+            strip_windows_verbatim(std::fs::canonicalize(to_windows_io_path(&base_lex)).ok()?);
+        let base_rel = rel_posix_under(repo_root, &real)?;
+        let base_clean = base_rel.trim_matches('/');
+        if base_clean.is_empty() {
+            return Some(relative);
+        }
+        let mut cursor = base_lex.as_path();
+        for _ in base_clean.split('/') {
+            if !is_plain_real_dir(cursor) {
+                return None;
+            }
+            cursor = cursor.parent()?;
+        }
+        let alias_real =
+            strip_windows_verbatim(std::fs::canonicalize(to_windows_io_path(cursor)).ok()?);
+        if rel_posix_under(repo_root, &alias_real).as_deref() != Some("") {
+            return None;
+        }
+        let rel_clean = relative.trim_matches('/');
+        if rel_clean.is_empty() {
+            Some(base_clean.to_string())
+        } else {
+            Some(format!("{base_clean}/{rel_clean}"))
+        }
+    })?;
     let clean = sub_prefix.trim_matches('/');
     if clean
         .split('/')
@@ -49,6 +83,10 @@ fn eligible_prefix(repo_root: &Path, search_root: &Path) -> Option<String> {
         return None;
     }
     Some(clean.to_string())
+}
+
+pub(crate) fn eligible_repo_sub_prefix_fast(repo: &RepoHandle, prefix: &str) -> Option<String> {
+    align_indexed_sub_prefix(&repo.read_state(), prefix)
 }
 
 fn filter_requires_cold_scan(filter: Option<&ParsedGlobFilter>) -> bool {
@@ -125,7 +163,7 @@ pub(super) fn can_use_repo_index(
     if query.path.is_some() && explicit_path_penetrates_ignored(search_root, base_cwd) {
         return None;
     }
-    eligible_repo_sub_prefix(repo_root, search_root)
+    eligible_repo_sub_prefix(repo_root, search_root, base_cwd)
 }
 
 fn can_use_pre_resolved_index(
@@ -206,7 +244,7 @@ pub(super) fn resolve_indexed_repo(
     let sub_prefix = if repo.root() == tracked_root.as_path() {
         sub_prefix
     } else {
-        eligible_repo_sub_prefix(repo.root(), search_root)?
+        eligible_repo_sub_prefix(repo.root(), search_root, base_cwd)?
     };
     Some((repo, sub_prefix))
 }
@@ -220,8 +258,14 @@ pub(super) fn align_indexed_sub_prefix(state: &RepoState, sub_prefix: &str) -> O
     if sub_prefix.is_empty() {
         return Some(String::new());
     }
-    let index = state.lookup_dir_idx(sub_prefix)?;
-    Some(state.dirs[index].rel_posix.clone())
+    if let Some(index) = state.lookup_dir_idx(sub_prefix) {
+        return Some(state.dirs[index].rel_posix.clone());
+    }
+    // This scope can be missing because its parent's rules could not be read.
+    // Falling through to a fresh walker would drop that evidence.
+    state
+        .has_blocked_rules_in_scope(sub_prefix)
+        .then(|| sub_prefix.to_owned())
 }
 
 #[test]
@@ -316,6 +360,7 @@ pub(super) fn has_blind_spot_scope_mismatch(
     filters: &[Option<&ParsedGlobFilter>],
 ) -> bool {
     (state.unreachable_dirs > 0 || state.skipped_errors > 0)
+        && !state.has_blocked_rules_in_scope(sub_prefix)
         && (!sub_prefix.is_empty()
             || query.max_depth.is_some()
             || filters.iter().flatten().any(|f| !f.negatives.is_empty()))

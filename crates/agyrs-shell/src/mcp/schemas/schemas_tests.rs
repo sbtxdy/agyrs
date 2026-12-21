@@ -472,13 +472,19 @@ fn schema_parser_bidirectional_consistency_accepts_optional_nulls_and_rejects_un
             // 2. Nested optional objects (options, ready, search_resume, commands[].options) with all
             //    sub-properties explicitly set to JSON `null` must match empty nested objects.
             let nested_baseline_args = empty_nested_objects_baseline(schema, base);
-            let nested_baseline = parse_tool_canonical(name, Value::Object(nested_baseline_args))
-                .unwrap_or_else(|e| panic!("{name} empty nested objects baseline failed: {e}"));
+            let nested_baseline = parse_tool_canonical(name, Value::Object(nested_baseline_args));
             let nested_nulls = fill_object_optional_nulls(schema, base, true);
-            let parsed_nested_nulls =
-                parse_tool_canonical(name, Value::Object(nested_nulls.clone())).unwrap_or_else(
-                    |e| panic!("{name} nested optional nulls failed ({nested_nulls:?}): {e}"),
+            let parsed_nested_nulls = parse_tool_canonical(name, Value::Object(nested_nulls));
+            if name == "job_wait" && base.contains_key("job_ids") {
+                // The ready object is single-job only, even when all its fields are empty.
+                assert!(
+                    nested_baseline
+                        .as_ref()
+                        .is_err_and(|e| e.contains("job_ids"))
                 );
+            } else {
+                assert!(nested_baseline.is_ok(), "{name}: {nested_baseline:?}");
+            }
             assert_eq!(
                 parsed_nested_nulls, nested_baseline,
                 "{name}: explicit nested optional nulls must match omitted nested fields"

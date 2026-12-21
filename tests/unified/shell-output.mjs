@@ -348,6 +348,23 @@ test('timed-out exec stops the process but keeps its truncated output pageable',
   assert.equal(replay, raw)
 })
 
+test('foreground progress preview and read_hint replay each final frame once', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), compact)
+  const tail = 'x'.repeat(1024)
+  const raw = 'prep\rready\n' + 'stale'.repeat(220) + '\rdone\n' + tail
+  writeFileSync(join(dir, 'progress.txt'), raw)
+  const run = await shell(client, 'exec', {
+    cwd: dir, command: 'cat progress.txt', options: { max_output_bytes: 1024 },
+  })
+  assert.ok(run.truncated && run.log_id && run.read_hint)
+  const page = await shell(client, 'log_read', JSON.parse(run.read_hint.slice('log_read '.length)))
+  assert.equal(run.stdout + page.stdout, 'ready\ndone\n' + tail)
+  const source = await shell(client, 'log_read', {
+    log_id: run.log_id, stream: 'stdout', offset_bytes: 0, options: { strip_ansi: false },
+  })
+  assert.equal(source.stdout, raw)
+})
+
 test('omitted source jump replays the original log at the advertised byte offset', options, async t => {
   const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), compact)
   const head = '// 跳读🍀\n'.repeat(400)

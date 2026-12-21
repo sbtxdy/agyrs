@@ -177,7 +177,132 @@ impl VerifyStatus {
     }
 }
 
+/// A Go list with no matches can consist of nothing but a successful package
+/// row. Preserve just the listing flag for pending execs, never their raw argv.
+pub fn go_test_listing(command: &str, args: Option<&[String]>) -> bool {
+    fn strip_go_flag(key: &str) -> Option<&str> {
+        let rest = key.strip_prefix("--").or_else(|| key.strip_prefix('-'))?;
+        Some(rest.strip_prefix("test.").unwrap_or(rest))
+    }
+
+    fn takes_value(key: &str) -> bool {
+        matches!(
+            strip_go_flag(key),
+            Some(
+                "run"
+                    | "skip"
+                    | "bench"
+                    | "fuzz"
+                    | "fuzztime"
+                    | "fuzzminimizetime"
+                    | "count"
+                    | "cpu"
+                    | "parallel"
+                    | "timeout"
+                    | "shuffle"
+                    | "tags"
+                    | "ldflags"
+                    | "gcflags"
+                    | "asmflags"
+                    | "gccgoflags"
+                    | "mod"
+                    | "modfile"
+                    | "overlay"
+                    | "pkgdir"
+                    | "toolexec"
+                    | "exec"
+                    | "o"
+                    | "covermode"
+                    | "coverpkg"
+                    | "coverprofile"
+                    | "cpuprofile"
+                    | "memprofile"
+                    | "blockprofile"
+                    | "mutexprofile"
+                    | "trace"
+                    | "outputdir"
+                    | "vet"
+                    | "p"
+                    | "C"
+                    | "benchtime"
+                    | "blockprofilerate"
+                    | "memprofilerate"
+                    | "mutexprofilefraction"
+                    | "buildmode"
+                    | "compiler"
+                    | "installsuffix"
+                    | "pgo"
+            )
+        )
+    }
+
+    fn matches<'a>(program: &str, mut args: impl Iterator<Item = &'a str>) -> bool {
+        let name = program.rsplit(['/', '\\']).next().unwrap_or_default();
+        if !(name.eq_ignore_ascii_case("go") || name.eq_ignore_ascii_case("go.exe")) {
+            return false;
+        }
+        let Some(first) = args.next() else {
+            return false;
+        };
+        let subcommand = if matches!(first, "-C" | "--C") {
+            if args.next().is_none() {
+                return false;
+            }
+            args.next()
+        } else if first
+            .strip_prefix("-C=")
+            .or_else(|| first.strip_prefix("--C="))
+            .is_some_and(|v| !v.is_empty())
+        {
+            args.next()
+        } else {
+            Some(first)
+        };
+        if subcommand != Some("test") {
+            return false;
+        }
+        while let Some(arg) = args.next() {
+            if matches!(arg, "-args" | "--args" | "--") {
+                return false;
+            }
+            let (key, value) = arg
+                .split_once('=')
+                .map_or((arg, None), |(k, v)| (k, Some(v)));
+            if matches!(key, "-list" | "--list" | "-test.list" | "--test.list") {
+                return value.or_else(|| args.next()).is_some_and(|v| !v.is_empty());
+            }
+            if value.is_none() && takes_value(key) {
+                let _ = args.next();
+            }
+        }
+        false
+    }
+    if let Some(args) = args {
+        return matches(command, args.iter().map(String::as_str));
+    }
+    // A quoted test regexp may contain '|'. Reject unquoted control
+    // operators before reusing the core literal argument tokenizer.
+    static SIMPLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r#"^(?:[^'";&|\r\n$`]|'[^']+'|"[^"$`]+")*$"#).expect("simple listing")
+    });
+    if !command.contains("list") || !SIMPLE.is_match(command) {
+        return false;
+    }
+    agyrs_core::git::tokenize_args(command).is_ok_and(|words| {
+        words
+            .split_first()
+            .is_some_and(|(program, args)| matches(program, args.iter().map(String::as_str)))
+    })
+}
+
 impl ExecutedVerify {
+    pub fn mark_test_listing(&mut self) {
+        if self.passed {
+            self.prepared.tests.ran = Some(false);
+            self.prepared.tests.count = Some(0);
+        }
+    }
+
     pub fn verify_status(&self) -> VerifyStatus {
         if self.output.timed_out {
             VerifyStatus::TimedOut
@@ -252,7 +377,7 @@ pub fn prepare_executed_verify_in_dir(
         prepared.body_text.push_str(hint);
     }
 
-    ExecutedVerify {
+    let mut execution = ExecutedVerify {
         output,
         duration_ms,
         status,
@@ -260,7 +385,11 @@ pub fn prepare_executed_verify_in_dir(
         capture_truncated: false,
         display_cmd,
         prepared,
+    };
+    if go_test_listing(command, None) {
+        execution.mark_test_listing();
     }
+    execution
 }
 
 /// Configuration for standalone command verification (`agyrs verify`).
@@ -405,6 +534,171 @@ mod tests {
     }
 
     #[test]
+    fn node_only_skipped_cases_do_not_clear_recorded_failures() {
+        for (marker, items, suites) in [
+            ("#", "# Subtest: broken\nok 1 - broken # SKIP", "suites 0"),
+            ("ℹ", "﹣ broken (0.2ms) # SKIP", "suites 0"),
+            ("#", "ok 1 - broken # SKIP\n1..1\nok 1 - suite", "suites 1"),
+            ("ℹ", "﹣ broken (0.2ms) # SKIP\n✔ suite (1ms)", "suites 1"),
+        ] {
+            let mut stdout = format!("{items}\n");
+            for line in [
+                "tests 1",
+                suites,
+                "pass 0",
+                "fail 0",
+                "cancelled 0",
+                "skipped 1",
+                "todo 0",
+            ] {
+                stdout.push_str(&format!("{marker} {line}\n"));
+            }
+            let run = prepare_executed_verify(
+                "node --test",
+                ExecOutput {
+                    stdout,
+                    stderr: String::new(),
+                    exit_code: Some(0),
+                    error: None,
+                    timed_out: false,
+                },
+                0,
+                1024,
+            );
+            let observed = crate::delta::observe(&run, false);
+            assert_eq!(observed.tests, "zero", "{marker}");
+            assert_eq!(observed.test_count, Some(0));
+            assert_eq!(run.tests_status(true), "unknown");
+        }
+    }
+
+    #[test]
+    fn go_list_is_discovery_even_with_successful_package_rows() {
+        assert!(go_test_listing(
+            r"C:\Go\bin\go.exe",
+            Some(&["test".into(), "-list=x".into()])
+        ));
+        assert!(!go_test_listing("go test -list . && go test .", None));
+        assert!(!go_test_listing("go test -list .|head", None));
+        let row = "ok  \texample.org/pkg\t0.012s";
+        for (command, prefix, expected) in [
+            ("go test -list .", "TestFirst\nTestSecond\n", "zero"),
+            ("go test -list=Missing", "", "zero"),
+            ("go test --list Missing", "", "zero"),
+            ("go test -list 'Missing|Another' errors", "", "zero"),
+            (
+                r#""C:\Program Files\Go\bin\go.exe" test "-list=A|B""#,
+                "",
+                "zero",
+            ),
+            ("exec", "TestOnly\n", "zero"),
+            ("go test -v", "--- SKIP: TestX (0.02s)\nPASS\n", "zero"),
+            (
+                "go test -run none",
+                "testing: warning: no tests to run\nPASS\n",
+                "zero",
+            ),
+            ("go test", "PASS\n", "ran"),
+            (
+                "go test -v",
+                "=== RUN   TestX\n--- PASS: TestX (0.01s)\nPASS\n",
+                "ran",
+            ),
+            ("go test ./...", "", "ran"),
+        ] {
+            let run = prepare_executed_verify(
+                command,
+                ExecOutput {
+                    stdout: format!("{prefix}{row}"),
+                    stderr: String::new(),
+                    exit_code: Some(0),
+                    error: None,
+                    timed_out: false,
+                },
+                0,
+                1024,
+            );
+            let observed = crate::delta::observe(&run, false);
+            assert_eq!(observed.tests, expected, "{command} {prefix}");
+            if expected == "zero" {
+                assert_eq!(observed.test_count, Some(0));
+            }
+        }
+    }
+
+    #[test]
+    fn go_test_listing_handles_dash_c_value_flags_and_stop_markers() {
+        for cmd in [
+            "go -C ./sub test -list .",
+            "go -C=./sub test -list=.",
+            r#"go -C "dir with space" test -list 'A|B'"#,
+            "go test -C ./sub -list .",
+            "go test -v -skip -list -list . ./pkg1",
+        ] {
+            assert!(go_test_listing(cmd, None), "expected listing: {cmd}");
+        }
+        for cmd in [
+            "go test -- -list=foo",
+            "go test -args -list .",
+            "go test --args -list=.",
+            "go test -v -skip -list ./pkg1",
+            "go test -v --skip -list ./pkg1",
+            "go test -v -run -list ./pkg1",
+            "go test -v -tags -list ./pkg1",
+            "go test -C -list ./pkg1",
+            "go -C ./sub build -list .",
+            "go -C= test -list .",
+        ] {
+            assert!(!go_test_listing(cmd, None), "unexpected listing: {cmd}");
+        }
+        assert!(go_test_listing(
+            "go",
+            Some(&[
+                "-C".into(),
+                "./sub".into(),
+                "test".into(),
+                "-list=TestA".into(),
+            ])
+        ));
+        assert!(!go_test_listing(
+            "go",
+            Some(&["test".into(), "--".into(), "-list=foo".into()])
+        ));
+        assert!(!go_test_listing(
+            "go",
+            Some(&[
+                "test".into(),
+                "-skip".into(),
+                "-list".into(),
+                "./pkg1".into()
+            ])
+        ));
+        assert!(!go_test_listing("go test -pgo -list ./pkg1", None));
+        assert!(!go_test_listing("go test -list $(go test ./pkg1)", None));
+
+        for stdout in [
+            "ok  \texample.org/pkg1\t0.002s\nTestFoo\nok  \texample.org/pkg2\t0.003s\n",
+            "TestFoo\nok  \texample.org/pkg1\t0.002s\nok  \texample.org/pkg2\t0.003s\n",
+        ] {
+            let run = prepare_executed_verify(
+                "exec",
+                ExecOutput {
+                    stdout: stdout.to_owned(),
+                    stderr: String::new(),
+                    exit_code: Some(0),
+                    error: None,
+                    timed_out: false,
+                },
+                0,
+                1024,
+            );
+            let observed = crate::delta::observe(&run, false);
+            assert_eq!(observed.tests, "unknown", "{stdout}");
+            assert_eq!(observed.test_count, None, "{stdout}");
+        }
+    }
+
+    #[test]
     fn node_empty_file_plans_do_not_count_as_tests() {
         let empty = "1..0\n# Subtest: tests\\empty.mjs\nok 1 - tests\\empty.mjs";
         let actual = "# Subtest: real\nok 2 - real";
@@ -427,6 +721,13 @@ mod tests {
                 "ran",
             ),
             ("✔ tests\\empty.mjs (1.2ms)".into(), 1, 1, 0, "unknown"),
+            (
+                concat!(
+                    "TAP version 13\n# Subtest: scripts\\\\child-env.mjs\nok 1 - scripts\\\\child-env.mjs\n",
+                    "  ---\n  duration_ms: 92.3261\n  type: 'test'\n  ...",
+                ).into(),
+                1, 1, 0, "unknown",
+            ),
         ] {
             let marker = if items.starts_with('✔') { "ℹ" } else { "#" };
             let stdout = format!(

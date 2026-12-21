@@ -863,6 +863,8 @@ async fn real_python_cmd_shim_lsp_smoke_when_installed_in_isolated_temp_dir() {
     .expect("pyrightconfig");
     let helper = root.join("helper.py");
     let main_py = root.join("main.py");
+    let sibling = root.join("sibling.py");
+    fs::write(&sibling, "v = 1\n").unwrap();
     fs::write(
         &helper,
         "def greet_user(name: str) -> str:\n    return name\n",
@@ -889,6 +891,57 @@ async fn real_python_cmd_shim_lsp_smoke_when_installed_in_isolated_temp_dir() {
     assert!(
         !diags.is_empty(),
         "expected real python diagnostic for broken int = str"
+    );
+
+    // Neither the config nor the dependency has ever been opened as a document.
+    // A query immediately after either write must wait for the new main.py result.
+    let config = root.join("pyrightconfig.json");
+    fs::write(
+        &config,
+        r#"{"typeCheckingMode":"standard","reportAssignmentType":"none"}"#,
+    )
+    .expect("disable assignment check");
+    mgr.notify_paths_changed(&[config]).await;
+    let (_, clean) = mgr
+        .diagnostics_for_file(&main_py, &root, Some(Duration::from_secs(15)))
+        .await
+        .expect("diagnostics after config reload");
+    assert!(
+        clean
+            .iter()
+            .all(|diag| diag.severity != LspDiagnosticSeverity::Error),
+        "stale error after changing Python configuration: {clean:?}"
+    );
+    fs::write(
+        &helper,
+        "def greet_user(name: int) -> str:\n    return str(name)\n",
+    )
+    .expect("update unopened helper.py");
+    mgr.notify_paths_changed(std::slice::from_ref(&helper))
+        .await;
+    let (_, changed) = mgr
+        .diagnostics_for_file(&main_py, &root, Some(Duration::from_secs(15)))
+        .await
+        .expect("diagnostics after unopened dependency change");
+    assert!(
+        changed
+            .iter()
+            .any(|diag| diag.severity == LspDiagnosticSeverity::Error && diag.line == 2),
+        "missing argument type error after changing helper.py: {changed:?}"
+    );
+
+    // Pyright does not normally republish main.py for an unrelated edit.
+    fs::write(&sibling, "v = 2\n").unwrap();
+    mgr.notify_paths_changed(&[sibling]).await;
+    let (_, repeated) = mgr
+        .diagnostics_for_file(&main_py, &root, Some(Duration::from_secs(5)))
+        .await
+        .expect("unrelated edits must not permanently disable warm diagnostics");
+    assert!(
+        repeated
+            .iter()
+            .any(|diag| diag.severity == LspDiagnosticSeverity::Error && diag.line == 2),
+        "lost error after changing unrelated sibling.py: {repeated:?}"
     );
 
     let (_, refs) = mgr

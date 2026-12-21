@@ -11,7 +11,7 @@ import test from 'node:test'
 import { NativeStdioMcpClient } from '../shell-blackbox/client.mjs'
 import { buildIsolatedEnv } from '../sandbox-env.mjs'
 import {
-  root, executable, options, original, edited, connect, editRequest, call, text, until, trackedFixture,
+  root, executable, options, original, edited, connect, editRequest, call, text, shell, until, trackedFixture,
 } from './support.mjs'
 
 test('unbound same-root stdio windows require a session before the first hook', options, async t => {
@@ -687,6 +687,25 @@ test('verify_delta compares only recorded evidence across CLI and MCP, bound to 
   assert.equal(readFileSync(join(restricted.dir, 'subject.txt'), 'utf8'), original)
 })
 
+test('changes attributes a directory converted back to a file to checkpoint rollback', options, async t => {
+  const { client, dir } = await trackedFixture(t)
+  const run = async (name, args) => {
+    const result = await call(client, name, { cwd: dir, session_id: 'directory-rollback', ...args })
+    assert.equal(Boolean(result.isError), false, text(result))
+    return result.structuredContent
+  }
+  const path = 'subject.txt'
+  await run('checkpoint', { action: 'mark', label: 'before' })
+  await run('apply_edits', { edits: [{ path, delete: true }] })
+  await run('apply_edits', { edits: [{ path: 'subject.txt/child', create: 'child\n' }] })
+  await run('checkpoint', { action: 'rollback', target: 'before' })
+  assert.equal(readFileSync(join(dir, path), 'utf8'), original)
+  const view = await run('changes', { target: 'before' })
+  assert.deepEqual(view.external, [])
+  assert.ok(view.transactions.some(row => row.path === path && row.source === 'rollback' && row.status === 'created'))
+  assert.ok(view.net.some(row => row.path === path && row.status === 'unchanged'))
+})
+
 test('changes distinguishes pre-existing dirt, transaction paths, external drift and rollback', options, async t => {
   const { client, dir } = await trackedFixture(t)
   const scope = { cwd: dir, session_id: 'task-evidence' }
@@ -814,4 +833,92 @@ test('apply_edits supports replace_symbol and insert_symbol before/after while p
   })
   assert.equal(overlap.isError, true, text(overlap))
   assert.match(text(overlap), /\[effects: none\]/)
+})
+
+test('exec auto summaries count real Node tests across empty file wrappers', options, async t => {
+  const { client, dir } = await connect(t)
+  const padding = 'x'.repeat(80)
+  for (let n = 0; n < 30; n++) {
+    const name = n === 0 ? 'selected' : 'other'
+    writeFileSync(join(dir, `${padding}_${n}.test.mjs`),
+      `import test from 'node:test'; test('${name}_${padding}_${n}', () => {})`)
+  }
+  for (const [pattern, expected] of [['absent', 0], ['selected', 1], ['_', 30]]) {
+    const result = await shell(client, 'exec', {
+      cwd: dir, command: `node --test --test-name-pattern=${pattern}`, verify_record: true,
+    })
+    assert.equal(result.exit_code, 0, JSON.stringify(result))
+    assert.ok(result.log_id && result.verify_summary, JSON.stringify(result))
+    const delta = await call(client, 'verify_delta', { cwd: dir, current_id: result.verify_record.current_id })
+    const summary = result.verify_summary
+    if (expected < 30) {
+      assert.doesNotMatch(summary, /(?:tests|pass) 30\b/)
+    }
+    if (summary.includes('confirmed passed')) {
+      // Spec reports a successful file and an identically named test the same way.
+      assert.ok(summary.includes(`${expected} confirmed passed`), summary)
+      assert.match(summary, /unknown/)
+      assert.equal(delta.structuredContent.test_count, undefined, text(delta))
+    } else {
+      assert.ok(summary.includes(`pass ${expected}`), summary)
+      assert.equal(delta.structuredContent.test_count, expected, text(delta))
+    }
+    if (expected === 0) {
+      assert.notEqual(delta.structuredContent.tests, 'ran', text(delta))
+      assert.equal(delta.structuredContent.summary, null, text(delta))
+    }
+  }
+})
+
+test('verify_delta does not resolve failed Node tests by skipping them', options, async t => {
+  const { client, dir } = await connect(t)
+  const run = async (reporter, skip) => {
+    writeFileSync(join(dir, 'failing.mjs'),
+      `import test from 'node:test'; test${skip}('broken', () => { throw Error('failure') })`)
+    const result = await shell(client, 'exec', {
+      cwd: dir, command: `node --test --test-reporter=${reporter} failing.mjs`, verify_record: true,
+    })
+    assert.equal(result.exit_code, skip ? 0 : 1, JSON.stringify(result))
+    const delta = await call(client, 'verify_delta', { cwd: dir, current_id: result.verify_record.current_id })
+    return delta.structuredContent
+  }
+  for (const reporter of ['tap', 'dot']) {
+    assert.equal((await run(reporter, '')).verify, 'failed')
+    const skipped = await run(reporter, '.skip')
+    assert.equal(skipped.summary, null, JSON.stringify(skipped))
+    if (reporter === 'tap') {
+      assert.equal(skipped.state, '0-test')
+      assert.equal(skipped.test_count, 0)
+    } else {
+      assert.equal(skipped.tests, 'unknown')
+      assert.equal(skipped.state, 'incomplete')
+    }
+  }
+})
+
+test('a replacement Node test cannot mask a skipped failure at equal counts', options, async t => {
+  const { client, dir } = await connect(t)
+  for (const reporter of ['tap', 'spec']) {
+    const run = async (body, code) => {
+      writeFileSync(join(dir, 'mixed.mjs'), `import test from 'node:test'; ${body}`)
+      const result = await shell(client, 'exec', {
+        cwd: dir, command: `node --test --test-reporter=${reporter} mixed.mjs`, verify_record: true,
+      })
+      assert.equal(result.exit_code, code, JSON.stringify(result))
+      const delta = await call(client, 'verify_delta', { cwd: dir, current_id: result.verify_record.current_id })
+      return delta.structuredContent
+    }
+    const before = await run("test('broken', () => { throw Error('failure') })", 1)
+    assert.equal(before.verify, 'failed')
+    const skipped = await run("test('new', () => {}); test.skip('broken', () => {})", 0)
+    assert.equal(skipped.test_count, 1)
+    assert.equal(skipped.baseline, before.current)
+    assert.equal(skipped.summary, null, JSON.stringify(skipped))
+    assert.match(skipped.state, /skip/)
+    const fixed = await run("test('broken', () => {}); test.skip('other', () => {})", 0)
+    const replay = await call(client, 'verify_delta', {
+      cwd: dir, baseline: before.current, current_id: fixed.current,
+    })
+    assert.ok(replay.structuredContent.summary?.resolved > 0, text(replay))
+  }
 })

@@ -1,14 +1,13 @@
-//! Pre-commit Tree-sitter syntax preflight check with delta multiset filtering
+//! Pre-commit Tree-sitter syntax preflight check with source-aligned issue filtering
 //! and byte-budgeted warning rendering.
 
+use super::planner::HunkSource;
 use crate::commit::fs_ops::normalize_path_key;
 use crate::types::{EditFailure, PlanOp, PlannedWrite, SyntaxCheckMode};
-use agyrs_core::encoding::{
-    RequestedEncoding, decode_text_buffer_with_gb_fallback, normalize_crlf_cow,
-};
-use agyrs_core::{AstAnalyzer, SyntaxIssue};
+use agyrs_core::encoding::{RequestedEncoding, decode_text_buffer_with_gb_fallback};
+use agyrs_core::{AstAnalyzer, OutlineSymbol, SyntaxIssue};
 use rayon::prelude::*;
-use similar::{ChangeTag, TextDiff};
+use similar::{ChangeTag, DiffOp, TextDiff};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -87,23 +86,140 @@ fn find_dropped_vacator_for_plan(
     None
 }
 
+// Match untouched lines across insertions and deletions above the diagnostic.
+// Identical snippets on newly edited lines still represent new errors.
+fn unchanged_old_line(ops: &[DiffOp], line: usize) -> Option<usize> {
+    let index = line.checked_sub(1)?;
+    let pos = ops.partition_point(|op| op.new_range().end <= index);
+    let DiffOp::Equal {
+        old_index,
+        new_index,
+        ..
+    } = *ops.get(pos)?
+    else {
+        return None;
+    };
+    Some(old_index + (index - new_index) + 1)
+}
+
+enum SymbolScope<'a> {
+    TopLevel,
+    Scoped(usize, usize, Vec<(&'a str, &'a str)>),
+    Ambiguous,
+}
+
+fn enclosing_symbol(symbols: &[OutlineSymbol], line: usize) -> SymbolScope<'_> {
+    let mut enclosing = symbols
+        .iter()
+        .filter(|symbol| (symbol.start_line..=symbol.end_line).contains(&line));
+    let Some(symbol) = enclosing.next() else {
+        return SymbolScope::TopLevel;
+    };
+    // Shared declaration lines cannot be scoped safely by line alone.
+    if enclosing.next().is_some() || symbol.name.is_empty() || symbol.name.contains(['\r', '\n']) {
+        return SymbolScope::Ambiguous;
+    }
+    if symbol
+        .children
+        .iter()
+        .any(|child| (child.start_line..=child.end_line).contains(&line))
+    {
+        return match enclosing_symbol(&symbol.children, line) {
+            SymbolScope::Scoped(start, end, mut chain) => {
+                chain.insert(0, (symbol.kind.as_str(), symbol.name.as_str()));
+                SymbolScope::Scoped(start, end, chain)
+            }
+            SymbolScope::Ambiguous => SymbolScope::Ambiguous,
+            SymbolScope::TopLevel => SymbolScope::Scoped(
+                symbol.start_line,
+                symbol.end_line,
+                vec![(symbol.kind.as_str(), symbol.name.as_str())],
+            ),
+        };
+    }
+    SymbolScope::Scoped(
+        symbol.start_line,
+        symbol.end_line,
+        vec![(symbol.kind.as_str(), symbol.name.as_str())],
+    )
+}
+
+fn unique_scope(mut symbols: &[OutlineSymbol], path: &[(&str, &str)]) -> bool {
+    for &(kind, name) in path {
+        let mut matching = symbols
+            .iter()
+            .filter(|symbol| symbol.kind == kind && symbol.name == name);
+        let Some(owner) = matching.next() else {
+            return false;
+        };
+        if matching.next().is_some() {
+            return false;
+        }
+        symbols = &owner.children;
+    }
+    true
+}
+
+fn matching_old_line(
+    ops: &[DiffOp],
+    old: &HunkSource<'_>,
+    new: &HunkSource<'_>,
+    line: usize,
+) -> Option<usize> {
+    let previous = unchanged_old_line(ops, line)?;
+    // A whole copied body can align across different declarations. Overloads
+    // and repeated blocks can share kinds and names, so require aligned
+    // declarations when the path is ambiguous.
+    match (
+        enclosing_symbol(old.symbols(), previous),
+        enclosing_symbol(new.symbols(), line),
+    ) {
+        (SymbolScope::TopLevel, SymbolScope::TopLevel) => Some(previous),
+        (SymbolScope::Scoped(old_start, _, left), SymbolScope::Scoped(new_start, _, right))
+            if left == right =>
+        {
+            let aligned = unchanged_old_line(ops, new_start) == Some(old_start);
+            let same_scope = aligned
+                || (unique_scope(old.symbols(), &left) && unique_scope(new.symbols(), &right));
+            same_scope.then_some(previous)
+        }
+        _ => None,
+    }
+}
+
 fn filter_net_new_syntax_issues(
+    old: &HunkSource<'_>,
+    new: &HunkSource<'_>,
     old_issues: &[SyntaxIssue],
     new_issues: Vec<SyntaxIssue>,
-) -> (Vec<SyntaxIssue>, usize) {
+) -> Vec<SyntaxIssue> {
     if old_issues.is_empty() || new_issues.is_empty() {
-        return (new_issues, old_issues.len());
+        return new_issues;
     }
-    let mut old_counts: HashMap<(String, String), usize> = HashMap::with_capacity(old_issues.len());
+    // Ignore line endings. If the diff times out, unmatched lines stay visible.
+    let diff = TextDiff::configure()
+        .timeout(std::time::Duration::from_millis(100))
+        .diff_slices(
+            &old.text.lines().collect::<Vec<_>>(),
+            &new.text.lines().collect::<Vec<_>>(),
+        );
+    let old_line = |line| matching_old_line(diff.ops(), old, new, line);
+    let key = |line, issue: &SyntaxIssue| {
+        (
+            line,
+            issue.column,
+            issue.kind.clone(),
+            issue.snippet.clone(),
+        )
+    };
+    let mut old_counts = HashMap::with_capacity(old_issues.len());
     for issue in old_issues {
-        *old_counts
-            .entry((issue.kind.clone(), issue.snippet.clone()))
-            .or_insert(0) += 1;
+        *old_counts.entry(key(issue.line, issue)).or_insert(0usize) += 1;
     }
     let mut net_new = Vec::new();
     for issue in new_issues {
-        let key = (issue.kind.clone(), issue.snippet.clone());
-        if let Some(count) = old_counts.get_mut(&key)
+        if let Some(line) = old_line(issue.line)
+            && let Some(count) = old_counts.get_mut(&key(line, &issue))
             && *count > 0
         {
             *count -= 1;
@@ -111,8 +227,17 @@ fn filter_net_new_syntax_issues(
         }
         net_new.push(issue);
     }
-    let unmatched_old = old_counts.values().sum();
-    (net_new, unmatched_old)
+    if old_issues.len() >= ANALYZER_ISSUE_CAP {
+        suppress_horizon_exposed_issues(
+            &diff,
+            old_issues,
+            net_new,
+            old_counts.values().sum(),
+            old_line,
+        )
+    } else {
+        net_new
+    }
 }
 
 #[derive(Default)]
@@ -164,11 +289,11 @@ impl DelimiterTally {
 /// can expose pre-existing errors beyond the old report's cutoff line. Suppress at most
 /// `max_suppress` unchanged post-cutoff issues unless the edit introduced unclosed structure.
 fn suppress_horizon_exposed_issues(
-    old_src: &str,
-    new_src: &str,
+    diff: &TextDiff<'_, '_, str>,
     old_issues: &[SyntaxIssue],
     net_new: Vec<SyntaxIssue>,
     max_suppress: usize,
+    matching_line: impl Fn(usize) -> Option<usize>,
 ) -> Vec<SyntaxIssue> {
     if net_new.is_empty() || max_suppress == 0 {
         return net_new;
@@ -176,19 +301,12 @@ fn suppress_horizon_exposed_issues(
     let Some(old_cutoff) = old_issues.iter().map(|i| (i.line, i.column)).max() else {
         return net_new;
     };
-    let old_norm = normalize_crlf_cow(old_src);
-    let new_norm = normalize_crlf_cow(new_src);
-    let diff = TextDiff::from_lines(old_norm.as_ref(), new_norm.as_ref());
-    let mut unchanged_new_to_old = HashMap::new();
+
     let mut deleted = DelimiterTally::default();
     let mut inserted = DelimiterTally::default();
     for change in diff.iter_all_changes() {
         match change.tag() {
-            ChangeTag::Equal => {
-                if let (Some(old_idx), Some(new_idx)) = (change.old_index(), change.new_index()) {
-                    unchanged_new_to_old.insert(new_idx + 1, old_idx + 1);
-                }
-            }
+            ChangeTag::Equal => {}
             ChangeTag::Delete => deleted.observe_line(change.value()),
             ChangeTag::Insert => inserted.observe_line(change.value()),
         }
@@ -200,7 +318,7 @@ fn suppress_horizon_exposed_issues(
     let mut kept = Vec::with_capacity(net_new.len());
     for issue in net_new {
         if suppressed < max_suppress
-            && let Some(&old_line) = unchanged_new_to_old.get(&issue.line)
+            && let Some(old_line) = matching_line(issue.line)
             && (old_line, issue.column) > old_cutoff
         {
             suppressed += 1;
@@ -278,32 +396,19 @@ fn check_plan_net_new_issues(plan: &PlannedWrite, analyzer: &dyn AstAnalyzer) ->
     } else {
         None
     };
-    let old_issues = if let Some(ref old_src) = old_text {
-        let old_report = analyzer.check_syntax(&plan.write_target_path, old_src);
-        if old_report.supported {
-            old_report.issues
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
+    let Some(old_src) = old_text else {
+        return PlanSyntax::Checked(new_report.issues);
     };
-
-    let (net_new, unmatched_old) = filter_net_new_syntax_issues(&old_issues, new_report.issues);
-    if old_issues.len() >= ANALYZER_ISSUE_CAP
-        && unmatched_old > 0
-        && !net_new.is_empty()
-        && let Some(ref old_src) = old_text
-    {
-        PlanSyntax::Checked(suppress_horizon_exposed_issues(
-            old_src,
-            &new_text,
-            &old_issues,
-            net_new,
-            unmatched_old,
+    let old_report = analyzer.check_syntax(&plan.write_target_path, &old_src);
+    if old_report.supported {
+        PlanSyntax::Checked(filter_net_new_syntax_issues(
+            &HunkSource::new(&plan.write_target_path, &old_src, Some(analyzer)),
+            &HunkSource::new(target_path, &new_text, Some(analyzer)),
+            &old_report.issues,
+            new_report.issues,
         ))
     } else {
-        PlanSyntax::Checked(net_new)
+        PlanSyntax::Checked(new_report.issues)
     }
 }
 

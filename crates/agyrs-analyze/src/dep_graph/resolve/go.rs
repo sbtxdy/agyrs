@@ -1,7 +1,7 @@
 //! Go package import resolution and multi-module `go.mod` discovery.
 
-use super::{ImportResolver, MAX_CONFIG_BYTES, ResolvedImport, clean_specifier};
-use crate::workspace_io::{is_posix_path_in_dir, read_bounded_text};
+use super::{ImportResolver, ManifestReader, ResolvedImport, clean_specifier};
+use crate::workspace_io::is_posix_path_in_dir;
 use agyrs_core::paths::{join_posix, normalize_rel_posix, parent_posix};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -38,8 +38,7 @@ pub(super) fn index_go_files(known_files: &HashSet<String>) -> HashMap<String, V
         .collect()
 }
 
-fn parse_go_mod_file(path: &Path) -> Option<String> {
-    let content = read_bounded_text(path, MAX_CONFIG_BYTES)?;
+fn parse_go_module(content: &str) -> Option<String> {
     for raw_line in content.lines() {
         let line = raw_line.split("//").next().unwrap_or(raw_line).trim();
         if let Some(rest) = line
@@ -55,7 +54,11 @@ fn parse_go_mod_file(path: &Path) -> Option<String> {
     None
 }
 
-pub(super) fn load_go_modules(root: &Path, known_files: &HashSet<String>) -> Vec<GoModuleEntry> {
+pub(super) fn load_go_modules(
+    root: &Path,
+    known_files: &HashSet<String>,
+    manifests: &mut ManifestReader,
+) -> Vec<GoModuleEntry> {
     let mut mod_dirs: BTreeSet<String> = known_files
         .iter()
         .filter(|rel| rel.rsplit('/').next() == Some("go.mod"))
@@ -76,7 +79,11 @@ pub(super) fn load_go_modules(root: &Path, known_files: &HashSet<String>) -> Vec
     let mut entries = Vec::new();
     for mod_dir in ordered_dirs.into_iter().take(MAX_GO_MOD_FILES) {
         let mod_path = root.join(join_posix(&mod_dir, "go.mod"));
-        if let Some(module_prefix) = parse_go_mod_file(&mod_path) {
+        if let Some(module_prefix) = manifests
+            .read(&mod_path)
+            .as_deref()
+            .and_then(parse_go_module)
+        {
             entries.push(GoModuleEntry {
                 mod_dir,
                 module_prefix,

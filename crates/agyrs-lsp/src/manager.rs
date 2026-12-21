@@ -19,7 +19,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -153,6 +153,7 @@ impl ManagedSlot {
 
 /// Manages lazily started per-project/language LSP servers with LRU eviction and idle shutdown.
 pub struct LspManager {
+    watch_external: AtomicBool,
     slots: Mutex<HashMap<(PathBuf, LspLanguage), Arc<ManagedSlot>>>,
     tick: AtomicU64,
     shutdown_epoch: AtomicU64,
@@ -163,6 +164,12 @@ pub struct LspManager {
 }
 
 impl LspManager {
+    /// Only resident MCP and broker processes reuse servers across independent
+    /// requests. One-shot commands must never create a directory watcher.
+    pub fn enable_external_changes(&self) {
+        self.watch_external.store(true, Ordering::Release);
+    }
+
     pub fn global() -> &'static Self {
         static GLOBAL: OnceLock<LspManager> = OnceLock::new();
         GLOBAL.get_or_init(Self::from_env)
@@ -190,15 +197,7 @@ impl LspManager {
     }
 
     pub fn with_limits(max_servers: usize, idle_timeout: Duration) -> Self {
-        Self {
-            slots: Mutex::new(HashMap::new()),
-            tick: AtomicU64::new(1),
-            shutdown_epoch: AtomicU64::new(0),
-            max_servers: max_servers.max(1),
-            idle_timeout,
-            force_disabled: false,
-            bin_overrides: HashMap::new(),
-        }
+        Self::with_overrides(max_servers, idle_timeout, false, HashMap::new())
     }
 
     pub fn with_overrides(
@@ -208,6 +207,7 @@ impl LspManager {
         bin_overrides: HashMap<LspLanguage, PathBuf>,
     ) -> Self {
         Self {
+            watch_external: AtomicBool::new(false),
             slots: Mutex::new(HashMap::new()),
             tick: AtomicU64::new(1),
             shutdown_epoch: AtomicU64::new(0),
@@ -243,6 +243,23 @@ impl LspManager {
         lang: LspLanguage,
         start_cap: Option<Duration>,
     ) -> Result<(Arc<LspClient>, SlotUseGuard<'_>), LspError> {
+        let entered = tokio::time::Instant::now();
+        // Keep the startup state machine off every semantic request's stack.
+        let (client, lease) = Box::pin(self.acquire_client(project_root, lang, start_cap)).await?;
+        // Edits may arrive during initialization too. Flush after releasing
+        // the startup lock, while the lease still protects the client.
+        client
+            .flush_external_changes(start_cap.map(|cap| cap.saturating_sub(entered.elapsed())))
+            .await?;
+        Ok((client, lease))
+    }
+
+    async fn acquire_client(
+        &self,
+        project_root: &Path,
+        lang: LspLanguage,
+        start_cap: Option<Duration>,
+    ) -> Result<(Arc<LspClient>, SlotUseGuard<'_>), LspError> {
         if self.is_disabled() {
             return Err(LspError::Disabled);
         }
@@ -265,7 +282,7 @@ impl LspManager {
 
         let fast_client = slot.client.lock().as_ref().cloned();
         if let Some(existing_client) = fast_client
-            && !existing_client.is_dead()
+            && existing_client.can_reuse()
         {
             slot.touch(self.next_tick());
             return Ok((existing_client, lease));
@@ -290,7 +307,7 @@ impl LspManager {
         }
         let locked_client = slot.client.lock().as_ref().cloned();
         if let Some(existing_client) = locked_client
-            && !existing_client.is_dead()
+            && existing_client.can_reuse()
         {
             slot.touch(self.next_tick());
             return Ok((existing_client, lease));
@@ -321,6 +338,7 @@ impl LspManager {
             StartTimeout::for_language(lang),
             cancel,
             &slot.transports,
+            self.watch_external.load(Ordering::Acquire),
         );
         let result = if let Some(cap) = start_cap {
             let deadline = entered + cap;
@@ -414,11 +432,14 @@ impl LspManager {
         let lang = LspLanguage::from_path(file)
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let (client, _lease) = if warm_only {
-            self.warm_client(file, boundary_root)
+            let pair = self
+                .warm_client(file, boundary_root)
                 .ok_or_else(|| LspError::Protocol {
                     method: "inspect".into(),
                     message: "no ready LSP for this project".into(),
-                })?
+                })?;
+            pair.0.flush_external_changes(timeout).await?;
+            pair
         } else {
             let project_root = find_project_root(file, lang, boundary_root);
             self.get_or_start_client(&project_root, lang, timeout)

@@ -1,9 +1,7 @@
 //! Rust module/use path resolution and `Cargo.toml` workspace discovery.
 
-use super::{ImportResolver, MAX_CONFIG_BYTES, ResolvedImport, clean_specifier};
-use crate::workspace_io::{
-    is_posix_path_in_dir, read_bounded_text, rust_child_module_dir, rust_file_name_and_stem,
-};
+use super::{ImportResolver, ManifestReader, ResolvedImport, clean_specifier};
+use crate::workspace_io::{is_posix_path_in_dir, rust_child_module_dir, rust_file_name_and_stem};
 use agyrs_core::ImportedModule;
 use agyrs_core::paths::{join_posix, normalize_rel_posix, parent_posix};
 use agyrs_core::toml::parse_cargo_toml_str;
@@ -424,6 +422,7 @@ fn expand_workspace_member(root: &Path, member: &str) -> Vec<String> {
 pub(super) fn discover_rust_workspace(
     root: &Path,
     known_files: &HashSet<String>,
+    manifests: &mut ManifestReader,
 ) -> RustWorkspaceInfo {
     let mut candidate_dirs: BTreeSet<String> = BTreeSet::new();
     let mut root_parsed_cache = None;
@@ -446,7 +445,7 @@ pub(super) fn discover_rust_workspace(
         || (!known_cargo_manifests && root_manifest_path.is_file())
     {
         candidate_dirs.insert(String::new());
-        if let Some(raw) = read_bounded_text(&root_manifest_path, MAX_CONFIG_BYTES) {
+        if let Some(raw) = manifests.read(&root_manifest_path) {
             let parsed_root = parse_cargo_toml_str(&raw);
             if !known_cargo_manifests {
                 for member in &parsed_root.workspace_members {
@@ -481,10 +480,7 @@ pub(super) fn discover_rust_workspace(
         {
             cached
         } else {
-            let Some(raw) = read_bounded_text(
-                &root.join(join_posix(&crate_dir, "Cargo.toml")),
-                MAX_CONFIG_BYTES,
-            ) else {
+            let Some(raw) = manifests.read(&root.join(join_posix(&crate_dir, "Cargo.toml"))) else {
                 continue;
             };
             parse_cargo_toml_str(&raw)

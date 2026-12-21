@@ -2,19 +2,15 @@
 
 mod revalidate;
 
-pub(super) use revalidate::ExternalRules;
 pub use revalidate::SyncedCatalog;
+pub(super) use revalidate::{ExternalRules, RuleProbe, hold_local_rules};
 
 use super::FileChangeStamp;
 use super::SearchContentScope;
 use super::ast_cache::FileFingerprint;
-use super::catalog::{
-    LoadedFileContent, directory_mtime, read_and_decode_for_index, walk_workspace_catalog,
-};
+use super::catalog::{LoadedFileContent, directory_mtime, read_and_decode_for_index};
 use super::disk_cache::{self, CacheDir, DiskCacheEntry, DiskCacheWriteEntry};
-use super::repo::{
-    IndexedDecodeKind, IndexedFile, MAX_INDEXED_FILES, RepoHandle, is_manifest_rel_path,
-};
+use super::repo::{IndexedDecodeKind, IndexedFile, RepoHandle, is_manifest_rel_path};
 use super::repo_watch::ForcedRehash;
 use super::trigram::{TrigramIndex, extract_unique_trigrams};
 use crate::paths::find_git_root;
@@ -324,20 +320,9 @@ impl RepoHandle {
         self.full_sync_count.fetch_add(1, Ordering::Relaxed);
         let git_root = find_git_root(&self.root);
         let in_git_repo = git_root.is_some();
-        // Sample before the walk reads rules. A concurrent edit must invalidate
-        // the next lookup even if it lands before we publish this catalog.
-        let external_rules = if watcher_active {
-            ExternalRules::capture(&self.root, git_root)
-        } else {
-            None
-        };
-        let overrides = Arc::new(crate::ignore_rules::RootIgnore::directory_overrides(
-            &self.root,
-        ));
-        self.dirty.lock().directory_overrides = Arc::clone(&overrides);
         let root_mtime_ns = directory_mtime(&self.root).unwrap_or_default();
-        let mut walked =
-            walk_workspace_catalog(&self.root, in_git_repo, overrides, MAX_INDEXED_FILES);
+        let (mut walked, external_rules, rule_probes) =
+            self.walk_for_sync(watcher_active, git_root);
         let walked_directories = std::iter::once((self.root.clone(), root_mtime_ns))
             .chain(
                 walked
@@ -742,6 +727,7 @@ impl RepoHandle {
             state.dirs = walked.dirs;
             state.walked_directories = walked_directories;
             state.external_rules = external_rules;
+            state.rule_probes = rule_probes;
             state.folded_dirs = folded_dirs;
             if !can_keep_lookups {
                 // `walk_workspace_catalog` already sorted `files` and `dirs` in DFS order.

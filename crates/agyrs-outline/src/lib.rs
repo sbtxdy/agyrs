@@ -66,6 +66,33 @@ pub(crate) fn format_path_io_error_with_suggestion(
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TreeSitterAstAnalyzer;
 
+impl TreeSitterAstAnalyzer {
+    fn edit_range(
+        &self,
+        name: &str,
+        symbols: &[OutlineSymbol],
+        path: &Path,
+        source: &str,
+        deleting: bool,
+    ) -> Result<(usize, usize), String> {
+        if let Some(name) = agyrs_core::lang::missing_grammar(self, path) {
+            return Err(agyrs_core::lang::grammar_unavailable(name));
+        }
+        let rust_source = path
+            .extension()
+            .is_some_and(|ext| ext == "rs")
+            .then_some(source);
+        let (start, end) = slices::resolve_edit_symbol(name, symbols, rust_source, 2048)?;
+        let Some(first) = ts::edit_scope::owned_start(path, source, symbols, start, end, deleting)
+        else {
+            return Err(format!(
+                "symbol '{name}' boundary cannot be isolated on lines {start}-{end}; read those lines and any leading directives, then provide a unique text anchor"
+            ));
+        };
+        Ok((first, end))
+    }
+}
+
 impl AstAnalyzer for TreeSitterAstAnalyzer {
     fn snapshot_abi(&self) -> Option<&'static str> {
         // Bump when grammar revisions or outline semantics change between releases.
@@ -122,20 +149,17 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
         path: &Path,
         source: &str,
     ) -> Result<(usize, usize), String> {
-        if let Some(name) = agyrs_core::lang::missing_grammar(self, path) {
-            return Err(agyrs_core::lang::grammar_unavailable(name));
-        }
-        let rust_source = path
-            .extension()
-            .is_some_and(|ext| ext == "rs")
-            .then_some(source);
-        let (start, end) = slices::resolve_edit_symbol(name, symbols, rust_source, 2048)?;
-        if !ts::edit_scope::owns_complete_lines(path, source, symbols, start, end) {
-            return Err(format!(
-                "symbol '{name}' boundary cannot be isolated on lines {start}-{end}; read those lines and provide a unique text anchor"
-            ));
-        }
-        Ok((start, end))
+        self.edit_range(name, symbols, path, source, false)
+    }
+
+    fn resolve_symbol_delete_range(
+        &self,
+        name: &str,
+        symbols: &[OutlineSymbol],
+        path: &Path,
+        source: &str,
+    ) -> Result<(usize, usize), String> {
+        self.edit_range(name, symbols, path, source, true)
     }
 
     fn has_js_test_entrypoint(&self, path: &Path, source: &str) -> bool {

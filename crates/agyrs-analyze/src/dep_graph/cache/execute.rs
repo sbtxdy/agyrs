@@ -223,10 +223,12 @@ pub(crate) fn execute_on_synced_repo(
                 )
             } else {
                 let fps = snapshot_manifest_fingerprints(repo.root(), &manifest_paths);
-                (
-                    Arc::new(ImportResolver::build(&opts.root, known_files)),
-                    Some(fps),
-                )
+                let resolver = ImportResolver::build(&opts.root, known_files);
+                if resolver.manifest_io_error {
+                    // Retry on the disk path without publishing incomplete edges.
+                    return None;
+                }
+                (Arc::new(resolver), Some(fps))
             };
 
         #[cfg(test)]

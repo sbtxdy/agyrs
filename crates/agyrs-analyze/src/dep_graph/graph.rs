@@ -161,7 +161,7 @@ pub(super) fn build_dependency_graph(
     let mut cycle_forward_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut reverse_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut external_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    let mut scan_truncated = false;
+    let mut scan_truncated = resolver.manifest_io_error;
     let mut scanned_files = 0usize;
 
     if opts.direction == DepDirection::Deps {

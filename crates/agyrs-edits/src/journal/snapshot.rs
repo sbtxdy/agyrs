@@ -73,24 +73,57 @@ pub(super) fn snapshot_from_session(
     let mut transactions = Vec::new();
     let mut renames = Vec::new();
     if let Some(range) = range {
-        let selected: BTreeSet<_> = changes.iter().map(|c| &c.after_path).collect();
-        for record in s.records.iter().filter(|record| {
-            (range.first_tx..=range.last_tx).contains(&record.id)
-                && record
-                    .changes
-                    .iter()
-                    .any(|c| selected.contains(&c.after_path))
-        }) {
-            transactions.push((record.id, record.time_ms));
-            renames.extend(
-                record
-                    .renames
-                    .iter()
-                    .filter(|(from, to)| {
-                        selected.contains(from) && selected.contains(to) && from != to
-                    })
-                    .cloned(),
-            );
+        let selected: BTreeMap<String, &Change> = changes
+            .iter()
+            .map(|c| (normalize_path_key(&c.after_path), c))
+            .collect();
+        let mut origins: BTreeMap<String, (&PathBuf, &PathBuf)> = BTreeMap::new();
+        for record in s
+            .records
+            .iter()
+            .filter(|r| (range.first_tx..=range.last_tx).contains(&r.id))
+        {
+            // Resolve all sources before publishing destinations, including
+            // swaps. Consecutive moves carry the original name forward.
+            let moves: Vec<_> = record
+                .renames
+                .iter()
+                .map(|(from, to)| {
+                    let origin = origins
+                        .remove(&normalize_path_key(from))
+                        .map_or(from, |(o, _)| o);
+                    (normalize_path_key(to), (origin, to))
+                })
+                .collect();
+            let mut touched = false;
+            for change in &record.changes {
+                let key = normalize_path_key(&change.after_path);
+                let start = selected.get(&key);
+                touched |= start.is_some();
+                // Deleting or restoring a destination ends its previous move.
+                // Later writes to either name cannot revive that move.
+                if matches!(change.after, Image::Absent | Image::Directory)
+                    || start.is_some_and(|c| change.matches_after(&c.before, Some(&c.before_path)))
+                {
+                    origins.remove(&key);
+                }
+            }
+            if touched {
+                transactions.push((record.id, record.time_ms));
+            }
+            origins.extend(moves);
+        }
+        for (to_key, (from, to)) in origins {
+            let from_key = normalize_path_key(from);
+            // Same-key case-only renames live on one Change entry and are
+            // already rendered from `before_path -> after_path` in `summarize_snapshot`.
+            if from != to
+                && from_key != to_key
+                && selected.contains_key(&from_key)
+                && selected.contains_key(&to_key)
+            {
+                renames.push((from.clone(), to.clone()));
+            }
         }
     }
     SessionSnapshot {
@@ -198,7 +231,10 @@ pub(super) fn since_selected(
             }
             touched_tx.insert(record.id);
             if let Some(previous) = net.get_mut(&key) {
-                if rolling && !force && !previous.after.same_content(&change.before) {
+                if rolling
+                    && !force
+                    && !previous.matches_after(&change.before, Some(&change.before_path))
+                {
                     return Err(format!(
                         "Conflict: {} was changed outside this session between transactions. No files restored.",
                         change.before_path.display()
@@ -217,6 +253,11 @@ pub(super) fn since_selected(
         return Err(format!(
             "Path has no changes since this checkpoint: {missing}"
         ));
+    }
+    if !rolling {
+        // Select rename hints from net differences only. Rollback still needs
+        // every touched path for conflict checks and preview binding.
+        net.retain(|_, c| !c.matches_after(&c.before, Some(&c.before_path)));
     }
     let range = match (touched_tx.first().copied(), touched_tx.last().copied()) {
         (Some(first_tx), Some(last_tx)) => Some(RollbackRange {
@@ -276,6 +317,9 @@ pub(super) fn preview(before: &[u8], after: &[u8], path: &Path, max: usize) -> S
 }
 
 pub(super) fn summarize_snapshot(snapshot: &SessionSnapshot, max: usize) -> Result<String, String> {
+    if snapshot.changes.is_empty() {
+        return Ok("No changes since checkpoint.".into());
+    }
     let mut out = String::from("Changes since checkpoint:");
     for (from, to) in &snapshot.renames {
         if out.len() >= max {
@@ -284,16 +328,16 @@ pub(super) fn summarize_snapshot(snapshot: &SessionSnapshot, max: usize) -> Resu
         out.push_str(&format!("\n{} -> {}", from.display(), to.display()));
     }
     for c in &snapshot.changes {
-        if c.before.same_content(&c.after) && c.before_path == c.after_path {
-            continue;
-        }
         let rem = max.saturating_sub(out.len());
         if rem < 80 {
             out.push_str("\n...");
             break;
         }
         out.push('\n');
-        if c.before_path != c.after_path {
+        if c.before_path != c.after_path
+            && !matches!(c.before, Image::Absent)
+            && !matches!(c.after, Image::Absent)
+        {
             out.push_str(&format!(
                 "{} -> {}\n",
                 c.before_path.display(),

@@ -1,14 +1,16 @@
-use super::{LspClient, RECENT_WORKSPACE_CHANGE_WINDOW, SyncedDoc};
+use super::{LspClient, SyncedDoc, WorkspaceChange};
 use crate::client_ready::{self, ProgressSettle, PublishedDiagWait, indexing_timeout};
 use crate::diag_parse::{merge_and_dedup_diagnostics, parse_diagnostics_for_file};
 use crate::transport::PublishedUriDiagnostics;
-use crate::types::{LspDiagnostic, LspError};
+use crate::types::{LspDiagnostic, LspError, LspLanguage};
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::rev::content_rev;
 use serde_json::json;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+const CROSS_FILE_GRACE: Duration = Duration::from_millis(350);
 
 fn fingerprint(item: &LspDiagnostic) -> u64 {
     // Moving an existing diagnostic down a few lines is not a new error.
@@ -18,8 +20,8 @@ fn fingerprint(item: &LspDiagnostic) -> u64 {
 }
 
 impl LspClient {
-    /// The edit hook holds the document lease through the query. A second edit
-    /// cannot advance the server's document while a reply for this revision is in flight.
+    /// Snapshot the revision and its prior baseline under the same lease. Edits
+    /// may proceed during the RPC, so reject replies for a changed workspace.
     pub(crate) async fn diagnostics_for_revision(
         &self,
         path: &Path,
@@ -28,8 +30,9 @@ impl LspClient {
         timeout: Duration,
     ) -> Option<Vec<LspDiagnostic>> {
         let deadline = tokio::time::Instant::now() + timeout;
+        let external_generation = self.external_generation();
         let _guard = self.doc_sync_lock.lock().await;
-        let (synced, others_changed) = self
+        let synced = self
             .sync_target_and_other_open_docs_inner(path)
             .await
             .ok()?;
@@ -46,7 +49,7 @@ impl LspClient {
             .map(|(_, hashes)| std::sync::Arc::clone(hashes));
         drop(_guard);
         let mut items = self
-            .query_synced_diagnostics(&synced, others_changed, true, deadline, timeout)
+            .query_synced_diagnostics(&synced, external_generation, true, deadline, timeout)
             .await
             .ok()?;
         if !self.document_is_current(
@@ -71,9 +74,10 @@ impl LspClient {
         timeout: Duration,
     ) -> Result<Vec<LspDiagnostic>, LspError> {
         let deadline = tokio::time::Instant::now() + timeout;
-        let (synced, others_changed) = self.sync_target_and_other_open_docs(path).await?;
+        let external_generation = self.external_generation();
+        let synced = self.sync_target_and_other_open_docs(path).await?;
         let ready = self.wait_for_initial_ready(deadline).await?;
-        self.query_synced_diagnostics(&synced, others_changed, ready, deadline, timeout)
+        self.query_synced_diagnostics(&synced, external_generation, ready, deadline, timeout)
             .await
     }
 
@@ -87,8 +91,9 @@ impl LspClient {
         if paths.is_empty() {
             return Vec::new();
         }
-        let (synced_docs, others_changed, any_existing_mutated) =
-            self.sync_batch_open_docs(paths).await;
+        // The manager drains external events once per group, not between files.
+        let external_generation = self.external_generation();
+        let synced_docs = self.sync_batch_open_docs(paths).await;
         if synced_docs.iter().all(Result::is_err) {
             return synced_docs
                 .into_iter()
@@ -137,7 +142,6 @@ impl LspClient {
             }
         }
 
-        let workspace_mutated = others_changed || any_existing_mutated;
         let mut out = Vec::with_capacity(synced_docs.len());
         for item in synced_docs {
             let synced = match item {
@@ -161,7 +165,7 @@ impl LspClient {
             out.push(
                 self.query_synced_diagnostics(
                     &synced,
-                    workspace_mutated,
+                    external_generation,
                     ready,
                     file_deadline,
                     file_timeout,
@@ -175,16 +179,20 @@ impl LspClient {
     async fn query_synced_diagnostics(
         &self,
         synced: &SyncedDoc,
-        workspace_mutated: bool,
+        external_generation: u64,
         ready: bool,
         deadline: tokio::time::Instant,
         timeout: Duration,
     ) -> Result<Vec<LspDiagnostic>, LspError> {
+        let workspace = *self.workspace_change.lock();
         let items = self
-            .fetch_diagnostics(synced, workspace_mutated, ready, deadline, timeout)
+            .fetch_diagnostics(synced, workspace, ready, deadline, timeout)
             .await?;
         let rev = content_rev(&synced.raw_content);
-        if !self.document_is_current(&synced.path, synced.version, &rev) {
+        if !self.document_is_current(&synced.path, synced.version, &rev)
+            || workspace.generation != self.workspace_change.lock().generation
+            || !self.external_is_current(external_generation).await
+        {
             return Err(LspError::Protocol {
                 method: "diagnostics".to_string(),
                 message: "source changed during diagnostics query; retry".to_string(),
@@ -212,7 +220,7 @@ impl LspClient {
     async fn fetch_diagnostics(
         &self,
         synced: &SyncedDoc,
-        workspace_mutated: bool,
+        workspace: WorkspaceChange,
         ready: bool,
         deadline: tokio::time::Instant,
         timeout: Duration,
@@ -229,40 +237,44 @@ impl LspClient {
             }
         }
 
-        let recent_ws_change_seq = if !synced.target_changed {
-            let mark = *self.last_workspace_change.lock();
-            mark.and_then(|m| {
-                (workspace_mutated || m.at.elapsed() <= RECENT_WORKSPACE_CHANGE_WINDOW)
-                    .then_some(m.diag_seq)
-            })
-        } else {
-            None
-        };
-
         if self.caps.supports_pull_diagnostics
             && let Some(pull_diags) = self
                 .pull_diagnostics(synced, deadline, timeout, ready)
                 .await?
         {
             let push_diags = self
-                .collect_fresh_published_diagnostics(synced, recent_ws_change_seq, deadline)
+                .collect_fresh_published_diagnostics(synced, workspace.diagnostics_floor, deadline)
                 .await;
             return Ok(merge_and_dedup_diagnostics(pull_diags, push_diags));
         }
 
-        let published = client_ready::wait_for_published_diagnostics(
+        let pending = client_ready::wait_for_published_diagnostics(
             &self.transport,
             &self.detected.server_name,
             PublishedDiagWait {
                 uri: &synced.uri,
                 version: synced.version,
-                before_seq: synced.before_seq,
-                recent_ws_change_seq,
+                before_seq: synced.before_seq.max(workspace.diagnostics_floor),
                 deadline,
                 timeout,
             },
-        )
-        .await?;
+        );
+        let published = if self.detected.language == LspLanguage::Python
+            && workspace.diagnostics_floor > synced.before_seq
+        {
+            // Keep the original wait active, including its caller's deadline.
+            tokio::pin!(pending);
+            tokio::select! {
+                biased;
+                result = &mut pending => result,
+                refresh = self.refresh_python_diagnostics(workspace, deadline) => {
+                    refresh?;
+                    pending.await
+                }
+            }
+        } else {
+            pending.await
+        }?;
         Ok(parse_diagnostics_for_file(
             &synced.path,
             &published.raw_items,
@@ -271,10 +283,45 @@ impl LspClient {
         ))
     }
 
+    async fn refresh_python_diagnostics(
+        &self,
+        workspace: WorkspaceChange,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), LspError> {
+        // Pyright may skip unchanged, unrelated documents. Give its regular
+        // config reload or dependency recheck time to publish, then request one
+        // fresh workspace pass without modifying any document versions.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if self.active_progress_count() != 0
+            && matches!(
+                self.wait_for_progress_settle(deadline, Duration::from_millis(250))
+                    .await?,
+                ProgressSettle::TimedOut
+            )
+        {
+            return Ok(());
+        }
+        let mut last_refresh = self.python_refresh.lock().await;
+        if *last_refresh == workspace.generation
+            || self.workspace_change.lock().generation != workspace.generation
+            || self.active_progress_count() != 0
+        {
+            return Ok(());
+        }
+        self.transport
+            .notify(
+                "workspace/didChangeConfiguration",
+                json!({ "settings": crate::configuration::workspace_settings(LspLanguage::Python) }),
+            )
+            .await?;
+        *last_refresh = workspace.generation;
+        Ok(())
+    }
+
     async fn collect_fresh_published_diagnostics(
         &self,
         synced: &SyncedDoc,
-        recent_ws_change_seq: Option<u64>,
+        ws_seq: u64,
         deadline: tokio::time::Instant,
     ) -> Vec<LspDiagnostic> {
         let Some(published) = self.transport.get_published_diagnostics(&synced.uri) else {
@@ -283,14 +330,6 @@ impl LspClient {
         if !published_matches_synced_doc(&published, synced) {
             return Vec::new();
         }
-        let Some(ws_seq) = recent_ws_change_seq else {
-            return parse_diagnostics_for_file(
-                &synced.path,
-                &published.raw_items,
-                Some(&synced.raw_content),
-                self.caps.position_encoding,
-            );
-        };
         if published.sequence > ws_seq {
             return parse_diagnostics_for_file(
                 &synced.path,
@@ -303,8 +342,9 @@ impl LspClient {
             return Vec::new();
         }
 
-        let grace_deadline =
-            (tokio::time::Instant::now() + client_ready::CROSS_FILE_GRACE).min(deadline);
+        // A successful pull can stand on its own. Only the optional push
+        // supplement (e.g. rust-analyzer flycheck) gets a short grace period.
+        let grace_deadline = (tokio::time::Instant::now() + CROSS_FILE_GRACE).min(deadline);
         let notify = self.transport.diag_notify();
         loop {
             let notified = notify.notified();
@@ -412,7 +452,5 @@ impl LspClient {
 }
 
 fn published_matches_synced_doc(published: &PublishedUriDiagnostics, synced: &SyncedDoc) -> bool {
-    let version_ok = published.version.is_none_or(|v| v >= synced.version);
-    let seq_ok = published.version.is_some() || published.sequence > synced.before_seq;
-    version_ok && seq_ok
+    published.version.is_none_or(|v| v >= synced.version) && published.sequence > synced.before_seq
 }

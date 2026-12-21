@@ -322,6 +322,72 @@ fn ts_decorated_declaration<'tree>(
     (ts_node_end_matches_range(node, source, range) && !node.has_error()).then_some(node)
 }
 
+fn ts_line_directive(comment: &str) -> bool {
+    let marker = if comment.starts_with("//") {
+        comment.trim_start_matches('/')
+    } else if comment.starts_with("/*") {
+        // The final line must start with an unbroken run of comment markers,
+        // optional whitespace and the directive. "/* * @ts-ignore */" is prose.
+        comment
+            .rsplit('\n')
+            .next()
+            .unwrap_or("")
+            .trim_start()
+            .trim_start_matches(['/', '*'])
+    } else {
+        return false;
+    };
+    let marker = marker.trim_start();
+    marker.starts_with("@ts-expect-error") || marker.starts_with("@ts-ignore")
+}
+
+fn deletion_start(
+    mut node: Node<'_>,
+    source: &str,
+    range: &Range<usize>,
+    lang: FileLang,
+) -> Option<usize> {
+    // The first attribute or decorator can be a sibling of the declaration.
+    while node.start_byte() > range.start {
+        node = node.prev_sibling()?;
+    }
+    let mut start = node.start_byte();
+    let mut line = node.start_position().row + 1;
+    while let Some(comment) = node.prev_sibling() {
+        node = comment;
+        let attached = match (lang, comment.kind()) {
+            (FileLang::Rust, "line_comment" | "block_comment") => {
+                comment.child_by_field_name("outer").is_some()
+            }
+            (FileLang::TypeScript | FileLang::Tsx | FileLang::JavaScript, "comment") => {
+                let raw = source.get(comment.byte_range())?;
+                if ts_line_directive(raw) {
+                    true
+                } else if raw.starts_with("//") {
+                    false
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        };
+        if attached {
+            // Never swallow code on a shared line or unrelated comments between a
+            // directive and its target. Require a text anchor for those cases.
+            let prefix = source[..comment.start_byte()].rsplit('\n').next()?;
+            if !prefix.trim().is_empty()
+                || !source.get(comment.end_byte()..start)?.trim().is_empty()
+            {
+                return None;
+            }
+            start = comment.start_byte();
+            line = comment.start_position().row + 1;
+        }
+    }
+    Some(line)
+}
+
+#[cfg(test)]
 pub(crate) fn owns_complete_lines(
     path: &Path,
     source: &str,
@@ -329,27 +395,29 @@ pub(crate) fn owns_complete_lines(
     start: usize,
     end: usize,
 ) -> bool {
+    owned_start(path, source, symbols, start, end, false).is_some()
+}
+
+pub(crate) fn owned_start(
+    path: &Path,
+    source: &str,
+    symbols: &[OutlineSymbol],
+    start: usize,
+    end: usize,
+    deleting: bool,
+) -> Option<usize> {
     let (source, _) = strip_utf8_bom(source);
     let mut owners = Vec::new();
     find_symbols_on_range(symbols, start, end, &mut owners);
     let [symbol] = owners.as_slice() else {
-        return false;
+        return None;
     };
-    let Some(range) = trimmed_line_range(source, start, end) else {
-        return false;
-    };
-    let Some(lang) = detect_file_lang(path) else {
-        return false;
-    };
-    let Some(tree) = parse_tree_for_lang(lang, source) else {
-        return false;
-    };
-    let Some(node) = tree
+    let range = trimmed_line_range(source, start, end)?;
+    let lang = detect_file_lang(path)?;
+    let tree = parse_tree_for_lang(lang, source)?;
+    let node = tree
         .root_node()
-        .named_descendant_for_byte_range(range.start, range.end)
-    else {
-        return false;
-    };
+        .named_descendant_for_byte_range(range.start, range.end)?;
     let is_ts_js = matches!(
         lang,
         FileLang::TypeScript | FileLang::Tsx | FileLang::JavaScript
@@ -378,9 +446,16 @@ pub(crate) fn owns_complete_lines(
     } else if node.byte_range() == range && !node.has_error() {
         node
     } else {
-        return false;
+        return None;
     };
-    declaration_matches_symbol(lang, declaration, source, &symbol.name)
+    if !declaration_matches_symbol(lang, declaration, source, &symbol.name) {
+        return None;
+    }
+    if deleting && (lang == FileLang::Rust || is_ts_js) {
+        deletion_start(declaration, source, &range, lang)
+    } else {
+        Some(start)
+    }
 }
 
 #[cfg(test)]
@@ -388,6 +463,24 @@ mod tests {
     use crate::TreeSitterAstAnalyzer;
     use agyrs_core::AstAnalyzer;
     use std::path::Path;
+
+    #[test]
+    fn ts_directive_recognition_matches_the_compiler_comment_prefix() {
+        for active in [
+            "//// @ts-ignore",
+            "/* @ts-ignore */",
+            "/* note\n // @ts-expect-error */",
+        ] {
+            assert!(super::ts_line_directive(active), "{active}");
+        }
+        for ordinary in [
+            "// note @ts-ignore",
+            "/* * @ts-ignore */",
+            "/* @ts-ignore\n */",
+        ] {
+            assert!(!super::ts_line_directive(ordinary), "{ordinary}");
+        }
+    }
 
     #[test]
     fn edit_range_matches_full_go_and_ruby_method_names_and_receivers() {

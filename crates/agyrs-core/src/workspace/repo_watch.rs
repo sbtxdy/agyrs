@@ -41,6 +41,28 @@ pub(super) fn in_pruned_directory(
             .any(|part| prunes_directory(part, overrides))
 }
 
+/// A nested repository resets inherited Git rules. Its private excludes
+/// live in .git, so check pruning on the worktree, not the metadata path.
+fn git_rule_path(root: &Path, path: &Path, overrides: &crate::ignore_rules::RootIgnore) -> bool {
+    let named = |p: &Path, name: &str| p.file_name().is_some_and(|s| s.eq_ignore_ascii_case(name));
+    let git = if named(path, ".git") {
+        Some(path)
+    } else {
+        let info = if named(path, "exclude") {
+            path.parent()
+        } else {
+            Some(path)
+        };
+        info.filter(|p| named(p, "info"))
+            .and_then(Path::parent)
+            .filter(|p| named(p, ".git"))
+    };
+    git.and_then(Path::parent).is_some_and(|repo| {
+        rel_posix_under(root, repo)
+            .is_some_and(|rel| rel.is_empty() || !in_pruned_directory(repo, &rel, true, overrides))
+    })
+}
+
 /// Git can track files even under default-pruned directories. Resolve only these two
 /// high-volume prefixes, lazily on the sync pool, never from the OS notification thread.
 enum TrackedOutputs {
@@ -370,10 +392,13 @@ impl RepoHandle {
             if d.full_rescan {
                 continue;
             }
-            if norm
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| crate::ignore_rules::STANDARD_IGNORE_FILENAMES.contains(&name))
+            if git_rule_path(&self.root, &norm, &d.directory_overrides)
+                || norm
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| {
+                        crate::ignore_rules::STANDARD_IGNORE_FILENAMES.contains(&name)
+                    })
             {
                 d.full_rescan = true;
                 d.dirty_paths.clear();
@@ -533,7 +558,7 @@ fn record_paths(
             if rel_cmp.starts_with(".git/objects") || rel_cmp.starts_with(".git/logs") {
                 continue;
             }
-            if rel_cmp == ".git/info/exclude" {
+            if git_rule_path(root, &path, &d.directory_overrides) {
                 d.full_rescan = true;
             }
             if matches!(
@@ -555,6 +580,11 @@ fn record_paths(
         // Diff visibility and catalog membership are independent. `dist/` and `vendor/`
         // still invalidate worktree diffs even when the walk prunes the entire directory.
         d.note_worktree_event(&rel_posix, known_file);
+
+        if git_rule_path(root, &path, &d.directory_overrides) {
+            d.full_rescan = true;
+            continue;
+        }
 
         // The walk prunes directories only. Leave ambiguous leaf events to the stat pass:
         // a regular file or a symlink can also be called `target` or `vendor`.
@@ -601,35 +631,52 @@ pub(super) fn path_is_under_dir(path: &Path, dir: &Path) -> bool {
     let d_lossy = dir.to_string_lossy();
     let pb = p_lossy.as_bytes();
     let db = d_lossy.as_bytes();
+    if pb.is_ascii() && db.is_ascii() {
+        let mut d_len = db.len();
+        while d_len > 0 && (db[d_len - 1] == b'\\' || db[d_len - 1] == b'/') {
+            if d_len == 3 && db[1] == b':' {
+                break;
+            }
+            d_len -= 1;
+        }
+        if pb.len() < d_len {
+            return false;
+        }
+        for i in 0..d_len {
+            let a = if pb[i] == b'/' {
+                b'\\'
+            } else {
+                pb[i].to_ascii_lowercase()
+            };
+            let b = if db[i] == b'/' {
+                b'\\'
+            } else {
+                db[i].to_ascii_lowercase()
+            };
+            if a != b {
+                return false;
+            }
+        }
+        return pb.len() == d_len
+            || pb[d_len] == b'\\'
+            || pb[d_len] == b'/'
+            || (d_len > 0 && (db[d_len - 1] == b'\\' || db[d_len - 1] == b'/'));
+    }
+
+    let p_norm = p_lossy.to_lowercase().replace('/', "\\");
+    let d_norm = d_lossy.to_lowercase().replace('/', "\\");
+    let pb = p_norm.as_bytes();
+    let db = d_norm.as_bytes();
     let mut d_len = db.len();
-    while d_len > 0 && (db[d_len - 1] == b'\\' || db[d_len - 1] == b'/') {
+    while d_len > 0 && db[d_len - 1] == b'\\' {
         if d_len == 3 && db[1] == b':' {
             break;
         }
         d_len -= 1;
     }
-    if pb.len() < d_len {
-        return false;
-    }
-    for i in 0..d_len {
-        let a = if pb[i] == b'/' {
-            b'\\'
-        } else {
-            pb[i].to_ascii_lowercase()
-        };
-        let b = if db[i] == b'/' {
-            b'\\'
-        } else {
-            db[i].to_ascii_lowercase()
-        };
-        if a != b {
-            return false;
-        }
-    }
-    pb.len() == d_len
-        || pb[d_len] == b'\\'
-        || pb[d_len] == b'/'
-        || (d_len > 0 && (db[d_len - 1] == b'\\' || db[d_len - 1] == b'/'))
+    pb.len() >= d_len
+        && pb[..d_len] == db[..d_len]
+        && (pb.len() == d_len || pb[d_len] == b'\\' || (d_len > 0 && db[d_len - 1] == b'\\'))
 }
 
 pub(super) fn normalize_event_path(path: &Path, root: &Path) -> PathBuf {

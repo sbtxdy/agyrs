@@ -7,9 +7,52 @@ use crate::win32::{
     CommandJob, StopOutcome, is_pid_alive, is_transient_console_host_name, query_process_names,
 };
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::{Notify, watch};
+
+/// Keep tree termination and publication serial. A waiter with no grace
+/// wakes the current blocking worker instead of queueing behind its sleep.
+#[derive(Default)]
+pub(super) struct StopGate {
+    serial: tokio::sync::Mutex<()>,
+    urgent: parking_lot::Mutex<Weak<KillReason>>,
+    wake: parking_lot::Condvar,
+}
+
+impl StopGate {
+    async fn enter(&self, reason: KillReason, grace_ms: u64) -> tokio::sync::MutexGuard<'_, ()> {
+        if let Ok(guard) = self.serial.try_lock() {
+            return guard;
+        }
+        if grace_ms > 0 {
+            return self.serial.lock().await;
+        }
+
+        // Preserve the first urgent cause. A cancelled waiter must not leave
+        // an escalation armed for a later retry.
+        let request = {
+            let mut urgent = self.urgent.lock();
+            urgent.upgrade().unwrap_or_else(|| {
+                let request = Arc::new(reason);
+                *urgent = Arc::downgrade(&request);
+                self.wake.notify_one();
+                request
+            })
+        };
+        let guard = self.serial.lock().await;
+        drop(request);
+        guard
+    }
+
+    fn wait_for_force(&self, delay: Duration) -> Option<KillReason> {
+        let mut urgent = self.urgent.lock();
+        if urgent.strong_count() == 0 && !delay.is_zero() {
+            self.wake.wait_for(&mut urgent, delay);
+        }
+        urgent.upgrade().map(|reason| *reason)
+    }
+}
 
 struct StopInFlightGuard<'a> {
     tx: &'a watch::Sender<bool>,
@@ -22,7 +65,7 @@ impl Drop for StopInFlightGuard<'_> {
 }
 
 enum RawTreeStop {
-    Stopped(Option<&'static str>),
+    Stopped(Option<&'static str>, KillReason),
     AlreadyEmpty,
     Failed(String),
 }
@@ -246,7 +289,7 @@ impl ProcessHandle {
     /// Stop the entire process tree (Windows `CommandJob`).
     /// Serializes concurrent stop callers safely without holding any synchronous mutex across `.await`.
     pub async fn stop(self: &Arc<Self>, reason: KillReason, grace_ms: u64) -> StopResult {
-        let _serial = self.stop_mutex.lock().await;
+        let _serial = self.stop_gate.enter(reason, grace_ms).await;
 
         let clamped_grace = grace_ms.min(MAX_GRACEFUL_MS);
         let (was_direct_exited, was_settled, prior_killed_by, prior_method, my_attempt) = {
@@ -284,7 +327,7 @@ impl ProcessHandle {
         };
 
         let raw_outcome = if self.job.is_some() {
-            self.stop_windows_job(clamped_grace).await
+            self.stop_windows_job(reason, clamped_grace).await
         } else if self.is_exited() {
             RawTreeStop::AlreadyEmpty
         } else {
@@ -295,7 +338,7 @@ impl ProcessHandle {
         };
 
         match raw_outcome {
-            RawTreeStop::Stopped(method) => {
+            RawTreeStop::Stopped(method, reason) => {
                 if !was_direct_exited {
                     let mut st = self.state.lock();
                     if st.lifecycle != LifecycleState::Settled {
@@ -397,28 +440,54 @@ impl ProcessHandle {
         }
     }
 
-    async fn stop_windows_job(self: &Arc<Self>, grace_ms: u64) -> RawTreeStop {
+    async fn stop_windows_job(self: &Arc<Self>, reason: KillReason, grace_ms: u64) -> RawTreeStop {
         let h = Arc::clone(self);
-        match tokio::task::spawn_blocking(move || {
-            h.job
-                .as_ref()
-                .expect("checked job.is_some()")
-                .graceful_stop(grace_ms)
+        tokio::task::spawn_blocking(move || {
+            let job = h.job.as_ref().expect("checked job.is_some()");
+            let mut forced_by = reason;
+            let result = job.graceful_stop_with_wait(grace_ms, |delay| {
+                if let Some(urgent) = h.stop_gate.wait_for_force(delay) {
+                    forced_by = urgent;
+                    return true;
+                }
+                false
+            });
+            match result {
+                Ok(StopOutcome::Graceful) => RawTreeStop::Stopped(Some("graceful"), reason),
+                Ok(StopOutcome::Forced) => RawTreeStop::Stopped(Some("forced"), forced_by),
+                Ok(StopOutcome::AlreadyEmpty) => RawTreeStop::AlreadyEmpty,
+                Err(err) => RawTreeStop::Failed(format!("Windows Job Object stop failed: {err}")),
+            }
         })
         .await
-        {
-            Ok(Ok(StopOutcome::Graceful)) => RawTreeStop::Stopped(Some("graceful")),
-            Ok(Ok(StopOutcome::Forced)) => RawTreeStop::Stopped(Some("forced")),
-            Ok(Ok(StopOutcome::AlreadyEmpty)) => RawTreeStop::AlreadyEmpty,
-            Ok(Err(err)) => RawTreeStop::Failed(format!("Windows Job Object stop failed: {err}")),
-            Err(join_err) => RawTreeStop::Failed(format!("stop worker panicked: {join_err}")),
-        }
+        .unwrap_or_else(|err| RawTreeStop::Failed(format!("stop worker panicked: {err}")))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn urgent_waiters_preserve_the_first_reason_and_disarm_on_cancellation() {
+        let gate = StopGate::default();
+        let _held = gate.enter(KillReason::Kill, 500).await;
+        {
+            let mut first = std::pin::pin!(gate.enter(KillReason::Timeout, 0));
+            let mut second = std::pin::pin!(gate.enter(KillReason::Shutdown, 0));
+            tokio::select! {
+                biased;
+                _ = &mut first => panic!("concurrent stop entered"),
+                _ = &mut second => panic!("concurrent stop entered"),
+                () = std::future::ready(()) => {}
+            }
+            assert_eq!(
+                gate.wait_for_force(Duration::ZERO),
+                Some(KillReason::Timeout)
+            );
+        }
+        assert_eq!(gate.wait_for_force(Duration::ZERO), None);
+    }
 
     #[test]
     fn console_hosts_and_dead_pids_are_excluded_before_counting_or_limiting_the_tree() {

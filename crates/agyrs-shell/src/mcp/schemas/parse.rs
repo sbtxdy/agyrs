@@ -263,9 +263,7 @@ pub fn parse_multi_wait(args: Value) -> Result<MultiWait, String> {
         || parsed.wait_for_output
         || parsed.include_output.is_some()
         || parsed.verify_compact.is_some()
-        || parsed
-            .ready
-            .is_some_and(|ready| ready != ReadySpec::default())
+        || parsed.ready.is_some()
     {
         return Err(
             "job_ids accepts only mode and wait_ms. Use job_id for output or readiness.".into(),

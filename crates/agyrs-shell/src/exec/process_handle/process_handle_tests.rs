@@ -158,8 +158,25 @@ fn make_drain_test_handle_with(
         kill_fail_rx,
         stop_in_flight_tx,
         stop_in_flight_rx,
-        stop_mutex: tokio::sync::Mutex::new(()),
+        stop_gate: stop::StopGate::default(),
     })
+}
+
+#[tokio::test]
+async fn timeout_after_launcher_exit_only_escalates_an_explicit_tree_stop() {
+    for stopping in [false, true] {
+        let handle = make_drain_test_handle(1);
+        if stopping {
+            handle.prepare_stop();
+        }
+        handle.arm_timeout(Duration::from_millis(1));
+        let timer = handle.timeout_task.lock().take().unwrap();
+        timer.await.unwrap();
+        // The timer reserves a stop before spawning its worker. A natural exit
+        // leaves surviving descendants alone, but an active stop covers the tree.
+        let expected = if stopping { 2 } else { 0 };
+        assert_eq!(handle.state.lock().kill_queued, expected);
+    }
 }
 
 #[tokio::test]
@@ -835,7 +852,7 @@ async fn slow_blocking_pipe_push_is_not_dropped_by_idle_drain_or_early_eof() {
         kill_fail_rx: watch::channel(0).1,
         stop_in_flight_tx: watch::channel(false).0,
         stop_in_flight_rx: watch::channel(false).1,
-        stop_mutex: tokio::sync::Mutex::new(()),
+        stop_gate: stop::StopGate::default(),
     });
 
     let sink = super::iocp::ChannelPipeSink::new(

@@ -391,6 +391,7 @@ pub async fn serve(
     read_only_dirs: Vec<PathBuf>,
     ipc: bool,
 ) -> io::Result<()> {
+    agyrs_lsp::LspManager::global().enable_external_changes();
     // A roots/list workspace is not known yet. Its first checkpoint open
     // performs the same periodic sweep after resolving the workspace boundary.
     let checkpoint_sweep = workspace

@@ -515,7 +515,7 @@ fn parse_go_test_summary_count(trimmed: &str) -> Option<u64> {
     .then_some(1)
 }
 
-mod node;
+pub(crate) mod node;
 mod runners;
 use node::node_tests;
 #[cfg(test)]

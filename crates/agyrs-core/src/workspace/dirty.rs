@@ -7,7 +7,9 @@ use super::repo::{
     cmp_dfs_posix, is_agy_transient_file, is_manifest_rel_path, normalize_event_path, symlink_key,
 };
 use super::repo_watch::in_pruned_directory;
-use super::sync::{batch_update_trigrams_on_sync_pool, run_on_sync_pool};
+use super::sync::{
+    RuleProbe, batch_update_trigrams_on_sync_pool, hold_local_rules, run_on_sync_pool,
+};
 use crate::ignore_rules::repo_walk_with_overrides;
 use crate::paths::rel_posix_under;
 use rayon::prelude::*;
@@ -72,7 +74,16 @@ impl PendingUpdate {
         if rel_posix_under(root, &canonical)? != self.rel_posix {
             return None;
         }
-        let builder = repo_walk_with_overrides(root, MAX_WALK_DEPTH, in_git_repo, overrides);
+        let mut held = Vec::new();
+        let mut probes = Vec::new();
+        for dir in Path::new(&self.rel_posix).ancestors().skip(1) {
+            hold_local_rules(&root.join(dir), in_git_repo, &mut held, &mut probes);
+        }
+        if probes.iter().any(RuleProbe::blocked) {
+            return None;
+        }
+        let builder =
+            repo_walk_with_overrides(root, MAX_WALK_DEPTH, in_git_repo, overrides, |_| {});
         let mut matcher = builder.build_matchers().pop()?;
         let (matched, error) = matcher.matched_with_errors(&self.rel_posix, false);
         let name = self.rel_posix.rsplit('/').next()?;

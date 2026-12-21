@@ -194,8 +194,17 @@ fn resolve_symbol_spans(
     let mut spans = Vec::with_capacity(item.symbol_ops.len());
 
     for (idx, op) in item.symbol_ops.iter().enumerate() {
-        let (start_line, end_line) = analyzer
-            .resolve_symbol_range(&op.symbol, symbols, source.path, normalized_original)
+        let (start_line, end_line) =
+            if op.kind == SymbolEditKind::Replace && op.replacement.trim().is_empty() {
+                analyzer.resolve_symbol_delete_range(
+                    &op.symbol,
+                    symbols,
+                    source.path,
+                    normalized_original,
+                )
+            } else {
+                analyzer.resolve_symbol_range(&op.symbol, symbols, source.path, normalized_original)
+            }
             .map_err(&rev_error)?;
         if start_line == 0 || end_line < start_line || end_line > line_count {
             return Err(rev_error(format!(

@@ -1,8 +1,8 @@
 //! Passing build/test output summarization, warning extraction, and nextest filtering.
 
 use crate::log_rules::{
-    CargoTestResult, TestEvidence, is_summary_line, parse_cargo_test_result_line,
-    strip_benign_zero_counts, test_evidence,
+    CargoTestResult, TestEvidence, is_summary_line, node::summary_count,
+    parse_cargo_test_result_line, strip_benign_zero_counts, test_evidence,
 };
 use crate::root_cause::{NextestOutputSection, parse_nextest_output_header};
 use agyrs_core::budget::{enforce_char_and_byte_budget, slice_safe_chars, slice_utf8_bytes};
@@ -164,6 +164,11 @@ pub(crate) fn prepare_passing_output(
     let mut go_skips = 0usize;
     let mut totals = CargoTestResult::default();
     let tests = test_evidence(&lines, has_gap);
+    let node = tests.node;
+    let adjust_node = node.empty_files > 0
+        || node.possible_files > 0
+        || ((has_gap || node.incomplete) && node.total > 0);
+    let verbatim = verbatim && !adjust_node;
     let mut other_summaries: Vec<&str> = Vec::new();
     let mut warning_count = 0usize;
     let mut first_warning: Option<String> = None;
@@ -195,6 +200,10 @@ pub(crate) fn prepare_passing_output(
             totals.filtered = totals.filtered.saturating_add(res.filtered);
         } else if !verbatim && line.starts_with("--- SKIP: ") {
             go_skips += 1;
+        } else if !verbatim && let Some((key, _)) = summary_count(line) {
+            if !adjust_node || !matches!(key, "tests" | "pass") {
+                other_summaries.push(line);
+            }
         } else if !verbatim && is_summary_line(line) {
             other_summaries.push(line);
         }
@@ -238,7 +247,7 @@ pub(crate) fn prepare_passing_output(
         } else {
             lines.as_slice()
         };
-        let (label, source) = if !other_summaries.is_empty() {
+        let (label, source) = if adjust_node || !other_summaries.is_empty() {
             ("earlier summary lines omitted", other_summaries.as_slice())
         } else {
             ("earlier lines omitted", fallback_slice)
@@ -254,6 +263,24 @@ pub(crate) fn prepare_passing_output(
     let mut banner = String::new();
     if tests.ran == Some(false) {
         banner.push_str("Warning: test summaries report zero tests run.\n");
+    }
+    if adjust_node {
+        let passed = node.passed_count.unwrap_or_default();
+        if has_gap || (node.incomplete && node.possible_files == 0) {
+            banner.push_str("Node.js: incomplete output, exact test count unknown.\n");
+        } else if node.possible_files > 0 {
+            let _ = writeln!(
+                banner,
+                "Node.js: {passed} confirmed passed, exact count unknown ({} file-like results).",
+                node.possible_files
+            );
+        } else {
+            let _ = writeln!(
+                banner,
+                "# tests {}\n# pass {passed}\nNode.js: {} empty files excluded.",
+                node.total, node.empty_files
+            );
+        }
     }
     if !verbatim && tests.empty_go_packages > 0 {
         let _ = writeln!(

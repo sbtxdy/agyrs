@@ -12,6 +12,7 @@ async fn record(root: &Path, status: &'static str, count: u64) -> String {
         status,
         tests: "ran",
         test_count: Some(count),
+        node: Default::default(),
         error_labels: Vec::new(),
     })
     .await
@@ -51,6 +52,20 @@ async fn legacy_fingerprints_preserve_counts_and_status_without_false_flakiness(
             assert_eq!(mixed.test_count_drop, Some(3));
             assert!(mixed.summary.is_none());
             assert!(!mixed.flaky);
+
+            // Legacy identities are also incompatible with current skip
+            // evidence, even when the new run has no failures.
+            let failed = std::mem::take(&mut history.runs[1].errors);
+            history.runs[1].status = "passed".into();
+            history.runs[1]
+                .skipped_tests
+                .insert(sha256_hex(b"test node:ignored"));
+            let skipped = compare_runs(&history);
+            assert_eq!(skipped.state, "incompatible_fingerprints");
+            assert!(skipped.summary.is_none());
+            history.runs[1].skipped_tests.clear();
+            history.runs[1].status = "failed".into();
+            history.runs[1].errors = failed;
 
             history.runs[0].status = "passed".into();
             history.runs[0].errors.clear();

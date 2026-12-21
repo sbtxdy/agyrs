@@ -1,8 +1,8 @@
 //! JS/TS monorepo workspace discovery (`package.json` `workspaces` and `pnpm-workspace.yaml`)
 //! and bare/subpath workspace package import resolution.
 
-use super::{ImportResolver, MAX_CONFIG_BYTES, WildcardPattern};
-use crate::workspace_io::{push_unique_str, read_bounded_text};
+use super::{ImportResolver, ManifestReader, WildcardPattern};
+use crate::workspace_io::push_unique_str;
 use agyrs_core::paths::{default_ignored_dir, join_posix, normalize_rel_posix};
 use agyrs_core::toml::strip_toml_comment;
 use globset::{GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
@@ -84,8 +84,8 @@ fn parse_pnpm_workspace_yaml(content: &str) -> Vec<String> {
     patterns
 }
 
-fn load_package_json_workspaces(root: &Path) -> Vec<String> {
-    let Some(content) = read_bounded_text(&root.join("package.json"), MAX_CONFIG_BYTES) else {
+fn load_package_json_workspaces(root: &Path, manifests: &mut ManifestReader) -> Vec<String> {
+    let Some(content) = manifests.read(&root.join("package.json")) else {
         return Vec::new();
     };
     let Ok(val) = serde_json::from_str::<Value>(&content) else {
@@ -320,8 +320,12 @@ fn parse_package_exports(exports_val: &Value) -> Vec<JsExportRule> {
     rules
 }
 
-fn parse_workspace_package(root: &Path, dir_rel: &str) -> Option<JsWorkspacePackage> {
-    let content = read_bounded_text(&root.join(dir_rel).join("package.json"), MAX_CONFIG_BYTES)?;
+fn parse_workspace_package(
+    root: &Path,
+    dir_rel: &str,
+    manifests: &mut ManifestReader,
+) -> Option<JsWorkspacePackage> {
+    let content = manifests.read(&root.join(dir_rel).join("package.json"))?;
     let val: Value = serde_json::from_str(&content).ok()?;
     let name = val
         .get("name")
@@ -349,9 +353,12 @@ fn parse_workspace_package(root: &Path, dir_rel: &str) -> Option<JsWorkspacePack
     })
 }
 
-pub(super) fn discover_js_workspaces(root: &Path) -> HashMap<String, JsWorkspacePackage> {
-    let mut patterns = load_package_json_workspaces(root);
-    if let Some(yaml) = read_bounded_text(&root.join("pnpm-workspace.yaml"), MAX_CONFIG_BYTES) {
+pub(super) fn discover_js_workspaces(
+    root: &Path,
+    manifests: &mut ManifestReader,
+) -> HashMap<String, JsWorkspacePackage> {
+    let mut patterns = load_package_json_workspaces(root, manifests);
+    if let Some(yaml) = manifests.read(&root.join("pnpm-workspace.yaml")) {
         for p in parse_pnpm_workspace_yaml(&yaml) {
             push_unique_str(&mut patterns, p);
         }
@@ -362,7 +369,7 @@ pub(super) fn discover_js_workspaces(root: &Path) -> HashMap<String, JsWorkspace
 
     let mut packages = HashMap::new();
     for dir_rel in expand_workspace_patterns(root, &patterns) {
-        if let Some(pkg) = parse_workspace_package(root, &dir_rel) {
+        if let Some(pkg) = parse_workspace_package(root, &dir_rel, manifests) {
             packages.entry(pkg.name.clone()).or_insert(pkg);
         }
     }

@@ -285,6 +285,60 @@ fn root_cause_panic_takes_priority_over_earlier_test_failed_progress_tick() {
 }
 
 #[test]
+fn node_summaries_discount_empty_files_and_label_uncertain_spec_results() {
+    for actual in [0, 1, 30] {
+        for marker in ["#", "ℹ"] {
+            let mut log = String::new();
+            for n in 0..30 {
+                let name = if n < actual {
+                    format!("case_{n}")
+                } else {
+                    if marker == "#" {
+                        log.push_str("1..0\n");
+                    }
+                    format!("file_{n}.test.mjs")
+                };
+                if marker == "#" {
+                    let _ = writeln!(log, "# Subtest: {name}\nok {} - {name}", n + 1);
+                } else {
+                    let _ = writeln!(log, "✔ {name} (1.2ms)");
+                }
+            }
+            for line in [
+                "tests 30",
+                "suites 0",
+                "pass 30",
+                "fail 0",
+                "skipped 0",
+                "todo 0",
+            ] {
+                let _ = writeln!(log, "{marker} {line}");
+            }
+            let prepared = prepare_compact_command_output(&log, "", Some(0), false, None);
+            let summary = render_prepared_to_bytes(&prepared, 300, 300);
+            if marker == "ℹ" && actual < 30 {
+                assert!(
+                    summary.contains(&format!("{actual} confirmed passed")),
+                    "{summary}"
+                );
+                assert!(summary.contains("unknown"), "{summary}");
+                assert_eq!(prepared.tests.count, None);
+            } else {
+                assert!(
+                    summary.contains(&format!("{marker} pass {actual}")),
+                    "{summary}"
+                );
+                assert_eq!(prepared.tests.count, Some(actual));
+            }
+            if actual < 30 {
+                assert!(!summary.contains("tests 30"), "{summary}");
+                assert!(!summary.contains("pass 30"), "{summary}");
+            }
+        }
+    }
+}
+
+#[test]
 fn pass_verbatim_boundaries_and_node_test_summary_are_accurate() {
     let twenty_lines = (1..=20)
         .map(|i| format!("line {i}"))
@@ -1644,4 +1698,68 @@ fn go_test_multi_package_fail_lines_survive_stage2_tight_budget() {
             "Stage 2 tight budget dropped {needle}:\n{rendered}"
         );
     }
+}
+
+#[test]
+fn passing_compactor_handles_spec_helper_checkmarks_stdout_injection_and_go_multilist() {
+    const NOTICE: &str = "Warning: test summaries report zero tests run.";
+
+    let skipped_spec = concat!(
+        "✔ helper ready\n",
+        "▶ suite\n",
+        "  ﹣ broken (0.2ms) # SKIP\n",
+        "✔ suite (1ms)\n",
+        "ℹ tests 1\n",
+        "ℹ suites 1\n",
+        "ℹ pass 0\n",
+        "ℹ fail 0\n",
+        "ℹ cancelled 0\n",
+        "ℹ skipped 1\n",
+        "ℹ todo 0\n",
+    );
+    let skipped_prep = prepare_compact_command_output(skipped_spec, "", Some(0), false, None);
+    assert!(
+        skipped_prep.body_text.starts_with(NOTICE),
+        "{}",
+        skipped_prep.body_text
+    );
+    assert_eq!(skipped_prep.tests.ran, Some(false));
+    assert_eq!(skipped_prep.tests.count, Some(0));
+
+    let injected_spec = concat!(
+        "# tests 99\n",
+        "# pass 99\n",
+        "ok 1 - prev # SKIP\n",
+        "✔ real_case (0.4ms)\n",
+        "ℹ tests 1\n",
+        "ℹ suites 0\n",
+        "ℹ pass 1\n",
+        "ℹ fail 0\n",
+        "ℹ skipped 0\n",
+        "ℹ todo 0\n",
+    );
+    let injected_prep = prepare_compact_command_output(injected_spec, "", Some(0), false, None);
+    assert_eq!(injected_prep.tests.ran, Some(true));
+    assert_eq!(injected_prep.tests.count, Some(1));
+    assert_eq!(injected_prep.tests.node.skipped, 0);
+
+    for go_list in [
+        "ok  \texample.org/pkg1\t0.002s\nTestFoo\nok  \texample.org/pkg2\t0.003s\n",
+        "TestFoo\nok  \texample.org/pkg1\t0.002s\nok  \texample.org/pkg2\t0.003s\n",
+    ] {
+        let go_prep = prepare_compact_command_output(go_list, "", Some(0), false, None);
+        assert_eq!(go_prep.tests.ran, None, "{go_list}");
+        assert_eq!(go_prep.tests.count, None, "{go_list}");
+        assert!(go_prep.tests.ambiguous, "{go_list}");
+    }
+    let all_listed =
+        "TestA\nok  \texample.org/pkg1\t0.002s\nTestB\nok  \texample.org/pkg2\t0.003s\n";
+    let all_listed_prep = prepare_compact_command_output(all_listed, "", Some(0), false, None);
+    assert!(
+        all_listed_prep.body_text.starts_with(NOTICE),
+        "{}",
+        all_listed_prep.body_text
+    );
+    assert_eq!(all_listed_prep.tests.ran, Some(false));
+    assert_eq!(all_listed_prep.tests.count, Some(0));
 }

@@ -159,7 +159,7 @@ pub struct ProcessHandle {
     kill_fail_rx: watch::Receiver<u64>,
     stop_in_flight_tx: watch::Sender<bool>,
     stop_in_flight_rx: watch::Receiver<bool>,
-    stop_mutex: tokio::sync::Mutex<()>,
+    stop_gate: stop::StopGate,
 }
 
 impl fmt::Debug for ProcessHandle {
@@ -282,7 +282,7 @@ impl ProcessHandle {
             kill_fail_rx,
             stop_in_flight_tx,
             stop_in_flight_rx,
-            stop_mutex: tokio::sync::Mutex::new(()),
+            stop_gate: stop::StopGate::default(),
         });
 
         let proc_handle = Arc::new(spawned.process_handle);
@@ -472,9 +472,11 @@ impl ProcessHandle {
             // expiry cannot observe `!is_kill_pending()` and hand off a doomed process.
             let should_stop = {
                 let mut st = handle.state.lock();
+                // A graceful tree stop can outlive its launcher. Only an explicit
+                // stop keeps its deadline active after direct exit.
                 let eligible = st.timeout_gen == my_gen
                     && st.lifecycle != LifecycleState::Settled
-                    && !st.direct_exited;
+                    && (!st.direct_exited || st.kill_pending);
                 if eligible {
                     st.kill_queued += 1;
                     st.kill_pending = true;

@@ -844,6 +844,7 @@ async fn failure_context_captures_once_per_read_and_detects_external_drift() {
                 status: "failed",
                 tests: "ran",
                 test_count: None,
+                node: Default::default(),
                 error_labels: Vec::new(),
             })
             .await
@@ -957,6 +958,7 @@ async fn verify_delta_and_worktree_evidence_match_byte_for_byte_with_gitignore_d
         status,
         tests,
         test_count: None,
+        node: Default::default(),
         error_labels: Vec::new(),
     };
 

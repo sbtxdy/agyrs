@@ -18,7 +18,7 @@ mod registration;
 
 pub(crate) use mutations::{mutation_paths, notify_external_mutation};
 pub(super) use peer_invalidation::peer_invalidation_dir;
-use peer_invalidation::peer_invalidation_targets;
+use peer_invalidation::{peer_invalidation_targets, resident_invalidation_dir};
 
 pub(super) use registration::check_default_scope;
 pub use registration::notify_session_start;
@@ -388,10 +388,10 @@ async fn notify_with_ack<P: AsRef<Path>>(
         InvalidationScope::Local => None,
         _ => peer_invalidation_dir(runtime_dir_override),
     };
-    let peer_only = matches!(scope, InvalidationScope::Peer(_));
-    if peer_only && peer_dir.is_none() {
-        return false;
-    }
+    let declared = match scope {
+        InvalidationScope::Peer(roots) | InvalidationScope::Both(roots) => roots,
+        InvalidationScope::Local => &[],
+    };
     let paths: Arc<[String]> = paths
         .iter()
         .map(|p| p.as_ref().to_string_lossy().into_owned())
@@ -401,41 +401,46 @@ async fn notify_with_ack<P: AsRef<Path>>(
     let root = cwd.to_path_buf();
     let dir_override = runtime_dir_override.map(Path::to_path_buf);
     // Run the scans independently so a busy peer cannot discard a completed local scan.
-    let peer_discovery = peer_dir.map(|dir| {
+    let discover_peers = |dir: PathBuf, exclude_pid| {
         let root = root.clone();
         let paths = Arc::clone(&paths);
-        let declared = match scope {
-            InvalidationScope::Peer(roots) | InvalidationScope::Both(roots) => roots.to_vec(),
-            InvalidationScope::Local => Vec::new(),
-        };
+        let declared = declared.to_vec();
         tokio::task::spawn_blocking(move || {
-            peer_invalidation_targets(&root, &declared, &dir, &paths)
+            peer_invalidation_targets(&root, &declared, &dir, &paths, exclude_pid)
         })
-    });
-    let paths_for_narrow = Arc::clone(&paths);
-    let mut targets = Vec::new();
-    if !peer_only {
-        let discovery = tokio::task::spawn_blocking(move || {
+    };
+    let peer_discovery = peer_dir.map(|dir| discover_peers(dir, None));
+    let local_discovery = if matches!(scope, InvalidationScope::Peer(_)) {
+        // Each resident has its own LSP. Skip the writer, whose local LSP was
+        // already notified, and apply the same verified-root checks to its peers.
+        let Some(dir) = resident_invalidation_dir() else {
+            return false;
+        };
+        discover_peers(dir, Some(std::process::id()))
+    } else {
+        tokio::task::spawn_blocking(move || {
             let mut targets = Vec::new();
+            let mut seen = HashSet::new();
             let mut add = |cwd: &Path, paths: &Arc<[String]>| {
                 for candidate in collect_candidates(cwd, dir_override.as_deref()) {
-                    targets.push((candidate, cwd.to_owned(), Arc::clone(paths)));
+                    // Local routing can find the same endpoint via a narrower alias.
+                    if seen.insert((candidate.pid, candidate.endpoint.to_ascii_lowercase())) {
+                        targets.push((candidate, cwd.to_owned(), Arc::clone(paths)));
+                    }
                 }
             };
-            add(&root, &paths_for_narrow);
-            if let Some((narrow_cwd, narrow_paths)) =
-                narrow_subworkspace_dir(&root, &paths_for_narrow)
-            {
+            add(&root, &paths);
+            if let Some((narrow_cwd, narrow_paths)) = narrow_subworkspace_dir(&root, &paths) {
                 add(&narrow_cwd, &Arc::from(narrow_paths));
             }
             targets
-        });
-        targets = tokio::time::timeout_at(discover_deadline, discovery)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default();
-    }
+        })
+    };
+    let mut targets = tokio::time::timeout_at(discover_deadline, local_discovery)
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
     if let Some(peer) = peer_discovery
         && let Ok(Ok(peers)) = tokio::time::timeout_at(discover_deadline, peer).await
     {
@@ -450,14 +455,9 @@ async fn notify_with_ack<P: AsRef<Path>>(
     let mut pending = tokio::task::JoinSet::new();
     let mut seen = HashSet::new();
     for (candidate, cwd_owned, path_strings_owned) in targets {
-        // Local discovery can also yield a narrower alias of the same write.
-        // Only distinct peer roots carry independent filtered path sets.
-        let (pid, root) = if peer_only {
-            (None, Some(cwd_owned.to_string_lossy().to_ascii_lowercase()))
-        } else {
-            (candidate.pid, None)
-        };
-        if !seen.insert((pid, candidate.endpoint.to_ascii_lowercase(), root)) {
+        // Distinct verified roots carry independent filtered path sets.
+        let root = cwd_owned.to_string_lossy().to_ascii_lowercase();
+        if !seen.insert((candidate.endpoint.to_ascii_lowercase(), root)) {
             continue;
         }
         pending.spawn(async move {

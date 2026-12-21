@@ -2054,6 +2054,7 @@ fn isolated_invalidation_host(modes: &[&str]) -> Option<(String, PathBuf, PathBu
                 .args(["--exact", test])
                 .current_dir(&local)
                 .env(CHILD, mode)
+                .env("AGYRS_TEST_PARENT_PID", std::process::id().to_string())
                 .env("LOCALAPPDATA", &local)
                 .env("AGYRS_PLUGIN_DATA", local.join("data"))
                 .env("AGYRS_WORKSPACE_BROKER", "0")
@@ -2227,6 +2228,126 @@ async fn only_default_hosts_exchange_verified_same_workspace_invalidations() {
             frames.is_empty(),
             "private IPC scope reached a default host"
         );
+    }
+}
+
+#[tokio::test]
+async fn resident_writes_notify_other_verified_sessions_in_the_same_host() {
+    use mock_invalidation::spawn_mock_invalidate_peer;
+
+    let modes = ["agyrs", "agyrs-codex", "custom", "endpoint", "disabled"];
+    let Some((mode, local, _)) = isolated_invalidation_host(&modes) else {
+        return;
+    };
+    let root = local.join("workspace");
+    fs::create_dir(&root).unwrap();
+    let dir = resolve_ipc_runtime_dir().unwrap();
+    let roots = std::slice::from_ref(&root);
+    let own = spawn_mock_invalidate_peer("own", roots, &dir, "session-own.json").await;
+    let other = spawn_mock_invalidate_peer("other", roots, &dir, "session-other.json").await;
+    let unverified =
+        spawn_mock_invalidate_peer("unverified", roots, &dir, "session-unverified.json").await;
+    // The parent stays alive until this isolated child exits. Simulate another live
+    // resident without starting a language server or depending on file watcher timing.
+    for (name, verified) in [("other", true), ("unverified", false)] {
+        let file = dir.join(format!("session-{name}.json"));
+        let mut record =
+            SessionDiscoveryRecord::from_json_str(&fs::read_to_string(&file).unwrap()).unwrap();
+        record.pid = std::env::var("AGYRS_TEST_PARENT_PID")
+            .unwrap()
+            .parse()
+            .unwrap();
+        record.roots_verified = verified;
+        record.build_profile = Some("other-build".to_string());
+        write_discovery_file_atomic(&file, &record).unwrap();
+    }
+    fs::copy(
+        dir.join("session-other.json"),
+        dir.join("session-copy.json"),
+    )
+    .unwrap();
+    let paths = [root.join("dep.py")];
+    client::notify_peer_writes(&root, roots, &paths).await;
+    assert!(own.0.lock().is_empty(), "must not echo the invalidation");
+    assert!(unverified.0.lock().is_empty());
+    let received = other.0.lock().clone();
+    for (_, task, stop) in [own, other, unverified] {
+        stop.cancel();
+        task.await.unwrap();
+    }
+    if matches!(mode.as_str(), "endpoint" | "disabled") {
+        assert!(received.is_empty());
+    } else {
+        assert_eq!(
+            received.len(),
+            1,
+            "{mode} must invalidate the other session exactly once"
+        );
+        assert_eq!(received[0]["op"], INVALIDATE_PATHS_OP);
+        assert_eq!(received[0]["cwd"], json!(root));
+        assert_eq!(received[0]["paths"], json!(paths));
+    }
+}
+
+#[tokio::test]
+async fn local_cli_write_notifies_every_nested_writable_peer_root() {
+    use mock_invalidation::spawn_mock_invalidate_peer;
+
+    let Some((_, local, peer_dir)) = isolated_invalidation_host(&["agyrs-codex"]) else {
+        return;
+    };
+    let root = local.join("workspace");
+    let middle = root.join("pkg");
+    let nested = middle.join("lib").join("src");
+    fs::create_dir_all(&nested).unwrap();
+    let file = nested.join("a.ts");
+    fs::write(&file, "const n = 1;").unwrap();
+    let roots = [root.clone(), middle.clone(), nested.clone()];
+    let all = spawn_mock_invalidate_peer("all", &roots, &peer_dir, "session-all.json").await;
+    let mid = spawn_mock_invalidate_peer("mid", &roots[1..2], &peer_dir, "session-mid.json").await;
+    let undeclared = spawn_mock_invalidate_peer(
+        "undeclared",
+        &[middle.join("lib")],
+        &peer_dir,
+        "session-undeclared.json",
+    )
+    .await;
+    let result = crate::cli::run_cli_subcommand(
+        "apply",
+        &[
+            "--cwd".into(),
+            root.to_string_lossy().into_owned(),
+            "--writable-dir".into(),
+            middle.to_string_lossy().into_owned(),
+            "--writable-dir".into(),
+            nested.to_string_lossy().into_owned(),
+            "--path".into(),
+            "pkg/lib/src/a.ts".into(),
+            "--target".into(),
+            "n = 1".into(),
+            "--replacement".into(),
+            "n = 2".into(),
+            "--session-id".into(),
+            "nested-write".into(),
+        ],
+        None,
+    )
+    .await;
+    assert_eq!(result.exit_code, 0, "{} {}", result.stdout, result.stderr);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "const n = 2;");
+    for ((frames, task, stop), expected) in
+        [(mid, &roots[1..2]), (all, &roots[..]), (undeclared, &[])]
+    {
+        stop.cancel();
+        task.await.unwrap();
+        let mut received = Vec::new();
+        for frame in frames.lock().iter() {
+            assert_eq!(frame["op"], INVALIDATE_PATHS_OP);
+            assert_eq!(frame["paths"], json!([file]));
+            received.push(PathBuf::from(frame["cwd"].as_str().unwrap()));
+        }
+        received.sort();
+        assert_eq!(received, expected);
     }
 }
 

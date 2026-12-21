@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -54,6 +54,12 @@ function writeMockServer(state, events) {
       '  log(process.pid + " " + m.method);',
       '  if (m.method === "workspace/didChangeWatchedFiles") {',
       '    log("watched " + JSON.stringify(m.params.changes));',
+      '    for (const change of m.params.changes.filter(c => c.uri.endsWith("/dep.ts"))) {',
+      '      const broken = fs.readFileSync(uriToFs(change.uri), "utf8").includes("broken");',
+      '      const range = { start: { line: 0, character: 0 }, end: { line: 0, character: 6 } };',
+      '      const diagnostics = broken ? [{ range, severity: 1, message: "dependency mismatch" }] : [];',
+      '      for (const uri of docs.keys()) send({ jsonrpc: "2.0", method: "textDocument/publishDiagnostics", params: { uri, diagnostics } });',
+      '    }',
       '  }',
     ] : []),
     '  if (JSON.stringify(m.params || {}).includes("virtualOnly")) previewSeen = true;',
@@ -191,7 +197,7 @@ function watchedChanges(events) {
     .flatMap(line => JSON.parse(line.slice(8)))
 }
 
-async function watchEditFixture(t) {
+async function watchEditFixture(t, profile = 'antigravity', prepare) {
   const state = mkdtempSync(join(tmpdir(), 'agyrs-watch-edits-'))
   const dir = join(state, 'workspace')
   const src = join(dir, 'src')
@@ -204,23 +210,86 @@ async function watchEditFixture(t) {
   mkdirSync(src, { recursive: true })
   writeFileSync(join(dir, 'tsconfig.json'), '{}')
   writeFileSync(join(src, 'a.ts'), 'export const n = 1;\n')
+  prepare?.(src)
   async function watch(root, path) {
-    const client = new NativeStdioMcpClient({ name: 'antigravity', version: '1' })
+    const client = new NativeStdioMcpClient({ name: profile, version: '1' })
     clients.push(client)
     const instance = 'peer-' + clients.length
     const data = join(state, instance)
     mkdirSync(data)
     const events = join(data, 'events.txt')
-    const env = ipcEnv(state, 'antigravity', instance, {
+    const env = ipcEnv(state, profile, instance, {
       AGYRS_WORKSPACE_BROKER: '0', AGYRS_LSP_DISABLE: '0', AGYRS_LSP_TS_BIN: writeMockServer(data, events),
     })
     await client.connect({ command: executable, args: ['mcp', '--ipc', '--workspace', root], cwd: root, env })
     const warm = await call(client, 'inspect', { cwd: root, warmup: true, path })
     assert.match(text(warm), /Ready/)
-    return { client, changes: () => watchedChanges(events) }
+    return { client, events, changes: () => watchedChanges(events) }
   }
   return { state, dir, src, watch, ...await watch(dir, 'src/a.ts') }
 }
+
+for (const profile of ['codex', 'antigravity']) {
+  test(profile + ' notifies a second resident session before its next query', options, async t => {
+    const { dir, watch, changes, client } = await watchEditFixture(t, profile)
+    const writer = await watch(dir, 'src/a.ts')
+    // Establish a document on both sides. An unopened file has no known
+    // history, and atomic replacement can give it a new creation time.
+    for (const reader of [client, writer.client]) {
+      assert.match(text(await call(reader, 'analyze', {
+        cwd: dir, action: 'diagnostics', paths: ['src/a.ts'],
+      })), /TS001/)
+    }
+    const edit = await call(writer.client, 'apply_edits', {
+      cwd: dir, session_id: 'second-session', edits: [{ path: 'src/a.ts', target: 'n = 1', replacement: 'n = 2' }],
+    })
+    assert.equal(Boolean(edit.isError), false, text(edit))
+    await until(() => changes().length && writer.changes().length, 5000, 'missing same-host IPC invalidation')
+    for (const [reader, read] of [[client, changes], [writer.client, writer.changes]]) {
+      assert.match(text(await call(reader, 'inspect', { cwd: dir, warmup: true, path: 'src/a.ts' })), /Ready/)
+      assert.deepEqual(read().map(c => [c.uri.split('/').at(-1), c.type]), [['a.ts', 2]])
+    }
+  })
+}
+
+test('external writes to an unopened dependency refresh warm diagnostics in both directions', options, async t => {
+  const { dir, src, client, changes } = await watchEditFixture(t, 'antigravity', src => {
+    mkdirSync(join(src, 'vendor'))
+    writeFileSync(join(src, 'vendor', 'dep.ts'), 'export const dep = 1;\n')
+    writeFileSync(join(src, 'a.ts'), 'import { dep } from "./vendor/dep";\nexport const n: number = dep;\n')
+  })
+  const dependency = join(src, 'vendor', 'dep.ts')
+  const diagnostics = async () => {
+    const result = await call(client, 'analyze', { cwd: dir, action: 'diagnostics', paths: ['src/a.ts'], severity: 'error' })
+    assert.match(text(result), /\[semantic\]/)
+    return text(result)
+  }
+  assert.doesNotMatch(await diagnostics(), /dependency mismatch/)
+  const before = changes().length
+  writeFileSync(dependency, 'export const dep = "broken";\n')
+  assert.match(await diagnostics(), /dependency mismatch/)
+  writeFileSync(dependency, 'export const dep = 1;\n')
+  assert.doesNotMatch(await diagnostics(), /dependency mismatch/)
+  assert.deepEqual(changes().slice(before).map(c => c.uri.split('/').at(-1)), ['dep.ts', 'dep.ts'])
+})
+
+test('a moved dependency directory with a dot in its name invalidates the whole server', options, async t => {
+  const { dir, src, client, events } = await watchEditFixture(t, 'codex', src => {
+    mkdirSync(join(src, 'deps.v1'))
+    writeFileSync(join(src, 'deps.v1', 'dep.ts'), 'export const dep = 1;\n')
+    writeFileSync(join(src, 'a.ts'), 'import { dep } from "./deps.v1/dep";\n')
+    writeFileSync(join(src, 'other.txt'), 'unrelated')
+  })
+  const refresh = async (before, after, starts) => {
+    renameSync(join(src, before), join(src, after))
+    const result = await call(client, 'inspect', { cwd: dir, path: 'src/a.ts', warmup: true })
+    assert.match(text(result), /Ready/)
+    assert.equal(readFileSync(events, 'utf8').split(' initialize\n').length - 1, starts)
+  }
+  await refresh('other.txt', 'moved.txt', 1)
+  await refresh('deps.v1', 'deps.v2', 2)
+  await refresh('deps.v2', 'deps.v1', 3)
+})
 
 test('local CLI with a nested writable directory invalidates both verified peer roots', options, async t => {
   const { state, dir, src, watch, changes } = await watchEditFixture(t)
@@ -436,6 +505,10 @@ async function checkBroker(t) {
   }
   // Neither the status probe nor the first write should require prior warmup here.
   assert.ok((await status(peer)).includes('pid=Some(' + pid + ')'))
+  // The writer and the peer can both route the same commit to this broker.
+  // It must see exactly one delete/create pair, including on rollback.
+  const offset = watchedChanges(events).length
+  await checkCaseRename({ dir, src: nested, client: first, changes: () => watchedChanges(events).slice(offset) })
   // The other host warmed the declared root. This host has no persistent
   // client there, and the CLI's subdirectory has no broker of its own.
   await checkBrokerIpcWrites(peer, peerProfile, nested, state, history, pid)
@@ -446,6 +519,7 @@ async function checkBroker(t) {
   assert.equal(Boolean(edit.isError), false, text(edit))
   await until(() => history().slice(before).includes(pid + ' workspace/didChangeWatchedFiles'), 5000, 'missing broker invalidation')
   assert.match(await warm(peer), /Ready/)
+  assert.equal(history().slice(before).split(pid + ' workspace/didChangeWatchedFiles').length - 1, 1, history().slice(before))
   await first.close()
   assert.match(await warm(peer), /Ready/)
   assert.equal(history().split(' initialize\n').length - 1, 1)

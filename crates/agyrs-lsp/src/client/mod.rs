@@ -1,5 +1,6 @@
 pub(crate) mod code_actions;
 mod diagnostics;
+mod external;
 pub(crate) mod hierarchy;
 pub(crate) mod inspection;
 mod watched;
@@ -28,7 +29,6 @@ use tokio::sync::Mutex as AsyncMutex;
 
 const MAX_SYNC_DOC_BYTES: u64 = 16 * 1024 * 1024;
 pub(crate) const MAX_OPEN_DOCS: usize = 64;
-const RECENT_WORKSPACE_CHANGE_WINDOW: Duration = Duration::from_millis(1_500);
 
 fn sync_read_error(path: &Path) -> LspError {
     let message = match std::fs::metadata(path) {
@@ -46,12 +46,6 @@ fn sync_read_error(path: &Path) -> LspError {
         method: "sync_document".into(),
         message,
     }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct WorkspaceChangeMark {
-    at: Instant,
-    diag_seq: u64,
 }
 
 pub(crate) fn open_doc_key(path: &Path) -> String {
@@ -86,7 +80,12 @@ struct SyncedDoc {
     version: i64,
     raw_content: Arc<str>,
     before_seq: u64,
-    target_changed: bool,
+}
+
+#[derive(Default, Clone, Copy)]
+struct WorkspaceChange {
+    diagnostics_floor: u64,
+    generation: u64,
 }
 
 // The reader tasks own the transport too. Dropping initialization or shutdown
@@ -121,10 +120,12 @@ pub struct LspClient {
     open_docs: Mutex<HashMap<String, OpenDocState>>,
     doc_tick: AtomicU64,
     watched: Mutex<watched::WatchedFiles>,
+    external: Option<external::ExternalChanges>,
     doc_sync_lock: AsyncMutex<()>,
     started_at: Instant,
     initial_ready_settled: AtomicBool,
-    last_workspace_change: Mutex<Option<WorkspaceChangeMark>>,
+    workspace_change: Mutex<WorkspaceChange>,
+    python_refresh: AsyncMutex<u64>,
 }
 
 impl Drop for LspClient {
@@ -142,11 +143,15 @@ impl LspClient {
         timeout: StartTimeout,
         cancel: StartCancelToken,
         transports: &TransportRegistry,
+        watch_external: bool,
     ) -> Result<Arc<Self>, LspError> {
         if cancel.is_cancelled() {
             return Err(LspError::Disabled);
         }
         let watch_start = SystemTime::now();
+        let external = watch_external
+            .then(|| external::ExternalChanges::start(&detected))
+            .flatten();
         let transport = transports.spawn(&detected)?;
         let mut initializing = TransportGuard(Some(Arc::clone(&transport)));
         if cancel.is_cancelled() {
@@ -206,10 +211,12 @@ impl LspClient {
             open_docs: Mutex::new(HashMap::new()),
             doc_tick: AtomicU64::new(1),
             watched: Mutex::new(watched::WatchedFiles::new(watch_start)),
+            external,
             doc_sync_lock: AsyncMutex::new(()),
             started_at: Instant::now(),
             initial_ready_settled,
-            last_workspace_change: Mutex::new(None),
+            workspace_change: Mutex::default(),
+            python_refresh: AsyncMutex::default(),
         }))
     }
 
@@ -272,10 +279,12 @@ impl LspClient {
     }
 
     fn record_workspace_change(&self, diag_seq: u64) {
-        *self.last_workspace_change.lock() = Some(WorkspaceChangeMark {
-            at: Instant::now(),
-            diag_seq,
-        });
+        // An unchanged document version says nothing about dependencies or config.
+        // Older publications stay invalid even after long pauses between queries.
+        let mut change = self.workspace_change.lock();
+        change.diagnostics_floor = change.diagnostics_floor.max(diag_seq);
+        // Two writes may share a publication sequence, notably on pull-only servers.
+        change.generation = change.generation.wrapping_add(1);
     }
 
     fn document_is_current(&self, path: &Path, version: i64, rev: &str) -> bool {
@@ -286,12 +295,7 @@ impl LspClient {
             .is_some_and(|doc| !doc.sync_pending && doc.version == version && doc.rev == rev)
     }
 
-    /// Synchronizes target document and resyncs other open docs, returning
-    /// `(synced, others_changed)`.
-    async fn sync_target_and_other_open_docs(
-        &self,
-        path: &Path,
-    ) -> Result<(SyncedDoc, bool), LspError> {
+    async fn sync_target_and_other_open_docs(&self, path: &Path) -> Result<SyncedDoc, LspError> {
         let _guard = self.doc_sync_lock.lock().await;
         self.sync_target_and_other_open_docs_inner(path).await
     }
@@ -299,40 +303,21 @@ impl LspClient {
     async fn sync_target_and_other_open_docs_inner(
         &self,
         path: &Path,
-    ) -> Result<(SyncedDoc, bool), LspError> {
+    ) -> Result<SyncedDoc, LspError> {
         let canon = canonicalize_best_effort(path);
-        let prev_target = self
-            .open_docs
-            .lock()
-            .get(&open_doc_key(&canon))
-            .map(|d| (d.uri.clone(), d.version));
-        let others_changed = self.resync_other_open_docs_inner(&canon).await;
+        self.resync_other_open_docs_inner(&canon).await;
         let (uri, version, raw_content, before_seq) = self.sync_document_inner(&canon).await?;
-        let target_changed = prev_target
-            .as_ref()
-            .is_none_or(|(prev_uri, prev_ver)| prev_uri != &uri || *prev_ver != version);
-        if prev_target.is_some() && target_changed {
-            self.record_workspace_change(before_seq);
-        }
-        Ok((
-            SyncedDoc {
-                path: canon,
-                uri,
-                version,
-                raw_content,
-                before_seq,
-                target_changed,
-            },
-            others_changed,
-        ))
+        Ok(SyncedDoc {
+            path: canon,
+            uri,
+            version,
+            raw_content,
+            before_seq,
+        })
     }
 
     /// Synchronizes non-batch open docs once, then synchronizes every path in `paths`.
-    /// Returns `(per_file_synced, others_changed, any_existing_batch_doc_mutated)`.
-    async fn sync_batch_open_docs(
-        &self,
-        paths: &[PathBuf],
-    ) -> (Vec<Result<SyncedDoc, LspError>>, bool, bool) {
+    async fn sync_batch_open_docs(&self, paths: &[PathBuf]) -> Vec<Result<SyncedDoc, LspError>> {
         let _guard = self.doc_sync_lock.lock().await;
         let canonicals: Vec<(PathBuf, String)> = paths
             .iter()
@@ -343,10 +328,9 @@ impl LspClient {
             })
             .collect();
         let exclude_keys: HashSet<String> = canonicals.iter().map(|(_, k)| k.clone()).collect();
-        let others_changed = self.resync_other_open_docs_excluding(&exclude_keys).await;
+        self.resync_other_open_docs_excluding_mode(&exclude_keys, false)
+            .await;
 
-        let batch_seq_before = self.transport.diagnostic_sequence();
-        let mut any_existing_mutated = false;
         let mut synced_by_key: HashMap<String, SyncedDoc> =
             HashMap::with_capacity(exclude_keys.len());
         let mut results = Vec::with_capacity(paths.len());
@@ -356,26 +340,14 @@ impl LspClient {
                 results.push(Ok(existing.clone()));
                 continue;
             }
-            let prev_target = self
-                .open_docs
-                .lock()
-                .get(&doc_key)
-                .map(|d| (d.uri.clone(), d.version));
             match self.sync_document_inner(&canon).await {
                 Ok((uri, version, raw_content, before_seq)) => {
-                    let target_changed = prev_target.as_ref().is_none_or(|(prev_uri, prev_ver)| {
-                        prev_uri != &uri || *prev_ver != version
-                    });
-                    if prev_target.is_some() && target_changed {
-                        any_existing_mutated = true;
-                    }
                     let doc = SyncedDoc {
                         path: canon,
                         uri,
                         version,
                         raw_content,
                         before_seq,
-                        target_changed,
                     };
                     synced_by_key.insert(doc_key, doc.clone());
                     results.push(Ok(doc));
@@ -384,35 +356,23 @@ impl LspClient {
             }
         }
 
-        if any_existing_mutated {
-            self.record_workspace_change(batch_seq_before);
-        }
-        (results, others_changed, any_existing_mutated)
+        results
     }
 
-    async fn resync_other_open_docs_inner(&self, exclude_canon: &Path) -> bool {
+    async fn resync_other_open_docs_inner(&self, exclude_canon: &Path) {
         self.resync_other_open_docs_inner_mode(exclude_canon, false)
             .await
     }
 
-    pub(super) async fn resync_other_open_docs_fresh(&self, exclude_canon: &Path) -> bool {
+    pub(super) async fn resync_other_open_docs_fresh(&self, exclude_canon: &Path) {
         self.resync_other_open_docs_inner_mode(exclude_canon, true)
             .await
     }
 
-    async fn resync_other_open_docs_inner_mode(
-        &self,
-        exclude_canon: &Path,
-        force_read: bool,
-    ) -> bool {
+    async fn resync_other_open_docs_inner_mode(&self, exclude_canon: &Path, force_read: bool) {
         let mut exclude = HashSet::with_capacity(1);
         exclude.insert(open_doc_key(exclude_canon));
         self.resync_other_open_docs_excluding_mode(&exclude, force_read)
-            .await
-    }
-
-    async fn resync_other_open_docs_excluding(&self, exclude_keys: &HashSet<String>) -> bool {
-        self.resync_other_open_docs_excluding_mode(exclude_keys, false)
             .await
     }
 
@@ -420,7 +380,7 @@ impl LspClient {
         &self,
         exclude_keys: &HashSet<String>,
         force_read: bool,
-    ) -> bool {
+    ) {
         let other_open: Vec<PathBuf> = {
             let docs = self.open_docs.lock();
             docs.iter()
@@ -428,36 +388,12 @@ impl LspClient {
                 .map(|(_, doc)| doc.path.clone())
                 .collect()
         };
-        if other_open.is_empty() {
-            return false;
-        }
-        let seq_before = self.transport.diagnostic_sequence();
-        let mut mutated = false;
         for other in other_open {
-            let prev_state = self
-                .open_docs
-                .lock()
-                .get(&open_doc_key(&other))
-                .map(|d| (d.uri.clone(), d.version));
-            match self.sync_document(&other, false, force_read).await {
-                Ok((new_uri, new_ver, _, _)) => {
-                    mutated |= prev_state.as_ref() != Some(&(new_uri, new_ver));
-                }
-                Err(_) if !other.is_file() => {
-                    mutated |= self
-                        .close_document_inner(&other)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some();
-                }
-                Err(_) => {}
+            if self.sync_document(&other, false, force_read).await.is_err() && !other.is_file() {
+                self.record_workspace_change(self.transport.diagnostic_sequence());
+                let _ = self.close_document_inner(&other).await;
             }
         }
-        if mutated {
-            self.record_workspace_change(seq_before);
-        }
-        mutated
     }
 
     async fn sync_document_if_open(&self, path: &Path) -> Result<(), LspError> {
@@ -564,6 +500,7 @@ impl LspClient {
         if existing.as_ref().is_some_and(|prev| prev.uri != uri)
             && let Some(prev) = existing.take()
         {
+            self.record_workspace_change(self.transport.diagnostic_sequence());
             self.open_docs.lock().remove(&doc_key);
             self.transport.mark_superseded_uri(&prev.uri, &uri);
             self.transport.clear_published_diagnostics(&prev.uri);
@@ -647,6 +584,7 @@ impl LspClient {
                 }
                 let next_version = prev.version.saturating_add(1);
                 let doc_uri = prev.uri.clone();
+                self.record_workspace_change(before_seq);
                 self.transport
                     .notify(
                         "textDocument/didChange",
@@ -743,7 +681,7 @@ impl LspClient {
         timeout: Duration,
     ) -> Result<Vec<LspLocation>, LspError> {
         let deadline = tokio::time::Instant::now() + timeout;
-        let (synced, _) = self.sync_target_and_other_open_docs(path).await?;
+        let synced = self.sync_target_and_other_open_docs(path).await?;
         if !self.wait_for_initial_ready(deadline).await? {
             return Err(indexing_timeout("textDocument/references", timeout));
         }
@@ -827,7 +765,7 @@ impl LspClient {
             )));
         }
 
-        let _ = self.resync_other_open_docs_fresh(&source).await;
+        self.resync_other_open_docs_fresh(&source).await;
 
         let mut revisions: HashMap<_, _> = self
             .open_docs

@@ -1,7 +1,9 @@
 mod reads;
 pub use reads::ReadJournal;
 
-use super::{CheckpointScope, Session, delta::ChangeVerification, now_ms, registry, storage};
+use super::{
+    CheckpointScope, Image, Session, delta::ChangeVerification, now_ms, registry, storage,
+};
 use crate::commit::fs_ops::{
     anchor_workspace_boundary, is_git_internal_path, read_file_bytes_capped,
 };
@@ -150,11 +152,6 @@ impl Session {
         let relative = |path: &Path| {
             rel_posix_under(root, path).filter(|rel| !rel.is_empty() && !is_git_internal_path(path))
         };
-        let file = |image: &super::Image| match image {
-            super::Image::File(hash) => Some(Some(hash.clone())),
-            super::Image::Absent => Some(None),
-            _ => None,
-        };
         for record in self
             .records
             .iter()
@@ -169,16 +166,24 @@ impl Session {
                     partial = true;
                     break;
                 }
-                let (Some(path), Some(before), Some(after)) = (
-                    relative(&change.after_path),
-                    file(&change.before),
-                    file(&change.after),
-                ) else {
-                    if !matches!(change.before, super::Image::Directory)
-                        && !matches!(change.after, super::Image::Directory)
-                    {
+                // The worktree inventory tracks regular files. A directory
+                // replacing a file is a deletion, the reverse is a creation.
+                let (before, after) = match (&change.before, &change.after) {
+                    (Image::File(a), Image::File(b)) => (Some(a.clone()), Some(b.clone())),
+                    (Image::File(a), Image::Absent | Image::Directory) => (Some(a.clone()), None),
+                    (Image::Absent | Image::Directory, Image::File(b)) => (None, Some(b.clone())),
+                    (Image::Link(_), _) | (_, Image::Link(_)) => {
                         partial = true;
+                        continue;
                     }
+                    _ => continue,
+                };
+                let Some(path) = relative(if after.is_some() {
+                    &change.after_path
+                } else {
+                    &change.before_path
+                }) else {
+                    partial = true;
                     continue;
                 };
                 let renamed_from = record
@@ -188,7 +193,9 @@ impl Session {
                         (to == &change.after_path).then(|| relative(from)).flatten()
                     })
                     .or_else(|| {
-                        (change.before_path != change.after_path)
+                        (before.is_some()
+                            && after.is_some()
+                            && change.before_path != change.after_path)
                             .then(|| relative(&change.before_path))
                             .flatten()
                     });

@@ -50,6 +50,7 @@ async fn current_id_selects_only_matching_earlier_runs_and_rechecks_source() {
                 status: "passed",
                 tests: "ran",
                 test_count: Some(count),
+                node: Default::default(),
                 error_labels: Vec::new(),
             })
             .await
@@ -119,6 +120,7 @@ async fn verify_delta_binds_to_checkpoint_command_workspace_session_and_source()
         status,
         tests,
         test_count: None,
+        node: Default::default(),
         error_labels: Vec::new(),
     };
     assert_eq!(report().await.expect("empty").state, "no_baseline");
@@ -502,6 +504,68 @@ async fn renames_restore_overwritten_destinations_and_checkpoint_history() {
     checkpoint(root, json!({"action":"rollback","target":"start"})).await;
     assert_eq!(fs::read(root.join("a")).expect("original a"), b"left");
     assert_eq!(fs::read(root.join("b")).expect("original b"), b"right");
+}
+
+#[tokio::test]
+async fn checkpoint_diff_omits_reverted_renames_but_keeps_live_changes() {
+    let dir = TestDir::new("checkpoint-net-renames");
+    let root = dir.path();
+    fs::write(root.join("source.txt"), "original").unwrap();
+    checkpoint(root, json!({"action":"mark","label":"base"})).await;
+    apply(
+        root,
+        json!([
+            {"path":"source.txt","rename_to":"moved.txt"},
+            {"path":"kept.txt","create":"keep this"}
+        ]),
+    )
+    .await;
+    let diff = json!({"action":"diff","target":"base"});
+    let moved = checkpoint(root, diff.clone()).await;
+    assert!(
+        moved.contains("source.txt -> ") && moved.contains("moved.txt"),
+        "{moved}"
+    );
+    checkpoint(
+        root,
+        json!({"action":"rollback","target":"base","paths":["source.txt","moved.txt"]}),
+    )
+    .await;
+    assert_eq!(fs::read(root.join("source.txt")).unwrap(), b"original");
+    assert!(!root.join("moved.txt").exists());
+    let restored = checkpoint(root, diff.clone()).await;
+    assert!(restored.contains("kept.txt"), "{restored}");
+    assert!(
+        !restored.contains("source.txt") && !restored.contains("moved.txt"),
+        "{restored}"
+    );
+
+    // Reusing both names for independent writes must not revive the old edge.
+    apply(
+        root,
+        json!([
+            {"path":"source.txt","target":"original","replacement":"new text"},
+            {"path":"moved.txt","create":"unrelated"}
+        ]),
+    )
+    .await;
+    let reused = checkpoint(root, diff).await;
+    assert!(!reused.contains("source.txt -> "), "{reused}");
+
+    // A real swap in one transaction still has two simultaneous rename edges.
+    apply(
+        root,
+        json!([
+            {"path":"source.txt","rename_to":"moved.txt"},
+            {"path":"moved.txt","rename_to":"source.txt"}
+        ]),
+    )
+    .await;
+    let swap = checkpoint(root, json!({"action":"diff","target":"last"})).await;
+    assert!(
+        swap.contains("source.txt -> ") && swap.contains("moved.txt -> "),
+        "{swap}"
+    );
 }
 
 #[tokio::test]
@@ -2307,6 +2371,81 @@ fn checkpoint_floor_bump_purges_expired_records_blobs_and_reclaims_quota() {
         .expect("reclaimed quota should accept new tx");
     assert_eq!(next_id, 4);
     assert_eq!(session.records.len(), 1);
+}
+
+#[tokio::test]
+async fn rollback_checks_parent_spelling_without_rejecting_mixed_case_input() {
+    let dir = TestDir::new("rollback-parent-case");
+    let root = dir.path();
+    fs::create_dir(root.join("src")).unwrap();
+    apply(root, json!([{"path":"sRC/widget.ts","create":"value"}])).await;
+    let (_, canon) = crate::commit::fs_ops::anchor_workspace_boundary(root);
+    let changes = registry::with_session_for_scope(&canon, None, |s| {
+        Ok(s.records.back().unwrap().changes.clone())
+    })
+    .unwrap();
+    restore::verify_committed_images(&changes).expect("the planner recorded the real spelling");
+    fs::rename(root.join("src"), root.join("Src")).unwrap();
+
+    let inline = restore::verify_committed_images(&changes);
+    let out = run_checkpoint(json!({"action":"rollback","target":"last"}), root, cfg()).await;
+    assert!(inline.is_err() && out.is_error, "{inline:?}, {}", out.text);
+    assert_eq!(fs::read(root.join("Src/widget.ts")).unwrap(), b"value");
+}
+
+#[tokio::test]
+async fn checkpoint_preserves_manual_case_rename_across_followup_edits() {
+    let dir = TestDir::new("checkpoint-case-continuity");
+    let root = dir.path();
+    fs::write(root.join("old.ts"), "v0").unwrap();
+    checkpoint(root, json!({"action":"mark","label":"base"})).await;
+    apply(
+        root,
+        json!([
+            {"path":"old.ts","target":"v0","replacement":"v1"},
+            {"path":"new.ts","create":"v1"}
+        ]),
+    )
+    .await;
+    for (from, to) in [("old.ts", "Old.ts"), ("new.ts", "New.ts")] {
+        fs::rename(root.join(from), root.join(to)).unwrap();
+    }
+    let rollback = json!({"action":"rollback","target":"base"});
+    let first = run_checkpoint(rollback.clone(), root, cfg()).await;
+    assert!(
+        first.is_error && first.text.contains("conflict"),
+        "{}",
+        first.text
+    );
+    apply(
+        root,
+        json!([
+            {"path":"Old.ts","target":"v1","replacement":"v2"},
+            {"path":"new.ts","target":"v1","replacement":"v2"}
+        ]),
+    )
+    .await;
+    for name in ["Old.ts", "New.ts"] {
+        let mut selected = rollback.clone();
+        selected["paths"] = json!([name]);
+        for dry in [true, false] {
+            selected["dry_run"] = json!(dry);
+            let conflict = run_checkpoint(selected.clone(), root, cfg()).await;
+            assert!(
+                conflict.is_error && conflict.text.contains("between transactions"),
+                "{}",
+                conflict.text
+            );
+        }
+        assert_eq!(fs::read(root.join(name)).unwrap(), b"v2");
+    }
+    checkpoint(
+        root,
+        json!({"action":"rollback","target":"base","force":true}),
+    )
+    .await;
+    assert_eq!(fs::read(root.join("old.ts")).unwrap(), b"v0");
+    assert!(!root.join("new.ts").exists());
 }
 
 #[tokio::test]
@@ -4545,6 +4684,7 @@ async fn verify_delta_snapshot_respects_gitignore_hidden_subdirs_and_skips_symli
         status,
         tests,
         test_count: None,
+        node: Default::default(),
         error_labels: Vec::new(),
     };
 
@@ -4774,4 +4914,144 @@ fn reload_advances_floor_across_missing_evicted_record_when_meta_lags() {
             .expect("json");
     assert_eq!(persisted["floor"], 1);
     assert_eq!(persisted["latest"], 2);
+}
+
+#[tokio::test]
+async fn checkpoint_diff_preserves_case_only_chained_and_multi_hop_renames() {
+    // 1. Single CaseOnlyRename (`foo.txt -> Foo.txt`) renders once without duplication,
+    //    and chaining `Foo.txt -> bar.txt` preserves the net `foo.txt -> bar.txt` edge.
+    let case_dir = TestDir::new("checkpoint-case-chain-rename");
+    let case_root = case_dir.path();
+    fs::write(case_root.join("foo.txt"), "foo-content\n").expect("seed foo.txt");
+    checkpoint(case_root, json!({"action": "mark", "label": "base"})).await;
+
+    apply(
+        case_root,
+        json!([{"path": "foo.txt", "rename_to": "Foo.txt"}]),
+    )
+    .await;
+    let single_case = checkpoint(case_root, json!({"action": "diff", "target": "base"})).await;
+    let single_edges: Vec<&str> = single_case
+        .lines()
+        .filter(|line| line.contains(" -> "))
+        .collect();
+    assert_eq!(
+        single_edges.len(),
+        1,
+        "single case-only rename must appear once in diff: {single_case}"
+    );
+    assert!(
+        single_edges[0].contains("foo.txt -> ") && single_edges[0].ends_with("Foo.txt"),
+        "unexpected single case-only rename edge: {single_case}"
+    );
+
+    apply(
+        case_root,
+        json!([{"path": "Foo.txt", "rename_to": "bar.txt"}]),
+    )
+    .await;
+    let chained = checkpoint(case_root, json!({"action": "diff", "target": "base"})).await;
+    let chained_edges: Vec<&str> = chained
+        .lines()
+        .filter(|line| line.contains(" -> "))
+        .collect();
+    assert_eq!(
+        chained_edges.len(),
+        1,
+        "chained case-only rename must emit one net rename edge: {chained}"
+    );
+    assert!(
+        chained_edges[0].contains("foo.txt -> ") && chained_edges[0].ends_with("bar.txt"),
+        "expected net foo.txt -> bar.txt rename edge: {chained}"
+    );
+
+    // 2. Multi-hop cross-path rename chain (`a.txt -> b.txt -> c.txt`) collapses to `a.txt -> c.txt`.
+    let hop_dir = TestDir::new("checkpoint-multi-hop-rename");
+    let hop_root = hop_dir.path();
+    fs::write(hop_root.join("a.txt"), "hop-content\n").expect("seed a.txt");
+    checkpoint(hop_root, json!({"action": "mark", "label": "base"})).await;
+    apply(hop_root, json!([{"path": "a.txt", "rename_to": "b.txt"}])).await;
+    apply(hop_root, json!([{"path": "b.txt", "rename_to": "c.txt"}])).await;
+    let multi_hop = checkpoint(hop_root, json!({"action": "diff", "target": "base"})).await;
+    let hop_edges: Vec<&str> = multi_hop
+        .lines()
+        .filter(|line| line.contains(" -> "))
+        .collect();
+    assert_eq!(
+        hop_edges.len(),
+        1,
+        "multi-hop rename must emit one net rename edge: {multi_hop}"
+    );
+    assert!(
+        hop_edges[0].contains("a.txt -> ") && hop_edges[0].ends_with("c.txt"),
+        "expected net a.txt -> c.txt rename edge: {multi_hop}"
+    );
+    assert!(
+        !multi_hop.contains("b.txt"),
+        "intermediate hop must not appear in net diff: {multi_hop}"
+    );
+}
+
+#[tokio::test]
+async fn snapshot_transactions_keep_case_only_rename_after_delete_and_lowercase_recreate() {
+    let dir = TestDir::new("checkpoint-case-recreate-tx");
+    let root = dir.path();
+    let (_, canon) = crate::commit::fs_ops::anchor_workspace_boundary(root);
+    fs::write(root.join("foo.txt"), "v1\n").expect("seed foo.txt");
+    checkpoint(root, json!({"action": "mark", "label": "base"})).await;
+
+    apply(root, json!([{"path": "foo.txt", "rename_to": "Foo.txt"}])).await;
+    apply(root, json!([{"path": "Foo.txt", "delete": true}])).await;
+    apply(root, json!([{"path": "foo.txt", "create": "v2\n"}])).await;
+
+    let (tx_ids_rolling, renames_rolling, tx_ids_diff, renames_diff) =
+        registry::with_session_for_scope(&canon, None, |s| {
+            let base_id = s.resolve(&canon, "base")?;
+            let (changes_roll, range_roll) =
+                snapshot::since_selected(s, &canon, base_id, None, false, true)?;
+            let snap_roll = snapshot::snapshot_from_session(s, changes_roll, range_roll);
+            let (changes_diff, range_diff) =
+                snapshot::since_selected(s, &canon, base_id, None, false, false)?;
+            let snap_diff = snapshot::snapshot_from_session(s, changes_diff, range_diff);
+            Ok((
+                snap_roll
+                    .transactions
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>(),
+                snap_roll.renames,
+                snap_diff
+                    .transactions
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .collect::<Vec<_>>(),
+                snap_diff.renames,
+            ))
+        })
+        .expect("inspect session snapshot");
+
+    assert_eq!(
+        tx_ids_rolling,
+        vec![1, 2, 3],
+        "rollback snapshot must retain earlier CaseOnlyRename transaction"
+    );
+    assert_eq!(
+        tx_ids_diff,
+        vec![1, 2, 3],
+        "diff snapshot must retain earlier CaseOnlyRename transaction"
+    );
+    assert!(
+        renames_rolling.is_empty() && renames_diff.is_empty(),
+        "deleting Foo.txt before recreating foo.txt must end the earlier rename"
+    );
+
+    let diff = checkpoint(root, json!({"action": "diff", "target": "base"})).await;
+    assert!(
+        !diff.contains(" -> "),
+        "delete and lowercase recreate must not emit a rename edge: {diff}"
+    );
+    assert!(
+        diff.contains("-v1") && diff.contains("+v2"),
+        "expected content diff for recreated foo.txt: {diff}"
+    );
 }

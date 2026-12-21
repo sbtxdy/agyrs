@@ -13,8 +13,8 @@ pub(crate) fn initialization_options(detected: &LspDetectedServer) -> Option<Val
     Some(options)
 }
 
-pub(crate) fn workspace_configuration(language: LspLanguage, params: &Value) -> Vec<Value> {
-    let settings = match language {
+pub(crate) fn workspace_settings(language: LspLanguage) -> Value {
+    match language {
         LspLanguage::TypeScript => json!({
             // Native TypeScript consults js/ts first, then the legacy language sections.
             "js/ts": {"tsserver": {"automaticTypeAcquisition": {"enabled": false}}},
@@ -28,7 +28,11 @@ pub(crate) fn workspace_configuration(language: LspLanguage, params: &Value) -> 
         }),
         LspLanguage::Go => json!({"gopls": {"directoryFilters": ["-**/node_modules"]}}),
         LspLanguage::Cpp => json!({"clangd": {"fallbackFlags": []}}),
-    };
+    }
+}
+
+pub(crate) fn workspace_configuration(language: LspLanguage, params: &Value) -> Vec<Value> {
+    let settings = workspace_settings(language);
     let Some(items) = params["items"].as_array() else {
         return Vec::new();
     };

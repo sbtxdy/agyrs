@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 const CONTENT_MODIFIED_ERR: i64 = -32801;
-pub(crate) const CROSS_FILE_GRACE: Duration = Duration::from_millis(350);
 
 #[derive(Clone, Default)]
 pub(crate) struct StartCancelToken {
@@ -365,7 +364,6 @@ pub(crate) struct PublishedDiagWait<'a> {
     pub(crate) uri: &'a str,
     pub(crate) version: i64,
     pub(crate) before_seq: u64,
-    pub(crate) recent_ws_change_seq: Option<u64>,
     pub(crate) deadline: tokio::time::Instant,
     pub(crate) timeout: Duration,
 }
@@ -375,13 +373,7 @@ pub(crate) async fn wait_for_published_diagnostics(
     server_name: &str,
     wait: PublishedDiagWait<'_>,
 ) -> Result<PublishedUriDiagnostics, LspError> {
-    const POST_PROGRESS_GRACE: Duration = Duration::from_millis(250);
-
     let notify = transport.diag_notify();
-    let mut cross_file_grace = wait
-        .recent_ws_change_seq
-        .map(|_| (tokio::time::Instant::now() + CROSS_FILE_GRACE).min(wait.deadline));
-    let mut post_progress_extended = false;
 
     loop {
         let notified = notify.notified();
@@ -400,31 +392,16 @@ pub(crate) async fn wait_for_published_diagnostics(
                 ProgressSettle::TimedOut => {
                     return Err(indexing_timeout("publishDiagnostics", wait.timeout));
                 }
-                ProgressSettle::Settled => {
-                    if wait.recent_ws_change_seq.is_some() && !post_progress_extended {
-                        post_progress_extended = true;
-                        cross_file_grace = Some(
-                            (tokio::time::Instant::now() + POST_PROGRESS_GRACE).min(wait.deadline),
-                        );
-                    }
-                }
-                ProgressSettle::IdleNoActivity => {}
+                ProgressSettle::Settled | ProgressSettle::IdleNoActivity => {}
             }
             continue;
         }
 
-        if let Some(published) = transport.get_published_diagnostics(wait.uri)
-            && published.sequence > wait.before_seq
+        if let Some(published) =
+            transport.take_fresh_or_discard_stale_published_diagnostics(wait.uri, wait.before_seq)
             && published.version.is_none_or(|v| v >= wait.version)
         {
-            let waiting_for_cross_file_refresh = wait
-                .recent_ws_change_seq
-                .is_some_and(|ws_seq| published.sequence <= ws_seq);
-            if !waiting_for_cross_file_refresh
-                || cross_file_grace.is_none_or(|grace| tokio::time::Instant::now() >= grace)
-            {
-                return Ok(published);
-            }
+            return Ok(published);
         }
 
         ensure_alive(
@@ -438,11 +415,8 @@ pub(crate) async fn wait_for_published_diagnostics(
         if now >= wait.deadline {
             break;
         }
-        let next_wake = match cross_file_grace {
-            Some(grace) if grace > now => grace.min(wait.deadline),
-            _ => wait.deadline,
-        };
-        let wait_dur = next_wake
+        let wait_dur = wait
+            .deadline
             .saturating_duration_since(now)
             .min(Duration::from_millis(250));
         if !wait_dur.is_zero() {

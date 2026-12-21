@@ -17,6 +17,7 @@ struct CheckLink {
     root: PathBuf,
     run: Option<(String, String)>,
     rerun: String,
+    go_test_listing: bool,
 }
 
 #[derive(Default)]
@@ -127,6 +128,8 @@ impl CheckBackend for AgyrsVerifyCompactor {
                 .and_then(|r| r.as_ref().ok())
                 .map(|(session, run)| (session.clone(), run.id().to_owned()));
             let rerun = agyrs_shell::audit::redact_command(request.command, request.runtime);
+            let go_test_listing =
+                agyrs_verify::runner::go_test_listing(request.command, request.args);
             let mut links = self.links.lock();
             if links.len() == 128 {
                 links.pop_front();
@@ -136,6 +139,7 @@ impl CheckBackend for AgyrsVerifyCompactor {
                 root,
                 run,
                 rerun: rerun.chars().take(384).collect(),
+                go_test_listing,
             });
             let Ok((_, run)) = pending? else {
                 return Some(PendingCheck {
@@ -149,8 +153,11 @@ impl CheckBackend for AgyrsVerifyCompactor {
                     Box::pin(async move {
                         // The job observer owns the reservation through the final journal write.
                         let _scope = scope;
-                        let executed =
+                        let mut executed =
                             agyrs_verify::prepare_executed_verify("exec", capture.output, 0, 3600);
+                        if go_test_listing {
+                            executed.mark_test_listing();
+                        }
                         let observation =
                             agyrs_verify::delta::observe(&executed, capture.truncated);
                         run.finish_status(observation)
@@ -176,7 +183,11 @@ impl CheckBackend for AgyrsVerifyCompactor {
                 .iter()
                 .find(|link| Some(link.audit_id.as_str()) == audit_id)
                 .cloned();
-            let executed = agyrs_verify::prepare_executed_verify("exec", capture.output, 0, 3600);
+            let mut executed =
+                agyrs_verify::prepare_executed_verify("exec", capture.output, 0, 3600);
+            if link.as_ref().is_some_and(|link| link.go_test_listing) {
+                executed.mark_test_listing();
+            }
             let (observation, errors) =
                 agyrs_verify::delta::observe_with_samples(&executed, capture.truncated);
             let mut context = json!({"state":observation.status,"tests":observation.tests,

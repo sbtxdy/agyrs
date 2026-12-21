@@ -51,6 +51,7 @@ pub async fn serve(args: &[String]) -> io::Result<()> {
     let endpoint = BrokerPipe::new(&root)?;
     let mut listener = endpoint.listen(true)?;
     WorkspaceEngine::global().register_snapshot_parser(Arc::new(TreeSitterAstAnalyzer));
+    LspManager::global().enable_external_changes();
     let workspace = Arc::new(Workspace {
         root,
         configs: RwLock::default(),

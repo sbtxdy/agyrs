@@ -10,6 +10,7 @@ pub(crate) struct TestEvidence {
     pub count: Option<u64>,
     pub ambiguous: bool,
     pub empty_go_packages: usize,
+    pub node: super::node::NodeTests,
 }
 
 fn count(line: &str) -> Option<u64> {
@@ -105,21 +106,77 @@ pub(crate) fn other_runner_test_count(line: &str) -> Option<u64> {
     count(trimmed).or_else(|| parse_go_test_summary_count(trimmed))
 }
 
+fn is_go_listed_symbol(line: &str) -> bool {
+    static_re!(r"^(?:Test|Benchmark|Fuzz|Example)\w*$").is_match(line)
+}
+
+fn is_go_listed_stream(lines: &[&str]) -> bool {
+    let mut saw_listed_pkg = false;
+    for (index, &line) in lines.iter().enumerate() {
+        if line.starts_with("=== RUN")
+            || line.starts_with("--- PASS:")
+            || line.starts_with("--- FAIL:")
+            || line.starts_with("--- SKIP:")
+        {
+            return false;
+        }
+        if !saw_listed_pkg
+            && index > 0
+            && parse_go_test_summary_count(line) == Some(1)
+            && is_go_listed_symbol(lines[index - 1])
+        {
+            saw_listed_pkg = true;
+        }
+    }
+    saw_listed_pkg
+}
+
 pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
     let node = node_tests(lines);
+    let go_listed_stream = is_go_listed_stream(lines);
     let mut total = node.passed_count;
     let mut ran = node.ran;
-    let mut zero = node.zero || node.file_only;
-    let mut incomplete_count = has_gap || node.ambiguous;
+    let mut zero = node.zero;
+    let mut other_runner = false;
+    let mut incomplete_count = has_gap || node.incomplete || node.possible_files > 0;
     let mut collection = false;
     let mut go_outcomes = 0u64;
     let mut empty_go_packages = 0;
-    for &line in lines {
+    let mut go_empty = false;
+    let mut go_ambiguous = false;
+    for (index, &line) in lines.iter().enumerate() {
+        if line == "testing: warning: no tests to run" {
+            other_runner = true;
+            zero = true;
+            total.get_or_insert(0);
+            go_empty = true;
+            continue;
+        }
+        if line.starts_with("--- SKIP: ") {
+            other_runner = true;
+            go_empty = true;
+            continue;
+        }
         if let Some(value) = parse_go_test_summary_count(line) {
-            if value == 0 {
+            other_runner = true;
+            // go test -list prints bare identifiers followed by the same "ok" row
+            // as an executed package. Wrappers and GOFLAGS can also request a list.
+            let direct_listed = index > 0 && is_go_listed_symbol(lines[index - 1]);
+            let no_outcomes = go_outcomes == 0 && (go_empty || direct_listed);
+            go_empty = false;
+            if value == 0 || no_outcomes {
                 // Count package rows, not their optional "testing: warning" preambles.
                 empty_go_packages += usize::from(line.contains('\t'));
+                total.get_or_insert(0);
                 zero = true;
+                continue;
+            }
+            if go_listed_stream && go_outcomes == 0 {
+                // Without verbose markers, an un-preceded `ok\tpkg` alongside a listed
+                // package is indistinguishable between an unmatched package in
+                // `go test -list ./...` and a chained non-verbose `go test ./pkg2`.
+                go_ambiguous = true;
+                incomplete_count = true;
                 continue;
             }
             // A Go package summary proves no exact total on its own. Verbose output
@@ -131,10 +188,12 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
             continue;
         }
         if line.starts_with("--- PASS: ") {
+            other_runner = true;
             go_outcomes += 1;
             continue;
         }
         if let Some(n) = other_runner_test_count(line) {
+            other_runner = true;
             if line.starts_with("collected ") {
                 collection = n != 0;
                 zero |= n == 0;
@@ -152,6 +211,7 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
             && let Some(cargo) = parse_cargo_test_result_line(line)
             && cargo.measured > 0
         {
+            other_runner = true;
             ran = true;
             incomplete_count = true;
         }
@@ -159,10 +219,36 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
     incomplete_count |= collection || go_outcomes > 0;
     let ran = if ran {
         Some(true)
-    } else if zero && !node.discovered && !collection && !has_gap {
+    } else if zero && !node.incomplete && !go_ambiguous && !collection && !has_gap {
+        let mut spec_suites = node.empty_spec_suites;
+        let mut tap_suites = node.empty_tap_suites;
         Some(lines.iter().enumerate().any(|(index, line)| {
-            super::is_unambiguous_test_pass_line(line)
-                && !super::node::is_empty_file_result(&lines[..=index])
+            if !super::is_unambiguous_test_pass_line(line)
+                || parse_go_test_summary_count(line).is_some()
+                || super::node::is_empty_file_result(&lines[..=index])
+                || matches!(
+                    super::node::outcome(line),
+                    Some(super::node::Outcome::Skipped(_))
+                )
+            {
+                return false;
+            }
+            // A suite can pass even when every child was skipped. Discount
+            // only reported suites, preserving other runners' pass items.
+            if spec_suites > 0 && super::node::is_spec_suite_pass(line) {
+                spec_suites -= 1;
+                return false;
+            }
+            if tap_suites > 0 && super::node::tap_item(line, "ok ").is_some() {
+                tap_suites -= 1;
+                return false;
+            }
+            // Plain untimed `✔ <text>` stdout (e.g. `✔ helper ready`) in a pure
+            // Node zero-test run is not a timed Node spec case or another runner.
+            !(node.zero
+                && !other_runner
+                && line.starts_with("✔ ")
+                && !super::node::is_spec_suite_pass(line))
         }))
     } else {
         None
@@ -171,7 +257,8 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
     TestEvidence {
         ran,
         count,
-        ambiguous: node.ambiguous && ran.is_none(),
+        ambiguous: (node.incomplete || go_ambiguous) && ran.is_none(),
+        node,
         empty_go_packages,
     }
 }
@@ -179,6 +266,13 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bare_pass_before_empty_node_run_preserves_other_runner_evidence() {
+        let mixed = test_evidence(&["ok 1 - smoke", "# tests 0", "# pass 0"], false);
+        assert_eq!(mixed.ran, Some(true));
+        assert_eq!(mixed.count, None);
+    }
 
     #[test]
     fn standalone_skips_do_not_turn_playwright_runs_into_zero_tests() {
@@ -236,5 +330,107 @@ mod tests {
         ];
         assert_eq!(test_evidence(&mixed, false).count, Some(11));
         assert_eq!(test_evidence(&mixed, true).count, None);
+    }
+
+    #[test]
+    fn go_multi_package_listing_without_exec_markers_marks_unpreceded_packages_ambiguous() {
+        let first_unmatched = test_evidence(
+            &[
+                "ok  \texample.org/pkg1\t0.002s",
+                "TestFoo",
+                "ok  \texample.org/pkg2\t0.003s",
+            ],
+            false,
+        );
+        assert_eq!(first_unmatched.ran, None);
+        assert_eq!(first_unmatched.count, None);
+        assert!(first_unmatched.ambiguous);
+        assert_eq!(first_unmatched.empty_go_packages, 1);
+
+        let second_unmatched = test_evidence(
+            &[
+                "TestFoo",
+                "ok  \texample.org/pkg1\t0.002s",
+                "ok  \texample.org/pkg2\t0.003s",
+            ],
+            false,
+        );
+        assert_eq!(second_unmatched.ran, None);
+        assert_eq!(second_unmatched.count, None);
+        assert!(second_unmatched.ambiguous);
+        assert_eq!(second_unmatched.empty_go_packages, 1);
+
+        let all_listed = test_evidence(
+            &[
+                "TestA",
+                "ok  \texample.org/pkg1\t0.002s",
+                "TestB",
+                "ok  \texample.org/pkg2\t0.003s",
+            ],
+            false,
+        );
+        assert_eq!(all_listed.ran, Some(false));
+        assert_eq!(all_listed.count, Some(0));
+        assert!(!all_listed.ambiguous);
+        assert_eq!(all_listed.empty_go_packages, 2);
+
+        let listed_then_ran = test_evidence(
+            &[
+                "TestFoo",
+                "ok  \texample.org/pkg1\t0.002s",
+                "=== RUN   TestBar",
+                "--- PASS: TestBar (0.01s)",
+                "ok  \texample.org/pkg2\t0.003s",
+            ],
+            false,
+        );
+        assert_eq!(listed_then_ran.ran, Some(true));
+        assert_eq!(listed_then_ran.count, Some(1));
+        assert!(!listed_then_ran.ambiguous);
+        assert_eq!(listed_then_ran.empty_go_packages, 1);
+    }
+
+    #[test]
+    fn all_skipped_node_spec_suite_ignores_plain_checkmark_stdout_and_discounts_only_timed_suites()
+    {
+        let skipped_with_helper = test_evidence(
+            &[
+                "✔ helper ready",
+                "▶ suite",
+                "﹣ broken (0.2ms) # SKIP",
+                "✔ suite (1ms)",
+                "ℹ tests 1",
+                "ℹ suites 1",
+                "ℹ pass 0",
+                "ℹ fail 0",
+                "ℹ cancelled 0",
+                "ℹ skipped 1",
+                "ℹ todo 0",
+            ],
+            false,
+        );
+        assert_eq!(skipped_with_helper.ran, Some(false));
+        assert_eq!(skipped_with_helper.count, Some(0));
+
+        let extra_timed_case = test_evidence(
+            &[
+                "✔ helper ready",
+                "✔ real_case (0.4ms)",
+                "﹣ broken (0.2ms) # SKIP",
+                "✔ suite (1ms)",
+                "ℹ tests 1",
+                "ℹ suites 1",
+                "ℹ pass 0",
+                "ℹ fail 0",
+                "ℹ skipped 1",
+                "ℹ todo 0",
+            ],
+            false,
+        );
+        assert_eq!(extra_timed_case.ran, Some(true));
+
+        let vitest_item_with_empty_node =
+            test_evidence(&["✓ src/math.test.ts (2 tests) 10ms", "# tests 0"], false);
+        assert_eq!(vitest_item_with_empty_node.ran, Some(true));
     }
 }

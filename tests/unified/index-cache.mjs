@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
+import { once } from 'node:events'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { buildIsolatedEnv } from '../sandbox-env.mjs'
+import { spawnExclusiveFileLockWindows } from '../s11-plugin-sync.mjs'
 import { NativeStdioMcpClient } from '../shell-blackbox/client.mjs'
 import { call, executable, options, text, until } from './support.mjs'
 
@@ -14,17 +16,19 @@ const pattern = 'probe_0_17()'
 const updated = 'fresh_0_17()'
 const modified = 1600000000
 
-function fixture(t) {
+function fixture(t, { viaJunction = false } = {}) {
   // Keep the repo outside TEMP so the resident index and its watcher are active.
   const sandbox = mkdtempSync(join(process.env.LOCALAPPDATA, 'agyrs-index-contract-'))
-  const cwd = join(sandbox, 'repo')
+  const repo = join(sandbox, 'repo')
+  const cwd = viaJunction ? join(sandbox, 'alias') : repo
   const clients = new Set()
   t.after(async () => {
     try { await Promise.all([...clients].map(client => client.close())) } finally {
       rmSync(sandbox, { recursive: true, force: true, maxRetries: 8 })
     }
   })
-  mkdirSync(join(cwd, '.git'), { recursive: true })
+  mkdirSync(join(repo, '.git'), { recursive: true })
+  if (viaJunction) symlinkSync(repo, cwd, 'junction')
   for (let i = 0; i < files; i++) {
     writeFileSync(join(cwd, 'module_' + i + '.rs'), 'pub fn probe_' + i + '_17() {}\n')
   }
@@ -162,6 +166,39 @@ test('watchers and a restarted scoped reader reject stale content after a same-s
   assert.ok(refreshed.includes(updated), refreshed)
   assert.ok(readOperations([restarted])[0] - start < files, 'unchanged files must still reuse the snapshot')
   assert.doesNotMatch(await search(restarted), /module_0\.rs/)
+})
+
+test('a workspace opened through a junction recovers a locked subtree rule without a write', options, async t => {
+  const { sandbox, cwd, open } = fixture(t, { viaJunction: true })
+  mkdirSync(join(cwd, 'pkg', 'src'), { recursive: true })
+  const rule = join(cwd, 'pkg', '.gitignore')
+  writeFileSync(rule, 'hidden.rs\n')
+  for (const name of ['hidden.rs', 'visible.rs']) {
+    writeFileSync(join(cwd, 'pkg', 'src', name), 'fn scoped_marker() {}\n')
+  }
+  const client = await open('reader', '0')
+  async function check(locked) {
+    for (const [type, pattern] of [['glob', '*.rs'], ['text', 'scoped_marker']]) {
+      const response = await call(client, 'batch_search', {
+        cwd, queries: [{ type, pattern, path: 'pkg/src' }],
+      })
+      const output = text(response)
+      assert.ok(!response.isError, output)
+      assert.equal(output.includes('[incomplete scan:'), locked, output)
+      assert.doesNotMatch(output, /hidden\.rs/)
+      assert.equal(output.includes('visible.rs'), !locked, output)
+    }
+  }
+  const holder = await spawnExclusiveFileLockWindows(rule, buildIsolatedEnv(join(sandbox, 'lock')))
+  const exit = once(holder, 'exit')
+  try {
+    assert.throws(() => readFileSync(rule), { code: 'EBUSY' })
+    await check(true)
+  } finally {
+    holder.stdin.end()
+    await exit
+  }
+  await check(false)
 })
 
 test('a warm watched search rechecks ancestor ignore rule changes', options, async t => {

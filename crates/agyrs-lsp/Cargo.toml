@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 agyrs-core.workspace = true
 agyrs-win32.workspace = true
+notify.workspace = true
 parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true

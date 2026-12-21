@@ -383,6 +383,17 @@ pub trait AstAnalyzer: Send + Sync {
         Err("symbol scope is unavailable with this AST provider".into())
     }
 
+    /// Resolves the lines to remove, including any compiler directives owned by the symbol.
+    fn resolve_symbol_delete_range(
+        &self,
+        name: &str,
+        symbols: &[OutlineSymbol],
+        path: &Path,
+        source: &str,
+    ) -> Result<(usize, usize), String> {
+        self.resolve_symbol_range(name, symbols, path, source)
+    }
+
     /// Recognizes JS/TS test registration or checks that run at module scope.
     fn has_js_test_entrypoint(&self, path: &Path, source: &str) -> bool {
         self.extract_symbols_from_str(path, source)

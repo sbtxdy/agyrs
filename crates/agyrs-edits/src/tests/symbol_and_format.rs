@@ -115,6 +115,105 @@ async fn replace_symbol_and_insert_symbol_before_after_preserve_eol_and_reject_c
     }
 }
 
+async fn delete_symbol_and_check(file: &str, initial: &str, expected: &str) {
+    let dir = TestDir::new("delete-symbol-comments");
+    let path = dir.path().join(file);
+    fs::write(&path, initial).unwrap();
+    let result = run_apply_edits_with_provider(
+        json!({"syntax_check":"strict", "edits":[{"path":file, "delete_symbol":"gone"}]}),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::new(TreeSitterAstAnalyzer)),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+}
+
+#[tokio::test]
+async fn delete_symbol_removes_ts_directive_before_it_can_mask_next_error() {
+    delete_symbol_and_check(
+        "example.ts",
+        concat!(
+            "\u{feff}// @ts-check\r\n// keep\r\n",
+            "// @ts-expect-error: incompatible type\r\n",
+            "export const gone: number = 'one';\r\n",
+            "export const kept: number = 'two';\r\n"
+        ),
+        "\u{feff}// @ts-check\r\n// keep\r\nexport const kept: number = 'two';\r\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn delete_symbol_removes_rust_outer_docs_but_keeps_module_docs_and_comments() {
+    delete_symbol_and_check(
+        "lib.rs",
+        "//! module\n//// keep\n/// one\n/// two\n#[inline]\npub fn gone() {}\n",
+        "//! module\n//// keep\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn delete_symbol_distinguishes_directives_and_block_docs_from_ordinary_comments() {
+    delete_symbol_and_check(
+        "lib.rs",
+        "/*! module */\n/* keep */\n/** outer\n * docs */\nfn gone() {}",
+        "/*! module */\n/* keep */",
+    )
+    .await;
+    delete_symbol_and_check(
+        "example.tsx",
+        "// mentions @ts-ignore\n/* @ts-ignore */\n\nexport const gone = 0;\n",
+        "// mentions @ts-ignore\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn delete_symbol_refuses_a_directive_sharing_a_line_with_another_declaration() {
+    let dir = TestDir::new("delete-shared-directive");
+    let path = dir.path().join("example.ts");
+    let initial = "const kept = 1; // @ts-ignore\nexport const gone: number = 'bad';\n";
+    fs::write(&path, initial).unwrap();
+    let result = run_apply_edits_with_provider(
+        json!({"edits":[{"path":"example.ts","delete_symbol":"gone"}]}),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::new(TreeSitterAstAnalyzer)),
+    )
+    .await;
+    assert!(
+        result.is_error && result.text.contains("boundary"),
+        "{}",
+        result.text
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), initial);
+}
+
+#[tokio::test]
+async fn whitespace_symbol_replacement_removes_the_directive_but_keeps_requested_spacing() {
+    let dir = TestDir::new("blank-symbol-replacement");
+    let path = dir.path().join("sample.ts");
+    let initial = "// @ts-ignore\nexport const gone = 1;\nexport const kept = 2;\n";
+    fs::write(&path, initial).unwrap();
+    let result = run_apply_edits_with_provider(
+        json!({"edits":[{"path":"sample.ts", "symbol_edits":[
+            {"replace_symbol":"gone", "replacement":" \n"}
+        ]}]}),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::new(TreeSitterAstAnalyzer)),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        " \nexport const kept = 2;\n"
+    );
+}
+
 #[tokio::test]
 async fn mixed_symbol_and_text_edits_share_one_revision_and_preserve_bom_and_eol() {
     let dir = TestDir::new("mixed-symbols");

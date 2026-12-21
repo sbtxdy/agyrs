@@ -53,19 +53,16 @@ pub(crate) async fn notify_external_mutation(
     runtime_dir_override: Option<&Path>,
 ) {
     let base = canonicalize_best_effort(cwd);
+    // Local routing groups writes by their deepest grant. Peer discovery filters
+    // each group against all explicit roots, including intermediate grants.
+    let mut declared = mutation.affected_roots.clone();
+    declared.push(base.clone());
     for (root, paths) in collect_mutated_path_groups(mutation, &base) {
-        // A nested write grant does not replace the caller's explicit workspace.
-        // Keep both exact peer roots without inferring any other ancestors.
-        let declared = if rel_posix_under(&base, &root).is_some_and(|rel| !rel.is_empty()) {
-            std::slice::from_ref(&base)
-        } else {
-            &[]
-        };
         notify_with_ack(
             &root,
             &paths,
             runtime_dir_override,
-            InvalidationScope::Both(declared),
+            InvalidationScope::Both(&declared),
             Duration::from_millis(250),
         )
         .await;

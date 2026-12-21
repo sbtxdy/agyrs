@@ -150,17 +150,25 @@ fn affected_roots<'a>(
     writable_roots: &[(PathBuf, PathBuf)],
     default_root: &Path,
 ) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
+    use agyrs_core::paths::rel_posix_under;
+
+    // Checkpoints have one owner, but each containing workspace can have its own LSP.
+    let mut roots = std::collections::BTreeSet::new();
     for path in paths {
-        let root = writable_roots
-            .iter()
-            .filter(|(norm, canon)| path.starts_with(norm) || path.starts_with(canon))
-            .max_by_key(|(norm, canon)| norm.components().count().max(canon.components().count()))
-            .map(|(_, canon)| canon.clone())
-            .unwrap_or_else(|| default_root.to_path_buf());
-        roots.push(root);
+        let contains =
+            |root: &Path| path.starts_with(root) || rel_posix_under(root, path).is_some();
+        let mut matched = false;
+        for (norm, canon) in writable_roots {
+            if contains(norm) || (norm != canon && contains(canon)) {
+                roots.insert(canon.as_path());
+                matched = true;
+            }
+        }
+        if !matched {
+            roots.insert(default_root);
+        }
     }
-    dedup_paths(roots)
+    roots.into_iter().map(Path::to_owned).collect()
 }
 
 #[cfg(test)]
@@ -202,6 +210,34 @@ mod mutation_set_tests {
         assert_eq!(set.applied_edit_indices, vec![1, 2, 4]);
         assert_eq!(set.affected_roots, vec![root, extra]);
         assert!(set.possible_dirty_paths.is_empty());
+    }
+
+    #[test]
+    fn nested_writable_roots_are_all_invalidated_for_writes_and_rollbacks() {
+        let base = PathBuf::from("C:/repo");
+        let middle = base.join("pkg");
+        let nested = middle.join("src");
+        let file = nested.join("a.ts");
+        let roots = [base.clone(), middle, nested, base.join("other")];
+        let writable = roots.clone().map(|root| (root.clone(), root));
+        let plan = PlannedWrite::new_write(file.clone(), "pkg/src/a.ts".into(), false);
+        let write = MutationSet::from_plans(
+            &[plan],
+            &writable,
+            &base,
+            EditEffects::Applied,
+            RollbackState::NotRun,
+        );
+        let rollback = MutationSet::for_paths(
+            [file],
+            &writable,
+            &base,
+            EditEffects::Applied,
+            RollbackState::Completed,
+        );
+        for mutation in [write, rollback] {
+            assert_eq!(mutation.affected_roots, roots[..3]);
+        }
     }
 
     #[test]

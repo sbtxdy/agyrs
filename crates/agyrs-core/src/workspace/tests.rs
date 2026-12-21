@@ -49,7 +49,7 @@ fn catalog_respects_nested_ignores_negation_and_directory_stamps() {
         fs::write(root.join(file), body).unwrap();
     }
     let overrides = Arc::new(crate::ignore_rules::RootIgnore::directory_overrides(&root));
-    let catalog = catalog::walk_workspace_catalog(&root, true, overrides, 4);
+    let catalog = catalog::walk_workspace_catalog(&root, true, overrides, 4, None);
     let files: std::collections::BTreeSet<_> =
         catalog.files.iter().map(|f| f.rel_posix.as_str()).collect();
     assert_eq!(
@@ -79,7 +79,7 @@ fn truncated_catalog_keeps_directory_stamps_but_cannot_serve_fast_paths() {
         fs::write(dir.join("item.rs"), "").unwrap();
     }
     let overrides = Arc::new(crate::ignore_rules::RootIgnore::directory_overrides(&root));
-    let catalog = catalog::walk_workspace_catalog(&root, false, overrides, 1);
+    let catalog = catalog::walk_workspace_catalog(&root, false, overrides, 1, None);
     assert!(catalog.truncated);
     assert_eq!(catalog.files.len(), 1);
     assert!(!catalog.dirs.is_empty());
@@ -111,6 +111,45 @@ fn snapshot_read_requires_a_complete_regular_file_within_root_and_budget() {
     assert!(read_snapshot_file(&root, &file, bytes.len() - 1).is_none());
     assert!(read_snapshot_file(&root, &sub, 1024).is_none());
     assert!(read_snapshot_file(&root.join("other"), &file, 1024).is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn read_stamped_text_checked_propagates_io_errors_and_skips_non_text() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let root = make_local_test_dir("stamped-text-checked");
+    let ok = root.join("ok.json");
+    let big = root.join("big.txt");
+    let bin = root.join("bin.dat");
+    let locked = root.join("locked.json");
+    fs::write(&ok, "{\"ok\":true}").unwrap();
+    fs::write(&big, "0123456789").unwrap();
+    fs::write(&bin, [0u8, 1, 2, 3]).unwrap();
+    fs::write(&locked, "{}").unwrap();
+
+    let (text, fp, _stamp) = read_stamped_text_checked(&ok, 1024).unwrap().unwrap();
+    assert_eq!(text, "{\"ok\":true}");
+    assert_eq!(fp.len, 11);
+
+    assert!(matches!(
+        read_stamped_text_checked(&root.join("missing.json"), 1024),
+        Err(crate::encoding::TextEncodingError::Io { .. })
+    ));
+    let lock = fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&locked)
+        .unwrap();
+    assert!(matches!(
+        read_stamped_text_checked(&locked, 1024),
+        Err(crate::encoding::TextEncodingError::Io { .. })
+    ));
+    drop(lock);
+
+    assert!(read_stamped_text_checked(&big, 4).unwrap().is_none());
+    assert!(read_stamped_text_checked(&bin, 1024).unwrap().is_none());
+    assert!(read_stamped_text_checked(&root, 1024).unwrap().is_none());
     fs::remove_dir_all(root).unwrap();
 }
 

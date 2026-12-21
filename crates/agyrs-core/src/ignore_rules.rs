@@ -149,6 +149,7 @@ pub fn build_repo_walk_builder(root: &Path, max_depth: usize, in_git_repo: bool)
         max_depth,
         in_git_repo,
         RootIgnore::directory_overrides(root).into(),
+        |_| {},
     )
 }
 
@@ -157,6 +158,7 @@ pub(crate) fn repo_walk_with_overrides(
     max_depth: usize,
     in_git_repo: bool,
     overrides: std::sync::Arc<RootIgnore>,
+    before_descend: impl Fn(&Path) + Send + Sync + 'static,
 ) -> WalkBuilder {
     let mut builder = WalkBuilder::new(root);
     builder
@@ -177,9 +179,10 @@ pub(crate) fn repo_walk_with_overrides(
         }
         if entry.file_type().is_some_and(|ft| ft.is_dir()) {
             let name = entry.file_name().to_string_lossy();
-            if default_ignored_dir(&name) {
-                return overrides.allows_default_dir(entry.path());
+            if default_ignored_dir(&name) && !overrides.allows_default_dir(entry.path()) {
+                return false;
             }
+            before_descend(entry.path());
         }
         true
     });

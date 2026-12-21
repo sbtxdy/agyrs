@@ -62,6 +62,45 @@ fn forward_log_uses_aligned_source_bytes_for_a_rendered_utf16_suffix() {
 }
 
 #[test]
+fn preview_and_forward_log_render_an_overwritten_line_only_once() {
+    let prefix = "start\rready\n";
+    let suffix = "\nmore output after the progress indicator\n";
+    for (line, visible) in [
+        ("stale progress\r完成🚀", "完成🚀"),
+        ("stale progress\x1b[1Gdone\x1b[K", "done"),
+        ("working\x08\x08ok", "workiok"),
+        ("ordinary text\r", "ordinary text\r"),
+    ] {
+        let raw = format!("{prefix}{line}{suffix}");
+        for encoding in [StreamEncoding::Auto, StreamEncoding::Utf16Le] {
+            let bytes: Vec<_> = if encoding.is_utf16() {
+                raw.encode_utf16().flat_map(u16::to_le_bytes).collect()
+            } else {
+                raw.as_bytes().to_vec()
+            };
+            let ch = OutputChannel::new(encoding, true);
+            ch.push(&bytes);
+            ch.finish();
+            let start = prefix.len() * encoding.unit_bytes();
+            let end = bytes.len() - suffix.len() * encoding.unit_bytes();
+            for budget in start + 1..=end {
+                let preview = preview_head_and_tail(&ch, budget, false, true);
+                let next = read_rendered_log_window(&ch, preview.head_next_offset, 1024, None, 0);
+                assert_eq!(
+                    preview.head + &next.text,
+                    format!("ready\n{visible}{suffix}"),
+                    "{line:?} at byte {budget} in {encoding:?}"
+                );
+                assert_eq!(next.next_offset, bytes.len() as u64);
+            }
+            let preview = preview_head_and_tail(&ch, 16, false, false);
+            let next = read_window(&ch, Some(preview.head_next_offset), 1024, false, false);
+            assert_eq!(preview.head + &next.text, raw);
+        }
+    }
+}
+
+#[test]
 fn forward_log_never_seeks_past_the_line_limit_for_a_later_overwrite() {
     use crate::output::line_scan::MAX_RAW_LINE_BYTES;
 
@@ -73,6 +112,9 @@ fn forward_log_never_seeks_past_the_line_limit_for_a_later_overwrite() {
     ch.push(&vec![b'x'; MAX_RAW_LINE_BYTES]);
     ch.push(b"\rhidden\n");
     ch.finish();
+    let preview = preview_head_and_tail(&ch, 9, false, true);
+    assert_eq!(preview.head, "start\nxxx");
+    assert_eq!(preview.head_next_offset, 9);
     let page = read_rendered_log_window(&ch, 6, 3, None, 0);
     assert_eq!(page.text, "xxx");
     assert_eq!(page.next_offset, 9);

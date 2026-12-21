@@ -236,8 +236,7 @@ impl LspClient {
         let wait = PublishedDiagWait {
             uri,
             version,
-            before_seq,
-            recent_ws_change_seq: None,
+            before_seq: before_seq.max(self.workspace_change.lock().diagnostics_floor),
             deadline,
             timeout,
         };

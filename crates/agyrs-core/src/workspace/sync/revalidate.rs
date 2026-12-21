@@ -2,12 +2,14 @@
 
 use super::super::RepoState;
 use super::super::catalog::{WalkedCatalogFile, decode_indexed_file, directory_mtime};
+use super::super::repo_watch::path_is_under_dir;
 use super::{FileChangeStamp, FileFingerprint, IndexedDecodeKind, IndexedFile, RepoHandle};
 use crate::git::resolve_git_dirs_from_entry;
 use crate::ignore_rules::STANDARD_IGNORE_FILENAMES;
 use crate::paths::find_git_root;
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::fs::File;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -32,27 +34,151 @@ fn directories_unchanged(dirs: &[(PathBuf, i128)]) -> bool {
         .all(|(path, time)| directory_mtime(path) == Some(*time))
 }
 
-fn record_rule(files: &mut Vec<(PathBuf, FileChangeStamp)>, path: PathBuf) -> Option<()> {
+fn open_rule(path: &Path) -> std::io::Result<Option<File>> {
     use std::os::windows::fs::OpenOptionsExt;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
     // An attribute-only probe can succeed while an exclusive handle keeps the
     // walker from reading the rules. Releasing that handle leaves no new stamp.
-    let file = match std::fs::File::options()
+    match File::options()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-        .open(&path)
+        .open(path)
     {
-        Err(err) if err.kind() == ErrorKind::NotFound => return Some(()),
-        Ok(file) if file.metadata().ok()?.is_file() => file,
-        _ => return None,
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+/// Local edits normally produce events. Recheck only sharing failures and
+/// linked worktree rules outside the watched tree, including absent files.
+#[derive(PartialEq)]
+pub(in crate::workspace) enum RuleProbe {
+    Blocked { path: PathBuf, dir: PathBuf },
+    Linked(PathBuf, Option<FileChangeStamp>),
+    Unverifiable,
+}
+
+impl RuleProbe {
+    pub(in crate::workspace) fn blocked(&self) -> bool {
+        matches!(self, Self::Blocked { .. })
+    }
+
+    fn unchanged(&self) -> bool {
+        match self {
+            Self::Unverifiable => false,
+            Self::Blocked { path, .. } => open_rule(path).is_err(),
+            Self::Linked(path, stamp) => {
+                *stamp != Some(FileChangeStamp::default())
+                    && open_rule(path)
+                        .is_ok_and(|file| file.as_ref().map(FileChangeStamp::capture) == *stamp)
+            }
+        }
+    }
+}
+
+/// The ignore walker silently skips sharing violations. Keep shared read
+/// handles until it has built this directory's matcher to close the gap
+/// between probing and reading a rule.
+pub(in crate::workspace) fn hold_local_rules(
+    dir: &Path,
+    in_git: bool,
+    held: &mut Vec<File>,
+    probes: &mut Vec<RuleProbe>,
+) {
+    let mut hold = |path: PathBuf, linked: bool| match open_rule(&path) {
+        Err(_) if path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) => {}
+        Err(_) => probes.push(RuleProbe::Blocked {
+            path,
+            dir: dir.to_owned(),
+        }),
+        Ok(file) => {
+            // An open-reparse-point handle certifies only the link itself.
+            // Do not follow it here or cache the walker's answer across calls.
+            if file
+                .as_ref()
+                .is_some_and(|f| !f.metadata().is_ok_and(|m| m.is_file()))
+            {
+                probes.push(RuleProbe::Unverifiable);
+                return;
+            }
+            if linked {
+                probes.push(RuleProbe::Linked(
+                    path,
+                    file.as_ref().map(FileChangeStamp::capture),
+                ));
+            }
+            held.extend(file);
+        }
     };
+    for name in STANDARD_IGNORE_FILENAMES {
+        hold(dir.join(name), false);
+    }
+    if !in_git {
+        return;
+    }
+    let git = dir.join(".git");
+    match git.symlink_metadata() {
+        Ok(meta) if meta.is_file() => {
+            hold(git.clone(), false);
+            if let Some(dirs) = resolve_git_dirs_from_entry(&git) {
+                hold(dirs.git_dir.join("commondir"), true);
+                hold(dirs.common_dir.join("info/exclude"), true);
+            }
+        }
+        Ok(meta) if meta.is_dir() => hold(git.join("info/exclude"), false),
+        Ok(_) => probes.push(RuleProbe::Unverifiable),
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(_) => probes.push(RuleProbe::Blocked {
+            path: git,
+            dir: dir.to_owned(),
+        }),
+    }
+}
+
+fn record_rule(files: &mut Vec<(PathBuf, FileChangeStamp)>, path: PathBuf) -> Option<()> {
+    let Some(file) = open_rule(&path).ok()? else {
+        return Some(());
+    };
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
     let stamp = FileChangeStamp::capture(&file);
     if stamp == FileChangeStamp::default() {
         return None;
     }
     files.push((path, stamp));
     Some(())
+}
+
+fn record_external_rule(
+    root: &Path,
+    files: &mut Vec<(PathBuf, FileChangeStamp)>,
+    probes: &mut Vec<RuleProbe>,
+    path: PathBuf,
+) -> bool {
+    match open_rule(&path) {
+        Ok(None) => true,
+        Ok(Some(file)) => {
+            if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+                return false;
+            }
+            let stamp = FileChangeStamp::capture(&file);
+            if stamp == FileChangeStamp::default() {
+                return false;
+            }
+            files.push((path, stamp));
+            true
+        }
+        Err(_) if path.symlink_metadata().is_ok_and(|meta| meta.is_dir()) => true,
+        Err(_) => {
+            probes.push(RuleProbe::Blocked {
+                path,
+                dir: root.to_owned(),
+            });
+            false
+        }
+    }
 }
 
 /// The watcher covers the repository subtree only. Probe every candidate name
@@ -64,25 +190,68 @@ pub(in crate::workspace) struct ExternalRules {
 }
 
 impl ExternalRules {
-    pub(in crate::workspace) fn capture(root: &Path, git_root: Option<PathBuf>) -> Option<Self> {
+    pub(in crate::workspace) fn recheck(repo: &RepoHandle) -> Option<Self> {
+        let probes = {
+            let state = repo.state.read();
+            state.external_rules.as_ref()?;
+            Arc::clone(&state.rule_probes)
+        };
+        if !probes.iter().all(RuleProbe::unchanged) {
+            return None;
+        }
+        Self::capture(repo.root(), find_git_root(repo.root())).0
+    }
+
+    pub(in crate::workspace) fn capture(
+        root: &Path,
+        git_root: Option<PathBuf>,
+    ) -> (Option<Self>, Vec<RuleProbe>) {
         let mut files = Vec::new();
+        let mut probes = Vec::new();
+        let mut verifiable = true;
         if let Some(git) = git_root.as_deref() {
             for dir in root.ancestors().skip(1) {
                 // Only Git's own rules stop at the repository boundary.
                 for name in STANDARD_IGNORE_FILENAMES {
                     if *name != ".gitignore" || dir.starts_with(git) {
-                        record_rule(&mut files, dir.join(name))?;
+                        verifiable &=
+                            record_external_rule(root, &mut files, &mut probes, dir.join(name));
                     }
                 }
             }
             // A pinned subtree or linked worktree can use an external exclude file.
             let entry = git.join(".git");
             if git != root || !entry.is_dir() {
-                let git_dirs = resolve_git_dirs_from_entry(&entry)?;
-                record_rule(&mut files, git_dirs.common_dir.join("info/exclude"))?;
+                if let Some(git_dirs) = resolve_git_dirs_from_entry(&entry) {
+                    if git_dirs.git_dir != entry {
+                        verifiable &= record_external_rule(
+                            root,
+                            &mut files,
+                            &mut probes,
+                            git_dirs.git_dir.join("commondir"),
+                        );
+                    }
+                    verifiable &= record_external_rule(
+                        root,
+                        &mut files,
+                        &mut probes,
+                        git_dirs.common_dir.join("info/exclude"),
+                    );
+                } else {
+                    if open_rule(&entry).is_err()
+                        && !entry.symlink_metadata().is_ok_and(|meta| meta.is_dir())
+                    {
+                        probes.push(RuleProbe::Blocked {
+                            path: entry,
+                            dir: root.to_owned(),
+                        });
+                    }
+                    verifiable = false;
+                }
             }
         }
-        Some(Self { git_root, files })
+        let rules = verifiable.then_some(Self { git_root, files });
+        (rules, probes)
     }
 }
 
@@ -131,6 +300,21 @@ fn ignore_versions(
         })
         .collect();
     Some(versions?.into_iter().flatten().collect())
+}
+
+impl RepoState {
+    /// A cold walk silently ignores locked ignore files. Preserve the
+    /// catalog's coverage warning for scopes that intersect such a subtree.
+    pub fn has_blocked_rules_in_scope(&self, sub_prefix: &str) -> bool {
+        if self.skipped_errors == 0 {
+            return false;
+        }
+        let scope = self.root.join(sub_prefix);
+        self.rule_probes.iter().any(|probe| {
+            matches!(probe, RuleProbe::Blocked { dir, .. }
+                if path_is_under_dir(dir, &scope) || path_is_under_dir(&scope, dir))
+        })
+    }
 }
 
 impl RepoHandle {

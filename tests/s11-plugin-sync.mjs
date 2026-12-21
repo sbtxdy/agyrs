@@ -122,7 +122,7 @@ function readJsonNoBom(filePath) {
   return { raw, parsed: JSON.parse(raw) };
 }
 
-function spawnExclusiveFileLockWindows(filePath, env) {
+export function spawnExclusiveFileLockWindows(filePath, env) {
   assert.ok(env, "spawnExclusiveFileLockWindows must receive an explicit sandboxed env");
   const shell = findWindowsShell();
   const cmd = [

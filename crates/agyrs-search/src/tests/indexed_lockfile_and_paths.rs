@@ -131,6 +131,90 @@ async fn text_and_regex_word_boundaries_match_in_resident_and_disk_search() {
 }
 
 #[tokio::test]
+async fn resident_scoped_search_preserves_locked_ignore_blind_spots() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // The resident watcher is intentionally disabled under TEMP.
+    let root = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("agyrs-search-locked-rules-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let ws = TempWorkspace {
+        root: agyrs_core::paths::canonicalize_best_effort(&root),
+    };
+    std::fs::create_dir(ws.root.join(".git")).unwrap();
+    let alias_parent = TempWorkspace::new("locked-rule-alias");
+    let alias = alias_parent.root.join("workspace");
+    assert!(
+        std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&alias)
+            .arg(&ws.root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    ws.write_file("pkg/src/hidden.rs", "fn find_marker() {}");
+    ws.write_file("pkg/src/visible.rs", "fn find_marker() {}");
+    ws.write_file("other/free.rs", "fn find_marker() {}");
+    let rules = ws.write_file("pkg/.gitignore", "hidden.rs\n");
+    let lock = std::fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(rules)
+        .unwrap();
+    let payload = json!({ "queries": [
+        {"type":"glob", "path":"pkg/src", "pattern":"*.rs"},
+        {"type":"text", "path":"pkg/src", "pattern":"find_marker"},
+        {"type":"text", "path":"other", "pattern":"find_marker"},
+        {"type":"glob", "path":"pkg/src", "include_ignored":true, "pattern":"*.rs"},
+        {"type":"text", "path":"pkg/src/hidden.rs", "pattern":"find_marker"}
+    ] });
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let run = |alias_query: bool| {
+        run_batch_search(
+            if alias_query {
+                json!({"queries": [payload["queries"][0]]})
+            } else {
+                payload.clone()
+            },
+            if alias_query { &alias } else { &ws.root },
+            ToolRuntimeConfig::default().with_workspace_engine(Some(engine)),
+            Arc::new(NoopAstAnalyzer),
+        )
+    };
+    let locked_alias = run(true).await;
+    let locked = run(false).await;
+    assert!(!locked.is_error, "{}", locked.text);
+    let repo = engine
+        .get_tracked_repo(&ws.root)
+        .unwrap_or_else(|| panic!("{}: {}", ws.root.display(), locked.text));
+    assert!(repo.read_state().watcher_active);
+    drop(lock);
+    let recovered_alias = run(true).await;
+    let recovered = run(false).await;
+    repo.stop_watcher();
+    for (blocked, output, via_alias) in [
+        (true, locked, locked_alias),
+        (false, recovered, recovered_alias),
+    ] {
+        assert!(!output.is_error, "{}", output.text);
+        let sections = split_sections(&output.text, 5);
+        assert!(!via_alias.is_error, "{}", via_alias.text);
+        for section in [sections[0], sections[1], &via_alias.text] {
+            assert_eq!(section.contains("[incomplete scan:"), blocked, "{section}");
+            assert!(!section.contains("hidden.rs"), "{section}");
+            assert_eq!(section.contains("visible.rs"), !blocked, "{section}");
+        }
+        assert!(sections[2].contains("free.rs") && !sections[2].contains("[partial]"));
+        for section in &sections[3..] {
+            assert!(section.contains("hidden.rs"), "{section}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn indexed_hidden_default_ignored_and_gitignored_subdirs_fallback_cleanly() {
     let ws = TempWorkspace::new("indexed-subdir-fallback");
     std::fs::create_dir_all(ws.root.join(".git")).expect("create .git marker");
@@ -1816,4 +1900,236 @@ async fn windows_hot_index_aligns_mismatched_sub_prefix_casing_and_keeps_search_
         gen_after_first,
         "repeat mismatched-case queries must reuse hot index without content reload"
     );
+}
+
+#[tokio::test]
+async fn external_junction_subdir_uses_index_while_in_repo_junction_falls_back_to_disk() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    struct WatcherGuard(Arc<agyrs_core::workspace::RepoHandle>);
+    impl Drop for WatcherGuard {
+        fn drop(&mut self) {
+            self.0.stop_watcher();
+        }
+    }
+
+    // The resident watcher is intentionally disabled under TEMP.
+    let root = std::env::current_exe()
+        .unwrap()
+        .with_file_name(format!("agyrs-search-alias-subdir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir(&root).unwrap();
+    let ws = TempWorkspace {
+        root: agyrs_core::paths::canonicalize_best_effort(&root),
+    };
+    std::fs::create_dir(ws.root.join(".git")).unwrap();
+
+    // External junction: alias -> ws.root
+    let alias_parent = TempWorkspace::new("alias-subdir-parent");
+    let alias = alias_parent.root.join("workspace");
+    assert!(
+        std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&alias)
+            .arg(&ws.root)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    ws.write_file(".ignore", "/in_repo_link/skip.rs\n");
+    ws.write_file("other/.ignore", "keep.rs\n");
+    ws.write_file("pkg/src/hidden.rs", "fn alias_subdir_marker() {}\n");
+    ws.write_file("pkg/src/visible.rs", "fn alias_subdir_marker() {}\n");
+    ws.write_file("other/target_dir/skip.rs", "fn link_marker_hidden() {}\n");
+    ws.write_file("other/target_dir/keep.rs", "fn link_marker_visible() {}\n");
+    let rules = ws.write_file("pkg/.gitignore", "hidden.rs\n");
+
+    // In-repo junction: ws.root/in_repo_link -> ws.root/other/target_dir
+    let in_repo_link = ws.root.join("in_repo_link");
+    assert!(
+        std::process::Command::new("cmd.exe")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&in_repo_link)
+            .arg(ws.root.join("other").join("target_dir"))
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let alias_pkg = alias.join("pkg");
+    let alias_in_repo_link = alias.join("in_repo_link");
+    let flipped_root = {
+        let s = ws.root.to_string_lossy();
+        let mut chars = s.chars();
+        if let Some(first) = chars.next() {
+            let toggled = if first.is_ascii_uppercase() {
+                first.to_ascii_lowercase()
+            } else {
+                first.to_ascii_uppercase()
+            };
+            std::path::PathBuf::from(format!("{toggled}{}", chars.as_str()))
+        } else {
+            ws.root.clone()
+        }
+    };
+    assert_eq!(
+        crate::scan::indexed_glob::eligible_repo_sub_prefix(
+            &flipped_root,
+            &alias_pkg.join("src"),
+            &alias_pkg,
+        )
+        .as_deref(),
+        Some("pkg/src")
+    );
+    assert_eq!(
+        crate::scan::indexed_glob::eligible_repo_sub_prefix(&flipped_root, &alias_pkg, &alias_pkg)
+            .as_deref(),
+        Some("pkg")
+    );
+    assert_eq!(
+        crate::scan::indexed_glob::eligible_repo_sub_prefix(
+            &flipped_root,
+            &alias.join("pkg"),
+            &alias,
+        )
+        .as_deref(),
+        Some("pkg")
+    );
+    assert!(
+        crate::scan::indexed_glob::eligible_repo_sub_prefix(
+            &ws.root,
+            &alias_in_repo_link,
+            &alias_in_repo_link,
+        )
+        .is_none(),
+        "external alias followed by an in-repo junction must reject indexed prefix"
+    );
+
+    let lock = std::fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(&rules)
+        .unwrap();
+
+    static ENGINE: OnceLock<WorkspaceEngine> = OnceLock::new();
+    let engine = ENGINE.get_or_init(WorkspaceEngine::new_default);
+    let cfg = ToolRuntimeConfig::default().with_workspace_engine(Some(engine));
+
+    let pkg_queries = json!({
+        "queries": [
+            { "type": "glob", "path": "src", "pattern": "*.rs" },
+            { "type": "text", "path": "src", "pattern": "alias_subdir_marker" }
+        ]
+    });
+    let locked_alias_pkg = run_batch_search(
+        pkg_queries.clone(),
+        &alias_pkg,
+        cfg,
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+
+    let repo = engine
+        .get_tracked_repo(&ws.root)
+        .unwrap_or_else(|| panic!("{}: {}", ws.root.display(), locked_alias_pkg.text));
+    let watcher_guard = WatcherGuard(Arc::clone(&repo));
+    assert!(repo.read_state().watcher_active);
+
+    let link_query = json!({
+        "queries": [
+            { "type": "text", "pattern": "link_marker_" }
+        ]
+    });
+    let cold_cfg = ToolRuntimeConfig::default();
+    let cold_in_repo_out = run_batch_search(
+        link_query.clone(),
+        &in_repo_link,
+        cold_cfg,
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+    let in_repo_out = run_batch_search(
+        link_query.clone(),
+        &in_repo_link,
+        cfg,
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+    let alias_in_repo_out = run_batch_search(
+        link_query,
+        &alias_in_repo_link,
+        cfg,
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+    {
+        let state = repo.read_state();
+        assert!(
+            !state.covers_search_content("other/target_dir", None),
+            "in-repo junction cwd must fall back to disk instead of indexing the target directory"
+        );
+        assert!(
+            state.has_symlinks_in_scope("in_repo_link"),
+            "in-repo junction must remain flagged in symlink scope"
+        );
+    }
+    assert!(
+        crate::scan::indexed_glob::eligible_repo_sub_prefix_fast(&repo, "in_repo_link").is_none(),
+        "in-repo junction scope must reject the indexed fast path"
+    );
+
+    drop(lock);
+    let recovered_alias_pkg = run_batch_search(
+        pkg_queries.clone(),
+        &alias_pkg,
+        cfg,
+        Arc::new(NoopAstAnalyzer),
+    )
+    .await;
+    let gen_after_unlock = {
+        let state = repo.read_state();
+        assert!(state.covers_search_content("pkg/src", None));
+        assert!(
+            state.files[state.path_to_idx["pkg/src/visible.rs"]]
+                .text
+                .is_some()
+        );
+        state.content_generation
+    };
+    let repeat_alias_pkg =
+        run_batch_search(pkg_queries, &alias_pkg, cfg, Arc::new(NoopAstAnalyzer)).await;
+    assert_eq!(repo.read_state().content_generation, gen_after_unlock);
+    drop(watcher_guard);
+
+    assert!(!locked_alias_pkg.is_error, "{}", locked_alias_pkg.text);
+    for section in split_sections(&locked_alias_pkg.text, 2) {
+        assert!(
+            section.contains("[incomplete scan:"),
+            "locked pkg/.gitignore via cwd=alias/pkg must preserve incomplete scan warning:\n{section}"
+        );
+        assert!(!section.contains("hidden.rs"), "{section}");
+        assert!(!section.contains("visible.rs"), "{section}");
+    }
+
+    for output in [&recovered_alias_pkg, &repeat_alias_pkg] {
+        assert!(!output.is_error, "{}", output.text);
+        for section in split_sections(&output.text, 2) {
+            assert!(!section.contains("[incomplete scan:"), "{section}");
+            assert!(!section.contains("hidden.rs"), "{section}");
+            assert!(section.contains("visible.rs"), "{section}");
+        }
+    }
+
+    assert!(!cold_in_repo_out.is_error, "{}", cold_in_repo_out.text);
+    for (label, out) in [
+        ("cwd=repo/in_repo_link", in_repo_out),
+        ("cwd=alias/in_repo_link", alias_in_repo_out),
+    ] {
+        assert!(!out.is_error, "{label}: {}", out.text);
+        assert_eq!(
+            out.text, cold_in_repo_out.text,
+            "{label} must match cold disk fallback exactly"
+        );
+    }
 }

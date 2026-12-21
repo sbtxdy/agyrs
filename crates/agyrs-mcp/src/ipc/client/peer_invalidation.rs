@@ -1,4 +1,4 @@
-//! Discovery and path filtering for invalidations between default hosts.
+//! Discovery and path filtering for invalidations between verified residents.
 
 use super::{DiscoveryPurpose, IpcCandidate, live_residents, matching_residents};
 use crate::ipc::{self, ENV_IPC_ENDPOINT, ENV_IPC_TOKEN, resolve_ipc_runtime_dir};
@@ -8,20 +8,25 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+// An explicit endpoint is a private route, never a request to search other sessions.
+pub(super) fn resident_invalidation_dir() -> Option<PathBuf> {
+    if std::env::var_os(ENV_IPC_ENDPOINT).is_some() || std::env::var_os(ENV_IPC_TOKEN).is_some() {
+        return None;
+    }
+    resolve_ipc_runtime_dir()
+}
+
 // Codex sets AGYRS_IPC_DIR even for its default. Only the two exact per-user defaults
 // participate. A caller-provided runtime directory or endpoint denotes a private scope.
 pub(in crate::ipc) fn peer_invalidation_dir(
     runtime_dir_override: Option<&Path>,
 ) -> Option<PathBuf> {
-    if runtime_dir_override.is_some()
-        || std::env::var_os(ENV_IPC_ENDPOINT).is_some()
-        || std::env::var_os(ENV_IPC_TOKEN).is_some()
-    {
+    if runtime_dir_override.is_some() {
         return None;
     }
     let local = std::env::var("LOCALAPPDATA").ok()?;
     let local = Path::new(local.trim());
-    let runtime = resolve_ipc_runtime_dir()?;
+    let runtime = resident_invalidation_dir()?;
     if !local.is_absolute() || !runtime.is_absolute() {
         return None;
     }
@@ -56,13 +61,17 @@ pub(super) fn peer_invalidation_targets(
     declared: &[PathBuf],
     dir: &Path,
     paths: &[String],
+    exclude_pid: Option<u32>,
 ) -> Vec<(IpcCandidate, PathBuf, Arc<[String]>)> {
     if !cwd.is_absolute() {
         return Vec::new();
     }
     // One bounded discovery scan for all roots, including endpoints serving multiple roots.
     let purpose = DiscoveryPurpose::PeerInvalidation;
-    let records = live_residents(dir, Some(&ipc::is_owned_process_record_alive), purpose);
+    let mut records = live_residents(dir, Some(&ipc::is_owned_process_record_alive), purpose);
+    if let Some(pid) = exclude_pid {
+        records.retain(|(_, record)| record.pid != pid);
+    }
     if records.is_empty() {
         return Vec::new();
     }
@@ -142,7 +151,7 @@ mod peer_filter_tests {
 
         // Count validation inputs, independent of the machine's discovery timing.
         CHECKED_PATHS.set(0);
-        let targets = peer_invalidation_targets(&roots[0], &roots, &dir, &paths);
+        let targets = peer_invalidation_targets(&roots[0], &roots, &dir, &paths, None);
         fs::remove_file(discovery).unwrap();
         fs::remove_dir(dir).unwrap();
         assert_eq!(targets.len(), 1);

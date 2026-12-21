@@ -22,6 +22,442 @@ fn tarjan_scc_identifies_cycles_and_singletons() {
 }
 
 #[tokio::test]
+async fn dep_graph_recovers_cargo_dependents_and_tests_after_manifest_unlock() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = TempDirGuard::new("dep-cargo-unlock");
+    dir.write("Cargo.toml", "[workspace]\nmembers = ['api', 'client']\n");
+    dir.write(
+        "api/Cargo.toml",
+        "[package]\nname='my-api'\nversion='0.1.0'\nedition='2021'\n",
+    );
+    dir.write(
+        "api/src/lib.rs",
+        "pub fn answer() -> u8 { 41 }\n#[test] fn positive() { assert!(answer() > 0); }\n",
+    );
+    dir.write(
+        "client/Cargo.toml",
+        "[package]\nname='client'\nversion='0.1.0'\nedition='2021'\n[dependencies]\nmy-api={path='../api'}\n",
+    );
+    dir.write(
+        "client/src/lib.rs",
+        "use my_api::answer;\npub fn value() -> u8 { answer() }\n",
+    );
+    dir.write(
+        "client/tests/contract.rs",
+        "use my_api::answer;\n#[test] fn contract() { assert_eq!(answer(), 42); }\n",
+    );
+
+    let config = ToolRuntimeConfig {
+        workspace_engine: Some(agyrs_core::workspace::WorkspaceEngine::global()),
+        ..Default::default()
+    };
+    let graph = |cfg| {
+        run_dep_graph(
+            json!({"paths": ["api/src/lib.rs"], "direction": "rdeps"}),
+            dir.path(),
+            cfg,
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+    };
+    // The metadata probe still succeeds while a reader is denied the file contents.
+    let lock = std::fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(dir.path().join("api/Cargo.toml"))
+        .unwrap();
+    let locked = graph(config).await;
+    drop(lock);
+
+    let cold = graph(ToolRuntimeConfig::default()).await;
+    assert!(
+        cold.text
+            .contains("Downstream (rdeps) (2): client/src/lib.rs, client/tests/contract.rs"),
+        "{}",
+        cold.text
+    );
+    let warm = graph(config).await;
+    let checks = crate::run_affected_tests(
+        vec!["api/src/lib.rs".into()],
+        None,
+        dir.path(),
+        config,
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert_eq!(warm.text, cold.text, "{}", checks.text);
+    assert!(
+        checks.text.contains("cargo test -p my-api --lib"),
+        "{}",
+        checks.text
+    );
+    assert!(
+        checks.text.contains("cargo test -p client --test contract"),
+        "{}",
+        checks.text
+    );
+    assert_eq!(locked.structured_content.unwrap()["scan_complete"], false);
+}
+
+#[tokio::test]
+async fn dep_graph_recovers_go_and_js_workspaces_after_manifest_unlock() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    for manifest in [
+        "go.mod",
+        "package.json",
+        "ui/package.json",
+        "pnpm-workspace.yaml",
+    ] {
+        let dir = TempDirGuard::new("dep-workspace-unlock");
+        if manifest == "pnpm-workspace.yaml" {
+            dir.write("pnpm-workspace.yaml", "packages:\n  - ui\n");
+        } else {
+            dir.write("package.json", r#"{"workspaces":["ui"]}"#);
+        }
+        dir.write("ui/package.json", r#"{"name":"@app/ui","main":"index.js"}"#);
+        dir.write("ui/index.js", "export const value = 1;\n");
+        dir.write("main.js", "import { value } from '@app/ui';\n");
+        dir.write("go.mod", "module example.com/demo\n");
+        dir.write("model/item.go", "package model\n");
+        dir.write(
+            "main.go",
+            "package main\nimport _ \"example.com/demo/model\"\n",
+        );
+        let graph = || {
+            run_dep_graph(
+                json!({"paths": ["main.go", "main.js"], "direction": "deps"}),
+                dir.path(),
+                ToolRuntimeConfig {
+                    workspace_engine: Some(agyrs_core::workspace::WorkspaceEngine::global()),
+                    ..Default::default()
+                },
+                Arc::new(TreeSitterAstAnalyzer),
+            )
+        };
+        let lock = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(dir.path().join(manifest))
+            .unwrap();
+        let locked = graph().await;
+        drop(lock);
+        let warm = graph().await;
+        assert!(
+            warm.text.contains("ui/index.js") && warm.text.contains("model/item.go"),
+            "{manifest}\n{}",
+            warm.text
+        );
+        assert_eq!(locked.structured_content.unwrap()["scan_complete"], false);
+        assert_eq!(warm.structured_content.unwrap()["scan_complete"], true);
+    }
+}
+
+#[tokio::test]
+async fn dep_graph_resolves_same_alias_from_last_tsconfig_parent_or_local_override() {
+    let dir = TempDirGuard::new("dep-ts-parent-precedence");
+    for name in ["left", "right"] {
+        dir.write(
+            &format!("{name}/parent.json"),
+            r#"{"compilerOptions":{"paths":{"@app/*":["./*"]}}}"#,
+        );
+        dir.write(&format!("{name}/item.ts"), "export const value = 1;\n");
+    }
+    dir.write("local/item.ts", "export const value = 2;\n");
+    dir.write("main.ts", "import { value } from '@app/item';\n");
+    let config = ToolRuntimeConfig {
+        workspace_engine: Some(agyrs_core::workspace::WorkspaceEngine::global()),
+        ..Default::default()
+    };
+    for (left, right, local, expected) in [
+        ("left", "right", None, "Upstream (deps) (1): right/item.ts"),
+        ("right", "left", None, "Upstream (deps) (1): left/item.ts"),
+        (
+            "left",
+            "right",
+            Some("local"),
+            "Upstream (deps) (1): local/item.ts",
+        ),
+        ("left", "right", Some("missing"), "External (1): @app/item"),
+    ] {
+        let mut tsconfig = json!({
+            "extends": [format!("./{left}/parent.json"), format!("./{right}/parent.json")]
+        });
+        if let Some(local) = local {
+            tsconfig["compilerOptions"] = json!({"paths": {"@app/*": [format!("./{local}/*")]}});
+        }
+        dir.write("tsconfig.json", &tsconfig.to_string());
+        let out = run_dep_graph(
+            json!({"paths": ["main.ts"], "direction": "deps", "include_external": true}),
+            dir.path(),
+            config,
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert!(out.text.contains(expected), "{tsconfig}\n{}", out.text);
+    }
+}
+
+#[tokio::test]
+async fn dep_graph_does_not_retry_a_shadowed_alias_from_an_indexed_parent() {
+    let dir = TempDirGuard::new("dep-ts-indexed-parent");
+    dir.write("old/item.ts", "export const value = 1;\n");
+    dir.write("old/util.ts", "export const util = 2;\n");
+    dir.write(
+        "pkg/tsconfig.json",
+        r#"{"extends":"../tsconfig.json","compilerOptions":{"paths":{"@app/*":["./missing/*"]}}}"#,
+    );
+    dir.write(
+        "pkg/main.ts",
+        "import '@app/item';\nimport '@shared/util';\n",
+    );
+    let mut root = json!({
+        "compilerOptions": {"paths": {"@app/*": ["./old/*"], "@shared/*": ["./old/*"]}}
+    });
+    for referenced in [false, true] {
+        if referenced {
+            root["references"] = json!([{"path": "./pkg"}]);
+        }
+        dir.write("tsconfig.json", &root.to_string());
+        let out = run_dep_graph(
+            json!({"paths": ["pkg/main.ts"], "direction": "deps", "include_external": true}),
+            dir.path(),
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert!(
+            out.text.contains("External (1): @app/item")
+                && out.text.contains("Upstream (deps) (1): old/util.ts"),
+            "{root}\n{}",
+            out.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn dep_graph_recovers_tsconfig_and_extends_after_manifest_unlock() {
+    use crate::dep_graph::cache::CachedRepoDepGraph;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let engine = agyrs_core::workspace::WorkspaceEngine::global();
+    for locked_file in ["tsconfig.json", "tsconfig.base.json"] {
+        let dir = TempDirGuard::new("dep-tsconfig-unlock");
+        dir.write(
+            "tsconfig.base.json",
+            r#"{"compilerOptions":{"paths":{"@shared/*":["./shared/*"]}}}"#,
+        );
+        dir.write(
+            "tsconfig.json",
+            r#"{"extends":"./tsconfig.base.json","compilerOptions":{"paths":{"@app/*":["./src/*"]}}}"#,
+        );
+        dir.write("shared/util.ts", "export const util = 1;\n");
+        dir.write("src/item.ts", "export const item = 2;\n");
+        dir.write(
+            "src/main.ts",
+            "import { item } from '@app/item';\nimport { util } from '@shared/util';\nexport const total = item + util;\n",
+        );
+
+        let cached_cfg = ToolRuntimeConfig {
+            workspace_engine: Some(engine),
+            ..Default::default()
+        };
+        let graph = |cfg| {
+            run_dep_graph(
+                json!({"paths": ["src/main.ts"], "direction": "deps", "include_external": true}),
+                dir.path(),
+                cfg,
+                Arc::new(TreeSitterAstAnalyzer),
+            )
+        };
+
+        let lock = std::fs::File::options()
+            .read(true)
+            .share_mode(0)
+            .open(dir.path().join(locked_file))
+            .unwrap();
+        let locked = graph(cached_cfg).await;
+        let repo = engine.get_or_create_repo(dir.path());
+        let (cat_gen, man_gen) = {
+            let st = repo.read_state();
+            (st.catalog_generation, st.manifest_generation)
+        };
+        let cache_ext = repo.dep_graph_extension(CachedRepoDepGraph::new);
+        assert!(
+            cache_ext
+                .cached_resolver_if_fresh(cat_gen, man_gen)
+                .is_none(),
+            "{locked_file}: locked tsconfig must not publish a cached resolver"
+        );
+        drop(lock);
+
+        let cold = graph(ToolRuntimeConfig::default()).await;
+        let warm = graph(cached_cfg).await;
+        assert!(!locked.is_error, "{locked_file}\n{}", locked.text);
+        assert_eq!(
+            locked.structured_content.unwrap()["scan_complete"],
+            false,
+            "{locked_file}\n{}",
+            locked.text
+        );
+        assert!(
+            warm.text
+                .contains("Upstream (deps) (2): shared/util.ts, src/item.ts")
+                && warm.text.contains("External (0): (none)"),
+            "{locked_file}\n{}",
+            warm.text
+        );
+        assert_eq!(warm.text, cold.text, "{locked_file}");
+        assert_eq!(
+            warm.structured_content.unwrap()["scan_complete"],
+            true,
+            "{locked_file}\n{}",
+            warm.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn dep_graph_applies_same_dir_referenced_tsconfig_overrides_over_extended_parent() {
+    let dir = TempDirGuard::new("dep-ts-same-dir-override");
+    dir.write(
+        "tsconfig.json",
+        r#"{
+  "references": [{ "path": "./tsconfig.app.json" }],
+  "compilerOptions": {
+    "paths": {
+      "@app/*": ["./old/*"],
+      "@shared/*": ["./shared/*"]
+    }
+  }
+}"#,
+    );
+    dir.write("old/item.ts", "export const item = 1;\n");
+    dir.write("new/item.ts", "export const item = 2;\n");
+    dir.write("shared/util.ts", "export const util = 3;\n");
+    dir.write(
+        "src/main.ts",
+        "import '@app/item';\nimport '@shared/util';\n",
+    );
+
+    let config = ToolRuntimeConfig {
+        workspace_engine: Some(agyrs_core::workspace::WorkspaceEngine::global()),
+        ..Default::default()
+    };
+
+    for (target, expected_upstream, expected_external) in [
+        (
+            "./new/*",
+            "Upstream (deps) (2): new/item.ts, shared/util.ts",
+            "External (0): (none)",
+        ),
+        (
+            "./missing/*",
+            "Upstream (deps) (1): shared/util.ts",
+            "External (1): @app/item",
+        ),
+    ] {
+        dir.write(
+            "tsconfig.app.json",
+            &json!({
+                "extends": "./tsconfig.json",
+                "compilerOptions": {
+                    "paths": {
+                        "@app/*": [target]
+                    }
+                }
+            })
+            .to_string(),
+        );
+        let out = run_dep_graph(
+            json!({"paths": ["src/main.ts"], "direction": "deps", "include_external": true}),
+            dir.path(),
+            config,
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert!(!out.is_error, "{target}\n{}", out.text);
+        assert!(
+            out.text.contains(expected_upstream)
+                && out.text.contains(expected_external)
+                && !out.text.contains("old/item.ts"),
+            "{target}\n{}",
+            out.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn dep_graph_ignores_jsconfig_in_same_dir_as_tsconfig() {
+    let dir = TempDirGuard::new("dep-ts-over-jsconfig");
+    dir.write(
+        "tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@app/*":["./missing/*"],"@ts/*":["./ts/*"]}}}"#,
+    );
+    dir.write(
+        "jsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@app/*":["./legacy/*"],"@ts/good":["./legacy/good.ts"],"@js/*":["./legacy/*"]}}}"#,
+    );
+    dir.write("ts/good.ts", "export const good = 1;\n");
+    dir.write("legacy/good.ts", "export const legacyGood = 0;\n");
+    dir.write("legacy/item.ts", "export const item = 2;\n");
+    dir.write("legacy/only_js.ts", "export const onlyJs = 3;\n");
+    dir.write(
+        "src/main.ts",
+        "import '@ts/good';\nimport '@app/item';\nimport '@js/only_js';\n",
+    );
+
+    dir.write(
+        "pkg/tsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@pkg/*":["./missing/*"],"@pkg-ts/*":["./ts/*"]}}}"#,
+    );
+    dir.write(
+        "pkg/jsconfig.json",
+        r#"{"compilerOptions":{"paths":{"@pkg/*":["./legacy/*"],"@pkg-ts/good":["./legacy/good.ts"],"@pkg-js/*":["./legacy/*"]}}}"#,
+    );
+    dir.write("pkg/ts/good.ts", "export const pkgGood = 1;\n");
+    dir.write("pkg/legacy/good.ts", "export const pkgLegacyGood = 0;\n");
+    dir.write("pkg/legacy/item.ts", "export const pkgItem = 2;\n");
+    dir.write("pkg/legacy/only_js.ts", "export const pkgOnlyJs = 3;\n");
+    dir.write(
+        "pkg/src/main.ts",
+        "import '@pkg-ts/good';\nimport '@pkg/item';\nimport '@pkg-js/only_js';\n",
+    );
+
+    let out = run_dep_graph(
+        json!({
+            "paths": ["src/main.ts", "pkg/src/main.ts"],
+            "direction": "deps",
+            "include_external": true
+        }),
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(!out.is_error, "unexpected error: {}", out.text);
+    assert!(
+        out.text.contains("Upstream (deps) (1): ts/good.ts")
+            && out.text.contains("External (2): @app/item, @js/only_js"),
+        "root jsconfig.json must not override or backfill root tsconfig.json:\n{}",
+        out.text
+    );
+    assert!(
+        out.text.contains("Upstream (deps) (1): pkg/ts/good.ts")
+            && out
+                .text
+                .contains("External (2): @pkg-js/only_js, @pkg/item"),
+        "subpackage jsconfig.json must not override or backfill pkg/tsconfig.json:\n{}",
+        out.text
+    );
+    assert!(
+        !out.text.contains("legacy/"),
+        "no legacy jsconfig target may resolve when tsconfig.json is present in the same dir:\n{}",
+        out.text
+    );
+}
+
+#[tokio::test]
 async fn dep_graph_handles_ts_cycles_paths_depth_and_external_deps() {
     let dir = TempDirGuard::new("dep-graph-ts");
     dir.write(

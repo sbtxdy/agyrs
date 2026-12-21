@@ -10,8 +10,8 @@ use crate::commit::cas::{
 };
 use crate::commit::file_lock::{DEFAULT_LOCK_TIMEOUT, acquire_for_paths_with_timeout};
 use crate::commit::fs_ops::{
-    collect_read_only_dir_boundaries, collect_writable_roots, format_capped_read_error,
-    normalize_path_key, read_file_bytes_capped, resolve_actual_disk_path,
+    DirCaseCache, canonicalize_link_path, collect_read_only_dir_boundaries, collect_writable_roots,
+    format_capped_read_error, normalize_path_key, read_file_bytes_capped, resolve_actual_disk_path,
 };
 use crate::commit::transaction::{commit_planned_writes, rollback_committed_receipt};
 use crate::lock_diagnostics::LockConflicts;
@@ -128,18 +128,19 @@ pub(super) fn verify_committed_images(changes: &[Change]) -> Result<(), String> 
         .filter(|c| !matches!(c.after, Image::Absent))
         .map(|c| normalize_path_key(&c.after_path))
         .collect();
+    let cases = DirCaseCache::default();
+    let locks = LockConflicts::default();
     for c in changes {
-        if matches!(c.after, Image::Directory) {
-            check_directory_contents(&c.after_path, &allowed)?;
-        }
-        if !Disk::read(&c.after_path, &LockConflicts::default())?
-            .image
-            .same_content(&c.after)
-        {
+        let disk = Disk::read(&c.after_path, &locks)?;
+        let actual = cases.resolve_actual_disk_path(&canonicalize_link_path(&c.after_path));
+        if !c.matches_after(&disk.image, actual.as_deref()) {
             return Err(format!(
                 "{} was modified after commit",
                 c.after_path.display()
             ));
+        }
+        if matches!(c.after, Image::Directory) {
+            check_directory_contents(&c.after_path, &allowed)?;
         }
     }
     Ok(())
@@ -508,14 +509,15 @@ pub(super) fn execute_rollback_snapshot(
     let mut diffs = String::new();
     for c in changes {
         let disk = Disk::read(&c.after_path, locks)?;
+        // The leaf lookup preserves its input parent. Bind the full spelling
+        // without turning an external parent rename into a file move on force.
         let actual_after = resolve_actual_disk_path(&c.after_path);
+        let spelling = actual_after.as_deref().map(canonicalize_link_path);
+        let matches = c.matches_after(&disk.image, spelling.as_deref());
         if dry || expected.is_some() {
-            observations.push((actual_after.clone(), disk.image.clone()));
+            observations.push((spelling, disk.image.clone()));
         }
-        let changed_case = actual_after
-            .as_deref()
-            .is_some_and(|actual| actual != c.after_path);
-        if !force && (!disk.image.same_content(&c.after) || changed_case) {
+        if !force && !matches {
             conflicts.push(c.after_path.display().to_string());
             append_conflict_diff(
                 snapshot,
@@ -588,7 +590,7 @@ pub(super) fn execute_rollback_snapshot(
                 let disk_at_before = Disk::read(&c.before_path, locks)?;
                 if dry || expected.is_some() {
                     observations.push((
-                        resolve_actual_disk_path(&c.before_path),
+                        resolve_actual_disk_path(&canonicalize_link_path(&c.before_path)),
                         disk_at_before.image.clone(),
                     ));
                 }

@@ -28,6 +28,7 @@ function handle({id, method, params, result}) {
     if (method === 'initialize') {
         record(['initialize', process.pid, params.initializationOptions, params.capabilities.textDocument.codeAction]);
         if (mode === 'fail') return send({id, error:{code:-32603,message:'startup failed'}});
+        if (mode === 'push-refresh' || mode === 'push-refresh-progress') return send({id,result:{capabilities:{textDocumentSync:1}}});
         if (mode === 'slow-start') return setTimeout(() => send({id,result:{capabilities:{}}}), 300);
         if (mode.startsWith('tree-')) {
             // The server's child spawns its own child, both inheriting the stdout pipe.
@@ -56,11 +57,35 @@ function handle({id, method, params, result}) {
         const {uri,version,text} = params.textDocument;
         docs.set(uri, version);
         record([method, name(uri), text ?? params.contentChanges[0].text, docs.size]);
+        if ((mode === 'push-refresh' || mode === 'push-refresh-progress') && method === 'textDocument/didOpen') {
+            send({method:'textDocument/publishDiagnostics',params:{uri,version,diagnostics:[]}});
+        }
     } else if (method === 'textDocument/didClose') {
         docs.delete(params.textDocument.uri);
         record([method, name(params.textDocument.uri)]);
+    } else if (method === 'workspace/didChangeConfiguration') {
+        record(['settings',params.settings]);
+        if (mode === 'push-refresh-progress') {
+            const range = {start:{line:0,character:0},end:{line:0,character:5}};
+            for (const [uri,version] of docs) {
+                send({method:'textDocument/publishDiagnostics',
+                    params:{uri,version,diagnostics:[{range,severity:1,message:'refreshed after progress'}]}});
+            }
+        }
     } else if (method === 'workspace/didChangeWatchedFiles') {
         for (const event of params.changes) record(['watch',name(event.uri),event.type]);
+        if (mode === 'push-refresh' && params.changes.some(ch => name(ch.uri) === 'tsconfig.json')) {
+            // The target's text and version stay unchanged while configuration is reloaded.
+            const range = {start:{line:0,character:0},end:{line:0,character:5}};
+            for (const [uri,version] of docs) {
+                setTimeout(() => send({method:'textDocument/publishDiagnostics',
+                    params:{uri,version,diagnostics:[{range,severity:1,message:'reloaded config'}]}}), 700);
+            }
+        }
+        if (mode === 'push-refresh-progress' && params.changes.some(ch => name(ch.uri) === 'helper.py')) {
+            setTimeout(() => send({method:'$/progress',params:{token:'pyright/check',value:{kind:'begin',title:'checking'}}}), 400);
+            setTimeout(() => send({method:'$/progress',params:{token:'pyright/check',value:{kind:'end'}}}), 1300);
+        }
     } else if (method === 'textDocument/references') {
         record(['request',id]);
         if (mode === 'tree-crash') process.exit(8);
@@ -79,6 +104,15 @@ function handle({id, method, params, result}) {
         send({id:params.id, error:{code:-32800,message:'cancelled'}});
     } else if (method === 'textDocument/diagnostic') {
         if (!docs.has(params.textDocument.uri)) return send({id,error:{code:-32602,message:'closed document'}});
+        if (mode === 'pull-race' && !fs.existsSync('reply')) {
+            fs.writeFileSync('in-flight','');
+            const timer = setInterval(() => {
+                if (!fs.existsSync('reply')) return;
+                clearInterval(timer);
+                send({id,result:{kind:'full',items:[]}});
+            }, 10);
+            return;
+        }
         if (flycheck) {
             send({method:'$/progress',params:{token:'rust-analyzer/flycheck/0',value:{kind:'end'}}});
             flycheck = false;
@@ -140,6 +174,169 @@ fn events(root: &Path) -> Vec<Value> {
         .lines()
         .map(|line| serde_json::from_str(line).expect("parse a mock event"))
         .collect()
+}
+
+#[tokio::test]
+async fn push_refresh_waits_for_delayed_config_reload_on_unchanged_source() {
+    let (root, manager) = fixture("push-refresh", TS);
+    let file = root.join("main.ts");
+    let config = root.join("tsconfig.json");
+    let (_, initial) = manager
+        .diagnostics_for_file(&file, &root, Some(TIMEOUT))
+        .await
+        .unwrap();
+    assert!(initial.is_empty());
+    fs::write(&config, r#"{"compilerOptions":{"strict":true}}"#).unwrap();
+    manager.notify_paths_changed(&[config]).await;
+    let (_, refreshed) = manager
+        .diagnostics_for_file(&file, &root, Some(TIMEOUT))
+        .await
+        .unwrap();
+    manager.shutdown_all().await;
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(
+        refreshed.len(),
+        1,
+        "old empty result survived config reload"
+    );
+    assert_eq!(refreshed[0].message, "reloaded config");
+}
+
+#[tokio::test]
+async fn push_refresh_cannot_resurrect_old_results_when_the_server_stays_silent() {
+    let (root, manager) = fixture("push-refresh", TS);
+    let file = root.join("main.ts");
+    let dep = root.join("helper.ts");
+    fs::write(&dep, "export const x = 1;\n").unwrap();
+    let (_, initial) = manager
+        .diagnostics_for_file(&file, &root, Some(TIMEOUT))
+        .await
+        .unwrap();
+    assert!(initial.is_empty());
+    fs::write(&dep, "export const x = 'bad';\n").unwrap();
+    manager.notify_paths_changed(&[dep]).await;
+    let budget = Duration::from_millis(100);
+    let immediate = manager
+        .diagnostics_for_file(&file, &root, Some(budget))
+        .await;
+    tokio::time::sleep(Duration::from_millis(1550)).await;
+    let delayed = manager
+        .diagnostics_for_files(&[(&file, &root)], budget, TIMEOUT)
+        .await;
+    manager.shutdown_all().await;
+    fs::remove_dir_all(root).unwrap();
+    assert!(
+        matches!(immediate, Err(LspError::Timeout { .. })),
+        "{immediate:?}"
+    );
+    assert!(
+        matches!(&delayed[..], [Err(LspError::Timeout { .. })]),
+        "{delayed:?}"
+    );
+}
+
+#[tokio::test]
+async fn push_refresh_coalesces_silent_python_queries_without_changing_document_versions() {
+    let (root, manager) = fixture("push-refresh", LspLanguage::Python);
+    let file = root.join("main.py");
+    let dep = root.join("helper.py");
+    fs::write(&file, "from helper import x\n").unwrap();
+    fs::write(&dep, "x = 1\n").unwrap();
+    manager
+        .diagnostics_for_file(&file, &root, Some(TIMEOUT))
+        .await
+        .unwrap();
+    fs::write(&dep, "x = 'bad'\n").unwrap();
+    manager.notify_paths_changed(&[dep]).await;
+    let query = || manager.diagnostics_for_file(&file, &root, Some(Duration::from_millis(1800)));
+    let (first, second) = tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::join!(query(), query())
+    })
+    .await
+    .expect("retry must fit the original timeout");
+    manager.shutdown_all().await;
+    let events = events(&root);
+    fs::remove_dir_all(root).unwrap();
+    for result in [first, second] {
+        assert!(
+            matches!(result, Err(LspError::Timeout { .. })),
+            "{result:?}"
+        );
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|entry| entry[0] == "textDocument/didChange")
+    );
+    let settings: Vec<_> = events.iter().filter(|e| e[0] == "settings").collect();
+    assert_eq!(settings.len(), 1, "{events:?}");
+    for section in ["python", "basedpyright"] {
+        assert_eq!(
+            settings[0][1][section]["analysis"]["diagnosticMode"],
+            "openFilesOnly"
+        );
+    }
+}
+
+#[tokio::test]
+async fn push_refresh_retries_python_configuration_after_active_progress_settles() {
+    let (root, manager) = fixture("push-refresh-progress", LspLanguage::Python);
+    let file = root.join("main.py");
+    let dep = root.join("helper.py");
+    fs::write(&file, "from helper import x\n").unwrap();
+    fs::write(&dep, "x = 1\n").unwrap();
+    let (_, initial) = manager
+        .diagnostics_for_file(&file, &root, Some(TIMEOUT))
+        .await
+        .unwrap();
+    assert!(initial.is_empty());
+    fs::write(&dep, "x = 'bad'\n").unwrap();
+    manager.notify_paths_changed(&[dep]).await;
+    let (_, refreshed) = manager
+        .diagnostics_for_file(&file, &root, Some(TIMEOUT))
+        .await
+        .expect("python refresh should wait for active progress to settle and retry");
+    manager.shutdown_all().await;
+    let events = events(&root);
+    fs::remove_dir_all(root).unwrap();
+    assert_eq!(refreshed.len(), 1, "{refreshed:?}");
+    assert_eq!(refreshed[0].message, "refreshed after progress");
+    let settings: Vec<_> = events.iter().filter(|e| e[0] == "settings").collect();
+    assert_eq!(settings.len(), 1, "{events:?}");
+}
+
+#[tokio::test]
+async fn pull_only_diagnostics_reject_an_in_flight_dependency_change_without_any_push() {
+    let (root, manager) = fixture("pull-race", TS);
+    let file = root.join("main.ts");
+    let dep = root.join("helper.ts");
+    fs::write(&dep, "export const n = 1;\n").unwrap();
+    let change = async {
+        tokio::time::timeout(TIMEOUT, async {
+            while !root.join("in-flight").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the pull request must reach the server");
+        fs::write(&dep, "export const n = 'bad';\n").unwrap();
+        manager.notify_paths_changed(&[dep]).await;
+        fs::write(root.join("reply"), "").unwrap();
+    };
+    let (stale, ()) = tokio::join!(
+        manager.diagnostics_for_file(&file, &root, Some(TIMEOUT)),
+        change
+    );
+    let retry = manager
+        .diagnostics_for_file(&file, &root, Some(TIMEOUT))
+        .await;
+    manager.shutdown_all().await;
+    fs::remove_dir_all(root).unwrap();
+    assert!(
+        matches!(stale, Err(LspError::Protocol { ref message, .. }) if message.contains("changed")),
+        "{stale:?}"
+    );
+    assert!(retry.is_ok(), "{retry:?}");
 }
 
 async fn process_tree(root: &Path) -> Vec<(u32, u64)> {

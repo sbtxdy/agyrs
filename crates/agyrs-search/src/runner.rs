@@ -348,14 +348,14 @@ pub(crate) fn execute_indexed_batch(
             || engine.resolve_tracked_root(repo_seed),
             |repo| repo.root().to_path_buf(),
         );
-        let Some(sub_prefix) = tracked
-            .as_deref()
-            .and_then(|repo| eligible_repo_sub_prefix_fast(repo, search_root))
-            .or_else(|| eligible_repo_sub_prefix(&root_key, search_root))
-        else {
+        let Some(prefix) = eligible_repo_sub_prefix(&root_key, search_root, base_cwd) else {
             search_root_map.insert(search_root.clone(), None);
             continue;
         };
+        let sub_prefix = tracked
+            .as_deref()
+            .and_then(|repo| eligible_repo_sub_prefix_fast(repo, &prefix))
+            .unwrap_or(prefix);
         let repo = tracked.unwrap_or_else(|| engine.get_or_create_repo(repo_seed));
         // A concurrently changed repository boundary invalidates the prefix.
         let resolved = (repo.root() == root_key).then_some(ResolvedSearchRoot { repo, sub_prefix });
