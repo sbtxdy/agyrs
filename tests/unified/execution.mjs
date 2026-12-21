@@ -109,6 +109,81 @@ test('job_wait any/all counts exits only and never treats a missing job as compl
   assert.ok((await call(client, 'job_wait', { job_ids: [one.job_id, one.job_id] })).isError)
 })
 
+async function jobCall(client, name, args, budget = 1024) {
+  const id = client.nextId
+  const result = await call(client, name, args)
+  assert.ok(!result.isError, text(result))
+  assert.ok(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result })) <= budget, name)
+  return result.structuredContent || JSON.parse(text(result))
+}
+
+test('job wire keeps control of a running child even when its command alone exceeds 1 KiB', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, undefined, { AGYRS_MAX_INLINE_BYTES: '1024' })
+  const job = await jobCall(client, 'job_start', {
+    cwd: dir, command: 'node -e "setTimeout(() => {}, 20000)" # ' + 'x'.repeat(1200), timeout_ms: 25000,
+  })
+  assert.equal(job.status, 'running')
+  assert.ok(job.job_id, JSON.stringify(job))
+  const list = await jobCall(client, 'job_list', { status: 'running' })
+  assert.deepEqual(list.jobs.map(row => row.job_id), [job.job_id])
+  const stopped = await jobCall(client, 'job_kill', { job_id: job.job_id })
+  assert.equal(stopped.job_id, job.job_id)
+  assert.equal(stopped.status, 'killed')
+})
+
+test('job wire preserves every wait outcome and pages a filtered job list without gaps', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, undefined, {
+    AGYRS_MAX_INLINE_BYTES: '1024', AGYRS_SHELL_COMPACT_DEFAULT: '1', AGYRS_SHELL_STRUCTURED_CONTENT: '0',
+  })
+  const ids = []
+  for (let group = 0; group < 3; group++) {
+    const requested = []
+    for (let i = 0; i < 8; i++) {
+      const job = await jobCall(client, 'job_start', { cwd: dir, command: 'exit ' + i })
+      assert.ok(job.job_id)
+      requested.push(job.job_id)
+    }
+    const waited = await jobCall(client, 'job_wait', { job_ids: requested, wait_ms: 10000 })
+    assert.equal(waited.condition_met, true)
+    assert.equal(waited.complete, true)
+    assert.deepEqual(waited.jobs.map(row => row.exit_code), requested.map((_, i) => i))
+    if (!waited.jobs[0].job_id) assert.equal(waited.by_input_order, true)
+    ids.push(...requested)
+  }
+  const mixed = await jobCall(client, 'job_wait', { job_ids: [...ids.slice(0, 15), 'job-missing'] })
+  assert.equal(mixed.complete, false)
+  assert.equal(mixed.jobs.length, 16)
+  assert.equal(mixed.jobs[15].status_known, false)
+  assert.deepEqual(mixed.jobs.slice(0, 15).map(row => row.exit_code), ids.slice(0, 15).map((_, i) => i % 8))
+  const filter = { cwd: dir, status: 'failed' }
+  const page = await jobCall(client, 'job_list', filter)
+  const found = page.jobs.map(row => row.job_id)
+  assert.equal(page.cursor?.tool, 'job_list')
+  assert.equal(page.complete, false)
+  const args = page.cursor.arguments
+  assert.equal((await call(client, 'job_list', { ...args, status: 'all' })).isError, true)
+  assert.equal((await call(client, 'exec_batch', args)).isError, true)
+  let next = page
+  while (next.cursor) {
+    const previous = next
+    next = await jobCall(client, previous.cursor.tool, previous.cursor.arguments)
+    assert.ok(next.jobs.length > 0 && next.remaining < previous.remaining)
+    found.push(...next.jobs.map(row => row.job_id))
+  }
+  assert.equal(next.complete, true)
+  assert.deepEqual(found, ids.filter((_, i) => i % 8))
+})
+
+test('job readiness schemas require the job-owned port and no longer advertise text waits', options, async t => {
+  const { client } = await connect(t, FULL_TOOLS_ARG)
+  const { tools } = await client.listTools()
+  for (const name of ['job_start', 'job_wait']) {
+    const ready = tools.find(tool => tool.name === name).inputSchema.properties.ready
+    assert.deepEqual(ready.required, ['port'])
+    assert.doesNotMatch(ready.description, /text/i)
+  }
+})
+
 test('foreground handoff pages both Chinese output streams through the final error', options, async t => {
   const { client, dir } = await connect(t, FULL_TOOLS_ARG)
   const stdout = '标准输出😀\n'.repeat(19)

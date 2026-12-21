@@ -285,6 +285,7 @@ fn select_log_lines_inner(
                     Vec::new(),
                     SnapshotMeta {
                         base: res.clone(),
+                        tail_lines_start: None,
                         binary_override: true,
                         from_end,
                         has_filter,
@@ -481,7 +482,10 @@ fn select_log_lines_inner(
         selection_truncated = true;
     }
 
-    let offset = sel.aligned_start;
+    let offset = sel
+        .retained
+        .front()
+        .map_or(sel.aligned_start, |line| line.offset);
     let res = LineSelectResult {
         text,
         offset,
@@ -496,12 +500,17 @@ fn select_log_lines_inner(
     let snapshot = capture_snapshot.then(|| {
         TailSelectionSnapshot::new(
             sel.kept_lines.unwrap_or_default().into(),
-            sel.kept_matches,
+            if from_end {
+                sel.retained.iter().map(|line| line.matched).collect()
+            } else {
+                sel.kept_matches
+            },
             SnapshotMeta {
                 base: LineSelectResult {
                     text: String::new(),
                     ..res.clone()
                 },
+                tail_lines_start: params.tail_lines.map(|_| start),
                 binary_override: false,
                 from_end,
                 has_filter,

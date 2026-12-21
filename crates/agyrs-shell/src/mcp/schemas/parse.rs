@@ -100,11 +100,10 @@ struct JobWaitArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct JobListArgs {
-    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
-    status: JobListStatus,
+    status: Option<JobListStatus>,
     cwd: Option<String>,
-    #[serde(default, deserialize_with = "crate::shared::deserialize_null_default")]
-    include_logs: bool,
+    include_logs: Option<bool>,
+    result_cursor: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -338,10 +337,19 @@ pub fn parse_job_wait_args(args: Value) -> Result<ReadJobRequest, String> {
 
 pub fn parse_job_list_args(args: Value) -> Result<JobListRequest, String> {
     let parsed: JobListArgs = parse_strict(args)?;
+    if let Some(token) = &parsed.result_cursor {
+        if parsed.status.is_some() || parsed.cwd.is_some() || parsed.include_logs.is_some() {
+            return Err("Pass result_cursor alone to read a job_list page.".into());
+        }
+        if token.len() != 32 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Expected the result_cursor from the preceding job_list page.".into());
+        }
+    }
     let req = JobListRequest {
-        status: parsed.status,
+        status: parsed.status.unwrap_or_default(),
         cwd: parsed.cwd,
-        include_logs: parsed.include_logs,
+        include_logs: parsed.include_logs.unwrap_or_default(),
+        result_cursor: parsed.result_cursor,
     };
     Ok(req)
 }

@@ -299,7 +299,7 @@ fn readiness_schema(include_wait_ms: bool, compact: bool, desc: &str) -> Value {
             format!("Max wait in ms (default {DEFAULT_JOB_WAIT_MS})."),
         );
     }
-    obj.build_desc(desc)
+    obj.finish(Some(desc), &["port"])
 }
 
 fn tool_entry(
@@ -410,7 +410,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 .p("options", job_start_options_schema())
                 .p(
                     "ready",
-                    readiness_schema(true, false, "Optional startup text or port readiness check."),
+                    readiness_schema(true, false, "Wait for a job-owned TCP port at startup."),
                 )
                 .build_req(&["command"]),
         ),
@@ -437,7 +437,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
             READ_ONLY_ANNOTATIONS,
             Obj::new()
                 .nonempty("job_id", "Target job ID.")
-                .p("job_ids", prop_arr(1, MAX_BATCH_COMMANDS, json!({"type":"string","minLength":1,"maxLength":128}), "Distinct IDs instead of job_id. Exit status only, with mode and wait_ms."))
+                .p("job_ids", prop_arr(1, MAX_BATCH_COMMANDS, json!({"type":"string","minLength":1,"maxLength":128}), "Distinct IDs. Exit status in input order, with mode and wait_ms."))
                 .enm("mode", &["any", "all"], "For job_ids, wait for any or all (default) exits.")
                 .int("wait_ms", 1, MAX_JOB_WAIT_MS, wait_ms_desc)
                 .offsets()
@@ -466,6 +466,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
                 )
                 .str("cwd", "Filter by working directory.")
                 .bool("include_logs", "Include retained logs.")
+                .str_len("result_cursor", 32, 32, "Next handle page from this session. Supply alone.")
                 .build(),
         ),
         tool_entry(

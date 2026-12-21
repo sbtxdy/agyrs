@@ -3,52 +3,41 @@
 use super::{PreparedRead, ReadBody, ReadJobRequest, ReadResume, forward_log_pages};
 use crate::jobs::read_pages::select_pages_with_snapshot;
 use crate::jobs::service::build_target_payload;
-use crate::shared::present::ShellWireBudget;
+use crate::shared::present::{
+    FIT_SEARCH_TOLERANCE, ShellWireBudget, binary_search_budget, compact_object, estimate_fit_probe,
+};
 use crate::shared::settings::configured_preview_bytes;
 use serde_json::{Map, Value};
 
-/// Re-render a paged log window when JSON escaping or structuredContent duplication makes the
-/// initially suggested raw page exceed the final MCP wire budget. The next byte offset is rebuilt
-/// from the shorter page so continuation never skips bytes.
-pub(super) fn refit_paged_body_to_wire(
+/// Fit the actual response, including the cursor. Even the first filtered read is a
+/// forward page. Clipping its text after computing the offsets skips matches.
+pub(super) fn finish_read(
     req: &ReadJobRequest,
     prepared: &PreparedRead,
-    body: &mut ReadBody,
+    mut body: ReadBody,
     wire_budget: Option<ShellWireBudget>,
     add_cursor: bool,
-) {
-    let Some(wire) = wire_budget else { return };
-    if !req.is_paging() || body.render_opts.summary || body.raw_window_skipped {
-        return;
-    }
+) -> Value {
     let target = &prepared.target;
-    // `add_cursor` appends continuation metadata after this function returns. Probe that final
-    // shape before deciding the page already fits, otherwise the wrapper can clip the page after
-    // its offsets were computed.
-    let final_payload = if add_cursor {
-        let cursor_body = ReadBody {
-            payload: body.payload.clone(),
-            resume: body.resume.clone(),
-            render_opts: body.render_opts.clone(),
-            observation: Map::new(),
-            pages_snapshot: None,
-            page_tail_bytes: body.page_tail_bytes,
-            raw_window_skipped: false,
-        };
-        let mut payload = cursor_body.payload.clone();
-        if let (Some(map), Value::Object(metadata)) = (
-            payload.as_object_mut(),
-            crate::jobs::read_pages::continuation(req, target, &cursor_body),
-        ) {
-            sync_read_hint_with_cursor(map, &metadata);
-            map.extend(metadata);
+    let finish = |page: &mut ReadBody| {
+        if add_cursor {
+            let metadata = crate::jobs::read_pages::continuation(req, target, page);
+            if let (Some(map), Value::Object(metadata)) = (page.payload.as_object_mut(), metadata) {
+                if wire_budget.is_some() && !page.raw_window_skipped {
+                    sync_read_hint_with_cursor(map, &metadata);
+                }
+                map.extend(metadata);
+            }
         }
-        payload
-    } else {
-        body.payload.clone()
     };
-    if wire.fits(&final_payload, false) {
-        return;
+    // A complete unfitted window may need a hint again after a shorter render.
+    let read_hint = body.payload.get("read_hint").cloned();
+    finish(&mut body);
+    let Some(wire) = wire_budget else {
+        return body.payload;
+    };
+    if body.render_opts.summary || body.raw_window_skipped || wire.fits(&body.payload, false) {
+        return body.payload;
     }
     let initial = body
         .render_opts
@@ -56,12 +45,16 @@ pub(super) fn refit_paged_body_to_wire(
         .or(body.page_tail_bytes)
         .unwrap_or_else(configured_preview_bytes);
     if initial == 0 {
-        return;
+        return body.payload;
     }
-    let render = |tail_bytes: usize| -> (Value, ReadResume) {
+    let render = |tail_bytes: usize| -> Value {
         let mut opts = body.render_opts.clone();
         opts.tail_bytes = Some(tail_bytes);
-        let pages = if opts.strip_ansi
+        // A first-page filter is forward, whereas passing tail_bytes without offsets
+        // to a fresh scan would reverse the selection. Reuse the original snapshot.
+        let pages = if let Some(snapshot) = &body.pages_snapshot {
+            Some(snapshot.render(tail_bytes))
+        } else if opts.strip_ansi
             && req.options.filter_regex.is_none()
             && req.options.tail_lines.is_none()
             && (opts.offset_bytes.is_some() || opts.stderr_offset_bytes.is_some())
@@ -85,80 +78,161 @@ pub(super) fn refit_paged_body_to_wire(
         }
         // Preserve the hint emitted by the regular fit path. The cursor is added below and both
         // pieces are measured together, matching the payload returned by read_prepared_job.
-        if let Some(hint) = body.payload.get("read_hint") {
+        if let Some(hint) = &read_hint {
             map.insert("read_hint".to_string(), hint.clone());
         }
-        let resume = ReadResume::from_pages(pages.as_ref());
-        let mut payload = Value::Object(map);
-        if add_cursor {
-            let cursor_body = ReadBody {
-                payload: payload.clone(),
-                resume: resume.clone(),
-                render_opts: opts,
-                observation: Map::new(),
-                pages_snapshot: None,
-                page_tail_bytes: Some(tail_bytes),
-                raw_window_skipped: false,
-            };
-            if let (Some(map), Value::Object(metadata)) = (
-                payload.as_object_mut(),
-                crate::jobs::read_pages::continuation(req, target, &cursor_body),
-            ) {
-                sync_read_hint_with_cursor(map, &metadata);
-                map.extend(metadata);
-            }
-        }
-        (payload, resume)
+        let mut page = ReadBody {
+            payload: Value::Object(map),
+            resume: ReadResume::from_pages(pages.as_ref()),
+            render_opts: opts,
+            observation: Map::new(),
+            pages_snapshot: None,
+            page_tail_bytes: Some(tail_bytes),
+            replay_page_bytes: body.replay_page_bytes,
+            raw_window_skipped: false,
+        };
+        finish(&mut page);
+        page.payload
     };
 
-    let search_fit = |budget: ShellWireBudget| -> Option<(Value, ReadResume, usize)> {
-        let mut lo = 1usize;
-        let mut hi = initial;
-        let mut best: Option<(Value, ReadResume, usize)> = None;
-        while lo <= hi {
-            let mid = lo + (hi - lo) / 2;
-            let (candidate, resume) = render(mid);
-            if budget.fits(&candidate, false) {
-                best = Some((candidate, resume, mid));
-                lo = mid.saturating_add(1);
-            } else {
-                hi = mid.saturating_sub(1);
+    let search_fit = |budget: ShellWireBudget, brief: bool| {
+        let page = |bytes| {
+            let mut candidate = render(bytes);
+            if brief {
+                trim_page_metadata(&mut candidate);
             }
+            candidate
+        };
+        let try_page = |bytes| {
+            let candidate = page(bytes);
+            budget.fits(&candidate, false).then_some(candidate)
+        };
+        let mut hi = initial.min(budget.max_wire_bytes);
+        // A forward page need not spend more room on a second copy of its
+        // cursor than on output. Keep the initial preview's replay hint.
+        let mut lo = if brief {
+            1
+        } else {
+            let duplicate = read_hint
+                .as_ref()
+                .and_then(Value::as_str)
+                .filter(|_| req.is_paging() && add_cursor)
+                .map_or(0, str::len);
+            hi.min(FIT_SEARCH_TOLERANCE.max(duplicate))
+        };
+        let first = page(lo);
+        let used = budget.measured_bytes(&first, false);
+        if used > budget.max_wire_bytes {
+            return None;
         }
-        best
+        // Raw pages commonly have one byte per character. Probe the remaining
+        // frame capacity once, falling back to bisection for escaping/encoding.
+        if !body.render_opts.strip_ansi
+            && budget.selected_stream.is_some()
+            && let Some(probe) = estimate_fit_probe(
+                lo,
+                hi,
+                budget.max_wire_bytes,
+                used,
+                1 + usize::from(budget.include_structured),
+            )
+        {
+            if let Some(candidate) = try_page(probe) {
+                return Some(candidate);
+            }
+            hi = probe - 1;
+        }
+        Some(binary_search_budget(
+            &mut lo, &mut hi, first, None, try_page,
+        ))
     };
 
-    let mut best = search_fit(wire);
-    // When a structuredContent-enabled host has a tight cap (e.g. 1 KiB), even a 1-byte page
-    // cannot fit twice (text + structuredContent). The outer MCP wrapper drops structuredContent
-    // once the combined envelope exceeds the host limit, so refit against that text-only wire
-    // budget here so `next_offset`, `remaining`, `complete`, and `cursor` stay exact instead of
-    // handing an oversized page to emergency wrapper clipping.
-    if best.is_none() && wire.include_structured {
-        let text_only = wire.without_structured();
-        if text_only.fits(&final_payload, false) {
-            return;
+    if let Some(page) = search_fit(wire, false) {
+        return page;
+    }
+    // The MCP wrapper may omit the structured duplicate on small hosts.
+    let text_only = wire.without_structured();
+    if wire.include_structured {
+        if text_only.fits(&body.payload, false) {
+            return body.payload;
         }
-        best = search_fit(text_only);
+        if let Some(page) = search_fit(text_only, false) {
+            return page;
+        }
     }
-    if let Some((payload, resume, tail_bytes)) = best {
-        body.payload = payload;
-        body.resume = resume;
-        body.render_opts.tail_bytes = Some(tail_bytes);
-        body.page_tail_bytes = Some(tail_bytes);
+    // At 1 KiB even an empty non-compact page can exceed the cap. Keep both
+    // streams and their exact positions ahead of repeated job metadata.
+    trim_page_metadata(&mut body.payload);
+    if text_only.fits(&body.payload, false) {
+        return body.payload;
     }
+    if let Some(page) = search_fit(text_only, true) {
+        return page;
+    }
+    // A large filter may itself exceed the entire frame. Never let a generic
+    // text clip advertise the original offsets or a successful final page.
+    let mut page = body.payload;
+    if let Some(map) = page.as_object_mut() {
+        map.retain(|k, _| {
+            matches!(
+                k.as_str(),
+                "job_id" | "log_id" | "exit_code" | "status" | "wait_reason" | "timed_out"
+            )
+        });
+        map.insert("truncated".into(), Value::Bool(true));
+        map.insert("complete".into(), Value::Bool(false));
+        let hint = if add_cursor {
+            "Retry log_read at the same offset with one stream or a shorter filter. The page and cursor exceed AGYRS_MAX_INLINE_BYTES."
+        } else {
+            "The response exceeds AGYRS_MAX_INLINE_BYTES. Request one stream or a shorter filter."
+        };
+        map.insert("hint".into(), Value::String(hint.into()));
+    }
+    page
 }
 
-pub(super) fn sync_read_hint_with_cursor(
-    payload: &mut Map<String, Value>,
-    metadata: &Map<String, Value>,
-) {
+fn trim_page_metadata(payload: &mut Value) {
+    let Some(map) = payload.as_object_mut() else {
+        return;
+    };
+    *map = compact_object(std::mem::take(map), false);
+    if map.get("cursor").is_some_and(Value::is_object)
+        || map.get("complete") == Some(&Value::Bool(true))
+    {
+        map.shift_remove("read_hint");
+    }
+    for key in [
+        "command",
+        "cwd",
+        "shell",
+        "pid",
+        "mode",
+        "started_at",
+        "ended_at",
+        "duration_ms",
+        "timeout_ms",
+        "log_path",
+        "stdout_log_path",
+        "stderr_log_path",
+        "audit_id",
+        "stdout_readable_bytes",
+        "stderr_readable_bytes",
+    ] {
+        map.shift_remove(key);
+    }
+    map.insert("summary_truncated".into(), Value::Bool(true));
+}
+
+fn sync_read_hint_with_cursor(payload: &mut Map<String, Value>, metadata: &Map<String, Value>) {
     // A cursor is sufficient continuation metadata for pages that already fit. Preserve the
     // compact response shape by only rewriting a hint when the regular read fitter emitted one.
     if !payload.contains_key("read_hint") {
         return;
     }
     let Some(cursor) = metadata.get("cursor").and_then(Value::as_object) else {
+        if metadata.get("complete") == Some(&Value::Bool(true)) {
+            payload.shift_remove("read_hint");
+        }
         return;
     };
     let (Some(tool), Some(arguments)) = (

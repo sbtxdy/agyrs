@@ -366,6 +366,313 @@ test('omitted source jump replays the original log at the advertised byte offset
   assert.equal(page.stdout, middle)
 })
 
+async function shellWithinLimit(client, name, args, limit) {
+  const id = client.nextId
+  const result = await call(client, name, args)
+  const bytes = Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result }))
+  assert.ok(bytes <= limit, name + ' used ' + bytes + ' bytes on the wire, limit ' + limit)
+  assert.ok(!result.isError, text(result))
+  const body = JSON.parse(text(result))
+  if (result.structuredContent) assert.deepEqual(result.structuredContent, body)
+  return body
+}
+
+for (const [host, template, limit] of [
+  ['codex-mcp-client', 'codex/mcp.json', 16384],
+  ['Antigravity', 'plugin/mcp_config.template.json', 10200],
+]) {
+  test('log_read first page and cursor preserve every error on ' + host, options, async t => {
+    const { env } = JSON.parse(readFileSync(new URL('../../' + template, import.meta.url), 'utf8')).mcpServers.agyrs
+    const { client, dir } = await connect(t, [], tmpdir(), { AGYRS_MAX_INLINE_BYTES: null, ...env }, host)
+    const error = '{"module":"company::ui::render","file":"src/components/button.rs","cause":"missing config.json","status":"failed"}'
+    const raw = Array.from({ length: 200 }, (_, i) => 'ERROR ' + String(i + 1).padStart(3, '0') + ': ' + error + '\n').join('')
+    writeFileSync(join(dir, 'errors.txt'), raw)
+    const run = await shellWithinLimit(client, 'exec', { cwd: dir, command: 'cat errors.txt' }, limit)
+    assert.equal(run.exit_code, 0)
+    assert.ok(run.log_id && run.truncated)
+
+    const read = args => shellWithinLimit(client, 'log_read', args, limit)
+    const target = { log_id: run.log_id, stream: 'stdout' }
+    const replay = async args => {
+      let rebuilt = ''
+      let pages = 0
+      for (;;) {
+        const page = await read(args)
+        pages++
+        assert.ok(page.stdout && pages <= 200)
+        if (pages === 1) assert.match(page.stdout.slice(0, 10), /^ERROR 001:/)
+        if (args.options?.filter_regex) assert.equal(page.match_count.stdout, page.stdout.match(/^ERROR /gm)?.length)
+        rebuilt += page.stdout
+        assert.equal(page.remaining, Buffer.byteLength(raw) - Buffer.byteLength(rebuilt))
+        if (page.complete) break
+        assert.equal(page.cursor.tool, 'log_read')
+        const next = page.cursor.arguments
+        assert.equal(next.log_id, run.log_id)
+        assert.ok(next.offset_bytes > (args.offset_bytes ?? 0))
+        assert.equal(next.offset_bytes, Buffer.byteLength(rebuilt))
+        if (args.options?.filter_regex) assert.equal(next.options.filter_regex, 'ERROR')
+        if (page.read_hint) assert.deepEqual(JSON.parse(page.read_hint.slice('log_read '.length)), next)
+        args = next
+      }
+      assert.ok(pages > 1)
+      assert.ok(rebuilt.endsWith('ERROR 200: ' + error + '\n'))
+      assert.equal(rebuilt, raw)
+    }
+
+    const filtered = { ...target, options: { filter_regex: 'ERROR' } }
+    await t.test('filtered first page', () => replay(filtered))
+    await t.test('explicit filtered offset zero', () => replay({ ...filtered, offset_bytes: 0 }))
+    await t.test('ordinary tail offset and replay', async () => {
+      const tail = await read(target)
+      assert.ok(tail.stdout && raw.endsWith(tail.stdout))
+      assert.equal(tail.stdout_offset, Buffer.byteLength(raw) - Buffer.byteLength(tail.stdout))
+      assert.equal(tail.cursor.tool, 'log_read')
+      assert.equal(tail.cursor.arguments.offset_bytes, 0)
+      await replay(tail.cursor.arguments)
+    })
+    await t.test('line and filtered tail previews keep the delivered offset and replay from zero', async () => {
+      for (const options of [{ tail_lines: 200 }, { tail_lines: 200, filter_regex: 'ERROR' }]) {
+        const tail = await read({ ...target, options })
+        assert.ok(tail.stdout && raw.endsWith(tail.stdout))
+        assert.equal(tail.stdout_offset, Buffer.byteLength(raw) - Buffer.byteLength(tail.stdout))
+        if (options.filter_regex) assert.equal(tail.match_count.stdout, tail.stdout.match(/^ERROR /gm).length)
+        assert.equal(tail.remaining, Buffer.byteLength(raw))
+        assert.equal(tail.cursor.tool, 'log_read')
+        assert.equal(tail.cursor.arguments.offset_bytes, 0)
+        assert.ok(tail.cursor.arguments.options.tail_bytes < limit)
+        await replay(tail.cursor.arguments)
+      }
+    })
+  })
+}
+
+const noncompact = {
+  AGYRS_SHELL_COMPACT_DEFAULT: '0',
+  AGYRS_SHELL_STRUCTURED_CONTENT: '1',
+}
+
+async function replayLog(client, args, limit, expected, preview = {}) {
+  const total = Buffer.byteLength(expected.stdout) + Buffer.byteLength(expected.stderr || '')
+  let stdout = (preview.stdout || '').slice(0, args.offset_bytes ?? 0)
+  let stderr = (preview.stderr || '').slice(0, args.stderr_offset_bytes ?? 0)
+  for (;;) {
+    const page = await shellWithinLimit(client, 'log_read', args, limit)
+    assert.ok(page.stdout || page.stderr, 'log_read made no progress')
+    stdout += page.stdout || ''
+    stderr += page.stderr || ''
+    assert.ok(expected.stdout.startsWith(stdout))
+    assert.ok((expected.stderr || '').startsWith(stderr))
+    assert.equal(page.remaining, total - Buffer.byteLength(stdout) - Buffer.byteLength(stderr))
+    if (page.complete) {
+      assert.ok(!page.cursor)
+      break
+    }
+    assert.equal(page.cursor.tool, 'log_read')
+    const next = page.cursor.arguments
+    assert.equal(next.log_id, args.log_id)
+    assert.notDeepEqual(next, args)
+    if (page.read_hint) assert.deepEqual(JSON.parse(page.read_hint.slice('log_read '.length)), next)
+    if (next.offset_bytes != null) assert.equal(next.offset_bytes, Buffer.byteLength(stdout))
+    if (next.stderr_offset_bytes != null) assert.equal(next.stderr_offset_bytes, Buffer.byteLength(stderr))
+    args = next
+  }
+  assert.equal(stdout, expected.stdout)
+  assert.equal(stderr, expected.stderr || '')
+}
+
+test('noncompact 1 KiB log_read advances both streams and returns finished job output', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), { ...noncompact, AGYRS_MAX_INLINE_BYTES: '1024' })
+  const invoke = (name, args) => shellWithinLimit(client, name, args, 1024)
+  await t.test('follow the dual stream hint through every byte', async () => {
+    const run = await invoke('exec', {
+      cwd: dir, command: 'printf "%05000d" 0; printf "%05000d" 1 >&2; exit 3',
+    })
+    assert.equal(run.exit_code, 3)
+    assert.ok(run.truncated && run.log_id)
+    assert.match(run.read_hint, /^log_read /)
+    const hint = JSON.parse(run.read_hint.slice('log_read '.length))
+    assert.equal(hint.log_id, run.log_id)
+    assert.equal(hint.stream, 'both')
+    const expected = { stdout: '0'.repeat(5000), stderr: '1'.padStart(5000, '0') }
+    await replayLog(client, hint, 1024, expected, run)
+    for (const [paged, tail] of [['offset_bytes', 'stderr_offset_bytes'], ['stderr_offset_bytes', 'offset_bytes']]) {
+      const preview = await invoke('log_read', { log_id: run.log_id, [paged]: 0 })
+      const next = preview.cursor.arguments
+      assert.ok(next[paged] > 0)
+      assert.equal(next[tail], 0, 'replay the other stream from its beginning')
+      await replayLog(client, next, 1024, expected, preview)
+    }
+  })
+
+  await t.test('filtered progress output keeps visible offsets on both streams', async () => {
+    const lines = Array.from({ length: 12 }, (_, i) => 'ERROR ' + String(i).padStart(3, '0') + 'z'.repeat(155) + '\n')
+    writeFileSync(join(dir, 'progress.txt'), lines.map(line => 'progress\r' + line).join(''))
+    const { job_id } = await invoke('job_start', { cwd: dir, command: 'cat progress.txt; cat progress.txt >&2' })
+    assert.ok(job_id)
+    const wait = await invoke('job_wait', { job_id, wait_ms: 5000, include_output: false })
+    assert.equal(wait.exit_code, 0)
+    const options = { filter_regex: 'ERROR', case_sensitive: true, context_lines: 2 }
+    let args = { job_id, stream: 'both', options }
+    let stdout = '', stderr = ''
+    const expected = lines.join('')
+    for (let n = 0; ; n++) {
+      const page = await invoke('log_read', args)
+      assert.ok(n < 100 && (page.stdout || page.stderr), 'cursor did not progress')
+      stdout += page.stdout || ''
+      stderr += page.stderr || ''
+      assert.ok(expected.startsWith(stdout) && expected.startsWith(stderr), 'content skipped or duplicated')
+      if (page.complete) break
+      assert.equal(page.cursor.tool, 'log_read')
+      assert.notDeepEqual(page.cursor.arguments, args)
+      args = page.cursor.arguments
+      assert.equal(args.job_id, job_id)
+      assert.equal(args.options.filter_regex, options.filter_regex)
+    }
+    assert.equal(stdout, expected)
+    assert.equal(stderr, expected)
+
+    // A filter alone can exceed the whole frame. No generic text clip may
+    // claim that the original page (or any prefix of it) was delivered.
+    const oversized = await invoke('log_read', {
+      job_id, options: { filter_regex: 'ERROR|' + 'x'.repeat(1000) },
+    })
+    assert.equal(oversized.job_id, job_id)
+    assert.equal(oversized.truncated, true)
+    assert.equal(oversized.complete, false)
+    assert.ok(!oversized.cursor && !oversized.next_offset && !oversized.next_stderr_offset)
+    assert.match(oversized.hint, /log_read.*filter/)
+  })
+
+  const { job_id } = await invoke('job_start', { cwd: dir, command: 'echo hello' })
+  assert.ok(job_id)
+  for (const [name, args] of [
+    ['job_wait', { job_id, wait_ms: 5000 }],
+    ['log_read', { job_id, offset_bytes: 0 }],
+    ['log_read', { job_id, offset_bytes: 0, stream: 'stdout' }],
+  ]) {
+    await t.test(name + ' ' + (args.stream || 'all streams'), async () => {
+      const page = await invoke(name, args)
+      assert.equal(page.exit_code, 0)
+      assert.equal(page.stdout, 'hello\n')
+      assert.equal(page.complete, true)
+      assert.ok(!page.cursor && !page.truncated)
+      assert.ok(!page.read_hint)
+    })
+  }
+})
+
+test('a wire-clipped last line replays the requested tail across the preview limit', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), { ...noncompact, AGYRS_MAX_INLINE_BYTES: '1024' })
+  // The last 32 lines exceed the default 16 KiB preview before the 1 KiB wire fit.
+  const lines = Array.from({ length: 35 }, (_, i) => 'X' + String(i).padStart(3, '0') + 'z'.repeat(510) + '\n')
+  writeFileSync(join(dir, 'lines.txt'), lines.join(''))
+  const run = await shellWithinLimit(client, 'exec', { cwd: dir, command: 'cat lines.txt' }, 1024)
+  assert.ok(run.log_id)
+  for (const options of [{ tail_lines: 32 }, { tail_lines: 32, filter_regex: 'X' }, { tail_lines: 9 }, { tail_lines: 1 }]) {
+    const tail = await shellWithinLimit(client, 'log_read', { log_id: run.log_id, stream: 'stdout', options }, 1024)
+    const expected = lines.slice(-options.tail_lines).join('')
+    assert.ok(tail.stdout && lines.at(-1).endsWith(tail.stdout))
+    assert.equal(tail.remaining, expected.length)
+    assert.equal(tail.cursor.arguments.offset_bytes, lines.join('').length - expected.length)
+    let replayed = ''
+    let page = tail
+    while (!page.complete) {
+      assert.equal(page.cursor.tool, 'log_read')
+      page = await shellWithinLimit(client, 'log_read', page.cursor.arguments, 1024)
+      assert.ok(page.stdout)
+      replayed += page.stdout
+      assert.ok(expected.startsWith(replayed))
+    }
+    assert.equal(replayed, expected)
+  }
+})
+
+test('a small filtered tail preview does not cap all forward replay pages', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), { ...compact, AGYRS_MAX_INLINE_BYTES: '1024' })
+  const lines = Array.from({ length: 119 }, (_, i) => 'X' + String(i).padStart(3, '0') + 'z'.repeat(510) + '\n')
+  writeFileSync(join(dir, 'lines.txt'), lines.join(''))
+  const run = await shellWithinLimit(client, 'exec', { cwd: dir, command: 'cat lines.txt' }, 1024)
+  assert.ok(run.log_id)
+  const expected = lines.slice(-90).join('')
+  const tail = await shellWithinLimit(client, 'log_read', {
+    log_id: run.log_id, stream: 'stdout', options: { tail_lines: 90, filter_regex: 'X' },
+  }, 1024)
+  assert.equal(tail.remaining, expected.length)
+  const first = await shellWithinLimit(client, 'log_read', tail.cursor.arguments, 1024)
+  assert.ok(expected.startsWith(first.stdout))
+  assert.ok(first.stdout.length > tail.stdout.length, 'forward reads have room for more than the preview')
+  assert.equal(first.remaining, expected.length - first.stdout.length)
+})
+
+test('compact 1 KiB log_read fits short output before paging and advances both streams', options, async t => {
+  for (const structured of ['0', '1']) {
+    const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), {
+      AGYRS_SHELL_COMPACT_DEFAULT: '1', AGYRS_SHELL_STRUCTURED_CONTENT: structured, AGYRS_MAX_INLINE_BYTES: '1024',
+    })
+    const invoke = (name, args) => shellWithinLimit(client, name, args, 1024)
+    for (const size of [6, 500]) {
+      const { job_id } = await invoke('job_start', {
+        cwd: dir, command: `printf "%0${size}d" 1; printf "%0${size}d" 2 >&2`,
+      })
+      assert.ok(job_id)
+      const wait = await invoke('job_wait', { job_id, wait_ms: 5000, include_output: false })
+      assert.equal(wait.exit_code, 0)
+      const args = { job_id, offset_bytes: 0, stderr_offset_bytes: 0 }
+      const first = await invoke('log_read', args)
+      if (size === 6) assert.equal(first.complete, true, JSON.stringify(first))
+      else assert.ok(first.stdout.length > 1 && first.stderr.length > 1, JSON.stringify(first))
+      await replayLog(client, args, 1024, { stdout: '1'.padStart(size, '0'), stderr: '2'.padStart(size, '0') })
+    }
+  }
+})
+
+test('settled log has no stale continuation after dropping the structured duplicate', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), { ...noncompact, AGYRS_MAX_INLINE_BYTES: '1800' })
+  const invoke = (name, args) => shellWithinLimit(client, name, args, 1800)
+  const { job_id } = await invoke('job_start', { cwd: dir, command: 'printf "%0160d" 1' })
+  const wait = await invoke('job_wait', { job_id, wait_ms: 5000, include_output: false })
+  assert.equal(wait.exit_code, 0)
+  const page = await invoke('log_read', { job_id, offset_bytes: 0 })
+  assert.equal(page.stdout, '1'.padStart(160, '0'))
+  assert.equal(page.complete, true)
+  assert.ok(!page.cursor && !page.read_hint)
+})
+
+test('noncompact exec_batch preserves every output or a recoverable log', options, async t => {
+  for (const [limit, count, width] of [[9800, 16, 320], [1024, 3, 8]]) {
+    await t.test(count + ' items within ' + limit + ' bytes', async t => {
+      const extra = { ...noncompact, AGYRS_MAX_INLINE_BYTES: String(limit) }
+      const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), extra)
+      const outputs = Array.from({ length: count }, (_, i) => ('sample-' + i).padEnd(width, 'X'))
+      const commands = outputs.map((value, i) => ({ command: 'printf x >> count-' + i + '; echo ' + value }))
+      const seen = new Set()
+      let args = { cwd: dir, commands }
+      for (;;) {
+        const page = await shellWithinLimit(client, 'exec_batch', args, limit)
+        assert.equal(page.succeeded, count)
+        assert.ok(page.results?.length)
+        for (const row of page.results) {
+          assert.ok(!seen.has(row.index) && outputs[row.index])
+          seen.add(row.index)
+          assert.equal(row.exit_code, 0)
+          const stdout = outputs[row.index] + '\n'
+          if (row.stdout === stdout) continue
+          assert.ok(row.truncated || row.output_omitted, 'unmarked output loss at index ' + row.index)
+          assert.ok(row.log_id, 'missing retained log at index ' + row.index)
+          await replayLog(client, { log_id: row.log_id, stream: 'stdout', offset_bytes: 0 }, limit, { stdout })
+        }
+        if (!page.cursor) break
+        assert.equal(page.cursor.tool, 'exec_batch')
+        assert.equal(page.remaining, count - seen.size)
+        args = page.cursor.arguments
+        assert.ok(args.result_cursor)
+      }
+      assert.equal(seen.size, count)
+      for (const i of seen) assert.equal(readFileSync(join(dir, 'count-' + i), 'utf8'), 'x')
+    })
+  }
+})
+
 test('compact non-tail batches stay within wire budget under escaping, reservations, and paging', options, async t => {
   for (const [label, limit, build] of [
     ['1024 plain ASCII', 1024, dir => {

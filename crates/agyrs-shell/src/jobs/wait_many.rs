@@ -1,6 +1,7 @@
 use super::JobRegistry;
 use crate::exec::Heartbeat;
 use crate::shared::limits::HEARTBEAT_MS;
+use crate::shared::present::ShellWireBudget;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::task::JoinSet;
@@ -15,6 +16,7 @@ pub(crate) async fn wait_many(
     wait_ms: u64,
     cancel: CancellationToken,
     heartbeat: Option<&dyn Heartbeat>,
+    wire: ShellWireBudget,
 ) -> Value {
     let jobs: Vec<_> = ids.iter().map(|id| registry.get_job(id)).collect();
     let mut pending = JoinSet::new();
@@ -60,5 +62,67 @@ pub(crate) async fn wait_many(
     } else if reason == "settled" {
         reason = "unknown";
     }
-    json!({"mode":mode,"condition_met":condition_met,"complete":complete,"wait_reason":reason,"exited":count,"jobs":rows})
+    let result = json!({"mode":mode,"condition_met":condition_met,"complete":complete,"wait_reason":reason,"exited":count,"jobs":rows});
+    fit_outcomes(result, wire.without_structured())
+}
+
+fn fit_outcomes(mut result: Value, wire: ShellWireBudget) -> Value {
+    if wire.fits(&result, false) {
+        return result;
+    }
+    // IDs are already known to this caller. Never drop a row or count a missing job as an exit.
+    result["by_input_order"] = json!(true);
+    for row in result["jobs"].as_array_mut().expect("wait outcomes") {
+        row.as_object_mut().expect("wait outcome").remove("job_id");
+    }
+    if wire.fits(&result, false) {
+        return result;
+    }
+    for row in result["jobs"].as_array_mut().expect("wait outcomes") {
+        row.as_object_mut()
+            .expect("wait outcome")
+            .retain(|key, value| {
+                matches!(key.as_str(), "status" | "exit_code")
+                    || (key == "status_known" && value == false)
+            });
+    }
+    if !wire.fits(&result, false) {
+        // Sixteen full-width Windows exit codes can exhaust a 1 KiB frame.
+        let statuses: Vec<_> = result["jobs"]
+            .as_array_mut()
+            .expect("wait outcomes")
+            .iter_mut()
+            .map(|row| row.as_object_mut().expect("wait outcome").remove("status"))
+            .collect();
+        result["statuses"] = json!(statuses);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::limits::MAX_BATCH_COMMANDS;
+
+    #[test]
+    fn largest_wait_keeps_full_width_exit_codes_and_status_at_one_kib() {
+        let wire = ShellWireBudget::new(1024, false, false);
+        let jobs: Vec<_> = (0..MAX_BATCH_COMMANDS)
+            .map(|i| {
+                json!({"job_id": format!("job-{i:019}"), "status_known":true,
+                "status":"exited", "exit_code":i32::MIN + i as i32})
+            })
+            .collect();
+        let result = fit_outcomes(
+            json!({"mode":"all","condition_met":true,
+            "complete":true,"wait_reason":"exited","exited":jobs.len(),"jobs":jobs}),
+            wire,
+        );
+        assert!(wire.fits(&result, false));
+        assert_eq!(result["by_input_order"], true);
+        for (index, expected) in jobs.iter().enumerate() {
+            assert_eq!(result["jobs"][index]["exit_code"], expected["exit_code"]);
+            assert_eq!(result["statuses"][index], expected["status"]);
+        }
+    }
 }

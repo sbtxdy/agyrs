@@ -308,7 +308,7 @@ pub(crate) async fn run_batch_with_ctx(
     } = ctx;
     let mut items: Arc<[PreparedBatchItem]> = Arc::from(items);
     let log_read = can_read_logs(service);
-    if compact_screen_budget.is_none() && log_read && items.len() > 1 {
+    if compact_screen_budget.is_none() && log_read && (wire_budget.is_some() || items.len() > 1) {
         // Structured replies have no screen limit. Keep raw channels available for a
         // possible continuation without fitting the item or changing summary budgets.
         for item in Arc::make_mut(&mut items) {
@@ -447,13 +447,7 @@ pub(crate) async fn run_batch_with_ctx(
 
     let limits = compact_screen_budget
         .map(|screen| BatchBudget::new(screen, service.host_profile().inline_max_bytes))
-        .or_else(|| {
-            let wire = wire_budget?;
-            let initial = serde_json::to_value(&outcome).ok()?;
-            (!wire.fits(&initial, false)).then(|| {
-                BatchBudget::new(wire.max_wire_bytes, service.host_profile().inline_max_bytes)
-            })
-        });
+        .or_else(|| wire_budget.map(BatchBudget::for_wire));
     let mut result = if let Some(limits) = limits {
         fit_batch_to_compact_screen(
             &mut outcome,

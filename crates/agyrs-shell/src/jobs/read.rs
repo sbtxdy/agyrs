@@ -281,6 +281,12 @@ pub async fn read_prepared_job_with_wire(
 
     let log_read = registry.limits().reachable_exits.log_read;
     let add_cursor = log_read && req.ready.is_none() && req.include_output != Some(false);
+    // Only apply a separate screen estimate for a stricter preview limit.
+    // At the wire limit the real cursor is measured below, so reserving its
+    // estimated size twice can leave a single byte for each output stream.
+    let separate_preview = wire_budget.is_none_or(|wire| {
+        !add_cursor || compact_screen_budget.is_some_and(|bytes| bytes < wire.max_wire_bytes)
+    });
     let compact_screen_budget = compact_screen_budget.map(|bytes| {
         if !add_cursor {
             return bytes;
@@ -288,13 +294,15 @@ pub async fn read_prepared_job_with_wire(
         let reserve = 230 + json!(req.options).to_string().len();
         bytes.saturating_sub(reserve.min(bytes / 2))
     });
+    let raw_budget = compact_screen_budget.filter(|_| separate_preview);
     let target = &prepared.target;
     let read = read_target_body(
         req,
         &prepared,
         cancel,
-        compact_screen_budget,
+        raw_budget,
         compactor.is_some(),
+        wire_budget,
     );
     let mut body = match target {
         ReadTarget::Missing => return missing_handle_payload(req, registry),
@@ -309,35 +317,19 @@ pub async fn read_prepared_job_with_wire(
         compactor,
     ) {
         if body.raw_window_skipped {
-            populate_raw_window(req, &prepared, &mut body, compact_screen_budget);
+            populate_raw_window(
+                req,
+                &prepared,
+                &mut body,
+                compact_screen_budget.is_some() || wire_budget.is_some(),
+            );
         }
-        attach_job_read_hint(
-            target,
-            req,
-            &prepared,
-            &mut body,
-            compact_screen_budget,
-            wire_budget,
-        );
+        attach_job_read_hint(target, req, &prepared, &mut body, raw_budget, wire_budget);
     }
-    // Fit after the hint is attached because the hint itself is part of the final wire payload.
-    // Include the continuation cursor in the fit as well. Otherwise the outer MCP wrapper can
-    // clip the page after its offsets were computed, making the next page skip bytes.
-    wire_fit::refit_paged_body_to_wire(req, &prepared, &mut body, wire_budget, add_cursor);
     if !log_read && let Some(map) = body.payload.as_object_mut() {
         map.remove("read_hint");
     }
-    if add_cursor {
-        let page = super::read_pages::continuation(req, target, &body);
-        if let (Some(map), Value::Object(metadata)) = (body.payload.as_object_mut(), page) {
-            if wire_budget.is_some() {
-                wire_fit::sync_read_hint_with_cursor(map, &metadata);
-            }
-            map.extend(metadata);
-        }
-    }
-
-    body.payload
+    wire_fit::finish_read(req, &prepared, body, wire_budget, add_cursor)
 }
 
 pub(super) struct ReadBody {
@@ -347,6 +339,7 @@ pub(super) struct ReadBody {
     pub(super) observation: Map<String, Value>,
     pub(super) pages_snapshot: Option<SelectedPagesSnapshot>,
     pub(super) page_tail_bytes: Option<usize>,
+    pub(super) replay_page_bytes: Option<usize>,
     pub(super) raw_window_skipped: bool,
 }
 
@@ -423,12 +416,12 @@ fn populate_raw_window(
     req: &ReadJobRequest,
     prepared: &PreparedRead,
     body: &mut ReadBody,
-    compact_screen_budget: Option<usize>,
+    fit_to_budget: bool,
 ) {
     let target = &prepared.target;
     let eff_offset = body.render_opts.offset_bytes;
     let eff_stderr_offset = body.render_opts.stderr_offset_bytes;
-    let capture_snapshot = compact_screen_budget.is_some()
+    let capture_snapshot = fit_to_budget
         && !body.render_opts.summary
         && req.compact != Some(false)
         && eff_offset.is_none()
@@ -472,6 +465,7 @@ async fn read_target_body(
     cancel: CancellationToken,
     compact_screen_budget: Option<usize>,
     has_compactor: bool,
+    wire_budget: Option<ShellWireBudget>,
 ) -> ReadBody {
     let target = &prepared.target;
     let readiness = req.ready.is_some();
@@ -575,6 +569,16 @@ async fn read_target_body(
         }
     }
 
+    // A large caller limit is an upper bound. Do not fetch a full spill window
+    // just to discard most of it when presenting an unfiltered raw page.
+    if paging
+        && !strip_ansi
+        && req.options.filter_regex.is_none()
+        && req.options.tail_lines.is_none()
+        && let (Some(wire), Some(bytes)) = (wire_budget, render_opts.tail_bytes.as_mut())
+    {
+        *bytes = (*bytes).min(wire.max_wire_bytes);
+    }
     let skip_raw = crate::jobs::verify_compact::will_attempt_summary(
         target,
         req,
@@ -588,6 +592,7 @@ async fn read_target_body(
         observation,
         pages_snapshot: None,
         page_tail_bytes,
+        replay_page_bytes: None,
         raw_window_skipped: skip_raw,
     };
     if skip_raw {
@@ -601,7 +606,12 @@ async fn read_target_body(
         }
         body.payload = Value::Object(map);
     } else {
-        populate_raw_window(req, prepared, &mut body, compact_screen_budget);
+        populate_raw_window(
+            req,
+            prepared,
+            &mut body,
+            compact_screen_budget.is_some() || wire_budget.is_some(),
+        );
     }
     body
 }

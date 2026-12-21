@@ -15,6 +15,8 @@ use agyrs_core::budget::{
 use agyrs_core::limits::{HostKind, HostProfile};
 use serde_json::{Map, Value, json};
 
+mod batch;
+
 pub(crate) fn resolve_compact_text_budget(
     compact_enabled: bool,
     structured_enabled: bool,
@@ -247,126 +249,6 @@ fn rewind_paged_continuation(
     }
 }
 
-fn compact_batch_result_row(row: &Value) -> Value {
-    let Some(map) = row.as_object() else {
-        return row.clone();
-    };
-    let mut out = Map::new();
-    for key in [
-        "index",
-        "ok",
-        "exit_code",
-        "error_code",
-        "status",
-        "reason",
-        "log_id",
-        "job_id",
-        "truncated",
-    ] {
-        if let Some(value) = map.get(key) {
-            out.insert(key.to_owned(), value.clone());
-        }
-    }
-    Value::Object(out)
-}
-
-fn retain_batch_continuation_fields(
-    map: &Map<String, Value>,
-    is_error: bool,
-    include_structured: bool,
-    max_wire_bytes: usize,
-) -> Value {
-    let mut out = Map::new();
-    for key in [
-        "ok",
-        "all_rejected",
-        "total",
-        "succeeded",
-        "failed",
-        "handed_off",
-        "not_started",
-        "result_cursor",
-        "cursor",
-        "remaining",
-        "complete",
-    ] {
-        if let Some(value) = map.get(key) {
-            out.insert(key.to_owned(), value.clone());
-        }
-    }
-    out.insert("truncated".to_owned(), Value::Bool(true));
-
-    let fits = |candidate: &Map<String, Value>| -> bool {
-        response_wire_len(&wrap_tool_result(
-            Value::Object(candidate.clone()),
-            is_error,
-            include_structured,
-        )) <= max_wire_bytes
-    };
-
-    // Prioritize failing items and items carrying a `log_id`/`job_id` so the caller can always
-    // diagnose failures and recover full output via `log_read` / `job_wait`.
-    let mut kept_handle = out.contains_key("result_cursor") || out.contains_key("cursor");
-    if let Some(rows) = map.get("results").and_then(Value::as_array) {
-        let mut order: Vec<usize> = (0..rows.len()).collect();
-        order.sort_by_key(|&idx| {
-            let row = &rows[idx];
-            let failed = row.get("ok").and_then(Value::as_bool) == Some(false)
-                || row
-                    .get("exit_code")
-                    .and_then(Value::as_i64)
-                    .is_some_and(|c| c != 0)
-                || row.get("error_code").is_some();
-            let has_handle = row.get("log_id").is_some() || row.get("job_id").is_some();
-            (!failed, !has_handle, idx)
-        });
-        let mut kept: Vec<Value> = Vec::new();
-        for idx in order {
-            let compact = compact_batch_result_row(&rows[idx]);
-            let mut trial = out.clone();
-            let mut trial_rows = kept.clone();
-            trial_rows.push(compact.clone());
-            trial.insert("results".to_owned(), Value::Array(trial_rows));
-            if fits(&trial) {
-                kept_handle |= compact.get("log_id").is_some() || compact.get("job_id").is_some();
-                kept.push(compact);
-            }
-        }
-        if !kept.is_empty() {
-            // Restore original batch index order for readability.
-            kept.sort_by_key(|row| row.get("index").and_then(Value::as_u64).unwrap_or(u64::MAX));
-            out.insert("results".to_owned(), Value::Array(kept));
-        }
-    }
-
-    for key in [
-        "failure_summary",
-        "handoff_summary",
-        "not_started_summary",
-        "success_log_summary",
-    ] {
-        if let Some(value) = map.get(key) {
-            let mut trial = out.clone();
-            trial.insert(key.to_owned(), value.clone());
-            if fits(&trial) {
-                out = trial;
-            }
-        }
-    }
-
-    let hint = if kept_handle {
-        "Batch output truncated for the MCP wire budget. Use log_read with item log_id or exec_batch with result_cursor."
-    } else {
-        "Batch output truncated for the MCP wire budget. Reduce batch size or raise AGYRS_MAX_INLINE_BYTES."
-    };
-    let mut with_hint = out.clone();
-    with_hint.insert("hint".to_owned(), Value::String(hint.to_owned()));
-    if fits(&with_hint) {
-        out = with_hint;
-    }
-    Value::Object(out)
-}
-
 fn clip_json_string(text: &str, max_encoded_bytes: usize, keep_tail: bool) -> String {
     if json_string_encoded_len(text) <= max_encoded_bytes {
         return text.to_owned();
@@ -407,7 +289,7 @@ fn retain_continuation_fields(
             || map.contains_key("failure_summary")
             || map.contains_key("total")
         {
-            return retain_batch_continuation_fields(
+            return batch::retain_batch_continuation_fields(
                 map,
                 is_error,
                 include_structured,
@@ -420,6 +302,16 @@ fn retain_continuation_fields(
             "error_code",
             "status",
             "wait_reason",
+            "status_known",
+            "job_id",
+            "still_running",
+            "kill_failed",
+            "timed_out",
+            "discarded",
+            "pid",
+            "port",
+            "owner_pid",
+            "owned_by_job",
             "log_id",
             "audit_id",
             "read_hint",
@@ -448,8 +340,12 @@ fn retain_continuation_fields(
         }
     }
     out.insert("truncated".to_owned(), Value::Bool(true));
-    let has_continuation =
-        out.contains_key("log_id") || out.contains_key("read_hint") || out.contains_key("cursor");
+    let has_continuation = out.get("cursor").is_some_and(Value::is_object)
+        || ["log_id", "read_hint"].iter().any(|key| {
+            out.get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty())
+        });
     out.insert(
         "hint".to_owned(),
         Value::String(
@@ -478,13 +374,20 @@ fn fit_presented_to_wire(
         if response_wire_len(&candidate) <= max_wire_bytes {
             return presented;
         }
+        if let Some(map) = presented.as_object_mut()
+            && map.contains_key("job_id")
+            && (map.shift_remove("command").is_some() || map.shift_remove("cwd").is_some())
+        {
+            map.insert("summary_truncated".into(), Value::Bool(true));
+            continue;
+        }
         let mut path = Vec::new();
         let mut best = None;
         find_longest_clip_path(&presented, None, &mut path, &mut best);
         let Some((path, _)) = best else {
             break;
         };
-        let has_cursor = presented.get("cursor").is_some();
+        let has_cursor = presented.get("cursor").is_some_and(Value::is_object);
         let last_key = path.last().and_then(|segment| match segment {
             PayloadPath::Key(key) => Some(key.clone()),
             PayloadPath::Index(_) => None,
@@ -530,6 +433,25 @@ fn fit_presented_to_wire(
     )) <= max_wire_bytes
     {
         return fallback;
+    }
+    // A verbose read_hint or filter in cursor.arguments must never cost the job control handle.
+    if let Some(mut fields) = fallback
+        .as_object()
+        .filter(|map| map.contains_key("job_id"))
+        .cloned()
+    {
+        for key in ["hint", "read_hint", "cursor"] {
+            fields.shift_remove(key);
+        }
+        let controls = Value::Object(fields);
+        if response_wire_len(&wrap_tool_result(
+            controls.clone(),
+            is_error,
+            include_structured,
+        )) <= max_wire_bytes
+        {
+            return controls;
+        }
     }
     // A very small host limit can leave no room for a full continuation envelope. Keep the
     // machine-readable truncation marker valid JSON and let the caller retry through paging.
@@ -947,6 +869,27 @@ mod tests {
                 .any(|row| row["index"] == 5 && row["log_id"] == "log-item-5"),
             "failing item and log_id must survive 1 KiB batch fallback: {body}"
         );
+    }
+
+    #[test]
+    fn null_cursor_is_not_a_continuation_and_oversized_hints_cannot_hide_an_active_job() {
+        let payload = json!({"status":"running","still_running":true,"job_id":"job-live",
+            "warnings":["w".repeat(1400)],"cursor":null});
+        let fallback = fit_presented_to_wire(payload.clone(), false, false, 1024, false);
+        assert_eq!(fallback["job_id"], "job-live");
+        assert!(
+            !fallback["hint"]
+                .as_str()
+                .unwrap()
+                .contains("supplied continuation")
+        );
+        let mut with_hint = payload;
+        with_hint["read_hint"] = json!("h".repeat(1500));
+        let controls = fit_presented_to_wire(with_hint, false, false, 1024, false);
+        assert_eq!(controls["job_id"], "job-live");
+        assert_eq!(controls["still_running"], true);
+        assert_eq!(controls["status"], "running");
+        assert_eq!(controls["truncated"], true);
     }
 
     #[test]

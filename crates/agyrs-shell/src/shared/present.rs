@@ -509,21 +509,14 @@ impl ShellWireBudget {
     }
 
     pub(crate) fn fits(&self, payload: &Value, is_error: bool) -> bool {
-        // Leave the same small envelope reserve used by the MCP response wrapper. The
-        // foreground result is assembled before `previewOverlap` and host decorations are
-        // attached, so an exact pre-wrapper fit can still trigger a final clipping pass.
+        self.measured_bytes(payload, is_error) <= self.max_wire_bytes
+    }
+
+    pub(crate) fn measured_bytes(&self, payload: &Value, is_error: bool) -> usize {
+        // Include the advertised structured copy and reserve space for late
+        // decorations. Otherwise an apparent fit can skip retaining the log.
         let opts = PresentOptions::new(self.compact, false, self.selected_stream);
-        let fits_with_structured = shell_wire_len(payload, opts, self.include_structured, is_error)
-            .saturating_add(64)
-            <= self.max_wire_bytes;
-        if fits_with_structured {
-            return true;
-        }
-        // The execution path must reserve space for the structured copy when the host advertises
-        // it. The response wrapper may drop that duplicate as a last resort, but treating the
-        // text-only fallback as a fit here would skip log retention and leave callers without a
-        // `log_id`/`read_hint` continuation for an output that crossed the advertised wire cap.
-        false
+        shell_wire_len(payload, opts, self.include_structured, is_error).saturating_add(64)
     }
 }
 

@@ -211,13 +211,21 @@ impl DecodedLine {
             .byte_at(&self.raw, &self.raw_line, self.start, text_idx)
     }
 
-    /// Clip this line's head if its span exceeds `limit`, returning `(vis_from, size, head_clipped)`.
-    pub fn clip_tail_to_limit(&self, limit: usize) -> (usize, usize, bool) {
+    pub(super) fn tail(&self, limit: usize, matched: bool) -> (&str, RetainedLine) {
+        let retain = |offset, size, head_clipped| RetainedLine {
+            start: self.start,
+            offset,
+            size,
+            head_clipped,
+            matched,
+        };
         if self.cursor_rendered {
+            // A redraw has no one-to-one mapping from visible to raw bytes.
             let vf = clip_tail_utf8_start(&self.visible.text, limit);
-            return (vf, self.visible.text.len() - vf, vf > 0);
+            let text = &self.visible.text[vf..];
+            return (text, retain(self.begin, text.len(), vf > 0));
         }
-        let (mut from, mut begin, mut head_clipped) = (self.from, self.begin, false);
+        let (mut from, mut begin) = (self.from, self.begin);
         if self.end.saturating_sub(begin) > limit as u64 {
             let wanted = self.end - limit as u64;
             from = self.index_at_byte(wanted);
@@ -230,13 +238,10 @@ impl DecodedLine {
             } else {
                 self.start
             };
-            head_clipped = begin > self.begin;
         }
-        (
-            self.visible.visible_at_source(from),
-            self.end.saturating_sub(begin) as usize,
-            head_clipped,
-        )
+        let text = &self.visible.text[self.visible.visible_at_source(from)..];
+        let size = self.end.saturating_sub(begin) as usize;
+        (text, retain(begin, size, begin > self.begin))
     }
 
     pub fn forward_byte_span(&self) -> u64 {
@@ -428,8 +433,10 @@ pub(crate) fn push_tail_context_lines(
 
 pub(super) struct RetainedLine {
     pub(super) start: u64,
+    pub(super) offset: u64,
     pub(super) size: usize,
     pub(super) head_clipped: bool,
+    pub(super) matched: bool,
 }
 
 pub(super) struct SelectionState<'a> {
@@ -462,6 +469,7 @@ impl<'a> SelectionState<'a> {
     pub(super) fn discard_first(&mut self) {
         if let Some(first) = self.retained.pop_front() {
             self.bytes = self.bytes.saturating_sub(first.size);
+            self.match_count -= usize::from(first.matched);
         }
         self.output.pop_front();
         if let Some(ref mut kept) = self.kept_lines {
@@ -508,24 +516,17 @@ impl<'a> SelectionState<'a> {
 
         if self.from_end {
             self.last_end = Some(line.end);
-            let (vis_from, size, head_clipped) = line.clip_tail_to_limit(self.limit);
-            if head_clipped {
-                self.clipped = true;
-            }
-            while !self.retained.is_empty() && self.bytes + size > self.limit {
+            let (text, retained) = line.tail(self.limit, matched);
+            self.clipped |= retained.head_clipped;
+            while !self.retained.is_empty() && self.bytes + retained.size > self.limit {
                 self.discard_first();
             }
-            self.output
-                .push_back(line.visible.text[vis_from..].to_string());
-            self.retained.push_back(RetainedLine {
-                start: line.start,
-                size,
-                head_clipped,
-            });
+            self.bytes += retained.size;
+            self.output.push_back(text.to_owned());
+            self.retained.push_back(retained);
             if let Some(ref mut kept) = self.kept_lines {
                 kept.push_back(line.clone());
             }
-            self.bytes += size;
             return true;
         }
 

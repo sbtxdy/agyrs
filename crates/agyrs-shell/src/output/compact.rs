@@ -5,7 +5,7 @@ use super::ansi::strip_ansi;
 use super::channel::OutputChannel;
 use super::encoding::{StreamEncoding, complete_utf8_end, decode_bytes_with_fallback};
 use super::line_scan::RawReader;
-use super::log_lines_fast::DecodedLine;
+use super::log_lines_fast::{DecodedLine, RetainedLine};
 use super::sanitize::{detect_binary_decoded_text, format_binary_placeholder};
 use crate::shared::limits::{MAX_PATTERN_LENGTH, OUTPUT_CAP_BYTES};
 use crate::shared::preview::{clip_json_utf8_bytes, json_content_len};
@@ -521,6 +521,7 @@ pub fn shrink_summary_with(
 
 pub(super) struct SnapshotMeta {
     pub(super) base: LineSelectResult,
+    pub(super) tail_lines_start: Option<u64>,
     pub(super) binary_override: bool,
     pub(super) from_end: bool,
     pub(super) has_filter: bool,
@@ -533,6 +534,7 @@ pub struct TailSelectionSnapshot {
     kept_lines: Vec<DecodedLine>,
     kept_matches: Vec<bool>,
     base: LineSelectResult,
+    tail_lines_start: Option<u64>,
     binary_override: bool,
     from_end: bool,
     has_filter: bool,
@@ -550,6 +552,7 @@ impl TailSelectionSnapshot {
             kept_lines,
             kept_matches,
             base: meta.base,
+            tail_lines_start: meta.tail_lines_start,
             binary_override: meta.binary_override,
             from_end: meta.from_end,
             has_filter: meta.has_filter,
@@ -558,36 +561,53 @@ impl TailSelectionSnapshot {
         }
     }
 
+    /// The initial preview may have evicted whole lines before a smaller wire fit
+    /// clips the head of the last line. Replay from the requested raw line boundary.
+    pub(crate) fn replay_start(&self, page: &LineSelectResult) -> Option<u64> {
+        self.tail_lines_start
+            .filter(|_| page.selection_truncated)
+            .or_else(|| {
+                page.clipped_line_start
+                    .map(|_| self.base.clipped_line_start.unwrap_or(self.base.offset))
+            })
+    }
+
     /// Re-render retained lines under a smaller `tail_bytes` budget purely in memory.
     pub fn render_for_tail_bytes(&self, tail_bytes: usize) -> LineSelectResult {
         if self.binary_override {
             return self.base.clone();
         }
         let limit = tail_bytes.clamp(1, OUTPUT_CAP_BYTES);
+        let mut offset = self.base.offset;
         let mut next_visible_offset = self.base.next_visible_offset;
         let (mut text, mut selection_truncated, clipped_line_start, next_offset, match_count) =
             if self.from_end {
-                let mut kept = VecDeque::with_capacity(self.kept_lines.len());
+                let mut kept: VecDeque<(&str, RetainedLine)> =
+                    VecDeque::with_capacity(self.kept_lines.len());
                 let (mut bytes, mut clipped) = (0usize, self.base.selection_truncated);
-                for line in &self.kept_lines {
-                    let (vf, sz, hc) = line.clip_tail_to_limit(limit);
-                    clipped |= hc;
-                    while !kept.is_empty() && bytes + sz > limit {
-                        bytes = bytes.saturating_sub(kept.pop_front().map_or(0, |(_, _, s, _)| s));
+                for (line, &matched) in self.kept_lines.iter().zip(&self.kept_matches) {
+                    let (text, retained) = line.tail(limit, matched);
+                    clipped |= retained.head_clipped;
+                    while bytes + retained.size > limit
+                        && let Some((_, removed)) = kept.pop_front()
+                    {
+                        bytes -= removed.size;
                         clipped = true;
                     }
-                    kept.push_back((&line.visible.text[vf..], line.start, sz, hc));
-                    bytes += sz;
+                    bytes += retained.size;
+                    kept.push_back((text, retained));
                 }
-                let start = kept.front().and_then(|&(_, s, _, hc)| hc.then_some(s));
+                let start = kept.front().and_then(|(_, line)| {
+                    offset = line.offset;
+                    line.head_clipped.then_some(line.start)
+                });
+                let matches = if self.has_filter {
+                    kept.iter().filter(|(_, line)| line.matched).count()
+                } else {
+                    0
+                };
                 let txt: String = kept.into_iter().map(|(s, ..)| s).collect();
-                (
-                    txt,
-                    clipped,
-                    start,
-                    self.base.next_offset,
-                    self.base.match_count,
-                )
+                (txt, clipped, start, self.base.next_offset, matches)
             } else {
                 let (mut txt, mut bytes, mut matches, mut clipped) =
                     (String::new(), 0usize, 0usize, self.base.selection_truncated);
@@ -623,6 +643,7 @@ impl TailSelectionSnapshot {
         }
         LineSelectResult {
             text,
+            offset,
             next_offset,
             next_visible_offset,
             match_count,
