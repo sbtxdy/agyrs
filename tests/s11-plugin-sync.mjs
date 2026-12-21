@@ -1367,7 +1367,7 @@ export async function s11PluginPackagingAndSync({
           mcpServers: {
             agyrs: {
               command: unifiedCodeBin,
-              args: ["--tools=batch_search,apply_edits,log_read,doctor,diff_impact,job_write", "--eager-tools", "batch_search,doctor,dep_graph,job_write", "--hot-reload", "--ipc"],
+              args: ["--tools=batch_search,apply_edits,log_read,doctor,diff_impact,job_write,repo_map", "--eager-tools", "batch_search,doctor,dep_graph,job_write,repo_map", "--hot-reload", "--ipc"],
               env_vars: ["AGYRS_HOT_RELOAD"],
               env: {
                 AGYRS_MAX_INLINE_BYTES: "9800",
@@ -1378,7 +1378,7 @@ export async function s11PluginPackagingAndSync({
                 AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "9216",
                 AGYRS_SHELL_SCRUB_ENV: "1",
               },
-              tools: { batch_search: { eager: true }, doctor: { eager: true }, diff_impact: { eager: true }, job_write: { eager: true } },
+              tools: { batch_search: { eager: true }, doctor: { eager: true }, diff_impact: { eager: true }, job_write: { eager: true }, repo_map: { eager: true } },
             },
             unrelated: { command: process.execPath },
           },
@@ -1388,6 +1388,7 @@ export async function s11PluginPackagingAndSync({
         assert.match(migrationPreview, /change mcpServers\.agyrs\.args/);
         assert.match(migrationPreview, /remove mcpServers\.agyrs\.tools\.doctor\.eager/);
         assert.match(migrationPreview, /remove mcpServers\.agyrs\.tools\.job_write\.eager/);
+        assert.match(migrationPreview, /remove mcpServers\.agyrs\.tools\.repo_map\.eager/);
         assert.doesNotMatch(migrationPreview, /mcpServers\.unrelated/);
         assert.deepEqual(readJsonNoBom(unifiedMcpPath).parsed, customUnified);
         const secretPath = path.join(baseTmp, "preview-private-value");
@@ -1404,6 +1405,7 @@ export async function s11PluginPackagingAndSync({
         assert.equal(updatedUnified.mcpServers.agyrs.tools.doctor, undefined);
         assert.equal(updatedUnified.mcpServers.agyrs.tools.diff_impact, undefined);
         assert.equal(updatedUnified.mcpServers.agyrs.tools.job_write, undefined);
+        assert.equal(updatedUnified.mcpServers.agyrs.tools.repo_map, undefined);
         assert.deepEqual(updatedUnified.mcpServers.agyrs.env_vars, []);
         assert.equal(updatedUnified.mcpServers.agyrs.env.AGYRS_SHELL_REQUIRE_CWD, "0");
         assert.equal(updatedUnified.mcpServers.unrelated.command, process.execPath);
@@ -1436,6 +1438,11 @@ export async function s11PluginPackagingAndSync({
         assert.throws(() => runSync({ repoRoot, pluginDir: unifiedDir, binPath }), /job_write.*retired/i);
         assert.deepEqual(readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs, retiredOnly);
 
+        const retiredRepoMapOnly = { ...customUnified.mcpServers.agyrs, args: ["--tools", "repo_map", "--ipc"] };
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify({ mcpServers: { agyrs: retiredRepoMapOnly } }));
+        assert.throws(() => runSync({ repoRoot, pluginDir: unifiedDir, binPath }), /repo_map.*retired/i);
+        assert.deepEqual(readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs, retiredRepoMapOnly);
+
         // A profile change must preserve each repeatable directory option and its operand.
         const directoryArgs = ["--writable-dir", baseTmp, "--writable-dir", unifiedDir,
           "--read-only-dir", baseTmp, "--read-only-dir", unifiedDir];
@@ -1453,7 +1460,7 @@ export async function s11PluginPackagingAndSync({
         assert.equal(fs.readFileSync(unifiedEditShellSkillPath, "utf8"), expectedSkill("agyrs-edit-shell", filteredTools));
         assert.doesNotMatch(fs.readFileSync(unifiedEditShellSkillPath, "utf8"), /log_read|exec_batch|verify|rename_symbol/);
         const staleCode = JSON.parse(codeOnlyConfig);
-        staleCode.mcpServers.agyrs.args[3] += ",job_write";
+        staleCode.mcpServers.agyrs.args[3] += ",job_write,repo_map";
         fs.writeFileSync(unifiedMcpPath, JSON.stringify(staleCode));
         runSync({ repoRoot, pluginDir: unifiedDir, binPath, skipShell: true });
         assert.deepEqual(readJsonNoBom(unifiedMcpPath).parsed, JSON.parse(codeOnlyConfig));

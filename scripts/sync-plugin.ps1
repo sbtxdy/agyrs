@@ -903,6 +903,9 @@ function Render-McpConfigJson {
                 if ($names -contains 'job_write') {
                     throw "job_write is retired. Select supported tools in mcp_config.json before syncing. Use job_start with one-shot stdin for input."
                 }
+                if ($names -contains 'repo_map') {
+                    throw "repo_map is retired. Select supported tools in mcp_config.json before syncing. Use analyze(action:'task_context') with dep_graph and quick_outline instead."
+                }
                 throw "The configured MCP tools are now CLI-only. Select an MCP tool in mcp_config.json before syncing."
             }
             $value = if ($kept.Count) { $kept -join "," } else { "none" }
@@ -1367,7 +1370,7 @@ try {
     $DefaultShellEagerTools = @($ToolManifest.shell_eager_tools)
     $ValidShellTools = @($ToolManifest.profiles.shell)
     $CliOnlyTools = @($ToolManifest.cli_only_tools)
-    $RemovedMcpTools = $CliOnlyTools + @('job_write')
+    $RemovedMcpTools = $CliOnlyTools + @('job_write', 'repo_map')
     $ReadOnlyDeniedTools = @($ToolManifest.read_only_denied_tools)
     if (-not $ExplicitShellTools) { $ShellTools = $DefaultShellTools -join ',' }
     if (-not $ExplicitShellEager) { $ShellEagerTools = $DefaultShellEagerTools -join ',' }

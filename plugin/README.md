@@ -75,7 +75,7 @@ For Antigravity alone, `node scripts/verify-install.mjs --binary-path <exe>` che
 
 ### Upgrades
 
-Plugin synchronization stages the new engine in the installation directory and verifies its SHA-256. It renames the old executable, moves the staged file into place and attempts to restore the old version if the final move fails. A running MCP process continues to serve until it exits. Start new sessions after synchronization finishes. Synchronization removes retired hot-reload settings and obsolete `job_write` selections from preserved registrations.
+Plugin synchronization stages the new engine in the installation directory and verifies its SHA-256. It renames the old executable, moves the staged file into place and attempts to restore the old version if the final move fails. A running MCP process continues to serve until it exits. Start new sessions after synchronization finishes. Synchronization removes retired hot-reload settings and obsolete `job_write` / `repo_map` selections from preserved registrations.
 
 There is no in-process worker handoff or `agyrs reload` command. Use `-DryRun` to inspect the planned replacement and configuration migration, then start a new host session after installation.
 
