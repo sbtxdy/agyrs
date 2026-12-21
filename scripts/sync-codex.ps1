@@ -229,7 +229,7 @@ function Write-CodexChecks {
 }
 
 function Test-CodexInstall {
-    param([string]$Package, [string]$PackageVersion, [string[]]$ManagedFiles, [switch]$Probe)
+    param([string]$Package, [string]$PackageVersion, [string[]]$ManagedFiles, [string]$CustomHooks, [switch]$Probe)
     $output = codex plugin list --marketplace agyrs-local --json
     if ($LASTEXITCODE -ne 0) { throw 'Cannot list installed Codex plugins.' }
     $installed = ($output | ConvertFrom-Json).installed | Where-Object name -eq 'agyrs'
@@ -247,6 +247,20 @@ function Test-CodexInstall {
             throw "Missing or out of date Codex plugin cache file: $cached"
         }
     }
+    $consistency = "passed ($PackageVersion, source and cache match)"
+    if ($CustomHooks) {
+        # User-owned hooks are compared separately so a mismatch never causes an automatic reinstall.
+        $cachedHooks = Join-Path $cache 'hooks\hooks.json'
+        $difference = if (-not (Test-Path -LiteralPath $cachedHooks -PathType Leaf)) {
+            'custom hooks missing from the installed cache'
+        } elseif ((Get-FileHash -LiteralPath $cachedHooks).Hash -ne (Get-FileHash -LiteralPath $CustomHooks).Hash) {
+            'custom hooks differ from the installed cache'
+        }
+        if ($difference) {
+            $consistency = "managed files match ($PackageVersion), $difference"
+            Write-Warning "Compare $CustomHooks with $cachedHooks before reinstalling. Back up custom changes and review /hooks in a new Codex session."
+        }
+    }
     $enabled = Get-ConfigField $installed 'enabled'
     if ($enabled -is [bool] -and -not $enabled) { Write-Warning 'The installed Codex plugin is disabled.' }
     try {
@@ -254,7 +268,7 @@ function Test-CodexInstall {
     } catch {
         $trust = 'unknown (unable to inspect Codex trust records; check /hooks)'
     }
-    Write-CodexChecks "passed ($PackageVersion, source and cache match)" $enabled $trust $cache
+    Write-CodexChecks $consistency $enabled $trust $cache
     if ($Probe) { return $true }
 }
 
@@ -433,12 +447,13 @@ function Sync-CodexMarketplace {
             $_ -ne $market -and -not ($preserveHooks -and $_ -eq $codexHooks)
         }) + @($generated.Keys)
     $install = @{ Package = $package; PackageVersion = $packageVersion; ManagedFiles = $managed }
+    if ($preserveHooks) { $install.CustomHooks = $codexHooks }
     if ($Verify) {
         Test-CodexInstall @install
         return
     }
     if ($script:CodexRegistered -and (Test-CodexInstall @install -Probe)) {
-        Write-Host 'Codex cache matches. Skipping reinstall.'
+        Write-Host 'Codex managed files match. Skipping reinstall.'
     } else {
         if (-not $script:CodexRegistered) {
             codex plugin marketplace add $CodexDir

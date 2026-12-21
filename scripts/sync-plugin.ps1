@@ -2,7 +2,7 @@
 .SYNOPSIS
     Build once, install and verify Antigravity and Codex by default.
 .DESCRIPTION
-    Atomically replace bin/agyrs.exe, render mcp_config.json and hooks.json, and sync skills and routing rules.
+    Stage and replace bin/agyrs.exe, render mcp_config.json and hooks.json, and sync skills and routing rules.
     -HostTarget selects a single host. -InstallCodex:$false limits Codex to the marketplace.
     -SkipShell selects Antigravity code-only. -Verify checks existing installs without writing.
     -ReadPreviewLines N opts Antigravity read_file into previews. Use 0 to disable.
@@ -680,18 +680,14 @@ function Install-BinaryWithHotSwap {
     if (-not (Test-Path -LiteralPath $SourceExe -PathType Leaf)) {
         throw "Release binary not found: $SourceExe"
     }
-    # Stage and verify the bytes before touching the active installation.  The
-    # final move is same-directory, so Windows performs it as an atomic rename.
+    # Keep previous images until the staged file has taken the active name.
     $sourceHash = Get-FileSha256Hex -Path $SourceExe
     $stagingExe = Join-Path $BinDir "$leaf.new.$PID"
     if (Test-Path -LiteralPath $stagingExe) {
         Remove-Item -LiteralPath $stagingExe -Force -ErrorAction SilentlyContinue
     }
 
-    # Best-effort cleanup of stale renamed binaries from prior swaps.
-    Get-ChildItem -LiteralPath $BinDir -Filter "$leaf.old.*" -ErrorAction SilentlyContinue | ForEach-Object {
-        Remove-Item -LiteralPath $_.FullName -Force -ErrorAction SilentlyContinue
-    }
+    $stale = @(Get-ChildItem -LiteralPath $BinDir -File -Filter "$leaf.old.*" -ErrorAction SilentlyContinue)
 
     $backupExe = $null
     try {
@@ -714,16 +710,25 @@ function Install-BinaryWithHotSwap {
             Remove-Item -LiteralPath $stagingExe -Force -ErrorAction SilentlyContinue
         }
         if ($backupExe -and (Test-Path -LiteralPath $backupExe)) {
-            if (Test-Path -LiteralPath $TargetPath) {
-                Remove-Item -LiteralPath $TargetPath -Force -ErrorAction SilentlyContinue
-            }
-            if (-not (Test-Path -LiteralPath $TargetPath)) {
-                Move-Item -LiteralPath $backupExe -Destination $TargetPath -Force -ErrorAction SilentlyContinue
+            $failure = $_.Exception.Message
+            try {
+                # A concurrent publisher may already own the original path.
+                [System.IO.File]::Move($backupExe, $TargetPath)
+            } catch {
+                throw "Install failed: $failure Cannot restore $backupExe to $TargetPath. Check both files before retrying: $($_.Exception.Message)"
             }
         }
         throw
     }
 
+    if ($backupExe) {
+        foreach ($old in $stale) {
+            Remove-Item -LiteralPath $old.FullName -Force -ErrorAction SilentlyContinue
+        }
+    } elseif ($stale.Count) {
+        # A prior interruption may have left the only recoverable image under an old name.
+        Write-Warning "No active $leaf was found. Retaining $leaf.old.* in $BinDir until a later successful upgrade."
+    }
     return $backupExe
 }
 
@@ -772,8 +777,8 @@ function Read-ToolSelection {
             $remaining += $argv[$i]
         }
     }
-    $enabled = @($enabled | Where-Object { $_ -notin $CliOnlyTools })
-    $eager = @($eager | Where-Object { $_ -notin $CliOnlyTools })
+    $enabled = @($enabled | Where-Object { $_ -notin $RemovedMcpTools })
+    $eager = @($eager | Where-Object { $_ -notin $RemovedMcpTools })
     if ($profile -in @("code", "code+verify")) {
         $enabled = @($enabled | Where-Object { $_ -notin $ValidShellTools })
         if ($profile -eq "code") { $enabled = @($enabled | Where-Object { $_ -in $ToolManifest.profiles.code }) }
@@ -833,6 +838,39 @@ function Merge-ExtraArgs {
     return $merged
 }
 
+function Update-PreservedMcpEnvironment {
+    param($Server)
+    $changed = $false
+    $settings = Get-ConfigField $Server env
+    if ($null -ne $settings) {
+        foreach ($property in @($settings.PSObject.Properties)) {
+            if ($property.Name -in $RetiredEnvKeys) {
+                $settings.PSObject.Properties.Remove($property.Name)
+                $changed = $true
+            }
+        }
+        $legacy = $settings.PSObject.Properties['AGYRS_SHELL_BASH']
+        if ($null -ne $legacy) {
+            # Match bash_override: a blank canonical value still falls back to the alias.
+            if ([string]::IsNullOrWhiteSpace((Get-ConfigField $settings AGYRS_BASH))) {
+                $settings | Add-Member -NotePropertyName AGYRS_BASH -NotePropertyValue $legacy.Value -Force
+            }
+            $settings.PSObject.Properties.Remove('AGYRS_SHELL_BASH')
+            $changed = $true
+        }
+    }
+    # Read the property directly so PowerShell cannot unwrap a one-element array.
+    $forwarded = $Server.PSObject.Properties['env_vars']
+    if ($null -ne $forwarded -and $forwarded.Value -is [array]) {
+        $kept = @($forwarded.Value | Where-Object { $_ -notin $RetiredEnvKeys })
+        if ($kept.Count -ne $forwarded.Value.Count) {
+            $forwarded.Value = $kept
+            $changed = $true
+        }
+    }
+    return $changed
+}
+
 function Render-McpConfigJson {
     param($Template, $Existing, [switch]$ReplaceTemplates)
     $doc = if ($Existing) { $Existing } else { $Template }
@@ -844,10 +882,10 @@ function Render-McpConfigJson {
     $unified = Get-ConfigField $servers agyrs
     $override = $ExplicitShellTools -or $ExplicitShellEager -or $ExplicitShellBash -or $ExplicitScrubEnv -or $ExplicitPreserveEnv -or $SkipShell
     $correctCommand = (Get-ConfigField $unified command) -eq $TargetExe
-    if ($Existing -and $unified -and -not $ReplaceTemplates -and -not $override) {
-        # Preserve existing unified mcpServers.agyrs while removing retired options.
+    if ($Existing -and $unified -and -not $ReplaceTemplates) {
+        # Clean the persisted selection before any profile-specific early return.
         $argv = @((Get-ConfigField $unified args) | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ })
-        $updatedSelection = $false
+        $updatedSelection = Update-PreservedMcpEnvironment $unified
         for ($i = 0; $i -lt $argv.Count; $i++) {
             $flag, $csv = $argv[$i] -split "=", 2
             if ($flag -notin @("--tools", "--eager-tools")) { continue }
@@ -858,9 +896,13 @@ function Render-McpConfigJson {
                 $csv = $argv[$i]
             }
             $names = [string[]](Split-UniqueCsv $csv)
-            $kept = @($names | Where-Object { $_ -notin $CliOnlyTools })
+            $kept = @($names | Where-Object { $_ -notin $RemovedMcpTools })
             if ($kept.Count -eq $names.Count) { continue }
             if (-not $kept.Count -and $flag -eq "--tools") {
+                if ($ExplicitShellTools) { continue }
+                if ($names -contains 'job_write') {
+                    throw "job_write is retired. Select supported tools in mcp_config.json before syncing. Use job_start with one-shot stdin for input."
+                }
                 throw "The configured MCP tools are now CLI-only. Select an MCP tool in mcp_config.json before syncing."
             }
             $value = if ($kept.Count) { $kept -join "," } else { "none" }
@@ -874,41 +916,20 @@ function Render-McpConfigJson {
             $unified | Add-Member -NotePropertyName args -NotePropertyValue $argv -Force
             $updatedSelection = $true
         }
-        $existingEnv = Get-ConfigField $unified env
-        if ($null -ne $existingEnv) {
-            foreach ($property in @($existingEnv.PSObject.Properties)) {
-                if ($property.Name -in $RetiredEnvKeys) {
-                    $existingEnv.PSObject.Properties.Remove($property.Name)
-                    $updatedSelection = $true
-                }
-            }
-            # Migrate the pre-v6 Bash alias even on the in-place fast path.  This
-            # path intentionally returns before rebuilding the environment map.
-            $legacyBash = $existingEnv.PSObject.Properties['AGYRS_SHELL_BASH']
-            if ($null -ne $legacyBash) {
-                if ($null -eq $existingEnv.PSObject.Properties['AGYRS_BASH']) {
-                    $existingEnv | Add-Member -NotePropertyName AGYRS_BASH -NotePropertyValue $legacyBash.Value -Force
-                }
-                $existingEnv.PSObject.Properties.Remove('AGYRS_SHELL_BASH')
-                $updatedSelection = $true
-            }
-        }
-        $existingEnvVars = Get-ConfigField $unified env_vars
-        if ($existingEnvVars -is [array] -and @($existingEnvVars | Where-Object { $_ -in $RetiredEnvKeys }).Count) {
-            $unified | Add-Member -NotePropertyName env_vars -NotePropertyValue @($existingEnvVars | Where-Object { $_ -notin $RetiredEnvKeys }) -Force
-            $updatedSelection = $true
-        }
         $settings = Get-ConfigField $unified tools
-        foreach ($name in $CliOnlyTools) {
-            if ($null -ne (Get-ConfigField $settings $name)) {
+        foreach ($name in $RemovedMcpTools) {
+            if ($null -ne $settings -and $null -ne $settings.PSObject.Properties[$name]) {
                 $settings.PSObject.Properties.Remove($name)
                 $updatedSelection = $true
             }
         }
-        if ($correctCommand -and -not $updatedSelection) { return $null }
-        $unified | Add-Member -NotePropertyName command -NotePropertyValue $TargetExe -Force
-        return ($doc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
+        if (-not $override) {
+            if ($correctCommand -and -not $updatedSelection) { return $null }
+            $unified | Add-Member -NotePropertyName command -NotePropertyValue $TargetExe -Force
+            return ($doc | ConvertTo-Json -Depth 64).Replace("`r`n", "`n") + [char]10
+        }
     }
+    $null = Update-PreservedMcpEnvironment $base
     $defaultCode = Read-ToolSelection $base
     $defaultCode.Enabled = @($defaultCode.Enabled | Where-Object { $_ -notin $ValidShellTools })
     $defaultCode.Eager = @($defaultCode.Eager | Where-Object { $_ -notin $ValidShellTools })
@@ -940,17 +961,9 @@ function Render-McpConfigJson {
         $codeChoice.Workspace = $current.Workspace
         $readOnlyMerged = $current.ReadOnly
         $sourceEntry = $unified
-        if ($correctCommand -and $SkipShell -and $current.Profile -eq "code" -and
-            -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash -and
-            -not ($current.OtherArgs | Where-Object { Test-RetiredReloadArg ([string]$_) })) {
-            $existingEnv = Get-ConfigField $unified env
-            $hasRetiredEnv = $false
-            if ($null -ne $existingEnv) {
-                $hasRetiredEnv = @($existingEnv.PSObject.Properties | Where-Object { $_.Name -in $RetiredEnvKeys }).Count -gt 0
-            }
-            $existingEnvVars = Get-ConfigField $unified env_vars
-            $hasRetiredEnv = $hasRetiredEnv -or ($existingEnvVars -is [array] -and @($existingEnvVars | Where-Object { $_ -in $RetiredEnvKeys }).Count -gt 0)
-            if (-not $hasRetiredEnv) { return $null }
+        if ($correctCommand -and -not $updatedSelection -and $SkipShell -and $current.Profile -eq "code" -and
+            -not $ExplicitShellTools -and -not $ExplicitShellEager -and -not $ExplicitShellBash) {
+            return $null
         }
     }
     if ($ExplicitShellTools) { $shellChoice.Enabled = $ShellToolList }
@@ -997,17 +1010,6 @@ function Render-McpConfigJson {
             }
             $envMap[$property.Name] = $property.Value
         }
-    }
-    # Retired feature switches must never be carried into a new config.
-    foreach ($key in $RetiredEnvKeys) {
-        if ($envMap.Contains($key)) { $envMap.Remove($key) }
-    }
-    # Migrate the old Bash alias once, then keep only the canonical setting.
-    if ($envMap.Contains("AGYRS_SHELL_BASH")) {
-        if (-not $envMap.Contains("AGYRS_BASH")) {
-            $envMap["AGYRS_BASH"] = $envMap["AGYRS_SHELL_BASH"]
-        }
-        $envMap.Remove("AGYRS_SHELL_BASH")
     }
     if ($ReplaceTemplates) {
         $existingDirs = Get-ConfigField (Get-ConfigField $unified env) AGYRS_READ_ONLY_DIRS
@@ -1064,9 +1066,6 @@ function Render-McpConfigJson {
         foreach ($property in $sourceEntry.PSObject.Properties) {
             if ($property.Name -notin @("command", "args", "env", "tools")) { $server[$property.Name] = $property.Value }
         }
-    }
-    if ($server.Contains('env_vars')) {
-        $server['env_vars'] = @($server['env_vars'] | Where-Object { $_ -notin $RetiredEnvKeys })
     }
     $toolMap = [ordered]@{}
     if ($null -ne (Get-ConfigField $sourceEntry tools)) {
@@ -1368,6 +1367,7 @@ try {
     $DefaultShellEagerTools = @($ToolManifest.shell_eager_tools)
     $ValidShellTools = @($ToolManifest.profiles.shell)
     $CliOnlyTools = @($ToolManifest.cli_only_tools)
+    $RemovedMcpTools = $CliOnlyTools + @('job_write')
     $ReadOnlyDeniedTools = @($ToolManifest.read_only_denied_tools)
     if (-not $ExplicitShellTools) { $ShellTools = $DefaultShellTools -join ',' }
     if (-not $ExplicitShellEager) { $ShellEagerTools = $DefaultShellEagerTools -join ',' }
@@ -1465,7 +1465,7 @@ try {
             $upgradeHints = @(Get-PreservedMcpUpgradeHints -ConfigDoc $preservedConfig -ShellEnabled:$HasShell)
             if ($upgradeHints.Count -gt 0) {
                 $hintNames = $upgradeHints -replace '=.*$', ''
-                Write-Host "[DryRun] NOTICE: Review preserved settings ($($hintNames -join '; '))." -ForegroundColor Yellow
+                Write-Host "[DryRun] NOTICE: Review settings from the existing registration ($($hintNames -join '; '))." -ForegroundColor Yellow
             }
         }
         if ($hooksPlan.Render) {
@@ -1580,7 +1580,7 @@ try {
     if ($null -ne $existingConfig -and -not $ForceTemplates) {
         $upgradeHints = @(Get-PreservedMcpUpgradeHints -ConfigDoc $preservedConfig -ShellEnabled:$HasShell)
         if ($upgradeHints.Count -gt 0) {
-            Write-Host "NOTICE: Existing mcp_config.json was preserved without overwriting ($($upgradeHints -join '; ')). Review mcp_config.json manually or pass -ForceTemplates to restore defaults." -ForegroundColor Yellow
+            Write-Host "NOTICE: Review settings from the previous mcp_config.json ($($upgradeHints -join '; ')). Check the current file or pass -ForceTemplates to restore defaults." -ForegroundColor Yellow
         }
     }
     if ($previousExe) { Remove-Item -LiteralPath $previousExe -Force -ErrorAction SilentlyContinue }
