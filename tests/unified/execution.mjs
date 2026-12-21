@@ -174,6 +174,47 @@ test('job wire preserves every wait outcome and pages a filtered job list withou
   assert.deepEqual(found, ids.filter((_, i) => i % 8))
 })
 
+test('job wire preserves all 16 batch job_kill outcomes within 1 KiB', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, undefined, {
+    AGYRS_MAX_INLINE_BYTES: '1024', AGYRS_SHELL_COMPACT_DEFAULT: '1', AGYRS_SHELL_STRUCTURED_CONTENT: '0',
+  })
+  const ids = []
+  for (let i = 0; i < 15; i++) {
+    const job = await jobCall(client, 'job_start', { cwd: dir, command: 'exit ' + i })
+    assert.ok(job.job_id)
+    ids.push(job.job_id)
+  }
+  await jobCall(client, 'job_wait', { job_ids: ids, wait_ms: 10000 })
+
+  const stopped = await jobCall(client, 'job_kill', { job_ids: [...ids, 'job-missing'], discard: true })
+  assert.equal(stopped.ok, false)
+  assert.equal(stopped.by_input_order, true)
+  assert.equal(stopped.results.length, 16)
+  for (let i = 0; i < 15; i++) {
+    const status = stopped.results[i].status ?? stopped.statuses?.[i]
+    const exitCode = stopped.results[i].exit_code ?? stopped.exit_codes?.[i]
+    const discarded = stopped.results[i].discarded ?? stopped.discarded?.[i]
+    assert.equal(status, 'exited', JSON.stringify(stopped))
+    assert.equal(exitCode, i, JSON.stringify(stopped))
+    assert.equal(discarded, true, JSON.stringify(stopped))
+  }
+  assert.equal(stopped.results[15].status_known, false)
+
+  const remaining = await jobCall(client, 'job_list', { cwd: dir })
+  assert.deepEqual(remaining.jobs, [])
+
+  const allMissingId = client.nextId
+  const allMissing = await call(client, 'job_kill', {
+    job_ids: Array.from({ length: 16 }, (_, i) => 'job-missing-' + i),
+    discard: true,
+  })
+  assert.equal(allMissing.isError, true)
+  assert.ok(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: allMissingId, result: allMissing })) <= 1024)
+  const missingBody = allMissing.structuredContent || JSON.parse(text(allMissing))
+  assert.equal(missingBody.results.length, 16)
+  assert.ok(missingBody.results.every(row => row.status_known === false))
+})
+
 test('job readiness schemas require the job-owned port and no longer advertise text waits', options, async t => {
   const { client } = await connect(t, FULL_TOOLS_ARG)
   const { tools } = await client.listTools()

@@ -247,7 +247,11 @@ impl McpSession {
                 let parsed = parse_job_kill_args(arguments, !use_compact(None))?;
                 let payload = match parsed {
                     ParsedJobKill::Single(req) => self.execution.stop_job(&req).await,
-                    ParsedJobKill::Batch(req) => self.execution.stop_jobs(&req).await,
+                    ParsedJobKill::Batch(req) => {
+                        self.execution
+                            .stop_jobs_with_wire(&req, self.wire_budget())
+                            .await
+                    }
                 };
                 Ok(self.action_result(payload))
             }

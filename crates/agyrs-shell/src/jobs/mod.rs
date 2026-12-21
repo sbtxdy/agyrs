@@ -16,7 +16,7 @@ mod wait;
 mod wait_many;
 
 pub(crate) use error_regex::error_abort_regex;
-pub(crate) use kill::{StopJobRequest, StopJobsRequest, stop_job, stop_jobs};
+pub(crate) use kill::{StopJobRequest, StopJobsRequest, stop_job, stop_jobs, stop_jobs_with_wire};
 pub(crate) use list::{JobListRequest, JobListStatus, list_job_summaries};
 pub(crate) use outcomes::StreamPair;
 #[cfg(test)]

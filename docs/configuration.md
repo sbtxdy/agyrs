@@ -93,8 +93,8 @@ Codex 透传工作区 Broker 开关，默认关闭。按场景开启，移除设
   原 `repo_map` 调用先用 `task_context` 定位，再按需查依赖或源码大纲。
 - Replace `job_write` and `interactive:true` with one-shot `stdin`. Use `ready.port` for service startup and `wait_for_output` for new output. Remove `ready.text`, `abort_on_text` and `abort_on_error`. Sync removes `job_write` from a mixed tool list. If it was your only tool, select supported tools before upgrading.
   任务启动时一次传入标准输入。等待端口用 `ready.port`，等待新输出用 `wait_for_output`。同步会从混合工具名单中移除 `job_write`。若原来只启用这一项，升级前请先选择可用工具。
-- If `job_list` returns a cursor, pass its `result_cursor` alone on the same connection. For multi-job `job_wait`, `by_input_order:true` means `jobs` and the optional `statuses` array follow `job_ids` in order.
-  作业列表有后续页时，在同一连接上仅传返回的 `result_cursor`。等待多个作业时，若返回 `by_input_order:true`，按请求中 `job_ids` 的顺序对应 `jobs` 和可选的 `statuses` 数组。
+- If `job_list` returns a cursor, pass its `result_cursor` alone on the same connection. For multi-job `job_wait` or `job_kill`, `by_input_order:true` means each item and any top-level status/flag array follow `job_ids` in order.
+  作业列表有后续页时，在同一连接上仅传返回的 `result_cursor`。等待或终止多个作业时，若返回 `by_input_order:true`，按请求中 `job_ids` 的顺序对应结果项及可选的顶层状态/标志数组。
 - `exec_batch` rejects `id`, `after`, `after_any`, `inputs`, `raw_file`, `finally`, `mutex`, `reserve_output_bytes` and `resume_id`. Use separate calls for dependent work and `log_read` for omitted output. Shells still expand `$OUT_*` and `$FILE_*` as ordinary variables. agyrs no longer supplies their values.
   批处理仅运行独立命令，上述旧字段会被拒收。依赖步骤请放在同一命令内或分次调用并显式传值。命令中的 `$OUT_*` 和 `$FILE_*` 按普通环境变量解析，可能为空。预览不全时凭 `log_id` 续读。
 - Leave `AGYRS_IPC_ENDPOINT`, `AGYRS_IPC_TOKEN`, `AGYRS_SHELL_COMMAND_SCRIPT` and `AGYRS_SHELL_COMMAND_SOURCE` to the runtime.
