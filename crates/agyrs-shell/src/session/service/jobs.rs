@@ -5,7 +5,7 @@ use crate::exec::Heartbeat;
 use crate::jobs::{
     JobListRequest, PreparedRead, ReadJobRequest, ReadPreparedOptions, StopJobRequest,
     StopJobsRequest, list_job_summaries, prepare_read, read_prepared_job_with_wire, stop_job,
-    stop_jobs,
+    stop_jobs, stop_jobs_with_wire,
 };
 use crate::shared::present::ShellWireBudget;
 use serde_json::Value;
@@ -75,5 +75,14 @@ impl ExecutionService {
     /// Stop 1–16 jobs concurrently in this session.
     pub async fn stop_jobs(&self, req: &StopJobsRequest) -> Value {
         stop_jobs(req, &self.jobs).await
+    }
+
+    /// Stop 1–16 jobs concurrently and compact per-row fields to stay inside `wire`.
+    pub(crate) async fn stop_jobs_with_wire(
+        &self,
+        req: &StopJobsRequest,
+        wire: ShellWireBudget,
+    ) -> Value {
+        stop_jobs_with_wire(req, &self.jobs, Some(wire)).await
     }
 }

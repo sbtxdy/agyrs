@@ -5,8 +5,9 @@ use crate::exec::KillReason;
 use crate::jobs::outcomes::{MissingHandleOutcome, to_json_map};
 use crate::jobs::registry::{EXITED_KILL_FAILED_HINT, JobRegistry, JobStatus};
 use crate::jobs::service::{PayloadRenderOptions, job_payload_with_snapshot, unknown_job_hint};
-use crate::shared::error_code::ErrorCode;
+use crate::shared::error_code::{ErrorCode, all_batch_items_rejected};
 use crate::shared::limits::{KILL_SETTLE_WAIT_MS, MAX_GRACEFUL_MS};
+use crate::shared::present::ShellWireBudget;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -256,6 +257,16 @@ pub async fn stop_job(req: &StopJobRequest, registry: &JobRegistry) -> Value {
 /// Stop 1–16 jobs concurrently, preserving input order in `results` and prepending
 /// `failure_summary` whenever any item fails or remains running.
 pub async fn stop_jobs(req: &StopJobsRequest, registry: &JobRegistry) -> Value {
+    stop_jobs_with_wire(req, registry, None).await
+}
+
+/// Stop 1–16 jobs concurrently and compact per-row fields if needed to keep every outcome
+/// recoverable within the caller's MCP wire budget.
+pub(crate) async fn stop_jobs_with_wire(
+    req: &StopJobsRequest,
+    registry: &JobRegistry,
+    wire: Option<ShellWireBudget>,
+) -> Value {
     let mut join_set = JoinSet::new();
     for (index, id) in req.job_ids.iter().enumerate() {
         let sub = StopJobRequest {
@@ -304,7 +315,128 @@ pub async fn stop_jobs(req: &StopJobsRequest, registry: &JobRegistry) -> Value {
         out.insert("failure_summary".to_string(), Value::Array(failure_summary));
     }
     out.insert("results".to_string(), Value::Array(results));
-    Value::Object(out)
+    let result = Value::Object(out);
+    match wire {
+        Some(wire) => fit_stop_outcomes(result, wire),
+        None => result,
+    }
+}
+
+fn hoist_row_field(rows: &mut [Value], field: &str) -> Vec<Value> {
+    rows.iter_mut()
+        .map(|row| {
+            row.as_object_mut()
+                .expect("stop outcome")
+                .remove(field)
+                .unwrap_or(Value::Null)
+        })
+        .collect()
+}
+
+fn fit_stop_outcomes(mut result: Value, wire: ShellWireBudget) -> Value {
+    let all_not_found = result["results"]
+        .as_array()
+        .is_some_and(|rows| all_batch_items_rejected(rows));
+    let wire = wire.without_structured();
+    let fits = |val: &Value| wire.fits(val, all_not_found);
+    if fits(&result) {
+        return result;
+    }
+
+    for row in result["results"].as_array_mut().expect("stop outcomes") {
+        row.as_object_mut()
+            .expect("stop outcome")
+            .retain(|key, value| {
+                matches!(
+                    key.as_str(),
+                    "job_id" | "status" | "exit_code" | "error_code" | "discarded"
+                ) || (key == "status_known" && value == false)
+                    || (matches!(key.as_str(), "still_running" | "kill_failed") && value == true)
+            });
+    }
+    if fits(&result) {
+        return result;
+    }
+
+    result["by_input_order"] = json!(true);
+    for row in result["results"].as_array_mut().expect("stop outcomes") {
+        row.as_object_mut().expect("stop outcome").remove("job_id");
+    }
+    if fits(&result) {
+        return result;
+    }
+
+    if let Some(map) = result.as_object_mut() {
+        map.remove("failure_summary");
+    }
+    if fits(&result) {
+        return result;
+    }
+
+    for row in result["results"].as_array_mut().expect("stop outcomes") {
+        let obj = row.as_object_mut().expect("stop outcome");
+        if obj.get("status_known") == Some(&Value::Bool(false)) {
+            obj.remove("error_code");
+        }
+    }
+    if all_not_found {
+        result["error_code"] = json!(ErrorCode::JobNotFound.as_str());
+    }
+    if fits(&result) {
+        return result;
+    }
+
+    if result["results"]
+        .as_array()
+        .expect("stop outcomes")
+        .iter()
+        .any(|row| row.get("status").is_some())
+    {
+        let statuses = hoist_row_field(
+            result["results"].as_array_mut().expect("stop outcomes"),
+            "status",
+        );
+        for (row, status) in result["results"]
+            .as_array_mut()
+            .expect("stop outcomes")
+            .iter_mut()
+            .zip(&statuses)
+        {
+            if status.as_str() == Some("running") {
+                row.as_object_mut()
+                    .expect("stop outcome")
+                    .remove("still_running");
+            }
+        }
+        result["statuses"] = json!(statuses);
+        if fits(&result) {
+            return result;
+        }
+    }
+
+    for (field, hoisted_key) in [
+        ("discarded", "discarded"),
+        ("kill_failed", "kill_failed"),
+        ("exit_code", "exit_codes"),
+    ] {
+        let has_field = result["results"]
+            .as_array()
+            .expect("stop outcomes")
+            .iter()
+            .any(|row| row.get(field).is_some());
+        if !has_field {
+            continue;
+        }
+        let values = hoist_row_field(
+            result["results"].as_array_mut().expect("stop outcomes"),
+            field,
+        );
+        result[hoisted_key] = json!(values);
+        if fits(&result) {
+            return result;
+        }
+    }
+    result
 }
 
 #[cfg(test)]
@@ -426,5 +558,131 @@ mod tests {
         assert_eq!(summary.payload["kill_failed"], false);
 
         reg.kill_all_jobs().await;
+    }
+
+    #[test]
+    fn largest_batch_stop_keeps_all_sixteen_outcomes_within_one_kib() {
+        use crate::mcp::is_tool_level_error_payload;
+        use crate::shared::limits::MAX_BATCH_COMMANDS;
+
+        for compact in [false, true] {
+            let wire = ShellWireBudget::new(1024, false, compact);
+
+            // Case 1: 16 killed jobs with full-width negative exit codes and discard:true.
+            let rows: Vec<Value> = (0..MAX_BATCH_COMMANDS)
+                .map(|i| {
+                    json!({
+                        "job_id": format!("job-{i:016x}"),
+                        "status": "killed",
+                        "exit_code": i32::MIN,
+                        "still_running": false,
+                        "kill_failed": false,
+                        "discarded": true,
+                        "hint": "the whole process tree was killed",
+                    })
+                })
+                .collect();
+            let fitted = fit_stop_outcomes(json!({"ok": true, "results": rows}), wire);
+            assert!(wire.fits(&fitted, false), "compact={compact}: {fitted}");
+            assert_eq!(fitted["by_input_order"], true);
+            assert_eq!(
+                fitted["results"].as_array().unwrap().len(),
+                MAX_BATCH_COMMANDS
+            );
+            assert!(!is_tool_level_error_payload(&fitted));
+            for i in 0..MAX_BATCH_COMMANDS {
+                let status = fitted["results"][i]["status"]
+                    .as_str()
+                    .or_else(|| fitted["statuses"][i].as_str());
+                assert_eq!(status, Some("killed"));
+                let exit = fitted["results"][i]["exit_code"]
+                    .as_i64()
+                    .or_else(|| fitted["exit_codes"][i].as_i64());
+                assert_eq!(exit, Some(i64::from(i32::MIN)));
+                let discarded = fitted["results"][i]["discarded"]
+                    .as_bool()
+                    .or_else(|| fitted["discarded"][i].as_bool());
+                assert_eq!(discarded, Some(true));
+            }
+
+            // Case 2: 16 all-missing jobs preserve isError classification.
+            let missing_rows: Vec<Value> = (0..MAX_BATCH_COMMANDS)
+                .map(|i| {
+                    json!({
+                        "job_id": format!("job-missing-{i:02}"),
+                        "status_known": false,
+                        "error_code": "JOB_NOT_FOUND",
+                        "hint": "unknown job",
+                    })
+                })
+                .collect();
+            let missing_summary: Vec<Value> = (0..MAX_BATCH_COMMANDS)
+                .map(|i| json!({"index": i, "status_known": false, "error_code": "JOB_NOT_FOUND"}))
+                .collect();
+            let fitted_missing = fit_stop_outcomes(
+                json!({"ok": false, "failure_summary": missing_summary, "results": missing_rows}),
+                wire,
+            );
+            assert!(
+                wire.fits(&fitted_missing, true),
+                "compact={compact}: {fitted_missing}"
+            );
+            assert!(is_tool_level_error_payload(&fitted_missing));
+            assert_eq!(
+                fitted_missing["results"].as_array().unwrap().len(),
+                MAX_BATCH_COMMANDS
+            );
+            for i in 0..MAX_BATCH_COMMANDS {
+                assert_eq!(fitted_missing["results"][i]["status_known"], false);
+            }
+
+            // Case 3: Pathological 16-job worst case (running + kill_failed + i32::MIN + discard:false).
+            let worst_rows: Vec<Value> = (0..MAX_BATCH_COMMANDS)
+                .map(|i| {
+                    json!({
+                        "job_id": format!("job-{i:016x}"),
+                        "status": "running",
+                        "exit_code": i32::MIN,
+                        "still_running": true,
+                        "kill_failed": true,
+                        "discarded": false,
+                    })
+                })
+                .collect();
+            let worst_summary: Vec<Value> = (0..MAX_BATCH_COMMANDS)
+                .map(|i| json!({"index": i, "still_running": true, "kill_failed": true}))
+                .collect();
+            let fitted_worst = fit_stop_outcomes(
+                json!({"ok": false, "failure_summary": worst_summary, "results": worst_rows}),
+                wire,
+            );
+            assert!(
+                wire.fits(&fitted_worst, false),
+                "compact={compact}: {fitted_worst}"
+            );
+            assert_eq!(fitted_worst["by_input_order"], true);
+            assert_eq!(
+                fitted_worst["results"].as_array().unwrap().len(),
+                MAX_BATCH_COMMANDS
+            );
+            for i in 0..MAX_BATCH_COMMANDS {
+                let status = fitted_worst["results"][i]["status"]
+                    .as_str()
+                    .or_else(|| fitted_worst["statuses"][i].as_str());
+                assert_eq!(status, Some("running"));
+                let kill_failed = fitted_worst["results"][i]["kill_failed"]
+                    .as_bool()
+                    .or_else(|| fitted_worst["kill_failed"][i].as_bool());
+                assert_eq!(kill_failed, Some(true));
+                let discarded = fitted_worst["results"][i]["discarded"]
+                    .as_bool()
+                    .or_else(|| fitted_worst["discarded"][i].as_bool());
+                assert_eq!(discarded, Some(false));
+                let exit = fitted_worst["results"][i]["exit_code"]
+                    .as_i64()
+                    .or_else(|| fitted_worst["exit_codes"][i].as_i64());
+                assert_eq!(exit, Some(i64::from(i32::MIN)));
+            }
+        }
     }
 }

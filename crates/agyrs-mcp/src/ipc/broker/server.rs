@@ -173,16 +173,18 @@ impl Workspace {
                 {
                     return None;
                 }
-                let paths: Vec<_> = paths
+                // Validate both spellings. The index uses resolved keys, while LSP
+                // needs the original names to distinguish a case-only rename.
+                let canonical: Vec<_> = paths
                     .iter()
                     .map(|p| checked(&self.root, p))
                     .collect::<Option<_>>()?;
                 // Existing semantic reads may be waiting on LSP. Deliver the change
                 // immediately so the manager can invalidate their source versions.
                 let guard = Arc::clone(&self.index).write_owned().await;
-                let (paths, _guard) = tokio::task::spawn_blocking(move || {
-                    WorkspaceEngine::global().invalidate_paths(&paths);
-                    (paths, guard)
+                let _guard = tokio::task::spawn_blocking(move || {
+                    WorkspaceEngine::global().invalidate_paths(&canonical);
+                    guard
                 })
                 .await
                 .ok()?;

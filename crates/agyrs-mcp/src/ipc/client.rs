@@ -12,9 +12,11 @@ use agyrs_core::paths::{
     canonicalize_best_effort, find_git_root, normalize_lexical, rel_posix_under,
     resolve_checked_path, short_path_hash, strip_windows_verbatim,
 };
+mod mutations;
 mod peer_invalidation;
 mod registration;
 
+pub(crate) use mutations::{mutation_paths, notify_external_mutation};
 pub(super) use peer_invalidation::peer_invalidation_dir;
 use peer_invalidation::peer_invalidation_targets;
 
@@ -327,7 +329,7 @@ fn narrow_subworkspace_dir(cwd: &Path, paths: &[String]) -> Option<(PathBuf, Vec
 enum InvalidationScope<'a> {
     Local,
     Peer(&'a [PathBuf]),
-    Both,
+    Both(&'a [PathBuf]),
 }
 
 /// Resident edits have already updated their own workspace and language server.
@@ -351,7 +353,7 @@ pub(crate) async fn notify_external_writes_in_dir<P: AsRef<Path>>(
         cwd,
         paths,
         runtime_dir_override,
-        InvalidationScope::Both,
+        InvalidationScope::Both(&[]),
         Duration::from_millis(250),
     )
     .await;
@@ -403,8 +405,8 @@ async fn notify_with_ack<P: AsRef<Path>>(
         let root = root.clone();
         let paths = Arc::clone(&paths);
         let declared = match scope {
-            InvalidationScope::Peer(roots) => roots.to_vec(),
-            _ => Vec::new(),
+            InvalidationScope::Peer(roots) | InvalidationScope::Both(roots) => roots.to_vec(),
+            InvalidationScope::Local => Vec::new(),
         };
         tokio::task::spawn_blocking(move || {
             peer_invalidation_targets(&root, &declared, &dir, &paths)

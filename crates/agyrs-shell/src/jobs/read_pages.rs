@@ -2,8 +2,8 @@
 
 use crate::jobs::read::{PreparedRead, ReadBody, ReadJobRequest, ReadResume};
 use crate::jobs::service::{
-    PayloadRenderOptions, ReadTarget, SelectedPages, SelectedStreamPage, StreamSelection,
-    build_target_payload, suggested_log_page_bytes_with_encoding,
+    PayloadRenderOptions, ReadOptions, ReadTarget, SelectedPages, SelectedStreamPage,
+    StreamSelection, build_target_payload, suggested_log_page_bytes_with_encoding,
 };
 use crate::output::{
     LineSelectParams, OutputChannel, ReadHintArgs, ReadHintHandle, TailSelectionSnapshot,
@@ -18,14 +18,29 @@ use serde_json::{Map, Value, json};
 
 const DEFAULT_MAX_MATCHES: usize = 100;
 
+impl ReadHintArgs {
+    fn with_read_options(self, options: &ReadOptions) -> Self {
+        self.with_encoding(options.encoding).with_filter(
+            options.filter_regex.as_deref(),
+            options.case_sensitive,
+            options.context_lines,
+            options.max_matches,
+        )
+    }
+}
+
 pub(super) fn continuation(req: &ReadJobRequest, target: &ReadTarget, body: &ReadBody) -> Value {
     let payload = &body.payload;
     let Some(handle) = target.read_hint_handle() else {
         return agyrs_core::continuation::end(false);
     };
     let running = payload["still_running"] == true || payload["status"] == "running";
+    // Omitted offsets on wait_for_output are captured before waiting. Only
+    // an actual tail preview needs to offer a replay from zero.
+    let tail = !req.is_paging() && !is_forward_default_filter(req, false);
+    let opts = &body.render_opts;
     let mut remaining = 0_u64;
-    let mut offset = |stream: &str, next_key: &str, effective_offset: Option<u64>| {
+    let mut offset = |stream: &str, next_key: &str| {
         if !req.stream.unwrap_or_default().includes_name(stream)
             || (stream == "stderr" && target.merge_stderr())
         {
@@ -38,29 +53,27 @@ pub(super) fn continuation(req: &ReadJobRequest, target: &ReadTarget, body: &Rea
         let start = payload[format!("{stream}_offset")]
             .as_u64()
             .unwrap_or_default();
-        let resume = if stream == "stdout" {
-            body.resume.stdout
+        let (resume, requested) = if stream == "stdout" {
+            (body.resume.stdout, opts.offset_bytes)
         } else {
-            body.resume.stderr
+            (body.resume.stderr, opts.stderr_offset_bytes)
         };
         if let Some(original) = resume {
             next = original;
         } else if body.resume.page_bytes.is_some() {
             return None;
-        } else if effective_offset.is_none() && start > 0 && req.options.filter_regex.is_none() {
+        } else if requested.is_none()
+            && start > 0
+            && (req.options.filter_regex.is_none()
+                || tail && payload["selection_truncated"][stream] == true)
+        {
             next = 0;
         }
         remaining = remaining.saturating_add(readable.saturating_sub(next));
         (next < readable || running).then_some(next)
     };
-    // wait_for_output snapshots each omitted offset before waiting. Only a genuine
-    // tail preview has no effective offset and needs to offer a replay from zero.
-    let stdout = offset("stdout", "next_offset", body.render_opts.offset_bytes);
-    let stderr = offset(
-        "stderr",
-        "next_stderr_offset",
-        body.render_opts.stderr_offset_bytes,
-    );
+    let stdout = offset("stdout", "next_offset");
+    let stderr = offset("stderr", "next_stderr_offset");
     if stdout.is_none() && stderr.is_none() {
         return agyrs_core::continuation::end(
             payload["log_truncated"] != true
@@ -70,7 +83,14 @@ pub(super) fn continuation(req: &ReadJobRequest, target: &ReadTarget, body: &Rea
         );
     }
     let options = &req.options;
-    let page_bytes = body.resume.page_bytes.or_else(|| {
+    // The preview includes a redundant hint. Forward pages have their own budget.
+    let fitted_tail = opts
+        .tail_bytes
+        .filter(|&bytes| {
+            tail && bytes < options.tail_bytes.unwrap_or_else(configured_preview_bytes)
+        })
+        .map(|bytes| body.replay_page_bytes.unwrap_or(bytes));
+    let page_bytes = body.resume.page_bytes.or(fitted_tail).or_else(|| {
         options
             .tail_bytes
             .filter(|_| !body.resume.has_offset_override())
@@ -81,15 +101,9 @@ pub(super) fn continuation(req: &ReadJobRequest, target: &ReadTarget, body: &Rea
         (stdout, stderr),
         (None, None),
         page_bytes,
-        body.render_opts.strip_ansi,
+        opts.strip_ansi,
     )
-    .with_encoding(options.encoding)
-    .with_filter(
-        options.filter_regex.as_deref(),
-        options.case_sensitive,
-        options.context_lines,
-        options.max_matches,
-    )
+    .with_read_options(options)
     .arguments(body.resume.visible_offsets);
     if page_bytes.is_none()
         && let Some(map) = arguments["options"].as_object_mut()
@@ -111,6 +125,7 @@ impl StreamFitSnapshot {
     fn render(&self, tail_bytes: usize) -> SelectedStreamPage {
         let res = self.snapshot.render_for_tail_bytes(tail_bytes);
         SelectedStreamPage {
+            clipped_line_start: self.snapshot.replay_start(&res),
             text: res.text,
             offset: res.offset,
             next_offset: res.next_offset,
@@ -122,7 +137,6 @@ impl StreamFitSnapshot {
             match_count: self.has_filter.then_some(res.match_count),
             selection_truncated: res.selection_truncated,
             long_lines_skipped: res.long_lines_skipped,
-            clipped_line_start: res.clipped_line_start,
         }
     }
 }
@@ -135,7 +149,7 @@ pub(crate) struct SelectedPagesSnapshot {
 }
 
 impl SelectedPagesSnapshot {
-    fn render(&self, tail_bytes: usize) -> SelectedPages {
+    pub(super) fn render(&self, tail_bytes: usize) -> SelectedPages {
         SelectedPages {
             stdout: self.stdout.as_ref().map(|s| s.render(tail_bytes)),
             stderr: self.stderr.as_ref().map(|s| s.render(tail_bytes)),
@@ -192,6 +206,9 @@ pub(crate) fn select_pages_with_snapshot(
         let bytes_total = ch.total_bytes();
         let base_log_truncated = ch.log_truncated();
         let page = SelectedStreamPage {
+            clipped_line_start: tail_snap
+                .as_ref()
+                .map_or(res.clipped_line_start, |snap| snap.replay_start(&res)),
             text: res.text,
             offset: res.offset,
             next_offset: res.next_offset,
@@ -203,7 +220,6 @@ pub(crate) fn select_pages_with_snapshot(
             match_count: filter_pattern.map(|_| res.match_count),
             selection_truncated: res.selection_truncated,
             long_lines_skipped: res.long_lines_skipped,
-            clipped_line_start: res.clipped_line_start,
         };
         let fit_snap = tail_snap.map(|snapshot| StreamFitSnapshot {
             snapshot,
@@ -266,9 +282,7 @@ fn forward_filter_next_offset(map: &Map<String, Value>, stream: &str) -> Option<
     let readable = map.get(readable_key).and_then(Value::as_u64).unwrap_or(0);
     let sel_trunc = map
         .get("selection_truncated")
-        .and_then(|v| v.get(stream))
-        .and_then(Value::as_bool)
-        == Some(true);
+        .is_some_and(|flags| flags[stream] == true);
     let running = map.get("still_running") == Some(&Value::Bool(true))
         || map.get("status").and_then(Value::as_str) == Some("running");
     (running || (next_off < readable && (sel_trunc || next_off > 0))).then_some(next_off)
@@ -349,13 +363,7 @@ pub(super) fn attach_job_read_hint(
             page_bytes,
             strip_ansi,
         )
-        .with_filter(
-            req.options.filter_regex.as_deref(),
-            req.options.case_sensitive,
-            req.options.context_lines,
-            req.options.max_matches,
-        )
-        .with_encoding(req.options.encoding)
+        .with_read_options(&req.options)
         .hint(visible_offsets);
         if let Some(obj) = result.as_object_mut() {
             obj.insert("read_hint".to_string(), json!(hint));
@@ -479,6 +487,8 @@ pub(super) fn attach_job_read_hint(
         page_bytes
     };
 
+    body.replay_page_bytes =
+        (!paging && !forward_filter).then_some(effective_page.min(caller_budget));
     let include_stdout = streams.contains(&"stdout");
     let include_stderr = streams.contains(&"stderr");
     if forward_filter {
@@ -525,7 +535,13 @@ pub(super) fn attach_job_read_hint(
         );
     }
 
-    if !paging && !body.render_opts.summary && req.compact != Some(false) {
+    // Only shrink an initial window here for an actual compact preview limit.
+    // Wire-only reads can shed duplicate metadata before giving up any output.
+    if compact_screen_budget.is_some()
+        && !paging
+        && !body.render_opts.summary
+        && req.compact != Some(false)
+    {
         let fit_ctx = SnapshotFitCtx {
             target,
             req,
@@ -602,13 +618,7 @@ fn render_snapshot_value(ctx: &SnapshotFitCtx<'_>, tail_bytes: usize) -> FittedS
             resume.page_bytes,
             opts.strip_ansi,
         )
-        .with_filter(
-            ctx.req.options.filter_regex.as_deref(),
-            ctx.req.options.case_sensitive,
-            ctx.req.options.context_lines,
-            ctx.req.options.max_matches,
-        )
-        .with_encoding(ctx.req.options.encoding)
+        .with_read_options(&ctx.req.options)
         .hint(resume.visible_offsets);
         map.insert("read_hint".to_string(), json!(hint));
     }

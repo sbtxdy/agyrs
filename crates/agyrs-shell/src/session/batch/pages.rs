@@ -105,6 +105,9 @@ impl BatchPages {
                 current = trial;
                 end += 1;
             }
+            if end == start + 1 {
+                current = limits.fit_single_page(current);
+            }
             pages.push((key, current));
             key = next;
             start = end;
@@ -135,5 +138,35 @@ impl ExecutionService {
                 "Unknown or expired result_cursor. Use the original connection. No commands ran.",
             )?;
         Ok(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shared::present::ShellWireBudget;
+
+    #[test]
+    fn single_receipt_keeps_cursor_and_marks_displaced_output() {
+        let wire = ShellWireBudget::new(1024, true, false);
+        let payload = json!({
+            "total": 2, "succeeded": 2, "ok": true,
+            "results": [
+                {"index": 0, "exit_code": 0, "log_id": "log-0",
+                 "stdout": "\"".repeat(180), "truncated": false},
+                {"index": 1, "exit_code": 0, "stdout": "ok"},
+            ],
+        });
+        let pages = BatchPages::default();
+        let first = pages.first(payload, BatchBudget::for_wire(wire));
+        assert!(wire.without_structured().fits(&first, false));
+        assert_eq!(first["results"][0]["truncated"], true);
+        assert_eq!(first["results"][0]["log_id"], "log-0");
+        assert_eq!(first["remaining"], 1);
+        let token = &first["cursor"]["arguments"]["result_cursor"];
+        let cache = pages.0.lock();
+        let (key, next) = &cache[0][0];
+        assert_eq!(token, key);
+        assert_eq!(next["results"][0]["stdout"], "ok");
     }
 }

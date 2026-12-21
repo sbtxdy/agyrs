@@ -5,7 +5,7 @@ use crate::jobs::service::{
     PayloadRenderOptions, attach_silence_report, directory_key, job_payload,
 };
 use crate::shared::limits::{MAX_ACTIVE_PROCESSES, MAX_BACKGROUND_JOBS};
-use crate::shared::present::exceeds_screen_budget;
+use crate::shared::present::{ShellWireBudget, exceeds_screen_budget};
 use crate::shared::preview::clip_utf16;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -33,6 +33,8 @@ pub struct JobListRequest {
     pub cwd: Option<String>,
     #[serde(default)]
     pub include_logs: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_cursor: Option<String>,
 }
 
 enum ListEntry {
@@ -109,6 +111,52 @@ pub fn list_job_summaries(
     req: &JobListRequest,
     compact_screen_budget: Option<usize>,
 ) -> Value {
+    req.summaries(registry, compact_screen_budget, None)
+}
+
+impl JobListRequest {
+    pub(crate) fn summaries(
+        &self,
+        registry: &JobRegistry,
+        compact_screen_budget: Option<usize>,
+        wire: Option<ShellWireBudget>,
+    ) -> Value {
+        let mut result = collect_summaries(registry, self);
+        let over_budget = |value: &Value| {
+            compact_screen_budget.is_some_and(|budget| exceeds_screen_budget(value, budget, false))
+                || wire.is_some_and(|budget| !budget.fits(value, false))
+        };
+        if !over_budget(&result) {
+            return result;
+        }
+        if let Some(rows) = result["jobs"].as_array_mut() {
+            for row in rows {
+                if let Some(fields) = row.as_object_mut() {
+                    fields.retain(|key, _| {
+                        matches!(key.as_str(), "job_id" | "status" | "exit_code" | "audit_id")
+                    });
+                    fields.insert("summary_truncated".to_string(), json!(true));
+                }
+            }
+        }
+        // Retain every handle. MCP can page the IDs if even this projection is too large.
+        if over_budget(&result) {
+            for (collection, id) in [("jobs", "job_id"), ("logs", "log_id")] {
+                if let Some(rows) = result.get_mut(collection).and_then(Value::as_array_mut) {
+                    for row in rows {
+                        if let Some(fields) = row.as_object_mut() {
+                            fields.retain(|key, _| key == id);
+                        }
+                    }
+                }
+            }
+            result["summary_truncated"] = json!(true);
+        }
+        result
+    }
+}
+
+fn collect_summaries(registry: &JobRegistry, req: &JobListRequest) -> Value {
     let snap = registry.list_snapshot(req.include_logs);
     let mut result = json!({
         "running_total": snap.running_total,
@@ -166,31 +214,6 @@ pub fn list_job_summaries(
     result["jobs"] = Value::Array(job_rows);
     if let Some(logs) = log_rows {
         result["logs"] = Value::Array(logs);
-    }
-    if compact_screen_budget.is_some_and(|budget| exceeds_screen_budget(&result, budget, false))
-        && let Some(rows) = result["jobs"].as_array_mut()
-    {
-        for row in rows {
-            if let Some(fields) = row.as_object_mut() {
-                fields.retain(|key, _| {
-                    matches!(key.as_str(), "job_id" | "status" | "exit_code" | "audit_id")
-                });
-                fields.insert("summary_truncated".to_string(), json!(true));
-            }
-        }
-    }
-    // At small configured budgets retain every handle even if IDs alone exceed the preview size.
-    if compact_screen_budget.is_some_and(|budget| exceeds_screen_budget(&result, budget, false)) {
-        for (collection, id) in [("jobs", "job_id"), ("logs", "log_id")] {
-            if let Some(rows) = result[collection].as_array_mut() {
-                for row in rows {
-                    if let Some(fields) = row.as_object_mut() {
-                        fields.retain(|key, _| key == id);
-                    }
-                }
-            }
-        }
-        result["summary_truncated"] = json!(true);
     }
     result
 }

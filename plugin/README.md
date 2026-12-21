@@ -53,7 +53,7 @@ Use `-PluginDir <dir>` for the Antigravity installation and `-CodexDir <dir>` fo
 - `-SkipShell` selects the code-only profile and `AGENTS.windows-code.md`. The unified profile uses `AGENTS.windows.md`.
 - `-ReadPreviewLines 150` enables the optional preview for unbounded, numbered source reads. New installs default to off. Use `0` to disable it, `-DryRun` to preview or `-Verify` to check. A normal upgrade without the option preserves existing hooks. With this option, the installer refuses to overwrite custom hooks even with `-ForceTemplates`. To merge by hand, copy the top-level `agyrs-read-preview` group from [the template](hooks.read-preview.template.json) alongside `agyrs-invalidate` in `hooks.json`. Replace `__AGYRS_BIN_CMD__` with the same JSON-escaped executable path used by `agyrs-invalidate` and `__AGYRS_READ_PREVIEW_LINES__` with a positive line count. Remove just the preview group to disable it.
 - `-ShellTools <csv>` selects a subset of `exec,exec_batch,log_read,job_start,job_wait,job_list,job_kill`. Background jobs use one-shot `stdin` supplied to `job_start`; `job_wait` and `job_kill` remain available to read and stop the child. Use `-ShellEagerTools <csv|none>` to change the default eager selection of `exec`. Windows host diagnostics run through the CLI.
-- `exec_batch` runs independent commands with a concurrency limit and optional `fail_fast`. Dependency fields, cross-command `$OUT_*`/`$FILE_*` values and `resume_id` are retired and rejected by the strict schema. `ready.port` remains available for background service ownership checks. `ready.text`, `abort_on_text` and `abort_on_error` are retired.
+- `exec_batch` runs independent commands with a concurrency limit and optional `fail_fast`. Shell variables `$OUT_*` and `$FILE_*` receive no batch data. Use separate calls for dependent steps. For background services, supply `ready.port`. See the [v6 migration notes](../docs/configuration.md#experiments-and-migration--实验与迁移) for retired fields and replacements.
 - For ACP eager-loading errors, use `pwsh -File scripts/sync-plugin.ps1 -HostTarget Antigravity -ToolLoading lazy`. This removes the `tools` block and passes `--eager-tools none`. Review any custom per-tool settings first. Use `-ToolLoading eager` to restore preloading.
 - `-ShellBashPath <bash.exe>` selects Git Bash. `-ScrubEnv` filters inherited variables and `-PreserveEnv <csv>` adds exceptions while filtering is active. `ANTIGRAVITY_*` stays excluded. Use `-ScrubEnv:$false` to restore the default.
 
@@ -69,11 +69,13 @@ The installer preserves unrelated Antigravity MCP entries and custom hooks in th
 
 `-Verify` checks the selected installations without updating them. Use `-BinaryPath <exe>` to reuse an existing engine for installation or require an exact SHA-256 match during verification. Relative binary paths resolve from the caller's directory.
 
+Custom Codex hooks are compared separately. A missing or different cached hook produces a warning. Review both copies before reinstalling to preserve local edits.
+
 For Antigravity alone, `node scripts/verify-install.mjs --binary-path <exe>` checks the installed engine against a specific file, including from a ZIP. In a source checkout, `--check-source` also checks managed files and reports Git revision drift. Without an explicit binary, it compares the local `release/agyrs.exe` if present under `CARGO_TARGET_DIR` (default `target`, relative to the repository root). `--strict-source` makes Git revision and local build hash differences fail verification.
 
 ### Upgrades
 
-Plugin synchronization writes the new engine to a temporary path, verifies its SHA-256, and atomically replaces the old `.exe` by renaming within the same directory. A running MCP process continues to serve until it exits. Newly opened sessions load the replacement binary. Synchronization also removes retired `--hot-reload`, `--hot-reload-worker` and `AGYRS_HOT_RELOAD` entries from preserved host configurations.
+Plugin synchronization stages the new engine in the installation directory and verifies its SHA-256. It renames the old executable, moves the staged file into place and attempts to restore the old version if the final move fails. A running MCP process continues to serve until it exits. Start new sessions after synchronization finishes. Synchronization removes retired hot-reload settings and obsolete `job_write` / `repo_map` selections from preserved registrations.
 
 There is no in-process worker handoff or `agyrs reload` command. Use `-DryRun` to inspect the planned replacement and configuration migration, then start a new host session after installation.
 

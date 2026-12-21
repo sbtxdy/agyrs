@@ -146,6 +146,73 @@ fn help_version_and_unknown_subcommand_exit_codes() {
     let reload = run_bin(&["reload"], None, None);
     assert_eq!(reload.status.code(), Some(2));
     assert!(stderr_str(&reload).contains("reload") && stderr_str(&reload).contains("retired"));
+
+    let repo_map = run_bin(&["repo-map"], None, None);
+    assert_eq!(repo_map.status.code(), Some(2));
+    let repo_map_error = stderr_str(&repo_map);
+    assert!(repo_map_error.contains("'outline'"));
+    assert!(!repo_map_error.contains("quick_outline"));
+}
+
+#[test]
+fn retired_analyze_action_takes_precedence_over_its_old_flags() {
+    for args in [
+        &["analyze", "repo_map", "--mode", "names"][..],
+        &["analyze", "--cwd", ".", "repo_map", "--focus", "src"],
+        &["analyze", "--action", "repo_map", "--mode", "names"],
+        &["analyze", "--action=repo_map", "--exported-only"],
+        &["analyze", "--mode", "names", "--action=repo_map"],
+        &["analyze", "-m", "names", "--mode", "auto", "repo_map"],
+        &["analyze", "-m", "names", "repo_map"],
+        &[
+            "analyze",
+            "--exported-only=false",
+            "--focus",
+            "src",
+            "repo_map",
+        ],
+        &["analyze", "--all-symbols", "--action", "repo_map"],
+    ] {
+        let result = run_bin(args, None, None);
+        let err = stderr_str(&result);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(
+            err.contains("retired") && err.contains("task_context"),
+            "{args:?}: {err}"
+        );
+    }
+    // A path or query named repo_map is still valid input for other actions.
+    for args in [
+        &[
+            "analyze",
+            "--action",
+            "pack_context",
+            "repo_map",
+            "--mode",
+            "names",
+        ][..],
+        &[
+            "analyze",
+            "task_context",
+            "--query",
+            "repo_map",
+            "--mode",
+            "names",
+        ],
+        &[
+            "analyze",
+            "repo_map",
+            "--mode",
+            "names",
+            "--action",
+            "pack_context",
+        ],
+        &["analyze", "--focus", "repo_map", "task_context"],
+    ] {
+        let result = run_bin(args, None, None);
+        assert_eq!(result.status.code(), Some(2));
+        assert!(stderr_str(&result).contains("unknown option"));
+    }
 }
 
 #[test]

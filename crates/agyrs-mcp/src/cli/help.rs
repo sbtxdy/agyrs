@@ -484,7 +484,7 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                -h, --help               Show this help",
         ),
         "repo-map" => Some(
-            "Error: subcommand 'repo-map' is retired; use 'analyze task_context' with 'dep-graph' and 'quick_outline'.",
+            "Error: subcommand 'repo-map' is retired; use 'analyze task_context' with 'dep-graph' and 'outline'.",
         ),
         "reload" => Some(
             "Error: subcommand 'reload' is retired; replace the binary in its directory and start a new MCP session.",

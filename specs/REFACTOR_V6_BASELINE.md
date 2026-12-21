@@ -1,4 +1,6 @@
-# v6 阶段 0 基线报告
+# v6 阶段 0 基线与收尾验收报告
+
+> 本文保留 2026-12-19 的阶段 0/1 基线和 2026-12-20 的收尾复验，记录随 `2ae1089c` 提交。后续版本需独立验收。
 
 记录时间：2026-12-19 16:39 UTC
 基线提交：`07ddeebfb7433f976e1611c05639a4180090ce71`
@@ -8,7 +10,7 @@
 
 ## 样本对照与拍板
 
-样本、命令、统计口径和限制见 [`REFACTOR_V6.md`](REFACTOR_V6.md) 第 6 节。结论是 v6 退役独立 `repo_map`，阶段 8 直接删除实现和 Schema，并保留动作级 `retired` 提示。
+样本汇总、统计口径和复现限制见 [`REFACTOR_V6.md`](REFACTOR_V6.md) 第 6 节。v6 退役独立 `repo_map`，保留动作级 `retired` 提示。
 
 ## 命令基线
 
@@ -65,4 +67,28 @@
 | `node --test tests/unified/profiles.mjs`（Codex wire 重点用例） | 通过，2 passed |
 | `node --test tests/unified/shell-output.mjs` | 通过，59 passed。覆盖 1 KiB、4 KiB、dense escaping、cursor/replay 和完整 JSON-RPC frame 上限 |
 
-Shell 黑盒用例对最终 frame 使用 `JSON.stringify({jsonrpc,id,result})` 计数，并在 1 KiB、4 KiB 和 dense escaping 场景断言不超过上限。严格 wire cap 下，过大的初始 preview 通过 `log_id` 从 offset 0 的 `log_read` 续读恢复原文，`read_hint` 和 cursor 继续保留。完整工作区测试仍保留阶段 0 中记录的两项既有失败。
+Shell 黑盒用例对最终 frame 使用 `JSON.stringify({jsonrpc,id,result})` 计数，并在 1 KiB、4 KiB 和 dense escaping 场景断言不超过上限。严格 wire cap 下，过大的初始 preview 通过 `log_id` 从 offset 0 的 `log_read` 续读恢复原文，`read_hint` 和 cursor 继续保留。完整工作区测试的历史失败记录见上文，当前收尾复验结果见下文。
+
+## v6 收尾复验
+
+记录时间：2026-12-20。当前检出分支为 `refactor/v6`，基于提交 `c01e899ce7a29237f5a6ccbc9ab45f4673e58c90`，本轮验收包含尚未提交的测试稳定性修复。工作树在复验开始时干净。上面的阶段 0 和阶段 1 结果是历史记录，不能作为当前工作树的最终验收结果。
+
+本轮已更新测试夹具，避免把并发资源争用误判为功能失败：dep_graph 冷目录夹具使用宽裕的测试截止时间，LSP 冷启动夹具按 mock 服务事件时间戳验证真实重叠，Hook 集成夹具等待策略文件发布完成。生产超时、权限门禁和拒绝语义没有放宽。
+
+### 2026-12-20 定向验收
+
+| 命令 | 结果 |
+| --- | --- |
+| `cargo test --locked -p agyrs-edits --lib --no-fail-fast` | 通过，345 passed |
+| `cargo test --locked -p agyrs-shell --lib --no-fail-fast` | 通过，603 passed |
+| `cargo test --locked -p agyrs-mcp --lib contract_tests --no-fail-fast` | 通过，19 passed |
+| `cargo test --locked -p agyrs-core --lib budget` | 通过，18 passed |
+| `cargo test --locked --workspace`（清除 `CODEX_THREAD_ID` / `AGYRS_SESSION_ID`） | 通过，2609 passed，1 ignored |
+| `node --test tests/unified/*.mjs tests/shell-blackbox/*.mjs` | 通过，138 passed，0 failed |
+| `node scripts/verify-antigravity.mjs --workflows` | 通过，batch_search/read_slices/apply_edits/exec_batch |
+| `pwsh -File scripts/check.ps1 hygiene -Compact` | 通过，degraded=0 |
+| `pwsh -File scripts/check.ps1 l3 -WithE2e -Compact`（清除 `CODEX_THREAD_ID` / `AGYRS_SESSION_ID`） | 通过，16 steps，496.59 s，degraded=0，3 项环境跳过 |
+
+完整 workspace 检查在并发负载下曾出现 dep_graph、Hook 和 LSP 的 timing 失败，相关测试单独重跑通过。清除宿主注入的 `CODEX_THREAD_ID` / `AGYRS_SESSION_ID` 后，串行 workspace 复验通过，L3 也通过。正式验收命令应在不继承这两个宿主会话变量的环境中运行，否则 `WorkspaceSessions` 会按生产契约优先选择当前宿主会话，干扰测试中的注册会话歧义断言。
+
+`node scripts/verify-install.mjs --binary-path target/debug/agyrs.exe --check-source` 当前仍会因本机已安装 Antigravity 二进制 SHA-256 与构建产物不一致，以及 `bin/agyrs.exe.old.*` 残留而失败。这是安装目录未重新同步的环境状态，不代表源码测试结果。宿主启用、Hook 触发和事务归属仍需实际宿主事件才能完成在线验证。

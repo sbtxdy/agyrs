@@ -187,7 +187,7 @@ pub async fn run_cli_subcommand(
         "dep-graph" => unwrap_outcome(dep_graph::run_dep_graph_cli(args, stdin_override).await),
         "refs" => unwrap_outcome(refs::run_refs_cli(args, stdin_override).await),
         "repo-map" => CliOutcome::usage_err(
-            "Error: subcommand 'repo-map' is retired; use 'analyze task_context' with 'dep-graph' and 'quick_outline'.",
+            "Error: subcommand 'repo-map' is retired; use 'analyze task_context' with 'dep-graph' and 'outline'.",
         ),
         "reload" => CliOutcome::usage_err(
             "Error: subcommand 'reload' is retired; replace the binary in its directory and start a new MCP session.",

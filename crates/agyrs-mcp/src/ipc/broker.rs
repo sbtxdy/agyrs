@@ -278,14 +278,8 @@ pub(crate) async fn invalidate(
     }
     let mut clients = super::invalidation_roots(workspace, declared);
     clients.extend(CLIENTS.lock().keys().cloned());
-    let canonical = |paths: &[PathBuf]| {
-        paths
-            .iter()
-            .map(|p| canonicalize_best_effort(p))
-            .collect::<Vec<_>>()
-    };
-    let paths = canonical(paths);
-    let created = canonical(created);
+    let paths = notification_paths(paths);
+    let created = notification_paths(created);
     let mut result = Ok(());
     for root in clients {
         let Some(frame) = invalidation_frame(root, &paths, &created) else {
@@ -299,6 +293,27 @@ pub(crate) async fn invalidate(
         }
     }
     result
+}
+
+fn notification_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    paths
+        .iter()
+        .map(|path| {
+            let canonical = canonicalize_best_effort(path);
+            // Both names of a Windows case-only rename resolve to the new name.
+            // Keep the resolved parent and only restore an equivalent leaf spelling.
+            if let (Some(old), Some(new)) = (path.file_name(), canonical.file_name())
+                && old != new
+                && old.eq_ignore_ascii_case(new)
+            {
+                let original = canonical.with_file_name(old);
+                if canonicalize_best_effort(&original) == canonical {
+                    return original;
+                }
+            }
+            canonical
+        })
+        .collect()
 }
 
 fn invalidation_frame(root: PathBuf, paths: &[PathBuf], created: &[PathBuf]) -> Option<Frame> {

@@ -3748,10 +3748,31 @@ process.stdin.on("data", (chunk) => {
         batch[4].as_ref().expect("sub_a_ts").1[0].code.as_deref(),
         Some("ERR_SUB_A")
     );
-    // Each healthy group needs >= 350ms init + 150ms ready + 250ms diag = 750ms (serial >= 2250ms).
+    // Prove concurrency from the mock servers' event timestamps instead of imposing a wall-clock
+    // threshold on the host. Process creation and a busy workspace test runner can add seconds to
+    // an otherwise concurrent cold start without changing the scheduling behavior under test.
+    let mut cold_max_diag_start = 0u128;
+    let mut cold_min_diag_end = u128::MAX;
+    for tag in ["sub_a", "sub_b", "py_pkg"] {
+        let raw = fs::read_to_string(log_dir.join(format!("timing_{tag}.log")))
+            .expect("read cold per-group timing log");
+        let mut started = None;
+        let mut ended = None;
+        for line in raw.lines() {
+            if let Some(ts) = line.strip_prefix("diag_start:") {
+                started = ts.parse::<u128>().ok();
+            } else if let Some(ts) = line.strip_prefix("diag_end:") {
+                ended = ts.parse::<u128>().ok();
+            }
+        }
+        let start = started.expect("cold diag_start timestamp");
+        let end = ended.expect("cold diag_end timestamp");
+        cold_max_diag_start = cold_max_diag_start.max(start);
+        cold_min_diag_end = cold_min_diag_end.min(end);
+    }
     assert!(
-        cold_elapsed < Duration::from_millis(2_100),
-        "cold multi-group diagnostics should run concurrently (< 2100ms vs >= 2250ms serial), took {cold_elapsed:?}"
+        cold_max_diag_start < cold_min_diag_end,
+        "cold healthy groups must overlap in flight (max_start={cold_max_diag_start}, min_end={cold_min_diag_end}; elapsed={cold_elapsed:?})"
     );
 
     // Phase 2: Warm concurrent batch (no process spawn jitter): 3 groups x 250ms = >= 750ms serial.

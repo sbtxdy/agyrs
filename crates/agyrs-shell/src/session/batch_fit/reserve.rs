@@ -206,6 +206,28 @@ fn clip(text: &str, mut cap: usize, tail: bool) -> &str {
     }
 }
 
+fn ordered_shares(demands: &[usize], budget: usize) -> Vec<usize> {
+    let mut shares = compute_water_fill_budgets(demands, budget);
+    let Some(ceiling) = shares.iter().copied().max().filter(|&n| n > 0) else {
+        return shares;
+    };
+    // The shared allocator distributes indivisible bytes in size order.
+    // Keep smaller demands whole, but break ties at the water level by input order.
+    let mut full = shares.iter().filter(|&&n| n == ceiling).count();
+    for (share, &demand) in shares.iter_mut().zip(demands) {
+        if demand < ceiling {
+            continue;
+        }
+        if full > 0 {
+            *share = ceiling;
+            full -= 1;
+        } else {
+            *share = ceiling - 1;
+        }
+    }
+    shares
+}
+
 fn allocate_previews(previews: &[Preview], body_budget: usize) -> Vec<usize> {
     let mut remaining = body_budget;
     let mut shares = vec![0; previews.len()];
@@ -219,7 +241,7 @@ fn allocate_previews(previews: &[Preview], body_budget: usize) -> Vec<usize> {
             .collect();
         for (share, extra) in shares
             .iter_mut()
-            .zip(compute_water_fill_budgets(&demands, remaining.min(cap)))
+            .zip(ordered_shares(&demands, remaining.min(cap)))
         {
             *share += extra;
             remaining -= extra;
@@ -250,6 +272,39 @@ fn allocate_previews(previews: &[Preview], body_budget: usize) -> Vec<usize> {
     allocate(|p| if p.failed { p.cost(p.total) } else { 0 }, body_budget);
     allocate(|p| p.cost(p.total), body_budget);
     shares
+}
+
+#[test]
+fn mixed_batch_assigns_spare_preview_bytes_in_command_order() {
+    // A change in the number of digits in duration_ms changes the budget by one.
+    // Earlier screen fits can also leave the two long previews slightly unequal.
+    let success = |len| {
+        Preview::take(
+            &mut json!({"exit_code": 0, "stdout": "0".repeat(len)}),
+            None,
+            false,
+        )
+    };
+    for (first, second) in [(4096, 4096), (4095, 4096), (4096, 4095)] {
+        let failed = Preview::take(
+            &mut json!({"exit_code": 3, "stderr": "ERROR_ROOT\n"}),
+            None,
+            true,
+        );
+        let rows = [success(first), success(second), failed, success(8)];
+        let fixed = rows[2].failure_context() + rows[3].short_success_floor();
+        for budget in 3000..=3100 {
+            let grants = allocate_previews(&rows, budget);
+            assert_eq!(grants[2], rows[2].failure_context());
+            assert_eq!(grants[3], rows[3].short_success_floor());
+            assert_eq!(
+                grants[0],
+                (budget - fixed).div_ceil(2),
+                "{budget}: {grants:?}"
+            );
+            assert_eq!(grants[1], (budget - fixed) / 2);
+        }
+    }
 }
 
 pub(super) fn fit(

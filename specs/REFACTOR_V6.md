@@ -21,9 +21,9 @@ v6 是破坏性大版本。每个阶段保持独立可回滚，先减少低收�
 | `AGYRS_INDEX_SHARED` / V3 共享磁盘索引 | 私有 V2 索引、文件指纹复核和失效通知 | 环境变量和配置项直接移除 |
 | `AGYRS_NATIVE_WATCH` / 原生 IOCP 目录监听 | `notify` 监听与重扫恢复 | 环境变量和配置项直接移除 |
 | `slim` 构建变体 | 完整语法构建 | 构建参数直接移除 |
-| 热重载 Supervisor、`agyrs reload`、`--hot-reload*`、`AGYRS_HOT_RELOAD` | 同目录原子替换，旧会话自然结束，新会话加载新版本 | 子命令/动作保留 `retired` 提示，旧配置同步时主动剥离参数和变量 |
+| 热重载 Supervisor、`agyrs reload`、`--hot-reload*`、`AGYRS_HOT_RELOAD` | 同目录暂存并校验，先备份旧程序再切换，完成后启动新会话 | 子命令/动作保留 `retired` 提示，旧配置同步时主动剥离参数和变量 |
 | 自由字符串 `direct_micro` 与词法猜测直启 | `command` 统一走真实 Shell，`program + args` 始终走显式原生路径 | 参数和环境开关按阶段移除 |
-| `exec_batch` DAG、`after*`、`finally`、`$OUT_*`、`$FILE_*`、`resume_id` | 独立命令并发、`fail_fast`、独立结果和日志分页 | 参数从严格 Schema 移除 |
+| `exec_batch` DAG、`after*`、`finally`、`mutex`、`reserve_output_bytes`、`resume_id` | 独立命令并发、`fail_fast`、独立结果和日志分页 | 旧参数从严格 Schema 移除。命令中的 `$OUT_*`、`$FILE_*` 仍由 Shell 解析，agyrs 不再注入值 |
 | `job_write` 与 `job_start(interactive:true)` | 一次性 stdin、`job_start`、`job_wait`、`job_list`、`job_kill`、`log_read` | 工具调用保留 `retired` 提示 |
 | `ready.text`、`abort_on_text`、`abort_on_error` | `wait_for_output`、普通退出等待、`ready.port` | 参数从严格 Schema 移除 |
 | 独立 `repo_map` | `task_context + dep_graph + quick_outline` | 动作查表保留 `retired` 提示 |
@@ -33,6 +33,8 @@ v6 是破坏性大版本。每个阶段保持独立可回滚，先减少低收�
 ## 4. 接口和环境变量映射
 
 - `exec`、`exec_batch`、`log_read` 共用最终 JSON-RPC wire 预算验收。内部展示仍可按工具选择内容和分页，但 `content` 的 JSON 二次转义、`structuredContent` 和 MCP 外层都计入同一上限。
+- 筛选首屏和续页以实际交付内容计算游标。放不下游标时明确报告未完成。批次缩短输出前须保留日志。作业回执优先保留控制 ID，`job_list` 仅在 ID 也放不下时用同一连接的 `result_cursor` 续页。多作业等待可用 `by_input_order:true` 标示按输入顺序返回。
+- 可写子目录不替代显式工作区根。跨宿主按已验证的精确根通知。Windows 仅改文件名大小写时，含 Broker 和回滚路径，语言服务先收到旧名删除，再收到新名创建。
 - `program + args` 映射到显式原生执行，`command` 映射到真实 Bash / PowerShell / Python。
 - `AGYRS_INDEX_SHARED`、`AGYRS_NATIVE_WATCH`、`AGYRS_HOT_RELOAD` 及与退役功能绑定的透传项在对应阶段删除。`AGYRS_PLUGIN_DATA`、Shell 权限、工作区、输出和 LSP 相关设置按最终依赖保留。
 - 同步脚本升级旧安装时必须剥离旧热重载参数和变量，不能静默覆盖用户 Hook、规则或宿主配置。
@@ -47,7 +49,7 @@ v6 是破坏性大版本。每个阶段保持独立可回滚，先减少低收�
 
 ## 6. 阶段 0 拍板：退役 `repo_map`
 
-使用三个真实主题样本，在 `D:\agyrs`、`--no-ipc`、`max-bytes 9800` 下静态运行。对照命令和原始输出摘要记录在 `specs/REFACTOR_V6_BASELINE.md`。
+阶段 0 在 `D:\agyrs`、`--no-ipc`、`max-bytes 9800` 下静态运行三个主题样本。下表为当时的汇总。原始查询、补读参数和九个目标文件未随仓库保存，无法据此原样复跑该对照。
 
 | 样本 | `task_context` 首批命中 | 补读后命中 | `repo_map` 首页命中 | 组合响应大小 | LSP 启动 |
 | --- | ---: | ---: | ---: | ---: | ---: |

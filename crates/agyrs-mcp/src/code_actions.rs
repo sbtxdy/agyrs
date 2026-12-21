@@ -271,20 +271,9 @@ impl ActionContext<'_> {
                 &self.call,
             )
             .await;
-        let mut mutation_paths = mutation.changed_paths.clone();
-        mutation_paths.extend(mutation.possible_dirty_paths.iter().cloned());
-        for (from, to) in &mutation.renamed_paths {
-            mutation_paths.push(from.clone());
-            mutation_paths.push(to.clone());
-        }
-        mutation_paths.sort();
-        mutation_paths.dedup();
-        if !mutation_paths.is_empty() {
-            crate::lsp_rename::notify_after_mutation(&mutation, self.cwd, self.call.clone()).await;
-            if self.notify_external {
-                crate::lsp_rename::notify_external_mutation(&mutation, self.cwd, &mutation_paths)
-                    .await;
-            }
+        crate::lsp_rename::notify_after_mutation(&mutation, self.cwd, self.call).await;
+        if self.notify_external {
+            crate::ipc::client::notify_external_mutation(&mutation, self.cwd, None).await;
         }
         Ok(result)
     }

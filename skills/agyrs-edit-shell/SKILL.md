@@ -99,7 +99,7 @@ Search for `agyrs exec_batch`.
 - For literal argv use `{"program":"node","args":["--version"]}`. Set `shell`/`login` only on scripts in mixed batches. Commands in a batch are independent and run under the configured concurrency limit.
 - Each command has an independent result and retained log. Check `verify_summary` and `log_id`.
 - Page with `result_cursor` alone. No commands run.
-- Retired dependency fields, cross-command output variables and `resume_id` are rejected by the strict schema.
+- Omit retired dependency fields, `mutex`, `reserve_output_bytes` and `resume_id`. Shell variables `$OUT_*` and `$FILE_*` receive no batch data. Pass values explicitly across calls.
 
 ## `log_read` — Log paging
 
@@ -115,11 +115,11 @@ Keep `job_id` on this connection.
 Search for `agyrs job_wait`.
 <!-- agyrs:end -->
 
-Use `job_ids` and `mode:"any"` or `"all"` with one `wait_ms`. Check `condition_met` and exits. One `job_id` reads output or readiness. Resume at the last safe offset. `timeout_ms` persists. Never poll via sleep. `JOB_NOT_FOUND` with `status_known:false` means unknown outcome.
+Use `job_ids` and `mode:"any"` or `"all"` with one `wait_ms`. Check `condition_met` and exits. With `by_input_order:true`, match `jobs` and optional `statuses` to input IDs by index. One `job_id` reads output or readiness. Resume at the last safe offset. `timeout_ms` persists. Never poll via sleep. `status_known:false` means unknown outcome.
 
 ## `job_list` — Find active jobs
 
-Recover active jobs on this connection.
+Recover jobs on this connection. Follow each cursor with `result_cursor` alone.
 
 ## `job_kill` — Stop jobs
 

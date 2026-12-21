@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -53,7 +53,7 @@ function writeMockServer(state, events) {
       '  const log = line => fs.appendFileSync(' + JSON.stringify(events) + ', line + "\\n");',
       '  log(process.pid + " " + m.method);',
       '  if (m.method === "workspace/didChangeWatchedFiles") {',
-      '    for (const change of m.params.changes) log("watched " + change.uri);',
+      '    log("watched " + JSON.stringify(m.params.changes));',
       '  }',
     ] : []),
     '  if (JSON.stringify(m.params || {}).includes("virtualOnly")) previewSeen = true;',
@@ -186,6 +186,132 @@ function forwardIpc(state, profile, cwd, session, args) {
   assert.equal(result.status, 0, result.stderr || result.stdout)
 }
 
+function watchedChanges(events) {
+  return readFileSync(events, 'utf8').split('\n').filter(line => line.startsWith('watched '))
+    .flatMap(line => JSON.parse(line.slice(8)))
+}
+
+async function watchEditFixture(t) {
+  const state = mkdtempSync(join(tmpdir(), 'agyrs-watch-edits-'))
+  const dir = join(state, 'workspace')
+  const src = join(dir, 'src')
+  const clients = []
+  t.after(async () => {
+    try { await Promise.all(clients.map(client => client.close())) } finally {
+      rmSync(state, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+    }
+  })
+  mkdirSync(src, { recursive: true })
+  writeFileSync(join(dir, 'tsconfig.json'), '{}')
+  writeFileSync(join(src, 'a.ts'), 'export const n = 1;\n')
+  async function watch(root, path) {
+    const client = new NativeStdioMcpClient({ name: 'antigravity', version: '1' })
+    clients.push(client)
+    const instance = 'peer-' + clients.length
+    const data = join(state, instance)
+    mkdirSync(data)
+    const events = join(data, 'events.txt')
+    const env = ipcEnv(state, 'antigravity', instance, {
+      AGYRS_WORKSPACE_BROKER: '0', AGYRS_LSP_DISABLE: '0', AGYRS_LSP_TS_BIN: writeMockServer(data, events),
+    })
+    await client.connect({ command: executable, args: ['mcp', '--ipc', '--workspace', root], cwd: root, env })
+    const warm = await call(client, 'inspect', { cwd: root, warmup: true, path })
+    assert.match(text(warm), /Ready/)
+    return { client, changes: () => watchedChanges(events) }
+  }
+  return { state, dir, src, watch, ...await watch(dir, 'src/a.ts') }
+}
+
+test('local CLI with a nested writable directory invalidates both verified peer roots', options, async t => {
+  const { state, dir, src, watch, changes } = await watchEditFixture(t)
+  const nested = await watch(src, 'a.ts')
+  forwardIpc(state, 'codex', dir, 'nested-write', [
+    'apply', '--writable-dir', src, '--path', 'src/a.ts', '--target', 'n = 1', '--replacement', 'n = 2',
+  ])
+  const file = join(src, 'a.ts')
+  assert.equal(readFileSync(file, 'utf8'), 'export const n = 2;\n')
+  for (const [scope, read] of [['nested', nested.changes], ['parent', changes]]) {
+    await until(() => read().length > 0, 5000, 'missing ' + scope + ' peer invalidation')
+    assert.deepEqual(read().map(change => fileURLToPath(change.uri).toLowerCase()), [file.toLowerCase()])
+  }
+})
+
+test('resident MCP with nested and sibling writable directories invalidates peer LSP roots', options, async t => {
+  const { state, dir, src, watch, changes } = await watchEditFixture(t)
+  const sibling = join(state, 'sibling')
+  const siblingFile = join(sibling, 'b.ts')
+  mkdirSync(sibling, { recursive: true })
+  writeFileSync(join(sibling, 'tsconfig.json'), '{}')
+  writeFileSync(siblingFile, 'export const b = 1;\n')
+  const nested = await watch(src, 'a.ts')
+  const peerSibling = await watch(sibling, 'b.ts')
+
+  const writer = new NativeStdioMcpClient({ name: 'codex', version: '1' })
+  try {
+    await writer.connect({
+      command: executable,
+      args: ['mcp', '--ipc', '--workspace', dir, '--writable-dir', src, '--writable-dir', sibling],
+      cwd: dir,
+      env: ipcEnv(state, 'codex', 'writer-writable', { AGYRS_WORKSPACE_BROKER: '0', AGYRS_LSP_DISABLE: '1' }),
+    })
+
+    const nestedEdit = await call(writer, 'apply_edits', {
+      cwd: dir, edits: [{ path: 'src/a.ts', target: 'n = 1', replacement: 'n = 2' }],
+    })
+    assert.equal(Boolean(nestedEdit.isError), false, text(nestedEdit))
+    const nestedFile = join(src, 'a.ts')
+    for (const [scope, read] of [['nested', nested.changes], ['parent', changes]]) {
+      await until(() => read().length > 0, 5000, 'missing ' + scope + ' MCP writable-dir invalidation')
+      assert.deepEqual(read().map(change => fileURLToPath(change.uri).toLowerCase()), [nestedFile.toLowerCase()])
+    }
+    assert.equal(peerSibling.changes().length, 0)
+
+    const siblingEdit = await call(writer, 'apply_edits', {
+      cwd: dir, edits: [{ path: siblingFile, target: 'b = 1', replacement: 'b = 2' }],
+    })
+    assert.equal(Boolean(siblingEdit.isError), false, text(siblingEdit))
+    await until(() => peerSibling.changes().length >= 1, 5000, 'missing sibling MCP writable-dir invalidation')
+    assert.deepEqual(
+      peerSibling.changes().map(change => fileURLToPath(change.uri).toLowerCase()),
+      [siblingFile.toLowerCase()],
+    )
+
+    const rollback = await call(writer, 'checkpoint', { cwd: dir, action: 'rollback', target: 'last' })
+    assert.equal(Boolean(rollback.isError), false, text(rollback))
+    assert.equal(readFileSync(siblingFile, 'utf8'), 'export const b = 1;\n')
+    await until(() => peerSibling.changes().length >= 2, 5000, 'missing sibling MCP rollback invalidation')
+    assert.deepEqual(
+      peerSibling.changes().map(change => fileURLToPath(change.uri).toLowerCase()),
+      [siblingFile.toLowerCase(), siblingFile.toLowerCase()],
+    )
+    assert.deepEqual(nested.changes().map(change => fileURLToPath(change.uri).toLowerCase()), [nestedFile.toLowerCase()])
+  } finally {
+    await writer.close()
+  }
+})
+
+test('case-only rename and rollback deliver a deletion before the creation in both directions', options, async t => {
+  await checkCaseRename(await watchEditFixture(t))
+})
+
+async function checkCaseRename({ dir, src, client, changes }) {
+  const expected = []
+  let from = 'a.ts'
+  for (const name of ['apply_edits', 'apply_edits', 'checkpoint', 'checkpoint']) {
+    const to = from === 'a.ts' ? 'A.ts' : 'a.ts'
+    const args = name === 'apply_edits'
+      ? { edits: [{ path: 'src/' + from, rename_to: 'src/' + to }] }
+      : { action: 'rollback', target: 'last' }
+    const result = await call(client, name, { cwd: dir, ...args })
+    assert.equal(Boolean(result.isError), false, text(result))
+    assert.deepEqual(readdirSync(src), [to])
+    await until(() => changes().length > expected.length, 5000, 'missing rename events')
+    expected.push([from, 3], [to, 1])
+    assert.deepEqual(changes().map(({ uri, type }) => [uri.split('/').at(-1), type]), expected)
+    from = to
+  }
+}
+
 for (const scope of ['subdirectory', 'sibling']) {
   test('peer receives forwarded ' + scope + ' writes and rollback without a workspace broker', options, async t => {
     const state = mkdtempSync(join(tmpdir(), 'agyrs-peer-'))
@@ -233,7 +359,7 @@ for (const scope of ['subdirectory', 'sibling']) {
     const edits = (sibling ? ['other.txt', file] : ['a.ts']).map(path => ({ path, target: 'firstName', replacement: 'otherName' }))
     const preview = await call(writer, 'apply_edits', { cwd, session_id: 'peer-test', edits, dry_run: true })
     assert.equal(preview.structuredContent?.edits_cached, true, text(preview))
-    const watched = () => readFileSync(events, 'utf8').split('\n').filter(line => line.startsWith('watched '))
+    const watched = () => watchedChanges(events)
     const expected = []
     for (const [args, symbol] of [
       [['apply', '--plan-id', preview.structuredContent.plan_id], 'otherName'],
@@ -244,7 +370,7 @@ for (const scope of ['subdirectory', 'sibling']) {
       await checkPeer(symbol)
       expected.push(file.toLowerCase())
       await until(() => watched().length >= expected.length, 5000, 'missing ' + scope + ' peer invalidation for ' + args[0])
-      assert.deepEqual(watched().map(line => fileURLToPath(line.slice(8)).toLowerCase()), expected)
+      assert.deepEqual(watched().map(change => fileURLToPath(change.uri).toLowerCase()), expected)
     }
   })
 }
@@ -287,7 +413,6 @@ async function checkBroker(t) {
   }
   const first = await open('codex')
   const peerProfile = 'antigravity'
-  const peer = await open(peerProfile)
   const status = async client => text(await call(client, 'analyze', {
     cwd: dir, action: 'lsp_status', language: 'typescript',
   }))
@@ -297,6 +422,8 @@ async function checkBroker(t) {
   assert.match(await warm(first), /Ready/)
   const pid = Number(history().split(' ')[0])
   assert.ok(pid > 0 && pidAlive(pid))
+  await checkCaseRename({ dir, src: nested, client: first, changes: () => watchedChanges(events) })
+  const peer = await open(peerProfile)
   for (const overrides of [
     { AGYRS_IPC_DIR: join(state, 'private') },
     { AGYRS_IPC_ENDPOINT: 'private' },

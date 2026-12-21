@@ -14,7 +14,7 @@ Thank you for your interest in contributing to `agyrs`!
 
 Before making structural changes, read [`AGENTS.md`](AGENTS.md) and [`specs/NON_GOALS.md`](specs/NON_GOALS.md). Structural boundaries, dependency/lint lockstep, contract tests, and Turn-0 budgets are enforced automatically by `scripts/check.ps1` (shared between local checks and CI).
 
-During the stabilization period, keep standalone MCP tools, shell emulation, low-level experiments, batch DAGs and interactive jobs at their current scope. Fixes, compatibility work, tests and simplification remain welcome. Follow the review criteria in [Non-Goals, section 4](specs/NON_GOALS.md) before changing the scope or status of an experiment.
+During the stabilization period, keep standalone MCP tools, shell emulation and low-level experiments at their current scope. Batch DAGs, interactive jobs and composite text waits are retired. Fixes, compatibility work, tests and simplification remain welcome. Follow the review criteria in [Non-Goals, section 4](specs/NON_GOALS.md) before changing the scope or status of an experiment.
 
 ## Verification Checklist
 

@@ -3,6 +3,7 @@
 
 use crate::exec::Heartbeat;
 use crate::jobs::{JobRegistry, ReadJobRequest, RegistryLimits};
+use crate::mcp::job_pages::JobPages;
 use crate::mcp::progress::McpHeartbeat;
 use crate::mcp::responses::{
     compact_text_budget, is_tool_level_error_payload, tool_error_json_for_host,
@@ -76,6 +77,7 @@ pub struct McpSession {
     modern_2026: AtomicBool,
     workspace: McpWorkspaceResolver,
     execution: Arc<ExecutionService>,
+    job_pages: JobPages,
     close_once: OnceCell<()>,
 }
 
@@ -123,6 +125,7 @@ impl McpSession {
             modern_2026: AtomicBool::new(false),
             workspace,
             execution,
+            job_pages: JobPages::default(),
             close_once: OnceCell::new(),
         })
     }
@@ -219,6 +222,7 @@ impl McpSession {
                         .unwrap_or(crate::shared::limits::DEFAULT_JOB_WAIT_MS),
                     ctx.cancel,
                     hb.as_ref().map(|beat| beat as &dyn Heartbeat),
+                    self.wire_budget(),
                 )
                 .await;
                 Ok(tool_ok_json(result, self.host_profile()))
@@ -229,14 +233,25 @@ impl McpSession {
             }
             "job_list" => {
                 let req = parse_job_list_args(arguments)?;
-                let payload = self.execution.list_jobs(&req, self.screen_budget());
+                let payload = if let Some(token) = &req.result_cursor {
+                    self.job_pages.read(token)?
+                } else {
+                    let wire = self.wire_budget().without_structured();
+                    let snapshot =
+                        req.summaries(self.execution.jobs(), self.screen_budget(), Some(wire));
+                    self.job_pages.first(snapshot, wire)
+                };
                 Ok(tool_ok_json(payload, self.host_profile()))
             }
             "job_kill" => {
                 let parsed = parse_job_kill_args(arguments, !use_compact(None))?;
                 let payload = match parsed {
                     ParsedJobKill::Single(req) => self.execution.stop_job(&req).await,
-                    ParsedJobKill::Batch(req) => self.execution.stop_jobs(&req).await,
+                    ParsedJobKill::Batch(req) => {
+                        self.execution
+                            .stop_jobs_with_wire(&req, self.wire_budget())
+                            .await
+                    }
                 };
                 Ok(self.action_result(payload))
             }

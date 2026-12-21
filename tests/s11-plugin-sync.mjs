@@ -755,7 +755,27 @@ export async function s11PluginPackagingAndSync({
     customizedCodexHooks.customSetting = true;
     fs.writeFileSync(codexHooksPath, JSON.stringify(customizedCodexHooks), "utf8");
     assert.equal(readJsonNoBom(codexHooksPath).parsed.customSetting, true);
-    runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex", verify: true });
+    const cachedHooksPath = path.join(cache, "hooks", "hooks.json");
+    const codexOptions = { ...defaults, hostTarget: "Codex" };
+    const cachedOriginal = fs.readFileSync(cachedHooksPath);
+    try {
+      for (const verify of [true, false]) {
+        const different = runSync({ ...codexOptions, verify });
+        assert.match(different, /custom hooks differ from the installed cache/i);
+        assert.doesNotMatch(different, /source and cache match|Codex cache matches/);
+        assert.deepEqual(fs.readFileSync(cachedHooksPath), cachedOriginal);
+        assert.deepEqual(readJsonNoBom(codexHooksPath).parsed, customizedCodexHooks);
+      }
+      fs.unlinkSync(cachedHooksPath);
+      const missing = runSync({ ...codexOptions, verify: true });
+      assert.match(missing, /custom hooks missing from the installed cache/i);
+      assert.doesNotMatch(missing, /source and cache match/);
+      assert.equal(fs.existsSync(cachedHooksPath), false);
+      fs.copyFileSync(codexHooksPath, cachedHooksPath);
+      assert.match(runSync({ ...codexOptions, verify: true }), /source and cache match/);
+    } finally {
+      fs.writeFileSync(cachedHooksPath, cachedOriginal);
+    }
     runSync({ repoRoot, pluginDir, binPath, codexDir, hostTarget: "Codex", forceTemplates: true });
     assert.equal(readJsonNoBom(codexHooksPath).parsed.customSetting, undefined);
     const hookResult = execFileSync("pwsh", ["-NoProfile", "-Command", command], {
@@ -1090,6 +1110,72 @@ export async function s11PluginPackagingAndSync({
       updatedRuleV2,
       "Unmodified default rule should auto-upgrade without force-rules",
     );
+    // Interpose on the real rename in the disposable release copy, after staging and preflight.
+    const guards = path.join(releasePkgDir, "scripts", "test-guards.ps1");
+    const originalGuards = fs.readFileSync(guards);
+    const originalExeHash = sha256File(expectedAbsBin);
+    const originalMcpHash = sha256File(path.join(expectedAbsPluginDir, "mcp_config.json"));
+    let rollbackFaultInjected = false;
+    try {
+      fs.appendFileSync(guards, `
+        function Move-Item {
+          [CmdletBinding()] param($LiteralPath, $Destination, [switch]$Force)
+          Microsoft.PowerShell.Management\\Move-Item @PSBoundParameters
+          if ($LiteralPath -ne $TargetExe) { return }
+          if ([IO.File]::Exists($LiteralPath) -or -not [IO.File]::Exists($Destination)) { throw 'Old image not moved' }
+          if ($env:S11_COMPETING_PUBLISHER) {
+            [IO.File]::WriteAllText($LiteralPath, 'concurrent publication')
+            return
+          }
+          [IO.File]::Move("$LiteralPath.new.$PID", "$LiteralPath.interrupted")
+          Write-Host "S11 interrupted final move after backup"
+        }
+      `);
+      assert.throws(
+        () => runSync({ repoRoot: releasePkgDir, cwd: callerCwd, pluginDir: relPluginDir }),
+        err => err.status !== 0 && /S11 interrupted final move after backup/.test(err.stdout),
+      );
+      assert.equal(sha256File(expectedAbsBin + ".interrupted"), sha256File(binPath));
+      assert.equal(sha256File(expectedAbsBin), originalExeHash);
+      assert.equal(sha256File(path.join(expectedAbsPluginDir, "mcp_config.json")), originalMcpHash);
+      assert.ok(!fs.readdirSync(path.dirname(expectedAbsBin)).some(name => /^agyrs\.exe\.(old|new)\./.test(name)));
+      assert.match(execFileSync(expectedAbsBin, ["--version"], { env: isolatedEnv, encoding: "utf8" }), /^agyrs \d+\.\d+\.\d+/);
+      rollbackFaultInjected = true;
+
+      const competing = path.join(baseTmp, "concurrent plugin");
+      const competingBin = path.join(competing, "bin", binName);
+      fs.mkdirSync(path.dirname(competingBin), { recursive: true });
+      fs.copyFileSync(expectedAbsBin, competingBin);
+      assert.throws(
+        () => runSync({ repoRoot: releasePkgDir, pluginDir: competing }, { S11_COMPETING_PUBLISHER: "1" }),
+        /Cannot restore/,
+      );
+      assert.equal(fs.readFileSync(competingBin, "utf8"), "concurrent publication");
+      const backup = fs.readdirSync(path.dirname(competingBin)).filter(name => name.startsWith("agyrs.exe.old."));
+      assert.equal(backup.length, 1);
+      assert.equal(sha256File(path.join(path.dirname(competingBin), backup[0])), originalExeHash);
+
+      // A previous process stopped after renaming the executable. Block config replacement on retry.
+      const interrupted = path.join(baseTmp, "interrupted plugin");
+      const oldImage = path.join(interrupted, "bin", "agyrs.exe.old.123");
+      const registration = path.join(interrupted, "mcp_config.json");
+      fs.mkdirSync(path.dirname(oldImage), { recursive: true });
+      fs.copyFileSync(expectedAbsBin, oldImage);
+      const oldConfig = JSON.stringify({ mcpServers: { agyrs: { command: expectedAbsBin, args: ["--hot-reload", "--ipc"] } } });
+      fs.writeFileSync(registration, oldConfig);
+      fs.appendFileSync(guards, `
+        $configReader = [IO.File]::Open((Join-Path $PluginDir 'mcp_config.json'), 'Open', 'Read', 'Read')
+      `);
+      assert.throws(
+        () => runSync({ repoRoot: releasePkgDir, pluginDir: interrupted }),
+        err => err.status !== 0 && /Updating MCP configuration/.test(err.stdout) && /Replace/.test(err.stderr),
+      );
+      assert.equal(sha256File(oldImage), originalExeHash);
+      assert.equal(fs.readFileSync(registration, "utf8"), oldConfig);
+    } finally {
+      fs.writeFileSync(guards, originalGuards);
+    }
+
     const pkgSkill = path.join(releasePkgDir, "skills", "agyrs-edit-shell", "SKILL.md");
     fs.appendFileSync(pkgSkill, "\nChanged without a matching binary.\n");
     const previousManifest = sha256File(path.join(expectedAbsPluginDir, ".install-manifest.json"));
@@ -1102,9 +1188,7 @@ export async function s11PluginPackagingAndSync({
     assert.equal(fs.existsSync(staleMarket), false);
     assert.equal(sha256File(path.join(expectedAbsPluginDir, ".install-manifest.json")), previousManifest);
 
-    // 6. Windows copy-failure fault injection: when Copy-Item throws while replacing an active
-    //    binary, sync-plugin.ps1 catch block must restore the renamed .old.* backup to targetBin.
-    let rollbackFaultInjected = false;
+    // 6. A locked, invalid source must fail preflight without disturbing the current image.
     {
       const originalHash = sha256File(targetBin);
       const lockedSourceExe = path.join(baseTmp, "unreadable-source.exe");
@@ -1124,17 +1208,17 @@ export async function s11PluginPackagingAndSync({
 
       assert.ok(copyErr, "Expected sync-plugin.ps1 to fail when source binary is exclusively locked");
       assert.notEqual(copyErr.status, 0, "Expected non-zero exit code on binary copy failure");
-      assert.ok(fs.existsSync(targetBin), "Catch rollback must restore target binary after copy failure");
+      assert.ok(fs.existsSync(targetBin), "Preflight must leave the original executable in place");
       assert.equal(
         sha256File(targetBin),
         originalHash,
-        "Restored binary after copy failure must match pre-failure backup byte-for-byte",
+        "Failed preflight must not change the installed binary",
       );
       const binEntriesAfterRollback = fs.readdirSync(path.join(pluginDir, "bin"));
       assert.equal(
         binEntriesAfterRollback.some((name) => name.startsWith("agyrs.exe.old.")),
         false,
-        `Rollback must move .old.* backup back to targetBin with no backup left behind, saw: ${binEntriesAfterRollback.join(", ")}`,
+        `Preflight must not create an .old.* backup, saw: ${binEntriesAfterRollback.join(", ")}`,
       );
       const verOut = execFileSync(targetBin, ["--version"], {
         env: isolatedEnv,
@@ -1142,7 +1226,6 @@ export async function s11PluginPackagingAndSync({
         stdio: ["ignore", "pipe", "pipe"],
       });
       assert.match(verOut.trim(), /^agyrs \d+\.\d+\.\d+$/);
-      rollbackFaultInjected = true;
     }
 
     // 7. Unified Windows install, filtered upgrade, locked old executable and installer verification.
@@ -1278,13 +1361,14 @@ export async function s11PluginPackagingAndSync({
           `Expected bundle_sha256 mismatch in verify errors: ${JSON.stringify(tamperReport.errors)}`,
         );
 
-        // A unified install strips CLI-only tools in either CSV form while preserving unrelated servers.
+        // A v5 registration may mix CLI-only and retired tools in either CSV form.
         const customUnified = {
           marker: "preserve",
           mcpServers: {
             agyrs: {
               command: unifiedCodeBin,
-              args: ["--tools=batch_search,apply_edits,log_read,doctor,diff_impact", "--eager-tools", "batch_search,doctor,dep_graph", "--hot-reload", "--ipc"],
+              args: ["--tools=batch_search,apply_edits,log_read,doctor,diff_impact,job_write,repo_map", "--eager-tools", "batch_search,doctor,dep_graph,job_write,repo_map", "--hot-reload", "--ipc"],
+              env_vars: ["AGYRS_HOT_RELOAD"],
               env: {
                 AGYRS_MAX_INLINE_BYTES: "9800",
                 AGYRS_HOT_RELOAD: "1",
@@ -1294,7 +1378,7 @@ export async function s11PluginPackagingAndSync({
                 AGYRS_SHELL_DEFAULT_PREVIEW_BYTES: "9216",
                 AGYRS_SHELL_SCRUB_ENV: "1",
               },
-              tools: { batch_search: { eager: true }, doctor: { eager: true }, diff_impact: { eager: true } },
+              tools: { batch_search: { eager: true }, doctor: { eager: true }, diff_impact: { eager: true }, job_write: { eager: true }, repo_map: { eager: true } },
             },
             unrelated: { command: process.execPath },
           },
@@ -1303,6 +1387,8 @@ export async function s11PluginPackagingAndSync({
         const migrationPreview = runSync({ repoRoot, pluginDir: unifiedDir, binPath, dryRun: true });
         assert.match(migrationPreview, /change mcpServers\.agyrs\.args/);
         assert.match(migrationPreview, /remove mcpServers\.agyrs\.tools\.doctor\.eager/);
+        assert.match(migrationPreview, /remove mcpServers\.agyrs\.tools\.job_write\.eager/);
+        assert.match(migrationPreview, /remove mcpServers\.agyrs\.tools\.repo_map\.eager/);
         assert.doesNotMatch(migrationPreview, /mcpServers\.unrelated/);
         assert.deepEqual(readJsonNoBom(unifiedMcpPath).parsed, customUnified);
         const secretPath = path.join(baseTmp, "preview-private-value");
@@ -1318,6 +1404,9 @@ export async function s11PluginPackagingAndSync({
         assert.equal(updatedUnified.mcpServers.agyrs.env.AGYRS_HOT_RELOAD, undefined);
         assert.equal(updatedUnified.mcpServers.agyrs.tools.doctor, undefined);
         assert.equal(updatedUnified.mcpServers.agyrs.tools.diff_impact, undefined);
+        assert.equal(updatedUnified.mcpServers.agyrs.tools.job_write, undefined);
+        assert.equal(updatedUnified.mcpServers.agyrs.tools.repo_map, undefined);
+        assert.deepEqual(updatedUnified.mcpServers.agyrs.env_vars, []);
         assert.equal(updatedUnified.mcpServers.agyrs.env.AGYRS_SHELL_REQUIRE_CWD, "0");
         assert.equal(updatedUnified.mcpServers.unrelated.command, process.execPath);
         const customTools = ["--tools=batch_search,apply_edits,log_read"];
@@ -1328,7 +1417,7 @@ export async function s11PluginPackagingAndSync({
         assert.equal(fs.readFileSync(unifiedRulePath, "utf8"), repoWinRuleRaw);
 
         // Unknown or blank -ShellTools fails fast before mutating disk.
-        for (const badTools of ["exec,totally_unknown_tool", " , "]) {
+        for (const badTools of ["exec,totally_unknown_tool", " , ", "exec,job_write"]) {
           let invalidToolErr = null;
           try {
             runSync({
@@ -1343,6 +1432,16 @@ export async function s11PluginPackagingAndSync({
           assert.ok(invalidToolErr, `Invalid -ShellTools (${badTools}) should fail fast`);
           assert.notEqual(invalidToolErr.status, 0);
         }
+
+        const retiredOnly = { ...customUnified.mcpServers.agyrs, args: ["--tools", "job_write", "--ipc"] };
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify({ mcpServers: { agyrs: retiredOnly } }));
+        assert.throws(() => runSync({ repoRoot, pluginDir: unifiedDir, binPath }), /job_write.*retired/i);
+        assert.deepEqual(readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs, retiredOnly);
+
+        const retiredRepoMapOnly = { ...customUnified.mcpServers.agyrs, args: ["--tools", "repo_map", "--ipc"] };
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify({ mcpServers: { agyrs: retiredRepoMapOnly } }));
+        assert.throws(() => runSync({ repoRoot, pluginDir: unifiedDir, binPath }), /repo_map.*retired/i);
+        assert.deepEqual(readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs, retiredRepoMapOnly);
 
         // A profile change must preserve each repeatable directory option and its operand.
         const directoryArgs = ["--writable-dir", baseTmp, "--writable-dir", unifiedDir,
@@ -1360,6 +1459,11 @@ export async function s11PluginPackagingAndSync({
         assert.equal(fs.readFileSync(unifiedCodeSkillPath, "utf8"), expectedSkill("agyrs-code-intel", filteredTools));
         assert.equal(fs.readFileSync(unifiedEditShellSkillPath, "utf8"), expectedSkill("agyrs-edit-shell", filteredTools));
         assert.doesNotMatch(fs.readFileSync(unifiedEditShellSkillPath, "utf8"), /log_read|exec_batch|verify|rename_symbol/);
+        const staleCode = JSON.parse(codeOnlyConfig);
+        staleCode.mcpServers.agyrs.args[3] += ",job_write,repo_map";
+        fs.writeFileSync(unifiedMcpPath, JSON.stringify(staleCode));
+        runSync({ repoRoot, pluginDir: unifiedDir, binPath, skipShell: true });
+        assert.deepEqual(readJsonNoBom(unifiedMcpPath).parsed, JSON.parse(codeOnlyConfig));
         const codeOnlyTools = JSON.parse(codeOnlyConfig).mcpServers.agyrs.args;
         assert.equal(codeOnlyTools.includes("--hot-reload"), false);
         assert.deepEqual(codeOnlyTools.slice(-directoryArgs.length), directoryArgs);
@@ -1447,6 +1551,7 @@ export async function s11PluginPackagingAndSync({
         assert.equal(migratedHotDoc.mcpServers.agyrs.env.AGYRS_MAX_INLINE_BYTES, "12000");
         assert.equal(migratedHotDoc.mcpServers.agyrs.env.AGYRS_SHELL_DEFAULT_PREVIEW_BYTES, "4096");
         assert.ok(migratedHotOut.includes("NOTICE:") && migratedHotOut.includes("--ipc") && migratedHotOut.includes("4096"));
+        assert.doesNotMatch(migratedHotOut, /mcp_config\.json was preserved without overwriting/);
 
         // A second legacy config is also cleaned in place while emitting the normal upgrade NOTICE.
         const staleUnifiedRaw =
@@ -1537,6 +1642,19 @@ export async function s11PluginPackagingAndSync({
             legacy16kOut.includes("-ForceTemplates"),
           `Expected non-destructive upgrade NOTICE for legacy 16384 inline/preview caps, got:\n${legacy16kOut}`,
         );
+
+        // Both the preserved and rebuilt registration must honor the runtime's blank-value fallback.
+        for (const [canonical, opts] of [["  ", {}], ["", { shellTools: "exec,log_read" }], ["D:/canonical/bash.exe", {}]]) {
+          const legacy = JSON.parse(legacy16kRaw);
+          legacy.mcpServers.agyrs.env.AGYRS_BASH = canonical;
+          legacy.mcpServers.agyrs.env_vars = ["AGYRS_HOT_RELOAD", "USERPROFILE"];
+          fs.writeFileSync(unifiedMcpPath, JSON.stringify(legacy));
+          runSync({ repoRoot, pluginDir: unifiedDir, binPath, ...opts });
+          const after = readJsonNoBom(unifiedMcpPath).parsed.mcpServers.agyrs;
+          assert.equal(after.env.AGYRS_BASH, canonical.trim() || "D:/legacy/bash.exe");
+          assert.equal(after.env.AGYRS_SHELL_BASH, undefined);
+          assert.deepEqual(after.env_vars, ["USERPROFILE"]);
+        }
 
         // A legacy AGYRS_HOT_RELOAD setting is removed even when its value was an opt-out.
         const optOutRaw =

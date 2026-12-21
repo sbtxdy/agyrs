@@ -1,12 +1,15 @@
 //! Fit a batch against the compact screen and the host's encoded response limit.
 
-use super::{fit_retained_batch, floor, retain_deferred_batch_logs, serialize_outcome};
+use super::{
+    clear_inline_streams, fit_retained_batch, floor, retain_deferred_batch_logs, serialize_outcome,
+};
 use crate::jobs::JobRegistry;
 use crate::session::batch::PreparedBatchItem;
 use crate::session::foreground_result::DeferredScreenLog;
 use crate::session::outcomes::BatchOutcome;
 use crate::shared::present::{
-    PresentOptions, binary_search_budget, exceeds_screen_budget, present_to_json_string,
+    PresentOptions, ShellWireBudget, binary_search_budget, exceeds_screen_budget,
+    present_to_json_string, present_value,
 };
 use crate::shared::preview::json_content_len;
 use agyrs_core::budget::MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES;
@@ -21,6 +24,7 @@ use serde_json::Value;
 pub(in crate::session) struct BatchBudget {
     pub(in crate::session) screen: usize,
     pub(in crate::session) encoded: Option<usize>,
+    wire: Option<ShellWireBudget>,
 }
 
 impl BatchBudget {
@@ -34,14 +38,42 @@ impl BatchBudget {
         Self {
             screen,
             encoded: check_wire.then_some(available),
+            wire: None,
+        }
+    }
+
+    pub(in crate::session) fn for_wire(wire: ShellWireBudget) -> Self {
+        Self {
+            wire: Some(wire),
+            ..Self::new(wire.max_wire_bytes, wire.max_wire_bytes)
         }
     }
 
     pub(in crate::session) fn fits(self, payload: &Value) -> bool {
+        // Noncompact rows keep default fields. A compact estimate can fit even
+        // when the response wrapper would silently shorten individual streams.
+        if let Some(wire) = self.wire {
+            return wire.fits(payload, false);
+        }
         !exceeds_screen_budget(payload, self.screen, false)
             && self
                 .encoded
                 .is_none_or(|max| encoded_size(payload).1 <= max)
+    }
+
+    /// A single receipt cannot be split across pages. Even after the host drops
+    /// the structured copy, defaults and the page cursor can displace output.
+    pub(in crate::session) fn fit_single_page(self, mut page: Value) -> Value {
+        let Some(wire) = self.wire.map(ShellWireBudget::without_structured) else {
+            return page;
+        };
+        if !wire.fits(&page, false) {
+            page = present_value(page, PresentOptions::compact_screen(false));
+            if !wire.fits(&page, false) && page["results"][0]["log_id"].is_string() {
+                clear_inline_streams(&mut page["results"][0]);
+            }
+        }
+        page
     }
 }
 
