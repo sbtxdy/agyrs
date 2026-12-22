@@ -240,6 +240,7 @@ impl LspManager {
     async fn get_or_start_client(
         &self,
         project_root: &Path,
+        boundary_root: &Path,
         lang: LspLanguage,
         start_cap: Option<Duration>,
     ) -> Result<(Arc<LspClient>, SlotUseGuard<'_>), LspError> {
@@ -249,7 +250,10 @@ impl LspManager {
         // Edits may arrive during initialization too. Flush after releasing
         // the startup lock, while the lease still protects the client.
         client
-            .flush_external_changes(start_cap.map(|cap| cap.saturating_sub(entered.elapsed())))
+            .flush_external_changes(
+                boundary_root,
+                start_cap.map(|cap| cap.saturating_sub(entered.elapsed())),
+            )
             .await?;
         Ok((client, lease))
     }
@@ -402,7 +406,7 @@ impl LspManager {
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let project_root = find_project_root(file, lang, boundary_root);
         let (client, _lease) = self
-            .get_or_start_client(&project_root, lang, Some(timeout))
+            .get_or_start_client(&project_root, boundary_root, lang, Some(timeout))
             .await?;
         client
             .call_hierarchy(file, cursor, incoming, query_timeout(Some(timeout)))
@@ -438,11 +442,13 @@ impl LspManager {
                     method: "inspect".into(),
                     message: "no ready LSP for this project".into(),
                 })?;
-            pair.0.flush_external_changes(timeout).await?;
+            pair.0
+                .flush_external_changes(boundary_root, timeout)
+                .await?;
             pair
         } else {
             let project_root = find_project_root(file, lang, boundary_root);
-            self.get_or_start_client(&project_root, lang, timeout)
+            self.get_or_start_client(&project_root, boundary_root, lang, timeout)
                 .await?
         };
         client
@@ -462,7 +468,9 @@ impl LspManager {
         let lang = LspLanguage::from_path(file)
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let project_root = find_project_root(file, lang, boundary_root);
-        let (client, _lease) = self.get_or_start_client(&project_root, lang, None).await?;
+        let (client, _lease) = self
+            .get_or_start_client(&project_root, boundary_root, lang, None)
+            .await?;
         let server_name = client.detected().server_name.clone();
         let locs = client
             .references(
@@ -510,7 +518,9 @@ impl LspManager {
         let lang = LspLanguage::from_path(file)
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let project_root = find_project_root(file, lang, boundary_root);
-        let (client, _lease) = self.get_or_start_client(&project_root, lang, None).await?;
+        let (client, _lease) = self
+            .get_or_start_client(&project_root, boundary_root, lang, None)
+            .await?;
         client
             .prepare_and_rename(
                 file,
@@ -535,7 +545,7 @@ impl LspManager {
         let project_root = find_project_root(file, lang, boundary_root);
         let started = tokio::time::Instant::now();
         let (client, _lease) = self
-            .get_or_start_client(&project_root, lang, timeout)
+            .get_or_start_client(&project_root, boundary_root, lang, timeout)
             .await?;
         let remaining = timeout.map(|limit| limit.saturating_sub(started.elapsed()));
         client
@@ -560,7 +570,9 @@ impl LspManager {
         let project_root = find_project_root(target, lang, boundary_root);
         let budget = StartTimeout::for_language(lang);
         let deadline = tokio::time::Instant::now() + budget.maximum;
-        let (client, _lease) = self.get_or_start_client(&project_root, lang, None).await?;
+        let (client, _lease) = self
+            .get_or_start_client(&project_root, boundary_root, lang, None)
+            .await?;
         if !client.wait_for_initial_ready(deadline).await? {
             return Err(crate::client_ready::indexing_timeout(
                 "warmup",
@@ -802,7 +814,7 @@ fn build_slot_snapshot(
     let client_opt = slot.client.lock().clone();
     let installed = resolve_language_server(lang, project_root).is_ok() || client_opt.is_some();
     let (state, open_documents, active_progress_tokens, pid) = match client_opt {
-        Some(client) if !client.is_dead() => {
+        Some(client) if client.can_reuse() => {
             let progress = client.active_progress_count();
             let state = if progress > 0 {
                 LspServerState::Indexing
@@ -811,6 +823,7 @@ fn build_slot_snapshot(
             };
             (state, client.open_doc_count(), progress, client.pid())
         }
+        Some(client) if !client.is_dead() => (LspServerState::Starting, 0, 0, client.pid()),
         Some(_) => (LspServerState::Failed, 0, 0, None),
         None => {
             let state = if slot.init_lock.try_lock().is_err() {
@@ -910,7 +923,12 @@ process.stdin.on("data", (chunk) => {
         assert!(!client.is_reaped());
 
         let (_, first_lease) = mgr
-            .get_or_start_client(&dir, LspLanguage::TypeScript, Some(Duration::from_secs(5)))
+            .get_or_start_client(
+                &dir,
+                &dir,
+                LspLanguage::TypeScript,
+                Some(Duration::from_secs(5)),
+            )
             .await
             .unwrap();
         let other = dir.join("other");
@@ -918,6 +936,7 @@ process.stdin.on("data", (chunk) => {
         let (second, second_lease) = mgr
             .get_or_start_client(
                 &other,
+                &dir,
                 LspLanguage::TypeScript,
                 Some(Duration::from_secs(5)),
             )

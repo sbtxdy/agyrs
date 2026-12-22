@@ -756,6 +756,298 @@ async fn cpp_discovers_clangd_and_routes_to_nearest_project() {
     let _ = fs::remove_dir_all(&root);
 }
 
+async fn wait_for_external_diagnostics(
+    manager: &LspManager,
+    source: &Path,
+    workspace: &Path,
+    changed: &Path,
+    timeout: Duration,
+    expected: impl Fn(&[LspDiagnostic]) -> bool,
+) {
+    tokio::time::timeout(timeout, async {
+        loop {
+            let mut reports = manager
+                .diagnostics_for_files(&[(source, workspace)], timeout, timeout)
+                .await;
+            match reports.remove(0) {
+                Ok((_, items)) if expected(&items) => break,
+                Ok(_) => {}
+                Err(LspError::Protocol { message, .. })
+                    if message.contains("source changed")
+                        || message.contains("restart the language server") => {}
+                Err(err) => panic!(
+                    "diagnostics failed after editing {}: {err}",
+                    changed.display()
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("stale diagnostics after editing {}", changed.display()));
+}
+
+#[tokio::test]
+async fn real_clangd_refreshes_unchanged_sources_after_workspace_writes() {
+    let root = temp_dir("clangd-refresh");
+    if let Err(err) = resolve_language_server(LspLanguage::Cpp, &root) {
+        fs::remove_dir_all(&root).unwrap();
+        skip_or_require_real_lsp(
+            "real_clangd_refreshes_unchanged_sources_after_workspace_writes",
+            "C++",
+            &err,
+        );
+        return;
+    }
+    let main = root.join("main.cpp");
+    let header = root.join("lib.h");
+    let sibling = root.join("other.cpp");
+    fs::write(root.join("compile_flags.txt"), "-std=c++17\n").unwrap();
+    let source = "#include \"lib.h\"\nint x = VALUE;\n";
+    let include = root.join("value.inc");
+    let first = root.join("first.cpp");
+    let last = root.join("last.cpp");
+    for file in [&main, &first, &last] {
+        fs::write(file, source).unwrap();
+    }
+    fs::write(&header, "#include \"value.inc\"\n").unwrap();
+    fs::write(&include, "#define VALUE \"bad\"\n").unwrap();
+    fs::write(&sibling, "int y = 0;\n").unwrap();
+    let manager = LspManager::new_ephemeral();
+    let timeout = Duration::from_secs(5);
+    let query = || manager.diagnostics_for_file(&main, &root, Some(timeout));
+    let assignment_error =
+        |d: &LspDiagnostic| d.severity == LspDiagnosticSeverity::Error && d.line == 2;
+    let (_, initial) = query().await.unwrap();
+    assert!(initial.iter().any(assignment_error));
+
+    fs::write(&sibling, "int y = 2;\n").unwrap();
+    manager
+        .notify_paths_changed(std::slice::from_ref(&sibling))
+        .await;
+    let mut batch = manager
+        .diagnostics_for_files(&[(&main, &root)], timeout, timeout)
+        .await;
+    assert_eq!(batch.remove(0).unwrap().1, initial);
+    assert_eq!(query().await.unwrap().1, initial);
+
+    // The batch itself discovers a write to an already-open sibling. Recheck
+    // both warm and newly opened targets, in either synchronization order.
+    manager
+        .diagnostics_for_file(&sibling, &root, Some(timeout))
+        .await
+        .unwrap();
+    for (target, changed_first, value) in [
+        (&main, false, 333),
+        (&main, true, 4),
+        (&first, false, 555),
+        (&last, true, 6),
+    ] {
+        fs::write(&sibling, format!("int y = {value};\n")).unwrap();
+        let mut paths = [(target.as_path(), root.as_path()), (&sibling, &root)];
+        if changed_first {
+            paths.reverse();
+        }
+        let mut reports = manager
+            .diagnostics_for_files(&paths, timeout, timeout)
+            .await;
+        let (_, errors) = reports.remove(usize::from(changed_first)).unwrap();
+        assert!(errors.iter().any(assignment_error));
+        assert!(reports.remove(0).unwrap().1.is_empty());
+    }
+
+    // Reusing the stale error would pass the sibling cases, but fail this one.
+    fs::write(&header, "#define VALUE 5\n").unwrap();
+    manager
+        .notify_paths_changed(std::slice::from_ref(&header))
+        .await;
+    assert!(query().await.unwrap().1.is_empty());
+    manager.shutdown_all().await;
+
+    // The resident file watcher also covers include fragments that cannot be
+    // queried as standalone translation units.
+    let inline = root.join("value.inl");
+    let template = root.join("value.ipp");
+    fs::write(
+        &header,
+        "#include \"value.inc\"\n#include \"value.inl\"\n#include \"value.ipp\"\n",
+    )
+    .unwrap();
+    fs::write(&inline, "").unwrap();
+    fs::write(&template, "").unwrap();
+    manager.enable_external_changes();
+    assert_eq!(query().await.unwrap().1, initial);
+    for (path, value, expect_error) in [
+        (&include, "5", false),
+        (&inline, "\"bad\"", true),
+        (&template, "7", false),
+    ] {
+        fs::write(path, format!("#undef VALUE\n#define VALUE {value}\n")).unwrap();
+        wait_for_external_diagnostics(&manager, &main, &root, path, timeout, |items| {
+            if expect_error {
+                items.iter().any(assignment_error)
+            } else {
+                items.is_empty()
+            }
+        })
+        .await;
+    }
+
+    let compile_flags = root.join("compile_flags.txt");
+    let config_source = root.join("config.cpp");
+    fs::write(&compile_flags, "-std=c++17\n-DVALUE=7\n").unwrap();
+    fs::write(&config_source, "int configured = VALUE;\n").unwrap();
+    let (_, configured) = manager
+        .diagnostics_for_file(&config_source, &root, Some(timeout))
+        .await
+        .unwrap();
+    assert!(configured.is_empty());
+
+    // A cached translation unit can look clean under the old compile flags.
+    // Removing the define must retire that clangd session before it answers.
+    fs::write(&compile_flags, "-std=c++17\n").unwrap();
+    wait_for_external_diagnostics(
+        &manager,
+        &config_source,
+        &root,
+        &compile_flags,
+        timeout,
+        |items| {
+            items
+                .iter()
+                .any(|item| item.severity == LspDiagnosticSeverity::Error && item.line == 1)
+        },
+    )
+    .await;
+    manager.shutdown_all().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn real_clangd_restarts_after_notified_cpp_configuration_change() {
+    let root = temp_dir("clangd-config-notification");
+    if let Err(err) = resolve_language_server(LspLanguage::Cpp, &root) {
+        fs::remove_dir_all(&root).unwrap();
+        skip_or_require_real_lsp(
+            "real_clangd_restarts_after_notified_cpp_configuration_change",
+            "C++",
+            &err,
+        );
+        return;
+    }
+
+    let compile_flags = root.join("compile_flags.txt");
+    let source = root.join("configured.cpp");
+    fs::write(&compile_flags, "-std=c++17\n-DVALUE=7\n").unwrap();
+    fs::write(&source, "int configured = VALUE;\n").unwrap();
+    let manager = LspManager::new_ephemeral();
+    let timeout = Duration::from_secs(5);
+    let (_, initial) = manager
+        .diagnostics_for_file(&source, &root, Some(timeout))
+        .await
+        .unwrap();
+    assert!(initial.is_empty());
+
+    fs::write(&compile_flags, "-std=c++17\n").unwrap();
+    manager
+        .notify_paths_changed(std::slice::from_ref(&compile_flags))
+        .await;
+    let status = manager.status_snapshot(std::slice::from_ref(&root));
+    assert_eq!(
+        status
+            .servers
+            .iter()
+            .find(|server| server.language == LspLanguage::Cpp)
+            .map(|server| server.state),
+        Some(LspServerState::Starting)
+    );
+    let (_, updated) = manager
+        .diagnostics_for_file(&source, &root, Some(timeout))
+        .await
+        .unwrap();
+    assert!(
+        updated
+            .iter()
+            .any(|item| item.severity == LspDiagnosticSeverity::Error && item.line == 1)
+    );
+
+    manager.shutdown_all().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn real_python_refreshes_an_externally_edited_extended_config() {
+    let root = temp_dir("python-extends");
+    if let Err(err) = resolve_language_server(LspLanguage::Python, &root) {
+        fs::remove_dir_all(&root).unwrap();
+        skip_or_require_real_lsp(
+            "real_python_refreshes_an_externally_edited_extended_config",
+            "Python",
+            &err,
+        );
+        return;
+    }
+    let project = root.join("package");
+    let shared_dir = root.join("shared");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&shared_dir).unwrap();
+    let main = project.join("main.py");
+    let config = project.join("pyrightconfig.json");
+    let base = project.join("base.json");
+    let custom = project.join("custom.rules");
+    let shared = shared_dir.join("base.json");
+    let disabled = r#"{"typeCheckingMode":"standard","reportAssignmentType":"none"}"#;
+    let enabled = r#"{"typeCheckingMode":"standard","reportAssignmentType":"error"}"#;
+    fs::write(&main, "x: int = 'bad'\n").unwrap();
+    fs::write(&config, r#"{"extends":"../shared/base.json"}"#).unwrap();
+    fs::write(&base, enabled).unwrap();
+    fs::write(&custom, disabled).unwrap();
+    fs::write(&shared, disabled).unwrap();
+    let manager = LspManager::new_ephemeral();
+    manager.enable_external_changes();
+    let timeout = Duration::from_secs(10);
+    let has_error = |items: &[LspDiagnostic]| {
+        items
+            .iter()
+            .any(|d| d.severity == LspDiagnosticSeverity::Error)
+    };
+    let (_, initial) = manager
+        .diagnostics_for_file(&main, &root, Some(timeout))
+        .await
+        .unwrap();
+    assert!(!has_error(&initial));
+
+    // No edit notifications. Exercise the sibling first, then change the chain
+    // itself and edit the newly inherited file without touching the old one.
+    for (path, text, expect_error) in [
+        (&shared, enabled, true),
+        (&shared, disabled, false),
+        (&config, r#"{"extends":"./base.json"}"#, true),
+        (&base, disabled, false),
+        (&base, enabled, true),
+        (&base, r#"{"extends":"./custom.rules"}"#, false),
+        (&custom, enabled, true),
+        (&custom, r#"{"extends":"../shared/base.json"}"#, false),
+        (&shared, enabled, true),
+        (&shared, disabled, false),
+    ] {
+        fs::write(path, text).unwrap();
+        wait_for_external_diagnostics(&manager, &main, &root, path, timeout, |items| {
+            if expect_error {
+                items.iter().any(|d| {
+                    d.severity == LspDiagnosticSeverity::Error
+                        && d.code.as_deref() == Some("reportAssignmentType")
+                })
+            } else {
+                !has_error(items)
+            }
+        })
+        .await;
+    }
+    manager.shutdown_all().await;
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn real_typescript_lsp_smoke_when_installed_in_isolated_temp_dir() {
     let root = temp_dir("real-ts");

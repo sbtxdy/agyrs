@@ -92,6 +92,7 @@ version = "6.0.0"
 dependencies = [
  "agyrs-core",
  "agyrs-win32",
+ "jsonc-parser",
  "notify",
  "parking_lot 0.13.0",
  "proptest",
@@ -100,6 +101,7 @@ dependencies = [
  "similar",
  "thiserror",
  "tokio",
+ "toml_edit",
 ]
 
 [[package]]

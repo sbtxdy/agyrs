@@ -47,7 +47,9 @@ impl LspManager {
     ) -> Option<Vec<LspDiagnostic>> {
         let (client, _lease) = self.warm_client(file, boundary_root)?;
         tokio::time::timeout(timeout, async {
-            client.flush_external_changes(Some(timeout)).await?;
+            client
+                .flush_external_changes(boundary_root, Some(timeout))
+                .await?;
             client.diagnostics(file, timeout).await
         })
         .await
@@ -65,7 +67,10 @@ impl LspManager {
     ) -> Option<Vec<LspDiagnostic>> {
         let (client, _lease) = self.warm_client(file, boundary_root)?;
         tokio::time::timeout(timeout, async {
-            client.flush_external_changes(Some(timeout)).await.ok()?;
+            client
+                .flush_external_changes(boundary_root, Some(timeout))
+                .await
+                .ok()?;
             client
                 .diagnostics_for_revision(file, rev, before, timeout)
                 .await

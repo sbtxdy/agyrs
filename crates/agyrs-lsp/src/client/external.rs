@@ -1,5 +1,7 @@
 //! Track writes outside the edit API for the lifetime of a resident server.
 //! The index may be cold, evicted, or intentionally unwatched (temporary roots).
+mod pyright;
+
 use super::{LspClient, LspDetectedServer, LspError, open_doc_key};
 use crate::types::LspLanguage;
 use agyrs_core::paths::{canonicalize_best_effort, rel_posix_under};
@@ -25,6 +27,7 @@ struct UncheckedName {
 struct Pending {
     generation: u64,
     unchecked_seq: u64,
+    python_configs: pyright::Inputs,
     paths: HashMap<PathBuf, u64>,
     unchecked_names: HashMap<PathBuf, UncheckedName>,
     pending_rename_from: usize,
@@ -37,6 +40,7 @@ impl Default for Pending {
         Self {
             generation: 0,
             unchecked_seq: 0,
+            python_configs: pyright::Inputs::default(),
             paths: HashMap::new(),
             unchecked_names: HashMap::new(),
             pending_rename_from: 0,
@@ -48,6 +52,14 @@ impl Default for Pending {
 
 fn is_transient_rel(rel: &str) -> bool {
     rel.rsplit('/').next().is_some_and(is_agy_transient_file)
+}
+
+fn is_cpp_configuration(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| {
+        name.eq_ignore_ascii_case("compile_commands.json")
+            || name.eq_ignore_ascii_case("compile_flags.txt")
+            || name.eq_ignore_ascii_case(".clangd")
+    })
 }
 
 fn is_ignored_dir_rel(rel: &str, language: LspLanguage) -> bool {
@@ -66,33 +78,40 @@ fn join_rel(root: &Path, rel: &str) -> PathBuf {
     joined
 }
 
-fn relevant(language: LspLanguage, path: &Path) -> bool {
-    if LspLanguage::from_path(path) == Some(language) {
-        return true;
-    }
-    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    let name = name.to_ascii_lowercase();
-    match language {
-        LspLanguage::Python => matches!(
-            name.as_str(),
-            "pyrightconfig.json" | "pyproject.toml" | "setup.cfg"
-        ),
-        LspLanguage::TypeScript => name.ends_with(".json"),
-        LspLanguage::Go => matches!(name.as_str(), "go.mod" | "go.sum" | "go.work"),
-        LspLanguage::Rust => matches!(
-            name.as_str(),
-            "cargo.toml" | "cargo.lock" | "rust-project.json" | "rust-analyzer.toml"
-        ),
-        LspLanguage::Cpp => matches!(
-            name.as_str(),
-            "compile_commands.json" | "compile_flags.txt" | ".clangd"
-        ),
-    }
-}
-
 impl Pending {
+    fn is_python_config(&self, path: &Path) -> bool {
+        path.file_name().is_some_and(|name| {
+            name.eq_ignore_ascii_case("pyrightconfig.json")
+                || name.eq_ignore_ascii_case("pyproject.toml")
+        }) || self.python_configs.watched.contains(&open_doc_key(path))
+    }
+
+    fn relevant(&self, language: LspLanguage, path: &Path) -> bool {
+        if LspLanguage::from_path(path) == Some(language) {
+            return true;
+        }
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        let name = name.to_ascii_lowercase();
+        match language {
+            LspLanguage::Python => name == "setup.cfg" || self.is_python_config(path),
+            LspLanguage::TypeScript => name.ends_with(".json"),
+            LspLanguage::Go => matches!(name.as_str(), "go.mod" | "go.sum" | "go.work"),
+            LspLanguage::Rust => matches!(
+                name.as_str(),
+                "cargo.toml" | "cargo.lock" | "rust-project.json" | "rust-analyzer.toml"
+            ),
+            LspLanguage::Cpp => {
+                is_cpp_configuration(path)
+                    || matches!(
+                        name.rsplit_once('.'),
+                        Some((_, "inc" | "inl" | "ipp" | "tcc" | "tpp"))
+                    )
+            }
+        }
+    }
+
     fn synchronized(&self, generation: u64) -> bool {
         self.generation == generation
             && self.paths.is_empty()
@@ -192,6 +211,13 @@ impl Pending {
             return;
         };
         let normalized = join_rel(root, &rel);
+        if language == LspLanguage::Cpp && is_cpp_configuration(path) {
+            // clangd may keep using the old compile command after a watched
+            // file notification. Recreate it on the next semantic request so
+            // every open translation unit picks up the new configuration.
+            self.mark_gap();
+            return;
+        }
         // Search exclusions do not define a language's import scope. A
         // vendored module or a generated declaration is a real dependency.
         let transient = is_transient_rel(&rel);
@@ -213,7 +239,7 @@ impl Pending {
                 }
                 return;
             }
-            let file = relevant(language, path);
+            let file = self.relevant(language, path);
             if file {
                 self.track_unchecked(normalized.clone(), false);
                 self.generation = self.generation.wrapping_add(1);
@@ -232,7 +258,7 @@ impl Pending {
             if ignored {
                 return;
             }
-            if relevant(language, path) {
+            if self.relevant(language, path) {
                 self.generation = self.generation.wrapping_add(1);
                 self.paths.insert(normalized, self.generation);
                 if self.paths.len() > MAX_PATHS {
@@ -256,7 +282,7 @@ impl Pending {
 
         // A subtree may move without events for its children. Windows
         // rename events omit the directory flag even on NTFS.
-        let file = relevant(language, path);
+        let file = self.relevant(language, path);
         let check_name = match kind {
             EventKind::Remove(RemoveKind::Folder) | EventKind::Create(CreateKind::Folder) => {
                 self.mark_gap();
@@ -524,6 +550,10 @@ impl ExternalChanges {
             }
             Err(_) => return None,
         };
+        if server.language == LspLanguage::Python {
+            let configs = pyright::config_inputs(&server.project_root, &server.project_root);
+            pending.lock().python_configs = configs;
+        }
         // A gap cannot be repaired by resending open documents alone. On the
         // next request let the manager obtain a fresh server and project graph.
         Some(Self {
@@ -542,6 +572,9 @@ impl LspClient {
     }
 
     pub(super) async fn external_is_current(&self, generation: u64) -> bool {
+        if !self.configuration_is_current() {
+            return false;
+        }
         let Some(external) = &self.external else {
             return true;
         };
@@ -551,6 +584,7 @@ impl LspClient {
 
     pub(crate) fn can_reuse(&self) -> bool {
         !self.is_dead()
+            && self.configuration_is_current()
             && self
                 .external
                 .as_ref()
@@ -562,14 +596,30 @@ impl LspClient {
         paths: &[PathBuf],
         created: &HashSet<String>,
     ) -> Result<(), LspError> {
+        if self.detected.language == LspLanguage::Cpp
+            && paths.iter().any(|path| is_cpp_configuration(path))
+        {
+            if let Some(external) = &self.external {
+                external.pending.lock().mark_gap();
+            } else {
+                self.invalidate_configuration();
+            }
+            return Ok(());
+        }
         let Some(external) = &self.external else {
             return self.send_file_changes(paths, created).await;
         };
-        self.deliver_changes(external, Some((paths, created))).await
+        self.deliver_changes(
+            external,
+            &self.detected.project_root,
+            Some((paths, created)),
+        )
+        .await
     }
 
     pub(crate) async fn flush_external_changes(
         &self,
+        boundary_root: &Path,
         cap: Option<Duration>,
     ) -> Result<(), LspError> {
         let Some(external) = &self.external else {
@@ -580,7 +630,7 @@ impl LspClient {
             budget,
             Box::pin(async {
                 resolve_unchecked_names_async(&external.pending).await;
-                self.deliver_changes(external, None).await
+                self.deliver_changes(external, boundary_root, None).await
             }),
         )
         .await
@@ -596,9 +646,18 @@ impl LspClient {
     async fn deliver_changes(
         &self,
         external: &ExternalChanges,
+        boundary_root: &Path,
         explicit: Option<(&[PathBuf], &HashSet<String>)>,
     ) -> Result<(), LspError> {
         let mut delivered = external.delivered.lock().await;
+        if external.pending.lock().gap {
+            return Err(LspError::Protocol {
+                method: "workspace/didChangeWatchedFiles".into(),
+                message:
+                    "workspace changes invalidated this session; restart the language server before querying diagnostics"
+                        .into(),
+            });
+        }
         // Leave events pending on cancellation. A newer event for the same
         // path during the send has its own generation and survives this ACK.
         let batch = explicit
@@ -610,6 +669,31 @@ impl LspClient {
             explicit,
             batch.as_ref(),
         );
+        if self.detected.language == LspLanguage::Python {
+            let (local_change, recheck) = {
+                let pending = external.pending.lock();
+                (
+                    changes.iter().any(|path| pending.is_python_config(path)),
+                    pending.python_configs.recheck && explicit.is_none(),
+                )
+            };
+            if local_change || recheck {
+                let project = self.detected.project_root.clone();
+                let boundary = boundary_root.to_path_buf();
+                let configs = tokio::task::spawn_blocking(move || {
+                    pyright::config_inputs(&project, &canonicalize_best_effort(&boundary))
+                })
+                .await
+                .map_err(std::io::Error::other)?;
+                if !local_change && external.pending.lock().python_configs.shared != configs.shared
+                {
+                    let seq = self.transport.diagnostic_sequence();
+                    self.notify_python_configuration().await?;
+                    self.record_workspace_change(seq);
+                }
+                external.pending.lock().python_configs = configs;
+            }
+        }
         let empty = HashSet::new();
         self.send_file_changes(&changes, explicit.map_or(&empty, |(_, created)| created))
             .await?;
@@ -662,6 +746,86 @@ mod tests {
     }
 
     #[test]
+    fn pyright_watches_the_active_config_chain_and_newly_created_inputs() {
+        let dir = TempDir::new("python-config");
+        let root = dir.path();
+        let settings = root.join("settings");
+        std::fs::create_dir(&settings).unwrap();
+        let project = root.join("pyproject.toml");
+        let base = settings.join("base.jsonc");
+        let rules = root.join("rules.toml");
+        let missing = root.join("missing.rules");
+        std::fs::write(
+            &project,
+            "[tool.pyright]\nextends = 'settings/base.jsonc'\n",
+        )
+        .unwrap();
+        std::fs::write(&base, r#"{/* shared */ "extends":"../rules.toml",}"#).unwrap();
+        std::fs::write(&rules, "[tool.basedpyright]\nextends = 'missing.rules'\n").unwrap();
+        let mut pending = Pending {
+            python_configs: pyright::config_inputs(root, root),
+            ..Pending::default()
+        };
+        for path in [&project, &base, &rules, &missing] {
+            assert!(pending.relevant(LspLanguage::Python, path));
+        }
+        assert!(!pending.relevant(LspLanguage::Python, &root.join("unrelated.json")));
+        pending.observe(
+            root,
+            LspLanguage::Python,
+            Ok(Event::new(EventKind::Create(CreateKind::File)).add_path(missing.clone())),
+        );
+        assert!(pending.paths.contains_key(&missing));
+        std::fs::write(&missing, r#"{"extends":"settings/base.jsonc"}"#).unwrap();
+        assert_eq!(pyright::config_inputs(root, root), pending.python_configs);
+
+        // A new primary configuration replaces the TOML chain. The outside
+        // path cannot become a watch target even when it does not yet exist.
+        let primary = root.join("pyrightconfig.json");
+        std::fs::write(&primary, r#"{"extends":"../outside.json"}"#).unwrap();
+        assert_eq!(
+            pyright::config_inputs(root, root).watched,
+            HashSet::from([open_doc_key(&primary)])
+        );
+    }
+
+    #[test]
+    fn pyright_rechecks_only_inherited_siblings_inside_the_workspace() {
+        let dir = TempDir::new("python-boundary");
+        let workspace = dir.path().join("workspace");
+        let project = workspace.join("package");
+        let shared = workspace.join("shared");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        let primary = project.join("pyrightconfig.json");
+        let base = shared.join("base.json");
+        let outside = dir.path().join("outside.json");
+        std::fs::write(&primary, r#"{"extends":"../shared/base.json"}"#).unwrap();
+        std::fs::write(&base, r#"{"extends":"../../outside.json"}"#).unwrap();
+        std::fs::write(&outside, r#"{"extends":"workspace/package/other.json"}"#).unwrap();
+
+        let narrow = pyright::config_inputs(&project, &project);
+        assert_eq!(narrow.watched, HashSet::from([open_doc_key(&primary)]));
+        assert!(narrow.shared.is_empty());
+        let inputs = pyright::config_inputs(&project, &workspace);
+        assert!(inputs.recheck);
+        assert_eq!(
+            inputs.watched,
+            HashSet::from([open_doc_key(&primary), open_doc_key(&base)])
+        );
+        assert_eq!(inputs.shared.len(), 1);
+        assert_eq!(inputs.shared[0].0, base);
+        std::fs::write(&outside, "{}").unwrap();
+        assert_eq!(pyright::config_inputs(&project, &workspace), inputs);
+        std::fs::write(&base, "{}").unwrap();
+        assert_ne!(
+            pyright::config_inputs(&project, &workspace).shared,
+            inputs.shared
+        );
+        assert_eq!(pyright::config_inputs(&project, &project), narrow);
+    }
+
+    #[test]
     fn replacing_a_source_file_does_not_drop_the_server_on_an_untyped_delete() {
         let root = Path::new(r"C:\project");
         let path = root.join("a.ts");
@@ -680,6 +844,22 @@ mod tests {
         assert!(!pending.gap);
         assert_eq!(pending.paths.len(), 1);
         assert_eq!(pending.paths[&path], pending.generation);
+    }
+
+    #[test]
+    fn cpp_compiler_configuration_changes_invalidate_the_resident_session() {
+        let root = Path::new(r"C:\project");
+        for name in ["compile_commands.json", "compile_flags.txt", ".clangd"] {
+            let path = root.join(name);
+            let mut pending = Pending::default();
+            pending.observe(
+                root,
+                LspLanguage::Cpp,
+                Ok(Event::new(EventKind::Modify(ModifyKind::Any)).add_path(path)),
+            );
+            assert!(pending.gap, "{name} must make clangd non-reusable");
+            assert!(!pending.synchronized(pending.generation));
+        }
     }
 
     #[test]

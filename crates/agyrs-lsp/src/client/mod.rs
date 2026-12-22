@@ -70,6 +70,7 @@ struct OpenDocState {
     rev: String,
     sync_pending: bool,
     diagnostics_floor: u64,
+    diagnostics_generation: u64,
     diagnostic_baseline: Option<(String, Arc<[u64]>)>,
 }
 
@@ -121,6 +122,7 @@ pub struct LspClient {
     doc_tick: AtomicU64,
     watched: Mutex<watched::WatchedFiles>,
     external: Option<external::ExternalChanges>,
+    configuration_invalidated: AtomicBool,
     doc_sync_lock: AsyncMutex<()>,
     started_at: Instant,
     initial_ready_settled: AtomicBool,
@@ -212,6 +214,7 @@ impl LspClient {
             doc_tick: AtomicU64::new(1),
             watched: Mutex::new(watched::WatchedFiles::new(watch_start)),
             external,
+            configuration_invalidated: AtomicBool::new(false),
             doc_sync_lock: AsyncMutex::new(()),
             started_at: Instant::now(),
             initial_ready_settled,
@@ -226,6 +229,15 @@ impl LspClient {
 
     pub fn is_dead(&self) -> bool {
         self.transport.is_dead()
+    }
+
+    pub(crate) fn invalidate_configuration(&self) {
+        self.configuration_invalidated
+            .store(true, Ordering::Release);
+    }
+
+    pub(crate) fn configuration_is_current(&self) -> bool {
+        !self.configuration_invalidated.load(Ordering::Acquire)
     }
 
     pub(crate) fn crash_time(&self) -> Option<(Instant, Duration)> {
@@ -278,13 +290,14 @@ impl LspClient {
         self.open_docs.lock().clear();
     }
 
-    fn record_workspace_change(&self, diag_seq: u64) {
+    fn record_workspace_change(&self, diag_seq: u64) -> u64 {
         // An unchanged document version says nothing about dependencies or config.
         // Older publications stay invalid even after long pauses between queries.
         let mut change = self.workspace_change.lock();
         change.diagnostics_floor = change.diagnostics_floor.max(diag_seq);
         // Two writes may share a publication sequence, notably on pull-only servers.
         change.generation = change.generation.wrapping_add(1);
+        change.generation
     }
 
     fn document_is_current(&self, path: &Path, version: i64, rev: &str) -> bool {
@@ -306,7 +319,10 @@ impl LspClient {
     ) -> Result<SyncedDoc, LspError> {
         let canon = canonicalize_best_effort(path);
         self.resync_other_open_docs_inner(&canon).await;
-        let (uri, version, raw_content, before_seq) = self.sync_document_inner(&canon).await?;
+        let (uri, mut version, raw_content, mut before_seq) =
+            self.sync_document_inner(&canon).await?;
+        self.refresh_clangd_diagnostics(&canon, &mut version, &mut before_seq)
+            .await?;
         Ok(SyncedDoc {
             path: canon,
             uri,
@@ -356,6 +372,15 @@ impl LspClient {
             }
         }
 
+        for result in &mut results {
+            if let Ok(doc) = result
+                && let Err(error) = self
+                    .refresh_clangd_diagnostics(&doc.path, &mut doc.version, &mut doc.before_seq)
+                    .await
+            {
+                *result = Err(error);
+            }
+        }
         results
     }
 
@@ -536,6 +561,7 @@ impl LspClient {
                 }
                 self.transport.clear_superseded_uri_if_matches(&uri);
                 let version = 1i64;
+                let diagnostics_generation = self.workspace_change.lock().generation;
                 let lang_id = self.detected.language.language_id_for_path(&canon);
                 self.transport
                     .notify(
@@ -564,6 +590,7 @@ impl LspClient {
                         rev: new_rev,
                         sync_pending: false,
                         diagnostics_floor: before_seq,
+                        diagnostics_generation,
                         diagnostic_baseline: None,
                     },
                 );
@@ -584,7 +611,7 @@ impl LspClient {
                 }
                 let next_version = prev.version.saturating_add(1);
                 let doc_uri = prev.uri.clone();
-                self.record_workspace_change(before_seq);
+                prev.diagnostics_generation = self.record_workspace_change(before_seq);
                 self.transport
                     .notify(
                         "textDocument/didChange",

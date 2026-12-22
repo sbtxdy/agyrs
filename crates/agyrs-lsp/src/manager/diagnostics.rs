@@ -42,13 +42,15 @@ impl LspManager {
         let lang = LspLanguage::from_path(file)
             .ok_or_else(|| LspError::UnsupportedLanguage(file.display().to_string()))?;
         let project_root = find_project_root(file, lang, boundary_root);
-        let (client, _lease) = self.get_or_start_client(&project_root, lang, None).await?;
+        let (client, _lease) = self
+            .get_or_start_client(&project_root, boundary_root, lang, None)
+            .await?;
         let server_name = client.detected().server_name.clone();
         let diags = client.diagnostics(file, query_timeout(timeout)).await?;
         Ok((server_name, diags))
     }
 
-    /// Queries diagnostics for multiple files, batching per `(project_root, language)` client
+    /// Queries diagnostics for multiple files, batching per project, language and workspace
     /// to avoid O(N^2) open-document resyncs and executing distinct groups concurrently while
     /// strictly preserving input path order.
     pub async fn diagnostics_for_files(
@@ -81,8 +83,8 @@ impl LspManager {
         };
         let mut results: Vec<Option<FileDiagResult>> = (0..targets.len()).map(|_| None).collect();
 
-        let mut group_order: Vec<(PathBuf, LspLanguage)> = Vec::new();
-        let mut groups: HashMap<(PathBuf, LspLanguage), Vec<(usize, PathBuf)>> = HashMap::new();
+        let mut group_order = Vec::new();
+        let mut groups: HashMap<_, Vec<(usize, PathBuf)>> = HashMap::new();
         for (idx, &(file, boundary_root)) in targets.iter().enumerate() {
             let Some(lang) = LspLanguage::from_path(file) else {
                 results[idx] = Some(Err(LspError::UnsupportedLanguage(
@@ -92,7 +94,7 @@ impl LspManager {
             };
             let project_root =
                 canonicalize_best_effort(&find_project_root(file, lang, boundary_root));
-            let key = (project_root, lang);
+            let key = (project_root, lang, boundary_root);
             match groups.entry(key) {
                 Entry::Occupied(mut occ) => {
                     occ.get_mut().push((idx, file.to_path_buf()));
@@ -111,10 +113,11 @@ impl LspManager {
             let Some(group_items) = groups.remove(&key) else {
                 continue;
             };
-            let (project_root, lang) = key;
+            let (project_root, lang, boundary_root) = key;
             group_futs.push(Box::pin(self.run_diagnostics_group(
                 project_root,
                 lang,
+                boundary_root,
                 group_items,
                 budget,
                 &concurrency,
@@ -144,6 +147,7 @@ impl LspManager {
         &self,
         project_root: PathBuf,
         lang: LspLanguage,
+        boundary_root: &Path,
         group_items: Vec<(usize, PathBuf)>,
         budget: BatchDiagBudget,
         concurrency: &Semaphore,
@@ -180,7 +184,7 @@ impl LspManager {
                 .collect();
         }
         let (client, _lease) = match self
-            .get_or_start_client(&project_root, lang, Some(remaining))
+            .get_or_start_client(&project_root, boundary_root, lang, Some(remaining))
             .await
         {
             Ok(pair) => pair,

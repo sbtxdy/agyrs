@@ -217,6 +217,57 @@ impl LspClient {
         Ok(items)
     }
 
+    // Called under doc_sync_lock, after all siblings (including later batch
+    // targets) are synchronized. clangd can skip unchanged translation units
+    // after watched-file events. Rebuild once per invalidation without marking
+    // another workspace change. A fresh version excludes pushes in flight.
+    pub(super) async fn refresh_clangd_diagnostics(
+        &self,
+        path: &Path,
+        version: &mut i64,
+        before_seq: &mut u64,
+    ) -> Result<(), LspError> {
+        if self.detected.language != LspLanguage::Cpp || self.caps.supports_pull_diagnostics {
+            return Ok(());
+        }
+        let generation = self.workspace_change.lock().generation;
+        let key = super::open_doc_key(path);
+        let closed = || LspError::Protocol {
+            method: "diagnostics".into(),
+            message: "document closed during synchronization".into(),
+        };
+        let uri = {
+            let docs = self.open_docs.lock();
+            let doc = docs.get(&key).ok_or_else(closed)?;
+            // A duplicate request in this batch may have already refreshed it.
+            *version = doc.version;
+            *before_seq = doc.diagnostics_floor;
+            if doc.diagnostics_generation == generation {
+                return Ok(());
+            }
+            doc.uri.clone()
+        };
+        *version = version.saturating_add(1);
+        *before_seq = self.transport.diagnostic_sequence();
+        self.transport
+            .notify(
+                "textDocument/didChange",
+                json!({
+                    "textDocument": { "uri": uri, "version": *version },
+                    "contentChanges": [],
+                    "wantDiagnostics": true,
+                    "forceRebuild": true,
+                }),
+            )
+            .await?;
+        let mut docs = self.open_docs.lock();
+        let doc = docs.get_mut(&key).ok_or_else(closed)?;
+        doc.version = *version;
+        doc.diagnostics_floor = *before_seq;
+        doc.diagnostics_generation = generation;
+        Ok(())
+    }
+
     async fn fetch_diagnostics(
         &self,
         synced: &SyncedDoc,
@@ -308,14 +359,18 @@ impl LspClient {
         {
             return Ok(());
         }
+        self.notify_python_configuration().await?;
+        *last_refresh = workspace.generation;
+        Ok(())
+    }
+
+    pub(super) async fn notify_python_configuration(&self) -> Result<(), LspError> {
         self.transport
             .notify(
                 "workspace/didChangeConfiguration",
                 json!({ "settings": crate::configuration::workspace_settings(LspLanguage::Python) }),
             )
-            .await?;
-        *last_refresh = workspace.generation;
-        Ok(())
+            .await
     }
 
     async fn collect_fresh_published_diagnostics(

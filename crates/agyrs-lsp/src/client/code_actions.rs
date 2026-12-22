@@ -261,13 +261,15 @@ impl LspClient {
         let deadline = Instant::now() + timeout;
         let _guard = self.doc_sync_lock.lock().await;
         let source = canonicalize_best_effort(path);
-        let (uri, version, text, before_seq) = self.sync_document_fresh(&source).await?;
+        let (uri, mut version, text, mut before_seq) = self.sync_document_fresh(&source).await?;
         if content_rev(&text) != cursor_rev {
             return Err(rejected(
                 "source changed after resolving position; preview again",
             ));
         }
         self.resync_other_open_docs_fresh(&source).await;
+        self.refresh_clangd_diagnostics(&source, &mut version, &mut before_seq)
+            .await?;
         drop(_guard);
         if !self.wait_for_initial_ready(deadline).await? {
             return Err(indexing_timeout(METHOD, timeout));
