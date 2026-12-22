@@ -3,19 +3,108 @@
 use serde::Serialize;
 use std::borrow::Cow;
 
-pub const TOOL_NAMES: [&str; 7] = [
-    "exec",
-    "exec_batch",
-    "job_start",
-    "log_read",
-    "job_wait",
-    "job_list",
-    "job_kill",
+mod input_schemas;
+
+/// Shell metadata in tools/list order. The unified host chooses its own enabled and eager sets.
+pub struct ShellToolSpec {
+    pub name: &'static str,
+    pub annotations: ToolAnnotations,
+    pub default_eager: bool,
+    pub(super) title: &'static str,
+    pub(super) description: &'static str,
+    pub(super) input_schema: fn() -> serde_json::Value,
+}
+
+pub const SHELL_TOOL_SPECS: &[ShellToolSpec] = &[
+    ShellToolSpec {
+        name: "exec",
+        annotations: MUTATING_OPEN_WORLD_ANNOTATIONS,
+        default_eager: true,
+        title: "Run foreground command",
+        description: "Run command or program + args. Use job_wait/log_read after handoff.",
+        input_schema: input_schemas::exec,
+    },
+    ShellToolSpec {
+        name: "exec_batch",
+        annotations: MUTATING_OPEN_WORLD_ANNOTATIONS,
+        default_eager: true,
+        title: "Run batch commands",
+        description: "Supply 1-16 independent commands (up to 8 concurrent) or result_cursor alone. Failures set ok=false with failure_summary.",
+        input_schema: input_schemas::exec_batch,
+    },
+    ShellToolSpec {
+        name: "job_start",
+        annotations: MUTATING_OPEN_WORLD_ANNOTATIONS,
+        default_eager: false,
+        title: "Start background job",
+        description: "Start a background job returning job_id, with optional job-owned port readiness wait.",
+        input_schema: input_schemas::job_start,
+    },
+    ShellToolSpec {
+        name: "log_read",
+        annotations: READ_ONLY_ANNOTATIONS,
+        default_eager: true,
+        title: "Read log",
+        description: "Read a snapshot, byte page, tail, or RE2 matches by job_id or log_id.",
+        input_schema: input_schemas::log_read,
+    },
+    ShellToolSpec {
+        name: "job_wait",
+        annotations: READ_ONLY_ANNOTATIONS,
+        default_eager: false,
+        title: "Wait for job",
+        description: "Wait for exit, new output, or readiness (use log_read for snapshots and paging).",
+        input_schema: input_schemas::job_wait,
+    },
+    ShellToolSpec {
+        name: "job_list",
+        annotations: READ_ONLY_ANNOTATIONS,
+        default_eager: false,
+        title: "List jobs",
+        description: "List session jobs and active counts.",
+        input_schema: input_schemas::job_list,
+    },
+    ShellToolSpec {
+        name: "job_kill",
+        annotations: MUTATING_ANNOTATIONS,
+        default_eager: false,
+        title: "Stop job tree",
+        description: "Stop a job process tree (graceful_ms tries soft stop; discard frees metadata and logs). After argument validation, the server checks cancellation and dispatches the stop. Later cancellation ends only response waiting and does not cancel the stop.",
+        input_schema: input_schemas::job_kill,
+    },
 ];
 
-pub const EAGER_TOOLS: [&str; 3] = ["exec", "exec_batch", "log_read"];
+// Preserve the public fixed-size arrays and their catalog order for existing callers.
+enum ToolSet {
+    All,
+    Eager,
+    ReadOnly,
+}
 
-pub const READ_ONLY_TOOLS: [&str; 3] = ["log_read", "job_wait", "job_list"];
+const fn tool_names<const N: usize>(set: ToolSet) -> [&'static str; N] {
+    let mut names = [""; N];
+    let mut index = 0;
+    let mut count = 0;
+    while index < SHELL_TOOL_SPECS.len() {
+        let spec = &SHELL_TOOL_SPECS[index];
+        let include = match set {
+            ToolSet::All => true,
+            ToolSet::Eager => spec.default_eager,
+            ToolSet::ReadOnly => spec.annotations.read_only_hint,
+        };
+        if include {
+            names[count] = spec.name;
+            count += 1;
+        }
+        index += 1;
+    }
+    assert!(count == N);
+    names
+}
+
+pub const TOOL_NAMES: [&str; SHELL_TOOL_SPECS.len()] = tool_names(ToolSet::All);
+pub const EAGER_TOOLS: [&str; 3] = tool_names(ToolSet::Eager);
+pub const READ_ONLY_TOOLS: [&str; 3] = tool_names(ToolSet::ReadOnly);
 
 pub const EMBEDDED_SKILL_MD: &str = include_str!("../../../../skills/agyrs-edit-shell/SKILL.md");
 

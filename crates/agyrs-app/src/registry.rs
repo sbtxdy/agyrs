@@ -4,7 +4,7 @@ use agyrs_mcp::cli::CliOutcome;
 use agyrs_mcp::protocol::CodeTools;
 use agyrs_mcp::tools::{ANALYZE_ACTIONS, IPC_ONLY_CODE_TOOL_SPECS, TOOL_SPECS, ToolSpec};
 use agyrs_shell::shared::schemas::tool_definition_for;
-use agyrs_shell::shared::tools::{READ_ONLY_TOOLS, TOOL_NAMES, ToolFilter};
+use agyrs_shell::shared::tools::{SHELL_TOOL_SPECS, TOOL_NAMES, ToolFilter};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -194,14 +194,14 @@ fn catalog() -> impl Iterator<Item = Entry> {
         default_eager: spec.default_eager,
         codex_eager: spec.codex_eager,
     });
-    let shell = TOOL_NAMES.into_iter().map(|name| Entry {
-        name,
-        cli: (name == "exec").then_some(name),
+    let shell = SHELL_TOOL_SPECS.iter().map(|spec| Entry {
+        name: spec.name,
+        cli: (spec.name == "exec").then_some(spec.name),
         engine: Engine::Shell,
-        read_only: READ_ONLY_TOOLS.contains(&name),
-        default_enabled: DEFAULT_UNIFIED_SHELL_TOOLS.contains(&name),
-        default_eager: name == "exec",
-        codex_eager: name == "exec",
+        read_only: spec.annotations.read_only_hint,
+        default_enabled: DEFAULT_UNIFIED_SHELL_TOOLS.contains(&spec.name),
+        default_eager: spec.name == "exec",
+        codex_eager: spec.name == "exec",
     });
     code.chain(shell)
 }

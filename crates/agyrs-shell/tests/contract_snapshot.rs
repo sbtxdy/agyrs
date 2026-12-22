@@ -191,4 +191,5 @@ fn locks_public_7_tool_mcp_contract() {
         .map(|d| d["name"].as_str().unwrap())
         .collect();
     assert_eq!(ro_names, READ_ONLY_TOOLS);
+    assert_eq!(ro_names, ["log_read", "job_wait", "job_list"]);
 }
