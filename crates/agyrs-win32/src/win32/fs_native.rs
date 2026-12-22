@@ -13,6 +13,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_CALL_NOT_IMPLEMENTED, ERROR_INVALID_FLAGS, ERROR_INVALID_FUNCTION,
     ERROR_INVALID_PARAMETER, ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED, GENERIC_WRITE,
 };
+use windows_sys::Win32::Globalization::{LCMAP_UPPERCASE, LCMapStringEx, LOCALE_NAME_INVARIANT};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, DELETE, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
@@ -31,6 +32,45 @@ use super::handle::{
     OwnedHandle, ensure_os_str_no_interior_nul, last_error_code, last_os_error,
     os_str_to_wide_null, win32_error,
 };
+
+/// Invariant Windows casing for temporary name indexes, including historical paths
+/// that no longer exist. A matching key alone does not establish file identity.
+pub fn windows_case_key(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_uppercase();
+    }
+    let input: Vec<u16> = name.encode_utf16().collect();
+    let Ok(len) = i32::try_from(input.len()) else {
+        return name.to_ascii_uppercase();
+    };
+    let mut output = vec![0u16; input.len()];
+    // SAFETY: The input and output are distinct live buffers of len UTF-16 units.
+    // A positive input length excludes a terminator. Optional parameters are unused.
+    let written = unsafe {
+        LCMapStringEx(
+            LOCALE_NAME_INVARIANT,
+            LCMAP_UPPERCASE,
+            input.as_ptr(),
+            len,
+            output.as_mut_ptr(),
+            len,
+            ptr::null(),
+            ptr::null(),
+            0,
+        )
+    };
+    if written != len {
+        return name.to_ascii_uppercase();
+    }
+    // NTFS uppercases individual UTF-16 units. LCMapStringEx can also fold a
+    // surrogate pair as one character, merging distinct names such as 𐐀 and 𐐨.
+    for (unit, mapped) in input.into_iter().zip(&mut output) {
+        if (0xd800..=0xdfff).contains(&unit) {
+            *mapped = unit;
+        }
+    }
+    String::from_utf16(&output).unwrap_or_else(|_| name.to_ascii_uppercase())
+}
 
 /// Stable volume-scoped identity and link count for an on-disk Windows file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

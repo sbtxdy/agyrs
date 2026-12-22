@@ -1,8 +1,9 @@
 use super::{Change, Image, Session, digest};
 use crate::commit::fs_ops::{
     canonicalize_link_path, collect_writable_roots, is_path_within_dir, is_within_boundary_root,
-    normalize_path_key, read_file_bytes_capped,
+    read_file_bytes_capped,
 };
+use crate::commit::identity::entry_path_key;
 use agyrs_core::paths::{has_windows_ntfs_ads, is_windows_unc_path, resolve_checked_path};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -75,7 +76,7 @@ pub(super) fn snapshot_from_session(
     if let Some(range) = range {
         let selected: BTreeMap<String, &Change> = changes
             .iter()
-            .map(|c| (normalize_path_key(&c.after_path), c))
+            .map(|c| (entry_path_key(&c.after_path), c))
             .collect();
         let mut origins: BTreeMap<String, (&PathBuf, &PathBuf)> = BTreeMap::new();
         for record in s
@@ -90,14 +91,14 @@ pub(super) fn snapshot_from_session(
                 .iter()
                 .map(|(from, to)| {
                     let origin = origins
-                        .remove(&normalize_path_key(from))
+                        .remove(&entry_path_key(from))
                         .map_or(from, |(o, _)| o);
-                    (normalize_path_key(to), (origin, to))
+                    (entry_path_key(to), (origin, to))
                 })
                 .collect();
             let mut touched = false;
             for change in &record.changes {
-                let key = normalize_path_key(&change.after_path);
+                let key = entry_path_key(&change.after_path);
                 let start = selected.get(&key);
                 touched |= start.is_some();
                 // Deleting or restoring a destination ends its previous move.
@@ -114,7 +115,7 @@ pub(super) fn snapshot_from_session(
             origins.extend(moves);
         }
         for (to_key, (from, to)) in origins {
-            let from_key = normalize_path_key(from);
+            let from_key = entry_path_key(from);
             // Same-key case-only renames live on one Change entry and are
             // already rendered from `before_path -> after_path` in `summarize_snapshot`.
             if from != to
@@ -198,7 +199,7 @@ pub(super) fn resolve_selected_keys(
         } else {
             canonicalize_link_path(&path)
         };
-        keys.insert(normalize_path_key(&entry));
+        keys.insert(entry_path_key(&entry));
     }
     Ok(Some(keys))
 }
@@ -219,7 +220,7 @@ pub(super) fn since_selected(
         .filter(|r| r.id > id && r.root == canon_root)
     {
         for change in &record.changes {
-            let key = normalize_path_key(&change.after_path);
+            let key = entry_path_key(&change.after_path);
             if selected.as_ref().is_some_and(|p| !p.contains(&key)) {
                 continue;
             }

@@ -1,8 +1,8 @@
 //! Rebuild live checkpoint history and reclaim retired records from persistent storage.
 
 use super::{SESSION_META_VERSION, Session, SessionMeta, parse_tx_filename};
-use crate::commit::fs_ops::{CappedReadError, read_file_bytes_capped};
-use crate::journal::{Record, digest};
+use crate::commit::fs_ops::{CappedReadError, CreatedDirSpellings, read_file_bytes_capped};
+use crate::journal::{Image, JournalSource, Record, digest};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs;
 use std::io;
@@ -26,6 +26,33 @@ fn read_journal_file(path: &Path, limit: usize) -> io::Result<Option<Vec<u8>>> {
             Err(err)
         }
         Err(_) => Ok(None),
+    }
+}
+
+// Older plan captures kept each caller's spelling for children of a new directory.
+// Old Unicode lowercasing can sort a child before its parent. Visit by depth
+// without changing journal order, and keep the recorded name if identity is unknown.
+fn align_created_parents(record: &mut Record) {
+    if record.source == JournalSource::Hook
+        || !record
+            .changes
+            .iter()
+            .any(|c| matches!(c.after, Image::Directory))
+    {
+        return;
+    }
+    let mut changes: Vec<_> = record.changes.iter_mut().collect();
+    changes.sort_by_key(|change| change.after_path.components().count());
+    let mut created = CreatedDirSpellings::default();
+    for change in changes {
+        match change.after {
+            Image::Directory => created.record(&mut change.after_path),
+            Image::File(_) | Image::Link(_) => created.align_parent(&mut change.after_path),
+            Image::Absent => {}
+        }
+    }
+    for (_, to) in &mut record.renames {
+        created.align_parent(to);
     }
 }
 
@@ -163,6 +190,7 @@ impl Session {
                 safe_floor = safe_floor.max(id);
                 broken_or_expired.push((path, Some(rec)));
             } else {
+                align_created_parents(&mut rec);
                 candidate_records.push(rec);
             }
         }

@@ -46,6 +46,9 @@ pub struct JournalEvent {
     pub transaction: u64,
     pub source: JournalSource,
     pub path: String,
+    /// Previous spelling of this entry, if changed. An overwritten destination
+    /// can have a different name from the source of the move.
+    pub before_path: Option<String>,
     pub renamed_from: Option<String>,
     pub before: Option<String>,
     pub after: Option<String>,
@@ -186,23 +189,23 @@ impl Session {
                     partial = true;
                     continue;
                 };
+                let before_path = (before.is_some()
+                    && after.is_some()
+                    && change.before_path != change.after_path)
+                    .then(|| relative(&change.before_path))
+                    .flatten();
                 let renamed_from = record
                     .renames
                     .iter()
                     .find_map(|(from, to)| {
                         (to == &change.after_path).then(|| relative(from)).flatten()
                     })
-                    .or_else(|| {
-                        (before.is_some()
-                            && after.is_some()
-                            && change.before_path != change.after_path)
-                            .then(|| relative(&change.before_path))
-                            .flatten()
-                    });
+                    .or_else(|| before_path.clone());
                 events.push(JournalEvent {
                     transaction: record.id,
                     source: record.source,
                     path,
+                    before_path,
                     renamed_from,
                     before,
                     after,

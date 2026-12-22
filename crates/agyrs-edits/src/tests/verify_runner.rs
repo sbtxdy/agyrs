@@ -116,6 +116,89 @@ async fn injected_runner_obeys_rollback_and_exposes_only_reachable_clipped_logs(
 }
 
 #[tokio::test]
+async fn inline_rollback_accepts_mixed_case_children_of_a_new_directory() {
+    let dir = TestDir::new("inline-created-dir-case");
+    let runner = FixtureRunner {
+        calls: AtomicUsize::new(0),
+        output: String::new(),
+        timed_out: false,
+        capture_truncated: false,
+    };
+    let out = run_apply_edits_with_services(
+        json!({"edits":[
+            {"path":"src/a.ts", "create":"a"},
+            {"path":"SRC/b.ts", "create":"b"},
+            {"path":"XΣ/a.ts", "create":"a"},
+            {"path":"xσ/b.ts", "create":"b"},
+            {"path":"İ/a.ts", "create":"a"},
+            {"path":"i\u{307}/b.ts", "create":"b"}
+        ], "verify":"fail", "rollback_on_verify_fail":true}),
+        dir.path(),
+        default_cfg(),
+        None,
+        EditServices {
+            verify_runner: Some(&runner),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+    let receipt = out.structured_content.as_ref().expect("receipt");
+    assert_eq!(receipt["rollback"], "completed", "{}", out.text);
+    assert_eq!(receipt["write"], "none");
+    for name in ["src", "XΣ", "İ", "i\u{307}"] {
+        assert!(!dir.path().join(name).exists(), "{name} must be removed");
+    }
+}
+
+#[tokio::test]
+async fn inline_rollback_never_claims_a_verifier_file_in_a_distinct_directory() {
+    struct WriteDuringVerify(FixtureRunner);
+
+    impl VerifyRunner for WriteDuringVerify {
+        fn run<'a>(
+            &'a self,
+            request: VerifyRequest<'a>,
+        ) -> Pin<Box<dyn Future<Output = VerifyResult> + Send + 'a>> {
+            std::fs::write(request.cwd.join("K/a.ts"), "tool").unwrap();
+            self.0.run(request)
+        }
+    }
+
+    let dir = TestDir::new("inline-distinct-dir-case");
+    let root = dir.path();
+    // The Kelvin sign and Latin K are different NTFS names with identical Rust lowercase.
+    std::fs::create_dir(root.join("K")).unwrap();
+    let runner = WriteDuringVerify(FixtureRunner {
+        calls: AtomicUsize::new(0),
+        output: String::new(),
+        timed_out: false,
+        capture_truncated: false,
+    });
+    let out = run_apply_edits_with_services(
+        json!({"edits":[
+            {"path":"K/new.ts", "create":"new"},
+            {"path":"K/a.ts", "create":"tool"}
+        ], "verify":"fail", "rollback_on_verify_fail":true}),
+        root,
+        default_cfg(),
+        None,
+        EditServices {
+            verify_runner: Some(&runner),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(runner.0.calls.load(Ordering::SeqCst), 1, "{}", out.text);
+    assert_eq!(std::fs::read(root.join("K/a.ts")).unwrap(), b"tool");
+    assert_eq!(std::fs::read(root.join("K/a.ts")).unwrap(), b"tool");
+    assert_eq!(std::fs::read(root.join("K/new.ts")).unwrap(), b"new");
+    let receipt = out.structured_content.as_ref().expect("receipt");
+    assert_eq!(receipt["rollback"], "incomplete", "{}", out.text);
+    assert_eq!(receipt["write"], "unknown");
+}
+
+#[tokio::test]
 async fn inline_rollback_preserves_another_sessions_case_only_rename() {
     struct RenameDuringVerify;
 

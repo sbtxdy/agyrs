@@ -1121,6 +1121,46 @@ async fn rollback_on_verify_fail_false_keeps_created_file_after_failed_check() {
     assert_eq!(state["verify_status"], "failed");
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn deleting_hardlinked_file_is_rejected_before_checkpoint_can_lose_identity() {
+    let dir = TestDir::new("delete-hardlink-refused");
+    let target = dir.path().join("target.txt");
+    let alias = dir.path().join("alias.txt");
+    fs::write(&target, b"shared body").expect("seed target");
+    fs::hard_link(&target, &alias).expect("create alias");
+    let before = crate::commit::fs_ops::query_file_identity(&target, false)
+        .expect("query target identity")
+        .expect("target file identity");
+    assert_eq!(before.n_links, 2);
+
+    let out = run_apply_edits(
+        json!({"edits": [{"path": "target.txt", "delete": true}]}),
+        dir.path(),
+        default_cfg(),
+    )
+    .await;
+
+    assert!(out.is_error, "{}", out.text);
+    assert!(
+        out.text
+            .contains("cannot recreate this directory entry with its original file identity"),
+        "{}",
+        out.text
+    );
+    assert_eq!(
+        out.structured_content.as_ref().expect("state")["effects"],
+        "none"
+    );
+    assert_eq!(fs::read(&target).expect("target retained"), b"shared body");
+    assert_eq!(fs::read(&alias).expect("alias retained"), b"shared body");
+    assert_eq!(
+        crate::commit::fs_ops::query_file_identity(&target, false)
+            .expect("query target after rejection"),
+        Some(before)
+    );
+}
+
 #[test]
 fn publish_exclusive_new_file_fallback_does_not_delete_existing_target() {
     use crate::commit::transaction::publish_exclusive_new_file_with_link;

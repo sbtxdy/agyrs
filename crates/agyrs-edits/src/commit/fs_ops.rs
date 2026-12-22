@@ -1,5 +1,6 @@
 //! Windows filesystem helpers and path safety guards.
 
+use crate::commit::identity::entry_path_key;
 use crate::lock_diagnostics::{LockConflicts, is_lock_conflict};
 use crate::types::{CasMetadata, MAX_EDIT_FILE_BYTES};
 use agyrs_core::encoding::{
@@ -538,6 +539,41 @@ fn format_io_path(path: &Path) -> PathBuf {
     strip_windows_verbatim_if_short(to_windows_io_path(path).into_owned())
 }
 
+fn matching_file_identity(path: &Path, candidate: &Path) -> Option<FileIdentity> {
+    let id = query_file_identity(path, false).ok().flatten()?;
+    let other = query_file_identity(candidate, false).ok().flatten()?;
+    (id.file_id != 0 && id == other).then_some(id)
+}
+
+fn same_directory_entry(path: &Path, candidate: &Path) -> bool {
+    path == candidate || matching_file_identity(path, candidate).is_some_and(|id| id.n_links == 1)
+}
+
+/// Only a recorded creation supplies the spelling. A folded name finds candidates,
+/// but the two paths must also address the same directory on this volume.
+#[derive(Default)]
+pub(crate) struct CreatedDirSpellings<'a>(HashMap<String, &'a Path>);
+
+impl<'a> CreatedDirSpellings<'a> {
+    pub(crate) fn record(&mut self, dir: &'a mut PathBuf) {
+        self.align_parent(dir);
+        *dir = strip_windows_verbatim_if_short(std::mem::take(dir));
+        self.0.insert(entry_path_key(dir), dir);
+    }
+
+    pub(crate) fn align_parent(&self, path: &mut PathBuf) {
+        if !self.0.is_empty()
+            && let Some(parent) = path.parent()
+            && let Some(&created) = self.0.get(&entry_path_key(parent))
+            && created != parent
+            && same_directory_entry(parent, created)
+            && let Some(name) = path.file_name()
+        {
+            *path = format_io_path(&created.join(name));
+        }
+    }
+}
+
 pub(crate) fn canonicalize_target_path(abs_path: &Path) -> PathBuf {
     let io_path = to_windows_io_path(abs_path);
     if let Ok(canon) = fs::canonicalize(io_path.as_ref()) {
@@ -612,47 +648,60 @@ fn resolve_windows_short_leaf(dir: &Path, link_path: &Path) -> Option<PathBuf> {
     let canon = strip_windows_verbatim(fs::canonicalize(link_io.as_ref()).ok()?);
     let canon_parent = canon.parent()?;
     let expected_parent = canonicalize_target_path(dir);
-    if normalize_path_key(canon_parent) != normalize_path_key(&expected_parent) {
+    if !same_directory_entry(canon_parent, &expected_parent) {
         return None;
     }
-    let canon_name = canon.file_name()?;
-    Some(format_io_path(&dir.join(canon_name)))
+    let candidate = format_io_path(&dir.join(canon.file_name()?));
+    same_directory_entry(link_path, &candidate).then_some(candidate)
 }
 
-fn split_parent_and_lower_name(link_path: &Path) -> Option<(&Path, String)> {
+fn split_parent_and_name_key(link_path: &Path) -> Option<(&Path, String)> {
     Some((
         link_path.parent()?,
-        link_path.file_name()?.to_string_lossy().to_lowercase(),
+        win32::windows_case_key(&link_path.file_name()?.to_string_lossy()),
     ))
 }
 
 fn lookup_cached_dir_entry(
     dir: &Path,
     cached: Option<&HashMap<String, OsString>>,
-    base_lower: &str,
+    name_key: &str,
 ) -> Option<PathBuf> {
     cached
-        .and_then(|map| map.get(base_lower))
+        .and_then(|map| map.get(name_key))
         .map(|name| format_io_path(&dir.join(name)))
 }
 
-fn find_dir_entry_uncached(dir: &Path, base_lower: &str) -> Option<PathBuf> {
+fn find_dir_entry_uncached(link_path: &Path, name_key: &str) -> Option<PathBuf> {
+    let dir = link_path.parent()?;
+    let requested = link_path.file_name()?;
     let entries = fs::read_dir(to_windows_io_path(dir).as_ref()).ok()?;
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if name.to_string_lossy().to_lowercase() == base_lower {
+    let mut alias = None;
+    let mut ambiguous = false;
+    for entry in entries {
+        let name = entry.ok()?.file_name();
+        if name == requested {
             return Some(format_io_path(&dir.join(name)));
         }
+        if win32::windows_case_key(&name.to_string_lossy()) == name_key {
+            ambiguous |= alias.replace(name).is_some();
+        }
     }
-    None
+    // Hard links share an ID. Only a unique literal name in this directory
+    // establishes which link a differently cased request addressed.
+    if ambiguous {
+        return None;
+    }
+    let candidate = format_io_path(&dir.join(alias?));
+    matching_file_identity(link_path, &candidate).map(|_| candidate)
 }
 
 impl DirCaseCache {
-    fn lookup_dir_entry(&self, dir: &Path, base_lower: &str) -> Option<PathBuf> {
+    fn lookup_dir_entry(&self, dir: &Path, name_key: &str) -> Option<PathBuf> {
         {
             let guard = self.dirs.lock();
             if let Some(cached) = guard.get(dir) {
-                return lookup_cached_dir_entry(dir, cached.as_ref(), base_lower);
+                return lookup_cached_dir_entry(dir, cached.as_ref(), name_key);
             }
         }
         let scanned = fs::read_dir(to_windows_io_path(dir).as_ref())
@@ -661,27 +710,36 @@ impl DirCaseCache {
                 let mut map = HashMap::new();
                 for entry in entries.flatten() {
                     let name = entry.file_name();
-                    map.entry(name.to_string_lossy().to_lowercase())
+                    map.entry(win32::windows_case_key(&name.to_string_lossy()))
                         .or_insert(name);
                 }
                 map
             });
         let mut guard = self.dirs.lock();
         let entry_map = guard.entry(dir.to_path_buf()).or_insert(scanned);
-        lookup_cached_dir_entry(dir, entry_map.as_ref(), base_lower)
+        lookup_cached_dir_entry(dir, entry_map.as_ref(), name_key)
+    }
+
+    fn verified_dir_entry(&self, link_path: &Path, name_key: &str) -> Option<PathBuf> {
+        let candidate = self.lookup_dir_entry(link_path.parent()?, name_key)?;
+        if same_directory_entry(link_path, &candidate) {
+            return Some(candidate);
+        }
+        // A case-sensitive directory can contain more than one matching key.
+        find_dir_entry_uncached(link_path, name_key)
     }
 
     pub(crate) fn resolve_actual_disk_path(&self, link_path: &Path) -> Option<PathBuf> {
-        let (dir, base_lower) = split_parent_and_lower_name(link_path)?;
-        self.lookup_dir_entry(dir, &base_lower)
+        let (dir, name_key) = split_parent_and_name_key(link_path)?;
+        self.verified_dir_entry(link_path, &name_key)
             .or_else(|| resolve_windows_short_leaf(dir, link_path))
     }
 
     /// Resolves `link_path` to its on-disk long filename only when its leaf is a Windows 8.3
     /// short-name alias (contains `'~'` and does not match any literal directory entry).
     pub(crate) fn resolve_windows_short_alias_path(&self, link_path: &Path) -> Option<PathBuf> {
-        let (dir, base_lower) = split_parent_and_lower_name(link_path)?;
-        if !base_lower.contains('~') || self.lookup_dir_entry(dir, &base_lower).is_some() {
+        let (dir, name_key) = split_parent_and_name_key(link_path)?;
+        if !name_key.contains('~') || self.verified_dir_entry(link_path, &name_key).is_some() {
             return None;
         }
         resolve_windows_short_leaf(dir, link_path)
@@ -691,8 +749,8 @@ impl DirCaseCache {
 /// Resolves `link_path` to its on-disk long filename only when its leaf is a Windows 8.3
 /// short-name alias (contains `'~'` and does not match any literal directory entry).
 pub(crate) fn resolve_windows_short_alias_path(link_path: &Path) -> Option<PathBuf> {
-    let (dir, base_lower) = split_parent_and_lower_name(link_path)?;
-    if !base_lower.contains('~') || find_dir_entry_uncached(dir, &base_lower).is_some() {
+    let (dir, name_key) = split_parent_and_name_key(link_path)?;
+    if !name_key.contains('~') || find_dir_entry_uncached(link_path, &name_key).is_some() {
         return None;
     }
     resolve_windows_short_leaf(dir, link_path)
@@ -701,8 +759,9 @@ pub(crate) fn resolve_windows_short_alias_path(link_path: &Path) -> Option<PathB
 /// Resolves the exact on-disk path without following leaf symlinks, returning the true
 /// directory-entry casing (and long filename for 8.3 short aliases) on Windows, or `None` if absent.
 pub(crate) fn resolve_actual_disk_path(link_path: &Path) -> Option<PathBuf> {
-    let (dir, base_lower) = split_parent_and_lower_name(link_path)?;
-    find_dir_entry_uncached(dir, &base_lower).or_else(|| resolve_windows_short_leaf(dir, link_path))
+    let (dir, name_key) = split_parent_and_name_key(link_path)?;
+    find_dir_entry_uncached(link_path, &name_key)
+        .or_else(|| resolve_windows_short_leaf(dir, link_path))
 }
 
 pub(crate) fn create_file_symlink(original: &Path, link: &Path) -> io::Result<()> {

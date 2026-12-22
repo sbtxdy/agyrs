@@ -40,6 +40,7 @@ pub use file_locks::{
 pub use fs_native::{
     FileSnapshot, WinFileIdentity, create_new_for_publish, file_change_stamp,
     file_identity_and_links, file_snapshot, mark_file_for_deletion, replace_file_posix,
+    windows_case_key,
 };
 pub use handle::OwnedHandle;
 pub use iocp_pipe::OverlappedPipe;

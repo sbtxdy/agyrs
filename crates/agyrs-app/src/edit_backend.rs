@@ -566,8 +566,8 @@ sys.stderr.buffer.write(b'\xfe\xff\x65\x87\x00\x0a')";
             ren_err.text
         );
 
-        // 4. Explicit delete of the extra hardlink succeeds, after which editing a.txt succeeds.
-        let del_ok = agyrs_edits::run_apply_edits(
+        // 4. Delete is also rejected while the checkpoint cannot preserve the identity.
+        let del_err = agyrs_edits::run_apply_edits(
             serde_json::json!({
                 "edits": [{ "path": "b.txt", "delete": true }]
             }),
@@ -576,10 +576,32 @@ sys.stderr.buffer.write(b'\xfe\xff\x65\x87\x00\x0a')";
         )
         .await;
         assert!(
-            !del_ok.is_error,
-            "delete extra hardlink failed: {}",
-            del_ok.text
+            del_err.is_error,
+            "deleting a hardlinked name must fail: {}",
+            del_err.text
         );
+        assert!(
+            del_err.text.contains("hardlinked file (2 links)"),
+            "{}",
+            del_err.text
+        );
+        assert_eq!(
+            std::fs::read_to_string(&a).expect("a intact"),
+            "hello = 1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&b).expect("b intact"),
+            "hello = 1\n"
+        );
+        assert_eq!(
+            agyrs_edits::query_file_identity(&a, true)
+                .expect("id")
+                .expect("some")
+                .n_links,
+            2
+        );
+        // After an out-of-band unlink leaves one name, editing can preserve identity.
+        std::fs::remove_file(&b).expect("unlink extra name");
         let edit_ok = agyrs_edits::run_apply_edits(
             serde_json::json!({
                 "edits": [{

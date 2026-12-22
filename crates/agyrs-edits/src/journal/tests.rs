@@ -50,7 +50,7 @@ async fn current_id_selects_only_matching_earlier_runs_and_rechecks_source() {
                 status: "passed",
                 tests: "ran",
                 test_count: Some(count),
-                node: Default::default(),
+                outcomes: Default::default(),
                 error_labels: Vec::new(),
             })
             .await
@@ -120,7 +120,7 @@ async fn verify_delta_binds_to_checkpoint_command_workspace_session_and_source()
         status,
         tests,
         test_count: None,
-        node: Default::default(),
+        outcomes: Default::default(),
         error_labels: Vec::new(),
     };
     assert_eq!(report().await.expect("empty").state, "no_baseline");
@@ -2371,6 +2371,134 @@ fn checkpoint_floor_bump_purges_expired_records_blobs_and_reclaims_quota() {
         .expect("reclaimed quota should accept new tx");
     assert_eq!(next_id, 4);
     assert_eq!(session.records.len(), 1);
+}
+
+#[tokio::test]
+async fn checkpoint_tracks_mixed_case_children_of_new_nested_directories() {
+    let dir = TestDir::new("checkpoint-created-dir-case");
+    let root = dir.path();
+    fs::write(root.join("source.ts"), "source").unwrap();
+    let (out, mutation) = crate::run_apply_edits_with_services_and_mutation(
+        json!({"edits":[
+            {"path":"src/Lib/a.ts","create":"a"},
+            {"path":"SRC/lib/b.ts","create":"b"},
+            {"path":"source.ts","rename_to":"Src/moved.ts"}
+        ]}),
+        root,
+        cfg(),
+        None,
+        crate::EditServices::default(),
+    )
+    .await;
+    assert!(!out.is_error, "{}", out.text);
+    assert_eq!(mutation.created_paths.len(), 3);
+    for path in &mutation.created_paths {
+        assert_eq!(path, &canonicalize_best_effort(path));
+    }
+    checkpoint(root, json!({"action":"rollback","target":"last"})).await;
+    assert_eq!(fs::read(root.join("source.ts")).unwrap(), b"source");
+    assert!(!root.join("src").exists());
+}
+
+#[tokio::test]
+async fn checkpoint_rollback_keeps_distinct_new_directories_separate() {
+    let dir = TestDir::new("checkpoint-distinct-new-dirs");
+    let root = dir.path();
+    apply(
+        root,
+        json!([
+            {"path":"K/one.ts", "create":"one"},
+            {"path":"K/two.ts", "create":"two"}
+        ]),
+    )
+    .await;
+    let partial = checkpoint(
+        root,
+        json!({
+            "action":"rollback", "target":"last", "dry_run":true, "paths":["K", "K/one.ts"]
+        }),
+    )
+    .await;
+    assert!(partial.contains("Would restore 2 path(s)"), "{partial}");
+    assert!(!partial.contains('K'), "{partial}");
+    let preview = checkpoint(
+        root,
+        json!({
+            "action":"rollback", "target":"last", "dry_run":true, "force":true
+        }),
+    )
+    .await;
+    assert_eq!(preview.matches("(directory)").count(), 2, "{preview}");
+    checkpoint(root, json!({"action":"rollback", "target":"last"})).await;
+    assert!(!root.join("K").exists());
+    assert!(!root.join("K").exists());
+}
+
+#[tokio::test]
+async fn rollback_keeps_an_external_copy_beside_an_edited_lookalike_directory() {
+    let dir = TestDir::new("checkpoint-distinct-parents");
+    let root = dir.path();
+    fs::create_dir(root.join("K")).unwrap();
+    fs::write(root.join("K/a.ts"), "manual").unwrap();
+    // A missing leaf cannot borrow its spelling from a separate directory entry.
+    let cases = crate::commit::fs_ops::DirCaseCache::default();
+    assert!(cases.resolve_actual_disk_path(&root.join("K")).is_none());
+    assert!(crate::commit::fs_ops::resolve_actual_disk_path(&root.join("K")).is_none());
+    apply(
+        root,
+        json!([
+            {"path":"K/new.ts", "create":"new"},
+            {"path":"K/a.ts", "target":"manual", "replacement":"tool"}
+        ]),
+    )
+    .await;
+    fs::write(root.join("K/a.ts"), "tool").unwrap();
+    let out = run_checkpoint(json!({"action":"rollback", "target":"last"}), root, cfg()).await;
+    assert!(
+        out.is_error && out.text.contains("untracked"),
+        "{}",
+        out.text
+    );
+    assert_eq!(fs::read(root.join("K/new.ts")).unwrap(), b"new");
+    assert_eq!(fs::read(root.join("K/a.ts")).unwrap(), b"tool");
+    assert_eq!(fs::read(root.join("K/a.ts")).unwrap(), b"tool");
+
+    fs::rename(root.join("K/a.ts"), root.join("copy.ts")).unwrap();
+    checkpoint(root, json!({"action":"rollback", "target":"last"})).await;
+    assert_eq!(fs::read(root.join("K/a.ts")).unwrap(), b"manual");
+    assert_eq!(fs::read(root.join("copy.ts")).unwrap(), b"tool");
+    assert!(!root.join("K").exists());
+}
+
+#[test]
+fn reloaded_checkpoint_uses_original_creation_spelling_after_a_manual_rename() {
+    let dir = TestDir::new("checkpoint-legacy-dir-case");
+    let root = canonicalize_best_effort(dir.path()).join("ws");
+    let store = dir.path().join("checkpoints/ws/tx");
+    fs::create_dir_all(root.join("src/Lib")).unwrap();
+    fs::write(root.join("src/Lib/b.ts"), "b").unwrap();
+    let open = || Session::open_persistent_in(&store, &root, 64 * 1024).unwrap();
+    // Emulate a legacy commit recorded with the requested paths, before alignment.
+    let dirs = [root.join("src"), root.join("SRC/Lib")];
+    let mut plan = PlannedWrite::new_write(root.join("SRC/lib/b.ts"), "SRC/lib/b.ts".into(), true);
+    plan.new_bytes = b"b".to_vec();
+    open().record(&root, &[plan], &dirs, &[]).unwrap();
+    restore::verify_committed_images(&open().records[0].changes).unwrap();
+
+    // When the parent cannot be verified, a reload must not redirect the child.
+    fs::rename(root.join("src"), root.join("unrelated")).unwrap();
+    let missing = open();
+    let child = missing.records[0].changes.last().unwrap();
+    assert_eq!(child.after_path, root.join("SRC/lib/b.ts"));
+    assert!(restore::verify_committed_images(&missing.records[0].changes).is_err());
+    drop(missing);
+    fs::rename(root.join("unrelated"), root.join("src")).unwrap();
+
+    fs::rename(root.join("src"), root.join("SRC")).unwrap();
+    let reloaded = open();
+    let child = reloaded.records[0].changes.last().unwrap();
+    assert_eq!(child.after_path, root.join("src/Lib/b.ts"));
+    assert!(restore::verify_committed_images(std::slice::from_ref(child)).is_err());
 }
 
 #[tokio::test]
@@ -4684,7 +4812,7 @@ async fn verify_delta_snapshot_respects_gitignore_hidden_subdirs_and_skips_symli
         status,
         tests,
         test_count: None,
-        node: Default::default(),
+        outcomes: Default::default(),
         error_labels: Vec::new(),
     };
 

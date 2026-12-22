@@ -4,8 +4,9 @@ use super::cas::{check_commit_snapshot, format_cas_conflict, replace_snapshot, v
 use super::rollback::{clean_backup_files_collect_warnings, rollback_committed_steps};
 use super::{CommitWriteError, RollbackFailure};
 use crate::commit::fs_ops::{
-    check_cancelled, create_file_symlink, read_file_bytes_capped, remove_file_ignore_not_found,
-    rename_with_retry, resolve_actual_disk_path, retry_windows_sharing_cancellable,
+    CreatedDirSpellings, check_cancelled, create_file_symlink, read_file_bytes_capped,
+    remove_file_ignore_not_found, rename_with_retry, resolve_actual_disk_path,
+    retry_windows_sharing_cancellable,
 };
 use crate::lock_diagnostics::{LockConflicts, format_io_error, is_lock_conflict};
 use crate::types::{DiskSnapshot, PlanOp, PlannedWrite};
@@ -288,6 +289,24 @@ pub(crate) struct CommitReceipt {
 }
 
 impl CommitReceipt {
+    pub(crate) fn align_created_parents(&mut self, plans: &mut [PlannedWrite]) {
+        let mut created = CreatedDirSpellings::default();
+        for step in &mut self.committed {
+            match step {
+                CommittedStep::DirCreated { path } => created.record(path),
+                CommittedStep::Written { plan_idx, .. } => {
+                    created.align_parent(&mut plans[*plan_idx].write_target_path);
+                }
+                CommittedStep::RenameWritten { plan_idx, .. } => {
+                    if let PlanOp::MoveRename(dest) = &mut plans[*plan_idx].op {
+                        created.align_parent(&mut dest.target_path);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     pub(crate) fn created_dirs(&self) -> Vec<PathBuf> {
         self.committed
             .iter()
@@ -546,6 +565,12 @@ fn vacate_to_backup(
         return Ok(None);
     }
     reject_if_readonly_file(target)?;
+    if plan.is_delete() {
+        // Successful deletes outlive their transaction backup. Checkpoint rollback
+        // restores bytes from PLUGIN_DATA, so it cannot recreate the original hard link.
+        super::identity::reject_if_hardlinked(target, false, &plan.rel_path, "delete")
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+    }
     let bak = make_sibling_temp_path(target, "agy-bak");
     vacate_snapshot(target, &bak, &plan.source, &plan.rel_path, cancel)?;
     backups_to_clean.push(bak.clone());

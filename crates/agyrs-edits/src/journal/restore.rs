@@ -11,8 +11,9 @@ use crate::commit::cas::{
 use crate::commit::file_lock::{DEFAULT_LOCK_TIMEOUT, acquire_for_paths_with_timeout};
 use crate::commit::fs_ops::{
     DirCaseCache, canonicalize_link_path, collect_read_only_dir_boundaries, collect_writable_roots,
-    format_capped_read_error, normalize_path_key, read_file_bytes_capped, resolve_actual_disk_path,
+    format_capped_read_error, read_file_bytes_capped, resolve_actual_disk_path,
 };
+use crate::commit::identity::entry_path_key;
 use crate::commit::transaction::{commit_planned_writes, rollback_committed_receipt};
 use crate::lock_diagnostics::LockConflicts;
 use crate::plan::planner::cas_meta_from_fs;
@@ -20,6 +21,7 @@ use crate::types::{
     CasMetadata, DiskSnapshot, MAX_EDIT_FILE_BYTES, MoveDestination, PlanOp, PlannedWrite,
 };
 use agyrs_core::ToolRuntimeConfig;
+use agyrs_core::paths::strip_windows_verbatim;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -109,10 +111,10 @@ pub(super) fn read_entry(path: &Path) -> Result<(Image, Option<Vec<u8>>), String
 }
 
 /// A created directory may be removed only if every entry is owned by this rollback.
-fn check_directory_contents(dir: &Path, allowed: &BTreeSet<String>) -> Result<(), String> {
+fn check_directory_contents(dir: &Path, allowed: &BTreeSet<PathBuf>) -> Result<(), String> {
     for entry in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if !allowed.contains(&normalize_path_key(&path)) {
+        let path = strip_windows_verbatim(entry.map_err(|e| e.to_string())?.path());
+        if !allowed.contains(&path) {
             return Err(format!(
                 "Rollback conflict: untracked or unselected entry {}; no files restored.",
                 path.display()
@@ -126,7 +128,7 @@ pub(super) fn verify_committed_images(changes: &[Change]) -> Result<(), String> 
     let allowed = changes
         .iter()
         .filter(|c| !matches!(c.after, Image::Absent))
-        .map(|c| normalize_path_key(&c.after_path))
+        .map(|c| strip_windows_verbatim(c.after_path.clone()))
         .collect();
     let cases = DirCaseCache::default();
     let locks = LockConflicts::default();
@@ -160,8 +162,7 @@ fn plan_restore(
     } else {
         &c.before_path
     };
-    let is_case_only_rename =
-        normalize_path_key(&c.before_path) == normalize_path_key(disk_after_path);
+    let is_case_only_rename = entry_path_key(&c.before_path) == entry_path_key(disk_after_path);
     let op = if matches!(c.before, Image::Absent | Image::Directory) {
         PlanOp::Delete
     } else if c.before_path != disk_after_path && has_entry {
@@ -221,9 +222,9 @@ fn preflight_restore_size_with(
         .iter()
         .filter(|c| {
             matches!(c.before, Image::Absent | Image::Directory)
-                || normalize_path_key(&c.before_path) != normalize_path_key(&c.after_path)
+                || entry_path_key(&c.before_path) != entry_path_key(&c.after_path)
         })
-        .map(|c| normalize_path_key(&c.after_path))
+        .map(|c| entry_path_key(&c.after_path))
         .collect();
     let mut bytes = 0u64;
     for change in changes {
@@ -236,8 +237,8 @@ fn preflight_restore_size_with(
         {
             bytes = bytes.saturating_add(meta.len());
         }
-        let before_key = normalize_path_key(&change.before_path);
-        let after_key = normalize_path_key(&change.after_path);
+        let before_key = entry_path_key(&change.before_path);
+        let after_key = entry_path_key(&change.after_path);
         if before_key != after_key
             && !matches!(change.before, Image::Absent | Image::Directory)
             && !vacated_after_keys.contains(&before_key)
@@ -352,7 +353,7 @@ fn entry_bytes<'a>(bytes: &'a [u8], link: Option<&Path>) -> Cow<'a, [u8]> {
 // Compare the exact CAS snapshots to the final state per path. A rename can
 // overwrite an external file or reuse a path vacated by a different plan.
 fn preview_path_key(path: &Path) -> PathBuf {
-    PathBuf::from(normalize_path_key(path))
+    PathBuf::from(entry_path_key(path))
 }
 
 fn append_force_preview(
@@ -493,14 +494,7 @@ pub(super) fn execute_rollback_snapshot(
         is_cross_path: bool,
     }
 
-    let allowed = changes
-        .iter()
-        .filter(|c| {
-            !matches!(c.after, Image::Absent)
-                && !matches!(c.before, Image::File(_) | Image::Link(_))
-        })
-        .map(|c| normalize_path_key(&c.after_path))
-        .collect();
+    let mut allowed = BTreeSet::new();
     let mut remove_dirs = Vec::new();
     let mut restore_dirs = Vec::new();
     let mut prepared = Vec::new();
@@ -530,6 +524,12 @@ pub(super) fn execute_rollback_snapshot(
             )?;
             continue;
         }
+        if !matches!(c.after, Image::Absent)
+            && !matches!(c.before, Image::File(_) | Image::Link(_))
+            && let Some(path) = &actual_after
+        {
+            allowed.insert(strip_windows_verbatim(path.clone()));
+        }
         if c.before.same_content(&disk.image)
             && actual_after.as_deref().unwrap_or(&c.after_path) == c.before_path
         {
@@ -542,7 +542,6 @@ pub(super) fn execute_rollback_snapshot(
                     c.after_path.display()
                 ));
             }
-            check_directory_contents(&c.after_path, &allowed)?;
             remove_dirs.push(c.after_path.clone());
             if matches!(c.before, Image::Absent) {
                 continue;
@@ -558,8 +557,8 @@ pub(super) fn execute_rollback_snapshot(
             continue;
         }
         let has_entry = !matches!(disk.image, Image::Absent | Image::Directory);
-        let after_key = normalize_path_key(&c.after_path);
-        let before_key = normalize_path_key(&c.before_path);
+        let after_key = entry_path_key(&c.after_path);
+        let before_key = entry_path_key(&c.before_path);
         let is_cross_path = before_key != after_key;
         let vacates_after =
             has_entry && (matches!(c.before, Image::Absent | Image::Directory) || is_cross_path);
@@ -574,7 +573,10 @@ pub(super) fn execute_rollback_snapshot(
             is_cross_path,
         });
     }
-    let dir_keys: BTreeSet<_> = remove_dirs.iter().map(|p| normalize_path_key(p)).collect();
+    for dir in &remove_dirs {
+        check_directory_contents(dir, &allowed)?;
+    }
+    let dir_keys: BTreeSet<_> = remove_dirs.iter().map(|p| entry_path_key(p)).collect();
     let mut plan_bytes = 0u64;
     let mut plans = Vec::new();
     for item in prepared {
@@ -678,9 +680,9 @@ pub(super) fn execute_rollback_snapshot(
     // Recheck file CAS before any mutation. Directory-to-file destinations are
     // checked as directories above, then checked for absence after removing the tree.
     let (held_dirs, other): (Vec<_>, Vec<_>) = plans.into_iter().partition(|p| {
-        dir_keys.contains(&normalize_path_key(&p.write_target_path))
+        dir_keys.contains(&entry_path_key(&p.write_target_path))
             || p.rename_target_path()
-                .is_some_and(|dest| dir_keys.contains(&normalize_path_key(dest)))
+                .is_some_and(|dest| dir_keys.contains(&entry_path_key(dest)))
     });
     let checked = verify_plans_unchanged_on_disk(other, locks);
     if !checked.failures.is_empty() {
@@ -862,7 +864,7 @@ fn commit_with_directory_changes(
         plans.into_iter().partition(PlannedWrite::is_delete);
     let early_vacated_keys: BTreeSet<String> = early
         .iter()
-        .map(|p| normalize_path_key(&p.write_target_path))
+        .map(|p| entry_path_key(&p.write_target_path))
         .collect();
     let first = commit_planned_writes(&early, conflicts).map_err(|e| CommitDirError {
         maybe_mutated: !e.rollback_failures.is_empty(),
@@ -884,14 +886,14 @@ fn commit_with_directory_changes(
             match &mut plan.op {
                 PlanOp::MoveRename(dest)
                     if dest.snapshot.is_vacated_in_batch()
-                        && early_vacated_keys.contains(&normalize_path_key(&dest.target_path)) =>
+                        && early_vacated_keys.contains(&entry_path_key(&dest.target_path)) =>
                 {
                     dest.snapshot = DiskSnapshot::Absent;
                 }
                 PlanOp::Write { .. }
                     if plan.source.is_vacated_in_batch()
                         && early_vacated_keys
-                            .contains(&normalize_path_key(&plan.write_target_path)) =>
+                            .contains(&entry_path_key(&plan.write_target_path)) =>
                 {
                     plan.source = DiskSnapshot::Absent;
                 }

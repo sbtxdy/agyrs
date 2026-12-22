@@ -432,7 +432,7 @@ pub(super) async fn run_transaction(
                 writable_roots: (!allow_outside_cwd).then_some(&writable_roots),
                 read_only_dirs: &read_only_dirs,
             };
-            let active_plans = apply_lock_check(
+            let mut active_plans = apply_lock_check(
                 verify_plans_boundaries_under_lock(active_plans, &boundary_policy),
                 best_effort,
                 max_bytes,
@@ -457,7 +457,7 @@ pub(super) async fn run_transaction(
                     mark.and_then(|mark| mark.publish(&canon_base, session_id_bg.as_deref()))
                         .unwrap_or_else(|err| format!("unavailable ({err})"))
                 });
-            let receipt = committed.map_err(|commit_err| {
+            let mut receipt = committed.map_err(|commit_err| {
                 // A clean rollback can still follow an external CAS change or a
                 // parallel swap. Invalidate both sides after releasing the locks.
                 if commit_err.rollback_failures.is_empty()
@@ -489,6 +489,7 @@ pub(super) async fn run_transaction(
                 output
             })?;
 
+            receipt.align_created_parents(&mut active_plans);
             let notice = workspace_engine.map(|engine| {
                 let mut paths = Vec::with_capacity(active_plans.len());
                 for plan in active_plans.iter().filter(|plan| !plan.is_no_op) {
