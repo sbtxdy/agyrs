@@ -114,6 +114,7 @@ export function checkEnforcedNonGoals() {
       .filter((f) => !f.testOnly && f.relInSrc[0] === "mcp")
       .map((f) => f.abs),
     path.join(ROOT, "crates", "agyrs-mcp", "src", "protocol.rs"),
+    path.join(ROOT, "crates", "agyrs-mcp", "src", "protocol", "standalone.rs"),
     path.join(ROOT, "crates", "agyrs-app", "src", "session.rs"),
   ];
   for (const rs of mcpServerFiles) {

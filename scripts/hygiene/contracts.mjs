@@ -327,7 +327,8 @@ export function checkIpcAndWriteToolsLockstep(
   protocolSrc,
   codeToolsSrc,
   writeCliSources,
-  supervisorProtoSrc = null
+  supervisorProtoSrc = null,
+  standaloneSrc = null
 ) {
   const issues = [];
   const forwardable = ssot.ipcForwardableTools;
@@ -428,6 +429,9 @@ export function checkIpcAndWriteToolsLockstep(
     ["crates/agyrs-mcp/src/ipc/connection.rs", connProd],
     ["crates/agyrs-mcp/src/ipc/client.rs", clientProd],
   ];
+  if (standaloneSrc !== null) {
+    checkedModules.push(["crates/agyrs-mcp/src/protocol/standalone.rs", prodOf(standaloneSrc)]);
+  }
   if (supervisorProtoSrc !== null) {
     checkedModules.push(["crates/agyrs-app/src/supervisor/protocol.rs", prodOf(supervisorProtoSrc)]);
   }
