@@ -677,10 +677,16 @@ test('12. Native Windows job_kill graceful_ms delivers CTRL_BREAK_EVENT and esca
   }
 })
 
-for (const cause of ['timeout', 'kill', 'shutdown']) {
-  test(`job_kill graceful wait yields to ${cause}`, async () => {
+for (const { cause, firstGrace = 4500, retryGrace } of [
+  { cause: 'timeout' },
+  { cause: 'kill' },
+  { cause: 'kill', firstGrace: 3300, retryGrace: 100 },
+  { cause: 'shutdown' },
+]) {
+  const scenario = retryGrace ? 'shorter grace' : cause
+  test(`job_kill graceful wait yields to ${scenario}`, async () => {
     const session = await openClient()
-    const marker = join(tempRoot, `survived-${cause}`)
+    const marker = join(tempRoot, `survived-${scenario}`)
     try {
       const started = await session.call('job_start', {
         cwd: repoRoot,
@@ -700,7 +706,7 @@ for (const cause of ['timeout', 'kill', 'shutdown']) {
       assert.ok(started.json?.job_id, started.text)
       const { job_id } = started.json
       await waitForLog(session, job_id, /can-stop/)
-      const stopping = session.call('job_kill', { job_id, graceful_ms: 4500 })
+      const stopping = session.call('job_kill', { job_id, graceful_ms: firstGrace })
       // Wait for the signal handler, so the urgent stop cannot win by simply arriving first.
       await waitForLog(session, job_id, /in-grace/)
       if (cause === 'shutdown') {
@@ -711,15 +717,17 @@ for (const cause of ['timeout', 'kill', 'shutdown']) {
         assert.equal(session.client.proc.exitCode, 0, 'server failed to exit cleanly')
       } else {
         if (cause === 'kill') {
-          const forced = await session.call('job_kill', { job_id })
+          const issued = performance.now()
+          const forced = await session.call('job_kill', { job_id, graceful_ms: retryGrace })
           assert.equal(forced.json.stop_method, 'forced', forced.text)
+          if (retryGrace) assert.ok(performance.now() - issued >= retryGrace, 'grace was skipped')
         }
         const stopped = await stopping
         assert.equal(stopped.json.stop_method, 'forced', stopped.text)
         assert.equal(stopped.json.killed_by, cause, stopped.text)
         assert.equal(Boolean(stopped.json.timed_out), cause === 'timeout', stopped.text)
       }
-      assert.equal(existsSync(marker), false, `child kept running after ${cause}`)
+      assert.equal(existsSync(marker), false, `child kept running after ${scenario}`)
     } finally {
       await session.close()
     }
