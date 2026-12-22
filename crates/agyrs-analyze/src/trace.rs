@@ -1,3 +1,4 @@
+mod disk;
 mod links;
 mod scan;
 
@@ -9,10 +10,12 @@ use crate::dep_graph::{
     resolve::ImportResolver, snapshot_manifest_fingerprints,
 };
 use crate::identity::{Bindings, Resolution};
+use crate::workspace_io::MAX_CALLER_SCAN_FILES as MAX_FILES;
 use agyrs_core::lang::{FileLang, detect_file_lang, powershell_command_name};
 #[cfg(test)]
 use agyrs_core::paths::canonicalize_best_effort;
 use agyrs_core::paths::rel_posix_under;
+#[cfg(test)]
 use agyrs_core::rev::content_rev;
 use agyrs_core::workspace::{FileChangeStamp, RepoHandle, WorkspaceEngine};
 use agyrs_core::{AstAnalyzer, CallDispatch, CallFunction, CallSite};
@@ -21,10 +24,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const MAX_FILES: usize = crate::diff_impact::callers::MAX_CALLER_SCAN_FILES;
 const MAX_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 150_000;
-const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
 #[derive(Debug)]
 pub struct Source {
@@ -221,7 +223,7 @@ pub struct Function {
     pub issues: BTreeSet<&'static str>,
 }
 
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+#[derive(Debug, Copy, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Edge {
     pub target: usize,
     pub line: usize,
@@ -238,7 +240,7 @@ pub struct Graph {
     pub reverse_issues: BTreeSet<&'static str>,
 }
 
-fn family(path: &Path) -> Option<FileLang> {
+pub(crate) fn family(path: &Path) -> Option<FileLang> {
     match detect_file_lang(path)? {
         FileLang::JavaScript | FileLang::Tsx | FileLang::TypeScript => Some(FileLang::TypeScript),
         FileLang::C | FileLang::Cpp => Some(FileLang::Cpp),
@@ -352,6 +354,7 @@ fn resolve_for_root(
 }
 
 struct TraceCache {
+    disk: Option<disk::Session>,
     repo: Arc<RepoHandle>,
     graph: Arc<CachedRepoDepGraph>,
     prefix: String,
@@ -363,6 +366,7 @@ impl TraceCache {
         let prefix = rel_posix_under(repo.root(), root)?;
         let graph = repo.dep_graph_extension(CachedRepoDepGraph::new);
         Some(Self {
+            disk: None,
             repo,
             graph,
             prefix,
@@ -418,16 +422,28 @@ fn parse_file(
     }
     #[cfg(test)]
     REVISION_HASHES.set(REVISION_HASHES.get() + 1);
-    let revision = content_rev(source);
-    if let Some(hit) = calls.and_then(|calls| calls.lock().get(key, &revision)) {
+    let digest = agyrs_core::rev::sha256_hex(source.as_bytes());
+    let revision = digest[..12].to_owned();
+    if let Some(hit) = calls.and_then(|calls| calls.lock().get(key, &revision))
+        && hit.digest == digest
+    {
         return Some((revision, hit));
     }
-    let (graph, imports) = analyzer.extract_calls_and_imports(path, source)?;
+    let disk = cache.and_then(|cache| cache.disk.as_ref());
+    let saved = disk.and_then(|session| session.take(key, &digest));
+    let (functions, partial, imports) = match saved {
+        Some(record) => record,
+        None => {
+            let (graph, imports) = analyzer.extract_calls_and_imports(path, source)?;
+            (graph.functions, graph.partial, imports)
+        }
+    };
     let file = Arc::new(ParsedFile {
+        digest,
         source_bytes: source.len(),
-        utf16_columns: scan::columns(&graph.functions, &source.lines().collect::<Vec<_>>()),
-        functions: graph.functions.into(),
-        partial: graph.partial,
+        utf16_columns: scan::columns(&functions, &source.lines().collect::<Vec<_>>()),
+        functions: functions.into(),
+        partial,
         imports,
         deferred_calls: None,
     });
@@ -1049,6 +1065,185 @@ mod tests {
     }
 
     #[test]
+    fn trace_disk_reopens_validates_inputs_and_falls_back() {
+        const CHILD: &str = "AGYRS_TEST_TRACE_CHILD";
+        if let Ok(expected) = std::env::var(CHILD) {
+            let root = std::env::current_dir().unwrap().join("repo");
+            let engine = WorkspaceEngine::new_default();
+            links::RELINKED.set(0);
+            let graph = Graph::scan_with_engine(
+                &[root],
+                &TreeSitterAstAnalyzer,
+                Some(&engine),
+                Instant::now() + Duration::from_secs(10),
+                || false,
+            )
+            .unwrap();
+            assert_eq!(links::RELINKED.get(), expected.parse::<usize>().unwrap());
+            assert_edge(
+                &graph,
+                "start",
+                &std::env::var("AGYRS_TEST_TRACE_TARGET").unwrap(),
+                1,
+            );
+            assert!(graph.reverse_issues.contains("ambiguous calls skipped"));
+            return;
+        }
+        let ws = TempDirGuard::new("trace-persistent");
+        let run = |expected: usize, target: &str, enabled: bool| {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .current_dir(ws.path())
+                .env(CHILD, expected.to_string())
+                .env("AGYRS_TEST_TRACE_TARGET", target)
+                .env("AGYRS_INDEX_DISK_CACHE", if enabled { "1" } else { "0" })
+                .env("AGYRS_PLUGIN_DATA", ws.path().join("data"))
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout} {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        ws.write(
+            "repo/main.ts",
+            "import {item} from '@app/item';\nfunction start(){item()}",
+        );
+        ws.write("repo/other.ts", "function other(){item()}");
+        ws.write("repo/a/item.ts", "export function item(){}");
+        ws.write("repo/b/item.ts", "export function item(){}");
+        let configure = |dir: &str| {
+            ws.write(
+                "repo/tsconfig.json",
+                &format!(r#"{{"compilerOptions":{{"paths":{{"@app/*":["./{dir}/*"]}}}}}}"#),
+            )
+        };
+        configure("a");
+        run(2, "a/item.ts", false);
+        let dir = ws.path().join("data/index-cache");
+        assert!(!dir.exists());
+        run(2, "a/item.ts", true);
+        run(0, "a/item.ts", true);
+        run(2, "a/item.ts", false);
+        configure("b");
+        run(2, "b/item.ts", true);
+        ws.write(
+            "repo/main.ts",
+            "import {item} from './a/item';\nfunction start(){item()}",
+        );
+        run(2, "a/item.ts", true);
+        run(0, "a/item.ts", true);
+        let snapshot = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|path| path.to_string_lossy().ends_with(".trace1.bin"))
+            .unwrap();
+        std::fs::write(snapshot, b"truncated").unwrap();
+        run(2, "a/item.ts", true);
+        run(0, "a/item.ts", true);
+    }
+
+    #[test]
+    fn reverse_switch_reuses_links_and_rechecks_edits() {
+        let ws = TempDirGuard::new("reverse-switch");
+        ws.write("a.ts", "export function first(){}");
+        ws.write("b.ts", "export function second(){}");
+        for compact in [false, true] {
+            ws.write(
+                "z.ts",
+                "import {first} from './a';\nfunction entry(){first()}",
+            );
+            if compact {
+                let padding =
+                    " ".repeat(crate::dep_graph::call_cache::FULL_TEXT_BUDGET as usize / 4);
+                for n in 0..4 {
+                    ws.write(&format!("padding{n}.ts"), &padding);
+                }
+            }
+            let engine = WorkspaceEngine::new_default();
+            let query = |start: &str, target: Option<&str>, expected, relinks| {
+                let start = canonicalize_best_effort(&ws.path().join(start));
+                let target = target.map(|path| canonicalize_best_effort(&ws.path().join(path)));
+                links::RELINKED.set(0);
+                let graph = Scan::prepare(
+                    &[ws.path().to_owned()],
+                    &TreeSitterAstAnalyzer,
+                    Some(&engine),
+                    ScanOptions {
+                        start_path: Some(&start),
+                        target_path: target.as_deref(),
+                        ..Default::default()
+                    },
+                    Instant::now() + Duration::from_secs(10),
+                    &|| false,
+                )
+                .unwrap()
+                .finish(None)
+                .unwrap();
+                assert!(!graph.partial);
+                assert_edge(&graph, "entry", expected, 1);
+                assert_eq!(
+                    links::RELINKED.get(),
+                    relinks,
+                    "{start:?}, compact={compact}"
+                );
+            };
+            query("z.ts", None, "a.ts", 1);
+            query("b.ts", Some("a.ts"), "a.ts", 0);
+            query("a.ts", None, "a.ts", 0);
+            ws.write(
+                "z.ts",
+                "import {second} from './b';\nfunction entry(){second()}",
+            );
+            engine.invalidate_paths(&[ws.path().join("z.ts")]);
+            query("b.ts", None, "b.ts", 1);
+            query("z.ts", None, "b.ts", 0);
+        }
+    }
+
+    #[test]
+    fn compact_trace_reuses_unchanged_files_but_rechecks_declarations() {
+        let ws = TempDirGuard::new("compact-relink");
+        let padding = format!(
+            "//{}",
+            " ".repeat(crate::dep_graph::call_cache::FULL_TEXT_BUDGET as usize / 4)
+        );
+        for n in 0..4 {
+            ws.write(&format!("padding{n}.ts"), &padding);
+        }
+        let engine = WorkspaceEngine::new_default();
+        ws.write(
+            "app.ts",
+            "import {run} from './api';\nfunction entry(){run()}",
+        );
+        ws.write("api.ts", "export {one as run} from './lib';");
+        ws.write("lib.ts", "export function one(){}\nexport function two(){}");
+        ws.write("other.ts", "function other(){one()}");
+        checked_scan(&ws, &engine, 2);
+        checked_scan(&ws, &engine, 0);
+        let edit = |path: &str, text: &str, expected| {
+            ws.write(path, text);
+            engine.invalidate_paths(&[ws.path().join(path)]);
+            checked_scan(&ws, &engine, expected)
+        };
+        let graph = edit("other.ts", "function other(){two()}", 1);
+        assert_edge(&graph, "other", "lib.ts", 2);
+        let graph = edit("api.ts", "export {two as run} from './lib';", 1);
+        assert_edge(&graph, "entry", "lib.ts", 2);
+        edit("other.ts", "function other(){}", 0);
+        edit("other.ts", "function other(){two()}", 1);
+        edit(
+            "lib.ts",
+            "export function one(){}\nexport function renamed(){}",
+            2,
+        );
+        checked_scan(&ws, &engine, 0);
+    }
+
+    #[test]
     fn large_reverse_index_checks_forwarding_modules_and_reuses_resolved_edges() {
         let ws = TempDirGuard::new("trace-large-reverse");
         let padding = format!(
@@ -1108,6 +1303,26 @@ mod tests {
         engine.invalidate_paths(&paths);
         check("two.ts", 10, true);
         check("two.ts", 0, true);
+        // Promoting a file already inside the budget preserves the cutoff.
+        let inside = canonicalize_best_effort(&ws.path().join("two.ts"));
+        links::RELINKED.set(0);
+        let switched = Scan::prepare(
+            &[ws.path().to_owned()],
+            &TreeSitterAstAnalyzer,
+            Some(&engine),
+            ScanOptions {
+                start_path: Some(&inside),
+                ..Default::default()
+            },
+            Instant::now() + Duration::from_secs(10),
+            &|| false,
+        )
+        .unwrap()
+        .finish(None)
+        .unwrap();
+        assert!(switched.partial);
+        assert_edge(&switched, "entry", "two.ts", 1);
+        assert_eq!(links::RELINKED.get(), 0);
         // Both requested endpoints must survive an otherwise identical cutoff.
         let start = canonicalize_best_effort(&paths[8]);
         let target = canonicalize_best_effort(&paths[9]);
@@ -1125,9 +1340,11 @@ mod tests {
             &|| false,
         )
         .unwrap();
-        assert!(selected.graph().partial);
+        let selected = selected.finish(None).unwrap();
+        assert!(selected.partial);
+        assert!(links::RELINKED.get() > 0);
         for path in [start, target] {
-            assert!(selected.graph().sources.iter().any(|s| s.path == path));
+            assert!(selected.sources.iter().any(|s| s.path == path));
         }
         ws.write("z9.ts", "function filler9(){f()}");
         engine.invalidate_paths(&paths[9..]);

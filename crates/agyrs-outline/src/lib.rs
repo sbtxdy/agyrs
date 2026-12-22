@@ -97,6 +97,11 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
         Some(concat!(env!("CARGO_PKG_VERSION"), "/outline-1/full"))
     }
 
+    fn call_graph_abi(&self) -> Option<&'static str> {
+        // Bump for grammar, call extraction or import changes between releases.
+        Some(concat!(env!("CARGO_PKG_VERSION"), "/calls-1/full"))
+    }
+
     fn extract_call_graph(&self, path: &Path, source: &str) -> Option<agyrs_core::CallGraphFile> {
         trace::extract(path, source)
     }

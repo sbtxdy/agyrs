@@ -47,6 +47,9 @@ pub struct Forward {
 
 pub struct Scan<'a> {
     graph: Graph,
+    // Some AstAnalyzer implementations omit call extraction entirely. A
+    // successful parse, even without named functions, rules that out.
+    pub(crate) no_call_data: bool,
     syntax: Vec<Arc<[CallFunction]>>,
     positions: Vec<usize>,
     inputs: Inputs<'a>,
@@ -580,26 +583,44 @@ impl<'a> Scan<'a> {
             }
         }
         inputs.files.sort_by(|a, b| a.path.cmp(&b.path));
+        // Only an unfiltered single-root graph has a stable mapping from
+        // declarations to caller slots. Warm scans use the resident caches.
+        if !inputs.files.is_empty()
+            && !inputs.partial
+            && !options.forward
+            && !options.exclude_tests
+            && let [context] = inputs.contexts.as_mut_slice()
+            && let Some(cache) = &mut context.cache
+            && cache.prefix.is_empty()
+            && let Some(abi) = analyzer.call_graph_abi()
+        {
+            cache.disk = super::disk::Session::open(&cache.repo, abi, deadline);
+        }
         // Admit explicit endpoints before the byte and call budgets are spent
         // on unrelated files. Only promote files already accepted by the walk.
+        let single_root = !options.forward && !inputs.partial && inputs.contexts.len() == 1;
+        let mut promotions = Vec::new();
         for path in [options.target_path, options.start_path]
             .into_iter()
             .flatten()
         {
-            if let Some(index) = inputs.files.iter().position(|file| file.path == path) {
+            if let Some(index) = inputs.files.iter().position(|file| file.path == path)
+                && index > 0
+            {
                 inputs.files[..=index].rotate_right(1);
+                if single_root {
+                    promotions.push(index);
+                }
             }
         }
-        let compact_root = !options.forward
-            && inputs.contexts.len() == 1
-            && !inputs.partial
-            && inputs.indexed_bytes > FULL_TEXT_BUDGET;
+        let compact_root = single_root && inputs.indexed_bytes > FULL_TEXT_BUDGET;
         let exact = compact_root.then(|| ExactKey {
             resolver: Arc::downgrade(&inputs.contexts[0].resolver),
             files: Vec::with_capacity(inputs.files.len()),
             exclude_tests: options.exclude_tests,
         });
         let mut scan = Self {
+            no_call_data: !inputs.partial && inputs.missing_grammars.is_empty(),
             graph: Graph {
                 partial: inputs.partial || !inputs.missing_grammars.is_empty(),
                 missing_grammars: std::mem::take(&mut inputs.missing_grammars),
@@ -623,6 +644,7 @@ impl<'a> Scan<'a> {
         let mut entries = 0;
         let mut partial_syntax = false;
         let mut exhausted = false;
+        let mut admitted = Vec::new();
         let started = Instant::now();
         let mut offset = 0;
         while offset < scan.inputs.files.len() {
@@ -636,14 +658,21 @@ impl<'a> Scan<'a> {
             let compact = |file: &Input| {
                 compact_root || options.forward && options.start_path != Some(&file.path)
             };
-            let read = |file: &Input| file.read(&inputs.contexts[file.root], compact(file));
+            let read = |file: &Input| {
+                let cx = &inputs.contexts[file.root];
+                let need_full = cx.cache.as_ref().is_some_and(|cache| cache.disk.is_some());
+                file.read(cx, compact(file) && !need_full)
+            };
             let mut loaded: Vec<_> = if files.len() >= 8 {
                 files.par_iter().map(read).collect()
             } else {
                 files.iter().map(read).collect()
             };
             for (index, item) in loaded.iter().enumerate() {
-                let Some(item) = item else { continue };
+                let Some(item) = item else {
+                    scan.no_call_data = false;
+                    continue;
+                };
                 if item.bytes() > MAX_BYTES - bytes {
                     loaded.truncate(index);
                     exhausted = true;
@@ -679,8 +708,12 @@ impl<'a> Scan<'a> {
                     scan.graph.partial = true;
                     continue;
                 };
+                scan.no_call_data = false;
                 let input = &scan.inputs.files[offset + i];
                 let cx = &mut scan.inputs.contexts[input.root];
+                if let Some(session) = cx.cache.as_mut().and_then(|cache| cache.disk.as_mut()) {
+                    session.record(&input.relative, Arc::clone(&bound.parsed));
+                }
                 cx.record_exports(input, &bound.bindings, &bound.revision);
                 partial_syntax |= bound.parsed.partial;
                 entries += (0..bound.parsed.functions.len())
@@ -690,25 +723,38 @@ impl<'a> Scan<'a> {
                     exhausted = true;
                     break;
                 }
-                let has_functions = !bound.parsed.functions.is_empty();
-                if input.family == FileLang::TypeScript
-                    && cx.resolver.has_scoped_ts_paths()
-                    && (bound.ts_source.is_some() || !bound.bindings.files.is_empty())
-                {
-                    cx.ts_modules.push(TsModule {
-                        input: offset + i,
-                        source: has_functions.then_some(scan.graph.sources.len()),
-                        bound: bound.clone(),
-                    });
-                }
-                if has_functions {
+                if promotions.is_empty() {
                     scan.push(offset + i, bound);
+                } else {
+                    admitted.push((offset + i, bound));
                 }
             }
             if exhausted {
                 break;
             }
             offset = end;
+        }
+        // Undo promotions wholly inside the admitted prefix before assigning
+        // function slots. If a promoted endpoint displaced a file at the cutoff,
+        // keep that distinct order in both the graph and its exact key.
+        let restore_order = !promotions.is_empty()
+            && !scan.graph.partial
+            && promotions.iter().all(|&index| index < admitted.len());
+        if restore_order {
+            for index in promotions.into_iter().rev() {
+                scan.inputs.files[..=index].rotate_left(1);
+                admitted[..=index].rotate_left(1);
+                if let Some(key) = &mut scan.exact {
+                    key.files[..=index].rotate_left(1);
+                }
+            }
+            scan.start_input = options
+                .start_path
+                .and_then(|path| scan.inputs.files.iter().position(|file| file.path == path));
+        }
+        for (slot, (input, bound)) in admitted.into_iter().enumerate() {
+            check()?;
+            scan.push(if restore_order { slot } else { input }, bound);
         }
         scan.graph.timings.parse_ms = started.elapsed().as_millis() as u64;
         // The same ordered prefix with identical versions and resolver produces
@@ -717,13 +763,29 @@ impl<'a> Scan<'a> {
         scan.cache_links = scan.inputs.contexts.len() == 1
             && !scan.graph.partial
             && (scan.exact.is_some() || !options.exclude_tests && !exhausted);
+        scan.no_call_data &= !exhausted;
         scan.graph.partial |= partial_syntax || exhausted;
         Ok(scan)
     }
 
     fn push(&mut self, index: usize, bound: BoundFile) {
         let input = &self.inputs.files[index];
-        let root = &self.inputs.contexts[input.root].root;
+        let cx = &mut self.inputs.contexts[input.root];
+        let has_functions = !bound.parsed.functions.is_empty();
+        if input.family == FileLang::TypeScript
+            && cx.resolver.has_scoped_ts_paths()
+            && (bound.ts_source.is_some() || !bound.bindings.files.is_empty())
+        {
+            cx.ts_modules.push(TsModule {
+                input: index,
+                source: has_functions.then_some(self.graph.sources.len()),
+                bound: bound.clone(),
+            });
+        }
+        if !has_functions {
+            return;
+        }
+        let root = &cx.root;
         let BoundFile {
             revision,
             bindings,
@@ -884,28 +946,15 @@ impl<'a> Scan<'a> {
                 .zip(self.exact.as_ref())
                 .is_some_and(|(cache, key)| self.graph.restore_exact(cache, key));
             if !restored {
-                // A changed input (including a reexport-only module) requires a
-                // full relink. Reload deferred files in bounded parallel batches.
                 let compact = self.exact.is_some();
-                for (sources, syntax) in self
-                    .graph
-                    .sources
-                    .chunks_mut(48)
-                    .zip(self.syntax.chunks_mut(48))
-                {
-                    check()?;
-                    if !sources.iter().any(|source| source.deferred) {
-                        continue;
-                    }
-                    sources
-                        .par_iter_mut()
-                        .zip(syntax.par_iter_mut())
-                        .try_for_each(|(source, calls)| {
-                            self.inputs.load_calls(source, calls, compact)
-                        })?;
-                }
-                self.graph
-                    .link(cache, self.exact, self.syntax, self.positions, check)?;
+                self.graph.link(
+                    cache,
+                    self.exact,
+                    self.syntax,
+                    self.positions,
+                    |source, calls| self.inputs.load_calls(source, calls, compact),
+                    check,
+                )?;
             }
             check()?;
         }

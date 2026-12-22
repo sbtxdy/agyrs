@@ -12,6 +12,7 @@ const MAX_BYTES: usize = 12 * 1024 * 1024;
 pub(crate) const FULL_TEXT_BUDGET: u64 = (MAX_BYTES / 2) as u64;
 
 pub(crate) struct ParsedFile {
+    pub digest: String,
     pub source_bytes: usize,
     pub functions: Arc<[CallFunction]>,
     pub utf16_columns: Box<[Option<usize>]>,
@@ -58,6 +59,7 @@ impl ParsedFile {
 
     fn weight(&self) -> usize {
         size_of::<Self>()
+            + self.digest.capacity()
             + function_bytes(&self.functions)
             + size_of_val(&*self.utf16_columns)
             + self.deferred_calls.as_deref().map_or(0, size_of_val)
@@ -96,6 +98,7 @@ impl BoundFile {
             bindings: Arc::clone(&self.bindings),
             ts_source: None,
             parsed: Arc::new(ParsedFile {
+                digest: parsed.digest.clone(),
                 source_bytes: parsed.source_bytes,
                 functions: parsed.functions.iter().map(declaration).collect(),
                 utf16_columns: parsed.utf16_columns.clone(),

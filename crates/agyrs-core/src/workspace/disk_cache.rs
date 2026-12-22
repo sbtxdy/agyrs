@@ -25,7 +25,7 @@ const SHA256_LEN: usize = 32;
 pub(super) const MAX_REPO_CACHE_BYTES: usize = 64 * 1024 * 1024;
 /// V2 has a single checksum, so even a filtered read must scan the entire snapshot.
 const MAX_SCOPED_CACHE_BYTES: u64 = 8 * 1024 * 1024;
-/// Maximum total size of V2 snapshots under `index-cache` (256 MiB).
+/// Maximum total size of catalog and trace snapshots under `index-cache` (256 MiB).
 const MAX_TOTAL_CACHE_BYTES: usize = 256 * 1024 * 1024;
 // Allow a previous-version worker to finish publishing during an upgrade.
 const LEGACY_CACHE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -126,6 +126,49 @@ impl CacheDir {
 }
 
 impl RepoHandle {
+    pub const MAX_TRACE_CACHE_BYTES: usize = 24 * 1024 * 1024;
+
+    /// Trace queries share the full catalog's private storage policy.
+    pub fn trace_cache_enabled(&self) -> bool {
+        self.disk_cache_dir(None, true).is_some()
+    }
+
+    fn trace_cache_path(&self) -> Option<PathBuf> {
+        let dir = self.disk_cache_dir(None, true)?;
+        Some(
+            dir.path
+                .join(format!("{}.trace1.bin", short_path_hash(&self.root))),
+        )
+    }
+
+    /// The analyzer validates parser compatibility and source identity.
+    pub fn load_trace_cache(&self) -> Option<Vec<u8>> {
+        let path = self.trace_cache_path()?;
+        let mut bytes =
+            read_bounded_cache(&path, (Self::MAX_TRACE_CACHE_BYTES + SHA256_LEN) as u64)?;
+        let len = bytes.len().checked_sub(SHA256_LEN)?;
+        if crate::rev::sha256_bytes(&bytes[..len]) != bytes[len..] {
+            return None;
+        }
+        bytes.truncate(len);
+        Some(bytes)
+    }
+
+    /// Publish atomically. Contention or unavailable storage skips this save.
+    pub fn save_trace_cache(&self, payload: &[u8]) -> bool {
+        if payload.len() > Self::MAX_TRACE_CACHE_BYTES {
+            return false;
+        }
+        let Some(path) = self.trace_cache_path() else {
+            return false;
+        };
+        let checksum = crate::rev::sha256_bytes(payload);
+        matches!(
+            publish_cache_file(&path, &[payload, &checksum], || true),
+            SaveOutcome::Published
+        )
+    }
+
     pub(super) fn disk_cache_dir(
         &self,
         explicit: Option<&Path>,
@@ -387,7 +430,11 @@ fn load_scoped_repo_cache_in<'a>(
 
 fn read_cache_bytes(cache_dir: &Path, workspace_root: &Path, max_bytes: u64) -> Option<Vec<u8>> {
     let path = cache_file_path(cache_dir, workspace_root);
-    let meta = fs::symlink_metadata(&path).ok()?;
+    read_bounded_cache(&path, max_bytes)
+}
+
+fn read_bounded_cache(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
     if !meta.is_file() || meta.file_type().is_symlink() || meta.len() > max_bytes {
         return None;
     }
@@ -422,7 +469,7 @@ fn cache_kind(name: &str) -> Option<CacheKind> {
     {
         return match version {
             "v1.bin" => Some(CacheKind::Legacy),
-            "v2.bin" => Some(CacheKind::Current),
+            "v2.bin" | "trace1.bin" => Some(CacheKind::Current),
             _ => None,
         };
     }
@@ -724,6 +771,20 @@ fn save_repo_cache_with_gen(
     if !is_latest_save_generation(workspace_root, save_gen) {
         return SaveOutcome::Uncacheable;
     }
+    let final_path = cache_file_path(cache_dir, workspace_root);
+    publish_cache_file(&final_path, &[&encoded], || {
+        is_latest_save_generation(workspace_root, save_gen)
+    })
+}
+
+fn publish_cache_file(
+    final_path: &Path,
+    parts: &[&[u8]],
+    current: impl FnOnce() -> bool,
+) -> SaveOutcome {
+    let Some(cache_dir) = final_path.parent() else {
+        return SaveOutcome::Retry;
+    };
     if fs::create_dir_all(cache_dir).is_err() {
         return SaveOutcome::Retry;
     }
@@ -734,7 +795,6 @@ fn save_repo_cache_with_gen(
         return SaveOutcome::Retry;
     }
 
-    let final_path = cache_file_path(cache_dir, workspace_root);
     let salt = RandomState::new().hash_one((std::process::id(), SystemTime::now()));
     let tmp_path = cache_dir.join(format!(".tmp-{}-{salt:016x}.bin", std::process::id()));
     let staged = OpenOptions::new()
@@ -746,19 +806,21 @@ fn save_repo_cache_with_gen(
         return SaveOutcome::Retry;
     };
     let write_res = (|| -> std::io::Result<(LegacyCacheStats, Vec<LegacyCacheCandidate>)> {
-        staged.write_all(&encoded)?;
+        for part in parts {
+            staged.write_all(part)?;
+        }
         staged.flush()?;
         // Keep the staged name pinned against stale-temp cleanup until we own
         // the directory. Contention leaves the newest snapshot dirty for retry.
         let cache = try_lock_cache_dir(cache_dir)?;
         drop(staged);
-        if !is_latest_save_generation(workspace_root, save_gen) {
+        if !current() {
             return Err(std::io::Error::other("superseded disk cache generation"));
         }
-        agyrs_win32::win32::replace_file_posix(&tmp_path, &final_path)?;
+        agyrs_win32::win32::replace_file_posix(&tmp_path, final_path)?;
         Ok(enforce_total_cache_cap_locked(
             &cache,
-            &final_path,
+            final_path,
             SystemTime::now(),
             MAX_TOTAL_CACHE_BYTES as u64,
         ))

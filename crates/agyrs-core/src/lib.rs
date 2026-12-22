@@ -266,7 +266,7 @@ pub struct CallGraphFile {
     pub partial: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CallFunction {
     pub name: String,
     pub owner: Option<String>,
@@ -281,20 +281,27 @@ pub struct CallFunction {
     pub calls: Vec<CallSite>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CallSite {
+    #[serde(rename = "n")]
     pub name: String,
+    #[serde(rename = "q", skip_serializing_if = "Option::is_none")]
     pub qualifier: Option<String>,
     /// A simple member receiver, distinct from a module path or a computed object.
+    #[serde(rename = "r", skip_serializing_if = "Option::is_none")]
     pub receiver: Option<String>,
     /// The call occurs inside an unnamed closure of the named caller.
+    #[serde(rename = "v")]
     pub via_closure: bool,
+    #[serde(rename = "l")]
     pub line: usize,
+    #[serde(rename = "c")]
     pub byte_column0: usize,
+    #[serde(rename = "d")]
     pub dispatch: CallDispatch,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CallDispatch {
     Direct,
     Constructor,
@@ -324,6 +331,11 @@ pub enum SymbolRangeKind {
 /// can consume Tree-sitter symbols, syntax checks, noise spans, and imports without depending
 /// directly on `agyrs-outline` or its C grammars.
 pub trait AstAnalyzer: Send + Sync {
+    /// Opt in only when call sites and imports are deterministic for a path and source.
+    fn call_graph_abi(&self) -> Option<&'static str> {
+        None
+    }
+
     /// Persistent symbol compatibility. Providers opt in only for stable, deterministic grammars.
     fn snapshot_abi(&self) -> Option<&'static str> {
         None

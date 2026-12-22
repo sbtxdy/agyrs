@@ -31,7 +31,7 @@ use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Instant;
 
 pub(crate) const MAX_CALLER_FILE_BYTES: u64 = 1024 * 1024;
-pub(crate) const MAX_CALLER_SCAN_FILES: usize = 10_000;
+pub(crate) use crate::workspace_io::MAX_CALLER_SCAN_FILES;
 pub(crate) const MAX_CALLER_SCAN_SYMBOLS: usize = 24;
 pub(super) const MAX_SNIPPET_CHARS: usize = 120;
 

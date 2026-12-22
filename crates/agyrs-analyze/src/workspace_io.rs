@@ -27,6 +27,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+pub(crate) const MAX_CALLER_SCAN_FILES: usize = 10_000;
 const MAX_WALK_DEPTH: usize = 32;
 
 #[derive(Debug, Clone)]

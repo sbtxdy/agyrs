@@ -18,7 +18,7 @@ To try static analysis only, run `$env:AGYRS_LSP_DISABLE = "1"` in a new PowerSh
 | Variable / 变量 | Effect and default | 用途与默认值 |
 | --- | --- | --- |
 | `AGYRS_LSP_DISABLE` | `1` disables on-demand language servers and the Broker. Static reads remain available. Semantic edits need LSP. | 默认按需启动。设为 `1` 后仍可静态查询，无法做依赖语言服务的编辑，也会关闭 Broker。 |
-| `AGYRS_INDEX_DISK_CACHE` | Private full indexes use disk by default. `0` disables disk indexes. | 默认缓存完整索引。设为 `0` 关闭磁盘索引。 |
+| `AGYRS_INDEX_DISK_CACHE` | Private full indexes and single-root call graph snapshots use disk by default. `0` disables both. | 默认在私有目录缓存完整索引和单工作区调用图快照。设为 `0` 同时关闭两者。 |
 | `AGYRS_MAX_INLINE_BYTES` | UTF-8 limit, 1,024–65,536 bytes. Codex 16,384, Antigravity 10,200, generic 9,800. An explicit value overrides read expansion. | 内联字节上限，取值 1,024–65,536。三种宿主的默认值见左列。显式指定后不再自动扩大读取上限。 |
 | `AGYRS_OUTPUT_DEDUP` | In Codex adaptive mode, successful code results with metadata put the text in `structuredContent.text`. `0` also sends text in `content` when both fit. | Codex 自适应模式默认将带元数据的成功正文放在 `structuredContent.text`。`0` 允许预算充足时另附普通正文。 |
 | `AGYRS_READ_EXPAND` | Codex adaptive `read_slices` targets 24 KiB and can fit a complete result up to 32 KiB. `0` disables expansion. | Codex 自适应读取软上限为 24 KiB，完整结果可扩到 32 KiB。`0` 关闭扩展。 |

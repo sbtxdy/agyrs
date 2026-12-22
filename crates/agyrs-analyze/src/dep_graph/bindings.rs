@@ -4,7 +4,7 @@ use super::resolve::{ImportResolver, ResolvedImport};
 use agyrs_core::{CallFunction, ImportedModule};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Bindings {
     pub files: HashSet<String>,
     pub lines: HashSet<usize>,
