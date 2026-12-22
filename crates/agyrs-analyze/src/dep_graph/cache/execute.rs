@@ -3,31 +3,17 @@
 #[cfg(test)]
 use super::snapshot_tests;
 use super::{
-    AstAnalyzer, BTreeMap, BTreeSet, BuiltDependencyGraph, CachedGraphQuery, CachedGraphResult,
-    CachedRepoDepGraph, DepDirection, DepGraphOpts, ExtractTask, FileChangeStamp,
-    FocusResolveOutcome, GenerationSnapshot, HashMap, HashSet, ImportResolver, ImportedModule,
-    Instant, MAX_SCAN_FILES, MAX_SOURCE_FILE_BYTES, Path, PathBuf, RepoHandle, Report,
-    ResolvedFileEdges, WorkspaceEngine, extract_dirty_tasks, is_dep_graph_manifest_rel,
+    AstAnalyzer, BTreeMap, BTreeSet, BuiltDependencyGraph, CachedDepsContext, CachedGraphQuery,
+    CachedGraphResult, CachedRepoDepGraph, DepDirection, DepGraphOpts, ExtractTask,
+    FileChangeStamp, FocusResolveOutcome, GenerationSnapshot, HashMap, HashSet, ImportResolver,
+    ImportedModule, Instant, MAX_SCAN_FILES, MAX_SOURCE_FILE_BYTES, Path, PathBuf, RepoHandle,
+    Report, ResolvedFileEdges, WorkspaceEngine, extract_dirty_tasks, is_dep_graph_manifest_rel,
     is_dep_graph_source_path, is_posix_path_in_dir, is_test_path, partition_test_importers,
     probe_live_states, render_dep_graph, resolve_focus_paths, resolve_imports_to_edges,
     resolver_inputs_stale, snapshot_manifest_fingerprints, walk_repo_files,
 };
 use crate::dep_graph::{MAX_FOCUS_FILES, ReverseDependents, empty_focus_report, graph};
 
-struct CachedDepsContext<'a> {
-    opts: &'a DepGraphOpts,
-    ast_analyzer: &'a dyn AstAnalyzer,
-    engine: &'a WorkspaceEngine,
-    repo: &'a RepoHandle,
-    cache_ext: &'a Arc<CachedRepoDepGraph>,
-    snap: GenerationSnapshot,
-    focus_files: Vec<String>,
-    focus_set: HashSet<String>,
-    focus_truncated: bool,
-    verify_live_disk: bool,
-    watcher_active: bool,
-    render_key: String,
-}
 use rayon::prelude::*;
 use std::sync::Arc;
 // The test inventory already synchronized its exact root. A second sync on
@@ -113,7 +99,7 @@ pub(crate) fn execute_on_synced_repo(
     let verify_live_disk = watcher_active || FileChangeStamp::has_probe();
     drop(state);
 
-    let (focus_set, render_key) = if matches!(query, CachedGraphQuery::Render) {
+    let (focus_set, render_key) = if matches!(query, CachedGraphQuery::Render { .. }) {
         let key = format!(
             "{:?}|{}|{}|{}|{}|{:?}|{:?}|{}|{:?}",
             opts.direction,
@@ -170,7 +156,7 @@ pub(crate) fn execute_on_synced_repo(
         // `rendered_cache` is fresh. Otherwise verify live disk states in Step 3 first.
         if !verify_live_disk
             && !extra_configs_stale
-            && matches!(query, CachedGraphQuery::Render)
+            && matches!(query, CachedGraphQuery::Render { .. })
             && cache.rendered_generation == snap.content
             && cache.catalog_generation == snap.catalog
             && cache.manifest_generation == snap.manifest
@@ -195,7 +181,9 @@ pub(crate) fn execute_on_synced_repo(
             break (cache, extra_configs_stale);
         }
         let manifest_changed = extra_configs_stale
-            || cache.resolver.is_none()
+            || prev_resolver
+                .as_ref()
+                .is_none_or(|prev| prev.has_workspace_patterns())
             || cache.manifest_generation != snap.manifest;
         drop(cache);
 
@@ -224,8 +212,8 @@ pub(crate) fn execute_on_synced_repo(
             } else {
                 let fps = snapshot_manifest_fingerprints(repo.root(), &manifest_paths);
                 let resolver = ImportResolver::build(&opts.root, known_files);
-                if resolver.manifest_io_error {
-                    // Retry on the disk path without publishing incomplete edges.
+                if !resolver.cacheable {
+                    // Retry on the disk path without publishing unverified edges.
                     return None;
                 }
                 (Arc::new(resolver), Some(fps))
@@ -330,7 +318,14 @@ pub(crate) fn execute_on_synced_repo(
         guard.invalidate_graph();
         break (guard, extra_configs_stale);
     };
-    if opts.direction == DepDirection::Deps {
+    if opts.direction == DepDirection::Deps
+        && matches!(
+            query,
+            CachedGraphQuery::Render {
+                expand_projects: false
+            }
+        )
+    {
         drop(cache);
         return execute_cached_deps(CachedDepsContext {
             opts,
@@ -359,6 +354,7 @@ pub(crate) fn execute_on_synced_repo(
     let resolver = Arc::clone(cache.resolver.as_ref()?);
 
     let mut direct_tests = !cache.full_graph_built
+        && !resolver.has_scoped_ts_paths()
         && verify_live_disk
         && matches!(query, CachedGraphQuery::Reverse { direct_tests: true });
     let need_full_sync = !cache.full_graph_built
@@ -504,7 +500,7 @@ pub(crate) fn execute_on_synced_repo(
             }
         };
 
-        let mut ready = if let Some(guard) = maybe_ready_guard {
+        let ready = if let Some(guard) = maybe_ready_guard {
             guard
         } else {
             let (effective_resolver, reresolved_importers) = if !deleted_rels.is_empty()
@@ -646,7 +642,7 @@ pub(crate) fn execute_on_synced_repo(
             let graph = Arc::clone(&ready.graph);
             drop(ready);
             reverse_result.distances =
-                graph::reverse_distances(&focus_files, &graph.reverse_edges, 1);
+                graph::reverse_distances(&focus_files, &graph.reverse_edges, &graph.projects, 1);
             // Only a file with a local import can be a transitive dependent.
             reverse_result.other_sources = graph
                 .forward_edges
@@ -658,29 +654,13 @@ pub(crate) fn execute_on_synced_repo(
             return Some(CachedGraphResult::Reverse(reverse_result));
         }
 
-        // Publish the sorted file list and coverage together. While the lock is
-        // released, replacements bump the epoch and new cold fills grow the map.
-        if ready.file_list_dirty {
-            let before_sort = ready.version(snap);
-            let mut files: Vec<_> = ready.files.keys().cloned().collect();
-            drop(ready);
-            files.sort_unstable();
-            ready = cache_ext.inner.lock();
-            if ready.is_stale(before_sort) || ready.files.len() != before_sort.file_count {
-                return None;
-            }
-            if ready.file_list_dirty {
-                Arc::make_mut(&mut ready.graph).all_files = files;
-                ready.file_list_dirty = false;
-            }
-        }
-        ready.finish_full_sync(
-            snap.content,
+        cache_ext.publish_snapshot(
+            ready,
+            snap,
             supported_count.saturating_sub(missing_on_disk),
             supported_truncated || incomplete_sync,
             !incomplete_sync,
-        );
-        ready
+        )?
     } else {
         cache
     };
@@ -689,7 +669,7 @@ pub(crate) fn execute_on_synced_repo(
         && !disk_drift_detected
         && !extra_configs_stale
         && !incomplete_sync
-        && matches!(query, CachedGraphQuery::Render)
+        && matches!(query, CachedGraphQuery::Render { .. })
         && cache.rendered_generation == snap.content
         && cache.catalog_generation == snap.catalog
         && cache.manifest_generation == snap.manifest
@@ -712,13 +692,17 @@ pub(crate) fn execute_on_synced_repo(
     match query {
         CachedGraphQuery::Reverse { .. } => {
             drop(render_edges);
-            reverse_result.distances =
-                graph::reverse_distances(&focus_files, &graph.reverse_edges, opts.depth);
+            reverse_result.distances = graph::reverse_distances(
+                &focus_files,
+                &graph.reverse_edges,
+                &graph.projects,
+                opts.depth,
+            );
             reverse_result.scan_truncated = graph.scan_truncated || focus_truncated;
             Some(CachedGraphResult::Reverse(reverse_result))
         }
         CachedGraphQuery::FullSnapshot => Some(CachedGraphResult::FullSnapshot(graph)),
-        CachedGraphQuery::Render => {
+        CachedGraphQuery::Render { .. } => {
             let output = render_dep_graph(
                 opts,
                 &focus_files,
@@ -900,7 +884,12 @@ fn execute_cached_deps(ctx: CachedDepsContext<'_>) -> Option<CachedGraphResult> 
                 .into_iter()
                 .filter_map(|rel| {
                     let entry = cache.files.get(&rel)?;
-                    Some((rel, entry.fingerprint.len, Arc::clone(&entry.edges)))
+                    Some((
+                        rel,
+                        entry.fingerprint.len,
+                        Arc::clone(&entry.edges),
+                        Arc::clone(&entry.imports),
+                    ))
                 })
                 .collect()
         };
@@ -908,7 +897,18 @@ fn execute_cached_deps(ctx: CachedDepsContext<'_>) -> Option<CachedGraphResult> 
         // Walk only the captured frontier. Do not hold the cache while filtering
         // tests, following dependencies, or constructing the query's subgraph.
         let mut next_frontier = Vec::new();
-        for (rel, len, edges) in batch {
+        for (rel, len, edges, imports) in batch {
+            if resolver.needs_ts_project(&rel, &imports) {
+                return execute_on_synced_repo(
+                    opts,
+                    ast_analyzer,
+                    engine,
+                    repo,
+                    CachedGraphQuery::Render {
+                        expand_projects: true,
+                    },
+                );
+            }
             scan_truncated |= len > MAX_SOURCE_FILE_BYTES;
             for dst in &edges.locals {
                 if !parsed.contains(dst) && (!opts.exclude_tests || !is_test_path(Path::new(dst))) {
@@ -986,6 +986,7 @@ fn execute_cached_deps(ctx: CachedDepsContext<'_>) -> Option<CachedGraphResult> 
 
     scan_truncated |= had_transient_read_error;
     let built = BuiltDependencyGraph {
+        projects: Default::default(),
         forward_edges: sub_forward,
         cycle_forward_edges: sub_cycle_forward,
         reverse_edges: empty_reverse,

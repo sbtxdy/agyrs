@@ -81,6 +81,9 @@ pub(crate) struct BoundFile {
     pub revision: String,
     pub parsed: Arc<ParsedFile>,
     pub bindings: Arc<Bindings>,
+    /// Shared or unassigned JS/TS files with potential aliases need their import
+    /// clauses again once the trace's entry project is known.
+    pub ts_source: Option<Arc<str>>,
 }
 
 impl BoundFile {
@@ -91,6 +94,7 @@ impl BoundFile {
             // A previously direct import can acquire a forwarding chain even
             // in a leaf without calls. Re-expand from the same unmodified input.
             bindings: Arc::clone(&self.bindings),
+            ts_source: None,
             parsed: Arc::new(ParsedFile {
                 source_bytes: parsed.source_bytes,
                 functions: parsed.functions.iter().map(declaration).collect(),
@@ -179,6 +183,7 @@ impl CallCache {
     ) {
         let weight = file.parsed.weight()
             + file.bindings.link_weight()
+            + file.ts_source.as_ref().map_or(0, |source| source.len())
             + size_of::<Entry>()
             + path.len()
             + file.revision.len();
@@ -187,8 +192,13 @@ impl CallCache {
         }
         // Weak<str> keeps the allocation alive even after the catalog drops its
         // last strong reference. Charge it to this LRU or cache only the syntax.
-        let indexed = indexed.filter(|text| weight + text.len() <= MAX_BYTES / 4);
-        let weight = weight + indexed.map_or(0, |text| text.len());
+        // The TS source, when retained, already accounts for the same allocation.
+        let indexed =
+            indexed.filter(|text| file.ts_source.is_some() || weight + text.len() <= MAX_BYTES / 4);
+        let weight = weight
+            + indexed
+                .filter(|_| file.ts_source.is_none())
+                .map_or(0, |text| text.len());
         if let Some(old) = self.entries.remove(path) {
             self.bytes -= old.weight;
         }

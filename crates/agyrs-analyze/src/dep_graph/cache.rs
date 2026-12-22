@@ -40,7 +40,7 @@ mod snapshot_tests;
 /// consumers independent from the user-facing wire format.
 #[derive(Clone, Copy)]
 pub(super) enum CachedGraphQuery {
-    Render,
+    Render { expand_projects: bool },
     Reverse { direct_tests: bool },
     FullSnapshot,
 }
@@ -60,7 +60,14 @@ pub(super) fn try_execute_dep_graph_cached(
     ast_analyzer: &dyn AstAnalyzer,
     engine: &WorkspaceEngine,
 ) -> Option<ToolOutput> {
-    match execute_cached(opts, ast_analyzer, engine, CachedGraphQuery::Render)? {
+    match execute_cached(
+        opts,
+        ast_analyzer,
+        engine,
+        CachedGraphQuery::Render {
+            expand_projects: false,
+        },
+    )? {
         CachedGraphResult::Render(report) => Some(report.into_output()),
         CachedGraphResult::Reverse(_) | CachedGraphResult::FullSnapshot(_) => None,
     }
@@ -78,6 +85,21 @@ pub(super) fn execute_cached(
     }
     repo.sync_if_needed(false);
     execute_on_synced_repo(opts, ast_analyzer, engine, &repo, query)
+}
+
+struct CachedDepsContext<'a> {
+    opts: &'a DepGraphOpts,
+    ast_analyzer: &'a dyn AstAnalyzer,
+    engine: &'a WorkspaceEngine,
+    repo: &'a RepoHandle,
+    cache_ext: &'a Arc<CachedRepoDepGraph>,
+    snap: GenerationSnapshot,
+    focus_files: Vec<String>,
+    focus_set: HashSet<String>,
+    focus_truncated: bool,
+    verify_live_disk: bool,
+    watcher_active: bool,
+    render_key: String,
 }
 
 mod execute;

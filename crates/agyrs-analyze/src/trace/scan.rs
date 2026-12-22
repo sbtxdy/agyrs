@@ -7,6 +7,7 @@ use super::{
 };
 use crate::dep_graph::call_cache::{BoundFile, FULL_TEXT_BUDGET, Version, declaration};
 use crate::dep_graph::resolve::ImportResolver;
+use crate::dep_graph::resolve::js_ts::TsProject;
 use agyrs_core::AstAnalyzer;
 use agyrs_core::ignore_rules::build_repo_walk_builder;
 use agyrs_core::lang::{FileLang, is_test_path};
@@ -49,6 +50,7 @@ pub struct Scan<'a> {
     syntax: Vec<Arc<[CallFunction]>>,
     positions: Vec<usize>,
     inputs: Inputs<'a>,
+    start_input: Option<usize>,
     cache_links: bool,
     exact: Option<ExactKey>,
     deadline: Instant,
@@ -60,6 +62,131 @@ struct Context {
     cache: Option<TraceCache>,
     resolver: Arc<ImportResolver>,
     exports: HashMap<String, Exporter>,
+    ts_modules: Vec<TsModule>,
+}
+
+struct TsModule {
+    input: usize,
+    source: Option<usize>,
+    bound: BoundFile,
+}
+
+impl TsModule {
+    fn bindings(
+        &self,
+        path: &str,
+        resolver: &ImportResolver,
+        project: &TsProject,
+    ) -> Arc<Bindings> {
+        let Some(source) = &self.bound.ts_source else {
+            return Arc::clone(&self.bound.bindings);
+        };
+        let parsed = &self.bound.parsed;
+        let mut bindings = Bindings::collect_in_project(
+            path,
+            &source.lines().collect::<Vec<_>>(),
+            &parsed.imports,
+            Some(resolver),
+            Some(project),
+        );
+        bindings.bind_namespace_members(&parsed.functions);
+        Arc::new(bindings)
+    }
+}
+
+impl Context {
+    fn record_exports(&mut self, input: &Input, bindings: &Arc<Bindings>, revision: &str) {
+        if !bindings.exports.is_empty() {
+            self.exports.insert(
+                input.relative.clone(),
+                Exporter {
+                    bindings: Arc::clone(bindings),
+                    path: input.path.clone(),
+                    revision: revision.to_owned(),
+                },
+            );
+        }
+    }
+
+    fn bind_ts_projects(
+        &mut self,
+        files: &[Input],
+        sources: &mut [Source],
+        start: Option<&str>,
+        check: &impl Fn() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let modules = std::mem::take(&mut self.ts_modules);
+        if !modules
+            .iter()
+            .any(|module| module.bound.ts_source.is_some())
+        {
+            return Ok(());
+        }
+        let mut queue = VecDeque::new();
+        let mut pending = HashMap::new();
+        let selected = start.and_then(|path| self.resolver.ts_project(path));
+        let preferred = selected.map(|project| project.order);
+        for (index, module) in modules.iter().enumerate() {
+            check()?;
+            let path = files[module.input].relative.as_str();
+            if let Some((default, owners)) = self.resolver.ts_projects(path) {
+                // The entry point only breaks ties between equally specific roots.
+                let project = selected
+                    .filter(|project| project.mask() & owners != 0)
+                    .unwrap_or(default);
+                queue.push_back((index, project));
+            } else {
+                pending.insert(path, index);
+            }
+        }
+        // Finish one project before the next, starting with the selected entry.
+        // A single previous owner per module then also breaks cycles.
+        queue
+            .make_contiguous()
+            .sort_unstable_by_key(|(_, project)| (Some(project.order) != preferred, project.order));
+        let mut visited = vec![None; modules.len()];
+        let mut resolved = HashMap::new();
+        while let Some((index, project)) = queue.pop_front() {
+            check()?;
+            if let Some(previous) = visited[index]
+                && (previous == project.order || Some(previous) == preferred)
+            {
+                continue;
+            }
+            visited[index] = Some(project.order);
+            let module = &modules[index];
+            let bindings = module.bindings(&files[module.input].relative, &self.resolver, project);
+            for path in &bindings.files {
+                if let Some(&next) = pending.get(path.as_str())
+                    && project.accepts_dependency(path)
+                {
+                    queue.push_front((next, project));
+                }
+            }
+            if module.bound.ts_source.is_some() {
+                // Without a selected owner, conflicting paths must remain ambiguous.
+                let current = resolved
+                    .entry(index)
+                    .or_insert_with(|| Arc::clone(&bindings));
+                if *current != bindings {
+                    *current = Arc::clone(&module.bound.bindings);
+                }
+            }
+        }
+        for (index, bindings) in resolved {
+            let module = &modules[index];
+            let input = &files[module.input];
+            if bindings.exports.is_empty() {
+                self.exports.remove(&input.relative);
+            } else {
+                self.record_exports(input, &bindings, &module.bound.revision);
+            }
+            if let Some(source) = module.source {
+                sources[source].bindings = bindings;
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Exporter {
@@ -328,11 +455,16 @@ impl Input {
         bindings.bind_namespace_members(&parsed.functions);
         let file = BoundFile {
             revision,
+            ts_source: cx
+                .resolver
+                .needs_ts_project(&self.relative, &parsed.imports)
+                .then(|| Arc::clone(&source)),
             parsed,
             bindings: Arc::new(bindings),
         };
         if let Some(cache) = cache {
             let compact = declarations_only
+                && file.ts_source.is_none()
                 && version.is_some_and(|(_, stamp, _)| stamp != FileChangeStamp::default());
             // This request retains its parse. Forward traces visit a subset of
             // these calls, and large reverse traces can replay linked edges.
@@ -440,6 +572,7 @@ impl<'a> Scan<'a> {
                 cache,
                 resolver,
                 exports: HashMap::new(),
+                ts_modules: Vec::new(),
             });
             timings.resolve_ms += start.elapsed().as_millis() as u64;
             if inputs.files.len() == MAX_FILES && inputs.partial {
@@ -475,6 +608,11 @@ impl<'a> Scan<'a> {
             },
             syntax: Vec::new(),
             positions: Vec::new(),
+            start_input: inputs
+                .files
+                .first()
+                .is_some_and(|file| options.start_path == Some(&file.path))
+                .then_some(0),
             inputs,
             cache_links: false,
             exact,
@@ -542,20 +680,9 @@ impl<'a> Scan<'a> {
                     continue;
                 };
                 let input = &scan.inputs.files[offset + i];
-                if !bound.bindings.exports.is_empty() {
-                    scan.inputs.contexts[input.root].exports.insert(
-                        input.relative.clone(),
-                        Exporter {
-                            bindings: Arc::clone(&bound.bindings),
-                            path: input.path.clone(),
-                            revision: bound.revision.clone(),
-                        },
-                    );
-                }
+                let cx = &mut scan.inputs.contexts[input.root];
+                cx.record_exports(input, &bound.bindings, &bound.revision);
                 partial_syntax |= bound.parsed.partial;
-                if bound.parsed.functions.is_empty() {
-                    continue;
-                }
                 entries += (0..bound.parsed.functions.len())
                     .map(|i| 1 + bound.parsed.call_count(i))
                     .sum::<usize>();
@@ -563,7 +690,20 @@ impl<'a> Scan<'a> {
                     exhausted = true;
                     break;
                 }
-                scan.push(offset + i, bound);
+                let has_functions = !bound.parsed.functions.is_empty();
+                if input.family == FileLang::TypeScript
+                    && cx.resolver.has_scoped_ts_paths()
+                    && (bound.ts_source.is_some() || !bound.bindings.files.is_empty())
+                {
+                    cx.ts_modules.push(TsModule {
+                        input: offset + i,
+                        source: has_functions.then_some(scan.graph.sources.len()),
+                        bound: bound.clone(),
+                    });
+                }
+                if has_functions {
+                    scan.push(offset + i, bound);
+                }
             }
             if exhausted {
                 break;
@@ -571,13 +711,6 @@ impl<'a> Scan<'a> {
             offset = end;
         }
         scan.graph.timings.parse_ms = started.elapsed().as_millis() as u64;
-        let started = Instant::now();
-        for source in &mut scan.graph.sources {
-            check()?;
-            let root = scan.inputs.files[source.input].root;
-            scan.graph.partial |= !source.expand_bindings(&scan.inputs.contexts[root]);
-        }
-        scan.graph.timings.resolve_ms += started.elapsed().as_millis() as u64;
         // The same ordered prefix with identical versions and resolver produces
         // the same bounded graph. Only the exact key may reuse it. Recompute the
         // cutoff and report the gap on every request, including cache hits.
@@ -595,6 +728,7 @@ impl<'a> Scan<'a> {
             revision,
             bindings,
             parsed,
+            ..
         } = bound;
         let file = self.graph.sources.len();
         self.graph.sources.push(Source {
@@ -679,7 +813,63 @@ impl<'a> Scan<'a> {
         check_budget(self.deadline, self.cancelled)
     }
 
-    pub fn finish(mut self, forward: Option<Forward>) -> Result<Graph, String> {
+    pub fn finish(self, forward: Option<Forward>) -> Result<Graph, String> {
+        self.finish_with_start(forward, None)
+    }
+
+    /// Finish the trace using the resolved selector as the TypeScript project
+    /// context when a caller did not provide an explicit source path.
+    pub fn finish_with_start(
+        mut self,
+        forward: Option<Forward>,
+        selected_start: Option<usize>,
+    ) -> Result<Graph, String> {
+        let started = Instant::now();
+        let check = || check_budget(self.deadline, self.cancelled);
+        let start_input = forward
+            .as_ref()
+            .and_then(|query| self.graph.functions.get(query.start))
+            .map(|function| self.graph.sources[function.file].input)
+            .or_else(|| {
+                selected_start
+                    .and_then(|index| self.graph.functions.get(index))
+                    .map(|function| self.graph.sources[function.file].input)
+            })
+            .or(self.start_input)
+            .map(|index| &self.inputs.files[index])
+            .filter(|input| input.family == FileLang::TypeScript);
+        // Exact snapshots do not include the selected TS project. A selected
+        // entry can therefore not share an exact graph with another entry.
+        if self.exact.is_some()
+            && start_input.is_some()
+            && self.inputs.contexts.iter().any(|context| {
+                context
+                    .ts_modules
+                    .iter()
+                    .any(|module| module.bound.ts_source.is_some())
+            })
+        {
+            self.cache_links = false;
+        }
+        for (root, cx) in self.inputs.contexts.iter_mut().enumerate() {
+            cx.bind_ts_projects(
+                &self.inputs.files,
+                &mut self.graph.sources,
+                start_input
+                    .filter(|input| input.root == root)
+                    .map(|input| input.relative.as_str()),
+                &check,
+            )?;
+        }
+        for source in &mut self.graph.sources {
+            check()?;
+            let root = self.inputs.files[source.input].root;
+            if !source.expand_bindings(&self.inputs.contexts[root]) {
+                self.graph.partial = true;
+                self.cache_links = false;
+            }
+        }
+        self.graph.timings.resolve_ms += started.elapsed().as_millis() as u64;
         let start = Instant::now();
         if let Some(query) = forward {
             self.link_forward(query)?;

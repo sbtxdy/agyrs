@@ -210,6 +210,78 @@ pub fn run() -> i32 {
 }
 
 #[test]
+fn resolves_tsconfig_hidden_directories_windows_outdir_and_hash_aliases() {
+    let dir = TempDirGuard::new("resolve-tsconfig-hidden-outdir-hash-alias");
+    dir.write(
+        "tsconfig.json",
+        r##"{
+  "compilerOptions": {
+    "outDir": "Out",
+    "paths": { "#lib/*": ["./src/lib/*"] }
+  },
+  "include": ["**/*.ts"]
+}"##,
+    );
+    let known: HashSet<String> = [
+        "src/main.ts",
+        "src/lib/util.ts",
+        ".storybook/config.ts",
+        "out/generated.ts",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let resolver = ImportResolver::build(dir.path(), known);
+    let import = |specifier: &str| ImportedModule {
+        alias: None,
+        specifier: specifier.to_string(),
+        kind: "import".to_string(),
+        line: 1,
+        end_line: 1,
+        is_reexport: false,
+    };
+
+    assert_eq!(
+        resolver.resolve("src/main.ts", &import("#lib/util")),
+        ResolvedImport::Local(vec!["src/lib/util.ts".to_string()])
+    );
+    assert!(
+        resolver.ts_project(".storybook/config.ts").is_none(),
+        "wildcard includes must not walk a hidden directory"
+    );
+    if cfg!(windows) {
+        assert!(
+            resolver.ts_project("out/generated.ts").is_none(),
+            "the default outDir exclusion must follow Windows path casing"
+        );
+    }
+
+    let default_dir = TempDirGuard::new("resolve-tsconfig-hidden-default");
+    default_dir.write("tsconfig.json", "{}");
+    let default_resolver = ImportResolver::build(
+        default_dir.path(),
+        [".storybook/config.ts".to_string()].into_iter().collect(),
+    );
+    assert!(
+        default_resolver
+            .ts_project(".storybook/config.ts")
+            .is_none()
+    );
+
+    let explicit_dir = TempDirGuard::new("resolve-tsconfig-hidden-explicit");
+    explicit_dir.write("tsconfig.json", r#"{ "include": [".storybook/**/*.ts"] }"#);
+    let explicit_resolver = ImportResolver::build(
+        explicit_dir.path(),
+        [".storybook/config.ts".to_string()].into_iter().collect(),
+    );
+    assert!(
+        explicit_resolver
+            .ts_project(".storybook/config.ts")
+            .is_some()
+    );
+}
+
+#[test]
 fn resolves_tsconfig_references_extends_and_dts_files() {
     let dir = TempDirGuard::new("resolve-tsconfig-refs");
     // Vite 5+ root tsconfig with no compilerOptions, only references.
@@ -228,7 +300,8 @@ fn resolves_tsconfig_references_extends_and_dts_files() {
         r#"{
   "compilerOptions": {
     "paths": {
-      "@shared/*": ["./shared/*"]
+      "@shared/*": ["./shared/*"],
+      "@/*": ["src/*"]
     }
   }
 }"#,
@@ -237,12 +310,7 @@ fn resolves_tsconfig_references_extends_and_dts_files() {
         "tsconfig.app.json",
         r#"{
   "extends": "./tsconfig.base",
-  "compilerOptions": {
-    "baseUrl": ".",
-    "paths": {
-      "@/*": ["src/*"]
-    }
-  }
+  "compilerOptions": { "baseUrl": "." }
 }"#,
     );
     dir.write(

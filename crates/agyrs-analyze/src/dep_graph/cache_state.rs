@@ -1,7 +1,8 @@
 //! Cached dependency-graph state, manifest/disk freshness probes, and per-file AST extraction.
 
 use super::graph::{
-    DepGraphView, FullDepGraphSnapshot, ResolvedFileEdges, resolve_imports_to_edges,
+    DepGraphView, FullDepGraphSnapshot, ResolvedFileEdges, indirect_ts_edges,
+    resolve_imports_to_edges,
 };
 use super::resolve::ImportResolver;
 use agyrs_core::encoding::normalize_crlf_cow;
@@ -10,7 +11,7 @@ use agyrs_core::workspace::{
     read_stamped_text_auto_gb,
 };
 use agyrs_core::{AstAnalyzer, AstBundleRequest, ImportedModule};
-use parking_lot::Mutex;
+use parking_lot::{Mutex, MutexGuard};
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -154,6 +155,7 @@ pub(super) struct RenderEdges {
 impl RenderEdges {
     pub(super) fn view<'a>(&'a self, graph: &'a FullDepGraphSnapshot) -> DepGraphView<'a> {
         DepGraphView {
+            projects: &graph.projects,
             forward_edges: &graph.forward_edges,
             reverse_edges: &graph.reverse_edges,
             cycle_forward_edges: &self.cycle_forward_edges,
@@ -500,6 +502,80 @@ impl CachedRepoDepGraph {
             inner: Mutex::new(DepGraphCacheState::default()),
             calls: Mutex::default(),
         }
+    }
+
+    /// Publish sorted file names, project-scoped edges and coverage at one
+    /// version. Sorting and propagation may both walk the entire repository.
+    pub(super) fn publish_snapshot<'a>(
+        &'a self,
+        mut state: MutexGuard<'a, DepGraphCacheState>,
+        snap: GenerationSnapshot,
+        scanned_files: usize,
+        truncated: bool,
+        complete: bool,
+    ) -> Option<MutexGuard<'a, DepGraphCacheState>> {
+        let resolver = Arc::clone(state.resolver.as_ref()?);
+        let reassign = !state.full_graph_built && resolver.has_scoped_ts_paths();
+        if state.file_list_dirty || reassign {
+            let version = state.version(snap);
+            let mut paths = state
+                .file_list_dirty
+                .then(|| state.files.keys().cloned().collect::<Vec<_>>());
+            let inputs = reassign.then(|| {
+                state
+                    .files
+                    .iter()
+                    .filter(|(_, file)| !file.imports.is_empty())
+                    .map(|(rel, file)| {
+                        (
+                            rel.clone(),
+                            Arc::clone(&file.edges),
+                            Arc::clone(&file.imports),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            });
+            drop(state);
+            if let Some(files) = &mut paths {
+                files.sort_unstable();
+            }
+            let projects = inputs.map(|inputs| {
+                indirect_ts_edges(
+                    &resolver,
+                    inputs.iter().map(|(rel, edges, imports)| {
+                        let pending = if resolver.has_ts_alias(imports) {
+                            imports.as_ref()
+                        } else {
+                            &[]
+                        };
+                        (rel.as_str(), edges.as_ref(), pending)
+                    }),
+                )
+            });
+            state = self.inner.lock();
+            if state.is_stale(version) || state.files.len() != version.file_count {
+                return None;
+            }
+            if state.file_list_dirty
+                && let Some(files) = paths
+            {
+                Arc::make_mut(&mut state.graph).all_files = files;
+                state.file_list_dirty = false;
+            }
+            if let Some(projects) = projects {
+                for (rel, edges) in projects.updates {
+                    state.apply_recomputed_edges(&rel, edges);
+                }
+                if !projects.scopes.is_empty() || !state.graph.projects.is_empty() {
+                    Arc::make_mut(&mut state.graph).projects = projects.scopes;
+                }
+            }
+        }
+        if !resolver.has_scoped_ts_paths() && !state.graph.projects.is_empty() {
+            Arc::make_mut(&mut state.graph).projects = Default::default();
+        }
+        state.finish_full_sync(snap.content, scanned_files, truncated, complete);
+        Some(state)
     }
 
     pub(super) fn store_rendered_if_current(

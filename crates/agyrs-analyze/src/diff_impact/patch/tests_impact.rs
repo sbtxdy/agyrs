@@ -1,7 +1,8 @@
 //! Rank tests against the proposed file set. Only emit paths that survive the patch.
 use super::{FileVersionPair, is_config, overlay::Snapshot};
-use crate::dep_graph::graph::{resolve_imports_to_edges, reverse_distances};
+use crate::dep_graph::graph::{indirect_ts_edges, resolve_imports_to_edges, reverse_distances};
 use crate::dep_graph::resolve::ImportResolver;
+use crate::dep_graph::resolve::js_ts::is_ts_source;
 use crate::dep_graph::{
     are_manifest_fingerprints_stale, is_dep_graph_manifest_rel, is_dep_graph_source_path,
     snapshot_manifest_fingerprints,
@@ -57,6 +58,7 @@ pub(super) fn suggest(
         let versions = snapshot_manifest_fingerprints(root, &manifests);
         Some((ImportResolver::build(root, known), versions))
     };
+    let mut project_files = Vec::new();
     let mut limited = snapshot.partial;
     for (rel, source) in &snapshot.files {
         if Instant::now() >= deadline {
@@ -68,12 +70,38 @@ pub(super) fn suggest(
             && is_dep_graph_source_path(&path, analyzer)
         {
             let imports = analyzer.extract_imports(&path, source);
-            for target in resolve_imports_to_edges(rel, &imports, resolver, false).locals {
-                reverse.entry(target).or_default().insert(rel.clone());
+            let edges = resolve_imports_to_edges(rel, &imports, resolver, false);
+            if resolver.has_scoped_ts_paths() && is_ts_source(rel) && !imports.is_empty() {
+                let pending = if resolver.needs_ts_project(rel, &imports) {
+                    imports
+                } else {
+                    Vec::new()
+                };
+                project_files.push((rel.as_str(), edges, pending));
+            } else {
+                for target in edges.locals {
+                    reverse.entry(target).or_default().insert(rel.clone());
+                }
             }
         }
         if is_test_path(Path::new(rel)) || (rel.ends_with(".rs") && rust_source_has_tests(source)) {
             candidates.insert(rel.as_str());
+        }
+    }
+    let mut projects = resolver
+        .as_ref()
+        .map(|(resolver, _)| {
+            indirect_ts_edges(
+                resolver,
+                project_files
+                    .iter()
+                    .map(|(rel, edges, imports)| (*rel, edges, imports.as_slice())),
+            )
+        })
+        .unwrap_or_default();
+    for (rel, edges, _) in project_files {
+        for target in projects.updates.remove(rel).unwrap_or(edges).locals {
+            reverse.entry(target).or_default().insert(rel.to_owned());
         }
     }
     if let Some((resolver, versions)) = resolver
@@ -91,7 +119,7 @@ pub(super) fn suggest(
             "\n[partial] Test scan incomplete (input unavailable or scan limit reached).",
         );
     }
-    let distances = reverse_distances(&changed, &reverse, 3);
+    let distances = reverse_distances(&changed, &reverse, &projects.scopes, 3);
     let mut ranked = Vec::new();
     for rel in candidates {
         let path = Path::new(rel);

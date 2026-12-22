@@ -496,6 +496,66 @@ async fn dep_graph_scopes_cycles_to_focus_and_renders_focus_before_cycles() {
 }
 
 #[tokio::test]
+async fn dep_graph_multi_focus_cycle_depth_is_checked_per_entry() {
+    let dir = TempDirGuard::new("dep-graph-cycle-depth-per-entry");
+    dir.write(
+        "src/entry_a.ts",
+        "import { a } from './a';\nexport const entryA = a;\n",
+    );
+    dir.write(
+        "src/entry_b.ts",
+        "import { b } from './b';\nexport const entryB = b;\n",
+    );
+    dir.write(
+        "src/a.ts",
+        "import { b } from './b';\nexport const a = b;\n",
+    );
+    dir.write(
+        "src/b.ts",
+        "import { a } from './a';\nexport const b = a;\n",
+    );
+
+    let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
+    let shallow = run_dep_graph(
+        json!({
+            "paths": ["src/entry_a.ts", "src/entry_b.ts"],
+            "direction": "deps",
+            "depth": 1,
+            "detect_cycles": true
+        }),
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(!shallow.is_error, "unexpected error: {}", shallow.text);
+    assert!(
+        shallow.text.contains("Cycles: none"),
+        "separate entries must not combine their depth-limited reachability to include a cycle:\n{}",
+        shallow.text
+    );
+
+    let deeper = run_dep_graph(
+        json!({
+            "paths": ["src/entry_a.ts", "src/entry_b.ts"],
+            "direction": "deps",
+            "depth": 2,
+            "detect_cycles": true
+        }),
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        analyzer,
+    )
+    .await;
+    assert!(!deeper.is_error, "unexpected error: {}", deeper.text);
+    assert!(
+        deeper.text.contains("src/a.ts -> src/b.ts -> src/a.ts"),
+        "the same cycle must be visible once each entry reaches it within depth:\n{}",
+        deeper.text
+    );
+}
+
+#[tokio::test]
 async fn dep_graph_accepts_absolute_paths_outside_base_cwd_and_hints_on_cross_repo() {
     let repo_a = TempDirGuard::new("dep-graph-b17-repo-a");
     run_git_sync(repo_a.path(), &["init"]);
@@ -598,6 +658,7 @@ proptest! {
             _ => DepDirection::Both,
         };
         let snap = FullDepGraphSnapshot {
+            projects: Default::default(),
             forward_edges,
             reverse_edges,
             all_files: nodes,

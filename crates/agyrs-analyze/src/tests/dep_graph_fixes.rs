@@ -188,8 +188,11 @@ async fn dep_graph_resolves_diamond_tsconfig_extends_and_isolates_sibling_aliase
     .await;
     assert!(!out_a.is_error, "unexpected error: {}", out_a.text);
     assert!(
-        out_a.text.contains("packages/a/src/only_a.ts") && out_a.text.contains("shared/common.ts"),
-        "expected package A to resolve both @/only_a and @shared/common:\n{}",
+        out_a
+            .text
+            .contains("Upstream (deps) (1): packages/a/src/only_a.ts")
+            && out_a.text.contains("External (1): @shared/common"),
+        "package A replaces the inherited paths table:\n{}",
         out_a.text
     );
 
@@ -328,33 +331,18 @@ async fn dep_graph_discovers_subpackage_tsconfigs_with_config_dir_without_root_r
         r#"{
   "compilerOptions": {
     "paths": {
-      "@shared/*": ["${configDir}/shared/*"]
-    }
-  }
-}"#,
-    );
-    dir.write(
-        "packages/a/tsconfig.json",
-        r#"{
-  "extends": "../../tsconfig.base.json",
-  "compilerOptions": {
-    "paths": {
+      "@shared/*": ["${configDir}/shared/*"],
       "@/*": ["${configDir}/src/*"]
     }
   }
 }"#,
     );
-    dir.write(
-        "packages/b/tsconfig.json",
-        r#"{
-  "extends": "../../tsconfig.base.json",
-  "compilerOptions": {
-    "paths": {
-      "@/*": ["${configDir}/src/*"]
+    for package in ["a", "b"] {
+        dir.write(
+            &format!("packages/{package}/tsconfig.json"),
+            r#"{"extends":"../../tsconfig.base.json"}"#,
+        );
     }
-  }
-}"#,
-    );
     dir.write(
         "apps/web/jsconfig.json",
         r#"{
@@ -367,6 +355,7 @@ async fn dep_graph_discovers_subpackage_tsconfigs_with_config_dir_without_root_r
 }"#,
     );
     dir.write("src/root_only.ts", "export const rootOnly = 0;\n");
+    dir.write("main.ts", "import '@/root_only';\n");
     dir.write("packages/a/src/helper.ts", "export const aHelper = 1;\n");
     dir.write("packages/a/src/only_a.ts", "export const onlyA = 2;\n");
     dir.write("packages/a/shared/cfg.ts", "export const aCfg = 'a';\n");
@@ -420,8 +409,7 @@ export const total = libVal + btn;
     for expected in [
         "packages/a/src/helper.ts",
         "packages/a/shared/cfg.ts",
-        "src/root_only.ts",
-        "External (1): @/only_b",
+        "External (2): @/only_b, @/root_only",
     ] {
         assert!(
             out_a.text.contains(expected),
@@ -430,9 +418,22 @@ export const total = libVal + btn;
         );
     }
     assert!(
-        !out_a.text.contains("packages/b/"),
-        "package B paths must never leak into package A:\n{}",
+        !out_a.text.contains("packages/b/") && !out_a.text.contains("src/root_only.ts"),
+        "other projects' paths must never leak into package A:\n{}",
         out_a.text
+    );
+
+    let root = run_dep_graph(
+        json!({"paths": ["main.ts"], "direction": "deps"}),
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        Arc::clone(&analyzer),
+    )
+    .await;
+    assert!(
+        root.text.contains("Upstream (deps) (1): src/root_only.ts"),
+        "{}",
+        root.text
     );
 
     let out_b = run_dep_graph(
@@ -998,6 +999,7 @@ async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_creat
         "tsconfig.json",
         r#"{
   "extends": "./base.config.json",
+  "include": ["src"],
   "references": [
     { "path": "./empty_dir" },
     { "path": "ref.config.json" }
@@ -1009,7 +1011,11 @@ async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_creat
     dir.write("sub/ref_target.ts", "export const refVal = 2;\n");
     dir.write(
         "src/app.ts",
-        "import { util } from '@alias/util';\nimport { refVal } from '@ref/ref_target';\nexport const sum = util + refVal;\n",
+        "import { util } from '@alias/util';\nexport const sum = util;\n",
+    );
+    dir.write(
+        "sub/app.ts",
+        "import { refVal } from '@ref/ref_target';\nexport const sum = refVal;\n",
     );
 
     let analyzer: Arc<dyn agyrs_core::AstAnalyzer> = Arc::new(TreeSitterAstAnalyzer);
@@ -1017,7 +1023,7 @@ async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_creat
 
     let first = run_dep_graph(
         json!({
-            "paths": ["src/app.ts"],
+            "paths": ["src/app.ts", "sub/app.ts"],
             "direction": "deps",
             "include_external": true
         }),
@@ -1061,7 +1067,7 @@ async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_creat
     );
     let second = run_dep_graph(
         json!({
-            "paths": ["src/app.ts"],
+            "paths": ["src/app.ts", "sub/app.ts"],
             "direction": "deps",
             "include_external": true
         }),
@@ -1072,7 +1078,7 @@ async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_creat
     .await;
     assert!(!second.is_error, "unexpected error: {}", second.text);
     assert!(
-        second.text.contains("src/util.ts"),
+        second.text.contains("src/util.ts") && !second.text.contains("sub/ref_target.ts"),
         "creating initially missing extends non-tsconfig must invalidate cache:\n{}",
         second.text
     );
@@ -1081,6 +1087,7 @@ async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_creat
     dir.write(
         "ref.config.json",
         r#"{
+  "include": ["sub"],
   "compilerOptions": {
     "baseUrl": ".",
     "paths": {
@@ -1092,7 +1099,7 @@ async fn dep_graph_reloads_when_initially_missing_extended_non_tsconfig_is_creat
     );
     let third = run_dep_graph(
         json!({
-            "paths": ["src/app.ts"],
+            "paths": ["src/app.ts", "sub/app.ts"],
             "direction": "deps",
             "include_external": true
         }),

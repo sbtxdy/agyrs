@@ -1,16 +1,14 @@
 //! JS/TS/Vue/Svelte import path resolution and JSONC `tsconfig.json` / `jsconfig.json` loading.
 
-use super::{
-    ImportResolver, MAX_CONFIG_BYTES, ManifestReader, ResolvedImport, WildcardPattern,
-    clean_specifier,
-};
-use crate::workspace_io::{is_posix_path_in_dir, read_bounded_text};
+use super::{ImportResolver, ManifestReader, ResolvedImport, WildcardPattern, clean_specifier};
+use agyrs_core::ImportedModule;
+use agyrs_core::lang::{DepLangFamily, FileLang, detect_file_lang};
 use agyrs_core::paths::{
     canonicalize_best_effort, join_posix, normalize_lexical, normalize_rel_posix, parent_posix,
     rel_posix_under,
 };
-use agyrs_core::rev::sha256_bytes;
-use agyrs_core::workspace::{FileChangeStamp, FileFingerprint};
+
+use globset::GlobBuilder;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -25,71 +23,168 @@ const JS_TS_EXTS: &[&str] = &[
     ".vue", ".svelte",
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct TsPathTarget {
-    base_dir: String,
-    template: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 struct TsPathRule {
     pattern: WildcardPattern,
-    targets: Vec<TsPathTarget>,
+    targets: Vec<String>,
 }
 
-#[derive(Debug, Clone)]
-struct TsProjectScope {
+#[derive(Debug, Default)]
+pub(crate) struct TsProject {
+    pub(crate) order: usize,
     dir: String,
-    inherited_by: Vec<String>,
+    files: Option<TsGlobSet>,
+    include: Option<TsGlobSet>,
+    exclude: Option<TsGlobSet>,
+    out_dir: Option<String>,
+    declaration_dir: Option<String>,
+    allow_js: Option<bool>,
+    check_js: bool,
+    base_url: Option<String>,
+    paths_dir: String,
+    rules: Vec<TsPathRule>,
 }
 
-impl TsProjectScope {
-    fn applies_to(&self, source: &str) -> bool {
-        is_posix_path_in_dir(source, &self.dir)
-            && !self
-                .inherited_by
-                .iter()
-                .any(|dir| is_posix_path_in_dir(source, dir))
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum SourceMatch {
+    Default,
+    Include,
+    File,
+}
+
+impl TsProject {
+    pub(crate) fn mask(&self) -> u128 {
+        // Every concrete project consumes at least one config visit.
+        const { assert!(MAX_TSCONFIG_VISITS <= u128::BITS as usize) };
+        1u128 << self.order
+    }
+
+    pub(crate) fn accepts_dependency(&self, source: &str) -> bool {
+        self.allow_js.unwrap_or(self.check_js)
+            || detect_file_lang(Path::new(source)) != Some(FileLang::JavaScript)
+    }
+
+    fn source_match(&self, source: &str, is_js: bool) -> Option<SourceMatch> {
+        // The files list is additive. Only include (including its implicit
+        // default) is filtered by exclude, and files: [] disables that default.
+        if self
+            .files
+            .as_ref()
+            .is_some_and(|files| files.is_match(source))
+        {
+            return Some(SourceMatch::File);
+        }
+        if is_js && !self.allow_js.unwrap_or(self.check_js) {
+            return None;
+        }
+        // An explicit exclude (even []) replaces both default exclusions.
+        let excluded = match &self.exclude {
+            Some(exclude) => exclude.is_match(source),
+            None => [&self.out_dir, &self.declaration_dir]
+                .into_iter()
+                .flatten()
+                .any(|dir| is_project_path_in_dir(source, dir)),
+        };
+        if excluded {
+            return None;
+        }
+        if let Some(include) = &self.include {
+            return include.is_match(source).then_some(SourceMatch::Include);
+        }
+        (self.files.is_none()
+            && is_project_path_in_dir(source, &self.dir)
+            && !has_hidden_path_segment(source))
+        .then_some(SourceMatch::Default)
+    }
+
+    fn resolve_paths(&self, resolver: &ImportResolver, spec: &str) -> Option<String> {
+        // TypeScript tries only the best matching key, then its substitutions in order.
+        let (rule, captured) = self
+            .rules
+            .iter()
+            .find_map(|rule| Some((rule, rule.pattern.capture(spec)?)))?;
+        let base = self.base_url.as_deref().unwrap_or(&self.paths_dir);
+        rule.targets.iter().find_map(|target| {
+            let (dir, template) = match strip_config_dir_var(target) {
+                Some(rest) => (self.dir.as_str(), rest),
+                None => (base, target.as_str()),
+            };
+            let path = rule.pattern.expand(template, captured);
+            resolver.probe_js_ts_target(&join_posix(dir, &path))
+        })
     }
 }
 
 #[derive(Debug, Clone)]
 pub(super) struct TsConfigPaths {
-    explicit_base_urls: Vec<(Arc<TsProjectScope>, String)>,
-    rules: Vec<(Arc<TsProjectScope>, TsPathRule)>,
-    watched_configs: Vec<(PathBuf, ConfigVersion)>,
-}
-
-#[derive(Debug, Clone)]
-enum ConfigVersion {
-    Missing,
-    Unreadable,
-    Stamped(FileFingerprint, FileChangeStamp),
-    Content([u8; 32]),
+    projects: Arc<[TsProject]>,
+    has_scoped_paths: bool,
 }
 
 impl TsConfigPaths {
-    pub(super) fn is_stale(&self) -> bool {
-        self.watched_configs
-            .iter()
-            .any(|(path, version)| match version {
-                ConfigVersion::Missing => path.is_file(),
-                // An unreadable file still takes precedence over fallback candidates.
-                ConfigVersion::Unreadable => {
-                    !path.is_file() || read_bounded_text(path, MAX_CONFIG_BYTES).is_some()
+    fn projects_for(&self, source: &str) -> Option<(&TsProject, u128)> {
+        // Nearest project first, then explicit files, includes and implicit roots.
+        // Keep tied projects for callers with an entry point. A standalone query
+        // uses the first matching reference as its default project.
+        let is_js = detect_file_lang(Path::new(source)) == Some(FileLang::JavaScript);
+        let mut best = None;
+        let mut owners = 0;
+        for project in self.projects.iter() {
+            let Some(kind) = project.source_match(source, is_js) else {
+                continue;
+            };
+            let priority = (
+                std::cmp::Reverse(project.dir.len()),
+                std::cmp::Reverse(kind),
+            );
+            match best {
+                Some((current, _)) if current < priority => continue,
+                Some((current, _)) if current == priority => owners |= project.mask(),
+                _ => {
+                    best = Some((priority, project));
+                    owners = project.mask();
                 }
-                ConfigVersion::Stamped(fp, stamp) => {
-                    FileChangeStamp::for_path(path, *fp) != Some(*stamp)
-                }
-                ConfigVersion::Content(digest) => read_bounded_text(path, MAX_CONFIG_BYTES)
-                    .is_none_or(|text| sha256_bytes(text.as_bytes()) != *digest),
-            })
+            }
+        }
+        best.map(|(_, project)| (project, owners))
     }
+}
+
+pub(crate) fn is_ts_source(source: &str) -> bool {
+    detect_file_lang(Path::new(source)).and_then(FileLang::dep_family) == Some(DepLangFamily::JsTs)
+}
+
+fn is_relative_import(spec: &str) -> bool {
+    spec.starts_with("./") || spec.starts_with("../") || matches!(spec, "." | "..")
+}
+
+fn is_project_path_in_dir(path: &str, dir: &str) -> bool {
+    if dir.is_empty() {
+        return true;
+    }
+    let mut path_parts = path.split('/');
+    for dir_part in dir.split('/') {
+        if !path_parts
+            .next()
+            .is_some_and(|part| part.eq_ignore_ascii_case(dir_part))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_hidden_path_segment(path: &str) -> bool {
+    path.split('/').any(|segment| segment.starts_with('.'))
 }
 
 fn strip_url_query_fragment(spec: &str) -> &str {
     let without_query = spec.split('?').next().unwrap_or(spec);
-    without_query.split('#').next().unwrap_or(without_query)
+    if spec.starts_with('#') {
+        without_query
+    } else {
+        without_query.split('#').next().unwrap_or(without_query)
+    }
 }
 
 impl ImportResolver {
@@ -146,18 +241,62 @@ impl ImportResolver {
         None
     }
 
-    pub(super) fn resolve_js_ts(&self, source_rel: &str, raw_spec: &str) -> ResolvedImport {
+    pub(crate) fn has_scoped_ts_paths(&self) -> bool {
+        self.ts_config
+            .as_ref()
+            .is_some_and(|ts| ts.has_scoped_paths)
+    }
+
+    pub(crate) fn ts_projects(&self, source: &str) -> Option<(&TsProject, u128)> {
+        self.ts_config.as_ref()?.projects_for(source)
+    }
+
+    pub(crate) fn ts_project(&self, source: &str) -> Option<&TsProject> {
+        self.ts_projects(source).map(|(project, _)| project)
+    }
+
+    // files/include identify roots. A possible alias in a shared or indirect
+    // source also needs the project of the importing entry point.
+    pub(crate) fn needs_ts_project(&self, source: &str, imports: &[ImportedModule]) -> bool {
+        self.has_scoped_ts_paths()
+            && !imports.is_empty()
+            && is_ts_source(source)
+            && self.has_ts_alias(imports)
+            && self
+                .ts_projects(source)
+                .is_none_or(|(_, owners)| owners.count_ones() > 1)
+    }
+
+    pub(in crate::dep_graph) fn has_ts_alias(&self, imports: &[ImportedModule]) -> bool {
+        let Some(config) = &self.ts_config else {
+            return false;
+        };
+        imports.iter().any(|imp| {
+            let raw = clean_specifier(&imp.specifier);
+            let spec = strip_url_query_fragment(&raw);
+            !is_relative_import(spec)
+                && config.projects.iter().any(|p| {
+                    p.base_url.is_some()
+                        || p.rules
+                            .iter()
+                            .any(|rule| rule.pattern.capture(spec).is_some())
+                })
+        })
+    }
+
+    pub(crate) fn resolve_js_ts(
+        &self,
+        source_rel: &str,
+        raw_spec: &str,
+        inherited: Option<&TsProject>,
+    ) -> ResolvedImport {
         let cleaned_owned = clean_specifier(raw_spec);
         let cleaned = strip_url_query_fragment(&cleaned_owned);
         if cleaned.is_empty() {
             return ResolvedImport::External(String::new());
         }
 
-        if cleaned.starts_with("./")
-            || cleaned.starts_with("../")
-            || cleaned == "."
-            || cleaned == ".."
-        {
+        if is_relative_import(cleaned) {
             let joined = join_posix(parent_posix(source_rel), cleaned);
             return match self.probe_js_ts_target(&joined) {
                 Some(target) => ResolvedImport::Local(vec![target]),
@@ -165,40 +304,19 @@ impl ImportResolver {
             };
         }
 
-        if let Some(ref ts) = self.ts_config {
-            // `ts.rules` is pre-sorted by `(Reverse(config_dir.len()), prefix_specificity_key)`
-            // during construction, so filtering preserves exact priority with zero allocations.
-            let try_rule = |rule: &TsPathRule| -> Option<String> {
-                let captured = rule.pattern.capture(cleaned)?;
-                rule.targets.iter().find_map(|target| {
-                    let replaced = rule.pattern.expand(&target.template, captured);
-                    self.probe_js_ts_target(&join_posix(&target.base_dir, &replaced))
-                })
-            };
-            if let Some(hit) = ts
-                .rules
-                .iter()
-                .filter(|(scope, _)| scope.applies_to(source_rel))
-                .find_map(|(_, rule)| try_rule(rule))
-            {
-                return ResolvedImport::Local(vec![hit]);
-            }
+        let project = inherited.or_else(|| self.ts_project(source_rel));
+        if let Some(hit) = project.and_then(|project| project.resolve_paths(self, cleaned)) {
+            return ResolvedImport::Local(vec![hit]);
         }
 
         if let Some(hit) = self.resolve_js_workspace_import(source_rel, cleaned) {
             return ResolvedImport::Local(vec![hit]);
         }
 
-        if let Some(ref ts) = self.ts_config {
-            for (_, base_url) in ts
-                .explicit_base_urls
-                .iter()
-                .filter(|(scope, _)| scope.applies_to(source_rel))
-            {
-                if let Some(hit) = self.probe_js_ts_target(&join_posix(base_url, cleaned)) {
-                    return ResolvedImport::Local(vec![hit]);
-                }
-            }
+        if let Some(base) = project.and_then(|project| project.base_url.as_deref())
+            && let Some(hit) = self.probe_js_ts_target(&join_posix(base, cleaned))
+        {
+            return ResolvedImport::Local(vec![hit]);
         }
 
         if let Some(root_rel) = cleaned.strip_prefix('/')
@@ -294,29 +412,6 @@ pub(crate) fn strip_jsonc(input: &str) -> String {
     out
 }
 
-#[derive(Default)]
-struct LoadedTsConfig {
-    dir: String,
-    effective_base_url: Option<String>,
-    rules: Vec<TsPathRule>,
-}
-
-impl LoadedTsConfig {
-    // Within one extends chain, later parents and then local declarations
-    // replace a matching alias, even if none of its new targets exist.
-    fn set_rule(&mut self, rule: TsPathRule) {
-        if let Some(old) = self
-            .rules
-            .iter_mut()
-            .find(|old| old.pattern == rule.pattern)
-        {
-            *old = rule;
-        } else {
-            self.rules.push(rule);
-        }
-    }
-}
-
 fn resolve_local_tsconfig_path(
     state: &mut TsConfigLoadState<'_>,
     base_dir: &Path,
@@ -342,10 +437,10 @@ fn resolve_local_tsconfig_path(
         if with_ext.is_file() {
             // Watch higher-priority candidates that would shadow `with_ext` if created later.
             let cand_canon = canonicalize_best_effort(&normalize_lexical(&cand));
-            state.record_watched_config(cand_canon.clone(), ConfigVersion::Missing);
+            state.record_missing(cand_canon.clone());
             let nested_canon =
                 canonicalize_best_effort(&normalize_lexical(&cand_canon.join("tsconfig.json")));
-            state.record_watched_config(nested_canon, ConfigVersion::Missing);
+            state.record_missing(nested_canon);
             return Some(with_ext);
         }
     }
@@ -357,23 +452,15 @@ struct TsConfigLoadState<'a> {
     canon_root: &'a Path,
     manifests: &'a mut ManifestReader,
     visited_concrete: HashSet<PathBuf>,
-    projects: Vec<(PathBuf, LoadedTsConfig)>,
-    inherited_by: HashMap<PathBuf, Vec<String>>,
+    projects: Vec<TsProject>,
     active_stack: HashSet<PathBuf>,
     parsed_cache: HashMap<PathBuf, Option<Arc<Value>>>,
-    watched_configs: Vec<(PathBuf, ConfigVersion)>,
-    watched_seen: HashSet<PathBuf>,
     remaining_visits: usize,
 }
 
 impl TsConfigLoadState<'_> {
-    fn record_watched_config(&mut self, path: PathBuf, version: ConfigVersion) {
-        if self.watched_configs.len() >= MAX_TSCONFIG_VISITS * 4 {
-            return;
-        }
-        if self.watched_seen.insert(path.clone()) {
-            self.watched_configs.push((path, version));
-        }
+    fn record_missing(&mut self, path: PathBuf) {
+        self.manifests.watch_missing(path, MAX_TSCONFIG_VISITS * 4);
     }
 }
 
@@ -400,14 +487,14 @@ fn record_missing_local_tsconfig_candidates(
     let cand = canonicalize_best_effort(&normalize_lexical(&base_dir.join(trimmed)));
     // `ConfigVersion::Missing` checks `path.is_file()`, so an existing directory stays clean
     // until replaced by a regular file, while `nested` tracks its future `tsconfig.json`.
-    state.record_watched_config(cand.clone(), ConfigVersion::Missing);
+    state.record_missing(cand.clone());
     let nested = canonicalize_best_effort(&normalize_lexical(&cand.join("tsconfig.json")));
-    state.record_watched_config(nested, ConfigVersion::Missing);
+    state.record_missing(nested);
     if !trimmed.ends_with(".json") {
         let with_ext = canonicalize_best_effort(&normalize_lexical(
             &base_dir.join(format!("{trimmed}.json")),
         ));
-        state.record_watched_config(with_ext, ConfigVersion::Missing);
+        state.record_missing(with_ext);
     }
 }
 
@@ -416,12 +503,8 @@ fn strip_config_dir_var(s: &str) -> Option<&str> {
         .filter(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
-fn expand_ts_base_url(
-    raw_base: &str,
-    own_config_dir: &str,
-    target_config_dir: &str,
-) -> Option<String> {
-    let normalized = raw_base.trim().replace('\\', "/");
+fn expand_config_path(raw: &str, own_config_dir: &str, target_config_dir: &str) -> Option<String> {
+    let normalized = raw.trim().replace('\\', "/");
     if normalized.is_empty() {
         return None;
     }
@@ -432,39 +515,179 @@ fn expand_ts_base_url(
     normalize_rel_posix(&joined)
 }
 
-fn expand_ts_path_target(
-    raw_target: &str,
-    effective_base: &str,
-    target_config_dir: &str,
-) -> Option<TsPathTarget> {
-    let normalized = raw_target.trim().replace('\\', "/");
-    if normalized.is_empty() {
-        return None;
-    }
-    if let Some(rest) = strip_config_dir_var(&normalized) {
-        let combined = join_posix(target_config_dir, rest);
-        let template = if let Some((pre, suf)) = combined.split_once('*') {
-            let norm_pre = normalize_rel_posix(pre)?;
-            if pre.ends_with('/') && !norm_pre.is_empty() {
-                format!("{norm_pre}/*{suf}")
-            } else {
-                format!("{norm_pre}*{suf}")
+#[derive(Debug, Default)]
+struct TsGlobSet {
+    patterns: Vec<TsGlobPattern>,
+}
+
+#[derive(Debug)]
+struct TsGlobPattern {
+    segments: Vec<TsGlobSegment>,
+}
+
+#[derive(Debug)]
+enum TsGlobSegment {
+    Recursive,
+    Pattern {
+        matcher: globset::GlobMatcher,
+        matches_hidden: bool,
+    },
+}
+
+impl TsGlobSet {
+    fn add(&mut self, pattern: &str) {
+        let mut segments = Vec::new();
+        for segment in pattern.split('/') {
+            if segment == "**" {
+                segments.push(TsGlobSegment::Recursive);
+                continue;
             }
-        } else {
-            normalize_rel_posix(&combined)?
-        };
-        if template.is_empty() {
-            return None;
+            let Ok(glob) = GlobBuilder::new(segment).case_insensitive(true).build() else {
+                return;
+            };
+            segments.push(TsGlobSegment::Pattern {
+                matcher: glob.compile_matcher(),
+                matches_hidden: segment.starts_with('.'),
+            });
         }
-        return Some(TsPathTarget {
-            base_dir: String::new(),
-            template,
+        self.patterns.push(TsGlobPattern { segments });
+    }
+
+    fn is_match(&self, path: &str) -> bool {
+        self.patterns.iter().any(|pattern| pattern.is_match(path))
+    }
+}
+
+impl TsGlobPattern {
+    fn is_match(&self, path: &str) -> bool {
+        let path_segments: Vec<_> = path.split('/').collect();
+        let mut previous = vec![false; path_segments.len() + 1];
+        let mut current = vec![false; path_segments.len() + 1];
+        previous[0] = true;
+        for pattern in &self.segments {
+            current.fill(false);
+            match pattern {
+                TsGlobSegment::Recursive => {
+                    for path_index in 0..=path_segments.len() {
+                        current[path_index] = previous[path_index]
+                            || (path_index > 0
+                                && current[path_index - 1]
+                                && !path_segments[path_index - 1].starts_with('.'));
+                    }
+                }
+                TsGlobSegment::Pattern {
+                    matcher,
+                    matches_hidden,
+                } => {
+                    for (path_index, path_segment) in path_segments.iter().enumerate() {
+                        if previous[path_index]
+                            && (*matches_hidden || !path_segment.starts_with('.'))
+                            && matcher.is_match(path_segment)
+                        {
+                            current[path_index + 1] = true;
+                        }
+                    }
+                }
+            }
+            std::mem::swap(&mut previous, &mut current);
+        }
+        previous[path_segments.len()]
+    }
+}
+
+fn project_globs(specs: &[Value], kind: &str, own_dir: &str, project_dir: &str) -> TsGlobSet {
+    let mut globs = TsGlobSet::default();
+    for raw in specs.iter().filter_map(Value::as_str) {
+        let Some(path) = expand_config_path(raw, own_dir, project_dir) else {
+            continue;
+        };
+        // TS only treats * and ? as wildcards. Keep brackets in paths such
+        // as Next.js routes literal, and treat files entries as exact names.
+        let mut pattern = globset::escape(&path);
+        if kind != "files" {
+            pattern = pattern.replace("[*]", "*").replace("[?]", "?");
+        }
+        let mut add = |pattern: &str| {
+            globs.add(pattern);
+        };
+        let leaf = path.rsplit('/').next().unwrap_or_default();
+        let directory = kind == "include" && !leaf.contains(['.', '*', '?']);
+        if !directory {
+            add(&pattern);
+        }
+        if directory || kind == "exclude" {
+            add(&join_posix(&pattern, "**"));
+        }
+    }
+    globs
+}
+
+impl TsProject {
+    fn apply_config(&mut self, config: &Value, own_dir: &str) {
+        // An absent key inherits. A null key clears the inherited value, so
+        // e.g. exclude: null restores implicit output-directory filtering.
+        for (name, field) in [
+            ("files", &mut self.files),
+            ("include", &mut self.include),
+            ("exclude", &mut self.exclude),
+        ] {
+            if let Some(specs) = config.get(name) {
+                *field = specs
+                    .as_array()
+                    .map(|values| project_globs(values, name, own_dir, &self.dir));
+            }
+        }
+
+        let Some(options) = config.get("compilerOptions") else {
+            return;
+        };
+        for (name, field) in [
+            ("baseUrl", &mut self.base_url),
+            ("outDir", &mut self.out_dir),
+            ("declarationDir", &mut self.declaration_dir),
+        ] {
+            if let Some(path) = options.get(name) {
+                *field = path
+                    .as_str()
+                    .and_then(|raw| expand_config_path(raw, own_dir, &self.dir));
+            }
+        }
+        if let Some(value) = options.get("allowJs") {
+            self.allow_js = value.as_bool();
+        }
+        if let Some(value) = options.get("checkJs") {
+            self.check_js = value.as_bool().unwrap_or_default();
+        }
+        let Some(paths) = options.get("paths") else {
+            return;
+        };
+        // Like baseUrl, paths is one compiler option. Both null and an empty
+        // object clear the inherited table. Keep its origin until baseUrl is final.
+        self.paths_dir = own_dir.to_string();
+        self.rules = paths
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(pattern, targets)| {
+                let targets = targets
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|target| target.trim().replace('\\', "/"))
+                    .filter(|target| !target.is_empty())
+                    .collect();
+                Some(TsPathRule {
+                    pattern: WildcardPattern::from_pattern(pattern),
+                    targets,
+                })
+            })
+            .collect();
+        self.rules.sort_by(|a, b| {
+            a.pattern
+                .prefix_specificity_key()
+                .cmp(&b.pattern.prefix_specificity_key())
         });
     }
-    Some(TsPathTarget {
-        base_dir: effective_base.to_string(),
-        template: normalized,
-    })
 }
 
 fn tsconfig_kind_rank(rel: &str) -> Option<u8> {
@@ -478,6 +701,13 @@ fn tsconfig_kind_rank(rel: &str) -> Option<u8> {
     }
 }
 
+fn config_dir(root: &Path, config: &Path) -> String {
+    let parent = config.parent().unwrap_or(root);
+    rel_posix_under(root, parent)
+        .or_else(|| rel_posix_under(root, &canonicalize_best_effort(parent)))
+        .unwrap_or_default()
+}
+
 fn load_concrete_tsconfig(state: &mut TsConfigLoadState<'_>, config_path: &Path, depth: usize) {
     if depth > MAX_TSCONFIG_DEPTH || state.remaining_visits == 0 {
         return;
@@ -486,17 +716,18 @@ fn load_concrete_tsconfig(state: &mut TsConfigLoadState<'_>, config_path: &Path,
     if !state.visited_concrete.insert(canon_cfg.clone()) {
         return;
     }
-    let Some(project) = load_tsconfig_recursive(state, &canon_cfg, None, depth) else {
+    let mut project = TsProject {
+        dir: config_dir(state.canon_root, &canon_cfg),
+        ..Default::default()
+    };
+    let Some(val) = load_tsconfig_recursive(state, &canon_cfg, &mut project, depth) else {
         return;
     };
-    state.projects.push((canon_cfg.clone(), project));
 
     // A referenced project may extend this config. Finish the extends chain
     // first so that this valid relationship is not mistaken for a cycle.
     let cfg_parent = canon_cfg.parent().unwrap_or(state.canon_root);
-    if let Some(Some(val)) = state.parsed_cache.get(&canon_cfg).cloned()
-        && let Some(refs_arr) = val.get("references").and_then(Value::as_array)
-    {
+    if let Some(refs_arr) = val.get("references").and_then(Value::as_array) {
         for ref_item in refs_arr {
             if let Some(ref_path_str) = ref_item.get("path").and_then(Value::as_str)
                 && let Some(ref_path) =
@@ -506,14 +737,17 @@ fn load_concrete_tsconfig(state: &mut TsConfigLoadState<'_>, config_path: &Path,
             }
         }
     }
+    // Tie-break equally scoped projects in reference order, before their parent.
+    project.order = state.projects.len();
+    state.projects.push(project);
 }
 
 fn load_tsconfig_recursive(
     state: &mut TsConfigLoadState<'_>,
     config_path: &Path,
-    concrete_config: Option<(&Path, &str)>,
+    project: &mut TsProject,
     depth: usize,
-) -> Option<LoadedTsConfig> {
+) -> Option<Arc<Value>> {
     if depth > MAX_TSCONFIG_DEPTH || state.remaining_visits == 0 {
         return None;
     }
@@ -522,7 +756,7 @@ fn load_tsconfig_recursive(
         return None;
     }
     state.remaining_visits -= 1;
-    let res = load_tsconfig_body(state, &canon_cfg, concrete_config, depth);
+    let res = load_tsconfig_body(state, &canon_cfg, project, depth);
     state.active_stack.remove(&canon_cfg);
     res
 }
@@ -530,23 +764,16 @@ fn load_tsconfig_recursive(
 fn load_tsconfig_body(
     state: &mut TsConfigLoadState<'_>,
     canon_cfg: &Path,
-    concrete_config: Option<(&Path, &str)>,
+    project: &mut TsProject,
     depth: usize,
-) -> Option<LoadedTsConfig> {
+) -> Option<Arc<Value>> {
     let val = if let Some(cached) = state.parsed_cache.get(canon_cfg) {
         cached.clone()?
     } else {
-        let read = state.manifests.read_stamped(canon_cfg);
-        let version = match &read {
-            Some((_, fp, stamp)) if *stamp != FileChangeStamp::default() => {
-                ConfigVersion::Stamped(*fp, *stamp)
-            }
-            Some((raw, _, _)) => ConfigVersion::Content(sha256_bytes(raw.as_bytes())),
-            None => ConfigVersion::Unreadable,
-        };
-        state.record_watched_config(canon_cfg.to_owned(), version);
-        let parsed = read
-            .and_then(|(raw, _, _)| serde_json::from_str::<Value>(&strip_jsonc(&raw)).ok())
+        let parsed = state
+            .manifests
+            .read_config(canon_cfg)
+            .and_then(|raw| serde_json::from_str::<Value>(&strip_jsonc(&raw)).ok())
             .map(Arc::new);
         state
             .parsed_cache
@@ -555,21 +782,8 @@ fn load_tsconfig_body(
     };
 
     let cfg_parent = canon_cfg.parent().unwrap_or(state.canon_root);
-    let own_config_dir = rel_posix_under(state.canon_root, cfg_parent)
-        .or_else(|| rel_posix_under(state.canon_root, &canonicalize_best_effort(cfg_parent)))
-        .unwrap_or_default();
-    let target_config = concrete_config.unwrap_or((canon_cfg, &own_config_dir));
-    let target_config_dir = target_config.1;
-
-    let compiler_opts = val.get("compilerOptions").and_then(Value::as_object);
-    let own_base_url = compiler_opts
-        .and_then(|o| o.get("baseUrl"))
-        .and_then(Value::as_str)
-        .and_then(|raw_base| expand_ts_base_url(raw_base, &own_config_dir, target_config_dir));
-
-    let mut out = LoadedTsConfig::default();
-    let mut inherited_base_url = None;
-
+    // Visit parents left to right, applying each option at its declaration.
+    // References belong to a concrete project and are never inherited.
     if let Some(extends_val) = val.get("extends") {
         let extends_specs: Vec<&str> = match extends_val {
             Value::String(s) => vec![s.as_str()],
@@ -577,61 +791,19 @@ fn load_tsconfig_body(
             _ => Vec::new(),
         };
         for spec in extends_specs {
-            if let Some(ext_path) = resolve_local_tsconfig_path(state, cfg_parent, spec, false)
-                && let Some(loaded) =
-                    load_tsconfig_recursive(state, &ext_path, Some(target_config), depth + 1)
-            {
-                if loaded.effective_base_url.is_some() {
-                    inherited_base_url = loaded.effective_base_url;
-                }
-                for rule in loaded.rules {
-                    out.set_rule(rule);
-                }
+            if let Some(ext_path) = resolve_local_tsconfig_path(state, cfg_parent, spec, false) {
+                load_tsconfig_recursive(state, &ext_path, project, depth + 1);
             }
         }
     }
-
-    let base_url = own_base_url.or(inherited_base_url);
-    let effective_base_for_paths = base_url.as_deref().unwrap_or(&own_config_dir);
-    if let Some(paths_obj) = compiler_opts
-        .and_then(|o| o.get("paths"))
-        .and_then(Value::as_object)
+    if canon_cfg
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case("jsconfig.json"))
     {
-        for (pattern, raw_targets) in paths_obj {
-            let Some(arr) = raw_targets.as_array() else {
-                continue;
-            };
-            let targets: Vec<TsPathTarget> = arr
-                .iter()
-                .filter_map(Value::as_str)
-                .filter_map(|raw_target| {
-                    expand_ts_path_target(raw_target, effective_base_for_paths, target_config_dir)
-                })
-                .collect();
-            out.set_rule(TsPathRule {
-                pattern: WildcardPattern::from_pattern(pattern),
-                targets,
-            });
-        }
+        project.allow_js = Some(true);
     }
-    if let Some((concrete_path, child_dir)) = concrete_config
-        && concrete_path != canon_cfg
-        && is_posix_path_in_dir(child_dir, &own_config_dir)
-        && !state
-            .inherited_by
-            .get(concrete_path)
-            .is_some_and(|dirs| dirs.iter().any(|dir| is_posix_path_in_dir(child_dir, dir)))
-    {
-        // The child already carries this project's effective rules. Do not
-        // retry the original project if an overriding alias has no target.
-        let dirs = state.inherited_by.entry(canon_cfg.to_owned()).or_default();
-        if !dirs.iter().any(|dir| dir == child_dir) {
-            dirs.push(child_dir.to_string());
-        }
-    }
-    out.dir = own_config_dir;
-    out.effective_base_url = base_url;
-    Some(out)
+    project.apply_config(&val, &config_dir(state.canon_root, canon_cfg));
+    Some(val)
 }
 
 pub(super) fn load_tsconfig_paths(
@@ -645,11 +817,8 @@ pub(super) fn load_tsconfig_paths(
         manifests,
         visited_concrete: HashSet::new(),
         projects: Vec::new(),
-        inherited_by: HashMap::new(),
         active_stack: HashSet::new(),
         parsed_cache: HashMap::new(),
-        watched_configs: Vec::new(),
-        watched_seen: HashSet::new(),
         remaining_visits: MAX_TSCONFIG_VISITS,
     };
 
@@ -698,44 +867,16 @@ pub(super) fn load_tsconfig_paths(
         }
     }
 
-    let mut rules = Vec::new();
-    let mut explicit_base_urls = Vec::new();
-    for (path, project) in state.projects {
-        let scope = Arc::new(TsProjectScope {
-            dir: project.dir,
-            inherited_by: state.inherited_by.remove(&path).unwrap_or_default(),
-        });
-        rules.extend(
-            project
-                .rules
-                .into_iter()
-                .map(|rule| (Arc::clone(&scope), rule)),
-        );
-        if let Some(base) = project.effective_base_url {
-            explicit_base_urls.push((scope, base));
-        }
-    }
-    rules.sort_by(|(scope_a, a), (scope_b, b)| {
-        scope_b
-            .dir
-            .len()
-            .cmp(&scope_a.dir.len())
-            .then_with(|| {
-                a.pattern
-                    .prefix_specificity_key()
-                    .cmp(&b.pattern.prefix_specificity_key())
-            })
-            .then_with(|| scope_a.dir.cmp(&scope_b.dir))
-    });
-    explicit_base_urls.sort_by_key(|(scope, _)| std::cmp::Reverse(scope.dir.len()));
-
-    if explicit_base_urls.is_empty() && rules.is_empty() && state.watched_configs.is_empty() {
-        return None;
-    }
-
-    Some(TsConfigPaths {
-        explicit_base_urls,
-        rules,
-        watched_configs: state.watched_configs,
+    (!state.projects.is_empty()).then(|| TsConfigPaths {
+        has_scoped_paths: state.projects.iter().any(|project| {
+            (!project.rules.is_empty() || project.base_url.is_some())
+                && (project.files.is_some()
+                    || project.include.is_some()
+                    || project.exclude.is_some()
+                    || project.declaration_dir.is_some()
+                    || project.out_dir.is_some()
+                    || !project.dir.is_empty())
+        }),
+        projects: state.projects.into(),
     })
 }

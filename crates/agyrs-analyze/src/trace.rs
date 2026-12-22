@@ -272,9 +272,10 @@ fn reuse_cached_resolver(
     }
     // Even files outside trace's language set can shadow a target, e.g.
     // api.vue before api/index.ts. Use exactly the cold walk's candidates.
-    if !catalog
-        .symmetric_difference(&known)
-        .any(|path| is_trace_config(path))
+    if !cached.has_workspace_patterns()
+        && !catalog
+            .symmetric_difference(&known)
+            .any(|path| is_trace_config(path))
     {
         return Ok((Arc::new(cached.with_updated_known_files(known)), true));
     }
@@ -342,7 +343,9 @@ fn resolve_for_root(
     };
     let manifests = can_store.then(|| snapshot_trace_manifests(root, &known));
     let built = Arc::new(ImportResolver::build(root, known));
-    if let Some(manifests) = manifests {
+    if let Some(manifests) = manifests
+        && built.cacheable
+    {
         link_cache.store_resolver(root.to_path_buf(), Arc::clone(&built), manifests);
     }
     built
@@ -660,6 +663,149 @@ mod tests {
         assert!(warm.reverse_issues.contains("ambiguous calls skipped"));
         ws.write("a.ts", "function earlier() {}\n");
         assert_edge(&checked_scan(&ws, &engine, 2), "other", "two.ts", 2);
+    }
+
+    #[test]
+    fn trace_inherits_ts_paths_through_indirect_imports_and_forgets_removed_edges() {
+        let ws = TempDirGuard::new("trace-indirect-ts");
+        ws.write(
+            "tsconfig.json",
+            r#"{"files":["main.ts"],"compilerOptions":{"paths":{"@app/*":["./backend/*"]}}}"#,
+        );
+        ws.write(
+            "main.ts",
+            "import {worker} from './worker';\nfunction start(){worker()}",
+        );
+        ws.write(
+            "worker.ts",
+            "import {item} from '@app/item';\nexport function worker(){item()}",
+        );
+        ws.write("backend/item.ts", "export function item(){}");
+        ws.write("frontend/item.ts", "export function item(){}");
+        let engine = WorkspaceEngine::new_default();
+        assert_edge(
+            &checked_scan(&ws, &engine, 2),
+            "worker",
+            "backend/item.ts",
+            1,
+        );
+        assert_edge(&checked_scan(&ws, &engine, 0), "start", "worker.ts", 2);
+        ws.write("main.ts", "function start(){}\n");
+        engine.invalidate_paths(&[ws.path().join("main.ts")]);
+        let graph = checked_scan(&ws, &engine, 1);
+        assert!(graph.reverse_issues.contains("ambiguous calls skipped"));
+    }
+
+    #[test]
+    fn trace_uses_the_selected_ts_project_for_a_shared_worker() {
+        let ws = TempDirGuard::new("trace-shared-ts");
+        ws.write(
+            "tsconfig.json",
+            r#"{"files":[],"references":[{"path":"./frontend.json"},{"path":"./backend.json"}]}"#,
+        );
+        let configure = |project: &str, include: &[&str]| {
+            let config = serde_json::json!({
+                "files": [format!("{project}.ts")],
+                "include": include,
+                "compilerOptions": {"paths": {"@app/*": [format!("./{project}/*")]}}
+            });
+            ws.write(&format!("{project}.json"), &config.to_string());
+        };
+        for project in ["frontend", "backend"] {
+            configure(project, &[]);
+            ws.write(
+                &format!("{project}.ts"),
+                &format!("import {{worker}} from './worker';\nfunction {project}(){{worker()}}"),
+            );
+            ws.write(&format!("{project}/item.ts"), "export function item(){}");
+        }
+        ws.write(
+            "worker.ts",
+            "import * as api from './api';\nexport function worker(){api.run()}",
+        );
+        ws.write("api.ts", "export {item as run} from '@app/item';");
+        let engine = WorkspaceEngine::new_default();
+        let trace = |entry: &str, explicit_path: bool| {
+            let path = canonicalize_best_effort(&ws.path().join(format!("{entry}.ts")));
+            let scan = Scan::prepare(
+                &[ws.path().to_owned()],
+                &TreeSitterAstAnalyzer,
+                Some(&engine),
+                ScanOptions {
+                    forward: true,
+                    start_path: explicit_path.then_some(&path),
+                    ..Default::default()
+                },
+                Instant::now() + Duration::from_secs(5),
+                &|| false,
+            )
+            .unwrap();
+            let start = scan
+                .graph()
+                .functions
+                .iter()
+                .position(|f| f.definition.name == entry)
+                .unwrap();
+            let graph = scan
+                .finish(Some(Forward {
+                    start,
+                    depth: 2,
+                    limit: 10,
+                }))
+                .unwrap();
+            assert_edge(&graph, entry, "worker.ts", 2);
+            graph
+        };
+        let check_entries = || {
+            for (entry, explicit_path) in [
+                ("frontend", true),
+                ("backend", true),
+                ("frontend", false),
+                ("backend", false),
+            ] {
+                assert_edge(
+                    &trace(entry, explicit_path),
+                    "worker",
+                    &format!("{entry}/item.ts"),
+                    1,
+                );
+            }
+        };
+        check_entries();
+        let graph = scan(&ws);
+        let worker = graph
+            .functions
+            .iter()
+            .find(|f| f.definition.name == "worker")
+            .unwrap();
+        assert!(worker.outgoing.is_empty());
+        for project in ["frontend", "backend"] {
+            configure(project, &["worker.ts", "api.ts"]);
+        }
+        check_entries();
+        assert_edge(&scan(&ws), "worker", "frontend/item.ts", 1);
+        let _frontend_cache = trace("frontend", false);
+
+        let pathless = Scan::prepare(
+            &[ws.path().to_owned()],
+            &TreeSitterAstAnalyzer,
+            Some(&engine),
+            ScanOptions::default(),
+            Instant::now() + Duration::from_secs(5),
+            &|| false,
+        )
+        .unwrap();
+        let backend = pathless
+            .graph()
+            .functions
+            .iter()
+            .position(|function| function.definition.name == "backend")
+            .unwrap();
+        let reverse = pathless.finish_with_start(None, Some(backend)).unwrap();
+        assert_edge(&reverse, "worker", "backend/item.ts", 1);
+
+        configure("backend", &[]);
+        assert_edge(&trace("backend", true), "worker", "frontend/item.ts", 1);
     }
 
     #[test]

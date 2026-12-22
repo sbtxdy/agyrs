@@ -199,6 +199,395 @@ async fn dep_graph_resolves_same_alias_from_last_tsconfig_parent_or_local_overri
 }
 
 #[tokio::test]
+async fn dep_graph_replaces_the_whole_paths_table_and_uses_the_final_base_url() {
+    let dir = TempDirGuard::new("dep-ts-paths-replacement");
+    dir.write(
+        "frontend.json",
+        r#"{"compilerOptions":{"paths":{"@app/item":["./frontend/item.ts"],"@old/*":["./frontend/*"]}}}"#,
+    );
+    dir.write(
+        "backend/paths.json",
+        r#"{"compilerOptions":{"paths":{"@app/*":["./*"]}}}"#,
+    );
+    for folder in ["frontend", "backend", "local"] {
+        dir.write(&format!("{folder}/item.ts"), "export const value = 1;\n");
+    }
+    dir.write("main.ts", "import '@app/item';\nimport '@old/item';\n");
+    for (options, expected, external) in [
+        (json!({}), "(1): backend/item.ts", "(1): @old/item"),
+        (
+            json!({"baseUrl": "./local"}),
+            "(1): local/item.ts",
+            "(1): @old/item",
+        ),
+        (
+            json!({"paths": {}}),
+            "(0): (none)",
+            "(2): @app/item, @old/item",
+        ),
+        (
+            json!({"paths": null}),
+            "(0): (none)",
+            "(2): @app/item, @old/item",
+        ),
+        (
+            json!({"paths": {"@app/item": ["./missing.ts"], "@app/*": ["./frontend/*"]}}),
+            "(0): (none)",
+            "(2): @app/item, @old/item",
+        ),
+    ] {
+        dir.write(
+            "tsconfig.json",
+            &json!({
+                "extends": ["./frontend.json", "./backend/paths.json"],
+                "compilerOptions": options
+            })
+            .to_string(),
+        );
+        let out = run_dep_graph(
+            json!({"paths": ["main.ts"], "direction": "deps", "include_external": true}),
+            dir.path(),
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert!(
+            out.text.contains(&format!("Upstream (deps) {expected}"))
+                && out.text.contains(&format!("External {external}")),
+            "{options}\n{}",
+            out.text
+        );
+    }
+}
+
+#[tokio::test]
+async fn dep_graph_keeps_paths_for_indirect_imports_outside_the_root_file_list() {
+    let dir = TempDirGuard::new("dep-ts-indirect");
+    dir.write("src/main.ts", "import './worker';\n");
+    dir.write("src/unused.ts", "import '@app/item';\n");
+    dir.write("frontend.ts", "export {};\n");
+    dir.write("frontend/item.ts", "export const item = 2;\n");
+    dir.write("src/worker.ts", "import '@app/item';\n");
+    dir.write("lib/item.ts", "export const item = 1;\n");
+    let engine = agyrs_core::workspace::WorkspaceEngine::global();
+    let backend =
+        json!({"files": ["src/main.ts"], "compilerOptions": {"paths": {"@app/*": ["./lib/*"]}}});
+    dir.write("back.json", &backend.to_string());
+    dir.write(
+        "front.json",
+        r#"{"files":["frontend.ts"],"compilerOptions":{"paths":{"@app/*":["./frontend/*"]}}}"#,
+    );
+    for config in [
+        backend,
+        json!({"include": ["src/main.ts"], "compilerOptions": {"paths": {"@app/*": ["./lib/*"]}}}),
+        json!({"files": [], "references": [{"path":"./front.json"}, {"path":"./back.json"}]}),
+    ] {
+        dir.write("tsconfig.json", &config.to_string());
+        for workspace_engine in [None, Some(engine)] {
+            for (start, direction, destination) in [
+                ("src/main.ts", "deps", "lib/item.ts"),
+                ("lib/item.ts", "rdeps", "src/main.ts"),
+            ] {
+                let graph = run_dep_graph(
+                    json!({"paths": [start], "direction": direction, "depth": 3}),
+                    dir.path(),
+                    ToolRuntimeConfig {
+                        workspace_engine,
+                        ..Default::default()
+                    },
+                    Arc::new(TreeSitterAstAnalyzer),
+                )
+                .await;
+                assert!(
+                    graph.text.contains(&format!("[d2] {destination}"))
+                        && !graph.text.contains("unused.ts")
+                        && !graph.text.contains("frontend/item.ts"),
+                    "{config}\n{}",
+                    graph.text
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn dep_graph_preserves_each_project_through_shared_indirect_modules() {
+    let dir = TempDirGuard::new("dep-ts-shared");
+    dir.write(
+        "tsconfig.json",
+        r#"{"files":[],"references":[{"path":"./front.json"},{"path":"./back.json"}]}"#,
+    );
+    for name in ["front", "back"] {
+        dir.write(&format!("{name}.ts"), "import './shared';\n");
+        dir.write(&format!("{name}/item.ts"), "export {};\n");
+    }
+    dir.write("shared.ts", "import './worker';\n");
+    let engine = agyrs_core::workspace::WorkspaceEngine::global();
+    for (prefix, include) in [
+        ("@app", json!([])),
+        (".lib", json!(["shared.ts"])),
+        ("/lib", json!(["shared.ts", "worker.ts"])),
+    ] {
+        for name in ["front", "back"] {
+            dir.write(
+                &format!("{name}.json"),
+                &json!({
+                    "files": [format!("{name}.ts")],
+                    "include": include,
+                    "compilerOptions": {"paths": {(format!("{prefix}/*")): [format!("./{name}/*")]}}
+                })
+                .to_string(),
+            );
+        }
+        dir.write("worker.ts", &format!("import '{prefix}/item';\n"));
+        for workspace_engine in [None, Some(engine)] {
+            for (project, other) in [("back", "front"), ("front", "back")] {
+                let entry = format!("{project}.ts");
+                let item = format!("{project}/item.ts");
+                for (start, direction, target) in [
+                    (&entry, "deps", &item),
+                    (&item, "rdeps", &entry),
+                    (&entry, "both", &item),
+                ] {
+                    let graph = run_dep_graph(
+                        json!({"paths": [start], "direction": direction, "depth": 3}),
+                        dir.path(),
+                        ToolRuntimeConfig {
+                            workspace_engine,
+                            ..Default::default()
+                        },
+                        Arc::new(TreeSitterAstAnalyzer),
+                    )
+                    .await;
+                    assert!(
+                        graph.text.contains(&format!("[d3] {target}"))
+                            && !graph.text.contains(other),
+                        "{prefix}: {}",
+                        graph.text
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn dep_graph_cycles_require_compatible_project_edges() {
+    let dir = TempDirGuard::new("dep-ts-cycles");
+    dir.write(
+        "tsconfig.json",
+        r#"{"files":[],"references":[{"path":"./front.json"},{"path":"./back.json"}]}"#,
+    );
+    for name in ["front", "back"] {
+        dir.write(&format!("{name}.ts"), "import './a'; import './b';\n");
+    }
+    dir.write("a.ts", "import '@nextA';\n");
+    dir.write("b.ts", "import '@nextB';\n");
+    dir.write("end.ts", "export {};\n");
+    let config = |entry: &str, a: &str, b: &str| {
+        json!({"files": [entry], "compilerOptions": {"paths": {"@nextA": [a], "@nextB": [b]}}})
+            .to_string()
+    };
+    dir.write("back.json", &config("back.ts", "./end.ts", "./a.ts"));
+    for (target, cycles) in [("./end.ts", 0), ("./a.ts", 1)] {
+        dir.write("front.json", &config("front.ts", "./b.ts", target));
+        for (paths, expected) in [
+            (json!(["front.ts"]), cycles),
+            (json!(["back.ts"]), 0),
+            (json!(["front.ts", "back.ts"]), cycles),
+        ] {
+            let result = run_dep_graph(
+                json!({"paths": paths, "direction":"deps", "depth":3, "detect_cycles":true}),
+                dir.path(),
+                ToolRuntimeConfig::default(),
+                Arc::new(TreeSitterAstAnalyzer),
+            )
+            .await;
+            assert!(
+                result.text.contains(&format!("| Cycles: {expected}")),
+                "{}",
+                result.text
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn dep_graph_scopes_same_dir_tsconfig_references_by_source() {
+    let dir = TempDirGuard::new("dep-ts-project-files");
+    dir.write(
+        "tsconfig.json",
+        r#"{
+            "files": [],
+            "references": [{"path": "./frontend.json"}, {"path": "./backend.json"}],
+            "compilerOptions": {"paths": {"@app/*": ["./frontend/*"]}}
+        }"#,
+    );
+    dir.write(
+        "frontend.json",
+        r#"{
+            "include": ["src/**/*.ts"],
+            "exclude": ["src/backend", "src/entry.ts"],
+            "compilerOptions": {"paths": {"@app/item": ["./frontend/item.ts"]}}
+        }"#,
+    );
+    dir.write(
+        "configs/backend.json",
+        r#"{
+            "include": ["../src/backend/**/*.ts"],
+            "files": ["../src/entry.ts"],
+            "exclude": ["../src/entry.ts"]
+        }"#,
+    );
+    dir.write(
+        "backend.json",
+        r#"{
+            "extends": "./configs/backend.json",
+            "compilerOptions": {"paths": {"@app/*": ["./backend/*"]}}
+        }"#,
+    );
+    dir.write("frontend/item.ts", "export const value = 1;\n");
+    dir.write("backend/item.ts", "export const value = 2;\n");
+    let cases = [
+        ("src/frontend/main.ts", "(1): frontend/item.ts"),
+        ("src/backend/main.ts", "(1): backend/item.ts"),
+        // A direct files entry is independent of include and exclude.
+        ("src/entry.ts", "(1): backend/item.ts"),
+        ("other.ts", "(0): (none)"),
+    ];
+    for (source, _) in cases {
+        dir.write(source, "import '@app/item';\n");
+    }
+    let graph = |source: &str| {
+        run_dep_graph(
+            json!({"paths": [source], "direction": "deps"}),
+            dir.path(),
+            ToolRuntimeConfig {
+                workspace_engine: Some(agyrs_core::workspace::WorkspaceEngine::global()),
+                ..Default::default()
+            },
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+    };
+    for (source, expected) in cases {
+        let out = graph(source).await;
+        assert!(
+            out.text.contains(&format!("Upstream (deps) {expected}")),
+            "{source}\n{}",
+            out.text
+        );
+    }
+
+    // Changing only a nonstandard base config must refresh project membership.
+    dir.write("configs/backend.json", r#"{"include":["../other.ts"]}"#);
+    let moved = graph("other.ts").await;
+    assert!(
+        moved.text.contains("Upstream (deps) (1): backend/item.ts"),
+        "{}",
+        moved.text
+    );
+}
+
+#[tokio::test]
+async fn dep_graph_selects_tsconfig_after_inherited_filters_and_js_defaults() {
+    let dir = TempDirGuard::new("dep-ts-source-filters");
+    dir.write(
+        "tsconfig.json",
+        r#"{"files":[],"references":[{"path":"./frontend.json"},{"path":"./backend.json"}]}"#,
+    );
+    dir.write(
+        "backend.json",
+        r#"{
+            "include": ["src/backend"],
+            "compilerOptions": {"allowJs": true, "paths": {"@app/*": ["./backend/*"]}}
+        }"#,
+    );
+    dir.write("frontend/item.ts", "export const value = 1;\n");
+    dir.write("backend/item.ts", "export const value = 2;\n");
+    dir.write("src/backend/main.ts", "import '@app/item';\n");
+    dir.write("src/backend/entry.js", "import '@app/item';\n");
+    dir.write("src/other.ts", "export {};\n");
+    let output = json!({"include": ["../src"], "compilerOptions": {"outDir": "../src/backend"}});
+    let src = json!({"include": ["../src"]});
+    for (base, mut child, file, project) in [
+        (output.clone(), json!({}), "main.ts", "backend"),
+        (
+            output.clone(),
+            json!({"exclude": []}),
+            "main.ts",
+            "frontend",
+        ),
+        (
+            output,
+            json!({"compilerOptions": {"outDir": "./dist"}}),
+            "main.ts",
+            "frontend",
+        ),
+        (
+            json!({"include": ["../src"], "compilerOptions": {"declarationDir": "../src/backend"}}),
+            json!({}),
+            "main.ts",
+            "backend",
+        ),
+        (
+            src.clone(),
+            json!({"include": null, "files": ["src/other.ts"]}),
+            "main.ts",
+            "backend",
+        ),
+        (
+            json!({"files": ["../src/backend/main.ts"]}),
+            json!({"files": null, "include": ["src/other.ts"]}),
+            "main.ts",
+            "backend",
+        ),
+        (
+            json!({"exclude": ["../src/backend"]}),
+            json!({"exclude": null, "include": ["src"]}),
+            "main.ts",
+            "frontend",
+        ),
+        (src.clone(), json!({}), "entry.js", "backend"),
+        (
+            src.clone(),
+            json!({"compilerOptions": {"allowJs": false, "checkJs": true}}),
+            "entry.js",
+            "backend",
+        ),
+        (
+            src.clone(),
+            json!({"files": ["src/backend/entry.js"], "exclude": ["src/backend"]}),
+            "entry.js",
+            "frontend",
+        ),
+        (
+            src,
+            json!({"compilerOptions": {"checkJs": true}}),
+            "entry.js",
+            "frontend",
+        ),
+    ] {
+        dir.write("configs/base.json", &base.to_string());
+        child["extends"] = json!("./configs/base.json");
+        child["compilerOptions"]["paths"] = json!({"@app/*": ["./frontend/*"]});
+        dir.write("frontend.json", &child.to_string());
+        let out = run_dep_graph(
+            json!({"paths": [format!("src/backend/{file}")], "direction": "deps"}),
+            dir.path(),
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert!(
+            out.text
+                .contains(&format!("Upstream (deps) (1): {project}/item.ts")),
+            "{base} {child} {file}\n{}",
+            out.text
+        );
+    }
+}
+
+#[tokio::test]
 async fn dep_graph_does_not_retry_a_shadowed_alias_from_an_indexed_parent() {
     let dir = TempDirGuard::new("dep-ts-indexed-parent");
     dir.write("old/item.ts", "export const value = 1;\n");
@@ -227,8 +616,8 @@ async fn dep_graph_does_not_retry_a_shadowed_alias_from_an_indexed_parent() {
         )
         .await;
         assert!(
-            out.text.contains("External (1): @app/item")
-                && out.text.contains("Upstream (deps) (1): old/util.ts"),
+            out.text.contains("External (2): @app/item, @shared/util")
+                && out.text.contains("Upstream (deps) (0): (none)"),
             "{root}\n{}",
             out.text
         );
@@ -245,12 +634,9 @@ async fn dep_graph_recovers_tsconfig_and_extends_after_manifest_unlock() {
         let dir = TempDirGuard::new("dep-tsconfig-unlock");
         dir.write(
             "tsconfig.base.json",
-            r#"{"compilerOptions":{"paths":{"@shared/*":["./shared/*"]}}}"#,
+            r#"{"compilerOptions":{"paths":{"@shared/*":["./shared/*"],"@app/*":["./src/*"]}}}"#,
         );
-        dir.write(
-            "tsconfig.json",
-            r#"{"extends":"./tsconfig.base.json","compilerOptions":{"paths":{"@app/*":["./src/*"]}}}"#,
-        );
+        dir.write("tsconfig.json", r#"{"extends":"./tsconfig.base.json"}"#);
         dir.write("shared/util.ts", "export const util = 1;\n");
         dir.write("src/item.ts", "export const item = 2;\n");
         dir.write(
@@ -348,13 +734,13 @@ async fn dep_graph_applies_same_dir_referenced_tsconfig_overrides_over_extended_
     for (target, expected_upstream, expected_external) in [
         (
             "./new/*",
-            "Upstream (deps) (2): new/item.ts, shared/util.ts",
-            "External (0): (none)",
+            "Upstream (deps) (1): new/item.ts",
+            "External (1): @shared/util",
         ),
         (
             "./missing/*",
-            "Upstream (deps) (1): shared/util.ts",
-            "External (1): @app/item",
+            "Upstream (deps) (0): (none)",
+            "External (2): @app/item, @shared/util",
         ),
     ] {
         dir.write(
@@ -385,6 +771,59 @@ async fn dep_graph_applies_same_dir_referenced_tsconfig_overrides_over_extended_
             out.text
         );
     }
+}
+
+#[tokio::test]
+async fn dep_graph_prefers_referenced_tsconfig_files_over_another_projects_include() {
+    let dir = TempDirGuard::new("dep-ts-files-over-include");
+    dir.write(
+        "tsconfig.json",
+        r#"{
+  "files": [],
+  "references": [
+    { "path": "./tsconfig.files.json" },
+    { "path": "./tsconfig.include.json" }
+  ]
+}"#,
+    );
+    dir.write(
+        "tsconfig.files.json",
+        r#"{
+  "files": ["src/main.ts"],
+  "compilerOptions": { "paths": { "@item": ["./files/item.ts"] } }
+}"#,
+    );
+    dir.write(
+        "tsconfig.include.json",
+        r#"{
+  "include": ["src/**/*.ts"],
+  "compilerOptions": { "paths": { "@item": ["./include/item.ts"] } }
+}"#,
+    );
+    dir.write("src/main.ts", "import '@item';\n");
+    dir.write("files/item.ts", "export const fromFiles = 1;\n");
+    dir.write("include/item.ts", "export const fromInclude = 2;\n");
+
+    let out = run_dep_graph(
+        json!({
+            "paths": ["src/main.ts"],
+            "direction": "deps",
+            "include_external": true
+        }),
+        dir.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+
+    assert!(!out.is_error, "{}", out.text);
+    assert!(
+        out.text.contains("Upstream (deps) (1): files/item.ts")
+            && !out.text.contains("include/item.ts")
+            && !out.text.contains("@item"),
+        "explicit files must own the source over another referenced project's include:\n{}",
+        out.text
+    );
 }
 
 #[tokio::test]

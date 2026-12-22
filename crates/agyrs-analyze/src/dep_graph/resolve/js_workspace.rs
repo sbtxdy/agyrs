@@ -133,7 +133,11 @@ fn compile_exclude_set(excludes: &[String]) -> GlobSet {
     builder.build().unwrap_or_else(|_| GlobSet::empty())
 }
 
-fn expand_workspace_patterns(root: &Path, raw_patterns: &[String]) -> BTreeSet<String> {
+fn expand_workspace_patterns(
+    root: &Path,
+    raw_patterns: &[String],
+    manifests: &mut ManifestReader,
+) -> BTreeSet<String> {
     let mut includes = Vec::new();
     let mut excludes = Vec::new();
     for raw in raw_patterns {
@@ -149,6 +153,17 @@ fn expand_workspace_patterns(root: &Path, raw_patterns: &[String]) -> BTreeSet<S
     }
     let exclude_set = compile_exclude_set(&excludes);
     let mut matched_dirs = BTreeSet::new();
+    // A removed ignored manifest can reappear without a catalog event. Bound
+    // negative probes separately so empty glob matches never displace packages.
+    let probe_limit = manifests.extra_configs.len() + MAX_WORKSPACE_PACKAGES;
+    let mut has_manifest = |dir: &Path| {
+        let path = dir.join("package.json");
+        if path.is_file() {
+            return true;
+        }
+        manifests.watch_missing(path, probe_limit);
+        false
+    };
 
     for inc in &includes {
         if matched_dirs.len() >= MAX_WORKSPACE_PACKAGES {
@@ -168,7 +183,7 @@ fn expand_workspace_patterns(root: &Path, raw_patterns: &[String]) -> BTreeSet<S
             if let Some(norm_dir) = normalize_rel_posix(&static_prefix)
                 && !norm_dir.is_empty()
                 && !exclude_set.is_match(&norm_dir)
-                && root.join(&norm_dir).join("package.json").is_file()
+                && has_manifest(&root.join(&norm_dir))
             {
                 matched_dirs.insert(norm_dir);
             }
@@ -205,7 +220,7 @@ fn expand_workspace_patterns(root: &Path, raw_patterns: &[String]) -> BTreeSet<S
             if !dir_rel.is_empty()
                 && inc_matcher.is_match(&dir_rel)
                 && !exclude_set.is_match(&dir_rel)
-                && dir_abs.join("package.json").is_file()
+                && has_manifest(&dir_abs)
             {
                 matched_dirs.insert(dir_rel.clone());
             }
@@ -323,9 +338,16 @@ fn parse_package_exports(exports_val: &Value) -> Vec<JsExportRule> {
 fn parse_workspace_package(
     root: &Path,
     dir_rel: &str,
+    known_files: &HashSet<String>,
     manifests: &mut ManifestReader,
 ) -> Option<JsWorkspacePackage> {
-    let content = manifests.read(&root.join(dir_rel).join("package.json"))?;
+    let rel = join_posix(dir_rel, "package.json");
+    let path = root.join(&rel);
+    let content = if known_files.contains(&rel) {
+        manifests.read(&path)
+    } else {
+        manifests.read_config(&path)
+    }?;
     let val: Value = serde_json::from_str(&content).ok()?;
     let name = val
         .get("name")
@@ -355,8 +377,9 @@ fn parse_workspace_package(
 
 pub(super) fn discover_js_workspaces(
     root: &Path,
+    known_files: &HashSet<String>,
     manifests: &mut ManifestReader,
-) -> HashMap<String, JsWorkspacePackage> {
+) -> Option<HashMap<String, JsWorkspacePackage>> {
     let mut patterns = load_package_json_workspaces(root, manifests);
     if let Some(yaml) = manifests.read(&root.join("pnpm-workspace.yaml")) {
         for p in parse_pnpm_workspace_yaml(&yaml) {
@@ -364,16 +387,16 @@ pub(super) fn discover_js_workspaces(
         }
     }
     if patterns.is_empty() {
-        return HashMap::new();
+        return None;
     }
 
     let mut packages = HashMap::new();
-    for dir_rel in expand_workspace_patterns(root, &patterns) {
-        if let Some(pkg) = parse_workspace_package(root, &dir_rel, manifests) {
+    for dir_rel in expand_workspace_patterns(root, &patterns, manifests) {
+        if let Some(pkg) = parse_workspace_package(root, &dir_rel, known_files, manifests) {
             packages.entry(pkg.name.clone()).or_insert(pkg);
         }
     }
-    packages
+    Some(packages)
 }
 
 fn split_npm_package_specifier(spec: &str) -> Option<(&str, Option<&str>)> {
@@ -432,11 +455,9 @@ impl ImportResolver {
         source_rel: &str,
         cleaned: &str,
     ) -> Option<String> {
-        if self.js_workspaces.is_empty() {
-            return None;
-        }
+        let packages = self.js_workspaces.as_ref()?;
         let (pkg_name, subpath) = split_npm_package_specifier(cleaned)?;
-        let pkg = self.js_workspaces.get(pkg_name)?;
+        let pkg = packages.get(pkg_name)?;
 
         let resolved = match subpath {
             None => pkg

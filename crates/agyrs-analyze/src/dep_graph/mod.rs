@@ -735,6 +735,7 @@ fn execute_full_dep_graph_disk(
     );
     all_files.sort_unstable();
     FullDepGraphSnapshot {
+        projects: built.projects,
         forward_edges: built.forward_edges,
         reverse_edges: built.reverse_edges,
         all_files,
@@ -750,44 +751,19 @@ pub(crate) fn expand_dep_closure(
     depth: usize,
     graph: &FullDepGraphSnapshot,
 ) -> BTreeMap<String, usize> {
-    let mut visited: HashSet<String> = seeds.iter().cloned().collect();
-    let mut frontier: Vec<String> = Vec::new();
-    let mut seen_frontier: HashSet<String> = HashSet::new();
-    for s in seeds {
-        if seen_frontier.insert(s.clone()) {
-            frontier.push(s.clone());
-        }
-    }
-    let mut discovered: BTreeMap<String, usize> = BTreeMap::new();
-    for hop in 1..=depth {
-        let mut next: Vec<String> = Vec::new();
-        for cur in &frontier {
-            if direction.include_deps()
-                && let Some(nbs) = graph.forward_edges.get(cur)
-            {
-                for nb in nbs {
-                    if visited.insert(nb.clone()) {
-                        discovered.insert(nb.clone(), hop);
-                        next.push(nb.clone());
-                    }
-                }
+    let mut discovered = BTreeMap::new();
+    graph::bfs_visit(
+        seeds.iter().map(String::as_str),
+        direction.include_deps().then_some(&graph.forward_edges),
+        direction.include_rdeps().then_some(&graph.reverse_edges),
+        &graph.projects,
+        depth,
+        |path, hops| {
+            if hops > 0 {
+                discovered.insert(path.to_owned(), hops);
             }
-            if direction.include_rdeps()
-                && let Some(nbs) = graph.reverse_edges.get(cur)
-            {
-                for nb in nbs {
-                    if visited.insert(nb.clone()) {
-                        discovered.insert(nb.clone(), hop);
-                        next.push(nb.clone());
-                    }
-                }
-            }
-        }
-        if next.is_empty() {
-            break;
-        }
-        frontier = next;
-    }
+        },
+    );
     discovered
 }
 
@@ -890,8 +866,12 @@ fn execute_disk_graph(
     scan_truncated |= built.scan_truncated;
 
     if let Some(reached) = reverse {
-        reached.distances =
-            graph::reverse_distances(&focus_files, &built.reverse_edges, opts.depth);
+        reached.distances = graph::reverse_distances(
+            &focus_files,
+            &built.reverse_edges,
+            &built.projects,
+            opts.depth,
+        );
         reached.scan_truncated = scan_truncated || focus_truncated;
         // The caller consumes `reached`; this output is ignored on the structured path.
         return ToolOutput::ok("dep_graph reverse query complete");

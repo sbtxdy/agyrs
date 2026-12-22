@@ -275,6 +275,82 @@ fn concurrent_cold_fills_merge_only_compatible_entries_and_reject_delete_reinser
     assert!(!state.accepts_batch(populated, &batch("a.ts", 10)));
 }
 
+#[test]
+fn ignored_workspace_manifest_changes_refresh_both_graph_directions() {
+    let ws = TempDirGuard::new("dep-graph-ignored-package");
+    std::fs::create_dir(ws.path().join(".git")).unwrap();
+    let manifest = "packages/ui/package.json";
+    ws.write(".gitignore", "packages/ui/package.json\n");
+    ws.write("package.json", r#"{"workspaces":["packages/*"]}"#);
+    ws.write("app.ts", "import '@app/ui';\n");
+    let root = canonicalize_best_effort(ws.path());
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(&root);
+    assert!(
+        !load(&root, &engine)
+            .reverse_edges
+            .contains_key("packages/ui/v1.ts")
+    );
+    let v1 = r#"{"name":"@app/ui","main":"v1.ts"}"#;
+    ws.write(manifest, v1);
+    ws.write("packages/ui/v1.ts", "export const x = 1;\n");
+    ws.write("packages/ui/v2.ts", "export const x = 2;\n");
+    engine.invalidate_paths(&[
+        root.join("packages/ui/v1.ts"),
+        root.join("packages/ui/v2.ts"),
+    ]);
+    let first = load(&root, &engine);
+    assert!(!repo.read_state().path_to_idx.contains_key(manifest));
+    assert!(first.forward_edges["app.ts"].contains("packages/ui/v1.ts"));
+    assert!(Arc::ptr_eq(&first, &load(&root, &engine)));
+
+    ws.write(manifest, r#"{"name":"@app/ui","main":"v2.ts"}"#);
+    let changed = load(&root, &engine);
+    assert!(changed.forward_edges["app.ts"].contains("packages/ui/v2.ts"));
+    assert!(changed.reverse_edges["packages/ui/v2.ts"].contains("app.ts"));
+    assert!(!changed.reverse_edges.contains_key("packages/ui/v1.ts"));
+    assert!(Arc::ptr_eq(&changed, &load(&root, &engine)));
+
+    std::fs::remove_file(root.join(manifest)).unwrap();
+    assert!(
+        !load(&root, &engine)
+            .reverse_edges
+            .contains_key("packages/ui/v2.ts")
+    );
+    ws.write(manifest, v1);
+    assert_eq!(load(&root, &engine).forward_edges, first.forward_edges);
+}
+
+#[test]
+fn ignored_manifest_reappears_after_missing_probe_budget_is_exhausted() {
+    let ws = TempDirGuard::new("dep-graph-ignored-package-limit");
+    std::fs::create_dir(ws.path().join(".git")).unwrap();
+    let manifest = "packages/ui/package.json";
+    ws.write(".gitignore", "packages/ui/package.json\n");
+    let mut patterns: Vec<_> = (0..512).map(|i| format!("packages/{i}")).collect();
+    patterns.push("packages/ui".to_string());
+    ws.write(
+        "package.json",
+        &serde_json::json!({"workspaces":patterns}).to_string(),
+    );
+    ws.write("app.ts", "import '@app/ui';\n");
+    ws.write("packages/ui/index.ts", "export const x = 1;\n");
+    let root = canonicalize_best_effort(ws.path());
+    let engine = WorkspaceEngine::new_default();
+    let package = r#"{"name":"@app/ui"}"#;
+    let linked = || {
+        load(&root, &engine)
+            .reverse_edges
+            .contains_key("packages/ui/index.ts")
+    };
+    ws.write(manifest, package);
+    assert!(linked());
+    std::fs::remove_file(root.join(manifest)).unwrap();
+    assert!(!linked());
+    ws.write(manifest, package);
+    assert!(linked());
+}
+
 fn write_base(ws: &TempDirGuard, dir: &str) {
     let config = serde_json::json!({
         "compilerOptions": {"baseUrl": ".", "paths": {"@app/*": [format!("{dir}/*")]}}

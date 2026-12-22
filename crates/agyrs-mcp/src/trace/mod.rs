@@ -277,7 +277,9 @@ impl Request {
                 depth: self.depth,
                 limit: self.limit,
             });
-            let graph = scan.finish(forward_query).map_err(ToolOutput::err)?;
+            let graph = scan
+                .finish_with_start(forward_query, Some(start))
+                .map_err(ToolOutput::err)?;
             Ok::<_, ToolOutput>((self, graph, start, target))
         })
         .await

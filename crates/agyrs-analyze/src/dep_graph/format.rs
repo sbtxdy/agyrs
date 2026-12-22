@@ -78,7 +78,7 @@ fn format_focus_node(
 ) -> String {
     let mut out = format!("### {display_name}\n");
     if opts.direction.include_deps() {
-        let dep_layers = bfs_layers(focus, graph.forward_edges, opts.depth);
+        let dep_layers = bfs_layers(focus, graph, DepDirection::Deps, opts.depth);
         format_layer_list(
             &mut out,
             "Upstream (deps)",
@@ -88,7 +88,7 @@ fn format_focus_node(
         );
     }
     if opts.direction.include_rdeps() {
-        let rdep_layers = bfs_layers(focus, graph.reverse_edges, opts.depth);
+        let rdep_layers = bfs_layers(focus, graph, DepDirection::Rdeps, opts.depth);
         format_layer_list(
             &mut out,
             "Downstream (rdeps)",
@@ -225,13 +225,13 @@ fn format_focus_node_budgeted(
     if opts.direction.include_deps() {
         sections.push(FocusSubSection::Layers {
             label: "Upstream (deps)",
-            layers: bfs_layers(focus, graph.forward_edges, opts.depth),
+            layers: bfs_layers(focus, graph, DepDirection::Deps, opts.depth),
         });
     }
     if opts.direction.include_rdeps() {
         sections.push(FocusSubSection::Layers {
             label: "Downstream (rdeps)",
-            layers: bfs_layers(focus, graph.reverse_edges, opts.depth),
+            layers: bfs_layers(focus, graph, DepDirection::Rdeps, opts.depth),
         });
     }
     if opts.include_external {
@@ -433,6 +433,7 @@ fn filter_edge_map(map: &BTreeMap<String, BTreeSet<String>>) -> BTreeMap<String,
 
 fn filter_test_nodes(graph: DepGraphView<'_>) -> BuiltDependencyGraph {
     BuiltDependencyGraph {
+        projects: graph.projects.clone(),
         forward_edges: filter_edge_map(graph.forward_edges),
         cycle_forward_edges: filter_edge_map(graph.cycle_forward_edges),
         reverse_edges: filter_edge_map(graph.reverse_edges),
@@ -463,12 +464,7 @@ pub(super) fn render_dep_graph(
         let relevant_nodes = collect_relevant_nodes(focus_files, opts.direction, graph);
         let deps_within_depth =
             collect_deps_within_depth(focus_files, opts.direction, opts.depth, graph);
-        detect_graph_cycles(
-            graph.cycle_forward_edges,
-            focus_set,
-            &relevant_nodes,
-            &deps_within_depth,
-        )
+        detect_graph_cycles(graph, focus_set, &relevant_nodes, &deps_within_depth)
     } else {
         Vec::new()
     };

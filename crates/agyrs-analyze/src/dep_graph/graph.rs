@@ -1,5 +1,6 @@
 //! Dependency graph edge extraction, BFS traversal, and iterative Tarjan SCC cycle detection.
 
+use super::resolve::js_ts::is_ts_source;
 use super::resolve::{ImportResolver, ResolvedImport};
 use super::{DepDirection, DepGraphOpts, MAX_SCAN_FILES};
 use crate::workspace_io::{read_bounded_text, rust_child_module_dir, rust_file_name_and_stem};
@@ -27,9 +28,11 @@ struct ExtractedFileEdges {
     rel_path: String,
     edges: ResolvedFileEdges,
     unreadable: bool,
+    project_imports: Vec<ImportedModule>,
 }
 
 pub(super) struct BuiltDependencyGraph {
+    pub projects: ProjectScopes,
     pub forward_edges: BTreeMap<String, BTreeSet<String>>,
     pub cycle_forward_edges: BTreeMap<String, BTreeSet<String>>,
     pub reverse_edges: BTreeMap<String, BTreeSet<String>>,
@@ -41,6 +44,7 @@ pub(super) struct BuiltDependencyGraph {
 /// Shared by graph readers and `pack`. Writers use copy-on-write while readers exist.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FullDepGraphSnapshot {
+    pub projects: ProjectScopes,
     pub forward_edges: BTreeMap<String, BTreeSet<String>>,
     pub reverse_edges: BTreeMap<String, BTreeSet<String>>,
     pub all_files: Vec<String>,
@@ -50,6 +54,7 @@ pub(crate) struct FullDepGraphSnapshot {
 
 #[derive(Clone, Copy)]
 pub(super) struct DepGraphView<'a> {
+    pub projects: &'a ProjectScopes,
     pub forward_edges: &'a BTreeMap<String, BTreeSet<String>>,
     pub cycle_forward_edges: &'a BTreeMap<String, BTreeSet<String>>,
     pub reverse_edges: &'a BTreeMap<String, BTreeSet<String>>,
@@ -60,6 +65,7 @@ pub(super) struct DepGraphView<'a> {
 impl BuiltDependencyGraph {
     pub(super) fn as_view(&self) -> DepGraphView<'_> {
         DepGraphView {
+            projects: &self.projects,
             forward_edges: &self.forward_edges,
             cycle_forward_edges: &self.cycle_forward_edges,
             reverse_edges: &self.reverse_edges,
@@ -80,10 +86,20 @@ pub(crate) fn resolve_imports_to_edges(
     resolver: &ImportResolver,
     collect_external: bool,
 ) -> ResolvedFileEdges {
+    collect_edges(imports, collect_external, |imp| {
+        resolver.resolve(rel_path, imp)
+    })
+}
+
+fn collect_edges(
+    imports: &[ImportedModule],
+    collect_external: bool,
+    resolve: impl Fn(&ImportedModule) -> ResolvedImport,
+) -> ResolvedFileEdges {
     let mut out = ResolvedFileEdges::default();
     for imp in imports {
         let counts_for_cycle = imp.kind != "mod";
-        match resolver.resolve(rel_path, imp) {
+        match resolve(imp) {
             ResolvedImport::Local(targets) => {
                 for t in targets {
                     if counts_for_cycle {
@@ -101,6 +117,159 @@ pub(crate) fn resolve_imports_to_edges(
     out
 }
 
+/// A shared module may resolve one specifier to different files in different
+/// projects. Keep the union for the repository snapshot, and carry the incoming
+/// project set across shared modules when following a particular path.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProjectScopes {
+    owners: HashMap<String, u128>,
+    targets: HashMap<String, HashMap<String, u128>>,
+}
+
+impl ProjectScopes {
+    pub(super) fn is_empty(&self) -> bool {
+        self.targets.is_empty()
+    }
+
+    fn follow(&self, from: &str, to: &str, active: u128, reverse: bool) -> u128 {
+        if self.is_empty() {
+            return u128::MAX;
+        }
+        let (source, target) = if reverse { (to, from) } else { (from, to) };
+        let edge = self
+            .targets
+            .get(source)
+            .and_then(|targets| targets.get(target))
+            .or_else(|| self.owners.get(source))
+            .copied()
+            .unwrap_or(u128::MAX);
+        let possible = active & edge;
+        if possible == 0
+            || self
+                .owners
+                .get(to)
+                .is_some_and(|mask| mask.count_ones() > 1)
+        {
+            possible
+        } else {
+            // A file with a unique owner starts its own resolution context.
+            u128::MAX
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProjectResolution {
+    pub updates: HashMap<String, ResolvedFileEdges>,
+    pub scopes: ProjectScopes,
+}
+
+impl ProjectResolution {
+    fn record(&mut self, source: String, previous: u128, project: u128, edges: ResolvedFileEdges) {
+        let Some(existing) = self.updates.get_mut(&source) else {
+            self.updates.insert(source, edges);
+            return;
+        };
+        let targets = self.scopes.targets.entry(source).or_insert_with(|| {
+            existing
+                .locals
+                .iter()
+                .map(|t| (t.clone(), previous))
+                .collect()
+        });
+        for target in &edges.locals {
+            *targets.entry(target.clone()).or_default() |= project;
+        }
+        existing.locals.extend(edges.locals);
+        existing.cycle_locals.extend(edges.cycle_locals);
+        existing.externals.extend(edges.externals);
+    }
+}
+
+/// files/include identify roots. Propagate their projects to non-root modules,
+/// revisiting a shared module once per project, including through relative hops.
+pub(crate) fn indirect_ts_edges<'a>(
+    resolver: &ImportResolver,
+    files: impl Iterator<Item = (&'a str, &'a ResolvedFileEdges, &'a [ImportedModule])>,
+) -> ProjectResolution {
+    let mut owners = HashMap::new();
+    let mut pending = HashMap::new();
+    let mut roots = Vec::new();
+    let mut queue = VecDeque::new();
+    for (source, edges, imports) in files {
+        if !is_ts_source(source) {
+            continue;
+        }
+        let eligible = match resolver.ts_projects(source) {
+            Some((project, mask)) if mask.is_power_of_two() => {
+                owners.insert(source, mask);
+                roots.push((project, &edges.locals));
+                continue;
+            }
+            Some((project, mask)) => {
+                // Resolve the default root, but let an importing entry select
+                // another equally applicable project for this shared source.
+                queue.push_back((source.to_owned(), project));
+                Some(mask)
+            }
+            None => None,
+        };
+        pending.insert(source, (edges, imports, eligible));
+    }
+    let mut result = ProjectResolution::default();
+    if !pending.values().any(|(_, imports, _)| !imports.is_empty()) {
+        return result;
+    }
+    for (project, targets) in roots {
+        queue.extend(targets.iter().map(|target| (target.clone(), project)));
+    }
+    while let Some((path, project)) = queue.pop_front() {
+        let Some((&source, &(edges, imports, eligible))) = pending.get_key_value(path.as_str())
+        else {
+            continue;
+        };
+        let reached = owners.entry(source).or_default();
+        let mask = project.mask();
+        if *reached & mask != 0
+            || !eligible.map_or_else(
+                || project.accepts_dependency(source),
+                |allowed| allowed & mask != 0,
+            )
+        {
+            continue;
+        }
+        let previous = *reached;
+        *reached |= mask;
+        let resolved = (!imports.is_empty()).then(|| {
+            collect_edges(imports, true, |imp| {
+                resolver.resolve_js_ts(source, &imp.specifier, Some(project))
+            })
+        });
+        let targets = &resolved.as_ref().unwrap_or(edges).locals;
+        queue.extend(targets.iter().map(|target| (target.clone(), project)));
+        if let Some(resolved) = resolved {
+            result.record(path, previous, mask, resolved);
+        }
+    }
+    // Removing the last importing edge must also clear previously cached aliases.
+    for (source, (_, imports, _)) in pending {
+        if !imports.is_empty() && !result.updates.contains_key(source) {
+            result.updates.insert(
+                source.to_owned(),
+                resolve_imports_to_edges(source, imports, resolver, true),
+            );
+        }
+    }
+    if !result.scopes.targets.is_empty() {
+        result.scopes.owners = owners
+            .into_iter()
+            .filter(|(_, mask)| *mask != 0)
+            .map(|(source, mask)| (source.to_owned(), mask))
+            .collect();
+    }
+    result
+}
+
 fn extract_edges_for_file(
     rel_path: &str,
     abs_path: &Path,
@@ -108,16 +277,22 @@ fn extract_edges_for_file(
     resolver: &ImportResolver,
     collect_external: bool,
 ) -> ExtractedFileEdges {
+    let mut project_imports = Vec::new();
     let edges = read_bounded_text(abs_path, MAX_SOURCE_FILE_BYTES).map(|raw_content| {
         let normalized = agyrs_core::encoding::normalize_crlf_cow(&raw_content);
         let imports = ast_analyzer.extract_imports(abs_path, &normalized);
-        resolve_imports_to_edges(rel_path, &imports, resolver, collect_external)
+        let edges = resolve_imports_to_edges(rel_path, &imports, resolver, collect_external);
+        if resolver.needs_ts_project(rel_path, &imports) {
+            project_imports = imports;
+        }
+        edges
     });
 
     ExtractedFileEdges {
         rel_path: rel_path.to_string(),
         unreadable: edges.is_none(),
         edges: edges.unwrap_or_default(),
+        project_imports,
     }
 }
 
@@ -161,10 +336,12 @@ pub(super) fn build_dependency_graph(
     let mut cycle_forward_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut reverse_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut external_edges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut projects = ProjectResolution::default();
     let mut scan_truncated = resolver.manifest_io_error;
     let mut scanned_files = 0usize;
 
-    if opts.direction == DepDirection::Deps {
+    let mut full_scan = opts.direction != DepDirection::Deps;
+    if !full_scan {
         let mut parsed: HashSet<String> = HashSet::new();
         let mut frontier: Vec<String> = focus_files.to_vec();
         let max_hops = if opts.detect_cycles {
@@ -209,6 +386,14 @@ pub(super) fn build_dependency_graph(
             );
             scan_truncated |= trunc;
             scanned_files += extracted.len();
+            if extracted
+                .iter()
+                .any(|file| !file.project_imports.is_empty())
+            {
+                // The source's project can only be established from its importers.
+                full_scan = true;
+                break;
+            }
 
             let mut next_frontier = Vec::new();
             for item in extracted {
@@ -231,8 +416,23 @@ pub(super) fn build_dependency_graph(
             }
             frontier = next_frontier;
         }
-    } else {
+    }
+    if full_scan {
         let mut all_targets = supported_list;
+        if opts.direction == DepDirection::Deps {
+            forward_edges.clear();
+            cycle_forward_edges.clear();
+            external_edges.clear();
+            let mut paths: Vec<_> = supported_abs_map.keys().collect();
+            paths.sort_unstable();
+            scan_truncated |= paths.len() > MAX_SCAN_FILES;
+            all_targets.extend(
+                paths
+                    .into_iter()
+                    .take(MAX_SCAN_FILES)
+                    .map(|rel| (rel.clone(), supported_abs_map[rel].clone())),
+            );
+        }
         let mut in_list: HashSet<String> = all_targets.iter().map(|(r, _)| r.clone()).collect();
         for f in focus_files {
             if in_list.insert(f.clone())
@@ -252,8 +452,25 @@ pub(super) fn build_dependency_graph(
         );
         scan_truncated |= trunc;
         scanned_files = extracted.len();
-
-        for item in extracted {
+        if extracted
+            .iter()
+            .any(|item| !item.project_imports.is_empty())
+        {
+            projects = indirect_ts_edges(
+                resolver,
+                extracted.iter().map(|item| {
+                    (
+                        item.rel_path.as_str(),
+                        &item.edges,
+                        item.project_imports.as_slice(),
+                    )
+                }),
+            );
+        }
+        for mut item in extracted {
+            if let Some(edges) = projects.updates.remove(&item.rel_path) {
+                item.edges = edges;
+            }
             if opts.include_external && !item.edges.externals.is_empty() {
                 external_edges.insert(item.rel_path.clone(), item.edges.externals);
             }
@@ -273,6 +490,7 @@ pub(super) fn build_dependency_graph(
     }
 
     BuiltDependencyGraph {
+        projects: projects.scopes,
         forward_edges,
         cycle_forward_edges,
         reverse_edges,
@@ -284,32 +502,29 @@ pub(super) fn build_dependency_graph(
 
 pub(super) fn bfs_layers(
     start: &str,
-    adj: &BTreeMap<String, BTreeSet<String>>,
+    graph: DepGraphView<'_>,
+    direction: DepDirection,
     max_depth: usize,
 ) -> Vec<Vec<String>> {
-    let mut visited: HashSet<String> = HashSet::from([start.to_string()]);
-    let mut frontier: Vec<String> = vec![start.to_string()];
     let mut layers: Vec<Vec<String>> = Vec::new();
-
-    for _ in 0..max_depth {
-        let mut next_set: BTreeSet<String> = BTreeSet::new();
-        for node in &frontier {
-            if let Some(neighbors) = adj.get(node) {
-                for nb in neighbors {
-                    if visited.insert(nb.clone()) {
-                        next_set.insert(nb.clone());
-                    }
+    bfs_visit(
+        [start],
+        direction.include_deps().then_some(graph.forward_edges),
+        direction.include_rdeps().then_some(graph.reverse_edges),
+        graph.projects,
+        max_depth,
+        |path, depth| {
+            if depth > 0 {
+                if depth > layers.len() {
+                    layers.resize_with(depth, Vec::new);
                 }
+                layers[depth - 1].push(path.to_owned());
             }
-        }
-        if next_set.is_empty() {
-            break;
-        }
-        let next_vec: Vec<String> = next_set.into_iter().collect();
-        frontier = next_vec.clone();
-        layers.push(next_vec);
+        },
+    );
+    for layer in &mut layers {
+        layer.sort_unstable();
     }
-
     layers
 }
 
@@ -379,28 +594,44 @@ fn canonical_rotate_cycle(mut cycle: Vec<usize>) -> Vec<usize> {
     cycle
 }
 
-fn bfs_visit(
-    seeds: &[String],
-    adj: &BTreeMap<String, BTreeSet<String>>,
+/// A path can reach a shared module again through a different project. Expand
+/// only the new project bits, and report the shortest distance just once.
+pub(super) fn bfs_visit<'a>(
+    seeds: impl IntoIterator<Item = &'a str>,
+    forward: Option<&'a BTreeMap<String, BTreeSet<String>>>,
+    reverse: Option<&'a BTreeMap<String, BTreeSet<String>>>,
+    projects: &ProjectScopes,
     max_depth: usize,
     mut visit: impl FnMut(&str, usize),
-) {
-    let mut visited = HashSet::new();
+) -> HashMap<&'a str, u128> {
+    let mut visited = HashMap::new();
     let mut frontier = Vec::new();
     for seed in seeds {
-        if visited.insert(seed) {
+        if visited.insert(seed, u128::MAX).is_none() {
             visit(seed, 0);
-            frontier.push(seed);
+            frontier.push((seed, u128::MAX));
         }
     }
     for depth in 1..=max_depth {
         let mut next_frontier = Vec::new();
-        for cur in frontier {
-            if let Some(neighbors) = adj.get(cur) {
-                for nb in neighbors {
-                    if visited.insert(nb) {
-                        visit(nb, depth);
-                        next_frontier.push(nb);
+        for (current, active) in frontier {
+            for (edges, reversed) in [(forward, false), (reverse, true)] {
+                let Some(neighbors) = edges.and_then(|map| map.get(current)) else {
+                    continue;
+                };
+                for neighbor in neighbors {
+                    let possible = projects.follow(current, neighbor, active, reversed);
+                    if possible == 0 {
+                        continue;
+                    }
+                    let seen = visited.entry(neighbor.as_str()).or_default();
+                    let fresh = possible & !*seen;
+                    if fresh != 0 {
+                        if *seen == 0 {
+                            visit(neighbor, depth);
+                        }
+                        *seen |= fresh;
+                        next_frontier.push((neighbor.as_str(), fresh));
                     }
                 }
             }
@@ -410,51 +641,90 @@ fn bfs_visit(
         }
         frontier = next_frontier;
     }
+    visited
 }
 
 pub(crate) fn reverse_distances(
     seeds: &[String],
     edges: &BTreeMap<String, BTreeSet<String>>,
+    projects: &ProjectScopes,
     depth: usize,
 ) -> HashMap<String, usize> {
     let mut distances = HashMap::new();
-    bfs_visit(seeds, edges, depth, |path, hops| {
-        distances.insert(path.to_owned(), hops);
-    });
+    bfs_visit(
+        seeds.iter().map(String::as_str),
+        None,
+        Some(edges),
+        projects,
+        depth,
+        |path, hops| {
+            distances.insert(path.to_owned(), hops);
+        },
+    );
     distances
 }
 
-pub(super) fn collect_relevant_nodes(
-    focus_files: &[String],
+pub(super) fn collect_relevant_nodes<'a>(
+    focus_files: &'a [String],
     direction: DepDirection,
-    graph: DepGraphView<'_>,
-) -> HashSet<String> {
-    let mut relevant = HashSet::new();
-    let mut collect = |path: &str, _| {
-        relevant.insert(path.to_owned());
-    };
+    graph: DepGraphView<'a>,
+) -> HashMap<&'a str, u128> {
+    let mut relevant = HashMap::new();
+    let seeds = focus_files.iter().map(String::as_str);
     if direction.include_deps() {
-        bfs_visit(focus_files, graph.forward_edges, usize::MAX, &mut collect);
+        relevant = bfs_visit(
+            seeds.clone(),
+            Some(graph.forward_edges),
+            None,
+            graph.projects,
+            usize::MAX,
+            |_, _| {},
+        );
     }
     if direction.include_rdeps() {
-        bfs_visit(focus_files, graph.reverse_edges, usize::MAX, collect);
+        let reverse = bfs_visit(
+            seeds,
+            None,
+            Some(graph.reverse_edges),
+            graph.projects,
+            usize::MAX,
+            |_, _| {},
+        );
+        for (path, projects) in reverse {
+            *relevant.entry(path).or_default() |= projects;
+        }
     }
     relevant
 }
 
+/// Keep each entry's closure separate so multiple focus paths cannot combine
+/// partial reachability into a cycle that lies beyond every entry's depth.
 pub(super) fn collect_deps_within_depth(
     focus_files: &[String],
     direction: DepDirection,
     depth: usize,
     graph: DepGraphView<'_>,
-) -> HashSet<String> {
-    let mut out = HashSet::new();
-    if direction.include_deps() {
-        bfs_visit(focus_files, graph.forward_edges, depth, |path, _| {
-            out.insert(path.to_owned());
-        });
-    }
-    out
+) -> Vec<HashSet<String>> {
+    focus_files
+        .iter()
+        .map(|focus| {
+            let mut out = HashSet::new();
+            let seed = std::iter::once(focus.as_str());
+            bfs_visit(
+                seed,
+                direction.include_deps().then_some(graph.forward_edges),
+                None,
+                graph.projects,
+                depth,
+                |path, hops| {
+                    if hops > 0 {
+                        out.insert(path.to_owned());
+                    }
+                },
+            );
+            out
+        })
+        .collect()
 }
 
 /// Returns true if `child` is a direct Rust child submodule of `parent`.
@@ -535,52 +805,69 @@ fn shortest_cycle_from(
     None
 }
 
-pub(super) fn detect_graph_cycles(
-    forward_edges: &BTreeMap<String, BTreeSet<String>>,
-    focus_set: &HashSet<String>,
-    relevant_nodes: &HashSet<String>,
-    deps_within_depth: &HashSet<String>,
-) -> Vec<DetectedCycle> {
-    let mut all_nodes_set: BTreeSet<String> = BTreeSet::new();
-    for (src, targets) in forward_edges {
-        if !relevant_nodes.contains(src) {
-            continue;
-        }
-        let mut has_relevant_dst = false;
-        for dst in targets {
-            if relevant_nodes.contains(dst) {
-                all_nodes_set.insert(dst.clone());
-                has_relevant_dst = true;
+/// A shared source needs one vertex per reachable project. Otherwise SCCs
+/// can splice mutually exclusive edges from two different compilations.
+fn cycle_adjacency(
+    graph: DepGraphView<'_>,
+    relevant: &HashMap<&str, u128>,
+) -> (Vec<String>, Vec<Vec<usize>>) {
+    let mut names = BTreeSet::new();
+    for (src, targets) in graph.cycle_forward_edges {
+        if relevant.contains_key(src.as_str()) {
+            for dst in targets {
+                if relevant.contains_key(dst.as_str()) {
+                    names.insert(src.as_str());
+                    names.insert(dst.as_str());
+                }
             }
         }
-        if has_relevant_dst {
-            all_nodes_set.insert(src.clone());
+    }
+    let mut nodes = Vec::with_capacity(names.len());
+    let mut active = Vec::with_capacity(names.len());
+    let mut indices = HashMap::with_capacity(names.len());
+    for name in names {
+        let start = nodes.len();
+        if let Some(owners) = graph
+            .projects
+            .owners
+            .get(name)
+            .filter(|mask| mask.count_ones() > 1)
+        {
+            let mut projects = relevant[name] & owners;
+            while projects != 0 {
+                let project = 1u128 << projects.trailing_zeros();
+                nodes.push(name.to_owned());
+                active.push(project);
+                projects ^= project;
+            }
+        } else {
+            nodes.push(name.to_owned());
+            active.push(u128::MAX);
         }
+        indices.insert(name, start..nodes.len());
     }
-    if all_nodes_set.is_empty() {
-        return Vec::new();
-    }
-
-    let nodes: Vec<String> = all_nodes_set.into_iter().collect();
-    let idx_map: HashMap<&str, usize> = nodes
-        .iter()
-        .enumerate()
-        .map(|(i, name)| (name.as_str(), i))
-        .collect();
-
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
-    for (src, targets) in forward_edges {
-        let Some(&u) = idx_map.get(src.as_str()) else {
+    let mut adj = vec![Vec::new(); nodes.len()];
+    for (u, source) in nodes.iter().enumerate() {
+        let Some(targets) = graph.cycle_forward_edges.get(source) else {
             continue;
         };
-        for dst in targets {
-            if let Some(&v) = idx_map.get(dst.as_str()) {
-                adj[u].push(v);
+        for target in targets {
+            if let Some(range) = indices.get(target.as_str()) {
+                let allowed = graph.projects.follow(source, target, active[u], false);
+                adj[u].extend(range.clone().filter(|&v| allowed & active[v] != 0));
             }
         }
-        adj[u].sort_unstable();
-        adj[u].dedup();
     }
+    (nodes, adj)
+}
+
+pub(super) fn detect_graph_cycles(
+    graph: DepGraphView<'_>,
+    focus_set: &HashSet<String>,
+    relevant_nodes: &HashMap<&str, u128>,
+    deps_within_depth: &[HashSet<String>],
+) -> Vec<DetectedCycle> {
+    let (nodes, adj) = cycle_adjacency(graph, relevant_nodes);
 
     let mut canonical_cycles: BTreeSet<Vec<usize>> = BTreeSet::new();
     for mut comp in tarjan_scc(nodes.len(), &adj) {
@@ -594,7 +881,9 @@ pub(super) fn detect_graph_cycles(
         comp.sort_unstable();
         let in_scope = comp.iter().any(|&v| {
             focus_set.contains(&nodes[v])
-                || (!deps_within_depth.is_empty() && deps_within_depth.contains(&nodes[v]))
+                || deps_within_depth
+                    .iter()
+                    .any(|reachable| reachable.contains(&nodes[v]))
         });
         if !in_scope {
             continue;
@@ -639,8 +928,9 @@ pub(super) fn detect_graph_cycles(
                 return None;
             }
             let touches_focus = path_nodes.iter().any(|n| focus_set.contains(n));
-            let within_focus_deps = !deps_within_depth.is_empty()
-                && path_nodes.iter().all(|n| deps_within_depth.contains(n));
+            let within_focus_deps = deps_within_depth
+                .iter()
+                .any(|reachable| path_nodes.iter().all(|n| reachable.contains(n)));
             (touches_focus || within_focus_deps).then_some(DetectedCycle {
                 nodes: path_nodes,
                 touches_focus,
@@ -654,5 +944,6 @@ pub(super) fn detect_graph_cycles(
             .then_with(|| a.nodes.len().cmp(&b.nodes.len()))
             .then_with(|| a.nodes.cmp(&b.nodes))
     });
+    out.dedup_by(|a, b| a.nodes == b.nodes);
     out
 }

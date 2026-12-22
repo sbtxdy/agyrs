@@ -1,4 +1,5 @@
 //! File-level imports and reexports shared by static analysis and the call cache.
+use super::resolve::js_ts::TsProject;
 use super::resolve::{ImportResolver, ResolvedImport};
 use agyrs_core::{CallFunction, ImportedModule};
 use std::collections::{HashMap, HashSet};
@@ -61,6 +62,16 @@ impl Bindings {
         imports: &[ImportedModule],
         resolver: Option<&ImportResolver>,
     ) -> Self {
+        Self::collect_in_project(source, lines, imports, resolver, None)
+    }
+
+    pub(crate) fn collect_in_project(
+        source: &str,
+        lines: &[&str],
+        imports: &[ImportedModule],
+        resolver: Option<&ImportResolver>,
+        project: Option<&TsProject>,
+    ) -> Self {
         let mut bindings = Self::default();
         for import in imports {
             if import.kind != "path" {
@@ -79,8 +90,10 @@ impl Bindings {
                     bindings.aliases.insert(local.to_owned(), name.to_owned());
                 }
             }
-            let Some(ResolvedImport::Local(paths)) = resolver.map(|r| r.resolve(source, import))
-            else {
+            let Some(ResolvedImport::Local(paths)) = resolver.map(|r| match project {
+                Some(project) => r.resolve_js_ts(source, &import.specifier, Some(project)),
+                None => r.resolve(source, import),
+            }) else {
                 continue;
             };
             if paths.is_empty() {
