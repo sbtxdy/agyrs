@@ -573,7 +573,10 @@ pub(crate) async fn run_diff_analysis(
                 current_workspace,
                 deadline,
                 check_budget,
-                history_ref.as_deref(),
+                crate::affected_tests::CheckOptions {
+                    history_ref: history_ref.as_deref(),
+                    trace_worktree: checks_only && matches!(new_source, ContentSource::Worktree),
+                },
             )
             .await
             else {

@@ -46,6 +46,8 @@ fn ranking_context<'a>(
         last_source: None,
         borrowed: Default::default(),
         verified: Default::default(),
+        candidate_coverage: Default::default(),
+        budget: super::DualBudget::new(9800, 9800),
     }
 }
 

@@ -7,6 +7,203 @@ use agyrs_outline::TreeSitterAstAnalyzer;
 use std::sync::Arc;
 
 #[tokio::test]
+async fn test_candidates_follow_resolved_calls_once_and_rank_specific_tests_first() {
+    let ws = TempDirGuard::new("test-call-paths");
+    ws.write("Cargo.toml", "[package]\nname = 'sample'\n");
+    ws.write("src/api.rs", "pub fn fit_snapshot() {}\n");
+    ws.write(
+        "src/other.rs",
+        "pub fn fit_snapshot() {}\n#[test]\nfn unrelated() { fit_snapshot(); }\n",
+    );
+    ws.write(
+        "src/lib.rs",
+        r#"mod other;
+mod api;
+fn wrapper() { api::fit_snapshot(); bounce(); }
+#[cfg(test)]
+fn bounce() { wrapper(); }
+#[test]
+fn generic() { wrapper(); }
+#[tokio::test]
+async fn fit_snapshot_limits() { bounce(); bounce(); }
+"#,
+    );
+    for args in [
+        serde_json::json!({"action":"task_context","symbol":"fit_snapshot","def_file":"src/api.rs"}),
+        serde_json::json!({"action":"affected_tests","paths":["src/api.rs"]}),
+    ] {
+        let out = crate::run_analyze(
+            args,
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        let text = out.text;
+        assert!(
+            !out.is_error && text.contains("cargo test -p sample"),
+            "{text}"
+        );
+        assert!(!text.contains("unrelated"), "{text}");
+        assert!(!text.contains("bounce (2 hops)"), "{text}");
+        assert_eq!(text.matches("fit_snapshot_limits").count(), 1, "{text}");
+        let (_, rest) = text
+            .split_once("fit_snapshot_limits (3 hops)")
+            .unwrap_or_else(|| panic!("{text}"));
+        assert!(rest.contains("generic (2 hops)"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn test_candidates_report_reverse_gaps_even_without_matches() {
+    let ws = TempDirGuard::new("candidate-gaps");
+    ws.write("Cargo.toml", "[package]\nname = 'sample'\n");
+    ws.write(
+        "src/lib.rs",
+        "pub fn target() {}\n#[test]\nfn via_macro() { invoke!(target); }\n",
+    );
+    for args in [
+        serde_json::json!({"action":"task_context","symbol":"target","def_file":"src/lib.rs"}),
+        serde_json::json!({"action":"affected_tests","paths":["src/lib.rs"]}),
+    ] {
+        let out = crate::run_analyze(
+            args,
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert!(
+            !out.is_error && out.text.contains("Call graph incomplete"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains("macro calls not expanded"),
+            "{}",
+            out.text
+        );
+        let meta = out.structured_content.unwrap();
+        assert_eq!(meta["scan_complete"], false, "{meta}");
+        assert_eq!(
+            meta["reasons"],
+            serde_json::json!(["call_graph_incomplete"])
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_candidates_report_partial_syntax_without_a_named_seed() {
+    let ws = TempDirGuard::new("candidate-anonymous");
+    ws.write("api.ts", "export default () => 1;\n");
+    let out = run_affected_tests(
+        vec!["api.ts".into()],
+        None,
+        ws.path(),
+        ToolRuntimeConfig::default(),
+        Arc::new(TreeSitterAstAnalyzer),
+    )
+    .await;
+    assert!(
+        !out.is_error && out.text.contains("Call graph incomplete"),
+        "{}",
+        out.text
+    );
+    assert_eq!(out.structured_content.unwrap()["scan_complete"], false);
+}
+
+#[tokio::test]
+async fn test_candidates_report_omission_when_only_checks_fit() {
+    let ws = TempDirGuard::new("candidate-budget");
+    ws.write("Cargo.toml", "[package]\nname = 'sample'\n");
+    ws.write(
+        "src/lib.rs",
+        "pub fn target() {}\n#[test]\nfn check() { target(); }\n",
+    );
+    let query = |config| {
+        run_affected_tests(
+            vec!["src/lib.rs".into()],
+            None,
+            ws.path(),
+            config,
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+    };
+    let full = query(ToolRuntimeConfig::default()).await;
+    let (checks, _) = full.text.split_once("\n## Test candidates").unwrap();
+    let small = query(ToolRuntimeConfig::with_inline_max_bytes(checks.len() + 30)).await;
+    assert!(
+        small.text.contains("cargo test") && !small.text.contains("Test candidates"),
+        "{}",
+        small.text
+    );
+    assert_eq!(small.structured_content.unwrap()["results_omitted"], true);
+}
+
+#[tokio::test]
+async fn test_candidates_traverse_helpers_without_recommending_them() {
+    for (source, code, tests, cases, expected) in [
+        (
+            "api.py",
+            "def target(): pass\n",
+            "test_api.py",
+            "from api import target\ndef setup_data(): target()\ndef test_api(): setup_data()\n",
+            "test_api",
+        ),
+        (
+            "api.go",
+            "package api\nfunc Target() {}\n",
+            "api_test.go",
+            "package api\nimport \"testing\"\nfunc Testhelper() { Target() }\nfunc TestAPI(t *testing.T) { Testhelper() }\n",
+            "TestAPI",
+        ),
+        (
+            "api.ts",
+            "export function target() {}\n",
+            "api.test.ts",
+            "import {target} from './api';\nfunction setup() {target()}\nfunction checkApi() {setup()}\n// test('fake', setup);\ntest('works', checkApi);\n",
+            "checkApi",
+        ),
+        (
+            "Api.java",
+            "class Api { static void target() {} }\n",
+            "ApiTest.java",
+            "class ApiTest {\nvoid setup() { Api.target(); }\n@Test\nvoid works() { setup(); }\n}\n",
+            "works",
+        ),
+        (
+            "Api.cs",
+            "class Api { public static void Target() {} }\n",
+            "ApiTests.cs",
+            "class ApiTests {\nvoid Setup() { Api.Target(); }\n[Fact]\npublic void Works() { Setup(); }\n}\n",
+            "Works",
+        ),
+    ] {
+        let ws = TempDirGuard::new("candidate-helpers");
+        match source {
+            "api.py" => ws.write("pyproject.toml", "[tool.pytest.ini_options]\n"),
+            "api.go" => ws.write("go.mod", "module sample\n"),
+            _ => {}
+        }
+        ws.write(source, code);
+        ws.write(tests, cases);
+        let out = crate::run_analyze(
+            serde_json::json!({"action":"affected_tests","paths":[source]}),
+            ws.path(),
+            ToolRuntimeConfig::default(),
+            Arc::new(TreeSitterAstAnalyzer),
+        )
+        .await;
+        assert!(
+            !out.is_error && out.text.contains(&format!("  {expected} (2 hops)")),
+            "{}",
+            out.text
+        );
+        assert!(!out.text.contains("(1 hop)"), "{}", out.text);
+    }
+}
+
+#[tokio::test]
 async fn history_impact_reports_only_current_test_files_and_respects_diff_scopes() {
     let ws = TempDirGuard::new("affected-history");
     run_git_sync(ws.path(), &["init", "-q"]);

@@ -1,6 +1,7 @@
 //! Suggest executable tests with the narrowest available static evidence.
 #[cfg(test)]
 mod budget_tests;
+pub(crate) mod callers;
 mod commands;
 mod history;
 mod inventory;
@@ -300,6 +301,11 @@ fn render_checks(
     Report::bounded(out, budget, coverage)
 }
 
+pub(crate) struct CheckOptions<'a> {
+    pub history_ref: Option<&'a str>,
+    pub trace_worktree: bool,
+}
+
 pub(crate) async fn collect_checks(
     root: &Path,
     paths: Vec<String>,
@@ -307,28 +313,53 @@ pub(crate) async fn collect_checks(
     engine: Option<&'static WorkspaceEngine>,
     deadline: Instant,
     budget: DualBudget,
-    history_ref: Option<&str>,
+    options: CheckOptions<'_>,
 ) -> Option<Report> {
     let canonical = agyrs_core::paths::canonicalize_best_effort(root);
     let root = canonical.as_path();
     let workspace = canonical.clone();
-    let seeds = history_ref.map(|_| paths.clone());
-    let suggestions = spawn_rayon(move || {
-        suggest(
+    let (request, _waiting) = tokio::sync::oneshot::channel::<()>();
+    let (suggestions, paths) = spawn_rayon(move || {
+        let mut report = suggest(
             &workspace,
-            paths,
+            paths.clone(),
             analyzer.as_ref(),
             engine,
             deadline,
             budget,
-        )
+        );
+        if options.trace_worktree && report.coverage.complete() && !paths.is_empty() {
+            let header = format!("\n## {}", callers::TITLE);
+            let mut spare = budget.sub(&report.text);
+            let rows = callers::candidates(
+                &workspace,
+                callers::Target::Paths(&paths),
+                analyzer.as_ref(),
+                engine,
+                deadline,
+                || request.is_closed(),
+                &mut report.coverage,
+            );
+            for (index, row) in rows.iter().enumerate() {
+                let prefix = if index == 0 { header.as_str() } else { "" };
+                if !spare.fits_joined(prefix, "\n", row) {
+                    report.coverage.omit("output_budget");
+                    break;
+                }
+                report.text.push_str(prefix);
+                report.text.push('\n');
+                report.text.push_str(row);
+                spare = spare.sub(prefix).sub("\n").sub(row);
+            }
+        }
+        (report, paths)
     })
     .await?;
-    match (history_ref, seeds) {
-        (Some(revision), Some(seeds)) => {
-            Some(history::append(suggestions, root, &seeds, revision, deadline, budget).await)
+    match options.history_ref {
+        Some(revision) => {
+            Some(history::append(suggestions, root, &paths, revision, deadline, budget).await)
         }
-        _ => Some(suggestions),
+        None => Some(suggestions),
     }
 }
 
@@ -374,7 +405,10 @@ pub(crate) async fn for_paths(
         config.workspace_engine,
         deadline,
         budget,
-        history_impact.then_some("HEAD"),
+        CheckOptions {
+            history_ref: history_impact.then_some("HEAD"),
+            trace_worktree: true,
+        },
     )
     .await
     .map_or_else(

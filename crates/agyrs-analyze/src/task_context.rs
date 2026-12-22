@@ -12,11 +12,11 @@ mod retrieval_tests;
 use crate::dep_graph::SourceVersions;
 use crate::diff_impact::callers_filter::collect_rust_inline_test_ranges;
 use crate::refs::{discover_definitions, parse_symbol_query};
-use crate::workspace_io::Report;
 use crate::workspace_io::{
     DualBudget, WalkedFile, compute_analyze_budget, read_current_text, reject_unknown_keys,
     resolve_canonical_paths, validate_checked_cwd, walk_repo_files,
 };
+use crate::workspace_io::{MAX_CALLER_SCAN_FILES as MAX_FILES, Report};
 use agyrs_core::continuation::Coverage;
 use agyrs_core::encoding::normalize_crlf_cow;
 use agyrs_core::lang::{is_code_file_for_callers, is_test_path};
@@ -32,7 +32,6 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-const MAX_FILES: usize = crate::diff_impact::callers::MAX_CALLER_SCAN_FILES;
 const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 struct Context<'a> {
@@ -46,6 +45,8 @@ struct Context<'a> {
     last_source: Option<Source>,
     borrowed: rank::BorrowedSources,
     verified: SourceVersions,
+    candidate_coverage: Coverage,
+    budget: DualBudget,
 }
 
 type Sections = Vec<(&'static str, Vec<String>)>;
@@ -188,6 +189,7 @@ impl Context<'_> {
         // A changed source can alter even unrelated scores and local links.
         // Recompute once, reading only the missing and changed files from disk.
         self.verified.clear();
+        self.candidate_coverage = Coverage::default();
         self.last_source = None;
         self.missing_grammars = missing;
         self.incomplete = incomplete;
@@ -294,7 +296,8 @@ fn render(
         let show = if delta {
             prior.next() != Some(&rev)
         } else {
-            title != LOCAL_CLUES || !lines.is_empty()
+            !matches!(title, LOCAL_CLUES | crate::affected_tests::callers::TITLE)
+                || !lines.is_empty()
         };
         if show {
             body.push_str(&section);
@@ -421,6 +424,8 @@ pub(super) async fn run(
             last_source: None,
             borrowed: Default::default(),
             verified: Default::default(),
+            candidate_coverage: Coverage::default(),
+            budget,
         };
         if request.is_closed() {
             return ToolOutput::err("Cancelled before task_context scan.");
@@ -510,6 +515,8 @@ pub(super) async fn run(
             context.incomplete || context.expired(),
             budget,
         );
+        // A partial optional graph still has a stable rendered section for since_rev.
+        report.coverage.merge(&context.candidate_coverage);
         if !context.missing_grammars.is_empty() {
             report.coverage.scan_gap("missing_grammar");
         }

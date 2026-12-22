@@ -2,6 +2,7 @@
 //! The existing bounded walk supplies all targets. A document cannot request a read.
 
 use super::{Group, Hit, MatchedLine, Query, declaration_name, term_indices};
+pub(super) use crate::symbol_query::identifier_words;
 use crate::task_context::impact::common_entry;
 use crate::task_context::{Context, MAX_FILE_BYTES, WalkedFile, read_current_text};
 use agyrs_core::budget::slice_safe_chars;
@@ -32,36 +33,6 @@ fn is_readme(path: &str) -> bool {
 
 pub(in crate::task_context) fn is_document(path: &str) -> bool {
     detect_file_lang(Path::new(path)) == Some(FileLang::Markdown) || is_readme(path)
-}
-
-// Keep numbered identifiers (key00, sha256) intact. Split lower-to-upper
-// transitions and the final capital of an acronym followed by a lowercase word.
-pub(super) fn identifier_words(text: &str) -> impl Iterator<Item = &str> {
-    text.split(|ch: char| !ch.is_alphanumeric())
-        .filter(|token| !token.is_empty())
-        .flat_map(|mut token| {
-            std::iter::from_fn(move || {
-                if token.is_empty() {
-                    return None;
-                }
-                let bytes = token.as_bytes();
-                let cut = (1..bytes.len())
-                    .find(|&i| {
-                        let prev = bytes[i - 1];
-                        let cur = bytes[i];
-                        (prev.is_ascii() != cur.is_ascii() && token.is_char_boundary(i))
-                            || (cur.is_ascii_uppercase()
-                                && (prev.is_ascii_lowercase()
-                                    || prev.is_ascii_digit()
-                                    || prev.is_ascii_uppercase()
-                                        && bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase)))
-                    })
-                    .unwrap_or(bytes.len());
-                let (word, tail) = token.split_at(cut);
-                token = tail;
-                Some(word)
-            })
-        })
 }
 
 pub(super) fn is_comment(line: &str) -> bool {

@@ -1,6 +1,36 @@
 //! Shared parsing and identifier rules for qualified symbol queries.
 use agyrs_core::lang::powershell_command_name;
 
+// Keep numbered identifiers (key00, sha256) intact. Split lower-to-upper
+// transitions and the final capital of an acronym followed by a lowercase word.
+pub(crate) fn identifier_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|ch: char| !ch.is_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .flat_map(|mut token| {
+            std::iter::from_fn(move || {
+                if token.is_empty() {
+                    return None;
+                }
+                let bytes = token.as_bytes();
+                let cut = (1..bytes.len())
+                    .find(|&i| {
+                        let prev = bytes[i - 1];
+                        let cur = bytes[i];
+                        (prev.is_ascii() != cur.is_ascii() && token.is_char_boundary(i))
+                            || (cur.is_ascii_uppercase()
+                                && (prev.is_ascii_lowercase()
+                                    || prev.is_ascii_digit()
+                                    || prev.is_ascii_uppercase()
+                                        && bytes.get(i + 1).is_some_and(u8::is_ascii_lowercase)))
+                    })
+                    .unwrap_or(bytes.len());
+                let (word, tail) = token.split_at(cut);
+                token = tail;
+                Some(word)
+            })
+        })
+}
+
 pub(crate) fn is_ident_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }

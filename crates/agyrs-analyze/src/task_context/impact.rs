@@ -1,5 +1,5 @@
 use super::{Context, Owner, Sections};
-use crate::affected_tests::tier_one_with_sources;
+use crate::affected_tests::{callers, tier_one_with_sources};
 use crate::diff_impact::callers::{
     CallerMatchKind, CallerSource, CallerTarget, scan_callers_with_filter,
 };
@@ -18,6 +18,7 @@ pub(super) struct Impact {
     values: Vec<String>,
     uncertain: Vec<String>,
     checks: Vec<String>,
+    candidates: Vec<String>,
 }
 
 impl Impact {
@@ -45,6 +46,7 @@ impl Impact {
             ("Shared implementation (possible)", self.shared),
             ("Test callers", self.tests),
             ("Suggested checks (not run)", self.checks),
+            (callers::TITLE, self.candidates),
         ]
     }
 }
@@ -255,6 +257,28 @@ impl Context<'_> {
             synced_catalog,
         );
         impact.checks.truncate(3);
+        // Skip the optional graph when even its heading cannot fit. The
+        // primary report already accounts for truncation at this budget.
+        if let Some(owner) = owner.filter(|owner| !owner.test)
+            && !self.expired()
+            && self
+                .budget
+                .fits_joined("[static] Task context\n## ", callers::TITLE, "\n")
+        {
+            impact.candidates = callers::candidates(
+                self.root,
+                callers::Target::Symbol {
+                    path,
+                    name: &owner.name,
+                    line: owner.line,
+                },
+                self.analyzer,
+                self.engine,
+                self.deadline,
+                || self.request.is_closed(),
+                &mut self.candidate_coverage,
+            );
+        }
         #[cfg(test)]
         super::profile_tests::mark("checks", 0);
         impact
