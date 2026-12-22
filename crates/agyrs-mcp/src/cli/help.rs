@@ -11,11 +11,28 @@ fn code_tool_names() -> Vec<&'static str> {
     TOOL_SPECS.iter().map(|spec| spec.name).collect()
 }
 
+const ROOT_HELP_TEMPLATE: &str = include_str!("../../templates/root.txt");
+const MCP_HELP_TEMPLATE: &str = include_str!("../../templates/mcp.txt");
+
+fn render_help_template(template: &str, replacements: &[(&str, &str)]) -> String {
+    let mut rendered = template.replace("\r\n", "\n");
+    while rendered.ends_with(['\r', '\n']) {
+        rendered.pop();
+    }
+    for &(placeholder, value) in replacements {
+        rendered = rendered.replace(placeholder, value);
+    }
+    rendered
+}
+
 pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
-    format!(
-        include_str!("../../templates/root.txt"),
-        version = env!("CARGO_PKG_VERSION"),
-        tools_csv = tool_names.join(","),
+    let tools_csv = tool_names.join(",");
+    render_help_template(
+        ROOT_HELP_TEMPLATE,
+        &[
+            ("{version}", env!("CARGO_PKG_VERSION")),
+            ("{tools_csv}", tools_csv.as_str()),
+        ],
     )
 }
 
@@ -24,10 +41,8 @@ pub fn root_help_text() -> String {
 }
 
 pub fn mcp_help_text_for_tools(tool_names: &[&str]) -> String {
-    format!(
-        include_str!("../../templates/mcp.txt"),
-        tools_csv = tool_names.join(","),
-    )
+    let tools_csv = tool_names.join(",");
+    render_help_template(MCP_HELP_TEMPLATE, &[("{tools_csv}", tools_csv.as_str())])
 }
 
 pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
@@ -581,5 +596,40 @@ pub fn subcommand_help_text(subcmd: &str) -> Option<&'static str> {
                agyrs schema search --pretty",
         ),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn help_templates_substitute_placeholders_without_trailing_newlines() {
+        assert!(ROOT_HELP_TEMPLATE.contains("{version}"));
+        assert!(ROOT_HELP_TEMPLATE.contains("{tools_csv}"));
+        assert!(MCP_HELP_TEMPLATE.contains("{tools_csv}"));
+
+        let root = root_help_text_for_tools(&["batch_search", "exec"]);
+        assert!(!root.contains('\r'));
+        assert!(!root.ends_with('\n'));
+        assert!(!root.contains("{version}"));
+        assert!(!root.contains("{tools_csv}"));
+        assert!(root.contains(env!("CARGO_PKG_VERSION")));
+        assert!(root.contains("Available --tools: batch_search,exec"));
+
+        let mcp = mcp_help_text_for_tools(&["batch_search", "exec"]);
+        assert!(!mcp.contains('\r'));
+        assert!(!mcp.ends_with('\n'));
+        assert!(!mcp.contains("{tools_csv}"));
+        assert!(mcp.contains("batch_search,exec"));
+    }
+
+    #[test]
+    fn render_help_template_ignores_crlf_trailing_newlines_and_literal_braces() {
+        let rendered = render_help_template(
+            "agyrs {version}\r\nExample: {\"ok\":true}\r\nTools: {tools_csv}\r\n\r\n",
+            &[("{version}", "6.0.0"), ("{tools_csv}", "a,b")],
+        );
+        assert_eq!(rendered, "agyrs 6.0.0\nExample: {\"ok\":true}\nTools: a,b");
     }
 }
