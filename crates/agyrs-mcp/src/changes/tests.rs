@@ -50,6 +50,7 @@ fn event(id: u64, path: &str, before: &str, after: &str) -> JournalEvent {
         transaction: id,
         source: JournalSource::Apply,
         path: path.into(),
+        before_path: None,
         renamed_from: None,
         before: Some(sha256_hex(before.as_bytes())),
         after: Some(sha256_hex(after.as_bytes())),
@@ -122,9 +123,81 @@ fn omitted_before_image_or_incomplete_journal_never_creates_external_attribution
 }
 
 #[test]
+fn external_case_only_renames_are_visible_at_each_transaction_boundary() {
+    let mut tx = journal(&evidence(&[
+        ("before.ts", "a"),
+        ("between.ts", "a"),
+        ("side.ts", "a"),
+    ]));
+    let mut created = event(3, "src/after.ts", "", "a");
+    created.before = None;
+    tx.events = vec![
+        created,
+        event(3, "Before.ts", "a", "b"),
+        event(3, "between.ts", "a", "b"),
+        event(4, "Between.ts", "b", "c"),
+    ];
+    let now = evidence(&[
+        ("Before.ts", "b"),
+        ("Between.ts", "c"),
+        ("Src/after.ts", "a"),
+        ("Side.ts", "a"),
+    ]);
+    let output = render(&tx, "task", &now, None, 9800)
+        .structured_content
+        .expect("receipt");
+    let external = output["external"].as_array().unwrap();
+    assert_eq!(external.len(), 4, "{output}");
+    for (from, to, stage) in [
+        ("before.ts", "Before.ts", "before_first_tx"),
+        ("between.ts", "Between.ts", "between_tx"),
+        ("src/after.ts", "Src/after.ts", "after_last_tx"),
+        ("side.ts", "Side.ts", "outside_journal"),
+    ] {
+        assert!(external.contains(&json!({
+            "path":to, "renamed_from":from, "status":"renamed", "stage":stage
+        })));
+    }
+    let net = output["net"].as_array().unwrap();
+    assert_eq!(net.len(), 3);
+    assert!(net.iter().all(|row| row["status"] == "unknown"));
+}
+
+#[test]
+fn independent_windows_names_keep_separate_change_histories() {
+    for (first, second) in [
+        ("K/a.ts", "K/a.ts"),
+        ("İ/a.ts", "i\u{307}/a.ts"),
+        ("ẞ/a.ts", "ß/a.ts"),
+        ("XΣ/a.ts", "xς/a.ts"),
+        ("𐐀/a.ts", "𐐨/a.ts"),
+    ] {
+        let mut tx = journal(&evidence(&[(first, "a"), (second, "b")]));
+        tx.events.push(event(3, first, "a", "tool"));
+        let now = evidence(&[(first, "tool"), (second, "manual")]);
+        let output = render(&tx, "task", &now, None, 9800)
+            .structured_content
+            .unwrap();
+        assert_eq!(
+            output["net"],
+            json!([{"path":first,"status":"modified"}]),
+            "{output}"
+        );
+        assert_eq!(
+            output["external"],
+            json!([{
+                "path":second, "stage":"outside_journal", "status":"modified"
+            }]),
+            "{output}"
+        );
+    }
+}
+
+#[test]
 fn case_only_rename_has_one_path_and_no_unrecorded_edits() {
     let mut tx = journal(&evidence(&[("Foo.ts", "same")]));
     let mut renamed = event(3, "foo.ts", "same", "same");
+    renamed.before_path = Some("Foo.ts".into());
     renamed.renamed_from = Some("Foo.ts".into());
     tx.events.push(renamed);
     let output = render(&tx, "task", &evidence(&[("foo.ts", "same")]), None, 9800)
@@ -132,6 +205,105 @@ fn case_only_rename_has_one_path_and_no_unrecorded_edits() {
         .expect("receipt");
     assert_eq!(output["external"], json!([]));
     assert_eq!(output["net"], json!([{"path":"foo.ts","status":"renamed"}]));
+}
+
+#[tokio::test]
+async fn deleting_a_hardlink_by_case_alias_is_refused_without_splitting_identity() {
+    if !crate::isolated_plugin_data::in_child() {
+        return;
+    }
+    let ws = TempWorkspaceGuard::new("hardlink-case");
+    let file = ws.dir.join("FILE.ts");
+    let copy = ws.dir.join("copy.ts");
+    std::fs::write(&file, "shared").unwrap();
+    std::fs::hard_link(&file, &copy).unwrap();
+    let before = agyrs_edits::query_file_identity(&file, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(before.n_links, 2);
+    let services = crate::edit_services::EditServices::default();
+    let applied = services.apply(
+        json!({"session_id":"link", "auto_mark":true, "edits":[{"path":"file.ts", "delete":true}]}),
+        &ws.dir,
+        resident_config(),
+        std::sync::Arc::new(agyrs_outline::TreeSitterAstAnalyzer),
+        ToolCallOverrides::default(),
+    ).await;
+    assert!(applied.is_error, "{}", applied.text);
+    assert!(
+        applied
+            .text
+            .contains("refusing to delete hardlinked file (2 links)"),
+        "{}",
+        applied.text
+    );
+    assert!(applied.text.contains("[effects: none]"), "{}", applied.text);
+    assert!(file.exists() && copy.exists(), "{}", applied.text);
+    assert_eq!(std::fs::read(&copy).unwrap(), b"shared");
+    assert_eq!(
+        agyrs_edits::query_file_identity(&file, true)
+            .unwrap()
+            .unwrap(),
+        before
+    );
+    assert_eq!(
+        agyrs_edits::query_file_identity(&copy, true)
+            .unwrap()
+            .unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn overwritten_move_and_manual_rename_have_distinct_sources() {
+    if !crate::isolated_plugin_data::in_child() {
+        return;
+    }
+    let ws = TempWorkspaceGuard::new("move-case");
+    std::fs::write(ws.dir.join("source.ts"), "new").unwrap();
+    std::fs::write(ws.dir.join("Dest.ts"), "old").unwrap();
+    let applied = crate::edit_services::EditServices::default()
+        .apply(
+            json!({"session_id":"case", "auto_mark":true, "edits":[
+                {"path":"source.ts", "rename_to":"dest.ts", "overwrite":true},
+                {"path":"src/a.ts", "create":"a"},
+                {"path":"SRC/b.ts", "create":"b"},
+                {"path":"XΣ/f.ts", "create":"f"}
+            ]}),
+            &ws.dir,
+            resident_config(),
+            std::sync::Arc::new(agyrs_outline::TreeSitterAstAnalyzer),
+            ToolCallOverrides::default(),
+        )
+        .await;
+    assert!(!applied.is_error, "{}", applied.text);
+    std::fs::rename(ws.dir.join("dest.ts"), ws.dir.join("DEST.ts")).unwrap();
+    std::fs::rename(ws.dir.join("XΣ"), ws.dir.join("xσ")).unwrap();
+    let output = run_changes(
+        json!({"target":"first-write", "session_id":"case"}),
+        &ws.dir,
+        resident_config(),
+        ToolCallOverrides::default(),
+        false,
+    )
+    .await
+    .structured_content
+    .expect("receipt");
+    let transactions = output["transactions"].as_array().unwrap();
+    assert!(
+        transactions
+            .iter()
+            .any(|row| row["path"] == "dest.ts" && row["renamed_from"] == "source.ts")
+    );
+    assert_eq!(
+        output["external"],
+        json!([{
+            "path":"DEST.ts", "renamed_from":"dest.ts", "status":"renamed", "stage":"after_last_tx"
+        }, {
+            "path":"xσ/f.ts", "renamed_from":"XΣ/f.ts", "status":"renamed", "stage":"after_last_tx"
+        }]),
+        "{output}"
+    );
 }
 
 #[test]
@@ -844,7 +1016,7 @@ async fn failure_context_captures_once_per_read_and_detects_external_drift() {
                 status: "failed",
                 tests: "ran",
                 test_count: None,
-                node: Default::default(),
+                outcomes: Default::default(),
                 error_labels: Vec::new(),
             })
             .await
@@ -958,7 +1130,7 @@ async fn verify_delta_and_worktree_evidence_match_byte_for_byte_with_gitignore_d
         status,
         tests,
         test_count: None,
-        node: Default::default(),
+        outcomes: Default::default(),
         error_labels: Vec::new(),
     };
 

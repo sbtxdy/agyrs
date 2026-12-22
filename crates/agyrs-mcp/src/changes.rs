@@ -190,7 +190,34 @@ struct Attribution {
     unknown: Vec<Value>,
 }
 
+type FileEntry<'a> = (&'a String, &'a String);
+
 impl Attribution {
+    fn external_change(
+        &mut self,
+        stage: &str,
+        before: Option<FileEntry>,
+        after: Option<FileEntry>,
+    ) {
+        if before == after {
+            return;
+        }
+        let Some((path, _)) = after.or(before) else {
+            return;
+        };
+        let status = delta(before.map(|(_, hash)| hash), after.map(|(_, hash)| hash));
+        let mut row = json!({"path":path, "stage":stage, "status":status});
+        if let Some((from, _)) = before
+            && from != path
+        {
+            row["renamed_from"] = json!(from);
+            if status == "unchanged" {
+                row["status"] = json!("renamed");
+            }
+        }
+        self.external.push(row);
+    }
+
     fn reconcile(
         &mut self,
         journal: &CheckpointEvidence,
@@ -253,56 +280,48 @@ impl Attribution {
         }
         for key in paths {
             let events = records.get(key).map(Vec::as_slice).unwrap_or_default();
-            let path = events
-                .last()
-                .map(|event| &event.path)
-                .or_else(|| {
-                    after
-                        .get(key)
-                        .or_else(|| before.get(key))
-                        .map(|entry| entry.0)
-                })
+            let start = before.get(key).copied();
+            let current = after.get(key).copied();
+            let path = current
+                .map(|(name, _)| name)
+                .or_else(|| events.last().map(|event| &event.path))
+                .or_else(|| start.map(|(name, _)| name))
                 .unwrap_or(key);
-            let start = before.get(key).map(|entry| entry.1);
-            let current = after.get(key).map(|entry| entry.1);
             let mut uncertain = baseline.is_some_and(|mark| {
                 start.is_none()
                     && (mark.partial || events.first().is_some_and(|event| event.before.is_some()))
             }) || (current.is_none()
                 && (now.partial || !is_absent(&journal.root, path)));
             let mut expected = start;
-            let mut outside = false;
+            let external_count = self.external.len();
             for (index, event) in events.iter().enumerate() {
-                if !uncertain
-                    && (index != 0 || baseline.is_some())
-                    && expected != event.before.as_ref()
-                {
+                if !uncertain && (index != 0 || baseline.is_some()) {
                     let stage = if index == 0 {
                         "before_first_tx"
                     } else {
                         "between_tx"
                     };
-                    self.external.push(json!({"path":path,"stage":stage,"status":delta(expected,event.before.as_ref())}));
-                    outside = true;
+                    let prior_path = event.before_path.as_ref().unwrap_or(&event.path);
+                    let prior = event.before.as_ref().map(|hash| (prior_path, hash));
+                    self.external_change(stage, expected, prior);
                 }
                 uncertain |= event.source == JournalSource::Unknown;
-                expected = event.after.as_ref();
+                expected = event.after.as_ref().map(|hash| (&event.path, hash));
             }
-            if !uncertain && expected != current {
+            if !uncertain {
                 let stage = if events.is_empty() {
                     "outside_journal"
                 } else {
                     "after_last_tx"
                 };
-                self.external
-                    .push(json!({"path":path,"stage":stage,"status":delta(expected,current)}));
-                outside = true;
+                self.external_change(stage, expected, current);
             }
             if !events.is_empty() {
+                let outside = self.external.len() != external_count;
                 let mixed = outside
                     || baseline.is_some_and(|mark| {
                         mark.dirty
-                            .contains_key(before.get(key).map_or(path, |entry| entry.0))
+                            .contains_key(start.map_or(path, |(name, _)| name))
                     });
                 if uncertain || mixed {
                     self.unknown
@@ -310,14 +329,13 @@ impl Attribution {
                 }
                 let status = if uncertain || outside {
                     "unknown"
-                } else if before
-                    .get(key)
-                    .zip(after.get(key))
-                    .is_some_and(|(first, last)| first.0 != last.0)
+                } else if start
+                    .zip(current)
+                    .is_some_and(|((from, _), (to, _))| from != to)
                 {
                     "renamed"
                 } else {
-                    delta(events[0].before.as_ref(), expected)
+                    delta(events[0].before.as_ref(), expected.map(|(_, hash)| hash))
                 };
                 self.net.push(json!({"path":path,"status":status}));
             } else if uncertain {
@@ -329,10 +347,10 @@ impl Attribution {
 }
 
 fn path_key(path: &str) -> String {
-    path.to_lowercase()
+    agyrs_win32::win32::windows_case_key(path)
 }
 
-fn file_index(snapshot: &WorktreeEvidence) -> BTreeMap<String, (&String, &String)> {
+fn file_index(snapshot: &WorktreeEvidence) -> BTreeMap<String, FileEntry<'_>> {
     snapshot
         .files
         .iter()

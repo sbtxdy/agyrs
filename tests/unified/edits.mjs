@@ -625,7 +625,7 @@ test('inline verification and verify_delta count actual Node TAP cases across fi
   }
 })
 
-test('verify_delta compares only recorded evidence across CLI and MCP, bound to session and checkpoint', options, async t => {
+test('verify_delta exposes incomplete test evidence consistently across CLI and MCP', options, async t => {
   const { client, dir, state } = await trackedFixture(t, ['--ipc'])
   const scope = { cwd: dir, session_id: 'delta-test' }
   const env = buildIsolatedEnv(state)
@@ -646,11 +646,12 @@ test('verify_delta compares only recorded evidence across CLI and MCP, bound to 
   const edited = await call(client, 'apply_edits', editRequest(dir, { ...scope, verify: command, verify_record: true }))
   assert.equal(edited.isError, false, text(edited))
   const delta = await call(client, 'verify_delta', { ...scope, checkpoint: 'start' })
-  assert.deepEqual(delta.structuredContent?.summary, { new: 1, resolved: 1, existing: 1, verify: 'failed', tests: 'unknown', complete: true }, text(delta))
+  assert.equal(delta.structuredContent?.state, 'incomplete', text(delta))
+  assert.equal(delta.structuredContent?.summary, null, text(delta))
   const changes = async () => (await call(client, 'changes', { ...scope, target: 'start' })).structuredContent
-  assert.deepEqual((await changes()).verify_delta, delta.structuredContent.summary)
+  assert.equal((await changes()).verify_delta, 'unavailable')
   for (const args of [['--profile', 'code'], ['--tools', 'changes'], ['--profile', 'code+verify']]) {
-    const expected = args.includes('code+verify') ? delta.structuredContent.summary : 'unavailable'
+    const expected = delta.structuredContent.summary ?? 'unavailable'
     const cliView = run(...args, 'changes', '--target', 'start', '--session-id', scope.session_id)
     assert.equal(cliView.status, 0, cliView.stderr)
     assert.deepEqual(JSON.parse(cliView.stdout.slice(cliView.stdout.indexOf('{'))).verify_delta, expected)
@@ -668,7 +669,7 @@ test('verify_delta compares only recorded evidence across CLI and MCP, bound to 
   assert.deepEqual(JSON.parse(comparison.stdout).summary, delta.structuredContent.summary)
   assert.equal((await call(client, 'verify_delta', { ...scope, session_id: 'different' })).structuredContent.summary, null)
   writeFileSync(join(dir, '.hidden'), 'excluded by shared worktree inventory')
-  assert.deepEqual((await changes()).verify_delta, delta.structuredContent.summary)
+  assert.equal((await changes()).verify_delta, 'unavailable')
   writeFileSync(join(dir, 'subject.txt'), 'external')
   assert.equal((await call(client, 'verify_delta', scope)).structuredContent.state, 'stale')
   assert.equal((await changes()).verify_delta, 'unavailable')

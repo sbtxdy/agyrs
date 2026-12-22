@@ -272,7 +272,7 @@ mod tests {
                     status,
                     tests: "ran",
                     test_count: (status == "passed").then_some(1),
-                    node: Default::default(),
+                    outcomes: Default::default(),
                     error_labels,
                 })
                 .await
