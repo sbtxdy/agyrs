@@ -53,7 +53,7 @@ pub fn inspection_guide_body(filter: &ToolFilter) -> Cow<'static, str> {
     }
     let mut body = String::from("# agyrs-edit-shell\n\n## Tools\n");
     if filter.is_enabled("job_kill") {
-        body.push_str("- `job_kill`: Stop selected jobs.\n");
+        body.push_str("- `job_kill`: Stop selected jobs. After validation, the server checks cancellation and dispatches the stop. Later cancellation ends only response waiting.\n");
     }
     for line in READ_ONLY_SHELL_GUIDE
         .split_inclusive('\n')

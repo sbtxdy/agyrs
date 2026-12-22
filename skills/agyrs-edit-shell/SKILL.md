@@ -123,7 +123,7 @@ Recover jobs on this connection. Follow each cursor with `result_cursor` alone.
 
 ## `job_kill` — Stop jobs
 
-Stop only intended IDs on this connection.
+Stop only intended IDs on this connection. After validation, the server checks cancellation and dispatches `job_kill`. Later cancellation ends only the response wait. The stop continues, so check the outcome with `job_wait` or `job_list`.
 
 ## Windows diagnostics
 

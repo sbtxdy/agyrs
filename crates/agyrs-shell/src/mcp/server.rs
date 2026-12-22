@@ -79,6 +79,8 @@ pub struct McpSession {
     execution: Arc<ExecutionService>,
     job_pages: JobPages,
     close_once: OnceCell<()>,
+    #[cfg(test)]
+    job_kill_completed: tokio::sync::Notify,
 }
 
 impl McpSession {
@@ -127,7 +129,22 @@ impl McpSession {
             execution,
             job_pages: JobPages::default(),
             close_once: OnceCell::new(),
+            #[cfg(test)]
+            job_kill_completed: tokio::sync::Notify::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn job_kill_pending(&self, job_id: &str) -> bool {
+        self.execution
+            .jobs()
+            .get_job(job_id)
+            .is_some_and(|job| job.handle.is_kill_pending())
+    }
+
+    #[cfg(test)]
+    pub(super) async fn wait_for_job_kill_completion(&self) {
+        self.job_kill_completed.notified().await;
     }
 
     pub fn host_profile(&self) -> HostProfile {
@@ -245,6 +262,11 @@ impl McpSession {
             }
             "job_kill" => {
                 let parsed = parse_job_kill_args(arguments, !use_compact(None))?;
+                if ctx.cancel.is_cancelled() {
+                    return Ok(self.action_result(json!({ "cancelled": true })));
+                }
+                // Request cancellation only suppresses this RPC response. Do not pass the
+                // request token into a process-tree stop after validation and dispatch.
                 let payload = match parsed {
                     ParsedJobKill::Single(req) => self.execution.stop_job(&req).await,
                     ParsedJobKill::Batch(req) => {
@@ -253,6 +275,8 @@ impl McpSession {
                             .await
                     }
                 };
+                #[cfg(test)]
+                self.job_kill_completed.notify_one();
                 Ok(self.action_result(payload))
             }
             other => Ok(tool_not_found(other)),

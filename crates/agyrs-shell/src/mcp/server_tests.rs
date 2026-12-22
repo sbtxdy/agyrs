@@ -10,6 +10,7 @@ struct TestClient {
     next_id: u64,
     buffered_notifications: Vec<Value>,
     buffered_requests: Vec<Value>,
+    buffered_responses: Vec<Value>,
 }
 
 impl TestClient {
@@ -21,6 +22,7 @@ impl TestClient {
             next_id: 1,
             buffered_notifications: Vec::new(),
             buffered_requests: Vec::new(),
+            buffered_responses: Vec::new(),
         }
     }
 
@@ -59,6 +61,13 @@ impl TestClient {
     }
 
     async fn wait_for_response(&mut self, expected_id: &Value) -> Value {
+        if let Some(index) = self
+            .buffered_responses
+            .iter()
+            .position(|frame| frame.get("id") == Some(expected_id))
+        {
+            return self.buffered_responses.remove(index);
+        }
         loop {
             let frame = self.read_frame().await;
             if frame.get("method").is_some() {
@@ -72,7 +81,22 @@ impl TestClient {
             if frame.get("id") == Some(expected_id) {
                 return frame;
             }
+            if frame.get("id").is_some() {
+                self.buffered_responses.push(frame);
+            }
         }
+    }
+
+    async fn read_frame_if_ready(&mut self, wait: Duration) -> Option<Value> {
+        let mut line = Vec::new();
+        let read = tokio::time::timeout(wait, self.reader.read_until(b'\n', &mut line))
+            .await
+            .ok()?
+            .ok()?;
+        if read == 0 {
+            return None;
+        }
+        serde_json::from_slice(&line).ok()
     }
 
     async fn call_tool(&mut self, name: &str, arguments: Value) -> Value {
@@ -584,6 +608,224 @@ async fn notifications_cancelled_triggers_foreground_handoff() {
         },
     )
     .await;
+}
+
+#[tokio::test]
+async fn cancelling_accepted_job_kill_stops_only_its_response_wait() {
+    run_in_memory_session(
+        McpSessionConfig::default(),
+        |mut client, session| async move {
+            let _ = client
+                .request(
+                    "initialize",
+                    json!({ "protocolVersion": "2025-03-26", "capabilities": {} }),
+                )
+                .await;
+
+            let mut job_ids = Vec::new();
+            for marker in ["KILL_READY_FIRST", "KILL_READY_SECOND", "KILL_READY_THIRD"] {
+                let started = client
+                    .call_tool_json(
+                        "job_start",
+                        json!({
+                            "command": format!("printf '{marker}\n'; sleep 30"),
+                        }),
+                    )
+                    .await;
+                let job_id = started["job_id"].as_str().unwrap().to_owned();
+                let ready = client
+                    .call_tool_json(
+                        "job_wait",
+                        json!({
+                            "job_id": job_id,
+                            "wait_for_output": true,
+                            "wait_ms": 10_000,
+                            "offset_bytes": 0,
+                        }),
+                    )
+                    .await;
+                assert!(
+                    ready["stdout"].as_str().unwrap_or("").contains(marker),
+                    "job did not reach its ready marker: {ready}"
+                );
+                job_ids.push(job_id);
+            }
+
+            let kill_request_id = 81u64;
+            client
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": kill_request_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "job_kill",
+                        "arguments": {
+                            "job_id": job_ids[0].clone(),
+                            "graceful_ms": 2_000,
+                        },
+                    },
+                }))
+                .await;
+
+            let pending_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !session.job_kill_pending(&job_ids[0]) {
+                assert!(
+                    tokio::time::Instant::now() < pending_deadline,
+                    "job_kill should begin stopping all selected jobs"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+
+            client
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": kill_request_id, "reason": "client cancelled" },
+                }))
+                .await;
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                session.wait_for_job_kill_completion(),
+            )
+            .await
+            .expect("single job_kill handler should finish after cancellation");
+
+            let single_wait = client
+                .call_tool_json(
+                    "job_wait",
+                    json!({ "job_id": job_ids[0].clone(), "wait_ms": 10_000 }),
+                )
+                .await;
+            assert_eq!(single_wait["status"], "killed", "{single_wait}");
+
+            let batch_request_id = 82u64;
+            client
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": batch_request_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "job_kill",
+                        "arguments": {
+                            "job_ids": [job_ids[1].clone(), job_ids[2].clone()],
+                            "graceful_ms": 2_000,
+                        },
+                    },
+                }))
+                .await;
+            let batch_pending_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !session.job_kill_pending(&job_ids[1]) || !session.job_kill_pending(&job_ids[2]) {
+                assert!(
+                    tokio::time::Instant::now() < batch_pending_deadline,
+                    "batch job_kill should begin stopping the selected job"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            client
+                .send_json(&json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/cancelled",
+                    "params": { "requestId": batch_request_id, "reason": "client cancelled" },
+                }))
+                .await;
+            tokio::time::timeout(
+                Duration::from_secs(10),
+                session.wait_for_job_kill_completion(),
+            )
+            .await
+            .expect("batch job_kill handler should finish after cancellation");
+
+            let waited = client
+                .call_tool_json(
+                    "job_wait",
+                    json!({
+                        "job_ids": [job_ids[1].clone(), job_ids[2].clone()],
+                        "mode": "all",
+                        "wait_ms": 10_000,
+                    }),
+                )
+                .await;
+            assert_eq!(waited["condition_met"], true, "{waited}");
+            assert_eq!(waited["complete"], true, "{waited}");
+            for row in waited["jobs"].as_array().unwrap() {
+                assert_eq!(row["status"], "killed", "{row}");
+            }
+
+            let response_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            while tokio::time::Instant::now() < response_deadline {
+                let remaining =
+                    response_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if let Some(frame) = client.read_frame_if_ready(remaining).await {
+                    client.buffered_responses.push(frame);
+                } else {
+                    break;
+                }
+            }
+            assert!(
+                client.buffered_responses.iter().all(|frame| {
+                    frame.get("id") != Some(&json!(kill_request_id))
+                        && frame.get("id") != Some(&json!(batch_request_id))
+                }),
+                "cancelled single and batch job_kill requests must not send responses"
+            );
+        },
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn already_cancelled_job_kill_does_not_start_a_stop() {
+    use crate::exec::Runtime;
+    use crate::jobs::test_support::{spawn_test_handle, system_exe};
+    use crate::jobs::{JobMode, JobRegistration};
+    use agyrs_core::mcp_proto::RequestContext;
+    use tokio_util::sync::CancellationToken;
+
+    let (peer, _driver) = create_peer();
+    let session = McpSession::with_config(peer.clone(), McpSessionConfig::default());
+    let handle = spawn_test_handle(
+        system_exe("ping.exe"),
+        vec!["-n".to_string(), "30".to_string(), "127.0.0.1".to_string()],
+        true,
+        None,
+    );
+    let job = session
+        .execution
+        .jobs()
+        .register_job(JobRegistration {
+            mode: JobMode::Background,
+            audit_id: Some("cancel-before-kill-dispatch".to_string()),
+            runtime: Runtime::Bash,
+            command: "ping 30".to_string(),
+            cwd: std::env::temp_dir().to_string_lossy().into_owned(),
+            handle,
+            requested_timeout_ms: 0,
+            queued_ms: 0,
+            warnings: Vec::new(),
+            spawn_error: None,
+        })
+        .unwrap();
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let _ = session
+        .call_tool(
+            "job_kill".to_string(),
+            json!({ "job_id": job.job_id }),
+            RequestContext {
+                cancel,
+                progress_token: None,
+                peer,
+                modern_2026: false,
+                entered_at: std::time::Instant::now(),
+                turn: None,
+            },
+        )
+        .await;
+
+    assert!(!job.handle.is_kill_pending());
+    assert!(!job.handle.is_exited());
+    session.execution.jobs().kill_all_jobs().await;
 }
 
 #[tokio::test]

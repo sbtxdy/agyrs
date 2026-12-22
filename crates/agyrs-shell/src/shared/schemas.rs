@@ -472,7 +472,7 @@ fn build_base_tool_definitions() -> Vec<Value> {
         tool_entry(
             "job_kill",
             "Stop job tree",
-            "Stop a job process tree (graceful_ms tries soft stop; discard frees metadata and logs).",
+            "Stop a job process tree (graceful_ms tries soft stop; discard frees metadata and logs). After argument validation, the server checks cancellation and dispatches the stop. Later cancellation ends only response waiting and does not cancel the stop.",
             MUTATING_ANNOTATIONS,
             Obj::new()
                 .nonempty("job_id", "Target job ID.")

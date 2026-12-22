@@ -29,6 +29,8 @@ pub use registry::{AuditTarget, JobRegistry, RegistryLimits};
 pub(crate) use registry::{
     JobMode, JobRecord, JobRegistration, RetainedLogRecord, RetainedLogRegistration,
 };
+#[cfg(test)]
+pub(crate) use service::test_support;
 pub(crate) use service::{
     ReadOptions, ReadTarget, ReadySpec, StreamSelection, suggested_log_page_bytes,
 };
