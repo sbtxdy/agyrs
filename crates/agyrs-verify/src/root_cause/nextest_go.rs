@@ -49,15 +49,21 @@ pub(super) fn is_nextest_fail_header(trimmed: &str) -> bool {
     parse_nextest_fail_target(trimmed).is_some()
 }
 
+fn is_nextest_counter(counter: &str) -> bool {
+    if let Some((num, den)) = counter.split_once('/') {
+        return [num.trim(), den.trim()]
+            .into_iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()));
+    }
+    // SKIP pads the entire counter with box-drawing dashes, e.g. (─────) for 13 tests.
+    !counter.is_empty() && counter.chars().all(|c| c == '─')
+}
+
 fn normalize_nextest_target(raw_target: &str) -> String {
     let mut s = raw_target.trim();
     if let Some(after_lparen) = s.strip_prefix('(')
         && let Some((counter, rest)) = after_lparen.split_once(')')
-        && let Some((num, den)) = counter.split_once('/')
-        && !num.is_empty()
-        && !den.is_empty()
-        && num.bytes().all(|b| b.is_ascii_digit())
-        && den.bytes().all(|b| b.is_ascii_digit())
+        && is_nextest_counter(counter)
     {
         s = rest.trim_start();
     }
@@ -66,6 +72,12 @@ fn normalize_nextest_target(raw_target: &str) -> String {
 
 pub(crate) fn extract_nextest_normalized_target(raw: &str) -> Option<String> {
     parse_nextest_fail_target(raw.trim()).map(normalize_nextest_target)
+}
+
+pub(crate) fn extract_nextest_skipped_target(line: &str) -> Option<String> {
+    let (_, target) = line.strip_prefix("SKIP [")?.split_once(']')?;
+    let target = normalize_nextest_target(target);
+    (!target.is_empty()).then_some(target)
 }
 
 pub(super) fn extract_nextest_test_name(raw: &str) -> Option<String> {

@@ -6,13 +6,18 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::sync::LazyLock;
 
+mod go;
 mod labels;
+mod node_failures;
+mod outcomes;
+
 pub use labels::safe_error_labels;
 use labels::stable_text;
+pub use outcomes::{TestOutcomes, skipped_state};
 
 /// Bump when diagnostic extraction or normalization changes stored identities.
 /// Version zero is reserved for records written before versioning.
-pub const FINGERPRINT_VERSION: u32 = 2;
+pub const FINGERPRINT_VERSION: u32 = 4;
 
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-9;]*[mK]").expect("ANSI"));
 static POSITION: LazyLock<Regex> = LazyLock::new(|| {
@@ -41,17 +46,10 @@ fn runner_diagnostic(line: &str) -> bool {
     RE.is_match(line)
 }
 
-/// Only identity hashes and a failure flag cross the capture boundary.
-#[derive(Debug, Default)]
-pub struct NodeOutcomes {
-    pub failed: bool,
-    pub skipped: BTreeSet<String>,
-}
-
 #[derive(Debug)]
 pub struct Observation {
     pub fingerprints: BTreeSet<String>,
-    pub node: NodeOutcomes,
+    pub outcomes: TestOutcomes,
     pub status: &'static str,
     pub tests: &'static str,
     pub test_count: Option<u64>,
@@ -59,6 +57,7 @@ pub struct Observation {
 }
 
 const MAX_IDENTITIES: usize = 256;
+const MAX_ERROR_LABELS: usize = 5;
 
 fn fingerprint(raw: &str) -> String {
     // Already parsed identities contain no timestamps or durations. Crate,
@@ -79,52 +78,49 @@ fn normalize_cargo_doctest_name(name: &str) -> Cow<'_, str> {
     DOCTEST_LINE.replace(name, "$1")
 }
 
-fn go_fail_case(line: &str) -> Option<&str> {
-    line.strip_prefix("--- FAIL:")?
-        .split_whitespace()
-        .next()
-        .filter(|s| !s.is_empty())
-}
+impl Observation {
+    fn has_identity_space(&mut self) -> bool {
+        if self.fingerprints.len() + self.outcomes.skipped.len() < MAX_IDENTITIES {
+            return true;
+        }
+        if self.status != "truncated" {
+            self.status = "incomplete";
+        }
+        false
+    }
 
-fn go_fail_package(line: &str) -> Option<&str> {
-    line.strip_prefix("FAIL\t")?
-        .split_whitespace()
-        .next()
-        .filter(|s| !s.is_empty())
-}
+    fn record_skip(&mut self, id: String) -> bool {
+        self.outcomes.skipped.contains(&id)
+            || (self.has_identity_space() && self.outcomes.skipped.insert(id))
+    }
 
-fn is_go_package_boundary(line: &str) -> bool {
-    line.strip_prefix("ok")
-        .or_else(|| line.strip_prefix('?'))
-        .and_then(|rest| rest.trim_start_matches(' ').strip_prefix('\t'))
-        .is_some()
-}
-
-fn record_diagnostic(
-    result: &mut Observation,
-    labels: &mut Vec<String>,
-    samples: &mut Option<&mut Vec<String>>,
-    diagnostic: &str,
-) -> bool {
-    let identity = fingerprint(diagnostic);
-    if !result.fingerprints.contains(&identity) {
-        if result.fingerprints.len() + result.node.skipped.len() >= MAX_IDENTITIES {
-            if result.status != "truncated" {
-                result.status = "incomplete";
-            }
+    fn record_diagnostic(
+        &mut self,
+        samples: &mut Option<&mut Vec<String>>,
+        diagnostic: &str,
+    ) -> bool {
+        let identity = fingerprint(diagnostic);
+        if self.fingerprints.contains(&identity) {
+            return true;
+        }
+        if !self.has_identity_space() {
             return false;
         }
-        if labels.len() < 5 {
-            labels.push(labels::label(diagnostic, &identity));
+        let label = labels::label(diagnostic, &identity);
+        if label.starts_with("pester:") || label.starts_with("dotnet-test:") {
+            self.outcomes.record_runner_test_failure(identity.clone());
+        }
+        if self.error_labels.len() < MAX_ERROR_LABELS {
+            self.error_labels.push(label);
         }
         if let Some(out) = samples.as_deref_mut()
             && out.len() < 8
         {
             out.push(diagnostic.trim().chars().take(320).collect());
         }
-        result.fingerprints.insert(identity);
+        self.fingerprints.insert(identity);
+        true
     }
-    true
 }
 
 /// Use the primary span, not Cargo's (often multiline) rendered ANSI diagnostic.
@@ -177,6 +173,49 @@ fn cargo_target_recap(line: &str) -> bool {
         })
 }
 
+fn cargo_running_target(line: &str) -> Option<String> {
+    let command = line.strip_prefix("Running ")?;
+    let source = command
+        .split_once(" (")
+        .map_or(command, |(source, _)| source);
+    let source = source.replace('\\', "/");
+    let relative = source.strip_prefix("tests/")?;
+    let file = relative.rsplit('/').next()?;
+    let name = file.strip_suffix(".rs")?;
+    (!name.is_empty() && !relative.contains('/')).then(|| format!("test:{name}"))
+}
+
+fn cargo_run_targets(stderr: &str) -> Vec<Option<String>> {
+    stderr
+        .lines()
+        .filter_map(|raw| {
+            let line = ANSI.replace_all(raw.trim(), "");
+            if line.starts_with("Running ") {
+                Some(cargo_running_target(line.trim()))
+            } else {
+                line.strip_prefix("Doc-tests ")
+                    .map(|package| Some(format!("doctest:{}", package.trim())))
+            }
+        })
+        .collect()
+}
+
+fn build_failure_diagnostic(line: &str) -> bool {
+    if line == "error: test run failed"
+        || line.starts_with("error: test failed, to rerun pass `")
+        || line.starts_with("error: doctest failed, to rerun pass `")
+    {
+        return false;
+    }
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)^(?:error\[[a-z0-9]+\]:\s*\S|.*\.(?:rs|go|c|cc|cpp|cxx|h|hpp|ts|tsx|js|jsx|cs|fs|vb|java|swift):\d+(?::\d+)?(?:\s*-\s*|:\s*)error(?:\[[^\]]+\])?:\s*\S|.*\.(?:ts|tsx|js|cs)\(\d+,\d+\):\s*error(?:\[[^\]]+\])?:|.*\berror TS\d{4}:|.*\berror CS\d{4}:|.*\.go:\d+(?::\d+)?:\s*(?:undefined|cannot use|syntax error|too many arguments)\b|^FAIL\s+\S+\s+\[build failed\])",
+        )
+        .expect("build failure diagnostic")
+    });
+    RE.is_match(line)
+}
+
 fn node_diagnostic(name: &str) -> String {
     format!("test node:{name}")
 }
@@ -205,7 +244,7 @@ fn collect(
     let truncated = truncated || streams.iter().any(|text| text.contains("...[truncated "));
     let mut result = Observation {
         fingerprints: BTreeSet::new(),
-        node: NodeOutcomes::default(),
+        outcomes: TestOutcomes::default(),
         tests: executed.tests_status(truncated),
         test_count: None,
         error_labels: Vec::new(),
@@ -235,8 +274,11 @@ fn collect(
     let collect_errors =
         result.status == "failed" || (samples.is_some() && result.status == "truncated");
     let expected_skips = executed.prepared.tests.node.skipped;
+    let check_skips = expected_skips > 0 || executed.prepared.tests.check_skips;
+    let check_cancellations = executed.prepared.tests.node.cancelled > 0;
     if !collect_errors
-        && !(result.status == "passed" && result.tests == "ran" && expected_skips > 0)
+        && !(result.status == "passed" && result.tests != "zero" && check_skips)
+        && !check_cancellations
     {
         return result;
     }
@@ -263,112 +305,117 @@ fn collect(
     let mut linked = 0;
     let mut groups = 0;
     let mut seen_skips = 0;
+    let mut cargo_failure_cases = 0u64;
+    let mut cargo_summary_failures = 0u64;
     let mut remaining = MAX_LINES;
-    let mut labels = Vec::new();
     let mut tap_gate = TapGate::new(has_spec_summary);
     let mut spec_recap = SpecRecap::default();
-    let mut pending_go_fails: Vec<String> = Vec::new();
-    for stream in streams {
+    let mut go_packages_with_case_outcomes = BTreeSet::new();
+    let mut go_package_failed_without_cases = false;
+    let mut has_build_failure = false;
+    let cargo_targets = cargo_run_targets(&output.stderr);
+    for (stream_index, stream) in streams.into_iter().enumerate() {
+        let mut locations = node_failures::Locations::new(stream, remaining);
+        let mut go = go::GoCases::default();
+        let mut rust = if stream_index == 0 {
+            outcomes::RustSkips::with_cargo_targets(cargo_targets.clone())
+        } else {
+            outcomes::RustSkips::default()
+        };
+        let mut nextest_output = crate::passing::NextestOutputMode::default();
+        let mut nextest_failed = false;
         let mut lines = stream.lines().peekable();
         while let Some(raw) = lines.next() {
             if remaining == 0 || raw.len() > 262_144 {
                 if result.status != "truncated" {
                     result.status = "incomplete";
                 }
-                result.error_labels = labels;
                 return result;
             }
             remaining -= 1;
             let clean = ANSI.replace_all(raw.trim(), "");
             let line = clean.trim();
+            if nextest_failed
+                && (line == "error: test run failed" || nextest_output.is_payload(raw, line))
+            {
+                continue;
+            }
             tap_gate.observe(line);
+            if !tap_gate.in_tap_yaml() {
+                has_build_failure |= build_failure_diagnostic(line);
+            }
             if spec_recap.is_duplicate_outcome(line) {
                 continue;
             }
             let node_case = match tap_gate.outcome(line) {
                 Some(Outcome::Skipped(name)) => {
                     let id = fingerprint(&node_diagnostic(name));
-                    if !result.node.skipped.contains(&id)
-                        && result.fingerprints.len() + result.node.skipped.len() >= MAX_IDENTITIES
-                    {
-                        if result.status != "truncated" {
-                            result.status = "incomplete";
-                        }
-                        result.error_labels = labels;
+                    if !result.record_skip(id) {
                         return result;
                     }
                     seen_skips += 1;
-                    result.node.skipped.insert(id);
                     continue;
                 }
                 Some(Outcome::Failed(name)) => {
-                    result.node.failed = true;
+                    result.outcomes.node_failed = true;
                     Some(name)
                 }
                 None => None,
             };
-            if !collect_errors {
-                continue;
-            }
-            if let Some(case) = go_fail_case(line) {
-                if !pending_go_fails
-                    .iter()
-                    .any(|existing| existing.as_str() == case)
-                {
-                    if pending_go_fails.len() >= MAX_IDENTITIES {
-                        if result.status != "truncated" {
-                            result.status = "incomplete";
-                        }
-                        result.error_labels = labels;
-                        return result;
+            if let Some(event) = crate::log_rules::go_test_event(line) {
+                match &event {
+                    crate::log_rules::GoTestEvent::Pass { package } => {
+                        go_packages_with_case_outcomes.insert(package.clone());
                     }
-                    pending_go_fails.push(case.to_owned());
+                    crate::log_rules::GoTestEvent::Fail { package, .. }
+                    | crate::log_rules::GoTestEvent::Skip {
+                        package,
+                        name: Some(_),
+                    } => {
+                        go_packages_with_case_outcomes.insert(package.clone());
+                    }
+                    crate::log_rules::GoTestEvent::PackageFail { package } => {
+                        go_package_failed_without_cases |=
+                            !go_packages_with_case_outcomes.contains(package);
+                    }
+                    crate::log_rules::GoTestEvent::Skip { name: None, .. }
+                    | crate::log_rules::GoTestEvent::Output => {}
+                }
+                if !go::record_event(event, &mut result, &mut samples, collect_errors) {
+                    return result;
                 }
                 continue;
             }
-            if let Some(pkg) = go_fail_package(line) {
-                if pending_go_fails.is_empty() {
-                    if !record_diagnostic(
-                        &mut result,
-                        &mut labels,
-                        &mut samples,
-                        &format!("test go:{pkg}"),
-                    ) {
-                        result.error_labels = labels;
-                        return result;
-                    }
-                } else {
-                    for case in pending_go_fails.drain(..) {
-                        if !record_diagnostic(
-                            &mut result,
-                            &mut labels,
-                            &mut samples,
-                            &format!("test go:{pkg}: {case}"),
-                        ) {
-                            result.error_labels = labels;
-                            return result;
-                        }
-                    }
+            if go.observe(line) {
+                continue;
+            }
+            if let Some(row) = go::package_row(line) {
+                if !go.finish(Some(row), &mut result, &mut samples, collect_errors) {
+                    return result;
                 }
                 continue;
             }
-            if !pending_go_fails.is_empty() && is_go_package_boundary(line) {
-                for case in pending_go_fails.drain(..) {
-                    if !record_diagnostic(
-                        &mut result,
-                        &mut labels,
-                        &mut samples,
-                        &format!("test {case}"),
-                    ) {
-                        result.error_labels = labels;
-                        return result;
-                    }
-                }
-                continue;
-            }
-            if line.starts_with("test result: FAILED.") {
+            if collect_errors && line.starts_with("test result: FAILED.") {
                 groups += 1;
                 linked += usize::from(targets.next().is_some());
+                cargo_summary_failures = cargo_summary_failures.saturating_add(
+                    crate::log_rules::parse_cargo_target_result(line)
+                        .map_or(0, |summary| summary.failed),
+                );
+            }
+            if collect_errors
+                && (line.starts_with("test ") && line.contains(" ... FAILED")
+                    || line.contains(" --- FAILED"))
+            {
+                cargo_failure_cases = cargo_failure_cases.saturating_add(1);
+            }
+            if let Some(skip) = rust.observe(line) {
+                if !result.record_skip(skip) {
+                    return result;
+                }
+                continue;
+            }
+            if !collect_errors || line.starts_with("test result:") {
                 continue;
             }
             if line.starts_with("error: could not compile")
@@ -380,7 +427,7 @@ fn collect(
                 continue;
             }
             let diagnostic = if let Some(name) = node_case {
-                node_diagnostic(name)
+                locations.diagnostic(line, name, &mut lines, &mut result.outcomes)
             } else if let Some(rest) = line
                 .strip_prefix("× ")
                 .or_else(|| line.strip_prefix("✗ "))
@@ -395,16 +442,16 @@ fn collect(
                 error
             } else if let Some(target) = crate::root_cause::extract_nextest_normalized_target(line)
             {
-                format!("nextest {target}")
+                nextest_failed = true;
+                result.outcomes.nextest_failure(&target)
             } else if let Some(hits) = TEST.captures(line) {
                 let Some(name) = hits.iter().skip(1).flatten().next() else {
                     continue;
                 };
-                if (hits.get(1).is_some() || hits.get(2).is_some())
-                    && let Some(target) = targets.peek()
-                {
-                    let name = normalize_cargo_doctest_name(name.as_str());
-                    format!("test cargo:{target}: {name}")
+                if hits.get(1).is_some() || hits.get(2).is_some() {
+                    result
+                        .outcomes
+                        .cargo_failure(targets.peek().map(String::as_str), name.as_str())
                 } else {
                     format!("test {}", name.as_str())
                 }
@@ -422,31 +469,41 @@ fn collect(
             } else {
                 continue;
             };
-            if !record_diagnostic(&mut result, &mut labels, &mut samples, &diagnostic) {
-                result.error_labels = labels;
+            if !result.record_diagnostic(&mut samples, &diagnostic) {
                 return result;
             }
         }
-        for case in pending_go_fails.drain(..) {
-            if !record_diagnostic(
-                &mut result,
-                &mut labels,
-                &mut samples,
-                &format!("test {case}"),
-            ) {
-                result.error_labels = labels;
-                return result;
-            }
+        if !go.finish(None, &mut result, &mut samples, collect_errors) {
+            return result;
         }
+    }
+    let incomplete_test_execution = go_package_failed_without_cases || has_build_failure;
+    if incomplete_test_execution && result.status == "passed" {
+        result.status = "incomplete";
     }
     if result.status != "truncated"
         && (seen_skips < expected_skips
-            || (linked > 0 && (linked != groups || targets.peek().is_some()))
+            || groups != linked
+            || targets.peek().is_some()
+            || cargo_failure_cases != cargo_summary_failures
             || (result.status == "failed" && result.fingerprints.is_empty()))
     {
         result.status = "incomplete";
     }
-    result.error_labels = labels;
+    if result.status == "failed" && !executed.prepared.tests.ambiguous {
+        result.test_count = executed.prepared.tests.count;
+    }
+    if incomplete_test_execution {
+        // Keep a completed compiler or package failure as failed, while
+        // preventing its partial test count from proving every target ran.
+        result.test_count = None;
+    }
+    if executed.prepared.tests.node.cancelled > 0
+        && matches!(result.status, "passed" | "failed" | "incomplete")
+    {
+        result.status = "incomplete";
+        result.test_count = None;
+    }
     result
 }
 
@@ -455,7 +512,7 @@ mod tests {
     use super::*;
     use agyrs_core::process::ExecOutput;
 
-    fn failed(text: &str) -> ExecutedVerify {
+    pub(super) fn failed(text: &str) -> ExecutedVerify {
         crate::prepare_executed_verify(
             "test",
             ExecOutput {
@@ -482,6 +539,153 @@ mod tests {
     }
 
     #[test]
+    fn cargo_failure_without_a_target_summary_is_incomplete() {
+        let mut run = failed("test smoke ... FAILED\n");
+        run.output.stderr = "error: test failed, to rerun pass --lib\n".into();
+        let observation = observe(&run, false);
+        assert_eq!(observation.status, "incomplete");
+        assert_eq!(observation.test_count, None);
+    }
+
+    #[test]
+    fn cargo_running_targets_keep_integration_order_and_unknown_targets() {
+        assert_eq!(
+            cargo_run_targets(concat!(
+                "Running unittests src\\lib.rs (target\\debug\\deps\\demo.exe)\n",
+                "Running tests\\left.rs (target\\debug\\deps\\left.exe)\n",
+                "Running tests\\nested\\other.rs (target\\debug\\deps\\other.exe)\n",
+                "Doc-tests demo\n",
+            )),
+            vec![
+                None,
+                Some("test:left".into()),
+                None,
+                Some("doctest:demo".into())
+            ]
+        );
+    }
+
+    #[test]
+    fn cargo_same_named_test_skip_is_scoped_to_its_integration_target() {
+        let mut before = failed(
+            "running 1 test\ntest smoke ... FAILED\ntest result: FAILED. 0 passed; 1 failed; 0 ignored",
+        );
+        before.output.stderr = concat!(
+            "Running tests\\left.rs (target\\debug\\deps\\left-123.exe)\n",
+            "error: test failed, to rerun pass `--test left`\n",
+        )
+        .into();
+        let before = observe(&before, false);
+        assert_eq!(before.fingerprints.len(), 1);
+
+        let mut after = passed_run(concat!(
+            "running 1 test\ntest smoke ... ok\n",
+            "test result: ok. 1 passed; 0 failed; 0 ignored\n",
+            "running 1 test\ntest smoke ... ignored\n",
+            "test result: ok. 0 passed; 0 failed; 1 ignored\n",
+        ));
+        after.output.stderr = concat!(
+            "Running tests\\left.rs (target\\debug\\deps\\left-123.exe)\n",
+            "Running tests\\right.rs (target\\debug\\deps\\right-456.exe)\n",
+        )
+        .into();
+        let after = observe(&after, false);
+        assert_eq!(after.test_count, Some(1));
+        let (baseline, _) = before.outcomes.recorded(before.fingerprints);
+        let (current, skipped) = after.outcomes.recorded(after.fingerprints);
+        assert!(current.is_empty());
+        assert_eq!(skipped_state(&baseline, &current, &skipped), None);
+
+        let ignored_and_live = concat!(
+            "running 2 tests\ntest smoke ... ignored\ntest live ... ok\n",
+            "test result: ok. 1 passed; 0 failed; 1 ignored\n",
+        );
+        let mut same_target = passed_run(ignored_and_live);
+        same_target.output.stderr =
+            "Running tests\\left.rs (target\\debug\\deps\\left-123.exe)\n".into();
+        let same_target = observe(&same_target, false);
+        let (current, skipped) = same_target.outcomes.recorded(same_target.fingerprints);
+        assert_eq!(
+            skipped_state(&baseline, &current, &skipped),
+            Some("skipped_tests")
+        );
+
+        let mut package_scoped = failed(
+            "running 1 test\ntest smoke ... FAILED\ntest result: FAILED. 0 passed; 1 failed",
+        );
+        package_scoped.output.stderr = concat!(
+            "Running tests\\left.rs (target\\debug\\deps\\left-123.exe)\n",
+            "error: test failed, to rerun pass `-p demo --test left`\n",
+        )
+        .into();
+        let package_scoped = observe(&package_scoped, false);
+        let (baseline, _) = package_scoped
+            .outcomes
+            .recorded(package_scoped.fingerprints);
+        let mut same_target = passed_run(ignored_and_live);
+        same_target.output.stderr =
+            "Running tests\\left.rs (target\\debug\\deps\\left-789.exe)\n".into();
+        let same_target = observe(&same_target, false);
+        let (current, skipped) = same_target.outcomes.recorded(same_target.fingerprints);
+        assert_eq!(
+            skipped_state(&baseline, &current, &skipped),
+            Some("incomplete")
+        );
+    }
+
+    #[test]
+    fn compiler_diagnostic_shapes_are_detected_without_claiming_a_test_total() {
+        for line in [
+            "error[E0425]: cannot find value in this scope",
+            "src/main.ts:3:7 - error TS2322: Type 'number' is not assignable",
+            "src/main.cpp:4:9: error: use of undeclared identifier 'missing'",
+            "main.go:7: undefined: missing",
+        ] {
+            assert!(build_failure_diagnostic(line), "{line}");
+        }
+        let observed = observe(
+            &failed("error[E0425]: cannot find value in this scope"),
+            false,
+        );
+        assert_eq!(observed.status, "failed");
+        assert_eq!(observed.test_count, None);
+        assert!(!build_failure_diagnostic("test module::smoke ... FAILED"));
+        assert!(!build_failure_diagnostic("error: test run failed"));
+        assert!(!build_failure_diagnostic(
+            "error: test failed, to rerun pass `--test demo`"
+        ));
+    }
+
+    #[test]
+    fn go_json_package_failure_without_case_outcomes_makes_delta_incomplete() {
+        let baseline = failed(concat!(
+            r#"{"Action":"fail","Package":"example.org/left","Test":"TestLeft"}"#,
+            "\n",
+            r#"{"Action":"fail","Package":"example.org/left"}"#,
+            "\n",
+            r#"{"Action":"fail","Package":"example.org/right","Test":"TestRight"}"#,
+            "\n",
+            r#"{"Action":"fail","Package":"example.org/right"}"#,
+        ));
+        let before = observe(&baseline, false);
+        assert_eq!(before.status, "failed");
+        assert_eq!(before.fingerprints.len(), 2);
+        assert_eq!(before.test_count, Some(2));
+
+        let current = failed(concat!(
+            r#"{"Action":"fail","Package":"example.org/left","Test":"TestLeft"}"#,
+            "\n",
+            r#"{"Action":"fail","Package":"example.org/left"}"#,
+            "\n",
+            r#"{"Action":"fail","Package":"example.org/right"}"#,
+        ));
+        let after = observe(&current, false);
+        assert_eq!(after.status, "failed");
+        assert_eq!(after.test_count, None);
+        assert_eq!(after.fingerprints.len(), 1);
+    }
+
+    #[test]
     fn skipped_node_suites_match_prior_failure_even_when_skipped_total_is_zero() {
         for (failure, current) in [
             (
@@ -499,8 +703,8 @@ mod tests {
             run.output.exit_code = Some(0);
             let after = observe(&run, false);
             assert_eq!(after.status, "passed");
-            assert_eq!(after.node.skipped.len(), 1, "{current}");
-            assert_eq!(after.node.skipped, before.fingerprints);
+            assert_eq!(after.outcomes.skipped.len(), 1, "{current}");
+            assert_eq!(after.outcomes.skipped, before.fingerprints);
         }
     }
 
@@ -696,7 +900,7 @@ mod tests {
         assert_eq!(observe(&run, false).status, "timeout");
     }
 
-    fn passed_run(text: &str) -> ExecutedVerify {
+    pub(super) fn passed_run(text: &str) -> ExecutedVerify {
         crate::prepare_executed_verify(
             "test",
             ExecOutput {
@@ -737,7 +941,7 @@ mod tests {
         assert_eq!(obs.status, "passed");
         assert_eq!(obs.tests, "ran");
         assert_eq!(obs.test_count, Some(1));
-        assert_eq!(obs.node.skipped, prior_todo.fingerprints);
+        assert_eq!(obs.outcomes.skipped, prior_todo.fingerprints);
 
         let describe_skip_and_todo = concat!(
             "✔ pass1 (0.3921ms)\n",
@@ -758,9 +962,9 @@ mod tests {
         );
         let combined = observe(&passed_run(describe_skip_and_todo), false);
         assert_eq!(combined.status, "passed");
-        assert_eq!(combined.node.skipped.len(), 2);
+        assert_eq!(combined.outcomes.skipped.len(), 2);
         assert_eq!(
-            combined.node.skipped,
+            combined.outcomes.skipped,
             &prior_todo.fingerprints | &prior_suite.fingerprints
         );
 
@@ -780,7 +984,7 @@ mod tests {
         let clean = observe(&passed_run(injected_spec), false);
         assert_eq!(clean.status, "passed");
         assert_eq!(clean.test_count, Some(1));
-        assert!(clean.node.skipped.is_empty());
+        assert!(clean.outcomes.skipped.is_empty());
 
         let tap_before = observe(&failed("not ok 1 - suite # 1"), false);
         for skip_line in [
@@ -793,8 +997,25 @@ mod tests {
             );
             let after = observe(&passed_run(&log), false);
             assert_eq!(after.status, "passed", "{skip_line}");
-            assert_eq!(after.node.skipped, tap_before.fingerprints, "{skip_line}");
+            assert_eq!(
+                after.outcomes.skipped, tap_before.fingerprints,
+                "{skip_line}"
+            );
         }
+    }
+
+    #[test]
+    fn node_cancelled_cases_make_the_observation_incomplete() {
+        let run = observe(
+            &passed_run(concat!(
+                "✔ new_case (1ms)\n",
+                "ℹ tests 2\nℹ suites 0\nℹ pass 1\nℹ fail 0\n",
+                "ℹ cancelled 1\nℹ skipped 0\nℹ todo 0\n",
+            )),
+            false,
+        );
+        assert_eq!(run.status, "incomplete");
+        assert_eq!(run.test_count, None);
     }
 
     #[test]
@@ -905,7 +1126,7 @@ mod tests {
         };
         let exact = build_skips(256);
         assert_eq!(exact.status, "passed");
-        assert_eq!(exact.node.skipped.len(), 256);
+        assert_eq!(exact.outcomes.skipped.len(), 256);
 
         let overflow = build_skips(257);
         assert_eq!(overflow.status, "incomplete");
@@ -917,6 +1138,7 @@ mod tests {
         errs.push_str("error[E0001]: failure_0\nerror: could not compile `demo`\n");
         let exact_errs = observe(&failed(&errs), false);
         assert_eq!(exact_errs.status, "failed");
+        assert_eq!(exact_errs.test_count, None);
         assert_eq!(exact_errs.fingerprints.len(), 256);
 
         errs.push_str("error[E0001]: failure_256\n");

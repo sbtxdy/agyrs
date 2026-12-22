@@ -95,6 +95,39 @@ fn is_nextest_runner_line(trimmed: &str) -> bool {
         .any(|prefix| trimmed.starts_with(prefix))
 }
 
+#[derive(Default)]
+pub(crate) enum NextestOutputMode {
+    #[default]
+    None,
+    Indented,
+    Labeled,
+}
+
+impl NextestOutputMode {
+    pub(crate) fn is_payload(&mut self, raw: &str, trimmed: &str) -> bool {
+        if trimmed.is_empty() {
+            return true;
+        }
+        if let Some(section) = parse_nextest_output_header(trimmed) {
+            *self = match section {
+                NextestOutputSection::Anonymous => Self::Indented,
+                NextestOutputSection::Labeled(_) => Self::Labeled,
+            };
+            return true;
+        }
+        let inside = match self {
+            Self::None => return false,
+            Self::Indented => raw.starts_with("    ") || raw.starts_with('\t'),
+            Self::Labeled => true,
+        };
+        if inside && !is_nextest_runner_line(trimmed) {
+            return true;
+        }
+        *self = Self::None;
+        false
+    }
+}
+
 pub(crate) fn prepare_passing_output(
     streams: &[&str],
     combined: &str,
@@ -103,12 +136,6 @@ pub(crate) fn prepare_passing_output(
     let mut lines: Vec<&str> = Vec::new();
     let mut fallback_lines: Vec<&str> = Vec::new();
     let mut has_gap = false;
-
-    enum NextestOutputMode {
-        None,
-        Indented,
-        Labeled,
-    }
 
     for &stream in streams {
         let mut nextest_output = NextestOutputMode::None;
@@ -119,31 +146,8 @@ pub(crate) fn prepare_passing_output(
             }
             has_gap |= is_truncation_gap_line(trimmed);
             fallback_lines.push(trimmed);
-            if let Some(section) = parse_nextest_output_header(trimmed) {
-                nextest_output = match section {
-                    NextestOutputSection::Anonymous => NextestOutputMode::Indented,
-                    NextestOutputSection::Labeled(_) => NextestOutputMode::Labeled,
-                };
+            if nextest_output.is_payload(raw_line, trimmed) {
                 continue;
-            }
-            match nextest_output {
-                NextestOutputMode::None => {}
-                NextestOutputMode::Indented => {
-                    if is_nextest_runner_line(trimmed)
-                        || (!raw_line.starts_with("    ") && !raw_line.starts_with('\t'))
-                    {
-                        nextest_output = NextestOutputMode::None;
-                    } else {
-                        continue;
-                    }
-                }
-                NextestOutputMode::Labeled => {
-                    if is_nextest_runner_line(trimmed) {
-                        nextest_output = NextestOutputMode::None;
-                    } else {
-                        continue;
-                    }
-                }
             }
             lines.push(trimmed);
         }

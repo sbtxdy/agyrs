@@ -11,15 +11,19 @@ static RULE_CODE: LazyLock<Regex> = LazyLock::new(|| {
 
 pub(super) fn label(raw: &str, fingerprint: &str) -> String {
     let lower = raw.to_ascii_lowercase();
-    let category = if raw.contains('×') || raw.contains('✗') || lower.contains("biome") {
+    let category = if raw.starts_with("[-] ") {
+        "pester"
+    } else if raw.starts_with("Failed ") {
+        "dotnet-test"
+    } else if raw.contains('×') || raw.contains('✗') || lower.contains("biome") {
         "biome"
     } else if lower.contains("eslint") || lower.contains("no-undef") {
         "eslint"
     } else if lower.contains("ruff") || lower.contains("pyright") || RULE_CODE.is_match(raw) {
         "lint"
-    } else if lower.contains("pester") || raw.starts_with("[-] ") {
+    } else if lower.contains("pester") {
         "pester"
-    } else if lower.contains("dotnet") || raw.starts_with("Failed ") {
+    } else if lower.contains("dotnet") {
         "dotnet-test"
     } else if raw.starts_with("FAIL") || raw.starts_with("test ") || raw.starts_with("not ok ") {
         "test"

@@ -15,13 +15,13 @@ use js_pytest::{
     has_inline_line_number, is_jest_bullet_header, is_js_fail_header, is_pytest_section_header,
     is_vitest_failed_banner, match_js_test_header, parse_pytest_failed_line,
 };
-pub(crate) use nextest_go::extract_nextest_normalized_target;
 use nextest_go::{
     collect_go_test_diff_lines, collect_nextest_diff_lines, consume_go_test_details,
     consume_nextest_details, extract_go_test_key, extract_nextest_key, extract_nextest_test_name,
     is_go_test_fail_header, is_nextest_fail_header, is_nextest_run_reset_line,
     is_nextest_summary_line,
 };
+pub(crate) use nextest_go::{extract_nextest_normalized_target, extract_nextest_skipped_target};
 use node_test::{
     collect_node_test_diff_lines, consume_node_test_details, extract_node_test_key,
     is_node_test_fail_header, match_node_test_header,

@@ -9,8 +9,10 @@ pub(crate) struct NodeTests {
     pub empty_tap_suites: u64,
     pub incomplete: bool,
     pub total: u64,
+    pub executed_count: u64,
     pub passed_count: Option<u64>,
     pub skipped: u64,
+    pub cancelled: u64,
     pub empty_files: u64,
     pub possible_files: u64,
 }
@@ -68,7 +70,7 @@ fn spec_outcome(line: &str) -> Option<Outcome<'_>> {
     {
         return None;
     }
-    let captures = static_re!(r"^(.+) \([0-9.]+m?s\)(?: # (.*))?$").captures(body)?;
+    let captures = static_re!(r"^(.+?) \([0-9.]+m?s\)(?: # (.*))?$").captures(body)?;
     let name = captures.get(1)?.as_str();
     match symbol {
         "﹣" | "⚠" => Some(Outcome::Skipped(name)),
@@ -164,6 +166,8 @@ pub(crate) struct TapGate {
     has_spec_summary: bool,
     tap_active: bool,
     in_tap_summary: bool,
+    in_tap_yaml: bool,
+    tap_item_pending: bool,
 }
 
 impl TapGate {
@@ -172,11 +176,28 @@ impl TapGate {
             has_spec_summary,
             tap_active: false,
             in_tap_summary: false,
+            in_tap_yaml: false,
+            tap_item_pending: false,
         }
     }
 
     pub(crate) fn observe(&mut self, line: &str) {
+        if self.in_tap_yaml {
+            if line == "..." {
+                self.in_tap_yaml = false;
+            }
+            return;
+        }
+        if self.tap_item_pending {
+            self.tap_item_pending = false;
+            if line == "---" {
+                self.in_tap_yaml = true;
+                return;
+            }
+        }
         if !self.has_spec_summary {
+            self.tap_item_pending =
+                tap_item(line, "ok ").is_some() || tap_item(line, "not ok ").is_some();
             return;
         }
         if is_tap_frame(line) {
@@ -212,6 +233,10 @@ impl TapGate {
 
     pub(crate) fn allows_tap(&self) -> bool {
         !self.has_spec_summary || self.tap_active
+    }
+
+    pub(crate) fn in_tap_yaml(&self) -> bool {
+        self.in_tap_yaml
     }
 
     pub(crate) fn outcome<'a>(&self, line: &'a str) -> Option<Outcome<'a>> {
@@ -285,6 +310,7 @@ pub(crate) fn node_tests(lines: &[&str]) -> NodeTests {
         let mut pass = None;
         let mut fail = None;
         let mut skipped = None;
+        let mut cancelled = None;
         let mut todo = None;
         for (key, count) in lines[index + 1..].iter().map_while(|l| next_summary(l)) {
             match key {
@@ -293,6 +319,7 @@ pub(crate) fn node_tests(lines: &[&str]) -> NodeTests {
                 "pass" if count <= total => pass = Some(count),
                 "fail" if count <= total => fail = Some(count),
                 "skipped" => skipped = Some(count),
+                "cancelled" => cancelled = Some(count),
                 "todo" => todo = Some(count),
                 _ => {}
             }
@@ -324,7 +351,13 @@ pub(crate) fn node_tests(lines: &[&str]) -> NodeTests {
         }
         result.incomplete |= !ran && !zero;
         result.total = result.total.saturating_add(total - placeholders);
+        result.executed_count = result
+            .executed_count
+            .saturating_add(confirmed.saturating_add(fail.unwrap_or_default()));
         result.skipped = result.skipped.saturating_add(excluded);
+        result.cancelled = result
+            .cancelled
+            .saturating_add(cancelled.unwrap_or_default());
         result.empty_files += placeholders;
         result.possible_files += uncertain;
         if passed > 0 || zero {
@@ -506,6 +539,18 @@ mod tests {
         assert_eq!(mixed.total, 4);
         assert_eq!(mixed.passed_count, Some(2));
         assert_eq!(mixed.skipped, 2);
+    }
+
+    #[test]
+    fn spec_outcome_keeps_durations_in_names_and_discards_them_in_skip_reasons() {
+        assert_eq!(
+            outcome("﹣ smoke (0.4678ms) # waiting (2ms)"),
+            Some(Outcome::Skipped("smoke"))
+        );
+        assert_eq!(
+            outcome("✖ smoke (2ms) (0.4678ms)"),
+            Some(Outcome::Failed("smoke (2ms)"))
+        );
     }
 
     #[test]

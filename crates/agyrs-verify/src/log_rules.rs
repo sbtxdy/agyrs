@@ -520,7 +520,9 @@ mod runners;
 use node::node_tests;
 #[cfg(test)]
 use runners::other_runner_test_count;
-pub(crate) use runners::{TestEvidence, test_evidence};
+pub(crate) use runners::{
+    GoTestEvent, TestEvidence, go_test_event, nextest_skip_count, test_evidence,
+};
 
 fn has_ws_then_non_ws(s: &str) -> bool {
     let mut chars = s.chars();

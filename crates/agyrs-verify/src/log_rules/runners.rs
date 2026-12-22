@@ -10,7 +10,73 @@ pub(crate) struct TestEvidence {
     pub count: Option<u64>,
     pub ambiguous: bool,
     pub empty_go_packages: usize,
+    pub check_skips: bool,
     pub node: super::node::NodeTests,
+}
+
+pub(crate) fn nextest_skip_count(line: &str) -> Option<u64> {
+    let (_, totals) = line.strip_prefix("Summary [")?.split_once(" run:")?;
+    totals.split(',').find_map(|part| {
+        let (count, label) = part.trim().split_once(' ')?;
+        label.strip_prefix("skipped")?;
+        count.parse().ok()
+    })
+}
+
+/// go test -json interleaves packages. Each event carries a package and
+/// case. Only terminal events identify a completed case.
+pub(crate) enum GoTestEvent {
+    Pass {
+        package: String,
+    },
+    Fail {
+        package: String,
+        name: String,
+    },
+    PackageFail {
+        package: String,
+    },
+    Skip {
+        package: String,
+        name: Option<String>,
+    },
+    Output,
+}
+
+pub(crate) fn go_test_event(line: &str) -> Option<GoTestEvent> {
+    if !line.starts_with('{') || !line.contains("\"Action\"") || !line.contains("\"Package\"") {
+        return None;
+    }
+    let event: serde_json::Value = serde_json::from_str(line).ok()?;
+    let package = event["Package"].as_str().filter(|pkg| !pkg.is_empty())?;
+    let name = event["Test"].as_str().filter(|name| !name.is_empty());
+    Some(match event["Action"].as_str()? {
+        "pass" if name.is_some() => GoTestEvent::Pass {
+            package: package.to_owned(),
+        },
+        "fail" => match name {
+            Some(name) => GoTestEvent::Fail {
+                package: package.to_owned(),
+                name: name.to_owned(),
+            },
+            None => GoTestEvent::PackageFail {
+                package: package.to_owned(),
+            },
+        },
+        "skip" => GoTestEvent::Skip {
+            package: package.to_owned(),
+            name: name.map(str::to_owned),
+        },
+        "output" if name.is_some() => GoTestEvent::Output,
+        // A filter matching no cases can end in a package-level pass.
+        "output" if parse_go_test_summary_count(event["Output"].as_str()?.trim()) == Some(0) => {
+            GoTestEvent::Skip {
+                package: package.to_owned(),
+                name: None,
+            }
+        }
+        _ => return None,
+    })
 }
 
 fn count(line: &str) -> Option<u64> {
@@ -134,7 +200,7 @@ fn is_go_listed_stream(lines: &[&str]) -> bool {
 pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
     let node = node_tests(lines);
     let go_listed_stream = is_go_listed_stream(lines);
-    let mut total = node.passed_count;
+    let mut total = (node.ran || node.zero).then_some(node.executed_count);
     let mut ran = node.ran;
     let mut zero = node.zero;
     let mut other_runner = false;
@@ -144,7 +210,25 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
     let mut empty_go_packages = 0;
     let mut go_empty = false;
     let mut go_ambiguous = false;
+    let mut check_skips = false;
     for (index, &line) in lines.iter().enumerate() {
+        if let Some(event) = go_test_event(line) {
+            other_runner = true;
+            match event {
+                GoTestEvent::Pass { .. } | GoTestEvent::Fail { .. } => {
+                    ran = true;
+                    total = Some(total.unwrap_or_default().saturating_add(1));
+                }
+                GoTestEvent::PackageFail { .. } => {}
+                GoTestEvent::Skip { .. } => {
+                    check_skips = true;
+                    zero = true;
+                    total.get_or_insert(0);
+                }
+                GoTestEvent::Output => {}
+            }
+            continue;
+        }
         if line == "testing: warning: no tests to run" {
             other_runner = true;
             zero = true;
@@ -153,6 +237,7 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
             continue;
         }
         if line.starts_with("--- SKIP: ") {
+            check_skips = true;
             other_runner = true;
             go_empty = true;
             continue;
@@ -163,6 +248,7 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
             // as an executed package. Wrappers and GOFLAGS can also request a list.
             let direct_listed = index > 0 && is_go_listed_symbol(lines[index - 1]);
             let no_outcomes = go_outcomes == 0 && (go_empty || direct_listed);
+            check_skips |= go_outcomes == 0;
             go_empty = false;
             if value == 0 || no_outcomes {
                 // Count package rows, not their optional "testing: warning" preambles.
@@ -191,6 +277,12 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
             other_runner = true;
             go_outcomes += 1;
             continue;
+        }
+        check_skips |=
+            line.starts_with("SKIP [") || nextest_skip_count(line).is_some_and(|count| count > 0);
+        if line.starts_with("test ") && line.contains("ignored") {
+            check_skips |= line.contains(" ... ignored")
+                || super::parse_cargo_target_result(line).is_some_and(|target| target.ignored > 0);
         }
         if let Some(n) = other_runner_test_count(line) {
             other_runner = true;
@@ -260,6 +352,7 @@ pub(crate) fn test_evidence(lines: &[&str], has_gap: bool) -> TestEvidence {
         ambiguous: (node.incomplete || go_ambiguous) && ran.is_none(),
         node,
         empty_go_packages,
+        check_skips,
     }
 }
 
@@ -330,6 +423,43 @@ mod tests {
         ];
         assert_eq!(test_evidence(&mixed, false).count, Some(11));
         assert_eq!(test_evidence(&mixed, true).count, None);
+    }
+
+    #[test]
+    fn node_test_counts_include_failed_cases_and_exclude_cancellations() {
+        let before = test_evidence(
+            &[
+                "✖ left (1ms)",
+                "✖ right (1ms)",
+                "ℹ tests 2",
+                "ℹ suites 0",
+                "ℹ pass 0",
+                "ℹ fail 2",
+                "ℹ cancelled 0",
+                "ℹ skipped 0",
+                "ℹ todo 0",
+            ],
+            false,
+        );
+        assert_eq!(before.ran, Some(true));
+        assert_eq!(before.count, Some(2));
+
+        let after = test_evidence(
+            &[
+                "✔ left (1ms)",
+                "ℹ tests 2",
+                "ℹ suites 0",
+                "ℹ pass 1",
+                "ℹ fail 0",
+                "ℹ cancelled 1",
+                "ℹ skipped 0",
+                "ℹ todo 0",
+            ],
+            false,
+        );
+        assert_eq!(after.ran, Some(true));
+        assert_eq!(after.count, Some(1));
+        assert_eq!(after.node.cancelled, 1);
     }
 
     #[test]

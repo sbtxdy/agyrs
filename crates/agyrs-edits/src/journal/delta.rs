@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+mod selector;
+use selector::has_partial_test_selector;
+
 #[cfg(test)]
 mod tests;
 
@@ -44,6 +47,8 @@ pub fn fingerprint_files(files: &BTreeMap<String, String>) -> Option<String> {
 struct Run {
     id: String,
     command: String,
+    #[serde(default)]
+    partial_test_selector: Option<bool>,
     source: Option<String>,
     anchor: u64,
     time_ms: u128,
@@ -58,6 +63,11 @@ struct Run {
     skipped_tests: BTreeSet<String>,
     #[serde(default)]
     node_failed: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    node_failures: BTreeSet<String>,
+    // None marks records that predate independent runner failure capture.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    runner_test_failures: Option<BTreeSet<String>>,
     #[serde(default)]
     error_labels: Vec<String>,
 }
@@ -67,6 +77,20 @@ impl Run {
         matches!(self.status.as_str(), "passed" | "failed")
             && self.source.is_some()
             && self.tests != "zero"
+    }
+
+    fn missing_skip_evidence(&self, base: &Self) -> bool {
+        // Pre-v3 records retained Node skips only. Preserve comparisons for
+        // ordinary compiler diagnostics and runs with no disappearing errors.
+        self.fingerprint_version < 3
+            && !base.errors.is_subset(&self.errors)
+            && (self.tests == "ran"
+                || base.tests == "ran"
+                || base.node_failed
+                || base
+                    .error_labels
+                    .iter()
+                    .any(|label| label.starts_with("test:")))
     }
 
     fn expired(&self, floor: u64) -> bool {
@@ -303,6 +327,7 @@ impl Recording {
         let run_dir = canonicalize_best_effort(run_dir);
         let covered = rel_posix_under(&scope.root, &run_dir)
             .is_some_and(|relative| !path_has_default_ignored_segment(&relative));
+        let partial_test_selector = has_partial_test_selector(command);
         let command = sha256_hex(format!("{shell}\0{}\0{command}", run_dir.display()).as_bytes());
         blocking(move || {
             let source = if covered { snapshot(&scope.root) } else { None };
@@ -320,6 +345,7 @@ impl Recording {
                 history.runs.push(Run {
                     id: id.clone(),
                     command,
+                    partial_test_selector: Some(partial_test_selector),
                     source,
                     anchor: session.latest,
                     time_ms,
@@ -330,6 +356,8 @@ impl Recording {
                     errors: BTreeSet::new(),
                     skipped_tests: BTreeSet::new(),
                     node_failed: false,
+                    node_failures: BTreeSet::new(),
+                    runner_test_failures: Some(BTreeSet::new()),
                     error_labels: Vec::new(),
                 });
                 history.save(session)?;
@@ -377,9 +405,12 @@ impl Recording {
                     }
                     run.source = None;
                 }
-                run.errors = observation.fingerprints;
-                run.skipped_tests = observation.node.skipped;
-                run.node_failed = observation.node.failed;
+                run.node_failed = observation.outcomes.node_failed;
+                run.node_failures = observation.outcomes.node_failures().clone();
+                run.runner_test_failures =
+                    Some(observation.outcomes.runner_test_failures().clone());
+                (run.errors, run.skipped_tests) =
+                    observation.outcomes.recorded(observation.fingerprints);
                 run.error_labels = observation.error_labels;
                 let status = run.status.clone();
                 history.save(session)?;
@@ -590,17 +621,72 @@ fn compare(
     let compatible = base.fingerprint_version == current.fingerprint_version
         || base.errors.is_empty()
         || (current.errors.is_empty() && current.skipped_tests.is_empty());
-    let skipped = !base.errors.is_disjoint(&current.skipped_tests);
+    let unresolved_failures = base.errors.difference(&current.errors).next().is_some();
+    let removed_node_failure = base
+        .node_failures
+        .difference(&current.node_failures)
+        .next()
+        .is_some();
+    let removed_runner_test_failure = base.runner_test_failures.as_ref().is_some_and(|before| {
+        before
+            .difference(
+                current
+                    .runner_test_failures
+                    .as_ref()
+                    .unwrap_or(&current.errors),
+            )
+            .next()
+            .is_some()
+    });
+    let legacy_runner_evidence_capped = base.runner_test_failures.is_none()
+        && base.error_labels.len() == 5
+        && base.errors.len() > base.error_labels.len()
+        && !base.errors.is_subset(&current.errors);
+    let removed_test_failure = base.errors.difference(&current.errors).any(|error| {
+        is_test_failure_identity(error) || is_labeled_test_failure(&base.error_labels, error)
+    }) || removed_node_failure
+        || removed_runner_test_failure
+        || legacy_runner_evidence_capped
+        || (!base.errors.is_subset(&current.errors) && base.node_failed && !current.node_failed);
+    let current_has_test_failure = current.node_failed
+        || !current.node_failures.is_empty()
+        || current
+            .errors
+            .iter()
+            .any(|error| is_test_failure_identity(error))
+        || current.error_labels.iter().any(|label| {
+            label.starts_with("test:")
+                || label.starts_with("pester:")
+                || label.starts_with("dotnet-test:")
+        })
+        || current
+            .runner_test_failures
+            .as_ref()
+            .is_some_and(|failures| !failures.is_empty())
+        || (current.runner_test_failures.is_none()
+            && current.error_labels.len() == 5
+            && current.errors.len() > current.error_labels.len());
+    let possible_unexecuted_failures = (unresolved_failures
+        && base
+            .test_count
+            .zip(current.test_count)
+            .is_some_and(|(before, after)| after < before))
+        || (removed_test_failure
+            && (current_has_test_failure
+                || current.test_count.is_none()
+                || current.partial_test_selector.unwrap_or(true)));
     let state = if !compatible {
         "incompatible_fingerprints"
-    } else if skipped {
-        "skipped_tests"
-    } else if base.node_failed
-        && current.tests == "unknown"
-        && !base.errors.is_subset(&current.errors)
+    } else if possible_unexecuted_failures {
+        "incomplete"
+    } else if let Some(reason) =
+        agyrs_verify::delta::skipped_state(&base.errors, &current.errors, &current.skipped_tests)
     {
-        // The dot reporter prints the same output for passing and skipped
-        // cases. A command exit alone cannot clear a known Node failure.
+        reason
+    } else if current.missing_skip_evidence(base)
+        || (base.node_failed && current.tests == "unknown")
+    {
+        // Dot gives no pass/skip counts, even when another test still fails.
         "incomplete"
     } else {
         "compared"
@@ -634,6 +720,25 @@ fn compare(
         }),
         ..Report::for_run(state, Some(current))
     }
+}
+
+fn is_test_failure_identity(error: &str) -> bool {
+    error
+        .split_once(':')
+        .and_then(|(_, remainder)| remainder.split_once(':'))
+        .is_some_and(|(runner, _)| matches!(runner, "cargo" | "go" | "node" | "nextest"))
+}
+
+fn is_labeled_test_failure(labels: &[String], error: &str) -> bool {
+    let identity = error.split(':').next().unwrap_or_default();
+    labels.iter().any(|label| {
+        (label.starts_with("test:")
+            || label.starts_with("pester:")
+            || label.starts_with("dotnet-test:"))
+            && label
+                .rsplit_once('#')
+                .is_some_and(|(_, digest)| identity.starts_with(digest.trim()))
+    })
 }
 
 pub async fn report(
