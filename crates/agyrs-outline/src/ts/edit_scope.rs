@@ -1,6 +1,6 @@
 //! Prove that the whole-line window used by an edit belongs to one declaration.
 use agyrs_core::{
-    OutlineSymbol,
+    OutlineSymbol, SymbolRangeKind,
     lang::{FileLang, detect_file_lang},
 };
 use std::ops::Range;
@@ -341,11 +341,43 @@ fn ts_line_directive(comment: &str) -> bool {
     marker.starts_with("@ts-expect-error") || marker.starts_with("@ts-ignore")
 }
 
-fn deletion_start(
+// Moving code ahead of a file pragma can disable checking for the whole file.
+fn ts_header_directive(line: &str) -> bool {
+    let Some(comment) = line.trim_start().strip_prefix("//") else {
+        return false;
+    };
+    let marker = comment.strip_prefix('/').unwrap_or(comment).trim_start();
+    if comment.starts_with('/') && marker.starts_with('<') {
+        return true;
+    }
+    let name = marker
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && !matches!(ch, '@' | '-'))
+        .next()
+        .unwrap_or_default();
+    name.starts_with("@ts-check") || name.starts_with("@ts-nocheck")
+}
+
+// A block directive can suppress the next line even when code or another
+// block comment follows it on the same line. Confirm markers against the AST
+// so strings and comments mentioning a directive are not treated as active.
+fn ts_inline_directive(root: Node<'_>, source: &str, end: usize) -> bool {
+    let line = source[..end].rsplit('\n').next().unwrap_or_default();
+    line.match_indices("@ts-").any(|(offset, marker)| {
+        let pos = end - line.len() + offset;
+        root.named_descendant_for_byte_range(pos, pos + marker.len())
+            .is_some_and(|node| {
+                node.kind() == "comment" && ts_line_directive(&source[node.byte_range()])
+            })
+    })
+}
+
+fn leading_start(
+    root: Node<'_>,
     mut node: Node<'_>,
     source: &str,
     range: &Range<usize>,
     lang: FileLang,
+    kind: SymbolRangeKind,
 ) -> Option<usize> {
     // The first attribute or decorator can be a sibling of the declaration.
     while node.start_byte() > range.start {
@@ -355,28 +387,25 @@ fn deletion_start(
     let mut line = node.start_position().row + 1;
     while let Some(comment) = node.prev_sibling() {
         node = comment;
+        let raw = source.get(comment.byte_range())?;
         let attached = match (lang, comment.kind()) {
             (FileLang::Rust, "line_comment" | "block_comment") => {
                 comment.child_by_field_name("outer").is_some()
             }
-            (FileLang::TypeScript | FileLang::Tsx | FileLang::JavaScript, "comment") => {
-                let raw = source.get(comment.byte_range())?;
-                if ts_line_directive(raw) {
-                    true
-                } else if raw.starts_with("//") {
-                    false
-                } else {
-                    break;
-                }
-            }
+            (FileLang::Rust, _) => break,
+            (_, "comment") if ts_line_directive(raw) || raw.starts_with("/**") => true,
+            (_, "comment") if raw.starts_with("//") => false,
+            _ if ts_inline_directive(root, source, comment.end_byte()) => return None,
             _ => break,
         };
         if attached {
-            // Never swallow code on a shared line or unrelated comments between a
-            // directive and its target. Require a text anchor for those cases.
+            // All intervening siblings were comments. Insertion preserves them,
+            // but deletion would swallow them. Shared lines are unsafe for both.
             let prefix = source[..comment.start_byte()].rsplit('\n').next()?;
+            let gap = source.get(comment.end_byte()..start)?;
             if !prefix.trim().is_empty()
-                || !source.get(comment.end_byte()..start)?.trim().is_empty()
+                || (kind == SymbolRangeKind::Delete && !gap.trim().is_empty())
+                || (lang != FileLang::Rust && gap.lines().any(ts_header_directive))
             {
                 return None;
             }
@@ -395,7 +424,15 @@ pub(crate) fn owns_complete_lines(
     start: usize,
     end: usize,
 ) -> bool {
-    owned_start(path, source, symbols, start, end, false).is_some()
+    owned_start(
+        path,
+        source,
+        symbols,
+        start,
+        end,
+        SymbolRangeKind::Declaration,
+    )
+    .is_some()
 }
 
 pub(crate) fn owned_start(
@@ -404,7 +441,7 @@ pub(crate) fn owned_start(
     symbols: &[OutlineSymbol],
     start: usize,
     end: usize,
-    deleting: bool,
+    kind: SymbolRangeKind,
 ) -> Option<usize> {
     let (source, _) = strip_utf8_bom(source);
     let mut owners = Vec::new();
@@ -451,8 +488,18 @@ pub(crate) fn owned_start(
     if !declaration_matches_symbol(lang, declaration, source, &symbol.name) {
         return None;
     }
-    if deleting && (lang == FileLang::Rust || is_ts_js) {
-        deletion_start(declaration, source, &range, lang)
+    if kind == SymbolRangeKind::InsertAfter
+        && is_ts_js
+        && ts_inline_directive(tree.root_node(), source, range.end)
+    {
+        return None;
+    }
+    if matches!(
+        kind,
+        SymbolRangeKind::Delete | SymbolRangeKind::InsertBefore
+    ) && (lang == FileLang::Rust || is_ts_js)
+    {
+        leading_start(tree.root_node(), declaration, source, &range, lang, kind)
     } else {
         Some(start)
     }
@@ -461,7 +508,7 @@ pub(crate) fn owned_start(
 #[cfg(test)]
 mod tests {
     use crate::TreeSitterAstAnalyzer;
-    use agyrs_core::AstAnalyzer;
+    use agyrs_core::{AstAnalyzer, SymbolRangeKind};
     use std::path::Path;
 
     #[test]
@@ -479,6 +526,77 @@ mod tests {
             "/* @ts-ignore\n */",
         ] {
             assert!(!super::ts_line_directive(ordinary), "{ordinary}");
+        }
+        assert!(super::ts_header_directive("// @ts-check1"));
+        assert!(super::ts_header_directive("// @ts-nocheck1"));
+        assert!(!super::ts_header_directive("// mentions @ts-check1"));
+    }
+
+    #[test]
+    fn insertion_before_does_not_take_jsdoc_from_the_original_declaration() {
+        let path = Path::new("api.ts");
+        let source = "/** @internal */\nexport class Existing {}";
+        let symbols = TreeSitterAstAnalyzer.extract_symbols_from_str(path, source);
+        assert_eq!(
+            TreeSitterAstAnalyzer.resolve_symbol_edit_range(
+                "Existing",
+                &symbols,
+                path,
+                source,
+                SymbolRangeKind::InsertBefore,
+            ),
+            Ok((1, 2))
+        );
+    }
+
+    #[test]
+    fn insertion_preserves_comments_that_deletion_cannot_safely_remove() {
+        for (file, source) in [
+            (
+                "api.tsx",
+                "const kept = '/* @ts-ignore */';\n// @ts-ignore\n// why\nexport const item = 1;",
+            ),
+            (
+                "api.js",
+                "// @ts-check\n/* @ts-expect-error */\n// why\nexport const item = 1;",
+            ),
+            (
+                "lib.rs",
+                "//! module\n/// outer docs\n// why\npub fn item() {}",
+            ),
+        ] {
+            let path = Path::new(file);
+            let symbols = TreeSitterAstAnalyzer.extract_symbols_from_str(path, source);
+            let range = |kind| {
+                TreeSitterAstAnalyzer
+                    .resolve_symbol_edit_range("item", &symbols, path, source, kind)
+            };
+            assert_eq!(range(SymbolRangeKind::InsertBefore), Ok((2, 4)), "{file}");
+            assert_eq!(range(SymbolRangeKind::Declaration), Ok((4, 4)), "{file}");
+            assert!(range(SymbolRangeKind::Delete).is_err(), "{file}");
+        }
+    }
+
+    #[test]
+    fn insertion_rejects_a_shared_directive_or_an_intervening_file_pragma() {
+        let path = Path::new("api.js");
+        for prefix in [
+            "const kept = 1; // @ts-ignore",
+            "/* @ts-ignore */ const kept = 1;",
+            "/* @ts-ignore */ /* trailing comment */",
+            "// @ts-ignore\n// @ts-check",
+            "// @ts-ignore\n/// <reference path=\"dep.d.ts\" />",
+        ] {
+            let source = format!("{prefix}\nexport const item = 1;");
+            let symbols = TreeSitterAstAnalyzer.extract_symbols_from_str(path, &source);
+            let result = TreeSitterAstAnalyzer.resolve_symbol_edit_range(
+                "item",
+                &symbols,
+                path,
+                &source,
+                SymbolRangeKind::InsertBefore,
+            );
+            assert!(result.unwrap_err().contains("boundary"), "{prefix}");
         }
     }
 

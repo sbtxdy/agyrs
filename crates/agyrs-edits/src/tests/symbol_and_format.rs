@@ -115,6 +115,114 @@ async fn replace_symbol_and_insert_symbol_before_after_preserve_eol_and_reject_c
     }
 }
 
+#[tokio::test]
+async fn insert_symbol_keeps_ts_directives_with_their_original_declarations() {
+    let dir = TestDir::new("insert-symbol-directives");
+    let path = dir.path().join("example.ts");
+    let header = "\u{feff}// @ts-check\r\n// mentions @ts-ignore\r\n";
+    let target = "// @ts-ignore\r\nexport const target = '/* @ts-ignore */';\r\n";
+    let next = "/* @ts-expect-error */\r\nexport const next: number = 'old';\r\n";
+    fs::write(&path, format!("{header}{target}{next}")).unwrap();
+    let before = "export const broken: number = 'bad';";
+    let after = "export const added = 2;";
+    let result = run_apply_edits_with_provider(
+        json!({"syntax_check":"strict", "edits":[{"path":"example.ts", "symbol_edits":[
+            {"insert_symbol":"target", "insert":"before", "replacement":before},
+            {"insert_symbol":"target", "insert":"after", "replacement":after}
+        ]}]}),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::new(TreeSitterAstAnalyzer)),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        format!("{header}{before}\r\n{target}{after}\r\n{next}")
+    );
+}
+
+#[tokio::test]
+async fn replacing_a_typescript_declaration_with_comments_removes_its_directive() {
+    let dir = TestDir::new("replace-symbol-with-comments");
+    let path = dir.path().join("example.ts");
+    let initial = concat!(
+        "// @ts-expect-error\r\n",
+        "export const removed: number = \"bad\";\r\n",
+        "export const kept: number = \"also bad\";\r\n"
+    );
+    fs::write(&path, initial).unwrap();
+    let result = run_apply_edits_with_provider(
+        json!({"syntax_check":"strict", "edits":[{
+            "path":"example.ts", "replace_symbol":"removed",
+            "replacement":"// removed declaration"
+        }]}),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::new(TreeSitterAstAnalyzer)),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        concat!(
+            "// removed declaration\r\n",
+            "export const kept: number = \"also bad\";\r\n"
+        )
+    );
+}
+
+#[tokio::test]
+async fn insert_symbol_before_keeps_internal_jsdoc_on_the_original_declaration() {
+    let dir = TestDir::new("insert-symbol-jsdoc");
+    let path = dir.path().join("example.ts");
+    let initial = "/** @internal */\r\nexport class Existing {}\r\n";
+    fs::write(&path, initial).unwrap();
+    let result = run_apply_edits_with_provider(
+        json!({"syntax_check":"strict", "edits":[{
+            "path":"example.ts", "insert_symbol":"Existing", "insert":"before",
+            "replacement":"export class Added {}"
+        }]}),
+        dir.path(),
+        default_cfg(),
+        Some(Arc::new(TreeSitterAstAnalyzer)),
+    )
+    .await;
+    assert!(!result.is_error, "{}", result.text);
+    assert_eq!(
+        fs::read_to_string(path).unwrap(),
+        "export class Added {}\r\n/** @internal */\r\nexport class Existing {}\r\n"
+    );
+}
+
+#[tokio::test]
+async fn insert_symbol_after_refuses_an_inline_directive_on_the_last_line() {
+    let dir = TestDir::new("insert-after-shared-directive");
+    let path = dir.path().join("example.ts");
+    for item in [
+        "export const item = /* @ts-ignore */ 1;",
+        "export function item() { /* @ts-ignore */ }",
+    ] {
+        let original = format!("{item}\nexport const next = 1;\n");
+        fs::write(&path, &original).unwrap();
+        let result = run_apply_edits_with_provider(
+            json!({"syntax_check":"strict", "edits":[{
+                "path":"example.ts", "insert_symbol":"item", "insert":"after",
+                "replacement":"export const broken: number = 'bad';"
+            }]}),
+            dir.path(),
+            default_cfg(),
+            Some(Arc::new(TreeSitterAstAnalyzer)),
+        )
+        .await;
+        assert!(
+            result.is_error && result.text.contains("boundary"),
+            "{item}"
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
 async fn delete_symbol_and_check(file: &str, initial: &str, expected: &str) {
     let dir = TestDir::new("delete-symbol-comments");
     let path = dir.path().join(file);

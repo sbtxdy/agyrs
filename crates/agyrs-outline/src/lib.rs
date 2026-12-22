@@ -20,7 +20,7 @@ mod tests;
 
 use agyrs_core::{
     AstAnalyzer, AstBundle, AstBundleRequest, ImportedModule, NoiseSpan, OutlineSymbol,
-    SkeletonMode, SyntaxCheckReport,
+    SkeletonMode, SymbolRangeKind, SyntaxCheckReport,
 };
 use std::path::Path;
 
@@ -66,14 +66,14 @@ pub(crate) fn format_path_io_error_with_suggestion(
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TreeSitterAstAnalyzer;
 
-impl TreeSitterAstAnalyzer {
-    fn edit_range(
+impl AstAnalyzer for TreeSitterAstAnalyzer {
+    fn resolve_symbol_edit_range(
         &self,
         name: &str,
         symbols: &[OutlineSymbol],
         path: &Path,
         source: &str,
-        deleting: bool,
+        kind: SymbolRangeKind,
     ) -> Result<(usize, usize), String> {
         if let Some(name) = agyrs_core::lang::missing_grammar(self, path) {
             return Err(agyrs_core::lang::grammar_unavailable(name));
@@ -83,17 +83,15 @@ impl TreeSitterAstAnalyzer {
             .is_some_and(|ext| ext == "rs")
             .then_some(source);
         let (start, end) = slices::resolve_edit_symbol(name, symbols, rust_source, 2048)?;
-        let Some(first) = ts::edit_scope::owned_start(path, source, symbols, start, end, deleting)
+        let Some(first) = ts::edit_scope::owned_start(path, source, symbols, start, end, kind)
         else {
             return Err(format!(
-                "symbol '{name}' boundary cannot be isolated on lines {start}-{end}; read those lines and any leading directives, then provide a unique text anchor"
+                "symbol '{name}' boundary cannot be isolated on lines {start}-{end}; read those lines and any nearby directives, then provide a unique text anchor"
             ));
         };
         Ok((first, end))
     }
-}
 
-impl AstAnalyzer for TreeSitterAstAnalyzer {
     fn snapshot_abi(&self) -> Option<&'static str> {
         // Bump when grammar revisions or outline semantics change between releases.
         Some(concat!(env!("CARGO_PKG_VERSION"), "/outline-1/full"))
@@ -149,7 +147,7 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
         path: &Path,
         source: &str,
     ) -> Result<(usize, usize), String> {
-        self.edit_range(name, symbols, path, source, false)
+        self.resolve_symbol_edit_range(name, symbols, path, source, SymbolRangeKind::Declaration)
     }
 
     fn resolve_symbol_delete_range(
@@ -159,7 +157,7 @@ impl AstAnalyzer for TreeSitterAstAnalyzer {
         path: &Path,
         source: &str,
     ) -> Result<(usize, usize), String> {
-        self.edit_range(name, symbols, path, source, true)
+        self.resolve_symbol_edit_range(name, symbols, path, source, SymbolRangeKind::Delete)
     }
 
     fn has_js_test_entrypoint(&self, path: &Path, source: &str) -> bool {

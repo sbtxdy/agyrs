@@ -311,6 +311,15 @@ pub enum SkeletonMode {
     Names,
 }
 
+/// How an edit treats directives and comments at declaration boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolRangeKind {
+    Declaration,
+    Delete,
+    InsertBefore,
+    InsertAfter,
+}
+
 /// Dependency-inversion boundary so downstream crates (`agyrs-search`, `agyrs-edits`, `agyrs-analyze`)
 /// can consume Tree-sitter symbols, syntax checks, noise spans, and imports without depending
 /// directly on `agyrs-outline` or its C grammars.
@@ -392,6 +401,26 @@ pub trait AstAnalyzer: Send + Sync {
         source: &str,
     ) -> Result<(usize, usize), String> {
         self.resolve_symbol_range(name, symbols, path, source)
+    }
+
+    /// Default to the deletion boundary for insertions before a declaration.
+    /// A provider can permit intervening comments when insertion preserves them.
+    fn resolve_symbol_edit_range(
+        &self,
+        name: &str,
+        symbols: &[OutlineSymbol],
+        path: &Path,
+        source: &str,
+        kind: SymbolRangeKind,
+    ) -> Result<(usize, usize), String> {
+        match kind {
+            SymbolRangeKind::Declaration | SymbolRangeKind::InsertAfter => {
+                self.resolve_symbol_range(name, symbols, path, source)
+            }
+            SymbolRangeKind::Delete | SymbolRangeKind::InsertBefore => {
+                self.resolve_symbol_delete_range(name, symbols, path, source)
+            }
+        }
     }
 
     /// Recognizes JS/TS test registration or checks that run at module scope.

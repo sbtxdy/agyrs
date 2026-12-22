@@ -18,7 +18,8 @@ use crate::types::{
 use agyrs_core::encoding::{
     RequestedEncoding, decode_text_buffer_with_gb_fallback, normalize_crlf_cow,
 };
-use agyrs_core::{AstAnalyzer, OutlineSymbol};
+use agyrs_core::lang::{FileLang, detect_file_lang};
+use agyrs_core::{AstAnalyzer, NoiseKind, OutlineSymbol, SymbolRangeKind};
 use rayon::prelude::*;
 use std::cell::OnceCell;
 use std::collections::HashSet;
@@ -194,17 +195,26 @@ fn resolve_symbol_spans(
     let mut spans = Vec::with_capacity(item.symbol_ops.len());
 
     for (idx, op) in item.symbol_ops.iter().enumerate() {
-        let (start_line, end_line) =
-            if op.kind == SymbolEditKind::Replace && op.replacement.trim().is_empty() {
-                analyzer.resolve_symbol_delete_range(
-                    &op.symbol,
-                    symbols,
-                    source.path,
-                    normalized_original,
-                )
-            } else {
-                analyzer.resolve_symbol_range(&op.symbol, symbols, source.path, normalized_original)
+        let range_kind = match op.kind {
+            SymbolEditKind::Insert(InsertMode::Before) => SymbolRangeKind::InsertBefore,
+            SymbolEditKind::Insert(InsertMode::After) => SymbolRangeKind::InsertAfter,
+            SymbolEditKind::Replace
+                if op.replacement.trim().is_empty()
+                    || (matches!(
+                        detect_file_lang(source.path),
+                        Some(FileLang::TypeScript | FileLang::Tsx | FileLang::JavaScript)
+                    ) && replacement_is_comments_only(
+                        analyzer,
+                        source.path,
+                        &op.replacement,
+                    )) =>
+            {
+                SymbolRangeKind::Delete
             }
+            _ => SymbolRangeKind::Declaration,
+        };
+        let (start_line, end_line) = analyzer
+            .resolve_symbol_edit_range(&op.symbol, symbols, source.path, source.text, range_kind)
             .map_err(&rev_error)?;
         if start_line == 0 || end_line < start_line || end_line > line_count {
             return Err(rev_error(format!(
@@ -309,6 +319,45 @@ fn resolve_symbol_spans(
     }
 
     Ok(spans)
+}
+
+fn replacement_is_comments_only(
+    analyzer: &dyn AstAnalyzer,
+    path: &Path,
+    replacement: &str,
+) -> bool {
+    let mut comments: Vec<_> = analyzer
+        .extract_noise_spans(path, replacement)
+        .into_iter()
+        .filter(|span| span.kind == NoiseKind::Comment)
+        .collect();
+    if comments.is_empty() {
+        return false;
+    }
+    comments.sort_unstable_by_key(|span| (span.line, span.start_byte));
+
+    let mut comments = comments.into_iter().peekable();
+    for (line_index, line) in replacement.lines().enumerate() {
+        let line_number = line_index + 1;
+        let mut cursor = 0;
+        while comments.peek().is_some_and(|span| span.line == line_number) {
+            let span = comments.next().expect("peeked comment span");
+            let Some(uncommented) = line.get(cursor..span.start_byte) else {
+                return false;
+            };
+            if !uncommented.trim().is_empty() {
+                return false;
+            }
+            cursor = span.end_byte;
+        }
+        let Some(uncommented) = line.get(cursor..) else {
+            return false;
+        };
+        if !uncommented.trim().is_empty() {
+            return false;
+        }
+    }
+    comments.next().is_none()
 }
 
 pub(crate) fn read_and_plan_text_hunks(
