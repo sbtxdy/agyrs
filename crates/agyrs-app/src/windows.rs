@@ -4,9 +4,8 @@ use crate::options::Options;
 use crate::registry::{Engine, Profile, Registry};
 use crate::session;
 use agyrs_mcp::cli::{
-    CliOutcome, is_cli_subcommand, mcp_help_text_for_tools, root_help_text_for_tools,
-    run_apply_with_services, run_cli_subcommand, run_rename_symbol_with_services,
-    run_verify_with_services, try_run_cli_subcommand_sync,
+    CliOutcome, is_cli_subcommand, run_apply_with_services, run_cli_subcommand,
+    run_rename_symbol_with_services, run_verify_with_services, try_run_cli_subcommand_sync,
 };
 use agyrs_mcp::{build_cli_runtime, build_mcp_runtime, emit_cli_outcome_sync, run_code_entry};
 use agyrs_shell::cli::run_cli_as_with_compactor;
@@ -56,26 +55,7 @@ pub fn run(args: Vec<String>) -> ! {
         options.read_only,
     )
     .unwrap_or_else(|err| usage(err));
-    let mut sub = options.command.as_deref().unwrap_or("mcp").to_owned();
-    if matches!(sub.as_str(), "-h" | "--help")
-        || (sub == "help"
-            && (options.args.is_empty()
-                || matches!(
-                    options.args.as_slice(),
-                    [arg] if matches!(arg.as_str(), "help" | "-h" | "--help")
-                )))
-    {
-        emit_cli_outcome_sync(CliOutcome::ok(root_help_text_for_tools(
-            &Registry::all_tool_names(),
-        )));
-    }
-    if sub == "help" {
-        if options.args.len() != 1 {
-            usage("Usage: agyrs help COMMAND");
-        }
-        sub = options.args.remove(0);
-        options.args.push("--help".into());
-    }
+    let mut sub = crate::help::resolve_command(&mut options);
     if matches!(sub.as_str(), "schema" | "mcp")
         && let Err(err) = agyrs_core::limits::validate_output_settings()
     {
@@ -107,15 +87,7 @@ pub fn run(args: Vec<String>) -> ! {
 
     win32::suppress_wer_dialogs();
     if sub == "mcp" {
-        if options
-            .args
-            .first()
-            .is_some_and(|s| matches!(s.as_str(), "--help" | "-h"))
-        {
-            emit_cli_outcome_sync(CliOutcome::ok(mcp_help_text_for_tools(
-                &Registry::all_tool_names(),
-            )));
-        }
+        crate::help::show_mcp_help_if_requested(&options.args);
         if !options.args.is_empty() {
             usage(format!(
                 "Unexpected MCP arguments: {}",

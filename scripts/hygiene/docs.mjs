@@ -423,6 +423,10 @@ export function checkDocDriftAndOrphans(managedDocFiles) {
     );
   }
 
+  for (const rel of ["crates/agyrs-mcp/templates/root.txt", "crates/agyrs-mcp/templates/mcp.txt"]) {
+    addIssues(checkEmbeddedHelp(readUtf8(path.join(ROOT, rel)), rel));
+  }
+
   const shellDocEntries = [];
   const shellCargoPath = path.join(ROOT, "crates", "agyrs-shell", "Cargo.toml");
   if (fs.existsSync(shellCargoPath)) {
@@ -585,7 +589,7 @@ export function checkDocDriftPatterns(rel, text) {
   return issues;
 }
 
-export function checkEmbeddedHelpAndSchemaDocs(helpSrc, toolsSrc, outlineCargoSrc) {
+function checkEmbeddedHelp(helpSrc, rel) {
   const issues = [];
   const helpLines = splitFileLines(helpSrc);
   for (let i = 0; i < helpLines.length; i += 1) {
@@ -593,33 +597,38 @@ export function checkEmbeddedHelpAndSchemaDocs(helpSrc, toolsSrc, outlineCargoSr
     if (/\\n\\\\$/.test(line)) {
       issues.push({
         rule: "STALE_EMBEDDED_DOC",
-        location: `crates/agyrs-mcp/src/cli/help.rs:${i + 1}: ${line.trim()}`,
-        fix: "Remove stray trailing backslash after `\\n\\` in `help.rs` string literal.",
+        location: `${rel}:${i + 1}: ${line.trim()}`,
+        fix: "Remove stray trailing backslash after `\\n\\` in embedded CLI help.",
       });
     }
     if (/--fuzzy[^\n]*CLI only/i.test(line)) {
       issues.push({
         rule: "STALE_EMBEDDED_DOC",
-        location: `crates/agyrs-mcp/src/cli/help.rs:${i + 1}: ${line.trim()}`,
+        location: `${rel}:${i + 1}: ${line.trim()}`,
         fix: "Update `agyrs search --fuzzy` help text to reflect MCP `type: \"fuzzy\"` support.",
       });
     }
     if (/--format[^\n]*after commit/i.test(line)) {
       issues.push({
         rule: "STALE_EMBEDDED_DOC",
-        location: `crates/agyrs-mcp/src/cli/help.rs:${i + 1}: ${line.trim()}`,
+        location: `${rel}:${i + 1}: ${line.trim()}`,
         fix: "`--format` runs before commit in `apply_edits`; update help wording to `before commit`.",
       });
     }
     if (RETIRED_UI_PREVIEW_RE.test(line)) {
       issues.push({
         rule: "STALE_UI_PREVIEW_REF",
-        location: `crates/agyrs-mcp/src/cli/help.rs:${i + 1}: ${line.trim()}`,
+        location: `${rel}:${i + 1}: ${line.trim()}`,
         fix: "Remove retired MCP Apps UI preview wording (use `unified diff preview` instead).",
       });
     }
   }
 
+  return issues;
+}
+
+export function checkEmbeddedHelpAndSchemaDocs(helpSrc, toolsSrc, outlineCargoSrc) {
+  const issues = checkEmbeddedHelp(helpSrc, "crates/agyrs-mcp/src/cli/help.rs");
   const toolsLines = splitFileLines(toolsSrc);
   for (let i = 0; i < toolsLines.length; i += 1) {
     const line = toolsLines[i];

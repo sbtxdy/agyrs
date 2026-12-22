@@ -1,0 +1,19 @@
+Usage: agyrs mcp [--profile all|code|code+verify|shell] [--tools CSV] [--eager-tools CSV|none] [--read-only] [--read-only-dir DIR] [--writable-dir DIR] [--workspace DIR] [--ipc]
+
+Runs the unified Windows MCP JSON-RPC stdio server (NDJSON + Content-Length framing).
+Supports both MCP 2026-07-28 (`server/discover`) and 2025-era (`initialize`) clients.
+Equivalent to invoking `agyrs` with no subcommand.
+AGYRS_HOST_PROFILE=codex|antigravity|generic overrides client detection for output and eager defaults, not permissions.
+AGYRS_MAX_INLINE_BYTES overrides the host budget (Codex 16384, Antigravity 10200, generic 9800).
+
+Options:
+--profile <MODE>         all (default) | code | code+verify (comparison only) | shell
+--tools <CSV>            Comma-separated subset of MCP tools to expose:
+{tools_csv}
+--eager-tools <CSV|none> Comma-separated subset of eager tools (or `none`)
+--read-only              Expose only read-only tools (annotations.readOnlyHint == true)
+--read-only-dir <DIR>    Forbid apply_edits mutations under DIR (repeatable; or set AGYRS_READ_ONLY_DIRS)
+--writable-dir <DIR>     Allow edits under an additional existing directory (repeatable; or set AGYRS_WRITABLE_DIRS)
+--workspace <DIR>        Default workspace root directory (or set AGYRS_WORKSPACE; avoids roots/list)
+--ipc                    Enable optional local session IPC so CLI calls can reuse the warm index (or set AGYRS_SESSION_IPC=1)
+-h, --help               Show this help

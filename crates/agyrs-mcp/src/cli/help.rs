@@ -1,4 +1,4 @@
-//! Root and per-subcommand CLI help text.
+//! Code CLI help. Public formatters share the unified CLI templates for library callers.
 
 use crate::tools::TOOL_SPECS;
 use agyrs_analyze::{
@@ -12,66 +12,10 @@ fn code_tool_names() -> Vec<&'static str> {
 }
 
 pub fn root_help_text_for_tools(tool_names: &[&str]) -> String {
-    let tools_csv = tool_names.join(",");
     format!(
-        "agyrs {} — Windows unified MCP, code tools and terminal\n\
-         \n\
-         Usage:\n\
-           agyrs [MCP_OPTIONS]                                      Start unified MCP stdio server\n\
-           agyrs mcp [MCP_OPTIONS]                                  Start unified MCP stdio server explicitly\n\
-           agyrs session-start                                      SessionStart hook (JSON stdin)\n\
-           agyrs hook-codex [EVENT]                                 Codex lifecycle hook (JSON stdin)\n\
-           agyrs hook-pre-tool                                      PreToolUse read-only guard & snapshot hook (JSON stdin)\n\
-           agyrs hook-post-tool                                     PostToolUse cache-invalidation, checkpoint & notice hook (JSON stdin)\n\
-           agyrs hook-pre-invocation                                PreInvocation notice & git-drift hook (JSON stdin)\n\
-           agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing\n\
-           agyrs analyze [OPTIONS] [ACTION] [PATHS...]              Unified AST/LSP analysis\n\
-           agyrs search [OPTIONS] [PATTERN]                         In-process text, path, Git and AST search\n\
-           agyrs checkpoint [OPTIONS] <ACTION>                      Inspect or undo session edits\n\
-           agyrs changes [OPTIONS]                                  Read changes without running verification\n\
-           agyrs affected-tests [--base REF] [--staged] [PATHS...]  Suggest narrowly scoped tests\n\
-           agyrs read [OPTIONS] <SLICES...>                         Read files, lines or symbols with edit revs\n\
-           agyrs outline [OPTIONS] [PATHS...]                       Tree-sitter + lightweight AST outlines\n\
-           agyrs apply [OPTIONS]                                    Atomic single- or multi-file CAS edits\n\
-           agyrs rename-symbol [OPTIONS] <PATH> <NEW_NAME>          Semantic cross-file rename via lazy LSP + CAS\n\
-           agyrs inspect --symbol NAME | --path FILE --line N       Definition, type, implementations, callers and tests\n\
-           agyrs trace SYMBOL [--to SYMBOL]                         Static call graph; opt in to semantic evidence\n\
-           agyrs verify-delta [--checkpoint LABEL]                  Compare recorded runs without executing commands\n\
-           agyrs code-actions --path FILE (--line N | --symbol NAME) Preview or apply a bound LSP quick fix\n\
-           agyrs diagnostics [OPTIONS] [PATHS...]                   LSP diagnostics (defaults to Git dirty files)\n\
-           agyrs semantic-refs <FILE> (SYMBOL | --line N)           LSP semantic references (AST fallback)\n\
-           agyrs semantic-refs --symbol NAME [--scope PATH]         Find references by name with optional scope\n\
-           agyrs lsp [status|warmup|restart|stop] [LANG]            Inspect or control lazy LSP servers\n\
-           agyrs verify [OPTIONS] [--] <COMMAND...>                 Run command with noise-compacted output\n\
-           agyrs diff-impact [OPTIONS] [PATHS...]                   AST-level git diff & caller blast radius\n\
-           agyrs dep-graph [OPTIONS] <PATHS...>                     Static import/reverse-dep graph & cycles\n\
-           agyrs refs [OPTIONS] <SYMBOL> [PATHS...]                 Zero-LSP definitions & import-ranked references\n\
-           agyrs pack [OPTIONS] [PATHS...]                          Pack filtered files & deps with token stats\n\
-           agyrs exec --command <CMD> | --stdin-json | <JSON|->     Run a foreground command\n\
-           agyrs exec --program <PROGRAM> [--arg VALUE]...          Run a local .exe, .cmd or .bat with literal arguments\n\
-           agyrs doctor [--host HOST --performance] [--json]        Check Windows shell or plugin host settings\n\
-           agyrs port-listeners (<PORT> | --all) [--json]           Inspect local TCP listeners\n\
-           agyrs file-locks <PATH> [--max-depth N] [--json]         Check locks on a file or files in a directory\n\
-           agyrs reload                                             Retired; replace the binary and start a new MCP session\n\
-           agyrs audit [OPTIONS]                                    Query or inspect local execution audit logs\n\
-           agyrs schema [TOOL|--skills|--manifest] [--host HOST] [--pretty]    Print tool schemas, metadata or skills\n\
-           agyrs --build-info                                       Print compile-time build provenance JSON\n\
-           agyrs help [SUBCOMMAND]                                  Show help for a subcommand\n\
-         \n\
-         MCP server options:\n\
-           --profile all|code|code+verify|shell  --tools CSV  --eager-tools CSV|none  --read-only\n\
-           --read-only-dir DIR  --writable-dir DIR  --workspace DIR  --ipc\n\
-           Available --tools: {tools_csv}\n\
-         \n\
-         Exit codes for code commands:\n\
-           0  Success (result on stdout)\n\
-           1  Tool/business failure (diagnostics on stderr)\n\
-           2  CLI usage, argument, or JSON input error (details on stderr)\n\
-         \n\
-         exec and run print JSON on stdout, including errors. They return the child exit code\n\
-         on normal exit, 124 on timeout and 1 for invalid arguments.\n\
-         Windows diagnostics and audit also report errors on stdout with --json.",
-        env!("CARGO_PKG_VERSION")
+        include_str!("../../templates/root.txt"),
+        version = env!("CARGO_PKG_VERSION"),
+        tools_csv = tool_names.join(","),
     )
 }
 
@@ -80,27 +24,9 @@ pub fn root_help_text() -> String {
 }
 
 pub fn mcp_help_text_for_tools(tool_names: &[&str]) -> String {
-    let tools_csv = tool_names.join(",");
     format!(
-        "Usage: agyrs mcp [--profile all|code|code+verify|shell] [--tools CSV] [--eager-tools CSV|none] [--read-only] [--read-only-dir DIR] [--writable-dir DIR] [--workspace DIR] [--ipc]\n\
-         \n\
-         Runs the unified Windows MCP JSON-RPC stdio server (NDJSON + Content-Length framing).\n\
-         Supports both MCP 2026-07-28 (`server/discover`) and 2025-era (`initialize`) clients.\n\
-         Equivalent to invoking `agyrs` with no subcommand.\n\
-         AGYRS_HOST_PROFILE=codex|antigravity|generic overrides client detection for output and eager defaults, not permissions.\n\
-         AGYRS_MAX_INLINE_BYTES overrides the host budget (Codex 16384, Antigravity 10200, generic 9800).\n\
-         \n\
-         Options:\n\
-           --profile <MODE>         all (default) | code | code+verify (comparison only) | shell\n\
-           --tools <CSV>            Comma-separated subset of MCP tools to expose:\n\
-                                    {tools_csv}\n\
-           --eager-tools <CSV|none> Comma-separated subset of eager tools (or `none`)\n\
-           --read-only              Expose only read-only tools (annotations.readOnlyHint == true)\n\
-           --read-only-dir <DIR>    Forbid apply_edits mutations under DIR (repeatable; or set AGYRS_READ_ONLY_DIRS)\n\
-           --writable-dir <DIR>     Allow edits under an additional existing directory (repeatable; or set AGYRS_WRITABLE_DIRS)\n\
-           --workspace <DIR>        Default workspace root directory (or set AGYRS_WORKSPACE; avoids roots/list)\n\
-           --ipc                    Enable optional local session IPC so CLI calls can reuse the warm index (or set AGYRS_SESSION_IPC=1)\n\
-           -h, --help               Show this help"
+        include_str!("../../templates/mcp.txt"),
+        tools_csv = tool_names.join(","),
     )
 }
 

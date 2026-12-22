@@ -1,0 +1,57 @@
+agyrs {version} — Windows unified MCP, code tools and terminal
+
+Usage:
+agyrs [MCP_OPTIONS]                                      Start unified MCP stdio server
+agyrs mcp [MCP_OPTIONS]                                  Start unified MCP stdio server explicitly
+agyrs session-start                                      SessionStart hook (JSON stdin)
+agyrs hook-codex [EVENT]                                 Codex lifecycle hook (JSON stdin)
+agyrs hook-pre-tool                                      PreToolUse read-only guard & snapshot hook (JSON stdin)
+agyrs hook-post-tool                                     PostToolUse cache-invalidation, checkpoint & notice hook (JSON stdin)
+agyrs hook-pre-invocation                                PreInvocation notice & git-drift hook (JSON stdin)
+agyrs snapshot [DIR] [OPTIONS]                           Fast bounded workspace briefing
+agyrs analyze [OPTIONS] [ACTION] [PATHS...]              Unified AST/LSP analysis
+agyrs search [OPTIONS] [PATTERN]                         In-process text, path, Git and AST search
+agyrs checkpoint [OPTIONS] <ACTION>                      Inspect or undo session edits
+agyrs changes [OPTIONS]                                  Read changes without running verification
+agyrs affected-tests [--base REF] [--staged] [PATHS...]  Suggest narrowly scoped tests
+agyrs read [OPTIONS] <SLICES...>                         Read files, lines or symbols with edit revs
+agyrs outline [OPTIONS] [PATHS...]                       Tree-sitter + lightweight AST outlines
+agyrs apply [OPTIONS]                                    Atomic single- or multi-file CAS edits
+agyrs rename-symbol [OPTIONS] <PATH> <NEW_NAME>          Semantic cross-file rename via lazy LSP + CAS
+agyrs inspect --symbol NAME | --path FILE --line N       Definition, type, implementations, callers and tests
+agyrs trace SYMBOL [--to SYMBOL]                         Static call graph; opt in to semantic evidence
+agyrs verify-delta [--checkpoint LABEL]                  Compare recorded runs without executing commands
+agyrs code-actions --path FILE (--line N | --symbol NAME) Preview or apply a bound LSP quick fix
+agyrs diagnostics [OPTIONS] [PATHS...]                   LSP diagnostics (defaults to Git dirty files)
+agyrs semantic-refs <FILE> (SYMBOL | --line N)           LSP semantic references (AST fallback)
+agyrs semantic-refs --symbol NAME [--scope PATH]         Find references by name with optional scope
+agyrs lsp [status|warmup|restart|stop] [LANG]            Inspect or control lazy LSP servers
+agyrs verify [OPTIONS] [--] <COMMAND...>                 Run command with noise-compacted output
+agyrs diff-impact [OPTIONS] [PATHS...]                   AST-level git diff & caller blast radius
+agyrs dep-graph [OPTIONS] <PATHS...>                     Static import/reverse-dep graph & cycles
+agyrs refs [OPTIONS] <SYMBOL> [PATHS...]                 Zero-LSP definitions & import-ranked references
+agyrs pack [OPTIONS] [PATHS...]                          Pack filtered files & deps with token stats
+agyrs exec --command <CMD> | --stdin-json | <JSON|->     Run a foreground command
+agyrs exec --program <PROGRAM> [--arg VALUE]...          Run a local .exe, .cmd or .bat with literal arguments
+agyrs doctor [--host HOST --performance] [--json]        Check Windows shell or plugin host settings
+agyrs port-listeners (<PORT> | --all) [--json]           Inspect local TCP listeners
+agyrs file-locks <PATH> [--max-depth N] [--json]         Check locks on a file or files in a directory
+agyrs reload                                             Retired; replace the binary and start a new MCP session
+agyrs audit [OPTIONS]                                    Query or inspect local execution audit logs
+agyrs schema [TOOL|--skills|--manifest] [--host HOST] [--pretty]    Print tool schemas, metadata or skills
+agyrs --build-info                                       Print compile-time build provenance JSON
+agyrs help [SUBCOMMAND]                                  Show help for a subcommand
+
+MCP server options:
+--profile all|code|code+verify|shell  --tools CSV  --eager-tools CSV|none  --read-only
+--read-only-dir DIR  --writable-dir DIR  --workspace DIR  --ipc
+Available --tools: {tools_csv}
+
+Exit codes for code commands:
+0  Success (result on stdout)
+1  Tool/business failure (diagnostics on stderr)
+2  CLI usage, argument, or JSON input error (details on stderr)
+
+exec and run print JSON on stdout, including errors. They return the child exit code
+on normal exit, 124 on timeout and 1 for invalid arguments.
+Windows diagnostics and audit also report errors on stdout with --json.
