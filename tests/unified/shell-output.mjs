@@ -375,6 +375,74 @@ test('foreground progress preview and read_hint replay each final frame once', o
   assert.equal(source.stdout, raw)
 })
 
+function failureLog(diagnostic) {
+  return 'prepare\n'.repeat(550) + diagnostic + '\n' + 'cleanup\n'.repeat(550)
+}
+
+test('exec locates an uppercase error between previews and replays the full log', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), compact)
+  const stderr = failureLog('ERROR: missing input')
+  writeFileSync(join(dir, 'failure.log'), stderr)
+  const run = await shellWithinLimit(client, 'exec', { cwd: dir, command: 'cat failure.log >&2; exit 7' }, 4096)
+  assert.equal(run.exit_code, 7)
+  assert.ok(run.truncated && run.log_id)
+  assert.match(run.stderr_tail, /cleanup\n$/)
+  assert.match(run.read_hint, /^log_read /)
+  const hint = JSON.parse(run.read_hint.slice('log_read '.length))
+  assert.equal(hint.log_id, run.log_id)
+  assert.equal(hint.stderr_offset_bytes, Buffer.byteLength(run.stderr))
+  await replayLog(client, hint, 4096, { stdout: '', stderr }, run)
+  assert.match(run.omitted || '', /ERROR: missing input/)
+})
+
+test('batch prioritizes specific errors over visible and omitted failed suites', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), compact)
+  const summary = 'test result: FAILED. 0 passed; 1 failed;'
+  writeFileSync(join(dir, 'suite.log'), failureLog(summary))
+  writeFileSync(join(dir, 'both.log'), failureLog(summary + '\nerror: missing key'))
+  writeFileSync(join(dir, 'head.log'), summary + '\n' + failureLog('ERROR: hidden cause'))
+  writeFileSync(join(dir, 'short.log'), summary + '\nerror: short cause\n')
+  const { failure_summary } = await compactBatch(client, {
+    cwd: dir,
+    commands: [
+      { command: 'cat suite.log; exit 1' },
+      { command: 'cat both.log; exit 1' },
+      { command: 'cat suite.log >&2; echo "Error: invalid path"; exit 1' },
+      { command: 'cat head.log; exit 1' },
+      { command: 'head -1 short.log >&2; cat both.log; exit 1' },
+      { command: 'cat short.log; exit 1' },
+    ],
+  })
+  assert.deepEqual(failure_summary.map(row => [row.index, row.diagnostic]), [
+    [0, summary], [1, 'error: missing key'], [2, 'Error: invalid path'],
+    [3, 'ERROR: hidden cause'], [4, 'error: missing key'], [5, 'error: short cause'],
+  ])
+})
+
+test('mixed 1 KiB batches retain each middle error and its own replayable log', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), { ...compact, AGYRS_MAX_INLINE_BYTES: '1024' })
+  const stderr = failureLog('error: missing key')
+  const stdout = failureLog('Error: invalid path')
+  writeFileSync(join(dir, 'first.log'), stderr)
+  writeFileSync(join(dir, 'second.log'), stdout)
+  const { results, failure_summary } = await compactBatch(client, {
+    cwd: dir,
+    commands: [
+      { command: 'cat first.log >&2; exit 7' },
+      { command: 'echo ok' },
+      { command: 'cat second.log; exit 3' },
+    ],
+  }, 1024)
+  assert.deepEqual(results.map(row => row.exit_code), [7, 0, 3])
+  const [first, , second] = results
+  assert.ok(first.log_id && second.log_id)
+  await replayLog(client, { log_id: first.log_id, stream: 'stderr', stderr_offset_bytes: 0 }, 1024, { stdout: '', stderr })
+  await replayLog(client, { log_id: second.log_id, stream: 'stdout', offset_bytes: 0 }, 1024, { stdout })
+  assert.deepEqual(failure_summary.map(row => [row.index, row.diagnostic]), [
+    [0, 'error: missing key'], [2, 'Error: invalid path'],
+  ])
+})
+
 test('omitted source jump replays the original log at the advertised byte offset', options, async t => {
   const { client, dir } = await connect(t, FULL_TOOLS_ARG, tmpdir(), compact)
   const head = '// 跳读🍀\n'.repeat(400)

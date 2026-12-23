@@ -57,7 +57,9 @@ fn fit_retained_batch(
                 .iter()
                 .any(|key| non_empty_str_len(row, key) > 0)
     });
-    if selected || (mixed && !omit_passing_output) {
+    // Refit concurrent failures from their raw logs before dropping heads and exact cursors.
+    let multiple_failures = outcome.failed > 1 && deferred_entries.len() > 1;
+    if selected || multiple_failures || (mixed && !omit_passing_output) {
         if omit_passing_output {
             // Account for compact success receipts before sharing space among failures.
             passing::fit_passing_items(outcome, deferred_entries, registry, true, budget);

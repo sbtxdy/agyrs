@@ -1,10 +1,11 @@
 //! Completed and deferred log-handle retention, offset helpers, and continuation `read_hint`
 //! construction for foreground and `exec_batch` compact-screen fitting.
 
-use super::CompletedResultContext;
+use super::{CompletedResultContext, GapDiagnostic};
 use crate::exec::{ExitSnapshot, ProcessHandle};
 use crate::jobs::{
-    JobRegistry, ReadTarget, RetainedLogRecord, RetainedLogRegistration, suggested_log_page_bytes,
+    JobRegistry, ReadTarget, RetainedLogRecord, RetainedLogRegistration, StreamPair,
+    suggested_log_page_bytes,
 };
 use crate::output::{ReadHintArgs, ReadHintHandle, build_read_hint};
 use crate::session::outcomes::ExecOutcome;
@@ -28,6 +29,7 @@ enum HeadTailRefitState {
 
 /// Parameters for [`DeferredScreenLog::from_completed`].
 pub(super) struct DeferredScreenSpec {
+    pub(super) diagnostics: StreamPair<GapDiagnostic>,
     pub(super) use_head_offsets: bool,
     pub(super) screen_fit: ScreenFitState,
     pub(super) preview_budget: usize,
@@ -40,6 +42,7 @@ pub(super) struct DeferredScreenSpec {
 /// handle once the full outer envelope size is known.
 #[derive(Debug, Clone)]
 pub struct DeferredScreenLog {
+    pub(in crate::session) diagnostics: StreamPair<GapDiagnostic>,
     handle: Arc<ProcessHandle>,
     reg: RetainedLogRegistration,
     strip_ansi: bool,
@@ -58,7 +61,12 @@ impl DeferredScreenLog {
         ctx: &CompletedResultContext<'_>,
         snapshot: &ExitSnapshot,
         spec: DeferredScreenSpec,
-    ) -> Self {
+    ) -> Option<Self> {
+        let defer_for_fit = ctx.allow_screen_retention && ctx.fg_opts.defer_screen_log;
+        // A wire-only batch can still need the hidden error for its summary.
+        if !defer_for_fit && spec.diagnostics.is_empty() {
+            return None;
+        }
         let fitted_within_screen = spec.screen_fit != ScreenFitState::FallbackRetained;
         let refit_state = match (spec.use_head_offsets, spec.screen_fit) {
             (false, _) => HeadTailRefitState::Disabled,
@@ -67,7 +75,8 @@ impl DeferredScreenLog {
                 HeadTailRefitState::Eligible
             }
         };
-        Self {
+        Some(Self {
+            diagnostics: spec.diagnostics,
             handle: Arc::clone(handle),
             reg: build_retained_log_reg(handle, ctx, snapshot),
             strip_ansi: ctx.req.options.effective_strip_ansi(),
@@ -91,12 +100,13 @@ impl DeferredScreenLog {
             ),
             clipped_starts: spec.clipped_starts,
             unread_streams: spec.unread_streams,
-        }
+        })
     }
 
     /// Read-only view of fields needed by `batch_fit` to refit a single already-fitted item.
     pub(in crate::session) fn refit_context(&self) -> Option<BatchRefitContext<'_>> {
         (self.refit_state != HeadTailRefitState::Disabled).then_some(BatchRefitContext {
+            diagnostics: &self.diagnostics,
             handle: &self.handle,
             failed: self.reg.failed,
             strip_ansi: self.strip_ansi,
@@ -149,6 +159,7 @@ impl DeferredScreenLog {
 
 /// Read-only context exposed by [`DeferredScreenLog::refit_context`] for batch head+tail refit.
 pub(in crate::session) struct BatchRefitContext<'a> {
+    pub(super) diagnostics: &'a StreamPair<GapDiagnostic>,
     pub(in crate::session) handle: &'a Arc<ProcessHandle>,
     pub(in crate::session) failed: bool,
     pub(in crate::session) strip_ansi: bool,

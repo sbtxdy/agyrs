@@ -264,23 +264,115 @@ fn trimming_never_discards_detected_errors_or_their_context() {
     assert!(!safe_head_trim(&format!("{new}running 0 tests"), &new));
 }
 
-#[tokio::test]
-async fn exec_and_batch_keep_replayable_read_hints_and_jumps_on_small_screens() {
+async fn navigation_service(log_read: bool) -> Option<Arc<ExecutionService>> {
+    use crate::shared::tools::ReachableExits;
+
     if detect_bash(false, Duration::from_secs(3), CancellationToken::new())
         .await
         .is_err()
     {
         let _ = crate::shared::require_env_test("spill navigation: Git Bash unavailable");
-        return;
+        return None;
     }
-    let service = ExecutionService::with_config(ExecutionServiceConfig {
+    let reachable_exits = ReachableExits {
+        log_read,
+        ..ReachableExits::all_mcp()
+    };
+    Some(ExecutionService::with_config(ExecutionServiceConfig {
+        reachable_exits: Some(reachable_exits),
         jobs: Arc::new(JobRegistry::with_limits(RegistryLimits {
+            reachable_exits,
             audit_target: AuditTarget::Disabled,
             ..Default::default()
         })),
         audit_target: AuditTarget::Disabled,
         ..Default::default()
-    });
+    }))
+}
+
+#[tokio::test]
+async fn batch_refit_finds_newly_hidden_errors() {
+    let Some(service) = navigation_service(true).await else {
+        return;
+    };
+    // The first command fits by itself. The second initially hides only the later error.
+    let batch = service
+        .execute_batch(
+            BatchRequest {
+                commands: vec![
+                    BatchCommandItem {
+                        command: r"printf '%01500d\nerror: new gap\n%01500d\n' 0 0 >&2; exit 1".into(),
+                        ..Default::default()
+                    },
+                    BatchCommandItem {
+                        command: r"printf '%01500d\nerror: earlier\n%01000d\nerror: later\n%02500d\n' 0 0 0 >&2; exit 1".into(),
+                        options: Some(crate::exec::ExecOptions {
+                            max_output_bytes: Some(1700),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(4096),
+        )
+        .await
+        .unwrap();
+    service.close().await;
+    assert!(compact_wire_len(&batch, false) <= 4096);
+    for (i, cause) in ["error: new gap", "error: earlier"].into_iter().enumerate() {
+        let row = &batch["results"][i];
+        assert_eq!(batch["failure_summary"][i]["diagnostic"], cause);
+        let omitted = row["omitted"].as_str().unwrap_or_default();
+        assert!(omitted.contains(&format!("L2 @1501 {cause}")), "{row}");
+        assert!(!omitted.contains("error: later"));
+    }
+}
+
+#[tokio::test]
+async fn batch_summary_without_log_read_keeps_the_hidden_cause() {
+    let Some(service) = navigation_service(false).await else {
+        return;
+    };
+    let wire = crate::shared::present::ShellWireBudget::new(9800, true, true);
+    let batch = service
+        .execute_batch_with_roots_and_wire(
+            BatchRequest {
+                commands: vec![BatchCommandItem {
+                    command:
+                        r"printf '%01500d\nerror: root\n%01500d\nerror: later\n' 0 0 >&2; exit 1"
+                            .into(),
+                    options: Some(crate::exec::ExecOptions {
+                        max_output_bytes: Some(512),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+            Some(wire),
+            true,
+        )
+        .await
+        .unwrap();
+    service.close().await;
+    assert!(wire.fits(&batch, false));
+    assert_eq!(batch["failure_summary"][0]["diagnostic"], "error: root");
+    assert!(batch["results"][0]["read_hint"].is_null());
+    assert!(batch["results"][0]["omitted"].is_null());
+}
+
+#[tokio::test]
+async fn exec_and_batch_keep_replayable_read_hints_and_jumps_on_small_screens() {
+    let Some(service) = navigation_service(true).await else {
+        return;
+    };
     let budget = 4096;
     let command = r"printf '%05000d\npub fn hidden() {}\n%05000d\n' 0 0";
     let outcome = service
@@ -459,5 +551,86 @@ async fn exec_and_batch_keep_replayable_read_hints_and_jumps_on_small_screens() 
             .ends_with("error: retained tail\n")
     );
     assert!(compact_wire_len(&failure, false) <= budget);
+    // Structured hosts may first create an unread gap at the final wire fit.
+    let wire = crate::shared::present::ShellWireBudget::new(9800, true, true);
+    let structured = service
+        .execute_with_roots_and_wire(
+            ExecuteRequest {
+                command:
+                    r"printf '%05000d\nERROR: hidden root\n%05000d\ncleanup\n' 0 0 >&2; exit 7"
+                        .to_owned(),
+                ..Default::default()
+            },
+            CancellationToken::new(),
+            None,
+            None,
+            Some(wire),
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(wire.fits(&structured, false));
+    assert!(
+        structured["omitted"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("L2 @5001 ERROR: hidden root")
+    );
+    assert!(
+        structured["stderr_tail"]
+            .as_str()
+            .unwrap()
+            .ends_with("cleanup\n")
+    );
+
+    let failures = service
+        .execute_batch(
+            BatchRequest {
+                commands: ["error: first", "Error: second"]
+                    .map(|message| BatchCommandItem {
+                        command: format!(
+                            r"printf '%05000d\n{message}\n%05000d\nERROR: later\n' 0 0 >&2; exit 1"
+                        ),
+                        ..Default::default()
+                    })
+                    .into(),
+                ..Default::default()
+            },
+            CancellationToken::new(),
+            None,
+            Some(budget),
+        )
+        .await
+        .unwrap();
+    assert!(compact_wire_len(&failures, false) <= budget);
+    for (i, message) in ["error: first", "Error: second"].into_iter().enumerate() {
+        let row = &failures["results"][i];
+        assert_eq!(failures["failure_summary"][i]["diagnostic"], message);
+        assert!(
+            row["omitted"]
+                .as_str()
+                .is_some_and(|text| text.contains(&format!("L2 @5001 {message}"))),
+            "{row}"
+        );
+        assert!(
+            row["stderr_tail"]
+                .as_str()
+                .unwrap()
+                .ends_with("ERROR: later\n")
+        );
+        let hint: ReadJobRequest = serde_json::from_str(
+            row["read_hint"]
+                .as_str()
+                .unwrap()
+                .strip_prefix("log_read ")
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(hint.log_id.as_deref(), row["log_id"].as_str());
+        assert_eq!(
+            hint.stderr_offset_bytes,
+            Some(row["stderr"].as_str().unwrap().len() as u64)
+        );
+    }
     service.close().await;
 }

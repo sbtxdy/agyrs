@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 const ERROR_PATTERN: &str = concat!(
     r"(?:",
-    r"^\s*error(?:\[E\d{4}\])?:\s+\S|",
+    r"^\s*(?:error(?:\[E\d{4}\])?|Error|ERROR):\s+\S|",
     r"^thread '[^']+' panicked at\b|",
     r"^panicked at\b|",
     r"^test\s+\S+\s+\.\.\.\s+FAILED$|",
@@ -48,6 +48,8 @@ mod tests {
         let re = error_abort_regex();
         for positive in [
             "error[E0308]: mismatched types",
+            "ERROR: uppercase root cause",
+            "Error: mixed-case root cause",
             "error: could not compile `demo`",
             "thread 'main' panicked at src/main.rs:12:5:",
             "test jobs::tests::boom ... FAILED",
@@ -72,6 +74,10 @@ mod tests {
         }
         for negative in [
             "Found 0 errors. Watching for file changes.",
+            "src/main.rs:13:ERROR: example match",
+            "// ERROR: example comment",
+            "ERROR: ",
+            "0 errors: no failures were reported",
             "test result: ok. 734 passed; 0 failed; 0 ignored",
             "PASS src/app.test.ts",
             "0 failed, 2 passed",

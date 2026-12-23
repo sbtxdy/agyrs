@@ -3,7 +3,7 @@
 //! and jump offsets are counted before decoding, ANSI handling or JSON escaping.
 
 use super::deferred_log::build_fit_read_hint;
-use super::screen_fit::{HeadTailRender, compact_screen_outcome_len};
+use super::screen_fit::{HeadTailRender, outcome_measure_value};
 use super::{BatchRefitContext, CompletedResultContext, set_stream_text, stream_channel};
 use crate::exec::ProcessHandle;
 use crate::jobs::{RetainedLogRecord, StreamPair, error_abort_regex};
@@ -26,10 +26,22 @@ const MAX_SCAN_BYTES: usize = 256 * 1024;
 const MAX_SCAN_LINES: usize = 16_384;
 const MAX_NAV_BYTES: usize = 512;
 const MAX_LANDMARKS: usize = 12;
+const MAX_ROW_BYTES: usize = 136;
+
+/// Keep the raw byte range so batch fitting can reuse the first error only
+/// while the entire line is still between the two visible previews.
+#[derive(Clone, Debug, Default)]
+pub(in crate::session) struct GapDiagnostic {
+    pub(in crate::session) text: String,
+    pub(in crate::session) is_test_summary: bool,
+    line: usize,
+    bytes: Range<usize>,
+}
 
 #[derive(Default)]
 struct Landmarks {
     errors: Vec<String>,
+    diagnostic: Option<GapDiagnostic>,
     failed_result: Option<String>,
     inactive_result: Option<String>,
     result: Option<String>,
@@ -45,27 +57,29 @@ impl Landmarks {
             && self.locations.is_empty()
     }
 
-    fn observe(&mut self, line: &str, n: usize, offset: usize) {
+    fn observe(&mut self, line: &str, n: usize, offset: usize, end: usize) {
         let line = line.trim();
-        if is_test_result(line) {
+        let diagnostic = |is_test_summary| GapDiagnostic {
+            text: clip_json_utf8_bytes(line, MAX_ROW_BYTES).0,
+            is_test_summary,
+            line: n,
+            bytes: offset..end,
+        };
+        if let Some(result) = TestSummary::classify(line) {
             // Later green suites must not overwrite earlier failures or zero/skip evidence.
-            static FAILED: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"\b(?:FAILED|[1-9]\d* (?:failed|errors?))\b")
-                    .expect("valid failed test pattern")
-            });
-            static INACTIVE: LazyLock<Regex> = LazyLock::new(|| {
-                Regex::new(r"\b(?:no tests ran|no test files|0 passed|running 0 tests|[1-9]\d* (?:ignored|skipped|deselected))\b")
-                    .expect("valid inactive test pattern")
-            });
-            let slot = if FAILED.is_match(line) {
-                &mut self.failed_result
-            } else if INACTIVE.is_match(line) {
-                &mut self.inactive_result
-            } else {
-                &mut self.result
+            let slot = match result {
+                TestSummary::Failed => {
+                    self.diagnostic.get_or_insert_with(|| diagnostic(true));
+                    &mut self.failed_result
+                }
+                TestSummary::Inactive => &mut self.inactive_result,
+                TestSummary::Other => &mut self.result,
             };
             *slot = Some(row(n, offset, line));
         } else if self.errors.len() < 3 && error_abort_regex().is_match(line) {
+            if self.errors.is_empty() {
+                self.diagnostic = Some(diagnostic(false));
+            }
             self.errors.push(row(n, offset, line));
         } else if self.locations.len() < MAX_LANDMARKS
             && let Some(decl) = declaration(line)
@@ -114,14 +128,43 @@ impl Landmarks {
 }
 
 fn row(n: usize, offset: usize, text: &str) -> String {
-    let (preview, _) = clip_json_utf8_bytes(text, 136);
+    let (preview, _) = clip_json_utf8_bytes(text, MAX_ROW_BYTES);
     format!("L{n} @{offset} {preview}")
+}
+
+pub(in crate::session) enum TestSummary {
+    Failed,
+    Inactive,
+    Other,
+}
+
+impl TestSummary {
+    pub(in crate::session) fn classify(line: &str) -> Option<Self> {
+        if !is_test_result(line) {
+            return None;
+        }
+        static FAILED: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\b(?:FAILED|[1-9]\d* (?:failed|errors?))\b")
+                .expect("valid failed test pattern")
+        });
+        static INACTIVE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"\b(?:no tests ran|no test files|0 passed|running 0 tests|[1-9]\d* (?:ignored|skipped|deselected))\b")
+                .expect("valid inactive test pattern")
+        });
+        if FAILED.is_match(line) {
+            Some(Self::Failed)
+        } else if INACTIVE.is_match(line) {
+            Some(Self::Inactive)
+        } else {
+            Some(Self::Other)
+        }
+    }
 }
 
 fn is_test_result(line: &str) -> bool {
     static RESULTS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"^(?:test result: (?:ok|FAILED)\.|Tests:\s+\d+|",
+            r"^(?:test result:\s*(?:ok|FAILED)\.|Tests:\s+\d+|",
             r"(?:=+\s*)?\d+ (?:passed|failed|skipped|deselected|errors?)\b|",
             r"(?:ok|\?)\s+\S+\s+(?:\d+\.\d+s|\(cached\)|\[no test files\])|",
             r"no tests ran\b|running 0 tests$)",
@@ -324,7 +367,7 @@ fn scan(channel: &OutputChannel, gap: &Range<u64>) -> Option<Landmarks> {
         if let Some(file) = &mut diff {
             file.observe(line, n, start, omitted);
         } else if omitted && !line.is_empty() {
-            marks.observe(line, n, start);
+            marks.observe(line, n, start, end);
         }
         start = end;
     }
@@ -332,6 +375,19 @@ fn scan(channel: &OutputChannel, gap: &Range<u64>) -> Option<Landmarks> {
         file.finish(&mut marks);
     }
     (!marks.is_empty()).then_some(marks)
+}
+
+fn scan_gaps(
+    handle: &ProcessHandle,
+    gaps: &StreamPair<Range<u64>>,
+) -> Vec<(&'static str, Landmarks)> {
+    [("stderr", &gaps.stderr), ("stdout", &gaps.stdout)]
+        .into_iter()
+        .filter_map(|(stream, gap)| {
+            let marks = scan(stream_channel(handle, stream), gap.as_ref()?)?;
+            Some((stream, marks))
+        })
+        .collect()
 }
 
 fn safe_head_trim(old: &str, new: &str) -> bool {
@@ -359,7 +415,7 @@ struct HeadTrim {
 struct Navigation<'a> {
     handle: &'a ProcessHandle,
     log: &'a Arc<RetainedLogRecord>,
-    gaps: &'a StreamPair<Range<u64>>,
+    streams: Vec<(&'static str, Landmarks)>,
     unread: &'a [&'a str],
     heads: [&'a str; 2],
     offsets: HeadOffsets,
@@ -371,7 +427,7 @@ struct Navigation<'a> {
 impl Navigation<'_> {
     /// Scan each gap once, after the head/tail fit. Try complete rows first.
     /// Only a navigated stream's head may shrink, preserving both tails.
-    /// The caller measures the actual wire representation, including any batch metadata.
+    /// The caller returns the excess bytes across the applicable screen and wire limits.
     fn fit<T>(
         &self,
         budget: Option<usize>,
@@ -380,15 +436,8 @@ impl Navigation<'_> {
         if budget.is_some_and(|b| b < 1024) {
             return None;
         }
-        let gaps = self.gaps;
         let handle = self.handle;
-        let streams: Vec<_> = [("stderr", &gaps.stderr), ("stdout", &gaps.stdout)]
-            .into_iter()
-            .filter_map(|(stream, gap)| {
-                let marks = scan(stream_channel(handle, stream), gap.as_ref()?)?;
-                Some((stream, marks))
-            })
-            .collect();
+        let streams = &self.streams;
         if streams.is_empty() {
             return None;
         }
@@ -398,8 +447,8 @@ impl Navigation<'_> {
             .saturating_sub(r#","omitted":"""#.len() + 2 * (streams.len() - 1));
         let per_stream = nav_bytes / streams.len();
         let streams: Vec<_> = streams
-            .into_iter()
-            .filter_map(|(stream, marks)| Some((stream, marks.render(stream, per_stream)?)))
+            .iter()
+            .filter_map(|(stream, marks)| Some((*stream, marks.render(stream, per_stream)?)))
             .collect();
         if streams.is_empty() {
             return None;
@@ -409,12 +458,10 @@ impl Navigation<'_> {
             .map(|(_, text)| text.as_str())
             .collect::<Vec<_>>()
             .join("\n");
-        let (candidate, len) = measure(&text, None);
-        let limit = budget.unwrap_or(usize::MAX);
-        if len <= limit {
+        let (candidate, excess) = measure(&text, None);
+        if excess == 0 {
             return Some((candidate, self.offsets));
         }
-        let excess = len - limit;
         for (stream, _) in streams {
             let (old, raw) = if stream == "stdout" {
                 (self.heads[0], self.offsets.0)
@@ -453,8 +500,8 @@ impl Navigation<'_> {
                 head: preview.head,
                 hint,
             };
-            let (candidate, len) = measure(&text, Some(trim));
-            if len <= limit {
+            let (candidate, excess) = measure(&text, Some(trim));
+            if excess == 0 {
                 return Some((candidate, next));
             }
         }
@@ -470,19 +517,28 @@ pub(super) fn attach(
     gaps: &StreamPair<Range<u64>>,
     offsets: &mut HeadOffsets,
     unread: &[&str],
-) {
+) -> StreamPair<GapDiagnostic> {
+    let mut diagnostics = StreamPair::default();
+    let mut streams = scan_gaps(handle, gaps);
+    if ctx.fg_opts.batch_deadline.is_some() && !outcome.is_clean_success() {
+        for (stream, marks) in &mut streams {
+            if let Some(error) = marks.diagnostic.take() {
+                diagnostics.set(stream, error);
+            }
+        }
+    }
     let Some(log) = outcome
         .log_id
         .as_deref()
         .filter(|_| outcome.read_hint.is_some())
         .and_then(|id| ctx.registry.get_log(id))
     else {
-        return;
+        return diagnostics;
     };
     let nav = Navigation {
         handle,
         log: &log,
-        gaps,
+        streams,
         unread,
         heads: [&outcome.stdout, &outcome.stderr],
         offsets: *offsets,
@@ -491,19 +547,31 @@ pub(super) fn attach(
         page_budget: ctx.compact_screen_budget(),
     };
     let budget = nav.page_budget.filter(|_| ctx.req.compact != Some(false));
-    if let Some((candidate, next)) = nav.fit(budget, |text, trim| {
+    let wire = ctx.fg_opts.wire_budget;
+    let limit = budget.or_else(|| wire.map(|w| w.max_wire_bytes));
+    if let Some((candidate, next)) = nav.fit(limit, |text, trim| {
         let mut trial = outcome.clone();
         trial.omitted = Some(text.to_owned());
         if let Some(trim) = trim {
             set_stream_text(&mut trial, trim.stream, trim.head);
             trial.read_hint = Some(trim.hint);
         }
-        let len = compact_screen_outcome_len(&trial, overlap);
-        (trial, len)
+        let include_overlap = ctx.req.compact != Some(false) || ctx.fg_opts.defer_screen_log;
+        let value = outcome_measure_value(&trial, include_overlap.then_some(overlap));
+        let screen_excess =
+            budget.map_or(0, |cap| compact_wire_len(&value, false).saturating_sub(cap));
+        let wire_excess = wire.map_or(0, |w| {
+            let excess = w
+                .measured_bytes(&value, false)
+                .saturating_sub(w.max_wire_bytes);
+            excess.div_ceil(1 + usize::from(w.include_structured))
+        });
+        (trial, screen_excess.max(wire_excess))
     }) {
         *outcome = candidate;
         *offsets = next;
     }
+    diagnostics
 }
 
 /// Recompute optional navigation for a refitted batch item using its final head/tail gaps.
@@ -514,17 +582,49 @@ pub(in crate::session) fn attach_batch_navigation(
     rendered: &HeadTailRender,
     item_budget: usize,
 ) {
-    if ctx.failed
+    if item_budget < 1024
         || !ctx.reachable_log_read
         || !item["read_hint"].is_string()
         || rendered.gaps.is_empty()
     {
         return;
     }
+    let streams = if ctx.failed {
+        let gaps = &rendered.gaps;
+        let errors = ctx.diagnostics;
+        [
+            ("stderr", &gaps.stderr, &errors.stderr),
+            ("stdout", &gaps.stdout, &errors.stdout),
+        ]
+        .into_iter()
+        .filter_map(|(stream, gap, error)| {
+            let gap = gap.as_ref()?;
+            // A smaller head can hide an earlier cause. Stop at a known error still
+            // inside the gap, but let a real error outrank a failed test summary.
+            let cached = error.as_ref().filter(|e| {
+                !e.is_test_summary
+                    && gap.start <= e.bytes.start as u64
+                    && e.bytes.end as u64 <= gap.end
+            });
+            let end = cached.map_or(gap.end, |e| e.bytes.start as u64);
+            let found = scan(stream_channel(ctx.handle, stream), &(gap.start..end))
+                .and_then(|marks| marks.diagnostic)
+                .filter(|e| !e.is_test_summary || cached.is_none());
+            let error = found.as_ref().or(cached)?;
+            let marks = Landmarks {
+                errors: vec![row(error.line, error.bytes.start, &error.text)],
+                ..Default::default()
+            };
+            Some((stream, marks))
+        })
+        .collect()
+    } else {
+        scan_gaps(ctx.handle, &rendered.gaps)
+    };
     let nav = Navigation {
         handle: ctx.handle,
         log,
-        gaps: &rendered.gaps,
+        streams,
         unread: &rendered.gap_unread_streams,
         heads: [
             item["stdout"].as_str().unwrap_or_default(),
@@ -543,7 +643,7 @@ pub(in crate::session) fn attach_batch_navigation(
             trial["read_hint"] = Value::String(trim.hint);
         }
         let len = compact_wire_len(&trial, false);
-        (trial, len)
+        (trial, len.saturating_sub(item_budget))
     }) {
         *item = candidate;
     }

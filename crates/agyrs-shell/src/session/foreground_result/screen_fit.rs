@@ -112,7 +112,10 @@ pub(in crate::session) fn render_head_tail_streams(
     render
 }
 
-fn outcome_measure_value(outcome: &ExecOutcome, overlap: Option<&PreviewOverlap>) -> Value {
+pub(super) fn outcome_measure_value(
+    outcome: &ExecOutcome,
+    overlap: Option<&PreviewOverlap>,
+) -> Value {
     let mut val = serde_json::to_value(outcome).expect("ExecOutcome serialization is infallible");
     if let Some(obj) = val.as_object_mut()
         && let Some(ov) = overlap.and_then(|o| o.clone().into_option())

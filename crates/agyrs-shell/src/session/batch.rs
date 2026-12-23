@@ -33,12 +33,13 @@ mod prepare;
 mod summary;
 pub(super) use pages::BatchPages;
 pub use prepare::prepare_batch_items;
+#[cfg(test)]
 pub(crate) use summary::summarize_failure_row;
 #[cfg(test)]
 use summary::{
     FAILURE_DIAG_JSON_BYTES, FAILURE_DIAG_UTF16, FAILURE_NAME_JSON_BYTES, summarize_failure,
 };
-use summary::{strip_passing_body, tag_result};
+use summary::{strip_passing_body, summarize_failure_row_with_diagnostic, tag_result};
 
 /// Single command entry inside [`BatchRequest::commands`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -388,9 +389,6 @@ pub(crate) async fn run_batch_with_ctx(
     // remains an ordinary job and can be inspected with `job_wait`/`log_read`.
     let mut deferred_entries: Vec<_> = deferred_logs.lock().drain().collect();
     deferred_entries.sort_by_key(|(idx, _)| *idx);
-    if !log_read {
-        deferred_entries.clear();
-    }
     let mut handoffs: Vec<BatchHandoffRow> = Vec::new();
     let mut not_started: Vec<BatchNotStartedRow> = Vec::new();
     let mut failure_summary: Vec<BatchFailureRow> = Vec::new();
@@ -416,9 +414,17 @@ pub(crate) async fn run_batch_with_ctx(
                     .map(str::to_string),
             });
         } else if is_batch_failure(&res, clean_success) {
-            failure_summary.push(summarize_failure_row(&res));
+            let diagnostics = deferred_entries
+                .iter()
+                .find(|(index, _)| *index == idx)
+                .map(|(_, retainer)| &retainer.diagnostics);
+            failure_summary.push(summarize_failure_row_with_diagnostic(&res, diagnostics));
         }
         results.push(res);
+    }
+    // Hidden diagnostics still inform the summary when logs cannot be replayed.
+    if !log_read {
+        deferred_entries.clear();
     }
     failure_summary
         .sort_by_key(|row| row.error_code.as_deref() == Some(ErrorCode::BatchFailFast.as_str()));

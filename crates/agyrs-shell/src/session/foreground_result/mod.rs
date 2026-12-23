@@ -10,7 +10,7 @@ mod screen_fit;
 
 pub use deferred_log::DeferredScreenLog;
 pub(in crate::session) use deferred_log::{BatchRefitContext, build_fit_read_hint};
-pub(in crate::session) use navigation::attach_batch_navigation;
+pub(in crate::session) use navigation::{GapDiagnostic, TestSummary, attach_batch_navigation};
 pub(crate) use result_fields::{active_streams, base_result_map, stream_channel};
 pub(in crate::session) use screen_fit::{
     HeadTailRender, render_head_tail_streams, search_head_tail_fit,
@@ -67,10 +67,6 @@ impl<'a> CompletedResultContext<'a> {
 
     fn omit_passing_output(&self) -> bool {
         self.allow_screen_retention && self.fg_opts.omit_passing_output
-    }
-
-    fn defer_screen_log(&self) -> bool {
-        self.allow_screen_retention && self.fg_opts.defer_screen_log
     }
 }
 
@@ -410,7 +406,6 @@ pub(crate) fn assemble_completed_result(
 
         let captured = captured_streams(handle);
         let mut screen_fit = ScreenFitState::Unchanged;
-        let mut fit_unread_streams: Vec<&'static str> = Vec::new();
         let allow_in_place_screen_fit = ctx.req.compact != Some(false);
         if allow_in_place_screen_fit
             && !captured.is_empty()
@@ -423,7 +418,9 @@ pub(crate) fn assemble_completed_result(
                     fit_outcome_to_compact_screen(handle, ctx, snapshot, &mut outcome)
             {
                 screen_fit = ScreenFitState::FittedHeadTail;
-                fit_unread_streams = rendered.gap_unread_streams;
+                if !rendered.gap_unread_streams.is_empty() {
+                    unread_streams = rendered.gap_unread_streams;
+                }
                 overlap = rendered.overlap;
                 head_next_offsets = rendered.head_next_offsets;
                 gaps = rendered.gaps;
@@ -446,20 +443,6 @@ pub(crate) fn assemble_completed_result(
             }
         }
 
-        if !fit_unread_streams.is_empty() {
-            unread_streams = fit_unread_streams;
-        }
-        if !gaps.is_empty() && screen_fit != ScreenFitState::FallbackRetained {
-            navigation::attach(
-                handle,
-                ctx,
-                &mut outcome,
-                &overlap,
-                &gaps,
-                &mut head_next_offsets,
-                &unread_streams,
-            );
-        }
         if let Some(wire) = ctx.fg_opts.wire_budget
             && !wire.fits(
                 &serde_json::to_value(&outcome).expect("ExecOutcome serializes"),
@@ -470,10 +453,12 @@ pub(crate) fn assemble_completed_result(
                 && let Some(rendered) =
                     fit_outcome_to_wire_budget(handle, ctx, snapshot, &mut outcome)
             {
+                gaps = rendered.gaps;
                 unread_streams = rendered.gap_unread_streams;
                 overlap = rendered.overlap;
                 head_next_offsets = rendered.head_next_offsets;
             } else {
+                screen_fit = ScreenFitState::FallbackRetained;
                 shrink_non_head_wire_with_retention(
                     handle,
                     ctx,
@@ -485,12 +470,26 @@ pub(crate) fn assemble_completed_result(
                 );
             }
         }
-        if ctx.defer_screen_log() && !captured.is_empty() {
-            deferred_log = Some(DeferredScreenLog::from_completed(
+        let diagnostics = if !gaps.is_empty() && screen_fit != ScreenFitState::FallbackRetained {
+            navigation::attach(
+                handle,
+                ctx,
+                &mut outcome,
+                &overlap,
+                &gaps,
+                &mut head_next_offsets,
+                &unread_streams,
+            )
+        } else {
+            StreamPair::default()
+        };
+        if !captured.is_empty() {
+            deferred_log = DeferredScreenLog::from_completed(
                 handle,
                 ctx,
                 snapshot,
                 DeferredScreenSpec {
+                    diagnostics,
                     use_head_offsets,
                     screen_fit,
                     preview_budget,
@@ -498,7 +497,7 @@ pub(crate) fn assemble_completed_result(
                     clipped_starts,
                     unread_streams,
                 },
-            ));
+            );
         }
     }
 

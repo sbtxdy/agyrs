@@ -1,6 +1,8 @@
 //! Batch result tagging, compact successes and bounded failure summaries.
 use super::BatchItemIdentity;
+use crate::jobs::StreamPair;
 use crate::output::strip_ansi;
+use crate::session::foreground_result::{GapDiagnostic, TestSummary};
 use crate::session::outcomes::BatchFailureRow;
 use crate::shared::preview::{clip_json_utf8_bytes, clip_utf16};
 use serde_json::{Map, Value, json};
@@ -65,8 +67,16 @@ fn sanitize_diagnostic_text(raw: &str) -> String {
     cleaned.trim_end().to_string()
 }
 
-/// Build a bounded `failure_summary` row ensuring 16 rows fit comfortably inside a compact screen.
+#[cfg(test)]
 pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
+    summarize_failure_row_with_diagnostic(result, None)
+}
+
+/// Build a bounded `failure_summary` row ensuring 16 rows fit comfortably inside a compact screen.
+pub(super) fn summarize_failure_row_with_diagnostic(
+    result: &Value,
+    diagnostics: Option<&StreamPair<GapDiagnostic>>,
+) -> BatchFailureRow {
     let index = result.get("index").and_then(Value::as_u64);
     let name = result
         .get("name")
@@ -84,8 +94,9 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
     let mut fallback = None;
     let mut fallback_field = "";
     let mut env_filter_fallback = None;
+    let mut test_summary = None;
     let mut cause = None;
-    for field in [
+    'fields: for field in [
         "hint",
         "verify_summary",
         "digest",
@@ -94,6 +105,20 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
         "stdout",
         "stdout_tail",
     ] {
+        // Preserve stream order even when the tail contains a later error.
+        let middle = match field {
+            "stderr_tail" => diagnostics.and_then(|d| d.stderr.as_ref()),
+            "stdout_tail" => diagnostics.and_then(|d| d.stdout.as_ref()),
+            _ => None,
+        };
+        if let Some(line) = middle {
+            if line.is_test_summary {
+                test_summary.get_or_insert_with(|| sanitize_diagnostic_text(&line.text));
+            } else {
+                cause = Some(sanitize_diagnostic_text(&line.text));
+                break;
+            }
+        }
         let Some(raw) = result.get(field).and_then(Value::as_str) else {
             continue;
         };
@@ -107,12 +132,18 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
             continue;
         }
         let mut lines = cleaned.split(['\n', '\r']).map(str::trim_start);
-        if let Some(line) = lines
-            .clone()
-            .find(|line| crate::jobs::error_abort_regex().is_match(line))
-        {
-            cause = Some(line.to_owned());
-            break;
+        for line in lines.clone() {
+            // A failed suite can also match the error regex. Keep looking for its cause.
+            match TestSummary::classify(line) {
+                Some(TestSummary::Failed) => {
+                    test_summary.get_or_insert_with(|| line.to_owned());
+                }
+                None if crate::jobs::error_abort_regex().is_match(line) => {
+                    cause = Some(line.to_owned());
+                    break 'fields;
+                }
+                _ => {}
+            }
         }
         // Prefer the earliest error, but keep the last line for unclassified output.
         if fallback.is_none() || field.strip_suffix("_tail") == Some(fallback_field) {
@@ -120,10 +151,14 @@ pub(crate) fn summarize_failure_row(result: &Value) -> BatchFailureRow {
             fallback = lines.next_back().map(str::to_owned);
         }
     }
-    let diagnostic = cause.or(fallback).or(env_filter_fallback).map(|line| {
-        let (clipped, _) = clip_utf16(&line, FAILURE_DIAG_UTF16);
-        clip_json_utf8_bytes(&clipped, FAILURE_DIAG_JSON_BYTES).0
-    });
+    let diagnostic = cause
+        .or(test_summary)
+        .or(fallback)
+        .or(env_filter_fallback)
+        .map(|line| {
+            let (clipped, _) = clip_utf16(&line, FAILURE_DIAG_UTF16);
+            clip_json_utf8_bytes(&clipped, FAILURE_DIAG_JSON_BYTES).0
+        });
     BatchFailureRow {
         index,
         name,
@@ -152,6 +187,26 @@ mod tests {
         assert_eq!(summarize_failure(&row)["diagnostic"], "error: later");
         row["stderr_tail"] = json!("last detail");
         assert_eq!(summarize_failure(&row)["diagnostic"], "last detail");
+    }
+
+    #[test]
+    fn visible_failed_suites_outrank_cleanup_but_yield_to_later_errors() {
+        for summary in [
+            "test result: FAILED. 0 passed; 1 failed;",
+            "=== 1 failed, 2 passed in 0.42s ===",
+            "Tests: 1 failed, 2 passed, 3 total",
+        ] {
+            let mut row = json!({
+                "stderr": format!("{summary}\r\ncleanup"),
+                "stderr_tail": "test result: ok. 1 passed; 0 failed;",
+            });
+            assert_eq!(summarize_failure(&row)["diagnostic"], summary);
+            row["stdout_tail"] = json!("ERROR: failed assertion");
+            assert_eq!(
+                summarize_failure(&row)["diagnostic"],
+                "ERROR: failed assertion"
+            );
+        }
     }
 
     #[test]
