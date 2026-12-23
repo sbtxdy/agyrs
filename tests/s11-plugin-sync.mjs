@@ -427,6 +427,26 @@ export async function s11PluginPackagingAndSync({
       AGYRS_READ_EXPAND: "invalid-parent", AGYRS_OUTPUT_DEDUP: "invalid-parent", AGYRS_MAX_INLINE_BYTES: "4096",
     });
 
+    // Corrupt persisted MCP configuration must fail before any binary or config replacement.
+    const badConfigPath = path.join(pluginDir, "mcp_config.json");
+    const stableBinaryHash = sha256File(targetBin);
+    const originalConfig = fs.readFileSync(badConfigPath);
+    try {
+      for (const [contents, expected] of [
+        ["null\n", /Invalid JSON|Invalid .*mcp_config/i],
+        ['{"mcpServers":[]}\n', /Invalid .*mcp_config.*mcpServers|mcpServers/i],
+      ]) {
+        const invalidConfig = Buffer.from(contents);
+        fs.writeFileSync(badConfigPath, invalidConfig);
+        assert.throws(() => runSync({ repoRoot, pluginDir, binPath, skipShell: true, dryRun: true }), error =>
+          error.status === 1 && expected.test(error.stderr));
+        assert.deepEqual(fs.readFileSync(badConfigPath), invalidConfig, "Invalid config preflight must preserve config bytes");
+        assert.equal(sha256File(targetBin), stableBinaryHash, "Invalid config preflight must preserve installed binary");
+      }
+    } finally {
+      fs.writeFileSync(badConfigPath, originalConfig);
+    }
+
     const installManifestPath = path.join(pluginDir, ".install-manifest.json");
     assert.ok(fs.existsSync(installManifestPath), "Missing .install-manifest.json");
     const { parsed: codeInstallManifest } = readJsonNoBom(installManifestPath);

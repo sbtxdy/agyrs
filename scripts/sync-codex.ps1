@@ -36,10 +36,17 @@ function Test-CodexDestination {
         Write-Warning "Preserving existing Codex hooks at $hooks; pass -ForceTemplates to replace them."
     }
     if (Test-Path -LiteralPath $market) {
-        $existing = Get-Content -LiteralPath $market -Encoding UTF8 -Raw | ConvertFrom-Json
-        if ($existing.name -ne 'agyrs-local' -or $existing.plugins.Count -ne 1 -or $existing.plugins[0].name -ne 'agyrs') {
+        $existing = Read-InstallConfig $market
+        $plugins = $existing.PSObject.Properties['plugins']
+        if ((Get-ConfigField $existing name) -ne 'agyrs-local' -or $null -eq $plugins -or
+            $plugins.Value -isnot [array] -or $plugins.Value.Count -ne 1 -or (Get-ConfigField $plugins.Value[0] name) -ne 'agyrs') {
             throw "Use a dedicated agyrs-local marketplace directory: $CodexDir"
         }
+    }
+    $manifest = Join-Path $CodexDir 'plugins\agyrs\.codex-plugin\plugin.json'
+    if (Test-Path -LiteralPath $manifest) {
+        $version = Get-ConfigField (Read-InstallConfig $manifest) version
+        if ([string]::IsNullOrWhiteSpace($version)) { throw "Missing version in $manifest. Repair it before syncing." }
     }
     if ($InstallCodex) {
         if (-not (Get-Command codex -ErrorAction SilentlyContinue)) {

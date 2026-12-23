@@ -166,6 +166,20 @@ function Get-ConfigField {
     }
 }
 
+function Read-InstallConfig {
+    param([string]$Path)
+    $json = Get-Content -LiteralPath $Path -Encoding UTF8 -Raw
+    try {
+        # PowerShell 7 unwraps a one-item array on the pipeline. 5.1 lacks -NoEnumerate.
+        if ($json -notmatch '^\s*\{') { throw 'Expected an object.' }
+        $doc = $json | ConvertFrom-Json
+    } catch {
+        # Parser exceptions can include the entire file, including env values.
+        throw "Invalid JSON in $Path. Repair or restore the JSON object from backup before syncing."
+    }
+    return $doc
+}
+
 function Get-BytesSha256Hex {
     param([byte[]]$Bytes)
     $sha = [System.Security.Cryptography.SHA256]::Create()
@@ -1402,19 +1416,25 @@ try {
 
     $DefaultGitBash = "C:\Program Files\Git\usr\bin\bash.exe"
     $template = Get-Content -LiteralPath $SourceMcpTemplate -Raw -Encoding UTF8 | ConvertFrom-Json
-    $existingConfig = if ($HostTarget -ne "Codex" -and (Test-Path -LiteralPath $TargetMcpConfig -PathType Leaf)) {
-        $existingJson = Get-Content -LiteralPath $TargetMcpConfig -Raw -Encoding UTF8
-        $existingJson | ConvertFrom-Json
+    $existingConfig = if ($HostTarget -ne "Codex" -and (Test-Path -LiteralPath $TargetMcpConfig)) {
+        $installed = Read-InstallConfig $TargetMcpConfig
+        $parent = $installed
+        foreach ($name in @('mcpServers', 'agyrs')) {
+            $field = $parent.PSObject.Properties[$name]
+            if ($null -eq $field) { break }
+            if ($field.Value -isnot [System.Management.Automation.PSCustomObject]) {
+                throw "Invalid $TargetMcpConfig. Repair or restore the '$name' object from backup before syncing."
+            }
+            $parent = $field.Value
+        }
+        $installed
     }
-    # The renderer updates its input in place. Keep the installed entry for the preview.
-    $beforeEntry = if ($DryRun -and $null -ne $existingConfig) {
-        Get-ConfigField (Get-ConfigField ($existingJson | ConvertFrom-Json) mcpServers) agyrs
+    # The renderer edits the document in place. Keep the original for preview and upgrade hints.
+    $preservedConfig = if ($null -ne $existingConfig -and ($DryRun -or -not $ForceTemplates)) {
+        $existingConfig | ConvertTo-Json -Depth 64 | ConvertFrom-Json
     }
-    # Render-McpConfigJson updates an existing document in place. Keep an
-    # untouched snapshot so upgrade notices still describe settings that the
-    # migration removes from the rendered config.
-    $preservedConfig = if ($null -ne $existingConfig -and -not $ForceTemplates) {
-        $existingJson | ConvertFrom-Json
+    $beforeEntry = if ($DryRun) {
+        Get-ConfigField (Get-ConfigField $preservedConfig mcpServers) agyrs
     }
     $renderedConfig = Render-McpConfigJson -Template $template -Existing $existingConfig -ReplaceTemplates:$ForceTemplates
     $configDoc = if ($null -ne $renderedConfig) { $renderedConfig | ConvertFrom-Json } else { $existingConfig }
