@@ -686,9 +686,8 @@ fn test_processes_isolate_state_dirs_and_clear_inherited_ipc() {
         exec_reply["result"].get("isError").is_none(),
         "{exec_reply}"
     );
-    assert_eq!(
-        edit_reply["result"]["isError"],
-        json!(false),
+    assert!(
+        edit_reply["result"].get("isError").is_none(),
         "{edit_reply}"
     );
 

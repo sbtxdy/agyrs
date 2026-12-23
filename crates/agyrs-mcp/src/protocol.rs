@@ -557,7 +557,7 @@ fn render_tool_result(out: ToolOutput, host: HostProfile, deduplicate: bool) -> 
         data["text"] = Value::String(out.text.clone());
         let available = limit.saturating_sub(agyrs_core::continuation::overhead(data));
         let mirror_fits = !agyrs_core::spill::exceeds_wire_budget(&out.text, available);
-        // Failed inline checks keep isError=false when the edits have already committed.
+        // Failed inline checks still need readable text when edits have committed.
         let verify_failed = matches!(
             data.get("verify_status").and_then(Value::as_str),
             Some("failed" | "timed_out")
@@ -572,7 +572,10 @@ fn render_tool_result(out: ToolOutput, host: HostProfile, deduplicate: bool) -> 
                 .then_some(REFERENCE);
         }
     }
-    let mut value = json!({"content": [], "isError": out.is_error});
+    let mut value = json!({"content": []});
+    if out.is_error {
+        value["isError"] = Value::Bool(true);
+    }
     if let Some(text) = fallback {
         value["content"] = json!([{ "type": "text", "text": text }]);
     }
@@ -891,7 +894,7 @@ mod tests {
             2
         );
         let f_fast = reply_by_id(&frames, 23);
-        assert_eq!(f_fast["result"]["isError"], json!(false));
+        assert!(f_fast["result"].get("isError").is_none());
         assert_eq!(f_fast["result"]["content"][0]["text"], json!("fast-ok"));
     }
 
@@ -974,6 +977,7 @@ mod tests {
 
         let call_resp = reply_by_id(&frames, 5);
         assert_eq!(call_resp["result"]["resultType"], "complete");
+        assert!(call_resp["result"].get("isError").is_none());
         assert_eq!(
             call_resp["result"]["content"][0]["text"],
             ws.to_string_lossy().as_ref()
@@ -1504,7 +1508,7 @@ mod tests {
                 out.structured_content = Some(receipt.clone());
                 let expected = tool_result_bounded(out.clone(), host.inline_max_bytes);
                 let result = render_tool_result(out, host, true);
-                assert_eq!(result["isError"], false);
+                assert!(result.get("isError").is_none());
                 assert_eq!(result["content"], expected["content"]);
                 let text = result["content"][0]["text"].as_str().unwrap();
                 assert!(text.contains(status));

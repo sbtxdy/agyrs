@@ -582,7 +582,7 @@ test('default profile rejects unavailable handoff and oversized timeouts before 
   const preview = await call(client, 'apply_edits', editRequest(dir, {
     dry_run: true, verify: command, verify_foreground_wait_ms: 5,
   }))
-  assert.equal(preview.isError, false, text(preview))
+  assert.equal(preview.isError, undefined, text(preview))
   assert.equal(preview.structuredContent.write, 'preview')
   assert.equal(existsSync(join(dir, 'launched.txt')), false)
   assert.equal(readFileSync(join(dir, 'subject.txt'), 'utf8'), original)

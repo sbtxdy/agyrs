@@ -5,7 +5,7 @@
 
 use crate::jobs::StreamSelection;
 use crate::shared::error_code::{ErrorCode, all_batch_items_rejected};
-use crate::shared::present::{PresentOptions, present_value};
+use crate::shared::present::{PresentOptions, present_value, wrap_tool_result};
 use crate::shared::settings::{
     configured_preview_bytes, configured_structured_content, use_compact,
 };
@@ -62,30 +62,6 @@ pub(crate) fn present_mcp_payload(
             stream_name(selected_stream),
         ),
     )
-}
-
-fn wrap_presented_text(
-    text: String,
-    presented: Value,
-    is_error: bool,
-    include_structured: bool,
-) -> Value {
-    let mut out = Map::new();
-    out.insert(
-        "content".to_string(),
-        json!([{ "type": "text", "text": text }]),
-    );
-    if is_error {
-        out.insert("isError".to_string(), Value::Bool(true));
-    } else if include_structured {
-        out.insert("structuredContent".to_string(), presented);
-    }
-    Value::Object(out)
-}
-
-fn wrap_tool_result(presented: Value, is_error: bool, include_structured: bool) -> Value {
-    let text = serde_json::to_string(&presented).expect("JSON Value serializes to string");
-    wrap_presented_text(text, presented, is_error, include_structured)
 }
 
 /// Conservative estimate of the complete JSON-RPC frame sent by the shared MCP transport.

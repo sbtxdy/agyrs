@@ -229,7 +229,7 @@ test('plan_id-only commit revalidates its session and current disk bytes', optio
     dry_run: true,
     edits: [{ path: 'subject.txt', target: 'original', replacement: 'planned' }],
   })
-  assert.equal(preview.isError, false, text(preview))
+  assert.equal(preview.isError, undefined, text(preview))
   const planId = preview.structuredContent.plan_id
   assert.ok(planId)
 
@@ -251,7 +251,7 @@ test('plan_id-only commit revalidates its session and current disk bytes', optio
   const committed = await call(client, 'apply_edits', {
     cwd: dir, session_id: 'preview-owner', plan_id: planId,
   })
-  assert.equal(committed.isError, false, text(committed))
+  assert.equal(committed.isError, undefined, text(committed))
   assert.equal(readFileSync(file, 'utf8'), 'planned\n')
 })
 
@@ -263,7 +263,7 @@ test('plan_id-only commit retains command-execution permission gates', options, 
     dry_run: true,
     edits: [{ path: 'subject.txt', target: 'original', replacement: 'planned' }],
   })
-  assert.equal(preview.isError, false, text(preview))
+  assert.equal(preview.isError, undefined, text(preview))
   const denied = await call(client, 'apply_edits', {
     cwd: dir,
     session_id: 'restricted-preview',
@@ -642,9 +642,9 @@ test('verify_delta exposes incomplete test evidence consistently across CLI and 
   assert.match(first.stderr, /verify_delta: [a-f0-9]+ failed/)
   const initial = await call(client, 'verify_delta', scope)
   assert.equal(initial.structuredContent?.state, 'first_run', text(initial))
-  assert.equal((await call(client, 'checkpoint', { ...scope, action: 'mark', label: 'start' })).isError, false)
+  assert.equal((await call(client, 'checkpoint', { ...scope, action: 'mark', label: 'start' })).isError, undefined)
   const edited = await call(client, 'apply_edits', editRequest(dir, { ...scope, verify: command, verify_record: true }))
-  assert.equal(edited.isError, false, text(edited))
+  assert.equal(edited.isError, undefined, text(edited))
   const delta = await call(client, 'verify_delta', { ...scope, checkpoint: 'start' })
   assert.equal(delta.structuredContent?.state, 'incomplete', text(delta))
   assert.equal(delta.structuredContent?.summary, null, text(delta))

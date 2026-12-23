@@ -30,7 +30,7 @@ test('host profile aligns advertised and actual code and compact shell budgets',
     const lines = 'abcdefghijklmnopqrstuvwxy\n'.repeat(405)
     writeFileSync(join(dir, 'budget.txt'), lines)
     const read = await call(client, 'read_slices', { cwd: dir, slices: [{ path: 'budget.txt' }] })
-    assert.equal(read.isError, false, text(read))
+    assert.equal(read.isError, undefined, text(read))
     if (name === 'codex-mcp-client') {
       assert.match(read.structuredContent.text, /405:abc/)
       assert.equal(read.structuredContent.complete, true)
@@ -73,7 +73,7 @@ test('opt-in read budget keeps short slices, extends only for a complete page an
     }
     const read = async args => {
       const result = await call(client, 'read_slices', { cwd: dir, ...args })
-      assert.equal(result.isError, false, text(result))
+      assert.equal(result.isError, undefined, text(result))
       const body = toolText(result)
       const bytes = Buffer.byteLength(JSON.stringify(result))
       if (name === 'codex-mcp-client') assert.doesNotMatch(text(result), /sample-|padding/)
@@ -152,7 +152,7 @@ test('paired repair runs share scoped tools and deliver the first deduplicated r
     const run = async (name, args) => {
       const result = await call(client, name, { cwd: dir, ...args })
       const body = toolText(result)
-      assert.equal(result.isError, false, body)
+      assert.equal(result.isError, undefined, body)
       return body
     }
     assert.match(await run('analyze', { action: 'task_context', query: 'read_header' }), /lib\.rs:1/)
@@ -202,7 +202,7 @@ test('Codex receives code text alongside cursors, trace evidence and edit receip
   writeFileSync(join(dir, path), 'fn start() { mid(); mid(); }\nfn mid() { end(); }\nfn end() {}\n')
   const read = async (name, args) => {
     const result = await call(client, name, { cwd: dir, ...args })
-    assert.equal(result.isError, false, text(result))
+    assert.equal(result.isError, undefined, text(result))
     assert.equal(result.structuredContent.text, text(result), name)
     return result.structuredContent
   }
@@ -238,7 +238,7 @@ test('Codex dense pages preserve every line across the wire limit', options, asy
   let args = { slices: [{ path }] }
   for (let page = 0; page < 10; page++) {
     const result = await call(client, 'read_slices', { cwd: dir, ...args })
-    assert.equal(result.isError, false, text(result))
+    assert.equal(result.isError, undefined, text(result))
     assert.ok(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id: page, result })) <= limit)
     const { text: body, cursor, complete } = result.structuredContent
     for (const match of body.matchAll(/^\d+:(.+)$/gmu)) seen.push(match[1])
@@ -262,7 +262,7 @@ test('Codex replays spilled search pages and next_results without losing or repe
   async function read({ tool, arguments: args }) {
     const id = client.nextId
     const result = await call(client, tool, { cwd: dir, ...args })
-    assert.equal(result.isError, false, text(result))
+    assert.equal(result.isError, undefined, text(result))
     assert.ok(Buffer.byteLength(JSON.stringify({ jsonrpc: '2.0', id, result })) <= limit)
     const page = result.structuredContent
     // A spill read prefixes each search row with its line number in the spill file.

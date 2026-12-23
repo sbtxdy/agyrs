@@ -605,7 +605,7 @@ pub fn clamp_output_to_bytes(mut output: ToolOutput, max_bytes: usize) -> ToolOu
 pub use crate::terminal_norm::strip_ansi;
 
 /// Conservative UTF-8 byte overhead reserved for the JSON-RPC `tools/call` envelope
-/// (`{"jsonrpc":"2.0","id":...,"result":{"content":[{"type":"text","text":""}],"isError":false,"resultType":"complete"}}`).
+/// (`{"jsonrpc":"2.0","id":...,"result":{"content":[{"type":"text","text":""}],"isError":true,"resultType":"complete"}}`).
 pub const MCP_TOOL_RESULT_ENVELOPE_OVERHEAD_BYTES: usize = 192;
 
 /// Extra room reserved when measuring a JSON-RPC tool result.
@@ -618,7 +618,7 @@ pub const MCP_TOOL_RESULT_FRAME_RESERVE_BYTES: usize = 64;
 /// Returns the conservative wire length of a serialized JSON-RPC tool result.
 ///
 /// This is the shared outer-budget measurement for code and Shell tools.  The result value
-/// should contain the protocol-level `content`, `isError`, and optional `structuredContent`
+/// should contain the protocol-level `content` and optional `isError` and `structuredContent`
 /// fields.  The returned value includes the JSON-RPC envelope plus a reserve for the request id
 /// and transport decorations.
 pub fn mcp_result_wire_len(result: &serde_json::Value) -> usize {
@@ -866,7 +866,6 @@ mod tests {
             "id": 999999,
             "result": {
                 "content": [{ "type": "text", "text": clamped.text }],
-                "isError": clamped.is_error,
                 "resultType": "complete",
             }
         })
@@ -895,7 +894,6 @@ mod tests {
         let bounded = clamp_tool_output_to_wire_bytes(structured, 9_800);
         let result = serde_json::json!({
             "content": [{"type": "text", "text": bounded.text}],
-            "isError": bounded.is_error,
             "structuredContent": bounded.structured_content,
         });
         assert!(mcp_result_wire_len(&result) <= 9_800);
@@ -905,7 +903,6 @@ mod tests {
     fn mcp_result_wire_len_uses_one_shared_outer_measurement() {
         let result = serde_json::json!({
             "content": [{"type": "text", "text": "猫\\\n"}],
-            "isError": false,
             "structuredContent": {"verify_status": "failed"}
         });
         let exact = serde_json::to_string(&serde_json::json!({

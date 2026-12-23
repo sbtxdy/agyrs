@@ -240,7 +240,7 @@ async fn codex_adaptive_switches_separate_text_dedup_from_complete_read_expansio
             cap
         );
         let short = &results[2];
-        assert_eq!(short["isError"], false);
+        assert!(short.get("isError").is_none(), "{short}");
         let body = short["structuredContent"]["text"]
             .as_str()
             .expect("structured body");
@@ -254,7 +254,7 @@ async fn codex_adaptive_switches_separate_text_dedup_from_complete_read_expansio
             }
         );
         let long = &results[3];
-        assert_eq!(long["isError"], false);
+        assert!(long.get("isError").is_none(), "{long}");
         assert!(long.to_string().len() <= cap);
         let data = &long["structuredContent"];
         assert_eq!(data["complete"], expand);
@@ -272,7 +272,7 @@ async fn codex_adaptive_switches_separate_text_dedup_from_complete_read_expansio
             assert_eq!(data["cursor"]["tool"], "read_slices");
         }
         let paged = &results[4];
-        assert_eq!(paged["isError"], false);
+        assert!(paged.get("isError").is_none(), "{paged}");
         assert!(paged.to_string().len() <= cap.min(24 * 1024));
         assert_eq!(paged["structuredContent"]["complete"], false);
         let cursor = &paged["structuredContent"]["cursor"];
@@ -285,7 +285,7 @@ async fn codex_adaptive_switches_separate_text_dedup_from_complete_read_expansio
         assert_eq!(pending["end_line"], 1200);
         assert!(pending["start_line"].as_u64().is_some_and(|line| line > 1));
         let limited = &results[5];
-        assert_eq!(limited["isError"], false);
+        assert!(limited.get("isError").is_none(), "{limited}");
         assert_eq!(
             limited["structuredContent"]["cursor"]["tool"],
             "read_slices"

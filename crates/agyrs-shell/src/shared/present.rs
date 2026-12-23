@@ -520,6 +520,22 @@ impl ShellWireBudget {
     }
 }
 
+/// Build the same MCP result for wire fitting and delivery.
+pub(crate) fn wrap_tool_result(
+    presented: Value,
+    is_error: bool,
+    include_structured: bool,
+) -> Value {
+    let text = serde_json::to_string(&presented).expect("JSON Value serializes to string");
+    let mut result = json!({"content": [{"type": "text", "text": text}]});
+    if is_error {
+        result["isError"] = Value::Bool(true);
+    } else if include_structured {
+        result["structuredContent"] = presented;
+    }
+    result
+}
+
 /// Exact serialized UTF-8 size of the Shell JSON-RPC response wrapper.
 pub(crate) fn shell_wire_len(
     payload: &Value,
@@ -527,18 +543,12 @@ pub(crate) fn shell_wire_len(
     include_structured: bool,
     is_error: bool,
 ) -> usize {
-    let (presented, text) = present_to_json_string(payload.clone(), opts);
-    let mut result = json!({
+    let presented = present_value(payload.clone(), opts);
+    let result = json!({
         "jsonrpc": "2.0",
         "id": 999999,
-        "result": {
-            "content": [{"type": "text", "text": text}],
-            "isError": is_error,
-        },
+        "result": wrap_tool_result(presented, is_error, include_structured),
     });
-    if include_structured {
-        result["result"]["structuredContent"] = presented;
-    }
     serde_json::to_vec(&result).map_or(usize::MAX, |bytes| bytes.len())
 }
 
