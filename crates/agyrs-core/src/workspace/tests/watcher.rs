@@ -865,3 +865,205 @@ fn watcher_matches_non_ascii_case_folded_blocked_rule_scope() {
     repo.sync_if_needed(false);
     assert!(!repo.read_state().has_blocked_rules_in_scope("café/src"));
 }
+
+fn check_watched_replacement(parent: bool, same_metadata: bool) {
+    let mut fixture = watcher_fixture();
+    let container = canonicalize_best_effort(&fixture.path).join("parent");
+    let root = container.join("repo");
+    let path = root.join("api.rs");
+    let create_root = || fs::create_dir_all(root.join(".git")).unwrap();
+    create_root();
+    let before = "fn before_swap() {}\n";
+    let after = "fn after_swap_() {}\n";
+    fs::write(&path, before).unwrap();
+    if !same_metadata {
+        fs::write(root.join("gone.rs"), "").unwrap();
+    }
+    let original = path.metadata().unwrap();
+    let fp = FileFingerprint::from_metadata(&original);
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(&root);
+    fixture.repo = Some(Arc::clone(&repo));
+    repo.sync_if_needed(true);
+    engine
+        .ast_cache()
+        .put_outline_canonical(&path, fp, Arc::from(before), Arc::from([]));
+    assert!(
+        engine
+            .ast_cache()
+            .get_outline_canonical(&path, fp)
+            .is_some()
+    );
+    assert!(repo.read_state().watcher_active && repo.watcher.lock().is_some());
+    let reads = repo.content_read_count();
+    repo.sync_if_needed(true);
+    assert_eq!(repo.full_sync_count(), 1);
+    assert_eq!(repo.content_read_count(), reads);
+    assert!(repo.sync_is_idle(true));
+
+    fs::rename(&root, fixture.path.join("old")).unwrap();
+    if parent {
+        // Windows blocks renaming an ancestor with open descendants. Redirect
+        // the parent through a junction after moving the watched root aside.
+        fs::rename(&container, fixture.path.join("empty")).unwrap();
+        let target = fixture.path.join("target-parent");
+        fs::create_dir(&target).unwrap();
+        let link = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(&container)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(link.status.success(), "{link:?}");
+    }
+    create_root();
+    if !same_metadata {
+        fs::write(root.join("added.rs"), "").unwrap();
+    }
+    fs::write(&path, after).unwrap();
+    if same_metadata {
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(original.modified().unwrap())
+            .unwrap();
+        assert_eq!(path.metadata().unwrap().len(), original.len());
+        assert_eq!(
+            path.metadata().unwrap().modified().unwrap(),
+            original.modified().unwrap()
+        );
+    }
+    repo.sync_if_needed(true);
+    {
+        let state = repo.read_state();
+        let file = &state.files[state.path_to_idx["api.rs"]];
+        let index = state.trigrams.as_ref().unwrap();
+        assert_eq!(file.text.as_deref(), Some(after));
+        assert!(state.watcher_active);
+        assert_eq!(state.path_to_idx.contains_key("added.rs"), !same_metadata);
+        assert!(!state.path_to_idx.contains_key("gone.rs"));
+        assert_eq!(
+            index.query_literal("before_swap", true),
+            TrigramQueryResult::Candidates(vec![])
+        );
+        assert_eq!(
+            index.query_literal("after_swap_", true),
+            TrigramQueryResult::Candidates(vec![file.id])
+        );
+        assert!(
+            engine
+                .ast_cache()
+                .get_outline_canonical(&path, fp)
+                .is_none()
+        );
+    }
+    let scans = repo.full_sync_count();
+    fs::write(&path, "fn follow_up() {}\n").unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        repo.sync_if_needed(true);
+        let state = repo.read_state();
+        if state.files[state.path_to_idx["api.rs"]].text.as_deref() == Some("fn follow_up() {}\n") {
+            break;
+        }
+        drop(state);
+        assert!(
+            std::time::Instant::now() < deadline,
+            "replacement watcher missed write"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    assert_eq!(repo.full_sync_count(), scans);
+}
+
+#[test]
+fn watched_replacement_root() {
+    check_watched_replacement(false, false);
+}
+
+#[test]
+fn watched_replacement_parent() {
+    check_watched_replacement(true, false);
+}
+
+#[test]
+fn watched_replacement_equal_metadata() {
+    check_watched_replacement(false, true);
+}
+
+#[test]
+fn watched_replacement_before_catalog_publish_rejects_stale_registration() {
+    let mut fixture = watcher_fixture();
+    let root = fixture.path.join("repo");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(&root);
+    fixture.repo = Some(Arc::clone(&repo));
+    repo.sync_if_needed(true);
+    assert!(repo.read_state().watcher_active);
+    fs::rename(&root, fixture.path.join("old")).unwrap();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join("fresh.rs"), "fn fresh() {}").unwrap();
+
+    // Enter the full walk directly, as if the root changed after the entry check.
+    repo.full_catalog_sync(true, true);
+    assert!(!repo.read_state().watcher_active);
+    assert_eq!(repo.full_sync_count(), 3);
+    assert!(repo.read_state().path_to_idx.contains_key("fresh.rs"));
+    repo.sync_if_needed(true);
+    assert!(repo.read_state().watcher_active);
+}
+
+#[test]
+fn watched_replacement_missing_at_first_sync_retries_when_root_appears() {
+    let mut fixture = watcher_fixture();
+    let root = canonicalize_best_effort(&fixture.path).join("missing");
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo_at_root(root.clone());
+    fixture.repo = Some(Arc::clone(&repo));
+    repo.sync_if_needed(true);
+    assert!(!repo.read_state().has_healthy_catalog());
+    assert!(repo.has_watcher_or_needs_restart());
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join("fresh.rs"), "fn fresh() {}").unwrap();
+    repo.sync_if_needed(true);
+    let state = repo.read_state();
+    assert!(state.watcher_active && state.has_healthy_catalog());
+    assert!(state.path_to_idx.contains_key("fresh.rs"));
+}
+
+#[test]
+fn watched_replacement_while_catalog_waits_for_readers() {
+    let mut fixture = watcher_fixture();
+    let root = fixture.path.join("repo");
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join("old.rs"), "fn old() {}").unwrap();
+    let engine = WorkspaceEngine::new_default();
+    let repo = engine.get_or_create_repo(&root);
+    fixture.repo = Some(Arc::clone(&repo));
+    repo.sync_if_needed(true);
+    assert!(repo.read_state().watcher_active);
+
+    std::thread::scope(|scope| {
+        // Keep the old snapshot pinned until the full walk queues its writer.
+        let reader = repo.read_state();
+        let scan = scope.spawn(|| repo.full_catalog_sync(true, true));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while repo.state.try_read().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "catalog writer did not queue"
+            );
+            std::thread::yield_now();
+        }
+        fs::rename(&root, fixture.path.join("old")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("fresh.rs"), "fn fresh() {}").unwrap();
+        drop(reader);
+        scan.join().unwrap();
+    });
+    let state = repo.read_state();
+    assert!(state.path_to_idx.contains_key("fresh.rs"));
+    assert!(!state.path_to_idx.contains_key("old.rs"));
+}

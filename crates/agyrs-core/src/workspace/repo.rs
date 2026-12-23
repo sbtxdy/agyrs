@@ -172,6 +172,23 @@ impl RepoState {
         }
     }
 
+    /// Repeated root changes left no publishable snapshot. Force disk fallback
+    /// without reusing file IDs or generations from a previous directory.
+    pub(super) fn discard_unstable_catalog(&mut self) {
+        *self = Self {
+            initialized: true,
+            catalog_truncated: true,
+            catalog_generation: self.catalog_generation + 1,
+            content_generation: self.content_generation + 1,
+            manifest_generation: self.manifest_generation + 1,
+            git_meta_generation: self.git_meta_generation + 1,
+            worktree_event_generation: self.worktree_event_generation + 1,
+            next_file_id: self.next_file_id,
+            next_file_version: self.next_file_version,
+            ..Self::new(self.root.clone(), self.in_git_repo)
+        };
+    }
+
     /// Returns true when the repository catalog is initialized, complete (non-truncated),
     /// and free of symlinks/junctions so indexed fast paths are safe to serve.
     pub fn has_healthy_catalog(&self) -> bool {
@@ -448,6 +465,8 @@ pub struct RepoHandle {
     pub(super) state: RwLock<RepoState>,
     pub(super) dirty: Arc<Mutex<super::repo_watch::DirtyState>>,
     pub(super) watcher: Mutex<Option<RepoWatcher>>,
+    #[cfg(test)]
+    pub(super) on_root_probe: fn(&Self) -> std::io::Result<()>,
     dep_graph_ext: Mutex<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>,
     last_access_tick: AtomicU64,
     pub(super) last_watcher_access: Mutex<Instant>,
@@ -477,6 +496,8 @@ impl RepoHandle {
             state: RwLock::new(RepoState::new(root, in_git_repo)),
             dirty: Arc::new(Mutex::new(super::repo_watch::DirtyState::default())),
             watcher: Mutex::new(None),
+            #[cfg(test)]
+            on_root_probe: |_| Ok(()),
             dep_graph_ext: Mutex::default(),
             last_access_tick: AtomicU64::new(access_tick),
             last_watcher_access: Mutex::new(Instant::now()),
@@ -611,8 +632,10 @@ impl RepoHandle {
         let mut observed = None;
         if !self.sync_in_flight.load(Ordering::Acquire) && self.state.read().watcher_active {
             observed = probe_rules();
+            let root_changed = self.watcher_root_changed();
             let state = self.state.read();
-            if observed.is_some()
+            if !root_changed
+                && observed.is_some()
                 && state.external_rules == observed
                 && state.can_serve_warm_fast_path(want_content, requested)
                 && self.sync_is_idle(want_content || state.trigrams.is_some())
@@ -629,6 +652,10 @@ impl RepoHandle {
                 self.touch(registry.next_tick());
             }
 
+            // The watcher may have been replaced while waiting for another sync.
+            if self.watcher_root_changed() {
+                self.discard_replaced_watcher();
+            }
             // Double-check after acquiring singleflight sync lock.
             let (initialized, watcher_active, has_content, content_partial, scopes) = {
                 let mut state = self.state.write();
@@ -660,6 +687,7 @@ impl RepoHandle {
                 // concurrent write-through or watcher events that arrive DURING the walk.
                 let (pre_git_meta_dirty, pre_worktree_event_dirty, pre_forced_rehash) = {
                     let mut d = self.lock_dirty_for_sync();
+                    d.restart_watcher = !self.ephemeral_temp && !watcher_ok;
                     d.full_rescan = false;
                     d.dirty_paths.clear();
                     d.structural_dirty_paths.clear();
@@ -778,13 +806,17 @@ impl RepoHandle {
                         );
                         if need_full {
                             let load = (want_content && !content_partial) || has_content;
-                            self.full_catalog_sync_with_retries(
-                                true,
-                                load,
-                                &scopes,
-                                &drained.due_unreadable_attempts,
-                                &drained.forced_rehash,
-                            );
+                            if self.watcher_root_changed() {
+                                self.rescan_replaced_root(load, &scopes);
+                            } else {
+                                self.full_catalog_sync_with_retries(
+                                    true,
+                                    load,
+                                    &scopes,
+                                    &drained.due_unreadable_attempts,
+                                    &drained.forced_rehash,
+                                );
+                            }
                             ran_full = true;
                             updated_content = load;
                         } else {

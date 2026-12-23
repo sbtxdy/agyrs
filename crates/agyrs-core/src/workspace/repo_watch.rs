@@ -257,11 +257,37 @@ fn unreadable_retry_delay(prev_attempts: u8) -> Duration {
 }
 
 /// The registration lives until idle collection, eviction or a backend change.
-pub(super) enum RepoWatcher {
-    Notify { _watcher: RecommendedWatcher },
+pub(super) struct RepoWatcher {
+    _watcher: RecommendedWatcher,
+    identity: (u32, u64),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CatalogRootIdentity {
+    FileId((u32, u64)),
+    Unsupported,
+}
+
+fn unsupported_file_id(err: &std::io::Error) -> bool {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_CALL_NOT_IMPLEMENTED: i32 = 120;
+    matches!(
+        err.raw_os_error(),
+        Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_CALL_NOT_IMPLEMENTED)
+    )
 }
 
 impl RepoHandle {
+    // Directory links can change without replacing the directory. Only compare
+    // the volume and file ID of the target that notify actually follows.
+    fn root_identity(&self) -> std::io::Result<(u32, u64)> {
+        #[cfg(test)]
+        (self.on_root_probe)(self)?;
+        let id = agyrs_win32::win32::file_identity_and_links(&self.root, true)?;
+        Ok((id.volume_serial, id.file_index))
+    }
+
     /// Serialize classification with normal dirty draining, but release the callback mutex
     /// for Git I/O. A concurrent index replacement makes the entire batch uncertain.
     pub(super) fn lock_dirty_for_sync(&self) -> parking_lot::MutexGuard<'_, DirtyState> {
@@ -479,11 +505,61 @@ impl RepoHandle {
         handle_notify_event(Ok(event), &self.root, &self.dirty);
     }
 
-    pub(super) fn start_watcher(&self) -> bool {
-        self.start_notify_watcher()
+    // Keep the original registration identity across the detached walk, even
+    // if another caller stops the watcher before the catalog is committed.
+    pub(super) fn catalog_root_identity(&self, watched: bool) -> Option<CatalogRootIdentity> {
+        if watched {
+            return self
+                .watcher
+                .lock()
+                .as_ref()
+                .map(|watch| CatalogRootIdentity::FileId(watch.identity));
+        }
+        if self.is_ephemeral() {
+            return None;
+        }
+        match self.root_identity() {
+            Ok(id) => Some(CatalogRootIdentity::FileId(id)),
+            // Only unmonitored walks can proceed without an ID. Enumerate the
+            // directory independently since metadata() may require the same API.
+            Err(err) if unsupported_file_id(&err) && self.root.read_dir().is_ok() => {
+                Some(CatalogRootIdentity::Unsupported)
+            }
+            Err(_) => None,
+        }
     }
 
-    fn start_notify_watcher(&self) -> bool {
+    pub(super) fn catalog_root_matches(
+        &self,
+        expected: Option<CatalogRootIdentity>,
+        watched: bool,
+    ) -> bool {
+        self.is_ephemeral()
+            || (expected.is_some()
+                && self.catalog_root_identity(false) == expected
+                && (!watched || self.catalog_root_identity(true) == expected))
+    }
+
+    pub(super) fn watcher_root_changed(&self) -> bool {
+        let expected = self.catalog_root_identity(true);
+        expected.is_some() && self.catalog_root_identity(false) != expected
+    }
+
+    // Called under sync_lock. Drop the old watcher before draining its last
+    // notifications and invalidate parses even for paths outside the catalog.
+    pub(super) fn discard_replaced_watcher(&self) {
+        self.stop_watcher();
+        self.ast_cache.invalidate_root(&self.root);
+        let mut dirty = self.dirty.lock();
+        dirty.mark_full_rescan();
+        dirty.pending_unreadable.clear();
+        dirty.restart_watcher = true;
+    }
+
+    pub(super) fn start_watcher(&self) -> bool {
+        let Ok(identity) = self.root_identity() else {
+            return false;
+        };
         let dirty = Arc::clone(&self.dirty);
         let root_for_cb = self.root.clone();
         let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
@@ -495,7 +571,14 @@ impl RepoHandle {
         if watcher.watch(&self.root, RecursiveMode::Recursive).is_err() {
             return false;
         }
-        *self.watcher.lock() = Some(RepoWatcher::Notify { _watcher: watcher });
+        // The path can be rebound while notify opens its own directory handle.
+        if self.root_identity().ok() != Some(identity) {
+            return false;
+        }
+        *self.watcher.lock() = Some(RepoWatcher {
+            _watcher: watcher,
+            identity,
+        });
         true
     }
 }

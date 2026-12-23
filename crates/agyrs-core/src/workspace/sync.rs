@@ -270,24 +270,6 @@ impl RepoHandle {
         );
     }
 
-    pub(super) fn full_catalog_sync_with_retries(
-        &self,
-        watcher_active: bool,
-        load_content: bool,
-        scopes: &[SearchContentScope],
-        due_attempts: &HashMap<PathBuf, u8>,
-        forced_rehash: &ForcedRehash,
-    ) {
-        self.full_catalog_sync_inner(FullSyncOptions {
-            watcher_active,
-            load_content,
-            scopes,
-            due_attempts,
-            forced_rehash,
-            explicit_cache_dir: None,
-        });
-    }
-
     #[cfg(test)]
     pub(super) fn full_catalog_sync_with_cache_dir(
         &self,
@@ -308,7 +290,7 @@ impl RepoHandle {
         });
     }
 
-    fn full_catalog_sync_inner(&self, opts: FullSyncOptions<'_>) {
+    fn full_catalog_sync_inner(&self, opts: FullSyncOptions<'_>) -> bool {
         let FullSyncOptions {
             watcher_active,
             load_content,
@@ -317,6 +299,7 @@ impl RepoHandle {
             forced_rehash,
             explicit_cache_dir,
         } = opts;
+        let root_before = self.catalog_root_identity(watcher_active);
         self.full_sync_count.fetch_add(1, Ordering::Relaxed);
         let git_root = find_git_root(&self.root);
         let in_git_repo = git_root.is_some();
@@ -647,6 +630,9 @@ impl RepoHandle {
             folded
         };
 
+        if !self.catalog_root_matches(root_before, watcher_active) {
+            return false;
+        }
         // Phase 2: single atomic write lock committing catalog, texts, lookups, and trigrams.
         {
             let mut state = self.state.write();
@@ -766,6 +752,12 @@ impl RepoHandle {
             #[cfg(debug_assertions)]
             state.debug_assert_invariants();
         }
+        // Waiting for readers and updating postings can outlast the root.
+        // Recheck outside state.write(), still under sync_lock, before saving
+        // the snapshot or allowing another sync to reuse it.
+        if !self.catalog_root_matches(root_before, watcher_active) {
+            return false;
+        }
         self.sync_unreadable_retries(
             watcher_active && load_content && !content_partial,
             &resolved_paths,
@@ -796,6 +788,7 @@ impl RepoHandle {
                 self.save_healthy_cache(dir, explicit_cache_dir.is_some());
             }
         }
+        true
     }
 
     fn save_healthy_cache(&self, dir: CacheDir, synchronous: bool) {
@@ -931,6 +924,10 @@ impl RepoHandle {
         } else {
             None
         };
+        if self.watcher_root_changed() {
+            self.rescan_replaced_root(true, scopes);
+            return;
+        }
         let watcher_active = {
             let mut state = self.state.write();
             if partial {
@@ -992,6 +989,10 @@ impl RepoHandle {
             state.debug_assert_invariants();
             state.watcher_active
         };
+        if self.watcher_root_changed() {
+            self.rescan_replaced_root(true, scopes);
+            return;
+        }
         self.sync_unreadable_retries(
             watcher_active,
             &resolved_paths,

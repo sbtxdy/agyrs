@@ -373,6 +373,9 @@ impl RepoHandle {
                 })
             };
 
+        if self.watcher_root_changed() {
+            return true;
+        }
         // Pass 3: single brief write lock committing all updates, removals, and sharded trigrams.
         let mut resolved_paths: Vec<PathBuf> = Vec::new();
         let mut still_unreadable: Vec<PathBuf> = Vec::new();
@@ -528,6 +531,9 @@ impl RepoHandle {
             state.watcher_active && state.trigrams.is_some()
         };
 
+        if self.watcher_root_changed() {
+            return true;
+        }
         self.sync_unreadable_retries(
             schedule_retries,
             &resolved_paths,

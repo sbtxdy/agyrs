@@ -1178,26 +1178,25 @@ fn write_through_before_init_notify_flags_and_case_insensitive_delete_work_clean
     let _ = fs::remove_dir_all(&root);
 }
 
-#[test]
-fn real_os_watcher_handles_external_write_and_atomic_rename_incrementally() {
-    struct WatcherTestGuard {
-        path: PathBuf,
-        repo: Option<Arc<RepoHandle>>,
-    }
-    impl Drop for WatcherTestGuard {
-        fn drop(&mut self) {
-            if let Some(ref repo) = self.repo {
-                repo.stop_watcher();
+struct WatcherTestGuard {
+    path: PathBuf,
+    repo: Option<Arc<RepoHandle>>,
+}
+impl Drop for WatcherTestGuard {
+    fn drop(&mut self) {
+        if let Some(ref repo) = self.repo {
+            repo.stop_watcher();
+        }
+        for _ in 0..20 {
+            if !self.path.exists() || fs::remove_dir_all(&self.path).is_ok() {
+                break;
             }
-            for _ in 0..20 {
-                if !self.path.exists() || fs::remove_dir_all(&self.path).is_ok() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(25));
-            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
     }
+}
 
+fn watcher_fixture() -> WatcherTestGuard {
     // Create a temporary directory strictly OUTSIDE `std::env::temp_dir()` so the real OS
     // directory watcher is activated (`ephemeral_temp == false`).
     let workspace_target = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1217,11 +1216,16 @@ fn real_os_watcher_handles_external_write_and_atomic_rename_incrementally() {
     // Marker `.git` isolates `find_git_root` so the test repo tracks `base_dir` rather than
     // walking up to the enclosing workspace `.git` (where `target/` would be ignored).
     fs::create_dir(base_dir.join(".git")).expect("create marker .git dir");
-    let mut guard = WatcherTestGuard {
-        path: base_dir.clone(),
+    WatcherTestGuard {
+        path: base_dir,
         repo: None,
-    };
+    }
+}
 
+#[test]
+fn real_os_watcher_handles_external_write_and_atomic_rename_incrementally() {
+    let mut guard = watcher_fixture();
+    let base_dir = guard.path.clone();
     let alpha = base_dir.join("alpha.rs");
     let beta = base_dir.join("beta.rs");
     fs::write(&alpha, "pub fn watcher_initial_alpha() -> u32 { 1 }\n").unwrap();

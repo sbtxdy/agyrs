@@ -4,6 +4,7 @@ use super::super::RepoState;
 use super::super::catalog::{WalkedCatalogFile, decode_indexed_file, directory_mtime};
 use super::super::repo_watch::path_is_under_dir;
 use super::{FileChangeStamp, FileFingerprint, IndexedDecodeKind, IndexedFile, RepoHandle};
+use super::{ForcedRehash, FullSyncOptions, SearchContentScope};
 use crate::git::resolve_git_dirs_from_entry;
 use crate::ignore_rules::STANDARD_IGNORE_FILENAMES;
 use crate::paths::find_git_root;
@@ -318,6 +319,52 @@ impl RepoState {
 }
 
 impl RepoHandle {
+    pub(in crate::workspace) fn full_catalog_sync_with_retries(
+        &self,
+        watcher_active: bool,
+        load_content: bool,
+        scopes: &[SearchContentScope],
+        due_attempts: &HashMap<PathBuf, u8>,
+        forced_rehash: &ForcedRehash,
+    ) {
+        let options = FullSyncOptions {
+            watcher_active,
+            load_content,
+            scopes,
+            due_attempts,
+            forced_rehash,
+            explicit_cache_dir: None,
+        };
+        if !self.full_catalog_sync_inner(options) {
+            self.rescan_replaced_root(load_content, scopes);
+        }
+    }
+
+    // The scan crossed a root replacement. Discard its detached snapshot and
+    // rebuild once without trusting events. The next sync retries watch-before-walk.
+    pub(in crate::workspace) fn rescan_replaced_root(
+        &self,
+        load_content: bool,
+        scopes: &[SearchContentScope],
+    ) {
+        self.discard_replaced_watcher();
+        let published = self.full_catalog_sync_inner(FullSyncOptions {
+            watcher_active: false,
+            load_content,
+            scopes,
+            due_attempts: &HashMap::new(),
+            forced_rehash: &ForcedRehash {
+                all: true,
+                ..Default::default()
+            },
+            explicit_cache_dir: None,
+        });
+        if !published {
+            self.ast_cache.invalidate_root(&self.root);
+            self.state.write().discard_unstable_catalog();
+        }
+    }
+
     /// Synchronize caller content and capture a single-use catalog for a later
     /// membership query. Capture rules before the walk reads them. Rules in
     /// previously unknown directories cause a mismatch and a normal resync.

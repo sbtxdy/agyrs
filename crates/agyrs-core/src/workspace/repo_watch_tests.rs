@@ -28,6 +28,94 @@ impl Drop for Fixture {
     }
 }
 
+fn repo_for_root_probe(root: &Path) -> RepoHandle {
+    RepoHandle::new(
+        root.to_path_buf(),
+        8 * 1024 * 1024,
+        Arc::new(crate::workspace::FileAstCache::new(1024 * 1024)),
+        1,
+        None,
+    )
+}
+
+#[test]
+fn root_probe_replacement_during_dirty_commit_walks_once() {
+    let fixture = Fixture::new();
+    let root = fixture.0.join("repo");
+    fs::create_dir_all(root.join(".git")).expect("create repo");
+    let file = root.join("old.rs");
+    fs::write(&file, "old").expect("seed");
+    let mut repo = repo_for_root_probe(&root);
+    repo.sync_if_needed(true);
+    assert!(repo.read_state().watcher_active);
+
+    // Swap after the incremental write lock is released, before the final ID check.
+    repo.on_root_probe = |repo| {
+        let old = repo.root.with_file_name("old");
+        if repo.incremental_sync_count() == 1 && !old.exists() {
+            fs::rename(&repo.root, old).expect("move watched root");
+            fs::create_dir_all(repo.root.join(".git")).expect("replace root");
+            fs::write(repo.root.join("fresh.rs"), "fresh").expect("replacement file");
+        }
+        Ok(())
+    };
+    fs::write(&file, "changed").expect("dirty the old root");
+    repo.apply_write_through(&[file]);
+    repo.sync_if_needed(true);
+    assert_eq!(repo.incremental_sync_count(), 1);
+    assert_eq!(repo.full_sync_count(), 2, "initial walk plus one recovery");
+    let state = repo.read_state();
+    assert!(!state.watcher_active);
+    assert!(!state.path_to_idx.contains_key("old.rs"));
+    assert_eq!(
+        state.files[state.path_to_idx["fresh.rs"]].text.as_deref(),
+        Some("fresh")
+    );
+}
+
+#[test]
+fn root_probe_unsupported_only_allows_readable_unwatched_directories() {
+    let fixture = Fixture::new();
+    let mut repo = repo_for_root_probe(&fixture.0);
+    let file = fixture.0.join("src.rs");
+    fs::write(&file, "first").expect("seed");
+    repo.on_root_probe = |_| Err(std::io::Error::from_raw_os_error(50));
+    repo.sync_if_needed(true);
+    assert!(repo.read_state().has_healthy_catalog());
+    assert!(!repo.read_state().watcher_active);
+    assert!(repo.watcher.lock().is_none());
+    assert_eq!(repo.full_sync_count(), 1);
+
+    fs::write(&file, "second").expect("edit without watcher");
+    repo.sync_if_needed(true);
+    assert_eq!(repo.full_sync_count(), 2);
+    {
+        let state = repo.read_state();
+        assert_eq!(
+            state.files[state.path_to_idx["src.rs"]].text.as_deref(),
+            Some("second")
+        );
+    }
+    repo.on_root_probe = |_| Err(std::io::Error::from_raw_os_error(5));
+    repo.sync_if_needed(true);
+    assert!(!repo.read_state().has_healthy_catalog());
+    assert!(repo.read_state().files.is_empty());
+
+    repo.on_root_probe = |_| Ok(());
+    repo.sync_if_needed(true);
+    assert!(repo.read_state().watcher_active);
+    let registration = repo.catalog_root_identity(true);
+    repo.on_root_probe = |_| Err(std::io::Error::from_raw_os_error(1));
+    assert!(repo.watcher_root_changed());
+    assert!(!repo.catalog_root_matches(registration, true));
+    repo.stop_watcher();
+
+    let mut missing = repo_for_root_probe(&fixture.0.join("missing"));
+    missing.on_root_probe = |_| Err(std::io::Error::from_raw_os_error(120));
+    missing.sync_if_needed(true);
+    assert!(!missing.read_state().has_healthy_catalog());
+}
+
 fn await_text(repo: &RepoHandle, rel: &str, expected: &str) {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {
