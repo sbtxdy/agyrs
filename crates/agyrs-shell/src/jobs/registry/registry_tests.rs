@@ -56,7 +56,7 @@ async fn shutdown_waits_for_delayed_finish_audit_before_flushing() {
         }),
     };
     let job = reg
-        .register_job_with_check(
+        .register_job_with_options(
             JobRegistration {
                 mode: JobMode::Foreground,
                 audit_id: Some("aud-shutdown".into()),
@@ -70,7 +70,10 @@ async fn shutdown_waits_for_delayed_finish_audit_before_flushing() {
                 spawn_error: None,
             },
             0,
-            Some(check),
+            JobRegistrationOptions {
+                check: Some(check),
+                ..Default::default()
+            },
         )
         .unwrap();
     let mut shutdown = tokio::spawn(async move {
@@ -128,7 +131,7 @@ async fn enforces_background_and_active_quotas_while_allowing_foreground_handoff
             mode: JobMode::Background,
             audit_id: Some("a2".to_string()),
             runtime: Runtime::Bash,
-            command: "ping 2".to_string(),
+            command: "ping 1".to_string(),
             cwd: r"C:\Temp".to_string(),
             handle: h2,
             requested_timeout_ms: 0,
@@ -137,6 +140,15 @@ async fn enforces_background_and_active_quotas_while_allowing_foreground_handoff
             spawn_error: None,
         })
         .expect("second background job should succeed");
+
+    assert!(j1.warnings.is_empty());
+    assert_eq!(
+        _j2.warnings.as_slice(),
+        &[format!(
+            "A matching background job is already running: {}",
+            j1.job_id
+        )]
+    );
 
     assert_eq!(reg.running_background(), 2);
     assert_eq!(reg.running_total(), 2);
@@ -166,19 +178,30 @@ async fn enforces_background_and_active_quotas_while_allowing_foreground_handoff
 
     // Foreground handoff with the same handle is NOT blocked by background cap.
     let fg = reg
-        .register_job(JobRegistration {
-            mode: JobMode::Foreground,
-            audit_id: Some("fg1".to_string()),
-            runtime: Runtime::Bash,
-            command: "ping fg".to_string(),
-            cwd: r"C:\Temp".to_string(),
-            handle: h3,
-            requested_timeout_ms: 0,
-            queued_ms: 0,
-            warnings: Vec::new(),
-            spawn_error: None,
-        })
+        .register_job_with_options(
+            JobRegistration {
+                mode: JobMode::Foreground,
+                audit_id: Some("fg1".to_string()),
+                runtime: Runtime::Bash,
+                command: "ping 1".to_string(),
+                cwd: r"C:\Temp".to_string(),
+                handle: h3,
+                requested_timeout_ms: 0,
+                queued_ms: 0,
+                warnings: Vec::new(),
+                spawn_error: None,
+            },
+            0,
+            JobRegistrationOptions {
+                login: true,
+                ..Default::default()
+            },
+        )
         .expect("foreground handoff must bypass background cap");
+    assert!(
+        fg.warnings.is_empty(),
+        "login Bash is a different invocation"
+    );
     assert_eq!(fg.mode, JobMode::Foreground);
     assert_eq!(reg.running_background(), 2);
     assert_eq!(reg.running_total(), 3);

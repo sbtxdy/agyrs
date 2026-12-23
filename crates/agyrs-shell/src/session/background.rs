@@ -3,7 +3,8 @@
 
 use crate::exec::{KillReason, launch_background};
 use crate::jobs::{
-    JobMode, JobRecord, PreparedRead, ReadJobRequest, ReadOptions, ReadTarget, read_prepared_job,
+    JobMode, JobRecord, JobRegistrationOptions, PreparedRead, ReadJobRequest, ReadOptions,
+    ReadTarget, read_prepared_job,
 };
 use crate::session::admission::{AdmittedLaunch, spawn_session_audit};
 use crate::session::outcomes::{BackgroundStartedOutcome, ExecOutcome};
@@ -141,10 +142,14 @@ impl ExecutionService {
             bg_timeout_ms,
             0,
         );
-        let job = match self
-            .jobs
-            .register_job_with_foreground_active(reg, self.in_flight_count())
-        {
+        let job = match self.jobs.register_job_with_options(
+            reg,
+            self.in_flight_count(),
+            JobRegistrationOptions {
+                login: req.login,
+                ..Default::default()
+            },
+        ) {
             Ok(j) => j,
             Err(_) => {
                 let stop_res = handle.stop(KillReason::Kill, 0).await;

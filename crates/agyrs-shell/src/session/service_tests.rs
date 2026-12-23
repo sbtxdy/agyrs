@@ -215,15 +215,32 @@ async fn native_exec_preserves_windows_argv_exit_logs_timeout_and_cancel() {
     let cancelled = cancelled.unwrap();
     assert_eq!(cancelled["killed_by"], "kill", "{cancelled}");
     assert!(cancelled["job_id"].is_null());
-    let mut background = request("import time; time.sleep(15)");
-    background.one_shot = false;
-    background.foreground_wait_ms = Some(300);
-    let handed_off = run(background).await.unwrap();
+    let background = |extra: &[&str]| {
+        let mut req = request("import time; time.sleep(15)");
+        req.one_shot = false;
+        req.foreground_wait_ms = Some(300);
+        req.native_args
+            .as_mut()
+            .unwrap()
+            .extend(extra.iter().copied().map(str::to_owned));
+        req
+    };
+    let handed_off = run(background(&["a b"])).await.unwrap();
     assert_eq!(handed_off["still_running"], true, "{handed_off}");
     let id = handed_off["job_id"].as_str().unwrap();
     let job = service.jobs().get_job(id).unwrap();
     assert_eq!(job.runtime, crate::exec::Runtime::Native);
     assert!(!job.command.contains("time.sleep"));
+
+    // The same space-joined text can be two different argv vectors.
+    let different = run(background(&["a", "b"])).await.unwrap();
+    assert_eq!(different["still_running"], true, "{different}");
+    assert_eq!(different["warnings"], handed_off["warnings"], "{different}");
+    let warning = format!("A matching background job is already running: {id}");
+    for _ in 0..2 {
+        let repeated = run(background(&["a b"])).await.unwrap();
+        assert_eq!(repeated["warnings"], json!([warning]), "{repeated}");
+    }
     service.close().await;
 }
 

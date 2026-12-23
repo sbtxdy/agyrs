@@ -22,6 +22,7 @@ use lifecycle::{
 };
 use parking_lot::Mutex;
 use std::fmt;
+use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -81,6 +82,13 @@ pub struct JobRegistration {
     pub queued_ms: u64,
     pub warnings: Vec<String>,
     pub spawn_error: Option<(ErrorCode, String)>,
+}
+
+#[derive(Default)]
+pub(crate) struct JobRegistrationOptions<'a> {
+    pub native_args: Option<&'a [String]>,
+    pub login: bool,
+    pub check: Option<crate::output::PendingCheck>,
 }
 
 /// Input parameters for retaining a completed foreground command's read-only log handle.
@@ -164,14 +172,14 @@ impl JobRegistry {
         reg: JobRegistration,
         extra_foreground_active: usize,
     ) -> Result<Arc<JobRecord>, ErrorCode> {
-        self.register_job_with_check(reg, extra_foreground_active, None)
+        self.register_job_with_options(reg, extra_foreground_active, Default::default())
     }
 
-    pub(crate) fn register_job_with_check(
+    pub(crate) fn register_job_with_options(
         &self,
         reg: JobRegistration,
         extra_foreground_active: usize,
-        check: Option<crate::output::PendingCheck>,
+        options: JobRegistrationOptions<'_>,
     ) -> Result<Arc<JobRecord>, ErrorCode> {
         if reg.mode == JobMode::Background {
             self.inner.refresh_descendants(false);
@@ -184,11 +192,30 @@ impl JobRegistry {
             st.sequence += 1;
             let seq = st.sequence;
             let job_id = new_job_id();
-            let job = Arc::new(JobRecord::new(job_id.clone(), seq, reg));
+            let mut reg = reg;
+            // Hash the structured argv with the registry's salt. Do not retain native
+            // arguments or expose them in job.command, previews or audit records.
+            let launch_hash = st
+                .jobs
+                .hasher()
+                .hash_one((options.native_args, options.login));
+            if let Some(existing) = st
+                .jobs
+                .values()
+                .filter(|existing| existing.matches_running_command(&reg, launch_hash))
+                .min_by_key(|existing| existing.seq)
+            {
+                reg.warnings.push(format!(
+                    "A matching background job is already running: {}",
+                    existing.job_id
+                ));
+            }
+            let job = Arc::new(JobRecord::new(job_id.clone(), seq, reg, launch_hash));
             st.jobs.insert(job_id, Arc::clone(&job));
             job
         };
 
+        let check = options.check;
         if check.is_none()
             && let Some(snapshot) = record.handle.snapshot()
         {

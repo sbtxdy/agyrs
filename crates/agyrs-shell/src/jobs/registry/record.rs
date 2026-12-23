@@ -102,6 +102,7 @@ pub struct JobRecord {
     pub audit_id: Option<String>,
     pub runtime: Runtime,
     pub command: String,
+    launch_hash: u64,
     pub cwd: String,
     pub handle: Arc<ProcessHandle>,
     pub requested_timeout_ms: u64,
@@ -139,7 +140,7 @@ impl fmt::Debug for JobRecord {
 }
 
 impl JobRecord {
-    pub(super) fn new(job_id: String, seq: u64, reg: JobRegistration) -> Self {
+    pub(super) fn new(job_id: String, seq: u64, reg: JobRegistration, launch_hash: u64) -> Self {
         let (finished_tx, finished_rx) = watch::channel(false);
         Self {
             verification: std::sync::OnceLock::new(),
@@ -150,6 +151,7 @@ impl JobRecord {
             audit_id: reg.audit_id,
             runtime: reg.runtime,
             command: reg.command,
+            launch_hash,
             cwd: reg.cwd,
             handle: reg.handle,
             requested_timeout_ms: reg.requested_timeout_ms,
@@ -174,6 +176,22 @@ impl JobRecord {
             finished_tx,
             finished_rx,
         }
+    }
+
+    pub(super) fn matches_running_command(&self, reg: &JobRegistration, launch_hash: u64) -> bool {
+        fn directory_key(path: &str) -> String {
+            let mut value = path.replace('/', r"\").to_ascii_lowercase();
+            while value.len() > 3 && value.ends_with('\\') {
+                value.pop();
+            }
+            value
+        }
+
+        self.runtime == reg.runtime
+            && self.launch_hash == launch_hash
+            && self.command == reg.command
+            && self.is_running()
+            && (self.cwd == reg.cwd || directory_key(&self.cwd) == directory_key(&reg.cwd))
     }
 
     pub fn pid(&self) -> u32 {

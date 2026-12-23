@@ -13,7 +13,7 @@ use crate::exec::{
     ForegroundOutcome, KillReason, ProcessHandle, launch_with_interpreter,
     run_with_foreground_budget_abortable,
 };
-use crate::jobs::JobMode;
+use crate::jobs::{JobMode, JobRegistrationOptions};
 use crate::output::{CheckRequest, PendingCheck};
 use crate::session::admission::{AdmittedLaunch, spawn_session_audit};
 use crate::session::foreground_queue::AcquiredForegroundSlot;
@@ -543,7 +543,7 @@ impl ExecutionService {
         let receipt = check.as_ref().map(|check| check.receipt("pending"));
         let job = self
             .jobs
-            .register_job_with_check(
+            .register_job_with_options(
                 build_job_registration(
                     admitted,
                     &req.command,
@@ -553,7 +553,11 @@ impl ExecutionService {
                     queued_ms,
                 ),
                 0,
-                check,
+                JobRegistrationOptions {
+                    native_args: req.native_args.as_deref(),
+                    login: req.login,
+                    check,
+                },
             )
             .expect("JobMode::Foreground reuses its pre-launch slot and cannot fail admission");
         if let Some(policy) = req.options.verify_compact {

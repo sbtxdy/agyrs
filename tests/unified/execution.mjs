@@ -90,6 +90,21 @@ test('exec records once on exit across handoff, keeps log evidence and detects s
   assert.equal((await read()).failure_context.verification.state, 'stale')
 })
 
+for (const next of ['exec', 'job_start']) {
+  test(`exec handoff warns on matching ${next} without blocking it`, options, async t => {
+    const { client, dir } = await connect(t, FULL_TOOLS_ARG)
+    const request = { cwd: dir, command: 'node -e "setTimeout(() => {}, 15000)"' }
+    const handoff = { ...request, foreground_wait_ms: 1 }
+    const first = await shell(client, 'exec', handoff)
+    assert.ok(first.job_id)
+    const second = await shell(client, next, next === 'exec' ? handoff : request)
+    assert.ok(second.job_id)
+    assert.notEqual(second.job_id, first.job_id)
+    await shell(client, 'job_kill', { job_ids: [first.job_id, second.job_id] })
+    assert.ok(second.warnings?.includes(`A matching background job is already running: ${first.job_id}`), JSON.stringify(second))
+  })
+}
+
 test('job_wait any/all counts exits only and never treats a missing job as completed', options, async t => {
   const { client, dir } = await connect(t, FULL_TOOLS_ARG)
   const start = command => shell(client, 'job_start', { cwd: dir, command })

@@ -562,7 +562,7 @@ pub(super) fn assemble_handoff_result(
         still_running,
         job_id: Some(job.job_id.clone()),
         pid: Some(job.pid()),
-        warnings: admitted.warnings.clone(),
+        warnings: job.warnings.clone(),
         ..ExecOutcome::base_failure()
             .with_audit_id(&admitted.audit_id)
             .with_timing(
