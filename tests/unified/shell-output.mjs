@@ -13,6 +13,16 @@ const compact = {
   AGYRS_MAX_INLINE_BYTES: '4096',
 }
 
+test('PowerShell tables preserve Unicode and following text over MCP', options, async t => {
+  const { client, dir } = await connect(t, FULL_TOOLS_ARG)
+  const run = await shellWithinLimit(client, 'exec', {
+    cwd: dir, shell: 'pwsh',
+    command: "[PSCustomObject]@{ Label = '中文·×' } | Select-Object Label; Write-Output done",
+  }, 9800)
+  assert.equal(run.exit_code, 0)
+  assert.match(run.stdout, /^\s*Label\s+-+\s+中文·×\s+done\s*$/)
+})
+
 test('automatic build previews preserve logs, summaries, and replay', options, async t => {
   const { client, dir, state } = await connect(t, FULL_TOOLS_ARG)
   // A local module is a deterministic runner fixture. No third-party pytest installation is required.

@@ -284,6 +284,136 @@ async fn real_pwsh_preserves_pipeline_stdin_raw_stdin_and_clean_block_exit_codes
 }
 
 #[tokio::test]
+async fn real_pwsh_matches_native_output_and_exit_codes() {
+    let Ok(pwsh) = detect_pwsh(false, Duration::from_secs(5), CancellationToken::new()).await
+    else {
+        crate::shared::require_env_test(
+            "real_pwsh_matches_native_output_and_exit_codes: PowerShell unavailable",
+        );
+        return;
+    };
+    let target = std::fs::canonicalize(&pwsh).expect("canonical pwsh path");
+    let env = build_child_env(None, None, false).vars;
+    // The wrapper moves the failing statement down in PowerShell's source excerpt.
+    let line_number = regex::Regex::new(r"(?m)^ +[0-9]+ \| ").expect("source line number");
+    let compare = async |script: &str, reference: Option<&str>, stdin: Option<&str>, code: i32| {
+        let request = LaunchRequest {
+            runtime: Runtime::Pwsh,
+            executable: pwsh.clone(),
+            command: script.to_owned(),
+            cwd: std::env::temp_dir(),
+            extra_env: Vec::new(),
+            env: env.clone(),
+            stdin: stdin.map(str::to_owned),
+            login: false,
+            options: ExecOptions::default(),
+            reachable_exits: ReachableExits::all_mcp(),
+            spill_dir: None,
+            stdout_tap: None,
+            stderr_tap: None,
+        };
+        let source = format!(
+            "$ErrorActionPreference = 'Stop'\n[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding\n{}",
+            reference.unwrap_or(script)
+        );
+        let args = [
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-OutputFormat",
+            "Text",
+            "-Command",
+            &source,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+        let native = launch_with_interpreter(
+            LaunchRequest {
+                runtime: Runtime::Native,
+                command: pwsh.display().to_string(),
+                ..request.clone()
+            },
+            false,
+            Some((args, target.clone())),
+            FailureHintSettings::default(),
+        );
+        let (native, wrapped) = tokio::join!(native, launch(request));
+        let native = native.expect("native pwsh");
+        let wrapped = wrapped.expect("wrapped pwsh");
+        let (baseline, actual) = tokio::join!(native.wait_settled(), wrapped.wait_settled());
+        let case = script.lines().next().expect("script");
+        assert_eq!(baseline.exit_code, code, "native: {case}");
+        assert_eq!(actual.exit_code, baseline.exit_code, "wrapped: {case}");
+        let stdout = String::from_utf8(wrapped.stdout().memory_head()).expect("UTF-8 stdout");
+        let stderr = String::from_utf8(wrapped.stderr().memory_head()).expect("UTF-8 stderr");
+        let native_err =
+            String::from_utf8(native.stderr().memory_head()).expect("native UTF-8 stderr");
+        assert_eq!(
+            stdout.as_bytes(),
+            native.stdout().memory_head(),
+            "stdout: {case}"
+        );
+        assert_eq!(
+            line_number.replace_all(&stderr, "# | "),
+            line_number.replace_all(&native_err, "# | "),
+            "stderr: {case}"
+        );
+        (stdout, stderr)
+    };
+
+    let table = "1..3 | Select-Object @{Name='N'; Expression={$_}}";
+    let (out, _) = compare(&format!("{table}; Write-Output done"), None, None, 0).await;
+    assert!(out.contains('3') && out.contains("done"));
+
+    // Bare -Command maps a native failure to 1. Flush before forwarding its exact code.
+    let fail = "cmd.exe /d /c exit 7";
+    let fail_reference = format!("{table} | Out-Default; {fail}; exit $LASTEXITCODE");
+    let (out, _) = compare(&format!("{table}; {fail}"), Some(&fail_reference), None, 7).await;
+    assert!(out.contains('3'));
+
+    let pipeline = r#"param([Parameter(ValueFromPipeline=$true)][string]$Item)
+process { [pscustomobject]@{ Name = $Item } }
+end { Write-Output 'end-ok' }
+clean { [Console]::Error.WriteLine('clean-ok') }"#;
+    let reference = format!("$input | & {{ {pipeline} }}");
+    let (out, err) = compare(pipeline, Some(&reference), Some("one\ntwo\n"), 0).await;
+    assert!(out.contains("one") && out.contains("two") && out.contains("end-ok"));
+    assert!(err.contains("clean-ok"));
+
+    let csv = r#"$file = New-TemporaryFile
+try {
+    @'
+Name,Count
+first,1
+second,2
+'@ | Set-Content -LiteralPath $file
+    Import-Csv -LiteralPath $file
+} finally { Remove-Item -LiteralPath $file }"#;
+    let (out, _) = compare(csv, None, None, 0).await;
+    assert!(out.contains("first") && out.contains("second"));
+
+    let text = "中文·×".repeat(2_500);
+    let long = format!("{table}\nWrite-Output '{text}'");
+    assert!(crate::exec::encode_pwsh_utf16le_base64(&long).len() > crate::exec::PWSH_INLINE_LIMIT);
+    let (out, _) = compare(&long, None, None, 0).await;
+    assert!(out.contains(&text));
+
+    // Force -File while keeping the table pending when the native command fails.
+    let long_failure = format!("# {text}\n{table}; {fail}");
+    let (out, _) = compare(&long_failure, Some(&fail_reference), None, 7).await;
+    assert!(out.contains('3'));
+
+    compare("Write-Output before; exit 3", None, None, 3).await;
+    let (_, err) = compare("throw 'pwsh-boom'", None, None, 1).await;
+    assert!(err.contains("pwsh-boom"));
+    let cmdlet =
+        format!("{fail}\nGet-Item -LiteralPath variable:agyrsMissing -ErrorAction Continue");
+    let (_, err) = compare(&cmdlet, None, None, 1).await;
+    assert!(err.contains("agyrsMissing"));
+}
+
+#[tokio::test]
 async fn foreground_cancel_keeps_explicit_timeout_and_shutdown_stops_immediately() {
     let cancel_probe = CancellationToken::new();
     let Ok(det) = detect_bash(false, Duration::from_secs(5), cancel_probe).await else {

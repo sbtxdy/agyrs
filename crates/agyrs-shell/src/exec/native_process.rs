@@ -29,6 +29,9 @@ const PWSH_STATUS_SETTLEMENT: &str = concat!(
     r#"if ($agyrsFinalExit -and ![object]::ReferenceEquals($agyrsPreviousExit, $agyrsFinalExit)) { $agyrsFinalExit } else { 1 } }"#,
 );
 
+// Let the host flush pending formatting output before it returns the settled exit code.
+const PWSH_EXIT_SETTLEMENT: &str = "$host.SetShouldExit($agyrsExitCode)";
+
 pub(super) fn is_pwsh_smart_quote(ch: char) -> bool {
     matches!(ch, '\u{2018}'..='\u{201F}')
 }
@@ -212,7 +215,8 @@ try {\n",
     }
     out.push_str("} finally { ");
     out.push_str(PWSH_STATUS_SETTLEMENT);
-    out.push_str(" }\nexit $agyrsExitCode");
+    out.push_str(" }\n");
+    out.push_str(PWSH_EXIT_SETTLEMENT);
     out
 }
 
@@ -291,7 +295,7 @@ fn build_pwsh_ast_source(command: &str, has_stdin: bool) -> String {
         lines.push(". $agyrsScript");
     }
 
-    lines.push("exit $agyrsExitCode");
+    lines.push(PWSH_EXIT_SETTLEMENT);
     lines.join("\n")
 }
 
@@ -433,6 +437,7 @@ mod tests {
             .collect();
         let decoded_src = String::from_utf16(&units).unwrap();
         assert!(decoded_src.contains("$ProgressPreference = 'SilentlyContinue'"));
+        assert!(decoded_src.ends_with(PWSH_EXIT_SETTLEMENT));
         // Plain command without stdin takes the single-pass direct wrapper (no nested Base64/AST).
         assert!(!decoded_src.contains("FromBase64String"));
         assert!(!decoded_src.contains("CleanBlock"));
@@ -441,6 +446,7 @@ mod tests {
 
         // Block-scoped scripts fall back to the full AST wrapper preserving CleanBlock handling.
         let clean_src = build_pwsh_source("end { 'ok' }\nclean { throw 'boom' }", false);
+        assert!(clean_src.ends_with(PWSH_EXIT_SETTLEMENT));
         assert!(clean_src.contains("CleanBlock"));
         assert!(clean_src.contains("FromBase64String"));
 
